@@ -1,0 +1,33 @@
+{
+  "schema_version": "release_delta_coverage.v2",
+  "target_version": "4.6.78",
+  "base": {
+    "tag": "v4.6.77",
+    "commit": "9e8d0669f591dd00681ba4a9b9a21c197bf79e7a"
+  },
+  "reviewed_head": "2ab324e7d7db795206f17b4438c4bf2491359698",
+  "commits": [
+    {
+      "sha": "2ab324e7d7db795206f17b4438c4bf2491359698",
+      "subject": "fix(plugins): tolerate atomic pyc temp race and precompile staged plugins (#1318)"
+    }
+  ],
+  "release_notes": [
+    {
+      "category": "Bug Fixes",
+      "text": "修复受管插件与运行包清单校验在多进程冷启动并发写入 Python 原子字节码临时文件（`__pycache__/*.pyc.<id>`）时误报 `CHANNEL_PLUGIN_NOT_INSTALLED` 或触发升级回滚的竞态，并仅对已登记源码的瞬态 `.pyc.<id>` 放行 `stat` 消失竞争；同时在插件安装校验后、原子发布前用目标 Python 预编译 `site/` 与 `dependencies/` 字节码，消除服务重启瞬间冷编译抖动。",
+      "commits": [
+        "2ab324e7d7db795206f17b4438c4bf2491359698"
+      ]
+    }
+  ],
+  "no_release_note": [],
+  "design_evidence": [
+    {
+      "commit": "2ab324e7d7db795206f17b4438c4bf2491359698",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1318"
+      ]
+    }
+  ]
+}

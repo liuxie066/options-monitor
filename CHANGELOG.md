@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+## 4.6.78 - 2026-11-30
+
+### Bug Fixes
+- 修复受管插件与运行包清单校验在多进程冷启动并发写入 Python 原子字节码临时文件（`__pycache__/*.pyc.<id>`）时误报 `CHANNEL_PLUGIN_NOT_INSTALLED` 或触发升级回滚的竞态，并仅对已登记源码的瞬态 `.pyc.<id>` 放行 `stat` 消失竞争；同时在插件安装校验后、原子发布前用目标 Python 预编译 `site/` 与 `dependencies/` 字节码，消除服务重启瞬间冷编译抖动。
+
 ## 4.6.77 - 2026-11-30
 
 ### Improvements
