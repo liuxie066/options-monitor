@@ -214,13 +214,15 @@ def _prepare_feishu_sdk(root: Path, staged: Path, *, python_executable: Path | N
         raise ValueError("Feishu SDK preparation timed out; installation was not changed") from exc
 
 
-def _validate_import(root: Path, staged: Path, plugin_id: str, *, python_executable: Path | None = None) -> None:
-    # A fresh process verifies the actual adapter without calls to PM/OpenD.
+def _validate_import(root: Path, staged: Path, plugin_id: str, *, python_executable: Path | None = None,
+                     precompile_target: Path | None = None) -> None:
+    # A fresh process verifies the actual adapter without calls to PM/OpenD,
+    # and optionally pre-compiles staged bytecode before atomic publish.
     module = PLUGINS[plugin_id]["module"]
     script = (
-        "import importlib.util,importlib.metadata,sys\n"
+        "import compileall,importlib.util,importlib.metadata,sys\n"
         "from pathlib import Path\n"
-        "root,site,module,distribution,check_environment=sys.argv[1:]\n"
+        "root,site,module,distribution,check_environment,final_target=sys.argv[1:]\n"
         "if check_environment=='yes':\n"
         "    try: importlib.metadata.distribution(distribution)\n"
         "    except importlib.metadata.PackageNotFoundError: pass\n"
@@ -234,11 +236,18 @@ def _validate_import(root: Path, staged: Path, plugin_id: str, *, python_executa
         "obj=importlib.util.module_from_spec(spec);sys.modules[module]=obj;spec.loader.exec_module(obj)\n"
         "from src.application.plugin_runtime import PLUGINS,validate_plugin_import\n"
         "validate_plugin_import(next(key for key,item in PLUGINS.items() if item['module']==module))\n"
+        "if final_target:\n"
+        "    if not compileall.compile_dir(site,ddir=str(Path(final_target)/'site'),quiet=2):\n"
+        "        raise RuntimeError('plugin bytecode precompilation failed')\n"
+        "    if dependencies.is_dir():\n"
+        "        compileall.compile_dir(str(dependencies),ddir=str(Path(final_target)/'dependencies'),quiet=2)\n"
     )
+    timeout = 120 if precompile_target is not None and (staged / "dependencies").is_dir() else 30
     try:
         result = subprocess.run([str(python_executable or sys.executable), "-I", "-c", script, str(root), str(staged / "site"), module,
-                                 PLUGINS[plugin_id]["distribution"], "yes" if python_executable else "no"],
-                                capture_output=True, text=True, timeout=30)
+                                 PLUGINS[plugin_id]["distribution"], "yes" if python_executable else "no",
+                                 str(precompile_target) if precompile_target is not None else ""],
+                                capture_output=True, text=True, timeout=timeout)
     except subprocess.TimeoutExpired as exc:
         raise ValueError("plugin import validation timed out; installation was not changed") from exc
     if result.returncode:
@@ -312,7 +321,7 @@ def install_plugin(plugin_id: str, *, repo_root: Path | None = None, confirm: bo
                 if dependency_files:
                     record["dependency_files"] = dependency_files
                 (staged / "receipt.json").write_text(json.dumps(record, ensure_ascii=False, indent=2) + "\n")
-                _validate_import(root, staged, plugin_id, python_executable=python_executable)
+                _validate_import(root, staged, plugin_id, python_executable=python_executable, precompile_target=target)
                 staged.rename(target)
             read_managed_plugin(root, plugin_id)
         return {**preview, "status": "installed", "changed": True, "restart_required": True}

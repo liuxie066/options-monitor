@@ -221,3 +221,24 @@ def test_full_inventory_accepts_only_cache_for_declared_source(tmp_path):
     cache.parent.mkdir()
     cache.write_bytes(b'cache')
     assert bundle.load_manifest(root, verify_files=True)['tag'] == TAG
+
+
+def test_full_inventory_accepts_atomic_bytecode_temp_and_rejects_unlisted_temp(tmp_path):
+    root = tmp_path / 'root'
+    manifest = miniature(root)
+    source = root / 'src/module.py'
+    source.parent.mkdir()
+    source.write_text('value = 1\n')
+    manifest['files']['src/module.py'] = bundle.sha256(source)
+    (root / bundle.MANIFEST).write_text(json.dumps(manifest))
+    pycache = root / 'src/__pycache__'
+    pycache.mkdir()
+    temp = pycache / 'module.cpython-312.pyc.140123456789'
+    temp.write_bytes(b'partial')
+    assert bundle.load_manifest(root, verify_files=True)['tag'] == TAG
+    for bad in ('unlisted.cpython-312.pyc.140123456789', 'module.cpython-312.pyc.evil'):
+        bad_path = pycache / bad
+        bad_path.write_bytes(b'bad')
+        with pytest.raises(bundle.RuntimeBundleError, match='unlisted bundle file'):
+            bundle.load_manifest(root, verify_files=True)
+        bad_path.unlink()
