@@ -112,6 +112,8 @@ def sync_order_fees(
     sleep_fn: Callable[[float], None] = time.sleep,
     target_identity: Sequence[str] | None = None,
     timing: dict[str, Any] | None = None,
+    preloaded_trade_rows: Sequence[dict[str, Any]] | None = None,
+    preloaded_stock_rows: Sequence[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Run canonical ledger selection, normalized provider admission, and enrichment."""
 
@@ -136,6 +138,8 @@ def sync_order_fees(
         start_ms=start,
         end_exclusive_ms=end,
         target_identity=target,
+        preloaded_trade_rows=preloaded_trade_rows,
+        preloaded_stock_rows=preloaded_stock_rows,
     )
     provider_accounts: set[str] | None = None
     if allowed_futu_account_ids is not None:
@@ -356,10 +360,20 @@ def _select_candidates(
     start_ms: int | None,
     end_exclusive_ms: int | None,
     target_identity: tuple[str, str, str, str] | None = None,
+    preloaded_trade_rows: Sequence[dict[str, Any]] | None = None,
+    preloaded_stock_rows: Sequence[dict[str, Any]] | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     candidate = getattr(repo, "primary_repo", repo)
-    trade_rows = list(candidate.list_trade_events())
-    stock_rows = list(candidate.list_assigned_stock_events())
+    trade_rows = (
+        list(preloaded_trade_rows)
+        if preloaded_trade_rows is not None
+        else list(candidate.list_trade_events())
+    )
+    stock_rows = (
+        list(preloaded_stock_rows)
+        if preloaded_stock_rows is not None
+        else list(candidate.list_assigned_stock_events())
+    )
     events: list[TradeEvent] = []
     issues: list[dict[str, Any]] = []
     for row in trade_rows:

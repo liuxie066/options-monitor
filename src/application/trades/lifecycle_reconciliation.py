@@ -430,6 +430,7 @@ def reconcile_lifecycle_evidence(
         list(facts["cases"]),
         evidence=normalized,
         case_id=None if broker_settlement_pair else case_id,
+        preferred_case_id=case_id if broker_settlement_pair else None,
         target_lot_id=target_lot_id or normalized.get("target_lot_id"),
     )
     if not matches:
@@ -954,8 +955,10 @@ def _matching_cases(
     evidence: dict[str, Any],
     case_id: str | None,
     target_lot_id: str | None,
+    preferred_case_id: str | None = None,
 ) -> list[dict[str, Any]]:
     requested_case_id = str(case_id or "").strip()
+    preferred_id = str(preferred_case_id or "").strip()
     if requested_case_id:
         candidates = [
             lifecycle_case
@@ -966,18 +969,31 @@ def _matching_cases(
     else:
         candidates = list(cases)
     target_lot = str(target_lot_id or "").strip()
-    matches: list[dict[str, Any]] = []
+    active_matches: list[dict[str, Any]] = []
+    terminal_matches: list[dict[str, Any]] = []
     for lifecycle_case in candidates:
         if not isinstance(lifecycle_case, dict):
             continue
         if str(lifecycle_case.get("schema_version") or "").strip() != "lifecycle_case.v2":
+            continue
+        if not requested_case_id and str(lifecycle_case.get("superseded_by_case_id") or "").strip():
             continue
         if target_lot and target_lot not in dict(
             lifecycle_case.get("target_contracts_by_lot") or {}
         ):
             continue
         if _case_matches_evidence(lifecycle_case, evidence):
-            matches.append(dict(lifecycle_case))
+            candidate_id = str(lifecycle_case.get("case_id") or "").strip()
+            candidate_status = str(lifecycle_case.get("status") or "").strip().lower()
+            if (
+                not requested_case_id
+                and candidate_status == "ledger_written"
+                and candidate_id != preferred_id
+            ):
+                terminal_matches.append(dict(lifecycle_case))
+            else:
+                active_matches.append(dict(lifecycle_case))
+    matches = active_matches if active_matches else terminal_matches
     return sorted(matches, key=lambda item: str(item.get("case_id") or ""))
 
 

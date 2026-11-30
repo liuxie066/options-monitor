@@ -1681,3 +1681,75 @@ def test_unsafe_bound_plan_path_fails_snapshot_authority(
         result["integrity_failure"]["evidence"]["error_type"]
         == "CloseAdviceRequiredDataPlanError"
     )
+
+
+def test_position_lifecycle_marks_fully_reserved_early_assignment_settlement_pending() -> None:
+    from datetime import date
+    from src.application.close_advice_runner import (
+        CloseAdviceInput,
+        _lifecycle_not_evaluable_row,
+        _position_lifecycle,
+    )
+
+    base_pos = {
+        "lot_id": "lot-early-assign",
+        "account": "lx",
+        "broker": "富途",
+        "symbol": "NVDA",
+        "option_type": "put",
+        "side": "short",
+        "strike": 100.0,
+        "expiration_ymd": "2026-08-21",
+        "contracts": 2,
+        "contracts_open": 2,
+        "premium": 2.5,
+        "multiplier": 100,
+        "currency": "USD",
+        "lifecycle_state": "settlement_pending",
+        "reason_state": "cause_pending",
+    }
+    state, dte = _position_lifecycle(
+        {**base_pos, "reserved_contracts_by_lot": {"lot-early-assign": 2}},
+        business_date=date(2026, 8, 10),
+    )
+    assert state == "settlement_pending"
+    assert dte == 11
+
+    inp = CloseAdviceInput(
+        account="lx",
+        position_lot_id="lot-early-assign",
+        symbol="NVDA",
+        option_type="put",
+        side="short",
+        expiration="2026-08-21",
+        strike=100.0,
+        contracts_open=2,
+        premium=2.5,
+        dte=11,
+        multiplier=100.0,
+        currency="USD",
+        spot=None,
+    )
+    row = _lifecycle_not_evaluable_row(
+        inp=inp, pos=base_pos, config={}, lifecycle_state=state
+    )
+    assert row["position_lifecycle_state"] == "settlement_pending"
+    assert row["quote_status"] == "not_required"
+    assert row["data_quality_flags"] == "option_close_settlement_pending"
+    assert row["recommendation_state"] == "not_evaluable"
+
+    partial_state, _ = _position_lifecycle(
+        {**base_pos, "reserved_contracts_by_lot": {"lot-early-assign": 1}},
+        business_date=date(2026, 8, 10),
+    )
+    assert partial_state == "active"
+
+    conflict_state, _ = _position_lifecycle(
+        {
+            **base_pos,
+            "lifecycle_state": "conflict",
+            "reserved_contracts_by_lot": {"lot-early-assign": 2},
+        },
+        business_date=date(2026, 8, 10),
+    )
+    assert conflict_state == "active"

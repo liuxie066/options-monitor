@@ -1282,10 +1282,14 @@ def _broker_settlement_case_identity_matches(
     lifecycle_case: dict[str, Any],
     stock_futu_account_id: str,
 ) -> bool:
+    candidate_id = str(candidate.get("case_id") or "").strip()
+    target_case_id = str(lifecycle_case.get("case_id") or "").strip()
+    candidate_status = str(candidate.get("status") or "").strip().lower()
     if (
         str(candidate.get("schema_version") or "").strip()
         != "lifecycle_case.v2"
         or str(candidate.get("superseded_by_case_id") or "").strip()
+        or (candidate_status == "ledger_written" and candidate_id != target_case_id)
     ):
         return False
     try:

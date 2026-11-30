@@ -397,29 +397,26 @@ def run_history_backfill(
             else None
         )
         with lock_context:
-            state = load_trade_intake_state(state_path)
             canonical_execution = deal_key.startswith("execution:v1:")
             # Standard executions must reach the core content check and durable receipt recovery.
-            duplicate_reason = (
-                None if canonical_execution
-                else _state_duplicate_reason(state, deal_key, legacy_deal_id=deal_id)
-            )
-            ledger_keys = _ledger_recorded_deal_keys(repo)
-            if (
-                duplicate_reason is None
-                and not canonical_execution
-                and deal_key
-                and (
-                    deal_key in ledger_keys
+            if canonical_execution:
+                duplicate_reason = None
+                state = None
+                ledger_keys: set[str] = set()
+            else:
+                state = load_trade_intake_state(state_path)
+                duplicate_reason = _state_duplicate_reason(
+                    state, deal_key, legacy_deal_id=deal_id
                 )
-            ):
-                duplicate_reason = "ledger_event_already_recorded"
-                state = _record_ledger_duplicate_state(
-                    state=state,
-                    state_path=state_path,
-                    deal_id=deal_key,
-                    apply_changes=apply_changes,
-                )
+                ledger_keys = _ledger_recorded_deal_keys(repo)
+                if duplicate_reason is None and deal_key and deal_key in ledger_keys:
+                    duplicate_reason = "ledger_event_already_recorded"
+                    state = _record_ledger_duplicate_state(
+                        state=state,
+                        state_path=state_path,
+                        deal_id=deal_key,
+                        apply_changes=apply_changes,
+                    )
             if duplicate_reason is not None:
                 if fee_target is not None and (
                     deal_key in ledger_keys

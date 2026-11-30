@@ -822,3 +822,43 @@ def test_repository_rejects_frozen_member_mismatch(
         stored = repo.get_trade_lifecycle_notification(row["outbox_id"])
         assert stored["status"] == "pending"
         assert stored["delivery_batch_id"] is None
+
+
+def test_dispatcher_wakeup_triggers_immediate_poll(tmp_path: Path) -> None:
+    import threading
+    import time
+    from src.application.trades.lifecycle_batch_dispatcher import LifecycleReceiptBatchDispatcher
+
+    repo = _repo(tmp_path)
+    first_poll = threading.Event()
+    second_poll = threading.Event()
+    polls = 0
+    dispatcher = LifecycleReceiptBatchDispatcher(
+        repo=repo,
+        route={"channel": "feishu", "target": "chat-1"},
+        allowed_accounts=["lx"],
+        send_fn=lambda payload: {"status": "confirmed", "payload": payload},
+        poll_interval_sec=30.0,
+    )
+    original_run_once = dispatcher._run_once_locked
+
+    def _counting_run_once():
+        nonlocal polls
+        result = original_run_once()
+        polls += 1
+        if polls >= 1:
+            first_poll.set()
+        if polls >= 2:
+            second_poll.set()
+        return result
+
+    dispatcher._run_once_locked = _counting_run_once
+    dispatcher.start()
+    try:
+        assert first_poll.wait(timeout=2.0)
+        started = time.monotonic()
+        dispatcher.wakeup()
+        assert second_poll.wait(timeout=2.0)
+        assert time.monotonic() - started < 5.0
+    finally:
+        dispatcher.close(timeout_sec=2.0)

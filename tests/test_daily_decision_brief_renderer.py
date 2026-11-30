@@ -3348,3 +3348,31 @@ def test_covered_wheel_groups_only_the_same_contract(same_contract):
     if same_contract:
         assert view['wheel_batches'][0]['title'] == '0700.HK · 200 股 · 2026-12-30 460 Call'
         assert view['wheel_batches'][0]['display_branch_ids'] == ['copy-3', 'covered-other']
+
+
+def test_wheel_gap_reminders_and_reason_text_cover_settlement_allocation_and_lock_overlap():
+    from src.application.daily_decision_brief_renderer import _wheel_gap_reminders, _wheel_reason_text
+
+    alloc_text = _wheel_reason_text('wheel_call_settlement_allocation_pending')
+    overlap_text = _wheel_reason_text('broker_ledger_stock_lock_overlap_unproven')
+    assert alloc_text != 'wheel_call_settlement_allocation_pending'
+    assert overlap_text != 'broker_ledger_stock_lock_overlap_unproven'
+    assert '交割归属' in alloc_text
+    assert '锁股' in overlap_text
+
+    reminders = _wheel_gap_reminders({
+        'wheel_batches': [
+            {
+                'symbol': '3690.HK',
+                'direction': 'call',
+                'reason_codes': ['wheel_call_settlement_allocation_pending'],
+            },
+            {
+                'symbol': '0700.HK',
+                'direction': 'call',
+                'reason_codes': ['broker_ledger_stock_lock_overlap_unproven'],
+            },
+        ]
+    })
+    assert any('3690.HK Wheel Call' in line and alloc_text in line for line in reminders), reminders
+    assert any('0700.HK Wheel Call' in line and overlap_text in line for line in reminders), reminders

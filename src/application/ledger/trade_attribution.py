@@ -804,15 +804,31 @@ def build_trade_attribution_view(
             # Trusted coverage at both times proves this unrelated branch is
             # already occupied, not an alternative target or competing demand.
             # Keep unknown evidence, intents and prior single/multi ownership.
-            if (branch["direction"] == "call" and available == 0 and intent is None
-                    and reasons == ["wheel_branch_capacity_exceeded"]
-                    and fact["wheel_branch_id"] != branch_id
-                    and not any(item["wheel_branch_id"] == branch_id
-                                for item in fact.get("wheel_call_allocations") or [])
-                    and all(projection.get("coverage", {}).get("status") == "full"
-                            and lot not in projection.get("active_option_lot_ids", [])
-                            for projection in (prior, branch))):
-                continue
+            already_linked_to_branch = (
+                fact["wheel_branch_id"] == branch_id
+                or any(item["wheel_branch_id"] == branch_id
+                       for item in fact.get("wheel_call_allocations") or [])
+            )
+            other_reasons = [
+                code for code in reasons
+                if code != "wheel_branch_capacity_exceeded"
+            ]
+            if (branch["direction"] == "call" and intent is None
+                    and not already_linked_to_branch and not other_reasons
+                    and prior.get("coverage", {}).get("status") == "full"
+                    and lot not in prior.get("active_option_lot_ids", [])
+                    and lot not in branch.get("active_option_lot_ids", [])):
+                if (available == 0 and reasons == ["wheel_branch_capacity_exceeded"]
+                        and branch.get("coverage", {}).get("status") == "full"):
+                    continue
+                coverage = branch.get("coverage") or {}
+                coverage_status = coverage.get("status")
+                coverage_reasons = set(coverage.get("reason_codes") or ())
+                if (fact["status"] == "ordinary"
+                        and (coverage_status in {"full", "partial", "none", "not_applicable"}
+                             or (coverage_status == "unavailable"
+                                 and coverage_reasons == {"linkage_unresolved"}))):
+                    continue
             check = check_capacity(fact, consumed_reservation=consumed_reservation)
             reasons.extend(check["reason_codes"])
             candidates[lot].append({"candidate_id": "wheel:" + branch_id, "strategy": "wheel", "eligible": not reasons,

@@ -1063,8 +1063,25 @@ def _inference_order_problem(repo: Any, deal: Any) -> str | None:
                 conn.row_factory = sqlite3.Row
                 if conn.execute("SELECT 1 FROM sqlite_master WHERE name='trade_inbox'").fetchone():
                     rows.extend(conn.execute("SELECT broker_deal_key, payload_json FROM trade_inbox").fetchall())
+    from domain.domain.trade_execution import ledger_execution_event_set_is_complete
+    from src.application.ledger.api import valid_void_target_event_id
+
+    current_deal_key = broker_deal_key(deal)
+    voided = {valid_void_target_event_id(event) for event in events}
+    events_by_deal_key: dict[str, list[dict[str, Any]]] = {}
+    for event in events:
+        for dk in structured_deal_keys_from_ledger_event(event):
+            events_by_deal_key.setdefault(dk, []).append(event)
+    complete_booked_deal_keys = {
+        dk
+        for dk, related in events_by_deal_key.items()
+        if related
+        and ledger_execution_event_set_is_complete(related)
+        and not any(event["event_id"] in voided for event in related)
+    }
     for row in rows:
-        if row["broker_deal_key"] == broker_deal_key(deal):
+        row_deal_key = row["broker_deal_key"]
+        if row_deal_key == current_deal_key or row_deal_key in complete_booked_deal_keys:
             continue
         payload = json.loads(row["payload_json"])
         content = canonical_trade_execution_content(payload)
@@ -1085,10 +1102,5 @@ def _inference_order_problem(repo: Any, deal: Any) -> str | None:
         if stamp > deal.trade_time_ms:
             continue
         # Durable group proof, not Inbox's handled flag, decides whether a predecessor is booked.
-        related = [event for event in events if row["broker_deal_key"] in structured_deal_keys_from_ledger_event(event)]
-        from domain.domain.trade_execution import ledger_execution_event_set_is_complete
-        from src.application.ledger.api import valid_void_target_event_id
-        voided = {valid_void_target_event_id(event) for event in events}
-        if not related or not ledger_execution_event_set_is_complete(related) or any(event["event_id"] in voided for event in related):
-            return "earlier_or_same_time_pending_execution"
+        return "earlier_or_same_time_pending_execution"
     return None

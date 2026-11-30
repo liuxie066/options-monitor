@@ -2163,6 +2163,7 @@ def _wheel_gap_reminders(brief: Mapping[str, Any]) -> list[str]:
         "wheel_cash_capacity_unavailable", "data_unavailable", "wheel_candidate_data_unavailable",
         "multiplier_unproven", "multiplier_conflict", "assignment_cash_facts_unavailable",
         "assignment_currency_unavailable", "wheel_integrity_conflict", "linkage_unresolved",
+        "wheel_call_settlement_allocation_pending", "broker_ledger_stock_lock_overlap_unproven",
     }
     grouped: dict[str, set[str]] = {}
     for row in brief.get("wheel_batches") or []:
@@ -2197,6 +2198,8 @@ def _wheel_reason_text(value: Any) -> str:
     return {
         "wheel_disabled": "策略已关闭，现有生命周期继续监控",
         "option_close_settlement_pending": "待交收确认，股份暂不计入可覆盖额度",
+        "wheel_call_settlement_allocation_pending": "多分支备兑期权已终结，待核对交割归属分配",
+        "broker_ledger_stock_lock_overlap_unproven": "券商冻结股数与账本锁股重叠关系待核实",
         "wheel_capacity_fully_committed_or_reserved": "分支额度已覆盖或预留，无新增建议",
         "coverage_quantity_unavailable": "覆盖数量待核实",
         "coverage_overallocated": "覆盖或预留超过分支额度，待核实",

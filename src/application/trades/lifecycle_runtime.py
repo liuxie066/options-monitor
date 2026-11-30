@@ -514,6 +514,129 @@ class _SettlementProviderBatchLease:
         return error
 
 
+def _bind_lifecycle_timing_with_quote_gateway(
+    repo: Any,
+    *,
+    lifecycle_case: dict[str, Any],
+    contract_metadata: dict[str, Any],
+    quote_gateway: Any | None,
+    quote_dependency_error: str | None,
+    now_ms: int,
+    apply_changes: bool,
+) -> dict[str, Any]:
+    if quote_gateway is None:
+        raise RuntimeError(
+            str(quote_dependency_error or "").strip()
+            or "Futu quote dependency is unavailable"
+        )
+    expiration = date.fromisoformat(
+        str(lifecycle_case.get("expiration_ymd") or "")
+    )
+    calendar_start = (expiration - timedelta(days=1)).isoformat()
+    calendar_end = (expiration + timedelta(days=14)).isoformat()
+    market = str(
+        lifecycle_case.get("market")
+        or contract_metadata.get("market")
+        or ""
+    ).strip().upper()
+    calendar_result = quote_gateway.get_trading_days_with_receipt(
+        market=market,
+        start=calendar_start,
+        end=calendar_end,
+    )
+    if (
+        not isinstance(calendar_result, dict)
+        or not bool(calendar_result.get("coverage_complete"))
+        or not bool(calendar_result.get("pagination_complete"))
+        or not isinstance(calendar_result.get("rows"), list)
+    ):
+        raise ValueError(
+            "Futu quote trading calendar coverage is incomplete"
+        )
+    return bind_lifecycle_timing_policy(
+        repo,
+        lifecycle_case={
+            **lifecycle_case,
+            "market": market,
+        },
+        contract_metadata=contract_metadata,
+        trading_days=[
+            dict(item)
+            for item in calendar_result.get("rows") or []
+            if isinstance(item, dict)
+        ],
+        calendar_source="futu_request_trading_days",
+        calendar_observed_at_ms=int(now_ms),
+        apply_changes=apply_changes,
+    )
+
+
+def _retry_missing_timing_policies_for_due_candidates(
+    repo: Any,
+    *,
+    candidates_by_id: dict[str, dict[str, Any]],
+    quote_gateway: Any | None,
+    quote_dependency_error: str | None,
+    now_ms: int,
+) -> bool:
+    if quote_gateway is None:
+        return False
+    rebound_any = False
+    for candidate in candidates_by_id.values():
+        if isinstance(candidate.get("timing_policy"), dict):
+            continue
+        lifecycle_case = candidate.get("lifecycle_case")
+        if not isinstance(lifecycle_case, dict):
+            continue
+        case_status = str(lifecycle_case.get("status") or "").strip().lower()
+        if case_status in {"ledger_written", "conflict", "superseded"}:
+            continue
+        derived_summary = lifecycle_case.get("derived_summary")
+        pending_metadata = (
+            derived_summary.get("pending_contract_metadata")
+            if isinstance(derived_summary, dict)
+            else None
+        )
+        if not isinstance(pending_metadata, dict) or not pending_metadata:
+            continue
+        try:
+            _bind_lifecycle_timing_with_quote_gateway(
+                repo,
+                lifecycle_case=dict(lifecycle_case),
+                contract_metadata=dict(pending_metadata),
+                quote_gateway=quote_gateway,
+                quote_dependency_error=quote_dependency_error,
+                now_ms=int(now_ms),
+                apply_changes=True,
+            )
+            if case_status == "needs_review":
+                cleaned_reasons = [
+                    code
+                    for code in list(
+                        derived_summary.get("lifecycle_reason_codes") or []
+                    )
+                    if code != "lifecycle_timing_policy_unavailable"
+                ]
+                cleaned_summary = {
+                    **derived_summary,
+                    "reason_state": "cause_pending",
+                    "lifecycle_reason_codes": cleaned_reasons,
+                    "timing_error": None,
+                    "pending_contract_metadata": None,
+                }
+                advance_lifecycle_case_state(
+                    repo,
+                    case_id=str(lifecycle_case.get("case_id") or "").strip(),
+                    status="waiting_settlement_evidence",
+                    derived_summary=cleaned_summary,
+                    public_transition=None,
+                )
+            rebound_any = True
+        except Exception:
+            continue
+    return rebound_any
+
+
 def ensure_lifecycle_timing_after_intake(
     repo: Any,
     *,
@@ -547,67 +670,19 @@ def ensure_lifecycle_timing_after_intake(
             "policy": existing,
         }
     else:
+        contract_metadata: dict[str, Any] | None = None
         try:
-            if quote_gateway is None:
-                raise RuntimeError(
-                    str(quote_dependency_error or "").strip()
-                    or "Futu quote dependency is unavailable"
-                )
             contract_metadata = _registry_contract_metadata(
                 payload,
                 lifecycle_case=lifecycle_case,
             )
-            expiration = date.fromisoformat(
-                str(lifecycle_case.get("expiration_ymd") or "")
-            )
-            calendar_start = (
-                expiration - timedelta(days=1)
-            ).isoformat()
-            calendar_end = (
-                expiration + timedelta(days=14)
-            ).isoformat()
-            market = str(
-                lifecycle_case.get("market")
-                or contract_metadata.get("market")
-                or ""
-            ).strip().upper()
-            calendar_result = (
-                quote_gateway.get_trading_days_with_receipt(
-                    market=market,
-                    start=calendar_start,
-                    end=calendar_end,
-                )
-            )
-            if (
-                not isinstance(calendar_result, dict)
-                or not bool(
-                    calendar_result.get("coverage_complete")
-                )
-                or not bool(
-                    calendar_result.get("pagination_complete")
-                )
-                or not isinstance(
-                    calendar_result.get("rows"),
-                    list,
-                )
-            ):
-                raise ValueError(
-                    "Futu quote trading calendar coverage is incomplete"
-                )
-            binding = bind_lifecycle_timing_policy(
+            binding = _bind_lifecycle_timing_with_quote_gateway(
                 repo,
-                lifecycle_case={
-                    **lifecycle_case,
-                    "market": market,
-                },
+                lifecycle_case=lifecycle_case,
                 contract_metadata=contract_metadata,
-                trading_days=[
-                    dict(item)
-                    for item in calendar_result.get("rows") or []
-                    if isinstance(item, dict)
-                ],
-                calendar_source="futu_request_trading_days",
-                calendar_observed_at_ms=int(now_ms),
+                quote_gateway=quote_gateway,
+                quote_dependency_error=quote_dependency_error,
+                now_ms=int(now_ms),
                 apply_changes=apply_changes,
             )
         except Exception as exc:
@@ -624,19 +699,28 @@ def ensure_lifecycle_timing_after_intake(
                 "error": f"{type(exc).__name__}: {exc}",
             }
             if apply_changes:
+                derived_summary: dict[str, Any] = {
+                    "reason_state": (
+                        "cause_pending"
+                        if contract_metadata is not None
+                        else "needs_review"
+                    ),
+                    "close_reason": None,
+                    "lifecycle_reason_codes": [
+                        "lifecycle_timing_policy_unavailable"
+                    ],
+                    "timing_error": failure["error"],
+                }
+                if contract_metadata is not None:
+                    derived_summary["pending_contract_metadata"] = dict(
+                        contract_metadata
+                    )
                 failure["write_result"] = (
                     advance_lifecycle_case_state(
                         repo,
                         case_id=case_id,
                         status="needs_review",
-                        derived_summary={
-                            "reason_state": "needs_review",
-                            "close_reason": None,
-                            "lifecycle_reason_codes": [
-                                "lifecycle_timing_policy_unavailable"
-                            ],
-                            "timing_error": failure["error"],
-                        },
+                        derived_summary=derived_summary,
                         public_transition="needs_review",
                     )
                 )
@@ -814,6 +898,19 @@ def _reconcile_due_lifecycle_cases_for_source(
         account=account,
     )
     candidates_by_id = _due_candidates_by_id(candidates)
+    effective_quote_gateway = quote_gateway or gateway
+    if _retry_missing_timing_policies_for_due_candidates(
+        repo,
+        candidates_by_id=candidates_by_id,
+        quote_gateway=effective_quote_gateway,
+        quote_dependency_error=quote_dependency_error,
+        now_ms=int(now_ms),
+    ):
+        candidates = list_trade_lifecycle_due_candidates(
+            repo,
+            account=account,
+        )
+        candidates_by_id = _due_candidates_by_id(candidates)
     fingerprints = {
         case_id: case_scope_fingerprint(candidate)
         for case_id, candidate in candidates_by_id.items()

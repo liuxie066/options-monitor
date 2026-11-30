@@ -2856,3 +2856,168 @@ def test_whole_inbox_corruption_remains_service_fatal(
 
     with pytest.raises(sqlite3.DatabaseError):
         _run_due(source, collector=_Collector(supported=True))
+
+
+def test_transient_timing_policy_failure_recovers_on_due_reconciliation(
+    tmp_path: Path,
+) -> None:
+    import src.application.trades.lifecycle_runtime as mod
+    from src.application.ledger.api import discover_expired_lifecycle_cases
+    from src.application.ledger.writer import persist_trade_event_object
+    from domain.domain.ledger import ContractKey, TradeEvent
+    from datetime import datetime, timezone
+
+    repo = SQLiteOptionPositionsRepository(tmp_path / "ledger.sqlite3")
+    open_ms = int(datetime(2026, 8, 10, 14, 0, tzinfo=timezone.utc).timestamp() * 1000)
+    close_ms = int(datetime(2026, 8, 22, 5, 0, tzinfo=timezone.utc).timestamp() * 1000)
+    persist_trade_event_object(
+        repo,
+        TradeEvent(
+            event_id="open-nvda-1",
+            event_type="open",
+            event_time_ms=open_ms,
+            contract_key=ContractKey.from_values(
+                broker="富途",
+                account="lx",
+                underlying_symbol="NVDA",
+                option_type="put",
+                strike="100",
+                expiration_ymd="2026-08-21",
+            ),
+            contracts=1,
+            price="2.5",
+            multiplier=100,
+            currency="USD",
+            source="futu",
+            lot_id="lot-nvda-1",
+            raw_payload={"side": "sell", "futu_account_id": "1001"},
+        ),
+    )
+    discover_expired_lifecycle_cases(
+        repo, account="lx", observed_at_ms=close_ms, apply_changes=True
+    )
+    case = repo.list_trade_lifecycle_cases(account="lx")[0]
+    case_id = case["case_id"]
+
+    class _FailingQuoteGateway:
+        def get_trading_days_with_receipt(self, **_kwargs: Any) -> dict[str, Any]:
+            raise RuntimeError("OpenD calendar temporarily unreachable")
+
+    class _HealthyQuoteGateway:
+        def get_trading_days_with_receipt(self, **_kwargs: Any) -> dict[str, Any]:
+            return {
+                "coverage_complete": True,
+                "pagination_complete": True,
+                "rows": [
+                    {"time": "2026-08-20", "trade_date_type": "WHOLE"},
+                    {"time": "2026-08-21", "trade_date_type": "WHOLE"},
+                    {"time": "2026-08-24", "trade_date_type": "WHOLE"},
+                    {"time": "2026-08-25", "trade_date_type": "WHOLE"},
+                ],
+            }
+
+    failure = mod.ensure_lifecycle_timing_after_intake(
+        repo,
+        payload={"code": "US.NVDA260821P100000"},
+        result={"diagnostics": {"lifecycle_adoption": {"lifecycle_case": case}}},
+        quote_gateway=_FailingQuoteGateway(),
+        now_ms=close_ms,
+        apply_changes=True,
+    )
+    assert failure is not None
+    assert failure["status"] == "needs_review"
+    assert failure["reason_codes"] == ["lifecycle_timing_policy_unavailable"]
+    assert repo.get_trade_lifecycle_timing_policy(case_id) is None
+    stored_case = repo.get_trade_lifecycle_case(case_id)
+    assert stored_case is not None
+    assert stored_case["derived_summary"]["reason_state"] == "cause_pending"
+    assert stored_case["derived_summary"]["pending_contract_metadata"]["market"] == "US"
+
+    seals: list[dict[str, Any]] = []
+    mod.reconcile_due_lifecycle_cases_for_source(
+        repo,
+        source=_runtime_source(tmp_path),
+        quote_gateway=_HealthyQuoteGateway(),
+        now_ms=close_ms + 60_000,
+        apply_changes=True,
+        settlement_collector=_Collector(supported=False),
+        seal_sink=seals.append,
+    )
+    bound_policy = repo.get_trade_lifecycle_timing_policy(case_id)
+    assert bound_policy is not None
+    assert bound_policy["policy_schema"] == "lifecycle_timing_policy.v1"
+    recovered_case = repo.get_trade_lifecycle_case(case_id)
+    assert recovered_case is not None
+    assert recovered_case["status"] == "waiting_settlement_evidence"
+    assert "lifecycle_timing_policy_unavailable" not in (
+        recovered_case["derived_summary"].get("lifecycle_reason_codes") or []
+    )
+    assert recovered_case["derived_summary"].get("timing_error") is None
+    assert recovered_case["derived_summary"].get("pending_contract_metadata") is None
+
+
+def test_broker_settlement_case_identity_ignores_prior_terminal_ledger_written_case() -> None:
+    from src.application.ledger.writer_lifecycle_support import (
+        _broker_settlement_case_identity_matches,
+    )
+    from src.application.trades.lifecycle_reconciliation import _matching_cases
+
+    base_case = {
+        "schema_version": "lifecycle_case.v2",
+        "account": "lx",
+        "futu_account_id": "1001",
+        "symbol": "NVDA",
+        "option_type": "put",
+        "position_side": "short",
+        "strike": "100",
+        "expiration_ymd": "2026-12-18",
+    }
+    active_case = {**base_case, "case_id": "case-new", "status": "waiting_settlement_evidence"}
+    prior_written = {**base_case, "case_id": "case-old", "status": "ledger_written"}
+    sibling_open = {**base_case, "case_id": "case-other", "status": "waiting_settlement_evidence"}
+
+    assert _broker_settlement_case_identity_matches(
+        active_case, lifecycle_case=active_case, stock_futu_account_id="1001"
+    ) is True
+    assert _broker_settlement_case_identity_matches(
+        prior_written, lifecycle_case=active_case, stock_futu_account_id="1001"
+    ) is False
+    assert _broker_settlement_case_identity_matches(
+        sibling_open, lifecycle_case=active_case, stock_futu_account_id="1001"
+    ) is True
+
+    evidence = {
+        "account": "lx",
+        "symbol": "NVDA",
+        "option_type": "put",
+        "position_side": "short",
+        "strike": 100,
+        "expiration_ymd": "2026-12-18",
+        "futu_account_id": "1001",
+    }
+    matched_new = _matching_cases(
+        [prior_written, active_case],
+        evidence=evidence,
+        case_id=None,
+        preferred_case_id="case-new",
+        target_lot_id=None,
+    )
+    assert [item["case_id"] for item in matched_new] == ["case-new"]
+
+    matched_replay = _matching_cases(
+        [prior_written],
+        evidence=evidence,
+        case_id=None,
+        preferred_case_id="case-old",
+        target_lot_id=None,
+    )
+    assert [item["case_id"] for item in matched_replay] == ["case-old"]
+
+    matched_ambiguous = _matching_cases(
+        [prior_written, active_case, sibling_open],
+        evidence=evidence,
+        case_id=None,
+        preferred_case_id="case-new",
+        target_lot_id=None,
+    )
+    assert [item["case_id"] for item in matched_ambiguous] == ["case-new", "case-other"]

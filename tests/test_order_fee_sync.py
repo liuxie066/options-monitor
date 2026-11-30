@@ -1191,3 +1191,81 @@ def test_fee_recovery_round_robin_preserves_scope_and_retries_pending(tmp_path: 
         cursor = recovered["selection_cursor"]["after"]
     assert order_ids == ["order-1", "order-2", "order-1"]
     assert recover_order_fee_targets(repo, account="sy")["targets"] == []
+
+
+def test_run_fee_sync_cycle_preloads_ledger_once_for_multiple_targets(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from src.application.trades.auto_intake import _run_fee_sync_cycle
+
+    repo = _repo_with_bare_option_event(tmp_path)
+    event = TradeEvent.from_dict(repo.list_trade_events()[0])
+    repo.upsert_trade_event(replace(
+        event, event_id="event-2", lot_id="lot-2", event_time_ms=EVENT_MS + 1,
+        raw_payload={"side": "sell", "futu_account_id": "123", "order_id": "order-2"},
+    ))
+
+    trade_reads = 0
+    stock_reads = 0
+    orig_trade_events = repo.list_trade_events
+    orig_stock_events = repo.list_assigned_stock_events
+
+    def _count_trades(*args, **kwargs):
+        nonlocal trade_reads
+        trade_reads += 1
+        return orig_trade_events(*args, **kwargs)
+
+    def _count_stocks(*args, **kwargs):
+        nonlocal stock_reads
+        if kwargs.get("conn") is None:
+            stock_reads += 1
+        return orig_stock_events(*args, **kwargs)
+
+    monkeypatch.setattr(repo, "list_trade_events", _count_trades)
+    monkeypatch.setattr(repo, "list_assigned_stock_events", _count_stocks)
+
+    from src.application.trades import order_fee_sync as fee_sync_mod
+
+    select_preloaded: list[tuple[bool, bool]] = []
+    orig_select = fee_sync_mod._select_candidates
+
+    def _spy_select(*args, **kwargs):
+        select_preloaded.append((
+            kwargs.get("preloaded_trade_rows") is not None,
+            kwargs.get("preloaded_stock_rows") is not None,
+        ))
+        return orig_select(*args, **kwargs)
+
+    monkeypatch.setattr(fee_sync_mod, "_select_candidates", _spy_select)
+
+    class _EmptyProvider(_Provider):
+        def fetch_order_fees(self, **_kwargs):
+            return {}, {}
+
+    targets = [
+        ("富途", "lx", "123", "order-1"),
+        ("富途", "lx", "123", "order-2"),
+    ]
+    summary, receipts = _run_fee_sync_cycle(
+        repo=repo,
+        provider=_EmptyProvider(),
+        targets=targets,
+        apply_changes=False,
+        observed_at_ms=EVENT_MS + 10,
+    )
+    assert len(receipts) == 2
+    assert summary["failed_count"] == 0
+    assert trade_reads == 1
+    assert select_preloaded == [(True, True), (True, True)]
+
+    # Also verify preloaded rows still produce full actual observations when provider returns fees.
+    summary_actual, receipts_actual = _run_fee_sync_cycle(
+        repo=repo,
+        provider=_Provider(),
+        targets=targets,
+        apply_changes=True,
+        observed_at_ms=EVENT_MS + 20,
+    )
+    assert len(receipts_actual) == 2
+    assert summary_actual["failed_count"] == 0
+    assert summary_actual["actual_count"] == 2

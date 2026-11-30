@@ -736,19 +736,19 @@ def ordinary_attribution_decision(events: Sequence[Mapping[str, Any]], lot_id: s
 
 
 def confirmed_ordinary_lot_ids(trade_events: Sequence[Mapping[str, Any]]) -> set[str]:
-    """Exclude durable manual ordinary decisions, not inferred CC leg labels."""
+    """Exclude durable ordinary decisions (manual or verified rule), not inferred CC leg labels."""
     active = sorted(_active_trade_events(trade_events),
                     key=lambda row: (int(row.get("event_time_ms") or 0), str(row.get("event_id") or "")))
     candidates = {str(row.get("target_lot_id") or "") for row in active
                   if row.get("event_type") == "adjust"
                   and (row.get("raw_payload") or {}).get("attribution_action") == "ordinary"
-                  and (row.get("raw_payload") or {}).get("attribution_origin") == "manual"}
+                  and (row.get("raw_payload") or {}).get("attribution_origin") in {"manual", "rule"}}
     if not candidates:
         return set()
     accepted: set[str] = set()
     metadata = lot_strategy_metadata_from_trade_events(active, accepted_proof_event_ids=accepted)
     return {lot_id for lot_id in candidates if lot_id and ordinary_attribution_decision(
-        active, lot_id, metadata=metadata, accepted=accepted)}
+        active, lot_id, metadata=metadata, accepted=accepted, allow_rule=True)}
 
 
 def project_wheel_call_linkage_candidates(
