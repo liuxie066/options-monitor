@@ -4833,38 +4833,38 @@ def test_settlement_matching_requires_actual_integral_multiplier(multiplier):
             {"date": "2026-10-04", "type": "REST"},
             {"date": "2026-10-05", "type": "WHOLE"},
             {"date": "2026-10-06", "type": "TRADING"},
-        ], "2026-10-05T16:00:00+08:00", "2026-10-05T08:00:00+00:00"),
+        ], "2026-10-05T11:30:00+08:00", "2026-10-05T03:30:00+00:00"),
         ("HK", "2026-12-23", [
             {"date": "2026-12-24", "type": "MORNING"},
-        ], "2026-12-24T12:00:00+08:00", "2026-12-24T04:00:00+00:00"),
+        ], "2026-12-24T11:30:00+08:00", "2026-12-24T03:30:00+00:00"),
         ("HK", "2026-10-02", [
             {"date": "2026-10-05", "type": "AFTERNOON"},
-        ], "2026-10-05T16:00:00+08:00", "2026-10-05T08:00:00+00:00"),
+        ], "2026-10-05T15:00:00+08:00", "2026-10-05T07:00:00+00:00"),
         ("US", "2026-10-02", [
             {"date": "2026-10-05", "type": "TRADING"},
             {"date": "2026-10-06", "type": "TRADING"},
-        ], "2026-10-05T16:00:00-04:00", "2026-10-05T20:00:00+00:00"),
+        ], "2026-10-05T11:30:00-04:00", "2026-10-05T15:30:00+00:00"),
         ("HK", "2026-10-02", [
             {"date": "2026-10-05", "type": "REST"},
             {"date": "2026-10-06", "type": "TRADING"},
-        ], "2026-10-06T16:00:00+08:00", "2026-10-06T08:00:00+00:00"),
+        ], "2026-10-06T11:30:00+08:00", "2026-10-06T03:30:00+00:00"),
         ("US", "2026-09-04", [
             {"date": "2026-09-07", "type": "REST"},
             {"date": "2026-09-08", "type": "TRADING"},
-        ], "2026-09-08T16:00:00-04:00", "2026-09-08T20:00:00+00:00"),
+        ], "2026-09-08T11:30:00-04:00", "2026-09-08T15:30:00+00:00"),
         ("US", "2026-11-25", [
             {"date": "2026-11-26", "type": "REST"},
             {"date": "2026-11-27", "type": "MORNING"},
-        ], "2026-11-27T13:00:00-05:00", "2026-11-27T18:00:00+00:00"),
+        ], "2026-11-27T11:30:00-05:00", "2026-11-27T16:30:00+00:00"),
         ("US", "2026-10-30", [
             {"date": "2026-11-02", "type": "TRADING"},
-        ], "2026-11-02T16:00:00-05:00", "2026-11-02T21:00:00+00:00"),
+        ], "2026-11-02T11:30:00-05:00", "2026-11-02T16:30:00+00:00"),
         ("US", "2026-03-06", [
             {"date": "2026-03-09", "type": "TRADING"},
-        ], "2026-03-09T16:00:00-04:00", "2026-03-09T20:00:00+00:00"),
+        ], "2026-03-09T11:30:00-04:00", "2026-03-09T15:30:00+00:00"),
     ],
 )
-def test_expiry_wait_ends_at_next_market_trading_close(
+def test_expiry_wait_ends_at_next_market_trading_open_plus_two_hours(
     market, expiration, trading_days, expected_local, expected_utc,
 ):
     policy = build_lifecycle_timing_policy(
@@ -4920,7 +4920,7 @@ def test_next_day_boundary_collects_complete_evidence_and_resolves_once(tmp_path
         tmp_path, calendar_rows=calendar,
     )
     deadline_ms = int(
-        datetime(2026, 8, 24, 16, tzinfo=ZoneInfo("America/New_York")).timestamp() * 1000
+        datetime(2026, 8, 24, 11, 30, tzinfo=ZoneInfo("America/New_York")).timestamp() * 1000
     )
     assert policy["settlement_deadline_ms"] == deadline_ms
     case_id = str(case["case_id"])
@@ -4962,11 +4962,11 @@ def test_next_day_boundary_collects_complete_evidence_and_resolves_once(tmp_path
     assert repo.list_trade_events() == events
 
 
-def test_automatic_settlement_waits_until_next_day_close_then_confirms_once(tmp_path):
+def test_automatic_settlement_waits_until_next_day_open_plus_two_hours_then_confirms_once(tmp_path):
     repo, case, policy, _anchor_ms = _repo_with_pending_case(tmp_path)
     case_id = str(case["case_id"])
     deadline_ms = int(
-        datetime(2026, 8, 24, 16, tzinfo=ZoneInfo("America/New_York")).timestamp() * 1000
+        datetime(2026, 8, 24, 11, 30, tzinfo=ZoneInfo("America/New_York")).timestamp() * 1000
     )
     assert policy["settlement_deadline_ms"] == deadline_ms
     now_ms = deadline_ms - 1

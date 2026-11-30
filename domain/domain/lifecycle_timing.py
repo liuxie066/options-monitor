@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from datetime import date, datetime, time, timezone
+from datetime import date, datetime, time, timedelta, timezone
 from typing import Any, Iterable, Mapping
 from zoneinfo import ZoneInfo
 
@@ -11,6 +11,7 @@ TIMING_POLICY_SCHEMA = "lifecycle_timing_policy.v1"
 EFFECTIVE_TIMING_SCHEMA = "effective_lifecycle_timing.v3"
 PAIRING_WINDOW_MS = 15 * 60 * 1000
 EARLY_LIFECYCLE_STOCK_OPTION_WINDOW_MS = 5 * 60 * 1000
+SETTLEMENT_DEADLINE_OPEN_OFFSET_MINUTES = 120
 
 
 def stock_trade_near_option_event(option_trade_time_ms: int, stock_trade_time_ms: int) -> bool:
@@ -31,6 +32,7 @@ INSTRUMENT_POLICY_REGISTRY: dict[str, dict[str, Any]] = {
         "timezone": "America/New_York",
         "last_trade_session_close": "16:00:00",
         "half_trade_session_close": "13:00:00",
+        "settlement_deadline_open_offset_minutes": SETTLEMENT_DEADLINE_OPEN_OFFSET_MINUTES,
     },
     "HK:standard_equity_option": {
         "schema_version": INSTRUMENT_POLICY_SCHEMA,
@@ -42,8 +44,103 @@ INSTRUMENT_POLICY_REGISTRY: dict[str, dict[str, Any]] = {
         "timezone": "Asia/Hong_Kong",
         "last_trade_session_close": "16:00:00",
         "half_trade_session_close": "12:00:00",
+        "settlement_deadline_open_offset_minutes": SETTLEMENT_DEADLINE_OPEN_OFFSET_MINUTES,
     },
 }
+
+
+def settlement_deadline_for_trading_day(
+    *,
+    market: str,
+    trading_day_ymd: str,
+    session_type: str,
+) -> datetime:
+    """Return T+1 settlement gate at session open + 2h, capped at session close."""
+    market_value = str(market or "").strip().upper()
+    registry = INSTRUMENT_POLICY_REGISTRY.get(f"{market_value}:standard_equity_option")
+    if registry is None:
+        raise ValueError(f"unsupported lifecycle settlement market: {market_value}")
+    zone = ZoneInfo(str(registry["timezone"]))
+    trading_day = _session_calendar_date(trading_day_ymd)
+    session = str(session_type or "").strip().upper()
+    if session == "TRADING":
+        session = "WHOLE"
+    hours_by_session = _REGULAR_SESSION_HOURS.get(market_value, {})
+    intervals = hours_by_session.get(session)
+    if not intervals:
+        raise ValueError(f"unsupported settlement session type: {market_value}:{session}")
+    open_time = intervals[0][0]
+    close_time = intervals[-1][1]
+    offset_minutes = int(
+        registry.get("settlement_deadline_open_offset_minutes")
+        or SETTLEMENT_DEADLINE_OPEN_OFFSET_MINUTES
+    )
+    open_dt = datetime.combine(trading_day, open_time, tzinfo=zone)
+    close_dt = datetime.combine(trading_day, close_time, tzinfo=zone)
+    return min(open_dt + timedelta(minutes=offset_minutes), close_dt)
+
+
+def settlement_session_close_for_trading_day(
+    *,
+    market: str,
+    trading_day_ymd: str,
+    session_type: str,
+) -> datetime:
+    """Return T+1 market session close used as passive late-assignment guard upper bound."""
+    market_value = str(market or "").strip().upper()
+    registry = INSTRUMENT_POLICY_REGISTRY.get(f"{market_value}:standard_equity_option")
+    if registry is None:
+        raise ValueError(f"unsupported lifecycle settlement market: {market_value}")
+    zone = ZoneInfo(str(registry["timezone"]))
+    trading_day = _session_calendar_date(trading_day_ymd)
+    session = str(session_type or "").strip().upper()
+    if session == "TRADING":
+        session = "WHOLE"
+    hours_by_session = _REGULAR_SESSION_HOURS.get(market_value, {})
+    intervals = hours_by_session.get(session)
+    if not intervals:
+        raise ValueError(f"unsupported settlement session type: {market_value}:{session}")
+    return datetime.combine(trading_day, intervals[-1][1], tzinfo=zone)
+
+
+def late_assignment_guard_end_ms(
+    policy: Mapping[str, Any] | None,
+    *,
+    expiration_ymd: str | None = None,
+) -> int | None:
+    """Return T+1 market session close for passive late-assignment conflict detection."""
+    timing = dict(policy or {})
+    try:
+        deadline_ms = int(timing.get("settlement_deadline_ms") or 0)
+    except (TypeError, ValueError, OverflowError):
+        deadline_ms = 0
+    market = str(timing.get("market") or "").strip().upper()
+    exp_text = str(expiration_ymd or "").strip()
+    if market and exp_text and isinstance(timing.get("trading_days"), list):
+        try:
+            exp_date = date.fromisoformat(exp_text)
+            following = [
+                row
+                for row in timing.get("trading_days") or []
+                if isinstance(row, Mapping)
+                and str(row.get("date") or "").strip()
+                and date.fromisoformat(str(row.get("date")).strip()) > exp_date
+                and str(row.get("type") or "").strip().upper()
+                in {"WHOLE", "MORNING", "AFTERNOON", "TRADING"}
+            ]
+            if following:
+                first_day = min(following, key=lambda item: str(item["date"]))
+                close_dt = settlement_session_close_for_trading_day(
+                    market=market,
+                    trading_day_ymd=str(first_day["date"]).strip(),
+                    session_type=str(first_day["type"]).strip(),
+                )
+                return max(deadline_ms, int(close_dt.timestamp() * 1000))
+        except (TypeError, ValueError):
+            pass
+    if deadline_ms > 0:
+        return deadline_ms + 6 * 3_600_000
+    return None
 
 
 _REGULAR_SESSION_HOURS = {

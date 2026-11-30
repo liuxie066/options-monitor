@@ -1,16 +1,14 @@
 from __future__ import annotations
 
-from datetime import date, datetime, time
+from datetime import date, datetime
 from decimal import Decimal
 from typing import Any, Iterable
-from zoneinfo import ZoneInfo
 
 from domain.domain.lifecycle_timing import (
     TIMING_POLICY_SCHEMA, PAIRING_WINDOW_MS, canonical_hash, derive_effective_lifecycle_timing,
-    effective_last_trade_cutoff_ms,
+    effective_last_trade_cutoff_ms, settlement_deadline_for_trading_day,
 )
 from domain.domain.option_lifecycle import (
-    INSTRUMENT_POLICY_REGISTRY,
     MARKET_TIMEZONES,
     SUPPORTED_LAST_TRADE_SOURCES,
 )
@@ -81,17 +79,11 @@ def build_lifecycle_timing_policy(
     ]
     if not following:
         raise ValueError("next broker business day is unavailable")
-    timezone = ZoneInfo(timezone_name)
     next_day = following[0]
-    instrument_policy = INSTRUMENT_POLICY_REGISTRY[f"{market_value}:standard_equity_option"]
-    close_key = (
-        "half_trade_session_close" if next_day["type"] == "MORNING"
-        else "last_trade_session_close"
-    )
-    deadline_local = datetime.combine(
-        date.fromisoformat(next_day["date"]),
-        time.fromisoformat(str(instrument_policy[close_key])),
-        tzinfo=timezone,
+    deadline_local = settlement_deadline_for_trading_day(
+        market=market_value,
+        trading_day_ymd=next_day["date"],
+        session_type=next_day["type"],
     )
     calendar_hash = canonical_hash(normalized_days)
     return {

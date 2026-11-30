@@ -51,7 +51,7 @@ def test_pdd_friday_review_is_saturday_without_advancing_final_expiration_gate()
     effective = _effective(policy, received)
     assert effective["last_trade_cutoff_ms"] == _ms("2026-11-07T05:00:00+08:00")
     assert effective["review_after_ms"] == _ms("2026-11-07T13:36:49+08:00")
-    assert effective["settlement_deadline_ms"] == _ms("2026-11-10T05:00:00+08:00")
+    assert effective["settlement_deadline_ms"] == _ms("2026-11-10T00:30:00+08:00")
     assert effective["timing_policy_hash"] == canonical_hash(original)
     assert policy == original
 
@@ -124,7 +124,7 @@ def test_holiday_adjusted_contract_date_keeps_local_expiration_and_dst() -> None
     effective = _effective(policy, _ms("2026-04-03T08:00:00+08:00"))
     assert effective["last_trade_cutoff_ms"] == _ms("2026-04-03T04:00:00+08:00")
     assert effective["review_after_ms"] == _ms("2026-04-03T08:15:00+08:00")
-    assert effective["settlement_deadline_ms"] == _ms("2026-04-07T04:00:00+08:00")
+    assert effective["settlement_deadline_ms"] == _ms("2026-04-06T23:30:00+08:00")
 
 
 def test_old_local_attempt_wakes_before_final_deadline_and_keeps_repolling(
@@ -225,3 +225,84 @@ def test_early_incomplete_retry_is_bounded_only_before_final_deadline(after_dead
         case_scope_fingerprint_value="fixture", provider_input_scope_fingerprint_value="fixture",
     )
     assert updates["next_attempt_at_ms"] == (now + 5 * 60_000 if after_deadline else deadline)
+
+
+def test_legacy_persisted_policy_retains_frozen_close_deadline_in_effective_timing() -> None:
+    policy = _policy("HK", "2026-10-02", [
+        {"date": "2026-10-02", "type": "WHOLE"},
+        {"date": "2026-10-05", "type": "WHOLE"},
+    ])
+    assert policy["settlement_deadline_ms"] == _ms("2026-10-05T11:30:00+08:00")
+    legacy = deepcopy(policy)
+    legacy["settlement_deadline_ms"] = _ms("2026-10-05T16:00:00+08:00")
+    effective = _effective(legacy, _ms("2026-10-03T08:00:00+08:00"))
+    assert effective["settlement_deadline_ms"] == _ms("2026-10-05T16:00:00+08:00")
+    assert effective["timing_policy_hash"] == canonical_hash(legacy)
+
+
+@pytest.mark.parametrize(
+    ("stock_time_iso", "expected_reason"),
+    [
+        ("2026-08-24T14:00:00-04:00", "late_settlement_conflicts_with_expire_close"),
+        ("2026-08-24T11:00:00-04:00", "late_settlement_conflicts_with_expire_close"),
+        ("2026-08-26T14:00:00-04:00", "stock_settlement_outside_lifecycle_window"),
+    ],
+)
+def test_late_stock_settlement_after_expire_close_triggers_passive_guardrail(
+    tmp_path: Path, stock_time_iso: str, expected_reason: str,
+) -> None:
+    from src.application.trades.close_reason_reconciliation import reconcile_lifecycle_close_reason
+    from src.application.trades.lifecycle import resolve_lifecycle_trade_deal
+    from src.application.trades.normalizer import normalize_trade_deal
+    from src.application.trades.receipt import build_trade_intake_receipt_message
+
+    repo, case, policy, _anchor_ms = fixtures._repo_with_pending_case(tmp_path)
+    case_id = str(case["case_id"])
+    deadline_ms = int(policy["settlement_deadline_ms"])
+    assert deadline_ms == _ms("2026-08-24T11:30:00-04:00")
+    fixtures._bootstrap_current_decision_shadow(repo, now_ms=deadline_ms)
+    observation = fixtures._collect_broker_observation(
+        repo, lifecycle_case=case, case_id=case_id,
+        gateway=fixtures._Gateway(), now_ms=deadline_ms,
+    )
+    resolved = reconcile_lifecycle_close_reason(
+        repo, case_id=case_id, now_ms=deadline_ms,
+        observation=observation, apply_changes=True,
+    )
+    assert resolved["decision"]["close_reason"] == "expiration_no_settlement"
+
+    stock_time_ms = _ms(stock_time_iso)
+    deal = normalize_trade_deal(
+        {
+            "deal_id": f"late-stock-{stock_time_ms}",
+            "order_id": f"order-late-{stock_time_ms}",
+            "futu_account_id": "1001",
+            "environment": "REAL",
+            "code": "US.NVDA",
+            "trd_side": "BUY",
+            "qty": 100,
+            "price": 100.0,
+            "trade_time_ms": stock_time_ms,
+        },
+        futu_account_mapping={"1001": "lx"},
+        allow_opend_refresh=False,
+    )
+    resolution = resolve_lifecycle_trade_deal(
+        deal, repo=repo, apply_changes=True,
+    )
+    assert resolution is not None
+    assert resolution.handled is True
+    assert resolution.status == "unresolved"
+    assert resolution.reason == expected_reason
+    assert resolution.diagnostics["retryable"] is False
+    if expected_reason == "late_settlement_conflicts_with_expire_close":
+        if stock_time_ms > deadline_ms:
+            assert resolution.diagnostics["conflicting_case_id"] == case_id
+            assert resolution.diagnostics["conflicting_expire_close_event_id"]
+            assert resolution.diagnostics["late_assignment_after_expire_close"] is True
+        receipt = build_trade_intake_receipt_message(
+            deal={"account": "lx", "deal_id": "deal-late", "symbol": "NVDA", "side": "buy", "contracts": 100, "price": 100.0},
+            result={"status": "unresolved", "action": "lifecycle", "reason": expected_reason},
+            payload={"symbol": "NVDA", "side": "buy", "qty": 100, "price": 100.0},
+        )
+        assert "延迟正股交割成交" in receipt

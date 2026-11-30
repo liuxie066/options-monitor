@@ -25,6 +25,7 @@ from domain.domain.option_lifecycle import (
 )
 from domain.domain.lifecycle_timing import (
     EARLY_LIFECYCLE_STOCK_OPTION_WINDOW_MS,
+    late_assignment_guard_end_ms,
     stock_trade_near_option_event,
 )
 from domain.domain.trade_contract_identity import (
@@ -594,6 +595,37 @@ def _resolve_stock_settlement_evidence(
             ),
         )
     if not matching_case:
+        late_expire_match = _find_conflicting_expired_lifecycle_case(
+            repo,
+            stock_evidence=evidence,
+        )
+        if late_expire_match is not None:
+            late_case, conflict_event = late_expire_match
+            conflict_diagnostics = {
+                **diagnostics,
+                "matching_lifecycle_case": late_case,
+                "conflicting_case_id": str(late_case.get("case_id") or "").strip() or None,
+                "conflicting_expire_close_event_id": (
+                    str(conflict_event.get("event_id") or "").strip() or None
+                    if isinstance(conflict_event, dict)
+                    else None
+                ),
+                "late_assignment_after_expire_close": True,
+                "retryable": False,
+            }
+            return LifecycleTradeResolution(
+                handled=True,
+                status="unresolved",
+                action="lifecycle",
+                reason="late_settlement_conflicts_with_expire_close",
+                operations=[
+                    _lifecycle_operation(
+                        "stock_settlement_needs_review",
+                        conflict_diagnostics,
+                    )
+                ],
+                diagnostics=_attempt_diagnostics(conflict_diagnostics),
+            )
         related_case = _find_contract_related_option_case(
             repo,
             stock_evidence=evidence,
@@ -1721,6 +1753,89 @@ def _is_v2_lifecycle_case(case: dict[str, Any]) -> bool:
     )
 
 
+def _is_expired_no_settlement_case(repo: Any, case: dict[str, Any]) -> bool:
+    decision_type = str(case.get("decision_type") or "").strip().lower()
+    if decision_type == "expire_close":
+        return True
+    if decision_type in {"assignment", "exercise", "close", "trade_close"}:
+        return False
+    summary = case.get("derived_summary")
+    if isinstance(summary, dict):
+        close_reason = str(summary.get("close_reason") or "").strip().lower()
+        if close_reason == "expiration_no_settlement":
+            return True
+        if close_reason in {"assignment", "exercise", "trade_close", "close"}:
+            return False
+    return _find_conflicting_expire_close_event(repo, case) is not None
+
+
+def _find_conflicting_expired_lifecycle_case(
+    repo: Any,
+    *,
+    stock_evidence: dict[str, Any],
+) -> tuple[dict[str, Any], dict[str, Any] | None] | None:
+    list_fn = getattr(repo, "list_trade_lifecycle_cases", None)
+    if not callable(list_fn):
+        return None
+    stock_trade_time_ms = _stock_trade_time_ms(stock_evidence)
+    if stock_trade_time_ms <= 0:
+        return None
+    get_policy = getattr(repo, "get_trade_lifecycle_timing_policy", None)
+    for row in list_fn():
+        if not isinstance(row, dict):
+            continue
+        if str(row.get("status") or "").strip().lower() not in FINAL_STATUSES:
+            continue
+        if str(row.get("superseded_by_case_id") or "").strip():
+            continue
+        if normalize_account(row.get("account")) != normalize_account(stock_evidence.get("account")):
+            continue
+        if canonical_contract_symbol(row.get("symbol")) != canonical_contract_symbol(stock_evidence.get("symbol")):
+            continue
+        if not _stock_matches_lifecycle_contract_terms(row, stock_evidence, strict_price=True):
+            continue
+        if not _is_expired_no_settlement_case(repo, row):
+            continue
+        expiration_ymd = normalize_contract_expiration(row.get("expiration_ymd"))
+        try:
+            observation_start_ms = int(row.get("observation_start_ms") or 0)
+        except (TypeError, ValueError, OverflowError):
+            observation_start_ms = 0
+        if observation_start_ms > 0:
+            if stock_trade_time_ms < observation_start_ms:
+                continue
+        elif expiration_ymd and not _trade_time_on_or_after_expiration_ymd(
+            stock_trade_time_ms, expiration_ymd
+        ):
+            continue
+        case_id = str(row.get("case_id") or "").strip()
+        policy = (
+            get_policy(case_id)
+            if callable(get_policy) and case_id
+            else None
+        )
+        summary = row.get("derived_summary") if isinstance(row.get("derived_summary"), dict) else {}
+        policy_input = (
+            policy
+            if isinstance(policy, dict)
+            else {
+                **row,
+                "settlement_deadline_ms": (
+                    row.get("settlement_deadline_ms")
+                    or summary.get("settlement_deadline_ms")
+                ),
+            }
+        )
+        guard_end_ms = late_assignment_guard_end_ms(
+            policy_input,
+            expiration_ymd=expiration_ymd,
+        )
+        if guard_end_ms is None or stock_trade_time_ms > guard_end_ms:
+            continue
+        return dict(row), _find_conflicting_expire_close_event(repo, row)
+    return None
+
+
 def _find_conflicting_expire_close_event(repo: Any, case: dict[str, Any]) -> dict[str, Any] | None:
     list_events = getattr(repo, "list_trade_events", None)
     if not callable(list_events):
@@ -1729,10 +1844,28 @@ def _find_conflicting_expire_close_event(repo: Any, case: dict[str, Any]) -> dic
         rows = list_events()
     except Exception:
         return None
+    voided_ids = {
+        str(item.get("target_event_id") or "").strip()
+        for item in list(rows or [])
+        if isinstance(item, dict)
+        and str(item.get("event_type") or "").strip().lower() == "void"
+        and str(item.get("target_event_id") or "").strip()
+    }
+    case_id = str(case.get("case_id") or "").strip()
+    case_futu_account_id = str(case.get("futu_account_id") or "").strip()
     for event in reversed(list(rows or [])):
         if not isinstance(event, dict):
             continue
+        if str(event.get("event_id") or "").strip() in voided_ids:
+            continue
         if str(event.get("event_type") or "").strip().lower() != "expire_close":
+            continue
+        raw_payload = event.get("raw_payload") if isinstance(event.get("raw_payload"), dict) else {}
+        event_case_id = str(raw_payload.get("case_id") or "").strip()
+        if case_id and event_case_id and event_case_id != case_id:
+            continue
+        event_futu_account_id = str(raw_payload.get("futu_account_id") or "").strip()
+        if case_futu_account_id and event_futu_account_id and event_futu_account_id != case_futu_account_id:
             continue
         if normalize_account(event.get("account")) != normalize_account(case.get("account")):
             continue

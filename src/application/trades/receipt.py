@@ -1067,6 +1067,8 @@ def build_trade_intake_receipt_message(
                 "waiting_settlement_evidence": "结算信息尚未确认",
                 "ambiguous_assigned_stock_sale": "卖出对应的接货批次待确认",
                 "duplicate_deal_id": "该成交已处理，无需重复提交",
+                "late_settlement_conflicts_with_expire_close": "期权已按到期作废落账，但收到延迟正股交割成交，请核对是否被指派并人工更正",
+                "stock_settlement_outside_lifecycle_window": "正股交割成交超出期权交收窗口，需要人工核查",
             }.get(reason, "成交暂未记录，需要核查")))
     sections: list[tuple[str, list[str]]] = []
     if needs_lot_confirmation:
