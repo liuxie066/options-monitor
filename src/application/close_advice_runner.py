@@ -446,6 +446,25 @@ def _is_supported_short_option(pos: dict[str, Any]) -> bool:
     )
 
 
+def _is_fully_reserved_settlement_pending(pos: dict[str, Any]) -> bool:
+    if (
+        str(pos.get("lifecycle_state") or "").strip().lower() == "conflict"
+        or str(pos.get("reason_state") or "").strip().lower() == "conflict"
+    ):
+        return False
+    reserved_map = pos.get("reserved_contracts_by_lot")
+    if not isinstance(reserved_map, dict):
+        return False
+    lot_id = advice_position_key(pos)
+    if not lot_id:
+        return False
+    reserved = safe_int(reserved_map.get(lot_id)) or 0
+    contracts_open = safe_int(pos.get("contracts_open"))
+    if contracts_open is None:
+        contracts_open = safe_int(pos.get("contracts")) or 0
+    return contracts_open > 0 and reserved >= contracts_open
+
+
 def _position_lifecycle(
     pos: dict[str, Any],
     *,
@@ -459,6 +478,8 @@ def _position_lifecycle(
     except ValueError:
         return "unknown", None
     dte = (exp_date - business_date).days
+    if _is_fully_reserved_settlement_pending(pos):
+        return "settlement_pending", dte
     if dte < 0:
         return "expired_open", dte
     if dte == 0:
@@ -747,11 +768,13 @@ def _lifecycle_not_evaluable_row(
     lifecycle_state: str,
 ) -> dict[str, Any]:
     reasons = {
+        "settlement_pending": "持仓已有待确认的交割或行权平仓预留，等待结算核验；当前不请求常规平仓报价",
         "expiry_day": "持仓已到到期日，已离开提前止盈窗口，当前不请求常规平仓报价",
         "expired_open": "持仓到期日已过但仍标记为 open，需要先核对持仓生命周期；当前不请求行情",
         "unknown": "持仓缺少可解析到期日，当前无法确定生命周期或评估平仓建议",
     }
     flags = {
+        "settlement_pending": "option_close_settlement_pending",
         "expiry_day": "expiry_day_lifecycle",
         "expired_open": "expired_position_marked_open",
         "unknown": "missing_expiration",

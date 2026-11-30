@@ -1054,3 +1054,31 @@ def test_assignment_context_uses_all_brokers_but_capacity_stays_futu():
     assert {row["broker"] for row in ctx["assignment_positions"]} == {"富途", "银行"}
     assert {row["account"] for row in ctx["assignment_positions"]} == {"lx"}
     assert {row["broker"] for row in ctx["open_positions_min"]} == {"富途"}
+
+
+def test_assignment_positions_includes_cause_pending_short_put(monkeypatch: pytest.MonkeyPatch):
+    lot = _lot(record_id="put-pending-close", status="closed", contracts=2, contracts_open=0, contracts_closed=2)
+    monkeypatch.setattr(
+        "src.application.ledger.position_context.build_lifecycle_read_models_from_decision_snapshot",
+        lambda *_args, **_kwargs: {
+            "put-pending-close": {
+                "lifecycle_state": "settlement_pending",
+                "reason_state": "cause_pending",
+                "closure_fact": "option_leg_closed",
+                "reserved_contracts_by_lot": {"put-pending-close": 0},
+                "pending_close_contracts_by_lot": {"put-pending-close": 2},
+            }
+        },
+    )
+    snapshot = {
+        "snapshot_status": "trusted",
+        "normalized_account": "lx",
+        "account_position_lots": [lot],
+    }
+    ctx = build_context([lot], broker="富途", account="lx", decision_snapshot=snapshot)
+    assert len(ctx["assignment_positions"]) == 1
+    row = ctx["assignment_positions"][0]
+    assert row["lot_id"] == "put-pending-close"
+    assert row["status"] == "open"
+    assert row["contracts_open"] == 2
+    assert row["reason_state"] == "cause_pending"

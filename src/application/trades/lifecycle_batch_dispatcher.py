@@ -176,6 +176,7 @@ class LifecycleReceiptBatchDispatcher:
         self._log_fn = log_fn
         self._authorize_account = authorize_account
         self._stop_event = threading.Event()
+        self._wake_event = threading.Event()
         self._state_lock = threading.Lock()
         self._poll_lock = threading.Lock()
         self._thread: threading.Thread | None = None
@@ -303,8 +304,12 @@ class LifecycleReceiptBatchDispatcher:
             )
         return result
 
+    def wakeup(self) -> None:
+        self._wake_event.set()
+
     def close(self, *, timeout_sec: float | None = None) -> None:
         self._stop_event.set()
+        self._wake_event.set()
         with self._state_lock:
             thread = self._thread
             if thread is None:
@@ -348,9 +353,11 @@ class LifecycleReceiptBatchDispatcher:
     def _run(self) -> None:
         try:
             while not self._stop_event.is_set():
+                self._wake_event.clear()
                 self.run_once()
-                if self._stop_event.wait(self._poll_interval_sec):
+                if self._stop_event.is_set():
                     break
+                self._wake_event.wait(self._poll_interval_sec)
         finally:
             with self._state_lock:
                 self._state.update(

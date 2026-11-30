@@ -244,3 +244,176 @@ def test_new_competing_fill_invalidates_previous_unique_target_preview(tmp_path,
             expected_input_hash=preview["input_hash"], request_id="fixture:old-preview", actor="fixture:rule",
             combo_evidence=EVIDENCE, capacity_observation=observation, combo_mode="confirm")
     assert read_trade_attribution_snapshot(repo, account="lx", market="hk") == before
+
+
+def test_rule_settled_ordinary_call_not_reopened_when_unrelated_wheel_branch_later_releases(
+    tmp_path, monkeypatch,
+):
+    from dataclasses import replace
+
+    from domain.domain.ledger import TradeEvent
+    from src.application.ledger.api import ordinary_attribution_window
+    from src.application.ledger.writer import persist_trade_event_objects_atomically
+    from src.application.wheel.read_model import build_wheel_read_model
+
+    repo, config, branches, fifth_execution, _ = _occupied_scope(tmp_path, monkeypatch)
+    # Link the 5th branch so all 5 Wheel branches are full before the ordinary Call arrives.
+    preview_fifth = next(
+        row for row in _view(repo, config, observation=_observation(repo))["rows"]
+        if row["execution_key"] == fifth_execution
+    )
+    attribution.apply_trade_attribution(
+        repo, account="lx", market="hk", config=config,
+        execution_key=fifth_execution, candidate_id="wheel:" + branches[-1],
+        expected_input_hash=preview_fifth["input_hash"], request_id="fixture:fifth",
+        actor="fixture:rule", combo_evidence=EVIDENCE,
+        capacity_observation=_observation(repo), combo_mode="confirm",
+    )
+    fifth_open = next(
+        row for row in repo.list_trade_events()
+        if row["event_type"] == "open"
+        and (row.get("raw_payload") or {}).get("execution_id") == fifth_execution
+    )
+
+    # Ingest an unrelated 6th ordinary Call while all 5 branches are full.
+    ordinary_fill_ms = _ms("2026-10-06T07:35:00Z")
+    ordinary_payload = _call_payload(deal_id="ordinary-call", contracts=1)
+    ordinary_payload["occurred_at_utc"] = "2026-10-06T07:35:00Z"
+    ordinary_payload["instrument_ref"].update(strike="85", expiration_ymd="2026-12-30")
+    ordinary_execution = execution_identity_from_input(ordinary_payload)
+    receipt = _process_payload(
+        ordinary_payload, repo=repo, state_path=tmp_path / "state.json",
+        audit_path=tmp_path / "audit.jsonl", account_mapping={"1001": "lx"},
+        futu_account_ids=["1001"], apply_changes=True, host="127.0.0.1", port=11111,
+        allow_external_lookup=False, config=config, runtime_root=tmp_path,
+    )
+    assert receipt["status"] == "applied", receipt
+
+    # Settle the 6th Call as rule-origin ordinary after market day end.
+    day_start, day_end = ordinary_attribution_window({
+        "contract_key": {"underlying_symbol": "3690.HK"},
+        "event_time_ms": ordinary_fill_ms,
+    })
+    settle_ms = day_end + 60_000
+    monkeypatch.setattr(attribution.time, "time", lambda: settle_ms / 1000)
+    obs = _observation(repo, now_ms=settle_ms)
+    # Add 500 extra free stock shares so broker shares cover all 6 Calls (3000 shares).
+    obs["portfolio"]["position_snapshot_input"]["rows"][0]["quantity"] = "3000"
+    obs["portfolio"]["position_snapshot_input"]["rows"][0]["qty"] = 3000
+    scope = {"broker_id": "futu", "external_account_id": "1001", "environment": "REAL", "account": "lx"}
+    day_execs = [
+        (row.get("raw_payload") or {}).get("execution_input")
+        for row in repo.list_trade_events()
+        if row["event_type"] == "open" and day_start <= int(row["event_time_ms"]) < day_end
+    ]
+    orders = {
+        "scope": scope, "retcode": 0, "coverage_complete": True, "pagination_complete": True,
+        "rows": [
+            {
+                "order_id": item["external_order_id"],
+                "status": "terminal_with_fill",
+                "dealt_qty": str(item["quantity"]),
+                "created_at_ms": ordinary_fill_ms,
+            }
+            for item in day_execs
+        ],
+    }
+    history = {
+        "dataset": "executions", "request_id": "source-query", "trd_env": "REAL",
+        "window_start_utc": datetime.fromtimestamp(day_start / 1000, timezone.utc).isoformat(),
+        "window_end_utc": datetime.fromtimestamp(settle_ms / 1000, timezone.utc).isoformat(),
+        "account_results": [{
+            "futu_account_id": "1001", "trd_env": "REAL", "coverage_status": "complete",
+            "coverage_complete": True, "pagination_complete": True,
+            "row_count": len(day_execs), "accepted_row_count": len(day_execs),
+            "covered_start_utc": datetime.fromtimestamp(day_start / 1000, timezone.utc).isoformat(),
+            "covered_end_utc": datetime.fromtimestamp(settle_ms / 1000, timezone.utc).isoformat(),
+        }],
+    }
+    obs["ordinary_evidence"] = {
+        "scope": scope, "window_start_ms": day_start, "window_end_ms": settle_ms,
+        "observed_at_ms": settle_ms, "history": history, "executions": day_execs,
+        "current_orders": deepcopy(orders), "history_orders": deepcopy(orders),
+    }
+    preview_ord = next(
+        row for row in _view(repo, config, now_ms=settle_ms, observation=obs)["rows"]
+        if row["execution_key"] == ordinary_execution
+    )
+    assert preview_ord["selected_candidate_id"] == "ordinary", preview_ord
+    applied = attribution.apply_trade_attribution(
+        repo, account="lx", market="hk", config=config,
+        execution_key=ordinary_execution, candidate_id="ordinary",
+        expected_input_hash=preview_ord["input_hash"],
+        request_id="rule:ordinary-call", actor="trade_intake:attribution_rule",
+        combo_evidence=EVIDENCE, capacity_observation=obs, combo_mode="confirm",
+    )
+    assert applied["status"] == "ordinary" and applied["origin"] == "rule"
+
+    # Weeks later, close the 5th Wheel branch's Call, freeing 500 shares on branches[-1].
+    close_ms = settle_ms + 7 * 86_400_000
+    monkeypatch.setattr(attribution.time, "time", lambda: close_ms / 1000)
+    fifth_event = TradeEvent.from_dict(fifth_open)
+    close_event = replace(
+        fifth_event,
+        event_id="close-fifth-wheel-call",
+        event_type="close",
+        event_time_ms=close_ms,
+        target_lot_id=fifth_event.lot_id,
+        target_event_id=None,
+        raw_payload={"side": "buy"},
+    )
+    persist_trade_event_objects_atomically(repo, [close_event])
+
+    after_obs = _observation(repo, now_ms=close_ms + 1000)
+    after_obs["portfolio"]["position_snapshot_input"]["rows"][0]["quantity"] = "3000"
+    after_obs["portfolio"]["position_snapshot_input"]["rows"][0]["qty"] = 3000
+    after_view = _view(repo, config, now_ms=close_ms + 1000, observation=after_obs)
+    ordinary_row = next(
+        row for row in after_view["rows"] if row["execution_key"] == ordinary_execution
+    )
+    assert ordinary_row["status"] == "ordinary", ordinary_row
+    assert ordinary_row["origin"] == "rule"
+    assert ordinary_row["candidate_ids"] == []
+
+    # Freed Wheel branch must enter ready, not linkage_unresolved, while rule ordinary stands.
+    wheel_after = build_wheel_read_model(repo, "lx", close_ms + 1000, market="hk")
+    freed = next(b for b in wheel_after["wheel_branches"] if b["wheel_branch_id"] == branches[-1])
+    assert freed["phase"] == "ready", freed
+    assert wheel_after["linkage_candidates"] == []
+
+    # Even when a new unlinked Call arrives on the freed branch (making it temporarily
+    # linkage_unresolved), the older rule-settled ordinary Call must NOT reopen or compete.
+    new_call_ms = close_ms + 1500
+    monkeypatch.setattr(attribution.time, "time", lambda: new_call_ms / 1000)
+    new_call_exec, _ = _ingest(
+        repo, config, tmp_path, deal_id="new-wheel-call",
+        occurred_at=datetime.fromtimestamp(new_call_ms / 1000, timezone.utc).isoformat(),
+    )
+    obs_with_new = _observation(repo, now_ms=new_call_ms + 100)
+    obs_with_new["portfolio"]["position_snapshot_input"]["rows"][0]["quantity"] = "3000"
+    obs_with_new["portfolio"]["position_snapshot_input"]["rows"][0]["qty"] = 3000
+    view_with_new = _view(repo, config, now_ms=new_call_ms + 100, observation=obs_with_new)
+    ordinary_still = next(
+        row for row in view_with_new["rows"] if row["execution_key"] == ordinary_execution
+    )
+    new_call_row = next(
+        row for row in view_with_new["rows"] if row["execution_key"] == new_call_exec
+    )
+    assert ordinary_still["status"] == "ordinary", ordinary_still
+    assert ordinary_still["candidate_ids"] == []
+    assert new_call_row["selected_candidate_id"] == "wheel:" + branches[-1], new_call_row
+
+    # Voiding the rule ordinary proof must restore linkage_unresolved on the freed branch.
+    proof = next(
+        TradeEvent.from_dict(row) for row in repo.list_trade_events()
+        if row["event_type"] == "adjust"
+        and (row.get("raw_payload") or {}).get("attribution_action") == "ordinary"
+    )
+    void_ms = close_ms + 2000
+    persist_trade_event_objects_atomically(repo, [replace(
+        proof, event_id="void-rule-ordinary", event_type="void",
+        event_time_ms=void_ms, target_lot_id=None, target_event_id=proof.event_id, raw_payload={},
+    )])
+    wheel_restored = build_wheel_read_model(repo, "lx", void_ms + 1, market="hk")
+    freed_restored = next(b for b in wheel_restored["wheel_branches"] if b["wheel_branch_id"] == branches[-1])
+    assert freed_restored["phase"] == "linkage_unresolved", freed_restored

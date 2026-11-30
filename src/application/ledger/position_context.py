@@ -153,6 +153,62 @@ def _rate_value(rates_map: JsonDict, key: str) -> float | None:
         return None
 
 
+def _build_assignment_positions(
+    records: list[JsonDict],
+    *,
+    account_norm: str | None,
+    observed_at_dt: datetime,
+    lifecycle_by_lot: dict[str, dict[str, Any]],
+    snapshot_lots_by_id: dict[str, RiskPositionView],
+) -> list[JsonDict]:
+    rows: list[JsonDict] = []
+    for raw in records:
+        view = position_lot_risk_view(raw)
+        if (
+            normalize_account(view.account) != account_norm
+            or view.side != "short"
+            or view.option_type not in {"put", "call"}
+        ):
+            continue
+        lifecycle = lifecycle_by_lot.get(view.lot_id)
+        snapshot_lot = snapshot_lots_by_id.get(view.lot_id)
+        lifecycle_bound = bool(
+            lifecycle
+            and snapshot_lot is not None
+            and snapshot_lot.fields == {
+                key: value for key, value in view.fields.items()
+                if key not in STRATEGY_METADATA_KEYS
+            }
+        )
+        reserved = (
+            int((lifecycle.get("reserved_contracts_by_lot") or {}).get(view.lot_id, 0))
+            if lifecycle_bound else 0
+        )
+        pending_close = (
+            int((lifecycle.get("pending_close_contracts_by_lot") or {}).get(view.lot_id, 0))
+            if lifecycle_bound else 0
+        )
+        pending_put_contracts = (
+            reserved + pending_close
+            if view.side == "short" and view.option_type == "put"
+            else 0
+        )
+        if not view.is_open and not pending_put_contracts:
+            continue
+        row = view.as_open_position_min(
+            as_of_date=expiration_market_date(
+                observed_at_dt, symbol_market(view.canonical_underlying_symbol)
+            )
+        )
+        if pending_put_contracts:
+            contracts_open = int(view.contracts_open or 0) if view.is_open else 0
+            row["contracts_open"] = max(contracts_open, reserved) + pending_close
+        if lifecycle is not None:
+            row.update(lifecycle)
+        rows.append(row)
+    return rows
+
+
 def build_position_risk_context(
     records: list[JsonDict],
     broker: str,
@@ -413,14 +469,13 @@ def build_position_risk_context(
             selected_items, snapshot=decision_snapshot, lifecycle_by_lot=lifecycle_by_lot,
             account=account_norm, broker=broker_norm,
         ),
-        "assignment_positions": [
-            {**view.as_open_position_min(as_of_date=expiration_market_date(observed_at_dt, symbol_market(view.canonical_underlying_symbol))),
-             **dict(lifecycle_by_lot.get(view.lot_id) or {})}
-            for raw in records
-            if (view := position_lot_risk_view(raw)).is_open
-            and normalize_account(view.account) == account_norm
-            and view.side == "short" and view.option_type in {"put", "call"}
-        ],
+        "assignment_positions": _build_assignment_positions(
+            records,
+            account_norm=account_norm,
+            observed_at_dt=observed_at_dt,
+            lifecycle_by_lot=lifecycle_by_lot,
+            snapshot_lots_by_id=snapshot_lots_by_id,
+        ),
         "combo_yield_groups": build_option_group_inventory(
             [
                 {

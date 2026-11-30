@@ -3954,7 +3954,22 @@ def _run_fee_sync_cycle(
     enqueued_times: Mapping[tuple[str, str, str, str], ClockSample] | None = None,
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     receipts: list[dict[str, Any]] = []
-    for target in sorted(set(targets)):
+    unique_targets = sorted(set(targets))
+    preloaded_kwargs: dict[str, Any] = {}
+    if sync_fn is sync_order_fees and len(unique_targets) > 1:
+        candidate_repo = getattr(repo, "primary_repo", repo)
+        if (
+            callable(getattr(candidate_repo, "list_trade_events", None))
+            and callable(getattr(candidate_repo, "list_assigned_stock_events", None))
+        ):
+            try:
+                preloaded_kwargs = {
+                    "preloaded_trade_rows": list(candidate_repo.list_trade_events()),
+                    "preloaded_stock_rows": list(candidate_repo.list_assigned_stock_events()),
+                }
+            except Exception:
+                preloaded_kwargs = {}
+    for target in unique_targets:
         queued = (enqueued_times or {}).get(target)
         timing: dict[str, Any] = {
             "queue_source": "enqueue" if queued is not None else "recovery",
@@ -3974,6 +3989,7 @@ def _run_fee_sync_cycle(
                     observed_at_ms=int(observed_at_ms),
                     target_identity=target,
                     timing=timing,
+                    **preloaded_kwargs,
                 )
         except Exception as exc:
             receipt = {
