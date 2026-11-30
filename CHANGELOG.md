@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+## 4.6.77 - 2026-11-30
+
+### Improvements
+- 到期无交割确认截点（`settlement_deadline_ms`）调整为 T+1 市场交易日开盘后 2 小时（不晚于当日收盘：HK/US 全日与早盘半日市为当地 11:30，HK 仅午盘为 15:00 HKT，不增加额外主动查询），并保留已持久化旧策略与 `timing_policy_hash` 不变；同步在正股成交监听侧补充 `expire_close` 后至 T+1 收盘前的被动延迟指派冲突护栏（`late_settlement_conflicts_with_expire_close`）与中文回执说明。
+
+### Bug Fixes
+- 加固期权平仓监听、归属与决策链路：已规则结案的普通 Short Call 不再因无关满载 Wheel 分支日后释放额度而被回溯重开或触发 `linkage_unresolved`；补齐日报多分支备兑交割分配与锁股重叠中文文案及缺口摘要；OpenD 交易日历瞬时故障在到期对账恢复后自动补绑并清理遗留 `needs_review`；同合约重开匹配忽略历史已终结 `ledger_written` 案例；风控指派持仓纳入 `cause_pending` Short Put、提前行权全额预留持仓不再请求常规平仓报价，并优化回补/解析/多单费用同步吞吐与事件驱动派发唤醒。
+
 ## 4.6.76 - 2026-11-28
 
 ### Improvements
