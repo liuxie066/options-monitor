@@ -13,7 +13,7 @@ Limitations: this captures Python import edges only. It does not see dynamic imp
 ## Summary
 
 - Python files scanned: 1629 (`src`: 645, `domain`: 102, `scripts`: 36, `tests`: 842)
-- Internal import edges: 14867 total, 4870 production/script edges excluding tests
+- Internal import edges: 14868 total, 4871 production/script edges excluding tests
 - Parse errors: 0
 - Boundary guard status: **PASS**
 - Production module cycles: 0
@@ -203,7 +203,7 @@ Package-level cycles are expected to be noisier because many flat `src.applicati
 | src.infrastructure.io_utils | 63 |
 | src.application.runtime_paths | 60 |
 | domain.domain.ledger.position_fields | 55 |
-| src.application.plugin_runtime | 53 |
+| src.application.plugin_runtime | 54 |
 | src.infrastructure.futu_gateway | 49 |
 | domain.domain.trade_execution | 43 |
 

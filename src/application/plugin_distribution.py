@@ -247,6 +247,36 @@ def _validate_import(root: Path, staged: Path, plugin_id: str, *, python_executa
         raise ValueError("plugin import validation failed; installation was not changed" + guidance)
 
 
+def _precompile_staged_plugin(
+    root: Path,
+    staged: Path,
+    target: Path,
+    *,
+    python_executable: Path | None = None,
+) -> None:
+    """Pre-compile staged plugin and dependency bytecode with target Python before atomic publish."""
+    compile_targets = [(str(staged / "site"), str(target / "site"), True)]
+    if (staged / "dependencies").is_dir():
+        compile_targets.append((str(staged / "dependencies"), str(target / "dependencies"), False))
+    script = (
+        "import compileall,json,sys\n"
+        "sys.dont_write_bytecode=True\n"
+        "for staged_dir,final_dir,strict in json.loads(sys.argv[2]):\n"
+        "    ok=compileall.compile_dir(staged_dir,ddir=final_dir,quiet=2)\n"
+        "    if strict and not ok:\n"
+        "        raise RuntimeError('plugin bytecode precompilation failed: '+staged_dir)\n"
+    )
+    try:
+        result = subprocess.run(
+            [str(python_executable or sys.executable), "-I", "-c", script, str(root), json.dumps(compile_targets)],
+            capture_output=True, text=True, timeout=120,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise ValueError("plugin bytecode precompilation timed out; installation was not changed") from exc
+    if result.returncode:
+        raise ValueError("plugin bytecode precompilation failed; installation was not changed")
+
+
 def install_plugin(plugin_id: str, *, repo_root: Path | None = None, confirm: bool = False,
                    python_executable: Path | None = None, asset_dir: Path | None = None,
                    previous_repo_root: Path | None = None) -> dict:
@@ -313,6 +343,7 @@ def install_plugin(plugin_id: str, *, repo_root: Path | None = None, confirm: bo
                     record["dependency_files"] = dependency_files
                 (staged / "receipt.json").write_text(json.dumps(record, ensure_ascii=False, indent=2) + "\n")
                 _validate_import(root, staged, plugin_id, python_executable=python_executable)
+                _precompile_staged_plugin(root, staged, target, python_executable=python_executable)
                 staged.rename(target)
             read_managed_plugin(root, plugin_id)
         return {**preview, "status": "installed", "changed": True, "restart_required": True}

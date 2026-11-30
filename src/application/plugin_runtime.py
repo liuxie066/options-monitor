@@ -112,13 +112,44 @@ def _validate_inventory(site: Path, files: dict, *, dependency_tree: bool = Fals
             raise ValueError("plugin links are forbidden")
         if path.is_file():
             relative = path.relative_to(site)
-            if relative.as_posix() not in files and not _listed_source_bytecode(relative, files):
+            if relative.as_posix() not in files and not is_listed_source_bytecode(relative, files):
                 raise ValueError("unlisted plugin file")
 
 
-def _listed_source_bytecode(path: Path, files: dict) -> bool:
-    source = path.parent.parent / (path.name.split(".")[0] + ".py")
-    return path.parent.name == "__pycache__" and path.suffix == ".pyc" and source.as_posix() in files
+_ATOMIC_BYTECODE_TEMP_SUFFIX_RE = re.compile(r"\.[0-9]+")
+
+
+def _listed_source_bytecode_temp(path: Path, files: dict) -> bool:
+    """Match CPython's atomic bytecode write temp file (__pycache__/<stem>.*.pyc.<id>)."""
+    if path.parent.name != "__pycache__":
+        return False
+    suffixes = path.suffixes
+    if (len(suffixes) < 2 or suffixes[-2] != ".pyc"
+            or not _ATOMIC_BYTECODE_TEMP_SUFFIX_RE.fullmatch(suffixes[-1])):
+        return False
+    stem = path.name.split(".", 1)[0]
+    if not stem:
+        return False
+    source = path.parent.parent / f"{stem}.py"
+    return source.as_posix() in files
+
+
+def is_listed_source_bytecode(path: Path, files: dict) -> bool:
+    """Return True only for bytecode (or in-flight atomic temp bytecode) of a listed .py file."""
+    if path.parent.name != "__pycache__":
+        return False
+    stem = path.name.split(".", 1)[0]
+    if not stem:
+        return False
+    source = path.parent.parent / f"{stem}.py"
+    if source.as_posix() not in files:
+        return False
+    if path.suffix == ".pyc":
+        return True
+    return _listed_source_bytecode_temp(path, files)
+
+
+_listed_source_bytecode = is_listed_source_bytecode
 
 
 def _validate_dependency_files(site: Path, files: dict) -> None:
@@ -127,13 +158,24 @@ def _validate_dependency_files(site: Path, files: dict) -> None:
     # components do not need to be resolved again for every SDK file.
     for directory, dirs, filenames, dir_fd in os.fwalk(site, follow_symlinks=False):
         relative_dir = os.path.relpath(directory, site)
-        for name in [*dirs, *filenames]:
+        for name in dirs:
             mode = os.stat(name, dir_fd=dir_fd, follow_symlinks=False).st_mode
+            if stat.S_ISLNK(mode):
+                raise ValueError("plugin links are forbidden")
+        for name in filenames:
+            relative_name = name if relative_dir == "." else f"{relative_dir}/{name}"
+            try:
+                mode = os.stat(name, dir_fd=dir_fd, follow_symlinks=False).st_mode
+            except FileNotFoundError:
+                # Concurrent Python imports write __pycache__/*.pyc.<id> atomically
+                # and rename them away between scandir() and stat().
+                if _listed_source_bytecode_temp(Path(relative_name), files):
+                    continue
+                raise
             if stat.S_ISLNK(mode):
                 raise ValueError("plugin links are forbidden")
             if not stat.S_ISREG(mode):
                 continue
-            relative_name = name if relative_dir == "." else f"{relative_dir}/{name}"
             digest = files.get(relative_name)
             if digest is not None:
                 fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=dir_fd)
@@ -142,7 +184,7 @@ def _validate_dependency_files(site: Path, files: dict) -> None:
                         raise ValueError("plugin file inventory mismatch")
                 found += 1
                 continue
-            if not _listed_source_bytecode(Path(relative_name), files):
+            if not is_listed_source_bytecode(Path(relative_name), files):
                 raise ValueError("unlisted plugin file")
     if found != len(files):
         raise ValueError("plugin file inventory mismatch")

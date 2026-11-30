@@ -16,6 +16,8 @@ import tempfile
 from pathlib import Path
 from urllib.request import Request, urlopen
 
+from src.application.plugin_runtime import is_listed_source_bytecode
+
 REPOSITORY = "liuxie066/options-monitor"
 MANIFEST = "om.runtime.json"
 PYTHON = "runtime/python/bin/python3"
@@ -101,10 +103,9 @@ def load_manifest(root: Path, *, expected_tag: str | None = None,
                 if path.is_symlink():
                     raise RuntimeBundleError("bundle links are forbidden")
                 if path.is_file():
-                    name = path.relative_to(root).as_posix()
-                    source = path.parent.parent / (path.name.split(".")[0] + ".py")
-                    cached_source = (path.parent.name == "__pycache__" and path.suffix == ".pyc"
-                                     and source.relative_to(root).as_posix() in files)
+                    relative = path.relative_to(root)
+                    name = relative.as_posix()
+                    cached_source = is_listed_source_bytecode(relative, files)
                     if name != MANIFEST and name not in files and not cached_source:
                         raise RuntimeBundleError(f"unlisted bundle file: {name}")
     except (OSError, KeyError, TypeError, json.JSONDecodeError) as exc:

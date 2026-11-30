@@ -70,6 +70,112 @@ def test_runtime_inventory_walk_checks_every_file_and_rejects_links(tmp_path, da
         runtime._validate_inventory(site, inventory, dependency_tree=True)
 
 
+@pytest.mark.parametrize("dependency_tree", [False, True])
+@pytest.mark.parametrize("case", [
+    "atomic_temp",
+    "atomic_opt_temp",
+    "top_level_atomic_temp",
+    "unlisted_atomic_temp",
+    "non_numeric_suffix",
+    "nested_suffix",
+    "outside_pycache",
+    "temp_symlink",
+])
+def test_runtime_inventory_atomic_bytecode_temp_rules(tmp_path, dependency_tree, case):
+    site = tmp_path / "site"
+    package = site / "sdk"
+    bytecode = package / "__pycache__"
+    bytecode.mkdir(parents=True)
+    source = package / "module.py"
+    source.write_bytes(b"source")
+    top = site / "top.py"
+    top.write_bytes(b"top")
+    inventory = {
+        "sdk/module.py": hashlib.sha256(b"source").hexdigest(),
+        "top.py": hashlib.sha256(b"top").hexdigest(),
+    }
+    if case == "atomic_temp":
+        (bytecode / "module.cpython-312.pyc.140123456789").write_bytes(b"partial")
+        runtime._validate_inventory(site, inventory, dependency_tree=dependency_tree)
+        return
+    if case == "atomic_opt_temp":
+        (bytecode / "module.cpython-312.opt-1.pyc.140123456789").write_bytes(b"partial")
+        runtime._validate_inventory(site, inventory, dependency_tree=dependency_tree)
+        return
+    if case == "top_level_atomic_temp":
+        top_cache = site / "__pycache__"
+        top_cache.mkdir()
+        (top_cache / "top.cpython-312.pyc.98765").write_bytes(b"partial")
+        runtime._validate_inventory(site, inventory, dependency_tree=dependency_tree)
+        return
+    if case == "unlisted_atomic_temp":
+        (bytecode / "other.cpython-312.pyc.140123456789").write_bytes(b"")
+    elif case == "non_numeric_suffix":
+        (bytecode / "module.cpython-312.pyc.evil").write_bytes(b"")
+    elif case == "nested_suffix":
+        (bytecode / "module.cpython-312.pyc.140123456789.py").write_bytes(b"")
+    elif case == "outside_pycache":
+        (package / "module.cpython-312.pyc.140123456789").write_bytes(b"")
+    elif case == "temp_symlink":
+        outside = tmp_path / "outside.pyc"
+        outside.write_bytes(b"cache")
+        (bytecode / "module.cpython-312.pyc.140123456789").symlink_to(outside)
+    with pytest.raises(ValueError):
+        runtime._validate_inventory(site, inventory, dependency_tree=dependency_tree)
+
+
+@pytest.mark.parametrize("vanishing", ["listed_temp", "unlisted_temp", "listed_source"])
+def test_runtime_inventory_vanishing_file_during_dependency_walk(tmp_path, monkeypatch, vanishing):
+    site = tmp_path / "site"
+    package = site / "sdk"
+    bytecode = package / "__pycache__"
+    bytecode.mkdir(parents=True)
+    source = package / "module.py"
+    source.write_bytes(b"source")
+    inventory = {"sdk/module.py": hashlib.sha256(b"source").hexdigest()}
+    if vanishing == "listed_temp":
+        target_name = "module.cpython-312.pyc.140123456789"
+        (bytecode / target_name).write_bytes(b"partial")
+    elif vanishing == "unlisted_temp":
+        target_name = "other.cpython-312.pyc.140123456789"
+        (bytecode / target_name).write_bytes(b"partial")
+    else:
+        target_name = "module.py"
+
+    real_stat = runtime.os.stat
+    vanished = []
+
+    def racing_stat(path, *args, **kwargs):
+        if path == target_name and kwargs.get("dir_fd") is not None:
+            vanished.append(path)
+            raise FileNotFoundError(2, "No such file or directory", path)
+        return real_stat(path, *args, **kwargs)
+
+    monkeypatch.setattr(runtime.os, "stat", racing_stat)
+    if vanishing == "listed_temp":
+        runtime._validate_inventory(site, inventory, dependency_tree=True)
+        assert vanished == [target_name]
+    else:
+        with pytest.raises((FileNotFoundError, ValueError)):
+            runtime._validate_inventory(site, inventory, dependency_tree=True)
+        assert vanished == [target_name]
+
+
+def test_install_plugin_precompiles_feishu_site_and_dependencies_before_publish(official):
+    root, _, _, _ = official
+    result = distribution.install_plugin("feishu", confirm=True)
+    assert result["status"] == "installed"
+    installed = runtime.plugin_store(root) / "feishu"
+    site_pycs = list((installed / "site").rglob("*.pyc"))
+    dep_pycs = list((installed / "dependencies").rglob("*.pyc"))
+    assert any(path.parent.name == "__pycache__" and path.name.startswith("__init__.") for path in site_pycs)
+    assert any(path.parent.name == "__pycache__" and path.name.startswith("__init__.") for path in dep_pycs)
+    receipt = runtime.read_managed_plugin(root, "feishu")
+    assert receipt is not None
+    assert all(not name.endswith(".pyc") for name in receipt["files"])
+    assert all(not name.endswith(".pyc") for name in receipt["dependency_files"])
+
+
 def write_test_sdk(site, *, requirement=""):
     """Contract-only SDK fixture; real wheel acceptance is a separate offline QA."""
     content = {
