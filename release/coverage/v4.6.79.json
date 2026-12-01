@@ -1,0 +1,83 @@
+{
+  "schema_version": "release_delta_coverage.v2",
+  "target_version": "4.6.79",
+  "base": {
+    "tag": "v4.6.78",
+    "commit": "42542348c8bab8a83e6d8f2bc5a240692631c329"
+  },
+  "reviewed_head": "bdb0ed48a6f14c87d3da5a72ad3e8d2aaa1bd75a",
+  "commits": [
+    {
+      "sha": "affcd4310a4ee50fc0f509f078fd59a85fcce2b8",
+      "subject": "fix(candidates): enforce one symbol representative in brief display and cross-symbol combo yield ranking"
+    },
+    {
+      "sha": "954136c9d86ef070d9bc56902881f69122434c57",
+      "subject": "fix(wheel): release multi-branch call coverage on expire_close"
+    },
+    {
+      "sha": "a3d4fcb465e84a1785735ab7f33b3894556e8bf1",
+      "subject": "Merge pull request #1326 from liuxie066/cindy/audit-filter-ranking"
+    },
+    {
+      "sha": "69c470f36551b0c879ba7386a55baedf3fd14336",
+      "subject": "Merge remote-tracking branch 'origin/main' into cindy/silent-morse"
+    },
+    {
+      "sha": "bdb0ed48a6f14c87d3da5a72ad3e8d2aaa1bd75a",
+      "subject": "Merge pull request #1327 from liuxie066/cindy/silent-morse"
+    }
+  ],
+  "release_notes": [
+    {
+      "category": "Bug Fixes",
+      "text": "修复多分支 Wheel 备兑 Call 在已确认到期作废（`expire_close`）且剩余开仓张数归零后，仍被 `wheel_call_settlement_allocation_pending` 持续锁定股票覆盖的问题；统一 `_call_allocation_held`、`project_wheel_lifecycles` 与 `project_wheel_branches` 的待交割判定，继续为 `assignment`、`exercise`、未定性 `cause_pending` 零价平仓及部分指派叠加部分到期作废保留交割归属保护。",
+      "commits": [
+        "954136c9d86ef070d9bc56902881f69122434c57",
+        "69c470f36551b0c879ba7386a55baedf3fd14336",
+        "bdb0ed48a6f14c87d3da5a72ad3e8d2aaa1bd75a"
+      ]
+    },
+    {
+      "category": "Bug Fixes",
+      "text": "修复定时简报开仓候选展示（`sell_put`、`covered_call`、`combo_yield`）在合格标的较少时吃进同标的次优尾序导致同标的展示多张合约的问题，统一按已封存排序每标的仅展示 1 张代表合约并同步更新省略计数与共享现金额度统计；同时补齐 Combo Yield 跨标的排序与确定性破平键，避免超过展示上限时依赖 watchlist 配置顺序截断。",
+      "commits": [
+        "affcd4310a4ee50fc0f509f078fd59a85fcce2b8",
+        "a3d4fcb465e84a1785735ab7f33b3894556e8bf1"
+      ]
+    }
+  ],
+  "no_release_note": [],
+  "design_evidence": [
+    {
+      "commit": "affcd4310a4ee50fc0f509f078fd59a85fcce2b8",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1326"
+      ]
+    },
+    {
+      "commit": "a3d4fcb465e84a1785735ab7f33b3894556e8bf1",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1326"
+      ]
+    },
+    {
+      "commit": "954136c9d86ef070d9bc56902881f69122434c57",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1327"
+      ]
+    },
+    {
+      "commit": "69c470f36551b0c879ba7386a55baedf3fd14336",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1327"
+      ]
+    },
+    {
+      "commit": "bdb0ed48a6f14c87d3da5a72ad3e8d2aaa1bd75a",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1327"
+      ]
+    }
+  ]
+}

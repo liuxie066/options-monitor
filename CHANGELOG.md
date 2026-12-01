@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+## 4.6.79 - 2026-12-01
+
+### Bug Fixes
+- 修复多分支 Wheel 备兑 Call 在已确认到期作废（`expire_close`）且剩余开仓张数归零后，仍被 `wheel_call_settlement_allocation_pending` 持续锁定股票覆盖的问题；统一 `_call_allocation_held`、`project_wheel_lifecycles` 与 `project_wheel_branches` 的待交割判定，继续为 `assignment`、`exercise`、未定性 `cause_pending` 零价平仓及部分指派叠加部分到期作废保留交割归属保护。
+- 修复定时简报开仓候选展示（`sell_put`、`covered_call`、`combo_yield`）在合格标的较少时吃进同标的次优尾序导致同标的展示多张合约的问题，统一按已封存排序每标的仅展示 1 张代表合约并同步更新省略计数与共享现金额度统计；同时补齐 Combo Yield 跨标的排序与确定性破平键，避免超过展示上限时依赖 watchlist 配置顺序截断。
+
 ## 4.6.78 - 2026-11-30
 
 ### Bug Fixes
