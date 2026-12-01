@@ -2929,7 +2929,8 @@ def test_feishu_events_merge_symbols_and_dates_without_contract_details() -> Non
     text = render_fixed_report_text(brief)
     assert "预计 11 月 10 日发布财报" in text
     assert "早于当前 Put 到期日" in text
-    brief["candidates"]["sell_put"][1]["symbol"] = "MSFT"
+    brief["candidates"]["sell_put"].pop(1)
+    brief["candidates"]["covered_call"][0]["event_risk"] = _render_event_risk("unknown")
     blocks = render_fixed_report_card_blocks(brief)
     event_start = blocks.index("## 事件")
     assert blocks[event_start + 1] == "MSFT｜11-10 财报；11-13 除息；事件数据不完整"
@@ -3376,3 +3377,102 @@ def test_wheel_gap_reminders_and_reason_text_cover_settlement_allocation_and_loc
     })
     assert any('3690.HK Wheel Call' in line and alloc_text in line for line in reminders), reminders
     assert any('0700.HK Wheel Call' in line and overlap_text in line for line in reminders), reminders
+
+
+@pytest.mark.parametrize("family,option_type", [("sell_put", "put"), ("covered_call", "call")])
+def test_opening_strategy_displays_at_most_one_representative_per_symbol(
+    family: str, option_type: str,
+) -> None:
+    brief = _brief()
+    brief["positions"] = []
+    brief["candidates"] = {
+        "sell_put": [],
+        "covered_call": [],
+        "combo_yield": [],
+        "wheel": [],
+    }
+    brief["candidates"][family] = [
+        _candidate(rank=1, symbol="NVDA", option_type=option_type, expiration="2026-08-21", strike=100, capacity=2),
+        _candidate(rank=2, symbol="MSFT", option_type=option_type, expiration="2026-08-21", strike=400, capacity=1),
+        _candidate(rank=3, symbol="MSFT", option_type=option_type, expiration="2026-09-18", strike=390, capacity=1),
+        _candidate(rank=4, symbol="NVDA", option_type=option_type, expiration="2026-09-18", strike=95, capacity=2),
+    ]
+
+    view = build_daily_brief_user_view(brief, delivery_kind="fixed_report")
+    assert [(row["symbol"], row["rank"]) for row in view["candidates"]] == [("NVDA", 1), ("MSFT", 2)]
+    assert view["candidate_omissions"] == []
+
+    for render in (render_fixed_report, render_fixed_report_card_markdown, render_fixed_report_text, render_full_brief, render_query_brief):
+        message = render(brief, context=_scheduled_context())
+        assert "$100" in message
+        assert "$400" in message
+        assert "$390" not in message
+        assert "$95" not in message
+        assert "未展开" not in message
+
+
+def test_single_symbol_multiple_csp_contracts_omits_shared_cash_reminder_and_remainder() -> None:
+    brief = _brief()
+    brief["positions"] = []
+    brief["candidates"] = {
+        "sell_put": [
+            _candidate(rank=1, symbol="NVDA", option_type="put", expiration="2026-08-21", strike=100, capacity=2),
+            _candidate(rank=2, symbol="NVDA", option_type="put", expiration="2026-09-18", strike=95, capacity=2),
+            _candidate(rank=3, symbol="NVDA", option_type="put", expiration="2026-10-16", strike=90, capacity=2),
+        ],
+        "covered_call": [],
+        "combo_yield": [],
+        "wheel": [],
+    }
+
+    view = build_daily_brief_user_view(brief, delivery_kind="fixed_report")
+    assert [(row["symbol"], row["rank"]) for row in view["candidates"]] == [("NVDA", 1)]
+    assert view["candidate_omissions"] == []
+    assert "多个 CSP 候选共享同一现金额度，手数不能相加" not in view["reminders"]
+    assert "多个 CSP 候选共享同一现金额度，手数不能相加" not in view["fixed_report_reminders"]
+
+
+def test_opening_strategy_omission_counts_distinct_symbol_representatives() -> None:
+    brief = _brief()
+    brief["positions"] = []
+    brief["candidates"] = {
+        "sell_put": [
+            _candidate(rank=1, symbol="NVDA", option_type="put", expiration="2026-08-21", strike=100, capacity=2),
+            _candidate(rank=2, symbol="PDD", option_type="put", expiration="2026-08-21", strike=120, capacity=1),
+            _candidate(rank=3, symbol="FUTU", option_type="put", expiration="2026-08-21", strike=80, capacity=1),
+            _candidate(rank=4, symbol="GOOGL", option_type="put", expiration="2026-08-21", strike=160, capacity=1),
+            _candidate(rank=5, symbol="NVDA", option_type="put", expiration="2026-09-18", strike=95, capacity=2),
+        ],
+        "covered_call": [],
+        "combo_yield": [],
+        "wheel": [],
+    }
+
+    top3 = build_daily_brief_user_view(brief, delivery_kind="fixed_report", limits={"max_candidates_per_strategy": 3})
+    assert [row["symbol"] for row in top3["candidates"]] == ["NVDA", "PDD", "FUTU"]
+    assert top3["candidate_omissions"] == ["CSP 本轮 4 个候选，入选 3 个，另有 1 个未展开"]
+
+    top5 = build_daily_brief_user_view(brief, delivery_kind="fixed_report", limits={"max_candidates_per_strategy": 5})
+    assert [row["symbol"] for row in top5["candidates"]] == ["NVDA", "PDD", "FUTU", "GOOGL"]
+    assert top5["candidate_omissions"] == []
+
+
+def test_combo_yield_selection_also_deduplicates_same_symbol() -> None:
+    brief = _brief()
+    brief["positions"] = []
+    first = deepcopy(brief["candidates"]["combo_yield"][0])
+    second = deepcopy(first)
+    second["rank"] = 2
+    second["put_strike"] = 290
+    second["candidate_pair_id"] = "combo_yield:TSLA:TSLA_P290:TSLA_C400"
+    brief["candidates"] = {
+        "sell_put": [],
+        "covered_call": [],
+        "combo_yield": [first, second],
+        "wheel": [],
+    }
+
+    view = build_daily_brief_user_view(brief, delivery_kind="fixed_report")
+    assert len(view["candidates"]) == 1
+    assert view["candidates"][0]["rank"] == 1
+    assert view["candidate_omissions"] == []

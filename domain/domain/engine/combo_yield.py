@@ -384,6 +384,10 @@ def combo_yield_rank_key(row: dict[str, Any]) -> tuple[Any, ...]:
         f("upside_breakeven_pct_above_spot", default=999.0),
         -f("net_credit"),
         f("call_cost_to_put_credit", default=999.0),
+        str(row.get("symbol") or "").strip().upper(),
+        str(row.get("candidate_pair_id") or ""),
+        str(row.get("put_contract_symbol") or ""),
+        str(row.get("call_contract_symbol") or ""),
     )
 
 
