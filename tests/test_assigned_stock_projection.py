@@ -755,3 +755,205 @@ def test_legacy_assigned_stock_view_preserves_closed_market_price_status():
     row = _base_projection(quote=102, quote_status='closed_market_carry')['assigned_stock_lots'][0]
     assert row['quote_status'] == 'closed_market_carry'
     assert row['assigned_stock_unrealized_pnl'] is not None
+
+
+def _blank_assigned_lot(
+    lot_id: str,
+    *,
+    assigned_at_ms: int = 1_000,
+    shares_opened: int = 200,
+    group_id: str = "grp-1",
+    sales: list[dict] | None = None,
+) -> dict:
+    return {
+        "stock_lot_id": lot_id,
+        "account": "lx",
+        "broker": "富途",
+        "symbol": "NVDA",
+        "currency": "USD",
+        "assigned_at_ms": assigned_at_ms,
+        "shares_opened": shares_opened,
+        "strategy_group_id": group_id,
+        "_sale_rows": list(sales or []),
+        "_covered_call_pnl": 0.0,
+        "_covered_call_realized_pnl": 0.0,
+        "_covered_call_unrealized_pnl": 0.0,
+        "_covered_call_fee_facts": [],
+        "_covered_call_statuses": set(),
+        "_covered_call_complete": True,
+        "_covered_call_evidence_fact_ids": set(),
+    }
+
+
+def _canonical_call_event(
+    event_id: str,
+    *,
+    event_type: str = "open",
+    event_time_ms: int = 2_000,
+    contracts: int = 1,
+    fees: float = 0.0,
+    raw_payload: dict | None = None,
+) -> dict:
+    from domain.domain.ledger import ContractKey, TradeEvent
+
+    payload = {"fee_provenance": {"basis": "actual", "source": "test"}, **dict(raw_payload or {})}
+    return TradeEvent(
+        event_id=event_id,
+        event_type=event_type,
+        event_time_ms=event_time_ms,
+        contract_key=ContractKey(
+            broker="富途",
+            account="lx",
+            underlying_symbol="NVDA",
+            option_type="call",
+            strike=Decimal("120"),
+            expiration_ymd="2026-06-19",
+        ),
+        contracts=contracts,
+        price=Decimal("2.0"),
+        currency="USD",
+        source="test",
+        multiplier=100,
+        fees=Decimal(str(fees)),
+        raw_payload=payload,
+    ).to_dict()
+
+
+def test_attribute_covered_calls_rolls_back_atomically_when_later_segment_exceeds_capacity() -> None:
+    from domain.domain.assigned_stock import _attribute_covered_calls
+
+    lot = _blank_assigned_lot(
+        "lot-rollback",
+        shares_opened=200,
+        sales=[{"event_at": 5_000, "shares": 150}],
+    )
+    lots_by_id = {"lot-rollback": lot}
+    events = {
+        "open-fail": _canonical_call_event("open-fail", contracts=2, fees=5.0, raw_payload={"source_stock_lot_id": "lot-rollback"}),
+        "close-seg1": _canonical_call_event("close-seg1", event_type="close", event_time_ms=4_000, contracts=1, fees=2.0),
+        "open-after": _canonical_call_event("open-after", event_time_ms=2_100, contracts=2, fees=1.0, raw_payload={"source_stock_lot_id": "lot-rollback"}),
+    }
+    option_open_lots = [
+        # Segment 1 (2000..4000, 100 shares) fits, segment 2 (2000..10001, 100 shares) fails after sale at 5000.
+        {
+            "open_event_id": "open-fail", "account": "lx", "broker": "富途", "symbol": "NVDA",
+            "option_type": "call", "position_side": "short", "opened_at": 2_000,
+            "contracts": 2, "remaining": 1, "multiplier": 100, "unrealized_pnl_gross": 25.0,
+        },
+        # Later call needing 200 shares during 2100..4000 proves failed call left zero residual reservation.
+        {
+            "open_event_id": "open-after", "account": "lx", "broker": "富途", "symbol": "NVDA",
+            "option_type": "call", "position_side": "short", "opened_at": 2_100,
+            "contracts": 2, "remaining": 0, "multiplier": 100,
+        },
+    ]
+    realized_rows = [
+        {"open_event_id": "open-fail", "event_id": "close-seg1", "closed_at": 4_000, "contracts_closed": 1, "realized_pnl_gross": 100.0},
+        {"open_event_id": "open-after", "event_id": "close-after", "closed_at": 4_000, "contracts_closed": 2, "realized_pnl_gross": 60.0},
+    ]
+    review_rows: list[dict] = []
+    allocation_rows: list[dict] = []
+    _attribute_covered_calls(
+        lots_by_id,
+        event_by_id=events,
+        option_open_lots=option_open_lots,
+        assignment_option_rows=realized_rows,
+        as_of_ms=10_000,
+        review_rows=review_rows,
+        allocation_rows=allocation_rows,
+    )
+
+    assert [row["open_event_id"] for row in allocation_rows] == ["open-after"]
+    assert lot["_covered_call_pnl"] == 60.0
+    assert lot["_covered_call_realized_pnl"] == 60.0
+    assert lot["_covered_call_unrealized_pnl"] == 0.0
+    assert [(fact["basis"], fact["amount"]) for fact in lot["_covered_call_fee_facts"]] == [
+        ("actual", 1.0),
+        ("missing", 0.0),
+    ]
+    assert [row["event_id"] for row in review_rows] == ["open-fail"]
+    assert review_rows[0]["status"] == "covered_call_unallocated"
+
+
+def test_attribute_covered_calls_preserves_linkage_rules_fee_scaling_and_missing_unrealized() -> None:
+    from domain.domain.assigned_stock import _attribute_covered_calls
+
+    lot_a = _blank_assigned_lot("lot-a", assigned_at_ms=1_000, shares_opened=100, group_id="dup")
+    lot_b = _blank_assigned_lot("lot-b", assigned_at_ms=1_100, shares_opened=200, group_id="dup")
+    lots_by_id = {"lot-a": lot_a, "lot-b": lot_b}
+    events = {
+        "c-missing-link": {"event_id": "c-missing-link", "raw_payload": {}},
+        "c-non-unique": {"event_id": "c-non-unique", "raw_payload": {"strategy_group_id": "dup"}},
+        "c-explicit-open": _canonical_call_event(
+            "c-explicit-open", event_time_ms=2_002, contracts=2, fees=4.0,
+            raw_payload={"source_stock_lot_id": "lot-b", "strategy_group_id": "dup"},
+        ),
+        "c-same-time-close": _canonical_call_event(
+            "c-same-time-close", event_type="close", event_time_ms=2_002, contracts=2, fees=6.0,
+        ),
+        "c-explicit-miss": {"event_id": "c-explicit-miss", "raw_payload": {"source_stock_lot_id": "unknown-lot"}},
+        "c-silent-skip": {"event_id": "c-silent-skip", "raw_payload": {}},
+    }
+    option_open_lots = [
+        {
+            "open_event_id": "c-missing-link", "account": "lx", "broker": "富途", "symbol": "NVDA",
+            "option_type": "call", "position_side": "short", "opened_at": 2_000, "contracts": 1, "remaining": 1, "multiplier": 100,
+        },
+        {
+            "open_event_id": "c-non-unique", "account": "lx", "broker": "富途", "symbol": "NVDA",
+            "option_type": "call", "position_side": "short", "opened_at": 2_001, "contracts": 1, "remaining": 1, "multiplier": 100,
+        },
+        {
+            "open_event_id": "c-explicit-open", "account": "lx", "broker": "富途", "symbol": "NVDA",
+            "option_type": "call", "position_side": "short", "opened_at": 2_002, "contracts": 2, "remaining": 1,
+            "multiplier": 100, "unrealized_pnl_gross": None, "valuation_status": "stale",
+        },
+        {
+            "open_event_id": "c-explicit-miss", "account": "lx", "broker": "富途", "symbol": "AAPL",
+            "option_type": "call", "position_side": "short", "opened_at": 2_003, "contracts": 1, "remaining": 1, "multiplier": 100,
+        },
+        {
+            "open_event_id": "c-silent-skip", "account": "lx", "broker": "富途", "symbol": "AAPL",
+            "option_type": "call", "position_side": "short", "opened_at": 2_004, "contracts": 1, "remaining": 1, "multiplier": 100,
+        },
+    ]
+    realized_rows = [
+        # Closed at exact opening timestamp -> contributes PnL & scaled fee, no reservation interval emitted.
+        {"open_event_id": "c-explicit-open", "event_id": "c-same-time-close", "closed_at": 2_002, "contracts_closed": 1, "realized_pnl_gross": 30.0},
+    ]
+    review_rows: list[dict] = []
+    allocation_rows: list[dict] = []
+    _attribute_covered_calls(
+        lots_by_id,
+        event_by_id=events,
+        option_open_lots=option_open_lots,
+        assignment_option_rows=realized_rows,
+        as_of_ms=10_000,
+        review_rows=review_rows,
+        allocation_rows=allocation_rows,
+    )
+
+    assert allocation_rows == [
+        {
+            "open_event_id": "c-explicit-open",
+            "stock_lot_id": "lot-b",
+            "account": "lx",
+            "broker": "富途",
+            "symbol": "NVDA",
+            "currency": "USD",
+            "shares": 100,
+            "start_at_ms": 2_002,
+            "end_at_ms": 10_001,
+            "allocation_status": "explicit",
+            "linkage_basis": "stock_lot_id",
+        }
+    ]
+    assert lot_b["_covered_call_realized_pnl"] == 30.0
+    assert lot_b["_covered_call_complete"] is False
+    assert [fact["amount"] for fact in lot_b["_covered_call_fee_facts"]] == [4.0, 3.0]
+    assert [(row["event_id"], row["status"]) for row in review_rows] == [
+        ("c-missing-link", "covered_call_unallocated"),
+        ("c-non-unique", "covered_call_unallocated"),
+        ("c-explicit-open", "covered_call_unrealized_missing"),
+        ("c-explicit-miss", "covered_call_unallocated"),
+    ]
