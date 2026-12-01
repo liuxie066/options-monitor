@@ -1007,253 +1007,151 @@ def evaluate_opening_candidate_policy(
     mode_norm = normalize_strategy_mode(mode)
     src = dict(raw) if isinstance(raw, dict) else {}
     rejects: list[dict[str, Any]] = []
-
-    dte = _first_float(src, "dte")
-    strike = _first_float(src, "strike")
-    spot = _first_float(src, "spot")
-    bounds = _resolve_opening_policy_bounds(
-        src,
-        mode_norm=mode_norm,
-        spot=spot,
-        min_dte=min_dte,
-        max_dte=max_dte,
-        min_strike=min_strike,
-        max_strike=max_strike,
-        min_annualized_return=min_annualized_return,
-        min_net_premium_cny=min_net_premium_cny,
-        min_iv_rv_ratio=min_iv_rv_ratio,
-        min_iv_minus_rv=min_iv_minus_rv,
-        max_spread_ratio=max_spread_ratio,
-        apply_default_call_strike_cap=apply_default_call_strike_cap,
+    dte, strike, spot = _first_float(src, "dte"), _first_float(src, "strike"), _first_float(src, "spot")
+    opt_bounds, floor_bounds = _resolve_opening_policy_bounds(
+        src, mode_norm=mode_norm, spot=spot, min_dte=min_dte, max_dte=max_dte,
+        min_strike=min_strike, max_strike=max_strike,
+        min_annualized_return=min_annualized_return, min_net_premium_cny=min_net_premium_cny,
+        min_iv_rv_ratio=min_iv_rv_ratio, min_iv_minus_rv=min_iv_minus_rv,
+        max_spread_ratio=max_spread_ratio, apply_default_call_strike_cap=apply_default_call_strike_cap,
     )
-    _append_opening_hard_constraint_rejects(
-        rejects, mode_norm=mode_norm, dte=dte, strike=strike, bounds=bounds
-    )
-
+    _append_opening_hard_constraint_rejects(rejects, mode_norm=mode_norm, dte=dte, strike=strike, bounds=opt_bounds)
     qualification = opening_qualification_rejects(
-        src,
-        mode=mode_norm,
-        min_net_premium_cny=bounds["min_net_premium_cny"],
-        max_abs_delta=max_abs_delta,
-        min_abs_delta=min_abs_delta,
+        src, mode=mode_norm, min_net_premium_cny=floor_bounds["min_net_premium_cny"],
+        max_abs_delta=max_abs_delta, min_abs_delta=min_abs_delta,
     )
     if check_capacity:
-        rejects.extend(
-            item
-            for item in qualification
-            if item["reason"] in (REJECT_HARD_CAPACITY_PUT, REJECT_HARD_CAPACITY_CALL)
-        )
-
+        rejects.extend(item for item in qualification if item["reason"] in (REJECT_HARD_CAPACITY_PUT, REJECT_HARD_CAPACITY_CALL))
     annualized, net_premium_cny = _append_opening_return_floor_rejects(
-        rejects, src=src, mode_norm=mode_norm, bounds=bounds, qualification=qualification
+        rejects, src=src, mode_norm=mode_norm, bounds=floor_bounds, qualification=qualification,
     )
     spread_ratio, iv_rv_ratio, iv_minus_rv = _append_opening_risk_filter_rejects(
-        rejects,
-        src=src,
-        bounds=bounds,
-        qualification=qualification,
-        require_earnings_evidence=require_earnings_evidence,
-        reject_known_earnings=reject_known_earnings,
+        rejects, src=src, bounds=floor_bounds, qualification=qualification,
+        require_earnings_evidence=require_earnings_evidence, reject_known_earnings=reject_known_earnings,
     )
-
     decision = build_candidate_decision(
-        mode=mode_norm,
-        symbol=str(src.get("symbol") or ""),
+        mode=mode_norm, symbol=str(src.get("symbol") or ""),
         contract_symbol=str(src.get("contract_symbol") or src.get("option_symbol") or ""),
-        accepted=not rejects,
-        rejects=rejects,
-        normalized_input=src,
+        accepted=not rejects, rejects=rejects, normalized_input=src,
     )
     if not check_capacity:
         decision["conditions"] = _project_opening_policy_conditions(
-            src,
-            mode_norm=mode_norm,
-            bounds=bounds,
+            src, mode_norm=mode_norm, opt_bounds=opt_bounds, floor_bounds=floor_bounds,
             metrics={
-                "dte": dte,
-                "strike": strike,
-                "annualized": annualized,
-                "net_premium_cny": net_premium_cny,
-                "spread_ratio": spread_ratio,
-                "iv_rv_ratio": iv_rv_ratio,
-                "iv_minus_rv": iv_minus_rv,
+                "dte": dte, "strike": strike, "annualized": annualized,
+                "net_premium_cny": net_premium_cny, "spread_ratio": spread_ratio,
+                "iv_rv_ratio": iv_rv_ratio, "iv_minus_rv": iv_minus_rv,
             },
-            rejects=rejects,
-            max_abs_delta=max_abs_delta,
-            min_abs_delta=min_abs_delta,
+            rejects=rejects, max_abs_delta=max_abs_delta, min_abs_delta=min_abs_delta,
         )
     return decision
 
 
-def _optional_policy_float(explicit: float | None, src: Mapping[str, Any], key: str) -> float | None:
+def _optional_policy_float(explicit: float | None, src: dict[str, Any], key: str) -> float | None:
     resolved = _first_float({"value": explicit}, "value")
     return resolved if resolved is not None else _first_float(src, key)
 
 
 def _resolve_effective_strike_window(
-    mode_norm: StrategyMode,
-    spot: float | None,
-    resolved_min_strike: float | None,
-    resolved_max_strike: float | None,
-    *,
-    apply_default_call_strike_cap: bool,
+    mode_norm: StrategyMode, spot: float | None, resolved_min: float | None,
+    resolved_max: float | None, *, apply_default_call_strike_cap: bool,
 ) -> tuple[float | None, float | None]:
     if spot is None or spot <= 0:
-        return resolved_min_strike, resolved_max_strike
+        return resolved_min, resolved_max
     if mode_norm == "put":
-        effective_max = min(v for v in (resolved_max_strike, spot) if v is not None)
-        effective_min = max(v for v in (resolved_min_strike, effective_max * 0.80) if v is not None)
+        effective_max = min(v for v in (resolved_max, spot) if v is not None)
+        effective_min = max(v for v in (resolved_min, effective_max * 0.80) if v is not None)
         return effective_min, effective_max
-    effective_min = max(v for v in (resolved_min_strike, spot) if v is not None)
+    effective_min = max(v for v in (resolved_min, spot) if v is not None)
     if not apply_default_call_strike_cap:
-        return effective_min, resolved_max_strike
-    effective_max = min(v for v in (resolved_max_strike, effective_min * 1.20) if v is not None)
-    return effective_min, effective_max
+        return effective_min, resolved_max
+    return effective_min, min(v for v in (resolved_max, effective_min * 1.20) if v is not None)
 
 
 def _resolve_opening_policy_bounds(
-    src: Mapping[str, Any],
-    *,
-    mode_norm: StrategyMode,
-    spot: float | None,
-    min_dte: int | None,
-    max_dte: int | None,
-    min_strike: float | None,
-    max_strike: float | None,
-    min_annualized_return: float | None,
-    min_net_premium_cny: float | None,
-    min_iv_rv_ratio: float | None,
-    min_iv_minus_rv: float | None,
-    max_spread_ratio: float | None,
-    apply_default_call_strike_cap: bool,
-) -> dict[str, float | None]:
-    resolved_min_strike = _optional_policy_float(min_strike, src, "policy_min_strike")
-    resolved_max_strike = _optional_policy_float(max_strike, src, "policy_max_strike")
-    effective_min_strike, effective_max_strike = _resolve_effective_strike_window(
-        mode_norm, spot, resolved_min_strike, resolved_max_strike,
+    src: dict[str, Any], *, mode_norm: StrategyMode, spot: float | None,
+    min_dte: int | None, max_dte: int | None, min_strike: float | None, max_strike: float | None,
+    min_annualized_return: float | None, min_net_premium_cny: float | None,
+    min_iv_rv_ratio: float | None, min_iv_minus_rv: float | None,
+    max_spread_ratio: float | None, apply_default_call_strike_cap: bool,
+) -> tuple[dict[str, float | None], dict[str, float]]:
+    eff_min, eff_max = _resolve_effective_strike_window(
+        mode_norm, spot, _optional_policy_float(min_strike, src, "policy_min_strike"),
+        _optional_policy_float(max_strike, src, "policy_max_strike"),
         apply_default_call_strike_cap=apply_default_call_strike_cap,
     )
-    return {
+    opt_bounds = {
         "min_dte": _optional_policy_float(min_dte, src, "policy_min_dte"),
         "max_dte": _optional_policy_float(max_dte, src, "policy_max_dte"),
-        "effective_min_strike": effective_min_strike,
-        "effective_max_strike": effective_max_strike,
-        "min_annualized_return": _resolved_policy_float(
-            min_annualized_return, src, "policy_min_annualized_return", OPENING_CANDIDATE_MIN_ANNUALIZED_RETURN
-        ),
-        "min_net_premium_cny": _resolved_policy_float(
-            min_net_premium_cny, src, "policy_min_net_premium_cny", OPENING_CANDIDATE_MIN_NET_PREMIUM_CNY
-        ),
-        "min_iv_rv_ratio": _resolved_policy_float(
-            min_iv_rv_ratio, src, "policy_min_iv_rv_ratio", OPENING_CANDIDATE_MIN_IV_RV_RATIO
-        ),
-        "min_iv_minus_rv": _resolved_policy_float(
-            min_iv_minus_rv, src, "policy_min_iv_minus_rv", OPENING_CANDIDATE_MIN_IV_MINUS_RV
-        ),
-        "max_spread_ratio": _resolved_policy_float(
-            max_spread_ratio, src, "policy_max_spread_ratio", OPENING_CANDIDATE_MAX_SPREAD_RATIO
-        ),
+        "effective_min_strike": eff_min,
+        "effective_max_strike": eff_max,
     }
+    floor_bounds = {
+        "min_annualized_return": _resolved_policy_float(min_annualized_return, src, "policy_min_annualized_return", OPENING_CANDIDATE_MIN_ANNUALIZED_RETURN),
+        "min_net_premium_cny": _resolved_policy_float(min_net_premium_cny, src, "policy_min_net_premium_cny", OPENING_CANDIDATE_MIN_NET_PREMIUM_CNY),
+        "min_iv_rv_ratio": _resolved_policy_float(min_iv_rv_ratio, src, "policy_min_iv_rv_ratio", OPENING_CANDIDATE_MIN_IV_RV_RATIO),
+        "min_iv_minus_rv": _resolved_policy_float(min_iv_minus_rv, src, "policy_min_iv_minus_rv", OPENING_CANDIDATE_MIN_IV_MINUS_RV),
+        "max_spread_ratio": _resolved_policy_float(max_spread_ratio, src, "policy_max_spread_ratio", OPENING_CANDIDATE_MAX_SPREAD_RATIO),
+    }
+    return opt_bounds, floor_bounds
 
 
 def _append_opening_hard_constraint_rejects(
-    rejects: list[dict[str, Any]],
-    *,
-    mode_norm: StrategyMode,
-    dte: float | None,
-    strike: float | None,
-    bounds: Mapping[str, float | None],
+    rejects: list[dict[str, Any]], *, mode_norm: StrategyMode,
+    dte: float | None, strike: float | None, bounds: Mapping[str, float | None],
 ) -> None:
     min_dte, max_dte = bounds["min_dte"], bounds["max_dte"]
     if min_dte is not None and (dte is None or dte < min_dte):
-        _reject(
-            rejects, stage=STAGE_HARD_CONSTRAINTS, reason=REJECT_HARD_DTE,
-            message="dte below minimum or unavailable", metric_value=dte, threshold=min_dte,
-        )
+        _reject(rejects, stage=STAGE_HARD_CONSTRAINTS, reason=REJECT_HARD_DTE,
+                message="dte below minimum or unavailable", metric_value=dte, threshold=min_dte)
     if max_dte is not None and (dte is None or dte > max_dte):
-        _reject(
-            rejects, stage=STAGE_HARD_CONSTRAINTS, reason=REJECT_HARD_DTE,
-            message="dte above maximum or unavailable", metric_value=dte, threshold=max_dte,
-        )
-    effective_min_strike, effective_max_strike = bounds["effective_min_strike"], bounds["effective_max_strike"]
-    if effective_min_strike is not None and (strike is None or strike < effective_min_strike):
-        _reject(
-            rejects, stage=STAGE_HARD_CONSTRAINTS,
-            reason=REJECT_HARD_STRIKE if strike is None else _STRIKE_BOUND_REJECT_REASONS[(mode_norm, "min")],
-            message="strike below formal recall window or unavailable",
-            metric_value=strike, threshold=effective_min_strike,
-        )
-    if effective_max_strike is not None and (strike is None or strike > effective_max_strike):
-        _reject(
-            rejects, stage=STAGE_HARD_CONSTRAINTS,
-            reason=REJECT_HARD_STRIKE if strike is None else _STRIKE_BOUND_REJECT_REASONS[(mode_norm, "max")],
-            message="strike above formal recall window or unavailable",
-            metric_value=strike, threshold=effective_max_strike,
-        )
+        _reject(rejects, stage=STAGE_HARD_CONSTRAINTS, reason=REJECT_HARD_DTE,
+                message="dte above maximum or unavailable", metric_value=dte, threshold=max_dte)
+    eff_min, eff_max = bounds["effective_min_strike"], bounds["effective_max_strike"]
+    if eff_min is not None and (strike is None or strike < eff_min):
+        _reject(rejects, stage=STAGE_HARD_CONSTRAINTS,
+                reason=REJECT_HARD_STRIKE if strike is None else _STRIKE_BOUND_REJECT_REASONS[(mode_norm, "min")],
+                message="strike below formal recall window or unavailable", metric_value=strike, threshold=eff_min)
+    if eff_max is not None and (strike is None or strike > eff_max):
+        _reject(rejects, stage=STAGE_HARD_CONSTRAINTS,
+                reason=REJECT_HARD_STRIKE if strike is None else _STRIKE_BOUND_REJECT_REASONS[(mode_norm, "max")],
+                message="strike above formal recall window or unavailable", metric_value=strike, threshold=eff_max)
 
 
 def _append_opening_return_floor_rejects(
-    rejects: list[dict[str, Any]],
-    *,
-    src: Mapping[str, Any],
-    mode_norm: StrategyMode,
-    bounds: Mapping[str, float | None],
-    qualification: Sequence[dict[str, Any]],
+    rejects: list[dict[str, Any]], *, src: dict[str, Any], mode_norm: StrategyMode,
+    bounds: Mapping[str, float], qualification: Sequence[dict[str, Any]],
 ) -> tuple[float | None, float | None]:
-    annualized_field = "annualized_net_return_on_cash_basis" if mode_norm == "put" else "annualized_net_premium_return"
-    annualized = _first_float(src, annualized_field)
-    min_annualized = bounds["min_annualized_return"]
-    if annualized is None or annualized < min_annualized:
-        _reject(
-            rejects, stage=STAGE_RETURN_FLOOR, reason=REJECT_RETURN_ANNUALIZED,
-            message="annualized net return below formal minimum or unavailable",
-            metric_value=annualized, threshold=min_annualized,
-        )
+    annualized = _first_float(src, "annualized_net_return_on_cash_basis" if mode_norm == "put" else "annualized_net_premium_return")
+    min_ann = bounds["min_annualized_return"]
+    if annualized is None or annualized < min_ann:
+        _reject(rejects, stage=STAGE_RETURN_FLOOR, reason=REJECT_RETURN_ANNUALIZED,
+                message="annualized net return below formal minimum or unavailable", metric_value=annualized, threshold=min_ann)
     net_premium_cny = _first_float(src, "net_income_cny")
     rejects.extend(item for item in qualification if item["reason"] == REJECT_INPUT_MISSING)
-    min_net_premium = bounds["min_net_premium_cny"]
-    if net_premium_cny is not None and net_premium_cny < min_net_premium:
-        _reject(
-            rejects, stage=STAGE_RETURN_FLOOR, reason=REJECT_RETURN_NET_PREMIUM_CNY,
-            message="one-contract net premium in CNY below minimum",
-            metric_value=net_premium_cny, threshold=min_net_premium,
-        )
+    min_net = bounds["min_net_premium_cny"]
+    if net_premium_cny is not None and net_premium_cny < min_net:
+        _reject(rejects, stage=STAGE_RETURN_FLOOR, reason=REJECT_RETURN_NET_PREMIUM_CNY,
+                message="one-contract net premium in CNY below minimum", metric_value=net_premium_cny, threshold=min_net)
     return annualized, net_premium_cny
 
 
 def _append_opening_risk_filter_rejects(
-    rejects: list[dict[str, Any]],
-    *,
-    src: Mapping[str, Any],
-    bounds: Mapping[str, float | None],
-    qualification: Sequence[dict[str, Any]],
-    require_earnings_evidence: bool,
-    reject_known_earnings: bool,
+    rejects: list[dict[str, Any]], *, src: dict[str, Any], bounds: Mapping[str, float],
+    qualification: Sequence[dict[str, Any]], require_earnings_evidence: bool, reject_known_earnings: bool,
 ) -> tuple[float | None, float | None, float | None]:
-    spread_ratio = _first_float(src, "spread_ratio")
-    max_spread = bounds["max_spread_ratio"]
+    spread_ratio, max_spread = _first_float(src, "spread_ratio"), bounds["max_spread_ratio"]
     if spread_ratio is None or spread_ratio > max_spread:
-        _reject(
-            rejects, stage=STAGE_RISK_FILTER, reason=REJECT_RISK_SPREAD,
-            message="raw quote spread ratio above maximum or unavailable",
-            metric_value=spread_ratio, threshold=max_spread,
-        )
-    iv_rv_ratio = _first_float(src, "iv_rv_ratio")
-    min_iv_rv = bounds["min_iv_rv_ratio"]
+        _reject(rejects, stage=STAGE_RISK_FILTER, reason=REJECT_RISK_SPREAD,
+                message="raw quote spread ratio above maximum or unavailable", metric_value=spread_ratio, threshold=max_spread)
+    iv_rv_ratio, min_iv_rv = _first_float(src, "iv_rv_ratio"), bounds["min_iv_rv_ratio"]
     if iv_rv_ratio is None or iv_rv_ratio < min_iv_rv:
-        _reject(
-            rejects, stage=STAGE_RISK_FILTER, reason=REJECT_RISK_IV_RV_RATIO,
-            message="IV to term-matched RV ratio below minimum or unavailable",
-            metric_value=iv_rv_ratio, threshold=min_iv_rv,
-        )
-    iv_minus_rv = _first_float(src, "iv_minus_rv")
-    min_iv_minus = bounds["min_iv_minus_rv"]
+        _reject(rejects, stage=STAGE_RISK_FILTER, reason=REJECT_RISK_IV_RV_RATIO,
+                message="IV to term-matched RV ratio below minimum or unavailable", metric_value=iv_rv_ratio, threshold=min_iv_rv)
+    iv_minus_rv, min_iv_minus = _first_float(src, "iv_minus_rv"), bounds["min_iv_minus_rv"]
     if iv_minus_rv is None or iv_minus_rv < min_iv_minus:
-        _reject(
-            rejects, stage=STAGE_RISK_FILTER, reason=REJECT_RISK_IV_MINUS_RV,
-            message="IV minus term-matched RV below minimum or unavailable",
-            metric_value=iv_minus_rv, threshold=min_iv_minus,
-        )
+        _reject(rejects, stage=STAGE_RISK_FILTER, reason=REJECT_RISK_IV_MINUS_RV,
+                message="IV minus term-matched RV below minimum or unavailable", metric_value=iv_minus_rv, threshold=min_iv_minus)
     if require_earnings_evidence:
         earnings_evidence = _evaluate_earnings_policy_evidence(src)
         rejects.extend(item for item in qualification if item["reason"] == REJECT_RISK_EARNINGS_UNAVAILABLE)
@@ -1268,79 +1166,57 @@ def _append_opening_risk_filter_rejects(
                 },
                 threshold="no pending event within six calendar days of expiration",
             )
-    rejects.extend(
-        item for item in qualification if item["reason"] in (REJECT_RISK_DELTA, REJECT_RISK_DELTA_UNAVAILABLE)
-    )
+    rejects.extend(item for item in qualification if item["reason"] in (REJECT_RISK_DELTA, REJECT_RISK_DELTA_UNAVAILABLE))
     return spread_ratio, iv_rv_ratio, iv_minus_rv
 
 
-def _format_policy_condition_requirement(lower: float | None, upper: float | None) -> dict[str, Any]:
-    if lower is not None and upper is not None:
-        return {"operator": "between", "value": [lower, upper]}
-    if lower is not None:
-        return {"operator": "gte", "value": lower}
-    return {"operator": "lte", "value": upper}
-
-
 def _build_policy_condition_entry(
-    *,
-    name: str,
-    actual: float | None,
-    lower: float | None,
-    upper: float | None,
-    reason: str | tuple[str, ...],
-    rejected_reasons: set[str],
+    *, name: str, actual: float | None, lower: float | None, upper: float | None,
+    reason: str | tuple[str, ...], rejected_reasons: set[str],
 ) -> dict[str, Any]:
+    if lower is not None and upper is not None:
+        required = {"operator": "between", "value": [lower, upper]}
+    elif lower is not None:
+        required = {"operator": "gte", "value": lower}
+    else:
+        required = {"operator": "lte", "value": upper}
     reason_candidates = reason if isinstance(reason, tuple) else (reason,)
-    matched_reason = next((item for item in reason_candidates if item in rejected_reasons), None)
-    status = "unknown" if actual is None else ("fail" if matched_reason is not None else "pass")
-    reason_code = None if status == "pass" else (matched_reason or reason_candidates[0])
+    matched = next((item for item in reason_candidates if item in rejected_reasons), None)
+    status = "unknown" if actual is None else ("fail" if matched is not None else "pass")
+    reason_code = None if status == "pass" else (matched or reason_candidates[0])
     if name == "net_premium_cny" and actual is None:
         reason_code = "net_premium_cny_unavailable"
-    return {
-        "name": name,
-        "status": status,
-        "actual": actual,
-        "required": _format_policy_condition_requirement(lower, upper),
-        "reason_code": reason_code,
-    }
+    return {"name": name, "status": status, "actual": actual, "required": required, "reason_code": reason_code}
 
 
 def _project_opening_policy_conditions(
-    src: Mapping[str, Any],
-    *,
-    mode_norm: StrategyMode,
-    bounds: Mapping[str, float | None],
-    metrics: Mapping[str, float | None],
-    rejects: Sequence[Mapping[str, Any]],
-    max_abs_delta: Any,
-    min_abs_delta: Any,
+    src: dict[str, Any], *, mode_norm: StrategyMode, opt_bounds: Mapping[str, float | None],
+    floor_bounds: Mapping[str, float], metrics: Mapping[str, float | None],
+    rejects: Sequence[Mapping[str, Any]], max_abs_delta: Any, min_abs_delta: Any,
 ) -> list[dict[str, Any]]:
     # Project this evaluation's rejects and resolved bounds, never rerun policy.
     rejected_reasons = {item["reason"] for item in rejects}
     resolved_max_abs_delta = validate_max_abs_delta(
         src.get("policy_max_abs_delta", default_max_abs_delta(mode_norm))
-        if max_abs_delta is _MAX_ABS_DELTA_UNSET
-        else max_abs_delta
+        if max_abs_delta is _MAX_ABS_DELTA_UNSET else max_abs_delta
     )
     delta = _first_float(src, "delta")
     delta_unavailable = REJECT_RISK_DELTA_UNAVAILABLE in rejected_reasons
     abs_delta = abs(delta) if delta is not None and not delta_unavailable else None
     delta_reason = REJECT_RISK_DELTA_UNAVAILABLE if delta_unavailable else REJECT_RISK_DELTA
     specs = (
-        ("dte", metrics["dte"], bounds["min_dte"], bounds["max_dte"], REJECT_HARD_DTE),
-        ("strike", metrics["strike"], bounds["effective_min_strike"], bounds["effective_max_strike"], _STRIKE_CONDITION_REJECT_REASONS[mode_norm]),
-        ("annualized_net_return", metrics["annualized"], bounds["min_annualized_return"], None, REJECT_RETURN_ANNUALIZED),
-        ("net_premium_cny", metrics["net_premium_cny"], bounds["min_net_premium_cny"], None, REJECT_RETURN_NET_PREMIUM_CNY),
-        ("spread_ratio", metrics["spread_ratio"], None, bounds["max_spread_ratio"], REJECT_RISK_SPREAD),
-        ("iv_rv_ratio", metrics["iv_rv_ratio"], bounds["min_iv_rv_ratio"], None, REJECT_RISK_IV_RV_RATIO),
-        ("iv_minus_rv", metrics["iv_minus_rv"], bounds["min_iv_minus_rv"], None, REJECT_RISK_IV_MINUS_RV),
+        ("dte", metrics["dte"], opt_bounds["min_dte"], opt_bounds["max_dte"], REJECT_HARD_DTE),
+        ("strike", metrics["strike"], opt_bounds["effective_min_strike"], opt_bounds["effective_max_strike"], _STRIKE_CONDITION_REJECT_REASONS[mode_norm]),
+        ("annualized_net_return", metrics["annualized"], floor_bounds["min_annualized_return"], None, REJECT_RETURN_ANNUALIZED),
+        ("net_premium_cny", metrics["net_premium_cny"], floor_bounds["min_net_premium_cny"], None, REJECT_RETURN_NET_PREMIUM_CNY),
+        ("spread_ratio", metrics["spread_ratio"], None, floor_bounds["max_spread_ratio"], REJECT_RISK_SPREAD),
+        ("iv_rv_ratio", metrics["iv_rv_ratio"], floor_bounds["min_iv_rv_ratio"], None, REJECT_RISK_IV_RV_RATIO),
+        ("iv_minus_rv", metrics["iv_minus_rv"], floor_bounds["min_iv_minus_rv"], None, REJECT_RISK_IV_MINUS_RV),
         ("abs_delta", abs_delta, validate_max_abs_delta(min_abs_delta), resolved_max_abs_delta, delta_reason),
     )
     return [
         _build_policy_condition_entry(
-            name=name, actual=actual, lower=lower, upper=upper,
-            reason=reason, rejected_reasons=rejected_reasons,
+            name=name, actual=actual, lower=lower, upper=upper, reason=reason, rejected_reasons=rejected_reasons,
         )
         for name, actual, lower, upper, reason in specs
         if lower is not None or upper is not None

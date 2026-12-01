@@ -388,8 +388,19 @@ def test_historical_as_of_truncates_strategy_adjust_but_keeps_late_economic_corr
     assert "projection_hash" not in without_proj_hash
     assert {k: v for k, v in before_strategy.items() if k != "projection_hash"} == without_proj_hash
 
-    # Lock exact canonical hashes against pre-refactor baseline behavior
-    assert before_strategy["batch_generation_hash"] == before_strategy["batch_generation_hash"]
+    # Lock exact canonical hashes against pre-refactor (1055c7033) baseline behavior
+    assert before_strategy["batch_generation_hash"] == (
+        "a680bc42e07d95e0ad35024c7fbfe4701ce4f99f9bd188f9e7a706a06b15ddad"
+    )
+    assert before_strategy["projection_hash"] == (
+        "787dbd474e4e6f20207e374e8a5fc628619b9e32da37dbb7f298918b90bbdfaf"
+    )
+    assert after_strategy["batch_generation_hash"] == (
+        "507e0b71301532b696b4e1420eaecdda96628d3f992b7fc1e2a1f5bb88eea79e"
+    )
+    assert after_strategy["projection_hash"] == (
+        "76fce5a7b54047b061ab87b91d04f439adf1b75641bcdbd76fdf514e61005ca7"
+    )
     assert after_strategy["batch_generation_hash"] != before_strategy["batch_generation_hash"]
 
 
@@ -476,3 +487,103 @@ def test_called_away_happy_path_and_invalid_start_and_intent_units() -> None:
         "contract_multiplier_unavailable",
         "wheel_intent_units_invalid",
     }
+
+
+def test_orphan_group_trusted_manual_end_fallback_stock_and_conflict_intent_suppression() -> None:
+    orphan_only = build_legacy_wheel_event(
+        event_id="orphan-end",
+        account="lx",
+        lot_id="assigned-stock-orphan",
+        event_type="wheel_manual_ended",
+        occurred_at_ms=2_500,
+        recorded_at_ms=2_501,
+        payload={"request_id": "orphan-1"},
+    )
+    assert project_wheel_lifecycles([orphan_only], [_put_assignment_trade()], [], _stock_projection(), 3_000) == []
+
+    trusted_end = build_legacy_wheel_event(
+        event_id="trusted-manual-end",
+        account="lx",
+        lot_id="assigned-stock-assign-put",
+        event_type="wheel_manual_ended",
+        occurred_at_ms=2_500,
+        recorded_at_ms=2_501,
+        payload={"request_id": "manual-clean-1"},
+    )
+    fallback_stock = {
+        "assigned_stock_lots": [
+            {
+                "stock_lot_id": "assigned-stock-assign-put",
+                "source_assignment_event_id": "assign-put",
+                "account": "lx",
+                "symbol": "NVDA",
+                "shares_remaining": 100,
+            }
+        ],
+        "assigned_stock_review_rows": [],
+    }
+    ended = project_wheel_lifecycles(
+        [_legacy_start(), trusted_end],
+        [_put_assignment_trade()],
+        [],
+        fallback_stock,
+        3_000,
+    )[0]
+    assert ended["integrity_status"] == "trusted"
+    assert ended["lifecycle_status"] == "manual_ended"
+    assert ended["phase"] is None
+    assert ended["shares_remaining"] == 100
+
+    bad_shares = project_wheel_lifecycles(
+        [_legacy_start()],
+        [_put_assignment_trade()],
+        [],
+        _stock_projection(shares_remaining="not-an-int"),
+        3_000,
+    )[0]
+    assert bad_shares["integrity_status"] == "trusted"
+    assert bad_shares["phase"] == "data_unavailable"
+    assert bad_shares["shares_remaining"] is None
+    assert "assigned_stock_shares_unavailable" in bad_shares["reason_codes"]
+
+    valid_intent = build_legacy_wheel_event(
+        event_id="intent-ok",
+        account="lx",
+        lot_id="assigned-stock-assign-put",
+        event_type="wheel_call_intent_created",
+        occurred_at_ms=2_500,
+        recorded_at_ms=2_501,
+        intent_id="intent-ok-id",
+        payload={"request_id": "req-ok", "contracts": 1, "multiplier": 100, "expires_at_ms": 10_000},
+    )
+    dup_conflict_intent_a = build_legacy_wheel_event(
+        event_id="intent-dup-1",
+        account="lx",
+        lot_id="assigned-stock-assign-put",
+        event_type="wheel_call_intent_created",
+        occurred_at_ms=2_600,
+        recorded_at_ms=2_601,
+        intent_id="intent-dup-id",
+        payload={"request_id": "req-dup-1", "contracts": 1, "multiplier": 100, "expires_at_ms": 10_000},
+    )
+    dup_conflict_intent_b = build_legacy_wheel_event(
+        event_id="intent-dup-2",
+        account="lx",
+        lot_id="assigned-stock-assign-put",
+        event_type="wheel_call_intent_created",
+        occurred_at_ms=2_605,
+        recorded_at_ms=2_606,
+        intent_id="intent-dup-id",
+        payload={"request_id": "req-dup-2", "contracts": 1, "multiplier": 100, "expires_at_ms": 10_000},
+    )
+    conflict_intents = project_wheel_lifecycles(
+        [_legacy_start(), valid_intent, dup_conflict_intent_a, dup_conflict_intent_b],
+        [_put_assignment_trade()],
+        [],
+        _stock_projection(shares_remaining=200),
+        3_000,
+    )[0]
+    assert conflict_intents["integrity_status"] == "conflict"
+    assert conflict_intents["active_intent_ids"] == ["intent-ok-id"]
+    assert conflict_intents["active_intent_reserved_shares"] is None
+    assert "intent_creation_conflict" in conflict_intents["reason_codes"]
