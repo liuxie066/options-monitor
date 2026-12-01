@@ -308,9 +308,7 @@ def test_linked_call_with_late_conflict_does_not_reserve_other_branches(tmp_path
                 branch_id: 500 for branch_id in (*chosen, linked["wheel_branch_id"])}
 
 
-@pytest.mark.parametrize("terminal_event", ["assignment", "expire_close"])
-def test_multi_branch_terminal_keeps_stock_coverage_blocked_until_settlement_is_attributed(
-        tmp_path, monkeypatch, terminal_event):
+def _apply_three_branch_meituan_call(tmp_path, monkeypatch):
     repo, config, _intake = _meituan_repo(tmp_path, call_contracts=3)
     monkeypatch.setattr(ledger_attribution, "trade_attribution_capacity_check",
                         lambda **_: {"status": "available", "reason_codes": [], "evidence_complete": True})
@@ -327,23 +325,273 @@ def test_multi_branch_terminal_keeps_stock_coverage_blocked_until_settlement_is_
         wheel_branch_ids=chosen)
     call_open = next(row for row in repo.list_trade_events()
                      if row["event_type"] == "open" and row["option_type"] == "call")
-    assignment_at = int(time.time() * 1000) + 10_000
-    raw_payload = {"side": "buy", "target_lot_id": applied["lot_id"]}
-    if terminal_event == "assignment":
-        raw_payload["stock_settlement"] = {
-            "side": "sell", "shares": 1500, "price": 80, "fees": 0,
-            "currency": "HKD", "fee_provenance": {"basis": "actual", "source": "test"}}
-    persist_trade_event_objects_atomically(repo, [TradeEvent(
-        event_id="call-terminal-all", event_type=terminal_event, event_time_ms=assignment_at,
-        contract_key=TradeEvent.from_dict(call_open).contract_key,
-        contracts=3, price=0, multiplier=500, currency="HKD", source="test",
-        target_lot_id=applied["lot_id"], raw_payload=raw_payload,
-    )])
+    return repo, config, chosen, applied, call_open
+
+
+@pytest.mark.parametrize("scenario", ["assignment", "exercise", "cause_pending", "partial_assignment_with_expire"])
+def test_multi_branch_terminal_keeps_stock_coverage_blocked_until_settlement_is_attributed(
+        tmp_path, monkeypatch, scenario):
+    repo, _config, chosen, applied, call_open = _apply_three_branch_meituan_call(tmp_path, monkeypatch)
+    contract_key = TradeEvent.from_dict(call_open).contract_key
+    terminal_at = int(time.time() * 1000) + 10_000
+    events: list[TradeEvent] = []
+    if scenario in {"assignment", "exercise"}:
+        events.append(TradeEvent(
+            event_id="call-terminal-all", event_type=scenario, event_time_ms=terminal_at,
+            contract_key=contract_key, contracts=3, price=0, multiplier=500, currency="HKD", source="test",
+            target_lot_id=applied["lot_id"], raw_payload={
+                "side": "buy", "target_lot_id": applied["lot_id"],
+                "stock_settlement": {
+                    "side": "sell", "shares": 1500, "price": 80, "fees": 0,
+                    "currency": "HKD", "fee_provenance": {"basis": "actual", "source": "test"},
+                },
+            },
+        ))
+    elif scenario == "cause_pending":
+        events.append(TradeEvent(
+            event_id="call-close-pending", event_type="close", event_time_ms=terminal_at,
+            contract_key=contract_key, contracts=3, price=0, multiplier=500, currency="HKD", source="test",
+            target_lot_id=applied["lot_id"], raw_payload={
+                "side": "buy", "target_lot_id": applied["lot_id"],
+                "close_type": "cause_pending", "close_reason": "cause_pending",
+            },
+        ))
+    else:
+        events.extend([
+            TradeEvent(
+                event_id="call-assign-1", event_type="assignment", event_time_ms=terminal_at,
+                contract_key=contract_key, contracts=1, price=0, multiplier=500, currency="HKD", source="test",
+                target_lot_id=applied["lot_id"], raw_payload={
+                    "side": "buy", "target_lot_id": applied["lot_id"],
+                    "stock_settlement": {
+                        "side": "sell", "shares": 500, "price": 80, "fees": 0,
+                        "currency": "HKD", "fee_provenance": {"basis": "actual", "source": "test"},
+                    },
+                },
+            ),
+            TradeEvent(
+                event_id="call-expire-2", event_type="expire_close", event_time_ms=terminal_at + 1,
+                contract_key=contract_key, contracts=2, price=0, multiplier=500, currency="HKD", source="test",
+                target_lot_id=applied["lot_id"], raw_payload={
+                    "side": "buy", "target_lot_id": applied["lot_id"],
+                    "close_type": "expire_auto_close", "close_reason": "expire_close", "stock_settlement": {},
+                },
+            ),
+        ])
+    persist_trade_event_objects_atomically(repo, events)
     from src.application.wheel.read_model import build_wheel_read_model
-    branches = build_wheel_read_model(repo, "lx", assignment_at + 1, market="hk")["wheel_branches"]
-    assert all(row["active_option_committed_shares"] == 500
-               and "wheel_call_settlement_allocation_pending" in row["reason_codes"]
-               for row in branches if row["wheel_branch_id"] in chosen)
+    model = build_wheel_read_model(repo, "lx", terminal_at + 10, market="hk")
+    branches = [row for row in model["wheel_branches"] if row["wheel_branch_id"] in chosen]
+    assert len(branches) == 3
+    assert all(
+        row["active_option_committed_shares"] == 500
+        and row["active_option_lot_ids"] == [applied["lot_id"]]
+        and row["phase"] == "option_open"
+        and "wheel_call_settlement_allocation_pending" in row["reason_codes"]
+        for row in branches
+    )
+
+
+def test_multi_branch_expire_close_releases_stock_coverage_and_clears_pending_settlement(tmp_path, monkeypatch):
+    from src.application.wheel.read_model import build_wheel_read_model
+
+    # 1. Partial expire_close keeps coverage held while open contracts remain, without pending settlement;
+    #    expiring the remaining contracts releases all 1,500 shares across the 3 branches.
+    repo, _config, chosen, applied, call_open = _apply_three_branch_meituan_call(tmp_path / "direct", monkeypatch)
+    contract_key = TradeEvent.from_dict(call_open).contract_key
+    expire_at = int(time.time() * 1000) + 10_000
+    persist_trade_event_objects_atomically(repo, [TradeEvent(
+        event_id="call-expire-part-1", event_type="expire_close", event_time_ms=expire_at,
+        contract_key=contract_key, contracts=1, price=0, multiplier=500, currency="HKD", source="test",
+        target_lot_id=applied["lot_id"], raw_payload={
+            "side": "buy", "target_lot_id": applied["lot_id"],
+            "close_type": "expire_auto_close", "close_reason": "expire_close", "stock_settlement": {},
+        },
+    )])
+    partial_branches = [
+        row for row in build_wheel_read_model(repo, "lx", expire_at + 1, market="hk")["wheel_branches"]
+        if row["wheel_branch_id"] in chosen
+    ]
+    assert all(
+        row["active_option_committed_shares"] == 500
+        and row["phase"] == "option_open"
+        and "wheel_call_settlement_allocation_pending" not in row["reason_codes"]
+        for row in partial_branches
+    )
+    persist_trade_event_objects_atomically(repo, [TradeEvent(
+        event_id="call-expire-part-2", event_type="expire_close", event_time_ms=expire_at + 1000,
+        contract_key=contract_key, contracts=2, price=0, multiplier=500, currency="HKD", source="test",
+        target_lot_id=applied["lot_id"], raw_payload={
+            "side": "buy", "target_lot_id": applied["lot_id"],
+            "close_type": "expire_auto_close", "close_reason": "expire_close", "stock_settlement": {},
+        },
+    )])
+    released_branches = [
+        row for row in build_wheel_read_model(repo, "lx", expire_at + 2000, market="hk")["wheel_branches"]
+        if row["wheel_branch_id"] in chosen
+    ]
+    assert len(released_branches) == 3
+    assert sum(row["coverage"]["available_shares"] for row in released_branches) == 1500
+    assert all(
+        row["active_option_committed_shares"] == 0
+        and row["active_option_committed_contracts"] == 0
+        and row["active_option_lot_ids"] == []
+        and row["active_option_contracts"] == []
+        and row["phase"] == "ready"
+        and row["coverage"]["status"] == "none"
+        and row["coverage"]["committed_shares"] == 0
+        and row["coverage"]["available_shares"] == 500
+        and "wheel_call_settlement_allocation_pending" not in row["reason_codes"]
+        for row in released_branches
+    )
+
+    # 2. Production lifecycle sequence: cause_pending blocks coverage, then void + expire_close releases all 1,500 shares.
+    repo2, _config2, chosen2, applied2, call_open2 = _apply_three_branch_meituan_call(tmp_path / "reconciled", monkeypatch)
+    contract_key2 = TradeEvent.from_dict(call_open2).contract_key
+    pending_close = TradeEvent(
+        event_id="call-close-pending", event_type="close", event_time_ms=expire_at,
+        contract_key=contract_key2, contracts=3, price=0, multiplier=500, currency="HKD", source="futu",
+        target_lot_id=applied2["lot_id"], raw_payload={
+            "side": "buy", "target_lot_id": applied2["lot_id"],
+            "close_type": "cause_pending", "close_reason": "cause_pending",
+            "case_id": "case-meituan-expire",
+        },
+    )
+    persist_trade_event_objects_atomically(repo2, [pending_close])
+    pending_branches = [
+        row for row in build_wheel_read_model(repo2, "lx", expire_at + 1, market="hk")["wheel_branches"]
+        if row["wheel_branch_id"] in chosen2
+    ]
+    assert all(
+        row["active_option_committed_shares"] == 500
+        and "wheel_call_settlement_allocation_pending" in row["reason_codes"]
+        for row in pending_branches
+    )
+    void_pending = TradeEvent(
+        event_id="lifecycle_correction_void_call", event_type="void", event_time_ms=expire_at + 5000,
+        contract_key=contract_key2, contracts=0, price=0, multiplier=500, currency="HKD",
+        source="broker_lifecycle_correction", target_event_id=pending_close.event_id,
+        raw_payload={"schema_version": "lifecycle_correction_void.v1", "void_target_event_id": pending_close.event_id},
+    )
+    confirmed_expire = TradeEvent(
+        event_id="lifecycle_correction_expire_call", event_type="expire_close", event_time_ms=expire_at,
+        contract_key=contract_key2, contracts=3, price=0, multiplier=500, currency="HKD",
+        source="lifecycle_reconciliation", target_lot_id=applied2["lot_id"], raw_payload={
+            "side": "buy", "target_lot_id": applied2["lot_id"],
+            "close_type": "expire_auto_close", "close_reason": "expire_close",
+            "case_id": "case-meituan-expire",
+            "pending_close_event_id": pending_close.event_id, "stock_settlement": {},
+        },
+    )
+    with repo2._writer_connection(begin_immediate=True) as conn:
+        repo2.upsert_trade_event(void_pending, conn=conn)
+        repo2.upsert_trade_event(confirmed_expire, conn=conn, replacing_pending_close_event_id=pending_close.event_id)
+    reconciled_branches = [
+        row for row in build_wheel_read_model(repo2, "lx", expire_at + 6000, market="hk")["wheel_branches"]
+        if row["wheel_branch_id"] in chosen2
+    ]
+    assert len(reconciled_branches) == 3
+    assert sum(row["coverage"]["available_shares"] for row in reconciled_branches) == 1500
+    assert all(
+        row["active_option_committed_shares"] == 0
+        and row["active_option_lot_ids"] == []
+        and row["phase"] == "ready"
+        and row["coverage"]["status"] == "none"
+        and "wheel_call_settlement_allocation_pending" not in row["reason_codes"]
+        for row in reconciled_branches
+    )
+
+
+def test_legacy_project_wheel_lifecycles_releases_expire_close_and_keeps_assignment_pending():
+    from domain.domain.wheel import build_legacy_wheel_event, project_wheel_lifecycles
+
+    put_key = ContractKey.from_values(
+        broker="富途", account="lx", underlying_symbol="3690.HK",
+        option_type="put", strike=75, expiration_ymd="2026-09-25",
+    ).to_dict()
+    call_key = ContractKey.from_values(
+        broker="富途", account="lx", underlying_symbol="3690.HK",
+        option_type="call", strike=80, expiration_ymd="2026-11-27",
+    ).to_dict()
+    wheel_events = [
+        build_legacy_wheel_event(
+            event_id="wheel-start-1", account="lx", lot_id="stock-1",
+            event_type="wheel_started", occurred_at_ms=1000, recorded_at_ms=1001,
+            source_trade_event_id="put-assign-1", payload={"request_id": "assignment:put-assign-1"},
+        )
+    ]
+    base_trades = [
+        {
+            "event_id": "put-assign-1", "event_type": "assignment", "event_time_ms": 1000,
+            "contract_key": put_key, "contracts": 1, "price": 0, "multiplier": 500,
+            "currency": "HKD", "source": "test", "position_side": "short", "raw_payload": {"side": "buy"},
+        },
+        {
+            "event_id": "call-open-1", "event_type": "open", "event_time_ms": 2000,
+            "contract_key": call_key, "contracts": 2, "price": 1.5, "multiplier": 500,
+            "currency": "HKD", "source": "test", "lot_id": "call-lot-1",
+            "raw_payload": {
+                "side": "sell", "strategy": "wheel", "leg_role": "wheel_call",
+                "wheel_call_allocations": [
+                    {"stock_lot_id": "stock-1", "wheel_branch_id": "stock-1", "contracts": 1},
+                    {"stock_lot_id": "stock-2", "wheel_branch_id": "stock-2", "contracts": 1},
+                ],
+            },
+        },
+    ]
+    position_lots = [
+        {
+            "record_id": "call-lot-1",
+            "fields": {
+                "contract_key": call_key, "position_side": "short", "status": "close",
+                "contracts_opened": 2, "contracts_open": 0, "multiplier": 500, "open_event_id": "call-open-1",
+            },
+        }
+    ]
+    assigned_stock = {
+        "assigned_stock_lots": [{
+            "stock_lot_id": "stock-1", "source_assignment_event_id": "put-assign-1",
+            "account": "lx", "broker": "富途", "symbol": "3690.HK", "currency": "HKD",
+            "assigned_at_ms": 1000, "shares_opened": 500, "shares_remaining": 500, "shares_sold": 0,
+        }]
+    }
+
+    expired_batch = project_wheel_lifecycles(
+        wheel_events,
+        [*base_trades, {
+            "event_id": "call-expire-1", "event_type": "expire_close", "event_time_ms": 3000,
+            "contract_key": call_key, "contracts": 2, "price": 0, "multiplier": 500,
+            "currency": "HKD", "source": "test", "target_lot_id": "call-lot-1",
+            "raw_payload": {"side": "buy", "close_type": "expire_auto_close", "close_reason": "expire_close"},
+        }],
+        position_lots, assigned_stock, 4000,
+    )[0]
+    assert expired_batch["phase"] == "ready"
+    assert expired_batch["active_call_lot_ids"] == []
+    assert expired_batch["active_option_committed_shares"] == 0
+    assert "wheel_call_settlement_allocation_pending" not in expired_batch["reason_codes"]
+
+    for terminal_row in (
+        {
+            "event_id": "call-assign-1", "event_type": "assignment", "event_time_ms": 3000,
+            "contract_key": call_key, "contracts": 2, "price": 0, "multiplier": 500,
+            "currency": "HKD", "source": "test", "target_lot_id": "call-lot-1",
+            "raw_payload": {"side": "buy"},
+        },
+        {
+            "event_id": "call-pending-1", "event_type": "close", "event_time_ms": 3000,
+            "contract_key": call_key, "contracts": 2, "price": 0, "multiplier": 500,
+            "currency": "HKD", "source": "test", "target_lot_id": "call-lot-1",
+            "raw_payload": {"side": "buy", "close_type": "cause_pending", "close_reason": "cause_pending"},
+        },
+    ):
+        blocked_batch = project_wheel_lifecycles(
+            wheel_events, [*base_trades, terminal_row], position_lots, assigned_stock, 4000,
+        )[0]
+        assert blocked_batch["phase"] == "call_open"
+        assert blocked_batch["active_call_lot_ids"] == ["call-lot-1"]
+        assert blocked_batch["active_option_committed_shares"] == 500
+        assert "wheel_call_settlement_allocation_pending" in blocked_batch["reason_codes"]
 
 
 def test_legacy_manual_wheel_confirmation_survives_other_branches(tmp_path, monkeypatch):

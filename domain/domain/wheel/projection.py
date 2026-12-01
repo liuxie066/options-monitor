@@ -56,14 +56,38 @@ def _call_contracts_for_branch(fields: Mapping[str, Any], *, branch_id: str, sto
     return None
 
 
+def _call_event_settlement_pending(event: Mapping[str, Any]) -> bool:
+    event_type = _event_type(event)
+    if event_type in {"assignment", "exercise"}:
+        return True
+    if event_type != "close":
+        return False
+    payload = event.get("raw_payload")
+    payload = payload if isinstance(payload, Mapping) else {}
+    tokens = {
+        str(payload.get("close_type") or "").strip().lower(),
+        str(payload.get("close_reason") or "").strip().lower(),
+    }
+    return bool(tokens & {"assignment", "exercise", "cause_pending"})
+
+
+def _call_settlement_allocation_pending(
+    lot_id: str,
+    fields: Mapping[str, Any],
+    trade_events: Sequence[Mapping[str, Any]],
+) -> bool:
+    return fields.get("wheel_call_allocations") is not None and any(
+        _call_event_settlement_pending(event)
+        and str(event.get("target_lot_id") or "").strip() == lot_id
+        for event in trade_events
+    )
+
+
 def _call_allocation_held(lot_id: str, fields: Mapping[str, Any],
                           trade_events: Sequence[Mapping[str, Any]]) -> bool:
     if _contracts_open(fields) > 0:
         return True
-    return fields.get("wheel_call_allocations") is not None and any(
-        _event_type(event) in {"assignment", "exercise", "expire_close"}
-        and str(event.get("target_lot_id") or "") == lot_id
-        for event in trade_events)
+    return _call_settlement_allocation_pending(lot_id, fields, trade_events)
 
 
 def _event_type(row: Mapping[str, Any]) -> str:
@@ -1234,10 +1258,8 @@ def project_wheel_lifecycles(
             and str(row.get("target_lot_id") or "").strip()
             in {call_lot_id for call_lot_id, _fields in linked_lots}
         }
-        if any(fields.get("wheel_call_allocations") is not None and any(
-            _event_type(event) in {"assignment", "exercise", "expire_close"}
-            and str(event.get("target_lot_id") or "") == call_lot_id
-            for event in active_trade_events)
+        if any(
+            _call_settlement_allocation_pending(call_lot_id, fields, active_trade_events)
             for call_lot_id, fields in linked_lots
         ):
             reasons.add("wheel_call_settlement_allocation_pending")
@@ -1809,10 +1831,7 @@ def project_wheel_branches(
                 if direction == "call" else _contracts_open(fields) > 0)
         )
         if direction == "call" and any(
-            fields.get("wheel_call_allocations") is not None
-            and any(_event_type(event) in {"assignment", "exercise", "expire_close"}
-                    and str(event.get("target_lot_id") or "") == option_lot_id
-                    for event in active_trade_events)
+            _call_settlement_allocation_pending(option_lot_id, fields, active_trade_events)
             for option_lot_id, fields in linked_lots
         ):
             reasons.add("wheel_call_settlement_allocation_pending")
