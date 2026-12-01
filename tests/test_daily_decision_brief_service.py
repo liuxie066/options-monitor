@@ -1693,7 +1693,7 @@ def test_candidate_index_uses_one_ranked_candidate_per_symbol_beyond_display_lim
     assert len(brief["candidates"]["sell_put"]) == 5
     from src.application.daily_decision_brief_renderer import build_daily_brief_user_view
     assert len(build_daily_brief_user_view(brief)["candidates"]) == 3
-    assert len(build_daily_brief_user_view(brief, limits={"max_candidates_per_strategy": 5})["candidates"]) == 5
+    assert len(build_daily_brief_user_view(brief, limits={"max_candidates_per_strategy": 5})["candidates"]) == 4
     assert len(brief["candidate_index"]) == 4
     by_symbol = {item["symbol"]: item for item in brief["candidate_index"]}
     assert by_symbol["NVDA"]["contract_count"] == 2
@@ -2659,6 +2659,95 @@ def test_combo_yield_selects_one_pair_per_symbol_and_ranks_before_truncation(tmp
         "combo_yield:NVDA:NVDA_P100:NVDA_C125",
     ]
     assert all(item["strategy_group_id"] == "" for item in combo_actions)
+
+
+def test_combo_yield_snapshot_cross_symbol_order_flows_into_daily_brief_top3(tmp_path: Path) -> None:
+    from src.application.combo_yield_candidate_snapshot import seal_combo_yield_candidate_snapshot
+    from src.application.daily_decision_brief_renderer import build_daily_brief_user_view
+
+    _account_dir(tmp_path)
+    raw_pairs = [
+        {
+            "symbol": symbol,
+            "candidate_pair_id": f"combo_yield:{symbol}:{symbol}_P100:{symbol}_C125",
+            "put_contract_symbol": f"{symbol}_P100",
+            "call_contract_symbol": f"{symbol}_C125",
+            "put_expiration": "2026-08-21",
+            "call_expiration": "2026-08-21",
+            "put_strike": 100.0,
+            "call_strike": 125.0,
+            "bid": 4.25,
+            "linked_call_ask": 0.55,
+            "cash_required_usd": 10_000.0,
+            "cash_free_usd": 50_000.0,
+            "structure_mode": "same_expiry_pair",
+            "funding_accepted": True,
+            "call_delta": 0.20,
+            "net_credit_retention": retention,
+        }
+        for symbol, retention in (
+            ("NVDA", 0.60),
+            ("MSFT", 0.75),
+            ("AAPL", 0.90),
+            ("META", 0.80),
+        )
+    ]
+    seal_combo_yield_candidate_snapshot(
+        base=tmp_path,
+        run_id="run-1",
+        account="lx",
+        market="us",
+        account_config_sha256="f" * 64,
+        strategy_policy_sha256="1" * 64,
+        dependencies=_fixture_dependencies(),
+        scan_statuses=[
+            {
+                "symbol": row["symbol"],
+                "strategy_mode": "combo_yield",
+                "variant": "sp_lc",
+                "status": "completed",
+                "quote_snapshot_id": None,
+                "quote_receipt_relpath": None,
+            }
+            for row in raw_pairs
+        ],
+        funding_put_decisions=[],
+        pair_evaluations=[
+            {
+                **row,
+                "diagnostic_scope": "pair",
+                "diagnostic_stage": "pair_filter",
+                "accepted": True,
+                "reject_reasons": "",
+            }
+            for row in raw_pairs
+        ],
+        rank_records=[
+            {
+                **row,
+                "baseline_rank": 1,
+                "shadow_rank": 1,
+                "baseline_selected": True,
+                "shadow_selected": True,
+                "rank_changed": False,
+            }
+            for row in raw_pairs
+        ],
+        ranked_pairs=raw_pairs,
+        run_mode={"scan_mode": "standard", "executable": True},
+        sealed_at="2026-07-17T14:00:00+00:00",
+    )
+
+    brief = _assemble(tmp_path)
+    assert [row["symbol"] for row in brief["candidates"]["combo_yield"]] == [
+        "AAPL",
+        "META",
+        "MSFT",
+        "NVDA",
+    ]
+    view = build_daily_brief_user_view(brief, delivery_kind="fixed_report")
+    assert [row["symbol"] for row in view["candidates"]] == ["AAPL", "META", "MSFT"]
+    assert view["candidate_omissions"] == ["组合增强 本轮 4 个候选，入选 3 个，另有 1 个未展开"]
 
 
 def test_combo_snapshot_partial_status_warns_without_csv_authority(

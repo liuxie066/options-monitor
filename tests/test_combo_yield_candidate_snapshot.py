@@ -421,3 +421,130 @@ def test_combo_yield_snapshot_projections_preserve_sealed_facts(
         for item in payload["pair_evaluations"]
         if item["eligibility_status"] == "rejected"
     ]
+
+
+def _symbol_combo_bundle(symbol: str, *, retention: float, call_delta: float = 0.20, funding_accepted: bool = True):
+    pair = _pair(
+        candidate_pair_id=f"combo_yield:{symbol}:{symbol}_P100:{symbol}_C125",
+        symbol=symbol,
+        put_contract_symbol=f"{symbol}_P100",
+        call_contract_symbol=f"{symbol}_C125",
+        funding_accepted=funding_accepted,
+        net_credit_retention=retention,
+        call_delta=call_delta,
+    )
+    scope = {**_scope(), "symbol": symbol}
+    evaluation = {
+        **pair,
+        "diagnostic_scope": "pair",
+        "diagnostic_stage": "pair_filter",
+        "accepted": True,
+        "reject_reasons": "",
+    }
+    rank_record = {
+        **pair,
+        "baseline_rank": 1,
+        "shadow_rank": 1,
+        "baseline_selected": True,
+        "shadow_selected": True,
+        "rank_changed": False,
+    }
+    return scope, pair, evaluation, rank_record
+
+
+def test_combo_yield_snapshot_ranks_pairs_across_symbols_canonically(tmp_path: Path) -> None:
+    bundles = [
+        _symbol_combo_bundle("NVDA", retention=0.60),
+        _symbol_combo_bundle("MSFT", retention=0.75),
+        _symbol_combo_bundle("AAPL", retention=0.90),
+        _symbol_combo_bundle("META", retention=0.80),
+    ]
+    payload = _seal(
+        tmp_path,
+        scan_statuses=[b[0] for b in bundles],
+        ranked_pairs=[b[1] for b in bundles],
+        pair_evaluations=[b[2] for b in bundles],
+        rank_records=[b[3] for b in bundles],
+    )
+
+    assert [row["symbol"] for row in payload["ranked_pairs"]] == [
+        "AAPL",
+        "META",
+        "MSFT",
+        "NVDA",
+    ]
+    loaded = load_combo_yield_candidate_snapshot(base=tmp_path, run_id="run-1", account="lx")
+    assert [row["symbol"] for row in loaded["ranked_pairs"]] == [
+        "AAPL",
+        "META",
+        "MSFT",
+        "NVDA",
+    ]
+
+
+def test_combo_yield_snapshot_cross_symbol_tie_break_is_input_order_independent(tmp_path: Path) -> None:
+    a = _symbol_combo_bundle("AAPL", retention=0.80)
+    b = _symbol_combo_bundle("NVDA", retention=0.80)
+    (tmp_path / "ab").mkdir()
+    (tmp_path / "ba").mkdir()
+
+    first = _seal(
+        tmp_path / "ab",
+        scan_statuses=[a[0], b[0]],
+        ranked_pairs=[a[1], b[1]],
+        pair_evaluations=[a[2], b[2]],
+        rank_records=[a[3], b[3]],
+    )
+    second = _seal(
+        tmp_path / "ba",
+        scan_statuses=[b[0], a[0]],
+        ranked_pairs=[b[1], a[1]],
+        pair_evaluations=[b[2], a[2]],
+        rank_records=[b[3], a[3]],
+    )
+    assert [row["symbol"] for row in first["ranked_pairs"]] == ["AAPL", "NVDA"]
+    assert [row["symbol"] for row in second["ranked_pairs"]] == ["AAPL", "NVDA"]
+
+
+def test_combo_yield_experience_snapshot_ranks_pairs_across_symbols(tmp_path: Path) -> None:
+    bundles = [
+        _symbol_combo_bundle("NVDA", retention=0.60),
+        _symbol_combo_bundle("AAPL", retention=0.90),
+    ]
+    payload = _seal(
+        tmp_path,
+        run_mode={
+            "scan_mode": "experience",
+            "capacity_source": "demo_scenario",
+            "executable": False,
+            "account_display_name": "Demo",
+        },
+        dependencies=[item for item in _dependencies() if item["kind"] in {"required_data", "fx", "earnings_rv"}],
+        scan_statuses=[b[0] for b in bundles],
+        ranked_pairs=[b[1] for b in bundles],
+        pair_evaluations=[b[2] for b in bundles],
+        rank_records=[b[3] for b in bundles],
+    )
+    assert [row["symbol"] for row in payload["ranked_pairs"]] == ["AAPL", "NVDA"]
+
+
+def test_combo_yield_validator_accepts_historical_unranked_snapshot(tmp_path: Path) -> None:
+    bundles = [
+        _symbol_combo_bundle("NVDA", retention=0.60),
+        _symbol_combo_bundle("AAPL", retention=0.90),
+    ]
+    payload = dict(
+        _seal(
+            tmp_path,
+            scan_statuses=[b[0] for b in bundles],
+            ranked_pairs=[b[1] for b in bundles],
+            pair_evaluations=[b[2] for b in bundles],
+            rank_records=[b[3] for b in bundles],
+        )
+    )
+    # Simulate a historical sealed v4 file whose ranked_pairs were stored in watchlist order.
+    payload["ranked_pairs"] = list(reversed(payload["ranked_pairs"]))
+    payload["content_sha256"] = canonical_sha256(
+        {key: value for key, value in payload.items() if key != "content_sha256"}
+    )
+    validate_combo_yield_candidate_snapshot(payload, expected_run_id="run-1", expected_account="lx")
