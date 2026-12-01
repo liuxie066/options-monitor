@@ -1443,6 +1443,23 @@ def _roll_selection_key(row: Mapping[str, Any]) -> tuple[Any, ...]:
     )
 
 
+def _select_symbol_representatives(
+    rows: list[Mapping[str, Any]],
+) -> list[Mapping[str, Any]]:
+    """Keep at most one highest-ranked candidate per symbol in sealed rank order."""
+    ordered = sorted(rows, key=lambda row: (_sort_number(row.get("rank")), _selection_identity(row)))
+    selected: list[Mapping[str, Any]] = []
+    seen: set[Any] = set()
+    for row in ordered:
+        symbol = _upper(row.get("symbol"))
+        key: Any = symbol if symbol else _selection_identity(row)
+        if key in seen:
+            continue
+        seen.add(key)
+        selected.append(row)
+    return selected
+
+
 def _selection_plan(
     brief: Mapping[str, Any], diff: Mapping[str, Any], limits: Mapping[str, int], budget: _RenderBudget,
     *, now_utc: datetime | None = None, next_fixed_report_at_utc: Any = None,
@@ -1580,8 +1597,10 @@ def _selection_plan(
             represented = {str(row.get("wheel_branch_id") or row.get("position_lot_id") or "") for row in rows}
             rows = [*rows, *(row for key, row in wheel_by_branch.items()
                             if key not in represented and (_whole_number(row.get("recommended_contracts")) or 0) > 0)]
+            rows.sort(key=lambda row: (_sort_number(row.get("rank")), _selection_identity(row)))
+        else:
+            rows = _select_symbol_representatives(rows)
         candidate_counts[family] = len(rows)
-        rows.sort(key=lambda row: (_sort_number(row.get("rank")), _selection_identity(row)))
         for row in rows[:limits["max_candidates_per_strategy"]]:
             item = {"kind": "candidate", "tier": "B", "family": family,
                     "family_index": family_index, "row": row}
@@ -3060,7 +3079,7 @@ def _capacity_views(
         )
         out.append(f"{symbol} {contract}：按当前现金最多 {contracts} 手")
     reminders = []
-    if len(all_sell_put_rows) > 1 and out:
+    if len(_select_symbol_representatives(all_sell_put_rows)) > 1 and out:
         reminders.append(_SHARED_SELL_PUT_CAPACITY_REMINDER)
 
     covered_call_rows = list(selected_rows.get("covered_call") or [])

@@ -117,7 +117,10 @@ def test_candidates_round_robin_by_sealed_rank_and_do_not_promote_diff_changes()
     }
     # Combo keeps its actual sealed two-leg shape.
     combo = _brief()["candidates"]["combo_yield"][0]
-    brief["candidates"]["combo_yield"] = [{**combo, "rank": rank} for rank in (2, 1)]
+    brief["candidates"]["combo_yield"] = [
+        {**combo, "rank": rank, "symbol": f"combo_yield{rank}"}
+        for rank in (2, 1)
+    ]
     view = build_daily_brief_user_view(brief, diff={"changes": []})
     assert [(row["family"], row["rank"]) for row in view["candidates"]] == [
         (family, 1) for family in families

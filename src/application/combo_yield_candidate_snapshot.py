@@ -7,7 +7,10 @@ from pathlib import Path
 from typing import Any, Iterable, Mapping
 
 from domain.domain.decision_state_fingerprint import canonical_sha256
-from domain.domain.engine import validate_candidate_decision_payload
+from domain.domain.engine import (
+    select_best_combo_yield_per_symbol,
+    validate_candidate_decision_payload,
+)
 from src.application.candidate_snapshot_contract import (
     CandidateSnapshotContractError,
     assert_current_candidate_artifact_boundary,
@@ -622,7 +625,7 @@ def seal_combo_yield_candidate_snapshot(
                 strategy_policy_sha256=policy_hash,
                 dependencies=dependency_input,
                 scan_statuses=status_input,
-                selected_candidates=pair_input,
+                selected_candidates=select_best_combo_yield_per_symbol(pair_input),
                 evidence={
                     "funding_put_decisions": decision_input,
                     "pair_evaluations": evaluation_input,
@@ -643,17 +646,18 @@ def seal_combo_yield_candidate_snapshot(
         decisions = _funding_put_decisions(decision_input)
         evaluations = _pair_evaluations(evaluation_input)
         ranks = _rank_records(rank_input)
-        evaluations = _bind_selection_states(
-            evaluations,
-            rank_records=ranks,
-            ranked_pairs=pairs,
-        )
         _validate_evidence_identity(
             run_id=run_id_norm,
             account=account_norm,
             scopes=scopes,
             funding_put_decisions=decisions,
             pair_evaluations=evaluations,
+            rank_records=ranks,
+            ranked_pairs=pairs,
+        )
+        pairs = select_best_combo_yield_per_symbol(pairs)
+        evaluations = _bind_selection_states(
+            evaluations,
             rank_records=ranks,
             ranked_pairs=pairs,
         )
