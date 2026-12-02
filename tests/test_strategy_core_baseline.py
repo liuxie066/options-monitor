@@ -32,6 +32,11 @@ def test_original_metric_and_policy_contract(case):
         assert exc.value.to_payload() == expected
         return
     metrics = calculate_opening_candidate_metrics(raw, **kwargs)
+    assert metrics.pop("quote_integrity_mode") == "v2"
+    metrics.pop("quote_diagnostic_flags", None)
+    assert metrics.pop("half_spread_cost") == round(
+        ((raw["ask"] - raw["bid"]) / 2.0) * raw["multiplier"], 6
+    )
     if case["mode"] == "call":
         assert metrics.pop("net_sale_price") == round(
             raw["strike"] + case["metrics"]["net_income"] / raw["multiplier"], 6)

@@ -194,6 +194,8 @@ def test_service_reads_one_tuple_and_serializes_only_the_canonical_contract() ->
         "terminated_option_net_income",
         "sell_option_win_rate",
         "buy_option_win_rate",
+        "sell_option_cash_distribution",
+        "buy_option_cash_distribution",
         "option_return",
         "daily_occupied_capital",
         "breakdowns",

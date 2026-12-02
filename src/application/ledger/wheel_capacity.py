@@ -141,6 +141,11 @@ def build_shared_cash_capacity_fact(
         portfolio_context.get("capacity_identity_hash") or ""
     ).strip() or canonical_sha256(authority)
     normalized_fx = _normalized_fx_snapshot(fx_snapshot)
+    from domain.domain.risk_capacity import normalize_cross_currency_fx_haircut_pct
+
+    haircut_pct = normalize_cross_currency_fx_haircut_pct(
+        portfolio_context.get("cross_currency_fx_haircut_pct")
+    )
     identity_payload = {
         "schema_version": WHEEL_PUT_CASH_CAPACITY_FACT_SCHEMA,
         "account": account_value,
@@ -153,6 +158,7 @@ def build_shared_cash_capacity_fact(
         "decision_state_fingerprint": option_context.get("decision_state_fingerprint"),
         "wheel_intent_reservations": reservations,
         "fx_snapshot": normalized_fx,
+        **({"cross_currency_fx_haircut_pct": haircut_pct} if haircut_pct > 0.0 else {}),
         "status": status,
         "reason": reason,
     }

@@ -83,6 +83,8 @@ _OPTION_PERFORMANCE_OUTPUT_CONTRACT: dict[str, Any] = {
         "option_net_cashflow",
         "sell_option_win_rate",
         "buy_option_win_rate",
+        "sell_option_cash_distribution",
+        "buy_option_cash_distribution",
         "option_return",
         "daily_occupied_capital",
         "breakdowns.opening_years",
@@ -125,6 +127,8 @@ _OPTION_PERFORMANCE_OUTPUT_CONTRACT: dict[str, Any] = {
         "option_net_cashflow",
         "sell_option_win_rate",
         "buy_option_win_rate",
+        "sell_option_cash_distribution",
+        "buy_option_cash_distribution",
         "option_return",
         "daily_occupied_capital",
         "quality",
@@ -140,6 +144,8 @@ _OPTION_PERFORMANCE_OUTPUT_CONTRACT: dict[str, Any] = {
         "option_net_cashflow",
         "sell_option_win_rate",
         "buy_option_win_rate",
+        "sell_option_cash_distribution",
+        "buy_option_cash_distribution",
         "option_return", "breakdowns", "quality", "rows", "view", "group_by", "pagination",
         "daily_occupied_capital",
         "next_cursor", "continuation_status", "body_range", "body_complete", "text",
@@ -1060,15 +1066,15 @@ OPTION_PERFORMANCE_REPORT_TOOL = build_agent_tool(
     name="option_performance_report",
     catalog_summary="默认查询本月已终结期权净收益；对账现金流和开仓批次分析需明确选择。",
     description=(
-        "Read-only; default mtd/terminated: 本月已终结期权净收益. Select ended shares by actual close, expiry, "
-        "assignment or exercise time, including carry-in and partial closes. Include allocated opening cash "
+        "Read-only; default mtd/terminated: 本月已终结期权净收益. Select ended shares by actual close/expiry/"
+        "assignment/exercise time, including carry-in and partial closes. Include allocated opening cash "
         "and actual option fees; exclude stock principal, fees and PnL. Rows, groups, wins and returns use "
         "this basis. cashflow is reconciliation (summary only); opening_cohort is explicit batch analysis. "
-        "Never substitute either cash metric for income. Cohort open returns assume expiry; daily principal "
+        "Never substitute cash metrics for income. Cohort open returns assume expiry; daily principal "
         "includes carry-in and is not the return denominator. CNY uses persisted event FX, never live quotes/FX. "
         "actual_fee_missing/fee_estimated mean unconfirmed actual fees, not sync status; never estimate net amounts. "
         "Only independent current evidence proves pending sync; preserve failed or overdue evidence. A hash change "
-        "prove neither rebuild loss/actor nor a need to rebuild/backfill. freshness.as_of is statistical cutoff, "
+        "proves neither rebuild loss/actor nor rebuild/backfill. freshness.as_of is statistical cutoff, "
         "not sync time. Explain gaps only for affected metrics/currencies."
 
     ),
@@ -1078,12 +1084,12 @@ OPTION_PERFORMANCE_REPORT_TOOL = build_agent_tool(
         "config_key": {"type": "string", "enum": ["us", "hk"], "description": "Market config"},
         "config_path": "optional explicit config path",
         "data_config": "optional explicit data config path",
-        "account": "optional account label; omitted aggregates all accounts",
-        "broker": "optional broker filter; omitted aggregates all brokers",
+        "account": "optional account; omitted aggregates all",
+        "broker": "optional broker; omitted aggregates all",
         "period": {
             "type": "string",
             "enum": ["mtd", "ytd", "month", "year"],
-            "description": "Choose one period: mtd/ytd use an optional as_of_date; month requires month; year requires year.",
+            "description": "mtd/ytd accept optional as_of_date; month/year require matching field.",
         },
         "as_of_date": {
             "type": ["string", "null"],

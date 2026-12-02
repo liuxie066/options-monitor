@@ -84,6 +84,21 @@ def _normalized_currency_amounts(values: Mapping[str, Any] | None) -> dict[str, 
     return normalized
 
 
+MAX_CROSS_CURRENCY_FX_HAIRCUT_PCT = 0.50
+
+
+def normalize_cross_currency_fx_haircut_pct(value: Any) -> float:
+    """Validate optional cross-currency FX haircut in [0.0, 0.50]; None defaults to 0.0."""
+    if value is None or value == "":
+        return 0.0
+    if isinstance(value, bool):
+        raise ValueError("cross_currency_fx_haircut_pct must be numeric within [0.0, 0.50]")
+    num = _to_float(value)
+    if num is None or num < 0.0 or num > MAX_CROSS_CURRENCY_FX_HAIRCUT_PCT:
+        raise ValueError("cross_currency_fx_haircut_pct must be within [0.0, 0.50]")
+    return float(num)
+
+
 def compute_sell_put_effective_cash(
     *,
     cash_by_currency: Mapping[str, Any] | None,
@@ -92,6 +107,7 @@ def compute_sell_put_effective_cash(
     convert_currency: Callable[[float, str, str], float | None],
     cash_required_native: Any = None,
     fx_status: str | None = None,
+    cross_currency_fx_haircut_pct: Any = 0.0,
 ) -> SellPutEffectiveCash:
     """Compute assignment capacity in the option's native currency.
 
@@ -118,6 +134,10 @@ def compute_sell_put_effective_cash(
     if required is not None and required <= 0:
         return SellPutEffectiveCash(False, native, None, "cash_required_invalid")
 
+    try:
+        haircut_pct = normalize_cross_currency_fx_haircut_pct(cross_currency_fx_haircut_pct)
+    except ValueError:
+        return SellPutEffectiveCash(False, native, None, "cross_currency_fx_haircut_invalid")
     total_native = cash.get(native, 0.0) - secured.get(native, 0.0)
     usable_component_count = 1 if native in cash or native in secured else 0
     skipped_positive: list[str] = []
@@ -150,7 +170,11 @@ def compute_sell_put_effective_cash(
             skipped_positive.append(currency)
             continue
         usable_component_count += 1
-        total_native += converted_value
+        # Only discount non-native POSITIVE free cash; never shrink negative balances or deficits.
+        if net_amount > 0 and haircut_pct > 0.0:
+            total_native += converted_value * (1.0 - haircut_pct)
+        else:
+            total_native += converted_value
 
     if usable_component_count == 0:
         reason = (
@@ -858,6 +882,7 @@ def allocate_wheel_put_cash_capacity(
                 convert_currency=convert_currency,
                 cash_required_native=unit_required,
                 fx_status=str(fact.get("fx_status") or ""),
+                cross_currency_fx_haircut_pct=fact.get("cross_currency_fx_haircut_pct", 0.0),
             )
             if not effective.available or effective.cash_free is None:
                 result["allocation_reason"] = effective.reason
@@ -1324,7 +1349,8 @@ def evaluate_booked_option_capacity(
             available = compute_sell_put_effective_cash(cash_by_currency=cash_by_currency,
                 cash_secured_by_currency=secured, native_currency=native, cash_required_native=float(required),
                 convert_currency=convert_currency,
-                fx_status=fx_status)
+                fx_status=fx_status,
+                cross_currency_fx_haircut_pct=fact.get("cross_currency_fx_haircut_pct", 0.0))
             if not available.available or available.cash_free is None:
                 reasons.add("cash_capacity_unavailable")
             else:

@@ -23,6 +23,10 @@ from domain.domain.close_advice import (
     safe_int,
     select_close_advice_notification_rows,
 )
+from domain.domain.position_risk_alerts import (
+    highest_severity_from_row,
+    parse_position_risk_alerts,
+)
 from domain.domain.engine import (
     EARNINGS_NEAR_EXPIRY_POLICY_VERSION,
     EARNINGS_NEAR_EXPIRY_WINDOW_DAYS,
@@ -345,7 +349,19 @@ def assemble_daily_decision_brief(
     )
     checkpoint_started = monotonic()
     close_enabled = bool((config_map.get("close_advice") or {}).get("enabled", False))
-    if close_enabled:
+    core_risk_manifest_exists = False
+    if not close_enabled:
+        manifest_file = run_account_dir / "close_advice.manifest.json"
+        if manifest_file.is_file():
+            try:
+                manifest_payload = json.loads(manifest_file.read_text(encoding="utf-8"))
+                core_risk_manifest_exists = bool(
+                    isinstance(manifest_payload, Mapping)
+                    and manifest_payload.get("core_risk_only") is True
+                )
+            except Exception:
+                core_risk_manifest_exists = False
+    if close_enabled or core_risk_manifest_exists:
         close_rows, close_available = _load_close_advice(
             path=run_account_dir / "close_advice.csv",
             run_account_dir=run_account_dir,
@@ -505,6 +521,7 @@ def assemble_daily_decision_brief(
         first_known = next((item for _row, item in put_capacity_rows if item is not None), None)
         if first_known is not None:
             capacity["sell_put"] = first_known
+    _attach_non_earnings_alternatives(candidate_payloads["sell_put"])
 
     call_capacity_rows: list[tuple[dict[str, Any], dict[str, Any] | None]] = []
     for rank, row in enumerate(selected_calls, start=1):
@@ -544,6 +561,7 @@ def assemble_daily_decision_brief(
                     event_risk=event_risk,
                 )
             )
+    _attach_non_earnings_alternatives(candidate_payloads["covered_call"])
     if call_capacity_rows:
         first_known = next((item for _row, item in call_capacity_rows if item is not None), None)
         if first_known is not None:
@@ -2189,6 +2207,22 @@ def _candidate_view(
                 if row.get(field) not in (None, "")
             },
         }
+    metrics_map = _candidate_metrics(row, rank=rank)
+    for vol_key in (
+        "ohlc_rv_parkinson",
+        "ohlc_rv_yang_zhang",
+        "intraday_vol_ratio",
+        "intraday_vol_underestimation_alert",
+        "rv_cone_status",
+        "cone_sample_count",
+        "cone_start_date",
+        "cone_end_date",
+        "rv_percentile_observed",
+        "rv_percentile_252d",
+        "low_vol_cone_alert",
+    ):
+        if row.get(vol_key) not in (None, ""):
+            metrics_map[vol_key] = _json_safe(row.get(vol_key))
     return {
         "candidate_id": _text(row.get("candidate_id")),
         "rank": rank,
@@ -2206,12 +2240,67 @@ def _candidate_view(
         "expiration": _text(row.get("expiration") or row.get("expiration_ymd")),
         "strike": _number(row.get("strike")),
         "priority": _priority_from_row(row, default="P1"),
-        "metrics": _candidate_metrics(row, rank=rank),
+        "metrics": metrics_map,
         "capacity": dict(capacity or {}),
         "event_risk": dict(event_risk or {}),
         "source": _source_view(row),
         **required_data_coverage_fields(row),
     }
+
+
+def _candidate_has_nonblocking_earnings(item: Mapping[str, Any]) -> bool:
+    ev = item.get("event_risk")
+    if not isinstance(ev, Mapping):
+        return False
+    if ev.get("nonblocking_events") or ev.get("earnings_nonblocking_events"):
+        return True
+    dates = str(ev.get("earnings_nonblocking_event_dates") or ev.get("nonblocking_event_dates") or "").strip()
+    if dates:
+        return True
+    classification = str(ev.get("classification") or ev.get("earnings_classification") or "").strip().lower()
+    return classification == "nonblocking"
+
+
+def _candidate_is_earnings_free(item: Mapping[str, Any]) -> bool:
+    ev = item.get("event_risk")
+    if not isinstance(ev, Mapping):
+        return False
+    status = str(ev.get("status") or ev.get("earnings_evidence_status") or "").strip().lower()
+    if status and status not in {"ready", "ok", "clear", "none"}:
+        return False
+    if ev.get("has_event") is True or ev.get("earnings_has_event") is True:
+        return False
+    if ev.get("nonblocking_events") or ev.get("blocking_events") or ev.get("events"):
+        return False
+    return not _candidate_has_nonblocking_earnings(item)
+
+
+def _attach_non_earnings_alternatives(candidates: list[dict[str, Any]]) -> None:
+    """Attach the highest-ranked same-symbol earnings-free accepted alternative to cross-earnings Top1."""
+    by_symbol: dict[str, list[dict[str, Any]]] = {}
+    for item in candidates:
+        sym = _text(item.get("symbol")).upper()
+        if sym:
+            by_symbol.setdefault(sym, []).append(item)
+    for _sym, sym_items in by_symbol.items():
+        if not sym_items:
+            continue
+        top1 = sym_items[0]
+        if not _candidate_has_nonblocking_earnings(top1):
+            continue
+        alt = next((cand for cand in sym_items[1:] if _candidate_is_earnings_free(cand)), None)
+        if alt is None:
+            continue
+        alt_metrics = alt.get("metrics") if isinstance(alt.get("metrics"), Mapping) else {}
+        top1["non_earnings_alternative"] = {
+            "contract_symbol": alt.get("contract_symbol"),
+            "expiration": alt.get("expiration"),
+            "strike": alt.get("strike"),
+            "dte": alt_metrics.get("dte"),
+            "annualized_return": alt_metrics.get("annualized_return"),
+            "net_income": alt_metrics.get("net_income"),
+            "currency": alt_metrics.get("currency"),
+        }
 
 
 def _close_action(row: Mapping[str, Any], *, account: str) -> dict[str, Any]:
@@ -2307,6 +2396,10 @@ def _position_view(
     if "roll_advice" in row:
         out["roll_advice"] = row["roll_advice"]
         out["roll_notification_eligible"] = True
+    parsed_alerts = parse_position_risk_alerts(row.get("risk_alerts_json") or row.get("risk_alerts"))
+    if parsed_alerts:
+        out["risk_alerts"] = parsed_alerts
+        out["highest_risk_alert_severity"] = highest_severity_from_row(row)
     out["metrics"] = {
         key: _json_safe(row.get(key))
         for key in (

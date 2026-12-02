@@ -264,6 +264,18 @@ CC 仅对合格的净收现金候选排序，与 Put 使用同一排序逻辑：
 
 不保留 Position Advice v2 专属的 plan/current pointer、authority mode、promotion gate/timer、notification token、allocator 或 lifecycle reconciliation 外壳。不建空的 v2 兼容层。
 
+### 核心持仓风险告警（独立于可选止盈插件）
+
+核心持仓风险监测由纯领域模块 `domain/domain/position_risk_alerts.py` 拥有，与可选 `om-position-advice-plugin` 止盈/滚仓解耦：只要账户账本存在未平仓短腿期权（且未显式设 `close_advice.core_risk_enabled=false`），无论是否安装插件、无论 `close_advice.enabled` 是否开启，均自动规划核心行情并输出风险告警：
+
+- **`same_day_expiry_disposition`（RED）**：仅针对 `position_lifecycle_state == "expiry_day"`（`dte == 0`），绝不误报已过期 `settlement_pending`；有报价附价内外状态，无报价仍发日期提醒并显式标 `moneyness_status="unavailable"`。
+- **`pin_risk_warning`（`dte<=1` RED / `dte==2` WARN）**：`0 <= dte <= 2` 且现价贴近行权价（相对偏离 `<= 1.5%` 或美股 `<= 0.50`）；缺报价时标 `pin_risk_status="unavailable"`。
+- **`cc_ex_dividend_early_assignment`（RED）**：仅针对美式、严格价内（`spot > strike`）、同币种 Short Call，当 `src/application/corporate_actions.py::fetch_upcoming_ex_dividends`（复用 `FutuGateway.get_rehab`，显式标注 `coverage="announced_only_unverified_forward"`）返回临近除息日且 `extrinsic < expected_dividend` 时触发风险提醒。
+- **`deep_itm_parity_assignment`（WARN）**：严格价内短腿满足 `|delta| > 0.95` 或 `extrinsic <= 2 * price_tick`。
+- **`combo_leg_association_guard`（WARN）**：按真实多腿角色区分文案——`cc_lp` 提示保护腿（`long_put`）严禁孤立平仓，`csp_lc` 提示参与腿（`participation_call`）整组评估。
+
+告警以 `risk_alerts_json` 与 `highest_risk_alert_severity` 随报告 manifest 绑定落盘；RED 告警通过既有 Daily Brief 投递确认状态机以 `position-risk-alert:v1:<account>:<market>:<severity>:<alert_code>:<digest>` 身份置顶推送与幂等去重。
+
 ## 所有权
 
 | 组件 | 责任 |

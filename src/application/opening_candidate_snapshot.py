@@ -229,6 +229,13 @@ def seal_opening_candidate_snapshot(
     scope_results = _scope_results(statuses=statuses, decisions=decisions)
     seal_time = _timestamp(sealed_at or datetime.now(timezone.utc))
 
+    scan_evidence_stats = build_scan_evidence_stats(
+        decisions=decisions,
+        run_id=run_id_norm,
+        account=account_norm,
+        market=market_norm,
+        account_config_sha256=account_config_hash,
+    )
     payload: dict[str, Any] = {
         "schema_version": OPENING_SINGLE_INPUT_SNAPSHOT_SCHEMA,
         "run_id": run_id_norm,
@@ -253,6 +260,7 @@ def seal_opening_candidate_snapshot(
         "opening_status": opening_status,
         "strategy_results": strategy_results,
         "scope_results": scope_results,
+        "scan_evidence_stats": scan_evidence_stats,
         "candidate_decisions": decisions,
         "ranked_candidates": ranked,
         "ranking_inputs": ranking_inputs,
@@ -940,6 +948,81 @@ def _contract_scope_rv_reason(scope: Mapping[str, Any]) -> str | None:
         if isinstance(raw, str) and raw.strip():
             return raw.strip()
     return None
+
+
+def build_scan_evidence_stats(
+    *,
+    decisions: Iterable[Mapping[str, Any]],
+    run_id: str,
+    account: str,
+    market: str,
+    account_config_sha256: str,
+) -> dict[str, Any]:
+    """Summarize contract-level evidence counts using single-contract denominator."""
+    unavailable_reasons = frozenset(
+        {
+            REJECT_EVIDENCE_UNAVAILABLE,
+            REJECT_INPUT_INVALID,
+            REJECT_INPUT_MISSING,
+            REJECT_RISK_EARNINGS_UNAVAILABLE,
+            REJECT_RISK_DELTA_UNAVAILABLE,
+        }
+    )
+    evaluated = 0
+    evidence_unavailable = 0
+    diagnostic_gap = 0
+    unavailable_by_reason: dict[str, int] = {}
+    for record in decisions:
+        if not isinstance(record, Mapping):
+            continue
+        evaluated += 1
+        opening = (
+            record.get("opening_decision")
+            if isinstance(record.get("opening_decision"), Mapping)
+            else record
+        )
+        if bool(opening.get("accepted")):
+            continue
+        rejects = opening.get("rejects") or []
+        reasons = [str(item.get("reason") or "") for item in rejects if isinstance(item, Mapping)]
+        matched = unavailable_reasons.intersection(reasons)
+        definitive = set(reasons) - unavailable_reasons
+        gap_codes: list[str] = []
+        if matched:
+            diagnostic_gap += 1
+            for item in rejects:
+                if not isinstance(item, Mapping) or str(item.get("reason") or "") not in matched:
+                    continue
+                val = item.get("metric_value")
+                code = None
+                if isinstance(val, Mapping):
+                    raw_codes = val.get("reason_codes")
+                    if isinstance(raw_codes, (list, tuple)) and raw_codes:
+                        code = str(raw_codes[0])
+                    elif val.get("reason_code"):
+                        code = str(val.get("reason_code"))
+                gap_codes.append(code or "evidence_unavailable")
+        if matched and not definitive:
+            evidence_unavailable += 1
+            for code in sorted(set(gap_codes or ["evidence_unavailable"])):
+                unavailable_by_reason[code] = unavailable_by_reason.get(code, 0) + 1
+    return {
+        "schema_version": "opening_scan_evidence_stats.v1",
+        "run_id": run_id,
+        "account": account,
+        "market": market,
+        "account_config_sha256": account_config_sha256,
+        "evaluated_contract_count": evaluated,
+        "evidence_unavailable_count": evidence_unavailable,
+        "diagnostic_evidence_gap_count": diagnostic_gap,
+        "eligibility_unresolved_ratio": (
+            round(evidence_unavailable / evaluated, 6) if evaluated > 0 else None
+        ),
+        "diagnostic_gap_ratio": (
+            round(diagnostic_gap / evaluated, 6) if evaluated > 0 else None
+        ),
+        "unavailable_by_reason": dict(sorted(unavailable_by_reason.items())),
+    }
 
 
 def candidate_universe_summary(

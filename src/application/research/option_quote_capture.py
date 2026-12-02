@@ -30,6 +30,7 @@ IMPLEMENTATION_SOURCES = (
     "domain/domain/decision_state_fingerprint.py",
     "domain/domain/expiration_dates.py",
     "domain/domain/money.py",
+    "domain/domain/opening_quote_policy.py",
     "domain/domain/option_position_identity.py",
     "domain/domain/symbol_identity.py",
     "domain/domain/trade_contract_identity.py",

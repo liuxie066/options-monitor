@@ -72,9 +72,15 @@ def _checked_current_projection(value, *, clock, delta):
         "delta_unit": "fraction",
         "delta_reason_code": None,
         "policy_max_abs_delta": 0.35,
+        "quote_integrity_mode": "v2",
     }
     if isinstance(value, dict):
         value = dict(value)
+        if "half_spread_cost" in value and all(k in value for k in ("bid", "ask", "multiplier")):
+            expected_hsc = round(((value["ask"] - value["bid"]) / 2.0) * value["multiplier"], 6)
+            assert value.pop("half_spread_cost") == expected_hsc
+        value.pop("half_spread_cost_cny", None)
+        value.pop("quote_diagnostic_flags", None)
         if "same_symbol_ranking_context" in value:
             context = value.pop("same_symbol_ranking_context")
             assert context == {

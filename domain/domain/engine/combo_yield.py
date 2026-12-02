@@ -4,9 +4,17 @@ from dataclasses import dataclass
 from math import sqrt
 from typing import Any, Iterable
 
+from domain.domain.time_conventions import (
+    CALENDAR_DAYS_PER_YEAR,
+    expected_move_horizon_years,
+)
 
 COMBO_LONG_MIN_DELTA = 0.15
 COMBO_LONG_MAX_DELTA = 0.35
+DEFAULT_SYMMETRIC_SCENARIO_MOVE_FACTORS: tuple[float, ...] = (-2.0, -1.0, -0.5, 0.0, 0.5, 1.0, 1.5)
+DEFAULT_SYMMETRIC_SCENARIO_WEIGHTS: tuple[float, ...] = (0.05, 0.15, 0.20, 0.25, 0.20, 0.10, 0.05)
+LEGACY_UPSIDE_SCENARIO_MOVE_FACTORS: tuple[float, ...] = (0.0, 0.5, 1.0, 1.5)
+LEGACY_UPSIDE_SCENARIO_WEIGHTS: tuple[float, ...] = (0.2, 0.3, 0.4, 0.1)
 
 
 @dataclass(frozen=True)
@@ -29,6 +37,7 @@ class ComboYieldLeg:
     delta: float | None = None
     spread: float | None = None
     spread_ratio: float | None = None
+    remaining_trading_sessions: int | None = None
 
 
 @dataclass(frozen=True)
@@ -55,10 +64,15 @@ class ComboYieldMetrics:
     combo_spread_ratio: float | None
     expected_move_iv: float | None = None
     expected_move: float | None = None
+    expected_move_time_basis: str | None = None
     call_payoff_multiple_at_1_5_sigma: float | None = None
     call_payoff_multiple_at_2_0_sigma: float | None = None
     scenario_score: float | None = None
     annualized_scenario_score: float | None = None
+    upside_only_scenario_score: float | None = None
+    downside_pnl_at_1_sigma: float | None = None
+    downside_pnl_at_2_sigma: float | None = None
+    risk_tags: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True)
@@ -156,8 +170,9 @@ def compute_csp_lc_metrics(
     put_sell_fee: float,
     call_buy_fee: float,
     expected_move_iv: float | None = None,
-    scenario_move_factors: tuple[float, ...] = (0.0, 0.5, 1.0, 1.5),
-    scenario_weights: tuple[float, ...] = (0.2, 0.3, 0.4, 0.1),
+    remaining_trading_sessions: int | None = None,
+    scenario_move_factors: tuple[float, ...] = DEFAULT_SYMMETRIC_SCENARIO_MOVE_FACTORS,
+    scenario_weights: tuple[float, ...] = DEFAULT_SYMMETRIC_SCENARIO_WEIGHTS,
     min_combo_notional_floor: float = 1.0,
 ) -> ComboYieldMetrics:
     rejects = validate_combo_yield_pair(put_leg, call_leg)
@@ -175,13 +190,37 @@ def compute_csp_lc_metrics(
     lottery_budget_ratio = (call_cost / put_proceeds) if put_proceeds > 0 else None
     residual_premium_ratio = (net_credit / put_proceeds) if put_proceeds > 0 else None
     iv = _positive(expected_move_iv)
-    expected_move = spot * iv * sqrt(float(dte) / 365.0) if iv is not None and dte > 0 else None
+    session_candidates = [
+        int(val)
+        for val in (
+            remaining_trading_sessions,
+            put_leg.remaining_trading_sessions,
+            call_leg.remaining_trading_sessions,
+        )
+        if val is not None and int(val) > 0
+    ]
+    resolved_sessions = (
+        int(remaining_trading_sessions)
+        if remaining_trading_sessions is not None and int(remaining_trading_sessions) > 0
+        else (min(session_candidates) if session_candidates else None)
+    )
+    horizon_years, expected_move_time_basis = expected_move_horizon_years(
+        dte=dte,
+        remaining_trading_sessions=resolved_sessions,
+    )
+    expected_move = (
+        spot * iv * sqrt(horizon_years)
+        if iv is not None and horizon_years is not None and horizon_years > 0
+        else None
+    )
 
     cash_required = float(put_leg.strike) * multiplier - net_credit
     if cash_required <= 0:
         raise ValueError("cash_required must be > 0")
     net_credit_yield = net_credit / cash_required
-    annualized_net_credit_yield = net_credit_yield * (365.0 / float(dte)) if dte > 0 else None
+    annualized_net_credit_yield = (
+        net_credit_yield * (CALENDAR_DAYS_PER_YEAR / float(dte)) if dte > 0 else None
+    )
 
     put_only_breakeven = float(put_leg.strike) - put_proceeds / multiplier
     combo_breakeven = float(put_leg.strike) - net_credit / multiplier
@@ -191,27 +230,51 @@ def compute_csp_lc_metrics(
     max_loss_if_zero = float(put_leg.strike) * multiplier - net_credit
     call_payoff_multiple_at_1_5_sigma = None
     call_payoff_multiple_at_2_0_sigma = None
-    if expected_move is not None and call_cost > 0:
-        call_payoff_multiple_at_1_5_sigma = (
-            max(spot + 1.5 * expected_move - float(call_leg.strike), 0.0) * multiplier / call_cost
-        )
-        call_payoff_multiple_at_2_0_sigma = (
-            max(spot + 2.0 * expected_move - float(call_leg.strike), 0.0) * multiplier / call_cost
-        )
+    downside_pnl_at_1_sigma = None
+    downside_pnl_at_2_sigma = None
+
+    def _combo_payoff(price: float) -> float:
+        bounded = max(0.0, price)
+        call_gain = max(0.0, bounded - float(call_leg.strike)) * multiplier
+        put_loss = max(0.0, float(put_leg.strike) - bounded) * multiplier
+        return call_gain - put_loss + net_credit
+
+    if expected_move is not None:
+        if call_cost > 0:
+            call_payoff_multiple_at_1_5_sigma = (
+                max(spot + 1.5 * expected_move - float(call_leg.strike), 0.0) * multiplier / call_cost
+            )
+            call_payoff_multiple_at_2_0_sigma = (
+                max(spot + 2.0 * expected_move - float(call_leg.strike), 0.0) * multiplier / call_cost
+            )
+        downside_pnl_at_1_sigma = _combo_payoff(spot - 1.0 * expected_move)
+        downside_pnl_at_2_sigma = _combo_payoff(spot - 2.0 * expected_move)
+
     scenario_score = None
     annualized_scenario_score = None
+    upside_only_scenario_score = None
     if cash_required > 0 and expected_move is not None:
         factors = tuple(float(value) for value in scenario_move_factors if value is not None)
         if factors:
             weights = _normalize_weights(scenario_weights, len(factors))
             weighted = 0.0
             for factor, weight in zip(factors, weights):
-                scenario_price = spot + expected_move * float(factor)
-                scenario_pnl = max(0.0, scenario_price - float(call_leg.strike)) * multiplier + net_credit
-                scenario_return = scenario_pnl / cash_required
-                weighted += scenario_return * weight
+                scenario_price = max(0.0, spot + expected_move * float(factor))
+                scenario_pnl = _combo_payoff(scenario_price)
+                weighted += (scenario_pnl / cash_required) * weight
             scenario_score = weighted
-            annualized_scenario_score = scenario_score * (365.0 / float(dte)) if dte > 0 else None
+            annualized_scenario_score = (
+                scenario_score * (CALENDAR_DAYS_PER_YEAR / float(dte)) if dte > 0 else None
+            )
+        upside_weights = _normalize_weights(
+            LEGACY_UPSIDE_SCENARIO_WEIGHTS, len(LEGACY_UPSIDE_SCENARIO_MOVE_FACTORS)
+        )
+        upside_weighted = 0.0
+        for factor, weight in zip(LEGACY_UPSIDE_SCENARIO_MOVE_FACTORS, upside_weights):
+            scenario_price = max(0.0, spot + expected_move * float(factor))
+            upside_pnl = max(0.0, scenario_price - float(call_leg.strike)) * multiplier + net_credit
+            upside_weighted += (upside_pnl / cash_required) * weight
+        upside_only_scenario_score = upside_weighted
 
     put_otm_pct = _pct_distance(spot - float(put_leg.strike), spot)
     call_otm_pct = _pct_distance(float(call_leg.strike) - spot, spot)
@@ -257,10 +320,21 @@ def compute_csp_lc_metrics(
         combo_spread_ratio=(round(combo_spread_ratio, 6) if combo_spread_ratio is not None else None),
         expected_move_iv=(round(iv, 6) if iv is not None else None),
         expected_move=(round(expected_move, 6) if expected_move is not None else None),
+        expected_move_time_basis=(expected_move_time_basis if expected_move is not None else None),
         call_payoff_multiple_at_1_5_sigma=_round_optional(call_payoff_multiple_at_1_5_sigma),
         call_payoff_multiple_at_2_0_sigma=_round_optional(call_payoff_multiple_at_2_0_sigma),
         scenario_score=(round(scenario_score, 6) if scenario_score is not None else None),
         annualized_scenario_score=(round(annualized_scenario_score, 6) if annualized_scenario_score is not None else None),
+        upside_only_scenario_score=_round_optional(upside_only_scenario_score),
+        downside_pnl_at_1_sigma=_round_optional(downside_pnl_at_1_sigma),
+        downside_pnl_at_2_sigma=_round_optional(downside_pnl_at_2_sigma),
+        risk_tags={
+            "structure": "csp_lc",
+            "gamma_sign": "mixed_short_put_long_call",
+            "vega_sign": "mixed",
+            "put_leg_role": "funding_put",
+            "call_leg_role": "participation_call",
+        },
     )
 
 

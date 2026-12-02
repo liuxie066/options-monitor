@@ -32,6 +32,7 @@ def publish_close_advice_report_manifest(
     quote_mode: str | None = None,
     required_data_snapshot_manifest_sha256: str | None = None,
     close_advice_required_data_plan_sha256: str | None = None,
+    core_risk_only: bool = False,
 ) -> dict[str, Any]:
     csv = Path(csv_path).resolve()
     text = Path(text_path).resolve()
@@ -99,6 +100,8 @@ def publish_close_advice_report_manifest(
         payload["close_advice_required_data_plan_sha256"] = str(
             close_advice_required_data_plan_sha256
         ).strip()
+    if core_risk_only:
+        payload["core_risk_only"] = True
     atomic_write_json(csv.parent / MANIFEST_NAME, payload, sort_keys=True)
     return payload
 
@@ -352,6 +355,10 @@ _NUMERIC_PUBLIC_FIELDS = frozenset(
         "ask",
         "dte",
         "delta",
+        "gamma",
+        "theta",
+        "vega",
+        "rho",
         "remaining_trading_sessions",
         "remaining_trading_sessions_min",
         "remaining_trading_sessions_max",
@@ -377,6 +384,14 @@ _BOOLEAN_PUBLIC_FIELDS = frozenset({"is_otm"})
 
 
 def normalize_close_advice_report_value(key: str, value: Any) -> Any:
+    if key == "risk_alerts_json":
+        if isinstance(value, list):
+            return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+        text = str(value or "").strip()
+        return text if text else "[]"
+    if key == "highest_risk_alert_severity":
+        text = str(value or "").strip().lower()
+        return text if text in {"none", "warn", "red"} else "none"
     if key == "required_data_coverage":
         if isinstance(value, Mapping):
             return dict(value)

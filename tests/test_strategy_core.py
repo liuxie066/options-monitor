@@ -38,6 +38,12 @@ def test_independent_old_source_baseline(case):
         assert exc.value.to_payload() == expected
     else:
         metrics = calculate_metrics(case["row"], **kwargs)
+        assert metrics.pop("quote_integrity_mode") == "v2"
+        assert metrics.pop("half_spread_cost") == pytest.approx(
+            ((case["row"]["ask"] - case["row"]["bid"]) / 2.0) * case["row"]["multiplier"],
+            abs=1e-5,
+        )
+        metrics.pop("half_spread_cost_cny", None)
         if case["mode"] == "call":
             assert metrics.pop("net_sale_price") == round(
                 case["row"]["strike"] + case["metrics"]["net_income"] / case["row"]["multiplier"], 6,
@@ -84,7 +90,10 @@ def test_cc_cost_and_spot_floor_and_missing_fx():
     assert result["covered_notional_cny"] is None
     assert not result["concentration_evaluable"]
     c = VALID[0]
-    assert calculate_metrics(c["row"], mode="put", now_utc=datetime.fromisoformat(c["now_utc"])) == c["metrics"]
+    m0 = calculate_metrics(c["row"], mode="put", now_utc=datetime.fromisoformat(c["now_utc"]))
+    assert m0.pop("quote_integrity_mode") == "v2"
+    m0.pop("half_spread_cost")
+    assert m0 == c["metrics"]
 
 
 @pytest.mark.parametrize("now", [None, "2026-08-06T15:00:00Z", datetime(2026, 8, 6)])

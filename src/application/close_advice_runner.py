@@ -28,6 +28,11 @@ from domain.domain.close_advice import (
     select_close_advice_notification_rows,
     sort_advice_rows,
 )
+from domain.domain.position_risk_alerts import (
+    evaluate_position_risk_alerts,
+    select_position_risk_alert_rows,
+    serialize_position_risk_alerts,
+)
 from domain.domain.fee_calc import (
     FUTU_HK_OPTION_FEE_BASIS,
     FUTU_US_OPTION_FEE_BASIS,
@@ -121,6 +126,10 @@ OUTPUT_COLUMNS = [
     "close_mid",
     "dte",
     "delta",
+    "gamma",
+    "theta",
+    "vega",
+    "rho",
     "remaining_trading_sessions",
     "remaining_trading_sessions_min",
     "remaining_trading_sessions_max",
@@ -165,6 +174,8 @@ OUTPUT_COLUMNS = [
     "strategy_family",
     "strategy_profile",
     "data_quality_flags",
+    "risk_alerts_json",
+    "highest_risk_alert_severity",
 ]
 
 QUOTE_ISSUE_FLAGS = {
@@ -1406,6 +1417,113 @@ def _unlink_if_present(path: Path | None) -> None:
         pass
 
 
+def _paired_legs_by_group(raw_positions: list[dict[str, Any]]) -> dict[str, list[dict[str, Any]]]:
+    groups: dict[str, list[dict[str, Any]]] = {}
+    for pos in raw_positions:
+        if not isinstance(pos, dict):
+            continue
+        group_id = str(pos.get("strategy_group_id") or "").strip()
+        if group_id:
+            groups.setdefault(group_id, []).append(pos)
+    return groups
+
+
+def _find_paired_leg(
+    pos: Mapping[str, Any],
+    groups: Mapping[str, list[dict[str, Any]]],
+) -> tuple[str | None, str | None, str | None]:
+    group_id = str(pos.get("strategy_group_id") or "").strip()
+    if not group_id:
+        return None, None, None
+    my_key = advice_position_key(dict(pos))
+    peers = [item for item in groups.get(group_id, []) if advice_position_key(item) != my_key]
+    if not peers:
+        return None, None, None
+    peer = peers[0]
+    peer_symbol = str(peer.get("symbol") or "").strip().upper()
+    peer_exp = _position_expiration(peer) or ""
+    peer_type = str(peer.get("option_type") or "").strip().upper()[:1]
+    peer_strike = peer.get("strike")
+    peer_contract = str(
+        peer.get("contract_symbol") or f"{peer_symbol} {peer_exp} {peer_type}{peer_strike}"
+    ).strip()
+    peer_role = str(peer.get("leg_role") or "").strip().lower() or None
+    my_type = str(pos.get("option_type") or "").strip().lower()
+    peer_opt = str(peer.get("option_type") or "").strip().lower()
+    peer_side = str(peer.get("side") or "").strip().lower()
+    if peer_role == "long_put" or (my_type == "call" and peer_opt == "put" and peer_side == "long"):
+        return peer_contract, "cc_lp", "long_put"
+    return peer_contract, "csp_lc", peer_role or "participation_call"
+
+
+def _attach_quote_greeks(row: dict[str, Any], quote: Mapping[str, Any] | None) -> None:
+    if not isinstance(quote, Mapping):
+        return
+    for field in ("gamma", "theta", "vega", "rho"):
+        val = safe_float(quote.get(field) if quote.get(field) is not None else quote.get(f"option_{field}"))
+        if val is not None:
+            row[field] = val
+
+
+def _attach_core_position_risk_alerts(
+    row: dict[str, Any],
+    *,
+    pos: Mapping[str, Any],
+    quote: Mapping[str, Any] | None,
+    lifecycle_state: str,
+    as_of_date: date,
+    groups: Mapping[str, list[dict[str, Any]]],
+    ex_dividends_by_symbol: Mapping[str, Mapping[str, Any]] | None = None,
+) -> dict[str, Any]:
+    symbol = str(row.get("symbol") or pos.get("symbol") or "").strip().upper()
+    market = _market_for_symbol(symbol)
+    paired_contract, combo_family, paired_role = _find_paired_leg(pos, groups)
+    div_entry = (ex_dividends_by_symbol or {}).get(symbol)
+    div_events = div_entry.get("events") if isinstance(div_entry, Mapping) else None
+    div_status = str(div_entry.get("status") or "not_checked") if isinstance(div_entry, Mapping) else "not_checked"
+    spot_val = row.get("spot")
+    if spot_val is None and isinstance(quote, Mapping):
+        spot_val = safe_float(quote.get("spot"))
+    bid_val = row.get("bid")
+    if bid_val is None and isinstance(quote, Mapping):
+        bid_val = safe_float(quote.get("bid"))
+    ask_val = row.get("ask")
+    if ask_val is None and isinstance(quote, Mapping):
+        ask_val = safe_float(quote.get("ask"))
+    delta_val = row.get("delta")
+    if delta_val is None and isinstance(quote, Mapping):
+        delta_val = safe_float(quote.get("delta"))
+    tick_val = safe_float(quote.get("price_tick")) if isinstance(quote, Mapping) else None
+    alerts, highest_sev, _diag = evaluate_position_risk_alerts(
+        option_type=row.get("option_type") or pos.get("option_type"),
+        side=str(pos.get("side") or "short"),
+        lifecycle_state=lifecycle_state,
+        dte=row.get("dte"),
+        remaining_trading_sessions=row.get("remaining_trading_sessions"),
+        market=market,
+        currency=row.get("currency") or pos.get("currency"),
+        exercise_style="american",
+        spot=spot_val,
+        strike=row.get("strike") or pos.get("strike"),
+        bid=bid_val,
+        ask=ask_val,
+        delta=delta_val,
+        price_tick=tick_val,
+        as_of_date=as_of_date,
+        expiration=row.get("expiration") or _position_expiration(pos),
+        ex_dividend_events=div_events,
+        dividend_evidence_status=div_status,
+        strategy_group_id=pos.get("strategy_group_id"),
+        combo_family=combo_family,
+        leg_role=pos.get("leg_role"),
+        paired_leg_contract=paired_contract,
+        paired_leg_role=paired_role,
+    )
+    row["risk_alerts_json"] = serialize_position_risk_alerts(alerts)
+    row["highest_risk_alert_severity"] = highest_sev
+    return row
+
+
 def run_close_advice(
     *,
     config: dict[str, Any],
@@ -1423,6 +1541,7 @@ def run_close_advice(
     roll_quote_refresh_fn: Any = None,
     required_data_snapshot_manifest_sha256: str | None = None,
     now_utc: datetime | None = None,
+    ex_dividends_by_symbol: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> dict[str, Any]:
     advice_cfg_raw = config.get("close_advice") if isinstance(config, dict) else {}
     advice_cfg = advice_cfg_raw if isinstance(advice_cfg_raw, dict) else {}
@@ -1431,7 +1550,20 @@ def run_close_advice(
     text_path = output_dir / "close_advice.txt"
     quote_mode = "frozen_snapshot"
 
-    if not bool(advice_cfg.get("enabled", False)):
+    stop_profit_enabled = bool(advice_cfg.get("enabled", False))
+    core_risk_enabled = bool(advice_cfg.get("core_risk_enabled", True))
+    plugin_status = position_advice_plugin_status(config) if stop_profit_enabled else "disabled"
+    if plugin_status == "available":
+        try:
+            require_position_advice_plugin()
+        except PositionAdviceUnavailableError:
+            plugin_status = "unavailable"
+    effective_stop_profit = stop_profit_enabled and plugin_status == "available"
+
+    has_frozen_inputs = required_data_snapshot_manifest is not None and bool(
+        str(required_data_snapshot_run_id or "").strip()
+    )
+    if not stop_profit_enabled and (not core_risk_enabled or not has_frozen_inputs):
         report_manifest = publish_close_advice_report_status(
             output_dir=output_dir,
             status="failed",
@@ -1452,13 +1584,7 @@ def run_close_advice(
             "notification_text": "",
         }
 
-    plugin_status = position_advice_plugin_status(config)
-    if plugin_status == "available":
-        try:
-            require_position_advice_plugin()
-        except PositionAdviceUnavailableError:
-            plugin_status = "unavailable"
-    if plugin_status != "available":
+    if stop_profit_enabled and not effective_stop_profit and (not core_risk_enabled or not has_frozen_inputs):
         report_manifest = publish_close_advice_report_status(
             output_dir=output_dir, status="failed", run_id=required_data_snapshot_run_id,
             quote_mode=quote_mode, reason="position_advice_plugin_unavailable",
@@ -1541,9 +1667,12 @@ def run_close_advice(
     account_norm = normalize_account(account) or normalize_account(
         ((ctx.get("filters") or {}) if isinstance(ctx, dict) else {}).get("account")
     )
-    positions = ctx.get("open_positions_min") if isinstance(ctx, dict) else []
-    positions = positions if isinstance(positions, list) else []
-    positions = _filter_positions_by_markets(positions, markets_to_run)
+    raw_positions_all = ctx.get("open_positions_min") if isinstance(ctx, dict) else []
+    raw_positions_all = raw_positions_all if isinstance(raw_positions_all, list) else []
+    position_groups = _paired_legs_by_group(
+        [pos for pos in raw_positions_all if isinstance(pos, dict)]
+    )
+    positions = _filter_positions_by_markets(raw_positions_all, markets_to_run)
     positions = [pos for pos in positions if isinstance(pos, dict) and _is_supported_short_option(pos)]
     if len({pos.get("input_source") or "ledger" for pos in positions}) > 1:
         raise ValueError("manual and ledger position modes are exclusive per account")
@@ -1585,6 +1714,19 @@ def run_close_advice(
         account_status=account_status,
         base_dir=Path(base_dir),
     )
+    expiry_day_symbols: set[str] = set()
+    batch_symbols = (
+        set((frozen_required_data_batch.manifest.get("symbols") or {}).keys())
+        if frozen_required_data_batch is not None
+        and isinstance(frozen_required_data_batch.manifest.get("symbols"), Mapping)
+        else set()
+    )
+    for pos, lifecycle_state, _dte in position_entries:
+        if lifecycle_state == "expiry_day":
+            sym = _norm_symbol(pos.get("symbol"), base_dir=Path(base_dir))
+            if sym and sym in batch_symbols and sym not in symbols_to_validate:
+                expiry_day_symbols.add(sym)
+    symbols_with_expiry = sorted(set(symbols_to_validate) | expiry_day_symbols)
     try:
         assert frozen_manifest_path is not None
         assert frozen_required_data_batch is not None
@@ -1594,7 +1736,7 @@ def run_close_advice(
             frozen_csv_bytes_by_symbol,
         ) = _validate_frozen_symbols(
             batch=frozen_required_data_batch,
-            symbols=symbols_to_validate,
+            symbols=symbols_with_expiry,
             expected_manifest_sha256=str(frozen_manifest_sha256),
             expected_source=selected_source,
         )
@@ -1666,11 +1808,15 @@ def run_close_advice(
     evaluation_status_counts: dict[str, int] = {}
     for pos0, lifecycle_state, _lifecycle_dte in position_entries:
         exp = _position_expiration(pos0)
+        market = _market_for_symbol(pos0.get("symbol"))
+        as_of_market_day = market_dates.get(market, business_date)
+        key = _quote_key(pos0.get("symbol"), pos0.get("option_type"), exp, pos0.get("strike"), base_dir=Path(base_dir))
         if lifecycle_state != "active":
+            expiry_quote = quotes.get(key) if lifecycle_state == "expiry_day" else None
             inp, _quote_flags = _position_to_input(
                 pos0,
-                None,
-                business_date=market_dates.get(_market_for_symbol(pos0.get("symbol")), business_date),
+                expiry_quote,
+                business_date=as_of_market_day,
             )
             row = _lifecycle_not_evaluable_row(
                 inp=inp,
@@ -1678,16 +1824,17 @@ def run_close_advice(
                 config=config,
                 lifecycle_state=lifecycle_state,
             )
+            if lifecycle_state == "expiry_day" and isinstance(expiry_quote, Mapping):
+                row["bid"] = safe_float(expiry_quote.get("bid"))
+                row["ask"] = safe_float(expiry_quote.get("ask"))
+                if row["bid"] is not None and row["ask"] is not None:
+                    row["close_mid"] = round((row["bid"] + row["ask"]) / 2.0, 6)
+                row["delta"] = safe_float(expiry_quote.get("delta"))
+                _attach_quote_greeks(row, expiry_quote)
             row = _apply_required_data_row_provenance(
                 row,
                 position=pos0,
-                quote_key=_quote_key(
-                    pos0.get("symbol"),
-                    pos0.get("option_type"),
-                    exp,
-                    pos0.get("strike"),
-                    base_dir=Path(base_dir),
-                ),
+                quote_key=key,
                 frozen_manifest=frozen_manifest_payload,
                 frozen_manifest_sha256=frozen_manifest_sha256,
                 frozen_plan_sha256=frozen_plan_sha256,
@@ -1695,33 +1842,72 @@ def run_close_advice(
                 provenance_by_symbol=frozen_provenance,
             )
             row["market_data_provider"] = frozen_plan.get("market_data_provider", "opend")
+            row = _attach_core_position_risk_alerts(
+                row,
+                pos=pos0,
+                quote=expiry_quote,
+                lifecycle_state=lifecycle_state,
+                as_of_date=as_of_market_day,
+                groups=position_groups,
+                ex_dividends_by_symbol=ex_dividends_by_symbol,
+            )
             status = str(row.get("evaluation_status") or "unknown").strip().lower() or "unknown"
             evaluation_status_counts[status] = evaluation_status_counts.get(status, 0) + 1
             rows.append(row)
             continue
 
-        key = _quote_key(pos0.get("symbol"), pos0.get("option_type"), exp, pos0.get("strike"), base_dir=Path(base_dir))
         quote = quotes.get(key)
         lot_id = advice_position_key(pos0)
-        market = _market_for_symbol(pos0.get("symbol"))
         calendar_evidence, snapshot_aligned = _close_advice_calendar_evidence(
             requirement=frozen_requirements_by_lot.get(lot_id),
             quote=quote,
             market=market,
-            market_date=market_dates.get(market, business_date),
+            market_date=as_of_market_day,
             expiration=exp,
         )
         inp, quote_flags = _position_to_input(
             pos0,
             quote,
-            business_date=market_dates.get(market, business_date),
+            business_date=as_of_market_day,
             calendar_evidence=calendar_evidence,
         )
-        row = _evaluate_position_close_advice(
-            inp=inp,
-            pos=pos0,
-            quote=quote,
-        )
+        if effective_stop_profit:
+            row = _evaluate_position_close_advice(
+                inp=inp,
+                pos=pos0,
+                quote=quote,
+            )
+        else:
+            row = _lifecycle_not_evaluable_row(
+                inp=inp,
+                pos=pos0,
+                config=config,
+                lifecycle_state="unknown",
+            )
+            row["position_lifecycle_state"] = lifecycle_state
+            row["bid"] = safe_float(quote.get("bid")) if isinstance(quote, Mapping) else None
+            row["ask"] = safe_float(quote.get("ask")) if isinstance(quote, Mapping) else None
+            if row["bid"] is not None and row["ask"] is not None:
+                row["close_mid"] = round((row["bid"] + row["ask"]) / 2.0, 6)
+            row["delta"] = safe_float(quote.get("delta")) if isinstance(quote, Mapping) else None
+            row["recommendation_state"] = RECOMMENDATION_NOT_EVALUABLE
+            row["decision_basis"] = (
+                "position_advice_plugin_unavailable"
+                if stop_profit_enabled
+                else "close_advice_disabled"
+            )
+            row["decision_evidence_status"] = DECISION_EVIDENCE_NOT_EVALUABLE
+            row["reason"] = (
+                "未安装可选止盈插件，仅运行核心持仓风险监测"
+                if stop_profit_enabled
+                else "未开启止盈建议，仅运行核心持仓风险监测"
+            )
+            row["data_quality_flags"] = (
+                "position_advice_plugin_unavailable"
+                if stop_profit_enabled
+                else "close_advice_disabled"
+            )
+        _attach_quote_greeks(row, quote)
         observation, observation_flags = current_position_advice_evidence(
             position=pos0, quote=quote,
             requirement={
@@ -1784,7 +1970,7 @@ def run_close_advice(
             **(frozen_requirements_by_lot.get(lot_id) or {}),
             **(roll_quote_receipts.get(key[0]) or {}),
         }
-        if requirement.get("roll_scope"):
+        if requirement.get("roll_scope") and effective_stop_profit:
             roll = evaluate_frozen_position_roll(
                 position=pos0, positions_context=ctx, portfolio_context=portfolio_context_override,
                 requirement=requirement,
@@ -1794,6 +1980,15 @@ def run_close_advice(
                 quote_evidence=roll_quote_evidence.get(key[0]),
             )
             row["roll_advice"] = json.dumps(roll, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+        row = _attach_core_position_risk_alerts(
+            row,
+            pos=pos0,
+            quote=quote,
+            lifecycle_state=lifecycle_state,
+            as_of_date=as_of_market_day,
+            groups=position_groups,
+            ex_dividends_by_symbol=ex_dividends_by_symbol,
+        )
         status = str(row.get("evaluation_status") or "unknown").strip().lower() or "unknown"
         evaluation_status_counts[status] = evaluation_status_counts.get(status, 0) + 1
         rows.append(row)
@@ -1916,6 +2111,7 @@ def run_close_advice(
         quote_mode=quote_mode,
         required_data_snapshot_manifest_sha256=(frozen_manifest_sha256),
         close_advice_required_data_plan_sha256=(frozen_plan_sha256),
+        core_risk_only=(not effective_stop_profit),
     )
     quote_issue_samples = _build_quote_issue_samples(
         coverage_positions,
@@ -1975,6 +2171,7 @@ def run_close_advice(
         "evaluable_rows": sum(1 for row in rows if str(row.get("evaluation_status") or "").strip().lower() == "priced"),
         "evaluation_gap_rows": evaluation_gap_rows,
         "notify_rows": len(selected_notify_rows),
+        "risk_alert_rows": len(select_position_risk_alert_rows(rows, min_severity="red")),
         "recommendation_counts": recommendation_counts,
         "evaluation_status_counts": evaluation_status_counts,
         "flag_counts": flag_counts,

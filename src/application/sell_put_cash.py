@@ -21,7 +21,10 @@ from domain.domain.cash_secured_utils import (
 from domain.domain.option_position_identity import normalize_currency
 from domain.domain.trade_contract_identity import require_option_multiplier
 from domain.domain import strategy_core
-from domain.domain.risk_capacity import broker_capacity_binding
+from domain.domain.risk_capacity import (
+    broker_capacity_binding,
+    normalize_cross_currency_fx_haircut_pct,
+)
 from src.infrastructure.exchange_rates import CurrencyConverter
 from src.application.portfolio_context_service import cash_snapshot_is_usable
 from src.application.cash_totals import sum_by_currency_to_cny
@@ -129,11 +132,17 @@ def sell_put_opening_capacity(
                 "put_cash_capacity_reason": "cash_by_currency_missing",
             }
         native_currency = normalize_currency(currency)
+        haircut_pct = normalize_cross_currency_fx_haircut_pct(
+            portfolio_ctx.get("cross_currency_fx_haircut_pct")
+        )
         return strategy_core.calculate_capacity(
             {"strike": strike_value, "multiplier": multiplier_value, "currency": native_currency},
             mode="put", exchange_rate_converter=exchange_rate_converter,
             capacity_inputs=strategy_core.PutCapacityInputs(
-                tuple(cash_by_ccy.items()), tuple(total_by_ccy.items()), portfolio_ctx.get("_sell_put_fx_status"),
+                tuple(cash_by_ccy.items()),
+                tuple(total_by_ccy.items()),
+                portfolio_ctx.get("_sell_put_fx_status"),
+                cross_currency_fx_haircut_pct=haircut_pct,
             ),
         )
     except (TypeError, ValueError):
@@ -434,10 +443,19 @@ def enrich_sell_put_candidates_with_cash(
             df_sp_lab.at[idx, 'cash_required_native'] = required_native
         if not native_currency or required_native is None:
             continue
+        haircut_pct = normalize_cross_currency_fx_haircut_pct(
+            (portfolio_ctx or {}).get("cross_currency_fx_haircut_pct")
+            if isinstance(portfolio_ctx, dict)
+            else 0.0
+        )
         available_headroom = strategy_core.calculate_capacity(
             {"strike": row.get("strike"), "multiplier": row.get("multiplier"), "currency": native_currency},
             mode="put", exchange_rate_converter=exchange_rate_converter,
-            capacity_inputs=strategy_core.PutCapacityInputs(tuple((cash_by_ccy or {}).items()), fx_status=fx_status),
+            capacity_inputs=strategy_core.PutCapacityInputs(
+                tuple((cash_by_ccy or {}).items()),
+                fx_status=fx_status,
+                cross_currency_fx_haircut_pct=haircut_pct,
+            ),
         )
         capacity = sell_put_opening_capacity(
             symbol=symbol,

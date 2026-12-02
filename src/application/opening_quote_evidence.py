@@ -5,6 +5,7 @@ from datetime import datetime, timezone
 import math
 from numbers import Real
 
+from domain.domain.opening_quote_policy import evaluate_option_quote_integrity
 from domain.domain.trade_contract_identity import require_option_multiplier
 from typing import Any, Mapping
 from zoneinfo import ZoneInfo
@@ -270,10 +271,13 @@ class OpeningOptionObservation:
     delta_source: str | None = None
     delta_unit: str | None = None
     delta_reason_code: str | None = None
+    diagnostic_flags: tuple[str, ...] = ()
+    sync_drift_seconds: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
         payload = asdict(self)
         payload["reason_codes"] = list(self.reason_codes)
+        payload["diagnostic_flags"] = list(self.diagnostic_flags)
         return payload
 
 
@@ -418,6 +422,8 @@ def normalize_option_observation(
 
     unavailable: list[str] = []
     ineligible: list[str] = []
+    diagnostic_flags: tuple[str, ...] = ()
+    sync_drift_seconds: float | None = None
     reference_valid = False
     if closed_market_reference is not None:
         from domain.domain.opening_quote_policy import resolve_closed_market_reference
@@ -492,6 +498,26 @@ def normalize_option_observation(
             and snapshot_age_seconds > int(max_age_seconds)
         ):
             unavailable.append("option_snapshot_stale")
+        strike_val = _finite_float(
+            chain.get("strike_price", chain.get("strike", snapshot.get("option_strike_price")))
+        )
+        integrity = evaluate_option_quote_integrity(
+            option_type=_enum(chain.get("option_type")).lower() or None,
+            bid=bid,
+            ask=ask,
+            strike=strike_val,
+            spot=getattr(underlier_observation, "last_price", None),
+            price_tick=price_tick,
+            implied_volatility=implied_volatility,
+            market=_enum(market),
+            spot_observed_at_utc=getattr(underlier_observation, "observed_at_utc", None),
+            snapshot_received_at_utc=snapshot_received,
+            is_closed_market_reference=(closed_market_reference is not None),
+            check_iv=False,
+        )
+        diagnostic_flags = integrity.diagnostic_flags
+        sync_drift_seconds = integrity.sync_drift_seconds
+        unavailable.extend(integrity.unavailable_reasons)
         # A fresh, identity-verified live double-zero quote already proves that
         # this contract cannot be sold. Retain the ask diagnostic for buy-side
         # consumers; no other missing evidence may use this exception.
@@ -565,6 +591,8 @@ def normalize_option_observation(
         chain_multiplier=chain_multiplier,
         snapshot_multiplier=snapshot_multiplier,
         multiplier=multiplier,
+        diagnostic_flags=diagnostic_flags,
+        sync_drift_seconds=sync_drift_seconds,
     )
 
 

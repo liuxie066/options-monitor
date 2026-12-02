@@ -11,6 +11,10 @@ from typing import Any
 from uuid import uuid4
 
 from domain.domain.close_advice import CloseAdviceInput
+from domain.domain.position_risk_alerts import (
+    evaluate_position_risk_alerts,
+    serialize_position_risk_alerts,
+)
 from src.application.position_advice_plugin import evaluate_close_advice
 from domain.domain.expiration_dates import expiration_market_date
 from domain.domain.option_position_identity import normalize_account
@@ -120,21 +124,75 @@ def _run_current_assessment(
     return rows, {"report": result, "calendar_enrichment_error": enrichment_error, "report_validation": snapshot["validation"]}
 
 
-def _unavailable(position: dict[str, Any], *, now_utc: datetime, reason: str) -> dict[str, Any]:
-    day = expiration_market_date(now_utc, symbol_market(position["symbol"]))
+def _unavailable(
+    position: dict[str, Any],
+    *,
+    now_utc: datetime,
+    reason: str,
+    plugin_available: bool = True,
+) -> dict[str, Any]:
+    market = str(symbol_market(position["symbol"]) or "").upper()
+    day = expiration_market_date(now_utc, market)
     expiration = position.get("expiration_ymd") or position.get("expiration")
     try:
         dte = (date.fromisoformat(expiration) - day).days if day else None
     except (TypeError, ValueError, KeyError):
         dte = None
-    row = evaluate_close_advice(CloseAdviceInput(
-        account=position["account"], position_lot_id=position.get("lot_id") or position.get("record_id"),
-        symbol=position["symbol"], option_type=position["option_type"], side="short", expiration=expiration,
-        strike=position.get("strike"), contracts_open=position.get("contracts_open"), premium=position.get("premium"),
-        multiplier=position.get("multiplier"), currency=position.get("currency"), dte=dte,
-        input_source=position.get("input_source", "ledger"), input_id=position.get("input_id"), input_as_of_utc=position.get("input_as_of_utc"),
-    ))
-    return {**row, "input_source": position.get("input_source", "ledger"), "input_id": position.get("input_id"), "broker": position["broker"], "assessment_mode": "unavailable", "current_actionable": False, "assessment_as_of_utc": None, "reason": reason}
+    if plugin_available:
+        row = evaluate_close_advice(CloseAdviceInput(
+            account=position["account"], position_lot_id=position.get("lot_id") or position.get("record_id"),
+            symbol=position["symbol"], option_type=position["option_type"], side="short", expiration=expiration,
+            strike=position.get("strike"), contracts_open=position.get("contracts_open"), premium=position.get("premium"),
+            multiplier=position.get("multiplier"), currency=position.get("currency"), dte=dte,
+            input_source=position.get("input_source", "ledger"), input_id=position.get("input_id"), input_as_of_utc=position.get("input_as_of_utc"),
+        ))
+    else:
+        row = {
+            "account": position["account"],
+            "position_lot_id": position.get("lot_id") or position.get("record_id"),
+            "symbol": position["symbol"],
+            "option_type": position["option_type"],
+            "expiration": expiration,
+            "strike": position.get("strike"),
+            "contracts_open": position.get("contracts_open"),
+            "premium": position.get("premium"),
+            "multiplier": position.get("multiplier"),
+            "currency": position.get("currency"),
+            "dte": dte,
+            "recommendation_state": "not_evaluable",
+            "decision_basis": "position_advice_plugin_unavailable",
+            "evaluation_status": "not_evaluable",
+            "quote_status": "not_evaluable",
+        }
+    lifecycle_state = (
+        "expiry_day"
+        if dte == 0
+        else ("settlement_pending" if dte is not None and dte < 0 else "active")
+    )
+    alerts, highest_sev, _diag = evaluate_position_risk_alerts(
+        option_type=position.get("option_type"),
+        side=str(position.get("side") or "short"),
+        lifecycle_state=lifecycle_state,
+        dte=dte,
+        market=market,
+        currency=position.get("currency"),
+        strike=position.get("strike"),
+        as_of_date=day,
+        expiration=expiration,
+    )
+    return {
+        **row,
+        "position_lifecycle_state": lifecycle_state,
+        "risk_alerts_json": serialize_position_risk_alerts(alerts),
+        "highest_risk_alert_severity": highest_sev,
+        "input_source": position.get("input_source", "ledger"),
+        "input_id": position.get("input_id"),
+        "broker": position["broker"],
+        "assessment_mode": "unavailable",
+        "current_actionable": False,
+        "assessment_as_of_utc": None,
+        "reason": reason,
+    }
 
 
 def evaluate_position_advice(
@@ -154,8 +212,10 @@ def evaluate_position_advice(
     resolve_configured_accounts(config, [account])
     cfg = build_account_runtime_config(base_cfg=config, cfg_path=config_path, account=account, markets_to_run=[])
     state = position_advice_plugin_status(cfg)
-    if state != "available":
+    include_core_risk = bool(payload.get("include_core_risk", False))
+    if state != "available" and not include_core_risk:
         return {"status": state, "rows": [], "returned_count": 0, "notify_rows": 0, "reason": "持仓建议未启用" if state == "disabled" else "需要安装 om-position-advice-plugin"}
+    plugin_available = state == "available"
     manual = "positions" in payload
     if manual and any(payload.get(key) for key in ("symbols", "lot_ids", "contracts")):
         raise ValueError("manual positions and ledger selectors cannot be mixed")
@@ -177,7 +237,8 @@ def evaluate_position_advice(
     for pos in positions:
         day = expiration_market_date(instant, symbol_market(pos["symbol"]))
         try:
-            active = date.fromisoformat(pos.get("expiration_ymd") or pos.get("expiration")) > day
+            exp_day = date.fromisoformat(pos.get("expiration_ymd") or pos.get("expiration"))
+            active = exp_day >= day
         except (TypeError, ValueError):
             active = False
         if active and sessions.get(pos["symbol"]) in {"MORNING", "AFTERNOON"}:
@@ -207,7 +268,12 @@ def evaluate_position_advice(
             if lifecycle_active:
                 row = find_position_reference(pos, report_paths=references, provider=provider, now_utc=instant)
         if row is None:
-            row = _unavailable(pos, now_utc=instant, reason="当前没有兼容的有效行情；休市参考不可用" if session in _CLOSED_STATES else "持仓生命周期、行情状态或封存证据不可用")
+            row = _unavailable(
+                pos,
+                now_utc=instant,
+                reason="当前没有兼容的有效行情；休市参考不可用" if session in _CLOSED_STATES else "持仓生命周期、行情状态或封存证据不可用",
+                plugin_available=plugin_available,
+            )
         rows.append({key: normalize_close_advice_report_value(key, value) for key, value in {**row, "request_market_state": session}.items()})
     result = {"schema_version": "position_advice.output.v1", "status": "success" if all(row.get("assessment_mode") in {"current", "historical_reference"} for row in rows) else "partial", "request_id": run_id, "account": account, "input_source": "user_provided" if manual else "ledger", "evaluated_at_utc": instant.isoformat(), "rows": rows, "returned_count": len(rows), "notify_rows": 0, "evidence": evidence, "report_path": str(workspace / "position_advice.json"), "interpretation": "hold仅表示本策略未触发平仓条件；历史参考不代表当前建议"}
     atomic_write_json(workspace / "position_advice.json", result)

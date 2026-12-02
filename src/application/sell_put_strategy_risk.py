@@ -47,6 +47,8 @@ def resolve_sell_put_underwriting_config(raw: dict[str, Any] | None) -> Insuranc
         min_iv_minus_rv=_float_setting_from_sources("min_iv_minus_rv", 0.05, pricing, cfg),
         min_strike=_optional_float_setting(cfg, "min_strike"),
         max_strike=_optional_float_setting(cfg, "max_strike"),
+        max_symbol_concentration_after=_optional_float_setting(cfg, "max_symbol_concentration_after"),
+        max_total_short_put_concentration_after=_optional_float_setting(cfg, "max_total_short_put_concentration_after"),
         min_dte=window.min_dte,
         max_dte=window.max_dte,
         max_spread_ratio=_float_setting_from_sources(

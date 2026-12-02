@@ -10,6 +10,7 @@ from typing import Any, Callable, Iterable
 
 import pandas as pd
 
+from domain.domain.vol_estimators import evaluate_vol_regime_diagnostics
 from src.application.opend_call_coordinator import rate_limited_opend_call
 from src.infrastructure.io_utils import atomic_write_json
 from src.infrastructure.futu_gateway import check_fetch_control
@@ -23,7 +24,7 @@ RV_DTE_WEIGHTS: tuple[tuple[int, tuple[tuple[int, float], ...]], ...] = (
     (90, ((20, 0.20), (60, 0.40), (120, 0.40))),
 )
 TERM_MATCHED_RV_SCHEMA = "term_matched_rv.v1"
-QFQ_HISTORY_CACHE_SCHEMA = "opend_qfq_history_cache.v2"
+QFQ_HISTORY_CACHE_SCHEMA = "opend_qfq_history_cache.v3"
 QFQ_HISTORY_AUTYPE = "QFQ"
 QFQ_RECHECK_SESSIONS = 5
 # Pinned, reviewed schedules only; market differences live in these data snapshots.
@@ -77,6 +78,7 @@ class RealizedVolatilitySnapshot:
     term_matched: dict[str, TermMatchedRVObservation] = field(default_factory=dict)
     qfq_history_evidence: dict[str, Any] = field(default_factory=dict)
     trading_calendar_evidence: dict[str, Any] = field(default_factory=dict)
+    vol_regime_diagnostics: dict[str, Any] = field(default_factory=dict)
 
     def to_row_fields(
         self,
@@ -100,6 +102,24 @@ class RealizedVolatilitySnapshot:
             "realized_volatility_120": self.rv_120,
             "realized_volatility_estimate": estimate,
         }
+        if self.vol_regime_diagnostics:
+            for key in (
+                "ohlc_rv_status",
+                "ohlc_rv_parkinson",
+                "ohlc_rv_yang_zhang",
+                "intraday_vol_ratio",
+                "intraday_vol_underestimation_alert",
+                "rv_cone_status",
+                "rv_cone_reason",
+                "cone_sample_count",
+                "cone_start_date",
+                "cone_end_date",
+                "rv_percentile_observed",
+                "rv_percentile_252d",
+                "low_vol_cone_alert",
+            ):
+                if key in self.vol_regime_diagnostics:
+                    fields[key] = self.vol_regime_diagnostics[key]
         term = self.term_matched.get(str(expiration or ""))
         if term is not None:
             fields.update(
@@ -221,7 +241,7 @@ def fetch_realized_volatility_snapshot(
         (max(expiration_dates.values()) - trading_day).days,
     )
     history_calendar_days = max(
-        240,
+        420,
         int(lookback_calendar_days),
         (max(20, max_remaining_calendar_days) * 2) + 30,
     )
@@ -373,6 +393,10 @@ def fetch_realized_volatility_snapshot(
     ]
     status = "ok" if not missing else "partial"
     reason = None if not missing else "term_matched_rv_incomplete"
+    vol_regime = evaluate_vol_regime_diagnostics(
+        history_rows=history_rows,
+        reference_c2c_rv=diagnostic.rv_20,
+    )
     return RealizedVolatilitySnapshot(
         rv_20=diagnostic.rv_20,
         rv_60=diagnostic.rv_60,
@@ -384,6 +408,7 @@ def fetch_realized_volatility_snapshot(
         term_matched=term_matched,
         qfq_history_evidence=history_evidence,
         trading_calendar_evidence=calendar_evidence,
+        vol_regime_diagnostics=vol_regime,
     )
 
 
@@ -620,7 +645,7 @@ def _fetch_qfq_history_rows(
                 end=end.isoformat(),
                 ktype="K_DAY",
                 autype=QFQ_HISTORY_AUTYPE,
-                fields=["time_key", "close"],
+                fields=["time_key", "open", "high", "low", "close"],
                 max_count=300,
                 page_req_key=page_req_key,
             )
@@ -679,7 +704,7 @@ def _normalize_history_rows(
     start: date,
     completed_before: date,
 ) -> list[dict[str, Any]]:
-    by_date: dict[date, float] = {}
+    by_date: dict[date, dict[str, float]] = {}
     for row in rows:
         if not isinstance(row, dict):
             continue
@@ -704,15 +729,29 @@ def _normalize_history_rows(
             continue
         existing = by_date.get(session)
         if existing is not None and not math.isclose(
-            existing,
+            existing["close"],
             close,
             rel_tol=0.0,
             abs_tol=1e-12,
         ):
             raise RuntimeError(f"conflicting QFQ close for {session.isoformat()}")
-        by_date[session] = float(close)
+        entry: dict[str, float] = {"close": float(close)}
+        open_px = _first_float(row, "open", "open_price")
+        high_px = _first_float(row, "high", "high_price")
+        low_px = _first_float(row, "low", "low_price")
+        if open_px is not None and open_px > 0:
+            entry["open"] = float(open_px)
+        if high_px is not None and high_px > 0:
+            entry["high"] = float(high_px)
+        if low_px is not None and low_px > 0:
+            entry["low"] = float(low_px)
+        if existing is not None:
+            for k in ("open", "high", "low"):
+                if k not in entry and k in existing:
+                    entry[k] = existing[k]
+        by_date[session] = entry
     return [
-        {"date": session.isoformat(), "close": by_date[session]}
+        {"date": session.isoformat(), **by_date[session]}
         for session in sorted(by_date)
     ]
 

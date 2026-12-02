@@ -201,6 +201,57 @@ def daily_brief_position_roll_identity(
     return f"position-roll:v1:{binding[0]}:{binding[1]}:{selected[0]}:" + _digest(binding)
 
 
+def daily_brief_position_risk_alert_identity(
+    row: Mapping[str, Any],
+    *,
+    account: Any,
+    market: Any,
+    alert: Mapping[str, Any],
+) -> str | None:
+    severity = str(alert.get("severity") or "").strip().lower()
+    alert_code = str(alert.get("alert_code") or "").strip().lower()
+    lot_id = str(row.get("position_lot_id") or "").strip()
+    if severity not in {"warn", "red"} or not alert_code or not lot_id:
+        return None
+    acct = _lower(account)
+    mkt = _upper(market)
+    if not acct or not mkt:
+        return None
+    binding = [acct, mkt, canonical_symbol(row.get("symbol")), lot_id, alert_code, severity]
+    return f"position-risk-alert:v1:{acct}:{mkt}:{severity}:{alert_code}:" + _digest(binding)
+
+
+def daily_brief_position_risk_alert_identities(
+    brief: Mapping[str, Any],
+    *,
+    min_severity: str = "red",
+) -> set[str]:
+    if brief.get("actionability") != "live_actionable":
+        return set()
+    allowed = {"red"} if str(min_severity).strip().lower() == "red" else {"warn", "red"}
+    out: set[str] = set()
+    for row in brief.get("positions") or []:
+        if not isinstance(row, Mapping):
+            continue
+        alerts = row.get("risk_alerts")
+        if not isinstance(alerts, list):
+            continue
+        for alert in alerts:
+            if not isinstance(alert, Mapping):
+                continue
+            if str(alert.get("severity") or "").strip().lower() not in allowed:
+                continue
+            identity = daily_brief_position_risk_alert_identity(
+                row,
+                account=brief.get("account"),
+                market=brief.get("market"),
+                alert=alert,
+            )
+            if identity:
+                out.add(identity)
+    return out
+
+
 def daily_brief_roll_notification_identities(
     brief: Mapping[str, Any], *, now_utc: datetime | str | None = None,
 ) -> set[str]:

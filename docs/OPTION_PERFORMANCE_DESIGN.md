@@ -298,6 +298,14 @@ YTD and natural periods use the same rule over their selected windows. The root 
 `terminated_option_net_income`: `by_currency[currency] -> amount, status, missing`, with a root
 `cny_total -> currency, amount, status, missing`.
 
+### Independent Option Cash PnL Distribution (`sell_option_cash_distribution` / `buy_option_cash_distribution`)
+
+To prevent high-win-rate short-option profiles from obscuring tail losses, reports expose an independent cash distribution block decoupled from lifecycle `win` (where an assigned Short Put has `win=False` even with positive option premium):
+
+- Classifies terminated lots strictly by net option cashflow sign (`> 0` win, `< 0` loss, `== 0` breakeven), aggregated per `WeightedOptionFact.open_lot_id` so split-lot closes do not understate `max_single_loss`.
+- Excludes open shares (`excluded_open_contracts`) under `basis=opening_cohort`, returns `status="not_applicable"` (`reason="cashflow_reconciliation_basis"`) under `basis=cashflow`, and marks `status="partial"` (`zero_losses_confirmed=False`) whenever any cash/fee evidence is missing.
+- Always pairs rendered win-rate summaries with per-currency payoff ratio, average win/loss per contract, max single loss, and the explicit disclaimer: `以上为期权现金盈亏分布，不含指派后正股持有损益`. Assigned stock PnL remains owned by `domain/domain/assigned_stock.py`.
+
 Select disjoint option shares whose actual terminal event falls in the Shanghai half-open period,
 regardless of their opening date. Include buy-to-close, sell-to-close, authoritative expiry,
 assignment and exercise. A partial close admits only its ended shares. Exclude still-open shares

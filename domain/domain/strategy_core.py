@@ -136,7 +136,15 @@ class ResolvedStrategy:
             value = getattr(self.config, name)
             if name == "strategy":
                 continue
-            if value is None and name in ("min_strike", "max_strike", "min_dte", "max_dte", "max_abs_delta"):
+            if value is None and name in (
+                "min_strike",
+                "max_strike",
+                "min_dte",
+                "max_dte",
+                "max_abs_delta",
+                "max_symbol_concentration_after",
+                "max_total_short_put_concentration_after",
+            ):
                 continue
             if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
                 raise ValueError(f"{name} must be finite numeric policy")
@@ -148,6 +156,8 @@ class ResolvedStrategy:
                 raise ValueError("min_net_delivery_step_pct must be within (0, 1)")
             if name == "min_annualized_return" and value > 1:
                 raise ValueError("min_annualized_return must be within [0, 1]")
+            if name in ("max_symbol_concentration_after", "max_total_short_put_concentration_after") and not (0 < value <= 1):
+                raise ValueError(f"{name} must be within (0, 1]")
         for low, high in ((self.config.min_dte, self.config.max_dte), (self.config.min_strike, self.config.max_strike)):
             if low is not None and high is not None and low > high:
                 raise ValueError("policy minimum exceeds maximum")
@@ -160,6 +170,9 @@ class ResolvedStrategy:
             min_strike=self.config.min_strike, max_strike=self.config.max_strike,
         )
         parameters = asdict(self.config)
+        for optional_cap_key in ("max_symbol_concentration_after", "max_total_short_put_concentration_after"):
+            if parameters.get(optional_cap_key) is None:
+                parameters.pop(optional_cap_key, None)
         strike_inputs = {key: parameters.pop(key) for key in ("min_strike", "max_strike")}
         identity = {
             "identity_format": IDENTITY_FORMAT,
@@ -258,6 +271,7 @@ def decision_time_from_input(row: dict[str, Any]) -> datetime:
 def calculate_metrics(
     row: dict[str, Any], *, mode: str, now_utc: datetime | None = None,
     avg_cost: float | None = None, exchange_rates: ExchangeRates | None = None,
+    quote_integrity_mode: str = "v2",
 ) -> dict[str, Any]:
     """Calculate at an explicit instant or the recorded scan decision instant."""
     _mode(mode)
@@ -267,7 +281,10 @@ def calculate_metrics(
     now_utc = normalize_decision_time(now_utc)
     if recorded is not None and now_utc != recorded:
         raise ValueError("now_utc conflicts with recorded decision_now_utc")
-    metrics = calculate_opening_candidate_metrics(row, mode=mode, avg_cost=avg_cost, now_utc=now_utc)
+    metrics = calculate_opening_candidate_metrics(
+        row, mode=mode, avg_cost=avg_cost, now_utc=now_utc,
+        quote_integrity_mode=quote_integrity_mode,  # type: ignore[arg-type]
+    )
     if mode == "call" and (
         isinstance(avg_cost, bool) or not isinstance(avg_cost, (int, float))
         or not math.isfinite(avg_cost) or avg_cost <= 0
@@ -285,6 +302,7 @@ class PutCapacityInputs:
     cash_secured_by_currency: tuple[tuple[str, float], ...] = ()
     fx_status: str | None = None
     unavailable_reason: str | None = None
+    cross_currency_fx_haircut_pct: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -316,6 +334,7 @@ def calculate_capacity(
             cash_by_currency=dict(capacity_inputs.cash_by_currency),
             cash_secured_by_currency=dict(capacity_inputs.cash_secured_by_currency),
             native_currency=native, cash_required_native=required, fx_status=capacity_inputs.fx_status,
+            cross_currency_fx_haircut_pct=capacity_inputs.cross_currency_fx_haircut_pct,
             convert_currency=lambda amount, source, target: exchange_rate_converter.convert(
                 amount, from_ccy=source, to_ccy=target,
             ),

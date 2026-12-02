@@ -11,7 +11,11 @@ from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-from domain.domain.option_lifecycle import INSTRUMENT_POLICY_REGISTRY, SUPPORTED_LAST_TRADE_SOURCES
+from domain.domain.option_lifecycle import (
+    INSTRUMENT_POLICY_REGISTRY,
+    SUPPORTED_LAST_TRADE_SOURCES,
+    instrument_policy_matches,
+)
 from domain.domain.symbol_identity import OPTION_CODE_RE
 from src.application.opening_quote_evidence import _parse_opend_time
 from src.application.opend_call_coordinator import rate_limited_opend_call
@@ -353,7 +357,7 @@ def _make_plan(raw_inputs, start_date, end_date, *, observation_only=False):
         if max(len(codes), len(market_underliers)) > quote.MAX_OPTION_CODES:
             raise ValueError("whole plan exceeds 200 contracts per market slot")
         policy = policies[market]
-        if policy != INSTRUMENT_POLICY_REGISTRY[f"{market}:standard_equity_option"]:
+        if not instrument_policy_matches(policy, INSTRUMENT_POLICY_REGISTRY[f"{market}:standard_equity_option"]):
             raise ValueError("policy differs from authoritative instrument owner")
         calendar = calendars["markets"][market]
         _keys(calendar, {"start", "end", "source_observed_at_utc", "receipt"}, "market calendar")

@@ -122,19 +122,37 @@ def test_requirements_plan_is_order_independent_and_skips_disabled_account() -> 
 
     assert forward == reverse
     assert forward["status"] == "complete"
-    assert forward["accounts"]["sy"] == {
-        "close_advice_enabled": False,
-        "status": "not_applicable",
-        "requirements": [],
-        "planning_errors": [],
-    }
+    # Core position risk remains enabled for open short options even when stop-profit close_advice is disabled.
+    assert forward["accounts"]["sy"]["close_advice_enabled"] is False
+    assert forward["accounts"]["sy"]["stop_profit_enabled"] is False
+    assert forward["accounts"]["sy"]["core_risk_enabled"] is True
+    assert forward["accounts"]["sy"]["status"] == "ready"
+    assert len(forward["accounts"]["sy"]["requirements"]) == 1
+    assert forward["accounts"]["sy"]["requirements"][0]["requirement_purpose"] == "core_risk_only"
     requirement = forward["accounts"]["lx"]["requirements"][0]
     assert (
         requirement["quote_key"]
         == "NVDA|put|2026-08-28|100.000000"
     )
     assert requirement["fetch_binding"]["binding_id"]
-    assert forward["summary"]["requirements_total"] == 1
+    assert forward["summary"]["requirements_total"] == 2
+
+    # Explicitly disabling core_risk_enabled as well produces not_applicable with zero requirements.
+    configs_disabled = {
+        "lx": configs["lx"],
+        "sy": {**configs["sy"], "close_advice": {"enabled": False, "core_risk_enabled": False}},
+    }
+    fully_disabled = _plan(
+        run_started_at_utc=started,
+        account_configs=configs_disabled, base_config=configs["lx"],
+        position_records_by_account=positions,
+    )
+    assert fully_disabled["accounts"]["sy"] == {
+        "close_advice_enabled": False,
+        "status": "not_applicable",
+        "requirements": [],
+        "planning_errors": [],
+    }
 
 
 def test_plan_reads_canonical_contract_key_and_isolates_shared_lots() -> None:
@@ -1124,8 +1142,11 @@ def test_optional_package_absence_skips_planning_and_runner_before_inputs(monkey
     config = _config(account="lx")
     plan = _plan(account_configs={"lx": config}, base_config=config,
                  position_records_by_account={"lx": [_position(account="lx", lot_id="lot")]})
-    assert plan["summary"]["requirements_total"] == 0
-    assert plan["accounts"]["lx"]["planning_errors"][0]["reason"] == "position_advice_plugin_unavailable"
+    assert plan["summary"]["requirements_total"] == 1
+    assert plan["accounts"]["lx"]["stop_profit_enabled"] is False
+    assert plan["accounts"]["lx"]["core_risk_enabled"] is True
+    assert plan["accounts"]["lx"]["stop_profit_plugin_status"] == "unavailable"
+    assert plan["accounts"]["lx"]["requirements"][0]["requirement_purpose"] == "core_risk_only"
     result = runner.run_close_advice(config=config, context_path=tmp_path / "missing.json",
                                     required_data_root=tmp_path / "missing", output_dir=tmp_path / "out", base_dir=tmp_path)
     assert result["status"] == "unavailable"

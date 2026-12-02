@@ -392,7 +392,15 @@ def _render_option_performance(data: dict[str, Any]) -> str:
     if basis != "cashflow":
         lines.extend([
             f"- 卖方胜率：{_canonical_win_rate_text(data.get('sell_option_win_rate'))}",
+            *_canonical_cash_distribution_lines(
+                data.get("sell_option_cash_distribution"),
+                label="卖方期权现金盈亏分布",
+            ),
             f"- 买方胜率：{_canonical_win_rate_text(data.get('buy_option_win_rate'))}",
+            *_canonical_cash_distribution_lines(
+                data.get("buy_option_cash_distribution"),
+                label="买方期权现金盈亏分布",
+            ),
             f"- 期权收益率：{_canonical_option_return_text(data.get('option_return'))}",
             f"- 日均占用：{_canonical_daily_capital_text(data.get('daily_occupied_capital'))}",
         ])
@@ -413,6 +421,47 @@ def _render_option_performance(data: dict[str, Any]) -> str:
     if basis != "cashflow":
         lines.append("日均占用：按统计期内实际未了结时间加权，含跨期持仓、不计未来时间；不是收益率分母。")
     return "\n".join(lines)
+
+
+def _canonical_cash_distribution_lines(value: Any, *, label: str) -> list[str]:
+    dist = _dict(value)
+    if not dist:
+        return []
+    status = str(dist.get("status") or "").strip().lower()
+    if status == "not_applicable":
+        return []
+    by_ccy = _dict(dist.get("by_currency"))
+    if not by_ccy:
+        return []
+    parts: list[str] = []
+    for ccy in sorted(by_ccy):
+        item = _dict(by_ccy[ccy])
+        item_status = str(item.get("status") or "").strip().lower()
+        if item_status == "not_applicable":
+            continue
+        lot_count = item.get("lot_count", 0)
+        avg_win = item.get("avg_win_per_contract")
+        avg_loss = item.get("avg_loss_per_contract")
+        payoff = item.get("payoff_ratio")
+        max_loss = item.get("max_single_loss")
+        seg = [f"{ccy}({lot_count}笔)"]
+        if payoff is not None:
+            seg.append(f"盈亏比 {payoff}")
+        if avg_win is not None:
+            seg.append(f"均盈 {avg_win}/张")
+        if avg_loss is not None:
+            seg.append(f"均亏 {avg_loss}/张")
+        if max_loss is not None:
+            seg.append(f"最大单笔亏损 {max_loss}")
+        elif item_status == "partial":
+            seg.append("亏损证据不完整（partial）")
+        elif item.get("zero_losses_confirmed") is True:
+            seg.append("样本期已确认零现金亏损")
+        parts.append(" · ".join(seg))
+    if not parts:
+        return []
+    disclaimer = str(dist.get("disclaimer") or "以上为期权现金盈亏分布，不含指派后正股持有损益")
+    return [f"- {label}：{'；'.join(parts)}（{disclaimer}）"]
 
 
 def _canonical_cashflow_text(value: Any, *, period: bool = False, income: bool = False) -> str:

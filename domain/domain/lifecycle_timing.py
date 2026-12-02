@@ -28,6 +28,7 @@ INSTRUMENT_POLICY_REGISTRY: dict[str, dict[str, Any]] = {
         "market": "US",
         "contract_class": "standard_equity_option",
         "underlying_security_type": "equity",
+        "exercise_style": "american",
         "settlement_style": "physical",
         "timezone": "America/New_York",
         "last_trade_session_close": "16:00:00",
@@ -40,6 +41,7 @@ INSTRUMENT_POLICY_REGISTRY: dict[str, dict[str, Any]] = {
         "market": "HK",
         "contract_class": "standard_equity_option",
         "underlying_security_type": "equity",
+        "exercise_style": "american",
         "settlement_style": "physical",
         "timezone": "Asia/Hong_Kong",
         "last_trade_session_close": "16:00:00",
@@ -47,6 +49,30 @@ INSTRUMENT_POLICY_REGISTRY: dict[str, dict[str, Any]] = {
         "settlement_deadline_open_offset_minutes": SETTLEMENT_DEADLINE_OPEN_OFFSET_MINUTES,
     },
 }
+
+
+def instrument_policy_matches(
+    stored_policy: Any,
+    authoritative_policy: Mapping[str, Any],
+) -> bool:
+    """Match an instrument policy dict against the authoritative registry entry.
+
+    Accepts either:
+    1. Exact full dictionary equality (current policies carrying ``exercise_style``), or
+    2. Legacy v1 sealed policies that omit only ``exercise_style`` while matching every
+       other key and value strictly. Any explicit wrong ``exercise_style``, missing other
+       key, extra key, or value drift is rejected.
+    """
+    if not isinstance(stored_policy, Mapping) or not isinstance(authoritative_policy, Mapping):
+        return False
+    stored = dict(stored_policy)
+    authoritative = dict(authoritative_policy)
+    if stored == authoritative:
+        return True
+    if "exercise_style" in stored or "exercise_style" not in authoritative:
+        return False
+    legacy_authoritative = {k: v for k, v in authoritative.items() if k != "exercise_style"}
+    return stored == legacy_authoritative
 
 
 def settlement_deadline_for_trading_day(

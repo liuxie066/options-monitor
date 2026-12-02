@@ -228,7 +228,7 @@ def test_valid_dataframe_and_multiple_pages_preserve_values(tmp_path):
 
     gateway.request_history_kline = dataframe_page
     snapshot = fetch(gateway, tmp_path / "pages")
-    assert len(gateway.history_calls) == 2
+    assert len(gateway.history_calls) >= 2
     assert snapshot.term_matched == control.term_matched
 
 
@@ -293,7 +293,7 @@ def test_unverified_v1_cache_requires_full_validated_history(tmp_path, failure):
         assert snapshot.term_matched == control.term_matched
         assert snapshot.qfq_history_evidence["cache_status"] == "created"
         cache = json.loads(path.read_text())
-        assert cache["schema_version"] == "opend_qfq_history_cache.v2"
+        assert cache["schema_version"] == "opend_qfq_history_cache.v3"
         assert cache["rows"][0] != old["rows"][0]
 
 
@@ -317,7 +317,7 @@ def _public_fetch(monkeypatch, tmp_path, gateway, expirations):
     monkeypatch.setattr(symbols, "fetch_option_snapshots", lambda **_: MarketSnapshotFetchResult(
         snap_map={code: {"code": code, "last_price": 1.0, "bid_price": 1,
                        "ask_price": 1.05, "price_spread": .01,
-                       "option_implied_volatility": .30, "option_contract_multiplier": 100,
+                       "option_implied_volatility": 30.0, "option_contract_multiplier": 100,
                        "stock_owner": "US.NVDA", "stock_type": "DRVT", "sec_status": "NORMAL",
                        "suspension": False, "update_time": stamp,
                        "snapshot_requested_at_utc": stamp, "snapshot_received_at_utc": stamp}

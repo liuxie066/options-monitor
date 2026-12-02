@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from domain.domain.portfolio_assignment_scenario import POSITION_SIZING_BASIS
 from domain.domain.daily_decision_brief import (
+    daily_brief_position_risk_alert_identities,
+    daily_brief_position_risk_alert_identity,
     daily_brief_position_roll, daily_brief_position_roll_identity, daily_brief_position_roll_is_current,
     daily_brief_roll_notification_identities,
 )
@@ -332,6 +334,7 @@ def build_daily_brief_user_view(
             )
         ),
         "wheel_batches": wheel_batches,
+        "position_risk_alerts": _collect_position_risk_alert_views(brief),
         "positions": position_views,
         "position_total": position_total,
         "position_source_unavailable": any(
@@ -1015,6 +1018,19 @@ def _render_user_view_blocks(
     attribution = _attribution_review_lines(view)
     if attribution:
         blocks.append("\n".join(attribution), "gap")
+    risk_alerts = [
+        item for item in view.get("position_risk_alerts") or [] if isinstance(item, Mapping)
+    ]
+    if risk_alerts:
+        blocks.append(heading("🚨 持仓高危提醒"), "gap")
+        for item in risk_alerts:
+            sev_badge = "🔴" if item.get("severity") == "red" else "🟡"
+            lines = [
+                emphasis(f"{sev_badge} {item.get('holding')}｜{item.get('title')}"),
+                str(item.get("message") or ""),
+            ]
+            item_ids = (str(item["identity"]),) if item.get("identity") else ()
+            blocks.append("\n".join(line for line in lines if line), "gap", identities=item_ids)
     if view.get("planning_notice"):
         blocks.append(f"提示｜{view['planning_notice']}")
 
@@ -1248,6 +1264,7 @@ def select_daily_brief_notification(
         identities = [str(row["identity"]) for row in brief.get("candidate_index") or []
                       if isinstance(row, Mapping) and row.get("identity")]
         identities.extend(sorted(daily_brief_roll_notification_identities(brief)))
+        identities.extend(sorted(daily_brief_position_risk_alert_identities(brief)))
     evidence = _display_evidence(brief, identities, selected_blocks, kept)
     return {"markdown_blocks": kept, "text": "\n\n".join(block.plain_text for block in kept),
             "display_evidence": evidence}
@@ -1264,7 +1281,7 @@ def _display_evidence(
     summaries = {block.summary_family for block in kept if block.summary_family}
     return [{"identity": identity, "state": (
         "expanded" if identity in expanded else "summary_notified"
-        if identity not in originally_expanded and not identity.startswith("position-roll:")
+        if identity not in originally_expanded and not identity.startswith(("position-roll:", "position-risk-alert:"))
         and (families.get(identity) in summaries or "all" in summaries) else "not_shown"
     )} for identity in identities]
 
@@ -2345,6 +2362,50 @@ def _candidate_metric_details(
         "quote", "period", "annualized", "delta", "dte", "income", "capacity",
     ) if fields.get(key)]
     details = [" · ".join(parts)] if parts else []
+    if family in {"sell_put", "covered_call"}:
+        metrics = candidate.get("metrics") if isinstance(candidate.get("metrics"), Mapping) else {}
+        spread_ratio = _number(metrics.get("spread_ratio"))
+        if spread_ratio is not None and spread_ratio > 0.20:
+            half_spread = _number(metrics.get("half_spread_cost"))
+            cost_note = f"，半价差约 {_money(half_spread, market=market)}" if half_spread is not None else ""
+            details.append(
+                f"⚠️ 盘口偏宽（价差 {_percent(spread_ratio)}{cost_note}）：请耐心挂限价单，切勿市价追单"
+            )
+        ev_risk = candidate.get("event_risk") if isinstance(candidate.get("event_risk"), Mapping) else {}
+        crosses_nonblocking = bool(
+            ev_risk.get("nonblocking_events")
+            or ev_risk.get("earnings_nonblocking_events")
+            or str(ev_risk.get("earnings_nonblocking_event_dates") or ev_risk.get("nonblocking_event_dates") or "").strip()
+            or str(ev_risk.get("classification") or ev_risk.get("earnings_classification") or "").strip().lower() == "nonblocking"
+        )
+        alt = candidate.get("non_earnings_alternative") if isinstance(candidate.get("non_earnings_alternative"), Mapping) else None
+        if crosses_nonblocking or alt is not None:
+            details.append("📅 跨财报事件溢价提示：本合约跨过财报日，IV 可能包含事件溢价")
+        if alt is not None:
+            alt_contract = str(alt.get("contract_symbol") or "").strip()
+            alt_dte = _number(alt.get("dte"))
+            alt_strike = _number(alt.get("strike"))
+            alt_ann = _number(alt.get("annualized_return"))
+            dte_txt = f"DTE {int(alt_dte)}d" if alt_dte is not None else ""
+            k_txt = f"K={alt_strike:g}" if alt_strike is not None else ""
+            ann_txt = f"年化 {_percent(alt_ann)}" if alt_ann is not None else ""
+            alt_meta = " / ".join(part for part in (dte_txt, k_txt, ann_txt) if part)
+            details.append(f"↳ 同标的无财报备选：{alt_contract}（{alt_meta}）" if alt_meta else f"↳ 同标的无财报备选：{alt_contract}")
+        if metrics.get("intraday_vol_underestimation_alert") is True:
+            details.append("⚡ 日内振幅偏高：Yang-Zhang 波动率高于收盘 RV 超过 30%，注意盘中剧烈波动风险")
+        if metrics.get("low_vol_cone_alert") is True:
+            cone_status = str(metrics.get("rv_cone_status") or "").strip().lower()
+            if cone_status == "complete":
+                pct_val = _number(metrics.get("rv_percentile_252d"))
+                if pct_val is not None:
+                    details.append(f"📉 低波环境提示：当前 20d RV 处于近 1 年 {_percent(pct_val)} 分位，权利金偏薄")
+            elif cone_status == "partial":
+                pct_val = _number(metrics.get("rv_percentile_observed"))
+                sample_n = _number(metrics.get("cone_sample_count"))
+                if pct_val is not None and sample_n is not None:
+                    details.append(
+                        f"📉 低波环境提示：当前 20d RV 处于近 {int(sample_n)} 个交易日样本分位（不足 1 年，{_percent(pct_val)} 分位），权利金偏薄"
+                    )
     if fields.get("sizing"):
         details.append("Position Sizing：" + " · ".join(fields["sizing"]))
     details.extend(_candidate_required_data_details(candidate))
@@ -3665,6 +3726,45 @@ def _data_as_of_label(brief: Mapping[str, Any], *, context: Mapping[str, Any]) -
     return f"数据截至：{market_label} {market_text} / {user_label} {user_text}"
 
 
+def _collect_position_risk_alert_views(brief: Mapping[str, Any]) -> list[dict[str, Any]]:
+    items: list[dict[str, Any]] = []
+    account = brief.get("account")
+    market = brief.get("market")
+    for row in brief.get("positions") or []:
+        if not isinstance(row, Mapping):
+            continue
+        alerts = row.get("risk_alerts")
+        if not isinstance(alerts, list):
+            continue
+        symbol = str(row.get("symbol") or "").strip().upper()
+        opt_type = str(row.get("option_type") or "").strip().upper()
+        strike = row.get("strike")
+        exp = str(row.get("expiration") or "").strip()
+        holding = f"{symbol} {opt_type} {strike} ({exp})".strip()
+        for alert in alerts:
+            if not isinstance(alert, Mapping):
+                continue
+            sev = str(alert.get("severity") or "").strip().lower()
+            if sev not in {"red", "warn"}:
+                continue
+            identity = daily_brief_position_risk_alert_identity(
+                row, account=account, market=market, alert=alert
+            )
+            items.append(
+                {
+                    "identity": identity,
+                    "severity": sev,
+                    "alert_code": str(alert.get("alert_code") or ""),
+                    "title": str(alert.get("title") or "持仓风险提醒"),
+                    "message": str(alert.get("message") or ""),
+                    "holding": holding,
+                    "position_lot_id": row.get("position_lot_id"),
+                }
+            )
+    items.sort(key=lambda item: (0 if item["severity"] == "red" else 1, item["holding"], item["alert_code"]))
+    return items
+
+
 def _candidate_alert_brief(
     brief: Mapping[str, Any],
     candidate_identities: Iterable[str],
@@ -3682,8 +3782,25 @@ def _candidate_alert_brief(
             row, account=brief.get("account"), market=brief.get("market")))
         in daily_brief_roll_notification_identities(brief)
     }
+    risk_alert_rows: dict[str, Mapping[str, Any]] = {}
+    valid_risk_ids = daily_brief_position_risk_alert_identities(brief)
+    for row in brief.get("positions") or []:
+        if not isinstance(row, Mapping):
+            continue
+        for alert in row.get("risk_alerts") or []:
+            if not isinstance(alert, Mapping):
+                continue
+            identity = daily_brief_position_risk_alert_identity(
+                row, account=brief.get("account"), market=brief.get("market"), alert=alert
+            )
+            if identity and identity in valid_risk_ids:
+                risk_alert_rows[identity] = row
     selected = [index[identity] for identity in identities if identity in index]
-    missing = [identity for identity in identities if identity not in index and identity not in roll_rows]
+    missing = [
+        identity
+        for identity in identities
+        if identity not in index and identity not in roll_rows and identity not in risk_alert_rows
+    ]
     if missing:
         raise ValueError("candidate alert identity is absent from the successful brief")
     shown = selected
@@ -3713,7 +3830,16 @@ def _candidate_alert_brief(
         and str(row.get("wheel_branch_id") or row.get("position_lot_id") or "").strip()
         in wheel_branch_ids
     ]
-    filtered["positions"] = [dict(roll_rows[identity]) for identity in identities if identity in roll_rows]
+    kept_positions: list[dict[str, Any]] = []
+    seen_pos_ids: set[str] = set()
+    for identity in identities:
+        row = roll_rows.get(identity) or risk_alert_rows.get(identity)
+        if row is not None:
+            pos_key = str(row.get("position_lot_id") or id(row))
+            if pos_key not in seen_pos_ids:
+                seen_pos_ids.add(pos_key)
+                kept_positions.append(dict(row))
+    filtered["positions"] = kept_positions
     return filtered, max(0, len(selected) - len(shown))
 
 

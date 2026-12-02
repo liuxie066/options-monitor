@@ -262,3 +262,14 @@ annualized efficiency。
 
 如果报表窗口跨过 Put close，而该时点没有精确 Call valuation mark，系统只报告完整 Call lifecycle 和
 strategy-group PnL，不把 Call 价格变化启发式切分给 Funding cycle 或 residual tail。
+
+### 执行价口径与时间基准约定
+
+- **单腿开仓（CSP / CC）**：延续耐心限价挂单口径 `sell_limit = ceil_to_tick((bid + ask) / 2)`，并在候选指标中显式暴露 `half_spread_cost`（半价差冲击成本）；Daily Brief 仅在宽价差（`spread_ratio > 20%`）时附一行轻量提醒，窄价差不增加文案噪声。
+- **双腿组合（Combo Yield / CC+LP）与平仓评估**：采用保守盘口可执行口径（卖腿用 `bid`、买腿用 `ask`），不以双腿 `mid` 虚高组合净贷记。
+- **时间基准（`domain/domain/time_conventions.py`）**：
+  - 资金占用与年化收益率统一使用自然日 `CALENDAR_DAYS_PER_YEAR = 365.0`；
+  - 波动率估计与预期波动幅度（Expected Move）优先使用剩余交易日 `remaining_trading_sessions / 252.0`（`expected_move_time_basis = "trading_sessions_252"`），缺失交易日历时显式降级为 `dte / 365.0`（`calendar_fallback_365`）。
+- **多腿情景与角色护栏**：
+  - `csp_lc` 的 `scenario_score` 计入两腿对称到期盈亏（默认 `(-2.0, -1.0, -0.5, 0.0, 0.5, 1.0, 1.5)`，保留 `upside_only_scenario_score` 对照与 `downside_pnl_at_1_sigma` / `downside_pnl_at_2_sigma`）；配对 Call 角色为 `participation_call`（参与腿，非保护腿）。
+  - `cc_lp` 的配对 Put 角色为 `protective_leg_role = "long_put"`（`single_leg_unwind_prohibited = True`），严禁孤立平掉保护腿导致裸露风险。
