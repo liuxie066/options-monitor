@@ -523,15 +523,43 @@ def test_source_lines_are_numbered_without_mutating_original():
 
 def test_opening_policy_fits_one_host_observation():
     import inspect
-    from domain.domain.engine.candidate_engine import evaluate_opening_candidate_policy
+    from domain.domain.engine.candidate_engine import (
+        _project_opening_policy_conditions,
+        evaluate_opening_candidate_policy,
+    )
     from src.application.bot.tools import call_read_tool, conservative_json_tokens, model_observation
-    lines, start_line = inspect.getsourcelines(evaluate_opening_candidate_policy)
-    payload={'action':'read','resource':'project',
-             'relative_name':'domain/domain/engine/candidate_engine.py',
-             'start_line':start_line,'max_lines':300}
-    response=call_read_tool('project_files',payload,allowed_tools=('project_files',))
-    observation=model_observation('project_files',response)
+
+    search_resp = call_read_tool(
+        'project_files',
+        {
+            'action': 'search',
+            'resource': 'project',
+            'relative_name': 'domain/domain/engine/candidate_engine.py',
+            'query': 'def evaluate_opening_candidate_policy',
+        },
+        allowed_tools=('project_files',),
+    )
+    assert search_resp['ok'], search_resp
+    context_start_line = search_resp['data']['entries'][0]['context_start_line']
+    payload = {
+        'action': 'read',
+        'resource': 'project',
+        'relative_name': 'domain/domain/engine/candidate_engine.py',
+        'start_line': context_start_line,
+        'max_lines': 300,
+    }
+    response = call_read_tool('project_files', payload, allowed_tools=('project_files',))
+    observation = model_observation('project_files', response)
     assert observation['ok'], observation
-    assert 'known earnings event falls within six calendar days' in observation['data']['text']
-    assert observation['data']['body_range']['end_line'] >= start_line + len(lines) - 1
+    text = observation['data']['text']
+    assert 'known earnings event falls within six calendar days' in text
+    assert 'def _project_opening_policy_conditions' in text
+    policy_lines, policy_start = inspect.getsourcelines(evaluate_opening_candidate_policy)
+    cond_lines, cond_start = inspect.getsourcelines(_project_opening_policy_conditions)
+    body_range = observation['data']['body_range']
+    last_included_line = body_range['end_line'] - (1 if body_range['end_char'] == 0 else 0)
+    cond_end_line = cond_start + len(cond_lines) - 1
+    assert last_included_line >= policy_start + len(policy_lines) - 1
+    assert last_included_line >= cond_end_line
+    assert f"{cond_end_line}|{cond_lines[-1].rstrip()}" in text
     assert conservative_json_tokens(observation) <= 8000

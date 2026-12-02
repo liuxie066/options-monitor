@@ -1356,3 +1356,181 @@ def test_pr_creation_receipt_is_counted_even_when_its_readback_times_out(repair_
     resumed = deliver()
     assert not resumed["prs"][0]["created"] and resumed["merged"] == resumed["closed"] == []
     assert sum(argv[:3] == ["github-client", "pr", "create"] for argv in calls) == 1
+
+
+def test_dependency_inputs_match_ignores_plugin_source_changes_but_guards_manifests(tmp_path):
+    source = tmp_path / "source"
+    (source / "plugins/demo/src/om_demo").mkdir(parents=True)
+    (source / "plugins/demo/pyproject.toml").write_text('[project]\nname = "om-demo"\ndependencies = []\n')
+    (source / "plugins/demo/src/om_demo/__init__.py").write_text("VALUE = 1\n")
+    (source / "requirements").mkdir()
+    (source / "requirements/dev.txt").write_text("pytest\n")
+    git(source, "init", "-q")
+    git(source, "add", ".")
+    git(source, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "base")
+    base = git(source, "rev-parse", "HEAD")
+
+    # Editing plugin Python source or README must NOT invalidate dependency environment.
+    (source / "plugins/demo/src/om_demo/__init__.py").write_text("VALUE = 2\n")
+    (source / "plugins/demo/README.md").write_text("docs\n")
+    git(source, "add", ".")
+    git(source, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "plugin source")
+    plugin_src_sha = git(source, "rev-parse", "HEAD")
+
+    # Editing plugin pyproject.toml or requirements MUST still fail dependency check.
+    (source / "plugins/demo/pyproject.toml").write_text('[project]\nname = "om-demo"\ndependencies = ["httpx"]\n')
+    git(source, "add", ".")
+    git(source, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "plugin manifest")
+    plugin_manifest_sha = git(source, "rev-parse", "HEAD")
+
+    root = tmp_path / "state"
+    root.mkdir()
+    subprocess.run(["git", "clone", "--bare", "-q", str(source), str(root / "repository.git")], check=True)
+    config = {"git": "git", "verification_python": sys.executable, "verification_source_sha": base}
+
+    repair.dependency_inputs_match(config, root, plugin_src_sha)
+    with pytest.raises(ValueError, match="dependency inputs changed"):
+        repair.dependency_inputs_match(config, root, plugin_manifest_sha)
+
+
+def test_verify_tests_prefers_worktree_plugin_source_over_installed_package(tmp_path, monkeypatch):
+    tree = tmp_path / "tree"
+    plugin_pkg = tree / "plugins/group-query-bot/src/om_group_query_bot"
+    plugin_pkg.mkdir(parents=True)
+    (plugin_pkg / "__init__.py").write_text("MARKER = 'from-worktree'\n", encoding="utf-8")
+    test_file = tree / "tests/test_plugin_shadow.py"
+    test_file.parent.mkdir(parents=True)
+    test_file.write_text(
+        "from pathlib import Path\n"
+        "import om_group_query_bot\n"
+        "def test_loads_worktree_plugin():\n"
+        f"    assert Path(om_group_query_bot.__file__).resolve() == Path({str((plugin_pkg / '__init__.py').resolve())!r})\n"
+        "    assert om_group_query_bot.MARKER == 'from-worktree'\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(repair, "sandbox_command", lambda config, tree, stage, argv: argv)
+    result = repair.verify_tests(
+        {"verification_python": sys.executable},
+        tree,
+        tmp_path / "verify-stage",
+        ["tests/test_plugin_shadow.py"],
+        60,
+    )
+    assert result["exit_code"] == result["failures"] == result["errors"] == result["skipped"] == 0
+    assert len(result["cases"]) == 1
+
+
+def test_untouched_review_task_migrates_stale_dependency_base_to_verified_target(tmp_path, monkeypatch):
+    source = tmp_path / "source"
+    (source / "src").mkdir(parents=True)
+    (source / "tests").mkdir(parents=True)
+    (source / "constraints").mkdir(parents=True)
+    (source / "plugins/demo/src/om_demo").mkdir(parents=True)
+    (source / "plugins/demo/src/om_demo/__init__.py").write_text("X = 1\n")
+    (source / "src/example.py").write_text("def add(a, b):\n    return a - b\n")
+    (source / "constraints/dev.txt").write_text("pytest==8.0.0\n")
+    git(source, "init", "-q")
+    git(source, "add", ".")
+    git(source, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "old base")
+    old_base = git(source, "rev-parse", "HEAD")
+
+    (source / "constraints/dev.txt").write_text("pytest==8.1.0\n")
+    git(source, "add", ".")
+    git(source, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "new verified target")
+    new_target = git(source, "rev-parse", "HEAD")
+
+    root = tmp_path / "state"
+    root.mkdir()
+    subprocess.run(["git", "clone", "--bare", "-q", str(source), str(root / "repository.git")], check=True)
+    run = root / "review"
+    (run / "work").mkdir(parents=True)
+    (run / "work/probe.log").write_text("assert add(2, 1) == 3\n")
+    item = {**finding(), "commit": old_base}
+    task_id = repair.persist_findings(root, run, {"confirmed_findings": [item]}, old_base)[0]
+
+    seen_pythonpaths = []
+
+    def stop_at_reproduce(cfg, stage, prompt_text, **kwargs):
+        seen_pythonpaths.append(cfg.get("_pythonpath"))
+        assert "PYTHONPATH=" in prompt_text
+        return {"outcome": "not_reproduced", "report_markdown": "fixed on newer target", "test_paths": [], "selectors": []}
+
+    config = {
+        "git": "git",
+        "verification_python": sys.executable,
+        "verification_source_sha": new_target,
+        "issue_target": new_target,
+        "timeout_seconds": 120,
+        "sandbox_exec": "/usr/bin/sandbox-exec",
+    }
+    result = repair.run_repairs(root, {**config, "max_repairs": 1}, run, time.monotonic() + 300, stop_at_reproduce)
+    task = json.loads((root / "repairs" / task_id / "task.json").read_text())
+    assert result["processed"] == [task_id]
+    assert task["base_sha"] == new_target
+    assert task["revalidations"][-1]["from_base_sha"] == old_base
+    assert task["revalidations"][-1]["reason"] == "dependency_environment_baseline_migration"
+    assert seen_pythonpaths and seen_pythonpaths[0]
+
+
+def test_existing_worktree_review_task_with_stale_dependencies_defers_without_blocking_eligible_queue(tmp_path):
+    source = tmp_path / "source"
+    (source / "src").mkdir(parents=True)
+    (source / "tests").mkdir(parents=True)
+    (source / "constraints").mkdir(parents=True)
+    (source / "src/a.py").write_text("x = 1\n")
+    (source / "src/b.py").write_text("y = 1\n")
+    (source / "constraints/dev.txt").write_text("pytest==8.0.0\n")
+    git(source, "init", "-q")
+    git(source, "add", ".")
+    git(source, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "old base")
+    old_base = git(source, "rev-parse", "HEAD")
+
+    (source / "constraints/dev.txt").write_text("pytest==8.1.0\n")
+    git(source, "add", ".")
+    git(source, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "verified base")
+    new_target = git(source, "rev-parse", "HEAD")
+
+    root = tmp_path / "state"
+    root.mkdir()
+    subprocess.run(["git", "clone", "--bare", "-q", str(source), str(root / "repository.git")], check=True)
+    run = root / "review"
+    (run / "work").mkdir(parents=True)
+    (run / "work/probe.log").write_text("evidence\n")
+
+    older_item = {**finding(), "key": "older-worktree-task", "commit": old_base,
+                  "owner_path": "src/a.py", "fix_scope": ["src/a.py", "tests/test_a.py"]}
+    newer_item = {**finding(), "key": "newer-eligible-task", "commit": new_target,
+                  "owner_path": "src/b.py", "fix_scope": ["src/b.py", "tests/test_b.py"]}
+    older_id = repair.persist_findings(root, run, {"confirmed_findings": [older_item]}, old_base)[0]
+    newer_id = repair.persist_findings(root, run, {"confirmed_findings": [newer_item]}, new_target)[0]
+
+    older_record = root / "repairs" / older_id / "task.json"
+    older_task = json.loads(older_record.read_text())
+    older_task["created_at"] = "2026-01-01T00:00:00+00:00"
+    older_wt = older_record.parent / "worktree"
+    repair.run(["git", "--git-dir", str(root / "repository.git"), "worktree", "add", "--detach", str(older_wt), old_base])
+    older_task["worktree"] = str(older_wt)
+    repair.save(older_record, older_task)
+
+    newer_record = root / "repairs" / newer_id / "task.json"
+    newer_task = json.loads(newer_record.read_text())
+    newer_task["created_at"] = "2026-01-02T00:00:00+00:00"
+    repair.save(newer_record, newer_task)
+
+    def invoke_newer(cfg, stage, prompt_text, **kwargs):
+        return {"outcome": "not_reproduced", "report_markdown": "checked", "test_paths": [], "selectors": []}
+
+    config = {
+        "git": "git",
+        "verification_python": sys.executable,
+        "verification_source_sha": new_target,
+        "issue_target": new_target,
+        "max_repairs": 1,
+        "timeout_seconds": 120,
+        "sandbox_exec": "/usr/bin/sandbox-exec",
+    }
+    result = repair.run_repairs(root, config, run, time.monotonic() + 300, invoke_newer)
+    assert result["processed"] == [newer_id]
+    deferred = {row["id"]: row["reason"] for row in result["deferred"]}
+    assert "human baseline migration required" in deferred[older_id]
+    assert json.loads(older_record.read_text())["status"] == "pending"

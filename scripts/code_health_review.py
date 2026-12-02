@@ -250,6 +250,8 @@ def invoke_agent(
     (run / "prompt.txt").write_text(prompt, encoding="utf-8")
     env = {key: os.environ[key] for key in ("HOME", "PATH", "LANG", "LC_CTYPE", "TMPDIR") if key in os.environ}
     env["PYTHONDONTWRITEBYTECODE"] = "1"
+    if config.get("_pythonpath"):
+        env["PYTHONPATH"] = str(config["_pythonpath"])
     started = time.monotonic()
     with (run / "agent.jsonl").open("w") as stdout, (run / "agent.stderr").open("w") as stderr:
         process = subprocess.Popen(
@@ -541,7 +543,8 @@ def review_commits(
                       "timeout_seconds": stage["timeout_seconds"]}
         write_json(shard / "plan.json", shard_plan)
         try:
-            result = invoke_agent(stage, shard, review_prompt(
+            stage_with_path = {**stage, "_pythonpath": repair.worktree_pythonpath(run / "source")}
+            result = invoke_agent(stage_with_path, shard, review_prompt(
                 root, shard, shard_plan, max_units=config["max_units"], source_run=run,
             ))
             finished = validate_result(result, [sha], work=shard / "work")

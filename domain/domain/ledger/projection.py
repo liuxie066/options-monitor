@@ -140,6 +140,16 @@ class _ProjectionAccumulator:
     last_close_event_id_by_lot_id: dict[str, str | None] = field(default_factory=dict)
 
 
+@dataclass
+class _EventReplayState:
+    diagnostics: list[LedgerDiagnostic] = field(default_factory=list)
+    allocations: list[OptionEconomicAllocation] = field(default_factory=list)
+    transitions: list[ProjectionTransition] = field(default_factory=list)
+    retained_by_id: dict[str, PositionLot] = field(default_factory=dict)
+    retained_order: list[str] = field(default_factory=list)
+    retained_open_events: dict[str, TradeEvent] = field(default_factory=dict)
+
+
 _ECONOMIC_OPEN_PATCH_FIELDS = {
     "contracts",
     "strike",
@@ -174,6 +184,74 @@ def project_resumable_trade_events(
 ) -> ResumableProjectionResult:
     """Project full history or an append-only tail into active resumable state."""
 
+    mode = _resolve_resumable_entry_mode(entry_mode, initial_state)
+    opening_lots = {} if _opening_lots is None else _opening_lots
+    validated_events = _validated_events(events)
+    voided_event_ids, accumulator, early_fallback = _init_resumable_replay(
+        validated_events,
+        mode=mode,
+        initial_state=initial_state,
+    )
+    if early_fallback is not None:
+        return early_fallback
+
+    replay = _EventReplayState()
+    for event, event_diagnostics in validated_events:
+        fallback = _apply_single_validated_event(
+            event,
+            event_diagnostics,
+            mode=mode,
+            initial_state=initial_state,
+            voided_event_ids=voided_event_ids,
+            accumulator=accumulator,
+            replay=replay,
+            opening_lots=opening_lots,
+        )
+        if fallback is not None:
+            return fallback
+
+    if mode == "full":
+        retained_lots, effective_open_events, effective_cash_events = (
+            _sync_full_effective_economics(
+                validated_events,
+                opening_lots=opening_lots,
+                voided_event_ids=voided_event_ids,
+                accumulator=accumulator,
+                replay=replay,
+            )
+        )
+        active_lots = _active_lots_from_accumulator(accumulator)
+    else:
+        active_lots = _active_lots_from_accumulator(accumulator)
+        retained_lots, effective_open_events, effective_cash_events = (
+            _finalize_tail_replay(
+                accumulator=accumulator,
+                replay=replay,
+                active_lots=active_lots,
+            )
+        )
+
+    return _build_resumable_projection_result(
+        mode=mode,
+        validated_events=validated_events,
+        accumulator=accumulator,
+        replay=replay,
+        active_lots=active_lots,
+        retained_lots=retained_lots,
+        effective_open_events=effective_open_events,
+        effective_cash_events=effective_cash_events,
+        build_resumable_state=_build_resumable_state,
+    )
+
+
+def _has_error_diagnostic(diagnostics: list[LedgerDiagnostic]) -> bool:
+    return any(item.severity == "error" for item in diagnostics)
+
+
+def _resolve_resumable_entry_mode(
+    entry_mode: str,
+    initial_state: ResumableProjectionState | None,
+) -> str:
     mode = str(entry_mode or "").strip().lower()
     if mode not in {"full", "tail"}:
         raise ValueError("resumable projection entry_mode must be full or tail")
@@ -181,9 +259,15 @@ def project_resumable_trade_events(
         raise ValueError("full resumable projection cannot accept initial_state")
     if mode == "tail" and initial_state is None:
         raise ValueError("tail resumable projection requires initial_state")
+    return mode
 
-    opening_lots = {} if _opening_lots is None else _opening_lots
-    validated_events = _validated_events(events)
+
+def _init_resumable_replay(
+    validated_events: list[tuple[TradeEvent, list[LedgerDiagnostic]]],
+    *,
+    mode: str,
+    initial_state: ResumableProjectionState | None,
+) -> tuple[set[str], _ProjectionAccumulator, ResumableProjectionResult | None]:
     if mode == "full":
         _append_target_event_graph_diagnostics(validated_events)
         voided_event_ids = {
@@ -191,210 +275,306 @@ def project_resumable_trade_events(
             for event, event_diagnostics in validated_events
             if event.event_type == "void"
             and event.target_event_id
-            and not any(
-                item.severity == "error" for item in event_diagnostics
-            )
+            and not _has_error_diagnostic(event_diagnostics)
         }
-        accumulator = _ProjectionAccumulator()
-    else:
-        controls = [
-            event.event_id
-            for event, _diagnostics in validated_events
-            if event.event_type in {"void", "repair", "adjust"}
-        ]
-        if controls:
-            return _force_full_result(
-                initial_state,
-                reason="tail_control_event",
+        return voided_event_ids, _ProjectionAccumulator(), None
+
+    if any(
+        event.event_type in {"void", "repair", "adjust"}
+        for event, _diagnostics in validated_events
+    ):
+        return (
+            set(),
+            _ProjectionAccumulator(),
+            _force_full_result(initial_state, reason="tail_control_event"),
+        )
+    return set(), _accumulator_from_resumable_state(initial_state), None
+
+
+def _tail_target_lot_missing(
+    event: TradeEvent,
+    accumulator: _ProjectionAccumulator,
+) -> bool:
+    return (
+        event.event_type in CLOSE_EVENT_TYPES | {"adjust"}
+        and str(event.target_lot_id or "") not in accumulator.lots_by_id
+    )
+
+
+def _tail_open_fallback_reason(
+    event: TradeEvent,
+    lot: PositionLot,
+) -> str | None:
+    if event.event_type != "open" or event.asset_type == "stock":
+        return None
+    if _effective_open_error(lot, ()) is not None:
+        return "tail_effective_open_invalid"
+    # Active state omits finalized members needed by the full Combo oracle.
+    if _canonical_combo_member(event) is not None:
+        return "tail_combo_attribution"
+    return None
+
+
+def _apply_single_validated_event(
+    event: TradeEvent,
+    event_diagnostics: list[LedgerDiagnostic],
+    *,
+    mode: str,
+    initial_state: ResumableProjectionState | None,
+    voided_event_ids: set[str],
+    accumulator: _ProjectionAccumulator,
+    replay: _EventReplayState,
+    opening_lots: dict[int, tuple[TradeEvent, PositionLot]],
+) -> ResumableProjectionResult | None:
+    if event.event_type == "void":
+        replay.diagnostics.extend(event_diagnostics)
+        return None
+    if event.event_id in voided_event_ids:
+        return None
+    replay.diagnostics.extend(event_diagnostics)
+    if _has_error_diagnostic(event_diagnostics):
+        return None
+
+    is_tail = mode == "tail"
+    if is_tail and _tail_target_lot_missing(event, accumulator):
+        return _force_full_result(
+            initial_state,
+            reason="target_lot_not_active",
+            diagnostics=replay.diagnostics,
+            transitions=replay.transitions,
+            allocations=replay.allocations,
+        )
+
+    tail_open_event = (
+        accumulator.open_events_by_lot_id.get(str(event.target_lot_id or ""))
+        if is_tail and event.event_type in CLOSE_EVENT_TYPES
+        else None
+    )
+    transition = _apply_event_transition(
+        event,
+        accumulator=accumulator,
+        diagnostics=replay.diagnostics,
+        evict_finalized=is_tail,
+        allocate_economics=is_tail,
+        opening_lots=opening_lots,
+    )
+    return _record_event_transition(
+        transition,
+        is_tail=is_tail,
+        initial_state=initial_state,
+        tail_open_event=tail_open_event,
+        replay=replay,
+    )
+
+
+def _record_event_transition(
+    transition: ProjectionTransition,
+    *,
+    is_tail: bool,
+    initial_state: ResumableProjectionState | None,
+    tail_open_event: TradeEvent | None,
+    replay: _EventReplayState,
+) -> ResumableProjectionResult | None:
+    if transition.applied and transition.lot_after is not None:
+        if is_tail:
+            fallback_reason = _tail_open_fallback_reason(
+                transition.event,
+                transition.lot_after,
             )
-        voided_event_ids = set()
-        accumulator = _accumulator_from_resumable_state(initial_state)
+            if fallback_reason is not None:
+                return _force_full_result(initial_state, reason=fallback_reason)
+        replay.transitions.append(transition)
+        lot_id = transition.lot_after.lot_id
+        if lot_id not in replay.retained_by_id:
+            replay.retained_order.append(lot_id)
+        replay.retained_by_id[lot_id] = transition.lot_after
+        if transition.finalized and tail_open_event is not None:
+            replay.retained_open_events[lot_id] = tail_open_event
+    if transition.allocation is not None:
+        replay.allocations.append(transition.allocation)
+    return None
 
-    diagnostics: list[LedgerDiagnostic] = []
-    allocations: list[OptionEconomicAllocation] = []
-    transitions: list[ProjectionTransition] = []
-    retained_by_id: dict[str, PositionLot] = {}
-    retained_order: list[str] = []
-    retained_open_events: dict[str, TradeEvent] = {}
-    for event, event_diagnostics in validated_events:
-        if event.event_type == "void":
-            diagnostics.extend(event_diagnostics)
-            continue
-        if event.event_id in voided_event_ids:
-            continue
-        if any(item.severity == "error" for item in event_diagnostics):
-            diagnostics.extend(event_diagnostics)
-            continue
-        diagnostics.extend(event_diagnostics)
 
-        if (
-            mode == "tail"
-            and event.event_type in CLOSE_EVENT_TYPES | {"adjust"}
-            and str(event.target_lot_id or "") not in accumulator.lots_by_id
-        ):
-            return _force_full_result(
-                initial_state,
-                reason="target_lot_not_active",
-                diagnostics=diagnostics,
-                transitions=transitions,
-                allocations=allocations,
-            )
-
-        tail_open_event = (
-            accumulator.open_events_by_lot_id.get(str(event.target_lot_id or ""))
-            if mode == "tail" and event.event_type in CLOSE_EVENT_TYPES
+def _restate_transition_realized_pnl(
+    transition: ProjectionTransition,
+    lot_after: PositionLot,
+    realized_pnl_by_event: dict[str, Decimal],
+) -> tuple[ProjectionTransition, PositionLot]:
+    before_key = transition.previous_close_event_id or lot_after.open_event_id
+    after_key = (
+        transition.event.event_id
+        if transition.event.event_type in CLOSE_EVENT_TYPES
+        else before_key
+    )
+    if before_key not in realized_pnl_by_event or after_key not in realized_pnl_by_event:
+        return transition, lot_after
+    before_pnl = realized_pnl_by_event[before_key]
+    after_pnl = realized_pnl_by_event[after_key]
+    lot_before = transition.lot_before
+    before_changed = lot_before is not None and lot_before.realized_pnl != before_pnl
+    if not before_changed and lot_after.realized_pnl == after_pnl:
+        return transition, lot_after
+    restated_after = replace(lot_after, realized_pnl=after_pnl)
+    restated_transition = replace(
+        transition,
+        lot_before=(
+            replace(lot_before, realized_pnl=before_pnl)
+            if lot_before is not None
             else None
-        )
-        transition = _apply_event_transition(
-            event,
-            accumulator=accumulator,
-            diagnostics=diagnostics,
-            evict_finalized=mode == "tail",
-            allocate_economics=mode == "tail",
-            opening_lots=opening_lots,
-        )
-        if transition.applied and transition.lot_after is not None:
-            if mode == "tail" and event.event_type == "open" and event.asset_type != "stock":
-                if _effective_open_error(transition.lot_after, ()) is not None:
-                    return _force_full_result(initial_state, reason="tail_effective_open_invalid")
-                # Active state omits finalized members needed by the full Combo oracle.
-                if _canonical_combo_member(event) is not None:
-                    return _force_full_result(initial_state, reason="tail_combo_attribution")
-            transitions.append(transition)
-            lot_id = transition.lot_after.lot_id
-            if lot_id not in retained_by_id:
-                retained_order.append(lot_id)
-            retained_by_id[lot_id] = transition.lot_after
-            if transition.finalized and tail_open_event is not None:
-                retained_open_events[lot_id] = tail_open_event
-        if transition.allocation is not None:
-            allocations.append(transition.allocation)
+        ),
+        lot_after=restated_after,
+    )
+    return restated_transition, restated_after
 
-    if mode == "full":
-        (
-            allocations,
-            economic_diagnostics,
-            effective_open_events,
-            effective_cash_events,
-            economic_accumulator,
-            realized_pnl_by_event,
-        ) = _project_effective_economic_allocations(
-            validated_events,
-            opening_lots=opening_lots,
-            voided_event_ids=voided_event_ids,
-            applied_event_ids={
-                item.event.event_id for item in transitions if item.applied
-            },
-        )
-        diagnostics.extend(economic_diagnostics)
-        for lot_id, open_event in economic_accumulator.open_events_by_lot_id.items():
-            if lot_id in accumulator.lots_by_id:
-                accumulator.open_events_by_lot_id[lot_id] = open_event
-                accumulator.allocated_open_fee_by_lot_id[lot_id] = (
-                    economic_accumulator.allocated_open_fee_by_lot_id.get(
-                        lot_id,
-                        Decimal(0),
-                    )
+
+def _sync_full_effective_economics(
+    validated_events: list[tuple[TradeEvent, list[LedgerDiagnostic]]],
+    *,
+    opening_lots: dict[int, tuple[TradeEvent, PositionLot]],
+    voided_event_ids: set[str],
+    accumulator: _ProjectionAccumulator,
+    replay: _EventReplayState,
+) -> tuple[
+    tuple[PositionLot, ...],
+    tuple[TradeEvent, ...],
+    tuple[TradeEvent, ...],
+]:
+    (
+        allocations,
+        economic_diagnostics,
+        effective_open_events,
+        effective_cash_events,
+        economic_accumulator,
+        realized_pnl_by_event,
+    ) = _project_effective_economic_allocations(
+        validated_events,
+        opening_lots=opening_lots,
+        voided_event_ids=voided_event_ids,
+        applied_event_ids={
+            item.event.event_id for item in replay.transitions if item.applied
+        },
+    )
+    replay.allocations = allocations
+    replay.diagnostics.extend(economic_diagnostics)
+    for lot_id, open_event in economic_accumulator.open_events_by_lot_id.items():
+        if lot_id in accumulator.lots_by_id:
+            accumulator.open_events_by_lot_id[lot_id] = open_event
+            accumulator.allocated_open_fee_by_lot_id[lot_id] = (
+                economic_accumulator.allocated_open_fee_by_lot_id.get(
+                    lot_id,
+                    Decimal(0),
                 )
-        for index, transition in enumerate(transitions):
-            if not transition.applied or transition.lot_after is None:
-                continue
-            before_key = transition.previous_close_event_id or transition.lot_after.open_event_id
-            after_key = (
-                transition.event.event_id
-                if transition.event.event_type in CLOSE_EVENT_TYPES
-                else before_key
             )
-            if (
-                before_key in realized_pnl_by_event
-                and after_key in realized_pnl_by_event
-                and (
-                    (transition.lot_before is not None
-                     and transition.lot_before.realized_pnl != realized_pnl_by_event[before_key])
-                    or transition.lot_after.realized_pnl != realized_pnl_by_event[after_key]
-                )
-            ):
-                transition = replace(
-                    transition,
-                    lot_before=(
-                        replace(transition.lot_before, realized_pnl=realized_pnl_by_event[before_key])
-                        if transition.lot_before is not None else None
-                    ),
-                    lot_after=replace(transition.lot_after, realized_pnl=realized_pnl_by_event[after_key]),
-                )
-                transitions[index] = transition
-            # Missing effective prefixes retain the chronological structure too:
-            # a later uncorrected close/adjust must replace any earlier snapshot.
-            lot_after = transition.lot_after
-            accumulator.lots_by_id[lot_after.lot_id] = lot_after
-            retained_by_id[lot_after.lot_id] = lot_after
-    else:
-        finalized_lot_ids = tuple(
-            lot_id
-            for lot_id in retained_order
-            if lot_open_quantity(retained_by_id[lot_id]) <= 0
+    for index, transition in enumerate(replay.transitions):
+        if not transition.applied or transition.lot_after is None:
+            continue
+        restated_transition, lot_after = _restate_transition_realized_pnl(
+            transition,
+            transition.lot_after,
+            realized_pnl_by_event,
         )
-        effective_open_events = tuple(
+        replay.transitions[index] = restated_transition
+        # Missing effective prefixes retain the chronological structure too:
+        # a later uncorrected close/adjust must replace any earlier snapshot.
+        accumulator.lots_by_id[lot_after.lot_id] = lot_after
+        replay.retained_by_id[lot_after.lot_id] = lot_after
+    retained_lots = tuple(
+        replay.retained_by_id[lot_id] for lot_id in replay.retained_order
+    )
+    return retained_lots, effective_open_events, effective_cash_events
+
+
+def _finalize_tail_replay(
+    *,
+    accumulator: _ProjectionAccumulator,
+    replay: _EventReplayState,
+    active_lots: tuple[PositionLot, ...],
+) -> tuple[
+    tuple[PositionLot, ...],
+    tuple[TradeEvent, ...],
+    tuple[TradeEvent, ...],
+]:
+    finalized_lots: list[PositionLot] = []
+    finalized_open_events: list[TradeEvent] = []
+    for lot_id in replay.retained_order:
+        lot = replay.retained_by_id[lot_id]
+        if lot_open_quantity(lot) <= 0:
+            finalized_lots.append(lot)
+            finalized_open_events.append(replay.retained_open_events[lot_id])
+
+    effective_open_events = (
+        *(
             accumulator.open_events_by_lot_id[lot_id]
             for lot_id in sorted(accumulator.open_events_by_lot_id)
             if lot_id in accumulator.lots_by_id
-        ) + tuple(retained_open_events[lot_id] for lot_id in finalized_lot_ids)
-        effective_cash_events = tuple(
-            {
-                event.event_id: event
-                for event in (
-                    *effective_open_events,
-                    *(
-                        item.event
-                        for item in transitions
-                        if item.allocation is not None
-                    ),
-                )
-            }.values()
-        )
+        ),
+        *finalized_open_events,
+    )
+    effective_cash_by_id: dict[str, TradeEvent] = {
+        event.event_id: event for event in effective_open_events
+    }
+    for item in replay.transitions:
+        if item.allocation is not None:
+            effective_cash_by_id[item.event.event_id] = item.event
+    return (
+        (*active_lots, *finalized_lots),
+        effective_open_events,
+        tuple(effective_cash_by_id.values()),
+    )
 
-    active_lots = tuple(
+
+def _active_lots_from_accumulator(
+    accumulator: _ProjectionAccumulator,
+) -> tuple[PositionLot, ...]:
+    return tuple(
         accumulator.lots_by_id[lot_id]
         for lot_id in sorted(accumulator.lots_by_id)
         if lot_open_quantity(accumulator.lots_by_id[lot_id]) > 0
     )
-    retained_lots = (
-        tuple(retained_by_id[lot_id] for lot_id in retained_order)
-        if mode == "full"
-        else active_lots
-        + tuple(retained_by_id[lot_id] for lot_id in finalized_lot_ids)
-    )
-    diagnostics.extend(
-        check_position_lot_invariants(list(retained_lots))
-    )
+
+
+def _build_resumable_projection_result(
+    *,
+    mode: str,
+    validated_events: list[tuple[TradeEvent, list[LedgerDiagnostic]]],
+    accumulator: _ProjectionAccumulator,
+    replay: _EventReplayState,
+    active_lots: tuple[PositionLot, ...],
+    retained_lots: tuple[PositionLot, ...],
+    effective_open_events: tuple[TradeEvent, ...],
+    effective_cash_events: tuple[TradeEvent, ...],
+    build_resumable_state: bool,
+) -> ResumableProjectionResult:
+    diagnostics = list(replay.diagnostics)
+    diagnostics.extend(check_position_lot_invariants(list(retained_lots)))
     diagnostics = _scope_diagnostics(
         diagnostics,
         validated_events=validated_events,
         lots=list(retained_lots),
     )
+    is_tail = mode == "tail"
     state = None
     state_error = False
-    if not diagnostics and (_build_resumable_state or mode == "tail"):
+    if not diagnostics and (build_resumable_state or is_tail):
         try:
             state = _resumable_state_from_accumulator(accumulator)
         except (TypeError, ValueError, OverflowError):
             state_error = True
-    requires_full_replay = mode == "tail" and bool(diagnostics or state_error)
-    state_failure_reason = (
-        "tail_diagnostic"
-        if diagnostics and mode == "tail"
-        else "resumable_state_invalid"
-        if state_error
-        else None
-    )
+    requires_full_replay = is_tail and bool(diagnostics or state_error)
+    if is_tail and diagnostics:
+        state_failure_reason: str | None = "tail_diagnostic"
+    elif state_error:
+        state_failure_reason = "resumable_state_invalid"
+    else:
+        state_failure_reason = None
     return ResumableProjectionResult(
         state=state,
         active_lots=active_lots,
         retained_lots=retained_lots,
         views=tuple(build_risk_position_views(list(active_lots))),
-        allocations=tuple(allocations),
+        allocations=tuple(replay.allocations),
         diagnostics=tuple(diagnostics),
-        transitions=tuple(transitions),
+        transitions=tuple(replay.transitions),
         effective_open_events=effective_open_events,
         effective_cash_events=effective_cash_events,
         requires_full_replay=requires_full_replay,

@@ -3,6 +3,8 @@ from __future__ import annotations
 from dataclasses import replace
 from decimal import Decimal
 
+import pytest
+
 from domain.domain.ledger import (
     ContractKey,
     PositionLot,
@@ -600,3 +602,424 @@ def test_opening_net_delivery_distinguishes_actual_zero_missing_and_estimated():
         else:
             assert actual["net_price"] is None
             assert actual["reason"] == "actual_opening_fee_unavailable"
+
+
+def test_late_premium_correction_followed_by_subsequent_close_and_adjust_partial_and_final() -> None:
+    events = [
+        _event("open", "open", contracts=4, price=2, fees=1, basis="actual", time_ms=1),
+        _event("close-1", "close", contracts=1, price=1, fees=0.2, basis="actual", time_ms=2, target_lot_id="lot-1"),
+        _premium_adjustment(event_id="adjust-1", premium=3, time_ms=3),
+        _event("close-2", "close", contracts=1, price=0.5, fees=0.3, basis="actual", time_ms=4, target_lot_id="lot-1"),
+        _premium_adjustment(event_id="adjust-2", premium=3.5, time_ms=5),
+        _event("close-3", "close", contracts=2, price=0.25, fees=0.4, basis="actual", time_ms=6, target_lot_id="lot-1"),
+    ]
+    result = project_resumable_trade_events(events, entry_mode="full")
+
+    assert result.eligible
+    assert result.diagnostics == ()
+    assert result.active_lots == ()
+    assert result.state is not None and result.state.active_lots == ()
+    assert len(result.retained_lots) == 1
+    lot = result.retained_lots[0]
+    assert (lot.contracts_opened, lot.contracts_open, lot.contracts_closed) == (4, 0, 4)
+    assert lot.status == "close"
+    assert lot.close_event_ids == ("close-1", "close-2", "close-3")
+    assert lot.last_event_id == "close-3"
+    # Lot realized_pnl uses close fees only (never open fee); exact net lives on allocations.
+    assert lot.realized_pnl == Decimal("1199.1")
+    expected_prefixes = (
+        (None, Decimal("0")),
+        (Decimal("0"), Decimal("249.8")),
+        (Decimal("249.8"), Decimal("249.8")),
+        (Decimal("249.8"), Decimal("549.5")),
+        (Decimal("549.5"), Decimal("549.5")),
+        (Decimal("549.5"), Decimal("1199.1")),
+    )
+    for transition, (before_pnl, after_pnl) in zip(result.transitions, expected_prefixes, strict=True):
+        if before_pnl is None:
+            assert transition.lot_before is None
+        else:
+            assert transition.lot_before is not None
+            assert transition.lot_before.realized_pnl == before_pnl
+        assert transition.lot_after is not None
+        assert transition.lot_after.realized_pnl == after_pnl
+
+    assert [item.close_event_id for item in result.allocations] == ["close-1", "close-2", "close-3"]
+    assert [item.allocated_open_fee.amount for item in result.allocations] == [
+        Decimal("0.250000"),
+        Decimal("0.250000"),
+        Decimal("0.500000"),
+    ]
+    assert [item.realized_pnl_net for item in result.allocations] == [
+        Decimal("249.550000"),
+        Decimal("299.450000"),
+        Decimal("649.100000"),
+    ]
+    assert sum(item.realized_pnl_net for item in result.allocations) == Decimal("1198.100000")
+    assert len(result.effective_open_events) == 1
+    assert result.effective_open_events[0].price == Decimal("3.5")
+    assert [event.event_id for event in result.effective_cash_events] == [
+        "open",
+        "close-1",
+        "close-2",
+        "close-3",
+    ]
+
+
+def test_void_and_repair_in_full_replay_and_tail_control_fallback() -> None:
+    key = _key()
+    opened = _event("open", "open", contracts=2, price=2, fees=1, basis="actual", time_ms=1)
+    bad_close = _event("close-bad", "close", contracts=1, price=1.5, fees=0.2, basis="actual", time_ms=2, target_lot_id="lot-1")
+    void_close = replace(_void("void-close", key=key, target_event_id="close-bad"), event_time_ms=3)
+    repair_event = TradeEvent(
+        event_id="repair-open",
+        event_type="repair",
+        event_time_ms=4,
+        contract_key=key,
+        contracts=0,
+        price=0,
+        currency="USD",
+        source="test",
+        multiplier=100,
+        target_event_id="open",
+    )
+    good_close = _event("close-good", "close", contracts=2, price=0.5, fees=0.4, basis="actual", time_ms=5, target_lot_id="lot-1")
+
+    full = project_resumable_trade_events(
+        [opened, bad_close, void_close, repair_event, good_close],
+        entry_mode="full",
+    )
+    assert full.eligible
+    assert full.diagnostics == ()
+    assert [item.close_event_id for item in full.allocations] == ["close-good"]
+    assert full.allocations[0].allocated_open_fee.amount == Decimal("1.000000")
+    assert full.allocations[0].realized_pnl_net == Decimal("298.600000")
+    assert full.retained_lots[0].realized_pnl == Decimal("299.6")
+    assert full.retained_lots[0].close_event_ids == ("close-good",)
+    assert [event.event_id for event in full.effective_cash_events] == ["open", "close-good"]
+
+    prefix = project_resumable_trade_events([opened], entry_mode="full")
+    assert prefix.eligible and prefix.state is not None
+    for control in (void_close, repair_event, _premium_adjustment(time_ms=4)):
+        tail = project_resumable_trade_events(
+            [control],
+            initial_state=prefix.state,
+            entry_mode="tail",
+        )
+        assert tail.requires_full_replay is True
+        assert tail.full_replay_reason == "tail_control_event"
+        assert tail.state is None
+        assert not tail.eligible
+        assert tail.diagnostics == ()
+        assert tail.transitions == ()
+        assert tail.allocations == ()
+        assert tail.active_lots == prefix.active_lots
+
+
+def test_combo_attribution_tail_fallback_and_full_replay_validation() -> None:
+    plain_open = _event("plain-open", "open", contracts=1, price=1.5, fees=0.2, basis="actual", time_ms=1)
+    put_key = replace(_key(), option_type="put", strike=100)
+    call_key = replace(_key(), option_type="call", strike=120)
+    combo_put = replace(
+        _event(
+            "combo-put",
+            "open",
+            side="short",
+            contracts=1,
+            price=2.0,
+            fees=0.5,
+            basis="actual",
+            time_ms=2,
+            raw={
+                "strategy_snapshot": _snapshot(
+                    strategy="combo_yield",
+                    leg_role="funding_put",
+                    strategy_group_id="combo_yield:g-combo",
+                ),
+            },
+        ),
+        contract_key=put_key,
+        lot_id="lot-combo-put",
+    )
+    combo_call = replace(
+        _event(
+            "combo-call",
+            "open",
+            side="long",
+            contracts=1,
+            price=1.0,
+            fees=0.5,
+            basis="actual",
+            time_ms=3,
+            raw={
+                "strategy_snapshot": _snapshot(
+                    strategy="combo_yield",
+                    leg_role="participation_call",
+                    strategy_group_id="combo_yield:g-combo",
+                ),
+            },
+        ),
+        contract_key=call_key,
+        lot_id="lot-combo-call",
+    )
+    combo_put_close = replace(
+        _event(
+            "combo-put-close",
+            "close",
+            side="short",
+            contracts=1,
+            price=0.5,
+            fees=0.2,
+            basis="actual",
+            time_ms=4,
+            target_lot_id="lot-combo-put",
+        ),
+        contract_key=put_key,
+    )
+
+    prefix = project_resumable_trade_events([plain_open], entry_mode="full")
+    assert prefix.eligible and prefix.state is not None
+    tail = project_resumable_trade_events(
+        [combo_put],
+        initial_state=prefix.state,
+        entry_mode="tail",
+    )
+    assert tail.requires_full_replay is True
+    assert tail.full_replay_reason == "tail_combo_attribution"
+    assert tail.state is None
+    assert not tail.eligible
+    assert tail.transitions == ()
+    assert tail.allocations == ()
+    assert tail.active_lots == prefix.active_lots
+
+    full = project_resumable_trade_events(
+        [plain_open, combo_put, combo_call, combo_put_close],
+        entry_mode="full",
+    )
+    assert full.eligible
+    assert full.diagnostics == ()
+    assert len(full.allocations) == 1
+    assert (
+        full.allocations[0].strategy,
+        full.allocations[0].leg_role,
+        full.allocations[0].strategy_group_id,
+    ) == ("combo_yield", "funding_put", "combo_yield:g-combo")
+
+    duplicate_put = replace(combo_put, event_id="combo-put-2", event_time_ms=5, lot_id="lot-combo-put-2")
+    incomplete = project_resumable_trade_events([combo_put, duplicate_put], entry_mode="full")
+    assert [item.code for item in incomplete.diagnostics] == ["csp_lc_membership_incomplete"]
+    assert incomplete.state is None and not incomplete.eligible
+    for open_event in incomplete.effective_open_events:
+        assert open_event.raw_payload.get("strategy") is None
+        assert open_event.raw_payload.get("strategy_group_id") is None
+
+
+@pytest.mark.parametrize("exc_type", [ValueError, TypeError, OverflowError])
+def test_invalid_state_fallback_in_full_and_tail_modes(monkeypatch, exc_type: type[Exception]) -> None:
+    from domain.domain.ledger import projection
+
+    opened = _event("open", "open", contracts=2, price=2, fees=1, basis="actual", time_ms=1)
+    closed = _event("close", "close", contracts=1, price=1, fees=0.2, basis="actual", time_ms=2, target_lot_id="lot-1")
+    prefix = project_resumable_trade_events([opened], entry_mode="full")
+    assert prefix.eligible and prefix.state is not None
+
+    def fail_state(_accumulator):
+        raise exc_type("cannot serialize state")
+
+    monkeypatch.setattr(projection, "_resumable_state_from_accumulator", fail_state)
+
+    full = project_resumable_trade_events([opened, closed], entry_mode="full")
+    assert full.state is None
+    assert full.diagnostics == ()
+    assert full.requires_full_replay is False
+    assert full.full_replay_reason == "resumable_state_invalid"
+    assert not full.eligible
+    assert len(full.retained_lots) == 1
+    assert len(full.active_lots) == 1
+    assert len(full.allocations) == 1
+    assert len(full.effective_open_events) == 1
+    assert [event.event_id for event in full.effective_cash_events] == ["open", "close"]
+
+    tail = project_resumable_trade_events([closed], initial_state=prefix.state, entry_mode="tail")
+    assert tail.state is None
+    assert tail.diagnostics == ()
+    assert tail.requires_full_replay is True
+    assert tail.full_replay_reason == "resumable_state_invalid"
+    assert not tail.eligible
+
+
+def test_resumable_projection_entry_guards_and_tail_fallbacks() -> None:
+    opened = _event("open", "open", contracts=2, price=2, fees=1, basis="actual", time_ms=1)
+    prefix = project_resumable_trade_events([opened], entry_mode="full")
+    assert prefix.eligible and prefix.state is not None
+
+    with pytest.raises(ValueError, match="full or tail"):
+        project_resumable_trade_events([opened], entry_mode="incremental")
+    with pytest.raises(ValueError, match="cannot accept initial_state"):
+        project_resumable_trade_events([opened], initial_state=prefix.state, entry_mode="full")
+    with pytest.raises(ValueError, match="requires initial_state"):
+        project_resumable_trade_events([opened], entry_mode="tail")
+
+    # Tail open whose timestamp is after contract expiration (2026-08-21) forces full replay.
+    late_open = replace(
+        _event("late-open", "open", contracts=1, price=1, fees=0, basis="actual", time_ms=1_800_000_000_000),
+        lot_id="lot-late",
+    )
+    invalid_open_tail = project_resumable_trade_events(
+        [late_open],
+        initial_state=prefix.state,
+        entry_mode="tail",
+    )
+    assert invalid_open_tail.requires_full_replay is True
+    assert invalid_open_tail.full_replay_reason == "tail_effective_open_invalid"
+    assert invalid_open_tail.state is None
+    assert invalid_open_tail.transitions == ()
+
+    # Tail close targeting an unknown lot after an applied close preserves earlier tail work.
+    valid_close = _event("close-1", "close", contracts=1, price=1, fees=0.2, basis="actual", time_ms=2, target_lot_id="lot-1")
+    missing_lot_close = _event("close-missing", "close", contracts=1, price=1, fees=0.2, basis="actual", time_ms=3, target_lot_id="lot-missing")
+    missing_tail = project_resumable_trade_events(
+        [valid_close, missing_lot_close],
+        initial_state=prefix.state,
+        entry_mode="tail",
+    )
+    assert missing_tail.requires_full_replay is True
+    assert missing_tail.full_replay_reason == "target_lot_not_active"
+    assert missing_tail.state is None
+    assert [item.event.event_id for item in missing_tail.transitions] == ["close-1"]
+    assert [item.close_event_id for item in missing_tail.allocations] == ["close-1"]
+
+
+def _canonical_effective_event_summary(event: TradeEvent) -> tuple[object, ...]:
+    fee = fee_fact_for_event(event)
+    return (
+        event.event_id,
+        event.event_type,
+        event.event_time_ms,
+        event.contract_key,
+        event.contracts,
+        event.price,
+        event.currency,
+        event.multiplier,
+        event.fees,
+        fee.basis.value,
+        fee.amount,
+        event.lot_id,
+        event.target_lot_id,
+    )
+
+
+def test_full_vs_segmented_tail_equivalence_on_positions_economics_and_effective_events() -> None:
+    sy_key = ContractKey.from_values(
+        broker="futu",
+        account="sy",
+        underlying_symbol="AAPL",
+        option_type="put",
+        strike=150,
+        expiration_ymd="2026-08-21",
+    )
+    prefix_events = [
+        _event("open-1", "open", contracts=3, price=2, fees=1, basis="actual", time_ms=1000),
+        replace(
+            _event("open-2", "open", contracts=2, price=1.5, fees=0.8, basis="actual", time_ms=2000),
+            contract_key=sy_key,
+            lot_id="lot-2",
+        ),
+        _event("close-1a", "close", contracts=1, price=1, fees=0.2, basis="actual", time_ms=3000, target_lot_id="lot-1"),
+        _premium_adjustment(event_id="adjust-1", premium=3, time_ms=4000),
+    ]
+    tail_segments = [
+        [
+            replace(
+                _event("open-3", "open", contracts=1, price=2.5, fees=0.5, basis="actual", time_ms=5000),
+                lot_id="lot-3",
+            ),
+            _event("close-1b", "close", contracts=1, price=0.75, fees=0.25, basis="actual", time_ms=6000, target_lot_id="lot-1"),
+            replace(
+                _event("close-2a", "close", contracts=1, price=0.5, fees=0.15, basis="actual", time_ms=7000, target_lot_id="lot-2"),
+                contract_key=sy_key,
+            ),
+        ],
+        [
+            _event("close-1c", "close", contracts=1, price=0.25, fees=0.3, basis="actual", time_ms=8000, target_lot_id="lot-1"),
+            replace(
+                _event("open-4", "open", contracts=1, price=1.8, fees=0.4, basis="actual", time_ms=9000),
+                lot_id="lot-4",
+            ),
+            _event("close-4a", "close", contracts=1, price=0.6, fees=0.2, basis="actual", time_ms=10000, target_lot_id="lot-4"),
+        ],
+        [
+            replace(
+                _event("close-2b", "close", contracts=1, price=0.2, fees=0.1, basis="actual", time_ms=11000, target_lot_id="lot-2"),
+                contract_key=sy_key,
+            ),
+        ],
+    ]
+
+    prefix = project_resumable_trade_events(prefix_events, entry_mode="full")
+    assert prefix.eligible and prefix.state is not None
+    state = ResumableProjectionState.from_json_bytes(prefix.state.to_json_bytes())
+    segmented_lots_by_id = {lot.lot_id: lot for lot in prefix.retained_lots}
+    segmented_allocations = list(prefix.allocations)
+    segmented_open_by_id = {event.event_id: event for event in prefix.effective_open_events}
+    segmented_cash_by_id = {event.event_id: event for event in prefix.effective_cash_events}
+
+    all_events = list(prefix_events)
+    for segment in tail_segments:
+        all_events.extend(segment)
+        tail = project_resumable_trade_events(segment, initial_state=state, entry_mode="tail")
+        full = project_resumable_trade_events(all_events, entry_mode="full")
+
+        assert tail.eligible and full.eligible
+        assert tail.diagnostics == () and full.diagnostics == ()
+        assert tail.state is not None and full.state is not None
+        assert tail.state == full.state
+        assert tail.state.to_json_bytes() == full.state.to_json_bytes()
+        assert tail.active_lots == full.active_lots
+        assert tail.views == full.views
+
+        for lot in tail.retained_lots:
+            segmented_lots_by_id[lot.lot_id] = lot
+        segmented_allocations.extend(tail.allocations)
+        for event in tail.effective_open_events:
+            segmented_open_by_id[event.event_id] = event
+        for event in tail.effective_cash_events:
+            segmented_cash_by_id[event.event_id] = event
+
+        full_lots_by_id = {lot.lot_id: lot for lot in full.retained_lots}
+        assert segmented_lots_by_id == full_lots_by_id
+
+        sorted_segmented_allocations = tuple(
+            sorted(
+                segmented_allocations,
+                key=lambda item: (item.closed_at_ms, item.close_event_id, item.allocation_id),
+            )
+        )
+        assert sorted_segmented_allocations == full.allocations
+
+        assert [
+            _canonical_effective_event_summary(event)
+            for event in sorted(segmented_open_by_id.values(), key=lambda event: event.event_id)
+        ] == [
+            _canonical_effective_event_summary(event)
+            for event in sorted(full.effective_open_events, key=lambda event: event.event_id)
+        ]
+        assert [
+            _canonical_effective_event_summary(event)
+            for event in sorted(
+                segmented_cash_by_id.values(),
+                key=lambda event: (event.event_time_ms, event.event_id),
+            )
+        ] == [
+            _canonical_effective_event_summary(event)
+            for event in full.effective_cash_events
+        ]
+
+        state = ResumableProjectionState.from_json_bytes(tail.state.to_json_bytes())
+
+    assert [lot.lot_id for lot in state.active_lots] == ["lot-3"]
+    assert segmented_open_by_id["open-1"].price == Decimal("3")
+    assert segmented_lots_by_id["lot-1"].realized_pnl == Decimal("699.25")
+    lot1_allocations = [item for item in segmented_allocations if item.target_lot_id == "lot-1"]
+    assert sum(item.allocated_open_fee.amount or Decimal(0) for item in lot1_allocations) == Decimal("1.000000")
+    assert sum(item.realized_pnl_net or Decimal(0) for item in lot1_allocations) == Decimal("698.250000")

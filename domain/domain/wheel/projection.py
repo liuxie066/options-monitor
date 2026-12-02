@@ -1114,6 +1114,657 @@ def project_wheel_linkage_candidates(
     )
 
 
+_LEGACY_CONFLICT_REASON_CODES = frozenset(
+    {
+        "invalid_wheel_event",
+        "wheel_start_stock_lot_mismatch",
+        "manual_end_has_active_call_or_intent",
+        "called_away_stock_not_zero",
+        "called_away_event_missing",
+    }
+)
+_ASSIGNED_STOCK_CONFLICT_REVIEW_STATUSES = frozenset(
+    {
+        "source_conflict",
+        "incomplete_inventory_basis",
+        "manual_review_required",
+        "missing_stock_settlement",
+    }
+)
+_LEGACY_GENERATION_EVENT_KEYS = (
+    "event_id",
+    "account",
+    "stock_lot_id",
+    "event_type",
+    "occurred_at_ms",
+    "intent_id",
+    "source_trade_event_id",
+    "payload",
+    "payload_hash",
+)
+
+
+def _group_legacy_wheel_events(
+    effective_events: Sequence[dict[str, Any]],
+) -> dict[tuple[str, str], list[dict[str, Any]]]:
+    grouped: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
+    legacy_groups = {
+        (event["account"], event["stock_lot_id"])
+        for event in effective_events
+        if event["event_schema_version"] == WHEEL_EVENT_SCHEMA_V1
+    }
+    for event in effective_events:
+        is_legacy_conflict = (
+            event["event_type"]
+            in {"wheel_attribution_conflict", "wheel_attribution_conflict_resolved"}
+            and (event["account"], event["wheel_branch_id"]) in legacy_groups
+        )
+        if event["event_schema_version"] != WHEEL_EVENT_SCHEMA_V1 and not is_legacy_conflict:
+            continue
+        grouped[(event["account"], event["wheel_branch_id"])].append(event)
+    return grouped
+
+
+def _is_strategy_metadata_only_adjustment(row: Mapping[str, Any]) -> bool:
+    if row.get("event_type") != "adjust":
+        return False
+    patch = (row.get("raw_payload") or {}).get("patch")
+    if not isinstance(patch, Mapping):
+        return False
+    patch_keys = set(patch)
+    return bool(patch_keys.intersection(STRATEGY_METADATA_KEYS)) and patch_keys <= {
+        *STRATEGY_METADATA_KEYS,
+        "last_action_at",
+    }
+
+
+def _build_legacy_generation_trade_events(
+    trade_events: Sequence[Mapping[str, Any]],
+    active_trade_events: Sequence[dict[str, Any]],
+    strategy_trade_events: Sequence[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    strategy_adjustment_ids = {
+        row["event_id"]
+        for row in trade_events
+        if _is_strategy_metadata_only_adjustment(row)
+    }
+    combined = [
+        row
+        for row in active_trade_events
+        if row["event_id"] not in strategy_adjustment_ids
+    ] + [
+        row
+        for row in strategy_trade_events
+        if row["event_id"] in strategy_adjustment_ids
+    ]
+    return sorted(
+        combined,
+        key=lambda row: (int(row.get("event_time_ms") or 0), str(row.get("event_id") or "")),
+    )
+
+
+def _prepare_legacy_trade_facts(
+    trade_events: Sequence[Mapping[str, Any]],
+    instant: int,
+) -> tuple[
+    list[dict[str, Any]],
+    list[dict[str, Any]],
+    list[dict[str, Any]],
+    dict[str, dict[str, Any]],
+]:
+    # Strategy evidence is historical; economic corrections still use the full log.
+    strategy_trade_events = _active_trade_events(
+        [row for row in trade_events if int(row.get("event_time_ms") or 0) <= instant]
+    )
+    active_trade_events = _active_trade_events(trade_events)
+    generation_trade_events = _build_legacy_generation_trade_events(
+        trade_events,
+        active_trade_events,
+        strategy_trade_events,
+    )
+    trade_by_id: dict[str, dict[str, Any]] = {}
+    for row in active_trade_events:
+        event_id = str(row.get("event_id") or "").strip()
+        if event_id:
+            trade_by_id[event_id] = row
+    return strategy_trade_events, active_trade_events, generation_trade_events, trade_by_id
+
+
+def _legacy_batch_raw_symbol(
+    stock_row: Mapping[str, Any] | None,
+    start_trade: Mapping[str, Any] | None,
+) -> str:
+    stock_symbol = stock_row.get("symbol") if stock_row is not None else None
+    return str(stock_symbol or _trade_symbol(start_trade or {}))
+
+
+def _index_legacy_stock_facts(
+    assigned_stock_projection: Mapping[str, Any],
+) -> tuple[dict[str, list[Mapping[str, Any]]], list[Mapping[str, Any]]]:
+    all_stock_rows = assigned_stock_projection.get("_all_assigned_stock_lots")
+    if not isinstance(all_stock_rows, Sequence):
+        all_stock_rows = assigned_stock_projection.get("assigned_stock_lots") or []
+    stock_rows_by_id: dict[str, list[Mapping[str, Any]]] = defaultdict(list)
+    for row in all_stock_rows:
+        if not isinstance(row, Mapping):
+            continue
+        stock_lot_id = str(row.get("stock_lot_id") or "").strip()
+        if stock_lot_id:
+            stock_rows_by_id[stock_lot_id].append(row)
+    review_rows = [
+        row
+        for row in assigned_stock_projection.get("assigned_stock_review_rows") or []
+        if isinstance(row, Mapping)
+    ]
+    return stock_rows_by_id, review_rows
+
+
+def _is_valid_legacy_start_trade(
+    account: str,
+    start_trade_id: str,
+    start_trade: Mapping[str, Any] | None,
+) -> bool:
+    if not start_trade_id or start_trade is None:
+        return False
+    return (
+        _event_type(start_trade) == "assignment"
+        and _trade_account(start_trade) == account
+        and _trade_option_type(start_trade) == "put"
+        and _trade_position_side(start_trade) == "short"
+    )
+
+
+def _parse_legacy_stock_shares(
+    stock_row: Mapping[str, Any] | None,
+) -> tuple[int | None, set[str]]:
+    if stock_row is None:
+        return None, set()
+    try:
+        shares_remaining = int(stock_row.get("shares_remaining"))
+    except (TypeError, ValueError):
+        return None, {"assigned_stock_shares_unavailable"}
+    if shares_remaining < 0:
+        return shares_remaining, {"assigned_stock_shares_conflict"}
+    return shares_remaining, set()
+
+
+def _parse_legacy_start_multiplier(
+    start_trade: Mapping[str, Any] | None,
+) -> tuple[int | None, set[str]]:
+    multiplier = None
+    if start_trade is not None:
+        try:
+            multiplier = int(float(start_trade.get("multiplier") or 0))
+        except (TypeError, ValueError):
+            multiplier = None
+    if multiplier is None or multiplier <= 0:
+        return multiplier, {"contract_multiplier_unavailable"}
+    return multiplier, set()
+
+
+def _validate_legacy_batch_start(
+    account: str,
+    lot_id: str,
+    batch_events: Sequence[dict[str, Any]],
+    stock_rows_by_id: Mapping[str, Sequence[Mapping[str, Any]]],
+    trade_by_id: Mapping[str, Mapping[str, Any]],
+) -> tuple[
+    dict[str, Any],
+    list[dict[str, Any]],
+    Mapping[str, Any] | None,
+    str,
+    Mapping[str, Any] | None,
+    int | None,
+    int | None,
+    set[str],
+] | None:
+    starts = [item for item in batch_events if item["event_type"] == "wheel_started"]
+    if not starts:
+        return None
+    reasons: set[str] = set()
+    if len(starts) != 1:
+        reasons.add("wheel_start_conflict")
+    start = starts[0]
+    terminals = [
+        item
+        for item in batch_events
+        if item["event_type"] in {"wheel_called_away", "wheel_manual_ended"}
+    ]
+    if len(terminals) > 1:
+        reasons.add("wheel_terminal_conflict")
+
+    stock_matches = stock_rows_by_id.get(lot_id, ())
+    stock_row = stock_matches[0] if len(stock_matches) == 1 else None
+    if len(stock_matches) > 1:
+        reasons.add("assigned_stock_lot_conflict")
+    start_trade_id = str(start.get("source_trade_event_id") or "").strip()
+    start_trade = trade_by_id.get(start_trade_id)
+    if not _is_valid_legacy_start_trade(account, start_trade_id, start_trade):
+        reasons.add("wheel_start_source_invalid")
+    if (
+        stock_row is not None
+        and str(stock_row.get("source_assignment_event_id") or "") != start_trade_id
+    ):
+        reasons.add("wheel_start_stock_lot_mismatch")
+
+    shares_remaining, share_reasons = _parse_legacy_stock_shares(stock_row)
+    multiplier, multiplier_reasons = _parse_legacy_start_multiplier(start_trade)
+    reasons.update(share_reasons)
+    reasons.update(multiplier_reasons)
+    return (
+        start,
+        terminals,
+        stock_row,
+        start_trade_id,
+        start_trade,
+        shares_remaining,
+        multiplier,
+        reasons,
+    )
+
+
+def _is_valid_legacy_wheel_call_lot(
+    call_key: Mapping[str, Any],
+    fields: Mapping[str, Any],
+) -> bool:
+    return (
+        str(fields.get("strategy") or "").strip().lower() == "wheel"
+        and str(fields.get("leg_role") or "").strip().lower() == "wheel_call"
+        and not str(fields.get("strategy_group_id") or "").strip()
+        and str(call_key.get("option_type") or "").strip().lower() == "call"
+        and str(fields.get("position_side") or "").strip().lower() == "short"
+    )
+
+
+def _compute_legacy_call_commitment(
+    lot_id: str,
+    linked_lots: Sequence[tuple[str, dict[str, Any]]],
+    active_trade_events: Sequence[Mapping[str, Any]],
+    shares_remaining: int | None,
+) -> tuple[list[str], set[str], int, set[str]]:
+    reasons: set[str] = set()
+    active_call_lot_ids = sorted(
+        call_lot_id
+        for call_lot_id, fields in linked_lots
+        if _call_allocation_held(call_lot_id, fields, active_trade_events)
+    )
+    linked_lot_id_set = {call_lot_id for call_lot_id, _fields in linked_lots}
+    assignment_ids = {
+        str(row.get("event_id") or "").strip()
+        for row in active_trade_events
+        if _event_type(row) == "assignment"
+        and str(row.get("target_lot_id") or "").strip() in linked_lot_id_set
+    }
+    if any(
+        _call_settlement_allocation_pending(call_lot_id, fields, active_trade_events)
+        for call_lot_id, fields in linked_lots
+    ):
+        reasons.add("wheel_call_settlement_allocation_pending")
+
+    locked_shares = 0
+    for call_lot_id, fields in linked_lots:
+        if not _call_allocation_held(call_lot_id, fields, active_trade_events):
+            continue
+        try:
+            contracts = _call_contracts_for_branch(fields, branch_id=lot_id, stock_lot_id=lot_id)
+            locked_shares += contract_share_quantity(contracts, fields.get("multiplier"))
+        except (TypeError, ValueError):
+            reasons.add("wheel_call_multiplier_invalid")
+    if shares_remaining is not None and locked_shares > shares_remaining:
+        reasons.add("wheel_call_overcovers_batch")
+    return active_call_lot_ids, assignment_ids, locked_shares, reasons
+
+
+def _collect_legacy_linked_calls(
+    account: str,
+    lot_id: str,
+    lots: Sequence[tuple[str, dict[str, Any]]],
+    active_trade_events: Sequence[Mapping[str, Any]],
+    shares_remaining: int | None,
+) -> tuple[list[tuple[str, dict[str, Any]]], list[str], set[str], int, set[str]]:
+    linked_lots: list[tuple[str, dict[str, Any]]] = []
+    reasons: set[str] = set()
+    for call_lot_id, fields in lots:
+        call_key = lot_contract_key(fields)
+        if str(call_key.get("account") or "").strip().lower() != account:
+            continue
+        if _call_contracts_for_branch(fields, branch_id=lot_id, stock_lot_id=lot_id) is None:
+            continue
+        if not _is_valid_legacy_wheel_call_lot(call_key, fields):
+            reasons.add("wheel_call_linkage_conflict")
+            continue
+        linked_lots.append((call_lot_id, fields))
+
+    active_call_lot_ids, assignment_ids, locked_shares, commit_reasons = (
+        _compute_legacy_call_commitment(
+            lot_id,
+            linked_lots,
+            active_trade_events,
+            shares_remaining,
+        )
+    )
+    reasons.update(commit_reasons)
+    return linked_lots, active_call_lot_ids, assignment_ids, locked_shares, reasons
+
+
+def _is_legacy_unresolved_call_candidate(
+    account: str,
+    stock_symbol: str,
+    call_lot_id: str,
+    fields: Mapping[str, Any],
+    ordinary_lot_ids: set[str],
+    rejected_call_event_ids: set[str],
+) -> bool:
+    call_key = lot_contract_key(fields)
+    return (
+        str(call_key.get("account") or "").strip().lower() == account
+        and str(call_key.get("underlying_symbol") or "").strip().upper() == stock_symbol
+        and str(call_key.get("option_type") or "").strip().lower() == "call"
+        and str(fields.get("position_side") or "").strip().lower() == "short"
+        and _contracts_open(fields) > 0
+        and not strategy_metadata_has_owner(fields)
+        and call_lot_id not in ordinary_lot_ids
+        and str(fields.get("open_event_id") or "").strip() not in rejected_call_event_ids
+    )
+
+
+def _collect_legacy_unresolved_calls(
+    account: str,
+    stock_symbol: str,
+    lots: Sequence[tuple[str, dict[str, Any]]],
+    ordinary_lot_ids: set[str],
+    batch_events: Sequence[Mapping[str, Any]],
+    shares_remaining: int | None,
+    locked_shares: int,
+) -> tuple[list[tuple[str, dict[str, Any]]], list[str]]:
+    rejected_call_event_ids = {
+        str((item.get("payload") or {}).get("call_open_event_id") or "").strip()
+        for item in batch_events
+        if item["event_type"] == "wheel_call_linkage_rejected"
+    }
+    unresolved_lots: list[tuple[str, dict[str, Any]]] = []
+    for call_lot_id, fields in lots:
+        if not _is_legacy_unresolved_call_candidate(
+            account,
+            stock_symbol,
+            call_lot_id,
+            fields,
+            ordinary_lot_ids,
+            rejected_call_event_ids,
+        ):
+            continue
+        try:
+            call_multiplier = int(float(fields.get("multiplier") or 0))
+            required = _contracts_open(fields) * call_multiplier
+        except (TypeError, ValueError):
+            continue
+        if (
+            shares_remaining is not None
+            and required > 0
+            and 0 < call_multiplier <= shares_remaining - locked_shares
+        ):
+            unresolved_lots.append((call_lot_id, fields))
+    unresolved_call_lot_ids = sorted(call_lot_id for call_lot_id, _fields in unresolved_lots)
+    return unresolved_lots, unresolved_call_lot_ids
+
+
+def _compute_legacy_intent_reserved_shares(
+    intent_summaries: Sequence[Mapping[str, Any]],
+) -> tuple[int | None, set[str]]:
+    reasons: set[str] = set()
+    try:
+        reserved_shares: int | None = sum(
+            contract_share_quantity(
+                item.get("remaining_contracts"),
+                (item.get("payload") or {}).get("multiplier"),
+            )
+            for item in intent_summaries
+            if item.get("status") == "active"
+        )
+    except (TypeError, ValueError):
+        reserved_shares = None
+        reasons.add("wheel_intent_units_invalid")
+    if any(item.get("status") == "conflict" for item in intent_summaries):
+        reserved_shares = None
+    return reserved_shares, reasons
+
+
+def _has_assigned_stock_review_conflict(
+    lot_id: str,
+    review_rows: Sequence[Mapping[str, Any]],
+) -> bool:
+    for review in review_rows:
+        if (
+            str(review.get("stock_lot_id") or "").strip() == lot_id
+            and str(review.get("status") or "") in _ASSIGNED_STOCK_CONFLICT_REVIEW_STATUSES
+        ):
+            return True
+    return False
+
+
+def _validate_legacy_terminal_events(
+    terminals: Sequence[dict[str, Any]],
+    assignment_ids: set[str],
+    active_call_lot_ids: Sequence[str],
+    active_intent_ids: Sequence[str],
+    shares_remaining: int | None,
+) -> set[str]:
+    reasons: set[str] = set()
+    called_events = [item for item in terminals if item["event_type"] == "wheel_called_away"]
+    manual_events = [item for item in terminals if item["event_type"] == "wheel_manual_ended"]
+    if called_events:
+        source_id = str(called_events[0].get("source_trade_event_id") or "").strip()
+        if source_id not in assignment_ids:
+            reasons.add("wheel_called_away_source_invalid")
+        if shares_remaining != 0:
+            reasons.add("called_away_stock_not_zero")
+    elif shares_remaining == 0 and assignment_ids:
+        reasons.add("called_away_event_missing")
+    if manual_events and (active_call_lot_ids or active_intent_ids):
+        reasons.add("manual_end_has_active_call_or_intent")
+    return reasons
+
+
+def _validate_legacy_batch_terminals_and_intents(
+    lot_id: str,
+    batch_events: Sequence[dict[str, Any]],
+    terminals: Sequence[dict[str, Any]],
+    assignment_ids: set[str],
+    active_call_lot_ids: Sequence[str],
+    shares_remaining: int | None,
+    review_rows: Sequence[Mapping[str, Any]],
+    instant: int,
+    known_trade_event_ids: set[str],
+) -> tuple[list[str], int | None, set[str]]:
+    active_intent_ids, intent_reasons, intent_summaries = _intent_state(
+        batch_events,
+        as_of_ms=instant,
+        known_trade_event_ids=known_trade_event_ids,
+    )
+    reasons = set(intent_reasons)
+    reasons.update(
+        _validate_legacy_terminal_events(
+            terminals,
+            assignment_ids,
+            active_call_lot_ids,
+            active_intent_ids,
+            shares_remaining,
+        )
+    )
+    if _has_assigned_stock_review_conflict(lot_id, review_rows):
+        reasons.add("assigned_stock_projection_conflict")
+
+    reserved_shares, reserve_reasons = _compute_legacy_intent_reserved_shares(intent_summaries)
+    reasons.update(reserve_reasons)
+    return active_intent_ids, reserved_shares, reasons
+
+
+def _is_legacy_conflict_reason(reason: str) -> bool:
+    return (
+        reason.endswith("conflict")
+        or reason.endswith("_invalid")
+        or reason in _LEGACY_CONFLICT_REASON_CODES
+    )
+
+
+def _derive_legacy_lifecycle_status(
+    terminals: Sequence[dict[str, Any]],
+) -> tuple[str, dict[str, Any] | None]:
+    terminal = terminals[0] if len(terminals) == 1 else None
+    if terminal is None:
+        return "active", None
+    if terminal["event_type"] == "wheel_called_away":
+        return "called_away", terminal
+    if terminal["event_type"] == "wheel_manual_ended":
+        return "manual_ended", terminal
+    return "active", terminal
+
+
+def _derive_legacy_batch_status_and_phase(
+    reasons: set[str],
+    terminals: Sequence[dict[str, Any]],
+    stock_row: Mapping[str, Any] | None,
+    shares_remaining: int | None,
+    multiplier: int | None,
+    unresolved_call_lot_ids: Sequence[str],
+    active_call_lot_ids: Sequence[str],
+    active_intent_ids: Sequence[str],
+) -> tuple[str, str, str | None, dict[str, Any] | None]:
+    integrity_status = (
+        "conflict" if any(_is_legacy_conflict_reason(reason) for reason in reasons) else "trusted"
+    )
+    lifecycle_status, terminal = _derive_legacy_lifecycle_status(terminals)
+    if integrity_status == "conflict" or lifecycle_status != "active":
+        return integrity_status, lifecycle_status, None, terminal
+    if unresolved_call_lot_ids:
+        return integrity_status, lifecycle_status, "linkage_unresolved", terminal
+    if active_call_lot_ids:
+        return integrity_status, lifecycle_status, "call_open", terminal
+    if active_intent_ids:
+        return integrity_status, lifecycle_status, "call_pending", terminal
+    if shares_remaining is not None and multiplier is not None and shares_remaining < multiplier:
+        return integrity_status, lifecycle_status, "residual_stock", terminal
+    if stock_row is None or shares_remaining is None or multiplier is None:
+        return integrity_status, lifecycle_status, "data_unavailable", terminal
+    return integrity_status, lifecycle_status, "ready", terminal
+
+
+def _compute_legacy_batch_generation_hash(
+    *,
+    account: str,
+    lot_id: str,
+    batch_events: Sequence[dict[str, Any]],
+    start_trade_id: str,
+    stock_row: Mapping[str, Any] | None,
+    linked_lots: Sequence[tuple[str, dict[str, Any]]],
+    unresolved_lots: Sequence[tuple[str, dict[str, Any]]],
+    assignment_ids: set[str],
+    generation_trade_events: Sequence[dict[str, Any]],
+) -> str:
+    all_batch_lots = [*linked_lots, *unresolved_lots]
+    related_lot_ids = {call_lot_id for call_lot_id, _fields in all_batch_lots}
+    related_trade_ids = {
+        start_trade_id,
+        *assignment_ids,
+        *{str(fields.get("open_event_id") or "").strip() for _lot_id, fields in linked_lots},
+        *{str(item.get("source_trade_event_id") or "").strip() for item in batch_events},
+    }
+    related_trades = [
+        row
+        for row in generation_trade_events
+        if str(row.get("event_id") or "").strip() in related_trade_ids
+        or str(row.get("target_lot_id") or "").strip() in related_lot_ids
+    ]
+    generation_payload = {
+        "schema_version": WHEEL_PROJECTION_SCHEMA,
+        "account": account,
+        "stock_lot_id": lot_id,
+        "wheel_events": [
+            {key: event.get(key) for key in _LEGACY_GENERATION_EVENT_KEYS}
+            for event in batch_events
+        ],
+        "position_lots": [
+            {"record_id": call_lot_id, "fields": fields}
+            for call_lot_id, fields in all_batch_lots
+        ],
+        "trade_events": related_trades,
+        "assigned_stock": _stable_stock_fact(stock_row),
+    }
+    return canonical_sha256(generation_payload)
+
+
+def _build_legacy_batch_result(
+    *,
+    account: str,
+    lot_id: str,
+    instant: int,
+    batch_events: Sequence[dict[str, Any]],
+    start: Mapping[str, Any],
+    start_trade_id: str,
+    start_trade: Mapping[str, Any] | None,
+    stock_row: Mapping[str, Any] | None,
+    shares_remaining: int | None,
+    linked_lots: Sequence[tuple[str, dict[str, Any]]],
+    unresolved_lots: Sequence[tuple[str, dict[str, Any]]],
+    active_call_lot_ids: list[str],
+    unresolved_call_lot_ids: list[str],
+    assignment_ids: set[str],
+    locked_shares: int,
+    active_intent_ids: list[str],
+    reserved_shares: int | None,
+    reasons: set[str],
+    integrity_status: str,
+    lifecycle_status: str,
+    phase: str | None,
+    terminal: Mapping[str, Any] | None,
+    generation_trade_events: Sequence[dict[str, Any]],
+    include_projection_hash: bool,
+) -> dict[str, Any]:
+    batch_generation_hash = _compute_legacy_batch_generation_hash(
+        account=account,
+        lot_id=lot_id,
+        batch_events=batch_events,
+        start_trade_id=start_trade_id,
+        stock_row=stock_row,
+        linked_lots=linked_lots,
+        unresolved_lots=unresolved_lots,
+        assignment_ids=assignment_ids,
+        generation_trade_events=generation_trade_events,
+    )
+    symbol = _legacy_batch_raw_symbol(stock_row, start_trade).strip().upper()
+    committed_shares = None if "wheel_call_multiplier_invalid" in reasons else locked_shares
+    result: dict[str, Any] = {
+        "account": account,
+        "market": str(symbol_market(symbol) or "").strip().lower() or None,
+        "symbol": symbol,
+        "stock_lot_id": lot_id,
+        "lifecycle_status": lifecycle_status,
+        "phase": phase,
+        "integrity_status": integrity_status,
+        "reason_codes": sorted(reasons),
+        "shares_remaining": shares_remaining,
+        "batch_generation_hash": batch_generation_hash,
+        "start_event_id": start["event_id"],
+        "terminal_event_id": terminal["event_id"] if terminal is not None else None,
+        "active_call_lot_ids": active_call_lot_ids,
+        "active_option_committed_shares": committed_shares,
+        "unresolved_call_lot_ids": unresolved_call_lot_ids,
+        "active_intent_ids": active_intent_ids,
+        "active_intent_reserved_shares": reserved_shares,
+        "candidate": None,
+    }
+    if include_projection_hash:
+        result["projection_hash"] = canonical_sha256(
+            {
+                "schema_version": WHEEL_PROJECTION_SCHEMA,
+                "batch_generation_hash": batch_generation_hash,
+                "as_of_ms": instant,
+                "derived": result,
+            }
+        )
+    return result
+
+
 def project_wheel_lifecycles(
     wheel_events: Sequence[Mapping[str, Any]],
     trade_events: Sequence[Mapping[str, Any]],
@@ -1128,9 +1779,12 @@ def project_wheel_lifecycles(
     """Rebuild Wheel batches from immutable facts; never guesses a missing link."""
 
     instant = _positive_int(as_of_ms, "as_of_ms")
-    # Strategy evidence is historical; economic corrections still use the full log.
-    strategy_trade_events = _active_trade_events(
-        [row for row in trade_events if int(row.get("event_time_ms") or 0) <= instant])
+    (
+        strategy_trade_events,
+        active_trade_events,
+        generation_trade_events,
+        trade_by_id,
+    ) = _prepare_legacy_trade_facts(trade_events, instant)
     effective_events, invalid_by_group = effective_wheel_events(
         wheel_events,
         as_of_ms=instant,
@@ -1138,49 +1792,15 @@ def project_wheel_lifecycles(
         known_trade_event_ids={str(event.get("event_id") or "") for event in strategy_trade_events},
         _normalization_memo=_normalization_memo,
     )
-    grouped: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
-    legacy_groups = {(event["account"], event["stock_lot_id"]) for event in effective_events
-                     if event["event_schema_version"] == WHEEL_EVENT_SCHEMA_V1}
-    for event in effective_events:
-        if event["event_schema_version"] != WHEEL_EVENT_SCHEMA_V1 and not (
-            event["event_type"] in {"wheel_attribution_conflict", "wheel_attribution_conflict_resolved"}
-            and (event["account"], event["wheel_branch_id"]) in legacy_groups
-        ):
-            continue
-        grouped[(event["account"], event["wheel_branch_id"])].append(event)
+    grouped = _group_legacy_wheel_events(effective_events)
+    known_trade_event_ids = set(trade_by_id)
+    stock_rows_by_id, review_rows = _index_legacy_stock_facts(assigned_stock_projection)
 
-    active_trade_events = _active_trade_events(trade_events)
-    strategy_adjustment_ids = {
-        row["event_id"] for row in trade_events
-        if row.get("event_type") == "adjust"
-        and isinstance(patch := (row.get("raw_payload") or {}).get("patch"), Mapping)
-        and set(patch).intersection(STRATEGY_METADATA_KEYS)
-        and set(patch) <= {*STRATEGY_METADATA_KEYS, "last_action_at"}
-    }
-    generation_trade_events = sorted(
-        [row for row in active_trade_events if row["event_id"] not in strategy_adjustment_ids]
-        + [row for row in strategy_trade_events if row["event_id"] in strategy_adjustment_ids],
-        key=lambda row: (int(row.get("event_time_ms") or 0), str(row.get("event_id") or "")))
-    trade_by_id = {
-        str(row.get("event_id") or "").strip(): row
-        for row in active_trade_events
-        if str(row.get("event_id") or "").strip()
-    }
-    all_stock_rows = assigned_stock_projection.get("_all_assigned_stock_lots")
-    if not isinstance(all_stock_rows, Sequence):
-        all_stock_rows = assigned_stock_projection.get("assigned_stock_lots") or []
-    stock_rows_by_id: dict[str, list[Mapping[str, Any]]] = defaultdict(list)
-    for row in all_stock_rows:
-        if isinstance(row, Mapping) and str(row.get("stock_lot_id") or "").strip():
-            stock_rows_by_id[str(row["stock_lot_id"]).strip()].append(row)
-    review_rows = [
-        row
-        for row in assigned_stock_projection.get("assigned_stock_review_rows") or []
-        if isinstance(row, Mapping)
-    ]
-
-    strategy_by_lot_id = (_strategy_by_lot_id if _strategy_by_lot_id is not None
-                          else lot_strategy_metadata_from_trade_events(strategy_trade_events))
+    strategy_by_lot_id = (
+        _strategy_by_lot_id
+        if _strategy_by_lot_id is not None
+        else lot_strategy_metadata_from_trade_events(strategy_trade_events)
+    )
     ordinary_lot_ids = confirmed_ordinary_lot_ids(strategy_trade_events)
     lots = [
         (
@@ -1189,6 +1809,7 @@ def project_wheel_lifecycles(
         )
         for row in position_lots
     ]
+
     results: list[dict[str, Any]] = []
     for group in sorted(grouped):
         account, lot_id = group
@@ -1196,292 +1817,104 @@ def project_wheel_lifecycles(
             grouped[group],
             key=lambda item: (int(item["occurred_at_ms"]), str(item["event_id"])),
         )
-        starts = [item for item in batch_events if item["event_type"] == "wheel_started"]
-        if not starts:
-            continue
-        reasons = set(invalid_by_group.get(group, set()))
-        if len(starts) != 1:
-            reasons.add("wheel_start_conflict")
-        start = starts[0]
-        terminals = [
-            item
-            for item in batch_events
-            if item["event_type"] in {"wheel_called_away", "wheel_manual_ended"}
-        ]
-        if len(terminals) > 1:
-            reasons.add("wheel_terminal_conflict")
-
-        stock_matches = stock_rows_by_id.get(lot_id, [])
-        stock_row = stock_matches[0] if len(stock_matches) == 1 else None
-        if len(stock_matches) > 1:
-            reasons.add("assigned_stock_lot_conflict")
-        start_trade_id = str(start.get("source_trade_event_id") or "").strip()
-        start_trade = trade_by_id.get(start_trade_id)
-        if (
-            not start_trade_id
-            or start_trade is None
-            or _event_type(start_trade) != "assignment"
-            or _trade_account(start_trade) != account
-            or _trade_option_type(start_trade) != "put"
-            or _trade_position_side(start_trade) != "short"
-        ):
-            reasons.add("wheel_start_source_invalid")
-        if stock_row is not None and str(stock_row.get("source_assignment_event_id") or "") != start_trade_id:
-            reasons.add("wheel_start_stock_lot_mismatch")
-
-        linked_lots: list[tuple[str, dict[str, Any]]] = []
-        for call_lot_id, fields in lots:
-            call_key = lot_contract_key(fields)
-            if str(call_key.get("account") or "").strip().lower() != account:
-                continue
-            if _call_contracts_for_branch(fields, branch_id=lot_id, stock_lot_id=lot_id) is None:
-                continue
-            if (
-                str(fields.get("strategy") or "").strip().lower() != "wheel"
-                or str(fields.get("leg_role") or "").strip().lower() != "wheel_call"
-                or str(fields.get("strategy_group_id") or "").strip()
-                or str(call_key.get("option_type") or "").strip().lower() != "call"
-                or str(fields.get("position_side") or "").strip().lower() != "short"
-            ):
-                reasons.add("wheel_call_linkage_conflict")
-                continue
-            linked_lots.append((call_lot_id, fields))
-        active_call_lot_ids = sorted(
-            call_lot_id for call_lot_id, fields in linked_lots
-            if _call_allocation_held(call_lot_id, fields, active_trade_events)
-        )
-
-        assignment_ids = {
-            str(row.get("event_id") or "").strip()
-            for row in active_trade_events
-            if _event_type(row) == "assignment"
-            and str(row.get("target_lot_id") or "").strip()
-            in {call_lot_id for call_lot_id, _fields in linked_lots}
-        }
-        if any(
-            _call_settlement_allocation_pending(call_lot_id, fields, active_trade_events)
-            for call_lot_id, fields in linked_lots
-        ):
-            reasons.add("wheel_call_settlement_allocation_pending")
-        called_events = [item for item in terminals if item["event_type"] == "wheel_called_away"]
-        manual_events = [item for item in terminals if item["event_type"] == "wheel_manual_ended"]
-        if called_events:
-            source_id = str(called_events[0].get("source_trade_event_id") or "").strip()
-            if source_id not in assignment_ids:
-                reasons.add("wheel_called_away_source_invalid")
-
-        active_intent_ids, intent_reasons, intent_summaries = _intent_state(
+        validated = _validate_legacy_batch_start(
+            account,
+            lot_id,
             batch_events,
-            as_of_ms=instant,
-            known_trade_event_ids=set(trade_by_id),
+            stock_rows_by_id,
+            trade_by_id,
         )
-        reasons.update(intent_reasons)
-
-        shares_remaining: int | None = None
-        if stock_row is not None:
-            try:
-                shares_remaining = int(stock_row.get("shares_remaining"))
-            except (TypeError, ValueError):
-                reasons.add("assigned_stock_shares_unavailable")
-            if shares_remaining is not None and shares_remaining < 0:
-                reasons.add("assigned_stock_shares_conflict")
-        multiplier = None
-        if start_trade is not None:
-            try:
-                multiplier = int(float(start_trade.get("multiplier") or 0))
-            except (TypeError, ValueError):
-                multiplier = None
-        if multiplier is None or multiplier <= 0:
-            reasons.add("contract_multiplier_unavailable")
-
-        locked_shares = 0
-        for _lot_id, fields in linked_lots:
-            if not _call_allocation_held(_lot_id, fields, active_trade_events):
-                continue
-            try:
-                contracts = _call_contracts_for_branch(fields, branch_id=lot_id, stock_lot_id=lot_id)
-                locked_shares += contract_share_quantity(contracts, fields.get("multiplier"))
-            except (TypeError, ValueError):
-                reasons.add("wheel_call_multiplier_invalid")
-        if shares_remaining is not None and locked_shares > shares_remaining:
-            reasons.add("wheel_call_overcovers_batch")
-        rejected_call_event_ids = {
-            str((item.get("payload") or {}).get("call_open_event_id") or "").strip()
-            for item in batch_events
-            if item["event_type"] == "wheel_call_linkage_rejected"
-        }
-        unresolved_lots: list[tuple[str, dict[str, Any]]] = []
-        for call_lot_id, fields in lots:
-            call_key = lot_contract_key(fields)
-            if (
-                str(call_key.get("account") or "").strip().lower() != account
-                or str(call_key.get("underlying_symbol") or "").strip().upper()
-                != str((stock_row or {}).get("symbol") or _trade_symbol(start_trade or {}))
-                or str(call_key.get("option_type") or "").strip().lower() != "call"
-                or str(fields.get("position_side") or "").strip().lower() != "short"
-                or _contracts_open(fields) <= 0
-                or strategy_metadata_has_owner(fields)
-                or call_lot_id in ordinary_lot_ids
-                or str(fields.get("open_event_id") or "").strip()
-                in rejected_call_event_ids
-            ):
-                continue
-            try:
-                call_multiplier = int(float(fields.get("multiplier") or 0))
-                required = _contracts_open(fields) * call_multiplier
-            except (TypeError, ValueError):
-                continue
-            if shares_remaining is not None and required > 0 and 0 < call_multiplier <= shares_remaining - locked_shares:
-                unresolved_lots.append((call_lot_id, fields))
-        unresolved_call_lot_ids = sorted(call_lot_id for call_lot_id, _fields in unresolved_lots)
-        if manual_events and (active_call_lot_ids or active_intent_ids):
-            reasons.add("manual_end_has_active_call_or_intent")
-        if called_events and shares_remaining != 0:
-            reasons.add("called_away_stock_not_zero")
-        if shares_remaining == 0 and assignment_ids and not called_events:
-            reasons.add("called_away_event_missing")
-
-        for review in review_rows:
-            if str(review.get("stock_lot_id") or "").strip() != lot_id:
-                continue
-            if str(review.get("status") or "") in {
-                "source_conflict",
-                "incomplete_inventory_basis",
-                "manual_review_required",
-                "missing_stock_settlement",
-            }:
-                reasons.add("assigned_stock_projection_conflict")
-
-        try:
-            reserved_shares = sum(
-                contract_share_quantity(item.get("remaining_contracts"), (item.get("payload") or {}).get("multiplier"))
-                for item in intent_summaries if item.get("status") == "active"
-            )
-        except (TypeError, ValueError):
-            reserved_shares = None
-            reasons.add("wheel_intent_units_invalid")
-        if any(item.get("status") == "conflict" for item in intent_summaries):
-            reserved_shares = None
-        conflict_codes = {
-            reason
-            for reason in reasons
-            if reason.endswith("conflict")
-            or reason.endswith("_invalid")
-            or reason in {
-                "invalid_wheel_event",
-                "wheel_start_stock_lot_mismatch",
-                "manual_end_has_active_call_or_intent",
-                "called_away_stock_not_zero",
-                "called_away_event_missing",
-            }
-        }
-        integrity_status = "conflict" if conflict_codes else "trusted"
-        terminal = terminals[0] if len(terminals) == 1 else None
-        lifecycle_status = (
-            "called_away"
-            if terminal is not None and terminal["event_type"] == "wheel_called_away"
-            else "manual_ended"
-            if terminal is not None and terminal["event_type"] == "wheel_manual_ended"
-            else "active"
-        )
-        if integrity_status == "conflict" or lifecycle_status != "active":
-            phase = None
-        elif unresolved_call_lot_ids:
-            phase = "linkage_unresolved"
-        elif active_call_lot_ids:
-            phase = "call_open"
-        elif active_intent_ids:
-            phase = "call_pending"
-        elif shares_remaining is not None and multiplier is not None and shares_remaining < multiplier:
-            phase = "residual_stock"
-        elif stock_row is None or shares_remaining is None or multiplier is None:
-            phase = "data_unavailable"
-        else:
-            phase = "ready"
-
-        related_lot_ids = {
-            call_lot_id for call_lot_id, _fields in [*linked_lots, *unresolved_lots]
-        }
-        related_trade_ids = {
+        if validated is None:
+            continue
+        (
+            start,
+            terminals,
+            stock_row,
             start_trade_id,
-            *assignment_ids,
-            *{
-                str(fields.get("open_event_id") or "").strip()
-                for _lot_id, fields in linked_lots
-            },
-            *{
-                str(item.get("source_trade_event_id") or "").strip()
-                for item in batch_events
-            },
-        }
-        related_trades = [
-            row
-            for row in generation_trade_events
-            if str(row.get("event_id") or "").strip() in related_trade_ids
-            or str(row.get("target_lot_id") or "").strip() in related_lot_ids
-        ]
-        generation_payload = {
-            "schema_version": WHEEL_PROJECTION_SCHEMA,
-            "account": account,
-            "stock_lot_id": lot_id,
-            "wheel_events": [
-                {
-                    key: event.get(key)
-                    for key in (
-                        "event_id",
-                        "account",
-                        "stock_lot_id",
-                        "event_type",
-                        "occurred_at_ms",
-                        "intent_id",
-                        "source_trade_event_id",
-                        "payload",
-                        "payload_hash",
-                    )
-                }
-                for event in batch_events
-            ],
-            "position_lots": [
-                {"record_id": call_lot_id, "fields": fields}
-                for call_lot_id, fields in [*linked_lots, *unresolved_lots]
-            ],
-            "trade_events": related_trades,
-            "assigned_stock": _stable_stock_fact(stock_row),
-        }
-        batch_generation_hash = canonical_sha256(generation_payload)
-        symbol = str(
-            (stock_row or {}).get("symbol") or _trade_symbol(start_trade or {})
-        ).strip().upper()
-        result = {
-            "account": account,
-            "market": str(symbol_market(symbol) or "").strip().lower() or None,
-            "symbol": symbol,
-            "stock_lot_id": lot_id,
-            "lifecycle_status": lifecycle_status,
-            "phase": phase,
-            "integrity_status": integrity_status,
-            "reason_codes": sorted(reasons),
-            "shares_remaining": shares_remaining,
-            "batch_generation_hash": batch_generation_hash,
-            "start_event_id": start["event_id"],
-            "terminal_event_id": terminal["event_id"] if terminal is not None else None,
-            "active_call_lot_ids": active_call_lot_ids,
-            "active_option_committed_shares": None if "wheel_call_multiplier_invalid" in reasons else locked_shares,
-            "unresolved_call_lot_ids": unresolved_call_lot_ids,
-            "active_intent_ids": active_intent_ids,
-            "active_intent_reserved_shares": reserved_shares,
-            "candidate": None,
-        }
-        if _include_projection_hash:
-            result["projection_hash"] = canonical_sha256(
-                {
-                    "schema_version": WHEEL_PROJECTION_SCHEMA,
-                    "batch_generation_hash": batch_generation_hash,
-                    "as_of_ms": instant,
-                    "derived": result,
-                }
+            start_trade,
+            shares_remaining,
+            multiplier,
+            start_reasons,
+        ) = validated
+        reasons = set(invalid_by_group.get(group, set())) | start_reasons
+
+        linked_lots, active_call_lot_ids, assignment_ids, locked_shares, call_reasons = (
+            _collect_legacy_linked_calls(
+                account,
+                lot_id,
+                lots,
+                active_trade_events,
+                shares_remaining,
             )
-        results.append(result)
+        )
+        reasons.update(call_reasons)
+
+        stock_symbol = _legacy_batch_raw_symbol(stock_row, start_trade)
+        unresolved_lots, unresolved_call_lot_ids = _collect_legacy_unresolved_calls(
+            account,
+            stock_symbol,
+            lots,
+            ordinary_lot_ids,
+            batch_events,
+            shares_remaining,
+            locked_shares,
+        )
+
+        active_intent_ids, reserved_shares, terminal_reasons = (
+            _validate_legacy_batch_terminals_and_intents(
+                lot_id,
+                batch_events,
+                terminals,
+                assignment_ids,
+                active_call_lot_ids,
+                shares_remaining,
+                review_rows,
+                instant,
+                known_trade_event_ids,
+            )
+        )
+        reasons.update(terminal_reasons)
+
+        integrity_status, lifecycle_status, phase, terminal = (
+            _derive_legacy_batch_status_and_phase(
+                reasons,
+                terminals,
+                stock_row,
+                shares_remaining,
+                multiplier,
+                unresolved_call_lot_ids,
+                active_call_lot_ids,
+                active_intent_ids,
+            )
+        )
+        results.append(
+            _build_legacy_batch_result(
+                account=account,
+                lot_id=lot_id,
+                instant=instant,
+                batch_events=batch_events,
+                start=start,
+                start_trade_id=start_trade_id,
+                start_trade=start_trade,
+                stock_row=stock_row,
+                shares_remaining=shares_remaining,
+                linked_lots=linked_lots,
+                unresolved_lots=unresolved_lots,
+                active_call_lot_ids=active_call_lot_ids,
+                unresolved_call_lot_ids=unresolved_call_lot_ids,
+                assignment_ids=assignment_ids,
+                locked_shares=locked_shares,
+                active_intent_ids=active_intent_ids,
+                reserved_shares=reserved_shares,
+                reasons=reasons,
+                integrity_status=integrity_status,
+                lifecycle_status=lifecycle_status,
+                phase=phase,
+                terminal=terminal,
+                generation_trade_events=generation_trade_events,
+                include_projection_hash=_include_projection_hash,
+            )
+        )
     return results
 
 

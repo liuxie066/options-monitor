@@ -608,6 +608,290 @@ def _minimum_available_shares(
         for checkpoint in checkpoints
     )
 
+def _index_realized_rows_by_open(
+    assignment_option_rows: list[dict[str, Any]],
+) -> dict[str, list[dict[str, Any]]]:
+    realized_by_open: dict[str, list[dict[str, Any]]] = {}
+    for row in assignment_option_rows:
+        open_id = str(row.get("open_event_id") or "").strip()
+        if open_id:
+            realized_by_open.setdefault(open_id, []).append(row)
+    return realized_by_open
+
+
+def _sorted_short_call_lots(option_open_lots: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return sorted(
+        (
+            lot
+            for lot in option_open_lots
+            if str(lot.get("position_side") or "").lower() == "short"
+            and str(lot.get("option_type") or "").lower() == "call"
+        ),
+        key=lambda lot: (int(lot.get("opened_at") or 0), str(lot.get("open_event_id") or "")),
+    )
+
+
+def _lot_scope_key(row: dict[str, Any]) -> tuple[str, str, str]:
+    return (
+        str(row.get("account") or ""),
+        str(row.get("broker") or ""),
+        str(row.get("symbol") or ""),
+    )
+
+
+def _select_covered_call_stock_lot(
+    call: dict[str, Any],
+    open_event: dict[str, Any],
+    lots_by_id: dict[str, dict[str, Any]],
+    *,
+    open_id: str,
+    opened_at: int,
+    required_shares: int,
+    key: tuple[str, str, str],
+) -> tuple[dict[str, Any] | None, str | None, str | None, dict[str, Any] | None]:
+    explicit_id = _explicit_lot_id(open_event)
+    candidates = [
+        lot
+        for lot in lots_by_id.values()
+        if _lot_scope_key(lot) == key and int(lot.get("assigned_at_ms") or 0) <= opened_at
+    ]
+    if not candidates and not explicit_id:
+        return None, None, explicit_id, None
+
+    group_id = str(
+        call.get("strategy_group_id")
+        or _event_strategy_metadata(open_event).get("strategy_group_id")
+        or ""
+    ).strip()
+    if explicit_id:
+        linkage_basis = "stock_lot_id"
+        matched = [lot for lot in candidates if str(lot.get("stock_lot_id") or "") == explicit_id]
+    elif group_id:
+        linkage_basis = "strategy_group"
+        matched = [lot for lot in candidates if str(lot.get("strategy_group_id") or "") == group_id]
+    else:
+        return (
+            None,
+            None,
+            explicit_id,
+            _assigned_stock_review_row(
+                status="covered_call_unallocated",
+                event_id=open_id,
+                account=key[0],
+                broker=key[1],
+                symbol=key[2],
+                message="covered call is missing assigned-stock linkage identity",
+                details={"required_shares": required_shares},
+            ),
+        )
+
+    if len(matched) != 1:
+        return (
+            None,
+            None,
+            explicit_id,
+            _assigned_stock_review_row(
+                status="covered_call_unallocated",
+                event_id=open_id,
+                account=key[0],
+                broker=key[1],
+                symbol=key[2],
+                message="covered call assigned-stock linkage is not unique",
+                details={"candidate_count": len(matched)},
+            ),
+        )
+    return matched[0], linkage_basis, explicit_id, None
+
+
+def _build_covered_call_reservation_intervals(
+    realized_rows: list[dict[str, Any]],
+    *,
+    open_id: str,
+    key: tuple[str, str, str],
+    opened_at: int,
+    contracts: int,
+    remaining: int,
+    multiplier: int,
+    as_of_ms: int,
+) -> tuple[list[tuple[int, int]] | None, dict[str, Any] | None]:
+    closed_contracts_by_time: dict[int, int] = {}
+    for row in realized_rows:
+        closed_at = int(row.get("closed_at") or 0)
+        closed_contracts_by_time[closed_at] = (
+            closed_contracts_by_time.get(closed_at, 0) + int(row.get("contracts_closed") or 0)
+        )
+    invalid_close_times = any(
+        closed_at < opened_at or closed_at > as_of_ms or quantity <= 0
+        for closed_at, quantity in closed_contracts_by_time.items()
+    )
+    if remaining < 0 or remaining + sum(closed_contracts_by_time.values()) != contracts or invalid_close_times:
+        return (
+            None,
+            _assigned_stock_review_row(
+                status="covered_call_unallocated",
+                event_id=open_id,
+                account=key[0],
+                broker=key[1],
+                symbol=key[2],
+                message="covered call close quantities or times do not match its opening",
+                details={"contracts": contracts, "remaining": remaining},
+            ),
+        )
+
+    intervals = [
+        (closed_at, contract_share_quantity(quantity, multiplier))
+        for closed_at, quantity in sorted(closed_contracts_by_time.items())
+        if closed_at > opened_at
+    ]
+    if remaining > 0:
+        intervals.append((as_of_ms + 1, contract_share_quantity(remaining, multiplier)))
+    return intervals, None
+
+
+def _stage_covered_call_reservations(
+    lot: dict[str, Any],
+    reservations: dict[str, list[tuple[int, int, int]]],
+    *,
+    lot_id: str,
+    opened_at: int,
+    intervals: list[tuple[int, int]],
+) -> list[tuple[int, int, int]] | None:
+    staged_reservations = {lot_id: list(reservations.get(lot_id, []))}
+    for reservation_end, allocated in intervals:
+        if (
+            _minimum_available_shares(
+                lot,
+                staged_reservations,
+                lot_id=lot_id,
+                start_ms=opened_at,
+                end_ms=reservation_end,
+            )
+            < allocated
+        ):
+            return None
+        staged_reservations[lot_id].append((opened_at, reservation_end, allocated))
+    return staged_reservations[lot_id]
+
+
+def _collect_covered_call_fee_facts(
+    open_event: dict[str, Any],
+    realized_rows: list[dict[str, Any]],
+    event_by_id: dict[str, dict[str, Any]],
+) -> list[dict[str, Any]]:
+    fee_facts = [_option_fee_fact(open_event, component="covered_call_open_option_fee")]
+    for row in realized_rows:
+        close_event = event_by_id.get(str(row.get("event_id") or ""))
+        if close_event is None:
+            fee_facts.append({"component": "covered_call_close_option_fee", "basis": "missing", "amount": 0.0})
+            continue
+        event_contracts = max(1, int(abs(float(close_event.get("contracts") or 0))))
+        fee_facts.append(
+            _scale_fee_fact(
+                _option_fee_fact(close_event, component="covered_call_close_option_fee"),
+                int(row.get("contracts_closed") or 0) / event_contracts,
+            )
+        )
+    return fee_facts
+
+
+def _parse_covered_call_opening(
+    call: dict[str, Any],
+    event_by_id: dict[str, dict[str, Any]],
+) -> tuple[str, dict[str, Any], int, int, int, int, int, tuple[str, str, str]] | None:
+    open_id = str(call.get("open_event_id") or "").strip()
+    open_event = event_by_id.get(open_id)
+    if open_event is None:
+        return None
+    opened_at = int(call.get("opened_at") or 0)
+    contracts = int(call.get("contracts") or 0)
+    multiplier = int(call.get("multiplier") or 0)
+    if contracts < 0 or multiplier <= 0:
+        return None
+    required_shares = contract_share_quantity(contracts, multiplier)
+    if opened_at <= 0 or required_shares <= 0:
+        return None
+    remaining = int(call.get("remaining") or 0)
+    return open_id, open_event, opened_at, contracts, remaining, multiplier, required_shares, _lot_scope_key(call)
+
+
+def _covered_call_economics(
+    call: dict[str, Any],
+    realized_rows: list[dict[str, Any]],
+    remaining: int,
+) -> tuple[float, float | None, bool, float]:
+    realized_gross = _round_money(sum(float(row.get("realized_pnl_gross") or 0.0) for row in realized_rows))
+    open_unrealized = safe_float(call.get("unrealized_pnl_gross")) if remaining > 0 else 0.0
+    economics_complete = remaining == 0 or open_unrealized is not None
+    gross_pnl = _round_money(realized_gross + float(open_unrealized or 0.0))
+    return realized_gross, open_unrealized, economics_complete, gross_pnl
+
+
+def _commit_covered_call_attribution(
+    *,
+    lot: dict[str, Any],
+    lot_id: str,
+    call: dict[str, Any],
+    open_id: str,
+    opened_at: int,
+    remaining: int,
+    key: tuple[str, str, str],
+    linkage_basis: str,
+    intervals: list[tuple[int, int]],
+    realized_rows: list[dict[str, Any]],
+    fee_facts: list[dict[str, Any]],
+    staged_lot_reservations: list[tuple[int, int, int]],
+    reservations: dict[str, list[tuple[int, int, int]]],
+    allocation_rows: list[dict[str, Any]],
+    review_rows: list[dict[str, Any]],
+) -> None:
+    realized_gross, open_unrealized, economics_complete, gross_pnl = _covered_call_economics(
+        call, realized_rows, remaining
+    )
+
+    reservations[lot_id] = staged_lot_reservations
+    lot["_covered_call_pnl"] = _round_money(float(lot.get("_covered_call_pnl") or 0.0) + gross_pnl)
+    lot["_covered_call_realized_pnl"] = _round_money(
+        float(lot.get("_covered_call_realized_pnl") or 0.0) + realized_gross
+    )
+    lot["_covered_call_unrealized_pnl"] = _round_money(
+        float(lot.get("_covered_call_unrealized_pnl") or 0.0) + float(open_unrealized or 0.0)
+    )
+    lot["_covered_call_fee_facts"].extend(fee_facts)
+    lot["_covered_call_statuses"].add("explicit")
+    lot["_covered_call_complete"] = bool(lot.get("_covered_call_complete")) and economics_complete
+    evidence_fact_id = str(call.get("valuation_evidence_fact_id") or "").strip()
+    if evidence_fact_id:
+        lot["_covered_call_evidence_fact_ids"].add(evidence_fact_id)
+    allocation_rows.extend(
+        {
+            "open_event_id": open_id,
+            "stock_lot_id": lot_id,
+            "account": key[0],
+            "broker": key[1],
+            "symbol": key[2],
+            "currency": str(lot.get("currency") or ""),
+            "shares": allocated,
+            "start_at_ms": opened_at,
+            "end_at_ms": reservation_end,
+            "allocation_status": "explicit",
+            "linkage_basis": linkage_basis,
+        }
+        for reservation_end, allocated in intervals
+    )
+    if remaining > 0 and open_unrealized is None:
+        review_rows.append(
+            _assigned_stock_review_row(
+                status="covered_call_unrealized_missing",
+                event_id=open_id,
+                account=key[0],
+                broker=key[1],
+                symbol=key[2],
+                message="open covered call has no usable as-of valuation mark",
+                details={"valuation_status": call.get("valuation_status")},
+            )
+        )
+
+
 def _attribute_covered_calls(
     lots_by_id: dict[str, dict[str, Any]],
     *,
@@ -618,142 +902,55 @@ def _attribute_covered_calls(
     review_rows: list[dict[str, Any]],
     allocation_rows: list[dict[str, Any]],
 ) -> None:
-    realized_by_open: dict[str, list[dict[str, Any]]] = {}
-    for row in assignment_option_rows:
-        open_id = str(row.get("open_event_id") or "").strip()
-        if open_id:
-            realized_by_open.setdefault(open_id, []).append(row)
+    realized_by_open = _index_realized_rows_by_open(assignment_option_rows)
     reservations: dict[str, list[tuple[int, int, int]]] = {}
 
-    calls = sorted(
-        (
-            lot
-            for lot in option_open_lots
-            if str(lot.get("position_side") or "").lower() == "short"
-            and str(lot.get("option_type") or "").lower() == "call"
-        ),
-        key=lambda lot: (int(lot.get("opened_at") or 0), str(lot.get("open_event_id") or "")),
-    )
-    for call in calls:
-        open_id = str(call.get("open_event_id") or "").strip()
-        open_event = event_by_id.get(open_id)
-        if open_event is None:
+    for call in _sorted_short_call_lots(option_open_lots):
+        parsed = _parse_covered_call_opening(call, event_by_id)
+        if parsed is None:
             continue
-        opened_at = int(call.get("opened_at") or 0)
-        contracts = int(call.get("contracts") or 0)
-        multiplier = int(call.get("multiplier") or 0)
-        if contracts < 0 or multiplier <= 0:
+        open_id, open_event, opened_at, contracts, remaining, multiplier, required_shares, key = parsed
+        lot, linkage_basis, explicit_id, linkage_review = _select_covered_call_stock_lot(
+            call,
+            open_event,
+            lots_by_id,
+            open_id=open_id,
+            opened_at=opened_at,
+            required_shares=required_shares,
+            key=key,
+        )
+        if linkage_review is not None:
+            review_rows.append(linkage_review)
             continue
-        required_shares = contract_share_quantity(contracts, multiplier)
-        if opened_at <= 0 or required_shares <= 0:
-            continue
-        realized_rows = realized_by_open.get(open_id, [])
-        realized_gross = _round_money(sum(float(row.get("realized_pnl_gross") or 0.0) for row in realized_rows))
-        remaining = int(call.get("remaining") or 0)
-        open_unrealized = safe_float(call.get("unrealized_pnl_gross")) if remaining > 0 else 0.0
-        economics_complete = remaining == 0 or open_unrealized is not None
-        gross_pnl = _round_money(realized_gross + float(open_unrealized or 0.0))
-        key = (str(call.get("account") or ""), str(call.get("broker") or ""), str(call.get("symbol") or ""))
-        explicit_id = _explicit_lot_id(open_event)
-        candidates = [
-            lot
-            for lot in lots_by_id.values()
-            if (str(lot.get("account") or ""), str(lot.get("broker") or ""), str(lot.get("symbol") or "")) == key
-            and int(lot.get("assigned_at_ms") or 0) <= opened_at
-        ]
-        if not candidates and not explicit_id:
-            continue
-        group_id = str(
-            call.get("strategy_group_id")
-            or _event_strategy_metadata(open_event).get("strategy_group_id")
-            or ""
-        ).strip()
-        linkage_basis = "stock_lot_id" if explicit_id else "strategy_group"
-        if explicit_id:
-            candidates = [lot for lot in candidates if str(lot.get("stock_lot_id") or "") == explicit_id]
-        elif group_id:
-            candidates = [
-                lot
-                for lot in candidates
-                if str(lot.get("strategy_group_id") or "") == group_id
-            ]
-        else:
-            review_rows.append(
-                _assigned_stock_review_row(
-                    status="covered_call_unallocated",
-                    event_id=open_id,
-                    account=key[0],
-                    broker=key[1],
-                    symbol=key[2],
-                    message="covered call is missing assigned-stock linkage identity",
-                    details={"required_shares": required_shares},
-                )
-            )
-            continue
-        candidates.sort(key=lambda lot: (int(lot.get("assigned_at_ms") or 0), str(lot.get("stock_lot_id") or "")))
-        if len(candidates) != 1:
-            review_rows.append(
-                _assigned_stock_review_row(
-                    status="covered_call_unallocated",
-                    event_id=open_id,
-                    account=key[0],
-                    broker=key[1],
-                    symbol=key[2],
-                    message="covered call assigned-stock linkage is not unique",
-                    details={"candidate_count": len(candidates)},
-                )
-            )
+        if lot is None or linkage_basis is None:
             continue
 
-        closed_contracts_by_time: dict[int, int] = {}
-        for row in realized_rows:
-            closed_at = int(row.get("closed_at") or 0)
-            closed_contracts_by_time[closed_at] = (
-                closed_contracts_by_time.get(closed_at, 0) + int(row.get("contracts_closed") or 0)
-            )
-        if (
-            remaining < 0
-            or remaining + sum(closed_contracts_by_time.values()) != contracts
-            or any(
-                closed_at < opened_at or closed_at > as_of_ms or quantity <= 0
-                for closed_at, quantity in closed_contracts_by_time.items()
-            )
-        ):
-            review_rows.append(
-                _assigned_stock_review_row(
-                    status="covered_call_unallocated",
-                    event_id=open_id,
-                    account=key[0],
-                    broker=key[1],
-                    symbol=key[2],
-                    message="covered call close quantities or times do not match its opening",
-                    details={"contracts": contracts, "remaining": remaining},
-                )
-            )
+        realized_rows = realized_by_open.get(open_id, [])
+        intervals, interval_review = _build_covered_call_reservation_intervals(
+            realized_rows,
+            open_id=open_id,
+            key=key,
+            opened_at=opened_at,
+            contracts=contracts,
+            remaining=remaining,
+            multiplier=multiplier,
+            as_of_ms=as_of_ms,
+        )
+        if interval_review is not None:
+            review_rows.append(interval_review)
             continue
-        intervals = [
-            (closed_at, contract_share_quantity(quantity, multiplier))
-            for closed_at, quantity in sorted(closed_contracts_by_time.items())
-            if closed_at > opened_at
-        ]
-        if remaining > 0:
-            intervals.append((as_of_ms + 1, contract_share_quantity(remaining, multiplier)))
-        lot = candidates[0]
+        if intervals is None:
+            continue
+
         lot_id = str(lot.get("stock_lot_id") or "")
-        staged_reservations = {lot_id: list(reservations.get(lot_id, []))}
-        capacity_sufficient = True
-        for reservation_end, allocated in intervals:
-            if _minimum_available_shares(
-                lot,
-                staged_reservations,
-                lot_id=lot_id,
-                start_ms=opened_at,
-                end_ms=reservation_end,
-            ) < allocated:
-                capacity_sufficient = False
-                break
-            staged_reservations[lot_id].append((opened_at, reservation_end, allocated))
-        if not capacity_sufficient:
+        staged_lot_reservations = _stage_covered_call_reservations(
+            lot,
+            reservations,
+            lot_id=lot_id,
+            opened_at=opened_at,
+            intervals=intervals,
+        )
+        if staged_lot_reservations is None:
             review_rows.append(
                 _assigned_stock_review_row(
                     status="covered_call_unallocated",
@@ -767,64 +964,25 @@ def _attribute_covered_calls(
             )
             continue
 
-        # Only calls with a proven reservation contribute fee evidence.
-        fee_facts = [_option_fee_fact(open_event, component="covered_call_open_option_fee")]
-        for row in realized_rows:
-            close_event = event_by_id.get(str(row.get("event_id") or ""))
-            if close_event is None:
-                fee_facts.append({"component": "covered_call_close_option_fee", "basis": "missing", "amount": 0.0})
-                continue
-            event_contracts = max(1, int(abs(float(close_event.get("contracts") or 0))))
-            fee_facts.append(
-                _scale_fee_fact(
-                    _option_fee_fact(close_event, component="covered_call_close_option_fee"),
-                    int(row.get("contracts_closed") or 0) / event_contracts,
-                )
-            )
-
-        reservations[lot_id] = staged_reservations[lot_id]
-        lot["_covered_call_pnl"] = _round_money(float(lot.get("_covered_call_pnl") or 0.0) + gross_pnl)
-        lot["_covered_call_realized_pnl"] = _round_money(
-            float(lot.get("_covered_call_realized_pnl") or 0.0) + realized_gross
+        # Only calls with a proven reservation contribute fee evidence and commit state.
+        fee_facts = _collect_covered_call_fee_facts(open_event, realized_rows, event_by_id)
+        _commit_covered_call_attribution(
+            lot=lot,
+            lot_id=lot_id,
+            call=call,
+            open_id=open_id,
+            opened_at=opened_at,
+            remaining=remaining,
+            key=key,
+            linkage_basis=linkage_basis,
+            intervals=intervals,
+            realized_rows=realized_rows,
+            fee_facts=fee_facts,
+            staged_lot_reservations=staged_lot_reservations,
+            reservations=reservations,
+            allocation_rows=allocation_rows,
+            review_rows=review_rows,
         )
-        lot["_covered_call_unrealized_pnl"] = _round_money(
-            float(lot.get("_covered_call_unrealized_pnl") or 0.0) + float(open_unrealized or 0.0)
-        )
-        lot["_covered_call_fee_facts"].extend(fee_facts)
-        lot["_covered_call_statuses"].add("explicit")
-        lot["_covered_call_complete"] = bool(lot.get("_covered_call_complete")) and economics_complete
-        evidence_fact_id = str(call.get("valuation_evidence_fact_id") or "").strip()
-        if evidence_fact_id:
-            lot["_covered_call_evidence_fact_ids"].add(evidence_fact_id)
-        allocation_rows.extend(
-            {
-                "open_event_id": open_id,
-                "stock_lot_id": lot_id,
-                "account": key[0],
-                "broker": key[1],
-                "symbol": key[2],
-                "currency": str(lot.get("currency") or ""),
-                "shares": allocated,
-                "start_at_ms": opened_at,
-                "end_at_ms": reservation_end,
-                "allocation_status": "explicit",
-                "linkage_basis": linkage_basis,
-            }
-            for reservation_end, allocated in intervals
-        )
-
-        if remaining > 0 and open_unrealized is None:
-            review_rows.append(
-                _assigned_stock_review_row(
-                    status="covered_call_unrealized_missing",
-                    event_id=open_id,
-                    account=key[0],
-                    broker=key[1],
-                    symbol=key[2],
-                    message="open covered call has no usable as-of valuation mark",
-                    details={"valuation_status": call.get("valuation_status")},
-                )
-            )
 
 def _lifecycle_efficiency_summary(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     buckets: dict[tuple[str, str, str], dict[str, Any]] = {}
