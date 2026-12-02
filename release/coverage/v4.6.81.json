@@ -1,0 +1,283 @@
+{
+  "schema_version": "release_delta_coverage.v2",
+  "target_version": "4.6.81",
+  "base": {
+    "tag": "v4.6.80",
+    "commit": "2f408d5f866e200e7f17e811d940939f23d513b2"
+  },
+  "reviewed_head": "fdf2bd3c819dd94a2012f58aab1fe86b19f0dab3",
+  "commits": [
+    {
+      "sha": "273f90ccb3d55cd0a2d3d3607847cb55dde8b4a0",
+      "subject": "fix(code-health): unblock worktree plugin imports and stale review baselines"
+    },
+    {
+      "sha": "f3ba02f061c9e1737ff99cc4861b9c0a4d73ab56",
+      "subject": "refactor(performance): decompose reduce_option_performance into focused helpers"
+    },
+    {
+      "sha": "2c0b7888918fc23b4e970940a4c62e8f0d4306b0",
+      "subject": "Merge pull request #1337 from liuxie066/refactor/issue-1314-weighted-reducer"
+    },
+    {
+      "sha": "a75c34b26271b976e67f8a686836f12032afdfcd",
+      "subject": "Merge branch 'main' into fix/code-health-env-unblock-20261202"
+    },
+    {
+      "sha": "6f6da5ede7eeec81f2825f0ad8b80d44148d7d09",
+      "subject": "Merge pull request #1336 from liuxie066/fix/code-health-env-unblock-20261202"
+    },
+    {
+      "sha": "69c6b991a7f9b090dc297353561fcfaf33fe829b",
+      "subject": "refactor(lifecycle): decompose build_lifecycle_case_read_model_from_resolved_facts into focused helpers"
+    },
+    {
+      "sha": "cfe7bc3c364dfc7994db06b70c0df44aadb4cdab",
+      "subject": "Merge pull request #1338 from liuxie066/refactor/issue-1321-option-lifecycle"
+    },
+    {
+      "sha": "04c13cf64be0edd20d242b2f3e32a78e8848e81c",
+      "subject": "refactor(ledger): decompose project_resumable_trade_events into focused helpers"
+    },
+    {
+      "sha": "0c2d3be3dd9f1ec1116f80858d8b0accbc9cad11",
+      "subject": "Merge pull request #1339 from liuxie066/refactor/issue-1332-ledger-projection"
+    },
+    {
+      "sha": "57f113c73cb9c33e90821ae0cfc62575004ed4c9",
+      "subject": "test: deduplicate fixtures and strengthen regression assertions"
+    },
+    {
+      "sha": "22b7a5a2f6dbe24f3ff9862f4be324d1359ccbc8",
+      "subject": "chore(tests): merge main and refresh dependency graph"
+    },
+    {
+      "sha": "590a03ffa168e69671862b9ba0ef84608029860b",
+      "subject": "Merge pull request #1340 from liuxie066/cindy/tranquil-kernighan"
+    },
+    {
+      "sha": "72055567ece4cf190915bbb07fc72431eec9dcea",
+      "subject": "feat: implement two-layer options risk, pricing, and diagnostic refactor (steps 1-6)"
+    },
+    {
+      "sha": "0da8397807e8ad30ab4b6f24b0d4c10094280457",
+      "subject": "Merge pull request #1341 from liuxie066/cindy/silly-borg"
+    },
+    {
+      "sha": "00108e1f0c02c67c4b56b90f2d6ad85b02704151",
+      "subject": "fix(valuation): decouple position sizing quote/FX reasons, retain rejected quote audit, and fix HK lunch valuation age (#1342)"
+    },
+    {
+      "sha": "fdf2bd3c819dd94a2012f58aab1fe86b19f0dab3",
+      "subject": "chore(code-health): optimize scheduled prompts and add automatic retention cleanup (#1343)"
+    }
+  ],
+  "release_notes": [
+    {
+      "category": "New Features",
+      "text": "新增只读组合 Greeks 与二维标的价格/波动率压力网格诊断，提供 CLI `om portfolio risk-grid` 与 Tool Gateway 工具 `portfolio_greeks_stress`（由纯标准库 `bsm_lite` 驱动并严格隔离主策略定价与账本）。",
+      "commits": [
+        "72055567ece4cf190915bbb07fc72431eec9dcea"
+      ]
+    },
+    {
+      "category": "New Features",
+      "text": "核心持仓风险告警（到期日处置、Pin Risk、备兑 Call 除息提前指派、深实值平价及组合腿关联保护）与可选止盈插件解耦，启用到期日行情并在每日决策简报中呈现高危告警；除权除息数据源按 fail-closed 口径复用 OpenD `get_rehab`。",
+      "commits": [
+        "72055567ece4cf190915bbb07fc72431eec9dcea"
+      ]
+    },
+    {
+      "category": "New Features",
+      "text": "新增按批次统计的已实现期权现金分布（`sell_option_cash_distribution` / `buy_option_cash_distribution`，与生命周期胜率解耦）、可选单标的与总空 Put 集中度上限及共享跨币种汇率折算安全垫，并在每日简报补充跨财报替代合约提示与 OHLC 已实现波动率/波动率锥（Parkinson / Yang-Zhang / 20 日滚动锥）。",
+      "commits": [
+        "72055567ece4cf190915bbb07fc72431eec9dcea"
+      ]
+    },
+    {
+      "category": "Improvements",
+      "text": "强化开仓与扫描行情完整性门禁（可执行无套利边界、实时 120 秒期权-正股同步漂移校验、保守 IV 边界及显式 `legacy_v1` 历史回放模式），透传 `exercise_style` 并新增观测态扫描质量检查；统一收益（`/365`）与波动率（`/252`）时间口径，补充宽点差成本提示（`half_spread_cost` / `half_spread_cost_cny`）、`combo_yield` 对称下行计分（保留 `upside_only_scenario_score`）、`cc_lp` 保护缺口标签及 `1-|Delta|` 文案护栏。",
+      "commits": [
+        "72055567ece4cf190915bbb07fc72431eec9dcea"
+      ]
+    },
+    {
+      "category": "Improvements",
+      "text": "优化 Code Health 与 Code Entropy 定时巡检及修复流程的评审与分诊提示，并在任务收尾增加自动保留清理机制（默认保留最近 7 轮记录并保护活跃修复证据）。",
+      "commits": [
+        "fdf2bd3c819dd94a2012f58aab1fe86b19f0dab3"
+      ]
+    },
+    {
+      "category": "Bug Fixes",
+      "text": "修复 Position Sizing 持仓估值三项问题：外币持仓行情缺失且汇率正常时不再误覆写为 `fx_evidence_missing`；被拒估值行情保留至隔离的 `position_sizing_evidence.rejected_quotes` 审计字段且不进入有效估值；港股全日交易日午休后（`AFTERNOON`）持仓估值校验扣除 60 分钟计划午休时长，同时严格保持开仓行情 300 秒新鲜度门禁与 120 秒同步漂移边界不变。",
+      "commits": [
+        "00108e1f0c02c67c4b56b90f2d6ad85b02704151"
+      ]
+    },
+    {
+      "category": "Bug Fixes",
+      "text": "修复 Code Health 自动化巡检与修复流程中工作树本地插件被共享验证环境静态副本遮蔽、以及旧基线未启动任务占用每日修复名额的问题，同时收窄依赖输入变更检测至实际依赖与构建清单文件。",
+      "commits": [
+        "273f90ccb3d55cd0a2d3d3607847cb55dde8b4a0"
+      ]
+    }
+  ],
+  "no_release_note": [
+    {
+      "commit": "f3ba02f061c9e1737ff99cc4861b9c0a4d73ab56",
+      "reason": "行为不变的内部复杂度拆分（reduce_option_performance 拆分为聚焦辅助函数）与等价性测试，无独立用户、配置或运营可见变化。"
+    },
+    {
+      "commit": "2c0b7888918fc23b4e970940a4c62e8f0d4306b0",
+      "reason": "PR #1337 合并提交，纯行为不变的内部复杂度拆分，无独立用户、配置或运营可见变化。"
+    },
+    {
+      "commit": "a75c34b26271b976e67f8a686836f12032afdfcd",
+      "reason": "PR #1336 同步 main 分支的合并提交，无独立功能或运维影响，发布说明已由 273f90cc 覆盖。"
+    },
+    {
+      "commit": "6f6da5ede7eeec81f2825f0ad8b80d44148d7d09",
+      "reason": "PR #1336 合并提交，Code Health 修复影响已由提交 273f90cc 的 Bug Fixes 说明覆盖。"
+    },
+    {
+      "commit": "69c6b991a7f9b090dc297353561fcfaf33fe829b",
+      "reason": "行为不变的内部复杂度拆分（build_lifecycle_case_read_model_from_resolved_facts 拆分为聚焦辅助函数）与等价性测试，无独立用户、配置或运营可见变化。"
+    },
+    {
+      "commit": "cfe7bc3c364dfc7994db06b70c0df44aadb4cdab",
+      "reason": "PR #1338 合并提交，纯行为不变的内部复杂度拆分，无独立用户、配置或运营可见变化。"
+    },
+    {
+      "commit": "04c13cf64be0edd20d242b2f3e32a78e8848e81c",
+      "reason": "行为不变的内部复杂度拆分（project_resumable_trade_events 拆分为聚焦辅助函数）与等价性测试，无独立用户、配置或运营可见变化。"
+    },
+    {
+      "commit": "0c2d3be3dd9f1ec1116f80858d8b0accbc9cad11",
+      "reason": "PR #1339 合并提交，纯行为不变的内部复杂度拆分，无独立用户、配置或运营可见变化。"
+    },
+    {
+      "commit": "57f113c73cb9c33e90821ae0cfc62575004ed4c9",
+      "reason": "纯测试夹具去重与负例回归断言增强，不改动生产代码、配置或运行行为。"
+    },
+    {
+      "commit": "22b7a5a2f6dbe24f3ff9862f4be324d1359ccbc8",
+      "reason": "PR #1340 同步 main 并刷新依赖图，无用户、配置或运行行为变化。"
+    },
+    {
+      "commit": "590a03ffa168e69671862b9ba0ef84608029860b",
+      "reason": "PR #1340 合并提交，纯测试准备精简与断言强化，无生产运行影响。"
+    },
+    {
+      "commit": "0da8397807e8ad30ab4b6f24b0d4c10094280457",
+      "reason": "PR #1341 合并提交，六阶段两层期权风控、定价与诊断重构的对外变化已由提交 72055567 的 Release Notes 完整覆盖。"
+    }
+  ],
+  "design_evidence": [
+    {
+      "commit": "273f90ccb3d55cd0a2d3d3607847cb55dde8b4a0",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1336",
+        "docs/CODE_HEALTH_REVIEW.md"
+      ]
+    },
+    {
+      "commit": "f3ba02f061c9e1737ff99cc4861b9c0a4d73ab56",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1337"
+      ]
+    },
+    {
+      "commit": "2c0b7888918fc23b4e970940a4c62e8f0d4306b0",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1337"
+      ]
+    },
+    {
+      "commit": "a75c34b26271b976e67f8a686836f12032afdfcd",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1336"
+      ]
+    },
+    {
+      "commit": "6f6da5ede7eeec81f2825f0ad8b80d44148d7d09",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1336"
+      ]
+    },
+    {
+      "commit": "69c6b991a7f9b090dc297353561fcfaf33fe829b",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1338"
+      ]
+    },
+    {
+      "commit": "cfe7bc3c364dfc7994db06b70c0df44aadb4cdab",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1338"
+      ]
+    },
+    {
+      "commit": "04c13cf64be0edd20d242b2f3e32a78e8848e81c",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1339"
+      ]
+    },
+    {
+      "commit": "0c2d3be3dd9f1ec1116f80858d8b0accbc9cad11",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1339"
+      ]
+    },
+    {
+      "commit": "57f113c73cb9c33e90821ae0cfc62575004ed4c9",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1340"
+      ]
+    },
+    {
+      "commit": "22b7a5a2f6dbe24f3ff9862f4be324d1359ccbc8",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1340"
+      ]
+    },
+    {
+      "commit": "590a03ffa168e69671862b9ba0ef84608029860b",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1340"
+      ]
+    },
+    {
+      "commit": "72055567ece4cf190915bbb07fc72431eec9dcea",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1341",
+        "docs/STRATEGY_ARCHITECTURE.md",
+        "docs/CLOSE_ADVICE_CONTRACT.md",
+        "docs/OPTION_PERFORMANCE_DESIGN.md",
+        "docs/TOOL_REFERENCE.md",
+        "docs/candidate_strategy.md"
+      ]
+    },
+    {
+      "commit": "0da8397807e8ad30ab4b6f24b0d4c10094280457",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1341"
+      ]
+    },
+    {
+      "commit": "00108e1f0c02c67c4b56b90f2d6ad85b02704151",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1342",
+        "docs/PORTFOLIO_ASSIGNMENT_SCENARIO_DESIGN.md"
+      ]
+    },
+    {
+      "commit": "fdf2bd3c819dd94a2012f58aab1fe86b19f0dab3",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1343",
+        "docs/CODE_HEALTH_REVIEW.md",
+        "docs/CODE_ENTROPY_REVIEW.md"
+      ]
+    }
+  ]
+}

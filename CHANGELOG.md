@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+## 4.6.81 - 2026-12-02
+
+### New Features
+- 新增只读组合 Greeks 与二维标的价格/波动率压力网格诊断，提供 CLI `om portfolio risk-grid` 与 Tool Gateway 工具 `portfolio_greeks_stress`（由纯标准库 `bsm_lite` 驱动并严格隔离主策略定价与账本）。
+- 核心持仓风险告警（到期日处置、Pin Risk、备兑 Call 除息提前指派、深实值平价及组合腿关联保护）与可选止盈插件解耦，启用到期日行情并在每日决策简报中呈现高危告警；除权除息数据源按 fail-closed 口径复用 OpenD `get_rehab`。
+- 新增按批次统计的已实现期权现金分布（`sell_option_cash_distribution` / `buy_option_cash_distribution`，与生命周期胜率解耦）、可选单标的与总空 Put 集中度上限及共享跨币种汇率折算安全垫，并在每日简报补充跨财报替代合约提示与 OHLC 已实现波动率/波动率锥（Parkinson / Yang-Zhang / 20 日滚动锥）。
+
+### Improvements
+- 强化开仓与扫描行情完整性门禁（可执行无套利边界、实时 120 秒期权-正股同步漂移校验、保守 IV 边界及显式 `legacy_v1` 历史回放模式），透传 `exercise_style` 并新增观测态扫描质量检查；统一收益（`/365`）与波动率（`/252`）时间口径，补充宽点差成本提示（`half_spread_cost` / `half_spread_cost_cny`）、`combo_yield` 对称下行计分（保留 `upside_only_scenario_score`）、`cc_lp` 保护缺口标签及 `1-|Delta|` 文案护栏。
+- 优化 Code Health 与 Code Entropy 定时巡检及修复流程的评审与分诊提示，并在任务收尾增加自动保留清理机制（默认保留最近 7 轮记录并保护活跃修复证据）。
+
+### Bug Fixes
+- 修复 Position Sizing 持仓估值三项问题：外币持仓行情缺失且汇率正常时不再误覆写为 `fx_evidence_missing`；被拒估值行情保留至隔离的 `position_sizing_evidence.rejected_quotes` 审计字段且不进入有效估值；港股全日交易日午休后（`AFTERNOON`）持仓估值校验扣除 60 分钟计划午休时长，同时严格保持开仓行情 300 秒新鲜度门禁与 120 秒同步漂移边界不变。
+- 修复 Code Health 自动化巡检与修复流程中工作树本地插件被共享验证环境静态副本遮蔽、以及旧基线未启动任务占用每日修复名额的问题，同时收窄依赖输入变更检测至实际依赖与构建清单文件。
+
 ## 4.6.80 - 2026-12-02
 
 ### Bug Fixes
