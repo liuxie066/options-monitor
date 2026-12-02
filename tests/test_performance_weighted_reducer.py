@@ -18,6 +18,7 @@ from domain.domain.trade_contract_identity import derive_trade_side
 from domain.domain.performance.models import MetricStatus
 from domain.domain.performance.period import PeriodRequest, normalize_performance_period
 from domain.domain.performance.weighted_reducer import (
+    PerformanceScopeError,
     reduce_option_performance,
 )
 from src.application.cash_conversion import attach_trade_event_cash_conversions
@@ -1262,3 +1263,288 @@ def test_bundle_status_includes_supplemental_fee_quality_without_changing_cohort
     assert result.breakdowns == baseline.breakdowns
     for field in ("option_net_cashflow", "sell_option_win_rate", "buy_option_win_rate", "option_return"):
         assert result.bundle[field] == baseline.bundle[field]
+
+
+def test_all_bases_cross_period_partial_termination_and_legacy_contract() -> None:
+    events = [
+        _event("carry", "open", "2026-08-20T10:00:00", lot_id="carry", contracts=3, price=10, fee=3, fx_rate=7),
+        _event("aug-close", "close", "2026-08-31T10:00:00", target_lot_id="carry",
+               price=2, fee=1, close_type="buy_to_close", fx_rate=7),
+        _event("sep-close", "close", "2026-09-02T10:00:00", target_lot_id="carry",
+               price=3, fee=2, close_type="buy_to_close", fx_rate=6),
+        _event("fresh", "open", "2026-09-01T10:00:00", lot_id="fresh", price=5, fee=1, fx_rate=7),
+    ]
+    projection = project_trade_events(events)
+    period = _period()
+
+    cohort = reduce_option_performance(projection, period=period, basis="opening_cohort")
+    terminated = reduce_option_performance(projection, period=period, basis="terminated")
+    cashflow = reduce_option_performance(projection, period=period, basis="cashflow")
+    legacy = reduce_option_performance(projection, period=period, basis=None)
+
+    assert [(f.open_lot_id, f.state, f.contracts) for f in cohort.facts] == [("fresh", "open", 1)]
+    assert "period_option_net_cashflow" not in cohort.bundle
+    assert cohort.bundle["status"] == MetricStatus.OBSERVED
+    assert cohort.bundle["missing"] == ()
+    assert cohort.bundle["option_net_cashflow"]["by_currency"]["USD"]["total"]["amount"] == Decimal("499")
+    assert cohort.bundle["option_net_cashflow"]["by_currency"]["USD"]["open"]["amount"] == Decimal("499")
+    assert cohort.bundle["option_net_cashflow"]["by_currency"]["USD"]["terminated"]["amount"] == Decimal("0")
+    assert cohort.bundle["option_net_cashflow"]["cny_total"]["amount"] == Decimal("3493")
+    assert cohort.bundle["sell_option_win_rate"]["status"] == MetricStatus.NOT_APPLICABLE
+    assert cohort.bundle["option_return"]["by_currency"]["USD"]["status"] == MetricStatus.OBSERVED
+    assert cohort.breakdowns["symbols"][0]["key"] == "NVDA"
+    assert cohort.diagnostics == ()
+
+    assert [(f.open_lot_id, f.terminal_event_id, f.state, f.contracts) for f in terminated.facts] == [
+        ("carry", "sep-close", "terminated", 1)
+    ]
+    assert "period_option_net_cashflow" not in terminated.bundle
+    assert terminated.bundle["status"] == MetricStatus.OBSERVED
+    assert terminated.bundle["missing"] == ()
+    assert terminated.bundle["option_net_cashflow"]["by_currency"]["USD"]["total"]["amount"] == Decimal("697")
+    assert terminated.bundle["option_net_cashflow"]["by_currency"]["USD"]["terminated"]["amount"] == Decimal("697")
+    assert terminated.bundle["option_net_cashflow"]["by_currency"]["USD"]["open"]["amount"] == Decimal("0")
+    assert terminated.bundle["option_net_cashflow"]["cny_total"]["amount"] == Decimal("5181")
+    assert terminated.bundle["sell_option_win_rate"]["rate"] == Decimal("1.000000000000")
+    assert terminated.bundle["daily_occupied_capital"] == cohort.bundle["daily_occupied_capital"]
+    assert terminated.breakdowns["symbols"][0]["option_net_cashflow"]["by_currency"]["USD"]["total"]["amount"] == Decimal("697")
+
+    assert cashflow.facts == ()
+    assert cashflow.breakdowns == {}
+    assert cashflow.diagnostics == ()
+    assert set(cashflow.bundle) == {"period_option_net_cashflow", "status", "missing"}
+    assert cashflow.bundle["status"] == MetricStatus.OBSERVED
+    assert cashflow.bundle["missing"] == ()
+    assert cashflow.bundle["period_option_net_cashflow"]["by_currency"]["USD"]["total"]["amount"] == Decimal("197")
+    assert cashflow.bundle["period_option_net_cashflow"]["cny_total"]["amount"] == Decimal("1681")
+    assert cashflow.cashflow_facts == cohort.cashflow_facts == terminated.cashflow_facts == legacy.cashflow_facts
+
+    assert legacy.facts == cohort.facts
+    assert legacy.breakdowns == cohort.breakdowns
+    assert legacy.diagnostics == cohort.diagnostics
+    assert legacy.bundle == {
+        **cohort.bundle,
+        "period_option_net_cashflow": cashflow.bundle["period_option_net_cashflow"],
+    }
+
+
+def test_all_bases_expired_pending_and_failed_lots_and_diagnostic_scope() -> None:
+    events = [
+        _event("expired-carry", "open", "2026-08-20T09:00:00", lot_id="expired-carry",
+               key=_key(expiration="2026-09-01"), price=2),
+        _event("failed-carry", "open", "2026-08-20T10:00:00", lot_id="failed-carry", price=3),
+        _event("fresh", "open", "2026-09-01T10:00:00", lot_id="fresh", price=5),
+    ]
+    diagnostic = LedgerDiagnostic(
+        event_id="bad-adjust",
+        severity="warning",
+        code="economic_adjust_invalid",
+        message="carry adjustment failed",
+        details={"target_lot_id": "failed-carry"},
+        account="lx",
+        broker="futu",
+    )
+    projection = replace(project_trade_events(events), diagnostics=[diagnostic])
+    period = _period()
+
+    cohort = reduce_option_performance(projection, period=period, basis="opening_cohort")
+    terminated = reduce_option_performance(projection, period=period, basis="terminated")
+    cashflow = reduce_option_performance(projection, period=period, basis="cashflow")
+    legacy = reduce_option_performance(projection, period=period, basis=None)
+
+    assert [f.open_lot_id for f in cohort.facts] == ["fresh"]
+    assert cohort.diagnostics == ()
+    assert cohort.bundle["status"] == MetricStatus.OBSERVED
+    assert cohort.bundle["missing"] == ()
+    assert cohort.bundle["daily_occupied_capital"]["by_currency"]["USD"]["status"] == MetricStatus.PARTIAL
+
+    assert [(f.open_lot_id, f.state, f.missing) for f in terminated.facts] == [
+        ("expired-carry", "unresolved_after_expiry", ("terminal_evidence_missing",)),
+        ("failed-carry", "failed", ("economic_adjust_invalid",)),
+    ]
+    assert terminated.diagnostics == (diagnostic,)
+    assert terminated.bundle["status"] == MetricStatus.PARTIAL
+    assert set(terminated.bundle["missing"]) == {"economic_adjust_invalid", "terminal_evidence_missing"}
+    assert terminated.bundle["option_net_cashflow"]["by_currency"]["USD"]["total"]["amount"] is None
+    assert terminated.bundle["option_net_cashflow"]["cny_total"]["amount"] is None
+
+    assert cashflow.facts == ()
+    assert cashflow.breakdowns == {}
+    assert cashflow.diagnostics == ()
+    assert cashflow.bundle["status"] == MetricStatus.PARTIAL
+    assert "economic_adjust_invalid" in cashflow.bundle["missing"]
+
+    assert legacy.facts == cohort.facts
+    assert legacy.diagnostics == ()
+    assert legacy.bundle["option_net_cashflow"]["by_currency"]["USD"]["total"]["status"] == MetricStatus.OBSERVED
+    assert legacy.bundle["period_option_net_cashflow"]["status"] == MetricStatus.PARTIAL
+    assert legacy.bundle["status"] == MetricStatus.PARTIAL
+    assert legacy.bundle["missing"] == ("economic_adjust_invalid",)
+
+
+def test_terminated_zero_price_cause_pending_and_counterexamples() -> None:
+    period = _period()
+    opened = _event("open", "open", "2026-08-20T10:00:00", lot_id="lot", price=3, fee=1, fx_rate=7)
+    zero_pending = _event(
+        "pending", "close", "2026-09-02T10:00:00", target_lot_id="lot",
+        price=0, fee=0, close_type="cause_pending", fx_rate=7,
+    )
+
+    proved = reduce_option_performance(project_trade_events([opened, zero_pending]), period=period, basis="terminated")
+    fact = proved.facts[0]
+    assert fact.option_net_cashflow == Decimal("299")
+    assert fact.cash_missing == ()
+    assert fact.win_missing == ("close_reason_pending",)
+    assert fact.missing == ("close_reason_pending",)
+    assert fact.status == MetricStatus.PARTIAL
+    assert proved.bundle["option_net_cashflow"]["by_currency"]["USD"]["total"] == {
+        "amount": Decimal("299"),
+        "status": MetricStatus.OBSERVED,
+        "missing": (),
+    }
+    assert proved.bundle["option_net_cashflow"]["cny_total"]["amount"] == Decimal("2093")
+    assert proved.bundle["option_return"]["by_currency"]["USD"]["rate"] is not None
+    assert proved.bundle["sell_option_win_rate"]["rate"] is None
+    assert proved.bundle["sell_option_win_rate"]["missing"] == ("close_reason_pending",)
+    assert proved.bundle["status"] == MetricStatus.PARTIAL
+    assert proved.bundle["missing"] == ("close_reason_pending",)
+
+    # Counter-example 1: nonzero price cause_pending cannot earn revenue.
+    nonzero_pending = _event(
+        "pending", "close", "2026-09-02T10:00:00", target_lot_id="lot",
+        price=0.5, fee=0, close_type="cause_pending", fx_rate=7,
+    )
+    nonzero_result = reduce_option_performance(
+        project_trade_events([opened, nonzero_pending]), period=period, basis="terminated",
+    )
+    assert nonzero_result.facts[0].option_net_cashflow is None
+    assert "close_reason_pending" in nonzero_result.facts[0].cash_missing
+    assert nonzero_result.bundle["option_net_cashflow"]["by_currency"]["USD"]["total"]["amount"] is None
+    assert nonzero_result.bundle["option_net_cashflow"]["cny_total"]["amount"] is None
+    assert nonzero_result.bundle["option_return"]["by_currency"]["USD"]["rate"] is None
+
+    # Counter-example 2: zero-price cause_pending with another row-level quality issue
+    # does not qualify for stripping close_reason_pending from revenue.
+    conflict_open = _event(
+        "open", "open", "2026-08-20T10:00:00", lot_id="lot", price=3, fee=1, fx_rate=7,
+        raw={"strategy": "combo_yield", "strategy_group_id": "combo_yield:incomplete", "leg_role": "funding_put"},
+    )
+    conflict_result = reduce_option_performance(
+        project_trade_events([conflict_open, zero_pending]), period=period, basis="terminated",
+    )
+    assert conflict_result.facts[0].option_net_cashflow is None
+    assert "close_reason_pending" in conflict_result.facts[0].cash_missing
+    assert conflict_result.bundle["option_net_cashflow"]["by_currency"]["USD"]["total"]["amount"] is None
+    assert conflict_result.bundle["option_net_cashflow"]["cny_total"]["amount"] is None
+
+
+def test_all_bases_missing_cny_and_group_level_partial_propagation() -> None:
+    period = _period()
+
+    opened_no_fx = _event("open", "open", "2026-09-01T10:00:00", lot_id="lot", price=3)
+    raw = dict(opened_no_fx.raw_payload)
+    raw.pop("cash_conversions")
+    opened_no_fx = replace(opened_no_fx, raw_payload=raw)
+    closed = _event("close", "close", "2026-09-02T10:00:00", target_lot_id="lot", price=1, close_type="buy_to_close")
+    missing_cny_projection = project_trade_events([opened_no_fx, closed])
+
+    for basis in ("opening_cohort", "terminated", "cashflow", None):
+        result = reduce_option_performance(missing_cny_projection, period=period, basis=basis)
+        assert result.bundle["status"] == MetricStatus.PARTIAL
+        assert "cash_conversion_missing" in result.bundle["missing"]
+        if basis == "cashflow":
+            cny = result.bundle["period_option_net_cashflow"]["cny_total"]
+            native = result.bundle["period_option_net_cashflow"]["by_currency"]["USD"]["total"]
+        else:
+            cny = result.bundle["option_net_cashflow"]["cny_total"]
+            native = result.bundle["option_net_cashflow"]["by_currency"]["USD"]["total"]
+        assert native["amount"] == Decimal("200")
+        assert native["status"] == MetricStatus.OBSERVED
+        assert cny["amount"] is None
+        assert cny["status"] == MetricStatus.PARTIAL
+        assert "cash_conversion_missing" in cny["missing"]
+
+    conflict_open = _event(
+        "conflict-open", "open", "2026-09-01T10:00:00", lot_id="conflict-lot", price=3,
+        raw={"strategy": "combo_yield", "strategy_group_id": "combo_yield:solo", "leg_role": "funding_put"},
+    )
+    conflict_close = _event(
+        "conflict-close", "close", "2026-09-02T10:00:00",
+        target_lot_id="conflict-lot", price=1, close_type="buy_to_close",
+    )
+    group_partial_projection = project_trade_events([conflict_open, conflict_close])
+
+    for basis in ("opening_cohort", "terminated", None):
+        result = reduce_option_performance(group_partial_projection, period=period, basis=basis)
+        assert result.bundle["option_net_cashflow"]["by_currency"]["USD"]["total"]["status"] == MetricStatus.OBSERVED
+        assert result.bundle["option_return"]["by_currency"]["USD"]["status"] == MetricStatus.OBSERVED
+        assert result.breakdowns["leg_types"][0]["status"] == MetricStatus.OBSERVED
+        strategy_row = result.breakdowns["attribution_strategies"][0]
+        assert strategy_row["status"] == MetricStatus.PARTIAL
+        assert strategy_row["missing"] == ("strategy_attribution_conflict",)
+        assert result.bundle["status"] == MetricStatus.PARTIAL
+        assert result.bundle["missing"] == ("strategy_attribution_conflict",)
+
+    cashflow_only = reduce_option_performance(group_partial_projection, period=period, basis="cashflow")
+    assert cashflow_only.breakdowns == {}
+    assert cashflow_only.bundle["status"] == MetricStatus.OBSERVED
+    assert cashflow_only.bundle["missing"] == ()
+
+
+def test_scope_precedence_global_combo_counts_and_exception_ordering() -> None:
+    period = _period()
+    projection = project_trade_events([
+        _event("lx-open", "open", "2026-09-01T10:00:00", key=_key(account="lx"), lot_id="lx-lot"),
+        _event("sy-open", "open", "2026-09-01T10:00:00", key=_key(account="sy"), lot_id="sy-lot"),
+    ])
+    # Single account takes precedence over accounts, after accounts is validated.
+    lx_only = reduce_option_performance(projection, period=period, account=" LX ", accounts=("sy",), basis="opening_cohort")
+    assert [fact.account for fact in lx_only.facts] == ["lx"]
+    sy_only = reduce_option_performance(projection, period=period, account="   ", accounts=("SY",), basis="opening_cohort")
+    assert [fact.account for fact in sy_only.facts] == ["sy"]
+    with pytest.raises(ValueError, match="accounts must contain nonblank account names"):
+        reduce_option_performance(projection, period=period, account="lx", accounts=())
+
+    # Global combo-group counts span all effective open events across periods.
+    combo_meta = {"strategy": "combo_yield", "strategy_group_id": "combo_yield:cross-month"}
+    cross_month_combo = project_trade_events([
+        _event("aug-put", "open", "2026-08-25T10:00:00", key=_key(side="short", option_type="put", strike=100),
+               lot_id="aug-put-lot", raw={**combo_meta, "leg_role": "funding_put"}),
+        _event("sep-call", "open", "2026-09-01T10:00:00", key=_key(side="long", option_type="call", strike=110),
+               lot_id="sep-call-lot", raw={**combo_meta, "leg_role": "participation_call"}),
+    ])
+    sep_cohort = reduce_option_performance(cross_month_combo, period=period, basis="opening_cohort")
+    assert [(f.open_lot_id, f.attribution_strategy, f.missing) for f in sep_cohort.facts] == [
+        ("sep-call-lot", "csp_lc", ())
+    ]
+    assert sep_cohort.bundle["status"] == MetricStatus.OBSERVED
+
+    # Exception trigger ordering: basis -> accounts -> broker -> fatal diagnostic -> incomplete opens -> unknown allocation lot.
+    fatal_diag = LedgerDiagnostic(
+        event_id="fatal", severity="error", code="unknown_fatal_error", message="boom", account="lx", broker="futu",
+    )
+    closed_proj = project_trade_events([
+        _event("o1", "open", "2026-09-01T10:00:00", lot_id="lot-1"),
+        _event("c1", "close", "2026-09-02T10:00:00", target_lot_id="lot-1", close_type="buy_to_close"),
+    ])
+    unknown_alloc = replace(closed_proj.allocations[0], target_lot_id="missing-lot")
+    broken_all = replace(
+        closed_proj,
+        diagnostics=[fatal_diag],
+        effective_open_events=[],
+        allocations=[unknown_alloc],
+    )
+    with pytest.raises(ValueError, match="basis must be terminated, opening_cohort, or cashflow"):
+        reduce_option_performance(broken_all, period=period, basis="invalid", accounts=(), broker="")
+    with pytest.raises(ValueError, match="accounts must contain nonblank account names"):
+        reduce_option_performance(broken_all, period=period, basis="opening_cohort", accounts=(), broker="")
+    with pytest.raises(ValueError, match="broker must be nonblank"):
+        reduce_option_performance(broken_all, period=period, basis="opening_cohort", broker=" ")
+    with pytest.raises(PerformanceScopeError, match="ledger projection contains an in-scope error"):
+        reduce_option_performance(broken_all, period=period, basis="opening_cohort")
+    with pytest.raises(PerformanceScopeError, match="effective opening facts are incomplete"):
+        reduce_option_performance(replace(broken_all, diagnostics=[]), period=period, basis="opening_cohort")
+    with pytest.raises(PerformanceScopeError, match="economic allocation targets an unknown lot"):
+        reduce_option_performance(
+            replace(closed_proj, allocations=[unknown_alloc]), period=period, basis="opening_cohort",
+        )
