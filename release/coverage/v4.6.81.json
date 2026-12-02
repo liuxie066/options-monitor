@@ -1,0 +1,255 @@
+{
+  "schema_version": "release_delta_coverage.v2",
+  "target_version": "4.6.81",
+  "base": {
+    "tag": "v4.6.80",
+    "commit": "2f408d5f866e200e7f17e811d940939f23d513b2"
+  },
+  "reviewed_head": "fdf2bd3c819dd94a2012f58aab1fe86b19f0dab3",
+  "commits": [
+    {
+      "sha": "273f90ccb3d55cd0a2d3d3607847cb55dde8b4a0",
+      "subject": "fix(code-health): unblock worktree plugin imports and stale review baselines"
+    },
+    {
+      "sha": "f3ba02f061c9e1737ff99cc4861b9c0a4d73ab56",
+      "subject": "refactor(performance): decompose reduce_option_performance into focused helpers"
+    },
+    {
+      "sha": "2c0b7888918fc23b4e970940a4c62e8f0d4306b0",
+      "subject": "Merge pull request #1337 from liuxie066/refactor/issue-1314-weighted-reducer"
+    },
+    {
+      "sha": "a75c34b26271b976e67f8a686836f12032afdfcd",
+      "subject": "Merge branch 'main' into fix/code-health-env-unblock-20261202"
+    },
+    {
+      "sha": "6f6da5ede7eeec81f2825f0ad8b80d44148d7d09",
+      "subject": "Merge pull request #1336 from liuxie066/fix/code-health-env-unblock-20261202"
+    },
+    {
+      "sha": "69c6b991a7f9b090dc297353561fcfaf33fe829b",
+      "subject": "refactor(lifecycle): decompose build_lifecycle_case_read_model_from_resolved_facts into focused helpers"
+    },
+    {
+      "sha": "cfe7bc3c364dfc7994db06b70c0df44aadb4cdab",
+      "subject": "Merge pull request #1338 from liuxie066/refactor/issue-1321-option-lifecycle"
+    },
+    {
+      "sha": "04c13cf64be0edd20d242b2f3e32a78e8848e81c",
+      "subject": "refactor(ledger): decompose project_resumable_trade_events into focused helpers"
+    },
+    {
+      "sha": "0c2d3be3dd9f1ec1116f80858d8b0accbc9cad11",
+      "subject": "Merge pull request #1339 from liuxie066/refactor/issue-1332-ledger-projection"
+    },
+    {
+      "sha": "57f113c73cb9c33e90821ae0cfc62575004ed4c9",
+      "subject": "test: deduplicate fixtures and strengthen regression assertions"
+    },
+    {
+      "sha": "22b7a5a2f6dbe24f3ff9862f4be324d1359ccbc8",
+      "subject": "chore(tests): merge main and refresh dependency graph"
+    },
+    {
+      "sha": "590a03ffa168e69671862b9ba0ef84608029860b",
+      "subject": "Merge pull request #1340 from liuxie066/cindy/tranquil-kernighan"
+    },
+    {
+      "sha": "72055567ece4cf190915bbb07fc72431eec9dcea",
+      "subject": "feat: implement two-layer options risk, pricing, and diagnostic refactor (steps 1-6)"
+    },
+    {
+      "sha": "0da8397807e8ad30ab4b6f24b0d4c10094280457",
+      "subject": "Merge pull request #1341 from liuxie066/cindy/silly-borg"
+    },
+    {
+      "sha": "00108e1f0c02c67c4b56b90f2d6ad85b02704151",
+      "subject": "fix(valuation): decouple position sizing quote/FX reasons, retain rejected quote audit, and fix HK lunch valuation age (#1342)"
+    },
+    {
+      "sha": "fdf2bd3c819dd94a2012f58aab1fe86b19f0dab3",
+      "subject": "chore(code-health): optimize scheduled prompts and add automatic retention cleanup (#1343)"
+    }
+  ],
+  "release_notes": [
+    {
+      "category": "New Features",
+      "text": "核心期权持仓风险提醒接入简报，覆盖到期、临近行权价、除息提前指派和深度价内风险；新增组合 Greeks 与二维压力情景查询。",
+      "commits": [
+        "72055567ece4cf190915bbb07fc72431eec9dcea",
+        "0da8397807e8ad30ab4b6f24b0d4c10094280457"
+      ]
+    },
+    {
+      "category": "Improvements",
+      "text": "加强扫描报价完整性校验和组合双向风险评估，补充宽价差、跨财报及波动提示；新增按币种区分买卖方的期权现金盈亏统计。",
+      "commits": [
+        "72055567ece4cf190915bbb07fc72431eec9dcea",
+        "0da8397807e8ad30ab4b6f24b0d4c10094280457"
+      ]
+    },
+    {
+      "category": "Improvements",
+      "text": "更新持仓账本投影实现指纹，不兼容的旧增量检查点沿既有保护回退至全量回放。",
+      "commits": [
+        "04c13cf64be0edd20d242b2f3e32a78e8848e81c",
+        "0c2d3be3dd9f1ec1116f80858d8b0accbc9cad11"
+      ]
+    },
+    {
+      "category": "Improvements",
+      "text": "优化 Code Health 巡检提示与历史产物自动保留清理。",
+      "commits": [
+        "fdf2bd3c819dd94a2012f58aab1fe86b19f0dab3"
+      ]
+    },
+    {
+      "category": "Bug Fixes",
+      "text": "分别诊断仓位测算的报价与汇率缺口，保留被拒报价的审计证据；在完整日历和新鲜回执支持下，港股午后估值报价年龄扣除午休时段。",
+      "commits": [
+        "00108e1f0c02c67c4b56b90f2d6ad85b02704151"
+      ]
+    },
+    {
+      "category": "Bug Fixes",
+      "text": "修复 Code Health 隔离工作树的插件导入及旧基线兼容问题。",
+      "commits": [
+        "273f90ccb3d55cd0a2d3d3607847cb55dde8b4a0",
+        "6f6da5ede7eeec81f2825f0ad8b80d44148d7d09"
+      ]
+    }
+  ],
+  "no_release_note": [
+    {
+      "commit": "f3ba02f061c9e1737ff99cc4861b9c0a4d73ab56",
+      "reason": "仅拆分期权绩效 reducer 并补强回归断言，未改变对外行为。"
+    },
+    {
+      "commit": "2c0b7888918fc23b4e970940a4c62e8f0d4306b0",
+      "reason": "仅拆分期权绩效 reducer 并补强回归断言，未改变对外行为。"
+    },
+    {
+      "commit": "a75c34b26271b976e67f8a686836f12032afdfcd",
+      "reason": "仅将 main 同步到修复分支，无独立对外变化。"
+    },
+    {
+      "commit": "69c6b991a7f9b090dc297353561fcfaf33fe829b",
+      "reason": "仅拆分期权生命周期读模型构造并补强回归断言，未改变对外行为。"
+    },
+    {
+      "commit": "cfe7bc3c364dfc7994db06b70c0df44aadb4cdab",
+      "reason": "仅拆分期权生命周期读模型构造并补强回归断言，未改变对外行为。"
+    },
+    {
+      "commit": "57f113c73cb9c33e90821ae0cfc62575004ed4c9",
+      "reason": "仅精简测试准备、加强负例断言及同步依赖图，未改变产品运行行为。"
+    },
+    {
+      "commit": "22b7a5a2f6dbe24f3ff9862f4be324d1359ccbc8",
+      "reason": "仅精简测试准备、加强负例断言及同步依赖图，未改变产品运行行为。"
+    },
+    {
+      "commit": "590a03ffa168e69671862b9ba0ef84608029860b",
+      "reason": "仅精简测试准备、加强负例断言及同步依赖图，未改变产品运行行为。"
+    }
+  ],
+  "design_evidence": [
+    {
+      "commit": "273f90ccb3d55cd0a2d3d3607847cb55dde8b4a0",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1336"
+      ]
+    },
+    {
+      "commit": "f3ba02f061c9e1737ff99cc4861b9c0a4d73ab56",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1337"
+      ]
+    },
+    {
+      "commit": "2c0b7888918fc23b4e970940a4c62e8f0d4306b0",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1337"
+      ]
+    },
+    {
+      "commit": "a75c34b26271b976e67f8a686836f12032afdfcd",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1336"
+      ]
+    },
+    {
+      "commit": "6f6da5ede7eeec81f2825f0ad8b80d44148d7d09",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1336"
+      ]
+    },
+    {
+      "commit": "69c6b991a7f9b090dc297353561fcfaf33fe829b",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1338"
+      ]
+    },
+    {
+      "commit": "cfe7bc3c364dfc7994db06b70c0df44aadb4cdab",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1338"
+      ]
+    },
+    {
+      "commit": "04c13cf64be0edd20d242b2f3e32a78e8848e81c",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1339"
+      ]
+    },
+    {
+      "commit": "0c2d3be3dd9f1ec1116f80858d8b0accbc9cad11",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1339"
+      ]
+    },
+    {
+      "commit": "57f113c73cb9c33e90821ae0cfc62575004ed4c9",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1340"
+      ]
+    },
+    {
+      "commit": "22b7a5a2f6dbe24f3ff9862f4be324d1359ccbc8",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1340"
+      ]
+    },
+    {
+      "commit": "590a03ffa168e69671862b9ba0ef84608029860b",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1340"
+      ]
+    },
+    {
+      "commit": "72055567ece4cf190915bbb07fc72431eec9dcea",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1341"
+      ]
+    },
+    {
+      "commit": "0da8397807e8ad30ab4b6f24b0d4c10094280457",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1341"
+      ]
+    },
+    {
+      "commit": "00108e1f0c02c67c4b56b90f2d6ad85b02704151",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1342"
+      ]
+    },
+    {
+      "commit": "fdf2bd3c819dd94a2012f58aab1fe86b19f0dab3",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1343"
+      ]
+    }
+  ]
+}
