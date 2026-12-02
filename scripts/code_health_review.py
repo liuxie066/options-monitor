@@ -1181,7 +1181,7 @@ def _safe_resolve(path: Path) -> Path:
 
 
 def cleanup_retention(root: Path, config: dict, *, current_run: Path | None = None) -> dict:
-    """Prune bulky artifacts from old runs and terminal repair worktrees without losing reports or active evidence."""
+    """Prune disposable run artifacts, retaining repair work and its evidence."""
     if config.get("retention_cleanup_enabled", True) is False:
         return {"status": "disabled"}
     keep_runs = config.get("retention_keep_runs", 7)
@@ -1196,10 +1196,9 @@ def cleanup_retention(root: Path, config: dict, *, current_run: Path | None = No
                 task = json.loads(task_path.read_text(encoding="utf-8"))
             except (OSError, ValueError):
                 continue
-            if task.get("status") not in {"source_closed", "merged"}:
-                for value in [task.get("evidence"), *(task.get("related_evidence") or [])]:
-                    if isinstance(value, str) and value:
-                        protected.add(_safe_resolve(Path(value)))
+            for value in [task.get("evidence"), *(task.get("related_evidence") or [])]:
+                if isinstance(value, str) and value:
+                    protected.add(_safe_resolve(Path(value)))
 
     runs_dir = root / "runs"
     slimmed_runs = 0
@@ -1270,43 +1269,12 @@ def cleanup_retention(root: Path, config: dict, *, current_run: Path | None = No
             if changed:
                 slimmed_runs += 1
 
-    cleaned_worktrees = 0
-    mirror = root / "repository.git"
-    git_bin = config.get("git", "git")
-    if repairs_dir.is_dir():
-        for task_path in sorted(repairs_dir.glob("*/task.json")):
-            try:
-                task = json.loads(task_path.read_text(encoding="utf-8"))
-            except (OSError, ValueError):
-                continue
-            if task.get("status") not in {"source_closed", "merged"}:
-                continue
-            worktree = task_path.parent / "worktree"
-            if worktree.exists() or worktree.is_symlink():
-                if mirror.is_dir():
-                    subprocess.run(
-                        [git_bin, "--git-dir", str(mirror), "worktree", "remove", "--force", str(worktree)],
-                        capture_output=True, text=True, timeout=60,
-                    )
-                if worktree.is_dir() and not worktree.is_symlink():
-                    shutil.rmtree(worktree, ignore_errors=True)
-                elif worktree.exists() or worktree.is_symlink():
-                    worktree.unlink(missing_ok=True)
-                cleaned_worktrees += 1
-            for walk_root, _, files in os.walk(task_path.parent, followlinks=False):
-                if "agent.jsonl" in files:
-                    (Path(walk_root) / "agent.jsonl").unlink(missing_ok=True)
-        if cleaned_worktrees and mirror.is_dir():
-            subprocess.run(
-                [git_bin, "--git-dir", str(mirror), "worktree", "prune"],
-                capture_output=True, text=True, timeout=60,
-            )
-
     return {
         "status": "complete",
         "keep_runs": keep_runs,
         "slimmed_runs": slimmed_runs,
-        "cleaned_worktrees": cleaned_worktrees,
+        # Task labels are not disposal authority; worktrees belong to delivery closeout.
+        "cleaned_worktrees": 0,
         "protected_evidence": len(protected),
     }
 
