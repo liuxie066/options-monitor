@@ -21,6 +21,7 @@ MAX_OBSERVATION_TOKENS = 4_000
 MAX_NATIVE_OBSERVATION_TOKENS = 8_000
 
 _BOT_RETIRED_READ_TOOLS = frozenset({"preview_notification", "portfolio_cash_bridge"})
+_BOT_NON_CATALOG_READ_TOOLS = frozenset({"portfolio_greeks_stress"})
 
 _BOT_HIDDEN_INPUT_NAMES = frozenset({"data_config"})
 _BOT_HIDDEN_INPUT_SUFFIXES = ("_path", "_paths", "_dir", "_root")
@@ -28,7 +29,12 @@ _BOT_HIDDEN_INPUT_SUFFIXES = ("_path", "_paths", "_dir", "_root")
 
 def is_active_bot_read_tool(name: str) -> bool:
     definition = get_tool_definition(name)
-    return name not in _BOT_RETIRED_READ_TOOLS and definition is not None and definition.is_pure_read()
+    return (
+        name not in _BOT_RETIRED_READ_TOOLS
+        and name not in _BOT_NON_CATALOG_READ_TOOLS
+        and definition is not None
+        and definition.is_pure_read()
+    )
 
 
 def available_read_tools() -> tuple[str, ...]:

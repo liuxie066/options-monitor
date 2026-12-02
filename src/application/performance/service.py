@@ -29,6 +29,8 @@ METRIC_SEMANTICS = {
     "option_return": {"selection": "opening_cohort", "numerator": "option_net_cashflow"},
     "sell_option_win_rate": "opening_cohort",
     "buy_option_win_rate": "opening_cohort",
+    "sell_option_cash_distribution": "terminated_option_cash_only_excl_assigned_stock",
+    "buy_option_cash_distribution": "terminated_option_cash_only_excl_assigned_stock",
     "daily_occupied_capital": "period_overlap_including_carry_in",
 }
 
@@ -239,9 +241,25 @@ def _serialize_report(
     }
     if basis == "cashflow":
         result["period_option_net_cashflow"] = _json_value(bundle["period_option_net_cashflow"])
+        not_applicable_dist = {
+            "status": "not_applicable",
+            "reason": "cashflow_reconciliation_basis",
+            "by_currency": {},
+            "missing": [],
+            "disclaimer": "以上为期权现金盈亏分布，不含指派后正股持有损益",
+        }
+        result["sell_option_cash_distribution"] = dict(not_applicable_dist)
+        result["buy_option_cash_distribution"] = dict(not_applicable_dist)
     else:
-        for name in ("option_net_cashflow", "sell_option_win_rate", "buy_option_win_rate",
-                     "option_return", "daily_occupied_capital"):
+        for name in (
+            "option_net_cashflow",
+            "sell_option_win_rate",
+            "buy_option_win_rate",
+            "sell_option_cash_distribution",
+            "buy_option_cash_distribution",
+            "option_return",
+            "daily_occupied_capital",
+        ):
             result[name] = _json_value(bundle[name])
     if include_rows:
         result["rows"] = [

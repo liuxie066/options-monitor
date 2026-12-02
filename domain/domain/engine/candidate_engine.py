@@ -24,6 +24,12 @@ from domain.domain.engine.same_symbol_ranking import (
     _rank_return_bands,
  )
 from domain.domain.fee_calc import estimate_futu_option_sell_fee
+from domain.domain.opening_quote_policy import (
+    OPTION_IV_MAX_CONSERVATIVE,
+    OPTION_IV_MIN_CONSERVATIVE,
+    OPTION_SPOT_MAX_SYNC_DRIFT_SECONDS,
+    evaluate_option_quote_integrity,
+)
 from domain.domain.strategy_identity import candidate_ranking_profile
 from domain.domain.trade_contract_identity import contract_share_quantity, require_option_multiplier
 
@@ -109,6 +115,9 @@ REJECT_RISK_EARNINGS_EVENT = "risk_earnings_event"
 REJECT_RISK_EVENT_WARN = "risk_event_warn"
 REJECT_RISK_EVENT_REJECT = "risk_event_reject"
 REJECT_RISK_INSURANCE_UNDERWRITING = "risk_insurance_underwriting"
+REJECT_RISK_SYMBOL_CONCENTRATION_CAP = "risk_symbol_concentration_cap"
+REJECT_RISK_TOTAL_SHORT_PUT_CONCENTRATION_CAP = "risk_total_short_put_concentration_cap"
+REJECT_RISK_CONCENTRATION_EVIDENCE_UNAVAILABLE = "risk_concentration_evidence_unavailable"
 
 CANDIDATE_REJECT_REASONS: tuple[str, ...] = (
     REJECT_INPUT_MISSING,
@@ -139,6 +148,9 @@ CANDIDATE_REJECT_REASONS: tuple[str, ...] = (
     REJECT_RISK_EVENT_WARN,
     REJECT_RISK_EVENT_REJECT,
     REJECT_RISK_INSURANCE_UNDERWRITING,
+    REJECT_RISK_SYMBOL_CONCENTRATION_CAP,
+    REJECT_RISK_TOTAL_SHORT_PUT_CONCENTRATION_CAP,
+    REJECT_RISK_CONCENTRATION_EVIDENCE_UNAVAILABLE,
 )
 
 @dataclass(frozen=True)
@@ -428,12 +440,14 @@ def validate_opening_contract_evidence(
     now_utc: Any = None,
     max_snapshot_age_seconds: int = 300,
     allow_closed_market_reference: bool = False,
+    quote_integrity_mode: Literal["v2", "legacy_v1"] = "v2",
 ) -> dict[str, Any]:
     """Validate sell-side opening evidence with explicit opt-in for closed references."""
     return validate_option_contract_evidence(
         raw, mode=mode, quote_side="sell", now_utc=now_utc,
         max_snapshot_age_seconds=max_snapshot_age_seconds,
         allow_closed_market_reference=allow_closed_market_reference,
+        quote_integrity_mode=quote_integrity_mode,
     )
 
 
@@ -445,6 +459,7 @@ def validate_option_contract_evidence(
     now_utc: Any = None,
     max_snapshot_age_seconds: int = 300,
     allow_closed_market_reference: bool = False,
+    quote_integrity_mode: Literal["v2", "legacy_v1"] = "v2",
 ) -> dict[str, Any]:
     """Validate a standard option observation for the side being estimated.
 
@@ -650,14 +665,54 @@ def validate_option_contract_evidence(
         except (TypeError, ValueError) as exc:
             raise CandidateCalculationError(REJECT_EVIDENCE_UNAVAILABLE,
                 "reference and query DTE evidence disagree", threshold="expiry bound to both dates") from exc
+    strike = _required_positive_float(raw, "strike")
+    spot = _required_positive_float(raw, "spot")
+    diagnostic_flags: tuple[str, ...] = ()
+    sync_drift_seconds: float | None = None
+    if quote_integrity_mode == "v2":
+        integrity = evaluate_option_quote_integrity(
+            option_type=mode_norm,
+            bid=bid,
+            ask=ask,
+            strike=strike,
+            spot=spot,
+            price_tick=price_tick,
+            implied_volatility=_coerce_float(raw.get("implied_volatility")),
+            market=_first_text(raw, "market") or None,
+            spot_observed_at_utc=spot_observed,
+            snapshot_received_at_utc=_parse_decision_time(raw.get("snapshot_received_at_utc")),
+            is_closed_market_reference=(reference is not None),
+            check_iv=False,
+            check_intrinsic_lower_bound=False,
+            max_sync_drift_seconds=float(max(int(max_snapshot_age_seconds), 300)),
+        )
+        diagnostic_flags = integrity.diagnostic_flags
+        sync_drift_seconds = integrity.sync_drift_seconds
+        if integrity.unavailable_reasons:
+            primary_reason = integrity.unavailable_reasons[0]
+            threshold: Any = (
+                OPTION_SPOT_MAX_SYNC_DRIFT_SECONDS
+                if primary_reason == "option_spot_sync_drift_exceeded"
+                else "executable_quote_bounds"
+            )
+            raise CandidateCalculationError(
+                REJECT_EVIDENCE_UNAVAILABLE,
+                f"option quote failed integrity gate: {primary_reason}",
+                metric_value={
+                    "reason_code": primary_reason,
+                    "reason_codes": list(integrity.unavailable_reasons),
+                    "sync_drift_seconds": sync_drift_seconds,
+                },
+                threshold=threshold,
+            )
     return {
         "bid": bid,
         "ask": ask,
         "price_tick": price_tick,
         "multiplier": multiplier,
         "dte": return_dte,
-        "strike": _required_positive_float(raw, "strike"),
-        "spot": _required_positive_float(raw, "spot"),
+        "strike": strike,
+        "spot": spot,
     }
 
 
@@ -670,6 +725,7 @@ def calculate_opening_candidate_metrics(
     now_utc: Any = None,
     max_snapshot_age_seconds: int = 300,
     allow_closed_market_reference: bool = False,
+    quote_integrity_mode: Literal["v2", "legacy_v1"] = "v2",
 ) -> dict[str, Any]:
     """Calculate the sole formal opening price, fee and return contract.
 
@@ -686,6 +742,7 @@ def calculate_opening_candidate_metrics(
         now_utc=now_utc,
         max_snapshot_age_seconds=max_snapshot_age_seconds,
         allow_closed_market_reference=allow_closed_market_reference,
+        quote_integrity_mode=quote_integrity_mode,
     )
     bid = evidence["bid"]
     ask = evidence["ask"]
@@ -696,6 +753,35 @@ def calculate_opening_candidate_metrics(
     strike = evidence["strike"]
     spot = evidence["spot"]
     implied_volatility = _required_positive_float(raw, "implied_volatility")
+    quote_diagnostic_flags: tuple[str, ...] = ()
+    if quote_integrity_mode == "v2":
+        iv_integrity = evaluate_option_quote_integrity(
+            option_type=mode_norm,
+            bid=bid,
+            ask=ask,
+            strike=strike,
+            spot=spot,
+            price_tick=price_tick,
+            implied_volatility=implied_volatility,
+            market=_first_text(raw, "market") or None,
+            spot_observed_at_utc=_parse_decision_time(raw.get("spot_observed_at_utc")),
+            snapshot_received_at_utc=_parse_decision_time(raw.get("snapshot_received_at_utc")),
+            is_closed_market_reference=allow_closed_market_reference,
+            check_iv=True,
+            check_intrinsic_lower_bound=False,
+            max_sync_drift_seconds=float(max(int(max_snapshot_age_seconds), 300)),
+        )
+        quote_diagnostic_flags = iv_integrity.diagnostic_flags
+        if "iv_evidence_anomalous" in iv_integrity.unavailable_reasons:
+            raise CandidateCalculationError(
+                REJECT_EVIDENCE_UNAVAILABLE,
+                "implied volatility is outside conservative admission bounds",
+                metric_value={
+                    "implied_volatility": implied_volatility,
+                    "reason_code": "iv_evidence_anomalous",
+                },
+                threshold=[OPTION_IV_MIN_CONSERVATIVE, OPTION_IV_MAX_CONSERVATIVE],
+            )
     rv_status = str(raw.get("term_matched_rv_status") or "").strip().lower()
     if rv_status != "ok":
         raise CandidateCalculationError(
@@ -739,12 +825,14 @@ def calculate_opening_candidate_metrics(
 
     iv_rv_ratio = implied_volatility / term_matched_rv
     iv_minus_rv = implied_volatility - term_matched_rv
+    half_spread_cost = (raw_spread / 2.0) * shares_per_contract
     out: dict[str, Any] = {
         "raw_mid": round(raw_mid, 10),
         "mid": round(raw_mid, 10),
         "raw_spread": round(raw_spread, 10),
         "spread": round(raw_spread, 10),
         "spread_ratio": round(spread_ratio, 10),
+        "half_spread_cost": round(half_spread_cost, 6),
         "price_tick": price_tick,
         "sell_limit": sell_limit,
         "gross_premium": round(gross_premium, 6),
@@ -760,10 +848,15 @@ def calculate_opening_candidate_metrics(
         "iv_rv_ratio": round(iv_rv_ratio, 6),
         "iv_minus_rv": round(iv_minus_rv, 6),
     }
+    if quote_integrity_mode == "v2":
+        out["quote_integrity_mode"] = "v2"
+        if quote_diagnostic_flags:
+            out["quote_diagnostic_flags"] = list(quote_diagnostic_flags)
     cny_rate = _coerce_float(cny_per_currency_unit)
     if cny_rate is not None and cny_rate > 0:
         net_premium_cny = net_premium * cny_rate
         out["net_income_cny"] = round(net_premium_cny, 6)
+        out["half_spread_cost_cny"] = round(half_spread_cost * cny_rate, 6)
 
     if mode_norm == "put":
         assignment_notional = strike * shares_per_contract
@@ -993,6 +1086,8 @@ def evaluate_opening_candidate_policy(
     max_spread_ratio: float | None = None,
     max_abs_delta: Any = _MAX_ABS_DELTA_UNSET,
     min_abs_delta: Any = None,
+    max_symbol_concentration_after: float | None = None,
+    max_total_short_put_concentration_after: float | None = None,
     require_earnings_evidence: bool = True,
     reject_known_earnings: bool = True,
     apply_default_call_strike_cap: bool = True,
@@ -1028,6 +1123,13 @@ def evaluate_opening_candidate_policy(
     spread_ratio, iv_rv_ratio, iv_minus_rv = _append_opening_risk_filter_rejects(
         rejects, src=src, bounds=floor_bounds, qualification=qualification,
         require_earnings_evidence=require_earnings_evidence, reject_known_earnings=reject_known_earnings,
+    )
+    _append_opening_concentration_rejects(
+        rejects,
+        src=src,
+        mode_norm=mode_norm,
+        max_symbol_concentration_after=max_symbol_concentration_after,
+        max_total_short_put_concentration_after=max_total_short_put_concentration_after,
     )
     decision = build_candidate_decision(
         mode=mode_norm, symbol=str(src.get("symbol") or ""),
@@ -1221,6 +1323,64 @@ def _project_opening_policy_conditions(
         for name, actual, lower, upper, reason in specs
         if lower is not None or upper is not None
     ]
+
+
+def _append_opening_concentration_rejects(
+    rejects: list[dict[str, Any]],
+    *,
+    src: dict[str, Any],
+    mode_norm: StrategyMode,
+    max_symbol_concentration_after: float | None,
+    max_total_short_put_concentration_after: float | None,
+) -> None:
+    resolved_sym_cap = _optional_policy_float(
+        max_symbol_concentration_after, src, "policy_max_symbol_concentration_after"
+    )
+    if resolved_sym_cap is not None:
+        sym_conc = _first_float(src, "symbol_concentration_after")
+        if sym_conc is None:
+            _reject(
+                rejects,
+                stage=STAGE_RISK_FILTER,
+                reason="risk_concentration_evidence_unavailable",
+                message="symbol concentration after assignment is unavailable while hard cap is configured",
+                metric_value=None,
+                threshold=resolved_sym_cap,
+            )
+        elif sym_conc > resolved_sym_cap:
+            _reject(
+                rejects,
+                stage=STAGE_RISK_FILTER,
+                reason="risk_symbol_concentration_cap",
+                message="symbol concentration after assignment exceeds configured hard cap",
+                metric_value=sym_conc,
+                threshold=resolved_sym_cap,
+            )
+    resolved_total_sp_cap = _optional_policy_float(
+        max_total_short_put_concentration_after, src, "policy_max_total_short_put_concentration_after"
+    )
+    if mode_norm == "put" and resolved_total_sp_cap is not None:
+        total_sp_conc = _first_float(
+            src, "total_short_put_concentration_after", "option_market_concentration_after"
+        )
+        if total_sp_conc is None:
+            _reject(
+                rejects,
+                stage=STAGE_RISK_FILTER,
+                reason="risk_concentration_evidence_unavailable",
+                message="total short-put concentration after assignment is unavailable while hard cap is configured",
+                metric_value=None,
+                threshold=resolved_total_sp_cap,
+            )
+        elif total_sp_conc > resolved_total_sp_cap:
+            _reject(
+                rejects,
+                stage=STAGE_RISK_FILTER,
+                reason="risk_total_short_put_concentration_cap",
+                message="total short-put concentration after assignment exceeds configured hard cap",
+                metric_value=total_sp_conc,
+                threshold=resolved_total_sp_cap,
+            )
 
 
 def _evaluate_earnings_policy_evidence(src: Mapping[str, Any]) -> dict[str, Any]:

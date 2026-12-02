@@ -239,14 +239,15 @@ def test_underlier_shared_merge_does_not_gain_option_receipts(tmp_path):
 
 
 def _symbol_payload(monkeypatch, tmp_path, clock, mode, *, failure=None, missing=(), rate=_rate):
-    codes = [f"US.NVDA261106{mode[0].upper()}{strike}000" for strike in (150, 145)]
+    strikes = (170, 175) if mode == "call" else (150, 145)
+    codes = [f"US.NVDA261106{mode[0].upper()}{strike}000" for strike in strikes]
     response = failure if failure is not None else _rows(codes[1])
     gateway = Gateway(clock, [(1, _rows(codes[0])), (2, response)])
     chain = pd.DataFrame([
         {"code": code, "strike_time": EXPIRY, "strike_price": strike,
          "option_type": mode.upper(), "lot_size": 100, "stock_type": "DRVT",
          "stock_owner": "US.NVDA", "option_standard_type": "STANDARD", "suspension": False}
-        for code, strike in zip(codes, (150, 145), strict=True)
+        for code, strike in zip(codes, strikes, strict=True)
     ])
     rv = RealizedVolatilitySnapshot(status="ok", term_matched={EXPIRY: TermMatchedRVObservation(
         schema_version="term_matched_rv.v1", expiration=EXPIRY, status="ok", reason=None,

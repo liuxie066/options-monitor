@@ -101,7 +101,7 @@ def _public_fetch(monkeypatch, base, expirations, *, market, conflict=False):
             "bid_price": 3,
             "ask_price": 3.1,
             "price_spread": 0.01,
-            "option_implied_volatility": 0.40,
+            "option_implied_volatility": 40.0,
             "option_delta": -0.3,
             "option_contract_multiplier": 100,
             "stock_owner": underlier,

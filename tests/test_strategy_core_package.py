@@ -102,7 +102,15 @@ for c in baseline['cases']:
         if c['mode'] == 'call':
             expected_metrics['net_sale_price'] = round(
                 c['row']['strike'] + c['metrics']['net_income'] / c['row']['multiplier'], 6)
-        assert result == expected_metrics
+        checked = dict(result)
+        assert checked.pop('quote_integrity_mode') == 'v2'
+        checked.pop('quote_diagnostic_flags', None)
+        half_spread = round(((c['row']['ask'] - c['row']['bid']) / 2.0) * c['row']['multiplier'], 6)
+        assert checked.pop('half_spread_cost') == half_spread
+        if 'half_spread_cost_cny' in checked:
+            rate = CurrencyConverter(ExchangeRates(**c['rates'])).convert(1.0, from_ccy=c['row']['currency'], to_ccy='CNY')
+            assert checked.pop('half_spread_cost_cny') == round(((c['row']['ask'] - c['row']['bid']) / 2.0) * c['row']['multiplier'] * rate, 6)
+        assert checked == expected_metrics
         recorded = {**c['row'], 'decision_now_utc': c['now_utc']}
         assert calculate_metrics(recorded, mode=c['mode'], avg_cost=c['avg_cost'],
             exchange_rates=ExchangeRates(**c['rates'])) == result

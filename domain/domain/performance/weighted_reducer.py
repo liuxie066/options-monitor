@@ -1068,6 +1068,8 @@ def _aggregate_bundle(
     cashflow = {"by_currency": {currency: _cashflow_for_currency(facts, currency=currency) for currency in currencies}}
     short_win = _win_rate(facts, side="sell")
     long_win = _win_rate(facts, side="buy")
+    short_cash_dist = _cash_distribution(facts, side="sell")
+    long_cash_dist = _cash_distribution(facts, side="buy")
     returns = {
         "by_currency": {
             currency: _return_for_currency(
@@ -1103,6 +1105,8 @@ def _aggregate_bundle(
         "option_net_cashflow": cashflow,
         "sell_option_win_rate": short_win,
         "buy_option_win_rate": long_win,
+        "sell_option_cash_distribution": short_cash_dist,
+        "buy_option_cash_distribution": long_cash_dist,
         "option_return": returns,
         "status": MetricStatus.PARTIAL if partial else MetricStatus.OBSERVED,
         "missing": tuple(sorted(child_missing)),
@@ -1281,6 +1285,141 @@ def _win_rate(
         "rate": rate,
         "status": status,
         "missing": tuple(sorted(missing)),
+    }
+
+
+_CASH_DISTRIBUTION_DISCLAIMER = "以上为期权现金盈亏分布，不含指派后正股持有损益"
+
+
+def _cash_distribution(
+    facts: Sequence[WeightedOptionFact],
+    *,
+    side: str,
+) -> dict[str, Any]:
+    """Independent terminated option cash PnL distribution, decoupled from lifecycle ``win``.
+
+    Aggregates split-lot closes by ``WeightedOptionFact.open_lot_id``, classifies strictly by
+    net option cash sign (so an assigned Short Put with positive net option cashflow counts as
+    a cash-positive option lot), excludes open shares, and marks ``partial`` (never confirming
+    zero losses) whenever any cash/fee evidence is missing.
+    """
+
+    selected = [fact for fact in facts if fact.leg_type.startswith(f"{side}_")]
+    currencies = sorted({fact.currency for fact in selected})
+    by_currency: dict[str, dict[str, Any]] = {}
+    all_missing: set[str] = set()
+
+    for currency in currencies:
+        ccy_facts = [fact for fact in selected if fact.currency == currency]
+        excluded_open = sum(fact.contracts for fact in ccy_facts if fact.state != "terminated")
+        terminated = [fact for fact in ccy_facts if fact.state == "terminated"]
+        ccy_missing: set[str] = set()
+        lots: dict[str, list[WeightedOptionFact]] = {}
+        for fact in terminated:
+            lots.setdefault(fact.open_lot_id, []).append(fact)
+            if fact.cash_missing:
+                ccy_missing.update(fact.cash_missing)
+            elif fact.option_net_cashflow is None:
+                ccy_missing.add("option_net_cashflow_missing")
+
+        win_lots = 0
+        loss_lots = 0
+        be_lots = 0
+        win_contracts = 0
+        loss_contracts = 0
+        be_contracts = 0
+        win_cash = Decimal("0")
+        loss_cash = Decimal("0")  # stored as negative sum
+        total_cash = Decimal("0")
+        max_single_loss: Decimal | None = None
+        complete_lot_count = 0
+
+        for _lot_id, slices in sorted(lots.items()):
+            if any(s.cash_missing or s.option_net_cashflow is None for s in slices):
+                continue
+            complete_lot_count += 1
+            lot_cash = sum((s.option_net_cashflow for s in slices if s.option_net_cashflow is not None), Decimal("0"))
+            lot_contracts = sum(s.contracts for s in slices)
+            total_cash += lot_cash
+            if lot_cash > 0:
+                win_lots += 1
+                win_contracts += lot_contracts
+                win_cash += lot_cash
+            elif lot_cash < 0:
+                loss_lots += 1
+                loss_contracts += lot_contracts
+                loss_cash += lot_cash
+                if max_single_loss is None or lot_cash < max_single_loss:
+                    max_single_loss = lot_cash
+            else:
+                be_lots += 1
+                be_contracts += lot_contracts
+
+        total_contracts = win_contracts + loss_contracts + be_contracts
+        avg_win = (
+            quantize_money(win_cash / Decimal(win_contracts))
+            if win_contracts > 0
+            else None
+        )
+        avg_loss = (
+            quantize_money((-loss_cash) / Decimal(loss_contracts))
+            if loss_contracts > 0
+            else None
+        )
+        payoff_ratio = (
+            (avg_win / avg_loss).quantize(_RATE_QUANTUM)
+            if avg_win is not None and avg_loss is not None and avg_loss > 0
+            else None
+        )
+        expectancy = (
+            quantize_money(total_cash / Decimal(total_contracts))
+            if total_contracts > 0
+            else None
+        )
+
+        all_missing.update(ccy_missing)
+        if ccy_missing:
+            status = MetricStatus.PARTIAL
+            zero_losses_confirmed = False
+        elif complete_lot_count == 0:
+            status = MetricStatus.NOT_APPLICABLE
+            zero_losses_confirmed = False
+        else:
+            status = MetricStatus.OBSERVED
+            zero_losses_confirmed = loss_lots == 0
+
+        by_currency[currency] = {
+            "lot_count": complete_lot_count,
+            "winning_lots": win_lots,
+            "losing_lots": loss_lots,
+            "breakeven_lots": be_lots,
+            "winning_contracts": win_contracts,
+            "losing_contracts": loss_contracts,
+            "breakeven_contracts": be_contracts,
+            "excluded_open_contracts": excluded_open,
+            "avg_win_per_contract": avg_win,
+            "avg_loss_per_contract": avg_loss,
+            "payoff_ratio": payoff_ratio,
+            "expectancy_per_contract": expectancy,
+            "max_single_loss": quantize_money(max_single_loss) if max_single_loss is not None else None,
+            "zero_losses_confirmed": zero_losses_confirmed,
+            "disclaimer": _CASH_DISTRIBUTION_DISCLAIMER,
+            "status": status,
+            "missing": tuple(sorted(ccy_missing)),
+        }
+
+    if all_missing:
+        overall_status = MetricStatus.PARTIAL
+    elif not by_currency or all(item["status"] == MetricStatus.NOT_APPLICABLE for item in by_currency.values()):
+        overall_status = MetricStatus.NOT_APPLICABLE
+    else:
+        overall_status = MetricStatus.OBSERVED
+
+    return {
+        "by_currency": by_currency,
+        "disclaimer": _CASH_DISTRIBUTION_DISCLAIMER,
+        "status": overall_status,
+        "missing": tuple(sorted(all_missing)),
     }
 
 

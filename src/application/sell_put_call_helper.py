@@ -141,6 +141,7 @@ def _call_leg_from_required_data(
         delta=contract.delta,
         spread=spread,
         spread_ratio=spread_ratio,
+        remaining_trading_sessions=_safe_int(row.get("term_matched_rv_remaining_sessions")),
     )
 
 
@@ -188,6 +189,7 @@ def _put_leg_from_sell_put_row(row: dict[str, Any]) -> ComboYieldLeg | None:
         delta=_safe_float(row.get("delta")),
         spread=spread,
         spread_ratio=spread_ratio,
+        remaining_trading_sessions=_safe_int(row.get("term_matched_rv_remaining_sessions")),
     )
 
 
@@ -287,12 +289,18 @@ def _build_pair_row(
     multiplier = int(put_leg.multiplier)
     put_sell_fee = calc_futu_option_fee(put_leg.currency, put_leg.bid, contracts=1, multiplier=multiplier, is_sell=True)
     call_buy_fee = calc_futu_option_fee(call_leg.currency, call_leg.ask, contracts=1, multiplier=multiplier, is_sell=False)
+    remaining_sessions = (
+        put_leg.remaining_trading_sessions
+        if put_leg.remaining_trading_sessions is not None
+        else call_leg.remaining_trading_sessions
+    )
     metrics = compute_csp_lc_metrics(
         put_leg=put_leg,
         call_leg=call_leg,
         put_sell_fee=put_sell_fee,
         call_buy_fee=call_buy_fee,
         expected_move_iv=expected_move_iv,
+        remaining_trading_sessions=remaining_sessions,
         min_combo_notional_floor=min_combo_notional_floor,
     )
     risk = classify_sell_put_risk(metrics.put_otm_pct)
@@ -370,10 +378,15 @@ def _build_pair_row(
         "annualized_return": metrics.annualized_net_credit_yield,
         "expected_move_iv": metrics.expected_move_iv,
         "expected_move": metrics.expected_move,
+        "expected_move_time_basis": metrics.expected_move_time_basis,
         "call_payoff_multiple_at_1_5_sigma": metrics.call_payoff_multiple_at_1_5_sigma,
         "call_payoff_multiple_at_2_0_sigma": metrics.call_payoff_multiple_at_2_0_sigma,
         "scenario_score": metrics.scenario_score,
         "annualized_scenario_score": metrics.annualized_scenario_score,
+        "upside_only_scenario_score": metrics.upside_only_scenario_score,
+        "downside_pnl_at_1_sigma": metrics.downside_pnl_at_1_sigma,
+        "downside_pnl_at_2_sigma": metrics.downside_pnl_at_2_sigma,
+        "risk_tags": metrics.risk_tags,
         "put_otm_pct": metrics.put_otm_pct,
         "call_otm_pct": metrics.call_otm_pct,
         "put_assignment_margin_pct": round(float(put_assignment_margin_pct), 6) if put_assignment_margin_pct is not None else None,

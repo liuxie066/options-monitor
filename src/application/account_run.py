@@ -722,7 +722,12 @@ def run_one_account(
     )
 
     close_advice_cfg = (cfg.get("close_advice") or {}) if isinstance(cfg, dict) else {}
-    if not request.experience and bool(close_advice_cfg.get("enabled", False)):
+    core_risk_active = (
+        bool(close_advice_cfg.get("core_risk_enabled", True))
+        and (_has_open_short_call(prepared_option_context) or _has_open_short_put(prepared_option_context))
+        and request.close_advice_required_data_plan is not None
+    )
+    if not request.experience and (bool(close_advice_cfg.get("enabled", False)) or core_risk_active):
         try:
             prepared_portfolio = None
             t_stage = monotonic()

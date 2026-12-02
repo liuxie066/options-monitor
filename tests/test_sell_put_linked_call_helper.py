@@ -515,7 +515,8 @@ def test_combo_yield_selects_best_call_and_builds_rank_shadow(tmp_path: Path) ->
     assert shadow.loc[shadow["shadow_selected"], "call_contract_symbol"].tolist() == ["NVDA_C110"]
     assert shadow["rank_changed"].all()
     row = selected.iloc[0]
-    assert round(float(row["scenario_score"]), 4) > 0.03
+    assert round(float(row["upside_only_scenario_score"]), 4) > 0.03
+    assert float(row["scenario_score"]) < float(row["upside_only_scenario_score"])
     assert round(float(row["expected_move"]), 1) == 14.1
     assert int(row["call_candidate_count"]) == 2
     assert float(row["put_only_breakeven"]) < float(row["combo_breakeven"])

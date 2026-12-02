@@ -24,9 +24,16 @@ class InsuranceUnderwritingConfig:
     max_abs_delta: float | None = DEFAULT_MAX_ABS_DELTA
     min_strike_cost_multiplier: float = 1.02
     min_net_delivery_step_pct: float = DEFAULT_MIN_NET_DELIVERY_STEP_PCT
+    max_symbol_concentration_after: float | None = None
+    max_total_short_put_concentration_after: float | None = None
 
     def __post_init__(self) -> None:
         validate_max_abs_delta(self.max_abs_delta)
+        for field_name in ("max_symbol_concentration_after", "max_total_short_put_concentration_after"):
+            val = getattr(self, field_name)
+            if val is not None:
+                if isinstance(val, bool) or not isinstance(val, (int, float)) or not (0.0 < float(val) <= 1.0):
+                    raise ValueError(f"{field_name} must be within (0, 1]")
 
     @property
     def enabled(self) -> bool:
@@ -65,6 +72,8 @@ def evaluate_underwriting_candidate(
         min_iv_minus_rv=cfg.min_iv_minus_rv,
         max_spread_ratio=cfg.max_spread_ratio,
         max_abs_delta=cfg.max_abs_delta,
+        max_symbol_concentration_after=cfg.max_symbol_concentration_after,
+        max_total_short_put_concentration_after=cfg.max_total_short_put_concentration_after,
         require_earnings_evidence=True,
         reject_known_earnings=True,
     )
@@ -145,7 +154,15 @@ def rank_underwriting_candidates(
         if identity is not None and identity["template"] != f"{'csp' if mode_norm == 'put' else 'cc'}_baseline":
             raise ValueError("underwriting compatibility ranking requires a baseline template")
         if cfg is not None:
-            if identity is not None and {**identity["effective_parameters"], **identity["strike_inputs"]} != asdict(cfg):
+            cfg_canonical = {
+                k: v
+                for k, v in asdict(cfg).items()
+                if not (
+                    k in {"max_symbol_concentration_after", "max_total_short_put_concentration_after"}
+                    and v is None
+                )
+            }
+            if identity is not None and {**identity["effective_parameters"], **identity["strike_inputs"]} != cfg_canonical:
                 raise ValueError("underwriting config conflicts with strategy identity")
             payload.update(underwriting_fields(payload, mode=mode_norm, cfg=cfg))
         enriched.append(payload)

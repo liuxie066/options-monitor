@@ -16,6 +16,7 @@ from domain.domain.daily_decision_brief import (
     build_daily_brief_candidate_identity,
     daily_brief_compatible_digests,
     daily_brief_digest,
+    daily_brief_position_risk_alert_identities,
     daily_brief_roll_notification_identities,
     normalize_daily_decision_brief,
     normalize_persisted_daily_decision_brief,
@@ -3258,6 +3259,12 @@ def _validated_candidate_identity(identity: str, account: str, market: str) -> s
         if direction not in {"roll_up", "roll_down"} or not _SHA256_RE.fullmatch(digest):
             raise ValueError(f"candidate identity is incompatible: {identity!r}")
         return identity
+    if identity.startswith(f"position-risk-alert:v1:{account}:{market}:"):
+        suffix = identity.removeprefix(f"position-risk-alert:v1:{account}:{market}:")
+        parts = suffix.split(":")
+        if len(parts) != 3 or parts[0] not in {"warn", "red"} or not parts[1] or not _SHA256_RE.fullmatch(parts[2]):
+            raise ValueError(f"candidate identity is incompatible: {identity!r}")
+        return identity
     match = _CANDIDATE_IDENTITY_RE.fullmatch(identity)
     if not match or match.group("account") != account or match.group("market") != market:
         raise ValueError(f"candidate identity is incompatible: {identity!r}")
@@ -3393,9 +3400,11 @@ def _candidate_identity_set(brief: Mapping[str, Any] | None) -> set[str]:
         if isinstance(item, Mapping) and str(item.get("identity") or "").strip()
     }
     rolls = daily_brief_roll_notification_identities(brief)
+    risk_alerts = daily_brief_position_risk_alert_identities(brief)
     if identities:
-        return identities | rolls
+        return identities | rolls | risk_alerts
     identities.update(rolls)
+    identities.update(risk_alerts)
     for action in brief.get("actions") or []:
         if not isinstance(action, Mapping):
             continue

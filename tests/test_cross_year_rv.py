@@ -217,7 +217,7 @@ def test_real_quote_adapter_uses_only_mocked_calendar_and_qfq_operations(tmp_pat
         fake_futu = SimpleNamespace(
             KLType=SimpleNamespace(K_DAY="K_DAY"),
             AuType=SimpleNamespace(QFQ="qfq", HFQ="hfq"),
-            KL_FIELD=SimpleNamespace(DATE_TIME="1", CLOSE="3"),
+            KL_FIELD=SimpleNamespace(DATE_TIME="1", OPEN="2", HIGH="4", LOW="5", CLOSE="3"),
         )
     monkeypatch.setitem(sys.modules, "futu", fake_futu)
     fixture = CalendarQuoteFixture(market)
@@ -245,7 +245,11 @@ def test_real_quote_adapter_uses_only_mocked_calendar_and_qfq_operations(tmp_pat
     result = fetch(gateway, tmp_path, market=market)
     assert result.term_matched[JAN].status == "ok" and len(fixture.calendar_calls) == 2
     expected_autype = "qfq" if sdk_enums_available else "QFQ"
-    expected_fields = ["1", "3"] if sdk_enums_available else ["time_key", "close"]
+    expected_fields = (
+        ["1", "2", "4", "5", "3"]
+        if sdk_enums_available
+        else ["time_key", "open", "high", "low", "close"]
+    )
     assert fixture.history_calls and all(
         call["autype"] == expected_autype and call["ktype"] == "K_DAY" and call["fields"] == expected_fields
         for call in fixture.history_calls

@@ -333,7 +333,7 @@ def test_explicit_strike_outside_spot_policy_is_excluded_not_silently_filtered(
     mode, strike, reason_code
 ):
     prepared = _prepared(mode=mode, strike=strike)
-    result = _evaluate([_row(mode=mode, strike=strike)], prepared=prepared)
+    result = _evaluate([_row(mode=mode, strike=strike, bid=11.0, ask=11.10)], prepared=prepared)
     assert result["outcome"] == "none" and result["effective_filters"] == prepared.filters
     _assert_counts(result, matched=0, excluded=1, unassessed=0)
     assert result["exclusion_summary"] == [{"code": reason_code, "count": 1}]

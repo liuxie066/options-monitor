@@ -139,6 +139,17 @@ def load_portfolio_context(
                 )
             except Exception as exc:
                 ctx = {**ctx, "position_sizing_evidence": {"status": "unavailable", "warnings": [f"sizing_evidence_read_failed:{type(exc).__name__}"]}}
+        if runtime_config is not None:
+            from domain.domain.risk_capacity import normalize_cross_currency_fx_haircut_pct
+
+            risk_cap_cfg = runtime_config.get("risk_capacity") if isinstance(runtime_config.get("risk_capacity"), Mapping) else {}
+            acct_map = runtime_config.get("accounts") if isinstance(runtime_config.get("accounts"), Mapping) else {}
+            acct_cfg = acct_map.get(str(account or "").strip().lower()) if account else None
+            acct_risk_cap = acct_cfg.get("risk_capacity") if isinstance(acct_cfg, Mapping) and isinstance(acct_cfg.get("risk_capacity"), Mapping) else {}
+            raw_haircut = acct_risk_cap.get("cross_currency_fx_haircut_pct", risk_cap_cfg.get("cross_currency_fx_haircut_pct"))
+            haircut_pct = normalize_cross_currency_fx_haircut_pct(raw_haircut)
+            if haircut_pct > 0.0:
+                ctx = {**ctx, "cross_currency_fx_haircut_pct": haircut_pct}
         return ctx
     except Exception as e:
         log(f"[WARN] portfolio context not available: {e}")

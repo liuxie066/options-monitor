@@ -39,6 +39,7 @@ class CcLpMetrics:
     # (diagnostic only), NOT the SP+LC convention (spread notional / net credit).
     # Do not feed it into SP+LC-style max_combo_spread_ratio gates.
     combo_spread_ratio: float | None
+    risk_tags: dict[str, Any] | None = None
 
 
 def validate_cc_lp_pair(
@@ -148,6 +149,14 @@ def compute_cc_lp_metrics(
         combo_spread_ratio=(
             round(combo_spread_ratio, 6) if combo_spread_ratio is not None else None
         ),
+        risk_tags={
+            "structure": "cc_lp",
+            "gamma_sign": "mixed_short_call_long_put",
+            "vega_sign": "mixed",
+            "funding_leg_role": "short_call",
+            "protective_leg_role": "long_put",
+            "single_leg_unwind_prohibited": True,
+        },
     )
 
 

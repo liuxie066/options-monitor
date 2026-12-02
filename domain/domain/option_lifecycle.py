@@ -14,6 +14,7 @@ from domain.domain.lifecycle_timing import (
     INSTRUMENT_POLICY_SCHEMA,
     canonical_hash,
     derive_effective_lifecycle_timing,
+    instrument_policy_matches,
 )
 from domain.domain.lifecycle_allocation import (
     AllocationResolution,
@@ -508,6 +509,7 @@ __all__ = [
     "FINAL_STATUSES",
     "INSTRUMENT_POLICY_REGISTRY",
     "INSTRUMENT_POLICY_SCHEMA",
+    "instrument_policy_matches",
     "LIFECYCLE_CASE_SCHEMA",
     "LifecycleReadModel",
     "MARKET_TIMEZONES",

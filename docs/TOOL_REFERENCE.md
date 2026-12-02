@@ -146,6 +146,7 @@ CLI 对应 `./om option-performance report --basis cashflow|opening_cohort`。
 - `get_portfolio_context`
 - `portfolio_query`
 - `portfolio_assignment_scenario`
+- `portfolio_greeks_stress`（只读账户级组合 Greeks 1σ 归一化与 2D 压力网格；支持 `live_read` 与 `frozen_run`，对应 CLI `./om portfolio risk-grid`）
 - `portfolio_pnl_bridge`
 
 账户事实必须通过对应工具取得，保留账户、来源、币种和数据时间；不能用记忆、旧回答或自行推算补齐。

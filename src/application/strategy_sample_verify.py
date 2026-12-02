@@ -189,7 +189,26 @@ def _quantity(row, mode, contexts, converter, *, snapshot=None, fx_error=None):
     return capacity["max_new_contracts"], None
 
 
-def _decision_checks(decision, snapshot, contexts, rates, fx_error, checks):
+OPTIONAL_DIAGNOSTIC_METRIC_KEYS = frozenset(
+    {
+        "half_spread_cost",
+        "half_spread_cost_cny",
+        "quote_diagnostic_flags",
+        "quote_integrity_mode",
+    }
+)
+
+
+def _decision_checks(
+    decision,
+    snapshot,
+    contexts,
+    rates,
+    fx_error,
+    checks,
+    *,
+    re_evaluate_current_policy: bool = False,
+):
     cid, mode = decision["candidate_id"], decision["strategy_mode"]
     loc = f"candidate_decisions/{cid}"
     row, opening = opening_candidate_input(decision), decision["opening_decision"]
@@ -205,6 +224,11 @@ def _decision_checks(decision, snapshot, contexts, rates, fx_error, checks):
         return False
     _check(checks, "eligibility", loc, True, True)
     raw = {k: v for k, v in row.items() if k not in ("net_income_cny", "option_contract_point_value_cny")}
+    integrity_mode = (
+        "v2"
+        if re_evaluate_current_policy or row.get("quote_integrity_mode") == "v2"
+        else "legacy_v1"
+    )
     rejects = opening["rejects"]
     calculation_reject = bool(rejects) and all(
         r.get("stage") == STAGE_INPUT_NORMALIZATION
@@ -213,7 +237,13 @@ def _decision_checks(decision, snapshot, contexts, rates, fx_error, checks):
         for r in rejects
     )
     try:
-        metrics = calculate_metrics(raw, mode=mode, avg_cost=row.get("avg_cost"), exchange_rates=rates)
+        metrics = calculate_metrics(
+            raw,
+            mode=mode,
+            avg_cost=row.get("avg_cost"),
+            exchange_rates=rates,
+            quote_integrity_mode=integrity_mode,
+        )
     except CandidateCalculationError as exc:
         detail = exc.to_payload()
         if "opening_contract_status" not in row:
@@ -238,6 +268,8 @@ def _decision_checks(decision, snapshot, contexts, rates, fx_error, checks):
             _check(checks, "metrics", loc, reason=f"metric projection unavailable: {exc}")
             return True
     for name, value in metrics.items():
+        if name in OPTIONAL_DIAGNOSTIC_METRIC_KEYS and name not in row:
+            continue
         _check(checks, "metrics", loc + "/normalized_input/" + name, row.get(name, _MISSING), value)
     if (
         fx_error
@@ -248,7 +280,8 @@ def _decision_checks(decision, snapshot, contexts, rates, fx_error, checks):
     try:
         if row.get("insurance_underwriting_mode") != mode:
             raise ValueError("sealed underwriting input unavailable; prefilter/cash stage not reconstructed")
-        missing = sorted(set(metrics).union({"max_new_contracts", "net_income_cny"}) - row.keys())
+        required_metric_keys = set(metrics) - OPTIONAL_DIAGNOSTIC_METRIC_KEYS
+        missing = sorted(required_metric_keys.union({"max_new_contracts", "net_income_cny"}) - row.keys())
         if missing:
             raise ValueError("sealed filter inputs missing: " + ", ".join(missing))
         replay = evaluate_candidates([deepcopy(row)], strategy=strategy)["decisions"][0]["opening_decision"]
@@ -316,7 +349,13 @@ def _ranking_checks(snapshot, eligible, checks):
             _check(checks, "ranking", location, reason=str(exc))
 
 
-def verify_sample(*, base: Path, run_id: str, account: str) -> dict[str, Any]:
+def verify_sample(
+    *,
+    base: Path,
+    run_id: str,
+    account: str,
+    re_evaluate_current_policy: bool = False,
+) -> dict[str, Any]:
     """No providers, live state, current clock, writes, or implicit sample selection."""
     report = {
         "schema_version": 1,
@@ -363,7 +402,15 @@ def verify_sample(*, base: Path, run_id: str, account: str) -> dict[str, Any]:
         fx_error = str(exc)
     eligible = set()
     for decision in snapshot["candidate_decisions"]:
-        if _decision_checks(decision, snapshot, contexts, rates, fx_error, checks):
+        if _decision_checks(
+            decision,
+            snapshot,
+            contexts,
+            rates,
+            fx_error,
+            checks,
+            re_evaluate_current_policy=re_evaluate_current_policy,
+        ):
             eligible.add(decision["candidate_id"])
     _ranking_checks(snapshot, eligible, checks)
     return _finish(report)
@@ -374,8 +421,18 @@ def main(argv=None) -> int:
     parser.add_argument("--runtime-root", type=Path, required=True)
     parser.add_argument("--run-id", required=True)
     parser.add_argument("--account", required=True)
+    parser.add_argument(
+        "--re-evaluate-current-policy",
+        action="store_true",
+        help="re-evaluate sealed inputs under current v2 quote-integrity rules instead of original replay mode",
+    )
     args = parser.parse_args(argv)
-    report = verify_sample(base=args.runtime_root, run_id=args.run_id, account=args.account)
+    report = verify_sample(
+        base=args.runtime_root,
+        run_id=args.run_id,
+        account=args.account,
+        re_evaluate_current_policy=bool(args.re_evaluate_current_policy),
+    )
     print(json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False))
     return {MATCHED: 0, MISMATCHED: 1, INSUFFICIENT: 2}[report["status"]]
 

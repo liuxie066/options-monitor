@@ -12,14 +12,16 @@ from tests.test_bot_phase1 import _contract
 
 
 RETIRED = {"preview_notification", "portfolio_cash_bridge"}
+NON_CATALOG = {"portfolio_greeks_stress"}
 
 
 def test_bot_filter_preserves_the_public_registry_and_retained_tools():
     public = set(pure_read_tool_names())
     assert RETIRED <= public
-    assert set(bot_tools.available_read_tools()) == public - RETIRED
+    assert NON_CATALOG <= public
+    assert set(bot_tools.available_read_tools()) == public - RETIRED - NON_CATALOG
     stale_descriptions = bot_tools.tool_descriptions(tuple(sorted(public)))
-    assert {item["name"] for item in stale_descriptions} == public - RETIRED
+    assert {item["name"] for item in stale_descriptions} == public - RETIRED - NON_CATALOG
     assert bot_tools.is_active_bot_read_tool("not_registered") is False
 
 

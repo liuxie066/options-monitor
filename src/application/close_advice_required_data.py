@@ -290,7 +290,10 @@ def build_close_advice_required_data_plan(
             else {}
         )
         enabled = bool(close_cfg.get("enabled", False))
-        if not enabled:
+        core_risk_allowed = bool(close_cfg.get("core_risk_enabled", True))
+        plugin_state = position_advice_plugin_status(config) if enabled else "disabled"
+        effective_stop_profit = enabled and plugin_state == "available"
+        if not enabled and not core_risk_allowed:
             accounts[account] = {
                 "close_advice_enabled": False,
                 "status": "not_applicable",
@@ -298,7 +301,7 @@ def build_close_advice_required_data_plan(
                 "planning_errors": [],
             }
             continue
-        if position_advice_plugin_status(config) != "available":
+        if enabled and not effective_stop_profit and not core_risk_allowed:
             accounts[account] = {
                 "close_advice_enabled": True, "status": "unavailable", "requirements": [],
                 "planning_errors": [{"reason": "position_advice_plugin_unavailable",
@@ -306,6 +309,14 @@ def build_close_advice_required_data_plan(
             }
             continue
         if account in unavailable:
+            if not enabled:
+                accounts[account] = {
+                    "close_advice_enabled": False,
+                    "status": "not_applicable",
+                    "requirements": [],
+                    "planning_errors": [],
+                }
+                continue
             accounts[account] = {
                 "close_advice_enabled": True,
                 "status": "unavailable",
@@ -356,6 +367,16 @@ def build_close_advice_required_data_plan(
                 or (expected_broker and normalize_broker(position.get("broker")) != expected_broker)):
                 raise CloseAdviceRequiredDataPlanError("manual position identity/account/broker mismatch")
             positions.append(dict(position))
+        if not enabled and not any(
+            str(pos.get("side") or "").strip().lower() == "short" for pos in positions
+        ):
+            accounts[account] = {
+                "close_advice_enabled": False,
+                "status": "not_applicable",
+                "requirements": [],
+                "planning_errors": [],
+            }
+            continue
         seen_positions: set[str] = set()
         for position in positions:
             position_key = advice_position_key(position)
@@ -390,8 +411,11 @@ def build_close_advice_required_data_plan(
                 ).date()
             except ValueError:
                 expiration_date = None
-            if expiration_date is None or expiration_date <= as_of_date:
+            if expiration_date is None or expiration_date < as_of_date:
                 continue
+            is_expiry_day = expiration_date == as_of_date
+            core_risk_only = is_expiry_day or (not effective_stop_profit)
+            allow_roll_here = include_roll_candidates and effective_stop_profit and not is_expiry_day
             if not (position_key and symbol and option_type in {"put", "call"} and strike):
                 errors.append(
                     {
@@ -407,7 +431,7 @@ def build_close_advice_required_data_plan(
                 symbol=symbol,
                 account_config=config,
                 base_config=base_config,
-                roll_option_type=option_type if include_roll_candidates else None,
+                roll_option_type=option_type if allow_roll_here else None,
             )
             quote_key = "|".join(
                 contract_key(
@@ -448,8 +472,10 @@ def build_close_advice_required_data_plan(
                     "ready" if binding_error is None else "unavailable"
                 ),
             }
+            if core_risk_only:
+                requirement["requirement_purpose"] = "core_risk_only"
             if binding is not None:
-                if include_roll_candidates:
+                if allow_roll_here:
                     max_dte = binding.pop("roll_max_dte")
                     requirement["roll_scope"] = {
                         "max_dte": max_dte,
@@ -475,12 +501,18 @@ def build_close_advice_required_data_plan(
                         "requirement_id": requirement["requirement_id"],
                     }
                 )
-        accounts[account] = {
-            "close_advice_enabled": True,
+        account_entry: dict[str, Any] = {
+            "close_advice_enabled": enabled,
             "status": "ready",
             "requirements": requirements,
             "planning_errors": errors,
         }
+        if not effective_stop_profit:
+            account_entry["stop_profit_enabled"] = False
+            account_entry["core_risk_enabled"] = True
+            if enabled and plugin_state != "available":
+                account_entry["stop_profit_plugin_status"] = plugin_state
+        accounts[account] = account_entry
 
     payload = {
         "schema_version": CLOSE_ADVICE_REQUIRED_DATA_PLAN_SCHEMA,
@@ -565,6 +597,8 @@ def finalize_close_advice_required_data_plan(
             continue
         item = deepcopy(dict(raw))
         enabled = bool(item.get("close_advice_enabled", False))
+        core_risk_enabled = bool(item.get("core_risk_enabled", False))
+        any_enabled = enabled or core_risk_enabled
         requirements = [
             dict(requirement)
             for requirement in list(item.get("requirements") or [])
@@ -583,7 +617,7 @@ def finalize_close_advice_required_data_plan(
                 str(value.get("quote_key") or ""),
             )
         )
-        if not enabled:
+        if not any_enabled:
             status = "not_applicable"
             requirements = []
             errors = []
@@ -593,12 +627,19 @@ def finalize_close_advice_required_data_plan(
             status = "partial"
         else:
             status = "ready"
-        accounts[account] = {
+        finalized_account: dict[str, Any] = {
             "close_advice_enabled": enabled,
             "status": status,
             "requirements": requirements,
             "planning_errors": errors,
         }
+        if "stop_profit_enabled" in item:
+            finalized_account["stop_profit_enabled"] = bool(item.get("stop_profit_enabled"))
+        if "core_risk_enabled" in item:
+            finalized_account["core_risk_enabled"] = core_risk_enabled
+        if item.get("stop_profit_plugin_status") is not None:
+            finalized_account["stop_profit_plugin_status"] = str(item["stop_profit_plugin_status"])
+        accounts[account] = finalized_account
 
     eligible = [
         item for item in accounts.values() if item["status"] != "not_applicable"

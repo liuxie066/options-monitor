@@ -74,6 +74,7 @@ def test_portfolio_tools_share_one_pure_read_toolset() -> None:
         "portfolio_pnl_bridge",
         "portfolio_cash_bridge",
         "portfolio_assignment_scenario",
+        "portfolio_greeks_stress",
     )
 
 

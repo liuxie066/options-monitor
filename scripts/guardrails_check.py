@@ -451,6 +451,15 @@ def check_runtime_entry_wording(
         if not is_doc_file(path):
             continue
         for idx, line in enumerate(line_reader(path), start=1):
+            if _has_forbidden_delta_win_rate_claim(line):
+                issues.append(
+                    Violation(
+                        path.relative_to(ROOT),
+                        idx,
+                        "forbidden wording equating 1-|Delta| with win rate",
+                        line,
+                    )
+                )
             lowered = line.lower()
             if not any(marker in lowered for marker in FORBIDDEN_CONFIG_MARKERS):
                 continue
@@ -467,6 +476,23 @@ def check_runtime_entry_wording(
                 )
             )
     return issues
+
+
+_DELTA_WIN_RATE_RE = re.compile(r"1\s*-\s*(?:\|\s*delta\s*\||abs\(\s*delta\s*\))", re.IGNORECASE)
+_WIN_RATE_CLAIM_TERMS = ("胜率", "win rate", "win_rate")
+
+
+def _has_forbidden_delta_win_rate_claim(line: str) -> bool:
+    lowered = line.lower()
+    if not _DELTA_WIN_RATE_RE.search(lowered):
+        return False
+    if not any(term in lowered for term in _WIN_RATE_CLAIM_TERMS):
+        return False
+    if any(term in lowered for term in NEGATION_TERMS) or any(
+        term in lowered for term in ("不能", "不得", "不可", "≠", "!=", "不是", "不代表", "非", "切勿", "严禁")
+    ):
+        return False
+    return True
 
 
 def check_runtime_config_tracking(files: list[Path]) -> list[Violation]:
