@@ -638,21 +638,44 @@ def build_lifecycle_read_models_from_resolved_account(
     return output
 
 
-def build_lifecycle_case_read_model_from_resolved_facts(
+_NON_ACTIONABLE_REASON_STATES = frozenset(
+    {
+        "cause_pending",
+        "partially_resolved",
+        "needs_review",
+        "conflict",
+    }
+)
+_PERSISTED_OVERRIDE_STATES = frozenset({"needs_review", "conflict"})
+
+
+def _non_empty_reason_codes(values: Any) -> list[str]:
+    return [
+        str(item)
+        for item in values or ()
+        if str(item or "").strip()
+    ]
+
+
+def _sorted_non_empty_field(
+    items: Iterable[Mapping[str, Any]],
+    field_name: str,
+) -> list[str]:
+    values = []
+    for item in items:
+        text = str(item.get(field_name) or "").strip()
+        if text:
+            values.append(text)
+    return sorted(values)
+
+
+def _resolve_case_target_quantities(
     *,
-    lifecycle_case: dict[str, Any],
-    case_resolution: dict[str, Any],
-    generation_token: dict[str, Any],
+    lifecycle_case: Mapping[str, Any],
     allocations: list[dict[str, Any]],
-    trade_events: list[dict[str, Any]],
-    timing_policy: dict[str, Any] | None,
     position_lot_fields_by_id: dict[str, dict[str, Any]],
     void_event_ids: tuple[str, ...] | list[str],
-    now_ms: int | None,
-) -> dict[str, Any]:
-    case_id = str(lifecycle_case.get("case_id") or "").strip()
-    if not case_id or str(case_resolution.get("case_id") or "") != case_id:
-        raise LifecycleCaseDataError("lifecycle_case_resolution_mismatch")
+) -> tuple[dict[str, int], bool]:
     try:
         target_manifest = {
             str(key): int(value)
@@ -680,55 +703,88 @@ def build_lifecycle_case_read_model_from_resolved_facts(
         raise LifecycleCaseDataError(
             "lifecycle_case_quantity_invalid"
         ) from exc
+    return target_manifest, quantity_drift
 
+
+def _derive_case_effective_timing(
+    *,
+    lifecycle_case: Mapping[str, Any],
+    case_resolution: Mapping[str, Any],
+    timing_policy: dict[str, Any] | None,
+) -> tuple[list[dict[str, Any]], dict[str, Any] | None, str | None]:
     anchor_facts = [
         dict(item)
         for item in case_resolution.get("anchor_facts") or []
         if isinstance(item, Mapping)
     ]
-    effective_timing: dict[str, Any] | None = None
-    timing_error: str | None = None
-    if timing_policy is not None and anchor_facts:
-        try:
-            effective_timing = derive_effective_lifecycle_timing(
-                policy=timing_policy,
-                expiration_ymd=str(lifecycle_case.get("expiration_ymd") or "") or None,
-                option_close_evidence=[
-                    {
-                        "evidence_type": "option_zero_price_close",
-                        "received_at_ms": item.get("received_at_ms"),
-                    }
-                    for item in anchor_facts
-                ],
-            )
-        except (TypeError, ValueError, OverflowError) as exc:
-            timing_error = str(exc)
+    if timing_policy is None or not anchor_facts:
+        return anchor_facts, None, None
+    try:
+        effective_timing = derive_effective_lifecycle_timing(
+            policy=timing_policy,
+            expiration_ymd=str(lifecycle_case.get("expiration_ymd") or "") or None,
+            option_close_evidence=[
+                {
+                    "evidence_type": "option_zero_price_close",
+                    "received_at_ms": item.get("received_at_ms"),
+                }
+                for item in anchor_facts
+            ],
+        )
+    except (TypeError, ValueError, OverflowError) as exc:
+        return anchor_facts, None, str(exc)
+    return anchor_facts, effective_timing, None
 
-    persisted_status = str(
-        lifecycle_case.get("status") or ""
-    ).strip().lower()
-    summary = (
-        dict(lifecycle_case.get("derived_summary") or {})
-        if isinstance(lifecycle_case.get("derived_summary"), dict)
-        else {}
-    )
+
+def _collect_case_conflict_reasons(
+    *,
+    case_resolution: Mapping[str, Any],
+    persisted_status: str,
+    summary: Mapping[str, Any],
+    timing_error: str | None,
+) -> tuple[str, ...]:
     conflict_reasons = set(
-        str(item)
-        for item in case_resolution.get("reason_codes") or []
-        if str(item or "").strip()
+        _non_empty_reason_codes(case_resolution.get("reason_codes"))
     )
     if persisted_status == "conflict":
         conflict_reasons.update(
-            str(item)
-            for item in summary.get("lifecycle_reason_codes") or []
-            if str(item or "").strip()
+            _non_empty_reason_codes(summary.get("lifecycle_reason_codes"))
         )
     if timing_error and case_resolution.get("status") in {"direct", "bridged"}:
         conflict_reasons.add("lifecycle_effective_timing_invalid")
+    return tuple(sorted(conflict_reasons))
 
+
+def _derive_case_read_model(
+    *,
+    lifecycle_case: Mapping[str, Any],
+    case_resolution: Mapping[str, Any],
+    target_manifest: dict[str, int],
+    allocations: list[dict[str, Any]],
+    trade_events: list[dict[str, Any]],
+    void_event_ids: tuple[str, ...] | list[str],
+    now_ms: int | None,
+    conflict_reason_codes: tuple[str, ...],
+    quantity_drift: bool,
+    effective_timing: dict[str, Any] | None,
+    timing_policy: dict[str, Any] | None,
+) -> tuple[dict[str, int], LifecycleReadModel]:
     try:
         pending_close = pending_close_quantities(
-            allocations, trade_events, void_event_ids=void_event_ids,
+            allocations,
+            trade_events,
+            void_event_ids=void_event_ids,
+        )
+        observation_start_raw = lifecycle_case.get("observation_start_ms")
+        observation_start_ms_override = (
+            int(observation_start_raw)
+            if observation_start_raw is not None
+            else None
+        )
+        deadline_source = effective_timing or timing_policy or {}
+        deadline_raw = deadline_source.get("settlement_deadline_ms")
+        pending_until_ms_override = (
+            int(deadline_raw) if deadline_raw is not None else None
         )
         read_model = derive_lifecycle_read_model(
             expiration_ymd=str(lifecycle_case.get("expiration_ymd") or ""),
@@ -745,78 +801,233 @@ def build_lifecycle_case_read_model_from_resolved_facts(
                 case_resolution.get("effective_reservations_by_lot") or {}
             ),
             now_ms=now_ms,
-            conflict_reason_codes=tuple(sorted(conflict_reasons)),
+            conflict_reason_codes=conflict_reason_codes,
             quantity_drift=quantity_drift,
-            observation_start_ms_override=(
-                int(lifecycle_case["observation_start_ms"])
-                if lifecycle_case.get("observation_start_ms") is not None
-                else None
-            ),
-            pending_until_ms_override=(
-                int(
-                    (effective_timing or timing_policy or {}).get(
-                        "settlement_deadline_ms"
-                    )
-                )
-                if (effective_timing or timing_policy or {}).get(
-                    "settlement_deadline_ms"
-                )
-                is not None
-                else None
-            ),
+            observation_start_ms_override=observation_start_ms_override,
+            pending_until_ms_override=pending_until_ms_override,
         )
     except (TypeError, ValueError, OverflowError) as exc:
         raise LifecycleCaseDataError(
             "lifecycle_case_read_model_invalid"
         ) from exc
+    return pending_close, read_model
 
+
+def _determine_case_evidence_status(
+    *,
+    read_model: LifecycleReadModel,
+    case_resolution: Mapping[str, Any],
+    pending_close: Mapping[str, int],
+    has_effective_allocations: bool,
+) -> str:
+    anchor_status = str(case_resolution.get("status") or "missing")
+    if read_model.lifecycle_state == "conflict":
+        return "conflict"
+    if anchor_status in {"direct", "bridged"} and any(
+        read_model.reserved_contracts_by_lot.values()
+    ):
+        return "closure_observed_cause_pending"
+    if pending_close:
+        return "closure_observed_cause_pending"
+    if anchor_status == "missing" and not has_effective_allocations:
+        return "missing"
+    if any(read_model.remaining_contracts_by_lot.values()):
+        return "partial"
+    return "complete"
+
+
+def _apply_persisted_reason_overrides(
+    *,
+    read_model: LifecycleReadModel,
+    persisted_status: str,
+    summary: Mapping[str, Any],
+) -> tuple[str, list[str], str | None, bool]:
+    persisted_reason_state = str(
+        summary.get("reason_state") or ""
+    ).strip().lower()
+    if (
+        persisted_status in _PERSISTED_OVERRIDE_STATES
+        and persisted_reason_state in _PERSISTED_OVERRIDE_STATES
+    ):
+        effective_reason_state = persisted_reason_state
+    else:
+        effective_reason_state = read_model.reason_state
+
+    reason_codes = sorted(
+        {
+            *read_model.lifecycle_reason_codes,
+            *_non_empty_reason_codes(summary.get("lifecycle_reason_codes")),
+        }
+    )
+    persisted_close_reason = (
+        str(summary.get("close_reason") or "").strip()
+        if effective_reason_state in _PERSISTED_OVERRIDE_STATES
+        else ""
+    )
+    close_reason = persisted_close_reason or read_model.close_reason
+    actionable = (
+        read_model.actionable
+        and effective_reason_state not in _NON_ACTIONABLE_REASON_STATES
+    )
+    return effective_reason_state, reason_codes, close_reason, actionable
+
+
+def _case_timing_output_fields(
+    *,
+    effective_timing: dict[str, Any] | None,
+    timing_policy: dict[str, Any] | None,
+    timing_error: str | None,
+) -> dict[str, Any]:
+    if effective_timing is not None:
+        return {
+            "pairing_until_ms": int(effective_timing["pairing_until_ms"]),
+            "review_after_ms": int(effective_timing["review_after_ms"]),
+            "first_option_close_received_at_ms": int(
+                effective_timing["first_option_close_received_at_ms"]
+            ),
+            "last_option_close_received_at_ms": int(
+                effective_timing["last_option_close_received_at_ms"]
+            ),
+            "timing_policy_hash": str(effective_timing["timing_policy_hash"]),
+            "timing_error": timing_error,
+        }
+    return {
+        "pairing_until_ms": None,
+        "review_after_ms": None,
+        "first_option_close_received_at_ms": None,
+        "last_option_close_received_at_ms": None,
+        "timing_policy_hash": (
+            canonical_hash(timing_policy)
+            if timing_policy is not None
+            else None
+        ),
+        "timing_error": timing_error,
+    }
+
+
+def _collect_case_reference_ids(
+    *,
+    allocations: list[dict[str, Any]],
+    anchor_facts: list[dict[str, Any]],
+    void_event_ids: tuple[str, ...] | list[str],
+    has_reserved_contracts: bool,
+) -> tuple[bool, dict[str, list[str]]]:
+    void_event_id_set = set(void_event_ids)
     effective_allocations = [
         item
         for item in allocations
         if not bool(item.get("voided"))
         and str(item.get("canonical_terminal_event_id") or "").strip()
-        not in set(void_event_ids)
+        not in void_event_id_set
     ]
-    anchor_status = str(case_resolution.get("status") or "missing")
-    if read_model.lifecycle_state == "conflict":
-        evidence_status = "conflict"
-    elif anchor_status in {"direct", "bridged"} and any(
-        read_model.reserved_contracts_by_lot.values()
-    ):
-        evidence_status = "closure_observed_cause_pending"
-    elif pending_close:
-        evidence_status = "closure_observed_cause_pending"
-    elif anchor_status == "missing" and not effective_allocations:
-        evidence_status = "missing"
-    elif any(read_model.remaining_contracts_by_lot.values()):
-        evidence_status = "partial"
-    else:
-        evidence_status = "complete"
-
-    persisted_reason_state = str(
-        summary.get("reason_state") or ""
-    ).strip().lower()
-    effective_reason_state = (
-        persisted_reason_state
-        if persisted_status in {"needs_review", "conflict"}
-        and persisted_reason_state in {"needs_review", "conflict"}
-        else read_model.reason_state
-    )
-    effective_reason_codes = sorted(
+    voided_terminal_event_ids = sorted(
         {
-            *read_model.lifecycle_reason_codes,
-            *(
-                str(item)
-                for item in summary.get("lifecycle_reason_codes") or []
-                if str(item or "").strip()
-            ),
+            event_id
+            for item in allocations
+            if (
+                event_id := str(
+                    item.get("canonical_terminal_event_id") or ""
+                ).strip()
+            )
+            in void_event_id_set
         }
     )
-    effective_close_reason = (
-        str(summary.get("close_reason") or "").strip()
-        if effective_reason_state in {"needs_review", "conflict"}
-        else ""
-    ) or read_model.close_reason
+    reservation_evidence_ids = (
+        _sorted_non_empty_field(anchor_facts, "source_owner_evidence_id")
+        if has_reserved_contracts
+        else []
+    )
+    return bool(effective_allocations), {
+        "terminal_event_ids": _sorted_non_empty_field(
+            effective_allocations,
+            "canonical_terminal_event_id",
+        ),
+        "allocation_ids": _sorted_non_empty_field(
+            effective_allocations,
+            "allocation_id",
+        ),
+        "voided_terminal_event_ids": voided_terminal_event_ids,
+        "reservation_evidence_ids": reservation_evidence_ids,
+    }
+
+
+def build_lifecycle_case_read_model_from_resolved_facts(
+    *,
+    lifecycle_case: dict[str, Any],
+    case_resolution: dict[str, Any],
+    generation_token: dict[str, Any],
+    allocations: list[dict[str, Any]],
+    trade_events: list[dict[str, Any]],
+    timing_policy: dict[str, Any] | None,
+    position_lot_fields_by_id: dict[str, dict[str, Any]],
+    void_event_ids: tuple[str, ...] | list[str],
+    now_ms: int | None,
+) -> dict[str, Any]:
+    case_id = str(lifecycle_case.get("case_id") or "").strip()
+    if not case_id or str(case_resolution.get("case_id") or "") != case_id:
+        raise LifecycleCaseDataError("lifecycle_case_resolution_mismatch")
+    target_manifest, quantity_drift = _resolve_case_target_quantities(
+        lifecycle_case=lifecycle_case,
+        allocations=allocations,
+        position_lot_fields_by_id=position_lot_fields_by_id,
+        void_event_ids=void_event_ids,
+    )
+    anchor_facts, effective_timing, timing_error = _derive_case_effective_timing(
+        lifecycle_case=lifecycle_case,
+        case_resolution=case_resolution,
+        timing_policy=timing_policy,
+    )
+    persisted_status = str(lifecycle_case.get("status") or "").strip().lower()
+    raw_summary = lifecycle_case.get("derived_summary")
+    summary = dict(raw_summary) if isinstance(raw_summary, dict) else {}
+    conflict_reasons = _collect_case_conflict_reasons(
+        case_resolution=case_resolution,
+        persisted_status=persisted_status,
+        summary=summary,
+        timing_error=timing_error,
+    )
+    pending_close, read_model = _derive_case_read_model(
+        lifecycle_case=lifecycle_case,
+        case_resolution=case_resolution,
+        target_manifest=target_manifest,
+        allocations=allocations,
+        trade_events=trade_events,
+        void_event_ids=void_event_ids,
+        now_ms=now_ms,
+        conflict_reason_codes=conflict_reasons,
+        quantity_drift=quantity_drift,
+        effective_timing=effective_timing,
+        timing_policy=timing_policy,
+    )
+    has_effective_allocations, reference_ids = _collect_case_reference_ids(
+        allocations=allocations,
+        anchor_facts=anchor_facts,
+        void_event_ids=void_event_ids,
+        has_reserved_contracts=any(
+            read_model.reserved_contracts_by_lot.values()
+        ),
+    )
+    evidence_status = _determine_case_evidence_status(
+        read_model=read_model,
+        case_resolution=case_resolution,
+        pending_close=pending_close,
+        has_effective_allocations=has_effective_allocations,
+    )
+    (
+        effective_reason_state,
+        effective_reason_codes,
+        effective_close_reason,
+        actionable,
+    ) = _apply_persisted_reason_overrides(
+        read_model=read_model,
+        persisted_status=persisted_status,
+        summary=summary,
+    )
+    timing_fields = _case_timing_output_fields(
+        effective_timing=effective_timing,
+        timing_policy=timing_policy,
+        timing_error=timing_error,
+    )
     return {
         "schema_version": "option_lifecycle_read_model.v3",
         "lifecycle_state": read_model.lifecycle_state,
@@ -825,41 +1036,8 @@ def build_lifecycle_case_read_model_from_resolved_facts(
         "lifecycle_reason_codes": effective_reason_codes,
         "observation_start_ms": read_model.observation_start_ms,
         "pending_until_ms": read_model.pending_until_ms,
-        "pairing_until_ms": (
-            int(effective_timing["pairing_until_ms"])
-            if effective_timing is not None
-            else None
-        ),
-        "review_after_ms": (
-            int(effective_timing["review_after_ms"])
-            if effective_timing is not None
-            else None
-        ),
-        "first_option_close_received_at_ms": (
-            int(effective_timing["first_option_close_received_at_ms"])
-            if effective_timing is not None
-            else None
-        ),
-        "last_option_close_received_at_ms": (
-            int(effective_timing["last_option_close_received_at_ms"])
-            if effective_timing is not None
-            else None
-        ),
-        "timing_policy_hash": (
-            str(effective_timing["timing_policy_hash"])
-            if effective_timing is not None
-            else (
-                canonical_hash(timing_policy)
-                if timing_policy is not None
-                else None
-            )
-        ),
-        "timing_error": timing_error,
-        "terminal_event_ids": sorted(
-            str(item.get("canonical_terminal_event_id") or "").strip()
-            for item in effective_allocations
-            if str(item.get("canonical_terminal_event_id") or "").strip()
-        ),
+        **timing_fields,
+        "terminal_event_ids": reference_ids["terminal_event_ids"],
         "target_contracts_by_lot": target_manifest,
         "resolved_contracts_by_lot": read_model.resolved_contracts_by_lot,
         "remaining_contracts_by_lot": read_model.remaining_contracts_by_lot,
@@ -871,39 +1049,14 @@ def build_lifecycle_case_read_model_from_resolved_facts(
         "closure_fact": read_model.closure_fact,
         "reason_state": effective_reason_state,
         "close_reason": effective_close_reason,
-        "allocation_ids": sorted(
-            str(item.get("allocation_id") or "").strip()
-            for item in effective_allocations
-            if str(item.get("allocation_id") or "").strip()
-        ),
-        "voided_terminal_event_ids": sorted(
-            {
-                str(item.get("canonical_terminal_event_id") or "").strip()
-                for item in allocations
-                if str(item.get("canonical_terminal_event_id") or "").strip()
-                in set(void_event_ids)
-            }
-        ),
-        "reservation_evidence_ids": sorted(
-            str(item.get("source_owner_evidence_id") or "").strip()
-            for item in anchor_facts
-            if str(item.get("source_owner_evidence_id") or "").strip()
-            and any(read_model.reserved_contracts_by_lot.values())
-        ),
+        "allocation_ids": reference_ids["allocation_ids"],
+        "voided_terminal_event_ids": reference_ids["voided_terminal_event_ids"],
+        "reservation_evidence_ids": reference_ids["reservation_evidence_ids"],
         "orphan_evidence_ids": [],
         "lifecycle_generation_token": str(
             generation_token.get("generation_token") or ""
         ),
-        "actionable": (
-            read_model.actionable
-            and effective_reason_state
-            not in {
-                "cause_pending",
-                "partially_resolved",
-                "needs_review",
-                "conflict",
-            }
-        ),
+        "actionable": actionable,
     }
 
 

@@ -7,6 +7,15 @@ from typing import Any
 import pytest
 
 from domain.domain.ledger import ContractKey, TradeEvent
+from domain.domain.lifecycle_allocation import (
+    allocation_id_for,
+    terminal_event_id_for,
+)
+from domain.domain.lifecycle_timing import PAIRING_WINDOW_MS, canonical_hash
+from domain.domain.option_lifecycle import (
+    LifecycleCaseDataError,
+    build_lifecycle_case_read_model_from_resolved_facts,
+)
 from src.application.ledger.lifecycle_overlay import (
     LifecycleOverlayContractError,
     advance_direct_lifecycle_anchor_resolution,
@@ -601,3 +610,543 @@ def test_resolve_lifecycle_account_rows_keeps_a_repaired_close_allocation() -> N
     assert case_resolution["reason_codes"] == []
     assert case_resolution["requested_reservations_by_lot"] == {}
     assert case_resolution["effective_reservations_by_lot"] == {}
+
+
+def _valid_timing_policy(
+    *,
+    case_id: str = "case-1",
+    settlement_deadline_ms: int = 1_800_200_000_000,
+) -> dict[str, Any]:
+    return {
+        "policy_schema": "lifecycle_timing_policy.v1",
+        "case_id": case_id,
+        "market": "US",
+        "settlement_style": "physical",
+        "last_trade_cutoff_ms": 1_800_000_000_000,
+        "last_trade_cutoff_source": "broker_contract_metadata",
+        "settlement_deadline_ms": settlement_deadline_ms,
+    }
+
+
+def _read_model_case(
+    *,
+    case_id: str = "case-1",
+    manifest: dict[str, int] | None = None,
+    status: str = "waiting_settlement_evidence",
+    observation_start_ms: int = 1_800_000_000_000,
+    derived_summary: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "case_id": case_id,
+        "market": "US",
+        "symbol": "NVDA",
+        "expiration_ymd": EXPIRATION_YMD,
+        "target_contracts_by_lot": dict(manifest or {"lot-1": 2}),
+        "observation_start_ms": observation_start_ms,
+        "status": status,
+    }
+    if derived_summary is not None:
+        payload["derived_summary"] = derived_summary
+    return payload
+
+
+def _valid_allocation(
+    *,
+    case_id: str = "case-1",
+    evidence_id: str = "ev-1",
+    target_lot_id: str = "lot-1",
+    terminal_type: str = "assignment",
+    contracts_allocated: int = 1,
+    voided: bool = False,
+) -> dict[str, Any]:
+    allocation_id = allocation_id_for(
+        case_id=case_id,
+        evidence_id=evidence_id,
+        target_lot_id=target_lot_id,
+    )
+    event_id = terminal_event_id_for(
+        case_id=case_id,
+        evidence_id=evidence_id,
+        target_lot_id=target_lot_id,
+        terminal_type=terminal_type,
+        contracts_allocated=contracts_allocated,
+    )
+    row: dict[str, Any] = {
+        "allocation_id": allocation_id,
+        "case_id": case_id,
+        "evidence_id": evidence_id,
+        "target_lot_id": target_lot_id,
+        "terminal_type": terminal_type,
+        "canonical_terminal_event_id": event_id,
+        "contracts_allocated": contracts_allocated,
+    }
+    if voided:
+        row["voided"] = True
+    return row
+
+
+@pytest.mark.parametrize("anchor_status", ["direct", "bridged"])
+def test_read_model_from_resolved_facts_direct_and_bridged_anchor(
+    anchor_status: str,
+) -> None:
+    policy = _valid_timing_policy()
+    received_ms = 1_800_000_000_500
+    model = build_lifecycle_case_read_model_from_resolved_facts(
+        lifecycle_case=_read_model_case(manifest={"lot-1": 2}),
+        case_resolution={
+            "case_id": "case-1",
+            "status": anchor_status,
+            "reason_codes": [],
+            "effective_reservations_by_lot": {"lot-1": 2},
+            "anchor_facts": [
+                {
+                    "source_owner_evidence_id": "ev-b",
+                    "received_at_ms": received_ms + 500,
+                },
+                {
+                    "source_owner_evidence_id": "ev-a",
+                    "received_at_ms": received_ms,
+                },
+            ],
+        },
+        generation_token={"generation_token": "gen-1"},
+        allocations=[],
+        trade_events=[],
+        timing_policy=policy,
+        position_lot_fields_by_id={"lot-1": {"contracts_open": 2}},
+        void_event_ids=(),
+        now_ms=1_800_010_000_000,
+    )
+
+    assert model["schema_version"] == "option_lifecycle_read_model.v3"
+    assert model["lifecycle_state"] == "settlement_pending"
+    assert model["lifecycle_evidence_status"] == "closure_observed_cause_pending"
+    assert model["reason_state"] == "cause_pending"
+    assert model["closure_fact"] == "option_leg_closed"
+    assert model["close_reason"] is None
+    assert model["actionable"] is False
+    assert model["first_option_close_received_at_ms"] == received_ms
+    assert model["last_option_close_received_at_ms"] == received_ms + 500
+    assert model["pairing_until_ms"] == received_ms + PAIRING_WINDOW_MS
+    assert model["review_after_ms"] == received_ms + PAIRING_WINDOW_MS
+    assert model["pending_until_ms"] == policy["settlement_deadline_ms"]
+    assert model["timing_policy_hash"] == canonical_hash(policy)
+    assert model["timing_error"] is None
+    assert model["reservation_evidence_ids"] == ["ev-a", "ev-b"]
+    assert model["lifecycle_generation_token"] == "gen-1"
+
+
+def test_read_model_from_resolved_facts_missing_anchor_and_hash_fallback() -> None:
+    policy = _valid_timing_policy()
+    model = build_lifecycle_case_read_model_from_resolved_facts(
+        lifecycle_case=_read_model_case(manifest={"lot-1": 1}),
+        case_resolution={
+            "case_id": "case-1",
+            "status": "missing",
+            "reason_codes": [],
+            "effective_reservations_by_lot": {},
+            "anchor_facts": [],
+        },
+        generation_token={"generation_token": "gen-missing"},
+        allocations=[],
+        trade_events=[],
+        timing_policy=policy,
+        position_lot_fields_by_id={"lot-1": {"contracts_open": 1}},
+        void_event_ids=(),
+        now_ms=1_799_000_000_000,
+    )
+
+    assert model["lifecycle_state"] == "open"
+    assert model["lifecycle_evidence_status"] == "missing"
+    assert model["reason_state"] == "not_started"
+    assert model["closure_fact"] == "open"
+    assert model["actionable"] is True
+    assert model["pairing_until_ms"] is None
+    assert model["review_after_ms"] is None
+    assert model["first_option_close_received_at_ms"] is None
+    assert model["last_option_close_received_at_ms"] is None
+    assert model["timing_policy_hash"] == canonical_hash(policy)
+    assert model["timing_error"] is None
+    assert model["reservation_evidence_ids"] == []
+
+    no_policy_model = build_lifecycle_case_read_model_from_resolved_facts(
+        lifecycle_case=_read_model_case(manifest={"lot-1": 1}),
+        case_resolution={"case_id": "case-1", "status": "missing"},
+        generation_token={"generation_token": "gen-none"},
+        allocations=[],
+        trade_events=[],
+        timing_policy=None,
+        position_lot_fields_by_id={"lot-1": {"contracts_open": 1}},
+        void_event_ids=(),
+        now_ms=1_799_000_000_000,
+    )
+    assert no_policy_model["timing_policy_hash"] is None
+    assert no_policy_model["lifecycle_evidence_status"] == "missing"
+
+
+def test_read_model_from_resolved_facts_quantity_drift_and_data_errors() -> None:
+    drift_model = build_lifecycle_case_read_model_from_resolved_facts(
+        lifecycle_case=_read_model_case(manifest={"lot-1": 2}),
+        case_resolution={"case_id": "case-1", "status": "missing"},
+        generation_token={"generation_token": "gen-drift"},
+        allocations=[],
+        trade_events=[],
+        timing_policy=None,
+        position_lot_fields_by_id={"lot-1": {"contracts_open": 1}},
+        void_event_ids=(),
+        now_ms=1_800_010_000_000,
+    )
+    assert drift_model["lifecycle_state"] == "conflict"
+    assert drift_model["lifecycle_evidence_status"] == "conflict"
+    assert drift_model["lifecycle_reason_codes"] == ["target_lot_quantity_drift"]
+    assert drift_model["reason_state"] == "conflict"
+    assert drift_model["closure_fact"] == "closure_conflict"
+    assert drift_model["actionable"] is False
+
+    with pytest.raises(
+        LifecycleCaseDataError, match="lifecycle_case_resolution_mismatch"
+    ):
+        build_lifecycle_case_read_model_from_resolved_facts(
+            lifecycle_case=_read_model_case(case_id="case-1"),
+            case_resolution={"case_id": "case-other", "status": "missing"},
+            generation_token={},
+            allocations=[],
+            trade_events=[],
+            timing_policy=None,
+            position_lot_fields_by_id={"lot-1": {"contracts_open": 2}},
+            void_event_ids=(),
+            now_ms=1_800_010_000_000,
+        )
+
+    with pytest.raises(
+        LifecycleCaseDataError, match="lifecycle_case_quantity_invalid"
+    ):
+        build_lifecycle_case_read_model_from_resolved_facts(
+            lifecycle_case=_read_model_case(manifest={"lot-1": "bad"}),  # type: ignore[dict-item]
+            case_resolution={"case_id": "case-1", "status": "missing"},
+            generation_token={},
+            allocations=[],
+            trade_events=[],
+            timing_policy=None,
+            position_lot_fields_by_id={"lot-1": {"contracts_open": 2}},
+            void_event_ids=(),
+            now_ms=1_800_010_000_000,
+        )
+
+    with pytest.raises(
+        LifecycleCaseDataError, match="lifecycle_case_read_model_invalid"
+    ):
+        build_lifecycle_case_read_model_from_resolved_facts(
+            lifecycle_case=_read_model_case(manifest={"lot-1": 2}),
+            case_resolution={"case_id": "case-1", "status": "missing"},
+            generation_token={},
+            allocations=[],
+            trade_events=[],
+            timing_policy={"settlement_deadline_ms": "not-an-int"},
+            position_lot_fields_by_id={"lot-1": {"contracts_open": 2}},
+            void_event_ids=(),
+            now_ms=1_800_010_000_000,
+        )
+
+
+def test_read_model_from_resolved_facts_partial_close_and_pending_close() -> None:
+    policy = _valid_timing_policy()
+    partial_alloc = _valid_allocation(
+        evidence_id="ev-assign-1",
+        terminal_type="assignment",
+        contracts_allocated=1,
+    )
+    partial_model = build_lifecycle_case_read_model_from_resolved_facts(
+        lifecycle_case=_read_model_case(manifest={"lot-1": 2}),
+        case_resolution={"case_id": "case-1", "status": "missing"},
+        generation_token={"generation_token": "gen-partial"},
+        allocations=[partial_alloc],
+        trade_events=[],
+        timing_policy=policy,
+        position_lot_fields_by_id={"lot-1": {"contracts_open": 1}},
+        void_event_ids=(),
+        now_ms=1_800_010_000_000,
+    )
+    assert partial_model["lifecycle_state"] == "partially_resolved"
+    assert partial_model["lifecycle_evidence_status"] == "partial"
+    assert partial_model["lifecycle_reason_codes"] == ["terminal_evidence_partial"]
+    assert partial_model["reason_state"] == "partially_resolved"
+    assert partial_model["closure_fact"] == "partial_close_observed"
+    assert partial_model["resolved_contracts_by_lot"] == {"lot-1": 1}
+    assert partial_model["remaining_contracts_by_lot"] == {"lot-1": 1}
+    assert partial_model["terminal_event_ids"] == [
+        partial_alloc["canonical_terminal_event_id"]
+    ]
+    assert partial_model["allocation_ids"] == [partial_alloc["allocation_id"]]
+    assert partial_model["actionable"] is False
+
+    pending_close_alloc = _valid_allocation(
+        evidence_id="ev-close-1",
+        terminal_type="close",
+        contracts_allocated=1,
+    )
+    pending_close_model = build_lifecycle_case_read_model_from_resolved_facts(
+        lifecycle_case=_read_model_case(manifest={"lot-1": 2}),
+        case_resolution={"case_id": "case-1", "status": "missing"},
+        generation_token={"generation_token": "gen-pending-close"},
+        allocations=[pending_close_alloc],
+        trade_events=[
+            {
+                "event_id": pending_close_alloc["canonical_terminal_event_id"],
+                "raw_payload": {"close_type": "cause_pending"},
+            }
+        ],
+        timing_policy=policy,
+        position_lot_fields_by_id={"lot-1": {"contracts_open": 1}},
+        void_event_ids=(),
+        now_ms=1_800_010_000_000,
+    )
+    assert pending_close_model["lifecycle_state"] == "partially_resolved"
+    assert (
+        pending_close_model["lifecycle_evidence_status"]
+        == "closure_observed_cause_pending"
+    )
+    assert pending_close_model["reason_state"] == "cause_pending"
+    assert pending_close_model["pending_close_contracts_by_lot"] == {"lot-1": 1}
+    assert pending_close_model["actionable"] is False
+
+
+def test_read_model_from_resolved_facts_voided_allocations() -> None:
+    void_flagged = _valid_allocation(
+        evidence_id="ev-flag-void",
+        terminal_type="assignment",
+        contracts_allocated=1,
+        voided=True,
+    )
+    void_by_id = _valid_allocation(
+        evidence_id="ev-void-id",
+        terminal_type="assignment",
+        contracts_allocated=1,
+    )
+    voided_event_id = void_by_id["canonical_terminal_event_id"]
+    model = build_lifecycle_case_read_model_from_resolved_facts(
+        lifecycle_case=_read_model_case(manifest={"lot-1": 2}),
+        case_resolution={"case_id": "case-1", "status": "missing"},
+        generation_token={"generation_token": "gen-void"},
+        allocations=[void_flagged, void_by_id, dict(void_by_id)],
+        trade_events=[],
+        timing_policy=None,
+        position_lot_fields_by_id={"lot-1": {"contracts_open": 2}},
+        void_event_ids=(voided_event_id,),
+        now_ms=1_800_010_000_000,
+    )
+
+    assert model["lifecycle_state"] == "settlement_pending"
+    assert model["lifecycle_evidence_status"] == "missing"
+    assert model["resolved_contracts_by_lot"] == {"lot-1": 0}
+    assert model["remaining_contracts_by_lot"] == {"lot-1": 2}
+    assert model["terminal_event_ids"] == []
+    assert model["allocation_ids"] == []
+    assert model["voided_terminal_event_ids"] == [voided_event_id]
+
+
+@pytest.mark.parametrize(
+    ("anchor_status", "expect_conflict"),
+    [
+        ("direct", True),
+        ("bridged", True),
+        ("missing", False),
+    ],
+)
+def test_read_model_from_resolved_facts_timing_derivation_failure_by_anchor_status(
+    anchor_status: str,
+    expect_conflict: bool,
+) -> None:
+    bad_policy = {
+        "policy_schema": "broken_policy.v0",
+        "settlement_deadline_ms": 1_800_200_000_000,
+    }
+    model = build_lifecycle_case_read_model_from_resolved_facts(
+        lifecycle_case=_read_model_case(manifest={"lot-1": 1}),
+        case_resolution={
+            "case_id": "case-1",
+            "status": anchor_status,
+            "reason_codes": [],
+            "effective_reservations_by_lot": (
+                {"lot-1": 1} if anchor_status != "missing" else {}
+            ),
+            "anchor_facts": [
+                {
+                    "source_owner_evidence_id": "ev-1",
+                    "received_at_ms": 1_800_000_000_500,
+                }
+            ],
+        },
+        generation_token={"generation_token": "gen-timing-err"},
+        allocations=[],
+        trade_events=[],
+        timing_policy=bad_policy,
+        position_lot_fields_by_id={"lot-1": {"contracts_open": 1}},
+        void_event_ids=(),
+        now_ms=1_800_010_000_000,
+    )
+
+    assert model["timing_error"] == "lifecycle timing policy is unavailable"
+    assert model["timing_policy_hash"] == canonical_hash(bad_policy)
+    assert model["pairing_until_ms"] is None
+    assert model["review_after_ms"] is None
+    assert model["pending_until_ms"] == 1_800_200_000_000
+    if expect_conflict:
+        assert model["lifecycle_state"] == "conflict"
+        assert model["lifecycle_evidence_status"] == "conflict"
+        assert "lifecycle_effective_timing_invalid" in model["lifecycle_reason_codes"]
+        assert model["reason_state"] == "conflict"
+        assert model["actionable"] is False
+    else:
+        assert model["lifecycle_state"] == "settlement_pending"
+        assert model["lifecycle_evidence_status"] == "missing"
+        assert (
+            "lifecycle_effective_timing_invalid"
+            not in model["lifecycle_reason_codes"]
+        )
+
+
+@pytest.mark.parametrize(
+    (
+        "persisted_status",
+        "summary",
+        "live_mode",
+        "expected_state",
+        "expected_reason_state",
+        "expected_close_reason",
+        "expected_actionable",
+        "expected_reason_codes",
+    ),
+    [
+        (
+            "needs_review",
+            {
+                "reason_state": "needs_review",
+                "lifecycle_reason_codes": ["manual_review_hold"],
+                "close_reason": "manual_override_reason",
+            },
+            "open",
+            "open",
+            "needs_review",
+            "manual_override_reason",
+            False,
+            ["manual_review_hold"],
+        ),
+        (
+            "needs_review",
+            {
+                "reason_state": "needs_review",
+                "lifecycle_reason_codes": ["audit_note"],
+                "close_reason": "",
+            },
+            "assigned",
+            "assigned",
+            "needs_review",
+            "assignment",
+            False,
+            ["audit_note"],
+        ),
+        (
+            "conflict",
+            {
+                "reason_state": "conflict",
+                "lifecycle_reason_codes": ["persisted_conflict_code"],
+                "close_reason": "conflict_close_reason",
+            },
+            "open",
+            "conflict",
+            "conflict",
+            "conflict_close_reason",
+            False,
+            ["persisted_conflict_code"],
+        ),
+        (
+            "conflict",
+            {
+                "reason_state": "needs_review",
+                "lifecycle_reason_codes": [],
+                "close_reason": "cross_review_reason",
+            },
+            "open",
+            "open",
+            "needs_review",
+            "cross_review_reason",
+            False,
+            [],
+        ),
+        (
+            "needs_review",
+            {
+                "reason_state": "conflict",
+                "lifecycle_reason_codes": ["review_conflict_note"],
+                "close_reason": "",
+            },
+            "open",
+            "open",
+            "conflict",
+            None,
+            False,
+            ["review_conflict_note"],
+        ),
+        (
+            "waiting_settlement_evidence",
+            {
+                "reason_state": "needs_review",
+                "lifecycle_reason_codes": ["non_override_note"],
+                "close_reason": "ignored_reason",
+            },
+            "open",
+            "open",
+            "not_started",
+            None,
+            True,
+            ["non_override_note"],
+        ),
+    ],
+)
+def test_read_model_from_resolved_facts_persisted_review_and_conflict_overrides(
+    persisted_status: str,
+    summary: dict[str, Any],
+    live_mode: str,
+    expected_state: str,
+    expected_reason_state: str,
+    expected_close_reason: str | None,
+    expected_actionable: bool,
+    expected_reason_codes: list[str],
+) -> None:
+    if live_mode == "assigned":
+        allocations = [
+            _valid_allocation(
+                evidence_id="ev-assign-1",
+                terminal_type="assignment",
+                contracts_allocated=1,
+            )
+        ]
+        lots = {"lot-1": {"contracts_open": 0}}
+        now_ms = 1_800_010_000_000
+    else:
+        allocations = []
+        lots = {"lot-1": {"contracts_open": 1}}
+        now_ms = 1_799_000_000_000
+
+    model = build_lifecycle_case_read_model_from_resolved_facts(
+        lifecycle_case=_read_model_case(
+            manifest={"lot-1": 1},
+            status=persisted_status,
+            derived_summary=summary,
+        ),
+        case_resolution={"case_id": "case-1", "status": "missing"},
+        generation_token={"generation_token": "gen-override"},
+        allocations=allocations,
+        trade_events=[],
+        timing_policy=None,
+        position_lot_fields_by_id=lots,
+        void_event_ids=(),
+        now_ms=now_ms,
+    )
+
+    assert model["lifecycle_state"] == expected_state
+    assert model["reason_state"] == expected_reason_state
+    assert model["close_reason"] == expected_close_reason
+    assert model["actionable"] is expected_actionable
+    assert model["lifecycle_reason_codes"] == expected_reason_codes
