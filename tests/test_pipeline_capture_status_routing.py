@@ -113,6 +113,63 @@ def _status(
     return payload
 
 
+def _combo_evidence(symbol, variant, pair_rows, *, empty_reasons) -> dict[str, Any]:
+    return {
+        "schema_version": "combo_yield_scan_evidence.v1",
+        "variant": variant,
+        "symbol": symbol,
+        "funding_put_decisions": [],
+        "pair_evaluations": [
+            {
+                **pair,
+                "diagnostic_scope": "pair",
+                "diagnostic_stage": "pair_filter",
+                "accepted": True,
+                "reject_reasons": empty_reasons(),
+            }
+            for pair in pair_rows
+        ],
+        "rank_records": [
+            {
+                **pair,
+                "baseline_rank": rank,
+                "shadow_rank": rank,
+                "baseline_selected": True,
+                "shadow_selected": True,
+                "rank_changed": False,
+            }
+            for rank, pair in enumerate(pair_rows, start=1)
+        ],
+        "ranked_pairs": pair_rows,
+    }
+
+
+def _run_capture_pipeline(run_pipeline, tmp_path: Path, cfg: dict[str, Any]) -> None:
+    run_pipeline(
+        py="python3",
+        base=tmp_path,
+        cfg=cfg,
+        report_dir=_account_dir(tmp_path),
+        state_dir=tmp_path / "state",
+        shared_state_dir=tmp_path / "shared_state",
+        required_data_dir=tmp_path / "required_data",
+        is_scheduled=True,
+        top_n=3,
+        symbol_timeout_sec=10,
+        portfolio_timeout_sec=10,
+        want_scan=True,
+        no_context=False,
+        symbols_arg=None,
+        log=lambda _message: None,
+        want_fn=lambda name: name == "scan",
+        source_account_run_id=RUN_ID,
+        required_data_snapshot_manifest=tmp_path / "required_data_manifest.json",
+        prepared_portfolio_context_manifest=tmp_path / "prepared_portfolio_context.json",
+        prepared_option_positions_context_manifest=tmp_path / "prepared_option_positions_context.json",
+        account_config_sha256=ACCOUNT_CONFIG_SHA256,
+    )
+
+
 def _run_default_capture(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
@@ -278,36 +335,8 @@ def _run_default_capture(
             variant = str(item.get("variant") or "").strip().lower()
             if pair_rows and str(pair_rows[0].get("variant") or "").strip():
                 variant = str(pair_rows[0].get("variant") or "").strip().lower()
-            rank_records = [
-                {
-                    **pair,
-                    "baseline_rank": rank,
-                    "shadow_rank": rank,
-                    "baseline_selected": True,
-                    "shadow_selected": True,
-                    "rank_changed": False,
-                }
-                for rank, pair in enumerate(pair_rows, start=1)
-            ]
             kwargs["combo_evidence_sink_fn"](
-                {
-                    "schema_version": "combo_yield_scan_evidence.v1",
-                    "variant": variant,
-                    "symbol": symbol,
-                    "funding_put_decisions": [],
-                    "pair_evaluations": [
-                        {
-                            **pair,
-                            "diagnostic_scope": "pair",
-                            "diagnostic_stage": "pair_filter",
-                            "accepted": True,
-                            "reject_reasons": "",
-                        }
-                        for pair in pair_rows
-                    ],
-                    "rank_records": rank_records,
-                    "ranked_pairs": pair_rows,
-                }
+                _combo_evidence(symbol, variant, pair_rows, empty_reasons=str)
             )
         completed_combo_statuses = [
             item
@@ -391,28 +420,10 @@ def _run_default_capture(
         return []
 
     monkeypatch.setattr(mod, "run_watchlist_pipeline", _fake_pipeline)
-    mod.run_watchlist_pipeline_default(
-        py="python3",
-        base=tmp_path,
-        cfg={"portfolio": {"account": "lx"}, "symbols": symbols},
-        report_dir=report_dir,
-        state_dir=tmp_path / "state",
-        shared_state_dir=tmp_path / "shared_state",
-        required_data_dir=tmp_path / "required_data",
-        is_scheduled=True,
-        top_n=3,
-        symbol_timeout_sec=10,
-        portfolio_timeout_sec=10,
-        want_scan=True,
-        no_context=False,
-        symbols_arg=None,
-        log=lambda _message: None,
-        want_fn=lambda name: name == "scan",
-        source_account_run_id=RUN_ID,
-        required_data_snapshot_manifest=required_manifest,
-        prepared_portfolio_context_manifest=portfolio_manifest,
-        prepared_option_positions_context_manifest=ledger_manifest,
-        account_config_sha256=ACCOUNT_CONFIG_SHA256,
+    _run_capture_pipeline(
+        mod.run_watchlist_pipeline_default,
+        tmp_path,
+        {"portfolio": {"account": "lx"}, "symbols": symbols},
     )
 
 
@@ -603,28 +614,10 @@ def _run_wheel_scan_failure_capture(
             ),
         )
 
-    mod.run_watchlist_pipeline_default(
-        py="python3",
-        base=tmp_path,
-        cfg={"portfolio": {"account": "lx"}, "symbols": []},
-        report_dir=report_dir,
-        state_dir=tmp_path / "state",
-        shared_state_dir=tmp_path / "shared_state",
-        required_data_dir=tmp_path / "required_data",
-        is_scheduled=True,
-        top_n=3,
-        symbol_timeout_sec=10,
-        portfolio_timeout_sec=10,
-        want_scan=True,
-        no_context=False,
-        symbols_arg=None,
-        log=lambda _message: None,
-        want_fn=lambda name: name == "scan",
-        source_account_run_id=RUN_ID,
-        required_data_snapshot_manifest=required_manifest,
-        prepared_portfolio_context_manifest=portfolio_manifest,
-        prepared_option_positions_context_manifest=ledger_manifest,
-        account_config_sha256=ACCOUNT_CONFIG_SHA256,
+    _run_capture_pipeline(
+        mod.run_watchlist_pipeline_default,
+        tmp_path,
+        {"portfolio": {"account": "lx"}, "symbols": []},
     )
     wheel_snapshot = load_wheel_candidate_snapshot(
         base=tmp_path,
@@ -668,6 +661,7 @@ def test_wheel_scan_failure_preserves_reserved_facts_for_ordinary_cc_by_symbol(
         ("MSFT", "failed", "wheel_scan_failed"),
         ("NVDA", "failed", "wheel_scan_failed"),
     }
+    assert sorted(row["symbol"] for row in wheel["batches"]) == ["MSFT", "NVDA"]
     assert all(
         row["candidate_status"] == "failed"
         and row["raw_candidates"] == []
@@ -1013,34 +1007,7 @@ def _run_full_symbol_capture(
         evidence_sink = kwargs.get("combo_evidence_sink_fn")
         if evidence_sink is not None:
             evidence_sink(
-                {
-                    "schema_version": "combo_yield_scan_evidence.v1",
-                    "variant": variant,
-                    "symbol": symbol,
-                    "funding_put_decisions": [],
-                    "pair_evaluations": [
-                        {
-                            **pair,
-                            "diagnostic_scope": "pair",
-                            "diagnostic_stage": "pair_filter",
-                            "accepted": True,
-                            "reject_reasons": [],
-                        }
-                        for pair in pair_rows
-                    ],
-                    "rank_records": [
-                        {
-                            **pair,
-                            "baseline_rank": rank,
-                            "shadow_rank": rank,
-                            "baseline_selected": True,
-                            "shadow_selected": True,
-                            "rank_changed": False,
-                        }
-                        for rank, pair in enumerate(pair_rows, start=1)
-                    ],
-                    "ranked_pairs": pair_rows,
-                }
+                _combo_evidence(symbol, variant, pair_rows, empty_reasons=list)
             )
 
         if variant == "sp_lc":
@@ -1131,10 +1098,10 @@ def _run_full_symbol_capture(
     )
 
     active = scenario != "disabled"
-    pipeline_watchlist.run_watchlist_pipeline_default(
-        py="python3",
-        base=tmp_path,
-        cfg={
+    _run_capture_pipeline(
+        pipeline_watchlist.run_watchlist_pipeline_default,
+        tmp_path,
+        {
             "portfolio": {"account": "lx"},
             "runtime": {},
             "symbols": [
@@ -1150,24 +1117,6 @@ def _run_full_symbol_capture(
                 )
             ],
         },
-        report_dir=account_dir,
-        state_dir=tmp_path / "state",
-        shared_state_dir=tmp_path / "shared_state",
-        required_data_dir=required_data_dir,
-        is_scheduled=True,
-        top_n=3,
-        symbol_timeout_sec=10,
-        portfolio_timeout_sec=10,
-        want_scan=True,
-        no_context=False,
-        symbols_arg=None,
-        log=lambda _message: None,
-        want_fn=lambda name: name == "scan",
-        source_account_run_id=RUN_ID,
-        required_data_snapshot_manifest=required_manifest,
-        prepared_portfolio_context_manifest=portfolio_manifest,
-        prepared_option_positions_context_manifest=ledger_manifest,
-        account_config_sha256=ACCOUNT_CONFIG_SHA256,
     )
     return observed
 

@@ -503,6 +503,10 @@ def _runtime_status_data(*, tick_metrics: dict[str, Any] | None = None) -> dict[
     }
 
 
+def _healthy_runtime_status(_payload):
+    return _runtime_status_data(), [], {}
+
+
 def _load_config(tmp_path: Path, cfg: dict[str, Any] | None = None) -> Callable[..., tuple[Path, dict[str, Any]]]:
     config_path = tmp_path / "config.us.json"
     config = cfg or {"accounts": ["lx"], "symbols": []}
@@ -742,9 +746,6 @@ def test_research_keeps_account_attribution_alongside_other_findings(scheduler_f
 def test_research_reports_scheduler_failure(tmp_path: Path) -> None:
     from src.application.research.service import research_tool
 
-    def _runtime_status(_payload):
-        return _runtime_status_data(), [], {}
-
     data, warnings, meta = research_tool(
         _payload(
             tmp_path,
@@ -755,7 +756,7 @@ def test_research_reports_scheduler_failure(tmp_path: Path) -> None:
                 stderr_tail="Traceback: boom",
             ),
         ),
-        runtime_status_tool_fn=_runtime_status,
+        runtime_status_tool_fn=_healthy_runtime_status,
         **_tool_kwargs(tmp_path),
     )
 
@@ -994,9 +995,6 @@ def test_research_collects_candidate_evidence_for_handoff(tmp_path: Path) -> Non
         ],
     )
 
-    def _runtime_status(_payload):
-        return _runtime_status_data(), [], {}
-
     data, _warnings, _meta = research_tool(
         _payload(
             tmp_path,
@@ -1004,7 +1002,7 @@ def test_research_collects_candidate_evidence_for_handoff(tmp_path: Path) -> Non
             write_outputs=False,
             scheduler_evidence=_scheduler_evidence(),
         ),
-        runtime_status_tool_fn=_runtime_status,
+        runtime_status_tool_fn=_healthy_runtime_status,
         **_tool_kwargs(tmp_path),
     )
 
@@ -1179,9 +1177,6 @@ def test_research_collect_uses_explicit_archive_run_dir(tmp_path: Path) -> None:
         ],
     )
 
-    def _runtime_status(_payload):
-        return _runtime_status_data(), [], {}
-
     data, _warnings, _meta = research_tool(
         _payload(
             tmp_path,
@@ -1189,7 +1184,7 @@ def test_research_collect_uses_explicit_archive_run_dir(tmp_path: Path) -> None:
             write_outputs=False,
             scheduler_evidence=_scheduler_evidence(),
         ),
-        runtime_status_tool_fn=_runtime_status,
+        runtime_status_tool_fn=_healthy_runtime_status,
         **_tool_kwargs(tmp_path),
     )
 
@@ -1284,9 +1279,6 @@ def test_research_ledger_quality_uses_projection_verify_evidence(tmp_path: Path)
 def test_research_can_include_redacted_healthcheck_snapshot(tmp_path: Path) -> None:
     from src.application.research.service import research_tool
 
-    def _runtime_status(_payload):
-        return _runtime_status_data(), [], {}
-
     def _healthcheck(payload):
         assert payload["config_path"] == str(tmp_path / "config.us.json")
         return (
@@ -1314,7 +1306,7 @@ def test_research_can_include_redacted_healthcheck_snapshot(tmp_path: Path) -> N
             write_outputs=False,
             scheduler_evidence=_scheduler_evidence(),
         ),
-        runtime_status_tool_fn=_runtime_status,
+        runtime_status_tool_fn=_healthy_runtime_status,
         healthcheck_tool_fn=_healthcheck,
         **_tool_kwargs(tmp_path),
     )
@@ -1341,9 +1333,6 @@ def test_research_healthcheck_loads_env_file_from_service_profile(monkeypatch, t
     profile_path.write_text(json.dumps({"env_file": str(env_path)}, ensure_ascii=False), encoding="utf-8")
     monkeypatch.delenv("OM_TEST_PROFILE_ENV", raising=False)
 
-    def _runtime_status(_payload):
-        return _runtime_status_data(), [], {}
-
     def _healthcheck(payload):
         assert payload["profile_path"] == str(profile_path)
         assert os.environ.get("OM_TEST_PROFILE_ENV") == "loaded"
@@ -1367,7 +1356,7 @@ def test_research_healthcheck_loads_env_file_from_service_profile(monkeypatch, t
             write_outputs=False,
             scheduler_evidence=_scheduler_evidence(),
         ),
-        runtime_status_tool_fn=_runtime_status,
+        runtime_status_tool_fn=_healthy_runtime_status,
         healthcheck_tool_fn=_healthcheck,
         **_tool_kwargs(tmp_path),
     )
@@ -1382,9 +1371,6 @@ def test_research_healthcheck_loads_env_file_from_service_profile(monkeypatch, t
 def test_research_writes_bundle_and_handoff(tmp_path: Path) -> None:
     from src.application.research.service import research_tool
 
-    def _runtime_status(_payload):
-        return _runtime_status_data(), [], {}
-
     data, warnings, _meta = research_tool(
         _payload(
             tmp_path,
@@ -1393,7 +1379,7 @@ def test_research_writes_bundle_and_handoff(tmp_path: Path) -> None:
             research_current_dir=str(tmp_path / "current"),
             scheduler_evidence=_scheduler_evidence(stdout_tail="https://example.com/webhook/token"),
         ),
-        runtime_status_tool_fn=_runtime_status,
+        runtime_status_tool_fn=_healthy_runtime_status,
         **_tool_kwargs(tmp_path),
     )
 
@@ -1413,25 +1399,20 @@ def test_research_writes_bundle_and_handoff(tmp_path: Path) -> None:
 def test_research_defaults_to_no_output_writes(tmp_path: Path) -> None:
     from src.application.research.service import research_tool
 
-    def _runtime_status(_payload):
-        return _runtime_status_data(), [], {}
-
     data, _warnings, _meta = research_tool(
         _payload(tmp_path, scheduler_evidence=_scheduler_evidence()),
-        runtime_status_tool_fn=_runtime_status,
+        runtime_status_tool_fn=_healthy_runtime_status,
         **_tool_kwargs(tmp_path),
     )
 
     assert data["outputs"] == {"written": False}
     assert not (tmp_path / "output_shared" / "research").exists()
+    assert not (tmp_path / "output_shared" / "state" / "current").exists()
 
 
 def test_research_rejects_output_paths_outside_repo(tmp_path: Path) -> None:
     from src.application.agent_tool_contracts import AgentToolError
     from src.application.research.service import research_tool
-
-    def _runtime_status(_payload):
-        return _runtime_status_data(), [], {}
 
     with pytest.raises(AgentToolError) as _caught:
         research_tool(
@@ -1441,7 +1422,7 @@ def test_research_rejects_output_paths_outside_repo(tmp_path: Path) -> None:
                 research_output_dir=str(tmp_path.parent / "outside-research"),
                 scheduler_evidence=_scheduler_evidence(),
             ),
-            runtime_status_tool_fn=_runtime_status,
+            runtime_status_tool_fn=_healthy_runtime_status,
             **_tool_kwargs(tmp_path),
         )
     exc = _caught.value
@@ -1903,90 +1884,68 @@ def test_research_collects_combo_yield_pair_diagnostics(tmp_path: Path) -> None:
                 "0.03,100,10,0.10,,,,,,0.05,0.20,20,0,0.30,,,,\n"
             )
         (account_dir / "nvda_combo_yield_pair_diagnostics.csv").write_text(header + rows, encoding="utf-8")
+        common_facts = {
+            "run_id": "run-1",
+            "account": account,
+            "symbol": "NVDA",
+            "expiration": "2026-08-21",
+            "call_open_interest": 100,
+            "call_volume": 10,
+            "call_spread_ratio": 0.10,
+            "policy_call_min_delta": 0.05,
+            "policy_call_max_delta": 0.20,
+            "policy_call_min_open_interest": 20,
+            "policy_call_min_volume": 0,
+            "policy_call_max_spread_ratio": 0.30,
+        }
+        pair_facts = {
+            "diagnostic_scope": "pair",
+            "diagnostic_stage": "pair_filter",
+            "put_contract_symbol": "NVDA-P140",
+            "net_debit": 0,
+            "policy_min_net_credit_retention": 0.80,
+            "policy_min_net_credit_annualized": 0.08,
+            "policy_max_combo_spread_ratio": 0.30,
+        }
         pair_evaluations = [
             {
-                "run_id": "run-1",
-                "account": account,
+                **common_facts,
                 "diagnostic_scope": "call",
                 "diagnostic_stage": "call_filter",
                 "accepted": False,
                 "reject_reasons": ["call_delta_below_min"],
-                "symbol": "NVDA",
-                "expiration": "2026-08-21",
                 "call_contract_symbol": "NVDA-C170",
                 "call_delta": 0.04,
-                "call_open_interest": 100,
-                "call_volume": 10,
-                "call_spread_ratio": 0.10,
-                "policy_call_min_delta": 0.05,
-                "policy_call_max_delta": 0.20,
-                "policy_call_min_open_interest": 20,
-                "policy_call_min_volume": 0,
-                "policy_call_max_spread_ratio": 0.30,
             },
             {
-                "run_id": "run-1",
-                "account": account,
-                "diagnostic_scope": "pair",
-                "diagnostic_stage": "pair_filter",
+                **common_facts,
+                **pair_facts,
                 "accepted": False,
                 "reject_reasons": [
                     "annualized_net_credit_yield",
                     "min_net_credit_retention",
                     "combo_spread_ratio",
                 ],
-                "symbol": "NVDA",
-                "expiration": "2026-08-21",
                 "candidate_pair_id": "combo_yield:NVDA:NVDA-P140:NVDA-C170",
-                "put_contract_symbol": "NVDA-P140",
                 "call_contract_symbol": "NVDA-C170",
                 "call_delta": 0.10,
-                "call_open_interest": 100,
-                "call_volume": 10,
-                "call_spread_ratio": 0.10,
                 "combo_net_credit": 1.0,
-                "net_debit": 0,
                 "net_credit_retention": 0.78,
                 "annualized_net_credit_yield": 0.075,
                 "combo_spread_ratio": 0.31,
-                "policy_call_min_delta": 0.05,
-                "policy_call_max_delta": 0.20,
-                "policy_call_min_open_interest": 20,
-                "policy_call_min_volume": 0,
-                "policy_call_max_spread_ratio": 0.30,
-                "policy_min_net_credit_retention": 0.80,
-                "policy_min_net_credit_annualized": 0.08,
-                "policy_max_combo_spread_ratio": 0.30,
             },
             {
-                "run_id": "run-1",
-                "account": account,
-                "diagnostic_scope": "pair",
-                "diagnostic_stage": "pair_filter",
+                **common_facts,
+                **pair_facts,
                 "accepted": True,
                 "reject_reasons": [],
-                "symbol": "NVDA",
-                "expiration": "2026-08-21",
                 "candidate_pair_id": "combo_yield:NVDA:NVDA-P140:NVDA-C175",
-                "put_contract_symbol": "NVDA-P140",
                 "call_contract_symbol": "NVDA-C175",
                 "call_delta": 0.08,
-                "call_open_interest": 100,
-                "call_volume": 10,
-                "call_spread_ratio": 0.10,
                 "combo_net_credit": 1.2,
-                "net_debit": 0,
                 "net_credit_retention": 0.85,
                 "annualized_net_credit_yield": 0.09,
                 "combo_spread_ratio": 0.20,
-                "policy_call_min_delta": 0.05,
-                "policy_call_max_delta": 0.20,
-                "policy_call_min_open_interest": 20,
-                "policy_call_min_volume": 0,
-                "policy_call_max_spread_ratio": 0.30,
-                "policy_min_net_credit_retention": 0.80,
-                "policy_min_net_credit_annualized": 0.08,
-                "policy_max_combo_spread_ratio": 0.30,
             },
         ]
         _seal_combo_diagnostic_fixture(
@@ -1994,9 +1953,6 @@ def test_research_collects_combo_yield_pair_diagnostics(tmp_path: Path) -> None:
             account=account,
             pair_evaluations=pair_evaluations,
         )
-
-    def _runtime_status(_payload):
-        return _runtime_status_data(), [], {}
 
     kwargs = _tool_kwargs(tmp_path)
     kwargs["load_runtime_config"] = _load_config(tmp_path, {"accounts": ["lx", "sy"], "symbols": []})
@@ -2008,7 +1964,7 @@ def test_research_collects_combo_yield_pair_diagnostics(tmp_path: Path) -> None:
             write_outputs=False,
             scheduler_evidence=_scheduler_evidence(last_triggered_at="2026-07-16T08:00:00Z"),
         ),
-        runtime_status_tool_fn=_runtime_status,
+        runtime_status_tool_fn=_healthy_runtime_status,
         **kwargs,
     )
 
@@ -2069,6 +2025,7 @@ def test_research_redaction_covers_private_keys_cookies_and_free_text_credential
         "cookie": "session=COOKIE",
         "nested": {
             "message": (
+                "ordinary evidence remains\n"
                 'Authorization: Basic dXNlcjpwYXNz\n'
                 'credential="cred-value" signing_key=\'sign-value\' '
                 "sessionid=session-value "
@@ -2096,6 +2053,9 @@ def test_research_redaction_covers_private_keys_cookies_and_free_text_credential
         "PRIVATE-MATERIAL",
     ):
         assert secret not in serialized
+    assert redacted["nested"]["message"].startswith("ordinary evidence remains\n")
+    assert redacted["nested"]["pem"] == "***REDACTED_PEM***"
+    assert redacted["private_key"] == redacted["cookie"] == "***REDACTED***"
 
 
 def test_research_historical_attribution_disables_current_ranker_on_mismatch() -> None:

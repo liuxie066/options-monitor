@@ -153,25 +153,21 @@ def cli_install(ctx):
     )
 
 
-@pytest.fixture
-def load_state_context(tmp_path, monkeypatch, request):
-    """Retain synthetic files; never invoke config-init or atomic-writer cleanup."""
-    from src.application import service_lifecycle as lifecycle
-    from src.application.config_yaml import resolve_yaml_runtime_config
-
+def _guard_synthetic_io(request, lifecycle, message):
     def forbidden(*args, **kwargs):
-        pytest.fail('LoadState tests must not delete files or execute host processes')
+        pytest.fail(message)
 
     guard = pytest.MonkeyPatch()
-    request.addfinalizer(guard.undo)  # Restore before tmp_path's own finalizer, including on setup failure.
+    request.addfinalizer(guard.undo)  # Restore before tmp_path cleanup, including setup failure.
     for owner, name in ((Path, 'unlink'), (os, 'unlink'), (os, 'remove'), (os, 'rmdir'),
                         (subprocess, 'Popen'), (lifecycle, '_atomic_file')):
         guard.setattr(owner, name, forbidden)
     guard.setattr('shutil.rmtree', forbidden)
-    monkeypatch.delenv('OM_ENV_FILE', raising=False)
-    monkeypatch.delenv('OM_RUNTIME_ROOT', raising=False)
-    runtime = tmp_path.resolve() / 'runtime'
-    runtime.mkdir()
+
+
+def _write_synthetic_config(runtime):
+    from src.application.config_yaml import resolve_yaml_runtime_config
+
     source = runtime / 'config.yaml'
     source.write_text(yaml.safe_dump({
         'accounts': {'test': {'type': 'futu', 'futu_account_id': '123456'}},
@@ -183,6 +179,32 @@ def load_state_context(tmp_path, monkeypatch, request):
     config, _ = resolve_yaml_runtime_config(repo_root=REPO, market='us', config_path=source)
     (runtime / 'config.us.json').write_text(json.dumps(config))
     (runtime / 'options-monitor.env').write_text('')
+
+
+def _run_service_cli(ctx, monkeypatch, capsys, command):
+    from functools import partial
+    from src.interfaces.cli import main as cli
+    from src.interfaces.cli.service_ops import handle_service_update_command
+
+    lifecycle = partial(service_lifecycle, unit_root=ctx['unit_root'], system=ctx['system'],
+                        run_cmd=ctx['run_cmd'], credential_store_root=ctx['credential_store_root'])
+    monkeypatch.setattr(cli, 'handle_service_update_command',
+                        partial(handle_service_update_command, service_lifecycle_fn=lifecycle))
+    code = cli.main(command)
+    return code, json.loads(capsys.readouterr().out)
+
+
+@pytest.fixture
+def load_state_context(tmp_path, monkeypatch, request):
+    """Retain synthetic files; never invoke config-init or atomic-writer cleanup."""
+    from src.application import service_lifecycle as lifecycle
+
+    _guard_synthetic_io(request, lifecycle, 'LoadState tests must not delete files or execute host processes')
+    monkeypatch.delenv('OM_ENV_FILE', raising=False)
+    monkeypatch.delenv('OM_RUNTIME_ROOT', raising=False)
+    runtime = tmp_path.resolve() / 'runtime'
+    runtime.mkdir()
+    _write_synthetic_config(runtime)
 
     def create(target='systemd', *, seed=False):
         ctx, manager = context(runtime, tmp_path.resolve(), target)
@@ -256,20 +278,11 @@ def test_load_state_query_preserves_observation(load_state_context, value, failu
 
 
 def load_state_cli(ctx, monkeypatch, capsys, action, *, preview_sha256=None):
-    from functools import partial
-    from src.interfaces.cli import main as cli
-    from src.interfaces.cli.service_ops import handle_service_update_command
-
-    lifecycle = partial(service_lifecycle, unit_root=ctx['unit_root'], system=ctx['system'],
-                        run_cmd=ctx['run_cmd'], credential_store_root=ctx['credential_store_root'])
-    monkeypatch.setattr(cli, 'handle_service_update_command',
-                        partial(handle_service_update_command, service_lifecycle_fn=lifecycle))
     command = ['service', action, '--runtime-root', str(ctx['runtime_root']), '--target', ctx['target'],
                '--config-yaml', str(ctx['config_yaml']), '--env-file', str(ctx['env_file'])]
     if preview_sha256 is not None:
         command += ['--confirm', '--expected-preview-sha256', preview_sha256]
-    code = cli.main(command)
-    return code, json.loads(capsys.readouterr().out)
+    return _run_service_cli(ctx, monkeypatch, capsys, command)
 
 
 @pytest.mark.parametrize('action', ['install', 'start', 'stop'])
@@ -909,7 +922,6 @@ def test_feature_binding_keeps_selected_enabled_llm_and_explicit_operations_gate
     path = instance / 'config.yaml'
     document = yaml.safe_load(path.read_text())
     document['bot']['enabled'] = True
-    document['bot']['enabled'] = True
     path.write_text(yaml.safe_dump(document))
     env = instance / 'options-monitor.env'
     env.write_text('OM_INBOUND_OPERATIONS_ENABLED=true\n')
@@ -1300,17 +1312,8 @@ def test_backup_survives_definition_write_failure_and_retry(instance, tmp_path, 
 @pytest.fixture
 def backup_conflict_context(tmp_path, monkeypatch, request):
     from src.application import service_lifecycle as lifecycle
-    from src.application.config_yaml import resolve_yaml_runtime_config
 
-    def forbidden(*args, **kwargs):
-        pytest.fail('backup diagnostic fixtures must retain files and use the fake manager')
-
-    guard = pytest.MonkeyPatch()
-    request.addfinalizer(guard.undo)
-    for owner, name in ((Path, 'unlink'), (os, 'unlink'), (os, 'remove'), (os, 'rmdir'),
-                        (subprocess, 'Popen'), (lifecycle, '_atomic_file')):
-        guard.setattr(owner, name, forbidden)
-    guard.setattr('shutil.rmtree', forbidden)
+    _guard_synthetic_io(request, lifecycle, 'backup diagnostic fixtures must retain files and use the fake manager')
     monkeypatch.delenv('OM_ENV_FILE', raising=False)
     monkeypatch.delenv('OM_RUNTIME_ROOT', raising=False)
 
@@ -1318,17 +1321,7 @@ def backup_conflict_context(tmp_path, monkeypatch, request):
         base = tmp_path.resolve() / 'fixture 空间 "quoted"'
         runtime = base / 'runtime'
         runtime.mkdir(parents=True)
-        source = runtime / 'config.yaml'
-        source.write_text(yaml.safe_dump({
-            'accounts': {'test': {'type': 'futu', 'futu_account_id': '123456'}},
-            'markets': {'us': {'accounts': ['test'], 'symbols': ['AAPL'],
-                               'overrides': {'AAPL': {'sell_put': {'enabled': True, 'max_strike': 100},
-                                                      'covered_call': {'enabled': False}}}}},
-            'notifications': {'enabled': False}, 'bot': {'enabled': False},
-        }))
-        config, _ = resolve_yaml_runtime_config(repo_root=REPO, market='us', config_path=source)
-        (runtime / 'config.us.json').write_text(json.dumps(config))
-        (runtime / 'options-monitor.env').write_text('')
+        _write_synthetic_config(runtime)
         ctx, manager = context(runtime, base, target)
         rows = []
         original = lifecycle._managed_files
@@ -1367,20 +1360,11 @@ def seed_conflict_backup(ctx, path, content):
 
 
 def backup_install_cli(ctx, monkeypatch, capsys, token=None):
-    from functools import partial
-    from src.interfaces.cli import main as cli
-    from src.interfaces.cli.service_ops import handle_service_update_command
-
-    lifecycle = partial(service_lifecycle, unit_root=ctx['unit_root'], system=ctx['system'],
-                        run_cmd=ctx['run_cmd'], credential_store_root=ctx['credential_store_root'])
-    monkeypatch.setattr(cli, 'handle_service_update_command',
-                        partial(handle_service_update_command, service_lifecycle_fn=lifecycle))
     command = ['service', 'install', '--repo-root', str(REPO), '--runtime-root', str(ctx['runtime_root']),
                '--config-yaml', str(ctx['config_yaml']), '--env-file', str(ctx['env_file']), '--target', ctx['target']]
     if token is not None:
         command += ['--confirm', '--expected-preview-sha256', token]
-    code = cli.main(command)
-    return code, json.loads(capsys.readouterr().out)
+    return _run_service_cli(ctx, monkeypatch, capsys, command)
 
 
 def assert_backup_conflict(result, backup, path):

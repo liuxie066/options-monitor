@@ -525,6 +525,7 @@ def test_position_mismatch_fails_closed_when_coherent_lifecycle_read_is_unavaila
 
 def test_position_lifecycle_partial_quantity_does_not_hide_divergence() -> None:
     lifecycle_case, read_model = _pending_lifecycle_case(contracts=1)
+    read_model["timing_policy_hash"] = "2" * 64
     dataset, _state = _position_dataset(
         snapshot=_snapshot(qty=0),
         local_lots=[_local_lot(contracts=2)],
@@ -541,6 +542,7 @@ def test_position_lifecycle_partial_quantity_does_not_hide_divergence() -> None:
 
 def test_position_lifecycle_overdue_case_does_not_hide_divergence() -> None:
     lifecycle_case, read_model = _pending_lifecycle_case()
+    read_model["timing_policy_hash"] = "2" * 64
     read_model["pending_until_ms"] = int(
         datetime(2026, 7, 13, 9, tzinfo=timezone.utc).timestamp() * 1000
     )
@@ -559,6 +561,7 @@ def test_position_lifecycle_overdue_case_does_not_hide_divergence() -> None:
 
 def test_position_lifecycle_conflict_does_not_hide_divergence() -> None:
     lifecycle_case, read_model = _pending_lifecycle_case()
+    read_model["timing_policy_hash"] = "2" * 64
     read_model["lifecycle_state"] = "conflict"
     dataset, _state = _position_dataset(
         snapshot=_snapshot(qty=0),
@@ -969,47 +972,68 @@ def test_current_quality_conflict_blocks_all_consumers_without_mutating_stored_f
     assert offline["operational_cases"][0]["blocked_consumers"] == (["option_performance"] if legacy_gap else [])
 
 
+def _lifecycle_quality_fact(aggregates: list[dict], details: list[dict]) -> dict:
+    return {
+        "schema_version": "current_lifecycle_quality.v1",
+        "account": "lx",
+        "aggregate_by_market": aggregates,
+        "operational_cases": details,
+        "aggregate_fingerprint": canonical_sha256(aggregates),
+        "detail_fingerprint": canonical_sha256(details),
+    }
+
+
+def _lifecycle_shadow_inputs(
+    case_id: str,
+    *,
+    status: str,
+    reason_state: str,
+    pending_until_ms: int,
+    timing_policy_hash: str | None,
+    settlement_deadline_ms: int | None,
+) -> tuple[dict, dict, dict]:
+    case = {
+        "case_id": case_id,
+        "account": "lx",
+        "market": "US",
+        "symbol": "NVDA",
+        "status": status,
+    }
+    read_model = {
+        "pending_until_ms": pending_until_ms,
+        "reason_state": reason_state,
+        "timing_policy_hash": timing_policy_hash,
+    }
+    aggregates = [{
+        "market": "US",
+        "total_case_count": 1,
+        "status_counts": {status: 1},
+        "trust_class_counts": {"trusted": 1},
+    }]
+    details = [{
+        "case_id": case_id,
+        "market": "US",
+        "status": status,
+        "trust_class": "trusted",
+        "evidence_count": 0,
+        "settlement_deadline_ms": settlement_deadline_ms,
+        "reason_state": reason_state,
+        "timing_policy_hash": timing_policy_hash,
+    }]
+    return case, read_model, _lifecycle_quality_fact(aggregates, details)
+
+
 def test_lifecycle_quality_shadow_matches_without_timing_policy() -> None:
     deadline_ms = 1_800_000
     now_ms = deadline_ms + 1
     now = datetime.fromtimestamp(now_ms / 1000, tz=timezone.utc)
-    case = {
-        "case_id": "unbound-us",
-        "account": "lx",
-        "market": "US",
-        "symbol": "NVDA",
-        "status": "waiting_settlement_evidence",
-    }
-    read_model = {
-        "pending_until_ms": deadline_ms,
-        "reason_state": "cause_pending",
-        "timing_policy_hash": None,
-    }
-    current_quality = {
-        "schema_version": "current_lifecycle_quality.v1",
-        "account": "lx",
-        "aggregate_by_market": [{
-            "market": "US",
-            "total_case_count": 1,
-            "status_counts": {"waiting_settlement_evidence": 1},
-            "trust_class_counts": {"trusted": 1},
-        }],
-        "operational_cases": [{
-            "case_id": "unbound-us",
-            "market": "US",
-            "status": "waiting_settlement_evidence",
-            "trust_class": "trusted",
-            "evidence_count": 0,
-            "settlement_deadline_ms": None,
-            "reason_state": "cause_pending",
-            "timing_policy_hash": None,
-        }],
-    }
-    current_quality["aggregate_fingerprint"] = canonical_sha256(
-        current_quality["aggregate_by_market"]
-    )
-    current_quality["detail_fingerprint"] = canonical_sha256(
-        current_quality["operational_cases"]
+    case, read_model, current_quality = _lifecycle_shadow_inputs(
+        "unbound-us",
+        status="waiting_settlement_evidence",
+        reason_state="cause_pending",
+        pending_until_ms=deadline_ms,
+        timing_policy_hash=None,
+        settlement_deadline_ms=None,
     )
     legacy = build_lifecycle_datasets(
         cases=[case],
@@ -1040,45 +1064,14 @@ def test_lifecycle_quality_shadow_matches_without_timing_policy() -> None:
 
 def test_lifecycle_quality_shadow_matches_both_sides_of_deadline() -> None:
     deadline_ms = 1_800_000
-    case = {
-        "case_id": "pending-us",
-        "account": "lx",
-        "market": "US",
-        "symbol": "NVDA",
-        "status": "waiting_settlement_evidence",
-    }
-    read_model = {
-        "pending_until_ms": deadline_ms,
-        "reason_state": "cause_pending",
-        "timing_policy_hash": "a" * 64,
-    }
-    detail = {
-        "case_id": "pending-us",
-        "market": "US",
-        "status": "waiting_settlement_evidence",
-        "trust_class": "trusted",
-        "evidence_count": 0,
-        "settlement_deadline_ms": deadline_ms,
-        "reason_state": "cause_pending",
-        "timing_policy_hash": "a" * 64,
-    }
-    current_quality = {
-        "schema_version": "current_lifecycle_quality.v1",
-        "account": "lx",
-        "aggregate_by_market": [
-            {
-                "market": "US",
-                "total_case_count": 1,
-                "status_counts": {"waiting_settlement_evidence": 1},
-                "trust_class_counts": {"trusted": 1},
-            }
-        ],
-        "operational_cases": [detail],
-    }
-    current_quality["aggregate_fingerprint"] = canonical_sha256(
-        current_quality["aggregate_by_market"]
+    case, read_model, current_quality = _lifecycle_shadow_inputs(
+        "pending-us",
+        status="waiting_settlement_evidence",
+        reason_state="cause_pending",
+        pending_until_ms=deadline_ms,
+        timing_policy_hash="a" * 64,
+        settlement_deadline_ms=deadline_ms,
     )
-    current_quality["detail_fingerprint"] = canonical_sha256([detail])
 
     for now_ms, expected_status in (
         (deadline_ms, "partial"),
@@ -1187,14 +1180,7 @@ def test_lifecycle_quality_shadow_keeps_terminal_aggregate_counts() -> None:
             },
         }
     ]
-    current_quality = {
-        "schema_version": "current_lifecycle_quality.v1",
-        "account": "lx",
-        "aggregate_by_market": aggregates,
-        "operational_cases": [],
-        "aggregate_fingerprint": canonical_sha256(aggregates),
-        "detail_fingerprint": canonical_sha256([]),
-    }
+    current_quality = _lifecycle_quality_fact(aggregates, [])
     current_view = derive_lifecycle_quality_view(
         current_quality,
         now_ms=now_ms,
@@ -1246,45 +1232,14 @@ def test_lifecycle_quality_shadow_keeps_terminal_aggregate_counts() -> None:
 
 def test_lifecycle_quality_conflict_never_gets_deadline_grace() -> None:
     deadline_ms = 1_800_000
-    case = {
-        "case_id": "conflict-us",
-        "account": "lx",
-        "market": "US",
-        "symbol": "NVDA",
-        "status": "conflict",
-    }
-    read_model = {
-        "pending_until_ms": deadline_ms,
-        "reason_state": "conflict",
-        "timing_policy_hash": "a" * 64,
-    }
-    detail = {
-        "case_id": "conflict-us",
-        "market": "US",
-        "status": "conflict",
-        "trust_class": "trusted",
-        "evidence_count": 0,
-        "settlement_deadline_ms": deadline_ms,
-        "reason_state": "conflict",
-        "timing_policy_hash": "a" * 64,
-    }
-    current_quality = {
-        "schema_version": "current_lifecycle_quality.v1",
-        "account": "lx",
-        "aggregate_by_market": [
-            {
-                "market": "US",
-                "total_case_count": 1,
-                "status_counts": {"conflict": 1},
-                "trust_class_counts": {"trusted": 1},
-            }
-        ],
-        "operational_cases": [detail],
-    }
-    current_quality["aggregate_fingerprint"] = canonical_sha256(
-        current_quality["aggregate_by_market"]
+    case, read_model, current_quality = _lifecycle_shadow_inputs(
+        "conflict-us",
+        status="conflict",
+        reason_state="conflict",
+        pending_until_ms=deadline_ms,
+        timing_policy_hash="a" * 64,
+        settlement_deadline_ms=deadline_ms,
     )
-    current_quality["detail_fingerprint"] = canonical_sha256([detail])
 
     for now_ms in (deadline_ms - 1, deadline_ms, deadline_ms + 1):
         now = datetime.fromtimestamp(now_ms / 1000, tz=timezone.utc)

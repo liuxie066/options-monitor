@@ -665,22 +665,32 @@ def test_feishu_fixed_scan_persists_and_sends_exact_card_transport(monkeypatch, 
     assert "| 项目 | 数值 |" not in card_markdown
 
 
-def test_confirmed_delivery_records_degraded_evidence_when_tick_metrics_write_fails(
-    monkeypatch,
-    tmp_path: Path,
+@pytest.mark.parametrize(
+    ("failed_action", "expected_action", "run_id"),
+    [
+        ("write_tick_metrics", "write_tick_metrics", "metrics-degraded"),
+        ("append_tick_metrics_history", "append_tick_metrics_history", "history-degraded"),
+        ("apply_notify_results_to_tick_metrics", "write_tick_metrics", "history-degraded"),
+    ],
+    ids=["write-metrics", "append-history", "apply-notify-results"],
+)
+def test_confirmed_delivery_preserved_when_metrics_finalization_fails(
+    monkeypatch, tmp_path: Path, failed_action: str, expected_action: str, run_id: str,
 ) -> None:
     _patch_assembler(monkeypatch)
-    _patch_sender(monkeypatch)
+    calls = []
+    _patch_sender(monkeypatch, calls=calls)
     monkeypatch.setattr(
-        mod.state_repo,
-        "write_tick_metrics",
+        mod if failed_action == "apply_notify_results_to_tick_metrics" else mod.state_repo,
+        failed_action,
         lambda *_args, **_kwargs: (_ for _ in ()).throw(
             RuntimeError("metrics unavailable")
         ),
     )
-    bundle = _request(tmp_path, run_id="metrics-degraded")
+    bundle = _request(tmp_path, run_id=run_id)
 
     assert _run_flow(bundle.request) == 0
+    assert len(calls) == 1
     degraded = [
         event
         for event in bundle.request.runlog.events
@@ -688,10 +698,10 @@ def test_confirmed_delivery_records_degraded_evidence_when_tick_metrics_write_fa
         and event.get("status") == "degraded"
     ]
     assert degraded
-    assert degraded[-1]["data"]["action"] == "write_tick_metrics"
+    assert degraded[-1]["data"]["action"] == expected_action
     assert degraded[-1]["data"]["notification_delivery_confirmed"] is True
     assert any(
-        event.get("action") == "write_tick_metrics"
+        event.get("action") == expected_action
         and event.get("status") == "error"
         for event in bundle.request.audit_helper.events
     )
@@ -2023,43 +2033,6 @@ def test_history_save_error_is_not_a_successful_run(tmp_path, monkeypatch):
     with pytest.raises(DailyDecisionBriefStateError, match="disk_failed"):
         _run_flow(context.request)
     assert context.commits == []
-
-
-@pytest.mark.parametrize("failed_action", ["append_tick_metrics_history", "apply_notify_results_to_tick_metrics"])
-def test_confirmed_delivery_preserved_when_metrics_finalization_fails(
-    monkeypatch,
-    tmp_path: Path,
-    failed_action: str,
-) -> None:
-    _patch_assembler(monkeypatch)
-    calls = []
-    _patch_sender(monkeypatch, calls=calls)
-    monkeypatch.setattr(
-        mod.state_repo if failed_action == "append_tick_metrics_history" else mod,
-        failed_action,
-        lambda *_args, **_kwargs: (_ for _ in ()).throw(
-            RuntimeError("metrics unavailable")
-        ),
-    )
-    bundle = _request(tmp_path, run_id="history-degraded")
-
-    assert _run_flow(bundle.request) == 0
-    assert len(calls) == 1
-    degraded = [
-        event
-        for event in bundle.request.runlog.events
-        if event.get("step") == "finalize"
-        and event.get("status") == "degraded"
-    ]
-    assert degraded
-    expected_action = "append_tick_metrics_history" if failed_action == "append_tick_metrics_history" else "write_tick_metrics"
-    assert degraded[-1]["data"]["action"] == expected_action
-    assert degraded[-1]["data"]["notification_delivery_confirmed"] is True
-    assert any(
-        event.get("action") == expected_action
-        and event.get("status") == "error"
-        for event in bundle.request.audit_helper.events
-    )
 
 
 @pytest.mark.parametrize("path", ["delivered", "no_send", "disabled", "manual", "quiet"])

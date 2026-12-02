@@ -11,6 +11,7 @@ from pathlib import Path
 import pytest
 
 from test_candidate_snapshot_manifest import _seal_combo_bundle
+from tests.candidate_snapshot_test_support import snapshot_dependency_rows
 from src.application.agent_tools import project_reader
 from src.application.agent_tools.project_reader import ProjectReaderError
 from src.application.agent_tools.project_runs import discover_runs, load_run_bundle, project_run_files
@@ -134,7 +135,7 @@ def test_account_cursor_cannot_cross_scope(tmp_path, monkeypatch):
 
 def test_current_wheel_source_status_is_bound_and_not_exposed(tmp_path):
     from test_candidate_snapshot_manifest import (
-        CONFIG_HASH, POLICY_HASH, _account_dir, _dependencies, _publish_wheel_statuses,
+        CONFIG_HASH, POLICY_HASH, _account_dir, _publish_wheel_statuses,
     )
     from src.application.candidate_snapshot_manifest import publish_candidate_snapshot_manifest
     from src.application.wheel.candidate_snapshot import seal_wheel_candidate_snapshot
@@ -143,7 +144,7 @@ def test_current_wheel_source_status_is_bound_and_not_exposed(tmp_path):
     _publish_wheel_statuses(account_dir)
     seal_wheel_candidate_snapshot(
         base=tmp_path, run_id="run-1", account="lx", market="us", account_config_sha256=CONFIG_HASH,
-        strategy_policy_sha256=POLICY_HASH, dependencies=_dependencies(),
+        strategy_policy_sha256=POLICY_HASH, dependencies=snapshot_dependency_rows("12345"),
         scope_results=[{"symbol": "NVDA", "direction": direction, "status": "completed", "candidate_count": 0}
                        for direction in ("call", "put")], batches=[],
         run_mode={"scan_mode": "standard", "executable": True},
@@ -163,7 +164,7 @@ def test_same_run_accounts_have_separate_validated_resources(tmp_path):
     from test_candidate_snapshot_manifest import CONFIG_HASH, POLICY_HASH
     from src.application.strategy_scan_status import publish_strategy_scan_status_index, publish_strategy_scan_status
     from src.application.combo_yield_candidate_snapshot import seal_combo_yield_candidate_snapshot
-    from test_candidate_snapshot_manifest import _dependencies, _expected
+    from test_candidate_snapshot_manifest import _expected
     from src.application.candidate_snapshot_manifest import publish_candidate_snapshot_manifest
 
     _seal_combo_bundle(tmp_path)
@@ -176,7 +177,7 @@ def test_same_run_accounts_have_separate_validated_resources(tmp_path):
                                       run_mode={"scan_mode": "standard", "executable": True})
     seal_combo_yield_candidate_snapshot(base=tmp_path, run_id="run-1", account="sy", market="us",
                                         account_config_sha256=CONFIG_HASH, strategy_policy_sha256=POLICY_HASH,
-                                        dependencies=_dependencies(), scan_statuses=[{
+                                        dependencies=snapshot_dependency_rows("12345"), scan_statuses=[{
                                             "symbol": "NVDA", "strategy_mode": "combo_yield", "variant": "sp_lc", "status": "completed",
                                         }], ranked_pairs=[], run_mode={"scan_mode": "standard", "executable": True},
                                         sealed_at="2026-08-12T01:00:00Z")

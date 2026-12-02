@@ -90,6 +90,46 @@ def _small_spec(
     }
 
 
+def _phase_3a_spec() -> dict[str, Any]:
+    return _small_spec(
+        key="phase_3a.runtime",
+        event_count=20,
+        lot_count=4,
+        account_count=1,
+    )
+
+
+def _reference_phase_gate(timing, allocation):
+    return module._phase_3a_gate(
+        timing=timing,
+        allocation=allocation,
+        run_label="acceptance_5_warmups_30_repetitions",
+        comparable=True,
+        comparison_reason="reference_host_match",
+    )
+
+
+def _load_baseline_document(tmp_path: Path, document):
+    baseline = tmp_path / "baseline.json"
+    baseline.write_text(json.dumps(document), encoding="utf-8")
+    return module._load_baseline_dimensions(baseline, repo_root=tmp_path)
+
+
+def _worker_profiles(manifest):
+    return (
+        _profile_artifact(
+            manifest,
+            schema=module.CPU_PROFILE_SCHEMA,
+            mode="cprofile_separate_process",
+        ),
+        _profile_artifact(
+            manifest,
+            schema=module.ALLOCATION_PROFILE_SCHEMA,
+            mode="tracemalloc_separate_process",
+        ),
+    )
+
+
 def _phase_3a_batch_adjustments(
     spec: dict[str, Any],
     *,
@@ -764,38 +804,33 @@ def test_reference_host_gate_fails_when_either_history_subcase_exceeds_limit() -
 
 
 def test_hostile_baseline_metadata_is_clamped_and_payload_paths_are_discarded(tmp_path: Path) -> None:
-    baseline = tmp_path / "baseline.json"
-    baseline.write_text(
-        json.dumps(
-            {
-                "schema_version": "storage_runtime_baseline.v1",
-                "identity": {
-                    "runtime_root": "/do/not/retain",
-                    "ledger_sqlite": "/do/not/open.sqlite3",
-                },
-                "sqlite": {
-                    "status": "complete",
-                    "tables": [
-                        {
-                            "table": "trade_events",
-                            "row_count": 10**12,
-                            "json_bytes": 10**18,
-                            "payload": {"secret": "must not be consumed"},
-                        },
-                        {"table": "position_lots", "row_count": 10**9, "fields_json": "ignored"},
-                    ],
-                },
-                "runtime_storage": {
-                    "account_count": 10**6,
-                    "account_count_status": "complete",
-                    "largest_files": ["private"],
-                },
-            }
-        ),
-        encoding="utf-8",
+    dimensions = _load_baseline_document(
+        tmp_path,
+        {
+            "schema_version": "storage_runtime_baseline.v1",
+            "identity": {
+                "runtime_root": "/do/not/retain",
+                "ledger_sqlite": "/do/not/open.sqlite3",
+            },
+            "sqlite": {
+                "status": "complete",
+                "tables": [
+                    {
+                        "table": "trade_events",
+                        "row_count": 10**12,
+                        "json_bytes": 10**18,
+                        "payload": {"secret": "must not be consumed"},
+                    },
+                    {"table": "position_lots", "row_count": 10**9, "fields_json": "ignored"},
+                ],
+            },
+            "runtime_storage": {
+                "account_count": 10**6,
+                "account_count_status": "complete",
+                "largest_files": ["private"],
+            },
+        },
     )
-
-    dimensions = module._load_baseline_dimensions(baseline, repo_root=tmp_path)
     specs = module._build_scenario_specs(dimensions, selected=["history_10x"])
 
     assert dimensions.event_count == module.MAX_CURRENT_EVENTS
@@ -810,30 +845,25 @@ def test_hostile_baseline_metadata_is_clamped_and_payload_paths_are_discarded(tm
 
 
 def test_baseline_account_dimension_uses_payload_free_aggregate_only(tmp_path: Path) -> None:
-    baseline = tmp_path / "baseline.json"
-    baseline.write_text(
-        json.dumps(
-            {
-                "schema_version": "storage_runtime_baseline.v1",
-                "sqlite": {
-                    "status": "complete",
-                    "tables": [
-                        {"table": "trade_events", "row_count": 20, "json_bytes": 20_000},
-                        {"table": "position_lots", "row_count": 4, "json_bytes": 4_000},
-                    ],
-                },
-                "runtime_storage": {
-                    "account_count": 3,
-                    "account_count_status": "complete",
-                    "roots": [{"root": "output_accounts", "status": "complete", "file_count": 3, "size_bytes": 100}],
-                    "largest_files": ["must not be retained"],
-                },
-            }
-        ),
-        encoding="utf-8",
+    dimensions = _load_baseline_document(
+        tmp_path,
+        {
+            "schema_version": "storage_runtime_baseline.v1",
+            "sqlite": {
+                "status": "complete",
+                "tables": [
+                    {"table": "trade_events", "row_count": 20, "json_bytes": 20_000},
+                    {"table": "position_lots", "row_count": 4, "json_bytes": 4_000},
+                ],
+            },
+            "runtime_storage": {
+                "account_count": 3,
+                "account_count_status": "complete",
+                "roots": [{"root": "output_accounts", "status": "complete", "file_count": 3, "size_bytes": 100}],
+                "largest_files": ["must not be retained"],
+            },
+        },
     )
-
-    dimensions = module._load_baseline_dimensions(baseline, repo_root=tmp_path)
 
     fanout = module._build_scenario_specs(dimensions, selected=["account_fanout"])[0]
 
@@ -848,19 +878,14 @@ def test_baseline_account_dimension_uses_payload_free_aggregate_only(tmp_path: P
 def test_legacy_baseline_without_exact_account_count_is_fail_closed_for_fanout(
     tmp_path: Path,
 ) -> None:
-    baseline = tmp_path / "baseline.json"
-    baseline.write_text(
-        json.dumps(
-            {
-                "schema_version": "storage_runtime_baseline.v1",
-                "sqlite": {"status": "complete", "tables": []},
-                "runtime_storage": {"roots": [{"root": "output_accounts", "status": "complete", "file_count": 12}]},
-            }
-        ),
-        encoding="utf-8",
+    dimensions = _load_baseline_document(
+        tmp_path,
+        {
+            "schema_version": "storage_runtime_baseline.v1",
+            "sqlite": {"status": "complete", "tables": []},
+            "runtime_storage": {"roots": [{"root": "output_accounts", "status": "complete", "file_count": 12}]},
+        },
     )
-
-    dimensions = module._load_baseline_dimensions(baseline, repo_root=tmp_path)
     fanout = module._build_scenario_specs(dimensions, selected=["account_fanout"])[0]
 
     assert dimensions.account_count == module.DEFAULT_ACCOUNT_COUNT
@@ -871,22 +896,17 @@ def test_legacy_baseline_without_exact_account_count_is_fail_closed_for_fanout(
 def test_empty_observed_account_root_is_not_treated_as_configured_cardinality(
     tmp_path: Path,
 ) -> None:
-    baseline = tmp_path / "baseline.json"
-    baseline.write_text(
-        json.dumps(
-            {
-                "schema_version": "storage_runtime_baseline.v1",
-                "sqlite": {"status": "complete", "tables": []},
-                "runtime_storage": {
-                    "account_count": 0,
-                    "account_count_status": "complete",
-                },
-            }
-        ),
-        encoding="utf-8",
+    dimensions = _load_baseline_document(
+        tmp_path,
+        {
+            "schema_version": "storage_runtime_baseline.v1",
+            "sqlite": {"status": "complete", "tables": []},
+            "runtime_storage": {
+                "account_count": 0,
+                "account_count_status": "complete",
+            },
+        },
     )
-
-    dimensions = module._load_baseline_dimensions(baseline, repo_root=tmp_path)
     fanout = module._build_scenario_specs(dimensions, selected=["account_fanout"])[0]
 
     assert dimensions.account_count == module.DEFAULT_ACCOUNT_COUNT
@@ -899,22 +919,17 @@ def test_malformed_account_count_is_not_coerced_into_an_exact_dimension(
     tmp_path: Path,
     invalid_count: object,
 ) -> None:
-    baseline = tmp_path / "baseline.json"
-    baseline.write_text(
-        json.dumps(
-            {
-                "schema_version": "storage_runtime_baseline.v1",
-                "sqlite": {"status": "complete", "tables": []},
-                "runtime_storage": {
-                    "account_count": invalid_count,
-                    "account_count_status": "complete",
-                },
-            }
-        ),
-        encoding="utf-8",
+    dimensions = _load_baseline_document(
+        tmp_path,
+        {
+            "schema_version": "storage_runtime_baseline.v1",
+            "sqlite": {"status": "complete", "tables": []},
+            "runtime_storage": {
+                "account_count": invalid_count,
+                "account_count_status": "complete",
+            },
+        },
     )
-
-    dimensions = module._load_baseline_dimensions(baseline, repo_root=tmp_path)
 
     assert dimensions.account_count == module.DEFAULT_ACCOUNT_COUNT
     assert dimensions.metadata["account_dimension_source"] == (
@@ -1004,13 +1019,7 @@ def test_parent_publishes_all_six_artifacts_atomically_and_labels_smoke(
 def test_phase_3a_gate_passes_only_complete_reference_evidence() -> None:
     timing, allocation = _passing_phase_gate_inputs()
 
-    result = module._phase_3a_gate(
-        timing=timing,
-        allocation=allocation,
-        run_label="acceptance_5_warmups_30_repetitions",
-        comparable=True,
-        comparison_reason="reference_host_match",
-    )
+    result = _reference_phase_gate(timing, allocation)
 
     assert result["lot_diff_publication"]["status"] == "pass"
     assert result["checkpoint_tail"]["status"] == "pass"
@@ -1027,13 +1036,7 @@ def test_phase_3a_gate_does_not_hide_non_checkpoint_failure() -> None:
         module._timing_distribution([module.PHASE_3A_WALL_LIMIT_NS + 1] * 30)
     )
 
-    result = module._phase_3a_gate(
-        timing=timing,
-        allocation=allocation,
-        run_label="acceptance_5_warmups_30_repetitions",
-        comparable=True,
-        comparison_reason="reference_host_match",
-    )
+    result = _reference_phase_gate(timing, allocation)
 
     assert result["lot_diff_publication"]["status"] == "fail"
     assert result["checkpoint_tail"]["status"] == "pass"
@@ -1045,23 +1048,11 @@ def test_phase_3a_candidate_gate_counts_unique_ids_not_repeat_calls() -> None:
     calls = timing["comparable_facades"][0]["fast"]["call_count_max"]
     calls["candidate_event_ids_requested"] = 4
 
-    repeated_same_id = module._phase_3a_gate(
-        timing=timing,
-        allocation=allocation,
-        run_label="acceptance_5_warmups_30_repetitions",
-        comparable=True,
-        comparison_reason="reference_host_match",
-    )
+    repeated_same_id = _reference_phase_gate(timing, allocation)
     assert repeated_same_id["lot_diff_publication"]["status"] == "pass"
 
     calls["candidate_event_ids_unique"] = 2
-    unbounded = module._phase_3a_gate(
-        timing=timing,
-        allocation=allocation,
-        run_label="acceptance_5_warmups_30_repetitions",
-        comparable=True,
-        comparison_reason="reference_host_match",
-    )
+    unbounded = _reference_phase_gate(timing, allocation)
     assert "single_combo_metadata_close:candidate_id_lookup_unbounded" in unbounded[
         "lot_diff_publication"
     ]["failures"]
@@ -1071,13 +1062,7 @@ def test_phase_3a_gate_rejects_checkpoint_write_between_rotations() -> None:
     timing, allocation = _passing_phase_gate_inputs()
     timing["checkpoint"]["no_rotation"]["checkpoint_row_deltas"] = [1]
 
-    result = module._phase_3a_gate(
-        timing=timing,
-        allocation=allocation,
-        run_label="acceptance_5_warmups_30_repetitions",
-        comparable=True,
-        comparison_reason="reference_host_match",
-    )
+    result = _reference_phase_gate(timing, allocation)
 
     assert result["lot_diff_publication"]["status"] == "pass"
     assert result["checkpoint_tail"]["status"] == "fail"
@@ -1115,12 +1100,7 @@ def test_phase_3a_worker_validation_requires_exact_5_30_samples() -> None:
 
 
 def test_phase_3a_pair_uses_independent_identical_database_copies() -> None:
-    spec = _small_spec(
-        key="phase_3a.runtime",
-        event_count=20,
-        lot_count=4,
-        account_count=1,
-    )
+    spec = _phase_3a_spec()
     with module._temporary_phase_3a_base(spec, seed=module.SEED) as base:
         result = module._phase_3a_pair(
             base,
@@ -1145,12 +1125,7 @@ def test_phase_3a_batch_adjust_full_prefix_reads_are_bounded(
 ) -> None:
     from src.application.ledger.commands import record_manual_position_adjustments
 
-    spec = _small_spec(
-        key="phase_3a.runtime",
-        event_count=20,
-        lot_count=4,
-        account_count=1,
-    )
+    spec = _phase_3a_spec()
     with module._temporary_phase_3a_base(spec, seed=module.SEED) as base:
         with module._temporary_phase_3a_clone(
             base,
@@ -1171,12 +1146,7 @@ def test_phase_3a_batch_adjust_full_prefix_reads_are_bounded(
 def test_phase_3a_batch_adjust_same_time_preserves_order_and_parity() -> None:
     from src.application.ledger.commands import record_manual_position_adjustments
 
-    spec = _small_spec(
-        key="phase_3a.runtime",
-        event_count=20,
-        lot_count=4,
-        account_count=1,
-    )
+    spec = _phase_3a_spec()
     observed: dict[str, dict[str, Any]] = {}
     with module._temporary_phase_3a_base(spec, seed=module.SEED) as base:
         for checkpoint_mode in ("enabled", "disabled"):
@@ -1205,12 +1175,7 @@ def test_phase_3a_batch_adjust_same_time_preserves_order_and_parity() -> None:
 def test_phase_3a_batch_adjust_invalid_item_writes_nothing() -> None:
     from src.application.ledger.commands import record_manual_position_adjustments
 
-    spec = _small_spec(
-        key="phase_3a.runtime",
-        event_count=20,
-        lot_count=4,
-        account_count=1,
-    )
+    spec = _phase_3a_spec()
     with module._temporary_phase_3a_base(spec, seed=module.SEED) as base:
         with module._temporary_phase_3a_clone(base, checkpoint_mode="disabled") as context:
             repo = context["repo"]
@@ -1233,12 +1198,7 @@ def test_phase_3a_batch_adjust_invalid_item_writes_nothing() -> None:
 def test_phase_3a_batch_adjust_duplicate_target_writes_nothing() -> None:
     from src.application.ledger.commands import record_manual_position_adjustments
 
-    spec = _small_spec(
-        key="phase_3a.runtime",
-        event_count=20,
-        lot_count=4,
-        account_count=1,
-    )
+    spec = _phase_3a_spec()
     with module._temporary_phase_3a_base(spec, seed=module.SEED) as base:
         with module._temporary_phase_3a_clone(base, checkpoint_mode="disabled") as context:
             repo = context["repo"]
@@ -1256,12 +1216,7 @@ def test_phase_3a_batch_adjust_transaction_drift_writes_nothing(
 ) -> None:
     from src.application.ledger.commands import record_manual_position_adjustments
 
-    spec = _small_spec(
-        key="phase_3a.runtime",
-        event_count=20,
-        lot_count=4,
-        account_count=1,
-    )
+    spec = _phase_3a_spec()
     with module._temporary_phase_3a_base(spec, seed=module.SEED) as base:
         with module._temporary_phase_3a_clone(base, checkpoint_mode="disabled") as context:
             repo = context["repo"]
@@ -1292,12 +1247,7 @@ def test_phase_3a_batch_adjust_late_failure_rolls_back_everything(
     import src.application.ledger.manual_trades as manual_trades
     from src.application.ledger.commands import record_manual_position_adjustments
 
-    spec = _small_spec(
-        key="phase_3a.runtime",
-        event_count=20,
-        lot_count=4,
-        account_count=1,
-    )
+    spec = _phase_3a_spec()
     with module._temporary_phase_3a_base(spec, seed=module.SEED) as base:
         with module._temporary_phase_3a_clone(base, checkpoint_mode="disabled") as context:
             repo = context["repo"]
@@ -1323,12 +1273,7 @@ def test_phase_3a_batch_adjust_late_failure_rolls_back_everything(
 def test_phase_3a_special_combo_fixture_completes_without_diagnostics() -> None:
     from src.application.ledger.publisher import project_stored_trade_events_to_position_lots
 
-    spec = _small_spec(
-        key="phase_3a.runtime",
-        event_count=20,
-        lot_count=4,
-        account_count=1,
-    )
+    spec = _phase_3a_spec()
     with module._temporary_phase_3a_base(spec, seed=module.SEED) as base:
         with module._temporary_phase_3a_clone(base, checkpoint_mode="disabled") as context:
             result = module._phase_3a_operation(
@@ -1389,16 +1334,7 @@ def test_worker_artifact_validation_rejects_fixture_identity_drift() -> None:
         run_label="non_acceptance_smoke",
     )
     timing = _timing_artifact(manifest)
-    cpu = _profile_artifact(
-        manifest,
-        schema=module.CPU_PROFILE_SCHEMA,
-        mode="cprofile_separate_process",
-    )
-    allocation = _profile_artifact(
-        manifest,
-        schema=module.ALLOCATION_PROFILE_SCHEMA,
-        mode="tracemalloc_separate_process",
-    )
+    cpu, allocation = _worker_profiles(manifest)
     cpu = copy.deepcopy(cpu)
     cpu["scenarios"][0]["fixture_sha256"] = "0" * 64
 
@@ -1458,16 +1394,7 @@ def test_worker_artifact_validation_fails_closed_on_invalid_timing(
         run_label="acceptance_5_warmups_30_repetitions",
     )
     timing = _timing_artifact(manifest)
-    cpu = _profile_artifact(
-        manifest,
-        schema=module.CPU_PROFILE_SCHEMA,
-        mode="cprofile_separate_process",
-    )
-    allocation = _profile_artifact(
-        manifest,
-        schema=module.ALLOCATION_PROFILE_SCHEMA,
-        mode="tracemalloc_separate_process",
-    )
+    cpu, allocation = _worker_profiles(manifest)
     mutate(timing)
 
     with pytest.raises(RuntimeError, match=message):

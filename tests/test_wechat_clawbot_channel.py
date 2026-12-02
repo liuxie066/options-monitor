@@ -342,30 +342,22 @@ def test_wechat_clawbot_bind_persists_context_token(tmp_path: Path) -> None:
 def test_wechat_clawbot_refreshes_matching_binding_from_inbound_message(tmp_path: Path) -> None:
     state_dir = tmp_path / "wechat-state"
     state_dir.mkdir()
-    (state_dir / "bindings.json").write_text(
-        json.dumps(
-            {
-                "bindings": {
-                    "ops": {
-                        "to_user_id": "user_1",
-                        "context_token": "ctx_old",
-                        "group_id": None,
-                        "chat_key": "user_1",
-                        "last_message_id": "msg_old",
-                        "last_text": "bind ops",
-                        "updated_at_utc": "2026-06-10T00:00:00+00:00",
-                    },
-                    "other": {
-                        "to_user_id": "user_2",
-                        "context_token": "ctx_other",
-                        "group_id": None,
-                    },
-                }
+    _write_wechat_bindings(state_dir, {
+            "ops": {
+                "to_user_id": "user_1",
+                "context_token": "ctx_old",
+                "group_id": None,
+                "chat_key": "user_1",
+                "last_message_id": "msg_old",
+                "last_text": "bind ops",
+                "updated_at_utc": "2026-06-10T00:00:00+00:00",
             },
-            ensure_ascii=False,
-        ),
-        encoding="utf-8",
-    )
+            "other": {
+                "to_user_id": "user_2",
+                "context_token": "ctx_other",
+                "group_id": None,
+            },
+        })
 
     out = refresh_wechat_clawbot_bindings_from_message(
         base=tmp_path,
@@ -392,39 +384,25 @@ def test_wechat_clawbot_refreshes_matching_binding_from_inbound_message(tmp_path
 def test_wechat_clawbot_refreshes_notification_binding_from_inbound_message(tmp_path: Path) -> None:
     state_dir = tmp_path / "wechat-state"
     state_dir.mkdir()
-    (state_dir / "bindings.json").write_text(
-        json.dumps(
-            {
-                "bindings": {
-                    "ops": {
-                        "to_user_id": "user_1",
-                        "context_token": "stale_ctx",
-                        "group_id": "group_1",
-                        "chat_key": "group_1",
-                        "last_message_id": "msg_old",
-                    },
-                    "other": {
-                        "to_user_id": "stale_other",
-                        "context_token": "other_ctx",
-                    },
-                }
+    _write_wechat_bindings(state_dir, {
+            "ops": {
+                "to_user_id": "user_1",
+                "context_token": "stale_ctx",
+                "group_id": "group_1",
+                "chat_key": "group_1",
+                "last_message_id": "msg_old",
             },
-            ensure_ascii=False,
-        ),
-        encoding="utf-8",
-    )
+            "other": {
+                "to_user_id": "stale_other",
+                "context_token": "other_ctx",
+            },
+        })
 
     out = refresh_wechat_clawbot_binding_from_inbound_message(
         base=tmp_path,
         target="wechat:ops",
         notifications={"wechat_clawbot_state_dir": str(state_dir)},
-        message={
-            "from_user_id": "user_1",
-            "group_id": "group_1",
-            "context_token": "ctx_1",
-            "message_id": "msg_1",
-            "item_list": [{"type": 1, "text_item": {"text": "/status"}}],
-        },
+        message=_wechat_inbound_message(),
     )
 
     assert out["reason"] == "refreshed_from_inbound"
@@ -457,13 +435,7 @@ def test_wechat_clawbot_refreshes_notification_binding_from_successful_reply(tmp
         base=tmp_path,
         target="wechat:ops",
         notifications={"wechat_clawbot_state_dir": str(state_dir)},
-        message={
-            "from_user_id": "user_1",
-            "group_id": "group_1",
-            "context_token": "ctx_1",
-            "message_id": "msg_1",
-            "item_list": [{"type": 1, "text_item": {"text": "/status"}}],
-        },
+        message=_wechat_inbound_message(),
         reply_status={"attempted": True, "ok": True, "outbound_message_id": "reply_1"},
     )
 
@@ -483,13 +455,7 @@ def test_wechat_clawbot_refreshes_notification_binding_from_successful_reply(tmp
 
 def test_wechat_clawbot_message_adapter_builds_bot_request(tmp_path: Path) -> None:
     request = wechat_clawbot_message_to_bot_request(
-        {
-            "from_user_id": "user_1",
-            "group_id": "group_1",
-            "context_token": "ctx_1",
-            "message_id": "msg_1",
-            "item_list": [{"type": 1, "text_item": {"text": "状态"}}],
-        },
+        _wechat_inbound_message("状态"),
         config_key="us",
         received_monotonic=123.25,
         audit_db=str(tmp_path / "audit.sqlite3"),

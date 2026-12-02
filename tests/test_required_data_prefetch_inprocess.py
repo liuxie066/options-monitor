@@ -1464,15 +1464,12 @@ def test_inprocess_prefetch_uses_spot_aware_plan_for_combo_yield_call_floor(tmp_
     ]
     captured: dict[str, object] = {}
 
-    def fake_build_ready_futu_gateway(**kwargs):
-        return _Gateway()
 
     def fake_fetch_symbol(symbol: str, **kwargs: object) -> dict[str, object]:
         captured.update(kwargs)
         return _strict_success_rows_for_fetch(symbol, kwargs)
 
-    monkeypatch.setattr("src.infrastructure.futu_gateway.build_ready_futu_gateway", fake_build_ready_futu_gateway)
-    monkeypatch.setattr(mod, "resolve_watchlist_config", lambda cfg: watchlist)
+    _patch_prefetch_sources(monkeypatch, watchlist=watchlist)
     monkeypatch.setattr(mod, "fetch_symbol", fake_fetch_symbol)
     monkeypatch.setattr(mod, "adapt_opend_tool_payload", lambda payload: {"source_name": "opend", "payload": payload})
     monkeypatch.setattr(mod.state_repo, "append_source_snapshot_event", lambda *args, **kwargs: None)
@@ -1510,8 +1507,6 @@ def test_prefetch_dedupes_same_run_symbol_and_merges_strategy_bounds(tmp_path: P
     ]
     captured_calls: list[dict[str, object]] = []
 
-    def fake_build_ready_futu_gateway(**kwargs):
-        return _Gateway()
 
     def fake_fetch_symbol(symbol: str, **kwargs: object) -> dict[str, object]:
         captured_calls.append({"symbol": symbol, **kwargs})
@@ -1531,8 +1526,7 @@ def test_prefetch_dedupes_same_run_symbol_and_merges_strategy_bounds(tmp_path: P
             },
         )
 
-    monkeypatch.setattr("src.infrastructure.futu_gateway.build_ready_futu_gateway", fake_build_ready_futu_gateway)
-    monkeypatch.setattr(mod, "resolve_watchlist_config", lambda cfg: watchlist)
+    _patch_prefetch_sources(monkeypatch, watchlist=watchlist)
     monkeypatch.setattr(mod, "has_shared_required_data", lambda symbol, root: False)
     monkeypatch.setattr(mod, "fetch_symbol", fake_fetch_symbol)
     _patch_success_finalizer(monkeypatch)
@@ -2240,15 +2234,12 @@ def test_prefetch_shared_required_data_candidate_universe_stable_for_same_accoun
     ]
     fetch_calls: list[str] = []
 
-    def fake_build_ready_futu_gateway(**kwargs):
-        return _Gateway()
 
     def fake_fetch_symbol(symbol: str, **kwargs: object) -> dict[str, object]:
         fetch_calls.append(symbol)
         return _strict_success_rows_for_fetch(symbol, kwargs)
 
-    monkeypatch.setattr("src.infrastructure.futu_gateway.build_ready_futu_gateway", fake_build_ready_futu_gateway)
-    monkeypatch.setattr(mod, "resolve_watchlist_config", lambda cfg: watchlist)
+    _patch_prefetch_sources(monkeypatch, watchlist=watchlist)
     monkeypatch.setattr(mod, "fetch_symbol", fake_fetch_symbol)
     monkeypatch.setattr(mod, "adapt_opend_tool_payload", lambda payload: {"source_name": "opend", "payload": payload})
     monkeypatch.setattr(mod.state_repo, "append_source_snapshot_event", _fail_source_snapshot_append)
@@ -2282,8 +2273,6 @@ def test_inprocess_prefetch_executes_budgeted_waves_with_safe_option_chain_limit
     ]
     captured_calls: list[dict[str, object]] = []
 
-    def fake_build_ready_futu_gateway(**kwargs):
-        return _Gateway()
 
     def fake_fetch_symbol(symbol: str, **kwargs: object) -> dict[str, object]:
         captured_calls.append({"symbol": symbol, **kwargs})
@@ -2293,8 +2282,7 @@ def test_inprocess_prefetch_executes_budgeted_waves_with_safe_option_chain_limit
             meta={"opend_call_count": 1},
         )
 
-    monkeypatch.setattr("src.infrastructure.futu_gateway.build_ready_futu_gateway", fake_build_ready_futu_gateway)
-    monkeypatch.setattr(mod, "resolve_watchlist_config", lambda cfg: watchlist)
+    _patch_prefetch_sources(monkeypatch, watchlist=watchlist)
     monkeypatch.setattr(mod, "has_shared_required_data", lambda symbol, root: False)
     monkeypatch.setattr(mod, "fetch_symbol", fake_fetch_symbol)
     _patch_success_finalizer(monkeypatch)
@@ -2327,8 +2315,6 @@ def test_inprocess_prefetch_waits_after_rate_limited_wave_before_next_wave(tmp_p
     ]
     sleeps: list[float] = []
 
-    def fake_build_ready_futu_gateway(**kwargs):
-        return _Gateway()
 
     def fake_fetch_symbol(symbol: str, **kwargs: object) -> dict[str, object]:
         meta: dict[str, object] = {"status": "ok", "error": "", "source": "opend", "opend_call_count": 1}
@@ -2351,8 +2337,7 @@ def test_inprocess_prefetch_waits_after_rate_limited_wave_before_next_wave(tmp_p
             "meta": meta,
         }
 
-    monkeypatch.setattr("src.infrastructure.futu_gateway.build_ready_futu_gateway", fake_build_ready_futu_gateway)
-    monkeypatch.setattr(mod, "resolve_watchlist_config", lambda cfg: watchlist)
+    _patch_prefetch_sources(monkeypatch, watchlist=watchlist)
     monkeypatch.setattr(mod, "has_shared_required_data", lambda symbol, root: False)
     monkeypatch.setattr(mod, "fetch_symbol", fake_fetch_symbol)
     _patch_success_finalizer(monkeypatch)
@@ -2391,8 +2376,6 @@ def test_inprocess_prefetch_summary_records_partial_expiration_rate_limit_class(
         }
     ]
 
-    def fake_build_ready_futu_gateway(**kwargs):
-        return _Gateway()
 
     def fake_fetch_symbol(symbol: str, **kwargs: object) -> dict[str, object]:
         return {
@@ -2417,8 +2400,7 @@ def test_inprocess_prefetch_summary_records_partial_expiration_rate_limit_class(
             },
         }
 
-    monkeypatch.setattr("src.infrastructure.futu_gateway.build_ready_futu_gateway", fake_build_ready_futu_gateway)
-    monkeypatch.setattr(mod, "resolve_watchlist_config", lambda cfg: watchlist)
+    _patch_prefetch_sources(monkeypatch, watchlist=watchlist)
     monkeypatch.setattr(mod, "has_shared_required_data", lambda symbol, root: False)
     monkeypatch.setattr(mod, "fetch_symbol", fake_fetch_symbol)
     monkeypatch.setattr(mod, "adapt_opend_tool_payload", lambda payload: {"source_name": "opend", "payload": payload})
@@ -3354,6 +3336,20 @@ def test_opening_chain_warmup_termination_releases_child_owned_lock(
         pass
 
 
+def _run_us_chain_warmup(tmp_path: Path, stop: str) -> dict[str, object]:
+    return mod.warm_required_data_chain_cache(
+        base=tmp_path,
+        base_cfg={"symbols": []},
+        cfg_path=tmp_path / "config.us.json",
+        accounts=["lx"],
+        markets_to_run=["US"],
+        symbols_arg=None,
+        next_formal_target_utc=stop,
+        worker_stop_at_utc=stop,
+        lock_release_by_utc=stop,
+    )
+
+
 def test_opening_chain_warmup_supervisor_collects_normal_child_final(
     tmp_path: Path,
     monkeypatch,
@@ -3377,17 +3373,7 @@ def test_opening_chain_warmup_supervisor_collects_normal_child_final(
     )
     monkeypatch.setattr(mod.multiprocessing, "get_context", lambda _mode: context)
 
-    summary = mod.warm_required_data_chain_cache(
-        base=tmp_path,
-        base_cfg={"symbols": []},
-        cfg_path=tmp_path / "config.us.json",
-        accounts=["lx"],
-        markets_to_run=["US"],
-        symbols_arg=None,
-        next_formal_target_utc=stop,
-        worker_stop_at_utc=stop,
-        lock_release_by_utc=stop,
-    )
+    summary = _run_us_chain_warmup(tmp_path, stop)
 
     assert summary["status"] == "not_applicable"
     assert summary["child_terminated"] is False
@@ -3422,17 +3408,7 @@ def test_opening_chain_warmup_supervisor_accounts_for_child_crash(
     monkeypatch.setattr(mod.multiprocessing, "get_context", lambda _mode: context)
     stop = (datetime.now(timezone.utc) + timedelta(seconds=30)).isoformat().replace("+00:00", "Z")
 
-    summary = mod.warm_required_data_chain_cache(
-        base=tmp_path,
-        base_cfg={"symbols": []},
-        cfg_path=tmp_path / "config.us.json",
-        accounts=["lx"],
-        markets_to_run=["US"],
-        symbols_arg=None,
-        next_formal_target_utc=stop,
-        worker_stop_at_utc=stop,
-        lock_release_by_utc=stop,
-    )
+    summary = _run_us_chain_warmup(tmp_path, stop)
 
     assert summary["status"] == "degraded"
     assert summary["failed_shards"] == 2
@@ -3462,17 +3438,7 @@ def test_opening_chain_warmup_supervisor_rejects_child_that_survives_kill(
     stop = (datetime.now(timezone.utc) + timedelta(seconds=0.01)).isoformat().replace("+00:00", "Z")
 
     with pytest.raises(RuntimeError, match="child survived kill"):
-        mod.warm_required_data_chain_cache(
-            base=tmp_path,
-            base_cfg={"symbols": []},
-            cfg_path=tmp_path / "config.us.json",
-            accounts=["lx"],
-            markets_to_run=["US"],
-            symbols_arg=None,
-            next_formal_target_utc=stop,
-            worker_stop_at_utc=stop,
-            lock_release_by_utc=stop,
-        )
+        _run_us_chain_warmup(tmp_path, stop)
 
 
 @pytest.mark.parametrize("side,spot,held_strike", [("put", 100.0, 90.0), ("call", 111.0, 120.0)])

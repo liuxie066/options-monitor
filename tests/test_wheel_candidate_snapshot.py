@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from tests.candidate_snapshot_test_support import snapshot_dependency_rows as _dependencies
+
 import json
 from pathlib import Path
 
@@ -15,19 +17,6 @@ from src.application.wheel.candidate_snapshot import (
     load_wheel_candidate_snapshot,
     seal_wheel_candidate_snapshot,
 )
-
-
-def _dependencies() -> list[dict]:
-    return [
-        {"kind": kind, "relpath": None, "sha256": char * 64}
-        for kind, char in (
-            ("required_data", "a"),
-            ("portfolio", "b"),
-            ("ledger", "c"),
-            ("fx", "d"),
-            ("earnings_rv", "e"),
-        )
-    ]
 
 
 def _scope(*, direction: str = "call", candidate_count: int = 1) -> dict:

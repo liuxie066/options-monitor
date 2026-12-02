@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from tests.required_data_plan_test_support import nvda_discovery_identity
+
 from copy import deepcopy
 import math
 
@@ -112,14 +114,7 @@ def _success_rows_plan() -> dict[str, object]:
             "expirations": ["2026-08-21", "2026-09-18"],
             "observed_at_utc": "2026-07-27T10:00:00+00:00",
             "completed_at_utc": "2026-07-27T10:00:01+00:00",
-            "request_identity": {
-                "symbol": "NVDA",
-                "underlier": "US.NVDA",
-                "source": "opend",
-                "host": HOST,
-                "port": PORT,
-                "trading_date": TRADING_DATE,
-            },
+            "request_identity": nvda_discovery_identity(TRADING_DATE),
             "error": None,
         },
         "projection_outcome": "success_rows",
@@ -207,14 +202,7 @@ def _success_empty_plan() -> dict[str, object]:
             "expirations": [],
             "observed_at_utc": "2026-07-27T10:00:00+00:00",
             "completed_at_utc": "2026-07-27T10:00:01+00:00",
-            "request_identity": {
-                "symbol": "NVDA",
-                "underlier": "US.NVDA",
-                "source": "opend",
-                "host": HOST,
-                "port": PORT,
-                "trading_date": TRADING_DATE,
-            },
+            "request_identity": nvda_discovery_identity(TRADING_DATE),
             "error": None,
         },
         "projection_outcome": "success_empty",

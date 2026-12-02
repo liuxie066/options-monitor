@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from tests.candidate_snapshot_test_support import snapshot_dependency_rows as _dependencies
+
 import json
 from pathlib import Path
 
@@ -20,19 +22,6 @@ from src.application.combo_yield_candidate_snapshot import (
     seal_combo_yield_candidate_snapshot,
     validate_combo_yield_candidate_snapshot,
 )
-
-
-def _dependencies() -> list[dict]:
-    return [
-        {"kind": kind, "relpath": None, "sha256": char * 64}
-        for kind, char in (
-            ("required_data", "a"),
-            ("portfolio", "b"),
-            ("ledger", "c"),
-            ("fx", "d"),
-            ("earnings_rv", "e"),
-        )
-    ]
 
 
 def _scope(*, status: str = "completed", reason: str | None = None) -> dict:

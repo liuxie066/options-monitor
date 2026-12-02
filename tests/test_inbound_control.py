@@ -443,12 +443,10 @@ def _write_inbound_runtime_config(tmp_path: Path) -> tuple[Path, Path]:
 
 
 def _write_symbols_runtime_config(tmp_path: Path) -> Path:
-    from src.application.config_yaml import build_yaml_runtime_config_file
-
     data_cfg_path = tmp_path / "portfolio.runtime.json"
     data_cfg_path.write_text(json.dumps({"option_positions": {}}, ensure_ascii=False, indent=2), encoding="utf-8")
-    config_yaml = tmp_path / "config.yaml"
-    config_yaml.write_text(
+    _, cfg_paths = _write_symbol_yaml_config(
+        tmp_path,
         f"""\
 accounts:
   sy:
@@ -489,23 +487,9 @@ markets:
         covered_call:
           enabled: false
 """,
-        encoding="utf-8",
+        ("us", "hk"),
     )
-    cfg_path = tmp_path / "config.us.json"
-    hk_cfg_path = tmp_path / "config.hk.json"
-    build_yaml_runtime_config_file(
-        repo_root=Path(__file__).resolve().parents[1],
-        market="us",
-        config_path=config_yaml,
-        output_config_path=cfg_path,
-    )
-    build_yaml_runtime_config_file(
-        repo_root=Path(__file__).resolve().parents[1],
-        market="hk",
-        config_path=config_yaml,
-        output_config_path=hk_cfg_path,
-    )
-    return cfg_path
+    return cfg_paths["us"]
 
 
 def _runtime_cfg(data_config_ref: str, *, market: str = "us") -> dict:
@@ -562,25 +546,23 @@ def _read_intent(intent_name: str, arguments: dict[str, Any] | None = None) -> C
     return ControlCommand(intent_name=intent_name, arguments=dict(arguments or {}), source="test")
 
 
-def _enable_inbound_trade_write(monkeypatch: pytest.MonkeyPatch) -> None:
+def _enable_inbound_write(monkeypatch: pytest.MonkeyPatch, feature_key: str) -> None:
     monkeypatch.setenv("OM_INBOUND_OPERATIONS_ENABLED", "1")
-    monkeypatch.setenv("OM_INBOUND_TRADE_WRITE_ENABLED", "1")
+    monkeypatch.setenv(feature_key, "1")
     monkeypatch.setenv("OM_INBOUND_ADMIN_OPEN_IDS", "feishu:ou_1")
     monkeypatch.setenv("OM_INBOUND_OPERATION_HMAC_KEY", "test-operation-hmac-key")
+
+
+def _enable_inbound_trade_write(monkeypatch: pytest.MonkeyPatch) -> None:
+    _enable_inbound_write(monkeypatch, "OM_INBOUND_TRADE_WRITE_ENABLED")
 
 
 def _enable_inbound_symbol_write(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("OM_INBOUND_OPERATIONS_ENABLED", "1")
-    monkeypatch.setenv("OM_INBOUND_SYMBOL_WRITE_ENABLED", "1")
-    monkeypatch.setenv("OM_INBOUND_ADMIN_OPEN_IDS", "feishu:ou_1")
-    monkeypatch.setenv("OM_INBOUND_OPERATION_HMAC_KEY", "test-operation-hmac-key")
+    _enable_inbound_write(monkeypatch, "OM_INBOUND_SYMBOL_WRITE_ENABLED")
 
 
 def _enable_inbound_upgrade_write(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("OM_INBOUND_OPERATIONS_ENABLED", "1")
-    monkeypatch.setenv("OM_INBOUND_UPGRADE_WRITE_ENABLED", "1")
-    monkeypatch.setenv("OM_INBOUND_ADMIN_OPEN_IDS", "feishu:ou_1")
-    monkeypatch.setenv("OM_INBOUND_OPERATION_HMAC_KEY", "test-operation-hmac-key")
+    _enable_inbound_write(monkeypatch, "OM_INBOUND_UPGRADE_WRITE_ENABLED")
 
 
 def _upgrade_check_payload(
@@ -660,17 +642,11 @@ def _write_symbol_yaml_config(tmp_path: Path, yaml_text: str, markets: tuple[str
 
 
 def _enable_inbound_model_write(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("OM_INBOUND_OPERATIONS_ENABLED", "1")
-    monkeypatch.setenv("OM_INBOUND_MODEL_WRITE_ENABLED", "1")
-    monkeypatch.setenv("OM_INBOUND_ADMIN_OPEN_IDS", "feishu:ou_1")
-    monkeypatch.setenv("OM_INBOUND_OPERATION_HMAC_KEY", "test-operation-hmac-key")
+    _enable_inbound_write(monkeypatch, "OM_INBOUND_MODEL_WRITE_ENABLED")
 
 
 def _enable_inbound_monitor_run(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("OM_INBOUND_OPERATIONS_ENABLED", "1")
-    monkeypatch.setenv("OM_INBOUND_MONITOR_RUN_ENABLED", "1")
-    monkeypatch.setenv("OM_INBOUND_ADMIN_OPEN_IDS", "feishu:ou_1")
-    monkeypatch.setenv("OM_INBOUND_OPERATION_HMAC_KEY", "test-operation-hmac-key")
+    _enable_inbound_write(monkeypatch, "OM_INBOUND_MONITOR_RUN_ENABLED")
 
 
 def _write_bot_model_config(tmp_path: Path) -> tuple[Path, Path]:
@@ -1569,11 +1545,8 @@ def test_operation_timeline_exposes_upgrade_version_fields(tmp_path: Path) -> No
 
     audit_db = tmp_path / "upgrade_timeline.sqlite3"
     store = InboundOperationStore(audit_db)
-    store.save_preview(
+    _save_preview(store,
         operation_id="in_upgrade_versions",
-        command_id="in_upgrade_versions",
-        channel="feishu",
-        sender_id="ou_1",
         conversation_id="feishu:chat_a:ou_1",
         operation_type="upgrade_now",
         payload_hash="hash_upgrade",
@@ -1592,7 +1565,6 @@ def test_operation_timeline_exposes_upgrade_version_fields(tmp_path: Path) -> No
                 "release_tag": "v1.2.164",
             }
         },
-        ttl_seconds=600,
     )
 
     out = collect_operation_timeline(
@@ -1666,21 +1638,27 @@ def test_inbound_write_policy_requires_hmac_and_explicit_admin(monkeypatch: pyte
     assert "inbound operation HMAC key is not configured" in missing_key.value.message
 
 
+def _save_preview(store, *, operation_id: str, **overrides):
+    return store.save_preview(operation_id=operation_id, **{
+        "command_id": operation_id,
+        "channel": "feishu",
+        "sender_id": "ou_1",
+        "ttl_seconds": 600,
+        **overrides,
+    })
+
+
 def test_inbound_operation_confirm_claim_is_atomic(tmp_path: Path) -> None:
     from src.application.bot.control.operation_store import InboundOperationStore
 
     store = InboundOperationStore(tmp_path / "inbound.sqlite3")
-    store.save_preview(
+    _save_preview(store,
         operation_id="in_atomic_claim",
-        command_id="in_atomic_claim",
-        channel="feishu",
-        sender_id="ou_1",
         conversation_id="feishu:chat_a:ou_1",
         operation_type="manual_open",
         payload_hash="hash_1",
         payload={"operation_type": "manual_open", "arguments": {"account": "sy", "symbol": "NVDA"}},
         preview={"fields": {"account": "sy", "symbol": "NVDA"}},
-        ttl_seconds=600,
     )
 
     assert store.mark_confirmed("in_atomic_claim") is True
@@ -1694,11 +1672,8 @@ def test_inbound_operation_store_expires_previewed_records(tmp_path: Path) -> No
     from src.application.bot.control.operation_store import InboundOperationStore
 
     store = InboundOperationStore(tmp_path / "inbound.sqlite3")
-    store.save_preview(
+    _save_preview(store,
         operation_id="in_expire_preview",
-        command_id="in_expire_preview",
-        channel="feishu",
-        sender_id="ou_1",
         conversation_id="feishu:chat_a:ou_1",
         operation_type="upgrade_now",
         payload_hash="hash_1",
@@ -1750,17 +1725,13 @@ def test_inbound_operation_store_fails_stale_confirmed_and_running_records(tmp_p
 
     store = InboundOperationStore(tmp_path / "inbound.sqlite3")
     for operation_id in ("in_stale_confirmed", "in_stale_running", "in_recent_confirmed"):
-        store.save_preview(
+        _save_preview(store,
             operation_id=operation_id,
-            command_id=operation_id,
-            channel="feishu",
-            sender_id="ou_1",
             conversation_id="feishu:chat_a:ou_1",
             operation_type="upgrade_now",
             payload_hash=f"hash_{operation_id}",
             payload={"operation_type": "upgrade_now", "arguments": {"target_version": "1.2.164"}},
             preview={"summary": {"current_version": "1.2.163", "target_version": "1.2.164"}},
-            ttl_seconds=600,
             created_at="2026-05-30T00:00:00+00:00",
         )
 
@@ -1851,12 +1822,12 @@ def test_pending_query_preserves_live_upgrade_and_final_receipt(
         "receipt_target": {"channel": "feishu", "message_id": "msg_confirm"},
     }
     for key in (operation_id, "in_unrelated"):
-        store.save_preview(
-            operation_id=key, command_id=key, channel="feishu", sender_id="ou_1",
+        _save_preview(store,
+            operation_id=key,
             conversation_id="feishu:chat_a:ou_1", operation_type="upgrade_now",
             payload_hash=hash_operation_payload(payload), payload=payload,
             preview={"upgrade": {"ok": True, "planned_operations": ["upgrade"]}},
-            ttl_seconds=600, created_at=origin.isoformat(),
+            created_at=origin.isoformat(),
         )
     store.mark_failed("in_unrelated", result={"status": "failed", "reason": "unrelated"})
     unrelated = store.get("in_unrelated")
@@ -1956,10 +1927,10 @@ def test_stale_operation_recovery_checks_only_running_upgrade_workers(
     operation_id = "in_process_recovery"
     origin = datetime(2026, 5, 30, tzinfo=timezone.utc)
     monkeypatch.setattr(operation_store, "utc_now_iso", lambda: origin.isoformat())
-    store.save_preview(
-        operation_id=operation_id, command_id=operation_id, channel="feishu", sender_id="ou_1",
+    _save_preview(store,
+        operation_id=operation_id,
         operation_type=operation_type, payload_hash="synthetic", payload={}, preview={},
-        ttl_seconds=600, created_at=origin.isoformat(),
+        created_at=origin.isoformat(),
     )
     assert store.mark_confirmed(operation_id, result={"worker_pid": 12345})
     if status == "running":
@@ -1999,10 +1970,10 @@ def test_stale_upgrade_without_a_valid_worker_pid_keeps_legacy_recovery(
     store = InboundOperationStore(tmp_path / "inbound.sqlite3")
     origin = datetime(2026, 5, 30, tzinfo=timezone.utc)
     monkeypatch.setattr(operation_store, "utc_now_iso", lambda: origin.isoformat())
-    store.save_preview(
-        operation_id="in_legacy", command_id="in_legacy", channel="feishu", sender_id="ou_1",
+    _save_preview(store,
+        operation_id="in_legacy",
         operation_type="upgrade_now", payload_hash="synthetic", payload={}, preview={},
-        ttl_seconds=600, created_at=origin.isoformat(),
+        created_at=origin.isoformat(),
     )
     assert store.mark_confirmed("in_legacy")
     assert store.mark_running("in_legacy", result={"worker_pid": worker_pid})
@@ -2503,10 +2474,10 @@ def test_upgrade_receipt_replay_settles_only_current_claim(
     }
     payload = {"operation_type": "upgrade_now", "arguments": {"target_version": "1.2.111"}}
     for key in (operation_id, "in_unrelated_receipt"):
-        store.save_preview(
-            operation_id=key, command_id=key, channel=channel, sender_id="user_1",
+        _save_preview(store,
+            operation_id=key, channel=channel, sender_id="user_1",
             operation_type="upgrade_now", payload_hash=hash_operation_payload(payload),
-            payload=payload, preview={}, ttl_seconds=600,
+            payload=payload, preview={},
         )
         assert store.mark_confirmed(key)
         assert store.mark_terminal_with_outbox(
@@ -2634,9 +2605,9 @@ def test_upgrade_receipt_completion_requires_sending_and_matching_generation(
     store = InboundOperationStore(tmp_path / "inbound.sqlite3")
     operation_id = "in_completion_guard"
     outbox_id = f"{operation_id}:upgrade-final"
-    store.save_preview(
-        operation_id=operation_id, command_id=operation_id, channel="feishu", sender_id="ou_1",
-        operation_type="upgrade_now", payload_hash="synthetic", payload={}, preview={}, ttl_seconds=600,
+    _save_preview(store,
+        operation_id=operation_id,
+        operation_type="upgrade_now", payload_hash="synthetic", payload={}, preview={},
     )
     assert store.mark_confirmed(operation_id)
     assert store.mark_terminal_with_outbox(
@@ -2689,17 +2660,13 @@ def test_inbound_upgrade_worker_recovers_pending_outbox_without_reapplying_upgra
         "arguments": {"target_version": "1.2.111"},
         "receipt_target": {"channel": "feishu", "message_id": "msg_confirm"},
     }
-    store.save_preview(
+    _save_preview(store,
         operation_id=operation_id,
-        command_id=operation_id,
-        channel="feishu",
-        sender_id="ou_1",
         conversation_id="feishu:chat_a:ou_1",
         operation_type="upgrade_now",
         payload_hash=hash_operation_payload(payload),
         payload=payload,
         preview={"upgrade": {"ok": True, "planned_operations": ["upgrade"]}},
-        ttl_seconds=600,
     )
     assert store.mark_confirmed(operation_id) is True
     apply_calls: list[dict[str, object]] = []
@@ -3878,9 +3845,9 @@ def test_inbound_monitor_run_runner_failure_stays_failed(monkeypatch: pytest.Mon
 def test_inbound_operation_skip_requires_running(tmp_path: Path, initial_status) -> None:
     store = InboundOperationStore(tmp_path / "inbound.sqlite3")
     operation_id = "in_skip_transition"
-    store.save_preview(
-        operation_id=operation_id, command_id=operation_id, channel="feishu", sender_id="ou_1",
-        operation_type="monitor_run_now", payload_hash="hash_skip", payload={}, preview={}, ttl_seconds=600,
+    _save_preview(store,
+        operation_id=operation_id,
+        operation_type="monitor_run_now", payload_hash="hash_skip", payload={}, preview={},
     )
     if initial_status in {"confirmed", "running", "applied", "skipped"}:
         assert store.mark_confirmed(operation_id)
@@ -3889,6 +3856,7 @@ def test_inbound_operation_skip_requires_running(tmp_path: Path, initial_status)
     if initial_status in {"applied", "skipped", "failed", "cancelled", "expired"}:
         getattr(store, f"mark_{initial_status}")(operation_id, result={"status": initial_status})
     before = store.get(operation_id)
+    assert before["status"] == initial_status
     result = {"status": "skipped", "reason": "tick_cron_locked"}
     assert store.mark_skipped(operation_id, result=result) is (initial_status == "running")
     after = store.get(operation_id)
@@ -4666,21 +4634,39 @@ def test_feishu_payload_adapter_extracts_text_message_and_calls_inbound(tmp_path
     assert calls == [("option_performance_report", {"config_key": "us", "account": "sy", "period": "ytd"})]
 
 
-def test_feishu_payload_adapter_bot_reads_bot_config(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("bot_json", "expected_enabled", "expected_window", "event_id", "message_id"),
+    [
+        pytest.param(
+            json.dumps({"bot": {'enabled': True, 'context_window_messages': 7, 'default_market_scope': 'us', 'llm': {'provider': 'openai', 'base_url': 'https://llm.example/v1', 'model': 'gpt-5.2', 'api_key_env': 'OM_LLM_API_KEY', 'confidence_min': 0.82, 'timeout_seconds': 32, 'context_window_tokens': 24000, 'max_output_tokens': 770}}}, ensure_ascii=False, indent=2),
+            True, 7, 'evt_agent', 'om_agent',
+            id="enabled",
+        ),
+        pytest.param(
+            json.dumps({"bot": {'enabled': False, 'context_window_messages': 5, 'llm': {}}}, ensure_ascii=False),
+            False, 5, 'evt_agent_default', 'om_agent_default',
+            id="disabled",
+        ),
+    ],
+)
+def test_feishu_payload_adapter_reads_bot_config(
+    monkeypatch, tmp_path: Path, bot_json: str, expected_enabled: bool, expected_window: int,
+    event_id: str, message_id: str,
+) -> None:
     data_cfg_path = tmp_path / "portfolio.runtime.json"
     data_cfg_path.write_text(json.dumps({"option_positions": {}}, ensure_ascii=False), encoding="utf-8")
     cfg = _runtime_cfg(str(data_cfg_path))
     cfg_path = tmp_path / "config.us.json"
     cfg_path.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
     bot_config_path = tmp_path / "config.bot.json"
-    bot_config_path.write_text(json.dumps({"bot": {'enabled': True, 'context_window_messages': 7, 'default_market_scope': 'us', 'llm': {'provider': 'openai', 'base_url': 'https://llm.example/v1', 'model': 'gpt-5.2', 'api_key_env': 'OM_LLM_API_KEY', 'confidence_min': 0.82, 'timeout_seconds': 32, 'context_window_tokens': 24000, 'max_output_tokens': 770}}}, ensure_ascii=False, indent=2), encoding="utf-8")
+    bot_config_path.write_text(bot_json, encoding="utf-8")
     payload = {
         "schema": "2.0",
-        "header": {"event_id": "evt_agent", "event_type": "im.message.receive_v1"},
+        "header": {"event_id": event_id, "event_type": "im.message.receive_v1"},
         "event": {
             "sender": {"sender_id": {"open_id": "ou_1"}},
             "message": {
-                "message_id": "om_agent",
+                "message_id": message_id,
                 "chat_id": "oc_1",
                 "message_type": "text",
                 "content": json.dumps({"text": "/status"}, ensure_ascii=False),
@@ -4704,65 +4690,20 @@ def test_feishu_payload_adapter_bot_reads_bot_config(monkeypatch: pytest.MonkeyP
     )
 
     assert out["ok"] is True
-    assert out["data"]["response_text"] == "状态查询完成。"
+    if expected_enabled:
+        assert out["data"]["response_text"] == "状态查询完成。"
     assert len(seen) == 1
     settings = seen[0]["kwargs"]["settings"]
-    assert settings.enabled is True
-    assert settings.context_window_messages == 7
-    assert settings.llm.enabled is True
-    assert settings.llm.provider == "openai"
-    assert settings.llm.base_url == "https://llm.example/v1"
-    assert settings.llm.model == "gpt-5.2"
-    assert settings.llm.confidence_min == 0.82
-    assert settings.llm.timeout_seconds == 32
-    assert settings.llm.max_output_tokens == 770
-
-
-def test_feishu_payload_adapter_defaults_to_bot_from_bot_config(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    data_cfg_path = tmp_path / "portfolio.runtime.json"
-    data_cfg_path.write_text(json.dumps({"option_positions": {}}, ensure_ascii=False), encoding="utf-8")
-    cfg = _runtime_cfg(str(data_cfg_path))
-    cfg_path = tmp_path / "config.us.json"
-    cfg_path.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
-    bot_config_path = tmp_path / "config.bot.json"
-    bot_config_path.write_text(
-        json.dumps({"bot": {'enabled': False, 'context_window_messages': 5, 'llm': {}}}, ensure_ascii=False),
-        encoding="utf-8",
-    )
-    payload = {
-        "schema": "2.0",
-        "header": {"event_id": "evt_agent_default", "event_type": "im.message.receive_v1"},
-        "event": {
-            "sender": {"sender_id": {"open_id": "ou_1"}},
-            "message": {
-                "message_id": "om_agent_default",
-                "chat_id": "oc_1",
-                "message_type": "text",
-                "content": json.dumps({"text": "/status"}, ensure_ascii=False),
-            },
-        },
-    }
-    seen: list[dict] = []
-
-    def _handle_bot_turn(request: BotInboundRequest, **kwargs) -> BotTurnResult:
-        seen.append({"request": request, "kwargs": kwargs})
-        return _bot_turn_response()
-
-    monkeypatch.setattr("src.application.bot.control.runtime.handle_bot_turn", _handle_bot_turn)
-
-    out = handle_feishu_payload(
-        payload,
-        config_path=str(cfg_path),
-        bot_config_path=str(bot_config_path),
-        audit_db=str(tmp_path / "audit.sqlite3"),
-        allowed_senders="feishu:ou_1",
-    )
-
-    assert out["ok"] is True
-    assert len(seen) == 1
-    settings = seen[0]["kwargs"]["settings"]
-    assert settings.enabled is False
-    assert settings.context_window_messages == 5
+    assert settings.enabled is expected_enabled
+    assert settings.context_window_messages == expected_window
+    if expected_enabled:
+        assert settings.llm.enabled is True
+        assert settings.llm.provider == "openai"
+        assert settings.llm.base_url == "https://llm.example/v1"
+        assert settings.llm.model == "gpt-5.2"
+        assert settings.llm.confidence_min == 0.82
+        assert settings.llm.timeout_seconds == 32
+        assert settings.llm.max_output_tokens == 770
 
 
 def test_feishu_payload_adapter_ignores_non_message_events() -> None:
@@ -4833,14 +4774,31 @@ def test_bot_cli_handle_wires_request(monkeypatch, capsys, tmp_path: Path) -> No
     ]
 
 
-def test_bot_cli_handle_loads_settings_from_config(monkeypatch, capsys, tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("bot_json", "expected_enabled", "expected_window"),
+    [
+        pytest.param(
+            json.dumps({"bot": {'enabled': True, 'context_window_messages': 6, 'default_market_scope': 'us', 'llm': {'provider': 'openai', 'base_url': 'https://llm.example/v1', 'model': 'gpt-5.2', 'api_key_env': 'OM_LLM_API_KEY', 'confidence_min': 0.81, 'timeout_seconds': 33, 'context_window_tokens': 24000, 'max_output_tokens': 771}}}, ensure_ascii=False, indent=2),
+            True, 6,
+            id="enabled",
+        ),
+        pytest.param(
+            json.dumps({"bot": {'enabled': False, 'context_window_messages': 4, 'llm': {}}}, ensure_ascii=False),
+            False, 4,
+            id="disabled",
+        ),
+    ],
+)
+def test_bot_cli_handle_reads_bot_config(
+    monkeypatch, capsys, tmp_path: Path, bot_json: str, expected_enabled: bool, expected_window: int,
+) -> None:
     import src.interfaces.cli.main as cli
 
     cfg = _runtime_cfg(str(tmp_path / "portfolio.runtime.json"))
     cfg_path = tmp_path / "config.us.json"
     cfg_path.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
     bot_config_path = tmp_path / "config.bot.json"
-    bot_config_path.write_text(json.dumps({"bot": {'enabled': True, 'context_window_messages': 6, 'default_market_scope': 'us', 'llm': {'provider': 'openai', 'base_url': 'https://llm.example/v1', 'model': 'gpt-5.2', 'api_key_env': 'OM_LLM_API_KEY', 'confidence_min': 0.81, 'timeout_seconds': 33, 'context_window_tokens': 24000, 'max_output_tokens': 771}}}, ensure_ascii=False, indent=2), encoding="utf-8")
+    bot_config_path.write_text(bot_json, encoding="utf-8")
     seen = []
 
     def _handle_assistant(request: BotInboundRequest, **kwargs) -> BotTurnResult:
@@ -4869,58 +4827,16 @@ def test_bot_cli_handle_loads_settings_from_config(monkeypatch, capsys, tmp_path
     assert payload["tool_name"] == "bot.handle"
     assert len(seen) == 1
     settings = seen[0]["settings"]
-    assert settings.enabled is True
-    assert settings.context_window_messages == 6
-    assert settings.llm.enabled is True
-    assert settings.llm.provider == "openai"
-    assert settings.llm.base_url == "https://llm.example/v1"
-    assert settings.llm.model == "gpt-5.2"
-    assert settings.llm.confidence_min == 0.81
-    assert settings.llm.timeout_seconds == 33
-    assert settings.llm.max_output_tokens == 771
-
-
-def test_bot_cli_handle_uses_bot_disabled_config(monkeypatch, capsys, tmp_path: Path) -> None:
-    import src.interfaces.cli.main as cli
-
-    cfg = _runtime_cfg(str(tmp_path / "portfolio.runtime.json"))
-    cfg_path = tmp_path / "config.us.json"
-    cfg_path.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
-    bot_config_path = tmp_path / "config.bot.json"
-    bot_config_path.write_text(
-        json.dumps({"bot": {'enabled': False, 'context_window_messages': 4, 'llm': {}}}, ensure_ascii=False),
-        encoding="utf-8",
-    )
-    seen = []
-
-    def _handle_assistant(request: BotInboundRequest, **kwargs) -> BotTurnResult:
-        seen.append({"request": request, "settings": kwargs.get("settings")})
-        return _bot_turn_response()
-
-    monkeypatch.setattr(cli, "handle_bot_turn", _handle_assistant)
-
-    rc = cli.main(
-        [
-            "assistant",
-            "handle",
-            "--config-path",
-            str(cfg_path),
-            "--bot-config",
-            str(bot_config_path),
-            "--text",
-            "/status",
-            "--sender",
-            "local",
-        ]
-    )
-    payload = json.loads(capsys.readouterr().out)
-
-    assert rc == 0
-    assert payload["tool_name"] == "bot.handle"
-    assert len(seen) == 1
-    settings = seen[0]["settings"]
-    assert settings.enabled is False
-    assert settings.context_window_messages == 4
+    assert settings.enabled is expected_enabled
+    assert settings.context_window_messages == expected_window
+    if expected_enabled:
+        assert settings.llm.enabled is True
+        assert settings.llm.provider == "openai"
+        assert settings.llm.base_url == "https://llm.example/v1"
+        assert settings.llm.model == "gpt-5.2"
+        assert settings.llm.confidence_min == 0.81
+        assert settings.llm.timeout_seconds == 33
+        assert settings.llm.max_output_tokens == 771
 
 
 @pytest.mark.usefixtures("_manual_open_clock")
@@ -5193,9 +5109,9 @@ def test_inbound_database_lock_waits_use_remaining_budget(tmp_path):
 def test_operation_family_filter_precedes_limit_and_claim_compares_hash(tmp_path: Path) -> None:
     store = InboundOperationStore(tmp_path / "audit.sqlite3")
     for operation_id, family in [("old_trade", "manual_open"), ("new_model", "model_use")]:
-        store.save_preview(operation_id=operation_id, command_id=operation_id,
-                           channel="wechat", sender_id="ou_1", conversation_id="chat",
-                           operation_type=family, payload_hash="frozen", payload={}, preview={}, ttl_seconds=600)
+        _save_preview(store, operation_id=operation_id,
+                           channel="wechat", conversation_id="chat",
+                           operation_type=family, payload_hash="frozen", payload={}, preview={})
     rows = store.list_pending_operations(channel="wechat", sender_id="ou_1", conversation_id="chat",
                                          operation_types={"manual_open"}, limit=1)
     assert [row["operation_id"] for row in rows] == ["old_trade"]

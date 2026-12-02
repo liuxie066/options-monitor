@@ -41,21 +41,33 @@ def _stub_cli(monkeypatch, argv: list[str], *, fetch=None, save_outputs=None) ->
     return captured
 
 
-def test_cli_accepts_snapshot_batch_and_fallback_args(monkeypatch) -> None:
+@pytest.mark.parametrize(
+    ("symbol", "batch_arg", "max_arg", "fallback_arg", "expected_batch", "expected_max", "expected_fallback"),
+    [
+        ("NVDA", "17", "33", "7", 17, 33, 7),
+        ("AAPL", "9", "12", "3", 9, 12, 3),
+        ("TSLA", "-1", "-2", "0", 1, 0, 20),
+    ],
+    ids=["valid_nvda", "valid_aapl", "nonpositive_inputs"],
+)
+def test_cli_snapshot_batch_and_fallback_args(
+    monkeypatch, symbol, batch_arg, max_arg, fallback_arg,
+    expected_batch, expected_max, expected_fallback,
+) -> None:
     captured = _stub_cli(monkeypatch, [
-        "--symbols", "NVDA",
-        "--snapshot-batch-size", "17",
-        "--snapshot-fallback-max-codes", "33",
-        "--snapshot-fallback-batch-size", "7",
+        "--symbols", symbol,
+        "--snapshot-batch-size", batch_arg,
+        "--snapshot-fallback-max-codes", max_arg,
+        "--snapshot-fallback-batch-size", fallback_arg,
         "--quiet",
     ])
 
     _mod().main()
 
     request = _request(captured[0])
-    assert request.snapshot_batch_size == 17
-    assert request.snapshot_fallback_max_codes == 33
-    assert request.snapshot_fallback_batch_size == 7
+    assert request.snapshot_batch_size == expected_batch
+    assert request.snapshot_fallback_max_codes == expected_max
+    assert request.snapshot_fallback_batch_size == expected_fallback
 
 
 def test_cli_forwards_explicit_trading_date_to_fetch_request(monkeypatch) -> None:
@@ -142,23 +154,6 @@ def test_cli_forwards_frozen_underlier_observation_without_refetch(
     assert request.fetch_spot_if_missing is False
 
 
-def test_cli_passes_snapshot_batch_and_fallback_args_to_fetch_symbol(monkeypatch) -> None:
-    captured = _stub_cli(monkeypatch, [
-        "--symbols", "AAPL",
-        "--snapshot-batch-size", "9",
-        "--snapshot-fallback-max-codes", "12",
-        "--snapshot-fallback-batch-size", "3",
-        "--quiet",
-    ])
-
-    _mod().main()
-
-    request = _request(captured[0])
-    assert request.snapshot_batch_size == 9
-    assert request.snapshot_fallback_max_codes == 12
-    assert request.snapshot_fallback_batch_size == 3
-
-
 def test_cli_uses_defaults_when_args_absent(monkeypatch) -> None:
     captured = _stub_cli(monkeypatch, ["--symbols", "MSFT", "--quiet"])
 
@@ -189,23 +184,6 @@ def test_cli_uses_runtime_root_for_fetch_base_and_metrics(monkeypatch, tmp_path:
     request = _request(captured_requests[0])
     assert request.base_dir == runtime_root.resolve()
     assert captured["metrics_path"] == (runtime_root / "output_shared" / "state" / "opend_metrics.json").resolve()
-
-
-def test_cli_normalizes_invalid_snapshot_batch_and_fallback_args(monkeypatch) -> None:
-    captured = _stub_cli(monkeypatch, [
-        "--symbols", "TSLA",
-        "--snapshot-batch-size", "-1",
-        "--snapshot-fallback-max-codes", "-2",
-        "--snapshot-fallback-batch-size", "0",
-        "--quiet",
-    ])
-
-    _mod().main()
-
-    request = _request(captured[0])
-    assert request.snapshot_batch_size == 1
-    assert request.snapshot_fallback_max_codes == 0
-    assert request.snapshot_fallback_batch_size == 20
 
 
 def test_cli_normalizes_zero_snapshot_batch_and_negative_fallback_batch(monkeypatch) -> None:

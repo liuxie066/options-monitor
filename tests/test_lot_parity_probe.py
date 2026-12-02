@@ -1537,7 +1537,10 @@ def test_probe_attributes_a_duplicate_identity_that_is_on_both_sides(
     assert [item["lot_id"] for item in report["c_attribution"]["items"]] == [lot_id]
 
 
-def test_probe_refuses_a_ledger_row_that_is_not_an_object(tmp_path: Path) -> None:
+
+
+@pytest.mark.parametrize("raw", ["[1,2]", "null", "0", '"a string"'])
+def test_probe_refuses_non_object_ledger_payloads(tmp_path: Path, raw: str) -> None:
     """A corrupt ledger row is the ledger's fault, not the projection's.
 
     Keeping the id while dropping the payload (what the probe used to do) put the
@@ -1546,16 +1549,6 @@ def test_probe_refuses_a_ledger_row_that_is_not_an_object(tmp_path: Path) -> Non
     treats as a stop condition. The payload side already refuses this shape; the
     event side now does the same.
     """
-    sqlite_path, _config = _build_green_store(tmp_path)
-    _drop_trade_event_guards(sqlite_path)
-    _tamper(sqlite_path, [("UPDATE trade_events SET event_json = ?", ("[1,2]",))])
-
-    with pytest.raises(ValueError, match="stored trade event payload must be an object"):
-        run_lot_parity_probe(sqlite_path=sqlite_path)
-
-
-@pytest.mark.parametrize("raw", ["null", "0", '"a string"'])
-def test_probe_refuses_other_non_object_ledger_payloads(tmp_path: Path, raw: str) -> None:
     sqlite_path, _config = _build_green_store(tmp_path)
     _drop_trade_event_guards(sqlite_path)
     _tamper(sqlite_path, [("UPDATE trade_events SET event_json = ?", (raw,))])
@@ -2453,12 +2446,14 @@ def test_verify_projection_reuse_path_still_runs_the_probe(
     }
 
 
+@pytest.mark.parametrize("fmt", ["json", None], ids=["json", "default-text"])
 @pytest.mark.parametrize("historical_error", [False, True])
 def test_verify_projection_isolates_a_probe_that_cannot_run(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
     historical_error: bool,
+    fmt: str | None,
 ) -> None:
     """A probe that cannot run must not take the verification report with it.
 
@@ -2473,7 +2468,7 @@ def test_verify_projection_isolates_a_probe_that_cannot_run(
     sqlite_path, data_config = _build_green_store(tmp_path)
     if historical_error:
         _append_historical_invalid_adjustment(sqlite_path)
-    _mount_cli(monkeypatch, sqlite_path, data_config)
+    _mount_cli(monkeypatch, sqlite_path, data_config, fmt=fmt)
     monkeypatch.setattr(
         cli_mod,
         "run_lot_parity_probe",
@@ -2482,45 +2477,25 @@ def test_verify_projection_isolates_a_probe_that_cannot_run(
 
     assert cli_mod.main() == 2
 
-    payload = json.loads(capsys.readouterr().out)
-    assert payload["lot_parity_probe_error"].startswith("ValueError: ")
-    assert "source_event_id" in payload["lot_parity_probe_error"]
-    assert "lot_parity_probe" not in payload
-    # The report the existing consumers read is intact.
-    assert payload["ok"] is not historical_error
-    assert payload["summary"]["matched"] == 1
-    assert payload["summary"].get("projection_error", 0) == int(historical_error)
-    assert payload["report_id"].startswith("projection-verify-")
+    if fmt == "json":
+        payload = json.loads(capsys.readouterr().out)
+        assert payload["lot_parity_probe_error"].startswith("ValueError: ")
+        assert "source_event_id" in payload["lot_parity_probe_error"]
+        assert "lot_parity_probe" not in payload
+        # The report the existing consumers read is intact.
+        assert payload["ok"] is not historical_error
+        assert payload["summary"]["matched"] == 1
+        assert payload["summary"].get("projection_error", 0) == int(historical_error)
+        assert payload["report_id"].startswith("projection-verify-")
+    else:
+        captured = capsys.readouterr()
+        assert "[DONE] verified trade_events projection against position_lots" in captured.out
+        assert f"ok={not historical_error}" in captured.out
+        # "cannot run" (2) is not "red" (1): the message says which, and it is loud.
+        assert "lot parity probe could not run: ValueError" in captured.err
+        assert "lot parity probe is red" not in captured.err
 
 
-@pytest.mark.parametrize("historical_error", [False, True])
-def test_verify_projection_text_run_reports_a_probe_that_cannot_run(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-    capsys: pytest.CaptureFixture[str],
-    historical_error: bool,
-) -> None:
-    """Same isolation on the channel production actually uses, with exit code 2."""
-    import src.interfaces.cli.option_positions as cli_mod
-
-    sqlite_path, data_config = _build_green_store(tmp_path)
-    if historical_error:
-        _append_historical_invalid_adjustment(sqlite_path)
-    _mount_cli(monkeypatch, sqlite_path, data_config, fmt=None)
-    monkeypatch.setattr(
-        cli_mod,
-        "run_lot_parity_probe",
-        lambda **_kwargs: (_ for _ in ()).throw(ValueError("missing source_event_id")),
-    )
-
-    assert cli_mod.main() == 2
-
-    captured = capsys.readouterr()
-    assert "[DONE] verified trade_events projection against position_lots" in captured.out
-    assert f"ok={not historical_error}" in captured.out
-    # "cannot run" (2) is not "red" (1): the message says which, and it is loud.
-    assert "lot parity probe could not run: ValueError" in captured.err
-    assert "lot parity probe is red" not in captured.err
 
 
 def test_verify_projection_hands_the_probe_only_a_store_path(

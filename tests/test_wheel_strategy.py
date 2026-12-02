@@ -9,7 +9,6 @@ import pytest
 import src.application.ledger.manual_trades as ledger_manual_trades
 from domain.domain.ledger import ContractKey, TradeEvent
 from domain.domain.wheel import (
-    WHEEL_EVENT_TYPES,
     build_legacy_wheel_event,
     build_wheel_call_rank_key,
     build_wheel_put_rank_key,
@@ -94,25 +93,6 @@ def test_current_wheel_event_requires_version_and_persisted_history_is_explicit(
     )
     assert legacy_branch["legacy_call_adapter"] is True
     assert legacy_continuation["event_schema_version"] == "wheel_event.v1"
-
-
-def _call_lot(*, status: str = "open", contracts_open: int = 1) -> dict:
-    return {
-        "record_id": "call-lot-1",
-        "fields": {
-            "account": "lx",
-            "symbol": "NVDA",
-            "option_type": "call",
-            "side": "short",
-            "status": status,
-            "contracts_open": contracts_open,
-            "multiplier": 100,
-            "strategy": "wheel",
-            "leg_role": "wheel_call",
-            "source_stock_lot_id": "assigned-stock-assign-put",
-            "source_event_id": "open-call-1",
-        },
-    }
 
 
 def _legacy_wheel_start(event_id: str) -> dict:
@@ -545,7 +525,7 @@ def test_repository_appends_nullable_stock_wheel_event_v2_and_rejects_tamper(
         repo.append_wheel_event_once(tampered, conn=conn)
 
 
-def test_repository_rejects_wheel_v1_migration_when_hash_does_not_recompute(
+def test_repository_rejects_legacy_wheel_schema_even_with_invalid_hash(
     tmp_path: Path,
 ) -> None:
     db_path = tmp_path / "ledger.sqlite3"

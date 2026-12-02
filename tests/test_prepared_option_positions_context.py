@@ -205,6 +205,16 @@ def _fx_stub(**overrides: object):
     return _rates
 
 
+def _fx_observation() -> dict:
+    return {
+        "timestamp": NOW.isoformat(),
+        "source": "tencent_quote",
+        "rates": {"USDCNY": 7.2, "HKDCNY": 0.92},
+        "quote_timestamps": {"USDCNY": NOW.isoformat(), "HKDCNY": NOW.isoformat()},
+        "observed_at": NOW.isoformat(),
+    }
+
+
 def _load(*, manifest: dict, tmp_path: Path, run_id: str, account: str, authorities, configs, **overrides: object):
     """Load a prepared context straight from a manifest record; overrides replace pins verbatim."""
     return load_prepared_option_positions_context(
@@ -258,13 +268,7 @@ def test_prepare_publishes_zero_position_slices_from_one_ledger_and_fx_read(
 
     run_id = "run-coherent-options"
     configs, authorities, config_path, data_config = _prepare_env(tmp_path, run_id)
-    fx_observation = {
-        "timestamp": NOW.isoformat(),
-        "source": "tencent_quote",
-        "rates": {"USDCNY": 7.2, "HKDCNY": 0.92},
-    }
-    fx_observation["quote_timestamps"] = {pair: fx_observation["timestamp"] for pair in fx_observation["rates"]}
-    fx_observation["observed_at"] = fx_observation["timestamp"]
+    fx_observation = _fx_observation()
     fx_calls: list[list[str]] = []
 
     def _rates(cache_path=None, **_kwargs):
@@ -611,13 +615,7 @@ def test_fx_evidence_keeps_original_quote_independent_of_capture_status(tmp_path
         repos_by_ledger_path={
             db_path: SQLiteOptionPositionsRepository(db_path),
         },
-        observation={
-            "timestamp": NOW.isoformat(),
-            "source": "tencent_quote",
-            "rates": {"USDCNY": 7.2, "HKDCNY": 0.92},
-            "quote_timestamps": {"USDCNY": NOW.isoformat(), "HKDCNY": NOW.isoformat()},
-            "observed_at": NOW.isoformat(),
-        },
+        observation=_fx_observation(),
         observation_status="unavailable_stale",
         migrated_at_ms=int((NOW + timedelta(days=2)).timestamp() * 1000),
         log=None,
@@ -633,26 +631,14 @@ def test_fx_evidence_keeps_original_quote_independent_of_capture_status(tmp_path
     fresh_repo = SQLiteOptionPositionsRepository(fresh_db_path)
     first = mod._persist_fx_evidence(
         repos_by_ledger_path={fresh_db_path: fresh_repo},
-        observation={
-            "timestamp": NOW.isoformat(),
-            "source": "tencent_quote",
-            "rates": {"USDCNY": 7.2, "HKDCNY": 0.92},
-            "quote_timestamps": {"USDCNY": NOW.isoformat(), "HKDCNY": NOW.isoformat()},
-            "observed_at": NOW.isoformat(),
-        },
+        observation=_fx_observation(),
         observation_status="ready",
         migrated_at_ms=int((NOW + timedelta(hours=2)).timestamp() * 1000),
         log=None,
     )
     repeated_stale = mod._persist_fx_evidence(
         repos_by_ledger_path={fresh_db_path: fresh_repo},
-        observation={
-            "timestamp": NOW.isoformat(),
-            "source": "tencent_quote",
-            "rates": {"USDCNY": 7.2, "HKDCNY": 0.92},
-            "quote_timestamps": {"USDCNY": NOW.isoformat(), "HKDCNY": NOW.isoformat()},
-            "observed_at": NOW.isoformat(),
-        },
+        observation=_fx_observation(),
         observation_status="unavailable_stale",
         migrated_at_ms=int((NOW + timedelta(days=2)).timestamp() * 1000),
         log=None,
@@ -673,12 +659,7 @@ def test_one_ledger_freezes_account_isolated_option_contexts(
     from src.application import prepared_option_positions_context as mod
 
     run_id = "run-account-isolated-options"
-    data_config, config_path = _empty_config_files(tmp_path)
-    configs, authorities = _authorities(
-        tmp_path,
-        run_id=run_id,
-        data_config=data_config,
-    )
+    configs, authorities, config_path, data_config = _prepare_env(tmp_path, run_id)
     ledger_path = (
         tmp_path / "output_shared" / "state" / "option_positions.sqlite3"
     )
@@ -710,11 +691,7 @@ def test_one_ledger_freezes_account_isolated_option_contexts(
     monkeypatch.setattr(
         mod,
         "get_exchange_rates_or_fetch_latest",
-        lambda cache_path=None, **_kwargs: {
-            "timestamp": datetime.now(timezone.utc).isoformat(),
-            "source": "tencent_quote",
-            "rates": {"USDCNY": 7.2, "HKDCNY": 0.92},
-        },
+        _fx_stub(),
     )
 
     from src.application.ledger import decision_snapshot as snapshot_owner
@@ -727,13 +704,9 @@ def test_one_ledger_freezes_account_isolated_option_contexts(
 
     monkeypatch.setattr(snapshot_owner, "project_stored_trade_events_to_position_lots", counted_projection)
 
-    batch = prepare_option_positions_contexts(
-        base=tmp_path,
-        run_id=run_id,
-        config_path=config_path,
-        account_configs=configs,
-        account_config_authorities=authorities,
-        run_state_dir=tmp_path / "output_runs" / run_id / "state",
+    batch = _prepare(
+        tmp_path, run_id=run_id, config_path=config_path,
+        configs=configs, authorities=authorities,
     )
 
     assert projection_calls == [1]
@@ -741,18 +714,9 @@ def test_one_ledger_freezes_account_isolated_option_contexts(
     assert batch.fx_observation_count == 1
     assert batch.unavailable_by_account == {}
     loaded = {
-        account: load_prepared_option_positions_context(
-            manifest_path=Path(batch.manifests[account]["manifest_path"]),
-            expected_base=tmp_path,
-            expected_run_id=run_id,
-            expected_account=account,
-            expected_account_config_sha256=authorities[
-                account
-            ].account_config_sha256,
-            expected_manifest_sha256=batch.manifests[account][
-                "manifest_sha256"
-            ],
-            expected_runtime_config=configs[account],
+        account: _load(
+            manifest=batch.manifests[account], tmp_path=tmp_path, run_id=run_id,
+            account=account, authorities=authorities, configs=configs,
         )
         for account in ("lx", "sy")
     }
@@ -783,17 +747,15 @@ def test_one_ledger_freezes_account_isolated_option_contexts(
         PreparedOptionPositionsContextError,
         match="account config hash mismatch",
     ):
-        load_prepared_option_positions_context(
-            **_load_kwargs(
-                tmp_path, run_id, "lx", authorities, configs, lx_manifest,
-                expected_account_config_sha256="f" * 64,
-            )
+        _load(
+            manifest=lx_manifest, tmp_path=tmp_path, run_id=run_id,
+            account="lx", authorities=authorities, configs=configs,
+            expected_account_config_sha256="f" * 64,
         )
 
-    sy_after_lx_rejection = load_prepared_option_positions_context(
-        **_load_kwargs(
-            tmp_path, run_id, "sy", authorities, configs, batch.manifests["sy"],
-        )
+    sy_after_lx_rejection = _load(
+        manifest=batch.manifests["sy"], tmp_path=tmp_path, run_id=run_id,
+        account="sy", authorities=authorities, configs=configs,
     )
     assert sum(
         row["contracts_open"]
@@ -805,12 +767,7 @@ def test_prepare_does_not_refresh_option_quotes(monkeypatch, tmp_path: Path) -> 
     from src.application.performance import evidence_collection
 
     run_id = "run-position-and-fx-only"
-    data_config, config_path = _empty_config_files(tmp_path)
-    configs, authorities = _authorities(
-        tmp_path,
-        run_id=run_id,
-        data_config=data_config,
-    )
+    configs, authorities, config_path, data_config = _prepare_env(tmp_path, run_id)
     ledger_path = (
         tmp_path / "output_shared" / "state" / "option_positions.sqlite3"
     )
@@ -836,21 +793,12 @@ def test_prepare_does_not_refresh_option_quotes(monkeypatch, tmp_path: Path) -> 
     monkeypatch.setattr(
         "src.application.prepared_option_positions_context."
         "get_exchange_rates_or_fetch_latest",
-        lambda **_kwargs: {
-            "timestamp": datetime.now(timezone.utc).isoformat(),
-            "source": "test",
-            "rates": {"USDCNY": 7.2, "HKDCNY": 0.92},
-        },
+        _fx_stub(source="test"),
     )
 
-    batch = prepare_option_positions_contexts(
-        base=tmp_path,
-        run_id=run_id,
-        config_path=config_path,
-        account_configs=configs,
-        account_config_authorities=authorities,
-        run_state_dir=tmp_path / "output_runs" / run_id / "state",
-        persist_fx_evidence=True,
+    batch = _prepare(
+        tmp_path, run_id=run_id, config_path=config_path,
+        configs=configs, authorities=authorities, persist_fx_evidence=True,
     )
     manifest = batch.manifests["lx"]
     payload = load_prepared_option_positions_context(

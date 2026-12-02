@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import json
-import shutil
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -387,14 +386,9 @@ def _success_rows_expiration_discovery(
     )
 
 
-def test_pipeline_success_empty_payload_binds_discovery_trading_date() -> None:
-    import src.application.required_data_steps as mod
-    from src.application.opend_symbol_chain_fetching import (
-        OptionExpirationDiscoveryResult,
-    )
-    from src.application.required_data_planning import (
-        RequiredDataFetchPlanBundle,
-    )
+def _nvda_empty_fetch_plan(*, spot_reference=None, underlier_observation=None):  # type: ignore[no-untyped-def]
+    from src.application.opend_symbol_chain_fetching import OptionExpirationDiscoveryResult
+    from src.application.required_data_planning import RequiredDataFetchPlanBundle
 
     discovery = OptionExpirationDiscoveryResult(
         outcome="success_empty",
@@ -411,16 +405,67 @@ def test_pipeline_success_empty_payload_binds_discovery_trading_date() -> None:
             "trading_date": _TEST_TRADING_DATE,
         },
     )
-    fetch_plan = RequiredDataFetchPlanBundle(
+    return RequiredDataFetchPlanBundle(
         symbol="NVDA",
-        spot_reference=None,
+        spot_reference=spot_reference,
         side_plans=[],
         merged_specs=[],
+        underlier_observation=underlier_observation,
         expiration_discovery=discovery,
         projection_outcome="success_empty",
         projected_expirations=[],
         require_realized_volatility=False,
     )
+
+
+def _hk_call_fetch_plan(symbol: str, *, expirations: list[str]):  # type: ignore[no-untyped-def]
+    from src.application.required_data_planning import (
+        OptionSideFetchPlan,
+        RequiredDataFetchPlanBundle,
+        StrikeWindowPlan,
+    )
+
+    side_plan = OptionSideFetchPlan(
+        option_type="call",
+        min_dte=10,
+        max_dte=60,
+        explicit_expirations=list(expirations),
+        strike_window=StrikeWindowPlan(
+            min_strike=505.0,
+            max_strike=561.0,
+            source="test",
+            base_min_strike=505.0,
+            base_max_strike=550.0,
+        ),
+        planning_reason="test",
+    )
+    return RequiredDataFetchPlanBundle(
+        symbol=symbol,
+        spot_reference=470.0,
+        side_plans=[side_plan],
+        merged_specs=[
+            _fetch_spec_for_side_plans(
+                symbol=symbol,
+                limit_expirations=len(expirations),
+                side_plans=[side_plan],
+                trading_date="2026-05-09",
+            )
+        ],
+        expiration_discovery=_success_rows_expiration_discovery(
+            symbol=symbol,
+            expirations=list(expirations),
+            trading_date="2026-05-09",
+        ),
+        projection_outcome="success_rows",
+        projected_expirations=list(expirations),
+        require_realized_volatility=False,
+    )
+
+
+def test_pipeline_success_empty_payload_binds_discovery_trading_date() -> None:
+    import src.application.required_data_steps as mod
+
+    fetch_plan = _nvda_empty_fetch_plan()
 
     payload = mod._success_empty_payload_from_plan(
         symbol="NVDA",
@@ -431,7 +476,7 @@ def test_pipeline_success_empty_payload_binds_discovery_trading_date() -> None:
     )
 
     assert payload["meta"]["trading_date"] == _TEST_TRADING_DATE
-    assert payload["meta"]["trading_date"] == discovery.request_identity[
+    assert payload["meta"]["trading_date"] == fetch_plan.expiration_discovery.request_identity[
         "trading_date"
     ]
 
@@ -446,9 +491,6 @@ def test_pipeline_success_empty_payload_carries_plan_underlier_observation() -> 
     expiration discovery, so a no-expirations plan can still own one.
     """
     import src.application.required_data_steps as mod
-    from src.application.opend_symbol_chain_fetching import (
-        OptionExpirationDiscoveryResult,
-    )
     from src.application.opend_symbol_outputs import (
         _validate_raw_underlier_binding,
     )
@@ -457,9 +499,6 @@ def test_pipeline_success_empty_payload_carries_plan_underlier_observation() -> 
     )
     from src.application.required_data_plan_identity import (
         build_required_data_expected_fetch_contract,
-    )
-    from src.application.required_data_planning import (
-        RequiredDataFetchPlanBundle,
     )
 
     observation = OpeningUnderlierObservation(
@@ -476,31 +515,9 @@ def test_pipeline_success_empty_payload_carries_plan_underlier_observation() -> 
         status="ready",
         reason_code=None,
     )
-    discovery = OptionExpirationDiscoveryResult(
-        outcome="success_empty",
-        reason_code="no_expirations",
-        expirations=[],
-        observed_at_utc=_TEST_EVIDENCE_OBSERVED_AT.isoformat(),
-        completed_at_utc=_TEST_EVIDENCE_COMPLETED_AT.isoformat(),
-        request_identity={
-            "symbol": "NVDA",
-            "underlier": "US.NVDA",
-            "source": "opend",
-            "host": "127.0.0.1",
-            "port": 11111,
-            "trading_date": _TEST_TRADING_DATE,
-        },
-    )
-    fetch_plan = RequiredDataFetchPlanBundle(
-        symbol="NVDA",
+    fetch_plan = _nvda_empty_fetch_plan(
         spot_reference=123.45,
-        side_plans=[],
-        merged_specs=[],
         underlier_observation=observation,
-        expiration_discovery=discovery,
-        projection_outcome="success_empty",
-        projected_expirations=[],
-        require_realized_volatility=False,
     )
 
     payload = mod._success_empty_payload_from_plan(
@@ -531,38 +548,8 @@ def test_pipeline_success_empty_payload_carries_plan_underlier_observation() -> 
 def test_pipeline_success_empty_payload_binds_absent_observation_as_null() -> None:
     """No observation on the plan keeps the key present and null."""
     import src.application.required_data_steps as mod
-    from src.application.opend_symbol_chain_fetching import (
-        OptionExpirationDiscoveryResult,
-    )
-    from src.application.required_data_planning import (
-        RequiredDataFetchPlanBundle,
-    )
 
-    discovery = OptionExpirationDiscoveryResult(
-        outcome="success_empty",
-        reason_code="no_expirations",
-        expirations=[],
-        observed_at_utc=_TEST_EVIDENCE_OBSERVED_AT.isoformat(),
-        completed_at_utc=_TEST_EVIDENCE_COMPLETED_AT.isoformat(),
-        request_identity={
-            "symbol": "NVDA",
-            "underlier": "US.NVDA",
-            "source": "opend",
-            "host": "127.0.0.1",
-            "port": 11111,
-            "trading_date": _TEST_TRADING_DATE,
-        },
-    )
-    fetch_plan = RequiredDataFetchPlanBundle(
-        symbol="NVDA",
-        spot_reference=None,
-        side_plans=[],
-        merged_specs=[],
-        expiration_discovery=discovery,
-        projection_outcome="success_empty",
-        projected_expirations=[],
-        require_realized_volatility=False,
-    )
+    fetch_plan = _nvda_empty_fetch_plan()
 
     payload = mod._success_empty_payload_from_plan(
         symbol="NVDA",
@@ -576,15 +563,11 @@ def test_pipeline_success_empty_payload_binds_absent_observation_as_null() -> No
     assert payload["meta"]["underlier_observation"] is None
 
 
-def test_ensure_required_data_uses_read_model_error_to_force_refetch() -> None:
+def test_ensure_required_data_uses_read_model_error_to_force_refetch(tmp_path: Path) -> None:
     from src.application import pipeline_fetch_models as models
     import src.application.required_data_steps as mod
 
-    root = (BASE / "tests" / ".tmp_pipeline_fetch_read_model_error").resolve()
-    if root.exists():
-        shutil.rmtree(root, ignore_errors=True)
-    root.mkdir(parents=True, exist_ok=True)
-    required, state_dir = _make_dirs(root)
+    required, state_dir = _make_dirs(tmp_path)
     symbol = "AAPL"
     (required / "parsed" / f"{symbol}_required_data.csv").write_text("dte\n12\n", encoding="utf-8")
 
@@ -618,15 +601,11 @@ def test_ensure_required_data_uses_read_model_error_to_force_refetch() -> None:
     assert request.option_types == "put"
 
 
-def test_ensure_required_data_skips_when_read_model_is_ok_and_dte_satisfies() -> None:
+def test_ensure_required_data_skips_when_read_model_is_ok_and_dte_satisfies(tmp_path: Path) -> None:
     from src.application import pipeline_fetch_models as models
     import src.application.required_data_steps as mod
 
-    root = (BASE / "tests" / ".tmp_pipeline_fetch_read_model_ok").resolve()
-    if root.exists():
-        shutil.rmtree(root, ignore_errors=True)
-    root.mkdir(parents=True, exist_ok=True)
-    required, state_dir = _make_dirs(root)
+    required, state_dir = _make_dirs(tmp_path)
     symbol = "AAPL"
     (required / "parsed" / f"{symbol}_required_data.csv").write_text("dte\n12\n", encoding="utf-8")
 
@@ -657,14 +636,10 @@ def test_ensure_required_data_skips_when_read_model_is_ok_and_dte_satisfies() ->
     assert called == []
 
 
-def test_ensure_required_data_treats_futu_source_as_opend_path() -> None:
+def test_ensure_required_data_treats_futu_source_as_opend_path(tmp_path: Path) -> None:
     import src.application.required_data_steps as mod
 
-    root = (BASE / "tests" / ".tmp_pipeline_fetch_futu_source").resolve()
-    if root.exists():
-        shutil.rmtree(root, ignore_errors=True)
-    root.mkdir(parents=True, exist_ok=True)
-    required, state_dir = _make_dirs(root)
+    required, state_dir = _make_dirs(tmp_path)
 
     old_execute = mod.execute_required_data_opend
     called: list[object] = []
@@ -890,15 +865,11 @@ def test_manual_fetch_with_run_id_fails_before_cache_or_provider(
     assert list(quote_root.glob("**/payload.json")) == []
 
 
-def test_ensure_required_data_does_not_read_raw_fetch_file_on_main_path() -> None:
+def test_ensure_required_data_does_not_read_raw_fetch_file_on_main_path(tmp_path: Path) -> None:
     import pathlib
     import src.application.required_data_steps as mod
 
-    root = (BASE / "tests" / ".tmp_pipeline_fetch_read_model_no_raw").resolve()
-    if root.exists():
-        shutil.rmtree(root, ignore_errors=True)
-    root.mkdir(parents=True, exist_ok=True)
-    required, state_dir = _make_dirs(root)
+    required, state_dir = _make_dirs(tmp_path)
     symbol = "AAPL"
     (required / "parsed" / f"{symbol}_required_data.csv").write_text("dte\n12\n", encoding="utf-8")
     (required / "raw" / f"{symbol}_required_data.json").write_text(
@@ -1802,56 +1773,12 @@ def test_build_fetch_request_from_spec_applies_opend_fetch_config() -> None:
     assert request.expiration_max_calls == 33
 
 
-def test_ensure_required_data_passes_opend_fetch_config_into_fetch_plan_requests() -> None:
+def test_ensure_required_data_passes_opend_fetch_config_into_fetch_plan_requests(tmp_path: Path) -> None:
     import src.application.required_data_steps as mod
-    from src.application.required_data_planning import (
-        OptionSideFetchPlan,
-        RequiredDataFetchPlanBundle,
-        StrikeWindowPlan,
-    )
 
-    root = (BASE / "tests" / ".tmp_pipeline_fetch_opend_config").resolve()
-    if root.exists():
-        shutil.rmtree(root, ignore_errors=True)
-    root.mkdir(parents=True, exist_ok=True)
-    required, state_dir = _make_dirs(root)
+    required, state_dir = _make_dirs(tmp_path)
     symbol = "0700.HK"
-    side_plan = OptionSideFetchPlan(
-        option_type="call",
-        min_dte=10,
-        max_dte=60,
-        explicit_expirations=["2026-05-29"],
-        strike_window=StrikeWindowPlan(
-            min_strike=505.0,
-            max_strike=561.0,
-            source="test",
-            base_min_strike=505.0,
-            base_max_strike=550.0,
-        ),
-        planning_reason="test",
-    )
-
-    fetch_plan = RequiredDataFetchPlanBundle(
-        symbol=symbol,
-        spot_reference=470.0,
-        side_plans=[side_plan],
-        merged_specs=[
-            _fetch_spec_for_side_plans(
-                symbol=symbol,
-                limit_expirations=1,
-                side_plans=[side_plan],
-                trading_date="2026-05-09",
-            )
-        ],
-        expiration_discovery=_success_rows_expiration_discovery(
-            symbol=symbol,
-            expirations=["2026-05-29"],
-            trading_date="2026-05-09",
-        ),
-        projection_outcome="success_rows",
-        projected_expirations=["2026-05-29"],
-        require_realized_volatility=False,
-    )
+    fetch_plan = _hk_call_fetch_plan(symbol, expirations=["2026-05-29"])
 
     old_execute = mod.execute_required_data_opend
     old_finalize = mod.finalize_required_data_quote_candidate
@@ -1870,7 +1797,7 @@ def test_ensure_required_data_passes_opend_fetch_config_into_fetch_plan_requests
             is_scheduled=False,
             state_dir=state_dir,
             fetch_plan=fetch_plan,
-            report_dir=root / "reports",
+            report_dir=tmp_path / "reports",
             opend_fetch_config={
                 "max_wait_sec": 11,
                 "option_chain_window_sec": 12,
@@ -1900,19 +1827,10 @@ def test_ensure_required_data_passes_opend_fetch_config_into_fetch_plan_requests
     assert request.expiration_max_calls == 33
 
 
-def test_ensure_required_data_refetches_when_existing_bounds_do_not_cover_plan() -> None:
+def test_ensure_required_data_refetches_when_existing_bounds_do_not_cover_plan(tmp_path: Path) -> None:
     import src.application.required_data_steps as mod
-    from src.application.required_data_planning import (
-        OptionSideFetchPlan,
-        RequiredDataFetchPlanBundle,
-        StrikeWindowPlan,
-    )
 
-    root = (BASE / "tests" / ".tmp_pipeline_fetch_plan_bounds_gap").resolve()
-    if root.exists():
-        shutil.rmtree(root, ignore_errors=True)
-    root.mkdir(parents=True, exist_ok=True)
-    required, state_dir = _make_dirs(root)
+    required, state_dir = _make_dirs(tmp_path)
     symbol = "0700.HK"
     (required / "parsed" / f"{symbol}_required_data.csv").write_text(
         "\n".join(
@@ -1923,42 +1841,7 @@ def test_ensure_required_data_refetches_when_existing_bounds_do_not_cover_plan()
         ),
         encoding="utf-8",
     )
-    side_plan = OptionSideFetchPlan(
-        option_type="call",
-        min_dte=10,
-        max_dte=60,
-        explicit_expirations=["2026-05-29"],
-        strike_window=StrikeWindowPlan(
-            min_strike=505.0,
-            max_strike=561.0,
-            source="test",
-            base_min_strike=505.0,
-            base_max_strike=550.0,
-        ),
-        planning_reason="test",
-    )
-
-    fetch_plan = RequiredDataFetchPlanBundle(
-        symbol=symbol,
-        spot_reference=470.0,
-        side_plans=[side_plan],
-        merged_specs=[
-            _fetch_spec_for_side_plans(
-                symbol=symbol,
-                limit_expirations=1,
-                side_plans=[side_plan],
-                trading_date="2026-05-09",
-            )
-        ],
-        expiration_discovery=_success_rows_expiration_discovery(
-            symbol=symbol,
-            expirations=["2026-05-29"],
-            trading_date="2026-05-09",
-        ),
-        projection_outcome="success_rows",
-        projected_expirations=["2026-05-29"],
-        require_realized_volatility=False,
-    )
+    fetch_plan = _hk_call_fetch_plan(symbol, expirations=["2026-05-29"])
 
     old_execute = mod.execute_required_data_opend
     old_finalize = mod.finalize_required_data_quote_candidate
@@ -1977,7 +1860,7 @@ def test_ensure_required_data_refetches_when_existing_bounds_do_not_cover_plan()
             is_scheduled=False,
             state_dir=state_dir,
             fetch_plan=fetch_plan,
-            report_dir=root / "reports",
+            report_dir=tmp_path / "reports",
         )
     finally:
         mod.execute_required_data_opend = old_execute  # type: ignore[assignment]
@@ -1986,7 +1869,7 @@ def test_ensure_required_data_refetches_when_existing_bounds_do_not_cover_plan()
     assert len(called) == 1
 
 
-def test_ensure_required_data_retains_partial_put_cache_and_marks_missing_combo_call() -> None:
+def test_ensure_required_data_retains_partial_put_cache_and_marks_missing_combo_call(tmp_path: Path) -> None:
     import src.application.required_data_steps as mod
     from src.application.required_data_planning import (
         OptionSideFetchPlan,
@@ -1994,11 +1877,7 @@ def test_ensure_required_data_retains_partial_put_cache_and_marks_missing_combo_
         StrikeWindowPlan,
     )
 
-    root = (BASE / "tests" / ".tmp_pipeline_fetch_yield_call_gap").resolve()
-    if root.exists():
-        shutil.rmtree(root, ignore_errors=True)
-    root.mkdir(parents=True, exist_ok=True)
-    required, state_dir = _make_dirs(root)
+    required, state_dir = _make_dirs(tmp_path)
     symbol = "NVDA"
     (required / "parsed" / f"{symbol}_required_data.csv").write_text(
         "\n".join(
@@ -2079,7 +1958,7 @@ def test_ensure_required_data_retains_partial_put_cache_and_marks_missing_combo_
             is_scheduled=False,
             state_dir=state_dir,
             fetch_plan=fetch_plan,
-            report_dir=root / "reports",
+            report_dir=tmp_path / "reports",
         )
     finally:
         mod.execute_required_data_opend = old_execute  # type: ignore[assignment]
@@ -2105,19 +1984,10 @@ def test_ensure_required_data_retains_partial_put_cache_and_marks_missing_combo_
     assert projected["strike"].tolist() == [90]
 
 
-def test_ensure_required_data_retains_split_date_rows_without_claiming_complete_bounds() -> None:
+def test_ensure_required_data_retains_split_date_rows_without_claiming_complete_bounds(tmp_path: Path) -> None:
     import src.application.required_data_steps as mod
-    from src.application.required_data_planning import (
-        OptionSideFetchPlan,
-        RequiredDataFetchPlanBundle,
-        StrikeWindowPlan,
-    )
 
-    root = (BASE / "tests" / ".tmp_pipeline_fetch_plan_split_exp").resolve()
-    if root.exists():
-        shutil.rmtree(root, ignore_errors=True)
-    root.mkdir(parents=True, exist_ok=True)
-    required, state_dir = _make_dirs(root)
+    required, state_dir = _make_dirs(tmp_path)
     symbol = "0700.HK"
     (required / "parsed" / f"{symbol}_required_data.csv").write_text(
         "\n".join(
@@ -2129,42 +1999,7 @@ def test_ensure_required_data_retains_split_date_rows_without_claiming_complete_
         ),
         encoding="utf-8",
     )
-    side_plan = OptionSideFetchPlan(
-        option_type="call",
-        min_dte=10,
-        max_dte=60,
-        explicit_expirations=["2026-05-29", "2026-06-26"],
-        strike_window=StrikeWindowPlan(
-            min_strike=505.0,
-            max_strike=561.0,
-            source="test",
-            base_min_strike=505.0,
-            base_max_strike=550.0,
-        ),
-        planning_reason="test",
-    )
-
-    fetch_plan = RequiredDataFetchPlanBundle(
-        symbol=symbol,
-        spot_reference=470.0,
-        side_plans=[side_plan],
-        merged_specs=[
-            _fetch_spec_for_side_plans(
-                symbol=symbol,
-                limit_expirations=2,
-                side_plans=[side_plan],
-                trading_date="2026-05-09",
-            )
-        ],
-        expiration_discovery=_success_rows_expiration_discovery(
-            symbol=symbol,
-            expirations=["2026-05-29", "2026-06-26"],
-            trading_date="2026-05-09",
-        ),
-        projection_outcome="success_rows",
-        projected_expirations=["2026-05-29", "2026-06-26"],
-        require_realized_volatility=False,
-    )
+    fetch_plan = _hk_call_fetch_plan(symbol, expirations=["2026-05-29", "2026-06-26"])
 
     old_execute = mod.execute_required_data_opend
     old_finalize = mod.finalize_required_data_quote_candidate
@@ -2183,7 +2018,7 @@ def test_ensure_required_data_retains_split_date_rows_without_claiming_complete_
             is_scheduled=False,
             state_dir=state_dir,
             fetch_plan=fetch_plan,
-            report_dir=root / "reports",
+            report_dir=tmp_path / "reports",
         )
     finally:
         mod.execute_required_data_opend = old_execute  # type: ignore[assignment]

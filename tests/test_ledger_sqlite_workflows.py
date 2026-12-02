@@ -59,6 +59,26 @@ def _write_data_config(
     return path
 
 
+def _seed_legacy_position(conn, record_id: str, fields: dict) -> None:
+    conn.execute(
+        """
+            CREATE TABLE IF NOT EXISTS option_positions (
+              record_id TEXT PRIMARY KEY,
+              fields_json TEXT NOT NULL,
+              created_at_ms INTEGER NOT NULL,
+              updated_at_ms INTEGER NOT NULL
+            )
+            """
+    )
+    conn.execute(
+        """
+            INSERT INTO option_positions (record_id, fields_json, created_at_ms, updated_at_ms)
+            VALUES (?, ?, ?, ?)
+            """,
+        (record_id, json.dumps(fields, ensure_ascii=False), 1000, 1000),
+    )
+
+
 def _contract_key(**overrides: Any) -> ContractKey:
     base: dict[str, Any] = {
         "broker": "富途",
@@ -543,27 +563,9 @@ def test_load_option_positions_repo_skips_legacy_rows_without_broker_or_market(t
     db_path = tmp_path / "option_positions.sqlite3"
     repo = ledger_repository.SQLiteOptionPositionsRepository(db_path)
     with repo._connect() as conn:  # type: ignore[attr-defined]
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS option_positions (
-              record_id TEXT PRIMARY KEY,
-              fields_json TEXT NOT NULL,
-              created_at_ms INTEGER NOT NULL,
-              updated_at_ms INTEGER NOT NULL
-            )
-            """
-        )
-        conn.execute(
-            """
-            INSERT INTO option_positions (record_id, fields_json, created_at_ms, updated_at_ms)
-            VALUES (?, ?, ?, ?)
-            """,
-            (
-                "legacy_1",
-                json.dumps({"symbol": "AAPL", "status": "open", "contracts_open": 1}, ensure_ascii=False),
-                1000,
-                1000,
-            ),
+        _seed_legacy_position(
+            conn, "legacy_1",
+            {"symbol": "AAPL", "status": "open", "contracts_open": 1},
         )
         conn.commit()
 
@@ -580,45 +582,21 @@ def test_load_option_positions_repo_does_not_migrate_legacy_rows_by_default(tmp_
     db_path = tmp_path / "option_positions.sqlite3"
     repo = ledger_repository.SQLiteOptionPositionsRepository(db_path)
     with repo._connect() as conn:  # type: ignore[attr-defined]
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS option_positions (
-              record_id TEXT PRIMARY KEY,
-              fields_json TEXT NOT NULL,
-              created_at_ms INTEGER NOT NULL,
-              updated_at_ms INTEGER NOT NULL
-            )
-            """
-        )
-        conn.execute(
-            """
-            INSERT INTO option_positions (record_id, fields_json, created_at_ms, updated_at_ms)
-            VALUES (?, ?, ?, ?)
-            """,
-                (
-                    "legacy_1",
-                    json.dumps(
-                        {
-                            "account": "lx",
-                            "broker": "富途",
-                            "symbol": "AAPL",
-                            "option_type": "put",
-                            "side": "short",
-                            "strike": 100,
-                            "expiration_ymd": "2026-06-19",
-                            "status": "open",
-                            "contracts": 1,
-                            "contracts_open": 1,
-                            "premium": 1.2,
-                            "currency": "USD",
-                            "opened_at": 1000,
-                        },
-                        ensure_ascii=False,
-                    ),
-                    1000,
-                    1000,
-                ),
-        )
+        _seed_legacy_position(conn, "legacy_1", {
+            "account": "lx",
+            "broker": "富途",
+            "symbol": "AAPL",
+            "option_type": "put",
+            "side": "short",
+            "strike": 100,
+            "expiration_ymd": "2026-06-19",
+            "status": "open",
+            "contracts": 1,
+            "contracts_open": 1,
+            "premium": 1.2,
+            "currency": "USD",
+            "opened_at": 1000,
+        })
         conn.commit()
 
     data_config = _write_data_config(
@@ -630,72 +608,12 @@ def test_load_option_positions_repo_does_not_migrate_legacy_rows_by_default(tmp_
     loaded = ledger_bootstrap.load_option_positions_repo(data_config)
 
     rows = loaded.list_records(page_size=10)
+    assert not hasattr(ledger_bootstrap, 'migrate_legacy_sqlite_to_repo')
     assert rows == []
     assert loaded.count_trade_events() == 0
     assert loaded.db_path != db_path.resolve()
     assert loaded.bootstrap_status == "sqlite_only_no_feishu_bootstrap"
     assert "source of truth" in str(loaded.bootstrap_message)
-
-
-def test_migrate_legacy_sqlite_imports_legacy_option_positions_explicitly(tmp_path: Path) -> None:
-    db_path = tmp_path / "option_positions.sqlite3"
-    repo = ledger_repository.SQLiteOptionPositionsRepository(db_path)
-    with repo._connect() as conn:  # type: ignore[attr-defined]
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS option_positions (
-              record_id TEXT PRIMARY KEY,
-              fields_json TEXT NOT NULL,
-              created_at_ms INTEGER NOT NULL,
-              updated_at_ms INTEGER NOT NULL
-            )
-            """
-        )
-        conn.execute(
-            """
-            INSERT INTO option_positions (record_id, fields_json, created_at_ms, updated_at_ms)
-            VALUES (?, ?, ?, ?)
-            """,
-            (
-                "legacy_1",
-                json.dumps(
-                    {
-                        "account": "lx",
-                        "broker": "富途",
-                        "symbol": "AAPL",
-                        "option_type": "put",
-                        "side": "short",
-                        "strike": 100,
-                        "expiration_ymd": "2026-06-19",
-                        "status": "open",
-                        "contracts": 1,
-                        "contracts_open": 1,
-                        "premium": 1.2,
-                        "currency": "USD",
-                        "opened_at": 1000,
-                    },
-                    ensure_ascii=False,
-                ),
-                1000,
-                1000,
-            ),
-        )
-        conn.commit()
-
-    data_config = _write_data_config(
-        tmp_path / "data.json",
-        sqlite_path=db_path,
-        with_feishu=False,
-        copy_legacy_to_standard=False,
-    )
-    loaded = ledger_bootstrap.load_option_positions_repo(data_config)
-    rows = loaded.list_records(page_size=10)
-
-    assert not hasattr(ledger_bootstrap, "migrate_legacy_sqlite_to_repo")
-    assert rows == []
-    assert loaded.db_path != db_path.resolve()
-    assert loaded.count_trade_events() == 0
-    assert loaded.bootstrap_status == "sqlite_only_no_feishu_bootstrap"
 
 
 def test_migrate_legacy_sqlite_prefers_legacy_trade_events_explicitly(tmp_path: Path) -> None:
@@ -737,30 +655,9 @@ def test_migrate_legacy_sqlite_prefers_legacy_trade_events_explicitly(tmp_path: 
                 1000,
             ),
         )
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS option_positions (
-              record_id TEXT PRIMARY KEY,
-              fields_json TEXT NOT NULL,
-              created_at_ms INTEGER NOT NULL,
-              updated_at_ms INTEGER NOT NULL
-            )
-            """
-        )
-        conn.execute(
-            """
-            INSERT INTO option_positions (record_id, fields_json, created_at_ms, updated_at_ms)
-            VALUES (?, ?, ?, ?)
-            """,
-            (
-                "legacy_snapshot_should_not_win",
-                json.dumps(
-                    {"symbol": "MSFT", "market": "富途证券", "status": "open", "contracts_open": 1},
-                    ensure_ascii=False,
-                ),
-                1000,
-                1000,
-            ),
+        _seed_legacy_position(
+            conn, "legacy_snapshot_should_not_win",
+            {"symbol": "MSFT", "market": "富途证券", "status": "open", "contracts_open": 1},
         )
         conn.commit()
 

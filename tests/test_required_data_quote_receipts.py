@@ -1,5 +1,10 @@
 from __future__ import annotations
 
+from tests.required_data_plan_test_support import (
+    nvda_discovery_identity,
+    nvda_put_side_plan,
+)
+
 from datetime import datetime, timedelta, timezone
 import hashlib
 import json
@@ -54,43 +59,13 @@ def _fetch_plan(
                 "expirations": [],
                 "observed_at_utc": observed_at.isoformat(),
                 "completed_at_utc": completed_at.isoformat(),
-                "request_identity": {
-                    "symbol": "NVDA",
-                    "underlier": "US.NVDA",
-                    "source": "opend",
-                    "host": HOST,
-                    "port": PORT,
-                    "trading_date": "2026-07-27",
-                },
+                "request_identity": nvda_discovery_identity("2026-07-27"),
                 "error": None,
             },
             "projection_outcome": "success_empty",
             "projected_expirations": [],
         }
-    side_plan = {
-        "option_type": "put",
-        "min_dte": 20,
-        "max_dte": 30,
-        "explicit_expirations": ["2026-08-21"],
-        "strike_window": {
-            "min_strike": 100.0,
-            "max_strike": 100.0,
-            "source": "fixture",
-            "buffer_applied": False,
-            "buffer_pct": 0.0,
-            "base_min_strike": 100.0,
-            "base_max_strike": 100.0,
-        },
-        "planning_reason": "fixture",
-        "source_fields": ["sell_put"],
-        "spot_reference": 110.0,
-        "min_strike": 100.0,
-        "max_strike": 100.0,
-        "expiration_count": 1,
-        "required_exact_strikes_by_expiration": {
-            "2026-08-21": [100.0],
-        },
-    }
+    side_plan = nvda_put_side_plan(min_dte=20, max_dte=30)
     return {
         "symbol": "NVDA",
         "spot_reference": 110.0,
@@ -123,14 +98,7 @@ def _fetch_plan(
             "expirations": ["2026-08-21"],
             "observed_at_utc": observed_at.isoformat(),
             "completed_at_utc": completed_at.isoformat(),
-            "request_identity": {
-                "symbol": "NVDA",
-                "underlier": "US.NVDA",
-                "source": "opend",
-                "host": HOST,
-                "port": PORT,
-                "trading_date": "2026-07-27",
-            },
+            "request_identity": nvda_discovery_identity("2026-07-27"),
             "error": None,
         },
         "projection_outcome": "success_rows",

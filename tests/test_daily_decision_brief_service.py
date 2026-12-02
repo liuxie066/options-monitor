@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from tests.candidate_snapshot_test_support import snapshot_dependency_rows as _fixture_dependencies
+
 from cash_evidence_helpers import cash_portfolio
 
 import json
@@ -258,19 +260,6 @@ def _assemble(
         now_utc=now_utc
         or datetime(2026, 7, 17, 14, 0, tzinfo=timezone.utc),
     )
-
-
-def _fixture_dependencies() -> list[dict[str, Any]]:
-    return [
-        {"kind": kind, "relpath": None, "sha256": char * 64}
-        for kind, char in (
-            ("required_data", "a"),
-            ("portfolio", "b"),
-            ("ledger", "c"),
-            ("fx", "d"),
-            ("earnings_rv", "e"),
-        )
-    ]
 
 
 def _fixture_symbol_from_path(path: Path, marker: str) -> str:

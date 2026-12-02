@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from tests.candidate_snapshot_test_support import snapshot_dependency_rows
+
 import json
 import os
 from pathlib import Path
@@ -39,19 +41,6 @@ def _account_dir(base: Path) -> Path:
     path = base / "output_runs" / "run-1" / "accounts" / "lx"
     (path / "state").mkdir(parents=True, exist_ok=True)
     return path
-
-
-def _dependencies() -> list[dict]:
-    return [
-        {"kind": kind, "relpath": None, "sha256": char * 64}
-        for kind, char in (
-            ("required_data", "1"),
-            ("portfolio", "2"),
-            ("ledger", "3"),
-            ("fx", "4"),
-            ("earnings_rv", "5"),
-        )
-    ]
 
 
 def _pair() -> dict:
@@ -131,7 +120,7 @@ def _seal_combo_bundle(base: Path) -> dict:
         account_config_sha256=CONFIG_HASH,
         strategy_policy_sha256=POLICY_HASH,
         run_mode={"scan_mode": "standard", "executable": True},
-        dependencies=_dependencies(),
+        dependencies=snapshot_dependency_rows("12345"),
         scan_statuses=[
             {
                 "symbol": "NVDA",
@@ -255,7 +244,7 @@ def test_manifest_rejects_owner_snapshot_not_declared_by_index(tmp_path: Path) -
         account_config_sha256=CONFIG_HASH,
         strategy_policy_sha256=POLICY_HASH,
         run_mode={"scan_mode": "standard", "executable": True},
-        dependencies=_dependencies(),
+        dependencies=snapshot_dependency_rows("12345"),
         scan_statuses=[
             {
                 "symbol": "NVDA",
@@ -316,7 +305,7 @@ def test_manifest_rejects_status_snapshot_quote_binding_mismatch(tmp_path: Path)
         account_config_sha256=CONFIG_HASH,
         strategy_policy_sha256=POLICY_HASH,
         run_mode={"scan_mode": "standard", "executable": True},
-        dependencies=_dependencies(),
+        dependencies=snapshot_dependency_rows("12345"),
         scan_statuses=[
             {
                 "symbol": "NVDA",
@@ -362,7 +351,7 @@ def test_manifest_rejects_owner_snapshot_market_mismatch(tmp_path: Path) -> None
         account_config_sha256=CONFIG_HASH,
         strategy_policy_sha256=POLICY_HASH,
         run_mode={"scan_mode": "standard", "executable": True},
-        dependencies=_dependencies(),
+        dependencies=snapshot_dependency_rows("12345"),
         scan_statuses=[
             {
                 "symbol": "NVDA",
@@ -407,7 +396,7 @@ def test_manifest_rejects_snapshot_only_terminal_reason(tmp_path: Path) -> None:
         account_config_sha256=CONFIG_HASH,
         strategy_policy_sha256=POLICY_HASH,
         run_mode={"scan_mode": "standard", "executable": True},
-        dependencies=_dependencies(),
+        dependencies=snapshot_dependency_rows("12345"),
         scan_statuses=[
             {
                 "symbol": "NVDA",
@@ -454,7 +443,7 @@ def test_manifest_rejects_selected_pair_in_failed_scope(tmp_path: Path) -> None:
         account_config_sha256=CONFIG_HASH,
         strategy_policy_sha256=POLICY_HASH,
         run_mode={"scan_mode": "standard", "executable": True},
-        dependencies=_dependencies(),
+        dependencies=snapshot_dependency_rows("12345"),
         scan_statuses=[
             {
                 "symbol": "NVDA",
@@ -544,7 +533,7 @@ def _seal_wheel_bundle(base: Path) -> dict:
         account_config_sha256=CONFIG_HASH,
         strategy_policy_sha256=POLICY_HASH,
         run_mode={"scan_mode": "standard", "executable": True},
-        dependencies=_dependencies(),
+        dependencies=snapshot_dependency_rows("12345"),
         scope_results=[
             {
                 "symbol": "NVDA",

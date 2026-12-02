@@ -47,6 +47,22 @@ from src.application.trades.settlement_attempts import (
 from src.application.trades.settlement_observation import _query_receipt
 
 
+_PENDING_AND_COMMITTED_FIELDS = (
+    "pending_outcome_code",
+    "pending_semantic_fingerprint",
+    "pending_receipt_sha256",
+    "pending_diagnostic_sha256",
+    "pending_outcome_kind",
+    "pending_reason_code",
+    "pending_provider_code",
+    "pending_error_class",
+    "pending_retry_after_ms",
+    "pending_control_now_ms",
+    "committed_audit_ordinal",
+    "committed_chain_sha256",
+)
+
+
 def _account(**overrides: object) -> dict:
     """Source/account scope kwargs shared by the case-id-list reads."""
 
@@ -778,18 +794,7 @@ def test_invocation_columns_upgrade_additively_and_legacy_rows_remain_valid(
         for field in (
             "invocation_id",
             "invocation_attempted_at_ms",
-            "pending_outcome_code",
-            "pending_semantic_fingerprint",
-            "pending_receipt_sha256",
-            "pending_diagnostic_sha256",
-            "pending_outcome_kind",
-            "pending_reason_code",
-            "pending_provider_code",
-            "pending_error_class",
-            "pending_retry_after_ms",
-            "pending_control_now_ms",
-            "committed_audit_ordinal",
-            "committed_chain_sha256",
+            *_PENDING_AND_COMMITTED_FIELDS,
         )
     )
     assert get_settlement_attempt_state(path, **_case()) == stored
@@ -885,10 +890,7 @@ def test_reservation_reuses_uuid_and_blocks_legacy_claim_path(
     tmp_path: Path,
 ) -> None:
     path = tmp_path / "inbox.sqlite3"
-    upsert_settlement_attempt_state(path, state=_state())
-
-    reserved = reserve_settlement_attempt_invocation(path, **_claim())
-    assert reserved is not None
+    reserved = _reserved(path)
     parsed = uuid.UUID(str(reserved["invocation_id"]))
     assert parsed.version == 4
     assert str(parsed) == reserved["invocation_id"]
@@ -928,9 +930,7 @@ def test_reserved_pre_call_completion_clears_invocation_without_attempt(
     tmp_path: Path,
 ) -> None:
     path = tmp_path / "inbox.sqlite3"
-    upsert_settlement_attempt_state(path, state=_state())
-    reserved = reserve_settlement_attempt_invocation(path, **_claim())
-    assert reserved is not None
+    reserved = _reserved(path)
     updates = _replan(reserved, "blocked_static", 2_000, provider_attempted=False)
 
     completed = complete_settlement_attempt(
@@ -945,46 +945,27 @@ def test_reserved_pre_call_completion_clears_invocation_without_attempt(
     assert completed["invocation_attempted_at_ms"] is None
     assert all(
         completed[field] is None
-        for field in (
-            "pending_outcome_code",
-            "pending_semantic_fingerprint",
-            "pending_receipt_sha256",
-            "pending_diagnostic_sha256",
-            "pending_outcome_kind",
-            "pending_reason_code",
-            "pending_provider_code",
-            "pending_error_class",
-            "pending_retry_after_ms",
-            "pending_control_now_ms",
-            "committed_audit_ordinal",
-            "committed_chain_sha256",
-        )
+        for field in _PENDING_AND_COMMITTED_FIELDS
     )
 
 
+@pytest.mark.parametrize(
+    "stage, prepare",
+    [("started", _reserve_started), ("finished", _failure_finished)],
+)
 def test_legacy_completion_rejects_post_start_invocation_states(
     tmp_path: Path,
+    stage: str,
+    prepare,
 ) -> None:
-    started_path = tmp_path / "started.sqlite3"
-    _reserve_started(started_path)
+    path = tmp_path / f"{stage}.sqlite3"
+    prepare(path)
     with pytest.raises(
         SettlementAttemptClaimOwnershipLost,
         match="requires exact audit reconciliation",
     ):
         complete_settlement_attempt(
-            started_path,
-            **_case(claim_id="claim-1"),
-            updates={},
-        )
-
-    finished_path = tmp_path / "finished.sqlite3"
-    _failure_finished(finished_path)
-    with pytest.raises(
-        SettlementAttemptClaimOwnershipLost,
-        match="requires exact audit reconciliation",
-    ):
-        complete_settlement_attempt(
-            finished_path,
+            path,
             **_case(claim_id="claim-1"),
             updates={},
         )
@@ -1035,18 +1016,7 @@ def test_provider_finished_reconciles_exact_current_audit_and_control(
         for field in (
             "invocation_id",
             "invocation_attempted_at_ms",
-            "pending_outcome_code",
-            "pending_semantic_fingerprint",
-            "pending_receipt_sha256",
-            "pending_diagnostic_sha256",
-            "pending_outcome_kind",
-            "pending_reason_code",
-            "pending_provider_code",
-            "pending_error_class",
-            "pending_retry_after_ms",
-            "pending_control_now_ms",
-            "committed_audit_ordinal",
-            "committed_chain_sha256",
+            *_PENDING_AND_COMMITTED_FIELDS,
         )
     )
 
@@ -1105,23 +1075,20 @@ def test_provider_finish_replay_is_zero_write_and_mismatch_fails_closed(
     finished = _failure_finished(path)
     outcome = _outcome("unknown_error")
 
+    replay_kwargs = _provider_invocation(
+        finished["invocation_id"],
+        outcome,
+        outcome_code=7,
+    )
     replay = finish_settlement_attempt_provider_invocation(
         path,
-        **_provider_invocation(
-            finished["invocation_id"],
-            outcome,
-            outcome_code=7,
-        ),
+        **replay_kwargs,
     )
     assert replay == finished
     with pytest.raises(ValueError, match="provider-finish replay mismatch"):
         finish_settlement_attempt_provider_invocation(
             path,
-            **_provider_invocation(
-                finished["invocation_id"],
-                outcome,
-                outcome_code=4,
-            ),
+            **{**replay_kwargs, "outcome_code": 4},
         )
     assert get_settlement_attempt_state(path, **_case()) == finished
 

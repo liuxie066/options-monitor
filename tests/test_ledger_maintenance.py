@@ -118,10 +118,32 @@ def _auto_close_positions(
     ]
 
 
+def _selected_aapl_put(expiration: int) -> dict:
+    return {
+        "record_id": "rec_lx_seed",
+        "position_key": "AAPL_20260528_100P_short",
+        "status": "open",
+        "contracts": 1,
+        "contracts_open": 1,
+        "broker": "富途",
+        "account": "lx",
+        "symbol": "AAPL",
+        "option_type": "put",
+        "side": "short",
+        "currency": "USD",
+        "strike": 100,
+        "multiplier": 100,
+        "expiration": expiration,
+        "source_event_id": "bootstrap-open",
+        "_auto_close_underlying_spot": 120,
+    }
+
+
 def _seed_tigr_put(
     repo: ledger_repository.SQLiteOptionPositionsRepository,
     *,
     lot_id: str = "lot_tigr_put_6_20260522",
+    position_side: str = "short",
 ) -> None:
     _seed_open_lot_event(
         repo,
@@ -129,7 +151,7 @@ def _seed_tigr_put(
         account="lx",
         symbol="TIGR",
         option_type="put",
-        side="short",
+        side=position_side,
         contracts=10,
         currency="USD",
         strike=6,
@@ -139,14 +161,14 @@ def _seed_tigr_put(
     )
 
 
-def _tigr_expire_case(case_id: str) -> dict[str, object]:
+def _tigr_expire_case(case_id: str, *, position_side: str = "short") -> dict[str, object]:
     return {
         "case_id": case_id,
-        "case_key": "富途|lx|TIGR|put|short|6|2026-05-22",
+        "case_key": f"富途|lx|TIGR|put|{position_side}|6|2026-05-22",
         "account": "lx",
         "symbol": "TIGR",
         "option_type": "put",
-        "position_side": "short",
+        "position_side": position_side,
         "strike": 6,
         "expiration_ymd": "2026-05-22",
         "contracts": 10,
@@ -853,24 +875,7 @@ def test_auto_close_skips_same_record_id_when_selection_identity_changed() -> No
     as_of_ms = parse_exp_to_ms("2026-05-31")
     assert expiration is not None
     assert as_of_ms is not None
-    selected = {
-        "record_id": "rec_lx_seed",
-        "position_key": "AAPL_20260528_100P_short",
-        "status": "open",
-        "contracts": 1,
-        "contracts_open": 1,
-        "broker": "富途",
-        "account": "lx",
-        "symbol": "AAPL",
-        "option_type": "put",
-        "side": "short",
-        "currency": "USD",
-        "strike": 100,
-        "multiplier": 100,
-        "expiration": expiration,
-        "source_event_id": "bootstrap-open",
-        "_auto_close_underlying_spot": 120,
-    }
+    selected = _selected_aapl_put(expiration)
     current = {**selected, "account": "sy", "source_event_id": "repair-open"}
     current.pop("_auto_close_underlying_spot")
 
@@ -981,23 +986,8 @@ def test_fresh_auto_close_lot_keeps_quote_when_only_source_event_id_changes() ->
 
     expiration = parse_exp_to_ms("2026-05-28")
     assert expiration is not None
-    selected = {
-        "record_id": "rec_lx_seed",
-        "status": "open",
-        "contracts": 1,
-        "contracts_open": 1,
-        "broker": "富途",
-        "account": "lx",
-        "symbol": "AAPL",
-        "option_type": "put",
-        "side": "short",
-        "currency": "USD",
-        "strike": 100,
-        "multiplier": 100,
-        "expiration": expiration,
-        "source_event_id": "bootstrap-open",
-        "_auto_close_underlying_spot": 120,
-    }
+    selected = _selected_aapl_put(expiration)
+    selected.pop("position_key")
     current = {**selected, "source_event_id": "repair-open"}
     current.pop("_auto_close_underlying_spot")
 
@@ -1029,24 +1019,7 @@ def test_auto_close_skips_when_fresh_lot_refresh_is_unavailable(
     as_of_ms = parse_exp_to_ms("2026-05-31")
     assert expiration is not None
     assert as_of_ms is not None
-    selected = {
-        "record_id": "rec_lx_seed",
-        "position_key": "AAPL_20260528_100P_short",
-        "status": "open",
-        "contracts": 1,
-        "contracts_open": 1,
-        "broker": "富途",
-        "account": "lx",
-        "symbol": "AAPL",
-        "option_type": "put",
-        "side": "short",
-        "currency": "USD",
-        "strike": 100,
-        "multiplier": 100,
-        "expiration": expiration,
-        "source_event_id": "bootstrap-open",
-        "_auto_close_underlying_spot": 120,
-    }
+    selected = _selected_aapl_put(expiration)
 
     class Repo:
         def list_position_lots(self):
@@ -1180,13 +1153,8 @@ def test_auto_close_expired_positions_skips_when_lifecycle_assignment_pending(
     tmp_path: Path, position_side: str,
 ) -> None:
     repo = ledger_repository.SQLiteOptionPositionsRepository(tmp_path / "option_positions.sqlite3")
-    _seed_open_lot_event(
-        repo, lot_id="lot_tigr_put_6_20260522", account="lx", symbol="TIGR",
-        option_type="put", side=position_side, contracts=10, currency="USD",
-        strike=6, multiplier=100, expiration_ymd="2026-05-22",
-    )
-    case = _tigr_expire_case("lc_tigr_assignment")
-    case.update(position_side=position_side, case_key=f"富途|lx|TIGR|put|{position_side}|6|2026-05-22")
+    _seed_tigr_put(repo, position_side=position_side)
+    case = _tigr_expire_case('lc_tigr_assignment', position_side=position_side)
     repo.upsert_trade_lifecycle_case(case)
     cases_before = repo.list_trade_lifecycle_cases()
     as_of_ms, positions = _auto_close_positions(repo, as_of_ymd="2026-05-25")
@@ -1246,22 +1214,8 @@ def test_long_lifecycle_auto_expire_rejects_identity_change_after_outer_prefligh
 
     repo = ledger_repository.SQLiteOptionPositionsRepository(tmp_path / "option_positions.sqlite3")
     lot_id = "lot_tigr_put_6_20260522"
-    _seed_open_lot_event(
-        repo,
-        lot_id=lot_id,
-        account="lx",
-        symbol="TIGR",
-        option_type="put",
-        side="long",
-        contracts=10,
-        currency="USD",
-        strike=6,
-        multiplier=100,
-        expiration_ymd="2026-05-22",
-        opened_at_ms=1000,
-    )
-    case = _tigr_expire_case("lc_tigr_expire")
-    case.update(position_side="long", case_key="富途|lx|TIGR|put|long|6|2026-05-22")
+    _seed_tigr_put(repo, lot_id=lot_id, position_side='long')
+    case = _tigr_expire_case('lc_tigr_expire', position_side='long')
     repo.upsert_trade_lifecycle_case(case)
     repo.upsert_trade_lifecycle_evidence(_tigr_zero_price_close_evidence("lc_tigr_expire"))
     original_preflight = maintenance_mod._resolve_preflight_expire_auto_close()
@@ -1320,13 +1274,8 @@ def test_long_lifecycle_auto_expire_rolls_back_event_and_lot_without_allocation_
             return super().upsert_trade_lifecycle_case(case, conn=conn)
 
     repo = FailingCaseRepo(tmp_path / "option_positions.sqlite3")
-    _seed_open_lot_event(
-        repo, lot_id="lot_tigr_put_6_20260522", account="lx", symbol="TIGR",
-        option_type="put", side="long", contracts=10, currency="USD",
-        strike=6, multiplier=100, expiration_ymd="2026-05-22",
-    )
-    case = _tigr_expire_case("lc_tigr_expire")
-    case.update(position_side="long", case_key="富途|lx|TIGR|put|long|6|2026-05-22")
+    _seed_tigr_put(repo, position_side='long')
+    case = _tigr_expire_case('lc_tigr_expire', position_side='long')
     repo.upsert_trade_lifecycle_case(case)
     repo.upsert_trade_lifecycle_evidence(_tigr_zero_price_close_evidence("lc_tigr_expire"))
     cases_before = repo.list_trade_lifecycle_cases()

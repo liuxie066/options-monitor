@@ -24,6 +24,12 @@ _SEALED_SNAPSHOT_SHA256 = "a" * 64
 
 _SEALED_PLAN_SHA256 = "b" * 64
 
+def run_tool(*args, **kwargs):
+    from src.application.tool_execution import execute_tool
+
+    return execute_tool(*args, **kwargs)
+
+
 def _minimal_cfg(*, market: str = "us") -> dict[str, Any]:
     return {
         "_generated": {
@@ -69,6 +75,31 @@ def _minimal_cfg(*, market: str = "us") -> dict[str, Any]:
                 "sell_call": {"enabled": False},
             }
         ],
+    }
+
+
+def _write_json(path: Path, payload: dict[str, object]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def _healthy_service_status(profile: dict[str, Any], *, include_status: bool = False) -> dict[str, Any]:
+    services_raw = profile.get("services")
+    services = services_raw if isinstance(services_raw, list) else []
+    return {
+        "provider": profile.get("service_provider"),
+        "services": [{**item, "status": "ok", "returncode": 0} for item in services if isinstance(item, dict)],
+        "status_checked": include_status,
+    }
+
+
+def _strict_profit_capture_row(**fields: Any) -> dict[str, Any]:
+    return {
+        "position_side": "short",
+        "evaluation_status": "priced",
+        "policy_version": "strict_profit_capture.v1",
+        "decision_evidence_status": "complete",
+        **fields,
     }
 
 
@@ -354,7 +385,6 @@ def _patch_healthcheck_dependencies(monkeypatch, **overrides: Any) -> None:
 
 
 def test_healthcheck_works_with_explicit_config_path(monkeypatch, tmp_path: Path) -> None:
-    from src.application.tool_execution import execute_tool as run_tool
 
     cfg_path = _write_healthcheck_config(tmp_path)
 
@@ -385,7 +415,6 @@ def test_healthcheck_works_with_explicit_config_path(monkeypatch, tmp_path: Path
 def test_healthcheck_reports_missing_secret_backend_as_skipped(monkeypatch, tmp_path: Path) -> None:
     from src.application.secret_store.contracts import SecretBackendUnavailable
     import src.application.secret_resolver as secret_resolver
-    from src.application.tool_execution import execute_tool as run_tool
 
     cfg_path = _write_healthcheck_config(tmp_path)
 
@@ -411,7 +440,6 @@ def test_healthcheck_reports_missing_secret_backend_as_skipped(monkeypatch, tmp_
 def test_healthcheck_quote_failure_keeps_broker_primary_but_fails_legacy_summary(
     monkeypatch, tmp_path: Path
 ) -> None:
-    from src.application.tool_execution import execute_tool as run_tool
 
     cfg_path = _write_healthcheck_config(tmp_path)
     _patch_healthcheck_dependencies(
@@ -445,7 +473,6 @@ def test_healthcheck_quote_failure_keeps_broker_primary_but_fails_legacy_summary
 def test_healthcheck_quote_doctor_preserves_field_failure_and_telnet_evidence(
     monkeypatch, tmp_path: Path
 ) -> None:
-    from src.application.tool_execution import execute_tool as run_tool
 
     cfg_path = _write_healthcheck_config(tmp_path)
     calls: list[dict[str, Any]] = []
@@ -508,7 +535,6 @@ def test_healthcheck_quote_doctor_preserves_field_failure_and_telnet_evidence(
 def test_healthcheck_quote_doctor_uses_profile_resolved_route_member(
     monkeypatch, tmp_path: Path
 ) -> None:
-    from src.application.tool_execution import execute_tool as run_tool
 
     cfg_path = _write_healthcheck_config(tmp_path)
     cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
@@ -558,7 +584,6 @@ def test_healthcheck_quote_doctor_uses_profile_resolved_route_member(
 def test_healthcheck_normalizes_shared_endpoint_and_preserves_telnet_binding(
     monkeypatch, tmp_path: Path
 ) -> None:
-    from src.application.tool_execution import execute_tool as run_tool
 
     cfg_path = _write_healthcheck_config(tmp_path)
     cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
@@ -604,7 +629,6 @@ def test_healthcheck_does_not_warn_when_production_watchlist_contains_starter_sy
     monkeypatch,
     tmp_path: Path,
 ) -> None:
-    from src.application.tool_execution import execute_tool as run_tool
 
     cfg_path = _write_healthcheck_config(tmp_path)
     cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
@@ -624,7 +648,6 @@ def test_healthcheck_does_not_warn_when_production_watchlist_contains_starter_sy
 
 def test_healthcheck_reports_feishu_inbound_audit_ready(monkeypatch, tmp_path: Path) -> None:
     from src.application.bot.control.audit import InboundAuditStore
-    from src.application.tool_execution import execute_tool as run_tool
 
     cfg_path = _write_healthcheck_config(tmp_path)
     audit_db = tmp_path / "inbound.sqlite3"
@@ -661,7 +684,6 @@ def test_healthcheck_reports_feishu_inbound_audit_ready(monkeypatch, tmp_path: P
 
 def test_healthcheck_uses_explicit_env_file_for_feishu_inbound(monkeypatch, tmp_path: Path) -> None:
     from src.application.bot.control.audit import InboundAuditStore
-    from src.application.tool_execution import execute_tool as run_tool
 
     for name in (
         "OM_ENV_FILE",
@@ -724,7 +746,6 @@ def test_healthcheck_uses_explicit_env_file_for_feishu_inbound(monkeypatch, tmp_
 
 def test_healthcheck_warns_when_feishu_latest_sender_not_allowed(monkeypatch, tmp_path: Path) -> None:
     from src.application.bot.control.audit import InboundAuditStore
-    from src.application.tool_execution import execute_tool as run_tool
 
     cfg_path = _write_healthcheck_config(tmp_path)
     audit_db = tmp_path / "inbound.sqlite3"
@@ -758,7 +779,6 @@ def test_healthcheck_warns_when_feishu_latest_sender_not_allowed(monkeypatch, tm
 
 
 def test_healthcheck_rejects_placeholder_futu_mapping(monkeypatch, tmp_path: Path) -> None:
-    from src.application.tool_execution import execute_tool as run_tool
 
     cfg = _public_cfg_with_futu("portfolio.runtime.json")
     cfg["account_settings"]["user1"]["futu"]["account_id"] = "REAL_12345678"
@@ -777,7 +797,6 @@ def test_healthcheck_rejects_placeholder_futu_mapping(monkeypatch, tmp_path: Pat
 
 
 def test_healthcheck_accepts_futu_auto_source_without_fallback_checks(monkeypatch, tmp_path: Path) -> None:
-    from src.application.tool_execution import execute_tool as run_tool
 
     cfg_path = _write_healthcheck_config(tmp_path, cfg=_public_cfg_with_futu_auto_source("portfolio.runtime.json"))
 
@@ -796,7 +815,6 @@ def test_healthcheck_accepts_futu_auto_source_without_fallback_checks(monkeypatc
 
 
 def test_healthcheck_accepts_account_settings_futu_account_id_without_trade_mapping(monkeypatch, tmp_path: Path) -> None:
-    from src.application.tool_execution import execute_tool as run_tool
 
     cfg = _public_cfg_with_futu("portfolio.runtime.json")
     cfg["account_settings"]["user1"]["futu"] = {"account_id": "999999999999999999"}
@@ -817,7 +835,6 @@ def test_healthcheck_accepts_account_settings_futu_account_id_without_trade_mapp
 
 
 def test_healthcheck_rejects_external_holdings_account(monkeypatch, tmp_path: Path) -> None:
-    from src.application.tool_execution import execute_tool as run_tool
 
     monkeypatch.setenv("OM_FEISHU_APP_ID", "cli_xxx")
     monkeypatch.setenv("OM_FEISHU_APP_SECRET", "secret_xxx")
@@ -844,7 +861,6 @@ def test_healthcheck_rejects_external_holdings_account(monkeypatch, tmp_path: Pa
 
 
 def test_healthcheck_missing_ledger_is_read_only_and_never_bootstraps(monkeypatch, tmp_path: Path) -> None:
-    from src.application.tool_execution import execute_tool as run_tool
 
     cfg_path = _write_healthcheck_config(tmp_path)
 
@@ -866,7 +882,6 @@ def test_healthcheck_missing_ledger_is_read_only_and_never_bootstraps(monkeypatc
 
 
 def test_healthcheck_inspects_existing_ledger_sqlite_read_only(monkeypatch, tmp_path: Path) -> None:
-    from src.application.tool_execution import execute_tool as run_tool
 
     cfg_path = _write_healthcheck_config(tmp_path)
 
@@ -894,7 +909,6 @@ def test_healthcheck_inspects_existing_ledger_sqlite_read_only(monkeypatch, tmp_
 
 
 def test_healthcheck_warns_on_notification_placeholder_values(monkeypatch, tmp_path: Path) -> None:
-    from src.application.tool_execution import execute_tool as run_tool
 
     monkeypatch.setenv("OM_FEISHU_BOT_APP_ID", "cli_xxx")
     monkeypatch.setenv("OM_FEISHU_BOT_APP_SECRET", "xxx")
@@ -917,7 +931,6 @@ def test_healthcheck_warns_on_notification_placeholder_values(monkeypatch, tmp_p
 
 
 def test_healthcheck_reports_unified_channel_health(monkeypatch, tmp_path: Path) -> None:
-    from src.application.tool_execution import execute_tool as run_tool
 
     cfg_path = _write_healthcheck_config(tmp_path)
     _patch_healthcheck_dependencies(monkeypatch)
@@ -991,7 +1004,6 @@ def test_healthcheck_reports_unified_channel_health(monkeypatch, tmp_path: Path)
 
 
 def test_get_portfolio_context_allows_futu_source_without_explicit_data_config(monkeypatch, tmp_path: Path) -> None:
-    from src.application.tool_execution import execute_tool as run_tool
 
     cfg_path = tmp_path / "config.us.json"
     cfg = _minimal_cfg()
@@ -1014,7 +1026,6 @@ def test_get_portfolio_context_allows_futu_source_without_explicit_data_config(m
 
 
 def test_get_portfolio_context_materializes_futu_account(monkeypatch, tmp_path: Path) -> None:
-    from src.application.tool_execution import execute_tool as run_tool
     import src.application.pipeline_context as pipeline_context
 
     cfg_path = _write_healthcheck_config(tmp_path, cfg=_public_cfg_with_futu("portfolio.runtime.json", market="hk"), file_name="config.hk.json")
@@ -1045,7 +1056,6 @@ def test_get_portfolio_context_materializes_futu_account(monkeypatch, tmp_path: 
 
 
 def test_get_portfolio_context_rejects_external_holdings_runtime_config(tmp_path: Path) -> None:
-    from src.application.tool_execution import execute_tool as run_tool
 
     cfg = _public_cfg_with_futu("portfolio.runtime.json", market="hk")
     cfg["account_settings"]["user1"] = {"type": "external_holdings", "holdings_account": "sy"}
@@ -1097,7 +1107,6 @@ def test_version_check_returns_agent_diagnostic(monkeypatch) -> None:
 
 
 def test_version_update_defaults_to_dry_run(monkeypatch, tmp_path: Path) -> None:
-    from src.application.tool_execution import execute_tool as run_tool
 
     (tmp_path / "VERSION").write_text("1.0.0\n", encoding="utf-8")
     _patch_agent_tool_dependencies(monkeypatch, repo_base=lambda: tmp_path)
@@ -1115,30 +1124,15 @@ def test_version_update_defaults_to_dry_run(monkeypatch, tmp_path: Path) -> None
     assert (tmp_path / "VERSION").read_text(encoding="utf-8").strip() == "1.0.0"
 
 
-def test_version_update_apply_preserves_existing_temporary_file(monkeypatch, tmp_path: Path) -> None:
-    from src.application.tool_execution import execute_tool as run_tool
-
+@pytest.mark.parametrize("with_sentinel", [True, False], ids=["existing-temp", "no-temp"])
+def test_version_update_apply_writes_version_without_clobbering_temporary_file(
+    monkeypatch, tmp_path: Path, with_sentinel: bool,
+) -> None:
     version = tmp_path / "VERSION"
     version.write_bytes(b"1.0.0\n")
     sentinel = tmp_path / "VERSION.tmp"
-    sentinel.write_bytes(b"unrelated preparation notes\n")
-    _patch_agent_tool_dependencies(monkeypatch, repo_base=lambda: tmp_path)
-    monkeypatch.setenv("OM_AGENT_ENABLE_WRITE_TOOLS", "true")
-
-    out = run_tool("version_update", {"target_version": "1.1.0", "apply": True, "confirm": True})
-
-    assert out["ok"] is True
-    assert out["data"]["mode"] == "applied"
-    assert out["data"]["target_version"] == "1.1.0"
-    assert version.read_bytes() == b"1.1.0\n"
-    assert sentinel.read_bytes() == b"unrelated preparation notes\n"
-    assert {path.name for path in tmp_path.iterdir()} == {"VERSION", "VERSION.tmp"}
-
-
-def test_version_update_apply_writes_version(monkeypatch, tmp_path: Path) -> None:
-    from src.application.tool_execution import execute_tool as run_tool
-
-    (tmp_path / "VERSION").write_text("1.0.0\n", encoding="utf-8")
+    if with_sentinel:
+        sentinel.write_bytes(b"unrelated preparation notes\n")
     _patch_agent_tool_dependencies(monkeypatch, repo_base=lambda: tmp_path)
     monkeypatch.setenv("OM_AGENT_ENABLE_WRITE_TOOLS", "true")
 
@@ -1149,11 +1143,13 @@ def test_version_update_apply_writes_version(monkeypatch, tmp_path: Path) -> Non
     assert out["data"]["mode"] == "applied"
     assert out["data"]["target_version"] == "1.1.0"
     assert out["data"]["changed"] is True
-    assert (tmp_path / "VERSION").read_text(encoding="utf-8").strip() == "1.1.0"
+    assert version.read_bytes() == b"1.1.0\n"
+    if with_sentinel:
+        assert sentinel.read_bytes() == b"unrelated preparation notes\n"
+        assert {path.name for path in tmp_path.iterdir()} == {"VERSION", "VERSION.tmp"}
 
 
 def test_version_update_apply_requires_write_gate(monkeypatch, tmp_path: Path) -> None:
-    from src.application.tool_execution import execute_tool as run_tool
 
     (tmp_path / "VERSION").write_text("1.0.0\n", encoding="utf-8")
     _patch_agent_tool_dependencies(monkeypatch, repo_base=lambda: tmp_path)
@@ -1171,7 +1167,6 @@ def test_version_update_apply_requires_write_gate(monkeypatch, tmp_path: Path) -
 
 
 def test_version_update_rejects_removed_version_alias(monkeypatch, tmp_path: Path) -> None:
-    from src.application.tool_execution import execute_tool as run_tool
 
     (tmp_path / "VERSION").write_text("1.0.0\n", encoding="utf-8")
     _patch_agent_tool_dependencies(monkeypatch, repo_base=lambda: tmp_path)
@@ -1184,7 +1179,6 @@ def test_version_update_rejects_removed_version_alias(monkeypatch, tmp_path: Pat
 
 
 def test_config_validate_runs_without_opend(monkeypatch, tmp_path: Path) -> None:
-    from src.application.tool_execution import execute_tool as run_tool
 
     cfg_path = tmp_path / "config.us.json"
     cfg = _minimal_cfg()
@@ -1488,7 +1482,6 @@ def test_assigned_stock_current_refresh_keeps_original_ledger_inputs(monkeypatch
 
 
 def test_option_positions_read_open_assigned_stock_includes_partially_sold(monkeypatch, tmp_path: Path) -> None:
-    from src.application.tool_execution import execute_tool as run_tool
     from domain.domain.option_position_lots import parse_exp_to_ms
     from src.application.ledger.commands import record_manual_assignment
     from src.application.positions.workflows import execute_manual_assigned_stock_sale
@@ -2157,7 +2150,6 @@ def test_runtime_status_reads_account_trade_intake_sources(tmp_path: Path, ident
     "other_logical", "other_physical", "conflicting_deal", "incomplete_state", "split_rows",
 ])
 def test_runtime_status_keeps_unproven_audit_skip_pending(tmp_path: Path, evidence: str) -> None:
-    from src.application.tool_execution import execute_tool as run_tool
 
     physical = "999000000000000001"
     deal_id = "pending-stock-deal"
@@ -2907,16 +2899,7 @@ def test_runtime_status_marks_remediated_upgrade_failure(monkeypatch, tmp_path: 
 
     fixture = _runtime_status_upgrade_fixture(tmp_path)
 
-    def _service_status(profile: dict[str, Any], *, include_status: bool = False) -> dict[str, Any]:
-        services_raw = profile.get("services")
-        services = services_raw if isinstance(services_raw, list) else []
-        return {
-            "provider": profile.get("service_provider"),
-            "services": [{**item, "status": "ok", "returncode": 0} for item in services if isinstance(item, dict)],
-            "status_checked": include_status,
-        }
-
-    monkeypatch.setattr(runtime_status, "service_status_from_profile", _service_status)
+    monkeypatch.setattr(runtime_status, "service_status_from_profile", _healthy_service_status)
 
     data, warnings, _meta = _call_runtime_status_for_upgrade(tmp_path, fixture["cfg_path"], fixture["cfg"])
 
@@ -2939,16 +2922,7 @@ def test_runtime_status_normalizes_v_prefixed_upgrade_target(monkeypatch, tmp_pa
 
     fixture = _runtime_status_upgrade_fixture(tmp_path, target_version="v1.2.82")
 
-    def _service_status(profile: dict[str, Any], *, include_status: bool = False) -> dict[str, Any]:
-        services_raw = profile.get("services")
-        services = services_raw if isinstance(services_raw, list) else []
-        return {
-            "provider": profile.get("service_provider"),
-            "services": [{**item, "status": "ok", "returncode": 0} for item in services if isinstance(item, dict)],
-            "status_checked": include_status,
-        }
-
-    monkeypatch.setattr(runtime_status, "service_status_from_profile", _service_status)
+    monkeypatch.setattr(runtime_status, "service_status_from_profile", _healthy_service_status)
 
     data, warnings, _meta = _call_runtime_status_for_upgrade(tmp_path, fixture["cfg_path"], fixture["cfg"])
 
@@ -3021,11 +2995,6 @@ def test_runtime_status_keeps_newer_failed_upgrade_as_runtime_failure(tmp_path: 
 
 
 def test_runtime_status_can_inspect_scanned_run_after_skipped_latest(tmp_path: Path) -> None:
-
-    def write_json(path: Path, payload: dict[str, object]) -> None:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-
     cfg_path = tmp_path / "config.us.json"
     cfg = _minimal_cfg()
     cfg["accounts"] = ["user1", "user2"]
@@ -3039,11 +3008,11 @@ def test_runtime_status_can_inspect_scanned_run_after_skipped_latest(tmp_path: P
     for path in (state_dir, report_dir, shared_state_dir, runs_root):
         path.mkdir(parents=True, exist_ok=True)
     (report_dir / "symbols_notification.txt").write_text("shared notification\n", encoding="utf-8")
-    write_json(shared_state_dir / "last_run.json", {"status": "ok", "run_id": "run-skip"})
+    _write_json(shared_state_dir / "last_run.json", {"status": "ok", "run_id": "run-skip"})
 
     run_scan = runs_root / "run-scan"
     run_skip = runs_root / "run-skip"
-    write_json(
+    _write_json(
         run_scan / "state" / "tick_metrics.json",
         {
             "accounts": {
@@ -3052,7 +3021,7 @@ def test_runtime_status_can_inspect_scanned_run_after_skipped_latest(tmp_path: P
             }
         },
     )
-    write_json(
+    _write_json(
         run_skip / "state" / "tick_metrics.json",
         {
             "accounts": {
@@ -3062,11 +3031,11 @@ def test_runtime_status_can_inspect_scanned_run_after_skipped_latest(tmp_path: P
         },
     )
     for account in ("user1", "user2"):
-        write_json(run_scan / "accounts" / account / "state" / "last_run.json", {"ran_scan": True, "status": "ok"})
-        write_json(run_skip / "accounts" / account / "state" / "last_run.json", {"ran_scan": False, "status": "skipped"})
+        _write_json(run_scan / "accounts" / account / "state" / "last_run.json", {"ran_scan": True, "status": "ok"})
+        _write_json(run_skip / "accounts" / account / "state" / "last_run.json", {"ran_scan": False, "status": "skipped"})
         (run_scan / "accounts" / account / "symbols_notification.txt").write_text("持仓扫描结果\n", encoding="utf-8")
 
-    write_json(
+    _write_json(
         run_scan / "accounts" / "user1" / "state" / "required_data_prefetch_summary.json",
         {
             "errors": 0,
@@ -3125,11 +3094,6 @@ def test_runtime_status_can_inspect_scanned_run_after_skipped_latest(tmp_path: P
 
 
 def test_runtime_status_latest_scanned_run_respects_config_market(tmp_path: Path) -> None:
-
-    def write_json(path: Path, payload: dict[str, object]) -> None:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-
     cfg_path = tmp_path / "config.us.json"
     cfg = _minimal_cfg()
     cfg_path.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -3140,11 +3104,11 @@ def test_runtime_status_latest_scanned_run_respects_config_market(tmp_path: Path
     for path in (report_dir, shared_state_dir, runs_root):
         path.mkdir(parents=True, exist_ok=True)
     (report_dir / "symbols_notification.txt").write_text("shared notification\n", encoding="utf-8")
-    write_json(shared_state_dir / "last_run.json", {"status": "ok", "run_id": "run-hk"})
+    _write_json(shared_state_dir / "last_run.json", {"status": "ok", "run_id": "run-hk"})
 
     run_us = runs_root / "run-us"
     run_hk = runs_root / "run-hk"
-    write_json(
+    _write_json(
         run_us / "state" / "tick_metrics.json",
         {
             "ran_scan": True,
@@ -3153,7 +3117,7 @@ def test_runtime_status_latest_scanned_run_respects_config_market(tmp_path: Path
             "accounts": {"user1": {"ran_scan": True}},
         },
     )
-    write_json(
+    _write_json(
         run_hk / "state" / "tick_metrics.json",
         {
             "ran_scan": True,
@@ -3186,19 +3150,14 @@ def test_runtime_status_latest_scanned_run_respects_config_market(tmp_path: Path
 
 
 def test_runtime_status_does_not_warn_missing_notification_for_expected_skip(tmp_path: Path) -> None:
-
-    def write_json(path: Path, payload: dict[str, object]) -> None:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-
     cfg_path = tmp_path / "config.us.json"
     cfg_path.write_text(json.dumps(_minimal_cfg(), ensure_ascii=False, indent=2), encoding="utf-8")
     shared_state_dir = tmp_path / "output_shared" / "state"
     runs_root = tmp_path / "output_runs"
     run_skip = runs_root / "run-skip"
     shared_state_dir.mkdir(parents=True)
-    write_json(shared_state_dir / "last_run.json", {"status": "skipped", "run_id": "run-skip"})
-    write_json(
+    _write_json(shared_state_dir / "last_run.json", {"status": "skipped", "run_id": "run-skip"})
+    _write_json(
         run_skip / "state" / "tick_metrics.json",
         {
             "ran_scan": False,
@@ -3211,7 +3170,7 @@ def test_runtime_status_does_not_warn_missing_notification_for_expected_skip(tmp
             "accounts": [{"account": "user1", "status": "skipped", "ran_scan": False}],
         },
     )
-    write_json(run_skip / "accounts" / "user1" / "state" / "last_run.json", {"status": "skipped", "ran_scan": False})
+    _write_json(run_skip / "accounts" / "user1" / "state" / "last_run.json", {"status": "skipped", "ran_scan": False})
     (shared_state_dir / "last_run_dir.txt").write_text(str(run_skip), encoding="utf-8")
 
     out = _execute_private_runtime_status(
@@ -3234,17 +3193,12 @@ def test_runtime_status_does_not_warn_missing_notification_for_expected_skip(tmp
 
 @pytest.mark.parametrize("mode", [None, "none", "announce"])
 def test_runtime_status_notification_diagnosis_uses_shared_last_run_counts(tmp_path: Path, mode: str | None) -> None:
-
-    def write_json(path: Path, payload: dict[str, object]) -> None:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-
     cfg_path = tmp_path / "config.us.json"
     cfg_path.write_text(json.dumps(_minimal_cfg(), ensure_ascii=False, indent=2), encoding="utf-8")
     shared_state_dir = tmp_path / "output_shared" / "state"
     runs_root = tmp_path / "output_runs"
     latest_run = runs_root / "run-audit-only"
-    write_json(
+    _write_json(
         shared_state_dir / "last_run.json",
         {
             "run_id": "run-audit-only",
@@ -3258,7 +3212,7 @@ def test_runtime_status_notification_diagnosis_uses_shared_last_run_counts(tmp_p
             },
         },
     )
-    write_json(latest_run / "state" / "audit_events.json", {"status": "ok"})
+    _write_json(latest_run / "state" / "audit_events.json", {"status": "ok"})
     (shared_state_dir / "last_run_dir.txt").write_text(str(latest_run), encoding="utf-8")
 
     out = _execute_private_runtime_status(
@@ -3285,17 +3239,12 @@ def test_runtime_status_notification_diagnosis_uses_shared_last_run_counts(tmp_p
 def test_runtime_status_historical_run_does_not_borrow_current_shared_delivery_counts(
     tmp_path: Path, mode: str | None,
 ) -> None:
-
-    def write_json(path: Path, payload: dict[str, object]) -> None:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-
     cfg_path = tmp_path / "config.us.json"
     cfg_path.write_text(json.dumps(_minimal_cfg(), ensure_ascii=False, indent=2), encoding="utf-8")
     shared_state_dir = tmp_path / "output_shared" / "state"
     runs_root = tmp_path / "output_runs"
     historical_run = runs_root / "run-historical"
-    write_json(
+    _write_json(
         shared_state_dir / "last_run.json",
         {
             "run_id": "run-current",
@@ -3309,7 +3258,7 @@ def test_runtime_status_historical_run_does_not_borrow_current_shared_delivery_c
             },
         },
     )
-    write_json(
+    _write_json(
         historical_run / "state" / "tick_metrics.json",
         {
             "sent": False,
@@ -3515,7 +3464,6 @@ def test_runtime_status_loads_service_profile_and_masks_external_paths(
 
 
 def test_runtime_runs_agent_tool_lists_and_selects_runs(tmp_path: Path) -> None:
-    from src.application.tool_execution import execute_tool as run_tool
 
     runs_root = tmp_path / "output_runs"
     run_dir = runs_root / "run-1"
@@ -3548,7 +3496,6 @@ def test_runtime_runs_agent_tool_lists_and_selects_runs(tmp_path: Path) -> None:
 
 
 def test_runtime_logs_agent_tool_returns_content_free_bounded_metadata(tmp_path: Path) -> None:
-    from src.application.tool_execution import execute_tool as run_tool
 
     runs_root = tmp_path / "output_runs"
     audit = runs_root / "run-1" / "state" / "audit_events.jsonl"
@@ -3584,7 +3531,6 @@ def test_runtime_logs_agent_tool_returns_content_free_bounded_metadata(tmp_path:
 
 
 def test_runtime_logs_agent_tool_labels_journal_only_service(tmp_path: Path) -> None:
-    from src.application.tool_execution import execute_tool as run_tool
 
     logs = tmp_path / "logs"
     logs.mkdir()
@@ -3597,7 +3543,6 @@ def test_runtime_logs_agent_tool_labels_journal_only_service(tmp_path: Path) -> 
 
 
 def test_runtime_logs_agent_tool_rejects_outside_root_and_symlink(tmp_path: Path) -> None:
-    from src.application.tool_execution import execute_tool as run_tool
 
     logs_root = tmp_path / "logs"
     logs_root.mkdir()
@@ -3624,7 +3569,6 @@ def test_runtime_logs_agent_tool_rejects_outside_root_and_symlink(tmp_path: Path
 
 
 def test_runtime_logs_agent_tool_caps_lines_type_and_tails_large_file(tmp_path: Path) -> None:
-    from src.application.tool_execution import execute_tool as run_tool
 
     logs_root = tmp_path / "logs"
     logs_root.mkdir()
@@ -3664,7 +3608,6 @@ def test_runtime_logs_agent_tool_caps_lines_type_and_tails_large_file(tmp_path: 
 
 
 def test_runtime_logs_rejects_removed_file_alias(tmp_path: Path) -> None:
-    from src.application.tool_execution import execute_tool as run_tool
 
     service_log = tmp_path / "service.log"
     service_log.write_text("one\n", encoding="utf-8")
@@ -3812,7 +3755,6 @@ def test_close_advice_read_requires_new_metrics_and_sorts_by_remaining_yield(
     tmp_path: Path,
 ) -> None:
     from src.application.agent_tools.close_advice_read_impl import _decision_fields_for_read
-    from src.application.tool_execution import execute_tool as run_tool
 
     cfg_path = tmp_path / "config.us.json"
     cfg_path.write_text(json.dumps(_minimal_cfg(market="us")), encoding="utf-8")
@@ -3873,7 +3815,6 @@ def test_close_advice_read_requires_new_metrics_and_sorts_by_remaining_yield(
 def test_close_advice_read_rejects_explicit_report_without_manifest(
     tmp_path: Path,
 ) -> None:
-    from src.application.tool_execution import execute_tool as run_tool
 
     cfg_path = tmp_path / "config.us.json"
     cfg_path.write_text(
@@ -3914,7 +3855,6 @@ def test_close_advice_read_rejects_explicit_report_without_manifest(
 def test_close_advice_read_projects_unsealed_explicit_history_as_not_evaluable(
     tmp_path: Path,
 ) -> None:
-    from src.application.tool_execution import execute_tool as run_tool
 
     cfg_path = tmp_path / "config.us.json"
     cfg_path.write_text(json.dumps(_minimal_cfg(market="us")), encoding="utf-8")
@@ -3976,7 +3916,6 @@ def test_close_advice_read_projects_unsealed_explicit_history_as_not_evaluable(
 def test_close_advice_read_rejects_report_with_tampered_text(
     tmp_path: Path,
 ) -> None:
-    from src.application.tool_execution import execute_tool as run_tool
 
     cfg_path = tmp_path / "config.us.json"
     cfg_path.write_text(
@@ -3985,17 +3924,13 @@ def test_close_advice_read_rejects_report_with_tampered_text(
     )
     report_dir = tmp_path / "report"
     rows = [
-        {
-            "account": "lx",
-            "symbol": "NVDA",
-            "option_type": "put",
-            "position_side": "short",
-            "evaluation_status": "priced",
-            "recommendation_state": "close",
-            "policy_version": "strict_profit_capture.v1",
-            "decision_basis": "strict_profit_capture_all_gates_passed",
-            "decision_evidence_status": "complete",
-        }
+        _strict_profit_capture_row(
+            account="lx",
+            symbol="NVDA",
+            option_type="put",
+            recommendation_state="close",
+            decision_basis="strict_profit_capture_all_gates_passed",
+        )
     ]
     _write_close_advice_report(
         report_dir,
@@ -4029,7 +3964,6 @@ def test_close_advice_read_rejects_report_with_tampered_text(
 def test_close_advice_read_skips_newer_run_with_invalid_manifest(
     tmp_path: Path,
 ) -> None:
-    from src.application.tool_execution import execute_tool as run_tool
 
     cfg_path = tmp_path / "config.us.json"
     cfg_path.write_text(
@@ -4040,17 +3974,13 @@ def test_close_advice_read_skips_newer_run_with_invalid_manifest(
     valid_report = runs_root / "run-valid" / "accounts" / "lx"
     _write_run_account_config(valid_report, market="us")
     rows = [
-        {
-            "account": "lx",
-            "symbol": "NVDA",
-            "option_type": "put",
-            "position_side": "short",
-            "evaluation_status": "priced",
-            "recommendation_state": "hold",
-            "policy_version": "strict_profit_capture.v1",
-            "decision_basis": "net_capture_below_threshold",
-            "decision_evidence_status": "complete",
-        }
+        _strict_profit_capture_row(
+            account="lx",
+            symbol="NVDA",
+            option_type="put",
+            recommendation_state="hold",
+            decision_basis="net_capture_below_threshold",
+        )
     ]
     _write_close_advice_report(
         valid_report,
@@ -4092,13 +4022,14 @@ def test_close_advice_read_stops_at_first_valid_request_report(monkeypatch, tmp_
         report_dir = output_root / "requests" / name / "reports"
         _write_close_advice_report(
             report_dir,
-            [{
-                "account": "lx", "symbol": symbol, "option_type": "put",
-                "position_side": "short", "evaluation_status": "priced",
-                "recommendation_state": "hold", "policy_version": "strict_profit_capture.v1",
-                "decision_basis": "net_capture_below_threshold", "decision_evidence_status": "complete",
-                "net_capture_ratio": 0.5,
-            }],
+            [_strict_profit_capture_row(
+                account="lx",
+                symbol=symbol,
+                option_type="put",
+                recommendation_state="hold",
+                decision_basis="net_capture_below_threshold",
+                net_capture_ratio=0.5,
+            )],
             run_id=name,
             market="US",
         )
@@ -4136,7 +4067,6 @@ def test_close_advice_read_stops_at_first_valid_request_report(monkeypatch, tmp_
     assert data["rows"][0]["net_capture_ratio"] == 0.5
 
 def test_close_advice_read_uses_symbol_market_over_default_config(tmp_path: Path) -> None:
-    from src.application.tool_execution import execute_tool as run_tool
 
     cfg_path = tmp_path / "config.us.json"
     cfg_path.write_text(json.dumps(_minimal_cfg(market="us"), ensure_ascii=False, indent=2), encoding="utf-8")
@@ -4146,19 +4076,15 @@ def test_close_advice_read_uses_symbol_market_over_default_config(tmp_path: Path
     us_report.mkdir(parents=True)
     _write_run_account_config(us_report, market="us")
     us_rows = [
-            {
-                "account": "lx",
-                "symbol": "FUTU",
-                "option_type": "put",
-                "position_side": "short",
-                "expiration": "2026-08-21",
-                "strike": 152.45,
-                "evaluation_status": "priced",
-                "recommendation_state": "hold",
-                "policy_version": "strict_profit_capture.v1",
-                "decision_basis": "net_capture_below_threshold",
-                "decision_evidence_status": "complete",
-            },
+            _strict_profit_capture_row(
+                account="lx",
+                symbol="FUTU",
+                option_type="put",
+                expiration="2026-08-21",
+                strike=152.45,
+                recommendation_state="hold",
+                decision_basis="net_capture_below_threshold",
+            ),
         ]
     _write_close_advice_report(
         us_report,
@@ -4171,19 +4097,15 @@ def test_close_advice_read_uses_symbol_market_over_default_config(tmp_path: Path
     hk_report.mkdir(parents=True)
     _write_run_account_config(hk_report, market="hk")
     hk_rows = [
-            {
-                "account": "sy",
-                "symbol": "9992.HK",
-                "option_type": "call",
-                "position_side": "short",
-                "expiration": "2026-07-30",
-                "strike": 172.5,
-                "evaluation_status": "priced",
-                "recommendation_state": "hold",
-                "policy_version": "strict_profit_capture.v1",
-                "decision_basis": "net_capture_below_threshold",
-                "decision_evidence_status": "complete",
-            },
+            _strict_profit_capture_row(
+                account="sy",
+                symbol="9992.HK",
+                option_type="call",
+                expiration="2026-07-30",
+                strike=172.5,
+                recommendation_state="hold",
+                decision_basis="net_capture_below_threshold",
+            ),
         ]
     _write_close_advice_report(
         hk_report,
@@ -4213,7 +4135,6 @@ def test_close_advice_read_uses_symbol_market_over_default_config(tmp_path: Path
 def test_close_advice_read_all_market_scope_does_not_infer_missing_side_from_context(
     tmp_path: Path,
 ) -> None:
-    from src.application.tool_execution import execute_tool as run_tool
 
     cfg_path = tmp_path / "config.us.json"
     cfg_path.write_text(json.dumps(_minimal_cfg(market="us"), ensure_ascii=False, indent=2), encoding="utf-8")
@@ -4223,19 +4144,15 @@ def test_close_advice_read_all_market_scope_does_not_infer_missing_side_from_con
     us_report.mkdir(parents=True)
     _write_run_account_config(us_report, market="us")
     us_rows = [
-            {
-                "account": "lx",
-                "symbol": "FUTU",
-                "option_type": "put",
-                "position_side": "short",
-                "expiration": "2026-08-21",
-                "strike": 152.45,
-                "evaluation_status": "priced",
-                "recommendation_state": "hold",
-                "policy_version": "strict_profit_capture.v1",
-                "decision_basis": "net_capture_below_threshold",
-                "decision_evidence_status": "complete",
-            },
+            _strict_profit_capture_row(
+                account="lx",
+                symbol="FUTU",
+                option_type="put",
+                expiration="2026-08-21",
+                strike=152.45,
+                recommendation_state="hold",
+                decision_basis="net_capture_below_threshold",
+            ),
         ]
     _write_close_advice_report(
         us_report,
@@ -4308,7 +4225,6 @@ def test_close_advice_read_all_market_scope_does_not_infer_missing_side_from_con
 
 
 def test_close_advice_read_respects_config_market_when_selecting_latest_run(tmp_path: Path) -> None:
-    from src.application.tool_execution import execute_tool as run_tool
 
     cfg_path = tmp_path / "config.us.json"
     cfg_path.write_text(json.dumps(_minimal_cfg(market="us"), ensure_ascii=False, indent=2), encoding="utf-8")
@@ -4322,20 +4238,16 @@ def test_close_advice_read_respects_config_market_when_selecting_latest_run(tmp_
         account_dir.mkdir(parents=True)
         _write_run_account_config(account_dir, market=market)
         rows = [
-                {
-                    "account": "lx",
-                    "symbol": symbol,
-                    "option_type": "call",
-                    "position_side": "short",
-                    "expiration": "2026-08-21",
-                    "strike": 100,
-                    "evaluation_status": "priced",
-                    "recommendation_state": "close",
-                    "policy_version": "strict_profit_capture.v1",
-                    "decision_basis": "strict_profit_capture_all_gates_passed",
-                    "decision_evidence_status": "complete",
-                    "net_capture_ratio": net_capture,
-                }
+                _strict_profit_capture_row(
+                    account="lx",
+                    symbol=symbol,
+                    option_type="call",
+                    expiration="2026-08-21",
+                    strike=100,
+                    recommendation_state="close",
+                    decision_basis="strict_profit_capture_all_gates_passed",
+                    net_capture_ratio=net_capture,
+                )
             ]
         _write_close_advice_report(
             account_dir,
@@ -4366,7 +4278,6 @@ def test_close_advice_read_respects_config_market_when_selecting_latest_run(tmp_
 
 
 def test_close_advice_read_derives_runs_root_from_explicit_config_path(tmp_path: Path) -> None:
-    from src.application.tool_execution import execute_tool as run_tool
 
     runtime_root = tmp_path / "runtime"
     cfg_path = runtime_root / "config.us.json"
@@ -4377,20 +4288,16 @@ def test_close_advice_read_derives_runs_root_from_explicit_config_path(tmp_path:
     report_dir.mkdir(parents=True)
     _write_run_account_config(report_dir, market="us")
     rows = [
-            {
-                "account": "lx",
-                "symbol": "NVDA",
-                "option_type": "call",
-                "position_side": "short",
-                "expiration": "2026-08-21",
-                "strike": 100,
-                "evaluation_status": "priced",
-                "recommendation_state": "hold",
-                "policy_version": "strict_profit_capture.v1",
-                "decision_basis": "net_capture_below_threshold",
-                "decision_evidence_status": "complete",
-                "net_capture_ratio": 0.50,
-            }
+            _strict_profit_capture_row(
+                account="lx",
+                symbol="NVDA",
+                option_type="call",
+                expiration="2026-08-21",
+                strike=100,
+                recommendation_state="hold",
+                decision_basis="net_capture_below_threshold",
+                net_capture_ratio=0.50,
+            )
         ]
     _write_close_advice_report(
         report_dir,
@@ -4474,7 +4381,6 @@ def test_close_advice_read_rejects_agent_report_from_another_market(
     from src.application.close_advice_report_manifest import (
         publish_close_advice_report_manifest,
     )
-    from src.application.tool_execution import execute_tool as run_tool
 
     cfg_path = tmp_path / "config.hk.json"
     cfg_path.write_text(
@@ -4541,7 +4447,6 @@ def test_scan_summary_rows_normalizes_account_labels() -> None:
 
 
 def test_scan_opportunities_returns_summary_fields(monkeypatch, tmp_path: Path) -> None:
-    from src.application.tool_execution import execute_tool as run_tool
 
     cfg_path = tmp_path / "config.us.json"
     cfg_path.write_text(json.dumps(_minimal_cfg(), ensure_ascii=False, indent=2), encoding="utf-8")
@@ -4573,7 +4478,6 @@ def test_scan_opportunities_returns_summary_fields(monkeypatch, tmp_path: Path) 
 
 
 def test_candidate_rank_explain_reads_sealed_account_snapshot(tmp_path: Path) -> None:
-    from src.application.tool_execution import execute_tool as run_tool
     from src.application.candidate_snapshot_manifest import (
         load_candidate_snapshot_bundle,
     )
@@ -4646,7 +4550,6 @@ def test_candidate_rank_explain_reads_sealed_account_snapshot(tmp_path: Path) ->
 
 
 def test_manage_symbols_list_and_dry_run_add(monkeypatch, tmp_path: Path) -> None:
-    from src.application.tool_execution import execute_tool as run_tool
 
     _config_yaml, cfg_path = _write_manage_symbols_generation(tmp_path)
 
@@ -4690,7 +4593,6 @@ def test_manage_symbols_receipt_uses_yaml_candidate(
     import socket
     import yaml
     from src.application.config_yaml import build_yaml_runtime_config_file
-    from src.application.tool_execution import execute_tool as run_tool
 
     config_yaml, cfg_path = _write_manage_symbols_generation(tmp_path)
     source = yaml.safe_load(config_yaml.read_text(encoding="utf-8"))
@@ -4767,7 +4669,6 @@ def test_manage_symbols_receipt_uses_yaml_candidate(
 def test_manage_symbols_validates_current_yaml_membership(monkeypatch, tmp_path: Path, action: str) -> None:
     import socket
     import yaml
-    from src.application.tool_execution import execute_tool as run_tool
 
     config_yaml, cfg_path = _write_manage_symbols_generation(tmp_path)
     source = yaml.safe_load(config_yaml.read_text(encoding="utf-8"))
@@ -4822,7 +4723,6 @@ def test_manage_symbols_validates_current_yaml_membership(monkeypatch, tmp_path:
 def test_symbol_config_read_validates_strategy_field_prefix(
     tmp_path: Path, strategy, field, expected_strategy, expected_value,
 ) -> None:
-    from src.application.tool_execution import execute_tool as run_tool
 
     cfg = _minimal_cfg()
     cfg["symbols"][0]["sell_call"] = {"enabled": True, "min_strike": 190}
@@ -4848,7 +4748,6 @@ def test_symbol_config_read_validates_strategy_field_prefix(
 
 
 def test_symbol_config_read_routes_to_calibrated_symbol_market(monkeypatch, tmp_path: Path) -> None:
-    from src.application.tool_execution import execute_tool as run_tool
 
     us_cfg = _minimal_cfg()
     us_cfg["symbols"][0]["sell_call"] = {"enabled": True, "min_strike": 190}
@@ -4893,7 +4792,6 @@ def test_symbol_config_read_routes_to_calibrated_symbol_market(monkeypatch, tmp_
 
 
 def test_manage_symbols_write_requires_gate_and_confirm(tmp_path: Path) -> None:
-    from src.application.tool_execution import execute_tool as run_tool
 
     _config_yaml, cfg_path = _write_manage_symbols_generation(tmp_path)
 
@@ -4910,7 +4808,6 @@ def test_manage_symbols_write_requires_gate_and_confirm(tmp_path: Path) -> None:
 
 
 def test_manage_symbols_write_applies_when_enabled(monkeypatch, tmp_path: Path) -> None:
-    from src.application.tool_execution import execute_tool as run_tool
 
     config_yaml, cfg_path = _write_manage_symbols_generation(tmp_path)
     monkeypatch.setenv("OM_AGENT_ENABLE_WRITE_TOOLS", "true")
@@ -4945,7 +4842,6 @@ def test_manage_symbols_write_applies_when_enabled(monkeypatch, tmp_path: Path) 
 
 @pytest.mark.parametrize("max_strike", [None, 120])
 def test_manage_symbols_add_calibrates_symbol_before_write(monkeypatch, tmp_path: Path, max_strike) -> None:
-    from src.application.tool_execution import execute_tool as run_tool
 
     config_yaml, cfg_path = _write_manage_symbols_generation(tmp_path, market="hk")
     before = {path: path.read_bytes() for path in (config_yaml, cfg_path)}
@@ -4980,7 +4876,6 @@ def test_manage_symbols_add_calibrates_symbol_before_write(monkeypatch, tmp_path
 
 
 def test_manage_symbols_add_allows_single_near_bound_modes(monkeypatch, tmp_path: Path) -> None:
-    from src.application.tool_execution import execute_tool as run_tool
 
     _config_yaml, cfg_path = _write_manage_symbols_generation(tmp_path)
     monkeypatch.setenv("OM_AGENT_ENABLE_WRITE_TOOLS", "true")
@@ -5020,7 +4915,6 @@ def test_preview_notification_is_canonical_daily_brief_projection(
     from src.application.daily_decision_brief_repository import (
         persist_daily_decision_brief_success,
     )
-    from src.application.tool_execution import execute_tool as run_tool
 
     lifecycle = persist_daily_decision_brief_success(
         base=tmp_path,
@@ -5095,7 +4989,6 @@ def test_preview_notification_is_canonical_daily_brief_projection(
     ],
 )
 def test_preview_notification_rejects_legacy_or_invalid_selectors(payload) -> None:
-    from src.application.tool_execution import execute_tool as run_tool
 
     out = run_tool("preview_notification", payload)
 
@@ -5104,7 +4997,6 @@ def test_preview_notification_rejects_legacy_or_invalid_selectors(payload) -> No
 
 
 def test_version_update_auto_apply_requires_preview_fields(monkeypatch, tmp_path: Path) -> None:
-    from src.application.tool_execution import execute_tool as run_tool
 
     (tmp_path / "VERSION").write_text("1.0.0\n", encoding="utf-8")
     _patch_agent_tool_dependencies(monkeypatch, repo_base=lambda: tmp_path)
@@ -5120,7 +5012,6 @@ def test_version_update_auto_apply_requires_preview_fields(monkeypatch, tmp_path
 
 def test_version_update_auto_preview_adapts_warnings_and_contract(monkeypatch, tmp_path: Path) -> None:
     import src.application.agent_tools.runtime as runtime_tools
-    from src.application.tool_execution import execute_tool as run_tool
 
     (tmp_path / "VERSION").write_text("1.0.0\n", encoding="utf-8")
     _patch_agent_tool_dependencies(monkeypatch, repo_base=lambda: tmp_path)
@@ -5151,7 +5042,6 @@ def test_version_update_auto_preview_adapts_warnings_and_contract(monkeypatch, t
 
 
 def test_scheduler_status_exposes_processed_scan_target_watermark(tmp_path: Path) -> None:
-    from src.application.tool_execution import execute_tool as run_tool
 
     cfg = _minimal_cfg()
     cfg["schedule"] = {

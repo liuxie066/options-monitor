@@ -38,7 +38,6 @@ from src.application.ledger.repository import (
 
 INVOCATION_ID = "123e4567-e89b-42d3-a456-426614174000"
 INVOCATION_ID_2 = "123e4567-e89b-42d3-a456-426614174001"
-SEMANTIC_FINGERPRINT = "11" * 32
 SIDECAR_TABLES = {
     "trade_lifecycle_attempt_audit_heads",
     "trade_lifecycle_attempt_audits",
@@ -270,6 +269,31 @@ def _insert_genesis_head(
     return int(cursor.lastrowid)
 
 
+def _insert_receipt_blob(conn, envelope, *, created_at_ms: int) -> None:
+    conn.execute(
+        """
+        INSERT INTO trade_lifecycle_receipt_blobs (
+          receipt_sha256, codec, codec_version, uncompressed_bytes,
+          compressed_bytes, compressed_payload, created_at_ms
+        ) VALUES (?, 'zlib', 1, ?, ?, ?, ?)
+        """,
+        (
+            envelope.receipt_sha256,
+            envelope.receipt_uncompressed_bytes,
+            envelope.receipt_compressed_bytes,
+            envelope.receipt_compressed_payload,
+            created_at_ms,
+        ),
+    )
+
+
+def _sidecar_counts(conn) -> dict[str, int]:
+    return {
+        table: int(conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0])
+        for table in sorted(SIDECAR_TABLES)
+    }
+
+
 def _seed_one_observed_attempt(
     repo: SQLiteOptionPositionsRepository,
     *,
@@ -324,20 +348,7 @@ def _seed_one_observed_attempt(
             else None
         )
         if last_receipt_sha256 is not None:
-            conn.execute(
-                """
-                INSERT INTO trade_lifecycle_receipt_blobs (
-                  receipt_sha256, codec, codec_version, uncompressed_bytes,
-                  compressed_bytes, compressed_payload, created_at_ms
-                ) VALUES (?, 'zlib', 1, ?, ?, ?, 2000)
-                """,
-                (
-                    envelope.receipt_sha256,
-                    envelope.receipt_uncompressed_bytes,
-                    envelope.receipt_compressed_bytes,
-                    envelope.receipt_compressed_payload,
-                ),
-            )
+            _insert_receipt_blob(conn, envelope, created_at_ms=2000)
         cursor = conn.execute(
             """
             INSERT INTO trade_lifecycle_attempt_audit_heads (
@@ -473,20 +484,7 @@ def _seed_second_observed_attempt(
             )
             audit_span_ordinal = 2
         else:
-            conn.execute(
-                """
-                INSERT INTO trade_lifecycle_receipt_blobs (
-                  receipt_sha256, codec, codec_version, uncompressed_bytes,
-                  compressed_bytes, compressed_payload, created_at_ms
-                ) VALUES (?, 'zlib', 1, ?, ?, ?, 2100)
-                """,
-                (
-                    envelope.receipt_sha256,
-                    envelope.receipt_uncompressed_bytes,
-                    envelope.receipt_compressed_bytes,
-                    envelope.receipt_compressed_payload,
-                ),
-            )
+            _insert_receipt_blob(conn, envelope, created_at_ms=2100)
             conn.execute(
                 """
                 UPDATE trade_lifecycle_observation_spans
@@ -898,7 +896,7 @@ def test_schema_constraints_case_trigger_and_business_revisions_are_clean(
 
 
 def test_account_head_query_uses_case_account_index_and_reads_no_attempt_rows(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     repo = _repo(tmp_path)
     for case_id, account in (("case-c", "lx"), ("case-a", "lx"), ("case-b", "sy")):
@@ -906,24 +904,31 @@ def test_account_head_query_uses_case_account_index_and_reads_no_attempt_rows(
     with repo._connect() as conn:  # noqa: SLF001 - query-plan contract
         for case_id in ("case-c", "case-a", "case-b"):
             _insert_genesis_head(conn, case_id=case_id)
-        query_plan = conn.execute(
-            """
-            EXPLAIN QUERY PLAN
-            SELECT audit_head.audit_case_key, audit_head.case_id,
-                   audit_head.last_ordinal, audit_head.chain_sha256,
-                   audit_head.current_span_ordinal,
-                   audit_head.last_invocation_id,
-                   audit_head.updated_at_ms
-            FROM trade_lifecycle_cases AS lifecycle_case
-            JOIN trade_lifecycle_attempt_audit_heads AS audit_head
-              ON audit_head.case_id = lifecycle_case.case_id
-            WHERE lifecycle_case.account = ?
-            ORDER BY lifecycle_case.case_id ASC
-            """,
-            ("lx",),
-        ).fetchall()
 
+    statements = []
+    read_tables = set()
+    connect = repo._connect
+
+    def record_read(action, table, *_args):
+        if action == sqlite3.SQLITE_READ:
+            read_tables.add(table)
+        return sqlite3.SQLITE_OK
+
+    def traced_connect():
+        connection = connect()
+        connection.set_trace_callback(statements.append)
+        connection.set_authorizer(record_read)
+        return connection
+
+    monkeypatch.setattr(repo, "_connect", traced_connect)
     heads = repo.list_trade_lifecycle_attempt_audit_heads_for_account(account="lx")
+    assert statements
+    assert {"trade_lifecycle_cases", "trade_lifecycle_attempt_audit_heads"} <= read_tables
+    assert "trade_lifecycle_attempt_audits" not in read_tables
+    query_plan = []
+    with connect() as conn:
+        for statement in statements:
+            query_plan.extend(conn.execute("EXPLAIN QUERY PLAN " + statement))
     assert [head["case_id"] for head in heads] == ["case-a", "case-c"]
     assert {head["account"] for head in heads} == {"lx"}
     assert all(head["last_ordinal"] == 0 for head in heads)
@@ -1367,7 +1372,7 @@ def test_sidecar_storage_types_reject_text_and_verifier_bounds_malformed_rows(
                 "UPDATE trade_lifecycle_receipt_blobs SET receipt_sha256 = ?",
                 ("h" * 32,),
             ),
-            ("UPDATE trade_lifecycle_receipt_blobs SET compressed_payload = 'text'", ()),
+            ("UPDATE trade_lifecycle_receipt_blobs SET compressed_payload = 'text', compressed_bytes = 4", ()),
         )
         for sql, params in mutations:
             with pytest.raises(sqlite3.IntegrityError):
@@ -1423,10 +1428,7 @@ def test_atomic_sidecar_writer_tracks_initial_failure_gap_and_exact_replay(
     assert written["audit_idempotent"] is False
 
     with repo._connect() as conn:  # noqa: SLF001 - focused row contract
-        before = tuple(
-            int(conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0])
-            for table in sorted(SIDECAR_TABLES)
-        )
+        before = _sidecar_counts(conn)
         span = dict(
             conn.execute(
                 "SELECT * FROM trade_lifecycle_observation_spans"
@@ -1439,10 +1441,7 @@ def test_atomic_sidecar_writer_tracks_initial_failure_gap_and_exact_replay(
         evidence_id="evidence-a",
     )
     with repo._connect() as conn:  # noqa: SLF001 - focused row contract
-        after = tuple(
-            int(conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0])
-            for table in sorted(SIDECAR_TABLES)
-        )
+        after = _sidecar_counts(conn)
     bytes_after = _checkpointed_storage_bytes(repo)
 
     assert replay["audit_idempotent"] is True
@@ -1462,10 +1461,7 @@ def test_atomic_sidecar_writer_tracks_initial_failure_gap_and_exact_replay(
             evidence_id="evidence-a",
         )
     with repo._connect() as conn:  # noqa: SLF001 - mismatch zero-write proof
-        mismatch_after = tuple(
-            int(conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0])
-            for table in sorted(SIDECAR_TABLES)
-        )
+        mismatch_after = _sidecar_counts(conn)
     assert mismatch_after == before
     assert _checkpointed_storage_bytes(repo) == bytes_before
 
@@ -1532,10 +1528,7 @@ def test_atomic_sidecar_writer_rejects_invalid_receipt_before_commit(
         )
 
     with repo._connect() as conn:  # noqa: SLF001 - zero-commit proof
-        assert all(
-            conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0] == 0
-            for table in SIDECAR_TABLES
-        )
+        assert _sidecar_counts(conn) == {table: 0 for table in SIDECAR_TABLES}
         assert conn.execute(
             "SELECT COUNT(*) FROM trade_lifecycle_evidence_revisions "
             "WHERE case_id = 'case-a'"
@@ -1877,12 +1870,7 @@ def test_atomic_sidecar_writer_rolls_back_every_component_failure(
                 conn=conn,
             )
         conn.rollback()
-        counts = {
-            table_name: int(
-                conn.execute(f"SELECT COUNT(*) FROM {table_name}").fetchone()[0]
-            )
-            for table_name in SIDECAR_TABLES
-        }
+        counts = _sidecar_counts(conn)
     finally:
         conn.close()
     assert counts == {table_name: 0 for table_name in SIDECAR_TABLES}

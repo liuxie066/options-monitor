@@ -1,5 +1,10 @@
 from __future__ import annotations
 
+from tests.required_data_plan_test_support import (
+    nvda_discovery_identity,
+    nvda_put_side_plan,
+)
+
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 import hashlib
@@ -142,30 +147,7 @@ def _realized_volatility_meta_fixture() -> dict[str, object]:
 
 
 def _side_plan() -> dict[str, object]:
-    return {
-        "option_type": "put",
-        "min_dte": 17,
-        "max_dte": 17,
-        "explicit_expirations": ["2026-08-21"],
-        "strike_window": {
-            "min_strike": 100.0,
-            "max_strike": 100.0,
-            "source": "fixture",
-            "buffer_applied": False,
-            "buffer_pct": 0.0,
-            "base_min_strike": 100.0,
-            "base_max_strike": 100.0,
-        },
-        "planning_reason": "fixture",
-        "source_fields": ["sell_put"],
-        "spot_reference": 110.0,
-        "min_strike": 100.0,
-        "max_strike": 100.0,
-        "expiration_count": 1,
-        "required_exact_strikes_by_expiration": {
-            "2026-08-21": [100.0],
-        },
-    }
+    return nvda_put_side_plan(min_dte=17, max_dte=17)
 
 
 def _request() -> dict[str, object]:
@@ -244,14 +226,7 @@ def _fetch_plan(*, request_count: int = 1) -> dict[str, object]:
             "expirations": ["2026-08-21"],
             "observed_at_utc": NOW.isoformat(),
             "completed_at_utc": COMPLETED_AT.isoformat(),
-            "request_identity": {
-                "symbol": "NVDA",
-                "underlier": "US.NVDA",
-                "source": "opend",
-                "host": HOST,
-                "port": PORT,
-                "trading_date": "2026-08-04",
-            },
+            "request_identity": nvda_discovery_identity("2026-08-04"),
             "error": None,
         },
         "projection_outcome": "success_rows",
@@ -1232,6 +1207,29 @@ def test_multi_request_payload_requires_exact_child_timestamp_evidence(
         validate_required_data_payload_candidate(
             payload=payload,
             expected_fetch_contract=_contract(request_count=2),
+        )
+
+
+@pytest.mark.parametrize("child_count", [1, 3])
+def test_multi_request_payload_checks_child_count_before_identity(child_count: int) -> None:
+    payload, contract = _valid_multi_child_candidate()
+    children = payload["meta"]["requests"]
+    for child in children:
+        child["source_observed_at"] = NOW.isoformat()
+        child["completed_at_utc"] = COMPLETED_AT.isoformat()
+    validate_required_data_payload_candidate(
+        payload=payload, expected_fetch_contract=contract,
+    )
+    payload["meta"]["requests"] = (
+        children[:1] if child_count == 1 else [*children, deepcopy(children[0])]
+    )
+
+    with pytest.raises(
+        SourceReceiptError,
+        match="^internal_contract_error: required-data child request evidence",
+    ):
+        validate_required_data_payload_candidate(
+            payload=payload, expected_fetch_contract=contract,
         )
 
 

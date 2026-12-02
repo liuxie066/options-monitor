@@ -40,7 +40,8 @@ def _pipeline(cfg: dict, *, process_symbol_fn, symbols_arg: str | None = None, *
     return run_watchlist_pipeline(**kwargs)
 
 
-def test_watchlist_whitelist_filters_symbols() -> None:
+@pytest.mark.parametrize("symbols_arg", ["0700.HK", " 0700.hk "], ids=["exact", "trimmed_case"])
+def test_watchlist_whitelist_filters_symbols(symbols_arg: str) -> None:
     calls: list[str] = []
 
     def _process_symbol(*args, **kwargs):
@@ -57,7 +58,7 @@ def test_watchlist_whitelist_filters_symbols() -> None:
         'runtime': {},
     }
 
-    out = _pipeline(cfg, symbols_arg='0700.HK', process_symbol_fn=_process_symbol)
+    out = _pipeline(cfg, symbols_arg=symbols_arg, process_symbol_fn=_process_symbol)
 
     assert calls == ['0700.HK']
     assert len(out) == 1
@@ -254,29 +255,6 @@ def test_watchlist_symbol_timeout_covers_the_whole_processor() -> None:
     assert {row["strategy"] for row in aapl} == {"sell_put", "sell_call"}
     assert all("deadline" in row["note"] for row in aapl)
     assert any(row["symbol"] == "MSFT" for row in out)
-
-
-def test_watchlist_whitelist_is_case_insensitive_and_trimmed() -> None:
-    calls: list[str] = []
-
-    def _process_symbol(*args, **kwargs):
-        item = args[2]
-        calls.append(str(item.get('symbol')))
-        return [{'symbol': str(item.get('symbol')), 'strategy': 'sell_put', 'candidate_count': 0}]
-
-    cfg = {
-        'symbols': [
-            {'symbol': '0700.HK', 'sell_put': {'enabled': True}, 'sell_call': {'enabled': True}},
-            {'symbol': '3690.HK', 'sell_put': {'enabled': True}, 'sell_call': {'enabled': True}},
-        ],
-        'templates': {},
-        'runtime': {},
-    }
-
-    out = _pipeline(cfg, symbols_arg=' 0700.hk ', process_symbol_fn=_process_symbol)
-
-    assert calls == ['0700.HK']
-    assert len(out) == 1
 
 
 def test_watchlist_global_liquidity_excludes_underwriting_income_threshold() -> None:

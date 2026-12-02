@@ -43,6 +43,15 @@ from src.application.trades.settlement_attempts import (
 )
 
 
+def _provider_attempt_state(source: dict) -> dict | None:
+    return get_settlement_attempt_state(
+        source["inbox_path"],
+        source_id="lx",
+        account="lx",
+        case_id="provider-1",
+    )
+
+
 @pytest.mark.parametrize(
     ("code", "symbol", "market"),
     [
@@ -329,6 +338,35 @@ class _Collector:
             capability_fingerprint=self.capability.capability_fingerprint,
             reason_code="test_outcome",
             error_class="unknown",
+        )
+
+
+class _ObservedCollector(_Collector):
+    def __init__(self, *, reason_code: str | None = None) -> None:
+        super().__init__(supported=True)
+        self.reason_code = reason_code
+
+    def collect_outcome(
+        self,
+        lifecycle_case: dict,
+        read_model: dict,
+        *,
+        before_first_provider_io=None,
+    ) -> SettlementAttemptOutcome:
+        if before_first_provider_io is not None:
+            before_first_provider_io()
+        self.calls += 1
+        return SettlementAttemptOutcome(
+            kind="observed_incomplete",
+            source_id="lx",
+            account="lx",
+            case_id=str(lifecycle_case["case_id"]),
+            contract_version=self.contract.contract_version,
+            capability_fingerprint=(
+                self.capability.capability_fingerprint
+            ),
+            reason_code=self.reason_code,
+            observation=_observation(str(lifecycle_case["case_id"])),
         )
 
 
@@ -781,12 +819,7 @@ def test_runtime_recovers_only_expired_invocations_before_provider(
 
     result = _run_due(source, repo=repo, collector=collector)
 
-    stored = get_settlement_attempt_state(
-        source["inbox_path"],
-        source_id="lx",
-        account="lx",
-        case_id="provider-1",
-    )
+    stored = _provider_attempt_state(source)
     assert stored is not None
     assert stored["invocation_state"] == expected_state
     assert len(repo.lookups) == expected_lookup_count
@@ -879,12 +912,7 @@ def test_static_block_is_cached_before_account_wide_read(
         "error_class": "missing_static",
         "updated_at_ms": 1_000,
     }
-    state = get_settlement_attempt_state(
-        source["inbox_path"],
-        source_id="lx",
-        account="lx",
-        case_id="provider-1",
-    )
+    state = _provider_attempt_state(source)
     assert state is not None
     assert state["updated_at_ms"] == 1_000
 
@@ -923,9 +951,7 @@ def test_disabling_collector_after_committed_invocation_clears_it(
     collector = _Collector(supported=True)
 
     first = _run_due(source, repo=repo, collector=collector)
-    committed = get_settlement_attempt_state(
-        source["inbox_path"], source_id="lx", account="lx", case_id="provider-1"
-    )
+    committed = _provider_attempt_state(source)
     assert first["provider_attempt_count"] == 1
     assert committed is not None
     assert committed["invocation_state"] == "ledger_committed"
@@ -934,9 +960,7 @@ def test_disabling_collector_after_committed_invocation_clears_it(
     disabled = _run_due(
         _runtime_source(tmp_path, enabled=False), repo=repo, collector=collector
     )
-    stored = get_settlement_attempt_state(
-        source["inbox_path"], source_id="lx", account="lx", case_id="provider-1"
-    )
+    stored = _provider_attempt_state(source)
     assert disabled["skipped_counts"]["disabled"] == 1
     assert disabled["provider_attempt_count"] == 0
     assert stored is not None
@@ -1193,12 +1217,7 @@ def test_provider_failure_commits_real_audit_before_inbox_receipt(
     source = _runtime_source(tmp_path)
 
     result = _run_due(source, repo=repo, collector=_Collector(supported=True))
-    state = get_settlement_attempt_state(
-        source["inbox_path"],
-        source_id="lx",
-        account="lx",
-        case_id="provider-1",
-    )
+    state = _provider_attempt_state(source)
     assert state is not None
     audit = repo.get_trade_lifecycle_attempt_audit_by_invocation(
         case_id="provider-1",
@@ -1275,12 +1294,7 @@ def test_control_clock_is_independent_from_business_observation_time(
         ) -> SettlementAttemptOutcome:
             if before_first_provider_io is not None:
                 before_first_provider_io()
-            state = get_settlement_attempt_state(
-                source["inbox_path"],
-                source_id="lx",
-                account="lx",
-                case_id="provider-1",
-            )
+            state = _provider_attempt_state(source)
             assert state is not None
             observed_claim_until.append(int(state["claim_until_ms"]))
             return super().collect_outcome(
@@ -1303,12 +1317,7 @@ def test_control_clock_is_independent_from_business_observation_time(
     assert first["provider_attempt_count"] == 1
     assert future_business_tick["skipped_counts"]["backoff"] == 1
     assert historical_business_tick["provider_attempt_count"] == 1
-    state = get_settlement_attempt_state(
-        source["inbox_path"],
-        source_id="lx",
-        account="lx",
-        case_id="provider-1",
-    )
+    state = _provider_attempt_state(source)
     assert state is not None
     assert state["last_attempt_at_ms"] == 301_000
 
@@ -1401,12 +1410,7 @@ def test_active_batch_leader_blocks_fallthrough_account_snapshot(
     initial = _run_due(source, collector=collector)
     reads_before_overlap = counts["account_reads"]
     calls_before_overlap = collector.calls
-    leader_state = get_settlement_attempt_state(
-        source["inbox_path"],
-        source_id="lx",
-        account="lx",
-        case_id="provider-1",
-    )
+    leader_state = _provider_attempt_state(source)
     assert initial["provider_attempt_count"] == 2
     assert leader_state is not None
 
@@ -1669,12 +1673,7 @@ def test_preparation_guard_renews_leader_before_snapshot_handoff(
         if counts["account_reads"] == 2:
             monotonic_seconds = 121.0
             assert renewed_after_original_expiry.wait(timeout=2)
-            current = get_settlement_attempt_state(
-                source["inbox_path"],
-                source_id="lx",
-                account="lx",
-                case_id="provider-1",
-            )
+            current = _provider_attempt_state(source)
             assert current is not None
             competing_claim_acquired = claim_settlement_attempt(
                 source["inbox_path"],
@@ -1722,12 +1721,7 @@ def test_preparation_guard_renews_leader_before_snapshot_handoff(
             if before_first_provider_io is not None:
                 before_first_provider_io()
             nonlocal claim_until_at_provider
-            state = get_settlement_attempt_state(
-                source["inbox_path"],
-                source_id="lx",
-                account="lx",
-                case_id="provider-1",
-            )
+            state = _provider_attempt_state(source)
             assert state is not None
             claim_until_at_provider = int(state["claim_until_ms"])
             return super().collect_outcome(lifecycle_case, read_model)
@@ -1768,12 +1762,7 @@ def test_preparation_ownership_loss_skips_snapshot_and_provider(
     )
     collector = _Collector(supported=True)
     result = _run_due(source, collector=collector)
-    state = get_settlement_attempt_state(
-        source["inbox_path"],
-        source_id="lx",
-        account="lx",
-        case_id="provider-1",
-    )
+    state = _provider_attempt_state(source)
 
     assert ownership_changed is True
     assert result["control_status"] == "claim_ownership_lost"
@@ -1841,12 +1830,7 @@ def test_running_provider_call_with_frozen_clock_renews_before_expiry(
             nonlocal monotonic_seconds, competing_claim_acquired
             monotonic_seconds = 121.0
             assert renewed_after_original_expiry.wait(timeout=2)
-            current = get_settlement_attempt_state(
-                source["inbox_path"],
-                source_id="lx",
-                account="lx",
-                case_id="provider-1",
-            )
+            current = _provider_attempt_state(source)
             assert current is not None
             competing_claim_acquired = claim_settlement_attempt(
                 source["inbox_path"],
@@ -1867,12 +1851,7 @@ def test_running_provider_call_with_frozen_clock_renews_before_expiry(
 
     collector = _SlowCollector()
     result = _run_due(source, collector=collector)
-    completed = get_settlement_attempt_state(
-        source["inbox_path"],
-        source_id="lx",
-        account="lx",
-        case_id="provider-1",
-    )
+    completed = _provider_attempt_state(source)
 
     assert competing_claim_acquired is False
     assert result["control_status"] == "ok"
@@ -1957,12 +1936,7 @@ def test_lost_lease_skips_canonical_write_and_reports_typed_status(
 
     collector = _ObservedCollector()
     result = _run_due(source, collector=collector)
-    current = get_settlement_attempt_state(
-        source["inbox_path"],
-        source_id="lx",
-        account="lx",
-        case_id="provider-1",
-    )
+    current = _provider_attempt_state(source)
 
     assert result["control_status"] == "claim_ownership_lost"
     assert result["control_error_class"] == (
@@ -1989,29 +1963,6 @@ def test_inbox_reconcile_failure_recovers_exact_without_duplicate_audit(
     repo = _RuntimeAuditRepo()
     canonical_writes = 0
 
-    class _ObservedCollector(_Collector):
-        def collect_outcome(
-            self,
-            lifecycle_case: dict,
-            read_model: dict,
-            *,
-            before_first_provider_io=None,
-        ) -> SettlementAttemptOutcome:
-            if before_first_provider_io is not None:
-                before_first_provider_io()
-            self.calls += 1
-            return SettlementAttemptOutcome(
-                kind="observed_incomplete",
-                source_id="lx",
-                account="lx",
-                case_id=str(lifecycle_case["case_id"]),
-                contract_version=self.contract.contract_version,
-                capability_fingerprint=(
-                    self.capability.capability_fingerprint
-                ),
-                reason_code="settlement_observation_incomplete",
-                observation=_observation(str(lifecycle_case["case_id"])),
-            )
 
     def committed_write(*_args, **_kwargs):
         nonlocal canonical_writes
@@ -2042,23 +1993,13 @@ def test_inbox_reconcile_failure_recovers_exact_without_duplicate_audit(
         fail_first_reconcile,
     )
 
-    collector = _ObservedCollector(supported=True)
+    collector = _ObservedCollector(reason_code="settlement_observation_incomplete")
     first = _run_due(source, repo=repo, collector=collector)
-    pending = get_settlement_attempt_state(
-        source["inbox_path"],
-        source_id="lx",
-        account="lx",
-        case_id="provider-1",
-    )
+    pending = _provider_attempt_state(source)
 
     counts["control_now_ms"] = 200_000
     restarted = _run_due(source, repo=repo, now_ms=200_000, collector=collector)
-    committed = get_settlement_attempt_state(
-        source["inbox_path"],
-        source_id="lx",
-        account="lx",
-        case_id="provider-1",
-    )
+    committed = _provider_attempt_state(source)
 
     assert canonical_writes == 1
     assert len(repo.writes) == 1
@@ -2155,29 +2096,6 @@ def test_runtime_only_permanently_blocks_legacy_semantic_failure(
         candidates=[_candidate("provider-1")],
     )
 
-    class _ObservedCollector(_Collector):
-        def collect_outcome(
-            self,
-            lifecycle_case: dict,
-            read_model: dict,
-            *,
-            before_first_provider_io=None,
-        ) -> SettlementAttemptOutcome:
-            if before_first_provider_io is not None:
-                before_first_provider_io()
-            self.calls += 1
-            return SettlementAttemptOutcome(
-                kind="observed_incomplete",
-                source_id="lx",
-                account="lx",
-                case_id=str(lifecycle_case["case_id"]),
-                contract_version=self.contract.contract_version,
-                capability_fingerprint=(
-                    self.capability.capability_fingerprint
-                ),
-                reason_code="settlement_observation_incomplete",
-                observation=_observation(str(lifecycle_case["case_id"])),
-            )
 
     def fail_semantic_admission(*_args, **_kwargs):
         raise semantic_error
@@ -2203,13 +2121,8 @@ def test_runtime_only_permanently_blocks_legacy_semantic_failure(
     )
     source = _runtime_source(tmp_path)
     repo = _RuntimeAuditRepo()
-    result = _run_due(source, repo=repo, collector=_ObservedCollector(supported=True))
-    state = get_settlement_attempt_state(
-        source["inbox_path"],
-        source_id="lx",
-        account="lx",
-        case_id="provider-1",
-    )
+    result = _run_due(source, repo=repo, collector=_ObservedCollector(reason_code="settlement_observation_incomplete"))
+    state = _provider_attempt_state(source)
 
     assert state is not None
     assert result["provider_results"][0]["outcome"]["kind"] == (
@@ -2269,12 +2182,7 @@ def test_preclaimed_preparation_failure_completes_claim_without_provider(
 
     result = _run_due(source, collector=collector)
     repeated = _run_due(source, now_ms=2_000, collector=collector)
-    state = get_settlement_attempt_state(
-        source["inbox_path"],
-        source_id="lx",
-        account="lx",
-        case_id="provider-1",
-    )
+    state = _provider_attempt_state(source)
 
     assert result["control_status"] == "ok"
     assert result["provider_attempt_count"] == 0
@@ -2318,12 +2226,7 @@ def test_collector_contract_exception_completes_claim_with_backoff(
     source = _runtime_source(tmp_path)
     collector = _FailingCollector(supported=True)
     result = _run_due(source, collector=collector)
-    state = get_settlement_attempt_state(
-        source["inbox_path"],
-        source_id="lx",
-        account="lx",
-        case_id="provider-1",
-    )
+    state = _provider_attempt_state(source)
 
     assert result["control_status"] == "ok"
     assert result["provider_attempt_count"] == 1
@@ -2349,28 +2252,6 @@ def test_unexpected_reconciliation_exception_completes_claim_with_backoff(
         candidates=[_candidate("provider-1")],
     )
 
-    class _ObservedCollector(_Collector):
-        def collect_outcome(
-            self,
-            lifecycle_case: dict,
-            read_model: dict,
-            *,
-            before_first_provider_io=None,
-        ) -> SettlementAttemptOutcome:
-            if before_first_provider_io is not None:
-                before_first_provider_io()
-            self.calls += 1
-            return SettlementAttemptOutcome(
-                kind="observed_incomplete",
-                source_id="lx",
-                account="lx",
-                case_id=str(lifecycle_case["case_id"]),
-                contract_version=self.contract.contract_version,
-                capability_fingerprint=(
-                    self.capability.capability_fingerprint
-                ),
-                observation=_observation(str(lifecycle_case["case_id"])),
-            )
 
     monkeypatch.setattr(
         mod,
@@ -2380,13 +2261,8 @@ def test_unexpected_reconciliation_exception_completes_claim_with_backoff(
         ),
     )
     source = _runtime_source(tmp_path)
-    result = _run_due(source, collector=_ObservedCollector(supported=True))
-    state = get_settlement_attempt_state(
-        source["inbox_path"],
-        source_id="lx",
-        account="lx",
-        case_id="provider-1",
-    )
+    result = _run_due(source, collector=_ObservedCollector())
+    state = _provider_attempt_state(source)
 
     assert result["provider_attempt_count"] == 1
     assert state is not None
@@ -2424,28 +2300,6 @@ def test_post_write_refresh_exception_completes_claim_with_backoff(
         fail_post_write_refresh,
     )
 
-    class _ObservedCollector(_Collector):
-        def collect_outcome(
-            self,
-            lifecycle_case: dict,
-            read_model: dict,
-            *,
-            before_first_provider_io=None,
-        ) -> SettlementAttemptOutcome:
-            if before_first_provider_io is not None:
-                before_first_provider_io()
-            self.calls += 1
-            return SettlementAttemptOutcome(
-                kind="observed_incomplete",
-                source_id="lx",
-                account="lx",
-                case_id=str(lifecycle_case["case_id"]),
-                contract_version=self.contract.contract_version,
-                capability_fingerprint=(
-                    self.capability.capability_fingerprint
-                ),
-                observation=_observation(str(lifecycle_case["case_id"])),
-            )
 
     monkeypatch.setattr(
         mod,
@@ -2455,13 +2309,8 @@ def test_post_write_refresh_exception_completes_claim_with_backoff(
         },
     )
     source = _runtime_source(tmp_path)
-    result = _run_due(source, collector=_ObservedCollector(supported=True))
-    state = get_settlement_attempt_state(
-        source["inbox_path"],
-        source_id="lx",
-        account="lx",
-        case_id="provider-1",
-    )
+    result = _run_due(source, collector=_ObservedCollector())
+    state = _provider_attempt_state(source)
 
     assert candidate_reads == 4
     assert result["provider_attempt_count"] == 1
@@ -2496,12 +2345,7 @@ def test_initial_lease_guard_start_failure_completes_without_provider(
     collector = _Collector(supported=True)
 
     result = _run_due(source, collector=collector)
-    state = get_settlement_attempt_state(
-        source["inbox_path"],
-        source_id="lx",
-        account="lx",
-        case_id="provider-1",
-    )
+    state = _provider_attempt_state(source)
 
     assert result["provider_attempt_count"] == 0
     assert collector.calls == 0
@@ -2526,9 +2370,7 @@ def test_lease_start_failure_after_committed_invocation_clears_it(
     repo = _RuntimeAuditRepo()
     collector = _Collector(supported=True)
     first = _run_due(source, repo=repo, collector=collector)
-    committed = get_settlement_attempt_state(
-        source["inbox_path"], source_id="lx", account="lx", case_id="provider-1"
-    )
+    committed = _provider_attempt_state(source)
     assert first["provider_attempt_count"] == 1
     assert committed is not None
     assert committed["invocation_state"] == "ledger_committed"
@@ -2548,9 +2390,7 @@ def test_lease_start_failure_after_committed_invocation_clears_it(
         collector=collector,
         now_ms=counts["control_now_ms"],
     )
-    stored = get_settlement_attempt_state(
-        source["inbox_path"], source_id="lx", account="lx", case_id="provider-1"
-    )
+    stored = _provider_attempt_state(source)
     assert start_calls == 1
     assert collector.calls == 1
     assert stored is not None
@@ -2569,9 +2409,7 @@ def test_lease_guard_failure_does_not_report_unpersisted_noop(
     source = _runtime_source(tmp_path)
 
     def competing_claim_then_fail(_thread):
-        current = get_settlement_attempt_state(
-            source["inbox_path"], source_id="lx", account="lx", case_id="provider-1"
-        )
+        current = _provider_attempt_state(source)
         assert current is not None
         assert claim_settlement_attempt(
             source["inbox_path"], source_id="lx", account="lx", case_id="provider-1",
@@ -2582,9 +2420,7 @@ def test_lease_guard_failure_does_not_report_unpersisted_noop(
 
     monkeypatch.setattr(mod.threading.Thread, "start", competing_claim_then_fail)
     result = _run_due(source, collector=_Collector(supported=True))
-    stored = get_settlement_attempt_state(
-        source["inbox_path"], source_id="lx", account="lx", case_id="provider-1"
-    )
+    stored = _provider_attempt_state(source)
     assert result["provider_results"] == []
     assert stored is not None and stored["reason_code"] != "settlement_attempt_lease_guard_failed"
     assert stored["claim_id"] == "other-worker"
@@ -2639,12 +2475,7 @@ def test_post_refresh_guard_start_failure_completes_owned_claim(
     source = _runtime_source(tmp_path)
     collector = _Collector(supported=True)
     result = _run_due(source, collector=collector)
-    state = get_settlement_attempt_state(
-        source["inbox_path"],
-        source_id="lx",
-        account="lx",
-        case_id="provider-1",
-    )
+    state = _provider_attempt_state(source)
 
     assert thread_starts == 4
     assert result["provider_attempt_count"] == 1
@@ -2700,12 +2531,7 @@ def test_completion_update_failure_uses_minimal_owned_fallback(
 
     source = _runtime_source(tmp_path)
     result = _run_due(source, collector=_PreCallCollector(supported=True))
-    state = get_settlement_attempt_state(
-        source["inbox_path"],
-        source_id="lx",
-        account="lx",
-        case_id="provider-1",
-    )
+    state = _provider_attempt_state(source)
 
     assert result["provider_attempt_count"] == 0
     assert result["provider_results"][0]["outcome"]["reason_code"] == (

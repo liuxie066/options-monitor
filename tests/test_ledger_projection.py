@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from tests.ledger_event_test_support import stock_event as _stock_event
+
 from decimal import Decimal
 
 import pytest
@@ -540,40 +542,12 @@ def _stock_key(*, symbol: str = "AAPL", account: str = "sy") -> ContractKey:
         )
 
 
-def _stock_event(
-    *,
-    event_id: str,
-    event_type: str,
-    contract_key: ContractKey,
-    contracts: int,
-    event_time_ms: int,
-    price: float = 1.0,
-    lot_id: str | None = None,
-    target_lot_id: str | None = None,
-) -> TradeEvent:
-    return TradeEvent(
-        event_id=event_id,
-        event_type=event_type,
-        event_time_ms=event_time_ms,
-        contract_key=contract_key,
-        contracts=contracts,
-        price=price,
-        currency="USD",
-        source="test",
-        lot_id=lot_id,
-        target_lot_id=target_lot_id,
-        asset_type="stock",
-        raw_payload={"side": derive_trade_side(event_type, "long") or "",
-                     "fee_provenance": {"basis": "actual", "amount": "0", "source": "test"}},
-    )
-
-
 def test_projection_projects_stock_lot_with_shares_lifecycle() -> None:
     key = _stock_key()
     result = project_trade_events(
         [
-            _stock_event(event_id="open-stock", event_type="open", contract_key=key, contracts=100, event_time_ms=1000, lot_id="lot_stock", price=45.5),
-            _stock_event(event_id="close-stock", event_type="close", contract_key=key, contracts=60, event_time_ms=2000, target_lot_id="lot_stock", price=50.0),
+            _stock_event(event_id="open-stock", event_type="open", key=key, contracts=100, event_time_ms=1000, lot_id="lot_stock", price=45.5),
+            _stock_event(event_id="close-stock", event_type="close", key=key, contracts=60, event_time_ms=2000, target_lot_id="lot_stock", price=50.0),
         ]
     )
 
@@ -603,9 +577,9 @@ def test_fractional_stock_full_and_serialized_tail_replay_agree() -> None:
     from domain.domain.ledger.projection_state import ResumableProjectionState
 
     events = [
-        _stock_event(event_id="fraction-open", event_type="open", contract_key=_stock_key(),
+        _stock_event(event_id="fraction-open", event_type="open", key=_stock_key(),
                      contracts=Decimal("2.5"), event_time_ms=1000, lot_id="fraction-lot", price=Decimal("10")),
-        _stock_event(event_id="fraction-close", event_type="close", contract_key=_stock_key(),
+        _stock_event(event_id="fraction-close", event_type="close", key=_stock_key(),
                      contracts=Decimal("0.75"), event_time_ms=2000, target_lot_id="fraction-lot", price=Decimal("12")),
     ]
     full = project_resumable_trade_events(events, entry_mode="full")
@@ -632,8 +606,8 @@ def test_projection_stock_full_close_finalizes_and_realizes_pnl() -> None:
     key = _stock_key()
     result = project_trade_events(
         [
-            _stock_event(event_id="open-stock", event_type="open", contract_key=key, contracts=100, event_time_ms=1000, lot_id="lot_stock", price=45.5),
-            _stock_event(event_id="close-stock", event_type="close", contract_key=key, contracts=100, event_time_ms=2000, target_lot_id="lot_stock", price=50.0),
+            _stock_event(event_id="open-stock", event_type="open", key=key, contracts=100, event_time_ms=1000, lot_id="lot_stock", price=45.5),
+            _stock_event(event_id="close-stock", event_type="close", key=key, contracts=100, event_time_ms=2000, target_lot_id="lot_stock", price=50.0),
         ]
     )
 
@@ -652,7 +626,7 @@ def test_projection_stock_risk_view_reports_shares_open() -> None:
     key = _stock_key()
     result = project_trade_events(
         [
-            _stock_event(event_id="open-stock", event_type="open", contract_key=key, contracts=100, event_time_ms=1000, lot_id="lot_stock", price=45.5),
+            _stock_event(event_id="open-stock", event_type="open", key=key, contracts=100, event_time_ms=1000, lot_id="lot_stock", price=45.5),
         ]
     )
 
@@ -673,8 +647,8 @@ def test_projection_stock_rejects_oversized_close_without_partial_mutation() -> 
     key = _stock_key()
     result = project_trade_events(
         [
-            _stock_event(event_id="open-stock", event_type="open", contract_key=key, contracts=100, event_time_ms=1000, lot_id="lot_stock", price=45.5),
-            _stock_event(event_id="close-stock", event_type="close", contract_key=key, contracts=150, event_time_ms=2000, target_lot_id="lot_stock", price=50.0),
+            _stock_event(event_id="open-stock", event_type="open", key=key, contracts=100, event_time_ms=1000, lot_id="lot_stock", price=45.5),
+            _stock_event(event_id="close-stock", event_type="close", key=key, contracts=150, event_time_ms=2000, target_lot_id="lot_stock", price=50.0),
         ]
     )
 
@@ -688,11 +662,11 @@ def test_projection_stock_rejects_oversized_close_without_partial_mutation() -> 
 def test_stock_quantity_failure_diagnostics_are_json_serializable() -> None:
     import json
 
-    opened = _stock_event(event_id="stock-open", event_type="open", contract_key=_stock_key(),
+    opened = _stock_event(event_id="stock-open", event_type="open", key=_stock_key(),
                          contracts=Decimal("0.5"), event_time_ms=1000, lot_id="stock-lot")
     for quantity, code in ((Decimal("-0.1"), "contracts_must_be_positive"),
                            (Decimal("0.75"), "close_contracts_exceed_open")):
-        closed = _stock_event(event_id="stock-close", event_type="close", contract_key=_stock_key(),
+        closed = _stock_event(event_id="stock-close", event_type="close", key=_stock_key(),
                              contracts=quantity, event_time_ms=2000, target_lot_id="stock-lot")
         result = project_trade_events([opened, closed])
         diagnostic = next(item for item in result.diagnostics if item.code == code)
@@ -706,9 +680,9 @@ def test_stock_unknown_cost_survives_checkpoint_and_resolves_on_replay() -> None
     from domain.domain.ledger.projection import project_resumable_trade_events
     from domain.domain.ledger.projection_state import ResumableProjectionState
 
-    opened = _stock_event(event_id="fee-open", event_type="open", contract_key=_stock_key(),
+    opened = _stock_event(event_id="fee-open", event_type="open", key=_stock_key(),
                          contracts=Decimal("2.5"), event_time_ms=1000, lot_id="fee-lot", price=10)
-    closed = _stock_event(event_id="fee-close", event_type="close", contract_key=_stock_key(),
+    closed = _stock_event(event_id="fee-close", event_type="close", key=_stock_key(),
                          contracts=Decimal("0.5"), event_time_ms=2000, target_lot_id="fee-lot", price=12)
     for provenance in ({}, {"basis": "missing"}, {"basis": "estimated", "amount": "1"}):
         unknown = replace(opened, raw_payload={"side": "buy", "fee_provenance": provenance})
@@ -751,7 +725,7 @@ def test_stock_long_and_short_fee_basis_full_and_tail_replay():
             ("open", quantity, price, fee, 1000),
             ("close", closing_quantity, closing_price, closing_fee, 2000),
         ):
-            event = _stock_event(event_id=kind, event_type=kind, contract_key=_stock_key(),
+            event = _stock_event(event_id=kind, event_type=kind, key=_stock_key(),
                 contracts=Decimal(qty), price=Decimal(px), event_time_ms=at,
                 lot_id="stock" if kind == "open" else None,
                 target_lot_id="stock" if kind == "close" else None)
@@ -781,7 +755,7 @@ def test_stock_quantity_invariant_rejects_sub_float_drift_with_json_diagnostic()
     from domain.domain.ledger.invariants import check_position_lot_invariants
 
     result = project_trade_events([_stock_event(event_id="open", event_type="open",
-        contract_key=_stock_key(), contracts=Decimal("1"), event_time_ms=1000, lot_id="stock")])
+        key=_stock_key(), contracts=Decimal("1"), event_time_ms=1000, lot_id="stock")])
     broken = replace(result.lots[0], shares_open=Decimal("0.99999999999999999999"))
     diagnostics = check_position_lot_invariants([broken])
     assert [item.code for item in diagnostics] == ["shares_balance_mismatch"]

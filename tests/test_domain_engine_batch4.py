@@ -51,12 +51,6 @@ def test_build_opend_unhealthy_execution_plan_matches_legacy_branching() -> None
             }
 
 
-def test_main_uses_opend_unhealthy_execution_plan_batch4() -> None:
-    base = Path(__file__).resolve().parents[1]
-    src = (base / 'src' / 'application' / 'tick_guard_flow.py').read_text(encoding='utf-8')
-    assert 'build_opend_unhealthy_execution_plan' in src
-
-
 def test_decide_trading_day_guard_matches_legacy_semantics() -> None:
     from domain.domain.engine import decide_trading_day_guard
     from domain.domain.multi_tick import reduce_trading_day_guard
@@ -141,17 +135,6 @@ def test_decide_notify_dispatch_gate_matches_legacy_branching() -> None:
         }
 
 
-def test_main_uses_notify_dispatch_gate_entrypoint_batch4() -> None:
-    base = Path(__file__).resolve().parents[1]
-    notification_flow_src = (base / 'src' / 'application' / 'tick_notification_flow.py').read_text(encoding='utf-8')
-    preparation_src = (base / 'src' / 'application' / 'tick_brief_preparation.py').read_text(encoding='utf-8')
-    for entrypoint in (*_BRIEF_ENTRYPOINTS, 'decision_builder=decide_notification_delivery'):
-        assert entrypoint in notification_flow_src
-    for entrypoint in _SOURCE_ENTRYPOINTS:
-        assert entrypoint in preparation_src
-        assert entrypoint not in notification_flow_src
-
-
 def test_main_orchestrator_guard_batch4_no_legacy_rule_reflow() -> None:
     base = Path(__file__).resolve().parents[1]
     src = (base / 'src' / 'application' / 'multi_account_tick.py').read_text(encoding='utf-8')
@@ -176,7 +159,7 @@ def test_main_orchestrator_guard_batch4_no_legacy_rule_reflow() -> None:
     assert 'build_opend_unhealthy_execution_plan=build_opend_unhealthy_execution_plan' in guard_flow_src
     assert 'resolve_multi_tick_engine_entrypoint=resolve_multi_tick_engine_entrypoint' in guard_flow_src
 
-    for entrypoint in _BRIEF_ENTRYPOINTS:
+    for entrypoint in (*_BRIEF_ENTRYPOINTS, 'decision_builder=decide_notification_delivery'):
         assert entrypoint in notification_flow_src
 
     for legacy_notification_fragment in (

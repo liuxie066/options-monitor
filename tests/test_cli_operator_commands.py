@@ -6,6 +6,31 @@ from pathlib import Path
 
 import pytest
 
+_US_FUTU_YAML = """\
+accounts:
+  lx:
+    type: futu
+    futu_account_id: "REAL_12345678"
+markets:
+  us:
+    accounts: [lx]
+    symbols: [NVDA]
+"""
+
+_OPENAI_BOT_YAML = """\
+bot:
+  enabled: true
+  active_model: openai-default
+  models:
+    openai-default:
+      provider: openai
+      model: gpt-5.2
+      api_key_env: OM_LLM_API_KEY
+      context_window_tokens: 24000
+      max_output_tokens: 2048
+"""
+
+
 def _write_config(tmp_path: Path, text: str) -> Path:
     """Write the `config.yaml` the operator commands read and return its path."""
     config_path = tmp_path / "config.yaml"
@@ -329,26 +354,7 @@ def test_bot_model_catalog_command_renders_provider_catalog(capsys) -> None:
 def test_bot_model_list_text_does_not_print_credential_env_name(tmp_path: Path, capsys) -> None:
     import src.interfaces.cli.main as cli
 
-    config_path = _write_config(tmp_path, """\
-accounts:
-  lx:
-    type: futu
-    futu_account_id: "REAL_12345678"
-markets:
-  us:
-    accounts: [lx]
-    symbols: [NVDA]
-bot:
-  enabled: true
-  active_model: openai-default
-  models:
-    openai-default:
-      provider: openai
-      model: gpt-5.2
-      api_key_env: OM_LLM_API_KEY
-      context_window_tokens: 24000
-      max_output_tokens: 2048
-""")
+    config_path = _write_config(tmp_path, _US_FUTU_YAML + _OPENAI_BOT_YAML)
 
     rc = cli.main(["assistant", "model", "list", "--config-yaml", str(config_path), "--format", "text"])
     text = capsys.readouterr().out
@@ -371,26 +377,7 @@ def test_bot_model_check_forwards_live_flag(tmp_path: Path, monkeypatch, capsys)
         return {"summary": {"ok": True, "status": "ready"}, "checks": [], "config": {}}
 
     monkeypatch.setattr(cli, "check_bot_llm", _check_bot_llm)
-    config_path = _write_config(tmp_path, """\
-accounts:
-  lx:
-    type: futu
-    futu_account_id: "REAL_12345678"
-markets:
-  us:
-    accounts: [lx]
-    symbols: [NVDA]
-bot:
-  enabled: true
-  active_model: openai-default
-  models:
-    openai-default:
-      provider: openai
-      model: gpt-5.2
-      api_key_env: OM_LLM_API_KEY
-      context_window_tokens: 24000
-      max_output_tokens: 2048
-""")
+    config_path = _write_config(tmp_path, _US_FUTU_YAML + _OPENAI_BOT_YAML)
 
     rc = cli.main([
         "assistant", "model", "check", "openai-default", "--config-yaml", str(config_path), "--live",
@@ -405,15 +392,7 @@ bot:
 def test_bot_model_add_dry_run_does_not_write_config(tmp_path: Path, capsys) -> None:
     import src.interfaces.cli.main as cli
 
-    config_path = _write_config(tmp_path, """\
-accounts:
-  lx:
-    type: futu
-    futu_account_id: "REAL_12345678"
-markets:
-  us:
-    accounts: [lx]
-    symbols: [NVDA]
+    config_path = _write_config(tmp_path, _US_FUTU_YAML + """\
 bot:
   enabled: true
   enabled: false
@@ -455,18 +434,7 @@ def test_bot_model_current_text_displays_authoring_and_runtime_context(
 ) -> None:
     import src.interfaces.cli.main as cli
 
-    config_path = _write_config(tmp_path, """\
-bot:
-  enabled: true
-  active_model: openai-default
-  models:
-    openai-default:
-      provider: openai
-      model: gpt-5.2
-      api_key_env: OM_LLM_API_KEY
-      context_window_tokens: 24000
-      max_output_tokens: 2048
-""")
+    config_path = _write_config(tmp_path, _OPENAI_BOT_YAML)
     runtime_path = tmp_path / "config.bot.json"
     runtime_path.write_text(
         json.dumps(
@@ -492,25 +460,7 @@ bot:
 def test_bot_model_use_apply_switches_active_model_and_writes_backup(tmp_path: Path, capsys) -> None:
     import src.interfaces.cli.main as cli
 
-    config_path = _write_config(tmp_path, """\
-accounts:
-  lx:
-    type: futu
-    futu_account_id: "REAL_12345678"
-markets:
-  us:
-    accounts: [lx]
-    symbols: [NVDA]
-bot:
-  enabled: true
-  active_model: openai-default
-  models:
-    openai-default:
-      provider: openai
-      model: gpt-5.2
-      api_key_env: OM_LLM_API_KEY
-      context_window_tokens: 24000
-      max_output_tokens: 2048
+    config_path = _write_config(tmp_path, _US_FUTU_YAML + _OPENAI_BOT_YAML + """\
     deepseek-default:
       provider: deepseek
       model: deepseek-chat
@@ -1019,15 +969,7 @@ def test_config_build_defaults_to_yaml_source(capsys, tmp_path: Path) -> None:
 
     config_yaml = tmp_path / "config.yaml"
     config_yaml.write_text(
-        """\
-accounts:
-  lx:
-    type: futu
-    futu_account_id: "REAL_12345678"
-markets:
-  us:
-    accounts: [lx]
-    symbols: [NVDA]
+        _US_FUTU_YAML + """\
   hk:
     accounts: [lx]
     symbols: ["0700.HK"]
@@ -1066,16 +1008,7 @@ def test_config_validate_rejects_runtime_flags_with_yaml_source(capsys, tmp_path
 
     config_yaml = tmp_path / "config.yaml"
     config_yaml.write_text(
-        """\
-accounts:
-  lx:
-    type: futu
-    futu_account_id: "REAL_12345678"
-markets:
-  us:
-    accounts: [lx]
-    symbols: [NVDA]
-""",
+        _US_FUTU_YAML,
         encoding="utf-8",
     )
 

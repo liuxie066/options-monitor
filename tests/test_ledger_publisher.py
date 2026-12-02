@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from tests.ledger_event_test_support import stock_event as _stock_event
+
 from decimal import Decimal
 
 import pytest
@@ -7,7 +9,6 @@ import pytest
 from domain.domain.ledger import ContractKey, TradeEvent
 from domain.domain.ledger.lots import PositionLot
 from domain.domain.option_position_lots import parse_exp_to_ms
-from domain.domain.trade_contract_identity import derive_trade_side
 from src.application.ledger.publisher import project_stored_trade_events_to_position_lots
 
 
@@ -504,34 +505,6 @@ def _stock_key(*, symbol: str = "AAPL") -> ContractKey:
         expiration_ymd="",
         asset_type="stock",
         )
-
-
-def _stock_event(
-    event_id: str,
-    event_type: str,
-    event_time_ms: int,
-    *,
-    key: ContractKey,
-    contracts: int,
-    price: float,
-    lot_id: str | None = None,
-    target_lot_id: str | None = None,
-) -> TradeEvent:
-    return TradeEvent(
-        event_id=event_id,
-        event_type=event_type,
-        event_time_ms=event_time_ms,
-        contract_key=key,
-        contracts=contracts,
-        price=price,
-        currency="USD",
-        source="test",
-        lot_id=lot_id,
-        target_lot_id=target_lot_id,
-        asset_type="stock",
-        raw_payload={"side": derive_trade_side(event_type, "long") or "",
-                     "fee_provenance": {"basis": "actual", "amount": "0", "source": "test"}},
-    )
 
 
 def test_publisher_publishes_stock_lot_in_shares_vocabulary() -> None:

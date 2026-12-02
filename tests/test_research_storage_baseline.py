@@ -186,6 +186,83 @@ def _write_scan_blob_manifest(path: Path, *refs: dict[str, Any]) -> None:
     path.write_text(json.dumps({"scan_blob_refs": list(refs)}), encoding="utf-8")
 
 
+def _write_source_inventory_manifest(
+    manifest: Path, *, path_glob: str, locator: str,
+) -> None:
+    manifest.write_text(
+        json.dumps(
+            {
+                "schema_version": "data_storage_runtime_source_inventory.v1",
+                "scan_roots": ["src"],
+                "discovery_rules": [
+                    {
+                        "id": "events",
+                        "kind": "call",
+                        "symbols": ["list_trade_events"],
+                        "classifiers": [
+                            {
+                                "path_glob": path_glob,
+                                "owner": "ledger",
+                                "operation": "read",
+                                "history_dimension": "events",
+                                "path_class": "hot",
+                                "later_phase": "phase_3",
+                            }
+                        ],
+                    }
+                ],
+                "declared_locators": [{"path": "src/owned.py", "locator": locator}],
+                "ignores": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+
+def _write_archive_inventory(
+    manifests: Path, *, archive: Path, reference: str, digest: str,
+) -> None:
+    (manifests / "inventory.latest.json").write_text(
+        json.dumps(
+            {
+                "schema_version": "research_archive.v2",
+                "action": "verify",
+                "archive_root": str(archive),
+                "runs": [
+                    {
+                        "run_id": "run-1",
+                        "file_manifest": [
+                            {
+                                "path": reference,
+                                "size_bytes": 3,
+                                "sha256": digest,
+                            }
+                        ],
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+
+def _seed_run_directories(
+    root: Path,
+    count: int,
+    base_timestamp: float,
+    *,
+    references: tuple[dict, ...] = (),
+    time_step: int = 1,
+) -> None:
+    for index in range(count):
+        run = root / "output_runs" / f"run-{index:03d}"
+        run.mkdir()
+        if index < len(references):
+            _write_scan_blob_manifest(run / "state/manifest.json", references[index])
+        timestamp = base_timestamp + index * time_step
+        os.utime(run, (timestamp, timestamp))
+
+
 @pytest.mark.parametrize("fault", ["present", "missing", "symlink"])
 def test_baseline_and_gc_agree_on_protected_scan_blob_presence(
     storage_disk_capacity, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, fault: str,
@@ -239,12 +316,7 @@ def test_gc_absent_expired_ref_keeps_blob_ancestor_guards(
     _publish_scan_blob(root, "AMD")
     observed_at = datetime(2030, 2, 1, tzinfo=timezone.utc)
     timestamp = observed_at.timestamp() - 30 * 86400
-    for index in range(201):
-        run = root / "output_runs" / f"run-{index:03d}"
-        run.mkdir()
-        if index == 0:
-            _write_scan_blob_manifest(run / "state/manifest.json", ref)
-        os.utime(run, (timestamp + index, timestamp + index))
+    _seed_run_directories(root, 201, timestamp, references=(ref,))
     blob = root / ref["blob_relpath"]
     path = {
         "blob_file": blob, "shard": blob.parent,
@@ -309,14 +381,7 @@ def test_expired_scan_blob_relocation_keeps_repeated_previews_usable(
     retained_ref = _publish_scan_blob(root, "AAPL")
     observed_at = datetime(2030, 2, 1, tzinfo=timezone.utc)
     timestamp = observed_at.timestamp() - 30 * 86400
-    for index in range(201):
-        run = root / "output_runs" / f"run-{index:03d}"
-        run.mkdir()
-        if index == 0:
-            _write_scan_blob_manifest(run / "state/manifest.json", ref)
-        elif index == 1:
-            _write_scan_blob_manifest(run / "state/manifest.json", retained_ref)
-        os.utime(run, (timestamp + index, timestamp + index))
+    _seed_run_directories(root, 201, timestamp, references=(ref, retained_ref))
     before = _tree_identity(root)
     first = module.preview_scan_blob_gc(runtime_root=root, now_fn=lambda: observed_at)
     assert _tree_identity(root) == before
@@ -362,12 +427,7 @@ def test_missing_expired_scan_blob_exemption_requires_safe_unprotected_root(
     ref = _publish_scan_blob(root, "NVDA")
     observed_at = datetime(2030, 2, 1, tzinfo=timezone.utc)
     timestamp = observed_at.timestamp() - 30 * 86400
-    for index in range(201):
-        run = root / "output_runs" / f"run-{index:03d}"
-        run.mkdir()
-        if index == 0:
-            _write_scan_blob_manifest(run / "state/manifest.json", ref)
-        os.utime(run, (timestamp + index, timestamp + index))
+    _seed_run_directories(root, 201, timestamp, references=(ref,))
     if protection == "count":
         os.utime(root / "output_runs/run-000", (timestamp + 500, timestamp + 500))
     elif protection == "recent":
@@ -405,10 +465,7 @@ def test_expired_manifest_exemption_preserves_reference_and_content_guards(
     ref = _publish_scan_blob(root, "NVDA")
     observed_at = datetime(2030, 2, 1, tzinfo=timezone.utc)
     timestamp = observed_at.timestamp() - 30 * 86400
-    for index in range(201):
-        run = root / "output_runs" / f"run-{index:03d}"
-        run.mkdir()
-        os.utime(run, (timestamp + index, timestamp + index))
+    _seed_run_directories(root, 201, timestamp)
     manifest = root / "output_runs/run-000/state/manifest.json"
     if fault == "invalid_ref":
         _write_scan_blob_manifest(manifest, {**ref, "codec": "invalid"})
@@ -551,7 +608,11 @@ def test_runtime_scan_does_not_follow_root_or_nested_symlinks(
 
     result = _collect(monkeypatch, tmp_path, root=root)
 
-    assert all(row["path"] != "outside/secret.bin" for row in result["runtime_storage"]["largest_files"])
+    assert {
+        "outside/secret.bin",
+        "output/secret.bin",
+        "output_runs/link/secret.bin",
+    }.isdisjoint(row["path"] for row in result["runtime_storage"]["largest_files"])
     assert {row["path"] for row in result["runtime_storage"]["symlinks_not_followed"]} == {
         "output",
         "output_runs/link",
@@ -876,27 +937,11 @@ def test_research_archive_inventory_binds_file_manifest_to_run_root(
     run_file.write_bytes(b"{}\n")
     manifests = archive / "manifests"
     manifests.mkdir()
-    (manifests / "inventory.latest.json").write_text(
-        json.dumps(
-            {
-                "schema_version": "research_archive.v2",
-                "action": "verify",
-                "archive_root": str(archive),
-                "runs": [
-                    {
-                        "run_id": "run-1",
-                        "file_manifest": [
-                            {
-                                "path": "state/tick_metrics.json",
-                                "size_bytes": 3,
-                                "sha256": "1" * 64,
-                            }
-                        ],
-                    }
-                ],
-            }
-        ),
-        encoding="utf-8",
+    _write_archive_inventory(
+        manifests,
+        archive=archive,
+        reference='state/tick_metrics.json',
+        digest="1" * 64,
     )
 
     result = _collect(monkeypatch, tmp_path, root=root)
@@ -916,27 +961,11 @@ def test_research_archive_inventory_missing_run_file_is_critical(
     archive = root / "output_shared/research/remote_archive/prod"
     manifests = archive / "manifests"
     manifests.mkdir(parents=True)
-    (manifests / "inventory.latest.json").write_text(
-        json.dumps(
-            {
-                "schema_version": "research_archive.v2",
-                "action": "verify",
-                "archive_root": str(archive),
-                "runs": [
-                    {
-                        "run_id": "run-1",
-                        "file_manifest": [
-                            {
-                                "path": "state/missing.json",
-                                "size_bytes": 3,
-                                "sha256": "2" * 64,
-                            }
-                        ],
-                    }
-                ],
-            }
-        ),
-        encoding="utf-8",
+    _write_archive_inventory(
+        manifests,
+        archive=archive,
+        reference='state/missing.json',
+        digest="2" * 64,
     )
 
     result = _collect(monkeypatch, tmp_path, root=root)
@@ -1231,33 +1260,8 @@ def test_source_inventory_rejects_unclassified_discovery(tmp_path: Path) -> None
     (repo / "src/owned.py").write_text("list_trade_events()\n", encoding="utf-8")
     (repo / "src/unowned.py").write_text("list_trade_events()\n", encoding="utf-8")
     manifest = repo / "inventory.json"
-    manifest.write_text(
-        json.dumps(
-            {
-                "schema_version": "data_storage_runtime_source_inventory.v1",
-                "scan_roots": ["src"],
-                "discovery_rules": [
-                    {
-                        "id": "events",
-                        "kind": "call",
-                        "symbols": ["list_trade_events"],
-                        "classifiers": [
-                            {
-                                "path_glob": "src/owned.py",
-                                "owner": "ledger",
-                                "operation": "read",
-                                "history_dimension": "events",
-                                "path_class": "hot",
-                                "later_phase": "phase_3",
-                            }
-                        ],
-                    }
-                ],
-                "declared_locators": [{"path": "src/owned.py", "locator": "list_trade_events"}],
-                "ignores": [],
-            }
-        ),
-        encoding="utf-8",
+    _write_source_inventory_manifest(
+        manifest, path_glob='src/owned.py', locator='list_trade_events',
     )
 
     with pytest.raises(AgentToolError) as raised:
@@ -1274,33 +1278,8 @@ def test_source_inventory_rejects_stale_locator(tmp_path: Path) -> None:
     (repo / "src").mkdir(parents=True)
     (repo / "src/owned.py").write_text("list_trade_events()\n", encoding="utf-8")
     manifest = repo / "inventory.json"
-    manifest.write_text(
-        json.dumps(
-            {
-                "schema_version": "data_storage_runtime_source_inventory.v1",
-                "scan_roots": ["src"],
-                "discovery_rules": [
-                    {
-                        "id": "events",
-                        "kind": "call",
-                        "symbols": ["list_trade_events"],
-                        "classifiers": [
-                            {
-                                "path_glob": "src/*.py",
-                                "owner": "ledger",
-                                "operation": "read",
-                                "history_dimension": "events",
-                                "path_class": "hot",
-                                "later_phase": "phase_3",
-                            }
-                        ],
-                    }
-                ],
-                "declared_locators": [{"path": "src/owned.py", "locator": "removed_symbol"}],
-                "ignores": [],
-            }
-        ),
-        encoding="utf-8",
+    _write_source_inventory_manifest(
+        manifest, path_glob='src/*.py', locator='removed_symbol',
     )
 
     with pytest.raises(AgentToolError) as raised:
@@ -1330,16 +1309,7 @@ def test_scan_blob_gc_preview_marks_retained_and_research_roots_and_old_orphans(
         "published_at_utc": "2029-12-31T00:00:00Z",
     }
     base_timestamp = (observed_at.timestamp() - 30 * 86400)
-    for index in range(202):
-        run_dir = root / "output_runs" / f"run-{index:03d}"
-        run_dir.mkdir()
-        if index == 0:
-            _write_scan_blob_manifest(run_dir / "state/manifest.json", expired_ref)
-        elif index == 1:
-            _write_scan_blob_manifest(run_dir / "state/manifest.json", newer_expired_ref)
-        elif index == 2:
-            _write_scan_blob_manifest(run_dir / "state/manifest.json", latest_ref)
-        os.utime(run_dir, (base_timestamp + index, base_timestamp + index))
+    _seed_run_directories(root, 202, base_timestamp, references=(expired_ref, newer_expired_ref, latest_ref))
     _write_scan_blob_manifest(
         root / "output_shared/research/daily/manifest.json",
         research_ref,
@@ -1417,10 +1387,7 @@ def test_scan_blob_gc_preview_keeps_recent_run_outside_latest_200(tmp_path: Path
     root = _make_runtime(tmp_path, with_ledger=False)
     observed_at = datetime(2030, 2, 1, tzinfo=timezone.utc)
     timestamp = observed_at.timestamp() - 13 * 86400
-    for index in range(201):
-        run_dir = root / "output_runs" / f"run-{index:03d}"
-        run_dir.mkdir()
-        os.utime(run_dir, (timestamp, timestamp))
+    _seed_run_directories(root, 201, timestamp, time_step=0)
 
     result = module.preview_scan_blob_gc(
         runtime_root=root,
@@ -1609,10 +1576,7 @@ def test_gc_state_link_keeps_run_retention_policy(tmp_path: Path, retention: str
     protected_ref = _publish_scan_blob(root, "AAA")
     orphan_ref = _publish_scan_blob(root, "BBB")
     timestamp = observed_at.timestamp() - (12 if retention == "recent" else 30) * 86400
-    for index in range(201):
-        run = root / "output_runs" / f"run-{index:03d}"
-        run.mkdir()
-        os.utime(run, (timestamp + index, timestamp + index))
+    _seed_run_directories(root, 201, timestamp)
     current = root / "output_runs/run-000"
     state = current / "state"
     _write_scan_blob_manifest(state / "manifest.json", protected_ref)
@@ -1683,12 +1647,9 @@ def test_scan_blob_gc_preview_validates_expired_run_references(
     root = _make_runtime(tmp_path, with_ledger=False)
     observed_at = datetime(2030, 2, 1, tzinfo=timezone.utc)
     referenced_ref = _publish_scan_blob(root, "AAA")
-    _publish_scan_blob(root, "BBB")
+    orphan_ref = _publish_scan_blob(root, "BBB")
     base_timestamp = observed_at.timestamp() - 30 * 86400
-    for index in range(201):
-        run_dir = root / "output_runs" / f"run-{index:03d}"
-        run_dir.mkdir()
-        os.utime(run_dir, (base_timestamp + index, base_timestamp + index))
+    _seed_run_directories(root, 201, base_timestamp)
     manifest = root / "output_runs/run-000/state/required_data_snapshot_manifest.json"
     manifest.parent.mkdir(parents=True, exist_ok=True)
     manifest.write_text(
@@ -1725,6 +1686,9 @@ def test_scan_blob_gc_preview_validates_expired_run_references(
         assert result["deletion_allowed"] is True
         assert result["blockers"] == []
         assert referenced_ref["blob_sha256"] not in {item["blob_sha256"] for item in result["candidates"]}
+        assert [item["blob_sha256"] for item in result["candidates"]] == [
+            orphan_ref["blob_sha256"]
+        ]
         return
     assert result["deletion_allowed"] is False
     assert result["candidates"] == []

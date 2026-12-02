@@ -414,11 +414,21 @@ def test_enrich_trade_push_payload_prefers_futu_underlying_over_option_code_root
     assert out.diagnostics["symbol_resolution"]["selected"]["key"] == "owner_stock_code"
 
 
-def test_enrich_trade_push_payload_canonicalizes_alias_symbol_from_lookup_row(monkeypatch) -> None:
+@pytest.mark.parametrize(
+    ("order_id", "deal_id", "account", "row_symbol", "expected_account", "expected_symbol"),
+    [
+        ("order-6", "deal-6", "777", "POP", "777", "9992.HK"),
+        ("order-7", "deal-7", "888", "US.NVDA", "888", "NVDA"),
+    ],
+    ids=["hk_alias", "us_prefix"],
+)
+def test_enrich_trade_push_payload_canonicalizes_lookup_symbol(
+    monkeypatch, order_id, deal_id, account, row_symbol, expected_account, expected_symbol,
+) -> None:
     class FakeGateway:
         def get_order_list(self, **kwargs):
             if "acc_id" in kwargs:
-                return [{"order_id": "order-6", "acc_id": "777", "symbol": "POP"}]
+                return [{"order_id": order_id, "acc_id": account, "symbol": row_symbol}]
             return []
 
         def get_deal_list(self, **kwargs):
@@ -428,10 +438,10 @@ def test_enrich_trade_push_payload_canonicalizes_alias_symbol_from_lookup_row(mo
             return None
 
     _install_gateway(monkeypatch, FakeGateway)
-    out = _enrich({"order_id": "order-6", "deal_id": "deal-6"}, ["777"])
+    out = _enrich({"order_id": order_id, "deal_id": deal_id}, [account])
 
-    assert out.payload["futu_account_id"] == "777"
-    assert out.payload["symbol"] == "9992.HK"
+    assert out.payload["futu_account_id"] == expected_account
+    assert out.payload["symbol"] == expected_symbol
     assert out.diagnostics["matched_via"] == "order_lookup_by_acc_id"
 
 
@@ -452,24 +462,3 @@ def test_enrich_trade_push_payload_records_lookup_errors(monkeypatch) -> None:
     assert "futu_account_id" not in out.payload
     assert out.diagnostics["matched_via"] == "not_found"
     assert out.diagnostics["query_errors"]
-
-
-def test_enrich_trade_push_payload_canonicalizes_us_prefixed_symbol_from_lookup_row(monkeypatch) -> None:
-    class FakeGateway:
-        def get_order_list(self, **kwargs):
-            if "acc_id" in kwargs:
-                return [{"order_id": "order-7", "acc_id": "888", "symbol": "US.NVDA"}]
-            return []
-
-        def get_deal_list(self, **kwargs):
-            return []
-
-        def close(self):
-            return None
-
-    _install_gateway(monkeypatch, FakeGateway)
-    out = _enrich({"order_id": "order-7", "deal_id": "deal-7"}, ["888"])
-
-    assert out.payload["futu_account_id"] == "888"
-    assert out.payload["symbol"] == "NVDA"
-    assert out.diagnostics["matched_via"] == "order_lookup_by_acc_id"

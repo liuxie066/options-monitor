@@ -78,6 +78,89 @@ from src.application.trades.manual_lifecycle_resolution import (
 EXPIRATION_YMD = "2026-08-21"
 
 
+def _us_physical_timing_policy(*, case_id: str, observed_at_ms: int) -> dict:
+    return build_lifecycle_timing_policy(
+        case_id=case_id,
+        market="US",
+        expiration_ymd=EXPIRATION_YMD,
+        contract_metadata={
+            "settlement_style": "physical",
+            "underlying_security_type": "equity",
+            "last_trade_cutoff_ms": observed_at_ms - 1,
+            "last_trade_cutoff_source": "instrument_policy_registry",
+        },
+        trading_days=[
+            {"date": "2026-08-21", "type": "TRADING"},
+            {"date": "2026-08-24", "type": "TRADING"},
+            {"date": "2026-08-25", "type": "TRADING"},
+        ],
+        calendar_source="test_calendar",
+        calendar_observed_at_ms=observed_at_ms,
+    )
+
+
+def _legacy_option_raw(*, deal_id: str, observed_at_ms: int) -> dict:
+    return {
+        "internal_account": "lx",
+        "futu_account_id": "1001",
+        "deal_id": deal_id,
+        "symbol": "NVDA",
+        "option_type": "put",
+        "strike": 100,
+        "expiration_ymd": EXPIRATION_YMD,
+        "contracts": 1,
+        "currency": "USD",
+        "multiplier": 100,
+        "price": 0,
+        "trade_time_ms": observed_at_ms,
+        "visible_account_fields": {
+            "futu_account_id": "1001",
+            "trd_acc_id": "1001",
+        },
+        "raw_payload": {
+            "futu_account_id": "1001",
+            "trd_acc_id": "1001",
+            "deal_id": deal_id,
+        },
+    }
+
+
+def _canonical_put_contract() -> dict:
+    return {
+        "account": "lx",
+        "broker": "富途",
+        "symbol": "NVDA",
+        "option_type": "put",
+        "position_side": "short",
+        "strike": 100,
+        "expiration_ymd": EXPIRATION_YMD,
+        "currency": "USD",
+        "multiplier": 100,
+    }
+
+
+def _historical_close_event(
+    *,
+    event_id: str,
+    contract: ContractKey,
+    target_lot_id: str,
+    raw_payload: dict,
+) -> TradeEvent:
+    return TradeEvent(
+        event_id=event_id,
+        event_type="close",
+        event_time_ms=1_800_000_000_000,
+        contract_key=contract,
+        contracts=1,
+        price=1,
+        currency="USD",
+        source="history",
+        multiplier=100,
+        target_lot_id=target_lot_id,
+        raw_payload=raw_payload,
+    )
+
+
 def _open_event() -> TradeEvent:
     contract = ContractKey.from_values(
         broker="futu",
@@ -174,25 +257,9 @@ def _case_with_option_anchor(
     )
     if bind_timing:
         assert repo.insert_trade_lifecycle_timing_policy_once(
-            build_lifecycle_timing_policy(
-            case_id=case_id,
-            market="US",
-            expiration_ymd=EXPIRATION_YMD,
-            contract_metadata={
-                "settlement_style": "physical",
-                "underlying_security_type": "equity",
-                "last_trade_cutoff_ms": observed_at_ms - 1,
-                "last_trade_cutoff_source": (
-                    "instrument_policy_registry"
-                ),
-            },
-            trading_days=[
-                {"date": "2026-08-21", "type": "TRADING"},
-                {"date": "2026-08-24", "type": "TRADING"},
-                {"date": "2026-08-25", "type": "TRADING"},
-            ],
-            calendar_source="test_calendar",
-            calendar_observed_at_ms=observed_at_ms,
+            _us_physical_timing_policy(
+                case_id=case_id,
+                observed_at_ms=observed_at_ms,
             )
         )
     return repo, case_id, observed_at_ms
@@ -246,29 +313,10 @@ def _legacy_terminal_mapping_fixture(
     assert observed_at_ms is not None
     case_id = "legacy-terminal-case-1"
     terminal_event_id = "legacy-assignment-event-1"
-    option_raw = {
-        "internal_account": "lx",
-        "futu_account_id": "1001",
-        "deal_id": "legacy-option-deal-1",
-        "symbol": "NVDA",
-        "option_type": "put",
-        "strike": 100,
-        "expiration_ymd": EXPIRATION_YMD,
-        "contracts": 1,
-        "currency": "USD",
-        "multiplier": 100,
-        "price": 0,
-        "trade_time_ms": observed_at_ms,
-        "visible_account_fields": {
-            "futu_account_id": "1001",
-            "trd_acc_id": "1001",
-        },
-        "raw_payload": {
-            "futu_account_id": "1001",
-            "trd_acc_id": "1001",
-            "deal_id": "legacy-option-deal-1",
-        },
-    }
+    option_raw = _legacy_option_raw(
+        deal_id="legacy-option-deal-1",
+        observed_at_ms=observed_at_ms,
+    )
     assert repo.upsert_trade_lifecycle_case(
         {
             "case_id": case_id,
@@ -374,17 +422,7 @@ def _legacy_terminal_mapping_fixture(
             {
                 "legacy_case_id": case_id,
                 "disposition": "terminal_frozen",
-                "canonical_contract": {
-                    "account": "lx",
-                    "broker": "富途",
-                    "symbol": "NVDA",
-                    "option_type": "put",
-                    "position_side": "short",
-                    "strike": 100,
-                    "expiration_ymd": EXPIRATION_YMD,
-                    "currency": "USD",
-                    "multiplier": 100,
-                },
+                "canonical_contract": _canonical_put_contract(),
                 "target_contracts_by_lot": {"lot-1": 1},
                 "terminal_type": "assignment",
                 "terminal_event_ids": [terminal_event_id],
@@ -855,25 +893,9 @@ def test_migration_upgrades_unique_legacy_case_with_bridge(
             case_id=legacy_id, evidence_id="legacy-stock-1", deal_id="legacy-stock-close-1",
             observed_at_ms=observed_at_ms,
         ))
-    legacy_policy = build_lifecycle_timing_policy(
+    legacy_policy = _us_physical_timing_policy(
         case_id=legacy_id,
-        market="US",
-        expiration_ymd=EXPIRATION_YMD,
-        contract_metadata={
-            "settlement_style": "physical",
-            "underlying_security_type": "equity",
-            "last_trade_cutoff_ms": observed_at_ms - 1,
-            "last_trade_cutoff_source": (
-                "instrument_policy_registry"
-            ),
-        },
-        trading_days=[
-            {"date": "2026-08-21", "type": "TRADING"},
-            {"date": "2026-08-24", "type": "TRADING"},
-            {"date": "2026-08-25", "type": "TRADING"},
-        ],
-        calendar_source="test_calendar",
-        calendar_observed_at_ms=observed_at_ms,
+        observed_at_ms=observed_at_ms,
     )
     assert repo.insert_trade_lifecycle_timing_policy_once(
         legacy_policy
@@ -1233,29 +1255,10 @@ def test_explicit_bridge_reuses_existing_v2_case_without_terminal_write(
         account="lx",
         observed_at_ms=observed_at_ms,
     )["created_case_ids"][0]
-    option_raw = {
-        "internal_account": "lx",
-        "futu_account_id": "1001",
-        "deal_id": "bridge-option-deal-1",
-        "symbol": "NVDA",
-        "option_type": "put",
-        "strike": 100,
-        "expiration_ymd": EXPIRATION_YMD,
-        "contracts": 1,
-        "currency": "USD",
-        "multiplier": 100,
-        "price": 0,
-        "trade_time_ms": observed_at_ms,
-        "visible_account_fields": {
-            "futu_account_id": "1001",
-            "trd_acc_id": "1001",
-        },
-        "raw_payload": {
-            "futu_account_id": "1001",
-            "trd_acc_id": "1001",
-            "deal_id": "bridge-option-deal-1",
-        },
-    }
+    option_raw = _legacy_option_raw(
+        deal_id="bridge-option-deal-1",
+        observed_at_ms=observed_at_ms,
+    )
     legacy_case_id = "legacy-waiting-case-1"
     canonical_case = repo.get_trade_lifecycle_case(
         canonical_case_id
@@ -1295,25 +1298,9 @@ def test_explicit_bridge_reuses_existing_v2_case_without_terminal_write(
                 "raw": option_raw,
             }
         )
-    policy = build_lifecycle_timing_policy(
+    policy = _us_physical_timing_policy(
         case_id=canonical_case_id,
-        market="US",
-        expiration_ymd=EXPIRATION_YMD,
-        contract_metadata={
-            "settlement_style": "physical",
-            "underlying_security_type": "equity",
-            "last_trade_cutoff_ms": observed_at_ms - 1,
-            "last_trade_cutoff_source": (
-                "instrument_policy_registry"
-            ),
-        },
-        trading_days=[
-            {"date": "2026-08-21", "type": "TRADING"},
-            {"date": "2026-08-24", "type": "TRADING"},
-            {"date": "2026-08-25", "type": "TRADING"},
-        ],
-        calendar_source="test_calendar",
-        calendar_observed_at_ms=observed_at_ms,
+        observed_at_ms=observed_at_ms,
     )
     mapping = {
         "schema_version": "lifecycle_explicit_mapping.v1",
@@ -1322,17 +1309,7 @@ def test_explicit_bridge_reuses_existing_v2_case_without_terminal_write(
                 "legacy_case_id": legacy_case_id,
                 "disposition": "bridge_to_v2",
                 "canonical_case_id": canonical_case_id,
-                "canonical_contract": {
-                    "account": "lx",
-                    "broker": "富途",
-                    "symbol": "NVDA",
-                    "option_type": "put",
-                    "position_side": "short",
-                    "strike": 100,
-                    "expiration_ymd": EXPIRATION_YMD,
-                    "currency": "USD",
-                    "multiplier": 100,
-                },
+                "canonical_contract": _canonical_put_contract(),
                 "target_contracts_by_lot": {"lot-1": 1},
                 "evidence_sources": [
                     {
@@ -1751,16 +1728,9 @@ def test_historical_split_normal_close_seeds_one_final_slot(
     contract = _open_event().contract_key
     for suffix, lot_id in (("a", "lot-a"), ("b", "lot-b")):
         assert repo.upsert_trade_event(
-            TradeEvent(
+            _historical_close_event(
                 event_id=f"historical-close-{suffix}",
-                event_type="close",
-                event_time_ms=1_800_000_000_000,
-                contract_key=contract,
-                contracts=1,
-                price=1,
-                currency="USD",
-                source="history",
-                multiplier=100,
+                contract=contract,
                 target_lot_id=lot_id,
                 raw_payload={
                     "futu_account_id": "1001",
@@ -1808,16 +1778,9 @@ def test_historical_broker_close_recovers_one_consistent_account(
     repo = SQLiteOptionPositionsRepository(db_path)
     contract = _open_event().contract_key
     assert repo.upsert_trade_event(
-        TradeEvent(
+        _historical_close_event(
             event_id="historical-close-with-null-account",
-            event_type="close",
-            event_time_ms=1_800_000_000_000,
-            contract_key=contract,
-            contracts=1,
-            price=1,
-            currency="USD",
-            source="history",
-            multiplier=100,
+            contract=contract,
             target_lot_id="lot-a",
             raw_payload={
                 "futu_account_id": "1001",
@@ -1862,16 +1825,9 @@ def test_historical_broker_close_keeps_account_conflict_in_review(
     repo = SQLiteOptionPositionsRepository(db_path)
     contract = _open_event().contract_key
     assert repo.upsert_trade_event(
-        TradeEvent(
+        _historical_close_event(
             event_id="historical-close-with-account-conflict",
-            event_type="close",
-            event_time_ms=1_800_000_000_000,
-            contract_key=contract,
-            contracts=1,
-            price=1,
-            currency="USD",
-            source="history",
-            multiplier=100,
+            contract=contract,
             target_lot_id="lot-a",
             raw_payload={
                 "futu_account_id": "1001",
@@ -1925,16 +1881,9 @@ def test_internal_non_broker_close_is_not_a_migration_target(
         tmp_path / "ledger.sqlite3"
     )
     assert repo.upsert_trade_event(
-        TradeEvent(
+        _historical_close_event(
             event_id=event_id,
-            event_type="close",
-            event_time_ms=1_800_000_000_000,
-            contract_key=_open_event().contract_key,
-            contracts=1,
-            price=1,
-            currency="USD",
-            source="history",
-            multiplier=100,
+            contract=_open_event().contract_key,
             target_lot_id="lot-a",
             raw_payload={"source_type": source_type},
         )
@@ -1964,16 +1913,9 @@ def test_partial_or_unknown_broker_close_stays_in_review(
         ("unknown-close", {"source_type": "unknown_history"}),
     ):
         assert repo.upsert_trade_event(
-            TradeEvent(
+            _historical_close_event(
                 event_id=event_id,
-                event_type="close",
-                event_time_ms=1_800_000_000_000,
-                contract_key=contract,
-                contracts=1,
-                price=1,
-                currency="USD",
-                source="history",
-                multiplier=100,
+                contract=contract,
                 target_lot_id=f"lot-{event_id}",
                 raw_payload=raw_payload,
             )
@@ -2000,16 +1942,9 @@ def test_voided_historical_broker_close_is_not_a_migration_target(
     )
     contract = _open_event().contract_key
     assert repo.upsert_trade_event(
-        TradeEvent(
+        _historical_close_event(
             event_id="voided-broker-close",
-            event_type="close",
-            event_time_ms=1_800_000_000_000,
-            contract_key=contract,
-            contracts=1,
-            price=1,
-            currency="USD",
-            source="history",
-            multiplier=100,
+            contract=contract,
             target_lot_id="lot-a",
             raw_payload={
                 "futu_account_id": "1001",

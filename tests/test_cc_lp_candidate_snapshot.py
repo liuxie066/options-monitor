@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from tests.candidate_snapshot_test_support import snapshot_dependency_rows as _dependencies
+
 from pathlib import Path
 
 import pytest
@@ -10,19 +12,6 @@ from src.application.cc_lp_candidate_snapshot import (
     project_cc_lp_candidates,
     seal_cc_lp_candidate_snapshot,
 )
-
-
-def _dependencies() -> list[dict]:
-    return [
-        {"kind": kind, "relpath": None, "sha256": char * 64}
-        for kind, char in (
-            ("required_data", "a"),
-            ("portfolio", "b"),
-            ("ledger", "c"),
-            ("fx", "d"),
-            ("earnings_rv", "e"),
-        )
-    ]
 
 
 def _scope(*, status: str = "completed", reason: str | None = None) -> dict:
