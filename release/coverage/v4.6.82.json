@@ -1,0 +1,44 @@
+{
+  "schema_version": "release_delta_coverage.v2",
+  "target_version": "4.6.82",
+  "base": {
+    "tag": "v4.6.81",
+    "commit": "39bc30aeb363a10c0c7479acf7909e0d358c437d"
+  },
+  "reviewed_head": "c8dc2ce31546cc78184c24460b126e51d5d08816",
+  "commits": [
+    {
+      "sha": "47ce8b0c675914f1d875c8a81618f4fc932096ea",
+      "subject": "fix(code-health): preserve repair work during retention"
+    },
+    {
+      "sha": "c8dc2ce31546cc78184c24460b126e51d5d08816",
+      "subject": "Merge pull request #1346 from liuxie066/fix/code-health-retention-safety"
+    }
+  ],
+  "release_notes": [
+    {
+      "category": "Bug Fixes",
+      "text": "修复 Code Health 保留清理仅凭终态标签强制删除修复工作树和日志的问题；保留所有修复任务引用的证据，工作树回收交由明确授权的交付收尾处理。",
+      "commits": [
+        "47ce8b0c675914f1d875c8a81618f4fc932096ea",
+        "c8dc2ce31546cc78184c24460b126e51d5d08816"
+      ]
+    }
+  ],
+  "no_release_note": [],
+  "design_evidence": [
+    {
+      "commit": "47ce8b0c675914f1d875c8a81618f4fc932096ea",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1346"
+      ]
+    },
+    {
+      "commit": "c8dc2ce31546cc78184c24460b126e51d5d08816",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1346"
+      ]
+    }
+  ]
+}
