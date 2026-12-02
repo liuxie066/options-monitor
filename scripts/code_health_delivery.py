@@ -456,6 +456,8 @@ def prepare_release(root, config, folder, deadline, invoke, command, sources):
         git("worktree", "add", "-b", branch, str(tree), target)
         repair.dependency_inputs_match({**config, "_repair_deadline": deadline}, root, target)
         python = config["verification_python"]
+        pythonpath = repair.worktree_pythonpath(tree)
+        pythonpath_env = ["PYTHONPATH=" + pythonpath] if pythonpath else []
         current = (tree / "VERSION").read_text().strip()
         if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", current):
             raise ValueError("only stable patch releases are supported")
@@ -480,7 +482,7 @@ def prepare_release(root, config, folder, deadline, invoke, command, sources):
         validate_release_plan(plan, commits, config["repository"])
         original = (tree / "CHANGELOG.md").read_text()
         (tree / "CHANGELOG.md").write_text(release_changelog(original, plan["release_notes"]))
-        agent = ["env", "OM_PYTHON=" + python, str(tree / "om-agent"), "run", "--tool", "version_update", "--input-json"]
+        agent = ["env", "OM_PYTHON=" + python, *pythonpath_env, str(tree / "om-agent"), "run", "--tool", "version_update", "--input-json"]
         preview = json.loads(call(*agent, json.dumps({"bump": "auto", "apply": False, "remote_name": "origin"}), cwd=tree))
         data = preview.get("data", {})
         if (preview.get("ok") is not True or data.get("status") != "recommended"
@@ -511,13 +513,13 @@ def prepare_release(root, config, folder, deadline, invoke, command, sources):
         if audit.get("verdict") != "approve" or audit.get("findings") != [] or audit.get("third_party_service") is not False:
             raise ValueError("independent release review requires a human decision")
         task["independent_review"] = audit
-        call("env", "OM_PYTHON=" + python, "bash", "scripts/release_preflight.sh", "--full", "--allow-dirty", cwd=tree)
+        call("env", "OM_PYTHON=" + python, *pythonpath_env, "bash", "scripts/release_preflight.sh", "--full", "--allow-dirty", cwd=tree)
         allowed = {"VERSION", "CHANGELOG.md", coverage}
         if set(repair.changed_paths({**config, "_repair_deadline": deadline}, tree)) != allowed:
             raise ValueError("release preparation changed unexpected files")
         git("add", "--", *sorted(allowed), tree=tree)
         git("commit", "-m", f"chore: release {version}", tree=tree)
-        call("env", "OM_PYTHON=" + python, "bash", "scripts/release_preflight.sh", "--require-clean", cwd=tree)
+        call("env", "OM_PYTHON=" + python, *pythonpath_env, "bash", "scripts/release_preflight.sh", "--require-clean", cwd=tree)
         head = git("rev-parse", "HEAD", tree=tree)
         git("fetch", "origin", "+refs/heads/main:refs/heads/main")
         if git("rev-parse", "refs/heads/main") != target:

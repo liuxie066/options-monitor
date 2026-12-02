@@ -364,6 +364,7 @@ def _review_one(root, config, stage, pr, base, deadline, invoke, command, record
     frozen = _tree_digest(config, execute, tree, deadline)
     agent_config = repair.remaining_config(checked_config, deadline)
     agent_config["timeout_seconds"] = min(agent_config["timeout_seconds"], deadline - time.monotonic())
+    agent_config["_pythonpath"] = repair.worktree_pythonpath(tree)
     result = invoke(agent_config, stage / "review", prompt, result_schema=REVIEW_SCHEMA)
     _check_deadline(deadline)
     if _tree_digest(config, execute, tree, deadline) != frozen:
