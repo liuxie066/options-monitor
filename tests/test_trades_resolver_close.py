@@ -187,6 +187,19 @@ def _deal(**overrides: object) -> NormalizedTradeDeal:
     return NormalizedTradeDeal(**base)
 
 
+def _stock_deal(**overrides: object) -> NormalizedTradeDeal:
+    return _deal(**{
+        "option_type": None,
+        "position_effect": None,
+        "strike": None,
+        "multiplier": None,
+        "expiration_ymd": None,
+        "side": "buy",
+        "currency": "USD",
+        **overrides,
+    })
+
+
 def _lot_close_type(repo, lot_id: str) -> str:
     """The lot's close type, read from its closing event's payload.
 
@@ -888,10 +901,9 @@ def test_zero_price_close_updates_trusted_decision_snapshot(tmp_path) -> None:
         result.diagnostics["lifecycle_adoption"]["economic_close"]["decision_projection"],
     )
     settled = resolve_trade_deal(
-        _deal(
-            deal_id="snapshot-stock", symbol="TIGR", option_type=None,
-            side="buy", position_effect=None, contracts=1000, price=6,
-            strike=None, multiplier=None, expiration_ymd=None, currency="USD",
+        _stock_deal(
+            deal_id="snapshot-stock", symbol="TIGR",
+            contracts=1000, price=6,
             trade_time_ms=1779468500000,
             raw_payload={"deal_id": "snapshot-stock", "code": "US.TIGR"},
         ),
@@ -1174,19 +1186,12 @@ def test_resolve_trade_lifecycle_records_early_assignment_before_expiration(
             trade_time_ms=1781025088633,
             raw_payload={"deal_id": "6182783325760874067", "code": "US.FUTU260618P117450"},
         ),
-        "stock": _deal(
+        "stock": _stock_deal(
             deal_id="8433576313500456302",
             order_id="FH1CA6D9142E648000",
             symbol="FUTU",
-            option_type=None,
-            side="buy",
-            position_effect=None,
             contracts=100,
             price=117.45,
-            strike=None,
-            multiplier=None,
-            expiration_ymd=None,
-            currency="USD",
             trade_time_ms=1781025089183,
             raw_payload={"deal_id": "8433576313500456302", "code": "US.FUTU"},
         ),
@@ -1239,10 +1244,9 @@ def test_stock_first_reason_failure_retries_without_reclosing(
 
     repo = _open_lot(tmp_path, contracts=1)
     lot_id = repo.list_position_lots()[0]["record_id"]
-    stock = _deal(
-        deal_id="stock-before-retry", symbol="TIGR", option_type=None,
-        side="buy", position_effect=None, contracts=100, price=6,
-        strike=None, multiplier=None, expiration_ymd=None, currency="USD",
+    stock = _stock_deal(
+        deal_id="stock-before-retry", symbol="TIGR",
+        contracts=100, price=6,
         trade_time_ms=1779468500000,
         raw_payload={"deal_id": "stock-before-retry", "code": "US.TIGR"},
     )
@@ -1350,19 +1354,12 @@ def test_resolve_trade_lifecycle_option_first_stock_settlement_records_assignmen
         assert prior_fee_conversion["status"] == "observed"
 
     stock_result = resolve_trade_deal(
-        _deal(
+        _stock_deal(
             deal_id="stock-leg-1",
             order_id="stock-order-1",
             symbol="TIGR",
-            option_type=None,
-            side="buy",
-            position_effect=None,
             contracts=1000,
             price=6.0,
-            strike=None,
-            multiplier=None,
-            expiration_ymd=None,
-            currency="USD",
             trade_time_ms=1779468500000,
             raw_payload={"deal_id": "stock-leg-1", "code": "US.TIGR"},
         ),
@@ -1405,10 +1402,9 @@ def test_reason_correction_projection_failure_keeps_pending_close(tmp_path, monk
     original_events = repo.list_trade_events()
     original_allocations = repo.list_trade_lifecycle_allocations()
     lot_id = repo.list_position_lots()[0]["record_id"]
-    stock = _deal(
-        deal_id="rollback-stock", symbol="TIGR", option_type=None,
-        side="buy", position_effect=None, contracts=100, price=6,
-        strike=None, multiplier=None, expiration_ymd=None, currency="USD",
+    stock = _stock_deal(
+        deal_id="rollback-stock", symbol="TIGR",
+        contracts=100, price=6,
         trade_time_ms=1779468500000,
         raw_payload={"deal_id": "rollback-stock", "code": "US.TIGR"},
     )
@@ -1434,10 +1430,9 @@ def test_one_stock_settlement_cannot_correct_two_pending_option_deals(tmp_path) 
             raw_payload={"deal_id": f"split-option-{index}", "code": "US.TIGR260522P6000"},
         )
         assert resolve_trade_deal(option, repo=repo, state={}, apply_changes=True).status == "applied"
-    stock = _deal(
-        deal_id="split-stock", symbol="TIGR", option_type=None,
-        side="buy", position_effect=None, contracts=200, price=6,
-        strike=None, multiplier=None, expiration_ymd=None, currency="USD",
+    stock = _stock_deal(
+        deal_id="split-stock", symbol="TIGR",
+        contracts=200, price=6,
         trade_time_ms=1779468500000,
         raw_payload={"deal_id": "split-stock", "code": "US.TIGR"},
     )
@@ -1483,19 +1478,12 @@ def test_resolve_trade_lifecycle_option_and_stock_pair_uses_frozen_v2_case(tmp_p
     assert option_result.status == "applied"
 
     stock_result = resolve_trade_deal(
-        _deal(
+        _stock_deal(
             deal_id="stock-leg-v2",
             order_id="stock-order-v2",
             symbol="TIGR",
-            option_type=None,
-            side="buy",
-            position_effect=None,
             contracts=1000,
             price=6.0,
-            strike=None,
-            multiplier=None,
-            expiration_ymd=None,
-            currency="USD",
             trade_time_ms=observation_start + 2_000,
             raw_payload={"deal_id": "stock-leg-v2", "code": "US.TIGR"},
         ),
@@ -1560,19 +1548,12 @@ def test_broker_lifecycle_adapter_accumulates_partial_stock_settlement(
     assert repo.get_record_fields(lot_id)["contracts_open"] == 0
 
     def stock_leg(deal_id: str, offset: int) -> NormalizedTradeDeal:
-        return _deal(
+        return _stock_deal(
             deal_id=deal_id,
             order_id=f"order-{deal_id}",
             symbol="TIGR",
-            option_type=None,
-            side="buy",
-            position_effect=None,
             contracts=100,
             price=6.0,
-            strike=None,
-            multiplier=None,
-            expiration_ymd=None,
-            currency="USD",
             trade_time_ms=observation_start + offset,
             raw_payload={"deal_id": deal_id, "code": "US.TIGR"},
         )
@@ -1641,19 +1622,12 @@ def test_broker_lifecycle_adapter_creates_v2_case_for_partial_stock_settlement(
     ).status == "applied"
 
     partial = resolve_trade_deal(
-        _deal(
+        _stock_deal(
             deal_id="partial-stock-no-v2",
             order_id="order-partial-stock-no-v2",
             symbol="TIGR",
-            option_type=None,
-            side="buy",
-            position_effect=None,
             contracts=100,
             price=6.0,
-            strike=None,
-            multiplier=None,
-            expiration_ymd=None,
-            currency="USD",
             trade_time_ms=observation_start + 2_000,
             raw_payload={"deal_id": "partial-stock-no-v2", "code": "US.TIGR"},
         ),
@@ -1722,18 +1696,11 @@ def test_resolve_trade_lifecycle_option_first_ignores_pre_expiration_stock_trade
     assert option_result.status == "applied"
 
     stock_result = resolve_trade_deal(
-        _deal(
+        _stock_deal(
             deal_id="pre-expiration-stock-leg",
             symbol="TIGR",
-            option_type=None,
-            side="buy",
-            position_effect=None,
             contracts=1000,
             price=6.0,
-            strike=None,
-            multiplier=None,
-            expiration_ymd=None,
-            currency="USD",
             trade_time_ms=1779321600000,
             raw_payload={"deal_id": "pre-expiration-stock-leg", "code": "US.TIGR"},
         ),
@@ -1806,18 +1773,11 @@ def test_resolve_trade_lifecycle_duplicate_option_leg_after_assignment_is_idempo
 
     assert resolve_trade_deal(option_deal, repo=repo, state={}, apply_changes=True).status == "applied"
     assert resolve_trade_deal(
-        _deal(
+        _stock_deal(
             deal_id="stock-leg-dup",
             symbol="TIGR",
-            option_type=None,
-            side="buy",
-            position_effect=None,
             contracts=1000,
             price=6.0,
-            strike=None,
-            multiplier=None,
-            expiration_ymd=None,
-            currency="USD",
             trade_time_ms=1779468500000,
             raw_payload={"deal_id": "stock-leg-dup", "code": "US.TIGR"},
         ),
@@ -1870,18 +1830,11 @@ def test_resolve_trade_lifecycle_long_call_exercise_records_exercise(tmp_path) -
     assert option_result.status == "applied"
 
     stock_result = resolve_trade_deal(
-        _deal(
+        _stock_deal(
             deal_id="long-call-stock-leg",
             symbol="AAPL",
-            option_type=None,
-            side="buy",
-            position_effect=None,
             contracts=200,
             price=200.0,
-            strike=None,
-            multiplier=None,
-            expiration_ymd=None,
-            currency="USD",
             trade_time_ms=1779468500000,
             raw_payload={"deal_id": "long-call-stock-leg", "code": "US.AAPL"},
         ),
@@ -1904,18 +1857,12 @@ def test_resolve_trade_lifecycle_stock_first_then_long_put_exercise_records_exer
     repo = _open_lot(tmp_path, symbol="AAPL", side="long", contracts=1, strike=180.0, premium_per_share=1.5)
 
     stock_result = resolve_trade_deal(
-        _deal(
+        _stock_deal(
             deal_id="long-put-stock-leg-first",
             symbol="AAPL",
-            option_type=None,
             side="sell",
-            position_effect=None,
             contracts=100,
             price=180.0,
-            strike=None,
-            multiplier=None,
-            expiration_ymd=None,
-            currency="USD",
             trade_time_ms=1779468400000,
             raw_payload={"deal_id": "long-put-stock-leg-first", "code": "US.AAPL"},
         ),
@@ -1972,10 +1919,10 @@ def test_zero_price_preview_uses_canonical_identity_without_writes(
         pending = resolve_trade_deal(option, repo=repo, state={}, apply_changes=True)
         assert pending.reason == "close_reason_pending"
     if stock_account:
-        stock = _deal(deal_id="preview-stock", symbol="AAPL", option_type=None,
-            futu_account_id=stock_account, side=stock_side, position_effect=None,
-            contracts=100, price=180.0, strike=None, multiplier=None,
-            expiration_ymd=None, currency="USD", trade_time_ms=1779468400000)
+        stock = _stock_deal(deal_id="preview-stock", symbol="AAPL",
+            futu_account_id=stock_account, side=stock_side,
+            contracts=100, price=180.0,
+            trade_time_ms=1779468400000)
         repo.upsert_trade_lifecycle_evidence(_evidence_from_deal(
             stock, evidence_type="stock_settlement_leg", case_id=None))
 
@@ -2004,9 +1951,9 @@ def test_zero_price_preview_ignores_consumed_stock_for_next_partial_close(tmp_pa
 
     repo = _open_lot(tmp_path, symbol="AAPL", side="short", contracts=2,
         strike=180.0, premium_per_share=1.5)
-    stock = _deal(deal_id="consumed-stock", symbol="AAPL", option_type=None,
-        side="buy", position_effect=None, contracts=100, price=180.0, strike=None,
-        multiplier=None, expiration_ymd=None, currency="USD", trade_time_ms=1779468400000)
+    stock = _stock_deal(deal_id="consumed-stock", symbol="AAPL",
+        contracts=100, price=180.0,
+        trade_time_ms=1779468400000)
     repo.upsert_trade_lifecycle_evidence(_evidence_from_deal(
         stock, evidence_type="stock_settlement_leg", case_id=None))
     first = _deal(deal_id="first-partial", symbol="AAPL", contracts=1,
@@ -2043,9 +1990,9 @@ def test_zero_price_preview_preserves_global_stock_ambiguity(tmp_path) -> None:
     call = replace(put, deal_id="ambiguous-call", option_type="call", side="sell")
     pending = resolve_trade_deal(call, repo=repo, state={}, apply_changes=True)
     assert pending.reason == "close_reason_pending"
-    stock = _deal(deal_id="ambiguous-stock", symbol="AAPL", option_type=None,
-        side="buy", position_effect=None, contracts=100, price=180.0, strike=None,
-        multiplier=None, expiration_ymd=None, currency="USD", trade_time_ms=1779468400000)
+    stock = _stock_deal(deal_id="ambiguous-stock", symbol="AAPL",
+        contracts=100, price=180.0,
+        trade_time_ms=1779468400000)
     repo.upsert_trade_lifecycle_evidence(_evidence_from_deal(
         stock, evidence_type="stock_settlement_leg", case_id=None))
     with closing(repo._connect()) as conn:
@@ -2061,18 +2008,11 @@ def test_resolve_trade_lifecycle_stock_first_then_option_leg_records_assignment(
     repo = _open_lot(tmp_path)
 
     stock_result = resolve_trade_deal(
-        _deal(
+        _stock_deal(
             deal_id="stock-leg-first",
             symbol="TIGR",
-            option_type=None,
-            side="buy",
-            position_effect=None,
             contracts=1000,
             price=6.0,
-            strike=None,
-            multiplier=None,
-            expiration_ymd=None,
-            currency="USD",
             trade_time_ms=1779468400000,
             raw_payload={"deal_id": "stock-leg-first", "code": "US.TIGR"},
         ),
@@ -2138,18 +2078,11 @@ def test_resolve_trade_lifecycle_late_assignment_does_not_adopt_unbound_expire_c
     assert repo.get_record_fields(lot_id)["status"] == "close"
 
     stock_result = resolve_trade_deal(
-        _deal(
+        _stock_deal(
             deal_id="late-stock-leg",
             symbol="TIGR",
-            option_type=None,
-            side="buy",
-            position_effect=None,
             contracts=1000,
             price=6.0,
-            strike=None,
-            multiplier=None,
-            expiration_ymd=None,
-            currency="USD",
             trade_time_ms=1779468500000,
             raw_payload={"deal_id": "late-stock-leg", "code": "US.TIGR"},
         ),
@@ -2193,18 +2126,11 @@ def test_stock_evidence_same_key_economic_drift_fails_closed(
 ) -> None:
 
     repo = _open_lot(tmp_path, contracts=1)
-    first = _deal(
+    first = _stock_deal(
         deal_id="drift-stock-1",
         symbol="TIGR",
-        option_type=None,
-        side="buy",
-        position_effect=None,
         contracts=100,
         price=6.0,
-        strike=None,
-        multiplier=None,
-        expiration_ymd=None,
-        currency="USD",
         trade_time_ms=1779468400000,
         raw_payload={
             "deal_id": "drift-stock-1",
@@ -2232,18 +2158,11 @@ def test_stock_evidence_same_key_economic_drift_fails_closed(
 
 
 def test_processed_lifecycle_replay_audits_economic_hash() -> None:
-    original = _deal(
+    original = _stock_deal(
         deal_id="processed-stock-1",
         symbol="NVDA",
-        option_type=None,
-        side="buy",
-        position_effect=None,
         contracts=100,
         price=100.0,
-        strike=None,
-        multiplier=None,
-        expiration_ymd=None,
-        currency="USD",
         trade_time_ms=1_800_000_000_000,
     )
     source_key = "futu:lx:REAL_1:processed-stock-1"
@@ -2322,18 +2241,11 @@ def test_push_stock_after_expire_close_reaches_conflict_writer(
     assert expiry.status == "applied"
 
     result = resolve_trade_deal(
-        _deal(
+        _stock_deal(
             deal_id="late-conflict-stock",
             symbol="TIGR",
-            option_type=None,
-            side="buy",
-            position_effect=None,
             contracts=100,
             price=6.0,
-            strike=None,
-            multiplier=None,
-            expiration_ymd=None,
-            currency="USD",
             trade_time_ms=option_time_ms + 2,
             raw_payload={
                 "deal_id": "late-conflict-stock",
@@ -2564,17 +2476,11 @@ def test_lifecycle_three_hk_put_lots_match_one_1500_share_settlement(tmp_path, f
             trade_time_ms=1790683024000,
             raw_payload={"deal_id": "meituan-option-3", "code": "HK.03690"},
         ),
-        "stock": _deal(
+        "stock": _stock_deal(
             deal_id="meituan-stock-1500",
             symbol="3690.HK",
-            option_type=None,
-            side="buy",
-            position_effect=None,
             contracts=1500,
             price=77.5,
-            strike=None,
-            multiplier=None,
-            expiration_ymd=None,
             currency="HKD",
             trade_time_ms=1790683025000,
             raw_payload={"deal_id": "meituan-stock-1500", "code": "HK.03690"},
@@ -2632,17 +2538,11 @@ def test_option_anchor_does_not_choose_between_two_waiting_stock_sources(tmp_pat
     )
     for index in range(2):
         result = resolve_trade_deal(
-            _deal(
+            _stock_deal(
                 deal_id=f"stock-candidate-{index}",
                 symbol="3690.HK",
-                option_type=None,
-                side="buy",
-                position_effect=None,
                 contracts=500,
                 price=80,
-                strike=None,
-                multiplier=None,
-                expiration_ymd=None,
                 currency="HKD",
                 trade_time_ms=1790683025000 + index,
                 raw_payload={"deal_id": f"stock-candidate-{index}", "code": "HK.03690"},
@@ -2672,10 +2572,10 @@ def test_option_anchor_does_not_choose_between_two_waiting_stock_sources(tmp_pat
     assert option.status == "applied"
     assert not [row for row in repo.list_trade_events() if row.get("event_type") == "assignment"]
     retry = resolve_trade_deal(
-        _deal(
-            deal_id="stock-candidate-0", symbol="3690.HK", option_type=None,
-            side="buy", position_effect=None, contracts=500, price=80,
-            strike=None, multiplier=None, expiration_ymd=None, currency="HKD",
+        _stock_deal(
+            deal_id="stock-candidate-0", symbol="3690.HK",
+            contracts=500, price=80,
+            currency="HKD",
             trade_time_ms=1790683025000,
             raw_payload={"deal_id": "stock-candidate-0", "code": "HK.03690"},
         ), repo=repo, state={}, apply_changes=True,
@@ -2752,11 +2652,10 @@ def test_option_retry_keeps_partial_stock_pending_without_reassigning(tmp_path):
     assert resolve_trade_deal(option, repo=repo, state={}, apply_changes=True).status == "applied"
 
     def stock(index):
-        return _deal(
+        return _stock_deal(
             deal_id=f"partial-stock-retry-{index}", symbol="TIGR",
-            option_type=None, side="buy", position_effect=None,
-            contracts=100, price=6, strike=None, multiplier=None,
-            expiration_ymd=None, currency="USD", trade_time_ms=start + 2000 + index,
+            contracts=100, price=6,
+            trade_time_ms=start + 2000 + index,
             raw_payload={"deal_id": f"partial-stock-retry-{index}", "code": "US.TIGR"},
         )
 
@@ -2793,35 +2692,24 @@ def test_broker_assigned_stock_sale_keeps_assignment_physical_account(tmp_path):
         trade_time_ms=1790683024000,
         raw_payload={"deal_id": "physical-option", "code": "HK.03690"},
     )
-    stock = _deal(
+    stock = _stock_deal(
         deal_id="physical-stock",
         symbol="3690.HK",
-        option_type=None,
-        side="buy",
-        position_effect=None,
         contracts=500,
         price=80,
-        strike=None,
-        multiplier=None,
-        expiration_ymd=None,
         currency="HKD",
         trade_time_ms=1790683025000,
         raw_payload={"deal_id": "physical-stock", "code": "HK.03690"},
     )
     assert resolve_trade_deal(option, repo=repo, state={}, apply_changes=True).status == "applied"
     assert resolve_trade_deal(stock, repo=repo, state={}, apply_changes=True).status == "applied"
-    sale = _deal(
+    sale = _stock_deal(
         deal_id="wrong-physical-sale",
         futu_account_id="REAL_2",
         symbol="3690.HK",
-        option_type=None,
         side="sell",
-        position_effect=None,
         contracts=500,
         price=85,
-        strike=None,
-        multiplier=None,
-        expiration_ymd=None,
         currency="HKD",
         trade_time_ms=1790683125000,
         raw_payload={"deal_id": "wrong-physical-sale", "code": "HK.03690"},
@@ -2845,10 +2733,10 @@ def test_historical_stock_recovery_suppresses_new_lifecycle_outbox(tmp_path):
         currency="HKD", trade_time_ms=1790683024000,
         raw_payload={"deal_id": "suppressed-option", "code": "HK.03690"},
     )
-    stock = _deal(
-        deal_id="suppressed-stock", symbol="3690.HK", option_type=None,
-        side="buy", position_effect=None, contracts=500, price=80,
-        strike=None, multiplier=None, expiration_ymd=None, currency="HKD",
+    stock = _stock_deal(
+        deal_id="suppressed-stock", symbol="3690.HK",
+        contracts=500, price=80,
+        currency="HKD",
         trade_time_ms=1790683025000,
         raw_payload={"deal_id": "suppressed-stock", "code": "HK.03690"},
     )
@@ -3056,9 +2944,9 @@ def test_zero_close_uses_actual_multiplier_in_case_and_events(tmp_path, multipli
     assert resolve_trade_deal(deal, repo=repo, state={}, apply_changes=True).status == "applied"
     assert repo.list_trade_lifecycle_cases()[0]["multiplier"] == multiplier
     assert all(event["multiplier"] == multiplier for event in repo.list_trade_events())
-    stock = _deal(deal_id="actual-unit-stock", order_id="actual-unit-stock-order", symbol="TIGR",
-                  option_type=None, side="buy", position_effect=None, contracts=multiplier,
-                  price=6, strike=None, multiplier=None, expiration_ymd=None, currency="USD",
+    stock = _stock_deal(deal_id="actual-unit-stock", order_id="actual-unit-stock-order", symbol="TIGR",
+                  contracts=multiplier,
+                  price=6,
                   trade_time_ms=1779468500000, raw_payload={"deal_id": "actual-unit-stock", "code": "US.TIGR"})
     result = resolve_trade_deal(stock, repo=repo, state={}, apply_changes=True)
     assert (result.status, result.action) == ("applied", "assignment")
@@ -3306,9 +3194,9 @@ def test_lifecycle_context_read_failure_is_explicit(tmp_path, monkeypatch, apply
     def unavailable():
         raise failure
     monkeypatch.setattr(repo, "list_position_lots", unavailable)
-    stock = _deal(asset_type="stock", option_type=None, position_effect=None,
-        symbol="TIGR", side="buy", contracts=100, price=6, strike=None,
-        multiplier=None, expiration_ymd=None, currency="USD", trade_time_ms=1779468400000,
+    stock = _stock_deal(asset_type="stock",
+        symbol="TIGR", contracts=100, price=6,
+        trade_time_ms=1779468400000,
         execution_input={})
     with pytest.raises(Exception) as raised:
         resolve_trade_deal(stock, repo=repo, state={}, apply_changes=apply_changes)
@@ -3326,9 +3214,9 @@ def test_lifecycle_context_preserves_claim_loss_and_empty_lots(tmp_path, monkeyp
     from src.application.trades.inbox import TradePayloadClaimLost
 
     repo = ledger_repository.SQLiteOptionPositionsRepository(tmp_path / "ledger.sqlite3")
-    stock = _deal(asset_type="stock", option_type=None, position_effect=None,
-        symbol="TIGR", side="buy", contracts=100, price=6, strike=None,
-        multiplier=None, expiration_ymd=None, currency="USD", trade_time_ms=1779468400000,
+    stock = _stock_deal(asset_type="stock",
+        symbol="TIGR", contracts=100, price=6,
+        trade_time_ms=1779468400000,
         execution_input={})
     empty = resolve_trade_deal(stock, repo=repo, state={}, apply_changes=True)
     assert (empty.status, empty.reason) == ("skipped", "not_option_deal")

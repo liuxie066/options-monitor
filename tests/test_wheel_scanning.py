@@ -130,9 +130,7 @@ def test_unresolved_call_blocks_batch_cost_recommendation_despite_account_capaci
         option_context={"decision_snapshot_status": "trusted", "locked_shares_status": "available",
                         "locked_shares_by_symbol": {"NVDA": 300 if shares == 400 else 200}},
     )
-    scan = run_wheel_call_scan(model, _policy(), {"frames": {"NVDA": pd.DataFrame([phase2_opening_row(_call_row())])}},
-        {fact["symbol"]: fact for fact in facts}, {"exchange_rate_converter": _converter()},
-        decision_time_ms=int(AS_OF.timestamp() * 1000))
+    scan = _scan_call_rows(model, [phase2_opening_row(_call_row())], coverage_facts=facts)
     captured = finalize_wheel_capacity(account="lx", wheel_read_model=model, wheel_scan=scan,
         opening_call_candidates=[], coverage_facts=facts)
     assert sum(row["granted_contracts"] for row in captured["batches"]) == expected
@@ -148,10 +146,7 @@ def test_finalization_rechecks_unresolved_ownership_and_preserves_ordinary_cc_ca
         portfolio_context=cash_portfolio({"stocks_by_symbol": {"NVDA": {"shares": 400, "can_sell_qty": 400}}}),
         option_context={"decision_snapshot_status": "trusted", "locked_shares_status": "available",
                         "locked_shares_by_symbol": {"NVDA": 300}})
-    scan = run_wheel_call_scan(model, _policy(),
-        {"frames": {"NVDA": pd.DataFrame([phase2_opening_row(_call_row())])}},
-        {fact["symbol"]: fact for fact in facts}, {"exchange_rate_converter": _converter()},
-        decision_time_ms=int(AS_OF.timestamp() * 1000))
+    scan = _scan_call_rows(model, [phase2_opening_row(_call_row())], coverage_facts=facts)
     assert scan["capacity_claims"]
     assert scan["raw_candidates"]["stock-1"]
     model["batches"][0]["phase"] = "linkage_unresolved"
@@ -185,9 +180,7 @@ def test_ready_call_does_not_turn_unknown_or_occupied_capacity_into_executable_c
             "locked_shares_by_symbol": {"NVDA": 200},
             "locked_shares_unavailable_by_symbol": {"NVDA": "option_close_settlement_pending"} if kind == "settlement" else {}},
     ) if kind != "missing" else []
-    scan = run_wheel_call_scan(model, _policy(), {"frames": {"NVDA": pd.DataFrame([phase2_opening_row(_call_row())])}},
-        {fact["symbol"]: fact for fact in facts}, {"exchange_rate_converter": _converter()},
-        decision_time_ms=int(AS_OF.timestamp() * 1000))
+    scan = _scan_call_rows(model, [phase2_opening_row(_call_row())], coverage_facts=facts)
     captured = finalize_wheel_capacity(account="lx", wheel_read_model=model, wheel_scan=scan,
         opening_call_candidates=[], coverage_facts=facts)
     assert not any(row["final_candidate"] for row in captured["batches"])
@@ -241,9 +234,7 @@ def test_call_finalization_preserves_risk_and_intent_readiness(state):
         portfolio_context=cash_portfolio({"stocks_by_symbol": {"NVDA": {"shares": shares, "can_sell_qty": shares}}}),
         option_context={"decision_snapshot_status": "trusted", "locked_shares_status": "available",
             "locked_shares_by_symbol": {"NVDA": 200 if state != "own_intent" else 100}})
-    scan = run_wheel_call_scan(model, _policy(), {"frames": {"NVDA": pd.DataFrame([phase2_opening_row(_call_row())])}},
-        {fact["symbol"]: fact for fact in facts}, {"exchange_rate_converter": _converter()},
-        decision_time_ms=int(AS_OF.timestamp() * 1000))
+    scan = _scan_call_rows(model, [phase2_opening_row(_call_row())], coverage_facts=facts)
     captured = finalize_wheel_capacity(account="lx", wheel_read_model=model, wheel_scan=scan,
         opening_call_candidates=[{"symbol": "NVDA", "multiplier": 100, "max_new_contracts": 1}], coverage_facts=facts)
     batch = captured["batches"][0]
@@ -361,6 +352,15 @@ def _eligibility_model(direction: str, **overrides: object) -> dict:
     branch.update(overrides)
     model["wheel_branches"] = [branch]
     return model
+
+
+def _scan_call_rows(model, rows, *, coverage_facts=(), decision_time=AS_OF):
+    return run_wheel_call_scan(
+        model, _policy(), {"frames": {"NVDA": pd.DataFrame(rows)}},
+        {fact["symbol"]: fact for fact in coverage_facts},
+        {"exchange_rate_converter": _converter()},
+        decision_time_ms=int(decision_time.timestamp() * 1000),
+    )
 
 
 def _scan_eligibility_model(model: dict, direction: str) -> dict:
@@ -697,16 +697,7 @@ def test_wheel_call_currency_guard_reaches_final_capacity(
 
 def test_wheel_scan_reuses_frozen_call_universe_and_builds_one_claim(tmp_path: Path) -> None:
     row = phase2_opening_row(_call_row())
-    result = run_wheel_call_scan(
-        _read_model(),
-        _policy(),
-        {"frames": {"NVDA": pd.DataFrame([row])}},
-        {},
-        {
-            "exchange_rate_converter": _converter()
-        },
-        decision_time_ms=int(AS_OF.timestamp() * 1000),
-    )
+    result = _scan_call_rows(_read_model(), [row])
 
     assert result["scope_results"][0]["reason_code"] == "candidates_found"
     assert len(result["raw_candidates"]["stock-1"]) == 1
@@ -714,11 +705,7 @@ def test_wheel_scan_reuses_frozen_call_universe_and_builds_one_claim(tmp_path: P
 
     removed_model = _read_model()
     removed_model["batches"][0]["monitoring_gate"] = "disabled"
-    closed = run_wheel_call_scan(
-        removed_model, _policy(), {"frames": {"NVDA": pd.DataFrame([row])}}, {},
-        {"exchange_rate_converter": _converter()},
-        decision_time_ms=int(AS_OF.timestamp() * 1000),
-    )
+    closed = _scan_call_rows(removed_model, [row])
     assert not closed["raw_candidates"].get("stock-1")
 
     captured = finalize_wheel_capacity(
@@ -807,16 +794,7 @@ def test_wheel_scan_uses_decision_time_and_ignores_ineligible_sibling() -> None:
         "opening_contract_reason_codes": ["option_no_current_bid"],
     }
 
-    result = run_wheel_call_scan(
-        model,
-        _policy(),
-        {"frames": {"NVDA": pd.DataFrame([valid, ineligible])}},
-        {},
-        {
-            "exchange_rate_converter": _converter()
-        },
-        decision_time_ms=int((AS_OF + timedelta(minutes=1)).timestamp() * 1000),
-    )
+    result = _scan_call_rows(model, [valid, ineligible], decision_time=AS_OF + timedelta(minutes=1))
 
     decision = result["calculation_decisions"][0]
     reject = decision["opening_decision"]["rejects"][0]
@@ -833,8 +811,7 @@ def test_no_bid_evidence_is_rechecked_at_wheel_decision_time(age, expected, stal
         opening_contract_reason_codes=["option_no_current_bid", "option_ask_missing_or_invalid"],
         snapshot_received_at_utc=AS_OF.isoformat(), spot_observed_at_utc=AS_OF.isoformat()))
     row[stale_field] = (AS_OF - timedelta(seconds=age)).isoformat()
-    scan = run_wheel_call_scan(_read_model(), _policy(), {"frames": {"NVDA": pd.DataFrame([row])}}, {},
-        {"exchange_rate_converter": _converter()}, decision_time_ms=int(AS_OF.timestamp() * 1000))
+    scan = _scan_call_rows(_read_model(), [row])
     assert scan["scope_results"][0]["reason_code"] == expected
 
 
@@ -1074,16 +1051,7 @@ def test_wheel_scan_marks_missing_candidate_evidence_unavailable(
 ) -> None:
     row = phase2_opening_row(_call_row())
     row[missing_field] = None
-    result = run_wheel_call_scan(
-        _read_model(),
-        _policy(),
-        {"frames": {"NVDA": pd.DataFrame([row])}},
-        {},
-        {
-            "exchange_rate_converter": _converter()
-        },
-        decision_time_ms=int(AS_OF.timestamp() * 1000),
-    )
+    result = _scan_call_rows(_read_model(), [row])
 
     assert result["scope_results"][0]["status"] == "unavailable"
     assert result["scope_results"][0]["reason_code"] == "data_unavailable"
@@ -1092,16 +1060,7 @@ def test_wheel_scan_marks_missing_candidate_evidence_unavailable(
 def test_wheel_scan_preserves_partial_data_when_another_candidate_is_valid() -> None:
     valid = phase2_opening_row(_call_row())
     unavailable = {**valid, "contract_symbol": "NVDA-CALL-115", "bid": None}
-    result = run_wheel_call_scan(
-        _read_model(),
-        _policy(),
-        {"frames": {"NVDA": pd.DataFrame([valid, unavailable])}},
-        {},
-        {
-            "exchange_rate_converter": _converter()
-        },
-        decision_time_ms=int(AS_OF.timestamp() * 1000),
-    )
+    result = _scan_call_rows(_read_model(), [valid, unavailable])
 
     assert len(result["raw_candidates"]["stock-1"]) == 1
     assert result["scope_results"][0]["status"] == "completed"

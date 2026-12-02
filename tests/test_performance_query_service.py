@@ -4,6 +4,7 @@ from contextlib import contextmanager
 from dataclasses import replace
 from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, HTTPServer
+from io import BytesIO
 import json
 from pathlib import Path
 import socket
@@ -355,40 +356,27 @@ def test_client_rejects_bad_envelopes_and_redirects(body, status):
         assert exc.value.details["reason_codes"] == ["service_protocol_invalid"]
 
 
-def _execute_service_page(monkeypatch, data, *, view, payload=None, direct=False):
-    request_payload = {**QUERY, **(payload or {})}
-    if view is not None:
-        request_payload["view"] = view
+def _service_page_response(monkeypatch, data, request_payload, *, token, allow_nan, direct=False):
     origin = "http://127.0.0.1:1"
-    raw = json.dumps({
-        "schema_version": client.API_VERSION, "ok": True,
-        "data": data, "meta": {}, "warnings": [],
-    }).encode()
+    envelope = {"schema_version": client.API_VERSION, "ok": True,
+                "data": data, "meta": {}, "warnings": []}
+    raw = json.dumps(envelope, allow_nan=allow_nan).encode("utf-8")
     requests, local_reads = [], []
 
-    class Response:
+    class Response(BytesIO):
         code = 200
-
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *args):
-            return False
-
-        def read(self, limit):
-            return raw[:limit]
 
     class Opener:
         def open(self, request, *, timeout):
             requests.append((request, timeout))
-            return Response()
+            return Response(raw)
 
     def forbidden_local_read(*args, **kwargs):
         local_reads.append((args, kwargs))
         raise AssertionError("service response must not fall back to local report dependencies")
 
     monkeypatch.setenv("OM_PERFORMANCE_SERVICE_URL", origin)
-    monkeypatch.setenv("OM_PERFORMANCE_SERVICE_TOKEN", TOKEN)
+    monkeypatch.setenv("OM_PERFORMANCE_SERVICE_TOKEN", token)
     monkeypatch.setattr(client, "build_opener", lambda *handlers: Opener())
     for name in (
         "load_runtime_config", "resolve_public_data_config_path",
@@ -396,18 +384,34 @@ def _execute_service_page(monkeypatch, data, *, view, payload=None, direct=False
     ):
         monkeypatch.setattr(positions, name, forbidden_local_read)
     response = (
-        client.query_option_performance(request_payload, url=origin, token=TOKEN)
+        client.query_option_performance(request_payload, url=origin, token=token)
         if direct else execute_tool("option_performance_report", request_payload)
     )
-    assert len(requests) == 1
+    evidence = json.dumps({
+        "input": request_payload, "http_status": 200, "wire_envelope": envelope,
+        "public_output": response, "local_calls": [True for _ in local_reads],
+        "transport_calls": [{"url": request.full_url, "method": request.get_method(),
+                             "payload": json.loads(request.data), "timeout": timeout}
+                            for request, timeout in requests],
+    }, ensure_ascii=False, sort_keys=True)
+    assert local_reads == [], evidence
+    assert len(requests) == 1, evidence
     request, timeout = requests[0]
-    assert request.full_url == origin + client.QUERY_PATH
-    assert request.get_method() == "POST"
-    assert request.get_header("Authorization") == "Bearer " + TOKEN
-    assert timeout == client.CLIENT_TIMEOUT_SECONDS
-    assert json.loads(request.data) == request_payload
-    assert local_reads == []
-    return response
+    assert request.full_url == origin + client.QUERY_PATH, evidence
+    assert request.get_method() == "POST", evidence
+    assert request.get_header("Authorization") == "Bearer " + token, evidence
+    assert timeout == client.CLIENT_TIMEOUT_SECONDS, evidence
+    assert json.loads(request.data) == request_payload, evidence
+    return response, evidence
+
+
+def _execute_service_page(monkeypatch, data, *, view, payload=None, direct=False):
+    request_payload = {**QUERY, **(payload or {})}
+    if view is not None:
+        request_payload["view"] = view
+    return _service_page_response(
+        monkeypatch, data, request_payload, token=TOKEN, allow_nan=True, direct=direct,
+    )[0]
 
 
 @pytest.mark.parametrize("view", ["rows", "summary", "breakdowns"])
@@ -726,57 +730,11 @@ def _service_business_page(payload):
 
 
 def _service_business_page_execute(monkeypatch, wire_data, *, payload=None):
-    """Keep the public route real and record any forbidden local fallback."""
-    from io import BytesIO
-    from src.application.tool_execution import execute_tool
-
     if payload is None:
         payload = {**QUERY, **({"view": wire_data["view"]} if "view" in wire_data else {})}
-    local_calls = []
-
-    def forbidden_local_read(*args, **kwargs):
-        local_calls.append(True)
-        raise AssertionError("Service mode must not read local configuration or ledger data")
-
-    for name in ("load_runtime_config", "open_performance_query_ledger_from_data_config", "build_option_period_performance"):
-        monkeypatch.setattr(positions, name, forbidden_local_read)
-    envelope = {
-        "schema_version": client.API_VERSION,
-        "ok": True,
-        "data": wire_data,
-        "meta": {},
-        "warnings": [],
-    }
-    raw = json.dumps(envelope, allow_nan=False).encode("utf-8")
-    requests = []
-
-    class Response(BytesIO):
-        code = 200
-
-    class Opener:
-        def open(self, request, *, timeout):
-            requests.append({
-                "url": request.full_url,
-                "method": request.get_method(),
-                "payload": json.loads(request.data),
-                "timeout": timeout,
-            })
-            return Response(raw)
-
-    monkeypatch.setenv("OM_PERFORMANCE_SERVICE_URL", "http://127.0.0.1:1")
-    monkeypatch.setenv("OM_PERFORMANCE_SERVICE_TOKEN", "synthetic-performance-token")
-    monkeypatch.setattr(client, "build_opener", lambda *args: Opener())
-    result = execute_tool("option_performance_report", payload)
-    evidence = json.dumps({
-        "input": payload, "http_status": 200, "wire_envelope": envelope,
-        "public_output": result, "transport_calls": requests, "local_calls": local_calls,
-    }, ensure_ascii=False, sort_keys=True)
-    assert local_calls == [], evidence
-    assert requests == [{
-        "url": "http://127.0.0.1:1" + client.QUERY_PATH,
-        "method": "POST", "payload": payload, "timeout": client.CLIENT_TIMEOUT_SECONDS,
-    }], evidence
-    return result, evidence
+    return _service_page_response(
+        monkeypatch, wire_data, payload, token="synthetic-performance-token", allow_nan=False,
+    )
 
 
 @pytest.mark.parametrize("view", [None, "rows", "summary", "breakdowns"])
@@ -805,8 +763,7 @@ def test_service_business_page_accepts_valid_empty_pages(monkeypatch, view, vari
     assert result["data"] == expected, evidence
     assert result["warnings"] == [] and result["meta"] == {}, evidence
     if view in {None, "summary"}:
-        if variant != "older-body":
-            assert result["data"]["terminated_option_net_income"]["cny_total"]["amount"] == 0, evidence
+        assert result["data"]["terminated_option_net_income"]["cny_total"]["amount"] == 0, evidence
         assert all(rows == [] for rows in result["data"]["breakdowns"].values()), evidence
     else:
         assert result["data"]["rows"] == [], evidence

@@ -16,10 +16,8 @@ import src.application.ledger.manual_trades as ledger_manual_trades
 import src.application.ledger.repository as ledger_repository
 
 
-def _repo_with_open_event(tmp_path: Path):
-
-    repo = ledger_repository.SQLiteOptionPositionsRepository(tmp_path / "option_positions.sqlite3")
-    ledger_manual_trades.persist_manual_open_event(
+def _seed_hk_put(repo, *, premium_per_share: float = 3.93, opened_at_ms: int = 1000):
+    return ledger_manual_trades.persist_manual_open_event(
         repo,
         broker="富途",
         account="lx",
@@ -31,9 +29,15 @@ def _repo_with_open_event(tmp_path: Path):
         strike=480.0,
         multiplier=100,
         expiration_ymd="2026-04-29",
-        premium_per_share=3.93,
-        opened_at_ms=1000,
+        premium_per_share=premium_per_share,
+        opened_at_ms=opened_at_ms,
     )
+
+
+def _repo_with_open_event(tmp_path: Path):
+
+    repo = ledger_repository.SQLiteOptionPositionsRepository(tmp_path / "option_positions.sqlite3")
+    _seed_hk_put(repo)
     event_id = repo.list_trade_events()[0]["event_id"]
     return repo, event_id
 
@@ -241,9 +245,9 @@ def _open_event_cli(monkeypatch, tmp_path: Path):
     return cli, repo, event_id
 
 
-def _persist_manual_close(repo, *, lot) -> None:
+def _persist_manual_close(repo, *, lot):
     """Close ``lot`` through the manual close path with this module's default terms."""
-    ledger_manual_trades.persist_manual_close_event(
+    return ledger_manual_trades.persist_manual_close_event(
         repo,
         lot_id=lot["record_id"],
         fields=lot["fields"],
@@ -1412,31 +1416,9 @@ def test_trade_events_repair_close_record_id_updates_canonical_target_lot(monkey
     import src.interfaces.cli.trade_events as cli
 
     repo, _event_id = _repo_with_open_event(tmp_path)
-    ledger_manual_trades.persist_manual_open_event(
-        repo,
-        broker="富途",
-        account="lx",
-        symbol="0700.HK",
-        option_type="put",
-        side="short",
-        contracts=1,
-        currency="HKD",
-        strike=480.0,
-        multiplier=100,
-        expiration_ymd="2026-04-29",
-        premium_per_share=4.0,
-        opened_at_ms=1100,
-    )
+    _seed_hk_put(repo, premium_per_share=4.0, opened_at_ms=1100)
     first_lot, second_lot = repo.list_position_lots()
-    close_result = ledger_manual_trades.persist_manual_close_event(
-        repo,
-        lot_id=first_lot["record_id"],
-        fields=first_lot["fields"],
-        contracts_to_close=1,
-        close_price=1.2,
-        close_reason="manual_buy_to_close",
-        as_of_ms=2000,
-    )
+    close_result = _persist_manual_close(repo, lot=first_lot)
     monkeypatch.setattr(cli, "resolve_option_positions_repo", lambda **_kwargs: (tmp_path / "data.json", repo))
 
     assert cli.main([
@@ -1466,15 +1448,7 @@ def test_trade_events_repair_allows_open_when_downstream_close_was_canonical_voi
 
     repo, event_id = _repo_with_open_event(tmp_path)
     lot = repo.list_position_lots()[0]
-    close_result = ledger_manual_trades.persist_manual_close_event(
-        repo,
-        lot_id=lot["record_id"],
-        fields=lot["fields"],
-        contracts_to_close=1,
-        close_price=1.2,
-        close_reason="manual_buy_to_close",
-        as_of_ms=2000,
-    )
+    close_result = _persist_manual_close(repo, lot=lot)
     _append_canonical_void_event(
         repo,
         target_event_id=str(close_result.event_id),
@@ -1888,21 +1862,7 @@ def test_trade_events_replay_apply_ignores_deprecated_sqlite_path(monkeypatch, t
         encoding="utf-8",
     )
     repo = ledger_bootstrap.load_option_positions_repo(data_config)
-    ledger_manual_trades.persist_manual_open_event(
-        repo,
-        broker="富途",
-        account="lx",
-        symbol="0700.HK",
-        option_type="put",
-        side="short",
-        contracts=1,
-        currency="HKD",
-        strike=480.0,
-        multiplier=100,
-        expiration_ymd="2026-04-29",
-        premium_per_share=3.93,
-        opened_at_ms=1000,
-    )
+    _seed_hk_put(repo)
     monkeypatch.setattr(cli, "resolve_option_positions_repo", lambda **_kwargs: (data_config, repo))
 
     assert cli.main(["replay", "--apply", "--format", "json"]) == 0
@@ -1923,21 +1883,7 @@ def test_trade_events_replay_accepts_explicit_runtime_root(tmp_path: Path, capsy
     repo = ledger_repository.SQLiteOptionPositionsRepository(
         runtime_root / "output_shared" / "state" / "option_positions.sqlite3"
     )
-    ledger_manual_trades.persist_manual_open_event(
-        repo,
-        broker="富途",
-        account="lx",
-        symbol="0700.HK",
-        option_type="put",
-        side="short",
-        contracts=1,
-        currency="HKD",
-        strike=480.0,
-        multiplier=100,
-        expiration_ymd="2026-04-29",
-        premium_per_share=3.93,
-        opened_at_ms=1000,
-    )
+    _seed_hk_put(repo)
 
     assert cli.main([
         "--data-config",
@@ -1966,21 +1912,7 @@ def test_trade_events_repair_apply_outputs_explicit_runtime_root_store(tmp_path:
     repo = ledger_repository.SQLiteOptionPositionsRepository(
         runtime_root / "output_shared" / "state" / "option_positions.sqlite3"
     )
-    ledger_manual_trades.persist_manual_open_event(
-        repo,
-        broker="富途",
-        account="lx",
-        symbol="0700.HK",
-        option_type="put",
-        side="short",
-        contracts=1,
-        currency="HKD",
-        strike=480.0,
-        multiplier=100,
-        expiration_ymd="2026-04-29",
-        premium_per_share=3.93,
-        opened_at_ms=1000,
-    )
+    _seed_hk_put(repo)
     event_id = str(repo.list_trade_events()[0]["event_id"])
     from src.application.trades.review import preview_repair_trade_event
     expected_hash = preview_repair_trade_event(

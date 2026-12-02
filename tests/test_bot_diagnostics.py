@@ -167,81 +167,36 @@ def test_llm_check_reports_ready_custom_openai_compatible_endpoint(tmp_path: Pat
     assert checks["live_probe"]["status"] == "skipped"
 
 
-def test_llm_check_reports_ready_deepseek_endpoint(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    "provider,base_url,model,api_key_env",
+    [
+        ("deepseek", "https://api.deepseek.com", "deepseek-v4-flash", "DEEPSEEK_API_KEY"),
+        ("kimi", "https://api.moonshot.ai/v1", "kimi-k2.7-code", "MOONSHOT_API_KEY"),
+        ("kimi-code", "https://api.kimi.com/coding/v1", "kimi-for-coding", "KIMI_API_KEY"),
+    ],
+    ids=["deepseek", "kimi", "kimi-code"],
+)
+def test_llm_check_reports_ready_chat_completions_endpoint(
+    tmp_path: Path, provider, base_url, model, api_key_env,
+) -> None:
     out = _check_llm(
         tmp_path,
-        _bot_config(
-            llm=_llm(
-                provider="deepseek",
-                base_url="https://api.deepseek.com",
-                model="deepseek-v4-flash",
-                api_key_env="DEEPSEEK_API_KEY",
-            )
-        ),
-        env_file=_write_env(tmp_path, "DEEPSEEK_API_KEY=sk-test\n"),
+        _bot_config(llm=_llm(provider=provider, base_url=base_url, model=model, api_key_env=api_key_env)),
+        env_file=_write_env(tmp_path, f"{api_key_env}=sk-test\n"),
     )
 
+    endpoint = f"{base_url}/chat/completions"
     assert out["summary"]["ok"] is True
     assert out["summary"]["status"] == "ready"
-    assert out["llm"]["endpoint_url"] == "https://api.deepseek.com/chat/completions"
+    assert out["llm"]["endpoint_url"] == endpoint
     assert out["llm"]["responses_url"] is None
-    assert out["llm"]["chat_completions_url"] == "https://api.deepseek.com/chat/completions"
+    assert out["llm"]["chat_completions_url"] == endpoint
     assert out["llm"]["api_key_configured"] is True
     assert out["llm"]["api_key_source"] == "environment_compatibility"
     checks = {item["name"]: item for item in out["checks"]}
-    assert checks["provider"]["value"] == "deepseek"
-    assert checks["base_url"]["value"]["endpoint_url"] == "https://api.deepseek.com/chat/completions"
+    assert checks["provider"]["value"] == provider
+    assert checks["base_url"]["value"]["endpoint_url"] == endpoint
     assert checks["live_probe"]["status"] == "skipped"
-
-
-def test_llm_check_reports_ready_kimi_endpoint(tmp_path: Path) -> None:
-    out = _check_llm(
-        tmp_path,
-        _bot_config(
-            llm=_llm(
-                provider="kimi",
-                base_url="https://api.moonshot.ai/v1",
-                model="kimi-k2.7-code",
-                api_key_env="MOONSHOT_API_KEY",
-            )
-        ),
-        env_file=_write_env(tmp_path, "MOONSHOT_API_KEY=sk-test\n"),
-    )
-
-    assert out["summary"]["ok"] is True
-    assert out["summary"]["status"] == "ready"
-    assert out["llm"]["endpoint_url"] == "https://api.moonshot.ai/v1/chat/completions"
-    assert out["llm"]["responses_url"] is None
-    assert out["llm"]["chat_completions_url"] == "https://api.moonshot.ai/v1/chat/completions"
-    assert out["llm"]["api_key_configured"] is True
-    checks = {item["name"]: item for item in out["checks"]}
-    assert checks["provider"]["value"] == "kimi"
-    assert checks["base_url"]["value"]["endpoint_url"] == "https://api.moonshot.ai/v1/chat/completions"
-
-
-def test_llm_check_reports_ready_kimi_code_endpoint(tmp_path: Path) -> None:
-    out = _check_llm(
-        tmp_path,
-        _bot_config(
-            llm=_llm(
-                provider="kimi-code",
-                base_url="https://api.kimi.com/coding/v1",
-                model="kimi-for-coding",
-                api_key_env="KIMI_API_KEY",
-            )
-        ),
-        env_file=_write_env(tmp_path, "KIMI_API_KEY=sk-test\n"),
-    )
-
-    assert out["summary"]["ok"] is True
-    assert out["summary"]["status"] == "ready"
-    assert out["llm"]["endpoint_url"] == "https://api.kimi.com/coding/v1/chat/completions"
-    assert out["llm"]["responses_url"] is None
-    assert out["llm"]["chat_completions_url"] == "https://api.kimi.com/coding/v1/chat/completions"
-    assert out["llm"]["api_key_configured"] is True
-    checks = {item["name"]: item for item in out["checks"]}
-    assert checks["provider"]["value"] == "kimi-code"
-    assert checks["base_url"]["value"]["endpoint_url"] == "https://api.kimi.com/coding/v1/chat/completions"
 
 
 def test_llm_check_live_probe_skips_removed_provider_planner(tmp_path: Path) -> None:

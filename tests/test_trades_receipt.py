@@ -358,74 +358,52 @@ def test_receipt_decision_defaults_send_unresolved_and_failed() -> None:
         assert out == {"should_send": True, "reason": status}
 
 
-def test_receipt_decision_skips_repeated_confirmed_unresolved() -> None:
+@pytest.mark.parametrize(
+    "bucket,status,result,receipt,expected",
+    [
+        pytest.param(
+            "unresolved_deal_ids", "unresolved",
+            {"status": "unresolved", "reason": "waiting_settlement_evidence"},
+            {"status": "sent", "delivery_confirmed": True},
+            {"should_send": False, "reason": "skipped_unresolved_already_notified"},
+            id="unresolved-confirmed",
+        ),
+        pytest.param(
+            "unresolved_deal_ids", "unresolved",
+            {"status": "unresolved", "reason": "waiting_settlement_evidence"},
+            {"status": "failed", "delivery_confirmed": False},
+            {"should_send": True, "reason": "unresolved_retry_unconfirmed_receipt"},
+            id="unresolved-failed",
+        ),
+        pytest.param(
+            "processed_deal_ids", "applied",
+            {"status": "skipped", "reason": "duplicate_deal_id"},
+            {"status": "sent", "delivery_confirmed": True},
+            {"should_send": False, "reason": "skipped_duplicate"},
+            id="duplicate-confirmed",
+        ),
+        pytest.param(
+            "processed_deal_ids", "applied",
+            {"status": "skipped", "reason": "duplicate_deal_id"},
+            {"status": "failed", "delivery_confirmed": False},
+            {"should_send": True, "reason": "duplicate_retry_unconfirmed_receipt"},
+            id="duplicate-failed",
+        ),
+    ],
+)
+def test_receipt_decision_respects_prior_delivery(bucket, status, result, receipt, expected) -> None:
     out = _receipt_decision(
-        state={
-            "unresolved_deal_ids": {
-                "deal-1": {
-                    "status": "unresolved",
-                    "receipt": {"status": "sent", "delivery_confirmed": True},
-                }
-            }
-        },
-        result={"status": "unresolved", "reason": "waiting_settlement_evidence"},
+        state={bucket: {"deal-1": {"status": status, "receipt": receipt}}},
+        result=result,
     )
 
-    assert out == {"should_send": False, "reason": "skipped_unresolved_already_notified"}
-
-
-def test_receipt_decision_retries_unconfirmed_unresolved() -> None:
-    out = _receipt_decision(
-        state={
-            "unresolved_deal_ids": {
-                "deal-1": {
-                    "status": "unresolved",
-                    "receipt": {"status": "failed", "delivery_confirmed": False},
-                }
-            }
-        },
-        result={"status": "unresolved", "reason": "waiting_settlement_evidence"},
-    )
-
-    assert out == {"should_send": True, "reason": "unresolved_retry_unconfirmed_receipt"}
+    assert out == expected
 
 
 def test_receipt_decision_skips_dry_run() -> None:
     out = _receipt_decision(apply_changes=False, result={"status": "dry_run", "reason": "preview_open"})
 
     assert out == {"should_send": False, "reason": "skipped_dry_run"}
-
-
-def test_receipt_decision_skips_confirmed_duplicate_by_default() -> None:
-    out = _receipt_decision(
-        state={
-            "processed_deal_ids": {
-                "deal-1": {
-                    "status": "applied",
-                    "receipt": {"status": "sent", "delivery_confirmed": True},
-                }
-            }
-        },
-        result={"status": "skipped", "reason": "duplicate_deal_id"},
-    )
-
-    assert out == {"should_send": False, "reason": "skipped_duplicate"}
-
-
-def test_receipt_decision_retries_explicit_failed_duplicate() -> None:
-    out = _receipt_decision(
-        state={
-            "processed_deal_ids": {
-                "deal-1": {
-                    "status": "applied",
-                    "receipt": {"status": "failed", "delivery_confirmed": False},
-                }
-            }
-        },
-        result={"status": "skipped", "reason": "duplicate_deal_id"},
-    )
-
-    assert out == {"should_send": True, "reason": "duplicate_retry_unconfirmed_receipt"}
 
 
 def test_trade_receipt_does_not_resend_provider_unconfirmed_duplicate(

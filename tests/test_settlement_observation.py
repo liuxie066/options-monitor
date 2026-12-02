@@ -77,6 +77,19 @@ EXPIRATION_YMD = "2026-08-21"
 OPTION_CODE = "US.NVDA260821P100000"
 
 
+def _fail_attempt_audit_inserts(repo, trigger_name: str, message: str) -> None:
+    with repo._connect() as conn:
+        conn.execute(
+            f"""
+            CREATE TRIGGER {trigger_name}
+            BEFORE INSERT ON trade_lifecycle_attempt_audits
+            BEGIN
+              SELECT RAISE(ABORT, '{message}');
+            END
+            """
+        )
+
+
 def _calendar_rows() -> list[dict[str, str]]:
     start = date(2026, 8, 20)
     end = date(2026, 9, 4)
@@ -2397,16 +2410,7 @@ def test_unresolved_polled_attempt_rolls_back_direct_and_observation(
         )
     )
     evidence_before = repo.list_trade_lifecycle_evidence(case_id=case_id)
-    with repo._connect() as conn:  # noqa: SLF001 - atomic rollback fixture
-        conn.execute(
-            """
-            CREATE TRIGGER injected_polled_attempt_audit_failure
-            BEFORE INSERT ON trade_lifecycle_attempt_audits
-            BEGIN
-              SELECT RAISE(ABORT, 'injected polled audit failure');
-            END
-            """
-        )
+    _fail_attempt_audit_inserts(repo, "injected_polled_attempt_audit_failure", "injected polled audit failure")
 
     with pytest.raises(
         sqlite3.IntegrityError,
@@ -3321,16 +3325,7 @@ def test_terminal_owner_rolls_back_business_when_audit_append_fails(
             case_id=case_id
         ),
     }
-    with repo._connect() as conn:  # noqa: SLF001 - focused crash contract
-        conn.execute(
-            """
-            CREATE TRIGGER injected_terminal_owner_audit_failure
-            BEFORE INSERT ON trade_lifecycle_attempt_audits
-            BEGIN
-              SELECT RAISE(ABORT, 'injected terminal audit failure');
-            END
-            """
-        )
+    _fail_attempt_audit_inserts(repo, "injected_terminal_owner_audit_failure", "injected terminal audit failure")
 
     with pytest.raises(
         sqlite3.IntegrityError,
@@ -3515,16 +3510,7 @@ def test_issue_business_and_sidecar_roll_back_together_on_audit_failure(
     case_before = repo.get_trade_lifecycle_case(case_id)
     evidence_before = repo.list_trade_lifecycle_evidence(case_id=case_id)
     outbox_before = repo.list_trade_lifecycle_notifications(case_id=case_id)
-    with repo._connect() as conn:  # noqa: SLF001 - focused crash contract
-        conn.execute(
-            """
-            CREATE TRIGGER injected_owner_audit_failure
-            BEFORE INSERT ON trade_lifecycle_attempt_audits
-            BEGIN
-              SELECT RAISE(ABORT, 'injected owner audit failure');
-            END
-            """
-        )
+    _fail_attempt_audit_inserts(repo, "injected_owner_audit_failure", "injected owner audit failure")
 
     try:
         with pytest.raises(

@@ -307,16 +307,32 @@ def test_yaml_wheel_rejects_unknown_field(tmp_path: Path) -> None:
         )
 
 
-def test_yaml_config_rejects_retired_ai_decision_advice_at_root(
-    tmp_path: Path,
-) -> None:
-    config_path = _write_yaml(
-        tmp_path / "config.yaml",
-        _minimal_yaml()
-        + """\
+@pytest.mark.parametrize(
+    ("extra_yaml", "expected_message"),
+    [
+        (
+            """\
 ai_decision_advice:
   enabled: false
 """,
+            "CONFIG_ERROR: config.yaml.ai_decision_advice is retired and must be removed",
+        ),
+        (
+            """\
+ai_decision_advise:
+  enabled: true
+""",
+            "CONFIG_ERROR: config.yaml.ai_decision_advise is not supported in config.yaml",
+        ),
+    ],
+    ids=["retired_root_key", "nearby_unknown_key"],
+)
+def test_yaml_config_rejects_root_ai_advice_keys(
+    tmp_path: Path, extra_yaml: str, expected_message: str,
+) -> None:
+    config_path = _write_yaml(
+        tmp_path / "config.yaml",
+        _minimal_yaml() + extra_yaml,
     )
 
     with pytest.raises(AgentToolError) as exc_info:
@@ -326,10 +342,7 @@ ai_decision_advice:
             config_path=config_path,
         )
 
-    assert (
-        str(exc_info.value)
-        == "CONFIG_ERROR: config.yaml.ai_decision_advice is retired and must be removed"
-    )
+    assert str(exc_info.value) == expected_message
 
 
 @pytest.mark.parametrize("market", ("us", "hk"))
@@ -358,31 +371,6 @@ def test_yaml_config_rejects_retired_ai_decision_advice_in_market(
     assert (
         str(exc_info.value)
         == f"CONFIG_ERROR: markets.{market}.ai_decision_advice is retired and must be removed"
-    )
-
-
-def test_yaml_config_keeps_generic_error_for_nearby_unknown_ai_key(
-    tmp_path: Path,
-) -> None:
-    config_path = _write_yaml(
-        tmp_path / "config.yaml",
-        _minimal_yaml()
-        + """\
-ai_decision_advise:
-  enabled: true
-""",
-    )
-
-    with pytest.raises(AgentToolError) as exc_info:
-        resolve_yaml_runtime_config(
-            repo_root=REPO_ROOT,
-            market="us",
-            config_path=config_path,
-        )
-
-    assert (
-        str(exc_info.value)
-        == "CONFIG_ERROR: config.yaml.ai_decision_advise is not supported in config.yaml"
     )
 
 
@@ -752,43 +740,75 @@ markets:
 
 @pytest.mark.parametrize(
     ("section", "expected"),
-    (
-        (
-            """\
-notifications:
-  providre: feishu_app
-  target: wechat:ops
-""",
-            "notifications contains unsupported keys: providre",
+    [
+        pytest.param(
+            'notifications:\n  providre: feishu_app\n  target: wechat:ops\n\n',
+            'notifications contains unsupported keys: providre',
+            id='unsafe_control_plane_values-1',
         ),
-        (
-            """\
-notifications:
-  provider: wechat_clawbot
-  target: wechat:ops
-  bot_token: plaintext-secret
-""",
-            "notifications.bot_token must not contain inline secret material",
+        pytest.param(
+            'notifications:\n  provider: wechat_clawbot\n  target: wechat:ops\n  bot_token: plaintext-secret\n\n',
+            'notifications.bot_token must not contain inline secret material',
+            id='unsafe_control_plane_values-2',
         ),
-        (
-            """\
-watchdog:
-  retry_enabled: "false"
-""",
-            "watchdog.retry_enabled must be a boolean",
+        pytest.param(
+            'watchdog:\n  retry_enabled: "false"\n\n',
+            'watchdog.retry_enabled must be a boolean',
+            id='unsafe_control_plane_values-3',
         ),
-    ),
+        pytest.param(
+            'features:\n  combo_yield: true\n',
+            'not a global feature switch',
+            id='global_combo_yield_switch',
+        ),
+        pytest.param(
+            'writes:\n  feishu: true\n',
+            'is not a config.yaml field',
+            id='write_gates',
+        ),
+        pytest.param(
+            'trade_intake:\n  mode: apply\n',
+            'trade_intake\\.mode is not supported',
+            id='trade_intake_write_policy',
+        ),
+        pytest.param(
+            'trade_intake:\n  settlement_observation:\n    enabled: "false"\n',
+            'settlement_observation',
+            id='invalid_settlement_observation-1',
+        ),
+        pytest.param(
+            'trade_intake:\n  settlement_observation:\n    enabled: true\n    retry_policy: custom\n',
+            'settlement_observation',
+            id='invalid_settlement_observation-2',
+        ),
+        pytest.param(
+            'trade_intake:\n  combo_reconciliation:\n    default_mode: observe\n    accounts: {}\n',
+            'is not supported',
+            id='invalid_combo_reconciliation-1',
+        ),
+        pytest.param(
+            'trade_intake:\n  combo_reconciliation:\n    accounts:\n      LX: confirm\n',
+            'account labels must be lowercase',
+            id='invalid_combo_reconciliation-2',
+        ),
+        pytest.param(
+            'trade_intake:\n  combo_reconciliation:\n    accounts:\n      unknown: confirm\n',
+            'is not a configured account',
+            id='invalid_combo_reconciliation-3',
+        ),
+        pytest.param(
+            'trade_intake:\n  holdings_sync:\n    enabled: "true"\n',
+            'holdings_sync.enabled must be a boolean',
+            id='invalid_trade_intake_holdings_sync',
+        ),
+    ],
 )
 def test_yaml_config_rejects_unsafe_control_plane_values(
-    tmp_path: Path,
-    section: str,
-    expected: str,
+    tmp_path: Path, section: str, expected: str,
 ) -> None:
     config_path = _write_yaml(
         tmp_path / "config.yaml",
-        _FUTU_ACCOUNTS_YAML
-        + f"""\
-{section}
+        _FUTU_ACCOUNTS_YAML + section + """\
 markets:
   us:
     accounts: [lx]
@@ -1625,60 +1645,6 @@ def test_yaml_config_rejects_tabs(tmp_path: Path) -> None:
         resolve_yaml_runtime_config(repo_root=REPO_ROOT, market="us", config_path=config_path)
 
 
-def test_yaml_config_rejects_global_combo_yield_switch(tmp_path: Path) -> None:
-    config_path = _write_yaml(
-        tmp_path / "config.yaml",
-        _FUTU_ACCOUNTS_YAML
-        + """\
-features:
-  combo_yield: true
-markets:
-  us:
-    accounts: [lx]
-    symbols: [NVDA]
-""",
-    )
-
-    with pytest.raises(AgentToolError, match="not a global feature switch"):
-        resolve_yaml_runtime_config(repo_root=REPO_ROOT, market="us", config_path=config_path)
-
-
-def test_yaml_config_rejects_write_gates(tmp_path: Path) -> None:
-    config_path = _write_yaml(
-        tmp_path / "config.yaml",
-        _FUTU_ACCOUNTS_YAML
-        + """\
-writes:
-  feishu: true
-markets:
-  us:
-    accounts: [lx]
-    symbols: [NVDA]
-""",
-    )
-
-    with pytest.raises(AgentToolError, match="is not a config.yaml field"):
-        resolve_yaml_runtime_config(repo_root=REPO_ROOT, market="us", config_path=config_path)
-
-
-def test_yaml_config_rejects_trade_intake_write_policy(tmp_path: Path) -> None:
-    config_path = _write_yaml(
-        tmp_path / "config.yaml",
-        _FUTU_ACCOUNTS_YAML
-        + """\
-trade_intake:
-  mode: apply
-markets:
-  us:
-    accounts: [lx]
-    symbols: [NVDA]
-""",
-    )
-
-    with pytest.raises(AgentToolError, match=r"trade_intake\.mode is not supported"):
-        resolve_yaml_runtime_config(repo_root=REPO_ROOT, market="us", config_path=config_path)
-
-
 def test_yaml_config_migrates_trade_intake_holdings_sync_alias(
     tmp_path: Path,
     capsys,
@@ -1823,39 +1789,6 @@ markets:
     }
 
 
-@pytest.mark.parametrize(
-    "settlement_yaml",
-    [
-        'enabled: "false"',
-        "enabled: true\n    retry_policy: custom",
-    ],
-)
-def test_yaml_config_rejects_invalid_settlement_observation(
-    tmp_path: Path,
-    settlement_yaml: str,
-) -> None:
-    config_path = _write_yaml(
-        tmp_path / "config.yaml",
-        _FUTU_ACCOUNTS_YAML
-        + f"""\
-trade_intake:
-  settlement_observation:
-    {settlement_yaml}
-markets:
-  us:
-    accounts: [lx]
-    symbols: [NVDA]
-""",
-    )
-
-    with pytest.raises(AgentToolError, match="settlement_observation"):
-        resolve_yaml_runtime_config(
-            repo_root=REPO_ROOT,
-            market="us",
-            config_path=config_path,
-        )
-
-
 def test_yaml_config_accepts_account_scoped_combo_reconciliation(tmp_path: Path) -> None:
     config_path = _write_yaml(
         tmp_path / "config.yaml",
@@ -1882,73 +1815,6 @@ markets:
 
         "accounts": {"lx": "auto"},
     }
-
-
-@pytest.mark.parametrize(
-    ("combo_yaml", "expected_error"),
-    [
-        (
-            "default_mode: observe\n    accounts: {}",
-            "is not supported",
-        ),
-        (
-            "accounts:\n      LX: confirm",
-            "account labels must be lowercase",
-        ),
-        (
-            "accounts:\n      unknown: confirm",
-            "is not a configured account",
-        ),
-    ],
-)
-def test_yaml_config_rejects_invalid_combo_reconciliation(
-    tmp_path: Path,
-    combo_yaml: str,
-    expected_error: str,
-) -> None:
-    config_path = _write_yaml(
-        tmp_path / "config.yaml",
-        _FUTU_ACCOUNTS_YAML
-        + f"""\
-trade_intake:
-  combo_reconciliation:
-    {combo_yaml}
-markets:
-  us:
-    accounts: [lx]
-    symbols: [NVDA]
-""",
-    )
-
-    with pytest.raises(AgentToolError, match=expected_error):
-        resolve_yaml_runtime_config(
-            repo_root=REPO_ROOT,
-            market="us",
-            config_path=config_path,
-        )
-
-
-def test_yaml_config_rejects_invalid_trade_intake_holdings_sync(tmp_path: Path) -> None:
-    config_path = _write_yaml(
-        tmp_path / "config.yaml",
-        _FUTU_ACCOUNTS_YAML
-        + """\
-trade_intake:
-  holdings_sync:
-    enabled: "true"
-markets:
-  us:
-    accounts: [lx]
-    symbols: [NVDA]
-""",
-    )
-
-    with pytest.raises(AgentToolError, match="holdings_sync.enabled must be a boolean"):
-        resolve_yaml_runtime_config(
-            repo_root=REPO_ROOT,
-            market="us",
-            config_path=config_path,
-        )
 
 
 def test_yaml_config_rejects_override_for_symbol_not_in_market(tmp_path: Path) -> None:

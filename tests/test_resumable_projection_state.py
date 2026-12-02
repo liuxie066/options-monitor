@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from tests.ledger_event_test_support import stock_event as _stock_event
+
 import json
 import random
 from decimal import Decimal, InvalidOperation
@@ -1182,34 +1184,6 @@ def _stock_key(
         expiration_ymd="",
         asset_type="stock",
         )
-
-
-def _stock_event(
-    event_id: str,
-    event_type: str,
-    event_time_ms: int,
-    *,
-    key: ContractKey,
-    contracts: int,
-    price: float,
-    lot_id: str | None = None,
-    target_lot_id: str | None = None,
-) -> TradeEvent:
-    return TradeEvent(
-        event_id=event_id,
-        event_type=event_type,
-        event_time_ms=event_time_ms,
-        contract_key=key,
-        contracts=contracts,
-        price=price,
-        currency="USD",
-        source="test",
-        lot_id=lot_id,
-        target_lot_id=target_lot_id,
-        asset_type="stock",
-        raw_payload={"side": derive_trade_side(event_type, "long") or "",
-                     "fee_provenance": {"basis": "actual", "amount": "0", "source": "test"}},
-    )
 
 
 def test_stock_resumable_state_round_trips_canonically() -> None:

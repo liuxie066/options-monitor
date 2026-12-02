@@ -24,6 +24,21 @@ from tests.service_deploy_test_support import (
 )
 
 
+def _runtime_with_profile(tmp_path: Path, profile: dict) -> Path:
+    runtime = tmp_path / "runtime"
+    runtime.mkdir()
+    (runtime / "service.profile.json").write_text(json.dumps(profile), encoding="utf-8")
+    return runtime
+
+
+def _restart_command_recorder(calls):
+    def _run_cmd(command, **_kwargs):
+        calls.append(list(command))
+        return subprocess.CompletedProcess(command, 0, stdout="ok\n", stderr="")
+
+    return _run_cmd
+
+
 @pytest.mark.parametrize("target", ["systemd", "launchd"])
 @pytest.mark.parametrize("market", ["us", "hk"])
 def test_packaged_auto_close_service_entrypoint_runs_help(tmp_path: Path, target: str, market: str) -> None:
@@ -1794,30 +1809,21 @@ def test_service_cleanup_reports_delete_failure_and_only_actual_freed_bytes(monk
 def test_service_upgrade_restart_uses_sudo_prefix_from_deploy_profile(tmp_path: Path) -> None:
     from src.application.service_upgrade import _restart_services_from_profile
 
-    runtime = tmp_path / "runtime"
-    runtime.mkdir()
-    (runtime / "service.profile.json").write_text(
-        json.dumps(
-            {
-                "service_provider": "systemd",
-                "deploy_user": "liuxie",
-                "restart": {
-                    "requires_sudo": True,
-                    "command_prefix": ["sudo", "-n", "systemctl"],
-                },
-                "services": [
-                    {"name": "options-monitor-trade-intake.service"},
-                    {"name": "options-monitor-feishu-ws.service"},
-                ],
-            }
-        ),
-        encoding="utf-8",
-    )
+    runtime = _runtime_with_profile(tmp_path, {
+        "service_provider": "systemd",
+        "deploy_user": "liuxie",
+        "restart": {
+            "requires_sudo": True,
+            "command_prefix": ["sudo", "-n", "systemctl"],
+        },
+        "services": [
+            {"name": "options-monitor-trade-intake.service"},
+            {"name": "options-monitor-feishu-ws.service"},
+        ],
+    })
     calls: list[list[str]] = []
 
-    def _run_cmd(command, **_kwargs):  # type: ignore[no-untyped-def]
-        calls.append(list(command))
-        return subprocess.CompletedProcess(command, 0, stdout="ok\n", stderr="")
+    _run_cmd = _restart_command_recorder(calls)
 
     restarted = _restart_services_from_profile(runtime_root=runtime, run_cmd=_run_cmd, operations=[])
 
@@ -1830,27 +1836,18 @@ def test_service_upgrade_restart_uses_sudo_prefix_from_deploy_profile(tmp_path: 
 def test_service_upgrade_restart_includes_opend_when_profile_declares_it(tmp_path: Path) -> None:
     from src.application.service_upgrade import _restart_services_from_profile
 
-    runtime = tmp_path / "runtime"
-    runtime.mkdir()
-    (runtime / "service.profile.json").write_text(
-        json.dumps(
-            {
-                "service_provider": "systemd",
-                "restart": {"requires_sudo": False},
-                "services": [
-                    {"name": "options-monitor-opend.service"},
-                    {"name": "options-monitor-trade-intake.service"},
-                    {"name": "options-monitor-feishu-ws.service"},
-                ],
-            }
-        ),
-        encoding="utf-8",
-    )
+    runtime = _runtime_with_profile(tmp_path, {
+        "service_provider": "systemd",
+        "restart": {"requires_sudo": False},
+        "services": [
+            {"name": "options-monitor-opend.service"},
+            {"name": "options-monitor-trade-intake.service"},
+            {"name": "options-monitor-feishu-ws.service"},
+        ],
+    })
     calls: list[list[str]] = []
 
-    def _run_cmd(command, **_kwargs):  # type: ignore[no-untyped-def]
-        calls.append(list(command))
-        return subprocess.CompletedProcess(command, 0, stdout="ok\n", stderr="")
+    _run_cmd = _restart_command_recorder(calls)
 
     restarted = _restart_services_from_profile(runtime_root=runtime, run_cmd=_run_cmd, operations=[])
 
@@ -1893,24 +1890,15 @@ def test_service_upgrade_restart_resolves_sudo_from_profile(
     from src.application.service_upgrade import _restart_services_from_profile
 
     monkeypatch.setattr(os, "geteuid", lambda: 501, raising=False)
-    runtime = tmp_path / "runtime"
-    runtime.mkdir()
-    (runtime / "service.profile.json").write_text(
-        json.dumps(
-            {
-                "service_provider": "systemd",
-                **profile_extras,
-                "services": [{"name": "options-monitor-trade-intake.service"}],
-            }
-        ),
-        encoding="utf-8",
-    )
+    runtime = _runtime_with_profile(tmp_path, {
+        "service_provider": "systemd",
+        **profile_extras,
+        "services": [{"name": "options-monitor-trade-intake.service"}],
+    })
     calls: list[list[str]] = []
     operations: list[dict] = []
 
-    def _run_cmd(command, **_kwargs):  # type: ignore[no-untyped-def]
-        calls.append(list(command))
-        return subprocess.CompletedProcess(command, 0, stdout="ok\n", stderr="")
+    _run_cmd = _restart_command_recorder(calls)
 
     restarted = _restart_services_from_profile(runtime_root=runtime, run_cmd=_run_cmd, operations=operations)
 
@@ -2318,22 +2306,15 @@ def test_service_upgrade_bot_smoke_timeout_keeps_structured_prepare_evidence(mon
 def test_service_upgrade_restart_denied_includes_remediation(tmp_path: Path) -> None:
     from src.application.service_upgrade import ServiceRestartError, _restart_services_from_profile
 
-    runtime = tmp_path / "runtime"
-    runtime.mkdir()
-    (runtime / "service.profile.json").write_text(
-        json.dumps(
-            {
-                "service_provider": "systemd",
-                "deploy_user": "liuxie",
-                "restart": {
-                    "requires_sudo": True,
-                    "command_prefix": ["sudo", "-n", "systemctl"],
-                },
-                "services": [{"name": "options-monitor-trade-intake.service"}],
-            }
-        ),
-        encoding="utf-8",
-    )
+    runtime = _runtime_with_profile(tmp_path, {
+        "service_provider": "systemd",
+        "deploy_user": "liuxie",
+        "restart": {
+            "requires_sudo": True,
+            "command_prefix": ["sudo", "-n", "systemctl"],
+        },
+        "services": [{"name": "options-monitor-trade-intake.service"}],
+    })
     operations: list[dict] = []
 
     def _run_cmd(command, **_kwargs):  # type: ignore[no-untyped-def]
@@ -2351,34 +2332,25 @@ def test_service_upgrade_restart_denied_includes_remediation(tmp_path: Path) -> 
 def test_service_upgrade_restart_uses_explicit_restart_services_from_profile(tmp_path: Path) -> None:
     from src.application.service_upgrade import _restart_services_from_profile
 
-    runtime = tmp_path / "runtime"
-    runtime.mkdir()
-    (runtime / "service.profile.json").write_text(
-        json.dumps(
-            {
-                "service_provider": "systemd",
-                "restart": {
-                    "command_prefix": ["sudo", "-n", "systemctl"],
-                    "services": [
-                        "options-monitor-trade-intake.service",
-                        "options-monitor-feishu-ws.service",
-                        "options-monitor-custom-worker.service",
-                    ],
-                },
-                "services": [
-                    {"name": "options-monitor-tick-us.service"},
-                    {"name": "options-monitor-trade-intake.service"},
-                    {"name": "options-monitor-feishu-ws.service"},
-                ],
-            }
-        ),
-        encoding="utf-8",
-    )
+    runtime = _runtime_with_profile(tmp_path, {
+        "service_provider": "systemd",
+        "restart": {
+            "command_prefix": ["sudo", "-n", "systemctl"],
+            "services": [
+                "options-monitor-trade-intake.service",
+                "options-monitor-feishu-ws.service",
+                "options-monitor-custom-worker.service",
+            ],
+        },
+        "services": [
+            {"name": "options-monitor-tick-us.service"},
+            {"name": "options-monitor-trade-intake.service"},
+            {"name": "options-monitor-feishu-ws.service"},
+        ],
+    })
     calls: list[list[str]] = []
 
-    def _run_cmd(command, **_kwargs):  # type: ignore[no-untyped-def]
-        calls.append(list(command))
-        return subprocess.CompletedProcess(command, 0, stdout="ok\n", stderr="")
+    _run_cmd = _restart_command_recorder(calls)
 
     restarted = _restart_services_from_profile(runtime_root=runtime, run_cmd=_run_cmd, operations=[])
 
@@ -2396,25 +2368,16 @@ def test_service_upgrade_restart_uses_explicit_restart_services_from_profile(tmp
 def test_service_upgrade_restart_supports_restart_command_string(tmp_path: Path) -> None:
     from src.application.service_upgrade import _restart_services_from_profile
 
-    runtime = tmp_path / "runtime"
-    runtime.mkdir()
-    (runtime / "service.profile.json").write_text(
-        json.dumps(
-            {
-                "service_provider": "systemd",
-                "restart": {
-                    "restart_command": "sudo -n systemctl restart",
-                    "services": ["options-monitor-trade-intake.service"],
-                },
-            }
-        ),
-        encoding="utf-8",
-    )
+    runtime = _runtime_with_profile(tmp_path, {
+        "service_provider": "systemd",
+        "restart": {
+            "restart_command": "sudo -n systemctl restart",
+            "services": ["options-monitor-trade-intake.service"],
+        },
+    })
     calls: list[list[str]] = []
 
-    def _run_cmd(command, **_kwargs):  # type: ignore[no-untyped-def]
-        calls.append(list(command))
-        return subprocess.CompletedProcess(command, 0, stdout="ok\n", stderr="")
+    _run_cmd = _restart_command_recorder(calls)
 
     restarted = _restart_services_from_profile(runtime_root=runtime, run_cmd=_run_cmd, operations=[])
 
@@ -2428,9 +2391,7 @@ def test_service_upgrade_restart_no_profile_is_noop(tmp_path: Path) -> None:
     runtime.mkdir()
     calls: list[list[str]] = []
 
-    def _run_cmd(command, **_kwargs):  # type: ignore[no-untyped-def]
-        calls.append(list(command))
-        return subprocess.CompletedProcess(command, 0, stdout="ok\n", stderr="")
+    _run_cmd = _restart_command_recorder(calls)
 
     restarted = _restart_services_from_profile(runtime_root=runtime, run_cmd=_run_cmd, operations=[])
 

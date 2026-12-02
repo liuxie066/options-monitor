@@ -1896,8 +1896,6 @@ def test_runtime_snapshot_shadow_is_account_scoped_and_current_only(
     )
     manifest_schema = "candidate_snapshot_manifest.v4"
     manifest_name = "candidate_snapshot_manifest.v4.json"
-    legacy = AccountResult("lx", True, True, "ok", "unchanged")
-    legacy_before = vars(legacy).copy()
     required_path = tmp_path / "required.json"
     required_path.write_bytes(b"required")
 
@@ -2009,7 +2007,6 @@ def test_runtime_snapshot_shadow_is_account_scoped_and_current_only(
         f"{manifest_name}:sy".encode(),
     ]
     assert not any(forbidden_reads.values())
-    assert vars(legacy) == legacy_before
     assert [event["account"] for event in audit.events] == ["lx", "sy"]
     assert [event["status"] for event in audit.events] == ["ok", "error"]
     assert all(len(event["extra"]) <= 5 for event in audit.events)
@@ -2102,8 +2099,6 @@ def test_real_holdings_fallback_shadow_publishes_replays_and_audits_each_account
 
     monkeypatch.setattr(mod, "load_prepared_option_positions_context_receipt", option_receipt)
     monkeypatch.setattr(mod, "load_candidate_snapshot_bundle", lambda *, account, **kwargs: candidates[account])
-    legacy = [AccountResult(account, True, True, "ok", "unchanged") for account in ("lx", "sy")]
-    legacy_before = [vars(result).copy() for result in legacy]
     artifact_bytes = {}
     for _ in range(2):
         mod.publish_runtime_portfolio_snapshot_shadows(request=request, tasks=tuple(tasks))
@@ -2129,7 +2124,6 @@ def test_real_holdings_fallback_shadow_publishes_replays_and_audits_each_account
         assert all(path.read_bytes() == raw for path, raw in sealed_files.items())
     assert [call["account"] for call in prepared.provider_calls] == ["lx", "sy"]
     assert not forbidden_calls
-    assert [vars(result) for result in legacy] == legacy_before
     assert [event["account"] for event in audit.events] == ["lx", "sy", "lx", "sy"]
     assert [event["status"] for event in audit.events] == ["error", "ok", "error", "ok"]
     assert all("error_type" not in event["extra"] for event in audit.events)

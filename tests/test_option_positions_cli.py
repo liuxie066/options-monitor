@@ -21,6 +21,53 @@ import src.application.ledger.writer as ledger_writer
 _OM_PROG = "om option-positions"
 
 
+def _bind_migration_store(monkeypatch, cli_mod, sqlite_path: Path) -> None:
+    monkeypatch.setattr(
+        cli_mod,
+        "resolve_ledger_store",
+        lambda *_args, **_kwargs: SimpleNamespace(sqlite_path=sqlite_path),
+    )
+
+
+def _bind_reconcile_due_routes(monkeypatch, cli_mod) -> None:
+    monkeypatch.setattr(
+        cli_mod,
+        "resolve_trade_intake_config",
+        lambda _cfg: {
+            "sources": [
+                {
+                    "id": "lx",
+                    "account": "lx",
+                    "audit_path": "audit.jsonl",
+                    "futu_account_ids": ["1001"],
+                }
+            ]
+        },
+    )
+    monkeypatch.setattr(
+        cli_mod,
+        "resolve_account_broker_binding_sets",
+        lambda _items: {
+            "lx": SimpleNamespace(
+                ok=True,
+                host="127.0.0.1",
+                port=11111,
+                required_account_ids=("1001",),
+                trd_env="REAL",
+            )
+        },
+    )
+    monkeypatch.setattr(
+        cli_mod,
+        "resolve_futu_quote_route",
+        lambda _cfg: SimpleNamespace(
+            ok=True,
+            host="127.0.0.1",
+            port=11111,
+        ),
+    )
+
+
 def _om_cli_args(data_config: Path, *args: object) -> list[str]:
     """argv (without the program name) for ``cli_mod.main(argv)``."""
 
@@ -106,11 +153,7 @@ def test_projection_migration_inventory_uses_read_only_store_path(
     sqlite_path = tmp_path / "ledger.sqlite3"
     sqlite_path.touch()
     captured: dict[str, object] = {}
-    monkeypatch.setattr(
-        cli_mod,
-        "resolve_ledger_store",
-        lambda *_args, **_kwargs: SimpleNamespace(sqlite_path=sqlite_path),
-    )
+    _bind_migration_store(monkeypatch, cli_mod, sqlite_path)
     def inventory(path: Path) -> dict[str, str]:
         captured["path"] = path
         return {"path": str(path)}
@@ -127,10 +170,21 @@ def test_projection_migration_inventory_uses_read_only_store_path(
     assert json.loads(capsys.readouterr().out) == {"path": str(sqlite_path)}
 
 
+@pytest.mark.parametrize(
+    "command_group, apply_owner, confirmation_flag",
+    [
+        ("projection-migration", "apply_position_projection_migration", "--confirm"),
+        ("decision-projection", "apply_current_decision_projection_migration", "--yes"),
+    ],
+    ids=["position-projection", "current-decision"],
+)
 def test_projection_migration_writes_require_apply_and_confirmation(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
+    command_group: str,
+    apply_owner: str,
+    confirmation_flag: str,
 ) -> None:
     import src.interfaces.cli.option_positions as cli_mod
 
@@ -143,7 +197,7 @@ def test_projection_migration_writes_require_apply_and_confirmation(
     common = [
         "--data-config",
         str(data_config),
-        "projection-migration",
+        command_group,
         "apply",
         "--manifest",
         str(manifest),
@@ -155,14 +209,10 @@ def test_projection_migration_writes_require_apply_and_confirmation(
         cli_mod.main([*common, "--apply"])
 
     monkeypatch.setattr(cli_mod, "_guard_write", lambda **_kwargs: {"ok": True})
+    _bind_migration_store(monkeypatch, cli_mod, sqlite_path)
     monkeypatch.setattr(
         cli_mod,
-        "resolve_ledger_store",
-        lambda *_args, **_kwargs: SimpleNamespace(sqlite_path=sqlite_path),
-    )
-    monkeypatch.setattr(
-        cli_mod,
-        "apply_position_projection_migration",
+        apply_owner,
         lambda path, payload: {
             "operation": "apply",
             "path": str(path),
@@ -170,7 +220,7 @@ def test_projection_migration_writes_require_apply_and_confirmation(
         },
     )
 
-    assert cli_mod.main([*common, "--apply", "--confirm"]) == 0
+    assert cli_mod.main([*common, "--apply", confirmation_flag]) == 0
     assert json.loads(capsys.readouterr().out) == {
         "operation": "apply",
         "path": str(sqlite_path),
@@ -202,11 +252,7 @@ def test_decision_projection_reads_use_resolved_store_without_write_guard(
     sqlite_path = tmp_path / "ledger.sqlite3"
     sqlite_path.touch()
     captured: dict[str, object] = {}
-    monkeypatch.setattr(
-        cli_mod,
-        "resolve_ledger_store",
-        lambda *_args, **_kwargs: SimpleNamespace(sqlite_path=sqlite_path),
-    )
+    _bind_migration_store(monkeypatch, cli_mod, sqlite_path)
     monkeypatch.setattr(
         cli_mod,
         function_name,
@@ -221,57 +267,6 @@ def test_decision_projection_reads_use_resolved_store_without_write_guard(
     assert cli_mod.main(_om_cli_args(data_config, "decision-projection", command)) == 0
     assert captured["path"] == sqlite_path
     assert json.loads(capsys.readouterr().out) == {"path": str(sqlite_path)}
-
-
-def test_decision_projection_apply_requires_manifest_and_high_risk_confirmation(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    import src.interfaces.cli.option_positions as cli_mod
-
-    data_config = tmp_path / "data.json"
-    data_config.write_text("{}\n", encoding="utf-8")
-    manifest = tmp_path / "inventory.json"
-    manifest.write_text('{"schema_version":"test"}\n', encoding="utf-8")
-    sqlite_path = tmp_path / "ledger.sqlite3"
-    sqlite_path.touch()
-    common = [
-        "--data-config",
-        str(data_config),
-        "decision-projection",
-        "apply",
-        "--manifest",
-        str(manifest),
-    ]
-
-    with pytest.raises(SystemExit, match="requires --apply"):
-        cli_mod.main(common)
-    with pytest.raises(SystemExit, match="use --confirm or --yes"):
-        cli_mod.main([*common, "--apply"])
-
-    monkeypatch.setattr(cli_mod, "_guard_write", lambda **_kwargs: {"ok": True})
-    monkeypatch.setattr(
-        cli_mod,
-        "resolve_ledger_store",
-        lambda *_args, **_kwargs: SimpleNamespace(sqlite_path=sqlite_path),
-    )
-    monkeypatch.setattr(
-        cli_mod,
-        "apply_current_decision_projection_migration",
-        lambda path, payload: {
-            "operation": "apply",
-            "path": str(path),
-            "input_schema": payload["schema_version"],
-        },
-    )
-
-    assert cli_mod.main([*common, "--apply", "--yes"]) == 0
-    assert json.loads(capsys.readouterr().out) == {
-        "operation": "apply",
-        "path": str(sqlite_path),
-        "input_schema": "test",
-    }
 
 
 def test_projection_migration_activate_requires_both_evidence_files(
@@ -290,11 +285,7 @@ def test_projection_migration_activate_requires_both_evidence_files(
     sqlite_path = tmp_path / "ledger.sqlite3"
     sqlite_path.touch()
     monkeypatch.setattr(cli_mod, "_guard_write", lambda **_kwargs: {"ok": True})
-    monkeypatch.setattr(
-        cli_mod,
-        "resolve_ledger_store",
-        lambda *_args, **_kwargs: SimpleNamespace(sqlite_path=sqlite_path),
-    )
+    _bind_migration_store(monkeypatch, cli_mod, sqlite_path)
     monkeypatch.setattr(
         cli_mod,
         "activate_position_projection_checkpoints",
@@ -571,21 +562,18 @@ def test_option_positions_cli_verify_projection_writes_report_and_checkpoint(mon
     assert payload["projection"] == "position_lots"
     assert payload["mode_used"] == "full_replay"
     assert payload["summary"]["matched"] == 1
-    assert (
+    evidence_dir = (
         tmp_path
         / "output_shared"
         / "state"
         / "option_positions"
         / "current"
-        / "projection_verify.latest.json"
+    )
+    assert (
+        evidence_dir / "projection_verify.latest.json"
     ).exists()
     assert (
-        tmp_path
-        / "output_shared"
-        / "state"
-        / "option_positions"
-        / "current"
-        / "projection_verify.checkpoint.json"
+        evidence_dir / "projection_verify.checkpoint.json"
     ).exists()
 
     cli_mod.main()
@@ -595,12 +583,7 @@ def test_option_positions_cli_verify_projection_writes_report_and_checkpoint(mon
     assert reused["checkpoint_reused"] is True
 
     checkpoint_path = (
-        tmp_path
-        / "output_shared"
-        / "state"
-        / "option_positions"
-        / "current"
-        / "projection_verify.checkpoint.json"
+        evidence_dir / "projection_verify.checkpoint.json"
     )
     checkpoint = json.loads(checkpoint_path.read_text(encoding="utf-8"))
     checkpoint["projection_contract_version"] = "position_lot_projection.v1"
@@ -619,14 +602,7 @@ def test_option_positions_cli_verify_projection_is_read_only_by_default(
     capsys,
 ) -> None:
     import src.interfaces.cli.option_positions as cli_mod
-    data_config = _write_data_config(
-        tmp_path / "data.json",
-        sqlite_path=tmp_path / "option_positions.sqlite3",
-    )
-    repo = ledger_repository.SQLiteOptionPositionsRepository(
-        tmp_path / "option_positions.sqlite3"
-    )
-    repo.data_config_path = data_config  # type: ignore[attr-defined]
+    data_config, repo = _active_ledger_context(tmp_path)
     _open_position(repo,
         symbol="TSLA", currency="USD", strike=100.0, expiration_ymd="2026-06-19", premium_per_share=1.23,
         opened_at_ms=1000,
@@ -1169,10 +1145,35 @@ def test_option_positions_cli_lifecycle_inspect_shows_case_evidence(monkeypatch,
     assert payload["case"]["evidence"][0]["evidence_id"] == "ev_stock_settlement"
 
 
+@pytest.mark.parametrize(
+    "case_id, case_key, evidence_id, symbol, evidence_raw",
+    [
+        (
+            "lc_0700_expire_pending",
+            "富途|lx|0700.HK|put|short|440|2026-06-05",
+            "ev_0700_option_zero",
+            "0700.HK",
+            {"deal_id": "775828694842258876"},
+        ),
+        (
+            "lc_tch_expire_pending",
+            "富途|lx|TCH|put|short|440|2026-06-05",
+            "ev_tch_option_zero",
+            "TCH",
+            {"deal_id": "775828694842258876", "symbol": "TCH"},
+        ),
+    ],
+    ids=["canonical", "legacy-alias"],
+)
 def test_option_positions_cli_lifecycle_confirm_expired_is_retired(
     monkeypatch,
     tmp_path: Path,
     capsys,
+    case_id: str,
+    case_key: str,
+    evidence_id: str,
+    symbol: str,
+    evidence_raw: dict,
 ) -> None:
     import src.interfaces.cli.option_positions as cli_mod
     data_config, repo = _active_ledger_context(tmp_path)
@@ -1182,11 +1183,11 @@ def test_option_positions_cli_lifecycle_confirm_expired_is_retired(
     )
     repo.upsert_trade_lifecycle_case(
         {
-            "case_id": "lc_0700_expire_pending",
-            "case_key": "富途|lx|0700.HK|put|short|440|2026-06-05",
+            "case_id": case_id,
+            "case_key": case_key,
             "broker": "富途",
             "account": "lx",
-            "symbol": "0700.HK",
+            "symbol": symbol,
             "option_type": "put",
             "position_side": "short",
             "strike": 440,
@@ -1201,15 +1202,15 @@ def test_option_positions_cli_lifecycle_confirm_expired_is_retired(
     )
     repo.upsert_trade_lifecycle_evidence(
         {
-            "evidence_id": "ev_0700_option_zero",
-            "case_id": "lc_0700_expire_pending",
+            "evidence_id": evidence_id,
+            "case_id": case_id,
             "source_type": "futu_trade_push",
             "source_event_id": "775828694842258876",
             "evidence_type": "option_zero_price_close",
             "account": "lx",
-            "symbol": "0700.HK",
+            "symbol": symbol,
             "trade_time_ms": 1780657845000,
-            "raw": {"deal_id": "775828694842258876"},
+            "raw": evidence_raw,
         }
     )
 
@@ -1673,42 +1674,7 @@ def test_option_positions_cli_reconcile_due_apply_checkpoints_before_gateways(
         "resolve_option_positions_repo",
         lambda **_kwargs: (data_config, repo),
     )
-    monkeypatch.setattr(
-        cli_mod,
-        "resolve_trade_intake_config",
-        lambda _cfg: {
-            "sources": [
-                {
-                    "id": "lx",
-                    "account": "lx",
-                    "audit_path": "audit.jsonl",
-                    "futu_account_ids": ["1001"],
-                }
-            ]
-        },
-    )
-    monkeypatch.setattr(
-        cli_mod,
-        "resolve_account_broker_binding_sets",
-        lambda _items: {
-            "lx": SimpleNamespace(
-                ok=True,
-                host="127.0.0.1",
-                port=11111,
-                required_account_ids=("1001",),
-                trd_env="REAL",
-            )
-        },
-    )
-    monkeypatch.setattr(
-        cli_mod,
-        "resolve_futu_quote_route",
-        lambda _cfg: SimpleNamespace(
-            ok=True,
-            host="127.0.0.1",
-            port=11111,
-        ),
-    )
+    _bind_reconcile_due_routes(monkeypatch, cli_mod)
     original_checkpoint = cli_mod.append_lifecycle_attempt_checkpoint_seal
 
     def checkpoint(*args, **kwargs):
@@ -1817,42 +1783,7 @@ def test_option_positions_cli_checkpoint_failure_blocks_gateways(
         "resolve_option_positions_repo",
         lambda **_kwargs: (data_config, repo),
     )
-    monkeypatch.setattr(
-        cli_mod,
-        "resolve_trade_intake_config",
-        lambda _cfg: {
-            "sources": [
-                {
-                    "id": "lx",
-                    "account": "lx",
-                    "audit_path": "audit.jsonl",
-                    "futu_account_ids": ["1001"],
-                }
-            ]
-        },
-    )
-    monkeypatch.setattr(
-        cli_mod,
-        "resolve_account_broker_binding_sets",
-        lambda _items: {
-            "lx": SimpleNamespace(
-                ok=True,
-                host="127.0.0.1",
-                port=11111,
-                required_account_ids=("1001",),
-                trd_env="REAL",
-            )
-        },
-    )
-    monkeypatch.setattr(
-        cli_mod,
-        "resolve_futu_quote_route",
-        lambda _cfg: SimpleNamespace(
-            ok=True,
-            host="127.0.0.1",
-            port=11111,
-        ),
-    )
+    _bind_reconcile_due_routes(monkeypatch, cli_mod)
     monkeypatch.setattr(
         cli_mod,
         "append_lifecycle_attempt_checkpoint_seal",
@@ -1885,65 +1816,6 @@ def test_option_positions_cli_checkpoint_failure_blocks_gateways(
     ))
 
     assert gateway_calls == 0
-
-
-def test_option_positions_cli_lifecycle_confirm_expired_alias_path_is_retired(
-    monkeypatch,
-    tmp_path: Path,
-    capsys,
-) -> None:
-    import src.interfaces.cli.option_positions as cli_mod
-    data_config, repo = _active_ledger_context(tmp_path)
-    _open_position(repo,
-        symbol="0700.HK", contracts=2, currency="HKD", strike=440.0, expiration_ymd="2026-06-05",
-        premium_per_share=0.86, opened_at_ms=1780354364000,
-    )
-    repo.upsert_trade_lifecycle_case(
-        {
-            "case_id": "lc_tch_expire_pending",
-            "case_key": "富途|lx|TCH|put|short|440|2026-06-05",
-            "broker": "富途",
-            "account": "lx",
-            "symbol": "TCH",
-            "option_type": "put",
-            "position_side": "short",
-            "strike": 440,
-            "expiration_ymd": "2026-06-05",
-            "contracts": 2,
-            "multiplier": 100,
-            "status": "waiting_settlement_evidence",
-            "decision_type": "needs_review",
-            "target_lot_ids": [],
-            "event_time_ms": 1780657845000,
-        }
-    )
-    repo.upsert_trade_lifecycle_evidence(
-        {
-            "evidence_id": "ev_tch_option_zero",
-            "case_id": "lc_tch_expire_pending",
-            "source_type": "futu_trade_push",
-            "source_event_id": "775828694842258876",
-            "evidence_type": "option_zero_price_close",
-            "account": "lx",
-            "symbol": "TCH",
-            "trade_time_ms": 1780657845000,
-            "raw": {"deal_id": "775828694842258876", "symbol": "TCH"},
-        }
-    )
-
-    monkeypatch.setattr(cli_mod, "resolve_option_positions_repo", lambda **_kwargs: (data_config, repo))
-    _set_om_argv(monkeypatch, data_config,
-        "lifecycle", "confirm-expired", "--deal-id", "775828694842258876", "--confirm", "--format", "json",
-)
-
-    with pytest.raises(
-        SystemExit,
-        match="lifecycle confirm-expired is retired",
-    ):
-        cli_mod.main()
-
-    events = [item for item in repo.list_trade_events() if item["event_type"] == "expire_close"]
-    assert events == []
 
 
 def test_option_positions_cli_void_event_reports_result(monkeypatch, tmp_path: Path, capsys) -> None:
@@ -2838,6 +2710,9 @@ def test_lifecycle_receipt_cli_applied_idle_reports_no_write(
     assert payload["write_applied"] is False
     assert calls == []
     assert repo.list_trade_lifecycle_notification_batches() == []
+
+
+
 
 
 @pytest.mark.parametrize("value", ["100.00000000000000001", "100.5", "nan", "inf", "0", "-1"])

@@ -1749,7 +1749,7 @@ def test_execution_file_cli_preview_apply_and_saved_inbox_view(tmp_path, monkeyp
         assert "account conflicts" in capsys.readouterr().out
         assert ledger_path.read_bytes() == before
         assert run([*common, "--inbox-id", item["inbox_id"], "--mode", "apply", "--confirm"]) == 2
-        capsys.readouterr()
+        assert "account conflicts" in capsys.readouterr().out
         assert repo.list_trade_events() == []
         return
     assert run([*common, "--inbox-id", item["inbox_id"]]) == 0
@@ -1761,71 +1761,65 @@ def test_execution_file_cli_preview_apply_and_saved_inbox_view(tmp_path, monkeyp
 
     assert run([*common, "--inbox-id", item["inbox_id"], "--mode", "apply"]) == 2
     assert "use --confirm or --yes" in capsys.readouterr().out
-    if wrong_label:
-        assert run([*common, "--inbox-id", item["inbox_id"], "--mode", "apply", "--confirm"]) == 2
-        assert "account conflicts" in capsys.readouterr().out
-        assert repo.list_trade_events() == []
-        return
     assert run([*common, "--inbox-id", item["inbox_id"], "--mode", "apply", "--confirm"]) == 0
     capsys.readouterr()
     assert len(repo.list_trade_events()) == 1
-    if not wrong_label:
-        from src.application.trades.inbox import list_retryable_trade_payloads, read_trade_payload
-        from src.application.trades.inbox_authority import resolve_execution_inbox_path
-        class Crash(BaseException):
-            pass
-        dispatched = []
-        monkeypatch.setattr(auto_intake, "is_portfolio_management_enabled", lambda _: True)
-        class PMClient:
-            def request_holdings_refresh(self, **kwargs):
-                dispatched.append(kwargs)
-                raise TimeoutError("ambiguous test PM outcome")
-        monkeypatch.setattr(auto_intake, "resolve_portfolio_management_client", lambda *_, **__: PMClient())
-        stock = {**row, "external_execution_id": "stock-live-recovery", "side": "buy", "quantity": "100",
-                 "instrument_ref": {"asset_type": "stock", "market": "US", "symbol": "NVDA", "currency": "USD"}}
-        original_write = auto_intake.update_trade_intake_state_entries
-        def crash_after_state(path, state, **kwargs):
-            original_write(path, state, **kwargs)
-            raise Crash()
-        monkeypatch.setattr(auto_intake, "update_trade_intake_state_entries", crash_after_state)
-        with pytest.raises(Crash):
-            auto_intake._process_payload(
-                stock, repo=repo, state_path=tmp_path / "state/lx.json", audit_path=tmp_path / "audit/lx.jsonl",
-                account_mapping={"REAL_LX": "lx"}, futu_account_ids=["REAL_LX"], apply_changes=True,
-                host="127.0.0.1", port=11111, source="push", allow_external_lookup=False,
-            )
-        monkeypatch.setattr(auto_intake, "update_trade_intake_state_entries", original_write)
-        inbox = resolve_execution_inbox_path(repo, tmp_path / "unused.sqlite3")
-        after_lease = auto_intake.time.time() + 121
-        monkeypatch.setattr(auto_intake.time, "time", lambda: after_lease)
-        pending = list_retryable_trade_payloads(inbox, retry_delay_sec=0)[0]
-        saved_args = [*common, "--inbox-id", pending["inbox_id"]]
-        assert run(saved_args) == 0
-        assert json.loads(capsys.readouterr().out)["portfolio_refresh_attempted_at_ms"] is None
-        assert run([*saved_args, "--mode", "apply"]) == 2
-        capsys.readouterr()
-        assert dispatched == []
-        monkeypatch.setattr(auto_intake, "is_portfolio_management_enabled", lambda _: False)
+    from src.application.trades.inbox import list_retryable_trade_payloads, read_trade_payload
+    from src.application.trades.inbox_authority import resolve_execution_inbox_path
+    class Crash(BaseException):
+        pass
+    dispatched = []
+    monkeypatch.setattr(auto_intake, "is_portfolio_management_enabled", lambda _: True)
+    class PMClient:
+        def request_holdings_refresh(self, **kwargs):
+            dispatched.append(kwargs)
+            raise TimeoutError("ambiguous test PM outcome")
+    monkeypatch.setattr(auto_intake, "resolve_portfolio_management_client", lambda *_, **__: PMClient())
+    stock = {**row, "external_execution_id": "stock-live-recovery", "side": "buy", "quantity": "100",
+             "instrument_ref": {"asset_type": "stock", "market": "US", "symbol": "NVDA", "currency": "USD"}}
+    original_write = auto_intake.update_trade_intake_state_entries
+    def crash_after_state(path, state, **kwargs):
+        original_write(path, state, **kwargs)
+        raise Crash()
+    monkeypatch.setattr(auto_intake, "update_trade_intake_state_entries", crash_after_state)
+    with pytest.raises(Crash):
+        auto_intake._process_payload(
+            stock, repo=repo, state_path=tmp_path / "state/lx.json", audit_path=tmp_path / "audit/lx.jsonl",
+            account_mapping={"REAL_LX": "lx"}, futu_account_ids=["REAL_LX"], apply_changes=True,
+            host="127.0.0.1", port=11111, source="push", allow_external_lookup=False,
+        )
+    monkeypatch.setattr(auto_intake, "update_trade_intake_state_entries", original_write)
+    inbox = resolve_execution_inbox_path(repo, tmp_path / "unused.sqlite3")
+    after_lease = auto_intake.time.time() + 121
+    monkeypatch.setattr(auto_intake.time, "time", lambda: after_lease)
+    pending = list_retryable_trade_payloads(inbox, retry_delay_sec=0)[0]
+    saved_args = [*common, "--inbox-id", pending["inbox_id"]]
+    assert run(saved_args) == 0
+    assert json.loads(capsys.readouterr().out)["portfolio_refresh_attempted_at_ms"] is None
+    assert run([*saved_args, "--mode", "apply"]) == 2
+    capsys.readouterr()
+    assert dispatched == []
+    monkeypatch.setattr(auto_intake, "is_portfolio_management_enabled", lambda _: False)
+    assert run([*saved_args, "--mode", "apply", "--confirm"]) == 0
+    capsys.readouterr()
+    saved = read_trade_payload(inbox, inbox_id=pending["inbox_id"])
+    assert saved["status"] == "handled" and saved["portfolio_refresh_attempted_at_ms"] is None
+    assert dispatched == []
+    monkeypatch.setattr(auto_intake, "is_portfolio_management_enabled", lambda _: True)
+    for _ in range(2):
         assert run([*saved_args, "--mode", "apply", "--confirm"]) == 0
         capsys.readouterr()
-        saved = read_trade_payload(inbox, inbox_id=pending["inbox_id"])
-        assert saved["status"] == "handled" and saved["portfolio_refresh_attempted_at_ms"] is None
-        assert dispatched == []
-        monkeypatch.setattr(auto_intake, "is_portfolio_management_enabled", lambda _: True)
-        for _ in range(2):
-            assert run([*saved_args, "--mode", "apply", "--confirm"]) == 0
-            capsys.readouterr()
-        assert len(dispatched) == 1
-        saved = read_trade_payload(inbox, inbox_id=pending["inbox_id"])
-        assert saved["status"] == "handled"
-        assert saved["portfolio_refresh_attempted_at_ms"] is not None
-        historical = {**stock, "external_execution_id": "stock-file-no-pm"}
-        path.write_text(json.dumps(historical) + "\n")
-        assert run([*common, "--execution-file", str(path), "--mode", "apply", "--confirm"]) == 0
-        historical_result = json.loads(capsys.readouterr().out)["results"][0]
-        assert run([*common, "--inbox-id", historical_result["inbox_id"], "--mode", "apply", "--confirm"]) == 0
-        capsys.readouterr()
-        assert len(dispatched) == 1
+    assert len(dispatched) == 1
+    saved = read_trade_payload(inbox, inbox_id=pending["inbox_id"])
+    assert saved["status"] == "handled"
+    assert saved["portfolio_refresh_attempted_at_ms"] is not None
+    historical = {**stock, "external_execution_id": "stock-file-no-pm"}
+    path.write_text(json.dumps(historical) + "\n")
+    assert run([*common, "--execution-file", str(path), "--mode", "apply", "--confirm"]) == 0
+    historical_result = json.loads(capsys.readouterr().out)["results"][0]
+    assert run([*common, "--inbox-id", historical_result["inbox_id"], "--mode", "apply", "--confirm"]) == 0
+    capsys.readouterr()
+    assert len(dispatched) == 1
 
 
 @pytest.mark.parametrize("entry", ["execution-file", "inbox-id"])

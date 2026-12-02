@@ -877,90 +877,58 @@ def test_reconcile_trade_intake_state_marks_ignored_non_option_unresolved_deal_p
     assert processed["reason"] == "not_option_deal"
 
 
-def test_reconcile_trade_intake_state_rejects_status_only_assignment(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    "deal_id,case_id,decision_type,symbol,lot_id,evidence_id,apply_changes",
+    [
+        pytest.param(
+            "3254612655429789712", "lc_futu_assignment", "assignment", "FUTU",
+            "lot_manual-open-df078270b91449a1", "ev_option_close", True, id="assignment",
+        ),
+        pytest.param(
+            "775828694842258876", "lc_0700_expire_close", "expire_close", "0700.HK",
+            "lot_0700_440p", "ev_0700_option_zero", True, id="expiry",
+        ),
+        pytest.param(
+            "deal-option-1", "lc_assignment_1", "assignment", "TIGR",
+            "lot-1", "ev-option-1", False, id="dry-run",
+        ),
+    ],
+)
+def test_reconcile_trade_intake_state_rejects_status_only_lifecycle(
+    tmp_path: Path, deal_id, case_id, decision_type, symbol, lot_id, evidence_id, apply_changes,
+) -> None:
     state_path = tmp_path / "auto_trade_intake_state.json"
     _write_state(
         state_path,
-        unresolved={
-            "3254612655429789712": {
-                "status": "unresolved",
-                "action": "lifecycle",
-                "account": "lx",
-                "reason": "waiting_settlement_evidence",
-                "retryable": True,
-            }
-        },
+        unresolved={deal_id: {
+            "status": "unresolved",
+            "action": "lifecycle",
+            "account": "lx",
+            "reason": "waiting_settlement_evidence",
+            "retryable": True,
+        }},
     )
     repo = FakeRepo(
         [],
-        lifecycle_cases=[
-            {
-                "case_id": "lc_futu_assignment",
-                "status": "ledger_written",
-                "decision_type": "assignment",
-                "account": "lx",
-                "symbol": "FUTU",
-                "target_lot_ids": ["lot_manual-open-df078270b91449a1"],
-            }
-        ],
-        lifecycle_evidence=[
-            {
-                "case_id": "lc_futu_assignment",
-                "evidence_id": "ev_option_close",
-                "evidence_type": "option_zero_price_close",
-                "source_event_id": "3254612655429789712",
-                "account": "lx",
-                "symbol": "FUTU",
-            }
-        ],
+        lifecycle_cases=[{
+            "case_id": case_id,
+            "status": "ledger_written",
+            "decision_type": decision_type,
+            "account": "lx",
+            "symbol": symbol,
+            "target_lot_ids": [lot_id],
+        }],
+        lifecycle_evidence=[{
+            "case_id": case_id,
+            "evidence_id": evidence_id,
+            "evidence_type": "option_zero_price_close",
+            "source_event_id": deal_id,
+            "account": "lx",
+            "symbol": symbol,
+        }],
     )
 
-    out = reconcile_trade_intake_state(state_path=state_path, repo=repo, apply_changes=True)
-
-    assert out["planned_count"] == 0
-    assert out["applied_count"] == 0
-    assert load_trade_intake_state(state_path)["unresolved_deal_ids"]
-
-
-def test_reconcile_trade_intake_state_rejects_status_only_expiry(tmp_path: Path) -> None:
-    state_path = tmp_path / "auto_trade_intake_state.json"
-    _write_state(
-        state_path,
-        unresolved={
-            "775828694842258876": {
-                "status": "unresolved",
-                "action": "lifecycle",
-                "account": "lx",
-                "reason": "waiting_settlement_evidence",
-                "retryable": True,
-            }
-        },
-    )
-    repo = FakeRepo(
-        [],
-        lifecycle_cases=[
-            {
-                "case_id": "lc_0700_expire_close",
-                "status": "ledger_written",
-                "decision_type": "expire_close",
-                "account": "lx",
-                "symbol": "0700.HK",
-                "target_lot_ids": ["lot_0700_440p"],
-            }
-        ],
-        lifecycle_evidence=[
-            {
-                "case_id": "lc_0700_expire_close",
-                "evidence_id": "ev_0700_option_zero",
-                "evidence_type": "option_zero_price_close",
-                "source_event_id": "775828694842258876",
-                "account": "lx",
-                "symbol": "0700.HK",
-            }
-        ],
-    )
-
-    out = reconcile_trade_intake_state(state_path=state_path, repo=repo, apply_changes=True)
+    out = reconcile_trade_intake_state(state_path=state_path, repo=repo, apply_changes=apply_changes)
 
     assert out["planned_count"] == 0
     assert out["applied_count"] == 0
@@ -1019,51 +987,6 @@ def test_reconcile_trade_intake_state_rejects_cached_terminal_summary(tmp_path: 
         repo=repo,
         apply_changes=True,
     )
-
-    assert out["planned_count"] == 0
-    assert out["applied_count"] == 0
-    assert load_trade_intake_state(state_path)["unresolved_deal_ids"]
-
-
-def test_reconcile_trade_intake_state_dry_run_keeps_completed_lifecycle_file_unchanged(tmp_path: Path) -> None:
-    state_path = tmp_path / "auto_trade_intake_state.json"
-    _write_state(
-        state_path,
-        unresolved={
-            "deal-option-1": {
-                "status": "unresolved",
-                "action": "lifecycle",
-                "account": "lx",
-                "reason": "waiting_settlement_evidence",
-                "retryable": True,
-            }
-        },
-    )
-    repo = FakeRepo(
-        [],
-        lifecycle_cases=[
-            {
-                "case_id": "lc_assignment_1",
-                "status": "ledger_written",
-                "decision_type": "assignment",
-                "account": "lx",
-                "symbol": "TIGR",
-                "target_lot_ids": ["lot-1"],
-            }
-        ],
-        lifecycle_evidence=[
-            {
-                "case_id": "lc_assignment_1",
-                "evidence_id": "ev-option-1",
-                "evidence_type": "option_zero_price_close",
-                "source_event_id": "deal-option-1",
-                "account": "lx",
-                "symbol": "TIGR",
-            }
-        ],
-    )
-
-    out = reconcile_trade_intake_state(state_path=state_path, repo=repo, apply_changes=False)
 
     assert out["planned_count"] == 0
     assert out["applied_count"] == 0

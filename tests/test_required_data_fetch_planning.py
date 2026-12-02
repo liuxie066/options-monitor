@@ -430,6 +430,12 @@ def test_wheel_prefetch_demand_is_added_only_for_enabled_ready_branches(call_pha
                 "fetch": {"source": "futu", "host": "127.0.0.1", "port": 11111},
                 "sell_put": {"enabled": False},
                 "sell_call": {"enabled": False},
+            },
+            {
+                "symbol": "AAPL",
+                "fetch": {"source": "futu", "host": "127.0.0.1", "port": 11111},
+                "sell_put": {"enabled": False},
+                "sell_call": {"enabled": False},
             }
         ],
     }
@@ -663,6 +669,7 @@ def test_sell_call_without_strikes_derives_bounds_from_spot(monkeypatch, tmp_pat
     assert call_plan.strike_window.max_strike is not None
     assert call_plan.strike_window.max_strike == call_plan.strike_window.base_max_strike
     assert "exact 20% bounds from spot reference" in call_plan.planning_reason
+    assert call_plan.strike_window.max_strike == 564.00
 
 
 def test_sell_call_min_strike_without_spot_fails_closed(monkeypatch, tmp_path: Path) -> None:
@@ -704,26 +711,6 @@ def test_sell_call_max_strike_only_keeps_configured_far_bound(monkeypatch, tmp_p
     assert round(call_plan.strike_window.base_max_strike or 0.0, 2) == 550.00
     assert round(call_plan.strike_window.max_strike or 0.0, 2) == 550.00
     assert "exact spot-based 20% cap" in call_plan.planning_reason
-
-
-def test_sell_call_without_strikes_uses_spot_20pct_max(monkeypatch, tmp_path: Path) -> None:
-
-    _stub_discovery(monkeypatch, ["2026-05-29"], spot=470.0)
-
-    plan = _plan(
-        tmp_path,
-        symbol="0700.HK",
-        limit_expirations=1,
-        want_put=False,
-        want_call=True,
-        sell_call_cfg={"enabled": True},
-    )
-
-    call_plan = plan.side_plans[0]
-    assert round(call_plan.strike_window.base_min_strike or 0.0, 2) == 470.00
-    assert round(call_plan.strike_window.base_max_strike or 0.0, 2) == 564.00
-    assert call_plan.strike_window.max_strike is not None
-    assert call_plan.strike_window.max_strike == 564.00
 
 
 def test_sell_put_max_strike_only_derives_far_bound_from_near_bound(monkeypatch, tmp_path: Path) -> None:
@@ -1307,6 +1294,15 @@ def _patch_position_plan_sources(
     )
 
 
+def _ready_position_requirement(option_type: str, expiration: str, strike: object) -> dict:
+    return {
+        "planning_status": "ready",
+        "option_type": option_type,
+        "expiration": expiration,
+        "strike": strike,
+    }
+
+
 def test_position_requirements_preserve_sorted_expiry_local_exact_strikes(
     monkeypatch,
     tmp_path: Path,
@@ -1319,30 +1315,10 @@ def test_position_requirements_preserve_sorted_expiry_local_exact_strikes(
         want_put=False,
         sell_put_cfg={"enabled": False},
         position_requirements=[
-            {
-                "planning_status": "ready",
-                "option_type": "put",
-                "expiration": "2026-09-18",
-                "strike": "105",
-            },
-            {
-                "planning_status": "ready",
-                "option_type": "put",
-                "expiration": "2026-08-21",
-                "strike": "100",
-            },
-            {
-                "planning_status": "ready",
-                "option_type": "put",
-                "expiration": "2026-08-21",
-                "strike": 90,
-            },
-            {
-                "planning_status": "ready",
-                "option_type": "put",
-                "expiration": "2026-08-21",
-                "strike": 100.0,
-            },
+            _ready_position_requirement("put", "2026-09-18", "105"),
+            _ready_position_requirement("put", "2026-08-21", "100"),
+            _ready_position_requirement("put", "2026-08-21", 90),
+            _ready_position_requirement("put", "2026-08-21", 100.0),
         ],
     )
 
@@ -1381,12 +1357,7 @@ def test_strategy_merge_retains_interior_position_exact_strike(
             "max_strike": 120,
         },
         position_requirements=[
-            {
-                "planning_status": "ready",
-                "option_type": "put",
-                "expiration": "2026-08-21",
-                "strike": "100",
-            }
+            _ready_position_requirement("put", "2026-08-21", "100")
         ],
     )
 
@@ -1419,12 +1390,7 @@ def test_call_max_only_strategy_stays_lower_unbounded_when_merged_with_position(
             "max_strike": 100,
         },
         position_requirements=[
-            {
-                "planning_status": "ready",
-                "option_type": "call",
-                "expiration": "2026-08-21",
-                "strike": 120,
-            }
+            _ready_position_requirement("call", "2026-08-21", 120)
         ],
     )
 
@@ -1455,12 +1421,7 @@ def test_put_min_only_strategy_uses_spot_upper_bound_when_merged_with_position(
             "min_strike": 100,
         },
         position_requirements=[
-            {
-                "planning_status": "ready",
-                "option_type": "put",
-                "expiration": "2026-08-21",
-                "strike": 80,
-            }
+            _ready_position_requirement("put", "2026-08-21", 80)
         ],
     )
 
@@ -1501,12 +1462,7 @@ def test_position_expiration_outside_strategy_dte_expands_plan_and_is_coverable(
             "max_strike": 100,
         },
         position_requirements=[
-            {
-                "planning_status": "ready",
-                "option_type": "put",
-                "expiration": "2026-09-18",
-                "strike": 120,
-            }
+            _ready_position_requirement("put", "2026-09-18", 120)
         ],
     )
 

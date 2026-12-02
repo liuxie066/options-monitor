@@ -45,6 +45,13 @@ def _write_yaml(path: Path, doc: dict) -> None:
     path.write_text(yaml.safe_dump(doc, sort_keys=False), encoding="utf-8")
 
 
+def _config_fixture(root: Path) -> tuple[Path, dict]:
+    source = root / "config.yaml"
+    doc = _config_doc()
+    _write_yaml(source, doc)
+    return source, doc
+
+
 def _publish(source: Path, doc: dict, runtime_root: Path, **kwargs) -> dict:
     """Publish a YAML generation against the repo root; `**kwargs` reach the publisher verbatim."""
     return publish_yaml_config_generation(
@@ -124,9 +131,7 @@ def _simulate_unsafe_target(monkeypatch: pytest.MonkeyPatch, target: Path, viola
 def test_regular_publisher_rejects_unsafe_fresh_target_before_any_publication(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, target_name: str, violation: str,
 ) -> None:
-    source = tmp_path / "config.yaml"
-    doc = _config_doc()
-    _write_yaml(source, doc)
+    source, doc = _config_fixture(tmp_path)
     for name in ("config.us.json", "config.hk.json", "resolved/config.bot.json"):
         path = tmp_path / name
         path.parent.mkdir(exist_ok=True)
@@ -170,9 +175,7 @@ def test_regular_publisher_rejects_unsafe_fresh_target_before_any_publication(
 def test_regular_publisher_rejects_probe_io_failure_before_backup(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    source = tmp_path / "config.yaml"
-    doc = _config_doc()
-    _write_yaml(source, doc)
+    source, doc = _config_fixture(tmp_path)
     before = source.read_bytes()
 
     def unavailable_probe(*args, **kwargs):
@@ -239,9 +242,7 @@ def test_regular_publisher_validates_exact_targets_once_under_live_lock(
 def test_regular_publisher_ignores_unselected_targets_and_disabled_bot(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    source = tmp_path / "config.yaml"
-    doc = _config_doc()
-    _write_yaml(source, doc)
+    source, doc = _config_fixture(tmp_path)
     bot = tmp_path / "resolved/config.bot.json"
     bot.parent.mkdir()
     bot.write_bytes(b"untouched bot")
@@ -266,9 +267,7 @@ def test_regular_publisher_ignores_unselected_targets_and_disabled_bot(
 def test_regular_publisher_reports_completed_recovery_before_new_identity_failure(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, violation: str,
 ) -> None:
-    source = tmp_path / "config.yaml"
-    doc = _config_doc()
-    _write_yaml(source, doc)
+    source, doc = _config_fixture(tmp_path)
     before = source.read_bytes()
     source_sha = config_source_sha256(source)
     runtime = tmp_path / "config.us.json"
@@ -450,8 +449,7 @@ def _build_recovery_runtime(source: Path, target: Path, *, independent: bool = F
 def _target_state_manifest(
     tmp_path: Path, mode: str, *, before_exists: bool = True, role: str = "runtime_us",
 ) -> Path:
-    source = tmp_path / "config.yaml"
-    _write_yaml(source, _config_doc())
+    source, _ = _config_fixture(tmp_path)
     before_sha = config_source_sha256(source)
     after_doc = _config_doc()
     after_doc["markets"]["us"]["symbols"].append("AMD")
@@ -633,8 +631,7 @@ def test_regular_publisher_rejects_independent_build_during_recovery(tmp_path: P
 def test_current_publish_compensation_preserves_independent_build_and_prior_effects(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    source = tmp_path / "config.yaml"
-    _write_yaml(source, _config_doc())
+    source, _ = _config_fixture(tmp_path)
     before_source = source.read_bytes()
     target = tmp_path / "config.us.json"
     _build_recovery_runtime(source, target)
@@ -667,9 +664,7 @@ def test_current_publish_compensation_preserves_independent_build_and_prior_effe
 
 
 def test_config_authoring_rejects_stale_preview_without_writes(tmp_path: Path) -> None:
-    config_path = tmp_path / "config.yaml"
-    original = _config_doc()
-    _write_yaml(config_path, original)
+    config_path, original = _config_fixture(tmp_path)
     expected = config_source_sha256(config_path)
     changed = _config_doc()
     changed["markets"]["us"]["symbols"].append("FUTU")
@@ -689,9 +684,7 @@ def test_config_authoring_rejects_source_change_during_generation_prepare(
     tmp_path: Path,
 ) -> None:
 
-    config_path = tmp_path / "config.yaml"
-    before_doc = _config_doc()
-    _write_yaml(config_path, before_doc)
+    config_path, before_doc = _config_fixture(tmp_path)
     after_doc = _config_doc()
     after_doc["markets"]["us"]["symbols"].append("FUTU")
     concurrent_doc = _config_doc()
@@ -719,9 +712,7 @@ def test_config_authoring_compensates_generation_when_source_commit_fails(
     tmp_path: Path,
 ) -> None:
 
-    config_path = tmp_path / "config.yaml"
-    before_doc = _config_doc()
-    _write_yaml(config_path, before_doc)
+    config_path, before_doc = _config_fixture(tmp_path)
     us_path = tmp_path / "config.us.json"
     hk_path = tmp_path / "config.hk.json"
     bot_path = tmp_path / "resolved" / "config.bot.json"
@@ -769,8 +760,7 @@ def test_config_authoring_compensates_generation_when_source_commit_fails(
 
 
 def test_config_authoring_retarget_preserves_effective_fingerprint_for_new_document(tmp_path: Path) -> None:
-    source = tmp_path / "config.yaml"
-    _write_yaml(source, _config_doc())
+    source, _ = _config_fixture(tmp_path)
     before_sha = config_source_sha256(source)
     changed = _config_doc()
     changed["markets"]["us"]["symbols"].append("FUTU")
@@ -810,9 +800,7 @@ def test_config_authoring_retarget_preserves_effective_fingerprint_for_new_docum
 
 
 def test_config_authoring_bot_only_edit_still_invalidates_preview_sha(tmp_path: Path) -> None:
-    source = tmp_path / "config.yaml"
-    original = _config_doc()
-    _write_yaml(source, original)
+    source, original = _config_fixture(tmp_path)
     expected_sha = config_source_sha256(source)
     changed = _config_doc()
     changed["bot"] = {"enabled": False}
@@ -833,9 +821,7 @@ def test_config_authoring_dry_run_creates_no_state_and_does_not_recover(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
 
-    source = tmp_path / "config.yaml"
-    before_doc = _config_doc()
-    _write_yaml(source, before_doc)
+    source, before_doc = _config_fixture(tmp_path)
     before_sha = config_source_sha256(source)
     runtime = tmp_path / "config.us.json"
     runtime.write_text('{"old":true}\n', encoding="utf-8")
@@ -869,9 +855,7 @@ def test_config_authoring_dry_run_creates_no_state_and_does_not_recover(
 
 def test_regular_publisher_recovers_before_rejecting_stale_source(tmp_path: Path) -> None:
 
-    source = tmp_path / "config.yaml"
-    before_doc = _config_doc()
-    _write_yaml(source, before_doc)
+    source, before_doc = _config_fixture(tmp_path)
     before_sha = config_source_sha256(source)
     after_doc = _config_doc()
     after_doc["markets"]["us"]["symbols"].append("FUTU")
@@ -919,9 +903,7 @@ def test_regular_publisher_preserves_first_recovery_when_later_manifest_read_fai
     tmp_path: Path,
 ) -> None:
 
-    source = tmp_path / "config.yaml"
-    doc = _config_doc()
-    _write_yaml(source, doc)
+    source, doc = _config_fixture(tmp_path)
     source_sha = config_source_sha256(source)
     first = tmp_path / "first.json"
     second = tmp_path / "second.json"
@@ -984,9 +966,7 @@ def test_regular_publisher_rejects_unsafe_pending_target_before_recovery(
     tmp_path: Path,
 ) -> None:
 
-    source = tmp_path / "config.yaml"
-    doc = _config_doc()
-    _write_yaml(source, doc)
+    source, doc = _config_fixture(tmp_path)
     source_before = source.read_bytes()
     source_sha = config_source_sha256(source)
     target = tmp_path / "config.us.json"
@@ -1070,9 +1050,7 @@ def test_regular_publisher_rejects_missing_existing_target_before_any_journal_re
     tmp_path: Path,
 ) -> None:
 
-    source = tmp_path / "config.yaml"
-    doc = _config_doc()
-    _write_yaml(source, doc)
+    source, doc = _config_fixture(tmp_path)
     source_before = source.read_bytes()
     source_sha = config_source_sha256(source)
     earlier_target = tmp_path / "earlier.json"
@@ -1099,7 +1077,7 @@ def test_regular_publisher_rejects_missing_existing_target_before_any_journal_re
         ],
         audit_id="b-missing-target",
     )
-    earlier_target.write_bytes(b'{"partially-committed":"earlier"}\n')
+    earlier_target.write_bytes(b'{"new":"earlier"}\n')
     earlier_before = earlier_target.read_bytes()
     missing_target.unlink()
     journal_root = tmp_path / "output_shared" / "state" / "config_authoring_transactions"
@@ -1135,9 +1113,7 @@ def test_recovery_creates_target_that_did_not_exist_when_journal_was_prepared(
     tmp_path: Path,
 ) -> None:
 
-    source = tmp_path / "config.yaml"
-    before_doc = _config_doc()
-    _write_yaml(source, before_doc)
+    source, before_doc = _config_fixture(tmp_path)
     before_sha = config_source_sha256(source)
     after_doc = _config_doc()
     after_doc["markets"]["us"]["symbols"].append("FUTU")
@@ -1166,8 +1142,7 @@ def test_recovery_creates_target_that_did_not_exist_when_journal_was_prepared(
 
 def test_committed_cleanup_allows_target_that_disappeared_after_commit(tmp_path: Path) -> None:
 
-    source = tmp_path / "config.yaml"
-    _write_yaml(source, _config_doc())
+    source, _ = _config_fixture(tmp_path)
     source_sha = config_source_sha256(source)
     target = tmp_path / "installed.json"
     target.write_bytes(b'{"installed":true}\n')
@@ -1187,13 +1162,12 @@ def test_committed_cleanup_allows_target_that_disappeared_after_commit(tmp_path:
 
     assert recovered[0]["mode"] == "cleanup_committed"
     assert recovered[0]["write_applied"] is False
+    assert not target.exists()
     assert not manifest.exists()
 
 
 def test_held_lock_publish_rejects_released_or_wrong_root(tmp_path: Path) -> None:
-    source = tmp_path / "config.yaml"
-    before_doc = _config_doc()
-    _write_yaml(source, before_doc)
+    source, before_doc = _config_fixture(tmp_path)
     before_sha = config_source_sha256(source)
     after_doc = _config_doc()
     after_doc["markets"]["us"]["symbols"].append("FUTU")
@@ -1239,8 +1213,7 @@ def test_authoring_lock_is_released_when_recovery_is_interrupted(
 
 def test_committed_journal_cleanup_is_not_reported_as_a_config_write(tmp_path: Path) -> None:
 
-    source = tmp_path / "config.yaml"
-    _write_yaml(source, _config_doc())
+    source, _ = _config_fixture(tmp_path)
     source_sha = config_source_sha256(source)
     runtime = tmp_path / "config.us.json"
     runtime.write_text('{"installed":true}\n', encoding="utf-8")
@@ -1276,9 +1249,7 @@ def test_current_publish_cleanup_failure_is_not_hidden_by_cleanup_only_recovery(
     tmp_path: Path,
 ) -> None:
 
-    source = tmp_path / "config.yaml"
-    before_doc = _config_doc()
-    _write_yaml(source, before_doc)
+    source, before_doc = _config_fixture(tmp_path)
     before_sha = config_source_sha256(source)
     runtime = tmp_path / "config.us.json"
     runtime.write_bytes(b'{"old":true}\n')
@@ -1327,9 +1298,7 @@ def test_recovery_failure_reports_preflight_and_partial_target_effects(
     tmp_path: Path,
 ) -> None:
 
-    source = tmp_path / "config.yaml"
-    before_doc = _config_doc()
-    _write_yaml(source, before_doc)
+    source, before_doc = _config_fixture(tmp_path)
     before_sha = config_source_sha256(source)
     after_doc = _config_doc()
     after_doc["markets"]["us"]["symbols"].append("FUTU")
@@ -1387,9 +1356,7 @@ def test_first_recovery_target_failure_preserves_unknown_write_effect(
     tmp_path: Path,
 ) -> None:
 
-    source = tmp_path / "config.yaml"
-    before_doc = _config_doc()
-    _write_yaml(source, before_doc)
+    source, before_doc = _config_fixture(tmp_path)
     before_sha = config_source_sha256(source)
     after_doc = _config_doc()
     after_doc["markets"]["us"]["symbols"].append("FUTU")
@@ -1435,9 +1402,7 @@ def test_recovery_validates_every_journal_artifact_before_live_writes(
     tmp_path: Path,
 ) -> None:
 
-    source = tmp_path / "config.yaml"
-    before_doc = _config_doc()
-    _write_yaml(source, before_doc)
+    source, before_doc = _config_fixture(tmp_path)
     before_sha = config_source_sha256(source)
     after_doc = _config_doc()
     after_doc["markets"]["us"]["symbols"].append("FUTU")
@@ -1495,8 +1460,7 @@ def test_commit_validates_all_journal_payloads_before_first_live_write(
     tmp_path: Path,
 ) -> None:
 
-    source = tmp_path / "config.yaml"
-    _write_yaml(source, _config_doc())
+    source, _ = _config_fixture(tmp_path)
     before_sha = config_source_sha256(source)
     first = tmp_path / "config.us.json"
     second = tmp_path / "config.hk.json"
@@ -1542,8 +1506,7 @@ def test_recovery_readback_failure_keeps_journal_and_effect_audit(
     readback_failure: str,
 ) -> None:
 
-    source = tmp_path / "config.yaml"
-    _write_yaml(source, _config_doc())
+    source, _ = _config_fixture(tmp_path)
     before_sha = config_source_sha256(source)
     after_doc = _config_doc()
     after_doc["markets"]["us"]["symbols"].append("FUTU")
@@ -1596,8 +1559,7 @@ def test_manifest_is_published_after_journal_artifacts_and_directories_are_flush
     tmp_path: Path,
 ) -> None:
 
-    source = tmp_path / "config.yaml"
-    _write_yaml(source, _config_doc())
+    source, _ = _config_fixture(tmp_path)
     source_sha = config_source_sha256(source)
     target = tmp_path / "config.us.json"
     target.write_bytes(b'{"old":true}\n')
@@ -1662,8 +1624,7 @@ def test_later_publish_error_preserves_prior_lock_recovery_audit(
     tmp_path: Path,
 ) -> None:
 
-    source = tmp_path / "config.yaml"
-    _write_yaml(source, _config_doc())
+    source, _ = _config_fixture(tmp_path)
     before_sha = config_source_sha256(source)
     after_doc = _config_doc()
     after_doc["markets"]["us"]["symbols"].append("FUTU")
@@ -1707,8 +1668,7 @@ def test_pending_manifest_with_missing_target_path_reports_no_write_audit(
     tmp_path: Path,
 ) -> None:
 
-    source = tmp_path / "config.yaml"
-    _write_yaml(source, _config_doc())
+    source, _ = _config_fixture(tmp_path)
     source_before = source.read_bytes()
     source_sha = config_source_sha256(source)
     runtime = tmp_path / "config.us.json"
@@ -1759,8 +1719,7 @@ def test_backup_success_then_manifest_prepare_failure_reports_durable_audit(
     tmp_path: Path,
 ) -> None:
 
-    source = tmp_path / "config.yaml"
-    _write_yaml(source, _config_doc())
+    source, _ = _config_fixture(tmp_path)
     source_before = source.read_bytes()
     source_sha = config_source_sha256(source)
     changed = _config_doc()
@@ -1809,8 +1768,7 @@ def test_partial_backup_failure_reports_known_backup_effect(
     tmp_path: Path,
 ) -> None:
 
-    source = tmp_path / "config.yaml"
-    _write_yaml(source, _config_doc())
+    source, _ = _config_fixture(tmp_path)
     source_before = source.read_bytes()
     source_sha = config_source_sha256(source)
     changed = _config_doc()
@@ -1848,8 +1806,7 @@ def test_backup_failure_with_unavailable_path_observation_reports_unknown_effect
     tmp_path: Path,
 ) -> None:
 
-    source = tmp_path / "config.yaml"
-    _write_yaml(source, _config_doc())
+    source, _ = _config_fixture(tmp_path)
     source_sha = config_source_sha256(source)
     original_path_exists = transaction_module._path_exists
 

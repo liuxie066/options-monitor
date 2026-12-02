@@ -153,7 +153,6 @@ def test_render_systemd_bundle_can_own_feishu_agent_credential_assets(
 def test_deepseek_credential_is_bound_only_to_selected_bot_service(
     tmp_path: Path,
 ) -> None:
-    from src.application.service_deploy import render_service_bundle
 
     repo = tmp_path / "repo"
     repo.mkdir()
@@ -204,7 +203,6 @@ def test_service_drift_installs_and_repairs_feishu_agent_credential_assets(
         FEISHU_AGENT_CREDENTIAL_SERVICE,
         render_service_bundle,
     )
-    from src.application.service_drift import service_drift
 
     repo = tmp_path / "repo"
     runtime = tmp_path / "runtime"
@@ -325,7 +323,6 @@ def test_service_drift_manages_per_unit_secret_credential_dropins(
         SECRET_CREDENTIAL_DROPIN,
         render_service_bundle,
     )
-    from src.application.service_drift import service_drift
 
     repo, runtime, systemd_root = _drift_roots(tmp_path)
     bundle = _render_bundle(
@@ -399,8 +396,6 @@ def test_service_drift_manages_runtime_credential_helper_and_dropins(
     tmp_path: Path,
 ) -> None:
     import src.application.service_deploy as service_deploy_module
-    from src.application.service_deploy import render_service_bundle
-    from src.application.service_drift import service_drift
 
     repo = tmp_path / "repo"
     runtime = tmp_path / "runtime"
@@ -547,13 +542,7 @@ def test_service_drift_adopts_legacy_feishu_agent_credential_installation(
     assert (systemd_root / FEISHU_AGENT_CREDENTIAL_SERVICE).is_file()
     assert legacy_unit.is_file()
 
-def test_service_drift_detects_missing_projection_verify_timer(tmp_path: Path) -> None:
-    from src.application.service_deploy import render_service_bundle
-    from src.application.service_drift import service_drift
-
-    repo, runtime, systemd_root = _drift_roots(tmp_path)
-    config_yaml = runtime / "config.yaml"
-    bundle = _render_bundle(repo, runtime, accounts=["lx"], markets=["us"], config_yaml=config_yaml)
+def _seed_missing_projection_units(bundle: dict, runtime: Path, systemd_root: Path) -> None:
     profile = json.loads({item["relative_path"]: item for item in bundle["files"]}["service.profile.json"]["content"])
     profile["services"] = [
         item
@@ -566,6 +555,14 @@ def test_service_drift_detects_missing_projection_verify_timer(tmp_path: Path) -
         systemd_root,
         skip={"options-monitor-projection-verify.service", "options-monitor-projection-verify.timer"},
     )
+
+
+def test_service_drift_detects_missing_projection_verify_timer(tmp_path: Path) -> None:
+
+    repo, runtime, systemd_root = _drift_roots(tmp_path)
+    config_yaml = runtime / "config.yaml"
+    bundle = _render_bundle(repo, runtime, accounts=["lx"], markets=["us"], config_yaml=config_yaml)
+    _seed_missing_projection_units(bundle, runtime, systemd_root)
 
     out = _drift_at(repo, runtime, systemd_root)
 
@@ -606,8 +603,6 @@ def test_service_drift_missing_heartbeat_does_not_suggest_enable(monkeypatch, tm
 
 
 def test_service_drift_detects_mismatched_timer_content(tmp_path: Path) -> None:
-    from src.application.service_deploy import render_service_bundle
-    from src.application.service_drift import service_drift
 
     repo, runtime, systemd_root = _drift_roots(tmp_path)
     bundle = _render_bundle(repo, runtime, accounts=["lx"], markets=["us"])
@@ -645,7 +640,6 @@ def test_service_drift_does_not_query_host_systemctl_for_custom_unit_root(
     tmp_path: Path,
 ) -> None:
     import src.application.service_drift as service_drift_module
-    from src.application.service_deploy import render_service_bundle
 
     repo, runtime, systemd_root = _drift_roots(tmp_path)
     bundle = _render_bundle(repo, runtime, accounts=["lx"], markets=["us"])
@@ -681,24 +675,11 @@ def test_service_drift_does_not_query_host_systemctl_for_custom_unit_root(
     assert unexpected_calls == []
 
 def test_service_drift_confirm_writes_missing_timer_and_profile(tmp_path: Path) -> None:
-    from src.application.service_deploy import render_service_bundle
-    from src.application.service_drift import service_drift
 
     repo, runtime, systemd_root = _drift_roots(tmp_path)
     config_yaml = runtime / "config.yaml"
     bundle = _render_bundle(repo, runtime, accounts=["lx"], markets=["us"], config_yaml=config_yaml)
-    profile = json.loads({item["relative_path"]: item for item in bundle["files"]}["service.profile.json"]["content"])
-    profile["services"] = [
-        item
-        for item in profile["services"]
-        if item["name"] not in {"options-monitor-projection-verify.service", "options-monitor-projection-verify.timer"}
-    ]
-    (runtime / "service.profile.json").write_text(json.dumps(profile, ensure_ascii=False), encoding="utf-8")
-    _write_systemd_units_from_bundle(
-        bundle,
-        systemd_root,
-        skip={"options-monitor-projection-verify.service", "options-monitor-projection-verify.timer"},
-    )
+    _seed_missing_projection_units(bundle, runtime, systemd_root)
     calls: list[list[str]] = []
 
     def _run_cmd(command, **_kwargs):  # type: ignore[no-untyped-def]
@@ -719,8 +700,6 @@ def test_service_drift_confirm_writes_missing_timer_and_profile(tmp_path: Path) 
     assert ["systemctl", "enable", "--now", "options-monitor-projection-verify.service"] not in calls
 
 def test_service_drift_confirm_updates_mismatched_timer_content(tmp_path: Path) -> None:
-    from src.application.service_deploy import render_service_bundle
-    from src.application.service_drift import service_drift
 
     repo, runtime, systemd_root = _drift_roots(tmp_path)
     bundle = _render_bundle(repo, runtime, accounts=["lx"], markets=["us"])
@@ -755,23 +734,10 @@ def test_service_drift_confirm_updates_mismatched_timer_content(tmp_path: Path) 
     assert ["systemctl", "enable", "--now", "options-monitor-projection-verify.timer"] not in calls
 
 def test_service_drift_confirm_uses_sudo_fallback_for_systemd_permission_errors(monkeypatch, tmp_path: Path) -> None:
-    from src.application.service_deploy import render_service_bundle
-    from src.application.service_drift import service_drift
 
     repo, runtime, systemd_root = _drift_roots(tmp_path)
     bundle = _render_bundle(repo, runtime, accounts=["lx"], markets=["us"])
-    profile = json.loads({item["relative_path"]: item for item in bundle["files"]}["service.profile.json"]["content"])
-    profile["services"] = [
-        item
-        for item in profile["services"]
-        if item["name"] not in {"options-monitor-projection-verify.service", "options-monitor-projection-verify.timer"}
-    ]
-    (runtime / "service.profile.json").write_text(json.dumps(profile, ensure_ascii=False), encoding="utf-8")
-    _write_systemd_units_from_bundle(
-        bundle,
-        systemd_root,
-        skip={"options-monitor-projection-verify.service", "options-monitor-projection-verify.timer"},
-    )
+    _seed_missing_projection_units(bundle, runtime, systemd_root)
     original_write_text = Path.write_text
 
     def _write_text(path: Path, content: str, *args, **kwargs):  # type: ignore[no-untyped-def]
@@ -920,8 +886,6 @@ def test_service_drift_renders_valid_enabled_inbound_even_with_empty_services(
     ("wechat_clawbot", "options-monitor-wechat-clawbot.service"),
 ])
 def test_service_drift_retires_installed_inbound_when_profile_no_longer_declares_it(tmp_path: Path, inbound, unit_name) -> None:
-    from src.application.service_deploy import render_service_bundle
-    from src.application.service_drift import service_drift
 
     repo, runtime, systemd_root = _drift_roots(tmp_path)
     bundle = _render_bundle(repo, runtime, accounts=["lx"], markets=["us"],
@@ -1182,8 +1146,6 @@ def test_service_drift_retries_retirement_after_failure_and_profile_refresh(
 def test_service_drift_retires_removed_position_advice_promotion_units(
     tmp_path: Path,
 ) -> None:
-    from src.application.service_deploy import render_service_bundle
-    from src.application.service_drift import service_drift
 
     repo, runtime, systemd_root = _drift_roots(tmp_path)
     bundle = _render_bundle(repo, runtime, accounts=["lx"], markets=["us"])
@@ -1234,8 +1196,6 @@ def test_service_drift_retires_removed_position_advice_promotion_units(
 def test_service_drift_reports_retired_ai_collector_units_without_applying(
     tmp_path: Path,
 ) -> None:
-    from src.application.service_deploy import render_service_bundle
-    from src.application.service_drift import service_drift
 
     repo, runtime, systemd_root = _drift_roots(tmp_path)
     bundle = _render_bundle(repo, runtime, accounts=["lx"], markets=["us"])
@@ -1268,8 +1228,6 @@ def test_service_drift_reports_retired_ai_collector_units_without_applying(
     assert all((systemd_root / name).is_file() for name in retired_units)
 
 def test_service_drift_repairs_masked_expected_timer_and_reads_back_enabled(tmp_path: Path) -> None:
-    from src.application.service_deploy import render_service_bundle
-    from src.application.service_drift import service_drift
 
     repo, runtime, systemd_root = _drift_roots(tmp_path)
     bundle = _render_bundle(repo, runtime, accounts=["lx"], markets=["us"])
@@ -1303,8 +1261,6 @@ def test_service_drift_repairs_masked_expected_timer_and_reads_back_enabled(tmp_
     assert ["systemctl", "enable", "--now", target] in calls
 
 def test_service_drift_repairs_enabled_but_inactive_expected_timer(tmp_path: Path) -> None:
-    from src.application.service_deploy import render_service_bundle
-    from src.application.service_drift import service_drift
 
     repo, runtime, systemd_root = _drift_roots(tmp_path)
     bundle = _render_bundle(repo, runtime, accounts=["lx"], markets=["us"])
@@ -1353,7 +1309,6 @@ def test_service_drift_repairs_enabled_but_inactive_expected_timer(tmp_path: Pat
 def test_service_drift_preserves_paused_timer_while_updating_definition(
     tmp_path: Path, paused_activation: str,
 ) -> None:
-    from src.application.service_deploy import render_service_bundle
     from src.application.service_drift import (
         SERVICE_ACTIVATION_POLICY_PRESERVE_EXISTING,
         service_drift,
@@ -1442,7 +1397,6 @@ def test_service_drift_preserves_paused_timer_while_updating_definition(
 def test_service_drift_removes_legacy_cursor_binding_without_resuming_paused_timers(
     tmp_path: Path,
 ) -> None:
-    from src.application.service_deploy import render_service_bundle
     from src.application.service_drift import (
         SERVICE_ACTIVATION_POLICY_PRESERVE_EXISTING,
         service_drift,
@@ -1594,8 +1548,6 @@ def test_service_drift_removes_legacy_cursor_binding_without_resuming_paused_tim
 
 
 def test_service_drift_discovers_installed_wechat_clawbot_as_managed_service(tmp_path: Path) -> None:
-    from src.application.service_deploy import render_service_bundle
-    from src.application.service_drift import service_drift
 
     repo, runtime, systemd_root = _drift_roots(tmp_path)
     bundle = _render_bundle(
@@ -1620,8 +1572,6 @@ def test_service_drift_discovers_installed_wechat_clawbot_as_managed_service(tmp
     ]
 
 def test_service_drift_preserves_profile_opend_service(tmp_path: Path) -> None:
-    from src.application.service_deploy import render_service_bundle
-    from src.application.service_drift import service_drift
 
     repo = tmp_path / "repo"
     runtime = tmp_path / "runtime"
@@ -1678,8 +1628,6 @@ def test_service_drift_preserves_external_opend_units_and_dropins(tmp_path: Path
 
 
 def test_service_drift_preserves_quality_monitoring_opt_in_and_detects_metadata_drift(tmp_path: Path) -> None:
-    from src.application.service_deploy import render_service_bundle
-    from src.application.service_drift import service_drift
 
     repo, runtime, systemd_root = _drift_roots(tmp_path)
     bundle = _render_bundle(repo, runtime, accounts=["lx"], markets=["us", "hk"], include_quality_monitoring=True)
@@ -1710,9 +1658,7 @@ def test_service_drift_preserves_quality_monitoring_opt_in_and_detects_metadata_
 
 
 def test_service_drift_retires_legacy_quality_http_and_keeps_local_quality(tmp_path: Path) -> None:
-    from src.application.service_deploy import render_service_bundle
     from tests.service_deploy_test_support import _install_complete_systemd_bundle
-    from src.application.service_drift import service_drift
 
     repo, runtime, systemd_root = _drift_roots(tmp_path)
     bundle = _render_bundle(
@@ -4062,7 +4008,6 @@ def test_service_rollback_rebuilds_and_commits_target_runtime_config_bundle(tmp_
 
 def test_runtime_status_loads_service_profile_paths(monkeypatch, tmp_path: Path) -> None:
     from src.application.tool_execution import execute_tool
-    from src.application.service_deploy import render_service_bundle
 
     cfg_path = tmp_path / "config.us.json"
     data_config = tmp_path / "portfolio.runtime.json"
@@ -4110,7 +4055,6 @@ def test_runtime_status_loads_service_profile_paths(monkeypatch, tmp_path: Path)
 
 def test_runtime_status_warns_when_required_service_timer_is_missing(monkeypatch, tmp_path: Path) -> None:
     from src.application.tool_execution import execute_tool
-    from src.application.service_deploy import render_service_bundle
 
     cfg_path = tmp_path / "config.us.json"
     data_config = tmp_path / "portfolio.runtime.json"

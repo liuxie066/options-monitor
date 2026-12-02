@@ -280,21 +280,25 @@ def test_old_target_query_failure_keeps_backfill_incomplete(monkeypatch, tmp_pat
     assert result["error"] == "targeted_history_query_incomplete"
 
 
+def _lifecycle_result(account, observed_at_ms, apply_changes):
+    return {
+        "schema_version": "lifecycle_discovery_result.v2",
+        "observed_at_ms": observed_at_ms,
+        "account": account,
+        "apply_changes": apply_changes,
+        "created_case_ids": [],
+        "would_create_case_ids": [],
+        "discovered_case_ids": [],
+        "refreshed_case_ids": [],
+        "would_refresh_case_ids": [],
+        "skipped_targeted_lot_ids": [],
+    }
+
+
 @pytest.fixture(autouse=True)
 def _healthy_lifecycle_discovery(monkeypatch) -> None:
     def _discover(_repo, *, account, observed_at_ms, apply_changes):
-        return {
-            "schema_version": "lifecycle_discovery_result.v2",
-            "observed_at_ms": observed_at_ms,
-            "account": account,
-            "apply_changes": apply_changes,
-            "created_case_ids": [],
-            "would_create_case_ids": [],
-            "discovered_case_ids": [],
-            "refreshed_case_ids": [],
-            "would_refresh_case_ids": [],
-            "skipped_targeted_lot_ids": [],
-        }
+        return _lifecycle_result(account, observed_at_ms, apply_changes)
 
     monkeypatch.setattr(backfill_module, "discover_lifecycle_cases", _discover)
 
@@ -360,8 +364,7 @@ def _run_standard_backfill(tmp_path: Path, repo, payload, *, on_result_fn=None, 
         **kwargs,
         dispatch_portfolio_refresh_fn=dispatch_portfolio_refresh_fn,
         history_deals_fn=lambda **_kwargs: ([payload], {
-            "account_results": [{"futu_account_id": "123", "ret": 0, "coverage_status": "complete",
-                                 "coverage_complete": True, "pagination_complete": True}],
+            "account_results": [_complete_account("123")],
         }),
         process_payload_fn=lambda row, **context: _process_payload(row, **context, allow_external_lookup=False),
     )
@@ -447,9 +450,7 @@ def test_backfill_execution_index_gap_diagnostic_is_once_per_table(tmp_path: Pat
         result = run_history_backfill(
             **kwargs,
             history_deals_fn=lambda **_kwargs: (payloads, {
-                "account_results": [{"futu_account_id": "123", "ret": 0,
-                                     "coverage_status": "complete", "coverage_complete": True,
-                                     "pagination_complete": True}],
+                "account_results": [_complete_account("123")],
             }),
             process_payload_fn=lambda payload, **_context: {
                 "status": "unresolved", "reason": "test_only", "deal_id": payload["deal_id"],
@@ -504,8 +505,7 @@ def test_run_history_backfill_processes_missing_deal_through_pipeline(tmp_path: 
         return (
             [{"status": "OK", "deal_id": "deal-1", "code": "HK.TCH260605P440000"}],
             {"window_start_utc": "2026-06-03T00:00:00+00:00", "window_end_utc": "2026-06-03T06:00:00+00:00",
-             "account_results": [{"futu_account_id": "REAL_1", "ret": 0, "coverage_status": "complete",
-                                  "coverage_complete": True, "pagination_complete": True}]},
+             "account_results": [_complete_account("REAL_1")]},
         )
 
     def _process_payload_fn(payload: dict[str, Any], **kwargs):
@@ -554,6 +554,23 @@ def test_run_history_backfill_processes_missing_deal_through_pipeline(tmp_path: 
     assert envelope["adapter_version"] == "om.trade-intake.history.v1"
 
 
+def _push_lookup_kwargs(tmp_path, repo, futu_account_ids) -> dict[str, Any]:
+    return {
+        "repo": repo,
+        "state_path": tmp_path / "state.json",
+        "audit_path": tmp_path / "audit.jsonl",
+        "account_mapping": {"123": "lx"},
+        "futu_account_ids": futu_account_ids,
+        "apply_changes": True,
+        "host": "127.0.0.1",
+        "port": 11111,
+        "config": {},
+        "config_path": tmp_path / "config.json",
+        "runtime_root": tmp_path,
+        "source": "push",
+    }
+
+
 def test_push_lookup_persists_only_exact_deal_economics_once(tmp_path, monkeypatch) -> None:
     class FakeGateway:
         def get_deal_list(self, **kwargs):
@@ -598,20 +615,7 @@ def test_push_lookup_persists_only_exact_deal_economics_once(tmp_path, monkeypat
         "trd_side": "SELL_SHORT",
         "contract_multiplier": "100",
     }
-    kwargs = {
-        "repo": repo,
-        "state_path": tmp_path / "state.json",
-        "audit_path": tmp_path / "audit.jsonl",
-        "account_mapping": {"123": "lx"},
-        "futu_account_ids": ["123"],
-        "apply_changes": True,
-        "host": "127.0.0.1",
-        "port": 11111,
-        "config": {},
-        "config_path": tmp_path / "config.json",
-        "runtime_root": tmp_path,
-        "source": "push",
-    }
+    kwargs = _push_lookup_kwargs(tmp_path, repo, ["123"])
 
     first = _process_payload(payload, **kwargs)
     replay = _process_payload(payload, **kwargs)
@@ -626,8 +630,11 @@ def test_push_lookup_persists_only_exact_deal_economics_once(tmp_path, monkeypat
 
 
 def test_push_lookup_account_mismatch_keeps_missing_economics_in_review(tmp_path, monkeypatch) -> None:
+    queries = []
+
     class FakeGateway:
         def get_deal_list(self, **kwargs):
+            queries.append(kwargs)
             return [{
                 "deal_id": "target-fill",
                 "order_id": "shared-order",
@@ -658,20 +665,10 @@ def test_push_lookup_account_mismatch_keeps_missing_economics_in_review(tmp_path
             "trd_side": "SELL_SHORT",
             "contract_multiplier": "100",
         },
-        repo=repo,
-        state_path=tmp_path / "state.json",
-        audit_path=tmp_path / "audit.jsonl",
-        account_mapping={"123": "lx"},
-        futu_account_ids=["123", "456"],
-        apply_changes=True,
-        host="127.0.0.1",
-        port=11111,
-        config={},
-        config_path=tmp_path / "config.json",
-        runtime_root=tmp_path,
-        source="push",
+        **_push_lookup_kwargs(tmp_path, repo, ["123", "456"]),
     )
 
+    assert queries == [{"acc_id": 123}]
     assert result["status"] == "unresolved"
     assert result["reason"] == "missing_required_fields:contracts,price,trade_time_ms"
     assert result["diagnostics"]["missing_fields"] == ["contracts", "price", "trade_time_ms"]
@@ -913,18 +910,7 @@ def test_backfill_lifecycle_discovery_is_scoped_to_single_mapped_account(
 
     def _discover(_repo, *, account, observed_at_ms, apply_changes):
         calls.append(account)
-        return {
-            "schema_version": "lifecycle_discovery_result.v2",
-            "observed_at_ms": observed_at_ms,
-            "account": account,
-            "apply_changes": apply_changes,
-            "created_case_ids": [],
-            "would_create_case_ids": [],
-            "discovered_case_ids": [],
-            "refreshed_case_ids": [],
-            "would_refresh_case_ids": [],
-            "skipped_targeted_lot_ids": [],
-        }
+        return _lifecycle_result(account, observed_at_ms, apply_changes)
 
     monkeypatch.setattr(backfill_module, "discover_lifecycle_cases", _discover)
     out = run_history_backfill(
@@ -974,15 +960,9 @@ def test_backfill_lifecycle_discovery_scopes_legacy_source_per_account(
     def _discover(_repo, *, account, observed_at_ms, apply_changes):
         calls.append(account)
         return {
-            "schema_version": "lifecycle_discovery_result.v2",
-            "observed_at_ms": observed_at_ms,
-            "account": account,
-            "apply_changes": apply_changes,
+            **_lifecycle_result(account, observed_at_ms, apply_changes),
             "created_case_ids": [f"created-{account}"],
-            "would_create_case_ids": [],
             "discovered_case_ids": [f"discovered-{account}"],
-            "refreshed_case_ids": [],
-            "would_refresh_case_ids": [],
             "skipped_targeted_lot_ids": [f"lot-{account}"],
         }
 
@@ -1039,8 +1019,7 @@ def test_backfill_lifecycle_discovery_rejects_incomplete_account_scope_without_p
                 }
             ],
             {"account_results": [
-                {"futu_account_id": physical, "ret": 0, "coverage_status": "complete",
-                 "coverage_complete": True, "pagination_complete": True}
+                _complete_account(physical)
                 for physical in ("REAL_1", "REAL_2")
             ]},
         ),
@@ -1203,7 +1182,8 @@ def test_history_backfill_does_not_enqueue_non_durable_fee_target(
     assert out["diagnostics"]["fee_target_count"] == 0
 
 
-def test_run_history_backfill_retries_retryable_unresolved_state(tmp_path: Path) -> None:
+@pytest.mark.parametrize("state_key", ["deal-1", "futu:lx:REAL_1:deal-1"])
+def test_run_history_backfill_retries_retryable_unresolved_state(tmp_path: Path, state_key: str) -> None:
     state_path = tmp_path / "state.json"
     write_trade_intake_state(
         state_path,
@@ -1211,7 +1191,7 @@ def test_run_history_backfill_retries_retryable_unresolved_state(tmp_path: Path)
             "processed_deal_ids": {},
             "failed_deal_ids": {},
             "unresolved_deal_ids": {
-                "deal-1": {
+                state_key: {
                     "status": "unresolved",
                     "reason": "missing_account_mapping",
                     "retryable": True,

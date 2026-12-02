@@ -20,6 +20,18 @@ IDENTITY_WHEEL_HK = f"candidate:v1:lx:HK:0700.HK:wheel:{WHEEL_BRANCH_ID}"
 LEGACY_COMBO_DIGEST = "ed465e99ea01d9997906cb18d118e7f0d18750bda01ee6ba42d8927ec38a4463"
 
 
+def _delivery_identity(base: Path, envelope: dict) -> dict:
+    return {
+        "base": base,
+        "account": "lx",
+        "market": "US",
+        "market_trading_date": MARKET_DATE,
+        "delivery_key": envelope["delivery_key"],
+        "source_digest": envelope["source_digest"],
+        "message_sha256": envelope["message_sha256"],
+    }
+
+
 def _action(*, symbol: str = "NVDA", priority: str = "P1", contracts: int = 1) -> dict:
     return {
         "priority": priority,
@@ -254,6 +266,29 @@ def _prepare_fixed(
     )
 
 
+def _scan_failure_artifact(base: Path) -> Path:
+    artifact = base / "output_runs" / "run-fail" / "accounts" / "lx" / "state" / "pipeline_failure.US.json"
+    artifact.parent.mkdir(parents=True)
+    artifact.write_text('{"reason":"pipeline_failed"}\n', encoding="utf-8")
+    return artifact
+
+
+def _prepare_fixed_failure(
+    base: Path, *, source_digest: str, source_reference: str,
+) -> dict:
+    return _prepare(
+        base,
+        run_id="run-fail",
+        delivery_kind="fixed_failure",
+        source_kind="scan_failure",
+        source_digest=source_digest,
+        source_reference=source_reference,
+        scheduled_target_market=TARGET_1000,
+        rendered_message="# 本轮扫描失败",
+        render_context={"projection": "fixed_failure"},
+    )
+
+
 def _legacy_combo_brief(*, run_id: str = "run-1") -> dict:
     from datetime import datetime, timezone
 
@@ -420,9 +455,7 @@ def test_planning_success_preserves_snapshot_and_alerted_but_clears_pending(tmp_
                        brief_digest=first["current_brief_digest"], candidate_identities=[IDENTITY_NVDA])
     envelope = _prepare_fixed(tmp_path, first)["envelope"]
     confirm_daily_decision_brief_delivery_v2(
-        base=tmp_path, account="lx", market="US", market_trading_date=MARKET_DATE,
-        delivery_key=envelope["delivery_key"], source_digest=envelope["source_digest"],
-        message_sha256=envelope["message_sha256"],
+        **_delivery_identity(tmp_path, envelope),
         transport_idempotency_key=build_notification_transport_key(envelope["delivery_key"]),
     )
     live = _persist(tmp_path, run_id="live-two", actions=[_action(), _action(symbol="AMD")])
@@ -555,9 +588,7 @@ def test_display_evidence_controls_confirmation_and_survives_exact_retry(
     plan = json.loads(prepared["paths"]["run_plan"].read_text())
     assert plan["envelope"]["display_evidence"] == evidence
     confirmed = confirm_daily_decision_brief_delivery_v2(
-        base=tmp_path, account="lx", market="US", market_trading_date=MARKET_DATE,
-        delivery_key=envelope["delivery_key"], source_digest=envelope["source_digest"],
-        message_sha256=envelope["message_sha256"],
+        **_delivery_identity(tmp_path, envelope),
         transport_idempotency_key=build_notification_transport_key(envelope["delivery_key"]),
     )
     assert confirmed["envelope"]["status"] == "confirmed"
@@ -602,9 +633,7 @@ def test_display_evidence_only_change_cannot_rewrite_frozen_envelope(tmp_path: P
     with pytest.raises(DailyDecisionBriefStateError, match="cannot change content"):
         _prepare_fixed(tmp_path, persisted, display_evidence=changed)
     record_daily_decision_brief_delivery_attempt(
-        base=tmp_path, account="lx", market="US", market_trading_date=MARKET_DATE,
-        delivery_key=envelope["delivery_key"], source_digest=envelope["source_digest"],
-        message_sha256=envelope["message_sha256"],
+        **_delivery_identity(tmp_path, envelope),
         transport_idempotency_key=build_notification_transport_key(envelope["delivery_key"]),
         ambiguous=True,
     )
@@ -642,9 +671,7 @@ def test_legacy_envelope_without_display_evidence_preserves_confirmation_policy(
     envelope = _prepare_fixed(tmp_path, persisted)["envelope"]
     assert "display_evidence" not in _retry(tmp_path)["envelope"]
     confirm_daily_decision_brief_delivery_v2(
-        base=tmp_path, account="lx", market="US", market_trading_date=MARKET_DATE,
-        delivery_key=envelope["delivery_key"], source_digest=envelope["source_digest"],
-        message_sha256=envelope["message_sha256"],
+        **_delivery_identity(tmp_path, envelope),
         transport_idempotency_key=build_notification_transport_key(envelope["delivery_key"]),
     )
     day = _read_state(tmp_path)["state"]["days"][MARKET_DATE]
@@ -756,35 +783,21 @@ def test_candidate_retry_stops_after_later_success_removes_identity_from_pending
 def test_fixed_failure_validates_source_once_then_retries_from_durable_envelope(tmp_path: Path) -> None:
     from src.application.daily_decision_brief_repository import DailyDecisionBriefStateError
 
-    artifact = tmp_path / "output_runs" / "run-fail" / "accounts" / "lx" / "state" / "pipeline_failure.US.json"
-    artifact.parent.mkdir(parents=True)
-    artifact.write_text('{"reason":"pipeline_failed"}\n', encoding="utf-8")
+    artifact = _scan_failure_artifact(tmp_path)
     digest = hashlib.sha256(artifact.read_bytes()).hexdigest()
     source_reference = artifact.relative_to(tmp_path).as_posix()
 
     with pytest.raises(DailyDecisionBriefStateError, match="source digest mismatch"):
-        _prepare(
+        _prepare_fixed_failure(
             tmp_path,
-            run_id="run-fail",
-            delivery_kind="fixed_failure",
-            source_kind="scan_failure",
             source_digest="0" * 64,
             source_reference=source_reference,
-            scheduled_target_market=TARGET_1000,
-            rendered_message="# 本轮扫描失败",
-            render_context={"projection": "fixed_failure"},
         )
 
-    prepared = _prepare(
+    prepared = _prepare_fixed_failure(
         tmp_path,
-        run_id="run-fail",
-        delivery_kind="fixed_failure",
-        source_kind="scan_failure",
         source_digest=digest,
         source_reference=source_reference,
-        scheduled_target_market=TARGET_1000,
-        rendered_message="# 本轮扫描失败",
-        render_context={"projection": "fixed_failure"},
     )
     artifact.unlink()
 
@@ -802,28 +815,12 @@ def test_pending_fixed_failure_can_upgrade_but_confirmed_failure_cannot(
     )
 
     persisted = _persist(tmp_path, actions=[_action()])
-    artifact = (
-        tmp_path
-        / "output_runs"
-        / "run-fail"
-        / "accounts"
-        / "lx"
-        / "state"
-        / "pipeline_failure.US.json"
-    )
-    artifact.parent.mkdir(parents=True)
-    artifact.write_text('{"reason":"pipeline_failed"}\n', encoding="utf-8")
+    artifact = _scan_failure_artifact(tmp_path)
     digest = hashlib.sha256(artifact.read_bytes()).hexdigest()
-    _prepare(
+    _prepare_fixed_failure(
         tmp_path,
-        run_id="run-fail",
-        delivery_kind="fixed_failure",
-        source_kind="scan_failure",
         source_digest=digest,
         source_reference=artifact.relative_to(tmp_path).as_posix(),
-        scheduled_target_market=TARGET_1000,
-        rendered_message="# 本轮扫描失败",
-        render_context={"projection": "fixed_failure"},
     )
 
     upgraded = _prepare_fixed(tmp_path, persisted)
@@ -836,44 +833,19 @@ def test_pending_fixed_failure_can_upgrade_but_confirmed_failure_cannot(
         other_root,
         actions=[_action()],
     )
-    confirmed_artifact = (
-        other_root
-        / "output_runs"
-        / "run-fail"
-        / "accounts"
-        / "lx"
-        / "state"
-        / "pipeline_failure.US.json"
-    )
-    confirmed_artifact.parent.mkdir(parents=True)
-    confirmed_artifact.write_text(
-        '{"reason":"pipeline_failed"}\n',
-        encoding="utf-8",
-    )
+    confirmed_artifact = _scan_failure_artifact(other_root)
     confirmed_digest = hashlib.sha256(
         confirmed_artifact.read_bytes()
     ).hexdigest()
-    confirmed_failure = _prepare(
+    confirmed_failure = _prepare_fixed_failure(
         other_root,
-        run_id="run-fail",
-        delivery_kind="fixed_failure",
-        source_kind="scan_failure",
         source_digest=confirmed_digest,
         source_reference=confirmed_artifact.relative_to(
             other_root
         ).as_posix(),
-        scheduled_target_market=TARGET_1000,
-        rendered_message="# 本轮扫描失败",
-        render_context={"projection": "fixed_failure"},
     )["envelope"]
     confirm_daily_decision_brief_delivery_v2(
-        base=other_root,
-        account="lx",
-        market="US",
-        market_trading_date=MARKET_DATE,
-        delivery_key=confirmed_failure["delivery_key"],
-        source_digest=confirmed_failure["source_digest"],
-        message_sha256=confirmed_failure["message_sha256"],
+        **_delivery_identity(other_root, confirmed_failure),
         transport_idempotency_key=build_notification_transport_key(
             confirmed_failure["delivery_key"]
         ),
@@ -897,37 +869,15 @@ def test_ambiguous_fixed_failure_cannot_upgrade_to_normal_report(
     )
 
     persisted = _persist(tmp_path, actions=[_action()])
-    artifact = (
-        tmp_path
-        / "output_runs"
-        / "run-fail"
-        / "accounts"
-        / "lx"
-        / "state"
-        / "pipeline_failure.US.json"
-    )
-    artifact.parent.mkdir(parents=True)
-    artifact.write_text('{"reason":"pipeline_failed"}\n', encoding="utf-8")
+    artifact = _scan_failure_artifact(tmp_path)
     digest = hashlib.sha256(artifact.read_bytes()).hexdigest()
-    failure = _prepare(
+    failure = _prepare_fixed_failure(
         tmp_path,
-        run_id="run-fail",
-        delivery_kind="fixed_failure",
-        source_kind="scan_failure",
         source_digest=digest,
         source_reference=artifact.relative_to(tmp_path).as_posix(),
-        scheduled_target_market=TARGET_1000,
-        rendered_message="# 本轮扫描失败",
-        render_context={"projection": "fixed_failure"},
     )["envelope"]
     record_daily_decision_brief_delivery_attempt(
-        base=tmp_path,
-        account="lx",
-        market="US",
-        market_trading_date=MARKET_DATE,
-        delivery_key=failure["delivery_key"],
-        source_digest=failure["source_digest"],
-        message_sha256=failure["message_sha256"],
+        **_delivery_identity(tmp_path, failure),
         transport_idempotency_key=build_notification_transport_key(
             failure["delivery_key"]
         ),
@@ -946,39 +896,17 @@ def test_delivery_identity_validator_returns_persisted_kind_and_status(
         build_notification_transport_key,
     )
 
-    artifact = (
-        tmp_path
-        / "output_runs"
-        / "run-fail"
-        / "accounts"
-        / "lx"
-        / "state"
-        / "pipeline_failure.US.json"
-    )
-    artifact.parent.mkdir(parents=True)
-    artifact.write_text('{"reason":"pipeline_failed"}\n', encoding="utf-8")
+    artifact = _scan_failure_artifact(tmp_path)
     digest = hashlib.sha256(artifact.read_bytes()).hexdigest()
-    prepared = _prepare(
+    prepared = _prepare_fixed_failure(
         tmp_path,
-        run_id="run-fail",
-        delivery_kind="fixed_failure",
-        source_kind="scan_failure",
         source_digest=digest,
         source_reference=artifact.relative_to(tmp_path).as_posix(),
-        scheduled_target_market=TARGET_1000,
-        rendered_message="# 本轮扫描失败",
-        render_context={"projection": "fixed_failure"},
     )
     envelope = prepared["envelope"]
 
     validated = validate_daily_decision_brief_delivery_identity(
-        base=tmp_path,
-        account="lx",
-        market="US",
-        market_trading_date=MARKET_DATE,
-        delivery_key=envelope["delivery_key"],
-        source_digest=envelope["source_digest"],
-        message_sha256=envelope["message_sha256"],
+        **_delivery_identity(tmp_path, envelope),
         transport_idempotency_key=build_notification_transport_key(
             envelope["delivery_key"]
         ),
@@ -1059,13 +987,7 @@ def test_v2_attempt_and_confirmation_advance_exact_envelope_and_candidates(tmp_p
     transport_key = build_notification_transport_key(envelope["delivery_key"])
 
     attempt = record_daily_decision_brief_delivery_attempt(
-        base=tmp_path,
-        account="lx",
-        market="US",
-        market_trading_date=MARKET_DATE,
-        delivery_key=envelope["delivery_key"],
-        source_digest=envelope["source_digest"],
-        message_sha256=envelope["message_sha256"],
+        **_delivery_identity(tmp_path, envelope),
         transport_idempotency_key=transport_key,
         ambiguous=False,
         attempted_at_utc="2026-07-21T14:00:03+00:00",
@@ -1074,13 +996,7 @@ def test_v2_attempt_and_confirmation_advance_exact_envelope_and_candidates(tmp_p
     assert attempt["envelope"]["last_attempt_at_utc"] == "2026-07-21T14:00:03+00:00"
 
     confirmed = confirm_daily_decision_brief_delivery_v2(
-        base=tmp_path,
-        account="lx",
-        market="US",
-        market_trading_date=MARKET_DATE,
-        delivery_key=envelope["delivery_key"],
-        source_digest=envelope["source_digest"],
-        message_sha256=envelope["message_sha256"],
+        **_delivery_identity(tmp_path, envelope),
         transport_idempotency_key=transport_key,
         confirmed_at_utc="2026-07-21T14:00:04+00:00",
     )
@@ -1107,13 +1023,7 @@ def test_v2_delivery_accepts_exact_digest_from_retired_ai_overlay_revision(
     prepared = _prepare_fixed(tmp_path, persisted)
     envelope = prepared["envelope"]
     confirm_daily_decision_brief_delivery_v2(
-        base=tmp_path,
-        account="lx",
-        market="US",
-        market_trading_date=MARKET_DATE,
-        delivery_key=envelope["delivery_key"],
-        source_digest=envelope["source_digest"],
-        message_sha256=envelope["message_sha256"],
+        **_delivery_identity(tmp_path, envelope),
         transport_idempotency_key=build_notification_transport_key(envelope["delivery_key"]),
         confirmed_at_utc="2026-07-21T14:00:04+00:00",
     )
@@ -1181,13 +1091,7 @@ def test_v2_delivery_accepts_pre_wheel_digest_for_non_wheel_candidate(
     prepared = _prepare_fixed(tmp_path, persisted)
     envelope = prepared["envelope"]
     confirm_daily_decision_brief_delivery_v2(
-        base=tmp_path,
-        account="lx",
-        market="US",
-        market_trading_date=MARKET_DATE,
-        delivery_key=envelope["delivery_key"],
-        source_digest=envelope["source_digest"],
-        message_sha256=envelope["message_sha256"],
+        **_delivery_identity(tmp_path, envelope),
         transport_idempotency_key=build_notification_transport_key(
             envelope["delivery_key"]
         ),
@@ -1329,13 +1233,7 @@ def test_v2_ambiguous_attempt_freezes_envelope_and_exact_retry_can_confirm(tmp_p
     envelope = prepared["envelope"]
     transport_key = build_notification_transport_key(envelope["delivery_key"])
     ambiguous = record_daily_decision_brief_delivery_attempt(
-        base=tmp_path,
-        account="lx",
-        market="US",
-        market_trading_date=MARKET_DATE,
-        delivery_key=envelope["delivery_key"],
-        source_digest=envelope["source_digest"],
-        message_sha256=envelope["message_sha256"],
+        **_delivery_identity(tmp_path, envelope),
         transport_idempotency_key=transport_key,
         ambiguous=True,
     )
@@ -1355,13 +1253,7 @@ def test_v2_ambiguous_attempt_freezes_envelope_and_exact_retry_can_confirm(tmp_p
         )
 
     confirmed = confirm_daily_decision_brief_delivery_v2(
-        base=tmp_path,
-        account="lx",
-        market="US",
-        market_trading_date=MARKET_DATE,
-        delivery_key=envelope["delivery_key"],
-        source_digest=envelope["source_digest"],
-        message_sha256=envelope["message_sha256"],
+        **_delivery_identity(tmp_path, envelope),
         transport_idempotency_key=transport_key,
     )
     assert confirmed["envelope"]["status"] == "confirmed"
@@ -1479,13 +1371,7 @@ def test_confirmed_candidate_delivery_rolls_to_later_candidate_batch(tmp_path: P
         render_context={"projection": "candidate_alert"},
     )["envelope"]
     confirm_daily_decision_brief_delivery_v2(
-        base=tmp_path,
-        account="lx",
-        market="US",
-        market_trading_date=MARKET_DATE,
-        delivery_key=first_envelope["delivery_key"],
-        source_digest=first_envelope["source_digest"],
-        message_sha256=first_envelope["message_sha256"],
+        **_delivery_identity(tmp_path, first_envelope),
         transport_idempotency_key=build_notification_transport_key(first_envelope["delivery_key"]),
     )
 
@@ -1521,13 +1407,7 @@ def test_confirmed_candidate_delivery_rolls_to_later_candidate_batch(tmp_path: P
     assert retry["envelope"]["candidate_identities"] == [IDENTITY_AMD]
 
     confirm_daily_decision_brief_delivery_v2(
-        base=tmp_path,
-        account="lx",
-        market="US",
-        market_trading_date=MARKET_DATE,
-        delivery_key=second_envelope["delivery_key"],
-        source_digest=second_envelope["source_digest"],
-        message_sha256=second_envelope["message_sha256"],
+        **_delivery_identity(tmp_path, second_envelope),
         transport_idempotency_key=build_notification_transport_key(second_envelope["delivery_key"]),
     )
     day = _read_state(tmp_path)["state"]["days"][MARKET_DATE]
@@ -1699,13 +1579,7 @@ def test_legacy_combo_revision_remains_source_for_recovery_delivery_and_exposure
     assert retry["reason"] == "pending_candidates"
     assert retry["envelope"] == envelope
     confirm_daily_decision_brief_delivery_v2(
-        base=tmp_path,
-        account="lx",
-        market="US",
-        market_trading_date=MARKET_DATE,
-        delivery_key=envelope["delivery_key"],
-        source_digest=envelope["source_digest"],
-        message_sha256=envelope["message_sha256"],
+        **_delivery_identity(tmp_path, envelope),
         transport_idempotency_key=build_notification_transport_key(envelope["delivery_key"]),
         confirmed_at_utc="2026-07-21T14:00:04+00:00",
     )

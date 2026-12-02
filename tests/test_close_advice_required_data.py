@@ -89,6 +89,15 @@ def _plan(**overrides: object) -> dict:
     return build_close_advice_required_data_plan(**base)
 
 
+def _lx_position_plan(account_config, base_config, **overrides) -> dict:
+    return _plan(
+        account_configs={"lx": account_config},
+        base_config=base_config,
+        position_records_by_account={"lx": [_position(account="lx", lot_id="lot-lx")]},
+        **overrides,
+    )
+
+
 def test_requirements_plan_is_order_independent_and_skips_disabled_account() -> None:
     started = datetime(2026, 7, 29, 1, 40, tzinfo=timezone.utc)
     configs = {
@@ -163,10 +172,7 @@ def test_plan_uses_market_local_date_and_seals_independent_calendar(tmp_path: Pa
     )
 
     config = _config(account="lx")
-    plan = _plan(
-        account_configs={"lx": config}, base_config=config,
-        position_records_by_account={"lx": [_position(account="lx", lot_id="lot-lx")]},
-    )
+    plan = _lx_position_plan(config, config)
     assert plan["as_of_market_dates"] == {"US": "2026-07-28", "HK": "2026-07-29"}
     path = tmp_path / "plan.json"
     publish_close_advice_required_data_plan(path=path, payload=plan)
@@ -232,10 +238,7 @@ def test_malformed_opend_calendar_seals_unavailable_plan(tmp_path: Path) -> None
     plan_path = tmp_path / "plan.json"
     publish_close_advice_required_data_plan(
         path=plan_path,
-        payload=_plan(
-            account_configs={"lx": config}, base_config=config,
-            position_records_by_account={"lx": [_position(account="lx", lot_id="lot-lx")]},
-        ),
+        payload=_lx_position_plan(config, config),
     )
 
     class FakeBackend:
@@ -330,11 +333,7 @@ def test_candidate_route_wins_and_only_conflicting_position_is_rejected() -> Non
         host="127.0.0.1",
         port=11112,
     )
-    plan = _plan(
-        account_configs={"lx": position_config},
-        base_config=candidate,
-        position_records_by_account={"lx": [_position(account="lx", lot_id="lot-lx")]},
-    )
+    plan = _lx_position_plan(position_config, candidate)
 
     merged, resolved_plan = (
         merge_close_advice_requirements_into_prefetch_config(
@@ -368,11 +367,7 @@ def test_ambiguous_candidate_routes_are_preserved_and_position_is_rejected() -> 
         _config(account="lx", port=port)["symbols"][0]
         for port in (11111, 11112)
     ]
-    plan = _plan(
-        account_configs={"lx": position_config},
-        base_config=candidate_config,
-        position_records_by_account={"lx": [_position(account="lx", lot_id="lot-lx")]},
-    )
+    plan = _lx_position_plan(position_config, candidate_config)
 
     merged, resolved_plan = (
         merge_close_advice_requirements_into_prefetch_config(
@@ -404,11 +399,7 @@ def test_position_binding_uses_base_fallback_without_defaulting() -> None:
     account_config = _config(account="lx")
     account_config["symbols"] = []
     base_config = _config(account="lx", host="10.0.0.8", port=22222)
-    plan = _plan(
-        account_configs={"lx": account_config},
-        base_config=base_config,
-        position_records_by_account={"lx": [_position(account="lx", lot_id="lot-lx")]},
-    )
+    plan = _lx_position_plan(account_config, base_config)
 
     binding = plan["accounts"]["lx"]["requirements"][0][
         "fetch_binding"
@@ -456,11 +447,7 @@ def test_position_only_requirement_creates_one_exact_prefetch_plan(
     )
 
     config = _config(account="lx")
-    plan = _plan(
-        account_configs={"lx": config},
-        base_config=config,
-        position_records_by_account={"lx": [_position(account="lx", lot_id="lot-lx")]},
-    )
+    plan = _lx_position_plan(config, config)
     candidate_config = dict(config)
     candidate_config["symbols"] = []
     merged, resolved_plan = (
@@ -483,11 +470,6 @@ def test_position_only_requirement_creates_one_exact_prefetch_plan(
         planning,
         "list_option_expirations",
         lambda *_args, **_kwargs: [],
-    )
-    monkeypatch.setattr(
-        planning.opend_utils,
-        "get_trading_date",
-        lambda _market: date(2026, 7, 29),
     )
     bundle = planning.build_required_data_fetch_plan(
         base=tmp_path,
@@ -565,12 +547,7 @@ def test_candidate_and_position_routes_normalize_host_case() -> None:
     )
 
     position_config = _config(account="lx", host="opend.example")
-    plan = _plan(
-        run_id="run-host-case",
-        account_configs={"lx": position_config},
-        base_config=position_config,
-        position_records_by_account={"lx": [_position(account="lx", lot_id="lot-lx")]},
-    )
+    plan = _lx_position_plan(position_config, position_config, run_id="run-host-case")
     candidate_config = _config(account="lx", host="OpenD.EXAMPLE")
 
     merged, resolved_plan = (
@@ -1021,16 +998,32 @@ def _frozen_workspace(
     )
 
 
+@pytest.fixture
+def calendar_clock(monkeypatch):
+    from src.application import close_advice_required_data, required_data_snapshot
+
+    now = datetime(2026, 7, 29, 14, 40, tzinfo=timezone.utc)
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now.astimezone(tz) if tz is not None else now.replace(tzinfo=None)
+
+    for owner in (close_advice_required_data, required_data_snapshot):
+        monkeypatch.setattr(owner, "datetime", Clock)
+    return now
+
+
 @pytest.mark.parametrize(
     ("delta", "expected"), [(-0.06, "close"), (-0.01, "hold")]
 )
 def test_frozen_v3_decision_uses_sealed_calendar_and_delta(
-    tmp_path: Path, delta: float, expected: str,
+    tmp_path: Path, delta: float, expected: str, calendar_clock,
 ) -> None:
     from src.application.close_advice_required_data import close_advice_market_date
     from src.application.close_advice_runner import run_close_advice
 
-    started = datetime.now(timezone.utc) - timedelta(seconds=10)
+    started = calendar_clock - timedelta(seconds=10)
     market_day = close_advice_market_date(started, "US")
     expiry = market_day + timedelta(days=14)
     frozen = _frozen_workspace(
@@ -1041,7 +1034,7 @@ def test_frozen_v3_decision_uses_sealed_calendar_and_delta(
         quote_delta=delta,
         calendar_days=[market_day.isoformat(), expiry.isoformat()],
     )
-    result = run_close_advice(**frozen.run_kwargs(tmp_path))
+    result = run_close_advice(**frozen.run_kwargs(tmp_path, now_utc=calendar_clock))
     row = pd.read_csv(frozen[3] / "close_advice.csv").iloc[0]
 
     assert result["snapshot_authority"] == "valid"
@@ -1056,18 +1049,18 @@ def test_frozen_v3_decision_uses_sealed_calendar_and_delta(
     ("delta", "expected"), [(-0.06, "close"), (-0.01, "not_evaluable")]
 )
 def test_frozen_v3_missing_calendar_uses_delta_only_when_conclusive(
-    tmp_path: Path, delta: float, expected: str,
+    tmp_path: Path, delta: float, expected: str, calendar_clock,
 ) -> None:
     from src.application.close_advice_required_data import close_advice_market_date
     from src.application.close_advice_runner import run_close_advice
 
-    started = datetime.now(timezone.utc) - timedelta(seconds=10)
+    started = calendar_clock - timedelta(seconds=10)
     expiry = close_advice_market_date(started, "US") + timedelta(days=14)
     frozen = _frozen_workspace(
         tmp_path, run_started_at_utc=started, quote_expiration=expiry.isoformat(),
         quote_ask=0.1, quote_delta=delta,
     )
-    result = run_close_advice(**frozen.run_kwargs(tmp_path))
+    result = run_close_advice(**frozen.run_kwargs(tmp_path, now_utc=calendar_clock))
     row = pd.read_csv(frozen[3] / "close_advice.csv").iloc[0]
 
     assert result["snapshot_authority"] == "valid"
@@ -1335,12 +1328,27 @@ def _run_frozen_wheel_close_advice(tmp_path: Path):
     return result, row, context["open_positions_min"][0], csv_path, config
 
 
-def test_frozen_lifecycle_close_advice_preserves_wheel_stock_relationship(
-    tmp_path: Path,
-) -> None:
+def _assemble_wheel_close_brief(tmp_path: Path, config: dict) -> dict:
     from src.application.daily_decision_brief_service import (
         assemble_daily_decision_brief,
     )
+
+    return assemble_daily_decision_brief(
+        base=tmp_path,
+        run_id="run-1",
+        account="lx",
+        market="US",
+        scheduler_decision={"in_run_window": True},
+        account_result={"ran_scan": True, "reason": "ok"},
+        pipeline_succeeded=True,
+        config=config,
+        now_utc=datetime(2026, 7, 29, 14, tzinfo=timezone.utc),
+    )
+
+
+def test_frozen_lifecycle_close_advice_preserves_wheel_stock_relationship(
+    tmp_path: Path,
+) -> None:
 
     result, row, _context_row, csv_path, config = _run_frozen_wheel_close_advice(
         tmp_path
@@ -1355,17 +1363,7 @@ def test_frozen_lifecycle_close_advice_preserves_wheel_stock_relationship(
         csv_path.read_bytes()
     ).hexdigest()
 
-    brief = assemble_daily_decision_brief(
-        base=tmp_path,
-        run_id="run-1",
-        account="lx",
-        market="US",
-        scheduler_decision={"in_run_window": True},
-        account_result={"ran_scan": True, "reason": "ok"},
-        pipeline_succeeded=True,
-        config=config,
-        now_utc=datetime(2026, 7, 29, 14, tzinfo=timezone.utc),
-    )
+    brief = _assemble_wheel_close_brief(tmp_path, config)
     assert len(brief["positions"]) == 1
     assert brief["positions"][0]["position_lot_id"] == row["position_lot_id"]
 
@@ -1386,9 +1384,6 @@ def test_frozen_lifecycle_close_advice_keeps_the_wheel_leg_relationship(
     records), so the relationship is carried through instead of dropped.
     """
 
-    from src.application.daily_decision_brief_service import (
-        assemble_daily_decision_brief,
-    )
 
     _result, row, context_row, _csv_path, config = _run_frozen_wheel_close_advice(
         tmp_path
@@ -1406,17 +1401,7 @@ def test_frozen_lifecycle_close_advice_keeps_the_wheel_leg_relationship(
         pd.isna(row["strategy_group_id"]) and context_row["strategy_group_id"] is None
     )
 
-    brief = assemble_daily_decision_brief(
-        base=tmp_path,
-        run_id="run-1",
-        account="lx",
-        market="US",
-        scheduler_decision={"in_run_window": True},
-        account_result={"ran_scan": True, "reason": "ok"},
-        pipeline_succeeded=True,
-        config=config,
-        now_utc=datetime(2026, 7, 29, 14, tzinfo=timezone.utc),
-    )
+    brief = _assemble_wheel_close_brief(tmp_path, config)
     assert len(brief["positions"]) == 1
     assert (
         brief["positions"][0]["source_stock_lot_id"]

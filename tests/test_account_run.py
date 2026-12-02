@@ -84,27 +84,6 @@ def _make_request(
     )
 
 
-def _request_for_account(request: Any, account: str, **changes: Any) -> Any:
-    from src.application.tick_run_workspace import publish_account_run_config
-
-    config = json.loads(
-        request.account_config_authority.canonical_bytes.decode("utf-8")
-    )
-    config["portfolio"]["account"] = account
-    authority = publish_account_run_config(
-        base=request.base,
-        run_id=request.run_id,
-        account=account,
-        config=config,
-    )
-    return replace(
-        request,
-        acct=account,
-        account_config_authority=authority,
-        **changes,
-    )
-
-
 def _allow_schema_validation(**_kwargs) -> None:
     return None
 
@@ -167,6 +146,53 @@ def _install_common_patches(monkeypatch, request: Any) -> dict[str, Any]:
         "acct_report_dir": acct_report_dir,
         "acct_state_dir": acct_state_dir,
     }
+
+
+def _allow_scan_gate(monkeypatch, mod) -> None:
+    monkeypatch.setattr(
+        mod,
+        "decide_account_scan_gate",
+        lambda **_kwargs: {
+            "run_pipeline": True,
+            "ran_scan": True,
+            "meaningful": True,
+            "result_reason": "run",
+        },
+    )
+
+
+def _install_successful_pipeline_result(monkeypatch, mod) -> None:
+    monkeypatch.setattr(
+        mod,
+        "normalize_pipeline_subprocess_output",
+        lambda **kwargs: {"returncode": kwargs["returncode"], "adapter": "pipeline"},
+    )
+    monkeypatch.setattr(
+        mod,
+        "decide_pipeline_execution_result",
+        lambda **_kwargs: {"ok": True, "ran_scan": True, "meaningful": True, "reason": "ok"},
+    )
+
+
+def _successful_pipeline(**kwargs):
+    report_dir = kwargs["report_dir"]
+    report_dir.mkdir(parents=True, exist_ok=True)
+    return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+
+def _prepared_close_request(tmp_path: Path, prepared_manifest: Path) -> Any:
+    return replace(
+        _make_request(
+            tmp_path,
+            prefetch_done=True,
+            close_advice_enabled=True,
+        ),
+        prepared_option_positions_context_manifest=prepared_manifest,
+        prepared_option_positions_context_manifest_sha256="a" * 64,
+        required_data_snapshot_sha256="b" * 64,
+        prepared_portfolio_context_manifest=tmp_path / "prepared-portfolio.manifest.json",
+        prepared_portfolio_context_manifest_sha256="c" * 64,
+    )
 
 
 def test_run_one_account_rejects_unsafe_state_path_before_output_creation(
@@ -343,24 +369,9 @@ def test_run_one_account_consumes_barrier_snapshot_and_runs_pipeline_successfull
     env = _install_common_patches(monkeypatch, request)
     runlog = _FakeRunlog()
 
-    monkeypatch.setattr(
-        env["mod"],
-        "decide_account_scan_gate",
-        lambda **kwargs: {
-            "run_pipeline": True,
-            "ran_scan": True,
-            "meaningful": True,
-            "result_reason": "run",
-        },
-    )
-    def _run_pipeline_script(**kwargs):
-        report_dir = kwargs["report_dir"]
-        report_dir.mkdir(parents=True, exist_ok=True)
-        return SimpleNamespace(returncode=0, stdout="", stderr="")
-
-    monkeypatch.setattr(env["mod"], "run_pipeline_script", _run_pipeline_script)
-    monkeypatch.setattr(env["mod"], "normalize_pipeline_subprocess_output", lambda **kwargs: {"returncode": kwargs["returncode"], "adapter": "pipeline"})
-    monkeypatch.setattr(env["mod"], "decide_pipeline_execution_result", lambda **kwargs: {"ok": True, "ran_scan": True, "meaningful": True, "reason": "ok"})
+    _allow_scan_gate(monkeypatch, env["mod"])
+    monkeypatch.setattr(env["mod"], "run_pipeline_script", _successful_pipeline)
+    _install_successful_pipeline_result(monkeypatch, env["mod"])
 
     outcome = _run_account(request, env, runlog)
 
@@ -465,16 +476,7 @@ def test_run_one_account_fails_closed_when_prepared_option_context_changes_after
     )
     env = _install_common_patches(monkeypatch, request)
     runlog = _FakeRunlog()
-    monkeypatch.setattr(
-        env["mod"],
-        "decide_account_scan_gate",
-        lambda **_kwargs: {
-            "run_pipeline": True,
-            "ran_scan": True,
-            "meaningful": True,
-            "result_reason": "run",
-        },
-    )
+    _allow_scan_gate(monkeypatch, env["mod"])
 
     def _run_pipeline_script(**kwargs):
         assert (
@@ -493,24 +495,7 @@ def test_run_one_account_fails_closed_when_prepared_option_context_changes_after
         "run_pipeline_script",
         _run_pipeline_script,
     )
-    monkeypatch.setattr(
-        env["mod"],
-        "normalize_pipeline_subprocess_output",
-        lambda **kwargs: {
-            "returncode": kwargs["returncode"],
-            "adapter": "pipeline",
-        },
-    )
-    monkeypatch.setattr(
-        env["mod"],
-        "decide_pipeline_execution_result",
-        lambda **_kwargs: {
-            "ok": True,
-            "ran_scan": True,
-            "meaningful": True,
-            "reason": "ok",
-        },
-    )
+    _install_successful_pipeline_result(monkeypatch, env["mod"])
     monkeypatch.setattr(
         env["mod"],
         "load_prepared_option_positions_context",
@@ -554,16 +539,7 @@ def test_frozen_account_run_keeps_parent_generation_after_late_path_drift(
     )
     env = _install_common_patches(monkeypatch, request)
     runlog = _FakeRunlog()
-    monkeypatch.setattr(
-        env["mod"],
-        "decide_account_scan_gate",
-        lambda **_kwargs: {
-            "run_pipeline": True,
-            "ran_scan": True,
-            "meaningful": True,
-            "result_reason": "run",
-        },
-    )
+    _allow_scan_gate(monkeypatch, env["mod"])
 
     def _drift_published_paths() -> None:
         replacement = json.loads(
@@ -581,21 +557,7 @@ def test_frozen_account_run_keeps_parent_generation_after_late_path_drift(
         return SimpleNamespace(returncode=0, stdout="", stderr="")
 
     monkeypatch.setattr(env["mod"], "run_pipeline_script", _run_pipeline_script)
-    monkeypatch.setattr(
-        env["mod"],
-        "normalize_pipeline_subprocess_output",
-        lambda **kwargs: {"returncode": kwargs["returncode"], "adapter": "pipeline"},
-    )
-    monkeypatch.setattr(
-        env["mod"],
-        "decide_pipeline_execution_result",
-        lambda **_kwargs: {
-            "ok": True,
-            "ran_scan": True,
-            "meaningful": True,
-            "reason": "ok",
-        },
-    )
+    _install_successful_pipeline_result(monkeypatch, env["mod"])
 
     outcome = _run_account(request, env, runlog, _allow_schema_validation)
 
@@ -630,16 +592,7 @@ def test_pipeline_child_account_config_failure_preserves_typed_reason(
         account_config_generation_frozen=True,
     )
     env = _install_common_patches(monkeypatch, request)
-    monkeypatch.setattr(
-        env["mod"],
-        "decide_account_scan_gate",
-        lambda **_kwargs: {
-            "run_pipeline": True,
-            "ran_scan": True,
-            "meaningful": True,
-            "result_reason": "run",
-        },
-    )
+    _allow_scan_gate(monkeypatch, env["mod"])
     monkeypatch.setattr(
         env["mod"],
         "run_pipeline_script",
@@ -698,16 +651,7 @@ def test_run_one_account_uses_runtime_root_for_state_and_repo_root_for_process(m
     env = _install_common_patches(monkeypatch, request)
     runlog = _FakeRunlog()
 
-    monkeypatch.setattr(
-        env["mod"],
-        "decide_account_scan_gate",
-        lambda **kwargs: {
-            "run_pipeline": True,
-            "ran_scan": True,
-            "meaningful": True,
-            "result_reason": "run",
-        },
-    )
+    _allow_scan_gate(monkeypatch, env["mod"])
     seen_pipeline: dict[str, Any] = {}
 
     def _run_pipeline_script(**kwargs):
@@ -717,8 +661,7 @@ def test_run_one_account_uses_runtime_root_for_state_and_repo_root_for_process(m
         return SimpleNamespace(returncode=0, stdout="", stderr="")
 
     monkeypatch.setattr(env["mod"], "run_pipeline_script", _run_pipeline_script)
-    monkeypatch.setattr(env["mod"], "normalize_pipeline_subprocess_output", lambda **kwargs: {"returncode": kwargs["returncode"], "adapter": "pipeline"})
-    monkeypatch.setattr(env["mod"], "decide_pipeline_execution_result", lambda **kwargs: {"ok": True, "ran_scan": True, "meaningful": True, "reason": "ok"})
+    _install_successful_pipeline_result(monkeypatch, env["mod"])
 
     outcome = _run_account(request, env, runlog)
 
@@ -773,14 +716,8 @@ def test_run_one_account_uses_account_scan_decision_over_global_skip(monkeypatch
 
     monkeypatch.setattr(env["mod"], "decide_account_scan_gate", _decide_account_scan_gate)
 
-    def _run_pipeline_script(**kwargs):
-        report_dir = kwargs["report_dir"]
-        report_dir.mkdir(parents=True, exist_ok=True)
-        return SimpleNamespace(returncode=0, stdout="", stderr="")
-
-    monkeypatch.setattr(env["mod"], "run_pipeline_script", _run_pipeline_script)
-    monkeypatch.setattr(env["mod"], "normalize_pipeline_subprocess_output", lambda **kwargs: {"returncode": kwargs["returncode"], "adapter": "pipeline"})
-    monkeypatch.setattr(env["mod"], "decide_pipeline_execution_result", lambda **kwargs: {"ok": True, "ran_scan": True, "meaningful": True, "reason": "ok"})
+    monkeypatch.setattr(env["mod"], "run_pipeline_script", _successful_pipeline)
+    _install_successful_pipeline_result(monkeypatch, env["mod"])
 
     outcome = _run_account(request, env, runlog)
 
@@ -794,16 +731,7 @@ def test_run_one_account_returns_failed_outcome_when_pipeline_fails(monkeypatch,
     request = _make_request(tmp_path, prefetch_done=True)
     env = _install_common_patches(monkeypatch, request)
     runlog = _FakeRunlog()
-    monkeypatch.setattr(
-        env["mod"],
-        "decide_account_scan_gate",
-        lambda **kwargs: {
-            "run_pipeline": True,
-            "ran_scan": True,
-            "meaningful": True,
-            "result_reason": "run",
-        },
-    )
+    _allow_scan_gate(monkeypatch, env["mod"])
     monkeypatch.setattr(
         env["mod"],
         "run_pipeline_script",
@@ -828,25 +756,10 @@ def test_run_one_account_does_not_write_legacy_notification_artifact(monkeypatch
     env = _install_common_patches(monkeypatch, request)
     runlog = _FakeRunlog()
 
-    monkeypatch.setattr(
-        env["mod"],
-        "decide_account_scan_gate",
-        lambda **kwargs: {
-            "run_pipeline": True,
-            "ran_scan": True,
-            "meaningful": True,
-            "result_reason": "run",
-        },
-    )
+    _allow_scan_gate(monkeypatch, env["mod"])
 
-    def _run_pipeline_script(**kwargs):
-        report_dir = kwargs["report_dir"]
-        report_dir.mkdir(parents=True, exist_ok=True)
-        return SimpleNamespace(returncode=0, stdout="", stderr="")
-
-    monkeypatch.setattr(env["mod"], "run_pipeline_script", _run_pipeline_script)
-    monkeypatch.setattr(env["mod"], "normalize_pipeline_subprocess_output", lambda **kwargs: {"returncode": kwargs["returncode"], "adapter": "pipeline"})
-    monkeypatch.setattr(env["mod"], "decide_pipeline_execution_result", lambda **kwargs: {"ok": True, "ran_scan": True, "meaningful": True, "reason": "ok"})
+    monkeypatch.setattr(env["mod"], "run_pipeline_script", _successful_pipeline)
+    _install_successful_pipeline_result(monkeypatch, env["mod"])
     monkeypatch.setattr(
         env["mod"].run_repo,
         "write_run_account_text",
@@ -880,25 +793,10 @@ def test_run_one_account_does_not_notify_close_advice_diagnostics(
         lambda *args: pytest.fail(f"unexpected legacy notification write: {args}"),
     )
 
-    monkeypatch.setattr(
-        env["mod"],
-        "decide_account_scan_gate",
-        lambda **kwargs: {
-            "run_pipeline": True,
-            "ran_scan": True,
-            "meaningful": True,
-            "result_reason": "run",
-        },
-    )
+    _allow_scan_gate(monkeypatch, env["mod"])
 
-    def _run_pipeline_script(**kwargs):
-        report_dir = kwargs["report_dir"]
-        report_dir.mkdir(parents=True, exist_ok=True)
-        return SimpleNamespace(returncode=0, stdout="", stderr="")
-
-    monkeypatch.setattr(env["mod"], "run_pipeline_script", _run_pipeline_script)
-    monkeypatch.setattr(env["mod"], "normalize_pipeline_subprocess_output", lambda **kwargs: {"returncode": kwargs["returncode"], "adapter": "pipeline"})
-    monkeypatch.setattr(env["mod"], "decide_pipeline_execution_result", lambda **kwargs: {"ok": True, "ran_scan": True, "meaningful": True, "reason": "ok"})
+    monkeypatch.setattr(env["mod"], "run_pipeline_script", _successful_pipeline)
+    _install_successful_pipeline_result(monkeypatch, env["mod"])
     monkeypatch.setattr(
         env["mod"],
         "run_close_advice",
@@ -940,45 +838,10 @@ def test_run_one_account_projects_frozen_close_advice_integrity_failure(
     env = _install_common_patches(monkeypatch, request)
     runlog = _FakeRunlog()
 
-    monkeypatch.setattr(
-        env["mod"],
-        "decide_account_scan_gate",
-        lambda **_kwargs: {
-            "run_pipeline": True,
-            "ran_scan": True,
-            "meaningful": True,
-            "result_reason": "run",
-        },
-    )
+    _allow_scan_gate(monkeypatch, env["mod"])
 
-    def _run_pipeline_script(**kwargs):
-        report_dir = kwargs["report_dir"]
-        report_dir.mkdir(parents=True, exist_ok=True)
-        return SimpleNamespace(returncode=0, stdout="", stderr="")
-
-    monkeypatch.setattr(
-        env["mod"],
-        "run_pipeline_script",
-        _run_pipeline_script,
-    )
-    monkeypatch.setattr(
-        env["mod"],
-        "normalize_pipeline_subprocess_output",
-        lambda **kwargs: {
-            "returncode": kwargs["returncode"],
-            "adapter": "pipeline",
-        },
-    )
-    monkeypatch.setattr(
-        env["mod"],
-        "decide_pipeline_execution_result",
-        lambda **_kwargs: {
-            "ok": True,
-            "ran_scan": True,
-            "meaningful": True,
-            "reason": "ok",
-        },
-    )
+    monkeypatch.setattr(env["mod"], "run_pipeline_script", _successful_pipeline)
+    _install_successful_pipeline_result(monkeypatch, env["mod"])
     monkeypatch.setattr(
         env["mod"],
         "run_close_advice",
@@ -1022,18 +885,7 @@ def test_run_one_account_reuses_validated_close_inputs_without_legacy_text_proje
     tmp_path: Path,
 ) -> None:
     prepared_manifest = tmp_path / "prepared-option-context.manifest.json"
-    request = replace(
-        _make_request(
-            tmp_path,
-            prefetch_done=True,
-            close_advice_enabled=True,
-        ),
-        prepared_option_positions_context_manifest=prepared_manifest,
-        prepared_option_positions_context_manifest_sha256="a" * 64,
-        required_data_snapshot_sha256="b" * 64,
-        prepared_portfolio_context_manifest=tmp_path / "prepared-portfolio.manifest.json",
-        prepared_portfolio_context_manifest_sha256="c" * 64,
-    )
+    request = _prepared_close_request(tmp_path, prepared_manifest)
     env = _install_common_patches(monkeypatch, request)
     portfolio = {"same_run_stock_evidence": True}
     portfolio_reads = []
@@ -1052,40 +904,10 @@ def test_run_one_account_reuses_validated_close_inputs_without_legacy_text_proje
         "load_prepared_option_positions_context",
         lambda **_kwargs: validated_context,
     )
-    monkeypatch.setattr(
-        env["mod"],
-        "decide_account_scan_gate",
-        lambda **_kwargs: {
-            "run_pipeline": True,
-            "ran_scan": True,
-            "meaningful": True,
-            "result_reason": "run",
-        },
-    )
+    _allow_scan_gate(monkeypatch, env["mod"])
 
-    def _run_pipeline_script(**kwargs):
-        kwargs["report_dir"].mkdir(parents=True, exist_ok=True)
-        return SimpleNamespace(returncode=0, stdout="", stderr="")
-
-    monkeypatch.setattr(env["mod"], "run_pipeline_script", _run_pipeline_script)
-    monkeypatch.setattr(
-        env["mod"],
-        "normalize_pipeline_subprocess_output",
-        lambda **kwargs: {
-            "returncode": kwargs["returncode"],
-            "adapter": "pipeline",
-        },
-    )
-    monkeypatch.setattr(
-        env["mod"],
-        "decide_pipeline_execution_result",
-        lambda **_kwargs: {
-            "ok": True,
-            "ran_scan": True,
-            "meaningful": True,
-            "reason": "ok",
-        },
-    )
+    monkeypatch.setattr(env["mod"], "run_pipeline_script", _successful_pipeline)
+    _install_successful_pipeline_result(monkeypatch, env["mod"])
     observed: dict[str, Any] = {}
 
     def _run_close_advice(**kwargs):
@@ -1157,18 +979,7 @@ def test_run_one_account_passes_a_datetime_to_roll_portfolio_refresh(
     """
 
     prepared_manifest = tmp_path / "prepared-option-context.manifest.json"
-    request = replace(
-        _make_request(
-            tmp_path,
-            prefetch_done=True,
-            close_advice_enabled=True,
-        ),
-        prepared_option_positions_context_manifest=prepared_manifest,
-        prepared_option_positions_context_manifest_sha256="a" * 64,
-        required_data_snapshot_sha256="b" * 64,
-        prepared_portfolio_context_manifest=tmp_path / "prepared-portfolio.manifest.json",
-        prepared_portfolio_context_manifest_sha256="c" * 64,
-    )
+    request = _prepared_close_request(tmp_path, prepared_manifest)
     env = _install_common_patches(monkeypatch, request)
     sealed_portfolio = {
         "position_snapshot_input": {
@@ -1191,40 +1002,10 @@ def test_run_one_account_passes_a_datetime_to_roll_portfolio_refresh(
             ],
         },
     )
-    monkeypatch.setattr(
-        env["mod"],
-        "decide_account_scan_gate",
-        lambda **_kwargs: {
-            "run_pipeline": True,
-            "ran_scan": True,
-            "meaningful": True,
-            "result_reason": "run",
-        },
-    )
+    _allow_scan_gate(monkeypatch, env["mod"])
 
-    def _run_pipeline_script(**kwargs):
-        kwargs["report_dir"].mkdir(parents=True, exist_ok=True)
-        return SimpleNamespace(returncode=0, stdout="", stderr="")
-
-    monkeypatch.setattr(env["mod"], "run_pipeline_script", _run_pipeline_script)
-    monkeypatch.setattr(
-        env["mod"],
-        "normalize_pipeline_subprocess_output",
-        lambda **kwargs: {
-            "returncode": kwargs["returncode"],
-            "adapter": "pipeline",
-        },
-    )
-    monkeypatch.setattr(
-        env["mod"],
-        "decide_pipeline_execution_result",
-        lambda **_kwargs: {
-            "ok": True,
-            "ran_scan": True,
-            "meaningful": True,
-            "reason": "ok",
-        },
-    )
+    monkeypatch.setattr(env["mod"], "run_pipeline_script", _successful_pipeline)
+    _install_successful_pipeline_result(monkeypatch, env["mod"])
     refresh_calls: list[dict[str, Any]] = []
 
     def _load_refreshed(**kwargs):
@@ -1359,7 +1140,10 @@ def test_roll_portfolio_refresh_skips_a_fresh_sealed_snapshot(
     now = datetime(2026, 11, 10, 6, 34, tzinfo=timezone.utc)
     prepared = _position_snapshot_context(now - timedelta(seconds=30))
 
+    calls = []
+
     def fail(**_kwargs):
+        calls.append(True)
         raise AssertionError("a fresh sealed snapshot must not trigger a live refresh")
 
     monkeypatch.setattr(module, "load_account_portfolio_context", fail)
@@ -1367,6 +1151,8 @@ def test_roll_portfolio_refresh_skips_a_fresh_sealed_snapshot(
         base=tmp_path, account="lx", config={"portfolio": {"broker": "富途"}},
         prepared=prepared, now=now,
     ) is prepared
+
+    assert calls == []
 
 
 @pytest.mark.parametrize("failure", ["raises", "errors", "stale"])
@@ -1378,7 +1164,10 @@ def test_roll_portfolio_refresh_keeps_the_sealed_snapshot_when_live_fails(
     now = datetime(2026, 11, 10, 6, 34, tzinfo=timezone.utc)
     prepared = _position_snapshot_context(now - timedelta(seconds=250))
 
+    calls = []
+
     def load(**_kwargs):
+        calls.append(True)
         if failure == "raises":
             raise RuntimeError("opend unavailable")
         if failure == "errors":
@@ -1390,6 +1179,8 @@ def test_roll_portfolio_refresh_keeps_the_sealed_snapshot_when_live_fails(
         base=tmp_path, account="lx", config={"portfolio": {"broker": "富途"}},
         prepared=prepared, now=now,
     ) is prepared
+
+    assert calls == [True]
 
 
 def test_roll_portfolio_refresh_gate_requires_an_open_short_call() -> None:
