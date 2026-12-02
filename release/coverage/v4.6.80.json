@@ -1,0 +1,132 @@
+{
+  "schema_version": "release_delta_coverage.v2",
+  "target_version": "4.6.80",
+  "base": {
+    "tag": "v4.6.79",
+    "commit": "1055c703323b5d153701fa58a89d213b743a6417"
+  },
+  "reviewed_head": "79b3921a6fd89371b5615bd765f563a3850f0a8a",
+  "commits": [
+    {
+      "sha": "8bd728d314384bd6171d6d765e9acb4059b7638e",
+      "subject": "refactor(wheel): decompose project_wheel_lifecycles into pure module helpers"
+    },
+    {
+      "sha": "d060863ffa278fa40ed4d8515ce2d45ca8fd01cc",
+      "subject": "Merge pull request #1329 from liuxie066/refactor/issue-1312-wheel-projection"
+    },
+    {
+      "sha": "cdce57c9f7fc4a0f74a15e5efb3d416f46fcf8b5",
+      "subject": "refactor(engine): decompose evaluate_opening_candidate_policy into focused helpers"
+    },
+    {
+      "sha": "5a54f142c941d0260d99e082af6f8348313e4306",
+      "subject": "Merge pull request #1330 from liuxie066/refactor/issue-1325-opening-candidate-policy"
+    },
+    {
+      "sha": "26874502786fb6297331a78efe8e57199bf1b123",
+      "subject": "refactor(assigned-stock): decompose _attribute_covered_calls with centralized commit"
+    },
+    {
+      "sha": "d3bc7acafea004a94b7344ac24d785bb0d130c4e",
+      "subject": "Merge pull request #1331 from liuxie066/refactor/issue-1320-attribute-covered-calls"
+    },
+    {
+      "sha": "c13722e5edaabe4c4f6463f13b9e9d98c2a1f168",
+      "subject": "fix(domain): tighten opening policy observation window and deepreview regressions"
+    },
+    {
+      "sha": "79b3921a6fd89371b5615bd765f563a3850f0a8a",
+      "subject": "Merge pull request #1334 from liuxie066/fix/deepreview-entropy-batch1-followups"
+    }
+  ],
+  "release_notes": [
+    {
+      "category": "Bug Fixes",
+      "text": "修复 Bot 读取开仓策略实现时因单次代码观测窗口截断而遗漏条件投影的问题；策略行为和筛选结果保持不变。",
+      "commits": [
+        "c13722e5edaabe4c4f6463f13b9e9d98c2a1f168"
+      ]
+    }
+  ],
+  "no_release_note": [
+    {
+      "commit": "8bd728d314384bd6171d6d765e9acb4059b7638e",
+      "reason": "纯行为不变的内部复杂度拆分/测试与合并提交，无独立用户或运营可见变化；发布影响由 PR #1334 修复的 Bot 代码观测截断 Bug 统一说明。"
+    },
+    {
+      "commit": "d060863ffa278fa40ed4d8515ce2d45ca8fd01cc",
+      "reason": "纯行为不变的内部复杂度拆分/测试与合并提交，无独立用户或运营可见变化；发布影响由 PR #1334 修复的 Bot 代码观测截断 Bug 统一说明。"
+    },
+    {
+      "commit": "cdce57c9f7fc4a0f74a15e5efb3d416f46fcf8b5",
+      "reason": "纯行为不变的内部复杂度拆分/测试与合并提交，无独立用户或运营可见变化；发布影响由 PR #1334 修复的 Bot 代码观测截断 Bug 统一说明。"
+    },
+    {
+      "commit": "5a54f142c941d0260d99e082af6f8348313e4306",
+      "reason": "纯行为不变的内部复杂度拆分/测试与合并提交，无独立用户或运营可见变化；发布影响由 PR #1334 修复的 Bot 代码观测截断 Bug 统一说明。"
+    },
+    {
+      "commit": "26874502786fb6297331a78efe8e57199bf1b123",
+      "reason": "纯行为不变的内部复杂度拆分/测试与合并提交，无独立用户或运营可见变化；发布影响由 PR #1334 修复的 Bot 代码观测截断 Bug 统一说明。"
+    },
+    {
+      "commit": "d3bc7acafea004a94b7344ac24d785bb0d130c4e",
+      "reason": "纯行为不变的内部复杂度拆分/测试与合并提交，无独立用户或运营可见变化；发布影响由 PR #1334 修复的 Bot 代码观测截断 Bug 统一说明。"
+    },
+    {
+      "commit": "79b3921a6fd89371b5615bd765f563a3850f0a8a",
+      "reason": "纯行为不变的内部复杂度拆分/测试与合并提交，无独立用户或运营可见变化；发布影响由 PR #1334 修复的 Bot 代码观测截断 Bug 统一说明。"
+    }
+  ],
+  "design_evidence": [
+    {
+      "commit": "8bd728d314384bd6171d6d765e9acb4059b7638e",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1329"
+      ]
+    },
+    {
+      "commit": "d060863ffa278fa40ed4d8515ce2d45ca8fd01cc",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1329"
+      ]
+    },
+    {
+      "commit": "cdce57c9f7fc4a0f74a15e5efb3d416f46fcf8b5",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1330"
+      ]
+    },
+    {
+      "commit": "5a54f142c941d0260d99e082af6f8348313e4306",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1330"
+      ]
+    },
+    {
+      "commit": "26874502786fb6297331a78efe8e57199bf1b123",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1331"
+      ]
+    },
+    {
+      "commit": "d3bc7acafea004a94b7344ac24d785bb0d130c4e",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1331"
+      ]
+    },
+    {
+      "commit": "c13722e5edaabe4c4f6463f13b9e9d98c2a1f168",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1334"
+      ]
+    },
+    {
+      "commit": "79b3921a6fd89371b5615bd765f563a3850f0a8a",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1334"
+      ]
+    }
+  ]
+}
