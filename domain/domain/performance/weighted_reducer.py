@@ -60,6 +60,7 @@ _EXPIRY_CLOSE_TYPES = {
     "expiration_zero_close",
     "expired",
 }
+_STATUS_RANK = {"observed": 0, "estimated": 1, "partial": 2}
 
 
 class PerformanceScopeError(ValueError):
@@ -140,89 +141,238 @@ def reduce_option_performance(
 ) -> PerformanceReduction:
     """Reduce one projection; omitted basis preserves the offline combined contract."""
 
-    legacy_report = basis is None
-    basis = "opening_cohort" if legacy_report else basis
-    if basis not in {"opening_cohort", "terminated", "cashflow"}:
-        raise ValueError("basis must be terminated, opening_cohort, or cashflow")
-    account_scope = str(account or "").strip().lower() or None
-    account_values = None if accounts is None else tuple(accounts) if not isinstance(accounts, (str, bytes)) else accounts
-    if account_values is not None and (
-        isinstance(account_values, (str, bytes)) or not account_values
-        or any(not isinstance(item, str) or not item.strip() for item in account_values)
-    ):
-        raise ValueError("accounts must contain nonblank account names")
-    account_scopes = {item.strip().lower() for item in account_values or ()}
-    if account_scope:
-        account_scopes = {account_scope}
-    if broker is not None and (not isinstance(broker, str) or not broker.strip()):
-        raise ValueError("broker must be nonblank")
-    broker_scope = normalize_broker(broker) if broker is not None else None
-    period_cashflow, cashflow_facts = reduce_period_option_cashflow(
-        projection, period=period, accounts=account_scopes or None, broker=broker_scope,
-        fee_cash_events=fee_cash_events, fee_mode=fee_mode,
+    legacy_report, resolved_basis, account_scopes, broker_scope = _resolve_reduction_scope(
+        basis=basis,
+        account=account,
+        accounts=accounts,
+        broker=broker,
     )
-    if basis == "cashflow":
+    period_cashflow, cashflow_facts = reduce_period_option_cashflow(
+        projection,
+        period=period,
+        accounts=account_scopes or None,
+        broker=broker_scope,
+        fee_cash_events=fee_cash_events,
+        fee_mode=fee_mode,
+    )
+    if resolved_basis == "cashflow":
         return PerformanceReduction(
-            period=period, facts=(), breakdowns={}, diagnostics=(), cashflow_facts=cashflow_facts,
-            bundle={"period_option_net_cashflow": period_cashflow,
-                    "status": period_cashflow["status"], "missing": period_cashflow["missing"]},
+            period=period,
+            facts=(),
+            breakdowns={},
+            diagnostics=(),
+            cashflow_facts=cashflow_facts,
+            bundle={
+                "period_option_net_cashflow": period_cashflow,
+                "status": period_cashflow["status"],
+                "missing": period_cashflow["missing"],
+            },
         )
     allocations_by_lot: dict[str, list[OptionEconomicAllocation]] = defaultdict(list)
     for allocation in projection.allocations:
         allocations_by_lot[allocation.target_lot_id].append(allocation)
-    diagnostics = tuple(
-        item
-        for item in projection.diagnostics
-        if _diagnostic_in_scope(
-            item,
-            accounts=account_scopes,
-            broker=broker_scope,
-        )
-    )
     lots_by_id = {lot.lot_id: lot for lot in projection.lots}
-    diagnostics = tuple(
-        item
-        for item in diagnostics
-        if basis == "terminated" or _diagnostic_in_period(item, lots_by_id=lots_by_id, period=period)
+    diagnostics, diagnostic_missing, affected_lot_missing, failed_lot_ids = _collect_scoped_diagnostics(
+        projection.diagnostics,
+        lots_by_id=lots_by_id,
+        period=period,
+        basis=resolved_basis,
+        accounts=account_scopes,
+        broker=broker_scope,
     )
-    if any(item.severity == "error" and item.code not in PERFORMANCE_PARTIAL_PROJECTION_CODES for item in diagnostics):
-        raise PerformanceScopeError("ledger projection contains an in-scope error")
+    opens_by_lot = {lot_id_for_open_event(event): event for event in projection.effective_open_events}
+    selected_lot_ids = _select_lot_ids(
+        lots_by_id,
+        allocations_by_lot=allocations_by_lot,
+        failed_lot_ids=failed_lot_ids,
+        period=period,
+        basis=resolved_basis,
+        accounts=account_scopes,
+        broker=broker_scope,
+    )
+    if selected_lot_ids - set(opens_by_lot) - failed_lot_ids:
+        raise PerformanceScopeError("effective opening facts are incomplete")
+    if set(allocations_by_lot) - set(lots_by_id):
+        raise PerformanceScopeError("economic allocation targets an unknown lot")
+    valid_combo_group_ids = _valid_combo_group_ids(projection.effective_open_events)
+    allocation_facts = _build_allocation_facts(
+        selected_lot_ids,
+        lots_by_id=lots_by_id,
+        opens_by_lot=opens_by_lot,
+        allocations_by_lot=allocations_by_lot,
+        affected_lot_missing=affected_lot_missing,
+        failed_lot_ids=failed_lot_ids,
+        valid_combo_group_ids=valid_combo_group_ids,
+        period=period,
+    )
+    ordered_facts = (
+        _filter_terminated_facts(
+            allocation_facts,
+            period=period,
+            effective_cash_events=projection.effective_cash_events,
+            cashflow_facts=cashflow_facts,
+        )
+        if resolved_basis == "terminated"
+        else allocation_facts
+    )
+    breakdowns = _breakdowns(ordered_facts, statistic_days=period.statistic_days)
+    bundle = _finalize_performance_bundle(
+        ordered_facts,
+        allocation_facts=allocation_facts,
+        breakdowns=breakdowns,
+        projection=projection,
+        allocations_by_lot=allocations_by_lot,
+        period=period,
+        basis=resolved_basis,
+        accounts=account_scopes,
+        broker=broker_scope,
+        diagnostic_missing=diagnostic_missing,
+        period_cashflow=period_cashflow,
+        legacy_report=legacy_report,
+    )
+    return PerformanceReduction(
+        period=period,
+        facts=ordered_facts,
+        bundle=bundle,
+        breakdowns=breakdowns,
+        diagnostics=diagnostics,
+        cashflow_facts=cashflow_facts,
+    )
 
-    diagnostic_missing = tuple(
-        sorted({reason for item in diagnostics if (reason := _DIAGNOSTIC_REASONS.get(item.code))})
-    )
-    affected_lot_missing = _affected_lot_missing(diagnostics)
+
+def _normalize_account_scopes(
+    *,
+    account: str | None,
+    accounts: Iterable[str] | None,
+) -> set[str]:
+    account_scope = str(account or "").strip().lower()
+    normalized: set[str] = set()
+    if accounts is not None:
+        if isinstance(accounts, (str, bytes)):
+            raise ValueError("accounts must contain nonblank account names")
+        for item in accounts:
+            if not isinstance(item, str) or not item.strip():
+                raise ValueError("accounts must contain nonblank account names")
+            normalized.add(item.strip().lower())
+        if not normalized:
+            raise ValueError("accounts must contain nonblank account names")
+    return {account_scope} if account_scope else normalized
+
+
+def _resolve_reduction_scope(
+    *,
+    basis: str | None,
+    account: str | None,
+    accounts: Iterable[str] | None,
+    broker: str | None,
+) -> tuple[bool, str, set[str], str | None]:
+    legacy_report = basis is None
+    resolved_basis = "opening_cohort" if legacy_report else basis
+    if resolved_basis not in {"opening_cohort", "terminated", "cashflow"}:
+        raise ValueError("basis must be terminated, opening_cohort, or cashflow")
+    account_scopes = _normalize_account_scopes(account=account, accounts=accounts)
+    if broker is not None and (not isinstance(broker, str) or not broker.strip()):
+        raise ValueError("broker must be nonblank")
+    broker_scope = normalize_broker(broker) if broker is not None else None
+    return legacy_report, resolved_basis, account_scopes, broker_scope
+
+
+def _collect_scoped_diagnostics(
+    raw_diagnostics: Sequence[LedgerDiagnostic],
+    *,
+    lots_by_id: Mapping[str, PositionLot],
+    period: PeriodWindow,
+    basis: str,
+    accounts: set[str],
+    broker: str | None,
+) -> tuple[
+    tuple[LedgerDiagnostic, ...],
+    tuple[str, ...],
+    dict[str, tuple[str, ...]],
+    set[str],
+]:
+    diagnostics: list[LedgerDiagnostic] = []
+    diagnostic_reasons: set[str] = set()
+    for item in raw_diagnostics:
+        if not _diagnostic_in_scope(item, accounts=accounts, broker=broker):
+            continue
+        if basis != "terminated" and not _diagnostic_in_period(item, lots_by_id=lots_by_id, period=period):
+            continue
+        if item.severity == "error" and item.code not in PERFORMANCE_PARTIAL_PROJECTION_CODES:
+            raise PerformanceScopeError("ledger projection contains an in-scope error")
+        diagnostics.append(item)
+        reason = _DIAGNOSTIC_REASONS.get(item.code)
+        if reason:
+            diagnostic_reasons.add(reason)
+    scoped_diagnostics = tuple(diagnostics)
+    affected_lot_missing = _affected_lot_missing(scoped_diagnostics)
     failed_lot_ids = {
         lot_id
         for lot_id, missing in affected_lot_missing.items()
-        if any(reason in _ECONOMIC_FAILURES for reason in missing)
+        if _ECONOMIC_FAILURES.intersection(missing)
     }
+    return (
+        scoped_diagnostics,
+        tuple(sorted(diagnostic_reasons)),
+        affected_lot_missing,
+        failed_lot_ids,
+    )
 
-    opens_by_lot = {lot_id_for_open_event(event): event for event in projection.effective_open_events}
-    selected_lot_ids = {
-        lot_id
-        for lot_id, lot in lots_by_id.items()
-        if (period.contains(lot.opened_at_ms) if basis == "opening_cohort" else (
-            lot.opened_at_ms < period.effective_end_exclusive_at_ms and (
-                any(period.contains(a.closed_at_ms) for a in allocations_by_lot.get(lot_id, ()))
-                or (_expiration_end_ms(lot.contract_key.expiration_ymd) <= period.effective_end_exclusive_at_ms
-                    and sum(a.contracts for a in allocations_by_lot.get(lot_id, ())
-                            if a.closed_at_ms < period.effective_end_exclusive_at_ms) < lot.contracts_opened)
-                or lot_id in failed_lot_ids
+
+def _lot_selected_for_terminated_basis(
+    lot: PositionLot,
+    *,
+    allocations: Sequence[OptionEconomicAllocation],
+    period: PeriodWindow,
+    is_failed: bool,
+) -> bool:
+    if lot.opened_at_ms >= period.effective_end_exclusive_at_ms:
+        return False
+    if is_failed or any(period.contains(item.closed_at_ms) for item in allocations):
+        return True
+    if _expiration_end_ms(lot.contract_key.expiration_ymd) > period.effective_end_exclusive_at_ms:
+        return False
+    closed_before_end = sum(
+        item.contracts
+        for item in allocations
+        if item.closed_at_ms < period.effective_end_exclusive_at_ms
+    )
+    return closed_before_end < lot.contracts_opened
+
+
+def _select_lot_ids(
+    lots_by_id: Mapping[str, PositionLot],
+    *,
+    allocations_by_lot: Mapping[str, Sequence[OptionEconomicAllocation]],
+    failed_lot_ids: set[str],
+    period: PeriodWindow,
+    basis: str,
+    accounts: set[str],
+    broker: str | None,
+) -> set[str]:
+    selected: set[str] = set()
+    for lot_id, lot in lots_by_id.items():
+        if accounts and lot.contract_key.account not in accounts:
+            continue
+        if broker and lot.contract_key.broker != broker:
+            continue
+        if basis == "opening_cohort":
+            matched = period.contains(lot.opened_at_ms)
+        else:
+            matched = _lot_selected_for_terminated_basis(
+                lot,
+                allocations=allocations_by_lot.get(lot_id, ()),
+                period=period,
+                is_failed=lot_id in failed_lot_ids,
             )
-        ))
-        and (not account_scopes or lot.contract_key.account in account_scopes)
-        and (not broker_scope or lot.contract_key.broker == broker_scope)
-    }
-    if selected_lot_ids - set(opens_by_lot) - failed_lot_ids:
-        raise PerformanceScopeError("effective opening facts are incomplete")
+        if matched:
+            selected.add(lot_id)
+    return selected
 
-    unknown_lots = set(allocations_by_lot) - set(lots_by_id)
-    if unknown_lots:
-        raise PerformanceScopeError("economic allocation targets an unknown lot")
 
+def _valid_combo_group_ids(open_events: Sequence[TradeEvent]) -> set[str]:
     combo_group_counts: dict[str, int] = defaultdict(int)
-    for event in projection.effective_open_events:
+    for event in open_events:
         resolved_metadata = resolve_strategy_metadata(
             event.raw_payload,
             source_id=event.event_id,
@@ -238,19 +388,23 @@ def reduce_option_performance(
             )
         ):
             combo_group_counts[group_id] += 1
-    valid_combo_group_ids = {
-        group_id for group_id, count in combo_group_counts.items() if count == 2
-    }
+    return {group_id for group_id, count in combo_group_counts.items() if count == 2}
 
+
+def _build_allocation_facts(
+    selected_lot_ids: set[str],
+    *,
+    lots_by_id: Mapping[str, PositionLot],
+    opens_by_lot: Mapping[str, TradeEvent],
+    allocations_by_lot: Mapping[str, Sequence[OptionEconomicAllocation]],
+    affected_lot_missing: Mapping[str, tuple[str, ...]],
+    failed_lot_ids: set[str],
+    valid_combo_group_ids: set[str],
+    period: PeriodWindow,
+) -> tuple[WeightedOptionFact, ...]:
     facts: list[WeightedOptionFact] = []
-    for lot_id in sorted(lots_by_id):
+    for lot_id in sorted(selected_lot_ids):
         lot = lots_by_id[lot_id]
-        if lot_id not in selected_lot_ids:
-            continue
-        if account_scopes and lot.contract_key.account not in account_scopes:
-            continue
-        if broker_scope and lot.contract_key.broker != broker_scope:
-            continue
         lot_missing = set(affected_lot_missing.get(lot_id, ()))
         if lot_id in failed_lot_ids:
             facts.append(_failed_fact(lot, missing=tuple(sorted(lot_missing))))
@@ -274,64 +428,85 @@ def reduce_option_performance(
                 lot_missing=tuple(sorted(lot_missing)),
             )
         )
+    return tuple(sorted(facts, key=_fact_sort_key))
 
-    allocation_facts = tuple(sorted(facts, key=_fact_sort_key))
-    if basis == "terminated":
-        facts = [fact for fact in allocation_facts
-                 if (fact.terminal_at_ms is not None and period.contains(fact.terminal_at_ms))
-                 or fact.state in {"failed", "unresolved_after_expiry"}]
-        # Missing lifecycle evidence must not become a proved zero or an earned opening credit.
-        terminal_cash_missing = {
-            cash["source_event_id"]: set(cash["missing"])
-            for cash in cashflow_facts if cash["fact_kind"] == "option_trade_cash_gross"
-        }
-        zero_price_terminal_ids = {
-            event.event_id for event in projection.effective_cash_events if event.price == 0
-        }
-        checked = []
-        for fact in facts:
-            income_missing = set(fact.win_missing)
-            # A proved zero-price economic close can earn income before its reason
-            # is classified. Keep the reason gap on win/row quality, not cash.
-            if (fact.state == "terminated" and fact.terminal_kind == "cause_pending"
-                    and fact.terminal_event_id in zero_price_terminal_ids
-                    and fact.terminal_option_cash == 0 and fact.option_net_cashflow is not None
-                    and fact.terminal_at_ms is not None and fact.terminal_at_ms >= fact.opened_at_ms
-                    and not fact.cash_missing and not fact.capital_missing
-                    and set(fact.missing) <= {"close_reason_pending"}):
-                income_missing.discard("close_reason_pending")
-            missing = {*income_missing, *terminal_cash_missing.get(fact.terminal_event_id, ())}
-            checked.append(replace(
-                fact, option_net_cashflow=None, status=MetricStatus.PARTIAL,
+
+def _is_terminated_basis_fact(fact: WeightedOptionFact, *, period: PeriodWindow) -> bool:
+    return (
+        (fact.terminal_at_ms is not None and period.contains(fact.terminal_at_ms))
+        or fact.state in {"failed", "unresolved_after_expiry"}
+    )
+
+
+def _is_proved_zero_price_cause_pending(
+    fact: WeightedOptionFact,
+    *,
+    zero_price_terminal_ids: set[str],
+) -> bool:
+    if (
+        fact.state != "terminated"
+        or fact.terminal_kind != "cause_pending"
+        or fact.terminal_event_id not in zero_price_terminal_ids
+        or fact.terminal_option_cash != 0
+        or fact.option_net_cashflow is None
+    ):
+        return False
+    return (
+        fact.terminal_at_ms is not None
+        and fact.terminal_at_ms >= fact.opened_at_ms
+        and not fact.cash_missing
+        and not fact.capital_missing
+        and set(fact.missing) <= {"close_reason_pending"}
+    )
+
+
+def _filter_terminated_facts(
+    allocation_facts: Sequence[WeightedOptionFact],
+    *,
+    period: PeriodWindow,
+    effective_cash_events: Sequence[TradeEvent],
+    cashflow_facts: Sequence[Mapping[str, Any]],
+) -> tuple[WeightedOptionFact, ...]:
+    # Missing lifecycle evidence must not become a proved zero or an earned opening credit.
+    terminal_cash_missing = {
+        cash["source_event_id"]: set(cash["missing"])
+        for cash in cashflow_facts
+        if cash["fact_kind"] == "option_trade_cash_gross"
+    }
+    zero_price_terminal_ids = {
+        event.event_id
+        for event in effective_cash_events
+        if event.price == 0
+    }
+    checked: list[WeightedOptionFact] = []
+    for fact in allocation_facts:
+        if not _is_terminated_basis_fact(fact, period=period):
+            continue
+        income_missing = set(fact.win_missing)
+        # A proved zero-price economic close can earn income before its reason
+        # is classified. Keep the reason gap on win/row quality, not cash.
+        if _is_proved_zero_price_cause_pending(fact, zero_price_terminal_ids=zero_price_terminal_ids):
+            income_missing.discard("close_reason_pending")
+        missing = {*income_missing, *terminal_cash_missing.get(fact.terminal_event_id, ())}
+        if missing:
+            fact = replace(
+                fact,
+                option_net_cashflow=None,
+                status=MetricStatus.PARTIAL,
                 cash_missing=tuple(sorted({*fact.cash_missing, *missing})),
                 missing=tuple(sorted({*fact.missing, *missing})),
-            ) if missing else fact)
-        facts = checked
-    ordered_facts = tuple(sorted(facts, key=_fact_sort_key))
-    breakdowns = _breakdowns(
-        ordered_facts,
-        statistic_days=period.statistic_days,
-    )
-    bundle = _aggregate_bundle(
-        ordered_facts,
-        statistic_days=period.statistic_days,
-        scoped_missing=(reason for reason in diagnostic_missing if reason != "strategy_attribution_conflict"),
-    )
-    cny_total = _cny_cashflow_total(
-        ordered_facts,
-        events=projection.effective_cash_events,
-        allocation_facts=allocation_facts if basis == "terminated" else None,
-    )
+            )
+        checked.append(fact)
+    return tuple(sorted(checked, key=_fact_sort_key))
+
+
+def _merge_cny_and_breakdown_quality(
+    bundle: Mapping[str, Any],
+    *,
+    cny_total: Mapping[str, Any],
+    breakdowns: Mapping[str, tuple[Mapping[str, Any], ...]],
+) -> dict[str, Any]:
     cny_missing = set(cny_total["missing"])
-    bundle = {
-        **bundle,
-        "option_net_cashflow": {
-            **bundle["option_net_cashflow"],
-            "cny_total": cny_total,
-        },
-        "status": MetricStatus.PARTIAL if cny_missing else bundle["status"],
-        "missing": tuple(sorted({*bundle["missing"], *cny_missing})),
-    }
     partial_breakdown_missing = {
         reason
         for rows in breakdowns.values()
@@ -339,35 +514,68 @@ def reduce_option_performance(
         if row["status"] == MetricStatus.PARTIAL
         for reason in row["missing"]
     }
-    if partial_breakdown_missing:
-        bundle = {
-            **bundle,
-            "status": MetricStatus.PARTIAL,
-            "missing": tuple(sorted({*bundle["missing"], *partial_breakdown_missing})),
-        }
+    extra_missing = cny_missing | partial_breakdown_missing
+    return {
+        **bundle,
+        "option_net_cashflow": {
+            **bundle["option_net_cashflow"],
+            "cny_total": cny_total,
+        },
+        "status": MetricStatus.PARTIAL if extra_missing else bundle["status"],
+        "missing": tuple(sorted({*bundle["missing"], *extra_missing})),
+    }
+
+
+def _finalize_performance_bundle(
+    ordered_facts: Sequence[WeightedOptionFact],
+    *,
+    allocation_facts: Sequence[WeightedOptionFact],
+    breakdowns: Mapping[str, tuple[Mapping[str, Any], ...]],
+    projection: ProjectionResult,
+    allocations_by_lot: Mapping[str, Sequence[OptionEconomicAllocation]],
+    period: PeriodWindow,
+    basis: str,
+    accounts: set[str],
+    broker: str | None,
+    diagnostic_missing: Sequence[str],
+    period_cashflow: Mapping[str, Any],
+    legacy_report: bool,
+) -> dict[str, Any]:
+    bundle = _aggregate_bundle(
+        ordered_facts,
+        statistic_days=period.statistic_days,
+        scoped_missing=tuple(
+            reason for reason in diagnostic_missing if reason != "strategy_attribution_conflict"
+        ),
+    )
+    cny_total = _cny_cashflow_total(
+        ordered_facts,
+        events=projection.effective_cash_events,
+        allocation_facts=allocation_facts if basis == "terminated" else None,
+    )
+    bundle = _merge_cny_and_breakdown_quality(
+        bundle,
+        cny_total=cny_total,
+        breakdowns=breakdowns,
+    )
     bundle = {
         **bundle,
         "daily_occupied_capital": _daily_occupied_capital(
-            projection, allocations_by_lot=allocations_by_lot, period=period,
-            accounts=account_scopes, broker=broker_scope,
+            projection,
+            allocations_by_lot=allocations_by_lot,
+            period=period,
+            accounts=accounts,
+            broker=broker,
         ),
     }
     if legacy_report:
-        bundle = {
+        return {
             **bundle,
             "period_option_net_cashflow": period_cashflow,
-            "status": max((bundle["status"], period_cashflow["status"]),
-                          key={"observed": 0, "estimated": 1, "partial": 2}.__getitem__),
+            "status": max((bundle["status"], period_cashflow["status"]), key=_STATUS_RANK.__getitem__),
             "missing": tuple(sorted({*bundle["missing"], *period_cashflow["missing"]})),
         }
-    return PerformanceReduction(
-        period=period,
-        facts=ordered_facts,
-        bundle=bundle,
-        breakdowns=breakdowns,
-        diagnostics=diagnostics,
-        cashflow_facts=cashflow_facts,
-    )
+    return bundle
 
 
 def _daily_occupied_capital(
