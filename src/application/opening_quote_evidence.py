@@ -651,15 +651,55 @@ def stock_valuation_quote_unavailable_reason(
             return 'quote_observation_time_mismatch'
     except (ValueError, TypeError, InvalidOperation):
         return 'quote_observation_invalid'
+    valuation_at = datetime.fromtimestamp(valuation_at_ms / 1000, timezone.utc)
     observation = normalize_underlier_observation(
         code=str(evidence.get("code") or ""), market=str(evidence.get("market") or ""),
         snapshot_row={"code": evidence.get("code"), "last_price": evidence.get("last_price"),
                       "update_time": evidence.get("update_time"), "sec_status": evidence.get("sec_status"),
                       "suspension": evidence.get("suspension")},
         market_state_row={"code": evidence.get("code"), "market_state": evidence.get("market_state")},
-        now_utc=datetime.fromtimestamp(valuation_at_ms / 1000, timezone.utc),
+        now_utc=valuation_at,
     )
     if observation.status != "ready" or observation.observed_at_utc is None:
+        session_calendar = snapshot.get("session_calendar_evidence")
+        if (
+            observation.status == "data_unavailable"
+            and observation.reason_code == "underlier_quote_stale"
+            and observation.observed_at_utc is not None
+            and observation.market == "HK"
+            and observation.market_state == "AFTERNOON"
+            and isinstance(session_calendar, Mapping)
+        ):
+            received_at = _parse_receipt_time(snapshot.get("snapshot_received_at_utc"))
+            if received_at is None:
+                return "valuation_snapshot_receipt_missing_or_invalid"
+            receipt_age = (valuation_at - received_at).total_seconds()
+            if receipt_age < 0:
+                return "valuation_snapshot_receipt_in_future"
+            if receipt_age > OPENING_QUOTE_MAX_AGE_SECONDS:
+                return "valuation_snapshot_receipt_stale"
+            observed_at = datetime.fromisoformat(observation.observed_at_utc)
+            if observed_at > received_at:
+                return "underlier_update_time_in_future"
+            from domain.domain.performance.strategy_evaluation import intraday_trading_age_from_calendar
+
+            try:
+                trading_age = intraday_trading_age_from_calendar(
+                    market=observation.market,
+                    observed_at_utc=observed_at,
+                    now_utc=valuation_at,
+                    calendar=dict(session_calendar),
+                    at_ms=valuation_at_ms,
+                )
+            except ValueError as exc:
+                return str(exc) or "session_calendar_invalid"
+            if trading_age > OPENING_QUOTE_MAX_AGE_SECONDS:
+                return "underlier_quote_stale"
+            return (
+                None
+                if int(observed_at.timestamp() * 1000) == int(snapshot["quote_time_ms"])
+                else "quote_observation_time_mismatch"
+            )
         return observation.reason_code or observation.status
     return (None if int(datetime.fromisoformat(observation.observed_at_utc).timestamp() * 1000) == int(snapshot["quote_time_ms"])
             else 'quote_observation_time_mismatch')

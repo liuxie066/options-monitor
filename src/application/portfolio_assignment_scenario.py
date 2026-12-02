@@ -302,12 +302,75 @@ def _amount(value: Any) -> Decimal | None:
     return amount if amount.is_finite() else None
 
 
+def _build_rejected_quote_record(
+    *,
+    code: str,
+    underlier: Any,
+    observed: Any,
+    source: str,
+    reject_stage: str,
+    reject_reason: str,
+    evaluated_at_ms: int,
+    calendar: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    evaluated_dt = datetime.fromtimestamp(evaluated_at_ms / 1000, timezone.utc)
+    raw_obs = observed.to_dict() if hasattr(observed, "to_dict") else {}
+    raw_diag = getattr(observed, "raw_snapshot_diagnostics", None)
+    diag = raw_diag if isinstance(raw_diag, Mapping) else {}
+    raw_observed_at = raw_obs.get("observed_at_utc")
+    wall_age = raw_obs.get("age_seconds")
+    trading_age: float | None = None
+    if raw_observed_at:
+        try:
+            obs_dt = datetime.fromisoformat(str(raw_observed_at))
+            if wall_age is None:
+                wall_age = round((evaluated_dt - obs_dt).total_seconds(), 3)
+            if isinstance(calendar, Mapping):
+                from domain.domain.performance.strategy_evaluation import intraday_trading_age_from_calendar
+
+                trading_age = intraday_trading_age_from_calendar(
+                    market=underlier.market,
+                    observed_at_utc=obs_dt,
+                    now_utc=evaluated_dt,
+                    calendar=dict(calendar),
+                    at_ms=evaluated_at_ms,
+                )
+        except Exception:
+            trading_age = None
+    return {
+        "code": code,
+        "provider_code": underlier.code,
+        "market": underlier.market,
+        "currency": underlier.currency,
+        "source": source,
+        "reject_stage": reject_stage,
+        "reject_reason": reject_reason,
+        "raw_price": raw_obs.get("last_price"),
+        "raw_update_time": raw_obs.get("update_time"),
+        "raw_observed_at_utc": raw_observed_at,
+        "snapshot_requested_at_utc": getattr(observed, "snapshot_requested_at_utc", None),
+        "snapshot_received_at_utc": getattr(observed, "snapshot_received_at_utc", None),
+        "evaluated_at_utc": evaluated_dt.isoformat(),
+        "wall_age_seconds": wall_age,
+        "trading_age_seconds": trading_age,
+        "market_state": raw_obs.get("market_state"),
+        "sec_status": raw_obs.get("sec_status"),
+        "suspension": raw_obs.get("suspension"),
+        "bid_price": diag.get("bid_price"),
+        "ask_price": diag.get("ask_price"),
+        "prev_close_price": diag.get("prev_close_price"),
+        "volume": diag.get("volume"),
+        "fetch_diagnostics": list(getattr(observed, "fetch_diagnostics", None) or []),
+    }
+
+
 def _read_futu_quotes(
     codes: Sequence[str],
     *,
     runtime_config: Mapping[str, Any],
     contexts: Mapping[str, Mapping[str, Any]],
     fx_observation: Mapping[str, Any] | None = None,
+    rejected_out: list[dict[str, Any]] | None = None,
 ) -> tuple[list[dict[str, Any]], list[str]]:
     """Read market prices for Futu symbols using the scenario FX observation."""
 
@@ -366,22 +429,47 @@ def _read_futu_quotes(
                 market=market, base_dir=repo_base(), snapshot_limit=fetch_limits.market_snapshot,
                 snapshot_batch_size=DEFAULT_OPEND_BATCH_MARKET_SNAPSHOT, **provider_kwargs,
             ))
+        quote_source_default = (
+            "futu_opend_market_snapshot" if provider.name == "opend" else f"{provider.name}_market_snapshot"
+        )
         for code, underlier in underliers.items():
             observed = observations.get(underlier.code)
+            stage = "observation_missing"
+            snapshot: dict[str, Any] | None = None
             try:
                 if observed is None:
                     raise ValueError("underlier_observation_missing")
+                stage = "valuation_quote"
                 snapshot = get_stock_valuation_quote(
                     gateway, symbol=code, underlier=underlier, observation=observed,
                     base_dir=repo_base(), calendar_cache=calendars,
                     history_limit=fetch_limits.history_kline, now_ms=now_ms, **provider_kwargs,
                 )
+                stage = "revalidation"
+                eval_ms = now_ms()
                 reason = stock_valuation_quote_unavailable_reason(
-                    snapshot, now_ms(), expected_currency=underlier.currency)
+                    snapshot, eval_ms, expected_currency=underlier.currency)
                 if reason:
                     raise ValueError(reason)
             except Exception as exc:
                 warnings.append(f"{code}: Futu quote unavailable ({exc})")
+                if rejected_out is not None:
+                    rejected_out.append(
+                        _build_rejected_quote_record(
+                            code=code,
+                            underlier=underlier,
+                            observed=observed,
+                            source=quote_source_default,
+                            reject_stage=stage,
+                            reject_reason=str(exc) or type(exc).__name__,
+                            evaluated_at_ms=now_ms(),
+                            calendar=(
+                                snapshot.get("session_calendar_evidence")
+                                if isinstance(snapshot, Mapping) and isinstance(snapshot.get("session_calendar_evidence"), Mapping)
+                                else calendars.get(underlier.market)
+                            ),
+                        )
+                    )
                 continue
             price = _amount(snapshot["spot"])
             observed_at = datetime.fromtimestamp(snapshot["quote_time_ms"] / 1000, timezone.utc).isoformat()
@@ -401,11 +489,14 @@ def _read_futu_quotes(
                 }
             quote = _valuation_quote(
                 code, underlier.currency, price, rate, observed_at, underlier.market, calendar=calendar,
-                source=("futu_opend_daily_close" if market_evidence else
-                        "futu_opend_market_snapshot" if provider.name == "opend" else f"{provider.name}_market_snapshot"),
+                source=("futu_opend_daily_close" if market_evidence else quote_source_default),
             )
             quote["quote_observed_at_ms"] = snapshot["quote_observed_at_ms"]
             quote["quote_observation"] = snapshot["quote_observation"]
+            if snapshot.get("snapshot_received_at_utc"):
+                quote["snapshot_received_at_utc"] = snapshot["snapshot_received_at_utc"]
+            if snapshot.get("session_calendar_evidence"):
+                quote["session_calendar_evidence"] = snapshot["session_calendar_evidence"]
             if market_evidence:
                 quote["market_evidence"] = market_evidence
             quotes.append(quote)
@@ -962,14 +1053,17 @@ def collect_assignment_portfolio_evidence(
         except (PortfolioEvidenceReadError, ValueError) as exc:
             pm_issues.append(str(exc))
         finally:
+            rejected_quotes: list[dict[str, Any]] = []
             futu_quotes, quote_issues = _read_futu_quotes(
                 supplemental_codes,
                 runtime_config=runtime_config,
                 contexts=futu_contexts,
                 fx_observation=fx_observation,
+                rejected_out=rejected_quotes,
             )
             futu_codes = {canonical_symbol(row.get("code")) for row in futu_quotes}
             evidence["quotes"] = futu_quotes + [dict(row) for row in pm_quotes if canonical_symbol(row.get("code")) not in futu_codes]
+            evidence["rejected_quotes"] = rejected_quotes
             quotes: dict[str, Mapping[str, Any]] = {}
             for row in futu_quotes:
                 if isinstance(row, Mapping) and (code := canonical_symbol(row.get("code") or row.get("symbol"))):

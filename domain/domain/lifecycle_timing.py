@@ -221,6 +221,60 @@ def regular_trading_intervals(
     return sorted(intervals)
 
 
+def effective_intraday_trading_age_seconds(
+    *,
+    market: str,
+    observed_at_utc: datetime,
+    now_utc: datetime,
+    calendar: Mapping[str, Any],
+) -> float:
+    """Return elapsed regular-session trading seconds within the same trading day.
+
+    Only scheduled intraday breaks (such as HK lunch 12:00-13:00 on WHOLE days)
+    are excluded. Cross-day spans, non-trading days, half-day post-close times,
+    pre-open observations, and future timestamps are rejected.
+    """
+    market_code = str(market or "").strip().upper()
+    if market_code not in _REGULAR_SESSION_HOURS:
+        raise ValueError("session_age_market_invalid")
+    if (
+        not isinstance(observed_at_utc, datetime)
+        or not isinstance(now_utc, datetime)
+        or observed_at_utc.tzinfo is None
+        or observed_at_utc.utcoffset() is None
+        or now_utc.tzinfo is None
+        or now_utc.utcoffset() is None
+    ):
+        raise ValueError("session_age_timestamp_invalid")
+    observed = observed_at_utc.astimezone(timezone.utc)
+    now = now_utc.astimezone(timezone.utc)
+    if observed > now:
+        raise ValueError("underlier_update_time_in_future")
+    zone = ZoneInfo(INSTRUMENT_POLICY_REGISTRY[f"{market_code}:standard_equity_option"]["timezone"])
+    observed_local = observed.astimezone(zone)
+    now_local = now.astimezone(zone)
+    if observed_local.date() != now_local.date():
+        raise ValueError("session_age_cross_day")
+    today = now_local.date()
+    intervals = regular_trading_intervals(
+        calendar, market=market_code, source_date=today, current_date=today,
+    )
+    day_intervals = [(start, end) for day, start, end in intervals if day == today]
+    if not day_intervals:
+        raise ValueError("session_age_non_trading_day")
+    if not any(start <= now <= end for start, end in day_intervals):
+        raise ValueError("session_age_outside_regular_session")
+    if observed < day_intervals[0][0]:
+        raise ValueError("session_age_before_open")
+    elapsed = 0.0
+    for seg_start, seg_end in day_intervals:
+        overlap_start = max(observed, seg_start)
+        overlap_end = min(now, seg_end)
+        if overlap_end > overlap_start:
+            elapsed += (overlap_end - overlap_start).total_seconds()
+    return round(elapsed, 3)
+
+
 def canonical_hash(value: Any) -> str:
     encoded = json.dumps(
         value,

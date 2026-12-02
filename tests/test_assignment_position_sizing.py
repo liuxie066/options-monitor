@@ -309,3 +309,120 @@ def test_unsettled_option_lifecycle_cannot_produce_known_assignment_weight(lifec
     )
     assert out["net_assets_cny"] is None
     assert out["unavailable_reasons"]
+
+
+def test_explicit_fx_missing_quote_reports_quote_missing_never_fx_evidence_missing():
+    data = _evidence(
+        holdings=[
+            {
+                "account": "sy",
+                "broker": "富途",
+                "code": "CNY-CASH",
+                "asset_type": "cash",
+                "currency": "CNY",
+                "quantity": "100000",
+                "market_value_cny": "100000",
+            },
+            {
+                "account": "sy",
+                "broker": "富途",
+                "code": "9992.HK",
+                "asset_type": "stock",
+                "currency": "HKD",
+                "quantity": "100",
+                "market_value_cny": "11449.50",
+            },
+            {
+                "account": "sy",
+                "broker": "富途",
+                "code": "9898.HK",
+                "asset_type": "stock",
+                "currency": "HKD",
+                "quantity": "700",
+                "market_value_cny": None,
+            },
+        ],
+        quotes=[_quote("9992.HK", currency="HKD", price=134.7, cny_price=114.495, fx=0.85)],
+        accounts=["sy"],
+    )
+    data["fx_rates_to_cny"] = {"HKDCNY": 0.85, "USDCNY": 6.66}
+
+    out = project_non_option_assignment_assets(accounts=["sy"], portfolio_evidence=data, option_positions=[])
+    assert out["net_assets_cny"] is None
+    assert "9898.HK:quote_missing" in out["unavailable_reasons"]
+    assert not any("fx_evidence_missing" in reason for reason in out["unavailable_reasons"])
+
+    row = {
+        "symbol": "9992.HK",
+        "broker": "富途",
+        "currency": "HKD",
+        "multiplier": 200,
+        "strike": 127.5,
+        "net_income_cny": 905.25,
+    }
+    fields = portfolio_concentration_fields(
+        row,
+        mode="put",
+        risk_ctx=ShortVolPortfolioContext(
+            nav_cny=None,
+            stock_value_cny_by_symbol={},
+            short_put_assignment_cny_by_symbol={},
+            short_put_assignment_total_cny=None,
+            account="sy",
+            portfolio_evidence=data,
+            assignment_positions=(),
+        ),
+    )
+    assert fields["symbol_concentration_current"] is None
+    assert fields["symbol_concentration_after_existing_assignments"] is None
+    assert fields["symbol_concentration_after"] is None
+    assert "9898.HK:quote_missing" in (fields["concentration_unavailable_reason"] or "")
+    assert "fx_evidence_missing" not in (fields["concentration_unavailable_reason"] or "")
+
+
+def test_explicit_fx_decouples_quote_errors_from_fx_errors_and_uses_native_price():
+    data = _evidence(
+        holdings=[
+            {
+                "account": "sy",
+                "broker": "富途",
+                "code": "CNY-CASH",
+                "asset_type": "cash",
+                "currency": "CNY",
+                "quantity": "10000",
+                "market_value_cny": "10000",
+            },
+            {
+                "account": "sy",
+                "broker": "富途",
+                "code": "9898.HK",
+                "asset_type": "stock",
+                "currency": "HKD",
+                "quantity": "100",
+                "market_value_cny": None,
+            },
+        ],
+        quotes=[{"code": "9898.HK", "currency": "HKD", "price_native": "40"}],
+        accounts=["sy"],
+    )
+    data["fx_rates_to_cny"] = {"HKDCNY": 0.85}
+
+    # Explicit FX + valid native price succeeds even when embedded price_cny/fx are absent.
+    ok = project_non_option_assignment_assets(accounts=["sy"], portfolio_evidence=data, option_positions=[])
+    assert ok["unavailable_reasons"] == []
+    assert ok["net_assets_cny"] == "13400.00"
+    assert ok["stock_value_cny_by_symbol"]["9898.HK"] == "3400.00"
+
+    # Missing explicit FX with valid quote reports fx_evidence_missing only.
+    missing_fx = {**data, "fx_rates_to_cny": {}}
+    out_fx = project_non_option_assignment_assets(accounts=["sy"], portfolio_evidence=missing_fx, option_positions=[])
+    assert out_fx["net_assets_cny"] is None
+    assert "9898.HK:fx_evidence_missing" in out_fx["unavailable_reasons"]
+    assert "9898.HK:quote_missing" not in out_fx["unavailable_reasons"]
+
+    # Missing both quote and explicit FX reports both independently.
+    missing_both = {**data, "quotes": [], "fx_rates_to_cny": {}}
+    out_both = project_non_option_assignment_assets(accounts=["sy"], portfolio_evidence=missing_both, option_positions=[])
+    assert out_both["net_assets_cny"] is None
+    assert "9898.HK:quote_missing" in out_both["unavailable_reasons"]
+    assert "9898.HK:fx_evidence_missing" in out_both["unavailable_reasons"]

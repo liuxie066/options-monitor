@@ -30,10 +30,38 @@ from src.infrastructure.opend_retcodes import classify_opend_error
 @dataclass(frozen=True)
 class OpenDUnderlierObservation(OpeningUnderlierObservation):
     fetch_diagnostics: list[dict[str, Any]] = field(default_factory=list)
+    snapshot_requested_at_utc: str | None = None
+    snapshot_received_at_utc: str | None = None
+    raw_snapshot_diagnostics: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         # Provider diagnostics travel separately from the frozen business contract.
         return {item.name: getattr(self, item.name) for item in fields(OpeningUnderlierObservation)}
+
+
+_UNDERLIER_RAW_DIAGNOSTIC_FIELDS = (
+    "bid_price",
+    "ask_price",
+    "bid_vol",
+    "ask_vol",
+    "prev_close_price",
+    "open_price",
+    "volume",
+    "turnover",
+)
+
+
+def _extract_raw_snapshot_diagnostics(row: Mapping[str, Any] | None) -> dict[str, Any]:
+    if not isinstance(row, Mapping):
+        return {}
+    out: dict[str, Any] = {}
+    for key in _UNDERLIER_RAW_DIAGNOSTIC_FIELDS:
+        if key not in row:
+            continue
+        value = _to_float(row.get(key))
+        if value is not None:
+            out[key] = value
+    return out
 
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -536,7 +564,9 @@ def get_underlier_observations_opend(
             break
         batch = codes[start : start + batch_size]
         endpoint_diagnostics: list[dict[str, Any]] = []
+        snapshot_requested_at = now_utc().isoformat()
         snapshot = _fetch("get_snapshot", batch, endpoint_diagnostics)
+        snapshot_received_at = now_utc().isoformat()
         market_state = _fetch("get_market_state", batch, endpoint_diagnostics)
         observed_at = now_utc()
         expected_codes = frozenset(batch)
@@ -549,16 +579,20 @@ def get_underlier_observations_opend(
             expected_codes=expected_codes,
         )
         for code in batch:
+            raw_snapshot_row = snapshot_rows.get(code)
             observation = normalize_underlier_observation(
                 code=code,
                 market=market,
-                snapshot_row=snapshot_rows.get(code),
+                snapshot_row=raw_snapshot_row,
                 market_state_row=market_state_rows.get(code),
                 now_utc=observed_at,
             )
             observations[code] = OpenDUnderlierObservation(
                 **observation.to_dict(),
                 fetch_diagnostics=[{**item, "symbol": code} for item in endpoint_diagnostics],
+                snapshot_requested_at_utc=snapshot_requested_at,
+                snapshot_received_at_utc=snapshot_received_at,
+                raw_snapshot_diagnostics=_extract_raw_snapshot_diagnostics(raw_snapshot_row),
             )
     return observations
 
@@ -1268,16 +1302,13 @@ def _to_float(value: Any) -> float | None:
         return None
 
 
-def _completed_close_quote(*, symbol, underlier, evidence, observation_received, gateway, calendars,
-                              state_base_dir, limits, now_ms, deadline=None, cancelled=None):
-    """Acquire only the one completed unadjusted day selected by the domain."""
+def _ensure_market_calendar(*, market, calendars, gateway, state_base_dir, limits, now_ms, deadline=None, cancelled=None):
     from datetime import timedelta
     from zoneinfo import ZoneInfo
     from domain.domain.lifecycle_timing import INSTRUMENT_POLICY_REGISTRY
-    from domain.domain.performance.strategy_evaluation import completed_stock_close_reference, completed_daily_close_market
+
     check_fetch_control(deadline, cancelled)
     controls = {"deadline": deadline, "cancelled": cancelled} if deadline is not None or cancelled is not None else {}
-    market = underlier.market
     if market not in calendars:
         now = datetime.fromtimestamp(now_ms() / 1000, timezone.utc)
         zone = ZoneInfo(INSTRUMENT_POLICY_REGISTRY[f"{market}:standard_equity_option"]["timezone"])
@@ -1293,7 +1324,21 @@ def _completed_close_quote(*, symbol, underlier, evidence, observation_received,
         calendars[market] = {'start': start.isoformat(), 'end': end.isoformat(),
             'source_observed_at_utc': datetime.fromtimestamp(now_ms() / 1000, timezone.utc).isoformat(),
             'receipt': {**raw, 'rows': rows}}
-    calendar = calendars[market]
+    return calendars[market]
+
+
+def _completed_close_quote(*, symbol, underlier, evidence, observation_received, gateway, calendars,
+                              state_base_dir, limits, now_ms, deadline=None, cancelled=None):
+    """Acquire only the one completed unadjusted day selected by the domain."""
+    from domain.domain.performance.strategy_evaluation import completed_stock_close_reference, completed_daily_close_market
+    check_fetch_control(deadline, cancelled)
+    controls = {"deadline": deadline, "cancelled": cancelled} if deadline is not None or cancelled is not None else {}
+    market = underlier.market
+    calendar = _ensure_market_calendar(
+        market=market, calendars=calendars, gateway=gateway,
+        state_base_dir=state_base_dir, limits=limits, now_ms=now_ms,
+        deadline=deadline, cancelled=cancelled,
+    )
     reference = completed_stock_close_reference(symbol=symbol, calendar=calendar, at_ms=now_ms())
     request = {'code': underlier.code, 'start': reference['session_date'], 'end': reference['session_date'],
                'ktype': 'K_DAY', 'autype': 'NONE', 'max_count': 2}
@@ -1327,9 +1372,15 @@ def get_stock_valuation_quote(
 
     Live observations retain their market time. Closed observations use only the
     last completed unadjusted daily close proved by the provider's calendar.
-    This does not change raw observation readiness used by trading and scans.
+    HK afternoon observations whose latest trade occurred before the lunch break
+    on the same trading day lazily attach the native provider calendar receipt
+    and snapshot receipt timestamp so valuation revalidation can exclude only
+    the scheduled lunch interval without changing opening-quote readiness.
     Callers keep the original observation even if close acquisition raises.
     """
+    from copy import deepcopy
+    from zoneinfo import ZoneInfo
+
     check_fetch_control(deadline, cancelled)
     evidence = observation.to_dict()
     received = int(now_ms())
@@ -1342,8 +1393,37 @@ def get_stock_valuation_quote(
             deadline=deadline, cancelled=cancelled,
         )
     market_at = evidence.get("observed_at_utc")
-    market_ms = int(datetime.fromisoformat(str(market_at)).timestamp() * 1000) if market_at else None
-    return {"symbol": symbol, "spot": evidence.get("last_price"),
-            "quote_time_ms": market_ms, "quote_observed_at_ms": received,
-            "quote_source": quote_source, "quote_status": evidence.get("status"),
-            "price_field": "last_price", "quote_observation": evidence}
+    market_dt = datetime.fromisoformat(str(market_at)) if market_at else None
+    market_ms = int(market_dt.timestamp() * 1000) if market_dt is not None else None
+    snapshot_received_at = (
+        getattr(observation, "snapshot_received_at_utc", None)
+        or datetime.fromtimestamp(received / 1000, timezone.utc).isoformat()
+    )
+    out = {"symbol": symbol, "spot": evidence.get("last_price"),
+           "quote_time_ms": market_ms, "quote_observed_at_ms": received,
+           "quote_source": quote_source, "quote_status": evidence.get("status"),
+           "price_field": "last_price", "quote_observation": evidence,
+           "snapshot_received_at_utc": snapshot_received_at}
+    if (
+        evidence.get("status") == "data_unavailable"
+        and evidence.get("reason_code") == "underlier_quote_stale"
+        and evidence.get("market") == "HK"
+        and evidence.get("market_state") == "AFTERNOON"
+        and market_dt is not None
+    ):
+        hk_zone = ZoneInfo("Asia/Hong_Kong")
+        now_dt = datetime.fromtimestamp(received / 1000, timezone.utc)
+        obs_hk = market_dt.astimezone(hk_zone)
+        now_hk = now_dt.astimezone(hk_zone)
+        if obs_hk.date() == now_hk.date() and obs_hk.hour < 13 and now_hk.hour >= 13:
+            try:
+                calendar = _ensure_market_calendar(
+                    market="HK", calendars=calendar_cache, gateway=gateway,
+                    state_base_dir=base_dir, limits=history_limit, now_ms=now_ms,
+                    deadline=deadline, cancelled=cancelled,
+                )
+                out["session_calendar_evidence"] = deepcopy(calendar)
+            except Exception:
+                # Fail closed on calendar failure; keep the original stale observation.
+                pass
+    return out
