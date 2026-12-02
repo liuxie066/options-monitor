@@ -648,7 +648,7 @@ def _select_covered_call_stock_lot(
     opened_at: int,
     required_shares: int,
     key: tuple[str, str, str],
-) -> tuple[dict[str, Any] | None, str | None, str, dict[str, Any] | None]:
+) -> tuple[dict[str, Any] | None, str | None, str | None, dict[str, Any] | None]:
     explicit_id = _explicit_lot_id(open_event)
     candidates = [
         lot

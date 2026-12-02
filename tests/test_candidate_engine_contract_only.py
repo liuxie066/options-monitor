@@ -205,26 +205,37 @@ def test_query_uses_existing_obligation_metrics_returns_and_ranking(mode, curren
     assert rank_candidate_rows([lower, candidate], mode=mode)[0] == candidate
 
 
-def test_multi_reject_order_and_earnings_switch_matrix_remain_consistent():
-    bad_put = _policy_row(
-        mode="put",
+@pytest.mark.parametrize(
+    "mode,strike,cap_reason,strike_reason",
+    [
+        ("put", 50, "hard_capacity_put", "put_strike_below_min"),
+        ("call", 150, "hard_capacity_call", "call_strike_above_max"),
+    ],
+)
+def test_multi_reject_order_and_earnings_switch_matrix_remain_consistent(
+    mode, strike, cap_reason, strike_reason
+):
+    bad_row = _policy_row(
+        mode=mode,
         dte=3,
-        strike=50,
+        strike=strike,
         max_new_contracts=0,
+        covered_contracts_available=0,
         annualized_net_return_on_cash_basis=0.01,
+        annualized_net_premium_return=0.01,
         net_income_cny=10,
         spread_ratio=0.9,
         iv_rv_ratio=0.5,
         iv_minus_rv=-0.1,
-        delta=-0.6,
+        delta=-0.6 if mode == "put" else 0.6,
         earnings_evidence_status="unavailable",
     )
-    full = evaluate_opening_candidate_policy(bad_put, mode="put", min_dte=7, max_dte=2)
+    full = evaluate_opening_candidate_policy(bad_row, mode=mode, min_dte=7, max_dte=2)
     assert [item["reason"] for item in full["rejects"]] == [
         "hard_dte",
         "hard_dte",
-        "put_strike_below_min",
-        "hard_capacity_put",
+        strike_reason,
+        cap_reason,
         "return_annualized",
         "return_net_premium_cny",
         "risk_spread",
@@ -233,9 +244,9 @@ def test_multi_reject_order_and_earnings_switch_matrix_remain_consistent():
         "risk_earnings_unavailable",
         "risk_delta",
     ]
-    query = evaluate_opening_candidate_policy(bad_put, mode="put", min_dte=7, max_dte=2, check_capacity=False)
+    query = evaluate_opening_candidate_policy(bad_row, mode=mode, min_dte=7, max_dte=2, check_capacity=False)
     assert [item["reason"] for item in query["rejects"]] == [
-        item["reason"] for item in full["rejects"] if item["reason"] != "hard_capacity_put"
+        item["reason"] for item in full["rejects"] if item["reason"] != cap_reason
     ]
     assert [item["name"] for item in query["conditions"]] == [
         "dte",
@@ -249,7 +260,7 @@ def test_multi_reject_order_and_earnings_switch_matrix_remain_consistent():
     ]
     assert all(item["status"] == "fail" for item in query["conditions"])
 
-    blocking_row = _policy_row(mode="put", **_earnings_evidence(event_date="2026-09-12"))
+    blocking_row = _policy_row(mode=mode, **_earnings_evidence(event_date="2026-09-12"))
     for req, rej, expected_accepted in [
         (True, True, False),
         (True, False, True),
@@ -258,7 +269,7 @@ def test_multi_reject_order_and_earnings_switch_matrix_remain_consistent():
     ]:
         decision = evaluate_opening_candidate_policy(
             blocking_row,
-            mode="put",
+            mode=mode,
             require_earnings_evidence=req,
             reject_known_earnings=rej,
             check_capacity=False,
@@ -266,3 +277,12 @@ def test_multi_reject_order_and_earnings_switch_matrix_remain_consistent():
         assert decision["accepted"] is expected_accepted
         if not expected_accepted:
             assert [item["reason"] for item in decision["rejects"]] == ["risk_earnings_event"]
+
+    unavailable_ignored = evaluate_opening_candidate_policy(
+        _policy_row(mode=mode, earnings_evidence_status="unavailable"),
+        mode=mode,
+        require_earnings_evidence=False,
+        reject_known_earnings=True,
+        check_capacity=False,
+    )
+    assert unavailable_ignored["accepted"] is True

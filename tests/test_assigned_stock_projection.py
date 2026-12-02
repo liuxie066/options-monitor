@@ -957,3 +957,53 @@ def test_attribute_covered_calls_preserves_linkage_rules_fee_scaling_and_missing
         ("c-explicit-open", "covered_call_unrealized_missing"),
         ("c-explicit-miss", "covered_call_unallocated"),
     ]
+    assert review_rows[0]["details"] == {"required_shares": 100}
+    assert review_rows[1]["details"] == {"candidate_count": 2}
+    assert review_rows[2]["details"] == {"valuation_status": "stale"}
+    assert review_rows[3]["details"] == {"candidate_count": 0}
+
+
+def test_attribute_covered_calls_rejects_mismatched_close_quantities_and_times_and_handles_full_same_time_close() -> None:
+    from domain.domain.assigned_stock import _attribute_covered_calls
+
+    lot = _blank_assigned_lot("lot-time", shares_opened=100)
+    lots_by_id = {"lot-time": lot}
+    events = {
+        "c-bad-qty": _canonical_call_event("c-bad-qty", event_time_ms=2_000, contracts=2, raw_payload={"source_stock_lot_id": "lot-time"}),
+        "c-early-close": _canonical_call_event("c-early-close", event_time_ms=2_000, contracts=1, raw_payload={"source_stock_lot_id": "lot-time"}),
+        "c-after-asof": _canonical_call_event("c-after-asof", event_time_ms=2_000, contracts=1, raw_payload={"source_stock_lot_id": "lot-time"}),
+        "c-same-instant": _canonical_call_event("c-same-instant", event_time_ms=2_000, contracts=1, fees=1.5, raw_payload={"source_stock_lot_id": "lot-time"}),
+        "close-same": _canonical_call_event("close-same", event_type="close", event_time_ms=2_000, contracts=1, fees=0.5),
+    }
+    option_open_lots = [
+        {"open_event_id": "c-bad-qty", "account": "lx", "broker": "富途", "symbol": "NVDA", "option_type": "call", "position_side": "short", "opened_at": 2_000, "contracts": 2, "remaining": 1, "multiplier": 100},
+        {"open_event_id": "c-early-close", "account": "lx", "broker": "富途", "symbol": "NVDA", "option_type": "call", "position_side": "short", "opened_at": 2_000, "contracts": 1, "remaining": 0, "multiplier": 100},
+        {"open_event_id": "c-after-asof", "account": "lx", "broker": "富途", "symbol": "NVDA", "option_type": "call", "position_side": "short", "opened_at": 2_000, "contracts": 1, "remaining": 0, "multiplier": 100},
+        {"open_event_id": "c-same-instant", "account": "lx", "broker": "富途", "symbol": "NVDA", "option_type": "call", "position_side": "short", "opened_at": 2_000, "contracts": 1, "remaining": 0, "multiplier": 100},
+    ]
+    realized_rows = [
+        {"open_event_id": "c-early-close", "event_id": "cl-1", "closed_at": 1_500, "contracts_closed": 1, "realized_pnl_gross": 10.0},
+        {"open_event_id": "c-after-asof", "event_id": "cl-2", "closed_at": 10_500, "contracts_closed": 1, "realized_pnl_gross": 10.0},
+        {"open_event_id": "c-same-instant", "event_id": "close-same", "closed_at": 2_000, "contracts_closed": 1, "realized_pnl_gross": 45.0},
+    ]
+    review_rows: list[dict] = []
+    allocation_rows: list[dict] = []
+    _attribute_covered_calls(
+        lots_by_id,
+        event_by_id=events,
+        option_open_lots=option_open_lots,
+        assignment_option_rows=realized_rows,
+        as_of_ms=10_000,
+        review_rows=review_rows,
+        allocation_rows=allocation_rows,
+    )
+
+    assert allocation_rows == []
+    assert lot["_covered_call_pnl"] == 45.0
+    assert lot["_covered_call_complete"] is True
+    assert [fact["amount"] for fact in lot["_covered_call_fee_facts"]] == [1.5, 0.5]
+    assert [(row["event_id"], row["message"]) for row in review_rows] == [
+        ("c-after-asof", "covered call close quantities or times do not match its opening"),
+        ("c-bad-qty", "covered call close quantities or times do not match its opening"),
+        ("c-early-close", "covered call close quantities or times do not match its opening"),
+    ]
