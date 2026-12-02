@@ -1161,7 +1161,7 @@ def test_review_prompt_defines_severity_gate_and_fix_scope_completeness(tmp_path
     assert "本阶段硬超时为600秒" in text and "不是额外30分钟" in text
 
 
-def test_cleanup_retention_slims_old_runs_protects_evidence_handles_symlink_loop_and_cleans_terminal_worktrees(tmp_path):
+def test_cleanup_retention_slims_old_runs_but_preserves_all_repair_work_and_evidence(tmp_path):
     root = tmp_path / "code-health-review"
     runs = root / "runs"
     for name in ("20261101T010000Z-1", "20261102T010000Z-2", "20261103T010000Z-3"):
@@ -1193,15 +1193,23 @@ def test_cleanup_retention_slims_old_runs_protects_evidence_handles_symlink_loop
     (closed_dir / "worktree/old.py").write_text("old\n")
     (closed_dir / "attempt/agent.jsonl").parent.mkdir(parents=True)
     (closed_dir / "attempt/agent.jsonl").write_text("{}\n")
-    (closed_dir / "task.json").write_text(json.dumps({"id": "closed01", "status": "source_closed"}))
+    closed_evidence = oldest / "work/shards/001/closed.log"
+    closed_evidence.write_text("closed source evidence\n")
+    (closed_dir / "task.json").write_text(json.dumps({
+        "id": "closed01", "status": "source_closed", "evidence": str(closed_evidence),
+    }))
     merged_dir = root / "repairs/merged01"
     (merged_dir / "worktree").mkdir(parents=True)
-    (merged_dir / "task.json").write_text(json.dumps({"id": "merged01", "status": "merged"}))
+    merged_evidence = oldest / "work/shards/001/merged.log"
+    merged_evidence.write_text("merge evidence\n")
+    (merged_dir / "task.json").write_text(json.dumps({
+        "id": "merged01", "status": "merged", "related_evidence": [str(merged_evidence)],
+    }))
 
     summary = review.cleanup_retention(root, {"retention_keep_runs": 1}, current_run=runs / "20261103T010000Z-3")
     assert summary == {
         "status": "complete", "keep_runs": 1, "slimmed_runs": 2,
-        "cleaned_worktrees": 2, "protected_evidence": 1,
+        "cleaned_worktrees": 0, "protected_evidence": 3,
     }
     # Latest run stays intact
     assert (runs / "20261103T010000Z-3/source/app.py").is_file()
@@ -1212,11 +1220,67 @@ def test_cleanup_retention_slims_old_runs_protects_evidence_handles_symlink_loop
     assert protected_ev.is_file() and not (oldest / "work/shards/001/agent.jsonl").exists()
     assert not loop_link.exists() and not loop_link.is_symlink()
     assert not (runs / "20261102T010000Z-2/work").exists()
-    # Repairs: pending worktree untouched; terminal worktrees removed, task.json preserved
+    # A terminal task label does not authorize deleting repair work or its audit trail.
     assert (pending_dir / "worktree/keep.py").is_file()
-    assert not (closed_dir / "worktree").exists() and (closed_dir / "task.json").is_file()
-    assert not (closed_dir / "attempt/agent.jsonl").exists()
-    assert not (merged_dir / "worktree").exists() and (merged_dir / "task.json").is_file()
+    assert (closed_dir / "worktree/old.py").read_text() == "old\n"
+    assert (closed_dir / "task.json").is_file() and closed_evidence.is_file()
+    assert (closed_dir / "attempt/agent.jsonl").read_text() == "{}\n"
+    assert (merged_dir / "worktree").is_dir() and (merged_dir / "task.json").is_file()
+    assert merged_evidence.is_file()
+
+
+@pytest.mark.parametrize("status", ["source_closed", "merged"])
+@pytest.mark.parametrize("work_state", ["clean", "modified", "staged", "untracked", "unmerged", "locked"])
+def test_cleanup_retention_does_not_own_real_repair_worktree_removal(tmp_path, status, work_state):
+    source = tmp_path / "source"
+    source.mkdir()
+
+    def git(path, *args):
+        return subprocess.check_output(["git", "-C", str(path), *args], text=True).strip()
+
+    git(source, "init", "-q", "-b", "main")
+    (source / "app.py").write_text("original\n")
+    git(source, "add", "app.py")
+    git(source, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "base")
+    root = tmp_path / "state"
+    root.mkdir()
+    mirror = root / "repository.git"
+    subprocess.run(["git", "clone", "--quiet", "--mirror", str(source), str(mirror)], check=True)
+    folder = root / "repairs/task01"
+    folder.mkdir(parents=True)
+    tree = folder / "worktree"
+    git(mirror, "worktree", "add", "-q", "-b", "repair/task01", str(tree), "main")
+    if work_state in {"modified", "staged", "unmerged"}:
+        (tree / "app.py").write_text("private repair\n")
+        if work_state in {"staged", "unmerged"}:
+            git(tree, "add", "app.py")
+        if work_state == "unmerged":
+            git(tree, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "private repair")
+    elif work_state == "untracked":
+        (tree / "notes.txt").write_text("unsaved repair notes\n")
+    elif work_state == "locked":
+        git(mirror, "worktree", "lock", "--reason", "active owner", str(tree))
+    task_path = folder / "task.json"
+    task_path.write_text(json.dumps({"id": "task01", "status": status, "worktree": str(tree), "branch": "repair/task01"}))
+    task_bytes = task_path.read_bytes()
+    log = folder / "attempt/agent.jsonl"
+    log.parent.mkdir()
+    log.write_text('{"repair": "evidence"}\n')
+    registry = git(mirror, "worktree", "list", "--porcelain")
+    head = git(tree, "rev-parse", "HEAD")
+    dirty = git(tree, "status", "--porcelain=v1", "--untracked-files=all")
+    content = {p.name: p.read_bytes() for p in tree.iterdir() if p.name != ".git"}
+
+    summary = review.cleanup_retention(root, {})
+
+    assert tree.is_dir() and (tree / ".git").is_file()
+    assert git(mirror, "worktree", "list", "--porcelain") == registry
+    assert git(tree, "rev-parse", "HEAD") == head
+    assert git(tree, "status", "--porcelain=v1", "--untracked-files=all") == dirty
+    assert {p.name: p.read_bytes() for p in tree.iterdir() if p.name != ".git"} == content
+    assert task_path.read_bytes() == task_bytes
+    assert log.read_text() == '{"repair": "evidence"}\n'
+    assert summary["cleaned_worktrees"] == 0
 
 
 def test_cleanup_retention_respects_disabled_flag(tmp_path):

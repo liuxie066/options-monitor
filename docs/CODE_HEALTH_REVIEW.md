@@ -224,6 +224,12 @@ launchctl print gui/$(id -u)/local.options-monitor.code-health-review
 launchctl kickstart gui/$(id -u)/local.options-monitor.code-health-review
 ```
 
-`--dry-run` 只取数规划，包括由 `max_issues` 限制的 issue 摘要及开放 PR 范围，不调用模型、不改两种进度；完整讨论在逐条执行时获取。`--smoke` 仅调用模型读规则和源码验证结构化结果，不处理 issue、不审查增量、不推进游标。状态入口同时显示 issue 进度；回执中 `issues.status` 单独表示 issue 阶段的完成、待续或失败，不能用外层进程成功推断 issue 已完成。普通 `run`（非 `--dry-run` / `--smoke`）收尾时自动执行无损保留清理（默认 `retention_cleanup_enabled=true`、`retention_keep_runs=7`）：完整保留最新 N 轮及本轮 `runs/` 目录，对更早轮次清理 `source/`、`source.tar`、`work/`（严格保留活跃未终结 repair 任务引用的证据文件且不追符号链接）、PR 临时工作树与旧 `agent.jsonl`，保留全部 `report.md`/`receipt.json`/`daily-summary.json`/`result.json`/`plan.json`；同时清理 `source_closed`/`merged` 已终结修复任务的旧 `worktree` 并 `git worktree prune`，保留其 `task.json` 与活跃任务，清理统计写入 `receipt.json` 的 `retention_cleanup`。暂停任务使用 `launchctl bootout gui/$(id -u) <plist路径>`，恢复使用 `launchctl bootstrap gui/$(id -u) <plist路径>`；操作调度或删除状态仍需要相应用户授权。不要删除唯一游标及报告副本。
+`--dry-run` 只取数规划，包括由 `max_issues` 限制的 issue 摘要及开放 PR 范围，不调用模型、不改两种进度；完整讨论在逐条执行时获取。`--smoke` 仅调用模型读规则和源码验证结构化结果，不处理 issue、不审查增量、不推进游标。状态入口同时显示 issue 进度；回执中 `issues.status` 单独表示 issue 阶段的完成、待续或失败，不能用外层进程成功推断 issue 已完成。
+
+普通 `run`（非 `--dry-run` / `--smoke`）收尾时自动执行保留清理（默认 `retention_cleanup_enabled=true`、`retention_keep_runs=7`）：完整保留最新 N 轮及本轮 `runs/` 目录，对更早轮次清理 `source/`、`source.tar`、`work/`（保留所有 repair 任务引用的证据文件，包括 `source_closed`/`merged` 任务的证据，且不追符号链接）、PR 临时工作树与旧 `agent.jsonl`，保留全部 `report.md`/`receipt.json`/`daily-summary.json`/`result.json`/`plan.json`。清理统计写入 `receipt.json` 的 `retention_cleanup`。
+
+保留清理不回收 `repairs/` 下的修复工作树、任务记录或任务日志，也不调用 `git worktree remove` 或 `git worktree prune`；回执保留原有 `cleaned_worktrees` 字段，值为 0。`source_closed` 只证明来源关闭，`merged` 标签也不能证明当前工作树可删除。修复工作树与本地分支的回收属于明确授权的交付收尾，须另外核验干净状态、完整合并证明和无活动占用；未知或不满足条件时保留。
+
+暂停任务使用 `launchctl bootout gui/$(id -u) <plist路径>`，恢复使用 `launchctl bootstrap gui/$(id -u) <plist路径>`；操作调度或删除状态仍需要相应用户授权。不要删除唯一游标及报告副本。
 
 任务跨本次聊天会话继续，但不是云端常驻：依赖该 macOS 用户已登录、机器可运行、GitHub认证和本地模型网关可用。睡眠错过的 calendar 触发由 launchd 在唤醒后合并补跑；关机或退出登录时不运行，也不承诺补齐每天一次。失败保留回执，等下次日跑或显式手动重试；不自动修改权限、切换模型或高频重试。
