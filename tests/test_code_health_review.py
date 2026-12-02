@@ -1146,3 +1146,82 @@ def test_agent_writes_only_run_workspace_without_network_or_approval():
     assert '--add-dir' not in argv
     assert '--ignore-user-config' in argv
     assert 'approval_policy="never"' in argv
+
+
+def test_review_prompt_defines_severity_gate_and_fix_scope_completeness(tmp_path):
+    text = review.review_prompt(
+        tmp_path, tmp_path / "run",
+        {"cursor": "a" * 40, "target": "b" * 40, "timeout_seconds": 600, "commits": []},
+        max_units=10,
+    )
+    assert "[P0]" in text and "[P3]" in text
+    assert "仅 P0–P2" in text
+    assert "tests/*.py" in text
+    assert "docs/DEPENDENCY_GRAPH.md" in text
+    assert "本阶段硬超时为600秒" in text and "不是额外30分钟" in text
+
+
+def test_cleanup_retention_slims_old_runs_protects_evidence_handles_symlink_loop_and_cleans_terminal_worktrees(tmp_path):
+    root = tmp_path / "code-health-review"
+    runs = root / "runs"
+    for name in ("20261101T010000Z-1", "20261102T010000Z-2", "20261103T010000Z-3"):
+        run_dir = runs / name
+        (run_dir / "source").mkdir(parents=True)
+        (run_dir / "source/app.py").write_text("x = 1\n")
+        (run_dir / "source.tar").write_bytes(b"tar")
+        (run_dir / "work/shards/001").mkdir(parents=True)
+        (run_dir / "work/shards/001/agent.jsonl").write_text("{}\n")
+        (run_dir / "report.md").write_text("# report\n")
+        (run_dir / "receipt.json").write_text("{}\n")
+
+    # Protected evidence inside oldest run + self-referencing symlink loop
+    oldest = runs / "20261101T010000Z-1"
+    protected_ev = oldest / "work/shards/001/repro.log"
+    protected_ev.write_text("failure evidence\n")
+    loop_link = oldest / "work/shards/001/loop.sqlite3"
+    loop_link.symlink_to(loop_link)
+
+    # Repairs: one pending (referencing protected_ev), one source_closed (with worktree), one merged (with worktree)
+    pending_dir = root / "repairs/pending01"
+    (pending_dir / "worktree").mkdir(parents=True)
+    (pending_dir / "worktree/keep.py").write_text("keep\n")
+    (pending_dir / "task.json").write_text(json.dumps({
+        "id": "pending01", "status": "pending", "evidence": str(protected_ev),
+    }))
+    closed_dir = root / "repairs/closed01"
+    (closed_dir / "worktree").mkdir(parents=True)
+    (closed_dir / "worktree/old.py").write_text("old\n")
+    (closed_dir / "attempt/agent.jsonl").parent.mkdir(parents=True)
+    (closed_dir / "attempt/agent.jsonl").write_text("{}\n")
+    (closed_dir / "task.json").write_text(json.dumps({"id": "closed01", "status": "source_closed"}))
+    merged_dir = root / "repairs/merged01"
+    (merged_dir / "worktree").mkdir(parents=True)
+    (merged_dir / "task.json").write_text(json.dumps({"id": "merged01", "status": "merged"}))
+
+    summary = review.cleanup_retention(root, {"retention_keep_runs": 1}, current_run=runs / "20261103T010000Z-3")
+    assert summary == {
+        "status": "complete", "keep_runs": 1, "slimmed_runs": 2,
+        "cleaned_worktrees": 2, "protected_evidence": 1,
+    }
+    # Latest run stays intact
+    assert (runs / "20261103T010000Z-3/source/app.py").is_file()
+    assert (runs / "20261103T010000Z-3/work/shards/001/agent.jsonl").is_file()
+    # Older runs slimmed, reports preserved, protected evidence preserved, symlink loop removed
+    assert not (oldest / "source").exists() and not (oldest / "source.tar").exists()
+    assert (oldest / "report.md").is_file() and (oldest / "receipt.json").is_file()
+    assert protected_ev.is_file() and not (oldest / "work/shards/001/agent.jsonl").exists()
+    assert not loop_link.exists() and not loop_link.is_symlink()
+    assert not (runs / "20261102T010000Z-2/work").exists()
+    # Repairs: pending worktree untouched; terminal worktrees removed, task.json preserved
+    assert (pending_dir / "worktree/keep.py").is_file()
+    assert not (closed_dir / "worktree").exists() and (closed_dir / "task.json").is_file()
+    assert not (closed_dir / "attempt/agent.jsonl").exists()
+    assert not (merged_dir / "worktree").exists() and (merged_dir / "task.json").is_file()
+
+
+def test_cleanup_retention_respects_disabled_flag(tmp_path):
+    root = tmp_path / "code-health-review"
+    old_run = root / "runs/20261101T010000Z-1"
+    (old_run / "source").mkdir(parents=True)
+    assert review.cleanup_retention(root, {"retention_cleanup_enabled": False}) == {"status": "disabled"}
+    assert (old_run / "source").is_dir()

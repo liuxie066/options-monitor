@@ -563,3 +563,13 @@ def test_ci_pending_reuses_host_evidence_when_ci_later_passes(repository):
     assert one(receipt)["status"] == "merge_eligible"
     assert receipt["reviewed"] == [] and repository.invocations == [1]
     assert len(repository.sandbox_profiles) == 3
+
+
+def test_pr_review_prompt_includes_timeout_chinese_guidance_and_skip_guard(tmp_path):
+    pr = {"number": 42, "title": "fix: demo", "body": "desc", "comments": [], "labels": [], "baseRefName": "main", "isDraft": False}
+    manifest = {"base": "a" * 40, "head": "b" * 40, "merge_base": "a" * 40, "diff_digest": "c" * 64, "files": []}
+    text = prs.review_prompt(pr, manifest, "diff --git a/x b/x", tmp_path, {"timeout_seconds": 900, "verification_python": "/venv/bin/python"})
+    assert "PR #42." in text
+    assert "Hard timeout for this PR review is 900s" in text
+    assert "Use concise Chinese" in text
+    assert "Avoid selecting tests with conditional skips/xfails" in text

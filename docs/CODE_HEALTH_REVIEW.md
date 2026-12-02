@@ -39,7 +39,7 @@
 
 确认问题至少记录触发条件、预期和实际结果、源码位置、实际复现日志、稳定去重 key，以及明确的修复文件范围。没有实证日志的线索保留为验证缺口；例如首轮 V001 不自动变成当前业务故障。结构化确认记录先写入 `repairs/<问题标识>/task.json` 和本地 issue 草稿，再推进审查游标；同 key 复用任务，不重复开工。
 
-同次调度默认最多推进 1 个现有待办，由 `max_repairs` 覆盖，每个任务另受 `repair_unit_timeout_seconds`（默认 600 秒）限制。同一任务每轮最多选择一次，先处理尚无尝试的任务，再按最近尝试时间从旧到新处理；有归属或文件冲突时保留并说明原因。`attempts=0` 的历史任务直接沿原 task.json 续跑，保留 ID、来源及尝试历史，不另建任务。每个合格任务沿以下步骤推进：创建冻结基础的独立本地分支/worktree；在未修改业务源码时先补回归并由 runner 记录真实断言失败；启动另一个上下文修改 owning boundary，保持该回归文件不变；由 runner 对同样用例重跑，要求失败/跳过/fixture error 为零；再启动全新只读审核上下文核对整个最终 diff、未跟踪测试、上下游、门禁和实测证据。
+同次调度默认最多推进 1 个现有待办，由 `max_repairs` 覆盖，每个任务另受 `repair_unit_timeout_seconds`（默认 600 秒）限制。同一任务每轮最多选择一次，先处理尚无尝试的任务，再按最近尝试时间从旧到新处理；有归属或文件冲突时保留并说明原因。`attempts=0` 的历史任务直接沿原 task.json 续跑，保留 ID、来源及尝试历史，不另建任务。每个合格任务沿以下步骤推进：创建冻结基础的独立本地分支/worktree；在未修改业务源码时先补独立回归测试（避免与既有合法断言冲突、按真实路径构造 fixture）并由 runner 记录真实断言失败；启动另一个上下文修改 owning boundary，保持该回归文件逐字不变，并只执行与本次 `fix_scope` 直接相关的定向测试/Ruff/文档检查（staged guardrails 由宿主交付阶段统一执行，避免因与本次 diff 无关的本机检查误判 blocked）；由 runner 对同样用例重跑，要求失败/跳过/fixture error 为零；再启动全新只读审核上下文核对整个最终 diff、未跟踪测试、上下游、门禁和实测证据。若独立审核返回 `changes_required`，下一轮 `implement` 自动注入上轮审核 findings，各修复子阶段均附带剩余硬超时与收尾预留提示。提交增量巡检统一使用 `[P0]`–`[P3]` 严重度前缀，仅 P0–P2 实证缺陷进入自动修复队列并要求 `fix_scope` 完整覆盖源码、回归测试与受影响文档/生成物；P3 仅记入报告建议。
 
 审核通过后生成本地 `pr-draft.md` 和 `approved-content.json`，状态为 `awaiting_delivery_authorization`；这是本地验证就绪标记，不代表远端 PR 已创建或修复已合并。runner 在同轮按交付配置继续发布；关闭发布时保留本地任务。清单绑定原 task ID、基线、分支、工作树、全部变更文件内容/模式及成功验证；验证前后和独立审核前后必须保持相同内容。遗留待交付任务缺少清单时，需要人工重新验证与审核，不能补造历史批准。审核要求修改时，下次日跑续接实现与复审；无法复现或关键证据不足时停为待裁决/blocked。`blocked`、`needs_triage` 保留失败原因和历史，不自动重置；`manual_todo` 列出所需人工动作、任务文件、证据与历次尝试。任务状态和审查游标分离，无新增 PR 时仍可继续待办；同次预算不足则保留阶段和脏分支，不删除或提交。
 
@@ -224,6 +224,6 @@ launchctl print gui/$(id -u)/local.options-monitor.code-health-review
 launchctl kickstart gui/$(id -u)/local.options-monitor.code-health-review
 ```
 
-`--dry-run` 只取数规划，包括由 `max_issues` 限制的 issue 摘要及开放 PR 范围，不调用模型、不改两种进度；完整讨论在逐条执行时获取。`--smoke` 仅调用模型读规则和源码验证结构化结果，不处理 issue、不审查增量、不推进游标。状态入口同时显示 issue 进度；回执中 `issues.status` 单独表示 issue 阶段的完成、待续或失败，不能用外层进程成功推断 issue 已完成。暂停任务使用 `launchctl bootout gui/$(id -u) <plist路径>`，恢复使用 `launchctl bootstrap gui/$(id -u) <plist路径>`；操作调度或删除状态仍需要相应用户授权。不要删除唯一游标及报告副本。
+`--dry-run` 只取数规划，包括由 `max_issues` 限制的 issue 摘要及开放 PR 范围，不调用模型、不改两种进度；完整讨论在逐条执行时获取。`--smoke` 仅调用模型读规则和源码验证结构化结果，不处理 issue、不审查增量、不推进游标。状态入口同时显示 issue 进度；回执中 `issues.status` 单独表示 issue 阶段的完成、待续或失败，不能用外层进程成功推断 issue 已完成。普通 `run`（非 `--dry-run` / `--smoke`）收尾时自动执行无损保留清理（默认 `retention_cleanup_enabled=true`、`retention_keep_runs=7`）：完整保留最新 N 轮及本轮 `runs/` 目录，对更早轮次清理 `source/`、`source.tar`、`work/`（严格保留活跃未终结 repair 任务引用的证据文件且不追符号链接）、PR 临时工作树与旧 `agent.jsonl`，保留全部 `report.md`/`receipt.json`/`daily-summary.json`/`result.json`/`plan.json`；同时清理 `source_closed`/`merged` 已终结修复任务的旧 `worktree` 并 `git worktree prune`，保留其 `task.json` 与活跃任务，清理统计写入 `receipt.json` 的 `retention_cleanup`。暂停任务使用 `launchctl bootout gui/$(id -u) <plist路径>`，恢复使用 `launchctl bootstrap gui/$(id -u) <plist路径>`；操作调度或删除状态仍需要相应用户授权。不要删除唯一游标及报告副本。
 
 任务跨本次聊天会话继续，但不是云端常驻：依赖该 macOS 用户已登录、机器可运行、GitHub认证和本地模型网关可用。睡眠错过的 calendar 触发由 launchd 在唤醒后合并补跑；关机或退出登录时不运行，也不承诺补齐每天一次。失败保留回执，等下次日跑或显式手动重试；不自动修改权限、切换模型或高频重试。

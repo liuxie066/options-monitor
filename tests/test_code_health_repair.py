@@ -1534,3 +1534,23 @@ def test_existing_worktree_review_task_with_stale_dependencies_defers_without_bl
     deferred = {row["id"]: row["reason"] for row in result["deferred"]}
     assert "human baseline migration required" in deferred[older_id]
     assert json.loads(older_record.read_text())["status"] == "pending"
+
+
+def test_repair_prompt_includes_timeout_and_prior_independent_review_findings(tmp_path):
+    task = {
+        "base_sha": "a" * 40,
+        "finding": {"key": "demo:bug", "title": "[P2] demo", "fix_scope": ["src/a.py", "tests/test_a.py"]},
+        "verification_python": "/venv/bin/python",
+        "independent_review": {
+            "verdict": "changes_required",
+            "findings": ["src/a.py:12 缺少边界校验"],
+        },
+    }
+    text = repair.prompt(task, tmp_path / "tree", "【阶段目标：根因修复】", timeout_seconds=420)
+    assert "本阶段硬超时约 420 秒" in text
+    assert "至少预留最后 60 秒" in text
+    assert "上轮独立审核打回意见" in text
+    assert "src/a.py:12 缺少边界校验" in text
+    clean_task = {**task, "independent_review": {"verdict": "approve", "findings": []}}
+    clean_text = repair.prompt(clean_task, tmp_path / "tree", "【阶段目标：根因修复】")
+    assert "上轮独立审核打回意见" not in clean_text

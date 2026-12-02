@@ -1099,3 +1099,13 @@ def test_rebuilt_same_finding_keeps_task_identity_but_other_task_is_rejected(que
     assert admission(root, config, current, task) is None
     other = {**task, "id": "different-task"}
     assert admission(root, config, current, other) is not None
+
+
+def test_issue_prompt_includes_structured_triage_entropy_guidance_and_redaction(tmp_path):
+    text = issues.prompt(tmp_path, tmp_path / "run", tmp_path / "source", {"timeout_seconds": 600, "verification_python": "/venv/bin/python"})
+    assert "Step 1" in text and "Step 4" in text
+    assert "code-entropy" in text
+    assert "2–3 个可直接勾选/回复的最小决策选项" in text
+    assert "严禁包含本机绝对路径" in text
+    assert '"exit_code": 0' in text
+    assert "本条硬超时 600 秒" in text
