@@ -1410,3 +1410,325 @@ def test_ledger_read_failure_keeps_account_cash_unknown_through_public_consumers
     assert result["fee_summary"]["status"] == "partial"
     assert result["fee_summary"]["total_fees_cny"] is None
     assert any("synthetic assignment ledger unavailable" in warning for warning in result["warnings"])
+
+
+def test_hk_lunch_reopen_valuation_uses_lazy_calendar_and_preserves_rejected_audit_quotes(monkeypatch):
+    from src.application.opend_market_snapshot_fetching import OpenDUnderlierObservation
+    from src.application.opening_quote_evidence import OpeningUnderlierObservation, normalize_underlier_observation
+
+    reopen_utc = datetime(2026, 12, 2, 5, 0, 38, tzinfo=timezone.utc)  # 13:00:38 HKT
+
+    class FrozenDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return reopen_utc.astimezone(tz) if tz else reopen_utc.replace(tzinfo=None)
+
+    monkeypatch.setattr(application, "datetime", FrozenDateTime)
+    calendar_calls = []
+
+    class Gateway:
+        def close(self):
+            pass
+
+        def get_trading_days_with_receipt(self, **kwargs):
+            calendar_calls.append(kwargs)
+            return _calendar(["2026-12-01", "2026-12-02", "2026-12-03"])
+
+    monkeypatch.setattr(application, "build_ready_futu_quote_gateway", lambda **_kw: Gateway())
+    monkeypatch.setattr(
+        application,
+        "resolve_futu_quote_route",
+        lambda _cfg: SimpleNamespace(ok=True, status="ok", host="offline", port=11111),
+    )
+
+    def make_obs(code: str, price: float, update_time: str, *, bid: float, ask: float, prev_close: float):
+        base = normalize_underlier_observation(
+            code=code,
+            market="HK",
+            snapshot_row={
+                "code": code,
+                "last_price": price,
+                "update_time": update_time,
+                "sec_status": "NORMAL",
+                "suspension": False,
+            },
+            market_state_row={"code": code, "market_state": "AFTERNOON"},
+            now_utc=reopen_utc,
+        )
+        obs = OpenDUnderlierObservation(
+            **base.to_dict(),
+            fetch_diagnostics=[{"endpoint": "get_snapshot", "stop_reason": "success"}],
+            snapshot_requested_at_utc="2026-12-02T05:00:36+00:00",
+            snapshot_received_at_utc="2026-12-02T05:00:37+00:00",
+            raw_snapshot_diagnostics={
+                "bid_price": bid,
+                "ask_price": ask,
+                "prev_close_price": prev_close,
+                "volume": 1200.0,
+            },
+        )
+        # Frozen v1 contract must not leak provider diagnostics into to_dict().
+        assert set(obs.to_dict()) == set(OpeningUnderlierObservation.__dataclass_fields__)
+        return obs
+
+    # Case 1: 0700.HK fresh at 13:00:35, 9898.HK last trade 11:58:00 (158s trading age) -> passes via lazy calendar.
+    # 0883.HK last trade 11:50:00 (638s trading age) -> rejected and archived in rejected_quotes.
+    # 9992.HK invalid zero price -> rejected and archived in rejected_quotes.
+    observations = {
+        "HK.00700": make_obs("HK.00700", 340.6, "2026-12-02 13:00:35", bid=340.4, ask=340.8, prev_close=342.0),
+        "HK.09898": make_obs("HK.09898", 38.92, "2026-12-02 11:58:00", bid=38.90, ask=38.96, prev_close=38.94),
+        "HK.00883": make_obs("HK.00883", 21.36, "2026-12-02 11:50:00", bid=21.34, ask=21.38, prev_close=21.40),
+        "HK.09992": make_obs("HK.09992", 0.0, "2026-12-02 13:00:10", bid=134.6, ask=134.8, prev_close=135.0),
+    }
+    monkeypatch.setattr(application, "get_underlier_observations_opend", lambda *a, **kw: observations)
+
+    rejected: list[dict[str, object]] = []
+    quotes, warnings = application._read_futu_quotes(
+        ["0700.HK", "9898.HK", "0883.HK", "9992.HK"],
+        runtime_config={},
+        contexts={"sy": {}},
+        fx_observation={"rates": {"HKDCNY": 0.85}},
+        rejected_out=rejected,
+    )
+
+    assert len(calendar_calls) == 1
+    assert calendar_calls[0]["market"] == "HK"
+    assert [q["code"] for q in quotes] == ["0700.HK", "9898.HK"]
+    assert quotes[1]["price_native"] == "38.92"
+    assert quotes[1]["snapshot_received_at_utc"] == "2026-12-02T05:00:37+00:00"
+    assert "session_calendar_evidence" in quotes[1]
+    assert "session_calendar_evidence" not in quotes[0]
+
+    assert [r["code"] for r in rejected] == ["0883.HK", "9992.HK"]
+    stale_rec = rejected[0]
+    assert stale_rec["reject_reason"] == "underlier_quote_stale"
+    assert stale_rec["raw_price"] == 21.36
+    assert stale_rec["raw_update_time"] == "2026-12-02 11:50:00"
+    assert stale_rec["snapshot_received_at_utc"] == "2026-12-02T05:00:37+00:00"
+    assert stale_rec["wall_age_seconds"] == 4238.0
+    assert stale_rec["trading_age_seconds"] == 638.0
+    assert stale_rec["market_state"] == "AFTERNOON"
+    assert stale_rec["sec_status"] == "NORMAL"
+    assert stale_rec["suspension"] is False
+    assert stale_rec["bid_price"] == 21.34
+    assert stale_rec["ask_price"] == 21.38
+    assert stale_rec["prev_close_price"] == 21.40
+
+    bad_price_rec = rejected[1]
+    assert bad_price_rec["reject_reason"] == "quote_price_or_symbol_invalid"
+    assert bad_price_rec["raw_price"] == 0.0
+    assert len(warnings) == 2
+
+    # Fresh-only batch makes zero calendar calls.
+    calendar_calls.clear()
+    fresh_quotes, fresh_warnings = application._read_futu_quotes(
+        ["0700.HK"],
+        runtime_config={},
+        contexts={"sy": {}},
+        fx_observation={"rates": {"HKDCNY": 0.85}},
+    )
+    assert [q["code"] for q in fresh_quotes] == ["0700.HK"]
+    assert fresh_warnings == []
+    assert calendar_calls == []
+
+
+def test_prepare_position_sizing_evidence_isolates_rejected_quotes_and_omits_false_fx_error(monkeypatch):
+    from domain.domain.short_vol_assessment import portfolio_concentration_fields
+    from src.application.opend_market_snapshot_fetching import OpenDUnderlierObservation
+    from src.application.opening_quote_evidence import normalize_underlier_observation
+    from src.application.short_vol_risk_context import build_portfolio_risk_context
+    from src.infrastructure.exchange_rates import CurrencyConverter, ExchangeRates
+
+    reopen_utc = datetime(2026, 12, 2, 5, 0, 38, tzinfo=timezone.utc)
+
+    class FrozenDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return reopen_utc.astimezone(tz) if tz else reopen_utc.replace(tzinfo=None)
+
+    monkeypatch.setattr(application, "datetime", FrozenDateTime)
+
+    class Gateway:
+        def close(self):
+            pass
+
+        def get_trading_days_with_receipt(self, **_kwargs):
+            return _calendar(["2026-12-01", "2026-12-02", "2026-12-03"])
+
+    monkeypatch.setattr(application, "build_ready_futu_quote_gateway", lambda **_kw: Gateway())
+    monkeypatch.setattr(
+        application,
+        "resolve_futu_quote_route",
+        lambda _cfg: SimpleNamespace(ok=True, status="ok", host="offline", port=11111),
+    )
+
+    def make_obs(code: str, price: float, update_time: str):
+        base = normalize_underlier_observation(
+            code=code,
+            market="HK",
+            snapshot_row={
+                "code": code,
+                "last_price": price,
+                "update_time": update_time,
+                "sec_status": "NORMAL",
+                "suspension": False,
+            },
+            market_state_row={"code": code, "market_state": "AFTERNOON"},
+            now_utc=reopen_utc,
+        )
+        return OpenDUnderlierObservation(
+            **base.to_dict(),
+            snapshot_requested_at_utc="2026-12-02T05:00:36+00:00",
+            snapshot_received_at_utc="2026-12-02T05:00:37+00:00",
+            raw_snapshot_diagnostics={"bid_price": price - 0.1, "ask_price": price + 0.1, "prev_close_price": price},
+        )
+
+    monkeypatch.setattr(
+        application,
+        "get_underlier_observations_opend",
+        lambda *a, **kw: {
+            "HK.09992": make_obs("HK.09992", 134.7, "2026-12-02 13:00:02"),
+            "HK.09898": make_obs("HK.09898", 38.92, "2026-12-02 11:45:00"),
+        },
+    )
+
+    context = cash_portfolio(
+        {
+            "cash_by_currency": {"CNY": 674716.3},
+            "source_observed_at": "2026-12-02T05:00:30+00:00",
+            "position_snapshot_input": {
+                "rows": [
+                    {
+                        "instrument_ref": {"asset_type": "stock", "market": "HK", "symbol": "9992.HK", "currency": "HKD"},
+                        "position_side": "long",
+                        "quantity": "1600",
+                    },
+                    {
+                        "instrument_ref": {"asset_type": "stock", "market": "HK", "symbol": "9898.HK", "currency": "HKD"},
+                        "position_side": "long",
+                        "quantity": "700",
+                    },
+                ],
+                "errors": [],
+            },
+        },
+        account="sy",
+        evaluated_at=reopen_utc,
+    )
+    fx = {
+        "source": "sina_quote",
+        "timestamp": "2026-12-02T04:59:54+00:00",
+        "evaluated_at_utc": "2026-12-02T05:00:30+00:00",
+        "rates": {"HKDCNY": 0.85, "USDCNY": 6.66},
+        "pairs": {
+            "HKDCNY": {
+                "rate": 0.85,
+                "quality": "fresh",
+                "display_eligible": True,
+                "capacity_eligible": True,
+                "quote_at_utc": "2026-12-02T04:59:54+00:00",
+                "observed_at_utc": "2026-12-02T05:00:23+00:00",
+                "source": "sina_quote",
+            },
+            "USDCNY": {
+                "rate": 6.66,
+                "quality": "fresh",
+                "display_eligible": True,
+                "capacity_eligible": True,
+                "quote_at_utc": "2026-12-02T05:00:01+00:00",
+                "observed_at_utc": "2026-12-02T05:00:23+00:00",
+                "source": "sina_quote",
+            },
+        },
+    }
+    prepared = application.prepare_position_sizing_evidence(
+        context=context,
+        runtime_config={"symbols": ["9992.HK"], "portfolio": {"holdings": {"enabled": False}}},
+        account="sy",
+        fx_observation=fx,
+    )
+    evidence = prepared["position_sizing_evidence"]
+    assert evidence["status"] == "partial"
+    assert [q["code"] for q in evidence["quotes"]] == ["9992.HK"]
+    assert len(evidence["rejected_quotes"]) == 1
+    assert evidence["rejected_quotes"][0]["code"] == "9898.HK"
+    assert evidence["rejected_quotes"][0]["raw_update_time"] == "2026-12-02 11:45:00"
+    assert evidence["rejected_quotes"][0]["trading_age_seconds"] == 938.0
+    assert evidence["rejected_quotes"][0]["reject_reason"] == "underlier_quote_stale"
+
+    prepared["option_ctx"] = {
+        "context_status": "available",
+        "decision_snapshot_status": "trusted",
+        "assignment_positions": [],
+    }
+    fields = portfolio_concentration_fields(
+        {"symbol": "9992.HK", "strike": 127.5, "multiplier": 200, "currency": "HKD", "net_income_cny": 905.25},
+        mode="put",
+        risk_ctx=build_portfolio_risk_context(
+            portfolio_ctx=prepared,
+            exchange_rate_converter=CurrencyConverter(ExchangeRates(cny_per_hkd=0.85, usd_per_cny=1 / 6.66)),
+        ),
+    )
+    reason = fields["concentration_unavailable_reason"] or ""
+    assert "9898.HK:quote_missing" in reason
+    assert "fx_evidence_missing" not in reason
+    assert fields["concentration_evaluable"] is False
+
+
+def test_get_underlier_observations_opend_populates_receipt_and_raw_diagnostics(tmp_path):
+    from src.application.opend_fetch_config import OpenDEndpointRateLimit
+    from src.application.opend_market_snapshot_fetching import get_underlier_observations_opend
+    from src.application.opening_quote_evidence import OpeningUnderlierObservation
+
+    reopen_utc = datetime(2026, 12, 2, 5, 0, 38, tzinfo=timezone.utc)
+
+    class Gateway:
+        def get_snapshot(self, codes, **_kwargs):
+            assert codes == ["HK.09898"]
+            return [
+                {
+                    "code": "HK.09898",
+                    "last_price": 38.92,
+                    "update_time": "2026-12-02 11:58:00",
+                    "sec_status": "NORMAL",
+                    "suspension": False,
+                    "bid_price": 38.90,
+                    "ask_price": 38.96,
+                    "prev_close_price": 38.94,
+                    "volume": 4200,
+                }
+            ]
+
+        def get_market_state(self, codes, **_kwargs):
+            assert codes == ["HK.09898"]
+            return [{"code": "HK.09898", "market_state": "AFTERNOON"}]
+
+    ticks = iter(
+        [
+            datetime(2026, 12, 2, 5, 0, 36, tzinfo=timezone.utc),
+            datetime(2026, 12, 2, 5, 0, 37, tzinfo=timezone.utc),
+            reopen_utc,
+        ]
+    )
+    observations = get_underlier_observations_opend(
+        Gateway(),
+        ["HK.09898"],
+        market="HK",
+        base_dir=tmp_path,
+        snapshot_limit=OpenDEndpointRateLimit(max_calls=60, window_sec=30.0, max_wait_sec=5.0),
+        snapshot_batch_size=10,
+        now_utc=lambda: next(ticks),
+        rate_limited_call=lambda **kw: kw["call"](),
+    )
+    obs = observations["HK.09898"]
+    assert obs.status == "data_unavailable"
+    assert obs.reason_code == "underlier_quote_stale"
+    assert obs.snapshot_requested_at_utc == "2026-12-02T05:00:36+00:00"
+    assert obs.snapshot_received_at_utc == "2026-12-02T05:00:37+00:00"
+    assert obs.raw_snapshot_diagnostics == {
+        "bid_price": 38.90,
+        "ask_price": 38.96,
+        "prev_close_price": 38.94,
+        "volume": 4200.0,
+    }
+    assert set(obs.to_dict()) == set(OpeningUnderlierObservation.__dataclass_fields__)

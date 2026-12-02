@@ -163,6 +163,22 @@ def _quote_map(rows: Sequence[Mapping[str, Any]]) -> dict[str, Mapping[str, Any]
     return result
 
 
+def _quote_native_value(
+    quote: Mapping[str, Any] | None,
+    *,
+    expected_currency: str | None = None,
+) -> tuple[Decimal | None, str | None]:
+    if not isinstance(quote, Mapping):
+        return None, "quote_missing"
+    currency = normalize_currency(quote.get("currency"))
+    if expected_currency and currency != normalize_currency(expected_currency):
+        return None, "quote_currency_mismatch"
+    native_price = _positive(quote.get("price_native") if "price_native" in quote else quote.get("price"))
+    if native_price is None:
+        return None, "native_price_missing"
+    return native_price, None
+
+
 def _quote_values(
     quote: Mapping[str, Any] | None,
     *,
@@ -402,6 +418,12 @@ def _portfolio_evidence_quality(
         unavailable = True
         warnings.append("portfolio evidence snapshot identity is incomplete")
 
+    rejected_quotes = portfolio_evidence.get("rejected_quotes")
+    rejected_payload = (
+        {"rejected_quotes": [dict(row) for row in rejected_quotes if isinstance(row, Mapping)]}
+        if isinstance(rejected_quotes, list) and any(isinstance(row, Mapping) for row in rejected_quotes)
+        else {}
+    )
     return unavailable, partial, warnings, {
         "status": evidence_status or "unavailable",
         "freshness_status": freshness_status or "unavailable",
@@ -415,6 +437,7 @@ def _portfolio_evidence_quality(
             source_snapshot.get("observed_at")
             or source_snapshot.get("observed_at_utc")
         ),
+        **rejected_payload,
     }
 
 
@@ -472,17 +495,27 @@ def project_non_option_assignment_assets(
                 reasons.append("cash_fx_evidence_missing")
         if _asset_category(holding) == "stock" and symbol and quantity is not None:
             currency = normalize_currency(holding.get("currency"))
-            native, spot, _, error = _quote_values(quotes.get(symbol), expected_currency=currency)
-            if explicit_rates and currency != "CNY":
-                rate = _positive(rates.get(f"{currency}CNY"))
-                spot = native * rate if native is not None and rate is not None else None
-                if spot is None:
-                    error = "fx_evidence_missing"
-            if error:
-                reasons.append(f"{symbol}:{error}")
-                value = None
+            if explicit_rates:
+                native, quote_error = _quote_native_value(quotes.get(symbol), expected_currency=currency)
+                rate = Decimal("1") if currency == "CNY" else _positive(rates.get(f"{currency}CNY"))
+                stock_errors: list[str] = []
+                if quote_error:
+                    stock_errors.append(quote_error)
+                if rate is None:
+                    stock_errors.append("fx_evidence_missing")
+                if stock_errors:
+                    for item in stock_errors:
+                        reasons.append(f"{symbol}:{item}")
+                    value = None
+                else:
+                    value = quantity * native * rate
             else:
-                value = quantity * spot
+                native, spot, _, error = _quote_values(quotes.get(symbol), expected_currency=currency)
+                if error:
+                    reasons.append(f"{symbol}:{error}")
+                    value = None
+                else:
+                    value = quantity * spot
             stock_shares[symbol] = stock_shares.get(symbol, _ZERO) + quantity
             if value is not None:
                 stock_values[symbol] = stock_values.get(symbol, _ZERO) + value
@@ -510,10 +543,13 @@ def project_non_option_assignment_assets(
         broker = normalize_broker(position.get("broker")) or _text(position.get("broker"))
         count, multiplier, strike = _integer(position.get("contracts_open")), _integer(position.get("multiplier")), _positive(position.get("strike"))
         quote = quotes.get(symbol)
-        native, spot, quoted_rate, error = _quote_values(quote, expected_currency=currency)
-        rate = Decimal(1) if currency == "CNY" else (_positive(rates.get(f"{currency}CNY")) if explicit_rates else quoted_rate)
         if explicit_rates:
+            native, error = _quote_native_value(quote, expected_currency=currency)
+            rate = Decimal(1) if currency == "CNY" else _positive(rates.get(f"{currency}CNY"))
             spot = native * rate if native is not None and rate is not None else None
+        else:
+            native, spot, quoted_rate, error = _quote_values(quote, expected_currency=currency)
+            rate = Decimal(1) if currency == "CNY" else quoted_rate
         if ((broker in {"富途", "长桥"} and (account, broker) not in direct_baselines)
                 or (broker not in {"富途", "长桥"} and (account, broker) not in cash_brokers)):
             reasons.append(f"{account}/{broker}:terminal_baseline_missing")

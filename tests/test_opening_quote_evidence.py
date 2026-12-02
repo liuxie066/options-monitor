@@ -490,3 +490,229 @@ def test_option_observation_missing_snapshot_receipt_is_unavailable() -> None:
 
     assert observation.status == "data_unavailable"
     assert "option_snapshot_receipt_missing" in observation.reason_codes
+
+
+def _hk_session_calendar(
+    *,
+    day: str = "2026-12-02",
+    day_type: str = "WHOLE",
+    source_observed_at_utc: str = "2026-12-02T05:00:38+00:00",
+    coverage_complete: bool = True,
+) -> dict[str, object]:
+    return {
+        "start": "2026-11-18",
+        "end": "2026-12-16",
+        "source_observed_at_utc": source_observed_at_utc,
+        "receipt": {
+            "retcode": 0,
+            "coverage_complete": coverage_complete,
+            "pagination_complete": True,
+            "page_count": 1,
+            "rows": [
+                {"time": "2026-12-01", "trade_date_type": "WHOLE"},
+                {"time": day, "trade_date_type": day_type},
+                {"time": "2026-12-03", "trade_date_type": "WHOLE"},
+            ],
+        },
+    }
+
+
+def _hk_valuation_snapshot(
+    *,
+    update_time: str = "2026-12-02 11:58:00",
+    now_utc: datetime = datetime(2026, 12, 2, 5, 0, 38, tzinfo=timezone.utc),
+    market_state: str = "AFTERNOON",
+    received_at_utc: str | None = "2026-12-02T05:00:37+00:00",
+    calendar: dict[str, object] | None = None,
+) -> dict[str, object]:
+    obs = normalize_underlier_observation(
+        code="HK.09898",
+        market="HK",
+        snapshot_row={
+            "code": "HK.09898",
+            "last_price": 38.92,
+            "update_time": update_time,
+            "sec_status": "NORMAL",
+            "suspension": False,
+        },
+        market_state_row={"code": "HK.09898", "market_state": market_state},
+        now_utc=now_utc,
+    )
+    assert obs.observed_at_utc is not None
+    quote_time_ms = int(datetime.fromisoformat(obs.observed_at_utc).timestamp() * 1000)
+    payload: dict[str, object] = {
+        "symbol": "9898.HK",
+        "currency": "HKD",
+        "spot": 38.92,
+        "quote_time_ms": quote_time_ms,
+        "quote_observation": obs.to_dict(),
+    }
+    if received_at_utc is not None:
+        payload["snapshot_received_at_utc"] = received_at_utc
+    if calendar is not None:
+        payload["session_calendar_evidence"] = calendar
+    return payload
+
+
+def test_hk_lunch_session_aware_valuation_accepts_within_300s_and_keeps_opening_gate_strict() -> None:
+    from src.application.opening_quote_evidence import stock_valuation_quote_unavailable_reason
+
+    now_utc = datetime(2026, 12, 2, 5, 0, 38, tzinfo=timezone.utc)  # 13:00:38 HKT
+    now_ms = int(now_utc.timestamp() * 1000)
+
+    # Opening-quote readiness MUST stay strictly 300s wall-clock (never relaxed).
+    opening = normalize_underlier_observation(
+        code="HK.09898",
+        market="HK",
+        snapshot_row={
+            "code": "HK.09898",
+            "last_price": 38.92,
+            "update_time": "2026-12-02 11:58:00",
+            "sec_status": "NORMAL",
+            "suspension": False,
+        },
+        market_state_row={"code": "HK.09898", "market_state": "AFTERNOON"},
+        now_utc=now_utc,
+    )
+    assert (opening.status, opening.reason_code) == ("data_unavailable", "underlier_quote_stale")
+
+    # Valuation layer accepts 11:58:00 -> 13:00:38 (158s trading age) with native calendar + fresh receipt.
+    snap_ok = _hk_valuation_snapshot(
+        update_time="2026-12-02 11:58:00",
+        now_utc=now_utc,
+        calendar=_hk_session_calendar(),
+    )
+    assert stock_valuation_quote_unavailable_reason(snap_ok, now_ms, expected_currency="HKD") is None
+
+    # Exact 300s trading-age boundary: 11:59:00 -> 13:04:00 (60s + 240s = 300s) passes; +1s fails.
+    at_300 = datetime(2026, 12, 2, 5, 4, 0, tzinfo=timezone.utc)
+    snap_300 = _hk_valuation_snapshot(
+        update_time="2026-12-02 11:59:00",
+        now_utc=at_300,
+        received_at_utc="2026-12-02T05:03:59+00:00",
+        calendar=_hk_session_calendar(source_observed_at_utc="2026-12-02T05:03:59+00:00"),
+    )
+    assert stock_valuation_quote_unavailable_reason(
+        snap_300, int(at_300.timestamp() * 1000), expected_currency="HKD"
+    ) is None
+    assert stock_valuation_quote_unavailable_reason(
+        snap_300, int(at_300.timestamp() * 1000) + 1000, expected_currency="HKD"
+    ) == "underlier_quote_stale"
+
+    # 11:50:00 -> 13:00:38 has 638s trading age > 300s -> stays stale.
+    snap_too_old = _hk_valuation_snapshot(
+        update_time="2026-12-02 11:50:00",
+        now_utc=now_utc,
+        calendar=_hk_session_calendar(),
+    )
+    assert stock_valuation_quote_unavailable_reason(
+        snap_too_old, now_ms, expected_currency="HKD"
+    ) == "underlier_quote_stale"
+
+
+@pytest.mark.parametrize(
+    ("case", "expected_reason"),
+    [
+        ("half_day", "session_age_outside_regular_session"),
+        ("missing_calendar", "underlier_quote_stale"),
+        ("incomplete_calendar", "calendar receipt incomplete"),
+        ("future_calendar", "session_calendar_in_future"),
+        ("cross_day", "session_age_cross_day"),
+        ("missing_receipt", "valuation_snapshot_receipt_missing_or_invalid"),
+        ("stale_receipt", "valuation_snapshot_receipt_stale"),
+        ("future_receipt", "valuation_snapshot_receipt_in_future"),
+    ],
+)
+def test_hk_lunch_session_aware_valuation_fails_closed_on_invalid_evidence(
+    case: str, expected_reason: str
+) -> None:
+    from src.application.opening_quote_evidence import stock_valuation_quote_unavailable_reason
+
+    now_utc = datetime(2026, 12, 2, 5, 0, 38, tzinfo=timezone.utc)
+    now_ms = int(now_utc.timestamp() * 1000)
+    update_time = "2026-12-01 15:59:00" if case == "cross_day" else "2026-12-02 11:58:00"
+    received_at = (
+        None
+        if case == "missing_receipt"
+        else "2026-12-02T04:55:37+00:00"
+        if case == "stale_receipt"
+        else "2026-12-02T05:00:39+00:00"
+        if case == "future_receipt"
+        else "2026-12-02T05:00:37+00:00"
+    )
+    calendar = (
+        None
+        if case == "missing_calendar"
+        else _hk_session_calendar(day_type="MORNING")
+        if case == "half_day"
+        else _hk_session_calendar(coverage_complete=False)
+        if case == "incomplete_calendar"
+        else _hk_session_calendar(source_observed_at_utc="2026-12-02T05:01:00+00:00")
+        if case == "future_calendar"
+        else _hk_session_calendar()
+    )
+    snap = _hk_valuation_snapshot(
+        update_time=update_time,
+        now_utc=now_utc,
+        received_at_utc=received_at,
+        calendar=calendar,
+    )
+    assert stock_valuation_quote_unavailable_reason(snap, now_ms, expected_currency="HKD") == expected_reason
+
+
+def test_us_session_has_no_lunch_deduction_and_handles_half_day_and_dst() -> None:
+    from domain.domain.lifecycle_timing import effective_intraday_trading_age_seconds
+    from src.application.opening_quote_evidence import stock_valuation_quote_unavailable_reason
+
+    us_cal = {
+        "request_start": "2026-11-01",
+        "request_end": "2026-11-30",
+        "coverage_complete": True,
+        "pagination_complete": True,
+        "sessions": {
+            "2026-11-02": "WHOLE",    # Post-DST standard time (UTC-5)
+            "2026-11-27": "MORNING",  # Thanksgiving half-day (09:30-13:00 ET)
+        },
+    }
+    # US regular session: wall age == trading age (no lunch break).
+    obs_us = datetime(2026, 11, 2, 17, 0, 0, tzinfo=timezone.utc)   # 12:00:00 EST
+    now_us = datetime(2026, 11, 2, 17, 5, 1, tzinfo=timezone.utc)   # 12:05:01 EST
+    assert effective_intraday_trading_age_seconds(
+        market="US", observed_at_utc=obs_us, now_utc=now_us, calendar=us_cal,
+    ) == 301.0
+
+    # US half-day post-close (13:05 EST) rejected.
+    with pytest.raises(ValueError, match="session_age_outside_regular_session"):
+        effective_intraday_trading_age_seconds(
+            market="US",
+            observed_at_utc=datetime(2026, 11, 27, 17, 58, 0, tzinfo=timezone.utc),
+            now_utc=datetime(2026, 11, 27, 18, 5, 0, tzinfo=timezone.utc),
+            calendar=us_cal,
+        )
+
+    # US valuation quote at 301s never gets lunch deduction.
+    obs = normalize_underlier_observation(
+        code="US.NVDA",
+        market="US",
+        snapshot_row={
+            "code": "US.NVDA",
+            "last_price": 120.0,
+            "update_time": "2026-11-02 12:00:00",
+            "sec_status": "NORMAL",
+            "suspension": False,
+        },
+        market_state_row={"code": "US.NVDA", "market_state": "AFTERNOON"},
+        now_utc=now_us,
+    )
+    snap = {
+        "symbol": "NVDA",
+        "currency": "USD",
+        "spot": 120.0,
+        "quote_time_ms": int(datetime.fromisoformat(obs.observed_at_utc).timestamp() * 1000),
+        "quote_observation": obs.to_dict(),
+        "snapshot_received_at_utc": "2026-11-02T17:05:00+00:00",
+        "session_calendar_evidence": _hk_session_calendar(day="2026-11-02", source_observed_at_utc="2026-11-02T17:05:00+00:00"),
+    }
+    assert stock_valuation_quote_unavailable_reason(
+        snap, int(now_us.timestamp() * 1000), expected_currency="USD"
+    ) == "underlier_quote_stale"

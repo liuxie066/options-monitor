@@ -101,7 +101,7 @@
 - 同次情景调用 `current_exchange_rate_snapshot` 一次，以 `write_cache=False` 保持只读，再从同一快照生成估值及容量用途；各账户接受传入的观察。CNY 恒等为 1，必要币种缺少有效报价时相关金额不可用。已验证连续休市报价可同时用于估值和资金覆盖；交易时段断档或日历未知仍不可用。逐对保留来源、原报价时间及快照证据。PM 非富途市值由 PM scoped 证据负责，不用 OM FX 重算。
 
 - 构造 portfolio.valuation_evidence.v1 时，从每个实际来源的完整性、时间和 trust 推导 status/freshness；保留 Futu、PM、quote、FX、账本各自时间和 snapshot identity。完整富途基线与 PM 补充失败并存时，聚合 status=partial，PM 缺失作为单独原因；已纳入富途数据的 freshness/trust 仍按其自身证据判断，不把 PM unavailable 覆盖成聚合 unavailable，也不伪称 PM fresh/trusted。与此相反，富途完整性失败直接 unavailable。不会因为函数成功返回就设置 fresh/trusted；过期 quote 即使有 is_stale 标志也必须使整体 partial，因为领域 _quote_values 不检查该标志。
-- 富途估值报价在市场休市时，只有完整 OpenD 交易日历证明报价不早于最近已开始交易日、且提供方确认非连续交易状态时，才可沿用；保留报价时间和日历回执。开市旧报价、跨交易日缺口、日历读取失败/不完整仍使整体 partial。5 分钟内报价沿用原新鲜度门槛。该规则只用于资产估值，不放宽开仓/平仓实时报价门禁。
+- 富途估值报价在市场休市时，只有完整 OpenD 交易日历证明报价不早于最近已开始交易日、且提供方确认非连续交易状态时，才可沿用；保留报价时间和日历回执。开市旧报价、跨交易日缺口、日历读取失败/不完整仍使整体 partial。5 分钟内报价沿用原新鲜度门槛。对于港股全日市午休（12:00–13:00）后进入 `AFTERNOON` 连续交易的估值报价，估值复验在同时具备完整原生交易日历回执（证实当日为 `WHOLE` 交易日且观测在同日开盘后）及新鲜快照接收回执（`snapshot_received_at_utc` 距估值时刻 <= 300 秒）时，按连续交易有效年龄扣除法定午休空窗；半日市、跨日、缺失日历、缓存过期与美股无午休时段均不扣除。被拒绝的富途报价不得进入 `quotes`，而独立记录于 `position_sizing_evidence.rejected_quotes` 供审计复盘；领域净资产投影将报价缺失与显式 FX 缺失正交拆开，FX 正常时不再将报价缺失误标为 `fx_evidence_missing`。上述规则只用于资产估值，不放宽开仓/平仓实时报价门禁。
 
 ### 失败与状态
 

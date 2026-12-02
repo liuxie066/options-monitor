@@ -18,7 +18,7 @@ from domain.domain.ledger.cash_facts import cash_facts_for_trade_event
 from domain.domain.money import quantize_money, to_decimal
 from domain.domain.option_lifecycle import INSTRUMENT_POLICY_REGISTRY
 from domain.domain.symbol_identity import OPTION_CODE_RE, symbol_market, symbol_currency, futu_underlier_code
-from domain.domain.lifecycle_timing import regular_trading_intervals
+from domain.domain.lifecycle_timing import effective_intraday_trading_age_seconds, regular_trading_intervals
 from domain.domain.option_position_identity import normalize_currency
 from domain.domain.performance.cash_conversion import (
     HISTORICAL_BUSINESS_DAY_FX_CARRY_FORWARD_METHOD,
@@ -291,6 +291,41 @@ def completed_stock_close_reference(*, symbol: str, calendar: dict, at_ms: int) 
     return {"market": market, "session_date": day.isoformat(),
             "effective_at_ms": int(closing.timestamp() * 1000),
             "valid_until_ms": int(min(following).timestamp() * 1000)}
+
+
+def intraday_trading_age_from_calendar(
+    *,
+    market: str,
+    observed_at_utc: datetime,
+    now_utc: datetime,
+    calendar: Mapping[str, Any],
+    at_ms: int,
+) -> float:
+    """Validate a native provider calendar receipt and return same-day trading age."""
+    _integer(at_ms, "at_ms", minimum=1)
+    market_code = str(market or "").strip().upper()
+    if market_code not in {"HK", "US"} or not isinstance(calendar, dict) or calendar.get("schema_version") is not None:
+        raise ValueError("session_calendar_requires_native_calendar")
+    start, end, source_time, rows = _closed_calendar(calendar, market_code)
+    known = datetime.fromisoformat(_text(source_time, "calendar observed time").replace("Z", "+00:00"))
+    if known.utcoffset() is None or known.timestamp() * 1000 > at_ms:
+        raise ValueError("session_calendar_in_future")
+    normalized_calendar = {
+        "request_start": start.isoformat(),
+        "request_end": end.isoformat(),
+        "coverage_complete": True,
+        "pagination_complete": True,
+        "sessions": {
+            (r.get("time") or r.get("date") or r.get("trade_date")): str(r["trade_date_type"]).strip().upper()
+            for r in rows
+        },
+    }
+    return effective_intraday_trading_age_seconds(
+        market=market_code,
+        observed_at_utc=observed_at_utc,
+        now_utc=now_utc,
+        calendar=normalized_calendar,
+    )
 
 
 def _completed_daily_close_mark(carry: dict, *, symbol: str, at_ms: int) -> dict:
