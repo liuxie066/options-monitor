@@ -309,3 +309,49 @@ def test_same_complexity_with_changed_source_has_new_evidence(tmp_path):
     second = next(row for row in scan.scan(tmp_path, [first["path"]])[1] if row["rule"] == "complexity")
     assert first["key"] == second["key"] and first["raw"] == second["raw"]
     assert first["evidence_digest"] != second["evidence_digest"]
+
+
+def test_duplicate_context_includes_enclosing_function_and_api_index(tmp_path):
+    shared_lines = "".join(f"    total += value_{i} * {i + 1}\n" for i in range(12))
+    put(tmp_path, "domain/pricing.py",
+        "def compute_pricing(value_0, value_1, value_2, value_3, value_4, value_5, value_6, value_7, value_8, value_9, value_10, value_11):\n"
+        "    total = 1\n" + shared_lines + "    return total\n")
+    put(tmp_path, "src/application/pricing_view.py",
+        "def render_pricing(value_0, value_1, value_2, value_3, value_4, value_5, value_6, value_7, value_8, value_9, value_10, value_11):\n"
+        "    total = 2\n" + shared_lines + "    return total * 2\n")
+    put(tmp_path, "docs/API_INDEX.md",
+        "# API Index\n"
+        "- `domain/pricing.py`: canonical pricing owner\n"
+        "- `src/other_unrelated.py`: unrelated capability\n")
+    rows = [row for row in scan.scan(tmp_path, ["domain/pricing.py", "src/application/pricing_view.py"])[1]
+            if row["rule"] == "duplicate"]
+    assert len(rows) == 1
+    captured = {}
+
+    def invoke(packet, schema):
+        captured["packet"] = packet
+        return {"reviews": [verdict(item["candidate"]) for item in packet["candidates"]]}
+
+    ready, summary = assessment.assess(tmp_path, rows, {}, {}, {}, {}, invoke, sha="a" * 40)
+    assert len(ready) == 1 and summary["reviewed"] == 1
+    excerpts = captured["packet"]["candidates"][0]["context"]
+    assert len(excerpts) == 2
+    assert {item["owner_function"]["name"] for item in excerpts} == {"compute_pricing", "render_pricing"}
+    api_guideline = captured["packet"]["guidelines"]["docs/API_INDEX.md (matched)"]
+    assert "domain/pricing.py" in api_guideline
+    assert "other_unrelated.py" not in api_guideline
+
+
+def test_priority_puts_core_domain_before_peripheral_script_clones():
+    script_dup = scan.candidate(
+        "duplicate", "scripts/tool_a.py", "scripts/tool_a.py|scripts/tool_b.py|sig", 10, "dup",
+        high=True, facts={"token_count": 120, "locations": [
+            {"path": "scripts/tool_a.py", "start": 10, "end": 25},
+            {"path": "scripts/tool_b.py", "start": 10, "end": 25},
+        ]},
+    )
+    domain_cc = scan.candidate(
+        "complexity", "domain/domain/engine/candidate_engine.py", "rank", 1, "cc",
+        high=True, facts={"complexity": 25, "threshold": 10},
+    )
+    assert assessment.priority(domain_cc) < assessment.priority(script_dup)

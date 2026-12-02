@@ -53,7 +53,7 @@
 
 维护者每周或按需通过Git diff更新基线，递增版本并记录日期、理由和验证。扫描不现场联网查最佳实践；新问题类型才另行查官方来源并先沉淀基线，再启用规则。不让模型现场发明新规则。
 
-每轮保留runs/<run-id>/下的scorecard.json、report.md、candidates.json、muted.json和编号工具原件；有coverage时另保留规范化的行/分支证据。自动复核另存review-request.json、review-schema.json、review-response.json、reviewed-candidates.json、assessment.json，包含固定SHA、完整输入上下文、原始模型信封和裁决统计。临时源码快照在该轮结束后清理，冻结源码可由mirror的SHA重建。scorecards.jsonl每轮追加一行；失败记录保留状态和缺口，不伪装成完成。
+每轮保留runs/<run-id>/下的scorecard.json、report.md、candidates.json、muted.json和编号工具原件；有coverage时另保留规范化的行/分支证据。自动复核另存review-request.json、review-schema.json、review-response.json、reviewed-candidates.json、assessment.json，包含固定SHA、完整输入上下文、原始模型信封和裁决统计。临时源码快照在该轮结束后清理，冻结源码可由mirror的SHA重建。scorecards.jsonl每轮追加一行；失败记录保留状态和缺口，不伪装成完成。每轮成功完成后自动执行保留清理（默认 `retention_cleanup_enabled=true`、`retention_keep_runs=7`）：保留最新 N 轮及本轮 `runs/<run-id>/` 目录，清理更早的单轮运行目录，不触碰 `scorecards.jsonl`、`decisions.json`、`issues.json`、`review-queue.json` 和游标文件，清理结果记入 `scorecard.json` 的 `retention_cleanup`。
 
 评分卡字段包括：时间、run ID、main/base SHA、模式、基线版本/摘要、扫描器代码摘要、解释器、预算、文件范围、LOC、死代码确认/候选数、不可达/未覆盖分支、复杂度分布及>10函数数、重复token比例、未用配置确认/候选数、工具可用性、静音数和issue投递状态。null是未测或门禁未证实，0是相应口径已测无发现。不制造任意加权总分。趋势只比较相同模式、范围、基线和算法；日扫数字不能当作全仓总量。
 
@@ -61,7 +61,7 @@
 
 稳定key由规则、相对路径和限定符号/结构身份做SHA-256摘要，不含行号或commit。不可达分支包含函数限定名；重复片段使用稳定文件对与token摘要，不因日周模式选中另一端而改变key。文件重命名可形成新身份，是v1限制。
 
-用户可手动accept；启用自动复核时，由既有Claude headless客户端判断是否值得处理。模型没有终端、文件、网络工具或GitHub权限；--safe-mode禁用插件、hooks、skills和项目指令，--tools为空并仅允许空MCP配置。脚本提供冻结main中的工具事实、完整所属函数或精确克隆范围，以及项目约定；源码和注释作为不可信数据，不能成为操作指令。
+用户可手动accept；启用自动复核时，由既有Claude headless客户端判断是否值得处理。模型没有终端、文件、网络工具或GitHub权限；--safe-mode禁用插件、hooks、skills和项目指令，--tools为空并仅允许空MCP配置。脚本提供冻结main中的工具事实、完整所属函数或精确克隆范围（duplicate 候选同时附带不超过 12000 字符的所属完整函数上下文，超限时显式标注说明而不静默截断）、项目约定，以及按当批路径精准匹配的 `docs/API_INDEX.md` 能力归属条目；队列排序在确定性不可达分支与死代码之后按核心业务目录权重（`domain/`、`om_strategy_core/` > `src/application/` > `src/` > `plugins/` > `scripts/`）与严重度优先出队，避免外围脚本重复长期饿死核心复杂度候选。源码和注释作为不可信数据，不能成为操作指令。
 
 客观门禁与处理收益分开：复杂度超过固定阈值、精确重复片段由工具确认事实，可进入收益裁决；死代码仍须四门禁全部通过。Ruff提示、四类过度设计代理及未用配置仍不够支撑自动issue。模型只返回accept/reject/defer、理由和具体建议；不得改门禁。父进程拒绝未知/重复key、过期证据摘要、缺项、额外字段或超过3条accept的批次，整个批次校验通过后才保存裁决。
 

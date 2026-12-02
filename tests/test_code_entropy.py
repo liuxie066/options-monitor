@@ -1006,3 +1006,21 @@ def test_missing_tools_degrade_with_explicit_gaps(tmp_path, monkeypatch):
     assert any(gap.startswith("vulture is not installed") for gap in result["gaps"])
     assert any(gap.startswith("radon is not installed") for gap in result["gaps"])
     assert any("coverage is not installed" in gap for gap in result["gaps"])
+
+
+def test_cleanup_retention_keeps_latest_runs_and_preserves_durable_state(tmp_path):
+    state = tmp_path / "code-entropy-review"
+    runs = state / "runs"
+    for name in ("20261101T010000Z-a", "20261102T010000Z-b", "20261103T010000Z-c", "20261104T010000Z-d"):
+        (runs / name).mkdir(parents=True)
+        (runs / name / "report.md").write_text("# report\n")
+    (state / "scorecards.jsonl").write_text("{}\n")
+    (state / "decisions.json").write_text("{}\n")
+
+    assert review.cleanup_retention(state, {"retention_cleanup_enabled": False}) == {"status": "disabled"}
+    assert len(list(runs.iterdir())) == 4
+
+    summary = review.cleanup_retention(state, {"retention_keep_runs": 2}, current_run_id="20261104T010000Z-d")
+    assert summary == {"status": "complete", "keep_runs": 2, "removed_runs": 2}
+    assert sorted(p.name for p in runs.iterdir()) == ["20261103T010000Z-c", "20261104T010000Z-d"]
+    assert (state / "scorecards.jsonl").is_file() and (state / "decisions.json").is_file()

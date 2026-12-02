@@ -73,6 +73,9 @@ def release_preparation(tmp_path, monkeypatch):
         agents.append(stage.name)
         if result_schema == delivery.RELEASE_PLAN_SCHEMA:
             assert "全部提交的完整 diff" in prompt and "不能只看主题或本次修复" in prompt
+            assert f"https://github.com/{config['repository']}/pull/<正整数>" in prompt
+            assert "必须逐字保留现有 `CHANGELOG.md` `Unreleased`" in prompt
+            assert "本阶段硬超时约" in prompt
             plan = release_plan()
             if failure["at"] == "third_party":
                 plan["third_party_service"] = True
@@ -80,6 +83,7 @@ def release_preparation(tmp_path, monkeypatch):
                 plan["release_notes"][0]["commits"].pop()
             return plan
         assert result_schema == repair.AUDIT_SCHEMA
+        assert "所有已有 Unreleased 原文保留" in prompt and "本阶段硬超时约" in prompt
         return {"verdict": "changes_required" if failure["at"] == "review" else "approve",
                 "findings": ["Incorrect release scope"] if failure["at"] == "review" else [],
                 "third_party_service": False, "report_markdown": "Independent full delta review"}

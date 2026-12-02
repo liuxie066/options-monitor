@@ -734,7 +734,36 @@ def run_scan(state, mode, *, publish=False, coverage_manifest=None, timeout_seco
         history.write(json.dumps({key: value for key, value in record.items() if key != "commands"}, ensure_ascii=False) + "\n")
     if mode == "daily" and record["status"] == "complete":
         write_json(state / "daily-cursor.json", {"sha": record["main_sha"], "baseline_digest": baseline, "at": now()})
+    if record["status"] == "complete":
+        try:
+            record["retention_cleanup"] = cleanup_retention(state, config, current_run_id=run_id)
+        except Exception as exc:
+            record["retention_cleanup"] = {"status": "failed", "error": f"{type(exc).__name__}: {exc}"}
+        write_json(output / "scorecard.json", record)
+        write_json(output / "progress.json", record)
     return record
+
+
+def cleanup_retention(state: Path, config: dict, *, current_run_id: str = "") -> dict:
+    """Keep the latest N run directories intact and prune older run directories; never touch durable history."""
+    if config.get("retention_cleanup_enabled", True) is False:
+        return {"status": "disabled"}
+    keep_runs = config.get("retention_keep_runs", 7)
+    if type(keep_runs) is not int or keep_runs <= 0:
+        return {"status": "disabled"}
+    runs_dir = state / "runs"
+    if not runs_dir.is_dir():
+        return {"status": "complete", "keep_runs": keep_runs, "removed_runs": 0}
+    run_dirs = sorted(p for p in runs_dir.iterdir() if p.is_dir())
+    keep = set(run_dirs[-keep_runs:])
+    if current_run_id:
+        keep.add(runs_dir / current_run_id)
+    removed = 0
+    for run_dir in run_dirs:
+        if run_dir not in keep:
+            shutil.rmtree(run_dir)
+            removed += 1
+    return {"status": "complete", "keep_runs": keep_runs, "removed_runs": removed}
 
 
 def initialize(state, repository, remote=None, baseline=None):
