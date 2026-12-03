@@ -868,6 +868,7 @@ def _build_lot_adjust_preflight_candidate(
         leg_role=leg_role,
         strategy_group_id=strategy_group_id,
         strategy_snapshot=strategy_snapshot,
+        defer_group_id_prefix_check=bool(resolved_lot_id),
     )
     if not resolved_lot_id:
         raise LedgerPreflightError("record_id_required", f"{operation_label} ledger preflight requires record_id")
