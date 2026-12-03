@@ -6,6 +6,7 @@ from src.application.ledger.api import (
     applied_execution_association_conflicts,
     broker_external_event_key,
     broker_execution_identity,
+    execution_event_set_is_complete,
     execution_identity_from_input,
     valid_void_target_event_id,
 )
@@ -17,7 +18,6 @@ from domain.domain.trade_execution import (
     require_same_execution_content,
     execution_economic_content,
     execution_source_identity_conflicts,
-    ledger_execution_event_set_is_complete,
     ledger_event_economic_fingerprint as ledger_event_economic_fingerprint,
     structured_deal_ids_from_ledger_event as structured_deal_ids_from_ledger_event,
     structured_deal_keys_from_ledger_event as structured_deal_keys_from_ledger_event,
@@ -142,9 +142,23 @@ def completed_ledger_execution_events(
             # changes. A legacy physical match cannot prove that migration.
             continue
         contract = event.get("contract_key") or {}
+        raw_account = str(raw.get("account") or "").strip()
+        raw_physical = str(raw.get("futu_account_id") or "").strip()
+        broker_val = str(event.get("broker") or contract.get("broker") or raw.get("broker") or "").strip().lower()
+        is_physical_alias = bool(
+            broker_val in {"futu", "富途"}
+            and raw_account
+            and raw_physical
+            and raw_account == raw_physical
+        )
         accounts = {
             str(value).strip().lower()
-            for value in (event.get("account"), contract.get("account"), raw.get("internal_account"), raw.get("account"))
+            for value in (
+                event.get("account"),
+                contract.get("account"),
+                raw.get("internal_account"),
+                None if is_physical_alias else raw.get("account"),
+            )
             if value not in (None, "")
         }
         if accounts != {str(deal.internal_account or "").strip().lower()}:
@@ -168,13 +182,13 @@ def _completed_ledger_identities(
 
     conflicting_rows = {
         id(row) for rows in physical_groups.values()
-        if not ledger_execution_event_set_is_complete(rows)
+        if not execution_event_set_is_complete(rows)
         for row in rows
     }
     return {
         deal_id for deal_id, rows in grouped.items()
         if not any(id(row) in conflicting_rows for row in rows)
-        and ledger_execution_event_set_is_complete(rows)
+        and execution_event_set_is_complete(rows)
     }
 
 

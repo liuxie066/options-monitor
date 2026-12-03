@@ -378,6 +378,17 @@ def _resolve_trade_deal(
             if effective_action is None:
                 return _failure(status="unresolved", action=None, reason="trade_execution_applied_action_conflict",
                                 deal=deal, diagnostics={"retryable": False})
+            from src.application.ledger.api import verify_normalized_execution_replay
+            try:
+                verify_normalized_execution_replay(deal, recorded, ledger_rows=events)
+            except ValueError as exc:
+                return _failure(
+                    status="unresolved",
+                    action=None,
+                    reason=str(exc),
+                    deal=deal,
+                    diagnostics={"retryable": False, "errors": [str(exc)]},
+                )
             if execution.get("external_order_id") and execution.get("external_order_namespace"):
                 legacy_rows = [row for row in recorded if not execution_identity_from_input(
                     (row.get("raw_payload") or {}).get("execution_input"),
@@ -1014,8 +1025,7 @@ def _inference_order_problem(repo: Any, deal: Any) -> str | None:
                 conn.row_factory = sqlite3.Row
                 if conn.execute("SELECT 1 FROM sqlite_master WHERE name='trade_inbox'").fetchone():
                     rows.extend(conn.execute("SELECT broker_deal_key, payload_json FROM trade_inbox").fetchall())
-    from domain.domain.trade_execution import ledger_execution_event_set_is_complete
-    from src.application.ledger.api import valid_void_target_event_id
+    from src.application.ledger.api import execution_event_set_is_complete, valid_void_target_event_id
 
     current_deal_key = broker_deal_key(deal)
     voided = {valid_void_target_event_id(event) for event in events}
@@ -1027,7 +1037,7 @@ def _inference_order_problem(repo: Any, deal: Any) -> str | None:
         dk
         for dk, related in events_by_deal_key.items()
         if related
-        and ledger_execution_event_set_is_complete(related)
+        and execution_event_set_is_complete(related)
         and not any(event["event_id"] in voided for event in related)
     }
     for row in rows:

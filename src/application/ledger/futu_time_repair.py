@@ -15,8 +15,9 @@ from typing import Any, Callable
 from domain.domain.ledger.cash_facts import cash_facts_for_trade_event
 from domain.domain.trade_execution import (
     execution_instant_milliseconds, futu_execution_time, canonical_trade_execution_content,
-    structured_deal_keys_from_ledger_event, ledger_execution_event_set_is_complete,
+    structured_deal_keys_from_ledger_event,
 )
+from .writer_common import execution_event_set_is_complete
 from .cash_conversion_migration import _conversion_from_evidence
 from .event_codec import stored_trade_event_to_ledger_event, valid_void_target_event_id
 from .publisher import project_stored_trade_events_to_position_lots
@@ -238,7 +239,7 @@ def _prepare(conn: sqlite3.Connection, repo: Any, request: dict[str, Any], plan_
         keys = structured_deal_keys_from_ledger_event(change["before_payload"], include_legacy_execution_identity=True)
         related = [payload for eid, payload in payloads.items() if eid not in voided
                    and keys & structured_deal_keys_from_ledger_event(payload, include_legacy_execution_identity=True)]
-        if not ledger_execution_event_set_is_complete(related):
+        if not execution_event_set_is_complete(related):
             raise ValueError(f"incomplete split execution evidence: {change['event_id']}")
         for payload in related:
             eid = payload["event_id"]
