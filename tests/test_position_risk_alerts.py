@@ -400,3 +400,222 @@ def test_red_risk_alert_only_brief_identity_validation_and_expanded_render() -> 
         alert={"alert_code": ALERT_PIN_RISK, "severity": SEVERITY_RED},
     )
     assert red_pin_id in risk_ids
+
+
+def test_all_five_rules_simultaneous_hit_order_and_settlement_pending_suppression() -> None:
+    common_kwargs = {
+        "option_type": "call",
+        "side": "short",
+        "dte": 0,
+        "remaining_trading_sessions": 0,
+        "market": "US",
+        "currency": "USD",
+        "exercise_style": "american",
+        "spot": 100.40,
+        "strike": 100.0,
+        "bid": 0.40,
+        "ask": 0.42,
+        "delta": 0.97,
+        "price_tick": 0.01,
+        "as_of_date": date(2026, 12, 2),
+        "expiration": date(2026, 12, 2),
+        "ex_dividend_events": [
+            {
+                "ex_div_date": "2026-12-02",
+                "expected_dividend": 0.25,
+                "currency": "USD",
+                "trading_sessions_until": 0,
+                "coverage": "announced_custom",
+            }
+        ],
+        "dividend_evidence_status": "checked_announced_only",
+        "strategy_group_id": "grp-all5",
+        "combo_family": "cc_lp",
+        "paired_leg_contract": "US.NVDA261202P90000",
+        "paired_leg_role": "long_put",
+    }
+
+    alerts, sev, diag = evaluate_position_risk_alerts(lifecycle_state="expiry_day", **common_kwargs)
+    assert sev == SEVERITY_RED
+    assert [a.alert_code for a in alerts] == [
+        ALERT_SAME_DAY_EXPIRY,
+        ALERT_PIN_RISK,
+        ALERT_CC_EX_DIVIDEND,
+        ALERT_DEEP_ITM_PARITY,
+        ALERT_COMBO_LEG_GUARD,
+    ]
+    assert [a.severity for a in alerts] == [
+        SEVERITY_RED,
+        SEVERITY_RED,
+        SEVERITY_RED,
+        SEVERITY_WARN,
+        SEVERITY_WARN,
+    ]
+    assert diag == {
+        "schema_version": "position_risk_alerts.v1",
+        "moneyness_status": "atm",
+        "pin_risk_status": "triggered",
+        "dividend_evidence_status": "checked_announced_only",
+    }
+
+    # settlement_pending suppresses ALL 5 rules including combo leg guard and leaves diagnostics untouched
+    sp_alerts, sp_sev, sp_diag = evaluate_position_risk_alerts(
+        lifecycle_state="settlement_pending", **common_kwargs
+    )
+    assert sp_alerts == ()
+    assert sp_sev == SEVERITY_NONE
+    assert sp_diag == {
+        "schema_version": "position_risk_alerts.v1",
+        "moneyness_status": "not_applicable",
+        "pin_risk_status": "not_applicable",
+        "dividend_evidence_status": "checked_announced_only",
+    }
+
+
+def test_pin_risk_us_abs_threshold_sessions_fallback_and_missing_spot_diagnostics() -> None:
+    # US abs distance <= 0.50 triggers even when rel distance > 1.5% (0.45 / 20.45 = 2.20%)
+    us_alerts, us_sev, us_diag = evaluate_position_risk_alerts(
+        option_type="call",
+        lifecycle_state="active",
+        dte=2,
+        market="US",
+        currency="USD",
+        spot=20.45,
+        strike=20.0,
+    )
+    assert us_sev == SEVERITY_WARN
+    assert [a.alert_code for a in us_alerts] == [ALERT_PIN_RISK]
+    assert us_diag["pin_risk_status"] == "triggered"
+
+    # Same absolute distance on HK does not use US abs threshold -> clear
+    hk_alerts, hk_sev, hk_diag = evaluate_position_risk_alerts(
+        option_type="call",
+        lifecycle_state="active",
+        dte=2,
+        market="HK",
+        currency="HKD",
+        spot=20.45,
+        strike=20.0,
+    )
+    assert hk_alerts == ()
+    assert hk_sev == SEVERITY_NONE
+    assert hk_diag["pin_risk_status"] == "clear"
+
+    # Fallback to remaining_trading_sessions when dte is None (<= 1 -> RED)
+    sess_alerts, sess_sev, sess_diag = evaluate_position_risk_alerts(
+        option_type="put",
+        lifecycle_state="active",
+        dte=None,
+        remaining_trading_sessions=1,
+        market="HK",
+        currency="HKD",
+        spot=101.0,
+        strike=100.0,
+    )
+    assert sess_sev == SEVERITY_RED
+    assert [a.alert_code for a in sess_alerts] == [ALERT_PIN_RISK]
+    assert sess_diag["pin_risk_status"] == "triggered"
+
+    # Near-expiry via sessions with missing spot sets pin_risk_status=unavailable without crashing
+    unavail_alerts, unavail_sev, unavail_diag = evaluate_position_risk_alerts(
+        option_type="put",
+        lifecycle_state="active",
+        dte=5,
+        remaining_trading_sessions=2,
+        market="US",
+        currency="USD",
+        spot=None,
+        strike=100.0,
+    )
+    assert unavail_alerts == ()
+    assert unavail_sev == SEVERITY_NONE
+    assert unavail_diag["pin_risk_status"] == "unavailable"
+
+
+def test_ex_dividend_first_hit_date_window_currency_and_negative_time_value() -> None:
+    alerts, sev, _ = evaluate_position_risk_alerts(
+        option_type="call",
+        lifecycle_state="active",
+        dte=14,
+        market="US",
+        currency="USD",
+        exercise_style="american",
+        spot=105.0,
+        strike=100.0,
+        bid=5.10,
+        ask=5.30,
+        as_of_date="2026-12-02",
+        expiration="2026-12-18",
+        ex_dividend_events=[
+            {"ex_div_date": "2026-12-01", "expected_dividend": 1.0, "currency": "USD", "trading_sessions_until": 0},
+            {"ex_div_date": "2026-12-20", "expected_dividend": 1.0, "currency": "USD", "trading_sessions_until": 1},
+            {"ex_div_date": "2026-12-04", "expected_dividend": 1.0, "currency": "HKD", "trading_sessions_until": 1},
+            {"ex_div_date": "2026-12-04", "expected_dividend": 0.50, "currency": "USD", "trading_sessions_until": 4},
+            {"ex_div_date": "2026-12-05", "expected_dividend": 0.40, "currency": "USD"},
+            {"ex_div_date": "2026-12-06", "expected_dividend": 0.90, "currency": "USD", "trading_sessions_until": 2},
+        ],
+    )
+    assert sev == SEVERITY_RED
+    assert [a.alert_code for a in alerts] == [ALERT_CC_EX_DIVIDEND]
+    assert alerts[0].details["ex_div_date"] == "2026-12-05"
+    assert alerts[0].details["expected_dividend"] == 0.40
+
+    # Negative time value (mid < intrinsic) triggers both ex-dividend RED and deep-ITM parity WARN
+    neg_alerts, neg_sev, _ = evaluate_position_risk_alerts(
+        option_type="call",
+        lifecycle_state="active",
+        dte=10,
+        market="US",
+        currency="USD",
+        exercise_style="american",
+        spot=110.0,
+        strike=100.0,
+        bid=9.80,
+        ask=9.90,
+        delta=0.88,
+        price_tick=0.01,
+        as_of_date=date(2026, 12, 2),
+        expiration=date(2026, 12, 12),
+        ex_dividend_events=[
+            {"ex_div_date": "2026-12-04", "expected_dividend": 0.10, "currency": "USD", "trading_sessions_until": 2},
+        ],
+    )
+    assert neg_sev == SEVERITY_RED
+    assert [a.alert_code for a in neg_alerts] == [ALERT_CC_EX_DIVIDEND, ALERT_DEEP_ITM_PARITY]
+    assert neg_alerts[0].details["extrinsic_value"] == pytest.approx(-0.15)
+    assert neg_alerts[1].details["triggered_by_parity"] is True
+    assert neg_alerts[1].details["triggered_by_delta"] is False
+
+    # Deep ITM delta > 0.95 still triggers even when bid/ask quote is missing
+    delta_only, delta_sev, _ = evaluate_position_risk_alerts(
+        option_type="put",
+        lifecycle_state="active",
+        dte=15,
+        market="US",
+        currency="USD",
+        spot=80.0,
+        strike=100.0,
+        bid=None,
+        ask=None,
+        delta=-0.96,
+        price_tick=0.01,
+    )
+    assert delta_sev == SEVERITY_WARN
+    assert [a.alert_code for a in delta_only] == [ALERT_DEEP_ITM_PARITY]
+    assert delta_only[0].details["extrinsic_value"] is None
+    assert delta_only[0].details["triggered_by_delta"] is True
+
+    # Combo leg guard still works when quote is missing, preserving protective vs participation role
+    combo_only, combo_sev, _ = evaluate_position_risk_alerts(
+        option_type="put",
+        lifecycle_state="active",
+        dte=20,
+        spot=None,
+        strike=90.0,
+        strategy_group_id="grp-no-quote",
+        leg_role="protective_put",
+        paired_leg_contract="US.NVDA261218P90000",
+    )
+    assert combo_sev == SEVERITY_WARN
+    assert [a.alert_code for a in combo_only] == [ALERT_COMBO_LEG_GUARD]
+    assert combo_only[0].details["single_leg_unwind_prohibited"] is True
