@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from contextvars import ContextVar
 import copy
 import hashlib
 
@@ -115,6 +116,12 @@ def rebuild_position_lots_from_trade_events(repo: Any) -> ProjectionRefreshResul
         require_projection_publication=True,
     )
 
+_ENFORCE_RETIRED_COMBO_ADJUST_ADMISSION: ContextVar[bool] = ContextVar(
+    "_ENFORCE_RETIRED_COMBO_ADJUST_ADMISSION",
+    default=False,
+)
+
+
 def _reject_new_retired_combo_adjust_events(
     events: Sequence[TradeEvent],
     *,
@@ -137,15 +144,6 @@ def _reject_new_retired_combo_adjust_events(
 
 
 def persist_trade_event_object(repo: Any, event: Any) -> LedgerWriteResult:
-    return _persist_trade_event_object(repo, event, reject_retired_combo_adjust=False)
-
-
-def _persist_trade_event_object(
-    repo: Any,
-    event: Any,
-    *,
-    reject_retired_combo_adjust: bool = False,
-) -> LedgerWriteResult:
     def _run(sqlite_repo: Any, conn: Any | None) -> LedgerWriteResult:
         if conn is None:
             raise TypeError("trade event persistence requires SQLite transaction authority")
@@ -158,7 +156,7 @@ def _persist_trade_event_object(
             [item.event_id for item in storage_events],
             conn=conn,
         )
-        if reject_retired_combo_adjust:
+        if _ENFORCE_RETIRED_COMBO_ADJUST_ADMISSION.get():
             _reject_new_retired_combo_adjust_events(
                 storage_events,
                 existing_by_id=existing_by_id,
@@ -1013,11 +1011,11 @@ def _normal_close_notification_intent(
     )
 
 def persist_trade_event(repo: Any, deal: Any) -> LedgerWriteResult:
-    return _persist_trade_event_object(
-        repo,
-        _trade_event_from_normalized_deal(deal),
-        reject_retired_combo_adjust=True,
-    )
+    token = _ENFORCE_RETIRED_COMBO_ADJUST_ADMISSION.set(True)
+    try:
+        return persist_trade_event_object(repo, _trade_event_from_normalized_deal(deal))
+    finally:
+        _ENFORCE_RETIRED_COMBO_ADJUST_ADMISSION.reset(token)
 
 def persist_normalized_trade_events_atomically(
     repo: Any,
@@ -1026,11 +1024,11 @@ def persist_normalized_trade_events_atomically(
     """Persist explicitly targeted broker-event splits in one transaction."""
 
     events = [_trade_event_from_normalized_deal(deal) for deal in deals]
-    return _persist_trade_event_objects_atomically(
-        repo,
-        events,
-        reject_retired_combo_adjust=True,
-    )
+    token = _ENFORCE_RETIRED_COMBO_ADJUST_ADMISSION.set(True)
+    try:
+        return persist_trade_event_objects_atomically(repo, events)
+    finally:
+        _ENFORCE_RETIRED_COMBO_ADJUST_ADMISSION.reset(token)
 
 def persist_trade_event_objects_atomically(
     repo: Any,
@@ -1039,26 +1037,6 @@ def persist_trade_event_objects_atomically(
     lifecycle_case_update: dict[str, Any] | None = None,
     lifecycle_allocations: Sequence[dict[str, Any]] | None = None,
     wheel_start_enabled: bool = False,
-) -> list[LedgerWriteResult]:
-    """Persist explicitly targeted canonical events in one transaction."""
-    return _persist_trade_event_objects_atomically(
-        repo,
-        events,
-        lifecycle_case_update=lifecycle_case_update,
-        lifecycle_allocations=lifecycle_allocations,
-        wheel_start_enabled=wheel_start_enabled,
-        reject_retired_combo_adjust=False,
-    )
-
-
-def _persist_trade_event_objects_atomically(
-    repo: Any,
-    events: Sequence[Any],
-    *,
-    lifecycle_case_update: dict[str, Any] | None = None,
-    lifecycle_allocations: Sequence[dict[str, Any]] | None = None,
-    wheel_start_enabled: bool = False,
-    reject_retired_combo_adjust: bool = False,
 ) -> list[LedgerWriteResult]:
     """Persist explicitly targeted canonical events in one transaction."""
 
@@ -1108,7 +1086,7 @@ def _persist_trade_event_objects_atomically(
             event_ids,
             conn=conn,
         )
-        if reject_retired_combo_adjust:
+        if _ENFORCE_RETIRED_COMBO_ADJUST_ADMISSION.get():
             _reject_new_retired_combo_adjust_events(
                 storage_events,
                 existing_by_id=existing_by_id,
