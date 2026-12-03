@@ -809,7 +809,6 @@ flowchart LR
 ## 附：CC+LP（已退役）
 
 CC+LP 与 SP+LC 组合增强开仓策略已随 `combo_yield` 一并退役；历史上已封存的 `cc_lp_candidate_snapshot.v4` 与 `combo_yield_candidate_snapshot.v4` 仅保留只读校验与历史审计回放，新开仓扫描不再产出组合候选或写入新快照。
-- 当前不启用（`combo_yield.variant` 默认 `sp_lc`），启用由运行时配置决定。
 
 ## 14. 排序键的有限数值契约
 

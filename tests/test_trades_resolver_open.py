@@ -795,3 +795,571 @@ def test_broker_open_strips_retired_combo_yield_end_to_end_and_preserves_histori
                 trade_time_ms=1_780_000_050_000,
             ),
         )
+
+
+def test_normalized_adjust_rejects_new_retired_combo_attribution_and_preserves_historical_replay(
+    tmp_path: Path,
+) -> None:
+    """R2-1: new normalized adjust cannot inject retired combo attribution; historical adjust replay stays idempotent."""
+    import pytest
+
+    from domain.domain.ledger.events import TradeEvent
+    from domain.domain.ledger.identity import ContractKey
+    from src.application.ledger.api import record_normalized_trade_event
+    from src.application.ledger.trade_attribution import (
+        build_trade_attribution_view,
+        read_trade_attribution_snapshot,
+    )
+    from src.application.ledger.writer import persist_trade_event_object
+
+    repo = ledger_repository.SQLiteOptionPositionsRepository(tmp_path / "ledger.sqlite3")
+    us_cfg = {
+        "market": "us",
+        "accounts": ["lx"],
+        "account_settings": {"lx": {"futu": {"account_id": "1001", "trd_env": "REAL"}}},
+    }
+
+    open_res = record_normalized_trade_event(
+        repo,
+        _deal(
+            deal_id="deal-adj-base-1",
+            futu_account_id="1001",
+            symbol="NVDA",
+            option_type="put",
+            side="sell",
+            position_effect="open",
+            contracts=2,
+            price=3.0,
+            strike=100.0,
+            multiplier=100,
+            expiration_ymd="2026-09-18",
+            currency="USD",
+            trade_time_ms=1_780_001_000_000,
+        ),
+    )
+    assert open_res.created is True
+    lot_id = open_res.lot_id
+    assert lot_id
+    events_before = list(repo.list_trade_events())
+    lot_before = dict(repo.get_position_lot_fields(lot_id))
+
+    retired_payloads = [
+        {"target_lot_id": lot_id, "patch": {"strategy": "combo_yield", "leg_role": "funding_put", "strategy_group_id": "combo_yield:lx:bad-1"}},
+        {"target_lot_id": lot_id, "patch": {"strategy": "ye"}},
+        {"target_lot_id": lot_id, "patch": {"strategy": "收益增强"}},
+        {"target_lot_id": lot_id, "patch": {"strategy_group_id": "combo_yield:lx:bad-2"}},
+        {"target_lot_id": lot_id, "patch": {"leg_role": "funding_put"}},
+        {"target_lot_id": lot_id, "patch": {"leg_role": "participation_call"}},
+        {"target_lot_id": lot_id, "patch": {"leg_role": "long_put"}},
+        {"target_lot_id": lot_id, "patch": {"strategy_snapshot": {"strategy": "yield_enhancement", "leg_role": "funding_put"}}},
+        {"target_lot_id": lot_id, "strategy_snapshot": {"strategy": "combo-yield"}, "patch": {"note": "sneak"}},
+    ]
+    for idx, raw_payload in enumerate(retired_payloads, start=1):
+        with pytest.raises(ValueError, match="retired"):
+            record_normalized_trade_event(
+                repo,
+                _deal(
+                    deal_id=f"deal-adj-retired-{idx}",
+                    futu_account_id="1001",
+                    symbol="NVDA",
+                    option_type="put",
+                    side="sell",
+                    position_effect="adjust",
+                    contracts=0,
+                    price=0.0,
+                    strike=100.0,
+                    multiplier=100,
+                    expiration_ymd="2026-09-18",
+                    currency="USD",
+                    trade_time_ms=1_780_001_100_000 + idx,
+                    raw_payload=raw_payload,
+                ),
+            )
+    assert repo.list_trade_events() == events_before
+    assert repo.get_position_lot_fields(lot_id) == lot_before
+    snap = read_trade_attribution_snapshot(repo, account="lx", market="us")
+    view = build_trade_attribution_view(snap, config=us_cfg, account="lx", market="us", now_ms=1_780_001_500_000)
+    assert all(row.get("strategy") != "combo_yield" for row in view["rows"])
+
+    # Ordinary economic correction via normalized adjust remains permitted.
+    ok_adj = record_normalized_trade_event(
+        repo,
+        _deal(
+            deal_id="deal-adj-econ-ok",
+            futu_account_id="1001",
+            symbol="NVDA",
+            option_type="put",
+            side="sell",
+            position_effect="adjust",
+            contracts=0,
+            price=0.0,
+            strike=100.0,
+            multiplier=100,
+            expiration_ymd="2026-09-18",
+            currency="USD",
+            trade_time_ms=1_780_001_200_000,
+            raw_payload={"target_lot_id": lot_id, "patch": {"premium": 3.5}},
+        ),
+    )
+    assert ok_adj.created is True
+    assert float(repo.get_position_lot_fields(lot_id)["premium_open"]) == 3.5
+
+    # Pre-existing historical combo adjust event remains idempotent on exact replay.
+    hist_adj_deal_id = "deal-adj-hist-combo-1"
+    hist_adj_event_id = f"futu:lx:1001:{hist_adj_deal_id}"
+    hist_key = ContractKey.from_values(
+        broker="富途", account="lx", underlying_symbol="NVDA",
+        option_type="put", strike=100.0, expiration_ymd="2026-09-18",
+    )
+    hist_patch = {
+        "strategy": "combo_yield",
+        "leg_role": "funding_put",
+        "strategy_group_id": "combo_yield:lx:hist-adj-1",
+    }
+    persist_trade_event_object(
+        repo,
+        TradeEvent(
+            event_id=hist_adj_event_id,
+            event_type="adjust",
+            event_time_ms=1_780_001_300_000,
+            contract_key=hist_key,
+            contracts=0,
+            price=0.0,
+            currency="USD",
+            multiplier=100,
+            source="opend_push",
+            target_lot_id=lot_id,
+            raw_payload={
+                "source_type": "broker_trade_event",
+                "source": "api",
+                "external_event_key": hist_adj_event_id,
+                "side": "sell",
+                "order_id": "order-1",
+                "multiplier_source": "cache",
+                "source_deal_id": hist_adj_deal_id,
+                "futu_account_id": "1001",
+                "target_lot_id": lot_id,
+                "patch": dict(hist_patch),
+            },
+        ),
+    )
+    events_with_hist = list(repo.list_trade_events())
+    replay_adj = record_normalized_trade_event(
+        repo,
+        _deal(
+            deal_id=hist_adj_deal_id,
+            futu_account_id="1001",
+            symbol="NVDA",
+            option_type="put",
+            side="sell",
+            position_effect="adjust",
+            contracts=0,
+            price=0.0,
+            strike=100.0,
+            multiplier=100,
+            expiration_ymd="2026-09-18",
+            currency="USD",
+            trade_time_ms=1_780_001_300_000,
+            raw_payload={"target_lot_id": lot_id, "patch": dict(hist_patch)},
+        ),
+    )
+    assert replay_adj.created is False
+    assert repo.list_trade_events() == events_with_hist
+
+    # Mutating a replayed historical adjust event_id still raises conflict.
+    with pytest.raises(ValueError, match="trade event conflict"):
+        record_normalized_trade_event(
+            repo,
+            _deal(
+                deal_id=hist_adj_deal_id,
+                futu_account_id="1001",
+                symbol="NVDA",
+                option_type="put",
+                side="sell",
+                position_effect="adjust",
+                contracts=0,
+                price=0.0,
+                strike=100.0,
+                multiplier=100,
+                expiration_ymd="2026-09-18",
+                currency="USD",
+                trade_time_ms=1_780_001_300_000,
+                raw_payload={"target_lot_id": lot_id, "patch": {**hist_patch, "premium": 9.99}},
+            ),
+        )
+
+
+def test_historical_combo_open_replay_with_explicit_fee_provenance_and_fee_conflict(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    """R2-2: legacy historical combo_yield open with explicit fee_provenance replays idempotently; changed fee conflicts."""
+    import pytest
+
+    import src.application.ledger.writer_trade_events as ledger_trade_writer
+    from domain.domain.ledger.events import TradeEvent
+    from domain.domain.ledger.identity import ContractKey
+    from src.application.ledger.api import record_broker_trade_open, record_normalized_trade_event
+    from src.application.ledger.writer import persist_trade_event_object
+
+    repo = ledger_repository.SQLiteOptionPositionsRepository(tmp_path / "ledger.sqlite3")
+    frozen_at_ms = 1_780_002_000_000
+    monkeypatch.setattr(ledger_trade_writer, "utc_now_ms", lambda: frozen_at_ms)
+
+    hist_deal_id = "deal-hist-combo-fee-1"
+    hist_event_id = f"futu:lx:1001:{hist_deal_id}"
+    hist_key = ContractKey.from_values(
+        broker="富途", account="lx", underlying_symbol="NVDA",
+        option_type="put", strike=95.0, expiration_ymd="2026-09-18",
+    )
+    explicit_fee = {"basis": "actual", "amount": "2.5", "source": "futu_deal_fee"}
+    persist_trade_event_object(
+        repo,
+        TradeEvent(
+            event_id=hist_event_id,
+            event_type="open",
+            event_time_ms=1_780_002_000_000,
+            contract_key=hist_key,
+            contracts=1,
+            price=4.0,
+            currency="USD",
+            multiplier=100,
+            source="opend_push",
+            raw_payload={
+                "source_type": "broker_trade_event",
+                "source": "api",
+                "external_event_key": hist_event_id,
+                "side": "sell",
+                "order_id": "order-1",
+                "multiplier_source": "cache",
+                "source_deal_id": hist_deal_id,
+                "futu_account_id": "1001",
+                "fee_provenance": dict(explicit_fee),
+                "strategy_snapshot": {
+                    "strategy": "combo_yield",
+                    "leg_role": "funding_put",
+                    "strategy_group_id": "combo_yield:lx:hist-fee-1",
+                },
+            },
+        ),
+    )
+    events_before = list(repo.list_trade_events())
+
+    replay_deal = _deal(
+        deal_id=hist_deal_id,
+        futu_account_id="1001",
+        symbol="NVDA",
+        option_type="put",
+        side="sell",
+        position_effect="open",
+        contracts=1,
+        price=4.0,
+        strike=95.0,
+        multiplier=100,
+        expiration_ymd="2026-09-18",
+        currency="USD",
+        trade_time_ms=1_780_002_000_000,
+        raw_payload={
+            "fee_provenance": dict(explicit_fee),
+            "strategy_snapshot": {
+                "strategy": "combo_yield",
+                "leg_role": "funding_put",
+                "strategy_group_id": "combo_yield:lx:hist-fee-1",
+            },
+        },
+    )
+    assert replay_deal.execution_input == {}
+
+    monkeypatch.setattr(ledger_trade_writer, "utc_now_ms", lambda: frozen_at_ms + 5_000)
+    norm_res = record_normalized_trade_event(repo, replay_deal)
+    assert norm_res.created is False
+    broker_res = record_broker_trade_open(repo, replay_deal, persist_trade_event_fn=record_normalized_trade_event)
+    assert broker_res.result.created is False
+    assert repo.list_trade_events() == events_before
+
+    # Changing explicit fee amount must still fail with fee evidence conflict.
+    changed_fee_deal = _deal(
+        deal_id=hist_deal_id,
+        futu_account_id="1001",
+        symbol="NVDA",
+        option_type="put",
+        side="sell",
+        position_effect="open",
+        contracts=1,
+        price=4.0,
+        strike=95.0,
+        multiplier=100,
+        expiration_ymd="2026-09-18",
+        currency="USD",
+        trade_time_ms=1_780_002_000_000,
+        raw_payload={
+            "fee_provenance": {"basis": "actual", "amount": "9.99", "source": "futu_deal_fee"},
+            "strategy_snapshot": {
+                "strategy": "combo_yield",
+                "leg_role": "funding_put",
+                "strategy_group_id": "combo_yield:lx:hist-fee-1",
+            },
+        },
+    )
+    with pytest.raises(ValueError, match="fee evidence conflict"):
+        record_normalized_trade_event(repo, changed_fee_deal)
+    with pytest.raises(ValueError, match="fee evidence conflict"):
+        record_broker_trade_open(repo, changed_fee_deal, persist_trade_event_fn=record_normalized_trade_event)
+    assert repo.list_trade_events() == events_before
+
+
+def test_historical_combo_open_replay_preserves_pair_intent_only_snapshot(
+    tmp_path: Path,
+) -> None:
+    """R2-3: top-level combo_yield + pair_intent_id-only snapshot replays idempotently; modified payload conflicts."""
+    import pytest
+
+    from domain.domain.ledger.events import TradeEvent
+    from domain.domain.ledger.identity import ContractKey
+    from src.application.ledger.api import record_broker_trade_open, record_normalized_trade_event
+    from src.application.ledger.writer import persist_trade_event_object
+
+    repo = ledger_repository.SQLiteOptionPositionsRepository(tmp_path / "ledger.sqlite3")
+    hist_deal_id = "deal-hist-pair-only-1"
+    hist_event_id = f"futu:lx:1001:{hist_deal_id}"
+    hist_key = ContractKey.from_values(
+        broker="富途", account="lx", underlying_symbol="NVDA",
+        option_type="put", strike=95.0, expiration_ymd="2026-09-18",
+    )
+    persist_trade_event_object(
+        repo,
+        TradeEvent(
+            event_id=hist_event_id,
+            event_type="open",
+            event_time_ms=1_780_003_000_000,
+            contract_key=hist_key,
+            contracts=1,
+            price=4.0,
+            currency="USD",
+            multiplier=100,
+            source="opend_push",
+            raw_payload={
+                "source_type": "broker_trade_event",
+                "source": "api",
+                "external_event_key": hist_event_id,
+                "side": "sell",
+                "order_id": "order-1",
+                "multiplier_source": "cache",
+                "source_deal_id": hist_deal_id,
+                "futu_account_id": "1001",
+                "strategy": "combo_yield",
+                "strategy_snapshot": {"pair_intent_id": "pair-only-1"},
+            },
+        ),
+    )
+    events_before = list(repo.list_trade_events())
+
+    replay_deal = _deal(
+        deal_id=hist_deal_id,
+        futu_account_id="1001",
+        symbol="NVDA",
+        option_type="put",
+        side="sell",
+        position_effect="open",
+        contracts=1,
+        price=4.0,
+        strike=95.0,
+        multiplier=100,
+        expiration_ymd="2026-09-18",
+        currency="USD",
+        trade_time_ms=1_780_003_000_000,
+        raw_payload={
+            "strategy": "combo_yield",
+            "strategy_snapshot": {"pair_intent_id": "pair-only-1"},
+        },
+    )
+    norm_res = record_normalized_trade_event(repo, replay_deal)
+    assert norm_res.created is False
+    broker_res = record_broker_trade_open(repo, replay_deal, persist_trade_event_fn=record_normalized_trade_event)
+    assert broker_res.result.created is False
+    assert broker_res.fields["strategy"] == "combo_yield"
+    assert broker_res.fields["strategy_snapshot"] == {"pair_intent_id": "pair-only-1"}
+    stored = next(ev for ev in repo.list_trade_events() if ev["event_id"] == hist_event_id)
+    assert stored["raw_payload"]["strategy"] == "combo_yield"
+    assert stored["raw_payload"]["strategy_snapshot"] == {"pair_intent_id": "pair-only-1"}
+    assert repo.list_trade_events() == events_before
+
+    # Real economic or non-retired metadata modification must still fail with conflict.
+    for bad_deal in (
+        _deal(
+            deal_id=hist_deal_id, futu_account_id="1001", symbol="NVDA", option_type="put",
+            side="sell", position_effect="open", contracts=1, price=7.5, strike=95.0,
+            multiplier=100, expiration_ymd="2026-09-18", currency="USD",
+            trade_time_ms=1_780_003_000_000,
+            raw_payload={"strategy": "combo_yield", "strategy_snapshot": {"pair_intent_id": "pair-only-1"}},
+        ),
+        _deal(
+            deal_id=hist_deal_id, futu_account_id="1001", symbol="NVDA", option_type="put",
+            side="sell", position_effect="open", contracts=1, price=4.0, strike=95.0,
+            multiplier=100, expiration_ymd="2026-09-18", currency="USD",
+            trade_time_ms=1_780_003_000_000,
+            raw_payload={"strategy": "sell_put", "strategy_snapshot": {"pair_intent_id": "pair-only-1"}},
+        ),
+        _deal(
+            deal_id=hist_deal_id, futu_account_id="1001", symbol="NVDA", option_type="put",
+            side="sell", position_effect="open", contracts=1, price=4.0, strike=95.0,
+            multiplier=100, expiration_ymd="2026-09-18", currency="USD",
+            trade_time_ms=1_780_003_000_000,
+            raw_payload={"strategy": "combo_yield", "strategy_snapshot": {"pair_intent_id": "pair-only-1", "extra": "mutated"}},
+        ),
+    ):
+        with pytest.raises(ValueError, match="trade event conflict"):
+            record_normalized_trade_event(repo, bad_deal)
+        with pytest.raises(ValueError, match="trade event conflict"):
+            record_broker_trade_open(repo, bad_deal, persist_trade_event_fn=record_normalized_trade_event)
+    assert repo.list_trade_events() == events_before
+
+
+def test_record_broker_trade_open_and_normalized_open_reject_conflicting_price_and_return_stored_fields(
+    tmp_path: Path,
+) -> None:
+    """R2-4: both public open entry points reject conflicting price/economics and return authoritative fields on duplicate."""
+    import pytest
+
+    from domain.domain.ledger.events import TradeEvent
+    from domain.domain.ledger.identity import ContractKey
+    from src.application.ledger.api import record_broker_trade_open, record_normalized_trade_event
+    from src.application.ledger.writer import persist_trade_event_object
+
+    repo = ledger_repository.SQLiteOptionPositionsRepository(tmp_path / "ledger.sqlite3")
+    base_deal = _deal(
+        deal_id="deal-r2-4-open-1",
+        futu_account_id="1001",
+        symbol="NVDA",
+        option_type="put",
+        side="sell",
+        position_effect="open",
+        contracts=2,
+        price=3.25,
+        strike=100.0,
+        multiplier=100,
+        expiration_ymd="2026-09-18",
+        currency="USD",
+        trade_time_ms=1_780_004_000_000,
+    )
+    created = record_broker_trade_open(repo, base_deal, persist_trade_event_fn=record_normalized_trade_event)
+    assert created.result.created is True
+    assert float(created.fields["premium"]) == 3.25
+    events_before = list(repo.list_trade_events())
+
+    # Identical retry returns duplicate with authoritative stored fields and does not call writer.
+    write_calls: list[object] = []
+
+    def fail_if_written(*args: object) -> None:
+        write_calls.append(args)
+        raise AssertionError("duplicate open should not invoke persist_trade_event_fn")
+
+    dup_broker = record_broker_trade_open(repo, base_deal, persist_trade_event_fn=fail_if_written)
+    assert dup_broker.result.created is False
+    assert float(dup_broker.fields["premium"]) == 3.25
+    assert int(dup_broker.fields["contracts"]) == 2
+    assert not write_calls
+
+    dup_norm = record_normalized_trade_event(repo, base_deal)
+    assert dup_norm.created is False
+    assert repo.list_trade_events() == events_before
+
+    # Same event_id with modified price or contracts MUST raise conflict on both public facades.
+    for mutated in (
+        _deal(
+            deal_id="deal-r2-4-open-1", futu_account_id="1001", symbol="NVDA", option_type="put",
+            side="sell", position_effect="open", contracts=2, price=9.99, strike=100.0,
+            multiplier=100, expiration_ymd="2026-09-18", currency="USD", trade_time_ms=1_780_004_000_000,
+        ),
+        _deal(
+            deal_id="deal-r2-4-open-1", futu_account_id="1001", symbol="NVDA", option_type="put",
+            side="sell", position_effect="open", contracts=5, price=3.25, strike=100.0,
+            multiplier=100, expiration_ymd="2026-09-18", currency="USD", trade_time_ms=1_780_004_000_000,
+        ),
+    ):
+        with pytest.raises(ValueError, match="trade event conflict"):
+            record_broker_trade_open(repo, mutated, persist_trade_event_fn=fail_if_written)
+        with pytest.raises(ValueError, match="trade event conflict"):
+            record_normalized_trade_event(repo, mutated)
+    assert not write_calls
+    assert repo.list_trade_events() == events_before
+
+    # Historical combo_yield open replayed via record_broker_trade_open returns authoritative historical fields.
+    hist_deal_id = "deal-r2-4-hist-combo"
+    hist_event_id = f"futu:lx:1001:{hist_deal_id}"
+    hist_key = ContractKey.from_values(
+        broker="富途", account="lx", underlying_symbol="NVDA",
+        option_type="put", strike=90.0, expiration_ymd="2026-09-18",
+    )
+    persist_trade_event_object(
+        repo,
+        TradeEvent(
+            event_id=hist_event_id,
+            event_type="open",
+            event_time_ms=1_780_004_100_000,
+            contract_key=hist_key,
+            contracts=1,
+            price=4.5,
+            currency="USD",
+            multiplier=100,
+            source="opend_push",
+            raw_payload={
+                "source_type": "broker_trade_event",
+                "source": "api",
+                "external_event_key": hist_event_id,
+                "side": "sell",
+                "order_id": "order-1",
+                "multiplier_source": "cache",
+                "source_deal_id": hist_deal_id,
+                "futu_account_id": "1001",
+                "strategy_snapshot": {
+                    "strategy": "combo_yield",
+                    "leg_role": "funding_put",
+                    "strategy_group_id": "combo_yield:lx:hist-r2-4",
+                },
+            },
+        ),
+    )
+    hist_events_before = list(repo.list_trade_events())
+    hist_replay = _deal(
+        deal_id=hist_deal_id,
+        futu_account_id="1001",
+        symbol="NVDA",
+        option_type="put",
+        side="sell",
+        position_effect="open",
+        contracts=1,
+        price=4.5,
+        strike=90.0,
+        multiplier=100,
+        expiration_ymd="2026-09-18",
+        currency="USD",
+        trade_time_ms=1_780_004_100_000,
+        raw_payload={
+            "strategy_snapshot": {
+                "strategy": "combo_yield",
+                "leg_role": "funding_put",
+                "strategy_group_id": "combo_yield:lx:hist-r2-4",
+            },
+        },
+    )
+    hist_dup = record_broker_trade_open(repo, hist_replay, persist_trade_event_fn=fail_if_written)
+    assert hist_dup.result.created is False
+    assert float(hist_dup.fields["premium"]) == 4.5
+    assert hist_dup.fields["strategy"] == "combo_yield"
+    assert hist_dup.fields["strategy_group_id"] == "combo_yield:lx:hist-r2-4"
+    assert hist_dup.fields["leg_role"] == "funding_put"
+    assert hist_dup.fields["strategy_snapshot"]["strategy"] == "combo_yield"
+
+    with pytest.raises(ValueError, match="trade event conflict"):
+        record_broker_trade_open(
+            repo,
+            _deal(
+                deal_id=hist_deal_id, futu_account_id="1001", symbol="NVDA", option_type="put",
+                side="sell", position_effect="open", contracts=1, price=8.88, strike=90.0,
+                multiplier=100, expiration_ymd="2026-09-18", currency="USD", trade_time_ms=1_780_004_100_000,
+            ),
+            persist_trade_event_fn=fail_if_written,
+        )
+    assert not write_calls
+    assert repo.list_trade_events() == hist_events_before

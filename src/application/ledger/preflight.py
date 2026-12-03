@@ -1222,7 +1222,7 @@ def _duplicate_open_preflight(*, event: TradeEvent, result: dict[str, Any]) -> L
     )
 
 
-def _existing_open_event_result(repo: Any, *, event_id: str, lot_id: str | None) -> dict[str, Any] | None:
+def _existing_open_event_row(repo: Any, *, event_id: str) -> dict[str, Any] | None:
     candidate = getattr(repo, "primary_repo", repo)
     getter = getattr(candidate, "get_trade_events_by_ids", None)
     rows = (
@@ -1235,6 +1235,14 @@ def _existing_open_event_result(repo: Any, *, event_id: str, lot_id: str | None)
         ]
     )
     if not rows:
+        return None
+    row = rows[0]
+    return dict(row) if isinstance(row, dict) else None
+
+
+def _existing_open_event_result(repo: Any, *, event_id: str, lot_id: str | None) -> dict[str, Any] | None:
+    candidate = getattr(repo, "primary_repo", repo)
+    if _existing_open_event_row(repo, event_id=event_id) is None:
         return None
     return {
         "event_id": str(event_id),
