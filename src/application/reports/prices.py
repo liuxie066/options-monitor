@@ -129,6 +129,88 @@ def load_prices_file(path: str | Path) -> PriceSnapshot:
     return PriceSnapshot(observations=observations, source=f"{PRICES_FILE_SOURCE}:{source_path}", observed_at_utc=generated_at)
 
 
+def _read_json_object(path: Path) -> tuple[dict[str, Any] | None, str | None]:
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(payload, dict):
+            raise ValueError("must contain a JSON object")
+        return payload, None
+    except (OSError, ValueError, TypeError) as exc:
+        return None, f"{path.name}: {exc}"
+
+
+def _infer_failed_markets(manifest: dict[str, Any], metrics: dict[str, Any]) -> set[str]:
+    market_scope = metrics.get("markets_to_run")
+    if isinstance(market_scope, list):
+        scoped = {str(value).strip().upper() for value in market_scope if str(value or "").strip()}
+        if scoped:
+            return scoped
+    symbols = manifest.get("symbols")
+    if isinstance(symbols, dict):
+        return {scope for symbol in symbols if (scope := symbol_market(symbol))}
+    return set()
+
+
+def _discover_scan_candidates(
+    root: Path,
+    generated_at: datetime,
+) -> tuple[
+    list[tuple[datetime, str, Path, dict[str, Any], dict[str, Any]]],
+    list[str],
+    list[tuple[datetime | None, set[str], str]],
+]:
+    candidates: list[tuple[datetime, str, Path, dict[str, Any], dict[str, Any]]] = []
+    diagnostics: list[str] = []
+    admission_failures: list[tuple[datetime | None, set[str], str]] = []
+    for path in sorted((root / "output_runs").glob("*/state/required_data_snapshot_manifest.json")):
+        run = path.parent.parent
+        manifest_obj, manifest_err = _read_json_object(path)
+        metrics_obj, metrics_err = _read_json_object(path.parent / "tick_metrics.json")
+        errors = [err for err in (manifest_err, metrics_err) if err is not None]
+        manifest = manifest_obj or {}
+        metrics = metrics_obj or {}
+        sealed_at: datetime | None = None
+        if manifest_obj is not None:
+            try:
+                if manifest.get("run_id") != run.name:
+                    raise ValueError("manifest run identity mismatch")
+                sealed_at = _scan_timestamp(manifest.get("sealed_at_utc"))
+                if sealed_at > generated_at:
+                    raise ValueError("scan seal is in the future")
+            except (ValueError, TypeError) as exc:
+                errors.append(str(exc))
+        if errors:
+            diagnostic = f"{run.name}: " + "; ".join(errors)
+            diagnostics.append(diagnostic)
+            failed_markets = _infer_failed_markets(manifest, metrics)
+            admission_failures.append((sealed_at, failed_markets, diagnostic))
+            continue
+        assert sealed_at is not None
+        candidates.append((sealed_at, run.name, path, manifest, metrics))
+    candidates.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    return candidates, diagnostics, admission_failures
+
+
+def _admission_failure_gaps(
+    *,
+    market: str,
+    selected_run: str | None,
+    selected_seal: datetime | None,
+    admission_failures: list[tuple[datetime | None, set[str], str]],
+) -> list[str]:
+    gaps: list[str] = []
+    for failed_seal, failed_markets, diagnostic in admission_failures:
+        if failed_markets and market not in failed_markets:
+            continue
+        if selected_seal is not None and failed_seal is not None and failed_seal < selected_seal:
+            continue
+        scope_note = "" if failed_markets else "；市场范围未知"
+        time_note = "" if failed_seal is not None else "；封存时间未知"
+        fallback_note = f"；采用 {selected_run}" if selected_run else ""
+        gaps.append(f"{market} 扫描元数据不可用{scope_note}{time_note}{fallback_note}：{diagnostic}")
+    return gaps
+
+
 def load_runtime_scan_prices(
     runtime_root: str | Path,
     *,
@@ -139,32 +221,19 @@ def load_runtime_scan_prices(
 
     Intraday receipt TTL is intentionally disabled for historical decoding; the
     report's existing age policy still applies to each actual quote timestamp.
+    Admission failures remain market data gaps when they may supersede the
+    selected scan. Unreadable metadata cannot establish a clean latest scan;
+    unknown market/time scope is reported rather than inferred from file mtime.
     """
     root = Path(runtime_root).expanduser().resolve()
     generated_at = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
-    candidates: list[tuple[datetime, str, Path, dict[str, Any], dict[str, Any]]] = []
-    diagnostics: list[str] = []
-    for path in (root / "output_runs").glob("*/state/required_data_snapshot_manifest.json"):
-        run = path.parent.parent
-        try:
-            manifest = json.loads(path.read_text(encoding="utf-8"))
-            metrics = json.loads((path.parent / "tick_metrics.json").read_text(encoding="utf-8"))
-            if not isinstance(manifest, dict) or not isinstance(metrics, dict):
-                raise ValueError("manifest and tick metrics must be objects")
-            if manifest.get("run_id") != run.name:
-                raise ValueError("manifest run identity mismatch")
-            sealed_at = _scan_timestamp(manifest.get("sealed_at_utc"))
-            if sealed_at > generated_at:
-                raise ValueError("scan seal is in the future")
-            candidates.append((sealed_at, run.name, path, manifest, metrics))
-        except (OSError, ValueError, TypeError) as exc:
-            diagnostics.append(f"{run.name}: {exc}")
-    candidates.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    candidates, diagnostics, admission_failures = _discover_scan_candidates(root, generated_at)
     observations: dict[str, PriceObservation] = {}
     runs: dict[str, str] = {}
     gaps: list[str] = []
     for market in dict.fromkeys(str(value).upper() for value in markets):
         skipped: list[str] = []
+        selected_seal: datetime | None = None
         for _sealed, run_id, path, manifest, metrics in candidates:
             market_scope = metrics.get("markets_to_run")
             if not isinstance(market_scope, list) or market not in market_scope:
@@ -189,6 +258,7 @@ def load_runtime_scan_prices(
                 skipped.append(f"{run_id}: {exc}")
                 continue
             runs[market] = run_id
+            selected_seal = _sealed
             for symbol in batch.manifest["symbols"]:
                 key = canonical_symbol(symbol)
                 if key is None:
@@ -211,6 +281,14 @@ def load_runtime_scan_prices(
             break
         if market not in runs:
             gaps.append(f"{market} 没有可用的成功扫描行情" + ("：" + "；".join(skipped[:3]) if skipped else ""))
+        gaps.extend(
+            _admission_failure_gaps(
+                market=market,
+                selected_run=runs.get(market),
+                selected_seal=selected_seal,
+                admission_failures=admission_failures,
+            )
+        )
     newest = max((item.observed_at_utc for item in observations.values() if item.observed_at_utc), default=None)
     return PriceSnapshot(
         observations=observations, source="runtime_scan", observed_at_utc=newest,

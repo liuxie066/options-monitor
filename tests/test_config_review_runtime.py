@@ -154,6 +154,152 @@ def test_latest_unusable_scan_does_not_mask_previous_usable_run(tmp_path: Path, 
     assert snapshot.data_gaps or snapshot.diagnostics
 
 
+def _clean_call_evidence(market_symbols: tuple[tuple[str, str], ...]) -> dict[str, object]:
+    snapshots = []
+    for market, symbol in market_symbols:
+        for day in range(3):
+            rows = [
+                {
+                    "candidate_id": f"{market}-id-{index}",
+                    "symbol": symbol,
+                    "strategy_mode": "call",
+                    "contract_symbol": f"{symbol}_OPT_{index % 6}",
+                    "normalized_input": {"policy_min_strike": 100, "policy_max_strike": 100},
+                    "opening_decision": {"accepted": True, "rejects": []},
+                }
+                for index in range(day, 30, 3)
+            ]
+            snapshots.append({
+                "run_id": f"{market}-run-{day}",
+                "account": "fixture",
+                "market": market,
+                "scan_mode": "standard",
+                "sealed_at_utc": f"2026-11-0{day + 2}T04:00:00Z",
+                "content_sha256": str(day) * 64,
+                "source_path": f"fixture/{market}/{day}",
+                "strike_boundary_reason_codes_version": 1,
+                "universe": {"status": "complete", "affected_scopes": []},
+                "scope_keys": [[symbol, "call"]],
+                "candidate_decisions": rows,
+            })
+    return {
+        "schema_version": "config_review_candidate_evidence.v1",
+        "period": {
+            "timezone": "Asia/Shanghai",
+            "label": "2026-11-02..2026-11-08",
+            "start_utc": "2026-11-01T16:00:00Z",
+            "end_utc": "2026-11-08T16:00:00Z",
+        },
+        "exported_at_utc": NOW.isoformat(),
+        "source": {"fixture": True},
+        "snapshots": snapshots,
+        "errors": [],
+        "excluded_runs": 0,
+    }
+
+
+@pytest.mark.parametrize("corrupt_file", ["tick_metrics.json", "required_data_snapshot_manifest.json"])
+def test_scan_json_parse_failure_is_a_market_data_gap_when_using_older_prices(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, corrupt_file: str,
+) -> None:
+    _scan(tmp_path, monkeypatch, run_id="old", symbol="PDD", market="US", sealed_at=NOW - timedelta(days=2))
+    latest = _scan(tmp_path, monkeypatch, run_id="new", symbol="PDD", market="US", sealed_at=NOW - timedelta(days=1))
+    (latest.parent / corrupt_file).write_text("{", encoding="utf-8")
+
+    snapshot = load_runtime_scan_prices(tmp_path, markets=["US"], now=NOW)
+
+    assert snapshot.runs == {"US": "old"}
+    assert snapshot.get("PDD").price == 110
+    assert snapshot.get("PDD").observed_at_utc == (NOW - timedelta(days=2, minutes=1)).isoformat()
+    assert any("US" in gap and "new" in gap for gap in snapshot.data_gaps), {
+        "data_gaps": snapshot.data_gaps, "diagnostics": snapshot.diagnostics,
+    }
+
+
+def test_scan_admission_failure_market_isolation_and_supersede_semantics(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Older corrupt US scan superseded by newer clean US scan must not produce a gap.
+    ancient = _scan(tmp_path, monkeypatch, run_id="ancient-US", symbol="PDD", market="US", sealed_at=NOW - timedelta(days=3))
+    (ancient.parent / "tick_metrics.json").write_text("{", encoding="utf-8")
+    _scan(tmp_path, monkeypatch, run_id="clean-US", symbol="PDD", market="US", sealed_at=NOW - timedelta(days=2))
+    _scan(tmp_path, monkeypatch, run_id="clean-HK", symbol="0700.HK", market="HK", sealed_at=NOW - timedelta(days=2))
+    # Newer corrupt US scan should only flag US, never HK.
+    broken_us = _scan(tmp_path, monkeypatch, run_id="broken-US", symbol="PDD", market="US", sealed_at=NOW - timedelta(days=1))
+    (broken_us.parent / "tick_metrics.json").write_text("{", encoding="utf-8")
+
+    snapshot = load_runtime_scan_prices(tmp_path, markets=["HK", "US"], now=NOW)
+    assert snapshot.runs == {"HK": "clean-HK", "US": "clean-US"}
+    assert any("US" in gap and "broken-US" in gap for gap in snapshot.data_gaps)
+    assert not any("ancient-US" in gap for gap in snapshot.data_gaps)
+    assert not any(gap.startswith("HK") for gap in snapshot.data_gaps)
+
+    # When both manifest and metrics are corrupt, market and time scope are explicitly unknown.
+    unknown = _scan(tmp_path, monkeypatch, run_id="broken-both", symbol="PDD", market="US", sealed_at=NOW - timedelta(hours=6))
+    unknown.write_text("{", encoding="utf-8")
+    (unknown.parent / "tick_metrics.json").write_text("[]", encoding="utf-8")
+
+    both_snapshot = load_runtime_scan_prices(tmp_path, markets=["HK", "US"], now=NOW)
+    assert any("HK" in gap and "broken-both" in gap and "市场范围未知" in gap and "封存时间未知" in gap for gap in both_snapshot.data_gaps)
+    assert any("US" in gap and "broken-both" in gap and "市场范围未知" in gap and "封存时间未知" in gap for gap in both_snapshot.data_gaps)
+
+
+@pytest.mark.parametrize("corrupt_file", ["tick_metrics.json", "required_data_snapshot_manifest.json"])
+def test_report_cli_persists_observe_and_gap_after_newer_scan_json_parse_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], corrupt_file: str,
+) -> None:
+    from src.interfaces.cli import report_ops
+    from src.interfaces.cli.main import main
+
+    class FrozenDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return NOW.astimezone(tz or timezone.utc)
+
+    monkeypatch.setattr(report_ops, "datetime", FrozenDatetime)
+    market_symbols = (("HK", "0700.HK"), ("US", "PDD"))
+    for market, symbol in market_symbols:
+        _runtime_config(tmp_path, market, symbol)
+        _scan(tmp_path, monkeypatch, run_id=f"old-{market}", symbol=symbol, market=market,
+              sealed_at=NOW - timedelta(days=2))
+    evidence_file = tmp_path / "candidate-evidence.json"
+    evidence_file.write_text(json.dumps(_clean_call_evidence(market_symbols)), encoding="utf-8")
+    baseline = build_config_review(runtime_root=tmp_path, candidate_evidence_file=evidence_file, now=NOW)
+    assert baseline.payload["data_gaps"] == []
+    assert baseline.payload["conclusion"]["state"] == "无需调整"
+
+    latest = _scan(tmp_path, monkeypatch, run_id="new-US", symbol="PDD", market="US",
+                   sealed_at=NOW - timedelta(days=1))
+    (latest.parent / corrupt_file).write_text("{", encoding="utf-8")
+    assert main(["report", "run", "config_review", "--runtime-root", str(tmp_path),
+                 "--candidate-evidence-file", str(evidence_file), "--no-deliver", "--json"]) == 0
+    receipt = json.loads(capsys.readouterr().out)
+    run_dir = Path(receipt["run_dir"])
+    assert run_dir.parent == tmp_path / "reports" / "config_review"
+    payload = json.loads((run_dir / "report.json").read_text(encoding="utf-8"))
+    markdown = (run_dir / "report.md").read_text(encoding="utf-8")
+    stored_receipt = json.loads((run_dir / "run.json").read_text(encoding="utf-8"))
+    assert stored_receipt["status"] == "succeeded"
+    assert stored_receipt["delivery"]["status"] == "skipped"
+    assert payload["price_runs"] == {"HK": "old-HK", "US": "old-US"}
+    pdd = next(m for m in payload["markets"] if m["market"] == "US")["symbols"][0]
+    assert pdd["price"]["value"] == 110
+    assert pdd["price"]["observed_at_utc"] == (NOW - timedelta(days=2, minutes=1)).isoformat()
+
+    actual = {
+        "report_conclusion": payload["conclusion"]["state"],
+        "cli_conclusion": receipt["summary"]["conclusion"],
+        "stored_conclusion": stored_receipt["summary"]["conclusion"],
+        "market_gap": any("US" in gap and "new-US" in gap for gap in payload["data_gaps"]),
+        "markdown_gap": "new-US" in markdown,
+        "markdown_conclusion": "**结论：观察**" in markdown,
+    }
+    assert actual == {
+        "report_conclusion": "观察", "cli_conclusion": "观察", "stored_conclusion": "观察",
+        "market_gap": True, "markdown_gap": True, "markdown_conclusion": True,
+    }, {"actual": actual, "data_gaps": payload["data_gaps"], "diagnostics": payload["price_diagnostics"]}
+
+
 def test_stale_quote_stays_stale_and_missing_symbol_is_not_filled_from_older_run(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     config_path = _runtime_config(tmp_path, "US", "PDD")
     config = json.loads(config_path.read_text())
