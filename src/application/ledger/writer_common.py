@@ -435,13 +435,16 @@ def authoritative_lot_strategy_state(
     event_rows: Sequence[Mapping[str, Any]] | None = None,
     current_fields: Mapping[str, Any] | None = None,
     lot_strategy_states: dict[str, dict[str, Any]] | None = None,
+    event_strategy_states: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Return a lot's authoritative strategy metadata from event history + current fields."""
     key = str(lot_id or "").strip()
     if lot_strategy_states is not None and key in lot_strategy_states:
         return dict(lot_strategy_states[key])
     event_state: dict[str, Any] = {}
-    if event_rows:
+    if event_strategy_states is not None:
+        event_state = dict(event_strategy_states.get(key, {}))
+    elif event_rows:
         event_state = dict(lot_strategy_metadata_from_trade_events(event_rows).get(key, {}))
     field_state = (
         strategy_metadata_fields_from_payload(dict(current_fields), include_legacy=True)

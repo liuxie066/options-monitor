@@ -38,6 +38,7 @@ from src.application.ledger.publisher import PublishedPositionLotProjection
 from src.application.ledger.results import LedgerPreflightResult, ManualAdjustPreflightResult
 from src.application.ledger.writer_common import (
     authoritative_lot_strategy_state,
+    lot_strategy_metadata_from_trade_events,
     reject_newly_formed_retired_combo_attribution,
     reject_retired_combo_yield_manual_write,
     strip_retired_combo_yield_attribution,
@@ -801,6 +802,11 @@ def _preflight_lot_adjustments(
         for raw in adjustments
     )
     event_rows = _optional_trade_events(repo) if touches_strategy else None
+    event_strategy_states = (
+        lot_strategy_metadata_from_trade_events(event_rows)
+        if touches_strategy and event_rows
+        else None
+    )
     lot_strategy_states: dict[str, dict[str, Any]] = {}
     for raw in adjustments:
         item = dict(raw)
@@ -813,6 +819,7 @@ def _preflight_lot_adjustments(
             operation_label=operation_label,
             event_rows=event_rows,
             lot_strategy_states=lot_strategy_states,
+            event_strategy_states=event_strategy_states,
             **item,
         )
         results.append(result)
@@ -852,6 +859,7 @@ def _build_lot_adjust_preflight_candidate(
     strategy_snapshot: dict[str, Any] | None = None,
     event_rows: list[dict[str, Any]] | None = None,
     lot_strategy_states: dict[str, dict[str, Any]] | None = None,
+    event_strategy_states: dict[str, dict[str, Any]] | None = None,
 ) -> tuple[ManualAdjustPreflightResult, TradeEvent]:
     resolved_lot_id = str(lot_id or "").strip()
     reject_retired_combo_yield_manual_write(
@@ -877,6 +885,7 @@ def _build_lot_adjust_preflight_candidate(
             event_rows=resolved_event_rows,
             current_fields=current_fields,
             lot_strategy_states=lot_strategy_states,
+            event_strategy_states=event_strategy_states,
         )
         reject_retired_combo_yield_manual_write(
             action="manual adjust",

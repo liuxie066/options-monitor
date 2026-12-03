@@ -13,7 +13,7 @@ Limitations: this captures Python import edges only. It does not see dynamic imp
 ## Summary
 
 - Python files scanned: 1584 (`src`: 632, `domain`: 104, `scripts`: 36, `tests`: 812)
-- Internal import edges: 14168 total, 4653 production/script edges excluding tests
+- Internal import edges: 14189 total, 4654 production/script edges excluding tests
 - Parse errors: 0
 - Boundary guard status: **PASS**
 - Production module cycles: 0
@@ -31,7 +31,7 @@ flowchart LR
   domain_services["domain.services"]
   domain["domain.domain"]
   storage["domain.storage"]
-  application -->|745| domain
+  application -->|746| domain
   application -->|4| domain_services
   application -->|233| infrastructure
   application -->|65| storage
@@ -49,8 +49,8 @@ flowchart LR
   scripts -->|2| tests
   src -->|1| application
   storage -->|1| domain
-  tests -->|7058| application
-  tests -->|862| domain
+  tests -->|7076| application
+  tests -->|864| domain
   tests -->|2| domain_services
   tests -->|507| infrastructure
   tests -->|530| interfaces
@@ -62,7 +62,7 @@ flowchart LR
 
 | from | to | imports |
 |---|---|---|
-| application | domain | 745 |
+| application | domain | 746 |
 | interfaces | application | 251 |
 | application | infrastructure | 233 |
 | scripts | application | 105 |
@@ -85,8 +85,8 @@ flowchart LR
 
 | from | to | imports |
 |---|---|---|
-| tests | application | 7058 |
-| tests | domain | 862 |
+| tests | application | 7076 |
+| tests | domain | 864 |
 | tests | interfaces | 530 |
 | tests | infrastructure | 507 |
 | tests | scripts | 103 |
@@ -104,7 +104,7 @@ The full compressed Mermaid graph is in [`docs/dependency_graph.mmd`](dependency
 | src.application.ledger | domain.domain | 190 |
 | src.application | src.infrastructure | 173 |
 | scripts | src.application | 85 |
-| src.application.ledger | domain.domain.ledger | 79 |
+| src.application.ledger | domain.domain.ledger | 80 |
 | src.application.trades | domain.domain | 73 |
 | src.application | domain.storage | 51 |
 | src.application.trades | src.application | 50 |
