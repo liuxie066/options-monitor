@@ -136,11 +136,15 @@ def _reject_new_retired_combo_adjust_events(
             )
 
 
-def persist_trade_event_object(
+def persist_trade_event_object(repo: Any, event: Any) -> LedgerWriteResult:
+    return _persist_trade_event_object(repo, event, reject_retired_combo_adjust=False)
+
+
+def _persist_trade_event_object(
     repo: Any,
     event: Any,
     *,
-    _reject_retired_combo_adjust: bool = False,
+    reject_retired_combo_adjust: bool = False,
 ) -> LedgerWriteResult:
     def _run(sqlite_repo: Any, conn: Any | None) -> LedgerWriteResult:
         if conn is None:
@@ -154,7 +158,7 @@ def persist_trade_event_object(
             [item.event_id for item in storage_events],
             conn=conn,
         )
-        if _reject_retired_combo_adjust:
+        if reject_retired_combo_adjust:
             _reject_new_retired_combo_adjust_events(
                 storage_events,
                 existing_by_id=existing_by_id,
@@ -1009,10 +1013,10 @@ def _normal_close_notification_intent(
     )
 
 def persist_trade_event(repo: Any, deal: Any) -> LedgerWriteResult:
-    return persist_trade_event_object(
+    return _persist_trade_event_object(
         repo,
         _trade_event_from_normalized_deal(deal),
-        _reject_retired_combo_adjust=True,
+        reject_retired_combo_adjust=True,
     )
 
 def persist_normalized_trade_events_atomically(
@@ -1022,10 +1026,10 @@ def persist_normalized_trade_events_atomically(
     """Persist explicitly targeted broker-event splits in one transaction."""
 
     events = [_trade_event_from_normalized_deal(deal) for deal in deals]
-    return persist_trade_event_objects_atomically(
+    return _persist_trade_event_objects_atomically(
         repo,
         events,
-        _reject_retired_combo_adjust=True,
+        reject_retired_combo_adjust=True,
     )
 
 def persist_trade_event_objects_atomically(
@@ -1035,7 +1039,26 @@ def persist_trade_event_objects_atomically(
     lifecycle_case_update: dict[str, Any] | None = None,
     lifecycle_allocations: Sequence[dict[str, Any]] | None = None,
     wheel_start_enabled: bool = False,
-    _reject_retired_combo_adjust: bool = False,
+) -> list[LedgerWriteResult]:
+    """Persist explicitly targeted canonical events in one transaction."""
+    return _persist_trade_event_objects_atomically(
+        repo,
+        events,
+        lifecycle_case_update=lifecycle_case_update,
+        lifecycle_allocations=lifecycle_allocations,
+        wheel_start_enabled=wheel_start_enabled,
+        reject_retired_combo_adjust=False,
+    )
+
+
+def _persist_trade_event_objects_atomically(
+    repo: Any,
+    events: Sequence[Any],
+    *,
+    lifecycle_case_update: dict[str, Any] | None = None,
+    lifecycle_allocations: Sequence[dict[str, Any]] | None = None,
+    wheel_start_enabled: bool = False,
+    reject_retired_combo_adjust: bool = False,
 ) -> list[LedgerWriteResult]:
     """Persist explicitly targeted canonical events in one transaction."""
 
@@ -1085,7 +1108,7 @@ def persist_trade_event_objects_atomically(
             event_ids,
             conn=conn,
         )
-        if _reject_retired_combo_adjust:
+        if reject_retired_combo_adjust:
             _reject_new_retired_combo_adjust_events(
                 storage_events,
                 existing_by_id=existing_by_id,
