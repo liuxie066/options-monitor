@@ -18,6 +18,7 @@ from .writer_trade_events import (
     persist_trade_event_object,
     persist_trade_event_objects_atomically,
     rebuild_position_lots_from_trade_events,
+    verify_existing_normalized_open_replay,
 )
 
 from .writer_lifecycle_allocation import (

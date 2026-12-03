@@ -509,8 +509,17 @@ def test_broker_open_uses_shared_admission(tmp_path):
     assert api.read_current_position_projection(fresh, account="synthetic648")["status"] == "trusted"
     after = _snapshot(fresh)
     assert len(fresh.list_trade_events()) == len(before["tables"]["trade_events"]) + 1
-    assert not api.record_broker_trade_open(fresh, valid, persist_trade_event_fn=api.record_normalized_trade_event).result.created
+    dup = api.record_broker_trade_open(fresh, valid, persist_trade_event_fn=api.record_normalized_trade_event)
+    assert not dup.result.created
+    assert float(dup.fields["premium"]) == 1.5
     assert _snapshot(fresh) == after
+    with pytest.raises(ValueError, match="trade event conflict"):
+        api.record_broker_trade_open(
+            fresh,
+            replace(valid, price=9.99),
+            persist_trade_event_fn=persist,
+        )
+    assert not calls and _snapshot(fresh) == after
     api.refresh_position_lot_projection(fresh)
     assert project_stored_trade_events_to_position_lots(fresh.list_trade_events()).resumable_state is not None
 

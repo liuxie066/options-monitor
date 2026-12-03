@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from contextvars import ContextVar
+import copy
 import hashlib
 
 from domain.domain.decision_state_fingerprint import canonical_sha256
@@ -26,6 +28,7 @@ from .writer_common import (
     _ACTUAL_FEE_COMPONENT_KEYS,
     _ACTUAL_FEE_RAW_SOURCE_KEYS,
     _ACTUAL_FEE_TOTAL_KEYS,
+    adjust_payload_has_retired_combo_attribution,
     attach_trade_event_cash_conversions,
     broker_external_event_key,
     build_notification_intent,
@@ -113,6 +116,33 @@ def rebuild_position_lots_from_trade_events(repo: Any) -> ProjectionRefreshResul
         require_projection_publication=True,
     )
 
+_ENFORCE_RETIRED_COMBO_ADJUST_ADMISSION: ContextVar[bool] = ContextVar(
+    "_ENFORCE_RETIRED_COMBO_ADJUST_ADMISSION",
+    default=False,
+)
+
+
+def _reject_new_retired_combo_adjust_events(
+    events: Sequence[TradeEvent],
+    *,
+    existing_by_id: Mapping[str, dict[str, Any]],
+) -> None:
+    """Reject new normalized adjust events carrying retired combo_yield attribution.
+
+    Existing stored adjust events are exempt here so historical replays continue
+    through canonical storage equality verification.
+    """
+    for item in events:
+        if (
+            item.event_type == "adjust"
+            and item.event_id not in existing_by_id
+            and adjust_payload_has_retired_combo_attribution(item.raw_payload)
+        ):
+            raise ValueError(
+                "normalized trade adjust with strategy=combo_yield has been retired"
+            )
+
+
 def persist_trade_event_object(repo: Any, event: Any) -> LedgerWriteResult:
     def _run(sqlite_repo: Any, conn: Any | None) -> LedgerWriteResult:
         if conn is None:
@@ -126,6 +156,20 @@ def persist_trade_event_object(repo: Any, event: Any) -> LedgerWriteResult:
             [item.event_id for item in storage_events],
             conn=conn,
         )
+        if _ENFORCE_RETIRED_COMBO_ADJUST_ADMISSION.get():
+            _reject_new_retired_combo_adjust_events(
+                storage_events,
+                existing_by_id=existing_by_id,
+            )
+        storage_events = [
+            _event_with_existing_historical_combo_attribution(
+                item,
+                existing_by_id[item.event_id],
+            )
+            if item.event_id in existing_by_id
+            else item
+            for item in storage_events
+        ]
         observed_at_ms = utc_now_ms()
         storage_events = _prepare_fee_evidence_for_storage(
             storage_events,
@@ -134,10 +178,7 @@ def persist_trade_event_object(repo: Any, event: Any) -> LedgerWriteResult:
         )
         fx_payload = load_cash_fx_payload(sqlite_repo, conn=conn)
         storage_events = [
-            _event_with_existing_historical_combo_attribution(
-                _event_with_existing_cash_conversions(item, existing_by_id[item.event_id]),
-                existing_by_id[item.event_id],
-            )
+            _event_with_existing_cash_conversions(item, existing_by_id[item.event_id])
             if item.event_id in existing_by_id
             else attach_trade_event_cash_conversions(
                 item,
@@ -817,6 +858,18 @@ def _event_with_existing_cash_conversions(event: TradeEvent, existing: dict[str,
     return replace(event, raw_payload=raw_payload)
 
 
+_HISTORICAL_COMBO_RESTORE_KEYS = (
+    "strategy",
+    "leg_role",
+    "strategy_group_id",
+    "structure_mode",
+    "expiry_structure",
+    "pair_intent_id",
+    "yield_enhancement_mode",
+    "strategy_snapshot",
+)
+
+
 def _event_with_existing_historical_combo_attribution(
     event: TradeEvent, existing: dict[str, Any]
 ) -> TradeEvent:
@@ -826,28 +879,49 @@ def _event_with_existing_historical_combo_attribution(
     existing_raw = existing.get("raw_payload")
     if not isinstance(existing_raw, dict) or not payload_has_retired_combo_attribution(existing_raw):
         return event
+    stripped_existing_raw = strip_retired_combo_yield_attribution(existing_raw)
     raw_payload = dict(event.raw_payload or {})
-    if str(raw_payload.get("strategy") or "").strip():
+    changed_keys = [
+        key
+        for key in _HISTORICAL_COMBO_RESTORE_KEYS
+        if key in existing_raw
+        and (
+            key not in stripped_existing_raw
+            or stripped_existing_raw[key] != existing_raw[key]
+        )
+    ]
+    if not changed_keys:
         return event
-    for key in (
-        "strategy",
-        "leg_role",
-        "strategy_group_id",
-        "structure_mode",
-        "expiry_structure",
-        "pair_intent_id",
-        "yield_enhancement_mode",
-    ):
-        if key in existing_raw and key not in raw_payload:
-            raw_payload[key] = existing_raw[key]
-    existing_snapshot = existing_raw.get("strategy_snapshot")
-    if isinstance(existing_snapshot, dict):
-        stripped_existing_snapshot = strip_retired_combo_yield_attribution(
-            {"strategy_snapshot": existing_snapshot}
-        ).get("strategy_snapshot")
-        if raw_payload.get("strategy_snapshot") == stripped_existing_snapshot:
-            raw_payload["strategy_snapshot"] = dict(existing_snapshot)
+    for key in changed_keys:
+        if key in stripped_existing_raw:
+            if key not in raw_payload or raw_payload[key] != stripped_existing_raw[key]:
+                return event
+        elif key in raw_payload:
+            return event
+    for key in changed_keys:
+        raw_payload[key] = copy.deepcopy(existing_raw[key])
     return replace(event, raw_payload=raw_payload)
+
+
+def verify_existing_normalized_open_replay(
+    deal: Any,
+    existing: Mapping[str, Any],
+) -> TradeEvent:
+    """Verify that a broker open replay matches the stored trade event exactly."""
+    existing_dict = dict(existing)
+    incoming_event = _canonical_storage_event(_trade_event_from_normalized_deal(deal))
+    incoming_event = _event_with_existing_historical_combo_attribution(
+        incoming_event,
+        existing_dict,
+    )
+    incoming_event = _event_with_existing_fee_evidence(incoming_event, existing_dict)
+    incoming_event = _event_with_existing_cash_conversions(incoming_event, existing_dict)
+    existing_encoded = encode_trade_event_for_storage(existing_dict)
+    incoming_encoded = encode_trade_event_for_storage(incoming_event)
+    if existing_encoded.event_json != incoming_encoded.event_json:
+        raise ValueError(f"trade event conflict for event_id={incoming_event.event_id}")
+    assert existing_encoded.event is not None
+    return existing_encoded.event
 
 def _normal_close_notification_intent(
     events: Sequence[TradeEvent],
@@ -937,7 +1011,11 @@ def _normal_close_notification_intent(
     )
 
 def persist_trade_event(repo: Any, deal: Any) -> LedgerWriteResult:
-    return persist_trade_event_object(repo, _trade_event_from_normalized_deal(deal))
+    token = _ENFORCE_RETIRED_COMBO_ADJUST_ADMISSION.set(True)
+    try:
+        return persist_trade_event_object(repo, _trade_event_from_normalized_deal(deal))
+    finally:
+        _ENFORCE_RETIRED_COMBO_ADJUST_ADMISSION.reset(token)
 
 def persist_normalized_trade_events_atomically(
     repo: Any,
@@ -946,7 +1024,11 @@ def persist_normalized_trade_events_atomically(
     """Persist explicitly targeted broker-event splits in one transaction."""
 
     events = [_trade_event_from_normalized_deal(deal) for deal in deals]
-    return persist_trade_event_objects_atomically(repo, events)
+    token = _ENFORCE_RETIRED_COMBO_ADJUST_ADMISSION.set(True)
+    try:
+        return persist_trade_event_objects_atomically(repo, events)
+    finally:
+        _ENFORCE_RETIRED_COMBO_ADJUST_ADMISSION.reset(token)
 
 def persist_trade_event_objects_atomically(
     repo: Any,
@@ -1004,6 +1086,11 @@ def persist_trade_event_objects_atomically(
             event_ids,
             conn=conn,
         )
+        if _ENFORCE_RETIRED_COMBO_ADJUST_ADMISSION.get():
+            _reject_new_retired_combo_adjust_events(
+                storage_events,
+                existing_by_id=existing_by_id,
+            )
         storage_events = [
             _event_with_audited_settlement_fee(event, existing_by_id[event.event_id], conn=conn)
             if event.event_id in existing_by_id else event
@@ -1030,6 +1117,15 @@ def persist_trade_event_objects_atomically(
             )
             if existing_settlement_source != incoming_settlement_source:
                 raise ValueError("stock settlement allocation replay source conflicts")
+        storage_events = [
+            _event_with_existing_historical_combo_attribution(
+                event,
+                existing_by_id[event.event_id],
+            )
+            if event.event_id in existing_by_id
+            else event
+            for event in storage_events
+        ]
         observed_at_ms = utc_now_ms()
         storage_events = _prepare_fee_evidence_for_storage(
             storage_events,
@@ -1038,10 +1134,7 @@ def persist_trade_event_objects_atomically(
         )
         fx_payload = load_cash_fx_payload(sqlite_repo, conn=conn)
         storage_events = [
-            _event_with_existing_historical_combo_attribution(
-                _event_with_existing_cash_conversions(event, existing_by_id[event.event_id]),
-                existing_by_id[event.event_id],
-            )
+            _event_with_existing_cash_conversions(event, existing_by_id[event.event_id])
             if event.event_id in existing_by_id
             else attach_trade_event_cash_conversions(
                 event,

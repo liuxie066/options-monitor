@@ -187,8 +187,11 @@ _ACTUAL_FEE_RAW_SOURCE_KEYS = (
 )
 
 _RETIRED_COMBO_GROUP_PREFIXES = ("combo_yield:", "combo:", "combo-yield:")
+_RETIRED_COMBO_STRATEGY_IDS = frozenset({STRATEGY_COMBO_YIELD, "sp_lc", "cc_lp", "csp_lc"})
 _RETIRED_COMBO_STRATEGY_LABELS = frozenset({"收益增强", "组合收益"})
-_RETIRED_COMBO_LEG_ROLES = frozenset({"funding_put", "participation_call", "enhancement_call"})
+_RETIRED_COMBO_LEG_ROLES = frozenset(
+    {"funding_put", "participation_call", "enhancement_call", "long_put", "short_call"}
+)
 _RETIRED_COMBO_ATTRIBUTION_KEYS = (
     "leg_role",
     "strategy_group_id",
@@ -205,7 +208,7 @@ def is_retired_combo_strategy(value: Any) -> bool:
     if not text:
         return False
     return (
-        canonical_strategy_id(text) == STRATEGY_COMBO_YIELD
+        canonical_strategy_id(text) in _RETIRED_COMBO_STRATEGY_IDS
         or text in _RETIRED_COMBO_STRATEGY_LABELS
     )
 
@@ -234,6 +237,31 @@ def payload_has_retired_combo_attribution(payload: Mapping[str, Any] | None) -> 
         return True
     snapshot = payload.get("strategy_snapshot")
     return isinstance(snapshot, Mapping) and _has_retired_combo_attribution(snapshot)
+
+
+def adjust_payload_has_retired_combo_attribution(payload: Mapping[str, Any] | None) -> bool:
+    """Return True if an adjust event payload attempts to write retired combo_yield attribution."""
+    if not isinstance(payload, Mapping):
+        return False
+    if payload_has_retired_combo_attribution(payload):
+        return True
+    patch = payload.get("patch")
+    if isinstance(patch, Mapping) and payload_has_retired_combo_attribution(patch):
+        return True
+    decision = payload.get("attribution_decision")
+    if isinstance(decision, Mapping):
+        if _has_retired_combo_attribution(decision) or is_retired_combo_strategy(
+            decision.get("target_strategy")
+        ):
+            return True
+        members = decision.get("members")
+        if isinstance(members, Sequence) and not isinstance(members, (str, bytes)):
+            for member in members:
+                if isinstance(member, Mapping):
+                    after = member.get("after")
+                    if isinstance(after, Mapping) and _has_retired_combo_attribution(after):
+                        return True
+    return False
 
 
 def strip_retired_combo_yield_attribution(payload: Mapping[str, Any] | None) -> dict[str, Any]:

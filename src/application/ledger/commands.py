@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import copy
 from dataclasses import replace
 from datetime import datetime
 import hashlib
@@ -65,6 +66,7 @@ from src.application.ledger.preflight import (
     _current_record_fields,
     _duplicate_open_preflight,
     _existing_open_event_result,
+    _existing_open_event_row,
     _manual_open_ledger_inputs,
     _preflight_lot_adjust,
     _preflight_lot_adjustments,
@@ -122,6 +124,7 @@ from src.application.ledger.writer import (
     record_assigned_stock_event_atomically,
     record_lifecycle_evidence_issue_atomically,
     rebuild_position_lots_from_trade_events,
+    verify_existing_normalized_open_replay,
 )
 from src.application.ledger.writer_common import (
     reject_retired_combo_yield_manual_write,
@@ -258,6 +261,22 @@ def persist_manual_open_event_with_ledger(
     )
 
 
+def _authoritative_open_fields_from_stored_event(
+    stored_event: Any,
+    *,
+    fallback_fields: dict[str, Any],
+) -> dict[str, Any]:
+    fields = dict(fallback_fields)
+    fields["premium"] = float(stored_event.price)
+    fields["contracts"] = int(stored_event.contracts)
+    raw_payload = stored_event.raw_payload if isinstance(stored_event.raw_payload, dict) else {}
+    snapshot = raw_payload.get("strategy_snapshot")
+    if isinstance(snapshot, dict) and snapshot:
+        fields["strategy_snapshot"] = copy.deepcopy(snapshot)
+    fields.update(strategy_metadata_fields_from_payload(dict(raw_payload), include_legacy=True))
+    return fields
+
+
 def persist_trade_open_event_with_ledger(
     repo: Any,
     *,
@@ -265,11 +284,22 @@ def persist_trade_open_event_with_ledger(
     persist_trade_event_fn: Any,
 ) -> OpenLedgerResult:
     resolved_deal, fields, event = _trade_open_ledger_inputs(deal)
-    duplicate_result = _existing_open_event_result(repo, event_id=event.event_id, lot_id=event.lot_id)
-    if duplicate_result is not None:
+    existing_row = _existing_open_event_row(repo, event_id=event.event_id)
+    if existing_row is not None:
+        verified_existing = verify_existing_normalized_open_replay(resolved_deal, existing_row)
+        duplicate_result = _existing_open_event_result(
+            repo,
+            event_id=event.event_id,
+            lot_id=event.lot_id,
+        )
+        assert duplicate_result is not None
+        authoritative_fields = _authoritative_open_fields_from_stored_event(
+            verified_existing,
+            fallback_fields=fields,
+        )
         return OpenLedgerResult(
             result=LedgerWriteResult.from_payload(duplicate_result),
-            fields=fields,
+            fields=authoritative_fields,
             ledger_preflight=_duplicate_open_preflight(event=event, result=duplicate_result),
             duplicate_checked_before_write=True,
         )
