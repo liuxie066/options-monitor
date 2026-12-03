@@ -33,9 +33,11 @@ from .writer_common import (
     _ACTUAL_FEE_RAW_SOURCE_KEYS,
     _ACTUAL_FEE_TOTAL_KEYS,
     _RETIRED_COMBO_SNAPSHOT_KEYS,
+    adjust_patch_retired_combo_declarations_forbidden,
     adjust_payload_has_retired_combo_attribution,
     apply_strategy_metadata_patch,
     attach_trade_event_cash_conversions,
+    broker_account_ref_maps_from_raw,
     broker_external_event_key,
     build_notification_intent,
     canonical_contract_symbol,
@@ -51,6 +53,7 @@ from .writer_common import (
     execution_event_set_is_complete,
     finalize_current_decision_projection,
     futu_physical_account_ids_from_raw,
+    has_malformed_top_level_broker_account_ref,
     is_futu_physical_account_alias,
     is_retired_combo_strategy,
     json,
@@ -431,15 +434,15 @@ def _partition_strategy_causal_components(
                 parent.setdefault(other, other)
                 _union(first, other)
 
-    affected_by_root: dict[str, set[str]] = {}
-    for lot_id in affected_lot_ids:
-        affected_by_root.setdefault(_find(lot_id), set()).add(lot_id)
-    active_roots = set(affected_by_root)
+    active_roots = {_find(lot_id) for lot_id in affected_lot_ids}
     lot_to_root = {
         lot_id: root
         for lot_id in parent
         if (root := _find(lot_id)) in active_roots
     }
+    affected_by_root: dict[str, set[str]] = {root: set() for root in active_roots}
+    for lot_id, root in lot_to_root.items():
+        affected_by_root[root].add(lot_id)
 
     existing_by_root: dict[str, list[Mapping[str, Any]]] = {root: [] for root in active_roots}
     new_by_root: dict[str, list[Mapping[str, Any]]] = {root: [] for root in active_roots}
@@ -537,6 +540,7 @@ def _reject_new_retired_combo_adjust_events(
         )
     )
     open_meta_cache: dict[int, dict[str, Any]] = {}
+    incoming_raw_map = _INCOMING_NORMALIZED_RAW_PAYLOADS.get() or {}
 
     for root in sorted(affected_by_root):
         comp_new = new_by_root[root]
@@ -546,6 +550,11 @@ def _reject_new_retired_combo_adjust_events(
         comp_affected_lots = affected_by_root[root]
         ordered_existing = sorted(comp_existing, key=_event_order_key)
         ordered_all = sorted([*comp_existing, *comp_new], key=_event_order_key)
+        new_adjust_by_cutoff = {
+            _event_order_key(row): row
+            for row in comp_new
+            if str(row.get("event_type") or "").strip().lower() == "adjust"
+        }
         min_new_key = min(_event_order_key(row) for row in comp_new)
         candidate_cutoffs = sorted(
             {
@@ -590,12 +599,43 @@ def _reject_new_retired_combo_adjust_events(
                     )
 
         for idx, cutoff in enumerate(candidate_cutoffs):
+            new_adjust_row = new_adjust_by_cutoff.get(cutoff)
+            pre_after_dirty: set[str] = set()
+            pre_new_state: dict[str, Any] | None = None
+            new_adjust_lot_id = ""
+            if new_adjust_row is not None:
+                pre_after_dirty = after_tracker.advance_while(
+                    lambda row, c=cutoff: _event_order_key(row) < c
+                )
+                new_adjust_lot_id = _row_adjust_lot_id(new_adjust_row)
+                pre_new_state = dict(after_tracker.states.get(new_adjust_lot_id, {}))
+                new_payload = new_adjust_row.get("raw_payload")
+                raw_input = incoming_raw_map.get(str(new_adjust_row.get("event_id") or ""))
+                for candidate_payload in (new_payload, raw_input):
+                    if not isinstance(candidate_payload, Mapping):
+                        continue
+                    candidate_patch = candidate_payload.get("patch")
+                    if isinstance(candidate_patch, Mapping) and adjust_patch_retired_combo_declarations_forbidden(
+                        candidate_patch,
+                        pre_event_state=pre_new_state,
+                    ):
+                        raise ValueError(
+                            "normalized trade adjust with strategy=combo_yield has been retired"
+                        )
             before_dirty = before_tracker.advance_while(
                 lambda row, c=cutoff: _event_order_key(row) <= c
             )
-            after_dirty = after_tracker.advance_while(
+            after_dirty = pre_after_dirty | after_tracker.advance_while(
                 lambda row, c=cutoff: _event_order_key(row) <= c
             )
+            if new_adjust_row is not None and new_adjust_lot_id and pre_new_state is not None:
+                if retired_combo_attribution_transition_forbidden(
+                    pre_new_state,
+                    after_tracker.states.get(new_adjust_lot_id, {}),
+                ):
+                    raise ValueError(
+                        "normalized trade adjust with strategy=combo_yield has been retired"
+                    )
             check_lots = (
                 comp_affected_lots
                 if idx == 0
@@ -1797,13 +1837,19 @@ def _event_physical_account_ids(
         raw_map = raw_payload if isinstance(raw_payload, Mapping) else {}
         ref = ref_map if isinstance(ref_map, Mapping) else {}
         extra = extra_raw_payload if isinstance(extra_raw_payload, Mapping) else {}
+        ref_maps = [
+            *broker_account_ref_maps_from_raw(raw_map, ref_map=ref),
+            *broker_account_ref_maps_from_raw(extra),
+        ]
         for val in (
-            ref.get("external_account_id"),
+            *(item.get("external_account_id") for item in ref_maps),
             raw_map.get("external_account_id"),
             raw_map.get("futu_account_id"),
             extra.get("external_account_id"),
             extra.get("futu_account_id"),
         ):
+            if isinstance(val, (float, bool)):
+                continue
             text = str(val or "").strip()
             if text:
                 ids.add(text)
@@ -1811,6 +1857,59 @@ def _event_physical_account_ids(
     if explicit_futu:
         ids.add(explicit_futu)
     return ids
+
+
+def _assert_synonymous_broker_account_refs_match(
+    execution_ref: Mapping[str, Any],
+    *raw_payloads: Mapping[str, Any] | None,
+    declared_account_labels: Sequence[Any] = (),
+) -> None:
+    """Reject contradictions across top-level and nested broker_account_ref declarations."""
+    exec_broker = normalize_broker(execution_ref.get("broker_id"))
+    exec_physical = str(execution_ref.get("external_account_id") or "").strip()
+    exec_env = str(execution_ref.get("environment") or "").strip().upper()
+    exec_label = str(execution_ref.get("account_label") or "").strip().lower()
+    exec_broker_account_id = str(execution_ref.get("broker_account_id") or "").strip()
+
+    labels = {
+        text
+        for val in (exec_label, *declared_account_labels)
+        for text in [str(val or "").strip().lower()]
+        if text
+    }
+    for payload in raw_payloads:
+        if not isinstance(payload, Mapping):
+            continue
+        if has_malformed_top_level_broker_account_ref(payload):
+            raise ValueError("trade_execution_identity_conflict")
+        for top_broker_val in (payload.get("broker_id"), payload.get("broker")):
+            top_broker = normalize_broker(top_broker_val)
+            if top_broker and exec_broker and top_broker != exec_broker:
+                raise ValueError("trade_execution_identity_conflict")
+        raw_broker_account_id = str(payload.get("broker_account_id") or "").strip()
+        if raw_broker_account_id and exec_broker_account_id and raw_broker_account_id != exec_broker_account_id:
+            raise ValueError("trade_execution_identity_conflict")
+        for ref in broker_account_ref_maps_from_raw(payload):
+            raw_ext = ref.get("external_account_id")
+            if isinstance(raw_ext, (float, bool)):
+                raise ValueError("trade_execution_identity_conflict")
+            ext_text = str(raw_ext or "").strip()
+            if ext_text and exec_physical and ext_text != exec_physical:
+                raise ValueError("trade_execution_identity_conflict")
+            ref_broker = normalize_broker(ref.get("broker_id"))
+            if ref_broker and exec_broker and ref_broker != exec_broker:
+                raise ValueError("trade_execution_identity_conflict")
+            ref_env = str(ref.get("environment") or "").strip().upper()
+            if ref_env and exec_env and ref_env != exec_env:
+                raise ValueError("trade_execution_identity_conflict")
+            ref_broker_account_id = str(ref.get("broker_account_id") or "").strip()
+            if ref_broker_account_id and exec_broker_account_id and ref_broker_account_id != exec_broker_account_id:
+                raise ValueError("trade_execution_identity_conflict")
+            ref_label = str(ref.get("account_label") or "").strip().lower()
+            if ref_label:
+                labels.add(ref_label)
+    if len(labels) > 1:
+        raise ValueError("trade_execution_identity_conflict")
 
 
 def _assert_outer_event_matches_execution(
@@ -1887,6 +1986,15 @@ def _assert_outer_event_matches_execution(
     exec_time_ms = execution_instant_milliseconds(normalized.get("occurred_at_utc"))
 
     # Reconcile outer physical account, environment, ledger account, order identity, and execution time.
+    _assert_synonymous_broker_account_refs_match(
+        account_ref,
+        raw_payload,
+        declared_account_labels=(
+            outer_account,
+            raw_payload.get("internal_account"),
+            raw_payload.get("account_label"),
+        ),
+    )
     incoming_physical_ids = _event_physical_account_ids(
         broker=exec_broker or outer_broker,
         raw_payload=raw_payload,
@@ -1905,7 +2013,11 @@ def _assert_outer_event_matches_execution(
     ):
         raise ValueError("trade_execution_identity_conflict")
 
-    for env_val in (raw_payload.get("environment"), raw_payload.get("trd_env")):
+    for env_val in (
+        raw_payload.get("environment"),
+        raw_payload.get("trd_env"),
+        *(ref.get("environment") for ref in broker_account_ref_maps_from_raw(raw_payload)),
+    ):
         env_text = str(env_val or "").strip().upper()
         if env_text and exec_env and env_text != exec_env:
             raise ValueError("trade_execution_identity_conflict")
@@ -1924,6 +2036,7 @@ def _assert_outer_event_matches_execution(
             raw_payload.get("account_label"),
             None if is_futu_alias else raw_account,
             exec_account_label,
+            *(ref.get("account_label") for ref in broker_account_ref_maps_from_raw(raw_payload)),
         )
         for text in [str(val or "").strip().lower()]
         if text
@@ -2456,21 +2569,36 @@ def _verify_standard_execution_replay_rows(
         )
         or raw_payload.get("broker")
     )
+    incoming_internal_accounts = (
+        incoming_contract.account
+        if incoming_contract is not None
+        else getattr(event, "account", None),
+        getattr(event, "internal_account", None),
+        raw_payload.get("internal_account"),
+        raw_payload.get("account_label"),
+        execution_ref.get("account_label"),
+        *(
+            (
+                incoming_raw_input.get("internal_account"),
+                incoming_raw_input.get("account_label"),
+            )
+            if isinstance(incoming_raw_input, Mapping)
+            else ()
+        ),
+    )
+    _assert_synonymous_broker_account_refs_match(
+        execution_ref,
+        raw_payload,
+        incoming_raw_input,
+        declared_account_labels=incoming_internal_accounts,
+    )
     incoming_physical_ids = _event_physical_account_ids(
         broker=incoming_broker,
         raw_payload=raw_payload,
         ref_map=execution_ref,
         event_id=getattr(event, "event_id", ""),
         futu_account_id=getattr(event, "futu_account_id", None),
-        internal_accounts=(
-            incoming_contract.account
-            if incoming_contract is not None
-            else getattr(event, "account", None),
-            getattr(event, "internal_account", None),
-            raw_payload.get("internal_account"),
-            raw_payload.get("account_label"),
-            execution_ref.get("account_label"),
-        ),
+        internal_accounts=incoming_internal_accounts,
         extra_raw_payload=incoming_raw_input,
     )
     if len(incoming_physical_ids) > 1:
@@ -2491,18 +2619,24 @@ def _verify_standard_execution_replay_rows(
             or (row.get("contract_key") or {}).get("broker")
             or row_raw.get("broker")
         )
+        stored_internal_accounts = (
+            row.get("account"),
+            (row.get("contract_key") or {}).get("account"),
+            row_raw.get("internal_account"),
+            row_raw.get("account_label"),
+            stored_ref.get("account_label"),
+        )
+        _assert_synonymous_broker_account_refs_match(
+            stored_ref,
+            row_raw,
+            declared_account_labels=stored_internal_accounts,
+        )
         row_physical_ids = _event_physical_account_ids(
             broker=stored_broker,
             raw_payload=row_raw,
             ref_map=stored_ref,
             event_id=row.get("event_id"),
-            internal_accounts=(
-                row.get("account"),
-                (row.get("contract_key") or {}).get("account"),
-                row_raw.get("internal_account"),
-                row_raw.get("account_label"),
-                stored_ref.get("account_label"),
-            ),
+            internal_accounts=stored_internal_accounts,
         )
         if len(row_physical_ids) > 1:
             raise ValueError("trade_execution_identity_conflict")

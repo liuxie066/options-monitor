@@ -5788,3 +5788,754 @@ def test_r8_p3_historical_combo_prefixed_group_id_redeclare_allowed_and_rebind_o
     assert persist_normalized_trade_events_atomically(
         repo, [_norm_adj("r8-p3-norm-batch-ok", hist_lot_id, 100.0, next_ts, {"strategy_group_id": same_group_id})],
     )[0].created is True
+
+
+def test_r9_1_top_level_and_nested_broker_account_ref_conflict_rejected_in_normalizer_and_both_facades(
+    tmp_path: Path,
+) -> None:
+    """R9-1: conflicting top-level broker_account_ref (sy/2002) and nested execution_input.broker_account_ref (lx/1001) must be rejected by normalize_trade_deal and both ledger write/replay facades; single/identical/alias declarations still succeed."""
+    import pytest
+
+    from src.application.ledger.api import record_broker_trade_open, record_normalized_trade_event
+    from src.application.ledger.writer import verify_existing_normalized_open_replay
+    from src.application.trades.normalizer import normalize_trade_deal
+
+    mapping = {"1001": "lx", "2002": "sy"}
+    base_exec = {
+        "schema_version": "trade_execution.v1",
+        "broker_account_ref": {
+            "broker_account_id": "futu-real-1001",
+            "broker_id": "futu",
+            "external_account_id": "1001",
+            "environment": "REAL",
+            "account_label": "lx",
+        },
+        "instrument_ref": {
+            "asset_type": "option",
+            "symbol": "NVDA",
+            "market": "US",
+            "currency": "USD",
+            "option_type": "put",
+            "strike": "95",
+            "expiration_ymd": "2026-09-18",
+            "multiplier": "100",
+        },
+        "data_type": "execution",
+        "external_id_namespace": "futu.deal",
+        "external_execution_id": "exec-r9-1-1",
+        "external_order_namespace": "futu.order",
+        "external_order_id": "order-r9-1-1",
+        "side": "sell",
+        "position_effect": "open",
+        "quantity": "1",
+        "quantity_unit": "contract",
+        "price": "2.5",
+        "currency": "USD",
+        "occurred_at_utc": "2026-09-07T15:00:00Z",
+    }
+    conflicting_raw = {
+        **base_exec,
+        "broker_account_ref": {
+            "broker_account_id": "futu-real-2002",
+            "broker_id": "futu",
+            "external_account_id": "2002",
+            "environment": "REAL",
+            "account_label": "sy",
+        },
+        "execution_input": dict(base_exec),
+    }
+
+    # 1. normalize_trade_deal MUST flag the cross-account conflict in execution_input["errors"].
+    bad_norm_deal = normalize_trade_deal(conflicting_raw, futu_account_mapping=mapping, allow_opend_refresh=False)
+    assert bad_norm_deal.execution_input["errors"]
+    assert bad_norm_deal.normalization_diagnostics["execution_input"]["errors"]
+
+    # Also build a manual DTO with empty errors so ledger write/replay guards are independently verified.
+    bad_dto_both = _standard_deal(
+        external_execution_id="exec-r9-1-1",
+        external_order_id="order-r9-1-1",
+        external_order_namespace="futu.order",
+        raw_payload_extra={
+            "broker_account_ref": {
+                "broker_account_id": "futu-real-2002",
+                "broker_id": "futu",
+                "external_account_id": "2002",
+                "environment": "REAL",
+                "account_label": "sy",
+            },
+        },
+    )
+    bad_dto_label_only = _standard_deal(
+        external_execution_id="exec-r9-1-1",
+        external_order_id="order-r9-1-1",
+        external_order_namespace="futu.order",
+        raw_payload_extra={
+            "broker_account_ref": {
+                "broker_account_id": "futu-real-1001",
+                "broker_id": "futu",
+                "external_account_id": "1001",
+                "environment": "REAL",
+                "account_label": "sy",
+            },
+        },
+    )
+
+    # 2. First write on empty repos MUST reject with zero writes across both public facades.
+    for idx, bad_deal in enumerate((bad_norm_deal, bad_dto_both, bad_dto_label_only)):
+        repo_norm = ledger_repository.SQLiteOptionPositionsRepository(tmp_path / f"r9_1_empty_norm_{idx}.sqlite3")
+        with pytest.raises(ValueError, match="trade_execution_identity_conflict|trade_execution_input_invalid"):
+            record_normalized_trade_event(repo_norm, bad_deal)
+        assert repo_norm.list_trade_events() == []
+
+        repo_broker = ledger_repository.SQLiteOptionPositionsRepository(tmp_path / f"r9_1_empty_broker_{idx}.sqlite3")
+        with pytest.raises(ValueError, match="trade_execution_identity_conflict|trade_execution_input_invalid"):
+            record_broker_trade_open(
+                repo_broker, bad_deal, persist_trade_event_fn=record_normalized_trade_event,
+            )
+        assert repo_broker.list_trade_events() == []
+
+    # 3. Clean single declaration, identical dual declaration, and legal physical alias MUST succeed on normalize + first write + replay.
+    single_deal = normalize_trade_deal(dict(base_exec), futu_account_mapping=mapping, allow_opend_refresh=False)
+    assert not single_deal.execution_input["errors"]
+    identical_dual_raw = {**base_exec, "execution_input": dict(base_exec)}
+    identical_dual_deal = normalize_trade_deal(identical_dual_raw, futu_account_mapping=mapping, allow_opend_refresh=False)
+    assert not identical_dual_deal.execution_input["errors"]
+    alias_raw = {**base_exec, "account": "1001", "execution_input": dict(base_exec)}
+    alias_deal = normalize_trade_deal(alias_raw, futu_account_mapping=mapping, allow_opend_refresh=False)
+    assert not alias_deal.execution_input["errors"]
+
+    repo = ledger_repository.SQLiteOptionPositionsRepository(tmp_path / "r9_1_stored.sqlite3")
+    assert record_normalized_trade_event(repo, single_deal).created is True
+    events_before = list(repo.list_trade_events())
+    stored_row = events_before[0]
+
+    for ok_deal in (single_deal, identical_dual_deal, alias_deal):
+        assert record_normalized_trade_event(repo, ok_deal).created is False
+        assert record_broker_trade_open(
+            repo, ok_deal, persist_trade_event_fn=record_normalized_trade_event,
+        ).result.created is False
+
+    # 4. Replaying conflicting top-level + nested broker_account_ref against stored lx/1001 MUST reject on all replay surfaces.
+    for bad_deal in (bad_norm_deal, bad_dto_both, bad_dto_label_only):
+        with pytest.raises(ValueError, match="trade_execution_identity_conflict|trade_execution_input_invalid"):
+            verify_existing_normalized_open_replay(bad_deal, stored_row)
+        with pytest.raises(ValueError, match="trade_execution_identity_conflict|trade_execution_input_invalid"):
+            record_normalized_trade_event(repo, bad_deal)
+        with pytest.raises(ValueError, match="trade_execution_identity_conflict|trade_execution_input_invalid"):
+            record_broker_trade_open(
+                repo, bad_deal, persist_trade_event_fn=record_normalized_trade_event,
+            )
+    assert repo.list_trade_events() == events_before
+
+
+def test_r9_2_orderless_opend_time_evidence_rejects_unrelated_other_order_and_preserves_valid_repairs(
+    tmp_path: Path,
+) -> None:
+    """R9-2: orderless TARGET (qty 2) must reject evidence mixing OTHER-ORDER/OTHER-EXEC (qty 1, earlier) + RIGHT-ORDER/TARGET (qty 1, later) on controlled repair and both replay facades, while preserving valid matching orderless repair and independent historical multi_order_aggregate."""
+    import hashlib
+    import json
+    import pytest
+
+    from domain.domain.ledger.events import TradeEvent
+    from domain.domain.ledger.identity import ContractKey
+    from src.application.ledger.api import record_broker_trade_open, record_normalized_trade_event
+    from src.application.ledger.interventions import (
+        persist_manual_opend_trade_time_correction,
+        preview_manual_opend_trade_time_correction,
+    )
+    from src.application.ledger.writer import persist_trade_event_object
+
+    orderless_target = _standard_deal(
+        external_execution_id="TARGET",
+        external_order_id=None,
+        external_order_namespace=None,
+        price=2.5,
+        contracts=2,
+    )
+    earlier_ms = 1_788_836_400_000
+    later_ms = 1_788_836_405_000
+
+    # 1. Astra counterexample (OTHER-ORDER/OTHER-EXEC + RIGHT-ORDER/TARGET) and anonymous-other-order variant MUST be rejected on preview, persist, and both replay facades.
+    mixed_evidence_variants = [
+        [
+            {
+                "futu_account_id": "1001",
+                "order_id": "OTHER-ORDER",
+                "deal_ids": ["OTHER-EXEC"],
+                "quantity": 1,
+                "price": "2.500000",
+                "trade_time_ms": earlier_ms,
+            },
+            {
+                "futu_account_id": "1001",
+                "order_id": "RIGHT-ORDER",
+                "deal_ids": ["TARGET"],
+                "quantity": 1,
+                "price": "2.500000",
+                "trade_time_ms": later_ms,
+            },
+        ],
+        [
+            {
+                "futu_account_id": "1001",
+                "order_id": "OTHER-ORDER",
+                "quantity": 1,
+                "price": "2.500000",
+                "trade_time_ms": earlier_ms,
+            },
+            {
+                "futu_account_id": "1001",
+                "order_id": "RIGHT-ORDER",
+                "deal_ids": ["TARGET"],
+                "quantity": 1,
+                "price": "2.500000",
+                "trade_time_ms": later_ms,
+            },
+        ],
+    ]
+
+    for idx, bad_orders in enumerate(mixed_evidence_variants):
+        repo_bad = ledger_repository.SQLiteOptionPositionsRepository(tmp_path / f"r9_2_bad_{idx}.sqlite3")
+        assert record_normalized_trade_event(repo_bad, orderless_target).created is True
+        eid = repo_bad.list_trade_events()[0]["event_id"]
+        with repo_bad._connect() as conn:
+            row = conn.execute("SELECT event_json FROM trade_events WHERE event_id = ?", (eid,)).fetchone()
+            payload = json.loads(str(row["event_json"]))
+            payload["raw_payload"]["opend_order_evidence"] = {
+                "schema_version": "opend_order_evidence.v1",
+                "provider": "opend",
+                "classification": "multi_order_aggregate",
+                "observed_at_ms": later_ms + 1000,
+                "orders": bad_orders,
+            }
+            before_json = json.dumps(payload, ensure_ascii=False, sort_keys=True)
+            conn.execute("UPDATE trade_events SET event_json = ? WHERE event_id = ?", (before_json, eid))
+            conn.commit()
+        events_before = list(repo_bad.list_trade_events())
+
+        with pytest.raises(ValueError, match="does not match the event"):
+            preview_manual_opend_trade_time_correction(
+                repo_bad,
+                target_event_id=eid,
+                overrides={"trade_time_ms": earlier_ms},
+                repair_reason="OpenD stored evidence: r9_2_unrelated_other_order_mixed",
+            )
+        with pytest.raises(ValueError, match="does not match the event"):
+            persist_manual_opend_trade_time_correction(
+                repo_bad,
+                target_event_id=eid,
+                overrides={"trade_time_ms": earlier_ms},
+                repair_reason="OpenD stored evidence: r9_2_unrelated_other_order_mixed",
+            )
+        assert repo_bad.list_trade_events() == events_before
+
+        # Forging the shifted earlier_ms with provenance into SQLite MUST still be rejected on both replay facades.
+        digest = hashlib.sha256(
+            "\x1f".join((eid, str(int(orderless_target.trade_time_ms)), str(earlier_ms))).encode("utf-8")
+        ).hexdigest()[:24]
+        with repo_bad._connect() as conn:
+            payload_forged = json.loads(before_json)
+            payload_forged["event_time_ms"] = earlier_ms
+            payload_forged["raw_payload"]["trade_time_correction_provenance"] = {
+                "schema_version": "opend_trade_time_correction.v1",
+                "correction_id": f"opend_trade_time_correction_{digest}",
+                "source": "manual_trade_event_repair",
+                "provider": "opend",
+                "reason": "forged_mixed_other_order",
+                "before_trade_time_ms": int(orderless_target.trade_time_ms),
+                "after_trade_time_ms": earlier_ms,
+                "evidence_schema_version": "opend_order_evidence.v1",
+                "evidence_order_ids": ["OTHER-ORDER", "RIGHT-ORDER"],
+                "evidence_observed_at_ms": later_ms + 1000,
+                "expected_before_sha256": hashlib.sha256(before_json.encode("utf-8")).hexdigest(),
+                "corrected_at_ms": later_ms + 2000,
+            }
+            conn.execute("DROP TRIGGER IF EXISTS trg_trade_events_query_projection_immutable")
+            conn.execute(
+                "UPDATE trade_events SET trade_time_ms = ?, event_json = ? WHERE event_id = ?",
+                (earlier_ms, json.dumps(payload_forged, ensure_ascii=False, sort_keys=True), eid),
+            )
+            conn.commit()
+        with pytest.raises(ValueError, match="trade_execution_economic_conflict"):
+            record_normalized_trade_event(repo_bad, orderless_target)
+        with pytest.raises(ValueError, match="trade_execution_economic_conflict"):
+            record_broker_trade_open(
+                repo_bad, orderless_target, persist_trade_event_fn=record_normalized_trade_event,
+            )
+
+    # 2. Genuine matching orderless repair (RIGHT-ORDER with deal_ids=["TARGET"], qty=2) MUST pass and replay cleanly.
+    repo_ok = ledger_repository.SQLiteOptionPositionsRepository(tmp_path / "r9_2_ok.sqlite3")
+    assert record_normalized_trade_event(repo_ok, orderless_target).created is True
+    ok_eid = repo_ok.list_trade_events()[0]["event_id"]
+    with repo_ok._connect() as conn:
+        row = conn.execute("SELECT event_json FROM trade_events WHERE event_id = ?", (ok_eid,)).fetchone()
+        payload = json.loads(str(row["event_json"]))
+        payload["raw_payload"]["opend_order_evidence"] = {
+            "schema_version": "opend_order_evidence.v1",
+            "provider": "opend",
+            "classification": "single_order",
+            "observed_at_ms": later_ms + 1000,
+            "orders": [
+                {
+                    "futu_account_id": "1001",
+                    "order_id": "RIGHT-ORDER",
+                    "deal_ids": ["TARGET"],
+                    "quantity": 2,
+                    "price": "2.500000",
+                    "trade_time_ms": later_ms,
+                }
+            ],
+        }
+        conn.execute(
+            "UPDATE trade_events SET event_json = ? WHERE event_id = ?",
+            (json.dumps(payload, ensure_ascii=False, sort_keys=True), ok_eid),
+        )
+        conn.commit()
+    receipt_ok = persist_manual_opend_trade_time_correction(
+        repo_ok,
+        target_event_id=ok_eid,
+        overrides={"trade_time_ms": later_ms},
+        repair_reason="OpenD stored evidence: r9_2_valid_orderless_match",
+    )
+    assert receipt_ok["mode"] == "applied"
+    assert int(repo_ok.list_trade_events()[0]["event_time_ms"]) == later_ms
+    assert record_normalized_trade_event(repo_ok, orderless_target).created is False
+    assert record_broker_trade_open(
+        repo_ok, orderless_target, persist_trade_event_fn=record_normalized_trade_event,
+    ).result.created is False
+
+    # 3. Independent historical multi_order_aggregate contract (non-standard legacy aggregated event without conflicting deal_ids) MUST still pass.
+    repo_hist = ledger_repository.SQLiteOptionPositionsRepository(tmp_path / "r9_2_hist_agg.sqlite3")
+    hist_key = ContractKey.from_values(
+        broker="富途", account="lx", underlying_symbol="NVDA",
+        option_type="put", strike=95.0, expiration_ymd="2026-09-18",
+    )
+    hist_event = TradeEvent(
+        event_id="hist-agg-open-1",
+        event_type="open",
+        event_time_ms=later_ms + 60_000,
+        contract_key=hist_key,
+        contracts=2,
+        price=2.5,
+        currency="USD",
+        multiplier=100,
+        source="manual",
+        raw_payload={
+            "side": "sell",
+            "futu_account_id": "1001",
+            "opend_order_evidence": {
+                "schema_version": "opend_order_evidence.v1",
+                "provider": "opend",
+                "classification": "multi_order_aggregate",
+                "observed_at_ms": later_ms + 1000,
+                "orders": [
+                    {
+                        "futu_account_id": "1001",
+                        "order_id": "HIST-ORD-1",
+                        "quantity": 1,
+                        "price": "2.500000",
+                        "trade_time_ms": earlier_ms,
+                    },
+                    {
+                        "futu_account_id": "1001",
+                        "order_id": "HIST-ORD-2",
+                        "quantity": 1,
+                        "price": "2.500000",
+                        "trade_time_ms": later_ms,
+                    },
+                ],
+            },
+        },
+    )
+    assert persist_trade_event_object(repo_hist, hist_event).created is True
+    hist_receipt = persist_manual_opend_trade_time_correction(
+        repo_hist,
+        target_event_id="hist-agg-open-1",
+        overrides={"trade_time_ms": earlier_ms},
+        repair_reason="OpenD stored evidence: r9_2_historical_multi_order_aggregate",
+    )
+    assert hist_receipt["mode"] == "applied"
+    assert int(repo_hist.list_trade_events()[0]["event_time_ms"]) == earlier_ms
+
+
+def test_r9_3_late_ordinary_adjust_invalidating_two_member_attribution_proof_rejected(
+    tmp_path: Path,
+) -> None:
+    """R9-3: a late ordinary CSP adjust on lot A earlier than a valid two-member attribution_decision proof that cleared lot B's historical combo_yield/funding_put/HIST-G must be rejected with zero writes so lot B cannot regain retired combo attribution."""
+    import pytest
+
+    from domain.domain.ledger.events import TradeEvent
+    from domain.domain.ledger.identity import ContractKey
+    from domain.domain.strategy_membership import POSITION_LOT_STRATEGY_PATCH_FIELDS
+    from domain.domain.trade_execution import execution_identity_from_input
+    from domain.domain.wheel.projection import lot_strategy_metadata_from_trade_events
+    from src.application.ledger.writer import persist_trade_event, persist_trade_event_object
+
+    repo = ledger_repository.SQLiteOptionPositionsRepository(tmp_path / "r9_3_two_member_proof.sqlite3")
+    base_ts = 1_788_750_000_000
+    key_a = ContractKey.from_values(
+        broker="富途", account="lx", underlying_symbol="NVDA",
+        option_type="put", strike=95.0, expiration_ymd="2026-09-18",
+    )
+    key_b = ContractKey.from_values(
+        broker="富途", account="lx", underlying_symbol="NVDA",
+        option_type="put", strike=90.0, expiration_ymd="2026-09-18",
+    )
+    exec_a = {
+        "external_id_namespace": "futu.deal",
+        "external_execution_id": "r9-3-fill-a",
+        "broker_account_ref": {
+            "broker_id": "futu",
+            "external_account_id": "1001",
+            "environment": "REAL",
+        },
+    }
+    exec_b = {
+        "external_id_namespace": "futu.deal",
+        "external_execution_id": "r9-3-fill-b",
+        "broker_account_ref": {
+            "broker_id": "futu",
+            "external_account_id": "1001",
+            "environment": "REAL",
+        },
+    }
+    open_a = TradeEvent(
+        event_id="r9-3-open-a",
+        event_type="open",
+        event_time_ms=base_ts,
+        contract_key=key_a,
+        contracts=1,
+        price=2.5,
+        currency="USD",
+        multiplier=100,
+        source="opend_push",
+        raw_payload={
+            "side": "sell",
+            "execution_id": execution_identity_from_input(exec_a),
+            "execution_input": exec_a,
+        },
+    )
+    open_b = TradeEvent(
+        event_id="r9-3-open-b",
+        event_type="open",
+        event_time_ms=base_ts + 1000,
+        contract_key=key_b,
+        contracts=1,
+        price=2.0,
+        currency="USD",
+        multiplier=100,
+        source="opend_push",
+        raw_payload={
+            "side": "sell",
+            "strategy": "combo_yield",
+            "leg_role": "funding_put",
+            "strategy_group_id": "HIST-G",
+            "execution_id": execution_identity_from_input(exec_b),
+            "execution_input": exec_b,
+        },
+    )
+    lot_a = f"lot_{open_a.event_id}"
+    lot_b = f"lot_{open_b.event_id}"
+    empty_strategy = dict.fromkeys(POSITION_LOT_STRATEGY_PATCH_FIELDS)
+    before_a = dict(empty_strategy)
+    after_a = {**empty_strategy, "strategy": "sell_put"}
+    before_b = {
+        **empty_strategy,
+        "strategy": "combo_yield",
+        "leg_role": "funding_put",
+        "strategy_group_id": "HIST-G",
+    }
+    after_b = {**empty_strategy, "strategy": "sell_put"}
+    decision = {
+        "schema_version": "attribution_decision.v1",
+        "account": "lx",
+        "manual": True,
+        "request_id": "req-r9-3",
+        "actor": "operator",
+        "input_hash": "hash-r9-3",
+        "policy_version": "test-r9-3",
+        "branch_generations": {},
+        "conflict_event_ids": ["conflict-r9-3"],
+        "members": [
+            {
+                "execution_key": execution_identity_from_input(exec_a),
+                "open_event_id": open_a.event_id,
+                "lot_id": lot_a,
+                "proof_event_id": "r9-3-proof-a",
+                "before": before_a,
+                "after": after_a,
+            },
+            {
+                "execution_key": execution_identity_from_input(exec_b),
+                "open_event_id": open_b.event_id,
+                "lot_id": lot_b,
+                "proof_event_id": "r9-3-proof-b",
+                "before": before_b,
+                "after": after_b,
+            },
+        ],
+    }
+    proof_ts = base_ts + 10_000
+    proof_a = TradeEvent(
+        event_id="r9-3-proof-a",
+        event_type="adjust",
+        event_time_ms=proof_ts,
+        contract_key=key_a,
+        contracts=0,
+        price=0.0,
+        currency="USD",
+        multiplier=100,
+        source="trade_attribution",
+        target_lot_id=lot_a,
+        raw_payload={
+            "patch": after_a,
+            "actor": "operator",
+            "attribution_decision": decision,
+            "adjust_target_source_event_id": open_a.event_id,
+            "attribution_policy_version": "test-r9-3",
+            "attribution_request_id": "req-r9-3",
+            "attribution_origin": "manual",
+            "attribution_action": "ordinary",
+        },
+    )
+    proof_b = TradeEvent(
+        event_id="r9-3-proof-b",
+        event_type="adjust",
+        event_time_ms=proof_ts,
+        contract_key=key_b,
+        contracts=0,
+        price=0.0,
+        currency="USD",
+        multiplier=100,
+        source="trade_attribution",
+        target_lot_id=lot_b,
+        raw_payload={
+            "patch": after_b,
+            "actor": "operator",
+            "attribution_decision": decision,
+            "adjust_target_source_event_id": open_b.event_id,
+            "attribution_policy_version": "test-r9-3",
+            "attribution_request_id": "req-r9-3",
+            "attribution_origin": "manual",
+            "attribution_action": "ordinary",
+        },
+    )
+    for ev in (open_a, open_b, proof_a, proof_b):
+        assert persist_trade_event_object(repo, ev).created is True
+
+    # Confirm precondition: 4 events, proof is active, and lot B has cleared historical combo_yield/funding_put/HIST-G.
+    events_before = list(repo.list_trade_events())
+    assert len(events_before) == 4
+    accepted_before: set[str] = set()
+    strategy_before = lot_strategy_metadata_from_trade_events(
+        events_before,
+        accepted_proof_event_ids=accepted_before,
+    )
+    assert accepted_before == {"r9-3-proof-a", "r9-3-proof-b"}
+    assert strategy_before.get(lot_b, {}).get("strategy") == "sell_put"
+    assert not strategy_before.get(lot_b, {}).get("leg_role")
+    assert not strategy_before.get(lot_b, {}).get("strategy_group_id")
+
+    # Public persist_trade_event writes an ordinary CSP adjust on lot A EARLIER than the proof.
+    late_adj_a = _deal(
+        deal_id="r9-3-late-adj-a",
+        futu_account_id="1001",
+        symbol="NVDA",
+        option_type="put",
+        side="sell",
+        position_effect="adjust",
+        contracts=1,
+        price=2.5,
+        strike=95.0,
+        multiplier=100,
+        expiration_ymd="2026-09-18",
+        currency="USD",
+        trade_time_ms=base_ts + 5_000,
+        raw_payload={"target_lot_id": lot_a, "record_id": lot_a, "patch": {"strategy": "csp"}},
+    )
+    with pytest.raises(ValueError, match="strategy=combo_yield has been retired"):
+        persist_trade_event(repo, late_adj_a)
+
+    # Verify full rollback: event count stays 4, proof stays accepted, and lot B remains free of retired combo attribution.
+    events_after = list(repo.list_trade_events())
+    assert events_after == events_before
+    accepted_after: set[str] = set()
+    strategy_after = lot_strategy_metadata_from_trade_events(
+        events_after,
+        accepted_proof_event_ids=accepted_after,
+    )
+    assert accepted_after == {"r9-3-proof-a", "r9-3-proof-b"}
+    assert strategy_after.get(lot_b, {}).get("strategy") == "sell_put"
+    assert not strategy_after.get(lot_b, {}).get("leg_role")
+    assert not strategy_after.get(lot_b, {}).get("strategy_group_id")
+
+
+def test_r9_4_historical_same_group_exemption_rejects_in_batch_clear_then_restore_and_hidden_snapshot_retired_group(
+    tmp_path: Path,
+) -> None:
+    """R9-4: same-batch clear->restore of historical combo_yield:g1 and hidden combo_yield:g2 inside strategy_snapshot on ordinary/historical lots must be rejected with zero writes, while valid untouched redeclaration of historical g1 still succeeds."""
+    import pytest
+
+    from domain.domain.ledger.events import TradeEvent
+    from domain.domain.ledger.identity import ContractKey
+    from src.application.ledger.api import (
+        preview_manual_position_adjust,
+        record_manual_position_adjust,
+        record_normalized_trade_event,
+    )
+    from src.application.ledger.writer import (
+        persist_normalized_trade_events_atomically,
+        persist_trade_event_object,
+    )
+
+    repo = ledger_repository.SQLiteOptionPositionsRepository(tmp_path / "r9_4.sqlite3")
+    hist_key = ContractKey.from_values(
+        broker="富途", account="lx", underlying_symbol="9992.HK",
+        option_type="put", strike=100.0, expiration_ymd="2026-09-29",
+    )
+    ord_key = ContractKey.from_values(
+        broker="富途", account="lx", underlying_symbol="9992.HK",
+        option_type="put", strike=90.0, expiration_ymd="2026-09-29",
+    )
+    same_group = "combo_yield:9992.HK:g1"
+    hidden_group = "combo_yield:9992.HK:g2"
+    base_ts = 1_788_750_000_000
+
+    persist_trade_event_object(
+        repo,
+        TradeEvent(
+            event_id="r9-4-hist-open",
+            event_type="open",
+            event_time_ms=base_ts,
+            contract_key=hist_key,
+            contracts=1,
+            price=2.5,
+            currency="HKD",
+            multiplier=100,
+            source="opend_push",
+            raw_payload={
+                "side": "sell",
+                "strategy": "combo_yield",
+                "leg_role": "funding_put",
+                "strategy_group_id": same_group,
+                "strategy_snapshot": {"pair_intent_id": "A"},
+            },
+        ),
+    )
+    persist_trade_event_object(
+        repo,
+        TradeEvent(
+            event_id="r9-4-ord-open",
+            event_type="open",
+            event_time_ms=base_ts + 1000,
+            contract_key=ord_key,
+            contracts=1,
+            price=1.5,
+            currency="HKD",
+            multiplier=100,
+            source="opend_push",
+            raw_payload={"side": "sell", "strategy": "csp"},
+        ),
+    )
+    lots_by_strike = {float(lot["fields"]["contract_key"]["strike"]): lot for lot in repo.list_position_lots()}
+    hist_lot_id = lots_by_strike[100.0]["record_id"]
+    ord_lot_id = lots_by_strike[90.0]["record_id"]
+    hist_fields = dict(lots_by_strike[100.0]["fields"])
+    ord_fields = dict(lots_by_strike[90.0]["fields"])
+    events_before = list(repo.list_trade_events())
+
+    def _adj(deal_id: str, lot_id: str, strike: float, ts: int, patch: dict) -> NormalizedTradeDeal:
+        return _deal(
+            deal_id=deal_id,
+            futu_account_id="1001",
+            symbol="9992.HK",
+            option_type="put",
+            side="sell",
+            position_effect="adjust",
+            contracts=1,
+            price=2.5,
+            strike=strike,
+            multiplier=100,
+            expiration_ymd="2026-09-29",
+            currency="HKD",
+            trade_time_ms=ts,
+            raw_payload={"target_lot_id": lot_id, "record_id": lot_id, "patch": patch},
+        )
+
+    # 1. Historical g1 same-batch clear (T1) -> restore g1 (T2), in-order, out-of-order, full-clear, and same-ms MUST all be rejected with zero writes.
+    in_batch_restore_cases = [
+        [
+            _adj("r9-4-clear-1", hist_lot_id, 100.0, base_ts + 10_000, {"strategy_group_id": None}),
+            _adj("r9-4-restore-1", hist_lot_id, 100.0, base_ts + 20_000, {"strategy_group_id": same_group}),
+        ],
+        [
+            _adj("r9-4-restore-ooo", hist_lot_id, 100.0, base_ts + 20_000, {"strategy_group_id": same_group}),
+            _adj("r9-4-clear-ooo", hist_lot_id, 100.0, base_ts + 10_000, {"strategy_group_id": None}),
+        ],
+        [
+            _adj("r9-4-fullclear-1", hist_lot_id, 100.0, base_ts + 10_000, {"strategy": None, "leg_role": None, "strategy_group_id": None}),
+            _adj("r9-4-fullrestore-1", hist_lot_id, 100.0, base_ts + 20_000, {"strategy_group_id": same_group}),
+        ],
+        [
+            _adj("r9-4-samems-a-clear", hist_lot_id, 100.0, base_ts + 15_000, {"strategy_group_id": None}),
+            _adj("r9-4-samems-b-restore", hist_lot_id, 100.0, base_ts + 15_000, {"strategy_group_id": same_group}),
+        ],
+    ]
+    for bad_batch in in_batch_restore_cases:
+        with pytest.raises(ValueError, match="strategy=combo_yield has been retired"):
+            persist_normalized_trade_events_atomically(repo, bad_batch)
+    assert repo.list_trade_events() == events_before
+
+    # 2. Hidden retired group inside strategy_snapshot (masked by top-level wheel-ok / None / g1) MUST be rejected on normalized & manual surfaces with zero writes.
+    hidden_snapshot_cases = [
+        (ord_lot_id, 90.0, {"strategy_group_id": "wheel-ok", "strategy_snapshot": {"strategy_group_id": hidden_group}}),
+        (ord_lot_id, 90.0, {"strategy_group_id": None, "strategy_snapshot": {"strategy_group_id": hidden_group}}),
+        (ord_lot_id, 90.0, {"strategy_snapshot": {"strategy_group_id": hidden_group}}),
+        (ord_lot_id, 90.0, {"strategy_group_id": "wheel-ok", "strategy_snapshot": {"strategy_snapshot": {"strategy_group_id": hidden_group}}}),
+        (hist_lot_id, 100.0, {"strategy_group_id": same_group, "strategy_snapshot": {"strategy_group_id": hidden_group}}),
+        (hist_lot_id, 100.0, {"strategy_group_id": "wheel-ok", "strategy_snapshot": {"strategy_group_id": same_group}}),
+        (hist_lot_id, 100.0, {"strategy_group_id": None, "strategy_snapshot": {"strategy_group_id": same_group}}),
+    ]
+    for idx, (lot_id, strike, bad_patch) in enumerate(hidden_snapshot_cases):
+        bad_deal = _adj(f"r9-4-hidden-{idx}", lot_id, strike, base_ts + 30_000 + idx * 1000, bad_patch)
+        with pytest.raises(ValueError, match="strategy=combo_yield has been retired"):
+            record_normalized_trade_event(repo, bad_deal)
+        with pytest.raises(ValueError, match="strategy=combo_yield has been retired"):
+            persist_normalized_trade_events_atomically(repo, [bad_deal])
+
+    for lot_id, fields_arg, top_gid, snap_gid in (
+        (ord_lot_id, ord_fields, "wheel-ok", hidden_group),
+        (hist_lot_id, hist_fields, "wheel-ok", same_group),
+        (hist_lot_id, hist_fields, same_group, hidden_group),
+    ):
+        with pytest.raises(ValueError, match="strategy=combo_yield has been retired"):
+            preview_manual_position_adjust(
+                repo, lot_id=lot_id, contracts=None, strike=None,
+                expiration_ymd=None, premium_per_share=None, opened_at_ms=None,
+                strategy_group_id=top_gid, strategy_snapshot={"strategy_group_id": snap_gid},
+            )
+        with pytest.raises(ValueError, match="strategy=combo_yield has been retired"):
+            record_manual_position_adjust(
+                repo, lot_id=lot_id, fields=fields_arg,
+                strategy_group_id=top_gid, strategy_snapshot={"strategy_group_id": snap_gid},
+            )
+    assert repo.list_trade_events() == events_before
+
+    # 3. Legitimate redeclaration of untouched historical g1 (single, matching snapshot, and multi-event same-batch redeclare) MUST still pass.
+    assert record_normalized_trade_event(
+        repo,
+        _adj("r9-4-ok-single", hist_lot_id, 100.0, base_ts + 50_000, {"strategy_group_id": same_group}),
+    ).created is True
+    assert persist_normalized_trade_events_atomically(
+        repo,
+        [
+            _adj(
+                "r9-4-ok-batch-1",
+                hist_lot_id,
+                100.0,
+                base_ts + 60_000,
+                {"strategy_group_id": same_group, "strategy_snapshot": {"strategy_group_id": same_group, "pair_intent_id": "A"}},
+            ),
+            _adj("r9-4-ok-batch-2", hist_lot_id, 100.0, base_ts + 70_000, {"strategy_group_id": same_group}),
+        ],
+    )[0].created is True
