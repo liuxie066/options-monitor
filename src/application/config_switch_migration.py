@@ -7,6 +7,7 @@ import json
 from pathlib import Path
 from typing import Any
 
+from src.application.account_config import normalize_account_label
 from src.application.agent_tool_contracts import AgentToolError
 from src.application.config_authoring_transaction import config_source_sha256
 from src.application.config_defaults import default_config_sha256
@@ -84,13 +85,20 @@ def _validate_raw_retired_combo_fields(source: dict[str, Any], *, known_accounts
                     code="CONFIG_MIGRATION_CONFLICT",
                     message="trade_intake.combo_reconciliation must be an object",
                 )
-            unknown_keys = sorted(set(combo) - {"accounts", "default_mode"})
+            unknown_keys = sorted(
+                (key for key in combo if not isinstance(key, str) or key not in {"accounts", "default_mode"}),
+                key=lambda item: (type(item).__name__, str(item)),
+            )
             if unknown_keys:
+                formatted_unknown = ", ".join(
+                    key if isinstance(key, str) and key == key.strip() else repr(key)
+                    for key in unknown_keys
+                )
                 raise AgentToolError(
                     code="CONFIG_MIGRATION_CONFLICT",
                     message=(
                         "trade_intake.combo_reconciliation has unsupported keys: "
-                        + ", ".join(unknown_keys)
+                        + formatted_unknown
                     ),
                 )
             if "default_mode" in combo and not _is_strict_off_mode(combo["default_mode"]):
@@ -152,7 +160,21 @@ def migrate_switch_document(source: dict[str, Any]) -> tuple[dict[str, Any], lis
         changes.append({"path": path, "before": value, "action": "remove_inert_field"})
 
     accounts = section(doc, "accounts", "accounts")
-    known_accounts = {str(account).strip() for account in accounts if isinstance(account, str) and str(account).strip()}
+    known_accounts: set[str] = set()
+    for raw_account in accounts:
+        try:
+            normalized_account = normalize_account_label(raw_account)
+        except ValueError as exc:
+            raise AgentToolError(
+                code="CONFIG_ERROR",
+                message=f"accounts.<key> is not a valid account label: {exc}",
+            ) from exc
+        if normalized_account in known_accounts:
+            raise AgentToolError(
+                code="CONFIG_ERROR",
+                message=f"duplicate account after normalization: {normalized_account}",
+            )
+        known_accounts.add(normalized_account)
     _validate_raw_retired_combo_fields(source, known_accounts=known_accounts)
 
     if "assistant" in doc:

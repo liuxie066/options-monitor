@@ -123,6 +123,10 @@ from src.application.ledger.writer import (
     record_lifecycle_evidence_issue_atomically,
     rebuild_position_lots_from_trade_events,
 )
+from src.application.ledger.writer_common import (
+    reject_retired_combo_yield_manual_write,
+    strip_retired_combo_yield_attribution,
+)
 from src.application.ledger.lifecycle import persist_assignment_events, persist_exercise_events, persist_expire_close_events
 
 
@@ -217,6 +221,11 @@ def persist_manual_open_event_with_ledger(
             duplicate_checked_before_write=True,
         )
 
+    reject_retired_combo_yield_manual_write(
+        action="manual open",
+        strategy_snapshot=strategy_snapshot,
+        strategy_payload=fields,
+    )
     ledger_preflight = _preflight_open_event(
         repo,
         event=event,
@@ -747,6 +756,12 @@ def preview_manual_position_open(
             opened_at_ms=resolved_opened_at_ms,
             strategy_snapshot=strategy_snapshot,
             request_id=request_id,
+        )
+    else:
+        reject_retired_combo_yield_manual_write(
+            action="manual open",
+            strategy_snapshot=strategy_snapshot,
+            strategy_payload=fields,
         )
     return ManualOpenPreviewResult(fields=fields, ledger_preflight=ledger_preflight)
 
@@ -1961,6 +1976,12 @@ def preview_manual_position_adjust(
     strategy_group_id: str | None = None,
     strategy_snapshot: dict[str, Any] | None = None,
 ) -> ManualAdjustPreviewResult:
+    reject_retired_combo_yield_manual_write(
+        action="manual adjust",
+        strategy=strategy,
+        strategy_group_id=strategy_group_id,
+        strategy_snapshot=strategy_snapshot,
+    )
     fields = repo.get_record_fields(lot_id)
     ledger_preflight = preflight_manual_adjust(
         repo,
@@ -2081,7 +2102,10 @@ def preview_broker_trade_open(deal: Any) -> BrokerTradeOpenPreviewResult:
         "opened_at_ms": getattr(deal, "trade_time_ms", None),
     }
     fields = build_position_lot_fields(**command)
-    fields.update(strategy_metadata_fields_from_payload(getattr(deal, "raw_payload", None)))
+    sanitized_raw_payload = strip_retired_combo_yield_attribution(
+        getattr(deal, "raw_payload", None)
+    )
+    fields.update(strategy_metadata_fields_from_payload(sanitized_raw_payload))
     return BrokerTradeOpenPreviewResult(command=command, fields=fields)
 
 

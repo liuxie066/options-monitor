@@ -4443,7 +4443,15 @@ def test_scan_summary_rows_normalizes_account_labels() -> None:
     )
 
     assert summary["account_counts"] == {"lx": 2}
+    assert summary["strategy_counts"] == {"sell_put": 1, "sell_call": 1}
+    assert "combo_yield" not in summary["strategy_counts"]
     assert [item["account"] for item in summary["top_candidates"]] == ["lx", "lx"]
+
+    hist_summary = scan_summary_rows(
+        [{"account": "lx", "symbol": "NVDA", "side": "combo_yield", "net_income": 200}],
+        as_float=lambda value: float(value) if value not in (None, "") else None,
+    )
+    assert hist_summary["strategy_counts"]["combo_yield"] == 1
 
 
 def test_scan_opportunities_returns_summary_fields(monkeypatch, tmp_path: Path) -> None:
@@ -4745,6 +4753,50 @@ def test_symbol_config_read_validates_strategy_field_prefix(
         assert response["data"]["strategy"] == expected_strategy
         assert response["data"]["path"] == f"{expected_strategy}.min_strike"
         assert response["data"]["value"] == expected_value
+
+
+def test_symbol_config_read_rejects_retired_chinese_and_english_combo_aliases(tmp_path: Path) -> None:
+    from src.application.agent_tool_contracts import AgentToolError
+    from src.application.agent_tools.config import _symbol_config_read_tool
+
+    cfg = _minimal_cfg()
+    cfg["symbols"][0]["sell_put"] = {"enabled": True, "min_strike": 100, "max_strike": 130}
+    cfg["symbols"][0]["sell_call"] = {"enabled": True, "min_strike": 190}
+    config_path = tmp_path / "config.us.json"
+    config_path.write_text(json.dumps(cfg), encoding="utf-8")
+
+    # Direct handler must explicitly reject retired Chinese and English aliases (both with and without field),
+    # never falling through to return sell_put.max_strike.
+    for payload in (
+        {"config_path": str(config_path), "symbol": "NVDA", "strategy": "收益增强", "field": "max_strike"},
+        {"config_path": str(config_path), "symbol": "NVDA", "strategy": "收益增强"},
+        {"config_path": str(config_path), "symbol": "NVDA", "strategy": "组合收益", "field": "max_strike"},
+        {"config_path": str(config_path), "symbol": "NVDA", "strategy": "ye", "field": "max_strike"},
+        {"config_path": str(config_path), "symbol": "NVDA", "field": "收益增强.max_strike"},
+        {"config_path": str(config_path), "symbol": "NVDA", "strategy": "combo_yield", "field": "max_strike"},
+    ):
+        with pytest.raises(AgentToolError) as exc_info:
+            _symbol_config_read_tool(payload)
+        assert exc_info.value.code == "INPUT_ERROR", payload
+        assert "retired" in exc_info.value.message.lower(), (payload, exc_info.value.message)
+
+    # Tool gateway also rejects retired Chinese field prefix without falling back.
+    prefix_resp = run_tool(
+        "symbol_config_read",
+        {"config_path": str(config_path), "symbol": "NVDA", "field": "收益增强.max_strike"},
+    )
+    assert prefix_resp["ok"] is False, prefix_resp
+    assert prefix_resp["error"]["code"] == "INPUT_ERROR"
+    assert "retired" in prefix_resp["error"]["message"].lower()
+
+    # Truly omitting strategy still finds unique field match on sell_put.
+    omitted = run_tool(
+        "symbol_config_read",
+        {"config_path": str(config_path), "symbol": "NVDA", "field": "max_strike"},
+    )
+    assert omitted["ok"] is True, omitted
+    assert omitted["data"]["strategy"] == "sell_put"
+    assert omitted["data"]["value"] == 130
 
 
 def test_symbol_config_read_routes_to_calibrated_symbol_market(monkeypatch, tmp_path: Path) -> None:

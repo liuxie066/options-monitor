@@ -632,17 +632,36 @@ def _normalize_strategy_and_field(raw_strategy: Any, raw_field: Any) -> tuple[st
     return strategy, None
 
 
+_RETIRED_STRATEGY_ALIASES = frozenset(
+    {
+        "yield enhancement",
+        "yield_enhancement",
+        "combo yield",
+        "combo_yield",
+        "ye",
+        "收益增强",
+        "组合收益",
+    }
+)
+
+
 def _normalize_strategy(raw: Any) -> str | None:
     value = str(raw or "").strip()
     if not value:
         return None
     key = value.replace("-", "_").lower()
-    if key in {"yield enhancement", "yield_enhancement", "combo yield", "combo_yield"}:
+    spaced_key = key.replace("_", " ")
+    if (
+        value in _RETIRED_STRATEGY_ALIASES
+        or key in _RETIRED_STRATEGY_ALIASES
+        or spaced_key in _RETIRED_STRATEGY_ALIASES
+    ):
+        label = key if key in _RETIRED_STRATEGY_ALIASES else value
         raise AgentToolError(
             code="INPUT_ERROR",
-            message=f"{key} has been retired",
+            message=f"{label} has been retired",
         )
-    return _STRATEGY_ALIASES.get(value) or _STRATEGY_ALIASES.get(key) or _STRATEGY_ALIASES.get(key.replace("_", " "))
+    return _STRATEGY_ALIASES.get(value) or _STRATEGY_ALIASES.get(key) or _STRATEGY_ALIASES.get(spaced_key)
 
 
 def _split_strategy_field(raw: str) -> tuple[str | None, str]:

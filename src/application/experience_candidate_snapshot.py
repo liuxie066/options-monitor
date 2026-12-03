@@ -53,6 +53,7 @@ EXPERIENCE_OWNER_FILES = {
     "sp_lc": "combo_yield_candidate_snapshot.json",
     "cc_lp": "cc_lp_candidate_snapshot.json",
 }
+ACTIVE_EXPERIENCE_CANDIDATE_OWNERS = frozenset({"opening"})
 _FORBIDDEN_AUTHORITY_KEYS = frozenset(
     {"physical_account", "futu_account_id", "cash_by_currency"}
 )
@@ -281,6 +282,10 @@ def seal_experience_candidate_owner(
     market_norm = required_text(market, "market").upper()
     if owner not in EXPERIENCE_OWNER_FILES:
         raise ExperienceCandidateSnapshotError("experience owner is invalid")
+    if owner not in ACTIVE_EXPERIENCE_CANDIDATE_OWNERS:
+        raise ExperienceCandidateSnapshotError(
+            f"experience owner has been retired for new writes: {owner}"
+        )
     try:
         schema = current_candidate_owner_schema(owner)
     except CandidateSnapshotContractError as exc:

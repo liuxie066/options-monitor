@@ -531,34 +531,23 @@ def test_experience_owner_writer_rejects_caller_selected_schema(
     ).exists()
 
 
-@pytest.mark.parametrize(
-    ("owner", "strategy_mode", "expected_schema"),
-    [
-        ("opening", "put", "opening_candidate_snapshot.v3"),
-        ("sp_lc", "combo_yield", "combo_yield_candidate_snapshot.v4"),
-        ("cc_lp", "combo_yield", "cc_lp_candidate_snapshot.v4"),
-    ],
-)
-def test_experience_owner_writer_uses_current_schema_for_every_owner(
+def test_experience_owner_writer_uses_current_schema_for_active_owner(
     tmp_path: Path,
-    owner: str,
-    strategy_mode: str,
-    expected_schema: str,
 ) -> None:
     payload = seal_experience_candidate_owner(
         base=tmp_path,
         run_id=RUN_ID,
         account=ACCOUNT,
         market="US",
-        owner=owner,
+        owner="opening",
         account_config_sha256=CONFIG_HASH,
         strategy_policy_sha256=POLICY_HASH,
         dependencies=_dependency_rows(tmp_path),
         scan_statuses=[
             {
                 "symbol": "DEMO",
-                "strategy_mode": strategy_mode,
-                "owner": owner,
+                "strategy_mode": "put",
+                "owner": "opening",
                 "status": "completed",
                 "candidate_count": 0,
             }
@@ -568,7 +557,47 @@ def test_experience_owner_writer_uses_current_schema_for_every_owner(
         run_mode=experience_fields(DISPLAY_NAME),
     )
 
-    assert payload["schema_version"] == expected_schema
+    assert payload["schema_version"] == "opening_candidate_snapshot.v3"
+
+
+@pytest.mark.parametrize(
+    ("owner", "filename"),
+    [
+        ("sp_lc", "combo_yield_candidate_snapshot.json"),
+        ("cc_lp", "cc_lp_candidate_snapshot.json"),
+    ],
+)
+def test_experience_owner_writer_rejects_retired_combo_owners_without_creating_files(
+    tmp_path: Path,
+    owner: str,
+    filename: str,
+) -> None:
+    with pytest.raises(ExperienceCandidateSnapshotError, match="retired"):
+        seal_experience_candidate_owner(
+            base=tmp_path,
+            run_id=RUN_ID,
+            account=ACCOUNT,
+            market="US",
+            owner=owner,
+            account_config_sha256=CONFIG_HASH,
+            strategy_policy_sha256=POLICY_HASH,
+            dependencies=_dependency_rows(tmp_path),
+            scan_statuses=[
+                {
+                    "symbol": "DEMO",
+                    "strategy_mode": "combo_yield",
+                    "owner": owner,
+                    "status": "completed",
+                    "candidate_count": 0,
+                }
+            ],
+            selected_candidates=[],
+            evidence={},
+            run_mode=experience_fields(DISPLAY_NAME),
+        )
+
+    target = tmp_path / "output_runs" / RUN_ID / "accounts" / ACCOUNT / "state" / filename
+    assert not target.exists()
 
 
 def test_experience_bundle_rejects_owner_identity_rebinding(tmp_path: Path) -> None:

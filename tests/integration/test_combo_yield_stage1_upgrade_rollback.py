@@ -1,11 +1,13 @@
 """Isolated dual-market + Bot service_upgrade / rollback / verify tests for combo_yield Stage 1 transition."""
 from __future__ import annotations
 
+import io
 import json
 import os
 from pathlib import Path
 import subprocess
 import sys
+import tarfile
 from typing import Any
 
 import pytest
@@ -16,38 +18,85 @@ from src.application.config_switch_migration import migrate_yaml_switches
 
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
+OLD_BASELINE_COMMIT = "854a4b1232bd8c9bd159eea4adc78229275bd7fb"
 OLD_VERSION = "4.6.83"
 TARGET_VERSION = "4.6.84"
+_EXPORT_PATHS = ("VERSION", "src", "domain", "configs", "scripts", "plugins")
 
 
-def _make_isolated_release(releases_root: Path, version: str) -> Path:
-    """Create a lightweight isolated release dir pointing at real source code with an isolated VERSION."""
-    rel = releases_root / version
-    rel.mkdir(parents=True, exist_ok=True)
-    (rel / "VERSION").write_text(f"{version}\n", encoding="utf-8")
-    for name in ("src", "domain", "configs", "scripts", "plugins"):
-        target = REPO_ROOT / name
-        if target.exists():
-            os.symlink(target, rel / name)
-    # Create an executable ./om wrapper that invokes the real CLI bound to this isolated release dir.
+def _write_isolated_om_wrapper(rel: Path, *, is_archived: bool) -> None:
+    """Create an executable ./om wrapper bound strictly to this release's own code and config tree."""
     om_bin = rel / "om"
+    isolation_block = (
+        f"repo_root = Path({str(REPO_ROOT.resolve())!r}).resolve()\n"
+        "sys.path = [p for p in sys.path if Path(p or '.').resolve() != repo_root]\n"
+        "sys.path.insert(0, str(release_dir))\n"
+        "from src.application import runtime_paths\n"
+        "from src.interfaces.cli import main as cli_main\n"
+        "loaded_path = Path(runtime_paths.__file__).resolve()\n"
+        "if not loaded_path.is_relative_to(release_dir):\n"
+        "    raise RuntimeError(f'release isolation violated: {loaded_path} not under {release_dir}')\n"
+        if is_archived
+        else (
+            "sys.path.insert(0, str(release_dir))\n"
+            "from src.application import runtime_paths\n"
+            "from src.interfaces.cli import main as cli_main\n"
+        )
+    )
     om_bin.write_text(
         f"#!{sys.executable}\n"
         "from pathlib import Path\n"
         "import sys\n"
-        "from src.application import runtime_paths\n"
-        "from src.interfaces.cli import main as cli_main\n"
-        f"release_dir = Path({str(rel)!r}).resolve()\n"
+        f"release_dir = Path({str(rel.resolve())!r}).resolve()\n"
+        f"{isolation_block}"
         "runtime_paths.repo_base = lambda: release_dir\n"
         "cli_main.repo_base = lambda: release_dir\n"
         "raise SystemExit(cli_main.main(sys.argv[1:]))\n",
         encoding="utf-8",
     )
     om_bin.chmod(0o755)
+
+
+def _export_git_commit_release(releases_root: Path, *, commit: str, version: str) -> Path:
+    """Export the real historical release source tree and default configs from a fixed git commit offline."""
+    rel = releases_root / version
+    rel.mkdir(parents=True, exist_ok=True)
+    archive = subprocess.run(
+        ["git", "-C", str(REPO_ROOT), "archive", "--format=tar", commit, *_EXPORT_PATHS],
+        capture_output=True,
+        check=True,
+        timeout=60,
+    )
+    with tarfile.open(fileobj=io.BytesIO(archive.stdout), mode="r:") as tar:
+        tar.extractall(path=rel, filter="data")
+    actual_version = (rel / "VERSION").read_text(encoding="utf-8").strip()
+    assert actual_version == version, f"expected {version} at {commit}, got {actual_version}"
+    _write_isolated_om_wrapper(rel, is_archived=True)
     return rel
 
 
-def _real_run_cmd(cmd: list[str], *, cwd: Path | None = None, timeout: int = 120, **kwargs: Any) -> subprocess.CompletedProcess[str]:
+def _make_current_release(releases_root: Path, *, version: str) -> Path:
+    """Create an isolated target release directory pointing at the current working tree source."""
+    rel = releases_root / version
+    rel.mkdir(parents=True, exist_ok=True)
+    (rel / "VERSION").write_text(f"{version}\n", encoding="utf-8")
+    for name in _EXPORT_PATHS:
+        if name == "VERSION":
+            continue
+        target = REPO_ROOT / name
+        if target.exists():
+            os.symlink(target, rel / name)
+    _write_isolated_om_wrapper(rel, is_archived=False)
+    return rel
+
+
+def _real_run_cmd(
+    cmd: list[str],
+    *,
+    cwd: Path | None = None,
+    timeout: int = 120,
+    **kwargs: Any,
+) -> subprocess.CompletedProcess[str]:
     env = dict(os.environ)
     if cwd is not None:
         env["PYTHONPATH"] = str(cwd)
@@ -59,6 +108,31 @@ def _real_run_cmd(cmd: list[str], *, cwd: Path | None = None, timeout: int = 120
         timeout=timeout,
         env=env,
     )
+
+
+def _run_release_verify_subprocess(*, release_dir: Path, current_link: Path, runtime_root: Path) -> dict[str, Any]:
+    """Execute service_upgrade_verify using the exact Python code inside release_dir."""
+    script = (
+        "import json, sys\n"
+        "from pathlib import Path\n"
+        f"release_dir = Path({str(release_dir.resolve())!r}).resolve()\n"
+        f"repo_root = Path({str(REPO_ROOT.resolve())!r}).resolve()\n"
+        "if release_dir != repo_root:\n"
+        "    sys.path = [p for p in sys.path if Path(p or '.').resolve() != repo_root]\n"
+        "sys.path.insert(0, str(release_dir))\n"
+        "from src.application import service_upgrade as su\n"
+        "loaded = Path(su.__file__).resolve()\n"
+        "assert loaded.is_relative_to(release_dir), f'wrong module loaded: {loaded}'\n"
+        "res = su.service_upgrade_verify(\n"
+        f"    repo_root=Path({str(current_link)!r}),\n"
+        f"    runtime_root=Path({str(runtime_root)!r}),\n"
+        "    check_latest=False,\n"
+        ")\n"
+        "print(json.dumps(res, ensure_ascii=False))\n"
+    )
+    proc = _real_run_cmd([sys.executable, "-c", script], cwd=release_dir)
+    assert proc.returncode == 0, f"verify subprocess failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    return json.loads(proc.stdout)
 
 
 def _inert_stage1_yaml() -> dict[str, Any]:
@@ -107,8 +181,12 @@ def _inert_stage1_yaml() -> dict[str, Any]:
 
 def _seed_isolated_install(tmp_path: Path, *, yaml_doc: dict[str, Any]) -> dict[str, Path]:
     releases = tmp_path / "releases"
-    old_release = _make_isolated_release(releases, OLD_VERSION)
-    new_release = _make_isolated_release(releases, TARGET_VERSION)
+    old_release = _export_git_commit_release(
+        releases,
+        commit=OLD_BASELINE_COMMIT,
+        version=OLD_VERSION,
+    )
+    new_release = _make_current_release(releases, version=TARGET_VERSION)
     current_link = tmp_path / "current"
     os.symlink(old_release, current_link)
 
@@ -128,7 +206,7 @@ def _seed_isolated_install(tmp_path: Path, *, yaml_doc: dict[str, Any]) -> dict[
                 {
                     "accounts": ["lx"],
                     "symbols": [{"symbol": sym, "combo_yield": {"enabled": False}}],
-                    "_generated": {"source_format": "yaml", "version": "4.6.83", "market": market},
+                    "_generated": {"source_format": "yaml", "version": OLD_VERSION, "market": market},
                 },
                 ensure_ascii=False,
             )
@@ -172,7 +250,15 @@ def test_stage1_dual_market_and_bot_upgrade_verify_then_migrate_and_rollback(tmp
     env = _seed_isolated_install(tmp_path, yaml_doc=_inert_stage1_yaml())
     operations: list[dict[str, Any]] = []
 
-    # 1. pre_switch staged rebuild & validate for us, hk, and Bot against target release.
+    # Sanity-check that old_release is genuinely v4.6.83 (854a4b123) with legacy combo_yield defaults,
+    # while new_release has retired combo_yield defaults.
+    old_system = json.loads((env["old_release"] / "configs" / "system.json").read_text(encoding="utf-8"))
+    new_system = json.loads((env["new_release"] / "configs" / "system.json").read_text(encoding="utf-8"))
+    for market in ("us", "hk"):
+        assert "combo_yield" in old_system["markets"][market]["symbol_defaults"]
+        assert "combo_yield" not in new_system["markets"][market]["symbol_defaults"]
+
+    # 1. pre_switch staged rebuild & validate for us, hk, and Bot against target (new) release.
     prepared = upgrade._prepare_runtime_configs_for_release(
         previous_dir=env["old_release"],
         target_dir=env["new_release"],
@@ -204,6 +290,7 @@ def test_stage1_dual_market_and_bot_upgrade_verify_then_migrate_and_rollback(tmp
         check_latest=False,
     )
     assert verify["ok"] is True
+    assert verify["version"]["current"] == TARGET_VERSION
     for market in ("us", "hk"):
         assert verify["config"][market]["ok"] is True
         assert verify["config"][market]["identity_ok"] is True
@@ -246,7 +333,8 @@ def test_stage1_dual_market_and_bot_upgrade_verify_then_migrate_and_rollback(tmp
     assert "combo_yield" not in migrated_yaml["markets"]["us"]["overrides"]["NVDA"]
     assert "combo_yield" not in migrated_yaml["markets"]["hk"]["overrides"]["0700.HK"]
 
-    # 5. Rollback to v4.6.83 using the cleaned config.yaml: pre_switch rebuild -> switch -> commit -> post_switch -> verify.
+    # 5. Rollback to REAL v4.6.83 (854a4b123) using the cleaned config.yaml:
+    #    pre_switch rebuild (old parser + old system.json) -> switch -> commit -> post_switch -> old verify.
     rb_ops: list[dict[str, Any]] = []
     rb_prepared = upgrade._prepare_runtime_configs_for_release(
         previous_dir=env["new_release"],
@@ -268,22 +356,52 @@ def test_stage1_dual_market_and_bot_upgrade_verify_then_migrate_and_rollback(tmp
     )
     assert len(rb_post) == 2
     assert {item["market"] for item in rb_post} == {"us", "hk"}
-    rb_verify = upgrade.service_upgrade_verify(
-        repo_root=env["current"],
+
+    # Verify BOTH via current verify AND via the real archived v4.6.83 verify implementation.
+    rb_verify_old = _run_release_verify_subprocess(
+        release_dir=env["old_release"],
+        current_link=env["current"],
         runtime_root=env["runtime"],
-        check_latest=False,
     )
-    assert rb_verify["ok"] is True
-    assert rb_verify["version"]["current"] == "4.6.83"
+    assert rb_verify_old["ok"] is True, rb_verify_old
+    assert rb_verify_old["version"]["current"] == OLD_VERSION
     for market in ("us", "hk"):
-        assert rb_verify["config"][market]["identity_ok"] is True
-        assert rb_verify["config"][market]["freshness_ok"] is True
-        assert rb_verify["config"][market]["version_ok"] is True
+        assert rb_verify_old["config"][market]["ok"] is True
+        assert rb_verify_old["config"][market]["identity_ok"] is True
+        assert rb_verify_old["config"][market]["freshness_ok"] is True
+        assert rb_verify_old["config"][market]["version_ok"] is True
+        # Prove the real v4.6.83 parser + v4.6.83 configs/system.json rebuilt the runtime JSONs:
+        # v4.6.83 injects legacy combo_yield defaults onto each symbol even when cleaned config.yaml omits them.
+        rebuilt_old = json.loads((env["runtime"] / f"config.{market}.json").read_text(encoding="utf-8"))
+        assert rebuilt_old["symbols"]
+        for sym_cfg in rebuilt_old["symbols"]:
+            assert isinstance(sym_cfg.get("combo_yield"), dict), sym_cfg
+            assert sym_cfg["combo_yield"].get("enabled") is False
+            assert sym_cfg["combo_yield"].get("structure_mode") == "same_expiry_pair"
+            assert sym_cfg["combo_yield"].get("variant") == "sp_lc"
 
 
-def test_stage1_upgrade_blocks_active_combo_yield_in_pre_switch_with_zero_live_mutation(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    "mutate_yaml",
+    [
+        pytest.param(
+            lambda doc: doc["markets"]["us"]["overrides"]["NVDA"].__setitem__("combo_yield", True),
+            id="active_combo_yield",
+        ),
+        pytest.param(
+            lambda doc: doc["trade_intake"].__setitem__(
+                "combo_reconciliation", {"accounts ": {"lx": "auto"}}
+            ),
+            id="trailing_space_accounts_key",
+        ),
+    ],
+)
+def test_stage1_upgrade_blocks_active_or_malformed_combo_config_in_pre_switch_with_zero_live_mutation(
+    tmp_path: Path,
+    mutate_yaml: Any,
+) -> None:
     bad_yaml = _inert_stage1_yaml()
-    bad_yaml["markets"]["us"]["overrides"]["NVDA"]["combo_yield"] = True
+    mutate_yaml(bad_yaml)
     env = _seed_isolated_install(tmp_path, yaml_doc=bad_yaml)
     before_us = env["us_live"].read_bytes()
     before_hk = env["hk_live"].read_bytes()

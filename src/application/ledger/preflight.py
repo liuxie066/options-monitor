@@ -36,6 +36,10 @@ from src.application.ledger.position_projection_runtime import (
 )
 from src.application.ledger.publisher import PublishedPositionLotProjection
 from src.application.ledger.results import LedgerPreflightResult, ManualAdjustPreflightResult
+from src.application.ledger.writer_common import (
+    reject_retired_combo_yield_manual_write,
+    strip_retired_combo_yield_attribution,
+)
 
 
 def preflight_manual_open(
@@ -103,6 +107,11 @@ def preflight_manual_open(
                 fields=fields,
             )
         return _duplicate_open_preflight(event=event, result=duplicate)
+    reject_retired_combo_yield_manual_write(
+        action="manual open",
+        strategy_snapshot=strategy_snapshot,
+        strategy_payload=fields,
+    )
     return _preflight_open_event(
         repo,
         event=event,
@@ -833,6 +842,12 @@ def _build_lot_adjust_preflight_candidate(
     strategy_snapshot: dict[str, Any] | None = None,
 ) -> tuple[ManualAdjustPreflightResult, TradeEvent]:
     resolved_lot_id = str(lot_id or "").strip()
+    reject_retired_combo_yield_manual_write(
+        action="manual adjust",
+        strategy=strategy,
+        strategy_group_id=strategy_group_id,
+        strategy_snapshot=strategy_snapshot,
+    )
     if not resolved_lot_id:
         raise LedgerPreflightError("record_id_required", f"{operation_label} ledger preflight requires record_id")
 
@@ -1128,7 +1143,7 @@ def _manual_open_ledger_inputs(
 
 def _trade_open_ledger_inputs(deal: Any) -> tuple[Any, dict[str, Any], TradeEvent]:
     event_time_ms = int(getattr(deal, "trade_time_ms", None) or now_ms())
-    raw_payload = strip_retired_strategy_metadata(
+    raw_payload = strip_retired_combo_yield_attribution(
         dict(getattr(deal, "raw_payload", {}) or {})
     )
     raw_payload.pop("fields", None)

@@ -319,13 +319,67 @@ def test_combo_historical_membership(tmp_path, kind, explicit, history, equal, e
     full = project_resumable_trade_events([*events, _event(candidate)])
     valid = equal and history != "closed_pair"
     assert full.eligible is valid
-    expected_msg = (
-        "combo_yield has been retired"
-        if valid
-        else "manual open ledger preflight rejected"
-    )
-    with pytest.raises(ValueError, match=expected_msg):
+    with pytest.raises(ValueError, match="combo_yield has been retired"):
+        api.preview_manual_position_open(repo, **candidate)
+    with pytest.raises(ValueError, match="combo_yield has been retired"):
         api.record_manual_position_open(repo, **candidate)
+
+
+def test_manual_open_and_adjust_preview_match_commit_retired_combo_admission(tmp_path) -> None:
+    repo = _repo(tmp_path, "empty_off")
+    # 1. New manual open preview & commit both reject retired combo_yield / aliases / group IDs.
+    for bad_snapshot in (
+        {"strategy": "combo_yield"},
+        {"strategy": "ye"},
+        {"strategy": "combo-yield"},
+        {"strategy": "收益增强"},
+        {"strategy_group_id": "combo_yield:synthetic648:new", "leg_role": "funding_put"},
+    ):
+        req = _input("new-retired-open", strategy_snapshot=bad_snapshot)
+        with pytest.raises(ValueError, match="combo_yield has been retired"):
+            api.preview_manual_position_open(repo, **req)
+        with pytest.raises(ValueError, match="combo_yield has been retired"):
+            api.preview_manual_position_open(None, **req)
+        with pytest.raises(ValueError, match="combo_yield has been retired"):
+            preflight_manual_open(repo, **req)
+        with pytest.raises(ValueError, match="combo_yield has been retired"):
+            api.record_manual_position_open(repo, **req)
+
+    # 2. Existing historical combo_yield manual open request still allows idempotent preview & commit readback.
+    hist_req = _input("hist-combo-req-1", strategy_snapshot=_combo("funding_put", True))
+    hist_event = _event(hist_req)
+    persist_trade_event_object(repo, hist_event)
+    dup_preview = api.preview_manual_position_open(repo, **hist_req)
+    assert dup_preview.ledger_preflight is not None
+    assert dup_preview.ledger_preflight.status == "duplicate"
+    dup_commit = api.record_manual_position_open(repo, **hist_req)
+    assert dup_commit.result.created is False
+
+    # 3. Manual adjust preview & commit both reject retired combo_yield / aliases / group IDs on an active lot.
+    open_res = api.record_manual_position_open(repo, **_input("ordinary-open-1"))
+    lot_id = open_res.result.lot_id
+    assert lot_id
+    for bad_adjust in (
+        {"strategy": "combo_yield"},
+        {"strategy": "ye"},
+        {"strategy": "combo-yield"},
+        {"strategy": "收益增强"},
+        {"strategy_group_id": "combo_yield:synthetic648:adj"},
+        {"strategy_snapshot": {"strategy": "ye"}},
+    ):
+        with pytest.raises(ValueError, match="combo_yield has been retired"):
+            api.preview_manual_position_adjust(
+                repo,
+                lot_id=lot_id,
+                contracts=None,
+                strike=None,
+                expiration_ymd=None,
+                premium_per_share=None,
+                opened_at_ms=None,
+                **bad_adjust,
+            )
+        with pytest.raises(ValueError, match="combo_yield has been retired"):
+            api.record_manual_position_adjust(repo, lot_id=lot_id, **bad_adjust)
 
 
 @pytest.mark.parametrize("metadata", [None, {"strategy_group_id": "ordinary", "leg_role": "funding_put"}])

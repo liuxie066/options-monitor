@@ -36,6 +36,8 @@ from domain.domain.lifecycle_allocation import (
 
 from domain.domain.option_position_identity import normalize_broker, normalize_currency
 
+from domain.domain.strategy_vocab import STRATEGY_COMBO_YIELD, canonical_strategy_id
+
 from domain.domain.option_lifecycle import (
     build_lifecycle_case,
     expiration_observation_start_ms,
@@ -183,6 +185,121 @@ _ACTUAL_FEE_RAW_SOURCE_KEYS = (
     "broker_payload",
     "deal",
 )
+
+_RETIRED_COMBO_GROUP_PREFIXES = ("combo_yield:", "combo:", "combo-yield:")
+_RETIRED_COMBO_STRATEGY_LABELS = frozenset({"收益增强", "组合收益"})
+_RETIRED_COMBO_LEG_ROLES = frozenset({"funding_put", "participation_call", "enhancement_call"})
+_RETIRED_COMBO_ATTRIBUTION_KEYS = (
+    "leg_role",
+    "strategy_group_id",
+    "structure_mode",
+    "expiry_structure",
+    "pair_intent_id",
+)
+
+
+def is_retired_combo_strategy(value: Any) -> bool:
+    if value is None:
+        return False
+    text = str(value).strip()
+    if not text:
+        return False
+    return (
+        canonical_strategy_id(text) == STRATEGY_COMBO_YIELD
+        or text in _RETIRED_COMBO_STRATEGY_LABELS
+    )
+
+
+def is_retired_combo_group_id(value: Any) -> bool:
+    text = str(value or "").strip().lower()
+    return text.startswith(_RETIRED_COMBO_GROUP_PREFIXES)
+
+
+def _is_retired_combo_leg_role(value: Any) -> bool:
+    return str(value or "").strip().lower() in _RETIRED_COMBO_LEG_ROLES
+
+
+def _has_retired_combo_attribution(mapping: Mapping[str, Any]) -> bool:
+    return (
+        is_retired_combo_strategy(mapping.get("strategy"))
+        or is_retired_combo_group_id(mapping.get("strategy_group_id"))
+        or _is_retired_combo_leg_role(mapping.get("leg_role"))
+    )
+
+
+def payload_has_retired_combo_attribution(payload: Mapping[str, Any] | None) -> bool:
+    if not isinstance(payload, Mapping):
+        return False
+    if _has_retired_combo_attribution(payload):
+        return True
+    snapshot = payload.get("strategy_snapshot")
+    return isinstance(snapshot, Mapping) and _has_retired_combo_attribution(snapshot)
+
+
+def strip_retired_combo_yield_attribution(payload: Mapping[str, Any] | None) -> dict[str, Any]:
+    """Strip retired combo_yield attribution from new broker open payloads while preserving economics."""
+
+    out = strip_retired_strategy_metadata(dict(payload or {}))
+    snapshot = out.get("strategy_snapshot")
+    snapshot_dict = dict(snapshot) if isinstance(snapshot, Mapping) else None
+    top_retired = _has_retired_combo_attribution(out)
+    snap_retired = (
+        _has_retired_combo_attribution(snapshot_dict)
+        if snapshot_dict is not None
+        else False
+    )
+    if top_retired or snap_retired:
+        if is_retired_combo_strategy(out.get("strategy")):
+            out.pop("strategy", None)
+        top_has_active_strategy = bool(str(out.get("strategy") or "").strip())
+        if top_retired or not top_has_active_strategy:
+            for key in _RETIRED_COMBO_ATTRIBUTION_KEYS:
+                out.pop(key, None)
+        else:
+            if is_retired_combo_group_id(out.get("strategy_group_id")):
+                out.pop("strategy_group_id", None)
+            if _is_retired_combo_leg_role(out.get("leg_role")):
+                out.pop("leg_role", None)
+        if snapshot_dict is not None:
+            if is_retired_combo_strategy(snapshot_dict.get("strategy")):
+                snapshot_dict.pop("strategy", None)
+            snap_has_active_strategy = bool(str(snapshot_dict.get("strategy") or "").strip())
+            if snap_retired or not snap_has_active_strategy:
+                for key in _RETIRED_COMBO_ATTRIBUTION_KEYS:
+                    snapshot_dict.pop(key, None)
+            else:
+                if is_retired_combo_group_id(snapshot_dict.get("strategy_group_id")):
+                    snapshot_dict.pop("strategy_group_id", None)
+                if _is_retired_combo_leg_role(snapshot_dict.get("leg_role")):
+                    snapshot_dict.pop("leg_role", None)
+            if snapshot_dict:
+                out["strategy_snapshot"] = snapshot_dict
+            else:
+                out.pop("strategy_snapshot", None)
+    return out
+
+
+def reject_retired_combo_yield_manual_write(
+    *,
+    action: str,
+    strategy: Any = None,
+    strategy_group_id: Any = None,
+    strategy_snapshot: Any = None,
+    strategy_payload: Any = None,
+) -> None:
+    snap = strategy_snapshot if isinstance(strategy_snapshot, dict) else {}
+    payload = strategy_payload if isinstance(strategy_payload, dict) else {}
+    for candidate_strategy in (strategy, snap.get("strategy"), payload.get("strategy")):
+        if is_retired_combo_strategy(candidate_strategy):
+            raise ValueError(f"{action} with strategy=combo_yield has been retired")
+    for candidate_group_id in (
+        strategy_group_id,
+        snap.get("strategy_group_id"),
+        payload.get("strategy_group_id"),
+    ):
+        if is_retired_combo_group_id(candidate_group_id):
+            raise ValueError(f"{action} with strategy=combo_yield has been retired")
+
 
 def safe_int_count(value: Any) -> int:
     try:

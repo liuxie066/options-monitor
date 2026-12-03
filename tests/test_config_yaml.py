@@ -799,6 +799,21 @@ markets:
             id='invalid_combo_reconciliation-3',
         ),
         pytest.param(
+            'trade_intake:\n  combo_reconciliation:\n    "accounts ":\n      lx: auto\n',
+            'is not supported in config.yaml',
+            id='invalid_combo_reconciliation-trailing-space-accounts',
+        ),
+        pytest.param(
+            'trade_intake:\n  "combo_reconciliation ":\n    accounts:\n      lx: auto\n',
+            'is not supported in config.yaml',
+            id='invalid_combo_reconciliation-trailing-space-section',
+        ),
+        pytest.param(
+            'trade_intake:\n  combo_reconciliation:\n    123:\n      lx: auto\n',
+            'is not supported in config.yaml',
+            id='invalid_combo_reconciliation-non-string-key',
+        ),
+        pytest.param(
             'trade_intake:\n  holdings_sync:\n    enabled: "true"\n',
             'holdings_sync.enabled must be a boolean',
             id='invalid_trade_intake_holdings_sync',
