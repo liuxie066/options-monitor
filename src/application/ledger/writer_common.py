@@ -1022,11 +1022,26 @@ def _snapshot_combo_relation_values(
 ) -> dict[str, set[str]]:
     mapping = state if isinstance(state, Mapping) else {}
     out: dict[str, set[str]] = {field: set() for field in _COMBO_RELATION_SEMANTIC_FIELDS}
-    for _snap_key, snap, _depth in _iter_retired_combo_snapshots(mapping):
+    if not any(isinstance(mapping.get(key), Mapping) for key in _RETIRED_COMBO_SNAPSHOT_KEYS):
+        return out
+    seen_ids = {id(mapping)}
+    stack: list[Mapping[str, Any]] = []
+    for key in _RETIRED_COMBO_SNAPSHOT_KEYS:
+        snap = mapping.get(key)
+        if isinstance(snap, Mapping) and id(snap) not in seen_ids:
+            seen_ids.add(id(snap))
+            stack.append(snap)
+    while stack:
+        snap = stack.pop()
         for field in _COMBO_RELATION_SEMANTIC_FIELDS:
             val = _normalize_combo_relation_field(field, snap.get(field))
             if val:
                 out[field].add(val)
+        for key in _RETIRED_COMBO_SNAPSHOT_KEYS:
+            child = snap.get(key)
+            if isinstance(child, Mapping) and id(child) not in seen_ids:
+                seen_ids.add(id(child))
+                stack.append(child)
     return out
 
 
@@ -1045,16 +1060,23 @@ def adjust_patch_retired_combo_declarations_forbidden(
     """
     if not isinstance(patch, Mapping):
         return False
+
+    def _may_declare_retired(container: Mapping[str, Any]) -> bool:
+        return (
+            is_retired_combo_strategy(container.get("strategy"))
+            or is_retired_yield_enhancement_mode(container.get("yield_enhancement_mode"))
+            or is_retired_combo_group_id(container.get("strategy_group_id"))
+            or bool(str(container.get("leg_role") or "").strip())
+            or bool(str(container.get("pair_intent_id") or "").strip())
+        )
+
+    if not _may_declare_retired(patch) and not any(
+        isinstance(patch.get(key), Mapping) for key in _RETIRED_COMBO_SNAPSHOT_KEYS
+    ):
+        return False
     snapshots = _iter_retired_combo_snapshots(patch)
     containers: list[Mapping[str, Any]] = [patch, *(snap for _key, snap, _depth in snapshots)]
-    if not any(
-        is_retired_combo_strategy(container.get("strategy"))
-        or is_retired_yield_enhancement_mode(container.get("yield_enhancement_mode"))
-        or is_retired_combo_group_id(container.get("strategy_group_id"))
-        or bool(str(container.get("leg_role") or "").strip())
-        or bool(str(container.get("pair_intent_id") or "").strip())
-        for container in containers
-    ):
+    if not _may_declare_retired(patch) and not any(_may_declare_retired(snap) for _key, snap, _depth in snapshots):
         return False
     pre_is_retired = payload_has_retired_combo_attribution(pre_event_state)
     pre_fields = _effective_combo_relation_fields(pre_event_state)
