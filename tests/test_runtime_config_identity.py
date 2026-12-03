@@ -151,7 +151,7 @@ def test_runtime_freshness_rejects_changed_inline_defaults(
 def test_old_runtime_with_retired_output_mode_requires_rebuild(tmp_path: Path) -> None:
     runtime_path = _build_us_yaml_runtime(tmp_path)
     payload = json.loads(runtime_path.read_text(encoding="utf-8"))
-    payload["symbols"][0]["combo_yield"]["output_mode"] = "separate"
+    payload["symbols"][0]["combo_yield"] = {"enabled": False, "output_mode": "separate"}
     system_source = next(
         item
         for item in payload[GENERATED_KEY]["sources"]

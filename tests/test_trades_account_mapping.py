@@ -204,7 +204,7 @@ def test_resolve_trade_intake_sources_uses_account_opend_settings_for_multiple_a
         "trade_intake": {
             "combo_reconciliation": {
 
-                "accounts": {"lx": "observe", "sy": "confirm"},
+                "accounts": {"lx": "off", "sy": "off"},
             }
         },
     }
@@ -228,8 +228,8 @@ def test_resolve_trade_intake_sources_uses_account_opend_settings_for_multiple_a
     assert str(out[0]["state_path"]) == "output_shared/state/trade_intake/lx/state.json"
     assert str(out[1]["status_path"]) == "output_shared/state/trade_intake/sy/status.json"
     assert [item["combo_reconciliation_mode"] for item in out] == [
-        "observe",
-        "confirm",
+        "off",
+        "off",
     ]
 
 

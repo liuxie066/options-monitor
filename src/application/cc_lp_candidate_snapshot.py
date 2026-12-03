@@ -1,14 +1,12 @@
 from __future__ import annotations
 
 import json
-from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Iterable, Mapping
+from typing import Any, Mapping
 
 from domain.domain.decision_state_fingerprint import canonical_sha256
 from src.application.candidate_snapshot_contract import (
     CandidateSnapshotContractError,
-    assert_current_candidate_artifact_boundary,
     combo_opening_status,
     dependency_hash,
     normalize_combo_scope_results,
@@ -20,12 +18,8 @@ from src.application.candidate_snapshot_contract import (
     validate_candidate_run_mode,
 )
 from src.application.tick_run_workspace import (
-    AccountRunConfigError,
     read_account_run_state_bytes_safely,
-    write_account_run_state_bytes_once_safely,
 )
-from src.application.payload_helpers import canonical_json_bytes_lines as _canonical_json_bytes
-from src.application.payload_helpers import readable_json_bytes
 
 
 CC_LP_CANDIDATE_SNAPSHOT_SCHEMA = "cc_lp_candidate_snapshot.v4"
@@ -163,149 +157,6 @@ def validate_cc_lp_candidate_snapshot(
         raise CcLpCandidateSnapshotError(str(exc)) from exc
 
 
-def seal_cc_lp_candidate_snapshot(
-    *,
-    base: Path,
-    run_id: str,
-    account: str,
-    market: str,
-    account_config_sha256: str,
-    strategy_policy_sha256: str,
-    dependencies: Iterable[Mapping[str, Any]],
-    scan_statuses: Iterable[Mapping[str, Any]],
-    ranked_pairs: Iterable[Mapping[str, Any]],
-    opening_status: str | None = None,
-    run_mode: Mapping[str, Any],
-    sealed_at: datetime | str | None = None,
-) -> dict[str, Any]:
-    """Assemble, validate, and immutably publish one account-run CC+LP snapshot."""
-
-    try:
-        run_id_norm = required_text(run_id, "run_id")
-        account_norm = required_text(account, "account").lower()
-        market_norm = required_text(market, "market").lower()
-        account_config_hash = sha256_text(account_config_sha256, "account_config_sha256")
-        policy_hash = sha256_text(strategy_policy_sha256, "strategy_policy_sha256")
-        mode_fields = validate_candidate_run_mode(run_mode)
-    except CandidateSnapshotContractError as exc:
-        raise CcLpCandidateSnapshotError(str(exc)) from exc
-    dependency_input = [dict(item) for item in dependencies]
-    status_input = [dict(item) for item in scan_statuses]
-    pair_input = [dict(item) for item in ranked_pairs]
-    if mode_fields["scan_mode"] == "experience":
-        if opening_status is not None:
-            raise CcLpCandidateSnapshotError(
-                "experience candidate snapshot cannot accept opening_status"
-            )
-        from src.application.experience_candidate_snapshot import (
-            ExperienceCandidateSnapshotError,
-            seal_experience_candidate_owner,
-        )
-
-        try:
-            return seal_experience_candidate_owner(
-                base=Path(base),
-                run_id=run_id_norm,
-                account=account_norm,
-                market=market_norm,
-                owner="cc_lp",
-                account_config_sha256=account_config_hash,
-                strategy_policy_sha256=policy_hash,
-                dependencies=dependency_input,
-                scan_statuses=status_input,
-                selected_candidates=pair_input,
-                evidence={},
-                run_mode=mode_fields,
-                sealed_at=sealed_at,
-            )
-        except ExperienceCandidateSnapshotError as exc:
-            raise CcLpCandidateSnapshotError(str(exc)) from exc
-    try:
-        dependency_rows = normalize_dependencies(dependency_input)
-        scopes = normalize_combo_scope_results(status_input, owner="cc_lp")
-        seal_time = utc_timestamp(sealed_at or datetime.now(timezone.utc))
-    except CandidateSnapshotContractError as exc:
-        raise CcLpCandidateSnapshotError(str(exc)) from exc
-    try:
-        pairs = _pairs(
-            pair_input,
-            run_id=run_id_norm,
-            account=account_norm,
-            allowed_symbols={str(row["symbol"]) for row in scopes},
-        )
-        resolved_status = combo_opening_status(scopes, selected_count=len(pairs))
-    except CandidateSnapshotContractError as exc:
-        raise CcLpCandidateSnapshotError(str(exc)) from exc
-    if opening_status is not None and str(opening_status).strip().lower() != resolved_status:
-        raise CcLpCandidateSnapshotError("cc_lp terminal status mismatch")
-
-    payload: dict[str, Any] = {
-        "schema_version": CC_LP_CANDIDATE_SNAPSHOT_SCHEMA,
-        "run_id": run_id_norm,
-        "account": account_norm,
-        "market": market_norm,
-        "candidate_owner": "cc_lp",
-        "account_config_sha256": account_config_hash,
-        "strategy_policy_sha256": policy_hash,
-        "required_data_manifest_sha256": dependency_hash(
-            dependency_rows,
-            "required_data",
-        ),
-        "dependencies": dependency_rows,
-        "sealed_at_utc": seal_time,
-        "opening_status": resolved_status,
-        "scope_results": scopes,
-        "ranked_pairs": pairs,
-        **mode_fields,
-    }
-    payload["content_sha256"] = canonical_sha256(payload)
-    validate_cc_lp_candidate_snapshot(
-        payload,
-        expected_run_id=run_id_norm,
-        expected_account=account_norm,
-    )
-    encoded = _canonical_json_bytes(payload)
-    try:
-        account_dir = (
-            Path(base).resolve()
-            / "output_runs"
-            / run_id_norm
-            / "accounts"
-            / account_norm
-        )
-        assert_current_candidate_artifact_boundary(
-            account_dir=account_dir,
-            target=account_dir / "state" / CC_LP_CANDIDATE_SNAPSHOT_FILE,
-        )
-        if (account_dir / "state" / CC_LP_CANDIDATE_SNAPSHOT_FILE).exists():
-            existing = read_account_run_state_bytes_safely(
-                base=Path(base), run_id=run_id_norm, account=account_norm,
-                name=CC_LP_CANDIDATE_SNAPSHOT_FILE,
-            )
-            # Preserve a sealed legacy encoding only for this exact validated payload.
-            if existing != encoded and existing == readable_json_bytes(payload):
-                encoded = existing
-        write_account_run_state_bytes_once_safely(
-            base=Path(base),
-            run_id=run_id_norm,
-            account=account_norm,
-            name=CC_LP_CANDIDATE_SNAPSHOT_FILE,
-            payload=encoded,
-        )
-    except (AccountRunConfigError, CandidateSnapshotContractError) as exc:
-        raise CcLpCandidateSnapshotError(
-            "terminal cc_lp candidate snapshot conflicts or cannot be published"
-        ) from exc
-    adopted = load_cc_lp_candidate_snapshot(
-        base=Path(base),
-        run_id=run_id_norm,
-        account=account_norm,
-    )
-    if adopted != payload:
-        raise CcLpCandidateSnapshotError("cc_lp candidate snapshot adoption mismatch")
-    return adopted
-
-
 def load_cc_lp_candidate_snapshot(
     *,
     base: Path,
@@ -353,6 +204,5 @@ __all__ = [
     "CcLpCandidateSnapshotError",
     "load_cc_lp_candidate_snapshot",
     "project_cc_lp_candidates",
-    "seal_cc_lp_candidate_snapshot",
     "validate_cc_lp_candidate_snapshot",
 ]

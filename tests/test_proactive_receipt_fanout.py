@@ -352,35 +352,6 @@ def test_legacy_target_under_explicit_channels_and_accepted_child_never_retries(
     assert not second["has_retryable_children"]
 
 
-def test_combo_fanout_uses_account_binding_and_never_rewrites_confirmation_on_retry(tmp_path, controls, monkeypatch):
-    from test_trade_attribution_combo_boundary import _scope
-    from test_combo_pair_success_receipt import _confirm
-    repo, config, pair, observation, evidence, now = _scope(tmp_path, monkeypatch)
-    route_config, _ = controls
-    config.update(deepcopy(route_config))
-    route = receipt.resolve_trade_lifecycle_notification_batch_route(config=config, base=tmp_path, account="lx")
-    case = repo, config, pair, observation, evidence, now, route
-    _confirm(case, apply_changes=True)
-    events = deepcopy(repo.list_trade_events())
-    calls, send = _mock_transport()
-    def dispatch(current):
-        current_route = receipt.resolve_trade_lifecycle_notification_batch_route(config=config, base=tmp_path)
-        return lifecycle_outbox.dispatch_notification_batch_once(repo, route=current_route, now_ms=current,
-            allowed_accounts=["lx"], send_fn=lambda payload: receipt.send_trade_lifecycle_outbox_payload(
-                base=tmp_path, config=config, receipt_config={}, payload=payload, send_fn=send, normalize_fn=_normalizer))
-    row, = repo.list_trade_lifecycle_notifications()
-    ready = row["created_at_ms"] + lifecycle_outbox.QUIET_WINDOW_MS
-    first = dispatch(ready)
-    assert first["status"] == "partial"
-    config["notifications"]["routes"].append({"id": "sy", "accounts": ["sy"], "provider": "feishu_app", "target": "sy"})
-    assert receipt.resolve_trade_lifecycle_notification_batch_route(config=config, base=tmp_path, account="lx")["attribution_route_key"] == route["attribution_route_key"]
-    monkeypatch.setattr(fanout.time, "time", lambda: (ready + 61_000) / 1000)
-    second = dispatch(ready + 61_000)
-    assert second["status"] == "partial" and not second["batch"]["provider_receipt"]["has_retryable_children"]
-    assert [call["target"] for call in calls] == ["A", "B", "C", "B"]
-    assert repo.list_trade_events() == events
-
-
 def test_initial_all_off_maintenance_and_recovery_obligations_resume_when_enabled(tmp_path, controls, monkeypatch):
     config, clock = controls
     config["notifications"] = {"enabled": True, "provider": "feishu_app", "target": "legacy-target"}

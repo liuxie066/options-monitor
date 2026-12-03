@@ -114,7 +114,6 @@ def measurements(owners):
         (repository, "normalize_persisted_daily_decision_brief_with_digests", "cpu.normalize_persisted_brief"),
         (service, "_pending_attribution_for_brief", "real.pending_attribution"),
         (service, "assemble_daily_decision_brief", "real.assemble"),
-        (attribution, "read_attribution_combo_evidence", "real.attribution_evidence"),
         (ledger, "read_trade_attribution_snapshot", "ledger.snapshot"),
         (ledger, "build_trade_attribution_view", "real.attribution_arbiter"),
         (ledger, "build_wheel_read_model_from_rows", "cpu.wheel_projection"),

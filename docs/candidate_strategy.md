@@ -806,23 +806,9 @@ flowchart LR
 发布记录只证明源码和产物已交付。受控远程升级是独立授权边界；在完成升级和运行时
 验证前，不得宣称目标环境已按本合同运行。
 
-## 附：CC+LP（CC + Long Put）变体
+## 附：CC+LP（已退役）
 
-CC+LP 是 `combo_yield` 模块下的同到期变体（`combo_yield.variant=cc_lp`）；策略边界见
-[Strategy Architecture](STRATEGY_ARCHITECTURE.md)，组合校验实现见
-`domain/domain/engine/cc_lp.py`：
-
-- 定位：CC 资金腿（收权利金、承担被叫走风险）+ Long Put 看跌反转腿（表达转跌观点），
-  与 SP+LC 严格对称，不是保护/保险；
-- CC 腿独立扫描，继承 CC 全部硬门槛（收益下限、`max(min_strike, avg_cost*1.02)`、max_strike、流动性、期限），
-  无持仓上下文 → `not_applicable` 跳过；
-- Long Put 反转腿默认 `0.15 ≤ |delta| ≤ 0.35`，通过 `combo_yield.put.min_delta/max_delta` 覆盖；排序次键目标仍为 0.12；
-- Long Put 成腿前复用统一开仓证据校验和规范化数值，在决策时复验期权 snapshot 的 300 秒取得时效；证据不可用与合法零候选分别保留，混合结果沿现有状态 owner 标为 `partial_data`；
-- 结构方向 `call_strike > put_strike`（复用 `strike_order` 角色参数化）；
-- 保留率 `net_credit / call_net_credit` 默认至少为 `0.20`，可由显式 `combo_yield.min_net_credit_retention` 覆盖；未配置或为 `null` 时保持 `0.20`，不采用 SP+LC 的通用 `0.60` 默认值；不允许净 debit/自掏腰包，无 gap 硬门槛（`gap_width_pct` 仅诊断）；
-- 资金占用 = 持仓当前市值 `spot * multiplier`（1 张合约覆盖股数），不扣净权利金；
-- 排序：保留率主键，次键反转腿 delta 趋近 0.12，再 spread/OI；
-- 候选写入独立 `cc_lp_candidate_snapshot.v4`，Daily Brief 加载快照到数据源（不渲染）；
+CC+LP 与 SP+LC 组合增强开仓策略已随 `combo_yield` 一并退役；历史上已封存的 `cc_lp_candidate_snapshot.v4` 与 `combo_yield_candidate_snapshot.v4` 仅保留只读校验与历史审计回放，新开仓扫描不再产出组合候选或写入新快照。
 - 当前不启用（`combo_yield.variant` 默认 `sp_lc`），启用由运行时配置决定。
 
 ## 14. 排序键的有限数值契约

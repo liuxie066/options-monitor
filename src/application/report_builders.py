@@ -12,7 +12,6 @@ from pathlib import Path
 import pandas as pd
 
 from domain.domain.strategy_vocab import (
-    STRATEGY_COMBO_YIELD,
     STRATEGY_COVERED_CALL,
     STRATEGY_SELL_PUT,
     strategy_display_name,
@@ -55,7 +54,6 @@ def build_symbols_digest(symbols: list[str], report_dir: Path):
         lines.append(f'## {symbol}')
         sp_path = report_dir / f'{symbol.lower()}_sell_put_alerts.txt'
         cc_path = report_dir / f'{symbol.lower()}_sell_call_alerts.txt'
-        ye_path = report_dir / f'{symbol.lower()}_combo_yield_alerts.txt'
 
         lines.append(f'### {strategy_display_name(STRATEGY_SELL_PUT)}')
         if sp_path.exists() and sp_path.stat().st_size > 0:
@@ -67,13 +65,6 @@ def build_symbols_digest(symbols: list[str], report_dir: Path):
         lines.append(f'### {strategy_display_name(STRATEGY_COVERED_CALL)}')
         if cc_path.exists() and cc_path.stat().st_size > 0:
             lines.append(cc_path.read_text(encoding='utf-8').strip())
-        else:
-            lines.append('无候选。')
-        lines.append('')
-
-        lines.append(f'### {strategy_display_name(STRATEGY_COMBO_YIELD)}')
-        if ye_path.exists() and ye_path.stat().st_size > 0:
-            lines.append(ye_path.read_text(encoding='utf-8').strip())
         else:
             lines.append('无候选。')
         lines.append('')

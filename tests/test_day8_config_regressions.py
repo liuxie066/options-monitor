@@ -629,7 +629,6 @@ def test_close_advice_authoring_retired_key_still_warns_after_build(tmp_path, ca
         ("sell_put", {"enabled": False}, "sell_put"),
         ("covered_call", {"enabled": False}, "sell_call"),
         ("sell_call", {"enabled": False}, "sell_call"),
-        ("combo_yield", {"enabled": False}, "combo_yield"),
     ],
 )
 def test_each_legal_symbol_override_survives_build_and_validation(tmp_path, key, value, runtime_key):
@@ -637,6 +636,24 @@ def test_each_legal_symbol_override_survives_build_and_validation(tmp_path, key,
     item = cfg["symbols"][0]
     assert runtime_key in item
     validate_config(cfg)
+
+
+def test_inert_combo_yield_override_is_stripped_on_build_and_runtime_strictly_guards(tmp_path, capsys):
+    cfg = _yaml_config(tmp_path, override={"combo_yield": {"enabled": False}})
+    assert "combo_yield" not in cfg["symbols"][0]
+    assert "retired and ignored" in capsys.readouterr().err
+    validate_config(cfg)
+
+    # Generated runtime JSON tolerates ONLY strict {enabled: False} with warning; rejects {}, True, 0, None, etc.
+    validate_config(_runtime(symbols=[{"symbol": "NVDA", "combo_yield": {"enabled": False}}]))
+    assert "retired and ignored" in capsys.readouterr().err
+    for bad in (True, False, 0, None, "", [], {}, {"enabled": True}, {"enabled": "false"}, {"enabled": 0}):
+        with pytest.raises(SystemExit, match=r"NVDA\.combo_yield has been retired"):
+            validate_config(_runtime(symbols=[{"symbol": "NVDA", "combo_yield": bad}]))
+    # templates.<name>.combo_yield also strictly checked
+    for bad in (True, 0, None, {}, {"enabled": True}):
+        with pytest.raises(SystemExit, match=r"templates\.put_base\.combo_yield has been retired"):
+            validate_config(_runtime(templates={"put_base": {"combo_yield": bad}}))
 
 
 def test_symbol_override_typo_rejected_in_authoring_and_runtime(tmp_path):
@@ -652,12 +669,12 @@ def test_runtime_symbol_accounts_remain_accepted():
 
 @pytest.mark.parametrize("key", ["yield_enhancement", "rebound_combo"])
 def test_retired_symbol_keys_keep_targeted_runtime_error(key):
-    with pytest.raises(SystemExit, match=rf"NVDA\.{key} has been removed; use NVDA\.combo_yield"):
+    with pytest.raises(SystemExit, match=rf"NVDA\.{key} has been retired"):
         validate_config(_runtime(symbols=[{"symbol": "NVDA", key: {"enabled": True}}]))
 
 
-def test_retired_symbol_authoring_error_keeps_combo_yield_hint(tmp_path):
-    with pytest.raises(AgentToolError, match="yield_enhancement has been removed; use combo_yield"):
+def test_retired_symbol_authoring_error_reports_retirement(tmp_path):
+    with pytest.raises(AgentToolError, match="yield_enhancement has been retired"):
         _yaml_config(tmp_path, override={"yield_enhancement": {"enabled": True}})
 
 

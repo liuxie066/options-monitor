@@ -24,7 +24,6 @@ from src.application.cc_lp_candidate_snapshot import (
 from src.application.combo_yield_candidate_snapshot import (
     COMBO_YIELD_CANDIDATE_SNAPSHOT_FILE,
     project_combo_yield_candidates,
-    project_combo_yield_pair_diagnostics,
 )
 from src.application.opening_candidate_snapshot import (
     OPENING_CANDIDATE_SNAPSHOT_FILE,
@@ -507,10 +506,6 @@ def _candidate_evidence(
     )
     reject_logs = _candidate_rejection_summaries(filter_decisions)
     filter_traces = [_trace_summary(path, base=base, limit=tail_limit) for path in trace_paths]
-    combo_yield_pair_diagnostics = _combo_yield_pair_diagnostics_from_evidence(
-        account_evidence,
-        base=base,
-    )
     ranking_limit = _as_int(payload.get("ranking_limit"), default=5, low=1, high=20)
     ranking_evidence = _sealed_ranking_evidence(
         rank_rows,
@@ -524,7 +519,6 @@ def _candidate_evidence(
         "candidate_snapshot_reports": candidate_reports,
         "rejection_evidence": reject_logs,
         "filter_traces": filter_traces,
-        "combo_yield_pair_diagnostics": combo_yield_pair_diagnostics,
         "ranking_evidence": ranking_evidence,
         "summary": {
             "candidate_snapshot_file_count": sum(
@@ -537,21 +531,12 @@ def _candidate_evidence(
             ),
             "rejection_decision_count": total_reject_rows,
             "filter_trace_file_count": sum(1 for item in filter_traces if item.get("exists")),
-            "combo_yield_pair_diagnostic_snapshot_count": _nested(combo_yield_pair_diagnostics, "summary", "file_count"),
-            "combo_yield_pair_diagnostic_row_count": _nested(combo_yield_pair_diagnostics, "summary", "row_count"),
-            "combo_yield_pair_diagnostic_unique_market_row_count": _nested(
-                combo_yield_pair_diagnostics, "summary", "unique_market_row_count"
-            ),
             "ranking_report_count": _nested(_dict_or_empty(ranking_evidence), "summary", "report_count"),
             "ranking_top_row_count": _nested(_dict_or_empty(ranking_evidence), "summary", "top_row_count"),
             "evidence_level": (
                 "candidate_and_trace"
                 if total_candidate_rows and any(item.get("exists") for item in filter_traces)
-                else (
-                    "candidate_only"
-                    if total_candidate_rows
-                    else ("pair_diagnostics" if _nested(combo_yield_pair_diagnostics, "summary", "row_count") else "limited")
-                )
+                else ("candidate_only" if total_candidate_rows else "limited")
             ),
         },
     }
@@ -858,197 +843,6 @@ def _candidate_rejection_summaries(
             }
         )
     return reports
-
-
-_PAIR_DIAGNOSTIC_NEAREST_MISS_SPECS: dict[str, tuple[str, str | None, str]] = {
-    "call_delta_below_min": ("call_delta", "policy_call_min_delta", "below"),
-    "call_delta_above_max": ("call_delta", "policy_call_max_delta", "above"),
-    "call_open_interest_below_min": ("call_open_interest", "policy_call_min_open_interest", "below"),
-    "call_volume_below_min": ("call_volume", "policy_call_min_volume", "below"),
-    "call_spread_ratio_above_max": ("call_spread_ratio", "policy_call_max_spread_ratio", "above"),
-    "annualized_net_credit_yield": (
-        "annualized_net_credit_yield",
-        "policy_min_net_credit_annualized",
-        "below",
-    ),
-    "combo_spread_ratio": ("combo_spread_ratio", "policy_max_combo_spread_ratio", "above"),
-    "funding_mode_credit_or_even": ("combo_net_credit", None, "below"),
-    "max_debit_native": ("net_debit", "policy_max_debit_native", "above"),
-    "min_net_credit_retention": (
-        "net_credit_retention",
-        "policy_min_net_credit_retention",
-        "below",
-    ),
-}
-
-
-def _combo_yield_pair_diagnostics_from_evidence(
-    account_evidence: list[Any],
-    *,
-    base: Path,
-) -> dict[str, Any]:
-    files: list[dict[str, Any]] = []
-    rows: list[dict[str, Any]] = []
-    unique: dict[tuple[str, ...], dict[str, Any]] = {}
-    for evidence in account_evidence:
-        snapshot = evidence.owners.get("sp_lc")
-        if not isinstance(snapshot, dict):
-            continue
-        path = evidence.account_dir / "state" / "combo_yield_candidate_snapshot.json"
-        account_hint = _text(evidence.classification.get("account")).lower() or None
-        file_rows = [
-            dict(item)
-            for item in snapshot.get("pair_evaluations") or []
-            if isinstance(item, dict)
-        ]
-        file_info: dict[str, Any] = {
-            "path": _safe_rel(path, base=base),
-            "exists": True,
-            "account_hint": account_hint,
-            "row_count": len(file_rows),
-        }
-        files.append(file_info)
-        for row in file_rows:
-            item = dict(row)
-            account = _text(row.get("account") or account_hint).lower()
-            item["_account"] = account
-            rows.append(item)
-            key = _pair_diagnostic_key(item)
-            if key not in unique:
-                item["_accounts"] = {account} if account else set()
-                unique[key] = item
-            elif account:
-                unique[key]["_accounts"].add(account)
-
-    unique_rows = list(unique.values())
-    raw_counts = _pair_diagnostic_counts(rows)
-    unique_counts = _pair_diagnostic_counts(unique_rows)
-    return {
-        "schema_version": "combo_yield_pair_diagnostics_summary.v1",
-        "files": files,
-        "nearest_misses": _pair_diagnostic_nearest_misses(unique_rows),
-        "summary": {
-            "file_count": sum(1 for item in files if item.get("exists")),
-            "row_count": len(rows),
-            "unique_market_row_count": len(unique_rows),
-            **raw_counts,
-            "unique_status_counts": unique_counts["status_counts"],
-            "unique_stage_counts": unique_counts["stage_counts"],
-            "unique_reject_reason_counts": unique_counts["reject_reason_counts"],
-            "unique_rejection_funnel": unique_counts["rejection_funnel"],
-        },
-    }
-
-
-def _pair_diagnostic_key(row: dict[str, Any]) -> tuple[str, ...]:
-    return tuple(
-        f"{key}={_text(value)}"
-        for key, value in sorted(row.items(), key=lambda item: str(item[0]))
-        if str(key) not in {"account", "_account", "_accounts"}
-    )
-
-
-def _pair_diagnostic_counts(rows: list[dict[str, Any]]) -> dict[str, Any]:
-    statuses: Counter[str] = Counter()
-    stages: Counter[str] = Counter()
-    reasons: Counter[str] = Counter()
-    accounts: Counter[str] = Counter()
-    symbols: Counter[str] = Counter()
-    funnel: dict[str, Counter[str]] = {}
-    funnel_reasons: dict[str, Counter[str]] = {}
-    for row in rows:
-        accepted = _bool_or_none(row.get("accepted"))
-        status = "accepted" if accepted else "rejected" if accepted is False else "unknown"
-        stage = _text(row.get("diagnostic_stage")) or "unknown"
-        row_reasons = _pair_diagnostic_reasons(row)
-        statuses[status] += 1
-        stages[stage] += 1
-        funnel.setdefault(stage, Counter()).update(("rows", status))
-        funnel_reasons.setdefault(stage, Counter()).update(row_reasons)
-        _count_text(accounts, row.get("_account") or row.get("account"))
-        _count_text(symbols, _text(row.get("symbol")).upper())
-        reasons.update(row_reasons)
-    return {
-        "status_counts": dict(statuses.most_common()),
-        "stage_counts": dict(stages.most_common()),
-        "reject_reason_counts": dict(reasons.most_common()),
-        "account_counts": dict(accounts.most_common()),
-        "symbol_counts": dict(symbols.most_common()),
-        "rejection_funnel": [
-            {
-                "stage": stage,
-                "row_count": counts["rows"],
-                "accepted_count": counts["accepted"],
-                "rejected_count": counts["rejected"],
-                "unknown_count": counts["unknown"],
-                "reject_reason_counts": dict(funnel_reasons[stage].most_common()),
-            }
-            for stage, counts in funnel.items()
-        ],
-    }
-
-
-def _pair_diagnostic_nearest_misses(rows: list[dict[str, Any]], *, limit: int = 5) -> dict[str, list[dict[str, Any]]]:
-    out: dict[str, list[dict[str, Any]]] = {}
-    for row in rows:
-        if _bool_or_none(row.get("accepted")) is not False:
-            continue
-        for reason in _pair_diagnostic_reasons(row):
-            spec = _PAIR_DIAGNOSTIC_NEAREST_MISS_SPECS.get(reason)
-            if spec is None:
-                continue
-            value_field, threshold_field, direction = spec
-            value = _float_or_none(row.get(value_field))
-            threshold = 0.0 if threshold_field is None else _float_or_none(row.get(threshold_field))
-            if value is None or threshold is None:
-                continue
-            gap = threshold - value if direction == "below" else value - threshold
-            if gap < -1e-12:
-                continue
-            out.setdefault(reason, []).append(
-                {
-                    "gap": max(0.0, gap),
-                    "value": value,
-                    "threshold": threshold,
-                    "direction": direction,
-                    "run_id": _text(row.get("run_id")) or None,
-                    "accounts": sorted(row.get("_accounts") or {_text(row.get("_account")).lower()} - {""}),
-                    "symbol": _text(row.get("symbol")).upper() or None,
-                    "expiration": _text(row.get("expiration")) or None,
-                    "diagnostic_stage": _text(row.get("diagnostic_stage")) or None,
-                    "put_contract_symbol": _text(row.get("put_contract_symbol")) or None,
-                    "call_contract_symbol": _text(row.get("call_contract_symbol")) or None,
-                }
-            )
-    for reason, items in out.items():
-        items.sort(
-            key=lambda item: (
-                float(item["gap"]),
-                str(item.get("symbol") or ""),
-                str(item.get("expiration") or ""),
-                str(item.get("put_contract_symbol") or ""),
-                str(item.get("call_contract_symbol") or ""),
-            )
-        )
-        out[reason] = items[:limit]
-    return dict(sorted(out.items()))
-
-
-def _pair_diagnostic_reasons(row: dict[str, Any]) -> list[str]:
-    raw = row.get("reject_reasons")
-    values = raw if isinstance(raw, list) else _text(raw).split("|")
-    return sorted({str(reason).strip() for reason in values if str(reason).strip()})
-
-
-def _bool_or_none(value: Any) -> bool | None:
-    if isinstance(value, bool):
-        return value
-    text = _text(value).lower()
-    if text in {"1", "true", "yes"}:
-        return True
-    if text in {"0", "false", "no"}:
-        return False
-    return None
 
 
 def _trace_summary(path: Path, *, base: Path, limit: int) -> dict[str, Any]:

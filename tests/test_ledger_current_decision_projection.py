@@ -2483,17 +2483,45 @@ def test_current_combo_checks_active_contract_binding_after_public_manual_adjust
             for kind, role in (("put", "funding_put"), ("call", "participation_call"))
         ],
     )
-    _bootstrap(repo, "lx")
-    adoption_args = {
+    from domain.domain.combo_identity import build_combo_identity_intent, identity_from_intent
+
+    first_leg = {
         "strategy_group_id": group_id,
-        "funding_put_lot_id": "combo-put-lot",
-        "funding_put_open_event_id": "combo-put-open",
-        "participation_call_lot_id": "combo-call-lot",
-        "participation_call_open_event_id": "combo-call-open",
-        "expected_contracts": 1,
+        "strategy": "combo_yield",
+        "broker": keys["put"].broker,
+        "account": "lx",
+        "symbol": "NVDA",
+        "leg_role": "funding_put",
+        "contracts": 1,
+        "open_event_id": "combo-put-open",
+        "record_id": "combo-put-lot",
+        "contract_key": keys["put"].to_dict(),
+        "currency": "USD",
+        "multiplier": 100.0,
+        "strike": 100.0,
+        "expiration_ymd": "2030-06-21",
     }
-    adopted = ledger_api.adopt_existing_combo_identity(repo, **adoption_args, apply_changes=True)
-    assert adopted["status"] == "adopted"
+    second_leg = {
+        "strategy_group_id": group_id,
+        "strategy": "combo_yield",
+        "broker": keys["call"].broker,
+        "account": "lx",
+        "symbol": "NVDA",
+        "leg_role": "participation_call",
+        "contracts": 1,
+        "open_event_id": "combo-call-open",
+        "record_id": "combo-call-lot",
+        "contract_key": keys["call"].to_dict(),
+        "currency": "USD",
+        "multiplier": 100.0,
+        "strike": 110.0,
+        "expiration_ymd": "2030-06-21",
+    }
+    intent = build_combo_identity_intent(first_leg=first_leg, second_leg=second_leg)
+    identity = identity_from_intent(intent, first_leg=first_leg, second_leg=second_leg)
+    with repo._writer_connection(begin_immediate=True) as conn:
+        repo.insert_strategy_group_identity(identity, conn=conn)
+    _bootstrap(repo, "lx")
     before = read_current_decision_projection(repo, account="lx", now_ms=time_ns() // 1_000_000)
     assert before["status"] == "trusted"
     before_group = before["payload"]["combo"]["current_groups"][0]
@@ -2519,8 +2547,6 @@ def test_current_combo_checks_active_contract_binding_after_public_manual_adjust
     assert reopened.read_current_decision_projection_inputs("lx")["identities"] == identities
     group = after["payload"]["combo"]["current_groups"][0]
     if adjustment in {"strike", "expiration"}:
-        with pytest.raises(ValueError, match="contract key mismatch"):
-            ledger_api.adopt_existing_combo_identity(reopened, **adoption_args)
         assert group["status"] == "review_required"
         assert group["reason_codes"] == ["combo_current_member_binding_invalid"]
     else:
@@ -3065,16 +3091,6 @@ def test_incremental_owner_fact_surfaces_match_the_frozen_matrix() -> None:
             "run_position_projection_in_transaction",
             "_finish_trade_event_decision_projection",
         ),
-        writer.persist_trade_event_with_combo_identity: (
-            "existing_identity",
-            "projected_lots",
-            "_finish_trade_event_decision_projection",
-        ),
-        writer.adopt_existing_combo_identity_atomically: (
-            "current_lots",
-            "identity",
-            "finalize_current_decision_projection",
-        ),
         writer.persist_trade_event_objects_atomically: (
             "case_update",
             "allocation_rows",
@@ -3096,11 +3112,6 @@ def test_incremental_owner_fact_surfaces_match_the_frozen_matrix() -> None:
         ),
         manual_trades._persist_manual_adjust_events_in_transaction: (
             "capture_trade_event_decision_projection_fence",
-            "run_position_projection_in_transaction",
-            "_finish_trade_event_decision_projection",
-        ),
-        combo_reconciliation.supersede_post_trade_combo_pair: (
-            "membership_after",
             "run_position_projection_in_transaction",
             "_finish_trade_event_decision_projection",
         ),

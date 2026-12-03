@@ -15,11 +15,6 @@ from domain.domain.daily_decision_brief import (
     daily_brief_position_roll_identity,
     diff_daily_decision_briefs,
 )
-from domain.domain.combo_candidate_evidence import (
-    combo_candidate_identities_for_rendered_rows,
-    combo_exposure_render_context,
-    derive_combo_candidate_exposures,
-)
 from domain.domain.multi_tick import FEISHU_APP_NOTIFICATION_PROVIDER, evaluate_dnd_quiet_hours
 from src.application.channels.feishu_notification_renderer import (
     feishu_notification_blocks_fit,
@@ -44,7 +39,6 @@ from src.application.daily_decision_brief_renderer import (
     render_fixed_report_text,
     resolve_daily_brief_render_limits,
     select_daily_brief_notification,
-    select_rendered_combo_candidate_rows,
     select_rendered_position_roll_identities,
 )
 from src.application.daily_decision_brief_repository import (
@@ -315,11 +309,6 @@ def _select_daily_brief_delivery(
             return "", None, []
     render_brief = _daily_brief_roll_render_source(
         brief, selected_identities, now_utc=now)
-    if not preserve_context:
-        context.update(_daily_brief_candidate_render_context(
-            render_brief, delivery_kind="candidate_alert" if kind == "candidate_alert" else "fixed_report",
-            candidate_identities=selected_identities, diff=diff, limits=limits, context=context,
-        ))
     selection = select_daily_brief_notification(
         render_brief, delivery_kind="candidate_alert" if kind == "candidate_alert" else "fixed_report",
         candidate_identities=selected_identities, diff=diff, limits=limits, context=context,
@@ -1921,21 +1910,6 @@ def _daily_brief_transport_roll_identities(
     return [identity for identity in identities if identity not in rolls or identity in common]
 
 
-def _daily_brief_candidate_render_context(
-    brief: Mapping[str, Any], *, delivery_kind: str, candidate_identities: list[str],
-    diff: Mapping[str, Any], limits: Any, context: Mapping[str, Any] | None = None,
-) -> dict[str, Any]:
-    rows = select_rendered_combo_candidate_rows(
-        brief, delivery_kind=delivery_kind, candidate_identities=candidate_identities,
-        diff=diff, limits=limits, context=context,
-    )
-    identities = combo_candidate_identities_for_rendered_rows(brief, rows)
-    return {
-        **combo_exposure_render_context(derive_combo_candidate_exposures(brief, candidate_identities=identities)),
-        "rendered_combo_candidate_identities": identities,
-    }
-
-
 def _daily_brief_recovery_intent(
     *, request: TickNotificationRequest, account: str, market: str, scheduler: dict[str, Any],
     brief: dict[str, Any], daily_limits: Any, day: dict[str, Any],
@@ -1996,10 +1970,6 @@ def _bind_daily_brief_recovery(
         diff = diff_daily_decision_briefs(previous, brief) if previous else {}
         identities = persisted["current_candidate_identities"]
         context = dict(intent["render_context"])
-        context.update(_daily_brief_candidate_render_context(
-            brief, delivery_kind="fixed_report", candidate_identities=identities,
-            diff=diff, limits=intent["render_limits"], context=context,
-        ))
         bound = bind_daily_decision_brief_recovery_report(
             base=request.base, account=account, market=market, market_trading_date=market_date,
             scheduled_target_market=target, cutoff_utc=intent["cutoff_utc"],

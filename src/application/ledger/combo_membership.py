@@ -1050,63 +1050,6 @@ __all__ = [
 ]
 
 
-def _identity_leg(record: Mapping[str, Any], *, open_event_id: str, group_id: str, leg_role: str) -> dict[str, Any]:
-    fields = dict(record["fields"])
-    contract = ContractKey.from_values(**{key: _lot_contract_value(fields, key, flat)
-        for key, flat in (("broker", "broker"), ("account", "account"), ("underlying_symbol", "symbol"),
-            ("option_type", "option_type"), ("strike", "strike"), ("expiration_ymd", "expiration_ymd"))})
-    return {"strategy_group_id": group_id, "strategy": "combo_yield", "leg_role": leg_role,
-        "broker": contract.broker, "account": contract.account, "symbol": contract.underlying_symbol,
-        "contracts": effective_contracts(fields), "open_event_id": open_event_id,
-        "record_id": record["record_id"], "contract_key": contract.to_dict(),
-        "currency": str(fields.get("currency") or "").strip().upper(),
-        "multiplier": require_option_multiplier(fields.get("multiplier")), "strike": float(contract.strike),
-        "expiration_ymd": contract.expiration_ymd}
-
-def publish_combo_pair_identity(sqlite_repo: Any, *, conn: Any, inference: Mapping[str, Any]) -> tuple[Any, Any]:
-    """Validate and persist the immutable pair after all member patches are visible."""
-    group_id = str(inference["strategy_group_id"])
-    events = sqlite_repo.list_trade_events(conn=conn)
-    projection_lots = sqlite_repo.list_position_lots(conn=conn)
-    projected_by_id = {
-        str(item.get("record_id") or ""): item
-        for item in projection_lots
-    }
-    put_leg = _identity_leg(
-        projected_by_id[str(inference["put_record_id"])],
-        open_event_id=str(inference["put_open_event_id"]),
-        group_id=group_id,
-        leg_role="funding_put",
-    )
-    call_leg = _identity_leg(
-        projected_by_id[str(inference["call_record_id"])],
-        open_event_id=str(inference["call_open_event_id"]),
-        group_id=group_id,
-        leg_role="participation_call",
-    )
-    intent = build_combo_identity_intent(first_leg=put_leg, second_leg=call_leg)
-    identity = identity_from_intent(
-        intent,
-        first_leg=put_leg,
-        second_leg=call_leg,
-    )
-    membership = resolve_combo_group_membership(
-        group_id=group_id,
-        account=str(inference["account"]),
-        expected_symbol=str(inference["symbol"]),
-        trade_events=events,
-        projected_position_lots=projection_lots,
-    )
-    if (
-        membership.fact.get("status") != "exact"
-        or set(membership.fact.get("current_account_member_record_ids") or [])
-        != {str(inference["put_record_id"]), str(inference["call_record_id"])}
-    ):
-        raise ValueError("post-trade Combo adoption membership is not exact")
-    sqlite_repo.insert_strategy_group_identity(identity, conn=conn)
-    return identity, membership
-
-
 def validate_combo_pair_success(repo: Any, payload: dict[str, Any], *, conn: Any) -> bool:
     """Validate a frozen confirmation against current canonical member ownership."""
     identity = payload["identity"]

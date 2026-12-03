@@ -23,7 +23,6 @@ if str(repo_base) not in sys.path:
 
 from domain.domain import build_no_candidate_notification_text
 from domain.domain.strategy_vocab import (
-    STRATEGY_COMBO_YIELD,
     STRATEGY_COVERED_CALL,
     STRATEGY_OTHER,
     STRATEGY_SELL_PUT,
@@ -108,18 +107,6 @@ def _present_compact(value: str | None) -> str:
     if v in {"0", "0.0", "0.00"}:
         return "0"
     return v
-
-
-def _combo_yield_suggestion(put_bid: str | None, call_ask: str | None) -> str:
-    put_price = '' if _is_missing_value(put_bid) else _present_compact(put_bid)
-    call_price = '' if _is_missing_value(call_ask) else _present_compact(call_ask)
-    if put_price and call_price:
-        return f"卖{put_price}/买{call_price}"
-    if put_price:
-        return f"卖{put_price}"
-    if call_price:
-        return f"买{call_price}"
-    return ''
 
 
 def _value_after_prefix(token: str | None, prefix: str) -> str:
@@ -232,7 +219,7 @@ def _parse_alert_line(raw_line: str) -> ParsedAlertLine | None:
     extras: dict[str, str] = {}
     comment = ''
     for p in parts[3:]:
-        if p.startswith('通过准入') or p.startswith('已通过准入') or p.startswith('已通过组合准入') or p.startswith('已通过收益增强准入') or p.startswith('已通过组合收益准入') or p.startswith('当前') or p.startswith('所需') or p.startswith('组合所需'):
+        if p.startswith('通过准入') or p.startswith('已通过准入') or p.startswith('当前') or p.startswith('所需'):
             comment = p
             continue
         if ' ' in p:
@@ -386,34 +373,22 @@ def _build_notification_block_compact(
     exp_part = _fmt_date_compact(contract)
     _, strike_raw = _parse_contract(contract)
     strike = _normalize_contract_strike(strike_raw)
-    is_enhancement = _is_combo_yield_action(action_label)
     is_call = _is_covered_call_action(action_label)
     qty_match = re.search(r'数量=(\d+)张', contract_line) if is_call else None
     zero_cover = qty_match is not None and int(qty_match.group(1)) == 0
     emoji = '🟡' if zero_cover else _action_emoji(action_label, risk_line)
-    action_display = '组合·同期' if is_enhancement else ('CC' if is_call else 'CSP')
+    action_display = 'CC' if is_call else 'CSP'
     expiry_display = exp_part.replace('@ ', '· ', 1)
 
-    if not is_enhancement:
-        option_type = 'C' if is_call else 'P'
-        l1 = f"{emoji} {action_display} {symbol_name} {strike}{option_type} {expiry_display}"
-    else:
-        put_match = re.search(r'Put=([\d.]+)', contract_line)
-        call_match = re.search(r'Call=([\d.]+)', contract_line)
-        put_s = put_match.group(1) if put_match else ''
-        call_s = call_match.group(1) if call_match else ''
-        if put_s and call_s:
-            l1 = f"{emoji} {action_display} {symbol_name} {put_s}P+{call_s}C {expiry_display}"
-        else:
-            l1 = f"{emoji} {action_display} {symbol_name} {expiry_display}"
+    option_type = 'C' if is_call else 'P'
+    l1 = f"{emoji} {action_display} {symbol_name} {strike}{option_type} {expiry_display}"
     if suggestion:
         suggestion_text = _trim_decimal_tokens(suggestion)
-        suggestion_label = suggestion_text if is_enhancement else f"挂单 {suggestion_text}"
-        l1 += f" · {suggestion_label}"
+        l1 += f" · 挂单 {suggestion_text}"
 
     l2_parts = []
     if '权利金' in income_line:
-        premium_match = re.search(r'(?:组合净)?权利金[=:]([^|]+)', income_line)
+        premium_match = re.search(r'权利金[=:]([^|]+)', income_line)
         annual_match = re.search(r'年化\s*([-+]?[\d.]+)%?', income_line)
         if premium_match:
             premium_raw = premium_match.group(1).strip()
@@ -425,9 +400,8 @@ def _build_notification_block_compact(
                 premium_num_fmt = f"{float(premium_num):.2f}".rstrip('0').rstrip('.')
             except Exception:
                 premium_num_fmt = premium_num
-            label = "净权利金" if is_enhancement else "权利金"
             ccy_tail = f" {ccy}" if ccy else ''
-            l2_parts.append(f"{label} {premium_num_fmt}{ccy_tail}")
+            l2_parts.append(f"权利金 {premium_num_fmt}{ccy_tail}")
         if annual_match:
             l2_parts.append(f"年化 {_fmt_pct_compact(annual_match.group(1) + '%')}")
 
@@ -450,15 +424,14 @@ def _build_notification_block_compact(
         if delta_val and delta_val != '-':
             try:
                 delta_f = float(delta_val)
-                label = "Call Δ" if is_enhancement else "Δ"
-                l3_parts.append(f"{label} {delta_f:.2f}")
+                l3_parts.append(f"Δ {delta_f:.2f}")
             except Exception:
                 l3_parts.append(f"Δ {delta_val}")
 
     if is_call and qty_match:
         l3_parts.append(f"可卖{qty_match.group(1)}张")
 
-    if not is_enhancement and ('保证金' in detail_line or '担保' in detail_line):
+    if '保证金' in detail_line or '担保' in detail_line:
         margin_match = re.search(r'保证金占用[=:]([^|]+)', detail_line)
         if (margin_match):
             margin_val = margin_match.group(1).strip()
@@ -475,7 +448,7 @@ def _build_notification_block_compact(
     l3 = f"风险｜{' · '.join(l3_parts)}" if l3_parts else ''
 
     l4 = ''
-    if not is_enhancement and extra_detail_line:
+    if extra_detail_line:
         l4_parts = []
         event_match = re.search(r'事件[:=]\s*([^\n]+)', extra_detail_line)
         if event_match:
@@ -499,8 +472,6 @@ def _build_notification_block_compact(
 
 
 def _action_emoji(action_label: str, risk_line: str = '') -> str:
-    if _is_combo_yield_action(action_label):
-        return '💎'
     if _is_covered_call_action(action_label):
         if '不可覆盖' in risk_line or 'cover=0' in risk_line:
             return '🟡'
@@ -512,10 +483,6 @@ def _action_emoji(action_label: str, risk_line: str = '') -> str:
 
 def _is_covered_call_action(action_label: str) -> bool:
     return action_label in {'CC', 'Covered Call', '卖Call'}
-
-
-def _is_combo_yield_action(action_label: str) -> bool:
-    return '组合收益' in action_label or '收益增强' in action_label
 
 
 def _parse_shares_summary(shares: str) -> tuple[str, str, str]:
@@ -571,12 +538,6 @@ def _format_alert_line(line: str, *, account_label: str = '当前账户') -> str
         delta = parsed.extras.get('delta', '')
         iv = parsed.extras.get('iv', '') or parsed.extras.get('IV', '')
         event = parsed.extras.get('event', '')
-        linked_call = parsed.extras.get('linked_call', '')
-        linked_call_count = parsed.extras.get('linked_call_count', '')
-        linked_call_ask = parsed.extras.get('linked_call_ask', '')
-        linked_call_delta = parsed.extras.get('linked_call_delta', '')
-        linked_net_credit = parsed.extras.get('linked_net_credit', '')
-        linked_scenario_score = parsed.extras.get('linked_scenario_score', '')
         delta_show = _present_or_missing(delta, reason='告警未提供delta')
         iv_show = _present_or_missing(iv, reason='告警未提供iv')
         note = parsed.comment or SELL_PUT_NOTIFICATION_HIGH
@@ -589,18 +550,6 @@ def _format_alert_line(line: str, *, account_label: str = '当前账户') -> str
             )
         if not _is_missing_value(event):
             extra_detail_lines.append(f"- 事件: {event}")
-        if not _is_missing_value(linked_call):
-            count_part = ''
-            if not _is_missing_value(linked_call_count):
-                count_part = f"候选Call={linked_call_count}个 | "
-            extra_detail_lines.append(
-                f"- 组合收益: 推荐Call={linked_call} | "
-                f"{count_part}"
-                f"参考买价={_present_or_missing(linked_call_ask, reason='告警未提供linked_call_ask')} | "
-                f"delta={_present_or_missing(linked_call_delta, reason='告警未提供linked_call_delta')} | "
-                f"净权利金={_present_or_missing(linked_net_credit, reason='告警未提供linked_net_credit')} | "
-                f"场景评分={_present_or_missing(linked_scenario_score, reason='告警未提供linked_scenario_score')}"
-            )
         return _build_notification_block(
             account_label=account_label,
             symbol_name=parsed.symbol_name,
@@ -643,51 +592,6 @@ def _format_alert_line(line: str, *, account_label: str = '当前账户') -> str
             suggestion=parsed.suggestion,
         )
 
-    if parsed.strategy == STRATEGY_COMBO_YIELD:
-        put_bid = parsed.extras.get('put_bid', '') or parsed.extras.get('bid', '')
-        put_strike = parsed.extras.get('put_strike', '')
-        call_strike = parsed.extras.get('call_strike', '')
-        call_ask = parsed.extras.get('call_ask', '')
-        call_delta = parsed.extras.get('call_delta', '')
-        call_candidate_count = parsed.extras.get('call_candidate_count', '')
-        net_credit = parsed.extras.get('net_credit', '')
-        expected_move = parsed.extras.get('expected_move', '')
-        expected_move_iv = parsed.extras.get('expected_move_iv', '')
-        scenario_score = parsed.extras.get('scenario_score', '')
-        candidate_tail = ""
-        if not _is_missing_value(call_candidate_count):
-            candidate_tail = f" | 备选Call={call_candidate_count}个"
-        note = parsed.comment or '已按组合收益筛出推荐 Call，可作为 Combo Yield 组合方案。'
-        enh_suggestion = _combo_yield_suggestion(put_bid, call_ask)
-        return _build_notification_block(
-            account_label=account_label,
-            symbol_name=parsed.symbol_name,
-            action_label=strategy_action_label(STRATEGY_COMBO_YIELD),
-            contract=parsed.contract,
-            income_line=(
-                f"- 收益: 组合净权利金={_present_or_missing(net_credit, reason='告警未提供net_credit')} | "
-                f"{parsed.annual_show} | "
-                f"场景评分={_present_or_missing(scenario_score, reason='告警未提供scenario_score')}"
-            ),
-            contract_line=(
-                f"- 组合: Put={_present_or_missing(put_strike, reason='告警未提供put_strike')} | "
-                f"Call={_present_or_missing(call_strike, reason='告警未提供call_strike')} | "
-                f"DTE={parsed.dte_show}"
-                f"{candidate_tail}"
-            ),
-            risk_line=(
-                f"- 风控: 风险={parsed.risk_tag} | "
-                f"Call delta={_present_or_missing(call_delta, reason='告警未提供call_delta')} | "
-                f"Call ask={_present_or_missing(call_ask, reason='告警未提供call_ask')}"
-            ),
-            detail_line=(
-                f"- 预期波动: expected_move={_present_or_missing(expected_move, reason='告警未提供expected_move')} | "
-                f"IV={_present_or_missing(expected_move_iv, reason='告警未提供expected_move_iv')}"
-            ),
-            note=note,
-            suggestion=enh_suggestion,
-        )
-
     return parsed.raw
 
 
@@ -703,26 +607,12 @@ def _format_alert_line_compact(line: str, *, account_label: str = '当前账户'
         delta = parsed.extras.get('delta', '')
         iv = parsed.extras.get('iv', '') or parsed.extras.get('IV', '')
         event = parsed.extras.get('event', '')
-        linked_call = parsed.extras.get('linked_call', '')
-        linked_call_count = parsed.extras.get('linked_call_count', '')
-        linked_call_delta = parsed.extras.get('linked_call_delta', '')
-        linked_scenario_score = parsed.extras.get('linked_scenario_score', '')
         note = parsed.comment or SELL_PUT_NOTIFICATION_HIGH
         delta_show = _present_compact(delta)
         iv_show = _present_compact(iv)
         extra_detail_lines: list[str] = []
         if not _is_missing_value(event):
             extra_detail_lines.append(f"- 事件: {event}")
-        if not _is_missing_value(linked_call):
-            count_part = ''
-            if not _is_missing_value(linked_call_count):
-                count_part = f"候选Call={linked_call_count}个 | "
-            extra_detail_lines.append(
-                f"- 组合收益: 推荐Call={linked_call} | "
-                f"{count_part}"
-                f"delta={_present_compact(linked_call_delta)} | "
-                f"场景评分={_present_compact(linked_scenario_score)}"
-            )
         return _build_notification_block_compact(
             symbol_name=parsed.symbol_name,
             action_label=strategy_action_label(STRATEGY_SELL_PUT),
@@ -763,50 +653,6 @@ def _format_alert_line_compact(line: str, *, account_label: str = '当前账户'
             suggestion=parsed.suggestion,
         )
 
-    if parsed.strategy == STRATEGY_COMBO_YIELD:
-        put_bid = parsed.extras.get('put_bid', '') or parsed.extras.get('bid', '')
-        put_strike = parsed.extras.get('put_strike', '')
-        call_strike = parsed.extras.get('call_strike', '')
-        call_ask = parsed.extras.get('call_ask', '')
-        call_delta = parsed.extras.get('call_delta', '')
-        call_candidate_count = parsed.extras.get('call_candidate_count', '')
-        net_credit = parsed.extras.get('net_credit', '')
-        expected_move = parsed.extras.get('expected_move', '')
-        expected_move_iv = parsed.extras.get('expected_move_iv', '')
-        scenario_score = parsed.extras.get('scenario_score', '')
-        candidate_tail = ""
-        if not _is_missing_value(call_candidate_count):
-            candidate_tail = f" | 备选Call={call_candidate_count}个"
-        note = parsed.comment or '已按组合收益筛出推荐 Call，可作为 Combo Yield 组合方案。'
-        enh_suggestion = _combo_yield_suggestion(put_bid, call_ask)
-        return _build_notification_block_compact(
-            symbol_name=parsed.symbol_name,
-            action_label=strategy_action_label(STRATEGY_COMBO_YIELD),
-            contract=parsed.contract,
-            income_line=(
-                f"- 收益: 组合净权利金={_present_compact(net_credit)} | "
-                f"{parsed.annual_show} | "
-                f"场景评分={_present_compact(scenario_score)}"
-            ),
-            contract_line=(
-                f"- 组合: Put={_present_compact(put_strike)} | "
-                f"Call={_present_compact(call_strike)} | "
-                f"DTE={parsed.dte_show}"
-                f"{candidate_tail}"
-            ),
-            risk_line=(
-                f"- 风控: 风险={parsed.risk_tag} | "
-                f"Call delta={_present_compact(call_delta)} | "
-                f"Call ask={_present_compact(call_ask)}"
-            ),
-            detail_line=(
-                f"- 预期波动: expected_move={_present_compact(expected_move)} | "
-                f"IV={_present_compact(expected_move_iv)}"
-            ),
-            note=note,
-            suggestion=enh_suggestion,
-        )
-
     return parsed.raw
 
 
@@ -825,7 +671,6 @@ def _empty_strategy_groups() -> dict[str, list[str]]:
     return {
         STRATEGY_SELL_PUT: [],
         STRATEGY_COVERED_CALL: [],
-        STRATEGY_COMBO_YIELD: [],
         STRATEGY_OTHER: [],
     }
 
@@ -838,7 +683,7 @@ def _select_notification_groups(
     total_limit: int = 6,
 ) -> dict[str, list[str]]:
     limit = max(1, int(total_limit or 1))
-    strategy_order = (STRATEGY_SELL_PUT, STRATEGY_COVERED_CALL, STRATEGY_COMBO_YIELD, STRATEGY_OTHER)
+    strategy_order = (STRATEGY_SELL_PUT, STRATEGY_COVERED_CALL, STRATEGY_OTHER)
     priority_groups = [
         _group_by_strategy(section_lines)
         for section_lines in (high_lines, medium_lines, low_lines)
@@ -956,12 +801,6 @@ def build_notification(
         if groups[STRATEGY_COVERED_CALL]:
             call_label = strategy_section_label(STRATEGY_COVERED_CALL)
             emit_fn('### CC' if use_compact else call_label, groups[STRATEGY_COVERED_CALL])
-        if groups[STRATEGY_COMBO_YIELD]:
-            enhancement_label = strategy_section_label(STRATEGY_COMBO_YIELD)
-            emit_fn(
-                '### 组合' if use_compact else enhancement_label,
-                groups[STRATEGY_COMBO_YIELD],
-            )
         if groups[STRATEGY_OTHER]:
             other_label = strategy_section_label(STRATEGY_OTHER)
             emit_fn(f'### {other_label}' if use_compact else other_label, groups[STRATEGY_OTHER])

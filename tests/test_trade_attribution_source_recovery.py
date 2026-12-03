@@ -109,8 +109,6 @@ def _ledger_fixture(tmp_path, monkeypatch, *, actions=False, foreign_ledger=Fals
 
 def _stub_provider_boundaries(monkeypatch):
     """Existing reconcile tests stub these; the market binding stays real."""
-    monkeypatch.setattr(attribution_mod, "read_attribution_combo_evidence",
-                        lambda *args, **kwargs: {"complete": True, "exposures": []})
     monkeypatch.setattr("src.application.wheel.capacity.observe_trade_attribution_capacity",
                         lambda **kwargs: {})
     cached = []
@@ -130,9 +128,9 @@ def test_source_coordinator_binds_each_market_to_its_own_generated_config(tmp_pa
     repo, _fixture_config, runtime_root = _ledger_fixture(tmp_path, monkeypatch)
     cached = _stub_provider_boundaries(monkeypatch)
     source_yaml, us_path = _write_runtime_config(
-        tmp_path, runtime_root, market="us", document=_source_document(combo_mode="confirm"))
+        tmp_path, runtime_root, market="us", document=_source_document(combo_mode="off"))
     _, hk_path = _write_runtime_config(
-        tmp_path, runtime_root, market="hk", document=_source_document(combo_mode="confirm"),
+        tmp_path, runtime_root, market="hk", document=_source_document(combo_mode="off"),
         name=source_yaml.name)
     _config_path, us_config = load_runtime_config(config_path=us_path, expected_market="us")
     hk_execution_key = execution_identity_from_input(_HK_EXECUTION)
@@ -141,7 +139,7 @@ def test_source_coordinator_binds_each_market_to_its_own_generated_config(tmp_pa
     def capture(repo_arg, **kwargs):
         before = len(cached)
         result = original(repo_arg, **kwargs)
-        calls.append((kwargs["account"], kwargs["market"], kwargs["config"], kwargs["combo_mode"],
+        calls.append((kwargs["account"], kwargs["market"], kwargs["config"], kwargs.get("combo_mode", "off"),
                       list(cached[before:])))
         return result
     monkeypatch.setattr(attribution_mod, "reconcile_trade_attribution_account", capture)
@@ -157,7 +155,7 @@ def test_source_coordinator_binds_each_market_to_its_own_generated_config(tmp_pa
     assert us_call[2] == us_config and us_call[3] == "off"
     assert hk_call[2]["_generated"]["market"] == "hk"
     assert hk_call[2]["config_source_path"] == str(hk_path)
-    assert hk_call[3] == "confirm"
+    assert hk_call[3] == "off"
     assert hk_execution_key in hk_call[4] and hk_execution_key not in us_call[4]
     assert set(recovery) == {"lx"} and set(recovery["lx"]) == {"us", "hk"}
     assert recovery["lx"]["us"]["errors"] == [] and recovery["lx"]["hk"]["errors"] == []

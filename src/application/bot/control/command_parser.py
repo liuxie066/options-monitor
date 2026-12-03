@@ -109,8 +109,8 @@ def parse_bot_control_command(
             except (ValueError, TypeError, RecursionError) as exc:
                 raise AgentToolError(code="INPUT_ERROR", message=f"批量归属输入无效：{exc}") from exc
             return _intent("attribution_preview", {"account": args[0], **batch})
-        if len(args) not in {3, 4} or args[0] not in account_set or args[2] not in {"ordinary", "wheel", "combo"}:
-            raise AgentToolError(code="INPUT_ERROR", message="格式：/attribute <账户> <execution_key> <ordinary|wheel|combo> [target_id]；多分支 Wheel 用逗号列出每张合约的分支 ID。")
+        if len(args) not in {3, 4} or args[0] not in account_set or args[2] not in {"ordinary", "wheel"}:
+            raise AgentToolError(code="INPUT_ERROR", message="格式：/attribute <账户> <execution_key> <ordinary|wheel> [target_id]；多分支 Wheel 用逗号列出每张合约的分支 ID。")
         return _intent("attribution_preview", {"account": args[0], "execution_key": args[1], "action": args[2],
                                                **({"target_id": args[3]} if len(args) == 4 else {})})
     if command in _COMMANDS["manual_trade_open"]:
@@ -189,15 +189,13 @@ def validate_attribution_batch(batch: object) -> None:
         targets = set(member) & {"target_id", "wheel_call_allocations"}
         if action == "ordinary" and not targets:
             continue
-        if action not in {"wheel", "combo"} or len(targets) != 1:
-            raise ValueError("ordinary 不带目标；wheel/combo 必须提供唯一目标")
+        if action != "wheel" or len(targets) != 1:
+            raise ValueError("ordinary 不带目标；wheel 必须提供唯一目标")
         if "target_id" in targets:
             if not identity(member["target_id"]) or "," in member["target_id"]:
                 raise ValueError("target_id 必须是单个非空身份")
-        elif action == "wheel":
-            parse_wheel_call_allocations(member["wheel_call_allocations"])
         else:
-            raise ValueError("combo 必须指定 group ID")
+            parse_wheel_call_allocations(member["wheel_call_allocations"])
 
 
 def _intent(name: str, arguments: dict[str, object] | None = None) -> ControlCommand:

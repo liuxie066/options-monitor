@@ -64,7 +64,6 @@ from src.application.ledger.api import (
     open_position_ledger,
     project_trade_event_log as project_stored_trade_events_to_position_lots,
     read_current_position_projection,
-    record_combo_trade_open,
     record_manual_position_adjustments,
     record_manual_position_close,
     refresh_position_lot_projection as rebuild_position_lots_from_trade_events,
@@ -1221,7 +1220,7 @@ def _phase_3a_operation(repo: Any, *, key: str, spec: Mapping[str, Any]) -> Any:
                 "contract_key": call_key.to_dict(),
             },
         )
-        return record_combo_trade_open(repo, event=event, combo_identity_intent=intent)
+        raise ValueError("combo_trade_open benchmark operation retired alongside combo_yield")
     raise ValueError(f"unsupported Phase 3A operation: {key}")
 
 

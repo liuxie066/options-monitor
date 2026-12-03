@@ -18,10 +18,6 @@ accounts:
       trd_env: REAL
     futu_account_id: "REPLACE_WITH_FUTU_ACCOUNT_ID"
 
-trade_intake:
-  combo_reconciliation:
-    accounts: {}
-
 portfolio:
   holdings:
     enabled: false
@@ -59,7 +55,6 @@ markets:
           enabled: true
           dte: [20, 60]
           strike: [90, 120]
-        combo_yield: true
 
   hk:
     accounts: [lx]

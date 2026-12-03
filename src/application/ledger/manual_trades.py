@@ -27,6 +27,7 @@ from domain.domain.ledger.position_fields import (
     strategy_metadata_fields_from_payload,
 )
 from domain.domain.option_position_identity import normalize_currency
+from domain.domain.strategy_vocab import STRATEGY_COMBO_YIELD, canonical_strategy_id
 from domain.domain.trade_contract_identity import canonical_contract_symbol, derive_trade_side, require_option_multiplier
 from src.application.ledger.position_projection_runtime import (
     PositionProjectionEventSnapshot,
@@ -565,6 +566,11 @@ def persist_manual_open_event(
             )
         }
     )
+    _reject_retired_combo_yield_manual_write(
+        action="manual open",
+        strategy_snapshot=strategy_snapshot,
+        strategy_payload=strategy_payload,
+    )
     event = TradeEvent(
         event_id=event_id,
         event_type="open",
@@ -705,6 +711,29 @@ def persist_manual_close_event(
         return persist_trade_event_object(repo, event)
 
 
+def _reject_retired_combo_yield_manual_write(
+    *,
+    action: str,
+    strategy: Any = None,
+    strategy_group_id: Any = None,
+    strategy_snapshot: Any = None,
+    strategy_payload: Any = None,
+) -> None:
+    snap = strategy_snapshot if isinstance(strategy_snapshot, dict) else {}
+    payload = strategy_payload if isinstance(strategy_payload, dict) else {}
+    for candidate_strategy in (strategy, snap.get("strategy"), payload.get("strategy")):
+        if canonical_strategy_id(candidate_strategy) == STRATEGY_COMBO_YIELD:
+            raise ValueError(f"{action} with strategy=combo_yield has been retired")
+    for candidate_group_id in (
+        strategy_group_id,
+        snap.get("strategy_group_id"),
+        payload.get("strategy_group_id"),
+    ):
+        text = str(candidate_group_id or "").strip().lower()
+        if text.startswith(("combo_yield:", "combo:", "combo-yield:")):
+            raise ValueError(f"{action} with strategy=combo_yield has been retired")
+
+
 def _build_manual_adjust_event(
     repo: Any,
     *,
@@ -724,6 +753,12 @@ def _build_manual_adjust_event(
     strategy_snapshot: dict[str, Any] | None = None,
     as_of_ms: int | None = None,
 ) -> tuple[TradeEvent, PositionLotPatch]:
+    _reject_retired_combo_yield_manual_write(
+        action="manual adjust",
+        strategy=strategy,
+        strategy_group_id=strategy_group_id,
+        strategy_snapshot=strategy_snapshot,
+    )
     fields = assert_position_lot_target_matches_current_state(
         repo,
         lot_id=lot_id,

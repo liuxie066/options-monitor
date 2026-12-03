@@ -44,7 +44,7 @@ def test_build_symbols_summary_tolerates_missing_annualized_return_column(tmp_pa
     assert pd.isna(df.loc[0, 'net_income'])
 
 
-def test_build_symbols_digest_deduplicates_symbols_with_combo_yield_section(tmp_path: Path) -> None:
+def test_build_symbols_digest_deduplicates_symbols_without_combo_yield_section(tmp_path: Path) -> None:
 
     from src.application.report_builders import build_symbols_digest
 
@@ -60,10 +60,13 @@ def test_build_symbols_digest_deduplicates_symbols_with_combo_yield_section(tmp_
     assert text.count("## NVDA") == 1
     assert "### Cash-Secured Put (CSP)" in text
     assert "### Covered Call (CC)" in text
-    assert "### Combo Yield" in text
-    assert "enhance alert" in text
+    assert "### Combo Yield" not in text
+    assert "enhance alert" not in text
     assert "### Rebound Combo" not in text
     assert "combo alert" not in text
+    assert "组合增强" not in text
+    assert "SP+LC" not in text
+    assert "CC+LP" not in text
 
 
 def test_scheduled_symbols_summary_keeps_csv_without_rendering_text(tmp_path, monkeypatch, capsys):

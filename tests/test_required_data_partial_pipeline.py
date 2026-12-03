@@ -167,8 +167,6 @@ def test_frozen_partial_ranges_reach_candidate_runner_and_keep_partial_status(tm
         run_sell_put_scan_fn=scan, empty_sell_put_summary_fn=lambda *_args, **_kwargs: {},
         run_sell_call_scan_fn=lambda **_kwargs: None,
         empty_sell_call_summary_fn=lambda *_args, **_kwargs: {},
-        run_combo_yield_scan_fn=lambda **_kwargs: None,
-        empty_combo_yield_summary_fn=lambda *_args, **_kwargs: {},
     )
     report = tmp_path / "reports"
     rows = run_symbol_monitoring(

@@ -113,14 +113,12 @@ from src.application.ledger.writer import (
     _trade_event_from_normalized_deal,
     accept_option_close_evidence_atomically,
     record_zero_price_option_close_atomically,
-    adopt_existing_combo_identity_atomically,
     advance_lifecycle_case_state_atomically,
     apply_lifecycle_allocation_atomically,
     bind_lifecycle_timing_policy_atomically,
     discover_expired_lifecycle_cases_atomically,
     persist_normalized_trade_events_atomically,
     persist_trade_event,
-    persist_trade_event_with_combo_identity,
     record_assigned_stock_event_atomically,
     record_lifecycle_evidence_issue_atomically,
     rebuild_position_lots_from_trade_events,
@@ -2286,42 +2284,6 @@ def refresh_position_lot_projection(repo: Any) -> ProjectionRefreshResult:
     return rebuild_position_lots_from_trade_events(getattr(repo, "primary_repo", repo))
 
 
-def record_combo_trade_open(
-    repo: Any,
-    *,
-    event: Any,
-    combo_identity_intent: dict[str, Any],
-) -> dict[str, Any]:
-    return persist_trade_event_with_combo_identity(
-        repo,
-        event,
-        combo_identity_intent=combo_identity_intent,
-    )
-
-
-def adopt_existing_combo_identity(
-    repo: Any,
-    *,
-    strategy_group_id: str,
-    funding_put_lot_id: str,
-    funding_put_open_event_id: str,
-    participation_call_lot_id: str,
-    participation_call_open_event_id: str,
-    expected_contracts: int,
-    apply_changes: bool = False,
-) -> dict[str, Any]:
-    return adopt_existing_combo_identity_atomically(
-        repo,
-        group_id=strategy_group_id,
-        funding_put_lot_id=funding_put_lot_id,
-        funding_put_open_event_id=funding_put_open_event_id,
-        participation_call_lot_id=participation_call_lot_id,
-        participation_call_open_event_id=(participation_call_open_event_id),
-        expected_contracts=expected_contracts,
-        apply_changes=apply_changes,
-    )
-
-
 def record_lifecycle_allocation(
     repo: Any,
     *,
@@ -2630,7 +2592,6 @@ def verify_position_lot_projection(
 
 
 __all__ = [
-    "adopt_existing_combo_identity",
     "BrokerTradeOpenPreviewResult",
     "BrokerTradeOperation",
     "ExpiredCloseDecision",
@@ -2656,7 +2617,6 @@ __all__ = [
     "record_broker_trade_close",
     "record_broker_trade_open",
     "record_assigned_stock_event",
-    "record_combo_trade_open",
     "record_expired_position_closes",
     "record_lifecycle_assignment",
     "record_lifecycle_exercise",

@@ -166,29 +166,3 @@ def test_missing_history_does_not_grant_release_of_existing_wheel_relationship(t
             "combo_evidence": evidence, "member_decisions": ({"execution_key": fact["execution_key"],
                 "candidate_id": "ordinary"},)})
     assert api.read_trade_attribution_snapshot(repo, account="lx", market="us") == before
-
-
-@pytest.mark.parametrize("manual", [False, True])
-def test_missing_history_still_blocks_combo_candidate(tmp_path, monkeypatch, manual):
-    from test_combo_reconciliation_application import _put_open, _call_open, BASE_TIME_MS
-    from test_trades_combo_reconciliation import _exposure
-    monkeypatch.setattr("time.time", lambda: (BASE_TIME_MS + 5000) / 1000)
-    monkeypatch.setattr("src.application.ledger.trade_attribution.trade_attribution_capacity_check",
-                        lambda **_: {"status": "available", "reason_codes": []})
-    repo = SQLiteOptionPositionsRepository(tmp_path / "combo.sqlite3")
-    for event in (_put_open(), _call_open()):
-        persist_trade_event_object(repo, event)
-    config = {"market": "us", "accounts": ["lx"],
-        "account_settings": {"lx": {"futu": {"account_id": "1001", "trd_env": "REAL"}}},
-        "trade_intake": {"combo_reconciliation": {"accounts": {"lx": "confirm"}}}}
-    evidence = {"complete": False, "exposures": [_exposure()]}
-    before = api.read_trade_attribution_snapshot(repo, account="lx", market="us")
-    view = api.build_trade_attribution_view(before, config=config, account="lx", market="us",
-        now_ms=BASE_TIME_MS + 5000, combo_evidence=evidence)
-    fact = next(row for row in view["rows"] if row["open_event_id"] == "put-open")
-    assert fact["candidate_ids"]
-    with pytest.raises(ValueError, match="identity or dependencies changed"):
-        api.apply_trade_attribution(repo, account="lx", market="us", config=config, execution_key=fact["execution_key"],
-            candidate_id=fact["candidate_ids"][0], expected_input_hash=fact["input_hash"], request_id="blocked-combo",
-            actor="test:operator", manual=manual, combo_evidence=evidence, capacity_observation={}, combo_mode="confirm")
-    assert api.read_trade_attribution_snapshot(repo, account="lx", market="us") == before

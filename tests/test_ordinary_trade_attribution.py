@@ -16,7 +16,6 @@ from src.application.ledger.api import (apply_trade_attribution, build_trade_att
 from src.application.ledger.repository import SQLiteOptionPositionsRepository
 from src.application.ledger.writer import persist_trade_event_object
 from src.application.trades import attribution
-from test_combo_reconciliation_domain import _exposure
 
 
 FILL = int(datetime(2026, 7, 31, 15, tzinfo=timezone.utc).timestamp() * 1000)
@@ -85,9 +84,7 @@ def _scope(tmp_path, monkeypatch, option="put", policy_start=FILL-1):
     observation = {"portfolio": portfolio, "ordinary_evidence": {"scope": scope,
         "window_start_ms": start, "window_end_ms": NOW, "observed_at_ms": NOW,
         "history": history, "executions": [execution], "current_orders": deepcopy(orders), "history_orders": deepcopy(orders)}}
-    exposures = [_exposure(delivery_confirmed=True, generated_at_ms=FILL-1000, valid_until_ms=FILL+60000,
-        exposure_id="exposure-"+str(i), occurrence_id="occ-"+str(i)) for i in range(2)] if option=="put" else []
-    evidence = {"complete": True, "exposures": exposures}
+    evidence = {"complete": True, "exposures": []}
     monkeypatch.setattr(attribution.time, "time", lambda: NOW / 1000)
     context = dict(config=config, market="us", account="lx", combo_mode="confirm", combo_evidence=evidence,
                    capacity_observation=observation)
@@ -133,7 +130,7 @@ def test_complete_ordinary_preview_apply_retry_and_economics(tmp_path, monkeypat
 @pytest.mark.parametrize("change", ["missing", "partial", "stale", "future", "scope", "history_scope",
     "covered_window", "active_order", "unknown_order", "order_quantity", "missing_order", "duplicate_order",
     "unapplied", "changed_content", "missing_fill", "bad_execution", "old_portfolio", "cash", "position",
-    "incomplete_recommendations", "disabled", "policy_after_fill", "exposure_still_valid"])
+    "disabled", "policy_after_fill"])
 def test_incomplete_or_conflicting_evidence_never_auto_defaults(tmp_path, monkeypatch, change):
     repo, context = _scope(tmp_path, monkeypatch,
         policy_start=None if change=="disabled" else FILL+1 if change=="policy_after_fill" else FILL-1)
@@ -161,8 +158,6 @@ def test_incomplete_or_conflicting_evidence_never_auto_defaults(tmp_path, monkey
     elif change=="old_portfolio": observation["portfolio"]["position_snapshot_input"]["observed_at_utc"] = _iso(NOW-1)
     elif change=="cash": observation["portfolio"]["cash_by_currency"] = {"USD": 0}
     elif change=="position": observation["portfolio"]["position_snapshot_input"]["rows"][0]["quantity"] = "2"
-    elif change=="incomplete_recommendations": context["combo_evidence"]["complete"] = False
-    elif change=="exposure_still_valid": context["combo_evidence"]["exposures"][0]["valid_until_ms"] = NOW+1
     row, = _view(repo, context)["rows"]
     assert row["selected_candidate_id"] is None, row
     before = repo.list_trade_events()
@@ -229,7 +224,6 @@ def test_periodic_reconciliation_writes_one_ordinary_decision(tmp_path, monkeypa
         observations.append(kwargs)
         return deepcopy(context["capacity_observation"])
     monkeypatch.setattr("src.application.wheel.capacity.observe_trade_attribution_capacity", observe)
-    monkeypatch.setattr(attribution, "read_attribution_combo_evidence", lambda *a,**kw: context["combo_evidence"])
     monkeypatch.setattr("src.application.trades.inbox.cache_trade_attribution_result", lambda *a,**kw: 0)
     args = dict(config=context["config"], account="lx", market="us", runtime_root=tmp_path,
                 inbox_path=tmp_path/"inbox.sqlite3", combo_mode="confirm")
@@ -292,7 +286,6 @@ def test_settled_execution_history_allows_periodic_ordinary_apply_and_retry(tmp_
     assert repo.list_trade_events() == before
     monkeypatch.setattr("src.application.wheel.capacity.observe_trade_attribution_capacity",
                         lambda **_: deepcopy(context["capacity_observation"]))
-    monkeypatch.setattr(attribution, "read_attribution_combo_evidence", lambda *a, **kw: context["combo_evidence"])
     monkeypatch.setattr("src.application.trades.inbox.cache_trade_attribution_result", lambda *a, **kw: 0)
     reconcile = dict(config=context["config"], account="lx", market="us", runtime_root=tmp_path,
                      inbox_path=tmp_path/"inbox.sqlite3", combo_mode="confirm")
@@ -358,22 +351,6 @@ def _add_window_execution(repo, context, execution, *, snapshot_quantity=None):
         rows.append(call)
 
 
-def test_late_complete_pair_can_replace_rule_ordinary_automatically(tmp_path, monkeypatch):
-    repo, context = _scope(tmp_path, monkeypatch)
-    apply_trade_attribution(repo, **_args(repo, context))
-    monkeypatch.setattr(attribution.time, "time", lambda: (NOW+1)/1000)
-    _add_window_execution(repo, context, _execution(key="late", option="call", side="buy", strike=110, occurred=FILL+1000),
-                          snapshot_quantity=1)
-    row = next(row for row in _view(repo, context)["rows"] if row["open_event_id"]=="fill")
-    assert row["status"] == "pending" and row["selected_candidate_id"].startswith("combo:"), row
-    applied = apply_trade_attribution(repo, **{**context, "execution_key":row["execution_key"],
-        "candidate_id":row["selected_candidate_id"], "expected_input_hash":row["input_hash"],
-        "request_id":"late-pair", "actor":"trade_intake:attribution_rule"})
-    assert applied["status"]=="linked" and applied["strategy"]=="combo_yield"
-    assert {row["status"] for row in _view(repo, context)["rows"]}=={"linked"}
-    assert len([event for event in repo.list_trade_events() if event["event_type"]=="adjust"])==3
-
-
 @pytest.mark.parametrize("multiple", [False, True])
 def test_asymmetric_or_multiple_actual_pairs_remain_pending_with_complete_evidence(tmp_path, monkeypatch, multiple):
     repo, context = _scope(tmp_path, monkeypatch)
@@ -434,7 +411,6 @@ def test_durable_rule_ordinary_stays_ordinary_in_read_only_views(tmp_path, monke
     assert "existing_ordinary_preserved" in row["reason_codes"]
     from src.application import daily_decision_brief_service as brief
     monkeypatch.setattr(brief, "resolve_position_ledger_sqlite_path", lambda **kwargs: repo.db_path)
-    monkeypatch.setattr(attribution, "read_attribution_combo_evidence", lambda *args, **kwargs: read_context["combo_evidence"])
     pending, error = brief._pending_attribution_for_brief(base=tmp_path, config=context["config"],
         account="lx", market="us", now_ms=NOW)
     assert error is None and pending==[]

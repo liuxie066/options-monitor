@@ -31,10 +31,6 @@ from src.application.config_loader import load_config
 from src.application.symbol_aliases import symbol_aliases_from_config
 from src.application.trades.futu_detail_lookup import enrich_trade_push_payload_with_account_id
 from src.application.trades.account_mapping import resolve_trade_intake_config
-from src.application.trades.combo_reconciliation import (
-    reconcile_account_post_trade_combos,
-    trade_combo_runtime_environment,
-)
 from src.application.trades.normalizer import normalize_trade_deal
 from src.application.trades.resolver import resolve_trade_deal
 from src.application.trades.state import (
@@ -369,35 +365,6 @@ def _dispatch_portfolio_refresh_intent(
         )
 
 
-def _attach_combo_reconciliation_after_open(
-    result: dict[str, Any],
-    *,
-    apply_changes: bool,
-    mode: str,
-    reconcile_fn: Callable[[], dict[str, Any]],
-) -> dict[str, Any]:
-    """Attach post-commit diagnostics without changing the trade outcome."""
-
-    mode_value = str(mode or "off").strip().lower()
-    if (
-        not apply_changes
-        or mode_value == "off"
-        or str(result.get("status") or "").strip().lower() != "applied"
-        or str(result.get("action") or "").strip().lower() not in {"open", "open_close"}
-    ):
-        return result
-    try:
-        result["combo_reconciliation"] = reconcile_fn()
-    except Exception as exc:
-        result["combo_reconciliation"] = {
-            "ok": False,
-            "status": "failed",
-            "mode": mode_value,
-            "error": f"{type(exc).__name__}: {exc}",
-        }
-    return result
-
-
 def _receipt_deal_snapshot(deal: Any) -> dict[str, Any]:
     return {key: getattr(deal, key, None) for key in (
         "deal_id", "internal_account", "futu_account_id", "symbol", "option_type", "side",
@@ -558,10 +525,9 @@ def _trade_attribution_diagnosis(
         from domain.domain.symbol_identity import symbol_market
         from domain.domain.trade_execution import execution_identity_from_input
         from src.application.ledger.api import read_trade_attribution_snapshot
-        from src.application.trades.account_mapping import combo_reconciliation_mode_for_account
         from src.application.trades.attribution import (
-            attribution_focus_open_event_id, attribution_result_payload, bind_attribution_market_config,
-            build_trade_attribution_view, read_attribution_combo_evidence)
+            attribution_result_payload, bind_attribution_market_config,
+            build_trade_attribution_view)
 
         market = str(symbol_market(symbol) or "").lower()
         bound = bind_attribution_market_config(config=config, repo=repo, account=account, market=market,
@@ -569,10 +535,7 @@ def _trade_attribution_diagnosis(
         rows = read_trade_attribution_snapshot(repo, account=account, market=market)
         instant = int(time.time() * 1000)
         execution_key = execution_identity_from_input(execution)
-        evidence = read_attribution_combo_evidence(rows, account=account, runtime_root=runtime_root, now_ms=instant,
-            focus_open_event_id=attribution_focus_open_event_id(rows, account=account, execution_key=execution_key))
-        view = build_trade_attribution_view(rows, config=bound, account=account, market=market, now_ms=instant,
-            combo_evidence=evidence, combo_mode=combo_reconciliation_mode_for_account(bound, account=account))
+        view = build_trade_attribution_view(rows, config=bound, account=account, market=market, now_ms=instant)
         matched = [row for row in view["rows"] if row["execution_key"] == execution_key]
         if len(matched) != 1:
             return {}
@@ -1496,9 +1459,6 @@ def main(argv: list[str] | None = None) -> int:
                 receipt_config=intake_cfg["receipt"],
                 repo=repo,
             )
-            combo_mode = str(
-                manual_source.get("combo_reconciliation_mode") or "off"
-            ).strip().lower()
             result = _process_payload(
                 payload,
                 repo=repo,
@@ -1513,25 +1473,6 @@ def main(argv: list[str] | None = None) -> int:
                 config=cfg,
                 config_path=cfg_path,
                 runtime_root=runtime_root,
-                before_receipt_fn=None if args.recover_skipped else lambda current: _attach_combo_reconciliation_after_open(
-                    current,
-                    apply_changes=apply_changes,
-                    mode=combo_mode,
-                    reconcile_fn=lambda: reconcile_account_post_trade_combos(
-                        repo=repo,
-                        runtime_root=runtime_root,
-                        account=str(
-                            current.get("account")
-                            or manual_source.get("account")
-                            or ""
-                        ),
-                        runtime_environment=trade_combo_runtime_environment(
-                            host=manual_host,
-                            port=manual_port,
-                        ),
-                        mode=combo_mode,
-                    ),
-                ),
                 on_result_fn=None if args.recover_skipped else receipt_callback,
                 retry_failed_deal=bool(args.retry_failed or (args.inbox_id and not args.recover_skipped)),
                 recover_skipped=bool(args.recover_skipped),
@@ -2332,13 +2273,6 @@ def _run_listener_source_loop(
     ) or Path(state_path).with_name("trade_intake_backfill_checkpoint.json")
     host = str(source.get("host") or "127.0.0.1")
     port = int(source.get("port") or 11111)
-    combo_mode = str(
-        source.get("combo_reconciliation_mode") or "off"
-    ).strip().lower()
-    combo_runtime_environment = trade_combo_runtime_environment(
-        host=host,
-        port=port,
-    )
     account_mapping = dict(source.get("account_mapping") or {})
     futu_account_ids = list(source.get("futu_account_ids") or [])
     settlement_observation = source.get("settlement_observation")
@@ -2476,15 +2410,6 @@ def _run_listener_source_loop(
         if settlement_quote_gateway is not None:
             settlement_quote_gateway.close()
 
-    def _run_combo_reconciliation() -> dict[str, Any]:
-        return reconcile_account_post_trade_combos(
-            repo=repo,
-            runtime_root=runtime_root,
-            account=str(source.get("account") or ""),
-            runtime_environment=combo_runtime_environment,
-            mode=combo_mode,
-        )
-
     def _process_payload_with_lifecycle_runtime(
         payload: dict[str, Any],
         **kwargs: Any,
@@ -2507,12 +2432,6 @@ def _run_listener_source_loop(
                 }
         result = _process_payload(
             payload,
-            before_receipt_fn=lambda current: _attach_combo_reconciliation_after_open(
-                current,
-                apply_changes=apply_changes,
-                mode=combo_mode,
-                reconcile_fn=_run_combo_reconciliation,
-            ),
             **kwargs,
         )
         if preparation_error is not None:
@@ -2755,7 +2674,6 @@ def _run_listener_source_loop(
     last_inbox_retry_monotonic: float | None = None
     portfolio_refresh_cursor: str | None = None
     last_lifecycle_due_monotonic: float | None = None
-    last_combo_reconciliation_monotonic: float | None = None
     backfill_cfg = dict(source.get("backfill") or intake_cfg.get("backfill") or {})
     reconnect_floor_sec = max(1, int(source.get("reconnect_sec") or intake_cfg.get("reconnect_sec") or 5))
     reconnect_delay_sec = reconnect_floor_sec
@@ -2801,7 +2719,7 @@ def _run_listener_source_loop(
             try:
                 status_state["attribution_recovery"] = reconcile_trade_attribution_source(
                     repo, config=cfg, accounts=sorted(set(account_mapping.values())),
-                    runtime_root=runtime_root, inbox_path=inbox_path, combo_mode=combo_mode,
+                    runtime_root=runtime_root, inbox_path=inbox_path,
                     cursors=cursors, stop_event=stop)
             except Exception as exc:
                 status_state["attribution_recovery"] = {"error": f"{type(exc).__name__}: {exc}"}
@@ -3027,25 +2945,6 @@ def _run_listener_source_loop(
                             "last_lifecycle_due_error"
                         ] = f"{type(exc).__name__}: {exc}"
                     last_lifecycle_due_monotonic = now_mono
-                combo_reconciliation_due = (
-                    bool(apply_changes)
-                    and combo_mode != "off"
-                    and (
-                        last_combo_reconciliation_monotonic is None
-                        or now_mono - last_combo_reconciliation_monotonic >= 60
-                    )
-                )
-                if combo_reconciliation_due:
-                    try:
-                        with process_lock:
-                            combo_result = _run_combo_reconciliation()
-                        status_state["last_combo_reconciliation"] = combo_result
-                        status_state.pop("last_combo_reconciliation_error", None)
-                    except Exception as exc:
-                        status_state["last_combo_reconciliation_error"] = (
-                            f"{type(exc).__name__}: {exc}"
-                        )
-                    last_combo_reconciliation_monotonic = now_mono
                 should_backfill = bool(backfill_cfg.get("enabled", True))
                 if should_backfill:
                     interval_sec = int(backfill_cfg.get("interval_sec") or 300)
@@ -3135,26 +3034,6 @@ def _run_listener_source_loop(
                                     "error": result["error"],
                                 },
                             )
-                        if apply_changes and combo_mode != "off":
-                            try:
-                                with process_lock:
-                                    combo_result = _run_combo_reconciliation()
-                                result["combo_reconciliation"] = combo_result
-                                status_state["last_combo_reconciliation"] = combo_result
-                                status_state.pop(
-                                    "last_combo_reconciliation_error",
-                                    None,
-                                )
-                            except Exception as exc:
-                                error = f"{type(exc).__name__}: {exc}"
-                                result["combo_reconciliation"] = {
-                                    "ok": False,
-                                    "status": "failed",
-                                    "mode": combo_mode,
-                                    "error": error,
-                                }
-                                status_state["last_combo_reconciliation_error"] = error
-                            last_combo_reconciliation_monotonic = time.monotonic()
                         last_backfill_monotonic = time.monotonic()
                         if result.get("ok"):
                             with order_hints_lock:

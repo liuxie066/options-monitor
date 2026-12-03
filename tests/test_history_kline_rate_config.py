@@ -182,8 +182,7 @@ def _ordinary(state, strict=False):
         build_converter_fn=noop, apply_prefilters_fn=prefilter, apply_multiplier_cache_fn=noop,
         ensure_required_data_fn=steps.ensure_required_data, run_sell_put_scan_fn=noop,
         empty_sell_put_summary_fn=noop, run_sell_call_scan_fn=noop,
-        empty_sell_call_summary_fn=noop, run_combo_yield_scan_fn=noop,
-        empty_combo_yield_summary_fn=noop)
+        empty_sell_call_summary_fn=noop)
     return monitoring.run_symbol_monitoring(inputs=monitoring.SymbolMonitoringInputs(
         py=sys.executable, base=state.base, symbol_cfg=_symbol(), top_n=1, portfolio_ctx=None,
         usd_per_cny_exchange_rate=None, cny_per_hkd_exchange_rate=None, timeout_sec=20,

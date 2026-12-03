@@ -31,7 +31,6 @@ def _setup(tmp_path, monkeypatch, *, actions=False):
     def cache(_path, *, execution_key, result):
         cached.append(deepcopy(result))
         return 0
-    monkeypatch.setattr(mod, 'read_attribution_combo_evidence', evidence)
     monkeypatch.setattr('src.application.wheel.capacity.observe_trade_attribution_capacity', observe)
     monkeypatch.setattr(mod, 'build_trade_attribution_view', build)
     monkeypatch.setattr('src.application.trades.inbox.cache_trade_attribution_result', cache)
@@ -61,14 +60,14 @@ def test_unchanged_batch_builds_one_view_and_next_call_refreshes(tmp_path, monke
     assert len(snapshots) == 1
     assert fact_projections == ["lx"]
     assert first['checked'] >= 2 and first['errors'] == [] and first['next_cursor'] == ''
-    assert len(views) == len(observed) == len(evidence) == 1
+    assert len(views) == len(observed) == 1
     expected = {row['execution_key']: mod.attribution_result_payload(row) for row in views[0]['rows']}
     assert all(row == expected[row['execution_key']] for row in cached)
     monkeypatch.setattr(mod.time, 'time', lambda: 65)
     mod.reconcile_trade_attribution_account(repo, **args)
     assert len(snapshots) == 2
     assert fact_projections == ["lx", "lx"]
-    assert len(views) == len(observed) == len(evidence) == 2
+    assert len(views) == len(observed) == 2
     assert views[1]['rows'][0]['evaluated_at_ms'] == 65000
 
 
@@ -112,7 +111,7 @@ def test_concurrent_full_snapshot_change_rebuilds_batch(tmp_path, monkeypatch, c
     monkeypatch.setattr(mod, "build_trade_attribution_view", record_prepared)
     result = mod.reconcile_trade_attribution_account(repo, **args)
     assert result['errors'] == []
-    assert len(views) == 2 and len(evidence) == 2 and len(observed) == 1
+    assert len(views) == 2 and len(observed) == 1
     assert len(prepared) == 2 and prepared[0] and prepared[1] is None
     if change == 'fee':
         assert [e['event_id'] for e in repo.list_trade_events()] == [e['event_id'] for e in before]
@@ -149,7 +148,7 @@ def test_time_expiry_between_batch_and_action_cannot_write(tmp_path, monkeypatch
     assert read_trade_attribution_snapshot(repo, account='lx', market='us') == before
 
 
-@pytest.mark.parametrize('cancel_at', ['before', 'evidence', 'observation', 'view', 'cache'])
+@pytest.mark.parametrize('cancel_at', ['before', 'observation', 'view', 'cache'])
 def test_cancellation_stops_at_phase_boundary_and_preserves_cursor(tmp_path, monkeypatch, cancel_at):
     repo, args, observed, evidence, views, cached, cache = _setup(tmp_path, monkeypatch)
     stop = Event()
@@ -162,8 +161,7 @@ def test_cancellation_stops_at_phase_boundary_and_preserves_cursor(tmp_path, mon
             return result
         monkeypatch.setattr('src.application.trades.inbox.cache_trade_attribution_result', stop_cache)
     else:
-        owner, name = (mod, 'read_attribution_combo_evidence') if cancel_at == 'evidence' else (
-            mod, 'build_trade_attribution_view') if cancel_at == 'view' else (
+        owner, name = (mod, 'build_trade_attribution_view') if cancel_at == 'view' else (
             __import__('src.application.wheel.capacity', fromlist=['observe_trade_attribution_capacity']), 'observe_trade_attribution_capacity')
         original = getattr(owner, name)
         def stopping(*a, **kw):
@@ -173,7 +171,7 @@ def test_cancellation_stops_at_phase_boundary_and_preserves_cursor(tmp_path, mon
         monkeypatch.setattr(owner, name, stopping)
     result = mod.reconcile_trade_attribution_account(repo, **args, stop_event=stop)
     assert result['checked'] == (1 if cancel_at == 'cache' else 0)
-    if cancel_at in {'before', 'evidence'}:
+    if cancel_at == 'before':
         assert observed == [] and views == []
     if cancel_at == 'observation':
         assert views == []
@@ -181,20 +179,20 @@ def test_cancellation_stops_at_phase_boundary_and_preserves_cursor(tmp_path, mon
         assert result['next_cursor'] == cached[0]['execution_key']
 
 
-def test_cancel_during_changed_snapshot_does_not_start_evidence_refresh(tmp_path, monkeypatch):
+def test_cancel_during_changed_snapshot_does_not_start_view_refresh(tmp_path, monkeypatch):
     repo, args, observed, evidence, views, cached, _ = _setup(tmp_path, monkeypatch)
     stop = Event()
     original = ledger_attribution.read_trade_attribution_snapshot
-    original_evidence = mod.read_attribution_combo_evidence
-    def mutate_during_evidence(*a, **kw):
-        result = original_evidence(*a, **kw)
+    original_observe = __import__('src.application.wheel.capacity', fromlist=['observe_trade_attribution_capacity']).observe_trade_attribution_capacity
+    def mutate_during_observe(*a, **kw):
+        result = original_observe(*a, **kw)
         with repo._writer_connection(begin_immediate=True) as conn:
             conn.execute('''INSERT INTO trade_attribution_policy_enablings
                 SELECT broker, 'different-account-id', environment, account, market, policy_version,
                        effective_from_ms, created_at_ms, actor, 'concurrent-policy', request_hash
                 FROM trade_attribution_policy_enablings''')
         return result
-    monkeypatch.setattr(mod, 'read_attribution_combo_evidence', mutate_during_evidence)
+    monkeypatch.setattr('src.application.wheel.capacity.observe_trade_attribution_capacity', mutate_during_observe)
     reads = []
     def cancelling(*a, **kw):
         rows = original(*a, **kw)
@@ -205,7 +203,7 @@ def test_cancel_during_changed_snapshot_does_not_start_evidence_refresh(tmp_path
     monkeypatch.setattr(ledger_attribution, 'read_trade_attribution_snapshot', cancelling)
     result = mod.reconcile_trade_attribution_account(repo, **args, stop_event=stop)
     assert result['checked'] == 0 and result['next_cursor'] == ''
-    assert len(evidence) == len(observed) == 1 and views == cached == []
+    assert len(observed) == 1 and views == cached == []
 
 
 def test_failed_action_invalidates_even_when_snapshot_is_unchanged(tmp_path, monkeypatch):
@@ -223,4 +221,4 @@ def test_failed_action_invalidates_even_when_snapshot_is_unchanged(tmp_path, mon
     monkeypatch.setattr(mod, 'apply_trade_attribution', lambda *a, **kw: (_ for _ in ()).throw(RuntimeError('uncertain attempt')))
     result = mod.reconcile_trade_attribution_account(repo, **args)
     assert len(result['errors']) == 1 and result['errors'][0]['error'] == 'RuntimeError'
-    assert len(views) == len(evidence) == 2 and len(observed) == 1
+    assert len(views) == 2 and len(observed) == 1

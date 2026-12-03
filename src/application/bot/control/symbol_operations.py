@@ -572,7 +572,6 @@ def _yaml_symbol_settings_from_edit(arguments: dict[str, Any]) -> dict[str, Any]
         "covered_call.min_strike",
         "sell_put.enabled",
         "sell_put.max_strike",
-        "combo_yield.enabled",
     }
     if any(key not in supported for key in normalized):
         return None
@@ -589,8 +588,6 @@ def _yaml_symbol_settings_from_edit(arguments: dict[str, Any]) -> dict[str, Any]
         out["sell_put_enabled"] = _optional_bool(normalized["sell_put.enabled"], "sell_put.enabled")
     if "sell_put.max_strike" in normalized:
         out["sell_put_max_strike"] = _optional_float(normalized["sell_put.max_strike"], "sell_put.max_strike")
-    if "combo_yield.enabled" in normalized:
-        out["combo_yield_enabled"] = _optional_bool(normalized["combo_yield.enabled"], "combo_yield.enabled")
     return out or None
 
 

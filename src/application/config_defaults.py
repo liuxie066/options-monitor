@@ -6,7 +6,6 @@ from copy import deepcopy
 from typing import Any
 
 from domain.domain.candidate_defaults import DEFAULT_SELL_CALL_MAX_ABS_DELTA, DEFAULT_SELL_PUT_MAX_ABS_DELTA
-from domain.domain.engine.combo_yield import COMBO_LONG_MAX_DELTA, COMBO_LONG_MIN_DELTA
 
 
 DEFAULT_CONFIG_REF = "src.application.config_defaults.DEFAULT_CONFIG"
@@ -213,21 +212,6 @@ DEFAULT_CONFIG: dict[str, Any] = {
                 },
                 "use": ["put_base", "call_base"],
                 "sell_put": {"enabled": True, "min_dte": 7, "max_dte": 60},
-                "combo_yield": {
-                    "enabled": False,
-                    "structure_mode": "same_expiry_pair",
-                    "objective": "premium_funded_long_call",
-                    "variant": "sp_lc",
-                    "min_combo_net_credit": None,
-                    "min_net_credit_annualized": 0.08,
-                    "min_net_credit_retention": 0.60,
-                    "min_open_interest": 100,
-                    "min_volume": 5,
-                    "max_spread_ratio": 0.35,
-                    "max_combo_spread_ratio": 0.5,
-                    "call": {"min_delta": COMBO_LONG_MIN_DELTA, "max_delta": COMBO_LONG_MAX_DELTA},
-                    "put": {"min_delta": COMBO_LONG_MIN_DELTA, "max_delta": COMBO_LONG_MAX_DELTA},
-                },
                 "sell_call": {"enabled": False, "min_dte": 7, "max_dte": 60},
             },
         },
@@ -260,21 +244,6 @@ DEFAULT_CONFIG: dict[str, Any] = {
                 },
                 "use": ["put_base", "call_base"],
                 "sell_put": {"enabled": True, "min_dte": 7, "max_dte": 90},
-                "combo_yield": {
-                    "enabled": False,
-                    "structure_mode": "same_expiry_pair",
-                    "objective": "premium_funded_long_call",
-                    "variant": "sp_lc",
-                    "min_combo_net_credit": None,
-                    "min_net_credit_annualized": 0.08,
-                    "min_net_credit_retention": 0.60,
-                    "min_open_interest": 50,
-                    "min_volume": 0,
-                    "max_spread_ratio": 0.35,
-                    "max_combo_spread_ratio": 0.5,
-                    "call": {"min_delta": COMBO_LONG_MIN_DELTA, "max_delta": COMBO_LONG_MAX_DELTA},
-                    "put": {"min_delta": COMBO_LONG_MIN_DELTA, "max_delta": COMBO_LONG_MAX_DELTA},
-                },
                 "sell_call": {"enabled": False, "min_dte": 7, "max_dte": 90},
             },
         },

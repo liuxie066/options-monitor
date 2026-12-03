@@ -13,12 +13,10 @@ from .writer_decision import (
 
 from .writer_trade_events import (
     _trade_event_from_normalized_deal,
-    adopt_existing_combo_identity_atomically,
     persist_normalized_trade_events_atomically,
     persist_trade_event,
     persist_trade_event_object,
     persist_trade_event_objects_atomically,
-    persist_trade_event_with_combo_identity,
     rebuild_position_lots_from_trade_events,
 )
 

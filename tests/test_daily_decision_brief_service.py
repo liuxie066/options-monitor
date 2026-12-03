@@ -455,12 +455,11 @@ def _materialize_opening_snapshot_fixture(base: Path, *, market: str) -> None:
 
 
 def _materialize_combo_snapshot_fixture(base: Path, *, market: str) -> None:
-    """Translate legacy Combo CSV setup into the sealed Combo snapshot contract."""
+    """Translate legacy Combo CSV setup into a historical Combo snapshot fixture."""
 
-    from src.application.combo_yield_candidate_snapshot import (
-        seal_combo_yield_candidate_snapshot,
+    from tests.candidate_snapshot_test_support import (
+        write_historical_combo_yield_snapshot,
     )
-    from domain.domain.engine import select_best_combo_yield_per_symbol
 
     account_dir = base / "output_runs" / "run-1" / "accounts" / "lx"
     if not account_dir.is_dir():
@@ -493,7 +492,21 @@ def _materialize_combo_snapshot_fixture(base: Path, *, market: str) -> None:
                 continue
             scope_symbols.add(symbol)
             pairs.append(row)
-    ranked_pairs = select_best_combo_yield_per_symbol(pairs)
+    ranked_pairs: list[dict[str, Any]] = []
+    seen_symbols: set[str] = set()
+    for row in sorted(
+        pairs,
+        key=lambda item: (
+            -float(item.get("net_credit_retention") or 0.0),
+            -float(item.get("put_only_annualized_net_return") or 0.0),
+            str(item.get("symbol") or ""),
+        ),
+    ):
+        sym = str(row.get("symbol") or "").upper()
+        if sym in seen_symbols:
+            continue
+        seen_symbols.add(sym)
+        ranked_pairs.append(row)
     rank_records = [
         {
             **pair,
@@ -505,7 +518,7 @@ def _materialize_combo_snapshot_fixture(base: Path, *, market: str) -> None:
         }
         for rank, pair in enumerate(ranked_pairs, start=1)
     ]
-    seal_combo_yield_candidate_snapshot(
+    write_historical_combo_yield_snapshot(
         base=base,
         run_id="run-1",
         account="lx",
@@ -547,8 +560,8 @@ def _seal_combo_status_snapshot(
     opening_status: str,
     ranked_pairs: list[dict[str, Any]] | None = None,
 ) -> None:
-    from src.application.combo_yield_candidate_snapshot import (
-        seal_combo_yield_candidate_snapshot,
+    from tests.candidate_snapshot_test_support import (
+        write_historical_combo_yield_snapshot,
     )
 
     status_map = {
@@ -560,7 +573,7 @@ def _seal_combo_status_snapshot(
     }
     scope_status, scope_reason = status_map[opening_status]
     pairs = list(ranked_pairs or [])
-    seal_combo_yield_candidate_snapshot(
+    write_historical_combo_yield_snapshot(
         base=base,
         run_id="run-1",
         account="lx",
@@ -2399,455 +2412,6 @@ def test_close_group_currency_survives_source_projection_with_partial_roll_cover
     assert [row["currency"] for row in brief["positions"]] == ["USD", second_currency]
 
 
-def test_paired_combo_net_income_survives_snapshot_and_brief(tmp_path: Path) -> None:
-    from domain.domain.engine import calculate_opening_candidate_metrics
-    from src.application.combo_yield_candidate_snapshot import (
-        load_combo_yield_candidate_snapshot,
-        seal_combo_yield_candidate_snapshot,
-    )
-    from src.application.daily_decision_brief_renderer import (
-        build_daily_brief_user_view,
-        render_fixed_report_card_markdown,
-        render_full_brief,
-    )
-    from src.application.sell_put_call_helper import (
-        build_combo_yield_rank_shadow,
-        find_sell_put_combo_yield_pairs,
-        get_combo_yield_pair_diagnostics,
-        select_best_combo_yield_pairs,
-    )
-
-    account_dir = _account_dir(tmp_path)
-    now_utc = datetime(2026, 7, 17, 14, 0, tzinfo=timezone.utc)
-    contract_evidence = {
-        "currency": "USD",
-        "multiplier": 100,
-        "chain_multiplier": 100,
-        "snapshot_multiplier": 100,
-        "opening_contract_status": "ready",
-        "underlier_observation_status": "ready",
-        "snapshot_received_at_utc": "2026-07-17T13:59:00Z",
-        "spot_observed_at_utc": "2026-07-17T13:59:00Z",
-        "option_standard_type": "STANDARD",
-        "stock_owner": "NVDA",
-        "price_tick": 0.01,
-        "implied_volatility": 0.40,
-    }
-    put_source = {
-        **_put_row(),
-        **contract_evidence,
-        "bid": 3.00,
-        "ask": 3.20,
-        "mid": 3.10,
-        "term_matched_rv": 0.20,
-        "term_matched_rv_status": "ok",
-    }
-    call_source = {
-        **_call_row(),
-        **contract_evidence,
-        "bid": 0.40,
-        "ask": 0.50,
-        "mid": 0.45,
-    }
-    funding_put = {
-        **put_source,
-        **calculate_opening_candidate_metrics(put_source, mode="put", now_utc=now_utc),
-    }
-    funding_income = funding_put["net_income"]
-    pairs = find_sell_put_combo_yield_pairs(
-        df_candidates=pd.DataFrame([funding_put]),
-        symbol="NVDA",
-        input_root=tmp_path,
-        combo_yield_cfg={"enabled": True},
-        sell_put_cfg={"enabled": True, "min_dte": 20, "max_dte": 60},
-        required_data_frame=pd.DataFrame([put_source, call_source]),
-        now_utc=now_utc,
-    )
-    selected = select_best_combo_yield_pairs(pairs)
-    assert len(selected) == 1
-    pair = selected.iloc[0].to_dict()
-    assert pair["net_income"] == pytest.approx(pair["net_credit"])
-    assert pair["combo_net_credit"] == pytest.approx(pair["net_credit"])
-    assert funding_income > pair["net_credit"]
-    assert funding_income != pytest.approx(pair["put_only_net_credit"])
-    assert pair["put_only_net_credit"] == pytest.approx(
-        put_source["bid"] * 100 - pair["put_sell_fee"]
-    )
-    assert pair["net_credit"] == pytest.approx(
-        pair["put_only_net_credit"] - (call_source["ask"] * 100 + pair["call_buy_fee"])
-    )
-
-    sealed = seal_combo_yield_candidate_snapshot(
-        base=tmp_path,
-        run_id="run-1",
-        account="lx",
-        market="us",
-        account_config_sha256="f" * 64,
-        strategy_policy_sha256="1" * 64,
-        dependencies=_fixture_dependencies(),
-        scan_statuses=[{
-            "symbol": "NVDA",
-            "strategy_mode": "combo_yield",
-            "variant": "sp_lc",
-            "status": "completed",
-            "quote_snapshot_id": None,
-            "quote_receipt_relpath": None,
-        }],
-        funding_put_decisions=[],
-        pair_evaluations=get_combo_yield_pair_diagnostics(pairs).to_dict("records"),
-        rank_records=build_combo_yield_rank_shadow(pairs).to_dict("records"),
-        ranked_pairs=selected.to_dict("records"),
-        run_mode={"scan_mode": "standard", "executable": True},
-        sealed_at="2026-07-17T14:00:00Z",
-    )
-    loaded = load_combo_yield_candidate_snapshot(
-        base=tmp_path, run_id="run-1", account="lx"
-    )
-    assert loaded["content_sha256"] == sealed["content_sha256"]
-    assert len(loaded["ranked_pairs"]) == 1
-    frozen_pair = loaded["ranked_pairs"][0]
-    assert frozen_pair["candidate_pair_id"] == pair["candidate_pair_id"]
-    assert frozen_pair["net_income"] == pytest.approx(pair["net_credit"])
-    for field in (
-        "net_credit", "put_only_net_credit", "put_sell_fee", "call_buy_fee",
-        "annualized_net_credit_yield",
-    ):
-        assert frozen_pair[field] == pytest.approx(pair[field])
-
-    pd.DataFrame([_put_row()]).to_csv(
-        account_dir / "nvda_sell_put_candidates_labeled.csv", index=False
-    )
-    pd.DataFrame([_call_row()]).to_csv(
-        account_dir / "nvda_sell_call_candidates.csv", index=False
-    )
-    brief = _assemble(tmp_path, now_utc=now_utc)
-    assert brief["actionability"] == "live_actionable"
-    assert len(brief["candidates"]["combo_yield"]) == 1
-    candidate = brief["candidates"]["combo_yield"][0]
-    action = next(item for item in brief["actions"] if item["action_type"] == "open_combo_yield")
-    representative = next(
-        item["representative"] for item in brief["candidate_index"]
-        if item["strategy_family"] == "combo_yield"
-    )
-    for item in (candidate, action, representative):
-        assert item["candidate_pair_id"] == pair["candidate_pair_id"]
-        assert item["metrics"]["net_income"] == pytest.approx(pair["net_credit"])
-        assert item["metrics"]["net_credit"] == pytest.approx(pair["net_credit"])
-        assert item["metrics"]["annualized_net_credit_yield"] == pytest.approx(
-            pair["annualized_net_credit_yield"]
-        )
-    for item in (candidate, representative):
-        assert item["put_sell_reference"] == put_source["bid"]
-        assert item["call_buy_reference"] == call_source["ask"]
-    assert action["metrics"]["put_contract_symbol"] == pair["put_contract_symbol"]
-    assert action["metrics"]["call_contract_symbol"] == pair["call_contract_symbol"]
-    assert brief["candidates"]["sell_put"][0]["metrics"]["net_income"] == 200
-    assert brief["candidates"]["covered_call"][0]["metrics"]["net_income"] == 100
-
-    view = build_daily_brief_user_view(brief, delivery_kind="fixed_report")
-    views = {item["family"]: item for item in view["candidates"]}
-    combo_view = views["combo_yield"]
-    combo_money = f"${pair['net_credit']:,.2f}"
-    funding_money = f"${funding_income:,.2f}"
-    assert f"预计净收入 {combo_money}" in "\n".join(combo_view["details"])
-    assert f"净收入 {combo_money}" in combo_view["return_card"]
-    assert funding_money not in "\n".join(combo_view["details"])
-    assert funding_money not in combo_view["return_card"]
-    for family, income in (("sell_put", 200), ("covered_call", 100)):
-        assert f"预计净收入 ${income:.2f}" in "\n".join(views[family]["details"])
-    for render in (render_full_brief, render_fixed_report_card_markdown):
-        message = render(brief)
-        combo_section = message.split("## 组合增强", 1)[1].split("\n## ", 1)[0]
-        assert f"预计净收入 {combo_money}" in combo_section
-        assert f"预计净收入 {funding_money}" not in combo_section
-
-
-def test_combo_yield_selects_one_pair_per_symbol_and_ranks_before_truncation(tmp_path: Path) -> None:
-    account_dir = _account_dir(tmp_path)
-    pd.DataFrame(
-        [
-            {
-                "symbol": "NVDA",
-                    "candidate_pair_id": "combo_yield:NVDA:NVDA_P95:NVDA_C130",
-                "put_contract_symbol": "NVDA_P95",
-                "call_contract_symbol": "NVDA_C130",
-                "put_expiration": "2026-08-21",
-                "call_expiration": "2026-08-21",
-                "put_strike": 95,
-                "call_strike": 130,
-                "structure_mode": "same_expiry_pair",
-                "funding_accepted": True,
-                "put_only_annualized_net_return": 0.08,
-                "call_delta": 0.20,
-                "net_credit_retention": 0.70,
-            },
-            {
-                "symbol": "NVDA",
-                    "candidate_pair_id": "combo_yield:NVDA:NVDA_P100:NVDA_C125",
-                "put_contract_symbol": "NVDA_P100",
-                "call_contract_symbol": "NVDA_C125",
-                "put_expiration": "2026-08-21",
-                "call_expiration": "2026-08-21",
-                "put_strike": 100,
-                "call_strike": 125,
-                "structure_mode": "same_expiry_pair",
-                "funding_accepted": True,
-                "put_only_annualized_net_return": 0.20,
-                "call_delta": 0.15,
-                "net_credit_retention": 0.75,
-            },
-            {
-                "symbol": "AAPL",
-                    "candidate_pair_id": "combo_yield:AAPL:AAPL_P180:AAPL_C220",
-                "put_contract_symbol": "AAPL_P180",
-                "call_contract_symbol": "AAPL_C220",
-                "put_expiration": "2026-08-21",
-                "call_expiration": "2026-08-21",
-                "put_strike": 180,
-                "call_strike": 220,
-                "bid": 4.25,
-                "linked_call_ask": 0.55,
-                "cash_required_usd": 18_000,
-                "cash_free_usd": 36_000,
-                "structure_mode": "same_expiry_pair",
-                "funding_accepted": True,
-                "put_only_annualized_net_return": 0.30,
-                "call_delta": 0.10,
-                "net_credit_retention": 0.80,
-            },
-        ]
-    ).to_csv(account_dir / "nvda_combo_yield_candidates.csv", index=False)
-
-    brief = _assemble(tmp_path)
-    combos = brief["candidates"]["combo_yield"]
-
-    assert [item["candidate_pair_id"] for item in combos] == [
-        "combo_yield:AAPL:AAPL_P180:AAPL_C220",
-        "combo_yield:NVDA:NVDA_P100:NVDA_C125",
-    ]
-    assert all(item["strategy_group_id"] == "" for item in combos)
-    assert combos[0]["put_leg_role"] == "funding_put"
-    assert combos[0]["call_leg_role"] == "participation_call"
-    assert combos[0]["put_sell_reference"] == 4.25
-    assert combos[0]["call_buy_reference"] == 0.55
-    combo_index = {
-        item["symbol"]: item["representative"]
-        for item in brief["candidate_index"]
-        if item["strategy_family"] == "combo_yield"
-    }
-    assert combo_index["AAPL"]["put_sell_reference"] == 4.25
-    assert combo_index["AAPL"]["call_buy_reference"] == 0.55
-    assert combos[0]["metrics"]["call_delta"] == 0.10
-    assert combo_index["AAPL"]["metrics"]["call_delta"] == 0.10
-    from src.application.daily_decision_brief_renderer import render_full_brief
-
-    assert "长 Call Delta 0.10" in render_full_brief(brief)
-    combo_actions = [item for item in brief["actions"] if item["strategy_family"] == "combo_yield"]
-    assert [item["candidate_pair_id"] for item in combo_actions] == [
-        "combo_yield:AAPL:AAPL_P180:AAPL_C220",
-        "combo_yield:NVDA:NVDA_P100:NVDA_C125",
-    ]
-    assert all(item["strategy_group_id"] == "" for item in combo_actions)
-
-
-def test_combo_yield_snapshot_cross_symbol_order_flows_into_daily_brief_top3(tmp_path: Path) -> None:
-    from src.application.combo_yield_candidate_snapshot import seal_combo_yield_candidate_snapshot
-    from src.application.daily_decision_brief_renderer import build_daily_brief_user_view
-
-    _account_dir(tmp_path)
-    raw_pairs = [
-        {
-            "symbol": symbol,
-            "candidate_pair_id": f"combo_yield:{symbol}:{symbol}_P100:{symbol}_C125",
-            "put_contract_symbol": f"{symbol}_P100",
-            "call_contract_symbol": f"{symbol}_C125",
-            "put_expiration": "2026-08-21",
-            "call_expiration": "2026-08-21",
-            "put_strike": 100.0,
-            "call_strike": 125.0,
-            "bid": 4.25,
-            "linked_call_ask": 0.55,
-            "cash_required_usd": 10_000.0,
-            "cash_free_usd": 50_000.0,
-            "structure_mode": "same_expiry_pair",
-            "funding_accepted": True,
-            "call_delta": 0.20,
-            "net_credit_retention": retention,
-        }
-        for symbol, retention in (
-            ("NVDA", 0.60),
-            ("MSFT", 0.75),
-            ("AAPL", 0.90),
-            ("META", 0.80),
-        )
-    ]
-    seal_combo_yield_candidate_snapshot(
-        base=tmp_path,
-        run_id="run-1",
-        account="lx",
-        market="us",
-        account_config_sha256="f" * 64,
-        strategy_policy_sha256="1" * 64,
-        dependencies=_fixture_dependencies(),
-        scan_statuses=[
-            {
-                "symbol": row["symbol"],
-                "strategy_mode": "combo_yield",
-                "variant": "sp_lc",
-                "status": "completed",
-                "quote_snapshot_id": None,
-                "quote_receipt_relpath": None,
-            }
-            for row in raw_pairs
-        ],
-        funding_put_decisions=[],
-        pair_evaluations=[
-            {
-                **row,
-                "diagnostic_scope": "pair",
-                "diagnostic_stage": "pair_filter",
-                "accepted": True,
-                "reject_reasons": "",
-            }
-            for row in raw_pairs
-        ],
-        rank_records=[
-            {
-                **row,
-                "baseline_rank": 1,
-                "shadow_rank": 1,
-                "baseline_selected": True,
-                "shadow_selected": True,
-                "rank_changed": False,
-            }
-            for row in raw_pairs
-        ],
-        ranked_pairs=raw_pairs,
-        run_mode={"scan_mode": "standard", "executable": True},
-        sealed_at="2026-07-17T14:00:00+00:00",
-    )
-
-    brief = _assemble(tmp_path)
-    assert [row["symbol"] for row in brief["candidates"]["combo_yield"]] == [
-        "AAPL",
-        "META",
-        "MSFT",
-        "NVDA",
-    ]
-    view = build_daily_brief_user_view(brief, delivery_kind="fixed_report")
-    assert [row["symbol"] for row in view["candidates"]] == ["AAPL", "META", "MSFT"]
-    assert view["candidate_omissions"] == ["组合增强 本轮 4 个候选，入选 3 个，另有 1 个未展开"]
-
-
-def test_combo_snapshot_partial_status_warns_without_csv_authority(
-    tmp_path: Path,
-) -> None:
-    from src.application.daily_decision_brief_renderer import render_full_brief
-
-    _write_labeled_put_candidates(tmp_path)
-    _seal_combo_status_snapshot(tmp_path, opening_status="partial_data")
-
-    brief = _assemble(tmp_path)
-
-    combo_partial_gaps = [
-        item
-        for item in brief["data_gaps"]
-        if item.get("strategy_family") == "combo_yield"
-        and item.get("reason") == "opening_candidate_strategy_partial_data"
-    ]
-    assert len(combo_partial_gaps) == 1
-    assert brief["candidates"]["combo_yield"] == []
-    assert "NVDA 组合增强｜本轮部分数据不可用，候选结果不完整" in (
-        render_full_brief(brief)
-    )
-
-
-def test_combo_snapshot_data_unavailable_is_not_clean_no_candidate(
-    tmp_path: Path,
-) -> None:
-    _write_labeled_put_candidates(tmp_path)
-    _seal_combo_status_snapshot(tmp_path, opening_status="data_unavailable")
-
-    brief = _assemble(tmp_path)
-
-    assert any(
-        item.get("strategy_family") == "combo_yield"
-        and item.get("reason") == "data_unavailable"
-        and item.get("symbol") == "NVDA"
-        for item in brief["data_gaps"]
-    )
-    combo_source = next(
-        item
-        for item in brief["source_artifacts"]
-        if item.get("kind") == "combo_yield_snapshot"
-    )
-    assert combo_source["opening_status"] == "data_unavailable"
-
-
-@pytest.mark.parametrize("group_id", ["", "confirmed-combo-group"])
-def test_combo_yield_event_projection_relates_to_shared_expiration(
-    tmp_path: Path, group_id: str,
-) -> None:
-    from domain.domain.daily_decision_brief import daily_brief_digest
-    from src.application.daily_decision_brief_renderer import render_full_brief
-
-    account_dir = _account_dir(tmp_path)
-    pd.DataFrame(
-        [
-            {
-                "symbol": "NVDA",
-                "candidate_pair_id": "combo_yield:NVDA:NVDA_P100:NVDA_C125",
-                "strategy_group_id": group_id,
-                "put_contract_symbol": "NVDA_P100",
-                "call_contract_symbol": "NVDA_C125",
-                "put_expiration": "2026-08-21",
-                "call_expiration": "2026-08-21",
-                "put_strike": 100,
-                "call_strike": 125,
-                "annualized_net_credit_yield": 0.20,
-                "cash_required_usd": 10_000,
-                "cash_free_usd": 20_000,
-                **_earnings_evidence(event_date="2026-08-14"),
-                "earnings_snapshot_hash": "e" * 64,
-            }
-        ]
-    ).to_csv(account_dir / "nvda_combo_yield_candidates.csv", index=False)
-
-    brief = _assemble(tmp_path)
-    candidate = brief["candidates"]["combo_yield"][0]
-    action = next(item for item in brief["actions"] if item["action_type"] == "open_combo_yield")
-
-    representative = next(
-        item["representative"] for item in brief["candidate_index"]
-        if item["strategy_family"] == "combo_yield"
-    )
-    for item in (candidate, representative, action):
-        assert item["candidate_pair_id"] == "combo_yield:NVDA:NVDA_P100:NVDA_C125"
-        assert item["strategy_group_id"] == group_id
-    assert len(daily_brief_digest(brief)) == 64
-    assert "NVDA" in render_full_brief(brief)
-    assert action["event_risk"] == candidate["event_risk"]
-    assert candidate["event_risk"]["user_state"] == "confirmed_event"
-    assert candidate["event_risk"]["reason_code"] == "confirmed_distant_earnings_event"
-    assert candidate["event_risk"]["reliable"] is True
-    assert candidate["event_risk"]["evidence_chain_id"].startswith("earnings-comparable-v1:")
-    assert candidate["event_risk"]["evidence_snapshot_hash"] == "e" * 64
-    assert representative["event_risk"] == candidate["event_risk"]
-    assert candidate["event_risk"]["expiration_relations"] == {
-        "put": {
-            "expiration": "2026-08-21",
-            "relation": "before_expiration",
-            "days_before_expiration": 7,
-        },
-        "call": {
-            "expiration": "2026-08-21",
-            "relation": "before_expiration",
-            "days_before_expiration": 7,
-        },
-    }
-    assert candidate["event_risk"]["in_attention_window"] is False
-
-
 def test_partial_symbol_csv_failure_becomes_gap_without_blocking_other_actions(tmp_path: Path) -> None:
     account_dir = _account_dir(tmp_path)
     (account_dir / "aaa_sell_put_candidates_labeled.csv").write_text('symbol,contract_symbol\n"broken', encoding="utf-8")
@@ -3294,7 +2858,8 @@ def test_sell_put_conflict_uses_only_labeled_candidates(tmp_path: Path) -> None:
 
     assert "0700_P450_RAW_ONLY" not in render_full_brief(brief)
     assert "有效行动 2 条" in brief["strategy_summary"]
-    assert "候选证据：CSP 2，CC 0，Combo Yield 0" in brief["strategy_summary"]
+    assert "候选证据：CSP 2，CC 0" in brief["strategy_summary"]
+    assert "Combo Yield" not in brief["strategy_summary"]
     assert not any(item["path"].endswith("_sell_put_candidates.csv") for item in brief["source_artifacts"])
 
 

@@ -1,6 +1,10 @@
 from __future__ import annotations
 
-from tests.candidate_snapshot_test_support import snapshot_dependency_rows
+from tests.candidate_snapshot_test_support import (
+    snapshot_dependency_rows,
+    write_historical_cc_lp_snapshot,
+    write_historical_combo_yield_snapshot,
+)
 
 import json
 import os
@@ -19,10 +23,6 @@ from src.application.candidate_snapshot_manifest import (
 )
 from src.application.combo_yield_candidate_snapshot import (
     COMBO_YIELD_CANDIDATE_SNAPSHOT_FILE,
-    seal_combo_yield_candidate_snapshot,
-)
-from src.application.cc_lp_candidate_snapshot import (
-    seal_cc_lp_candidate_snapshot,
 )
 from src.application.strategy_scan_status import (
     STRATEGY_SCAN_STATUS_INDEX_V5_FILE,
@@ -112,7 +112,7 @@ def _seal_combo_bundle(base: Path) -> dict:
     )
     _publish_index(account_dir, _expected())
     pair = _pair()
-    seal_combo_yield_candidate_snapshot(
+    write_historical_combo_yield_snapshot(
         base=base,
         run_id="run-1",
         account="lx",
@@ -236,7 +236,7 @@ def test_missing_manifest_does_not_salvage_owner_snapshot(tmp_path: Path) -> Non
 def test_manifest_rejects_owner_snapshot_not_declared_by_index(tmp_path: Path) -> None:
     account_dir = _account_dir(tmp_path)
     _publish_index(account_dir, [])
-    seal_cc_lp_candidate_snapshot(
+    write_historical_cc_lp_snapshot(
         base=tmp_path,
         run_id="run-1",
         account="lx",
@@ -297,7 +297,7 @@ def test_manifest_rejects_status_snapshot_quote_binding_mismatch(tmp_path: Path)
         receipt_relpath="quotes/index/receipt.json",
     )
     _publish_index(account_dir, _expected())
-    seal_combo_yield_candidate_snapshot(
+    write_historical_combo_yield_snapshot(
         base=tmp_path,
         run_id="run-1",
         account="lx",
@@ -343,7 +343,7 @@ def test_manifest_rejects_owner_snapshot_market_mismatch(tmp_path: Path) -> None
         receipt_relpath="quotes/quote-1/receipt.json",
     )
     _publish_index(account_dir, _expected())
-    seal_combo_yield_candidate_snapshot(
+    write_historical_combo_yield_snapshot(
         base=tmp_path,
         run_id="run-1",
         account="lx",
@@ -388,7 +388,7 @@ def test_manifest_rejects_snapshot_only_terminal_reason(tmp_path: Path) -> None:
         receipt_relpath="quotes/quote-1/receipt.json",
     )
     _publish_index(account_dir, _expected())
-    seal_combo_yield_candidate_snapshot(
+    write_historical_combo_yield_snapshot(
         base=tmp_path,
         run_id="run-1",
         account="lx",
@@ -435,7 +435,7 @@ def test_manifest_rejects_selected_pair_in_failed_scope(tmp_path: Path) -> None:
     )
     _publish_index(account_dir, _expected())
     pair = _pair()
-    seal_combo_yield_candidate_snapshot(
+    write_historical_combo_yield_snapshot(
         base=tmp_path,
         run_id="run-1",
         account="lx",

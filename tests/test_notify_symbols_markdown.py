@@ -381,7 +381,7 @@ def test_notify_symbols_markdown_put_shows_same_symbol_position_usage() -> None:
     assert "同标的CSP占用=¥45,000" in out
 
 
-def test_notify_symbols_markdown_put_chain_shows_linked_call_hint() -> None:
+def test_notify_symbols_markdown_put_ignores_legacy_linked_call_fields() -> None:
     out = _render_summary(
         symbol="NVDA", top_contract="2026-06-19 95P", annualized_return=0.273,
         net_income=307.65, dte=44, strike=95.0, delta=-0.25, iv=0.42,
@@ -390,38 +390,16 @@ def test_notify_symbols_markdown_put_chain_shows_linked_call_hint() -> None:
         linked_call_delta=0.32, linked_call_net_credit=145.33, linked_call_scenario_score=0.0458,
     )
 
-    assert "组合收益｜推荐Call=2026-06-19 110C" in out
-    assert "候选Call=2个" in out
-    assert "参考买价=1.500" in out
-    assert "净权利金=145.33" in out
-    assert "场景评分=4.58%" in out
+    assert "组合收益" not in out
+    assert "Combo Yield" not in out
+    assert "SP+LC" not in out
+    assert "CC+LP" not in out
+    assert "推荐Call" not in out
     assert "目标收益" not in out
     assert "全账户CSP占用" not in out
 
 
-def test_notify_symbols_markdown_combo_yield_layout() -> None:
-    out = _render_summary(
-        symbol="NVDA", strategy="yield_enhancement", top_contract="2026-06-19 95P+110C",
-        annualized_return=1.0142, net_income=145.33, dte=44, strike=95.0, option_ccy="USD",
-        mid=1.453, put_bid=3.0, put_strike=95.0, call_strike=110.0, call_ask=1.5,
-        call_delta=0.32, call_candidate_count=2, net_credit=145.33, scenario_score=0.0458,
-        expected_move=14.24, expected_move_iv=0.41, combo_spread_ratio=0.18,
-    )
-
-    assert "Combo Yield" in out
-    assert "**[sy] NVDA｜组合收益｜2026-06-19 95P+110C**" in out
-    assert "组合净权利金=145.33" in out
-    assert "场景评分=4.58%" in out
-    assert "Put=95" in out
-    assert "Call=110" in out
-    assert "备选Call=2个" in out
-    assert "Call delta=0.32" in out
-    assert "建议挂单=卖3.000/买1.500" in out
-    assert "卖1.453/买1.500" not in out
-    assert "目标价" not in out
-
-
-def test_combo_yield_notification_ignores_option_contract_display_name(tmp_path) -> None:
+def test_notification_ignores_option_contract_display_name(tmp_path) -> None:
     from domain.domain import normalize_processor_row
     from src.application.alert_engine import _load_symbol_display_map, build_alert_text
     from src.application.notify_symbols import build_notification
@@ -457,11 +435,9 @@ def test_combo_yield_notification_ignores_option_contract_display_name(tmp_path)
 
     row = normalize_processor_row(
         _summary_row(
-            symbol="PDD", strategy="yield_enhancement", top_contract="2026-06-26 78P+88C",
+            symbol="PDD", strategy="sell_put", top_contract="2026-06-26 78P",
             annualized_return=0.41, net_income=128.34, dte=15, strike=78.0, risk_label="激进",
-            option_ccy="USD", mid=1.283, put_bid=1.68, put_strike=78.0, call_strike=88.0,
-            call_ask=0.35, call_delta=0.12, call_candidate_count=1, net_credit=128.34,
-            scenario_score=1.78, expected_move=6.27, expected_move_iv=0.3892,
+            option_ccy="USD", mid=1.283, bid=1.25, ask=1.32,
         )
     )
     alerts = build_alert_text(
@@ -472,7 +448,7 @@ def test_combo_yield_notification_ignores_option_contract_display_name(tmp_path)
 
     assert "PDD 260626 91.00C" not in alerts
     assert "PDD 260626 91.00C" not in out
-    assert "💎 组合·同期 PDD 78P+88C · 06-26" in out
+    assert "CSP PDD 78P" in out
 
 
 def test_alert_engine_high_priority_orders_by_strategy_then_strength() -> None:
@@ -493,10 +469,6 @@ def test_alert_engine_high_priority_orders_by_strategy_then_strength() -> None:
             annualized_return=0.11, net_income=110.0, dte=30, strike=430.0, risk_label="保守",
             cover_avail=1, shares_total=100, shares_locked=0, if_exercised_total_return=0.16,
         ),
-        _summary_row(
-            symbol="BABA", strategy="yield_enhancement", top_contract="2026-06-19 80P+95C",
-            annualized_return=0.30, net_income=90.0, dte=30, strike=80.0, risk_label="保守",
-        ),
     ]
 
     alerts = build_alert_text(pd.DataFrame(rows))
@@ -505,7 +477,7 @@ def test_alert_engine_high_priority_orders_by_strategy_then_strength() -> None:
     assert "NVDA | sell_put" in high_lines[0]
     assert "AAPL | sell_put" in high_lines[1]
     assert "MSFT | sell_call" in high_lines[2]
-    assert "BABA | yield_enhancement" in high_lines[3]
+    assert len(high_lines) == 3
 
 
 def test_alert_engine_missing_numeric_fields_do_not_abort_alert_build() -> None:

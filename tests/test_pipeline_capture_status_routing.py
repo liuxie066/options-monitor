@@ -922,137 +922,6 @@ def _run_full_symbol_capture(
 
         return _run
 
-    def _combo_runner(**kwargs: Any) -> dict[str, Any]:
-        combo_calls = observed["combo_scans"]
-        assert isinstance(combo_calls, list)
-        combo_calls.append(variant)
-        if variant == "cc_lp":
-            assert kwargs["stock"] == portfolio_ctx["stocks_by_symbol"][symbol]
-        if scenario == "combo_metrics_failure":
-            from datetime import datetime, timezone
-
-            import pandas as pd
-
-            from domain.domain.candidate_defaults import (
-                CandidateLiquidityDefaults,
-                CandidateWindowDefaults,
-            )
-            from src.application.candidate_models import CandidateContractInput
-            from src.application.combo_yield_config import derive_combo_yield_policy
-            from src.application.combo_yield_steps import (
-                run_combo_yield_scan_and_summarize,
-            )
-
-            source_rows = _combo_required_rows()
-            put_payload = CandidateContractInput.from_row(
-                source_rows[0],
-                mode="put",
-            ).to_gate_payload()
-            put_payload.update(
-                {
-                    "annualized_net_return_on_cash_basis": 0.18,
-                    "period_net_return_on_cash_basis": 0.02,
-                }
-            )
-
-            def _admit_puts(**admit_kwargs: Any) -> pd.DataFrame:
-                return admit_kwargs["df_labeled"].copy()
-
-            _result, summary = run_combo_yield_scan_and_summarize(
-                sym=symbol,
-                symbol=symbol,
-                symbol_lower=symbol.lower(),
-                symbol_cfg=kwargs["symbol_cfg"],
-                combo_yield_cfg={"enabled": True},
-                yield_sp={"enabled": True, "strategy": "insurance_underwriting"},
-                combo_yield_policy=derive_combo_yield_policy({"enabled": True}),
-                required_data_dir=kwargs["required_data_dir"],
-                report_dir=kwargs["report_dir"],
-                yield_window=CandidateWindowDefaults(min_dte=7, max_dte=60),
-                liquidity=CandidateLiquidityDefaults(),
-                exchange_rate_converter=kwargs["exchange_rate_converter"],
-                portfolio_ctx=kwargs["portfolio_ctx"],
-                top_n=kwargs["top_n"],
-                is_scheduled=kwargs["is_scheduled"],
-                run_put_scan_fn=lambda **_scan_kwargs: pd.DataFrame([put_payload]),
-                cash_filter_put_candidates_fn=None,
-                underwriting_filter_put_candidates_fn=_admit_puts,
-                combo_evidence_sink_fn=kwargs.get("combo_evidence_sink_fn"),
-                required_data_frame=kwargs.get("required_data_frame"),
-                now_utc_fn=lambda: datetime(
-                    2026,
-                    9,
-                    8,
-                    14,
-                    0,
-                    tzinfo=timezone.utc,
-                ),
-            )
-            return summary or {}
-        if scenario in {"failure", "combo_failure"}:
-            raise RuntimeError("combo scan failed for test")
-
-        pair_rows: list[dict[str, Any]] = []
-        if scenario == "enabled":
-            pair_rows = [
-                {
-                    "candidate_pair_id": (
-                        f"cc_lp:{symbol}:C:P"
-                        if variant == "cc_lp"
-                        else f"combo_yield:{symbol}:P:C"
-                    ),
-                    "symbol": symbol,
-                }
-            ]
-        evidence_sink = kwargs.get("combo_evidence_sink_fn")
-        if evidence_sink is not None:
-            evidence_sink(
-                _combo_evidence(symbol, variant, pair_rows, empty_reasons=list)
-            )
-
-        if variant == "sp_lc":
-            count = len(pair_rows)
-            append_candidate_filter_trace_rows(
-                account_dir / "candidate_filter_trace.jsonl",
-                [
-                    build_candidate_filter_trace_row(
-                        run_id=RUN_ID,
-                        account="lx",
-                        symbol=symbol,
-                        function="combo_yield",
-                        mode="sp_lc",
-                        strategy_family="combo_yield",
-                        strategy_profile="sp_lc",
-                        status="accepted" if count else "post_filtered",
-                        stage="post_filter",
-                        rule=(
-                            "combo_yield_pair_accepted"
-                            if count
-                            else "combo_yield_no_pair"
-                        ),
-                        metric_value=count,
-                        threshold=1,
-                        evidence_path=(
-                            f"state/{COMBO_YIELD_CANDIDATE_SNAPSHOT_FILE}"
-                        ),
-                    )
-                ],
-            )
-
-        summary: dict[str, Any] = {
-            "symbol": symbol,
-            "strategy": "combo_yield",
-            "candidate_count": len(pair_rows),
-            "_strategy_status": "completed",
-        }
-        if scenario == "empty":
-            summary["_strategy_reason"] = "no_candidate"
-        if variant == "cc_lp":
-            summary["status"] = (
-                "candidates_found" if pair_rows else "no_candidate"
-            )
-        return summary
-
     monkeypatch.setattr(pipeline_context, "build_pipeline_context", _build_context)
     monkeypatch.setattr(pipeline_symbol, "build_converter", lambda **_kwargs: object())
     monkeypatch.setattr(
@@ -1064,16 +933,11 @@ def _run_full_symbol_capture(
     class _RequiredDataBatch:
         def resolve(self, resolved_symbol: str) -> tuple[dict[str, Any], bytes]:
             evidence = _ensure_required_data(symbol=resolved_symbol)
-            if scenario == "combo_metrics_failure":
-                import pandas as pd
-
-                csv_bytes = pd.DataFrame(_combo_required_rows()).to_csv(index=False).encode()
-            else:
-                csv_bytes = (
-                    b"symbol,option_type\n"
-                    if scenario == "success_empty"
-                    else f"symbol,option_type\n{resolved_symbol},put\n".encode()
-                )
+            csv_bytes = (
+                b"symbol,option_type\n"
+                if scenario == "success_empty"
+                else f"symbol,option_type\n{resolved_symbol},put\n".encode()
+            )
             return evidence, csv_bytes
 
     monkeypatch.setattr(
@@ -1090,11 +954,6 @@ def _run_full_symbol_capture(
         pipeline_symbol,
         "run_sell_call_scan_and_summarize",
         _opening_runner("call", "sell_call"),
-    )
-    monkeypatch.setattr(
-        pipeline_symbol,
-        "run_combo_yield_for_symbol_and_summarize",
-        _combo_runner,
     )
 
     active = scenario != "disabled"
@@ -1181,10 +1040,7 @@ def test_full_capture_preserves_unheld_covered_call_scope(
     ("market", "symbol"),
     (("US", "NVDA"), ("HK", "0700.HK")),
 )
-@pytest.mark.parametrize(
-    ("variant", "opening_mode"),
-    (("sp_lc", "put"), ("cc_lp", "call")),
-)
+@pytest.mark.parametrize("opening_mode", ("put", "call"))
 @pytest.mark.parametrize(
     "scenario",
     ("enabled", "disabled", "empty", "failure", "success_empty"),
@@ -1194,14 +1050,9 @@ def test_candidate_csv_retirement_account_run_matrix(
     tmp_path: Path,
     market: str,
     symbol: str,
-    variant: str,
     opening_mode: str,
     scenario: str,
 ) -> None:
-    from src.application.candidate_filter_trace import (
-        TRACE_SCHEMA_VERSION,
-        read_candidate_filter_trace,
-    )
     from src.application.candidate_snapshot_manifest import (
         load_candidate_snapshot_bundle,
     )
@@ -1215,17 +1066,15 @@ def test_candidate_csv_retirement_account_run_matrix(
         tmp_path,
         market=market,
         symbol=symbol,
-        variant=variant,
+        variant="sp_lc",
         opening_mode=opening_mode,
         scenario=scenario,
+        combo_enabled=False,
     )
     assert observed["context_builds"] == 1
     assert observed["required_data"] == [symbol]
     assert observed["opening_scans"] == (
         [] if scenario == "disabled" else [opening_mode]
-    )
-    assert observed["combo_scans"] == (
-        [] if scenario == "disabled" else [variant]
     )
 
     account_dir = _account_dir(tmp_path)
@@ -1246,8 +1095,10 @@ def test_candidate_csv_retirement_account_run_matrix(
         run_id=RUN_ID,
         account="lx",
     )
-    expected_owners = [] if scenario == "disabled" else sorted(["opening", variant])
+    expected_owners = [] if scenario == "disabled" else ["opening"]
     assert sorted(bundle["owners"]) == expected_owners
+    assert "sp_lc" not in bundle["owners"]
+    assert "cc_lp" not in bundle["owners"]
 
     status_index = load_strategy_scan_status_index(
         account_dir / STRATEGY_SCAN_STATUS_INDEX_V5_FILE,
@@ -1265,424 +1116,7 @@ def test_candidate_csv_retirement_account_run_matrix(
         } == {("success_empty", "no_contract_rows")}
 
     trace_path = account_dir / "candidate_filter_trace.jsonl"
-    if variant == "sp_lc" and scenario in {
-        "enabled",
-        "empty",
-        "success_empty",
-    }:
-        trace_rows = read_candidate_filter_trace(trace_path)
-        assert trace_rows
-        assert {row["schema_version"] for row in trace_rows} == {
-            TRACE_SCHEMA_VERSION
-        }
-        assert {row["evidence_path"] for row in trace_rows} == {
-            "state/combo_yield_candidate_snapshot.json"
-        }
-    else:
-        assert not trace_path.exists()
-
-
-def test_unknown_combo_failure_is_sealed_and_visible_to_daily_brief(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-) -> None:
-    from src.application.combo_yield_candidate_snapshot import (
-        load_combo_yield_candidate_snapshot,
-    )
-    from src.application import sell_put_call_helper
-    from src.application.strategy_scan_status import (
-        STRATEGY_SCAN_STATUS_INDEX_V5_FILE,
-        load_strategy_scan_status_index,
-    )
-
-    pair_metrics_calls: list[str] = []
-
-    def _fail_pair_metrics(**_kwargs: Any) -> dict[str, Any]:
-        pair_metrics_calls.append("called")
-        raise RuntimeError("unexpected pair metrics failure")
-
-    monkeypatch.setattr(sell_put_call_helper, "_build_pair_row", _fail_pair_metrics)
-    _run_full_symbol_capture(
-        monkeypatch,
-        tmp_path,
-        market="US",
-        symbol="NVDA",
-        variant="sp_lc",
-        opening_mode="put",
-        scenario="combo_metrics_failure",
-    )
-    assert pair_metrics_calls == ["called"]
-    account_dir = _account_dir(tmp_path)
-    status_index = load_strategy_scan_status_index(
-        account_dir / STRATEGY_SCAN_STATUS_INDEX_V5_FILE,
-        expected_run_id=RUN_ID,
-        expected_account="lx",
-        expected_account_config_sha256=ACCOUNT_CONFIG_SHA256,
-    )
-    combo_status = next(
-        row
-        for row in status_index["items"]
-        if row["strategy_family"] == "combo_yield"
-    )
-    assert combo_status["status"] == "failed"
-    assert combo_status["reason"] == "combo_yield_scan_failed"
-    combo_snapshot = load_combo_yield_candidate_snapshot(
-        base=tmp_path,
-        run_id=RUN_ID,
-        account="lx",
-    )
-    assert combo_snapshot["opening_status"] == "data_unavailable"
-
-    brief = _assemble_us_brief(tmp_path)
-    assert brief["candidates"]["combo_yield"] == []
-    assert not any(
-        row.get("strategy_family") == "combo_yield"
-        for row in brief["actions"]
-    )
-    assert any(
-        row.get("strategy_family") == "combo_yield"
-        and row.get("reason") == "combo_yield_scan_failed"
-        for row in brief["data_gaps"]
-    )
-
-
-def test_default_pipeline_routes_opening_and_legacy_sp_lc_capture_separately(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-) -> None:
-    from src.application.cc_lp_candidate_snapshot import (
-        CC_LP_CANDIDATE_SNAPSHOT_FILE,
-    )
-    from src.application.combo_yield_candidate_snapshot import (
-        load_combo_yield_candidate_snapshot,
-    )
-    from src.application.opening_candidate_snapshot import (
-        load_opening_candidate_snapshot,
-    )
-
-    symbol = "0700.HK"
-    _run_default_capture(
-        monkeypatch,
-        tmp_path,
-        symbols=[_symbol_config(symbol)],
-        statuses=[
-            _status(symbol, "put", "completed"),
-            _status(symbol, "combo_yield", "completed", variant="sp_lc"),
-        ],
-        pairs=[
-            {
-                "candidate_pair_id": "combo_yield:0700.HK:P:C",
-                "symbol": symbol,
-            }
-        ],
-    )
-
-    opening = load_opening_candidate_snapshot(
-        base=tmp_path,
-        run_id=RUN_ID,
-        account="lx",
-    )
-    assert opening["strategy_modes"] == ["put"]
-    assert {
-        (row["symbol"], row["strategy_mode"])
-        for row in opening["scope_results"]
-        if row["scope"] == "strategy"
-    } == {(symbol, "put")}
-
-    combo = load_combo_yield_candidate_snapshot(
-        base=tmp_path,
-        run_id=RUN_ID,
-        account="lx",
-    )
-    assert combo["opening_status"] == "candidates_found"
-    assert [row["candidate_pair_id"] for row in combo["ranked_pairs"]] == [
-        "combo_yield:0700.HK:P:C"
-    ]
-    assert not _state_path(tmp_path, CC_LP_CANDIDATE_SNAPSHOT_FILE).exists()
-
-
-def test_default_pipeline_preserves_cc_lp_not_applicable(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-) -> None:
-    from src.application.cc_lp_candidate_snapshot import (
-        load_cc_lp_candidate_snapshot,
-    )
-    from src.application.combo_yield_candidate_snapshot import (
-        COMBO_YIELD_CANDIDATE_SNAPSHOT_FILE,
-    )
-
-    symbol = "0700.HK"
-    _run_default_capture(
-        monkeypatch,
-        tmp_path,
-        symbols=[_symbol_config(symbol, variant="cc_lp")],
-        statuses=[
-            _status(symbol, "put", "completed"),
-            _status(
-                symbol,
-                "combo_yield",
-                "not_applicable",
-                variant="cc_lp",
-                reason="no_covered_stock",
-            ),
-        ],
-    )
-
-    snapshot = load_cc_lp_candidate_snapshot(
-        base=tmp_path,
-        run_id=RUN_ID,
-        account="lx",
-    )
-    assert snapshot["opening_status"] == "not_applicable"
-    assert snapshot["ranked_pairs"] == []
-    assert not _state_path(tmp_path, COMBO_YIELD_CANDIDATE_SNAPSHOT_FILE).exists()
-
-
-@pytest.mark.parametrize(
-    ("combo_states", "expected_status"),
-    [
-        (["completed", "completed"], "no_candidate"),
-        (["failed", "failed"], "data_unavailable"),
-        (["completed", "failed"], "partial_data"),
-        (["not_applicable", "not_applicable"], "not_applicable"),
-        (["completed", None], "partial_data"),
-    ],
-)
-def test_default_pipeline_aggregates_sp_lc_capture_statuses(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-    combo_states: list[str | None],
-    expected_status: str,
-) -> None:
-    from src.application.combo_yield_candidate_snapshot import (
-        load_combo_yield_candidate_snapshot,
-    )
-
-    symbols = ["0700.HK", "9992.HK"]
-    statuses = [_status(symbol, "put", "completed") for symbol in symbols]
-    statuses.extend(
-        _status(
-            symbol,
-            "combo_yield",
-            state,
-            variant="sp_lc",
-            reason=("no_covered_stock" if state == "not_applicable" else None),
-        )
-        for symbol, state in zip(symbols, combo_states, strict=True)
-        if state is not None
-    )
-
-    _run_default_capture(
-        monkeypatch,
-        tmp_path,
-        symbols=[_symbol_config(symbol) for symbol in symbols],
-        statuses=statuses,
-    )
-
-    snapshot = load_combo_yield_candidate_snapshot(
-        base=tmp_path,
-        run_id=RUN_ID,
-        account="lx",
-    )
-    assert snapshot["opening_status"] == expected_status
-
-
-def test_default_pipeline_preserves_completed_partial_combo_reason(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-) -> None:
-    from src.application.combo_yield_candidate_snapshot import (
-        load_combo_yield_candidate_snapshot,
-    )
-
-    symbols = ["0700.HK", "9992.HK"]
-    _run_default_capture(
-        monkeypatch,
-        tmp_path,
-        symbols=[_symbol_config(symbol) for symbol in symbols],
-        statuses=[
-            *[_status(symbol, "put", "completed") for symbol in symbols],
-            _status(
-                "0700.HK",
-                "combo_yield",
-                "completed",
-                variant="sp_lc",
-                reason="partial_data",
-            ),
-            _status(
-                "9992.HK",
-                "combo_yield",
-                "completed",
-                variant="sp_lc",
-            ),
-        ],
-        pairs=[
-            {
-                "candidate_pair_id": "combo_yield:9992.HK:P:C",
-                "symbol": "9992.HK",
-            }
-        ],
-    )
-
-    snapshot = load_combo_yield_candidate_snapshot(
-        base=tmp_path,
-        run_id=RUN_ID,
-        account="lx",
-    )
-    assert snapshot["opening_status"] == "partial_data"
-    assert [item["candidate_pair_id"] for item in snapshot["ranked_pairs"]] == [
-        "combo_yield:9992.HK:P:C"
-    ]
-
-
-@pytest.mark.parametrize(
-    ("statuses", "pairs", "error"),
-    [
-        (
-            [
-                _status("0700.HK", "combo_yield", "completed", variant="sp_lc"),
-                _status("0700.HK", "combo_yield", "completed", variant="sp_lc"),
-            ],
-            [],
-            "duplicate combo yield evidence scope",
-        ),
-        (
-            [_status("9992.HK", "combo_yield", "completed", variant="sp_lc")],
-            [],
-            "unexpected combo yield evidence scope",
-        ),
-        (
-            [_status("0700.HK", "combo_yield", "completed", variant="other")],
-            [],
-            "invalid combo yield evidence variant",
-        ),
-        (
-            [_status("0700.HK", "combo_yield", "completed", variant="sp_lc")],
-            [
-                {
-                    "candidate_pair_id": "combo_yield:0700.HK:P:C",
-                    "symbol": "0700.HK",
-                    "variant": "other",
-                }
-            ],
-            "invalid combo yield evidence variant",
-        ),
-    ],
-)
-def test_default_pipeline_rejects_invalid_capture_contracts(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-    statuses: list[dict[str, Any]],
-    pairs: list[dict[str, Any]],
-    error: str,
-) -> None:
-    all_statuses = [_status("0700.HK", "put", "completed"), *statuses]
-    with pytest.raises(ValueError, match=error):
-        _run_default_capture(
-            monkeypatch,
-            tmp_path,
-            symbols=[_symbol_config("0700.HK")],
-            statuses=all_statuses,
-            pairs=pairs,
-        )
-
-    assert not _state_path(tmp_path, "opening_candidate_snapshot.json").exists()
-
-
-@pytest.mark.parametrize(
-    ("capture_kwargs", "statuses", "error", "opening_status"),
-    [
-        (
-            {},
-            [
-                _status("0700.HK", "put", "completed", quote="quote-opening"),
-                _status(
-                    "0700.HK",
-                    "combo_yield",
-                    "completed",
-                    variant="sp_lc",
-                    quote="quote-combo",
-                ),
-            ],
-            "quote bindings conflict",
-            None,
-        ),
-        (
-            {"emit_combo_evidence": False},
-            [
-                _status("0700.HK", "put", "completed"),
-                _status("0700.HK", "combo_yield", "completed", variant="sp_lc"),
-            ],
-            "completed combo yield evidence is missing",
-            None,
-        ),
-        (
-            {"emit_combo_evidence": False},
-            [
-                _status("0700.HK", "put", "completed"),
-                _status("0700.HK", "combo_yield", "failed", variant="sp_lc"),
-            ],
-            None,
-            "data_unavailable",
-        ),
-        (
-            {"emit_combo_evidence": False, "emit_status_capture": False},
-            [
-                _status("0700.HK", "put", "completed"),
-                _status("0700.HK", "combo_yield", "failed", variant="sp_lc"),
-            ],
-            None,
-            "data_unavailable",
-        ),
-    ],
-    ids=[
-        "rejects_cross_owner_quote_binding_conflict",
-        "rejects_completed_combo_without_typed_evidence",
-        "allows_failed_combo_without_typed_evidence",
-        "accepts_owner_status_without_duplicate_callback",
-    ],
-)
-def test_default_pipeline_enforces_combo_capture_contract(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-    capture_kwargs: dict[str, Any],
-    statuses: list[dict[str, Any]],
-    error: str | None,
-    opening_status: str | None,
-) -> None:
-    if error is not None:
-        with pytest.raises(ValueError, match=error):
-            _run_default_capture(
-                monkeypatch,
-                tmp_path,
-                symbols=[_symbol_config("0700.HK")],
-                statuses=statuses,
-                **capture_kwargs,
-            )
-
-        assert not _state_path(
-            tmp_path, "candidate_snapshot_manifest.v4.json"
-        ).exists()
-        return
-
-    from src.application.combo_yield_candidate_snapshot import (
-        load_combo_yield_candidate_snapshot,
-    )
-
-    _run_default_capture(
-        monkeypatch,
-        tmp_path,
-        symbols=[_symbol_config("0700.HK")],
-        statuses=statuses,
-        **capture_kwargs,
-    )
-    snapshot = load_combo_yield_candidate_snapshot(
-        base=tmp_path,
-        run_id=RUN_ID,
-        account="lx",
-    )
-    assert snapshot["opening_status"] == opening_status
+    assert not trace_path.exists()
 
 
 @pytest.mark.parametrize("reason", ["no_expirations", "no_contract_rows", "no_feasible_strikes"])
@@ -1749,17 +1183,6 @@ def test_pipeline_public_read_preserves_unavailable_empty_evidence(monkeypatch, 
     function = response["data"]["functions"][0]
     assert function["status"] == status
     assert function["events"][0]["rule"] == reason
-
-
-def test_cc_lp_owner_aggregates_not_applicable_and_failed_without_caller_override(monkeypatch, tmp_path):
-    from src.application.cc_lp_candidate_snapshot import load_cc_lp_candidate_snapshot
-    _run_default_capture(monkeypatch, tmp_path,
-        symbols=[_symbol_config("0700.HK", variant="cc_lp"), _symbol_config("9992.HK", variant="cc_lp")],
-        statuses=[_status("0700.HK", "put", "completed"), _status("9992.HK", "put", "completed"),
-                  _status("0700.HK", "combo_yield", "not_applicable", variant="cc_lp", reason="no_covered_stock"),
-                  _status("9992.HK", "combo_yield", "failed", variant="cc_lp", reason="combo_yield_scan_failed")])
-    snapshot = load_cc_lp_candidate_snapshot(base=tmp_path, run_id=RUN_ID, account="lx")
-    assert snapshot["opening_status"] == "partial_data"
 
 
 @pytest.mark.parametrize("invalid", [False, True])

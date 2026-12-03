@@ -182,9 +182,10 @@ def test_option_group_inventory_fails_closed_on_staggered_structure_mode_same_ex
 
 
 def _open_combo_yield_legs(repo: object, group_id: str) -> None:
-    """Open one ``combo_yield`` group's two legs through the manual-open path."""
+    """Seed one historical ``combo_yield`` group's two legs directly as persisted open events."""
 
-    from src.application.positions.workflows import execute_manual_open
+    from domain.domain.ledger import ContractKey, TradeEvent
+    from src.application.ledger.writer import persist_trade_event_objects_atomically
 
     def snapshot(leg_role: str) -> dict:
         return {
@@ -195,69 +196,47 @@ def _open_combo_yield_legs(repo: object, group_id: str) -> None:
             "yield_enhancement_mode": "income_upside",
         }
 
+    events = []
     for option_type, side, strike, expiration, role, opened_at_ms in (
         ("put", "short", 80.0, "2026-09-18", "sell_put", 1000),
         ("call", "long", 100.0, "2026-09-18", "enhancement_call", 2000),
     ):
-        execute_manual_open(
-            repo,
-            broker="富途",
-            account="lx",
-            symbol="PDD",
-            option_type=option_type,
-            side=side,
-            contracts=1,
-            currency="USD",
-            strike=strike,
-            multiplier=100,
-            expiration_ymd=expiration,
-            premium_per_share=1.0,
-            underlying_share_locked=None,
-            note=None,
-            opened_at_ms=opened_at_ms,
-            strategy_snapshot=snapshot(role),
-            dry_run=False,
-            request_id=f"combo-yield-{role}",
+        event_id = f"hist-combo-yield-{role}"
+        events.append(
+            TradeEvent(
+                event_id=event_id,
+                event_type="open",
+                event_time_ms=opened_at_ms,
+                contract_key=ContractKey.from_values(
+                    broker="富途",
+                    account="lx",
+                    underlying_symbol="PDD",
+                    option_type=option_type,
+                    strike=strike,
+                    expiration_ymd=expiration,
+                ),
+                contracts=1,
+                price=1.0,
+                currency="USD",
+                multiplier=100,
+                source="historical_combo_fixture",
+                lot_id=f"lot-{role}",
+                raw_payload={
+                    "side": "sell" if side == "short" else "buy",
+                    "strategy": "combo_yield",
+                    "leg_role": role,
+                    "strategy_group_id": group_id,
+                    "strategy_snapshot": snapshot(role),
+                },
+            )
         )
+    persist_trade_event_objects_atomically(repo, events)
 
 
 def test_manual_open_preview_projection_restart_reconstructs_same_expiry_group(tmp_path: Path) -> None:
-    from src.application.positions.workflows import execute_manual_open
-
     db_path = tmp_path / "option_positions.sqlite3"
     repo = ledger_repository.SQLiteOptionPositionsRepository(db_path)
     group_id = "combo_yield:lx:combo_yield|PDD|PDD_P80_AUG|PDD_C100_SEP"
-
-    preview = execute_manual_open(
-        repo,
-        broker="富途",
-        account="lx",
-        symbol="PDD",
-        option_type="put",
-        side="short",
-        contracts=1,
-        currency="USD",
-        strike=80.0,
-        multiplier=100,
-        expiration_ymd="2026-09-18",
-        premium_per_share=1.0,
-        underlying_share_locked=None,
-        note=None,
-        opened_at_ms=1000,
-        strategy_snapshot={
-            "strategy": "combo_yield",
-            "leg_role": "sell_put",
-            "strategy_group_id": group_id,
-            "expiry_structure": "same_expiry",
-            "yield_enhancement_mode": "income_upside",
-        },
-        dry_run=True,
-        request_id="combo-yield-preview-put",
-    )
-    # The preview payload keeps the flat strategy vocabulary it always had; the
-    # stored lot is the converged one (asserted after the restart below).
-    assert preview["fields"]["strategy_group_id"] == group_id
-    assert preview["fields"]["strategy"] == "combo_yield"
 
     _open_combo_yield_legs(repo, group_id)
 

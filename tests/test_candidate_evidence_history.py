@@ -520,6 +520,19 @@ def test_legacy_variant_selects_exact_configured_owner(tmp_path: Path) -> None:
     assert evidence.classification["owner_snapshots"] == [owner]
 
 
+@pytest.mark.parametrize("bad_variant", ["", None])
+def test_legacy_combo_bundle_rejects_explicit_empty_or_null_variant(
+    tmp_path: Path,
+    bad_variant: object,
+) -> None:
+    _write_legacy_combo_bundle(tmp_path, variant=bad_variant)  # type: ignore[arg-type]
+
+    evidence = _classify(tmp_path)
+
+    assert evidence.classification["status"] == UNSUPPORTED_SNAPSHOT_SCHEMA
+    assert "legacy Combo variant cannot be resolved" in str(evidence.classification.get("detail") or "")
+
+
 def test_legacy_account_level_config_is_ignored(tmp_path: Path) -> None:
     _write_legacy_combo_bundle(tmp_path)
     compatibility = _account_dir(tmp_path) / "config.override.json"

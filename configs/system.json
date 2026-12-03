@@ -233,27 +233,6 @@
           "min_dte": 7,
           "max_dte": 60
         },
-        "combo_yield": {
-          "enabled": false,
-          "structure_mode": "same_expiry_pair",
-          "objective": "premium_funded_long_call",
-          "variant": "sp_lc",
-          "min_combo_net_credit": null,
-          "min_net_credit_annualized": 0.08,
-          "min_net_credit_retention": 0.6,
-          "min_open_interest": 100,
-          "min_volume": 5,
-          "max_spread_ratio": 0.35,
-          "max_combo_spread_ratio": 0.5,
-          "call": {
-            "min_delta": 0.15,
-            "max_delta": 0.35
-          },
-          "put": {
-            "min_delta": 0.15,
-            "max_delta": 0.35
-          }
-        },
         "sell_call": {
           "enabled": false,
           "min_dte": 7,
@@ -311,27 +290,6 @@
           "enabled": true,
           "min_dte": 7,
           "max_dte": 90
-        },
-        "combo_yield": {
-          "enabled": false,
-          "structure_mode": "same_expiry_pair",
-          "objective": "premium_funded_long_call",
-          "variant": "sp_lc",
-          "min_combo_net_credit": null,
-          "min_net_credit_annualized": 0.08,
-          "min_net_credit_retention": 0.6,
-          "min_open_interest": 50,
-          "min_volume": 0,
-          "max_spread_ratio": 0.35,
-          "max_combo_spread_ratio": 0.5,
-          "call": {
-            "min_delta": 0.15,
-            "max_delta": 0.35
-          },
-          "put": {
-            "min_delta": 0.15,
-            "max_delta": 0.35
-          }
         },
         "sell_call": {
           "enabled": false,

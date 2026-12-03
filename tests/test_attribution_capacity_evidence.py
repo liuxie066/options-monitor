@@ -27,7 +27,6 @@ def _fully_linked(tmp_path, monkeypatch, *, all_rules_enabled=False):
 
 
 def _recover(repo, config, tmp_path, monkeypatch, observation):
-    monkeypatch.setattr(attribution, "read_attribution_combo_evidence", lambda *a, **k: EVIDENCE)
     monkeypatch.setattr("src.application.wheel.capacity.observe_trade_attribution_capacity",
                         lambda **k: observation)
     return attribution.reconcile_trade_attribution_account(repo, config=config, account="lx", market="hk",
@@ -176,7 +175,6 @@ def test_cancel_after_transaction_recheck_does_not_publish_conflict(tmp_path, mo
 
     monkeypatch.setattr(attribution, "build_trade_attribution_view", cancel_after_recheck)
     monkeypatch.setattr(ledger_attribution, "build_trade_attribution_view", cancel_after_recheck)
-    monkeypatch.setattr(attribution, "read_attribution_combo_evidence", lambda *a, **k: EVIDENCE)
     monkeypatch.setattr("src.application.wheel.capacity.observe_trade_attribution_capacity", lambda **k: observation)
     result = attribution.reconcile_trade_attribution_account(repo, config=config, account="lx", market="hk",
         runtime_root=tmp_path, inbox_path=tmp_path / "unused-inbox.sqlite3", combo_mode="confirm", stop_event=stop)
@@ -224,7 +222,6 @@ def test_conflict_write_rolls_back_if_cancelled_or_expired_before_commit(tmp_pat
         return result
 
     monkeypatch.setattr(ledger_attribution, "record_trade_attribution_conflict", fail_after_write)
-    monkeypatch.setattr(attribution, "read_attribution_combo_evidence", lambda *a, **k: EVIDENCE)
     monkeypatch.setattr("src.application.wheel.capacity.observe_trade_attribution_capacity", lambda **k: observation)
     result = attribution.reconcile_trade_attribution_account(repo, config=config, account="lx", market="hk",
         runtime_root=tmp_path, inbox_path=tmp_path / "unused-inbox.sqlite3", combo_mode="confirm", stop_event=stop)
@@ -385,7 +382,6 @@ def test_cross_market_fx_cash_shortage_persists_actual_claimants_once(tmp_path, 
         assert fill["candidates"][0]["capacity_evidence_complete"] is True
         assert "account_cash_capacity_exceeded" in fill["candidates"][0]["reason_codes"]
     before = repo.list_trade_events()
-    monkeypatch.setattr(attribution, "read_attribution_combo_evidence", lambda *a, **k: EVIDENCE)
     monkeypatch.setattr("src.application.wheel.capacity.observe_trade_attribution_capacity", lambda **k: observation)
     args = dict(config=configs[(first_market, "lx", "REAL")], account="lx", market=first_market, runtime_root=tmp_path,
         inbox_path=tmp_path / "cash-inbox.sqlite3", combo_mode="confirm")
@@ -437,7 +433,6 @@ def test_cross_market_unknown_cash_cannot_create_durable_conflict(tmp_path, monk
         assert fill["status"] == "linked" and fill["reason_codes"] == ["existing_attribution_preserved"], fill
         assert all(c["capacity_evidence_complete"] is False for c in fill["candidates"])
         assert all("account_cash_capacity_exceeded" not in c["reason_codes"] for c in fill["candidates"])
-        monkeypatch.setattr(attribution, "read_attribution_combo_evidence", lambda *a, **k: EVIDENCE)
         monkeypatch.setattr("src.application.wheel.capacity.observe_trade_attribution_capacity", lambda **k: observation)
         result = attribution.reconcile_trade_attribution_account(repo, config=configs[(market, "lx", "REAL")],
             account="lx", market=market, runtime_root=tmp_path,
@@ -470,7 +465,6 @@ def test_cross_market_mixed_environment_cash_is_unproven_and_cannot_conflict(tmp
     assert "ledger_capacity_account_unproven" in live["candidates"][0]["reason_codes"]
     other = next(row for row in view["rows"] if row["execution_key"] == execution_identity_from_input(execution))
     assert other["selected_candidate_id"] is None and "configured_physical_account_mismatch" in other["reason_codes"]
-    monkeypatch.setattr(attribution, "read_attribution_combo_evidence", lambda *a, **k: EVIDENCE)
     monkeypatch.setattr("src.application.wheel.capacity.observe_trade_attribution_capacity", lambda **k: observation)
     result = attribution.reconcile_trade_attribution_account(repo, config=configs[("us", "lx", "REAL")], account="lx",
         market="us", runtime_root=tmp_path, inbox_path=tmp_path / "env-inbox.sqlite3", combo_mode="confirm")

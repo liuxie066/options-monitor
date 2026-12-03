@@ -44,7 +44,7 @@ def _request_quote_config(config: dict[str, Any], positions: list[dict[str, Any]
         route = provider.resolve_quote_route(cfg, market=symbol_market(symbol), symbol=symbol)
         if not route.ok or not route.host or not route.port:
             raise ValueError(f"no unambiguous configured quote route for {symbol}")
-        items.append({"symbol": symbol, "broker": symbol_market(symbol), "fetch": {"source": provider.name, "host": route.host, "port": route.port}, "sell_put": {"enabled": False}, "sell_call": {"enabled": False}, "combo_yield": {"enabled": False}})
+        items.append({"symbol": symbol, "broker": symbol_market(symbol), "fetch": {"source": provider.name, "host": route.host, "port": route.port}, "sell_put": {"enabled": False}, "sell_call": {"enabled": False}})
     set_watchlist_config(cfg, items)
     return cfg
 

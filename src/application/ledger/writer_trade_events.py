@@ -28,20 +28,17 @@ from .writer_common import (
     _ACTUAL_FEE_TOTAL_KEYS,
     attach_trade_event_cash_conversions,
     broker_external_event_key,
-    build_combo_identity_intent,
     build_notification_intent,
     canonical_contract_symbol,
     canonical_decimal_text,
     canonical_state_fingerprint,
     capture_current_decision_projection_fence,
     capture_trade_event_decision_projection_fence,
-    compare_projection_lots,
     defer_current_decision_projection,
     encode_trade_event_for_storage,
     ensure_projection_publishable,
     estimate_futu_executed_option_fee,
     finalize_current_decision_projection,
-    identity_from_intent,
     json,
     load_cash_fx_payload,
     normalize_broker,
@@ -56,13 +53,11 @@ from .writer_common import (
     projection_refresh_result_from_runtime,
     quantize_money,
     replace,
-    resolve_combo_group_membership,
     resolve_fifo_close_targets,
     run_position_projection_in_transaction,
     strip_retired_strategy_metadata,
     to_decimal,
     utc_now_ms,
-    validate_combo_identity,
     with_sqlite_repo_transaction,
 )
 
@@ -77,12 +72,6 @@ from .writer_decision import (
     _trade_events_by_id,
 )
 
-from .writer_lifecycle_support import (
-    _assert_combo_membership_exact,
-    _combo_contract_count,
-    _combo_leg_from_projected_record,
-    _existing_combo_adoption_leg,
-)
 from .order_fee_semantics import option_fee_input_identity, source_deal_fee_group_problem as _source_deal_group_problem, zero_option_fee_lifecycle_reason
 from .external_event_key import (
     applied_execution_association_conflicts,
@@ -183,344 +172,6 @@ def persist_trade_event_object(repo: Any, event: Any) -> LedgerWriteResult:
         _run,
         require_projection_publication=True,
     )
-
-def persist_trade_event_with_combo_identity(
-    repo: Any,
-    event: Any,
-    *,
-    combo_identity_intent: dict[str, Any],
-) -> dict[str, Any]:
-    """Persist the second Combo leg and immutable identity in one ledger transaction."""
-
-    intent = dict(combo_identity_intent or {})
-
-    def _run(sqlite_repo: Any, conn: Any | None) -> dict[str, Any]:
-        if conn is None:
-            raise TypeError("combo identity persistence requires SQLite transaction authority")
-        expanded = [
-            _canonical_storage_event(item)
-            for item in _events_for_storage(sqlite_repo, event, conn=conn)
-        ]
-        if len(expanded) != 1 or expanded[0].event_type != "open":
-            raise ValueError("combo identity persistence requires one explicitly targeted open event")
-        storage_event = expanded[0]
-        existing_by_id = _trade_events_by_id(
-            sqlite_repo,
-            (storage_event.event_id,),
-            conn=conn,
-        )
-        observed_at_ms = utc_now_ms()
-        storage_event = _prepare_fee_evidence_for_storage(
-            [storage_event],
-            existing_by_id=existing_by_id,
-            frozen_at_ms=observed_at_ms,
-        )[0]
-        if storage_event.event_id in existing_by_id:
-            storage_event = _event_with_existing_cash_conversions(
-                storage_event, existing_by_id[storage_event.event_id]
-            )
-        else:
-            storage_event = attach_trade_event_cash_conversions(
-                storage_event,
-                fx_payload=load_cash_fx_payload(sqlite_repo, conn=conn),
-                observed_at_ms=observed_at_ms,
-            )
-        group_id = str(intent.get("group_id") or "").strip()
-        existing_identity = sqlite_repo.get_strategy_group_identity(group_id, conn=conn)
-        decision_fence = capture_trade_event_decision_projection_fence(
-            sqlite_repo,
-            conn=conn,
-        )
-        runtime = run_position_projection_in_transaction(
-            sqlite_repo,
-            (storage_event,),
-            conn=conn,
-            mode="forced_full",
-        )
-        created = runtime.created_flags[0]
-        if not created and existing_identity is None:
-            raise ValueError("identity_missing_for_existing_second_leg")
-        events = sqlite_repo.list_trade_events(conn=conn)
-        projected_lots = sqlite_repo.list_position_lots(conn=conn)
-        # ``source_event_id`` converged onto ``open_event_id``
-        # (``write-side-definition.md`` §2); the retired flat key stays readable
-        # for a row written before the shape switch, and a converged row has no
-        # flat spelling left for this lookup to key on.
-        records_by_open_event: dict[str, Any] = {}
-        for record in projected_lots:
-            record_fields = record.get("fields") or {}
-            record_open_event_id = str(
-                record_fields.get("open_event_id")
-                or record_fields.get("source_event_id")
-                or ""
-            ).strip()
-            if record_open_event_id:
-                records_by_open_event[record_open_event_id] = record
-        first_leg = _combo_leg_from_projected_record(
-            intent=intent,
-            prefix="first_leg",
-            records_by_open_event=records_by_open_event,
-        )
-        second_leg = _combo_leg_from_projected_record(
-            intent=intent,
-            prefix="second_leg",
-            records_by_open_event=records_by_open_event,
-        )
-        identity = identity_from_intent(
-            intent,
-            first_leg=first_leg,
-            second_leg=second_leg,
-        )
-        if existing_identity is not None:
-            existing_validation = validate_combo_identity(
-                existing_identity
-            )
-            if (
-                existing_validation.status != "valid"
-                or existing_validation.identity_hash
-                != existing_identity.get("identity_hash")
-                or existing_identity != identity
-            ):
-                raise ValueError("strategy group identity conflict")
-        membership = resolve_combo_group_membership(
-            group_id=str(identity["group_id"]),
-            account=str(identity["account"]),
-            expected_symbol=str(identity["symbol"]),
-            trade_events=events,
-            projected_position_lots=projected_lots,
-        )
-        _assert_combo_membership_exact(
-            membership,
-            expected_lot_ids={
-                str(identity["funding_put_record_id"]),
-                str(identity["participation_call_record_id"]),
-            },
-            require_fully_open=True,
-        )
-        identity_created = sqlite_repo.insert_strategy_group_identity(identity, conn=conn)
-        readback = sqlite_repo.get_strategy_group_identity(
-            str(identity["group_id"]),
-            conn=conn,
-        )
-        if readback != identity:
-            raise ValueError("strategy group identity readback conflict")
-        membership_readback = resolve_combo_group_membership(
-            group_id=str(identity["group_id"]),
-            account=str(identity["account"]),
-            expected_symbol=str(identity["symbol"]),
-            trade_events=events,
-            projected_position_lots=projected_lots,
-        )
-        if membership_readback.generation_hash != membership.generation_hash:
-            raise ValueError("combo identity membership generation changed")
-        sqlite_repo.assert_foreign_keys_clean(conn=conn)
-        decision_projection = _finish_trade_event_decision_projection(
-            sqlite_repo,
-            conn=conn,
-            fence=decision_fence,
-            events=(storage_event,),
-            created_flags=(created,),
-        )
-        return {
-            "event_id": storage_event.event_id,
-            "record_id": second_leg["record_id"],
-            "event_created": created,
-            "identity_created": identity_created,
-            "identity": identity,
-            "membership": membership.fact,
-            "position_lot_count": int(runtime.position_lot_count),
-            "decision_projection": decision_projection,
-        }
-
-    return with_sqlite_repo_transaction(
-        repo,
-        _run,
-        require_projection_publication=True,
-    )
-
-def adopt_existing_combo_identity_atomically(
-    repo: Any,
-    *,
-    group_id: str,
-    funding_put_lot_id: str,
-    funding_put_open_event_id: str,
-    participation_call_lot_id: str,
-    participation_call_open_event_id: str,
-    expected_contracts: int,
-    apply_changes: bool = False,
-) -> dict[str, Any]:
-    """Insert immutable identity for two exact, already-open Combo legs."""
-
-    group_value = str(group_id or "").strip()
-    expected = _combo_contract_count(expected_contracts)
-    if not group_value:
-        raise ValueError("combo identity adoption requires strategy_group_id")
-    if expected is None:
-        raise ValueError("combo identity adoption requires positive contracts")
-
-    def _run(sqlite_repo: Any, conn: Any | None) -> dict[str, Any]:
-        if conn is None:
-            raise TypeError("combo identity adoption requires SQLite transaction authority")
-        events = list(sqlite_repo.list_trade_events(conn=conn))
-        projection = project_stored_trade_events_to_position_lots(events)
-        ensure_projection_publishable(
-            projection,
-            operation="combo identity adoption",
-        )
-        current_lots = list(sqlite_repo.list_position_lots(conn=conn))
-        comparison = compare_projection_lots(
-            projected_lots=list(projection.lots),
-            current_lots=current_lots,
-            diagnostics=list(projection.diagnostics),
-        )
-        projection_errors = {
-            key: int(value)
-            for key, value in dict(comparison.get("summary") or {}).items()
-            if key != "matched" and int(value) > 0
-        }
-        if projection_errors:
-            raise ValueError(
-                "combo identity adoption requires a matching trade_events projection"
-            )
-        existing = sqlite_repo.get_strategy_group_identity(
-            group_value,
-            conn=conn,
-        )
-        if existing is not None:
-            existing_validation = validate_combo_identity(existing)
-            if (
-                existing_validation.status != "valid"
-                or existing_validation.identity_hash
-                != existing.get("identity_hash")
-            ):
-                raise ValueError("strategy group identity conflict")
-        records_by_id = {
-            str(record.get("record_id") or ""): record
-            for record in current_lots
-        }
-        events_by_id = {
-            str(item.get("event_id") or ""): dict(item)
-            for item in events
-            if isinstance(item, dict) and str(item.get("event_id") or "").strip()
-        }
-        funding_put = _existing_combo_adoption_leg(
-            records_by_id=records_by_id,
-            events_by_id=events_by_id,
-            lot_id=funding_put_lot_id,
-            open_event_id=funding_put_open_event_id,
-            group_id=group_value,
-            expected_contracts=expected,
-            expected_option_type="put",
-            expected_position_side="short",
-            accepted_roles={"funding_put", "sell_put"},
-            require_fully_open=existing is None,
-        )
-        participation_call = _existing_combo_adoption_leg(
-            records_by_id=records_by_id,
-            events_by_id=events_by_id,
-            lot_id=participation_call_lot_id,
-            open_event_id=participation_call_open_event_id,
-            group_id=group_value,
-            expected_contracts=expected,
-            expected_option_type="call",
-            expected_position_side="long",
-            accepted_roles={
-                "participation_call",
-                "enhancement_call",
-            },
-            require_fully_open=existing is None,
-        )
-        if (
-            funding_put["broker"] != participation_call["broker"]
-            or funding_put["account"] != participation_call["account"]
-            or funding_put["symbol"] != participation_call["symbol"]
-            or funding_put["currency"] != participation_call["currency"]
-            or funding_put["multiplier"] != participation_call["multiplier"]
-        ):
-            raise ValueError("combo identity adoption leg economics mismatch")
-        if (
-            funding_put["strike"] >= participation_call["strike"]
-            or funding_put["expiration_ymd"] > participation_call["expiration_ymd"]
-        ):
-            raise ValueError("combo identity adoption leg structure mismatch")
-        intent = build_combo_identity_intent(
-            first_leg=funding_put,
-            second_leg=participation_call,
-        )
-        identity = identity_from_intent(
-            intent,
-            first_leg=funding_put,
-            second_leg=participation_call,
-        )
-        if existing is not None and existing != identity:
-            raise ValueError("strategy group identity conflict")
-        membership = resolve_combo_group_membership(
-            group_id=group_value,
-            account=str(identity["account"]),
-            expected_symbol=str(identity["symbol"]),
-            trade_events=events,
-            projected_position_lots=projection.lots,
-        )
-        _assert_combo_membership_exact(
-            membership,
-            expected_lot_ids={
-                str(identity["funding_put_record_id"]),
-                str(identity["participation_call_record_id"]),
-            },
-            require_fully_open=existing is None,
-        )
-        identity_created = False
-        decision_projection = None
-        if apply_changes and existing is None:
-            decision_fence = capture_current_decision_projection_fence(
-                sqlite_repo,
-                accounts=(str(identity["account"]),),
-                conn=conn,
-            )
-            identity_created = sqlite_repo.insert_strategy_group_identity(
-                identity,
-                conn=conn,
-            )
-            readback = sqlite_repo.get_strategy_group_identity(
-                group_value,
-                conn=conn,
-            )
-            if readback != identity:
-                raise ValueError("strategy group identity readback conflict")
-            membership_readback = resolve_combo_group_membership(
-                group_id=group_value,
-                account=str(identity["account"]),
-                expected_symbol=str(identity["symbol"]),
-                trade_events=sqlite_repo.list_trade_events(conn=conn),
-                projected_position_lots=projection.lots,
-            )
-            if membership_readback.generation_hash != membership.generation_hash:
-                raise ValueError(
-                    "combo identity membership generation changed"
-                )
-            decision_projection = finalize_current_decision_projection(
-                sqlite_repo,
-                fence=decision_fence,
-                updated_at_ms=int(utc_now_ms()),
-                conn=conn,
-            )
-            sqlite_repo.assert_foreign_keys_clean(conn=conn)
-        return {
-            "schema_version": ("existing_combo_identity_adoption.v1"),
-            "status": ("existing" if existing is not None else ("adopted" if apply_changes else "dry_run")),
-            "apply_changes": bool(apply_changes),
-            "identity_created": identity_created,
-            "strategy_group_id": group_value,
-            "intent": intent,
-            "identity": identity,
-            "funding_put": funding_put,
-            "participation_call": participation_call,
-            "membership": membership.fact,
-            "projection_summary": comparison["summary"],
-            "decision_projection": decision_projection,
-        }
-
-    return with_sqlite_repo_transaction(repo, _run)
 
 def _canonical_rows(rows: Sequence[dict[str, Any]]) -> list[str]:
     return sorted(

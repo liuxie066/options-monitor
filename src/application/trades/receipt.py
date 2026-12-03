@@ -1031,10 +1031,8 @@ def build_trade_intake_receipt_message(
             fields.append(("CSP 安排" if put else "CC 覆盖", amount + label))
             if coverage.get("available_shares") is not None:
                 fields.append(("分支剩余", f"{coverage['available_shares']} 股"))
-    elif (result.get("combo_reconciliation") or {}).get("ok") is False:
-        fields.append(("组合", "组合核对未完成；请检查组合核对服务。"))
     elif applied and result.get("action") in {"open", "open_close"}:
-        fields.append(("策略", "归属尚未核实；已记录成交不代表已关联 Wheel/Combo。"))
+        fields.append(("策略", "归属尚未核实；已记录成交不代表已关联 Wheel。"))
     if kind:
         cause = {
             "sqlite_transient": "数据库短暂争用，本次记录未完成",

@@ -14,9 +14,7 @@ from src.application.bot.control.operation_store import InboundOperationStore, o
 from src.application.ledger.api import (ledger_resource_identity, open_wheel_activation_repository,
     read_trade_attribution_facts, read_trade_attribution_decision, with_sqlite_repo_writer_lock)
 from src.application.trades.attribution import (attribution_runtime, build_trade_attribution_view,
-    read_attribution_combo_evidence, apply_trade_attribution, read_trade_attribution_snapshot,
-    observe_combo_confirmation_receipt_route)
-from src.application.trades.account_mapping import combo_reconciliation_mode_for_account
+    apply_trade_attribution, read_trade_attribution_snapshot)
 from src.application.futu_quote_routing import runtime_config_market, resolve_futu_quote_route
 from src.application.futu_portfolio_context import infer_futu_portfolio_settings, resolve_futu_account_ids
 from src.application.config_defaults import cash_snapshot_ttl_sec
@@ -35,8 +33,7 @@ def _fact(repo: Any, *, account: str, execution_key: str) -> dict[str, Any]:
 
 
 def _response(operation_id: str, status: str, result: dict[str, Any]) -> dict[str, Any]:
-    target = "普通单腿" if result.get("status") == "ordinary" else "Wheel" if (
-        result.get("wheel_branch_id") or result.get("wheel_call_allocations")) else "Combo"
+    target = "普通单腿" if result.get("status") == "ordinary" else "Wheel"
     members = (result.get("decision") or {}).get("members") or []
     if len(members) > 1:
         target = f"{len(members)} 笔成交"
@@ -67,7 +64,6 @@ def _admission_config_hash(config: dict[str, Any], *, account: str) -> str:
         "market": market,
         "wheel": {key: wheel[key] for key in (
             "account_configured", "activation_descriptor", "policy_hash", "enabled_for_new_lifecycle")},
-        "combo_mode": combo_reconciliation_mode_for_account(config, account=account),
         "cash_max_age_sec": cash_snapshot_ttl_sec(config),
         "physical_accounts": resolve_futu_account_ids(config, account=account),
         "portfolio": {key: portfolio.get(key) for key in ("host", "port", "trd_env")},
@@ -81,15 +77,9 @@ def _strategy_context(repo: Any, *, config: dict[str, Any], authority: dict[str,
     observation = observe_trade_attribution_capacity(config=config, account=account, runtime_root=Path(authority["runtime_root"]))
     market = runtime_config_market(config).lower()
     rows = read_trade_attribution_snapshot(repo, account=account, market=market)
-    evidence = read_attribution_combo_evidence(rows, account=account, runtime_root=Path(authority["runtime_root"]),
-        now_ms=int(time.time() * 1000), focus_open_event_id=open_event_id)
-    mode = combo_reconciliation_mode_for_account(config, account=account)
     view = build_trade_attribution_view(rows, config=config, account=account, market=market, now_ms=int(time.time() * 1000),
-        combo_evidence=evidence, capacity_observation=observation, combo_mode=mode, revalidate_expired=True)
-    return {"config": config, "market": market, "combo_evidence": evidence, "capacity_observation": observation,
-            "combo_mode": mode, "view": view,
-            "confirmation_receipt_route": observe_combo_confirmation_receipt_route(
-                config=config, account=account, runtime_root=Path(authority["runtime_root"]))}
+        capacity_observation=observation, revalidate_expired=True)
+    return {"config": config, "market": market, "capacity_observation": observation, "view": view}
 
 
 def _member_decision(member: dict[str, Any], *, contracts: int) -> dict[str, Any]:
@@ -110,9 +100,11 @@ def _member_decision(member: dict[str, Any], *, contracts: int) -> dict[str, Any
         if target or allocations is not None:
             raise ValueError("普通单腿不接受目标")
         candidate = "ordinary"
-    elif action in {"wheel", "combo"} and (target or branches):
+    elif action == "wheel" and (target or branches):
         candidate = ("wheel-multi:" + canonical_sha256(sorted(branches))[:24] if branches else
-                     target if target.startswith(action + ":") else action + ":" + target)
+                     target if target.startswith("wheel:") else "wheel:" + target)
+    elif action == "combo":
+        raise ValueError("combo 归属写入已退役，仅支持 ordinary 或 wheel")
     else:
         raise ValueError("请提供有效归属及目标 ID")
     return {"execution_key": member["execution_key"], "candidate_id": candidate, "wheel_branch_ids": branches,
@@ -125,7 +117,7 @@ def _target_label(plan: dict[str, Any]) -> str:
         return "；".join(f"Wheel 分支 {row['wheel_branch_id']}：{row['contracts']} 张（股票批次 {row['stock_lot_id']}）" for row in allocations)
     if plan["action"] == "ordinary":
         return "普通单腿"
-    return ("Wheel 批次 " if plan["action"] == "wheel" else "Combo Yield ") + plan["candidate_id"].split(":", 1)[1]
+    return "Wheel 批次 " + plan["candidate_id"].split(":", 1)[1]
 
 
 def handle_attribution_operation(intent: ControlCommand, request: BotInboundRequest, *,

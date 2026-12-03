@@ -31,11 +31,6 @@ from src.application.strategy_scan_status import (
     publish_strategy_scan_status,
     publish_strategy_scan_status_index,
 )
-from src.application.combo_yield_config import (
-    COMBO_YIELD_CONFIG_KEY,
-    derive_combo_yield_policy,
-    resolve_combo_yield_cfg,
-)
 
 
 log = logging.getLogger(__name__)
@@ -84,9 +79,6 @@ class SymbolMonitoringInputs:
     candidate_decisions_sink_fn: (
         Callable[[str, list[dict[str, Any]]], None] | None
     ) = None
-    combo_evidence_sink_fn: (
-        Callable[[dict[str, Any]], None] | None
-    ) = None
     experience: bool = False
     account_display_name: str | None = None
 
@@ -101,8 +93,6 @@ class SymbolMonitoringDependencies:
     empty_sell_put_summary_fn: Callable[..., object]
     run_sell_call_scan_fn: Callable[..., object]
     empty_sell_call_summary_fn: Callable[..., object]
-    run_combo_yield_scan_fn: Callable[..., object]
-    empty_combo_yield_summary_fn: Callable[..., object]
 
 
 def _append_summary_result(summary_rows: list[dict[str, Any]], result: object) -> None:
@@ -137,7 +127,6 @@ def run_symbol_monitoring(
 ) -> list[dict[str, Any]]:
     symbol_cfg = dict(inputs.symbol_cfg or {})
     symbol = str(symbol_cfg["symbol"])
-    symbol_lower = symbol.lower()
     deadline = inputs.deadline_monotonic
     if deadline is None and inputs.timeout_sec and inputs.timeout_sec > 0:
         deadline = time.monotonic() + inputs.timeout_sec
@@ -153,20 +142,10 @@ def run_symbol_monitoring(
 
     sp: dict[str, Any] = dict(symbol_cfg.get("sell_put", {}) or {})
     cc: dict[str, Any] = dict(symbol_cfg.get("sell_call", {}) or {})
-    combo_yield_cfg = resolve_combo_yield_cfg(symbol_cfg)
-    initial_combo_policy = derive_combo_yield_policy(combo_yield_cfg)
-    combo_requires_stock = bool(
-        initial_combo_policy.enabled
-        and str(
-            (initial_combo_policy.config or {}).get("variant") or "sp_lc"
-        ).strip().lower()
-        == "cc_lp"
-    )
     configured_put = bool(sp.get("enabled", False))
     configured_call = bool(cc.get("enabled", False))
     want_put = configured_put
     want_call = configured_call
-    market_sp = dict(sp)
 
     exchange_rate_converter = deps.build_converter_fn(
         usd_per_cny_exchange_rate=inputs.usd_per_cny_exchange_rate,
@@ -178,7 +157,7 @@ def run_symbol_monitoring(
         sp=sp,
         cc=cc,
         want_put=want_put,
-        want_call=bool(want_call or combo_requires_stock),
+        want_call=want_call,
         portfolio_ctx=inputs.portfolio_ctx,
         demo_capacity=inputs.experience,
     )
@@ -188,13 +167,6 @@ def run_symbol_monitoring(
     cc = dict(prefilters.cc)
     symbol_cfg["sell_put"] = sp
     symbol_cfg["sell_call"] = cc
-    combo_yield_cfg = resolve_combo_yield_cfg(symbol_cfg)
-    if combo_yield_cfg:
-        symbol_cfg[COMBO_YIELD_CONFIG_KEY] = combo_yield_cfg
-    combo_yield_policy = derive_combo_yield_policy(combo_yield_cfg)
-    combo_variant = str(
-        (combo_yield_policy.config or {}).get("variant") or "sp_lc"
-    ).strip().lower()
     stock = prefilters.stock
     call_skip_reason = str(
         getattr(prefilters, "call_skip_reason", None) or ""
@@ -208,10 +180,9 @@ def run_symbol_monitoring(
         if effective_min_strike is not None:
             cc["min_strike"] = effective_min_strike
             symbol_cfg["sell_call"] = cc
-    want_combo_yield = bool(combo_yield_policy.enabled)
-    fetch_want_put = bool(want_put or want_combo_yield)
-    fetch_want_call = bool(want_call or want_combo_yield)
-    fetch_sell_put_cfg = market_sp if want_combo_yield else sp
+    fetch_want_put = bool(want_put)
+    fetch_want_call = bool(want_call)
+    fetch_sell_put_cfg = sp
     runtime_config: dict[str, Any] = (
         inputs.runtime_config
         if isinstance(inputs.runtime_config, dict)
@@ -283,9 +254,6 @@ def run_symbol_monitoring(
                 config_hash = sha256_bytes(canonical_account_run_config_bytes(runtime_config))
                 owner = "opening"
                 mode = "put" if family == "sell_put" else "call"
-                if family == "combo_yield":
-                    owner = str(combo_yield_cfg.get("variant") or "sp_lc").lower()
-                    mode = "combo_yield"
                 direct_scopes[family] = {
                     "market": status_market, "symbol": symbol,
                     "strategy_family": family, "strategy_mode": mode,
@@ -366,7 +334,6 @@ def run_symbol_monitoring(
             want_call=want_call,
             sell_put_cfg=fetch_sell_put_cfg,
             sell_call_cfg=cc,
-            combo_yield_cfg=combo_yield_cfg,
             symbol_cfg=symbol_cfg,
             fetch_host=str(fetch_cfg.get("host") or "127.0.0.1"),
             fetch_port=int(fetch_cfg.get("port") or 11111),
@@ -467,7 +434,6 @@ def run_symbol_monitoring(
 
         for family, enabled in (
             ("sell_put", want_put),
-            ("combo_yield", want_combo_yield),
             ("covered_call", want_call),
         ):
             if enabled:
@@ -481,10 +447,6 @@ def run_symbol_monitoring(
             _unavailable_summary(
                 deps.empty_sell_put_summary_fn(symbol, symbol_cfg=symbol_cfg)
             )
-        if want_combo_yield:
-            _unavailable_summary(
-                deps.empty_combo_yield_summary_fn(symbol, symbol_cfg=symbol_cfg)
-            )
         if call_prefiltered:
             _append_summary_result(
                 summary_rows,
@@ -496,7 +458,6 @@ def run_symbol_monitoring(
             )
         for family, enabled in (
             ("sell_put", want_put),
-            ("combo_yield", want_combo_yield),
             ("covered_call", want_call),
         ):
             if enabled:
@@ -582,24 +543,15 @@ def run_symbol_monitoring(
         check_deadline()
         finals: list[tuple[str, list[dict[str, Any]]]] = []
         decisions: list[tuple[str, list[dict[str, Any]]]] = []
-        combos: list[dict[str, Any]] = []
-        if family == "combo_yield":
-            kwargs["combo_evidence_sink_fn"] = lambda row: combos.append(dict(row))
-        else:
-            kwargs["final_candidates_sink_fn"] = lambda mode, rows: finals.append((mode, list(rows)))
-            kwargs["candidate_decisions_sink_fn"] = lambda mode, rows: decisions.append((mode, list(rows)))
+        kwargs["final_candidates_sink_fn"] = lambda mode, rows: finals.append((mode, list(rows)))
+        kwargs["candidate_decisions_sink_fn"] = lambda mode, rows: decisions.append((mode, list(rows)))
         try:
             result = runner(**kwargs)
             check_deadline()
             count = _summary_candidate_count(result)
             rows = result if isinstance(result, list) else [result]
             terminals = {(row.get("_strategy_status"), row.get("_strategy_reason")) for row in rows}
-            if family == "combo_yield" and combo_variant == "cc_lp":
-                state = result.get("status")
-                status = {"candidates_found": "completed", "no_candidate": "completed",
-                          "not_applicable": "not_applicable", "unavailable": "unavailable"}.get(state)
-                reason = result.get("reason") or ("no_candidate" if state == "no_candidate" else None)
-            elif len(terminals) == 1:
+            if len(terminals) == 1:
                 status, reason = next(iter(terminals))
             else:
                 raise ValueError("strategy result has conflicting terminal evidence")
@@ -607,14 +559,11 @@ def run_symbol_monitoring(
                 raise ValueError("strategy result has no valid terminal evidence")
             if status != "completed" and (not reason or count):
                 raise ValueError("unavailable strategy result has invalid evidence/count")
-            if family != "combo_yield":
-                mode = "put" if family == "sell_put" else "call"
-                if any(key != mode for key, _ in finals + decisions):
-                    raise ValueError("candidate sink escapes strategy scope")
-                if count != sum(len(items) for _, items in finals):
-                    raise ValueError("strategy candidate count does not match captured rows")
-            elif (status == "completed" and len(combos) != 1) or len(combos) > 1 or count != sum(len(item.get("ranked_pairs") or []) for item in combos):
-                raise ValueError("combo terminal evidence is missing or inconsistent")
+            mode = "put" if family == "sell_put" else "call"
+            if any(key != mode for key, _ in finals + decisions):
+                raise ValueError("candidate sink escapes strategy scope")
+            if count != sum(len(items) for _, items in finals):
+                raise ValueError("strategy candidate count does not match captured rows")
         except (SymbolProcessingTimeout, StrategyScanStatusError):
             raise
         except Exception as exc:
@@ -637,9 +586,6 @@ def run_symbol_monitoring(
                 if sink is not None:
                     for mode, items in buffered:
                         sink(mode, items)
-            if inputs.combo_evidence_sink_fn is not None:
-                for evidence in combos:
-                    inputs.combo_evidence_sink_fn(evidence)
         except Exception as exc:
             raise StrategyScanStatusError(f"candidate commit failed: {symbol}/{family}") from exc
         _append_summary_result(summary_rows, result)
@@ -660,25 +606,6 @@ def run_symbol_monitoring(
         )
     else:
         _append_summary_result(summary_rows, deps.empty_sell_put_summary_fn(symbol, symbol_cfg=symbol_cfg))
-    if want_combo_yield:
-        run_step("combo_yield", deps.run_combo_yield_scan_fn, deps.empty_combo_yield_summary_fn,
-                sym=symbol,
-                symbol=symbol,
-                symbol_lower=symbol_lower,
-                symbol_cfg=symbol_cfg,
-                sell_put_cfg=market_sp,
-                top_n=inputs.top_n,
-                required_data_dir=inputs.required_data_dir,
-                report_dir=inputs.report_dir,
-                is_scheduled=bool(inputs.is_scheduled),
-                exchange_rate_converter=exchange_rate_converter,
-                portfolio_ctx=inputs.portfolio_ctx,
-                stock=stock,
-                global_sell_put_liquidity=(symbol_cfg.get("_global_sell_put_liquidity") or {}),
-                combo_evidence_sink_fn=inputs.combo_evidence_sink_fn,
-                demo_capacity=inputs.experience,
-                **frozen_frame_kwargs,
-        )
     if want_call:
         option_ctx = (inputs.portfolio_ctx or {}).get("option_ctx") or {}
         run_step("covered_call", deps.run_sell_call_scan_fn, deps.empty_sell_call_summary_fn,

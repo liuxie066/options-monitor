@@ -36,9 +36,10 @@ env-file 不是合并进生成快照的配置层；它在进程启动或工具�
 不依赖运行加载器的读取或验证缓存。保留旧 `market` 字段到 `broker` 的兼容及显式 `broker`
 优先级，不改变市场身份校验；`config_loader.normalize_portfolio_broker_config` 保留为同对象导出。
 
-Combo Yield 的 US/HK 内置默认统一取自 `DEFAULT_CONFIG.markets.<market>.symbol_defaults.combo_yield`。
-运行政策按市场深拷贝该 section，校验器使用 US 默认的派生副本；不再另维护一套市场覆盖表。
-空或未知市场保持 US 默认兼容行为，显式配置及自定义系统配置仍经现有合并与显式字段规则生效。
+`combo_yield`（及旧别名 `yield_enhancement`）与 `trade_intake.combo_reconciliation` 已退役，
+不再由内置默认物化，也不再参与开仓扫描或事后自动/手动组合配对。
+过渡期（阶段 1）内，YAML 中仅容忍显式关闭的惰性配置（如 `combo_yield: false` / `{enabled: false}` 或 `trade_intake.combo_reconciliation` 各账户为 `off`），并输出迁移告警且在生成运行时 JSON 时剥离；任何启用或非法取值均直接报 `CONFIG_ERROR`。
+可使用 `om config migrate-switches`（先预览，再 `--apply --confirm`）一键清理惰性遗留键。
 
 同实例根目录已有兼容 `config.bot.json` 时，YAML 配置事务把它与 `resolved/config.bot.json` 一并列入预览、发布和失败补偿；配置入口成功后逐一回读。保留原默认路径优先级及显式路径消费者，避免发布新快照后仍消费旧开关；没有旧文件时不新建兼容副本。
 
@@ -78,7 +79,7 @@ runtime:
 - US 调度 override 放在 `markets.us.schedule`，例如通过 `gates` 设置北京时间截止点；
 - YAML 中使用 `covered_call`，生成的内部 runtime / CSV / trace key 仍可能是 `sell_call`；
 - 普通 `sell_put` / `covered_call` 的 `max_abs_delta` 省略默认均为 `0.35`；symbol 显式配置优先，显式 `null` 关闭该门槛，有限 `[0,1]` 数字覆盖。旧配置省略字段也按方向启用默认，详见 [配置指南](CONFIGURATION_GUIDE.md#市场与-symbol-override)。
-- `combo_yield` 是当前开仓策略 key；旧 `yield_enhancement` 只在明确兼容边界读取；
+- `combo_yield`（及旧别名 `yield_enhancement`）已退役，不再用于新开仓或新组合配对；仅保留只读历史台账重放与在途持仓结案兼容；
 - `portfolio_management.enabled` 是全局、默认关闭的 PM 集成开关，控制 PM 只读工具、
   Holdings 开启时的补充来源和成交后的持仓刷新提示；不要放在 `markets.*` 下；
 - `portfolio.holdings.enabled` 控制指派后分布是否补充 PM Holdings 中明确为非富途来源的资产，
@@ -346,9 +347,7 @@ apply 在持有配置锁、形成全部实际目标后，先复用访问身份�
 生成时对已经得到的 `yaml_to_market_user_config(raw_cfg, market)` 结果计算确定性 SHA-256。
 载荷包含算法版本、规范市场和市场 user config；编码固定为 UTF-8 JSON，key 排序、固定分隔符，
 使用 `allow_nan=False` 拒绝非有限数字，生成和检查复用同一个指纹 helper。
-真实配置数组保持顺序；只有 `_normalize_combo_yield` 派生的 `_explicit_fields` 与 `_explicit_call_fields`
-具有集合语义，须在现有转换 owner 中按字段名稳定排序。这样重排 YAML mapping 键不会改变指纹，
-并通过相同 explicit override 结果证明策略行为未变；不引入通用数组排序。
+真实配置数组保持顺序；重排 YAML mapping 键不会改变指纹，不引入通用数组排序。
 不把生成时间、源码路径、`_generated`、`_resolved` 或助手配置混进这一载荷。
 这里的“有效”指现有转换器输出的市场输入，不重新实现默认值合并或配置转换。
 系统 defaults 的变化仍由独立 system 来源指纹阻断；不额外承诺默认值等价化。

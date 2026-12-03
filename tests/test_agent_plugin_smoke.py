@@ -4645,7 +4645,7 @@ def test_manage_symbols_receipt_uses_yaml_candidate(
     assert authoring["market"] == "us" and authoring["action"] == action
     for row in data["symbols"]:
         assert set(row) == {"symbol", "broker", "accounts", "use", "limit_expirations",
-                            "sell_put", "sell_call", "combo_yield"}
+                            "sell_put", "sell_call"}
         assert row["broker"] == "US"
     if action != "remove":
         row = next(row for row in data["symbols"] if row["symbol"] == mutation["symbol"])

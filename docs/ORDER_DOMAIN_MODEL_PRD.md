@@ -101,7 +101,7 @@ Combo / Wheel 投影 & 元数据 ── 策略层（只读投影，不重复声�
 | ID | 验收目标 | 输入 / 条件 | 通过判据 | 证明方法 | 环境 | 模拟边界 | 前置条件 | 证据状态 |
 |---|---|---|---|---|---|---|---|---|
 | A1 | 资产判别统一（S1） | 期权、股票成交各一 | `TradeEvent`/`PositionLot` 均含 `asset_type ∈ {stock,option}`，股票 lot 不再用 `contracts`/`premium` 字段 | 读 `domain/domain/ledger/events.py`/`lots.py` 字段定义；跑 `tests/test_ledger_projection.py`、`test_assigned_stock_projection.py` | 本地 venv | 字段结构可静态断言；投影行为需真实事件样本或 fixture | `tests/fixtures` 现有样例 | 核对当前测试结果 |
-| A2 | 策略层收敛（S3） | Combo/Wheel 的 lot 读取路径 | `_Lot` 不再定义 `contracts_original`/`multiplier: str`/`strike: str`；Wheel 候选不再 `net_premium`/`net_income` 双名 | 读 `combo_reconciliation.py`/`wheel.py`；跑 `tests/test_combo_reconciliation_domain.py`、`test_wheel_strategy.py` | 本地 venv | 静态删除字段 + 回归断言 | 同上 | 核对当前测试结果 |
+| A2 | 策略层收敛（S3） | Wheel 的 lot 读取路径（Combo 配对模块已退役） | `_Lot` 不再定义 `contracts_original`/`multiplier: str`/`strike: str`；Wheel 候选不再 `net_premium`/`net_income` 双名 | 读 `wheel.py`；跑 `tests/test_wheel_strategy.py` | 本地 venv | 静态删除字段 + 回归断言 | 同上 | 核对当前测试结果 |
 | A3 | 旧数据兼容（S5） | 存量无 `asset_type` 的旧期权 `trade_events` | 兼容读缺省推导 `option`，投影出的 lot 与迁移前等价 | 跑 `tests/test_ledger_migration.py`、`test_position_projection_migration.py`、`test_resumable_projection_state.py` | 本地 venv | 需存量事件 fixture；无真实生产数据则用构造样本 | 迁移 fixture | 核对当前测试结果 |
 | A4 | 命名类型单一（S4） | 各权威结构字段 | 金额/价格 Decimal、乘数 int、时间 ms、数量 int（期权）/ Decimal（股票）+unit，无 float 承载金额 | 静态检查 + `tests/test_architecture_guards.py`（import 边界）+ 类型校验 | 本地 venv | 类型断言；金额精度需 Decimal 构造样本 | 同上 | 核对当前测试结果 |
 | A5 | 订单归组不变（S2） | 一笔多成交订单 + 订单级费用 | `order_fee_sync` 仍按 `order_id` 归组摊派，结果与迁移前一致 | 跑 `tests/test_order_fee_sync.py`、`test_order_fee_settlement.py`、`test_order_fee_namespace.py` | 本地 venv | 费用归组逻辑可纯函数化 | 订单/成交/费用 fixture | 核对当前测试结果 |

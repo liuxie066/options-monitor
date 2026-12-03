@@ -35,10 +35,6 @@ from src.application.close_advice_required_data import (
 )
 from src.application.wheel.config import resolve_wheel_config
 from src.application.required_data_plan_identity import required_data_plan_id
-from src.application.combo_yield_config import (
-    derive_combo_yield_policy,
-    resolve_combo_yield_cfg,
-)
 
 
 DEFAULT_STRIKE_EXPAND_PCT = 0.20
@@ -231,7 +227,6 @@ def merge_close_advice_requirements_into_prefetch_config(
                     },
                     "sell_put": {"enabled": False},
                     "sell_call": {"enabled": False},
-                    "combo_yield": {"enabled": False},
                 }
                 _append_position_requirements(
                     position_only,
@@ -388,7 +383,6 @@ def merge_wheel_requirements_into_prefetch_config(
                 "fetch": {"source": route[0], "host": route[1], "port": route[2]},
                 "sell_put": {"enabled": False},
                 "sell_call": {"enabled": False},
-                "combo_yield": {"enabled": False},
             }
             items.append(item)
             by_route[(symbol, route)] = item
@@ -489,9 +483,6 @@ def _reject_position_requirement(
 def _has_non_account_market_demand(symbol_cfg: dict[str, Any]) -> bool:
     return bool(
         _as_dict(symbol_cfg.get("sell_put")).get("enabled", False)
-        or derive_combo_yield_policy(
-            resolve_combo_yield_cfg(symbol_cfg)
-        ).enabled
     )
 
 
@@ -776,17 +767,13 @@ def strategy_prefetch_kwargs(symbol_cfg: dict[str, Any], *, enabled: bool) -> di
 
     sp = _as_dict(symbol_cfg.get("sell_put"))
     cc = _as_dict(symbol_cfg.get("sell_call"))
-    ye = resolve_combo_yield_cfg(symbol_cfg)
     want_put = bool(sp.get("enabled", False))
     want_direct_call = bool(cc.get("enabled", False))
-    yield_policy = derive_combo_yield_policy(ye)
-    want_yield_call = bool(yield_policy.enabled)
     sell_put_semantics = strategy_semantics_for_side_config(family=SELL_PUT_FAMILY, side_cfg=sp)
     sell_call_semantics = strategy_semantics_for_side_config(family=SELL_CALL_FAMILY, side_cfg=cc)
     include_realized_volatility = bool(
         (want_put and sell_put_semantics.scan_requires_rv)
         or (want_direct_call and sell_call_semantics.scan_requires_rv)
-        or (want_yield_call and yield_policy.requires_realized_volatility)
     )
 
     option_types: list[str] = []
@@ -794,7 +781,7 @@ def strategy_prefetch_kwargs(symbol_cfg: dict[str, Any], *, enabled: bool) -> di
     max_dtes: list[int] = []
     side_strike_windows: dict[str, dict[str, float | None]] = {}
 
-    if want_put or want_yield_call:
+    if want_put:
         min_dte, max_dte = _window_values(sp, defaults=DEFAULT_SELL_PUT_WINDOW)
         min_dtes.append(min_dte)
         max_dtes.append(max_dte)
@@ -807,25 +794,6 @@ def strategy_prefetch_kwargs(symbol_cfg: dict[str, Any], *, enabled: bool) -> di
         max_dtes.append(max_dte)
         option_types.append("call")
         side_strike_windows["call"] = _call_strike_window(cc)
-
-    if want_yield_call:
-        call_cfg = dict(_as_dict(ye.get("call")))
-        call_cfg.pop("min_dte", None)
-        call_cfg.pop("max_dte", None)
-        for key in ("min_dte", "max_dte"):
-            if key in sp:
-                call_cfg[key] = sp.get(key)
-        min_dte, max_dte = _window_values(call_cfg, defaults=DEFAULT_SELL_PUT_WINDOW)
-        min_dtes.append(min_dte)
-        max_dtes.append(max_dte)
-        if "call" not in option_types:
-            option_types.append("call")
-        yield_window = _call_strike_window(call_cfg)
-        existing_call = side_strike_windows.get("call")
-        if existing_call is None:
-            side_strike_windows["call"] = yield_window
-        else:
-            side_strike_windows["call"] = _merge_strike_windows(existing_call, yield_window)
 
     if not option_types:
         option_types = ["put", "call"]

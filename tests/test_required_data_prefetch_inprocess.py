@@ -1338,25 +1338,6 @@ def test_strategy_prefetch_kwargs_uses_strategy_dte_and_strike_bounds() -> None:
     assert out["include_realized_volatility"] is True
 
 
-def test_strategy_prefetch_kwargs_fetches_combo_call_with_underwriting_rv() -> None:
-    out = strategy_prefetch_kwargs(
-        {
-            "symbol": "NVDA",
-            "sell_put": {"enabled": True, "strategy": "insurance_underwriting", "min_dte": 20, "max_dte": 60, "max_strike": 95},
-            "sell_call": {"enabled": False},
-            "combo_yield": {"enabled": True, "call": {"min_delta": 0.08, "max_delta": 0.20}},
-        },
-        enabled=True,
-    )
-
-    assert out["option_types"] == "put,call"
-    assert out["min_dte"] == 20
-    assert out["max_dte"] == 60
-    assert out["side_strike_windows"]["put"]["max_strike"] == 95
-    assert "call" in out["side_strike_windows"]
-    assert out["include_realized_volatility"] is True
-
-
 def test_strategy_prefetch_kwargs_rejects_unexpanded_template_strategy_config() -> None:
     with pytest.raises(ValueError) as _caught:
         strategy_prefetch_kwargs(
@@ -1437,46 +1418,6 @@ def test_inprocess_prefetch_passes_strategy_bounds_to_fetch_symbol(tmp_path: Pat
     assert captured["max_dte"] == 60
     assert captured["side_strike_windows"] == {"put": {"min_strike": 355.84000000000003, "max_strike": 444.8}}
     assert captured["include_realized_volatility"] is True
-
-
-def test_inprocess_prefetch_uses_spot_aware_plan_for_combo_yield_call_floor(tmp_path: Path, monkeypatch) -> None:
-    _patch_0700_plan_discovery(monkeypatch)
-    watchlist = [
-        {
-            "symbol": "0700.HK",
-            "fetch": {"source": "futu", "host": "127.0.0.1", "port": 11111, "limit_expirations": 8},
-            "sell_put": {
-                "enabled": True,
-                "strategy": "insurance_underwriting",
-                "min_dte": 20,
-                "max_dte": 90,
-                "max_strike": 450,
-            },
-            "sell_call": {"enabled": True, "min_dte": 20, "max_dte": 90, "min_strike": 550},
-            "combo_yield": {"enabled": True},
-        }
-    ]
-    captured: dict[str, object] = {}
-
-
-    def fake_fetch_symbol(symbol: str, **kwargs: object) -> dict[str, object]:
-        captured.update(kwargs)
-        return _strict_success_rows_for_fetch(symbol, kwargs)
-
-    _patch_prefetch_sources(monkeypatch, watchlist=watchlist)
-    monkeypatch.setattr(mod, "fetch_symbol", fake_fetch_symbol)
-    monkeypatch.setattr(mod, "adapt_opend_tool_payload", lambda payload: {"source_name": "opend", "payload": payload})
-    monkeypatch.setattr(mod.state_repo, "append_source_snapshot_event", lambda *args, **kwargs: None)
-
-    result = _prefetch(tmp_path)
-
-    assert result["fetched_ok"] == 1
-    side_strike_windows = captured["side_strike_windows"]
-    assert isinstance(side_strike_windows, dict)
-    assert side_strike_windows["call"]["min_strike"] == 444.8
-    assert side_strike_windows["call"]["min_strike"] < 500
-    assert side_strike_windows["call"]["max_strike"] == 660.0
-    assert captured["spot_override"] == 444.8
 
 
 def test_prefetch_dedupes_same_run_symbol_and_merges_strategy_bounds(tmp_path: Path, monkeypatch) -> None:
@@ -2760,33 +2701,6 @@ def test_inprocess_prefetch_summary_includes_symbol_duration(tmp_path: Path, mon
     assert result["symbols"][0]["duration_sec"] >= 0.0
     assert result["audit"][0]["duration_sec"] >= 0.0
     assert built and built[0].close_calls >= 1
-
-
-def test_strategy_prefetch_kwargs_requests_combo_put_and_call_when_sell_put_disabled() -> None:
-    out = strategy_prefetch_kwargs(
-        {
-            "symbol": "NVDA",
-            "sell_put": {
-                "enabled": False,
-                "min_dte": 20,
-                "max_dte": 60,
-                "min_strike": 90,
-                "max_strike": 96,
-            },
-            "sell_call": {"enabled": False},
-            "combo_yield": {
-                "enabled": True,
-            },
-        },
-        enabled=True,
-    )
-
-    assert out["option_types"] == "put,call"
-    assert out["min_dte"] == 20
-    assert out["max_dte"] == 60
-    assert out["side_strike_windows"]["put"]["min_strike"] == 90.0
-    assert out["side_strike_windows"]["put"]["max_strike"] == 96.0
-    assert out["include_realized_volatility"] is True
 
 
 def test_spot_prefill_batches_by_binding_and_market(

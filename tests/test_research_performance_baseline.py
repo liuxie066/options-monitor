@@ -1271,22 +1271,15 @@ def test_phase_3a_batch_adjust_late_failure_rolls_back_everything(
 
 
 def test_phase_3a_special_combo_fixture_completes_without_diagnostics() -> None:
-    from src.application.ledger.publisher import project_stored_trade_events_to_position_lots
-
     spec = _phase_3a_spec()
     with module._temporary_phase_3a_base(spec, seed=module.SEED) as base:
         with module._temporary_phase_3a_clone(base, checkpoint_mode="disabled") as context:
-            result = module._phase_3a_operation(
-                context["repo"],
-                key="special_combo_identity_membership",
-                spec=spec,
-            )
-            projection = project_stored_trade_events_to_position_lots(
-                context["repo"].list_trade_events()
-            )
-
-    assert result["event_created"] is True
-    assert not projection.diagnostics
+            with pytest.raises(ValueError, match="combo_trade_open benchmark operation retired"):
+                module._phase_3a_operation(
+                    context["repo"],
+                    key="special_combo_identity_membership",
+                    spec=spec,
+                )
 
 
 def test_parent_failure_leaves_absent_output_unmodified(tmp_path: Path) -> None:

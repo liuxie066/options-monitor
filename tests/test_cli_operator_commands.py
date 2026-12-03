@@ -1501,7 +1501,7 @@ def test_config_symbol_set_delegates_to_yaml_authoring(monkeypatch, capsys, tmp_
     assert cli.main([
         "config", "symbol", "set", "--config-yaml", str(config_yaml), "--market", "hk", "--symbol", "09898",
         "--covered-call-enabled", "true", "--covered-call-min-strike", "85", "--sell-put-enabled", "false",
-        "--combo-yield-enabled", "true", "--rebuild-runtime-root", str(runtime_root), "--apply", "--no-backup",
+        "--rebuild-runtime-root", str(runtime_root), "--apply", "--no-backup",
     ]) == 0
 
     payload = _read_json_output(capsys)
@@ -1516,7 +1516,6 @@ def test_config_symbol_set_delegates_to_yaml_authoring(monkeypatch, capsys, tmp_
         "sell_put_enabled": False,
         "sell_put_max_strike": None,
         "expected_source_sha256": None,
-        "combo_yield_enabled": True,
         "rebuild_runtime_root": str(runtime_root),
         "apply": True,
         "backup": False,

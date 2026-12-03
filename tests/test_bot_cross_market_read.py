@@ -307,8 +307,6 @@ def test_attribution_symbol_filter_precedes_pagination(monkeypatch, tmp_path):
     monkeypatch.setattr(attribution, "attribution_runtime", lambda **_: (None, {}, {"runtime_root": str(tmp_path)}, {}))
     monkeypatch.setattr(attribution, "runtime_config_market", lambda _: "HK")
     monkeypatch.setattr(attribution, "read_trade_attribution_snapshot", lambda *_, **__: [])
-    monkeypatch.setattr(attribution, "read_attribution_combo_evidence", lambda *_, **__: {})
-    monkeypatch.setattr(attribution, "combo_reconciliation_mode_for_account", lambda *_, **__: "off")
     monkeypatch.setattr(attribution, "build_trade_attribution_view", lambda *_, **__: {"rows": rows})
     page, _, _ = attribution.trade_attribution_read({"account": "lx", "symbol": "3690.HK", "limit": 1})
     assert page["market"] == "hk" and [row["open_event_id"] for row in page["rows"]] == ["1"]

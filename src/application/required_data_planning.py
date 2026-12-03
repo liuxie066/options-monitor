@@ -25,9 +25,6 @@ from src.application.opend_symbol_chain_fetching import (
     OptionExpirationDiscoveryResult,
     list_option_expirations,
 )
-from src.application.combo_yield_config import (
-    derive_combo_yield_policy,
-)
 from src.application.strategy_policy import (
     SELL_CALL_FAMILY,
     SELL_PUT_FAMILY,
@@ -50,8 +47,6 @@ SpotObservationCacheKey = tuple[str, str, str, int, str]
 
 DEFAULT_SELL_CALL_SPOT_FALLBACK_MIN_PCT = 0.03
 DEFAULT_FETCH_NEAR_BOUND_EXPAND_PCT = 0.20
-DEFAULT_COMBO_YIELD_CALL_FETCH_MAX_PCT = 0.40
-DEFAULT_COMBO_YIELD_CALL_STRIKE_BUFFER_PCT = 0.02
 
 
 @dataclass(frozen=True)
@@ -565,44 +560,6 @@ def _resolve_call_side_plan(
         ],
         spot_reference=spot_reference,
     )
-
-
-def _resolve_combo_yield_call_plan(
-    *,
-    symbol: str,
-    sell_put_cfg: dict,
-    combo_yield_cfg: dict,
-    limit_expirations: int,
-    available_expirations: list[str],
-    trading_date: date | None = None,
-    spot_reference: float | None,
-) -> OptionSideFetchPlan:
-    cfg = dict(combo_yield_cfg or {})
-    call_cfg = dict(cfg.get("call") or {})
-    call_cfg.pop("min_dte", None)
-    call_cfg.pop("max_dte", None)
-    for key in ("min_dte", "max_dte"):
-        if key in sell_put_cfg:
-            call_cfg[key] = sell_put_cfg.get(key)
-    call_window = resolve_candidate_window(
-        sell_put_cfg,
-        defaults=DEFAULT_SELL_PUT_WINDOW,
-    )
-    dte_source_prefix = "sell_put"
-    plan = _resolve_call_side_plan(
-        symbol=symbol,
-        sell_call_cfg=call_cfg,
-        limit_expirations=limit_expirations,
-        available_expirations=available_expirations,
-        trading_date=trading_date,
-        spot_reference=spot_reference,
-        defaults=call_window,
-        source_prefix="combo_yield.call",
-        dte_source_prefix=dte_source_prefix,
-        fallback_max_pct=DEFAULT_COMBO_YIELD_CALL_FETCH_MAX_PCT,
-        strike_buffer_pct=DEFAULT_COMBO_YIELD_CALL_STRIKE_BUFFER_PCT,
-    )
-    return plan
 
 
 def _unique_preserve_order(values: list[str]) -> list[str]:
@@ -1153,7 +1110,6 @@ def build_required_data_fetch_plan(
     sell_call_cfg: dict | None = None,
     wheel_call_cfg: dict | None = None,
     wheel_put_cfg: dict | None = None,
-    combo_yield_cfg: dict | None = None,
     position_requirements: list[dict[str, Any]] | None = None,
     symbol_cfg: dict[str, Any] | None = None,
     fetch_host: str = "127.0.0.1",
@@ -1209,7 +1165,6 @@ def build_required_data_fetch_plan(
     sell_call_cfg = dict(sell_call_cfg or {})
     wheel_call_cfg = dict(wheel_call_cfg or {})
     wheel_put_cfg = dict(wheel_put_cfg or {})
-    resolved_combo_yield_cfg = dict(combo_yield_cfg or {})
     sell_put_semantics = strategy_semantics_for_side_config(family=SELL_PUT_FAMILY, side_cfg=sell_put_cfg)
     sell_call_semantics = strategy_semantics_for_side_config(family=SELL_CALL_FAMILY, side_cfg=sell_call_cfg)
     expiration_discovery: OptionExpirationDiscoveryResult | None = None
@@ -1408,9 +1363,7 @@ def build_required_data_fetch_plan(
 
     side_plans: list[OptionSideFetchPlan] = []
     spot_observation_error: str | None = None
-    combo_yield_policy = derive_combo_yield_policy(resolved_combo_yield_cfg)
-    combo_yield_enabled = bool(combo_yield_policy.enabled)
-    if want_put or combo_yield_enabled:
+    if want_put:
         try:
             side_plans.append(
                 _resolve_put_side_plan(
@@ -1464,18 +1417,6 @@ def build_required_data_fetch_plan(
             )
         except RuntimeError as exc:
             spot_observation_error = str(exc)
-    if combo_yield_enabled:
-        side_plans.append(
-            _resolve_combo_yield_call_plan(
-                symbol=symbol,
-                sell_put_cfg=sell_put_cfg,
-                combo_yield_cfg=resolved_combo_yield_cfg,
-                limit_expirations=limit_expirations,
-                available_expirations=available_expirations,
-                trading_date=trading_date,
-                spot_reference=spot_reference,
-            )
-        )
     # A spot-clipped opening window can be empty even with valid config.
     # Keep its configured bounds as evidence, but give it no fetch demand.
     for index, plan in enumerate(side_plans):
@@ -1491,7 +1432,6 @@ def build_required_data_fetch_plan(
                 "sell_call": sell_call_cfg,
                 "wheel.put": wheel_put_cfg,
                 "wheel.call": wheel_call_cfg,
-                "combo_yield.call": dict(resolved_combo_yield_cfg.get("call") or {}),
             }[source_prefix]
             configured_min = _safe_float(config.get("min_strike"))
             configured_max = _safe_float(config.get("max_strike"))
@@ -1559,10 +1499,6 @@ def build_required_data_fetch_plan(
     directory_requires_rv = bool(
         (want_put and sell_put_semantics.scan_requires_rv)
         or (want_call and sell_call_semantics.scan_requires_rv)
-        or (
-            combo_yield_enabled
-            and combo_yield_policy.requires_realized_volatility
-        )
         or bool(wheel_call_cfg.get("requires_realized_volatility", False))
         or bool(wheel_put_cfg.get("requires_realized_volatility", False))
     )

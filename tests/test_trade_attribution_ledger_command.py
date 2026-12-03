@@ -37,7 +37,6 @@ def test_public_command_owns_preview_apply_and_idempotent_readback(tmp_path, mon
         pytest.fail("ledger command called application transaction or external observation")
 
     monkeypatch.setattr(attribution, "with_sqlite_repo_transaction", forbidden, raising=False)
-    monkeypatch.setattr(attribution, "read_attribution_combo_evidence", forbidden)
     monkeypatch.setattr("src.application.wheel.capacity.observe_trade_attribution_capacity", forbidden)
     preview = api.apply_trade_attribution(repo, **args, apply_changes=False)
     assert preview["write_applied"] is False and preview["members"]
@@ -166,7 +165,7 @@ def test_conflict_command_owns_writes_and_never_calls_application_transaction(tm
         pytest.fail("ledger conflict command escaped into the application")
 
     for name in ("with_sqlite_repo_transaction", "record_trade_attribution_conflict",
-                 "build_trade_attribution_view", "read_attribution_combo_evidence"):
+                 "build_trade_attribution_view"):
         monkeypatch.setattr(attribution, name, forbidden, raising=False)
     monkeypatch.setattr("src.application.wheel.capacity.observe_trade_attribution_capacity", forbidden)
     assert attribution.record_trade_attribution_conflicts is api.record_trade_attribution_conflicts

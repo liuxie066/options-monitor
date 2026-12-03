@@ -105,7 +105,6 @@ markets:
           enabled: true
           dte: [20, 60]
           strike: [90, 120]
-        combo_yield: true
 
   hk:
     accounts: [lx]
@@ -489,7 +488,7 @@ def test_yaml_config_resolves_user_overrides_and_defaults(tmp_path: Path) -> Non
     assert futu["sell_call"]["max_dte"] == 60
     assert futu["sell_call"]["min_strike"] == 90
     assert futu["sell_call"]["max_strike"] == 120
-    assert futu["combo_yield"]["enabled"] is True
+    assert "combo_yield" not in futu
     sell_put_template = cfg["templates"]["put_base"]["sell_put"]
     sell_call_template = cfg["templates"]["call_base"]["sell_call"]
     for side_cfg in (sell_put_template, sell_call_template):
@@ -566,27 +565,30 @@ def test_yaml_config_rejects_string_combo_yield_enabled(tmp_path: Path) -> None:
     config_path = _write_yaml(
         tmp_path / "config.yaml",
         _minimal_yaml().replace(
-            "        combo_yield: true",
-            '        combo_yield:\n          enabled: "false"',
+            "          strike: [90, 120]",
+            '          strike: [90, 120]\n        combo_yield:\n          enabled: "false"',
         ),
     )
 
-    with pytest.raises(AgentToolError, match="combo_yield.enabled must be a boolean"):
+    with pytest.raises(AgentToolError, match="combo_yield has been retired"):
         resolve_yaml_runtime_config(repo_root=REPO_ROOT, market="us", config_path=config_path)
 
 
 def test_yaml_config_rejects_retired_combo_yield_key(tmp_path: Path) -> None:
     config_path = _write_yaml(
         tmp_path / "config.yaml",
-        _minimal_yaml().replace("        combo_yield: true", "        yield_enhancement: true"),
+        _minimal_yaml().replace(
+            "          strike: [90, 120]",
+            "          strike: [90, 120]\n        yield_enhancement: true",
+        ),
     )
 
-    with pytest.raises(AgentToolError, match="yield_enhancement has been removed; use combo_yield"):
+    with pytest.raises(AgentToolError, match="yield_enhancement has been retired"):
         resolve_yaml_runtime_config(repo_root=REPO_ROOT, market="us", config_path=config_path)
 
 
 def test_runtime_strategy_conversion_rejects_retired_combo_yield_key() -> None:
-    with pytest.raises(AgentToolError, match="yield_enhancement has been removed; use combo_yield"):
+    with pytest.raises(AgentToolError, match="yield_enhancement has been retired"):
         runtime_strategy_keys_to_yaml_authoring({"yield_enhancement": {"enabled": True}})
 
 
@@ -758,7 +760,7 @@ markets:
         ),
         pytest.param(
             'features:\n  combo_yield: true\n',
-            'not a global feature switch',
+            'features\\.combo_yield has been retired',
             id='global_combo_yield_switch',
         ),
         pytest.param(
@@ -783,7 +785,7 @@ markets:
         ),
         pytest.param(
             'trade_intake:\n  combo_reconciliation:\n    default_mode: observe\n    accounts: {}\n',
-            'is not supported',
+            'default_mode is retired',
             id='invalid_combo_reconciliation-1',
         ),
         pytest.param(
@@ -820,11 +822,9 @@ markets:
         resolve_yaml_runtime_config(repo_root=REPO_ROOT, market="us", config_path=config_path)
 
 
-def test_yaml_combo_yield_keeps_only_authored_fields_explicit(tmp_path: Path) -> None:
-    from src.application.combo_yield_config import derive_combo_yield_policy
-
-    config_path = _write_yaml(
-        tmp_path / "config.yaml",
+def test_yaml_combo_yield_stage1_strips_inert_and_rejects_active(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    inert_path = _write_yaml(
+        tmp_path / "inert.yaml",
         _FUTU_ACCOUNTS_YAML
         + """\
 markets:
@@ -833,40 +833,32 @@ markets:
     symbols: [NVDA, FUTU]
     overrides:
       NVDA:
-        combo_yield: true
+        combo_yield: false
       FUTU:
         combo_yield:
-          enabled: true
+          enabled: false
           min_net_credit_retention: 0.70
-          call:
-            min_delta: 0.12
 """,
     )
+    cfg, _meta = resolve_yaml_runtime_config(repo_root=REPO_ROOT, market="us", config_path=inert_path)
+    assert all("combo_yield" not in item for item in cfg["symbols"])
+    assert "retired and ignored" in capsys.readouterr().err
 
-    cfg, _meta = resolve_yaml_runtime_config(repo_root=REPO_ROOT, market="us", config_path=config_path)
-    policies = {}
-    for item in cfg["symbols"]:
-        resolved = resolve_watchlist_item_runtime_config(
-            item=item,
-            profiles=cfg["templates"],
-            apply_profiles_fn=apply_profiles,
-        )
-        policies[item["symbol"]] = derive_combo_yield_policy(
-            resolved["combo_yield"],
-            market="us",
-        )
-
-    defaulted = policies["NVDA"]
-    assert defaulted.explicit_fields == ("enabled",)
-    assert "output_mode" not in defaulted.config
-    assert defaulted.config["min_net_credit_retention"] == 0.60
-    assert defaulted.config["call"] == {"min_delta": 0.15, "max_delta": 0.35}
-
-    overridden = policies["FUTU"]
-    assert overridden.explicit_fields == ("call", "enabled", "min_net_credit_retention")
-    assert overridden.config["min_net_credit_retention"] == 0.70
-    assert overridden.config["call"] == {"min_delta": 0.12, "max_delta": 0.35}
-    assert "output_mode" not in overridden.config
+    active_path = _write_yaml(
+        tmp_path / "active.yaml",
+        _FUTU_ACCOUNTS_YAML
+        + """\
+markets:
+  us:
+    accounts: [lx]
+    symbols: [NVDA]
+    overrides:
+      NVDA:
+        combo_yield: true
+""",
+    )
+    with pytest.raises(AgentToolError, match="combo_yield has been retired"):
+        resolve_yaml_runtime_config(repo_root=REPO_ROOT, market="us", config_path=active_path)
 
 
 def test_yaml_config_keeps_explicit_sell_put_underwriting_thresholds(tmp_path: Path) -> None:
@@ -1044,53 +1036,22 @@ def test_yaml_symbol_set_updates_sell_put_max_strike_as_dry_run(tmp_path: Path) 
     assert config_path.read_text(encoding="utf-8") == before
 
 
-def test_yaml_symbol_set_updates_combo_yield_enabled_as_dry_run(tmp_path: Path) -> None:
-    doc = yaml.safe_load(_minimal_yaml())
-    doc["markets"]["hk"]["symbols"].append("3690.HK")
-    doc["markets"]["hk"]["overrides"] = {
-        "3690.HK": {
-            "sell_put": {"enabled": True},
-            "covered_call": {"enabled": True},
-            "combo_yield": {"enabled": False},
-        }
-    }
-    config_path = _write_yaml(tmp_path / "config.yaml", yaml.safe_dump(doc, sort_keys=False))
-    before = config_path.read_text(encoding="utf-8")
-
-    out = set_yaml_symbol_config(
-        repo_root=REPO_ROOT,
-        market="hk",
-        symbol="3690.HK",
-        config_path=config_path,
-        combo_yield_enabled=True,
-        apply=False,
-    )
-
-    assert out["dry_run"] is True
-    assert out["write_applied"] is False
-    assert out["summary"]["changed_paths"] == ["markets.hk.overrides.3690.HK.combo_yield.enabled"]
-    assert out["summary"]["entry"]["combo_yield"]["enabled"] is True
-    assert out["summary"]["entry"]["sell_put"]["enabled"] is True
-    assert out["summary"]["entry"]["covered_call"]["enabled"] is True
-    assert out["validation"]["hk"]["ok"] is True
-    assert config_path.read_text(encoding="utf-8") == before
-
-
 def test_yaml_symbol_edit_rejects_retired_combo_yield_path(tmp_path: Path) -> None:
     config_path = _write_yaml(tmp_path / "config.yaml", _minimal_yaml())
 
-    with pytest.raises(AgentToolError, match="yield_enhancement has been removed; use combo_yield"):
-        mutate_yaml_symbol_config(
-            repo_root=REPO_ROOT,
-            market="us",
-            payload={
-                "action": "edit",
-                "symbol": "FUTU",
-                "set": {"yield_enhancement.enabled": True},
-            },
-            config_path=config_path,
-            apply=False,
-        )
+    for field in ("yield_enhancement.enabled", "combo_yield.enabled"):
+        with pytest.raises(AgentToolError, match="has been retired"):
+            mutate_yaml_symbol_config(
+                repo_root=REPO_ROOT,
+                market="us",
+                payload={
+                    "action": "edit",
+                    "symbol": "FUTU",
+                    "set": {field: True},
+                },
+                config_path=config_path,
+                apply=False,
+            )
 
 
 def test_yaml_symbol_set_apply_rebuilds_runtime_configs(tmp_path: Path) -> None:
@@ -1789,9 +1750,31 @@ markets:
     }
 
 
-def test_yaml_config_accepts_account_scoped_combo_reconciliation(tmp_path: Path) -> None:
-    config_path = _write_yaml(
-        tmp_path / "config.yaml",
+def test_yaml_config_stage1_strips_inert_combo_reconciliation_and_rejects_active(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    inert_path = _write_yaml(
+        tmp_path / "inert.yaml",
+        _FUTU_ACCOUNTS_YAML
+        + """\
+trade_intake:
+  combo_reconciliation:
+    accounts:
+      lx: off
+markets:
+  us:
+    accounts: [lx]
+    symbols: [NVDA]
+""",
+    )
+    cfg, _meta = resolve_yaml_runtime_config(
+        repo_root=REPO_ROOT,
+        market="us",
+        config_path=inert_path,
+    )
+    assert "combo_reconciliation" not in cfg.get("trade_intake", {})
+    assert "retired and ignored" in capsys.readouterr().err
+
+    active_path = _write_yaml(
+        tmp_path / "active.yaml",
         _FUTU_ACCOUNTS_YAML
         + """\
 trade_intake:
@@ -1804,17 +1787,12 @@ markets:
     symbols: [NVDA]
 """,
     )
-
-    cfg, _meta = resolve_yaml_runtime_config(
-        repo_root=REPO_ROOT,
-        market="us",
-        config_path=config_path,
-    )
-
-    assert cfg["trade_intake"]["combo_reconciliation"] == {
-
-        "accounts": {"lx": "auto"},
-    }
+    with pytest.raises(AgentToolError, match="has been retired"):
+        resolve_yaml_runtime_config(
+            repo_root=REPO_ROOT,
+            market="us",
+            config_path=active_path,
+        )
 
 
 def test_yaml_config_rejects_override_for_symbol_not_in_market(tmp_path: Path) -> None:
@@ -2234,22 +2212,14 @@ def test_account_setting_builder_rejects_retired_bitable_instead_of_dropping_it(
         )
 
 
-def test_yaml_mapping_order_does_not_change_combo_policy_or_fingerprint() -> None:
-    from src.application.combo_yield_config import derive_combo_yield_policy
-
+def test_yaml_mapping_order_does_not_change_fingerprint() -> None:
     doc = yaml.safe_load(_minimal_yaml())
-    combo = {'enabled': True, 'min_net_credit_retention': 0.7, 'call': {'min_delta': 0.12, 'max_delta': 0.18}}
-    doc['markets']['us']['overrides']['FUTU']['combo_yield'] = combo
+    sp = {'enabled': True, 'min_dte': 20, 'max_dte': 45, 'min_strike': 55, 'max_strike': 85}
+    doc['markets']['us']['overrides']['FUTU']['sell_put'] = sp
     before = yaml_to_market_user_config(doc, market='us')
-    combo['call'] = dict(reversed(list(combo['call'].items())))
-    doc['markets']['us']['overrides']['FUTU']['combo_yield'] = dict(reversed(list(combo.items())))
+    doc['markets']['us']['overrides']['FUTU']['sell_put'] = dict(reversed(list(sp.items())))
     after = yaml_to_market_user_config(doc, market='us')
     assert market_user_config_fingerprint(before, market='us') == market_user_config_fingerprint(after, market='us')
-    before_policy = derive_combo_yield_policy(before['symbols'][1]['combo_yield'], market='us')
-    after_policy = derive_combo_yield_policy(after['symbols'][1]['combo_yield'], market='us')
-    assert before_policy == after_policy
-    assert before_policy.config['call']['min_delta'] == 0.12
-    assert before_policy.config['min_net_credit_retention'] == 0.7
     # Symbol lists have real ordering semantics and must not be canonicalized as sets.
     after['symbols'].reverse()
     assert market_user_config_fingerprint(before, market='us') != market_user_config_fingerprint(after, market='us')
@@ -2284,29 +2254,6 @@ def test_yaml_build_metadata_uses_exact_single_read_even_if_source_changes(tmp_p
         yaml_to_market_user_config(yaml.safe_load(source_bytes), market='us'), market='us',
     )
     assert not check_runtime_config_freshness(config, repo_root=REPO_ROOT, market='us')['ok']
-
-
-@pytest.mark.parametrize("leg", ["call", "put"])
-def test_yaml_combo_long_delta_partial_override_survives_policy(tmp_path: Path, leg: str) -> None:
-    from src.application.combo_yield_config import derive_combo_yield_policy, resolve_combo_yield_cfg
-    config_path = _write_yaml(tmp_path / "config.yaml", _FUTU_ACCOUNTS_YAML + f"""
-markets:
-  us:
-    accounts: [lx]
-    symbols: [NVDA]
-    overrides:
-      NVDA:
-        combo_yield:
-          enabled: true
-          {leg}:
-            min_delta: 0.2
-""")
-    cfg, _ = resolve_yaml_runtime_config(repo_root=REPO_ROOT, market="us", config_path=config_path)
-    resolved = resolve_watchlist_item_runtime_config(item=cfg["symbols"][0], profiles=cfg["templates"], apply_profiles_fn=apply_profiles)
-    policy = derive_combo_yield_policy(resolve_combo_yield_cfg(resolved), market="us")
-    assert policy.config[leg] == {"min_delta": 0.2, "max_delta": 0.35}
-    other = "put" if leg == "call" else "call"
-    assert policy.config[other] == {"min_delta": 0.15, "max_delta": 0.35}
 
 
 @pytest.mark.parametrize("runtime_defaults", [{}, {"bot": None}, {"bot": "invalid"}])

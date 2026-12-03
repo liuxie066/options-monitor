@@ -340,11 +340,11 @@ def _same(left: Any, right: Any) -> bool:
 def assess_boundary(*, market: str, symbol: str, path: str, value: float,
                     enabled: bool, price: dict[str, Any] | None, evidence: dict[str, Any], now: datetime) -> dict[str, Any]:
     side, field = path.rsplit(".", 1)
-    mode = "put" if side == "sell_put" else "call" if side == "sell_call" else "combo_yield"
-    leg = "put" if side == "sell_put" or side.endswith(".put") else "call"
+    mode = "put" if side == "sell_put" else "call"
+    leg = "put" if side == "sell_put" else "call"
     direction = "below_min" if field == "min_strike" else "above_max"
     reason = f"{leg}_strike_{direction}"
-    policy_key = f"policy_{field}" if mode != "combo_yield" else f"policy_{leg}_{field}"
+    policy_key = f"policy_{field}"
     snapshots = [s for s in evidence["snapshots"] if s["market"] == market and
                  ([symbol, mode] in s["scope_keys"] or any(r["symbol"] == symbol and r["strategy_mode"] == mode for r in s["candidate_decisions"]))]
     coverage = _coverage(evidence, snapshots, symbol, mode)

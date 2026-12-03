@@ -697,44 +697,57 @@ def build_account_runtime_config(
     return cfg
 
 
+def _is_strict_off_mode(value: Any) -> bool:
+    if isinstance(value, bool):
+        return value is False
+    if isinstance(value, str):
+        return value.strip().lower() == "off"
+    return False
+
+
 def resolve_combo_reconciliation_config(
     cfg: dict[str, Any] | None,
 ) -> dict[str, Any]:
     src = cfg if isinstance(cfg, dict) else {}
     trade_intake = src.get("trade_intake")
     trade_intake = trade_intake if isinstance(trade_intake, dict) else {}
-    raw = trade_intake.get("combo_reconciliation")
-    if raw is None:
-        section: dict[str, Any] = {}
-    elif isinstance(raw, dict):
-        section = raw
-    else:
+    if "combo_reconciliation" not in trade_intake:
+        return {"accounts": {}}
+    raw = trade_intake["combo_reconciliation"]
+    if not isinstance(raw, dict):
         raise ValueError("trade_intake.combo_reconciliation must be an object")
-    if "default_mode" in section:
+    unknown_keys = sorted(set(raw) - {"accounts", "default_mode"})
+    if unknown_keys:
+        raise ValueError(
+            "trade_intake.combo_reconciliation has unsupported keys: "
+            + ", ".join(unknown_keys)
+        )
+    if "default_mode" in raw:
         raise ValueError("trade_intake.combo_reconciliation.default_mode is retired; run om config migrate-switches")
-    account_modes_raw = section.get("accounts")
-    if account_modes_raw is None:
+    if "accounts" in raw:
+        account_modes_raw = raw["accounts"]
+        if not isinstance(account_modes_raw, dict):
+            raise ValueError("trade_intake.combo_reconciliation.accounts must be an object")
+    else:
         account_modes_raw = {}
-    if not isinstance(account_modes_raw, dict):
-        raise ValueError("trade_intake.combo_reconciliation.accounts must be an object")
     known_accounts = set(accounts_from_config(src))
-    account_modes: dict[str, str] = {}
     for raw_account, raw_mode in account_modes_raw.items():
-        account = str(raw_account or "").strip().lower()
-        mode = str(raw_mode or "").strip().lower()
-        if not account or account != str(raw_account or "").strip():
+        if not isinstance(raw_account, str):
+            raise ValueError("trade_intake.combo_reconciliation account labels must be lowercase")
+        account = raw_account.strip().lower()
+        if not account or account != raw_account.strip():
             raise ValueError("trade_intake.combo_reconciliation account labels must be lowercase")
         if account not in known_accounts:
             raise ValueError(
                 f"trade_intake.combo_reconciliation.accounts.{account} is not a configured account"
             )
-        if mode not in {"off", "observe", "confirm", "auto"}:
+        if not _is_strict_off_mode(raw_mode):
             raise ValueError(
-                f"trade_intake.combo_reconciliation.accounts.{account} must be off, observe, confirm, or auto"
+                f"trade_intake.combo_reconciliation.accounts.{account} has been retired; "
+                "only inert 'off' is tolerated during transition, run om config migrate-switches"
             )
-        account_modes[account] = mode
     return {
-        "accounts": account_modes,
+        "accounts": {},
     }
 
 

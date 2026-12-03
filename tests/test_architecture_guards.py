@@ -12,8 +12,6 @@ def test_bsm_lite_not_imported_by_pricing_or_ledger_owners() -> None:
     """bsm_lite is strictly for stress/diagnostic reference, never market pricing or ledger accounting."""
     forbidden_files = [
         ROOT / "domain/domain/engine/candidate_engine.py",
-        ROOT / "domain/domain/engine/combo_yield.py",
-        ROOT / "domain/domain/engine/cc_lp.py",
         ROOT / "domain/domain/fee_calc.py",
     ]
     forbidden_files.extend(sorted((ROOT / "domain/domain/ledger").rglob("*.py")))

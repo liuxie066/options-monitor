@@ -342,28 +342,22 @@ def test_prepared_context_uses_generation_fence_for_active_wheel(
 
 
 @pytest.mark.parametrize(
-    ("sell_put_enabled", "sell_call_enabled", "combo_enabled"),
+    ("sell_put_enabled", "sell_call_enabled"),
     [
-        (False, False, False),
-        (True, False, False),
-        (False, True, False),
-        (False, False, True),
-        (True, True, False),
-        (True, False, True),
-        (False, True, True),
-        (True, True, True),
+        (False, False),
+        (True, False),
+        (False, True),
+        (True, True),
     ],
 )
 def test_wheel_required_data_preserves_existing_strategy_config_matrix(
     sell_put_enabled: bool,
     sell_call_enabled: bool,
-    combo_enabled: bool,
 ) -> None:
     config = {
         "wheel": {"accounts": ["acct_a"]},
         "symbols": [{
             **_nvda_symbol(), "sell_put": {"enabled": sell_put_enabled}, "sell_call": {"enabled": sell_call_enabled},
-            "combo_yield": {"enabled": combo_enabled, "variant": "sp_lc"},
         }],
     }
     original = deepcopy(config)
@@ -377,6 +371,6 @@ def test_wheel_required_data_preserves_existing_strategy_config_matrix(
     )
 
     assert config == original
-    for key in ("sell_put", "sell_call", "combo_yield"):
+    for key in ("sell_put", "sell_call"):
         assert merged["symbols"][0][key] == original["symbols"][0][key]
     assert merged["symbols"][0]["_wheel_call"]["enabled"] is True

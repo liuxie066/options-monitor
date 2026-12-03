@@ -424,7 +424,6 @@ def _summary_text(summary: dict[str, Any]) -> str:
         f"现价 {summary.get('price_available', 0)}/{summary.get('symbol_count', 0)}",
         f"看跌上限 {summary.get('put_cap_configured', 0)}",
         f"看涨下限 {summary.get('call_floor_configured', 0)}",
-        f"Combo {summary.get('combo_enabled', 0)}",
     ]
     return "；".join(parts)
 

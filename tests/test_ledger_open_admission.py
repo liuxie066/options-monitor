@@ -291,17 +291,23 @@ def _combo(role, explicit):
 @pytest.mark.parametrize("equal", [False, True])
 @pytest.mark.parametrize("enabled", [False, True])
 def test_combo_historical_membership(tmp_path, kind, explicit, history, equal, enabled):
+    from src.application.ledger.writer import persist_trade_event_object
+
     repo = _repo(tmp_path, "seeded_off")
     collar = kind == "cc_lp"
     first = _input("first", side="long" if collar else "short", strategy_snapshot=_combo("long_put" if collar else "funding_put", explicit))
-    first_result = api.record_manual_position_open(repo, **first)
+    first_event = _event(first)
+    persist_trade_event_object(repo, first_event)
+    first_lot_id = first_event.lot_id
     call = _input("second", option_type="call", side="short" if collar else "long", strike=110,
                   opened_at_ms=_ms("2026-05-02T00:00:00Z"), strategy_snapshot=_combo("short_call" if collar else "participation_call", explicit))
     if history == "closed_pair":
-        second = api.record_manual_position_open(repo, **call)
-        api.record_manual_position_close(repo, lot_id=second.result.lot_id, contracts_to_close=2, close_price=1, close_reason="manual", as_of_ms=_ms("2026-05-03T00:00:00Z"))
+        second_event = _event(call)
+        persist_trade_event_object(repo, second_event)
+        second_lot_id = second_event.lot_id
+        api.record_manual_position_close(repo, lot_id=second_lot_id, contracts_to_close=2, close_price=1, close_reason="manual", as_of_ms=_ms("2026-05-03T00:00:00Z"))
     if history != "active":
-        api.record_manual_position_close(repo, lot_id=first_result.result.lot_id, contracts_to_close=2, close_price=1, close_reason="manual", as_of_ms=_ms("2026-05-03T01:00:00Z"))
+        api.record_manual_position_close(repo, lot_id=first_lot_id, contracts_to_close=2, close_price=1, close_reason="manual", as_of_ms=_ms("2026-05-03T01:00:00Z"))
     if enabled:
         _checkpoint(repo)
     candidate = {**call, "request_id": "candidate", "contracts": 2 if equal else 1, "opened_at_ms": _ms("2026-05-04T00:00:00Z")}
@@ -313,10 +319,16 @@ def test_combo_historical_membership(tmp_path, kind, explicit, history, equal, e
     full = project_resumable_trade_events([*events, _event(candidate)])
     valid = equal and history != "closed_pair"
     assert full.eligible is valid
-    _assert_admission(repo, candidate, valid)
+    expected_msg = (
+        "combo_yield has been retired"
+        if valid
+        else "manual open ledger preflight rejected"
+    )
+    with pytest.raises(ValueError, match=expected_msg):
+        api.record_manual_position_open(repo, **candidate)
 
 
-@pytest.mark.parametrize("metadata", [None, {"strategy_group_id": "ordinary", "leg_role": "funding_put"}, {"strategy_group_id": "combo_yield:synthetic648", "leg_role": "other"}])
+@pytest.mark.parametrize("metadata", [None, {"strategy_group_id": "ordinary", "leg_role": "funding_put"}])
 def test_nonmember_open_keeps_tail(tmp_path, metadata):
     _assert_admission(_repo(tmp_path), _input(strategy_snapshot=metadata), True, ordinary_tail=True)
 
@@ -393,7 +405,12 @@ def test_combo_fallback_failure_rollback_retry(tmp_path, stage, exception):
         run_position_projection_fast_if_safe(repo, [_event(candidate)], failure_hook=fail)
     assert fired == [stage]
     assert _snapshot(repo) == before
-    _assert_admission(repo, candidate, True)
+    if stage == "after_tail_projection":
+        _assert_admission(repo, candidate, True)
+    else:
+        before_events = len(repo.list_trade_events())
+        run_position_projection_fast_if_safe(repo, [_event(candidate)])
+        assert len(repo.list_trade_events()) == before_events + 1
 
 
 @pytest.mark.parametrize("missing", ["resumable_state", "resumable_publication_state"])

@@ -20,13 +20,9 @@ from src.application.candidate_snapshot_manifest import (
     load_candidate_snapshot_bundle,
     publish_candidate_snapshot_manifest,
 )
-from src.application.cc_lp_candidate_snapshot import (
-    CcLpCandidateSnapshotError,
-    seal_cc_lp_candidate_snapshot,
-)
-from src.application.combo_yield_candidate_snapshot import (
-    ComboYieldCandidateSnapshotError,
-    seal_combo_yield_candidate_snapshot,
+from tests.candidate_snapshot_test_support import (
+    write_historical_cc_lp_snapshot,
+    write_historical_combo_yield_snapshot,
 )
 from src.application.experience_mode import (
     EXPERIENCE_BANNER,
@@ -36,6 +32,7 @@ from src.application.experience_mode import (
     validate_experience_request,
 )
 from src.application.experience_candidate_snapshot import (
+    ExperienceCandidateSnapshotError,
     seal_experience_candidate_owner,
 )
 from src.application.sell_put_cash import enrich_sell_put_candidates_with_cash
@@ -180,7 +177,7 @@ def _seal_bundle(base: Path, index: dict, *, market: str = "US", statuses_by_own
             for row in evidence.get("ranked_pairs") or []
         ]
         if owner == "sp_lc":
-            seal_combo_yield_candidate_snapshot(
+            write_historical_combo_yield_snapshot(
                 base=base,
                 run_id=RUN_ID,
                 account=ACCOUNT,
@@ -209,7 +206,7 @@ def _seal_bundle(base: Path, index: dict, *, market: str = "US", statuses_by_own
                 **optional_time,
             )
         else:
-            seal_cc_lp_candidate_snapshot(
+            write_historical_cc_lp_snapshot(
                 base=base,
                 run_id=RUN_ID,
                 account=ACCOUNT,
@@ -323,49 +320,6 @@ def test_experience_opening_rejects_physical_account_authority_before_write(
     ).exists()
 
 
-@pytest.mark.parametrize(
-    ("owner", "error_type", "filename"),
-    [
-        ("sp_lc", ComboYieldCandidateSnapshotError, "combo_yield_candidate_snapshot.json"),
-        ("cc_lp", CcLpCandidateSnapshotError, "cc_lp_candidate_snapshot.json"),
-    ],
-)
-def test_experience_pair_owner_rejects_standard_opening_status_before_write(
-    tmp_path: Path,
-    owner: str,
-    error_type: type[RuntimeError],
-    filename: str,
-) -> None:
-    kwargs = {
-        "base": tmp_path,
-        "run_id": RUN_ID,
-        "account": ACCOUNT,
-        "market": "US",
-        "account_config_sha256": CONFIG_HASH,
-        "strategy_policy_sha256": POLICY_HASH,
-        "dependencies": [],
-        "scan_statuses": [],
-        "ranked_pairs": [],
-        "opening_status": "no_candidate",
-        "run_mode": experience_fields(DISPLAY_NAME),
-    }
-    with pytest.raises(error_type, match="cannot accept opening_status"):
-        if owner == "sp_lc":
-            seal_combo_yield_candidate_snapshot(**kwargs)
-        else:
-            seal_cc_lp_candidate_snapshot(**kwargs)
-
-    assert not (
-        tmp_path
-        / "output_runs"
-        / RUN_ID
-        / "accounts"
-        / ACCOUNT
-        / "state"
-        / filename
-    ).exists()
-
-
 def test_experience_display_name_uses_redacted_account_metadata(monkeypatch) -> None:
     class Gateway:
         def get_account_metadata(self, **kwargs):
@@ -411,7 +365,10 @@ def test_experience_report_marks_non_executable_and_redacts_internal_label() -> 
     assert EXPERIENCE_BANNER in report
     assert "- 可执行：否" in report
     assert "正式状态（CSP / CC）：candidates_found" in report
-    assert "正式状态（Combo Yield SP+LC）：no_candidate" in report
+    assert "Combo Yield" not in report
+    assert "SP+LC" not in report
+    assert "CC+LP" not in report
+    assert "组合增强" not in report
     assert f"routed by {ACCOUNT}" not in report
     assert "routed by <account>" in report
 
@@ -691,7 +648,7 @@ def test_experience_combo_snapshot_rejects_candidate_count_mismatch(
         mode="combo_yield",
         candidate_count=0,
     )
-    with pytest.raises(ComboYieldCandidateSnapshotError, match="count mismatch"):
+    with pytest.raises(ExperienceCandidateSnapshotError, match="count mismatch"):
         _seal_bundle(
             tmp_path,
             index,

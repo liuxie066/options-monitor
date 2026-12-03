@@ -41,7 +41,6 @@ def attribution_context(tmp_path, monkeypatch):
               "account_settings": {"lx": {"futu": {"account_id": "1001", "trd_env": "REAL"}}}}
     monkeypatch.setattr(operations, "attribution_runtime", lambda **_: (repo, config, authority.copy(), mapping.copy()))
     monkeypatch.setattr(operations, "observe_trade_attribution_capacity", lambda **_: {})
-    monkeypatch.setattr(operations, "read_attribution_combo_evidence", lambda *a, **k: {"complete": True, "exposures": []})
     monkeypatch.setattr("src.application.ledger.trade_attribution.trade_attribution_capacity_check",
                         lambda **_: {"status": "available", "reason_codes": []})
     store = InboundOperationStore(tmp_path / "audit.sqlite3")
@@ -52,11 +51,8 @@ def attribution_context(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("channel", ["wechat", "feishu"])
-@pytest.mark.parametrize("history_complete", [True, False])
-def test_attribution_control_preview_confirm_retry_and_wrong_conversation(attribution_context, channel, history_complete, monkeypatch):
+def test_attribution_control_preview_confirm_retry_and_wrong_conversation(attribution_context, channel, monkeypatch):
     repo, store, request, preview, _ = attribution_context
-    monkeypatch.setattr(operations, "read_attribution_combo_evidence",
-                        lambda *a, **k: {"complete": history_complete, "exposures": []})
     request = replace(request, channel=channel)
     result = execute_explicit_control(preview, request=request, command_id="in_preview", operation_store=store)
     assert result.ok and result.requires_confirmation
@@ -170,7 +166,6 @@ def test_bot_wheel_manual_membership_and_commit_recovery(tmp_path, monkeypatch):
     monkeypatch.setattr(operations, "attribution_runtime", lambda **_: (repo, config, authority,
         {"physical_account_ids": ["1001"], "environment": "REAL"}))
     monkeypatch.setattr(operations, "observe_trade_attribution_capacity", lambda **_: {})
-    monkeypatch.setattr(operations, "read_attribution_combo_evidence", lambda *a, **k: {"complete": True, "exposures": []})
     fact = next(row for row in read_trade_attribution_facts(repo, account="lx") if row["contract_key"]["option_type"] == "call")
     from src.application.wheel.read_model import build_wheel_read_model
     target = build_wheel_read_model(repo, "lx", 4000, market="us")["wheel_branches"][0]["wheel_branch_id"]
@@ -213,8 +208,6 @@ def test_bot_confirms_three_contracts_to_three_wheel_branches(tmp_path, monkeypa
     monkeypatch.setattr(operations, "attribution_runtime", lambda **_: (repo, config, authority,
         {"physical_account_ids": ["1001"], "environment": "REAL"}))
     monkeypatch.setattr(operations, "observe_trade_attribution_capacity", lambda **_: {})
-    monkeypatch.setattr(operations, "read_attribution_combo_evidence",
-                        lambda *a, **k: {"complete": True, "exposures": []})
     monkeypatch.setattr("src.application.ledger.trade_attribution.trade_attribution_capacity_check",
                         lambda **_: {"status": "available", "reason_codes": []})
     fact = next(row for row in read_trade_attribution_facts(repo, account="lx")
@@ -244,51 +237,9 @@ def test_bot_confirms_three_contracts_to_three_wheel_branches(tmp_path, monkeypa
     assert len(repo.list_trade_events()) == count
 
 
-def test_bot_combo_freezes_both_members_and_confirms_atomic_pair(tmp_path, monkeypatch):
-    from test_combo_reconciliation_application import _call_open, _put_open, BASE_TIME_MS
-    from src.application.ledger.api import read_trade_attribution_snapshot, read_trade_attribution_facts
-    from src.application.trades.attribution import build_trade_attribution_view
-    repo = SQLiteOptionPositionsRepository(tmp_path / "combo.sqlite3")
-    for event in (_call_open(), _put_open()):
-        execution = {**event.raw_payload["execution_input"], "external_id_namespace": "futu.deal", "external_execution_id": event.event_id}
-        persist_trade_event_object(repo, replace(event, raw_payload={**event.raw_payload, "execution_input": execution,
-            "execution_id": execution_identity_from_input(execution)}))
-    config = {"accounts": ["lx"], "market": "us", "trade_intake": {"combo_reconciliation": {"accounts": {"lx": "confirm"}}},
-              "account_settings": {"lx": {"futu": {"account_id": "1001", "trd_env": "REAL"}}}}
-    for key, value in {"OM_INBOUND_OPERATIONS_ENABLED": "1", "OM_INBOUND_TRADE_WRITE_ENABLED": "1",
-                       "OM_INBOUND_ADMIN_OPEN_IDS": "wechat:user", "OM_INBOUND_OPERATION_HMAC_KEY": "isolated-key"}.items():
-        monkeypatch.setenv(key, value)
-    monkeypatch.setattr("time.time", lambda: (BASE_TIME_MS + 3000) / 1000)
-    monkeypatch.setattr("src.application.ledger.trade_attribution.trade_attribution_capacity_check", lambda **_: {"status": "available", "reason_codes": []})
-    authority = {"config_path": str(tmp_path / "config.us.json"), "runtime_root": str(tmp_path),
-                 "ledger": ledger_resource_identity(repo), "account_mapping_hash": "fixture"}
-    monkeypatch.setattr(operations, "attribution_runtime", lambda **_: (repo, config, authority,
-        {"physical_account_ids": ["1001"], "environment": "REAL"}))
-    monkeypatch.setattr(operations, "observe_trade_attribution_capacity", lambda **_: {})
-    monkeypatch.setattr(operations, "read_attribution_combo_evidence", lambda *a, **k: {"complete": True, "exposures": []})
-    rows = read_trade_attribution_snapshot(repo, account="lx", market="us")
-    view = build_trade_attribution_view(rows, config=config, account="lx", market="us", now_ms=BASE_TIME_MS + 3000,
-                                       combo_evidence={"complete": True}, combo_mode="confirm")
-    fact = view["rows"][0]
-    assert len(fact["candidates"]) == 1, fact
-    target = fact["candidates"][0]["candidate_id"]
-    store = InboundOperationStore(tmp_path / "audit.sqlite3")
-    request = BotInboundRequest(text="归属", sender_id="user", channel="wechat", conversation_id="room", config_key="us")
-    preview_result = operations.handle_attribution_operation(ControlCommand("attribution_preview", {"account": "lx",
-        "execution_key": fact["execution_key"], "action": "combo", "target_id": target}), request, command_id="combo-preview", store=store)
-    rendered = preview_result["data"]["response_text"]
-    assert "第 1 腿｜" in rendered and "第 2 腿｜" in rendered
-    assert "Put" in rendered and "Call" in rendered and "→ Combo Yield " in rendered
-    assert "买入开仓" in rendered and "卖出开仓" in rendered
-    assert all(row["execution_key"] in rendered for row in view["rows"])
-    assert sorted(store.get("combo-preview")["payload"]["member_ids"]) == ["call-lot", "put-lot"]
-    assert len(repo.list_trade_events()) == 2
-    result = operations.handle_attribution_operation(ControlCommand("attribution_confirm", {"operation_id": "combo-preview"}),
-        request, command_id="confirm", store=store)
-    assert result["data"]["status"] == "applied", result
-    facts = read_trade_attribution_facts(repo, account="lx")
-    assert all(row["origin"] == "manual" and row["status"] == "linked" for row in facts)
-    assert len(repo.list_trade_events()) == 4
+def test_bot_attribute_rejects_retired_combo_action() -> None:
+    with pytest.raises(AgentToolError, match="ordinary\\|wheel"):
+        parse_bot_control_command("/attribute lx exec-1 combo grp-1")
 
 
 def test_real_bot_scene_reads_then_hands_off_preview_without_confirmation(attribution_context, monkeypatch, example_config_path):
@@ -499,7 +450,6 @@ def test_batch_control_complete_proof_recovery_and_late_cancel(tmp_path, monkeyp
     monkeypatch.setattr(operations, "attribution_runtime", lambda **_: (repo, config, authority,
         {"physical_account_ids": ["1001"], "environment": "REAL"}))
     monkeypatch.setattr(operations, "observe_trade_attribution_capacity", lambda **_: {})
-    monkeypatch.setattr(operations, "read_attribution_combo_evidence", lambda *a, **k: {"complete": True, "exposures": []})
     store = InboundOperationStore(tmp_path / "audit.sqlite3")
     request = BotInboundRequest(text="归属", sender_id="user", channel="wechat", conversation_id="room", config_key="hk")
     payload = {"conflict_event_ids": [conflict], "members": [
@@ -610,7 +560,6 @@ def test_conflict_preview_identifies_released_and_target_branch(tmp_path, monkey
     monkeypatch.setattr(operations, "attribution_runtime", lambda **_: (repo, config, authority,
         {"physical_account_ids": ["1001"], "environment": "REAL"}))
     monkeypatch.setattr(operations, "observe_trade_attribution_capacity", lambda **_: {})
-    monkeypatch.setattr(operations, "read_attribution_combo_evidence", lambda *a, **k: {"complete": True, "exposures": []})
     target = old_target if decision == "keep" else next(value for value in fact["candidate_ids"] if value != old_target)
     action = "ordinary" if decision == "ordinary" else "wheel " + target
     request = BotInboundRequest(text="归属", sender_id="user", channel="wechat", conversation_id="room", config_key="hk")
@@ -624,7 +573,7 @@ def test_conflict_preview_identifies_released_and_target_branch(tmp_path, monkey
     assert repo.list_trade_events() == before
 
 
-@pytest.mark.parametrize("change", ["wheel_off", "activation", "policy", "combo_mode", "capacity", "quote", "cash_ttl", "unrelated", "after_commit"])
+@pytest.mark.parametrize("change", ["wheel_off", "activation", "policy", "capacity", "quote", "cash_ttl", "unrelated", "after_commit"])
 def test_control_rechecks_business_admission_with_same_authority(tmp_path, monkeypatch, change):
     from copy import deepcopy
     from test_attribution_conflict_decision import _scope, _view, _call, _args, _conflict, _statuses
@@ -646,7 +595,6 @@ def test_control_rechecks_business_admission_with_same_authority(tmp_path, monke
     monkeypatch.setattr(operations, "attribution_runtime", lambda **_: (repo, active_config[0], authority.copy(),
         {"physical_account_ids": ["1001"], "environment": "REAL"}))
     monkeypatch.setattr(operations, "observe_trade_attribution_capacity", lambda **_: {})
-    monkeypatch.setattr(operations, "read_attribution_combo_evidence", lambda *a, **k: {"complete": True, "exposures": []})
     request = BotInboundRequest(text="归属", sender_id="user", channel="wechat", conversation_id="room", config_key="hk")
     store = InboundOperationStore(tmp_path / "audit.sqlite3")
     operations.handle_attribution_operation(parse_bot_control_command(f"/attribute lx {fact['execution_key']} wheel {target}"),
@@ -660,8 +608,6 @@ def test_control_rechecks_business_admission_with_same_authority(tmp_path, monke
             updated["wheel"]["activation_by_account"]["lx"]["generation"] += 1
         elif change == "policy":
             updated["wheel"]["call"] = {"max_dte": 999}
-        elif change == "combo_mode":
-            updated["trade_intake"] = {"combo_reconciliation": {"accounts": {"lx": "observe"}}}
         elif change == "capacity":
             updated["account_settings"]["lx"]["futu"]["host"] = "changed-capacity-host"
         elif change == "cash_ttl":
