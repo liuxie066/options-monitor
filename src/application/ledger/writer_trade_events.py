@@ -55,6 +55,7 @@ from .writer_common import (
     futu_physical_account_ids_from_raw,
     has_malformed_top_level_broker_account_ref,
     is_futu_physical_account_alias,
+    is_invalid_physical_account_value,
     is_retired_combo_strategy,
     json,
     load_cash_fx_payload,
@@ -71,6 +72,7 @@ from .writer_common import (
     projection_diagnostics_summary,
     projection_refresh_result_from_runtime,
     quantize_money,
+    raw_has_invalid_account_reference_value,
     reject_newly_formed_retired_combo_attribution,
     replace,
     resolve_fifo_close_targets,
@@ -1812,6 +1814,16 @@ def _event_physical_account_ids(
     extra_raw_payload: Mapping[str, Any] | None = None,
 ) -> set[str]:
     """Collect the complete physical broker account ID set using the shared Futu/non-Futu rules."""
+    if is_invalid_physical_account_value(futu_account_id):
+        raise ValueError("trade_execution_identity_conflict")
+    if raw_has_invalid_account_reference_value(raw_payload, broker=broker, ref_map=ref_map):
+        raise ValueError("trade_execution_identity_conflict")
+    if isinstance(extra_raw_payload, Mapping) and raw_has_invalid_account_reference_value(
+        extra_raw_payload,
+        broker=broker,
+        ref_map=ref_map,
+    ):
+        raise ValueError("trade_execution_identity_conflict")
     ids: set[str] = set()
     if normalize_broker(broker) == "富途":
         ids.update(
@@ -1848,12 +1860,14 @@ def _event_physical_account_ids(
             extra.get("external_account_id"),
             extra.get("futu_account_id"),
         ):
-            if isinstance(val, (float, bool)):
+            if val is None or val == "":
                 continue
-            text = str(val or "").strip()
+            if is_invalid_physical_account_value(val):
+                raise ValueError("trade_execution_identity_conflict")
+            text = str(val).strip()
             if text:
                 ids.add(text)
-    explicit_futu = str(futu_account_id or "").strip()
+    explicit_futu = str(futu_account_id).strip() if futu_account_id not in (None, "") else ""
     if explicit_futu:
         ids.add(explicit_futu)
     return ids
@@ -1871,29 +1885,52 @@ def _assert_synonymous_broker_account_refs_match(
     exec_label = str(execution_ref.get("account_label") or "").strip().lower()
     exec_broker_account_id = str(execution_ref.get("broker_account_id") or "").strip()
 
-    labels = {
-        text
-        for val in (exec_label, *declared_account_labels)
-        for text in [str(val or "").strip().lower()]
-        if text
-    }
+    labels: set[str] = set()
+    for val in (exec_label, *declared_account_labels):
+        if is_invalid_physical_account_value(val):
+            raise ValueError("trade_execution_identity_conflict")
+        if val is not None:
+            text = str(val).strip().lower()
+            if text:
+                labels.add(text)
     for payload in raw_payloads:
         if not isinstance(payload, Mapping):
             continue
         if has_malformed_top_level_broker_account_ref(payload):
             raise ValueError("trade_execution_identity_conflict")
+        raw_nested_exec = payload.get("execution_input")
+        if raw_nested_exec not in (None, {}) and not isinstance(raw_nested_exec, Mapping):
+            raise ValueError("trade_execution_identity_conflict")
+        if raw_has_invalid_account_reference_value(payload, broker=exec_broker):
+            raise ValueError("trade_execution_identity_conflict")
         for top_broker_val in (payload.get("broker_id"), payload.get("broker")):
             top_broker = normalize_broker(top_broker_val)
             if top_broker and exec_broker and top_broker != exec_broker:
                 raise ValueError("trade_execution_identity_conflict")
+        for top_env_val in (payload.get("environment"), payload.get("trd_env")):
+            top_env = str(top_env_val or "").strip().upper()
+            if top_env and exec_env and top_env != exec_env:
+                raise ValueError("trade_execution_identity_conflict")
         raw_broker_account_id = str(payload.get("broker_account_id") or "").strip()
         if raw_broker_account_id and exec_broker_account_id and raw_broker_account_id != exec_broker_account_id:
             raise ValueError("trade_execution_identity_conflict")
+        for label_val in (payload.get("internal_account"), payload.get("account_label")):
+            label_text = str(label_val or "").strip().lower()
+            if label_text:
+                labels.add(label_text)
+        raw_account = str(payload.get("account") or "").strip()
+        if raw_account and not is_futu_physical_account_alias(
+            broker=exec_broker,
+            raw_account=raw_account,
+            physical_account_id=exec_physical,
+        ):
+            if not (exec_broker == "富途" and raw_account.isdigit()):
+                labels.add(raw_account.lower())
         for ref in broker_account_ref_maps_from_raw(payload):
             raw_ext = ref.get("external_account_id")
-            if isinstance(raw_ext, (float, bool)):
+            if is_invalid_physical_account_value(raw_ext):
                 raise ValueError("trade_execution_identity_conflict")
-            ext_text = str(raw_ext or "").strip()
+            ext_text = str(raw_ext).strip() if raw_ext is not None else ""
             if ext_text and exec_physical and ext_text != exec_physical:
                 raise ValueError("trade_execution_identity_conflict")
             ref_broker = normalize_broker(ref.get("broker_id"))
@@ -3498,6 +3535,12 @@ def _events_for_storage(
     if execution_id:
         if execution_source_identity_conflicts(raw_payload, execution):
             raise ValueError("trade_execution_identity_conflict")
+        incoming_raw_map = _INCOMING_NORMALIZED_RAW_PAYLOADS.get()
+        incoming_raw_input = (
+            incoming_raw_map.get(str(event.event_id))
+            if isinstance(incoming_raw_map, Mapping)
+            else None
+        )
         # ponytail: scan existing event metadata; index this lookup if intake volume warrants it.
         ledger_rows = repo.list_trade_events(conn=conn)
         existing = [
@@ -3510,6 +3553,7 @@ def _events_for_storage(
                 event,
                 existing,
                 ledger_rows=ledger_rows,
+                incoming_raw_input=incoming_raw_input,
             )
             enriched = _enrich_execution_order_identity(repo, existing, execution, conn=conn)
             enriched_by_id = {str(row.get("event_id") or ""): row for row in enriched}
@@ -3523,6 +3567,17 @@ def _events_for_storage(
             or "quantity" in execution
         ):
             _assert_outer_event_matches_execution(event, execution)
+            if isinstance(incoming_raw_input, Mapping):
+                execution_ref = (
+                    execution.get("broker_account_ref")
+                    if isinstance(execution.get("broker_account_ref"), Mapping)
+                    else {}
+                )
+                _assert_synonymous_broker_account_refs_match(
+                    execution_ref,
+                    raw_payload,
+                    incoming_raw_input,
+                )
     if isinstance(event, TradeEvent):
         # Canonical ledger events carry contract identity directly; only an
         # untargeted close still needs FIFO target resolution.
@@ -3782,11 +3837,71 @@ def _trade_event_from_normalized_deal(deal: Any) -> TradeEvent:
         execution = getattr(deal, "execution_input", None) or raw_payload.get("execution_input") or raw_payload
         if execution_source_identity_conflicts(raw_payload, execution):
             raise ValueError("trade_execution_identity_conflict")
+        raw_nested_exec = raw_input.get("execution_input")
+        if raw_nested_exec not in (None, {}) and not isinstance(raw_nested_exec, Mapping):
+            raise ValueError("trade_execution_identity_conflict")
+        if isinstance(raw_nested_exec, Mapping) and raw_nested_exec is not execution:
+            if execution_source_identity_conflicts(raw_nested_exec, execution):
+                raise ValueError("trade_execution_identity_conflict")
+            nested_exec_id = execution_identity_from_input(raw_nested_exec)
+            if nested_exec_id and execution_id and nested_exec_id != execution_id:
+                raise ValueError("trade_execution_identity_conflict")
+        if is_invalid_physical_account_value(getattr(deal, "futu_account_id", None)):
+            raise ValueError("trade_execution_identity_conflict")
         # Revalidate source economics before any write; split DTO quantities are allocations.
         errors = normalize_execution_input(execution)["errors"]
         errors.extend(execution.get("errors") or [])
         if errors:
             raise ValueError(f"trade_execution_input_invalid:{','.join(dict.fromkeys(errors))}")
+        execution_ref = (
+            execution.get("broker_account_ref")
+            if isinstance(execution, Mapping) and isinstance(execution.get("broker_account_ref"), Mapping)
+            else {}
+        )
+        exec_broker = normalize_broker(
+            execution_ref.get("broker_id")
+            or getattr(deal, "broker", None)
+            or raw_payload.get("broker")
+        )
+        exec_physical = str(execution_ref.get("external_account_id") or "").strip()
+        declared_labels = (
+            getattr(deal, "internal_account", None),
+            raw_payload.get("internal_account"),
+            raw_payload.get("account_label"),
+            raw_input.get("internal_account"),
+            raw_input.get("account_label"),
+            execution_ref.get("account_label"),
+        )
+        _assert_synonymous_broker_account_refs_match(
+            execution_ref,
+            raw_input,
+            raw_payload,
+            raw_nested_exec if isinstance(raw_nested_exec, Mapping) else None,
+            declared_account_labels=declared_labels,
+        )
+        incoming_physical_ids = _event_physical_account_ids(
+            broker=exec_broker,
+            raw_payload=raw_payload,
+            ref_map=execution_ref,
+            event_id="",
+            futu_account_id=getattr(deal, "futu_account_id", None),
+            internal_accounts=declared_labels,
+            extra_raw_payload=raw_input,
+        )
+        if isinstance(raw_nested_exec, Mapping) and raw_nested_exec is not execution:
+            incoming_physical_ids.update(
+                _event_physical_account_ids(
+                    broker=exec_broker,
+                    raw_payload=raw_nested_exec,
+                    ref_map=execution_ref,
+                    event_id="",
+                    internal_accounts=declared_labels,
+                )
+            )
+        if len(incoming_physical_ids) > 1 or (
+            exec_physical and any(pid != exec_physical for pid in incoming_physical_ids)
+        ):
+            raise ValueError("trade_execution_identity_conflict")
     source_deal_id = str(getattr(deal, "deal_id", "") or "").strip()
     event_id = broker_external_event_key(deal)
     event_type = _event_type_from_position_effect(position_effect, raw_payload=raw_payload)

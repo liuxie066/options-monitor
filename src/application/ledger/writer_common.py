@@ -582,6 +582,48 @@ def broker_account_ref_maps_from_raw(
     return refs
 
 
+def is_invalid_physical_account_value(value: Any) -> bool:
+    """Return True for explicit non-empty account reference values that are not str or non-bool int."""
+    if value is None or value == "":
+        return False
+    if isinstance(value, bool):
+        return True
+    return not isinstance(value, (str, int))
+
+
+def raw_has_invalid_account_reference_value(
+    raw_map: Mapping[str, Any] | None,
+    *,
+    broker: Any = None,
+    ref_map: Mapping[str, Any] | None = None,
+) -> bool:
+    """Return True when any explicit physical/account reference field carries an invalid scalar type."""
+    raw = raw_map if isinstance(raw_map, Mapping) else {}
+    ref_maps = broker_account_ref_maps_from_raw(raw, ref_map=ref_map)
+    normalized_broker = normalize_broker(broker)
+    values: list[Any] = [
+        *(ref.get("external_account_id") for ref in ref_maps),
+        *(ref.get("account_label") for ref in ref_maps),
+        *(ref.get("broker_account_id") for ref in ref_maps),
+        *(ref.get("broker_id") for ref in ref_maps),
+        *(ref.get("environment") for ref in ref_maps),
+        raw.get("external_account_id"),
+        raw.get("account"),
+        raw.get("internal_account"),
+        raw.get("account_label"),
+        raw.get("broker_account_id"),
+        raw.get("broker_id"),
+        raw.get("broker"),
+        raw.get("environment"),
+        raw.get("trd_env"),
+    ]
+    if normalized_broker == "富途" or not normalized_broker:
+        values.extend(raw.get(key) for key in _FUTU_PHYSICAL_ACCOUNT_KEYS)
+    else:
+        values.append(raw.get("futu_account_id"))
+    return any(is_invalid_physical_account_value(val) for val in values)
+
+
 def futu_physical_account_ids_from_raw(
     raw_map: Mapping[str, Any] | None,
     *,
@@ -596,20 +638,25 @@ def futu_physical_account_ids_from_raw(
     normalized_internals = {
         str(val or "").strip().lower()
         for val in internal_accounts
-        if str(val or "").strip()
+        if not is_invalid_physical_account_value(val) and str(val or "").strip()
     }
-    ids = {
-        text
-        for val in (
-            *(ref.get("external_account_id") for ref in ref_maps),
-            raw.get("external_account_id"),
-            *(raw.get(key) for key in _FUTU_PHYSICAL_ACCOUNT_KEYS),
-        )
-        if not isinstance(val, (float, bool))
-        for text in [str(val or "").strip()]
-        if text
-    }
-    raw_account = str(raw.get("account") or "").strip()
+    ids: set[str] = set()
+    for val in (
+        *(ref.get("external_account_id") for ref in ref_maps),
+        raw.get("external_account_id"),
+        *(raw.get(key) for key in _FUTU_PHYSICAL_ACCOUNT_KEYS),
+    ):
+        if val is None or val == "":
+            continue
+        if is_invalid_physical_account_value(val):
+            raise ValueError("trade_execution_identity_conflict")
+        text = str(val).strip()
+        if text:
+            ids.add(text)
+    raw_account_val = raw.get("account")
+    if is_invalid_physical_account_value(raw_account_val):
+        raise ValueError("trade_execution_identity_conflict")
+    raw_account = str(raw_account_val).strip() if raw_account_val is not None else ""
     if raw_account and raw_account.isdigit() and raw_account.lower() not in normalized_internals:
         ids.add(raw_account)
     if include_event_id:
@@ -647,6 +694,8 @@ def validate_opend_trade_time_evidence(
     if classification not in _VALID_OPEND_EVIDENCE_CLASSIFICATIONS:
         raise ValueError("trade time correction OpenD evidence classification is unsupported")
 
+    if raw_has_invalid_account_reference_value(raw, broker="富途"):
+        raise ValueError("trade time correction event physical account is conflicting")
     event_physical_ids = futu_physical_account_ids_from_raw(
         raw,
         event_id=event_id,
@@ -708,27 +757,33 @@ def validate_opend_trade_time_evidence(
     order_accounts: set[str] = set()
     trade_times: list[int] = []
     any_declared_deals = False
-    order_deal_declarations: list[tuple[bool, set[str]]] = []
+    order_deal_records: list[tuple[str, bool, bool]] = []
     quantity = 0
     for order in orders:
         if not isinstance(order, Mapping):
             raise ValueError("trade time correction OpenD order must be an object")
         order_id = str(order.get("order_id") or "").strip()
-        futu_account_id = str(order.get("futu_account_id") or "").strip()
+        raw_order_futu_acc = order.get("futu_account_id")
+        if is_invalid_physical_account_value(raw_order_futu_acc):
+            raise ValueError("trade time correction OpenD order account identity is conflicting")
+        futu_account_id = str(raw_order_futu_acc).strip() if raw_order_futu_acc is not None else ""
         raw_time = order.get("trade_time_ms")
         raw_quantity = order.get("quantity")
         if not order_id or not futu_account_id:
             raise ValueError("trade time correction OpenD order identity is incomplete")
-        order_physical_ids = {
-            text
-            for val in (
-                futu_account_id,
-                order.get("external_account_id"),
-                *(order.get(key) for key in _FUTU_PHYSICAL_ACCOUNT_KEYS),
-            )
-            for text in [str(val or "").strip()]
-            if text
-        }
+        order_physical_ids: set[str] = set()
+        for val in (
+            futu_account_id,
+            order.get("external_account_id"),
+            *(order.get(key) for key in _FUTU_PHYSICAL_ACCOUNT_KEYS),
+        ):
+            if val is None or val == "":
+                continue
+            if is_invalid_physical_account_value(val):
+                raise ValueError("trade time correction OpenD order account identity is conflicting")
+            text = str(val).strip()
+            if text:
+                order_physical_ids.add(text)
         if len(order_physical_ids) != 1:
             raise ValueError("trade time correction OpenD order account identity is conflicting")
         order_physical = next(iter(order_physical_ids))
@@ -739,30 +794,54 @@ def validate_opend_trade_time_evidence(
             raise ValueError("trade time correction OpenD order time is invalid")
         if type(raw_quantity) is not int or raw_quantity <= 0:
             raise ValueError("trade time correction OpenD order quantity is invalid")
-        order_has_declared_deals = False
-        order_declared_deals: set[str] = set()
+        order_has_deal_ids_list = False
+        order_list_deals: set[str] = set()
         if "deal_ids" in order and order.get("deal_ids") is not None:
             raw_deal_ids = order.get("deal_ids")
             if not isinstance(raw_deal_ids, Sequence) or isinstance(raw_deal_ids, (str, bytes)):
                 raise ValueError("trade time correction OpenD order deal_ids must be a list")
-            order_has_declared_deals = True
-            any_declared_deals = True
+            order_has_deal_ids_list = True
             for deal_item in raw_deal_ids:
-                deal_text = str(deal_item or "").strip()
+                if is_invalid_physical_account_value(deal_item):
+                    raise ValueError("trade time correction OpenD order deal_ids contains invalid value")
+                deal_text = str(deal_item).strip() if deal_item is not None else ""
                 if not deal_text:
                     raise ValueError("trade time correction OpenD order deal_ids contains empty value")
-                order_declared_deals.add(deal_text)
-        for deal_key in ("deal_id", "external_execution_id"):
+                order_list_deals.add(deal_text)
+        order_deal_ns = str(
+            order.get("external_id_namespace") or order.get("execution_id_namespace") or ""
+        ).strip().lower()
+        scalar_deal_keys = (
+            ("deal_id", "dealID", "external_execution_id")
+            if order_deal_ns in {"", "futu.deal"}
+            else ("deal_id", "dealID")
+        )
+        order_scalar_deals: set[str] = set()
+        for deal_key in scalar_deal_keys:
             if deal_key in order and order.get(deal_key) is not None:
-                deal_text = str(order.get(deal_key) or "").strip()
+                raw_scalar = order.get(deal_key)
+                if is_invalid_physical_account_value(raw_scalar):
+                    raise ValueError(f"trade time correction OpenD order {deal_key} is invalid")
+                deal_text = str(raw_scalar).strip()
                 if not deal_text:
                     raise ValueError(f"trade time correction OpenD order {deal_key} is empty")
-                order_has_declared_deals = True
-                any_declared_deals = True
-                order_declared_deals.add(deal_text)
-        if expected_deal_id and order_has_declared_deals and expected_deal_id not in order_declared_deals:
-            raise ValueError("trade time correction OpenD deal id does not match the event")
-        order_deal_declarations.append((order_has_declared_deals, order_declared_deals))
+                order_scalar_deals.add(deal_text)
+        if len(order_scalar_deals) > 1:
+            raise ValueError("trade time correction OpenD order deal id is conflicting")
+        if order_scalar_deals and order_has_deal_ids_list:
+            if next(iter(order_scalar_deals)) not in order_list_deals:
+                raise ValueError("trade time correction OpenD order deal id is conflicting")
+        order_has_declared_deals = order_has_deal_ids_list or bool(order_scalar_deals)
+        if order_has_declared_deals:
+            any_declared_deals = True
+        if expected_deal_id and order_has_declared_deals:
+            if order_scalar_deals:
+                order_matches_expected_deal = next(iter(order_scalar_deals)) == expected_deal_id
+            else:
+                order_matches_expected_deal = expected_deal_id in order_list_deals
+        else:
+            order_matches_expected_deal = False
+        order_deal_records.append((order_id, order_has_declared_deals, order_matches_expected_deal))
         order_ids.append(order_id)
         trade_times.append(raw_time)
         quantity += raw_quantity
@@ -770,6 +849,9 @@ def validate_opend_trade_time_evidence(
         raise ValueError("trade time correction OpenD order accounts must match")
     if len(order_ids) != len(set(order_ids)):
         raise ValueError("trade time correction OpenD order ids must be unique")
+    is_historical_multi_order_aggregate = (
+        classification == "multi_order_aggregate" and not is_standard_single_execution
+    )
     if expected_order_id:
         if classification == "single_order" or is_standard_single_execution:
             if order_ids != [expected_order_id]:
@@ -782,13 +864,17 @@ def validate_opend_trade_time_evidence(
     elif is_standard_single_execution:
         if len(order_ids) != 1:
             raise ValueError("trade time correction OpenD order id does not match the event")
-        if expected_deal_id and not order_deal_declarations[0][0]:
+        if expected_deal_id and not order_deal_records[0][2]:
             raise ValueError("trade time correction OpenD deal id does not match the event")
     if expected_deal_id and any_declared_deals:
-        if not all(
-            has_declared and expected_deal_id in declared_deals
-            for has_declared, declared_deals in order_deal_declarations
-        ):
+        if is_historical_multi_order_aggregate:
+            if not any(matches for _oid, _has, matches in order_deal_records):
+                raise ValueError("trade time correction OpenD deal id does not match the event")
+            if expected_order_id:
+                for oid, has_declared, matches in order_deal_records:
+                    if oid == expected_order_id and has_declared and not matches:
+                        raise ValueError("trade time correction OpenD deal id does not match the event")
+        elif not all(has_declared and matches for _oid, has_declared, matches in order_deal_records):
             raise ValueError("trade time correction OpenD deal id does not match the event")
     if expected_contracts is None or Decimal(quantity) != expected_contracts:
         raise ValueError("trade time correction OpenD quantity does not match the event")
@@ -839,6 +925,8 @@ def execution_event_set_is_complete(rows: Sequence[Mapping[str, Any]]) -> bool:
         )
         if has_malformed_top_level_broker_account_ref(raw_map):
             return False
+        if raw_has_invalid_account_reference_value(raw_map, broker=broker, ref_map=ref_map):
+            return False
         if normalize_broker(broker) == "富途":
             row_physical_ids = futu_physical_account_ids_from_raw(
                 raw_map,
@@ -864,14 +952,12 @@ def execution_event_set_is_complete(rows: Sequence[Mapping[str, Any]]) -> bool:
         else:
             ref_maps = broker_account_ref_maps_from_raw(raw_map, ref_map=ref_map)
             non_futu_physical_ids = {
-                text
+                str(val).strip()
                 for val in (
                     *(ref.get("external_account_id") for ref in ref_maps),
                     raw_map.get("external_account_id"),
                 )
-                if not isinstance(val, (float, bool))
-                for text in [str(val or "").strip()]
-                if text
+                if val not in (None, "") and str(val).strip()
             }
             if len(non_futu_physical_ids) > 1:
                 return False
@@ -936,10 +1022,7 @@ def _snapshot_combo_relation_values(
 ) -> dict[str, set[str]]:
     mapping = state if isinstance(state, Mapping) else {}
     out: dict[str, set[str]] = {field: set() for field in _COMBO_RELATION_SEMANTIC_FIELDS}
-    for snap_key in _RETIRED_COMBO_SNAPSHOT_KEYS:
-        snap = mapping.get(snap_key)
-        if not isinstance(snap, Mapping):
-            continue
+    for _snap_key, snap, _depth in _iter_retired_combo_snapshots(mapping):
         for field in _COMBO_RELATION_SEMANTIC_FIELDS:
             val = _normalize_combo_relation_field(field, snap.get(field))
             if val:
@@ -1050,6 +1133,11 @@ def reject_newly_formed_retired_combo_attribution(
     before = dict(before_state or {})
     if not isinstance(patch, Mapping):
         return before
+    if adjust_patch_retired_combo_declarations_forbidden(
+        patch,
+        pre_event_state=before,
+    ):
+        raise ValueError(f"{action} with strategy=combo_yield has been retired")
     after = apply_strategy_metadata_patch(before, dict(patch), include_legacy=True)
     if retired_combo_attribution_transition_forbidden(before, after):
         raise ValueError(f"{action} with strategy=combo_yield has been retired")
