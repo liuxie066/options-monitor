@@ -725,6 +725,56 @@
       "module": "src/application/combo_yield_config.py",
       "name": "COMBO_YIELD_MARKET_DEFAULT_OVERRIDES",
       "reason": "The parallel market override table was retired in favor of DEFAULT_CONFIG.markets.<market>.symbol_defaults.combo_yield. combo_yield_defaults_for_market and the validator COMBO_YIELD_DEFAULTS projection remain, preserving US/HK values, unknown-market US fallback, deepcopy isolation and explicit overrides."
+    },
+    {
+      "module": "src/application/research/watchlist_day.py",
+      "name": "*",
+      "reason": "OptionBench research collection and packaging are decoupled from options-monitor. OM retains operational evidence collect/handoff, storage baseline/GC, and remote archive pull/retire; OB owns its independent offline data lake."
+    },
+    {
+      "module": "src/application/research/watchlist_discovery.py",
+      "name": "*",
+      "reason": "OptionBench watchlist chain discovery is retired from options-monitor as part of OM/OptionBench decoupling. Production scanning and OM operational research tools remain intact."
+    },
+    {
+      "module": "src/application/research/watchlist_scope.py",
+      "name": "*",
+      "reason": "OptionBench watchlist scope freezing is retired from options-monitor as part of OM/OptionBench decoupling. Production scanning and OM operational research tools remain intact."
+    },
+    {
+      "module": "src/application/research/watchlist_series.py",
+      "name": "*",
+      "reason": "OptionBench watchlist series planning and collection are retired from options-monitor as part of OM/OptionBench decoupling. Production scanning and OM operational research tools remain intact."
+    },
+    {
+      "module": "src/application/research/observation_series.py",
+      "name": "*",
+      "reason": "OptionBench offline observation series planning and collection are retired from options-monitor as part of OM/OptionBench decoupling. Production scanning and OM operational research tools remain intact."
+    },
+    {
+      "module": "src/application/research/market_ancillary.py",
+      "name": "*",
+      "reason": "OptionBench research-only ancillary FX and corporate-action capture is retired from options-monitor as part of OM/OptionBench decoupling. Production FX and calendar owners remain intact."
+    },
+    {
+      "module": "src/application/research/underlier_history.py",
+      "name": "*",
+      "reason": "OptionBench offline underlier history backfill is retired from options-monitor as part of OM/OptionBench decoupling. Production realized-volatility K-line history and FutuGateway.get_rehab remain intact."
+    },
+    {
+      "module": "src/application/research/option_quote_capture.py",
+      "name": "*",
+      "reason": "OptionBench standalone option quote capture is retired from options-monitor as part of OM/OptionBench decoupling. Production required-data scan blobs remain intact for read-only external extraction."
+    },
+    {
+      "module": "src/application/research/prescreen.py",
+      "name": "*",
+      "reason": "OptionBench scan prescreen and watchlist plan receipt capture are retired from options-monitor after unhooking production scan hot paths. Production required-data blobs remain authoritative."
+    },
+    {
+      "module": "src/application/research/archive.py",
+      "name": "archive_series_export",
+      "reason": "OptionBench local observation-series export is retired from research archive alongside observation_series.py. OM remote evidence archive inventory, pull, verify, prune-remote, restore-batch, and retire-batch remain intact."
     }
   ]
 }

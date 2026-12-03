@@ -8,7 +8,6 @@ from types import SimpleNamespace
 import pandas as pd
 import pytest
 
-from src.application.research.underlier_history import corporate_action_response
 from src.infrastructure import futu_gateway
 
 
@@ -58,22 +57,6 @@ def test_get_rehab_rejects_missing_market_plugin_before_transport(rehab_gateway,
         gateway.get_rehab(code="US.AAPL")
     assert transport.connections == []
     assert transport.calls == []
-    assert gateway.backend._trade_client is None
-
-
-@pytest.mark.parametrize("rows", [[], [{"code": "US.AAPL", "ex_div_date": "2026-10-30", "split_ratio": 2.0}]])
-def test_corporate_action_response_uses_real_gateway(rehab_gateway, rows):
-    gateway, transport = rehab_gateway
-    transport.response = (0, pd.DataFrame(rows))
-    calls = []
-
-    def call(name, query):
-        calls.append(name)
-        return query()
-
-    assert corporate_action_response(gateway, code="US.AAPL", call=call) == {"rows": rows}
-    assert calls == ["rehab"]
-    assert transport.calls == [{"code": "US.AAPL"}]
     assert gateway.backend._trade_client is None
 
 

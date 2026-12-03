@@ -27,15 +27,6 @@ from src.application.required_data_blobs import (
 SCHEMA_VERSION = "research_archive.v2"
 
 
-def archive_series_export(*, series_dir: Path, expected_plan_sha256: str, cutoff: str, output_dir: Path):
-    """Export only an explicit local series; never enter remote pull/prune."""
-    from src.application.research.observation_series import export_series
-
-    return export_series(
-        series_dir=series_dir, expected_plan_sha256=expected_plan_sha256, cutoff=cutoff, output_dir=output_dir
-    )
-
-
 DEFAULT_REMOTE = "prod"
 DEFAULT_REMOTE_RUNTIME_ROOT = "/var/lib/options-monitor"
 DEFAULT_REMOTE_REPO_ROOT = "/opt/options-monitor/current"
