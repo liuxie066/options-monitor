@@ -1,11 +1,12 @@
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
 from domain.domain.ledger.position_fields import normalize_option_type
-from domain.domain.option_position_identity import normalize_currency
+from domain.domain.option_position_identity import normalize_broker, normalize_currency
 from domain.domain.trade_execution import (
     _SYMBOL_KEYS,
     _futu_asset_type,
@@ -79,10 +80,122 @@ class NormalizedTradeDeal:
         return asdict(self)
 
 
+_STANDARD_PHYSICAL_ACCOUNT_KEYS = (
+    "futu_account_id",
+    "trd_acc_id",
+    "acc_id",
+    "account_id",
+    "trade_acc_id",
+    "accID",
+)
+
+
+def _standard_account_reference_errors(
+    src: Mapping[str, Any],
+    execution: Mapping[str, Any],
+) -> list[str]:
+    """Reconcile all explicit synonymous account references across top-level and nested execution_input."""
+    errors: list[str] = []
+    exec_ref = execution.get("broker_account_ref")
+    refs: list[Mapping[str, Any]] = [exec_ref] if isinstance(exec_ref, Mapping) else []
+    if "broker_account_ref" in src:
+        top_ref = src.get("broker_account_ref")
+        if top_ref not in (None, {}) and not isinstance(top_ref, Mapping):
+            errors.append("invalid:broker_account_ref:malformed_top_level")
+        elif isinstance(top_ref, Mapping):
+            if isinstance(top_ref.get("external_account_id"), (float, bool)):
+                errors.append("invalid:broker_account_ref.external_account_id:string_required")
+            refs.append(top_ref)
+
+    brokers = {
+        normalized
+        for val in (
+            *(ref.get("broker_id") for ref in refs),
+            src.get("broker_id"),
+            src.get("broker"),
+        )
+        if val not in (None, "")
+        for normalized in [normalize_broker(val)]
+        if normalized
+    }
+    if len(brokers) > 1:
+        errors.append("invalid:broker_account_ref:broker_conflict")
+    effective_broker = next(iter(brokers), "") if len(brokers) == 1 else ""
+
+    account_labels = {
+        text
+        for val in (
+            *(ref.get("account_label") for ref in refs),
+            src.get("account_label"),
+            src.get("internal_account"),
+        )
+        for text in [str(val or "").strip().lower()]
+        if text
+    }
+
+    physical_sources: list[Any] = [
+        *(ref.get("external_account_id") for ref in refs),
+        src.get("external_account_id"),
+    ]
+    if effective_broker == "富途" or not effective_broker:
+        physical_sources.extend(src.get(key) for key in _STANDARD_PHYSICAL_ACCOUNT_KEYS)
+    else:
+        physical_sources.append(src.get("futu_account_id"))
+    physical_ids = {
+        text
+        for val in physical_sources
+        if not isinstance(val, (float, bool))
+        for text in [str(val or "").strip()]
+        if text
+    }
+
+    raw_account = str(src.get("account") or "").strip()
+    if raw_account:
+        if effective_broker == "富途" and raw_account.isdigit() and raw_account.lower() not in account_labels:
+            physical_ids.add(raw_account)
+        else:
+            account_labels.add(raw_account.lower())
+
+    if len(physical_ids) > 1:
+        errors.append("invalid:broker_account_ref:external_account_id_conflict")
+    if len(account_labels) > 1:
+        errors.append("invalid:broker_account_ref:account_label_conflict")
+
+    environments = {
+        text
+        for val in (
+            *(ref.get("environment") for ref in refs),
+            src.get("environment"),
+            src.get("trd_env"),
+        )
+        for text in [str(val or "").strip().upper()]
+        if text
+    }
+    if len(environments) > 1:
+        errors.append("invalid:broker_account_ref:environment_conflict")
+
+    broker_account_ids = {
+        text
+        for val in (
+            *(ref.get("broker_account_id") for ref in refs),
+            src.get("broker_account_id"),
+        )
+        for text in [str(val or "").strip()]
+        if text
+    }
+    if len(broker_account_ids) > 1:
+        errors.append("invalid:broker_account_ref:broker_account_id_conflict")
+
+    return errors
+
+
 def _standard_trade_deal(src: dict[str, Any]) -> NormalizedTradeDeal:
     execution = normalize_execution_input(
         src.get("execution_input") if isinstance(src.get("execution_input"), dict) else src, source_payload=src,
     )
+    for err in _standard_account_reference_errors(src, execution):
+        if err not in execution["errors"]:
+            execution["errors"].append(err)
     account = execution["broker_account_ref"]
     instrument = execution["instrument_ref"]
     return NormalizedTradeDeal(

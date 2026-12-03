@@ -293,6 +293,27 @@ def _has_retired_combo_attribution(
     )
 
 
+def _iter_retired_combo_snapshots(
+    mapping: Mapping[str, Any] | None,
+) -> list[tuple[str, Mapping[str, Any], int]]:
+    """Collect nested strategy snapshot containers with their key and depth."""
+    if not isinstance(mapping, Mapping):
+        return []
+    out: list[tuple[str, Mapping[str, Any], int]] = []
+    seen_ids: set[int] = {id(mapping)}
+    queue: list[tuple[Mapping[str, Any], int]] = [(mapping, 0)]
+    while queue:
+        current, depth = queue.pop(0)
+        for key in _RETIRED_COMBO_SNAPSHOT_KEYS:
+            child = current.get(key)
+            if isinstance(child, Mapping) and id(child) not in seen_ids:
+                seen_ids.add(id(child))
+                next_depth = depth + 1
+                out.append((key, child, next_depth))
+                queue.append((child, next_depth))
+    return out
+
+
 def payload_has_retired_combo_attribution(
     payload: Mapping[str, Any] | None,
     *,
@@ -300,26 +321,33 @@ def payload_has_retired_combo_attribution(
 ) -> bool:
     if not isinstance(payload, Mapping):
         return False
-    snapshots = [
-        (key, payload.get(key))
-        for key in _RETIRED_COMBO_SNAPSHOT_KEYS
-        if isinstance(payload.get(key), Mapping)
-    ]
-    has_group_id = _has_nonempty_group_id(payload, *(snap for _key, snap in snapshots))
+    snapshots = _iter_retired_combo_snapshots(payload)
+    has_group_id = _has_nonempty_group_id(payload, *(snap for _key, snap, _depth in snapshots))
     if _has_retired_combo_attribution(
         payload,
         has_group_id=has_group_id,
         check_group_id=check_group_id,
     ):
         return True
-    return any(
-        _has_retired_combo_attribution(
+    has_top_group_key = "strategy_group_id" in payload
+    top_group_text = str(payload.get("strategy_group_id") or "").strip() if has_top_group_key else ""
+    for key, snapshot, depth in snapshots:
+        allow_defer_snapshot_group = (
+            not check_group_id
+            and depth == 1
+            and key == "strategy_snapshot"
+        )
+        if allow_defer_snapshot_group:
+            snap_group_text = str(snapshot.get("strategy_group_id") or "").strip()
+            if is_retired_combo_group_id(snap_group_text) and has_top_group_key and top_group_text != snap_group_text:
+                return True
+        if _has_retired_combo_attribution(
             snapshot,
             has_group_id=has_group_id,
-            check_group_id=(check_group_id or key != "strategy_snapshot"),
-        )
-        for key, snapshot in snapshots
-    )
+            check_group_id=not allow_defer_snapshot_group,
+        ):
+            return True
+    return False
 
 
 def adjust_payload_has_retired_combo_attribution(
@@ -427,10 +455,9 @@ def reject_retired_combo_yield_manual_write(
     snap = strategy_snapshot if isinstance(strategy_snapshot, Mapping) else {}
     payload = strategy_payload if isinstance(strategy_payload, Mapping) else {}
     nested_snaps = [
-        container.get(key)
+        child
         for container in (snap, payload)
-        for key in _RETIRED_COMBO_SNAPSHOT_KEYS
-        if isinstance(container.get(key), Mapping)
+        for _key, child, _depth in _iter_retired_combo_snapshots(container)
     ]
     mappings: list[Mapping[str, Any]] = [snap, payload, *nested_snaps]
     has_group_id = _has_nonempty_group_id(
@@ -438,6 +465,7 @@ def reject_retired_combo_yield_manual_write(
         extra_group_ids=(strategy_group_id, existing_strategy_group_id),
     )
     existing_group_text = str(existing_strategy_group_id or "").strip()
+    top_group_text = None if strategy_group_id is None else str(strategy_group_id).strip()
     for candidate_strategy in (strategy, *(m.get("strategy") for m in mappings)):
         if is_retired_combo_strategy(candidate_strategy):
             raise ValueError(f"{action} with strategy=combo_yield has been retired")
@@ -445,7 +473,9 @@ def reject_retired_combo_yield_manual_write(
         for candidate_group_id in (strategy_group_id, *(m.get("strategy_group_id") for m in mappings)):
             candidate_text = str(candidate_group_id or "").strip()
             if is_retired_combo_group_id(candidate_text) and (
-                not existing_group_text or candidate_text != existing_group_text
+                not existing_group_text
+                or candidate_text != existing_group_text
+                or (top_group_text is not None and top_group_text != candidate_text)
             ):
                 raise ValueError(f"{action} with strategy=combo_yield has been retired")
     for candidate_leg_role in (leg_role, *(m.get("leg_role") for m in mappings)):
@@ -522,6 +552,36 @@ def _physical_account_from_futu_event_id(event_id: Any) -> str:
     return ""
 
 
+def has_malformed_top_level_broker_account_ref(raw_map: Mapping[str, Any] | None) -> bool:
+    if not isinstance(raw_map, Mapping) or "broker_account_ref" not in raw_map:
+        return False
+    top_ref = raw_map.get("broker_account_ref")
+    return top_ref not in (None, {}) and not isinstance(top_ref, Mapping)
+
+
+def broker_account_ref_maps_from_raw(
+    raw_map: Mapping[str, Any] | None,
+    *,
+    ref_map: Mapping[str, Any] | None = None,
+) -> list[Mapping[str, Any]]:
+    """Collect all explicit broker_account_ref mappings (passed, nested execution_input, and top-level raw)."""
+    refs: list[Mapping[str, Any]] = []
+    seen_ids: set[int] = set()
+
+    def _add(candidate: Any) -> None:
+        if isinstance(candidate, Mapping) and id(candidate) not in seen_ids:
+            seen_ids.add(id(candidate))
+            refs.append(candidate)
+
+    _add(ref_map)
+    if isinstance(raw_map, Mapping):
+        execution = raw_map.get("execution_input")
+        if isinstance(execution, Mapping):
+            _add(execution.get("broker_account_ref"))
+        _add(raw_map.get("broker_account_ref"))
+    return refs
+
+
 def futu_physical_account_ids_from_raw(
     raw_map: Mapping[str, Any] | None,
     *,
@@ -532,11 +592,7 @@ def futu_physical_account_ids_from_raw(
 ) -> set[str]:
     """Collect all explicit physical broker account identifiers present on a Futu event."""
     raw = raw_map if isinstance(raw_map, Mapping) else {}
-    if ref_map is None:
-        execution = raw.get("execution_input")
-        exec_map = execution if isinstance(execution, Mapping) else {}
-        ref_val = exec_map.get("broker_account_ref")
-        ref_map = ref_val if isinstance(ref_val, Mapping) else {}
+    ref_maps = broker_account_ref_maps_from_raw(raw, ref_map=ref_map)
     normalized_internals = {
         str(val or "").strip().lower()
         for val in internal_accounts
@@ -545,10 +601,11 @@ def futu_physical_account_ids_from_raw(
     ids = {
         text
         for val in (
-            ref_map.get("external_account_id"),
+            *(ref.get("external_account_id") for ref in ref_maps),
             raw.get("external_account_id"),
             *(raw.get(key) for key in _FUTU_PHYSICAL_ACCOUNT_KEYS),
         )
+        if not isinstance(val, (float, bool))
         for text in [str(val or "").strip()]
         if text
     }
@@ -651,7 +708,7 @@ def validate_opend_trade_time_evidence(
     order_accounts: set[str] = set()
     trade_times: list[int] = []
     any_declared_deals = False
-    all_declared_deals: set[str] = set()
+    order_deal_declarations: list[tuple[bool, set[str]]] = []
     quantity = 0
     for order in orders:
         if not isinstance(order, Mapping):
@@ -682,23 +739,30 @@ def validate_opend_trade_time_evidence(
             raise ValueError("trade time correction OpenD order time is invalid")
         if type(raw_quantity) is not int or raw_quantity <= 0:
             raise ValueError("trade time correction OpenD order quantity is invalid")
+        order_has_declared_deals = False
+        order_declared_deals: set[str] = set()
         if "deal_ids" in order and order.get("deal_ids") is not None:
             raw_deal_ids = order.get("deal_ids")
             if not isinstance(raw_deal_ids, Sequence) or isinstance(raw_deal_ids, (str, bytes)):
                 raise ValueError("trade time correction OpenD order deal_ids must be a list")
+            order_has_declared_deals = True
             any_declared_deals = True
             for deal_item in raw_deal_ids:
                 deal_text = str(deal_item or "").strip()
                 if not deal_text:
                     raise ValueError("trade time correction OpenD order deal_ids contains empty value")
-                all_declared_deals.add(deal_text)
+                order_declared_deals.add(deal_text)
         for deal_key in ("deal_id", "external_execution_id"):
             if deal_key in order and order.get(deal_key) is not None:
                 deal_text = str(order.get(deal_key) or "").strip()
                 if not deal_text:
                     raise ValueError(f"trade time correction OpenD order {deal_key} is empty")
+                order_has_declared_deals = True
                 any_declared_deals = True
-                all_declared_deals.add(deal_text)
+                order_declared_deals.add(deal_text)
+        if expected_deal_id and order_has_declared_deals and expected_deal_id not in order_declared_deals:
+            raise ValueError("trade time correction OpenD deal id does not match the event")
+        order_deal_declarations.append((order_has_declared_deals, order_declared_deals))
         order_ids.append(order_id)
         trade_times.append(raw_time)
         quantity += raw_quantity
@@ -715,8 +779,16 @@ def validate_opend_trade_time_evidence(
                 raise ValueError("trade time correction OpenD order id does not match the event")
         elif expected_order_id not in order_ids:
             raise ValueError("trade time correction OpenD order id does not match the event")
+    elif is_standard_single_execution:
+        if len(order_ids) != 1:
+            raise ValueError("trade time correction OpenD order id does not match the event")
+        if expected_deal_id and not order_deal_declarations[0][0]:
+            raise ValueError("trade time correction OpenD deal id does not match the event")
     if expected_deal_id and any_declared_deals:
-        if expected_deal_id not in all_declared_deals:
+        if not all(
+            has_declared and expected_deal_id in declared_deals
+            for has_declared, declared_deals in order_deal_declarations
+        ):
             raise ValueError("trade time correction OpenD deal id does not match the event")
     if expected_contracts is None or Decimal(quantity) != expected_contracts:
         raise ValueError("trade time correction OpenD quantity does not match the event")
@@ -765,6 +837,8 @@ def execution_event_set_is_complete(rows: Sequence[Mapping[str, Any]]) -> bool:
             or contract_map.get("broker")
             or raw_map.get("broker")
         )
+        if has_malformed_top_level_broker_account_ref(raw_map):
+            return False
         if normalize_broker(broker) == "富途":
             row_physical_ids = futu_physical_account_ids_from_raw(
                 raw_map,
@@ -788,12 +862,14 @@ def execution_event_set_is_complete(rows: Sequence[Mapping[str, Any]]) -> bool:
                 or (next(iter(row_physical_ids)) if len(row_physical_ids) == 1 else "")
             ).strip()
         else:
+            ref_maps = broker_account_ref_maps_from_raw(raw_map, ref_map=ref_map)
             non_futu_physical_ids = {
                 text
                 for val in (
-                    ref_map.get("external_account_id"),
+                    *(ref.get("external_account_id") for ref in ref_maps),
                     raw_map.get("external_account_id"),
                 )
+                if not isinstance(val, (float, bool))
                 for text in [str(val or "").strip()]
                 if text
             }
@@ -869,6 +945,68 @@ def _snapshot_combo_relation_values(
             if val:
                 out[field].add(val)
     return out
+
+
+def adjust_patch_retired_combo_declarations_forbidden(
+    patch: Mapping[str, Any] | None,
+    *,
+    pre_event_state: Mapping[str, Any] | None,
+) -> bool:
+    """Validate every retired-combo declaration in an adjust patch and its snapshots BEFORE merge.
+
+    Every retired combo_yield declaration (strategy/alias, combo_yield: group ID,
+    leg_role, yield_enhancement_mode, pair_intent_id) in the top-level patch or any
+    nested snapshot must strictly match the authoritative lot attribution immediately
+    preceding this event. Masking a retired snapshot declaration under a different or
+    cleared top-level strategy_group_id is forbidden.
+    """
+    if not isinstance(patch, Mapping):
+        return False
+    pre_is_retired = payload_has_retired_combo_attribution(pre_event_state)
+    pre_fields = _effective_combo_relation_fields(pre_event_state)
+    snapshots = _iter_retired_combo_snapshots(patch)
+    containers: list[Mapping[str, Any]] = [patch, *(snap for _key, snap, _depth in snapshots)]
+    has_group_id = _has_nonempty_group_id(
+        *containers,
+        extra_group_ids=(pre_fields["strategy_group_id"],),
+    )
+    has_top_group_key = "strategy_group_id" in patch
+    top_group_val = str(patch.get("strategy_group_id") or "").strip() if has_top_group_key else ""
+
+    for container in containers:
+        if is_retired_combo_strategy(container.get("strategy")):
+            return True
+        if is_retired_yield_enhancement_mode(container.get("yield_enhancement_mode")):
+            return True
+        role = _normalize_combo_relation_field("leg_role", container.get("leg_role"))
+        if _is_retired_combo_leg_role(role, has_group_id=has_group_id):
+            if not pre_is_retired or role != pre_fields["leg_role"]:
+                return True
+        gid = str(container.get("strategy_group_id") or "").strip()
+        if is_retired_combo_group_id(gid):
+            if (
+                not pre_is_retired
+                or not pre_fields["strategy_group_id"]
+                or gid != pre_fields["strategy_group_id"]
+            ):
+                return True
+            if has_top_group_key and top_group_val != gid:
+                return True
+        pair_id = _normalize_combo_relation_field("pair_intent_id", container.get("pair_intent_id"))
+        if pair_id and pre_is_retired and pair_id != pre_fields["pair_intent_id"]:
+            return True
+
+    for snap_key, snap, depth in snapshots:
+        if (depth > 1 or snap_key != "strategy_snapshot") and is_retired_combo_group_id(
+            snap.get("strategy_group_id")
+        ):
+            return True
+        if pre_is_retired:
+            for field in _COMBO_RELATION_SEMANTIC_FIELDS:
+                val = _normalize_combo_relation_field(field, snap.get(field))
+                if val and val != pre_fields[field]:
+                    return True
+    return False
 
 
 def retired_combo_attribution_transition_forbidden(
