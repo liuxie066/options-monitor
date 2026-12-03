@@ -10,7 +10,7 @@ from domain.domain.lifecycle_allocation import validate_stock_settlement_allocat
 from domain.domain.trade_execution import (
     execution_economic_content, execution_instant_milliseconds, execution_source_identity_conflicts,
     ledger_close_allocation_set_is_complete, ledger_execution_event_set_is_complete,
-    normalize_execution_input, structured_deal_keys_from_ledger_event,
+    normalize_execution_input, normalize_persisted_execution_input, structured_deal_keys_from_ledger_event,
 )
 from .event_codec import trade_event_application_payload, valid_void_target_event_id
 
@@ -144,7 +144,7 @@ def _reject_new_retired_combo_adjust_events(
     through canonical storage equality verification.
     """
     incoming_raw_map = _INCOMING_NORMALIZED_RAW_PAYLOADS.get() or {}
-    lot_strategy_states: dict[str, dict[str, Any]] | None = None
+    affected_lot_ids: set[str] = set()
     for item in events:
         if item.event_type == "adjust" and item.event_id not in existing_by_id:
             raw_input = incoming_raw_map.get(item.event_id)
@@ -164,18 +164,38 @@ def _reject_new_retired_combo_adjust_events(
                 or ""
             ).strip()
             if lot_id and isinstance(patch, Mapping):
-                if lot_strategy_states is None:
-                    lot_strategy_states = (
-                        lot_strategy_metadata_from_trade_events(existing_trade_events)
-                        if existing_trade_events
-                        else {}
-                    )
-                before_state = dict(lot_strategy_states.get(lot_id, {}))
-                lot_strategy_states[lot_id] = reject_newly_formed_retired_combo_attribution(
-                    action="normalized trade adjust",
-                    before_state=before_state,
-                    patch=patch,
-                )
+                affected_lot_ids.add(lot_id)
+    if not affected_lot_ids:
+        return
+    existing_rows = list(existing_trade_events or ())
+    new_event_dicts: list[dict[str, Any]] = []
+    for item in events:
+        if item.event_id in existing_by_id:
+            continue
+        event_dict = item.to_dict()
+        if item.event_type == "adjust" and not event_dict.get("target_lot_id"):
+            payload = item.raw_payload or {}
+            resolved_target = str(
+                payload.get("target_lot_id") or payload.get("record_id") or ""
+            ).strip()
+            if resolved_target:
+                event_dict["target_lot_id"] = resolved_target
+        new_event_dicts.append(event_dict)
+    before_states = (
+        lot_strategy_metadata_from_trade_events(existing_rows)
+        if existing_rows
+        else {}
+    )
+    after_states = lot_strategy_metadata_from_trade_events(
+        [*existing_rows, *new_event_dicts]
+    )
+    for lot_id in sorted(affected_lot_ids):
+        before_state = before_states.get(lot_id, {})
+        after_state = after_states.get(lot_id, {})
+        if not payload_has_retired_combo_attribution(before_state) and payload_has_retired_combo_attribution(after_state):
+            raise ValueError(
+                "normalized trade adjust with strategy=combo_yield has been retired"
+            )
 
 
 def _assert_execution_allocation_groups_complete(
@@ -939,17 +959,6 @@ def _event_with_existing_fee_evidence(event: TradeEvent, existing: dict[str, Any
     incoming_payload = dict(event.raw_payload or {})
     if "fee_provenance" in incoming_payload or quantize_money(event.fees) != 0:
         stored_provenance = existing_payload.get("fee_provenance")
-        if (
-            isinstance(stored_provenance, dict)
-            and stored_provenance.get("basis") == "missing"
-            and stored_provenance.get("reason") == "actual_fee_evidence_not_admitted"
-        ):
-            incoming_payload["fee_provenance"] = dict(stored_provenance)
-            event = replace(
-                event,
-                fees=float(existing.get("fees") or 0.0),
-                raw_payload=incoming_payload,
-            )
         if "cash_conversions" not in incoming_payload and isinstance(
             existing_payload.get("cash_conversions"), dict
         ):
@@ -959,6 +968,29 @@ def _event_with_existing_fee_evidence(event: TradeEvent, existing: dict[str, Any
         stored = encode_trade_event_for_storage(existing).event_json
         if incoming == stored:
             return event
+        if (
+            isinstance(stored_provenance, dict)
+            and stored_provenance.get("basis") == "missing"
+            and stored_provenance.get("reason") == "actual_fee_evidence_not_admitted"
+        ):
+            stored_event = _canonical_storage_event(existing)
+            expected_event = _freeze_new_event_fee(event, frozen_at_ms=0)
+            if _frozen_fee_evidence_matches(
+                expected_event=expected_event,
+                stored_event=stored_event,
+                incoming_provenance=incoming_payload.get("fee_provenance"),
+                incoming_raw=incoming_payload,
+                stored_raw=existing_payload,
+            ):
+                rewritten_payload = dict(incoming_payload)
+                rewritten_payload["fee_provenance"] = dict(stored_provenance)
+                rewritten = replace(
+                    event,
+                    fees=float(existing.get("fees") or 0.0),
+                    raw_payload=rewritten_payload,
+                )
+                if encode_trade_event_for_storage(rewritten).event_json == stored:
+                    return rewritten
         incoming_provenance = incoming_payload.get("fee_provenance")
         if (
             isinstance(incoming_provenance, Mapping)
@@ -1126,9 +1158,18 @@ def _safe_finite_decimal(value: Any) -> Decimal | None:
     return dec if dec.is_finite() else None
 
 
-def _assert_outer_event_matches_execution(event: Any, execution: Mapping[str, Any]) -> None:
+def _assert_outer_event_matches_execution(
+    event: Any,
+    execution: Mapping[str, Any],
+    *,
+    persisted: bool = False,
+) -> None:
     """Ensure outer event economic fields agree with embedded execution_input (and split allocations)."""
-    normalized = normalize_execution_input(execution)
+    normalized = (
+        normalize_persisted_execution_input(execution)
+        if persisted
+        else normalize_execution_input(execution)
+    )
     errors = list(normalized["errors"])
     errors.extend(execution.get("errors") or [])
     if errors:
@@ -1196,7 +1237,8 @@ def _assert_outer_event_matches_execution(event: Any, execution: Mapping[str, An
         raw_payload.get("futu_account_id"),
     ]
     if exec_broker == "富途":
-        outer_physical_candidates.append(raw_payload.get("acc_id"))
+        for key in ("trd_acc_id", "acc_id", "account_id", "trade_acc_id", "accID"):
+            outer_physical_candidates.append(raw_payload.get(key))
     for physical_val in outer_physical_candidates:
         physical_text = str(physical_val or "").strip()
         if physical_text and exec_physical and physical_text != exec_physical:
@@ -1207,12 +1249,20 @@ def _assert_outer_event_matches_execution(event: Any, execution: Mapping[str, An
         if env_text and exec_env and env_text != exec_env:
             raise ValueError("trade_execution_identity_conflict")
 
+    raw_account = str(raw_payload.get("account") or "").strip()
+    is_futu_physical_account_alias = bool(
+        exec_broker == "富途"
+        and raw_account
+        and exec_physical
+        and raw_account == exec_physical
+    )
     declared_accounts = {
         text
         for val in (
             outer_account,
             raw_payload.get("internal_account"),
-            raw_payload.get("account"),
+            raw_payload.get("account_label"),
+            None if is_futu_physical_account_alias else raw_account,
             exec_account_label,
         )
         for text in [str(val or "").strip().lower()]
@@ -1252,7 +1302,17 @@ def _assert_outer_event_matches_execution(event: Any, execution: Mapping[str, An
         except (TypeError, ValueError):
             raise ValueError("trade_execution_economic_conflict") from None
         if outer_time_int != int(exec_time_ms):
-            raise ValueError("trade_execution_economic_conflict")
+            audited_time_correction = False
+            if persisted:
+                time_prov = raw_payload.get("trade_time_correction_provenance")
+                if (
+                    isinstance(time_prov, Mapping)
+                    and time_prov.get("before_trade_time_ms") == int(exec_time_ms)
+                    and time_prov.get("after_trade_time_ms") == outer_time_int
+                ):
+                    audited_time_correction = True
+            if not audited_time_correction:
+                raise ValueError("trade_execution_economic_conflict")
 
     if outer_price is None or exec_price is None or outer_price != exec_price:
         raise ValueError("trade_execution_economic_conflict")
@@ -1311,11 +1371,52 @@ _ALL_INCOMING_FEE_PAYLOAD_KEYS = (
 )
 
 
+def _order_identity_was_enriched_after_freeze(stored_payload: Mapping[str, Any]) -> bool:
+    """Return True when audit provenance proves order_id was absent at initial fee freeze."""
+    stored_order_id = str(stored_payload.get("order_id") or "").strip()
+    if not stored_order_id:
+        return False
+    enrichments = stored_payload.get("execution_order_identity_enrichments")
+    if isinstance(enrichments, Sequence) and not isinstance(enrichments, (str, bytes)):
+        for entry in enrichments:
+            if not isinstance(entry, Mapping):
+                continue
+            changes = entry.get("changes")
+            if isinstance(changes, Mapping):
+                order_change = changes.get("order_id")
+                if (
+                    isinstance(order_change, Mapping)
+                    and not str(order_change.get("before") or "").strip()
+                    and str(order_change.get("after") or "").strip() == stored_order_id
+                ):
+                    return True
+    manual_prov = stored_payload.get("order_identity_provenance")
+    if isinstance(manual_prov, Mapping):
+        before_identity = manual_prov.get("before_identity")
+        if (
+            isinstance(before_identity, Mapping)
+            and not str(before_identity.get("order_id") or "").strip()
+        ):
+            return True
+    return False
+
+
+def _replay_should_strip_enriched_order_context(stored_payload: Mapping[str, Any]) -> bool:
+    stored_prov = stored_payload.get("fee_provenance")
+    return bool(
+        isinstance(stored_prov, Mapping)
+        and str(stored_prov.get("basis") or "").strip().lower() == "missing"
+        and str(stored_prov.get("reason") or "").strip() == "actual_fee_evidence_not_admitted"
+        and _order_identity_was_enriched_after_freeze(stored_payload)
+    )
+
+
 def _with_incoming_fee_inputs(
     target: TradeEvent,
     source: TradeEvent,
     *,
     preserve_stored_order_context: bool,
+    strip_enriched_order_context: bool = False,
 ) -> TradeEvent:
     """Apply source's fee inputs onto a stored leg for canonical first-write fee replay."""
     payload = dict(target.raw_payload or {})
@@ -1325,7 +1426,9 @@ def _with_incoming_fee_inputs(
     for key in _ALL_INCOMING_FEE_PAYLOAD_KEYS:
         if key in source_payload:
             payload[key] = copy.deepcopy(source_payload[key])
-    if not preserve_stored_order_context and source_payload.get("order_id") not in (None, ""):
+    if strip_enriched_order_context:
+        payload.pop("order_id", None)
+    elif not preserve_stored_order_context and source_payload.get("order_id") not in (None, ""):
         payload["order_id"] = source_payload["order_id"]
     return replace(target, fees=source.fees, raw_payload=payload)
 
@@ -1383,15 +1486,32 @@ def _frozen_fee_evidence_matches(
         sto_diag = sto_prov.get("candidate_diagnostics")
         if sto_diag is not None:
             return exp_diag == sto_diag
-        if exp_diag is not None:
+        inc_raw_cands, inc_raw_present, inc_raw_prob = _raw_actual_fee_candidates(incoming_raw)
+        incoming_explicit_actual = bool(
+            exp_diag is not None
+            or inc_raw_present
+            or inc_raw_prob is not None
+            or (
+                isinstance(incoming_provenance, Mapping)
+                and str(incoming_provenance.get("basis") or "").strip().lower() == "actual"
+            )
+        )
+        if incoming_explicit_actual:
             sto_raw_cands, sto_raw_present, sto_raw_prob = _raw_actual_fee_candidates(stored_raw)
-            if sto_raw_present:
-                inc_raw_cands, inc_raw_present, inc_raw_prob = _raw_actual_fee_candidates(incoming_raw)
-                return (inc_raw_cands, inc_raw_present, inc_raw_prob) == (
+            if not sto_raw_present or sto_raw_prob is not None:
+                return False
+            sto_raw_diag = [
+                {"source": label, "amount": format(amount, "f")}
+                for _priority, label, amount, _source in sorted(
                     sto_raw_cands,
-                    sto_raw_present,
-                    sto_raw_prob,
+                    key=lambda item: (item[1], item[2]),
                 )
+            ]
+            return exp_diag == sto_raw_diag and (inc_raw_cands, inc_raw_present, inc_raw_prob) == (
+                sto_raw_cands,
+                sto_raw_present,
+                sto_raw_prob,
+            )
         return True
     if exp_basis == "estimated":
         exp_amt = _safe_finite_decimal(exp_prov.get("amount"))
@@ -1459,6 +1579,7 @@ def _assert_standard_execution_replay_fee_matches(
             stored_event,
             incoming_canonical,
             preserve_stored_order_context=preserve_order,
+            strip_enriched_order_context=_replay_should_strip_enriched_order_context(stored_payload),
         )
         expected_event = _freeze_new_event_fee(candidate, frozen_at_ms=frozen_at_ms)
         if not _frozen_fee_evidence_matches(
@@ -1482,6 +1603,7 @@ def _assert_standard_execution_replay_fee_matches(
             leg,
             incoming_canonical,
             preserve_stored_order_context=not str((leg.raw_payload or {}).get("order_id") or "").strip(),
+            strip_enriched_order_context=_replay_should_strip_enriched_order_context(leg.raw_payload or {}),
         )
         for leg in stored_group
     ]
@@ -1563,6 +1685,10 @@ def _verify_standard_execution_replay_rows(
         raise ValueError("trade_execution_split_incomplete")
     if sum(Decimal(str(row["contracts"])) for row in existing_rows) != Decimal(execution["quantity"]):
         raise ValueError("trade_execution_split_incomplete")
+    for row in existing_rows:
+        stored = (row.get("raw_payload") or {}).get("execution_input")
+        if isinstance(stored, dict):
+            _assert_outer_event_matches_execution(_canonical_storage_event(row), stored, persisted=True)
     incoming_outer_order_id = str(
         getattr(event, "order_id", None) or raw_payload.get("order_id") or ""
     ).strip()
@@ -1865,7 +1991,7 @@ def persist_trade_event_objects_atomically(
         _assert_execution_allocation_groups_complete(
             storage_events,
             existing_by_id=existing_by_id,
-            allow_existing_single_child_replay=False,
+            allow_existing_single_child_replay=True,
         )
         if _ENFORCE_RETIRED_COMBO_ADJUST_ADMISSION.get():
             has_new_adjust = any(
@@ -2281,6 +2407,10 @@ def reconcile_normalized_execution_order_identity(repo: Any, deal: Any) -> list[
         if (not ledger_execution_event_set_is_complete(rows)
                 or sum(Decimal(str(row["contracts"])) for row in rows) != Decimal(execution["quantity"])):
             raise ValueError("trade_execution_split_incomplete")
+        for row in rows:
+            stored = (row.get("raw_payload") or {}).get("execution_input")
+            if isinstance(stored, dict):
+                _assert_outer_event_matches_execution(_canonical_storage_event(row), stored, persisted=True)
         return _enrich_execution_order_identity(sqlite_repo, rows, execution, conn=conn)
 
     return with_sqlite_repo_transaction(repo, _run, require_projection_publication=True)

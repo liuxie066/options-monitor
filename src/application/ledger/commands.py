@@ -8,6 +8,7 @@ import json
 from typing import Any
 from zoneinfo import ZoneInfo
 
+from domain.domain.ledger.events import lot_id_for_open_event
 from domain.domain.ledger.position_fields import (
     _UNSET,
     EXPIRE_AUTO_CLOSE,
@@ -269,8 +270,30 @@ def _authoritative_open_fields_from_stored_event(
     fallback_fields: dict[str, Any],
 ) -> dict[str, Any]:
     fields = dict(fallback_fields)
+    stored_ck = getattr(stored_event, "contract_key", None)
+    if stored_ck is not None:
+        if str(stored_ck.account or "").strip():
+            fields["account"] = str(stored_ck.account).strip()
+        if str(stored_ck.broker or "").strip():
+            fields["broker"] = str(stored_ck.broker).strip()
+        if str(stored_ck.underlying_symbol or "").strip():
+            fields["symbol"] = str(stored_ck.underlying_symbol).strip()
+        if str(stored_ck.option_type or "").strip():
+            fields["option_type"] = str(stored_ck.option_type).strip()
+        if stored_ck.strike is not None:
+            fields["strike"] = float(stored_ck.strike)
+    if getattr(stored_event, "position_side", None):
+        fields["side"] = str(stored_event.position_side)
+    if getattr(stored_event, "currency", None):
+        fields["currency"] = str(stored_event.currency)
+    if getattr(stored_event, "multiplier", None) is not None:
+        fields["multiplier"] = int(stored_event.multiplier)
+    if getattr(stored_event, "event_time_ms", None):
+        fields["opened_at"] = int(stored_event.event_time_ms)
     fields["premium"] = float(stored_event.price)
     fields["contracts"] = int(stored_event.contracts)
+    if "contracts_open" in fields and int(fields.get("contracts_closed") or 0) == 0:
+        fields["contracts_open"] = int(stored_event.contracts)
     raw_payload = stored_event.raw_payload if isinstance(stored_event.raw_payload, dict) else {}
     snapshot = raw_payload.get("strategy_snapshot")
     if isinstance(snapshot, dict) and snapshot:
@@ -302,6 +325,11 @@ def persist_trade_open_event_with_ledger(
                 if refreshed_row is not None
                 else verified_existing
             )
+            authoritative_lot_id = lot_id_for_open_event(authoritative_event)
+            authoritative_preflight_event = replace(
+                authoritative_event,
+                lot_id=authoritative_lot_id,
+            )
             authoritative_fields = _authoritative_open_fields_from_stored_event(
                 authoritative_event,
                 fallback_fields=fields,
@@ -309,21 +337,23 @@ def persist_trade_open_event_with_ledger(
             result_obj = _ledger_write_result_from_any(
                 result,
                 event_id=authoritative_event.event_id,
-                lot_id=authoritative_event.lot_id or event.lot_id,
+                lot_id=authoritative_lot_id,
             )
             return OpenLedgerResult(
                 result=result_obj,
                 fields=authoritative_fields,
                 ledger_preflight=_duplicate_open_preflight(
-                    event=event,
+                    event=authoritative_preflight_event,
                     result=result_obj.to_dict(),
                 ),
                 duplicate_checked_before_write=True,
             )
+        verified_lot_id = lot_id_for_open_event(verified_existing)
+        verified_preflight_event = replace(verified_existing, lot_id=verified_lot_id)
         duplicate_result = _existing_open_event_result(
             repo,
             event_id=verified_existing.event_id,
-            lot_id=verified_existing.lot_id or event.lot_id,
+            lot_id=verified_lot_id,
         )
         assert duplicate_result is not None
         authoritative_fields = _authoritative_open_fields_from_stored_event(
@@ -333,7 +363,10 @@ def persist_trade_open_event_with_ledger(
         return OpenLedgerResult(
             result=LedgerWriteResult.from_payload(duplicate_result),
             fields=authoritative_fields,
-            ledger_preflight=_duplicate_open_preflight(event=event, result=duplicate_result),
+            ledger_preflight=_duplicate_open_preflight(
+                event=verified_preflight_event,
+                result=duplicate_result,
+            ),
             duplicate_checked_before_write=True,
         )
 
