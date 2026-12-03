@@ -30,6 +30,7 @@ from domain.domain.ledger.position_fields import (
     strip_retired_strategy_metadata,
 )
 from domain.domain.wheel.projection import (
+    STRATEGY_METADATA_KEYS,
     lot_strategy_metadata_from_trade_events,
     merge_lot_strategy_metadata,
 )
@@ -471,6 +472,157 @@ _FUTU_PHYSICAL_ACCOUNT_KEYS = (
     "accID",
 )
 
+_OPEND_ORDER_EVIDENCE_SCHEMA = "opend_order_evidence.v1"
+_VALID_OPEND_EVIDENCE_CLASSIFICATIONS = frozenset(
+    {"single_order", "contract_lineage", "multi_order_aggregate", "opend_price_override"}
+)
+
+_COMBO_RELATION_SEMANTIC_FIELDS = (
+    "strategy",
+    "strategy_group_id",
+    "leg_role",
+    "yield_enhancement_mode",
+    "pair_intent_id",
+)
+
+
+def _physical_account_from_futu_event_id(event_id: Any) -> str:
+    text = str(event_id or "").strip()
+    if not text:
+        return ""
+    parts = text.split(":")
+    if len(parts) >= 4 and parts[0] == "futu" and parts[2].isdigit():
+        return parts[2]
+    return ""
+
+
+def futu_physical_account_ids_from_raw(
+    raw_map: Mapping[str, Any] | None,
+    *,
+    ref_map: Mapping[str, Any] | None = None,
+    event_id: Any = "",
+    internal_accounts: Sequence[Any] = (),
+    include_event_id: bool = False,
+) -> set[str]:
+    """Collect all explicit physical broker account identifiers present on a Futu event."""
+    raw = raw_map if isinstance(raw_map, Mapping) else {}
+    if ref_map is None:
+        execution = raw.get("execution_input")
+        exec_map = execution if isinstance(execution, Mapping) else {}
+        ref_val = exec_map.get("broker_account_ref")
+        ref_map = ref_val if isinstance(ref_val, Mapping) else {}
+    normalized_internals = {
+        str(val or "").strip().lower()
+        for val in internal_accounts
+        if str(val or "").strip()
+    }
+    ids = {
+        text
+        for val in (
+            ref_map.get("external_account_id"),
+            raw.get("external_account_id"),
+            *(raw.get(key) for key in _FUTU_PHYSICAL_ACCOUNT_KEYS),
+        )
+        for text in [str(val or "").strip()]
+        if text
+    }
+    raw_account = str(raw.get("account") or "").strip()
+    if raw_account and raw_account.isdigit() and raw_account.lower() not in normalized_internals:
+        ids.add(raw_account)
+    if include_event_id:
+        event_physical = _physical_account_from_futu_event_id(event_id)
+        if event_physical:
+            ids.add(event_physical)
+    return ids
+
+
+def validate_opend_trade_time_evidence(
+    *,
+    event_id: Any,
+    raw_payload: Mapping[str, Any] | None,
+    expected_contracts: Decimal | None,
+    internal_account: str = "",
+    require_event_physical_account: bool = False,
+) -> tuple[int, list[str], int]:
+    """Validate stored opend_order_evidence.v1 and bind every order to the event's physical account."""
+    raw = raw_payload if isinstance(raw_payload, Mapping) else {}
+    evidence = raw.get("opend_order_evidence")
+    if not isinstance(evidence, Mapping):
+        raise ValueError("trade time correction requires stored OpenD order evidence")
+    if str(evidence.get("provider") or "").strip().lower() != "opend":
+        raise ValueError("trade time correction evidence provider must be OpenD")
+    if str(evidence.get("schema_version") or "").strip() != _OPEND_ORDER_EVIDENCE_SCHEMA:
+        raise ValueError("trade time correction requires opend_order_evidence.v1")
+    orders = evidence.get("orders")
+    if not isinstance(orders, list) or not orders:
+        raise ValueError("trade time correction requires at least one OpenD order")
+    classification = str(evidence.get("classification") or "").strip()
+    if classification in {"single_order", "contract_lineage"} and len(orders) != 1:
+        raise ValueError("single-order OpenD evidence must contain exactly one order")
+    if classification == "multi_order_aggregate" and len(orders) < 2:
+        raise ValueError("multi_order_aggregate OpenD evidence must contain multiple orders")
+    if classification not in _VALID_OPEND_EVIDENCE_CLASSIFICATIONS:
+        raise ValueError("trade time correction OpenD evidence classification is unsupported")
+
+    event_physical_ids = futu_physical_account_ids_from_raw(
+        raw,
+        event_id=event_id,
+        internal_accounts=(internal_account, raw.get("internal_account")),
+        include_event_id=True,
+    )
+    if len(event_physical_ids) > 1:
+        raise ValueError("trade time correction event physical account is conflicting")
+    if require_event_physical_account and not event_physical_ids:
+        raise ValueError("trade time correction requires event physical account identity")
+    expected_physical_account = next(iter(event_physical_ids), "")
+
+    order_ids: list[str] = []
+    order_accounts: set[str] = set()
+    trade_times: list[int] = []
+    quantity = 0
+    for order in orders:
+        if not isinstance(order, Mapping):
+            raise ValueError("trade time correction OpenD order must be an object")
+        order_id = str(order.get("order_id") or "").strip()
+        futu_account_id = str(order.get("futu_account_id") or "").strip()
+        raw_time = order.get("trade_time_ms")
+        raw_quantity = order.get("quantity")
+        if not order_id or not futu_account_id:
+            raise ValueError("trade time correction OpenD order identity is incomplete")
+        order_physical_ids = {
+            text
+            for val in (
+                futu_account_id,
+                order.get("external_account_id"),
+                *(order.get(key) for key in _FUTU_PHYSICAL_ACCOUNT_KEYS),
+            )
+            for text in [str(val or "").strip()]
+            if text
+        }
+        if len(order_physical_ids) != 1:
+            raise ValueError("trade time correction OpenD order account identity is conflicting")
+        order_physical = next(iter(order_physical_ids))
+        if expected_physical_account and order_physical != expected_physical_account:
+            raise ValueError("trade time correction OpenD order account does not match the event")
+        order_accounts.add(order_physical)
+        if type(raw_time) is not int or raw_time <= 0:
+            raise ValueError("trade time correction OpenD order time is invalid")
+        if type(raw_quantity) is not int or raw_quantity <= 0:
+            raise ValueError("trade time correction OpenD order quantity is invalid")
+        order_ids.append(order_id)
+        trade_times.append(raw_time)
+        quantity += raw_quantity
+    if len(order_accounts) != 1:
+        raise ValueError("trade time correction OpenD order accounts must match")
+    if len(order_ids) != len(set(order_ids)):
+        raise ValueError("trade time correction OpenD order ids must be unique")
+    if expected_contracts is None or Decimal(quantity) != expected_contracts:
+        raise ValueError("trade time correction OpenD quantity does not match the event")
+    observed_at_ms = evidence.get("observed_at_ms")
+    if type(observed_at_ms) is not int or observed_at_ms <= 0:
+        raise ValueError("trade time correction OpenD observation time is invalid")
+    return min(trade_times), sorted(order_ids), observed_at_ms
+
 
 def is_futu_physical_account_alias(
     *,
@@ -493,7 +645,8 @@ def execution_event_set_is_complete(rows: Sequence[Mapping[str, Any]]) -> bool:
     """Check execution set completeness with unified Futu physical-account alias semantics."""
     if not rows:
         return False
-    normalized_rows: list[dict[str, Any]] = []
+    group_physical_ids: set[str] = set()
+    prepared_rows: list[tuple[dict[str, Any], Mapping[str, Any], Any, str]] = []
     for row in rows:
         row_dict = dict(row)
         raw = row_dict.get("raw_payload")
@@ -510,65 +663,141 @@ def execution_event_set_is_complete(rows: Sequence[Mapping[str, Any]]) -> bool:
             or contract_map.get("broker")
             or raw_map.get("broker")
         )
-        exec_physical = str(
-            ref_map.get("external_account_id")
-            or raw_map.get("futu_account_id")
-            or ""
-        ).strip()
         if normalize_broker(broker) == "富途":
-            row_physical_ids = {
+            row_physical_ids = futu_physical_account_ids_from_raw(
+                raw_map,
+                ref_map=ref_map,
+                event_id=row_dict.get("event_id"),
+                internal_accounts=(
+                    row_dict.get("account"),
+                    contract_map.get("account"),
+                    raw_map.get("internal_account"),
+                ),
+                include_event_id=True,
+            )
+            if len(row_physical_ids) > 1:
+                return False
+            group_physical_ids.update(row_physical_ids)
+            if len(group_physical_ids) > 1:
+                return False
+            exec_physical = str(
+                ref_map.get("external_account_id")
+                or raw_map.get("futu_account_id")
+                or (next(iter(row_physical_ids)) if len(row_physical_ids) == 1 else "")
+            ).strip()
+        else:
+            non_futu_physical_ids = {
                 text
                 for val in (
                     ref_map.get("external_account_id"),
-                    *(raw_map.get(key) for key in _FUTU_PHYSICAL_ACCOUNT_KEYS),
+                    raw_map.get("external_account_id"),
                 )
                 for text in [str(val or "").strip()]
                 if text
             }
-            if len(row_physical_ids) <= 1 and is_futu_physical_account_alias(
-                broker=broker,
-                raw_account=raw_map.get("account"),
-                physical_account_id=exec_physical,
-            ):
-                copied_raw = dict(raw_map)
-                copied_raw.pop("account", None)
-                copied_raw.setdefault("futu_account_id", exec_physical)
-                row_dict["raw_payload"] = copied_raw
+            if len(non_futu_physical_ids) > 1:
+                return False
+            group_physical_ids.update(non_futu_physical_ids)
+            if len(group_physical_ids) > 1:
+                return False
+            exec_physical = ""
+        prepared_rows.append((row_dict, raw_map, broker, exec_physical))
+
+    normalized_rows: list[dict[str, Any]] = []
+    for row_dict, raw_map, broker, exec_physical in prepared_rows:
+        if is_futu_physical_account_alias(
+            broker=broker,
+            raw_account=raw_map.get("account"),
+            physical_account_id=exec_physical,
+        ):
+            copied_raw = dict(raw_map)
+            copied_raw.pop("account", None)
+            copied_raw.setdefault("futu_account_id", exec_physical)
+            row_dict["raw_payload"] = copied_raw
         normalized_rows.append(row_dict)
     return ledger_execution_event_set_is_complete(normalized_rows)
 
 
-def _retired_combo_attribution_signature(
+def _normalize_combo_relation_field(field: str, value: Any) -> str:
+    text = str(value or "").strip()
+    if not text:
+        return ""
+    if field in {"strategy", "leg_role", "yield_enhancement_mode"}:
+        return text.lower()
+    return text
+
+
+def _effective_combo_relation_fields(
     state: Mapping[str, Any] | None,
-) -> tuple[tuple[str, str, str, str], tuple[str, str, str, str]]:
+) -> dict[str, str]:
     mapping = state if isinstance(state, Mapping) else {}
     normalized = strategy_metadata_fields_from_payload(dict(mapping), include_legacy=True)
-    effective = (
-        str(normalized.get("strategy") or "").strip().lower(),
-        str(normalized.get("leg_role") or "").strip().lower(),
-        str(normalized.get("strategy_group_id") or "").strip(),
-        str(normalized.get("yield_enhancement_mode") or "").strip().lower(),
-    )
-    snap = mapping.get("strategy_snapshot") if isinstance(mapping.get("strategy_snapshot"), Mapping) else {}
-    snap_sig = (
-        str(snap.get("strategy") or "").strip().lower(),
-        str(snap.get("leg_role") or "").strip().lower(),
-        str(snap.get("strategy_group_id") or "").strip(),
-        str(snap.get("yield_enhancement_mode") or "").strip().lower(),
-    )
-    return effective, snap_sig
+    pair_intent_id = _normalize_combo_relation_field("pair_intent_id", mapping.get("pair_intent_id"))
+    if not pair_intent_id:
+        for snap_key in _RETIRED_COMBO_SNAPSHOT_KEYS:
+            snap = mapping.get(snap_key)
+            if isinstance(snap, Mapping):
+                candidate = _normalize_combo_relation_field("pair_intent_id", snap.get("pair_intent_id"))
+                if candidate:
+                    pair_intent_id = candidate
+                    break
+    return {
+        "strategy": _normalize_combo_relation_field("strategy", normalized.get("strategy")),
+        "strategy_group_id": _normalize_combo_relation_field("strategy_group_id", normalized.get("strategy_group_id")),
+        "leg_role": _normalize_combo_relation_field("leg_role", normalized.get("leg_role")),
+        "yield_enhancement_mode": _normalize_combo_relation_field(
+            "yield_enhancement_mode",
+            normalized.get("yield_enhancement_mode"),
+        ),
+        "pair_intent_id": pair_intent_id,
+    }
+
+
+def _snapshot_combo_relation_values(
+    state: Mapping[str, Any] | None,
+) -> dict[str, set[str]]:
+    mapping = state if isinstance(state, Mapping) else {}
+    out: dict[str, set[str]] = {field: set() for field in _COMBO_RELATION_SEMANTIC_FIELDS}
+    for snap_key in _RETIRED_COMBO_SNAPSHOT_KEYS:
+        snap = mapping.get(snap_key)
+        if not isinstance(snap, Mapping):
+            continue
+        for field in _COMBO_RELATION_SEMANTIC_FIELDS:
+            val = _normalize_combo_relation_field(field, snap.get(field))
+            if val:
+                out[field].add(val)
+    return out
 
 
 def retired_combo_attribution_transition_forbidden(
     before_state: Mapping[str, Any] | None,
     after_state: Mapping[str, Any] | None,
 ) -> bool:
-    """Return True when a transition newly forms or rebinds retired combo attribution."""
-    if not payload_has_retired_combo_attribution(after_state):
-        return False
-    if not payload_has_retired_combo_attribution(before_state):
-        return True
-    return _retired_combo_attribution_signature(after_state) != _retired_combo_attribution_signature(before_state)
+    """Return True when a transition newly forms or rebinds retired combo attribution.
+
+    For non-retired lots, any transition that newly introduces retired combo attribution
+    is forbidden. For existing historical combo lots, each semantic relation field
+    (strategy, strategy_group_id, leg_role, yield_enhancement_mode, pair_intent_id)
+    may only preserve its authoritative pre-change value or be explicitly cleared;
+    replacing or injecting any different non-empty value (including multi-field
+    replacements or snapshot-only mutations) is forbidden.
+    """
+    before_retired = payload_has_retired_combo_attribution(before_state)
+    after_retired = payload_has_retired_combo_attribution(after_state)
+    if not before_retired:
+        return after_retired
+    before_fields = _effective_combo_relation_fields(before_state)
+    after_fields = _effective_combo_relation_fields(after_state)
+    for field in _COMBO_RELATION_SEMANTIC_FIELDS:
+        after_val = after_fields[field]
+        if after_val and after_val != before_fields[field]:
+            return True
+    after_snap_values = _snapshot_combo_relation_values(after_state)
+    for field in _COMBO_RELATION_SEMANTIC_FIELDS:
+        for snap_val in after_snap_values[field]:
+            if snap_val != before_fields[field]:
+                return True
+    return False
 
 
 def reject_newly_formed_retired_combo_attribution(

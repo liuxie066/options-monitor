@@ -3,7 +3,11 @@ from __future__ import annotations
 
 from domain.domain.trade_execution import execution_event_action
 from src.application.trades.workflows import recorded_trade_operations
-from src.application.ledger.api import open_option_execution_preview_repo, verify_trade_receipt_projection
+from src.application.ledger.api import (
+    open_option_execution_preview_repo,
+    verify_normalized_execution_replay,
+    verify_trade_receipt_projection,
+)
 
 import argparse
 from collections import Counter
@@ -419,6 +423,7 @@ def _readback_trade_receipt_result(*, repo: Any, deal: Any,
                                       or diagnostics.get("notification_authority") == "lifecycle_outbox"):
                 # Pure lifecycle closes retain their durable receipt owner.
                 raise ValueError("lifecycle result requires lifecycle readback")
+            verify_normalized_execution_replay(deal, complete, ledger_rows=events)
             verify_trade_receipt_projection(evidence)
             diagnostics.update(retryable=False, verification_pending=False, recovered_from_ledger=True)
             return {**result, "status": "applied", "action": action, "reason": f"applied_{action}",
@@ -2032,14 +2037,23 @@ def _reconcile_source_completion(
                             or (row.get("claim_id") and int(row.get("claim_until_ms") or 0) > int(time.time() * 1000))):
                         reason = "inbox_claim_or_review_pending"
                         break
+                    verified_complete: list[dict[str, Any]] = []
                     if action["reason"] == "ledger_event_already_recorded":
-                        proven = bool(completed_ledger_execution_events(repo.list_trade_events(), deal))
+                        ledger_events = list(repo.list_trade_events())
+                        verified_complete = completed_ledger_execution_events(ledger_events, deal)
+                        if verified_complete:
+                            verify_normalized_execution_replay(
+                                deal,
+                                verified_complete,
+                                ledger_rows=ledger_events,
+                            )
+                        proven = bool(verified_complete)
                     else:
                         proven = reconciled_source_matches_deal(action, deal)
                     if not proven:
                         reason = "inbox_economic_evidence_unproven"
                         break
-                    matches.append((row, deal))
+                    matches.append((row, deal, verified_complete))
                 except Exception as exc:
                     row_evidence_error = True
                     deferred.append({"deal_id": key, "reason": "inbox_row_evidence_error",
@@ -2051,7 +2065,7 @@ def _reconcile_source_completion(
             # The repo lock prevents new economic claims while each Inbox observation is checked.
             try:
                 if apply_changes:
-                    for row, deal in matches:
+                    for row, deal, verified_complete in matches:
                         result = {
                             "status": "applied", "reason": action["reason"],
                             "account": deal.internal_account, "deal_id": deal.deal_id,
@@ -2063,7 +2077,7 @@ def _reconcile_source_completion(
                             }},
                         }
                         if action["reason"] == "ledger_event_already_recorded":
-                            complete = completed_ledger_execution_events(repo.list_trade_events(), deal)
+                            complete = verified_complete
                             # Reconciliation proof must survive order metadata enrichment.
                             # Identity/quantity live on the operation; mutable source evidence
                             # is revalidated above rather than frozen into this retry result.
