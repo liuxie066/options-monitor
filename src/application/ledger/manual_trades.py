@@ -737,8 +737,14 @@ def _build_manual_adjust_event(
     _reject_retired_combo_yield_manual_write(
         action="manual adjust",
         strategy=strategy,
+        leg_role=leg_role,
         strategy_group_id=strategy_group_id,
         strategy_snapshot=strategy_snapshot,
+        existing_strategy_group_id=(
+            (current_fields or fields or {}).get("strategy_group_id")
+            if isinstance(current_fields or fields, dict)
+            else None
+        ),
     )
     fields = assert_position_lot_target_matches_current_state(
         repo,

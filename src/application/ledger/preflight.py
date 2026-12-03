@@ -845,6 +845,7 @@ def _build_lot_adjust_preflight_candidate(
     reject_retired_combo_yield_manual_write(
         action="manual adjust",
         strategy=strategy,
+        leg_role=leg_role,
         strategy_group_id=strategy_group_id,
         strategy_snapshot=strategy_snapshot,
     )
@@ -852,6 +853,14 @@ def _build_lot_adjust_preflight_candidate(
         raise LedgerPreflightError("record_id_required", f"{operation_label} ledger preflight requires record_id")
 
     current_fields = _current_record_fields(repo, lot_id=resolved_lot_id)
+    reject_retired_combo_yield_manual_write(
+        action="manual adjust",
+        strategy=strategy,
+        leg_role=leg_role,
+        strategy_group_id=strategy_group_id,
+        strategy_snapshot=strategy_snapshot,
+        existing_strategy_group_id=current_fields.get("strategy_group_id"),
+    )
     if fields is not None:
         _assert_fields_match_current(
             lot_id=resolved_lot_id,

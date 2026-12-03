@@ -12,7 +12,9 @@ from .writer_decision import (
 )
 
 from .writer_trade_events import (
+    _canonical_storage_event,
     _trade_event_from_normalized_deal,
+    _verify_existing_normalized_open_replay_in_repo,
     persist_normalized_trade_events_atomically,
     persist_trade_event,
     persist_trade_event_object,

@@ -382,7 +382,139 @@ def test_manual_open_and_adjust_preview_match_commit_retired_combo_admission(tmp
             api.record_manual_position_adjust(repo, lot_id=lot_id, **bad_adjust)
 
 
-@pytest.mark.parametrize("metadata", [None, {"strategy_group_id": "ordinary", "leg_role": "funding_put"}])
+def test_r3_2_manual_adjust_and_open_reject_retired_leg_role_only_across_preview_commit_and_batch(
+    tmp_path,
+) -> None:
+    """R3-2: leg_role-only retired combo roles and yield_enhancement_mode are rejected in preview, commit, and batch."""
+    from src.application.ledger.preflight import preflight_manual_adjust
+
+    repo = _repo(tmp_path, "empty_off")
+    put_lot_id = api.record_manual_position_open(repo, **_input("r3-2-put-open")).result.lot_id
+    call_lot_id = api.record_manual_position_open(
+        repo, **_input("r3-2-call-open", option_type="call", side="long", strike=110)
+    ).result.lot_id
+    assert put_lot_id and call_lot_id
+    before = _snapshot(repo)
+
+    for bad_role in (
+        "funding_put",
+        "enhancement_put",
+        "yield_enhancement_put",
+        "participation_call",
+        "enhancement_call",
+        "long_call",
+        "upside_call",
+        "convexity_call",
+        "long_put",
+        "short_call",
+    ):
+        for bad_kwargs in (
+            {"leg_role": bad_role},
+            {"strategy_snapshot": {"leg_role": bad_role}},
+        ):
+            with pytest.raises(ValueError, match="combo_yield has been retired"):
+                api.preview_manual_position_adjust(
+                    repo,
+                    lot_id=put_lot_id,
+                    contracts=None,
+                    strike=None,
+                    expiration_ymd=None,
+                    premium_per_share=None,
+                    opened_at_ms=None,
+                    **bad_kwargs,
+                )
+            with pytest.raises(ValueError, match="combo_yield has been retired"):
+                preflight_manual_adjust(
+                    repo,
+                    lot_id=put_lot_id,
+                    contracts=None,
+                    strike=None,
+                    expiration_ymd=None,
+                    premium_per_share=None,
+                    opened_at_ms=None,
+                    **bad_kwargs,
+                )
+            with pytest.raises(ValueError, match="combo_yield has been retired"):
+                api.record_manual_position_adjust(repo, lot_id=put_lot_id, **bad_kwargs)
+        # Mixed batch: valid economic adjust on call_lot + retired leg_role on put_lot must fail with zero writes.
+        with pytest.raises(ValueError, match="combo_yield has been retired"):
+            api.record_manual_position_adjustments(
+                repo,
+                [
+                    {"record_id": call_lot_id, "premium_per_share": 2.25},
+                    {"record_id": put_lot_id, "leg_role": bad_role},
+                ],
+            )
+
+    # leg_role="sell_put" combined with a strategy_group_id is also classified as combo_yield by strategy_policy.
+    with pytest.raises(ValueError, match="combo_yield has been retired"):
+        api.preview_manual_position_adjust(
+            repo,
+            lot_id=put_lot_id,
+            contracts=None,
+            strike=None,
+            expiration_ymd=None,
+            premium_per_share=None,
+            opened_at_ms=None,
+            leg_role="sell_put",
+            strategy_group_id="custom-group-1",
+        )
+    with pytest.raises(ValueError, match="combo_yield has been retired"):
+        api.record_manual_position_adjust(
+            repo,
+            lot_id=put_lot_id,
+            leg_role="sell_put",
+            strategy_group_id="custom-group-1",
+        )
+
+    # Manual adjust with yield_enhancement_mode in strategy_snapshot is also rejected in preview & commit.
+    with pytest.raises(ValueError, match="combo_yield has been retired"):
+        api.preview_manual_position_adjust(
+            repo,
+            lot_id=put_lot_id,
+            contracts=None,
+            strike=None,
+            expiration_ymd=None,
+            premium_per_share=None,
+            opened_at_ms=None,
+            strategy_snapshot={"yield_enhancement_mode": "income_upside_enhancement"},
+        )
+    with pytest.raises(ValueError, match="combo_yield has been retired"):
+        api.record_manual_position_adjust(
+            repo,
+            lot_id=put_lot_id,
+            strategy_snapshot={"yield_enhancement_mode": "income_upside_enhancement"},
+        )
+
+    # Manual open with retired leg_role-only in strategy_snapshot is also rejected.
+    for bad_snap in (
+        {"leg_role": "funding_put"},
+        {"leg_role": "upside_call"},
+    ):
+        req = _input("r3-2-bad-open", strategy_snapshot=bad_snap)
+        with pytest.raises(ValueError, match="combo_yield has been retired"):
+            api.preview_manual_position_open(repo, **req)
+        with pytest.raises(ValueError, match="combo_yield has been retired"):
+            api.record_manual_position_open(repo, **req)
+
+    assert _snapshot(repo) == before
+
+    # Ordinary non-combo adjust (e.g. economic correction) remains permitted.
+    ok_res = api.record_manual_position_adjust(repo, lot_id=put_lot_id, premium_per_share=2.0)
+    assert ok_res.result.created is True
+
+    # Economic correction on a pre-existing historical combo lot (without modifying role/strategy) remains permitted.
+    hist_combo_event = _event(_input("r3-2-hist-combo", strategy_snapshot=_combo("funding_put", True)))
+    persist_trade_event_object(repo, hist_combo_event)
+    hist_econ_adj = api.record_manual_position_adjust(
+        repo,
+        lot_id=hist_combo_event.lot_id,
+        premium_per_share=1.75,
+    )
+    assert hist_econ_adj.result.created is True
+
+
+@pytest.mark.parametrize("metadata", [None, {"strategy_group_id": "ordinary", "leg_role": "short_put"}])
 def test_nonmember_open_keeps_tail(tmp_path, metadata):
     _assert_admission(_repo(tmp_path), _input(strategy_snapshot=metadata), True, ordinary_tail=True)
 

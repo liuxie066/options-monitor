@@ -112,7 +112,9 @@ from src.application.ledger.results import (
     TradeEventInterventionLedgerResult,
 )
 from src.application.ledger.writer import (
+    _canonical_storage_event,
     _trade_event_from_normalized_deal,
+    _verify_existing_normalized_open_replay_in_repo,
     accept_option_close_evidence_atomically,
     record_zero_price_option_close_atomically,
     advance_lifecycle_case_state_atomically,
@@ -284,13 +286,44 @@ def persist_trade_open_event_with_ledger(
     persist_trade_event_fn: Any,
 ) -> OpenLedgerResult:
     resolved_deal, fields, event = _trade_open_ledger_inputs(deal)
-    existing_row = _existing_open_event_row(repo, event_id=event.event_id)
-    if existing_row is not None:
-        verified_existing = verify_existing_normalized_open_replay(resolved_deal, existing_row)
+    replay_deal = replace(deal, trade_time_ms=event.event_time_ms)
+    verified_replay = _verify_existing_normalized_open_replay_in_repo(
+        repo,
+        replay_deal,
+        event_id=event.event_id,
+    )
+    if verified_replay is not None:
+        verified_existing, needs_order_enrichment = verified_replay
+        if needs_order_enrichment:
+            result = persist_trade_event_fn(repo, resolved_deal)
+            refreshed_row = _existing_open_event_row(repo, event_id=verified_existing.event_id)
+            authoritative_event = (
+                _canonical_storage_event(refreshed_row)
+                if refreshed_row is not None
+                else verified_existing
+            )
+            authoritative_fields = _authoritative_open_fields_from_stored_event(
+                authoritative_event,
+                fallback_fields=fields,
+            )
+            result_obj = _ledger_write_result_from_any(
+                result,
+                event_id=authoritative_event.event_id,
+                lot_id=authoritative_event.lot_id or event.lot_id,
+            )
+            return OpenLedgerResult(
+                result=result_obj,
+                fields=authoritative_fields,
+                ledger_preflight=_duplicate_open_preflight(
+                    event=event,
+                    result=result_obj.to_dict(),
+                ),
+                duplicate_checked_before_write=True,
+            )
         duplicate_result = _existing_open_event_result(
             repo,
-            event_id=event.event_id,
-            lot_id=event.lot_id,
+            event_id=verified_existing.event_id,
+            lot_id=verified_existing.lot_id or event.lot_id,
         )
         assert duplicate_result is not None
         authoritative_fields = _authoritative_open_fields_from_stored_event(
@@ -2009,6 +2042,7 @@ def preview_manual_position_adjust(
     reject_retired_combo_yield_manual_write(
         action="manual adjust",
         strategy=strategy,
+        leg_role=leg_role,
         strategy_group_id=strategy_group_id,
         strategy_snapshot=strategy_snapshot,
     )
