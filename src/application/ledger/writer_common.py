@@ -1045,10 +1045,19 @@ def adjust_patch_retired_combo_declarations_forbidden(
     """
     if not isinstance(patch, Mapping):
         return False
-    pre_is_retired = payload_has_retired_combo_attribution(pre_event_state)
-    pre_fields = _effective_combo_relation_fields(pre_event_state)
     snapshots = _iter_retired_combo_snapshots(patch)
     containers: list[Mapping[str, Any]] = [patch, *(snap for _key, snap, _depth in snapshots)]
+    if not any(
+        is_retired_combo_strategy(container.get("strategy"))
+        or is_retired_yield_enhancement_mode(container.get("yield_enhancement_mode"))
+        or is_retired_combo_group_id(container.get("strategy_group_id"))
+        or bool(str(container.get("leg_role") or "").strip())
+        or bool(str(container.get("pair_intent_id") or "").strip())
+        for container in containers
+    ):
+        return False
+    pre_is_retired = payload_has_retired_combo_attribution(pre_event_state)
+    pre_fields = _effective_combo_relation_fields(pre_event_state)
     has_group_id = _has_nonempty_group_id(
         *containers,
         extra_group_ids=(pre_fields["strategy_group_id"],),
