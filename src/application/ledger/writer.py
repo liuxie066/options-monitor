@@ -4,6 +4,7 @@ from .writer_common import (
     project_stored_trade_events_to_position_lots,
     projection_diagnostics_summary,
     safe_int_count,
+    validate_opend_trade_time_evidence,
 )
 
 from .writer_decision import (

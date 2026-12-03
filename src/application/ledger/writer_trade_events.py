@@ -2,7 +2,9 @@ from __future__ import annotations
 
 from contextvars import ContextVar
 import copy
+from dataclasses import is_dataclass
 import hashlib
+from types import SimpleNamespace
 
 from domain.domain.decision_state_fingerprint import canonical_sha256
 from domain.domain.ledger import position_lots_fingerprint
@@ -25,12 +27,14 @@ from .writer_common import (
     Mapping,
     ProjectionRefreshResult,
     Sequence,
+    STRATEGY_METADATA_KEYS,
     TradeEvent,
     _ACTUAL_FEE_COMPONENT_KEYS,
     _ACTUAL_FEE_RAW_SOURCE_KEYS,
     _ACTUAL_FEE_TOTAL_KEYS,
     _RETIRED_COMBO_SNAPSHOT_KEYS,
     adjust_payload_has_retired_combo_attribution,
+    apply_strategy_metadata_patch,
     attach_trade_event_cash_conversions,
     broker_external_event_key,
     build_notification_intent,
@@ -46,6 +50,7 @@ from .writer_common import (
     estimate_futu_executed_option_fee,
     execution_event_set_is_complete,
     finalize_current_decision_projection,
+    futu_physical_account_ids_from_raw,
     is_futu_physical_account_alias,
     is_retired_combo_strategy,
     json,
@@ -72,6 +77,7 @@ from .writer_common import (
     strip_retired_strategy_metadata,
     to_decimal,
     utc_now_ms,
+    validate_opend_trade_time_evidence,
     with_sqlite_repo_transaction,
 )
 
@@ -84,6 +90,7 @@ from .writer_decision import (
     _lifecycle_resolution_after_allocations,
     _projection_mode_for_events,
     _trade_events_by_id,
+    lot_id_for_open_event,
 )
 
 from .order_fee_semantics import option_fee_input_identity, source_deal_fee_group_problem as _source_deal_group_problem, zero_option_fee_lifecycle_reason
@@ -135,39 +142,204 @@ _INCOMING_NORMALIZED_RAW_PAYLOADS: ContextVar[Mapping[str, Mapping[str, Any]] | 
 )
 
 
+_ADJUST_STRATEGY_TOUCH_KEYS = frozenset(
+    {
+        *STRATEGY_METADATA_KEYS,
+        *_RETIRED_COMBO_SNAPSHOT_KEYS,
+        "pair_intent_id",
+    }
+)
+
+
+def _adjust_payload_touches_strategy(payload: Mapping[str, Any] | None) -> bool:
+    if not isinstance(payload, Mapping):
+        return False
+    if "attribution_decision" in payload:
+        return True
+    patch = payload.get("patch")
+    return isinstance(patch, Mapping) and any(
+        key in patch for key in _ADJUST_STRATEGY_TOUCH_KEYS
+    )
+
+
+def _new_strategy_touching_adjust_lot_ids(
+    events: Sequence[TradeEvent],
+    *,
+    existing_by_id: Mapping[str, dict[str, Any]],
+) -> set[str]:
+    """Validate explicit retired-combo payloads and return lot IDs touched by strategy-bearing new adjusts."""
+    incoming_raw_map = _INCOMING_NORMALIZED_RAW_PAYLOADS.get() or {}
+    affected_lot_ids: set[str] = set()
+    for item in events:
+        if item.event_type != "adjust" or item.event_id in existing_by_id:
+            continue
+        raw_input = incoming_raw_map.get(item.event_id)
+        if adjust_payload_has_retired_combo_attribution(item.raw_payload) or (
+            isinstance(raw_input, Mapping)
+            and adjust_payload_has_retired_combo_attribution(raw_input)
+        ):
+            raise ValueError(
+                "normalized trade adjust with strategy=combo_yield has been retired"
+            )
+        payload = item.raw_payload or {}
+        if not (
+            _adjust_payload_touches_strategy(payload)
+            or (isinstance(raw_input, Mapping) and _adjust_payload_touches_strategy(raw_input))
+        ):
+            continue
+        lot_id = str(
+            item.target_lot_id
+            or payload.get("target_lot_id")
+            or payload.get("record_id")
+            or ""
+        ).strip()
+        if lot_id:
+            affected_lot_ids.add(lot_id)
+    return affected_lot_ids
+
+
+def _event_order_key(row: Mapping[str, Any]) -> tuple[int, str]:
+    return (int(row.get("event_time_ms") or 0), str(row.get("event_id") or ""))
+
+
+def _row_adjust_lot_id(row: Mapping[str, Any]) -> str:
+    payload = row.get("raw_payload")
+    payload_map = payload if isinstance(payload, Mapping) else {}
+    return str(
+        row.get("target_lot_id")
+        or payload_map.get("target_lot_id")
+        or payload_map.get("record_id")
+        or ""
+    ).strip()
+
+
+def _filter_strategy_causal_rows(
+    rows: Sequence[Mapping[str, Any]],
+    *,
+    relevant_lot_ids: set[str],
+) -> list[Mapping[str, Any]]:
+    """Keep only open/strategy-adjust events for relevant lots plus voids targeting them."""
+    selected: list[Mapping[str, Any]] = []
+    selected_event_ids: set[str] = set()
+    void_rows: list[Mapping[str, Any]] = []
+    for row in rows:
+        event_type = str(row.get("event_type") or "").strip().lower()
+        if event_type == "open":
+            if lot_id_for_open_event(row) in relevant_lot_ids:
+                selected.append(row)
+                eid = str(row.get("event_id") or "").strip()
+                if eid:
+                    selected_event_ids.add(eid)
+        elif event_type == "adjust":
+            payload = row.get("raw_payload")
+            if _adjust_payload_touches_strategy(payload) and _row_adjust_lot_id(row) in relevant_lot_ids:
+                selected.append(row)
+                eid = str(row.get("event_id") or "").strip()
+                if eid:
+                    selected_event_ids.add(eid)
+        elif event_type == "void":
+            void_rows.append(row)
+    for row in void_rows:
+        target_id = valid_void_target_event_id(row)
+        if target_id and target_id in selected_event_ids:
+            selected.append(row)
+    return selected
+
+
+def _expand_attribution_decision_lot_ids(
+    rows: Sequence[Mapping[str, Any]],
+    initial_lot_ids: set[str],
+) -> set[str]:
+    relevant = set(initial_lot_ids)
+    decision_groups: list[set[str]] = []
+    for row in rows:
+        if str(row.get("event_type") or "").strip().lower() != "adjust":
+            continue
+        payload = row.get("raw_payload")
+        if not isinstance(payload, Mapping) or "attribution_decision" not in payload:
+            continue
+        decision = payload.get("attribution_decision")
+        if not isinstance(decision, Mapping):
+            continue
+        members = decision.get("members")
+        if not isinstance(members, list):
+            continue
+        member_lots = {
+            str(member.get("lot_id") or "").strip()
+            for member in members
+            if isinstance(member, Mapping) and str(member.get("lot_id") or "").strip()
+        }
+        target_lot = _row_adjust_lot_id(row)
+        if target_lot:
+            member_lots.add(target_lot)
+        if member_lots:
+            decision_groups.append(member_lots)
+    if not decision_groups:
+        return relevant
+    changed = True
+    while changed:
+        changed = False
+        for group in decision_groups:
+            if group & relevant and not group.issubset(relevant):
+                relevant.update(group)
+                changed = True
+    return relevant
+
+
+def _apply_single_strategy_row(
+    states: dict[str, dict[str, Any]],
+    row: Mapping[str, Any],
+    *,
+    opening_by_lot: dict[str, Mapping[str, Any]],
+) -> None:
+    event_type = str(row.get("event_type") or "").strip().lower()
+    payload = row.get("raw_payload")
+    payload_map = payload if isinstance(payload, Mapping) else {}
+    if event_type == "open":
+        lot_id = lot_id_for_open_event(row)
+        if lot_id in opening_by_lot and opening_by_lot[lot_id] != row:
+            raise ValueError("duplicate_lot_id")
+        opening_by_lot[lot_id] = row
+        metadata = lot_strategy_metadata_from_trade_events([row]).get(lot_id, {})
+        if metadata:
+            states.setdefault(lot_id, {}).update(metadata)
+        return
+    if event_type != "adjust":
+        return
+    lot_id = _row_adjust_lot_id(row)
+    patch = payload_map.get("patch")
+    if not lot_id or not isinstance(patch, Mapping):
+        return
+    if not any(key in patch for key in STRATEGY_METADATA_KEYS):
+        return
+    merged = apply_strategy_metadata_patch(
+        states.get(lot_id, {}),
+        dict(patch),
+        include_legacy=True,
+    )
+    states[lot_id] = {
+        key: merged[key] for key in STRATEGY_METADATA_KEYS if key in merged
+    }
+
+
 def _reject_new_retired_combo_adjust_events(
     events: Sequence[TradeEvent],
     *,
     existing_by_id: Mapping[str, dict[str, Any]],
     existing_trade_events: Sequence[Mapping[str, Any]] | None = None,
+    precomputed_affected_lot_ids: set[str] | None = None,
 ) -> None:
     """Reject new normalized adjust events carrying or newly forming retired combo_yield attribution.
 
-    Existing stored adjust events are exempt here so historical replays continue
-    through canonical storage equality verification.
+    Pure-economic adjustments skip strategy-prefix projection in O(1). Strategy-touching
+    adjustments restrict projection to the causally relevant lot subset so late adjustments
+    remain O(N filter + K log K) instead of O(N^2) while preserving exact timepoint parity.
     """
-    incoming_raw_map = _INCOMING_NORMALIZED_RAW_PAYLOADS.get() or {}
-    affected_lot_ids: set[str] = set()
-    for item in events:
-        if item.event_type == "adjust" and item.event_id not in existing_by_id:
-            raw_input = incoming_raw_map.get(item.event_id)
-            if adjust_payload_has_retired_combo_attribution(item.raw_payload) or (
-                isinstance(raw_input, Mapping)
-                and adjust_payload_has_retired_combo_attribution(raw_input)
-            ):
-                raise ValueError(
-                    "normalized trade adjust with strategy=combo_yield has been retired"
-                )
-            payload = item.raw_payload or {}
-            patch = payload.get("patch")
-            lot_id = str(
-                item.target_lot_id
-                or payload.get("target_lot_id")
-                or payload.get("record_id")
-                or ""
-            ).strip()
-            if lot_id and isinstance(patch, Mapping):
-                affected_lot_ids.add(lot_id)
+    affected_lot_ids = (
+        set(precomputed_affected_lot_ids)
+        if precomputed_affected_lot_ids is not None
+        else _new_strategy_touching_adjust_lot_ids(events, existing_by_id=existing_by_id)
+    )
     if not affected_lot_ids:
         return
     existing_rows = list(existing_trade_events or ())
@@ -187,13 +359,114 @@ def _reject_new_retired_combo_adjust_events(
     if not new_event_dicts:
         return
 
-    def _event_order_key(row: Mapping[str, Any]) -> tuple[int, str]:
-        return (int(row.get("event_time_ms") or 0), str(row.get("event_id") or ""))
+    relevant_lot_ids = _expand_attribution_decision_lot_ids(
+        [*existing_rows, *new_event_dicts],
+        affected_lot_ids,
+    )
+    scoped_existing = _filter_strategy_causal_rows(
+        existing_rows,
+        relevant_lot_ids=relevant_lot_ids,
+    )
+    scoped_new = _filter_strategy_causal_rows(
+        new_event_dicts,
+        relevant_lot_ids=relevant_lot_ids,
+    )
+    if not scoped_new:
+        return
+    scoped_all = [*scoped_existing, *scoped_new]
+    min_new_key = min(_event_order_key(row) for row in scoped_new)
+    sorted_affected_lots = sorted(affected_lot_ids)
 
-    scoped_existing = existing_rows
-    scoped_all = [*scoped_existing, *new_event_dicts]
+    def _assert_states_allowed(
+        before_states: Mapping[str, Mapping[str, Any]],
+        after_states: Mapping[str, Mapping[str, Any]],
+    ) -> None:
+        for lot_id in sorted_affected_lots:
+            if retired_combo_attribution_transition_forbidden(
+                before_states.get(lot_id, {}),
+                after_states.get(lot_id, {}),
+            ):
+                raise ValueError(
+                    "normalized trade adjust with strategy=combo_yield has been retired"
+                )
 
-    min_new_key = min(_event_order_key(row) for row in new_event_dicts)
+    has_void_or_decision = any(
+        str(row.get("event_type") or "").strip().lower() == "void"
+        or (
+            isinstance(row.get("raw_payload"), Mapping)
+            and "attribution_decision" in row["raw_payload"]
+        )
+        for row in scoped_all
+    )
+    if not has_void_or_decision:
+        ordered_existing = sorted(scoped_existing, key=_event_order_key)
+        ordered_all = sorted(scoped_all, key=_event_order_key)
+        candidate_cutoffs = sorted(
+            {
+                _event_order_key(row)
+                for row in ordered_all
+                if _event_order_key(row) >= min_new_key
+            }
+        )
+        before_states: dict[str, dict[str, Any]] = {}
+        after_states: dict[str, dict[str, Any]] = {}
+        before_openings: dict[str, Mapping[str, Any]] = {}
+        after_openings: dict[str, Mapping[str, Any]] = {}
+        bi = 0
+        ai = 0
+        for idx, cutoff in enumerate(candidate_cutoffs):
+            while bi < len(ordered_existing) and _event_order_key(ordered_existing[bi]) <= cutoff:
+                _apply_single_strategy_row(
+                    before_states,
+                    ordered_existing[bi],
+                    opening_by_lot=before_openings,
+                )
+                bi += 1
+            while ai < len(ordered_all) and _event_order_key(ordered_all[ai]) <= cutoff:
+                _apply_single_strategy_row(
+                    after_states,
+                    ordered_all[ai],
+                    opening_by_lot=after_openings,
+                )
+                ai += 1
+            _assert_states_allowed(before_states, after_states)
+            is_ts_boundary = (
+                idx + 1 == len(candidate_cutoffs)
+                or candidate_cutoffs[idx + 1][0] != cutoff[0]
+            )
+            if is_ts_boundary:
+                ts = cutoff[0]
+                while bi < len(ordered_existing) and int(ordered_existing[bi].get("event_time_ms") or 0) <= ts:
+                    _apply_single_strategy_row(
+                        before_states,
+                        ordered_existing[bi],
+                        opening_by_lot=before_openings,
+                    )
+                    bi += 1
+                while ai < len(ordered_all) and int(ordered_all[ai].get("event_time_ms") or 0) <= ts:
+                    _apply_single_strategy_row(
+                        after_states,
+                        ordered_all[ai],
+                        opening_by_lot=after_openings,
+                    )
+                    ai += 1
+                _assert_states_allowed(before_states, after_states)
+        while bi < len(ordered_existing):
+            _apply_single_strategy_row(
+                before_states,
+                ordered_existing[bi],
+                opening_by_lot=before_openings,
+            )
+            bi += 1
+        while ai < len(ordered_all):
+            _apply_single_strategy_row(
+                after_states,
+                ordered_all[ai],
+                opening_by_lot=after_openings,
+            )
+            ai += 1
+        _assert_states_allowed(before_states, after_states)
+        return
 
     def _check_states(
         before_slice: Sequence[Mapping[str, Any]],
@@ -205,27 +478,20 @@ def _reject_new_retired_combo_adjust_events(
             else {}
         )
         after_states = lot_strategy_metadata_from_trade_events(after_slice)
-        for lot_id in sorted(affected_lot_ids):
-            if retired_combo_attribution_transition_forbidden(
-                before_states.get(lot_id, {}),
-                after_states.get(lot_id, {}),
-            ):
-                raise ValueError(
-                    "normalized trade adjust with strategy=combo_yield has been retired"
-                )
+        _assert_states_allowed(before_states, after_states)
 
-    candidate_cutoffs: set[tuple[int, str]] = {_event_order_key(row) for row in new_event_dicts}
+    candidate_cutoffs_set: set[tuple[int, str]] = {_event_order_key(row) for row in scoped_new}
     for row in scoped_existing:
         row_key = _event_order_key(row)
         if row_key >= min_new_key:
-            candidate_cutoffs.add(row_key)
+            candidate_cutoffs_set.add(row_key)
 
-    for cutoff in sorted(candidate_cutoffs):
+    for cutoff in sorted(candidate_cutoffs_set):
         before_prefix = [row for row in scoped_existing if _event_order_key(row) <= cutoff]
         after_prefix = [row for row in scoped_all if _event_order_key(row) <= cutoff]
         _check_states(before_prefix, after_prefix)
 
-    distinct_timestamps = sorted({cutoff[0] for cutoff in candidate_cutoffs})
+    distinct_timestamps = sorted({cutoff[0] for cutoff in candidate_cutoffs_set})
     for ts in distinct_timestamps:
         before_ts = [row for row in scoped_existing if int(row.get("event_time_ms") or 0) <= ts]
         after_ts = [row for row in scoped_all if int(row.get("event_time_ms") or 0) <= ts]
@@ -498,17 +764,17 @@ def persist_trade_event_object(repo: Any, event: Any) -> LedgerWriteResult:
             conn=conn,
         )
         if _ENFORCE_RETIRED_COMBO_ADJUST_ADMISSION.get():
-            has_new_adjust = any(
-                item.event_type == "adjust" and item.event_id not in existing_by_id
-                for item in storage_events
-            )
-            _reject_new_retired_combo_adjust_events(
+            affected_strategy_lots = _new_strategy_touching_adjust_lot_ids(
                 storage_events,
                 existing_by_id=existing_by_id,
-                existing_trade_events=(
-                    sqlite_repo.list_trade_events(conn=conn) if has_new_adjust else None
-                ),
             )
+            if affected_strategy_lots:
+                _reject_new_retired_combo_adjust_events(
+                    storage_events,
+                    existing_by_id=existing_by_id,
+                    existing_trade_events=sqlite_repo.list_trade_events(conn=conn),
+                    precomputed_affected_lot_ids=affected_strategy_lots,
+                )
         storage_events = [
             _event_with_existing_historical_combo_attribution(
                 item,
@@ -1636,55 +1902,26 @@ def _has_valid_audited_trade_time_correction(
             event_id, expected_before_ms, expected_after_ms
         ):
             return False
-        evidence = raw_payload.get("opend_order_evidence")
-        if not isinstance(evidence, Mapping):
+        contract_key = getattr(event, "contract_key", None)
+        internal_account = str(
+            getattr(contract_key, "account", "")
+            or (contract_key.get("account") if isinstance(contract_key, Mapping) else "")
+            or raw_payload.get("internal_account")
+            or ""
+        ).strip().lower()
+        try:
+            evidence_time_ms, order_ids, observed_at_ms = validate_opend_trade_time_evidence(
+                event_id=event_id,
+                raw_payload=raw_payload,
+                expected_contracts=outer_contracts,
+                internal_account=internal_account,
+                require_event_physical_account=True,
+            )
+        except ValueError:
             return False
-        if str(evidence.get("provider") or "").strip().lower() != "opend":
+        if evidence_time_ms != expected_after_ms:
             return False
-        if str(evidence.get("schema_version") or "").strip() != _OPEND_ORDER_EVIDENCE_SCHEMA:
-            return False
-        orders = evidence.get("orders")
-        if not isinstance(orders, list) or not orders:
-            return False
-        classification = str(evidence.get("classification") or "").strip()
-        if classification not in _VALID_OPEND_EVIDENCE_CLASSIFICATIONS:
-            return False
-        if classification in {"single_order", "contract_lineage"} and len(orders) != 1:
-            return False
-        if classification == "multi_order_aggregate" and len(orders) < 2:
-            return False
-        order_ids: list[str] = []
-        trade_times: list[int] = []
-        total_qty = 0
-        for order in orders:
-            if not isinstance(order, Mapping):
-                return False
-            oid = str(order.get("order_id") or "").strip()
-            fid = str(order.get("futu_account_id") or "").strip()
-            otime = order.get("trade_time_ms")
-            oqty = order.get("quantity")
-            if (
-                not oid
-                or not fid
-                or type(otime) is not int
-                or otime <= 0
-                or type(oqty) is not int
-                or oqty <= 0
-            ):
-                return False
-            order_ids.append(oid)
-            trade_times.append(otime)
-            total_qty += oqty
-        if len(order_ids) != len(set(order_ids)):
-            return False
-        if outer_contracts is None or Decimal(total_qty) != outer_contracts:
-            return False
-        observed_at_ms = evidence.get("observed_at_ms")
-        if type(observed_at_ms) is not int or observed_at_ms <= 0:
-            return False
-        if min(trade_times) != expected_after_ms:
-            return False
-        if time_prov.get("evidence_order_ids") != sorted(order_ids):
+        if time_prov.get("evidence_order_ids") != order_ids:
             return False
         if time_prov.get("evidence_observed_at_ms") != observed_at_ms:
             return False
@@ -2017,12 +2254,34 @@ def _verify_standard_execution_replay_rows(
         raise ValueError("trade_execution_identity_conflict")
     _assert_outer_event_matches_execution(event, execution)
     for row in existing_rows:
-        stored = (row.get("raw_payload") or {}).get("execution_input")
+        row_raw = row.get("raw_payload") if isinstance(row.get("raw_payload"), Mapping) else {}
+        stored = row_raw.get("execution_input")
         if not isinstance(stored, dict):
             raise ValueError("legacy_execution_evidence_required")
-        if execution_source_identity_conflicts(row.get("raw_payload") or {}, stored):
+        if execution_source_identity_conflicts(row_raw, stored):
             raise ValueError("trade_execution_identity_conflict")
         require_same_execution(stored, execution)
+        stored_ref = stored.get("broker_account_ref") if isinstance(stored.get("broker_account_ref"), Mapping) else {}
+        stored_broker = (
+            stored_ref.get("broker_id")
+            or row.get("broker")
+            or (row.get("contract_key") or {}).get("broker")
+            or row_raw.get("broker")
+        )
+        if normalize_broker(stored_broker) == "富途":
+            row_physical_ids = futu_physical_account_ids_from_raw(
+                row_raw,
+                ref_map=stored_ref,
+                event_id=row.get("event_id"),
+                internal_accounts=(
+                    row.get("account"),
+                    (row.get("contract_key") or {}).get("account"),
+                    row_raw.get("internal_account"),
+                ),
+                include_event_id=True,
+            )
+            if len(row_physical_ids) > 1:
+                raise ValueError("trade_execution_identity_conflict")
     if applied_execution_association_conflicts(
         None, execution_id, execution_economic_content(execution), applied_events=existing_rows,
     ):
@@ -2115,7 +2374,21 @@ def verify_normalized_execution_replay(
     all_ledger_rows = [dict(row) for row in (ledger_rows if ledger_rows is not None else rows)]
     raw_input = dict(getattr(deal, "raw_payload", {}) or {})
     incoming_effect = normalize_position_effect(getattr(deal, "position_effect", None)) or ""
-    probe_deal = deal if incoming_effect else replace(deal, position_effect="open")
+    if incoming_effect:
+        probe_deal = deal
+    elif is_dataclass(deal):
+        probe_deal = replace(deal, position_effect="open")
+    else:
+        probe_deal = SimpleNamespace(**{**vars(deal), "position_effect": "open"})
+    if not hasattr(probe_deal, "order_id"):
+        exec_payload = getattr(probe_deal, "execution_input", None)
+        ext_order_id = (
+            str(exec_payload.get("external_order_id") or "").strip()
+            if isinstance(exec_payload, Mapping)
+            else ""
+        )
+        if ext_order_id and not str(raw_input.get("order_id") or "").strip():
+            probe_deal = SimpleNamespace(**{**vars(probe_deal), "order_id": ext_order_id})
     incoming_event = _trade_event_from_normalized_deal(probe_deal)
 
     standard_rows = [
@@ -2423,17 +2696,17 @@ def persist_trade_event_objects_atomically(
             conn=conn,
         )
         if _ENFORCE_RETIRED_COMBO_ADJUST_ADMISSION.get():
-            has_new_adjust = any(
-                item.event_type == "adjust" and item.event_id not in existing_by_id
-                for item in storage_events
-            )
-            _reject_new_retired_combo_adjust_events(
+            affected_strategy_lots = _new_strategy_touching_adjust_lot_ids(
                 storage_events,
                 existing_by_id=existing_by_id,
-                existing_trade_events=(
-                    sqlite_repo.list_trade_events(conn=conn) if has_new_adjust else None
-                ),
             )
+            if affected_strategy_lots:
+                _reject_new_retired_combo_adjust_events(
+                    storage_events,
+                    existing_by_id=existing_by_id,
+                    existing_trade_events=sqlite_repo.list_trade_events(conn=conn),
+                    precomputed_affected_lot_ids=affected_strategy_lots,
+                )
         storage_events = [
             _event_with_audited_settlement_fee(event, existing_by_id[event.event_id], conn=conn)
             if event.event_id in existing_by_id else event
