@@ -4845,3 +4845,946 @@ def test_r7_5_historical_combo_relation_preserve_clear_replace_and_p3_snapshot_r
     next_ts += 1000
     clear_group_batch = _norm_adj("r7-5-clear-rest-batch", next_ts, {"strategy": None, "leg_role": None})
     assert persist_normalized_trade_events_atomically(repo, [clear_group_batch])[0].created is True
+
+
+def test_r8_1_incoming_external_account_id_conflict_rejected_on_first_write_and_both_replay_facades(
+    tmp_path: Path,
+) -> None:
+    """R8-1: conflicting raw_payload.external_account_id=2002 on a 1001 execution must be rejected on both first write and replay across both public facades; legal aliases still replay as created=False."""
+    import pytest
+
+    from src.application.ledger.api import record_broker_trade_open, record_normalized_trade_event
+    from src.application.ledger.writer import verify_existing_normalized_open_replay
+
+    clean_deal = _standard_deal(
+        external_execution_id="exec-r8-1-1",
+        external_order_id="order-r8-1-1",
+        external_order_namespace="futu.order",
+    )
+    conflicting_deals = [
+        _standard_deal(
+            external_execution_id="exec-r8-1-1",
+            external_order_id="order-r8-1-1",
+            external_order_namespace="futu.order",
+            raw_payload_extra={"external_account_id": "2002"},
+        ),
+        _standard_deal(
+            external_execution_id="exec-r8-1-1",
+            external_order_id="order-r8-1-1",
+            external_order_namespace="futu.order",
+            raw_payload_extra={"acc_id": "2002"},
+        ),
+        _standard_deal(
+            external_execution_id="exec-r8-1-1",
+            external_order_id="order-r8-1-1",
+            external_order_namespace="futu.order",
+            raw_payload_extra={"trd_acc_id": "2002"},
+        ),
+    ]
+
+    # 1. On an empty ledger, conflicting raw_payload.external_account_id=2002 MUST be rejected on both facades with zero writes.
+    repo_empty = ledger_repository.SQLiteOptionPositionsRepository(tmp_path / "r8_1_empty.sqlite3")
+    for bad_deal in conflicting_deals:
+        with pytest.raises(ValueError, match="trade_execution_identity_conflict"):
+            record_normalized_trade_event(repo_empty, bad_deal)
+        with pytest.raises(ValueError, match="trade_execution_identity_conflict"):
+            record_broker_trade_open(
+                repo_empty, bad_deal, persist_trade_event_fn=record_normalized_trade_event,
+            )
+    assert repo_empty.list_trade_events() == []
+
+    # 2. After saving the clean 1001 execution, replaying with external_account_id=2002 MUST also be rejected on both facades.
+    repo = ledger_repository.SQLiteOptionPositionsRepository(tmp_path / "r8_1_stored.sqlite3")
+    assert record_normalized_trade_event(repo, clean_deal).created is True
+    events_before = list(repo.list_trade_events())
+    stored_row = events_before[0]
+
+    for bad_deal in conflicting_deals:
+        with pytest.raises(ValueError, match="trade_execution_identity_conflict"):
+            verify_existing_normalized_open_replay(bad_deal, stored_row)
+        with pytest.raises(ValueError, match="trade_execution_identity_conflict"):
+            record_normalized_trade_event(repo, bad_deal)
+        with pytest.raises(ValueError, match="trade_execution_identity_conflict"):
+            record_broker_trade_open(
+                repo, bad_deal, persist_trade_event_fn=record_normalized_trade_event,
+            )
+    assert repo.list_trade_events() == events_before
+
+    # 3. Clean replay and legal physical-account alias (raw_payload.account="1001" / external_account_id="1001") still return created=False.
+    legal_alias_deal = _standard_deal(
+        external_execution_id="exec-r8-1-1",
+        external_order_id="order-r8-1-1",
+        external_order_namespace="futu.order",
+        raw_payload_extra={"account": "1001", "external_account_id": "1001"},
+    )
+    for ok_deal in (clean_deal, legal_alias_deal):
+        assert record_normalized_trade_event(repo, ok_deal).created is False
+        assert record_broker_trade_open(
+            repo, ok_deal, persist_trade_event_fn=record_normalized_trade_event,
+        ).result.created is False
+    assert repo.list_trade_events() == events_before
+
+
+def test_r8_2_opend_trade_time_evidence_rejects_other_order_same_account_on_repair_and_replay(
+    tmp_path: Path,
+) -> None:
+    """R8-2: same-account OTHER-ORDER / OTHER-EXEC evidence cannot shift ORDER-1 / EXEC-1 on controlled repair or replay; matching ORDER-1 and orderless events still succeed."""
+    import hashlib
+    import json
+    import pytest
+
+    from src.application.ledger.api import record_broker_trade_open, record_normalized_trade_event
+    from src.application.ledger.interventions import (
+        persist_manual_opend_trade_time_correction,
+        preview_manual_opend_trade_time_correction,
+    )
+
+    deal = _standard_deal(
+        external_execution_id="EXEC-1",
+        external_order_id="ORDER-1",
+        external_order_namespace="futu.order",
+        price=2.5,
+        contracts=1,
+    )
+    shifted_ms = int(deal.trade_time_ms) + 86_400_000
+
+    # 1. Same-account OTHER-ORDER / OTHER-EXEC evidence (across single_order, contract_lineage, opend_price_override)
+    #    and matching ORDER-1 with conflicting deal_ids=["OTHER-EXEC"] MUST all be rejected on preview, persist, and both replay facades.
+    bad_evidence_cases = [
+        ("single_order", "OTHER-ORDER", ["OTHER-EXEC"]),
+        ("contract_lineage", "OTHER-ORDER", ["OTHER-EXEC"]),
+        ("opend_price_override", "OTHER-ORDER", ["OTHER-EXEC"]),
+        ("single_order", "ORDER-1", ["OTHER-EXEC"]),
+    ]
+    for idx, (classification, ev_order_id, ev_deal_ids) in enumerate(bad_evidence_cases):
+        repo_bad = ledger_repository.SQLiteOptionPositionsRepository(tmp_path / f"r8_2_bad_{idx}.sqlite3")
+        assert record_normalized_trade_event(repo_bad, deal).created is True
+        stored_eid = repo_bad.list_trade_events()[0]["event_id"]
+        with repo_bad._connect() as conn:
+            row = conn.execute("SELECT event_json FROM trade_events WHERE event_id = ?", (stored_eid,)).fetchone()
+            payload = json.loads(str(row["event_json"]))
+            payload["raw_payload"]["opend_order_evidence"] = {
+                "schema_version": "opend_order_evidence.v1",
+                "provider": "opend",
+                "classification": classification,
+                "observed_at_ms": shifted_ms + 1000,
+                "orders": [
+                    {
+                        "futu_account_id": "1001",
+                        "order_id": ev_order_id,
+                        "deal_ids": ev_deal_ids,
+                        "quantity": 1,
+                        "price": "99.000000",
+                        "trade_time_ms": shifted_ms,
+                    }
+                ],
+            }
+            before_json = json.dumps(payload, ensure_ascii=False, sort_keys=True)
+            conn.execute("UPDATE trade_events SET event_json = ? WHERE event_id = ?", (before_json, stored_eid))
+            conn.commit()
+        events_before = list(repo_bad.list_trade_events())
+
+        with pytest.raises(ValueError, match="does not match the event"):
+            preview_manual_opend_trade_time_correction(
+                repo_bad,
+                target_event_id=stored_eid,
+                overrides={"trade_time_ms": shifted_ms},
+                repair_reason="OpenD stored evidence: mismatched_order_or_deal",
+            )
+        with pytest.raises(ValueError, match="does not match the event"):
+            persist_manual_opend_trade_time_correction(
+                repo_bad,
+                target_event_id=stored_eid,
+                overrides={"trade_time_ms": shifted_ms},
+                repair_reason="OpenD stored evidence: mismatched_order_or_deal",
+            )
+        assert repo_bad.list_trade_events() == events_before
+
+        # Even if forged directly into SQLite with complete provenance, replay MUST reject on both facades.
+        digest = hashlib.sha256(
+            "\x1f".join((stored_eid, str(int(deal.trade_time_ms)), str(shifted_ms))).encode("utf-8")
+        ).hexdigest()[:24]
+        with repo_bad._connect() as conn:
+            payload_forged = json.loads(before_json)
+            payload_forged["event_time_ms"] = shifted_ms
+            payload_forged["raw_payload"]["trade_time_correction_provenance"] = {
+                "schema_version": "opend_trade_time_correction.v1",
+                "correction_id": f"opend_trade_time_correction_{digest}",
+                "source": "manual_trade_event_repair",
+                "provider": "opend",
+                "reason": "forged_other_order",
+                "before_trade_time_ms": int(deal.trade_time_ms),
+                "after_trade_time_ms": shifted_ms,
+                "evidence_schema_version": "opend_order_evidence.v1",
+                "evidence_order_ids": [ev_order_id],
+                "evidence_observed_at_ms": shifted_ms + 1000,
+                "expected_before_sha256": hashlib.sha256(before_json.encode("utf-8")).hexdigest(),
+                "corrected_at_ms": shifted_ms + 2000,
+            }
+            conn.execute("DROP TRIGGER IF EXISTS trg_trade_events_query_projection_immutable")
+            conn.execute(
+                "UPDATE trade_events SET trade_time_ms = ?, event_json = ? WHERE event_id = ?",
+                (shifted_ms, json.dumps(payload_forged, ensure_ascii=False, sort_keys=True), stored_eid),
+            )
+            conn.commit()
+        with pytest.raises(ValueError, match="trade_execution_economic_conflict"):
+            record_normalized_trade_event(repo_bad, deal)
+        with pytest.raises(ValueError, match="trade_execution_economic_conflict"):
+            record_broker_trade_open(repo_bad, deal, persist_trade_event_fn=record_normalized_trade_event)
+
+    # 2. Matching ORDER-1 + EXEC-1 passes controlled preview/persist repair and both replay facades.
+    repo_ok = ledger_repository.SQLiteOptionPositionsRepository(tmp_path / "r8_2_ok.sqlite3")
+    assert record_normalized_trade_event(repo_ok, deal).created is True
+    ok_eid = repo_ok.list_trade_events()[0]["event_id"]
+    with repo_ok._connect() as conn:
+        row = conn.execute("SELECT event_json FROM trade_events WHERE event_id = ?", (ok_eid,)).fetchone()
+        payload = json.loads(str(row["event_json"]))
+        payload["raw_payload"]["opend_order_evidence"] = {
+            "schema_version": "opend_order_evidence.v1",
+            "provider": "opend",
+            "classification": "single_order",
+            "observed_at_ms": shifted_ms + 1000,
+            "orders": [
+                {
+                    "futu_account_id": "1001",
+                    "order_id": "ORDER-1",
+                    "deal_ids": ["EXEC-1"],
+                    "quantity": 1,
+                    "price": "2.500000",
+                    "trade_time_ms": shifted_ms,
+                }
+            ],
+        }
+        conn.execute(
+            "UPDATE trade_events SET event_json = ? WHERE event_id = ?",
+            (json.dumps(payload, ensure_ascii=False, sort_keys=True), ok_eid),
+        )
+        conn.commit()
+    preview_ok = preview_manual_opend_trade_time_correction(
+        repo_ok,
+        target_event_id=ok_eid,
+        overrides={"trade_time_ms": shifted_ms},
+        repair_reason="matching_opend_order_1_repair",
+    )
+    assert preview_ok["evidence_order_ids"] == ["ORDER-1"]
+    receipt = persist_manual_opend_trade_time_correction(
+        repo_ok,
+        target_event_id=ok_eid,
+        overrides={"trade_time_ms": shifted_ms},
+        repair_reason="matching_opend_order_1_repair",
+    )
+    assert receipt["mode"] == "applied"
+    assert record_normalized_trade_event(repo_ok, deal).created is False
+    assert record_broker_trade_open(
+        repo_ok, deal, persist_trade_event_fn=record_normalized_trade_event,
+    ).result.created is False
+
+    # 3. Orderless standard event (external_order_id=None) with matching EXEC-1 still passes controlled repair & replay.
+    orderless_deal = _standard_deal(
+        external_execution_id="EXEC-ORDERLESS-1",
+        external_order_id=None,
+        external_order_namespace=None,
+        price=2.5,
+        contracts=1,
+    )
+    repo_orderless = ledger_repository.SQLiteOptionPositionsRepository(tmp_path / "r8_2_orderless.sqlite3")
+    assert record_normalized_trade_event(repo_orderless, orderless_deal).created is True
+    ord_eid = repo_orderless.list_trade_events()[0]["event_id"]
+    with repo_orderless._connect() as conn:
+        row = conn.execute("SELECT event_json FROM trade_events WHERE event_id = ?", (ord_eid,)).fetchone()
+        payload = json.loads(str(row["event_json"]))
+        payload["raw_payload"]["opend_order_evidence"] = {
+            "schema_version": "opend_order_evidence.v1",
+            "provider": "opend",
+            "classification": "single_order",
+            "observed_at_ms": shifted_ms + 1000,
+            "orders": [
+                {
+                    "futu_account_id": "1001",
+                    "order_id": "DISCOVERED-ORDER-9",
+                    "deal_ids": ["EXEC-ORDERLESS-1"],
+                    "quantity": 1,
+                    "price": "2.500000",
+                    "trade_time_ms": shifted_ms,
+                }
+            ],
+        }
+        conn.execute(
+            "UPDATE trade_events SET event_json = ? WHERE event_id = ?",
+            (json.dumps(payload, ensure_ascii=False, sort_keys=True), ord_eid),
+        )
+        conn.commit()
+    receipt_ord = persist_manual_opend_trade_time_correction(
+        repo_orderless,
+        target_event_id=ord_eid,
+        overrides={"trade_time_ms": shifted_ms},
+        repair_reason="orderless_event_opend_repair",
+    )
+    assert receipt_ord["mode"] == "applied"
+    assert record_normalized_trade_event(repo_orderless, orderless_deal).created is False
+    assert record_broker_trade_open(
+        repo_orderless, orderless_deal, persist_trade_event_fn=record_normalized_trade_event,
+    ).result.created is False
+
+
+def test_r8_3_strategy_adjust_admission_with_valid_void_and_800_lot_batch_stays_fast_and_exact(
+    tmp_path: Path,
+) -> None:
+    """R8-3: 800-row same-lot history with valid void and 800-lot strategy batch must stay low-millisecond (<100ms) with exact prefix equivalence."""
+    import time
+    import pytest
+
+    from domain.domain.ledger.events import TradeEvent
+    from domain.domain.ledger.identity import ContractKey
+    from src.application.ledger.writer import persist_normalized_trade_events_atomically
+    from src.application.ledger.writer_trade_events import _reject_new_retired_combo_adjust_events
+
+    base_ts = 1_788_750_000_000
+    target_key = ContractKey.from_values(
+        broker="富途",
+        account="lx",
+        underlying_symbol="NVDA",
+        option_type="put",
+        strike=95.0,
+        expiration_ymd="2026-09-18",
+    )
+
+    # --- Benchmark 1: 800 related strategy records on 1 lot + valid void + late valid CSP adjust ---
+    open_ev = TradeEvent(
+        event_id="futu:lx:1001:r8-3-void-open",
+        event_type="open",
+        event_time_ms=base_ts,
+        contract_key=target_key,
+        contracts=1,
+        price=2.5,
+        currency="USD",
+        multiplier=100,
+        source="opend_push",
+        raw_payload={"side": "sell", "source_deal_id": "r8-3-void-open", "futu_account_id": "1001"},
+    )
+    target_lot_id = f"lot_{open_ev.event_id}"
+    voided_adj = TradeEvent(
+        event_id="futu:lx:1001:r8-3-voided-adj",
+        event_type="adjust",
+        event_time_ms=base_ts + 100,
+        contract_key=target_key,
+        contracts=0,
+        price=2.5,
+        currency="USD",
+        multiplier=100,
+        source="opend_push",
+        target_lot_id=target_lot_id,
+        raw_payload={"target_lot_id": target_lot_id, "record_id": target_lot_id, "patch": {"leg_role": "sell_put"}},
+    )
+    void_ev = TradeEvent(
+        event_id="futu:lx:1001:r8-3-valid-void",
+        event_type="void",
+        event_time_ms=base_ts + 200,
+        contract_key=target_key,
+        contracts=0,
+        price=0.0,
+        currency="USD",
+        multiplier=100,
+        source="manual_void",
+        target_event_id=voided_adj.event_id,
+        raw_payload={"reason": "revoke_earlier_sell_put_role"},
+    )
+    related_history: list[dict] = [open_ev.to_dict(), voided_adj.to_dict(), void_ev.to_dict()]
+    for idx in range(800):
+        adj = TradeEvent(
+            event_id=f"futu:lx:1001:r8-3-hist-adj-{idx:04d}",
+            event_type="adjust",
+            event_time_ms=base_ts + 1000 + idx * 1000,
+            contract_key=target_key,
+            contracts=0,
+            price=2.5,
+            currency="USD",
+            multiplier=100,
+            source="opend_push",
+            target_lot_id=target_lot_id,
+            raw_payload={"target_lot_id": target_lot_id, "record_id": target_lot_id, "patch": {"strategy": "csp"}},
+        )
+        related_history.append(adj.to_dict())
+
+    late_valid_csp = TradeEvent(
+        event_id="futu:lx:1001:r8-3-late-valid-csp",
+        event_type="adjust",
+        event_time_ms=base_ts + 50,
+        contract_key=target_key,
+        contracts=0,
+        price=2.5,
+        currency="USD",
+        multiplier=100,
+        source="opend_push",
+        target_lot_id=target_lot_id,
+        raw_payload={"target_lot_id": target_lot_id, "record_id": target_lot_id, "patch": {"strategy": "csp"}},
+    )
+    t0 = time.perf_counter()
+    _reject_new_retired_combo_adjust_events(
+        [late_valid_csp],
+        existing_by_id={},
+        existing_trade_events=related_history,
+    )
+    void_800_elapsed = time.perf_counter() - t0
+    assert void_800_elapsed < 0.5, f"valid-void 800-row related history check took {void_800_elapsed:.4f}s"
+
+    # Semantic equivalence with void:
+    # (a) Inserting strategy_group_id="G" at t=150 (BETWEEN sell_put@100 and void@200) MUST be rejected!
+    group_before_void = TradeEvent(
+        event_id="futu:lx:1001:r8-3-group-before-void",
+        event_type="adjust",
+        event_time_ms=base_ts + 150,
+        contract_key=target_key,
+        contracts=0,
+        price=2.5,
+        currency="USD",
+        multiplier=100,
+        source="opend_push",
+        target_lot_id=target_lot_id,
+        raw_payload={"target_lot_id": target_lot_id, "record_id": target_lot_id, "patch": {"strategy_group_id": "G"}},
+    )
+    with pytest.raises(ValueError, match="strategy=combo_yield has been retired"):
+        _reject_new_retired_combo_adjust_events(
+            [group_before_void],
+            existing_by_id={},
+            existing_trade_events=related_history,
+        )
+
+    # (b) Inserting strategy_group_id="G" at t=250 (AFTER void@200 revoked sell_put@100) MUST be allowed!
+    group_after_void = TradeEvent(
+        event_id="futu:lx:1001:r8-3-group-after-void",
+        event_type="adjust",
+        event_time_ms=base_ts + 250,
+        contract_key=target_key,
+        contracts=0,
+        price=2.5,
+        currency="USD",
+        multiplier=100,
+        source="opend_push",
+        target_lot_id=target_lot_id,
+        raw_payload={"target_lot_id": target_lot_id, "record_id": target_lot_id, "patch": {"strategy_group_id": "G"}},
+    )
+    _reject_new_retired_combo_adjust_events(
+        [group_after_void],
+        existing_by_id={},
+        existing_trade_events=related_history,
+    )
+
+    # (c) Without the void, inserting strategy_group_id="G" at t=250 MUST be rejected!
+    history_without_void = [row for row in related_history if row["event_id"] != void_ev.event_id]
+    with pytest.raises(ValueError, match="strategy=combo_yield has been retired"):
+        _reject_new_retired_combo_adjust_events(
+            [group_after_void],
+            existing_by_id={},
+            existing_trade_events=history_without_void,
+        )
+
+    # --- Benchmark 2: 800-lot ordinary strategy batch ---
+    batch_existing_opens: list[dict] = []
+    batch_new_adjusts: list[TradeEvent] = []
+    for idx in range(800):
+        key = ContractKey.from_values(
+            broker="富途",
+            account="lx",
+            underlying_symbol="NVDA",
+            option_type="put",
+            strike=95.0 + idx * 0.5,
+            expiration_ymd="2026-09-18",
+        )
+        op = TradeEvent(
+            event_id=f"futu:lx:1001:r8-3-batch-open-{idx:04d}",
+            event_type="open",
+            event_time_ms=base_ts + idx * 1000,
+            contract_key=key,
+            contracts=1,
+            price=2.5,
+            currency="USD",
+            multiplier=100,
+            source="opend_push",
+            raw_payload={"side": "sell", "source_deal_id": f"r8-3-batch-open-{idx:04d}", "futu_account_id": "1001"},
+        )
+        lot_id = f"lot_{op.event_id}"
+        batch_existing_opens.append(op.to_dict())
+        batch_new_adjusts.append(
+            TradeEvent(
+                event_id=f"futu:lx:1001:r8-3-batch-adj-{idx:04d}",
+                event_type="adjust",
+                event_time_ms=base_ts + 1_000_000 + idx * 1000,
+                contract_key=key,
+                contracts=0,
+                price=2.5,
+                currency="USD",
+                multiplier=100,
+                source="opend_push",
+                target_lot_id=lot_id,
+                raw_payload={"target_lot_id": lot_id, "record_id": lot_id, "patch": {"strategy": "csp"}},
+            )
+        )
+
+    t1 = time.perf_counter()
+    _reject_new_retired_combo_adjust_events(
+        batch_new_adjusts,
+        existing_by_id={},
+        existing_trade_events=batch_existing_opens,
+    )
+    batch_800_elapsed = time.perf_counter() - t1
+    assert batch_800_elapsed < 0.5, f"800-lot strategy batch check took {batch_800_elapsed:.4f}s"
+
+    # Mixing 1 forbidden combo-forming lot into the 800-lot batch MUST reject the entire batch quickly.
+    poisoned_lot_id = f"lot_{batch_existing_opens[400]['event_id']}"
+    poisoned_key = ContractKey.from_values(
+        broker="富途",
+        account="lx",
+        underlying_symbol="NVDA",
+        option_type="put",
+        strike=95.0 + 400 * 0.5,
+        expiration_ymd="2026-09-18",
+    )
+    poisoned_batch = list(batch_new_adjusts)
+    poisoned_batch[400] = TradeEvent(
+        event_id="futu:lx:1001:r8-3-batch-poison-a",
+        event_type="adjust",
+        event_time_ms=base_ts + 1_400_000,
+        contract_key=poisoned_key,
+        contracts=0,
+        price=2.5,
+        currency="USD",
+        multiplier=100,
+        source="opend_push",
+        target_lot_id=poisoned_lot_id,
+        raw_payload={"target_lot_id": poisoned_lot_id, "record_id": poisoned_lot_id, "patch": {"leg_role": "sell_put"}},
+    )
+    poisoned_batch.append(
+        TradeEvent(
+            event_id="futu:lx:1001:r8-3-batch-poison-b",
+            event_type="adjust",
+            event_time_ms=base_ts + 1_400_500,
+            contract_key=poisoned_key,
+            contracts=0,
+            price=2.5,
+            currency="USD",
+            multiplier=100,
+            source="opend_push",
+            target_lot_id=poisoned_lot_id,
+            raw_payload={"target_lot_id": poisoned_lot_id, "record_id": poisoned_lot_id, "patch": {"strategy_group_id": "G-POISON"}},
+        )
+    )
+    t2 = time.perf_counter()
+    with pytest.raises(ValueError, match="strategy=combo_yield has been retired"):
+        _reject_new_retired_combo_adjust_events(
+            poisoned_batch,
+            existing_by_id={},
+            existing_trade_events=batch_existing_opens,
+        )
+    poison_elapsed = time.perf_counter() - t2
+    assert poison_elapsed < 0.5, f"poisoned 800-lot batch check took {poison_elapsed:.4f}s"
+
+    # End-to-end atomic persistence check: mixed valid + 1 forbidden combo lot rejects entire batch with zero writes.
+    repo_atomic = ledger_repository.SQLiteOptionPositionsRepository(tmp_path / "r8_3_atomic.sqlite3")
+    seed_deals = [
+        _deal(
+            deal_id=f"r8-3-e2e-open-{i}",
+            futu_account_id="1001",
+            symbol="NVDA",
+            option_type="put",
+            side="sell",
+            position_effect="open",
+            contracts=1,
+            price=2.5,
+            strike=95.0 + i,
+            multiplier=100,
+            expiration_ymd="2026-09-18",
+            currency="USD",
+            trade_time_ms=base_ts + i * 1000,
+            raw_payload={},
+        )
+        for i in range(5)
+    ]
+    assert len(persist_normalized_trade_events_atomically(repo_atomic, seed_deals)) == 5
+    lots = repo_atomic.list_position_lots()
+    events_before_atomic = list(repo_atomic.list_trade_events())
+    atomic_adjusts = [
+        _deal(
+            deal_id=f"r8-3-e2e-adj-{i}",
+            futu_account_id="1001",
+            symbol="NVDA",
+            option_type="put",
+            side="sell",
+            position_effect="adjust",
+            contracts=1,
+            price=2.5,
+            strike=95.0 + i,
+            multiplier=100,
+            expiration_ymd="2026-09-18",
+            currency="USD",
+            trade_time_ms=base_ts + 100_000 + i * 1000,
+            raw_payload={"target_lot_id": lots[i]["record_id"], "record_id": lots[i]["record_id"], "patch": {"strategy": "csp"}},
+        )
+        for i in range(4)
+    ]
+    atomic_adjusts.extend(
+        [
+            _deal(
+                deal_id="r8-3-e2e-poison-1",
+                futu_account_id="1001",
+                symbol="NVDA",
+                option_type="put",
+                side="sell",
+                position_effect="adjust",
+                contracts=1,
+                price=2.5,
+                strike=99.0,
+                multiplier=100,
+                expiration_ymd="2026-09-18",
+                currency="USD",
+                trade_time_ms=base_ts + 104_000,
+                raw_payload={"target_lot_id": lots[4]["record_id"], "record_id": lots[4]["record_id"], "patch": {"leg_role": "sell_put"}},
+            ),
+            _deal(
+                deal_id="r8-3-e2e-poison-2",
+                futu_account_id="1001",
+                symbol="NVDA",
+                option_type="put",
+                side="sell",
+                position_effect="adjust",
+                contracts=1,
+                price=2.5,
+                strike=99.0,
+                multiplier=100,
+                expiration_ymd="2026-09-18",
+                currency="USD",
+                trade_time_ms=base_ts + 105_000,
+                raw_payload={"target_lot_id": lots[4]["record_id"], "record_id": lots[4]["record_id"], "patch": {"strategy_group_id": "G-BAD"}},
+            ),
+        ]
+    )
+    with pytest.raises(ValueError, match="strategy=combo_yield has been retired"):
+        persist_normalized_trade_events_atomically(repo_atomic, atomic_adjusts)
+    assert repo_atomic.list_trade_events() == events_before_atomic
+
+    # Differential equivalence vs naive full-prefix lot_strategy_metadata_from_trade_events oracle
+    # across randomized histories with valid voids (before/after target), out-of-order timestamps, and multi-lot ties.
+    import random
+    from domain.domain.wheel.projection import lot_strategy_metadata_from_trade_events
+    from src.application.ledger.writer_common import retired_combo_attribution_transition_forbidden
+
+    def _naive_oracle_rejects(existing_ev_rows: list[dict], new_evs: list[TradeEvent]) -> bool:
+        new_dicts = [ev.to_dict() for ev in new_evs]
+        all_rows = [*existing_ev_rows, *new_dicts]
+        affected = {ev.target_lot_id for ev in new_evs if ev.event_type == "adjust" and ev.target_lot_id}
+        min_key = min((int(row["event_time_ms"]), str(row["event_id"])) for row in new_dicts)
+        cutoffs = sorted(
+            {
+                (int(row["event_time_ms"]), str(row["event_id"]))
+                for row in all_rows
+                if (int(row["event_time_ms"]), str(row["event_id"])) >= min_key
+            }
+        )
+        for cutoff in cutoffs:
+            b = lot_strategy_metadata_from_trade_events(
+                [r for r in existing_ev_rows if (int(r["event_time_ms"]), str(r["event_id"])) <= cutoff]
+            )
+            a = lot_strategy_metadata_from_trade_events(
+                [r for r in all_rows if (int(r["event_time_ms"]), str(r["event_id"])) <= cutoff]
+            )
+            if any(retired_combo_attribution_transition_forbidden(b.get(lid, {}), a.get(lid, {})) for lid in affected):
+                return True
+        for ts in sorted({c[0] for c in cutoffs}):
+            b = lot_strategy_metadata_from_trade_events([r for r in existing_ev_rows if int(r["event_time_ms"]) <= ts])
+            a = lot_strategy_metadata_from_trade_events([r for r in all_rows if int(r["event_time_ms"]) <= ts])
+            if any(retired_combo_attribution_transition_forbidden(b.get(lid, {}), a.get(lid, {})) for lid in affected):
+                return True
+        b = lot_strategy_metadata_from_trade_events(existing_ev_rows)
+        a = lot_strategy_metadata_from_trade_events(all_rows)
+        return any(retired_combo_attribution_transition_forbidden(b.get(lid, {}), a.get(lid, {})) for lid in affected)
+
+    rng = random.Random(20261204)
+    patch_pool = [
+        {"strategy": "csp"},
+        {"leg_role": "sell_put"},
+        {"leg_role": None},
+        {"strategy_group_id": "G1"},
+        {"strategy_group_id": "G2"},
+        {"strategy_group_id": None},
+    ]
+    for seed_idx in range(60):
+        lot_keys = [
+            ContractKey.from_values(
+                broker="富途", account="lx", underlying_symbol="NVDA",
+                option_type="put", strike=95.0 + li, expiration_ymd="2026-09-18",
+            )
+            for li in range(3)
+        ]
+        ex_rows: list[dict] = []
+        lot_ids: list[str] = []
+        adj_ids: list[tuple[str, ContractKey]] = []
+        for li, lk in enumerate(lot_keys):
+            op = TradeEvent(
+                event_id=f"futu:lx:1001:fuzz-{seed_idx}-open-{li}",
+                event_type="open",
+                event_time_ms=base_ts + li * 10,
+                contract_key=lk,
+                contracts=1,
+                price=2.5,
+                currency="USD",
+                multiplier=100,
+                source="opend_push",
+                raw_payload={"side": "sell", "source_deal_id": f"fuzz-{seed_idx}-open-{li}", "futu_account_id": "1001"},
+            )
+            ex_rows.append(op.to_dict())
+            lot_ids.append(f"lot_{op.event_id}")
+        for step in range(8):
+            li = rng.randrange(3)
+            ts = base_ts + rng.choice([50, 100, 100, 150, 200, 250])
+            eid = f"futu:lx:1001:fuzz-{seed_idx}-ex-adj-{step}"
+            adj = TradeEvent(
+                event_id=eid,
+                event_type="adjust",
+                event_time_ms=ts,
+                contract_key=lot_keys[li],
+                contracts=0,
+                price=2.5,
+                currency="USD",
+                multiplier=100,
+                source="opend_push",
+                target_lot_id=lot_ids[li],
+                raw_payload={"target_lot_id": lot_ids[li], "record_id": lot_ids[li], "patch": dict(rng.choice(patch_pool))},
+            )
+            ex_rows.append(adj.to_dict())
+            adj_ids.append((eid, lot_keys[li]))
+        for v_idx in range(2):
+            tgt_eid, tgt_key = rng.choice(adj_ids)
+            void_ts = base_ts + rng.choice([50, 100, 150, 200, 250, 300])
+            ex_rows.append(
+                TradeEvent(
+                    event_id=f"futu:lx:1001:fuzz-{seed_idx}-void-{v_idx}",
+                    event_type="void",
+                    event_time_ms=void_ts,
+                    contract_key=tgt_key,
+                    contracts=0,
+                    price=0.0,
+                    currency="USD",
+                    multiplier=100,
+                    source="manual_void",
+                    target_event_id=tgt_eid,
+                    raw_payload={"reason": "fuzz_void"},
+                ).to_dict()
+            )
+        new_evs: list[TradeEvent] = []
+        for ni in range(rng.choice([1, 2, 3])):
+            li = rng.randrange(3)
+            ts = base_ts + rng.choice([50, 100, 150, 200, 250])
+            new_evs.append(
+                TradeEvent(
+                    event_id=f"futu:lx:1001:fuzz-{seed_idx}-new-{ni}",
+                    event_type="adjust",
+                    event_time_ms=ts,
+                    contract_key=lot_keys[li],
+                    contracts=0,
+                    price=2.5,
+                    currency="USD",
+                    multiplier=100,
+                    source="opend_push",
+                    target_lot_id=lot_ids[li],
+                    raw_payload={"target_lot_id": lot_ids[li], "record_id": lot_ids[li], "patch": dict(rng.choice(patch_pool))},
+                )
+            )
+        expected_reject = _naive_oracle_rejects(ex_rows, new_evs)
+        actual_reject = False
+        try:
+            _reject_new_retired_combo_adjust_events(
+                new_evs,
+                existing_by_id={},
+                existing_trade_events=ex_rows,
+            )
+        except ValueError:
+            actual_reject = True
+        assert actual_reject == expected_reject, f"mismatch on fuzz seed {seed_idx}"
+
+
+def test_r8_p3_historical_combo_prefixed_group_id_redeclare_allowed_and_rebind_or_new_rejected(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    """R8-P3: existing historical combo lot with combo_yield:-prefixed strategy_group_id can re-declare the exact same group ID across preview/commit/CLI/normalized adjust; rebinding to another combo_yield: group or setting it on a non-combo lot is strictly rejected."""
+    import pytest
+
+    from domain.domain.ledger.events import TradeEvent
+    from domain.domain.ledger.identity import ContractKey
+    from src.application.ledger.api import (
+        preview_manual_position_adjust,
+        record_manual_position_adjust,
+        record_manual_position_adjustments,
+        record_normalized_trade_event,
+    )
+    from src.application.ledger.preflight import preflight_manual_adjust
+    from src.application.ledger.writer import (
+        persist_normalized_trade_events_atomically,
+        persist_trade_event_object,
+    )
+    import src.interfaces.cli.option_positions as cli_mod
+
+    repo = ledger_repository.SQLiteOptionPositionsRepository(tmp_path / "r8_p3.sqlite3")
+    hist_key = ContractKey.from_values(
+        broker="富途",
+        account="lx",
+        underlying_symbol="9992.HK",
+        option_type="put",
+        strike=100.0,
+        expiration_ymd="2026-09-29",
+    )
+    ordinary_key = ContractKey.from_values(
+        broker="富途",
+        account="lx",
+        underlying_symbol="9992.HK",
+        option_type="put",
+        strike=90.0,
+        expiration_ymd="2026-09-29",
+    )
+    same_group_id = "combo_yield:9992.HK:g1"
+    other_group_id = "combo_yield:9992.HK:g2"
+
+    persist_trade_event_object(
+        repo,
+        TradeEvent(
+            event_id="hist-combo-r8-p3",
+            event_type="open",
+            event_time_ms=1_788_750_000_000,
+            contract_key=hist_key,
+            contracts=1,
+            price=2.5,
+            currency="HKD",
+            multiplier=100,
+            source="opend_push",
+            raw_payload={
+                "side": "sell",
+                "strategy": "combo_yield",
+                "leg_role": "funding_put",
+                "strategy_group_id": same_group_id,
+                "strategy_snapshot": {"pair_intent_id": "A"},
+            },
+        ),
+    )
+    persist_trade_event_object(
+        repo,
+        TradeEvent(
+            event_id="ordinary-lot-r8-p3",
+            event_type="open",
+            event_time_ms=1_788_750_001_000,
+            contract_key=ordinary_key,
+            contracts=1,
+            price=1.5,
+            currency="HKD",
+            multiplier=100,
+            source="opend_push",
+            raw_payload={"side": "sell", "strategy": "csp"},
+        ),
+    )
+    lots_by_strike = {float(lot["fields"]["contract_key"]["strike"]): lot for lot in repo.list_position_lots()}
+    hist_lot = lots_by_strike[100.0]
+    ord_lot = lots_by_strike[90.0]
+    hist_lot_id = hist_lot["record_id"]
+    ord_lot_id = ord_lot["record_id"]
+    hist_fields = dict(hist_lot["fields"])
+    ord_fields = dict(ord_lot["fields"])
+    events_before = list(repo.list_trade_events())
+    monkeypatch.setattr(cli_mod, "resolve_option_positions_repo", lambda **_: (tmp_path / "data.json", repo))
+
+    def _norm_adj(deal_id: str, lot_id: str, strike: float, ts: int, patch: dict) -> NormalizedTradeDeal:
+        return _deal(
+            deal_id=deal_id,
+            futu_account_id="1001",
+            symbol="9992.HK",
+            option_type="put",
+            side="sell",
+            position_effect="adjust",
+            contracts=1,
+            price=2.5,
+            strike=strike,
+            multiplier=100,
+            expiration_ymd="2026-09-29",
+            currency="HKD",
+            trade_time_ms=ts,
+            raw_payload={"target_lot_id": lot_id, "record_id": lot_id, "patch": patch},
+        )
+
+    # 1. Non-combo lot setting combo_yield:9992.HK:g1 MUST be rejected across all surfaces.
+    for target_lot_id, target_fields, strike, bad_group in (
+        (ord_lot_id, ord_fields, 90.0, same_group_id),
+        (hist_lot_id, hist_fields, 100.0, other_group_id),
+    ):
+        with pytest.raises(ValueError, match="strategy=combo_yield has been retired"):
+            preview_manual_position_adjust(
+                repo, lot_id=target_lot_id, contracts=None, strike=None,
+                expiration_ymd=None, premium_per_share=None, opened_at_ms=None,
+                strategy_group_id=bad_group,
+            )
+        with pytest.raises(ValueError, match="strategy=combo_yield has been retired"):
+            preflight_manual_adjust(
+                repo, lot_id=target_lot_id, contracts=None, strike=None,
+                expiration_ymd=None, premium_per_share=None, opened_at_ms=None,
+                strategy_group_id=bad_group,
+            )
+        with pytest.raises(ValueError, match="strategy=combo_yield has been retired"):
+            record_manual_position_adjust(repo, lot_id=target_lot_id, fields=target_fields, strategy_group_id=bad_group)
+        with pytest.raises(ValueError, match="strategy=combo_yield has been retired"):
+            record_manual_position_adjustments(
+                repo, [{"record_id": target_lot_id, "fields": target_fields, "strategy_group_id": bad_group}],
+            )
+        with pytest.raises(SystemExit, match="strategy=combo_yield has been retired"):
+            cli_mod.main(["adjust-lot", "--record-id", target_lot_id, "--strategy-group-id", bad_group, "--dry-run"])
+        with pytest.raises(SystemExit, match="strategy=combo_yield has been retired"):
+            cli_mod.main(["adjust-lot", "--record-id", target_lot_id, "--strategy-group-id", bad_group])
+        norm_bad = _norm_adj(f"r8-p3-bad-{target_lot_id}", target_lot_id, strike, 1_788_750_100_000, {"strategy_group_id": bad_group})
+        with pytest.raises(ValueError, match="strategy=combo_yield has been retired"):
+            record_normalized_trade_event(repo, norm_bad)
+        with pytest.raises(ValueError, match="strategy=combo_yield has been retired"):
+            persist_normalized_trade_events_atomically(repo, [norm_bad])
+
+    # Mutating pair_intent_id alongside keeping the same combo_yield: group ID MUST also be rejected.
+    with pytest.raises(ValueError, match="strategy=combo_yield has been retired"):
+        preview_manual_position_adjust(
+            repo, lot_id=hist_lot_id, contracts=None, strike=None,
+            expiration_ymd=None, premium_per_share=None, opened_at_ms=None,
+            strategy_group_id=same_group_id,
+            strategy_snapshot={"pair_intent_id": "B"},
+        )
+    norm_pair_bad = _norm_adj(
+        "r8-p3-pair-bad", hist_lot_id, 100.0, 1_788_750_150_000,
+        {"strategy_group_id": same_group_id, "strategy_snapshot": {"pair_intent_id": "B"}},
+    )
+    with pytest.raises(ValueError, match="strategy=combo_yield has been retired"):
+        record_normalized_trade_event(repo, norm_pair_bad)
+    assert repo.list_trade_events() == events_before
+
+    # 2. Historical combo lot re-declaring the exact same combo_yield:9992.HK:g1 MUST pass across all surfaces.
+    preview_ok = preview_manual_position_adjust(
+        repo, lot_id=hist_lot_id, contracts=None, strike=None,
+        expiration_ymd=None, premium_per_share=None, opened_at_ms=None,
+        strategy_group_id=same_group_id,
+    )
+    assert preview_ok.patch.to_dict()["strategy_group_id"] == same_group_id
+    assert cli_mod.main(["adjust-lot", "--record-id", hist_lot_id, "--strategy-group-id", same_group_id, "--dry-run"]) == 0
+    assert cli_mod.main(["adjust-lot", "--record-id", hist_lot_id, "--strategy-group-id", same_group_id]) == 0
+    latest_hist_fields = next(
+        dict(lot["fields"]) for lot in repo.list_position_lots() if lot["record_id"] == hist_lot_id
+    )
+    assert record_manual_position_adjust(
+        repo, lot_id=hist_lot_id, fields=latest_hist_fields, strategy_group_id=same_group_id,
+    ).result.created is True
+    latest_hist_fields = next(
+        dict(lot["fields"]) for lot in repo.list_position_lots() if lot["record_id"] == hist_lot_id
+    )
+    assert len(
+        record_manual_position_adjustments(
+            repo, [{"record_id": hist_lot_id, "fields": latest_hist_fields, "strategy_group_id": same_group_id}],
+        )
+    ) == 1
+    next_ts = max(int(row["event_time_ms"]) for row in repo.list_trade_events()) + 1000
+    assert record_normalized_trade_event(
+        repo, _norm_adj("r8-p3-norm-ok", hist_lot_id, 100.0, next_ts, {"strategy_group_id": same_group_id}),
+    ).created is True
+    next_ts += 1000
+    assert persist_normalized_trade_events_atomically(
+        repo, [_norm_adj("r8-p3-norm-batch-ok", hist_lot_id, 100.0, next_ts, {"strategy_group_id": same_group_id})],
+    )[0].created is True

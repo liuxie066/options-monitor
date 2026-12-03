@@ -2078,6 +2078,7 @@ def preview_manual_position_adjust(
         leg_role=leg_role,
         strategy_group_id=strategy_group_id,
         strategy_snapshot=strategy_snapshot,
+        defer_group_id_prefix_check=bool(str(lot_id or "").strip()),
     )
     fields = repo.get_record_fields(lot_id)
     ledger_preflight = preflight_manual_adjust(

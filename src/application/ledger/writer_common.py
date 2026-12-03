@@ -282,41 +282,61 @@ def _has_retired_combo_attribution(
     mapping: Mapping[str, Any],
     *,
     has_group_id: bool = False,
+    check_group_id: bool = True,
 ) -> bool:
     effective_has_group_id = has_group_id or bool(str(mapping.get("strategy_group_id") or "").strip())
     return (
         is_retired_combo_strategy(mapping.get("strategy"))
-        or is_retired_combo_group_id(mapping.get("strategy_group_id"))
+        or (check_group_id and is_retired_combo_group_id(mapping.get("strategy_group_id")))
         or _is_retired_combo_leg_role(mapping.get("leg_role"), has_group_id=effective_has_group_id)
         or is_retired_yield_enhancement_mode(mapping.get("yield_enhancement_mode"))
     )
 
 
-def payload_has_retired_combo_attribution(payload: Mapping[str, Any] | None) -> bool:
+def payload_has_retired_combo_attribution(
+    payload: Mapping[str, Any] | None,
+    *,
+    check_group_id: bool = True,
+) -> bool:
     if not isinstance(payload, Mapping):
         return False
     snapshots = [
-        payload.get(key)
+        (key, payload.get(key))
         for key in _RETIRED_COMBO_SNAPSHOT_KEYS
         if isinstance(payload.get(key), Mapping)
     ]
-    has_group_id = _has_nonempty_group_id(payload, *snapshots)
-    if _has_retired_combo_attribution(payload, has_group_id=has_group_id):
+    has_group_id = _has_nonempty_group_id(payload, *(snap for _key, snap in snapshots))
+    if _has_retired_combo_attribution(
+        payload,
+        has_group_id=has_group_id,
+        check_group_id=check_group_id,
+    ):
         return True
     return any(
-        _has_retired_combo_attribution(snapshot, has_group_id=has_group_id)
-        for snapshot in snapshots
+        _has_retired_combo_attribution(
+            snapshot,
+            has_group_id=has_group_id,
+            check_group_id=(check_group_id or key != "strategy_snapshot"),
+        )
+        for key, snapshot in snapshots
     )
 
 
-def adjust_payload_has_retired_combo_attribution(payload: Mapping[str, Any] | None) -> bool:
+def adjust_payload_has_retired_combo_attribution(
+    payload: Mapping[str, Any] | None,
+    *,
+    allow_patch_retired_group_id: bool = False,
+) -> bool:
     """Return True if an adjust event payload attempts to write retired combo_yield attribution."""
     if not isinstance(payload, Mapping):
         return False
     if payload_has_retired_combo_attribution(payload):
         return True
     patch = payload.get("patch")
-    if isinstance(patch, Mapping) and payload_has_retired_combo_attribution(patch):
+    if isinstance(patch, Mapping) and payload_has_retired_combo_attribution(
+        patch,
+        check_group_id=not allow_patch_retired_group_id,
+    ):
         return True
     decision = payload.get("attribution_decision")
     if isinstance(decision, Mapping):
@@ -402,6 +422,7 @@ def reject_retired_combo_yield_manual_write(
     strategy_payload: Any = None,
     leg_role: Any = None,
     existing_strategy_group_id: Any = None,
+    defer_group_id_prefix_check: bool = False,
 ) -> None:
     snap = strategy_snapshot if isinstance(strategy_snapshot, Mapping) else {}
     payload = strategy_payload if isinstance(strategy_payload, Mapping) else {}
@@ -416,12 +437,17 @@ def reject_retired_combo_yield_manual_write(
         *mappings,
         extra_group_ids=(strategy_group_id, existing_strategy_group_id),
     )
+    existing_group_text = str(existing_strategy_group_id or "").strip()
     for candidate_strategy in (strategy, *(m.get("strategy") for m in mappings)):
         if is_retired_combo_strategy(candidate_strategy):
             raise ValueError(f"{action} with strategy=combo_yield has been retired")
-    for candidate_group_id in (strategy_group_id, *(m.get("strategy_group_id") for m in mappings)):
-        if is_retired_combo_group_id(candidate_group_id):
-            raise ValueError(f"{action} with strategy=combo_yield has been retired")
+    if not defer_group_id_prefix_check:
+        for candidate_group_id in (strategy_group_id, *(m.get("strategy_group_id") for m in mappings)):
+            candidate_text = str(candidate_group_id or "").strip()
+            if is_retired_combo_group_id(candidate_text) and (
+                not existing_group_text or candidate_text != existing_group_text
+            ):
+                raise ValueError(f"{action} with strategy=combo_yield has been retired")
     for candidate_leg_role in (leg_role, *(m.get("leg_role") for m in mappings)):
         if _is_retired_combo_leg_role(candidate_leg_role, has_group_id=has_group_id):
             raise ValueError(f"{action} with strategy=combo_yield has been retired")
@@ -576,9 +602,56 @@ def validate_opend_trade_time_evidence(
         raise ValueError("trade time correction requires event physical account identity")
     expected_physical_account = next(iter(event_physical_ids), "")
 
+    execution = raw.get("execution_input")
+    exec_map = execution if isinstance(execution, Mapping) else {}
+    exec_order_ns = str(
+        exec_map.get("external_order_namespace") or raw.get("external_order_namespace") or ""
+    ).strip().lower()
+    same_order_ns = exec_order_ns in {"", "futu.order"}
+    event_order_ids = {
+        text
+        for val in (
+            raw.get("order_id"),
+            raw.get("orderID"),
+            exec_map.get("external_order_id") if same_order_ns else None,
+            raw.get("external_order_id") if same_order_ns else None,
+        )
+        for text in [str(val or "").strip()]
+        if text
+    }
+    if len(event_order_ids) > 1:
+        raise ValueError("trade time correction event order identity is conflicting")
+    expected_order_id = next(iter(event_order_ids), "")
+
+    exec_deal_ns = str(
+        exec_map.get("external_id_namespace") or raw.get("external_id_namespace") or ""
+    ).strip().lower()
+    same_deal_ns = exec_deal_ns in {"", "futu.deal"}
+    event_deal_ids = {
+        text
+        for val in (
+            raw.get("source_deal_id"),
+            raw.get("deal_id"),
+            raw.get("dealID"),
+            exec_map.get("external_execution_id") if same_deal_ns else None,
+            raw.get("external_execution_id") if same_deal_ns else None,
+        )
+        for text in [str(val or "").strip()]
+        if text
+    }
+    if len(event_deal_ids) > 1:
+        raise ValueError("trade time correction event execution identity is conflicting")
+    expected_deal_id = next(iter(event_deal_ids), "")
+    is_standard_single_execution = bool(
+        isinstance(execution, Mapping)
+        and str(exec_map.get("external_execution_id") or "").strip()
+    )
+
     order_ids: list[str] = []
     order_accounts: set[str] = set()
     trade_times: list[int] = []
+    any_declared_deals = False
+    all_declared_deals: set[str] = set()
     quantity = 0
     for order in orders:
         if not isinstance(order, Mapping):
@@ -609,6 +682,23 @@ def validate_opend_trade_time_evidence(
             raise ValueError("trade time correction OpenD order time is invalid")
         if type(raw_quantity) is not int or raw_quantity <= 0:
             raise ValueError("trade time correction OpenD order quantity is invalid")
+        if "deal_ids" in order and order.get("deal_ids") is not None:
+            raw_deal_ids = order.get("deal_ids")
+            if not isinstance(raw_deal_ids, Sequence) or isinstance(raw_deal_ids, (str, bytes)):
+                raise ValueError("trade time correction OpenD order deal_ids must be a list")
+            any_declared_deals = True
+            for deal_item in raw_deal_ids:
+                deal_text = str(deal_item or "").strip()
+                if not deal_text:
+                    raise ValueError("trade time correction OpenD order deal_ids contains empty value")
+                all_declared_deals.add(deal_text)
+        for deal_key in ("deal_id", "external_execution_id"):
+            if deal_key in order and order.get(deal_key) is not None:
+                deal_text = str(order.get(deal_key) or "").strip()
+                if not deal_text:
+                    raise ValueError(f"trade time correction OpenD order {deal_key} is empty")
+                any_declared_deals = True
+                all_declared_deals.add(deal_text)
         order_ids.append(order_id)
         trade_times.append(raw_time)
         quantity += raw_quantity
@@ -616,6 +706,18 @@ def validate_opend_trade_time_evidence(
         raise ValueError("trade time correction OpenD order accounts must match")
     if len(order_ids) != len(set(order_ids)):
         raise ValueError("trade time correction OpenD order ids must be unique")
+    if expected_order_id:
+        if classification == "single_order" or is_standard_single_execution:
+            if order_ids != [expected_order_id]:
+                raise ValueError("trade time correction OpenD order id does not match the event")
+        elif len(order_ids) == 1:
+            if order_ids[0] != expected_order_id:
+                raise ValueError("trade time correction OpenD order id does not match the event")
+        elif expected_order_id not in order_ids:
+            raise ValueError("trade time correction OpenD order id does not match the event")
+    if expected_deal_id and any_declared_deals:
+        if expected_deal_id not in all_declared_deals:
+            raise ValueError("trade time correction OpenD deal id does not match the event")
     if expected_contracts is None or Decimal(quantity) != expected_contracts:
         raise ValueError("trade time correction OpenD quantity does not match the event")
     observed_at_ms = evidence.get("observed_at_ms")
