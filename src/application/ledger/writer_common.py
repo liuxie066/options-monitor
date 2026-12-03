@@ -61,6 +61,7 @@ from domain.domain.trade_contract_identity import (
     normalize_quantity_unit,
     normalize_trade_side,
 )
+from domain.domain.trade_execution import ledger_execution_event_set_is_complete
 
 from src.application.ledger.lot_resolver import LotCloseResolutionError, LotCloseSelector, resolve_fifo_close_targets
 
@@ -461,18 +462,127 @@ def authoritative_lot_strategy_state(
     return state
 
 
+_FUTU_PHYSICAL_ACCOUNT_KEYS = (
+    "futu_account_id",
+    "trd_acc_id",
+    "acc_id",
+    "account_id",
+    "trade_acc_id",
+    "accID",
+)
+
+
+def is_futu_physical_account_alias(
+    *,
+    broker: Any,
+    raw_account: Any,
+    physical_account_id: Any,
+) -> bool:
+    """Return True when raw_payload['account'] carries the Futu physical account ID rather than a ledger label."""
+    raw_text = str(raw_account or "").strip()
+    physical_text = str(physical_account_id or "").strip()
+    return bool(
+        normalize_broker(broker) == "富途"
+        and raw_text
+        and physical_text
+        and raw_text == physical_text
+    )
+
+
+def execution_event_set_is_complete(rows: Sequence[Mapping[str, Any]]) -> bool:
+    """Check execution set completeness with unified Futu physical-account alias semantics."""
+    if not rows:
+        return False
+    normalized_rows: list[dict[str, Any]] = []
+    for row in rows:
+        row_dict = dict(row)
+        raw = row_dict.get("raw_payload")
+        raw_map = raw if isinstance(raw, Mapping) else {}
+        contract = row_dict.get("contract_key")
+        contract_map = contract if isinstance(contract, Mapping) else {}
+        execution = raw_map.get("execution_input")
+        exec_map = execution if isinstance(execution, Mapping) else {}
+        ref = exec_map.get("broker_account_ref")
+        ref_map = ref if isinstance(ref, Mapping) else {}
+        broker = (
+            ref_map.get("broker_id")
+            or row_dict.get("broker")
+            or contract_map.get("broker")
+            or raw_map.get("broker")
+        )
+        exec_physical = str(
+            ref_map.get("external_account_id")
+            or raw_map.get("futu_account_id")
+            or ""
+        ).strip()
+        if normalize_broker(broker) == "富途":
+            row_physical_ids = {
+                text
+                for val in (
+                    ref_map.get("external_account_id"),
+                    *(raw_map.get(key) for key in _FUTU_PHYSICAL_ACCOUNT_KEYS),
+                )
+                for text in [str(val or "").strip()]
+                if text
+            }
+            if len(row_physical_ids) <= 1 and is_futu_physical_account_alias(
+                broker=broker,
+                raw_account=raw_map.get("account"),
+                physical_account_id=exec_physical,
+            ):
+                copied_raw = dict(raw_map)
+                copied_raw.pop("account", None)
+                copied_raw.setdefault("futu_account_id", exec_physical)
+                row_dict["raw_payload"] = copied_raw
+        normalized_rows.append(row_dict)
+    return ledger_execution_event_set_is_complete(normalized_rows)
+
+
+def _retired_combo_attribution_signature(
+    state: Mapping[str, Any] | None,
+) -> tuple[tuple[str, str, str, str], tuple[str, str, str, str]]:
+    mapping = state if isinstance(state, Mapping) else {}
+    normalized = strategy_metadata_fields_from_payload(dict(mapping), include_legacy=True)
+    effective = (
+        str(normalized.get("strategy") or "").strip().lower(),
+        str(normalized.get("leg_role") or "").strip().lower(),
+        str(normalized.get("strategy_group_id") or "").strip(),
+        str(normalized.get("yield_enhancement_mode") or "").strip().lower(),
+    )
+    snap = mapping.get("strategy_snapshot") if isinstance(mapping.get("strategy_snapshot"), Mapping) else {}
+    snap_sig = (
+        str(snap.get("strategy") or "").strip().lower(),
+        str(snap.get("leg_role") or "").strip().lower(),
+        str(snap.get("strategy_group_id") or "").strip(),
+        str(snap.get("yield_enhancement_mode") or "").strip().lower(),
+    )
+    return effective, snap_sig
+
+
+def retired_combo_attribution_transition_forbidden(
+    before_state: Mapping[str, Any] | None,
+    after_state: Mapping[str, Any] | None,
+) -> bool:
+    """Return True when a transition newly forms or rebinds retired combo attribution."""
+    if not payload_has_retired_combo_attribution(after_state):
+        return False
+    if not payload_has_retired_combo_attribution(before_state):
+        return True
+    return _retired_combo_attribution_signature(after_state) != _retired_combo_attribution_signature(before_state)
+
+
 def reject_newly_formed_retired_combo_attribution(
     *,
     action: str,
     before_state: Mapping[str, Any] | None,
     patch: Mapping[str, Any] | None,
 ) -> dict[str, Any]:
-    """Apply patch to authoritative pre-change strategy state and reject newly formed retired combo attribution."""
+    """Apply patch to authoritative pre-change strategy state and reject newly formed or rebound retired combo attribution."""
     before = dict(before_state or {})
     if not isinstance(patch, Mapping):
         return before
     after = apply_strategy_metadata_patch(before, dict(patch), include_legacy=True)
-    if not payload_has_retired_combo_attribution(before) and payload_has_retired_combo_attribution(after):
+    if retired_combo_attribution_transition_forbidden(before, after):
         raise ValueError(f"{action} with strategy=combo_yield has been retired")
     return after
 

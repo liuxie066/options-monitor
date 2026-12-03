@@ -241,7 +241,11 @@ from src.application.ledger.trade_event_pagination import (
 from src.application.ledger.writer import (
     _finish_trade_event_decision_projection as finalize_trade_event_decision_projection,
 )
-from src.application.ledger.writer_trade_events import reconcile_normalized_execution_order_identity
+from src.application.ledger.writer_trade_events import (
+    execution_event_set_is_complete,
+    reconcile_normalized_execution_order_identity,
+    verify_normalized_execution_replay,
+)
 from src.application.ledger.current_decision_projection import (
     capture_trade_event_decision_projection_fence,
 )
@@ -513,7 +517,9 @@ __all__ = [
     "order_fee_currency_matches",
     "futu_order_namespace_issue",
     "broker_external_event_key",
+    "execution_event_set_is_complete",
     "reconcile_normalized_execution_order_identity",
+    "verify_normalized_execution_replay",
     "futu_compatibility_source_key",
     "applied_execution_association_conflicts",
     "read_execution_event_candidates",
