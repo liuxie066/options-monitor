@@ -796,7 +796,11 @@ def _preflight_lot_adjustments(
     )
     results: list[ManualAdjustPreflightResult] = []
     candidate_events: list[TradeEvent] = []
-    event_rows = _optional_trade_events(repo)
+    touches_strategy = any(
+        any(raw.get(key) is not None for key in ("strategy", "leg_role", "strategy_group_id", "strategy_snapshot"))
+        for raw in adjustments
+    )
+    event_rows = _optional_trade_events(repo) if touches_strategy else None
     lot_strategy_states: dict[str, dict[str, Any]] = {}
     for raw in adjustments:
         item = dict(raw)
@@ -861,24 +865,30 @@ def _build_lot_adjust_preflight_candidate(
         raise LedgerPreflightError("record_id_required", f"{operation_label} ledger preflight requires record_id")
 
     current_fields = _current_record_fields(repo, lot_id=resolved_lot_id)
-    resolved_event_rows = event_rows if event_rows is not None else _optional_trade_events(repo)
-    before_strategy_state = authoritative_lot_strategy_state(
-        lot_id=resolved_lot_id,
-        event_rows=resolved_event_rows,
-        current_fields=current_fields,
-        lot_strategy_states=lot_strategy_states,
+    touches_strategy = any(
+        value is not None
+        for value in (strategy, leg_role, strategy_group_id, strategy_snapshot)
     )
-    reject_retired_combo_yield_manual_write(
-        action="manual adjust",
-        strategy=strategy,
-        leg_role=leg_role,
-        strategy_group_id=strategy_group_id,
-        strategy_snapshot=strategy_snapshot,
-        existing_strategy_group_id=(
-            before_strategy_state.get("strategy_group_id")
-            or current_fields.get("strategy_group_id")
-        ),
-    )
+    before_strategy_state: dict[str, Any] | None = None
+    if touches_strategy:
+        resolved_event_rows = event_rows if event_rows is not None else _optional_trade_events(repo)
+        before_strategy_state = authoritative_lot_strategy_state(
+            lot_id=resolved_lot_id,
+            event_rows=resolved_event_rows,
+            current_fields=current_fields,
+            lot_strategy_states=lot_strategy_states,
+        )
+        reject_retired_combo_yield_manual_write(
+            action="manual adjust",
+            strategy=strategy,
+            leg_role=leg_role,
+            strategy_group_id=strategy_group_id,
+            strategy_snapshot=strategy_snapshot,
+            existing_strategy_group_id=(
+                before_strategy_state.get("strategy_group_id")
+                or current_fields.get("strategy_group_id")
+            ),
+        )
     if fields is not None:
         _assert_fields_match_current(
             lot_id=resolved_lot_id,
@@ -947,13 +957,14 @@ def _build_lot_adjust_preflight_candidate(
         as_of_ms=event_time_ms,
     )
     patch = patch_contract.to_dict()
-    after_strategy_state = reject_newly_formed_retired_combo_attribution(
-        action="manual adjust",
-        before_state=before_strategy_state,
-        patch=patch,
-    )
-    if lot_strategy_states is not None:
-        lot_strategy_states[resolved_lot_id] = after_strategy_state
+    if touches_strategy:
+        after_strategy_state = reject_newly_formed_retired_combo_attribution(
+            action="manual adjust",
+            before_state=before_strategy_state,
+            patch=patch,
+        )
+        if lot_strategy_states is not None:
+            lot_strategy_states[resolved_lot_id] = after_strategy_state
     adjusted_fields = dict(current_fields)
     adjusted_fields.update(patch)
     adjusted_key = _contract_key_from_fields(adjusted_fields)
