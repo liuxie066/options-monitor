@@ -1907,7 +1907,6 @@ def _events_for_storage(
     if execution_id:
         if execution_source_identity_conflicts(raw_payload, execution):
             raise ValueError("trade_execution_identity_conflict")
-        _assert_outer_event_matches_execution(event, execution)
         # ponytail: scan existing event metadata; index this lookup if intake volume warrants it.
         ledger_rows = repo.list_trade_events(conn=conn)
         existing = [
@@ -1927,6 +1926,12 @@ def _events_for_storage(
                 _canonical_storage_event(enriched_by_id.get(str(row.get("event_id") or ""), row))
                 for row in matching
             ]
+        if isinstance(execution, Mapping) and (
+            execution.get("schema_version") == "trade_execution.v1"
+            or "price" in execution
+            or "quantity" in execution
+        ):
+            _assert_outer_event_matches_execution(event, execution)
     if isinstance(event, TradeEvent):
         # Canonical ledger events carry contract identity directly; only an
         # untargeted close still needs FIFO target resolution.
