@@ -1822,6 +1822,33 @@ def test_option_positions_cli_adjust_lot_dry_run_outputs_strategy_metadata(
     import src.interfaces.cli.option_positions as cli_mod
     data_config, repo = _active_ledger_context(tmp_path)
     _open_position(repo,
+        symbol="NVDA", option_type="call", side="short", currency="USD", strike=140.0, expiration_ymd="2026-06-19",
+        premium_per_share=1.0, opened_at_ms=1000,
+    )
+    lot = repo.list_position_lots()[0]
+
+    monkeypatch.setattr(cli_mod, "resolve_option_positions_repo", lambda **_kwargs: (data_config, repo))
+    _set_om_argv(monkeypatch, data_config,
+        "adjust-lot", "--record-id", lot["record_id"], "--strategy", "sell_call", "--leg-role", "wheel_call",
+        "--dry-run",
+)
+
+    cli_mod.main()
+
+    out = capsys.readouterr().out
+    assert "[DRY_RUN] adjust fields:" in out
+    assert '"strategy": "sell_call"' in out
+    assert '"leg_role": "wheel_call"' in out
+    assert "yield_enhancement_mode" not in out
+
+
+def test_option_positions_cli_adjust_lot_dry_run_rejects_retired_combo_yield(
+    monkeypatch,
+    tmp_path: Path,
+) -> None:
+    import src.interfaces.cli.option_positions as cli_mod
+    data_config, repo = _active_ledger_context(tmp_path)
+    _open_position(repo,
         symbol="NVDA", option_type="call", side="long", currency="USD", strike=140.0, expiration_ymd="2026-06-19",
         premium_per_share=1.0, opened_at_ms=1000,
     )
@@ -1833,13 +1860,8 @@ def test_option_positions_cli_adjust_lot_dry_run_outputs_strategy_metadata(
         "--dry-run",
 )
 
-    cli_mod.main()
-
-    out = capsys.readouterr().out
-    assert "[DRY_RUN] adjust fields:" in out
-    assert '"strategy": "combo_yield"' in out
-    assert '"leg_role": "enhancement_call"' in out
-    assert "yield_enhancement_mode" not in out
+    with pytest.raises(SystemExit, match="manual adjust with strategy=combo_yield has been retired"):
+        cli_mod.main()
 
 
 @pytest.mark.parametrize("queried_lot", ["a", "b", "other-broker", "opposite"])
