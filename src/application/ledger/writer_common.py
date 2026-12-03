@@ -190,7 +190,23 @@ _RETIRED_COMBO_GROUP_PREFIXES = ("combo_yield:", "combo:", "combo-yield:")
 _RETIRED_COMBO_STRATEGY_IDS = frozenset({STRATEGY_COMBO_YIELD, "sp_lc", "cc_lp", "csp_lc"})
 _RETIRED_COMBO_STRATEGY_LABELS = frozenset({"收益增强", "组合收益"})
 _RETIRED_COMBO_LEG_ROLES = frozenset(
-    {"funding_put", "participation_call", "enhancement_call", "long_put", "short_call"}
+    {
+        "funding_put",
+        "enhancement_put",
+        "yield_enhancement_put",
+        "participation_call",
+        "enhancement_call",
+        "long_call",
+        "upside_call",
+        "convexity_call",
+        "long_put",
+        "short_call",
+    }
+)
+_RETIRED_COMBO_SNAPSHOT_KEYS = (
+    "strategy_snapshot",
+    "open_strategy_snapshot",
+    "strategy_resolution",
 )
 _RETIRED_COMBO_ATTRIBUTION_KEYS = (
     "leg_role",
@@ -198,6 +214,7 @@ _RETIRED_COMBO_ATTRIBUTION_KEYS = (
     "structure_mode",
     "expiry_structure",
     "pair_intent_id",
+    "yield_enhancement_mode",
 )
 
 
@@ -218,25 +235,60 @@ def is_retired_combo_group_id(value: Any) -> bool:
     return text.startswith(_RETIRED_COMBO_GROUP_PREFIXES)
 
 
-def _is_retired_combo_leg_role(value: Any) -> bool:
-    return str(value or "").strip().lower() in _RETIRED_COMBO_LEG_ROLES
+def is_retired_yield_enhancement_mode(value: Any) -> bool:
+    if value is None:
+        return False
+    return bool(str(value).strip())
 
 
-def _has_retired_combo_attribution(mapping: Mapping[str, Any]) -> bool:
+def _is_retired_combo_leg_role(value: Any, *, has_group_id: bool = False) -> bool:
+    role = str(value or "").strip().lower()
+    if not role:
+        return False
+    if role in _RETIRED_COMBO_LEG_ROLES:
+        return True
+    return has_group_id and role == "sell_put"
+
+
+def _has_nonempty_group_id(*mappings: Mapping[str, Any] | None, extra_group_ids: Sequence[Any] = ()) -> bool:
+    for group_id in extra_group_ids:
+        if str(group_id or "").strip():
+            return True
+    for mapping in mappings:
+        if isinstance(mapping, Mapping) and str(mapping.get("strategy_group_id") or "").strip():
+            return True
+    return False
+
+
+def _has_retired_combo_attribution(
+    mapping: Mapping[str, Any],
+    *,
+    has_group_id: bool = False,
+) -> bool:
+    effective_has_group_id = has_group_id or bool(str(mapping.get("strategy_group_id") or "").strip())
     return (
         is_retired_combo_strategy(mapping.get("strategy"))
         or is_retired_combo_group_id(mapping.get("strategy_group_id"))
-        or _is_retired_combo_leg_role(mapping.get("leg_role"))
+        or _is_retired_combo_leg_role(mapping.get("leg_role"), has_group_id=effective_has_group_id)
+        or is_retired_yield_enhancement_mode(mapping.get("yield_enhancement_mode"))
     )
 
 
 def payload_has_retired_combo_attribution(payload: Mapping[str, Any] | None) -> bool:
     if not isinstance(payload, Mapping):
         return False
-    if _has_retired_combo_attribution(payload):
+    snapshots = [
+        payload.get(key)
+        for key in _RETIRED_COMBO_SNAPSHOT_KEYS
+        if isinstance(payload.get(key), Mapping)
+    ]
+    has_group_id = _has_nonempty_group_id(payload, *snapshots)
+    if _has_retired_combo_attribution(payload, has_group_id=has_group_id):
         return True
-    snapshot = payload.get("strategy_snapshot")
-    return isinstance(snapshot, Mapping) and _has_retired_combo_attribution(snapshot)
+    return any(
+        _has_retired_combo_attribution(snapshot, has_group_id=has_group_id)
+        for snapshot in snapshots
+    )
 
 
 def adjust_payload_has_retired_combo_attribution(payload: Mapping[str, Any] | None) -> bool:
@@ -250,7 +302,7 @@ def adjust_payload_has_retired_combo_attribution(payload: Mapping[str, Any] | No
         return True
     decision = payload.get("attribution_decision")
     if isinstance(decision, Mapping):
-        if _has_retired_combo_attribution(decision) or is_retired_combo_strategy(
+        if payload_has_retired_combo_attribution(decision) or is_retired_combo_strategy(
             decision.get("target_strategy")
         ):
             return True
@@ -259,7 +311,7 @@ def adjust_payload_has_retired_combo_attribution(payload: Mapping[str, Any] | No
             for member in members:
                 if isinstance(member, Mapping):
                     after = member.get("after")
-                    if isinstance(after, Mapping) and _has_retired_combo_attribution(after):
+                    if isinstance(after, Mapping) and payload_has_retired_combo_attribution(after):
                         return True
     return False
 
@@ -267,16 +319,23 @@ def adjust_payload_has_retired_combo_attribution(payload: Mapping[str, Any] | No
 def strip_retired_combo_yield_attribution(payload: Mapping[str, Any] | None) -> dict[str, Any]:
     """Strip retired combo_yield attribution from new broker open payloads while preserving economics."""
 
-    out = strip_retired_strategy_metadata(dict(payload or {}))
-    snapshot = out.get("strategy_snapshot")
-    snapshot_dict = dict(snapshot) if isinstance(snapshot, Mapping) else None
-    top_retired = _has_retired_combo_attribution(out)
-    snap_retired = (
-        _has_retired_combo_attribution(snapshot_dict)
-        if snapshot_dict is not None
-        else False
-    )
-    if top_retired or snap_retired:
+    raw_input = dict(payload or {})
+    out = strip_retired_strategy_metadata(raw_input)
+    snapshots = {
+        key: dict(out[key])
+        for key in _RETIRED_COMBO_SNAPSHOT_KEYS
+        if isinstance(out.get(key), Mapping)
+    }
+    for snapshot_dict in snapshots.values():
+        snapshot_dict.pop("yield_enhancement_mode", None)
+    has_group_id = _has_nonempty_group_id(out, *snapshots.values())
+    top_retired = _has_retired_combo_attribution(out, has_group_id=has_group_id)
+    snap_retired_by_key = {
+        key: _has_retired_combo_attribution(snapshot_dict, has_group_id=has_group_id)
+        for key, snapshot_dict in snapshots.items()
+    }
+    any_retired = top_retired or any(snap_retired_by_key.values())
+    if any_retired:
         if is_retired_combo_strategy(out.get("strategy")):
             out.pop("strategy", None)
         top_has_active_strategy = bool(str(out.get("strategy") or "").strip())
@@ -286,24 +345,33 @@ def strip_retired_combo_yield_attribution(payload: Mapping[str, Any] | None) -> 
         else:
             if is_retired_combo_group_id(out.get("strategy_group_id")):
                 out.pop("strategy_group_id", None)
-            if _is_retired_combo_leg_role(out.get("leg_role")):
+            if _is_retired_combo_leg_role(out.get("leg_role"), has_group_id=has_group_id):
                 out.pop("leg_role", None)
-        if snapshot_dict is not None:
+            out.pop("yield_enhancement_mode", None)
+        for snap_key, snapshot_dict in snapshots.items():
             if is_retired_combo_strategy(snapshot_dict.get("strategy")):
                 snapshot_dict.pop("strategy", None)
             snap_has_active_strategy = bool(str(snapshot_dict.get("strategy") or "").strip())
-            if snap_retired or not snap_has_active_strategy:
+            if snap_retired_by_key[snap_key] or not snap_has_active_strategy:
                 for key in _RETIRED_COMBO_ATTRIBUTION_KEYS:
                     snapshot_dict.pop(key, None)
             else:
                 if is_retired_combo_group_id(snapshot_dict.get("strategy_group_id")):
                     snapshot_dict.pop("strategy_group_id", None)
-                if _is_retired_combo_leg_role(snapshot_dict.get("leg_role")):
+                if _is_retired_combo_leg_role(snapshot_dict.get("leg_role"), has_group_id=has_group_id):
                     snapshot_dict.pop("leg_role", None)
+                snapshot_dict.pop("yield_enhancement_mode", None)
             if snapshot_dict:
-                out["strategy_snapshot"] = snapshot_dict
+                out[snap_key] = snapshot_dict
             else:
-                out.pop("strategy_snapshot", None)
+                out.pop(snap_key, None)
+    else:
+        for snap_key, snapshot_dict in snapshots.items():
+            if snap_key != "strategy_snapshot":
+                if snapshot_dict:
+                    out[snap_key] = snapshot_dict
+                else:
+                    out.pop(snap_key, None)
     return out
 
 
@@ -314,19 +382,35 @@ def reject_retired_combo_yield_manual_write(
     strategy_group_id: Any = None,
     strategy_snapshot: Any = None,
     strategy_payload: Any = None,
+    leg_role: Any = None,
+    existing_strategy_group_id: Any = None,
 ) -> None:
-    snap = strategy_snapshot if isinstance(strategy_snapshot, dict) else {}
-    payload = strategy_payload if isinstance(strategy_payload, dict) else {}
-    for candidate_strategy in (strategy, snap.get("strategy"), payload.get("strategy")):
+    snap = strategy_snapshot if isinstance(strategy_snapshot, Mapping) else {}
+    payload = strategy_payload if isinstance(strategy_payload, Mapping) else {}
+    nested_snaps = [
+        container.get(key)
+        for container in (snap, payload)
+        for key in _RETIRED_COMBO_SNAPSHOT_KEYS
+        if isinstance(container.get(key), Mapping)
+    ]
+    mappings: list[Mapping[str, Any]] = [snap, payload, *nested_snaps]
+    has_group_id = _has_nonempty_group_id(
+        *mappings,
+        extra_group_ids=(strategy_group_id, existing_strategy_group_id),
+    )
+    for candidate_strategy in (strategy, *(m.get("strategy") for m in mappings)):
         if is_retired_combo_strategy(candidate_strategy):
             raise ValueError(f"{action} with strategy=combo_yield has been retired")
-    for candidate_group_id in (
-        strategy_group_id,
-        snap.get("strategy_group_id"),
-        payload.get("strategy_group_id"),
-    ):
+    for candidate_group_id in (strategy_group_id, *(m.get("strategy_group_id") for m in mappings)):
         if is_retired_combo_group_id(candidate_group_id):
             raise ValueError(f"{action} with strategy=combo_yield has been retired")
+    for candidate_leg_role in (leg_role, *(m.get("leg_role") for m in mappings)):
+        if _is_retired_combo_leg_role(candidate_leg_role, has_group_id=has_group_id):
+            raise ValueError(f"{action} with strategy=combo_yield has been retired")
+    if action != "manual open":
+        for candidate_mode in (m.get("yield_enhancement_mode") for m in mappings):
+            if is_retired_yield_enhancement_mode(candidate_mode):
+                raise ValueError(f"{action} with strategy=combo_yield has been retired")
 
 
 def safe_int_count(value: Any) -> int:
