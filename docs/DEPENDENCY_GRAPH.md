@@ -12,8 +12,8 @@ Limitations: this captures Python import edges only. It does not see dynamic imp
 
 ## Summary
 
-- Python files scanned: 1648 (`src`: 648, `domain`: 107, `scripts`: 36, `tests`: 853)
-- Internal import edges: 14856 total, 4895 production/script edges excluding tests
+- Python files scanned: 1647 (`src`: 648, `domain`: 107, `scripts`: 36, `tests`: 852)
+- Internal import edges: 14839 total, 4888 production/script edges excluding tests
 - Parse errors: 0
 - Boundary guard status: **PASS**
 - Production module cycles: 0
@@ -33,7 +33,7 @@ flowchart LR
   storage["domain.storage"]
   application -->|786| domain
   application -->|4| domain_services
-  application -->|249| infrastructure
+  application -->|248| infrastructure
   application -->|2| om_strategy_core
   application -->|65| storage
   domain_services -->|6| domain
@@ -51,7 +51,7 @@ flowchart LR
   scripts -->|2| tests
   src -->|1| application
   storage -->|1| domain
-  tests -->|7433| application
+  tests -->|7426| application
   tests -->|896| domain
   tests -->|2| domain_services
   tests -->|521| infrastructure
@@ -67,7 +67,7 @@ flowchart LR
 |---|---|---|
 | application | domain | 786 |
 | interfaces | application | 265 |
-| application | infrastructure | 249 |
+| application | infrastructure | 248 |
 | scripts | application | 105 |
 | application | storage | 65 |
 | infrastructure | application | 48 |
@@ -90,7 +90,7 @@ flowchart LR
 
 | from | to | imports |
 |---|---|---|
-| tests | application | 7433 |
+| tests | application | 7426 |
 | tests | domain | 896 |
 | tests | interfaces | 537 |
 | tests | infrastructure | 521 |
@@ -108,7 +108,7 @@ The full compressed Mermaid graph is in [`docs/dependency_graph.mmd`](dependency
 | src.application | domain.domain | 342 |
 | src.interfaces | src.application | 206 |
 | src.application.ledger | domain.domain | 191 |
-| src.application | src.infrastructure | 177 |
+| src.application | src.infrastructure | 176 |
 | scripts | src.application | 85 |
 | src.application.ledger | domain.domain.ledger | 81 |
 | src.application.trades | domain.domain | 73 |
@@ -134,7 +134,6 @@ The full compressed Mermaid graph is in [`docs/dependency_graph.mmd`](dependency
 | src.interfaces | src.application.trades | 17 |
 | src.application.trades | src.infrastructure | 16 |
 | src.application | src.application.positions | 13 |
-| src.application | src.application.research | 13 |
 | src.application.multi_tick | src.infrastructure | 13 |
 | src.application.setup | src.application | 13 |
 | src.application.positions | domain.domain | 12 |
@@ -143,6 +142,7 @@ The full compressed Mermaid graph is in [`docs/dependency_graph.mmd`](dependency
 | scripts | src.infrastructure | 11 |
 | src.application.positions | domain.storage | 10 |
 | scripts | src.application.ledger | 10 |
+| src.application | src.application.research | 9 |
 | src.infrastructure | domain.domain | 9 |
 | domain.domain.engine | domain.domain | 9 |
 | src.application.positions | domain.domain.ledger | 8 |
@@ -214,7 +214,7 @@ Package-level cycles are expected to be noisier because many flat `src.applicati
 | src.application.ledger.api | 57 |
 | src.application.trades.auto_intake | 51 |
 | src.application.ledger.trade_attribution | 44 |
-| src.application.multi_tick.required_data_prefetch | 43 |
+| src.application.multi_tick.required_data_prefetch | 41 |
 | src.interfaces.cli.main | 41 |
 | src.application.multi_account_tick | 39 |
 | src.application.agent_tools.runtime_status_impl | 37 |

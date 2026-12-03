@@ -121,7 +121,8 @@ def test_fallback_fills_missing_iv_when_batch_fails(monkeypatch, tmp_path: Path)
     assert payload["meta"]["snapshot_fallback_filled"] == 2
     assert payload["meta"]["snapshot_fallback_failed"] == 0
     assert payload["meta"]["snapshot_errors"] == []
-    snapshots = payload["meta"]["research_prescreen"]["snapshots"]
+    assert "research_prescreen" not in payload["meta"]
+    snapshots = payload["meta"]["snapshot_fetch_diagnostics"]
     assert len(snapshots["attempt_errors"]) == 1
     assert snapshots["attempt_errors"][0]["stage"] == "market_snapshot"
     assert snapshots["attempt_errors"][0]["batch_size"] == 2

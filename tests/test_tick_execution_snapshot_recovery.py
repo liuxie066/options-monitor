@@ -146,7 +146,8 @@ def test_complete_snapshot_recovery_is_consumable_by_real_frozen_reader(monkeypa
     assert meta["snapshot_errors"] == []
     assert meta["snapshot_fallback_filled"] == int(case == "recovered")
     assert len(gateway.calls) == (2 if case == "recovered" else 1)
-    requests = meta["research_prescreen"]["snapshots"]["batch_receipts"]
+    assert "research_prescreen" not in meta
+    requests = meta["snapshot_fetch_diagnostics"]["batch_receipts"]
     assert [item["stage"] for item in requests] == (
         ["market_snapshot", "market_snapshot_fallback"] if case == "recovered" else ["market_snapshot"]
     )
@@ -156,7 +157,7 @@ def test_complete_snapshot_recovery_is_consumable_by_real_frozen_reader(monkeypa
         assert requests[0]["error_code"] == "RuntimeError"
         assert "Timeout" in requests[0]["message"]
         assert requests[1]["status"] == "received"
-        attempt_errors = meta["research_prescreen"]["snapshots"]["attempt_errors"]
+        attempt_errors = meta["snapshot_fetch_diagnostics"]["attempt_errors"]
         assert len(attempt_errors) == 1
         assert attempt_errors[0]["error_code"] == "TRANSIENT"
         assert "Timeout" in attempt_errors[0]["message"]
@@ -175,7 +176,7 @@ def test_unresolved_or_invalid_provider_facts_still_fail_finalization(monkeypatc
         assert payload["meta"]["errors"]
     if case in {"missing", "duplicate", "unexpected"}:
         assert len(gateway.calls) == 2
-        assert [item["stage"] for item in payload["meta"]["research_prescreen"]["snapshots"]["batch_receipts"]] == [
+        assert [item["stage"] for item in payload["meta"]["snapshot_fetch_diagnostics"]["batch_receipts"]] == [
             "market_snapshot", "market_snapshot_fallback",
         ]
     with pytest.raises(SourceReceiptError):

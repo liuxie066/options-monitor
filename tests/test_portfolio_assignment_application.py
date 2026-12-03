@@ -1424,6 +1424,7 @@ def test_hk_lunch_reopen_valuation_uses_lazy_calendar_and_preserves_rejected_aud
             return reopen_utc.astimezone(tz) if tz else reopen_utc.replace(tzinfo=None)
 
     monkeypatch.setattr(application, "datetime", FrozenDateTime)
+    monkeypatch.setattr("src.infrastructure.exchange_rates._utc_now", lambda: reopen_utc)
     calendar_calls = []
 
     class Gateway:
@@ -1547,6 +1548,7 @@ def test_prepare_position_sizing_evidence_isolates_rejected_quotes_and_omits_fal
             return reopen_utc.astimezone(tz) if tz else reopen_utc.replace(tzinfo=None)
 
     monkeypatch.setattr(application, "datetime", FrozenDateTime)
+    monkeypatch.setattr("src.infrastructure.exchange_rates._utc_now", lambda: reopen_utc)
 
     class Gateway:
         def close(self):
