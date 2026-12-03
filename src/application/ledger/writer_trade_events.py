@@ -8,8 +8,9 @@ from domain.domain.decision_state_fingerprint import canonical_sha256
 from domain.domain.ledger import position_lots_fingerprint
 from domain.domain.lifecycle_allocation import validate_stock_settlement_allocation_group
 from domain.domain.trade_execution import (
-    execution_economic_content, execution_source_identity_conflicts, ledger_close_allocation_set_is_complete,
-    ledger_execution_event_set_is_complete, normalize_execution_input, structured_deal_keys_from_ledger_event,
+    execution_economic_content, execution_instant_milliseconds, execution_source_identity_conflicts,
+    ledger_close_allocation_set_is_complete, ledger_execution_event_set_is_complete,
+    normalize_execution_input, structured_deal_keys_from_ledger_event,
 )
 from .event_codec import trade_event_application_payload, valid_void_target_event_id
 
@@ -35,6 +36,7 @@ from .writer_common import (
     build_notification_intent,
     canonical_contract_symbol,
     canonical_decimal_text,
+    canonical_retired_combo_strategy_group,
     canonical_state_fingerprint,
     capture_current_decision_projection_fence,
     capture_trade_event_decision_projection_fence,
@@ -46,6 +48,7 @@ from .writer_common import (
     is_retired_combo_strategy,
     json,
     load_cash_fx_payload,
+    lot_strategy_metadata_from_trade_events,
     normalize_broker,
     normalize_asset_type,
     normalize_contract_expiration,
@@ -58,6 +61,7 @@ from .writer_common import (
     projection_diagnostics_summary,
     projection_refresh_result_from_runtime,
     quantize_money,
+    reject_newly_formed_retired_combo_attribution,
     replace,
     resolve_fifo_close_targets,
     run_position_projection_in_transaction,
@@ -132,13 +136,15 @@ def _reject_new_retired_combo_adjust_events(
     events: Sequence[TradeEvent],
     *,
     existing_by_id: Mapping[str, dict[str, Any]],
+    existing_trade_events: Sequence[Mapping[str, Any]] | None = None,
 ) -> None:
-    """Reject new normalized adjust events carrying retired combo_yield attribution.
+    """Reject new normalized adjust events carrying or newly forming retired combo_yield attribution.
 
     Existing stored adjust events are exempt here so historical replays continue
     through canonical storage equality verification.
     """
     incoming_raw_map = _INCOMING_NORMALIZED_RAW_PAYLOADS.get() or {}
+    lot_strategy_states: dict[str, dict[str, Any]] | None = None
     for item in events:
         if item.event_type == "adjust" and item.event_id not in existing_by_id:
             raw_input = incoming_raw_map.get(item.event_id)
@@ -149,6 +155,102 @@ def _reject_new_retired_combo_adjust_events(
                 raise ValueError(
                     "normalized trade adjust with strategy=combo_yield has been retired"
                 )
+            payload = item.raw_payload or {}
+            patch = payload.get("patch")
+            lot_id = str(
+                item.target_lot_id
+                or payload.get("target_lot_id")
+                or payload.get("record_id")
+                or ""
+            ).strip()
+            if lot_id and isinstance(patch, Mapping):
+                if lot_strategy_states is None:
+                    lot_strategy_states = (
+                        lot_strategy_metadata_from_trade_events(existing_trade_events)
+                        if existing_trade_events
+                        else {}
+                    )
+                before_state = dict(lot_strategy_states.get(lot_id, {}))
+                lot_strategy_states[lot_id] = reject_newly_formed_retired_combo_attribution(
+                    action="normalized trade adjust",
+                    before_state=before_state,
+                    patch=patch,
+                )
+
+
+def _assert_execution_allocation_groups_complete(
+    storage_events: Sequence[TradeEvent],
+    *,
+    existing_by_id: Mapping[str, dict[str, Any]],
+    allow_existing_single_child_replay: bool,
+) -> None:
+    """Reject first-time publication of incomplete execution split allocations."""
+    allocation_groups: dict[str, list[TradeEvent]] = {}
+    for item in storage_events:
+        raw = item.raw_payload or {}
+        exec_id = execution_identity_from_input(raw.get("execution_input"))
+        if raw.get("broker_deal_completion") or exec_id:
+            key = exec_id or str(raw.get("source_deal_id") or item.event_id)
+            allocation_groups.setdefault(key, []).append(item)
+    for group in allocation_groups.values():
+        has_exec_id = any(
+            execution_identity_from_input((item.raw_payload or {}).get("execution_input"))
+            for item in group
+        )
+        has_completion = any((item.raw_payload or {}).get("broker_deal_completion") for item in group)
+        if not has_exec_id and not has_completion:
+            continue
+        all_existing = all(item.event_id in existing_by_id for item in group)
+        any_existing = any(item.event_id in existing_by_id for item in group)
+        if any_existing and not all_existing:
+            raise ValueError("trade_execution_split_incomplete")
+        if all_existing and allow_existing_single_child_replay:
+            # Already verified against the full stored execution group by _verify_standard_execution_replay_rows.
+            continue
+        if has_exec_id:
+            group_dicts = [item.to_dict() for item in group]
+            if not ledger_execution_event_set_is_complete(group_dicts):
+                raise ValueError("trade_execution_split_incomplete")
+            exec_quantities = {
+                Decimal(str((item.raw_payload or {})["execution_input"]["quantity"]))
+                for item in group
+                if isinstance((item.raw_payload or {}).get("execution_input"), Mapping)
+                and (item.raw_payload or {})["execution_input"].get("quantity") not in (None, "")
+            }
+            if len(exec_quantities) > 1 or (
+                len(exec_quantities) == 1
+                and sum(Decimal(str(item.contracts)) for item in group) != next(iter(exec_quantities))
+            ):
+                raise ValueError("trade_execution_split_incomplete")
+        elif has_completion and not all_existing:
+            completions = [
+                (item, (item.raw_payload or {}).get("broker_deal_completion"))
+                for item in group
+            ]
+            if any(not isinstance(comp, Mapping) for _item, comp in completions):
+                raise ValueError("trade_execution_split_incomplete")
+            split_counts = {comp.get("split_count") for _item, comp in completions}
+            expected_totals = {comp.get("expected_contracts") for _item, comp in completions}
+            if len(split_counts) != 1 or len(expected_totals) != 1:
+                raise ValueError("trade_execution_split_incomplete")
+            split_count = next(iter(split_counts))
+            expected_total = next(iter(expected_totals))
+            if (
+                not isinstance(split_count, int)
+                or split_count <= 0
+                or not isinstance(expected_total, int)
+                or expected_total <= 0
+                or len(group) != split_count
+            ):
+                raise ValueError("trade_execution_split_incomplete")
+            split_indexes = {comp.get("split_index") for _item, comp in completions}
+            if split_indexes != set(range(1, split_count + 1)):
+                raise ValueError("trade_execution_split_incomplete")
+            if (
+                any(comp.get("allocated_contracts") != int(item.contracts) for item, comp in completions)
+                or sum(int(item.contracts) for item in group) != expected_total
+            ):
+                raise ValueError("trade_execution_split_incomplete")
 
 
 def persist_trade_event_object(repo: Any, event: Any) -> LedgerWriteResult:
@@ -164,10 +266,22 @@ def persist_trade_event_object(repo: Any, event: Any) -> LedgerWriteResult:
             [item.event_id for item in storage_events],
             conn=conn,
         )
+        _assert_execution_allocation_groups_complete(
+            storage_events,
+            existing_by_id=existing_by_id,
+            allow_existing_single_child_replay=True,
+        )
         if _ENFORCE_RETIRED_COMBO_ADJUST_ADMISSION.get():
+            has_new_adjust = any(
+                item.event_type == "adjust" and item.event_id not in existing_by_id
+                for item in storage_events
+            )
             _reject_new_retired_combo_adjust_events(
                 storage_events,
                 existing_by_id=existing_by_id,
+                existing_trade_events=(
+                    sqlite_repo.list_trade_events(conn=conn) if has_new_adjust else None
+                ),
             )
         storage_events = [
             _event_with_existing_historical_combo_attribution(
@@ -540,7 +654,31 @@ def _incoming_fee_resolution(event: TradeEvent) -> dict[str, Any]:
             return {"status": "explicit_missing", "diagnostics": []}
         return {"status": "formula", "diagnostics": []}
     if not _trusted_actual_fee_context(event):
-        return _missing_fee_resolution("actual_fee_evidence_not_admitted")
+        unadmitted_candidates: list[tuple[int, str, Decimal, str]] = []
+        if explicit_actual and isinstance(provenance, Mapping):
+            amount, problem = _optional_fee_amount(provenance.get("amount"))
+            if problem is None:
+                if amount is None:
+                    amount = top_amount or Decimal(0)
+                unadmitted_candidates.append(
+                    (
+                        0,
+                        "explicit_provenance",
+                        amount,
+                        str(provenance.get("source") or "opend.trade_event"),
+                    )
+                )
+        unadmitted_candidates.extend(raw_candidates)
+        if top_present and top_amount is not None:
+            unadmitted_candidates.append((3, "legacy_top_level", top_amount, "legacy_top_level"))
+        unadmitted_diagnostics = [
+            {"source": label, "amount": format(amount, "f")}
+            for _priority, label, amount, _source in sorted(
+                unadmitted_candidates,
+                key=lambda item: (item[1], item[2]),
+            )
+        ]
+        return _missing_fee_resolution("actual_fee_evidence_not_admitted", unadmitted_diagnostics)
     if top_problem is not None or raw_problem is not None:
         return _missing_fee_resolution("actual_fee_candidate_invalid")
     if top_present and basis in {"estimated", "missing"}:
@@ -883,8 +1021,10 @@ _HISTORICAL_COMBO_RESTORE_KEYS = (
 
 def _historical_combo_field_matches(key: str, incoming_val: Any, existing_val: Any) -> bool:
     if key == "strategy":
-        if is_retired_combo_strategy(existing_val) and is_retired_combo_strategy(incoming_val):
-            return True
+        existing_group = canonical_retired_combo_strategy_group(existing_val)
+        incoming_group = canonical_retired_combo_strategy_group(incoming_val)
+        if existing_group is not None or incoming_group is not None:
+            return existing_group == incoming_group
         return incoming_val == existing_val
     if key in {"leg_role", "structure_mode", "expiry_structure", "yield_enhancement_mode"}:
         if isinstance(incoming_val, str) and isinstance(existing_val, str):
@@ -997,14 +1137,19 @@ def _assert_outer_event_matches_execution(event: Any, execution: Mapping[str, An
     if isinstance(event, TradeEvent):
         ck = event.contract_key
         outer_broker = normalize_broker(ck.broker)
+        outer_account = str(ck.account or "").strip().lower()
         outer_symbol = canonical_contract_symbol(ck.underlying_symbol)
         outer_option_type = str(ck.option_type or "").strip().lower()
         outer_strike = _safe_finite_decimal(ck.strike)
         outer_expiration = normalize_contract_expiration(ck.expiration_ymd)
         outer_asset_type = normalize_asset_type(event.asset_type) or "option"
         outer_event_type = str(event.event_type or "").strip().lower()
+        outer_time_ms = event.event_time_ms
     else:
         outer_broker = normalize_broker(getattr(event, "broker", None))
+        outer_account = str(
+            getattr(event, "account", None) or getattr(event, "internal_account", None) or ""
+        ).strip().lower()
         outer_symbol = canonical_contract_symbol(getattr(event, "symbol", "") or "")
         outer_option_type = str(getattr(event, "option_type", "") or "").strip().lower()
         outer_strike = _safe_finite_decimal(getattr(event, "strike", None))
@@ -1014,6 +1159,9 @@ def _assert_outer_event_matches_execution(event: Any, execution: Mapping[str, An
             normalize_position_effect(getattr(event, "position_effect", None)) or "",
             raw_payload=raw_payload,
         )
+        outer_time_ms = getattr(event, "trade_time_ms", None)
+        if outer_time_ms in (None, ""):
+            outer_time_ms = getattr(event, "event_time_ms", None)
     outer_price = _safe_finite_decimal(getattr(event, "price", None))
     outer_contracts = _safe_finite_decimal(getattr(event, "contracts", None))
     outer_currency = normalize_currency(getattr(event, "currency", None))
@@ -1033,7 +1181,78 @@ def _assert_outer_event_matches_execution(event: Any, execution: Mapping[str, An
     instrument = normalized.get("instrument_ref") or {}
     exec_asset_type = normalize_asset_type(instrument.get("asset_type")) or "option"
     exec_symbol = canonical_contract_symbol(instrument.get("symbol") or "")
-    exec_broker = normalize_broker((normalized.get("broker_account_ref") or {}).get("broker_id"))
+    account_ref = normalized.get("broker_account_ref") or {}
+    exec_broker = normalize_broker(account_ref.get("broker_id"))
+    exec_physical = str(account_ref.get("external_account_id") or "").strip()
+    exec_env = str(account_ref.get("environment") or "").strip().upper()
+    exec_account_label = str(account_ref.get("account_label") or "").strip().lower()
+    exec_order_id = str(normalized.get("external_order_id") or "").strip()
+    exec_order_ns = str(normalized.get("external_order_namespace") or "").strip()
+    exec_time_ms = execution_instant_milliseconds(normalized.get("occurred_at_utc"))
+
+    # Reconcile outer physical account, environment, ledger account, order identity, and execution time.
+    outer_physical_candidates = [
+        getattr(event, "futu_account_id", None),
+        raw_payload.get("futu_account_id"),
+    ]
+    if exec_broker == "富途":
+        outer_physical_candidates.append(raw_payload.get("acc_id"))
+    for physical_val in outer_physical_candidates:
+        physical_text = str(physical_val or "").strip()
+        if physical_text and exec_physical and physical_text != exec_physical:
+            raise ValueError("trade_execution_identity_conflict")
+
+    for env_val in (raw_payload.get("environment"), raw_payload.get("trd_env")):
+        env_text = str(env_val or "").strip().upper()
+        if env_text and exec_env and env_text != exec_env:
+            raise ValueError("trade_execution_identity_conflict")
+
+    declared_accounts = {
+        text
+        for val in (
+            outer_account,
+            raw_payload.get("internal_account"),
+            raw_payload.get("account"),
+            exec_account_label,
+        )
+        for text in [str(val or "").strip().lower()]
+        if text
+    }
+    if len(declared_accounts) > 1:
+        raise ValueError("trade_execution_identity_conflict")
+
+    raw_order_ns = str(raw_payload.get("external_order_namespace") or "").strip()
+    if raw_order_ns and raw_order_ns != exec_order_ns:
+        raise ValueError("trade_execution_identity_conflict")
+
+    raw_ext_order_id = str(raw_payload.get("external_order_id") or "").strip()
+    outer_order_ids = {
+        text
+        for val in (
+            getattr(event, "order_id", None),
+            raw_payload.get("order_id"),
+            raw_payload.get("orderID"),
+            raw_ext_order_id,
+        )
+        for text in [str(val or "").strip()]
+        if text
+    }
+    if exec_order_id:
+        if any(val != exec_order_id for val in outer_order_ids):
+            raise ValueError("trade_execution_economic_conflict")
+    else:
+        if raw_ext_order_id or len(outer_order_ids) > 1:
+            raise ValueError("trade_execution_economic_conflict")
+
+    if exec_time_ms is not None:
+        if outer_time_ms in (None, ""):
+            raise ValueError("trade_execution_economic_conflict")
+        try:
+            outer_time_int = int(outer_time_ms)
+        except (TypeError, ValueError):
+            raise ValueError("trade_execution_economic_conflict") from None
+        if outer_time_int != int(exec_time_ms):
+            raise ValueError("trade_execution_economic_conflict")
 
     if outer_price is None or exec_price is None or outer_price != exec_price:
         raise ValueError("trade_execution_economic_conflict")
@@ -1084,49 +1303,209 @@ def _assert_outer_event_matches_execution(event: Any, execution: Mapping[str, An
             raise ValueError("trade_execution_economic_conflict")
 
 
+_ALL_INCOMING_FEE_PAYLOAD_KEYS = (
+    "fee_provenance",
+    *_ACTUAL_FEE_TOTAL_KEYS,
+    *_ACTUAL_FEE_COMPONENT_KEYS,
+    *_ACTUAL_FEE_RAW_SOURCE_KEYS,
+)
+
+
+def _with_incoming_fee_inputs(
+    target: TradeEvent,
+    source: TradeEvent,
+    *,
+    preserve_stored_order_context: bool,
+) -> TradeEvent:
+    """Apply source's fee inputs onto a stored leg for canonical first-write fee replay."""
+    payload = dict(target.raw_payload or {})
+    source_payload = source.raw_payload or {}
+    for key in _ALL_INCOMING_FEE_PAYLOAD_KEYS:
+        payload.pop(key, None)
+    for key in _ALL_INCOMING_FEE_PAYLOAD_KEYS:
+        if key in source_payload:
+            payload[key] = copy.deepcopy(source_payload[key])
+    if not preserve_stored_order_context and source_payload.get("order_id") not in (None, ""):
+        payload["order_id"] = source_payload["order_id"]
+    return replace(target, fees=source.fees, raw_payload=payload)
+
+
+def _frozen_fee_evidence_matches(
+    *,
+    expected_event: TradeEvent,
+    stored_event: TradeEvent,
+    incoming_provenance: Any,
+    incoming_raw: Mapping[str, Any],
+    stored_raw: Mapping[str, Any],
+) -> bool:
+    if quantize_money(expected_event.fees) != quantize_money(stored_event.fees):
+        return False
+    exp_prov = (expected_event.raw_payload or {}).get("fee_provenance")
+    sto_prov = (stored_event.raw_payload or {}).get("fee_provenance")
+    if exp_prov is None and sto_prov is None:
+        return True
+    if not isinstance(exp_prov, Mapping) or not isinstance(sto_prov, Mapping):
+        return False
+    exp_basis = str(exp_prov.get("basis") or "").strip().lower()
+    sto_basis = str(sto_prov.get("basis") or "").strip().lower()
+    if exp_basis != sto_basis:
+        return False
+    if exp_basis == "actual":
+        exp_amt = _safe_finite_decimal(exp_prov.get("amount"))
+        sto_amt = _safe_finite_decimal(sto_prov.get("amount"))
+        if exp_amt is None or sto_amt is None or quantize_money(exp_amt) != quantize_money(sto_amt):
+            return False
+        if str(exp_prov.get("source") or "") != str(sto_prov.get("source") or ""):
+            return False
+        if isinstance(incoming_provenance, Mapping):
+            for key in (
+                "reason",
+                "frozen_at_ms",
+                "provider_observed_at_ms",
+                "provider_batch_id",
+                "fee_details_sha256",
+            ):
+                if key in incoming_provenance and incoming_provenance[key] != sto_prov.get(key):
+                    return False
+        return True
+    if exp_basis == "missing":
+        if (
+            str(exp_prov.get("source") or "") != str(sto_prov.get("source") or "")
+            or str(exp_prov.get("reason") or "") != str(sto_prov.get("reason") or "")
+        ):
+            return False
+        if (
+            isinstance(incoming_provenance, Mapping)
+            and str(incoming_provenance.get("basis") or "").strip().lower() == "missing"
+        ):
+            return dict(incoming_provenance) == dict(sto_prov)
+        exp_diag = exp_prov.get("candidate_diagnostics")
+        sto_diag = sto_prov.get("candidate_diagnostics")
+        if sto_diag is not None:
+            return exp_diag == sto_diag
+        if exp_diag is not None:
+            sto_raw_cands, sto_raw_present, sto_raw_prob = _raw_actual_fee_candidates(stored_raw)
+            if sto_raw_present:
+                inc_raw_cands, inc_raw_present, inc_raw_prob = _raw_actual_fee_candidates(incoming_raw)
+                return (inc_raw_cands, inc_raw_present, inc_raw_prob) == (
+                    sto_raw_cands,
+                    sto_raw_present,
+                    sto_raw_prob,
+                )
+        return True
+    if exp_basis == "estimated":
+        exp_amt = _safe_finite_decimal(exp_prov.get("amount"))
+        sto_amt = _safe_finite_decimal(sto_prov.get("amount"))
+        if exp_amt is not None and sto_amt is not None and quantize_money(exp_amt) != quantize_money(sto_amt):
+            return False
+        if isinstance(incoming_provenance, Mapping):
+            for key, value in incoming_provenance.items():
+                if sto_prov.get(key) != value:
+                    return False
+        return True
+    return dict(exp_prov) == dict(sto_prov)
+
+
 def _assert_standard_execution_replay_fee_matches(
     incoming_event: Any,
-    stored_row: Mapping[str, Any],
+    existing_rows: Sequence[Mapping[str, Any]],
+    matching_rows: Sequence[Mapping[str, Any]],
 ) -> None:
-    incoming_payload = dict(getattr(incoming_event, "raw_payload", {}) or {})
-    incoming_fees = getattr(incoming_event, "fees", 0.0) or 0.0
-    if "fee_provenance" not in incoming_payload and quantize_money(incoming_fees) == 0:
-        return
-    stored_payload = stored_row.get("raw_payload") if isinstance(stored_row.get("raw_payload"), Mapping) else {}
-    stored_provenance = stored_payload.get("fee_provenance")
+    """Verify replay fee evidence by reusing the canonical first-write fee resolution and split allocation."""
+    incoming_canonical = (
+        incoming_event
+        if isinstance(incoming_event, TradeEvent)
+        else _canonical_storage_event(incoming_event)
+    )
+    incoming_payload = dict(incoming_canonical.raw_payload or {})
     incoming_provenance = incoming_payload.get("fee_provenance")
-    if (
-        isinstance(incoming_provenance, Mapping)
-        and str(incoming_provenance.get("basis") or "").strip().lower() == "actual"
-    ):
-        resolution = _incoming_fee_resolution(
-            incoming_event if isinstance(incoming_event, TradeEvent) else _canonical_storage_event(incoming_event)
+    _raw_candidates, raw_present, _raw_problem = _raw_actual_fee_candidates(incoming_payload)
+    top_amount, top_problem = _optional_fee_amount(incoming_canonical.fees)
+    top_present = top_problem is not None or (top_amount is not None and top_amount != 0)
+    if "fee_provenance" not in incoming_payload and not raw_present and not top_present:
+        return
+
+    conflict_error = f"trade event fee evidence conflict for event_id={incoming_canonical.event_id}"
+
+    # Allow exact canonical stored-row replay (e.g. replaying an already-frozen TradeEvent with no raw overrides).
+    if not raw_present and len(matching_rows) == 1 and isinstance(incoming_provenance, Mapping):
+        stored_single = matching_rows[0]
+        stored_single_payload = (
+            stored_single.get("raw_payload")
+            if isinstance(stored_single.get("raw_payload"), Mapping)
+            else {}
         )
-        if resolution["status"] != "actual":
-            raise ValueError(f"trade event fee evidence conflict for event_id={incoming_event.event_id}")
-        stored_fees = _safe_finite_decimal(stored_row.get("fees") or 0) or Decimal(0)
+        stored_single_prov = stored_single_payload.get("fee_provenance")
+        stored_single_fees = _safe_finite_decimal(stored_single.get("fees") or 0) or Decimal(0)
         if (
-            not isinstance(stored_provenance, Mapping)
-            or str(stored_provenance.get("basis") or "").strip().lower() != "actual"
-            or quantize_money(stored_fees) != quantize_money(resolution["amount"])
-            or str(stored_provenance.get("source") or "") != str(resolution["source"])
+            isinstance(stored_single_prov, Mapping)
+            and dict(incoming_provenance) == dict(stored_single_prov)
+            and quantize_money(incoming_canonical.fees) == quantize_money(stored_single_fees)
         ):
-            raise ValueError(f"trade event fee evidence conflict for event_id={incoming_event.event_id}")
-        for key in ("reason", "frozen_at_ms"):
-            if key in incoming_provenance and incoming_provenance[key] != stored_provenance.get(key):
-                raise ValueError(f"trade event fee evidence conflict for event_id={incoming_event.event_id}")
+            return
+
+    stored_group = [_canonical_storage_event(row) for row in existing_rows]
+    if len(stored_group) == 1:
+        stored_event = stored_group[0]
+        stored_payload = stored_event.raw_payload or {}
+        stored_prov = stored_payload.get("fee_provenance")
+        frozen_at_ms = (
+            stored_prov["frozen_at_ms"]
+            if isinstance(stored_prov, Mapping) and type(stored_prov.get("frozen_at_ms")) is int
+            else 0
+        )
+        preserve_order = not str(stored_payload.get("order_id") or "").strip()
+        candidate = _with_incoming_fee_inputs(
+            stored_event,
+            incoming_canonical,
+            preserve_stored_order_context=preserve_order,
+        )
+        expected_event = _freeze_new_event_fee(candidate, frozen_at_ms=frozen_at_ms)
+        if not _frozen_fee_evidence_matches(
+            expected_event=expected_event,
+            stored_event=stored_event,
+            incoming_provenance=incoming_provenance,
+            incoming_raw=incoming_payload,
+            stored_raw=stored_payload,
+        ):
+            raise ValueError(conflict_error)
         return
-    if (
-        isinstance(stored_provenance, Mapping)
-        and stored_provenance.get("basis") == "missing"
-        and stored_provenance.get("reason") == "actual_fee_evidence_not_admitted"
+
+    first_prov = (stored_group[0].raw_payload or {}).get("fee_provenance")
+    frozen_at_ms = (
+        first_prov["frozen_at_ms"]
+        if isinstance(first_prov, Mapping) and type(first_prov.get("frozen_at_ms")) is int
+        else 0
+    )
+    candidate_group = [
+        _with_incoming_fee_inputs(
+            leg,
+            incoming_canonical,
+            preserve_stored_order_context=not str((leg.raw_payload or {}).get("order_id") or "").strip(),
+        )
+        for leg in stored_group
+    ]
+    expected_group = _freeze_source_deal_fee_group(candidate_group, frozen_at_ms=frozen_at_ms)
+    for expected_leg, stored_leg in zip(expected_group, stored_group, strict=True):
+        if not _frozen_fee_evidence_matches(
+            expected_event=expected_leg,
+            stored_event=stored_leg,
+            incoming_provenance=incoming_provenance,
+            incoming_raw=incoming_payload,
+            stored_raw=stored_leg.raw_payload or {},
+        ):
+            raise ValueError(conflict_error)
+    if all(
+        isinstance((leg.raw_payload or {}).get("fee_provenance"), Mapping)
+        and str((leg.raw_payload or {})["fee_provenance"].get("basis") or "").strip().lower() == "actual"
+        for leg in expected_group
     ):
-        return
-    stored_fees = _safe_finite_decimal(stored_row.get("fees") or 0) or Decimal(0)
-    if quantize_money(incoming_fees) != quantize_money(stored_fees):
-        raise ValueError(f"trade event fee evidence conflict for event_id={incoming_event.event_id}")
-    if incoming_provenance != stored_provenance:
-        raise ValueError(f"trade event fee evidence conflict for event_id={incoming_event.event_id}")
+        resolution = _incoming_fee_resolution(candidate_group[0])
+        if resolution["status"] != "actual":
+            raise ValueError(conflict_error)
+        stored_total = sum((quantize_money(leg.fees) for leg in stored_group), Decimal(0))
+        if quantize_money(stored_total) != quantize_money(resolution["amount"]):
+            raise ValueError(conflict_error)
 
 
 def _execution_needs_order_identity_enrichment(
@@ -1184,6 +1563,17 @@ def _verify_standard_execution_replay_rows(
         raise ValueError("trade_execution_split_incomplete")
     if sum(Decimal(str(row["contracts"])) for row in existing_rows) != Decimal(execution["quantity"]):
         raise ValueError("trade_execution_split_incomplete")
+    incoming_outer_order_id = str(
+        getattr(event, "order_id", None) or raw_payload.get("order_id") or ""
+    ).strip()
+    if incoming_outer_order_id:
+        for row in existing_rows:
+            row_raw = row.get("raw_payload") if isinstance(row.get("raw_payload"), Mapping) else {}
+            row_exec = row_raw.get("execution_input") if isinstance(row_raw.get("execution_input"), Mapping) else {}
+            for stored_order_val in (row_raw.get("order_id"), row_exec.get("external_order_id")):
+                stored_order = str(stored_order_val or "").strip()
+                if stored_order and stored_order != incoming_outer_order_id:
+                    raise ValueError("trade_execution_economic_conflict")
     target = str(
         getattr(event, "target_lot_id", None)
         or raw_payload.get("target_lot_id")
@@ -1225,7 +1615,7 @@ def _verify_standard_execution_replay_rows(
             and _incoming_retired_combo_conflicts_with_existing(raw_input, row_raw)
         ):
             raise ValueError(f"trade event conflict for event_id={event.event_id}")
-        _assert_standard_execution_replay_fee_matches(event, row)
+    _assert_standard_execution_replay_fee_matches(event, existing_rows, matching)
     return matching
 
 
@@ -1467,26 +1857,27 @@ def persist_trade_event_objects_atomically(
         if len(set(event_ids)) != len(event_ids):
             raise ValueError("atomic trade persistence contains duplicate event_id")
 
-        allocation_groups: dict[str, list[dict[str, Any]]] = {}
-        for item in storage_events:
-            raw = item.raw_payload or {}
-            if raw.get("broker_deal_completion"):
-                key = execution_identity_from_input(raw.get("execution_input")) or str(raw.get("source_deal_id") or "")
-                allocation_groups.setdefault(key, []).append(item.to_dict())
-        for group in allocation_groups.values():
-            if (any(execution_identity_from_input((row.get("raw_payload") or {}).get("execution_input")) for row in group)
-                    and not ledger_execution_event_set_is_complete(group)):
-                raise ValueError("trade_execution_split_incomplete")
-
         existing_by_id = _trade_events_by_id(
             sqlite_repo,
             event_ids,
             conn=conn,
         )
+        _assert_execution_allocation_groups_complete(
+            storage_events,
+            existing_by_id=existing_by_id,
+            allow_existing_single_child_replay=False,
+        )
         if _ENFORCE_RETIRED_COMBO_ADJUST_ADMISSION.get():
+            has_new_adjust = any(
+                item.event_type == "adjust" and item.event_id not in existing_by_id
+                for item in storage_events
+            )
             _reject_new_retired_combo_adjust_events(
                 storage_events,
                 existing_by_id=existing_by_id,
+                existing_trade_events=(
+                    sqlite_repo.list_trade_events(conn=conn) if has_new_adjust else None
+                ),
             )
         storage_events = [
             _event_with_audited_settlement_fee(event, existing_by_id[event.event_id], conn=conn)
@@ -2204,6 +2595,9 @@ def _trade_event_from_normalized_deal(deal: Any) -> TradeEvent:
     if source_deal_id:
         raw_payload.setdefault("source_deal_id", source_deal_id)
     futu_account_id = str(getattr(deal, "futu_account_id", "") or "").strip()
+    existing_raw_physical = str(raw_payload.get("futu_account_id") or "").strip()
+    if (standard_input or execution_id) and futu_account_id and existing_raw_physical and futu_account_id != existing_raw_physical:
+        raise ValueError("trade_execution_identity_conflict")
     if futu_account_id:
         raw_payload.setdefault("futu_account_id", futu_account_id)
     if event_id:
@@ -2213,6 +2607,9 @@ def _trade_event_from_normalized_deal(deal: Any) -> TradeEvent:
         raw_payload["execution_input"] = dict(deal.execution_input)
     raw_payload.setdefault("side", trade_side)
     order_id = str(getattr(deal, "order_id", "") or "").strip()
+    existing_raw_order = str(raw_payload.get("order_id") or "").strip()
+    if (standard_input or execution_id) and order_id and existing_raw_order and order_id != existing_raw_order:
+        raise ValueError("trade_execution_economic_conflict")
     if order_id:
         raw_payload.setdefault("order_id", order_id)
     multiplier_source = str(getattr(deal, "multiplier_source", "") or "").strip()

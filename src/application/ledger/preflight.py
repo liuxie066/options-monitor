@@ -37,6 +37,8 @@ from src.application.ledger.position_projection_runtime import (
 from src.application.ledger.publisher import PublishedPositionLotProjection
 from src.application.ledger.results import LedgerPreflightResult, ManualAdjustPreflightResult
 from src.application.ledger.writer_common import (
+    authoritative_lot_strategy_state,
+    reject_newly_formed_retired_combo_attribution,
     reject_retired_combo_yield_manual_write,
     strip_retired_combo_yield_attribution,
 )
@@ -794,6 +796,8 @@ def _preflight_lot_adjustments(
     )
     results: list[ManualAdjustPreflightResult] = []
     candidate_events: list[TradeEvent] = []
+    event_rows = _optional_trade_events(repo)
+    lot_strategy_states: dict[str, dict[str, Any]] = {}
     for raw in adjustments:
         item = dict(raw)
         lot_id = str(item.pop("record_id", "") or "").strip()
@@ -803,6 +807,8 @@ def _preflight_lot_adjustments(
             lot_id=lot_id,
             source=source,
             operation_label=operation_label,
+            event_rows=event_rows,
+            lot_strategy_states=lot_strategy_states,
             **item,
         )
         results.append(result)
@@ -840,6 +846,8 @@ def _build_lot_adjust_preflight_candidate(
     leg_role: str | None = None,
     strategy_group_id: str | None = None,
     strategy_snapshot: dict[str, Any] | None = None,
+    event_rows: list[dict[str, Any]] | None = None,
+    lot_strategy_states: dict[str, dict[str, Any]] | None = None,
 ) -> tuple[ManualAdjustPreflightResult, TradeEvent]:
     resolved_lot_id = str(lot_id or "").strip()
     reject_retired_combo_yield_manual_write(
@@ -853,13 +861,23 @@ def _build_lot_adjust_preflight_candidate(
         raise LedgerPreflightError("record_id_required", f"{operation_label} ledger preflight requires record_id")
 
     current_fields = _current_record_fields(repo, lot_id=resolved_lot_id)
+    resolved_event_rows = event_rows if event_rows is not None else _optional_trade_events(repo)
+    before_strategy_state = authoritative_lot_strategy_state(
+        lot_id=resolved_lot_id,
+        event_rows=resolved_event_rows,
+        current_fields=current_fields,
+        lot_strategy_states=lot_strategy_states,
+    )
     reject_retired_combo_yield_manual_write(
         action="manual adjust",
         strategy=strategy,
         leg_role=leg_role,
         strategy_group_id=strategy_group_id,
         strategy_snapshot=strategy_snapshot,
-        existing_strategy_group_id=current_fields.get("strategy_group_id"),
+        existing_strategy_group_id=(
+            before_strategy_state.get("strategy_group_id")
+            or current_fields.get("strategy_group_id")
+        ),
     )
     if fields is not None:
         _assert_fields_match_current(
@@ -929,6 +947,13 @@ def _build_lot_adjust_preflight_candidate(
         as_of_ms=event_time_ms,
     )
     patch = patch_contract.to_dict()
+    after_strategy_state = reject_newly_formed_retired_combo_attribution(
+        action="manual adjust",
+        before_state=before_strategy_state,
+        patch=patch,
+    )
+    if lot_strategy_states is not None:
+        lot_strategy_states[resolved_lot_id] = after_strategy_state
     adjusted_fields = dict(current_fields)
     adjusted_fields.update(patch)
     adjusted_key = _contract_key_from_fields(adjusted_fields)
@@ -1280,6 +1305,15 @@ def _list_trade_events(repo: Any) -> list[dict[str, Any]]:
     if not isinstance(rows, list):
         raise TypeError("option_positions repo returned non-list trade_events")
     return [item for item in rows if isinstance(item, dict)]
+
+
+def _optional_trade_events(repo: Any) -> list[dict[str, Any]]:
+    candidate = getattr(repo, "primary_repo", repo)
+    list_trade_events = getattr(candidate, "list_trade_events", None)
+    if not callable(list_trade_events):
+        return []
+    rows = list_trade_events()
+    return [item for item in rows if isinstance(item, dict)] if isinstance(rows, list) else []
 
 
 def lot_contract_key(fields: dict[str, Any]) -> dict[str, Any]:

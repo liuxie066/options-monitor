@@ -2080,3 +2080,601 @@ def test_r3_5_standard_execution_rejects_outer_price_or_contracts_mismatch_and_a
         record_normalized_trade_event(repo, replace(valid_split_open_child, price=8.88))
     with pytest.raises(ValueError, match="trade_execution_economic_conflict"):
         record_normalized_trade_event(repo, replace(valid_split_open_child, contracts=3))
+
+
+def test_r4_1_single_and_batch_entries_reject_incomplete_split_on_first_publish(
+    tmp_path: Path,
+) -> None:
+    """R4-1: single and batch entries reject incomplete split on first publish with zero writes."""
+    from dataclasses import replace
+    import pytest
+
+    from src.application.ledger.api import record_broker_trade_open, record_normalized_trade_event
+    from src.application.ledger.option_allocation import allocate_broker_option_execution
+    from src.application.ledger.writer import persist_normalized_trade_events_atomically
+
+    repo = ledger_repository.SQLiteOptionPositionsRepository(tmp_path / "ledger.sqlite3")
+    full_open_3 = _standard_deal(
+        external_execution_id="exec-r4-1-open-3",
+        side="sell",
+        price=2.5,
+        contracts=3,
+        external_order_id="order-r4-1-1",
+        external_order_namespace="futu.order",
+    )
+    incomplete_open_1 = replace(
+        full_open_3,
+        contracts=1,
+        raw_payload={
+            **full_open_3.raw_payload,
+            "broker_deal_completion": {
+                "source_deal_id": full_open_3.deal_id,
+                "expected_contracts": 3,
+                "split_count": 2,
+                "split_index": 1,
+                "allocated_contracts": 1,
+            },
+        },
+    )
+
+    # First-publish incomplete split leg MUST be rejected across single & batch entry points with zero writes.
+    with pytest.raises(ValueError, match="trade_execution_split_incomplete"):
+        record_normalized_trade_event(repo, incomplete_open_1)
+    with pytest.raises(ValueError, match="trade_execution_split_incomplete"):
+        record_broker_trade_open(repo, incomplete_open_1, persist_trade_event_fn=record_normalized_trade_event)
+    with pytest.raises(ValueError, match="trade_execution_split_incomplete"):
+        persist_normalized_trade_events_atomically(repo, [incomplete_open_1])
+    assert repo.list_trade_events() == []
+    assert repo.list_position_lots() == []
+
+    # Subsequent complete 3-contract original deal succeeds cleanly.
+    full_res = record_normalized_trade_event(repo, full_open_3)
+    assert full_res.created is True
+    lots = repo.list_position_lots()
+    assert len(lots) == 1
+    assert lots[0]["fields"]["contracts_open"] == 3
+
+    # Also verify across-zero complete 1+2 split works after rejecting a partial 1-of-3 split first.
+    seed_short_1 = _standard_deal(
+        external_execution_id="exec-r4-1-seed-short-1",
+        side="sell",
+        price=3.0,
+        contracts=1,
+        external_order_id="order-r4-1-seed",
+        external_order_namespace="futu.order",
+        trade_time_ms=1_788_750_000_000,
+        occurred_at_utc="2026-09-07T03:00:00Z",
+    )
+    repo2 = ledger_repository.SQLiteOptionPositionsRepository(tmp_path / "ledger2.sqlite3")
+    assert record_normalized_trade_event(repo2, seed_short_1).created is True
+    across_zero_3 = _standard_deal(
+        external_execution_id="exec-r4-1-across-zero-3",
+        side="buy",
+        price=1.5,
+        contracts=3,
+        position_effect="",
+        exec_position_effect=None,
+        external_order_id="order-r4-1-az",
+        external_order_namespace="futu.order",
+        trade_time_ms=1_788_750_500_000,
+        occurred_at_utc="2026-09-07T03:08:20Z",
+    )
+    partial_az_open = replace(
+        across_zero_3,
+        position_effect="open",
+        contracts=2,
+        raw_payload={
+            **across_zero_3.raw_payload,
+            "broker_deal_completion": {
+                "source_deal_id": across_zero_3.deal_id,
+                "expected_contracts": 3,
+                "split_count": 2,
+                "split_index": 2,
+                "allocated_contracts": 2,
+            },
+        },
+    )
+    events_before = list(repo2.list_trade_events())
+    with pytest.raises(ValueError, match="trade_execution_split_incomplete"):
+        record_normalized_trade_event(repo2, partial_az_open)
+    with pytest.raises(ValueError, match="trade_execution_split_incomplete"):
+        record_broker_trade_open(repo2, partial_az_open, persist_trade_event_fn=record_normalized_trade_event)
+    assert repo2.list_trade_events() == events_before
+
+    # Complete across-zero 1+2 split persists cleanly, and single-child replay of the complete split succeeds.
+    ops = allocate_broker_option_execution(repo2, across_zero_3, apply_changes=True)
+    assert len(ops) == 2
+    assert record_normalized_trade_event(repo2, partial_az_open).created is False
+    assert record_broker_trade_open(repo2, partial_az_open, persist_trade_event_fn=record_normalized_trade_event).result.created is False
+
+
+def test_r4_2_standard_execution_reconciles_outer_account_order_and_time(
+    tmp_path: Path,
+) -> None:
+    """R4-2: outer and embedded execution_input account, order, and trade_time_ms must agree on write and replay."""
+    from dataclasses import replace
+    import pytest
+
+    from src.application.ledger.api import record_broker_trade_open, record_normalized_trade_event
+    from src.application.trades.normalizer import normalize_trade_deal
+
+    repo = ledger_repository.SQLiteOptionPositionsRepository(tmp_path / "ledger.sqlite3")
+    base_exec = _standard_option_execution_input(
+        external_execution_id="exec-r4-2-norm-1",
+        price="2.5",
+        quantity="1",
+        external_order_id="order-std-1",
+        external_order_namespace="futu.order",
+        occurred_at_utc="2026-09-07T03:00:00Z",
+    )
+
+    # 1. Real normalize_trade_deal with conflicting outer futu_account_id / order_id MUST fail on first write.
+    conflicting_raw_payloads = [
+        {"futu_account_id": "2002", "order_id": "order-std-1", "execution_input": dict(base_exec)},
+        {"futu_account_id": "1001", "order_id": "wrong", "execution_input": dict(base_exec)},
+        {"futu_account_id": "2002", "order_id": "wrong", "execution_input": dict(base_exec)},
+    ]
+    for payload in conflicting_raw_payloads:
+        bad_deal = normalize_trade_deal(payload)
+        with pytest.raises(ValueError, match="trade_execution_"):
+            record_normalized_trade_event(repo, bad_deal)
+        with pytest.raises(ValueError, match="trade_execution_"):
+            record_broker_trade_open(repo, bad_deal, persist_trade_event_fn=record_normalized_trade_event)
+    assert repo.list_trade_events() == []
+
+    # 2. Mutating DTO internal_account (lx -> sy) or trade_time_ms (+1 day) MUST fail on first write.
+    clean_deal = normalize_trade_deal({"execution_input": dict(base_exec)})
+    for bad_dto in (
+        replace(clean_deal, internal_account="sy"),
+        replace(clean_deal, trade_time_ms=int(clean_deal.trade_time_ms) + 86_400_000),
+        replace(clean_deal, futu_account_id="2002"),
+        replace(clean_deal, order_id="wrong"),
+    ):
+        with pytest.raises(ValueError, match="trade_execution_"):
+            record_normalized_trade_event(repo, bad_dto)
+        with pytest.raises(ValueError, match="trade_execution_"):
+            record_broker_trade_open(repo, bad_dto, persist_trade_event_fn=record_normalized_trade_event)
+    assert repo.list_trade_events() == []
+
+    # 3. Clean first write succeeds; replays with tampered outer order/time/account MUST fail on both facades.
+    assert record_broker_trade_open(repo, clean_deal, persist_trade_event_fn=record_normalized_trade_event).result.created is True
+    events_after_clean = list(repo.list_trade_events())
+    assert events_after_clean[0]["contract_key"]["account"] == "lx"
+    assert events_after_clean[0]["raw_payload"]["futu_account_id"] == "1001"
+    assert events_after_clean[0]["raw_payload"]["order_id"] == "order-std-1"
+
+    for bad_replay in (
+        replace(clean_deal, order_id="wrong"),
+        replace(clean_deal, raw_payload={**clean_deal.raw_payload, "order_id": "wrong"}),
+        replace(clean_deal, trade_time_ms=int(clean_deal.trade_time_ms) + 86_400_000),
+        replace(clean_deal, futu_account_id="2002"),
+        replace(clean_deal, internal_account="sy"),
+    ):
+        with pytest.raises(ValueError, match="trade_execution_"):
+            record_normalized_trade_event(repo, bad_replay)
+        with pytest.raises(ValueError, match="trade_execution_"):
+            record_broker_trade_open(repo, bad_replay, persist_trade_event_fn=record_normalized_trade_event)
+    assert repo.list_trade_events() == events_after_clean
+
+    # 4. Unlabeled execution mapped via futu_account_mapping works, rejects cross-account replay,
+    #    and preserves omitted order + late-arriving CAS order enrichment.
+    unlabeled_exec = {
+        **base_exec,
+        "external_execution_id": "exec-r4-2-unlabeled",
+        "external_order_id": None,
+        "external_order_namespace": None,
+        "broker_account_ref": {
+            **base_exec["broker_account_ref"],
+            "account_label": None,
+        },
+    }
+    mapped_deal = normalize_trade_deal(
+        {"execution_input": dict(unlabeled_exec)},
+        futu_account_mapping={"1001": "lx"},
+    )
+    assert mapped_deal.internal_account == "lx"
+    assert record_broker_trade_open(repo, mapped_deal, persist_trade_event_fn=record_normalized_trade_event).result.created is True
+    # Contradictory outer raw_payload internal_account vs DTO internal_account on unlabeled replay MUST fail.
+    cross_acct_replay = replace(
+        mapped_deal,
+        internal_account="sy",
+        raw_payload={**mapped_deal.raw_payload, "internal_account": "lx"},
+    )
+    with pytest.raises(ValueError, match="trade_execution_"):
+        record_normalized_trade_event(repo, cross_acct_replay)
+    with pytest.raises(ValueError, match="trade_execution_"):
+        record_broker_trade_open(repo, cross_acct_replay, persist_trade_event_fn=record_normalized_trade_event)
+    # Valid same-account replay succeeds.
+    assert record_normalized_trade_event(repo, mapped_deal).created is False
+    # Late-arriving order identity CAS enrichment still succeeds.
+    late_order_exec = {
+        **unlabeled_exec,
+        "external_order_id": "order-r4-2-late",
+        "external_order_namespace": "futu.order",
+    }
+    late_order_deal = normalize_trade_deal(
+        {"execution_input": dict(late_order_exec)},
+        futu_account_mapping={"1001": "lx"},
+    )
+    enriched = record_broker_trade_open(repo, late_order_deal, persist_trade_event_fn=record_normalized_trade_event)
+    assert enriched.result.created is False
+    enriched_row = next(
+        ev for ev in repo.list_trade_events()
+        if (ev.get("raw_payload") or {}).get("execution_input", {}).get("external_execution_id") == "exec-r4-2-unlabeled"
+    )
+    assert enriched_row["raw_payload"]["order_id"] == "order-r4-2-late"
+    # Replay with omitted order after enrichment still succeeds idempotently.
+    assert record_broker_trade_open(repo, mapped_deal, persist_trade_event_fn=record_normalized_trade_event).result.created is False
+    # Replay with conflicting outer order_id (even when execution_input omits order) MUST fail.
+    bad_outer_order = replace(mapped_deal, order_id="wrong-late-order")
+    with pytest.raises(ValueError, match="trade_execution_economic_conflict"):
+        record_normalized_trade_event(repo, bad_outer_order)
+    with pytest.raises(ValueError, match="trade_execution_economic_conflict"):
+        record_broker_trade_open(repo, bad_outer_order, persist_trade_event_fn=record_normalized_trade_event)
+
+
+def test_r4_4_historical_combo_replay_rejects_mutually_exclusive_csp_lc_and_cc_lp(
+    tmp_path: Path,
+) -> None:
+    """R4-4: mutually exclusive historical structures csp_lc and cc_lp must conflict on both public APIs."""
+    import pytest
+
+    from domain.domain.ledger.events import TradeEvent
+    from domain.domain.ledger.identity import ContractKey
+    from domain.domain.trade_execution import execution_identity_from_input
+    from src.application.ledger.api import record_broker_trade_open, record_normalized_trade_event
+    from src.application.ledger.writer import persist_trade_event_object
+
+    repo = ledger_repository.SQLiteOptionPositionsRepository(tmp_path / "ledger.sqlite3")
+    key = ContractKey.from_values(
+        broker="富途", account="lx", underlying_symbol="NVDA",
+        option_type="put", strike=95.0, expiration_ymd="2026-09-18",
+    )
+
+    for stored_strategy, bad_strategies, ok_strategies in (
+        ("csp_lc", ("cc_lp",), ("csp_lc", "sp_lc")),
+        ("cc_lp", ("csp_lc", "sp_lc"), ("cc_lp",)),
+    ):
+        # Legacy historical open
+        legacy_deal_id = f"deal-r4-4-legacy-{stored_strategy}"
+        legacy_event_id = f"futu:lx:1001:{legacy_deal_id}"
+        persist_trade_event_object(
+            repo,
+            TradeEvent(
+                event_id=legacy_event_id,
+                event_type="open",
+                event_time_ms=1_780_011_000_000,
+                contract_key=key,
+                contracts=1,
+                price=4.0,
+                currency="USD",
+                multiplier=100,
+                source="opend_push",
+                raw_payload={
+                    "source_type": "broker_trade_event",
+                    "source": "api",
+                    "external_event_key": legacy_event_id,
+                    "side": "sell",
+                    "order_id": "order-1",
+                    "multiplier_source": "cache",
+                    "source_deal_id": legacy_deal_id,
+                    "futu_account_id": "1001",
+                    "strategy": stored_strategy,
+                },
+            ),
+        )
+        # Standard execution historical open
+        std_deal = _standard_deal(
+            external_execution_id=f"exec-r4-4-std-{stored_strategy}",
+            price=4.0,
+            contracts=1,
+            external_order_id="order-r4-4-std",
+            external_order_namespace="futu.order",
+        )
+        std_event_id = f"futu:lx:1001:{std_deal.deal_id}"
+        persist_trade_event_object(
+            repo,
+            TradeEvent(
+                event_id=std_event_id,
+                event_type="open",
+                event_time_ms=std_deal.trade_time_ms,
+                contract_key=key,
+                contracts=1,
+                price=4.0,
+                currency="USD",
+                multiplier=100,
+                source="opend_push",
+                raw_payload={
+                    "source_type": "broker_trade_event",
+                    "source": "api",
+                    "external_event_key": std_event_id,
+                    "side": "sell",
+                    "order_id": "order-r4-4-std",
+                    "multiplier_source": "cache",
+                    "source_deal_id": std_deal.deal_id,
+                    "futu_account_id": "1001",
+                    "execution_id": execution_identity_from_input(std_deal.execution_input),
+                    "execution_input": dict(std_deal.execution_input),
+                    "strategy": stored_strategy,
+                },
+            ),
+        )
+        events_before = list(repo.list_trade_events())
+
+        # Equivalent aliases and omitted strategy replay idempotently.
+        for ok_payload in (*({"strategy": s} for s in ok_strategies), {}):
+            ok_legacy = _deal(
+                deal_id=legacy_deal_id, futu_account_id="1001", symbol="NVDA",
+                option_type="put", side="sell", position_effect="open",
+                contracts=1, price=4.0, strike=95.0, multiplier=100,
+                expiration_ymd="2026-09-18", currency="USD",
+                trade_time_ms=1_780_011_000_000, raw_payload=ok_payload,
+            )
+            assert record_normalized_trade_event(repo, ok_legacy).created is False
+            assert record_broker_trade_open(repo, ok_legacy, persist_trade_event_fn=record_normalized_trade_event).result.created is False
+
+            ok_std = _standard_deal(
+                external_execution_id=f"exec-r4-4-std-{stored_strategy}",
+                price=4.0, contracts=1,
+                external_order_id="order-r4-4-std", external_order_namespace="futu.order",
+                raw_payload_extra=ok_payload,
+            )
+            assert record_normalized_trade_event(repo, ok_std).created is False
+            assert record_broker_trade_open(repo, ok_std, persist_trade_event_fn=record_normalized_trade_event).result.created is False
+
+        # Mutually exclusive structures MUST conflict on both entry points (legacy & standard).
+        for bad_strategy in bad_strategies:
+            bad_legacy = _deal(
+                deal_id=legacy_deal_id, futu_account_id="1001", symbol="NVDA",
+                option_type="put", side="sell", position_effect="open",
+                contracts=1, price=4.0, strike=95.0, multiplier=100,
+                expiration_ymd="2026-09-18", currency="USD",
+                trade_time_ms=1_780_011_000_000, raw_payload={"strategy": bad_strategy},
+            )
+            with pytest.raises(ValueError, match="trade event conflict"):
+                record_normalized_trade_event(repo, bad_legacy)
+            with pytest.raises(ValueError, match="trade event conflict"):
+                record_broker_trade_open(repo, bad_legacy, persist_trade_event_fn=record_normalized_trade_event)
+
+            bad_std = _standard_deal(
+                external_execution_id=f"exec-r4-4-std-{stored_strategy}",
+                price=4.0, contracts=1,
+                external_order_id="order-r4-4-std", external_order_namespace="futu.order",
+                raw_payload_extra={"strategy": bad_strategy},
+            )
+            with pytest.raises(ValueError, match="trade event conflict"):
+                record_normalized_trade_event(repo, bad_std)
+            with pytest.raises(ValueError, match="trade event conflict"):
+                record_broker_trade_open(repo, bad_std, persist_trade_event_fn=record_normalized_trade_event)
+
+        assert repo.list_trade_events() == events_before
+
+
+def test_r4_5_standard_execution_replay_rejects_raw_broker_fee_mutation(
+    tmp_path: Path,
+) -> None:
+    """R4-5: mutating raw broker total_fee/components/nested fee on standard replay conflicts on both facades."""
+    import pytest
+
+    from src.application.ledger.api import record_broker_trade_open, record_normalized_trade_event
+
+    repo = ledger_repository.SQLiteOptionPositionsRepository(tmp_path / "ledger.sqlite3")
+    initial = _standard_deal(
+        external_execution_id="exec-r4-5-raw-fee",
+        price=2.5,
+        contracts=1,
+        external_order_id="order-r4-5-1",
+        external_order_namespace="futu.order",
+        raw_payload_extra={"total_fee": "2"},
+    )
+    assert record_broker_trade_open(repo, initial, persist_trade_event_fn=record_normalized_trade_event).result.created is True
+    events_before = list(repo.list_trade_events())
+    assert float(events_before[0]["fees"]) == 2.0
+    assert events_before[0]["raw_payload"]["fee_provenance"]["basis"] == "actual"
+
+    # Exact replay and omitted-fee replay both succeed idempotently.
+    assert record_normalized_trade_event(repo, initial).created is False
+    assert record_broker_trade_open(repo, initial, persist_trade_event_fn=record_normalized_trade_event).result.created is False
+    omitted_fee = _standard_deal(
+        external_execution_id="exec-r4-5-raw-fee",
+        price=2.5,
+        contracts=1,
+        external_order_id="order-r4-5-1",
+        external_order_namespace="futu.order",
+    )
+    assert record_normalized_trade_event(repo, omitted_fee).created is False
+    assert record_broker_trade_open(repo, omitted_fee, persist_trade_event_fn=record_normalized_trade_event).result.created is False
+
+    # Mutating raw total_fee (2 -> 9, 2 -> 0), components, or nested raw payload MUST fail on both facades.
+    for bad_fee_extra in (
+        {"total_fee": "9"},
+        {"total_fee": "0"},
+        {"commission": "-5", "platform_fee": "-4"},
+        {"deal": {"total_fee": "9"}},
+    ):
+        bad_deal = _standard_deal(
+            external_execution_id="exec-r4-5-raw-fee",
+            price=2.5,
+            contracts=1,
+            external_order_id="order-r4-5-1",
+            external_order_namespace="futu.order",
+            raw_payload_extra=bad_fee_extra,
+        )
+        with pytest.raises(ValueError, match="fee evidence conflict"):
+            record_normalized_trade_event(repo, bad_deal)
+        with pytest.raises(ValueError, match="fee evidence conflict"):
+            record_broker_trade_open(repo, bad_deal, persist_trade_event_fn=record_normalized_trade_event)
+
+    assert repo.list_trade_events() == events_before
+
+
+def test_r4_6_standard_execution_without_order_id_replays_missing_fee_and_rejects_mutation(
+    tmp_path: Path,
+) -> None:
+    """R4-6: no-order-id explicit actual fee stored as missing replays idempotently, while changed fee conflicts."""
+    import pytest
+
+    from src.application.ledger.api import record_broker_trade_open, record_normalized_trade_event
+
+    repo = ledger_repository.SQLiteOptionPositionsRepository(tmp_path / "ledger.sqlite3")
+    no_order_deal = _standard_deal(
+        external_execution_id="exec-r4-6-no-order",
+        price=2.5,
+        contracts=1,
+        external_order_id=None,
+        external_order_namespace=None,
+        raw_payload_extra={
+            "fee_provenance": {"basis": "actual", "amount": "2", "source": "futu_deal_fee"},
+        },
+    )
+    first = record_broker_trade_open(repo, no_order_deal, persist_trade_event_fn=record_normalized_trade_event)
+    assert first.result.created is True
+    events_before = list(repo.list_trade_events())
+    stored_prov = events_before[0]["raw_payload"]["fee_provenance"]
+    assert float(events_before[0]["fees"]) == 0.0
+    assert stored_prov["basis"] == "missing"
+    assert stored_prov["reason"] == "actual_fee_evidence_not_admitted"
+
+    # Exact retry MUST succeed idempotently on both public entry points.
+    assert record_normalized_trade_event(repo, no_order_deal).created is False
+    assert record_broker_trade_open(repo, no_order_deal, persist_trade_event_fn=record_normalized_trade_event).result.created is False
+
+    # Mutating the unadmitted fee amount (2 -> 9) or switching to another missing reason MUST fail on both facades.
+    for bad_extra in (
+        {"fee_provenance": {"basis": "actual", "amount": "9", "source": "futu_deal_fee"}},
+        {"fee_provenance": {"basis": "missing", "source": "writer", "reason": "other_reason"}},
+    ):
+        bad_retry = _standard_deal(
+            external_execution_id="exec-r4-6-no-order",
+            price=2.5,
+            contracts=1,
+            external_order_id=None,
+            external_order_namespace=None,
+            raw_payload_extra=bad_extra,
+        )
+        with pytest.raises(ValueError, match="fee evidence conflict"):
+            record_normalized_trade_event(repo, bad_retry)
+        with pytest.raises(ValueError, match="fee evidence conflict"):
+            record_broker_trade_open(repo, bad_retry, persist_trade_event_fn=record_normalized_trade_event)
+
+    assert repo.list_trade_events() == events_before
+
+
+def test_r4_7_across_zero_split_actual_fee_replay_reuses_allocation_and_rejects_mutation(
+    tmp_path: Path,
+) -> None:
+    """R4-7: across-zero split (close 1 + open 2, total actual fee 3 -> 1 & 2) replays idempotently and rejects mutations."""
+    from dataclasses import replace
+    import pytest
+
+    from src.application.ledger.api import record_broker_trade_open, record_normalized_trade_event
+    from src.application.ledger.option_allocation import allocate_broker_option_execution
+
+    repo = ledger_repository.SQLiteOptionPositionsRepository(tmp_path / "ledger.sqlite3")
+    seed_short = _standard_deal(
+        external_execution_id="exec-r4-7-seed",
+        side="sell",
+        price=3.0,
+        contracts=1,
+        external_order_id="order-r4-7-seed",
+        external_order_namespace="futu.order",
+        trade_time_ms=1_788_750_000_000,
+        occurred_at_utc="2026-09-07T03:00:00Z",
+    )
+    assert record_normalized_trade_event(repo, seed_short).created is True
+
+    across_zero_deal = _standard_deal(
+        external_execution_id="exec-r4-7-az",
+        side="buy",
+        price=1.5,
+        contracts=3,
+        position_effect="",
+        exec_position_effect=None,
+        external_order_id="order-r4-7-az",
+        external_order_namespace="futu.order",
+        trade_time_ms=1_788_750_500_000,
+        occurred_at_utc="2026-09-07T03:08:20Z",
+        raw_payload_extra={
+            "fee_provenance": {"basis": "actual", "amount": "3", "source": "futu_deal_fee"},
+        },
+    )
+    ops = allocate_broker_option_execution(repo, across_zero_deal, apply_changes=True)
+    assert len(ops) == 2
+    events_before = list(repo.list_trade_events())
+    split_rows = [
+        ev for ev in events_before
+        if (ev.get("raw_payload") or {}).get("execution_input", {}).get("external_execution_id") == "exec-r4-7-az"
+    ]
+    close_row = next(ev for ev in split_rows if ev["event_type"] == "close")
+    open_row = next(ev for ev in split_rows if ev["event_type"] == "open")
+    assert float(close_row["fees"]) == 1.0
+    assert float(open_row["fees"]) == 2.0
+
+    # Replaying open child with original source actual fee=3 MUST succeed idempotently on both facades.
+    open_child = replace(
+        across_zero_deal,
+        position_effect="open",
+        contracts=2,
+        raw_payload={
+            **across_zero_deal.raw_payload,
+            "broker_deal_completion": dict(open_row["raw_payload"]["broker_deal_completion"]),
+        },
+    )
+    assert record_normalized_trade_event(repo, open_child).created is False
+    assert record_broker_trade_open(repo, open_child, persist_trade_event_fn=record_normalized_trade_event).result.created is False
+
+    # Mutating source total fee (3 -> 9 or 3 -> 2) or changing source MUST conflict on both facades.
+    for bad_prov in (
+        {"basis": "actual", "amount": "9", "source": "futu_deal_fee"},
+        {"basis": "actual", "amount": "2", "source": "futu_deal_fee"},
+        {"basis": "actual", "amount": "3", "source": "other_source"},
+    ):
+        bad_child = replace(
+            open_child,
+            raw_payload={**open_child.raw_payload, "fee_provenance": bad_prov},
+        )
+        with pytest.raises(ValueError, match="fee evidence conflict"):
+            record_normalized_trade_event(repo, bad_child)
+        with pytest.raises(ValueError, match="fee evidence conflict"):
+            record_broker_trade_open(repo, bad_child, persist_trade_event_fn=record_normalized_trade_event)
+
+    assert repo.list_trade_events() == events_before
+
+    # Also verify rounding residual (total actual fee 1 across 1+2 -> 0.333333 & 0.666667) replays idempotently.
+    repo_res = ledger_repository.SQLiteOptionPositionsRepository(tmp_path / "ledger_res.sqlite3")
+    assert record_normalized_trade_event(repo_res, seed_short).created is True
+    az_res = _standard_deal(
+        external_execution_id="exec-r4-7-az-res",
+        side="buy",
+        price=1.5,
+        contracts=3,
+        position_effect="",
+        exec_position_effect=None,
+        external_order_id="order-r4-7-az-res",
+        external_order_namespace="futu.order",
+        trade_time_ms=1_788_750_500_000,
+        occurred_at_utc="2026-09-07T03:08:20Z",
+        raw_payload_extra={"total_fee": "1"},
+    )
+    assert len(allocate_broker_option_execution(repo_res, az_res, apply_changes=True)) == 2
+    res_open_row = next(
+        ev for ev in repo_res.list_trade_events()
+        if ev["event_type"] == "open"
+        and (ev.get("raw_payload") or {}).get("execution_input", {}).get("external_execution_id") == "exec-r4-7-az-res"
+    )
+    res_open_child = replace(
+        az_res,
+        position_effect="open",
+        contracts=2,
+        raw_payload={
+            **az_res.raw_payload,
+            "broker_deal_completion": dict(res_open_row["raw_payload"]["broker_deal_completion"]),
+        },
+    )
+    assert record_normalized_trade_event(repo_res, res_open_child).created is False
+    assert record_broker_trade_open(repo_res, res_open_child, persist_trade_event_fn=record_normalized_trade_event).result.created is False
+    bad_res_child = replace(res_open_child, raw_payload={**res_open_child.raw_payload, "total_fee": "1.01"})
+    with pytest.raises(ValueError, match="fee evidence conflict"):
+        record_normalized_trade_event(repo_res, bad_res_child)
+    with pytest.raises(ValueError, match="fee evidence conflict"):
+        record_broker_trade_open(repo_res, bad_res_child, persist_trade_event_fn=record_normalized_trade_event)

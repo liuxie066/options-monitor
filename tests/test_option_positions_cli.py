@@ -1917,6 +1917,62 @@ def test_option_positions_cli_adjust_lot_rejects_retired_leg_role_only_in_dry_ru
     assert repo.list_trade_events() == events_before
 
 
+def test_r4_3_cli_adjust_lot_rejects_sequential_sell_put_and_group_id(
+    monkeypatch,
+    tmp_path: Path,
+) -> None:
+    import src.interfaces.cli.option_positions as cli_mod
+
+    data_config, repo = _active_ledger_context(tmp_path)
+    _open_position(
+        repo,
+        symbol="NVDA",
+        option_type="put",
+        side="short",
+        currency="USD",
+        strike=100.0,
+        expiration_ymd="2026-06-19",
+        premium_per_share=2.5,
+        opened_at_ms=1000,
+    )
+    _open_position(
+        repo,
+        symbol="NVDA",
+        option_type="put",
+        side="short",
+        currency="USD",
+        strike=95.0,
+        expiration_ymd="2026-06-19",
+        premium_per_share=2.0,
+        opened_at_ms=2000,
+    )
+    lots = repo.list_position_lots()
+    lot_a, lot_b = lots[0]["record_id"], lots[1]["record_id"]
+    monkeypatch.setattr(cli_mod, "resolve_option_positions_repo", lambda **_kwargs: (data_config, repo))
+
+    # Order A: set --leg-role sell_put, then try --strategy-group-id R4-group (dry-run & apply).
+    _set_om_argv(monkeypatch, data_config, "adjust-lot", "--record-id", lot_a, "--leg-role", "sell_put", "--apply", "--confirm")
+    cli_mod.main()
+    events_after_a1 = list(repo.list_trade_events())
+
+    for extra_flags in (("--dry-run",), ("--apply", "--confirm")):
+        _set_om_argv(monkeypatch, data_config, "adjust-lot", "--record-id", lot_a, "--strategy-group-id", "R4-group", *extra_flags)
+        with pytest.raises(SystemExit, match="manual adjust with strategy=combo_yield has been retired"):
+            cli_mod.main()
+    assert repo.list_trade_events() == events_after_a1
+
+    # Order B (reverse): set --strategy-group-id R4-group-b, then try --leg-role sell_put (dry-run & apply).
+    _set_om_argv(monkeypatch, data_config, "adjust-lot", "--record-id", lot_b, "--strategy-group-id", "R4-group-b", "--apply", "--confirm")
+    cli_mod.main()
+    events_after_b1 = list(repo.list_trade_events())
+
+    for extra_flags in (("--dry-run",), ("--apply", "--confirm")):
+        _set_om_argv(monkeypatch, data_config, "adjust-lot", "--record-id", lot_b, "--leg-role", "sell_put", *extra_flags)
+        with pytest.raises(SystemExit, match="manual adjust with strategy=combo_yield has been retired"):
+            cli_mod.main()
+    assert repo.list_trade_events() == events_after_b1
+
+
 @pytest.mark.parametrize("queried_lot", ["a", "b", "other-broker", "opposite"])
 def test_option_positions_cli_history_isolates_lots_in_real_ledger(
     monkeypatch, tmp_path: Path, capsys, queried_lot: str,
