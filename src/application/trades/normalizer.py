@@ -90,6 +90,14 @@ _STANDARD_PHYSICAL_ACCOUNT_KEYS = (
 )
 
 
+def _is_invalid_account_scalar(value: Any) -> bool:
+    if value is None or value == "":
+        return False
+    if isinstance(value, bool):
+        return True
+    return not isinstance(value, (str, int))
+
+
 def _standard_account_reference_errors(
     src: Mapping[str, Any],
     execution: Mapping[str, Any],
@@ -98,40 +106,50 @@ def _standard_account_reference_errors(
     errors: list[str] = []
     exec_ref = execution.get("broker_account_ref")
     refs: list[Mapping[str, Any]] = [exec_ref] if isinstance(exec_ref, Mapping) else []
+    raw_nested_exec = src.get("execution_input")
+    if isinstance(raw_nested_exec, Mapping):
+        nested_ref = raw_nested_exec.get("broker_account_ref")
+        if isinstance(nested_ref, Mapping) and nested_ref is not exec_ref:
+            refs.append(nested_ref)
     if "broker_account_ref" in src:
         top_ref = src.get("broker_account_ref")
         if top_ref not in (None, {}) and not isinstance(top_ref, Mapping):
             errors.append("invalid:broker_account_ref:malformed_top_level")
         elif isinstance(top_ref, Mapping):
-            if isinstance(top_ref.get("external_account_id"), (float, bool)):
+            if _is_invalid_account_scalar(top_ref.get("external_account_id")):
                 errors.append("invalid:broker_account_ref.external_account_id:string_required")
             refs.append(top_ref)
 
-    brokers = {
-        normalized
-        for val in (
-            *(ref.get("broker_id") for ref in refs),
-            src.get("broker_id"),
-            src.get("broker"),
-        )
-        if val not in (None, "")
-        for normalized in [normalize_broker(val)]
-        if normalized
-    }
+    brokers: set[str] = set()
+    for val in (
+        *(ref.get("broker_id") for ref in refs),
+        src.get("broker_id"),
+        src.get("broker"),
+    ):
+        if _is_invalid_account_scalar(val):
+            errors.append("invalid:broker_account_ref.broker_id:string_required")
+            continue
+        if val not in (None, ""):
+            normalized = normalize_broker(val)
+            if normalized:
+                brokers.add(normalized)
     if len(brokers) > 1:
         errors.append("invalid:broker_account_ref:broker_conflict")
     effective_broker = next(iter(brokers), "") if len(brokers) == 1 else ""
 
-    account_labels = {
-        text
-        for val in (
-            *(ref.get("account_label") for ref in refs),
-            src.get("account_label"),
-            src.get("internal_account"),
-        )
-        for text in [str(val or "").strip().lower()]
-        if text
-    }
+    account_labels: set[str] = set()
+    for val in (
+        *(ref.get("account_label") for ref in refs),
+        src.get("account_label"),
+        src.get("internal_account"),
+    ):
+        if _is_invalid_account_scalar(val):
+            errors.append("invalid:broker_account_ref.account_label:string_required")
+            continue
+        if val is not None:
+            text = str(val).strip().lower()
+            if text:
+                account_labels.add(text)
 
     physical_sources: list[Any] = [
         *(ref.get("external_account_id") for ref in refs),
@@ -141,52 +159,64 @@ def _standard_account_reference_errors(
         physical_sources.extend(src.get(key) for key in _STANDARD_PHYSICAL_ACCOUNT_KEYS)
     else:
         physical_sources.append(src.get("futu_account_id"))
-    physical_ids = {
-        text
-        for val in physical_sources
-        if not isinstance(val, (float, bool))
-        for text in [str(val or "").strip()]
-        if text
-    }
+    physical_ids: set[str] = set()
+    for val in physical_sources:
+        if _is_invalid_account_scalar(val):
+            errors.append("invalid:broker_account_ref.external_account_id:string_required")
+            continue
+        if val is not None:
+            text = str(val).strip()
+            if text:
+                physical_ids.add(text)
 
-    raw_account = str(src.get("account") or "").strip()
-    if raw_account:
-        if effective_broker == "富途" and raw_account.isdigit() and raw_account.lower() not in account_labels:
-            physical_ids.add(raw_account)
-        else:
-            account_labels.add(raw_account.lower())
+    raw_account_val = src.get("account")
+    if _is_invalid_account_scalar(raw_account_val):
+        errors.append("invalid:broker_account_ref.account:string_required")
+    elif raw_account_val is not None:
+        raw_account = str(raw_account_val).strip()
+        if raw_account:
+            if effective_broker == "富途" and raw_account.isdigit() and raw_account.lower() not in account_labels:
+                physical_ids.add(raw_account)
+            else:
+                account_labels.add(raw_account.lower())
 
     if len(physical_ids) > 1:
         errors.append("invalid:broker_account_ref:external_account_id_conflict")
     if len(account_labels) > 1:
         errors.append("invalid:broker_account_ref:account_label_conflict")
 
-    environments = {
-        text
-        for val in (
-            *(ref.get("environment") for ref in refs),
-            src.get("environment"),
-            src.get("trd_env"),
-        )
-        for text in [str(val or "").strip().upper()]
-        if text
-    }
+    environments: set[str] = set()
+    for val in (
+        *(ref.get("environment") for ref in refs),
+        src.get("environment"),
+        src.get("trd_env"),
+    ):
+        if _is_invalid_account_scalar(val):
+            errors.append("invalid:broker_account_ref.environment:string_required")
+            continue
+        if val is not None:
+            text = str(val).strip().upper()
+            if text:
+                environments.add(text)
     if len(environments) > 1:
         errors.append("invalid:broker_account_ref:environment_conflict")
 
-    broker_account_ids = {
-        text
-        for val in (
-            *(ref.get("broker_account_id") for ref in refs),
-            src.get("broker_account_id"),
-        )
-        for text in [str(val or "").strip()]
-        if text
-    }
+    broker_account_ids: set[str] = set()
+    for val in (
+        *(ref.get("broker_account_id") for ref in refs),
+        src.get("broker_account_id"),
+    ):
+        if _is_invalid_account_scalar(val):
+            errors.append("invalid:broker_account_ref.broker_account_id:string_required")
+            continue
+        if val is not None:
+            text = str(val).strip()
+            if text:
+                broker_account_ids.add(text)
     if len(broker_account_ids) > 1:
         errors.append("invalid:broker_account_ref:broker_account_id_conflict")
 
-    return errors
+    return list(dict.fromkeys(errors))
 
 
 def _standard_trade_deal(src: dict[str, Any]) -> NormalizedTradeDeal:
