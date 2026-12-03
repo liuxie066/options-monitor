@@ -1203,7 +1203,6 @@ def _fetch_one_inprocess(
 ) -> dict[str, Any]:
     check_fetch_control(deadline, cancelled)
     controls = {"deadline": deadline, "cancelled": cancelled} if deadline is not None or cancelled is not None else {}
-    from src.application.research.prescreen import publish_scan_prescreen
 
     symbol = str(symbol_cfg.get('symbol')).strip()
     if not symbol:
@@ -1367,11 +1366,6 @@ def _fetch_one_inprocess(
                     raise RuntimeError(
                         "required-data provider returned an invalid child payload"
                     )
-                if producer_run_id and (child_payload.get("meta") or {}).get("research_prescreen") is not None:
-                    publish_scan_prescreen(
-                        producer_root=shared_required, producer_run_id=producer_run_id,
-                        payload=child_payload, fetch_plan=fetch_plan.to_debug_dict(),
-                    )
                 child_meta = child_payload.get("meta")
                 child_meta = child_meta if isinstance(child_meta, dict) else {}
                 if str(child_meta.get("status") or "").strip().lower() != "ok":
@@ -1403,11 +1397,6 @@ def _fetch_one_inprocess(
                     payloads=child_payloads,
                 )
         provider_payload = payload0 if isinstance(payload0, dict) else None
-        if fetch_plan is None:
-            publish_scan_prescreen(
-                producer_root=shared_required, producer_run_id=producer_run_id,
-                payload=payload0, fetch_plan=None,
-            )
         raw_meta = payload0.get('meta')
         meta = raw_meta if isinstance(raw_meta, dict) else {}
         ok = str(meta.get('status') or '').strip().lower() == 'ok'
@@ -2120,12 +2109,6 @@ def _prefetch_required_data_unlocked(
     symbols = [str(it.get('symbol')).strip() for it in syms if str(it.get('symbol')).strip()]
     symbol_plan = build_prefetch_symbol_plan(syms)
     fetch_syms = symbol_plan.symbol_cfgs
-    from src.application.research.prescreen import publish_watchlist_plan
-
-    publish_watchlist_plan(
-        producer_root=shared_required, producer_run_id=producer_run_id,
-        plan={"planning_status": "not_attempted", "symbols": [{"symbol": symbol} for symbol in sorted(set(symbols))]},
-    )
 
     raw_dir = (shared_required / 'raw').resolve()
     parsed_dir = (shared_required / 'parsed').resolve()
@@ -2192,13 +2175,6 @@ def _prefetch_required_data_unlocked(
         and not fetch_plan_cache[id(symbol_cfg)].failed_planning_scopes
     ]
     if invalid_plan_symbols:
-        publish_watchlist_plan(
-            producer_root=shared_required, producer_run_id=producer_run_id,
-            plan={"planning_status": "incomplete", "symbols": [
-                {"symbol": symbol_cfg["symbol"], "fetch_plan": fetch_plan_cache[id(symbol_cfg)].to_debug_dict()}
-                for symbol_cfg in fetch_syms
-            ]},
-        )
         raise RuntimeError(
             "global required-data plan incomplete; discovery or projection failed for: "
             + ", ".join(invalid_plan_symbols)
@@ -2217,10 +2193,6 @@ def _prefetch_required_data_unlocked(
         fetch_plans_by_config_id=fetch_plan_cache,
         expected_contracts_by_config_id=expected_contract_cache,
         market_data_provider=market_data_provider,
-    )
-    publish_watchlist_plan(
-        producer_root=shared_required, producer_run_id=producer_run_id,
-        plan=global_required_data_plan,
     )
 
     earnings_scan_at_utc = scan_at_utc or datetime.now(timezone.utc)
@@ -2359,11 +2331,6 @@ def _prefetch_required_data_unlocked(
         trading_date = fetch_kwargs.get("trading_date")
         if isinstance(trading_date, str) and trading_date:
             cmd.extend(['--trading-date', trading_date])
-        if producer_run_id:
-            cmd.extend([
-                '--research-run-id', producer_run_id,
-                '--research-fetch-plan-json', json.dumps(_get_fetch_plan(symbol_cfg).to_debug_dict()),
-            ])
 
         payload = exec_service.execute(
             ToolExecutionIntent(
