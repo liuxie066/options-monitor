@@ -2006,6 +2006,7 @@ def _verify_standard_execution_replay_rows(
     ledger_rows: Sequence[dict[str, Any]],
     incoming_raw_input: Mapping[str, Any] | None = None,
     allow_unscoped_effect_replay: bool = False,
+    allow_close_family_replay: bool = False,
 ) -> list[dict[str, Any]]:
     raw_payload = dict(getattr(event, "raw_payload", {}) or {})
     execution = raw_payload.get("execution_input")
@@ -2063,10 +2064,15 @@ def _verify_standard_execution_replay_rows(
     if allow_unscoped_effect_replay and not child and not target:
         matching = list(existing_rows)
     else:
+        allowed_event_types = (
+            {"close", "expire_close", "assignment", "exercise"}
+            if allow_close_family_replay and not child and not target and event_type == "close"
+            else {event_type}
+        )
         matching = [
             row
             for row in existing_rows
-            if row.get("event_type") == event_type
+            if row.get("event_type") in allowed_event_types
             and (not target or str(row.get("target_lot_id") or "") == target)
             and (not child or str(row.get("event_id") or "") == str(event.event_id))
         ]
@@ -2126,6 +2132,7 @@ def verify_normalized_execution_replay(
             ledger_rows=all_ledger_rows,
             incoming_raw_input=raw_input,
             allow_unscoped_effect_replay=not bool(incoming_effect),
+            allow_close_family_replay=True,
         )
         return rows
 
