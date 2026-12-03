@@ -54,6 +54,33 @@ class PositionRiskAlert:
         return asdict(self)
 
 
+@dataclass(frozen=True)
+class _NormalizedRiskEvidence:
+    option_type: str
+    side: str
+    lifecycle: str
+    market: str
+    currency: str
+    exercise_style: str
+    dte: int | None
+    remaining_trading_sessions: int | None
+    spot: float | None
+    strike: float | None
+    bid: float | None
+    ask: float | None
+    delta: float | None
+    price_tick: float | None
+    has_spot_strike: bool
+    has_valid_quote: bool
+    mid: float | None
+    intrinsic: float | None
+    extrinsic: float | None
+
+
+def _clean_text(value: Any, *, default: str = "") -> str:
+    return str(value or default).strip()
+
+
 def _finite_float(value: Any) -> float | None:
     if isinstance(value, bool):
         return None
@@ -122,6 +149,366 @@ def _intrinsic_value(option_type: str, *, spot: float, strike: float) -> float:
     return 0.0
 
 
+def _is_positive(value: float | None) -> bool:
+    return value is not None and value > 0
+
+
+def _normalize_risk_evidence(
+    *,
+    option_type: str | None,
+    side: str,
+    lifecycle_state: str | None,
+    dte: Any,
+    remaining_trading_sessions: Any,
+    market: str | None,
+    currency: str | None,
+    exercise_style: str | None,
+    spot: Any,
+    strike: Any,
+    bid: Any,
+    ask: Any,
+    delta: Any,
+    price_tick: Any,
+) -> _NormalizedRiskEvidence:
+    opt_type = _clean_text(option_type).lower()
+    spot_val = _finite_float(spot)
+    strike_val = _finite_float(strike)
+    bid_val = _finite_float(bid)
+    ask_val = _finite_float(ask)
+
+    has_spot_strike = _is_positive(spot_val) and _is_positive(strike_val)
+    has_valid_quote = _is_positive(bid_val) and ask_val is not None and ask_val >= float(bid_val)
+    mid_val = (float(bid_val) + float(ask_val)) / 2.0 if has_valid_quote else None
+    intrinsic_val = (
+        _intrinsic_value(opt_type, spot=float(spot_val), strike=float(strike_val))
+        if has_spot_strike and opt_type in {"call", "put"}
+        else None
+    )
+    extrinsic_val = (
+        mid_val - intrinsic_val
+        if mid_val is not None and intrinsic_val is not None
+        else None
+    )
+    return _NormalizedRiskEvidence(
+        option_type=opt_type,
+        side=_clean_text(side, default="short").lower(),
+        lifecycle=_clean_text(lifecycle_state).lower(),
+        market=_clean_text(market).upper(),
+        currency=_clean_text(currency).upper(),
+        exercise_style=_clean_text(exercise_style, default="american").lower(),
+        dte=_finite_int(dte),
+        remaining_trading_sessions=_finite_int(remaining_trading_sessions),
+        spot=spot_val,
+        strike=strike_val,
+        bid=bid_val,
+        ask=ask_val,
+        delta=_finite_float(delta),
+        price_tick=_finite_float(price_tick),
+        has_spot_strike=has_spot_strike,
+        has_valid_quote=has_valid_quote,
+        mid=mid_val,
+        intrinsic=intrinsic_val,
+        extrinsic=extrinsic_val,
+    )
+
+
+def _evaluate_same_day_expiry(
+    ev: _NormalizedRiskEvidence,
+) -> tuple[PositionRiskAlert | None, dict[str, Any]]:
+    if ev.lifecycle != "expiry_day":
+        return None, {}
+    if ev.has_spot_strike and ev.option_type in {"call", "put"}:
+        spot_val = float(ev.spot)
+        strike_val = float(ev.strike)
+        moneyness = _moneyness_label(ev.option_type, spot=spot_val, strike=strike_val)
+        label_cn = {"itm": "价内(ITM)", "atm": "贴价(ATM)", "otm": "价外(OTM)"}[moneyness]
+        return (
+            PositionRiskAlert(
+                alert_code=ALERT_SAME_DAY_EXPIRY,
+                severity=SEVERITY_RED,
+                title="当日到期处置提醒",
+                message=(
+                    f"今日到期（DTE=0），当前标的价格 {spot_val:g} / 行权价 {strike_val:g}（{label_cn}），"
+                    "请在收盘前明确平仓、展期或接货/交割处置方案，避免收盘前流动性恶化与指派不确定性。"
+                ),
+                details={
+                    "dte": 0,
+                    "spot": spot_val,
+                    "strike": strike_val,
+                    "moneyness_status": moneyness,
+                },
+            ),
+            {"moneyness_status": moneyness},
+        )
+    return (
+        PositionRiskAlert(
+            alert_code=ALERT_SAME_DAY_EXPIRY,
+            severity=SEVERITY_RED,
+            title="当日到期处置提醒（行情不可用）",
+            message=(
+                "今日到期（DTE=0），当前行情不可用，请立即核验标的最新价与价内外状态，"
+                "并在收盘前完成平仓、展期或交割准备。"
+            ),
+            details={
+                "dte": 0,
+                "moneyness_status": "unavailable",
+                "pin_risk_status": "unavailable",
+            },
+        ),
+        {"moneyness_status": "unavailable", "pin_risk_status": "unavailable"},
+    )
+
+
+def _is_short_option(ev: _NormalizedRiskEvidence) -> bool:
+    return ev.side == "short" and ev.option_type in {"call", "put"}
+
+
+def _is_near_expiry(dte_val: int | None, sessions_val: int | None) -> bool:
+    return (dte_val is not None and 0 <= dte_val <= 2) or (
+        sessions_val is not None and 0 <= sessions_val <= 2
+    )
+
+
+def _evaluate_pin_risk(
+    ev: _NormalizedRiskEvidence,
+) -> tuple[PositionRiskAlert | None, dict[str, Any]]:
+    if not _is_near_expiry(ev.dte, ev.remaining_trading_sessions) or not _is_short_option(ev):
+        return None, {}
+    if not ev.has_spot_strike:
+        return None, {"pin_risk_status": "unavailable"}
+
+    spot_val = float(ev.spot)
+    strike_val = float(ev.strike)
+    abs_dist = abs(spot_val - strike_val)
+    rel_dist = abs_dist / spot_val
+    hit_rel = rel_dist <= PIN_RISK_REL_DISTANCE_THRESHOLD
+    hit_us_abs = ev.market == "US" and abs_dist <= PIN_RISK_US_ABS_DISTANCE_THRESHOLD
+    if not (hit_rel or hit_us_abs):
+        return None, {"pin_risk_status": "clear"}
+
+    eff_dte = ev.dte if ev.dte is not None else ev.remaining_trading_sessions
+    pin_sev = SEVERITY_RED if (eff_dte is not None and eff_dte <= 1) else SEVERITY_WARN
+    return (
+        PositionRiskAlert(
+            alert_code=ALERT_PIN_RISK,
+            severity=pin_sev,
+            title="到期钉住风险（Pin Risk）",
+            message=(
+                f"距到期仅 {eff_dte} 天且标的现价 {spot_val:g} 紧贴行权价 {strike_val:g}"
+                f"（偏离 {rel_dist * 100:.2f}%），存在临到期双向指派与盘后跳空风险，建议提前评估平仓或展期。"
+            ),
+            details={
+                "dte": ev.dte,
+                "remaining_trading_sessions": ev.remaining_trading_sessions,
+                "spot": spot_val,
+                "strike": strike_val,
+                "abs_distance": round(abs_dist, 6),
+                "rel_distance": round(rel_dist, 6),
+            },
+        ),
+        {"pin_risk_status": "triggered"},
+    )
+
+
+def _ex_dividend_within_window(
+    *,
+    ex_day: date,
+    as_of_day: date | None,
+    sessions_to_div: int | None,
+) -> bool:
+    if sessions_to_div is not None:
+        return 0 <= sessions_to_div <= EX_DIV_MAX_TRADING_SESSIONS
+    if as_of_day is not None:
+        return 0 <= (ex_day - as_of_day).days <= EX_DIV_MAX_CALENDAR_DAYS_FALLBACK
+    return False
+
+
+def _ex_dividend_in_date_bounds(
+    *,
+    ex_day: date,
+    as_of_day: date | None,
+    exp_day: date | None,
+) -> bool:
+    if exp_day is not None and ex_day > exp_day:
+        return False
+    if as_of_day is not None and ex_day < as_of_day:
+        return False
+    return True
+
+
+def _match_ex_dividend_event(
+    event: Any,
+    *,
+    currency_norm: str,
+    extrinsic_val: float,
+    as_of_day: date | None,
+    exp_day: date | None,
+) -> tuple[date, float, str, str] | None:
+    if not isinstance(event, Mapping):
+        return None
+    ex_day = _parse_iso_date(event.get("ex_div_date"))
+    div_amt = _finite_float(event.get("expected_dividend"))
+    div_ccy = _clean_text(event.get("currency")).upper()
+    if ex_day is None or not _is_positive(div_amt) or not div_ccy or not currency_norm or div_ccy != currency_norm:
+        return None
+    if not _ex_dividend_in_date_bounds(ex_day=ex_day, as_of_day=as_of_day, exp_day=exp_day):
+        return None
+    sessions_to_div = _finite_int(event.get("trading_sessions_until"))
+    if not _ex_dividend_within_window(ex_day=ex_day, as_of_day=as_of_day, sessions_to_div=sessions_to_div):
+        return None
+    div_amt_val = float(div_amt)
+    if extrinsic_val >= div_amt_val:
+        return None
+    coverage = _clean_text(event.get("coverage"), default="announced_only_unverified_forward")
+    return ex_day, div_amt_val, div_ccy, coverage
+
+
+def _is_ex_dividend_eligible_call(ev: _NormalizedRiskEvidence) -> bool:
+    if ev.exercise_style != "american" or ev.side != "short" or ev.option_type != "call":
+        return False
+    if not ev.has_spot_strike or not ev.has_valid_quote or ev.extrinsic is None:
+        return False
+    return _strictly_itm("call", spot=float(ev.spot), strike=float(ev.strike))
+
+
+def _evaluate_cc_ex_dividend(
+    ev: _NormalizedRiskEvidence,
+    *,
+    as_of_date: date | str | None,
+    expiration: date | str | None,
+    ex_dividend_events: Iterable[Mapping[str, Any]] | None,
+) -> PositionRiskAlert | None:
+    if not _is_ex_dividend_eligible_call(ev):
+        return None
+    spot_val = float(ev.spot)
+    strike_val = float(ev.strike)
+    extrinsic_val = float(ev.extrinsic)
+    as_of_day = _parse_iso_date(as_of_date)
+    exp_day = _parse_iso_date(expiration)
+
+    for event in ex_dividend_events or ():
+        matched = _match_ex_dividend_event(
+            event,
+            currency_norm=ev.currency,
+            extrinsic_val=extrinsic_val,
+            as_of_day=as_of_day,
+            exp_day=exp_day,
+        )
+        if matched is None:
+            continue
+        ex_day, div_amt, div_ccy, coverage = matched
+        return PositionRiskAlert(
+            alert_code=ALERT_CC_EX_DIVIDEND,
+            severity=SEVERITY_RED,
+            title="价内 Short Call 除息提前指派风险",
+            message=(
+                f"美式价内 Short Call（现价 {spot_val:g} > 行权价 {strike_val:g}）将于 {ex_day.isoformat()} 除息，"
+                f"预计每股现金股息 {div_amt:g} {div_ccy} 高于当前时间价值约 {extrinsic_val:.4f} {ev.currency}，"
+                "存在较高的除息前提前指派风险（风险提醒，不代表必然被行权），请核查是否需提前平仓或展期。"
+            ),
+            details={
+                "ex_div_date": ex_day.isoformat(),
+                "expected_dividend": div_amt,
+                "currency": ev.currency,
+                "extrinsic_value": round(extrinsic_val, 6),
+                "intrinsic_value": round(ev.intrinsic or 0.0, 6),
+                "coverage": coverage,
+            },
+        )
+    return None
+
+
+def _evaluate_deep_itm_parity(ev: _NormalizedRiskEvidence) -> PositionRiskAlert | None:
+    if not _is_short_option(ev) or not ev.has_spot_strike:
+        return None
+    spot_val = float(ev.spot)
+    strike_val = float(ev.strike)
+    if not _strictly_itm(ev.option_type, spot=spot_val, strike=strike_val):
+        return None
+
+    deep_delta = ev.delta is not None and abs(ev.delta) > DEEP_ITM_DELTA_THRESHOLD
+    near_parity = (
+        ev.extrinsic is not None
+        and _is_positive(ev.price_tick)
+        and ev.extrinsic <= DEEP_ITM_EXTRINSIC_TICK_MULTIPLE * float(ev.price_tick)
+    )
+    if not (deep_delta or near_parity):
+        return None
+
+    return PositionRiskAlert(
+        alert_code=ALERT_DEEP_ITM_PARITY,
+        severity=SEVERITY_WARN,
+        title="深度价内趋近零时间价值提醒",
+        message=(
+            f"短腿处于深度价内（现价 {spot_val:g} / 行权价 {strike_val:g}），"
+            "提前指派风险升高，请提前核验账户交割资金或正股持仓准备。"
+        ),
+        details={
+            "delta": ev.delta,
+            "extrinsic_value": round(ev.extrinsic, 6) if ev.extrinsic is not None else None,
+            "price_tick": ev.price_tick,
+            "triggered_by_delta": deep_delta,
+            "triggered_by_parity": near_parity,
+        },
+    )
+
+
+def _evaluate_combo_leg_guard(
+    *,
+    strategy_group_id: str | None,
+    combo_family: str | None,
+    leg_role: str | None,
+    paired_leg_contract: str | None,
+    paired_leg_role: str | None,
+) -> PositionRiskAlert | None:
+    group_id = _clean_text(strategy_group_id)
+    paired = _clean_text(paired_leg_contract)
+    if not group_id or not paired:
+        return None
+
+    family_norm = _clean_text(combo_family).lower()
+    paired_role_norm = _clean_text(paired_leg_role).lower()
+    leg_role_norm = _clean_text(leg_role).lower()
+    is_cc_lp_protective = (
+        family_norm == "cc_lp"
+        or paired_role_norm == "long_put"
+        or leg_role_norm == "protective_put"
+    )
+    if is_cc_lp_protective:
+        return PositionRiskAlert(
+            alert_code=ALERT_COMBO_LEG_GUARD,
+            severity=SEVERITY_WARN,
+            title="cc_lp 组合保护腿护栏",
+            message=(
+                f"🛡️ cc_lp 组合保护腿护栏：配对保护腿 {paired} 仍在持仓中，"
+                "严禁孤立平掉保护腿导致下行裸露敞口。"
+            ),
+            details={
+                "strategy_group_id": group_id,
+                "combo_family": "cc_lp",
+                "paired_leg_contract": paired,
+                "paired_leg_role": "long_put",
+                "single_leg_unwind_prohibited": True,
+            },
+        )
+    return PositionRiskAlert(
+        alert_code=ALERT_COMBO_LEG_GUARD,
+        severity=SEVERITY_WARN,
+        title="csp_lc 组合关联腿提醒",
+        message=(
+            f"🔗 csp_lc 组合关联腿：配对参与腿 {paired} 仍在持仓中，"
+            "如需调整建议整组评估。"
+        ),
+        details={
+            "strategy_group_id": group_id,
+            "combo_family": family_norm or "csp_lc",
+            "paired_leg_contract": paired,
+            "paired_leg_role": paired_role_norm or "participation_call",
+            "single_leg_unwind_prohibited": False,
+        },
+    )
+
+
 def evaluate_position_risk_alerts(
     *,
     option_type: str | None,
@@ -156,271 +543,71 @@ def evaluate_position_risk_alerts(
     emitting date-grounded expiry alerts.
     """
 
-    alerts: list[PositionRiskAlert] = []
     diagnostics: dict[str, Any] = {
         "schema_version": POSITION_RISK_ALERTS_SCHEMA_VERSION,
         "moneyness_status": "not_applicable",
         "pin_risk_status": "not_applicable",
         "dividend_evidence_status": str(dividend_evidence_status or "not_checked"),
     }
-
-    opt_type = str(option_type or "").strip().lower()
-    side_norm = str(side or "short").strip().lower()
-    lifecycle = str(lifecycle_state or "").strip().lower()
-    market_norm = str(market or "").strip().upper()
-    currency_norm = str(currency or "").strip().upper()
-    style_norm = str(exercise_style or "american").strip().lower()
-
-    dte_val = _finite_int(dte)
-    sessions_val = _finite_int(remaining_trading_sessions)
-    spot_val = _finite_float(spot)
-    strike_val = _finite_float(strike)
-    bid_val = _finite_float(bid)
-    ask_val = _finite_float(ask)
-    delta_val = _finite_float(delta)
-    tick_val = _finite_float(price_tick)
-
-    has_spot_strike = (
-        spot_val is not None and spot_val > 0 and strike_val is not None and strike_val > 0
-    )
-    has_valid_quote = (
-        bid_val is not None and bid_val > 0 and ask_val is not None and ask_val >= bid_val
-    )
-    mid_val = (bid_val + ask_val) / 2.0 if has_valid_quote else None
-    intrinsic_val = (
-        _intrinsic_value(opt_type, spot=spot_val, strike=strike_val)
-        if has_spot_strike and opt_type in {"call", "put"}
-        else None
-    )
-    extrinsic_val = (
-        mid_val - intrinsic_val
-        if mid_val is not None and intrinsic_val is not None
-        else None
+    evidence = _normalize_risk_evidence(
+        option_type=option_type,
+        side=side,
+        lifecycle_state=lifecycle_state,
+        dte=dte,
+        remaining_trading_sessions=remaining_trading_sessions,
+        market=market,
+        currency=currency,
+        exercise_style=exercise_style,
+        spot=spot,
+        strike=strike,
+        bid=bid,
+        ask=ask,
+        delta=delta,
+        price_tick=price_tick,
     )
 
     # Already expired -> settlement_pending must NEVER trigger same-day expiry or live pin alerts
-    if lifecycle == "settlement_pending":
+    if evidence.lifecycle == "settlement_pending":
         return (), SEVERITY_NONE, diagnostics
 
+    alerts: list[PositionRiskAlert] = []
     # 1. R-144: Same-day expiry disposition (expiry_day only)
-    if lifecycle == "expiry_day":
-        if has_spot_strike and opt_type in {"call", "put"}:
-            moneyness = _moneyness_label(opt_type, spot=spot_val, strike=strike_val)
-            diagnostics["moneyness_status"] = moneyness
-            label_cn = {"itm": "价内(ITM)", "atm": "贴价(ATM)", "otm": "价外(OTM)"}[moneyness]
-            alerts.append(
-                PositionRiskAlert(
-                    alert_code=ALERT_SAME_DAY_EXPIRY,
-                    severity=SEVERITY_RED,
-                    title="当日到期处置提醒",
-                    message=(
-                        f"今日到期（DTE=0），当前标的价格 {spot_val:g} / 行权价 {strike_val:g}（{label_cn}），"
-                        "请在收盘前明确平仓、展期或接货/交割处置方案，避免收盘前流动性恶化与指派不确定性。"
-                    ),
-                    details={
-                        "dte": 0,
-                        "spot": spot_val,
-                        "strike": strike_val,
-                        "moneyness_status": moneyness,
-                    },
-                )
-            )
-        else:
-            diagnostics["moneyness_status"] = "unavailable"
-            diagnostics["pin_risk_status"] = "unavailable"
-            alerts.append(
-                PositionRiskAlert(
-                    alert_code=ALERT_SAME_DAY_EXPIRY,
-                    severity=SEVERITY_RED,
-                    title="当日到期处置提醒（行情不可用）",
-                    message=(
-                        "今日到期（DTE=0），当前行情不可用，请立即核验标的最新价与价内外状态，"
-                        "并在收盘前完成平仓、展期或交割准备。"
-                    ),
-                    details={
-                        "dte": 0,
-                        "moneyness_status": "unavailable",
-                        "pin_risk_status": "unavailable",
-                    },
-                )
-            )
+    expiry_alert, expiry_diag = _evaluate_same_day_expiry(evidence)
+    diagnostics.update(expiry_diag)
+    if expiry_alert is not None:
+        alerts.append(expiry_alert)
 
     # 2. R-124: Pin risk warning (0 <= dte <= 2 or 0 <= remaining_trading_sessions <= 2)
-    near_expiry = (dte_val is not None and 0 <= dte_val <= 2) or (
-        sessions_val is not None and 0 <= sessions_val <= 2
-    )
-    if near_expiry and side_norm == "short" and opt_type in {"call", "put"}:
-        if has_spot_strike:
-            abs_dist = abs(spot_val - strike_val)
-            rel_dist = abs_dist / spot_val
-            hit_rel = rel_dist <= PIN_RISK_REL_DISTANCE_THRESHOLD
-            hit_us_abs = market_norm == "US" and abs_dist <= PIN_RISK_US_ABS_DISTANCE_THRESHOLD
-            if hit_rel or hit_us_abs:
-                eff_dte = dte_val if dte_val is not None else sessions_val
-                pin_sev = SEVERITY_RED if (eff_dte is not None and eff_dte <= 1) else SEVERITY_WARN
-                diagnostics["pin_risk_status"] = "triggered"
-                alerts.append(
-                    PositionRiskAlert(
-                        alert_code=ALERT_PIN_RISK,
-                        severity=pin_sev,
-                        title="到期钉住风险（Pin Risk）",
-                        message=(
-                            f"距到期仅 {eff_dte} 天且标的现价 {spot_val:g} 紧贴行权价 {strike_val:g}"
-                            f"（偏离 {rel_dist * 100:.2f}%），存在临到期双向指派与盘后跳空风险，建议提前评估平仓或展期。"
-                        ),
-                        details={
-                            "dte": dte_val,
-                            "remaining_trading_sessions": sessions_val,
-                            "spot": spot_val,
-                            "strike": strike_val,
-                            "abs_distance": round(abs_dist, 6),
-                            "rel_distance": round(rel_dist, 6),
-                        },
-                    )
-                )
-            else:
-                diagnostics["pin_risk_status"] = "clear"
-        else:
-            diagnostics["pin_risk_status"] = "unavailable"
+    pin_alert, pin_diag = _evaluate_pin_risk(evidence)
+    diagnostics.update(pin_diag)
+    if pin_alert is not None:
+        alerts.append(pin_alert)
 
     # 3. R-12 / R-23: American Short Call ex-dividend early assignment risk (RED only, strictly ITM)
-    if (
-        style_norm == "american"
-        and side_norm == "short"
-        and opt_type == "call"
-        and has_spot_strike
-        and _strictly_itm("call", spot=spot_val, strike=strike_val)
-        and has_valid_quote
-        and extrinsic_val is not None
-    ):
-        as_of_day = _parse_iso_date(as_of_date)
-        exp_day = _parse_iso_date(expiration)
-        for event in ex_dividend_events or ():
-            if not isinstance(event, Mapping):
-                continue
-            ex_day = _parse_iso_date(event.get("ex_div_date"))
-            div_amt = _finite_float(event.get("expected_dividend"))
-            div_ccy = str(event.get("currency") or "").strip().upper()
-            sessions_to_div = _finite_int(event.get("trading_sessions_until"))
-            if ex_day is None or div_amt is None or div_amt <= 0:
-                continue
-            if currency_norm and div_ccy and div_ccy != currency_norm:
-                continue
-            if not div_ccy or not currency_norm:
-                continue
-            if exp_day is not None and ex_day > exp_day:
-                continue
-            if as_of_day is not None and ex_day < as_of_day:
-                continue
-            within_window = False
-            if sessions_to_div is not None:
-                within_window = 0 <= sessions_to_div <= EX_DIV_MAX_TRADING_SESSIONS
-            elif as_of_day is not None:
-                within_window = 0 <= (ex_day - as_of_day).days <= EX_DIV_MAX_CALENDAR_DAYS_FALLBACK
-            if not within_window:
-                continue
-            if extrinsic_val < div_amt:
-                alerts.append(
-                    PositionRiskAlert(
-                        alert_code=ALERT_CC_EX_DIVIDEND,
-                        severity=SEVERITY_RED,
-                        title="价内 Short Call 除息提前指派风险",
-                        message=(
-                            f"美式价内 Short Call（现价 {spot_val:g} > 行权价 {strike_val:g}）将于 {ex_day.isoformat()} 除息，"
-                            f"预计每股现金股息 {div_amt:g} {div_ccy} 高于当前时间价值约 {extrinsic_val:.4f} {currency_norm}，"
-                            "存在较高的除息前提前指派风险（风险提醒，不代表必然被行权），请核查是否需提前平仓或展期。"
-                        ),
-                        details={
-                            "ex_div_date": ex_day.isoformat(),
-                            "expected_dividend": div_amt,
-                            "currency": currency_norm,
-                            "extrinsic_value": round(extrinsic_val, 6),
-                            "intrinsic_value": round(intrinsic_val or 0.0, 6),
-                            "coverage": str(event.get("coverage") or "announced_only_unverified_forward"),
-                        },
-                    )
-                )
-                break
+    ex_div_alert = _evaluate_cc_ex_dividend(
+        evidence,
+        as_of_date=as_of_date,
+        expiration=expiration,
+        ex_dividend_events=ex_dividend_events,
+    )
+    if ex_div_alert is not None:
+        alerts.append(ex_div_alert)
 
     # 4. R-122: Deep ITM parity assignment risk
-    if side_norm == "short" and opt_type in {"call", "put"} and has_spot_strike and _strictly_itm(opt_type, spot=spot_val, strike=strike_val):
-        deep_delta = delta_val is not None and abs(delta_val) > DEEP_ITM_DELTA_THRESHOLD
-        near_parity = (
-            extrinsic_val is not None
-            and tick_val is not None
-            and tick_val > 0
-            and extrinsic_val <= DEEP_ITM_EXTRINSIC_TICK_MULTIPLE * tick_val
-        )
-        if deep_delta or near_parity:
-            alerts.append(
-                PositionRiskAlert(
-                    alert_code=ALERT_DEEP_ITM_PARITY,
-                    severity=SEVERITY_WARN,
-                    title="深度价内趋近零时间价值提醒",
-                    message=(
-                        f"短腿处于深度价内（现价 {spot_val:g} / 行权价 {strike_val:g}），"
-                        "提前指派风险升高，请提前核验账户交割资金或正股持仓准备。"
-                    ),
-                    details={
-                        "delta": delta_val,
-                        "extrinsic_value": round(extrinsic_val, 6) if extrinsic_val is not None else None,
-                        "price_tick": tick_val,
-                        "triggered_by_delta": deep_delta,
-                        "triggered_by_parity": near_parity,
-                    },
-                )
-            )
+    deep_itm_alert = _evaluate_deep_itm_parity(evidence)
+    if deep_itm_alert is not None:
+        alerts.append(deep_itm_alert)
 
     # 5. R-80: Multi-leg association guard (accurate cc_lp protective vs csp_lc participation wording)
-    group_id = str(strategy_group_id or "").strip()
-    paired = str(paired_leg_contract or "").strip()
-    family_norm = str(combo_family or "").strip().lower()
-    paired_role_norm = str(paired_leg_role or "").strip().lower()
-    leg_role_norm = str(leg_role or "").strip().lower()
-    if group_id and paired:
-        is_cc_lp_protective = (
-            family_norm == "cc_lp"
-            or paired_role_norm == "long_put"
-            or leg_role_norm == "protective_put"
-        )
-        if is_cc_lp_protective:
-            alerts.append(
-                PositionRiskAlert(
-                    alert_code=ALERT_COMBO_LEG_GUARD,
-                    severity=SEVERITY_WARN,
-                    title="cc_lp 组合保护腿护栏",
-                    message=(
-                        f"🛡️ cc_lp 组合保护腿护栏：配对保护腿 {paired} 仍在持仓中，"
-                        "严禁孤立平掉保护腿导致下行裸露敞口。"
-                    ),
-                    details={
-                        "strategy_group_id": group_id,
-                        "combo_family": "cc_lp",
-                        "paired_leg_contract": paired,
-                        "paired_leg_role": "long_put",
-                        "single_leg_unwind_prohibited": True,
-                    },
-                )
-            )
-        else:
-            alerts.append(
-                PositionRiskAlert(
-                    alert_code=ALERT_COMBO_LEG_GUARD,
-                    severity=SEVERITY_WARN,
-                    title="csp_lc 组合关联腿提醒",
-                    message=(
-                        f"🔗 csp_lc 组合关联腿：配对参与腿 {paired} 仍在持仓中，"
-                        "如需调整建议整组评估。"
-                    ),
-                    details={
-                        "strategy_group_id": group_id,
-                        "combo_family": family_norm or "csp_lc",
-                        "paired_leg_contract": paired,
-                        "paired_leg_role": paired_role_norm or "participation_call",
-                        "single_leg_unwind_prohibited": False,
-                    },
-                )
-            )
+    combo_alert = _evaluate_combo_leg_guard(
+        strategy_group_id=strategy_group_id,
+        combo_family=combo_family,
+        leg_role=leg_role,
+        paired_leg_contract=paired_leg_contract,
+        paired_leg_role=paired_leg_role,
+    )
+    if combo_alert is not None:
+        alerts.append(combo_alert)
 
     alert_tuple = tuple(alerts)
     return alert_tuple, _highest_severity(alert_tuple), diagnostics
