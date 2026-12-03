@@ -16,34 +16,11 @@
 纯内容分页不建立文件读取重试上下文。测试：`tests/test_read_content.py`、
 `tests/test_project_reader.py`、`tests/test_project_runs.py` 及各业务分页测试。
 
-研究不可覆盖文件发布：`research.underlier_history._publish_bytes_once` 维护同目录独占临时文件、0600 权限、flush/fsync、硬链接发布及 finally 清理；目标已存在时失败。两个采集器继续通过各自 `_write_once` 包装计算摘要，上层 `observation_series._put` 保留同内容采纳策略。发布实现留在 underlier 源文件内，使 `collector_sha256` 保持单文件原始字节摘要且继续覆盖发布代码；quote 的 `IMPLEMENTATION_SOURCES` 包含该文件，series 自动继承。因此 underlier 的其它源码变化也会改变 quote 实现指纹，不增加 manifest 字段、不重写历史产物。契约测试：`tests/test_research_file_publication.py`。
-
-2026-10-31 研究部署状态：固定研发包 `f0d46fbf…` 已在 `liuxie-incus` 独立安装并完成两市场Linux隔离、正式启动和独立回读，部署验收时timer均enabled/active，计划11月2日起持续采集，验收时新增真实观察0；这不是当前采集量或运行态的回读。总应用请求预算301次/日、研究占用/余量2GiB/2GiB；旧包原件保留，生产OM未改。下文各入口的“本地开发/未部署”是原切片记录，当前部署边界与真实数据待验项以[研究合同文首](RESEARCH_WATCHLIST_SCOPE.md)为准；不能当作正式OM版本已发布。
-
-研究附属原件输入：`watchlist_series.build_watchlist_series` 可选消费外部摘要绑定的
-`research.market-ancillary.v1` manifest；CLI `research watchlist-series-plan` 使用成对的
-`--ancillary/--expected-ancillary-sha256`，每日请求 v1/v2 使用可选 `ancillary` 引用。校验后原字节进入准备、各分片和导出，
-本接口只交接已有文件，不认证来源用途或覆盖。后续本地每日任务可显式配置 `ancillary_capture`，
-由 `research.market_ancillary` 在原报价点之前受控调用既有 FX／rehab owner，并将原件交入同一 manifest；
-两源FX、一次preflight及每标的一次rehab独立计量；已按新补充单批准的301次/日总预算部署，不自动扩大范围。
-详见[显式附属原件](RESEARCH_WATCHLIST_SCOPE.md#显式附属资料原件2026-10-31本地增量未部署)。
-研究采集适配与窗口：`FutuGateway.get_rehab`连接原SDK行情接口；每日runner在资料lead窗口预建归档，多片collector按原预算共享行情连接，容量计量保留原边界并减少遍历开销。研究服务使用轻量`src.interfaces.cli.research`模块入口；[修复合同](RESEARCH_WATCHLIST_SCOPE.md#采集窗口与公司行动适配)及`tests/test_research_collection_window.py`、`tests/test_futu_gateway_rehab.py`维护接入与时点边界。
-
 封存 FX 离线投影（已包含于 v4.6.8 源码）：`om_strategy_core.evaluation.project_run_fx_facts(raw, run_id=...)`。唯一纯实现位于 `domain/domain/performance/cash_conversion.py`，复用原来源/session 规则及事实构造；`src.application.current_fx_run._decode`、`src.application.cash_conversion.cash_fx_observation_facts` 和 infrastructure pair 验证继续引用同一 owner。公开入口检查封存身份/摘要和原始带时区时刻，不取当前行情、不读写文件；源投影成功不证明后续决策/日终用途资格或期间覆盖。回归见 `tests/test_native_fx_projection.py`。
 
 候选内嵌FX投影（已包含于 v4.6.8 源码）：同一facade的`project_candidate_fx_facts(raw, run_id=...)`直接消费`opening_candidate_snapshot.v3`原字节，校验候选身份、嵌套观察摘要/时刻及FX依赖引用，再共用上述币对资格及事实投影。结果的`run_fx_artifact_verification=reference_only`仅证明引用关系，不证明原run FX封存文件已取得；不构造替代封存包、不重算策略、不联网，实际用途资格仍由调用方委托原owner核验。
 
 决策FX标量：`om_strategy_core.evaluation.decision_exchange_rates(fx=..., at_ms=...)`先按原owner选择合格事实，再按线上输入计算顺序生成float标量（USD为float原报价的倒数）。不先求Decimal倒数后转换，避免与封存线上标量出现末位差异；调用方可继续精确核对，不扩大容差。回归见`tests/test_strategy_evaluation_owner.py::test_decision_fx_matches_live_float_input_direction`。
-
-每日研究编排：`src/application/research/watchlist_day.py::run_watchlist_day`，CLI `om research watchlist-day-run`。消费有外部摘要的每日请求与显式上一日准备目录，复用 discovery/scope/plan/collect；v1 读冻结日历，v2 在首次准备时经同一发现网关查询显式 HK/US 日历范围并冻结回执，计入发现预算，重复触发不重查。默认预览，未部署。名单来自冻结导出，不选择实时配置或 latest；详见[研究合同](RESEARCH_WATCHLIST_SCOPE.md#每日准备与日历维护本地开发未部署)。
-
-持续自动执行：同模块 `run_watchlist_schedule`，CLI `om research watchlist-schedule-run`，旧 v1 绑定有限请求清单；长期 v2 无结束日期，自动冻结每日请求/日历并接续已验证 tracking，漏日显式记录。独立 timer 仅在批准窗口进入原 owner，三交易日仅首轮验收。默认预览，模板未安装。原 `research archive watchlist-export` 支持可选 `--object-root`，原件按 SHA 共用 gzip，保留原外部摘要，未清理源归档；详见[长期循环与压缩](RESEARCH_WATCHLIST_SCOPE.md#长期循环与压缩导出)。
-
-完整日归档：同模块 `pack_watchlist_day` / `restore_watchlist_day`，CLI `research archive watchlist-day-pack` / `watchlist-day-restore`；结束窗口后锁定每日目录，共享 gzip 对象，外部摘要认证后恢复到全新目录，保留 limiter 和空目录。显式 schedule v3 接入窗口外自动封存与压缩源接续，原 watchlist-export 可临时恢复压缩源后导出。旧 v1/v2 不变，不清理源副本、不进入生产 archive pull/prune；见[封存与恢复](RESEARCH_WATCHLIST_SCOPE.md#完整日源归档封存与恢复)。
-
-本地开发中的监控范围研究采集：`src/application/research/watchlist_scope.py::build_watchlist_scope`，CLI 为 `om research watchlist-scope`。仅消费固定摘要的离线窗口/链原件，5% 扩展、累计跟踪与分片；未部署，不代表名单发现覆盖已完整。全分片计划/采集/导出分别由 `src/application/research/watchlist_series.py::build_watchlist_series`、`src/application/research/watchlist_series.py::collect_watchlist_series`、`src/application/research/watchlist_series.py::export_watchlist_series` 维护，共用显式预算和限流。入口和限制见 [研究清单合同](RESEARCH_WATCHLIST_SCOPE.md)。
-
-独立研究链发现：`src/application/research/watchlist_discovery.py::discover_watchlist`，CLI `om research watchlist-discover`。固定离线名单、窗口和预算，复用 OM 到期及链 owner 请求 0—90 天完整静态链，再交回上述 5% 清单；默认只预览，未部署，不代表报价/生命周期证据完整。
 
 新增功能涉及共享数据或计算时，先按业务词查本页，再读对应入口、契约及直接调用者。这里只记录可复用入口和责任边界；参数、类型、公式、TTL、舍入及错误码由源码和契约维护。
 

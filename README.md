@@ -31,7 +31,7 @@ OM 面向自己做交易决策的期权投资者，支持富途账户及长桥�
 | 期权现金流与绩效 | 默认查询本月已终结期权净收益，包含平仓、到期和指派的期权部分；期间现金流用于对账，开仓批次分析可单独选择 | [绩效说明](docs/OPTION_PERFORMANCE_DESIGN.md) |
 | Put 接货当前盈亏 | 按指派年/月或日期选择批次，分别查看余股正股盈亏和含 Put 净权利金的盈亏；交易时用新鲜价、休市用最近完整交易日收盘价；原币与人民币估算保留数据缺口，已售部分单列 | [接货收益](docs/ASSIGNED_STOCK_RETURN_DESIGN.md#put-指派期间当前估值查询) |
 | 指派压力测试 | 模拟所选账户仅卖出 Put、仅卖出 Call 或全部未平仓卖出期权被指派（默认全部），查看资产、资金覆盖和潜在负债；不执行实际交易，也不修改账本 | [指派情景](docs/PORTFOLIO_ASSIGNMENT_SCENARIO_DESIGN.md) |
-| 离线研究与归档 | 收集证据、复核已有样本，支持独立名单范围、日终及附属资料持续采集和压缩交付；写入归档需显式授权 | [研究采集](docs/RESEARCH_WATCHLIST_SCOPE.md)、[Agent Handbook](https://github.com/liuxie066/options-monitor/blob/main/docs/AGENT_WIKI.md) |
+| 离线证据与归档 | 收集脱敏运维证据、存储基线与远端运行归档；写入归档或回收需显式授权 | [运维手册](RUNBOOK.md)、[Agent Handbook](https://github.com/liuxie066/options-monitor/blob/main/docs/AGENT_WIKI.md) |
 
 账户相关功能需要对应券商的数据与权限；行情、券商、消息渠道及可选扩展的安装选择见[插件与接入](#插件与接入)。
 

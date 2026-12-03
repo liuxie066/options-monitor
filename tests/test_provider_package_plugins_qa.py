@@ -1223,24 +1223,16 @@ def test_qa_position_evaluate_missing_market_rejects_before_live_io(sandbox):
     ''', sites=(target,))
 
 
-@pytest.mark.parametrize("wrapped", [False, True], ids=["raw", "window"])
-def test_qa_raw_and_window_missing_market_never_claim_provider_request(sandbox, wrapped):
+def test_qa_raw_missing_market_never_claims_provider_request(sandbox):
     sandbox.run('''
-        from datetime import datetime, timedelta, timezone
         from types import SimpleNamespace
         from src.infrastructure.futu_gateway import FutuGateway
         from src.application.opend_market_snapshot_fetching import _record_snapshot_call
-        from src.application.research.observation_series import _WindowGateway
         from src.application.plugin_runtime import PluginUnavailableError, plugin_installed
         assert not plugin_installed("market-opend")
         gateway = FutuGateway(client=SimpleNamespace(get_snapshot=forbidden("missing-market raw transport")),
             backend=SimpleNamespace(_ensure_quote_client=forbidden("missing-market context")),
             host="offline.invalid", port=1)
-        calls = []
-        now = datetime.now(timezone.utc)
-        if sys.argv[3] == "True":
-            gateway = _WindowGateway(gateway, start=now - timedelta(seconds=1),
-                end=now + timedelta(seconds=30), clock=lambda: now, calls=calls)
         receipts, responses = [], []
         try:
             _record_snapshot_call(gateway, ["US.NVDA"], receipts,
@@ -1249,9 +1241,9 @@ def test_qa_raw_and_window_missing_market_never_claim_provider_request(sandbox, 
             assert "om plugins install market-opend" in str(exc)
         else:
             raise AssertionError("missing market reached snapshot provider")
-        assert not responses and not calls, (responses, calls)
+        assert not responses, responses
         assert all(receipt["provider_call_started"] is False
             and receipt["requested_at_utc"] is None and receipt["received_at_utc"] is None
             for receipt in receipts), receipts
         assert not list(scratch.rglob("*receipt*.json"))
-    ''', arguments=(wrapped,))
+    ''')
