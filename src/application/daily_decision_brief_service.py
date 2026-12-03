@@ -63,14 +63,6 @@ from src.application.opening_candidate_snapshot import (
     ranked_opening_candidates,
     validate_opening_candidate_snapshot,
 )
-from src.application.combo_yield_candidate_snapshot import (
-    ComboYieldCandidateSnapshotError,
-    validate_combo_yield_candidate_snapshot,
-)
-from src.application.cc_lp_candidate_snapshot import (
-    CcLpCandidateSnapshotError,
-    validate_cc_lp_candidate_snapshot,
-)
 from src.application.wheel.candidate_snapshot import (
     WHEEL_CANDIDATE_SNAPSHOT_FILE,
     WheelCandidateSnapshotError,
@@ -89,13 +81,6 @@ from src.application.ledger.api import (
     open_trade_reconciliation_evidence_repo, resolve_position_ledger_sqlite_path,
 )
 _MARKET_TIMEZONES = {"US": "America/New_York", "HK": "Asia/Hong_Kong", "CN": "Asia/Shanghai"}
-_COMBO_OCCURRENCE_FIELDS = (
-    "candidate_occurrence_schema",
-    "candidate_occurrence_id",
-    "candidate_occurrence_generated_at_utc",
-    "candidate_occurrence_data_as_of_utc",
-    "candidate_row_content_hash",
-)
 
 
 def _pending_attribution_for_brief(*, base: Path, config: Mapping[str, Any],
@@ -103,8 +88,7 @@ def _pending_attribution_for_brief(*, base: Path, config: Mapping[str, Any],
                                    capacity_observation: Mapping[str, Any] | None = None) -> tuple[list[dict[str, Any]], str | None]:
     """Re-evaluate ledger fills using the same read-only arbiter as Control."""
     try:
-        from src.application.trades.account_mapping import combo_reconciliation_mode_for_account
-        from src.application.trades.attribution import build_trade_attribution_view, read_attribution_combo_evidence
+        from src.application.trades.attribution import build_trade_attribution_view
         from src.application.ledger.api import read_trade_attribution_snapshot
 
         ledger_path = resolve_position_ledger_sqlite_path(base=base, cfg=dict(config))
@@ -112,12 +96,8 @@ def _pending_attribution_for_brief(*, base: Path, config: Mapping[str, Any],
             return [], "ledger_missing"
         repo = open_trade_reconciliation_evidence_repo(ledger_path)
         snapshot = read_trade_attribution_snapshot(repo, account=account, market=market.lower())
-        evidence = read_attribution_combo_evidence(snapshot, account=account,
-                                                   runtime_root=ledger_path.parents[2], now_ms=now_ms)
         view = build_trade_attribution_view(snapshot, config=config, account=account, market=market.lower(),
-            now_ms=now_ms, combo_evidence=evidence,
-            capacity_observation=capacity_observation,
-            combo_mode=combo_reconciliation_mode_for_account(config, account=account))
+            now_ms=now_ms, capacity_observation=capacity_observation)
         pending = [row for row in view["rows"] if row["status"] in {"pending", "conflict"}
                    and row["contracts_open"] > 0]
         pending.sort(key=lambda row: (row["event_time_ms"], row["open_event_id"]))
@@ -197,8 +177,6 @@ def assemble_daily_decision_brief(
     strategy_status_index: dict[str, Any] = {}
     expected_owner_modes: dict[str, set[str]] = {
         "opening": set(),
-        "sp_lc": set(),
-        "cc_lp": set(),
         "wheel": set(),
     }
     if candidate_bundle is not None:
@@ -267,15 +245,11 @@ def assemble_daily_decision_brief(
                 bundle_owners = {}
                 expected_owner_modes = {
                     "opening": set(),
-                    "sp_lc": set(),
-                    "cc_lp": set(),
                     "wheel": set(),
                 }
                 candidate_bundle = None
 
     opening_applicable = bool(expected_owner_modes["opening"])
-    sp_lc_applicable = bool(expected_owner_modes["sp_lc"])
-    cc_lp_applicable = bool(expected_owner_modes["cc_lp"])
     wheel_applicable = bool(expected_owner_modes["wheel"])
 
     (
@@ -293,32 +267,6 @@ def assemble_daily_decision_brief(
             not_applicable=(candidate_bundle is not None and not opening_applicable),
             applicable_modes=expected_owner_modes["opening"],
         )
-    )
-    (
-        combo_rows,
-        combo_available,
-        combo_snapshot_status,
-    ) = _load_combo_yield_snapshot_family(
-        base=base_path,
-        run_id=run_id_norm,
-        account=account_norm,
-        market=market_norm,
-        source_artifacts=source_artifacts,
-        data_gaps=data_gaps,
-        snapshot=bundle_owners.get("sp_lc"),
-        unavailable_reason=candidate_bundle_unavailable_reason,
-        not_applicable=(candidate_bundle is not None and not sp_lc_applicable),
-    )
-    _cc_lp_rows, _cc_lp_available = _load_cc_lp_snapshot_family(
-        base=base_path,
-        run_id=run_id_norm,
-        account=account_norm,
-        market=market_norm,
-        source_artifacts=source_artifacts,
-        data_gaps=data_gaps,
-        snapshot=bundle_owners.get("cc_lp"),
-        unavailable_reason=candidate_bundle_unavailable_reason,
-        not_applicable=(candidate_bundle is not None and not cc_lp_applicable),
     )
     wheel_batches, wheel_rows, wheel_available = _load_wheel_snapshot_family(
         run_id=run_id_norm,
@@ -397,59 +345,13 @@ def assemble_daily_decision_brief(
         for item in indexed_strategy_statuses
         if str(item.get("status") or "").strip().lower() == "completed"
     }
-    indexed_combo_statuses = [
-        item
-        for item in indexed_strategy_statuses
-        if str(item.get("strategy_family") or "").strip().lower()
-        == "combo_yield"
-    ]
-    indexed_combo_partial = any(
-        str(item.get("status") or "").strip().lower() == "completed"
-        and str(item.get("reason") or "").strip().lower() == "partial_data"
-        for item in indexed_combo_statuses
-    )
     if "sell_put" in indexed_expected_families:
         put_available = "sell_put" in indexed_completed_families
     if "covered_call" in indexed_expected_families:
         call_available = "covered_call" in indexed_completed_families
-    if "combo_yield" in indexed_expected_families:
-        # The sealed Combo snapshot remains the candidate authority. The
-        # optional status index may further downgrade it, never overwrite an
-        # unavailable snapshot with a clean completed status.
-        combo_available = (
-            combo_available
-            and "combo_yield" in indexed_completed_families
-        )
-    if combo_snapshot_status == "partial_data" and not indexed_combo_partial:
-        data_gaps.append(
-            {
-                "scope": "strategy",
-                "strategy_family": "combo_yield",
-                "severity": "warning",
-                "actionable": False,
-                "reason": "opening_candidate_strategy_partial_data",
-            }
-        )
-    elif (
-        combo_snapshot_status
-        and not combo_available
-        and (
-            not indexed_combo_statuses
-            or "combo_yield" in indexed_completed_families
-        )
-    ):
-        data_gaps.append(
-            {
-                "scope": "strategy",
-                "strategy_family": "combo_yield",
-                "reason": "opening_candidate_strategy_data_unavailable",
-                "source_status": combo_snapshot_status,
-            }
-        )
 
     put_rows = _dedupe_rows(put_rows, family="sell_put")
     call_rows = _dedupe_rows(call_rows, family="covered_call")
-    combo_rows = _dedupe_rows(combo_rows, family="combo_yield")
     wheel_rows = _dedupe_rows(wheel_rows, family="wheel")
     close_rows = _dedupe_close_rows(close_rows)
     actionable_close_rows = select_close_advice_notification_rows(
@@ -465,8 +367,6 @@ def assemble_daily_decision_brief(
     # Sealed Brief sources stay complete; display quotas belong to the shared selector.
     selected_puts = put_rows
     selected_calls = call_rows
-    ranked_combos = combo_rows
-    selected_combos = ranked_combos
     selected_wheel = wheel_rows
     daily_brief_checkpoint(
         "assemble", operation="row_dedupe", started=checkpoint_started,
@@ -476,7 +376,6 @@ def assemble_daily_decision_brief(
     candidate_payloads: dict[str, list[dict[str, Any]]] = {
         "sell_put": [],
         "covered_call": [],
-        "combo_yield": [],
     }
     if wheel_applicable or wheel_batches:
         candidate_payloads["wheel"] = []
@@ -566,30 +465,6 @@ def assemble_daily_decision_brief(
         first_known = next((item for _row, item in call_capacity_rows if item is not None), None)
         if first_known is not None:
             capacity["covered_call"] = first_known
-
-    for rank, row in enumerate(selected_combos, start=1):
-        event_risk = _candidate_event_risk(
-            row,
-            family="combo_yield",
-            market_date=market_date,
-        )
-        _append_candidate_earnings_context_gap(
-            row,
-            family="combo_yield",
-            data_gaps=data_gaps,
-        )
-        candidate_payloads["combo_yield"].append(
-            _candidate_view(row, family="combo_yield", rank=rank, event_risk=event_risk)
-        )
-        actions.append(
-            _candidate_action(
-                row,
-                family="combo_yield",
-                account=account_norm,
-                rank=rank,
-                event_risk=event_risk,
-            )
-        )
 
     for rank, row in enumerate(selected_wheel, start=1):
         cap = _wheel_capacity(row)
@@ -707,7 +582,6 @@ def assemble_daily_decision_brief(
         (
             put_available,
             call_available,
-            combo_available,
             wheel_available,
             close_available,
         )
@@ -716,7 +590,6 @@ def assemble_daily_decision_brief(
         required_context_rows > 0
         and required_context_missing == required_context_rows
         and not close_rows
-        and not selected_combos
     )
 
     blockers: list[str] = []
@@ -762,7 +635,6 @@ def assemble_daily_decision_brief(
             market_date=market_date,
             ranked_puts=put_rows,
             ranked_calls=call_rows,
-            combo_rows=combo_rows,
             wheel_rows=wheel_rows,
             data_gaps=data_gaps,
         )
@@ -1026,148 +898,6 @@ def _project_opening_candidate_families(
         available["call"],
         validated_snapshot,
     )
-
-
-def _load_combo_yield_snapshot_family(
-    *,
-    base: Path,
-    run_id: str,
-    account: str,
-    market: str,
-    source_artifacts: list[dict[str, Any]],
-    data_gaps: list[dict[str, Any]],
-    snapshot: Mapping[str, Any] | None = None,
-    unavailable_reason: str | None = None,
-    not_applicable: bool = False,
-) -> tuple[list[dict[str, Any]], bool, str | None]:
-    """Load Combo Yield pairs from the sealed account-run snapshot."""
-
-    if not_applicable:
-        return [], False, None
-    try:
-        if snapshot is None:
-            raise ComboYieldCandidateSnapshotError(
-                unavailable_reason or "combo snapshot is not manifest-bound"
-            )
-        validate_combo_yield_candidate_snapshot(
-            snapshot,
-            expected_run_id=run_id,
-            expected_account=account,
-        )
-    except ComboYieldCandidateSnapshotError as exc:
-        data_gaps.append(
-            {
-                "scope": "strategy",
-                "strategy_family": "combo_yield",
-                "reason": "combo_snapshot_unavailable",
-                "error_type": type(exc).__name__,
-            }
-        )
-        return [], False, None
-    snapshot_market = str(snapshot.get("market") or "").strip().lower()
-    if snapshot_market and snapshot_market != str(market).strip().lower():
-        data_gaps.append(
-            {
-                "scope": "strategy",
-                "strategy_family": "combo_yield",
-                "reason": "combo_snapshot_market_mismatch",
-            }
-        )
-        return [], False, None
-    pairs = snapshot.get("ranked_pairs") or []
-    market_rows: list[dict[str, Any]] = []
-    for source_row, raw in enumerate(pairs, start=1):
-        row = _json_safe(dict(raw))
-        row_market = _row_market(row)
-        if row_market is not None and row_market != str(market).strip().upper():
-            continue
-        row["_source_path"] = "state/combo_yield_candidate_snapshot.json"
-        row["_source_row"] = source_row
-        market_rows.append(row)
-    source_artifacts.append(
-        {
-            "kind": "combo_yield_snapshot",
-            "path": "state/combo_yield_candidate_snapshot.json",
-            "row_count": len(market_rows),
-            "opening_status": snapshot.get("opening_status"),
-        }
-    )
-    opening_status = str(snapshot.get("opening_status") or "").strip().lower()
-    available = bool(market_rows) or opening_status in {
-        "candidates_found",
-        "no_candidate",
-        "partial_data",
-    }
-    return market_rows, available, opening_status
-
-
-def _load_cc_lp_snapshot_family(
-    *,
-    base: Path,
-    run_id: str,
-    account: str,
-    market: str,
-    source_artifacts: list[dict[str, Any]],
-    data_gaps: list[dict[str, Any]],
-    snapshot: Mapping[str, Any] | None = None,
-    unavailable_reason: str | None = None,
-    not_applicable: bool = False,
-) -> tuple[list[dict[str, Any]], bool]:
-    """Load CC+LP pairs from the sealed account-run snapshot (data source only, no render)."""
-
-    if not_applicable:
-        return [], False
-    try:
-        if snapshot is None:
-            raise CcLpCandidateSnapshotError(
-                unavailable_reason or "cc_lp snapshot is not manifest-bound"
-            )
-        validate_cc_lp_candidate_snapshot(
-            snapshot,
-            expected_run_id=run_id,
-            expected_account=account,
-        )
-    except CcLpCandidateSnapshotError as exc:
-        data_gaps.append(
-            {
-                "scope": "strategy",
-                "strategy_family": "combo_yield",
-                "variant": "cc_lp",
-                "reason": "cc_lp_snapshot_unavailable",
-                "error_type": type(exc).__name__,
-            }
-        )
-        return [], False
-    snapshot_market = str(snapshot.get("market") or "").strip().lower()
-    if snapshot_market and snapshot_market != str(market).strip().lower():
-        data_gaps.append(
-            {
-                "scope": "strategy",
-                "strategy_family": "combo_yield",
-                "variant": "cc_lp",
-                "reason": "cc_lp_snapshot_market_mismatch",
-            }
-        )
-        return [], False
-    pairs = snapshot.get("ranked_pairs") or []
-    market_rows: list[dict[str, Any]] = []
-    for source_row, raw in enumerate(pairs, start=1):
-        row = _json_safe(dict(raw))
-        row_market = _row_market(row)
-        if row_market is not None and row_market != str(market).strip().upper():
-            continue
-        row["_source_path"] = "state/cc_lp_candidate_snapshot.json"
-        row["_source_row"] = source_row
-        market_rows.append(row)
-    source_artifacts.append(
-        {
-            "kind": "cc_lp_snapshot",
-            "path": "state/cc_lp_candidate_snapshot.json",
-            "row_count": len(market_rows),
-            "opening_status": snapshot.get("opening_status"),
-        }
-    )
-    return market_rows, True
 
 
 def _load_wheel_snapshot_family(
@@ -1875,7 +1605,6 @@ def _build_candidate_index(
     market_date: str,
     ranked_puts: list[dict[str, Any]],
     ranked_calls: list[dict[str, Any]],
-    combo_rows: list[dict[str, Any]],
     wheel_rows: list[dict[str, Any]],
     data_gaps: list[dict[str, Any]],
 ) -> list[dict[str, Any]]:
@@ -1883,7 +1612,6 @@ def _build_candidate_index(
     families = (
         ("sell_put", ranked_puts, _sell_put_capacity),
         ("covered_call", ranked_calls, _covered_call_capacity),
-        ("combo_yield", combo_rows, _sell_put_capacity),
         ("wheel", wheel_rows, _wheel_capacity),
     )
     for family, rows, capacity_fn in families:
@@ -1922,9 +1650,6 @@ def _build_candidate_index(
                 capacity=capacity,
                 event_risk=event_risk,
             )
-            if family == "combo_yield":
-                for field in _COMBO_OCCURRENCE_FIELDS:
-                    representative.pop(field, None)
             canonical = canonical_symbol(row.get("symbol"))
             representative["symbol"] = canonical
             representative["strategy_family"] = family
@@ -1939,18 +1664,6 @@ def _build_candidate_index(
 
 
 def _candidate_contract_is_complete(row: Mapping[str, Any], *, family: str) -> bool:
-    if family == "combo_yield":
-        return all(
-            (
-                _text(row.get("candidate_pair_id")),
-                _text(row.get("put_contract_symbol")),
-                _text(row.get("call_contract_symbol")),
-                _text(row.get("put_expiration") or row.get("expiration")),
-                _text(row.get("call_expiration") or row.get("expiration")),
-                _number(row.get("put_strike")),
-                _number(row.get("call_strike")),
-            )
-        )
     return all(
         (
             _text(row.get("contract_symbol") or row.get("code")),
@@ -2093,39 +1806,6 @@ def _candidate_action(
     capacity: Mapping[str, Any] | None = None,
     event_risk: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    if family == "combo_yield":
-        action = {
-            "priority": _priority_from_row(row, default="P1"),
-            "state": "active",
-            "action_type": "open_combo_yield",
-            "candidate_owner": "sp_lc",
-            "strategy_family": family,
-            "account": account,
-            "symbol": _text(row.get("symbol")).upper(),
-            "option_type": "",
-            "side": "",
-            "expiration": _text(row.get("put_expiration") or row.get("expiration")),
-            "strike": row.get("put_strike"),
-            "contract_symbol": _text(row.get("put_contract_symbol")).upper(),
-            "candidate_pair_id": _text(row.get("candidate_pair_id")),
-            "strategy_group_id": _text(row.get("strategy_group_id")),
-            "leg_role": "pair",
-            "title": "Combo Yield 候选",
-            "reason": _text(row.get("reason") or "已通过现有组合收益筛选"),
-            "metrics": _candidate_metrics(row, rank=rank),
-            "event_risk": dict(event_risk or {}),
-            "source": _source_view(row),
-        }
-        action["metrics"].update(
-            {
-                "put_contract_symbol": _text(row.get("put_contract_symbol")).upper(),
-                "call_contract_symbol": _text(row.get("call_contract_symbol")).upper(),
-                "put_leg_role": _text(row.get("put_leg_role") or "funding_put"),
-                "call_leg_role": _text(row.get("call_leg_role") or "participation_call"),
-            }
-        )
-        return action
-
     option_type = (
         _text(row.get("direction")).lower()
         if family == "wheel"
@@ -2170,43 +1850,6 @@ def _candidate_view(
     capacity: Mapping[str, Any] | None = None,
     event_risk: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    if family == "combo_yield":
-        put_sell_reference = _number(row.get("put_bid"))
-        if put_sell_reference is None:
-            put_sell_reference = _number(row.get("bid"))
-        call_buy_reference = _number(row.get("call_ask"))
-        if call_buy_reference is None:
-            call_buy_reference = _number(row.get("linked_call_ask"))
-        return {
-            "rank": rank,
-            "symbol": _text(row.get("symbol")).upper(),
-            "strategy_group_id": _text(row.get("strategy_group_id")),
-            "candidate_pair_id": _text(row.get("candidate_pair_id")),
-            "structure_mode": _text(row.get("structure_mode")).lower(),
-            "put_contract_symbol": _text(row.get("put_contract_symbol")).upper(),
-            "call_contract_symbol": _text(row.get("call_contract_symbol")).upper(),
-            "put_leg_role": _text(row.get("put_leg_role") or "funding_put"),
-            "call_leg_role": _text(row.get("call_leg_role") or "participation_call"),
-            "put_expiration": _text(row.get("put_expiration") or row.get("expiration")),
-            "call_expiration": _text(row.get("call_expiration") or row.get("expiration")),
-            "put_strike": _number(row.get("put_strike")),
-            "call_strike": _number(row.get("call_strike")),
-            "currency": _text(row.get("currency")).upper(),
-            "multiplier": _number(row.get("multiplier")),
-            "put_sell_reference": put_sell_reference,
-            "call_buy_reference": call_buy_reference,
-            "priority": _priority_from_row(row, default="P1"),
-            "metrics": _candidate_metrics(row, rank=rank),
-            "capacity": dict(capacity or {}),
-            "event_risk": dict(event_risk or {}),
-            "source": _source_view(row),
-            **required_data_coverage_fields(row),
-            **{
-                field: row.get(field)
-                for field in _COMBO_OCCURRENCE_FIELDS
-                if row.get(field) not in (None, "")
-            },
-        }
     metrics_map = _candidate_metrics(row, rank=rank)
     for vol_key in (
         "ohlc_rv_parkinson",
@@ -2530,13 +2173,7 @@ def _dedupe_rows(rows: list[dict[str, Any]], *, family: str) -> list[dict[str, A
     seen: set[tuple[str, ...]] = set()
     out: list[dict[str, Any]] = []
     for row in rows:
-        if family == "combo_yield":
-            identity = (
-                _text(row.get("candidate_pair_id")),
-                _text(row.get("put_contract_symbol")).upper(),
-                _text(row.get("call_contract_symbol")).upper(),
-            )
-        elif family == "wheel":
+        if family == "wheel":
             identity = (
                 _text(row.get("wheel_branch_id") or row.get("position_lot_id")),
             )
@@ -2653,7 +2290,7 @@ def _candidate_earnings_comparable_chain_id(
     snapshot_hash = row.get("earnings_snapshot_hash")
     window = row.get("earnings_window_days")
     if (
-        family not in {"sell_put", "covered_call", "wheel", "combo_yield"}
+        family not in {"sell_put", "covered_call", "wheel"}
         or not symbol or canonical_symbol(symbol) != symbol or market not in {"US", "HK"}
         or not isinstance(snapshot_hash, str)
         or not re.fullmatch(r"[0-9a-fA-F]{64}", snapshot_hash)
@@ -2670,9 +2307,7 @@ def _candidate_earnings_comparable_chain_id(
     as_of = strict_date(market_date)
     if as_of is None or strict_date(row.get("earnings_market_date")) != as_of:
         return ""
-    if family == "combo_yield":
-        expirations = {"put": row.get("put_expiration"), "call": row.get("call_expiration")}
-    expected_labels = {"put", "call"} if family == "combo_yield" else {"contract"}
+    expected_labels = {"contract"}
     if set(expirations) != expected_labels:
         return ""
     expiry_dates = {label: strict_date(value) for label, value in expirations.items()}
@@ -2724,13 +2359,7 @@ def _candidate_event_risk(
     market_date: str,
 ) -> dict[str, Any]:
     symbol = canonical_symbol(row.get("symbol")) or _text(row.get("symbol")).upper()
-    if family == "combo_yield":
-        expirations = {
-            "put": row.get("put_expiration") or row.get("expiration"),
-            "call": row.get("call_expiration") or row.get("expiration"),
-        }
-    else:
-        expirations = {"contract": row.get("expiration") or row.get("expiration_ymd")}
+    expirations = {"contract": row.get("expiration") or row.get("expiration_ymd")}
     snapshot_hash = _text(row.get("earnings_snapshot_hash"))
     provenance = {"evidence_snapshot_hash": snapshot_hash} if snapshot_hash else {}
     status = _text(row.get("earnings_evidence_status")).lower()
@@ -2933,7 +2562,7 @@ def _candidate_events(actions: list[Mapping[str, Any]]) -> list[dict[str, Any]]:
     out: list[dict[str, Any]] = []
     seen: set[tuple[str, str]] = set()
     for action in actions:
-        if _text(action.get("action_type")) not in {"open_candidate", "open_combo_yield"}:
+        if _text(action.get("action_type")) != "open_candidate":
             continue
         risk = action.get("event_risk")
         if not isinstance(risk, Mapping):
@@ -3163,9 +2792,8 @@ def _strategy_summary(
         return "日报阻塞：" + "；".join(blockers)
     active = sum(1 for item in actions if item.get("state") == "active")
     summary = (
-        f"有效行动 {active} 条；候选证据：CSP {len(candidates['sell_put'])}，"
-        f"CC {len(candidates['covered_call'])}，"
-        f"Combo Yield {len(candidates['combo_yield'])}"
+        f"有效行动 {active} 条；候选证据：CSP {len(candidates.get('sell_put') or [])}，"
+        f"CC {len(candidates.get('covered_call') or [])}"
     )
     if "wheel" in candidates:
         summary += f"，Wheel {len(candidates['wheel'])}"

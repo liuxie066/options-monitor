@@ -688,7 +688,6 @@ def test_full_writer_sources_use_shared_publication_and_no_full_delete() -> None
         "src/application/ledger/writer_lifecycle_allocation.py",
         "src/application/ledger/manual_trades.py",
         "src/application/ledger/interventions.py",
-        "src/application/ledger/combo_reconciliation.py",
         "src/application/ledger/bootstrap.py",
     )
     for path in writers:

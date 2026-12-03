@@ -875,32 +875,46 @@ def test_manual_end_rejects_cross_market_without_effects(
 def test_combo_funding_put_without_persisted_identity_preserves_combo_tail_without_wheel(
     tmp_path: Path,
 ) -> None:
+    from domain.domain.ledger import ContractKey, TradeEvent
+    from src.application.ledger.writer import persist_trade_event_objects_atomically
+
     repo = SQLiteOptionPositionsRepository(tmp_path / "ledger.sqlite3")
     group_id = "combo_yield:lx:nvda-20260821"
+    events = []
     for option_type, side, strike, role, opened_at_ms in (
         ("put", "short", 100, "funding_put", 1_000),
         ("call", "long", 120, "participation_call", 1_100),
     ):
-        ledger_manual_trades.persist_manual_open_event(
-            repo,
-            broker="富途",
-            account="lx",
-            symbol="NVDA",
-            option_type=option_type,
-            side=side,
-            contracts=1,
-            currency="USD",
-            strike=strike,
-            multiplier=100,
-            expiration_ymd="2026-08-21",
-            premium_per_share=2.5,
-            opened_at_ms=opened_at_ms,
-            strategy_snapshot={
-                "strategy": "combo_yield",
-                "leg_role": role,
-                "strategy_group_id": group_id,
-            },
+        events.append(
+            TradeEvent(
+                event_id=f"hist-combo-{role}",
+                event_type="open",
+                event_time_ms=opened_at_ms,
+                contract_key=ContractKey.from_values(
+                    broker="富途",
+                    account="lx",
+                    underlying_symbol="NVDA",
+                    option_type=option_type,
+                    strike=strike,
+                    expiration_ymd="2026-08-21",
+                ),
+                contracts=1,
+                price=2.5,
+                currency="USD",
+                multiplier=100,
+                source="historical_combo_fixture",
+                lot_id=f"lot-{role}",
+                raw_payload={
+                    "side": "sell" if side == "short" else "buy",
+                    "strategy_snapshot": {
+                        "strategy": "combo_yield",
+                        "leg_role": role,
+                        "strategy_group_id": group_id,
+                    },
+                },
+            )
         )
+    persist_trade_event_objects_atomically(repo, events)
 
     funding_put_row = _lot_row_for_option_type(repo, "put")
     funding_put_id = str(funding_put_row["record_id"])

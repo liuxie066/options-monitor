@@ -19,7 +19,7 @@ def legacy():
                                 "features": {"wheel": {"enabled": False, "accounts": []}}},
                         "hk": {"accounts": ["lx"], "symbols": ["0700.HK"], "notifications": {"enabled": False}}},
             "assistant": {"bot": {"enabled": False, "tool_loading_mode": "directory", "toolsets": {"portfolio": True}}},
-            "trade_intake": {"combo_reconciliation": {"default_mode": "off", "accounts": {"lx": "observe"}}},
+            "trade_intake": {"combo_reconciliation": {"default_mode": "off", "accounts": {"lx": "off"}}},
             "notifications": {"daily_brief": {"enabled": False}}}
 
 
@@ -33,7 +33,7 @@ def test_migration_preserves_intent_without_activation_or_account_guessing():
     assert "enabled" not in new["markets"]["us"]["features"]["wheel"]
     assert "activation_by_account" not in new["markets"]["us"]["features"]["wheel"]
     assert new["bot"] == {"enabled": False}
-    assert new["trade_intake"]["combo_reconciliation"] == {"accounts": {"lx": "observe"}}
+    assert "combo_reconciliation" not in new["trade_intake"]
     assert len(changes) == 7
     assert migrate_switch_document(new) == (new, [])
 
@@ -43,6 +43,7 @@ def test_migration_preserves_intent_without_activation_or_account_guessing():
     {"accounts": {"lx": {"holdings_account": "other"}}},
     {"notifications": {"enabled": "false"}},
     {"trade_intake": {"combo_reconciliation": {"default_mode": "auto"}}},
+    {"trade_intake": {"combo_reconciliation": {"accounts": {"lx": "observe"}}}},
     {"assistant": {"bot": {"toolsets": {"unknown": True}}}},
 ])
 def test_migration_rejects_ambiguous_values(patch):
@@ -308,3 +309,186 @@ def test_bot_migration_rejects_duplicate_or_ambiguous_configuration(source):
     with pytest.raises(AgentToolError, match="CONFIG_MIGRATION_CONFLICT"):
         migrate_switch_document(source)
     assert source == before
+
+
+@pytest.mark.parametrize("bad_combo_yield", [
+    True,
+    {"enabled": True},
+    {},
+    None,
+    0,
+    1,
+    "",
+    [],
+    {"enabled": "false"},
+    {"enabled": 0},
+])
+@pytest.mark.parametrize("scope", ["root_defaults", "root_template", "market_defaults", "market_template", "override"])
+def test_combo_yield_migration_rejects_invalid_or_active_values_all_scopes(scope, bad_combo_yield):
+    doc = {
+        "accounts": {"lx": {"type": "futu", "futu_account_id": "12345678"}},
+        "notifications": {"enabled": False},
+        "markets": {"us": {"accounts": ["lx"], "symbols": ["NVDA"]}},
+    }
+    if scope == "root_defaults":
+        doc["symbol_defaults"] = {"combo_yield": bad_combo_yield}
+    elif scope == "root_template":
+        doc["templates"] = {"put_base": {"combo_yield": bad_combo_yield}}
+    elif scope == "market_defaults":
+        doc["markets"]["us"]["symbol_defaults"] = {"combo_yield": bad_combo_yield}
+    elif scope == "market_template":
+        doc["markets"]["us"]["templates"] = {"put_base": {"combo_yield": bad_combo_yield}}
+    else:
+        doc["markets"]["us"]["overrides"] = {"NVDA": {"combo_yield": bad_combo_yield}}
+    before = deepcopy(doc)
+    with pytest.raises(AgentToolError) as exc_info:
+        migrate_switch_document(doc)
+    assert exc_info.value.code == "CONFIG_MIGRATION_CONFLICT"
+    assert doc == before
+
+
+@pytest.mark.parametrize("bad_combo_recon", [
+    None,
+    [],
+    0,
+    "",
+    {"unknown": {}},
+    {"default_mode": 0},
+    {"default_mode": None},
+    {"default_mode": []},
+    {"default_mode": "observe"},
+    {"default_mode": "confirm"},
+    {"default_mode": "auto"},
+    {"accounts": []},
+    {"accounts": None},
+    {"accounts": ""},
+    {"accounts": 0},
+    {"accounts": {"ghost": "off"}},
+    {"accounts": {"LX": "off"}},
+    {"accounts": {"lx": 0}},
+    {"accounts": {"lx": None}},
+    {"accounts": {"lx": []}},
+    {"accounts": {"lx": {}}},
+    {"accounts": {"lx": "observe"}},
+    {"accounts": {"lx": "confirm"}},
+    {"accounts": {"lx": "auto"}},
+])
+def test_combo_reconciliation_migration_rejects_invalid_containers_unknown_accounts_and_non_off(bad_combo_recon):
+    doc = {
+        "accounts": {"lx": {"type": "futu", "futu_account_id": "12345678"}},
+        "notifications": {"enabled": False},
+        "trade_intake": {"combo_reconciliation": bad_combo_recon},
+        "markets": {"us": {"accounts": ["lx"], "symbols": ["NVDA"]}},
+    }
+    before = deepcopy(doc)
+    with pytest.raises(AgentToolError) as exc_info:
+        migrate_switch_document(doc)
+    assert exc_info.value.code == "CONFIG_MIGRATION_CONFLICT"
+    assert doc == before
+
+
+def test_combo_migration_mixed_valid_and_invalid_writes_nothing(tmp_path):
+    doc = {
+        "accounts": {"lx": {"type": "futu", "futu_account_id": "12345678"}},
+        "notifications": {"enabled": False},
+        "trade_intake": {"combo_reconciliation": {"accounts": {"lx": "off"}}},
+        "markets": {
+            "us": {
+                "accounts": ["lx"],
+                "symbols": ["NVDA", "FUTU"],
+                "overrides": {
+                    "NVDA": {"combo_yield": {"enabled": False}},
+                    "FUTU": {"combo_yield": {"enabled": True}},
+                },
+            }
+        },
+    }
+    source = tmp_path / "config.yaml"
+    source.write_text(yaml.safe_dump(doc, sort_keys=False))
+    before = source.read_bytes()
+    with pytest.raises(AgentToolError) as exc_info:
+        migrate_yaml_switches(repo_root=REPO, config_path=source)
+    assert exc_info.value.code == "CONFIG_MIGRATION_CONFLICT"
+    assert source.read_bytes() == before
+    assert not (tmp_path / "config.us.json").exists()
+
+
+def test_combo_migration_removes_all_inert_fields_idempotently_and_requires_double_hash(tmp_path):
+    doc = {
+        "accounts": {"lx": {"type": "futu", "futu_account_id": "12345678"}},
+        "symbol_defaults": {"combo_yield": False},
+        "templates": {"put_base": {"combo_yield": {"enabled": False}}},
+        "trade_intake": {"combo_reconciliation": {"default_mode": "off", "accounts": {"lx": False}}},
+        "markets": {
+            "us": {
+                "accounts": ["lx"],
+                "symbols": ["NVDA"],
+                "symbol_defaults": {"combo_yield": {"enabled": False}},
+                "templates": {"put_base": {"combo_yield": False}},
+                "overrides": {"NVDA": {"combo_yield": {"enabled": False, "variant": "sp_lc"}}},
+            }
+        },
+    }
+    source = tmp_path / "config.yaml"
+    source.write_text(yaml.safe_dump(doc, sort_keys=False))
+    before = source.read_bytes()
+
+    preview = migrate_yaml_switches(repo_root=REPO, config_path=source)
+    assert preview["changed"] is True
+    assert source.read_bytes() == before
+    paths = {c["path"] for c in preview["changes"]}
+    assert {
+        "trade_intake.combo_reconciliation",
+        "symbol_defaults.combo_yield",
+        "templates.put_base.combo_yield",
+        "markets.us.symbol_defaults.combo_yield",
+        "markets.us.templates.put_base.combo_yield",
+        "markets.us.overrides.NVDA.combo_yield",
+        "notifications.enabled",
+    } == paths
+
+    # Apply without double-hash must fail.
+    with pytest.raises(AgentToolError, match="CONFIRMATION_REQUIRED"):
+        migrate_yaml_switches(repo_root=REPO, config_path=source, apply=True, confirm=True)
+    with pytest.raises(AgentToolError, match="CONFIRMATION_REQUIRED"):
+        migrate_yaml_switches(
+            repo_root=REPO, config_path=source, apply=True, confirm=True,
+            expected_source_sha256=preview["source_revision"]["before_sha256"],
+        )
+    assert source.read_bytes() == before
+
+    applied = migrate_yaml_switches(
+        repo_root=REPO,
+        config_path=source,
+        apply=True,
+        confirm=True,
+        expected_source_sha256=preview["source_revision"]["before_sha256"],
+        expected_preview_sha256=preview["preview_sha256"],
+    )
+    assert applied["write_applied"] is True
+    migrated = yaml.safe_load(source.read_text())
+    assert migrated["notifications"]["enabled"] is True
+    assert "combo_reconciliation" not in migrated["trade_intake"]
+    assert "combo_yield" not in migrated["symbol_defaults"]
+    assert "combo_yield" not in migrated["templates"]["put_base"]
+    assert "combo_yield" not in migrated["markets"]["us"]["symbol_defaults"]
+    assert "combo_yield" not in migrated["markets"]["us"]["templates"]["put_base"]
+    assert "combo_yield" not in migrated["markets"]["us"]["overrides"]["NVDA"]
+    us_runtime = json.loads((tmp_path / "config.us.json").read_text())
+    assert all("combo_yield" not in item for item in us_runtime["symbols"])
+
+    # Second preview must be a clean no-op with changed is False.
+    second_preview = migrate_yaml_switches(repo_root=REPO, config_path=source)
+    assert second_preview["changed"] is False
+    assert second_preview["changes"] == []
+
+    # Stale preview hash must be rejected.
+    with pytest.raises(AgentToolError, match="STALE_PREVIEW"):
+        migrate_yaml_switches(
+            repo_root=REPO,
+            config_path=source,
+            apply=True,
+            confirm=True,
+            expected_source_sha256=preview["source_revision"]["before_sha256"],
+            expected_preview_sha256=preview["preview_sha256"],
+        )

@@ -30,12 +30,12 @@ def _hashes(root: Path) -> dict:
 
 @pytest.mark.parametrize("encoding", ["compact", "pretty"])
 def test_same_bytes_formal_bundle_and_facade(tmp_path, monkeypatch, encoding):
-    from src.application import combo_yield_candidate_snapshot
+    import tests.candidate_snapshot_test_support as snapshot_support
     from src.application.payload_helpers import readable_json_bytes
 
     with monkeypatch.context() as writer:
         if encoding == "pretty":
-            writer.setattr(combo_yield_candidate_snapshot, "_canonical_json_bytes", readable_json_bytes)
+            writer.setattr(snapshot_support, "canonical_json_bytes_lines", readable_json_bytes)
         _seal_combo_bundle(tmp_path)
     before = _hashes(tmp_path)
     bundle = load_run_bundle(**_kwargs(tmp_path))
@@ -163,7 +163,7 @@ def test_current_wheel_source_status_is_bound_and_not_exposed(tmp_path):
 def test_same_run_accounts_have_separate_validated_resources(tmp_path):
     from test_candidate_snapshot_manifest import CONFIG_HASH, POLICY_HASH
     from src.application.strategy_scan_status import publish_strategy_scan_status_index, publish_strategy_scan_status
-    from src.application.combo_yield_candidate_snapshot import seal_combo_yield_candidate_snapshot
+    from tests.candidate_snapshot_test_support import write_historical_combo_yield_snapshot
     from test_candidate_snapshot_manifest import _expected
     from src.application.candidate_snapshot_manifest import publish_candidate_snapshot_manifest
 
@@ -175,7 +175,7 @@ def test_same_run_accounts_have_separate_validated_resources(tmp_path):
     publish_strategy_scan_status_index(report_dir=other, run_id="run-1", account="sy",
                                       account_config_sha256=CONFIG_HASH, expected=_expected(),
                                       run_mode={"scan_mode": "standard", "executable": True})
-    seal_combo_yield_candidate_snapshot(base=tmp_path, run_id="run-1", account="sy", market="us",
+    write_historical_combo_yield_snapshot(base=tmp_path, run_id="run-1", account="sy", market="us",
                                         account_config_sha256=CONFIG_HASH, strategy_policy_sha256=POLICY_HASH,
                                         dependencies=snapshot_dependency_rows("12345"), scan_statuses=[{
                                             "symbol": "NVDA", "strategy_mode": "combo_yield", "variant": "sp_lc", "status": "completed",

@@ -5,59 +5,10 @@ import pytest
 import src.application.daily_decision_brief_repository as repo
 import src.application.tick_notification_flow as mod
 from src.application.notification_delivery_adapter import build_notification_transport_key
-from test_daily_decision_brief_notification_flow import _request, _run_flow, _prepare_flow
+from test_daily_decision_brief_notification_flow import _request, _run_flow
 from test_daily_decision_brief_recovery_flow import _day, _recovery, recovery
 from test_daily_decision_brief_recovery_repository import SCOPE, identity
-from test_daily_decision_brief_repository_v2 import _legacy_combo_brief, _prepare
-
-
-def test_confirmed_recovery_is_read_as_delivered_combo_exposure(recovery, monkeypatch, tmp_path):
-    clock, _, calls, original = recovery
-
-    def assemble(*, run_id, markets_to_run, **kwargs):
-        brief = _legacy_combo_brief(run_id=run_id)
-        brief["actions"][0].pop("action_id")
-        brief["actions"][0]["candidate_pair_id"] = "pair-nvda-100-110"
-        brief["actions"][0]["strategy_group_id"] = ""
-        brief["candidate_index"][0]["representative"]["strategy_group_id"] = ""
-        brief["generated_at_utc"] = clock["now"]
-        return {market: brief for market in markets_to_run}
-
-    monkeypatch.setattr("src.application.tick_brief_preparation.assemble_daily_decision_briefs", assemble)
-    prepared = _prepare_flow(
-        _request(tmp_path, run_id="combo-recovery", fixed=False).request,
-    )
-    envelope = prepared.lifecycles_by_account["lx"]["envelope"]
-    assert envelope["delivery_kind"] == "fixed_recovery_report"
-    assert envelope["status"] == "pending"
-    before = repo.read_combo_candidate_exposures(base=tmp_path, **SCOPE)
-    assert before["complete"] is True
-    assert len(before["exposures"]) == 1
-    exposure = before["exposures"][0]
-    assert exposure["candidate_exposure_id"] in envelope["render_context"]["candidate_exposure_ids"]
-    assert exposure["candidate_occurrence_id"] in envelope["render_context"]["candidate_occurrence_ids"]
-    assert exposure["delivery_confirmed"] is False
-    assert exposure["confirmed_delivery_keys"] == []
-
-    def forbid_scan(**kwargs):
-        raise AssertionError("delivery-only must not scan")
-
-    monkeypatch.setattr("src.application.tick_brief_preparation.assemble_daily_decision_briefs", forbid_scan)
-    assert (
-        _run_flow(
-            _request(tmp_path, run_id="send-combo-recovery", delivery_only=True).request,
-        )
-        == 0
-    )
-    assert len(calls) == 2
-    assert calls[-1]["message"] == envelope["rendered_message"]
-    assert _recovery(tmp_path)["status"] == "confirmed"
-    assert _day(tmp_path)["fixed_reports"][original["scheduled_target_market"]] == original
-    after = repo.read_combo_candidate_exposures(base=tmp_path, **SCOPE)
-    assert after["reason"] == "ok" and after["complete"] is True
-    assert after["exposures"] == [
-        {**exposure, "delivery_confirmed": True, "confirmed_delivery_keys": [envelope["delivery_key"]]},
-    ]
+from test_daily_decision_brief_repository_v2 import _prepare
 
 
 @pytest.mark.parametrize("ambiguous", [True, False], ids=["ambiguous", "pending"])

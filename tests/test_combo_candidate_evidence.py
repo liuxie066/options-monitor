@@ -7,18 +7,11 @@ import pytest
 
 from domain.domain.combo_candidate_evidence import (
     build_combo_candidate_occurrence,
-    combo_candidate_identities_for_rendered_rows,
     combo_exposure_render_context,
     derive_combo_candidate_exposures,
 )
 from domain.domain.daily_decision_brief import (
     build_daily_brief_candidate_identity,
-)
-from src.application.combo_yield_steps import attach_combo_candidate_occurrences
-from src.application.daily_decision_brief_renderer import (
-    render_fixed_report,
-    render_fixed_report_card_markdown,
-    select_rendered_combo_candidate_rows,
 )
 
 
@@ -216,135 +209,6 @@ def test_exposure_index_preserves_unique_matching_and_identity_filter(duplicate_
         brief, candidate_identities=[amd_brief["candidate_index"][0]["identity"]],
     ) == derive_combo_candidate_exposures(amd_brief)
     assert derive_combo_candidate_exposures(brief, candidate_identities=[]) == []
-
-
-def test_publication_keeps_incomplete_rows_but_only_complete_rows_get_occurrences() -> None:
-    published = attach_combo_candidate_occurrences(
-        pd.DataFrame([_candidate_row(), _candidate_row(multiplier=None)]),
-        account="lx",
-        market="US",
-        run_id="run-1",
-        generated_at_utc=GENERATED_AT,
-    )
-
-    assert len(published) == 2
-    assert isinstance(published.iloc[0]["candidate_occurrence_id"], str)
-    assert pd.isna(published.iloc[1]["candidate_occurrence_id"])
-
-
-@pytest.mark.parametrize("limit", [1, 2])
-def test_candidate_alert_selector_uses_the_same_fixed_limit_as_the_renderer(limit: int) -> None:
-    from src.application.daily_decision_brief_renderer import render_candidate_alert
-
-    first = _candidate_row(rank=1)
-    second = _amd_row()
-    second["rank"] = 2
-    for row in (first, second):
-        row.update(_occurrence(row))
-    brief = _brief(first)
-    second_brief = _brief(second)
-    brief["candidate_index"][0]["representative"]["rank"] = first["rank"]
-    second_brief["candidate_index"][0]["representative"]["rank"] = second["rank"]
-    brief["candidates"]["combo_yield"] = [second, first]
-    brief["candidate_index"].insert(0, second_brief["candidate_index"][0])
-    identities = [item["identity"] for item in brief["candidate_index"]]
-
-    rendered = render_candidate_alert(
-        brief,
-        identities,
-        limits={"max_candidates_per_strategy": limit},
-    )
-    selected = select_rendered_combo_candidate_rows(
-        brief,
-        delivery_kind="candidate_alert",
-        candidate_identities=identities,
-        limits={"max_candidates_per_strategy": limit},
-    )
-
-    assert "NVDA" in rendered
-    assert ("AMD" in rendered) is (limit == 2)
-    assert {str(item["symbol"]) for item in selected} == ({"NVDA"} if limit == 1 else {"NVDA", "AMD"})
-
-
-@pytest.mark.parametrize(
-    ("changed_symbols", "expected_symbols"),
-    [
-        ((), ("NVDA",)),
-        (("AMD",), ("NVDA",)),
-        (("AMD", "AAPL"), ("NVDA",)),
-    ],
-)
-def test_fixed_report_renderers_and_evidence_share_candidate_projection(
-    changed_symbols: tuple[str, ...],
-    expected_symbols: tuple[str, ...],
-) -> None:
-    rows = [
-        _candidate_row(),
-        _amd_row(),
-        _candidate_row(
-            symbol="AAPL",
-            candidate_pair_id="pair-aapl-100-110",
-            put_contract_symbol="AAPL260821P00100000",
-            call_contract_symbol="AAPL260821C00110000",
-        ),
-    ]
-    for rank, row in enumerate(rows, start=1):
-        row["rank"] = rank
-        row.update(_occurrence(row))
-    brief = _brief(rows[0])
-    for row in rows[1:]:
-        row_brief = _brief(row)
-        brief["candidates"]["combo_yield"].append(row)
-        brief["candidate_index"].append(row_brief["candidate_index"][0])
-    diff = {
-        "changes": [
-            {
-                "change_type": "candidate_added",
-                "action": {
-                    "action_type": "open_combo_yield",
-                    "strategy_family": "combo_yield",
-                    "symbol": row["symbol"],
-                    "expiration": row["put_expiration"],
-                    "strike": row["put_strike"],
-                    "option_type": "put",
-                    "contract_symbol": row["put_contract_symbol"],
-                },
-            }
-            for row in rows
-            if row["symbol"] in changed_symbols
-        ]
-    }
-    limits = {"max_candidates_per_strategy": 1}
-
-    plain = render_fixed_report(brief, diff=diff, limits=limits)
-    card = render_fixed_report_card_markdown(brief, diff=diff, limits=limits)
-    selected = select_rendered_combo_candidate_rows(
-        brief,
-        delivery_kind="fixed_report",
-        diff=diff,
-        limits=limits,
-    )
-    selected_identities = combo_candidate_identities_for_rendered_rows(
-        brief,
-        selected,
-    )
-    exposures = derive_combo_candidate_exposures(
-        brief,
-        candidate_identities=selected_identities,
-    )
-
-    assert tuple(str(item["symbol"]) for item in selected) == expected_symbols
-    assert {str(item["candidate_identity"]) for item in exposures} == set(
-        selected_identities
-    )
-    assert {str(item["candidate_occurrence_id"]) for item in exposures} == {
-        str(item["candidate_occurrence_id"]) for item in selected
-    }
-    for message in (plain, card):
-        for symbol in expected_symbols:
-            assert symbol in message
-        for symbol in {"NVDA", "AMD", "AAPL"} - set(expected_symbols):
-            assert symbol not in message
 
 
 def test_multiple_confirmed_candidate_alerts_remain_replayable_for_combo_evidence(

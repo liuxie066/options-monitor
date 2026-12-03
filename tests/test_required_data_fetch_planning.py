@@ -553,25 +553,6 @@ def test_sell_put_underwriting_fetch_plan_requires_realized_volatility(monkeypat
     assert plan.merged_specs[0].include_realized_volatility is True
 
 
-def test_combo_only_fetch_plan_requires_funding_put_realized_volatility(
-    monkeypatch,
-    tmp_path: Path,
-) -> None:
-
-    _stub_discovery(monkeypatch, ["2026-05-29"], spot=470.0)
-
-    plan = _plan(
-        tmp_path,
-        symbol="0700.HK",
-        want_put=False,
-        sell_put_cfg={"enabled": False},
-        combo_yield_cfg={"enabled": True},
-    )
-
-    assert plan.merged_specs[0].option_types == ("put", "call")
-    assert plan.merged_specs[0].include_realized_volatility is True
-
-
 def test_fetch_plan_rejects_unexpanded_template_strategy_config(monkeypatch, tmp_path: Path) -> None:
 
     _stub_discovery(monkeypatch, ["2026-05-29"], spot=470.0)

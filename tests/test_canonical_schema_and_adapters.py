@@ -37,14 +37,6 @@ def _opend_tool_payload(**overrides: object) -> dict:
     }
 
 
-@pytest.mark.parametrize("field", ["put_open_interest", "call_open_interest", "put_assignment_margin_pct", "annualized_net_credit_yield"])
-def test_normalize_processor_row_preserves_combo_original_rank_inputs(field):
-    raw = {"symbol": "NVDA", "strategy": "combo_yield", "candidate_count": 1, field: 0.25}
-    result = normalize_processor_row(raw)
-    assert result[field] == raw[field]
-    assert result["schema_version"] == "3.0"
-
-
 def test_normalize_processor_row_requires_symbol_and_strategy() -> None:
     out = normalize_processor_row({"symbol": "aapl", "strategy": "sell_put", "candidate_count": "2"})
     assert out["schema_kind"] == "processor_output"
@@ -110,10 +102,6 @@ def test_normalize_processor_row_preserves_put_alert_fields() -> None:
             "bid": 5.58,
             "ask": 5.86,
             "option_ccy": "HKD",
-            "linked_call_contract": "2026-06-19 110C",
-            "linked_call_ask": 1.5,
-            "linked_call_delta": 0.32,
-            "linked_call_net_credit": 145.33,
         }
     )
     assert out["delta"] == -0.23
@@ -132,10 +120,6 @@ def test_normalize_processor_row_preserves_put_alert_fields() -> None:
     assert out["bid"] == 5.58
     assert out["ask"] == 5.86
     assert out["option_ccy"] == "HKD"
-    assert out["linked_call_contract"] == "2026-06-19 110C"
-    assert out["linked_call_ask"] == 1.5
-    assert out["linked_call_delta"] == 0.32
-    assert out["linked_call_net_credit"] == 145.33
 
 
 def test_source_snapshot_validates_and_normalizes() -> None:

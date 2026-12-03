@@ -12,8 +12,8 @@ from domain.domain.engine import build_candidate_decision
 from src.application.candidate_snapshot_manifest import (
     publish_candidate_snapshot_manifest,
 )
-from src.application.combo_yield_candidate_snapshot import (
-    seal_combo_yield_candidate_snapshot,
+from tests.candidate_snapshot_test_support import (
+    write_historical_combo_yield_snapshot,
 )
 from src.application.strategy_scan_status import (
     publish_strategy_scan_status,
@@ -115,7 +115,7 @@ def _seal_combo_diagnostic_fixture(
         "expiration": "2026-08-21",
         "strike": 140,
     }
-    seal_combo_yield_candidate_snapshot(
+    write_historical_combo_yield_snapshot(
         base=base,
         run_id=run_id,
         account=account,
@@ -1854,106 +1854,11 @@ def test_research_collect_notification_delivery_outcomes(
         assert skip["severity"] == "info"
 
 
-def test_research_collects_combo_yield_pair_diagnostics(tmp_path: Path) -> None:
+def test_research_handoff_omits_retired_combo_yield_pair_diagnostics(tmp_path: Path) -> None:
     from src.application.research.service import research_tool
 
     report_dir = tmp_path / "reports"
-    header = (
-        "run_id,account,diagnostic_scope,diagnostic_stage,accepted,reject_reasons,symbol,expiration,"
-        "put_contract_symbol,call_contract_symbol,call_delta,call_open_interest,call_volume,call_spread_ratio,"
-        "combo_net_credit,net_debit,net_credit_retention,annualized_net_credit_yield,combo_spread_ratio,"
-        "policy_call_min_delta,policy_call_max_delta,policy_call_min_open_interest,policy_call_min_volume,"
-        "policy_call_max_spread_ratio,policy_max_debit_native,policy_min_net_credit_retention,"
-        "policy_min_net_credit_annualized,policy_max_combo_spread_ratio\n"
-    )
-    for account in ("lx", "sy"):
-        account_dir = report_dir / "accounts" / account
-        account_dir.mkdir(parents=True)
-        rows = (
-            f"run-1,{account},call,call_filter,False,call_delta_below_min,NVDA,2026-08-21,,NVDA-C170,"
-            "0.04,100,10,0.10,,,,,,0.05,0.20,20,0,0.30,,,,\n"
-            f"run-1,{account},pair,pair_filter,False,annualized_net_credit_yield|min_net_credit_retention|combo_spread_ratio,"
-            "NVDA,2026-08-21,NVDA-P140,NVDA-C170,0.10,100,10,0.10,1.0,0,0.78,0.075,0.31,"
-            "0.05,0.20,20,0,0.30,,0.80,0.08,0.30\n"
-            f"run-1,{account},pair,pair_filter,True,,NVDA,2026-08-21,NVDA-P140,NVDA-C175,"
-            "0.08,100,10,0.10,1.2,0,0.85,0.09,0.20,0.05,0.20,20,0,0.30,,0.80,0.08,0.30\n"
-        )
-        if account == "sy":
-            rows += (
-                "run-1,sy,call,call_filter,False,call_delta_below_min,NVDA,2026-08-21,,NVDA-C170,"
-                "0.03,100,10,0.10,,,,,,0.05,0.20,20,0,0.30,,,,\n"
-            )
-        (account_dir / "nvda_combo_yield_pair_diagnostics.csv").write_text(header + rows, encoding="utf-8")
-        common_facts = {
-            "run_id": "run-1",
-            "account": account,
-            "symbol": "NVDA",
-            "expiration": "2026-08-21",
-            "call_open_interest": 100,
-            "call_volume": 10,
-            "call_spread_ratio": 0.10,
-            "policy_call_min_delta": 0.05,
-            "policy_call_max_delta": 0.20,
-            "policy_call_min_open_interest": 20,
-            "policy_call_min_volume": 0,
-            "policy_call_max_spread_ratio": 0.30,
-        }
-        pair_facts = {
-            "diagnostic_scope": "pair",
-            "diagnostic_stage": "pair_filter",
-            "put_contract_symbol": "NVDA-P140",
-            "net_debit": 0,
-            "policy_min_net_credit_retention": 0.80,
-            "policy_min_net_credit_annualized": 0.08,
-            "policy_max_combo_spread_ratio": 0.30,
-        }
-        pair_evaluations = [
-            {
-                **common_facts,
-                "diagnostic_scope": "call",
-                "diagnostic_stage": "call_filter",
-                "accepted": False,
-                "reject_reasons": ["call_delta_below_min"],
-                "call_contract_symbol": "NVDA-C170",
-                "call_delta": 0.04,
-            },
-            {
-                **common_facts,
-                **pair_facts,
-                "accepted": False,
-                "reject_reasons": [
-                    "annualized_net_credit_yield",
-                    "min_net_credit_retention",
-                    "combo_spread_ratio",
-                ],
-                "candidate_pair_id": "combo_yield:NVDA:NVDA-P140:NVDA-C170",
-                "call_contract_symbol": "NVDA-C170",
-                "call_delta": 0.10,
-                "combo_net_credit": 1.0,
-                "net_credit_retention": 0.78,
-                "annualized_net_credit_yield": 0.075,
-                "combo_spread_ratio": 0.31,
-            },
-            {
-                **common_facts,
-                **pair_facts,
-                "accepted": True,
-                "reject_reasons": [],
-                "candidate_pair_id": "combo_yield:NVDA:NVDA-P140:NVDA-C175",
-                "call_contract_symbol": "NVDA-C175",
-                "call_delta": 0.08,
-                "combo_net_credit": 1.2,
-                "net_credit_retention": 0.85,
-                "annualized_net_credit_yield": 0.09,
-                "combo_spread_ratio": 0.20,
-            },
-        ]
-        _seal_combo_diagnostic_fixture(
-            tmp_path,
-            account=account,
-            pair_evaluations=pair_evaluations,
-        )
-
+    report_dir.mkdir(parents=True)
     kwargs = _tool_kwargs(tmp_path)
     kwargs["load_runtime_config"] = _load_config(tmp_path, {"accounts": ["lx", "sy"], "symbols": []})
     data, _warnings, _meta = research_tool(
@@ -1969,52 +1874,10 @@ def test_research_collects_combo_yield_pair_diagnostics(tmp_path: Path) -> None:
     )
 
     candidate = data["bundle"]["candidate_evidence"]
-    diagnostics = candidate["combo_yield_pair_diagnostics"]
-    summary = diagnostics["summary"]
-    assert summary["file_count"] == 2
-    assert summary["row_count"] == 6
-    assert summary["unique_market_row_count"] == 3
-    assert summary["status_counts"] == {"rejected": 4, "accepted": 2}
-    assert summary["unique_status_counts"] == {"rejected": 2, "accepted": 1}
-    assert summary["unique_reject_reason_counts"] == {
-        "call_delta_below_min": 1,
-        "annualized_net_credit_yield": 1,
-        "min_net_credit_retention": 1,
-        "combo_spread_ratio": 1,
-    }
-    assert summary["unique_rejection_funnel"] == [
-        {
-            "stage": "call_filter",
-            "row_count": 1,
-            "accepted_count": 0,
-            "rejected_count": 1,
-            "unknown_count": 0,
-            "reject_reason_counts": {"call_delta_below_min": 1},
-        },
-        {
-            "stage": "pair_filter",
-            "row_count": 2,
-            "accepted_count": 1,
-            "rejected_count": 1,
-            "unknown_count": 0,
-            "reject_reason_counts": {
-                "annualized_net_credit_yield": 1,
-                "min_net_credit_retention": 1,
-                "combo_spread_ratio": 1,
-            },
-        },
-    ]
-    assert candidate["summary"]["evidence_level"] == "candidate_only"
-    assert candidate["summary"]["combo_yield_pair_diagnostic_unique_market_row_count"] == 3
-    delta_miss = diagnostics["nearest_misses"]["call_delta_below_min"][0]
-    assert round(delta_miss["gap"], 6) == 0.01
-    assert delta_miss["accounts"] == ["lx", "sy"]
-    assert round(diagnostics["nearest_misses"]["annualized_net_credit_yield"][0]["gap"], 6) == 0.005
-    assert round(diagnostics["nearest_misses"]["min_net_credit_retention"][0]["gap"], 6) == 0.02
-    assert round(diagnostics["nearest_misses"]["combo_spread_ratio"][0]["gap"], 6) == 0.01
-    assert "## Combo Yield Pair Diagnostics" in data["handoff_markdown"]
-    assert "unique_market_rows: 3" in data["handoff_markdown"]
-    assert "call_filter: rows=1 accepted=0 rejected=1" in data["handoff_markdown"]
+    assert "combo_yield_pair_diagnostics" not in candidate
+    assert "## Combo Yield Pair Diagnostics" not in data["handoff_markdown"]
+    assert "sell_put and sell_call decisions" in data["handoff_markdown"]
+    assert "sell_call and YE" not in data["handoff_markdown"]
 
 
 def test_research_redaction_covers_private_keys_cookies_and_free_text_credentials() -> None:

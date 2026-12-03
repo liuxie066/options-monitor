@@ -94,7 +94,6 @@
 - 普通 CC 与 Wheel Call 共用同一账户、同一标的的持股容量，已确认的覆盖和预留同时约束两者。
   候选扫描失败不释放这些占用；容量证据不可用时，该范围不能承诺新增 CC，正常零额度与证据不可用分别表达。
 - 候选在最终数量下不再合格时，撤回其本轮额度，保留其他候选已确定的额度和顺序；不在本轮重新分配释放的容量。
-- Combo 两腿在同一实际决策时点验证合约身份与报价时效，买腿保留买方经济规则。缺少完整组合证据、部分证据缺失、明确拒绝和计算失败分别表达；不能以健康卖腿代替完整组合的可评估证据。
 
 主要实现位置：
 
@@ -103,7 +102,6 @@
 - `src/application/symbol_monitoring.py`
 - `src/application/sell_put_steps.py`
 - `src/application/sell_call_steps.py`
-- `src/application/combo_yield_steps.py`
 - `domain/domain/insurance_underwriting.py`
 - `domain/domain/engine/candidate_engine.py`
 

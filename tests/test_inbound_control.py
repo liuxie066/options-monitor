@@ -256,7 +256,7 @@ def test_bot_write_request_hands_off_to_deterministic_control_preview(
 
 
 @pytest.mark.parametrize("write_allowed", [True, False])
-def test_bot_us_read_scope_hands_hk_combo_change_to_control(monkeypatch, tmp_path, write_allowed):
+def test_bot_us_read_scope_hands_hk_symbol_change_to_control(monkeypatch, tmp_path, write_allowed):
     from src.application.bot import channel_facade
     from src.application.bot.host import run_contract
     from tests.test_bot_python_runtime import MODEL, answer, call, script
@@ -283,15 +283,13 @@ markets:
           enabled: true
         covered_call:
           enabled: true
-        combo_yield:
-          enabled: true
 """, ("us", "hk"))
     assistant = tmp_path / "config.bot.json"
     assistant.write_text(json.dumps({"bot": {'enabled': True, 'read_markets': ['us']}}))
     before = {path: path.read_bytes() for path in (config_yaml, assistant, *paths.values())}
     captured = []
     replies = [call("request_control_preview", {"intent_name": "symbol_edit", "arguments": {
-        "symbol": "3690.HK", "set": {"combo_yield.enabled": False}}}), answer("已请求预览。")]
+        "symbol": "3690.HK", "set": {"sell_put.enabled": False}}}), answer("已请求预览。")]
 
     def run(prepared, **kwargs):
         assert prepared.input["read_markets"] == ["us"]
@@ -301,7 +299,7 @@ markets:
 
     monkeypatch.setattr(channel_facade, "_channel_model_gate", lambda _: None)
     monkeypatch.setattr(channel_facade, "run_prepared_contract", run)
-    result = _handle("关闭 3690美团的组合增强监控", "msg_hk_combo_from_us",
+    result = _handle("关闭 3690美团的卖Put监控", "msg_hk_put_from_us",
                      config_path=str(paths["us"]), bot_config_path=str(assistant),
                      audit_db=str(tmp_path / "inbound.sqlite3"))
 
@@ -309,7 +307,8 @@ markets:
     prompt = "\n".join(m["content"] for m in captured[0]["messages"] if m["role"] == "system")
     assert "use it to request a preview" in prompt
     assert "read_markets governs business reads, not Control preview authorization" in prompt
-    assert '{"combo_yield.enabled": false}' in prompt
+    assert "combo_yield" not in prompt
+    assert "组合增强" not in prompt
     description = next(t["description"] for t in captured[0]["tools"]
                        if t["name"] == "request_control_preview")
     assert "not Control permission limits" in description
@@ -318,8 +317,8 @@ markets:
         assert result["data"]["control"]["requires_confirmation"] is True
         payload = result["data"]["payload"]
         assert payload["config"]["market"] == "hk"
-        assert payload["yaml_symbol_mutation"]["set"] == {"combo_yield.enabled": False}
-        assert "markets.hk.overrides.3690.HK.combo_yield.enabled" in result["data"]["response_text"]
+        assert payload["yaml_symbol_mutation"]["set"] == {"sell_put.enabled": False}
+        assert "markets.hk.overrides.3690.HK.sell_put.enabled" in result["data"]["response_text"]
     else:
         assert result["error"]["code"] == "PERMISSION_DENIED"
     assert {path: path.read_bytes() for path in before} == before
@@ -3511,7 +3510,7 @@ markets:
     assert item["sell_put"]["max_strike"] == 90.0
 
 
-def test_inbound_symbol_setting_writes_yaml_combo_yield_enabled(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+def test_inbound_symbol_setting_rejects_retired_combo_yield_enabled(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     _enable_inbound_symbol_write(monkeypatch)
     config_yaml, cfg_paths = _write_symbol_yaml_config(
         tmp_path,
@@ -3530,13 +3529,12 @@ markets:
           enabled: true
         covered_call:
           enabled: true
-        combo_yield:
-          enabled: false
 """,
         ("hk",),
     )
     hk_cfg_path = cfg_paths["hk"]
     audit_db = tmp_path / "inbound.sqlite3"
+    before = config_yaml.read_bytes()
 
     preview = _handle(
         "/symbol edit 3690.HK combo_yield.enabled=true",
@@ -3545,19 +3543,8 @@ markets:
         audit_db=str(audit_db),
     )
 
-    assert preview["ok"] is True
-    assert preview["data"]["payload"]["yaml_symbol_mutation"]["set"]["combo_yield.enabled"] is True
-    assert "markets.hk.overrides.3690.HK.combo_yield.enabled" in preview["data"]["response_text"]
-    assert "enabled: false" in config_yaml.read_text(encoding="utf-8")
-
-    confirmed = _handle("确认监控", "msg_yaml_symbol_combo_yield_confirm", config_path=str(hk_cfg_path), audit_db=str(audit_db))
-
-    assert confirmed["ok"] is True
-    doc = yaml.safe_load(config_yaml.read_text(encoding="utf-8"))
-    assert doc["markets"]["hk"]["overrides"]["3690.HK"]["combo_yield"]["enabled"] is True
-    current_hk = json.loads(hk_cfg_path.read_text(encoding="utf-8"))
-    item = next(row for row in current_hk["symbols"] if row["symbol"] == "3690.HK")
-    assert item["combo_yield"]["enabled"] is True
+    assert preview["ok"] is False
+    assert config_yaml.read_bytes() == before
 
 
 def test_inbound_monitor_run_preview_requires_run_specific_confirmation(

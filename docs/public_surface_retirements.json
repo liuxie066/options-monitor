@@ -820,6 +820,511 @@
       "module": "domain/domain/performance/strategy_evaluation.py",
       "name": "close_execution",
       "reason": "OptionBench synthetic close execution cost helper is retired from options-monitor as part of OM/OptionBench decoupling."
+    },
+    {
+      "module": "domain/domain/engine/cc_lp.py",
+      "name": "*",
+      "reason": "Combo Yield (sp_lc and cc_lp) opening scan strategy is retired from options-monitor. Historical combo snapshots and ledger replay remain read-only."
+    },
+    {
+      "module": "src/application/combo_yield_steps.py",
+      "name": "*",
+      "reason": "Combo Yield opening scan orchestration is retired from options-monitor alongside the sp_lc and cc_lp strategy modules."
+    },
+    {
+      "module": "src/application/cc_lp_steps.py",
+      "name": "*",
+      "reason": "CC+LP opening scan orchestration is retired from options-monitor alongside the combo_yield strategy."
+    },
+    {
+      "module": "src/application/sell_put_call_helper.py",
+      "name": "*",
+      "reason": "Combo Yield pair construction and ranking helper is retired from options-monitor alongside the combo_yield strategy."
+    },
+    {
+      "module": "src/application/render_combo_yield_alerts.py",
+      "name": "*",
+      "reason": "Combo Yield legacy alert renderer is retired from options-monitor alongside the combo_yield strategy."
+    },
+    {
+      "module": "domain/domain/engine/combo_yield.py",
+      "name": "COMBO_LONG_MAX_DELTA",
+      "reason": "Combo Yield opening strategy engine module is retired from options-monitor (explicit single-symbol entry to preserve historical retirement ledger)."
+    },
+    {
+      "module": "domain/domain/engine/combo_yield.py",
+      "name": "COMBO_LONG_MIN_DELTA",
+      "reason": "Combo Yield opening strategy engine module is retired from options-monitor."
+    },
+    {
+      "module": "domain/domain/engine/combo_yield.py",
+      "name": "ComboYieldFundingDecision",
+      "reason": "Combo Yield opening strategy engine module is retired from options-monitor."
+    },
+    {
+      "module": "domain/domain/engine/combo_yield.py",
+      "name": "ComboYieldLeg",
+      "reason": "Combo Yield opening strategy engine module is retired from options-monitor."
+    },
+    {
+      "module": "domain/domain/engine/combo_yield.py",
+      "name": "ComboYieldMetrics",
+      "reason": "Combo Yield opening strategy engine module is retired from options-monitor."
+    },
+    {
+      "module": "domain/domain/engine/combo_yield.py",
+      "name": "ComboYieldResearchPolicy",
+      "reason": "Combo Yield opening strategy engine module is retired from options-monitor."
+    },
+    {
+      "module": "domain/domain/engine/combo_yield.py",
+      "name": "DEFAULT_SYMMETRIC_SCENARIO_MOVE_FACTORS",
+      "reason": "Combo Yield opening strategy engine module is retired from options-monitor."
+    },
+    {
+      "module": "domain/domain/engine/combo_yield.py",
+      "name": "DEFAULT_SYMMETRIC_SCENARIO_WEIGHTS",
+      "reason": "Combo Yield opening strategy engine module is retired from options-monitor."
+    },
+    {
+      "module": "domain/domain/engine/combo_yield.py",
+      "name": "LEGACY_UPSIDE_SCENARIO_MOVE_FACTORS",
+      "reason": "Combo Yield opening strategy engine module is retired from options-monitor."
+    },
+    {
+      "module": "domain/domain/engine/combo_yield.py",
+      "name": "LEGACY_UPSIDE_SCENARIO_WEIGHTS",
+      "reason": "Combo Yield opening strategy engine module is retired from options-monitor."
+    },
+    {
+      "module": "domain/domain/engine/combo_yield.py",
+      "name": "combo_yield_call_lottery_rank_key",
+      "reason": "Combo Yield opening strategy engine module is retired from options-monitor."
+    },
+    {
+      "module": "domain/domain/engine/combo_yield.py",
+      "name": "combo_yield_pair_shadow_rank_key",
+      "reason": "Combo Yield opening strategy engine module is retired from options-monitor."
+    },
+    {
+      "module": "domain/domain/engine/combo_yield.py",
+      "name": "combo_yield_proposed_gate_reasons",
+      "reason": "Combo Yield opening strategy engine module is retired from options-monitor."
+    },
+    {
+      "module": "domain/domain/engine/combo_yield.py",
+      "name": "combo_yield_proposed_rank_key",
+      "reason": "Combo Yield opening strategy engine module is retired from options-monitor."
+    },
+    {
+      "module": "domain/domain/engine/combo_yield.py",
+      "name": "combo_yield_rank_key",
+      "reason": "Combo Yield opening strategy engine module is retired from options-monitor."
+    },
+    {
+      "module": "domain/domain/engine/combo_yield.py",
+      "name": "compute_combo_yield_funding_decision",
+      "reason": "Combo Yield opening strategy engine module is retired from options-monitor."
+    },
+    {
+      "module": "domain/domain/engine/combo_yield.py",
+      "name": "compute_csp_lc_metrics",
+      "reason": "Combo Yield opening strategy engine module is retired from options-monitor."
+    },
+    {
+      "module": "domain/domain/engine/combo_yield.py",
+      "name": "rank_combo_yield_call_lottery_rows",
+      "reason": "Combo Yield opening strategy engine module is retired from options-monitor."
+    },
+    {
+      "module": "domain/domain/engine/combo_yield.py",
+      "name": "rank_combo_yield_calls_for_put",
+      "reason": "Combo Yield opening strategy engine module is retired from options-monitor."
+    },
+    {
+      "module": "domain/domain/engine/combo_yield.py",
+      "name": "rank_combo_yield_proposed_calls_for_put",
+      "reason": "Combo Yield opening strategy engine module is retired from options-monitor."
+    },
+    {
+      "module": "domain/domain/engine/combo_yield.py",
+      "name": "rank_combo_yield_proposed_rows",
+      "reason": "Combo Yield opening strategy engine module is retired from options-monitor."
+    },
+    {
+      "module": "domain/domain/engine/combo_yield.py",
+      "name": "rank_combo_yield_rows",
+      "reason": "Combo Yield opening strategy engine module is retired from options-monitor."
+    },
+    {
+      "module": "domain/domain/engine/combo_yield.py",
+      "name": "rank_combo_yield_shadow_rows",
+      "reason": "Combo Yield opening strategy engine module is retired from options-monitor."
+    },
+    {
+      "module": "domain/domain/engine/combo_yield.py",
+      "name": "select_best_combo_yield_per_symbol",
+      "reason": "Combo Yield opening strategy engine module is retired from options-monitor."
+    },
+    {
+      "module": "domain/domain/engine/combo_yield.py",
+      "name": "select_best_combo_yield_proposed_pairs",
+      "reason": "Combo Yield opening strategy engine module is retired from options-monitor."
+    },
+    {
+      "module": "domain/domain/engine/combo_yield.py",
+      "name": "validate_combo_yield_pair",
+      "reason": "Combo Yield opening strategy engine module is retired from options-monitor."
+    },
+    {
+      "module": "domain/domain/engine/__init__.py",
+      "name": "CcLpMetrics",
+      "reason": "CC+LP engine export is retired alongside domain/domain/engine/cc_lp.py."
+    },
+    {
+      "module": "domain/domain/engine/__init__.py",
+      "name": "ComboYieldFundingDecision",
+      "reason": "Combo Yield engine export is retired alongside domain/domain/engine/combo_yield.py."
+    },
+    {
+      "module": "domain/domain/engine/__init__.py",
+      "name": "ComboYieldLeg",
+      "reason": "Combo Yield engine export is retired alongside domain/domain/engine/combo_yield.py."
+    },
+    {
+      "module": "domain/domain/engine/__init__.py",
+      "name": "ComboYieldMetrics",
+      "reason": "Combo Yield engine export is retired alongside domain/domain/engine/combo_yield.py."
+    },
+    {
+      "module": "domain/domain/engine/__init__.py",
+      "name": "ComboYieldResearchPolicy",
+      "reason": "Combo Yield engine export is retired alongside domain/domain/engine/combo_yield.py."
+    },
+    {
+      "module": "domain/domain/engine/__init__.py",
+      "name": "cc_lp_rank_key",
+      "reason": "CC+LP engine export is retired alongside domain/domain/engine/cc_lp.py."
+    },
+    {
+      "module": "domain/domain/engine/__init__.py",
+      "name": "combo_yield_proposed_gate_reasons",
+      "reason": "Combo Yield engine export is retired alongside domain/domain/engine/combo_yield.py."
+    },
+    {
+      "module": "domain/domain/engine/__init__.py",
+      "name": "combo_yield_proposed_rank_key",
+      "reason": "Combo Yield engine export is retired alongside domain/domain/engine/combo_yield.py."
+    },
+    {
+      "module": "domain/domain/engine/__init__.py",
+      "name": "combo_yield_rank_key",
+      "reason": "Combo Yield engine export is retired alongside domain/domain/engine/combo_yield.py."
+    },
+    {
+      "module": "domain/domain/engine/__init__.py",
+      "name": "compute_cc_lp_metrics",
+      "reason": "CC+LP engine export is retired alongside domain/domain/engine/cc_lp.py."
+    },
+    {
+      "module": "domain/domain/engine/__init__.py",
+      "name": "compute_combo_yield_funding_decision",
+      "reason": "Combo Yield engine export is retired alongside domain/domain/engine/combo_yield.py."
+    },
+    {
+      "module": "domain/domain/engine/__init__.py",
+      "name": "compute_csp_lc_metrics",
+      "reason": "Combo Yield engine export is retired alongside domain/domain/engine/combo_yield.py."
+    },
+    {
+      "module": "domain/domain/engine/__init__.py",
+      "name": "rank_cc_lp_rows",
+      "reason": "CC+LP engine export is retired alongside domain/domain/engine/cc_lp.py."
+    },
+    {
+      "module": "domain/domain/engine/__init__.py",
+      "name": "rank_combo_yield_call_lottery_rows",
+      "reason": "Combo Yield engine export is retired alongside domain/domain/engine/combo_yield.py."
+    },
+    {
+      "module": "domain/domain/engine/__init__.py",
+      "name": "rank_combo_yield_calls_for_put",
+      "reason": "Combo Yield engine export is retired alongside domain/domain/engine/combo_yield.py."
+    },
+    {
+      "module": "domain/domain/engine/__init__.py",
+      "name": "rank_combo_yield_proposed_calls_for_put",
+      "reason": "Combo Yield engine export is retired alongside domain/domain/engine/combo_yield.py."
+    },
+    {
+      "module": "domain/domain/engine/__init__.py",
+      "name": "rank_combo_yield_proposed_rows",
+      "reason": "Combo Yield engine export is retired alongside domain/domain/engine/combo_yield.py."
+    },
+    {
+      "module": "domain/domain/engine/__init__.py",
+      "name": "rank_combo_yield_rows",
+      "reason": "Combo Yield engine export is retired alongside domain/domain/engine/combo_yield.py."
+    },
+    {
+      "module": "domain/domain/engine/__init__.py",
+      "name": "rank_combo_yield_shadow_rows",
+      "reason": "Combo Yield engine export is retired alongside domain/domain/engine/combo_yield.py."
+    },
+    {
+      "module": "domain/domain/engine/__init__.py",
+      "name": "select_best_combo_yield_per_symbol",
+      "reason": "Combo Yield engine export is retired alongside domain/domain/engine/combo_yield.py."
+    },
+    {
+      "module": "domain/domain/engine/__init__.py",
+      "name": "select_best_combo_yield_proposed_pairs",
+      "reason": "Combo Yield engine export is retired alongside domain/domain/engine/combo_yield.py."
+    },
+    {
+      "module": "domain/domain/engine/__init__.py",
+      "name": "validate_cc_lp_pair",
+      "reason": "CC+LP engine export is retired alongside domain/domain/engine/cc_lp.py."
+    },
+    {
+      "module": "domain/domain/engine/__init__.py",
+      "name": "validate_combo_yield_pair",
+      "reason": "Combo Yield engine export is retired alongside domain/domain/engine/combo_yield.py."
+    },
+    {
+      "module": "domain/domain/candidate_defaults.py",
+      "name": "DEFAULT_SELL_PUT_COMBO_YIELD_LIQUIDITY",
+      "reason": "Combo Yield funding-put liquidity default is retired alongside combo_yield opening scans."
+    },
+    {
+      "module": "domain/domain/candidate_defaults.py",
+      "name": "DEFAULT_SELL_PUT_COMBO_YIELD_WINDOW",
+      "reason": "Combo Yield funding-put window default is retired alongside combo_yield opening scans."
+    },
+    {
+      "module": "src/application/combo_yield_candidate_snapshot.py",
+      "name": "seal_combo_yield_candidate_snapshot",
+      "reason": "Combo Yield snapshot writer is retired; read-only load/validate/expand helpers remain for historical runs."
+    },
+    {
+      "module": "src/application/cc_lp_candidate_snapshot.py",
+      "name": "seal_cc_lp_candidate_snapshot",
+      "reason": "CC+LP snapshot writer is retired; read-only load/validate/project helpers remain for historical runs."
+    },
+    {
+      "module": "src/application/alert_engine.py",
+      "name": "COMBO_YIELD_NOTIFICATION_HIGH",
+      "reason": "Combo Yield alert classification threshold is retired alongside combo_yield scanning."
+    },
+    {
+      "module": "src/application/report_summaries.py",
+      "name": "COMBO_YIELD_EMPTY_FIELDS",
+      "reason": "Combo Yield summary helper constant is retired alongside combo_yield scanning."
+    },
+    {
+      "module": "src/application/report_summaries.py",
+      "name": "summarize_combo_yield",
+      "reason": "Combo Yield summary builder is retired alongside combo_yield scanning."
+    },
+    {
+      "module": "src/application/required_data_planning.py",
+      "name": "DEFAULT_COMBO_YIELD_CALL_FETCH_MAX_PCT",
+      "reason": "Combo Yield call-leg fetch planning constant is retired alongside combo_yield scanning."
+    },
+    {
+      "module": "src/application/required_data_planning.py",
+      "name": "DEFAULT_COMBO_YIELD_CALL_STRIKE_BUFFER_PCT",
+      "reason": "Combo Yield call-leg fetch planning constant is retired alongside combo_yield scanning."
+    },
+    {
+      "module": "src/application/combo_yield_config.py",
+      "name": "COMBO_YIELD_CONFIG_KEY",
+      "reason": "Combo Yield configuration module is retired in Stage 1 config transition."
+    },
+    {
+      "module": "src/application/combo_yield_config.py",
+      "name": "COMBO_YIELD_DEFAULTS",
+      "reason": "Combo Yield configuration module is retired in Stage 1 config transition."
+    },
+    {
+      "module": "src/application/combo_yield_config.py",
+      "name": "COMBO_YIELD_LEGACY_CALL_BOUND_FIELDS",
+      "reason": "Combo Yield configuration module is retired in Stage 1 config transition."
+    },
+    {
+      "module": "src/application/combo_yield_config.py",
+      "name": "COMBO_YIELD_LEGACY_CALL_OTM_FIELDS",
+      "reason": "Combo Yield configuration module is retired in Stage 1 config transition."
+    },
+    {
+      "module": "src/application/combo_yield_config.py",
+      "name": "COMBO_YIELD_LEGACY_OPTIMIZER_FIELDS",
+      "reason": "Combo Yield configuration module is retired in Stage 1 config transition."
+    },
+    {
+      "module": "src/application/combo_yield_config.py",
+      "name": "COMBO_YIELD_LEGACY_PUT_OTM_FIELDS",
+      "reason": "Combo Yield configuration module is retired in Stage 1 config transition."
+    },
+    {
+      "module": "src/application/combo_yield_config.py",
+      "name": "COMBO_YIELD_LEGACY_SCENARIO_FIELDS",
+      "reason": "Combo Yield configuration module is retired in Stage 1 config transition."
+    },
+    {
+      "module": "src/application/combo_yield_config.py",
+      "name": "COMBO_YIELD_OBJECTIVES",
+      "reason": "Combo Yield configuration module is retired in Stage 1 config transition."
+    },
+    {
+      "module": "src/application/combo_yield_config.py",
+      "name": "COMBO_YIELD_STRUCTURE_MODES",
+      "reason": "Combo Yield configuration module is retired in Stage 1 config transition."
+    },
+    {
+      "module": "src/application/combo_yield_config.py",
+      "name": "COMBO_YIELD_VARIANTS",
+      "reason": "Combo Yield configuration module is retired in Stage 1 config transition."
+    },
+    {
+      "module": "src/application/combo_yield_config.py",
+      "name": "ComboYieldPolicy",
+      "reason": "Combo Yield configuration module is retired in Stage 1 config transition."
+    },
+    {
+      "module": "src/application/combo_yield_config.py",
+      "name": "apply_combo_yield_defaults",
+      "reason": "Combo Yield configuration module is retired in Stage 1 config transition."
+    },
+    {
+      "module": "src/application/combo_yield_config.py",
+      "name": "combo_yield_defaults_for_market",
+      "reason": "Combo Yield configuration module is retired in Stage 1 config transition."
+    },
+    {
+      "module": "src/application/combo_yield_config.py",
+      "name": "derive_combo_yield_policy",
+      "reason": "Combo Yield configuration module is retired in Stage 1 config transition."
+    },
+    {
+      "module": "src/application/combo_yield_config.py",
+      "name": "resolve_combo_yield_cfg",
+      "reason": "Combo Yield configuration module is retired in Stage 1 config transition."
+    },
+    {
+      "module": "src/application/config_validator.py",
+      "name": "COMBO_YIELD_ALLOWED_FIELDS",
+      "reason": "Combo Yield active validation field sets are retired in Stage 1 config transition."
+    },
+    {
+      "module": "src/application/config_validator.py",
+      "name": "COMBO_YIELD_CALL_ALLOWED_FIELDS",
+      "reason": "Combo Yield active validation field sets are retired in Stage 1 config transition."
+    },
+    {
+      "module": "src/application/config_validator.py",
+      "name": "COMBO_YIELD_LIQUIDITY_FIELDS",
+      "reason": "Combo Yield active validation field sets are retired in Stage 1 config transition."
+    },
+    {
+      "module": "src/application/config_validator.py",
+      "name": "COMBO_YIELD_PUT_ALLOWED_FIELDS",
+      "reason": "Combo Yield active validation field sets are retired in Stage 1 config transition."
+    },
+    {
+      "module": "src/application/config_validator.py",
+      "name": "COMBO_YIELD_REMOVED_TARGET_FIELDS",
+      "reason": "Combo Yield active validation field sets are retired in Stage 1 config transition."
+    },
+    {
+      "module": "domain/domain/combo_reconciliation.py",
+      "name": "*",
+      "reason": "Post-trade Combo Yield pairing/reconciliation domain logic is retired under decision 2A."
+    },
+    {
+      "module": "src/application/trades/combo_reconciliation.py",
+      "name": "*",
+      "reason": "Post-trade Combo Yield reconciliation orchestration is retired under decision 2A."
+    },
+    {
+      "module": "src/application/ledger/combo_reconciliation.py",
+      "name": "reconcile_combo_pair_inferences",
+      "reason": "Post-trade Combo Yield pairing write entrypoint is retired; list_combo_pair_inferences remains as read-only audit adapter."
+    },
+    {
+      "module": "src/application/ledger/combo_reconciliation.py",
+      "name": "reject_post_trade_combo_pair",
+      "reason": "Post-trade Combo Yield pairing write entrypoint is retired; list_combo_pair_inferences remains as read-only audit adapter."
+    },
+    {
+      "module": "src/application/ledger/combo_reconciliation.py",
+      "name": "supersede_post_trade_combo_pair",
+      "reason": "Post-trade Combo Yield pairing write entrypoint is retired; list_combo_pair_inferences remains as read-only audit adapter."
+    },
+    {
+      "module": "src/application/ledger/commands.py",
+      "name": "adopt_existing_combo_identity",
+      "reason": "Combo Yield ledger adoption write entrypoint is retired under decision 2A."
+    },
+    {
+      "module": "src/application/ledger/commands.py",
+      "name": "record_combo_trade_open",
+      "reason": "Combo Yield ledger open write entrypoint is retired under decision 2A."
+    },
+    {
+      "module": "src/application/ledger/writer_trade_events.py",
+      "name": "adopt_existing_combo_identity_atomically",
+      "reason": "Combo Yield ledger adoption writer is retired under decision 2A."
+    },
+    {
+      "module": "src/application/ledger/writer_trade_events.py",
+      "name": "persist_trade_event_with_combo_identity",
+      "reason": "Combo Yield ledger open writer is retired under decision 2A."
+    },
+    {
+      "module": "src/application/ledger/api.py",
+      "name": "adopt_existing_combo_identity",
+      "reason": "Combo Yield ledger write re-export is retired under decision 2A."
+    },
+    {
+      "module": "src/application/ledger/api.py",
+      "name": "record_combo_trade_open",
+      "reason": "Combo Yield ledger write re-export is retired under decision 2A."
+    },
+    {
+      "module": "src/application/ledger/api.py",
+      "name": "combo_attribution_candidates_from_rows",
+      "reason": "Combo Yield attribution candidate builder re-export is retired under decision 2A."
+    },
+    {
+      "module": "src/application/ledger/api.py",
+      "name": "combo_attribution_history_scopes",
+      "reason": "Combo Yield attribution history scope helper re-export is retired under decision 2A."
+    },
+    {
+      "module": "src/application/ledger/api.py",
+      "name": "reconcile_combo_pair_inferences",
+      "reason": "Combo Yield post-trade reconciliation re-export is retired under decision 2A."
+    },
+    {
+      "module": "src/application/ledger/api.py",
+      "name": "reject_post_trade_combo_pair",
+      "reason": "Combo Yield post-trade rejection re-export is retired under decision 2A."
+    },
+    {
+      "module": "src/application/ledger/api.py",
+      "name": "supersede_post_trade_combo_pair",
+      "reason": "Combo Yield post-trade supersede re-export is retired under decision 2A."
+    },
+    {
+      "module": "src/application/trades/attribution.py",
+      "name": "observe_combo_confirmation_receipt_route",
+      "reason": "Combo Yield confirmation receipt route observer is retired under decision 2A."
+    },
+    {
+      "module": "src/application/trades/attribution.py",
+      "name": "read_attribution_combo_evidence",
+      "reason": "Combo Yield attribution exposure reader is retired under decision 2A."
     }
   ]
 }

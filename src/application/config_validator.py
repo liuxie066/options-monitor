@@ -33,17 +33,6 @@ from src.application.portfolio_management import (
 )
 from src.application.positions.maintenance_receipt import resolve_auto_close_receipt_config
 from src.application.opend_fetch_config import OPEND_RATE_LIMIT_ENDPOINT_KEYS
-from src.application.combo_yield_config import (
-    COMBO_YIELD_DEFAULTS,
-    COMBO_YIELD_LEGACY_CALL_BOUND_FIELDS,
-    COMBO_YIELD_LEGACY_CALL_OTM_FIELDS,
-    COMBO_YIELD_LEGACY_OPTIMIZER_FIELDS,
-    COMBO_YIELD_LEGACY_PUT_OTM_FIELDS,
-    COMBO_YIELD_LEGACY_SCENARIO_FIELDS,
-    COMBO_YIELD_OBJECTIVES,
-    COMBO_YIELD_STRUCTURE_MODES,
-    COMBO_YIELD_VARIANTS,
-)
 from src.application.wheel.config import (
     WHEEL_ACTIVATION_DESCRIPTOR_FIELDS,
     WHEEL_LEGACY_POLICY_FIELDS,
@@ -56,9 +45,6 @@ LIQUIDITY_ALLOWED_GLOBAL_FIELDS = (
     'min_open_interest',
     'min_volume',
     'max_spread_ratio',
-)
-COMBO_YIELD_LIQUIDITY_FIELDS = LIQUIDITY_ALLOWED_GLOBAL_FIELDS + (
-    'max_combo_spread_ratio',
 )
 REMOVED_STRATEGY_FILTER_FIELDS = (
     'require_bid_ask',
@@ -92,16 +78,6 @@ SYMBOL_RUNTIME_FIELDS = {
     'symbol', 'broker', 'accounts', 'fetch', 'use', 'sell_put', 'sell_call', 'combo_yield',
     'yield_enhancement', 'rebound_combo',
 }
-COMBO_YIELD_REMOVED_TARGET_FIELDS = (
-    'target_price',
-    'target_price_mode',
-    'target_upside_pct',
-    'default_target_upside_pct',
-    'target_move_factor',
-    'expected_move_factor',
-    'min_target_return',
-    'min_annualized_target_return',
-)
 REMOVED_SCHEDULE_FIELDS = (
     'market_timezone',
     'market_open',
@@ -227,46 +203,6 @@ OPENING_STRATEGY_ALLOWED_FIELDS = {
     *REMOVED_STRATEGY_FILTER_FIELDS,
     *LEGACY_SELL_CALL_FETCH_FIELDS,
     *LEGACY_SELL_PUT_OTM_FIELDS,
-}
-COMBO_YIELD_PUT_ALLOWED_FIELDS = {"min_delta", "max_delta"}
-COMBO_YIELD_CALL_ALLOWED_FIELDS = {
-    'min_delta',
-    'max_delta',
-    'min_strike',
-    'max_strike',
-    'min_dte',
-    'max_dte',
-    *COMBO_YIELD_LEGACY_CALL_OTM_FIELDS,
-}
-COMBO_YIELD_ALLOWED_FIELDS = {
-    'enabled',
-    'structure_mode',
-    'objective',
-    'variant',
-    'output_mode',
-    'min_combo_net_credit',
-    'min_net_credit_annualized',
-    'min_net_credit_retention',
-    'min_open_interest',
-    'min_volume',
-    'max_spread_ratio',
-    'max_combo_spread_ratio',
-    'min_dte',
-    'max_dte',
-    'call',
-    '_explicit_fields',
-    '_explicit_call_fields',
-    'put',
-    '_explicit_put_fields',
-    'strategy',
-    'strategy_profile',
-    "max_abs_delta",
-    *REMOVED_STRATEGY_FILTER_FIELDS,
-    *COMBO_YIELD_REMOVED_TARGET_FIELDS,
-    *COMBO_YIELD_LEGACY_SCENARIO_FIELDS,
-    *COMBO_YIELD_LEGACY_OPTIMIZER_FIELDS,
-    *COMBO_YIELD_LEGACY_CALL_BOUND_FIELDS,
-    *COMBO_YIELD_LEGACY_PUT_OTM_FIELDS,
 }
 
 
@@ -740,11 +676,10 @@ def validate_resolved_watchlist_item_runtime_config(item: dict) -> None:
                 'min_strike_cost_multiplier',
                 f'{symbol}.{side}',
             )
-    combo_cfg = item.get('combo_yield')
-    if combo_cfg is not None:
-        _validate_combo_yield_cfg(combo_cfg, f'{symbol}.combo_yield')
-    if item.get('yield_enhancement') is not None:
-        die(f'{symbol}.yield_enhancement has been removed; use {symbol}.combo_yield instead')
+    if 'combo_yield' in item:
+        _validate_combo_yield_cfg(item.get('combo_yield'), f'{symbol}.combo_yield')
+    if 'yield_enhancement' in item and item.get('yield_enhancement') is not None:
+        die(f'{symbol}.yield_enhancement has been retired')
 
 
 def _use_list(item: dict) -> list[str]:
@@ -822,123 +757,25 @@ def _validate_optional_dte_window(cfg: dict, path: str):
             die(f'{path}.min_dte/max_dte must be integers')
 
 
-def _validate_combo_yield_cfg(cfg: dict, path: str):
-    if not isinstance(cfg, dict):
-        die(f'{path} must be an object')
-    _reject_unknown_keys(cfg, COMBO_YIELD_ALLOWED_FIELDS, path)
-    _validate_optional_bool(cfg, 'enabled', path)
-    removed_funding_keys = [
-        key
-        for key in ('funding_mode', 'max_call_cost_to_put_credit', 'max_debit', 'max_debit_native')
-        if key in cfg
-    ]
-    if removed_funding_keys:
-        die(
-            f"{path} has removed funding-mode fields: {', '.join(removed_funding_keys)}; "
-            "use min_net_credit_retention as the single call-cost constraint"
-        )
-    if 'strategy' in cfg or 'strategy_profile' in cfg:
-        die(f'{path}.strategy is not supported; combo_yield is isolated from sell_put.strategy')
-    bad_keys = [k for k in (*REMOVED_STRATEGY_FILTER_FIELDS, "max_abs_delta") if k in cfg]
-    if bad_keys:
-        die(f"{path} has unsupported strategy filter keys: {', '.join(bad_keys)}")
-    removed_target_keys = [k for k in COMBO_YIELD_REMOVED_TARGET_FIELDS if k in cfg]
-    if removed_target_keys:
-        die(
-            f"{path} has removed target-price fields: {', '.join(removed_target_keys)}; "
-            "combo_yield uses price bounds and funding economics"
-        )
-    legacy_scenario_keys = [k for k in COMBO_YIELD_LEGACY_SCENARIO_FIELDS if k in cfg]
-    if legacy_scenario_keys:
-        die(
-            f"{path} has removed scenario fields: {', '.join(legacy_scenario_keys)}; "
-            "use funding, call cost, strike bounds, and delta controls instead"
-        )
-    legacy_optimizer_keys = [k for k in COMBO_YIELD_LEGACY_OPTIMIZER_FIELDS if k in cfg]
-    if legacy_optimizer_keys:
-        die(
-            f"{path} has removed optimizer fields: {', '.join(legacy_optimizer_keys)}; "
-            "use funding, call cost, strike bounds, and delta controls instead"
-        )
-    legacy_call_bound_keys = [k for k in COMBO_YIELD_LEGACY_CALL_BOUND_FIELDS if k in cfg]
-    if legacy_call_bound_keys:
-        die(
-            f"{path} has removed call OTM fields: {', '.join(legacy_call_bound_keys)}; "
-            "use combo_yield.call.min_strike/max_strike instead"
-        )
-    legacy_put_otm_keys = [k for k in COMBO_YIELD_LEGACY_PUT_OTM_FIELDS if k in cfg]
-    if legacy_put_otm_keys:
-        die(
-            f"{path} has removed put OTM fields: {', '.join(legacy_put_otm_keys)}; "
-            "use sell_put.min_strike/max_strike assignment bounds instead"
-        )
-    if 'objective' in cfg and cfg.get('objective') is not None:
-        objective = str(cfg.get('objective') or '').strip().lower()
-        if objective not in COMBO_YIELD_OBJECTIVES:
-            die(f"{path}.objective must be one of: {', '.join(sorted(COMBO_YIELD_OBJECTIVES))}")
-    if 'output_mode' in cfg:
-        die(
-            f"{path}.output_mode has been removed; Combo Yield candidate output is sealed JSON only; "
-            "rebuild runtime config with ./om config build"
-        )
-    if 'structure_mode' in cfg and cfg.get('structure_mode') is not None:
-        structure_mode = str(cfg.get('structure_mode') or '').strip().lower()
-        if structure_mode not in COMBO_YIELD_STRUCTURE_MODES:
-            die(f"{path}.structure_mode must be one of: {', '.join(sorted(COMBO_YIELD_STRUCTURE_MODES))}")
-    if 'variant' in cfg and cfg.get('variant') is not None:
-        variant = str(cfg.get('variant') or '').strip().lower()
-        if variant not in COMBO_YIELD_VARIANTS:
-            die(f"{path}.variant must be one of: {', '.join(sorted(COMBO_YIELD_VARIANTS))}")
-    for key in COMBO_YIELD_LIQUIDITY_FIELDS:
-        _validate_optional_non_negative_number(cfg, key, path)
-    for key in (
-        'min_combo_net_credit',
-        'min_net_credit_annualized',
-    ):
-        _validate_optional_non_negative_number(cfg, key, path)
-    _validate_optional_unit_interval_number(cfg, 'min_net_credit_retention', path)
-    _validate_optional_dte_window(cfg, path)
+def _is_strict_inert_runtime_combo_yield(cfg) -> bool:
+    return (
+        isinstance(cfg, dict)
+        and 'enabled' in cfg
+        and isinstance(cfg['enabled'], bool)
+        and cfg['enabled'] is False
+    )
 
-    for leg in ('call', 'put'):
-        if leg not in cfg:
-            continue
-        leg_cfg = cfg[leg]
-        leg_path = f'{path}.{leg}'
-        if not isinstance(leg_cfg, dict):
-            die(f'{leg_path} must be an object')
-        if leg == 'put':
-            _reject_unknown_keys(leg_cfg, COMBO_YIELD_PUT_ALLOWED_FIELDS, leg_path)
-        bounds = dict(COMBO_YIELD_DEFAULTS[leg])
-        for key in ('min_delta', 'max_delta'):
-            if key in leg_cfg:
-                # Explicit null must not disable the long-leg constraint.
-                bounds[key] = _finite_number(leg_cfg[key], f'{leg_path}.{key}')
-            _validate_optional_unit_interval_number(bounds, key, leg_path)
-        if bounds['min_delta'] > bounds['max_delta']:
-            die(f'{leg_path}.min_delta > {leg_path}.max_delta')
 
-    call_leg = cfg.get('call')
-    if call_leg is not None and not isinstance(call_leg, dict):
-        die(f'{path}.call must be an object')
-    if isinstance(call_leg, dict):
-        _reject_unknown_keys(call_leg, COMBO_YIELD_CALL_ALLOWED_FIELDS, f'{path}.call')
-        redundant_call_dte_keys = [
-            key for key in ('min_dte', 'max_dte') if call_leg.get(key) is not None
-        ]
-        if redundant_call_dte_keys:
-            die(
-                f"{path}.call has unsupported absolute DTE fields: "
-                f"{', '.join(redundant_call_dte_keys)}; "
-                "combo_yield.call DTE is derived from sell_put; use sell_put.min_dte/max_dte instead"
-            )
-        _validate_optional_dte_window(call_leg, f'{path}.call')
-        _validate_optional_strike_bounds(call_leg, f'{path}.call')
-        legacy_call_otm_keys = [k for k in COMBO_YIELD_LEGACY_CALL_OTM_FIELDS if k in call_leg]
-        if legacy_call_otm_keys:
-            die(
-                f"{path}.call has removed OTM fields: {', '.join(legacy_call_otm_keys)}; "
-                "use call.min_strike/max_strike and min_delta/max_delta instead"
-            )
+def _validate_combo_yield_cfg(cfg, path: str):
+    if _is_strict_inert_runtime_combo_yield(cfg):
+        warn(
+            f"{path} is retired and ignored (enabled=false); "
+            "rebuild runtime config or run om config migrate-switches"
+        )
+        return
+    die(
+        f"{path} has been retired; remove combo_yield or run om config migrate-switches"
+    )
 
 
 def _validate_hhmm(value, path: str) -> None:
@@ -1578,6 +1415,11 @@ def validate_config(cfg: dict):
             resolve_trade_intake_config(cfg)
         except ValueError as exc:
             die(str(exc))
+        if 'combo_reconciliation' in trade_intake:
+            warn(
+                "trade_intake.combo_reconciliation is retired and ignored; "
+                "run om config migrate-switches to remove it"
+            )
 
     option_positions = cfg.get('option_positions') or {}
     if option_positions and not isinstance(option_positions, dict):
@@ -1657,28 +1499,20 @@ def validate_config(cfg: dict):
                             f"templates.{profile_name}.{side} has removed OTM fields: "
                             f"{', '.join(unsupported_put_otm_keys)}; use min_strike/max_strike only"
                         )
-                    nested_combo_yield_keys = [key for key in ("combo_yield", "yield_enhancement") if side_cfg.get(key) is not None]
+                    nested_combo_yield_keys = [key for key in ("combo_yield", "yield_enhancement") if key in side_cfg]
                     if nested_combo_yield_keys:
                         die(
-                            f"templates.{profile_name}.sell_put.{nested_combo_yield_keys[0]} has been removed; "
-                            f"use templates.{profile_name}.combo_yield instead"
+                            f"templates.{profile_name}.sell_put.{nested_combo_yield_keys[0]} has been retired"
                         )
-            combo_yield_cfg = profile.get('combo_yield')
-            if combo_yield_cfg is not None:
+            if 'combo_yield' in profile:
                 _validate_combo_yield_cfg(
-                    combo_yield_cfg,
+                    profile.get('combo_yield'),
                     f'templates.{profile_name}.combo_yield',
                 )
-            if profile.get('yield_enhancement') is not None:
-                die(
-                    f"templates.{profile_name}.yield_enhancement has been removed; "
-                    "use templates.<name>.combo_yield instead"
-                )
-            if profile.get('rebound_combo') is not None:
-                die(
-                    f"templates.{profile_name}.rebound_combo has been removed; "
-                    "use templates.<name>.combo_yield instead"
-                )
+            if 'yield_enhancement' in profile and profile.get('yield_enhancement') is not None:
+                die(f"templates.{profile_name}.yield_enhancement has been retired")
+            if 'rebound_combo' in profile and profile.get('rebound_combo') is not None:
+                die(f"templates.{profile_name}.rebound_combo has been retired")
 
     seen = set()
     for i, item in enumerate(cfg['symbols']):
@@ -1727,17 +1561,16 @@ def validate_config(cfg: dict):
         bad_keys = [k for k in SYMBOL_LEVEL_FORBIDDEN_STRATEGY_FIELDS if k in sp]
         if bad_keys:
             die(f"{sym}.sell_put has forbidden symbol-level strategy filter keys: {', '.join(bad_keys)}")
-        nested_combo_yield_keys = [key for key in ("combo_yield", "yield_enhancement") if sp.get(key) is not None]
+        nested_combo_yield_keys = [key for key in ("combo_yield", "yield_enhancement") if key in sp]
         if nested_combo_yield_keys:
-            die(f"{sym}.sell_put.{nested_combo_yield_keys[0]} has been removed; use {sym}.combo_yield instead")
-        combo_yield_cfg = item.get('combo_yield')
-        if combo_yield_cfg is not None:
+            die(f"{sym}.sell_put.{nested_combo_yield_keys[0]} has been retired")
+        if 'combo_yield' in item:
             _validate_combo_yield_cfg(
-                combo_yield_cfg,
+                item.get('combo_yield'),
                 f'{sym}.combo_yield',
             )
-        if item.get('yield_enhancement') is not None:
-            die(f"{sym}.yield_enhancement has been removed; use {sym}.combo_yield instead")
+        if 'yield_enhancement' in item and item.get('yield_enhancement') is not None:
+            die(f"{sym}.yield_enhancement has been retired")
         if sp.get('enabled'):
             _validate_enabled_side_template_strategy(
                 sym=sym,
@@ -1805,5 +1638,5 @@ def validate_config(cfg: dict):
             if ('max_strike' in sc) and (sc.get('min_strike') is None):
                 warn(f"{sym}.sell_call only sets max_strike; near-bound min_strike is recommended")
 
-        if item.get('rebound_combo') is not None:
-            die(f"{sym}.rebound_combo has been removed; use {sym}.combo_yield instead")
+        if 'rebound_combo' in item and item.get('rebound_combo') is not None:
+            die(f"{sym}.rebound_combo has been retired")

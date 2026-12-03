@@ -1434,7 +1434,7 @@ Wheel 产品规则由 [Wheel PRD](WHEEL_STRATEGY_PRD.md) 维护，不从本节�
 | F7 | 用户可见功能缺口 | `daily_decision_brief_service.py::_load_wheel_snapshot_family` 未透传 sell_limit 和报价信息；renderer 展示数量、合约、净权利金，无三态覆盖和建议价。共享 candidate_engine 已计算 sell_limit。 | 透传同一候选快照字段，不在 renderer 再算价格。 |
 | F8 | 回执语义缺口 | `trades/receipt.py::build_trade_intake_receipt_message` 的 Combo pair_intent 缺失提示不能回答 Wheel 归属；recorded_and_projected 仅说明经济投影，不能说明策略关联成功。 | 分开显示入账与归属；无 Combo 证据时不默认提示缺 pair_intent。 |
 | F9 | 恢复设计缺口 | 已完成 execution 在 resolver 提前返回 ledger_recorded；backfill 也跳过已完成成交。新自动归属若只挂在首次 applied 分支，关联失败后不会被每条恢复路径重试。现有 Combo 有独立周期 reconciliation，不能误称其完全没有恢复。 | 归属恢复独立于经济重放，使用现有 listener 周期。 |
-| F10 | 高：部分候选证据仍自动采用 | `trades/combo_reconciliation.py::reconcile_account_post_trade_combos` 收集 exposures 时不检查 reason=partial/invalid_revisions，auto 仍执行 adoption。隔离 SQLite 复现：reader 返回 available=true、partial、invalid_revisions=[99] 和一条有效 exposure，仍得到 auto_adoption_count=1、persisted_groups=1。证明不完整证据仍会写归属，未声称该测试组合本身一定错误。 | A 先阻止不完整证据的自动采用；B 将完整性纳入统一裁决及 writer 准入。 |
+| F10 | 高：部分候选证据仍自动采用（历史记录；combo_reconciliation 已退役） | 原 `trades/combo_reconciliation.py::reconcile_account_post_trade_combos`（已退役）收集 exposures 时不检查 reason=partial/invalid_revisions，auto 仍执行 adoption。隔离 SQLite 复现：reader 返回 available=true、partial、invalid_revisions=[99] 和一条有效 exposure，仍得到 auto_adoption_count=1、persisted_groups=1。证明不完整证据仍会写归属，未声称该测试组合本身一定错误。 | A 先阻止不完整证据的自动采用；B 将完整性纳入统一裁决及 writer 准入（现已随 `combo_yield` 一起退役）。 |
 | F11 | 隔离契约缺口，未证实生产串配 | Combo 的 `_Lot` / snapshot 没有 physical account 字段；ledger 的 `_event_runtime_environment` 校验 futu_account_id 非空后仅返回 opend:host:port，配对使用该地址而非券商 REAL/SIM 身份。现有 canonical execution 已保存 broker_account_ref。 | B 将物理账户与交易环境贯穿候选、CAS 与 readback；端口仅用于来源诊断，旧证据无法证明身份则 pending。 |
 | F12 | 确认状态竞争缺口 | `assistant/operation_store.py::mark_cancelled` 无状态前置条件，lifecycle 随后直接报告取消成功。隔离 SQLite 复现 confirmed 被改为 cancelled；证明存储允许错误覆盖，不代表已发生生产错账。 | B 在共同 store/lifecycle 收紧取消为 previewed 条件更新，失败读回；归属操作的终态由读回决定。 |
 | F13 | 待确认查询遗漏 | `operation_store.py::_list_operations` 先 SQL LIMIT 再按 operation_types 过滤。隔离 SQLite 中一条旧 manual_open 被两条新 model_use 挤出 limit=2，按 manual_open 查询为空；可能影响裸确认的唯一 family 判断。 | B 将类型过滤移入 SQL、先过滤再 LIMIT，复用原查询与确认解析。 |
@@ -1448,7 +1448,7 @@ Wheel 产品规则由 [Wheel PRD](WHEEL_STRATEGY_PRD.md) 维护，不从本节�
 
 手工检索范围限定为 `src/application/trades/`、`src/application/ledger/`、
 `src/application/wheel/`、`domain/domain/strategy_membership.py`、`domain/domain/wheel/`、
-`domain/domain/combo_reconciliation.py`、`domain/domain/risk_capacity.py`、候选 engine 和 Daily Brief owners。
+已退役的 combo_reconciliation 模块、`domain/domain/risk_capacity.py`、候选 engine 和 Daily Brief owners。
 检索词为 position_effect、wheel_linkage、strategy、adopt、capacity、pending_decision、sell_limit、receipt。
 `attribution_result|strategy_attribution_result|reconcile_trade_attribution` 在 trades 与 strategy_membership 中无命中；
 这是新增结果契约的限定范围证据，不表示整个仓库不存在所有近义概念。

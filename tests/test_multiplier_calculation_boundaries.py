@@ -156,7 +156,7 @@ def test_sell_put_cash_facade_and_dataframe_keep_invalid_requirements_unavailabl
 
 
 @pytest.mark.parametrize("raw", ["100.00000000000000001", "True", "500", "1000"])
-@pytest.mark.parametrize("source", ["csv", "frozen_wheel", "cc_lp", "combo", "coverage"])
+@pytest.mark.parametrize("source", ["csv", "frozen_wheel", "coverage"])
 def test_public_scan_validates_original_csv_multiplier(tmp_path, raw, source):
     from src.application.scan_sell_put import run_sell_put_scan
     from src.application.required_data_snapshot import FrozenRequiredDataBatch
@@ -176,19 +176,13 @@ def test_public_scan_validates_original_csv_multiplier(tmp_path, raw, source):
         assert not unavailable
         for field in ("multiplier", "chain_multiplier", "snapshot_multiplier"):
             assert frames["NVDA"].iloc[0][field] == raw
-    if source in {"cc_lp", "combo", "coverage"}:
-        from src.application.cc_lp_steps import _load_required_data_puts
-        from src.application.sell_put_call_helper import _load_required_data
+    if source == "coverage":
         from src.application.required_data_coverage import load_required_data_payload_from_csv
 
-        if source == "coverage":
-            payload = load_required_data_payload_from_csv(
-                parsed=tmp_path / "parsed" / "NVDA_required_data.csv", symbol="NVDA",
-            )
-            frame = pd.DataFrame(payload["rows"])
-        else:
-            loader = _load_required_data_puts if source == "cc_lp" else _load_required_data
-            frame = loader(input_root=tmp_path, symbol="NVDA")
+        payload = load_required_data_payload_from_csv(
+            parsed=tmp_path / "parsed" / "NVDA_required_data.csv", symbol="NVDA",
+        )
+        frame = pd.DataFrame(payload["rows"])
         frames = {"NVDA": frame}
         for field in ("multiplier", "chain_multiplier", "snapshot_multiplier"):
             assert frame.iloc[0][field] == raw

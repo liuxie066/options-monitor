@@ -10,6 +10,7 @@ from domain.domain.ledger import ContractKey, TradeEvent
 from domain.domain.ledger.position_fields import effective_contracts_open
 from domain.domain.trade_execution import execution_identity_from_input, legacy_open_execution_input_from_event
 from domain.domain.strategy_membership import strategy_metadata_has_owner, POSITION_LOT_STRATEGY_PATCH_FIELDS, validate_attribution_decision
+from domain.domain.strategy_vocab import STRATEGY_COMBO_YIELD, canonical_strategy_id
 from domain.domain.wheel.projection import ordinary_attribution_decision as _ordinary_decision
 from domain.domain.ledger.events import lot_id_for_open_event
 from domain.domain.wheel import lot_strategy_metadata_from_trade_events, effective_wheel_events, build_wheel_event
@@ -22,13 +23,10 @@ from .current_decision_projection import capture_trade_event_decision_projection
 from .writer import _finish_trade_event_decision_projection
 from .read_only_evidence import open_trade_reconciliation_evidence_repo
 from .repository_wheel_policy import effective_wheel_window
-from .combo_membership import resolve_combo_group_membership, publish_combo_pair_identity, validate_combo_pair_success
-from .combo_reconciliation import combo_attribution_candidates_from_rows
-from src.application.account_config import combo_reconciliation_mode_for_account
+from .combo_membership import resolve_combo_group_membership
 from src.application.futu_portfolio_context import infer_futu_portfolio_settings, resolve_futu_account_ids
 from domain.domain.strategy_membership import (resolve_trade_attribution, resolve_option_strategy_membership,
     trade_attribution_conflict_execution_keys)
-from domain.domain.combo_reconciliation import delivered_combo_exposures_for_lot
 from domain.domain.symbol_identity import symbol_market
 from domain.domain.wheel.intents import resolve_wheel_fill_intent, plan_wheel_call_intent_consume, plan_wheel_put_intent_consume
 from domain.domain.wheel import project_wheel_linkage_candidates
@@ -414,6 +412,16 @@ def write_trade_attribution_decision(
     """Publish every member and conflict proof together under the caller's lock."""
     if conn is None or not conn.in_transaction or not plans or conflicts and not manual:
         raise ValueError("attribution decision requires transaction authority")
+    for plan in plans:
+        patch = plan.get("patch") if isinstance(plan.get("patch"), Mapping) else {}
+        if (
+            plan.get("action") == "combo"
+            or plan.get("inference")
+            or str(plan.get("candidate_id") or "").startswith("combo:")
+            or canonical_strategy_id(patch.get("strategy")) == STRATEGY_COMBO_YIELD
+            or bool(str(patch.get("strategy_group_id") or "").strip())
+        ):
+            raise ValueError("combo_yield attribution write has been retired")
     before_events = repo.list_trade_events(conn=conn)
     metadata = lot_strategy_metadata_from_trade_events(before_events)
     members = []
@@ -437,7 +445,7 @@ def write_trade_attribution_decision(
         event = TradeEvent(event_id=member["proof_event_id"], event_type="adjust", event_time_ms=now_ms,
             contract_key=ContractKey.from_values(**fact["contract_key"]), contracts=0, price=0,
             currency=fact["currency"], multiplier=fact["multiplier"],
-            source={"wheel": "wheel_linkage", "combo": "post_trade_combo_reconciliation"}.get(plan["action"], "trade_attribution"),
+            source={"wheel": "wheel_linkage"}.get(plan["action"], "trade_attribution"),
             target_lot_id=fact["lot_id"], raw_payload={
                 "patch": patch, "adjust_target_source_event_id": fact["open_event_id"],
                 "actor": actor, "attribution_request_id": request_id,
@@ -479,27 +487,6 @@ def write_trade_attribution_decision(
     for event in [*wheel_events, *resolutions]:
         repo.append_wheel_event_once(event, conn=conn)
     runtime = run_position_projection_in_transaction(repo, events, conn=conn, mode="forced_full")
-    success_pairs = []
-    for inference_id, pair in {plan["inference"]["inference_id"]: plan["inference"]
-                               for plan in plans if plan.get("inference")}.items():
-        pair = dict(pair)
-        revalidated_expired = pair.pop("revalidated_expired", False) is True
-        repo.upsert_combo_pair_inference(pair, conn=conn, reactivate_expired=manual and revalidated_expired)
-        existing_identity = repo.get_strategy_group_identity(pair["strategy_group_id"], conn=conn)
-        identity, _membership = publish_combo_pair_identity(repo, conn=conn, inference=pair)
-        existing_pair = repo.get_combo_pair_inference(inference_id, conn=conn)
-        if existing_pair["status"] == "user_confirmed":
-            continue
-        proof_by_lot = {member["lot_id"]: member["proof_event_id"] for member in members}
-        repo.transition_combo_pair_inference(inference_id=inference_id,
-            expected_statuses=[pair["status"]], new_status="user_confirmed",
-            expected_input_hash=pair["input_snapshot_hash"], decision_fields={
-                "decision_at_ms": now_ms, "decision_by": actor, "decision_reason": "user_confirmed_exact_pair",
-                "strategy_group_id": pair["strategy_group_id"], "identity_hash": identity["identity_hash"],
-                "put_adoption_event_id": proof_by_lot[pair["put_record_id"]],
-                "call_adoption_event_id": proof_by_lot[pair["call_record_id"]]}, conn=conn)
-        if existing_identity is None:
-            success_pairs.append((identity, inference_id))
     for group in {member[side].get("strategy_group_id") for member in members for side in ("before", "after")} - {None, ""}:
         membership = resolve_combo_group_membership(group_id=group, account=account,
             trade_events=repo.list_trade_events(conn=conn), projected_position_lots=repo.list_position_lots(conn=conn))
@@ -524,11 +511,6 @@ def write_trade_attribution_decision(
         raise ValueError("attribution conflict resolution readback failed")
     if any(after_statuses.get(key) != value for key, value in prior_statuses.items() if key not in selected):
         raise ValueError("attribution decision changed another conflict")
-    from .notification_outbox import enqueue_combo_pair_success_in_transaction
-    for identity, inference_id in success_pairs:
-        enqueue_combo_pair_success_in_transaction(repo, conn=conn, identity=identity,
-            inference_id=inference_id, confirmed_at_ms=now_ms,
-            route=dict(confirmation_receipt_route or {}), validate_pair=validate_combo_pair_success)
     return {"decision": decision, "proof_event_ids": [event.event_id for event in events],
         "resolution_event_ids": [row["event_id"] for row in resolutions], "write_applied": any(runtime.created_flags)}
 
@@ -616,16 +598,15 @@ def _branch_account_ref(branch: Mapping[str, Any], rows: Mapping[str, Any]) -> d
 
 def build_trade_attribution_view(
     rows: Mapping[str, Any], *, config: Mapping[str, Any], account: str, market: str, now_ms: int,
-    combo_evidence: Mapping[str, Any], capacity_observation: Mapping[str, Any] | None = None,
-    combo_mode: str = "confirm", revalidate_expired: bool = False,
+    combo_evidence: Mapping[str, Any] | None = None, capacity_observation: Mapping[str, Any] | None = None,
+    combo_mode: str = "off", revalidate_expired: bool = False,
     _account_facts: Sequence[dict[str, Any]] | None = None,
     _reuse_ordinary_events: bool = False,
 ) -> dict[str, Any]:
     """Collect every competitor before selecting any execution; this function never writes."""
     # The Wheel package initializes its application workflows; load config after the ledger facade.
     from src.application.wheel.config import resolve_wheel_config, evaluate_wheel_activation_readiness
-    if combo_mode not in {"off", "observe", "confirm", "auto"}:
-        raise ValueError("invalid Combo attribution mode")
+    combo_evidence = dict(combo_evidence or {})
     # Batch selection may already have projected this snapshot. Give the
     # view its own facts and reason lists before adding view-specific evidence.
     account_facts = (
@@ -676,15 +657,12 @@ def build_trade_attribution_view(
     consumed_call_fills = {(event.get("wheel_branch_id") or event.get("stock_lot_id"), event["source_trade_event_id"])
                           for event in wheel_events if event["event_type"] == "wheel_call_intent_consumed"
                           and (event.get("wheel_branch_id") or event.get("stock_lot_id")) in trusted_call_branches}
-    exposures = list(combo_evidence.get("exposures") or [])
-    combos = combo_attribution_candidates_from_rows(rows, account=account, runtime_environment="",
-        exposures=exposures, effective_now_ms=now_ms, include_claimed=True,
-        revalidate_expired=revalidate_expired, attribution_facts=facts)
-    combo_lots = {row["record_id"]: row for row in combos["lot_facts"]}
-    known_proposals = {row["inference_id"] for row in rows["account_combo_inferences"]
-                       if row.get("status") in {"proposal_ready", "ambiguous", "user_confirmed"}}
+    confirmed_members_by_group: dict[str, list[str]] = {}
+    for row in facts:
+        group_id = str(row.get("strategy_group_id") or "").strip()
+        if group_id:
+            confirmed_members_by_group.setdefault(group_id, []).append(row["lot_id"])
     candidates: dict[str, list[dict[str, Any]]] = {row["lot_id"]: [] for row in facts}
-    by_lot = {row["lot_id"]: row for row in facts}
     booked_positions: dict = {}
 
     def check_capacity(fact, **kwargs):
@@ -693,26 +671,6 @@ def build_trade_attribution_view(
             observation=capacity_observation or {}, now_ms=now_ms, _booked_positions=booked_positions, **kwargs,
         )
 
-    for pair in combos["inferences"]:
-        if combo_mode == "off" and pair["inference_id"] not in known_proposals and pair["evidence_grade"] != "exact_delivered_candidate":
-            continue
-        members = [pair["put_record_id"], pair["call_record_id"]]
-        reasons = []
-        if (pair["evidence_grade"] != "exact_delivered_candidate" or pair.get("alternative_inference_ids")
-                or pair["status"] != "proposal_ready"):
-            reasons.append("combo_expired_pair_not_unique" if pair.get("revalidated_expired")
-                           else "combo_not_unique_delivered_pair")
-        if pair.get("revalidated_expired"):
-            reasons.append("combo_confirmation_required")
-        if any(lot not in by_lot or by_lot[lot]["reason_codes"] or by_lot[lot].get("origin") == "manual" for lot in members):
-            reasons.append("combo_member_unavailable")
-        if members[0] in by_lot:
-            reasons.extend(check_capacity(by_lot[members[0]], check_account_capacity=False)["reason_codes"])
-        for lot in members:
-            if lot in candidates:
-                candidates[lot].append({"candidate_id": "combo:" + pair["strategy_group_id"], "strategy": "combo_yield",
-                    "eligible": not reasons, "reason_codes": reasons[:], "member_lot_ids": members,
-                    "strategy_group_id": pair["strategy_group_id"], "inference": pair})
     # Rows/account/market are fixed for this invocation. Historical branches may
     # be reused only at the identical fill instant, never across distinct times.
     branch_account_refs: dict[str, dict[str, Any] | None] = {}
@@ -724,18 +682,9 @@ def build_trade_attribution_view(
         lot = fact["lot_id"]
         if effective_contracts_open(stored.get(lot) or {}) != fact["contracts_open"]:
             fact["reason_codes"].append("ledger_projection_mismatch")
-        covered_exposures = {exposure for candidate in candidates[lot]
-                             for exposure in candidate["inference"]["candidate_exposure_ids"]}
-        covered_exposures.update(combos["rejected_exposure_ids_by_lot"].get(lot, []))
-        covered_exposures.update(combos["confirmed_exposure_ids_by_lot"].get(lot, []))
-        if lot in combos["confirmed_members_by_lot"]:
-            fact["combo_members"] = combos["confirmed_members_by_lot"][lot]
-        for exposure in combos["delivered_exposure_ids_by_lot"].get(lot, []):
-            if exposure not in covered_exposures:
-                candidates[lot].append({"candidate_id": "combo-exposure:" + exposure, "strategy": "combo_yield",
-                    "eligible": False, "reason_codes": ["combo_proposal_expired"
-                        if exposure in combos["expired_exposure_ids_by_lot"].get(lot, [])
-                        else "combo_counterpart_missing_or_asymmetric"], "member_lot_ids": [lot]})
+        group_id = str(fact.get("strategy_group_id") or "").strip()
+        if group_id and group_id in confirmed_members_by_group:
+            fact["combo_members"] = sorted(confirmed_members_by_group[group_id])
         if fact["position_side"] != "short" or fact["contracts_open"] <= 0:
             continue
         contract = fact["contract_key"]
@@ -927,28 +876,25 @@ def build_trade_attribution_view(
                     else "combo:" + fact["strategy_group_id"] if fact["strategy_group_id"] else None}
         if fact["execution_key"] in blocked_executions:
             existing["status"] = "conflict"
-        complete = combo_evidence.get("complete") is True
-        if "reads" in combo_evidence:
-            lot_scope = combo_lots.get(fact["lot_id"], {})
-            scoped_reads = [read for read in combo_evidence["reads"]
-                            if (read.get("market"), read.get("market_date")) ==
-                            (lot_scope.get("market"), lot_scope.get("market_date"))]
-            complete = len(scoped_reads) == 1 and scoped_reads[0].get("complete") is True
-        complete = complete and not fact["reason_codes"]
+        complete = (combo_evidence.get("complete") is not False) and not fact["reason_codes"]
+        unopposed = ordinary_attribution_is_unopposed(fact=fact, facts=account_facts, proposals=proposals)
+        effective_complete = complete and (unopposed or bool(proposals))
         preserving_ordinary = (fact["status"] == "ordinary" and fact["origin"] == "rule"
             and existing["status"] != "conflict" and not fact["reason_codes"]
-            and ordinary_attribution_is_unopposed(fact=fact, facts=account_facts, proposals=proposals))
+            and unopposed)
         ordinary_basis = None
         if complete and existing["status"] != "conflict":
             if ordinary_events is None or not _reuse_ordinary_events:
                 ordinary_events = _effective_events(rows["trade_events"])
             ordinary_basis = ordinary_attribution_basis(fact=fact, facts=account_facts,
-                events=ordinary_events, proposals=proposals, exposures=exposures,
-                exposure_ids=combos["delivered_exposure_ids_by_lot"].get(fact["lot_id"], []),
+                events=ordinary_events, proposals=proposals, exposures=(),
+                exposure_ids=(),
                 observation=capacity_observation or {}, now_ms=now_ms)
             if ordinary_basis is not None and check_capacity(fact)["status"] != "available":
                 ordinary_basis = None
-        resolution = resolve_trade_attribution(candidates=tuple([] if ordinary_basis else proposals), evidence_complete=complete,
+        resolution = resolve_trade_attribution(
+            candidates=tuple([] if ordinary_basis else proposals),
+            evidence_complete=effective_complete,
             existing=existing, applicable=fact["contracts_open"] > 0)
         selecting_ordinary = ordinary_basis is not None and fact["status"] != "ordinary"
         ref = fact["broker_account_ref"]
@@ -967,7 +913,7 @@ def build_trade_attribution_view(
                 "asset_types": [asset for asset in (snapshot.get("scope") or {}).get("asset_types", [])
                                 if asset == "option"]}
         semantic = {"fact_hash": fact["input_hash"], "candidates": proposals, "policy": wheel_config.get("policy_hash"),
-                    "complete": complete, "enabled": enabled, "capacity": capacity_evidence, "ordinary_basis": ordinary_basis,
+                    "complete": effective_complete, "enabled": enabled, "capacity": capacity_evidence, "ordinary_basis": ordinary_basis,
                     "combo_inferences": sorted(({key: pair.get(key) for key in (
                         "inference_id", "status", "input_snapshot_hash", "put_lot_snapshot", "call_lot_snapshot",
                         "proposal_expires_at_ms", "strategy_group_id")} for pair in rows.get("account_combo_inferences") or []),
@@ -981,7 +927,7 @@ def build_trade_attribution_view(
             "reason_codes": sorted(set(fact["reason_codes"]) | ({"existing_ordinary_preserved"} if preserving_ordinary else {"awaiting_ledger_commit"} if selecting_ordinary else set(resolution.reason_codes))),
             "ordinary_previewable": fact["ordinary_previewable"] and not fact["reason_codes"],
             "selected_candidate_id": ("ordinary" if selecting_ordinary else resolution.selected_candidate_id) if enabled and not preserving_ordinary else None, "rules_enabled": enabled,
-            "input_hash": input_digest.hexdigest(), "evaluated_at_ms": now_ms, "evidence_complete": complete,
+            "input_hash": input_digest.hexdigest(), "evaluated_at_ms": now_ms, "evidence_complete": effective_complete,
             "capacity_evidence": {
                 "semantic_sha256": canonical_sha256(capacity_evidence),
                 "authority": dict(portfolio.get("capacity_authority") or {}),
@@ -999,7 +945,8 @@ def build_trade_attribution_view(
 def apply_trade_attribution(
     repo: Any, *, account: str, market: str, config: Mapping[str, Any], execution_key: str,
     candidate_id: str, expected_input_hash: str, request_id: str, actor: str,
-    combo_evidence: Mapping[str, Any], capacity_observation: Mapping[str, Any], combo_mode: str,
+    combo_evidence: Mapping[str, Any] | None = None, capacity_observation: Mapping[str, Any] | None = None,
+    combo_mode: str = "off",
     stop_event: Any = None, manual: bool = False, apply_changes: bool = True,
     wheel_branch_ids: tuple[str, ...] = (), conflict_event_ids: tuple[str, ...] = (),
     member_decisions: tuple[Mapping[str, Any], ...] = (),
@@ -1054,10 +1001,8 @@ def apply_trade_attribution(
             request_content=request_content, now_ms=instant)
         if prior is not None:
             return {**by_key[execution_key], **prior, "write_applied": False}
-        if manual and any(item["candidate_id"].startswith("combo:") for item in requested):
-            mode = combo_reconciliation_mode_for_account(config, account=account)
-            if mode not in {"confirm", "auto"}:
-                raise ValueError(f"Combo confirmation is disabled for account {account}: effective mode={mode}")
+        if any(item["candidate_id"].startswith("combo:") for item in requested):
+            raise ValueError("combo_yield attribution write has been retired")
         if stop_event is not None and stop_event.is_set():
             raise ValueError("attribution cancelled")
         view = build_trade_attribution_view(rows, config=config, account=account, market=market, now_ms=instant,
@@ -1081,8 +1026,7 @@ def apply_trade_attribution(
             raise ValueError("attribution evidence changed; use trade_attribution_read prepare_confirmation=true input_hash to create a new preview")
         if reference is not None:
             if reference.get("kind") == "combo":
-                matches = [item for item in current["candidates"] if item["candidate_id"] == candidate_id
-                    and (item.get("inference") or {}).get("inference_id") == reference.get("inference_id")]
+                raise ValueError("combo_yield attribution write has been retired")
             elif reference.get("kind") == "wheel":
                 model = view["wheel_model"]
                 proposals = (model["linkage_candidates"] if reference.get("direction") == "call" else
@@ -1205,9 +1149,7 @@ def apply_trade_attribution(
                              **{field: payload.get(field) for field in ("capacity_identity_hash", "cash_reservation_currency", "cash_reservation_amount")}},
                             recorded_at_ms=instant))
                 else:
-                    pair = choice["inference"]
-                    kwargs = {"strategy": "combo_yield", "strategy_group_id": pair["strategy_group_id"],
-                        "leg_role": "funding_put" if fact["lot_id"] == pair["put_record_id"] else "participation_call"}
+                    raise ValueError("combo_yield attribution write has been retired")
             patch = build_open_adjustment_patch_contract(fields, as_of_ms=instant, **kwargs).to_dict()
             plans.append({"fact": fact, "patch": patch, "action": action, "candidate_id": target,
                 "candidate_ids": proposed["candidate_ids"], "origin": "intent" if choice and choice.get("intent_id") else "rule",
@@ -1340,8 +1282,8 @@ def trade_attribution_capacity_check(
 
 def record_trade_attribution_conflicts(
     repo: Any, *, account: str, market: str, config: Mapping[str, Any],
-    execution_key: str, expected_input_hash: str, combo_evidence: Mapping[str, Any],
-    capacity_observation: Mapping[str, Any], combo_mode: str, stop_event: Any = None,
+    execution_key: str, expected_input_hash: str, combo_evidence: Mapping[str, Any] | None = None,
+    capacity_observation: Mapping[str, Any] | None = None, combo_mode: str = "off", stop_event: Any = None,
 ) -> list[str]:
     """Revalidate and record all affected conflicts in one ledger transaction.
 

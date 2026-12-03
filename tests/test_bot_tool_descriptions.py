@@ -57,7 +57,7 @@ def test_catalog_and_scene_preserve_all_baseline_input_constraints() -> None:
         "type": "string", "enum": ["terminated", "cashflow", "opening_cohort"],
     }
     # The new basis selector is the only constraint change in this task.
-    assert _constraint_fingerprint(baseline) == "d83ea595b77ad4c9b77c3db214a992777b3e7735853d263e065641cfc5ad0f63"
+    assert _constraint_fingerprint(baseline) == "7af33ee533c388856dd2802406732ffa8f22859dd3abaceaa01b17fcd36dad18"
     positions_schema = next(item["input_schema"] for item in baseline if item["name"] == "option_positions_read")
     additions = {
         "assignment_year": {"type": "integer", "minimum": 1, "maximum": 9999},
@@ -67,7 +67,7 @@ def test_catalog_and_scene_preserve_all_baseline_input_constraints() -> None:
     }
     for name, expected in additions.items():
         assert _without_descriptions(positions_schema["properties"].pop(name)) == expected
-    assert _constraint_fingerprint(baseline) == "b49e8eec36523646d5dec10b5cb60848ed39ffc4372a894f180a3c11f08eb19b"
+    assert _constraint_fingerprint(baseline) == "333bf9569474e4cc0dc722790fc14bd6be009b40d7e6bb97dd2e760ed4ae1178"
     contract = ExecutionContract("test", "test", "om_chat", "eval", {"user_message": "status"}, {}, {})
     descriptions = build_scene_manifest(contract, "test").tool_descriptions
     wire = [{key: item[key] for key in ("name", "description", "input_schema")} for item in descriptions]

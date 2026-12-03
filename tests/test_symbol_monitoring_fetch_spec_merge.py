@@ -11,7 +11,7 @@ import pytest
 def _published_scopes(report_dir):
     from src.application.strategy_scan_status import candidate_scope_reason
     result = []
-    modes = {"sell_put": "put", "covered_call": "call", "combo_yield": "combo_yield"}
+    modes = {"sell_put": "put", "covered_call": "call"}
     for path in report_dir.glob("*_scan_status.v3.json"):
         item = json.loads(path.read_text())
         result.append({"symbol": item["symbol"], "strategy_mode": modes[item["strategy_family"]],
@@ -30,10 +30,7 @@ def _scan_fixture(runner, family):
         count = result.setdefault("candidate_count", result.get("count", 0))
         result.setdefault("_strategy_status", "completed")
         result.setdefault("_strategy_reason", "no_candidate" if not count else None)
-        if family == "combo_yield":
-            kwargs["combo_evidence_sink_fn"]({"ranked_pairs": [{} for _ in range(count)]})
-        else:
-            kwargs["final_candidates_sink_fn"]("put" if family == "sell_put" else "call", [{} for _ in range(count)])
+        kwargs["final_candidates_sink_fn"]("put" if family == "sell_put" else "call", [{} for _ in range(count)])
         return result
     return run
 
@@ -65,11 +62,9 @@ def _deps(**overrides):
         "empty_sell_put_summary_fn": lambda symbol, symbol_cfg: {"strategy": "sell_put"},
         "run_sell_call_scan_fn": lambda **kwargs: {"strategy": "sell_call"},
         "empty_sell_call_summary_fn": lambda symbol, symbol_cfg: {"strategy": "sell_call"},
-        "run_combo_yield_scan_fn": lambda **kwargs: None,
-        "empty_combo_yield_summary_fn": lambda symbol, symbol_cfg: {"strategy": "combo_yield", "count": 0},
     }
     kwargs.update(overrides)
-    for name, family in (("run_sell_put_scan_fn", "sell_put"), ("run_sell_call_scan_fn", "covered_call"), ("run_combo_yield_scan_fn", "combo_yield")):
+    for name, family in (("run_sell_put_scan_fn", "sell_put"), ("run_sell_call_scan_fn", "covered_call")):
         kwargs[name] = _scan_fixture(kwargs[name], family)
     return mod.SymbolMonitoringDependencies(**kwargs)
 
@@ -225,11 +220,6 @@ def test_frozen_symbol_consumer_skips_market_planning_and_multiplier_writes(
             "symbol": symbol,
             "strategy": "sell_call",
         },
-        run_combo_yield_scan_fn=lambda **_kwargs: None,
-        empty_combo_yield_summary_fn=lambda symbol, symbol_cfg: {
-            "symbol": symbol,
-            "strategy": "combo_yield",
-        },
     )
     batch = mod.FrozenRequiredDataBatch(
         manifest={},
@@ -322,11 +312,6 @@ def test_frozen_symbol_failure_emits_typed_artifacts_and_capture_status(
             "strategy": "sell_call",
             "candidate_count": 0,
         },
-        run_combo_yield_scan_fn=lambda **_kwargs: None,
-        empty_combo_yield_summary_fn=lambda symbol, symbol_cfg: {
-            "symbol": symbol,
-            "strategy": "combo_yield",
-        },
     )
 
     rows = mod.run_symbol_monitoring(
@@ -335,7 +320,6 @@ def test_frozen_symbol_failure_emits_typed_artifacts_and_capture_status(
             symbol_cfg={
                 "symbol": "NVDA",
                 "sell_put": {"enabled": True},
-                "combo_yield": {"enabled": True, "variant": "sp_lc"},
                 "sell_call": {"enabled": True},
             },
             report_dir=report_dir,
@@ -358,18 +342,12 @@ def test_frozen_symbol_failure_emits_typed_artifacts_and_capture_status(
         },
         {
             "symbol": "NVDA",
-            "strategy": "combo_yield",
-            "candidate_count": 0,
-            "note": "行情快照不可用",
-        },
-        {
-            "symbol": "NVDA",
             "strategy": "sell_call",
             "candidate_count": 0,
         },
     ]
     capture_statuses = _published_scopes(tmp_path / "reports")
-    assert capture_statuses == [{'symbol': 'NVDA', 'strategy_mode': 'call', 'status': 'not_applicable', 'reason': 'covered_call_underlying_not_held', 'quote_snapshot_id': None, 'quote_receipt_relpath': None}, {'symbol': 'NVDA', 'strategy_mode': 'combo_yield', 'status': 'unavailable', 'reason': 'required_data_snapshot_unavailable', 'quote_snapshot_id': 'snapshot-failed', 'quote_receipt_relpath': 'quotes/receipt.json'}, {'symbol': 'NVDA', 'strategy_mode': 'put', 'status': 'unavailable', 'reason': 'required_data_snapshot_unavailable', 'quote_snapshot_id': 'snapshot-failed', 'quote_receipt_relpath': 'quotes/receipt.json'}]
+    assert capture_statuses == [{'symbol': 'NVDA', 'strategy_mode': 'call', 'status': 'not_applicable', 'reason': 'covered_call_underlying_not_held', 'quote_snapshot_id': None, 'quote_receipt_relpath': None}, {'symbol': 'NVDA', 'strategy_mode': 'put', 'status': 'unavailable', 'reason': 'required_data_snapshot_unavailable', 'quote_snapshot_id': 'snapshot-failed', 'quote_receipt_relpath': 'quotes/receipt.json'}]
     status = json.loads(
         (report_dir / "nvda_sell_put_scan_status.v3.json").read_text(
             encoding="utf-8"
@@ -430,8 +408,6 @@ def test_frozen_success_empty_publishes_explicit_zero_status_evidence(
         empty_sell_put_summary_fn=lambda symbol, symbol_cfg: {},
         run_sell_call_scan_fn=lambda **_kwargs: {},
         empty_sell_call_summary_fn=lambda symbol, symbol_cfg: {},
-        run_combo_yield_scan_fn=lambda **_kwargs: None,
-        empty_combo_yield_summary_fn=lambda symbol, symbol_cfg: {},
     )
 
     rows = mod.run_symbol_monitoring(
@@ -660,235 +636,12 @@ def test_run_symbol_monitoring_still_builds_plan_with_local_required_data(monkey
     assert captured["fetch_plan"]["symbol"] == "0700.HK"
 
 
-def test_run_symbol_monitoring_fetches_calls_for_sell_put_combo_yield(monkeypatch, tmp_path: Path) -> None:
-    import src.application.symbol_monitoring as mod
-
-    captured_plan: dict[str, object] = {}
-    captured_required_data: dict[str, object] = {}
-
-    monkeypatch.setattr(
-        mod,
-        "build_required_data_fetch_plan",
-        lambda **kwargs: captured_plan.update(kwargs) or {
-            "symbol": kwargs["symbol"],
-            "merged_specs": [],
-            "side_plans": [],
-            "to_debug_dict": lambda: {"ok": True},
-        },
-    )
-
-    deps = _deps(
-        apply_prefilters_fn=_prefilters_fn,
-        ensure_required_data_fn=lambda **kwargs: captured_required_data.update(kwargs),
-        run_sell_put_scan_fn=lambda **kwargs: [{"strategy": "sell_put"}, {"strategy": "combo_yield"}],
-    )
-
-    out = mod.run_symbol_monitoring(
-        inputs=_inputs(
-            tmp_path,
-            symbol_cfg={
-                "symbol": "NVDA",
-                "fetch": {"host": "127.0.0.1", "port": 11111, "limit_expirations": 8},
-                "sell_put": {
-                    "enabled": True,
-                    "min_dte": 20,
-                    "max_dte": 60,
-                },
-                "combo_yield": {"enabled": True},
-                "sell_call": {"enabled": False},
-            },
-        ),
-        deps=deps,
-    )
-
-    assert len(out) == 3
-    assert [row["strategy"] for row in out] == ["sell_put", "combo_yield", "sell_call"]
-    assert captured_plan["combo_yield_cfg"]["enabled"] is True
-    assert captured_plan["combo_yield_cfg"]["objective"] == "premium_funded_long_call"
-    assert "output_mode" not in captured_plan["combo_yield_cfg"]
-    assert captured_required_data["want_put"] is True
-    assert captured_required_data["want_call"] is True
-
-
-def test_run_symbol_monitoring_keeps_combo_yield_market_put_scope_after_account_prefilter(
-    monkeypatch,
-    tmp_path: Path,
-) -> None:
-    import src.application.symbol_monitoring as mod
-
-    captured_plan: dict[str, object] = {}
-    captured_required_data: dict[str, object] = {}
-    captured_scan: dict[str, object] = {}
-
-    monkeypatch.setattr(
-        mod,
-        "build_required_data_fetch_plan",
-        lambda **kwargs: captured_plan.update(kwargs) or {
-            "symbol": kwargs["symbol"],
-            "merged_specs": [],
-            "side_plans": [],
-            "to_debug_dict": lambda: {"ok": True},
-        },
-    )
-
-    def _apply_prefilters_fn(**kwargs):  # type: ignore[no-untyped-def]
-        capped_sp = dict(kwargs["sp"])
-        capped_sp["max_strike"] = 0
-        return type(
-            "Prefilters",
-            (),
-            {
-                "want_put": False,
-                "want_call": kwargs["want_call"],
-                "sp": capped_sp,
-                "cc": kwargs["cc"],
-                "stock": None,
-            },
-        )()
-
-    deps = _deps(
-        apply_prefilters_fn=_apply_prefilters_fn,
-        ensure_required_data_fn=lambda **kwargs: captured_required_data.update(kwargs),
-        run_sell_put_scan_fn=lambda **kwargs: (_ for _ in ()).throw(AssertionError("sell_put recommendation should be prefiltered")),
-        run_combo_yield_scan_fn=lambda **kwargs: captured_scan.update(kwargs) or {"strategy": "combo_yield"},
-        empty_combo_yield_summary_fn=lambda symbol, symbol_cfg: {"strategy": "combo_yield"},
-    )
-
-    out = mod.run_symbol_monitoring(
-        inputs=_inputs(
-            tmp_path,
-            symbol_cfg={
-                "symbol": "9992.HK",
-                "fetch": {"host": "127.0.0.1", "port": 11111, "limit_expirations": 8},
-                "sell_put": {
-                    "enabled": True,
-                    "min_dte": 20,
-                    "max_dte": 60,
-                    "min_strike": 10,
-                    "max_strike": 50,
-                },
-                "combo_yield": {"enabled": True},
-                "sell_call": {"enabled": False},
-            },
-            portfolio_ctx={"cash_by_currency": {"HKD": 0}},
-        ),
-        deps=deps,
-    )
-
-    assert [row["strategy"] for row in out] == ["sell_put", "combo_yield", "sell_call"]
-    assert captured_required_data["want_put"] is True
-    assert captured_required_data["want_call"] is True
-    assert captured_required_data["max_strike"] == 50.0
-    assert captured_plan["want_put"] is True
-    assert captured_plan["sell_put_cfg"]["max_strike"] == 50
-    assert captured_scan["sell_put_cfg"]["max_strike"] == 50
-
-
-@pytest.mark.parametrize(
-    ("combo_summary", "expected_status", "expected_reason"),
-    [
-        ({"strategy": "combo_yield"}, "completed", "no_candidate"),
-        (
-            {
-                "strategy": "combo_yield",
-                "_strategy_status": "unavailable",
-                "_strategy_reason": "data_unavailable",
-            },
-            "unavailable",
-            "data_unavailable",
-        ),
-        (
-            {
-                "strategy": "combo_yield",
-                "candidate_count": 1,
-                "_strategy_status": "completed",
-                "_strategy_reason": "partial_data",
-            },
-            "completed",
-            "partial_data",
-        ),
-    ],
-)
-def test_symbol_monitoring_reports_combo_capture_status(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-    combo_summary: dict,
-    expected_status: str,
-    expected_reason: str | None,
-) -> None:
-    from src.application import symbol_monitoring as mod
-
-    monkeypatch.setattr(
-        mod,
-        "build_required_data_fetch_plan",
-        lambda **kwargs: {
-            "symbol": kwargs["symbol"],
-            "merged_specs": [],
-            "side_plans": [],
-            "to_debug_dict": lambda: {"ok": True},
-        },
-    )
-
-    captured_statuses: list[dict] = []
-    captured_required_data: dict = {}
-
-    def _apply_prefilters_fn(**kwargs):
-        return type(
-            "Prefilter",
-            (),
-            {
-                "want_put": False,
-                "want_call": False,
-                "sp": kwargs.get("sp") or {},
-                "cc": kwargs.get("cc") or {},
-                "stock": None,
-            },
-        )()
-
-    deps = _deps(
-        apply_prefilters_fn=_apply_prefilters_fn,
-        ensure_required_data_fn=lambda **kwargs: captured_required_data.update(kwargs),
-        run_sell_put_scan_fn=lambda **kwargs: (_ for _ in ()).throw(AssertionError("sell_put disabled")),
-        run_combo_yield_scan_fn=lambda **kwargs: combo_summary,
-        empty_combo_yield_summary_fn=lambda symbol, symbol_cfg: {"strategy": "combo_yield"},
-    )
-
-    mod.run_symbol_monitoring(
-        inputs=_inputs(
-            tmp_path,
-            symbol_cfg={
-                "symbol": "NVDA",
-                "fetch": {"host": "127.0.0.1", "port": 11111, "limit_expirations": 8},
-                "sell_put": {"enabled": False},
-                "combo_yield": {"enabled": True},
-                "sell_call": {"enabled": False},
-            },
-            portfolio_ctx={"cash_by_currency": {"USD": 0}},
-            source_producer_run_id="run-1",
-            required_data_snapshot_manifest=tmp_path / "manifest.json",
-            runtime_config={"portfolio": {"account": "lx"}},
-        ),
-        deps=deps,
-    )
-
-    combo_statuses = [
-        item
-        for item in _published_scopes(tmp_path / "reports")
-        if str(item.get("strategy_mode") or "") == "combo_yield"
-    ]
-    assert combo_statuses
-    assert combo_statuses[0]["status"] == expected_status
-    assert combo_statuses[0]["reason"] == expected_reason
-
-
-
 def _run_strategy_decoupling_case(
     monkeypatch,
     tmp_path: Path,
     *,
     sell_put_enabled: bool,
     sell_put_runner,
-    combo_runner,
     sell_call_enabled: bool = False,
     sell_call_runner=None,
 ):
@@ -914,7 +667,6 @@ def _run_strategy_decoupling_case(
                                if sell_call_runner is not None
                                else lambda **kwargs: {"strategy": "sell_call"}),
         empty_sell_call_summary_fn=lambda symbol, symbol_cfg: {"strategy": "sell_call", "count": 0},
-        run_combo_yield_scan_fn=combo_runner,
     )
     out = mod.run_symbol_monitoring(
         inputs=_inputs(
@@ -923,149 +675,12 @@ def _run_strategy_decoupling_case(
                 "symbol": "NVDA",
                 "fetch": {"host": "127.0.0.1", "port": 11111, "limit_expirations": 8},
                 "sell_put": {"enabled": sell_put_enabled, "min_dte": 20, "max_dte": 60},
-                "combo_yield": {"enabled": True},
                 "sell_call": {"enabled": sell_call_enabled},
             },
         ),
         deps=deps,
     )
     return out, captured_required_data
-
-
-def test_combo_yield_runs_when_sell_put_is_disabled(monkeypatch, tmp_path: Path) -> None:
-    calls: list[str] = []
-    out, required = _run_strategy_decoupling_case(
-        monkeypatch,
-        tmp_path,
-        sell_put_enabled=False,
-        sell_put_runner=lambda **kwargs: (_ for _ in ()).throw(AssertionError("sell_put must stay disabled")),
-        combo_runner=lambda **kwargs: calls.append("combo") or {"strategy": "combo_yield", "count": 1},
-    )
-
-    assert calls == ["combo"]
-    assert required["want_put"] is True
-    assert required["want_call"] is True
-    assert [row["strategy"] for row in out] == ["sell_put", "combo_yield", "sell_call"]
-
-
-def test_combo_yield_capture_preserves_cc_lp_not_applicable(monkeypatch, tmp_path: Path) -> None:
-    import src.application.symbol_monitoring as mod
-
-    capture_statuses: list[dict] = []
-
-    def _ensure_required_data_fn(**kwargs):  # type: ignore[no-untyped-def]
-        return None
-
-    monkeypatch.setattr(
-        mod,
-        "build_required_data_fetch_plan",
-        lambda **kwargs: {
-            "symbol": kwargs["symbol"],
-            "merged_specs": [],
-            "side_plans": [],
-            "to_debug_dict": lambda: {"ok": True},
-        },
-    )
-    deps = _deps(
-        apply_prefilters_fn=_prefilters_fn,
-        ensure_required_data_fn=_ensure_required_data_fn,
-        run_sell_put_scan_fn=lambda **kwargs: {"strategy": "sell_put", "count": 0},
-        empty_sell_put_summary_fn=lambda symbol, symbol_cfg: {"strategy": "sell_put", "count": 0},
-        run_sell_call_scan_fn=lambda **kwargs: {"strategy": "sell_call", "count": 0},
-        empty_sell_call_summary_fn=lambda symbol, symbol_cfg: {"strategy": "sell_call", "count": 0},
-        run_combo_yield_scan_fn=lambda **kwargs: {
-            "strategy_family": "combo_yield",
-            "variant": "cc_lp",
-            "symbol": "NVDA",
-            "candidate_count": 0,
-            "status": "not_applicable",
-            "reason": "no_covered_stock",
-        },
-        empty_combo_yield_summary_fn=lambda symbol, symbol_cfg: {
-            "strategy": "combo_yield",
-            "count": 0,
-        },
-    )
-    mod.run_symbol_monitoring(
-        inputs=_inputs(
-            tmp_path,
-            symbol_cfg={
-                "symbol": "NVDA",
-                "sell_put": {"enabled": False},
-                "combo_yield": {"enabled": True, "variant": "cc_lp"},
-                "sell_call": {"enabled": False},
-            },
-            source_producer_run_id="run-1",
-            required_data_snapshot_manifest=tmp_path / "manifest.json",
-            runtime_config={"portfolio": {"account": "lx"}},
-        ),
-        deps=deps,
-    )
-    combo_statuses = [
-        item
-        for item in _published_scopes(tmp_path / "reports")
-        if item.get("strategy_mode") == "combo_yield"
-    ]
-    assert len(combo_statuses) == 1
-    assert combo_statuses[0]["status"] == "not_applicable"
-    assert combo_statuses[0]["reason"] == "no_covered_stock"
-
-
-def test_combo_yield_runs_after_sell_put_failure_without_touching_historical_put_artifacts(monkeypatch, tmp_path: Path) -> None:
-    report_dir = tmp_path / "reports"
-    report_dir.mkdir()
-    (report_dir / "nvda_sell_put_candidates.csv").write_text("stale\n1\n", encoding="utf-8")
-    calls: list[str] = []
-
-    out, _required = _run_strategy_decoupling_case(
-        monkeypatch,
-        tmp_path,
-        sell_put_enabled=True,
-        sell_put_runner=lambda **kwargs: (_ for _ in ()).throw(RuntimeError("sell put failed")),
-        combo_runner=lambda **kwargs: calls.append("combo") or {"strategy": "combo_yield", "count": 1},
-    )
-
-    assert calls == ["combo"]
-    assert (report_dir / "nvda_sell_put_candidates.csv").read_text(encoding="utf-8") == "stale\n1\n"
-    trace = (report_dir / "strategy_scan_failures.jsonl").read_text(encoding="utf-8")
-    assert '"reason": "strategy_step_failed"' in trace
-    assert '"strategy_family": "sell_put"' in trace
-    assert [row["strategy"] for row in out] == ["sell_put", "combo_yield", "sell_call"]
-
-
-def test_combo_yield_runs_when_sell_put_returns_no_candidates(monkeypatch, tmp_path: Path) -> None:
-    calls: list[str] = []
-    out, _required = _run_strategy_decoupling_case(
-        monkeypatch,
-        tmp_path,
-        sell_put_enabled=True,
-        sell_put_runner=lambda **kwargs: {"strategy": "sell_put", "count": 0},
-        combo_runner=lambda **kwargs: calls.append("combo") or {"strategy": "combo_yield", "count": 1},
-    )
-
-    assert calls == ["combo"]
-    assert [row["count"] for row in out[:2]] == [0, 1]
-
-
-def test_sell_put_result_survives_combo_yield_failure_without_touching_historical_combo_artifacts(monkeypatch, tmp_path: Path) -> None:
-    report_dir = tmp_path / "reports"
-    report_dir.mkdir()
-    (report_dir / "nvda_combo_yield_candidates.csv").write_text("stale\n1\n", encoding="utf-8")
-
-    out, _required = _run_strategy_decoupling_case(
-        monkeypatch,
-        tmp_path,
-        sell_put_enabled=True,
-        sell_put_runner=lambda **kwargs: {"strategy": "sell_put", "count": 1},
-        combo_runner=lambda **kwargs: (_ for _ in ()).throw(RuntimeError("combo failed")),
-    )
-
-    assert (report_dir / "nvda_combo_yield_candidates.csv").read_text(encoding="utf-8") == "stale\n1\n"
-    trace = (report_dir / "strategy_scan_failures.jsonl").read_text(encoding="utf-8")
-    assert '"reason": "strategy_step_failed"' in trace
-    assert '"strategy_family": "combo_yield"' in trace
-    assert [row["strategy"] for row in out] == ["sell_put", "combo_yield", "sell_call"]
-    assert [row["count"] for row in out[:2]] == [1, 0]
 
 
 def test_sell_call_failure_is_traced_without_touching_historical_call_artifacts(
@@ -1081,7 +696,6 @@ def test_sell_call_failure_is_traced_without_touching_historical_call_artifacts(
         tmp_path,
         sell_put_enabled=True,
         sell_put_runner=lambda **kwargs: {"strategy": "sell_put", "count": 1},
-        combo_runner=lambda **kwargs: {"strategy": "combo_yield", "count": 1},
         sell_call_enabled=True,
         sell_call_runner=lambda **kwargs: (_ for _ in ()).throw(RuntimeError("call failed")),
     )
@@ -1090,7 +704,7 @@ def test_sell_call_failure_is_traced_without_touching_historical_call_artifacts(
     trace = (report_dir / "strategy_scan_failures.jsonl").read_text(encoding="utf-8")
     assert '"reason": "strategy_step_failed"' in trace
     assert '"strategy_family": "covered_call"' in trace
-    assert [row["strategy"] for row in out] == ["sell_put", "combo_yield", "sell_call"]
+    assert [row["strategy"] for row in out] == ["sell_put", "sell_call"]
     assert out[-1]["count"] == 0
 
 
@@ -1108,7 +722,6 @@ def test_sell_call_not_applicable_does_not_touch_historical_call_artifacts(
         tmp_path,
         sell_put_enabled=False,
         sell_put_runner=lambda **kwargs: {"strategy": "sell_put", "count": 0},
-        combo_runner=lambda **kwargs: {"strategy": "combo_yield", "count": 0},
         sell_call_enabled=False,
     )
 
@@ -1148,10 +761,6 @@ def test_sell_call_shared_symbol_without_holding_preserves_not_applicable_scope(
         ),
         empty_sell_call_summary_fn=lambda symbol, symbol_cfg: {
             "strategy": "sell_call",
-            "count": 0,
-        },
-        empty_combo_yield_summary_fn=lambda symbol, symbol_cfg: {
-            "strategy": "combo_yield",
             "count": 0,
         },
     )
@@ -1232,22 +841,24 @@ def test_real_symbol_deadline_preserves_completed_step_and_blocks_later_work(mon
     clock = [10.0]
     monkeypatch.setattr(mod.time, "monotonic", lambda: clock[0])
     after_deadline = []
-    def combo(**kwargs):
-        clock[0] += 5
-        kwargs["combo_evidence_sink_fn"]({"ranked_pairs": []})
+    def put_ok(**kwargs):
+        kwargs["final_candidates_sink_fn"]("put", [])
         return {"candidate_count": 0, "_strategy_status": "completed", "_strategy_reason": "no_candidate"}
-    deps = replace(_deps(), run_combo_yield_scan_fn=combo,
+    def commit_and_expire(_mode, _rows):
+        clock[0] += 5
+    deps = replace(_deps(), run_sell_put_scan_fn=put_ok,
                    run_sell_call_scan_fn=lambda **kwargs: after_deadline.append(True))
     def process(*args, **kwargs):
         return mod.run_symbol_monitoring(inputs=_inputs(tmp_path, symbol_cfg=args[2],
             source_producer_run_id="run-1", required_data_snapshot_manifest=tmp_path / "manifest.json",
             runtime_config={"portfolio": {"account": "lx"}}, report_dir=tmp_path / "reports",
+            final_candidates_sink_fn=commit_and_expire,
             deadline_monotonic=kwargs["deadline_monotonic"]), deps=deps)
     errors = []
     def run():
         try:
             _pipeline({"portfolio": {"account": "lx"}, "symbols": [{"symbol": "NVDA",
-                "sell_put": {"enabled": True}, "combo_yield": {"enabled": True}, "sell_call": {"enabled": True}}]},
+                "sell_put": {"enabled": True}, "sell_call": {"enabled": True}}]},
                 process_symbol_fn=process, base=tmp_path, report_dir=tmp_path / "reports",
                 source_producer_run_id="run-1", required_data_snapshot_manifest=tmp_path / "manifest.json",
                 account_config_sha256="a" * 64)
@@ -1263,7 +874,6 @@ def test_real_symbol_deadline_preserves_completed_step_and_blocks_later_work(mon
     assert errors == []
     statuses = {item["strategy_mode"]: item for item in _published_scopes(tmp_path / "reports")}
     assert statuses["put"]["status"] == "completed"
-    assert statuses["combo_yield"]["reason"] == "symbol_processing_timeout"
     assert statuses["call"]["reason"] == "symbol_processing_timeout"
     assert after_deadline == []
 

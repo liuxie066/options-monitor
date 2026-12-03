@@ -1562,8 +1562,7 @@ def test_process_crash_recovers_expired_claim_from_another_entry(tmp_path: Path,
         _stop(process, release)
 
 
-@pytest.mark.parametrize("failure", ["postcommit", "combo"])
-def test_converged_recorded_receipt_projects_success_and_known_auxiliary_failure(tmp_path, monkeypatch, failure):
+def test_converged_recorded_receipt_projects_success_and_known_auxiliary_failure(tmp_path, monkeypatch):
     from src.application.agent_tools.runtime_status_impl import _trade_intake_summary
     from src.application.trades import auto_intake, receipt
     from src.application.trades.state import load_trade_intake_state
@@ -1582,13 +1581,8 @@ def test_converged_recorded_receipt_projects_success_and_known_auxiliary_failure
     def commit_then_raise(*args, **kwargs):
         resolver(*args, **kwargs)
         raise sqlite3.OperationalError("locking protocol")
-    def failed_combo():
-        raise RuntimeError("private diagnostic /secret/path")
-    if failure == "postcommit":
-        monkeypatch.setattr(auto_intake, "resolve_trade_deal", commit_then_raise)
-    result = _process(repo, tmp_path, "initial", _execution(), source="push", on_result_fn=callback,
-        before_receipt_fn=lambda current: auto_intake._attach_combo_reconciliation_after_open(
-            current, apply_changes=True, mode="active" if failure == "combo" else "off", reconcile_fn=failed_combo))
+    monkeypatch.setattr(auto_intake, "resolve_trade_deal", commit_then_raise)
+    result = _process(repo, tmp_path, "initial", _execution(), source="push", on_result_fn=callback)
     state = load_trade_intake_state(tmp_path / "initial/state.json")
     key = broker_deal_key_from_payload(_execution(), account_mapping={"123": "lx"})
     assert result["status"] == "applied" and result["receipt_kind"] == "recorded"
@@ -1600,13 +1594,8 @@ def test_converged_recorded_receipt_projects_success_and_known_auxiliary_failure
     assert len(repo.list_trade_events()) == len(repo.list_position_lots()) == len(calls) == 1
     message = calls[0]["message"]
     assert "✅ 已记录" in message
-    if failure == "combo":
-        assert result["combo_reconciliation"]["status"] == "failed"
-        assert "组合核对未完成" in message and "请检查组合核对服务" in message
-        assert "private diagnostic" not in message and "/secret/path" not in message
-    else:
-        assert state["processed_deal_ids"][key]["diagnostics"]["recovered_from_ledger"]
-        assert "自动恢复后已确认记录成功" in message
+    assert state["processed_deal_ids"][key]["diagnostics"]["recovered_from_ledger"]
+    assert "自动恢复后已确认记录成功" in message
     stored = read_trade_payload(resolve_execution_inbox_path(repo, tmp_path / "unused"), inbox_id=result["inbox_id"])
     assert stored["receipt"]["message"] == message and stored["receipt"]["status"] == "sent"
 

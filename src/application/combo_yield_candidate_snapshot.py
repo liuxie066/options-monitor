@@ -1,19 +1,15 @@
 from __future__ import annotations
 
 import json
-import os
-from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Iterable, Mapping
+from typing import Any, Mapping
 
 from domain.domain.decision_state_fingerprint import canonical_sha256
 from domain.domain.engine import (
-    select_best_combo_yield_per_symbol,
     validate_candidate_decision_payload,
 )
 from src.application.candidate_snapshot_contract import (
     CandidateSnapshotContractError,
-    assert_current_candidate_artifact_boundary,
     combo_opening_status,
     dependency_hash,
     normalize_combo_scope_results,
@@ -25,12 +21,8 @@ from src.application.candidate_snapshot_contract import (
     validate_candidate_run_mode,
 )
 from src.application.tick_run_workspace import (
-    AccountRunConfigError,
     read_account_run_state_bytes_safely,
-    write_account_run_state_bytes_once_safely,
 )
-from src.application.payload_helpers import canonical_json_bytes_lines as _canonical_json_bytes
-from src.application.payload_helpers import readable_json_bytes
 
 
 COMBO_YIELD_CANDIDATE_SNAPSHOT_SCHEMA = "combo_yield_candidate_snapshot.v4"
@@ -415,38 +407,6 @@ def _validate_evidence_identity(
 _STORAGE_ENCODING = "single_funding_input.v1"
 
 
-def _same_json_value(left: Any, right: Any) -> bool:
-    if left is right:
-        return True
-    if type(left) is not type(right):
-        return False
-    if isinstance(left, dict):
-        return left.keys() == right.keys() and all(_same_json_value(value, right[key]) for key, value in left.items())
-    if isinstance(left, list):
-        return len(left) == len(right) and all(_same_json_value(a, b) for a, b in zip(left, right))
-    if isinstance(left, float) and left == right == 0:
-        # JSON preserves the sign spelling for floating-point zero.
-        return str(left) == str(right)
-    return left == right
-
-
-def _encode_snapshot(payload: dict[str, Any]) -> bytes:
-    decisions = payload["funding_put_decisions"]
-    if not decisions or any(
-        not _same_json_value(row["normalized_input"], row["opening_decision"]["normalized_input"])
-        for row in decisions
-    ):
-        return _canonical_json_bytes(payload)
-    return _canonical_json_bytes({
-        **payload,
-        "storage_encoding": _STORAGE_ENCODING,
-        "funding_put_decisions": [
-            {key: value for key, value in row.items() if key != "normalized_input"}
-            for row in decisions
-        ],
-    })
-
-
 def expand_combo_yield_snapshot_storage(payload: dict[str, Any]) -> dict[str, Any]:
     """Recover the logical v4 object before checking its hashes or business fields."""
     if "storage_encoding" not in payload:
@@ -569,183 +529,6 @@ def validate_combo_yield_candidate_snapshot(
         raise _contract_error(exc) from exc
 
 
-def seal_combo_yield_candidate_snapshot(
-    *,
-    base: Path,
-    run_id: str,
-    account: str,
-    market: str,
-    account_config_sha256: str,
-    strategy_policy_sha256: str,
-    dependencies: Iterable[Mapping[str, Any]],
-    scan_statuses: Iterable[Mapping[str, Any]],
-    funding_put_decisions: Iterable[Mapping[str, Any]] = (),
-    pair_evaluations: Iterable[Mapping[str, Any]] = (),
-    rank_records: Iterable[Mapping[str, Any]] = (),
-    ranked_pairs: Iterable[Mapping[str, Any]] = (),
-    opening_status: str | None = None,
-    run_mode: Mapping[str, Any],
-    sealed_at: datetime | str | None = None,
-) -> dict[str, Any]:
-    """Assemble, validate, and immutably publish one account-run SP+LC snapshot."""
-
-    try:
-        run_id_norm = required_text(run_id, "run_id")
-        account_norm = required_text(account, "account").lower()
-        market_norm = required_text(market, "market").lower()
-        account_config_hash = sha256_text(account_config_sha256, "account_config_sha256")
-        policy_hash = sha256_text(strategy_policy_sha256, "strategy_policy_sha256")
-        mode_fields = validate_candidate_run_mode(run_mode)
-    except CandidateSnapshotContractError as exc:
-        raise _contract_error(exc) from exc
-    dependency_input = [dict(item) for item in dependencies]
-    status_input = [dict(item) for item in scan_statuses]
-    decision_input = [dict(item) for item in funding_put_decisions]
-    evaluation_input = [dict(item) for item in pair_evaluations]
-    rank_input = [dict(item) for item in rank_records]
-    pair_input = [dict(item) for item in ranked_pairs]
-    if mode_fields["scan_mode"] == "experience":
-        if opening_status is not None:
-            raise ComboYieldCandidateSnapshotError(
-                "experience candidate snapshot cannot accept opening_status"
-            )
-        from src.application.experience_candidate_snapshot import (
-            ExperienceCandidateSnapshotError,
-            seal_experience_candidate_owner,
-        )
-
-        try:
-            return seal_experience_candidate_owner(
-                base=Path(base),
-                run_id=run_id_norm,
-                account=account_norm,
-                market=market_norm,
-                owner="sp_lc",
-                account_config_sha256=account_config_hash,
-                strategy_policy_sha256=policy_hash,
-                dependencies=dependency_input,
-                scan_statuses=status_input,
-                selected_candidates=select_best_combo_yield_per_symbol(pair_input),
-                evidence={
-                    "funding_put_decisions": decision_input,
-                    "pair_evaluations": evaluation_input,
-                    "rank_records": rank_input,
-                },
-                run_mode=mode_fields,
-                sealed_at=sealed_at,
-            )
-        except ExperienceCandidateSnapshotError as exc:
-            raise ComboYieldCandidateSnapshotError(str(exc)) from exc
-    try:
-        dependency_rows = normalize_dependencies(dependency_input)
-        scopes = normalize_combo_scope_results(status_input, owner="sp_lc")
-    except CandidateSnapshotContractError as exc:
-        raise _contract_error(exc) from exc
-    try:
-        pairs = _pairs(pair_input)
-        decisions = _funding_put_decisions(decision_input)
-        evaluations = _pair_evaluations(evaluation_input)
-        ranks = _rank_records(rank_input)
-        _validate_evidence_identity(
-            run_id=run_id_norm,
-            account=account_norm,
-            scopes=scopes,
-            funding_put_decisions=decisions,
-            pair_evaluations=evaluations,
-            rank_records=ranks,
-            ranked_pairs=pairs,
-        )
-        pairs = select_best_combo_yield_per_symbol(pairs)
-        evaluations = _bind_selection_states(
-            evaluations,
-            rank_records=ranks,
-            ranked_pairs=pairs,
-        )
-        resolved_status = combo_opening_status(scopes, selected_count=len(pairs))
-    except CandidateSnapshotContractError as exc:
-        raise _contract_error(exc) from exc
-    if opening_status is not None and str(opening_status).strip().lower() != resolved_status:
-        raise ComboYieldCandidateSnapshotError("combo yield terminal status mismatch")
-    try:
-        seal_time = utc_timestamp(sealed_at or datetime.now(timezone.utc))
-    except CandidateSnapshotContractError as exc:
-        raise _contract_error(exc) from exc
-
-    payload: dict[str, Any] = {
-        "schema_version": COMBO_YIELD_CANDIDATE_SNAPSHOT_SCHEMA,
-        "run_id": run_id_norm,
-        "account": account_norm,
-        "market": market_norm,
-        "candidate_owner": "sp_lc",
-        "account_config_sha256": account_config_hash,
-        "strategy_policy_sha256": policy_hash,
-        "required_data_manifest_sha256": dependency_hash(
-            dependency_rows,
-            "required_data",
-        ),
-        "dependencies": dependency_rows,
-        "sealed_at_utc": seal_time,
-        "opening_status": resolved_status,
-        "scope_results": scopes,
-        "funding_put_decisions": decisions,
-        "pair_evaluations": evaluations,
-        "rank_records": ranks,
-        "ranked_pairs": pairs,
-        **mode_fields,
-    }
-    payload["content_sha256"] = canonical_sha256(payload)
-    validate_combo_yield_candidate_snapshot(
-        payload,
-        expected_run_id=run_id_norm,
-        expected_account=account_norm,
-    )
-    encoded = (
-        _encode_snapshot(payload) if os.environ.get("OM_COMBO_SINGLE_FUNDING_INPUT") == "1"
-        else _canonical_json_bytes(payload)
-    )
-    try:
-        account_dir = (
-            Path(base).resolve()
-            / "output_runs"
-            / run_id_norm
-            / "accounts"
-            / account_norm
-        )
-        assert_current_candidate_artifact_boundary(
-            account_dir=account_dir,
-            target=account_dir / "state" / COMBO_YIELD_CANDIDATE_SNAPSHOT_FILE,
-        )
-        if (account_dir / "state" / COMBO_YIELD_CANDIDATE_SNAPSHOT_FILE).exists():
-            existing = read_account_run_state_bytes_safely(
-                base=Path(base), run_id=run_id_norm, account=account_norm,
-                name=COMBO_YIELD_CANDIDATE_SNAPSHOT_FILE,
-            )
-            # Preserve a sealed legacy encoding only for this exact validated payload.
-            if existing != encoded and existing in (
-                _canonical_json_bytes(payload), readable_json_bytes(payload), _encode_snapshot(payload),
-            ):
-                encoded = existing
-        write_account_run_state_bytes_once_safely(
-            base=Path(base),
-            run_id=run_id_norm,
-            account=account_norm,
-            name=COMBO_YIELD_CANDIDATE_SNAPSHOT_FILE,
-            payload=encoded,
-        )
-    except (AccountRunConfigError, CandidateSnapshotContractError) as exc:
-        raise ComboYieldCandidateSnapshotError(
-            "terminal combo yield candidate snapshot conflicts or cannot be published"
-        ) from exc
-    adopted = load_combo_yield_candidate_snapshot(
-        base=Path(base),
-        run_id=run_id_norm,
-        account=account_norm,
-    )
-    if adopted != payload:
-        raise ComboYieldCandidateSnapshotError("combo yield candidate snapshot adoption mismatch")
-    return adopted
-
-
 def load_combo_yield_candidate_snapshot(
     *,
     base: Path,
@@ -847,6 +630,5 @@ __all__ = [
     "project_combo_yield_pair_diagnostics",
     "project_combo_yield_rank_evidence",
     "project_combo_yield_rejections",
-    "seal_combo_yield_candidate_snapshot",
     "validate_combo_yield_candidate_snapshot",
 ]

@@ -144,10 +144,8 @@ def test_tick_failure_detail_reaches_manifest_bound_explain(tmp_path, monkeypatc
         build_converter_fn=lambda **_: None, apply_prefilters_fn=_prefilters_fn,
         apply_multiplier_cache_fn=no_fetch_or_scan, ensure_required_data_fn=no_fetch_or_scan,
         run_sell_put_scan_fn=no_fetch_or_scan, run_sell_call_scan_fn=no_fetch_or_scan,
-        run_combo_yield_scan_fn=no_fetch_or_scan,
         empty_sell_put_summary_fn=lambda symbol, **_: {"symbol": symbol, "candidate_count": 0},
         empty_sell_call_summary_fn=lambda symbol, **_: {},
-        empty_combo_yield_summary_fn=lambda symbol, **_: {},
     )
     mod.run_symbol_monitoring(inputs=_inputs(
         tmp_path, symbol_cfg=deepcopy(CONFIG["symbols"][0]), runtime_config=CONFIG,

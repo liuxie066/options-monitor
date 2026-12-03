@@ -22,7 +22,7 @@ from src.application.ledger.api import (
     ledger_store_write_guard,
     preview_trade_attribution_migration, apply_trade_attribution_migration,
     read_trade_attribution_snapshot, open_trade_attribution_snapshot_reader, trade_attribution_facts_from_events,
-    combo_attribution_history_scopes, ATTRIBUTION_POLICY_VERSION,
+    ATTRIBUTION_POLICY_VERSION,
     record_trade_attribution_conflicts, ordinary_attribution_window, ordinary_attribution_observation_complete,
 )
 from src.infrastructure.signed_cursor import (
@@ -32,10 +32,8 @@ from src.infrastructure.signed_cursor import (
 )
 from src.application.futu_quote_routing import runtime_config_market
 from src.application.write_contract import write_control
-from src.application.trades.account_mapping import combo_reconciliation_mode_for_account
 from domain.domain.symbol_identity import resolve_symbol_identity, symbol_market
 from src.application.wheel.read_model import build_wheel_read_model_from_rows
-from src.application.daily_decision_brief_repository import read_combo_candidate_exposures_batch
 from src.application.portfolio_context_service import (
     portfolio_position_snapshot_errors, cash_snapshot_is_usable, evaluate_account_cash_snapshot,
 )
@@ -96,67 +94,13 @@ def attribution_focus_open_event_id(rows: Mapping[str, Any], *, account: str, ex
     return matches[0] if len(matches) == 1 else None
 
 
-def read_attribution_combo_evidence(rows: Mapping[str, Any], *, account: str, runtime_root: Path,
-                                    now_ms: int, focus_open_event_id: str | None = None) -> dict[str, Any]:
-    scopes = combo_attribution_history_scopes(rows, account=account, focus_open_event_id=focus_open_event_id)
-    exposures, reads = {}, []
-    history = {}
-    for market in sorted({market for market, _day in scopes}):
-        history[market] = read_combo_candidate_exposures_batch(
-            base=runtime_root, account=account, market=market,
-            market_trading_dates=sorted(day for scope_market, day in scopes if scope_market == market))
-    for market, market_date in sorted(scopes):
-        result = history[market][market_date]
-        reads.append({"market": market, "market_date": market_date, "complete": (
-            result.get("available") is True and result.get("complete") is True
-            and result.get("delivery_available") is True and result.get("reason") in {None, "ok"}
-            and not result.get("invalid_revisions"))})
-        for exposure in result.get("exposures") or []:
-            key = exposure.get("candidate_exposure_id")
-            if key in exposures and exposures[key] != exposure:
-                reads[-1]["complete"] = False
-            if key:
-                exposures[key] = dict(exposure)
-    return {"complete": all(item["complete"] for item in reads), "reads": reads,
-            "exposures": [exposures[key] for key in sorted(exposures)]}
-
-
 def read_trade_attribution_context(repo: Any, *, config: Mapping[str, Any], account: str,
                                    runtime_root: Path, execution_key: str = "",
                                    snapshot: Mapping[str, Any] | None = None) -> dict[str, Any]:
     from src.application.wheel.capacity import observe_trade_attribution_capacity
     observation = observe_trade_attribution_capacity(config=dict(config), account=account, runtime_root=runtime_root)
     market = runtime_config_market(config).lower()
-    rows = snapshot if snapshot is not None else read_trade_attribution_snapshot(repo, account=account, market=market)
-    evidence = read_attribution_combo_evidence(rows, account=account, runtime_root=runtime_root,
-        now_ms=int(time.time() * 1000),
-        focus_open_event_id=attribution_focus_open_event_id(rows, account=account, execution_key=execution_key))
-    return {"config": config, "market": market, "combo_evidence": evidence,
-        "capacity_observation": observation, "combo_mode": combo_reconciliation_mode_for_account(config, account=account)}
-
-
-def observe_combo_confirmation_receipt_route(
-    *, config: Mapping[str, Any], account: str, runtime_root: Path,
-) -> dict[str, Any]:
-    from src.application.account_config import accounts_from_config, resolve_account_trade_intake_enabled
-    from src.application.trades.account_mapping import resolve_trade_intake_config
-    from src.application.trades.lifecycle_batch_dispatcher import resolve_lifecycle_receipt_dispatch_scope
-    from src.application.trades.receipt import resolve_trade_lifecycle_notification_batch_route
-
-    if (account not in accounts_from_config(dict(config), fallback=())
-            or not resolve_account_trade_intake_enabled(config, account=account)):
-        return {"route_available": False, "reason": "account_receipt_disabled"}
-    scope = resolve_lifecycle_receipt_dispatch_scope(resolve_trade_intake_config(dict(config)))
-    if account not in scope["allowed_accounts"]:
-        return {"route_available": False, "reason": "account_receipt_disabled"}
-    try:
-        route = resolve_trade_lifecycle_notification_batch_route(config=dict(config), base=runtime_root, account=account)
-        return {key: route.get(key) for key in (
-            "route_available", "provider", "channel", "target_fingerprint",
-            "route_fingerprint", "attribution_route_key",
-        )}
-    except Exception as exc:
-        return {"route_available": False, "reason": "receipt_route_unavailable:" + type(exc).__name__}
+    return {"config": config, "market": market, "capacity_observation": observation}
 
 
 def apply_referenced_trade_attribution(repo: Any, *, account: str, config: Mapping[str, Any],
@@ -165,34 +109,26 @@ def apply_referenced_trade_attribution(repo: Any, *, account: str, config: Mappi
     direction: str | None = None, linkage_candidate_id: str | None = None,
     expected_batch_generation_hash: str | None = None, inference_id: str | None = None,
 ) -> dict[str, Any]:
-    """Adapt existing lot/inference references; admission and writing have one owner.
+    """Adapt existing lot references; admission and writing have one owner.
 
     expected_input_hash comes from trade_attribution_read(prepare_confirmation=True).
     Historical linkage/proposal hashes cannot authorize a new attribution decision.
     """
-    context = {"config": config, "market": runtime_config_market(config).lower(),
-        "combo_mode": combo_reconciliation_mode_for_account(config, account=account),
-        "combo_evidence": {}, "capacity_observation": {}}
-    rows = read_trade_attribution_snapshot(repo, account=account, market=context["market"])
     if inference_id:
-        pairs = [row for row in rows["account_combo_inferences"] if row["inference_id"] == inference_id]
-        if len(pairs) != 1:
-            raise ValueError("combo inference is unavailable")
-        pair = pairs[0]
-        option_lot_id = pair["put_record_id"]
-        candidate_id = "combo:" + pair["strategy_group_id"]
-        reference = {"kind": "combo", "inference_id": inference_id}
-    else:
-        if stock_lot_id:
-            model = build_wheel_read_model_from_rows(rows, account=account, market=context["market"],
-                as_of_ms=int(time.time() * 1000))
-            branches = [row for row in model["wheel_branches"] if row.get("stock_lot_id") == stock_lot_id]
-            if len(branches) != 1:
-                raise ValueError("Wheel stock lot has no unique branch")
-            wheel_branch_id = branches[0]["wheel_branch_id"]
-        candidate_id = "wheel:" + str(wheel_branch_id or "")
-        reference = {"kind": "wheel", "direction": direction, "linkage_candidate_id": linkage_candidate_id,
-            "batch_generation_hash": expected_batch_generation_hash}
+        raise ValueError("combo_yield attribution write has been retired")
+    context: dict[str, Any] = {"config": config, "market": runtime_config_market(config).lower(),
+        "capacity_observation": {}}
+    rows = read_trade_attribution_snapshot(repo, account=account, market=context["market"])
+    if stock_lot_id:
+        model = build_wheel_read_model_from_rows(rows, account=account, market=context["market"],
+            as_of_ms=int(time.time() * 1000))
+        branches = [row for row in model["wheel_branches"] if row.get("stock_lot_id") == stock_lot_id]
+        if len(branches) != 1:
+            raise ValueError("Wheel stock lot has no unique branch")
+        wheel_branch_id = branches[0]["wheel_branch_id"]
+    candidate_id = "wheel:" + str(wheel_branch_id or "")
+    reference = {"kind": "wheel", "direction": direction, "linkage_candidate_id": linkage_candidate_id,
+        "batch_generation_hash": expected_batch_generation_hash}
     facts = [row for row in trade_attribution_facts_from_events(rows["trade_events"], account=account)
              if row["lot_id"] == option_lot_id]
     if len(facts) != 1 or not facts[0]["execution_key"]:
@@ -201,14 +137,11 @@ def apply_referenced_trade_attribution(repo: Any, *, account: str, config: Mappi
         context = read_trade_attribution_context(repo, config=config, account=account, runtime_root=runtime_root)
     result = apply_trade_attribution(repo, account=account, execution_key=facts[0]["execution_key"],
         candidate_id=candidate_id, expected_input_hash=expected_input_hash, request_id=request_id,
-        actor=actor, apply_changes=apply_changes, manual=True, reference=reference,
-        confirmation_receipt_route=(observe_combo_confirmation_receipt_route(
-            config=config, account=account, runtime_root=runtime_root) if inference_id else None), **context)
+        actor=actor, apply_changes=apply_changes, manual=True, reference=reference, **context)
     return {**result, "attribution_status": result["status"], "dry_run": not apply_changes,
         "request_id": request_id, "option_record_id": option_lot_id,
         "event_id": result["proof_event_ids"][0],
-        "status": (("dry_run" if not apply_changes else "adopted" if result["write_applied"] else "already_confirmed")
-                   if inference_id else ("planned" if not apply_changes else "confirmed" if result["write_applied"] else "idempotent"))}
+        "status": ("planned" if not apply_changes else "confirmed" if result["write_applied"] else "idempotent")}
 
 
 _InitialAttributionObservation = tuple[
@@ -218,23 +151,23 @@ _InitialAttributionObservation = tuple[
 
 def reconcile_trade_attribution_account(
     repo: Any, *, config: Mapping[str, Any], account: str, market: str, runtime_root: Path,
-    inbox_path: Path, combo_mode: str, cursor: str = "", stop_event: Any = None,
+    inbox_path: Path, combo_mode: str = "off", cursor: str = "", stop_event: Any = None,
     _initial_observation: _InitialAttributionObservation | None = None,
 ) -> dict[str, Any]:
     if _initial_observation is not None:
         reader, rows, facts = _initial_observation
         return _reconcile_trade_attribution_batch(repo, config=config, account=account, market=market,
-            runtime_root=runtime_root, inbox_path=inbox_path, combo_mode=combo_mode, cursor=cursor,
+            runtime_root=runtime_root, inbox_path=inbox_path, cursor=cursor,
             stop_event=stop_event, read_if_changed=reader, initial_rows=rows, initial_facts=facts)
     with open_trade_attribution_snapshot_reader(repo, account=account, market=market) as read_if_changed:
         return _reconcile_trade_attribution_batch(repo, config=config, account=account, market=market,
-            runtime_root=runtime_root, inbox_path=inbox_path, combo_mode=combo_mode, cursor=cursor,
+            runtime_root=runtime_root, inbox_path=inbox_path, cursor=cursor,
             stop_event=stop_event, read_if_changed=read_if_changed)
 
 
 def _reconcile_trade_attribution_batch(
     repo: Any, *, config: Mapping[str, Any], account: str, market: str, runtime_root: Path,
-    inbox_path: Path, combo_mode: str, cursor: str, stop_event: Any, read_if_changed: Any,
+    inbox_path: Path, cursor: str, stop_event: Any, read_if_changed: Any,
     initial_rows: dict[str, Any] | None = None,
     initial_facts: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
@@ -259,7 +192,6 @@ def _reconcile_trade_attribution_batch(
                 "observation": observation_status("not_required")}
     result = {"checked": 0, "linked": 0, "ordinary": 0, "conflicts": 0, "cache_updates": 0, "errors": [],
               "next_cursor": cursor, "observation": observation_status("cancelled", "cancelled")}
-    evidence = read_attribution_combo_evidence(rows, account=account, runtime_root=runtime_root, now_ms=int(time.time() * 1000))
     if stop_event is not None and stop_event.is_set():
         return result
     now_ms = int(time.time() * 1000)
@@ -273,27 +205,27 @@ def _reconcile_trade_attribution_batch(
     result["observation"] = _attribution_observation_status(
         observation, account=account, market=market, config=config, ordinary_requested=bool(history_starts))
     view = None
+    force_refresh = False
     account_facts: list[dict[str, Any]] | None = facts
     for selected_fact in selected:
         if stop_event is not None and stop_event.is_set():
             break
         # Every committed change (including in-place fees) invalidates the
         # observation. After attempted effects, force a fresh snapshot as well.
-        fresh = read_if_changed(force=evidence is None)
+        fresh = read_if_changed(force=force_refresh)
         if stop_event is not None and stop_event.is_set():
             break
-        if fresh is not None and (fresh != rows or evidence is None):
+        if fresh is not None and (fresh != rows or force_refresh):
             rows = fresh
-            evidence = read_attribution_combo_evidence(rows, account=account, runtime_root=runtime_root,
-                now_ms=int(time.time() * 1000))
+            force_refresh = False
             view = None
             account_facts = None
         if stop_event is not None and stop_event.is_set():
             break
         if view is None:
             view = build_trade_attribution_view(rows, config=config, account=account, market=market,
-                now_ms=int(time.time() * 1000), combo_evidence=evidence,
-                capacity_observation=observation, combo_mode=combo_mode, _account_facts=account_facts,
+                now_ms=int(time.time() * 1000),
+                capacity_observation=observation, _account_facts=account_facts,
                 _reuse_ordinary_events=True)
         current = next((row for row in view["rows"] if row["execution_key"] == selected_fact["execution_key"]), None)
         if current is None:
@@ -310,14 +242,11 @@ def _reconcile_trade_attribution_batch(
                 applied = apply_trade_attribution(repo, account=account, market=market, config=config,
                     execution_key=current["execution_key"], candidate_id=current["selected_candidate_id"],
                     expected_input_hash=current["input_hash"], request_id=request_id, actor="trade_intake:attribution_rule",
-                    combo_evidence=evidence, capacity_observation=observation, combo_mode=combo_mode, stop_event=stop_event,
-                    confirmation_receipt_route=(observe_combo_confirmation_receipt_route(
-                        config=config, account=account, runtime_root=runtime_root)
-                        if current["selected_candidate_id"].startswith("combo:") else None))
+                    capacity_observation=observation, stop_event=stop_event)
                 committed = read_trade_attribution_snapshot(repo, account=account, market=market)
                 after_view = build_trade_attribution_view(committed, config=config, account=account, market=market,
-                    now_ms=int(time.time() * 1000), combo_evidence=evidence, capacity_observation=observation,
-                    combo_mode=combo_mode, _reuse_ordinary_events=True)
+                    now_ms=int(time.time() * 1000), capacity_observation=observation,
+                    _reuse_ordinary_events=True)
                 current = next(row for row in after_view["rows"] if row["execution_key"] == current["execution_key"])
                 result["ordinary" if current["status"] == "ordinary" else "linked"] += int(applied["write_applied"])
             elif (current["status"] == "conflict" and current["rules_enabled"]
@@ -326,8 +255,7 @@ def _reconcile_trade_attribution_batch(
                 events = record_trade_attribution_conflicts(
                     repo, account=account, market=market, config=config,
                     execution_key=current["execution_key"], expected_input_hash=current["input_hash"],
-                    combo_evidence=evidence, capacity_observation=observation,
-                    combo_mode=combo_mode, stop_event=stop_event,
+                    capacity_observation=observation, stop_event=stop_event,
                 )
                 current["ledger_event_ids"] = sorted(set(current["ledger_event_ids"]) | set(events))
                 result["conflicts"] += 1
@@ -340,7 +268,7 @@ def _reconcile_trade_attribution_batch(
             # failed attempt may have changed facts; never reuse its old view.
             if action_attempted:
                 view = None
-                evidence = None
+                force_refresh = True
         result["checked"] += 1
         result["next_cursor"] = current["execution_key"]
     if len(selected) < 100 and result["checked"] == len(selected):
@@ -399,9 +327,11 @@ def _attribution_recoverable_markets(facts: Sequence[Mapping[str, Any]]) -> set[
 
 def reconcile_trade_attribution_source(
     repo: Any, *, config: Mapping[str, Any], accounts: Iterable[str], runtime_root: Path,
-    inbox_path: Path, combo_mode: str, cursors: MutableMapping[str, str], stop_event: Any = None,
+    inbox_path: Path, combo_mode: str = "off", cursors: MutableMapping[str, str] | None = None, stop_event: Any = None,
 ) -> dict[str, Any]:
     """Reuse account reconciliation per market; failures retain only that market's cursor."""
+    if cursors is None:
+        cursors = {}
     source_market = runtime_config_market(config).lower()
     recovery: dict[str, dict[str, Any]] = {}
     for account in sorted({str(item or "").strip().lower() for item in accounts} - {""}):
@@ -434,7 +364,7 @@ def reconcile_trade_attribution_source(
                 key = f"{account}:{market}"
                 initial = None
                 if market == source_market:
-                    bound, mode = dict(config), combo_mode
+                    bound = dict(config)
                     initial = (reader, rows, facts)
                 else:
                     try:
@@ -443,11 +373,10 @@ def reconcile_trade_attribution_source(
                     except Exception as exc:
                         entry[market] = {"error": f"{type(exc).__name__}: {exc}"}
                         continue
-                    mode = combo_reconciliation_mode_for_account(bound, account=account)
                 try:
                     result = reconcile_trade_attribution_account(
                         repo, config=bound, account=account, market=market, runtime_root=runtime_root,
-                        inbox_path=inbox_path, combo_mode=mode,
+                        inbox_path=inbox_path,
                         cursor=str(cursors.get(key) or ""), stop_event=stop_event, _initial_observation=initial)
                 except Exception as exc:
                     entry[market] = {"error": f"{type(exc).__name__}: {exc}"}
@@ -517,12 +446,8 @@ def trade_attribution_read(payload: dict[str, Any]) -> tuple[dict[str, Any], lis
         runtime_root=Path(authority["runtime_root"]), execution_key=filters["execution_key"], snapshot=snapshot)
         if prepare_confirmation else None)
     now = int(time.time() * 1000)
-    evidence = context["combo_evidence"] if context else read_attribution_combo_evidence(
-        snapshot, account=account, runtime_root=Path(authority["runtime_root"]), now_ms=now,
-        focus_open_event_id=attribution_focus_open_event_id(snapshot, account=account, execution_key=filters["execution_key"]))
-    view = build_trade_attribution_view(snapshot, config=config, account=account, market=market, now_ms=now, combo_evidence=evidence,
+    view = build_trade_attribution_view(snapshot, config=config, account=account, market=market, now_ms=now,
         capacity_observation=context["capacity_observation"] if context else None,
-        combo_mode=combo_reconciliation_mode_for_account(config, account=account),
         revalidate_expired=prepare_confirmation)
     rows = view["rows"]
     rows = [row for row in rows if (not filters["execution_key"] or row["execution_key"] == filters["execution_key"])

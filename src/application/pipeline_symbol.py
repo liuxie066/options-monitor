@@ -24,10 +24,6 @@ from src.application.sell_put_steps import (
     empty_sell_put_summary,
     run_sell_put_scan_and_summarize,
 )
-from src.application.combo_yield_steps import (
-    empty_combo_yield_summary,
-    run_combo_yield_for_symbol_and_summarize,
-)
 from src.application.symbol_monitoring import (
     SymbolMonitoringDependencies,
     SymbolMonitoringInputs,
@@ -65,9 +61,6 @@ def process_symbol(
     candidate_decisions_sink_fn: (
         Callable[[str, list[dict[str, Any]]], None] | None
     ) = None,
-    combo_evidence_sink_fn: (
-        Callable[[dict[str, Any]], None] | None
-    ) = None,
     experience: bool = False,
     account_display_name: str | None = None,
 ) -> list[dict]:
@@ -102,7 +95,6 @@ def process_symbol(
             cancelled=cancelled,
             final_candidates_sink_fn=final_candidates_sink_fn,
             candidate_decisions_sink_fn=candidate_decisions_sink_fn,
-            combo_evidence_sink_fn=combo_evidence_sink_fn,
             experience=experience,
             account_display_name=account_display_name,
         ),
@@ -115,7 +107,5 @@ def process_symbol(
             empty_sell_put_summary_fn=empty_sell_put_summary,
             run_sell_call_scan_fn=run_sell_call_scan_and_summarize,
             empty_sell_call_summary_fn=empty_sell_call_summary,
-            run_combo_yield_scan_fn=run_combo_yield_for_symbol_and_summarize,
-            empty_combo_yield_summary_fn=empty_combo_yield_summary,
         ),
     )

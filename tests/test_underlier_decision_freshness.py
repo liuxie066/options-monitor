@@ -247,36 +247,3 @@ def test_missing_normal_producer_and_csv_time_reaches_canonical_rejection(tmp_pa
     assert rejection["rule"] == "evidence_unavailable"
     assert rejection["metric_value"] == {"spot_observed_at_utc": None,
                                        "reason_code": "underlier_update_time_missing_or_invalid"}
-
-
-@pytest.mark.parametrize("leg", ["put", "call"])
-@pytest.mark.parametrize("age,count", [(300, 1), (301, 0)])
-def test_sp_lc_checks_source_time_of_both_funding_and_long_legs(tmp_path, leg, age, count):
-    from test_combo_yield_steps import _candidate, _call_candidate, _run, _write_combo_calls
-    from src.application.sell_put_call_helper import find_sell_put_combo_yield_pairs
-
-    decision = datetime(2026, 7, 17, 14, tzinfo=timezone.utc)
-    put = _candidate(annualized_net_return_on_cash_basis=0.18, funding_put_eligible=True)
-    call = _call_candidate()
-    (put if leg == "put" else call)["spot_observed_at_utc"] = (decision - timedelta(seconds=age)).isoformat()
-    _write_combo_calls(tmp_path, [call], put_rows=[put])
-    _, _, _, summary = _run(tmp_path, candidates=[put], find_pairs_fn=find_sell_put_combo_yield_pairs,
-                             decision_now_utc=decision)
-    assert summary["candidate_count"] == count
-    assert summary["_strategy_status"] == ("completed" if count else "unavailable")
-    assert summary["_strategy_reason"] == (None if count else "data_unavailable")
-
-
-@pytest.mark.parametrize("ages,status,reason,count", [
-    ([300], "candidates_found", "", 1),
-    ([301], "unavailable", "data_unavailable", 0),
-    ([300, 301], "candidates_found", "partial_data", 1),
-])
-def test_cc_lp_accepted_619_consumer_preserves_source_gap_status(tmp_path, ages, status, reason, count):
-    from test_cc_lp_opening_evidence import _variant
-    from test_cc_lp_steps import DECISION_NOW, _put_row
-
-    puts = [_put_row(contract_symbol=f"NVDA-P-{age}",
-                     spot_observed_at_utc=(DECISION_NOW - timedelta(seconds=age)).isoformat()) for age in ages]
-    summary, pairs = _variant(tmp_path, puts)
-    assert (summary["status"], summary["reason"], len(pairs)) == (status, reason, count)

@@ -29,9 +29,6 @@ from src.application.config_primitives import (
 )
 from src.application.config_validator import (
     OPENING_STRATEGY_ALLOWED_FIELDS,
-    COMBO_YIELD_ALLOWED_FIELDS,
-    COMBO_YIELD_CALL_ALLOWED_FIELDS,
-    COMBO_YIELD_PUT_ALLOWED_FIELDS,
     CLOSE_ADVICE_ALLOWED_FIELDS,
     validate_bot_config,
     validate_config,
@@ -100,9 +97,6 @@ SELL_CALL_LEGACY_AUTHORING_KEY = STRATEGY_COVERED_CALL
 COMBO_YIELD_AUTHORING_KEY = "combo_yield"
 COMBO_YIELD_RETIRED_AUTHORING_KEY = "yield_enhancement"
 OPENING_STRATEGY_AUTHORING_FIELDS = OPENING_STRATEGY_ALLOWED_FIELDS | {"dte", "strike"}
-COMBO_YIELD_AUTHORING_FIELDS = {
-    key for key in COMBO_YIELD_ALLOWED_FIELDS if not key.startswith("_")
-}
 WHEEL_AUTHORING_FIELDS = {
     "accounts",
     "min_delta",
@@ -389,20 +383,34 @@ def _normalize_close_advice(raw: Any, *, path: str) -> dict[str, Any]:
     return out
 
 
-def _normalize_combo_yield(raw: Any, *, path: str) -> dict[str, Any]:
-    out = _normalize_strategy(
-        raw,
-        path=path,
-        allow_ranges=False,
-        allowed_keys=COMBO_YIELD_AUTHORING_FIELDS,
+def _is_strict_inert_combo_yield(value: Any) -> bool:
+    if isinstance(value, bool):
+        return value is False
+    if isinstance(value, dict):
+        return (
+            "enabled" in value
+            and isinstance(value["enabled"], bool)
+            and value["enabled"] is False
+        )
+    return False
+
+
+def _is_strict_off_mode(value: Any) -> bool:
+    if isinstance(value, bool):
+        return value is False
+    if isinstance(value, str):
+        return value.strip().lower() == "off"
+    return False
+
+
+def _validate_and_strip_retired_combo_yield(raw: Any, *, path: str) -> None:
+    if _is_strict_inert_combo_yield(raw):
+        warn(f"{path} is retired and ignored (disabled); run om config migrate-switches to remove it")
+        return
+    raise AgentToolError(
+        code="CONFIG_ERROR",
+        message=f"{path} has been retired; only inert disabled values are tolerated during transition, run om config migrate-switches",
     )
-    out["_explicit_fields"] = sorted(key for key in out if not str(key).startswith("_"))
-    for leg, allowed in (("call", COMBO_YIELD_CALL_ALLOWED_FIELDS), ("put", COMBO_YIELD_PUT_ALLOWED_FIELDS)):
-        leg_cfg = out.get(leg)
-        if isinstance(leg_cfg, dict):
-            _reject_unknown_authoring_keys(leg_cfg, allowed=allowed, path=f"{path}.{leg}")
-            out[f"_explicit_{leg}_fields"] = sorted(key for key in leg_cfg if not str(key).startswith("_"))
-    return out
 
 
 def _normalize_wheel_activation_by_account(raw: Any, *, path: str) -> dict[str, Any]:
@@ -465,7 +473,7 @@ def _canonical_strategy_authoring_key(raw_key: Any) -> str:
     if key == COMBO_YIELD_RETIRED_AUTHORING_KEY:
         raise AgentToolError(
             code="CONFIG_ERROR",
-            message=f"{key} has been removed; use {COMBO_YIELD_AUTHORING_KEY}",
+            message=f"{key} has been retired",
         )
     return key
 
@@ -499,7 +507,7 @@ def _normalize_strategy_authoring_container(
                 allowed_keys=OPENING_STRATEGY_AUTHORING_FIELDS,
             )
         elif normalize_strategy_values and canonical_key == COMBO_YIELD_AUTHORING_KEY:
-            out[canonical_key] = _normalize_combo_yield(raw_value, path=f"{path}.{key}")
+            _validate_and_strip_retired_combo_yield(raw_value, path=f"{path}.{key}")
         else:
             out[canonical_key] = deepcopy(raw_value)
     return out
@@ -531,7 +539,7 @@ def _normalize_symbol_override(raw: Any, *, path: str) -> dict[str, Any]:
                 allowed_keys=OPENING_STRATEGY_AUTHORING_FIELDS,
             )
         elif canonical_key == COMBO_YIELD_AUTHORING_KEY:
-            out[canonical_key] = _normalize_combo_yield(raw_value, path=f"{path}.{key}")
+            _validate_and_strip_retired_combo_yield(raw_value, path=f"{path}.{key}")
         else:
             out[key] = deepcopy(raw_value)
     return out
@@ -560,8 +568,7 @@ def _normalize_features(raw: Any, *, path: str) -> dict[str, Any]:
         if key == COMBO_YIELD_AUTHORING_KEY:
             raise AgentToolError(
                 code="CONFIG_ERROR",
-                message=f"{path}.{key} is not a global feature switch",
-                hint="Enable Combo Yield per symbol under markets.<market>.overrides.<symbol>.combo_yield.",
+                message=f"{path}.{key} has been retired",
             )
         if "write" in key or key in WRITE_GATE_KEYS:
             raise AgentToolError(
@@ -573,7 +580,12 @@ def _normalize_features(raw: Any, *, path: str) -> dict[str, Any]:
     return out
 
 
-def _normalize_trade_intake_authoring(raw: Any, *, path: str) -> dict[str, Any]:
+def _normalize_trade_intake_authoring(
+    raw: Any,
+    *,
+    path: str,
+    known_accounts: set[str] | None = None,
+) -> dict[str, Any]:
     if raw is None:
         return {}
     if not isinstance(raw, dict):
@@ -612,34 +624,57 @@ def _normalize_trade_intake_authoring(raw: Any, *, path: str) -> dict[str, Any]:
             )
         out["holdings_sync"] = deepcopy(holdings_sync)
     if "combo_reconciliation" in raw:
-        combo_reconciliation = raw.get("combo_reconciliation")
+        combo_reconciliation = raw["combo_reconciliation"]
         if not isinstance(combo_reconciliation, dict):
             raise AgentToolError(
                 code="CONFIG_ERROR",
                 message=f"{path}.combo_reconciliation must be an object",
+            )
+        if "default_mode" in combo_reconciliation:
+            raise AgentToolError(
+                code="CONFIG_ERROR",
+                message=f"{path}.combo_reconciliation.default_mode is retired; run om config migrate-switches",
             )
         _reject_unknown_keys(
             combo_reconciliation,
             allowed={"accounts"},
             path=f"{path}.combo_reconciliation",
         )
-        accounts_raw = combo_reconciliation.get("accounts") or {}
-        if not isinstance(accounts_raw, dict):
-            raise AgentToolError(
-                code="CONFIG_ERROR",
-                message=f"{path}.combo_reconciliation.accounts must be an object",
-            )
-        account_modes = {
-            str(account): (
-                "off"
-                if mode is False
-                else str(mode or "").strip().lower()
-            )
-            for account, mode in accounts_raw.items()
-        }
-        out["combo_reconciliation"] = {
-            "accounts": account_modes,
-        }
+        if "accounts" in combo_reconciliation:
+            accounts_raw = combo_reconciliation["accounts"]
+            if not isinstance(accounts_raw, dict):
+                raise AgentToolError(
+                    code="CONFIG_ERROR",
+                    message=f"{path}.combo_reconciliation.accounts must be an object",
+                )
+        else:
+            accounts_raw = {}
+        for raw_account, raw_mode in accounts_raw.items():
+            if not isinstance(raw_account, str):
+                raise AgentToolError(
+                    code="CONFIG_ERROR",
+                    message=f"{path}.combo_reconciliation account labels must be lowercase",
+                )
+            account = raw_account.strip().lower()
+            if not account or account != raw_account.strip():
+                raise AgentToolError(
+                    code="CONFIG_ERROR",
+                    message=f"{path}.combo_reconciliation account labels must be lowercase",
+                )
+            if known_accounts is not None and account not in known_accounts:
+                raise AgentToolError(
+                    code="CONFIG_ERROR",
+                    message=f"{path}.combo_reconciliation.accounts.{account} is not a configured account",
+                )
+            if not _is_strict_off_mode(raw_mode):
+                raise AgentToolError(
+                    code="CONFIG_ERROR",
+                    message=(
+                        f"{path}.combo_reconciliation.accounts.{account} has been retired; "
+                        "only inert 'off' is tolerated during transition, run om config migrate-switches"
+                    ),
+                )
+        warn(f"{path}.combo_reconciliation is retired and ignored; run om config migrate-switches to remove it")
     return out
 
 
@@ -696,7 +731,7 @@ def runtime_strategy_keys_to_yaml_authoring(raw: Any) -> Any:
             elif key == COMBO_YIELD_RETIRED_AUTHORING_KEY:
                 raise AgentToolError(
                     code="CONFIG_ERROR",
-                    message=f"{key} has been removed; use {COMBO_YIELD_AUTHORING_KEY}",
+                    message=f"{key} has been retired",
                 )
             else:
                 yaml_key = raw_key
@@ -816,6 +851,7 @@ def yaml_to_market_user_config(raw_cfg: dict[str, Any], *, market: str) -> dict[
         out["trade_intake"] = _normalize_trade_intake_authoring(
             raw_cfg.get("trade_intake"),
             path="config.yaml.trade_intake",
+            known_accounts=set(account_defs),
         )
     out = _deep_merge(out, _normalize_features(raw_cfg.get("features"), path="features"))
     out = _deep_merge(out, _normalize_features(market_cfg.get("features"), path=f"markets.{normalized_market}.features"))

@@ -25,17 +25,13 @@ from domain.domain.alert_rules import (
     SELL_PUT_NOTIFICATION_MEDIUM,
 )
 from domain.domain.alert_policy import DEFAULT_ALERT_POLICY, load_alert_policy, resolve_alert_policy
-from domain.domain.engine import combo_yield_rank_key
 from domain.domain.strategy_vocab import (
-    STRATEGY_COMBO_YIELD,
     STRATEGY_COVERED_CALL,
     STRATEGY_SELL_PUT,
     canonical_strategy_id,
 )
 from domain.domain.symbol_identity import looks_like_option_contract_label
 from src.application.report_formatting import num, pct, strike_text
-
-COMBO_YIELD_NOTIFICATION_HIGH = '已按组合收益筛出推荐 Call，可作为 Combo Yield 组合方案。'
 
 
 def _valid_symbol_display_name(name: str) -> bool:
@@ -113,7 +109,6 @@ POLICY = DEFAULT_POLICY.copy()
 _ALERT_STRATEGY_ORDER = {
     STRATEGY_SELL_PUT: 0,
     STRATEGY_COVERED_CALL: 1,
-    STRATEGY_COMBO_YIELD: 2,
 }
 
 
@@ -401,133 +396,6 @@ def _build_sell_put_extra_parts(row: pd.Series) -> list[str]:
     return parts
 
 
-def _build_combo_yield_extra_parts(row: pd.Series) -> list[str]:
-    parts: list[str] = []
-    _append_option_quote_parts(parts, row)
-    try:
-        value = row.get('put_bid')
-        if value is not None and not pd.isna(value):
-            parts.append(f"put_bid {float(value):.3f}")
-    except Exception:
-        pass
-    try:
-        value = row.get('put_strike')
-        if value is not None and not pd.isna(value):
-            parts.append(f"put_strike {strike_text(value)}")
-    except Exception:
-        pass
-    try:
-        value = row.get('call_strike')
-        if value is not None and not pd.isna(value):
-            parts.append(f"call_strike {strike_text(value)}")
-    except Exception:
-        pass
-    try:
-        value = row.get('call_ask')
-        if value is not None and not pd.isna(value):
-            parts.append(f"call_ask {float(value):.3f}")
-    except Exception:
-        pass
-    try:
-        value = row.get('call_delta')
-        if value is not None and not pd.isna(value):
-            parts.append(f"call_delta {float(value):.2f}")
-    except Exception:
-        pass
-    try:
-        value = row.get('net_credit')
-        if value is not None and not pd.isna(value):
-            parts.append(f"net_credit {num(value)}")
-    except Exception:
-        pass
-    try:
-        value = row.get('annualized_net_credit_yield')
-        if value is not None and not pd.isna(value):
-            parts.append(f"net_credit_annualized {pct(value)}")
-    except Exception:
-        pass
-    try:
-        value = row.get('call_cost_to_put_credit')
-        if value is not None and not pd.isna(value):
-            parts.append(f"call_cost_to_put_credit {pct(value)}")
-    except Exception:
-        pass
-    try:
-        value = row.get('upside_lift')
-        if value is not None and not pd.isna(value):
-            parts.append(f"upside_lift {num(value)}")
-    except Exception:
-        pass
-    try:
-        value = row.get('upside_lift_to_call_cost')
-        if value is not None and not pd.isna(value):
-            parts.append(f"upside_lift_to_call_cost {float(value):.2f}x")
-    except Exception:
-        pass
-    try:
-        value = row.get('upside_lift_to_put_credit')
-        if value is not None and not pd.isna(value):
-            parts.append(f"upside_lift_to_put_credit {float(value):.2f}x")
-    except Exception:
-        pass
-    try:
-        value = row.get('expected_move')
-        if value is not None and not pd.isna(value):
-            parts.append(f"expected_move {num(value)}")
-    except Exception:
-        pass
-    try:
-        value = row.get('expected_move_iv')
-        if value is not None and not pd.isna(value):
-            parts.append(f"expected_move_iv {pct(value)}")
-    except Exception:
-        pass
-    try:
-        value = row.get('scenario_score')
-        if value is not None and not pd.isna(value):
-            parts.append(f"scenario_score {pct(value)}")
-    except Exception:
-        pass
-    try:
-        value = row.get('combo_spread_ratio')
-        if value is not None and not pd.isna(value):
-            parts.append(f"combo_spread {pct(value)}")
-    except Exception:
-        pass
-    try:
-        value = row.get('call_candidate_count')
-        if value is not None and not pd.isna(value):
-            parts.append(f"call_candidate_count {int(value)}")
-    except Exception:
-        pass
-    for key in (
-        'structure_mode',
-        'put_expiration',
-        'put_dte',
-        'call_expiration',
-        'call_dte',
-        'expiry_gap_days',
-        'put_net_credit',
-        'call_total_cost',
-        'combo_net_credit',
-        'funding_ratio',
-        'strike_safety_margin_pct',
-        'premium_edge_score',
-        'cash_required_usd',
-        'cash_required_cny',
-        'max_leg_spread_ratio',
-        'fee_basis',
-        'funding_accepted',
-    ):
-        try:
-            value = row.get(key)
-            if value is not None and not pd.isna(value):
-                parts.append(f"{key} {value}")
-        except Exception:
-            pass
-    return parts
-
-
 def top_pick_line(row: pd.Series) -> str:
     extra = ''
     try:
@@ -537,10 +405,6 @@ def top_pick_line(row: pd.Series) -> str:
             extra = " | " + " | ".join(parts)
         elif strategy == STRATEGY_SELL_PUT:
             parts = _build_sell_put_extra_parts(row)
-            if parts:
-                extra = " | " + " | ".join(parts)
-        elif strategy == STRATEGY_COMBO_YIELD:
-            parts = _build_combo_yield_extra_parts(row)
             if parts:
                 extra = " | " + " | ".join(parts)
     except Exception:
@@ -654,11 +518,6 @@ def classify_alert(row: pd.Series) -> tuple[str | None, str]:
             return 'medium', SELL_CALL_NOTIFICATION_MEDIUM
         return 'low', SELL_CALL_NOTIFICATION_LOW
 
-    if strategy == STRATEGY_COMBO_YIELD:
-        if annual > 0:
-            return 'high', COMBO_YIELD_NOTIFICATION_HIGH
-        return 'low', '当前组合收益推荐未通过优先级阈值，仅供观察。'
-
     return None, ''
 
 
@@ -676,11 +535,6 @@ def _alert_row_sort_key(row: dict[str, Any]) -> tuple[object, ...]:
     strategy = canonical_strategy_id(str(row.get('strategy') or ''))
     symbol = str(row.get('symbol') or '').strip().upper()
     contract = str(row.get('top_contract') or '').strip()
-    if strategy == STRATEGY_COMBO_YIELD:
-        return (
-            _ALERT_STRATEGY_ORDER.get(strategy, 99),
-            *combo_yield_rank_key(row),
-        )
     return (
         _ALERT_STRATEGY_ORDER.get(strategy, 99),
         _numeric_sort_desc(row.get('annualized_return')),

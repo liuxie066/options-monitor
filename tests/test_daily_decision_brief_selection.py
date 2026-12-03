@@ -107,7 +107,7 @@ def test_account_cap_names_the_sixth_omitted_action_and_legacy_key_is_ignored() 
 
 def test_candidates_round_robin_by_sealed_rank_and_do_not_promote_diff_changes() -> None:
     brief = _source([])
-    families = ("sell_put", "covered_call", "combo_yield", "wheel")
+    families = ("sell_put", "covered_call", "wheel")
     brief["candidates"] = {
         family: [
             _candidate(rank=rank, symbol=f"{family}{rank}", option_type="put",
@@ -115,12 +115,6 @@ def test_candidates_round_robin_by_sealed_rank_and_do_not_promote_diff_changes()
             for rank in (2, 1)
         ] for family in families
     }
-    # Combo keeps its actual sealed two-leg shape.
-    combo = _brief()["candidates"]["combo_yield"][0]
-    brief["candidates"]["combo_yield"] = [
-        {**combo, "rank": rank, "symbol": f"combo_yield{rank}"}
-        for rank in (2, 1)
-    ]
     view = build_daily_brief_user_view(brief, diff={"changes": []})
     assert [(row["family"], row["rank"]) for row in view["candidates"]] == [
         (family, 1) for family in families

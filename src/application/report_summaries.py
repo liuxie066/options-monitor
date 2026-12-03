@@ -11,9 +11,7 @@ from typing import Any
 
 import pandas as pd
 
-from domain.domain.engine import rank_combo_yield_rows
 from domain.domain.strategy_core import rank_candidates, explain_ranked_candidates
-from domain.domain.strategy_vocab import STRATEGY_COMBO_YIELD
 from domain.domain.symbol_identity import symbol_currency
 from src.application.numeric_helpers import safe_float as _safe_float
 
@@ -80,67 +78,6 @@ SELL_PUT_EMPTY_FIELDS = {
     'single_trade_concentration': None,
     'symbol_concentration_after': None,
     'total_short_put_concentration_after': None,
-}
-
-COMBO_YIELD_EMPTY_FIELDS = {
-    'structure_mode': None,
-    'put_expiration': None,
-    'put_dte': None,
-    'call_expiration': None,
-    'call_dte': None,
-    'expiry_gap_days': None,
-    'expiration_scope': None,
-    'dte_scope': None,
-    'put_contracts': None,
-    'call_contracts': None,
-    'put_strike': None,
-    'call_strike': None,
-    'call_candidate_count': None,
-    'put_bid': None,
-    'call_ask': None,
-    'put_delta': None,
-    'call_delta': None,
-    'put_open_interest': None,
-    'call_open_interest': None,
-    'put_assignment_margin_pct': None,
-    'net_credit': None,
-    'net_debit': None,
-    'net_credit_yield': None,
-    'annualized_net_credit_yield': None,
-    'funding_ratio': None,
-    'cash_required': None,
-    'downside_breakeven': None,
-    'upside_breakeven': None,
-    'max_loss_if_zero': None,
-    'expected_move_iv': None,
-    'expected_move': None,
-    'scenario_score': None,
-    'annualized_scenario_score': None,
-    'put_otm_pct': None,
-    'call_otm_pct': None,
-    'gap_width_pct': None,
-    'upside_breakeven_pct_above_spot': None,
-    'combo_spread_ratio': None,
-    'funding_accepted': None,
-    'funding_reject_reasons': None,
-    'put_net_credit': None,
-    'call_total_cost': None,
-    'combo_net_credit': None,
-    'call_cost_to_put_credit': None,
-    'upside_scenario_price': None,
-    'upside_lift': None,
-    'upside_net_lift': None,
-    'upside_lift_to_call_cost': None,
-    'upside_lift_to_put_credit': None,
-    'premium_funding_score': None,
-    'funding_score_components': None,
-    'net_credit_retention': None,
-    'strike_safety_margin_pct': None,
-    'premium_edge_score': None,
-    'cash_required_usd': None,
-    'cash_required_cny': None,
-    'max_leg_spread_ratio': None,
-    'fee_basis': None,
 }
 
 def _empty_summary_row(symbol: str, strategy: str, *, extra_fields: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -211,18 +148,6 @@ def _format_top_contract(top: pd.Series, suffix: str) -> str:
     if expiration and strike_token:
         return f"{expiration} {strike_token}{suffix}"
     return _safe_text(top.get('contract_symbol') or top.get('option_symbol') or top.get('top_contract'))
-
-
-def _format_combo_contract(top: pd.Series) -> str:
-    put_expiration = _safe_text(top.get('put_expiration') or top.get('expiration'))
-    call_expiration = _safe_text(top.get('call_expiration') or top.get('expiration'))
-    put_token = _strike_token(top.get('put_strike'))
-    call_token = _strike_token(top.get('call_strike'))
-    if put_expiration and call_expiration and put_token and call_token:
-        if put_expiration != call_expiration:
-            return f"{put_expiration} {put_token}P + {call_expiration} {call_token}C"
-        return f"{put_expiration} {put_token}P+{call_token}C"
-    return _safe_text(top.get('combo_contract') or top.get('contract_symbol') or top.get('top_contract'))
 
 
 def _build_ranked_row(
@@ -385,37 +310,3 @@ def summarize_sell_call(df: pd.DataFrame, symbol: str, *, symbol_cfg: dict | Non
         contract_suffix='C',
         note=f'有候选 | cover_avail {cover_avail} | shares_total {shares_total} | shares_locked {shares_locked}',
     )
-
-
-def summarize_combo_yield(df: pd.DataFrame, symbol: str, *, symbol_cfg: dict | None = None) -> dict[str, Any]:
-    _ = symbol_cfg or {}
-    row = _empty_summary_row(symbol, STRATEGY_COMBO_YIELD, extra_fields=COMBO_YIELD_EMPTY_FIELDS)
-    if df.empty:
-        return row
-
-    ranked = rank_combo_yield_rows(df.to_dict('records'))
-    if not ranked:
-        row['candidate_count'] = len(df)
-        return row
-
-    top = pd.Series(ranked[0])
-    row['candidate_count'] = len(df)
-    dte = _safe_float(top.get('dte'))
-    row.update({
-        'top_contract': _format_combo_contract(top),
-        'strike': _safe_float(top.get('put_strike')),
-        'dte': int(dte) if dte is not None else None,
-        'net_income': _safe_float(top.get('net_credit')),
-        'annualized_return': _safe_float(top.get('annualized_net_credit_yield')),
-        'risk_label': top.get('risk_label', ''),
-        'delta': _safe_float(top.get('put_delta')),
-        'iv': _safe_float(top.get('put_implied_volatility')),
-        'mid': _safe_float(top.get('mid')),
-        'bid': _safe_float(top.get('put_bid')),
-        'ask': _safe_float(top.get('call_ask')),
-        'option_ccy': top.get('option_ccy') or top.get('currency') or symbol_currency(symbol),
-        'note': '已按组合收益筛出推荐Call',
-    })
-    for key in COMBO_YIELD_EMPTY_FIELDS:
-        row[key] = top.get(key)
-    return row

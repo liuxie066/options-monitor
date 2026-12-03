@@ -31,11 +31,6 @@ from domain.domain.sell_call_config import resolve_min_annualized_net_premium_re
 from domain.domain.sell_put_config import resolve_min_annualized_net_return
 from domain.domain.symbol_identity import symbol_market
 from domain.domain import normalize_processor_row, normalize_processor_rows
-from src.application.combo_yield_config import (
-    COMBO_YIELD_CONFIG_KEY,
-    derive_combo_yield_policy,
-    resolve_combo_yield_cfg,
-)
 from src.application.symbol_mutations import normalize_symbol_read, split_symbol_whitelist
 from src.application.config_validator import validate_resolved_watchlist_item_runtime_config
 from src.application.prefilters import apply_prefilters
@@ -57,12 +52,6 @@ from src.application.opening_candidate_snapshot import (
     opening_snapshot_read_scope,
     seal_opening_candidate_snapshot,
     strategy_policy_hash,
-)
-from src.application.combo_yield_candidate_snapshot import (
-    seal_combo_yield_candidate_snapshot,
-)
-from src.application.cc_lp_candidate_snapshot import (
-    seal_cc_lp_candidate_snapshot,
 )
 from src.application.candidate_snapshot_manifest import (
     publish_candidate_snapshot_manifest,
@@ -93,7 +82,6 @@ LIQUIDITY_COMMON_FIELDS = (
     'min_volume',
     'max_spread_ratio',
 )
-_COMBO_CAPTURE_VARIANTS = frozenset({"sp_lc", "cc_lp"})
 
 
 def _symbol_timeout_seconds(
@@ -174,22 +162,11 @@ def _parse_symbols_whitelist(symbols_arg: str | None) -> set[str] | None:
 
 
 
-def _capture_scope_error_label(owner: str) -> str:
-    return {
-        "opening": "opening",
-        "sp_lc": "combo yield",
-        "cc_lp": "cc_lp",
-        "wheel": "Wheel",
-    }[owner]
-
-
 def _index_owner_statuses(
     status_index: Mapping[str, Any],
 ) -> dict[str, list[dict[str, Any]]]:
     statuses_by_owner: dict[str, list[dict[str, Any]]] = {
         "opening": [],
-        "sp_lc": [],
-        "cc_lp": [],
         "wheel": [],
     }
     for raw in status_index.get("items") or []:
@@ -267,54 +244,6 @@ def _validate_status_quote_bindings(
         )
 
 
-
-
-def _partition_combo_evidence(
-    rows: list[dict[str, Any]],
-    *,
-    expected_scopes_by_owner: dict[str, set[tuple[str, str, str]]],
-    statuses_by_owner: dict[str, list[dict[str, Any]]],
-) -> dict[str, list[dict[str, Any]]]:
-    out: dict[str, list[dict[str, Any]]] = {"sp_lc": [], "cc_lp": []}
-    seen: set[tuple[str, str]] = set()
-    for raw in rows:
-        item = dict(raw)
-        if item.get("schema_version") != "combo_yield_scan_evidence.v1":
-            raise ValueError("invalid combo yield evidence schema")
-        variant = str(item.get("variant") or "").strip().lower()
-        if variant not in _COMBO_CAPTURE_VARIANTS:
-            raise ValueError(
-                f"invalid combo yield evidence variant: {variant or 'missing'}"
-            )
-        symbol = normalize_symbol_read(item.get("symbol"))
-        if not symbol:
-            raise ValueError("combo yield evidence symbol is missing")
-        if (symbol, "combo_yield", "") not in expected_scopes_by_owner[variant]:
-            raise ValueError(
-                f"unexpected {_capture_scope_error_label(variant)} evidence scope: {symbol}:combo_yield"
-            )
-        key = (variant, symbol)
-        if key in seen:
-            raise ValueError(
-                f"duplicate {_capture_scope_error_label(variant)} evidence scope: {symbol}:combo_yield"
-            )
-        seen.add(key)
-        out[variant].append(item)
-    required_completed = {
-        (owner, str(item["symbol"]))
-        for owner in _COMBO_CAPTURE_VARIANTS
-        for item in statuses_by_owner[owner]
-        if str(item.get("status") or "").strip().lower() == "completed"
-    }
-    missing = sorted(required_completed - seen)
-    if missing:
-        raise ValueError(
-            "completed combo yield evidence is missing: "
-            + ", ".join(f"{owner}:{symbol}" for owner, symbol in missing)
-        )
-    return out
-
-
 def _resolve_profile_cfg(item: dict, profiles: dict) -> dict:
     use = item.get('use')
     if not use:
@@ -369,9 +298,6 @@ def resolve_watchlist_item_runtime_config(
     sell_call_cfg['min_annualized_net_premium_return'] = resolved_call_min
     sell_call_cfg.pop('min_annualized_net_return', None)
     resolved['sell_call'] = sell_call_cfg
-    resolved_combo_yield_cfg = resolve_combo_yield_cfg(resolved)
-    if resolved_combo_yield_cfg:
-        resolved[COMBO_YIELD_CONFIG_KEY] = resolved_combo_yield_cfg
 
     resolved['_global_sell_put_liquidity'] = _extract_liquidity_fields(
         _resolve_profile_side_cfg(item, profiles, 'sell_put'),
@@ -380,12 +306,6 @@ def resolve_watchlist_item_runtime_config(
     resolved['_global_sell_call_liquidity'] = _extract_liquidity_fields(
         _resolve_profile_side_cfg(item, profiles, 'sell_call'),
         is_put=False,
-    )
-    combo_yield_profile = resolve_combo_yield_cfg(_resolve_profile_cfg(item, profiles))
-    resolved['_global_combo_yield_liquidity'] = _extract_liquidity_fields(
-        combo_yield_profile,
-        is_put=False,
-        fields=LIQUIDITY_COMMON_FIELDS + ('max_combo_spread_ratio',),
     )
     validate_resolved_watchlist_item_runtime_config(resolved)
     return resolved
@@ -419,9 +339,6 @@ def run_watchlist_pipeline(
     ) = None,
     opening_candidate_decisions_sink_fn: (
         Callable[[str, list[dict[str, Any]]], None] | None
-    ) = None,
-    combo_evidence_sink_fn: (
-        Callable[[dict[str, Any]], None] | None
     ) = None,
     opening_runtime_context_sink_fn: (
         Callable[[dict[str, Any] | None, dict[str, Any] | None], None] | None
@@ -550,27 +467,6 @@ def run_watchlist_pipeline(
                         "account_config_sha256": status_config_hash,
                     }
                 )
-            yield_policy = derive_combo_yield_policy(
-                resolve_combo_yield_cfg(resolved)
-            )
-            if yield_policy.enabled:
-                variant = str(
-                    (yield_policy.config or {}).get("variant") or "sp_lc"
-                ).strip().lower()
-                if variant not in _COMBO_CAPTURE_VARIANTS:
-                    raise ValueError(
-                        f"invalid configured combo yield variant: {symbol}:{variant or 'missing'}"
-                    )
-                expected_strategy_statuses.append(
-                    {
-                        "market": market,
-                        "symbol": symbol,
-                        "strategy_family": "combo_yield",
-                        "strategy_mode": "combo_yield",
-                        "candidate_owner": variant,
-                        "account_config_sha256": status_config_hash,
-                    }
-                )
             if configured_call:
                 expected_strategy_statuses.append(
                     {
@@ -621,20 +517,6 @@ def run_watchlist_pipeline(
                 }
             ),
         ]
-        if derive_combo_yield_policy(
-            resolve_combo_yield_cfg(item0),
-            market=symbol_market(symbol),
-        ).enabled:
-            rows.append(
-                normalize_processor_row(
-                    {
-                        'symbol': symbol,
-                        'strategy': 'combo_yield',
-                        'candidate_count': 0,
-                        'note': f'处理失败: {exc}',
-                    }
-                )
-            )
         return rows
 
     def _process_item(item0: dict, deadline_monotonic: float | None = None) -> list[dict]:
@@ -666,7 +548,6 @@ def run_watchlist_pipeline(
                     "candidate_decisions_sink_fn": (
                         opening_candidate_decisions_sink_fn
                     ),
-                    "combo_evidence_sink_fn": combo_evidence_sink_fn,
                 }
                 if quote_snapshot_id:
                     advice_scan_kwargs["quote_snapshot_id"] = quote_snapshot_id
@@ -840,7 +721,6 @@ def run_watchlist_pipeline_default(
         "put": [],
         "call": [],
     }
-    captured_combo_evidence: list[dict[str, Any]] = []
     captured_runtime_context: dict[str, Any] = {}
     capture_lock = Lock()
 
@@ -862,10 +742,6 @@ def run_watchlist_pipeline_default(
             captured_candidate_decisions.setdefault(str(mode), []).extend(
                 dict(item) for item in rows
             )
-
-    def _capture_combo_evidence(payload: dict[str, Any]) -> None:
-        with capture_lock:
-            captured_combo_evidence.append(dict(payload))
 
     def _capture_runtime_context(
         portfolio_ctx: dict[str, Any] | None,
@@ -941,9 +817,6 @@ def run_watchlist_pipeline_default(
         ),
         opening_candidate_decisions_sink_fn=(
             _capture_candidate_decisions if candidate_capture_enabled else None
-        ),
-        combo_evidence_sink_fn=(
-            _capture_combo_evidence if candidate_capture_enabled else None
         ),
         opening_runtime_context_sink_fn=(
             _capture_runtime_context if candidate_capture_enabled else None
@@ -1320,8 +1193,6 @@ def run_watchlist_pipeline_default(
         )
     expected_scopes_by_owner: dict[str, set[tuple[str, str, str]]] = {
         "opening": set(),
-        "sp_lc": set(),
-        "cc_lp": set(),
         "wheel": set(),
     }
     for item in status_index["items"]:
@@ -1336,11 +1207,6 @@ def run_watchlist_pipeline_default(
 
     statuses_by_owner = _index_owner_statuses(status_index)
     _validate_status_quote_bindings(statuses_by_owner)
-    combo_evidence_by_owner = _partition_combo_evidence(
-        captured_combo_evidence,
-        expected_scopes_by_owner=expected_scopes_by_owner,
-        statuses_by_owner=statuses_by_owner,
-    )
     normalized_statuses = statuses_by_owner["opening"]
     policy_hash = strategy_policy_hash(cfg)
     if experience:
@@ -1389,59 +1255,6 @@ def run_watchlist_pipeline_default(
                 scan_statuses=normalized_statuses,
                 final_candidates=captured_final_candidates,
                 candidate_evaluations=captured_candidate_decisions,
-                run_mode=run_mode,
-                sealed_at=captured_at,
-            )
-        if expected_scopes_by_owner["sp_lc"]:
-            sp_lc_evidence = combo_evidence_by_owner["sp_lc"]
-            seal_combo_yield_candidate_snapshot(
-                base=base,
-                run_id=account_run_id,
-                account=account,
-                market=snapshot_market,
-                account_config_sha256=str(account_config_sha256 or ""),
-                strategy_policy_sha256=policy_hash,
-                dependencies=experience_dependencies,
-                scan_statuses=statuses_by_owner["sp_lc"],
-                funding_put_decisions=(
-                    item
-                    for evidence in sp_lc_evidence
-                    for item in evidence.get("funding_put_decisions") or []
-                ),
-                pair_evaluations=(
-                    item
-                    for evidence in sp_lc_evidence
-                    for item in evidence.get("pair_evaluations") or []
-                ),
-                rank_records=(
-                    item
-                    for evidence in sp_lc_evidence
-                    for item in evidence.get("rank_records") or []
-                ),
-                ranked_pairs=(
-                    item
-                    for evidence in sp_lc_evidence
-                    for item in evidence.get("ranked_pairs") or []
-                ),
-                run_mode=run_mode,
-                sealed_at=captured_at,
-            )
-        if expected_scopes_by_owner["cc_lp"]:
-            cc_lp_evidence = combo_evidence_by_owner["cc_lp"]
-            seal_cc_lp_candidate_snapshot(
-                base=base,
-                run_id=account_run_id,
-                account=account,
-                market=snapshot_market,
-                account_config_sha256=str(account_config_sha256 or ""),
-                strategy_policy_sha256=policy_hash,
-                dependencies=experience_dependencies,
-                scan_statuses=statuses_by_owner["cc_lp"],
-                ranked_pairs=(
-                    item
-                    for evidence in cc_lp_evidence
-                    for item in evidence.get("ranked_pairs") or []
-                ),
                 run_mode=run_mode,
                 sealed_at=captured_at,
             )
@@ -1550,59 +1363,6 @@ def run_watchlist_pipeline_default(
             candidate_evaluations=captured_candidate_decisions,
             **({"capacity_fx_evidence": portfolio_snapshot["capacity_fx_evidence"]}
                if "capacity_fx_evidence" in portfolio_snapshot else {}),
-            run_mode=run_mode,
-            sealed_at=captured_at,
-        )
-    if expected_scopes_by_owner["sp_lc"]:
-        sp_lc_evidence = combo_evidence_by_owner["sp_lc"]
-        seal_combo_yield_candidate_snapshot(
-            base=base,
-            run_id=account_run_id,
-            account=account,
-            market=snapshot_market,
-            account_config_sha256=str(account_config_sha256 or ""),
-            strategy_policy_sha256=policy_hash,
-            dependencies=dependencies,
-            scan_statuses=statuses_by_owner["sp_lc"],
-            funding_put_decisions=(
-                item
-                for evidence in sp_lc_evidence
-                for item in evidence.get("funding_put_decisions") or []
-            ),
-            pair_evaluations=(
-                item
-                for evidence in sp_lc_evidence
-                for item in evidence.get("pair_evaluations") or []
-            ),
-            rank_records=(
-                item
-                for evidence in sp_lc_evidence
-                for item in evidence.get("rank_records") or []
-            ),
-            ranked_pairs=(
-                item
-                for evidence in sp_lc_evidence
-                for item in evidence.get("ranked_pairs") or []
-            ),
-            run_mode=run_mode,
-            sealed_at=captured_at,
-        )
-    if expected_scopes_by_owner["cc_lp"]:
-        cc_lp_evidence = combo_evidence_by_owner["cc_lp"]
-        seal_cc_lp_candidate_snapshot(
-            base=base,
-            run_id=account_run_id,
-            account=account,
-            market=snapshot_market,
-            account_config_sha256=str(account_config_sha256 or ""),
-            strategy_policy_sha256=policy_hash,
-            dependencies=dependencies,
-            scan_statuses=statuses_by_owner["cc_lp"],
-            ranked_pairs=(
-                item
-                for evidence in cc_lp_evidence
-                for item in evidence.get("ranked_pairs") or []
-            ),
             run_mode=run_mode,
             sealed_at=captured_at,
         )

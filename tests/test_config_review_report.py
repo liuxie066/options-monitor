@@ -74,7 +74,7 @@ def test_config_review_renders_boundaries_prices_and_distances(tmp_path: Path) -
     assert payload["summary"]["price_missing"] == 1
     assert payload["summary"]["put_cap_configured"] == 4
     assert payload["summary"]["call_floor_configured"] == 2
-    assert payload["summary"]["combo_enabled"] == 2
+    assert "combo_enabled" not in payload["summary"]
     assert payload["conclusion"]["state"] == "观察"
     assert payload["strike_rejections"]["count"] is None
 
@@ -85,10 +85,13 @@ def test_config_review_renders_boundaries_prices_and_distances(tmp_path: Path) -
     assert "距离定义：(现价 − 边界) ÷ 边界 × 100%" in markdown
     assert "候选数暂不统计" not in markdown
     assert "÷ 现价" not in markdown
-    assert "| 0700.HK | 403.20 | 450 | 低于 10.4% | 550 | 低于 26.7% | 启用 |" in markdown
+    assert "| 标的 | 现价 | 卖出看跌上限 | 现价相对上限 | 卖出看涨下限 | 现价相对下限 |" in markdown
+    assert "| 0700.HK | 403.20 | 450 | 低于 10.4% | 550 | 低于 26.7% |" in markdown
+    assert "Combo Yield" not in markdown
+    assert "Combo 看涨" not in markdown
+    assert "组合增强" not in markdown
     assert "上限 450（低于 10.4%；现价成为实际边界）" in markdown
     assert "下限 550（低于 26.7%；配置边界生效）" in markdown
-    assert "看涨下限 560" in markdown
     assert "DTE 20–45" in markdown
     assert "| 9992.HK | — | 145 | — |" in markdown
     assert "现价：不可用" in markdown
@@ -112,8 +115,8 @@ def test_config_review_renders_boundaries_prices_and_distances(tmp_path: Path) -
         for symbol in market["symbols"]
         if symbol["symbol"] == "0700.HK"
     )
-    combo_distances = {item["path"]: item for item in hk_0700["distances"]}
-    assert combo_distances["combo_yield.call.min_strike"]["value"] == 560
+    assert "combo_yield" not in hk_0700["strategies"]
+    assert all(not item["path"].startswith("combo_yield.") for item in hk_0700["distances"])
 
 
 def test_config_review_inherits_market_defaults_for_undeclared_fields(tmp_path: Path) -> None:
@@ -344,32 +347,6 @@ def test_strike_override_matches_builder_and_report_cli(tmp_path, side, field, m
     payload = json.loads(next(a["content"] for a in envelope["artifacts"] if a["name"] == "report.json"))
     assert payload["markets"][0]["symbols"][0]["strategies"][side][field] == expected
     assert not (tmp_path / "reports").exists()
-
-
-@pytest.mark.parametrize("field", ["min_strike", "max_strike"])
-@pytest.mark.parametrize("mode", ["omitted", "null"])
-def test_combo_strike_null_does_not_inherit_nonempty_default(tmp_path, field, mode):
-    from src.application.reports.config_review import build_config_review
-
-    configs = tmp_path / "configs"
-    configs.mkdir()
-    defaults = {"combo_yield": {"enabled": True, "min_dte": 7, "max_dte": 30,
-                                "call": {"min_strike": 100, "max_strike": 200}}}
-    (configs / "system.json").write_text(json.dumps({"markets": {"us": {"symbol_defaults": defaults}}}))
-    call = {} if mode == "omitted" else {field: None}
-    (configs / "user.us.json").write_text(json.dumps({"symbols": [
-        {"symbol": "NVDA", "combo_yield": {"enabled": False, "call": call}}]}))
-    prices = tmp_path / "prices.json"
-    prices.write_text(json.dumps({"prices": {"NVDA": 150}}))
-    report = build_config_review(configs_root=configs, runtime_root=tmp_path, prices_file=prices)
-    row = report.payload["markets"][0]["symbols"][0]
-    assert row["strategies"]["combo_yield"]["enabled"] is False
-    expected = None if mode == "null" else defaults["combo_yield"]["call"][field]
-    assert row["strategies"]["combo_yield"][f"call_{field}"] == expected
-    if mode == "null":
-        path = f"combo_yield.call.{field}"
-        assert all(entry["path"] != path for entry in row["distances"])
-        assert all(entry["path"] != path for entry in report.payload["boundary_assessments"])
 
 
 @pytest.mark.parametrize("invalid", [False, "invalid", float("inf")])

@@ -321,17 +321,12 @@ def daily_management(run: Run, *, input_fn: Input = input,
                 else:
                     run([task, "configure", *scope])
             elif choice == "4":
-                task = _choose("策略与风险", ("holdings", "close-advice", "wheel", "combo"), input_fn)
+                task = _choose("策略与风险", ("holdings", "close-advice", "wheel"), input_fn)
                 if task in {"holdings", "close-advice"}:
                     run([task, "configure", *scope])
-                elif task == "wheel":
+                else:
                     print("Wheel 按账户激活，须确认策略及实际持仓条件；以下是现有完整命令。")
                     run(["wheel", "--help"])
-                else:
-                    print("Combo 使用同一标的的 yield_enhancement 配置；通过 symbols edit --set 修改并预览。")
-                    market = _market(document, input_fn)
-                    run(["config", "explain", *scope, "--market", market, "--key", "yield_enhancement"])
-                    run(["symbols", "edit", "--help"])
             elif choice == "5":
                 task = _choose("运行维护", ("doctor", "run", "service", "update", "advanced"), input_fn)
                 if task == "service":

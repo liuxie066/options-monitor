@@ -252,7 +252,7 @@ def build_daily_brief_user_view(
     candidate_empty_by_family: dict[str, str] = {}
     candidate_source = brief.get("candidates")
     candidate_source = candidate_source if isinstance(candidate_source, Mapping) else {}
-    for family in ("sell_put", "covered_call", "combo_yield"):
+    for family in ("sell_put", "covered_call"):
         if not selected_candidate_rows.get(family) and any(
             isinstance(row, Mapping) for row in candidate_source.get(family) or []
         ):
@@ -488,38 +488,6 @@ def render_candidate_alert_text(
     return _bounded_message("\n\n".join(_render_user_view_blocks(
         view, projection="candidate_alert", markdown=False,
     )), plain_text=True)
-
-
-def select_rendered_combo_candidate_rows(
-    brief: Mapping[str, Any],
-    *,
-    delivery_kind: str,
-    candidate_identities: Iterable[str] = (),
-    diff: Mapping[str, Any] | None = None,
-    limits: Mapping[str, Any] | None = None,
-    context: Mapping[str, Any] | None = None,
-) -> list[dict[str, Any]]:
-    """Return the Combo rows selected by the same projection used for rendering."""
-
-    kind = str(delivery_kind or "").strip().lower()
-    source: Mapping[str, Any] = brief
-    selection_limits = dict(limits or {})
-    if kind == "candidate_alert":
-        source, _omitted = _candidate_alert_brief(brief, candidate_identities)
-    elif kind != "fixed_report":
-        return []
-    cfg = resolve_daily_brief_render_limits(selection_limits)
-    normalized_diff = dict(diff or {})
-    ctx = dict(context or {})
-    plan, _ = _selection_plan(
-        source, normalized_diff, cfg, _RenderBudget(cfg["max_total_items"]),
-        now_utc=_parse_datetime(ctx.get("query_time_utc") or ctx.get("advice_time_utc")
-                                or source.get("generated_at_utc")),
-        next_fixed_report_at_utc=ctx.get("next_fixed_report_at_utc"),
-        delivery_kind=kind,
-    )
-    selected = _candidate_views(source, plan=plan)[1]
-    return [dict(item) for item in selected.get("combo_yield") or []]
 
 
 def select_rendered_position_roll_identities(
@@ -832,7 +800,7 @@ def _render_user_view(
     candidates = [item for item in view.get("candidates") or [] if isinstance(item, Mapping)]
     candidate_families = {str(item.get("family") or "") for item in candidates}
     visible_families = (
-        {"sell_put", "covered_call", "combo_yield"}
+        {"sell_put", "covered_call"}
         if projection == "fixed_report"
         else candidate_families
     )
@@ -842,7 +810,7 @@ def _render_user_view(
             lines.extend([_VISIBLE_BLANK_LINE, f"{section_mark} 策略候选"])
             lines.append(str(view.get("candidate_empty_summary") or "本轮暂无符合条件的候选。"))
         else:
-            for family in ("sell_put", "covered_call", "combo_yield"):
+            for family in ("sell_put", "covered_call"):
                 family_rows = [item for item in candidates if item.get("family") == family]
                 if not family_rows:
                     continue
@@ -870,7 +838,7 @@ def _render_user_view(
             if not matched:
                 other_omissions.append(str(note))
         wheel_omissions = omissions_by_family.get("wheel") or []
-        for family in ("sell_put", "covered_call", "combo_yield"):
+        for family in ("sell_put", "covered_call"):
             family_rows = [item for item in candidates if item.get("family") == family]
             if family not in visible_families and not omissions_by_family.get(family):
                 continue
@@ -1078,7 +1046,7 @@ def _render_user_view_blocks(
 
     candidates = [item for item in view.get("candidates") or [] if isinstance(item, Mapping)]
     visible_families = (
-        {"sell_put", "covered_call", "combo_yield"} if projection == "fixed_report"
+        {"sell_put", "covered_call"} if projection == "fixed_report"
         else {item.get("family") for item in candidates}
     )
     omissions_by_family: dict[str, list[str]] = {}
@@ -1092,7 +1060,7 @@ def _render_user_view_blocks(
             other_omissions.append(str(note))
     if not visible_families and not view.get("wheel_batches") and not omissions_by_family:
         blocks.append(heading("策略候选") + "\n" + str(view.get("candidate_empty_summary") or "本轮暂无符合条件的候选。"))
-    for family in ("sell_put", "covered_call", "combo_yield"):
+    for family in ("sell_put", "covered_call"):
         family_omissions = omissions_by_family.get(family) or []
         if family not in visible_families and not family_omissions:
             continue
@@ -1584,7 +1552,7 @@ def _selection_plan(
                 actions.append(card)
 
     candidates = brief.get("candidates") if isinstance(brief.get("candidates"), Mapping) else {}
-    families = ("sell_put", "covered_call", "combo_yield", "wheel")
+    families = ("sell_put", "covered_call", "wheel")
     opening: list[dict[str, Any]] = []
     candidate_counts: dict[str, int] = {}
     wheel_batches = [dict(row) for row in brief.get("wheel_batches") or [] if isinstance(row, Mapping)]
@@ -1698,71 +1666,6 @@ def _candidate_views(
             rank = _positive_rank(row.get("rank"), fallback=position)
             choice = f"策略排序 {rank}"
             symbol = _upper(row.get("symbol")) or "未知标的"
-            if family == "combo_yield":
-                put_contract = _human_contract(
-                    expiration=row.get("put_expiration"),
-                    strike=row.get("put_strike"),
-                    option_type="put",
-                    market=market,
-                )
-                call_contract = _human_contract(
-                    expiration=row.get("call_expiration"),
-                    strike=row.get("call_strike"),
-                    option_type="call",
-                    market=market,
-                )
-                put_ref = _number(row.get("put_sell_reference"))
-                put_recommendation = (
-                    f"推荐卖出 {_money(put_ref, market=market)}"
-                    if put_ref is not None
-                    else "推荐卖出价暂不可用"
-                )
-                put_leg = f"Put：{put_contract}｜{put_recommendation}"
-                call_ref = _number(row.get("call_buy_reference"))
-                call_recommendation = (
-                    f"推荐买入 {_money(call_ref, market=market)}"
-                    if call_ref is not None
-                    else "推荐买入价暂不可用"
-                )
-                call_leg = f"Call：{call_contract}｜{call_recommendation}"
-                out.append(
-                    {
-                        "family": family,
-                        "rank": rank,
-                        "selection_tier": item["tier"],
-                        "selection_rank": selection_rank,
-                        "choice": choice,
-                        "symbol": symbol,
-                        "candidate_id": str(row.get("candidate_id") or "") or None,
-                        "title": f"{symbol} · {_STRATEGY_LABELS[family]}（{choice}）",
-                        "legs": [put_leg, call_leg],
-                        "metric_fields": _candidate_metric_fields(row, family=family, market=market),
-                        "event_identity": f"{symbol} · {_STRATEGY_LABELS[family]} · {put_contract} / {call_contract}（{choice}）",
-                        "event_normal": _lower((row.get("event_risk") or {}).get("user_state")) == "confirmed_none"
-                        if isinstance(row.get("event_risk"), Mapping) else False,
-                        "event_summary": _candidate_event_summary(row),
-                        "required_data_details": _candidate_required_data_details(row),
-                        "details": [
-                            *_candidate_metric_details(row, family=family, market=market),
-                            _candidate_event_line(row, family=family),
-                        ],
-                        "event_line": _candidate_event_line(row, family=family),
-                        "put_leg_card": _combo_leg_card(
-                            direction="卖",
-                            contract=put_contract,
-                            reference=put_ref,
-                            market=market,
-                        ),
-                        "call_leg_card": _combo_leg_card(
-                            direction="买",
-                            contract=call_contract,
-                            reference=call_ref,
-                            market=market,
-                        ),
-                        "return_card": _combo_return_card(row, market=market),
-                    }
-                )
-                continue
 
             contract = _human_contract(
                 expiration=row.get("expiration"),
@@ -2305,20 +2208,13 @@ def _candidate_metric_fields(
     annualized_key = {
         "sell_put": "annualized_net_return_on_cash_basis",
         "covered_call": "annualized_net_premium_return",
-        "combo_yield": "annualized_net_credit_yield",
     }.get(family)
     annualized = _number(values.get(annualized_key)) if annualized_key else None
     if annualized is not None:
         fields["annualized"] = f"门槛年化 {_percent(annualized)}"
-    if family == "combo_yield":
-        delta = _number(values.get("call_delta"))
-        fields["delta"] = (
-            f"长 Call Delta {delta:.2f}" if delta is not None else "长 Call Delta 暂不可用"
-        )
-    else:
-        delta = _number(values.get("delta"))
-        if delta is not None:
-            fields["delta"] = f"Delta {delta:.2f}"
+    delta = _number(values.get("delta"))
+    if delta is not None:
+        fields["delta"] = f"Delta {delta:.2f}"
     dte = _number(values.get("dte"))
     if dte is not None:
         fields["dte"] = f"{max(0, int(dte))} 天"
@@ -2455,34 +2351,6 @@ def _regular_candidate_card_fields(
         "annualized_card": _percent(annualized) if annualized is not None else "—",
         "risk_capacity_card": " · ".join(risk_parts) or "—",
     }
-
-
-def _combo_leg_card(
-    *,
-    direction: str,
-    contract: str,
-    reference: float | None,
-    market: str,
-) -> str:
-    value = f"{direction} {contract}"
-    if reference is not None:
-        value += f" @ {_money(reference, market=market)}"
-    return value
-
-
-def _combo_return_card(candidate: Mapping[str, Any], *, market: str) -> str:
-    metrics = candidate.get("metrics") if isinstance(candidate.get("metrics"), Mapping) else {}
-    parts: list[str] = []
-    mid = _number(metrics.get("mid"))
-    if mid is not None:
-        parts.append(f"净权利金 {_money(mid, market=market)}")
-    annualized = _number(metrics.get("annualized_net_credit_yield"))
-    if annualized is not None:
-        parts.append(f"年化 {_percent(annualized)}")
-    net_income = _number(metrics.get("net_income"))
-    if net_income is not None:
-        parts.append(f"净收入 {_money(net_income, market=market)}")
-    return " · ".join(parts) or "—"
 
 
 def _candidate_event_summary(candidate: Mapping[str, Any]) -> list[str]:
@@ -3284,7 +3152,7 @@ def _changed_candidate_keys(diff: Mapping[str, Any]) -> set[tuple[str, ...]]:
         if not isinstance(change, Mapping):
             continue
         action = change.get("action") if isinstance(change.get("action"), Mapping) else {}
-        if _lower(action.get("action_type")) not in {"open_candidate", "open_combo_yield"}:
+        if _lower(action.get("action_type")) != "open_candidate":
             continue
         out.update(_candidate_action_keys(action))
     return out
@@ -3293,8 +3161,6 @@ def _changed_candidate_keys(diff: Mapping[str, Any]) -> set[tuple[str, ...]]:
 def _candidate_action_keys(action: Mapping[str, Any]) -> set[tuple[str, ...]]:
     family = _lower(action.get("strategy_family"))
     option_type = _lower(action.get("option_type"))
-    if family == "combo_yield":
-        option_type = "put"
     return _contract_identity_keys(
         family=family,
         symbol=action.get("symbol"),
@@ -3306,14 +3172,13 @@ def _candidate_action_keys(action: Mapping[str, Any]) -> set[tuple[str, ...]]:
 
 
 def _candidate_row_keys(family: str, row: Mapping[str, Any]) -> set[tuple[str, ...]]:
-    combo = family == "combo_yield"
     return _contract_identity_keys(
         family=family,
         symbol=row.get("symbol"),
-        expiration=row.get("put_expiration") if combo else row.get("expiration"),
-        strike=row.get("put_strike") if combo else row.get("strike"),
-        option_type="put" if combo else row.get("option_type"),
-        contract_symbol=(row.get("put_contract_symbol") if combo else row.get("contract_symbol")),
+        expiration=row.get("expiration"),
+        strike=row.get("strike"),
+        option_type=row.get("option_type"),
+        contract_symbol=row.get("contract_symbol"),
     )
 
 
@@ -3428,7 +3293,7 @@ def _change_summaries(diff: Mapping[str, Any], *, market: str) -> list[str]:
         action = change.get("action") if isinstance(change.get("action"), Mapping) else {}
         family = _lower(action.get("strategy_family"))
         action_type = _lower(action.get("action_type"))
-        candidate_action = action_type in {"open_candidate", "open_combo_yield"}
+        candidate_action = action_type == "open_candidate"
         group = _candidate_change_group(change_type, candidate_action=candidate_action)
         if change_type == "candidate_event_date_changed":
             summary = _event_change_summary(change, market=market)
@@ -3562,16 +3427,7 @@ def _change_contract_label(action: Mapping[str, Any], *, market: str) -> str:
 
 
 def _candidate_change_label(action: Mapping[str, Any], *, market: str) -> str:
-    if _lower(action.get("strategy_family")) != "combo_yield":
-        return _change_contract_label(action, market=market)
-    symbol = _upper(action.get("symbol"))
-    contract = _human_contract(
-        expiration=action.get("expiration"),
-        strike=action.get("strike"),
-        option_type="put",
-        market=market,
-    )
-    return f"{symbol} 组合增强（{contract}）" if symbol and contract != "合约信息不完整" else symbol
+    return _change_contract_label(action, market=market)
 
 
 def _event_label(event: Mapping[str, Any]) -> str:
@@ -3602,18 +3458,9 @@ def _event_expiry_relation_text(
 ) -> str:
     relations = risk.get("expiration_relations") if isinstance(risk.get("expiration_relations"), Mapping) else {}
     prefix = "现在" if current else ""
-    if family != "combo_yield":
-        relation = relations.get("contract") if isinstance(relations.get("contract"), Mapping) else {}
-        option = "Put" if family == "sell_put" else ("Call" if family == "covered_call" else "期权")
-        return _one_expiry_relation(relation.get("relation"), label=option, prefix=prefix)
-
-    parts = []
-    for key, label in (("put", "Put"), ("call", "Call")):
-        relation = relations.get(key) if isinstance(relations.get(key), Mapping) else {}
-        text = _one_expiry_relation(relation.get("relation"), label=label, prefix="")
-        if text:
-            parts.append(text)
-    return prefix + "、".join(parts) if parts else ""
+    relation = relations.get("contract") if isinstance(relations.get("contract"), Mapping) else {}
+    option = "Put" if family == "sell_put" else ("Call" if family == "covered_call" else "期权")
+    return _one_expiry_relation(relation.get("relation"), label=option, prefix=prefix)
 
 
 def _one_expiry_relation(value: Any, *, label: str, prefix: str) -> str:
@@ -3807,7 +3654,6 @@ def _candidate_alert_brief(
     candidates: dict[str, list[Mapping[str, Any]]] = {
         "sell_put": [],
         "covered_call": [],
-        "combo_yield": [],
     }
     for item in shown:
         family = _lower(item.get("strategy_family"))

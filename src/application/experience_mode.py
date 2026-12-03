@@ -151,8 +151,6 @@ def render_experience_report(
 
     labels = {
         "opening": "CSP / CC",
-        "sp_lc": "Combo Yield SP+LC",
-        "cc_lp": "Combo Yield CC+LP",
     }
     status_lines = [
         f"- 正式状态（{label_text}）：{clean((owner_statuses or {}).get(owner))}"

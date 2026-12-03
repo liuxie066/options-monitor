@@ -128,11 +128,6 @@ def test_projection_runtime_facade_modes_are_fully_inventoried() -> None:
                 "'forced_full'",
             ): 1,
             (
-                "src/application/ledger/combo_reconciliation.py",
-                "supersede_post_trade_combo_pair>_run",
-                "'forced_full'",
-            ): 1,
-            (
                 "src/application/ledger/interventions.py",
                 "persist_manual_void_event>_run",
                 "'forced_full'",
@@ -181,11 +176,6 @@ def test_projection_runtime_facade_modes_are_fully_inventoried() -> None:
                 "src/application/ledger/writer_trade_events.py",
                 "persist_trade_event_object>_run",
                 "_projection_mode_for_events(storage_events)",
-            ): 1,
-            (
-                "src/application/ledger/writer_trade_events.py",
-                "persist_trade_event_with_combo_identity>_run",
-                "'forced_full'",
             ): 1,
             (
                 "src/application/ledger/writer_trade_events.py",
@@ -240,11 +230,6 @@ def test_full_projection_calls_are_explicitly_classified() -> None:
             (
                 "src/application/ledger/bootstrap.py",
                 "materialize_bootstrap_events>_run",
-                "project_stored_trade_events_to_position_lots",
-            ): 1,
-            (
-                "src/application/ledger/combo_reconciliation.py",
-                "supersede_post_trade_combo_pair>_run",
                 "project_stored_trade_events_to_position_lots",
             ): 1,
                 (
@@ -314,11 +299,6 @@ def test_full_projection_calls_are_explicitly_classified() -> None:
             (
                 "src/application/ledger/queries.py",
                 "project_trade_event_log",
-                "project_stored_trade_events_to_position_lots",
-            ): 1,
-            (
-                "src/application/ledger/writer_trade_events.py",
-                "adopt_existing_combo_identity_atomically>_run",
                 "project_stored_trade_events_to_position_lots",
             ): 1,
         }

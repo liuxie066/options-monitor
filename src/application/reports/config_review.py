@@ -266,8 +266,6 @@ def _symbol_payload(
     use = _use_list(symbol_cfg.get("use"), f"{config_path.name}:{raw_symbol}.use", errors)
     put_section = _section(symbol_cfg, "sell_put", f"{raw_symbol}.sell_put", errors)
     call_section = _section(symbol_cfg, "sell_call", f"{raw_symbol}.sell_call", errors)
-    combo_section = _section(symbol_cfg, "combo_yield", f"{raw_symbol}.combo_yield", errors)
-    combo_call = _section(combo_section or {}, "call", f"{raw_symbol}.combo_yield.call", errors) if combo_section else None
 
     put = _side_payload(
         put_section,
@@ -280,13 +278,6 @@ def _symbol_payload(
         f"{raw_symbol}.sell_call",
         errors,
         defaults=_side_defaults(symbol_defaults, "sell_call"),
-    )
-    combo = _combo_payload(
-        combo_section,
-        combo_call,
-        f"{raw_symbol}.combo_yield",
-        errors,
-        defaults=symbol_defaults.get("combo_yield") if isinstance(symbol_defaults.get("combo_yield"), dict) else {},
     )
     if errors:
         raise AgentToolError(
@@ -308,7 +299,7 @@ def _symbol_payload(
     )
     distances: list[dict[str, Any]] = []
     if price is not None:
-        distances.extend(_distance_entries(put=put, call=call, combo=combo, price=float(price["value"])))
+        distances.extend(_distance_entries(put=put, call=call, price=float(price["value"])))
     return {
         "symbol": raw_symbol,
         "canonical_symbol": key,
@@ -318,7 +309,6 @@ def _symbol_payload(
         "strategies": {
             "sell_put": put,
             "sell_call": call,
-            "combo_yield": combo,
         },
         "distances": distances,
     }
@@ -361,49 +351,6 @@ def _side_payload(
     }
 
 
-def _combo_payload(
-    section: dict[str, Any] | None,
-    call_section: dict[str, Any] | None,
-    path: str,
-    errors: list[str],
-    *,
-    defaults: dict[str, Any],
-) -> dict[str, Any]:
-    if section is None:
-        return {
-            "configured": False,
-            "enabled": None,
-            "enabled_source": "unset",
-            "call_min_strike": None,
-            "call_max_strike": None,
-            "min_dte": None,
-            "max_dte": None,
-            "dte_source": "unset",
-        }
-    call_defaults = defaults.get("call") if isinstance(defaults.get("call"), dict) else {}
-    enabled, enabled_source = _resolve_field(section, defaults, "enabled", f"{path}.enabled", errors, kind="bool")
-    min_dte, dte_source = _resolve_field(section, defaults, "min_dte", f"{path}.min_dte", errors, kind="int")
-    max_dte, max_dte_source = _resolve_field(section, defaults, "max_dte", f"{path}.max_dte", errors, kind="int")
-    if max_dte_source == "market_default":
-        dte_source = "market_default"
-    call_min_strike, _ = _resolve_field(
-        call_section or {}, call_defaults, "min_strike", f"{path}.call.min_strike", errors, kind="number"
-    )
-    call_max_strike, _ = _resolve_field(
-        call_section or {}, call_defaults, "max_strike", f"{path}.call.max_strike", errors, kind="number"
-    )
-    return {
-        "configured": True,
-        "enabled": enabled,
-        "enabled_source": enabled_source,
-        "call_min_strike": call_min_strike,
-        "call_max_strike": call_max_strike,
-        "min_dte": min_dte,
-        "max_dte": max_dte,
-        "dte_source": dte_source,
-    }
-
-
 def _side_defaults(symbol_defaults: dict[str, Any], side: str) -> dict[str, Any]:
     value = symbol_defaults.get(side)
     return value if isinstance(value, dict) else {}
@@ -413,7 +360,6 @@ def _distance_entries(
     *,
     put: dict[str, Any],
     call: dict[str, Any],
-    combo: dict[str, Any],
     price: float,
 ) -> list[dict[str, Any]]:
     entries: list[dict[str, Any]] = []
@@ -437,16 +383,6 @@ def _distance_entries(
             value=float(value),
             price=price,
             binding=binding,
-        ))
-    for boundary_key, label in (("call_min_strike", "Combo 看涨下限"), ("call_max_strike", "Combo 看涨上限")):
-        value = combo.get(boundary_key)
-        if value is None or value <= 0:
-            continue
-        entries.append(_distance_entry(
-            path=f"combo_yield.call.{boundary_key.removeprefix('call_')}",
-            label=label,
-            value=float(value),
-            price=price,
         ))
     return entries
 
@@ -477,14 +413,6 @@ def _assess_boundaries(rows: list[dict[str, Any]], *, evidence: dict[str, Any], 
                         market=row["market"], symbol=row["canonical_symbol"], path=f"{side}.{field}", value=float(value),
                         enabled=policy.get("enabled") is not False, price=row["price"], evidence=evidence, now=now,
                     ))
-        combo = strategies["combo_yield"]
-        for field in ("min_strike", "max_strike"):
-            value = combo.get(f"call_{field}")
-            if value is not None and value > 0:
-                assessments.append(assess_boundary(
-                    market=row["market"], symbol=row["canonical_symbol"], path=f"combo_yield.call.{field}", value=float(value),
-                    enabled=combo.get("enabled") is True, price=row["price"], evidence=evidence, now=now,
-                ))
     return assessments
 
 
@@ -549,7 +477,6 @@ def _summary(
     price_rows = [row for row in rows if row.get("price")]
     put_cap = [row for row in rows if (row["strategies"]["sell_put"].get("max_strike")) is not None]
     call_floor = [row for row in rows if (row["strategies"]["sell_call"].get("min_strike")) is not None]
-    combo_enabled = [row for row in rows if row["strategies"]["combo_yield"].get("enabled") is True]
     put_config_bound = [
         row["symbol"]
         for row in price_rows
@@ -583,7 +510,6 @@ def _summary(
         "price_observed_at_utc": snapshot.observed_at_utc,
         "put_cap_configured": len(put_cap),
         "call_floor_configured": len(call_floor),
-        "combo_enabled": len(combo_enabled),
         "put_config_bound": put_config_bound,
         "put_spot_bound": put_spot_bound,
         "call_config_bound": call_config_bound,
@@ -633,7 +559,6 @@ def _render_markdown(
             f"- 现价覆盖：{summary['price_available']}/{summary['symbol_count']}；缺失 {summary['price_missing']}",
             f"- 卖出看跌上限已配置：{summary['put_cap_configured']} 个标的",
             f"- 卖出看涨下限已配置：{summary['call_floor_configured']} 个标的",
-            f"- Combo Yield 已启用：{summary['combo_enabled']} 个标的",
         ]
     )
     if summary["put_config_bound"]:
@@ -648,8 +573,8 @@ def _render_markdown(
 
     for market in markets:
         lines.extend([f"## {'港股' if market['market'] == 'HK' else '美股'}（{market['market']}）", ""])
-        lines.append("| 标的 | 现价 | 卖出看跌上限 | 现价相对上限 | 卖出看涨下限 | 现价相对下限 | Combo Yield |")
-        lines.append("|---|---|---|---|---|---|---|")
+        lines.append("| 标的 | 现价 | 卖出看跌上限 | 现价相对上限 | 卖出看涨下限 | 现价相对下限 |")
+        lines.append("|---|---|---|---|---|---|")
         for row in market["symbols"]:
             lines.append(_table_row(row))
         lines.append("")
@@ -664,7 +589,6 @@ def _render_markdown(
 def _table_row(row: dict[str, Any]) -> str:
     put = row["strategies"]["sell_put"]
     call = row["strategies"]["sell_call"]
-    combo = row["strategies"]["combo_yield"]
     price = row.get("price")
     put_distance = _distance_for(row, "sell_put.max_strike")
     call_distance = _distance_for(row, "sell_call.min_strike")
@@ -676,7 +600,6 @@ def _table_row(row: dict[str, Any]) -> str:
             _distance_cell(put_distance) if price else "—",
             _boundary_cell(call, "min_strike"),
             _distance_cell(call_distance) if price else "—",
-            _enabled_cell(combo),
         ]
     ) + " |"
 
@@ -740,16 +663,6 @@ def _detail_lines(row: dict[str, Any]) -> list[str]:
             f"DTE {_dte_label(side)}",
         ]
         lines.append(f"- {label}（{_state_text(side)}）：" + "；".join(parts))
-    combo = row["strategies"]["combo_yield"]
-    if not combo.get("configured"):
-        lines.append("- Combo Yield：未配置")
-    else:
-        parts = [
-            _boundary_text(row, "combo_yield.call.min_strike", "看涨下限", combo.get("call_min_strike")),
-            _boundary_text(row, "combo_yield.call.max_strike", "看涨上限", combo.get("call_max_strike")),
-            f"DTE {_dte_label(combo)}",
-        ]
-        lines.append(f"- Combo Yield（{_state_text(combo)}）：" + "；".join(parts))
     return lines
 
 

@@ -72,7 +72,6 @@ from src.application.tick_run_workspace import (
     load_published_account_run_config,
     read_account_run_state_bytes_safely,
 )
-from src.application.combo_yield_config import resolve_combo_yield_cfg
 
 
 CANDIDATE_EVIDENCE_CLASSIFICATION_SCHEMA = "candidate_evidence_compatibility.v1"
@@ -1420,9 +1419,12 @@ def _legacy_expected_owners(
                 raise CandidateEvidenceHistoryError(f"legacy Combo symbol is absent from immutable config: {symbol}")
             if "combo_yield" not in symbol_cfg and isinstance(symbol_cfg.get("yield_enhancement"), dict):
                 symbol_cfg = {**symbol_cfg, "combo_yield": dict(symbol_cfg["yield_enhancement"])}
-            combo_cfg = resolve_combo_yield_cfg(symbol_cfg)
-            variant = str(combo_cfg.get("variant") or "").strip().lower()
-            if not combo_cfg or not bool(combo_cfg.get("enabled")) or variant not in {"sp_lc", "cc_lp"}:
+            raw_combo = symbol_cfg.get("combo_yield")
+            if not isinstance(raw_combo, dict):
+                raise CandidateEvidenceHistoryError(f"legacy Combo variant cannot be resolved: {symbol}")
+            raw_variant = raw_combo["variant"] if "variant" in raw_combo else "sp_lc"
+            variant = str(raw_variant or "").strip().lower()
+            if not bool(raw_combo.get("enabled")) or variant not in {"sp_lc", "cc_lp"}:
                 raise CandidateEvidenceHistoryError(f"legacy Combo variant cannot be resolved: {symbol}")
             owner = variant
         out[(symbol, family)] = owner

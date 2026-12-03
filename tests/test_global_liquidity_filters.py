@@ -506,7 +506,7 @@ def test_validate_config_rejects_combo_yield_strategy_mode() -> None:
 
     msg = _reject(cfg)
     assert '[CONFIG_ERROR]' in msg
-    assert 'combo_yield is isolated from sell_put.strategy' in msg
+    assert 'combo_yield has been retired' in msg
 
 
 def test_validate_config_rejects_decimal_close_advice_max_items_per_account() -> None:

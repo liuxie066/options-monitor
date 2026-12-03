@@ -14,7 +14,7 @@ from src.application.ledger.repository import SQLiteOptionPositionsRepository
 from src.application.ledger.writer import persist_trade_event_objects_atomically
 from src.application.trades.auto_intake import _process_payload
 from src.application.trades import attribution
-from src.application.trades.attribution import build_trade_attribution_view, read_attribution_combo_evidence, apply_trade_attribution
+from src.application.trades.attribution import build_trade_attribution_view, apply_trade_attribution
 from src.application.ledger.api import read_trade_attribution_snapshot
 from src.application.wheel.config import resolve_wheel_activation_descriptor
 
@@ -85,8 +85,7 @@ def test_meituan_five_covered_branches_enter_pending_via_trade_ingress(tmp_path,
     call_event = next(e for e in repo.list_trade_events() if e["event_type"] == "open" and e["option_type"] == "call")
     assert call_event["lot_id"] is None
     rows = read_trade_attribution_snapshot(repo, account="lx", market="hk")
-    evidence = read_attribution_combo_evidence(rows, account="lx", runtime_root=tmp_path, now_ms=_ms("2026-10-01T00:00:00Z"))
-    view = build_trade_attribution_view(rows, config=config, account="lx", market="hk", now_ms=_ms("2026-10-01T00:00:00Z"), combo_evidence=evidence)
+    view = build_trade_attribution_view(rows, config=config, account="lx", market="hk", now_ms=_ms("2026-10-01T00:00:00Z"))
     call = next(r for r in view["rows"] if r["contract_key"]["option_type"] == "call")
     assert "attribution_result" in result, (result.get("attribution_error"),
         {key: call.get(key) for key in ("execution_key", "contracts_open", "status", "reason_codes", "candidate_ids")})
@@ -100,10 +99,10 @@ def test_meituan_five_covered_branches_enter_pending_via_trade_ingress(tmp_path,
         market="HK", now_ms=_ms("2026-10-01T00:00:00Z"))
     assert read_error is None and len(pending) == 1
     assert pending[0]["execution_key"] == result["attribution_result"]["execution_key"]
-    assert "归属证据核对｜1 笔" in _attribution_review_lines({"attribution_pending": pending})[0]
+    assert "归属待确认｜1 笔" in _attribution_review_lines({"attribution_pending": pending})[0]
     missing_config = {**config, "account_settings": {}}
     unavailable = build_trade_attribution_view(rows, config=missing_config, account="lx", market="hk",
-        now_ms=_ms("2026-10-01T00:00:00Z"), combo_evidence=evidence)
+        now_ms=_ms("2026-10-01T00:00:00Z"))
     blocked_call = next(row for row in unavailable["rows"] if row["contract_key"]["option_type"] == "call")
     assert blocked_call["selected_candidate_id"] is None
     assert "configured_physical_account_mismatch" in blocked_call["reason_codes"]
@@ -177,31 +176,6 @@ def test_historical_futu_assignment_inherits_exact_source_account():
         "broker_id": "futu", "external_account_id": "1001", "environment": "REAL"}
     rows["trade_events"][0]["raw_payload"]["futu_account_id"] = "other"
     assert _branch_account_ref(branch, rows) is None
-
-
-def test_manual_preview_reads_combo_evidence_for_target_date_only(tmp_path, monkeypatch):
-    repo, config, _intake = _meituan_repo(tmp_path)
-    rows = read_trade_attribution_snapshot(repo, account="lx", market="hk")
-    call = next(row for row in rows["trade_events"] if row["event_type"] == "open"
-                and row["option_type"] == "call")
-    checked = []
-    def read_dates(**kwargs):
-        checked.extend(kwargs["market_trading_dates"])
-        return {day: {"available": True, "complete": True, "delivery_available": True,
-                      "reason": "ok", "exposures": []} for day in kwargs["market_trading_dates"]}
-    monkeypatch.setattr(attribution, "read_combo_candidate_exposures_batch", read_dates)
-    evidence = read_attribution_combo_evidence(rows, account="lx", runtime_root=tmp_path,
-        now_ms=_ms("2026-10-01T00:00:00Z"), focus_open_event_id=call["event_id"])
-    assert evidence["complete"] is True and len(checked) == 1
-    assert checked == ["2026-09-27"]
-    all_evidence = read_attribution_combo_evidence(rows, account="lx", runtime_root=tmp_path,
-        now_ms=_ms("2026-10-01T00:00:00Z"))
-    assert len(checked) > 1
-    args = dict(rows=rows, config=config, account="lx", market="hk", now_ms=_ms("2026-10-01T00:00:00Z"))
-    focused = build_trade_attribution_view(**args, combo_evidence=evidence)
-    all_dates = build_trade_attribution_view(**args, combo_evidence=all_evidence)
-    assert next(row for row in focused["rows"] if row["open_event_id"] == call["event_id"])["input_hash"] == next(
-        row for row in all_dates["rows"] if row["open_event_id"] == call["event_id"])["input_hash"]
 
 
 def test_three_contract_fill_can_be_confirmed_across_three_stock_branches(tmp_path, monkeypatch):
@@ -671,33 +645,14 @@ def test_exact_execution_read_focuses_evidence_with_complete_ledger(tmp_path, mo
         repo, config, {'runtime_root': str(tmp_path)}, {}))
     monkeypatch.setattr('src.application.wheel.capacity.observe_trade_attribution_capacity', lambda **_: {})
     monkeypatch.setattr(attribution.time, 'time', lambda: _ms('2026-10-01T00:00:00Z') / 1000)
-    original = attribution.read_attribution_combo_evidence
-    observed = []
-    def evidence(rows, **kwargs):
-        observed.append((len(rows['trade_events']), kwargs.get('focus_open_event_id')))
-        return original(rows, **kwargs)
-    monkeypatch.setattr(attribution, 'read_attribution_combo_evidence', evidence)
     all_rows, _, _ = attribution.trade_attribution_read({'config_key': 'hk', 'account': 'lx', 'prepare_confirmation': prepare})
     selected, _, _ = attribution.trade_attribution_read({'config_key': 'hk', 'account': 'lx',
         'execution_key': execution, 'prepare_confirmation': prepare})
     assert selected['rows'] == [row for row in all_rows['rows'] if row['execution_key'] == execution]
-    assert observed[0][0] == observed[1][0] and observed[0][1] is None
-    assert observed[1][1] == selected['rows'][0]['open_event_id']
     unknown, _, _ = attribution.trade_attribution_read({'config_key': 'hk', 'account': 'lx', 'execution_key': 'unknown'})
     assert unknown['rows'] == []
     context = attribution.read_trade_attribution_context(repo, config=config, account='lx', runtime_root=tmp_path)
-    assert set(context) == {'config', 'market', 'combo_evidence', 'capacity_observation', 'combo_mode'}
-
-
-def test_ingress_receipt_focuses_known_execution(tmp_path, monkeypatch):
-    original = attribution.read_attribution_combo_evidence
-    focused = []
-    def evidence(rows, **kwargs):
-        focused.append(kwargs.get('focus_open_event_id'))
-        return original(rows, **kwargs)
-    monkeypatch.setattr(attribution, 'read_attribution_combo_evidence', evidence)
-    _repo, _config, receipt = _meituan_repo(tmp_path)
-    assert focused == [receipt['attribution_result']['open_event_id']]
+    assert set(context) == {'config', 'market', 'capacity_observation'}
 
 
 def test_brief_attribution_keeps_later_void_during_fill_time_replay(tmp_path):

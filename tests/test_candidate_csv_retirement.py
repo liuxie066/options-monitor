@@ -63,15 +63,9 @@ def test_legacy_candidate_metadata_classifiers_never_parse_csv_bytes() -> None:
 
 
 def test_candidate_producers_have_no_csv_output_adapter_parameters() -> None:
-    from src.application.cc_lp_steps import run_cc_lp_scan
-    from src.application.combo_yield_steps import (
-        run_cc_lp_variant,
-        run_combo_yield_scan_and_summarize,
-    )
     from src.application.scan_sell_call import run_sell_call_scan
     from src.application.scan_sell_put import run_sell_put_scan
     from src.application.sell_call_steps import run_sell_call_scan_and_summarize
-    from src.application.sell_put_call_helper import find_sell_put_combo_yield_pairs
     from src.application.sell_put_cash import enrich_sell_put_candidates_with_cash
     from src.application.sell_put_steps import run_sell_put_scan_and_summarize
 
@@ -86,14 +80,6 @@ def test_candidate_producers_have_no_csv_output_adapter_parameters() -> None:
             "yield_enhancement_sell_put_cfg",
         },
         run_sell_call_scan_and_summarize: {"base", "report_dir", "symbol_lower"},
-        run_combo_yield_scan_and_summarize: {
-            "sell_put_labeled_path",
-            "label_put_candidates_fn",
-            "attach_calls_fn",
-        },
-        run_cc_lp_variant: {"report_dir", "output", "output_path"},
-        run_cc_lp_scan: {"report_dir", "output", "output_path"},
-        find_sell_put_combo_yield_pairs: {"output", "output_path"},
         enrich_sell_put_candidates_with_cash: {"out_path", "output", "output_path"},
     }
     for callable_obj, forbidden in forbidden_by_callable.items():
@@ -147,7 +133,7 @@ def test_combo_output_mode_exists_only_as_a_targeted_validation_error() -> None:
     for path in (ROOT / "src" / "application").rglob("*.py"):
         if "output_mode" in path.read_text(encoding="utf-8"):
             matches.append(path.relative_to(ROOT).as_posix())
-    assert matches == ["src/application/config_validator.py"]
+    assert matches == []
 
 
 def test_allow_stale_config_cannot_revive_removed_combo_output_mode() -> None:
@@ -161,7 +147,7 @@ def test_allow_stale_config_cannot_revive_removed_combo_output_mode() -> None:
         "sell_call": {"enabled": False},
         "combo_yield": {"enabled": True, "output_mode": "separate"},
     }
-    with pytest.raises(SystemExit, match="output_mode has been removed"):
+    with pytest.raises(SystemExit, match="combo_yield has been retired"):
         validate_resolved_watchlist_item_runtime_config(resolved)
 
 

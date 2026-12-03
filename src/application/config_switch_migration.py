@@ -14,6 +14,124 @@ from src.application.config_features import publish_feature_document
 from src.application.config_yaml import default_yaml_config_path, load_yaml_config_file
 
 
+def _is_strict_inert_combo_yield(value: Any) -> bool:
+    if isinstance(value, bool):
+        return value is False
+    if isinstance(value, dict):
+        return (
+            "enabled" in value
+            and isinstance(value["enabled"], bool)
+            and value["enabled"] is False
+        )
+    return False
+
+
+def _is_strict_off_mode(value: Any) -> bool:
+    if isinstance(value, bool):
+        return value is False
+    if isinstance(value, str):
+        return value.strip().lower() == "off"
+    return False
+
+
+def _combo_yield_containers(doc: dict[str, Any]) -> list[tuple[dict[str, Any], str]]:
+    containers: list[tuple[dict[str, Any], str]] = []
+    root_defaults = doc.get("symbol_defaults")
+    if isinstance(root_defaults, dict):
+        containers.append((root_defaults, "symbol_defaults"))
+    root_templates = doc.get("templates")
+    if isinstance(root_templates, dict):
+        for name, profile in root_templates.items():
+            if isinstance(profile, dict):
+                containers.append((profile, f"templates.{name}"))
+    markets = doc.get("markets")
+    if isinstance(markets, dict):
+        for market, market_cfg in markets.items():
+            if not isinstance(market_cfg, dict):
+                continue
+            market_defaults = market_cfg.get("symbol_defaults")
+            if isinstance(market_defaults, dict):
+                containers.append((market_defaults, f"markets.{market}.symbol_defaults"))
+            market_templates = market_cfg.get("templates")
+            if isinstance(market_templates, dict):
+                for name, profile in market_templates.items():
+                    if isinstance(profile, dict):
+                        containers.append((profile, f"markets.{market}.templates.{name}"))
+            overrides = market_cfg.get("overrides")
+            if isinstance(overrides, dict):
+                for symbol, override_cfg in overrides.items():
+                    if isinstance(override_cfg, dict):
+                        containers.append((override_cfg, f"markets.{market}.overrides.{symbol}"))
+    return containers
+
+
+def _validate_raw_retired_combo_fields(source: dict[str, Any], *, known_accounts: set[str]) -> None:
+    """Validate all retired combo_yield and trade_intake.combo_reconciliation fields on the raw source before any removal."""
+    for container, path in _combo_yield_containers(source):
+        if "combo_yield" in container and not _is_strict_inert_combo_yield(container["combo_yield"]):
+            raise AgentToolError(
+                code="CONFIG_MIGRATION_CONFLICT",
+                message=f"{path}.combo_yield has an active or invalid legacy value; remove or review it explicitly",
+            )
+    if "trade_intake" in source:
+        trade_intake = source["trade_intake"]
+        if not isinstance(trade_intake, dict):
+            raise AgentToolError(code="CONFIG_ERROR", message="trade_intake must be an object")
+        if "combo_reconciliation" in trade_intake:
+            combo = trade_intake["combo_reconciliation"]
+            if not isinstance(combo, dict):
+                raise AgentToolError(
+                    code="CONFIG_MIGRATION_CONFLICT",
+                    message="trade_intake.combo_reconciliation must be an object",
+                )
+            unknown_keys = sorted(set(combo) - {"accounts", "default_mode"})
+            if unknown_keys:
+                raise AgentToolError(
+                    code="CONFIG_MIGRATION_CONFLICT",
+                    message=(
+                        "trade_intake.combo_reconciliation has unsupported keys: "
+                        + ", ".join(unknown_keys)
+                    ),
+                )
+            if "default_mode" in combo and not _is_strict_off_mode(combo["default_mode"]):
+                raise AgentToolError(
+                    code="CONFIG_MIGRATION_CONFLICT",
+                    message="trade_intake.combo_reconciliation.default_mode has an unrecognized legacy value",
+                )
+            if "accounts" in combo:
+                accounts_raw = combo["accounts"]
+                if not isinstance(accounts_raw, dict):
+                    raise AgentToolError(
+                        code="CONFIG_MIGRATION_CONFLICT",
+                        message="trade_intake.combo_reconciliation.accounts must be an object",
+                    )
+                for raw_account, raw_mode in accounts_raw.items():
+                    if not isinstance(raw_account, str):
+                        raise AgentToolError(
+                            code="CONFIG_MIGRATION_CONFLICT",
+                            message="trade_intake.combo_reconciliation account labels must be lowercase",
+                        )
+                    account = raw_account.strip().lower()
+                    if not account or account != raw_account.strip():
+                        raise AgentToolError(
+                            code="CONFIG_MIGRATION_CONFLICT",
+                            message="trade_intake.combo_reconciliation account labels must be lowercase",
+                        )
+                    if account not in known_accounts:
+                        raise AgentToolError(
+                            code="CONFIG_MIGRATION_CONFLICT",
+                            message=f"trade_intake.combo_reconciliation.accounts.{account} is not a configured account",
+                        )
+                    if not _is_strict_off_mode(raw_mode):
+                        raise AgentToolError(
+                            code="CONFIG_MIGRATION_CONFLICT",
+                            message=(
+                                f"trade_intake.combo_reconciliation.accounts.{account} "
+                                "has an unrecognized or active legacy value"
+                            ),
+                        )
+
+
 def migrate_switch_document(source: dict[str, Any]) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     doc = deepcopy(source)
     changes: list[dict[str, Any]] = []
@@ -32,6 +150,10 @@ def migrate_switch_document(source: dict[str, Any]) -> tuple[dict[str, Any], lis
             raise AgentToolError(code="CONFIG_MIGRATION_CONFLICT", message=f"{path} has an unrecognized legacy value")
         del parent[key]
         changes.append({"path": path, "before": value, "action": "remove_inert_field"})
+
+    accounts = section(doc, "accounts", "accounts")
+    known_accounts = {str(account).strip() for account in accounts if isinstance(account, str) and str(account).strip()}
+    _validate_raw_retired_combo_fields(source, known_accounts=known_accounts)
 
     if "assistant" in doc:
         if "bot" in doc:
@@ -58,13 +180,25 @@ def migrate_switch_document(source: dict[str, Any]) -> tuple[dict[str, Any], lis
                         "enabled_after": enabled})
         del doc["assistant"]
         doc["bot"] = unified
-    accounts = section(doc, "accounts", "accounts")
     for account, value in accounts.items():
         if isinstance(value, dict) and "holdings_account" in value:
             raise AgentToolError(code="CONFIG_MIGRATION_CONFLICT", message=f"accounts.{account}.holdings_account is retired; verify account identity and remove it explicitly")
     trade_intake = section(doc, "trade_intake", "trade_intake")
-    combo = section(trade_intake, "combo_reconciliation", "trade_intake.combo_reconciliation")
-    remove(combo, "default_mode", "trade_intake.combo_reconciliation.default_mode", lambda v: v == "off" or v is False)
+    if "combo_reconciliation" in trade_intake:
+        before_combo_recon = trade_intake.pop("combo_reconciliation")
+        changes.append({
+            "path": "trade_intake.combo_reconciliation",
+            "before": before_combo_recon,
+            "action": "remove_inert_field",
+        })
+    for container, path in _combo_yield_containers(doc):
+        if "combo_yield" in container:
+            before_combo_yield = container.pop("combo_yield")
+            changes.append({
+                "path": f"{path}.combo_yield",
+                "before": before_combo_yield,
+                "action": "remove_inert_field",
+            })
     markets = section(doc, "markets", "markets")
     scopes = [("", doc)] + [(f"markets.{market}.", value) for market, value in markets.items() if isinstance(value, dict)]
     for prefix, scope in scopes:

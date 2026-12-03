@@ -180,7 +180,7 @@ def _assert_projection_parity(brief, row, *, family):
     return risk
 
 
-@pytest.mark.parametrize("family", ["covered_call", "combo_yield", "wheel"])
+@pytest.mark.parametrize("family", ["covered_call", "wheel"])
 def test_shared_service_callers_remove_comparable_event(tmp_path, family):
     before_row = _annotated(tmp_path / "before")
     after_row = _annotated(tmp_path / "after", event=None)
@@ -309,14 +309,8 @@ def test_integer_window_has_one_comparable_identity(tmp_path, window):
 def test_labelled_expiry_and_family_isolation(tmp_path):
     row = _annotated(tmp_path, event=None)
     chains = {_risk(row, family=family)["evidence_chain_id"] for family in ("sell_put", "covered_call", "wheel")}
-    combo = {**row, "put_expiration": EXPIRY, "call_expiration": EXPIRY}
-    chain = _risk(combo, family="combo_yield")["evidence_chain_id"]
-    assert chain and chain not in chains and len(chains) == 3
-    for changes in ({"call_expiration": None}, {"put_expiration": None},
-                    {"call_expiration": "2026-09-18"}, {"call_expiration": "20260821"}):
-        risk = _risk({**combo, **changes}, family="combo_yield")
-        assert risk["user_state"] == "confirmed_none"
-        assert risk["evidence_chain_id"] == ""
+    assert len(chains) == 3 and all(chains)
+    assert _risk(row, family="combo_yield")["evidence_chain_id"] == ""
     assert _risk(row, family="unsupported")["evidence_chain_id"] == ""
 
 
@@ -378,7 +372,7 @@ def test_invalid_market_date_and_legacy_first_pair_are_conservative(tmp_path):
     assert diff_daily_decision_briefs(before, after)["changes"] == []
 
 
-@pytest.mark.parametrize("family", ["sell_put", "covered_call", "combo_yield", "wheel"])
+@pytest.mark.parametrize("family", ["sell_put", "covered_call", "wheel"])
 def test_planning_history_does_not_restore_candidates_or_hide_comparable_removal(tmp_path, family):
     from src.application.daily_decision_brief_repository import (
         persist_daily_decision_brief_success, record_daily_decision_brief_candidates,

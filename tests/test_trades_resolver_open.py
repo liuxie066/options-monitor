@@ -161,7 +161,7 @@ def test_explicit_buy_call_with_companion_put_is_independent_open() -> None:
     assert "strategy" not in fields
     assert "leg_role" not in fields
     assert "strategy_group_id" not in fields
-    assert result.diagnostics["combo_yield_enrichment"]["decision"] == "defer_to_post_trade_reconciliation"
+    assert "combo_yield_enrichment" not in result.diagnostics
 
 
 def test_independent_hk_call_open_still_canonicalizes_symbol_alias() -> None:
@@ -454,8 +454,7 @@ def test_combo_yield_without_pair_intent_records_independent_long_call() -> None
     assert fields["side"] == "long"
     assert "strategy_group_id" not in fields
     assert "strategy" not in fields
-    assert result.diagnostics["combo_yield_enrichment"]["decision"] == "defer_to_post_trade_reconciliation"
-    assert result.diagnostics["combo_yield_enrichment"]["combination_relation_pending"] is True
+    assert "combo_yield_enrichment" not in result.diagnostics
 
 
 def test_combo_yield_explicit_pair_intent_records_independent_lots(tmp_path: Path) -> None:
@@ -516,14 +515,8 @@ def test_combo_yield_explicit_pair_intent_records_independent_lots(tmp_path: Pat
         assert "yield_enhancement_mode" not in event["raw_payload"]
         assert "fields" not in event["raw_payload"]
         assert "yield_enhancement_mode" not in event["raw_payload"]["strategy_snapshot"]
-    put_enrichment = put_result.diagnostics["combo_yield_enrichment"]
-    assert put_enrichment["decision"] == "explicit_pair_intent_structure_unsupported"
-    assert put_enrichment["pair_intent_id"] == "intent-pdd-20260717-1"
-    assert put_enrichment["combination_relation_pending"] is True
-    call_enrichment = call_result.diagnostics["combo_yield_enrichment"]
-    assert call_enrichment["decision"] == "explicit_pair_intent_structure_unsupported"
-    assert call_enrichment["pair_intent_id"] == "intent-pdd-20260717-1"
-    assert call_enrichment["combination_relation_pending"] is True
+    assert "combo_yield_enrichment" not in put_result.diagnostics
+    assert "combo_yield_enrichment" not in call_result.diagnostics
 
 
 def test_combo_yield_pair_intent_from_strategy_snapshot_records_independent_open() -> None:
@@ -553,10 +546,7 @@ def test_combo_yield_pair_intent_from_strategy_snapshot_records_independent_open
     assert "leg_role" not in fields
     assert "strategy_group_id" not in fields
     assert fields["strategy_snapshot"] == snapshot
-    enrichment = result.diagnostics["combo_yield_enrichment"]
-    assert enrichment["decision"] == "explicit_pair_intent_structure_unsupported"
-    assert enrichment["pair_intent_id"] == "intent-from-snapshot"
-    assert enrichment["combination_relation_pending"] is True
+    assert "combo_yield_enrichment" not in result.diagnostics
 
 
 def test_combo_yield_explicit_pair_intent_preserves_incoming_relation_metadata() -> None:
@@ -609,7 +599,4 @@ def test_combo_yield_explicit_pair_intent_preserves_incoming_relation_metadata()
         },
         "strategy": "combo_yield",
     }
-    enrichment = result.diagnostics["combo_yield_enrichment"]
-    assert enrichment["decision"] == "explicit_pair_intent_structure_unsupported"
-    assert enrichment["pair_intent_id"] == "intent-authoritative"
-    assert enrichment["combination_relation_pending"] is True
+    assert "combo_yield_enrichment" not in result.diagnostics

@@ -253,8 +253,6 @@ def test_public_confirmation_read_hash_confirms_and_default_read_stays_local(tmp
     monkeypatch.setattr(ledger_attribution, "trade_attribution_capacity_check", trade_attribution_capacity_check)
     monkeypatch.setattr(attribution, "attribution_runtime", lambda **_: (repo, config,
         {"runtime_root": str(tmp_path), "config_path": str(tmp_path / "config.json")}, {}))
-    evidence = {"complete": True, "exposures": []}
-    monkeypatch.setattr(attribution, "read_attribution_combo_evidence", lambda *a, **kw: evidence)
     observations = []
     def observe(**kwargs):
         observations.append(kwargs)
@@ -310,8 +308,6 @@ def test_public_call_confirmation_rejects_insufficient_broker_shares_without_wri
     monkeypatch.setattr(ledger_attribution, "trade_attribution_capacity_check", trade_attribution_capacity_check)
     monkeypatch.setattr(attribution, "attribution_runtime", lambda **_: (repo, config,
         {"runtime_root": str(tmp_path), "config_path": str(tmp_path / "config.json")}, {}))
-    monkeypatch.setattr(attribution, "read_attribution_combo_evidence",
-        lambda *a, **kw: {"complete": True, "exposures": []})
     good = _call_capacity_observation()
     bad = deepcopy(good)
     stock = next(row for row in bad["portfolio"]["position_snapshot_input"]["rows"]
@@ -355,7 +351,6 @@ def test_confirmation_read_capacity_failure_stays_unavailable(tmp_path, monkeypa
     repo, config = _writable_call_scope(tmp_path, monkeypatch)
     monkeypatch.setattr(ledger_attribution, "trade_attribution_capacity_check", trade_attribution_capacity_check)
     monkeypatch.setattr(attribution, "attribution_runtime", lambda **_: (repo, config, {"runtime_root": str(tmp_path)}, {}))
-    monkeypatch.setattr(attribution, "read_attribution_combo_evidence", lambda *a, **kw: {"complete": True, "exposures": []})
     monkeypatch.setattr("src.application.wheel.capacity.observe_trade_attribution_capacity", lambda **_: {"error": "provider_timeout"})
     before = repo.list_trade_events()
     result, _, _ = attribution.trade_attribution_read({"account": "lx", "prepare_confirmation": True})
@@ -464,18 +459,40 @@ def test_attribution_accepts_historical_contract_key_with_position_key(tmp_path,
 
 
 def test_view_and_writer_keep_other_market_capacity_obligations(tmp_path, monkeypatch):
-    from dataclasses import replace
-    from domain.domain.ledger import ContractKey
-    from test_trades_combo_reconciliation import _open_events
+    from domain.domain.ledger import ContractKey, TradeEvent
     from src.application.ledger.writer import persist_trade_event_object
     from src.application.trades.attribution import apply_trade_attribution
     repo, config = _writable_call_scope(tmp_path, monkeypatch)
-    hk = replace(_open_events()[1], event_id="hk-put", lot_id="hk-put", event_time_ms=3000,
-        contract_key=ContractKey.from_values(broker="futu", account="lx", underlying_symbol="0700.HK",
-            option_type="put", strike=200, expiration_ymd="2026-12-18"), currency="HKD", multiplier=100)
-    execution = {**hk.raw_payload["execution_input"], "external_id_namespace": "futu.deal", "external_execution_id": "hk-put"}
-    persist_trade_event_object(repo, replace(hk, raw_payload={**hk.raw_payload, "execution_input": execution,
-        "execution_id": execution_identity_from_input(execution)}))
+    execution = {
+        "external_id_namespace": "futu.deal",
+        "external_execution_id": "hk-put",
+        "broker_account_ref": {"broker_id": "futu", "external_account_id": "1001", "environment": "REAL"},
+    }
+    hk = TradeEvent(
+        event_id="hk-put",
+        event_type="open",
+        event_time_ms=3000,
+        contract_key=ContractKey.from_values(
+            broker="futu",
+            account="lx",
+            underlying_symbol="0700.HK",
+            option_type="put",
+            strike=200,
+            expiration_ymd="2026-12-18",
+        ),
+        contracts=1,
+        price=2.0,
+        currency="HKD",
+        multiplier=100,
+        source="futu",
+        lot_id="hk-put",
+        raw_payload={
+            "side": "sell",
+            "execution_input": execution,
+            "execution_id": execution_identity_from_input(execution),
+        },
+    )
+    persist_trade_event_object(repo, hk)
     observed = []
 
     def capacity(**kwargs):
@@ -833,89 +850,6 @@ def test_provider_budget_terminates_its_worker(monkeypatch, tmp_path, cancel):
     assert {child.pid for child in multiprocessing.active_children()} <= existing
     if cancel:
         timer.join()
-
-
-def test_unavailable_historical_brief_does_not_poison_current_fill(tmp_path, monkeypatch):
-    from dataclasses import replace
-    from test_trades_combo_reconciliation import _open_events, BASE_TIME_MS
-    from domain.domain.ledger import TradeEvent
-    from src.application.ledger.repository import SQLiteOptionPositionsRepository
-    from src.application.ledger.writer import persist_trade_event_object
-    from src.application.ledger.api import combo_attribution_candidates_from_rows
-    from src.application.trades.attribution import read_attribution_combo_evidence
-    repo = SQLiteOptionPositionsRepository(tmp_path / "history.sqlite3")
-    current = _open_events()[1]
-    for event in (replace(current, event_id="old-open", lot_id="old-lot", event_time_ms=BASE_TIME_MS - 864000000), current):
-        execution = {**event.raw_payload["execution_input"], "external_id_namespace": "futu.deal", "external_execution_id": event.event_id}
-        persist_trade_event_object(repo, replace(event, raw_payload={**event.raw_payload, "execution_input": execution, "execution_id": execution_identity_from_input(execution)}))
-    persist_trade_event_object(repo, TradeEvent(event_id="old-close", event_type="close", event_time_ms=BASE_TIME_MS - 863999000,
-        contract_key=current.contract_key, contracts=1, price=1, currency="USD", multiplier=100, source="test",
-        target_lot_id="old-lot"))
-    rows = read_trade_attribution_snapshot(repo, account="lx", market="us")
-    lots = combo_attribution_candidates_from_rows(rows, account="lx", runtime_environment="", exposures=[],
-        effective_now_ms=BASE_TIME_MS + 3000, include_claimed=True)["lot_facts"]
-    dates = {lot["market_date"] for lot in lots}
-    assert len(dates) == 2
-    monkeypatch.setattr("src.application.trades.attribution.read_combo_candidate_exposures_batch", lambda **kw: {
-        day: {"available": day == max(dates), "complete": True, "delivery_available": True, "exposures": []}
-        for day in kw["market_trading_dates"]})
-    evidence = read_attribution_combo_evidence(rows, account="lx", runtime_root=tmp_path, now_ms=BASE_TIME_MS + 3000)
-    assert not evidence["complete"]
-    config = {"market": "us", "account_settings": {"lx": {"futu": {"account_id": "1001", "trd_env": "REAL"}}}}
-    view = build_trade_attribution_view(rows, config=config, account="lx", market="us", now_ms=BASE_TIME_MS + 3000, combo_evidence=evidence)
-    current_fact = next(fact for fact in view["rows"] if fact["lot_id"] == "put-lot")
-    assert current_fact["evidence_complete"] and current_fact["status"] == "ordinary", current_fact
-
-
-@pytest.mark.parametrize("later_contracts", [1, 2])
-def test_rejected_combo_does_not_reappear_as_placeholder_but_new_pair_competes(tmp_path, monkeypatch, later_contracts):
-    from dataclasses import replace
-    from test_trades_combo_reconciliation import _open_events, _exposure, BASE_TIME_MS
-    from src.application.ledger.repository import SQLiteOptionPositionsRepository
-    from src.application.ledger.writer import persist_trade_event_object
-    from src.application.ledger.api import combo_attribution_candidates_from_rows
-    repo = SQLiteOptionPositionsRepository(tmp_path / "rejected.sqlite3")
-    for event in _open_events():
-        execution = {**event.raw_payload["execution_input"], "external_id_namespace": "futu.deal", "external_execution_id": event.event_id}
-        persist_trade_event_object(repo, replace(event, raw_payload={**event.raw_payload, "execution_input": execution, "execution_id": execution_identity_from_input(execution)}))
-    rows = read_trade_attribution_snapshot(repo, account="lx", market="us")
-    pair = combo_attribution_candidates_from_rows(rows, account="lx", runtime_environment="", exposures=[_exposure()],
-        effective_now_ms=BASE_TIME_MS + 3000, include_claimed=True)["inferences"][0]
-    rejected = {**pair, "status": "user_rejected"}
-    rows["account_combo_inferences"] = [rejected]
-    config = {"market": "us", "account_settings": {"lx": {"futu": {"account_id": "1001", "trd_env": "REAL"}}}}
-    kwargs = dict(config=config, account="lx", market="us", now_ms=BASE_TIME_MS + 3000,
-        combo_evidence={"complete": True, "exposures": [_exposure()]})
-    monkeypatch.setattr("src.application.ledger.trade_attribution.trade_attribution_capacity_check", lambda **_: {"reason_codes": []})
-    view = build_trade_attribution_view(rows, **kwargs)
-    assert all(not fact["candidates"] for fact in view["rows"]), view
-    call = _open_events()[0]
-    execution = {**call.raw_payload["execution_input"], "external_id_namespace": "futu.deal", "external_execution_id": "new-call"}
-    persist_trade_event_object(repo, replace(call, event_id="new-call", lot_id="new-call-lot", contracts=later_contracts,
-        raw_payload={**call.raw_payload, "execution_input": execution, "execution_id": execution_identity_from_input(execution)}))
-    rows = read_trade_attribution_snapshot(repo, account="lx", market="us")
-    rows["account_combo_inferences"] = [rejected]
-    view = build_trade_attribution_view(rows, **kwargs)
-    put = next(fact for fact in view["rows"] if fact["lot_id"] == "put-lot")
-    assert len(put["candidates"]) == 1
-    if later_contracts == 1:
-        assert put["candidates"][0]["member_lot_ids"] == ["put-lot", "new-call-lot"]
-    else:
-        assert put["candidates"][0]["candidate_id"] == "combo-exposure:exposure-1"
-
-    if later_contracts == 2:
-        from domain.domain.ledger import TradeEvent
-        persist_trade_event_object(repo, TradeEvent(event_id="partial-close", event_type="close",
-            event_time_ms=BASE_TIME_MS + 2500, contract_key=call.contract_key, contracts=1, price=1,
-            currency="USD", multiplier=100, source="test", target_lot_id="new-call-lot"))
-        rows = read_trade_attribution_snapshot(repo, account="lx", market="us")
-        rows["account_combo_inferences"] = [rejected]
-        view = build_trade_attribution_view(rows, **kwargs)
-        put = next(fact for fact in view["rows"] if fact["lot_id"] == "put-lot")
-        assert put["status"] == "pending"
-        assert [candidate["candidate_id"] for candidate in put["candidates"]] == ["combo-exposure:exposure-1"]
-        assert not combo_attribution_candidates_from_rows(rows, account="lx", runtime_environment="",
-            exposures=[_exposure()], effective_now_ms=BASE_TIME_MS + 3000, include_claimed=True)["inferences"]
 
 
 @pytest.mark.parametrize("entrypoint", ["writer", "manual_confirm"])

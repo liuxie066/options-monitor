@@ -48,7 +48,6 @@ run tick --experience --no-send
 | broker readiness 会建立 physical account authority，portfolio fetch 会继续查询资产 | `src/infrastructure/futu_gateway.py`、`src/application/futu_portfolio_context.py` | 体验模式不能复用完整 readiness/portfolio 入口 |
 | CC 会在父进程预取和子进程 symbol monitoring 中两次经过正式持仓 prefilter | `src/application/prefilters.py`、`src/application/required_data_prefetch_planning.py`、`src/application/pipeline_watchlist.py`、`src/application/symbol_monitoring.py` | 两处都需识别 demo capacity，不能只放行父进程预取 |
 | CSP 和 CC 已有各自容量 owner | `src/application/sell_put_cash.py`、`src/application/scan_sell_call.py` | 演示容量只进入这些逐候选、逐合约入口 |
-| Combo 已复用 CSP / CC 容量并自行计算组合经济指标 | `src/application/combo_yield_steps.py`、`src/application/cc_lp_steps.py` | 只替换容量输入，不复制 Combo 公式或报价规则 |
 | 开仓快照当前要求 physical account 与五类依赖 | `src/application/opening_candidate_snapshot.py`、`src/application/candidate_snapshot_contract.py` | 体验快照需有明确的非 physical 合同，不能伪造依赖 |
 | 普通 pipeline runtime 不再生成 alert、notification compatibility bundle 或 cash footer；显式 `--stage-only alert|notify` 仍保留手工兼容入口 | `src/application/pipeline_runtime.py`、`src/application/pipeline_alert_steps.py` | 体验模式不得调用手工兼容入口；`--no-send` 仍不能代替该零调用边界 |
 | 候选由 run-scoped manifest 提交并被只读工具和 Research 归档共同消费 | `src/application/candidate_snapshot_manifest.py`、`src/application/candidate_evidence_history.py`、`src/application/research/` | 体验结果可供本地解释，但不得贡献正式候选 evidence |
@@ -342,7 +341,6 @@ Wheel 继续使用默认值。
 | `src/application/pipeline_watchlist.py`、`prefilters.py`、`symbol_monitoring.py` | 跳过账户 context；保留体验 scope；把 demo capacity 送到现有策略 owner |
 | `src/application/sell_put_cash.py` | 在现有逐候选入口接受 demo capacity source |
 | `src/application/scan_sell_call.py`、`sell_call_steps.py` | 按合约 multiplier 与本轮 spot 生成一张覆盖 |
-| `src/application/combo_yield_steps.py`、`cc_lp_steps.py` | 传递并复用对应短腿 demo capacity，不改组合公式 |
 | candidate snapshot、manifest、status owner | 发布显式体验版本、体验依赖集合与跨 owner 一致性验证 |
 | candidate explain、rank、brief 读取面 | 读取并展示体验版本与四个字段 |
 | `candidate_evidence_history.py`、`research/archive.py` | 隔离正式 evidence；体验 artifact 只能以非正式分类归档 |
@@ -369,8 +367,6 @@ Wheel 继续使用默认值。
 同时扩展现有快照和读取面测试：
 
 - `tests/test_opening_candidate_snapshot.py`；
-- `tests/test_combo_yield_candidate_snapshot.py`；
-- `tests/test_cc_lp_candidate_snapshot.py`；
 - `tests/test_candidate_snapshot_manifest.py`；
 - `tests/test_candidate_filter_trace.py` 与 candidate rank 相关测试；
 - `tests/test_daily_decision_brief_service.py`；

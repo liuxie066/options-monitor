@@ -26,7 +26,6 @@ PUBLIC_SYMBOLS = {
     },
     "src.application.ledger.writer": {
         "accept_option_close_evidence_atomically",
-        "adopt_existing_combo_identity_atomically",
         "advance_lifecycle_case_state_atomically",
         "apply_lifecycle_allocation_atomically",
         "bind_lifecycle_timing_policy_atomically",

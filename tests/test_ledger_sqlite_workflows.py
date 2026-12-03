@@ -1978,10 +1978,10 @@ def test_persist_manual_open_event_is_idempotent_on_retry(tmp_path: Path) -> Non
     [
         (
             {
-                "strategy": "yield_enhancement",
+                "strategy": "csp",
                 "yield_enhancement_mode": "vol_convexity_enhancement",
             },
-            {"strategy": "combo_yield"},
+            {"strategy": "csp"},
         ),
         ({"yield_enhancement_mode": "vol_convexity_enhancement"}, None),
     ],

@@ -629,18 +629,6 @@ def _resolve_trade_deal(
         position_effect_diagnostics = {"position_effect_inference": inference.diagnostics}
 
     if deal.position_effect == "open":
-        combo_enrichment = _enrich_combo_yield_open(deal)
-        if combo_enrichment.deal is not None:
-            deal = combo_enrichment.deal
-            position_effect_diagnostics = {
-                **position_effect_diagnostics,
-                "combo_yield_enrichment": combo_enrichment.diagnostics,
-            }
-        elif combo_enrichment.diagnostics:
-            position_effect_diagnostics = {
-                **position_effect_diagnostics,
-                "combo_yield_enrichment": combo_enrichment.diagnostics,
-            }
         if deal.side not in {"sell", "buy"}:
             return _failure(status="unresolved", action="open", reason="unsupported_open_side", deal=deal)
         missing = _required_open_missing(deal)
@@ -907,43 +895,6 @@ def _with_position_effect_inference_payload(
         },
     )
     return payload
-
-
-def _enrich_combo_yield_open(deal: NormalizedTradeDeal) -> _PositionEffectInference:
-    if not _combo_yield_pair_intent_id(deal):
-        return _PositionEffectInference(
-            deal=None,
-            reason="not_combo_yield_open",
-            diagnostics={
-                "decision": "defer_to_post_trade_reconciliation",
-                "combination_relation_pending": True,
-            },
-        )
-    return _PositionEffectInference(
-        deal=None,
-        reason="not_combo_yield_open",
-        diagnostics={
-            "decision": "explicit_pair_intent_structure_unsupported",
-            "pair_intent_id": _combo_yield_pair_intent_id(deal),
-            "combination_relation_pending": True,
-        },
-    )
-
-
-def _combo_yield_pair_intent_id(deal: NormalizedTradeDeal) -> str:
-    return _combo_yield_payload_value(deal.raw_payload, "pair_intent_id")
-
-
-def _combo_yield_payload_value(raw_payload: Any, key: str) -> str:
-    if not isinstance(raw_payload, dict):
-        return ""
-    value = str(raw_payload.get(key) or "").strip()
-    if value:
-        return value
-    snapshot = raw_payload.get("strategy_snapshot")
-    if isinstance(snapshot, dict):
-        return str(snapshot.get(key) or "").strip()
-    return ""
 
 
 def _close_candidate_summary(repo: OptionPositionsRepoLike, deal: NormalizedTradeDeal) -> dict[str, Any]:

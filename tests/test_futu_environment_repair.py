@@ -260,7 +260,6 @@ def test_five_branch_repair_unblocks_shared_writer_once(tmp_path,monkeypatch):
     assert repair['mode']=='applied' and len(repo.list_trade_events())==before_count
     after_call=next(r for r in _view(repo,config,observation=observation)['rows'] if r['execution_key']==execution)
     assert after_call['selected_candidate_id']=='wheel:'+branches[-1]
-    monkeypatch.setattr(attribution,'read_attribution_combo_evidence',lambda *a,**kw:deepcopy(EVIDENCE))
     monkeypatch.setattr('src.application.wheel.capacity.observe_trade_attribution_capacity',lambda **kw:observation)
     kwargs=dict(config=config,account='lx',market='hk',runtime_root=tmp_path,inbox_path=tmp_path/'inbox.sqlite3',combo_mode='confirm')
     result=attribution.reconcile_trade_attribution_account(repo,**kwargs)

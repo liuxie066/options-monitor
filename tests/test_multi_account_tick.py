@@ -370,7 +370,7 @@ def test_explicit_empty_cli_account_fails_before_run_artifacts(
             {},
             {"enabled": True, "output_mode": "separate"},
             ("--allow-stale-config",),
-            "output_mode has been removed",
+            "combo_yield has been retired",
             0,
         ),
     ),

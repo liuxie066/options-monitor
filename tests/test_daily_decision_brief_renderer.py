@@ -25,7 +25,6 @@ from src.application.daily_decision_brief_renderer import (
     render_full_brief,
     render_query_brief,
     resolve_daily_brief_render_limits,
-    select_rendered_combo_candidate_rows,
 )
 
 
@@ -309,9 +308,8 @@ def test_full_renderer_is_compact_human_readable_and_allowlisted() -> None:
     assert "MSFT｜CSP｜08-21 $400 Put（策略排序 1）" in message
     assert "NVDA｜CSP｜08-21 $100 Put（策略排序 2）" in message
     assert "AAPL｜CC｜08-21 $250 Call（策略排序 1）" in message
-    assert "TSLA｜组合增强（策略排序 1）" in message
-    assert "Put｜08-21 $300 Put｜推荐卖出 $3.45" in message
-    assert "Call｜09-18 $400 Call｜推荐买入 $1.05" in message
+    assert "组合增强" not in message
+    assert "TSLA" not in message
     assert message.count("暂无法评估") == 1
     assert "PDD" not in message
     assert "FUTU" not in message
@@ -324,7 +322,7 @@ def test_full_renderer_is_compact_human_readable_and_allowlisted() -> None:
 
 
 @pytest.mark.parametrize("render", [render_fixed_report, render_fixed_report_card_markdown])
-@pytest.mark.parametrize("populated_family", [None, "sell_put", "covered_call", "combo_yield"])
+@pytest.mark.parametrize("populated_family", [None, "sell_put", "covered_call"])
 @pytest.mark.parametrize("with_wheel", [False, True])
 def test_fixed_report_always_shows_candidate_families(render, populated_family, with_wheel) -> None:
     brief = _brief()
@@ -340,11 +338,11 @@ def test_fixed_report_always_shows_candidate_families(render, populated_family, 
 
     message = render(brief, context=_scheduled_context())
 
-    assert message.index("## CSP") < message.index("## CC") < message.index("## 组合增强")
-    assert message.index("## 组合增强") < message.index("## 持仓") < message.index("## 资金")
+    assert message.index("## CSP") < message.index("## CC") < message.index("## 持仓") < message.index("## 资金")
+    assert "## 组合增强" not in message
     if with_wheel:
-        assert message.index("## 组合增强") < message.index("## Wheel") < message.index("## 持仓")
-    for family, label in (("sell_put", "CSP"), ("covered_call", "CC"), ("combo_yield", "组合增强")):
+        assert message.index("## CC") < message.index("## Wheel") < message.index("## 持仓")
+    for family, label in (("sell_put", "CSP"), ("covered_call", "CC")):
         assert (f"## {label}\n暂无合适合约" in message) == (family != populated_family)
     assert "本轮暂无符合条件的候选" not in message
     assert_mobile_flat_markdown(message)
@@ -364,7 +362,7 @@ def test_fixed_report_empty_family_preserves_data_failure(render, reason) -> Non
 
     assert "## CSP\n候选数据不完整，暂无法评估" in message
     assert "## CC\n暂无合适合约" in message
-    assert "## 组合增强\n暂无合适合约" in message
+    assert "## 组合增强" not in message
 
 
 @pytest.mark.parametrize("render", [render_fixed_report, render_fixed_report_card_markdown])
@@ -393,7 +391,7 @@ def test_candidate_metrics_show_own_capacity(render, family, contracts) -> None:
     assert_mobile_flat_markdown(message)
 
 
-def test_fixed_report_renders_wheel_after_combo_yield() -> None:
+def test_fixed_report_renders_wheel_after_covered_call() -> None:
     brief = _brief()
     brief["wheel_batches"] = [
         {
@@ -416,7 +414,8 @@ def test_fixed_report_renders_wheel_after_combo_yield() -> None:
         brief, limits={"max_items_per_account": 0}, context=_scheduled_context(),
     )
 
-    assert message.index("## 组合增强") < message.index("## Wheel")
+    assert message.index("## CC") < message.index("## Wheel")
+    assert "## 组合增强" not in message
     assert "NVDA｜覆盖待核实" in message
     assert "剩余股份｜100 股" in message
     assert "建议｜卖出 1 张 08-21 $110 Call" in message
@@ -1515,47 +1514,6 @@ def test_changed_items_precede_unchanged_items_when_both_fit() -> None:
     assert view["candidates"] == unchanged_view["candidates"]
 
 
-@pytest.mark.parametrize("render", [
-    render_full_brief, render_query_brief, render_delta_brief, render_fixed_report,
-    render_fixed_report_card_markdown, render_fixed_report_text,
-])
-def test_combo_selection_respects_budget_consumed_by_positions_and_other_families(render) -> None:
-    brief = _budget_brief(candidate_counts=(12, 12), position_count=20)
-    brief["candidates"]["combo_yield"] = [
-        {**deepcopy(_brief()["candidates"]["combo_yield"][0]), "rank": i + 1, "symbol": f"COMBO{i}"}
-        for i in range(3)
-    ]
-    limits = {"max_close_items": 0, "max_candidates_per_strategy": 20}
-
-    view = build_daily_brief_user_view(brief, limits=limits)
-    selected = select_rendered_combo_candidate_rows(brief, delivery_kind="fixed_report", limits=limits)
-    message = render(brief, {}, limits=limits) if render is render_delta_brief else render(brief, limits=limits)
-
-    assert len(view["positions"]) + len(view["candidates"]) == 40
-    assert [row["symbol"] for row in view["candidates"]] == [
-        *[symbol for i in range(3) for symbol in (f"C{i}", f"D{i}", f"COMBO{i}")],
-        *[symbol for i in range(3, 8) for symbol in (f"C{i}", f"D{i}")],
-        "C8",
-    ]
-    assert selected == brief["candidates"]["combo_yield"]
-    assert view["candidate_omissions"] == [
-        "CSP 本轮 12 个候选，入选 9 个，另有 3 个未展开",
-        "CC 本轮 12 个候选，入选 8 个，另有 4 个未展开",
-    ]
-    if render in (render_fixed_report_card_markdown, render_fixed_report_text):
-        assert "CSP 本轮 12 个候选，入选 9 个，另有 3 个未展开" in message
-        assert "CC 本轮 12 个候选，入选 8 个，另有 4 个未展开" in message
-    else:
-        assert re.search(r"## CSP\n.*?展示范围｜CSP 本轮 12 个候选，入选 9 个，另有 3 个未展开", message, re.DOTALL)
-        assert re.search(r"## CC\n.*?展示范围｜CC 本轮 12 个候选，入选 8 个，另有 4 个未展开", message, re.DOTALL)
-    assert "组合增强 另有" not in message
-    assert "COMBO0｜组合增强（策略排序 1）" in message
-    assert "COMBO2｜组合增强（策略排序 3）" in message
-    assert "Put｜08-21 $300 Put｜推荐卖出 $3.45" in message
-    assert "Call｜09-18 $400 Call｜推荐买入 $1.05" in message
-    assert "暂无合适合约" not in message
-
-
 def test_material_candidates_respect_limit_and_keep_funds_in_sync() -> None:
     brief = _brief()
     brief["positions"] = []
@@ -2360,14 +2318,10 @@ def test_fixed_report_card_renders_candidate_paragraphs_and_actionable_position_
     assert "## CC" in message
     assert "**AAPL｜CC｜08-21 $250 Call（策略排序 1）**" in message
     assert "| 优先 | 标的 | Put 侧 | Call 侧 | 收益 |" not in message
-    assert "## 组合增强" in message
-    assert "**TSLA｜组合增强（策略排序 1）**" in message
-    assert "Put｜08-21 $300 Put｜推荐卖出 $3.45" in message
-    assert "Call｜09-18 $400 Call｜推荐买入 $1.05" in message
-    assert "**预计净收入 $620.00**\n长 Call Delta 暂不可用 · 门槛年化 15.4%" in message
+    assert "## 组合增强" not in message
+    assert "TSLA" not in message
     assert "\n\n## 事件\n" in message
     assert "MSFT｜事件数据不完整" in message.split("## 事件", 1)[1]
-    assert "TSLA｜事件数据不完整" in message
     assert "**1｜NVDA｜CSP｜08-21 $100 Put｜建议平仓**" in message
     assert "参考｜买回参考价 $0.35 · 预计锁定损益 +$285.00" in message
     assert "净兑现比例 92.5%" in message
@@ -2379,44 +2333,6 @@ def test_fixed_report_card_renders_candidate_paragraphs_and_actionable_position_
     assert "| 项目 | 数值 |" not in message
     assert "<br>" not in message
     _assert_no_internal_leak(message)
-
-@pytest.mark.parametrize("render", [_render_card, render_full_brief])
-@pytest.mark.parametrize(
-    ("call_delta", "expected"),
-    [
-        (0.27, "长 Call Delta 0.27"),
-        (0.0, "长 Call Delta 0.00"),
-        (None, "长 Call Delta 暂不可用"),
-        (float("nan"), "长 Call Delta 暂不可用"),
-        (float("inf"), "长 Call Delta 暂不可用"),
-        (True, "长 Call Delta 暂不可用"),
-    ],
-)
-def test_combo_displays_long_call_delta_without_short_leg_fallback(render, call_delta, expected) -> None:
-    brief = _brief()
-    combo = brief["candidates"]["combo_yield"][0]
-    combo["metrics"].update({"delta": -0.61, "put_delta": -0.61})
-    if call_delta is not None:
-        combo["metrics"]["call_delta"] = call_delta
-
-    message = render(brief)
-
-    assert expected in message
-    assert "Delta -0.61" not in message
-    assert "Delta -0.24" in message  # Standalone CSP still shows its own delta.
-    assert "Delta 0.22" in message  # Standalone CC still shows its own delta.
-
-
-def test_combo_candidate_prices_are_explicit_when_leg_quotes_are_missing() -> None:
-    brief = _brief()
-    combo = brief["candidates"]["combo_yield"][0]
-    combo.pop("put_sell_reference")
-    combo.pop("call_buy_reference")
-
-    message = _render_card(brief)
-
-    assert "Put｜08-21 $300 Put｜推荐卖出价暂不可用" in message
-    assert "Call｜09-18 $400 Call｜推荐买入价暂不可用" in message
 
 
 def test_candidate_alert_card_keeps_single_candidate_compact_and_events_explicit() -> None:
@@ -2853,7 +2769,8 @@ def test_fixed_blocks_and_plain_text_share_content_and_compact_sections(state) -
     if state == "empty":
         assert "## CSP\n暂无合适合约" in blocks
         assert "## CC\n暂无合适合约" in blocks
-        assert "## 组合增强\n暂无合适合约" in blocks
+        assert "## 组合增强\n暂无合适合约" not in blocks
+        assert "## 组合增强" not in card
         assert "## 事件" not in card
     elif state == "planning":
         assert "仅供规划参考" in text
@@ -2865,7 +2782,7 @@ def test_fixed_blocks_and_plain_text_share_content_and_compact_sections(state) -
         assert "提醒｜" in text
 
 
-@pytest.mark.parametrize("family", ["sell_put", "covered_call", "combo_yield"])
+@pytest.mark.parametrize("family", ["sell_put", "covered_call"])
 @pytest.mark.parametrize("zero", [False, True])
 def test_candidate_blocks_group_raw_metrics_and_preserve_zero_unknown(family, zero, monkeypatch) -> None:
     from src.application import daily_decision_brief_renderer as renderer
@@ -2877,11 +2794,9 @@ def test_candidate_blocks_group_raw_metrics_and_preserve_zero_unknown(family, ze
         "period_net_return": 0 if zero else 0.013,
         "net_income": 0 if zero else -12.5,
         "delta": 0 if zero else -0.24,
-        "call_delta": 0 if zero else None,
         "dte": 0 if zero else 32,
         "annualized_net_return_on_cash_basis": 0 if zero else 0.181,
         "annualized_net_premium_return": 0 if zero else 0.126,
-        "annualized_net_credit_yield": 0 if zero else 0.154,
     }
     row["capacity"] = {"contracts_available": 0 if zero else None}
     brief["candidates"] = {family: [row]}
@@ -2898,14 +2813,8 @@ def test_candidate_blocks_group_raw_metrics_and_preserve_zero_unknown(family, ze
     assert "门槛年化 " in candidate
     quote = next(line for line in lines if line.startswith("权利金 "))
     assert ("权利金 $0.00" if zero else "权利金 $5.25") in quote
-    if family == "combo_yield":
-        assert ("长 Call Delta 0.00" if zero else "长 Call Delta 暂不可用") in candidate
-        assert "Delta -0.24" not in candidate
-        assert "Put｜08-21 $300 Put｜推荐卖出 $3.45" in candidate
-        assert "Call｜09-18 $400 Call｜推荐买入 $1.05" in candidate
-    else:
-        assert quote.endswith("最多 0 手" if zero else "最多手数暂不可用")
-        assert "Position Sizing：当前 暂不可用\n指派后 暂不可用\n再卖 1 张指派后 暂不可用" in candidate
+    assert quote.endswith("最多 0 手" if zero else "最多手数暂不可用")
+    assert "Position Sizing：当前 暂不可用\n指派后 暂不可用\n再卖 1 张指派后 暂不可用" in candidate
     text = render_fixed_report_text(brief)
     assert "legacy-poison" not in text
     assert _shared_channel_content(text) == _shared_channel_content(_plain_card_content("\n\n".join(blocks)))
@@ -3002,7 +2911,7 @@ def test_event_block_identifies_symbols_and_preserves_candidate_ranks() -> None:
         assert element["margin"] == "0px 0px 0px 0px"
     text = render_fixed_report_text(brief, diff=diff)
     text_events = text.split("【事件】\n\n", 1)[1].split("【持仓】", 1)[0]
-    assert text_events.startswith("CC\n组合增强\n已确认到期前无近期重要事件。")
+    assert text_events.startswith("CC\n已确认到期前无近期重要事件。")
     assert "NVDA｜CSP｜08-21 $100 Put（策略排序 3）\n事件数据不完整" in text_events
     assert "MSFT｜CSP｜08-21 $400 Put（策略排序 7）\n预计 8 月 5 日发布财报" in text_events
     assert text_events.count("下单前复核事件和报价。") == 1
@@ -3457,22 +3366,58 @@ def test_opening_strategy_omission_counts_distinct_symbol_representatives() -> N
     assert top5["candidate_omissions"] == []
 
 
-def test_combo_yield_selection_also_deduplicates_same_symbol() -> None:
+def test_daily_brief_reports_contain_no_combo_yield_copy() -> None:
+    forbidden_re = re.compile(
+        r"组合增强|组合收益|Combo Yield|combo_yield|SP\+LC|CC\+LP|领口|双腿增强|长 Call Delta"
+    )
     brief = _brief()
-    brief["positions"] = []
-    first = deepcopy(brief["candidates"]["combo_yield"][0])
-    second = deepcopy(first)
-    second["rank"] = 2
-    second["put_strike"] = 290
-    second["candidate_pair_id"] = "combo_yield:TSLA:TSLA_P290:TSLA_C400"
-    brief["candidates"] = {
-        "sell_put": [],
-        "covered_call": [],
-        "combo_yield": [first, second],
-        "wheel": [],
-    }
+    brief["positions"] = [
+        {
+            **deepcopy(brief["positions"][0]),
+            "strategy_family": "sell_put",
+            "leg_role": None,
+        }
+    ]
+    identity = build_daily_brief_candidate_identity(
+        account="lx",
+        market="US",
+        symbol="MSFT",
+        strategy_family="sell_put",
+    )
+    representative = deepcopy(brief["candidates"]["sell_put"][0])
+    representative["strategy_family"] = "sell_put"
+    brief["candidate_index"] = [
+        {
+            "identity": identity,
+            "symbol": "MSFT",
+            "strategy_family": "sell_put",
+            "representative": representative,
+            "contract_count": 1,
+        }
+    ]
 
-    view = build_daily_brief_user_view(brief, delivery_kind="fixed_report")
-    assert len(view["candidates"]) == 1
-    assert view["candidates"][0]["rank"] == 1
-    assert view["candidate_omissions"] == []
+    for output in (
+        render_fixed_report(brief, context=_scheduled_context()),
+        render_fixed_report_card_markdown(brief, context=_scheduled_context()),
+        render_fixed_report_text(brief, context=_scheduled_context()),
+        render_candidate_alert(brief, [identity], context=_scheduled_context()),
+        render_full_brief(brief, context=_scheduled_context()),
+        render_query_brief(brief, context=_scheduled_context()),
+    ):
+        assert forbidden_re.search(output) is None, f"Retired combo copy leaked: {output}"
+
+    # Historical open combo_yield position still renders in 持仓 section ONLY, never in candidate sections.
+    legacy_brief = _brief()
+    legacy_brief["positions"][0].update(
+        {
+            "strategy_family": "combo_yield",
+            "leg_role": "participation_call",
+            "option_type": "call",
+            "recommendation_state": "close",
+            "notification_eligible": True,
+        }
+    )
+    legacy_report = render_fixed_report(legacy_brief, context=_scheduled_context())
+    candidate_part, position_part = legacy_report.split("## 持仓", 1)
+    assert forbidden_re.search(candidate_part) is None
+    assert "组合增强（Call 侧）" in position_part

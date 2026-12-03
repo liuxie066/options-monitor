@@ -1,12 +1,12 @@
 from __future__ import annotations
 
-from functools import partial
 import json
 import os
 from pathlib import Path
 
 import pytest
 
+from domain.domain.engine import build_candidate_decision
 from src.application import cc_lp_candidate_snapshot as cc_lp
 from src.application import combo_yield_candidate_snapshot as sp_lc
 from src.application.candidate_snapshot_manifest import (
@@ -19,64 +19,181 @@ from src.application.strategy_scan_status import (
     publish_strategy_scan_status,
     publish_strategy_scan_status_index,
 )
+from tests.candidate_snapshot_test_support import (
+    snapshot_dependency_rows,
+    write_historical_cc_lp_snapshot,
+    write_historical_combo_yield_snapshot,
+)
 from tests.test_archive_bounded import limits_file
-from tests.test_cc_lp_candidate_snapshot import _seal as seal_cc_lp
-from tests.test_combo_yield_candidate_snapshot import _funding_put_decision, _seal as seal_sp_lc
 
 
 SEALED_AT = "2026-08-12T01:00:00Z"
+
+
+def _funding_put_decision() -> dict:
+    normalized = {
+        "symbol": "NVDA",
+        "contract_symbol": "NVDA260821P100",
+        "expiration": "2026-08-21",
+        "strike": 100.0,
+    }
+    return {
+        "normalized_input": dict(normalized),
+        "opening_decision": build_candidate_decision(
+            mode="put",
+            symbol="NVDA",
+            contract_symbol="NVDA260821P100",
+            accepted=True,
+            normalized_input=normalized,
+        ),
+    }
+
+
+def _write_sp_lc(
+    base: Path,
+    *,
+    pairs: bool = True,
+    funding_put_decisions: list[dict] | None = None,
+    compact_single_funding_input: bool = False,
+    pretty: bool = False,
+) -> dict:
+    pair = {
+        "candidate_pair_id": "combo_yield:NVDA:P:C",
+        "symbol": "NVDA",
+        "put_contract_symbol": "P",
+        "call_contract_symbol": "C",
+    }
+    ranked_pairs = [pair] if pairs else []
+    pair_evaluations = (
+        [
+            {
+                **pair,
+                "diagnostic_scope": "pair",
+                "diagnostic_stage": "pair_filter",
+                "accepted": True,
+                "reject_reasons": "",
+            }
+        ]
+        if pairs
+        else []
+    )
+    rank_records = (
+        [
+            {
+                **pair,
+                "baseline_rank": 1,
+                "shadow_rank": 1,
+                "baseline_selected": True,
+                "shadow_selected": True,
+                "rank_changed": False,
+            }
+        ]
+        if pairs
+        else []
+    )
+    return write_historical_combo_yield_snapshot(
+        base=base,
+        run_id="run-1",
+        account="lx",
+        market="us",
+        account_config_sha256="a" * 64,
+        strategy_policy_sha256="b" * 64,
+        dependencies=snapshot_dependency_rows("12345"),
+        scan_statuses=[
+            {
+                "symbol": "NVDA",
+                "strategy_mode": "combo_yield",
+                "variant": "sp_lc",
+                "status": "completed",
+                "quote_snapshot_id": "quote-1",
+                "quote_receipt_relpath": "quotes/quote-1/receipt.json",
+            }
+        ],
+        funding_put_decisions=funding_put_decisions or [],
+        pair_evaluations=pair_evaluations,
+        rank_records=rank_records,
+        ranked_pairs=ranked_pairs,
+        run_mode={"scan_mode": "standard", "executable": True},
+        sealed_at=SEALED_AT,
+        compact_single_funding_input=compact_single_funding_input,
+        pretty=pretty,
+    )
+
+
+def _write_cc_lp(
+    base: Path,
+    *,
+    pairs: bool = True,
+    pretty: bool = False,
+) -> dict:
+    pair = {
+        "candidate_pair_id": "cc_lp:NVDA:C:P",
+        "symbol": "NVDA",
+        "call_contract_symbol": "C",
+        "put_contract_symbol": "P",
+    }
+    return write_historical_cc_lp_snapshot(
+        base=base,
+        run_id="run-1",
+        account="lx",
+        market="us",
+        account_config_sha256="a" * 64,
+        strategy_policy_sha256="b" * 64,
+        dependencies=snapshot_dependency_rows("12345"),
+        scan_statuses=[
+            {
+                "symbol": "NVDA",
+                "strategy_mode": "combo_yield",
+                "variant": "cc_lp",
+                "status": "completed",
+                "quote_snapshot_id": "quote-1",
+                "quote_receipt_relpath": "quotes/quote-1/receipt.json",
+            }
+        ],
+        ranked_pairs=[pair] if pairs else [],
+        run_mode={"scan_mode": "standard", "executable": True},
+        sealed_at=SEALED_AT,
+        pretty=pretty,
+    )
 
 
 @pytest.fixture(params=["sp_lc", "cc_lp"])
 def owner(request):
     if request.param == "sp_lc":
         return (
-            request.param, sp_lc, partial(seal_sp_lc, sealed_at=SEALED_AT),
+            request.param,
+            _write_sp_lc,
             sp_lc.load_combo_yield_candidate_snapshot,
             sp_lc.COMBO_YIELD_CANDIDATE_SNAPSHOT_FILE,
             sp_lc.ComboYieldCandidateSnapshotError,
         )
     return (
-        request.param, cc_lp, partial(seal_cc_lp, sealed_at=SEALED_AT),
-        cc_lp.load_cc_lp_candidate_snapshot, cc_lp.CC_LP_CANDIDATE_SNAPSHOT_FILE,
+        request.param,
+        _write_cc_lp,
+        cc_lp.load_cc_lp_candidate_snapshot,
+        cc_lp.CC_LP_CANDIDATE_SNAPSHOT_FILE,
         cc_lp.CcLpCandidateSnapshotError,
     )
 
 
 @pytest.mark.parametrize("pairs", [True, False])
-def test_new_snapshot_is_smaller_with_identical_payload(tmp_path, owner, pairs):
-    _, _, seal, load, filename, _ = owner
-    payload = seal(tmp_path, pairs=pairs)
+def test_historical_compact_and_pretty_snapshots_load_identically(tmp_path, owner, pairs):
+    _, write_fixture, load, filename, _ = owner
+    payload = write_fixture(tmp_path, pairs=pairs, pretty=False)
     path = tmp_path / "output_runs/run-1/accounts/lx/state" / filename
     raw = path.read_bytes()
     assert raw == canonical_json_bytes_lines(payload)
     assert len(raw) < len(readable_json_bytes(payload))
-    assert json.loads(raw) == json.loads(readable_json_bytes(payload))
     assert load(base=tmp_path, run_id="run-1", account="lx") == payload
-    assert seal(tmp_path, pairs=pairs) == payload
-    assert path.read_bytes() == raw
 
-
-def test_old_pretty_snapshot_retry_preserves_exact_bytes(tmp_path, monkeypatch, owner):
-    _, module, seal, load, filename, _ = owner
-    with monkeypatch.context() as legacy:
-        legacy.setattr(module, "_canonical_json_bytes", readable_json_bytes)
-        payload = seal(tmp_path)
-    path = tmp_path / "output_runs/run-1/accounts/lx/state" / filename
-    before, original = path.read_bytes(), path.stat()
-    assert before == readable_json_bytes(payload)
-    assert seal(tmp_path) == payload
+    path.write_bytes(readable_json_bytes(payload))
     assert load(base=tmp_path, run_id="run-1", account="lx") == payload
-    assert path.read_bytes() == before
-    assert (path.stat().st_ino, path.stat().st_mtime_ns) == (original.st_ino, original.st_mtime_ns)
 
 
-@pytest.mark.parametrize("failure", ["changed_request", "tampered", "symlink"])
-def test_retry_does_not_adopt_conflicting_or_unsafe_file(tmp_path, monkeypatch, owner, failure):
-    _, module, seal, _, filename, error = owner
-    with monkeypatch.context() as legacy:
-        legacy.setattr(module, "_canonical_json_bytes", readable_json_bytes)
-        payload = seal(tmp_path)
+@pytest.mark.parametrize("failure", ["tampered", "symlink"])
+def test_historical_loader_rejects_tampered_or_symlink_snapshot(tmp_path, owner, failure):
+    _, write_fixture, load, filename, error = owner
+    payload = write_fixture(tmp_path, pretty=True)
     path = tmp_path / "output_runs/run-1/accounts/lx/state" / filename
     if failure == "tampered":
         payload["strategy_policy_sha256"] = "f" * 64
@@ -85,20 +202,20 @@ def test_retry_does_not_adopt_conflicting_or_unsafe_file(tmp_path, monkeypatch, 
         original = tmp_path / "original.json"
         path.rename(original)
         path.symlink_to(original)
-    before = path.read_bytes()
     with pytest.raises(error):
-        seal(tmp_path, sealed_at="2026-08-12T01:00:02Z") if failure == "changed_request" else seal(tmp_path)
-    assert path.read_bytes() == before
-    if failure == "symlink":
-        assert path.is_symlink()
+        load(base=tmp_path, run_id="run-1", account="lx")
 
 
-def test_compact_snapshot_manifest_and_independent_archive_restore(tmp_path, owner, monkeypatch):
-    monkeypatch.setenv("OM_COMBO_SINGLE_FUNDING_INPUT", "1")
-    name, _, seal, load, filename, _ = owner
+def test_compact_snapshot_manifest_and_independent_archive_restore(tmp_path, owner):
+    name, write_fixture, load, _filename, _ = owner
     source = tmp_path / "source"
     source.mkdir()
-    payload = seal(source, **({"funding_put_decisions": [_funding_put_decision()]} if name == "sp_lc" else {}))
+    extra = (
+        {"funding_put_decisions": [_funding_put_decision()], "compact_single_funding_input": True}
+        if name == "sp_lc"
+        else {}
+    )
+    payload = write_fixture(source, **extra)
     account_dir = source / "output_runs/run-1/accounts/lx"
     publish_strategy_scan_status(
         report_dir=account_dir, run_id="run-1", account="lx", market="US", symbol="NVDA",
@@ -141,48 +258,22 @@ def test_compact_snapshot_manifest_and_independent_archive_restore(tmp_path, own
 
 
 @pytest.mark.parametrize("pretty", [False, True])
-def test_combo_single_input_round_trips_and_preserves_existing_bytes(tmp_path, pretty, monkeypatch):
-    monkeypatch.setenv("OM_COMBO_SINGLE_FUNDING_INPUT", "1")
-    kwargs = {"funding_put_decisions": [_funding_put_decision()]}
-    fresh = tmp_path
-    logical = seal_sp_lc(fresh, sealed_at=SEALED_AT, **kwargs)
+def test_combo_single_input_round_trips_and_rejects_tampered_compact_bytes(tmp_path, pretty):
+    logical = _write_sp_lc(
+        tmp_path,
+        funding_put_decisions=[_funding_put_decision()],
+        compact_single_funding_input=True,
+        pretty=pretty,
+    )
     relative = Path("output_runs/run-1/accounts/lx/state") / sp_lc.COMBO_YIELD_CANDIDATE_SNAPSHOT_FILE
-    target = fresh / relative
+    target = tmp_path / relative
     compact = target.read_bytes()
     raw = json.loads(compact)
     assert raw["storage_encoding"] == "single_funding_input.v1"
     assert "normalized_input" not in raw["funding_put_decisions"][0]
-    assert len(compact) < len(canonical_json_bytes_lines(logical))
-    assert sp_lc.load_combo_yield_candidate_snapshot(base=fresh, run_id="run-1", account="lx") == logical
-    assert seal_sp_lc(fresh, sealed_at=SEALED_AT, **kwargs) == logical
-    assert target.read_bytes() == compact
-    monkeypatch.delenv("OM_COMBO_SINGLE_FUNDING_INPUT")
-    assert seal_sp_lc(fresh, sealed_at=SEALED_AT, **kwargs) == logical
-    assert target.read_bytes() == compact
-    legacy = readable_json_bytes(logical) if pretty else canonical_json_bytes_lines(logical)
-    target.write_bytes(legacy)
-    assert seal_sp_lc(fresh, sealed_at=SEALED_AT, **kwargs) == logical
-    assert target.read_bytes() == legacy
+    assert sp_lc.load_combo_yield_candidate_snapshot(base=tmp_path, run_id="run-1", account="lx") == logical
 
     raw["funding_put_decisions"][0]["opening_decision"]["normalized_input"]["strike"] = 101
     target.write_bytes(canonical_json_bytes_lines(raw))
     with pytest.raises(sp_lc.ComboYieldCandidateSnapshotError):
-        sp_lc.load_combo_yield_candidate_snapshot(base=fresh, run_id="run-1", account="lx")
-
-
-def test_combo_snapshot_preserves_distinct_json_number_types(tmp_path, monkeypatch):
-    monkeypatch.setenv("OM_COMBO_SINGLE_FUNDING_INPUT", "1")
-    row = _funding_put_decision()
-    row["normalized_input"]["strike"] = 100
-    assert type(row["opening_decision"]["normalized_input"]["strike"]) is float
-    payload = seal_sp_lc(tmp_path, sealed_at=SEALED_AT, funding_put_decisions=[row])
-    file = tmp_path / "output_runs/run-1/accounts/lx/state" / sp_lc.COMBO_YIELD_CANDIDATE_SNAPSHOT_FILE
-    assert "storage_encoding" not in json.loads(file.read_bytes())
-    assert type(payload["funding_put_decisions"][0]["normalized_input"]["strike"]) is int
-
-
-def test_combo_new_snapshot_defaults_to_full_rollback_compatible_encoding(tmp_path, monkeypatch):
-    monkeypatch.delenv("OM_COMBO_SINGLE_FUNDING_INPUT", raising=False)
-    payload = seal_sp_lc(tmp_path, sealed_at=SEALED_AT, funding_put_decisions=[_funding_put_decision()])
-    file = tmp_path / "output_runs/run-1/accounts/lx/state" / sp_lc.COMBO_YIELD_CANDIDATE_SNAPSHOT_FILE
-    assert file.read_bytes() == canonical_json_bytes_lines(payload)
+        sp_lc.load_combo_yield_candidate_snapshot(base=tmp_path, run_id="run-1", account="lx")

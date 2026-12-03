@@ -116,7 +116,6 @@ def test_only_unclaimed_branch_is_selected_and_existing_links_do_not_conflict(tm
 def test_reconcile_links_last_branch_once_and_preserves_economics(tmp_path, monkeypatch):
     repo, config, branches, execution, _ = _occupied_scope(tmp_path, monkeypatch)
     observation = _observation(repo)
-    monkeypatch.setattr(attribution, "read_attribution_combo_evidence", lambda *a, **kw: deepcopy(EVIDENCE))
     monkeypatch.setattr("src.application.wheel.capacity.observe_trade_attribution_capacity", lambda **_: observation)
     before = repo.list_trade_events()
     opens = [row for row in before if row["event_type"] == "open"]
@@ -144,12 +143,11 @@ def test_two_unclaimed_branches_still_require_manual_choice(tmp_path, monkeypatc
     assert target["selected_candidate_id"] is None and target["reason_codes"] == ["multiple_strategy_candidates"]
 
 
-@pytest.mark.parametrize("missing", ["capacity", "stale_capacity", "combo"])
+@pytest.mark.parametrize("missing", ["capacity", "stale_capacity"])
 def test_unique_remaining_branch_cannot_bypass_incomplete_or_stale_evidence(tmp_path, monkeypatch, missing):
     repo, config, _, execution, _ = _occupied_scope(tmp_path, monkeypatch)
-    observation = {} if missing == "capacity" else _observation(repo, now_ms=NOW - 61000 if missing == "stale_capacity" else NOW)
-    evidence = {"complete": False, "exposures": []} if missing == "combo" else EVIDENCE
-    target = next(row for row in _view(repo, config, observation=observation, evidence=evidence)["rows"]
+    observation = {} if missing == "capacity" else _observation(repo, now_ms=NOW - 61000)
+    target = next(row for row in _view(repo, config, observation=observation)["rows"]
                   if row["execution_key"] == execution)
     assert target["status"] == "pending" and target["selected_candidate_id"] is None
 

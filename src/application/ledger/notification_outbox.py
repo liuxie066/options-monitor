@@ -156,42 +156,6 @@ def enqueue_notification_intent(
     return {"created": created, "outbox": row}
 
 
-def enqueue_combo_pair_success_in_transaction(
-    repo: Any, *, conn: Any, identity: dict[str, Any], inference_id: str,
-    confirmed_at_ms: int, route: dict[str, Any],
-    validate_pair: Callable[..., bool],
-) -> dict[str, Any]:
-    """Freeze a newly confirmed pair's intent in the confirming ledger transaction."""
-    if conn is None or not conn.in_transaction:
-        raise ValueError("Combo receipt requires confirmation transaction authority")
-    key = "combo-pair:" + canonical_payload_hash(
-        {"account": identity["account"], "group_id": identity["group_id"]}
-    )
-    binding = {field: route.get(field) for field in (
-        "provider", "channel", "target_fingerprint", "route_fingerprint", "attribution_route_key"
-    )}
-    available = route.get("route_available") is True and all(binding.values())
-    payload = {
-        "transition_type": "combo_pair_confirmed", "account": identity["account"],
-        "symbol": identity["symbol"], "identity": dict(identity),
-        "inference_id": inference_id, "confirmed_at_ms": int(confirmed_at_ms),
-        "receipt_route": binding,
-        "suppression_reason": None if available else route.get("reason") or "receipt_route_unavailable",
-    }
-    if not validate_pair(repo, payload, conn=conn):
-        raise ValueError("Combo receipt requires accepted current pair confirmation")
-    intent = build_notification_intent(
-        case_id=key, transition_type="combo_pair_confirmed", resolution_revision=1,
-        transition_key=key + ":confirmed", state_fingerprint=identity["identity_hash"],
-        payload=payload, status="pending" if available else "suppressed",
-    )
-    repo.insert_trade_lifecycle_notification_once(intent, conn=conn)
-    row = repo.get_trade_lifecycle_notification(intent["outbox_id"], conn=conn)
-    if row is None or row["payload_hash"] != intent["payload_hash"]:
-        raise RuntimeError("Combo receipt intent readback failed")
-    return row
-
-
 def _combo_receipt_route_matches(payload: dict[str, Any], route: dict[str, Any]) -> bool:
     binding = payload.get("receipt_route") or {}
     if route.get("provider") == "fanout":
