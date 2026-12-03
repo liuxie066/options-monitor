@@ -775,6 +775,51 @@
       "module": "src/application/research/archive.py",
       "name": "archive_series_export",
       "reason": "OptionBench local observation-series export is retired from research archive alongside observation_series.py. OM remote evidence archive inventory, pull, verify, prune-remote, restore-batch, and retire-batch remain intact."
+    },
+    {
+      "module": "src/application/strategy_sample_verify.py",
+      "name": "*",
+      "reason": "Offline strategy sample parity verification CLI is retired from options-monitor as part of OM/OptionBench decoupling. Production opening candidate snapshots and domain/domain/strategy_core.py remain intact."
+    },
+    {
+      "module": "domain/domain/performance/strategy_evaluation.py",
+      "name": "EvaluationBook",
+      "reason": "OptionBench offline portfolio interest/dividend simulator is retired from options-monitor. Production closed-market calendar qualification and eligible_stock_marks remain in strategy_evaluation.py."
+    },
+    {
+      "module": "domain/domain/performance/strategy_evaluation.py",
+      "name": "IncompleteCashError",
+      "reason": "OptionBench offline portfolio cash-error exception is retired alongside value_portfolio and EvaluationBook. Production closed-market calendar qualification and eligible_stock_marks remain intact."
+    },
+    {
+      "module": "domain/domain/performance/strategy_evaluation.py",
+      "name": "value_portfolio",
+      "reason": "OptionBench offline portfolio NAV/scenario simulator is retired from options-monitor as part of OM/OptionBench decoupling. Production portfolio assignment scenario and closed-market stock close marks remain intact."
+    },
+    {
+      "module": "domain/domain/performance/strategy_evaluation.py",
+      "name": "convert_option_cashflow",
+      "reason": "OptionBench offline synthetic option cashflow converter is retired from options-monitor. Production period cashflow reduction remains owned by domain/domain/performance/period_cashflow.py."
+    },
+    {
+      "module": "domain/domain/performance/strategy_evaluation.py",
+      "name": "bind_cash_conversions",
+      "reason": "OptionBench simulated cash-conversion binder is retired from options-monitor. Production trade-event cash conversion remains owned by src/application/cash_conversion.py and domain/domain/performance/cash_conversion.py."
+    },
+    {
+      "module": "domain/domain/performance/strategy_evaluation.py",
+      "name": "legacy_market",
+      "reason": "OptionBench legacy market valuation adapter is retired from options-monitor. Production closed-market stock mark qualification remains owned by eligible_stock_marks and completed_daily_close_market."
+    },
+    {
+      "module": "domain/domain/performance/strategy_evaluation.py",
+      "name": "resize_execution",
+      "reason": "OptionBench synthetic execution resizing helper is retired from options-monitor as part of OM/OptionBench decoupling."
+    },
+    {
+      "module": "domain/domain/performance/strategy_evaluation.py",
+      "name": "close_execution",
+      "reason": "OptionBench synthetic close execution cost helper is retired from options-monitor as part of OM/OptionBench decoupling."
     }
   ]
 }

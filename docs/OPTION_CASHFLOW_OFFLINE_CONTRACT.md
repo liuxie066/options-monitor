@@ -20,15 +20,6 @@ result = calculate_option_performance(
 )
 ```
 
-The installed `om-strategy-core` wheel also exports the public types and functions directly:
-
-```python
-from om_strategy_core import (
-    ContractKey, TradeEvent, OptionFeeCashEvent, PeriodRequest, PeriodWindow,
-    normalize_performance_period, calculate_option_performance, cashflow_input_digest,
-)
-```
-
 In the call above, `events` contains typed canonical `TradeEvent` objects,
 including prior openings and controls needed to project the requested cash. `period` is an explicit
 `PeriodWindow` with a nonnegative start and positive-duration half-open effective interval `[t0,t1)`. Supply a nonempty collection
@@ -136,7 +127,7 @@ Record order and exact repeats do not change snapshot identity. Archive evidence
 identity. The hash binds content; it does **not independently authenticate** the caller's source,
 availability timestamp or archive completeness. `point_in_time_archive` means the supplied archive
 passed binding/time checks, not independently verified historical knowledge. Record period, scope,
-fee mode, cutoff, source commit and wheel/source content hash alongside a research result. Compare
+fee mode, cutoff, source commit and source content hash alongside a research result. Compare
 adjacent-window additivity only under the same frozen facts and policy. Later restatements cannot
 mutate earlier inputs or results.
 

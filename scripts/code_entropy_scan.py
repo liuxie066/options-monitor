@@ -15,7 +15,7 @@ if __package__:
 else:
     from guardrails_check import declared_public_names
 
-ROOTS = {"src", "domain", "om_strategy_core", "scripts", "plugins"}
+ROOTS = {"src", "domain", "scripts", "plugins"}
 TEXT = {".py", ".json", ".yaml", ".yml", ".toml", ".md", ".ini", ".cfg", ".sh", ".plist"}
 VERSION = "entropy-v1"
 

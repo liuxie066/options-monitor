@@ -79,3 +79,7 @@ account 子进程配置权威只绑定
 ## 回测指标退役（2026-10-30）
 
 用户要求不再保留旧兼容实现。当前源码移除 summarize/compare 的 v1/v2 公开接口及专用辅助代码，不提供转发或 OM → OB 依赖。调用方使用 OptionBench 的 csp_metrics 模块；公式测试随 owner 归 OB，OM 保留估值、市场/FX 资格、费用及规范现金基础测试。退役记录见 `docs/public_surface_retirements.json`。历史固定 wheel、锁和报告保持原件，不作为当前源码的兼容实现。
+
+## OptionBench 采集与打包解耦退役（2026-12-03）
+
+经用户批准，OM 与 OptionBench 完成全面解耦：移除生产热路径 `research_prescreen` 写入、9 个纯 OB 研究采集模块及 15 个 CLI 子命令、`om_strategy_core` wheel 打包壳、`strategy_sample_verify` 离线核对模块、以及 `domain/domain/performance/strategy_evaluation.py` 中的离线组合估值模拟器与 `cash_conversion.py` 的 2 个纯 OB FX 投影函数。`domain/domain/strategy_core.py`（含 `runtime_identity()`）、休市正股收盘估值与原生日历资格（`eligible_stock_marks`、`completed_daily_close_market`、`completed_stock_close_reference`、`trading_calendar_dates`、`intraday_trading_age_from_calendar`）、以及 OM 自身运维研究工具（`collect`/`handoff`、`storage_baseline`/`storage_gc`、`historical_cleanup`、`archive_*`）全部保留。退役记录见 `docs/public_surface_retirements.json`。

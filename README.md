@@ -408,9 +408,7 @@ om bot run --text "评价一下我的持仓"
 | Agent 和脚本的结构化接入约定 | [集成指南](https://github.com/liuxie066/options-monitor/blob/main/docs/AGENT_INTEGRATION.md) |
 | 产品范围、模块职责与调用链 | [产品架构](docs/PRODUCT_ARCHITECTURE.md)、[系统架构](docs/ARCHITECTURE.md) |
 | 共享入口与事实归属 | [共享 API 索引](docs/API_INDEX.md) |
-| 可复用策略核心与样本复核 | [策略核心与离线验收](docs/candidate_strategy.md)；设计目标不应直接当作已发布能力 |
-
-离线研究的 `om_strategy_core.evaluation` 提供估值、市场/FX 资格和规范现金基础。summarize/compare 的 v1/v2 接口及指标实现已从当前源码移除；回测收益、回撤、现金流稳定性、模拟接股风险及策略比较由 OptionBench 的 csp_metrics 模块维护，OM 不反向依赖 OB。缺资料仍按指标报告不足；这不是完整车轮或线上交易功能，详见 [API Index](docs/API_INDEX.md)。
+| 候选策略核心与规则 | [候选策略契约](docs/candidate_strategy.md)；设计目标不应直接当作已发布能力 |
 
 ## 配置、数据与操作边界
 

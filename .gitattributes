@@ -20,7 +20,6 @@
 
 /src -export-ignore
 /domain -export-ignore
-/om_strategy_core -export-ignore
 /configs -export-ignore
 /contracts -export-ignore
 /deploy -export-ignore

@@ -362,7 +362,7 @@ def tool_runs(source, selected, execute):
 
 def coverage_sources(source):
     """Source roots coverage must measure; plugin packages live under */src."""
-    roots = [name for name in ("src", "domain", "om_strategy_core", "scripts") if (source / name).is_dir()]
+    roots = [name for name in ("src", "domain", "scripts") if (source / name).is_dir()]
     roots += sorted(path.relative_to(source).as_posix()
                     for path in (source / "plugins").glob("*/src") if path.is_dir())
     return roots

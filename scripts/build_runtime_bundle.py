@@ -21,7 +21,7 @@ from src.application.runtime_bundle import (
     download_verified, materialize_bundle, safe_extract, sha256, validate_runtime,
 )
 
-SOURCE_DIRS = {"src", "domain", "om_strategy_core", "configs", "contracts", "services", "requirements", "constraints", "docs", "deploy"}
+SOURCE_DIRS = {"src", "domain", "configs", "contracts", "services", "requirements", "constraints", "docs", "deploy"}
 SOURCE_FILES = {
     "om", "om-agent", "VERSION", "LICENSE", "CHANGELOG.md", "README.md", "RUNBOOK.md", "DEPLOY.md",
     "CONFIGS.md", "CONFIGURATION_GUIDE.md", "SECURITY.md", "pyproject.toml", "requirements.txt", "constraints.txt",

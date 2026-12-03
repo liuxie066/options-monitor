@@ -16,12 +16,6 @@
 纯内容分页不建立文件读取重试上下文。测试：`tests/test_read_content.py`、
 `tests/test_project_reader.py`、`tests/test_project_runs.py` 及各业务分页测试。
 
-封存 FX 离线投影（已包含于 v4.6.8 源码）：`om_strategy_core.evaluation.project_run_fx_facts(raw, run_id=...)`。唯一纯实现位于 `domain/domain/performance/cash_conversion.py`，复用原来源/session 规则及事实构造；`src.application.current_fx_run._decode`、`src.application.cash_conversion.cash_fx_observation_facts` 和 infrastructure pair 验证继续引用同一 owner。公开入口检查封存身份/摘要和原始带时区时刻，不取当前行情、不读写文件；源投影成功不证明后续决策/日终用途资格或期间覆盖。回归见 `tests/test_native_fx_projection.py`。
-
-候选内嵌FX投影（已包含于 v4.6.8 源码）：同一facade的`project_candidate_fx_facts(raw, run_id=...)`直接消费`opening_candidate_snapshot.v3`原字节，校验候选身份、嵌套观察摘要/时刻及FX依赖引用，再共用上述币对资格及事实投影。结果的`run_fx_artifact_verification=reference_only`仅证明引用关系，不证明原run FX封存文件已取得；不构造替代封存包、不重算策略、不联网，实际用途资格仍由调用方委托原owner核验。
-
-决策FX标量：`om_strategy_core.evaluation.decision_exchange_rates(fx=..., at_ms=...)`先按原owner选择合格事实，再按线上输入计算顺序生成float标量（USD为float原报价的倒数）。不先求Decimal倒数后转换，避免与封存线上标量出现末位差异；调用方可继续精确核对，不扩大容差。回归见`tests/test_strategy_evaluation_owner.py::test_decision_fx_matches_live_float_input_direction`。
-
 新增功能涉及共享数据或计算时，先按业务词查本页，再读对应入口、契约及直接调用者。这里只记录可复用入口和责任边界；参数、类型、公式、TTL、舍入及错误码由源码和契约维护。
 
 本页覆盖当前核心共享能力，不是全部函数或 HTTP endpoint 清单。Python 入口供项目内部开发；人工操作用 `./om`，结构化操作用 `./om tools`。完整 Tool schema、权限和副作用从现有 `./om tools spec` 查询，参见 [Tool Reference](TOOL_REFERENCE.md)。运行环境采用哪个实现，仍须按 [Docs Index](INDEX.md) 核验实际版本和证据。
@@ -79,8 +73,7 @@
 | Tick 持仓滚仓与统一读取 | `src/application/close_advice_required_data.py::build_close_advice_required_data_plan`；同批评估 `src/application/short_put_roll.py::evaluate_frozen_position_roll`；封存报告 `src/application/close_advice_runner.py::run_close_advice`；Tool `position_advice_read` | 按标的方向 max_dte（默认 60）扩展现有预取；旧腿与目标合约共用同轮行情，CC 读取绑定 run/account/config 的股票证明。滚仓结果独立保存于 `roll_advice`，进入 Daily Brief 持仓和既有通知递送状态；候选 `per_contract` 由同一评估入口复用费用及纯策略按 1 手计算，通知合并同一动作并显示合计手数和每手收益。纯读 Tool 消费同一份最新 Brief，保留 partial/none/unable 与报价有效期。 | [持仓建议](CLOSE_ADVICE_CONTRACT.md)；`tests/test_tick_position_roll_pipeline.py`、`tests/test_tick_position_advice_views.py`、`tests/test_position_advice_read.py` |
 | 单腿开仓、candidate、收益、filter/rank | `domain/domain/engine/candidate_engine.py::calculate_opening_candidate_metrics`、`domain/domain/engine/candidate_engine.py::evaluate_opening_candidate_policy`、`domain/domain/engine/candidate_engine.py::rank_candidate_rows` | 规范化 OpenD 输入进入同一开仓计算、策略判定与排序；bid/ask、乘数、匹配波动率、价格取整和缺失语义保持原合同。普通 CSP/CC 的 delta 来源验证和上限硬筛由同一策略判定 owner 执行，不加入排序；组合策略仍进入其既有策略 owner。 | [候选策略](candidate_strategy.md)、[策略架构](STRATEGY_ARCHITECTURE.md)；`tests/test_candidate_engine_phase2_contract.py`、`tests/test_candidate_engine_parity.py` |
 | 期限匹配 RV、HK/US 共同跨年交易日历 | `src/application/short_vol_metrics.py::fetch_realized_volatility_snapshot`；离线来源 `src/application/hkex_hk_securities_2027.json`、`src/application/us_equities_2027.json` | 历史已完成前复权日线和当年交易日仍由 OpenD 提供；HK/US 共用按市场与下一年度注册的快照补齐流程；2027 HK 来源为 HKEX CT/077/26，US 来源为 NYSE 官方日期＋TradeStation Nasdaq 适用声明（非 Nasdaq 独立官方确认）。保留固定数据摘要、来源身份、适用限制与覆盖；原始 OpenD 缓存按市场/交易年隔离。半日市计一个日线 session；来源冲突、损坏、查询异常和未覆盖年份按到期档保留缺口，不替换 RV 公式或外推日历。 | [期限匹配 RV](candidate_strategy.md#7-期限匹配-rv)；`tests/test_short_vol_metrics.py`、`tests/test_short_vol_provider_evidence.py`、`tests/test_cross_year_rv.py`、`tests/test_cross_year_rv_flow.py`；候选缺口由 `opening_candidate_snapshot.py::candidate_universe_summary` 传至 Daily Brief |
-| 可安装策略核心、replaceable template、policy identity | `om_strategy_core::{resolve_strategy,calculate_metrics,calculate_constraints,evaluate_candidates}`；早期容量 `calculate_capacity`，已评价集合 `rank_candidates` / `explain_rank`；实现 `domain/domain/strategy_core.py` | 普通 CSP/CC 纯计算；代码内有限版本模板替换政策，资格与财务指标共享。应用先合并配置并冻结事实；扫描的 `decision_now_utc` 随规范化输入封存，离线指标入口读取它或校验显式时间一致；旧快照缺失时不可自动恢复历史时钟。新执行精确查找实现，封存历史读取不要求实现仍存在。运行身份由 `om_strategy_core.identity::runtime_identity` 验证；不含回测、外部模板加载或 Combo 新入口。 | [核心边界](candidate_strategy.md#21-可复用-csp--cc-核心)；`tests/test_strategy_core.py`、`tests/test_strategy_core_package.py` |
-| 离线样本一致性、封存复算 | `src/application/strategy_sample_verify.py::verify_sample`；同名 module CLI | 只读指定 run/account；复用封存 owner、`candidate_scanning.calculation_rejection`、`sell_put_cash.sell_put_opening_capacity`、`pipeline_context.apply_sell_put_fx_status` 与策略核心，输出指标、完整拒绝、排序、张数逐项差异和证据缺口；容量不可用单列原标签核对；无行情、时钟或参数补值。分阶段一致不代表生产验收或收益评估。 | [离线验收](candidate_strategy.md#15-离线样本一致性验收)；`tests/test_strategy_sample_verify.py` |
+| 内部策略核心、replaceable template、policy identity | `domain/domain/strategy_core.py::{resolve_strategy,calculate_metrics,calculate_constraints,evaluate_candidates}`；早期容量 `calculate_capacity`，已评价集合 `rank_candidates` / `explain_rank`；运行身份 `domain/domain/strategy_core.py::runtime_identity` | 普通 CSP/CC 纯计算；代码内有限版本模板替换政策，资格与财务指标共享。应用先合并配置并冻结事实；扫描的 `decision_now_utc` 随规范化输入封存，离线指标入口读取它或校验显式时间一致；旧快照缺失时不可自动恢复历史时钟。新执行精确查找实现，封存历史读取不要求实现仍存在。运行身份返回 source 模式与核心版本；不含独立 wheel 发行、回测、外部模板加载或 Combo 新入口。 | [核心边界](candidate_strategy.md#21-可复用-csp--cc-核心)；`tests/test_strategy_core.py` |
 | 指定标的卖出开仓查询、option_candidates、批量候选 | 注册 `src/application/agent_tools/candidate.py::OPTION_CANDIDATES_TOOL`；应用 `src/application/option_candidates.py::normalize_queries`、`option_candidates_tool`、`option_candidates_context` | 最多 5 项严格标准查询，支持请求级 `max_abs_delta`，复用 Candidate Engine；休市快照资格归 `domain/domain/opening_quote_policy.py::resolve_closed_market_reference`，只用于本查询，不放宽实时扫描。仅筛合约，不判断账户容量，财报只作注释。Bot 在 `bot.tools.call_read_tool` 整批校验可信市场和配置，未授权零行情调用；共享有界执行归 `src/application/read_execution.py`。 | [工具合同](TOOL_REFERENCE.md#指定标的卖出开仓候选)、[Bot](BOT_DESIGN.md#指定标的卖出开仓候选)；`tests/test_bot_option_candidates.py`、`tests/test_bot_read_execution.py`、`tests/test_candidate_engine_contract_only.py` |
 | 费用、fee、开仓估算 | `domain/domain/fee_calc.py::estimate_futu_option_sell_fee` | 候选阶段统一费用估算及版本/来源证据；不能拿候选估算冒充成交后的实际费用。成交和绩效复用持久化 fee provenance。 | [候选策略](candidate_strategy.md)、[绩效](OPTION_PERFORMANCE_DESIGN.md)；`tests/test_fee_calc.py` |
 | CSP 现金、CC 覆盖、担保、capacity | `domain/domain/risk_capacity.py::compute_sell_put_cash_capacity`、`domain/domain/risk_capacity.py::compute_sell_call_share_capacity`、`domain/domain/risk_capacity.py::evaluate_cash_snapshot` | 从账户现金/持仓、账本占用和有效 FX 计算能力；用途及可用判定不能由余额为正推断。多策略共享占用继续经现有分配 owner，不能各自承诺同一份资金/股票。 | [策略架构](STRATEGY_ARCHITECTURE.md)、[资金边界](EXTERNAL_HOLDINGS_ACCOUNT_RETIREMENT_DESIGN.md)；`tests/test_risk_capacity.py`、`tests/test_cash_secured_utils.py` |
@@ -139,13 +132,11 @@ rows/breakdowns、收益率和胜率使用同一批份额。`basis=opening_cohor
 
 ## 兼容、退役与尚未实现
 
-### 普通 CSP 离线估值与现金入口
+### 休市正股估值与日历资格
 
-`om_strategy_core.evaluation` 是离线估值与现金基础公开入口，领域实现在 `domain/domain/performance/strategy_evaluation.py`。合格市场/FX 投影、NAV、利息分红和情景估值继续由 OM 维护；既有费用、事件投影和现金归约仍复用原 owner。调用者传入显式持仓、市场原件和时点，不读取生产配置、账本或行情。缺失保留 incomplete，不把快照近似称为真实成交。
+`domain/domain/performance/strategy_evaluation.py` 保留生产所需的原生日历校验（`trading_calendar_dates`、`intraday_trading_age_from_calendar`）与休市正股收盘估值入口（`completed_stock_close_reference`、`completed_daily_close_market`、`eligible_stock_marks`）。原面向离线回测的 `om_strategy_core` 打包壳、离线组合估值器（`value_portfolio`、`EvaluationBook`、`legacy_market`、`convert_option_cashflow`、`bind_cash_conversions`、`resize_execution`、`close_execution`、`decision_exchange_rates`）以及 `strategy_sample_verify` 已从当前 OM 源码退役，详见 `docs/public_surface_retirements.json`。
 
-`tests/test_strategy_evaluation_owner.py` 直接验证该 facade 的期权负债/接股情景、300秒接收近似、连续日息、除息权利/派息幂等及 FX 不足。OB 使用 `prepare_om_performance.py` 固定 Git 来源构建 wheel；旧三文件 overlay 环境仍是历史固定输入，不应改写。策略、费用、市场/FX 资格和现金基础不迁入 OB。以下估值、现金及休市合同已包含于 v4.6.8 源码；这不证明任一线上环境已启用或取得合格输入。
-
-显式休市估值合同：市场对象可附 `closed_market_carry`，包含版本 `om.closed-market-carry.v1`、原观察毫秒及按市场固定的原生日历回执。`legacy_market` / `value_portfolio` 验证原观察为最后交易日的收盘观察、其报价当时有效、日历在本次估值时已知且覆盖完整、到估值日之间没有遗漏交易日；日历不要求早于原报价，原价和原有效/接收/失效时间保留，FX 仍按估值时点选择。原 `trading_calendar_dates` 移至 `domain/domain/performance/strategy_evaluation.py`，行情模块保持同名显式导入，避免维护第二套回执解析。`tests/test_closed_market_valuation.py` 覆盖开市缺价、跨漏采日、原价失效、日历可知时间及缺口、半日市和夏令时。OB 回测指标不回迁；实际估值仍需逐项验证输入资格。
+显式休市估值合同：市场对象可附 `closed_market_carry`，包含版本 `om.closed-market-carry.v1`、原观察毫秒及按市场固定的原生日历回执。`eligible_stock_marks` 验证原观察为最后交易日的收盘观察、其报价当时有效、日历在本次估值时已知且覆盖完整、到估值日之间没有遗漏交易日；日历不要求早于原报价，原价和原有效/接收/失效时间保留。原 `trading_calendar_dates` 位于 `domain/domain/performance/strategy_evaluation.py`，行情模块保持同名显式导入，避免维护第二套回执解析。`tests/test_closed_market_valuation.py` 与 `tests/test_closed_market_mark_selection_regression.py` 覆盖开市缺价、跨漏采日、原价失效、日历可知时间及缺口、半日市和夏令时。
 
 正股当前收盘估值的 v2 凭证由同一 owner 的 `completed_stock_close_reference` /
 `completed_daily_close_market` 构造并经 `eligible_stock_marks` 复验；它保留本次取得
@@ -158,12 +149,10 @@ rows/breakdowns、收益率和胜率使用同一批份额。`basis=opening_cohor
 复用同一收盘逻辑，`opening_quote_evidence.stock_valuation_quote_unavailable_reason`
 复验原始凭证。原始 `get_underlier_observation(s)` 仍保留 market_closed，
 不将收盘价升级成交易/扫描可用的 ready 观测；低层裸快照字段读取不承担估值资格。
-不在离线核心读取 OpenD 或账本。见 [接货报价合同](ASSIGNED_STOCK_RETURN_DESIGN.md#as-of报价与历史)
+见 [接货报价合同](ASSIGNED_STOCK_RETURN_DESIGN.md#as-of报价与历史)
 及 `tests/test_assigned_stock_completed_close.py`；已有 v1 语义不放宽。
 
-2026-10-31 用户另行接受历史封存OM规范化日历及原始回执未留存限制。`closed_market_carry.calendars[market]` 可显式使用 `om.legacy-normalized-calendar.v1`，绑定 `snapshot_original.raw_json/sha256`、与原件一致的 `source_observed_at_utc` 和 `native_receipt_status=not_retained`。同一owner核验旧 `sell_put_top1_market_calendar_snapshot.v2` 的原字节、内容及旧publisher规范化来源摘要，仍检查市场、交易时段、覆盖和可知时间；不重建券商回执，不改变原生日历合同，不补齐缺失行情。OB报告须保留来源限制；历史固定 overlay、wheel 和报告仍按原版本解释，不由新源码改写。
-
-`summarize_evaluation` / `compare_evaluations` 及其 `_v2` 接口、专用辅助代码与公式测试已从当前 OM 源码移除，不提供兼容转发。调用方须使用 OptionBench 的 csp_metrics 模块，公式回归由 OB 维护；OM 不反向依赖 OB。`tests/test_strategy_evaluation_owner.py` 验证退役接口不可用以及估值/现金基础仍可用。历史固定 wheel 和报告不改写；需要旧接口的外部调用方必须迁移或继续使用其显式固定的历史版本。OM 生产绩效及期间现金流 owner 不受影响。
+2026-10-31 留存的历史封存 OM 规范化日历仍可通过 `om.legacy-normalized-calendar.v1` 校验，绑定 `snapshot_original.raw_json/sha256`、与原件一致的 `source_observed_at_utc` 和 `native_receipt_status=not_retained`；不重建券商回执，不改变原生日历合同，不补齐缺失行情。OM 生产绩效及期间现金流 owner 不受影响。
 
 | 状态 | 入口 / 材料 | 新功能去向 |
 | --- | --- | --- |
