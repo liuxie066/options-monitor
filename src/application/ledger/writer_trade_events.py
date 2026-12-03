@@ -50,6 +50,7 @@ from .writer_common import (
     estimate_futu_executed_option_fee,
     execution_event_set_is_complete,
     finalize_current_decision_projection,
+    futu_physical_account_ids_from_raw,
     is_futu_physical_account_alias,
     is_retired_combo_strategy,
     json,
@@ -2253,13 +2254,34 @@ def _verify_standard_execution_replay_rows(
         raise ValueError("trade_execution_identity_conflict")
     _assert_outer_event_matches_execution(event, execution)
     for row in existing_rows:
-        stored = (row.get("raw_payload") or {}).get("execution_input")
+        row_raw = row.get("raw_payload") if isinstance(row.get("raw_payload"), Mapping) else {}
+        stored = row_raw.get("execution_input")
         if not isinstance(stored, dict):
             raise ValueError("legacy_execution_evidence_required")
-        if execution_source_identity_conflicts(row.get("raw_payload") or {}, stored):
+        if execution_source_identity_conflicts(row_raw, stored):
             raise ValueError("trade_execution_identity_conflict")
         require_same_execution(stored, execution)
-        _assert_outer_event_matches_execution(_canonical_storage_event(row), stored, persisted=True)
+        stored_ref = stored.get("broker_account_ref") if isinstance(stored.get("broker_account_ref"), Mapping) else {}
+        stored_broker = (
+            stored_ref.get("broker_id")
+            or row.get("broker")
+            or (row.get("contract_key") or {}).get("broker")
+            or row_raw.get("broker")
+        )
+        if normalize_broker(stored_broker) == "富途":
+            row_physical_ids = futu_physical_account_ids_from_raw(
+                row_raw,
+                ref_map=stored_ref,
+                event_id=row.get("event_id"),
+                internal_accounts=(
+                    row.get("account"),
+                    (row.get("contract_key") or {}).get("account"),
+                    row_raw.get("internal_account"),
+                ),
+                include_event_id=True,
+            )
+            if len(row_physical_ids) > 1:
+                raise ValueError("trade_execution_identity_conflict")
     if applied_execution_association_conflicts(
         None, execution_id, execution_economic_content(execution), applied_events=existing_rows,
     ):
@@ -2271,6 +2293,10 @@ def _verify_standard_execution_replay_rows(
         raise ValueError("trade_execution_split_incomplete")
     if sum(Decimal(str(row["contracts"])) for row in existing_rows) != Decimal(execution["quantity"]):
         raise ValueError("trade_execution_split_incomplete")
+    for row in existing_rows:
+        stored = (row.get("raw_payload") or {}).get("execution_input")
+        if isinstance(stored, dict):
+            _assert_outer_event_matches_execution(_canonical_storage_event(row), stored, persisted=True)
     incoming_outer_order_id = str(
         getattr(event, "order_id", None) or raw_payload.get("order_id") or ""
     ).strip()
