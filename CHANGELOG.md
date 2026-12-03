@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+## 4.6.83 - 2026-12-03
+
+### Improvements
+- 完成 OM 与 OptionBench 的采集与打包解耦：移除生产扫描热路径中的研究预筛写入、9 个纯 OptionBench 观察列表/序列采集模块及对应 15 个 CLI 子命令和 4 个 systemd 模板，并退役 `om_strategy_core` 打包壳与离线组合估值/FX 投影辅助实现；保留全部 OM 生产扫描、候选策略核心、休市收盘估值及运维归档工具，既有封存快照哈希与策略行为不变。
+
+### Bug Fixes
+- 修复周报回退旧扫描行情时遗漏扫描元数据解析失败缺口的问题：独立读取 `required_data_snapshot_manifest.json` 与 `tick_metrics.json`，在任一元文件损坏时保留另一文件的市场与封存时间线索并将可能覆盖所选旧扫描的解析失败纳入市场级 `data_gaps`，保持既有 96 小时旧行情政策与跨市场隔离。
+
 ## 4.6.82 - 2026-12-03
 
 ### Bug Fixes

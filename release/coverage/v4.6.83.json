@@ -1,0 +1,104 @@
+{
+  "schema_version": "release_delta_coverage.v2",
+  "target_version": "4.6.83",
+  "base": {
+    "tag": "v4.6.82",
+    "commit": "264520b59820bf9b036e607a722daa989b7371ab"
+  },
+  "reviewed_head": "b76a00e95304160a1cdb01d592586f9ca901cbb6",
+  "commits": [
+    {
+      "sha": "e2c9575dae612cc76426d2c75b4dd985f8744391",
+      "subject": "refactor(scan): unhook research prescreen writes from production hot path (#1350)"
+    },
+    {
+      "sha": "b919dd46df95cfcb5ada6a88b034a717ff108278",
+      "subject": "refactor(research): retire OptionBench watchlist and series collectors (#1351)"
+    },
+    {
+      "sha": "8b526368787c5e773f262b04b1f370efb19a9b3a",
+      "subject": "refactor(strategy-core): retire om_strategy_core wheel facade and OB offline evaluation (#1352)"
+    },
+    {
+      "sha": "9b7048a25d420c8e1f45a3b493ab688cc493f882",
+      "subject": "fix(reports): preserve scan metadata admission failures as market data gaps (#1353)"
+    },
+    {
+      "sha": "3ae04b13340d70e809d3982ffa48af97f7fd3be3",
+      "subject": "refactor(domain): decompose compute_portfolio_greeks_and_stress (#1348) (#1354)"
+    },
+    {
+      "sha": "b76a00e95304160a1cdb01d592586f9ca901cbb6",
+      "subject": "refactor(domain): decompose evaluate_position_risk_alerts (#1349) (#1355)"
+    }
+  ],
+  "release_notes": [
+    {
+      "category": "Improvements",
+      "text": "完成 OM 与 OptionBench 的采集与打包解耦：移除生产扫描热路径中的研究预筛写入、9 个纯 OptionBench 观察列表/序列采集模块及对应 15 个 CLI 子命令和 4 个 systemd 模板，并退役 `om_strategy_core` 打包壳与离线组合估值/FX 投影辅助实现；保留全部 OM 生产扫描、候选策略核心、休市收盘估值及运维归档工具，既有封存快照哈希与策略行为不变。",
+      "commits": [
+        "e2c9575dae612cc76426d2c75b4dd985f8744391",
+        "b919dd46df95cfcb5ada6a88b034a717ff108278",
+        "8b526368787c5e773f262b04b1f370efb19a9b3a"
+      ]
+    },
+    {
+      "category": "Bug Fixes",
+      "text": "修复周报回退旧扫描行情时遗漏扫描元数据解析失败缺口的问题：独立读取 `required_data_snapshot_manifest.json` 与 `tick_metrics.json`，在任一元文件损坏时保留另一文件的市场与封存时间线索并将可能覆盖所选旧扫描的解析失败纳入市场级 `data_gaps`，保持既有 96 小时旧行情政策与跨市场隔离。",
+      "commits": [
+        "9b7048a25d420c8e1f45a3b493ab688cc493f882"
+      ]
+    }
+  ],
+  "no_release_note": [
+    {
+      "commit": "3ae04b13340d70e809d3982ffa48af97f7fd3be3",
+      "reason": "纯内部保行为代码重构：拆分 domain/domain/portfolio_greeks_stress.py 中 compute_portfolio_greeks_and_stress 的圈复杂度并补充回归测试，不改变公开签名、返回结构、数值计算或运维行为。"
+    },
+    {
+      "commit": "b76a00e95304160a1cdb01d592586f9ca901cbb6",
+      "reason": "纯内部保行为代码重构：拆分 domain/domain/position_risk_alerts.py 中 evaluate_position_risk_alerts 的圈复杂度并补充回归测试，不改变公开签名、告警顺序、文案或投递契约。"
+    }
+  ],
+  "design_evidence": [
+    {
+      "commit": "e2c9575dae612cc76426d2c75b4dd985f8744391",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1350",
+        "docs/COMPATIBILITY_FREEZE.md"
+      ]
+    },
+    {
+      "commit": "b919dd46df95cfcb5ada6a88b034a717ff108278",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1351",
+        "docs/COMPATIBILITY_FREEZE.md"
+      ]
+    },
+    {
+      "commit": "8b526368787c5e773f262b04b1f370efb19a9b3a",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1352",
+        "docs/COMPATIBILITY_FREEZE.md"
+      ]
+    },
+    {
+      "commit": "9b7048a25d420c8e1f45a3b493ab688cc493f882",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1353"
+      ]
+    },
+    {
+      "commit": "3ae04b13340d70e809d3982ffa48af97f7fd3be3",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1354"
+      ]
+    },
+    {
+      "commit": "b76a00e95304160a1cdb01d592586f9ca901cbb6",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1355"
+      ]
+    }
+  ]
+}
