@@ -151,7 +151,7 @@ def test_hk_put_candidates_use_tighter_default(check_capacity, symbol, strike, s
 @pytest.mark.parametrize('mode,cap', [('put', .35), ('call', .35)])
 @pytest.mark.parametrize('value,accepted', [(.3407, True), (.3625, False)])
 def test_constraints_without_strategy_use_side_default(mode, cap, value, accepted):
-    from om_strategy_core import CurrencyConverter, ExchangeRates, ShortVolPortfolioContext, calculate_constraints
+    from domain.domain.strategy_core import CurrencyConverter, ExchangeRates, ShortVolPortfolioContext, calculate_constraints
 
     candidate = row(mode, delta=-value if mode == 'put' else value)
     constrained = calculate_constraints(

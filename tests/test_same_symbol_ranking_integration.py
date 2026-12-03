@@ -4,14 +4,87 @@ from copy import deepcopy
 import pandas as pd
 import pytest
 
-from domain.domain.strategy_core import evaluate_candidate_decision, validate_strategy_identity
-from src.application import strategy_sample_verify
+from domain.domain.strategy_core import (
+    CallCapacityInputs,
+    CurrencyConverter,
+    ExchangeRates,
+    InsuranceUnderwritingConfig,
+    PutCapacityInputs,
+    ShortVolPortfolioContext,
+    calculate_capacity,
+    calculate_constraints,
+    calculate_metrics,
+    evaluate_candidate_decision,
+    evaluate_candidates,
+    explain_ranked_candidates,
+    resolve_strategy,
+    validate_strategy_identity,
+)
+from src.application.candidate_scanning import attach_strategy_identity
 from src.application.daily_decision_brief_service import _candidate_view
 from src.application.daily_decision_brief_renderer import _candidate_metric_details
 from src.application.opening_candidate_snapshot import ranked_opening_candidates, OpeningCandidateSnapshotError
 from src.application.report_summaries import summarize_sell_put, summarize_sell_call
-from test_strategy_sample_verify import candidate, seal
+from test_opening_candidate_snapshot import _publish_opening_manifest, _scan_status, _seal_snapshot
 from test_same_symbol_ranking import _rows
+from test_scan_decision_clock import NOW, quote
+
+RATES = ExchangeRates(0.14, 0.92)
+
+
+def candidate(mode="put", symbol="NVDA", strike=90):
+    row = quote(
+        mode,
+        symbol=symbol,
+        stock_owner="US." + symbol,
+        strike=strike,
+        contract_symbol=f"US.{symbol}260918{mode[0].upper()}{strike}000",
+        decision_now_utc=NOW.isoformat(),
+        avg_cost=80,
+        shares_total=300,
+        shares_can_sell=200,
+        shares_locked=100,
+    )
+    if mode == "call":
+        row["spot"] = 85
+    strategy = resolve_strategy(
+        mode=mode, account="lx", market="us", config=InsuranceUnderwritingConfig(min_dte=7, max_dte=60)
+    )
+    row.pop("net_income_cny", None)
+    row.pop("option_contract_point_value_cny", None)
+    row.update(calculate_metrics(row, mode=mode, avg_cost=80, exchange_rates=RATES))
+    inputs = PutCapacityInputs((("USD", 100000),), (), "fresh") if mode == "put" else CallCapacityInputs(300, 200, 100)
+    capacity = calculate_capacity(
+        row, mode=mode, capacity_inputs=inputs, exchange_rate_converter=CurrencyConverter(RATES)
+    )
+    row.update(capacity)
+    if mode == "call":
+        row["max_new_contracts"] = capacity["covered_contracts_available"]
+    row = calculate_constraints(
+        row,
+        mode=mode,
+        risk_ctx=ShortVolPortfolioContext(None, {}, {}, None),
+        exchange_rate_converter=CurrencyConverter(RATES),
+        strategy=strategy,
+    )
+    row = attach_strategy_identity(row, strategy)
+    decision = evaluate_candidates([row], strategy=strategy)["decisions"][0]["opening_decision"]
+    assert decision["accepted"], decision["rejects"]
+    return decision["normalized_input"], decision
+
+
+def seal(base, records, mode="put"):
+    rows = [r for r, d in records if d["accepted"]]
+    payload = _seal_snapshot(
+        base,
+        run_id="parity",
+        account="lx",
+        scan_statuses=[_scan_status(s, mode, "completed") for s in sorted({r["symbol"] for r, d in records})],
+        final_candidates={mode: rows},
+        candidate_evaluations={mode: [{"normalized_input": r, "opening_decision": d} for r, d in records]},
+    )
+    _publish_opening_manifest(base, payload)
+    return payload
 
 
 @pytest.mark.parametrize("summarize", [summarize_sell_put, summarize_sell_call])
@@ -57,9 +130,9 @@ def test_full_group_seal_summary_offline_and_brief_agree(tmp_path, mode, missing
     )
     assert page["returned_count"] == 1
     assert page["ranked_summary"][0]["net_delivery_tier"] == ranked[0]["ranking"]["net_delivery_tier"]
-    checks = []
-    strategy_sample_verify._ranking_checks(payload, {d["candidate_id"] for d in payload["candidate_decisions"]}, checks)
-    assert checks and all(check["status"] == "matched" for check in checks), checks
+    recomputed = explain_ranked_candidates([r for r, _ in records], mode=mode)
+    for item in ranked:
+        assert recomputed[item["facts"]["contract_symbol"]] == item["ranking"]
     family = "sell_put" if mode == "put" else "covered_call"
     view = _candidate_view({**target["facts"], "ranking": target["ranking"]}, family=family, rank=2)
     assert view["metrics"]["net_delivery_tier"] == tier
@@ -69,9 +142,7 @@ def test_full_group_seal_summary_offline_and_brief_agree(tmp_path, mode, missing
     # Explanation drift is detected independently of a still-correct ordering.
     target_record = next(r for r in payload["ranked_candidates"] if r["candidate_id"] == target["candidate_id"])
     target_record["ranking"]["net_delivery_tier"]["priority"] = missing
-    checks = []
-    strategy_sample_verify._ranking_checks(payload, {d["candidate_id"] for d in payload["candidate_decisions"]}, checks)
-    assert any(check["category"] == "ranking_explanation" and check["status"] == "mismatched" for check in checks)
+    assert target_record["ranking"] != recomputed[target["facts"]["contract_symbol"]]
 
 
 def test_final_only_context_is_rejected_by_snapshot(tmp_path):

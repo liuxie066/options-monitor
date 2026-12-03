@@ -20,9 +20,14 @@ from domain.domain.engine.candidate_engine import (
     REJECT_RISK_DELTA_UNAVAILABLE,
 )
 from domain.domain.insurance_underwriting import InsuranceUnderwritingConfig
-from domain.domain.strategy_core import ResolvedStrategy, resolve_strategy, validate_strategy_identity, decision_time_from_input
+from domain.domain.strategy_core import (
+    ResolvedStrategy,
+    decision_time_from_input,
+    resolve_strategy,
+    runtime_identity,
+    validate_strategy_identity,
+)
 from domain.domain.symbol_identity import symbol_market
-from om_strategy_core.identity import runtime_identity
 from src.application.candidate_models import CandidateBaseValues, CandidateContractInput
 from src.application.earnings_calendar import annotate_candidates_with_earnings_evidence
 from src.application.required_data_coverage import required_data_candidate_coverage

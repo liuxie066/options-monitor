@@ -1076,7 +1076,7 @@ def test_qa_default_installer_really_installs_market_without_brokers(managed_tra
     template = tmp_path / "installer-template"
     shutil.copytree(ctx.previous, template)
     # The fixture template models an uninstalled release; core stays real.
-    for name in ("src", "domain", "om_strategy_core"):
+    for name in ("src", "domain"):
         shutil.copytree(ROOT / name, template / name, dirs_exist_ok=True,
                         ignore=shutil.ignore_patterns("__pycache__"))
     dependencies = dependency_site(tmp_path)

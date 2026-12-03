@@ -7,7 +7,7 @@ import json
 
 import pytest
 
-from om_strategy_core.evaluation import legacy_market
+from domain.domain.performance.strategy_evaluation import eligible_stock_marks
 from domain.domain.decision_state_fingerprint import canonical_sha256
 
 
@@ -55,9 +55,8 @@ def market():
 def test_closed_market_keeps_original_marks_and_times():
     raw = market()
     original = deepcopy(raw)
-    result = legacy_market(market=raw, base_currency="HKD", at_ms=ms("2026-10-24T07:56:00Z"))
-    assert result["stock_marks"][0]["price"] == 400
-    assert result["option_marks"][0]["price"] == 11
+    result = eligible_stock_marks(market=raw, at_ms=ms("2026-10-24T07:56:00Z"))
+    assert result[0]["price"] == 400
     assert raw == original
 
 
@@ -98,8 +97,8 @@ def test_explicit_legacy_calendar_keeps_original_bytes_and_marks():
     carry = raw["closed_market_carry"]
     carry["calendars"]["HK"] = legacy_calendar(carry["calendars"]["HK"])
     before = deepcopy(raw)
-    result = legacy_market(market=raw, base_currency="HKD", at_ms=ms("2026-10-24T07:56:00Z"))
-    assert result["stock_marks"][0]["price"] == 400
+    result = eligible_stock_marks(market=raw, at_ms=ms("2026-10-24T07:56:00Z"))
+    assert result[0]["price"] == 400
     assert raw == before
 
 
@@ -147,15 +146,15 @@ def test_legacy_calendar_does_not_waive_source_or_session_checks(case):
         calendar["native_receipt_status"] = "complete"
     carry["calendars"]["HK"] = calendar
     with pytest.raises(ValueError):
-        legacy_market(market=raw, base_currency="HKD", at_ms=ms("2026-10-24T07:56:00Z"))
+        eligible_stock_marks(market=raw, at_ms=ms("2026-10-24T07:56:00Z"))
 
 
 def test_calendar_known_after_quote_before_valuation_is_usable():
     raw = market()
     raw["closed_market_carry"]["calendars"]["HK"]["source_observed_at_utc"] = "2026-10-24T00:00:00Z"
     original = deepcopy(raw)
-    result = legacy_market(market=raw, base_currency="HKD", at_ms=ms("2026-10-24T07:56:00Z"))
-    assert result["option_marks"][0]["price"] == 11
+    result = eligible_stock_marks(market=raw, at_ms=ms("2026-10-24T07:56:00Z"))
+    assert result[0]["price"] == 400
     assert raw == original
 
 
@@ -199,13 +198,13 @@ def test_unproved_closed_market_cannot_extend_validity(case):
     else:
         calendar["receipt"]["rows"].append(deepcopy(calendar["receipt"]["rows"][0]))
     with pytest.raises(ValueError):
-        legacy_market(market=raw, base_currency="HKD", at_ms=at)
+        eligible_stock_marks(market=raw, at_ms=at)
 
 
 def test_ordinary_market_keeps_original_300s_expiry():
     raw = market()
     del raw["closed_market_carry"]
-    assert legacy_market(market=raw, base_currency="HKD", at_ms=ms("2026-10-24T07:56:00Z"))["stock_marks"] == []
+    assert eligible_stock_marks(market=raw, at_ms=ms("2026-10-24T07:56:00Z")) == []
 
 
 def test_half_day_uses_owner_close_and_us_dst_preserves_original_time():
@@ -217,7 +216,7 @@ def test_half_day_uses_owner_close_and_us_dst_preserves_original_time():
     for kind in ("stocks", "options"):
         for row in raw[kind]:
             row.update(available_at_ms=observed, valid_until_ms=observed + 300_000)
-    assert legacy_market(market=raw, base_currency="HKD", at_ms=ms("2026-10-24T07:56:00Z"))["stock_marks"]
+    assert eligible_stock_marks(market=raw, at_ms=ms("2026-10-24T07:56:00Z"))
     observed = ms("2026-10-30T19:56:00Z")
     raw["stocks"][0].update(
         symbol="US.ACME", currency="USD", available_at_ms=observed, valid_until_ms=observed + 300_000
@@ -240,4 +239,4 @@ def test_half_day_uses_owner_close_and_us_dst_preserves_original_time():
             )
         },
     )
-    assert legacy_market(market=raw, base_currency="USD", at_ms=ms("2026-11-01T20:56:00Z"))["stock_marks"]
+    assert eligible_stock_marks(market=raw, at_ms=ms("2026-11-01T20:56:00Z"))

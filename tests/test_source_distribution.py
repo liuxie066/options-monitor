@@ -18,7 +18,7 @@ PRODUCT_FILES = {
     "om", "om-agent", "VERSION", "LICENSE", "README.md", "CHANGELOG.md",
     "CONFIGS.md", "CONFIGURATION_GUIDE.md", "DEPLOY.md", "RUNBOOK.md", "SECURITY.md",
     "pyproject.toml", "requirements.txt", "constraints.txt",
-    "src/application/example.py", "domain/domain/example.py", "om_strategy_core/_build.py",
+    "src/application/example.py", "domain/domain/example.py",
     "configs/system.json", "configs/examples/config.yaml.example",
     "contracts/portfolio-management/v1.openapi.json",
     "deploy/logrotate/options-monitor.conf.in", "services/systemd/example.service",

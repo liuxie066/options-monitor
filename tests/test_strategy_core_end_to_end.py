@@ -9,7 +9,8 @@ import pytest
 
 from candidate_evidence_helpers import earnings_evidence
 from domain.domain.insurance_underwriting import InsuranceUnderwritingConfig
-from om_strategy_core import CurrencyConverter, ExchangeRates, resolve_strategy
+from domain.domain.currency_conversion import CurrencyConverter, ExchangeRates
+from domain.domain.strategy_core import resolve_strategy
 from src.application.scan_sell_put import compute_metrics
 from src.application.candidate_models import CandidateContractInput
 from src.application.sell_put_strategy_risk import enrich_and_filter_sell_put_underwriting

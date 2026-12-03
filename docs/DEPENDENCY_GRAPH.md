@@ -12,8 +12,8 @@ Limitations: this captures Python import edges only. It does not see dynamic imp
 
 ## Summary
 
-- Python files scanned: 1625 (`src`: 639, `domain`: 107, `scripts`: 36, `tests`: 839)
-- Internal import edges: 14643 total, 4784 production/script edges excluding tests
+- Python files scanned: 1614 (`src`: 638, `domain`: 107, `scripts`: 36, `tests`: 833)
+- Internal import edges: 14550 total, 4756 production/script edges excluding tests
 - Parse errors: 0
 - Boundary guard status: **PASS**
 - Production module cycles: 0
@@ -31,10 +31,9 @@ flowchart LR
   domain_services["domain.services"]
   domain["domain.domain"]
   storage["domain.storage"]
-  application -->|774| domain
+  application -->|771| domain
   application -->|4| domain_services
   application -->|237| infrastructure
-  application -->|2| om_strategy_core
   application -->|65| storage
   domain_services -->|6| domain
   domain_services -->|2| storage
@@ -43,7 +42,6 @@ flowchart LR
   interfaces -->|252| application
   interfaces -->|4| domain
   interfaces -->|6| infrastructure
-  om_strategy_core -->|9| domain
   scripts -->|105| application
   scripts -->|6| domain
   scripts -->|11| infrastructure
@@ -51,13 +49,12 @@ flowchart LR
   scripts -->|2| tests
   src -->|1| application
   storage -->|1| domain
-  tests -->|7354| application
-  tests -->|891| domain
+  tests -->|7317| application
+  tests -->|883| domain
   tests -->|2| domain_services
-  tests -->|516| infrastructure
+  tests -->|511| infrastructure
   tests -->|528| interfaces
-  tests -->|14| om_strategy_core
-  tests -->|104| scripts
+  tests -->|103| scripts
   tests -->|79| storage
 ```
 
@@ -65,7 +62,7 @@ flowchart LR
 
 | from | to | imports |
 |---|---|---|
-| application | domain | 774 |
+| application | domain | 771 |
 | interfaces | application | 252 |
 | application | infrastructure | 237 |
 | scripts | application | 105 |
@@ -73,13 +70,11 @@ flowchart LR
 | infrastructure | application | 48 |
 | scripts | infrastructure | 11 |
 | infrastructure | domain | 9 |
-| om_strategy_core | domain | 9 |
 | interfaces | infrastructure | 6 |
 | domain_services | domain | 6 |
 | scripts | domain | 6 |
 | application | domain_services | 4 |
 | interfaces | domain | 4 |
-| application | om_strategy_core | 2 |
 | domain_services | storage | 2 |
 | scripts | interfaces | 2 |
 | scripts | tests | 2 |
@@ -90,13 +85,12 @@ flowchart LR
 
 | from | to | imports |
 |---|---|---|
-| tests | application | 7354 |
-| tests | domain | 891 |
+| tests | application | 7317 |
+| tests | domain | 883 |
 | tests | interfaces | 528 |
-| tests | infrastructure | 516 |
-| tests | scripts | 104 |
+| tests | infrastructure | 511 |
+| tests | scripts | 103 |
 | tests | storage | 79 |
-| tests | om_strategy_core | 14 |
 | tests | domain_services | 2 |
 
 ## Compressed Production Package Graph
@@ -105,7 +99,7 @@ The full compressed Mermaid graph is in [`docs/dependency_graph.mmd`](dependency
 
 | from | to | imports |
 |---|---|---|
-| src.application | domain.domain | 342 |
+| src.application | domain.domain | 341 |
 | src.interfaces | src.application | 206 |
 | src.application.ledger | domain.domain | 191 |
 | src.application | src.infrastructure | 176 |
@@ -117,10 +111,10 @@ The full compressed Mermaid graph is in [`docs/dependency_graph.mmd`](dependency
 | src.infrastructure | src.application | 47 |
 | src.application | src.application.ledger | 45 |
 | src.application.research | src.application | 37 |
-| src.application | domain.domain.engine | 33 |
 | src.application.trades | src.application.ledger | 33 |
-| domain.domain | domain.domain.ledger | 33 |
 | src.application.ledger | src.application | 32 |
+| domain.domain | domain.domain.ledger | 32 |
+| src.application | domain.domain.engine | 31 |
 | src.application.positions | src.application | 31 |
 | src.application.inbound | src.application | 29 |
 | src.application.multi_tick | src.application | 27 |
@@ -145,7 +139,6 @@ The full compressed Mermaid graph is in [`docs/dependency_graph.mmd`](dependency
 | domain.domain.engine | domain.domain | 9 |
 | src.application.positions | domain.domain.ledger | 8 |
 | src.application.trades | domain.domain.ledger | 8 |
-| om_strategy_core | domain.domain | 8 |
 | src.application.positions | src.application.ledger | 7 |
 | src.application.positions | src.infrastructure | 7 |
 | domain.domain | domain.domain.engine | 7 |
@@ -164,7 +157,8 @@ The full compressed Mermaid graph is in [`docs/dependency_graph.mmd`](dependency
 | src.interfaces | domain.domain | 3 |
 | src.interfaces | src.application.positions | 3 |
 | scripts | domain.domain | 3 |
-| src.application | om_strategy_core | 2 |
+| src.application.ledger | src.application.settings | 2 |
+| src.application.multi_tick | domain.storage | 2 |
 
 ## Boundary Checks
 

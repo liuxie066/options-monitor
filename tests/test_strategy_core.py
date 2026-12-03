@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 from candidate_evidence_helpers import delta_evidence
 
-from om_strategy_core import (
+from domain.domain.strategy_core import (
     __version__, CallCapacityInputs, CurrencyConverter, ExchangeRates, InsuranceUnderwritingConfig,
     PutCapacityInputs, ShortVolPortfolioContext, calculate_constraints, calculate_metrics,
     evaluate_candidates, resolve_strategy, runtime_identity,

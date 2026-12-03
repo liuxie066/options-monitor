@@ -213,7 +213,7 @@ def qa(tmp_path, qa_python):
     assert ASSETS.is_dir() and WHEELHOUSE.is_dir() and SDK.is_dir(), 'QA input artifacts required'
     root = tmp_path/'release'
     root.mkdir()
-    for directory in ('src', 'domain', 'om_strategy_core', 'constraints'):
+    for directory in ('src', 'domain', 'constraints'):
         shutil.copytree(ROOT/directory, root/directory, ignore=shutil.ignore_patterns('__pycache__', '*.pyc'))
     shutil.copy2(ROOT/'VERSION', root/'VERSION')
     (root/'requirements').mkdir()

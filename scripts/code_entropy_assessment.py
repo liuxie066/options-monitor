@@ -84,7 +84,7 @@ def enqueue(queue, candidates, decisions, ledger):
 
 
 def _path_tier(path: str) -> int:
-    if path.startswith(("domain/", "om_strategy_core/")):
+    if path.startswith("domain/"):
         return 0
     if path.startswith("src/application/"):
         return 1

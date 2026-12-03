@@ -43,6 +43,11 @@ from domain.domain.strategy_identity import (
 __version__ = "0.2.1"
 
 
+def runtime_identity() -> dict[str, str | None]:
+    """Return source runtime identity for sealed strategy snapshots."""
+    return {"mode": "source", "core_version": __version__, "build_digest": None}
+
+
 def _mode(mode: str) -> str:
     if mode not in ("put", "call"):
         raise ValueError("mode must be put or call")

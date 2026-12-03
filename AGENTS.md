@@ -88,13 +88,12 @@ Do not recreate an existing environment unless needed. The launchers and Makefil
 | CLI help / tool schema | `./om help`; `./om tools spec` |
 | Start interactive CLI | `./om` in a terminal; first-run wizard: `./om setup init`. Inspect the selected runtime target first; saving configuration, scanning and services retain their authorization gates |
 | Preview runtime config build | `./om config build --source yaml --market <us-or-hk> --config-yaml <isolated-config.yaml> --output <isolated-runtime.json> --dry-run`; replace placeholders with the actual scope. Writing requires the appropriate target authorization; see [Config Contract](CONFIGS.md) |
-| Build strategy-core wheel | `./.venv/bin/python -m pip wheel --no-deps . -w <temporary-wheel-directory>`; this packages only the reusable strategy core, not the whole OM application. See [strategy-core contract](docs/candidate_strategy.md) |
 | Focused regression | `./.venv/bin/python -m pytest <relevant-test-paths> -q`; select by [Tests Guide](tests/README.md) |
 | Full automatic test discovery | `make test` (`make test-all` is an alias) |
 | Lint / standalone smoke | `make lint`; `make smoke` |
 | Documentation / tracking / sensitive artifacts | `./.venv/bin/python scripts/guardrails_check.py --check-doc-wording --check-runtime-config-tracking --check-sensitive-artifacts`; `git diff --check` |
 
-Test/lint/smoke targets are defined in [Makefile](Makefile); CI retains full regression discovery across shards. OM runs directly from Python source; release source archives and publishing checks belong to [Release Process](docs/RELEASE_PROCESS.md), not the wheel build above. These are command references, not permission to install, scan, publish or change a running instance.
+Test/lint/smoke targets are defined in [Makefile](Makefile); CI retains full regression discovery across shards. OM runs directly from Python source; release source archives and publishing checks belong to [Release Process](docs/RELEASE_PROCESS.md). These are command references, not permission to install, scan, publish or change a running instance.
 
 ## Entry Point Ladder
 

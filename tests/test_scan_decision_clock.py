@@ -9,7 +9,7 @@ import pytest
 from conftest import phase2_opening_row
 from domain.domain.decision_state_fingerprint import canonical_sha256
 from domain.domain.engine import CandidateCalculationError
-from om_strategy_core import calculate_metrics
+from domain.domain.strategy_core import calculate_metrics
 from src.application import candidate_scanning, scan_sell_call, scan_sell_put
 from src.application.opening_candidate_snapshot import (
     OpeningCandidateSnapshotError, load_opening_candidate_snapshot, validate_opening_candidate_snapshot,

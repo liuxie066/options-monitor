@@ -50,9 +50,7 @@
 
 ### 2.1 可复用 CSP / CC 核心
 
-`om-strategy-core` 是 Python ≥3.12、仅依赖标准库的本地安装包，公共导出为
-`om_strategy_core`。实现仍只有一份 `domain.domain`；费用、容量、集中度及排序
-继续委托各自现有 owner。发行包不包含 OM 应用层、行情服务、存储适配器或运行配置。
+`domain/domain/strategy_core.py` 是 OM 内部仅依赖标准库的纯策略核心实现；费用、容量、集中度及排序继续委托各自现有 `domain/domain` owner，不包含 OM 应用层、行情服务、存储适配器或运行配置。原独立 wheel 包装入口 `om_strategy_core` 已退役。
 
 | 入口 | 输入与结果 |
 | --- | --- |
@@ -71,7 +69,7 @@
 缺失、无效或无时区的封存时间不能默认替换成当前时间。旧快照没有该字段仍可读取，
 但不具备自动恢复历史决策时钟的条件；旧调用显式指定时间仍可做情景计算，不能据此
 宣称恢复了真实历史时间。没有候选计算的空扫描不产生合约级决策时间记录。
-离线复算入口是 `om_strategy_core.calculate_metrics`；应用层 scanner 的 `compute_metrics`
+离线复算入口是 `domain.domain.strategy_core.calculate_metrics`；应用层 scanner 的 `compute_metrics`
 是扫描适配器，会重新规范化行情输入且不消费行内决策时钟，不能作为历史重放入口。
 本字段补齐时钟证据，不代表完整收益回测或全部历史行为等价已经验收。
 
@@ -118,20 +116,12 @@ FX 保持原始 `usd_per_cny`、`cny_per_hkd` 的运算顺序和舍入位置。
 收入及 point value 的缺失补算与 CC `covered_notional_cny` 的 `setdefault`
 语义分别保留。不能用派生倒数替换原始汇率来证明数值等价。
 
-运行身份由 `om_strategy_core.runtime_identity` 在计算外读取：
-源码及 editable 运行返回 `mode=source`、核心版本和空构建摘要；
-隔离 wheel 运行须显式调用 `runtime_identity(mode="installed")`，
-校验发行清单、代码内容及实际模块来源后才返回构建摘要。
-源码模式不能证明正在执行某个已验证 wheel。
-核心版本独立于 OM 的 `VERSION`；模板版本表示实现合同，与核心包版本独立。
-可用 `python -m pip wheel --no-deps . -w <临时构建目录>` 构建本地包；
-安装验证应在仓库外的干净虚拟环境执行。
+运行身份由 `domain.domain.strategy_core.runtime_identity` 在计算外读取，
+返回 `mode=source`、核心版本和空构建摘要（`build_digest=None`），与既有封存快照格式保持一致。
+核心版本独立于 OM 的 `VERSION`；模板版本表示实现合同，与核心版本独立。
+原独立 wheel 发行与 `installed` 模式校验已随 OM × OptionBench 解耦退役。
 
-包验证和合成回归不等于真实历史验收。阶段最终验收仍需 CSP、CC 的完整归档输入，
-在固定旧提交、相同参数与时钟下逐字段精确比较。缺少合格归档时不能宣称阶段验收完成。
-该源码变更也不构成发布或生产升级证据。
-
-后续回测项目可引用同一核心；特征准备、历史数据质量与收益评估由该项目另行验证。
+后续回测项目如需复用策略核心，应保持单向依赖；特征准备、历史数据质量与收益评估不在 OM 内维护。
 未来 Combo 保留独立多腿入口，Funding Put 使用完整合格集合，Long Call 不套用卖出
 CC 的持股覆盖或成本底价。组合资金、风险和排序由组合 owner 决定，本期不扩展 Combo。
 
@@ -870,51 +860,6 @@ Wheel 扫描包装候选时必须复制选中的手数评估字典，再附加�
 各手数的费用或容量事实。验收同时覆盖全额分配与既有部分分配测试，候选可序列化且最终
 证据不含内部评估表。
 
-
-## 15. 离线样本一致性验收
-
-在包含封存 `output_runs/<run_id>/` 依赖文件的离线目录执行：
-
-```bash
-./.venv/bin/python -m src.application.strategy_sample_verify \
-  --runtime-root /path/to/offline-bundle --run-id <run_id> --account lx
-```
-
-工具只读取明确指定的账户和运行批次，JSON 写到标准输出。它复用 manifest、快照和 prepared
-context 的原有校验入口，再调用 `om_strategy_core`；不拉行情、不读取当前账户事实、不取当前
-时间、不补缺失参数，也不改推荐、排序、张数或运行状态。
-
-结果逐项列出 `category`、`location`、封存值和复算值，缺失时给出原因；报告绑定 run/account、
-manifest 与 snapshot 哈希。退出码为 `0=matched`、`1=mismatched`、`2=insufficient_evidence`。
-存在确定差异时总体为 mismatched，同时保留不足项；没有差异但有缺口时为 insufficient_evidence。
-空样本、未完成范围以及不兼容的策略身份不能算通过。
-
-这是封存事实上的分阶段核对：指标复算使用决策时钟和绑定的历史汇率，并通过原承保核心投影
-最终指标；过滤比较封存承保输入上的接受结果和拒绝原因；排序比较封存接受集合；张数调用原容量入口。
-不复验行情供应商、账户资格或历史组合约束的真实性，不评价哪种策略收益更好。
-
-CSP 核对先复用 `sell_put_cash.sell_put_opening_capacity` 的现金与结算占款前置链。
-绑定的 prepared portfolio/ledger 及其资格事实缺失时保留不足；前置链明确不可用时，复用原现金
-enricher 投影，比较原因和标签，单列 `capacity_unavailable`。该类别的一致与零标签不代表数值容量
-或历史 FX 资格验收。可用分支才比较数值张数，要求显式现金/占款映射和封存 FX 输入。
-CC 仍需要 `shares_total`、`shares_can_sell`、`shares_locked`；不从已计算可用现金倒推原始事实。
-
-新快照可携带 `capacity_fx_evidence`，保存扫描实际投影、有效换算值、评估时间、原观察摘要、run FX
-依赖摘要，以及 `_sell_put_fx_status` 的存在状态和值。读取本地封存时，从绑定 run FX 原件按封存时刻
-重投影并比对实际观察；状态标记由 prepared 上下文与原扫描赋值 owner 复算后核对。验证器消费
-已绑定的实际投影；字段不存在与显式
-null 不互换，损坏的新证据不能降级回旧事实。旧样本没有新证据时，数值容量仍需显式 prepared FX
-标记；不能按今天时钟重新判断历史新鲜度。历史人民币指标需要绑定的换算值与匹配 run FX 摘要。
-旧样本缺 `decision_now_utc` 时不能拿封存时间代替。
-
-计算拒绝由扫描和验证器复用同一分类 owner，比较完整阶段、类别、消息、指标与阈值；原始状态缺失
-仍报不足。新快照的 `ranking_inputs` 保存快照层全账户排序调用前的候选 ID 顺序和 profile，经现有
-快照与 manifest 哈希链绑定。验证器按此输入调用原排序入口并比较全序；该证据不证明更早的每标的
-排序调用。旧样本无输入顺序且多标的尾序有歧义时，仍只核对代表候选并报告尾部不足。
-
-source 模式的版本身份只能证明声明的核心/模板兼容，没有 build digest，不能证明与历史部署
-逐字节相同。未提交源码的开发验收需另记基线与完整补丁/源码摘要，不冒充正式固定提交来源证明。
-即使分阶段结果 matched，也不等于生产验收完成；自然新样本的正向 FX、容量与多组排序仍需单独验收。
 
 ## 16. 规则分层（两把尺子）与禁入黑名单
 
