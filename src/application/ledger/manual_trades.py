@@ -44,7 +44,11 @@ from src.application.ledger.writer import (
     persist_trade_event_object,
     projection_diagnostics_summary,
 )
-from src.application.ledger.writer_common import reject_retired_combo_yield_manual_write
+from src.application.ledger.writer_common import (
+    authoritative_lot_strategy_state,
+    reject_newly_formed_retired_combo_attribution,
+    reject_retired_combo_yield_manual_write,
+)
 from src.application.ledger.lot_resolver import (
     contract_key_from_lot_fields,
     lot_contract_value,
@@ -733,7 +737,15 @@ def _build_manual_adjust_event(
     strategy_group_id: str | None = None,
     strategy_snapshot: dict[str, Any] | None = None,
     as_of_ms: int | None = None,
+    lot_strategy_states: dict[str, dict[str, Any]] | None = None,
 ) -> tuple[TradeEvent, PositionLotPatch]:
+    effective_fields = current_fields or fields or {}
+    before_strategy_state = authoritative_lot_strategy_state(
+        lot_id=str(lot_id),
+        event_rows=event_rows,
+        current_fields=effective_fields if isinstance(effective_fields, dict) else None,
+        lot_strategy_states=lot_strategy_states,
+    )
     _reject_retired_combo_yield_manual_write(
         action="manual adjust",
         strategy=strategy,
@@ -741,9 +753,12 @@ def _build_manual_adjust_event(
         strategy_group_id=strategy_group_id,
         strategy_snapshot=strategy_snapshot,
         existing_strategy_group_id=(
-            (current_fields or fields or {}).get("strategy_group_id")
-            if isinstance(current_fields or fields, dict)
-            else None
+            before_strategy_state.get("strategy_group_id")
+            or (
+                effective_fields.get("strategy_group_id")
+                if isinstance(effective_fields, dict)
+                else None
+            )
         ),
     )
     fields = assert_position_lot_target_matches_current_state(
@@ -776,6 +791,13 @@ def _build_manual_adjust_event(
         as_of_ms=event_time_ms,
     )
     patch = patch_contract.to_dict()
+    after_strategy_state = reject_newly_formed_retired_combo_attribution(
+        action="manual adjust",
+        before_state=before_strategy_state,
+        patch=patch,
+    )
+    if lot_strategy_states is not None:
+        lot_strategy_states[str(lot_id)] = after_strategy_state
     voided_event_ids = {valid_void_target_event_id(row) for row in event_rows}
     previous_adjustment = next((
         row for row in reversed(event_rows)
@@ -995,6 +1017,7 @@ def persist_manual_adjust_events(
                 )
 
         event_rows = event_snapshot.events
+        lot_strategy_states: dict[str, dict[str, Any]] = {}
         prepared: list[tuple[str, TradeEvent, PositionLotPatch]] = []
         for lot_id, fields, item in validated:
             current_fields = current_by_lot_id[lot_id]
@@ -1004,6 +1027,7 @@ def persist_manual_adjust_events(
                 fields=fields,
                 current_fields=current_fields,
                 event_rows=event_rows,
+                lot_strategy_states=lot_strategy_states,
                 **item,
             )
             prepared.append((lot_id, event, patch_contract))

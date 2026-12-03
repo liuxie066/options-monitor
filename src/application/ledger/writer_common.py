@@ -21,11 +21,17 @@ from domain.domain.fee_calc import estimate_futu_executed_option_fee
 from domain.domain.ledger import ContractKey, TradeEvent
 
 from domain.domain.ledger.position_fields import (
+    apply_strategy_metadata_patch,
     effective_contracts_open,
     effective_expiration_ymd,
     effective_multiplier,
     effective_strike,
+    strategy_metadata_fields_from_payload,
     strip_retired_strategy_metadata,
+)
+from domain.domain.wheel.projection import (
+    lot_strategy_metadata_from_trade_events,
+    merge_lot_strategy_metadata,
 )
 
 from domain.domain.lifecycle_allocation import (
@@ -218,16 +224,26 @@ _RETIRED_COMBO_ATTRIBUTION_KEYS = (
 )
 
 
-def is_retired_combo_strategy(value: Any) -> bool:
+def canonical_retired_combo_strategy_group(value: Any) -> str | None:
     if value is None:
-        return False
+        return None
     text = str(value).strip()
     if not text:
-        return False
-    return (
-        canonical_strategy_id(text) in _RETIRED_COMBO_STRATEGY_IDS
-        or text in _RETIRED_COMBO_STRATEGY_LABELS
-    )
+        return None
+    if text in _RETIRED_COMBO_STRATEGY_LABELS:
+        return STRATEGY_COMBO_YIELD
+    canonical = canonical_strategy_id(text)
+    if canonical == STRATEGY_COMBO_YIELD:
+        return STRATEGY_COMBO_YIELD
+    if canonical in {"csp_lc", "sp_lc"}:
+        return "csp_lc"
+    if canonical == "cc_lp":
+        return "cc_lp"
+    return None
+
+
+def is_retired_combo_strategy(value: Any) -> bool:
+    return canonical_retired_combo_strategy_group(value) is not None
 
 
 def is_retired_combo_group_id(value: Any) -> bool:
@@ -411,6 +427,51 @@ def reject_retired_combo_yield_manual_write(
         for candidate_mode in (m.get("yield_enhancement_mode") for m in mappings):
             if is_retired_yield_enhancement_mode(candidate_mode):
                 raise ValueError(f"{action} with strategy=combo_yield has been retired")
+
+
+def authoritative_lot_strategy_state(
+    *,
+    lot_id: str,
+    event_rows: Sequence[Mapping[str, Any]] | None = None,
+    current_fields: Mapping[str, Any] | None = None,
+    lot_strategy_states: dict[str, dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Return a lot's authoritative strategy metadata from event history + current fields."""
+    key = str(lot_id or "").strip()
+    if lot_strategy_states is not None and key in lot_strategy_states:
+        return dict(lot_strategy_states[key])
+    event_state: dict[str, Any] = {}
+    if event_rows:
+        event_state = dict(lot_strategy_metadata_from_trade_events(event_rows).get(key, {}))
+    field_state = (
+        strategy_metadata_fields_from_payload(dict(current_fields), include_legacy=True)
+        if isinstance(current_fields, Mapping)
+        else {}
+    )
+    state = (
+        merge_lot_strategy_metadata(event_state, field_state)
+        if event_state
+        else field_state
+    )
+    if lot_strategy_states is not None and key:
+        lot_strategy_states[key] = dict(state)
+    return state
+
+
+def reject_newly_formed_retired_combo_attribution(
+    *,
+    action: str,
+    before_state: Mapping[str, Any] | None,
+    patch: Mapping[str, Any] | None,
+) -> dict[str, Any]:
+    """Apply patch to authoritative pre-change strategy state and reject newly formed retired combo attribution."""
+    before = dict(before_state or {})
+    if not isinstance(patch, Mapping):
+        return before
+    after = apply_strategy_metadata_patch(before, dict(patch), include_legacy=True)
+    if not payload_has_retired_combo_attribution(before) and payload_has_retired_combo_attribution(after):
+        raise ValueError(f"{action} with strategy=combo_yield has been retired")
+    return after
 
 
 def safe_int_count(value: Any) -> int:

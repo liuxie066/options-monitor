@@ -13,7 +13,7 @@ Limitations: this captures Python import edges only. It does not see dynamic imp
 ## Summary
 
 - Python files scanned: 1584 (`src`: 632, `domain`: 104, `scripts`: 36, `tests`: 812)
-- Internal import edges: 14148 total, 4652 production/script edges excluding tests
+- Internal import edges: 14168 total, 4653 production/script edges excluding tests
 - Parse errors: 0
 - Boundary guard status: **PASS**
 - Production module cycles: 0
@@ -31,7 +31,7 @@ flowchart LR
   domain_services["domain.services"]
   domain["domain.domain"]
   storage["domain.storage"]
-  application -->|744| domain
+  application -->|745| domain
   application -->|4| domain_services
   application -->|233| infrastructure
   application -->|65| storage
@@ -49,11 +49,11 @@ flowchart LR
   scripts -->|2| tests
   src -->|1| application
   storage -->|1| domain
-  tests -->|7044| application
-  tests -->|858| domain
+  tests -->|7058| application
+  tests -->|862| domain
   tests -->|2| domain_services
   tests -->|507| infrastructure
-  tests -->|529| interfaces
+  tests -->|530| interfaces
   tests -->|103| scripts
   tests -->|79| storage
 ```
@@ -62,7 +62,7 @@ flowchart LR
 
 | from | to | imports |
 |---|---|---|
-| application | domain | 744 |
+| application | domain | 745 |
 | interfaces | application | 251 |
 | application | infrastructure | 233 |
 | scripts | application | 105 |
@@ -85,9 +85,9 @@ flowchart LR
 
 | from | to | imports |
 |---|---|---|
-| tests | application | 7044 |
-| tests | domain | 858 |
-| tests | interfaces | 529 |
+| tests | application | 7058 |
+| tests | domain | 862 |
+| tests | interfaces | 530 |
 | tests | infrastructure | 507 |
 | tests | scripts | 103 |
 | tests | storage | 79 |
@@ -101,7 +101,7 @@ The full compressed Mermaid graph is in [`docs/dependency_graph.mmd`](dependency
 |---|---|---|
 | src.application | domain.domain | 326 |
 | src.interfaces | src.application | 205 |
-| src.application.ledger | domain.domain | 189 |
+| src.application.ledger | domain.domain | 190 |
 | src.application | src.infrastructure | 173 |
 | scripts | src.application | 85 |
 | src.application.ledger | domain.domain.ledger | 79 |

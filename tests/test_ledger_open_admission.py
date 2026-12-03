@@ -514,6 +514,122 @@ def test_r3_2_manual_adjust_and_open_reject_retired_leg_role_only_across_preview
     assert hist_econ_adj.result.created is True
 
 
+def test_r4_3_sequential_manual_and_normalized_adjusts_cannot_form_retired_combo_attribution(
+    tmp_path,
+) -> None:
+    """R4-3: sequential adjusts (sell_put then group_id, or reverse) cannot newly form retired combo attribution."""
+    from domain.domain.wheel.projection import lot_strategy_metadata_for_lot
+    from src.application.ledger.preflight import preflight_manual_adjust
+    from src.application.ledger.writer import persist_normalized_trade_events_atomically
+    from src.application.trades.normalizer import NormalizedTradeDeal
+
+    repo = _repo(tmp_path, "empty_off")
+
+    # Order A: first set leg_role="sell_put", then try to set strategy_group_id="R4-group".
+    lot_a = api.record_manual_position_open(repo, **_input("r4-3-order-a")).result.lot_id
+    assert lot_a
+    step1_a = api.record_manual_position_adjust(repo, lot_id=lot_a, leg_role="sell_put")
+    assert step1_a.result.created is True
+    assert lot_strategy_metadata_for_lot(lot_a, repo.list_trade_events()).get("leg_role") == "sell_put"
+    snap_a = _snapshot(repo)
+
+    for bad_kwargs in (
+        {"strategy_group_id": "R4-group"},
+        {"strategy_snapshot": {"strategy_group_id": "R4-group"}},
+    ):
+        with pytest.raises(ValueError, match="combo_yield has been retired"):
+            api.preview_manual_position_adjust(
+                repo, lot_id=lot_a, contracts=None, strike=None,
+                expiration_ymd=None, premium_per_share=None, opened_at_ms=None,
+                **bad_kwargs,
+            )
+        with pytest.raises(ValueError, match="combo_yield has been retired"):
+            preflight_manual_adjust(
+                repo, lot_id=lot_a, contracts=None, strike=None,
+                expiration_ymd=None, premium_per_share=None, opened_at_ms=None,
+                **bad_kwargs,
+            )
+        with pytest.raises(ValueError, match="combo_yield has been retired"):
+            api.record_manual_position_adjust(repo, lot_id=lot_a, **bad_kwargs)
+    with pytest.raises(ValueError, match="combo_yield has been retired"):
+        api.record_manual_position_adjustments(
+            repo,
+            [{"record_id": lot_a, "strategy_group_id": "R4-group"}],
+        )
+    assert _snapshot(repo) == snap_a
+
+    # Order B (reverse): first set strategy_group_id="R4-group-b", then try to set leg_role="sell_put".
+    lot_b = api.record_manual_position_open(repo, **_input("r4-3-order-b")).result.lot_id
+    assert lot_b
+    step1_b = api.record_manual_position_adjust(repo, lot_id=lot_b, strategy_group_id="R4-group-b")
+    assert step1_b.result.created is True
+    assert lot_strategy_metadata_for_lot(lot_b, repo.list_trade_events()).get("strategy_group_id") == "R4-group-b"
+    snap_b = _snapshot(repo)
+
+    for bad_kwargs in (
+        {"leg_role": "sell_put"},
+        {"strategy_snapshot": {"leg_role": "sell_put"}},
+    ):
+        with pytest.raises(ValueError, match="combo_yield has been retired"):
+            api.preview_manual_position_adjust(
+                repo, lot_id=lot_b, contracts=None, strike=None,
+                expiration_ymd=None, premium_per_share=None, opened_at_ms=None,
+                **bad_kwargs,
+            )
+        with pytest.raises(ValueError, match="combo_yield has been retired"):
+            api.record_manual_position_adjust(repo, lot_id=lot_b, **bad_kwargs)
+    with pytest.raises(ValueError, match="combo_yield has been retired"):
+        api.record_manual_position_adjustments(
+            repo,
+            [{"record_id": lot_b, "leg_role": "sell_put"}],
+        )
+    assert _snapshot(repo) == snap_b
+
+    # Normalized adjust single & intra-batch sequential steps MUST also reject newly formed retired combo attribution.
+    lot_c = api.record_manual_position_open(repo, **_input("r4-3-order-c")).result.lot_id
+    assert lot_c
+    snap_c = _snapshot(repo)
+
+    def _norm_adj(deal_id: str, target_lot: str, patch: dict, ts: int) -> NormalizedTradeDeal:
+        return NormalizedTradeDeal(
+            broker="富途", futu_account_id="1001", internal_account="lx",
+            deal_id=deal_id, order_id="ord-adj", symbol="NVDA", option_type="put",
+            side="sell", position_effect="adjust", contracts=0, price=0.0,
+            strike=100.0, multiplier=100, multiplier_source="cache",
+            expiration_ymd="2026-06-19", currency="USD", trade_time_ms=ts,
+            raw_payload={
+                "source_deal_id": deal_id,
+                "futu_account_id": "1001",
+                "target_lot_id": target_lot,
+                "record_id": target_lot,
+                "patch": patch,
+            },
+        )
+
+    # Single normalized adjust on lot_a (already has sell_put) adding strategy_group_id MUST fail.
+    with pytest.raises(ValueError, match="combo_yield has been retired"):
+        api.record_normalized_trade_event(
+            repo,
+            _norm_adj("adj-r4-3-single", lot_a, {"strategy_group_id": "R4-group"}, _ms("2026-05-03T00:00:00Z")),
+        )
+    # Intra-batch normalized adjust on lot_c: step 1 sell_put, step 2 group_id MUST fail atomically with zero writes.
+    with pytest.raises(ValueError, match="combo_yield has been retired"):
+        persist_normalized_trade_events_atomically(
+            repo,
+            [
+                _norm_adj("adj-r4-3-b1", lot_c, {"leg_role": "sell_put"}, _ms("2026-05-03T00:00:01Z")),
+                _norm_adj("adj-r4-3-b2", lot_c, {"strategy_group_id": "R4-batch-group"}, _ms("2026-05-03T00:00:02Z")),
+            ],
+        )
+    assert _snapshot(repo) == snap_c
+
+    # Pre-existing historical combo lot pure economic correction still succeeds.
+    hist_combo = _event(_input("r4-3-hist-combo", strategy_snapshot=_combo("funding_put", True)))
+    persist_trade_event_object(repo, hist_combo)
+    hist_adj = api.record_manual_position_adjust(repo, lot_id=hist_combo.lot_id, premium_per_share=1.85)
+    assert hist_adj.result.created is True
+
+
 @pytest.mark.parametrize("metadata", [None, {"strategy_group_id": "ordinary", "leg_role": "short_put"}])
 def test_nonmember_open_keeps_tail(tmp_path, metadata):
     _assert_admission(_repo(tmp_path), _input(strategy_snapshot=metadata), True, ordinary_tail=True)
