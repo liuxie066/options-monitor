@@ -227,18 +227,18 @@ Do not add:
 /attribute lx <execution_key> ordinary
 /attribute lx <execution_key> wheel <wheel_branch_id>
 /attribute lx <execution_key> wheel <branch_id_1>,<branch_id_2>,<branch_id_3>
-/attribute lx <execution_key> combo <strategy_group_id>
 /confirm attribution <operation_id>
 /cancel attribution <operation_id>
 ```
 
 `wheel` 的逗号列表按每张合约列一个完整分支 ID：上例把同一笔 3 张成交分别分给三个分支。
 部分平仓或待确认指派不会自动释放这三个分支的占用。
+已退役的 `combo` 归属写命令不再接受新指令；历史已入账组合记录保持只读可查。
 
 `execution_key` 使用查询返回的规范成交身份，不是 broker 原始订单编号。`/pending` 只列当前对话的预览。
 确认要求同一已鉴权渠道、sender、非空 conversation、当前写权限和签名，并重新检查账本资源与账户映射。
 模型没有 confirm/apply 权限；归属操作不下单、不重复记经济成交、不重发原成交回执。
-普通单腿确认不依赖 provider 容量；Wheel/Combo 依赖当前完整竞争证据和新鲜容量。
+普通单腿确认不依赖 provider 容量；Wheel 依赖当前完整竞争证据和新鲜容量。
 预览后实质变化需重新预览，重复确认按既有事实读回；取消已认领的操作不撤销账本。
 
 ## Concurrent message execution and unknown outcomes

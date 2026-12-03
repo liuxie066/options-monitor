@@ -372,6 +372,8 @@ def test_combo_yield_migration_rejects_invalid_or_active_values_all_scopes(scope
     {"accounts": {"lx": "observe"}},
     {"accounts": {"lx": "confirm"}},
     {"accounts": {"lx": "auto"}},
+    {"accounts ": {"lx": "auto"}},
+    {123: "bad", "extra": "y"},
 ])
 def test_combo_reconciliation_migration_rejects_invalid_containers_unknown_accounts_and_non_off(bad_combo_recon):
     doc = {
@@ -385,6 +387,40 @@ def test_combo_reconciliation_migration_rejects_invalid_containers_unknown_accou
         migrate_switch_document(doc)
     assert exc_info.value.code == "CONFIG_MIGRATION_CONFLICT"
     assert doc == before
+
+
+def test_combo_reconciliation_migration_accepts_case_normalized_top_level_accounts_and_rejects_duplicates(tmp_path):
+    from src.application.config_yaml import resolve_yaml_runtime_config
+
+    doc = {
+        "accounts": {"LX": {"type": "futu", "futu_account_id": "12345678"}},
+        "notifications": {"enabled": False},
+        "trade_intake": {"combo_reconciliation": {"accounts": {"lx": "off"}}},
+        "markets": {"us": {"accounts": ["lx"], "symbols": ["NVDA"]}},
+    }
+    src_yaml = tmp_path / "config.yaml"
+    src_yaml.write_text(yaml.safe_dump(doc, sort_keys=False), encoding="utf-8")
+    # Build succeeds under YAML authoring normalization.
+    built, _meta = resolve_yaml_runtime_config(repo_root=REPO, market="us", config_path=src_yaml)
+    assert built["accounts"] == ["lx"]
+    # Migration must agree with authoring normalization and remove inert combo_reconciliation.
+    migrated, changes = migrate_switch_document(doc)
+    assert "combo_reconciliation" not in migrated.get("trade_intake", {})
+    assert any(item["path"] == "trade_intake.combo_reconciliation" for item in changes)
+
+    # Duplicate account after normalization must still be rejected.
+    dup_doc = deepcopy(doc)
+    dup_doc["accounts"]["lx"] = {"type": "futu", "futu_account_id": "12345678"}
+    with pytest.raises(AgentToolError) as dup_exc:
+        migrate_switch_document(dup_doc)
+    assert dup_exc.value.code == "CONFIG_ERROR"
+
+    # Unknown account must still be rejected.
+    unknown_doc = deepcopy(doc)
+    unknown_doc["trade_intake"]["combo_reconciliation"]["accounts"]["sy"] = "off"
+    with pytest.raises(AgentToolError) as unk_exc:
+        migrate_switch_document(unknown_doc)
+    assert unk_exc.value.code == "CONFIG_MIGRATION_CONFLICT"
 
 
 def test_combo_migration_mixed_valid_and_invalid_writes_nothing(tmp_path):

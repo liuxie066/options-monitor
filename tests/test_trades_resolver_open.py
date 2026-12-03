@@ -549,7 +549,7 @@ def test_combo_yield_pair_intent_from_strategy_snapshot_records_independent_open
     assert "combo_yield_enrichment" not in result.diagnostics
 
 
-def test_combo_yield_explicit_pair_intent_preserves_incoming_relation_metadata() -> None:
+def test_combo_yield_explicit_pair_intent_strips_retired_attribution() -> None:
     snapshot = {
         "strategy": "yield_enhancement",
         "strategy_family": "sell_put",
@@ -586,17 +586,212 @@ def test_combo_yield_explicit_pair_intent_preserves_incoming_relation_metadata()
 
     assert result.status == "dry_run"
     fields = result.operations[0].to_payload()["fields"]
-    assert fields["strategy"] == "combo_yield"
-    assert fields["leg_role"] == "participation_call"
+    assert "strategy" not in fields
+    assert "leg_role" not in fields
+    assert "strategy_group_id" not in fields
     assert "yield_enhancement_mode" not in fields
-    assert "yield_enhancement_mode" not in fields["strategy_snapshot"]
-    assert fields["strategy_group_id"] == "attacker-group"
     assert fields["strategy_snapshot"] == {
-        **{
-            key: value
-            for key, value in snapshot.items()
-            if key not in {"strategy", "yield_enhancement_mode"}
-        },
-        "strategy": "combo_yield",
+        "strategy_family": "sell_put",
+        "strategy_source": "attacker-source",
     }
     assert "combo_yield_enrichment" not in result.diagnostics
+
+
+def test_broker_open_strips_retired_combo_yield_end_to_end_and_preserves_historical_replay(tmp_path) -> None:
+    from domain.domain.ledger import ContractKey, TradeEvent
+    import pytest
+    from src.application.ledger.api import (
+        build_trade_attribution_view,
+        read_trade_attribution_snapshot,
+        record_normalized_trade_event,
+    )
+    from src.application.ledger.repository import SQLiteOptionPositionsRepository
+    from src.application.ledger.writer import persist_trade_event_object
+
+    repo = SQLiteOptionPositionsRepository(tmp_path / "broker_open_retire.sqlite3", initialize=True)
+    us_cfg = {
+        "market": "us",
+        "accounts": ["lx"],
+        "account_settings": {"lx": {"futu": {"account_id": "1001", "trd_env": "REAL"}}},
+    }
+
+    # 1. Resolver preview + commit with top-level & snapshot retired aliases strips attribution, keeps economics.
+    resolver_deal = _deal(
+        deal_id="deal-retire-resolver-1",
+        futu_account_id="1001",
+        symbol="NVDA",
+        option_type="put",
+        side="sell",
+        position_effect="open",
+        contracts=2,
+        price=3.25,
+        strike=110.0,
+        multiplier=100,
+        expiration_ymd="2026-09-18",
+        currency="USD",
+        trade_time_ms=1_780_000_100_000,
+        raw_payload={
+            "strategy": "ye",
+            "leg_role": "funding_put",
+            "strategy_group_id": "combo_yield:lx:attacker-1",
+            "structure_mode": "same_expiry_pair",
+            "strategy_snapshot": {
+                "strategy": "yield_enhancement",
+                "leg_role": "funding_put",
+                "strategy_group_id": "combo_yield:lx:attacker-1",
+                "yield_enhancement_mode": "legacy",
+            },
+        },
+    )
+    preview = resolve_trade_deal(resolver_deal, repo=repo, state={}, apply_changes=False)
+    assert preview.status == "dry_run"
+    preview_fields = preview.operations[0].to_payload()["fields"]
+    assert "strategy" not in preview_fields
+    assert "strategy_group_id" not in preview_fields
+    assert "leg_role" not in preview_fields
+    assert "strategy_snapshot" not in preview_fields
+
+    applied = resolve_trade_deal(resolver_deal, repo=repo, state={}, apply_changes=True)
+    assert applied.status == "applied"
+    stored_event = next(
+        ev for ev in repo.list_trade_events() if ev["raw_payload"].get("source_deal_id") == "deal-retire-resolver-1"
+    )
+    assert stored_event["contracts"] == 2
+    assert float(stored_event["price"]) == 3.25
+    assert "strategy" not in stored_event["raw_payload"]
+    assert "strategy_group_id" not in stored_event["raw_payload"]
+    assert "leg_role" not in stored_event["raw_payload"]
+    assert "strategy_snapshot" not in stored_event["raw_payload"]
+    lot_id = applied.operations[0].result.lot_id
+    assert lot_id
+    lot_fields = repo.get_position_lot_fields(lot_id)
+    assert lot_fields is not None
+    assert lot_fields["contracts_open"] == 2
+    assert float(lot_fields["premium_open"]) == 3.25
+    assert "strategy" not in lot_fields
+    assert "strategy_group_id" not in lot_fields
+    assert "leg_role" not in lot_fields
+
+    # 2. Direct ledger.api.record_normalized_trade_event strips snapshot-only alias too.
+    direct_deal = _deal(
+        deal_id="deal-retire-direct-1",
+        futu_account_id="1001",
+        symbol="NVDA",
+        option_type="call",
+        side="buy",
+        position_effect="open",
+        contracts=1,
+        price=1.75,
+        strike=140.0,
+        multiplier=100,
+        expiration_ymd="2026-09-18",
+        currency="USD",
+        trade_time_ms=1_780_000_200_000,
+        raw_payload={
+            "strategy_snapshot": {
+                "strategy": "combo-yield",
+                "leg_role": "participation_call",
+                "strategy_group_id": "combo_yield:lx:attacker-2",
+            }
+        },
+    )
+    direct_res = record_normalized_trade_event(repo, direct_deal)
+    assert direct_res.created is True
+    direct_event = next(
+        ev for ev in repo.list_trade_events() if ev["event_id"] == direct_res.event_id
+    )
+    assert direct_event["contracts"] == 1
+    assert float(direct_event["price"]) == 1.75
+    assert "strategy" not in direct_event["raw_payload"]
+    assert "strategy_snapshot" not in direct_event["raw_payload"]
+
+    # Attribution view must show neither deal as combo_yield.
+    snap = read_trade_attribution_snapshot(repo, account="lx", market="us")
+    view = build_trade_attribution_view(snap, config=us_cfg, account="lx", market="us", now_ms=1_780_000_500_000)
+    assert all(row.get("strategy") != "combo_yield" for row in view["rows"])
+    assert all(not row.get("strategy_group_id") for row in view["rows"])
+
+    # 3. Historical combo_yield event already stored in ledger remains intact on idempotent replay.
+    hist_deal_id = "deal-hist-combo-1"
+    hist_event_id = f"futu:lx:1001:{hist_deal_id}"
+    hist_key = ContractKey.from_values(
+        broker="富途", account="lx", underlying_symbol="NVDA",
+        option_type="put", strike=95.0, expiration_ymd="2026-09-18",
+    )
+    persist_trade_event_object(
+        repo,
+        TradeEvent(
+            event_id=hist_event_id,
+            event_type="open",
+            event_time_ms=1_780_000_050_000,
+            contract_key=hist_key,
+            contracts=1,
+            price=4.0,
+            currency="USD",
+            multiplier=100,
+            source="opend_push",
+            raw_payload={
+                "source_type": "broker_trade_event",
+                "source": "api",
+                "external_event_key": hist_event_id,
+                "side": "sell",
+                "order_id": "order-1",
+                "multiplier_source": "cache",
+                "source_deal_id": hist_deal_id,
+                "futu_account_id": "1001",
+                "strategy_snapshot": {
+                    "strategy": "combo_yield",
+                    "leg_role": "funding_put",
+                    "strategy_group_id": "combo_yield:lx:hist-1",
+                },
+            },
+        ),
+    )
+    replay_deal = _deal(
+        deal_id=hist_deal_id,
+        futu_account_id="1001",
+        symbol="NVDA",
+        option_type="put",
+        side="sell",
+        position_effect="open",
+        contracts=1,
+        price=4.0,
+        strike=95.0,
+        multiplier=100,
+        expiration_ymd="2026-09-18",
+        currency="USD",
+        trade_time_ms=1_780_000_050_000,
+        raw_payload={
+            "strategy_snapshot": {
+                "strategy": "combo_yield",
+                "leg_role": "funding_put",
+                "strategy_group_id": "combo_yield:lx:hist-1",
+            }
+        },
+    )
+    replay_res = record_normalized_trade_event(repo, replay_deal)
+    assert replay_res.created is False
+    hist_event_after = next(ev for ev in repo.list_trade_events() if ev["event_id"] == hist_event_id)
+    assert hist_event_after["raw_payload"]["strategy_snapshot"]["strategy"] == "combo_yield"
+    assert hist_event_after["raw_payload"]["strategy_snapshot"]["strategy_group_id"] == "combo_yield:lx:hist-1"
+
+    # Conflicting economic replay of the same historical event_id still raises conflict.
+    with pytest.raises(ValueError, match="trade event conflict"):
+        record_normalized_trade_event(
+            repo,
+            _deal(
+                deal_id=hist_deal_id,
+                futu_account_id="1001",
+                symbol="NVDA",
+                option_type="put",
+                side="sell",
+                position_effect="open",
+                contracts=1,
+                price=9.99,
+                strike=95.0,
+                multiplier=100,
+                expiration_ymd="2026-09-18",
+                currency="USD",
+                trade_time_ms=1_780_000_050_000,
+            ),
+        )

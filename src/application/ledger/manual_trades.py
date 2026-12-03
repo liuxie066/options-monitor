@@ -44,6 +44,7 @@ from src.application.ledger.writer import (
     persist_trade_event_object,
     projection_diagnostics_summary,
 )
+from src.application.ledger.writer_common import reject_retired_combo_yield_manual_write
 from src.application.ledger.lot_resolver import (
     contract_key_from_lot_fields,
     lot_contract_value,
@@ -711,27 +712,7 @@ def persist_manual_close_event(
         return persist_trade_event_object(repo, event)
 
 
-def _reject_retired_combo_yield_manual_write(
-    *,
-    action: str,
-    strategy: Any = None,
-    strategy_group_id: Any = None,
-    strategy_snapshot: Any = None,
-    strategy_payload: Any = None,
-) -> None:
-    snap = strategy_snapshot if isinstance(strategy_snapshot, dict) else {}
-    payload = strategy_payload if isinstance(strategy_payload, dict) else {}
-    for candidate_strategy in (strategy, snap.get("strategy"), payload.get("strategy")):
-        if canonical_strategy_id(candidate_strategy) == STRATEGY_COMBO_YIELD:
-            raise ValueError(f"{action} with strategy=combo_yield has been retired")
-    for candidate_group_id in (
-        strategy_group_id,
-        snap.get("strategy_group_id"),
-        payload.get("strategy_group_id"),
-    ):
-        text = str(candidate_group_id or "").strip().lower()
-        if text.startswith(("combo_yield:", "combo:", "combo-yield:")):
-            raise ValueError(f"{action} with strategy=combo_yield has been retired")
+_reject_retired_combo_yield_manual_write = reject_retired_combo_yield_manual_write
 
 
 def _build_manual_adjust_event(

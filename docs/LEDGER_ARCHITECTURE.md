@@ -974,24 +974,23 @@ Combo 成员 owner 仍是 `src/application/ledger/combo_membership.py`。完整�
 已确认组合的成员归属与当前剩余数量分别解释。原两腿正常全平或部分平仓不会自行撤销有效确认；成员 owner 保留已关闭成员的身份，归属视图按事件重放与当前投影校验剩余数量。原确认及精确成员仍有效时，组合证据 owner 将已确认的原推荐计入覆盖，避免把拆腿后的同源推荐占位误判为新竞争；旧式受控 adoption 沿用成员 owner 的精确证明校验，不能仅凭 inherited 元数据视为确认。新增 counterpart 的开仓身份、其他推荐证据和已记录冲突继续按原仲裁规则处理，不能仅凭相同合约或 exposure ID 吞掉新竞争。counterpart 推荐匹配使用事件重放事实；存储投影缺失或错误显示为零，不能证明不存在新 counterpart。归属详情可投影原成员及剩余数量；证据或投影不一致时不提供已核验的成员说明，继续保留相应缺口。读取不改写历史策略归属、交易或费用，也不释放仍存续腿的资金义务。
 
 Control 使用同一条 `/attribute` → `/confirm attribution` / `/cancel attribution` 链路。
-单笔语法仍为 `/attribute <account> <execution_key> ordinary|wheel|combo [target_id]`。
+单笔语法现为 `/attribute <account> <execution_key> ordinary|wheel [target_id]`（`combo` 新写归属已退役，历史组合事实保留只读解释）。
 完整冲突可用 `/attribute <account> batch '<JSON>'`：JSON 顶层为非空的 `conflict_event_ids`
 和 `members`；成员包含 `execution_key`、`action`，以及相应的 `target_id` 或
-`wheel_call_allocations`。ordinary 不带目标，combo 指定 group ID，wheel 指定一个 branch ID
+`wheel_call_allocations`。ordinary 不带目标，wheel 指定一个 branch ID
 或显式分配列表。重复字段/身份、未知字段、空值、非整数分配或不完整成员闭包均拒绝。
 当前入口没有可复用的统一文本长度上限，批量 JSON 在解析边界和结构化 Control 边界均限制为
 16 KiB；超限拒绝，不截断、不拆成多个事务。预览逐成员展示原/目标关系及将解除、仍保留的冲突。
 显式分配先核对原成交张数再展开；完整预览超过渠道的 `max_reply_chars` 时取消该预览并拒绝确认。
 
-`confirm-combo`、Wheel linkage confirm CLI/Tool 通过 `trades/attribution.py` 的引用适配入口
-调用同一个裁决。确认的 `expected_input_hash` 使用 `trade_attribution_read` 显式设置
+Wheel linkage confirm CLI/Tool 通过 `trades/attribution.py` 的引用适配入口
+调用同一个裁决（旧 `confirm-combo` 及新增 Combo 归属写入入口已退役）。确认的 `expected_input_hash` 使用 `trade_attribution_read` 显式设置
 `prepare_confirmation=true` 返回的完整
-`input_hash`（Combo 使用 funding Put 对应行），旧 inference/linkage 局部 hash 不能确认；
+`input_hash`，旧 linkage 局部 hash 不能确认；
 默认查询只读本地事实，不观察外部容量，不能提供确认凭据。准备确认复用现有容量取证，
 确认时重新取证并严格校验完整 hash；容量不可用、过期或证据变化仍拒绝。
 分页 cursor 绑定准备确认模式，翻页须保持相同模式。所有确认入口透传已解析账本的 runtime root。
-Combo 人工新决定由共享裁决 owner 检查账户模式为 `confirm` 或 `auto`；CLI 只解析配置路径。
-同请求完整证明的幂等读回先于新写入准入检查，模式后来关闭不会阻断已提交结果的恢复。
+同请求完整证明的幂等读回先于新写入准入检查，历史已提交结果的恢复不受策略退役影响。
 reject/supersede 继续使用各自对象的原 hash。这些入口需要当前运行配置与容量证据，缺少来源
 execution 身份的旧记录明确不可写。已退役 ledger 的 `adopt_post_trade_combo_pair` 和
 `record_trade_ordinary_attribution` 导出，以及 Wheel workflow 中的独立归属 writer；

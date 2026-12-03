@@ -44,6 +44,86 @@ def snapshot_dependency_rows(hash_chars: str = "abcde") -> list[dict]:
     ]
 
 
+def _write_historical_experience_combo_snapshot(
+    *,
+    base: Path,
+    run_id: str,
+    account: str,
+    market: str,
+    owner: str,
+    filename: str,
+    schema: str,
+    account_config_sha256: str,
+    strategy_policy_sha256: str,
+    dependencies: Iterable[Mapping[str, Any]],
+    scan_statuses: Iterable[Mapping[str, Any]],
+    ranked_pairs: Iterable[Mapping[str, Any]],
+    evidence: Mapping[str, Iterable[Mapping[str, Any]]],
+    mode_fields: Mapping[str, Any],
+    sealed_at: str,
+) -> dict[str, Any]:
+    """Write a historical experience-mode combo snapshot fixture without calling the active writer."""
+    from src.application.experience_candidate_snapshot import (
+        EXPERIENCE_CANDIDATE_DEPENDENCIES,
+        validate_experience_candidate_owner,
+    )
+
+    state_dir = Path(base) / "output_runs" / run_id / "accounts" / account / "state"
+    state_dir.mkdir(parents=True, exist_ok=True)
+    target = state_dir / filename
+
+    deps = normalize_dependencies(
+        dependencies,
+        verify_root=Path(base).resolve(),
+        required_kinds=EXPERIENCE_CANDIDATE_DEPENDENCIES,
+    )
+    source_statuses = [dict(item) for item in scan_statuses]
+    counts = {
+        (
+            str(item.get("symbol") or "").strip().upper(),
+            str(item.get("strategy_mode") or "").strip().lower(),
+        ): item.get("candidate_count")
+        for item in source_statuses
+    }
+    scopes = normalize_combo_scope_results(source_statuses, owner=owner)
+    for row in scopes:
+        row["candidate_count"] = counts.get((str(row["symbol"]), str(row["strategy_mode"])))
+    selected = [
+        normalize_json_value({**dict(row), **dict(mode_fields)}, field="experience row")
+        for row in ranked_pairs
+    ]
+    tagged_evidence = {
+        key: [
+            normalize_json_value({**dict(row), **dict(mode_fields)}, field="experience row")
+            for row in rows
+        ]
+        for key, rows in evidence.items()
+    }
+    content = normalize_json_value(
+        {
+            "schema_version": schema,
+            "run_id": run_id,
+            "account": account,
+            "market": market,
+            "candidate_owner": owner,
+            "account_config_sha256": sha256_text(account_config_sha256, "account_config_sha256"),
+            "strategy_policy_sha256": sha256_text(strategy_policy_sha256, "strategy_policy_sha256"),
+            "dependencies": deps,
+            "sealed_at_utc": utc_timestamp(sealed_at),
+            "opening_status": combo_opening_status(scopes, selected_count=len(selected)),
+            "scope_results": scopes,
+            "ranked_pairs": selected,
+            **tagged_evidence,
+            **dict(mode_fields),
+        },
+        field=f"{owner} experience snapshot",
+    )
+    payload = {**content, "content_sha256": canonical_sha256(content)}
+    validate_experience_candidate_owner(payload, owner=owner, schema=schema)
+    target.write_bytes(readable_json_bytes(payload))
+    return payload
+
+
 def write_historical_combo_yield_snapshot(
     *,
     base: Path,
@@ -74,25 +154,25 @@ def write_historical_combo_yield_snapshot(
     target = state_dir / COMBO_YIELD_CANDIDATE_SNAPSHOT_FILE
 
     if mode_fields["scan_mode"] == "experience":
-        from src.application.experience_candidate_snapshot import seal_experience_candidate_owner
-
-        return seal_experience_candidate_owner(
+        return _write_historical_experience_combo_snapshot(
             base=base,
             run_id=run_id_norm,
             account=account_norm,
             market=market_norm,
             owner="sp_lc",
+            filename=COMBO_YIELD_CANDIDATE_SNAPSHOT_FILE,
+            schema=COMBO_YIELD_CANDIDATE_SNAPSHOT_SCHEMA,
             account_config_sha256=account_config_sha256,
             strategy_policy_sha256=strategy_policy_sha256,
             dependencies=dependencies,
             scan_statuses=scan_statuses,
-            selected_candidates=list(ranked_pairs),
+            ranked_pairs=list(ranked_pairs),
             evidence={
                 "funding_put_decisions": list(funding_put_decisions),
                 "pair_evaluations": list(pair_evaluations),
                 "rank_records": list(rank_records),
             },
-            run_mode=mode_fields,
+            mode_fields=mode_fields,
             sealed_at=sealed_at,
         )
 
@@ -177,21 +257,21 @@ def write_historical_cc_lp_snapshot(
     target = state_dir / CC_LP_CANDIDATE_SNAPSHOT_FILE
 
     if mode_fields["scan_mode"] == "experience":
-        from src.application.experience_candidate_snapshot import seal_experience_candidate_owner
-
-        return seal_experience_candidate_owner(
+        return _write_historical_experience_combo_snapshot(
             base=base,
             run_id=run_id_norm,
             account=account_norm,
             market=market_norm,
             owner="cc_lp",
+            filename=CC_LP_CANDIDATE_SNAPSHOT_FILE,
+            schema=CC_LP_CANDIDATE_SNAPSHOT_SCHEMA,
             account_config_sha256=account_config_sha256,
             strategy_policy_sha256=strategy_policy_sha256,
             dependencies=dependencies,
             scan_statuses=scan_statuses,
-            selected_candidates=list(ranked_pairs),
+            ranked_pairs=list(ranked_pairs),
             evidence={},
-            run_mode=mode_fields,
+            mode_fields=mode_fields,
             sealed_at=sealed_at,
         )
 

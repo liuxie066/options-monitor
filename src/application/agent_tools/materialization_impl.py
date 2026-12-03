@@ -34,7 +34,7 @@ from src.application.performance.query import (
 
 
 def scan_summary_rows(summary_rows: list[dict[str, Any]], *, as_float: Callable[[Any], float | None]) -> dict[str, Any]:
-    strategy_counts = {STRATEGY_SELL_PUT: 0, STRATEGY_COVERED_CALL: 0, STRATEGY_COMBO_YIELD: 0}
+    strategy_counts = {STRATEGY_SELL_PUT: 0, STRATEGY_COVERED_CALL: 0}
     account_counts: dict[str, int] = {}
     symbol_counts: dict[str, int] = {}
     candidates: list[dict[str, Any]] = []
@@ -45,6 +45,8 @@ def scan_summary_rows(summary_rows: list[dict[str, Any]], *, as_float: Callable[
         strategy = canonical_strategy_id(raw_strategy) if raw_strategy else ""
         if strategy in strategy_counts:
             strategy_counts[strategy] += 1
+        elif strategy == STRATEGY_COMBO_YIELD:
+            strategy_counts[STRATEGY_COMBO_YIELD] = strategy_counts.get(STRATEGY_COMBO_YIELD, 0) + 1
         account = normalize_account(row.get("account") or row.get("account_label"))
         if account:
             account_counts[account] = account_counts.get(account, 0) + 1

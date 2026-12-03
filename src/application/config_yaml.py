@@ -189,7 +189,14 @@ def _load_yaml_config_snapshot(path: str | Path) -> tuple[dict[str, Any], str]:
 
 def _reject_unknown_keys(data: dict[str, Any], *, allowed: set[str], path: str) -> None:
     for raw_key in data:
-        key = str(raw_key or "").strip()
+        if not isinstance(raw_key, str) or not raw_key or raw_key != raw_key.strip():
+            allowed_text = ", ".join(sorted(allowed))
+            raise AgentToolError(
+                code="CONFIG_ERROR",
+                message=f"{path}.{raw_key!r} is not supported in config.yaml",
+                hint=f"Use one of: {allowed_text}",
+            )
+        key = raw_key
         if key == "ai_decision_advice" and path in {"config.yaml", "markets.us", "markets.hk"}:
             raise AgentToolError(
                 code="CONFIG_ERROR",

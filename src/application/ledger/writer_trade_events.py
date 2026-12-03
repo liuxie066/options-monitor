@@ -48,6 +48,7 @@ from .writer_common import (
     normalize_position_effect,
     normalize_quantity_unit,
     normalize_trade_side,
+    payload_has_retired_combo_attribution,
     project_stored_trade_events_to_position_lots,
     projection_diagnostics_summary,
     projection_refresh_result_from_runtime,
@@ -55,6 +56,7 @@ from .writer_common import (
     replace,
     resolve_fifo_close_targets,
     run_position_projection_in_transaction,
+    strip_retired_combo_yield_attribution,
     strip_retired_strategy_metadata,
     to_decimal,
     utc_now_ms,
@@ -132,7 +134,10 @@ def persist_trade_event_object(repo: Any, event: Any) -> LedgerWriteResult:
         )
         fx_payload = load_cash_fx_payload(sqlite_repo, conn=conn)
         storage_events = [
-            _event_with_existing_cash_conversions(item, existing_by_id[item.event_id])
+            _event_with_existing_historical_combo_attribution(
+                _event_with_existing_cash_conversions(item, existing_by_id[item.event_id]),
+                existing_by_id[item.event_id],
+            )
             if item.event_id in existing_by_id
             else attach_trade_event_cash_conversions(
                 item,
@@ -811,6 +816,39 @@ def _event_with_existing_cash_conversions(event: TradeEvent, existing: dict[str,
     raw_payload["cash_conversions"] = dict(conversions)
     return replace(event, raw_payload=raw_payload)
 
+
+def _event_with_existing_historical_combo_attribution(
+    event: TradeEvent, existing: dict[str, Any]
+) -> TradeEvent:
+    """Preserve already-stored historical combo_yield attribution on idempotent open replay."""
+    if event.event_type != "open":
+        return event
+    existing_raw = existing.get("raw_payload")
+    if not isinstance(existing_raw, dict) or not payload_has_retired_combo_attribution(existing_raw):
+        return event
+    raw_payload = dict(event.raw_payload or {})
+    if str(raw_payload.get("strategy") or "").strip():
+        return event
+    for key in (
+        "strategy",
+        "leg_role",
+        "strategy_group_id",
+        "structure_mode",
+        "expiry_structure",
+        "pair_intent_id",
+        "yield_enhancement_mode",
+    ):
+        if key in existing_raw and key not in raw_payload:
+            raw_payload[key] = existing_raw[key]
+    existing_snapshot = existing_raw.get("strategy_snapshot")
+    if isinstance(existing_snapshot, dict):
+        stripped_existing_snapshot = strip_retired_combo_yield_attribution(
+            {"strategy_snapshot": existing_snapshot}
+        ).get("strategy_snapshot")
+        if raw_payload.get("strategy_snapshot") == stripped_existing_snapshot:
+            raw_payload["strategy_snapshot"] = dict(existing_snapshot)
+    return replace(event, raw_payload=raw_payload)
+
 def _normal_close_notification_intent(
     events: Sequence[TradeEvent],
 ) -> dict[str, Any] | None:
@@ -1000,7 +1038,10 @@ def persist_trade_event_objects_atomically(
         )
         fx_payload = load_cash_fx_payload(sqlite_repo, conn=conn)
         storage_events = [
-            _event_with_existing_cash_conversions(event, existing_by_id[event.event_id])
+            _event_with_existing_historical_combo_attribution(
+                _event_with_existing_cash_conversions(event, existing_by_id[event.event_id]),
+                existing_by_id[event.event_id],
+            )
             if event.event_id in existing_by_id
             else attach_trade_event_cash_conversions(
                 event,
@@ -1663,8 +1704,11 @@ def _canonical_close_events_from_resolution(
 def _trade_event_from_normalized_deal(deal: Any) -> TradeEvent:
     trade_side = normalize_trade_side(getattr(deal, "side", None)) or ""
     position_effect = normalize_position_effect(getattr(deal, "position_effect", None)) or ""
-    raw_payload = strip_retired_strategy_metadata(
-        dict(getattr(deal, "raw_payload", {}) or {})
+    raw_input = dict(getattr(deal, "raw_payload", {}) or {})
+    raw_payload = (
+        strip_retired_combo_yield_attribution(raw_input)
+        if position_effect == "open"
+        else strip_retired_strategy_metadata(raw_input)
     )
     raw_payload.pop("fields", None)
     execution_id = broker_execution_identity(deal)
