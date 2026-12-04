@@ -75,7 +75,7 @@ CLOSE_ADVICE_IGNORED_STRICT_POLICY_FIELDS = {
 }
 CLOSE_ADVICE_ALLOWED_FIELDS = CLOSE_ADVICE_ACTIVE_FIELDS | CLOSE_ADVICE_IGNORED_STRICT_POLICY_FIELDS
 SYMBOL_RUNTIME_FIELDS = {
-    'symbol', 'broker', 'accounts', 'fetch', 'use', 'sell_put', 'sell_call', 'combo_yield',
+    'symbol', 'broker', 'accounts', 'fetch', 'use', 'sell_put', 'sell_call',
     'yield_enhancement', 'rebound_combo',
 }
 REMOVED_SCHEDULE_FIELDS = (
@@ -677,7 +677,7 @@ def validate_resolved_watchlist_item_runtime_config(item: dict) -> None:
                 f'{symbol}.{side}',
             )
     if 'combo_yield' in item:
-        _validate_combo_yield_cfg(item.get('combo_yield'), f'{symbol}.combo_yield')
+        _reject_retired_combo_yield(f'{symbol}.combo_yield')
     if 'yield_enhancement' in item and item.get('yield_enhancement') is not None:
         die(f'{symbol}.yield_enhancement has been retired')
 
@@ -757,22 +757,7 @@ def _validate_optional_dte_window(cfg: dict, path: str):
             die(f'{path}.min_dte/max_dte must be integers')
 
 
-def _is_strict_inert_runtime_combo_yield(cfg) -> bool:
-    return (
-        isinstance(cfg, dict)
-        and 'enabled' in cfg
-        and isinstance(cfg['enabled'], bool)
-        and cfg['enabled'] is False
-    )
-
-
-def _validate_combo_yield_cfg(cfg, path: str):
-    if _is_strict_inert_runtime_combo_yield(cfg):
-        warn(
-            f"{path} is retired and ignored (enabled=false); "
-            "rebuild runtime config or run om config migrate-switches"
-        )
-        return
+def _reject_retired_combo_yield(path: str) -> None:
     die(
         f"{path} has been retired; remove combo_yield or run om config migrate-switches"
     )
@@ -1411,15 +1396,15 @@ def validate_config(cfg: dict):
     if trade_intake and not isinstance(trade_intake, dict):
         die('trade_intake must be an object')
     if isinstance(trade_intake, dict):
+        if 'combo_reconciliation' in trade_intake:
+            die(
+                "trade_intake.combo_reconciliation has been retired; "
+                "run om config migrate-switches"
+            )
         try:
             resolve_trade_intake_config(cfg)
         except ValueError as exc:
             die(str(exc))
-        if 'combo_reconciliation' in trade_intake:
-            warn(
-                "trade_intake.combo_reconciliation is retired and ignored; "
-                "run om config migrate-switches to remove it"
-            )
 
     option_positions = cfg.get('option_positions') or {}
     if option_positions and not isinstance(option_positions, dict):
@@ -1455,6 +1440,10 @@ def validate_config(cfg: dict):
                 resolve_auto_close_receipt_config(auto_close.get('receipt'))
             except ValueError as exc:
                 die(str(exc))
+
+    raw_symbol_defaults = cfg.get('symbol_defaults')
+    if isinstance(raw_symbol_defaults, dict) and 'combo_yield' in raw_symbol_defaults:
+        _reject_retired_combo_yield('symbol_defaults.combo_yield')
 
     raw_templates = cfg.get('templates')
     if raw_templates is not None and not isinstance(raw_templates, dict):
@@ -1505,10 +1494,7 @@ def validate_config(cfg: dict):
                             f"templates.{profile_name}.sell_put.{nested_combo_yield_keys[0]} has been retired"
                         )
             if 'combo_yield' in profile:
-                _validate_combo_yield_cfg(
-                    profile.get('combo_yield'),
-                    f'templates.{profile_name}.combo_yield',
-                )
+                _reject_retired_combo_yield(f'templates.{profile_name}.combo_yield')
             if 'yield_enhancement' in profile and profile.get('yield_enhancement') is not None:
                 die(f"templates.{profile_name}.yield_enhancement has been retired")
             if 'rebound_combo' in profile and profile.get('rebound_combo') is not None:
@@ -1518,6 +1504,13 @@ def validate_config(cfg: dict):
     for i, item in enumerate(cfg['symbols']):
         if not isinstance(item, dict):
             die(f"symbols[{i}] must be an object")
+        sym_label = (
+            item.get('symbol')
+            if isinstance(item.get('symbol'), str) and item.get('symbol')
+            else f"symbols[{i}]"
+        )
+        if 'combo_yield' in item:
+            _reject_retired_combo_yield(f'{sym_label}.combo_yield')
         _reject_unknown_keys(item, SYMBOL_RUNTIME_FIELDS, f'symbols[{i}]')
         sym = item.get('symbol')
         if not sym or not isinstance(sym, str):
@@ -1564,11 +1557,6 @@ def validate_config(cfg: dict):
         nested_combo_yield_keys = [key for key in ("combo_yield", "yield_enhancement") if key in sp]
         if nested_combo_yield_keys:
             die(f"{sym}.sell_put.{nested_combo_yield_keys[0]} has been retired")
-        if 'combo_yield' in item:
-            _validate_combo_yield_cfg(
-                item.get('combo_yield'),
-                f'{sym}.combo_yield',
-            )
         if 'yield_enhancement' in item and item.get('yield_enhancement') is not None:
             die(f"{sym}.yield_enhancement has been retired")
         if sp.get('enabled'):

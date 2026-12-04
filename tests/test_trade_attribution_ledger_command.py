@@ -83,7 +83,10 @@ def test_attribution_entrypoints_share_the_ledger_owner():
     assert capacity.trade_attribution_capacity_check is api.trade_attribution_capacity_check
     assert read_model.build_wheel_read_model_from_rows is api.build_wheel_read_model_from_rows
     assert read_model.build_wheel_read_model_with_capacity_from_rows is api.build_wheel_read_model_with_capacity_from_rows
-    assert account_mapping.combo_reconciliation_mode_for_account is account_config.combo_reconciliation_mode_for_account
+    assert not hasattr(account_config, "resolve_combo_reconciliation_config")
+    assert not hasattr(account_config, "combo_reconciliation_mode_for_account")
+    assert not hasattr(account_mapping, "resolve_combo_reconciliation_config")
+    assert not hasattr(account_mapping, "combo_reconciliation_mode_for_account")
     tree = ast.parse((ROOT / "src/application/trades/attribution.py").read_text())
     assert not any(isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
                    and node.name in {"apply_trade_attribution", "build_trade_attribution_view"}

@@ -1445,6 +1445,16 @@
       "module": "src/application/ledger/writer_trade_events.py",
       "name": "verify_normalized_execution_replay",
       "reason": "Rolled back non-combo_yield general replay verifier added in PR #1359-#1377 to restore slim combo_yield retirement baseline."
+    },
+    {
+      "module": "src/application/account_config.py",
+      "name": "resolve_combo_reconciliation_config",
+      "reason": "Stage-2 combo_yield retirement hard-locks trade_intake.combo_reconciliation as CONFIG_ERROR; runtime reconciliation config resolution is removed."
+    },
+    {
+      "module": "src/application/account_config.py",
+      "name": "combo_reconciliation_mode_for_account",
+      "reason": "Stage-2 combo_yield retirement hard-locks trade_intake.combo_reconciliation as CONFIG_ERROR; per-account reconciliation mode lookup is removed."
     }
   ]
 }
