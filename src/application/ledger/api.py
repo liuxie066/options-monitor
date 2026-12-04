@@ -88,10 +88,13 @@ from src.application.ledger.assigned_stock_projection import (
 from src.application.ledger.external_event_key import (
     applied_execution_association_conflicts,
     broker_external_event_key,
+    canonicalize_execution_content_symbol,
     futu_compatibility_source_key,
     broker_execution_identity,
     execution_identity_from_input,
     read_execution_event_candidates,
+    require_same_execution_content_with_aliases,
+    require_same_execution_with_aliases,
     stored_order_identities_by_namespace,
 )
 from src.application.ledger.read_only_evidence import (
@@ -523,6 +526,9 @@ __all__ = [
     "verify_normalized_execution_replay",
     "futu_compatibility_source_key",
     "applied_execution_association_conflicts",
+    "canonicalize_execution_content_symbol",
+    "require_same_execution_content_with_aliases",
+    "require_same_execution_with_aliases",
     "stored_order_identities_by_namespace",
     "read_execution_event_candidates",
     "read_wheel_activation_windows_read_only",

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from domain.domain.ledger.events import lot_id_for_open_event
 
+from collections.abc import Mapping
 from dataclasses import replace
 from typing import Any
 
@@ -25,7 +26,7 @@ from domain.domain.ledger.position_fields import (
     strategy_metadata_fields_from_payload,
 )
 from domain.domain.option_position_identity import normalize_currency, normalize_side
-from domain.domain.trade_contract_identity import derive_trade_side, require_option_multiplier
+from domain.domain.trade_contract_identity import canonical_contract_symbol, derive_trade_side, require_option_multiplier
 from domain.domain.ledger.identity import position_key_for
 from src.application.ledger.errors import LedgerPreflightError
 from src.application.ledger.event_codec import effective_import_diagnostics, import_stored_trade_events
@@ -127,8 +128,14 @@ def preflight_trade_open(
     repo: Any,
     *,
     deal: Any,
+    symbol_aliases: Mapping[str, Any] | None = None,
+    config: Mapping[str, Any] | None = None,
 ) -> LedgerPreflightResult:
-    _resolved_deal, _fields, event = _trade_open_ledger_inputs(deal)
+    _resolved_deal, _fields, event = _trade_open_ledger_inputs(
+        deal,
+        symbol_aliases=symbol_aliases,
+        config=config,
+    )
     return _preflight_open_event(
         repo,
         event=event,
@@ -1196,13 +1203,33 @@ def _manual_open_ledger_inputs(
     return fields, event
 
 
-def _trade_open_ledger_inputs(deal: Any) -> tuple[Any, dict[str, Any], TradeEvent]:
+def _trade_open_ledger_inputs(
+    deal: Any,
+    *,
+    symbol_aliases: Mapping[str, Any] | None = None,
+    config: Mapping[str, Any] | None = None,
+) -> tuple[Any, dict[str, Any], TradeEvent]:
+    from src.application.ledger.writer_trade_events import _resolve_trusted_symbol_aliases
+
+    trusted_aliases = _resolve_trusted_symbol_aliases(
+        symbol_aliases=symbol_aliases,
+        config=config,
+    )
     event_time_ms = int(getattr(deal, "trade_time_ms", None) or now_ms())
     raw_payload = strip_retired_combo_yield_attribution(
         dict(getattr(deal, "raw_payload", {}) or {})
     )
     raw_payload.pop("fields", None)
-    resolved_deal = replace(deal, trade_time_ms=event_time_ms, raw_payload=raw_payload)
+    resolved_symbol = canonical_contract_symbol(
+        str(getattr(deal, "symbol", "") or ""),
+        symbol_aliases=trusted_aliases or None,
+    ) or str(getattr(deal, "symbol", "") or "")
+    resolved_deal = replace(
+        deal,
+        symbol=resolved_symbol,
+        trade_time_ms=event_time_ms,
+        raw_payload=raw_payload,
+    )
     side = str(getattr(resolved_deal, "side", "") or "").strip().lower()
     # §9.2 step 3: the position side is derived from the trade side stored on the
     # event, so legacy payloads that only carried ``trd_side`` must publish it.

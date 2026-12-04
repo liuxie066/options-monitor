@@ -18,13 +18,16 @@ from domain.domain.trade_account_identity import extract_primary_account_id
 from src.application.ledger.api import (
     LIFECYCLE_ATTEMPT_OUTCOME_CODES,
     applied_execution_association_conflicts,
+    canonicalize_execution_content_symbol,
     read_execution_event_candidates,
     execution_identity_from_input,
+    stored_order_identities_by_namespace,
     with_sqlite_repo_writer_lock,
     canonical_source_economic_payload,
     canonical_source_payload_hash,
     lifecycle_attempt_diagnostic_sha256,
 )
+from src.application.symbol_aliases import symbol_aliases_from_config
 from src.application.trades.source_constraints import (
     TRADE_EVIDENCE_SET_REF_PREFIX,
     read_account_trade_source_constraints,
@@ -171,6 +174,8 @@ def enqueue_trade_payload(
     delivery_purpose: str | None = None,
     adapter_version: str = LEGACY_ADAPTER_VERSION,
     underlying_conflict_errors: list[str] | None = None,
+    symbol_aliases: Mapping[str, Any] | None = None,
+    config: Mapping[str, Any] | None = None,
 ) -> str:
     """Persist every source version before any economic use; never clear conflicts."""
     authoritative = adapter_version in TRADE_INTAKE_ADAPTER_VERSIONS.values()
@@ -192,12 +197,39 @@ def enqueue_trade_payload(
     deal_id = _payload_deal_id(payload)
     source_text = str(source or "unknown").strip().lower() or "unknown"
     canonical_key = str(broker_deal_key or "").strip()
-    content = _inbox_execution_content(canonical_key, payload) if canonical_key else {}
+    trusted_aliases: dict[str, str] = {}
+    if isinstance(config, Mapping):
+        for raw_key, raw_val in symbol_aliases_from_config(config).items():
+            key = str(raw_key or "").strip().upper()
+            val = str(raw_val or "").strip().upper()
+            if key and val:
+                trusted_aliases[key] = val
+    if isinstance(symbol_aliases, Mapping):
+        for raw_key, raw_val in symbol_aliases.items():
+            key = str(raw_key or "").strip().upper()
+            val = str(raw_val or "").strip().upper()
+            if key and val:
+                trusted_aliases[key] = val
+    aliases_arg = trusted_aliases or None
+    content = (
+        (
+            _inbox_execution_content(canonical_key, payload, symbol_aliases=aliases_arg)
+            if aliases_arg
+            else _inbox_execution_content(canonical_key, payload)
+        )
+        if canonical_key
+        else {}
+    )
     content_by_json = {payload_json: content}
 
     def execution_content(raw_json: str) -> dict[str, Any]:
         if raw_json not in content_by_json:
-            content_by_json[raw_json] = _inbox_execution_content(canonical_key, json.loads(raw_json))
+            parsed_raw = json.loads(raw_json)
+            content_by_json[raw_json] = (
+                _inbox_execution_content(canonical_key, parsed_raw, symbol_aliases=aliases_arg)
+                if aliases_arg
+                else _inbox_execution_content(canonical_key, parsed_raw)
+            )
         return content_by_json[raw_json]
 
     economic_hash = _execution_content_hash(content) if canonical_key else None
@@ -305,6 +337,10 @@ def enqueue_trade_payload(
             conflict = _has_source_economic_conflict(evidence_content) or any(
                 _economic_values_conflict(item.get("economic"), content.get("economic"))
                 or conflicting_execution_associations(item, content)
+                or _order_identities_conflict(
+                    item.get("order_identities_by_namespace") or {},
+                    content.get("order_identities_by_namespace") or {},
+                )
                 for item in evidence_content
             )
             applied_conflicts = applied_execution_association_conflicts(repo, canonical_key, content)
@@ -3783,26 +3819,126 @@ def _payload_deal_id(payload: dict[str, Any]) -> str:
     return ""
 
 
-def _inbox_execution_content(source_key: str, payload: dict[str, Any]) -> dict[str, Any]:
-    from src.application.trades.normalizer import canonical_trade_execution_content
+def _inbox_execution_content(
+    source_key: str,
+    payload: dict[str, Any],
+    *,
+    symbol_aliases: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    from domain.domain.trade_execution import (
+        _is_standard_execution,
+        normalize_execution_input,
+        normalize_persisted_execution_input,
+    )
+    from src.application.trades.normalizer import (
+        _standard_account_reference_errors,
+        _top_level_standard_execution_errors,
+        canonical_trade_execution_content,
+    )
+
     parts = str(source_key).split(":", 3)
     source = dict(payload)
-    if len(parts) == 4:
+    if len(parts) == 4 and parts[0] != "execution":
         broker, account, physical, _deal = parts
         source.setdefault("broker", broker)
         source.setdefault("internal_account", account)
         source.setdefault("futu_account_id", physical)
-    return canonical_trade_execution_content(source)
+    content = canonicalize_execution_content_symbol(
+        canonical_trade_execution_content(source),
+        symbol_aliases=symbol_aliases,
+    )
+    order_by_ns, order_alias_conflict = stored_order_identities_by_namespace(payload)
+    extra_errors: list[str] = []
+    if order_alias_conflict:
+        extra_errors.append("invalid:order_identity:alias_conflict")
+    assoc = content.get("associations") or {}
+    assoc_order_ns = str(assoc.get("external_order_namespace") or "").strip()
+    assoc_order_id = str(assoc.get("external_order_id") or "").strip()
+    if assoc_order_ns and any(ns != assoc_order_ns and vals for ns, vals in order_by_ns.items()):
+        extra_errors.append("invalid:order_identity:namespace_conflict")
+    if assoc_order_id:
+        eff_ns = assoc_order_ns or "futu.order"
+        if any(val != assoc_order_id for val in order_by_ns.get(eff_ns, set())):
+            extra_errors.append("invalid:order_identity:alias_conflict")
+    if isinstance(payload.get("execution_input"), Mapping) or _is_standard_execution(payload):
+        nested_raw = payload.get("execution_input")
+        if isinstance(nested_raw, Mapping):
+            exec_norm = normalize_persisted_execution_input(nested_raw, source_payload=payload)
+        else:
+            exec_norm = normalize_execution_input(payload)
+        extra_errors.extend(_standard_account_reference_errors(payload, exec_norm))
+        top_errors = _top_level_standard_execution_errors(
+            payload,
+            exec_norm,
+            symbol_aliases=symbol_aliases,
+        )
+        existing_errors = set(content.get("errors") or ())
+        for err in top_errors:
+            if (
+                err == "invalid:execution_input:top_level_identity_conflict"
+                and "invalid:source_execution_identity" in existing_errors
+            ):
+                continue
+            extra_errors.append(err)
+    if extra_errors:
+        errors = list(content.get("errors") or [])
+        for err in extra_errors:
+            if err not in errors:
+                errors.append(err)
+        content["errors"] = errors
+    content["order_identities_by_namespace"] = order_by_ns
+    return content
+
+
+def _order_identities_conflict(
+    left_by_ns: Mapping[str, Iterable[str]],
+    right_by_ns: Mapping[str, Iterable[str]],
+) -> bool:
+    left_non_empty = {
+        str(ns).strip(): {str(val).strip() for val in vals if str(val or "").strip()}
+        for ns, vals in left_by_ns.items()
+        if str(ns or "").strip() and vals
+    }
+    left_non_empty = {ns: vals for ns, vals in left_non_empty.items() if vals}
+    right_non_empty = {
+        str(ns).strip(): {str(val).strip() for val in vals if str(val or "").strip()}
+        for ns, vals in right_by_ns.items()
+        if str(ns or "").strip() and vals
+    }
+    right_non_empty = {ns: vals for ns, vals in right_non_empty.items() if vals}
+    if not left_non_empty or not right_non_empty:
+        return False
+    if set(left_non_empty.keys()) != set(right_non_empty.keys()):
+        return True
+    return any(left_non_empty[ns] != right_non_empty[ns] for ns in left_non_empty)
 
 
 def _has_source_identity_conflict(contents: Iterable[Mapping[str, Any]]) -> bool:
-    return any("invalid:source_execution_identity" in item.get("errors", ()) for item in contents)
+    for item in contents:
+        for error in item.get("errors", ()):
+            if (
+                error in {"invalid:source_execution_identity", "invalid:execution_input:top_level_identity_conflict"}
+                or str(error).startswith(("invalid:broker_account_ref:", "invalid:broker_account_ref."))
+            ):
+                return True
+    return False
 
 
 def _has_source_economic_conflict(contents: Iterable[Mapping[str, Any]]) -> bool:
     known: dict[str, set[str]] = {"quantity": set(), "price": set()}
     for item in contents:
-        if any(error.startswith(("invalid:quantity:", "invalid:price:")) for error in item.get("errors", ())):
+        if any(
+            str(error).startswith((
+                "invalid:quantity:",
+                "invalid:price:",
+                "invalid:order_identity:",
+            ))
+            or error in {
+                "invalid:execution_input:top_level_economic_conflict",
+                "invalid:execution_input:mapping_required",
+            }
+            for error in item.get("errors", ())
+        ):
             return True
         for field, values in known.items():
             value = (item.get("economic") or {}).get(field)

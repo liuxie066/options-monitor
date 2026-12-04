@@ -85,6 +85,8 @@ def resolve_lifecycle_trade_deal(
     apply_changes: bool,
     wheel_start_enabled: bool = False,
     notification_status: str = "pending",
+    symbol_aliases: Any | None = None,
+    config: Any | None = None,
 ) -> LifecycleTradeResolution | None:
     if _is_stock_settlement_leg(deal):
         evidence = _evidence_from_deal(deal, evidence_type="stock_settlement_leg", case_id=None)
@@ -120,6 +122,8 @@ def resolve_lifecycle_trade_deal(
             apply_changes=apply_changes,
             wheel_start_enabled=wheel_start_enabled,
             notification_status=notification_status,
+            symbol_aliases=symbol_aliases,
+            config=config,
         )
     return None
 
@@ -164,6 +168,8 @@ def _resolve_zero_price_option_close(
     apply_changes: bool,
     wheel_start_enabled: bool = False,
     notification_status: str = "pending",
+    symbol_aliases: Any | None = None,
+    config: Any | None = None,
 ) -> LifecycleTradeResolution:
     resolution = dict(deal.normalization_diagnostics.get("multiplier_resolution") or {})
     if deal.multiplier is None and not resolution.get("errors"):
@@ -231,6 +237,8 @@ def _resolve_zero_price_option_close(
             deal=deal,
             contract_identity=contract_identity,
             evidence=evidence,
+            symbol_aliases=symbol_aliases,
+            config=config,
         )
     except ValueError as exc:
         reason = str(exc) or "option_close_evidence_not_accepted"
