@@ -158,7 +158,7 @@ rows/breakdowns、收益率和胜率使用同一批份额。`basis=opening_cohor
 | --- | --- | --- |
 | 兼容，只修不增 | `src/application/notify_symbols.py` 的旧正文格式、旧 `python -m src.application.*` 人工入口 | 正文进入 Daily Brief；人工入口使用 `./om`，工具使用 `./om tools`。完整冻结范围见 [Compatibility Freeze](COMPATIBILITY_FREEZE.md)。 |
 | 兼容，迁移用途 | ledger migration/backfill 及 `ledger.api` 中相应 re-export | 仅承担旧事实 inventory/preview/apply/verify；日常能力扩展现有 commands/queries，通过 application facade 访问。 |
-| 已退役 | Removed: `scripts/send_if_needed*.py` | 不作为通知入口；当前入口见 [Agent Handbook](https://github.com/liuxie066/options-monitor/blob/main/docs/AGENT_WIKI.md)。 |
+| 已退役 | Removed: `scripts/send_if_needed*.py` | 不作为通知入口；当前入口见 [架构](ARCHITECTURE.md)。 |
 | 批准目标与实现仍有差异 | [订单领域设计 §4.3](ORDER_DOMAIN_MODEL_DESIGN.md) 中的扁平身份目标 | 当前 `PositionLot` 仍含 `contract_key`；新增调用不能把设计目标当成已提供的 API，也不能擦除已批准目标。 |
 
 ## 维护与验证

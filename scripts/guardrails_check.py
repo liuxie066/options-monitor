@@ -40,6 +40,16 @@ TEXT_FILENAMES = {"Makefile"}
 LineReader = Callable[[Path], list[str]]
 PathExists = Callable[[Path], bool]
 
+# Reviewed historical artifacts predate the untracked-process-artifact contract.
+LEGACY_PROCESS_ARTIFACTS = frozenset({
+    "docs/reviews/auto-intake-fixes-20260922/validation.md",
+    "docs/reviews/bot-tool-definition-size-20261105.md",
+    "docs/reviews/bot-tool-discovery-20261105.json",
+    "docs/reviews/bot-tool-discovery-20261105.md",
+    "docs/reviews/bot-tool-discovery-20261105.py",
+    "docs/reviews/code-review-20260922-203108.md",
+})
+
 RUNTIME_TERMS = (
     "运行入口",
     "入口配置",
@@ -509,6 +519,15 @@ def check_runtime_config_tracking(files: list[Path]) -> list[Violation]:
             )
         )
     return issues
+
+
+def check_process_artifact_tracking(files: list[Path]) -> list[Violation]:
+    return [
+        Violation(path, 1, "process artifacts must stay untracked", "<tracked process artifact>")
+        for path in files
+        if path.as_posix().startswith(("docs/reviews/", "docs/plans/", "docs/gateflow/"))
+        and path.as_posix() not in LEGACY_PROCESS_ARTIFACTS
+    ]
 
 
 def check_sensitive_repository_artifacts(
@@ -1326,7 +1345,7 @@ def main() -> None:
     parser.add_argument(
         "--check-runtime-config-tracking",
         action="store_true",
-        help="check that root runtime configs are not tracked by git",
+        help="check that root runtime configs and new process artifacts are not tracked by git",
     )
     parser.add_argument(
         "--check-sensitive-artifacts",
@@ -1401,6 +1420,7 @@ def main() -> None:
         )
     if run_tracking:
         issues.extend(check_runtime_config_tracking(tracked_paths))
+        issues.extend(check_process_artifact_tracking(git_index_paths()))
     if run_sensitive:
         issues.extend(check_sensitive_repository_artifacts(files, line_reader=line_reader))
         issues.extend(check_git_identity_privacy())

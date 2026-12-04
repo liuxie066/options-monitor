@@ -95,7 +95,7 @@
 - [Bot PRD](BOT_PRD.md)：Bot产品合同及项目内通用只读助理需求。
 - [Bot / Python runtime / Scene v7](BOT_DESIGN.md)：策略、报错与过滤原因问答，个人记忆、上下文和只读工具合同；历史 Bot 数据保留与 Host schema 迁移边界。
 - [群查询bot 设计方案](GROUP_QUERY_BOT_DESIGN.md)：可选插件、新飞书机器人、自然语言与独立模型 Key，以及由 API 服务端控制的无账户行情和场景分析权限；S1–S3 本地实现与离线审查进行中，真实个人群接入、模型/行情联调和部署待验证。
-- [Agent Handbook](https://github.com/liuxie066/options-monitor/blob/main/docs/AGENT_WIKI.md)：本地 agent 的任务 playbook、模块地图和验证矩阵。
+- [维护入口](https://github.com/liuxie066/options-monitor/blob/main/docs/AGENT_WIKI.md)：规范、源码、检查与运行手册的按需导航。
 - [Session Summary](SESSION_SUMMARY.md)：仅在显式 handoff 时使用的模板。
 
 `./om tools spec`（兼容 `./om-agent spec`）是公开工具清单的运行时权威。Tool Reference 不复制每个工具的完整 schema。
@@ -127,8 +127,8 @@
 
 ## 开发流程
 
-- [Agent Manual](https://github.com/liuxie066/options-monitor/blob/main/AGENTS.md)：任务执行规则、按任务阅读入口、已核对的开发命令及权限边界。
-- [Tests Guide](https://github.com/liuxie066/options-monitor/blob/main/tests/README.md)：测试分层、运行与维护约定；验证选择见 [Agent Handbook §9](https://github.com/liuxie066/options-monitor/blob/main/docs/AGENT_WIKI.md#9-verification-matrix)。
+- [最简根指令](https://github.com/liuxie066/options-monitor/blob/main/AGENTS.md)：授权范围、保护现有修改及如实报告证据缺口。
+- [Tests Guide](https://github.com/liuxie066/options-monitor/blob/main/tests/README.md)：测试分层、运行与维护约定；检查执行入口见 [Guardrails](GUARDRAILS.md)。
 - [开发经验](https://github.com/liuxie066/options-monitor/blob/main/LESSONS.md)：经证据支持的复用教训与维护模板；不作为当前业务合同或运行事实的替代。
 - [合并后增量巡检](https://github.com/liuxie066/options-monitor/blob/main/docs/CODE_HEALTH_REVIEW.md)：同一每日任务的已合并改动检查、统一 issue 与使用反馈复核、本地修复与独立审核，以及独立进度和交付授权边界。
 

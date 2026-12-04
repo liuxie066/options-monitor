@@ -15,7 +15,8 @@ Enabled checks:
 - Scan staged index content for high-confidence credentials, private data fingerprints, known personal email addresses, personal paths, and tracked runtime configs; findings are redacted
 - Reject a repository-effective Git author email already classified as private; use a GitHub `noreply` identity for public commits
 - Reject a missing living-doc authority/indexed target, broken local Markdown document links, and deterministic repository paths whose owner is absent from the staged Git index; validate explicit `module.py::symbol` references against staged source definitions/imports without importing business modules. Explicit historical, removed, retired, proposed, and example paths are exempt from repository path/symbol checks
-- Require the first commit-message line to match `<type>(<scope>): <subject>`
+- Validate commit messages with [the commit-message hook](../.githooks/commit-msg)
+- Reject newly tracked process artifacts under `docs/reviews/`, `docs/plans/`, and `docs/gateflow/`, including force-added files; the checker pins the six pre-existing historical exceptions
 - No trailer or co-author line is required by the hooks
 
 ## B) Remote Merge Gate (CI)
@@ -27,6 +28,7 @@ Workflow: `.github/workflows/guardrails.yml`
 - Sensitive artifact check: reject high-confidence provider credentials, private keys, credentialed URLs, known private runtime/financial/email fingerprints, and literal personal home or mounted-volume paths without printing the blocked value
 - Public surface check: compare the declared public names of `src/`, `domain/` and `scripts/` against the merge base of the pull request and reject any name that disappeared without a recorded retirement
 - Lint: run `python -m ruff check .`
+- Dependency graph: run `scripts/generate_dependency_graph.py --check` in the unconditional fast checks job; `make lint` also runs it locally
 - Standalone smoke: run `tests/run_smoke.py`
 - Launcher spec smoke: render `./om-agent spec` through the public wrapper
 - Full regression: run automatic pytest discovery for pull requests and VERSION-changing pushes; ordinary pushes to `main` reuse the required pull-request result. The complete collection is partitioned by test file across eight CI runners, each using four local worker processes. A worker crash fails the gate instead of restarting tests silently; the required `guardrails` check verifies that the shard union executed every collected test exactly once.
@@ -92,7 +94,7 @@ Any drift — a statement added, repointed, or removed — fails `tests/quality/
 
 成交归属 preview/apply 通过 `ledger.api.apply_trade_attribution` 进入账本 owner。应用负责授权和外部观察；命令在锁内重读、复验、写入、投影和读回，preview 回滚业务效果。`trades.attribution` 保留同一函数的旧入口。`tests/test_trade_attribution_ledger_command.py` 验证公共命令的预览、取消/失败回滚、幂等与真实入口冷导入；归属冲突、Combo/Wheel 和 Bot 操作保留各自集成回归。自动冲突记录通过 `ledger.api.record_trade_attribution_conflicts` 进入同一账本 owner，外部不再组织事务或逐分支写入；公共命令测试覆盖多分支实际写入、stale retry 与中途失败的全体回滚。Wheel 手动结束通过 `ledger.api.end_wheel_lifecycle` 复用账本命令；`tests/test_wheel_workflows.py` 验证旧入口与新 owner 同一性、预览无效果、真实事件写入后的异常/投影失败回滚，以及安全重试、账户/generation/request 身份拒绝。Call/Put 关联拒绝也由同一账本命令模块持有事务，旧工作流入口直接导出；`tests/test_wheel_ledger_commands.py` 覆盖锁内目标绑定、预览、幂等、首次写入与重试身份隔离，以及实际追加后的失败/投影异常全体回滚。分支 start/end 同样由 `ledger.api.decide_wheel_branch` 持有原子边界；行为测试覆盖预览后关闭窗口的拒绝、关闭后的 end、真实写入后回滚和重试。意图创建与取消由 `ledger.api.create_wheel_intent` / `cancel_wheel_intent` 及兼容 Call 命令持有同一事务，测试覆盖创建/取消的预览、原请求重试、身份隔离、实际事件追加后投影失败回滚及安全重试；通用 Call 分支绑定须在事务内完成。启用窗口和 policy binding 分别经 `ledger.api.change_wheel_activation_window`、`ledger.api.record_wheel_policy_binding` 提交；共享启用规则拒绝已被绑定替代的重试，绑定复用仓储 CAS 并在事务内核对配置文件身份与持久收据。新增命令测试覆盖写入后异常/读回失败/文件变化的回滚、同内容文件替换拒绝及并发重试唯一效果；配置发布、恢复与最终 readiness 保留原编排和集成测试。其它账本事务消费者仍须逐个核验。
 
-账本外部依赖由 `tests/test_option_positions_legacy_retirement.py` 的 AST 门禁检查：直接、别名、相对导入及静态模块别名访问都必须经 `ledger.api`。已迁移的自动归属、Wheel 工作流、policy binding 与容量取数编排另禁止通过 facade 别名取得锁/事务、直接写业务事件/窗口/绑定及操作业务 SQL。该检查不执行生产模块，也不声称覆盖动态反射或证明 facade 的每个操作没有副作用；事务和只读保证仍由对应公共入口行为测试证明。
+账本外部依赖由 `tests/test_option_positions_legacy_retirement.py` 的 AST 门禁检查，扫描 application、interfaces、infrastructure 和 scripts：直接、别名、相对导入及静态模块别名访问都必须经 `ledger.api`。已迁移的自动归属、Wheel 工作流、policy binding 与容量取数编排另禁止通过 facade 别名取得锁/事务、直接写业务事件/窗口/绑定及操作业务 SQL。该检查不执行生产模块，也不声称覆盖动态反射或证明 facade 的每个操作没有副作用；事务和只读保证仍由对应公共入口行为测试证明。
 
 剩余协调锁经过逐调用点分类，保留范围如下；它们不允许应用自行开启账本 SQL 事务，也不证明跨库提交原子性。
 

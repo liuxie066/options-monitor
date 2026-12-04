@@ -3,6 +3,8 @@ from __future__ import annotations
 import ast
 from pathlib import Path
 
+import pytest
+
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -751,8 +753,23 @@ def test_ledger_import_guard_rejects_alias_and_relative_bypasses() -> None:
         assert not _private_ledger_accesses(source, package="src.application.trades"), source
 
 
+@pytest.mark.parametrize("source", [
+    "from src.application.ledger.repository import SQLiteOptionPositionsRepository",
+    "from src.application import ledger as store; store.repository.open()",
+    "from ..application.ledger import repository as storage",
+])
+def test_ledger_import_guard_scans_infrastructure(tmp_path, monkeypatch, source) -> None:
+    adapter = tmp_path / "src" / "infrastructure" / "adapter.py"
+    adapter.parent.mkdir(parents=True)
+    adapter.write_text(source, encoding="utf-8")
+    monkeypatch.setitem(globals(), "REPO_ROOT", tmp_path)
+    with pytest.raises(AssertionError, match="src/infrastructure/adapter.py"):
+        test_non_ledger_runtime_depends_on_ledger_public_api_only()
+
+
 def test_non_ledger_runtime_depends_on_ledger_public_api_only() -> None:
-    roots = [REPO_ROOT / "src" / "application", REPO_ROOT / "src" / "interfaces", REPO_ROOT / "scripts"]
+    roots = [REPO_ROOT / "src" / "application", REPO_ROOT / "src" / "interfaces",
+             REPO_ROOT / "src" / "infrastructure", REPO_ROOT / "scripts"]
     offenders: list[str] = []
     for root in roots:
         for path in root.rglob("*.py"):

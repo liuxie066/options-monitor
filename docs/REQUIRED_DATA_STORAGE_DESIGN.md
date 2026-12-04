@@ -264,7 +264,6 @@ make persistent cleanup failures visible as capacity risk.
 | `src/application/required_data_snapshot.py` | Cleanup is manifest-bound, non-fatal, payload-bounded, and returns four scalar counts |
 | `src/application/tick_account_execution.py` | New-seal and recovery cleanup are isolated and emit one audit/runlog event |
 | `scripts/benchmark_required_data_scan_blobs.py` | Canonical formal evidence covers compact receipt, seal, durability, cleanup, and blob-only resolution |
-| `docs/AGENT_WIKI.md` | Defines canonical durable payloads and the remaining legacy read boundary |
 | `src/interfaces/cli/research.py` | Archive help names sealed required-data instead of a parsed-CSV requirement |
 
 No domain strategy module, Candidate Engine contract, public command, runtime

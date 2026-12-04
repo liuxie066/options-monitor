@@ -14,6 +14,7 @@ smoke:
 
 lint:
 	$(PYTHON) -m ruff check .
+	$(PYTHON) scripts/generate_dependency_graph.py --check
 
 agent-spec:
 	chmod +x ./om-agent
