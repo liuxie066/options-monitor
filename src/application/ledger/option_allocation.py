@@ -16,40 +16,18 @@ from src.application.ledger.preflight import (
 from src.application.ledger.results import BrokerTradeOperation
 from src.application.ledger.repository_core import with_sqlite_repo_writer_lock
 from src.application.ledger.writer_trade_events import (
-    _trade_event_from_normalized_deal,
-    persist_trade_event_objects_atomically,
-    trusted_symbol_aliases_scope,
+    _trade_event_from_normalized_deal, persist_trade_event_objects_atomically,
 )
 
 
-def allocate_broker_option_execution(
-    repo: Any,
-    deal: Any,
-    *,
-    apply_changes: bool,
-    symbol_aliases: Any | None = None,
-    config: Any | None = None,
-) -> list[BrokerTradeOperation]:
+def allocate_broker_option_execution(repo: Any, deal: Any, *, apply_changes: bool) -> list[BrokerTradeOperation]:
     """Allocate an ordinary, missing-effect option fill using the ledger's FIFO owner."""
     from contextlib import nullcontext
     with with_sqlite_repo_writer_lock(repo) if apply_changes else nullcontext():
-        return _allocate(
-            repo,
-            deal,
-            apply_changes=apply_changes,
-            symbol_aliases=symbol_aliases,
-            config=config,
-        )
+        return _allocate(repo, deal, apply_changes=apply_changes)
 
 
-def _allocate(
-    repo: Any,
-    deal: Any,
-    *,
-    apply_changes: bool,
-    symbol_aliases: Any | None = None,
-    config: Any | None = None,
-) -> list[BrokerTradeOperation]:
+def _allocate(repo: Any, deal: Any, *, apply_changes: bool) -> list[BrokerTradeOperation]:
     close_deal = replace(deal, position_effect="close")
     summary = summarize_broker_trade_close_candidates(repo, deal=close_deal)
     closing, opening = option_execution_allocation(int(deal.contracts), int(summary["exact_open_contracts"]))
@@ -80,11 +58,7 @@ def _allocate(
             fields.append(None)
     if opening:
         child = replace(parent, position_effect="open", contracts=opening)
-        child, opening_fields, _ = _trade_open_ledger_inputs(
-            child,
-            symbol_aliases=symbol_aliases,
-            config=config,
-        )
+        child, opening_fields, _ = _trade_open_ledger_inputs(child)
         children.append(child)
         fields.append(opening_fields)
         preflights.append(None)
@@ -94,13 +68,7 @@ def _allocate(
         child_raw["broker_deal_completion"] = broker_deal_completion_payload(
             source_deal_id=deal.deal_id, expected_contracts=int(deal.contracts), split_count=len(children),
             split_index=index, allocated_contracts=int(child.contracts))
-        events.append(
-            _trade_event_from_normalized_deal(
-                replace(child, raw_payload=child_raw),
-                symbol_aliases=symbol_aliases,
-                config=config,
-            )
-        )
+        events.append(_trade_event_from_normalized_deal(replace(child, raw_payload=child_raw)))
     preview = _preview_append_projection(repo, events=events, operation_label="broker option allocation",
                                details={"source_deal_id": deal.deal_id})
     current = preview.current_projection
@@ -108,8 +76,7 @@ def _allocate(
         current_lots=repo.list_position_lots(), diagnostics=current.diagnostics)
     if getattr(getattr(repo, "primary_repo", repo), "db_path", None) and _blocking_count(comparison["summary"]):
         raise ValueError("ledger_position_projection_mismatch")
-    with trusted_symbol_aliases_scope(symbol_aliases=symbol_aliases, config=config):
-        results = persist_trade_event_objects_atomically(repo, events) if apply_changes else [None] * len(events)
+    results = persist_trade_event_objects_atomically(repo, events) if apply_changes else [None] * len(events)
     return [BrokerTradeOperation(action=f"{deal.side}_{event.event_type}",
             event_id=event.event_id, lot_id=event.target_lot_id or lot_id_for_open_event(event.to_dict()),
             contracts_to_close=int(event.contracts) if event.event_type == "close" else None,

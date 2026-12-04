@@ -324,7 +324,6 @@ def run_history_backfill(
                     broker_deal_key=deal_key,
                     repo=repo,
                     adapter_version=TRADE_INTAKE_ADAPTER_VERSIONS["backfill"],
-                    config=config,
                 )
             except Exception as exc:
                 durable_queue_complete = False

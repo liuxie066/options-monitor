@@ -79,7 +79,6 @@ def resolve_trade_intake_config(
         "account_mapping": account_mapping,
         "futu_account_ids": futu_lookup_account_ids,
         "sources": sources,
-        "config": dict(src),
     }
 
 
@@ -322,7 +321,6 @@ def resolve_trade_intake_sources(
                     combo_reconciliation["accounts"].get(account)
                     or "off"
                 ),
-                "config": dict(src),
             }
         )
 
@@ -361,7 +359,6 @@ def resolve_trade_intake_sources(
             "account_mapping": base_mapping,
             "futu_account_ids": base_account_ids,
             "combo_reconciliation_mode": "off",
-            "config": dict(src),
         }
     ]
 

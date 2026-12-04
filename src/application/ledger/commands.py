@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import copy
 from dataclasses import replace
 from datetime import datetime
 import hashlib
@@ -8,7 +7,6 @@ import json
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from domain.domain.ledger.events import lot_id_for_open_event
 from domain.domain.ledger.position_fields import (
     _UNSET,
     EXPIRE_AUTO_CLOSE,
@@ -67,7 +65,6 @@ from src.application.ledger.preflight import (
     _current_record_fields,
     _duplicate_open_preflight,
     _existing_open_event_result,
-    _existing_open_event_row,
     _manual_open_ledger_inputs,
     _preflight_lot_adjust,
     _preflight_lot_adjustments,
@@ -113,9 +110,7 @@ from src.application.ledger.results import (
     TradeEventInterventionLedgerResult,
 )
 from src.application.ledger.writer import (
-    _canonical_storage_event,
     _trade_event_from_normalized_deal,
-    _verify_existing_normalized_open_replay_in_repo,
     accept_option_close_evidence_atomically,
     record_zero_price_option_close_atomically,
     advance_lifecycle_case_state_atomically,
@@ -127,8 +122,6 @@ from src.application.ledger.writer import (
     record_assigned_stock_event_atomically,
     record_lifecycle_evidence_issue_atomically,
     rebuild_position_lots_from_trade_events,
-    trusted_symbol_aliases_scope,
-    verify_existing_normalized_open_replay,
 )
 from src.application.ledger.writer_common import (
     reject_retired_combo_yield_manual_write,
@@ -265,118 +258,19 @@ def persist_manual_open_event_with_ledger(
     )
 
 
-def _authoritative_open_fields_from_stored_event(
-    stored_event: Any,
-    *,
-    fallback_fields: dict[str, Any],
-) -> dict[str, Any]:
-    fields = dict(fallback_fields)
-    stored_ck = getattr(stored_event, "contract_key", None)
-    if stored_ck is not None:
-        if str(stored_ck.account or "").strip():
-            fields["account"] = str(stored_ck.account).strip()
-        if str(stored_ck.broker or "").strip():
-            fields["broker"] = str(stored_ck.broker).strip()
-        if str(stored_ck.underlying_symbol or "").strip():
-            fields["symbol"] = str(stored_ck.underlying_symbol).strip()
-        if str(stored_ck.option_type or "").strip():
-            fields["option_type"] = str(stored_ck.option_type).strip()
-        if stored_ck.strike is not None:
-            fields["strike"] = float(stored_ck.strike)
-    if getattr(stored_event, "position_side", None):
-        fields["side"] = str(stored_event.position_side)
-    if getattr(stored_event, "currency", None):
-        fields["currency"] = str(stored_event.currency)
-    if getattr(stored_event, "multiplier", None) is not None:
-        fields["multiplier"] = int(stored_event.multiplier)
-    if getattr(stored_event, "event_time_ms", None):
-        fields["opened_at"] = int(stored_event.event_time_ms)
-    fields["premium"] = float(stored_event.price)
-    fields["contracts"] = int(stored_event.contracts)
-    if "contracts_open" in fields and int(fields.get("contracts_closed") or 0) == 0:
-        fields["contracts_open"] = int(stored_event.contracts)
-    raw_payload = stored_event.raw_payload if isinstance(stored_event.raw_payload, dict) else {}
-    snapshot = raw_payload.get("strategy_snapshot")
-    if isinstance(snapshot, dict) and snapshot:
-        fields["strategy_snapshot"] = copy.deepcopy(snapshot)
-    fields.update(strategy_metadata_fields_from_payload(dict(raw_payload), include_legacy=True))
-    return fields
-
-
 def persist_trade_open_event_with_ledger(
     repo: Any,
     *,
     deal: Any,
     persist_trade_event_fn: Any,
-    symbol_aliases: Any | None = None,
-    config: Any | None = None,
 ) -> OpenLedgerResult:
-    resolved_deal, fields, event = _trade_open_ledger_inputs(
-        deal,
-        symbol_aliases=symbol_aliases,
-        config=config,
-    )
-    replay_deal = replace(deal, trade_time_ms=event.event_time_ms)
-    verified_replay = _verify_existing_normalized_open_replay_in_repo(
-        repo,
-        replay_deal,
-        event_id=event.event_id,
-        symbol_aliases=symbol_aliases,
-        config=config,
-    )
-    if verified_replay is not None:
-        verified_existing, needs_order_enrichment = verified_replay
-        if needs_order_enrichment:
-            with trusted_symbol_aliases_scope(symbol_aliases=symbol_aliases, config=config):
-                result = persist_trade_event_fn(repo, resolved_deal)
-            refreshed_row = _existing_open_event_row(repo, event_id=verified_existing.event_id)
-            authoritative_event = (
-                _canonical_storage_event(refreshed_row)
-                if refreshed_row is not None
-                else verified_existing
-            )
-            authoritative_lot_id = lot_id_for_open_event(authoritative_event)
-            authoritative_preflight_event = replace(
-                authoritative_event,
-                lot_id=authoritative_lot_id,
-            )
-            authoritative_fields = _authoritative_open_fields_from_stored_event(
-                authoritative_event,
-                fallback_fields=fields,
-            )
-            result_obj = _ledger_write_result_from_any(
-                result,
-                event_id=authoritative_event.event_id,
-                lot_id=authoritative_lot_id,
-            )
-            return OpenLedgerResult(
-                result=result_obj,
-                fields=authoritative_fields,
-                ledger_preflight=_duplicate_open_preflight(
-                    event=authoritative_preflight_event,
-                    result=result_obj.to_dict(),
-                ),
-                duplicate_checked_before_write=True,
-            )
-        verified_lot_id = lot_id_for_open_event(verified_existing)
-        verified_preflight_event = replace(verified_existing, lot_id=verified_lot_id)
-        duplicate_result = _existing_open_event_result(
-            repo,
-            event_id=verified_existing.event_id,
-            lot_id=verified_lot_id,
-        )
-        assert duplicate_result is not None
-        authoritative_fields = _authoritative_open_fields_from_stored_event(
-            verified_existing,
-            fallback_fields=fields,
-        )
+    resolved_deal, fields, event = _trade_open_ledger_inputs(deal)
+    duplicate_result = _existing_open_event_result(repo, event_id=event.event_id, lot_id=event.lot_id)
+    if duplicate_result is not None:
         return OpenLedgerResult(
             result=LedgerWriteResult.from_payload(duplicate_result),
-            fields=authoritative_fields,
-            ledger_preflight=_duplicate_open_preflight(
-                event=verified_preflight_event,
-                result=duplicate_result,
-            ),
+            fields=fields,
+            ledger_preflight=_duplicate_open_preflight(event=event, result=duplicate_result),
             duplicate_checked_before_write=True,
         )
 
@@ -386,8 +280,7 @@ def persist_trade_open_event_with_ledger(
         source="broker_trade_open_preflight",
         operation_label="broker trade open",
     )
-    with trusted_symbol_aliases_scope(symbol_aliases=symbol_aliases, config=config):
-        result = persist_trade_event_fn(repo, resolved_deal)
+    result = persist_trade_event_fn(repo, resolved_deal)
     return OpenLedgerResult(
         result=_ledger_write_result_from_any(result, event_id=event.event_id, lot_id=event.lot_id),
         fields=fields,
@@ -585,8 +478,6 @@ def persist_trade_close_events_with_ledger(
     deal: Any,
     persist_trade_event_fn: Any,
     close_target_resolution: dict[str, Any] | None = None,
-    symbol_aliases: Any | None = None,
-    config: Any | None = None,
 ) -> list[BrokerTradeOperation]:
     prepared: list[tuple[Any, Any, LedgerPreflightResult]] = []
     close_action = "buy_close" if str(getattr(deal, "side", "") or "").strip().lower() == "buy" else "sell_close"
@@ -651,19 +542,16 @@ def persist_trade_close_events_with_ledger(
         persisted = persist_normalized_trade_events_atomically(
             repo,
             [split_deal for _match, split_deal, _preflight in prepared],
-            symbol_aliases=symbol_aliases,
-            config=config,
         )
     else:
-        with trusted_symbol_aliases_scope(symbol_aliases=symbol_aliases, config=config):
-            persisted = [
-                _ledger_write_result_from_any(
-                    persist_trade_event_fn(repo, split_deal),
-                    event_id=f"{getattr(deal, 'deal_id', '')}:close:{getattr(match, 'lot_id', '')}",
-                    lot_id=str(getattr(match, "lot_id", "") or "").strip(),
-                )
-                for match, split_deal, _preflight in prepared
-            ]
+        persisted = [
+            _ledger_write_result_from_any(
+                persist_trade_event_fn(repo, split_deal),
+                event_id=f"{getattr(deal, 'deal_id', '')}:close:{getattr(match, 'lot_id', '')}",
+                lot_id=str(getattr(match, "lot_id", "") or "").strip(),
+            )
+            for match, split_deal, _preflight in prepared
+        ]
 
     operations: list[BrokerTradeOperation] = []
     for (match, _split_deal, ledger_preflight), result in zip(
@@ -2094,7 +1982,6 @@ def preview_manual_position_adjust(
         leg_role=leg_role,
         strategy_group_id=strategy_group_id,
         strategy_snapshot=strategy_snapshot,
-        defer_group_id_prefix_check=bool(str(lot_id or "").strip()),
     )
     fields = repo.get_record_fields(lot_id)
     ledger_preflight = preflight_manual_adjust(
@@ -2166,21 +2053,12 @@ def record_manual_position_adjust(
     )
 
 
-def record_broker_trade_open(
-    repo: Any,
-    deal: Any,
-    *,
-    persist_trade_event_fn: Any,
-    symbol_aliases: Any | None = None,
-    config: Any | None = None,
-) -> BrokerTradeOperation:
+def record_broker_trade_open(repo: Any, deal: Any, *, persist_trade_event_fn: Any) -> BrokerTradeOperation:
     if supports_ledger_open_preflight(repo):
         open_result = persist_trade_open_event_with_ledger(
             repo,
             deal=deal,
             persist_trade_event_fn=persist_trade_event_fn,
-            symbol_aliases=symbol_aliases,
-            config=config,
         )
         result = open_result.result.to_dict()
         return BrokerTradeOperation(
@@ -2190,8 +2068,7 @@ def record_broker_trade_open(
             fields=open_result.fields,
             ledger_preflight=open_result.ledger_preflight,
         )
-    with trusted_symbol_aliases_scope(symbol_aliases=symbol_aliases, config=config):
-        result = persist_trade_event_fn(repo, deal)
+    result = persist_trade_event_fn(repo, deal)
     result_payload = LedgerWriteResult.from_payload(result).to_dict() if isinstance(result, (dict, LedgerWriteResult)) else {}
     event_id = result_payload.get("event_id")
     return BrokerTradeOperation(
@@ -2233,19 +2110,8 @@ def preview_broker_trade_open(deal: Any) -> BrokerTradeOpenPreviewResult:
     return BrokerTradeOpenPreviewResult(command=command, fields=fields)
 
 
-def record_normalized_trade_event(
-    repo: Any,
-    deal: Any,
-    *,
-    symbol_aliases: Any | None = None,
-    config: Any | None = None,
-) -> LedgerWriteResult:
-    return persist_trade_event(
-        repo,
-        deal,
-        symbol_aliases=symbol_aliases,
-        config=config,
-    )
+def record_normalized_trade_event(repo: Any, deal: Any) -> LedgerWriteResult:
+    return persist_trade_event(repo, deal)
 
 
 def preview_broker_trade_close(
@@ -2296,8 +2162,6 @@ def record_broker_trade_close(
     deal: Any,
     persist_trade_event_fn: Any,
     close_target_resolution: CloseTargetResolution | None = None,
-    symbol_aliases: Any | None = None,
-    config: Any | None = None,
 ) -> list[BrokerTradeOperation]:
     if supports_ledger_close_preflight(repo):
         return persist_trade_close_events_with_ledger(
@@ -2306,11 +2170,8 @@ def record_broker_trade_close(
             deal=deal,
             persist_trade_event_fn=persist_trade_event_fn,
             close_target_resolution=close_target_resolution.to_dict() if close_target_resolution is not None else None,
-            symbol_aliases=symbol_aliases,
-            config=config,
         )
-    with trusted_symbol_aliases_scope(symbol_aliases=symbol_aliases, config=config):
-        persist_trade_event_fn(repo, deal)
+    persist_trade_event_fn(repo, deal)
     close_action = "buy_close" if str(getattr(deal, "side", "") or "").strip().lower() == "buy" else "sell_close"
     operations = [
         BrokerTradeOperation(
@@ -2535,20 +2396,13 @@ def record_zero_price_option_close(
     deal: Any,
     contract_identity: dict[str, Any],
     evidence: dict[str, Any],
-    symbol_aliases: Any | None = None,
-    config: Any | None = None,
 ) -> dict[str, Any]:
-    with trusted_symbol_aliases_scope(symbol_aliases=symbol_aliases, config=config):
-        return record_zero_price_option_close_atomically(
-            repo,
-            contract_identity=contract_identity,
-            evidence=evidence,
-            base_event=_trade_event_from_normalized_deal(
-                deal,
-                symbol_aliases=symbol_aliases,
-                config=config,
-            ),
-        )
+    return record_zero_price_option_close_atomically(
+        repo,
+        contract_identity=contract_identity,
+        evidence=evidence,
+        base_event=_trade_event_from_normalized_deal(deal),
+    )
 
 
 def discover_expired_lifecycle_cases(
