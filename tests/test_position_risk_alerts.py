@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from copy import deepcopy
 from datetime import date, datetime, timezone
 import json
 from pathlib import Path
@@ -32,10 +33,109 @@ from src.application.close_advice_required_data import (
 )
 from src.application.corporate_actions import EX_DIVIDEND_COVERAGE, fetch_upcoming_ex_dividends
 from src.application.daily_decision_brief_renderer import select_daily_brief_notification
+from src.application.daily_decision_brief_renderer import render_fixed_report
 from src.application.daily_decision_brief_repository import (
     _candidate_identity_set,
     _validated_candidate_identity,
 )
+
+
+def _risk_brief(rows: list[dict]) -> dict:
+    return {
+        "schema_version": "daily_decision_brief.v2", "account": "lx", "market": "HK",
+        "market_trading_date": "2026-12-04", "generated_at_utc": "2026-12-04T05:03:00Z",
+        "status": "ready", "actionability": "live_actionable", "data_gaps": [],
+        "candidate_index": [], "candidates": {}, "wheel_batches": [], "actions": [],
+        "positions": rows, "funds": {}, "source_artifacts": [],
+    }
+
+
+def _risk_row(lot: str, **changes) -> dict:
+    return {
+        "position_lot_id": lot, "symbol": "0700.HK", "option_type": "put",
+        "strike": 410.0, "expiration": "2027-01-28", "currency": "HKD",
+        "risk_alerts": [{"alert_code": "test_risk", "severity": "red",
+                         "title": "测试风险", "message": "核验交割准备。"}],
+        **changes,
+    }
+
+
+@pytest.mark.parametrize("delivery_kind", ["fixed_report", "candidate_alert"])
+def test_risk_alerts_merge_lots_and_keep_every_delivery_identity(delivery_kind) -> None:
+    brief = _risk_brief([_risk_row("a"), _risk_row("b", strike="410.00"), _risk_row("c")])
+    original = deepcopy(brief)
+    ids = sorted(daily_brief_position_risk_alert_identities(brief))
+    rendered = select_daily_brief_notification(brief, delivery_kind=delivery_kind, candidate_identities=ids)
+    for text in [rendered["text"], "\n".join(rendered["markdown_blocks"])]:
+        assert text.count("0700.HK") == 1
+        assert text.count("PUT 410｜2027-01-28 到期") == 1
+        assert text.count("测试风险") == 1
+        assert text.count("核验交割准备。") == 1
+        assert "手" not in text
+    assert rendered["display_evidence"] == [{"identity": ident, "state": "expanded"} for ident in ids]
+    assert brief == original
+    if delivery_kind == "fixed_report":
+        assert render_fixed_report(brief).count("测试风险") == 1
+
+
+def test_risk_alerts_group_symbols_keep_contracts_risks_and_conflicting_messages() -> None:
+    warn = {"alert_code": "warn", "severity": "warn", "title": "黄色风险", "message": "黄色说明。"}
+    rows = [
+        _risk_row("a", risk_alerts=[warn]),
+        _risk_row("b", symbol="9992.HK", risk_alerts=[warn]),
+        _risk_row("c"), _risk_row("d", expiration="2027-02-25"),
+        _risk_row("e", option_type="call"), _risk_row("f", strike=420),
+        _risk_row("g", risk_alerts=[{**warn, "message": "另一笔的不同说明。"}]),
+    ]
+    rendered = select_daily_brief_notification(_risk_brief(rows), delivery_kind="fixed_report")
+    full_text = rendered["text"]
+    assert full_text.count("0700.HK") == full_text.count("9992.HK") == 1
+    assert full_text.index("🔴 0700.HK") < full_text.index("🟡 9992.HK")
+    text = full_text.split("🔴 0700.HK", 1)[1].split("🟡 9992.HK", 1)[0]
+    assert text.count("PUT 410｜2027-01-28 到期") == 1
+    assert "PUT 410｜2027-02-25 到期" in text
+    assert "CALL 410｜2027-01-28 到期" in text
+    assert "PUT 420｜2027-01-28 到期" in text
+    first_contract = text.split("PUT 410｜2027-01-28 到期", 1)[1]
+    assert first_contract.index("测试风险") < first_contract.index("黄色风险")
+    assert "黄色说明。" in text and "另一笔的不同说明。" in text
+
+
+def test_risk_alert_partial_notification_does_not_ack_other_lots() -> None:
+    brief = _risk_brief([_risk_row("a"), _risk_row("b")])
+    selected = sorted(daily_brief_position_risk_alert_identities(brief))[:1]
+    rendered = select_daily_brief_notification(brief, delivery_kind="candidate_alert", candidate_identities=selected)
+    block_ids = {identity for block in rendered["markdown_blocks"] for identity in block.identities}
+    assert block_ids == set(selected)
+    assert rendered["display_evidence"] == [{"identity": selected[0], "state": "expanded"}]
+
+
+def test_risk_alert_incomplete_contracts_stay_separate_and_budget_cannot_ack_partial_block() -> None:
+    brief = _risk_brief([_risk_row("a", strike=None), _risk_row("b", strike=None)])
+    rendered = select_daily_brief_notification(brief, delivery_kind="fixed_report")
+    assert rendered["text"].count("行权价未知") == 2
+    with pytest.raises(ValueError, match="required Daily Brief blocks exceed notification budgets"):
+        select_daily_brief_notification(
+            brief, delivery_kind="fixed_report",
+            fits=lambda blocks, text: not any(block.identities for block in blocks),
+        )
+
+
+@pytest.mark.parametrize("option_type,spot,delta,comparison,preparation", [
+    ("put", 338.6, -0.97, "低于", "交割资金"),
+    ("call", 480.0, 0.97, "高于", "正股持仓"),
+])
+def test_assignment_risk_copy_matches_put_and_call(option_type, spot, delta, comparison, preparation) -> None:
+    alerts, _, _ = evaluate_position_risk_alerts(
+        option_type=option_type, lifecycle_state="active", dte=55,
+        market="HK", currency="HKD", spot=spot, strike=410, delta=delta,
+    )
+    alert, = alerts
+    assert alert.title == "提前指派风险提醒"
+    assert alert.message == (
+        f"现价 {spot:g}，{comparison}行权价 410。"
+        f"当前持仓触发提前指派风险提醒，请核验账户{preparation}准备。"
+    )
 
 
 def test_same_day_expiry_with_and_without_quote_and_never_settlement_pending() -> None:
@@ -378,7 +478,7 @@ def test_red_risk_alert_only_brief_identity_validation_and_expanded_render() -> 
         delivery_kind="candidate_alert",
         candidate_identities=sorted(risk_ids),
     )
-    assert "持仓高危提醒" in rendered["text"]
+    assert "持仓风险提醒" in rendered["text"]
     assert {item["state"] for item in rendered["display_evidence"]} == {"expanded"}
 
     # WARN alert is NOT included in RED notification identities, so WARN -> RED triggers new push
