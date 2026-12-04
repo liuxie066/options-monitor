@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+## 4.6.85 - 2026-12-04
+
+### Improvements
+- 完成 `combo_yield` 与 `trade_intake.combo_reconciliation` 的 Stage-2 配置硬锁定：移除 Stage-1 过渡兼容，凡在 `symbol_defaults`、`templates`、`overrides` 或 `trade_intake` 中残留 `combo_yield` / `combo_reconciliation` 字段（含 `false` / `{enabled: false}` / `off`）统一 fail-closed 报 `CONFIG_ERROR` 并指引运行 `om config migrate-switches`；移除已退役的 `resolve_combo_reconciliation_config` / `combo_reconciliation_mode_for_account` 公开接口与输出字段，保留历史账本只读回放、24 文件投影实现指纹及 SQLite schema 兼容不变。
+
 ## 4.6.84 - 2026-12-04
 
 ### Improvements

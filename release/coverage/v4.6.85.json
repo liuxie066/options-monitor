@@ -1,0 +1,34 @@
+{
+  "schema_version": "release_delta_coverage.v2",
+  "target_version": "4.6.85",
+  "base": {
+    "tag": "v4.6.84",
+    "commit": "55e29a570113fe83e35a98d2431d3465a2da6fdb"
+  },
+  "reviewed_head": "dfb86e23cb3874607a6f4b1e5c60e7d2223e8fe4",
+  "commits": [
+    {
+      "sha": "dfb86e23cb3874607a6f4b1e5c60e7d2223e8fe4",
+      "subject": "refactor(config): hard-lock retired combo_yield and combo_reconciliation (Stage-2) (#1381)"
+    }
+  ],
+  "release_notes": [
+    {
+      "category": "Improvements",
+      "text": "完成 `combo_yield` 与 `trade_intake.combo_reconciliation` 的 Stage-2 配置硬锁定：移除 Stage-1 过渡兼容，凡在 `symbol_defaults`、`templates`、`overrides` 或 `trade_intake` 中残留 `combo_yield` / `combo_reconciliation` 字段（含 `false` / `{enabled: false}` / `off`）统一 fail-closed 报 `CONFIG_ERROR` 并指引运行 `om config migrate-switches`；移除已退役的 `resolve_combo_reconciliation_config` / `combo_reconciliation_mode_for_account` 公开接口与输出字段，保留历史账本只读回放、24 文件投影实现指纹及 SQLite schema 兼容不变。",
+      "commits": [
+        "dfb86e23cb3874607a6f4b1e5c60e7d2223e8fe4"
+      ]
+    }
+  ],
+  "no_release_note": [],
+  "design_evidence": [
+    {
+      "commit": "dfb86e23cb3874607a6f4b1e5c60e7d2223e8fe4",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1381",
+        "CONFIGS.md"
+      ]
+    }
+  ]
+}
