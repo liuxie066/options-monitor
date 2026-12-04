@@ -71,15 +71,17 @@ def _symbol_config(
     market: str = "HK",
     sell_put_enabled: bool = True,
     sell_call_enabled: bool = False,
-    combo_enabled: bool = True,
+    combo_enabled: bool = False,
 ) -> dict[str, Any]:
-    return {
+    item: dict[str, Any] = {
         "symbol": symbol,
         "broker": market,
         "sell_put": {"enabled": sell_put_enabled},
         "sell_call": {"enabled": sell_call_enabled},
-        "combo_yield": {"enabled": combo_enabled, "variant": variant},
     }
+    if combo_enabled:
+        item["combo_yield"] = {"enabled": True, "variant": variant}
+    return item
 
 
 def _status(

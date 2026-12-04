@@ -1,4 +1,4 @@
-"""Isolated dual-market + Bot service_upgrade / rollback / verify tests for combo_yield Stage 1 transition."""
+"""Isolated dual-market + Bot service_upgrade / rollback / verify tests for combo_yield Stage-2 hard-lock."""
 from __future__ import annotations
 
 import io
@@ -135,7 +135,7 @@ def _run_release_verify_subprocess(*, release_dir: Path, current_link: Path, run
     return json.loads(proc.stdout)
 
 
-def _inert_stage1_yaml() -> dict[str, Any]:
+def _inert_legacy_yaml() -> dict[str, Any]:
     return {
         "notifications": {"enabled": False},
         "accounts": {
@@ -246,8 +246,16 @@ def _seed_isolated_install(tmp_path: Path, *, yaml_doc: dict[str, Any]) -> dict[
     }
 
 
-def test_stage1_dual_market_and_bot_upgrade_verify_then_migrate_and_rollback(tmp_path: Path) -> None:
-    env = _seed_isolated_install(tmp_path, yaml_doc=_inert_stage1_yaml())
+def _clean_stage2_yaml() -> dict[str, Any]:
+    doc = _inert_legacy_yaml()
+    doc.pop("trade_intake", None)
+    doc["markets"]["us"]["overrides"]["NVDA"].pop("combo_yield", None)
+    doc["markets"]["hk"]["overrides"]["0700.HK"].pop("combo_yield", None)
+    return doc
+
+
+def test_stage2_blocks_unmigrated_inert_yaml_then_migrate_upgrade_verify_and_rollback(tmp_path: Path) -> None:
+    env = _seed_isolated_install(tmp_path, yaml_doc=_inert_legacy_yaml())
     operations: list[dict[str, Any]] = []
 
     # Sanity-check that old_release is genuinely v4.6.83 (854a4b123) with legacy combo_yield defaults,
@@ -258,49 +266,26 @@ def test_stage1_dual_market_and_bot_upgrade_verify_then_migrate_and_rollback(tmp
         assert "combo_yield" in old_system["markets"][market]["symbol_defaults"]
         assert "combo_yield" not in new_system["markets"][market]["symbol_defaults"]
 
-    # 1. pre_switch staged rebuild & validate for us, hk, and Bot against target (new) release.
-    prepared = upgrade._prepare_runtime_configs_for_release(
-        previous_dir=env["old_release"],
-        target_dir=env["new_release"],
-        runtime_root=env["runtime"],
-        releases_root=env["releases"],
-        run_cmd=_real_run_cmd,
-        operations=operations,
-    )
-    assert prepared["status"] == "prepared"
-    assert len(prepared["artifacts"]) == 3  # us, hk, bot
+    # 1. Stage-2 hard-blocks even inert combo_yield / combo_reconciliation during pre_switch with zero live mutation.
+    before_us = env["us_live"].read_bytes()
+    before_hk = env["hk_live"].read_bytes()
+    before_bot = env["bot_live"].read_bytes()
+    before_link = env["current"].resolve()
+    with pytest.raises(upgrade.RuntimeConfigPrepareError, match="pre_switch"):
+        upgrade._prepare_runtime_configs_for_release(
+            previous_dir=env["old_release"],
+            target_dir=env["new_release"],
+            runtime_root=env["runtime"],
+            releases_root=env["releases"],
+            run_cmd=_real_run_cmd,
+            operations=operations,
+        )
+    assert env["current"].resolve() == before_link == env["old_release"].resolve()
+    assert env["us_live"].read_bytes() == before_us
+    assert env["hk_live"].read_bytes() == before_hk
+    assert env["bot_live"].read_bytes() == before_bot
 
-    # 2. Switch symlink, commit staged configs, and post_switch validate.
-    upgrade._switch_current_symlink(current_link=env["current"], target_dir=env["new_release"])
-    commit = upgrade._commit_prepared_runtime_configs(prepared=prepared, operations=operations)
-    assert commit["status"] == "committed"
-    post = upgrade._validate_committed_runtime_configs(
-        prepared=prepared,
-        cwd=env["current"],
-        run_cmd=_real_run_cmd,
-        operations=operations,
-    )
-    assert len(post) == 2
-    assert {item["market"] for item in post} == {"us", "hk"}
-
-    # 3. Independently verify active version, identity, freshness, and absence of combo_yield / combo_reconciliation.
-    verify = upgrade.service_upgrade_verify(
-        repo_root=env["current"],
-        runtime_root=env["runtime"],
-        check_latest=False,
-    )
-    assert verify["ok"] is True
-    assert verify["version"]["current"] == TARGET_VERSION
-    for market in ("us", "hk"):
-        assert verify["config"][market]["ok"] is True
-        assert verify["config"][market]["identity_ok"] is True
-        assert verify["config"][market]["freshness_ok"] is True
-        assert verify["config"][market]["version_ok"] is True
-        payload = json.loads((env["runtime"] / f"config.{market}.json").read_text(encoding="utf-8"))
-        assert all("combo_yield" not in item for item in payload["symbols"])
-        assert "combo_reconciliation" not in payload.get("trade_intake", {})
-
-    # 4. Run om config migrate-switches preview + double-hash apply on config.yaml.
+    # 2. Run om config migrate-switches preview + double-hash apply on config.yaml to clean inert legacy keys.
     preview = migrate_yaml_switches(
         repo_root=env["new_release"],
         config_path=env["config_yaml"],
@@ -333,7 +318,50 @@ def test_stage1_dual_market_and_bot_upgrade_verify_then_migrate_and_rollback(tmp
     assert "combo_yield" not in migrated_yaml["markets"]["us"]["overrides"]["NVDA"]
     assert "combo_yield" not in migrated_yaml["markets"]["hk"]["overrides"]["0700.HK"]
 
-    # 5. Rollback to REAL v4.6.83 (854a4b123) using the cleaned config.yaml:
+    # 3. After migration, pre_switch staged rebuild & validate for us, hk, and Bot succeeds.
+    upgrade_ops: list[dict[str, Any]] = []
+    prepared = upgrade._prepare_runtime_configs_for_release(
+        previous_dir=env["old_release"],
+        target_dir=env["new_release"],
+        runtime_root=env["runtime"],
+        releases_root=env["releases"],
+        run_cmd=_real_run_cmd,
+        operations=upgrade_ops,
+    )
+    assert prepared["status"] == "prepared"
+    assert len(prepared["artifacts"]) == 3  # us, hk, bot
+
+    # 4. Switch symlink, commit staged configs, and post_switch validate.
+    upgrade._switch_current_symlink(current_link=env["current"], target_dir=env["new_release"])
+    commit = upgrade._commit_prepared_runtime_configs(prepared=prepared, operations=upgrade_ops)
+    assert commit["status"] == "committed"
+    post = upgrade._validate_committed_runtime_configs(
+        prepared=prepared,
+        cwd=env["current"],
+        run_cmd=_real_run_cmd,
+        operations=upgrade_ops,
+    )
+    assert len(post) == 2
+    assert {item["market"] for item in post} == {"us", "hk"}
+
+    # 5. Independently verify active version, identity, freshness, and absence of combo_yield / combo_reconciliation.
+    verify = upgrade.service_upgrade_verify(
+        repo_root=env["current"],
+        runtime_root=env["runtime"],
+        check_latest=False,
+    )
+    assert verify["ok"] is True
+    assert verify["version"]["current"] == TARGET_VERSION
+    for market in ("us", "hk"):
+        assert verify["config"][market]["ok"] is True
+        assert verify["config"][market]["identity_ok"] is True
+        assert verify["config"][market]["freshness_ok"] is True
+        assert verify["config"][market]["version_ok"] is True
+        payload = json.loads((env["runtime"] / f"config.{market}.json").read_text(encoding="utf-8"))
+        assert all("combo_yield" not in item for item in payload["symbols"])
+        assert "combo_reconciliation" not in payload.get("trade_intake", {})
+
+    # 6. Rollback to REAL v4.6.83 (854a4b123) using the cleaned config.yaml:
     #    pre_switch rebuild (old parser + old system.json) -> switch -> commit -> post_switch -> old verify.
     rb_ops: list[dict[str, Any]] = []
     rb_prepared = upgrade._prepare_runtime_configs_for_release(
@@ -357,7 +385,7 @@ def test_stage1_dual_market_and_bot_upgrade_verify_then_migrate_and_rollback(tmp
     assert len(rb_post) == 2
     assert {item["market"] for item in rb_post} == {"us", "hk"}
 
-    # Verify BOTH via current verify AND via the real archived v4.6.83 verify implementation.
+    # Verify via the real archived v4.6.83 verify implementation.
     rb_verify_old = _run_release_verify_subprocess(
         release_dir=env["old_release"],
         current_link=env["current"],
@@ -385,22 +413,36 @@ def test_stage1_dual_market_and_bot_upgrade_verify_then_migrate_and_rollback(tmp
     "mutate_yaml",
     [
         pytest.param(
+            lambda doc: doc["markets"]["us"]["overrides"]["NVDA"].__setitem__("combo_yield", {"enabled": False}),
+            id="inert_combo_yield_dict",
+        ),
+        pytest.param(
+            lambda doc: doc["markets"]["hk"]["overrides"]["0700.HK"].__setitem__("combo_yield", False),
+            id="inert_combo_yield_bool",
+        ),
+        pytest.param(
             lambda doc: doc["markets"]["us"]["overrides"]["NVDA"].__setitem__("combo_yield", True),
             id="active_combo_yield",
         ),
         pytest.param(
-            lambda doc: doc["trade_intake"].__setitem__(
-                "combo_reconciliation", {"accounts ": {"lx": "auto"}}
+            lambda doc: doc.__setitem__(
+                "trade_intake", {"combo_reconciliation": {"accounts": {"lx": "off"}}}
+            ),
+            id="inert_combo_reconciliation_off",
+        ),
+        pytest.param(
+            lambda doc: doc.__setitem__(
+                "trade_intake", {"combo_reconciliation": {"accounts ": {"lx": "auto"}}}
             ),
             id="trailing_space_accounts_key",
         ),
     ],
 )
-def test_stage1_upgrade_blocks_active_or_malformed_combo_config_in_pre_switch_with_zero_live_mutation(
+def test_stage2_upgrade_blocks_any_combo_config_in_pre_switch_with_zero_live_mutation(
     tmp_path: Path,
     mutate_yaml: Any,
 ) -> None:
-    bad_yaml = _inert_stage1_yaml()
+    bad_yaml = _clean_stage2_yaml()
     mutate_yaml(bad_yaml)
     env = _seed_isolated_install(tmp_path, yaml_doc=bad_yaml)
     before_us = env["us_live"].read_bytes()

@@ -5,8 +5,6 @@ from typing import Any
 
 from src.application.account_config import (
     ACCOUNT_TYPE_FUTU,
-    resolve_combo_reconciliation_config as resolve_combo_reconciliation_config,
-    combo_reconciliation_mode_for_account as combo_reconciliation_mode_for_account,
     account_settings_from_config,
     accounts_from_config,
     build_account_runtime_plan,
@@ -47,7 +45,10 @@ def resolve_trade_intake_config(
             ti.get("settlement_observation")
         )
     )
-    combo_reconciliation_cfg = resolve_combo_reconciliation_config(src)
+    if "combo_reconciliation" in ti:
+        raise ValueError(
+            "trade_intake.combo_reconciliation has been retired; run om config migrate-switches"
+        )
     account_mapping = resolve_futu_account_mapping(src)
     futu_lookup_account_ids = resolve_futu_lookup_account_ids(src, account_mapping=account_mapping)
     sources = resolve_trade_intake_sources(
@@ -75,7 +76,6 @@ def resolve_trade_intake_config(
         "receipt": receipt_cfg,
         "backfill": backfill_cfg,
         "settlement_observation": settlement_observation_cfg,
-        "combo_reconciliation": combo_reconciliation_cfg,
         "account_mapping": account_mapping,
         "futu_account_ids": futu_lookup_account_ids,
         "sources": sources,
@@ -285,7 +285,11 @@ def resolve_trade_intake_sources(
     base_status_path = Path(fallback_status_path or "output_shared/state/auto_trade_intake_status.json")
     base_mapping = dict(fallback_account_mapping or resolve_futu_account_mapping(src))
     base_account_ids = list(fallback_futu_account_ids or resolve_futu_lookup_account_ids(src, account_mapping=base_mapping))
-    combo_reconciliation = resolve_combo_reconciliation_config(src)
+    raw_trade_intake = src.get("trade_intake")
+    if isinstance(raw_trade_intake, dict) and "combo_reconciliation" in raw_trade_intake:
+        raise ValueError(
+            "trade_intake.combo_reconciliation has been retired; run om config migrate-switches"
+        )
 
     account_sources: list[dict[str, Any]] = []
     for account in accounts_from_config(src):
@@ -317,10 +321,6 @@ def resolve_trade_intake_sources(
                 ),
                 "account_mapping": {plan.futu_account_id: account},
                 "futu_account_ids": [plan.futu_account_id],
-                "combo_reconciliation_mode": str(
-                    combo_reconciliation["accounts"].get(account)
-                    or "off"
-                ),
             }
         )
 
@@ -358,7 +358,6 @@ def resolve_trade_intake_sources(
             "settlement_observation": base_settlement_observation,
             "account_mapping": base_mapping,
             "futu_account_ids": base_account_ids,
-            "combo_reconciliation_mode": "off",
         }
     ]
 

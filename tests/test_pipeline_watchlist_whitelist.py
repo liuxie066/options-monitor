@@ -415,15 +415,17 @@ def test_resolve_watchlist_item_runtime_config_revalidates_merged_dte_window() -
 def test_resolve_watchlist_item_runtime_config_rejects_retired_combo_yield_key() -> None:
     from src.application.pipeline_watchlist import resolve_watchlist_item_runtime_config
 
-    item = {
-        "symbol": "NVDA",
-        "combo_yield": {"enabled": False},
-        "yield_enhancement": {"enabled": True},
-    }
-
-    with pytest.raises(SystemExit, match="yield_enhancement has been retired"):
-        resolve_watchlist_item_runtime_config(
-            item=item,
-            profiles={},
-            apply_profiles_fn=lambda value, _profiles: dict(value),
-        )
+    for retired_key, retired_val in (
+        ("combo_yield", {"enabled": False}),
+        ("yield_enhancement", {"enabled": True}),
+    ):
+        item = {
+            "symbol": "NVDA",
+            retired_key: retired_val,
+        }
+        with pytest.raises(SystemExit, match=f"NVDA\\.{retired_key} has been retired"):
+            resolve_watchlist_item_runtime_config(
+                item=item,
+                profiles={},
+                apply_profiles_fn=lambda value, _profiles: dict(value),
+            )
