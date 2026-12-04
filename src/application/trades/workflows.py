@@ -22,21 +22,8 @@ def preview_trade_open(deal: NormalizedTradeDeal) -> BrokerTradeOpenPreviewResul
     return preview_broker_trade_open(deal)
 
 
-def apply_trade_open_with(
-    repo: Any,
-    deal: NormalizedTradeDeal,
-    *,
-    persist_trade_event_fn: Any,
-    symbol_aliases: Any | None = None,
-    config: Any | None = None,
-) -> BrokerTradeOperation:
-    return record_broker_trade_open(
-        repo,
-        deal,
-        persist_trade_event_fn=persist_trade_event_fn,
-        symbol_aliases=symbol_aliases,
-        config=config,
-    )
+def apply_trade_open_with(repo: Any, deal: NormalizedTradeDeal, *, persist_trade_event_fn: Any) -> BrokerTradeOperation:
+    return record_broker_trade_open(repo, deal, persist_trade_event_fn=persist_trade_event_fn)
 
 
 def preview_trade_close(
@@ -61,8 +48,6 @@ def apply_trade_close_with(
     deal: NormalizedTradeDeal,
     persist_trade_event_fn: Any,
     close_target_resolution: Any | None = None,
-    symbol_aliases: Any | None = None,
-    config: Any | None = None,
 ) -> list[BrokerTradeOperation]:
     return record_broker_trade_close(
         repo,
@@ -70,8 +55,6 @@ def apply_trade_close_with(
         deal=deal,
         persist_trade_event_fn=persist_trade_event_fn,
         close_target_resolution=close_target_resolution,
-        symbol_aliases=symbol_aliases,
-        config=config,
     )
 
 

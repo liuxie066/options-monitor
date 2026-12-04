@@ -1,12 +1,9 @@
 from __future__ import annotations
 
 from .writer_common import (
-    opend_trade_time_evidence_requires_event_physical_account,
     project_stored_trade_events_to_position_lots,
     projection_diagnostics_summary,
     safe_int_count,
-    validate_opend_trade_time_evidence,
-    validate_opend_trade_time_evidence_details,
 )
 
 from .writer_decision import (
@@ -15,16 +12,12 @@ from .writer_decision import (
 )
 
 from .writer_trade_events import (
-    _canonical_storage_event,
     _trade_event_from_normalized_deal,
-    _verify_existing_normalized_open_replay_in_repo,
     persist_normalized_trade_events_atomically,
     persist_trade_event,
     persist_trade_event_object,
     persist_trade_event_objects_atomically,
     rebuild_position_lots_from_trade_events,
-    trusted_symbol_aliases_scope,
-    verify_existing_normalized_open_replay,
 )
 
 from .writer_lifecycle_allocation import (

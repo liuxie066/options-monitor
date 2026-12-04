@@ -741,35 +741,24 @@ def _build_manual_adjust_event(
     lot_strategy_states: dict[str, dict[str, Any]] | None = None,
     event_strategy_states: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> tuple[TradeEvent, PositionLotPatch]:
+    touches_strategy = any(v is not None for v in (strategy, leg_role, strategy_group_id, strategy_snapshot))
     effective_fields = current_fields or fields or {}
-    touches_strategy = any(
-        value is not None
-        for value in (strategy, leg_role, strategy_group_id, strategy_snapshot)
-    )
-    before_strategy_state: dict[str, Any] | None = None
-    if touches_strategy:
-        before_strategy_state = authoritative_lot_strategy_state(
-            lot_id=str(lot_id),
-            event_rows=event_rows,
+    before_strategy_state = (
+        authoritative_lot_strategy_state(
+            lot_id=str(lot_id), event_rows=event_rows,
             current_fields=effective_fields if isinstance(effective_fields, dict) else None,
-            lot_strategy_states=lot_strategy_states,
-            event_strategy_states=event_strategy_states,
+            lot_strategy_states=lot_strategy_states, event_strategy_states=event_strategy_states,
         )
-        _reject_retired_combo_yield_manual_write(
-            action="manual adjust",
-            strategy=strategy,
-            leg_role=leg_role,
-            strategy_group_id=strategy_group_id,
-            strategy_snapshot=strategy_snapshot,
-            existing_strategy_group_id=(
-                before_strategy_state.get("strategy_group_id")
-                or (
-                    effective_fields.get("strategy_group_id")
-                    if isinstance(effective_fields, dict)
-                    else None
-                )
-            ),
-        )
+        if touches_strategy
+        else {}
+    )
+    _reject_retired_combo_yield_manual_write(
+        action="manual adjust", strategy=strategy, leg_role=leg_role,
+        strategy_group_id=strategy_group_id, strategy_snapshot=strategy_snapshot,
+        existing_strategy_group_id=before_strategy_state.get("strategy_group_id") or (
+            effective_fields.get("strategy_group_id") if isinstance(effective_fields, dict) else None
+        ),
+    )
     fields = assert_position_lot_target_matches_current_state(
         repo,
         lot_id=lot_id,
@@ -801,13 +790,11 @@ def _build_manual_adjust_event(
     )
     patch = patch_contract.to_dict()
     if touches_strategy:
-        after_strategy_state = reject_newly_formed_retired_combo_attribution(
-            action="manual adjust",
-            before_state=before_strategy_state,
-            patch=patch,
+        after_state = reject_newly_formed_retired_combo_attribution(
+            action="manual adjust", before_state=before_strategy_state, patch=patch,
         )
         if lot_strategy_states is not None:
-            lot_strategy_states[str(lot_id)] = after_strategy_state
+            lot_strategy_states[str(lot_id)] = after_state
     voided_event_ids = {valid_void_target_event_id(row) for row in event_rows}
     previous_adjustment = next((
         row for row in reversed(event_rows)
@@ -1028,16 +1015,11 @@ def persist_manual_adjust_events(
 
         event_rows = event_snapshot.events
         touches_strategy = any(
-            any(
-                item.get(key) is not None
-                for key in ("strategy", "leg_role", "strategy_group_id", "strategy_snapshot")
-            )
+            any(item.get(k) is not None for k in ("strategy", "leg_role", "strategy_group_id", "strategy_snapshot"))
             for _lot_id, _fields, item in validated
         )
         event_strategy_states = (
-            lot_strategy_metadata_from_trade_events(event_rows)
-            if touches_strategy and event_rows
-            else None
+            lot_strategy_metadata_from_trade_events(event_rows) if touches_strategy else {}
         )
         lot_strategy_states: dict[str, dict[str, Any]] = {}
         prepared: list[tuple[str, TradeEvent, PositionLotPatch]] = []

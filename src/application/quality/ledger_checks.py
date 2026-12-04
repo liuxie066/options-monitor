@@ -3,9 +3,9 @@ from __future__ import annotations
 from collections import defaultdict
 from typing import Any
 
+from domain.domain.trade_execution import ledger_execution_event_set_is_complete
 from src.application.ledger.api import (
     compare_projection_lots,
-    execution_event_set_is_complete,
     execution_identity_from_input,
     lifecycle_account_coherent_facts,
     lifecycle_terminal_event_prover,
@@ -238,7 +238,7 @@ def build_ledger_datasets(
             scoped = [item for item in rows if _account_from_event(item) == account]
             if not scoped:
                 continue
-            if not deal_id.startswith("unscoped:") and execution_event_set_is_complete(rows):
+            if not deal_id.startswith("unscoped:") and ledger_execution_event_set_is_complete(rows):
                 continue
             fingerprints = {
                 (*ledger_event_economic_fingerprint(item), str(item.get("contracts")))

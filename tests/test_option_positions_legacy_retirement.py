@@ -505,15 +505,7 @@ def test_event_write_projection_lives_under_ledger_writer() -> None:
     assert "class ProjectionRefreshResult" in results_text
     assert "def rebuild_position_lots_from_trade_events(repo: Any) -> ProjectionRefreshResult:" in writer_text
     assert "def persist_trade_event_object(repo: Any, event: Any) -> LedgerWriteResult:" in writer_text
-    assert (
-        "def persist_trade_event(\n"
-        "    repo: Any,\n"
-        "    deal: Any,\n"
-        "    *,\n"
-        "    symbol_aliases: Mapping[str, Any] | None = None,\n"
-        "    config: Mapping[str, Any] | None = None,\n"
-        ") -> LedgerWriteResult:"
-    ) in writer_text
+    assert "def persist_trade_event(repo: Any, deal: Any) -> LedgerWriteResult:" in writer_text
 
 
 def test_trade_event_codec_has_dedicated_storage_boundary() -> None:

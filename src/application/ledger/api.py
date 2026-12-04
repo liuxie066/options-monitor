@@ -88,14 +88,10 @@ from src.application.ledger.assigned_stock_projection import (
 from src.application.ledger.external_event_key import (
     applied_execution_association_conflicts,
     broker_external_event_key,
-    canonicalize_execution_content_symbol,
     futu_compatibility_source_key,
     broker_execution_identity,
     execution_identity_from_input,
     read_execution_event_candidates,
-    require_same_execution_content_with_aliases,
-    require_same_execution_with_aliases,
-    stored_order_identities_by_namespace,
 )
 from src.application.ledger.read_only_evidence import (
     read_assigned_stock_query_inputs,
@@ -245,11 +241,7 @@ from src.application.ledger.trade_event_pagination import (
 from src.application.ledger.writer import (
     _finish_trade_event_decision_projection as finalize_trade_event_decision_projection,
 )
-from src.application.ledger.writer_trade_events import (
-    execution_event_set_is_complete,
-    reconcile_normalized_execution_order_identity,
-    verify_normalized_execution_replay,
-)
+from src.application.ledger.writer_trade_events import reconcile_normalized_execution_order_identity
 from src.application.ledger.current_decision_projection import (
     capture_trade_event_decision_projection_fence,
 )
@@ -521,15 +513,9 @@ __all__ = [
     "order_fee_currency_matches",
     "futu_order_namespace_issue",
     "broker_external_event_key",
-    "execution_event_set_is_complete",
     "reconcile_normalized_execution_order_identity",
-    "verify_normalized_execution_replay",
     "futu_compatibility_source_key",
     "applied_execution_association_conflicts",
-    "canonicalize_execution_content_symbol",
-    "require_same_execution_content_with_aliases",
-    "require_same_execution_with_aliases",
-    "stored_order_identities_by_namespace",
     "read_execution_event_candidates",
     "read_wheel_activation_windows_read_only",
     "broker_execution_identity",

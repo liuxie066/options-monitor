@@ -11,10 +11,9 @@ from domain.domain.decision_state_fingerprint import canonical_sha256
 from domain.domain.symbol_identity import symbol_market
 from domain.domain.trade_execution import (
     canonical_trade_execution_content, execution_economic_content, execution_event_action, execution_identity_from_input,
-    execution_instant_milliseconds,
+    execution_instant_milliseconds, ledger_execution_event_set_is_complete,
     require_same_execution_content, structured_deal_keys_from_ledger_event,
 )
-from .writer_common import execution_event_set_is_complete
 
 
 def ordinary_attribution_window(fact: Mapping[str, Any]) -> tuple[int, int]:
@@ -146,7 +145,7 @@ def ordinary_attribution_basis(
                 continue
             option_keys.add(key)
             recorded = by_key.get(key, [])
-            if not execution_event_set_is_complete(recorded):
+            if not ledger_execution_event_set_is_complete(recorded):
                 return None
             for event in recorded:
                 if (event.get("contract_key") or {}).get("account") != fact["account"]:

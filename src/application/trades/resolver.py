@@ -329,8 +329,6 @@ def _resolve_trade_deal(
     retry_with_new_associations: bool = False,
     wheel_start_enabled: bool = False,
     notification_status: str = "pending",
-    config: dict[str, Any] | None = None,
-    symbol_aliases: dict[str, Any] | None = None,
 ) -> IntakeResolution:
     persist_fn = persist_trade_event_fn or record_normalized_trade_event
     execution = deal.execution_input
@@ -371,16 +369,7 @@ def _resolve_trade_deal(
             return _failure(status="unresolved", action=None, reason="execution_admission_failed",
                             deal=deal, diagnostics={"retryable": False, "errors": admission_errors})
         try:
-            recorded = (
-                completed_ledger_execution_events(
-                    events,
-                    deal,
-                    symbol_aliases=symbol_aliases,
-                    config=config,
-                )
-                if (symbol_aliases is not None or config is not None)
-                else completed_ledger_execution_events(events, deal)
-            )
+            recorded = completed_ledger_execution_events(events, deal)
         except ValueError as exc:
             return _failure(status="unresolved", action=None, reason=str(exc), deal=deal,
                             diagnostics={"retryable": False, "errors": [str(exc)]})
@@ -389,23 +378,6 @@ def _resolve_trade_deal(
             if effective_action is None:
                 return _failure(status="unresolved", action=None, reason="trade_execution_applied_action_conflict",
                                 deal=deal, diagnostics={"retryable": False})
-            from src.application.ledger.api import verify_normalized_execution_replay
-            try:
-                verify_normalized_execution_replay(
-                    deal,
-                    recorded,
-                    ledger_rows=events,
-                    symbol_aliases=symbol_aliases,
-                    config=config,
-                )
-            except ValueError as exc:
-                return _failure(
-                    status="unresolved",
-                    action=None,
-                    reason=str(exc),
-                    deal=deal,
-                    diagnostics={"retryable": False, "errors": [str(exc)]},
-                )
             if execution.get("external_order_id") and execution.get("external_order_namespace"):
                 legacy_rows = [row for row in recorded if not execution_identity_from_input(
                     (row.get("raw_payload") or {}).get("execution_input"),
@@ -428,12 +400,7 @@ def _resolve_trade_deal(
                 elif apply_changes:
                     from src.application.ledger.api import reconcile_normalized_execution_order_identity
                     try:
-                        recorded = reconcile_normalized_execution_order_identity(
-                            repo,
-                            deal,
-                            symbol_aliases=symbol_aliases,
-                            config=config,
-                        )
+                        recorded = reconcile_normalized_execution_order_identity(repo, deal)
                     except ValueError as exc:
                         return _failure(status="unresolved", action=None, reason=str(exc), deal=deal,
                                         diagnostics={"retryable": False, "errors": [str(exc)]})
@@ -586,8 +553,6 @@ def _resolve_trade_deal(
                 repo=repo, apply_changes=True,
                 wheel_start_enabled=wheel_start_enabled,
                 notification_status=notification_status,
-                symbol_aliases=symbol_aliases,
-                config=config,
             )
             if lifecycle_applied is None:
                 return _failure(
@@ -609,8 +574,6 @@ def _resolve_trade_deal(
         apply_changes=apply_changes,
         wheel_start_enabled=wheel_start_enabled,
         notification_status=notification_status,
-        symbol_aliases=symbol_aliases,
-        config=config,
     )
     if lifecycle_result is not None and lifecycle_result.handled:
         return _from_lifecycle_resolution(deal, lifecycle_result)
@@ -630,23 +593,12 @@ def _resolve_trade_deal(
             return _failure(status="unresolved", action=None, reason="missing_required_fields:" + ",".join(missing)
                             if missing else "invalid_required_fields:" + ",".join(invalid), deal=deal,
                             diagnostics={"retryable": False, "missing_fields": missing, "invalid_fields": invalid})
-        problem = _inference_order_problem(
-            repo,
-            deal,
-            symbol_aliases=symbol_aliases,
-            config=config,
-        )
+        problem = _inference_order_problem(repo, deal)
         if problem:
             return _failure(status="unresolved", action=None, reason=f"unknown_position_effect:{problem}",
                             deal=deal, diagnostics={"retryable": False})
         try:
-            operations = allocate_broker_option_execution(
-                repo,
-                deal,
-                apply_changes=apply_changes,
-                symbol_aliases=symbol_aliases,
-                config=config,
-            )
+            operations = allocate_broker_option_execution(repo, deal, apply_changes=apply_changes)
         except (LotCloseResolutionError, ValueError) as exc:
             return _failure(status="unresolved", action=None, reason=str(exc), deal=deal,
                             diagnostics={"retryable": False})
@@ -704,15 +656,7 @@ def _resolve_trade_deal(
                 reason="applied_open",
                 deal_id=deal.deal_id,
                 account=deal.internal_account,
-                operations=[
-                    apply_trade_open_with(
-                        repo,
-                        deal,
-                        persist_trade_event_fn=persist_fn,
-                        symbol_aliases=symbol_aliases,
-                        config=config,
-                    )
-                ],
+                operations=[apply_trade_open_with(repo, deal, persist_trade_event_fn=persist_fn)],
                 diagnostics=position_effect_diagnostics,
             )
         preview = preview_trade_open(deal)
@@ -752,8 +696,6 @@ def _resolve_trade_deal(
             deal=deal,
             persist_trade_event_fn=persist_fn,
             close_target_resolution=close_target_resolution,
-            symbol_aliases=symbol_aliases,
-            config=config,
         )
         verification = _verify_applied_close_projection(repo=repo, operations=operations)
         if not verification["ok"]:
@@ -1037,60 +979,27 @@ def _contracts_open(fields: dict[str, Any]) -> int:
         return _safe_int(fields.get("contracts_open"))
     return _safe_int(fields.get("contracts"))
 
-def _inference_order_problem(
-    repo: Any,
-    deal: Any,
-    *,
-    symbol_aliases: Any | None = None,
-    config: Any | None = None,
-) -> str | None:
+def _inference_order_problem(repo: Any, deal: Any) -> str | None:
     """Known chronology gaps cannot be resolved using current holdings."""
     import json
     import sqlite3
-    from collections.abc import Mapping
     from contextlib import closing
     from pathlib import Path
     from datetime import datetime
-    from domain.domain.trade_contract_identity import canonical_contract_symbol, contract_key
+    from domain.domain.trade_contract_identity import contract_key
     from domain.domain.trade_execution import canonical_trade_execution_content
-    from src.application.symbol_aliases import symbol_aliases_from_config
     from src.application.trades.deal_identity import broker_deal_key, broker_deal_key_from_payload, structured_deal_keys_from_ledger_event
     from src.application.trades.inbox_authority import resolve_execution_inbox_path
 
-    trusted_aliases: dict[str, str] = {}
-    if isinstance(config, Mapping):
-        for raw_key, raw_val in symbol_aliases_from_config(config).items():
-            k = str(raw_key or "").strip().upper()
-            v = str(raw_val or "").strip().upper()
-            if k and v:
-                trusted_aliases[k] = v
-    if isinstance(symbol_aliases, Mapping):
-        for raw_key, raw_val in symbol_aliases.items():
-            k = str(raw_key or "").strip().upper()
-            v = str(raw_val or "").strip().upper()
-            if k and v:
-                trusted_aliases[k] = v
-    aliases_arg = trusted_aliases or None
-
-    key = contract_key(
-        canonical_contract_symbol(deal.symbol, symbol_aliases=aliases_arg) or deal.symbol,
-        deal.option_type,
-        deal.expiration_ymd,
-        deal.strike,
-    )
+    key = contract_key(deal.symbol, deal.option_type, deal.expiration_ymd, deal.strike)
     events = list(repo.list_trade_events())
     # Effective chronology; retain raw events below for pending execution proof.
     for event in active_ledger_events(events):
         fields = event.get("contract_key") or event
         if str(fields.get("account") or "").lower() != deal.internal_account:
             continue
-        event_symbol = fields.get("underlying_symbol") or fields.get("symbol")
-        if contract_key(
-            canonical_contract_symbol(event_symbol, symbol_aliases=aliases_arg) or event_symbol,
-            fields.get("option_type"),
-            fields.get("expiration_ymd"),
-            fields.get("strike"),
-        ) != key:
+        if contract_key(fields.get("underlying_symbol") or fields.get("symbol"), fields.get("option_type"),
+                        fields.get("expiration_ymd"), fields.get("strike")) != key:
             continue
         if int(event.get("event_time_ms") or event.get("trade_time_ms") or 0) >= deal.trade_time_ms:
             return "later_or_same_time_ledger_event"
@@ -1105,7 +1014,8 @@ def _inference_order_problem(
                 conn.row_factory = sqlite3.Row
                 if conn.execute("SELECT 1 FROM sqlite_master WHERE name='trade_inbox'").fetchone():
                     rows.extend(conn.execute("SELECT broker_deal_key, payload_json FROM trade_inbox").fetchall())
-    from src.application.ledger.api import execution_event_set_is_complete, valid_void_target_event_id
+    from domain.domain.trade_execution import ledger_execution_event_set_is_complete
+    from src.application.ledger.api import valid_void_target_event_id
 
     current_deal_key = broker_deal_key(deal)
     voided = {valid_void_target_event_id(event) for event in events}
@@ -1117,7 +1027,7 @@ def _inference_order_problem(
         dk
         for dk, related in events_by_deal_key.items()
         if related
-        and execution_event_set_is_complete(related)
+        and ledger_execution_event_set_is_complete(related)
         and not any(event["event_id"] in voided for event in related)
     }
     for row in rows:
@@ -1133,13 +1043,7 @@ def _inference_order_problem(
                for field in ("broker_id", "external_account_id", "environment")):
             continue
         instrument = economic["instrument"]
-        row_symbol = instrument.get("symbol")
-        if contract_key(
-            canonical_contract_symbol(row_symbol, symbol_aliases=aliases_arg) or row_symbol,
-            instrument.get("option_type"),
-            instrument.get("expiration_ymd"),
-            instrument.get("strike"),
-        ) != key:
+        if contract_key(instrument.get("symbol"), instrument.get("option_type"), instrument.get("expiration_ymd"), instrument.get("strike")) != key:
             continue
         occurred = economic.get("occurred_at_utc")
         try:

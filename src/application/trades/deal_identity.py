@@ -1,24 +1,23 @@
 from __future__ import annotations
 
-from typing import Any, Iterable, Mapping
+from typing import Any, Iterable
 
 from src.application.ledger.api import (
     applied_execution_association_conflicts,
     broker_external_event_key,
     broker_execution_identity,
-    execution_event_set_is_complete,
     execution_identity_from_input,
-    require_same_execution_content_with_aliases,
     valid_void_target_event_id,
 )
-from src.application.symbol_aliases import symbol_aliases_from_config
 from src.application.trades.account_mapping import resolve_internal_account
 from domain.domain.trade_account_identity import extract_primary_account_id
 from domain.domain.trade_execution import (
     DEAL_ID_FIELDS,
     canonical_trade_execution_content,
+    require_same_execution_content,
     execution_economic_content,
     execution_source_identity_conflicts,
+    ledger_execution_event_set_is_complete,
     ledger_event_economic_fingerprint as ledger_event_economic_fingerprint,
     structured_deal_ids_from_ledger_event as structured_deal_ids_from_ledger_event,
     structured_deal_keys_from_ledger_event as structured_deal_keys_from_ledger_event,
@@ -108,11 +107,7 @@ def completed_ledger_deal_keys(events: Iterable[dict[str, Any]]) -> set[str]:
 
 
 def completed_ledger_execution_events(
-    events: Iterable[dict[str, Any]],
-    deal: Any,
-    *,
-    symbol_aliases: Mapping[str, Any] | None = None,
-    config: Mapping[str, Any] | None = None,
+    events: Iterable[dict[str, Any]], deal: Any,
 ) -> list[dict[str, Any]]:
     """Resolve one proven execution to its unchanged, complete legacy event set."""
     execution_id = broker_execution_identity(deal)
@@ -120,19 +115,6 @@ def completed_ledger_execution_events(
         return []
     if execution_source_identity_conflicts(deal.raw_payload, deal.execution_input):
         raise ValueError("trade_execution_identity_conflict")
-    trusted_aliases: dict[str, str] = {}
-    if isinstance(config, Mapping):
-        for raw_key, raw_val in symbol_aliases_from_config(config).items():
-            key = str(raw_key or "").strip().upper()
-            val = str(raw_val or "").strip().upper()
-            if key and val:
-                trusted_aliases[key] = val
-    if isinstance(symbol_aliases, Mapping):
-        for raw_key, raw_val in symbol_aliases.items():
-            key = str(raw_key or "").strip().upper()
-            val = str(raw_val or "").strip().upper()
-            if key and val:
-                trusted_aliases[key] = val
     legacy_key = broker_external_event_key(deal)
     candidates = []
     for event in active_ledger_events(events):
@@ -150,11 +132,7 @@ def completed_ledger_execution_events(
         raise ValueError("trade_execution_applied_association_conflict")
     for event in candidates:
         stored = canonical_trade_execution_content(dict(event.get("raw_payload") or {}))
-        require_same_execution_content_with_aliases(
-            stored,
-            incoming,
-            symbol_aliases=trusted_aliases or None,
-        )
+        require_same_execution_content(stored, incoming)
     if not _completed_ledger_identities(candidates, identity_fn=lambda _event: {execution_id}):
         raise ValueError("trade_execution_split_incomplete")
     for event in candidates:
@@ -164,23 +142,9 @@ def completed_ledger_execution_events(
             # changes. A legacy physical match cannot prove that migration.
             continue
         contract = event.get("contract_key") or {}
-        raw_account = str(raw.get("account") or "").strip()
-        raw_physical = str(raw.get("futu_account_id") or "").strip()
-        broker_val = str(event.get("broker") or contract.get("broker") or raw.get("broker") or "").strip().lower()
-        is_physical_alias = bool(
-            broker_val in {"futu", "富途"}
-            and raw_account
-            and raw_physical
-            and raw_account == raw_physical
-        )
         accounts = {
             str(value).strip().lower()
-            for value in (
-                event.get("account"),
-                contract.get("account"),
-                raw.get("internal_account"),
-                None if is_physical_alias else raw.get("account"),
-            )
+            for value in (event.get("account"), contract.get("account"), raw.get("internal_account"), raw.get("account"))
             if value not in (None, "")
         }
         if accounts != {str(deal.internal_account or "").strip().lower()}:
@@ -204,13 +168,13 @@ def _completed_ledger_identities(
 
     conflicting_rows = {
         id(row) for rows in physical_groups.values()
-        if not execution_event_set_is_complete(rows)
+        if not ledger_execution_event_set_is_complete(rows)
         for row in rows
     }
     return {
         deal_id for deal_id, rows in grouped.items()
         if not any(id(row) in conflicting_rows for row in rows)
-        and execution_event_set_is_complete(rows)
+        and ledger_execution_event_set_is_complete(rows)
     }
 
 
