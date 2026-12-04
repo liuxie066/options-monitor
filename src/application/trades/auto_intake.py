@@ -391,7 +391,8 @@ def _receipt_preparation_scope(*, source: dict[str, Any], deal: Any, result: dic
 
 def _readback_trade_receipt_result(*, repo: Any, deal: Any,
                                   result: dict[str, Any],
-                                  observed_attempt_count: int | None = None) -> dict[str, Any]:
+                                  observed_attempt_count: int | None = None,
+                                  config: dict[str, Any] | None = None) -> dict[str, Any]:
     """Resolve uncertain writes from one read-only snapshot, never through the writer."""
     diagnostics = dict(result.get("diagnostics") or {})
     policy = result.get("retry_policy")
@@ -423,7 +424,7 @@ def _readback_trade_receipt_result(*, repo: Any, deal: Any,
                                       or diagnostics.get("notification_authority") == "lifecycle_outbox"):
                 # Pure lifecycle closes retain their durable receipt owner.
                 raise ValueError("lifecycle result requires lifecycle readback")
-            verify_normalized_execution_replay(deal, complete, ledger_rows=events)
+            verify_normalized_execution_replay(deal, complete, ledger_rows=events, config=config)
             verify_trade_receipt_projection(evidence)
             diagnostics.update(retryable=False, verification_pending=False, recovered_from_ledger=True)
             return {**result, "status": "applied", "action": action, "reason": f"applied_{action}",
@@ -477,6 +478,7 @@ def recover_trade_intake_receipts(*, repo: Any, source: dict[str, Any],
                 deal = SimpleNamespace(internal_account=result["account"], deal_id=result.get("deal_id"))
             else:
                 deal = normalize_trade_deal(row["payload"], futu_account_mapping=source.get("account_mapping"),
+                                            config=source.get("config"),
                                             allow_opend_refresh=False)
             execution = row["payload"].get("execution_input") or row["payload"]
             physical = str((execution.get("broker_account_ref") or {}).get("external_account_id")
@@ -490,7 +492,8 @@ def recover_trade_intake_receipts(*, repo: Any, source: dict[str, Any],
                 with with_sqlite_repo_writer_lock(repo):
                     if row["status"] == "pending":
                         prepared = {**prepared, **_readback_trade_receipt_result(
-                            repo=repo, deal=deal, result=result, observed_attempt_count=row["attempt_count"])}
+                            repo=repo, deal=deal, result=result, observed_attempt_count=row["attempt_count"],
+                            config=source.get("config"))}
                     prepared.setdefault("_receipt_payload", _receipt_deal_snapshot(deal))
                     result = prepare_trade_receipt_result(path, inbox_id=row["inbox_id"], result=prepared,
                         expected_payload_version=row["payload_version"], expected_result=row.get("result"),
@@ -752,7 +755,8 @@ def _process_payload(
             ).get("enabled_for_new_lifecycle")
         )
         resolve_kwargs = {**kwargs, "wheel_start_enabled": wheel_start_enabled,
-                          "retry_with_new_associations": bool((claim or {}).get("new_associations"))}
+                          "retry_with_new_associations": bool((claim or {}).get("new_associations")),
+                          "config": config}
         if recover_skipped:
             resolve_kwargs.update(retry_skipped_deal=True, notification_status="suppressed")
         scope = (trade_payload_commit_scope(inbox_path, claim=claim, repo=repo)
@@ -2016,7 +2020,7 @@ def _reconcile_source_completion(
                             break
                         continue
                     deal = normalize_trade_deal(
-                        payload, futu_account_mapping=mapping, allow_opend_refresh=False,
+                        payload, futu_account_mapping=mapping, config=source.get("config"), allow_opend_refresh=False,
                     )
                     if not physical or not deal.internal_account:
                         reason = "inbox_identity_unproven"
@@ -2046,6 +2050,7 @@ def _reconcile_source_completion(
                                 deal,
                                 verified_complete,
                                 ledger_rows=ledger_events,
+                                config=source.get("config"),
                             )
                         proven = bool(verified_complete)
                     else:

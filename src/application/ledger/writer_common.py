@@ -713,14 +713,14 @@ def _collect_declared_namespaces(
     return declared
 
 
-def validate_opend_trade_time_evidence(
+def validate_opend_trade_time_evidence_details(
     *,
     event_id: Any,
     raw_payload: Mapping[str, Any] | None,
     expected_contracts: Decimal | None,
     internal_account: str = "",
     require_event_physical_account: bool = False,
-) -> tuple[int, list[str], int]:
+) -> tuple[int, list[str], list[dict[str, str]], int]:
     """Validate stored opend_order_evidence.v1 and bind every order to the event's physical account."""
     raw = raw_payload if isinstance(raw_payload, Mapping) else {}
     evidence = raw.get("opend_order_evidence")
@@ -1013,7 +1013,7 @@ def validate_opend_trade_time_evidence(
         quantity += raw_quantity
     if len(order_accounts) != 1:
         raise ValueError("trade time correction OpenD order accounts must match")
-    if len(order_ids) != len(set(order_ids)) or len(order_identities) != len(set(order_identities)):
+    if len(order_identities) != len(set(order_identities)):
         raise ValueError("trade time correction OpenD order ids must be unique")
     is_historical_multi_order_aggregate = (
         classification == "multi_order_aggregate" and not is_standard_single_execution
@@ -1057,7 +1057,32 @@ def validate_opend_trade_time_evidence(
     observed_at_ms = evidence.get("observed_at_ms")
     if type(observed_at_ms) is not int or observed_at_ms <= 0:
         raise ValueError("trade time correction OpenD observation time is invalid")
-    return min(trade_times), sorted(order_ids), observed_at_ms
+    sorted_order_identities = [
+        {"external_order_namespace": ns, "order_id": oid}
+        for ns, oid in sorted(order_identities)
+    ]
+    return min(trade_times), sorted(order_ids), sorted_order_identities, observed_at_ms
+
+
+def validate_opend_trade_time_evidence(
+    *,
+    event_id: Any,
+    raw_payload: Mapping[str, Any] | None,
+    expected_contracts: Decimal | None,
+    internal_account: str = "",
+    require_event_physical_account: bool = False,
+) -> tuple[int, list[str], int]:
+    """Validate stored opend_order_evidence.v1 and return earliest time, sorted bare order IDs, and observation time."""
+    evidence_time_ms, order_ids, _order_identities, observed_at_ms = (
+        validate_opend_trade_time_evidence_details(
+            event_id=event_id,
+            raw_payload=raw_payload,
+            expected_contracts=expected_contracts,
+            internal_account=internal_account,
+            require_event_physical_account=require_event_physical_account,
+        )
+    )
+    return evidence_time_ms, order_ids, observed_at_ms
 
 
 def is_futu_physical_account_alias(

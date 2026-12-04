@@ -21,6 +21,7 @@ from domain.domain.trade_execution import (
     canonical_utc_instant,
     execution_economic_content,
     execution_identity_from_input,
+    execution_source_identity_conflicts,
     normalize_execution_input,
     normalize_persisted_execution_input,
     execution_instant_milliseconds,
@@ -116,10 +117,13 @@ def _standard_account_reference_errors(
     exec_ref = execution.get("broker_account_ref")
     refs: list[Mapping[str, Any]] = [exec_ref] if isinstance(exec_ref, Mapping) else []
     raw_nested_exec = src.get("execution_input")
+    flat_containers: list[Mapping[str, Any]] = [src]
     if isinstance(raw_nested_exec, Mapping):
         nested_ref = raw_nested_exec.get("broker_account_ref")
         if isinstance(nested_ref, Mapping) and nested_ref is not exec_ref:
             refs.append(nested_ref)
+        if raw_nested_exec is not src:
+            flat_containers.append(raw_nested_exec)
     if "broker_account_ref" in src:
         top_ref = src.get("broker_account_ref")
         if top_ref not in (None, {}) and not isinstance(top_ref, Mapping):
@@ -132,8 +136,8 @@ def _standard_account_reference_errors(
     brokers: set[str] = set()
     for val in (
         *(ref.get("broker_id") for ref in refs),
-        src.get("broker_id"),
-        src.get("broker"),
+        *(container.get("broker_id") for container in flat_containers),
+        *(container.get("broker") for container in flat_containers),
     ):
         if _is_invalid_account_scalar(val):
             errors.append("invalid:broker_account_ref.broker_id:string_required")
@@ -149,8 +153,8 @@ def _standard_account_reference_errors(
     account_labels: set[str] = set()
     for val in (
         *(ref.get("account_label") for ref in refs),
-        src.get("account_label"),
-        src.get("internal_account"),
+        *(container.get("account_label") for container in flat_containers),
+        *(container.get("internal_account") for container in flat_containers),
     ):
         if _is_invalid_account_scalar(val):
             errors.append("invalid:broker_account_ref.account_label:string_required")
@@ -162,12 +166,16 @@ def _standard_account_reference_errors(
 
     physical_sources: list[Any] = [
         *(ref.get("external_account_id") for ref in refs),
-        src.get("external_account_id"),
+        *(container.get("external_account_id") for container in flat_containers),
     ]
     if effective_broker == "富途" or not effective_broker:
-        physical_sources.extend(src.get(key) for key in _STANDARD_PHYSICAL_ACCOUNT_KEYS)
+        physical_sources.extend(
+            container.get(key)
+            for container in flat_containers
+            for key in _STANDARD_PHYSICAL_ACCOUNT_KEYS
+        )
     else:
-        physical_sources.append(src.get("futu_account_id"))
+        physical_sources.extend(container.get("futu_account_id") for container in flat_containers)
     physical_ids: set[str] = set()
     for val in physical_sources:
         if _is_invalid_account_scalar(val):
@@ -178,16 +186,17 @@ def _standard_account_reference_errors(
             if text:
                 physical_ids.add(text)
 
-    raw_account_val = src.get("account")
-    if _is_invalid_account_scalar(raw_account_val):
-        errors.append("invalid:broker_account_ref.account:string_required")
-    elif raw_account_val is not None:
-        raw_account = str(raw_account_val).strip()
-        if raw_account:
-            if effective_broker == "富途" and raw_account.isdigit() and raw_account.lower() not in account_labels:
-                physical_ids.add(raw_account)
-            else:
-                account_labels.add(raw_account.lower())
+    for container in flat_containers:
+        raw_account_val = container.get("account")
+        if _is_invalid_account_scalar(raw_account_val):
+            errors.append("invalid:broker_account_ref.account:string_required")
+        elif raw_account_val is not None:
+            raw_account = str(raw_account_val).strip()
+            if raw_account:
+                if effective_broker == "富途" and raw_account.isdigit() and raw_account.lower() not in account_labels:
+                    physical_ids.add(raw_account)
+                else:
+                    account_labels.add(raw_account.lower())
 
     if len(physical_ids) > 1:
         errors.append("invalid:broker_account_ref:external_account_id_conflict")
@@ -197,8 +206,8 @@ def _standard_account_reference_errors(
     environments: set[str] = set()
     for val in (
         *(ref.get("environment") for ref in refs),
-        src.get("environment"),
-        src.get("trd_env"),
+        *(container.get("environment") for container in flat_containers),
+        *(container.get("trd_env") for container in flat_containers),
     ):
         if _is_invalid_account_scalar(val):
             errors.append("invalid:broker_account_ref.environment:string_required")
@@ -213,7 +222,7 @@ def _standard_account_reference_errors(
     broker_account_ids: set[str] = set()
     for val in (
         *(ref.get("broker_account_id") for ref in refs),
-        src.get("broker_account_id"),
+        *(container.get("broker_account_id") for container in flat_containers),
     ):
         if _is_invalid_account_scalar(val):
             errors.append("invalid:broker_account_ref.broker_account_id:string_required")
@@ -763,22 +772,130 @@ def _partial_instrument_ref_conflict(
     return False
 
 
+def _standard_declaration_alias_errors(
+    container: Mapping[str, Any],
+    execution: Mapping[str, Any],
+    *,
+    symbol_aliases: Mapping[str, Any] | None = None,
+    require_same_deal_namespace: bool = False,
+) -> list[str]:
+    """Validate flat economic, contract, namespace, and order aliases on a raw standard declaration container."""
+    errors: list[str] = []
+    nested_order_ns = str(execution.get("external_order_namespace") or "").strip()
+    nested_order_id = str(execution.get("external_order_id") or "").strip()
+    nested_deal_ns = str(execution.get("external_id_namespace") or "").strip()
+
+    if execution_source_identity_conflicts(container, execution):
+        errors.append("invalid:execution_input:top_level_identity_conflict")
+
+    if _top_level_price_alias_conflict(container, execution):
+        errors.append("invalid:execution_input:top_level_economic_conflict")
+    if _top_level_quantity_alias_conflict(container, execution):
+        errors.append("invalid:execution_input:top_level_economic_conflict")
+
+    parsed_sides: set[str] = set()
+    for side_key in ("side", "trd_side", "trade_side"):
+        raw_side = container.get(side_key)
+        if raw_side in (None, ""):
+            continue
+        if isinstance(raw_side, bool):
+            errors.append("invalid:execution_input:top_level_economic_conflict")
+            continue
+        norm_side = normalize_trade_side(raw_side)
+        if norm_side is None:
+            errors.append("invalid:execution_input:top_level_economic_conflict")
+            continue
+        parsed_sides.add(norm_side)
+    if len(parsed_sides) > 1 or (
+        len(parsed_sides) == 1 and execution.get("side") and next(iter(parsed_sides)) != execution.get("side")
+    ):
+        errors.append("invalid:execution_input:top_level_economic_conflict")
+
+    if _flat_contract_fields_conflict(container, execution, symbol_aliases=symbol_aliases):
+        errors.append("invalid:execution_input:top_level_economic_conflict")
+
+    deal_namespaces: set[str] = set()
+    for ns_key in _FLAT_DEAL_NAMESPACE_KEYS:
+        raw_ns = container.get(ns_key)
+        if raw_ns in (None, ""):
+            continue
+        if isinstance(raw_ns, bool) or not isinstance(raw_ns, str):
+            errors.append("invalid:execution_input:top_level_identity_conflict")
+            continue
+        norm_ns = raw_ns.strip()
+        if norm_ns:
+            deal_namespaces.add(norm_ns)
+    if len(deal_namespaces) > 1 or (
+        require_same_deal_namespace
+        and len(deal_namespaces) == 1
+        and nested_deal_ns
+        and next(iter(deal_namespaces)) != nested_deal_ns
+    ):
+        errors.append("invalid:execution_input:top_level_identity_conflict")
+
+    order_namespaces: set[str] = set()
+    for ns_key in _FLAT_ORDER_NAMESPACE_KEYS:
+        raw_ns = container.get(ns_key)
+        if raw_ns in (None, ""):
+            continue
+        if isinstance(raw_ns, bool) or not isinstance(raw_ns, str):
+            errors.append("invalid:execution_input:top_level_economic_conflict")
+            continue
+        norm_ns = raw_ns.strip()
+        if norm_ns:
+            order_namespaces.add(norm_ns)
+    if len(order_namespaces) > 1 or (
+        len(order_namespaces) == 1 and next(iter(order_namespaces)) != nested_order_ns
+    ):
+        errors.append("invalid:execution_input:top_level_economic_conflict")
+
+    order_by_ns, order_alias_conflict = stored_order_identities_by_namespace(container)
+    if order_alias_conflict:
+        errors.append("invalid:execution_input:top_level_economic_conflict")
+    elif nested_order_ns and any(ns != nested_order_ns and vals for ns, vals in order_by_ns.items()):
+        errors.append("invalid:execution_input:top_level_economic_conflict")
+    elif nested_order_id:
+        eff_nested_ns = nested_order_ns or "futu.order"
+        if any(val != nested_order_id for val in order_by_ns.get(eff_nested_ns, set())):
+            errors.append("invalid:execution_input:top_level_economic_conflict")
+
+    return list(dict.fromkeys(errors))
+
+
 def _top_level_standard_execution_errors(
     src: Mapping[str, Any],
     execution: Mapping[str, Any],
     *,
     symbol_aliases: Mapping[str, Any] | None = None,
 ) -> list[str]:
-    """Reconcile top-level standard execution declarations against nested execution_input."""
+    """Reconcile top-level and raw nested standard execution declarations before discarding aliases."""
     if "execution_input" not in src or src.get("execution_input") is None:
-        return []
+        return _standard_declaration_alias_errors(
+            src,
+            execution,
+            symbol_aliases=symbol_aliases,
+            require_same_deal_namespace=True,
+        )
     nested_raw = src.get("execution_input")
     if nested_raw != {} and not isinstance(nested_raw, Mapping):
         return ["invalid:execution_input:mapping_required"]
     if not isinstance(nested_raw, Mapping):
-        return []
+        return _standard_declaration_alias_errors(
+            src,
+            execution,
+            symbol_aliases=symbol_aliases,
+            require_same_deal_namespace=True,
+        )
 
     errors: list[str] = []
+    errors.extend(
+        _standard_declaration_alias_errors(
+            nested_raw,
+            execution,
+            symbol_aliases=symbol_aliases,
+            require_same_deal_namespace=True,
+        )
+    )
     has_top_standard_declaration = _has_full_top_level_standard_execution_declaration(src)
 
     nested_order_ns = str(execution.get("external_order_namespace") or "").strip()
@@ -967,9 +1084,7 @@ def _top_level_standard_execution_errors(
     ):
         errors.append("invalid:execution_input:top_level_economic_conflict")
 
-    order_by_ns, order_alias_conflict = stored_order_identities_by_namespace(
-        {**src, "execution_input": execution}
-    )
+    order_by_ns, order_alias_conflict = stored_order_identities_by_namespace(src)
     if order_alias_conflict:
         errors.append("invalid:execution_input:top_level_economic_conflict")
     elif nested_order_ns and any(ns != nested_order_ns and vals for ns, vals in order_by_ns.items()):
@@ -1023,6 +1138,13 @@ def _standard_trade_deal(
         symbol_aliases,
         target_symbols=(canonical_inst_symbol, nested_raw_symbol),
     )
+    if (
+        not execution["errors"]
+        and canonical_inst_symbol
+        and nested_raw_symbol
+        and canonical_inst_symbol != nested_raw_symbol
+    ):
+        instrument["symbol"] = canonical_inst_symbol
     split_allocated_qty = (
         _validated_broker_deal_completion_allocation(src, execution)
         if isinstance(nested_raw, Mapping) and not execution["errors"]
@@ -1043,7 +1165,7 @@ def _standard_trade_deal(
         internal_account=account.get("account_label"),
         deal_id=execution["external_execution_id"],
         order_id=execution["external_order_id"],
-        symbol=instrument.get("symbol"),
+        symbol=canonical_inst_symbol,
         option_type=instrument.get("option_type"),
         side=execution["side"],
         position_effect=dto_position_effect,
