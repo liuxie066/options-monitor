@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+## 4.6.84 - 2026-12-04
+
+### Improvements
+- 退役 `combo_yield`（`sp_lc` / `cc_lp`）策略的活跃扫描、报告与简报展示、Bot/CLI 引导文案、默认配置物化及账本新写入/配对入口，并补齐精简版防回流准入护栏；提供 Stage-1 配置过渡兼容（容忍静默 `combo_yield: false` / `{enabled: false}` / `trade_intake.combo_reconciliation: off` 并从生成运行时配置剥离）与支持原子双哈希校验的 `om config migrate-switches` 迁移入口，同时完整保留历史账本只读回放、24 文件投影实现指纹、SQLite schema 兼容及现有历史未平仓腿的交割路径。
+
+### Bug Fixes
+- 修复 Daily Brief 中同一标的/合约多笔持仓重复展示相同持仓风险告警的问题：卡片与文本统一按账户、市场及标的归组并按 RED 优先排序，同一合约相同风险仅展开一次并去重相同说明、保留不同说明；同步简化 `deep_itm_parity_assignment` 提前指派风险文案（Put 提示核验交割资金，Call 提示核验正股持仓），保持逐 lot 原始记录、触发规则及完整块预算/送达确认契约不变。
+
 ## 4.6.83 - 2026-12-03
 
 ### Improvements
