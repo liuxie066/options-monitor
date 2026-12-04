@@ -133,7 +133,7 @@ Research 不属于 `./om tools` manifest，也不能修改 runtime config、交�
 
 ## 8. 下一步看哪里
 
-- 本地 agent 任务手册：[`AGENT_WIKI.md`](AGENT_WIKI.md)
+- 维护入口导航：[`AGENT_WIKI.md`](AGENT_WIKI.md)
 - 当前架构边界：[`ARCHITECTURE.md`](ARCHITECTURE.md)
 - Inbound 控制面：[`INBOUND_CONTROL.md`](INBOUND_CONTROL.md)
 - Tool Gateway JSON 合同：[`AGENT_INTEGRATION.md`](AGENT_INTEGRATION.md)

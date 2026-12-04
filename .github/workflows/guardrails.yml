@@ -138,6 +138,9 @@ jobs:
         run: |
           ./.venv/bin/python scripts/guardrails_check.py --check-doc-wording --check-runtime-config-tracking --check-sensitive-artifacts
 
+      - name: Dependency graph check
+        run: ./.venv/bin/python scripts/generate_dependency_graph.py --check
+
       - name: Public surface check
         if: ${{ github.event_name == 'pull_request' }}
         run: |
