@@ -10778,19 +10778,19 @@ def test_r15_2_standard_wrapper_reuses_configured_symbol_aliases(
             )
             assert deal.execution_input["errors"] == [], (label, deal.execution_input["errors"])
             if mode == "normalized":
-                assert record_normalized_trade_event(repo, deal).created is True
-                assert record_normalized_trade_event(repo, deal).created is False
+                assert record_normalized_trade_event(repo, deal, config=cfg).created is True
+                assert record_normalized_trade_event(repo, deal, config=cfg).created is False
                 assert record_broker_trade_open(
-                    repo, deal, persist_trade_event_fn=record_normalized_trade_event
+                    repo, deal, persist_trade_event_fn=record_normalized_trade_event, config=cfg
                 ).result.created is False
             else:
                 assert record_broker_trade_open(
-                    repo, deal, persist_trade_event_fn=record_normalized_trade_event
+                    repo, deal, persist_trade_event_fn=record_normalized_trade_event, config=cfg
                 ).result.created is True
                 assert record_broker_trade_open(
-                    repo, deal, persist_trade_event_fn=record_normalized_trade_event
+                    repo, deal, persist_trade_event_fn=record_normalized_trade_event, config=cfg
                 ).result.created is False
-                assert record_normalized_trade_event(repo, deal).created is False
+                assert record_normalized_trade_event(repo, deal, config=cfg).created is False
             assert len(repo.list_trade_events()) == 1
 
     # Negative controls: unconfigured alias, unrelated conflict, and forged _normalized_symbol_aliases.
@@ -10879,7 +10879,7 @@ def test_r15_3_pre_upgrade_stored_alias_row_replays_without_rewriting_history(
     }
     seed_deal = normalize_trade_deal(seed_payload, futu_account_mapping=mapping, config=cfg, allow_opend_refresh=False)
     assert seed_deal.execution_input["errors"] == []
-    res = record_normalized_trade_event(repo, seed_deal)
+    res = record_normalized_trade_event(repo, seed_deal, config=cfg)
     assert res.created is True
 
     # Simulate a pre-PR#1374 historical row by removing _normalized_symbol_aliases from persisted JSON.
@@ -10910,10 +10910,10 @@ def test_r15_3_pre_upgrade_stored_alias_row_replays_without_rewriting_history(
     stored_rows = repo.list_trade_events()
     assert "_normalized_symbol_aliases" not in stored_rows[0]["raw_payload"]
     for incoming in (replay_with_alias, replay_canonical_only):
-        assert len(verify_normalized_execution_replay(incoming, stored_rows, ledger_rows=stored_rows)) == 1
-        assert record_normalized_trade_event(repo, incoming).created is False
+        assert len(verify_normalized_execution_replay(incoming, stored_rows, ledger_rows=stored_rows, config=cfg)) == 1
+        assert record_normalized_trade_event(repo, incoming, config=cfg).created is False
         assert record_broker_trade_open(
-            repo, incoming, persist_trade_event_fn=record_normalized_trade_event
+            repo, incoming, persist_trade_event_fn=record_normalized_trade_event, config=cfg
         ).result.created is False
 
     # Historical row must remain untouched (no rewrite).
@@ -10945,7 +10945,7 @@ def test_r15_3_pre_upgrade_stored_alias_row_replays_without_rewriting_history(
         plain_futu_payload, futu_account_mapping=mapping, config=cfg, allow_opend_refresh=False
     )
     assert plain_seed.execution_input["errors"] == []
-    res_plain = record_normalized_trade_event(repo_plain, plain_seed)
+    res_plain = record_normalized_trade_event(repo_plain, plain_seed, config=cfg)
     assert res_plain.created is True
     with repo_plain._connect() as conn:
         raw_plain_json = conn.execute(
@@ -10963,9 +10963,9 @@ def test_r15_3_pre_upgrade_stored_alias_row_replays_without_rewriting_history(
         plain_futu_payload, futu_account_mapping=mapping, config=cfg, allow_opend_refresh=False
     )
     assert plain_replay.execution_input["errors"] == []
-    assert record_normalized_trade_event(repo_plain, plain_replay).created is False
+    assert record_normalized_trade_event(repo_plain, plain_replay, config=cfg).created is False
     assert record_broker_trade_open(
-        repo_plain, plain_replay, persist_trade_event_fn=record_normalized_trade_event
+        repo_plain, plain_replay, persist_trade_event_fn=record_normalized_trade_event, config=cfg
     ).result.created is False
     with repo_plain._connect() as conn:
         assert (
@@ -11700,3 +11700,705 @@ def test_r15_7_opend_time_evidence_preserves_domain_namespace_case_sensitivity(
     assert record_broker_trade_open(
         repo_ok, upper_orig, persist_trade_event_fn=record_normalized_trade_event
     ).result.created is False
+
+
+def test_r16_1_standard_wrapper_canonicalizes_nested_alias_in_dto_event_and_position(
+    tmp_path: Path,
+) -> None:
+    """R16-1: configured symbol alias inside nested/direct standard execution must canonicalize DTO, execution_input, contract_key, and position_key to NVDA while preserving raw spelling in source evidence; all symmetric alias shapes and canonical replay must be idempotent across both public write entry points."""
+    from src.application.ledger.api import record_broker_trade_open, record_normalized_trade_event
+    from src.application.trades.normalizer import normalize_trade_deal
+    from src.application.trades.resolver import resolve_trade_deal
+
+    mapping = {"1001": "lx"}
+    cfg = {"intake": {"symbol_aliases": {"CHIP": "NVDA", "GPU": "NVDA"}}}
+
+    def _base_exec(deal_id: str, *, symbol: str = "NVDA") -> dict:
+        return {
+            "schema_version": "trade_execution.v1",
+            "broker_account_ref": {
+                "broker_account_id": "futu-real-1001",
+                "broker_id": "futu",
+                "external_account_id": "1001",
+                "environment": "REAL",
+                "account_label": "lx",
+            },
+            "instrument_ref": {
+                "asset_type": "option",
+                "symbol": symbol,
+                "market": "US",
+                "currency": "USD",
+                "source_code": "US.NVDA260918P95000",
+                "option_type": "put",
+                "strike": "95",
+                "expiration_ymd": "2026-09-18",
+                "multiplier": "100",
+            },
+            "data_type": "execution",
+            "external_id_namespace": "futu.deal",
+            "external_execution_id": deal_id,
+            "external_order_namespace": "futu.order",
+            "external_order_id": f"order-{deal_id}",
+            "side": "sell",
+            "quantity": "1",
+            "quantity_unit": "contract",
+            "price": "2.5",
+            "currency": "USD",
+            "occurred_at_utc": "2026-09-17T14:30:00Z",
+            "position_effect": "open",
+        }
+
+    cases = [
+        (
+            "outer_canonical_nested_alias",
+            lambda did: {
+                "underlying_symbol": "NVDA",
+                "code": "US.NVDA260918P95000",
+                "execution_input": _base_exec(did, symbol="CHIP"),
+            },
+            "CHIP",
+        ),
+        (
+            "outer_alias_nested_canonical",
+            lambda did: {
+                "underlying_symbol": "CHIP",
+                "code": "US.NVDA260918P95000",
+                "execution_input": _base_exec(did, symbol="NVDA"),
+            },
+            "CHIP",
+        ),
+        (
+            "dual_aliases",
+            lambda did: {
+                "underlying_symbol": "CHIP",
+                "code": "US.NVDA260918P95000",
+                "execution_input": _base_exec(did, symbol="GPU"),
+            },
+            "GPU",
+        ),
+        (
+            "direct_standard_alias",
+            lambda did: _base_exec(did, symbol="CHIP"),
+            "CHIP",
+        ),
+    ]
+
+    for label, payload_fn, raw_alias in cases:
+        for mode in ("normalized", "broker_open"):
+            deal_id = f"deal-r16-1-{label}-{mode}"
+            repo = ledger_repository.SQLiteOptionPositionsRepository(tmp_path / f"r16_1_{label}_{mode}.sqlite3")
+            payload = payload_fn(deal_id)
+            deal = normalize_trade_deal(
+                payload,
+                futu_account_mapping=mapping,
+                config=cfg,
+                allow_opend_refresh=False,
+            )
+            assert deal.execution_input["errors"] == [], (label, deal.execution_input["errors"])
+            assert deal.symbol == "NVDA", (label, deal.symbol)
+            assert deal.execution_input["instrument_ref"]["symbol"] == "NVDA", (
+                label,
+                deal.execution_input["instrument_ref"]["symbol"],
+            )
+            # Raw spelling preserved in source diagnostics / raw_payload.
+            raw_fields = deal.normalization_diagnostics["symbol"]["raw_fields"]
+            assert raw_alias in raw_fields.values(), (label, raw_fields)
+
+            preview = resolve_trade_deal(deal, repo=repo, state=None, apply_changes=False, config=cfg)
+            assert (preview.status, preview.reason) == ("dry_run", "preview_open"), (label, preview)
+            assert preview.operations[0].fields["symbol"] == "NVDA"
+            assert repo.list_trade_events() == []
+
+            if mode == "normalized":
+                assert record_normalized_trade_event(repo, deal, config=cfg).created is True
+                assert record_normalized_trade_event(repo, deal, config=cfg).created is False
+                assert (
+                    record_broker_trade_open(
+                        repo, deal, persist_trade_event_fn=record_normalized_trade_event, config=cfg
+                    ).result.created
+                    is False
+                )
+            else:
+                assert (
+                    record_broker_trade_open(
+                        repo, deal, persist_trade_event_fn=record_normalized_trade_event, config=cfg
+                    ).result.created
+                    is True
+                )
+                assert (
+                    record_broker_trade_open(
+                        repo, deal, persist_trade_event_fn=record_normalized_trade_event, config=cfg
+                    ).result.created
+                    is False
+                )
+                assert record_normalized_trade_event(repo, deal, config=cfg).created is False
+
+            events = repo.list_trade_events()
+            lots = repo.list_position_lots()
+            assert len(events) == 1
+            assert len(lots) == 1
+            assert events[0]["contract_key"]["underlying_symbol"] == "NVDA", label
+            assert events[0]["raw_payload"]["execution_input"]["instrument_ref"]["symbol"] == "NVDA", label
+            assert events[0]["raw_payload"]["_normalized_symbol_aliases"].get(raw_alias) == "NVDA", label
+            pos_key = str(lots[0]["fields"].get("position_key") or "")
+            assert "NVDA" in pos_key and raw_alias not in pos_key, (label, pos_key)
+            assert lots[0]["fields"]["contract_key"]["underlying_symbol"] == "NVDA", (label, lots[0]["fields"])
+
+            # Replaying with canonical NVDA (both with config and without config) must be idempotent.
+            canonical_payload = {
+                "underlying_symbol": "NVDA",
+                "code": "US.NVDA260918P95000",
+                "execution_input": _base_exec(deal_id, symbol="NVDA"),
+            }
+            for replay_cfg in (cfg, None):
+                canonical_deal = normalize_trade_deal(
+                    canonical_payload,
+                    futu_account_mapping=mapping,
+                    config=replay_cfg,
+                    allow_opend_refresh=False,
+                )
+                assert canonical_deal.execution_input["errors"] == []
+                assert record_normalized_trade_event(repo, canonical_deal, config=replay_cfg).created is False
+                assert (
+                    record_broker_trade_open(
+                        repo, canonical_deal, persist_trade_event_fn=record_normalized_trade_event, config=replay_cfg
+                    ).result.created
+                    is False
+                )
+
+            # Cross-shape alias replay (outer alias + nested canonical, outer canonical + nested alias, dual aliases).
+            for cross_label, cross_fn, _ in cases:
+                cross_deal = normalize_trade_deal(
+                    cross_fn(deal_id),
+                    futu_account_mapping=mapping,
+                    config=cfg,
+                    allow_opend_refresh=False,
+                )
+                assert cross_deal.execution_input["errors"] == [], (label, cross_label)
+                assert record_normalized_trade_event(repo, cross_deal, config=cfg).created is False
+                assert (
+                    record_broker_trade_open(
+                        repo, cross_deal, persist_trade_event_fn=record_normalized_trade_event, config=cfg
+                    ).result.created
+                    is False
+                )
+
+
+def test_r16_2_writer_rejects_forged_dto_diagnostics_aliases_and_uses_trusted_config(
+    tmp_path: Path,
+) -> None:
+    """R16-2: write boundaries must never trust mutable DTO.normalization_diagnostics or incoming raw _normalized_symbol_aliases; unconfigured TSLA->NVDA forged diagnostics must be rejected with zero writes on both public entry points, while trusted config aliases work even with empty diagnostics."""
+    from dataclasses import replace
+    import pytest
+
+    from src.application.ledger.api import record_broker_trade_open, record_normalized_trade_event
+    from src.application.trades.normalizer import normalize_trade_deal
+    from src.application.trades.resolver import resolve_trade_deal
+
+    mapping = {"1001": "lx"}
+    cfg_chip_only = {"intake": {"symbol_aliases": {"CHIP": "NVDA"}}}
+
+    def _base_exec(deal_id: str, *, symbol: str = "NVDA") -> dict:
+        return {
+            "schema_version": "trade_execution.v1",
+            "broker_account_ref": {
+                "broker_account_id": "futu-real-1001",
+                "broker_id": "futu",
+                "external_account_id": "1001",
+                "environment": "REAL",
+                "account_label": "lx",
+            },
+            "instrument_ref": {
+                "asset_type": "option",
+                "symbol": symbol,
+                "market": "US",
+                "currency": "USD",
+                "option_type": "put",
+                "strike": "95",
+                "expiration_ymd": "2026-09-18",
+                "multiplier": "100",
+            },
+            "data_type": "execution",
+            "external_id_namespace": "futu.deal",
+            "external_execution_id": deal_id,
+            "external_order_namespace": "futu.order",
+            "external_order_id": f"order-{deal_id}",
+            "side": "sell",
+            "quantity": "1",
+            "quantity_unit": "contract",
+            "price": "2.5",
+            "currency": "USD",
+            "occurred_at_utc": "2026-09-17T14:30:00Z",
+            "position_effect": "open",
+        }
+
+    # Forged DTO diagnostics claiming TSLA -> NVDA when TSLA is NOT configured must fail on first write with zero writes.
+    for cfg_label, write_cfg in (("no_config", None), ("only_chip_configured", cfg_chip_only)):
+        repo = ledger_repository.SQLiteOptionPositionsRepository(tmp_path / f"r16_2_forged_{cfg_label}.sqlite3")
+        base_deal = normalize_trade_deal(
+            _base_exec(f"deal-r16-2-forged-{cfg_label}"),
+            futu_account_mapping=mapping,
+            config=write_cfg,
+            allow_opend_refresh=False,
+        )
+        forged_deal = replace(
+            base_deal,
+            raw_payload={
+                "underlying_symbol": "TSLA",
+                "_normalized_symbol_aliases": {"TSLA": "NVDA"},
+                "execution_input": _base_exec(f"deal-r16-2-forged-{cfg_label}"),
+            },
+            normalization_diagnostics={
+                "symbol": {
+                    "canonical": "NVDA",
+                    "raw_fields": {"underlying_symbol": "TSLA"},
+                    "resolved_fields": {"underlying_symbol": "NVDA"},
+                    "configured_aliases": {"TSLA": "NVDA"},
+                },
+                "execution_input": {"errors": []},
+            },
+        )
+        if write_cfg is None:
+            with pytest.raises(ValueError, match="trade_execution_economic_conflict"):
+                record_normalized_trade_event(repo, forged_deal)
+            with pytest.raises(ValueError, match="trade_execution_economic_conflict"):
+                record_broker_trade_open(
+                    repo, forged_deal, persist_trade_event_fn=record_normalized_trade_event
+                )
+        else:
+            with pytest.raises(ValueError, match="trade_execution_economic_conflict"):
+                record_normalized_trade_event(repo, forged_deal, config=write_cfg)
+            with pytest.raises(ValueError, match="trade_execution_economic_conflict"):
+                record_broker_trade_open(
+                    repo, forged_deal, persist_trade_event_fn=record_normalized_trade_event, config=write_cfg
+                )
+        assert repo.list_trade_events() == []
+        assert repo.list_position_lots() == []
+
+    # Forged diagnostics must also fail on replay against an already-stored NVDA event.
+    repo_replay = ledger_repository.SQLiteOptionPositionsRepository(tmp_path / "r16_2_forged_replay.sqlite3")
+    clean_deal = normalize_trade_deal(
+        _base_exec("deal-r16-2-replay"),
+        futu_account_mapping=mapping,
+        config=cfg_chip_only,
+        allow_opend_refresh=False,
+    )
+    assert record_normalized_trade_event(repo_replay, clean_deal, config=cfg_chip_only).created is True
+    forged_replay = replace(
+        clean_deal,
+        raw_payload={
+            "underlying_symbol": "TSLA",
+            "_normalized_symbol_aliases": {"TSLA": "NVDA"},
+            "execution_input": _base_exec("deal-r16-2-replay"),
+        },
+        normalization_diagnostics={
+            "symbol": {
+                "canonical": "NVDA",
+                "raw_fields": {"underlying_symbol": "TSLA"},
+                "resolved_fields": {"underlying_symbol": "NVDA"},
+                "configured_aliases": {"TSLA": "NVDA"},
+            },
+            "execution_input": {"errors": []},
+        },
+    )
+    with pytest.raises(ValueError, match="trade_execution_economic_conflict"):
+        record_normalized_trade_event(repo_replay, forged_replay, config=cfg_chip_only)
+    with pytest.raises(ValueError, match="trade_execution_economic_conflict"):
+        record_broker_trade_open(
+            repo_replay, forged_replay, persist_trade_event_fn=record_normalized_trade_event, config=cfg_chip_only
+        )
+
+    # Positive control: trusted config enables CHIP->NVDA even when DTO.normalization_diagnostics is empty.
+    repo_ok = ledger_repository.SQLiteOptionPositionsRepository(tmp_path / "r16_2_trusted_cfg.sqlite3")
+    chip_payload = {
+        "underlying_symbol": "CHIP",
+        "execution_input": _base_exec("deal-r16-2-trusted"),
+    }
+    chip_deal = normalize_trade_deal(
+        chip_payload,
+        futu_account_mapping=mapping,
+        config=cfg_chip_only,
+        allow_opend_refresh=False,
+    )
+    stripped_diag_deal = replace(chip_deal, normalization_diagnostics={})
+    res = resolve_trade_deal(stripped_diag_deal, repo=repo_ok, state=None, apply_changes=True, config=cfg_chip_only)
+    assert (res.status, res.reason) == ("applied", "applied_open")
+    stored = repo_ok.list_trade_events()
+    assert len(stored) == 1
+    assert stored[0]["raw_payload"]["_normalized_symbol_aliases"] == {"CHIP": "NVDA"}
+    assert record_normalized_trade_event(repo_ok, stripped_diag_deal, config=cfg_chip_only).created is False
+    assert (
+        record_broker_trade_open(
+            repo_ok, stripped_diag_deal, persist_trade_event_fn=record_normalized_trade_event, config=cfg_chip_only
+        ).result.created
+        is False
+    )
+
+
+def test_r16_3_standard_declaration_order_alias_conflict_fails_in_normalize_and_preview(
+    tmp_path: Path,
+) -> None:
+    """R16-3: order alias conflict (e.g. futu.order/O1 + futu_order_id=OTHER) and symmetric alias conflicts inside a direct standard declaration or wrapped execution_input must fail in normalize_trade_deal and preview (unresolved/execution_admission_failed), matching commit with zero writes."""
+    import pytest
+
+    from src.application.ledger.api import record_broker_trade_open, record_normalized_trade_event
+    from src.application.trades.normalizer import normalize_trade_deal
+    from src.application.trades.resolver import resolve_trade_deal
+
+    mapping = {"1001": "lx"}
+
+    def _base_exec(deal_id: str, *, order_ns: str = "futu.order", order_id: str = "O1") -> dict:
+        return {
+            "schema_version": "trade_execution.v1",
+            "broker_account_ref": {
+                "broker_account_id": "futu-real-1001",
+                "broker_id": "futu",
+                "external_account_id": "1001",
+                "environment": "REAL",
+                "account_label": "lx",
+            },
+            "instrument_ref": {
+                "asset_type": "option",
+                "symbol": "NVDA",
+                "market": "US",
+                "currency": "USD",
+                "option_type": "put",
+                "strike": "95",
+                "expiration_ymd": "2026-09-18",
+                "multiplier": "100",
+            },
+            "data_type": "execution",
+            "external_id_namespace": "futu.deal",
+            "external_execution_id": deal_id,
+            "external_order_namespace": order_ns,
+            "external_order_id": order_id,
+            "side": "sell",
+            "quantity": "1",
+            "quantity_unit": "contract",
+            "price": "2.5",
+            "currency": "USD",
+            "occurred_at_utc": "2026-09-17T14:30:00Z",
+            "position_effect": "open",
+        }
+
+    conflict_specs = [
+        ("futu_order_id_conflict", "futu.order", "O1", {"futu_order_id": "OTHER"}),
+        ("orderID_conflict", "futu.order", "O1", {"orderID": "OTHER"}),
+        ("order_id_conflict", "futu.order", "O1", {"order_id": "OTHER"}),
+        ("broker_order_id_conflict", "futu.order", "O1", {"broker_order_id": "OTHER"}),
+        ("cross_ns_bank_with_futu_order_id", "bank.order", "O1", {"futu_order_id": "O1"}),
+        ("dealt_price_conflict", "futu.order", "O1", {"dealt_price": "9.9"}),
+        ("qty_conflict", "futu.order", "O1", {"qty": "5"}),
+        ("trd_side_conflict", "futu.order", "O1", {"trd_side": "BUY"}),
+        ("underlying_symbol_conflict", "futu.order", "O1", {"underlying_symbol": "TSLA"}),
+        ("futu_account_id_conflict", "futu.order", "O1", {"futu_account_id": "2002"}),
+        ("deal_id_conflict", "futu.order", "O1", {"deal_id": "OTHER_DEAL"}),
+    ]
+
+    for label, order_ns, order_id, conflict_fields in conflict_specs:
+        deal_id = f"deal-r16-3-{label}"
+        clean_decl = _base_exec(deal_id, order_ns=order_ns, order_id=order_id)
+        shapes = [
+            ("direct_standard", {**clean_decl, **conflict_fields}),
+            ("wrapped_inside_execution_input", {"execution_input": {**clean_decl, **conflict_fields}}),
+            ("outer_wrapper", {**conflict_fields, "execution_input": clean_decl}),
+        ]
+        for shape_label, payload in shapes:
+            repo = ledger_repository.SQLiteOptionPositionsRepository(
+                tmp_path / f"r16_3_{label}_{shape_label}.sqlite3"
+            )
+            deal = normalize_trade_deal(payload, futu_account_mapping=mapping, allow_opend_refresh=False)
+            assert deal.execution_input["errors"], (label, shape_label)
+
+            preview = resolve_trade_deal(deal, repo=repo, state=None, apply_changes=False)
+            assert (preview.status, preview.reason) == ("unresolved", "execution_admission_failed"), (
+                label,
+                shape_label,
+                preview,
+            )
+            confirm = resolve_trade_deal(deal, repo=repo, state=None, apply_changes=True)
+            assert (confirm.status, confirm.reason) == ("unresolved", "execution_admission_failed"), (
+                label,
+                shape_label,
+                confirm,
+            )
+            with pytest.raises(ValueError, match="trade_execution_"):
+                record_normalized_trade_event(repo, deal)
+            with pytest.raises(ValueError, match="trade_execution_"):
+                record_broker_trade_open(repo, deal, persist_trade_event_fn=record_normalized_trade_event)
+            assert repo.list_trade_events() == []
+            assert repo.list_position_lots() == []
+
+    # Positive control: consistent futu_order_id=O1 passes normalize, preview, confirm, and replay across all 3 shapes.
+    for shape_label, make_payload in (
+        ("direct_standard", lambda did: {**_base_exec(did), "futu_order_id": "O1"}),
+        ("wrapped_inside_execution_input", lambda did: {"execution_input": {**_base_exec(did), "futu_order_id": "O1"}}),
+        ("outer_wrapper", lambda did: {"futu_order_id": "O1", "execution_input": _base_exec(did)}),
+    ):
+        repo_ok = ledger_repository.SQLiteOptionPositionsRepository(tmp_path / f"r16_3_ok_{shape_label}.sqlite3")
+        ok_deal = normalize_trade_deal(
+            make_payload(f"deal-r16-3-ok-{shape_label}"),
+            futu_account_mapping=mapping,
+            allow_opend_refresh=False,
+        )
+        assert ok_deal.execution_input["errors"] == [], shape_label
+        preview_ok = resolve_trade_deal(ok_deal, repo=repo_ok, state=None, apply_changes=False)
+        assert (preview_ok.status, preview_ok.reason) == ("dry_run", "preview_open"), shape_label
+        confirm_ok = resolve_trade_deal(ok_deal, repo=repo_ok, state=None, apply_changes=True)
+        assert (confirm_ok.status, confirm_ok.reason) == ("applied", "applied_open"), shape_label
+        assert record_normalized_trade_event(repo_ok, ok_deal).created is False
+        assert (
+            record_broker_trade_open(
+                repo_ok, ok_deal, persist_trade_event_fn=record_normalized_trade_event
+            ).result.created
+            is False
+        )
+
+
+def test_r16_4_opend_time_correction_distinguishes_same_order_id_across_namespaces(
+    tmp_path: Path,
+) -> None:
+    """R16-4: historical 2-contract open backed by futu.order/O1 (D1) and bank.order/O1 (D2) must NOT be rejected as duplicate bare order ID; preview, commit, provenance, readback, and dual-entry replay must distinguish (order_namespace, order_id) case-sensitively while still rejecting same-namespace duplicate O1."""
+    import json
+    import pytest
+
+    from domain.domain.ledger.events import ContractKey, TradeEvent
+    from src.application.ledger.api import (
+        record_broker_trade_open,
+        record_normalized_trade_event,
+    )
+    from src.application.ledger.writer import persist_trade_event_object
+    from src.application.ledger.interventions import (
+        persist_manual_opend_trade_time_correction,
+        preview_manual_opend_trade_time_correction,
+    )
+    from src.application.trades.normalizer import NormalizedTradeDeal
+
+    before_ms = 1_789_655_400_000
+    earlier_ms = before_ms - 86_400_000
+    later_ms = earlier_ms + 500
+
+    def _seed_historical_open(db_name: str, orders: list[dict]):
+        repo = ledger_repository.SQLiteOptionPositionsRepository(tmp_path / db_name)
+        raw_payload = {
+            "source_type": "broker_trade_event",
+            "source": "api",
+            "futu_account_id": "1001",
+            "side": "sell",
+            "opend_order_evidence": {
+                "schema_version": "opend_order_evidence.v1",
+                "provider": "opend",
+                "classification": "multi_order_aggregate",
+                "observed_at_ms": earlier_ms + 1000,
+                "orders": orders,
+            },
+        }
+        event = TradeEvent(
+            event_id="futu:lx:1001:D1",
+            event_type="open",
+            event_time_ms=before_ms,
+            contract_key=ContractKey.from_values(
+                broker="富途",
+                account="lx",
+                underlying_symbol="NVDA",
+                option_type="put",
+                strike=95.0,
+                expiration_ymd="2026-09-18",
+            ),
+            contracts=2,
+            price=2.5,
+            currency="USD",
+            source="opend_push",
+            multiplier=100,
+            fees=0.0,
+            raw_payload=raw_payload,
+        )
+        res = persist_trade_event_object(repo, event)
+        assert res.created is True
+        replay_deal = NormalizedTradeDeal(
+            broker="富途",
+            futu_account_id="1001",
+            internal_account="lx",
+            deal_id="D1",
+            order_id=None,
+            symbol="NVDA",
+            option_type="put",
+            side="sell",
+            position_effect="open",
+            contracts=2,
+            price=2.5,
+            strike=95.0,
+            multiplier=100,
+            multiplier_source=None,
+            expiration_ymd="2026-09-18",
+            currency="USD",
+            trade_time_ms=before_ms,
+            raw_payload={
+                "source_type": "broker_trade_event",
+                "source": "api",
+                "futu_account_id": "1001",
+                "side": "sell",
+                "external_event_key": event.event_id,
+                "source_deal_id": "D1",
+            },
+        )
+        return repo, res.event_id, replay_deal
+
+    # Positive case 1: futu.order/O1 (D1) and bank.order/O1 (D2).
+    cross_ns_orders = [
+        {
+            "futu_account_id": "1001",
+            "external_order_namespace": "futu.order",
+            "external_order_id": "O1",
+            "order_id": "O1",
+            "deal_id": "D1",
+            "quantity": 1,
+            "trade_time_ms": earlier_ms,
+        },
+        {
+            "futu_account_id": "1001",
+            "external_order_namespace": "bank.order",
+            "external_order_id": "O1",
+            "order_id": "O1",
+            "deal_id": "D2",
+            "quantity": 1,
+            "trade_time_ms": later_ms,
+        },
+    ]
+    repo_ok, eid_ok, replay_ok = _seed_historical_open("r16_4_cross_ns.sqlite3", cross_ns_orders)
+    # Match exact source_deal_id on seeded row so non-standard replay hits audited trade-time correction verification.
+    with repo_ok._connect() as conn:
+        row_json = conn.execute("SELECT event_json FROM trade_events WHERE event_id = ?", (eid_ok,)).fetchone()[0]
+        seeded_payload = json.loads(row_json)
+        seeded_payload["raw_payload"]["external_event_key"] = eid_ok
+        seeded_payload["raw_payload"]["source_deal_id"] = replay_ok.deal_id
+        conn.execute(
+            "UPDATE trade_events SET event_json = ? WHERE event_id = ?",
+            (json.dumps(seeded_payload, ensure_ascii=False, sort_keys=True), eid_ok),
+        )
+        conn.commit()
+
+    expected_identities = [
+        {"external_order_namespace": "bank.order", "order_id": "O1"},
+        {"external_order_namespace": "futu.order", "order_id": "O1"},
+    ]
+    preview = preview_manual_opend_trade_time_correction(
+        repo_ok,
+        target_event_id=eid_ok,
+        overrides={"trade_time_ms": earlier_ms},
+        repair_reason="OpenD stored evidence: r16-4 cross-namespace O1",
+    )
+    assert preview["mode"] == "dry_run"
+    assert preview["after_trade_time_ms"] == earlier_ms
+    assert preview["evidence_order_identities"] == expected_identities
+    assert int(repo_ok.list_trade_events()[0]["event_time_ms"]) == before_ms
+
+    applied = persist_manual_opend_trade_time_correction(
+        repo_ok,
+        target_event_id=eid_ok,
+        overrides={"trade_time_ms": earlier_ms},
+        repair_reason="OpenD stored evidence: r16-4 cross-namespace O1",
+    )
+    assert applied["mode"] == "applied"
+    assert applied["evidence_order_identities"] == expected_identities
+
+    stored = repo_ok.list_trade_events()[0]
+    assert int(stored["event_time_ms"]) == earlier_ms
+    prov = stored["raw_payload"]["trade_time_correction_provenance"]
+    assert prov["evidence_order_identities"] == expected_identities
+
+    # Both public write entry points replay idempotently after controlled time correction.
+    assert record_normalized_trade_event(repo_ok, replay_ok).created is False
+    assert (
+        record_broker_trade_open(
+            repo_ok, replay_ok, persist_trade_event_fn=record_normalized_trade_event
+        ).result.created
+        is False
+    )
+
+    # Tampering with or stripping evidence_order_identities when bare order IDs collide must break replay verification.
+    with repo_ok._connect() as conn:
+        row_json = conn.execute("SELECT event_json FROM trade_events WHERE event_id = ?", (eid_ok,)).fetchone()[0]
+        tampered = json.loads(row_json)
+        tampered["raw_payload"]["trade_time_correction_provenance"].pop("evidence_order_identities", None)
+        conn.execute(
+            "UPDATE trade_events SET event_json = ? WHERE event_id = ?",
+            (json.dumps(tampered, ensure_ascii=False, sort_keys=True), eid_ok),
+        )
+        conn.commit()
+    with pytest.raises(ValueError, match="trade event conflict"):
+        record_normalized_trade_event(repo_ok, replay_ok)
+    with pytest.raises(ValueError, match="trade event conflict"):
+        record_broker_trade_open(repo_ok, replay_ok, persist_trade_event_fn=record_normalized_trade_event)
+
+    # Positive case 2 (case-sensitive namespaces): Bank.Order/O1 vs bank.order/O1 are distinct.
+    case_orders = [
+        {
+            "futu_account_id": "1001",
+            "external_order_namespace": "Bank.Order",
+            "external_order_id": "O1",
+            "order_id": "O1",
+            "deal_id": "D1",
+            "quantity": 1,
+            "trade_time_ms": earlier_ms,
+        },
+        {
+            "futu_account_id": "1001",
+            "external_order_namespace": "bank.order",
+            "external_order_id": "O1",
+            "order_id": "O1",
+            "deal_id": "D2",
+            "quantity": 1,
+            "trade_time_ms": later_ms,
+        },
+    ]
+    repo_case, eid_case, _ = _seed_historical_open("r16_4_case_ns.sqlite3", case_orders)
+    preview_case = preview_manual_opend_trade_time_correction(
+        repo_case,
+        target_event_id=eid_case,
+        overrides={"trade_time_ms": earlier_ms},
+        repair_reason="OpenD stored evidence: r16-4 case-sensitive O1",
+    )
+    assert preview_case["mode"] == "dry_run"
+    assert preview_case["evidence_order_identities"] == [
+        {"external_order_namespace": "Bank.Order", "order_id": "O1"},
+        {"external_order_namespace": "bank.order", "order_id": "O1"},
+    ]
+
+    # Negative control: duplicate same-namespace futu.order/O1 must still be rejected with zero mutation.
+    dup_same_ns_orders = [
+        {
+            "futu_account_id": "1001",
+            "external_order_namespace": "futu.order",
+            "external_order_id": "O1",
+            "order_id": "O1",
+            "deal_id": "D1",
+            "quantity": 1,
+            "trade_time_ms": earlier_ms,
+        },
+        {
+            "futu_account_id": "1001",
+            "external_order_namespace": "futu.order",
+            "external_order_id": "O1",
+            "order_id": "O1",
+            "deal_id": "D2",
+            "quantity": 1,
+            "trade_time_ms": later_ms,
+        },
+    ]
+    repo_dup, eid_dup, _ = _seed_historical_open("r16_4_dup_same_ns.sqlite3", dup_same_ns_orders)
+    with pytest.raises(ValueError, match="OpenD order ids must be unique"):
+        preview_manual_opend_trade_time_correction(
+            repo_dup,
+            target_event_id=eid_dup,
+            overrides={"trade_time_ms": earlier_ms},
+            repair_reason="OpenD stored evidence: r16-4 same-ns dup O1",
+        )
+    with pytest.raises(ValueError, match="OpenD order ids must be unique"):
+        persist_manual_opend_trade_time_correction(
+            repo_dup,
+            target_event_id=eid_dup,
+            overrides={"trade_time_ms": earlier_ms},
+            repair_reason="OpenD stored evidence: r16-4 same-ns dup O1",
+        )
+    assert int(repo_dup.list_trade_events()[0]["event_time_ms"]) == before_ms

@@ -60,6 +60,7 @@ from src.application.ledger.writer import (
     opend_trade_time_evidence_requires_event_physical_account,
     projection_diagnostics_summary,
     validate_opend_trade_time_evidence,
+    validate_opend_trade_time_evidence_details,
 )
 from src.infrastructure.feishu_bitable import safe_float
 
@@ -930,21 +931,31 @@ def _assert_trade_time_only_payload_change(
     if before_raw != after_raw:
         raise ValueError("trade time correction changed unrelated raw payload data")
 
-def _validated_opend_trade_time_evidence(
+def _validated_opend_trade_time_evidence_details(
     event: TradeEvent,
     raw_payload: dict[str, Any],
-) -> tuple[int, list[str], int]:
+) -> tuple[int, list[str], list[dict[str, str]], int]:
     require_event_physical = opend_trade_time_evidence_requires_event_physical_account(
         event_source=event.source,
         raw_payload=raw_payload,
     )
-    return validate_opend_trade_time_evidence(
+    return validate_opend_trade_time_evidence_details(
         event_id=event.event_id,
         raw_payload=raw_payload,
         expected_contracts=Decimal(int(event.contracts)),
         internal_account=str(event.contract_key.account or "").strip().lower(),
         require_event_physical_account=require_event_physical,
     )
+
+
+def _validated_opend_trade_time_evidence(
+    event: TradeEvent,
+    raw_payload: dict[str, Any],
+) -> tuple[int, list[str], int]:
+    evidence_time_ms, order_ids, _order_identities, observed_at_ms = (
+        _validated_opend_trade_time_evidence_details(event, raw_payload)
+    )
+    return evidence_time_ms, order_ids, observed_at_ms
 
 
 def _order_identity_binding_plan(
@@ -1318,9 +1329,12 @@ def _opend_trade_time_correction_plan(
         )
     if event.event_type != "open":
         raise ValueError("trade time correction only supports option open events")
-    evidence_time_ms, evidence_order_ids, evidence_observed_at_ms = (
-        _validated_opend_trade_time_evidence(event, raw_payload)
-    )
+    (
+        evidence_time_ms,
+        evidence_order_ids,
+        evidence_order_identities,
+        evidence_observed_at_ms,
+    ) = _validated_opend_trade_time_evidence_details(event, raw_payload)
     if requested_time_ms != evidence_time_ms:
         raise ValueError(
             f"trade_time_ms must equal the earliest stored OpenD order time: {evidence_time_ms}"
@@ -1334,6 +1348,7 @@ def _opend_trade_time_correction_plan(
         "before_trade_time_ms": stored_time_ms,
         "after_trade_time_ms": requested_time_ms,
         "evidence_order_ids": evidence_order_ids,
+        "evidence_order_identities": evidence_order_identities,
         "evidence_observed_at_ms": evidence_observed_at_ms,
         "expected_before_sha256": expected_before_sha256,
         "cash_conversion_backfill_required": (
@@ -1372,6 +1387,7 @@ def _opend_trade_time_correction_plan(
         "after_trade_time_ms": requested_time_ms,
         "evidence_schema_version": _OPEND_TRADE_TIME_EVIDENCE_SCHEMA,
         "evidence_order_ids": evidence_order_ids,
+        "evidence_order_identities": evidence_order_identities,
         "evidence_observed_at_ms": evidence_observed_at_ms,
         "expected_before_sha256": expected_before_sha256,
         "invalidated_cash_conversion_keys": invalidated_conversion_keys,

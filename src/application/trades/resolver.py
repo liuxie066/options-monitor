@@ -329,6 +329,8 @@ def _resolve_trade_deal(
     retry_with_new_associations: bool = False,
     wheel_start_enabled: bool = False,
     notification_status: str = "pending",
+    config: dict[str, Any] | None = None,
+    symbol_aliases: dict[str, Any] | None = None,
 ) -> IntakeResolution:
     persist_fn = persist_trade_event_fn or record_normalized_trade_event
     execution = deal.execution_input
@@ -380,7 +382,13 @@ def _resolve_trade_deal(
                                 deal=deal, diagnostics={"retryable": False})
             from src.application.ledger.api import verify_normalized_execution_replay
             try:
-                verify_normalized_execution_replay(deal, recorded, ledger_rows=events)
+                verify_normalized_execution_replay(
+                    deal,
+                    recorded,
+                    ledger_rows=events,
+                    symbol_aliases=symbol_aliases,
+                    config=config,
+                )
             except ValueError as exc:
                 return _failure(
                     status="unresolved",
@@ -411,7 +419,12 @@ def _resolve_trade_deal(
                 elif apply_changes:
                     from src.application.ledger.api import reconcile_normalized_execution_order_identity
                     try:
-                        recorded = reconcile_normalized_execution_order_identity(repo, deal)
+                        recorded = reconcile_normalized_execution_order_identity(
+                            repo,
+                            deal,
+                            symbol_aliases=symbol_aliases,
+                            config=config,
+                        )
                     except ValueError as exc:
                         return _failure(status="unresolved", action=None, reason=str(exc), deal=deal,
                                         diagnostics={"retryable": False, "errors": [str(exc)]})
@@ -585,6 +598,8 @@ def _resolve_trade_deal(
         apply_changes=apply_changes,
         wheel_start_enabled=wheel_start_enabled,
         notification_status=notification_status,
+        symbol_aliases=symbol_aliases,
+        config=config,
     )
     if lifecycle_result is not None and lifecycle_result.handled:
         return _from_lifecycle_resolution(deal, lifecycle_result)
@@ -609,7 +624,13 @@ def _resolve_trade_deal(
             return _failure(status="unresolved", action=None, reason=f"unknown_position_effect:{problem}",
                             deal=deal, diagnostics={"retryable": False})
         try:
-            operations = allocate_broker_option_execution(repo, deal, apply_changes=apply_changes)
+            operations = allocate_broker_option_execution(
+                repo,
+                deal,
+                apply_changes=apply_changes,
+                symbol_aliases=symbol_aliases,
+                config=config,
+            )
         except (LotCloseResolutionError, ValueError) as exc:
             return _failure(status="unresolved", action=None, reason=str(exc), deal=deal,
                             diagnostics={"retryable": False})
@@ -667,7 +688,15 @@ def _resolve_trade_deal(
                 reason="applied_open",
                 deal_id=deal.deal_id,
                 account=deal.internal_account,
-                operations=[apply_trade_open_with(repo, deal, persist_trade_event_fn=persist_fn)],
+                operations=[
+                    apply_trade_open_with(
+                        repo,
+                        deal,
+                        persist_trade_event_fn=persist_fn,
+                        symbol_aliases=symbol_aliases,
+                        config=config,
+                    )
+                ],
                 diagnostics=position_effect_diagnostics,
             )
         preview = preview_trade_open(deal)
@@ -707,6 +736,8 @@ def _resolve_trade_deal(
             deal=deal,
             persist_trade_event_fn=persist_fn,
             close_target_resolution=close_target_resolution,
+            symbol_aliases=symbol_aliases,
+            config=config,
         )
         verification = _verify_applied_close_projection(repo=repo, operations=operations)
         if not verification["ok"]:

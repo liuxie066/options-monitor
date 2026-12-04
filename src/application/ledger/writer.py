@@ -6,6 +6,7 @@ from .writer_common import (
     projection_diagnostics_summary,
     safe_int_count,
     validate_opend_trade_time_evidence,
+    validate_opend_trade_time_evidence_details,
 )
 
 from .writer_decision import (
@@ -22,6 +23,7 @@ from .writer_trade_events import (
     persist_trade_event_object,
     persist_trade_event_objects_atomically,
     rebuild_position_lots_from_trade_events,
+    trusted_symbol_aliases_scope,
     verify_existing_normalized_open_replay,
 )
 
