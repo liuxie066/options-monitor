@@ -1325,6 +1325,126 @@
       "module": "src/application/trades/attribution.py",
       "name": "read_attribution_combo_evidence",
       "reason": "Combo Yield attribution exposure reader is retired under decision 2A."
+    },
+    {
+      "module": "src/application/ledger/api.py",
+      "name": "canonicalize_execution_content_symbol",
+      "reason": "Rolled back non-combo_yield synthetic replay/alias defense helper added in PR #1359-#1377 to restore slim combo_yield retirement baseline."
+    },
+    {
+      "module": "src/application/ledger/api.py",
+      "name": "execution_event_set_is_complete",
+      "reason": "Rolled back non-combo_yield synthetic replay/alias defense helper added in PR #1359-#1377 to restore slim combo_yield retirement baseline."
+    },
+    {
+      "module": "src/application/ledger/api.py",
+      "name": "require_same_execution_content_with_aliases",
+      "reason": "Rolled back non-combo_yield synthetic replay/alias defense helper added in PR #1359-#1377 to restore slim combo_yield retirement baseline."
+    },
+    {
+      "module": "src/application/ledger/api.py",
+      "name": "require_same_execution_with_aliases",
+      "reason": "Rolled back non-combo_yield synthetic replay/alias defense helper added in PR #1359-#1377 to restore slim combo_yield retirement baseline."
+    },
+    {
+      "module": "src/application/ledger/api.py",
+      "name": "stored_order_identities_by_namespace",
+      "reason": "Rolled back non-combo_yield synthetic replay/alias defense helper added in PR #1359-#1377 to restore slim combo_yield retirement baseline."
+    },
+    {
+      "module": "src/application/ledger/api.py",
+      "name": "verify_normalized_execution_replay",
+      "reason": "Rolled back non-combo_yield synthetic replay/alias defense helper added in PR #1359-#1377 to restore slim combo_yield retirement baseline."
+    },
+    {
+      "module": "src/application/ledger/external_event_key.py",
+      "name": "canonicalize_execution_content_symbol",
+      "reason": "Rolled back non-combo_yield synthetic replay/alias defense helper added in PR #1359-#1377 to restore slim combo_yield retirement baseline."
+    },
+    {
+      "module": "src/application/ledger/external_event_key.py",
+      "name": "require_same_execution_content_with_aliases",
+      "reason": "Rolled back non-combo_yield synthetic replay/alias defense helper added in PR #1359-#1377 to restore slim combo_yield retirement baseline."
+    },
+    {
+      "module": "src/application/ledger/external_event_key.py",
+      "name": "require_same_execution_with_aliases",
+      "reason": "Rolled back non-combo_yield synthetic replay/alias defense helper added in PR #1359-#1377 to restore slim combo_yield retirement baseline."
+    },
+    {
+      "module": "src/application/ledger/external_event_key.py",
+      "name": "stored_order_identities_by_namespace",
+      "reason": "Rolled back non-combo_yield synthetic replay/alias defense helper added in PR #1359-#1377 to restore slim combo_yield retirement baseline."
+    },
+    {
+      "module": "src/application/ledger/writer_common.py",
+      "name": "adjust_patch_retired_combo_declarations_forbidden",
+      "reason": "Rolled back redundant helper added in PR #1359-#1377; retired_combo_attribution_transition_forbidden owns retired combo transition checks."
+    },
+    {
+      "module": "src/application/ledger/writer_common.py",
+      "name": "broker_account_ref_maps_from_raw",
+      "reason": "Rolled back non-combo_yield synthetic replay/alias defense helper added in PR #1359-#1377 to restore slim combo_yield retirement baseline."
+    },
+    {
+      "module": "src/application/ledger/writer_common.py",
+      "name": "execution_event_set_is_complete",
+      "reason": "Rolled back non-combo_yield synthetic replay/alias defense helper added in PR #1359-#1377 to restore slim combo_yield retirement baseline."
+    },
+    {
+      "module": "src/application/ledger/writer_common.py",
+      "name": "futu_physical_account_ids_from_raw",
+      "reason": "Rolled back non-combo_yield synthetic replay/alias defense helper added in PR #1359-#1377 to restore slim combo_yield retirement baseline."
+    },
+    {
+      "module": "src/application/ledger/writer_common.py",
+      "name": "has_malformed_top_level_broker_account_ref",
+      "reason": "Rolled back non-combo_yield synthetic replay/alias defense helper added in PR #1359-#1377 to restore slim combo_yield retirement baseline."
+    },
+    {
+      "module": "src/application/ledger/writer_common.py",
+      "name": "is_futu_physical_account_alias",
+      "reason": "Rolled back non-combo_yield synthetic replay/alias defense helper added in PR #1359-#1377 to restore slim combo_yield retirement baseline."
+    },
+    {
+      "module": "src/application/ledger/writer_common.py",
+      "name": "is_invalid_physical_account_value",
+      "reason": "Rolled back non-combo_yield synthetic replay/alias defense helper added in PR #1359-#1377 to restore slim combo_yield retirement baseline."
+    },
+    {
+      "module": "src/application/ledger/writer_common.py",
+      "name": "opend_trade_time_evidence_requires_event_physical_account",
+      "reason": "Rolled back non-combo_yield OpenD time-repair defense helper added in PR #1359-#1377 to restore slim combo_yield retirement baseline."
+    },
+    {
+      "module": "src/application/ledger/writer_common.py",
+      "name": "raw_has_invalid_account_reference_value",
+      "reason": "Rolled back non-combo_yield synthetic replay/alias defense helper added in PR #1359-#1377 to restore slim combo_yield retirement baseline."
+    },
+    {
+      "module": "src/application/ledger/writer_common.py",
+      "name": "validate_opend_trade_time_evidence",
+      "reason": "Rolled back non-combo_yield OpenD time-repair defense helper added in PR #1359-#1377 to restore slim combo_yield retirement baseline."
+    },
+    {
+      "module": "src/application/ledger/writer_common.py",
+      "name": "validate_opend_trade_time_evidence_details",
+      "reason": "Rolled back non-combo_yield OpenD time-repair defense helper added in PR #1359-#1377 to restore slim combo_yield retirement baseline."
+    },
+    {
+      "module": "src/application/ledger/writer_trade_events.py",
+      "name": "trusted_symbol_aliases_scope",
+      "reason": "Rolled back non-combo_yield synthetic replay/alias defense helper added in PR #1359-#1377 to restore slim combo_yield retirement baseline."
+    },
+    {
+      "module": "src/application/ledger/writer_trade_events.py",
+      "name": "verify_existing_normalized_open_replay",
+      "reason": "Rolled back non-combo_yield general open replay verifier (R2-4) added in PR #1359-#1377 to restore slim combo_yield retirement baseline."
+    },
+    {
+      "module": "src/application/ledger/writer_trade_events.py",
+      "name": "verify_normalized_execution_replay",
+      "reason": "Rolled back non-combo_yield general replay verifier added in PR #1359-#1377 to restore slim combo_yield retirement baseline."
     }
   ]
 }
