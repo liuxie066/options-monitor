@@ -371,7 +371,16 @@ def _resolve_trade_deal(
             return _failure(status="unresolved", action=None, reason="execution_admission_failed",
                             deal=deal, diagnostics={"retryable": False, "errors": admission_errors})
         try:
-            recorded = completed_ledger_execution_events(events, deal)
+            recorded = (
+                completed_ledger_execution_events(
+                    events,
+                    deal,
+                    symbol_aliases=symbol_aliases,
+                    config=config,
+                )
+                if (symbol_aliases is not None or config is not None)
+                else completed_ledger_execution_events(events, deal)
+            )
         except ValueError as exc:
             return _failure(status="unresolved", action=None, reason=str(exc), deal=deal,
                             diagnostics={"retryable": False, "errors": [str(exc)]})
@@ -577,6 +586,8 @@ def _resolve_trade_deal(
                 repo=repo, apply_changes=True,
                 wheel_start_enabled=wheel_start_enabled,
                 notification_status=notification_status,
+                symbol_aliases=symbol_aliases,
+                config=config,
             )
             if lifecycle_applied is None:
                 return _failure(
@@ -619,7 +630,12 @@ def _resolve_trade_deal(
             return _failure(status="unresolved", action=None, reason="missing_required_fields:" + ",".join(missing)
                             if missing else "invalid_required_fields:" + ",".join(invalid), deal=deal,
                             diagnostics={"retryable": False, "missing_fields": missing, "invalid_fields": invalid})
-        problem = _inference_order_problem(repo, deal)
+        problem = _inference_order_problem(
+            repo,
+            deal,
+            symbol_aliases=symbol_aliases,
+            config=config,
+        )
         if problem:
             return _failure(status="unresolved", action=None, reason=f"unknown_position_effect:{problem}",
                             deal=deal, diagnostics={"retryable": False})
@@ -1021,27 +1037,60 @@ def _contracts_open(fields: dict[str, Any]) -> int:
         return _safe_int(fields.get("contracts_open"))
     return _safe_int(fields.get("contracts"))
 
-def _inference_order_problem(repo: Any, deal: Any) -> str | None:
+def _inference_order_problem(
+    repo: Any,
+    deal: Any,
+    *,
+    symbol_aliases: Any | None = None,
+    config: Any | None = None,
+) -> str | None:
     """Known chronology gaps cannot be resolved using current holdings."""
     import json
     import sqlite3
+    from collections.abc import Mapping
     from contextlib import closing
     from pathlib import Path
     from datetime import datetime
-    from domain.domain.trade_contract_identity import contract_key
+    from domain.domain.trade_contract_identity import canonical_contract_symbol, contract_key
     from domain.domain.trade_execution import canonical_trade_execution_content
+    from src.application.symbol_aliases import symbol_aliases_from_config
     from src.application.trades.deal_identity import broker_deal_key, broker_deal_key_from_payload, structured_deal_keys_from_ledger_event
     from src.application.trades.inbox_authority import resolve_execution_inbox_path
 
-    key = contract_key(deal.symbol, deal.option_type, deal.expiration_ymd, deal.strike)
+    trusted_aliases: dict[str, str] = {}
+    if isinstance(config, Mapping):
+        for raw_key, raw_val in symbol_aliases_from_config(config).items():
+            k = str(raw_key or "").strip().upper()
+            v = str(raw_val or "").strip().upper()
+            if k and v:
+                trusted_aliases[k] = v
+    if isinstance(symbol_aliases, Mapping):
+        for raw_key, raw_val in symbol_aliases.items():
+            k = str(raw_key or "").strip().upper()
+            v = str(raw_val or "").strip().upper()
+            if k and v:
+                trusted_aliases[k] = v
+    aliases_arg = trusted_aliases or None
+
+    key = contract_key(
+        canonical_contract_symbol(deal.symbol, symbol_aliases=aliases_arg) or deal.symbol,
+        deal.option_type,
+        deal.expiration_ymd,
+        deal.strike,
+    )
     events = list(repo.list_trade_events())
     # Effective chronology; retain raw events below for pending execution proof.
     for event in active_ledger_events(events):
         fields = event.get("contract_key") or event
         if str(fields.get("account") or "").lower() != deal.internal_account:
             continue
-        if contract_key(fields.get("underlying_symbol") or fields.get("symbol"), fields.get("option_type"),
-                        fields.get("expiration_ymd"), fields.get("strike")) != key:
+        event_symbol = fields.get("underlying_symbol") or fields.get("symbol")
+        if contract_key(
+            canonical_contract_symbol(event_symbol, symbol_aliases=aliases_arg) or event_symbol,
+            fields.get("option_type"),
+            fields.get("expiration_ymd"),
+            fields.get("strike"),
+        ) != key:
             continue
         if int(event.get("event_time_ms") or event.get("trade_time_ms") or 0) >= deal.trade_time_ms:
             return "later_or_same_time_ledger_event"
@@ -1084,7 +1133,13 @@ def _inference_order_problem(repo: Any, deal: Any) -> str | None:
                for field in ("broker_id", "external_account_id", "environment")):
             continue
         instrument = economic["instrument"]
-        if contract_key(instrument.get("symbol"), instrument.get("option_type"), instrument.get("expiration_ymd"), instrument.get("strike")) != key:
+        row_symbol = instrument.get("symbol")
+        if contract_key(
+            canonical_contract_symbol(row_symbol, symbol_aliases=aliases_arg) or row_symbol,
+            instrument.get("option_type"),
+            instrument.get("expiration_ymd"),
+            instrument.get("strike"),
+        ) != key:
             continue
         occurred = economic.get("occurred_at_utc")
         try:

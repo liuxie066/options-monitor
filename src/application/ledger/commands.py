@@ -2538,16 +2538,17 @@ def record_zero_price_option_close(
     symbol_aliases: Any | None = None,
     config: Any | None = None,
 ) -> dict[str, Any]:
-    return record_zero_price_option_close_atomically(
-        repo,
-        contract_identity=contract_identity,
-        evidence=evidence,
-        base_event=_trade_event_from_normalized_deal(
-            deal,
-            symbol_aliases=symbol_aliases,
-            config=config,
-        ),
-    )
+    with trusted_symbol_aliases_scope(symbol_aliases=symbol_aliases, config=config):
+        return record_zero_price_option_close_atomically(
+            repo,
+            contract_identity=contract_identity,
+            evidence=evidence,
+            base_event=_trade_event_from_normalized_deal(
+                deal,
+                symbol_aliases=symbol_aliases,
+                config=config,
+            ),
+        )
 
 
 def discover_expired_lifecycle_cases(

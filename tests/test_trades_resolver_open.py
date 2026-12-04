@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Any
 
 import src.application.ledger.repository as ledger_repository
 
@@ -12402,3 +12403,622 @@ def test_r16_4_opend_time_correction_distinguishes_same_order_id_across_namespac
             repair_reason="OpenD stored evidence: r16-4 same-ns dup O1",
         )
     assert int(repo_dup.list_trade_events()[0]["event_time_ms"]) == before_ms
+
+
+def test_r17_1_v4683_legacy_alias_booked_row_compatible_replay(tmp_path: Path) -> None:
+    """R17-1: legacy v4.6.83 rows booked with nested alias symbol (CHIP) must replay compatibly under trusted config CHIP->NVDA without mutating history/lots/receipts, while rejecting unconfigured aliases or genuine contract changes."""
+    import pytest
+    from src.application.ledger.api import (
+        record_broker_trade_open,
+        record_normalized_trade_event,
+    )
+    from src.application.ledger.repository import SQLiteOptionPositionsRepository
+    from src.application.trades.normalizer import normalize_trade_deal
+
+    cfg = {"intake": {"symbol_aliases": {"CHIP": "NVDA"}}}
+
+    def _std_exec(deal_id: str, *, symbol: str = "CHIP", strike: str = "100", order_id: str | None = "O1") -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "schema_version": "trade_execution.v1",
+            "broker_account_ref": {
+                "broker_account_id": "futu:REAL:1001",
+                "broker_id": "futu",
+                "external_account_id": "1001",
+                "environment": "REAL",
+                "account_label": "lx",
+            },
+            "instrument_ref": {
+                "asset_type": "option",
+                "symbol": symbol,
+                "market": "US",
+                "currency": "USD",
+                "option_type": "put",
+                "strike": strike,
+                "expiration_ymd": "2026-09-18",
+                "multiplier": "100",
+            },
+            "external_id_namespace": "futu.deal",
+            "external_execution_id": deal_id,
+            "side": "sell",
+            "position_effect": "open",
+            "quantity": "1",
+            "price": "2.50",
+            "currency": "USD",
+            "occurred_at_utc": "2026-09-07T02:30:00Z",
+        }
+        if order_id is not None:
+            payload["external_order_namespace"] = "futu.order"
+            payload["external_order_id"] = order_id
+        return payload
+
+    # Simulate v4.6.83 (854a4b123): standard execution booked without canonicalizing nested CHIP -> NVDA.
+    repo = SQLiteOptionPositionsRepository(tmp_path / "r17_1_legacy_chip.sqlite3")
+    raw_chip = _std_exec("deal-r17-1-legacy")
+    legacy_deal = normalize_trade_deal(raw_chip, futu_account_mapping={"1001": "lx"}, config=None, allow_opend_refresh=False)
+    assert legacy_deal.symbol == "CHIP"
+    assert legacy_deal.execution_input["instrument_ref"]["symbol"] == "CHIP"
+    first = record_normalized_trade_event(repo, legacy_deal, config=None)
+    assert first.created is True
+    orig_events = repo.list_trade_events()
+    orig_lots = repo.list_position_lots()
+    assert len(orig_events) == len(orig_lots) == 1
+    assert orig_events[0]["contract_key"]["underlying_symbol"] == "CHIP"
+    assert orig_events[0]["raw_payload"]["execution_input"]["instrument_ref"]["symbol"] == "CHIP"
+    assert orig_lots[0]["fields"]["contract_key"]["underlying_symbol"] == "CHIP"
+
+    # Under target version + trusted config CHIP->NVDA, incoming normalizes to NVDA.
+    incoming_from_chip = normalize_trade_deal(raw_chip, futu_account_mapping={"1001": "lx"}, config=cfg, allow_opend_refresh=False)
+    assert incoming_from_chip.symbol == "NVDA"
+    assert incoming_from_chip.execution_input["instrument_ref"]["symbol"] == "NVDA"
+
+    # Both public write entry points replay compatibly and preserve original CHIP history, position lot, and receipt.
+    replayed_event = record_normalized_trade_event(repo, incoming_from_chip, config=cfg)
+    assert replayed_event.created is False
+    assert replayed_event.event_id == first.event_id
+    assert replayed_event.lot_id == first.lot_id
+
+    replayed_open = record_broker_trade_open(
+        repo,
+        incoming_from_chip,
+        persist_trade_event_fn=record_normalized_trade_event,
+        config=cfg,
+    )
+    assert replayed_open.result.created is False
+    assert replayed_open.result.event_id == first.event_id
+    assert replayed_open.result.lot_id == first.lot_id
+    assert replayed_open.fields["symbol"] == "CHIP"
+
+    # Resolver deduplication against the legacy CHIP row must also succeed with trusted config.
+    resolved = resolve_trade_deal(incoming_from_chip, repo=repo, state={}, apply_changes=True, config=cfg)
+    assert (resolved.status, resolved.reason) == ("skipped", "ledger_recorded")
+
+    # History and position lots remain completely unchanged.
+    assert repo.list_trade_events() == orig_events
+    assert repo.list_position_lots() == orig_lots
+
+    # Also verify canonical NVDA spelling replay under trusted config succeeds identically.
+    incoming_from_nvda = normalize_trade_deal(
+        _std_exec("deal-r17-1-legacy", symbol="NVDA"),
+        futu_account_mapping={"1001": "lx"},
+        config=cfg,
+        allow_opend_refresh=False,
+    )
+    assert record_normalized_trade_event(repo, incoming_from_nvda, config=cfg).created is False
+    assert (
+        record_broker_trade_open(
+            repo,
+            incoming_from_nvda,
+            persist_trade_event_fn=record_normalized_trade_event,
+            config=cfg,
+        ).result.created
+        is False
+    )
+
+    # Negative controls: without trusted config or with genuine contract change (TSLA / strike change), both entry points reject.
+    with pytest.raises(ValueError, match="trade_execution_economic_conflict"):
+        record_normalized_trade_event(repo, incoming_from_nvda, config=None)
+    with pytest.raises(ValueError, match="trade_execution_economic_conflict"):
+        record_broker_trade_open(repo, incoming_from_nvda, persist_trade_event_fn=record_normalized_trade_event, config=None)
+
+    wrong_sym_deal = normalize_trade_deal(
+        _std_exec("deal-r17-1-legacy", symbol="TSLA"),
+        futu_account_mapping={"1001": "lx"},
+        config=cfg,
+        allow_opend_refresh=False,
+    )
+    with pytest.raises(ValueError, match="trade_execution_economic_conflict"):
+        record_normalized_trade_event(repo, wrong_sym_deal, config=cfg)
+    with pytest.raises(ValueError, match="trade_execution_economic_conflict"):
+        record_broker_trade_open(repo, wrong_sym_deal, persist_trade_event_fn=record_normalized_trade_event, config=cfg)
+
+    wrong_strike_deal = normalize_trade_deal(
+        _std_exec("deal-r17-1-legacy", symbol="CHIP", strike="105"),
+        futu_account_mapping={"1001": "lx"},
+        config=cfg,
+        allow_opend_refresh=False,
+    )
+    with pytest.raises(ValueError, match="trade_execution_economic_conflict"):
+        record_normalized_trade_event(repo, wrong_strike_deal, config=cfg)
+    with pytest.raises(ValueError, match="trade_execution_economic_conflict"):
+        record_broker_trade_open(repo, wrong_strike_deal, persist_trade_event_fn=record_normalized_trade_event, config=cfg)
+
+    assert repo.list_trade_events() == orig_events
+    assert repo.list_position_lots() == orig_lots
+
+
+def test_r17_2_inbox_alias_replay_bidirectional_without_poisoning(tmp_path: Path) -> None:
+    """R17-2: Inbox economic comparison must reuse trusted-config contract normalization so CHIP->NVDA and NVDA->CHIP replays return skipped/duplicate while preserving both raw evidences and still rejecting unconfigured aliases or true conflicts."""
+    from src.application.ledger.repository import SQLiteOptionPositionsRepository
+    from src.application.trades import auto_intake
+    from src.application.trades.inbox import (
+        read_trade_payload,
+        read_trade_source_evidence,
+        trade_payload_evidence_ref,
+    )
+    from src.application.trades.inbox_authority import resolve_execution_inbox_path
+
+    cfg = {"intake": {"symbol_aliases": {"CHIP": "NVDA"}}}
+
+    def _std_exec(deal_id: str, *, symbol: str) -> dict[str, Any]:
+        return {
+            "schema_version": "trade_execution.v1",
+            "broker_account_ref": {
+                "broker_account_id": "futu:REAL:1001",
+                "broker_id": "futu",
+                "external_account_id": "1001",
+                "environment": "REAL",
+                "account_label": "lx",
+            },
+            "instrument_ref": {
+                "asset_type": "option",
+                "symbol": symbol,
+                "market": "US",
+                "currency": "USD",
+                "option_type": "put",
+                "strike": "100",
+                "expiration_ymd": "2026-09-18",
+                "multiplier": "100",
+            },
+            "external_id_namespace": "futu.deal",
+            "external_execution_id": deal_id,
+            "external_order_namespace": "futu.order",
+            "external_order_id": f"ord-{deal_id}",
+            "side": "sell",
+            "position_effect": "open",
+            "quantity": "1",
+            "price": "2.50",
+            "currency": "USD",
+            "occurred_at_utc": "2026-09-07T02:30:00Z",
+            "status": "OK",
+        }
+
+    def _run_intake(repo: Any, base: Path, payload: dict[str, Any], *, config: dict[str, Any] | None) -> dict[str, Any]:
+        return auto_intake._process_payload(
+            payload,
+            repo=repo,
+            state_path=base / "state.json",
+            inbox_path=base / "inbox.sqlite3",
+            audit_path=base / "audit.jsonl",
+            account_mapping={"1001": "lx"},
+            futu_account_ids=["1001"],
+            apply_changes=True,
+            host="127.0.0.1",
+            port=11111,
+            config=config,
+            allow_external_lookup=False,
+            source="push",
+        )
+
+    # Forward direction: CHIP -> CHIP -> NVDA -> CHIP
+    fwd_dir = tmp_path / "fwd"
+    fwd_dir.mkdir()
+    repo_fwd = SQLiteOptionPositionsRepository(fwd_dir / "ledger.sqlite3")
+    chip_payload = _std_exec("deal-r17-2-fwd", symbol="CHIP")
+    nvda_payload = _std_exec("deal-r17-2-fwd", symbol="NVDA")
+
+    r1 = _run_intake(repo_fwd, fwd_dir, chip_payload, config=cfg)
+    assert (r1["status"], r1["reason"]) == ("applied", "applied_open"), r1
+    r2 = _run_intake(repo_fwd, fwd_dir, chip_payload, config=cfg)
+    assert (r2["status"], r2["reason"]) == ("skipped", "duplicate"), r2
+    r3 = _run_intake(repo_fwd, fwd_dir, nvda_payload, config=cfg)
+    assert (r3["status"], r3["reason"]) == ("skipped", "duplicate"), r3
+    r4 = _run_intake(repo_fwd, fwd_dir, chip_payload, config=cfg)
+    assert (r4["status"], r4["reason"]) == ("skipped", "duplicate"), r4
+
+    inbox_fwd = resolve_execution_inbox_path(repo_fwd, fwd_dir / "inbox.sqlite3")
+    stored_fwd = read_trade_payload(inbox_fwd, inbox_id=r1["inbox_id"])
+    assert stored_fwd is not None
+    assert (stored_fwd["status"], stored_fwd["result_reason"]) == ("handled", "applied_open")
+    ev_fwd = read_trade_source_evidence(inbox_fwd, evidence_ref=trade_payload_evidence_ref(r1["inbox_id"]))
+    assert {item["raw_payload"]["instrument_ref"]["symbol"] for item in ev_fwd} == {"CHIP", "NVDA"}
+    assert len(repo_fwd.list_trade_events()) == 1
+    assert repo_fwd.list_trade_events()[0]["contract_key"]["underlying_symbol"] == "NVDA"
+
+    # Reverse direction: NVDA -> CHIP -> NVDA
+    rev_dir = tmp_path / "rev"
+    rev_dir.mkdir()
+    repo_rev = SQLiteOptionPositionsRepository(rev_dir / "ledger.sqlite3")
+    rev_nvda = _std_exec("deal-r17-2-rev", symbol="NVDA")
+    rev_chip = _std_exec("deal-r17-2-rev", symbol="CHIP")
+
+    rv1 = _run_intake(repo_rev, rev_dir, rev_nvda, config=cfg)
+    assert (rv1["status"], rv1["reason"]) == ("applied", "applied_open"), rv1
+    rv2 = _run_intake(repo_rev, rev_dir, rev_chip, config=cfg)
+    assert (rv2["status"], rv2["reason"]) == ("skipped", "duplicate"), rv2
+    rv3 = _run_intake(repo_rev, rev_dir, rev_nvda, config=cfg)
+    assert (rv3["status"], rv3["reason"]) == ("skipped", "duplicate"), rv3
+
+    inbox_rev = resolve_execution_inbox_path(repo_rev, rev_dir / "inbox.sqlite3")
+    ev_rev = read_trade_source_evidence(inbox_rev, evidence_ref=trade_payload_evidence_ref(rv1["inbox_id"]))
+    assert {item["raw_payload"]["instrument_ref"]["symbol"] for item in ev_rev} == {"CHIP", "NVDA"}
+    assert len(repo_rev.list_trade_events()) == 1
+
+    # Negative control 1: real contract conflict (TSLA) still quarantines Inbox.
+    tsla_conflict = _run_intake(repo_fwd, fwd_dir, _std_exec("deal-r17-2-fwd", symbol="TSLA"), config=cfg)
+    assert (tsla_conflict["status"], tsla_conflict["reason"]) == ("unresolved", "inbox_conflict"), tsla_conflict
+    assert read_trade_payload(inbox_fwd, inbox_id=r1["inbox_id"])["result_reason"] == "broker_economic_payload_conflict"
+
+    # Negative control 2: unconfigured alias (config=None) still quarantines CHIP -> NVDA.
+    unconf_dir = tmp_path / "unconf"
+    unconf_dir.mkdir()
+    repo_unconf = SQLiteOptionPositionsRepository(unconf_dir / "ledger.sqlite3")
+    u1 = _run_intake(repo_unconf, unconf_dir, _std_exec("deal-r17-2-unconf", symbol="CHIP"), config=None)
+    assert (u1["status"], u1["reason"]) == ("applied", "applied_open"), u1
+    u2 = _run_intake(repo_unconf, unconf_dir, _std_exec("deal-r17-2-unconf", symbol="NVDA"), config=None)
+    assert (u2["status"], u2["reason"]) == ("unresolved", "inbox_conflict"), u2
+    inbox_unconf = resolve_execution_inbox_path(repo_unconf, unconf_dir / "inbox.sqlite3")
+    assert read_trade_payload(inbox_unconf, inbox_id=u1["inbox_id"])["result_reason"] == "broker_economic_payload_conflict"
+
+
+def test_r17_3_auto_intake_exception_readback_and_source_recovery_propagate_trusted_config(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    """R17-3: real-time exception readback (:779 and :831) plus source-based receipt recovery and state reconciliation must propagate trusted config so booked alias deals read back as applied/recorded instead of verification_pending."""
+    import sqlite3
+    import threading
+
+    from src.application.ledger.repository import SQLiteOptionPositionsRepository
+    from src.application.trades import auto_intake
+    from src.application.trades.account_mapping import resolve_trade_intake_config
+    from src.application.trades.deal_identity import broker_deal_key_from_payload
+    from src.application.trades.inbox import (
+        TRADE_INTAKE_ADAPTER_VERSIONS,
+        claim_trade_payload,
+        enqueue_trade_payload,
+        read_trade_payload,
+    )
+    from src.application.trades.inbox_authority import resolve_execution_inbox_path
+    from src.application.trades.normalizer import normalize_trade_deal
+    from src.application.trades.state import upsert_deal_state, write_trade_intake_state
+
+    cfg = {
+        "accounts": ["lx"],
+        "account_settings": {
+            "lx": {
+                "type": "futu",
+                "futu": {"account_id": "1001", "host": "127.0.0.1", "port": 11111},
+            }
+        },
+        "intake": {"symbol_aliases": {"CHIP": "NVDA"}},
+    }
+
+    def _chip_exec(deal_id: str) -> dict[str, Any]:
+        return {
+            "schema_version": "trade_execution.v1",
+            "broker_account_ref": {
+                "broker_account_id": "futu:REAL:1001",
+                "broker_id": "futu",
+                "external_account_id": "1001",
+                "environment": "REAL",
+                "account_label": "lx",
+            },
+            "instrument_ref": {
+                "asset_type": "option",
+                "symbol": "CHIP",
+                "market": "US",
+                "currency": "USD",
+                "option_type": "put",
+                "strike": "100",
+                "expiration_ymd": "2026-09-18",
+                "multiplier": "100",
+            },
+            "external_id_namespace": "futu.deal",
+            "external_execution_id": deal_id,
+            "external_order_namespace": "futu.order",
+            "external_order_id": f"ord-{deal_id}",
+            "side": "sell",
+            "position_effect": "open",
+            "quantity": "1",
+            "price": "2.50",
+            "currency": "USD",
+            "occurred_at_utc": "2026-09-07T02:30:00Z",
+            "status": "OK",
+        }
+
+    # Case A1: exception raised after resolver commits write, before returning -> hits _before_receipt (:779).
+    repo_a1 = SQLiteOptionPositionsRepository(tmp_path / "a1.sqlite3")
+    real_resolve = auto_intake.resolve_trade_deal
+
+    def _crash_after_write(deal: Any, **kwargs: Any) -> Any:
+        real_resolve(deal, **kwargs)
+        raise RuntimeError("simulated crash after ledger commit")
+
+    monkeypatch.setattr(auto_intake, "resolve_trade_deal", _crash_after_write)
+    receipt_events: list[dict[str, Any]] = []
+    res_a1 = auto_intake._process_payload(
+        _chip_exec("deal-r17-3-a1"),
+        repo=repo_a1,
+        state_path=tmp_path / "a1_state.json",
+        inbox_path=tmp_path / "a1_inbox.sqlite3",
+        audit_path=tmp_path / "a1_audit.jsonl",
+        account_mapping={"1001": "lx"},
+        futu_account_ids=["1001"],
+        apply_changes=True,
+        host="127.0.0.1",
+        port=11111,
+        config=cfg,
+        allow_external_lookup=False,
+        source="push",
+        on_result_fn=lambda ctx: receipt_events.append(dict(ctx["result"])) or {
+            "status": "sent",
+            "delivery_confirmed": True,
+        },
+    )
+    assert res_a1["status"] == "applied", res_a1
+    assert res_a1["receipt_kind"] == "recorded", res_a1
+    assert res_a1["reason"] == "applied_open", res_a1
+    assert res_a1["diagnostics"].get("recovered_from_ledger") is True
+    assert len(repo_a1.list_trade_events()) == 1
+    assert repo_a1.list_trade_events()[0]["contract_key"]["underlying_symbol"] == "NVDA"
+    assert len(receipt_events) == 1 and receipt_events[0]["receipt_kind"] == "recorded"
+
+    # Case A2: _receipt (:831) readback when _before_receipt did not populate receipt_kind.
+    repo_a2 = SQLiteOptionPositionsRepository(tmp_path / "a2.sqlite3")
+    real_process_trade_payload = auto_intake.process_trade_payload
+    receipt_a2: list[dict[str, Any]] = []
+
+    def _invoke_receipt_without_before_receipt(
+        payload_arg: dict[str, Any],
+        *,
+        normalize_trade_deal_fn: Any,
+        resolve_trade_deal_fn: Any,
+        on_result_fn: Any,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        deal_obj = normalize_trade_deal_fn(payload_arg, futu_account_mapping=kwargs.get("account_mapping"))
+        resolve_trade_deal_fn(deal_obj, repo=kwargs["repo"], state={}, apply_changes=True)
+        res_obj: dict[str, Any] = {
+            "status": "failed",
+            "reason": "exception:RuntimeError",
+            "diagnostics": {"exception_stage": "post_resolve", "retryable": False},
+        }
+        on_result_fn({"result": res_obj, "deal": deal_obj})
+        return res_obj
+
+    monkeypatch.setattr(auto_intake, "resolve_trade_deal", real_resolve)
+    monkeypatch.setattr(auto_intake, "process_trade_payload", _invoke_receipt_without_before_receipt)
+    res_a2 = auto_intake._process_payload(
+        _chip_exec("deal-r17-3-a2"),
+        repo=repo_a2,
+        state_path=tmp_path / "a2_state.json",
+        inbox_path=tmp_path / "a2_inbox.sqlite3",
+        audit_path=tmp_path / "a2_audit.jsonl",
+        account_mapping={"1001": "lx"},
+        futu_account_ids=["1001"],
+        apply_changes=True,
+        host="127.0.0.1",
+        port=11111,
+        config=cfg,
+        allow_external_lookup=False,
+        source="push",
+        on_result_fn=lambda ctx: receipt_a2.append(dict(ctx["result"])) or {
+            "status": "sent",
+            "delivery_confirmed": True,
+        },
+    )
+    monkeypatch.setattr(auto_intake, "process_trade_payload", real_process_trade_payload)
+    assert res_a2["status"] == "applied", res_a2
+    assert res_a2["receipt_kind"] == "recorded", res_a2
+    assert len(receipt_a2) == 1 and receipt_a2[0]["receipt_kind"] == "recorded"
+
+    # Case B: source constructed via resolve_trade_intake_config(cfg) recovers pending receipt AND reconciles state.
+    b_dir = tmp_path / "b_source"
+    b_dir.mkdir()
+    repo_b = SQLiteOptionPositionsRepository(b_dir / "ledger.sqlite3")
+    intake_cfg = resolve_trade_intake_config(
+        cfg,
+        mode_override="apply",
+        state_path_override=b_dir / "state.json",
+        audit_path_override=b_dir / "audit.jsonl",
+        status_path_override=b_dir / "status.json",
+    )
+    source = intake_cfg["sources"][0]
+    inbox_b = resolve_execution_inbox_path(repo_b, source["inbox_path"])
+    source = {**source, "inbox_path": inbox_b}
+
+    # Enqueue before booking (matching real live intake) so receipt_recovery_allowed=1 is granted naturally,
+    # then book the CHIP->NVDA deal to ledger as if worker crashed right after ledger commit.
+    payload_b = _chip_exec("deal-r17-3-b")
+    key_b = broker_deal_key_from_payload(payload_b, account_mapping={"1001": "lx"})
+    inbox_id_b = enqueue_trade_payload(
+        inbox_b,
+        payload=payload_b,
+        source="push",
+        broker_deal_key=key_b,
+        repo=repo_b,
+        adapter_version=TRADE_INTAKE_ADAPTER_VERSIONS["push"],
+        config=cfg,
+    )
+    claim_b = claim_trade_payload(inbox_b, inbox_id=inbox_id_b, repo=repo_b, owner="crashed-worker")
+    assert claim_b is not None
+    deal_b = normalize_trade_deal(payload_b, futu_account_mapping={"1001": "lx"}, config=cfg, allow_opend_refresh=False)
+    res_b = resolve_trade_deal(deal_b, repo=repo_b, state={}, apply_changes=True, config=cfg)
+    assert (res_b.status, res_b.reason) == ("applied", "applied_open")
+    with sqlite3.connect(inbox_b) as conn:
+        conn.create_function("trade_inbox_writer_version", 0, lambda: 2)
+        conn.execute(
+            "UPDATE trade_inbox SET claim_until_ms = 1, next_attempt_at_ms = 0, updated_at_ms = 1 WHERE inbox_id = ?",
+            (inbox_id_b,),
+        )
+        conn.commit()
+
+    recovered_receipts: list[dict[str, Any]] = []
+    rec_counts = auto_intake.recover_trade_intake_receipts(
+        repo=repo_b,
+        source=source,
+        receipt_callback=lambda ctx: recovered_receipts.append(dict(ctx["result"])) or {
+            "status": "sent",
+            "delivery_confirmed": True,
+        },
+        stop_event=threading.Event(),
+    )
+    assert rec_counts["errors"] == [], rec_counts
+    assert rec_counts["sent"] == 1, rec_counts
+    assert len(recovered_receipts) == 1
+    assert recovered_receipts[0]["status"] == "applied"
+    assert recovered_receipts[0]["receipt_kind"] == "recorded"
+
+    # State reconciliation on the same resolved source must also reconcile without inbox_row_evidence_error.
+    state_b = upsert_deal_state(
+        {},
+        bucket="failed_deal_ids",
+        deal_id=key_b,
+        payload={
+            "status": "failed",
+            "reason": "exception:RuntimeError",
+            "account": "lx",
+            "futu_account_id": "1001",
+            "source_deal_id": "deal-r17-3-b",
+        },
+    )
+    write_trade_intake_state(Path(source["state_path"]), state_b)
+    reconciled = auto_intake._reconcile_source_completion(
+        source=source,
+        repo=repo_b,
+        apply_changes=True,
+    )
+    assert reconciled["deferred"] == [], reconciled
+    assert reconciled["applied_count"] == 1, reconciled
+    assert read_trade_payload(inbox_b, inbox_id=inbox_id_b)["status"] == "handled"
+
+
+def test_r17_4_handled_inbox_detects_order_and_alias_conflicts_before_duplicate_shortcut(tmp_path: Path) -> None:
+    """R17-4: after a standard deal with futu.order/O1 is handled, incoming raw evidence adding contradictory futu_order_id=OTHER (direct, nested, or outer wrapper) or other alias conflicts must quarantine Inbox into conflict instead of returning skipped/duplicate, while valid duplicates keep fast-returning."""
+    from src.application.ledger.repository import SQLiteOptionPositionsRepository
+    from src.application.trades import auto_intake
+    from src.application.trades.inbox import (
+        read_trade_payload,
+        read_trade_source_evidence,
+        trade_payload_evidence_ref,
+    )
+    from src.application.trades.inbox_authority import resolve_execution_inbox_path
+
+    def _std_exec(deal_id: str, *, order_ns: str = "futu.order", order_id: str | None = "O1") -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "schema_version": "trade_execution.v1",
+            "broker_account_ref": {
+                "broker_account_id": "futu:REAL:1001",
+                "broker_id": "futu",
+                "external_account_id": "1001",
+                "environment": "REAL",
+                "account_label": "lx",
+            },
+            "instrument_ref": {
+                "asset_type": "option",
+                "symbol": "NVDA",
+                "market": "US",
+                "currency": "USD",
+                "option_type": "put",
+                "strike": "100",
+                "expiration_ymd": "2026-09-18",
+                "multiplier": "100",
+            },
+            "external_id_namespace": "futu.deal",
+            "external_execution_id": deal_id,
+            "side": "sell",
+            "position_effect": "open",
+            "quantity": "1",
+            "price": "2.50",
+            "currency": "USD",
+            "occurred_at_utc": "2026-09-07T02:30:00Z",
+            "status": "OK",
+        }
+        if order_id is not None:
+            payload["external_order_namespace"] = order_ns
+            payload["external_order_id"] = order_id
+        return payload
+
+    def _run(repo: Any, base: Path, payload: dict[str, Any]) -> dict[str, Any]:
+        return auto_intake._process_payload(
+            payload,
+            repo=repo,
+            state_path=base / "state.json",
+            inbox_path=base / "inbox.sqlite3",
+            audit_path=base / "audit.jsonl",
+            account_mapping={"1001": "lx"},
+            futu_account_ids=["1001"],
+            apply_changes=True,
+            host="127.0.0.1",
+            port=11111,
+            config={},
+            allow_external_lookup=False,
+            source="push",
+        )
+
+    cases = [
+        ("direct_standard", lambda std: {**std, "futu_order_id": "OTHER"}, "broker_economic_payload_conflict"),
+        ("nested_standard", lambda std: {"execution_input": {**std, "futu_order_id": "OTHER"}, "status": "OK"}, "broker_economic_payload_conflict"),
+        ("outer_wrapper", lambda std: {"execution_input": std, "futu_order_id": "OTHER", "status": "OK"}, "broker_economic_payload_conflict"),
+        ("wrapper_economic_alias", lambda std: {"execution_input": std, "dealt_price": "99.99", "status": "OK"}, "broker_economic_payload_conflict"),
+        ("wrapper_account_alias", lambda std: {"execution_input": std, "futu_account_id": "9999", "status": "OK"}, "broker_source_identity_conflict"),
+        ("wrapper_deal_alias", lambda std: {"execution_input": std, "deal_id": "OTHER-DEAL", "status": "OK"}, "broker_source_identity_conflict"),
+    ]
+
+    for label, build_conflict, expected_reason in cases:
+        case_dir = tmp_path / label
+        case_dir.mkdir()
+        repo = SQLiteOptionPositionsRepository(case_dir / "ledger.sqlite3")
+        std = _std_exec(f"deal-r17-4-{label}")
+
+        first = _run(repo, case_dir, std)
+        assert (first["status"], first["reason"]) == ("applied", "applied_open"), (label, first)
+
+        # Legitimate duplicate (both exact and with consistent futu_order_id=O1) fast-returns skipped/duplicate.
+        dup_exact = _run(repo, case_dir, std)
+        assert (dup_exact["status"], dup_exact["reason"]) == ("skipped", "duplicate"), (label, dup_exact)
+        dup_consistent = _run(repo, case_dir, {**std, "futu_order_id": "O1"})
+        assert (dup_consistent["status"], dup_consistent["reason"]) == ("skipped", "duplicate"), (label, dup_consistent)
+
+        # Contradictory evidence must quarantine Inbox into conflict rather than returning skipped/duplicate.
+        bad = _run(repo, case_dir, build_conflict(std))
+        assert (bad["status"], bad["reason"]) == ("unresolved", "inbox_conflict"), (label, bad)
+        inbox = resolve_execution_inbox_path(repo, case_dir / "inbox.sqlite3")
+        stored = read_trade_payload(inbox, inbox_id=first["inbox_id"])
+        assert stored is not None
+        assert (stored["status"], stored["result_reason"]) == ("conflict", expected_reason), (label, stored)
+        assert len(repo.list_trade_events()) == 1
+        evidence = read_trade_source_evidence(inbox, evidence_ref=trade_payload_evidence_ref(first["inbox_id"]))
+        assert len(evidence) >= 2
+
+    # Cross-namespace order conflict on handled ibkr.order/O1 + incoming futu_order_id=O1.
+    xns_dir = tmp_path / "cross_ns"
+    xns_dir.mkdir()
+    repo_xns = SQLiteOptionPositionsRepository(xns_dir / "ledger.sqlite3")
+    ibkr_std = _std_exec("deal-r17-4-xns", order_ns="ibkr.order", order_id="O1")
+    first_xns = _run(repo_xns, xns_dir, ibkr_std)
+    assert (first_xns["status"], first_xns["reason"]) == ("applied", "applied_open"), first_xns
+    bad_xns = _run(repo_xns, xns_dir, {**ibkr_std, "futu_order_id": "O1"})
+    assert (bad_xns["status"], bad_xns["reason"]) == ("unresolved", "inbox_conflict"), bad_xns
+    assert len(repo_xns.list_trade_events()) == 1
+
+    # Incoming payload omitting external_order_id but supplying conflicting futu_order_id=OTHER against handled O1.
+    omit_dir = tmp_path / "omit_order"
+    omit_dir.mkdir()
+    repo_omit = SQLiteOptionPositionsRepository(omit_dir / "ledger.sqlite3")
+    std_with_o1 = _std_exec("deal-r17-4-omit", order_id="O1")
+    first_omit = _run(repo_omit, omit_dir, std_with_o1)
+    assert (first_omit["status"], first_omit["reason"]) == ("applied", "applied_open"), first_omit
+    std_without_o1_plus_other = {**_std_exec("deal-r17-4-omit", order_id=None), "futu_order_id": "OTHER"}
+    bad_omit = _run(repo_omit, omit_dir, std_without_o1_plus_other)
+    assert (bad_omit["status"], bad_omit["reason"]) == ("unresolved", "inbox_conflict"), bad_omit
+    assert len(repo_omit.list_trade_events()) == 1

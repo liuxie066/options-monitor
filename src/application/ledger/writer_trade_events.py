@@ -116,6 +116,7 @@ from .external_event_key import (
     execution_identity_from_input,
     futu_compatibility_source_key,
     require_same_execution,
+    require_same_execution_with_aliases,
     stored_order_identities_by_namespace,
 )
 
@@ -2342,12 +2343,36 @@ def _assert_outer_event_matches_execution(
     elif outer_contracts != exec_quantity:
         raise ValueError("trade_execution_economic_conflict")
 
+    effective_trusted_aliases = trusted_symbol_aliases
+    if effective_trusted_aliases is None:
+        ctx_aliases = _INCOMING_TRUSTED_SYMBOL_ALIASES.get()
+        if isinstance(ctx_aliases, Mapping):
+            event_id_key = str(getattr(event, "event_id", "") or "")
+            if event_id_key and isinstance(ctx_aliases.get(event_id_key), Mapping):
+                effective_trusted_aliases = ctx_aliases[event_id_key]
+    if effective_trusted_aliases is None:
+        scoped_aliases = _TRUSTED_CALLER_SYMBOL_ALIASES.get()
+        if isinstance(scoped_aliases, Mapping) and scoped_aliases:
+            effective_trusted_aliases = scoped_aliases
     if outer_asset_type != exec_asset_type:
         raise ValueError("trade_execution_economic_conflict")
     if exec_broker and outer_broker and outer_broker != exec_broker:
         raise ValueError("trade_execution_economic_conflict")
     if exec_symbol and outer_symbol != exec_symbol:
-        raise ValueError("trade_execution_economic_conflict")
+        persisted_alias_match = False
+        if persisted and effective_trusted_aliases:
+            inst_market = str(instrument.get("market") or "").strip().upper()
+            outer_ident = resolve_symbol_identity(outer_symbol, symbol_aliases=effective_trusted_aliases)
+            exec_ident = resolve_symbol_identity(exec_symbol, symbol_aliases=effective_trusted_aliases)
+            if (
+                outer_ident is not None
+                and exec_ident is not None
+                and outer_ident.canonical == exec_ident.canonical
+                and (not inst_market or (outer_ident.market == inst_market and exec_ident.market == inst_market))
+            ):
+                persisted_alias_match = True
+        if not persisted_alias_match:
+            raise ValueError("trade_execution_economic_conflict")
     if exec_currency and outer_currency and outer_currency != exec_currency:
         raise ValueError("trade_execution_economic_conflict")
     if exec_side and outer_side and outer_side != exec_side:
@@ -2371,17 +2396,6 @@ def _assert_outer_event_matches_execution(
             and outer_multiplier != exec_multiplier
         ):
             raise ValueError("trade_execution_economic_conflict")
-    effective_trusted_aliases = trusted_symbol_aliases
-    if effective_trusted_aliases is None:
-        ctx_aliases = _INCOMING_TRUSTED_SYMBOL_ALIASES.get()
-        if isinstance(ctx_aliases, Mapping):
-            event_id_key = str(getattr(event, "event_id", "") or "")
-            if event_id_key and isinstance(ctx_aliases.get(event_id_key), Mapping):
-                effective_trusted_aliases = ctx_aliases[event_id_key]
-    if effective_trusted_aliases is None:
-        scoped_aliases = _TRUSTED_CALLER_SYMBOL_ALIASES.get()
-        if isinstance(scoped_aliases, Mapping) and scoped_aliases:
-            effective_trusted_aliases = scoped_aliases
     _assert_top_level_standard_execution_matches(
         raw_payload,
         normalized,
@@ -2867,6 +2881,18 @@ def _verify_standard_execution_replay_rows(
     )
     if len(incoming_physical_ids) > 1:
         raise ValueError("trade_execution_identity_conflict")
+    replay_trusted_aliases: dict[str, str] = {}
+    ctx_aliases = _INCOMING_TRUSTED_SYMBOL_ALIASES.get()
+    if isinstance(ctx_aliases, Mapping):
+        for raw_key, raw_val in (ctx_aliases.get(event.event_id) or {}).items():
+            if raw_key and raw_val:
+                replay_trusted_aliases[str(raw_key).strip().upper()] = str(raw_val).strip().upper()
+    if not replay_trusted_aliases:
+        scoped_aliases = _TRUSTED_CALLER_SYMBOL_ALIASES.get()
+        if isinstance(scoped_aliases, Mapping):
+            for raw_key, raw_val in scoped_aliases.items():
+                if raw_key and raw_val:
+                    replay_trusted_aliases[str(raw_key).strip().upper()] = str(raw_val).strip().upper()
     group_physical_ids = set(incoming_physical_ids)
     for row in existing_rows:
         row_raw = row.get("raw_payload") if isinstance(row.get("raw_payload"), Mapping) else {}
@@ -2875,7 +2901,11 @@ def _verify_standard_execution_replay_rows(
             raise ValueError("legacy_execution_evidence_required")
         if execution_source_identity_conflicts(row_raw, stored):
             raise ValueError("trade_execution_identity_conflict")
-        require_same_execution(stored, execution)
+        require_same_execution_with_aliases(
+            stored,
+            execution,
+            symbol_aliases=replay_trusted_aliases or None,
+        )
         stored_ref = stored.get("broker_account_ref") if isinstance(stored.get("broker_account_ref"), Mapping) else {}
         stored_broker = (
             stored_ref.get("broker_id")
@@ -2918,12 +2948,6 @@ def _verify_standard_execution_replay_rows(
         raise ValueError("trade_execution_split_incomplete")
     if sum(Decimal(str(row["contracts"])) for row in existing_rows) != Decimal(execution["quantity"]):
         raise ValueError("trade_execution_split_incomplete")
-    replay_trusted_aliases: dict[str, str] = {}
-    ctx_aliases = _INCOMING_TRUSTED_SYMBOL_ALIASES.get()
-    if isinstance(ctx_aliases, Mapping):
-        for raw_key, raw_val in (ctx_aliases.get(event.event_id) or {}).items():
-            if raw_key and raw_val:
-                replay_trusted_aliases[str(raw_key).strip().upper()] = str(raw_val).strip().upper()
     for row in existing_rows:
         stored = (row.get("raw_payload") or {}).get("execution_input")
         if isinstance(stored, dict):
@@ -3756,11 +3780,17 @@ def _enrich_execution_order_identity(
     repo: Any, rows: list[dict[str, Any]], execution: dict[str, Any], *, conn: Any,
     assigned_stock: bool = False,
     finalize_decision_projection: bool = True,
+    trusted_symbol_aliases: Mapping[str, str] | None = None,
 ) -> list[dict[str, Any]]:
     order_id = execution.get("external_order_id")
     namespace = execution.get("external_order_namespace")
     if not order_id or not namespace:
         return rows
+    effective_aliases = trusted_symbol_aliases
+    if effective_aliases is None:
+        scoped_aliases = _TRUSTED_CALLER_SYMBOL_ALIASES.get()
+        if isinstance(scoped_aliases, Mapping) and scoped_aliases:
+            effective_aliases = scoped_aliases
     execution_id = execution_identity_from_input(execution)
     content = execution_economic_content(execution)
     if content["errors"] or applied_execution_association_conflicts(
@@ -3773,7 +3803,11 @@ def _enrich_execution_order_identity(
     for row in rows:
         raw = row if assigned_stock else row.get("raw_payload") or {}
         stored_execution = raw.get("execution_input") or {}
-        require_same_execution(stored_execution, execution)
+        require_same_execution_with_aliases(
+            stored_execution,
+            execution,
+            symbol_aliases=effective_aliases or None,
+        )
         if all((raw.get("order_id"), stored_execution.get("external_order_id"),
                 stored_execution.get("external_order_namespace"))):
             continue
@@ -3810,7 +3844,11 @@ def _enrich_execution_order_identity(
         if assigned_stock and after_raw.get("sale_allocations"):
             from domain.domain.assigned_stock import assigned_stock_sale_allocations
             for allocation in after_raw["sale_allocations"]:
-                require_same_execution(allocation["execution_input"], execution)
+                require_same_execution_with_aliases(
+                    allocation["execution_input"],
+                    execution,
+                    symbol_aliases=effective_aliases or None,
+                )
                 allocation["order_id"] = after_raw["order_id"]
                 allocation["external_order_namespace"] = namespace
                 allocation["execution_input"]["external_order_id"] = order_id
@@ -3882,7 +3920,14 @@ def reconcile_normalized_execution_order_identity(
                 return []
             if len(rows) != 1 or Decimal(str(rows[0].get("shares"))) != Decimal(execution["quantity"]):
                 raise ValueError("trade_execution_split_incomplete")
-            return _enrich_execution_order_identity(sqlite_repo, rows, execution, conn=conn, assigned_stock=True)
+            return _enrich_execution_order_identity(
+                sqlite_repo,
+                rows,
+                execution,
+                conn=conn,
+                assigned_stock=True,
+                trusted_symbol_aliases=trusted_aliases or None,
+            )
         ledger_rows = sqlite_repo.list_trade_events(conn=conn)
         voided = {valid_void_target_event_id(row) for row in ledger_rows}
         rows = [row for row in ledger_rows
@@ -3894,7 +3939,11 @@ def reconcile_normalized_execution_order_identity(
             stored = (row.get("raw_payload") or {}).get("execution_input")
             if execution_source_identity_conflicts(row.get("raw_payload") or {}, stored):
                 raise ValueError("trade_execution_identity_conflict")
-            require_same_execution(stored, execution)
+            require_same_execution_with_aliases(
+                stored,
+                execution,
+                symbol_aliases=trusted_aliases or None,
+            )
         if applied_execution_association_conflicts(
             None, execution_id, execution_economic_content(execution), applied_events=rows,
         ):
@@ -3919,7 +3968,13 @@ def reconcile_normalized_execution_order_identity(
             rows,
             rows,
         )
-        return _enrich_execution_order_identity(sqlite_repo, rows, execution, conn=conn)
+        return _enrich_execution_order_identity(
+            sqlite_repo,
+            rows,
+            execution,
+            conn=conn,
+            trusted_symbol_aliases=reconcile_trusted_aliases,
+        )
 
     return with_sqlite_repo_transaction(repo, _run, require_projection_publication=True)
 
@@ -3956,7 +4011,21 @@ def _events_for_storage(
                 ledger_rows=ledger_rows,
                 incoming_raw_input=incoming_raw_input,
             )
-            enriched = _enrich_execution_order_identity(repo, existing, execution, conn=conn)
+            storage_trusted_aliases: Mapping[str, str] | None = None
+            ctx_aliases = _INCOMING_TRUSTED_SYMBOL_ALIASES.get()
+            if isinstance(ctx_aliases, Mapping) and isinstance(ctx_aliases.get(str(event.event_id)), Mapping):
+                storage_trusted_aliases = ctx_aliases.get(str(event.event_id))
+            if not storage_trusted_aliases:
+                scoped_aliases = _TRUSTED_CALLER_SYMBOL_ALIASES.get()
+                if isinstance(scoped_aliases, Mapping) and scoped_aliases:
+                    storage_trusted_aliases = scoped_aliases
+            enriched = _enrich_execution_order_identity(
+                repo,
+                existing,
+                execution,
+                conn=conn,
+                trusted_symbol_aliases=storage_trusted_aliases or None,
+            )
             enriched_by_id = {str(row.get("event_id") or ""): row for row in enriched}
             return [
                 _canonical_storage_event(enriched_by_id.get(str(row.get("event_id") or ""), row))

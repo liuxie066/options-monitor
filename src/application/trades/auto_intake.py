@@ -417,7 +417,11 @@ def _readback_trade_receipt_result(*, repo: Any, deal: Any,
             raise ValueError("ledger readback path unavailable")
         evidence = open_trade_reconciliation_evidence_repo(path).read_trade_receipt_evidence()
         events = evidence["trade_events"]
-        complete = completed_ledger_execution_events(events, deal)
+        complete = (
+            completed_ledger_execution_events(events, deal, config=config)
+            if config is not None
+            else completed_ledger_execution_events(events, deal)
+        )
         if complete:
             action = execution_event_action(complete)
             if action == "close" and (getattr(deal, "position_effect", None) == "close"
@@ -458,9 +462,11 @@ def _readback_trade_receipt_result(*, repo: Any, deal: Any,
 
 def recover_trade_intake_receipts(*, repo: Any, source: dict[str, Any],
                                   receipt_callback: Callable[[dict[str, Any]], Any],
-                                  stop_event: threading.Event) -> dict[str, Any]:
+                                  stop_event: threading.Event,
+                                  config: dict[str, Any] | None = None) -> dict[str, Any]:
     """Run bounded local readback and notification work independently of OpenD."""
     path = source["inbox_path"]
+    effective_config = config if config is not None else source.get("config")
     counts: dict[str, Any] = {"checked": 0, "sent": 0, "errors": []}
     if not source.get("enabled", True) or not (source.get("receipt") or {}).get("enabled", True):
         return counts
@@ -478,7 +484,7 @@ def recover_trade_intake_receipts(*, repo: Any, source: dict[str, Any],
                 deal = SimpleNamespace(internal_account=result["account"], deal_id=result.get("deal_id"))
             else:
                 deal = normalize_trade_deal(row["payload"], futu_account_mapping=source.get("account_mapping"),
-                                            config=source.get("config"),
+                                            config=effective_config,
                                             allow_opend_refresh=False)
             execution = row["payload"].get("execution_input") or row["payload"]
             physical = str((execution.get("broker_account_ref") or {}).get("external_account_id")
@@ -493,7 +499,7 @@ def recover_trade_intake_receipts(*, repo: Any, source: dict[str, Any],
                     if row["status"] == "pending":
                         prepared = {**prepared, **_readback_trade_receipt_result(
                             repo=repo, deal=deal, result=result, observed_attempt_count=row["attempt_count"],
-                            config=source.get("config"))}
+                            config=effective_config)}
                     prepared.setdefault("_receipt_payload", _receipt_deal_snapshot(deal))
                     result = prepare_trade_receipt_result(path, inbox_id=row["inbox_id"], result=prepared,
                         expected_payload_version=row["payload_version"], expected_result=row.get("result"),
@@ -596,6 +602,7 @@ def _process_payload(
                 inbox_path, payload=evidence, source="lookup", broker_deal_key=key, repo=repo,
                 adapter_version=TRADE_INTAKE_ADAPTER_VERSIONS["lookup"],
                 underlying_conflict_errors=underlying_errors,
+                config=config,
             )
             recorded = read_trade_payload(inbox_path, inbox_id=recorded_id)
             if recorded_id != inbox_id or recorded is None:
@@ -640,6 +647,7 @@ def _process_payload(
             adapter_version=TRADE_INTAKE_ADAPTER_VERSIONS.get(
                 str(source or "").strip().lower(), "legacy/unversioned"
             ),
+            config=config,
         )
         evidence_ref = trade_payload_evidence_ref(inbox_id)
         nested_execution = payload.get("execution_input")
@@ -680,6 +688,7 @@ def _process_payload(
                 enqueue_trade_payload(
                     inbox_path, payload=checked, source="lookup", broker_deal_key=key,
                     repo=repo, adapter_version=TRADE_INTAKE_ADAPTER_VERSIONS["lookup"],
+                    config=config,
                 )
                 payload = checked
                 stored = read_trade_payload(inbox_path, inbox_id=inbox_id)
@@ -693,6 +702,7 @@ def _process_payload(
                                     owner=f"listener:{os.getpid()}",
                                     recover_skipped=recover_skipped)
         if claim is None:
+            stored = read_trade_payload(inbox_path, inbox_id=inbox_id) or stored
             status = str((stored or {}).get("status") or "identity_needs_review")
             saved = dict((stored or {}).get("result") or {})
             return {**saved, "status": "skipped" if status == "handled" else "unresolved",
@@ -776,7 +786,12 @@ def _process_payload(
             if str(physical or "") in futu_account_ids and str(physical or "") in account_mapping:
                 current = {**current, "account": account_mapping[str(physical)]}
         if claim is not None and (current.get("diagnostics") or {}).get("exception_stage") in {"resolve", "post_resolve"}:
-            current = _readback_trade_receipt_result(repo=repo, deal=normalized_deal, result=current)
+            current = _readback_trade_receipt_result(
+                repo=repo,
+                deal=normalized_deal,
+                result=current,
+                config=config,
+            )
         if before_receipt_fn is not None:
             current = before_receipt_fn(current) or current
         if (apply_changes and allow_external_lookup and isinstance(config, dict)
@@ -828,7 +843,12 @@ def _process_payload(
         if claim is not None:
             current = context["result"]
             if not current.get("receipt_kind") and (current.get("diagnostics") or {}).get("exception_stage") in {"resolve", "post_resolve"}:
-                current = _readback_trade_receipt_result(repo=repo, deal=context.get("deal"), result=current)
+                current = _readback_trade_receipt_result(
+                    repo=repo,
+                    deal=context.get("deal"),
+                    result=current,
+                    config=config,
+                )
             if _lifecycle_notification_is_outbox_owned({**context, "result": current}):
                 current = {**current, "receipt_notification_owner": "lifecycle_outbox"}
             with _receipt_preparation_scope(source={"state_path": state_path,
@@ -1255,6 +1275,7 @@ def main(argv: list[str] | None = None) -> int:
             apply_changes=bool(args.apply),
             runtime_root=runtime_root,
             runtime_root_source=runtime_resolution.source,
+            config=cfg,
         )
         print(json.dumps(result, ensure_ascii=False, indent=2))
         return 0
@@ -1356,7 +1377,8 @@ def main(argv: list[str] | None = None) -> int:
                     payload, account_mapping=intake_cfg["account_mapping"])
                 enqueue_trade_payload(resolve_execution_inbox_path(repo, Path(selected["inbox_path"])),
                     payload=payload, source="file", broker_deal_key=key, repo=repo,
-                    adapter_version=TRADE_INTAKE_ADAPTER_VERSIONS["file"])
+                    adapter_version=TRADE_INTAKE_ADAPTER_VERSIONS["file"],
+                    config=cfg)
         try:
             result = run_execution_file(args.execution_file, process_payload_fn=process_file_row,
                 prepare_payloads_fn=prepare_file_rows, configured_accounts=bindings, dry_run=not apply_changes)
@@ -1935,6 +1957,11 @@ def _legacy_override_sources(intake_cfg: dict[str, Any], *, host: str | None, po
             ),
             "account_mapping": dict(intake_cfg.get("account_mapping") or {}),
             "futu_account_ids": list(intake_cfg.get("futu_account_ids") or []),
+            **(
+                {"config": dict(intake_cfg["config"])}
+                if isinstance(intake_cfg.get("config"), dict)
+                else {}
+            ),
         }
     ]
 
@@ -1959,8 +1986,10 @@ def _resolve_source_paths(source: dict[str, Any], *, runtime_root: Path) -> dict
 def _reconcile_source_completion(
     *, source: dict[str, Any], repo: Any, deal_ids: list[str] | None = None,
     apply_changes: bool,
+    config: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Close Inbox first, then conditionally update source state; never replay a trade."""
+    effective_config = config if config is not None else source.get("config")
     state_path = Path(source["state_path"])
     inbox_path = resolve_execution_inbox_path(
         repo, source.get("inbox_path") or state_path.with_name("trade_intake_inbox.sqlite3"),
@@ -2020,7 +2049,7 @@ def _reconcile_source_completion(
                             break
                         continue
                     deal = normalize_trade_deal(
-                        payload, futu_account_mapping=mapping, config=source.get("config"), allow_opend_refresh=False,
+                        payload, futu_account_mapping=mapping, config=effective_config, allow_opend_refresh=False,
                     )
                     if not physical or not deal.internal_account:
                         reason = "inbox_identity_unproven"
@@ -2044,13 +2073,21 @@ def _reconcile_source_completion(
                     verified_complete: list[dict[str, Any]] = []
                     if action["reason"] == "ledger_event_already_recorded":
                         ledger_events = list(repo.list_trade_events())
-                        verified_complete = completed_ledger_execution_events(ledger_events, deal)
+                        verified_complete = (
+                            completed_ledger_execution_events(
+                                ledger_events,
+                                deal,
+                                config=effective_config,
+                            )
+                            if effective_config is not None
+                            else completed_ledger_execution_events(ledger_events, deal)
+                        )
                         if verified_complete:
                             verify_normalized_execution_replay(
                                 deal,
                                 verified_complete,
                                 ledger_rows=ledger_events,
-                                config=source.get("config"),
+                                config=effective_config,
                             )
                         proven = bool(verified_complete)
                     else:
@@ -2119,6 +2156,7 @@ def _reconcile_intake_sources(
     apply_changes: bool,
     runtime_root: Path,
     runtime_root_source: str,
+    config: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     requested_account = str(account or "").strip().lower()
     selected = [
@@ -2149,6 +2187,7 @@ def _reconcile_intake_sources(
             source=source, repo=repo,
             deal_ids=list(deal_ids),
             apply_changes=apply_changes,
+            config=source.get("config") if source.get("config") is not None else config,
         )
         item.update(
             {
@@ -2588,6 +2627,7 @@ def _run_listener_source_loop(
                 broker_deal_key=canonical_deal_key,
                 repo=repo,
                 adapter_version=TRADE_INTAKE_ADAPTER_VERSIONS["push"],
+                config=cfg,
             )
             if not canonical_deal_key:
                 append_trade_intake_audit(
@@ -2709,7 +2749,10 @@ def _run_listener_source_loop(
         try:
             with process_lock:
                 status_state["last_intake_state_reconciliation"] = _reconcile_source_completion(
-                    source=source, repo=repo, apply_changes=True,
+                    source=source,
+                    repo=repo,
+                    apply_changes=True,
+                    config=source.get("config") or cfg,
                 )
             status_state.pop("last_intake_state_reconciliation_error", None)
             status_state["inbox"] = current_inbox_summary()
@@ -2718,7 +2761,12 @@ def _run_listener_source_loop(
         try:
             with process_lock:
                 status_state["receipt_recovery"] = recover_trade_intake_receipts(
-                    repo=repo, source=source, receipt_callback=receipt_callback, stop_event=stop)
+                    repo=repo,
+                    source=source,
+                    receipt_callback=receipt_callback,
+                    stop_event=stop,
+                    config=source.get("config") or cfg,
+                )
         except Exception as exc:
             status_state["receipt_recovery"] = {"error": f"{type(exc).__name__}: {exc}"}
         if not stop.is_set():
