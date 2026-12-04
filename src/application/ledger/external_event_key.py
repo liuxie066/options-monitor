@@ -1,11 +1,15 @@
 from __future__ import annotations
 
 from contextlib import nullcontext
+import copy
 from typing import Any, Iterable, Mapping
 
+from domain.domain.symbol_identity import resolve_symbol_identity
 from domain.domain.trade_execution import (
     execution_application_conflicts,
+    execution_economic_content,
     require_same_execution as require_same_execution,
+    require_same_execution_content,
     execution_identity_from_input,
 )
 
@@ -122,6 +126,56 @@ def stored_order_identities_by_namespace(
     return by_ns, has_conflict
 
 
+def canonicalize_execution_content_symbol(
+    content: Mapping[str, Any],
+    *,
+    symbol_aliases: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Canonicalize economic.instrument.symbol via trusted aliases without altering other economic fields."""
+    out = copy.deepcopy(dict(content))
+    economic = out.get("economic")
+    if not isinstance(economic, dict):
+        return out
+    instrument = economic.get("instrument")
+    if not isinstance(instrument, dict):
+        return out
+    raw_sym = str(instrument.get("symbol") or "").strip()
+    if not raw_sym:
+        return out
+    inst_market = str(instrument.get("market") or "").strip().upper()
+    identity = resolve_symbol_identity(raw_sym, symbol_aliases=symbol_aliases or None)
+    if identity is not None and identity.canonical:
+        if not inst_market or identity.market == inst_market:
+            instrument["symbol"] = identity.canonical
+    return out
+
+
+def require_same_execution_content_with_aliases(
+    before: Mapping[str, Any],
+    after: Mapping[str, Any],
+    *,
+    symbol_aliases: Mapping[str, Any] | None = None,
+) -> None:
+    """Compare two execution contents, reconciling symbol spellings proven equivalent by trusted aliases."""
+    canonical_before = canonicalize_execution_content_symbol(before, symbol_aliases=symbol_aliases)
+    canonical_after = canonicalize_execution_content_symbol(after, symbol_aliases=symbol_aliases)
+    require_same_execution_content(canonical_before, canonical_after)
+
+
+def require_same_execution_with_aliases(
+    stored: dict[str, Any],
+    incoming: dict[str, Any],
+    *,
+    symbol_aliases: Mapping[str, Any] | None = None,
+) -> None:
+    """Compare stored and incoming executions, allowing trusted-alias equivalence for legacy rows."""
+    if execution_identity_from_input(stored) != execution_identity_from_input(incoming):
+        raise ValueError("trade_execution_identity_conflict")
+    before = execution_economic_content(stored)
+    after = execution_economic_content(incoming)
+    require_same_execution_content_with_aliases(before, after, symbol_aliases=symbol_aliases)
+
+
 def applied_execution_association_conflicts(
     repo: Any,
     execution_id: str,
@@ -149,6 +203,16 @@ def applied_execution_association_conflicts(
     inc_oid = str(incoming.get("external_order_id") or "").strip()
     inc_ns = str(incoming.get("external_order_namespace") or "").strip()
     eff_ns = inc_ns or "futu.order"
+    raw_incoming_order_by_ns = content.get("order_identities_by_namespace")
+    incoming_order_by_ns: dict[str, set[str]] = {}
+    if isinstance(raw_incoming_order_by_ns, Mapping):
+        for ns, vals in raw_incoming_order_by_ns.items():
+            ns_key = str(ns or "").strip()
+            if not ns_key or not vals:
+                continue
+            normalized_vals = {str(v).strip() for v in vals if str(v or "").strip()}
+            if normalized_vals:
+                incoming_order_by_ns[ns_key] = normalized_vals
     for event in rows:
         if not isinstance(event, Mapping):
             continue
@@ -167,6 +231,15 @@ def applied_execution_association_conflicts(
                 conflicts.add("external_order_id")
             if inc_ns and any(ns != inc_ns and vals for ns, vals in by_ns.items()):
                 conflicts.add("external_order_namespace")
+        if incoming_order_by_ns:
+            stored_non_empty = {ns: vals for ns, vals in by_ns.items() if vals}
+            if stored_non_empty:
+                if set(incoming_order_by_ns.keys()) != set(stored_non_empty.keys()):
+                    conflicts.add("external_order_namespace")
+                for ns, inc_vals in incoming_order_by_ns.items():
+                    stored_vals = stored_non_empty.get(ns, set())
+                    if stored_vals and stored_vals != inc_vals:
+                        conflicts.add("external_order_id")
     return sorted(conflicts)
 
 

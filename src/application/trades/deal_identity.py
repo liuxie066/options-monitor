@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import Any, Iterable
+from typing import Any, Iterable, Mapping
 
 from src.application.ledger.api import (
     applied_execution_association_conflicts,
@@ -8,14 +8,15 @@ from src.application.ledger.api import (
     broker_execution_identity,
     execution_event_set_is_complete,
     execution_identity_from_input,
+    require_same_execution_content_with_aliases,
     valid_void_target_event_id,
 )
+from src.application.symbol_aliases import symbol_aliases_from_config
 from src.application.trades.account_mapping import resolve_internal_account
 from domain.domain.trade_account_identity import extract_primary_account_id
 from domain.domain.trade_execution import (
     DEAL_ID_FIELDS,
     canonical_trade_execution_content,
-    require_same_execution_content,
     execution_economic_content,
     execution_source_identity_conflicts,
     ledger_event_economic_fingerprint as ledger_event_economic_fingerprint,
@@ -107,7 +108,11 @@ def completed_ledger_deal_keys(events: Iterable[dict[str, Any]]) -> set[str]:
 
 
 def completed_ledger_execution_events(
-    events: Iterable[dict[str, Any]], deal: Any,
+    events: Iterable[dict[str, Any]],
+    deal: Any,
+    *,
+    symbol_aliases: Mapping[str, Any] | None = None,
+    config: Mapping[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     """Resolve one proven execution to its unchanged, complete legacy event set."""
     execution_id = broker_execution_identity(deal)
@@ -115,6 +120,19 @@ def completed_ledger_execution_events(
         return []
     if execution_source_identity_conflicts(deal.raw_payload, deal.execution_input):
         raise ValueError("trade_execution_identity_conflict")
+    trusted_aliases: dict[str, str] = {}
+    if isinstance(config, Mapping):
+        for raw_key, raw_val in symbol_aliases_from_config(config).items():
+            key = str(raw_key or "").strip().upper()
+            val = str(raw_val or "").strip().upper()
+            if key and val:
+                trusted_aliases[key] = val
+    if isinstance(symbol_aliases, Mapping):
+        for raw_key, raw_val in symbol_aliases.items():
+            key = str(raw_key or "").strip().upper()
+            val = str(raw_val or "").strip().upper()
+            if key and val:
+                trusted_aliases[key] = val
     legacy_key = broker_external_event_key(deal)
     candidates = []
     for event in active_ledger_events(events):
@@ -132,7 +150,11 @@ def completed_ledger_execution_events(
         raise ValueError("trade_execution_applied_association_conflict")
     for event in candidates:
         stored = canonical_trade_execution_content(dict(event.get("raw_payload") or {}))
-        require_same_execution_content(stored, incoming)
+        require_same_execution_content_with_aliases(
+            stored,
+            incoming,
+            symbol_aliases=trusted_aliases or None,
+        )
     if not _completed_ledger_identities(candidates, identity_fn=lambda _event: {execution_id}):
         raise ValueError("trade_execution_split_incomplete")
     for event in candidates:
