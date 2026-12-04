@@ -1,0 +1,661 @@
+{
+  "schema_version": "release_delta_coverage.v2",
+  "target_version": "4.6.84",
+  "base": {
+    "tag": "v4.6.83",
+    "commit": "854a4b1232bd8c9bd159eea4adc78229275bd7fb"
+  },
+  "reviewed_head": "3aec63d94d247d4f6e273a8c55b5ee50bfa9f817",
+  "commits": [
+    {
+      "sha": "b669a7a5251e2454f99f2261628d6e1c5691e0db",
+      "subject": "refactor: retire combo_yield strategy, reports, config defaults, and ledger write paths"
+    },
+    {
+      "sha": "7c2364709a972e8dd268572ce3e1baacfd904d3a",
+      "subject": "Merge pull request #1357 from liuxie066/refactor/retire-combo-yield"
+    },
+    {
+      "sha": "e4702569e9b13e78d71dfdbcca5fd5a9666ad287",
+      "subject": "fix: close DeepReview R1 findings for combo_yield retirement"
+    },
+    {
+      "sha": "a3e772d35e6e5d7e7397b1b96ad0ad37784b4f12",
+      "subject": "test(cli): update adjust-lot dry-run test for retired combo_yield preview rejection"
+    },
+    {
+      "sha": "5345a6498587f60f9ede05465e777e8ccea372ee",
+      "subject": "docs: refresh dependency graph for CLI dry-run regression test"
+    },
+    {
+      "sha": "8b3001615db8ec871132c886ec9bceff887ba96b",
+      "subject": "Merge pull request #1358 from liuxie066/fix/combo-yield-retire-deepreview-r1"
+    },
+    {
+      "sha": "b5c58137560bb46aa5aa31b6a9741ceb4295ab78",
+      "subject": "fix(ledger): close DeepReview R2 combo_yield admission and replay findings"
+    },
+    {
+      "sha": "b652a572f1a66a2036526f236e8b7b14f806ead5",
+      "subject": "fix(ledger): preserve exact persist_trade_event_object public signature"
+    },
+    {
+      "sha": "da68bac14412c400ae8da54337d6554eca08053e",
+      "subject": "fix(ledger): pass normalized adjust admission via ContextVar to preserve writer inventory"
+    },
+    {
+      "sha": "4b4250f1b1742bb2126096d2d6cd143a90e4fc83",
+      "subject": "Merge pull request #1359 from liuxie066/fix/combo-yield-retire-deepreview-r2"
+    },
+    {
+      "sha": "c9fbdeb598632f6164b0ca1388c8275ba296bbd8",
+      "subject": "fix(ledger): close DeepReview R3 combo_yield admission and standard replay findings"
+    },
+    {
+      "sha": "2790bb982632fd680d8ec2f509bcd2f1ab19670a",
+      "subject": "fix(ledger): scope new-write execution_input validation to complete standard payloads"
+    },
+    {
+      "sha": "ad32efeb3799244cb4ec4a47ef9e8769969b6eb7",
+      "subject": "Merge pull request #1360 from liuxie066/fix/combo-yield-retire-deepreview-r3"
+    },
+    {
+      "sha": "04bf59d81ae662ed213f54c7309bd9b65c2baff4",
+      "subject": "fix(ledger): close DeepReview R4 split, source reconciliation, and fee replay findings"
+    },
+    {
+      "sha": "1684c56e4cdb3f59f0c779493fc8ce8cb4eeaee4",
+      "subject": "fix(ledger): keep preflight event history read lazy for non-strategy manual adjusts"
+    },
+    {
+      "sha": "0c55761f07f5ebdf238b85f62f91e771fa35d6ab",
+      "subject": "Merge pull request #1361 from liuxie066/fix/combo-yield-retire-deepreview-r4"
+    },
+    {
+      "sha": "eb3740b0a37fe5547c7ea33c99205963205081b8",
+      "subject": "fix(ledger): close DeepReview R5 split replay, account identity, adjust order, and fee replay findings"
+    },
+    {
+      "sha": "6f4734017ef77bfc5c7151e7090c3fcd92cd72be",
+      "subject": "Merge pull request #1362 from liuxie066/fix/combo-yield-retire-deepreview-r5"
+    },
+    {
+      "sha": "3995384789a62875f2f4592c038fb7e27b9b238f",
+      "subject": "fix(ledger): close DeepReview R6 legacy split, Futu alias, intake replay, time provenance, batch timepoint, combo rebind, and missing-fee findings"
+    },
+    {
+      "sha": "2af74c54444951c803e9dd5150ec7dc8fe02ee55",
+      "subject": "fix(ledger): match close-family terminal events during intake replay verification"
+    },
+    {
+      "sha": "f0edc8267a0a9f906b0a56ecce211e4d51d3550a",
+      "subject": "Merge pull request #1363 from liuxie066/fix/combo-yield-retire-deepreview-r6"
+    },
+    {
+      "sha": "c487338685becb1d29d35a1e831b0836e2fe0932",
+      "subject": "fix(ledger): close DeepReview R7 physical account conflict, auto_intake replay, opend account binding, 800-row adjust perf, and combo relation rules"
+    },
+    {
+      "sha": "45ce667d6b759945ae41660543abe6cef7c4f508",
+      "subject": "fix(ledger): preserve trade_execution_split_incomplete precedence over outer economic check on malformed split metadata"
+    },
+    {
+      "sha": "6d7bd77804da1d846e5c6b3ce24ebfc325a2b788",
+      "subject": "Merge pull request #1364 from liuxie066/fix/combo-yield-retire-deepreview-r7"
+    },
+    {
+      "sha": "4ffbe57f2d1871a815587d71c0872dd799327274",
+      "subject": "fix(ledger): close DeepReview R8 physical account replay, OpenD order binding, O(N) void/batch adjust perf, and combo_yield group redeclare"
+    },
+    {
+      "sha": "35ebbbba5213b759553a2f269d58e13513a933b1",
+      "subject": "Merge pull request #1365 from liuxie066/fix/combo-yield-retire-deepreview-r8"
+    },
+    {
+      "sha": "78e4149f87e3d486fd490487e33005f97e455ad2",
+      "subject": "fix(ledger): close DeepReview R9 account ref conflict, orderless OpenD binding, two-member proof component admission, and per-event combo_yield exemption"
+    },
+    {
+      "sha": "3d1763623bb6988a77ef4fe1a1912ec9310919aa",
+      "subject": "Merge pull request #1369 from liuxie066/fix/combo-yield-retire-deepreview-r9"
+    },
+    {
+      "sha": "c37b579972e08fb2b06e1afab0947202b08cc02d",
+      "subject": "fix(ledger): close DeepReview R10 P2 findings (account ref types, DTO raw execution, OpenD deal binding, manual adjust pre-merge) (#1370)"
+    },
+    {
+      "sha": "b316e1934d5c02a0da95b89480cc915cc59cabd7",
+      "subject": "fix(ledger): close DeepReview R11 P2+P3 findings (DTO nested economics, audited time replay, cross-order deal binding, unprefixed combo snapshot, native account diagnostics)"
+    },
+    {
+      "sha": "d27f7e6be867aeb3a059547288f523910376c02a",
+      "subject": "Merge pull request #1371 from liuxie066/fix/combo-yield-retire-deepreview-r11"
+    },
+    {
+      "sha": "b2515422caeb82b9c1c788b7b29c45e5e90f3bb9",
+      "subject": "fix(ledger): close DeepReview R12 P2 findings (dual standard economics, explicit effect preservation, manual audited time replay, cross-order deal uniqueness, null combo clear)"
+    },
+    {
+      "sha": "85a2286bcc42df1b02f76e6d25473c95a0d73b48",
+      "subject": "fix(ledger): allow unidirectional None->present association enrichment on top-level standard payload"
+    },
+    {
+      "sha": "6e6aabf9d94f0d966a51ce70f63a29472e229f1f",
+      "subject": "Merge pull request #1372 from liuxie066/fix/combo-yield-retire-deepreview-r12"
+    },
+    {
+      "sha": "f8270d615caed9c884881160dccd033cf6b09f9b",
+      "subject": "fix(ledger): close DeepReview R13 P2 findings (partial wrapper classification, quantity aliases, unidirectional late order enrichment, OpenD namespace-scoped deal evidence)"
+    },
+    {
+      "sha": "c972ea4e3c0447d400cbd831fd471c077ba65061",
+      "subject": "Merge pull request #1373 from liuxie066/fix/combo-yield-retire-deepreview-r13"
+    },
+    {
+      "sha": "0f8d42f2ded291c348771545731a731b2d6b7e2b",
+      "subject": "fix(ledger): close DeepReview R14 P2 findings (flat contract aliases, cross-zero child replay, stored orderID alias guard, external-namespace OpenD evidence) (#1374)"
+    },
+    {
+      "sha": "7c501e0c04712af5e90bcaa35d2895a4db1dfceb",
+      "subject": "fix(ledger): close DeepReview R15 P2 findings (display name vs code, standard wrapper aliases, pre-upgrade alias replay, fabricated split guard, shared namespaced order aliases, case-sensitive OpenD namespaces) (#1375)"
+    },
+    {
+      "sha": "016d079f89229567ace15739ea76dd3367b4167d",
+      "subject": "fix(notify): group position risk alerts by symbol and contract"
+    },
+    {
+      "sha": "be91a7398e3d6fbd6368a33707bf4b25a95019d4",
+      "subject": "fix(ledger): close DeepReview R16 P2 findings (canonical nested symbol alias, trusted-config write boundary, raw standard order/alias preview parity, namespaced OpenD order uniqueness) (#1376)"
+    },
+    {
+      "sha": "4de3c86c48754f37e6eac5ef4dcceaa46f5a0a48",
+      "subject": "fix(ledger): close DeepReview R17 P2 findings (legacy alias replay, Inbox alias normalization, readback/recovery trusted config, handled Inbox order/alias conflict check) (#1377)"
+    },
+    {
+      "sha": "a6c388fdaf6417ab76b10ec6bddfed72221904f2",
+      "subject": "chore(merge): sync main for position risk alert grouping"
+    },
+    {
+      "sha": "5d8eddd8b19febc98a89f56a454f1e11215f24e1",
+      "subject": "fix(notify): 合并相同标的持仓风险告警展示 (#1378)"
+    },
+    {
+      "sha": "3aec63d94d247d4f6e273a8c55b5ee50bfa9f817",
+      "subject": "refactor(ledger): slim combo_yield retirement to 8b3001615 + minimal combo admission guards (#1379)"
+    }
+  ],
+  "release_notes": [
+    {
+      "category": "Improvements",
+      "text": "退役 `combo_yield`（`sp_lc` / `cc_lp`）策略的活跃扫描、报告与简报展示、Bot/CLI 引导文案、默认配置物化及账本新写入/配对入口，并补齐精简版防回流准入护栏；提供 Stage-1 配置过渡兼容（容忍静默 `combo_yield: false` / `{enabled: false}` / `trade_intake.combo_reconciliation: off` 并从生成运行时配置剥离）与支持原子双哈希校验的 `om config migrate-switches` 迁移入口，同时完整保留历史账本只读回放、24 文件投影实现指纹、SQLite schema 兼容及现有历史未平仓腿的交割路径。",
+      "commits": [
+        "b669a7a5251e2454f99f2261628d6e1c5691e0db",
+        "7c2364709a972e8dd268572ce3e1baacfd904d3a",
+        "e4702569e9b13e78d71dfdbcca5fd5a9666ad287",
+        "a3e772d35e6e5d7e7397b1b96ad0ad37784b4f12",
+        "8b3001615db8ec871132c886ec9bceff887ba96b",
+        "3aec63d94d247d4f6e273a8c55b5ee50bfa9f817"
+      ]
+    },
+    {
+      "category": "Bug Fixes",
+      "text": "修复 Daily Brief 中同一标的/合约多笔持仓重复展示相同持仓风险告警的问题：卡片与文本统一按账户、市场及标的归组并按 RED 优先排序，同一合约相同风险仅展开一次并去重相同说明、保留不同说明；同步简化 `deep_itm_parity_assignment` 提前指派风险文案（Put 提示核验交割资金，Call 提示核验正股持仓），保持逐 lot 原始记录、触发规则及完整块预算/送达确认契约不变。",
+      "commits": [
+        "016d079f89229567ace15739ea76dd3367b4167d",
+        "5d8eddd8b19febc98a89f56a454f1e11215f24e1"
+      ]
+    }
+  ],
+  "no_release_note": [
+    {
+      "commit": "5345a6498587f60f9ede05465e777e8ccea372ee",
+      "reason": "纯内部依赖图文档刷新：更新 docs/DEPENDENCY_GRAPH.md 以反映 PR #1358 CLI 回归测试导入，不改变运行时行为。"
+    },
+    {
+      "commit": "b5c58137560bb46aa5aa31b6a9741ceb4295ab78",
+      "reason": "中间 DeepReview R2 迭代提交，非 combo_yield 逻辑已由 PR #1379 回退瘦身，保留的最小 combo_yield 防回流护栏已合并归口至 PR #1379 并体现于本版本 Release Note。"
+    },
+    {
+      "commit": "b652a572f1a66a2036526f236e8b7b14f806ead5",
+      "reason": "中间 DeepReview R2 签名保持提交，已由 PR #1379 统一归口至精简基线。"
+    },
+    {
+      "commit": "da68bac14412c400ae8da54337d6554eca08053e",
+      "reason": "中间 DeepReview R2 迭代提交，已由 PR #1379 统一归口至精简基线。"
+    },
+    {
+      "commit": "4b4250f1b1742bb2126096d2d6cd143a90e4fc83",
+      "reason": "中间 DeepReview R2 合并提交（PR #1359），最终保留改动已归口至 PR #1379。"
+    },
+    {
+      "commit": "c9fbdeb598632f6164b0ca1388c8275ba296bbd8",
+      "reason": "中间 DeepReview R3 迭代提交，非 combo_yield 逻辑已由 PR #1379 回退瘦身，保留的最小 combo_yield 防回流护栏已归口至 PR #1379。"
+    },
+    {
+      "commit": "2790bb982632fd680d8ec2f509bcd2f1ab19670a",
+      "reason": "中间 DeepReview R3 迭代提交，已由 PR #1379 回退瘦身并归口。"
+    },
+    {
+      "commit": "ad32efeb3799244cb4ec4a47ef9e8769969b6eb7",
+      "reason": "中间 DeepReview R3 合并提交（PR #1360），最终保留改动已归口至 PR #1379。"
+    },
+    {
+      "commit": "04bf59d81ae662ed213f54c7309bd9b65c2baff4",
+      "reason": "中间 DeepReview R4 迭代提交，非 combo_yield 逻辑已由 PR #1379 回退瘦身，保留的跨步 adjust 护栏已归口至 PR #1379。"
+    },
+    {
+      "commit": "1684c56e4cdb3f59f0c779493fc8ce8cb4eeaee4",
+      "reason": "中间 DeepReview R4 迭代提交，保留的 O(1) 惰性路径已归口至 PR #1379。"
+    },
+    {
+      "commit": "0c55761f07f5ebdf238b85f62f91e771fa35d6ab",
+      "reason": "中间 DeepReview R4 合并提交（PR #1361），最终保留改动已归口至 PR #1379。"
+    },
+    {
+      "commit": "eb3740b0a37fe5547c7ea33c99205963205081b8",
+      "reason": "中间 DeepReview R5 迭代提交，非 combo_yield 逻辑已由 PR #1379 回退瘦身并归口。"
+    },
+    {
+      "commit": "6f4734017ef77bfc5c7151e7090c3fcd92cd72be",
+      "reason": "中间 DeepReview R5 合并提交（PR #1362），最终保留改动已归口至 PR #1379。"
+    },
+    {
+      "commit": "3995384789a62875f2f4592c038fb7e27b9b238f",
+      "reason": "中间 DeepReview R6 迭代提交，非 combo_yield 逻辑已由 PR #1379 回退瘦身，保留的组重绑护栏已归口至 PR #1379。"
+    },
+    {
+      "commit": "2af74c54444951c803e9dd5150ec7dc8fe02ee55",
+      "reason": "中间 DeepReview R6 迭代提交，已由 PR #1379 回退瘦身。"
+    },
+    {
+      "commit": "f0edc8267a0a9f906b0a56ecce211e4d51d3550a",
+      "reason": "中间 DeepReview R6 合并提交（PR #1363），最终保留改动已归口至 PR #1379。"
+    },
+    {
+      "commit": "c487338685becb1d29d35a1e831b0836e2fe0932",
+      "reason": "中间 DeepReview R7 迭代提交，非 combo_yield 逻辑已由 PR #1379 回退瘦身，保留的 combo 关系护栏已归口至 PR #1379。"
+    },
+    {
+      "commit": "45ce667d6b759945ae41660543abe6cef7c4f508",
+      "reason": "中间 DeepReview R7 迭代提交，已由 PR #1379 回退瘦身。"
+    },
+    {
+      "commit": "6d7bd77804da1d846e5c6b3ce24ebfc325a2b788",
+      "reason": "中间 DeepReview R7 合并提交（PR #1364），最终保留改动已归口至 PR #1379。"
+    },
+    {
+      "commit": "4ffbe57f2d1871a815587d71c0872dd799327274",
+      "reason": "中间 DeepReview R8 迭代提交，已由 PR #1379 回退瘦身并归口。"
+    },
+    {
+      "commit": "35ebbbba5213b759553a2f269d58e13513a933b1",
+      "reason": "中间 DeepReview R8 合并提交（PR #1365），最终保留改动已归口至 PR #1379。"
+    },
+    {
+      "commit": "78e4149f87e3d486fd490487e33005f97e455ad2",
+      "reason": "中间 DeepReview R9 迭代提交，已由 PR #1379 回退瘦身。"
+    },
+    {
+      "commit": "3d1763623bb6988a77ef4fe1a1912ec9310919aa",
+      "reason": "中间 DeepReview R9 合并提交（PR #1369），已由 PR #1379 回退瘦身。"
+    },
+    {
+      "commit": "c37b579972e08fb2b06e1afab0947202b08cc02d",
+      "reason": "中间 DeepReview R10 迭代提交（PR #1370），已由 PR #1379 回退瘦身。"
+    },
+    {
+      "commit": "b316e1934d5c02a0da95b89480cc915cc59cabd7",
+      "reason": "中间 DeepReview R11 迭代提交，已由 PR #1379 回退瘦身。"
+    },
+    {
+      "commit": "d27f7e6be867aeb3a059547288f523910376c02a",
+      "reason": "中间 DeepReview R11 合并提交（PR #1371），已由 PR #1379 回退瘦身。"
+    },
+    {
+      "commit": "b2515422caeb82b9c1c788b7b29c45e5e90f3bb9",
+      "reason": "中间 DeepReview R12 迭代提交，已由 PR #1379 回退瘦身。"
+    },
+    {
+      "commit": "85a2286bcc42df1b02f76e6d25473c95a0d73b48",
+      "reason": "中间 DeepReview R12 迭代提交，已由 PR #1379 回退瘦身。"
+    },
+    {
+      "commit": "6e6aabf9d94f0d966a51ce70f63a29472e229f1f",
+      "reason": "中间 DeepReview R12 合并提交（PR #1372），已由 PR #1379 回退瘦身。"
+    },
+    {
+      "commit": "f8270d615caed9c884881160dccd033cf6b09f9b",
+      "reason": "中间 DeepReview R13 迭代提交，已由 PR #1379 回退瘦身。"
+    },
+    {
+      "commit": "c972ea4e3c0447d400cbd831fd471c077ba65061",
+      "reason": "中间 DeepReview R13 合并提交（PR #1373），已由 PR #1379 回退瘦身。"
+    },
+    {
+      "commit": "0f8d42f2ded291c348771545731a731b2d6b7e2b",
+      "reason": "中间 DeepReview R14 迭代提交（PR #1374），已由 PR #1379 回退瘦身。"
+    },
+    {
+      "commit": "7c501e0c04712af5e90bcaa35d2895a4db1dfceb",
+      "reason": "中间 DeepReview R15 迭代提交（PR #1375），已由 PR #1379 回退瘦身。"
+    },
+    {
+      "commit": "be91a7398e3d6fbd6368a33707bf4b25a95019d4",
+      "reason": "中间 DeepReview R16 迭代提交（PR #1376），已由 PR #1379 回退瘦身。"
+    },
+    {
+      "commit": "4de3c86c48754f37e6eac5ef4dcceaa46f5a0a48",
+      "reason": "中间 DeepReview R17 迭代提交（PR #1377），已由 PR #1379 回退瘦身。"
+    },
+    {
+      "commit": "a6c388fdaf6417ab76b10ec6bddfed72221904f2",
+      "reason": "纯分支同步合并提交：将 main 合入 PR #1378 分支以保持基线一致，不引入独立业务改动。"
+    }
+  ],
+  "design_evidence": [
+    {
+      "commit": "b669a7a5251e2454f99f2261628d6e1c5691e0db",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1357",
+        "docs/STRATEGY_ARCHITECTURE.md",
+        "CONFIGS.md"
+      ]
+    },
+    {
+      "commit": "7c2364709a972e8dd268572ce3e1baacfd904d3a",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1357",
+        "docs/STRATEGY_ARCHITECTURE.md"
+      ]
+    },
+    {
+      "commit": "e4702569e9b13e78d71dfdbcca5fd5a9666ad287",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1358"
+      ]
+    },
+    {
+      "commit": "a3e772d35e6e5d7e7397b1b96ad0ad37784b4f12",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1358"
+      ]
+    },
+    {
+      "commit": "5345a6498587f60f9ede05465e777e8ccea372ee",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1358"
+      ]
+    },
+    {
+      "commit": "8b3001615db8ec871132c886ec9bceff887ba96b",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1358"
+      ]
+    },
+    {
+      "commit": "b5c58137560bb46aa5aa31b6a9741ceb4295ab78",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1359",
+        "https://github.com/liuxie066/options-monitor/pull/1379"
+      ]
+    },
+    {
+      "commit": "b652a572f1a66a2036526f236e8b7b14f806ead5",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1359",
+        "https://github.com/liuxie066/options-monitor/pull/1379"
+      ]
+    },
+    {
+      "commit": "da68bac14412c400ae8da54337d6554eca08053e",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1359",
+        "https://github.com/liuxie066/options-monitor/pull/1379"
+      ]
+    },
+    {
+      "commit": "4b4250f1b1742bb2126096d2d6cd143a90e4fc83",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1359",
+        "https://github.com/liuxie066/options-monitor/pull/1379"
+      ]
+    },
+    {
+      "commit": "c9fbdeb598632f6164b0ca1388c8275ba296bbd8",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1360",
+        "https://github.com/liuxie066/options-monitor/pull/1379"
+      ]
+    },
+    {
+      "commit": "2790bb982632fd680d8ec2f509bcd2f1ab19670a",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1360",
+        "https://github.com/liuxie066/options-monitor/pull/1379"
+      ]
+    },
+    {
+      "commit": "ad32efeb3799244cb4ec4a47ef9e8769969b6eb7",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1360",
+        "https://github.com/liuxie066/options-monitor/pull/1379"
+      ]
+    },
+    {
+      "commit": "04bf59d81ae662ed213f54c7309bd9b65c2baff4",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1361",
+        "https://github.com/liuxie066/options-monitor/pull/1379"
+      ]
+    },
+    {
+      "commit": "1684c56e4cdb3f59f0c779493fc8ce8cb4eeaee4",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1361",
+        "https://github.com/liuxie066/options-monitor/pull/1379"
+      ]
+    },
+    {
+      "commit": "0c55761f07f5ebdf238b85f62f91e771fa35d6ab",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1361",
+        "https://github.com/liuxie066/options-monitor/pull/1379"
+      ]
+    },
+    {
+      "commit": "eb3740b0a37fe5547c7ea33c99205963205081b8",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1362",
+        "https://github.com/liuxie066/options-monitor/pull/1379"
+      ]
+    },
+    {
+      "commit": "6f4734017ef77bfc5c7151e7090c3fcd92cd72be",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1362",
+        "https://github.com/liuxie066/options-monitor/pull/1379"
+      ]
+    },
+    {
+      "commit": "3995384789a62875f2f4592c038fb7e27b9b238f",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1363",
+        "https://github.com/liuxie066/options-monitor/pull/1379"
+      ]
+    },
+    {
+      "commit": "2af74c54444951c803e9dd5150ec7dc8fe02ee55",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1363",
+        "https://github.com/liuxie066/options-monitor/pull/1379"
+      ]
+    },
+    {
+      "commit": "f0edc8267a0a9f906b0a56ecce211e4d51d3550a",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1363",
+        "https://github.com/liuxie066/options-monitor/pull/1379"
+      ]
+    },
+    {
+      "commit": "c487338685becb1d29d35a1e831b0836e2fe0932",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1364",
+        "https://github.com/liuxie066/options-monitor/pull/1379"
+      ]
+    },
+    {
+      "commit": "45ce667d6b759945ae41660543abe6cef7c4f508",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1364",
+        "https://github.com/liuxie066/options-monitor/pull/1379"
+      ]
+    },
+    {
+      "commit": "6d7bd77804da1d846e5c6b3ce24ebfc325a2b788",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1364",
+        "https://github.com/liuxie066/options-monitor/pull/1379"
+      ]
+    },
+    {
+      "commit": "4ffbe57f2d1871a815587d71c0872dd799327274",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1365",
+        "https://github.com/liuxie066/options-monitor/pull/1379"
+      ]
+    },
+    {
+      "commit": "35ebbbba5213b759553a2f269d58e13513a933b1",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1365",
+        "https://github.com/liuxie066/options-monitor/pull/1379"
+      ]
+    },
+    {
+      "commit": "78e4149f87e3d486fd490487e33005f97e455ad2",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1369",
+        "https://github.com/liuxie066/options-monitor/pull/1379"
+      ]
+    },
+    {
+      "commit": "3d1763623bb6988a77ef4fe1a1912ec9310919aa",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1369",
+        "https://github.com/liuxie066/options-monitor/pull/1379"
+      ]
+    },
+    {
+      "commit": "c37b579972e08fb2b06e1afab0947202b08cc02d",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1370",
+        "https://github.com/liuxie066/options-monitor/pull/1379"
+      ]
+    },
+    {
+      "commit": "b316e1934d5c02a0da95b89480cc915cc59cabd7",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1371",
+        "https://github.com/liuxie066/options-monitor/pull/1379"
+      ]
+    },
+    {
+      "commit": "d27f7e6be867aeb3a059547288f523910376c02a",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1371",
+        "https://github.com/liuxie066/options-monitor/pull/1379"
+      ]
+    },
+    {
+      "commit": "b2515422caeb82b9c1c788b7b29c45e5e90f3bb9",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1372",
+        "https://github.com/liuxie066/options-monitor/pull/1379"
+      ]
+    },
+    {
+      "commit": "85a2286bcc42df1b02f76e6d25473c95a0d73b48",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1372",
+        "https://github.com/liuxie066/options-monitor/pull/1379"
+      ]
+    },
+    {
+      "commit": "6e6aabf9d94f0d966a51ce70f63a29472e229f1f",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1372",
+        "https://github.com/liuxie066/options-monitor/pull/1379"
+      ]
+    },
+    {
+      "commit": "f8270d615caed9c884881160dccd033cf6b09f9b",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1373",
+        "https://github.com/liuxie066/options-monitor/pull/1379"
+      ]
+    },
+    {
+      "commit": "c972ea4e3c0447d400cbd831fd471c077ba65061",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1373",
+        "https://github.com/liuxie066/options-monitor/pull/1379"
+      ]
+    },
+    {
+      "commit": "0f8d42f2ded291c348771545731a731b2d6b7e2b",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1374",
+        "https://github.com/liuxie066/options-monitor/pull/1379"
+      ]
+    },
+    {
+      "commit": "7c501e0c04712af5e90bcaa35d2895a4db1dfceb",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1375",
+        "https://github.com/liuxie066/options-monitor/pull/1379"
+      ]
+    },
+    {
+      "commit": "016d079f89229567ace15739ea76dd3367b4167d",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1378",
+        "docs/CLOSE_ADVICE_CONTRACT.md"
+      ]
+    },
+    {
+      "commit": "be91a7398e3d6fbd6368a33707bf4b25a95019d4",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1376",
+        "https://github.com/liuxie066/options-monitor/pull/1379"
+      ]
+    },
+    {
+      "commit": "4de3c86c48754f37e6eac5ef4dcceaa46f5a0a48",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1377",
+        "https://github.com/liuxie066/options-monitor/pull/1379"
+      ]
+    },
+    {
+      "commit": "a6c388fdaf6417ab76b10ec6bddfed72221904f2",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1378"
+      ]
+    },
+    {
+      "commit": "5d8eddd8b19febc98a89f56a454f1e11215f24e1",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1378",
+        "docs/CLOSE_ADVICE_CONTRACT.md"
+      ]
+    },
+    {
+      "commit": "3aec63d94d247d4f6e273a8c55b5ee50bfa9f817",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1379",
+        "docs/LEDGER_ARCHITECTURE.md"
+      ]
+    }
+  ]
+}
