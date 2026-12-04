@@ -92,6 +92,7 @@ from src.application.ledger.external_event_key import (
     broker_execution_identity,
     execution_identity_from_input,
     read_execution_event_candidates,
+    stored_order_identities_by_namespace,
 )
 from src.application.ledger.read_only_evidence import (
     read_assigned_stock_query_inputs,
@@ -522,6 +523,7 @@ __all__ = [
     "verify_normalized_execution_replay",
     "futu_compatibility_source_key",
     "applied_execution_association_conflicts",
+    "stored_order_identities_by_namespace",
     "read_execution_event_candidates",
     "read_wheel_activation_windows_read_only",
     "broker_execution_identity",

@@ -13,7 +13,7 @@ Limitations: this captures Python import edges only. It does not see dynamic imp
 ## Summary
 
 - Python files scanned: 1584 (`src`: 632, `domain`: 104, `scripts`: 36, `tests`: 812)
-- Internal import edges: 14347 total, 4656 production/script edges excluding tests
+- Internal import edges: 14369 total, 4658 production/script edges excluding tests
 - Parse errors: 0
 - Boundary guard status: **PASS**
 - Production module cycles: 0
@@ -49,7 +49,7 @@ flowchart LR
   scripts -->|2| tests
   src -->|1| application
   storage -->|1| domain
-  tests -->|7193| application
+  tests -->|7213| application
   tests -->|900| domain
   tests -->|2| domain_services
   tests -->|507| infrastructure
@@ -85,7 +85,7 @@ flowchart LR
 
 | from | to | imports |
 |---|---|---|
-| tests | application | 7193 |
+| tests | application | 7213 |
 | tests | domain | 900 |
 | tests | interfaces | 533 |
 | tests | infrastructure | 507 |
@@ -111,7 +111,7 @@ The full compressed Mermaid graph is in [`docs/dependency_graph.mmd`](dependency
 | src.infrastructure | src.application | 47 |
 | src.application | src.application.ledger | 45 |
 | src.application.research | src.application | 37 |
-| src.application.trades | src.application.ledger | 33 |
+| src.application.trades | src.application.ledger | 34 |
 | domain.domain | domain.domain.ledger | 32 |
 | src.application.positions | src.application | 31 |
 | src.application.ledger | src.application | 30 |
@@ -188,7 +188,7 @@ Package-level cycles are expected to be noisier because many flat `src.applicati
 | src.application.agent_tool_contracts | 152 |
 | domain.domain.symbol_identity | 104 |
 | src.application.payload_helpers | 98 |
-| src.application.ledger.api | 97 |
+| src.application.ledger.api | 98 |
 | src.application.agent_tool_config | 80 |
 | src.application.account_config | 80 |
 | domain.domain.trade_contract_identity | 74 |

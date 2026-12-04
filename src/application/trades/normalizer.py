@@ -43,6 +43,7 @@ from domain.domain.symbol_identity import (
     resolve_symbol_identity,
     symbol_currency,
 )
+from src.application.ledger.api import stored_order_identities_by_namespace
 from src.application.symbol_aliases import symbol_aliases_from_config
 from src.application.trades.field_normalization import (
     normalize_optional_float,
@@ -260,6 +261,46 @@ _FLAT_DEAL_NAMESPACE_KEYS = (
     "external_execution_namespace",
 )
 _FLAT_ORDER_NAMESPACE_KEYS = ("external_order_namespace", "order_id_namespace")
+_DISPLAY_NAME_SYMBOL_KEYS = frozenset({
+    "owner_stock_name",
+    "underlying_stock_name",
+    "owner_name",
+    "stock_name",
+    "name",
+})
+
+
+def _relevant_configured_symbol_aliases(
+    symbol_aliases: Mapping[str, Any] | None,
+    *,
+    target_symbols: tuple[str | None, ...],
+) -> dict[str, str]:
+    if not isinstance(symbol_aliases, Mapping) or not symbol_aliases:
+        return {}
+    canonical_targets = {
+        resolved
+        for raw_target in target_symbols
+        if raw_target not in (None, "")
+        for resolved in [
+            normalize_symbol_candidate(raw_target, symbol_aliases=symbol_aliases)
+            or str(raw_target).strip().upper()
+        ]
+        if resolved
+    }
+    if not canonical_targets:
+        return {}
+    out: dict[str, str] = {}
+    for raw_key, raw_val in symbol_aliases.items():
+        alias_key = str(raw_key or "").strip().upper()
+        if not alias_key or raw_val in (None, ""):
+            continue
+        resolved_val = (
+            normalize_symbol_candidate(raw_val, symbol_aliases=symbol_aliases)
+            or str(raw_val).strip().upper()
+        )
+        if resolved_val in canonical_targets:
+            out[alias_key] = resolved_val
+    return out
 
 
 def _validated_broker_deal_completion_allocation(
@@ -286,7 +327,8 @@ def _validated_broker_deal_completion_allocation(
     if alloc_dec <= 0 or alloc_dec > exp_dec:
         return None
     inst = execution.get("instrument_ref") if isinstance(execution.get("instrument_ref"), Mapping) else {}
-    if str(inst.get("asset_type") or "").strip().lower() == "option" and alloc_dec != alloc_dec.to_integral_value():
+    is_option = str(inst.get("asset_type") or "").strip().lower() == "option"
+    if is_option and alloc_dec != alloc_dec.to_integral_value():
         return None
     split_count = completion.get("split_count")
     if split_count is not None:
@@ -297,6 +339,18 @@ def _validated_broker_deal_completion_allocation(
         if type(split_index) is not int or split_index <= 0:
             return None
         if split_count is not None and split_index > split_count:
+            return None
+    if split_count is not None:
+        if split_count == 1:
+            if alloc_dec != exp_dec:
+                return None
+        else:
+            if alloc_dec >= exp_dec:
+                return None
+            if is_option and (exp_dec - alloc_dec) < Decimal(split_count - 1):
+                return None
+    elif split_index is not None and split_index > 1:
+        if alloc_dec >= exp_dec:
             return None
     return comp_allocated
 
@@ -367,12 +421,20 @@ def _top_level_quantity_alias_conflict(src: Mapping[str, Any], execution: Mappin
     return False
 
 
-def _flat_contract_fields_conflict(src: Mapping[str, Any], execution: Mapping[str, Any]) -> bool:
+def _flat_contract_fields_conflict(
+    src: Mapping[str, Any],
+    execution: Mapping[str, Any],
+    *,
+    symbol_aliases: Mapping[str, Any] | None = None,
+) -> bool:
     """Reconcile all explicit flat contract fields against each other and execution_input.instrument_ref."""
     nested_inst = execution.get("instrument_ref") if isinstance(execution.get("instrument_ref"), Mapping) else {}
     nested_asset_type = str(nested_inst.get("asset_type") or "").strip().lower()
     nested_raw_symbol = str(nested_inst.get("symbol") or "").strip().upper()
-    nested_symbol = normalize_symbol_candidate(nested_raw_symbol) or nested_raw_symbol
+    nested_symbol = (
+        normalize_symbol_candidate(nested_raw_symbol, symbol_aliases=symbol_aliases)
+        or nested_raw_symbol
+    )
     nested_market = str(nested_inst.get("market") or "").strip().upper()
     nested_option_type = str(nested_inst.get("option_type") or "").strip().lower()
     nested_strike = nested_inst.get("strike")
@@ -398,8 +460,12 @@ def _flat_contract_fields_conflict(src: Mapping[str, Any], execution: Mapping[st
 
     def _consume_option_code(raw_code: str, opt_info: Mapping[str, Any]) -> bool:
         parsed_asset_types.add("option")
-        ident = resolve_symbol_identity(raw_code)
-        sym = ident.canonical if ident is not None else normalize_symbol_candidate(opt_info.get("option_code_root"))
+        ident = resolve_symbol_identity(raw_code, symbol_aliases=symbol_aliases)
+        sym = (
+            ident.canonical
+            if ident is not None
+            else normalize_symbol_candidate(opt_info.get("option_code_root"), symbol_aliases=symbol_aliases)
+        )
         if not sym:
             return False
         parsed_symbols.add(sym)
@@ -446,7 +512,7 @@ def _flat_contract_fields_conflict(src: Mapping[str, Any], execution: Mapping[st
                 return True
         else:
             upper = raw_val.strip().upper()
-            ident = resolve_symbol_identity(raw_val)
+            ident = resolve_symbol_identity(raw_val, symbol_aliases=symbol_aliases)
             if ident is not None:
                 parsed_symbols.add(ident.canonical)
                 if upper.startswith(("US.", "HK.", "SH.", "SZ.")) or upper.endswith((".HK", ".US")):
@@ -466,7 +532,7 @@ def _flat_contract_fields_conflict(src: Mapping[str, Any], execution: Mapping[st
                 return True
             continue
         upper = raw_val.strip().upper()
-        ident = resolve_symbol_identity(raw_val)
+        ident = resolve_symbol_identity(raw_val, symbol_aliases=symbol_aliases)
         if ident is not None:
             parsed_symbols.add(ident.canonical)
             if upper.startswith(("US.", "HK.", "SH.", "SZ.")) or upper.endswith((".HK", ".US")):
@@ -591,6 +657,8 @@ def _flat_contract_fields_conflict(src: Mapping[str, Any], execution: Mapping[st
 def _partial_instrument_ref_conflict(
     top_inst: Any,
     nested_inst: Mapping[str, Any],
+    *,
+    symbol_aliases: Mapping[str, Any] | None = None,
 ) -> bool:
     if top_inst in (None, {}):
         return False
@@ -605,14 +673,25 @@ def _partial_instrument_ref_conflict(
             return True
         if nested_inst.get("asset_type") and norm_asset_type != nested_inst.get("asset_type"):
             return True
-    for upper_key in ("symbol", "market"):
-        raw_val = top_inst.get(upper_key)
-        if raw_val in (None, ""):
-            continue
-        if isinstance(raw_val, bool) or not isinstance(raw_val, str):
+    raw_sym = top_inst.get("symbol")
+    if raw_sym not in (None, ""):
+        if isinstance(raw_sym, bool) or not isinstance(raw_sym, str):
             return True
-        norm_val = raw_val.strip().upper()
-        if nested_inst.get(upper_key) and norm_val != nested_inst.get(upper_key):
+        norm_sym = normalize_symbol_candidate(raw_sym, symbol_aliases=symbol_aliases) or raw_sym.strip().upper()
+        nested_raw_sym = nested_inst.get("symbol")
+        if nested_raw_sym:
+            nested_norm_sym = (
+                normalize_symbol_candidate(nested_raw_sym, symbol_aliases=symbol_aliases)
+                or str(nested_raw_sym).strip().upper()
+            )
+            if norm_sym != nested_norm_sym:
+                return True
+    raw_market = top_inst.get("market")
+    if raw_market not in (None, ""):
+        if isinstance(raw_market, bool) or not isinstance(raw_market, str):
+            return True
+        norm_val = raw_market.strip().upper()
+        if nested_inst.get("market") and norm_val != nested_inst.get("market"):
             return True
     raw_ccy = top_inst.get("currency")
     if raw_ccy not in (None, ""):
@@ -687,6 +766,8 @@ def _partial_instrument_ref_conflict(
 def _top_level_standard_execution_errors(
     src: Mapping[str, Any],
     execution: Mapping[str, Any],
+    *,
+    symbol_aliases: Mapping[str, Any] | None = None,
 ) -> list[str]:
     """Reconcile top-level standard execution declarations against nested execution_input."""
     if "execution_input" not in src or src.get("execution_input") is None:
@@ -702,7 +783,7 @@ def _top_level_standard_execution_errors(
 
     nested_order_ns = str(execution.get("external_order_namespace") or "").strip()
     nested_order_id = str(execution.get("external_order_id") or "").strip()
-    nested_deal_ns = str(execution.get("external_id_namespace") or "").strip().lower()
+    nested_deal_ns = str(execution.get("external_id_namespace") or "").strip()
     raw_completion = src.get("broker_deal_completion")
     split_allocated_qty: str | None = None
     if raw_completion not in (None, {}):
@@ -734,6 +815,19 @@ def _top_level_standard_execution_errors(
                 nested_econ.pop("quantity", None)
             else:
                 errors.append("invalid:execution_input:top_level_economic_conflict")
+        if symbol_aliases and top_econ != nested_econ:
+            top_inst = dict(top_econ.get("instrument") or {})
+            nested_inst = dict(nested_econ.get("instrument") or {})
+            top_sym = top_inst.get("symbol")
+            nested_sym = nested_inst.get("symbol")
+            if top_sym and nested_sym and top_sym != nested_sym:
+                top_resolved = normalize_symbol_candidate(top_sym, symbol_aliases=symbol_aliases)
+                nested_resolved = normalize_symbol_candidate(nested_sym, symbol_aliases=symbol_aliases)
+                if top_resolved and top_resolved == nested_resolved:
+                    top_inst["symbol"] = top_resolved
+                    nested_inst["symbol"] = nested_resolved
+                    top_econ["instrument"] = top_inst
+                    nested_econ["instrument"] = nested_inst
         if top_econ != nested_econ:
             errors.append("invalid:execution_input:top_level_economic_conflict")
         # Unidirectional enrichment (missing -> present) is allowed; erasing, swapping,
@@ -765,6 +859,7 @@ def _top_level_standard_execution_errors(
         if "instrument_ref" in src and _partial_instrument_ref_conflict(
             src.get("instrument_ref"),
             execution.get("instrument_ref") if isinstance(execution.get("instrument_ref"), Mapping) else {},
+            symbol_aliases=symbol_aliases,
         ):
             errors.append("invalid:execution_input:top_level_economic_conflict")
 
@@ -834,7 +929,7 @@ def _top_level_standard_execution_errors(
                 if execution.get("data_type") and norm_dtype != str(execution.get("data_type")).strip().lower():
                     errors.append("invalid:execution_input:top_level_economic_conflict")
 
-    if _flat_contract_fields_conflict(src, execution):
+    if _flat_contract_fields_conflict(src, execution, symbol_aliases=symbol_aliases):
         errors.append("invalid:execution_input:top_level_economic_conflict")
 
     top_deal_namespaces: set[str] = set()
@@ -845,7 +940,7 @@ def _top_level_standard_execution_errors(
         if isinstance(raw_ns, bool) or not isinstance(raw_ns, str):
             errors.append("invalid:execution_input:top_level_identity_conflict")
             continue
-        norm_ns = raw_ns.strip().lower()
+        norm_ns = raw_ns.strip()
         if norm_ns:
             top_deal_namespaces.add(norm_ns)
     if len(top_deal_namespaces) > 1 or (
@@ -864,35 +959,34 @@ def _top_level_standard_execution_errors(
         if isinstance(raw_ns, bool) or not isinstance(raw_ns, str):
             errors.append("invalid:execution_input:top_level_economic_conflict")
             continue
-        norm_ns = raw_ns.strip().lower()
+        norm_ns = raw_ns.strip()
         if norm_ns:
             top_order_namespaces.add(norm_ns)
     if len(top_order_namespaces) > 1 or (
-        len(top_order_namespaces) == 1 and next(iter(top_order_namespaces)) != nested_order_ns.lower()
+        len(top_order_namespaces) == 1 and next(iter(top_order_namespaces)) != nested_order_ns
     ):
         errors.append("invalid:execution_input:top_level_economic_conflict")
 
-    if nested_order_ns in {"", "futu.order"}:
-        alias_order_ids: set[str] = set()
-        for alias_key in ("order_id", "orderID"):
-            raw_alias = src.get(alias_key)
-            if raw_alias in (None, ""):
-                continue
-            if isinstance(raw_alias, bool):
-                errors.append("invalid:execution_input:top_level_economic_conflict")
-                continue
-            alias_val = str(raw_alias).strip()
-            if alias_val:
-                alias_order_ids.add(alias_val)
-        if len(alias_order_ids) > 1:
-            errors.append("invalid:execution_input:top_level_economic_conflict")
-        elif len(alias_order_ids) == 1 and nested_order_id and next(iter(alias_order_ids)) != nested_order_id:
+    order_by_ns, order_alias_conflict = stored_order_identities_by_namespace(
+        {**src, "execution_input": execution}
+    )
+    if order_alias_conflict:
+        errors.append("invalid:execution_input:top_level_economic_conflict")
+    elif nested_order_ns and any(ns != nested_order_ns and vals for ns, vals in order_by_ns.items()):
+        errors.append("invalid:execution_input:top_level_economic_conflict")
+    elif nested_order_id:
+        eff_nested_ns = nested_order_ns or "futu.order"
+        if any(val != nested_order_id for val in order_by_ns.get(eff_nested_ns, set())):
             errors.append("invalid:execution_input:top_level_economic_conflict")
 
     return list(dict.fromkeys(errors))
 
 
-def _standard_trade_deal(src: dict[str, Any]) -> NormalizedTradeDeal:
+def _standard_trade_deal(
+    src: dict[str, Any],
+    *,
+    symbol_aliases: Mapping[str, Any] | None = None,
+) -> NormalizedTradeDeal:
     nested_raw = src.get("execution_input")
     execution = normalize_execution_input(
         nested_raw if isinstance(nested_raw, Mapping) else src,
@@ -900,12 +994,35 @@ def _standard_trade_deal(src: dict[str, Any]) -> NormalizedTradeDeal:
     )
     for err in (
         *_standard_account_reference_errors(src, execution),
-        *_top_level_standard_execution_errors(src, execution),
+        *_top_level_standard_execution_errors(src, execution, symbol_aliases=symbol_aliases),
     ):
         if err not in execution["errors"]:
             execution["errors"].append(err)
     account = execution["broker_account_ref"]
     instrument = execution["instrument_ref"]
+    nested_raw_symbol = str(instrument.get("symbol") or "").strip().upper()
+    canonical_inst_symbol = (
+        normalize_symbol_candidate(nested_raw_symbol, symbol_aliases=symbol_aliases)
+        or nested_raw_symbol
+        or None
+    )
+    raw_symbol_fields: dict[str, Any] = {}
+    for sym_key in (*_FLAT_SYMBOL_KEYS, *_FLAT_OPTION_CODE_KEYS):
+        if sym_key in src and src.get(sym_key) not in (None, ""):
+            raw_symbol_fields[sym_key] = src.get(sym_key)
+    top_inst = src.get("instrument_ref")
+    if isinstance(top_inst, Mapping) and top_inst.get("symbol") not in (None, ""):
+        raw_symbol_fields["instrument_ref.symbol"] = top_inst.get("symbol")
+    if nested_raw_symbol:
+        raw_symbol_fields.setdefault("execution_input.instrument_ref.symbol", nested_raw_symbol)
+    resolved_symbol_fields = {
+        key: normalize_symbol_candidate(value, symbol_aliases=symbol_aliases)
+        for key, value in raw_symbol_fields.items()
+    }
+    configured_aliases = _relevant_configured_symbol_aliases(
+        symbol_aliases,
+        target_symbols=(canonical_inst_symbol, nested_raw_symbol),
+    )
     split_allocated_qty = (
         _validated_broker_deal_completion_allocation(src, execution)
         if isinstance(nested_raw, Mapping) and not execution["errors"]
@@ -939,7 +1056,15 @@ def _standard_trade_deal(src: dict[str, Any]) -> NormalizedTradeDeal:
         currency=execution["currency"],
         trade_time_ms=execution_instant_milliseconds(execution["occurred_at_utc"]),
         raw_payload=dict(src),
-        normalization_diagnostics={"execution_input": {"errors": execution["errors"]}},
+        normalization_diagnostics={
+            "symbol": {
+                "canonical": canonical_inst_symbol,
+                "raw_fields": raw_symbol_fields,
+                "resolved_fields": resolved_symbol_fields,
+                "configured_aliases": configured_aliases,
+            },
+            "execution_input": {"errors": execution["errors"]},
+        },
         asset_type=instrument.get("asset_type"),
         execution_input=execution,
     )
@@ -959,8 +1084,9 @@ def normalize_trade_deal(
     allow_opend_refresh: bool = True,
 ) -> NormalizedTradeDeal:
     src = payload if isinstance(payload, dict) else {}
+    symbol_aliases = symbol_aliases_from_config(config)
     if _is_standard_execution(src):
-        deal = _standard_trade_deal(src)
+        deal = _standard_trade_deal(src, symbol_aliases=symbol_aliases)
         if futu_account_mapping is not None:
             mapped = resolve_internal_account(deal.futu_account_id, futu_account_mapping)
             if not mapped or (deal.internal_account and deal.internal_account != mapped):
@@ -973,7 +1099,6 @@ def normalize_trade_deal(
     futu_account_id = extract_primary_account_id(src)
     option_code_info = _parse_futu_option_code(_pick(src, "code", "stock_code", "symbol"))
     asset_type = _futu_asset_type(src, option_code_info)
-    symbol_aliases = symbol_aliases_from_config(config)
     raw_symbol_fields = {
         key: src.get(key)
         for key in _SYMBOL_KEYS
@@ -1063,18 +1188,50 @@ def normalize_trade_deal(
     execution = _futu_execution_input(
         {**src, "multiplier": multiplier} if raw_multiplier is None and multiplier is not None else src
     )
-    resolved_symbol_values = {value for value in resolved_symbol_fields.values() if value}
+    explicit_symbol_values = {
+        value
+        for key, value in resolved_symbol_fields.items()
+        if value and key not in _DISPLAY_NAME_SYMBOL_KEYS
+    }
+    display_symbol_values = {
+        value
+        for key, value in resolved_symbol_fields.items()
+        if value and key in _DISPLAY_NAME_SYMBOL_KEYS
+    }
     option_code_symbol = normalize_symbol_candidate(
         option_code_info.get("option_code_root"), symbol_aliases=symbol_aliases
     )
-    if len(resolved_symbol_values) > 1 or (
-        option_code_symbol and resolved_symbol_values and resolved_symbol_values != {option_code_symbol}
-    ):
+    has_symbol_conflict = False
+    if explicit_symbol_values or option_code_symbol:
+        if len(explicit_symbol_values) > 1 or (
+            option_code_symbol and explicit_symbol_values and explicit_symbol_values != {option_code_symbol}
+        ):
+            has_symbol_conflict = True
+    elif len(display_symbol_values) > 1:
+        has_symbol_conflict = True
+    if has_symbol_conflict:
+        execution["errors"].append("invalid:execution_input:top_level_economic_conflict")
+    elif symbol and isinstance(execution.get("instrument_ref"), dict):
+        exec_inst_symbol = str(execution["instrument_ref"].get("symbol") or "").strip().upper()
+        if (
+            exec_inst_symbol
+            and exec_inst_symbol != symbol
+            and normalize_symbol_candidate(exec_inst_symbol, symbol_aliases=symbol_aliases) == symbol
+        ):
+            execution["instrument_ref"]["symbol"] = symbol
+    _futu_order_by_ns, _futu_order_conflict = stored_order_identities_by_namespace(
+        {**src, "execution_input": execution}
+    )
+    if _futu_order_conflict and "invalid:execution_input:top_level_economic_conflict" not in execution["errors"]:
         execution["errors"].append("invalid:execution_input:top_level_economic_conflict")
     for err in _standard_account_reference_errors(src, execution):
         if err not in execution["errors"]:
             execution["errors"].append(err)
 
+    configured_aliases = _relevant_configured_symbol_aliases(
+        symbol_aliases,
+        target_symbols=(symbol,),
+    )
     return NormalizedTradeDeal(
         broker="富途",
         futu_account_id=futu_account_id,
@@ -1102,6 +1259,7 @@ def normalize_trade_deal(
                 "raw_fields": raw_symbol_fields,
                 "resolved_fields": resolved_symbol_fields,
                 "option_code": option_code_info,
+                "configured_aliases": configured_aliases,
             },
             "multiplier_resolution": multiplier_diagnostics,
             "execution_input": {"errors": execution["errors"]},

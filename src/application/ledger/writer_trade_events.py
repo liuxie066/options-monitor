@@ -153,6 +153,94 @@ _INCOMING_NORMALIZED_RAW_PAYLOADS: ContextVar[Mapping[str, Mapping[str, Any]] | 
     "_INCOMING_NORMALIZED_RAW_PAYLOADS",
     default=None,
 )
+_INCOMING_TRUSTED_SYMBOL_ALIASES: ContextVar[Mapping[str, Mapping[str, str]] | None] = ContextVar(
+    "_INCOMING_TRUSTED_SYMBOL_ALIASES",
+    default=None,
+)
+
+
+def _trusted_symbol_aliases_from_deal(deal: Any) -> dict[str, str]:
+    """Extract normalizer-validated symbol aliases (configured + resolved) for the current deal."""
+    diagnostics = getattr(deal, "normalization_diagnostics", {}) or {}
+    symbol_diagnostics = diagnostics.get("symbol") if isinstance(diagnostics, Mapping) else None
+    if not isinstance(symbol_diagnostics, Mapping):
+        return {}
+    out: dict[str, str] = {}
+    configured = symbol_diagnostics.get("configured_aliases")
+    if isinstance(configured, Mapping):
+        for raw_key, raw_val in configured.items():
+            alias_key = str(raw_key or "").strip().upper()
+            alias_val = str(raw_val or "").strip().upper()
+            if alias_key and alias_val:
+                out[alias_key] = alias_val
+    canonical_target = str(
+        symbol_diagnostics.get("canonical")
+        or canonical_symbol(getattr(deal, "symbol", "") or "", symbol_aliases=out or None)
+        or getattr(deal, "symbol", "")
+        or ""
+    ).strip().upper()
+    raw_symbol_fields = (
+        symbol_diagnostics.get("raw_fields")
+        if isinstance(symbol_diagnostics.get("raw_fields"), Mapping)
+        else {}
+    )
+    resolved_symbol_fields = (
+        symbol_diagnostics.get("resolved_fields")
+        if isinstance(symbol_diagnostics.get("resolved_fields"), Mapping)
+        else {}
+    )
+    for field_name, raw_value in raw_symbol_fields.items():
+        resolved_value = resolved_symbol_fields.get(field_name)
+        if raw_value in (None, "") or resolved_value in (None, ""):
+            continue
+        raw_upper = str(raw_value).strip().upper()
+        resolved_upper = str(resolved_value).strip().upper()
+        if raw_upper and resolved_upper and (not canonical_target or resolved_upper == canonical_target):
+            out[raw_upper] = resolved_upper
+    return out
+
+
+def _persisted_symbol_aliases_from_deal(deal: Any) -> dict[str, str]:
+    """Extract only the payload's validated symbol spellings to persist in raw_payload."""
+    diagnostics = getattr(deal, "normalization_diagnostics", {}) or {}
+    symbol_diagnostics = diagnostics.get("symbol") if isinstance(diagnostics, Mapping) else None
+    if not isinstance(symbol_diagnostics, Mapping):
+        return {}
+    configured = (
+        symbol_diagnostics.get("configured_aliases")
+        if isinstance(symbol_diagnostics.get("configured_aliases"), Mapping)
+        else {}
+    )
+    canonical_target = str(
+        symbol_diagnostics.get("canonical")
+        or canonical_symbol(getattr(deal, "symbol", "") or "", symbol_aliases=configured or None)
+        or getattr(deal, "symbol", "")
+        or ""
+    ).strip().upper()
+    raw_symbol_fields = (
+        symbol_diagnostics.get("raw_fields")
+        if isinstance(symbol_diagnostics.get("raw_fields"), Mapping)
+        else {}
+    )
+    resolved_symbol_fields = (
+        symbol_diagnostics.get("resolved_fields")
+        if isinstance(symbol_diagnostics.get("resolved_fields"), Mapping)
+        else {}
+    )
+    aliases: dict[str, str] = {}
+    for field_name, raw_value in raw_symbol_fields.items():
+        resolved_value = resolved_symbol_fields.get(field_name)
+        if raw_value in (None, "") or resolved_value in (None, ""):
+            continue
+        raw_upper = str(raw_value).strip().upper()
+        resolved_upper = str(resolved_value).strip().upper()
+        if not raw_upper or not resolved_upper:
+            continue
+        if canonical_target and resolved_upper != canonical_target:
+            continue
+        if canonical_symbol(raw_upper) != resolved_upper:
+            aliases[raw_upper] = resolved_upper
+    return aliases
 
 
 _ADJUST_STRATEGY_TOUCH_KEYS = frozenset(
@@ -2044,6 +2132,7 @@ def _assert_outer_event_matches_execution(
     execution: Mapping[str, Any],
     *,
     persisted: bool = False,
+    trusted_symbol_aliases: Mapping[str, str] | None = None,
 ) -> None:
     """Ensure outer event economic fields agree with embedded execution_input (and split allocations)."""
     normalized = (
@@ -2176,22 +2265,24 @@ def _assert_outer_event_matches_execution(
         raise ValueError("trade_execution_identity_conflict")
 
     raw_ext_order_id = str(raw_payload.get("external_order_id") or "").strip()
-    outer_order_ids = {
-        text
-        for val in (
-            getattr(event, "order_id", None),
-            raw_payload.get("order_id"),
-            raw_payload.get("orderID"),
-            raw_ext_order_id,
-        )
-        for text in [str(val or "").strip()]
-        if text
-    }
+    outer_order_by_ns, outer_order_conflict = stored_order_identities_by_namespace(
+        {
+            "order_id": getattr(event, "order_id", None),
+            "raw_payload": raw_payload,
+            "execution_input": normalized,
+        }
+    )
+    if outer_order_conflict:
+        raise ValueError("trade_execution_economic_conflict")
+    if exec_order_ns and any(ns != exec_order_ns and vals for ns, vals in outer_order_by_ns.items()):
+        raise ValueError("trade_execution_identity_conflict")
     if exec_order_id:
-        if any(val != exec_order_id for val in outer_order_ids):
+        eff_exec_order_ns = exec_order_ns or "futu.order"
+        if any(val != exec_order_id for val in outer_order_by_ns.get(eff_exec_order_ns, set())):
             raise ValueError("trade_execution_economic_conflict")
     else:
-        if raw_ext_order_id or len(outer_order_ids) > 1:
+        non_empty_outer_order_ns = [vals for vals in outer_order_by_ns.values() if vals]
+        if raw_ext_order_id or len(non_empty_outer_order_ns) > 1 or any(len(vals) > 1 for vals in non_empty_outer_order_ns):
             raise ValueError("trade_execution_economic_conflict")
 
     if exec_time_ms is not None:
@@ -2223,12 +2314,11 @@ def _assert_outer_event_matches_execution(
 
     completion = raw_payload.get("broker_deal_completion")
     if isinstance(completion, Mapping) and completion:
-        expected_contracts = _safe_finite_decimal(completion.get("expected_contracts"))
-        allocated_contracts = _safe_finite_decimal(completion.get("allocated_contracts"))
-        if (
-            expected_contracts != exec_quantity
-            or allocated_contracts != outer_contracts
-            or outer_contracts > exec_quantity
+        if not _is_legal_split_quantity_allocation(
+            raw_payload,
+            expected_qty=str(exec_quantity),
+            allocated_qty=str(outer_contracts),
+            asset_type=exec_asset_type,
         ):
             raise ValueError("trade_execution_economic_conflict")
     elif outer_contracts != exec_quantity:
@@ -2263,11 +2353,19 @@ def _assert_outer_event_matches_execution(
             and outer_multiplier != exec_multiplier
         ):
             raise ValueError("trade_execution_economic_conflict")
+    effective_trusted_aliases = trusted_symbol_aliases
+    if effective_trusted_aliases is None:
+        ctx_aliases = _INCOMING_TRUSTED_SYMBOL_ALIASES.get()
+        if isinstance(ctx_aliases, Mapping):
+            event_id_key = str(getattr(event, "event_id", "") or "")
+            if event_id_key and isinstance(ctx_aliases.get(event_id_key), Mapping):
+                effective_trusted_aliases = ctx_aliases[event_id_key]
     _assert_top_level_standard_execution_matches(
         raw_payload,
         normalized,
         outer_effect=outer_effect,
         persisted=bool(persisted),
+        trusted_symbol_aliases=effective_trusted_aliases,
     )
 
 
@@ -2791,16 +2889,35 @@ def _verify_standard_execution_replay_rows(
         raise ValueError("trade_execution_split_incomplete")
     if sum(Decimal(str(row["contracts"])) for row in existing_rows) != Decimal(execution["quantity"]):
         raise ValueError("trade_execution_split_incomplete")
+    replay_trusted_aliases: dict[str, str] = {}
+    ctx_aliases = _INCOMING_TRUSTED_SYMBOL_ALIASES.get()
+    if isinstance(ctx_aliases, Mapping):
+        for raw_key, raw_val in (ctx_aliases.get(event.event_id) or {}).items():
+            if raw_key and raw_val:
+                replay_trusted_aliases[str(raw_key).strip().upper()] = str(raw_val).strip().upper()
+    incoming_persisted_aliases = raw_payload.get("_normalized_symbol_aliases")
+    if isinstance(incoming_persisted_aliases, Mapping):
+        for raw_key, raw_val in incoming_persisted_aliases.items():
+            if raw_key and raw_val:
+                replay_trusted_aliases.setdefault(
+                    str(raw_key).strip().upper(),
+                    str(raw_val).strip().upper(),
+                )
     for row in existing_rows:
         stored = (row.get("raw_payload") or {}).get("execution_input")
         if isinstance(stored, dict):
-            _assert_outer_event_matches_execution(_canonical_storage_event(row), stored, persisted=True)
+            _assert_outer_event_matches_execution(
+                _canonical_storage_event(row),
+                stored,
+                persisted=True,
+                trusted_symbol_aliases=replay_trusted_aliases or None,
+            )
     inc_order_by_ns, inc_order_conflict = stored_order_identities_by_namespace(
         {"order_id": getattr(event, "order_id", None), "raw_payload": raw_payload}
     )
     if inc_order_conflict:
         raise ValueError("trade_execution_economic_conflict")
-    inc_exec_order_ns = str(execution.get("external_order_namespace") or "").strip().lower()
+    inc_exec_order_ns = str(execution.get("external_order_namespace") or "").strip()
     for row in existing_rows:
         stored_order_by_ns, stored_order_conflict = stored_order_identities_by_namespace(row)
         if stored_order_conflict:
@@ -2826,6 +2943,19 @@ def _verify_standard_execution_replay_rows(
     )
     incoming_comp = raw_payload.get("broker_deal_completion")
     child = bool(incoming_comp)
+    exec_inst = execution.get("instrument_ref") if isinstance(execution.get("instrument_ref"), Mapping) else {}
+    exec_asset_type = normalize_asset_type(exec_inst.get("asset_type")) or "option"
+    if child:
+        if not _is_legal_split_quantity_allocation(
+            raw_payload,
+            expected_qty=str(execution["quantity"]),
+            allocated_qty=str(event.contracts),
+            asset_type=exec_asset_type,
+        ):
+            raise ValueError("trade_execution_economic_conflict")
+        inc_split_count = incoming_comp.get("split_count") if isinstance(incoming_comp, Mapping) else None
+        if inc_split_count is not None and inc_split_count != len(existing_rows):
+            raise ValueError("trade_execution_economic_conflict")
 
     def _completion_matches(left: Any, right: Any) -> bool:
         if not isinstance(left, Mapping) or not isinstance(right, Mapping):
@@ -2837,7 +2967,39 @@ def _verify_standard_execution_replay_rows(
         for key in ("split_count", "split_index"):
             if left.get(key) is not None and right.get(key) is not None and left.get(key) != right.get(key):
                 return False
+        left_deal = str(left.get("source_deal_id") or "").strip()
+        right_deal = str(right.get("source_deal_id") or "").strip()
+        if left_deal and right_deal and left_deal != right_deal:
+            return False
         return True
+
+    def _row_matches_incoming_completion(row: Mapping[str, Any]) -> bool:
+        row_eid = str(row.get("event_id") or "")
+        id_matches = row_eid == str(event.event_id) or (
+            event_type == "close" and row_eid.startswith(f"{event.event_id}:")
+        )
+        if not id_matches:
+            return False
+        row_raw = row.get("raw_payload") if isinstance(row.get("raw_payload"), Mapping) else {}
+        stored_comp = row_raw.get("broker_deal_completion")
+        if isinstance(stored_comp, Mapping) and stored_comp:
+            return _completion_matches(incoming_comp, stored_comp)
+        # Historical split close compatibility: allow matching stored close_target_resolution allocations,
+        # but never let matching event_id substitute for split proof on an unsplit stored row.
+        stored_res = row_raw.get("close_target_resolution")
+        if isinstance(stored_res, Mapping) and stored_res:
+            inc_sc = incoming_comp.get("split_count") if isinstance(incoming_comp, Mapping) else None
+            inc_si = incoming_comp.get("split_index") if isinstance(incoming_comp, Mapping) else None
+            if inc_sc is not None and inc_sc != len(existing_rows):
+                return False
+            if inc_si is not None and (type(inc_si) is not int or inc_si <= 0 or inc_si > len(existing_rows)):
+                return False
+            if Decimal(str(row["contracts"])) != Decimal(str(event.contracts)):
+                return False
+            if len(existing_rows) > 1 and not target and row_eid != str(event.event_id):
+                return False
+            return True
+        return False
 
     if allow_unscoped_effect_replay and not child and not target:
         matching = list(existing_rows)
@@ -2852,23 +3014,12 @@ def _verify_standard_execution_replay_rows(
             for row in existing_rows
             if row.get("event_type") in allowed_event_types
             and (not target or str(row.get("target_lot_id") or "") == target)
-            and (
-                not child
-                or str(row.get("event_id") or "") == str(event.event_id)
-                or (
-                    event_type == "close"
-                    and str(row.get("event_id") or "").startswith(f"{event.event_id}:")
-                    and _completion_matches(
-                        incoming_comp,
-                        (row.get("raw_payload") or {}).get("broker_deal_completion"),
-                    )
-                )
-            )
+            and (not child or _row_matches_incoming_completion(row))
         ]
         if not child and not target and len(matching) != len(existing_rows):
             raise ValueError("trade_execution_target_conflict")
     if not matching:
-        raise ValueError("trade_execution_target_conflict")
+        raise ValueError("trade_execution_economic_conflict" if child else "trade_execution_target_conflict")
     if child:
         stored_comp = (matching[0].get("raw_payload") or {}).get("broker_deal_completion")
         if (
@@ -2928,6 +3079,7 @@ def verify_normalized_execution_replay(
         if ext_order_id and not str(raw_input.get("order_id") or "").strip():
             probe_deal = SimpleNamespace(**{**vars(probe_deal), "order_id": ext_order_id})
     incoming_event = _trade_event_from_normalized_deal(probe_deal)
+    trusted_aliases = _trusted_symbol_aliases_from_deal(probe_deal)
 
     standard_rows = [
         row
@@ -2937,14 +3089,20 @@ def verify_normalized_execution_replay(
     if standard_rows:
         if len(standard_rows) != len(rows):
             raise ValueError("legacy_execution_evidence_required")
-        _verify_standard_execution_replay_rows(
-            incoming_event,
-            rows,
-            ledger_rows=all_ledger_rows,
-            incoming_raw_input=raw_input,
-            allow_unscoped_effect_replay=not bool(incoming_effect),
-            allow_close_family_replay=True,
+        alias_token = _INCOMING_TRUSTED_SYMBOL_ALIASES.set(
+            {incoming_event.event_id: trusted_aliases} if trusted_aliases else {}
         )
+        try:
+            _verify_standard_execution_replay_rows(
+                incoming_event,
+                rows,
+                ledger_rows=all_ledger_rows,
+                incoming_raw_input=raw_input,
+                allow_unscoped_effect_replay=not bool(incoming_effect),
+                allow_close_family_replay=True,
+            )
+        finally:
+            _INCOMING_TRUSTED_SYMBOL_ALIASES.reset(alias_token)
         return rows
 
     voided = {valid_void_target_event_id(row) for row in all_ledger_rows}
@@ -2981,13 +3139,20 @@ def verify_existing_normalized_open_replay(
     existing_dict = dict(existing)
     raw_input = dict(getattr(deal, "raw_payload", {}) or {})
     incoming_event = _canonical_storage_event(_trade_event_from_normalized_deal(deal))
+    trusted_aliases = _trusted_symbol_aliases_from_deal(deal)
     if broker_execution_identity(deal):
-        matching = _verify_standard_execution_replay_rows(
-            incoming_event,
-            [existing_dict],
-            ledger_rows=[existing_dict],
-            incoming_raw_input=raw_input,
+        alias_token = _INCOMING_TRUSTED_SYMBOL_ALIASES.set(
+            {incoming_event.event_id: trusted_aliases} if trusted_aliases else {}
         )
+        try:
+            matching = _verify_standard_execution_replay_rows(
+                incoming_event,
+                [existing_dict],
+                ledger_rows=[existing_dict],
+                incoming_raw_input=raw_input,
+            )
+        finally:
+            _INCOMING_TRUSTED_SYMBOL_ALIASES.reset(alias_token)
         return _canonical_storage_event(matching[0])
     incoming_event = _event_with_existing_historical_combo_attribution(
         incoming_event,
@@ -3017,6 +3182,7 @@ def _verify_existing_normalized_open_replay_in_repo(
     """Verify an existing open replay against repository state without mutating storage."""
     raw_input = dict(getattr(deal, "raw_payload", {}) or {})
     incoming_event = _canonical_storage_event(_trade_event_from_normalized_deal(deal))
+    trusted_aliases = _trusted_symbol_aliases_from_deal(deal)
     candidate = getattr(repo, "primary_repo", repo)
     execution_id = broker_execution_identity(deal)
     if execution_id:
@@ -3029,12 +3195,18 @@ def _verify_existing_normalized_open_replay_in_repo(
         ]
         if not existing_rows:
             return None
-        matching = _verify_standard_execution_replay_rows(
-            incoming_event,
-            existing_rows,
-            ledger_rows=ledger_rows,
-            incoming_raw_input=raw_input,
+        alias_token = _INCOMING_TRUSTED_SYMBOL_ALIASES.set(
+            {incoming_event.event_id: trusted_aliases} if trusted_aliases else {}
         )
+        try:
+            matching = _verify_standard_execution_replay_rows(
+                incoming_event,
+                existing_rows,
+                ledger_rows=ledger_rows,
+                incoming_raw_input=raw_input,
+            )
+        finally:
+            _INCOMING_TRUSTED_SYMBOL_ALIASES.reset(alias_token)
         execution = (incoming_event.raw_payload or {}).get("execution_input") or {}
         needs_enrichment = _execution_needs_order_identity_enrichment(existing_rows, execution)
         return _canonical_storage_event(matching[0]), needs_enrichment
@@ -3157,11 +3329,16 @@ def _normal_close_notification_intent(
 def persist_trade_event(repo: Any, deal: Any) -> LedgerWriteResult:
     raw_input = dict(getattr(deal, "raw_payload", {}) or {})
     event = _trade_event_from_normalized_deal(deal)
+    trusted_aliases = _trusted_symbol_aliases_from_deal(deal)
     admission_token = _ENFORCE_RETIRED_COMBO_ADJUST_ADMISSION.set(True)
     raw_token = _INCOMING_NORMALIZED_RAW_PAYLOADS.set({event.event_id: raw_input})
+    alias_token = _INCOMING_TRUSTED_SYMBOL_ALIASES.set(
+        {event.event_id: trusted_aliases} if trusted_aliases else {}
+    )
     try:
         return persist_trade_event_object(repo, event)
     finally:
+        _INCOMING_TRUSTED_SYMBOL_ALIASES.reset(alias_token)
         _INCOMING_NORMALIZED_RAW_PAYLOADS.reset(raw_token)
         _ENFORCE_RETIRED_COMBO_ADJUST_ADMISSION.reset(admission_token)
 
@@ -3177,11 +3354,18 @@ def persist_normalized_trade_events_atomically(
         event.event_id: raw_input
         for event, raw_input in zip(events, raw_inputs, strict=True)
     }
+    aliases_by_event_id = {
+        event.event_id: aliases
+        for event, deal in zip(events, deals, strict=True)
+        if (aliases := _trusted_symbol_aliases_from_deal(deal))
+    }
     admission_token = _ENFORCE_RETIRED_COMBO_ADJUST_ADMISSION.set(True)
     raw_token = _INCOMING_NORMALIZED_RAW_PAYLOADS.set(raw_by_event_id)
+    alias_token = _INCOMING_TRUSTED_SYMBOL_ALIASES.set(aliases_by_event_id)
     try:
         return persist_trade_event_objects_atomically(repo, events)
     finally:
+        _INCOMING_TRUSTED_SYMBOL_ALIASES.reset(alias_token)
         _INCOMING_NORMALIZED_RAW_PAYLOADS.reset(raw_token)
         _ENFORCE_RETIRED_COMBO_ADJUST_ADMISSION.reset(admission_token)
 
@@ -3561,7 +3745,7 @@ def _enrich_execution_order_identity(
         before_json = str(stored["event_json"])
         after = json.loads(before_json)
         after_order_by_ns, after_order_conflict = stored_order_identities_by_namespace(after)
-        target_order_ns = str(namespace).strip().lower()
+        target_order_ns = str(namespace).strip()
         target_order_id = str(order_id).strip()
         if (
             after_order_conflict
@@ -3669,10 +3853,16 @@ def reconcile_normalized_execution_order_identity(repo: Any, deal: Any) -> list[
         if (not execution_event_set_is_complete(rows)
                 or sum(Decimal(str(row["contracts"])) for row in rows) != Decimal(execution["quantity"])):
             raise ValueError("trade_execution_split_incomplete")
+        reconcile_trusted_aliases = _trusted_symbol_aliases_from_deal(deal) or None
         for row in rows:
             stored = (row.get("raw_payload") or {}).get("execution_input")
             if isinstance(stored, dict):
-                _assert_outer_event_matches_execution(_canonical_storage_event(row), stored, persisted=True)
+                _assert_outer_event_matches_execution(
+                    _canonical_storage_event(row),
+                    stored,
+                    persisted=True,
+                    trusted_symbol_aliases=reconcile_trusted_aliases,
+                )
         incoming_effect = normalize_position_effect(getattr(deal, "position_effect", None)) or ""
         probe_deal = deal if incoming_effect else replace(deal, position_effect="open")
         _assert_standard_execution_replay_fee_matches(
@@ -4040,6 +4230,8 @@ def _assert_top_level_economic_aliases_match(
 def _assert_partial_instrument_ref_matches(
     top_inst: Any,
     nested_inst: Mapping[str, Any],
+    *,
+    trusted_symbol_aliases: Mapping[str, str] | None = None,
 ) -> None:
     if top_inst in (None, {}):
         return
@@ -4054,14 +4246,31 @@ def _assert_partial_instrument_ref_matches(
             nested_inst.get("asset_type") and norm_asset_type != nested_inst.get("asset_type")
         ):
             raise ValueError("trade_execution_economic_conflict")
-    for upper_key in ("symbol", "market"):
-        raw_val = top_inst.get(upper_key)
-        if raw_val in (None, ""):
-            continue
-        if isinstance(raw_val, bool) or not isinstance(raw_val, str):
+    raw_sym = top_inst.get("symbol")
+    if raw_sym not in (None, ""):
+        if isinstance(raw_sym, bool) or not isinstance(raw_sym, str):
             raise ValueError("trade_execution_economic_conflict")
-        norm_val = raw_val.strip().upper()
-        if nested_inst.get(upper_key) and norm_val != nested_inst.get(upper_key):
+        aliases = trusted_symbol_aliases or None
+        norm_sym = (
+            canonical_symbol(raw_sym, symbol_aliases=aliases)
+            or canonical_contract_symbol(raw_sym)
+            or raw_sym.strip().upper()
+        )
+        nested_raw_sym = nested_inst.get("symbol")
+        if nested_raw_sym:
+            nested_norm_sym = (
+                canonical_symbol(nested_raw_sym, symbol_aliases=aliases)
+                or canonical_contract_symbol(nested_raw_sym)
+                or str(nested_raw_sym).strip().upper()
+            )
+            if norm_sym != nested_norm_sym:
+                raise ValueError("trade_execution_economic_conflict")
+    raw_market = top_inst.get("market")
+    if raw_market not in (None, ""):
+        if isinstance(raw_market, bool) or not isinstance(raw_market, str):
+            raise ValueError("trade_execution_economic_conflict")
+        norm_val = raw_market.strip().upper()
+        if nested_inst.get("market") and norm_val != nested_inst.get("market"):
             raise ValueError("trade_execution_economic_conflict")
     raw_ccy = top_inst.get("currency")
     if raw_ccy not in (None, ""):
@@ -4140,6 +4349,7 @@ def _is_legal_split_quantity_allocation(
     *,
     expected_qty: str | None,
     allocated_qty: str | None,
+    asset_type: str = "option",
 ) -> bool:
     if not expected_qty or not allocated_qty:
         return False
@@ -4150,14 +4360,41 @@ def _is_legal_split_quantity_allocation(
     alloc_dec = _safe_finite_decimal(allocated_qty)
     comp_exp = _safe_finite_decimal(completion.get("expected_contracts"))
     comp_alloc = _safe_finite_decimal(completion.get("allocated_contracts"))
-    return (
+    if not (
         exp_dec is not None
         and alloc_dec is not None
         and comp_exp == exp_dec
         and comp_alloc == alloc_dec
         and alloc_dec > 0
         and alloc_dec <= exp_dec
-    )
+    ):
+        return False
+    is_option = str(asset_type or "option").strip().lower() == "option"
+    if is_option and alloc_dec != alloc_dec.to_integral_value():
+        return False
+    split_count = completion.get("split_count")
+    if split_count is not None:
+        if type(split_count) is not int or split_count <= 0:
+            return False
+    split_index = completion.get("split_index")
+    if split_index is not None:
+        if type(split_index) is not int or split_index <= 0:
+            return False
+        if split_count is not None and split_index > split_count:
+            return False
+    if split_count is not None:
+        if split_count == 1:
+            if alloc_dec != exp_dec:
+                return False
+        else:
+            if alloc_dec >= exp_dec:
+                return False
+            if is_option and (exp_dec - alloc_dec) < Decimal(split_count - 1):
+                return False
+    elif split_index is not None and split_index > 1:
+        if alloc_dec >= exp_dec:
+            return False
+    return True
 
 
 _FLAT_OPTION_CODE_KEYS = (
@@ -4198,8 +4435,24 @@ _FLAT_ORDER_NAMESPACE_KEYS = ("external_order_namespace", "order_id_namespace")
 def _assert_flat_contract_fields_match(
     raw_payload: Mapping[str, Any],
     normalized_execution: Mapping[str, Any],
+    *,
+    trusted_symbol_aliases: Mapping[str, str] | None = None,
+    persisted: bool = False,
 ) -> None:
     """Reconcile all explicit flat contract fields against each other and execution_input.instrument_ref."""
+    effective_aliases: dict[str, str] = {}
+    if persisted:
+        stored_aliases = raw_payload.get("_normalized_symbol_aliases")
+        if isinstance(stored_aliases, Mapping):
+            for raw_key, raw_val in stored_aliases.items():
+                if raw_key not in (None, "") and raw_val not in (None, ""):
+                    effective_aliases[str(raw_key).strip().upper()] = str(raw_val).strip().upper()
+    if isinstance(trusted_symbol_aliases, Mapping):
+        for raw_key, raw_val in trusted_symbol_aliases.items():
+            if raw_key not in (None, "") and raw_val not in (None, ""):
+                effective_aliases[str(raw_key).strip().upper()] = str(raw_val).strip().upper()
+    aliases_arg = effective_aliases or None
+
     nested_inst = (
         normalized_execution.get("instrument_ref")
         if isinstance(normalized_execution.get("instrument_ref"), Mapping)
@@ -4207,7 +4460,11 @@ def _assert_flat_contract_fields_match(
     )
     nested_asset_type = str(nested_inst.get("asset_type") or "").strip().lower()
     nested_raw_symbol = str(nested_inst.get("symbol") or "").strip().upper()
-    nested_symbol = canonical_symbol(nested_raw_symbol) or canonical_contract_symbol(nested_raw_symbol) or nested_raw_symbol
+    nested_symbol = (
+        canonical_symbol(nested_raw_symbol, symbol_aliases=aliases_arg)
+        or canonical_contract_symbol(nested_raw_symbol)
+        or nested_raw_symbol
+    )
     nested_market = str(nested_inst.get("market") or "").strip().upper()
     nested_option_type = str(nested_inst.get("option_type") or "").strip().lower()
     nested_strike = nested_inst.get("strike")
@@ -4231,8 +4488,12 @@ def _assert_flat_contract_fields_match(
 
     def _consume_option_code(raw_code: str, opt_info: Mapping[str, Any]) -> None:
         parsed_asset_types.add("option")
-        ident = resolve_symbol_identity(raw_code)
-        sym = ident.canonical if ident is not None else canonical_symbol(opt_info.get("option_code_root"))
+        ident = resolve_symbol_identity(raw_code, symbol_aliases=aliases_arg)
+        sym = (
+            ident.canonical
+            if ident is not None
+            else canonical_symbol(opt_info.get("option_code_root"), symbol_aliases=aliases_arg)
+        )
         if not sym:
             raise ValueError("trade_execution_economic_conflict")
         parsed_symbols.add(sym)
@@ -4277,7 +4538,7 @@ def _assert_flat_contract_fields_match(
                 raise ValueError("trade_execution_economic_conflict")
         else:
             upper = raw_val.strip().upper()
-            ident = resolve_symbol_identity(raw_val)
+            ident = resolve_symbol_identity(raw_val, symbol_aliases=aliases_arg)
             if ident is not None:
                 parsed_symbols.add(ident.canonical)
                 if upper.startswith(("US.", "HK.", "SH.", "SZ.")) or upper.endswith((".HK", ".US")):
@@ -4296,19 +4557,7 @@ def _assert_flat_contract_fields_match(
             _consume_option_code(raw_val, opt_info)
             continue
         upper = raw_val.strip().upper()
-        resolved_aliases = raw_payload.get("_normalized_symbol_aliases")
-        resolved_alias = (
-            resolved_aliases.get(upper)
-            if isinstance(resolved_aliases, Mapping)
-            else None
-        )
-        if resolved_alias not in (None, ""):
-            resolved_canonical = canonical_symbol(resolved_alias) or canonical_contract_symbol(resolved_alias)
-            if not resolved_canonical or resolved_canonical != nested_symbol:
-                raise ValueError("trade_execution_economic_conflict")
-            parsed_symbols.add(resolved_canonical)
-            continue
-        ident = resolve_symbol_identity(raw_val)
+        ident = resolve_symbol_identity(raw_val, symbol_aliases=aliases_arg)
         if ident is not None:
             parsed_symbols.add(ident.canonical)
             if upper.startswith(("US.", "HK.", "SH.", "SZ.")) or upper.endswith((".HK", ".US")):
@@ -4435,7 +4684,7 @@ def _assert_top_level_namespace_aliases_match(
     *,
     require_same_deal_namespace: bool = False,
 ) -> None:
-    nested_deal_ns = str(normalized_execution.get("external_id_namespace") or "").strip().lower()
+    nested_deal_ns = str(normalized_execution.get("external_id_namespace") or "").strip()
     top_deal_ns: set[str] = set()
     for ns_key in _FLAT_DEAL_NAMESPACE_KEYS:
         raw_ns = raw_payload.get(ns_key)
@@ -4443,7 +4692,7 @@ def _assert_top_level_namespace_aliases_match(
             continue
         if isinstance(raw_ns, bool) or not isinstance(raw_ns, str):
             raise ValueError("trade_execution_identity_conflict")
-        norm_ns = raw_ns.strip().lower()
+        norm_ns = raw_ns.strip()
         if norm_ns:
             top_deal_ns.add(norm_ns)
     if len(top_deal_ns) > 1 or (
@@ -4454,7 +4703,7 @@ def _assert_top_level_namespace_aliases_match(
     ):
         raise ValueError("trade_execution_identity_conflict")
 
-    nested_order_ns = str(normalized_execution.get("external_order_namespace") or "").strip().lower()
+    nested_order_ns = str(normalized_execution.get("external_order_namespace") or "").strip()
     top_order_ns: set[str] = set()
     for ns_key in _FLAT_ORDER_NAMESPACE_KEYS:
         raw_ns = raw_payload.get(ns_key)
@@ -4462,7 +4711,7 @@ def _assert_top_level_namespace_aliases_match(
             continue
         if isinstance(raw_ns, bool) or not isinstance(raw_ns, str):
             raise ValueError("trade_execution_economic_conflict")
-        norm_ns = raw_ns.strip().lower()
+        norm_ns = raw_ns.strip()
         if norm_ns:
             top_order_ns.add(norm_ns)
     if len(top_order_ns) > 1 or (len(top_order_ns) == 1 and next(iter(top_order_ns)) != nested_order_ns):
@@ -4475,17 +4724,36 @@ def _assert_top_level_standard_execution_matches(
     *,
     outer_effect: str = "",
     persisted: bool = False,
+    trusted_symbol_aliases: Mapping[str, str] | None = None,
 ) -> None:
     """Reject economic or identity contradictions when top-level raw_payload also carries a standard declaration."""
     if not isinstance(raw_payload, Mapping) or not isinstance(raw_payload.get("execution_input"), Mapping):
         return
+    effective_aliases: dict[str, str] = {}
+    if persisted:
+        stored_aliases = raw_payload.get("_normalized_symbol_aliases")
+        if isinstance(stored_aliases, Mapping):
+            for raw_key, raw_val in stored_aliases.items():
+                if raw_key not in (None, "") and raw_val not in (None, ""):
+                    effective_aliases[str(raw_key).strip().upper()] = str(raw_val).strip().upper()
+    if isinstance(trusted_symbol_aliases, Mapping):
+        for raw_key, raw_val in trusted_symbol_aliases.items():
+            if raw_key not in (None, "") and raw_val not in (None, ""):
+                effective_aliases[str(raw_key).strip().upper()] = str(raw_val).strip().upper()
+    aliases_arg = effective_aliases or None
+
     has_full_top_standard = _has_top_level_standard_execution_declaration(raw_payload)
     _assert_top_level_namespace_aliases_match(
         raw_payload,
         normalized_execution,
         require_same_deal_namespace=has_full_top_standard,
     )
-    _assert_flat_contract_fields_match(raw_payload, normalized_execution)
+    _assert_flat_contract_fields_match(
+        raw_payload,
+        normalized_execution,
+        trusted_symbol_aliases=aliases_arg,
+        persisted=persisted,
+    )
     if not has_full_top_standard:
         # Partial or plain outer wrapper: check only explicitly supplied top-level fields.
         if "instrument_ref" in raw_payload:
@@ -4494,6 +4762,7 @@ def _assert_top_level_standard_execution_matches(
                 normalized_execution.get("instrument_ref")
                 if isinstance(normalized_execution.get("instrument_ref"), Mapping)
                 else {},
+                trusted_symbol_aliases=aliases_arg,
             )
         nested_order_id = str(normalized_execution.get("external_order_id") or "").strip()
         raw_ext_order = raw_payload.get("external_order_id")
@@ -4596,11 +4865,18 @@ def _assert_top_level_standard_execution_matches(
     top_econ = dict(top_content["economic"])
     nested_econ = dict(nested_content["economic"])
     is_legal_split = False
+    nested_inst_for_split = (
+        normalized_execution.get("instrument_ref")
+        if isinstance(normalized_execution.get("instrument_ref"), Mapping)
+        else {}
+    )
+    split_asset_type = normalize_asset_type(nested_inst_for_split.get("asset_type")) or "option"
     if top_econ.get("quantity") != nested_econ.get("quantity"):
         if _is_legal_split_quantity_allocation(
             raw_payload,
             expected_qty=nested_econ.get("quantity"),
             allocated_qty=top_econ.get("quantity"),
+            asset_type=split_asset_type,
         ):
             is_legal_split = True
             top_econ.pop("quantity", None)
@@ -4617,6 +4893,19 @@ def _assert_top_level_standard_execution_matches(
         ):
             top_econ.pop("occurred_at_utc", None)
             nested_econ.pop("occurred_at_utc", None)
+    if aliases_arg and top_econ != nested_econ:
+        top_inst_econ = dict(top_econ.get("instrument") or {})
+        nested_inst_econ = dict(nested_econ.get("instrument") or {})
+        top_sym = top_inst_econ.get("symbol")
+        nested_sym = nested_inst_econ.get("symbol")
+        if top_sym and nested_sym and top_sym != nested_sym:
+            top_res = canonical_symbol(top_sym, symbol_aliases=aliases_arg)
+            nested_res = canonical_symbol(nested_sym, symbol_aliases=aliases_arg)
+            if top_res and top_res == nested_res:
+                top_inst_econ["symbol"] = top_res
+                nested_inst_econ["symbol"] = nested_res
+                top_econ["instrument"] = top_inst_econ
+                nested_econ["instrument"] = nested_inst_econ
     if top_econ != nested_econ:
         raise ValueError("trade_execution_economic_conflict")
     # Missing -> present association enrichment (late order binding / inbox claim enrichment) is allowed;
@@ -4685,11 +4974,15 @@ def _assert_raw_nested_execution_matches_dto(
         raise ValueError("trade_execution_economic_conflict")
     if nested_order_ns and not dto_order_ns:
         raise ValueError("trade_execution_economic_conflict")
-    if dto_order_ns in {"", "futu.order"} and nested_order_ns in {"", "futu.order"}:
-        for alias_key in ("order_id", "orderID"):
-            alias_val = str(raw_nested_exec.get(alias_key) or "").strip()
-            if alias_val and alias_val != dto_order_id:
-                raise ValueError("trade_execution_economic_conflict")
+    nested_order_by_ns, nested_order_conflict = stored_order_identities_by_namespace(raw_nested_exec)
+    if nested_order_conflict:
+        raise ValueError("trade_execution_economic_conflict")
+    if dto_order_ns and any(ns != dto_order_ns and vals for ns, vals in nested_order_by_ns.items()):
+        raise ValueError("trade_execution_economic_conflict")
+    if dto_order_id:
+        eff_dto_ns = dto_order_ns or "futu.order"
+        if any(val != dto_order_id for val in nested_order_by_ns.get(eff_dto_ns, set())):
+            raise ValueError("trade_execution_economic_conflict")
 
 
 def _trade_event_from_normalized_deal(deal: Any) -> TradeEvent:
@@ -4701,36 +4994,13 @@ def _trade_event_from_normalized_deal(deal: Any) -> TradeEvent:
         if position_effect == "open"
         else strip_retired_strategy_metadata(raw_input)
     )
-    # Persist the normalizer's resolved spellings so later event replay can
-    # revalidate configured symbol aliases without treating them as conflicts.
+    # Persist only the normalizer's validated spellings so later event replay can
+    # revalidate configured symbol aliases without trusting caller-supplied metadata.
     raw_payload.pop("_normalized_symbol_aliases", None)
-    diagnostics = getattr(deal, "normalization_diagnostics", {}) or {}
-    symbol_diagnostics = diagnostics.get("symbol") if isinstance(diagnostics, Mapping) else None
-    resolved_symbol_fields = (
-        symbol_diagnostics.get("resolved_fields")
-        if isinstance(symbol_diagnostics, Mapping)
-        else None
-    )
-    if isinstance(resolved_symbol_fields, Mapping):
-        normalized_symbol = canonical_symbol(getattr(deal, "symbol", "") or "")
-        raw_symbol_fields = (
-            symbol_diagnostics.get("raw_fields")
-            if isinstance(symbol_diagnostics.get("raw_fields"), Mapping)
-            else {}
-        )
-        aliases = {
-            str(raw_value).strip().upper(): str(resolved_symbol_fields[field_name]).strip().upper()
-            for field_name, raw_value in raw_symbol_fields.items()
-            if field_name in resolved_symbol_fields
-            and resolved_symbol_fields[field_name] not in (None, "")
-        }
-        aliases = {
-            raw_value: resolved_value
-            for raw_value, resolved_value in aliases.items()
-            if raw_value and resolved_value == normalized_symbol
-        }
-        if aliases:
-            raw_payload["_normalized_symbol_aliases"] = aliases
+    trusted_symbol_aliases = _trusted_symbol_aliases_from_deal(deal)
+    persisted_aliases = _persisted_symbol_aliases_from_deal(deal)
+    if persisted_aliases:
+        raw_payload["_normalized_symbol_aliases"] = persisted_aliases
     raw_payload.pop("fields", None)
     event_type = _event_type_from_position_effect(position_effect, raw_payload=raw_payload)
     outer_effect = (
@@ -4822,6 +5092,7 @@ def _trade_event_from_normalized_deal(deal: Any) -> TradeEvent:
             raw_input,
             normalized_execution,
             outer_effect=outer_effect,
+            trusted_symbol_aliases=trusted_symbol_aliases or None,
         )
     source_deal_id = str(getattr(deal, "deal_id", "") or "").strip()
     event_id = broker_external_event_key(deal)
@@ -4904,7 +5175,11 @@ def _trade_event_from_normalized_deal(deal: Any) -> TradeEvent:
         quantity_unit=quantity_unit,
     )
     if execution_id and isinstance(raw_payload.get("execution_input"), Mapping):
-        _assert_outer_event_matches_execution(event, raw_payload["execution_input"])
+        _assert_outer_event_matches_execution(
+            event,
+            raw_payload["execution_input"],
+            trusted_symbol_aliases=trusted_symbol_aliases or None,
+        )
     return event
 
 def _event_type_from_position_effect(position_effect: str, *, raw_payload: dict[str, Any] | None = None) -> str:
