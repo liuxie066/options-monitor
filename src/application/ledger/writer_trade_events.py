@@ -4111,8 +4111,15 @@ def _assert_top_level_standard_execution_matches(
             nested_econ.pop("occurred_at_utc", None)
     if top_econ != nested_econ:
         raise ValueError("trade_execution_economic_conflict")
-    if top_content["associations"] != nested_content["associations"]:
-        raise ValueError("trade_execution_economic_conflict")
+    # Missing -> present association enrichment (late order binding / inbox claim enrichment) is allowed;
+    # conflicting values or erasing an explicitly declared top-level order ID / position_effect is forbidden.
+    top_assoc = top_content["associations"]
+    nested_assoc = nested_content["associations"]
+    for assoc_key in ("external_order_namespace", "external_order_id", "position_effect"):
+        top_val = top_assoc.get(assoc_key)
+        nested_val = nested_assoc.get(assoc_key)
+        if top_val is not None and top_val != nested_val:
+            raise ValueError("trade_execution_economic_conflict")
     if (
         top_norm.get("quantity_unit") != normalized_execution.get("quantity_unit")
         or top_norm.get("data_type") != normalized_execution.get("data_type")
