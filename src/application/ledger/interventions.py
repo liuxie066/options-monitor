@@ -57,6 +57,7 @@ from src.application.ledger.repository import (
 )
 from src.application.ledger.results import LedgerWriteResult, TradeEventInterventionPreview
 from src.application.ledger.writer import (
+    opend_trade_time_evidence_requires_event_physical_account,
     projection_diagnostics_summary,
     validate_opend_trade_time_evidence,
 )
@@ -933,10 +934,9 @@ def _validated_opend_trade_time_evidence(
     event: TradeEvent,
     raw_payload: dict[str, Any],
 ) -> tuple[int, list[str], int]:
-    require_event_physical = bool(
-        event.source == "opend_push"
-        or str(raw_payload.get("source_type") or "").strip().lower() == "broker_trade_event"
-        or isinstance(raw_payload.get("execution_input"), Mapping)
+    require_event_physical = opend_trade_time_evidence_requires_event_physical_account(
+        event_source=event.source,
+        raw_payload=raw_payload,
     )
     return validate_opend_trade_time_evidence(
         event_id=event.event_id,

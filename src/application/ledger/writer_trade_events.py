@@ -10,8 +10,8 @@ from domain.domain.decision_state_fingerprint import canonical_sha256
 from domain.domain.ledger import position_lots_fingerprint
 from domain.domain.lifecycle_allocation import validate_stock_settlement_allocation_group
 from domain.domain.trade_execution import (
-    execution_economic_content, execution_instant_milliseconds, execution_source_identity_conflicts,
-    ledger_close_allocation_set_is_complete, ledger_event_economic_fingerprint,
+    canonical_decimal, canonical_utc_instant, execution_economic_content, execution_instant_milliseconds,
+    execution_source_identity_conflicts, ledger_close_allocation_set_is_complete, ledger_event_economic_fingerprint,
     normalize_execution_input, normalize_persisted_execution_input, structured_deal_keys_from_ledger_event,
 )
 from .event_codec import trade_event_application_payload, valid_void_target_event_id
@@ -67,6 +67,7 @@ from .writer_common import (
     normalize_position_effect,
     normalize_quantity_unit,
     normalize_trade_side,
+    opend_trade_time_evidence_requires_event_physical_account,
     payload_has_retired_combo_attribution,
     project_stored_trade_events_to_position_lots,
     projection_diagnostics_summary,
@@ -2256,6 +2257,12 @@ def _assert_outer_event_matches_execution(
             and outer_multiplier != exec_multiplier
         ):
             raise ValueError("trade_execution_economic_conflict")
+    _assert_top_level_standard_execution_matches(
+        raw_payload,
+        normalized,
+        outer_effect=outer_effect,
+        persisted=bool(persisted),
+    )
 
 
 _OPEND_TRADE_TIME_CORRECTION_SCHEMA = "opend_trade_time_correction.v1"
@@ -2331,12 +2338,16 @@ def _has_valid_audited_trade_time_correction(
             or ""
         ).strip().lower()
         try:
+            require_event_physical = opend_trade_time_evidence_requires_event_physical_account(
+                event_source=getattr(event, "source", None),
+                raw_payload=raw_payload,
+            )
             evidence_time_ms, order_ids, observed_at_ms = validate_opend_trade_time_evidence(
                 event_id=event_id,
                 raw_payload=raw_payload,
                 expected_contracts=outer_contracts,
                 internal_account=internal_account,
-                require_event_physical_account=True,
+                require_event_physical_account=require_event_physical,
             )
         except ValueError:
             return False
@@ -3915,9 +3926,215 @@ def _canonical_close_events_from_resolution(
         )
     return out
 
+def _has_top_level_standard_execution_declaration(raw_payload: Mapping[str, Any]) -> bool:
+    if not isinstance(raw_payload.get("execution_input"), Mapping):
+        return False
+    return bool(
+        raw_payload.get("schema_version") == "trade_execution.v1"
+        or isinstance(raw_payload.get("instrument_ref"), Mapping)
+        or (
+            isinstance(raw_payload.get("broker_account_ref"), Mapping)
+            and any(
+                raw_payload.get(key) not in (None, "")
+                for key in (
+                    "price",
+                    "quantity",
+                    "side",
+                    "occurred_at_utc",
+                    "currency",
+                    "external_execution_id",
+                    "external_id_namespace",
+                )
+            )
+        )
+    )
+
+
+def _is_legal_split_quantity_allocation(
+    raw_payload: Mapping[str, Any],
+    *,
+    expected_qty: str | None,
+    allocated_qty: str | None,
+) -> bool:
+    if not expected_qty or not allocated_qty:
+        return False
+    completion = raw_payload.get("broker_deal_completion")
+    if not isinstance(completion, Mapping) or not completion:
+        return False
+    exp_dec = _safe_finite_decimal(expected_qty)
+    alloc_dec = _safe_finite_decimal(allocated_qty)
+    comp_exp = _safe_finite_decimal(completion.get("expected_contracts"))
+    comp_alloc = _safe_finite_decimal(completion.get("allocated_contracts"))
+    return (
+        exp_dec is not None
+        and alloc_dec is not None
+        and comp_exp == exp_dec
+        and comp_alloc == alloc_dec
+        and alloc_dec > 0
+        and alloc_dec <= exp_dec
+    )
+
+
+def _assert_top_level_standard_execution_matches(
+    raw_payload: Mapping[str, Any],
+    normalized_execution: Mapping[str, Any],
+    *,
+    outer_effect: str = "",
+    persisted: bool = False,
+) -> None:
+    """Reject economic or identity contradictions when top-level raw_payload also carries a standard declaration."""
+    if not isinstance(raw_payload, Mapping) or not isinstance(raw_payload.get("execution_input"), Mapping):
+        return
+    if not _has_top_level_standard_execution_declaration(raw_payload):
+        # Even for plain envelopes, never allow explicit contradictory top-level economics/effect.
+        raw_top_effect = normalize_position_effect(raw_payload.get("position_effect"))
+        if raw_top_effect in {"open", "close"}:
+            if outer_effect in {"open", "close"} and outer_effect != raw_top_effect:
+                raise ValueError("trade_execution_economic_conflict")
+            exec_effect = normalize_position_effect(normalized_execution.get("position_effect"))
+            if exec_effect in {"open", "close"} and exec_effect != raw_top_effect:
+                raise ValueError("trade_execution_economic_conflict")
+        for price_key in ("price", "execution_price", "dealt_price"):
+            raw_price = raw_payload.get(price_key)
+            if raw_price in (None, ""):
+                continue
+            try:
+                norm_price = canonical_decimal(str(raw_price) if isinstance(raw_price, float) else raw_price)
+            except ValueError:
+                raise ValueError("trade_execution_economic_conflict") from None
+            if normalized_execution.get("price") is not None and norm_price != normalized_execution.get("price"):
+                raise ValueError("trade_execution_economic_conflict")
+        raw_qty = raw_payload.get("quantity")
+        if raw_qty not in (None, ""):
+            try:
+                norm_qty = canonical_decimal(str(raw_qty) if isinstance(raw_qty, float) else raw_qty)
+            except ValueError:
+                raise ValueError("trade_execution_economic_conflict") from None
+            if (
+                normalized_execution.get("quantity") is not None
+                and norm_qty != normalized_execution.get("quantity")
+                and not _is_legal_split_quantity_allocation(
+                    raw_payload,
+                    expected_qty=normalized_execution.get("quantity"),
+                    allocated_qty=norm_qty,
+                )
+            ):
+                raise ValueError("trade_execution_economic_conflict")
+        for ccy_key in ("currency", "currency_code", "ccy"):
+            raw_ccy = raw_payload.get(ccy_key)
+            if raw_ccy in (None, ""):
+                continue
+            try:
+                norm_ccy = normalize_currency(raw_ccy)
+            except Exception:
+                raise ValueError("trade_execution_economic_conflict") from None
+            if normalized_execution.get("currency") and norm_ccy != normalized_execution.get("currency"):
+                raise ValueError("trade_execution_economic_conflict")
+        for side_key in ("side", "trd_side", "trade_side"):
+            raw_side = raw_payload.get(side_key)
+            if raw_side in (None, ""):
+                continue
+            norm_side = normalize_trade_side(raw_side)
+            if norm_side is None or (normalized_execution.get("side") and norm_side != normalized_execution.get("side")):
+                raise ValueError("trade_execution_economic_conflict")
+        raw_occurred = raw_payload.get("occurred_at_utc")
+        if raw_occurred not in (None, ""):
+            try:
+                norm_occurred = canonical_utc_instant(raw_occurred)
+            except ValueError:
+                raise ValueError("trade_execution_economic_conflict") from None
+            if (
+                normalized_execution.get("occurred_at_utc")
+                and norm_occurred != normalized_execution.get("occurred_at_utc")
+            ):
+                time_prov = raw_payload.get("trade_time_correction_provenance")
+                top_ms = execution_instant_milliseconds(norm_occurred)
+                if not (
+                    persisted
+                    and isinstance(time_prov, Mapping)
+                    and type(time_prov.get("after_trade_time_ms")) is int
+                    and top_ms == time_prov.get("after_trade_time_ms")
+                ):
+                    raise ValueError("trade_execution_economic_conflict")
+        return
+
+    top_payload = {key: value for key, value in raw_payload.items() if key != "execution_input"}
+    if persisted:
+        # Persisted lifecycle terminal envelopes overwrite top-level schema_version with lifecycle_terminal_event.v*.
+        if (
+            top_payload.get("schema_version") not in (None, "", "trade_execution.v1")
+            and (raw_payload.get("case_id") or raw_payload.get("allocation_id"))
+        ):
+            top_payload.pop("schema_version", None)
+        # Controlled late order enrichment updates order_id + external_order_namespace + execution_input,
+        # leaving pre-enrichment top-level external_order_id as None.
+        if (
+            top_payload.get("external_order_id") in (None, "")
+            and _order_identity_was_enriched_after_freeze(raw_payload)
+            and raw_payload.get("order_id") not in (None, "")
+        ):
+            top_payload["external_order_id"] = str(raw_payload["order_id"]).strip()
+    top_norm = (
+        normalize_execution_input(top_payload, source_payload=raw_payload)
+        if top_payload.get("schema_version") not in (None, "")
+        else normalize_persisted_execution_input(top_payload, source_payload=raw_payload)
+    )
+    if top_norm["errors"]:
+        raise ValueError(
+            f"trade_execution_input_invalid:{','.join(dict.fromkeys(top_norm['errors']))}"
+        )
+    if execution_identity_from_input(top_norm) != execution_identity_from_input(normalized_execution):
+        raise ValueError("trade_execution_identity_conflict")
+    top_content = execution_economic_content(top_norm)
+    nested_content = execution_economic_content(normalized_execution)
+    top_econ = dict(top_content["economic"])
+    nested_econ = dict(nested_content["economic"])
+    if top_econ.get("quantity") != nested_econ.get("quantity"):
+        if _is_legal_split_quantity_allocation(
+            raw_payload,
+            expected_qty=nested_econ.get("quantity"),
+            allocated_qty=top_econ.get("quantity"),
+        ):
+            top_econ.pop("quantity", None)
+            nested_econ.pop("quantity", None)
+        else:
+            raise ValueError("trade_execution_economic_conflict")
+    if persisted and top_econ.get("occurred_at_utc") != nested_econ.get("occurred_at_utc"):
+        time_prov = raw_payload.get("trade_time_correction_provenance")
+        top_ms = execution_instant_milliseconds(top_econ.get("occurred_at_utc"))
+        if (
+            isinstance(time_prov, Mapping)
+            and type(time_prov.get("after_trade_time_ms")) is int
+            and top_ms == time_prov.get("after_trade_time_ms")
+        ):
+            top_econ.pop("occurred_at_utc", None)
+            nested_econ.pop("occurred_at_utc", None)
+    if top_econ != nested_econ:
+        raise ValueError("trade_execution_economic_conflict")
+    # Missing -> present association enrichment (late order binding / inbox claim enrichment) is allowed;
+    # conflicting values or erasing an explicitly declared top-level order ID / position_effect is forbidden.
+    top_assoc = top_content["associations"]
+    nested_assoc = nested_content["associations"]
+    for assoc_key in ("external_order_namespace", "external_order_id", "position_effect"):
+        top_val = top_assoc.get(assoc_key)
+        nested_val = nested_assoc.get(assoc_key)
+        if top_val is not None and top_val != nested_val:
+            raise ValueError("trade_execution_economic_conflict")
+    if (
+        top_norm.get("quantity_unit") != normalized_execution.get("quantity_unit")
+        or top_norm.get("data_type") != normalized_execution.get("data_type")
+    ):
+        raise ValueError("trade_execution_economic_conflict")
+    top_effect = normalize_position_effect(top_norm.get("position_effect"))
+    if top_effect in {"open", "close"} and outer_effect in {"open", "close"} and outer_effect != top_effect:
+        raise ValueError("trade_execution_economic_conflict")
+
+
 def _assert_raw_nested_execution_matches_dto(
     raw_nested_exec: Mapping[str, Any],
     normalized_dto_execution: Mapping[str, Any],
+    *,
+    outer_effect: str = "",
 ) -> None:
     """Reject economic or order-identity contradictions between raw_payload['execution_input'] and deal.execution_input."""
     nested_explicit_errors = list(raw_nested_exec.get("errors") or [])
@@ -3935,6 +4152,14 @@ def _assert_raw_nested_execution_matches_dto(
             f"trade_execution_input_invalid:{','.join(dict.fromkeys(nested_norm['errors']))}"
         )
     require_same_execution(nested_norm, dict(normalized_dto_execution))
+    # Explicit source position_effect cannot be flipped or erased via an intermediate None DTO.
+    nested_effect = normalize_position_effect(nested_norm.get("position_effect"))
+    dto_effect = normalize_position_effect(normalized_dto_execution.get("position_effect"))
+    if nested_effect in {"open", "close"}:
+        if outer_effect in {"open", "close"} and outer_effect != nested_effect:
+            raise ValueError("trade_execution_economic_conflict")
+        if dto_effect != nested_effect:
+            raise ValueError("trade_execution_economic_conflict")
     # Controlled late order enrichment allows missing->present order binding, never erasing an existing order ID.
     nested_order_id = str(nested_norm.get("external_order_id") or "").strip()
     nested_order_ns = str(nested_norm.get("external_order_namespace") or "").strip()
@@ -3961,6 +4186,12 @@ def _trade_event_from_normalized_deal(deal: Any) -> TradeEvent:
         else strip_retired_strategy_metadata(raw_input)
     )
     raw_payload.pop("fields", None)
+    event_type = _event_type_from_position_effect(position_effect, raw_payload=raw_payload)
+    outer_effect = (
+        "close"
+        if event_type in {"close", "expire_close", "assignment", "exercise"}
+        else event_type
+    )
     execution_id = broker_execution_identity(deal)
     standard_input = raw_payload.get("schema_version") == "trade_execution.v1" or any(
         key in raw_payload for key in ("instrument_ref", "broker_account_ref", "execution_input")
@@ -4036,10 +4267,18 @@ def _trade_event_from_normalized_deal(deal: Any) -> TradeEvent:
         ):
             raise ValueError("trade_execution_identity_conflict")
         if isinstance(raw_nested_exec, Mapping) and raw_nested_exec and raw_nested_exec is not execution:
-            _assert_raw_nested_execution_matches_dto(raw_nested_exec, normalized_execution)
+            _assert_raw_nested_execution_matches_dto(
+                raw_nested_exec,
+                normalized_execution,
+                outer_effect=outer_effect,
+            )
+        _assert_top_level_standard_execution_matches(
+            raw_input,
+            normalized_execution,
+            outer_effect=outer_effect,
+        )
     source_deal_id = str(getattr(deal, "deal_id", "") or "").strip()
     event_id = broker_external_event_key(deal)
-    event_type = _event_type_from_position_effect(position_effect, raw_payload=raw_payload)
     raw_payload.setdefault("source_type", "broker_trade_event")
     raw_payload.setdefault("source", "api")
     if source_deal_id:

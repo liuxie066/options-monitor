@@ -666,6 +666,24 @@ def futu_physical_account_ids_from_raw(
     return ids
 
 
+def opend_trade_time_evidence_requires_event_physical_account(
+    *,
+    event_source: Any,
+    raw_payload: Mapping[str, Any] | None,
+) -> bool:
+    """Return True when a Futu event must declare its own physical account ID for OpenD time evidence."""
+    raw = raw_payload if isinstance(raw_payload, Mapping) else {}
+    source = str(event_source or "").strip().lower()
+    source_type = str(raw.get("source_type") or "").strip().lower()
+    return bool(
+        source == "opend_push"
+        or source_type == "broker_trade_event"
+        or isinstance(raw.get("execution_input"), Mapping)
+        or raw.get("schema_version") == "trade_execution.v1"
+        or isinstance(raw.get("broker_account_ref"), Mapping)
+    )
+
+
 def validate_opend_trade_time_evidence(
     *,
     event_id: Any,
@@ -758,6 +776,7 @@ def validate_opend_trade_time_evidence(
     trade_times: list[int] = []
     any_declared_deals = False
     order_deal_records: list[tuple[str, bool, bool, bool]] = []
+    seen_deals_by_scope: dict[tuple[str, str, str], str] = {}
     quantity = 0
     for order in orders:
         if not isinstance(order, Mapping):
@@ -800,6 +819,8 @@ def validate_opend_trade_time_evidence(
             raw_deal_ids = order.get("deal_ids")
             if not isinstance(raw_deal_ids, Sequence) or isinstance(raw_deal_ids, (str, bytes)):
                 raise ValueError("trade time correction OpenD order deal_ids must be a list")
+            if not raw_deal_ids:
+                raise ValueError("trade time correction OpenD order deal_ids must not be empty")
             order_has_deal_ids_list = True
             for deal_item in raw_deal_ids:
                 if is_invalid_physical_account_value(deal_item):
@@ -807,16 +828,20 @@ def validate_opend_trade_time_evidence(
                 deal_text = str(deal_item).strip() if deal_item is not None else ""
                 if not deal_text:
                     raise ValueError("trade time correction OpenD order deal_ids contains empty value")
+                if deal_text in order_list_deals:
+                    raise ValueError("trade time correction OpenD order deal_ids must be unique")
                 order_list_deals.add(deal_text)
         order_deal_ns = str(
             order.get("external_id_namespace") or order.get("execution_id_namespace") or ""
         ).strip().lower()
+        effective_deal_ns = order_deal_ns or "futu.deal"
         scalar_deal_keys = (
             ("deal_id", "dealID", "external_execution_id")
             if order_deal_ns in {"", "futu.deal"}
             else ("deal_id", "dealID")
         )
         order_scalar_deals: set[str] = set()
+        order_scoped_deals: set[tuple[str, str]] = set()
         for deal_key in scalar_deal_keys:
             if deal_key in order and order.get(deal_key) is not None:
                 raw_scalar = order.get(deal_key)
@@ -826,11 +851,28 @@ def validate_opend_trade_time_evidence(
                 if not deal_text:
                     raise ValueError(f"trade time correction OpenD order {deal_key} is empty")
                 order_scalar_deals.add(deal_text)
+                order_scoped_deals.add(("futu.deal", deal_text))
+        if order_deal_ns not in {"", "futu.deal"} and "external_execution_id" in order and order.get("external_execution_id") is not None:
+            raw_ext_exec = order.get("external_execution_id")
+            if is_invalid_physical_account_value(raw_ext_exec):
+                raise ValueError("trade time correction OpenD order external_execution_id is invalid")
+            ext_exec_text = str(raw_ext_exec).strip()
+            if not ext_exec_text:
+                raise ValueError("trade time correction OpenD order external_execution_id is empty")
+            order_scoped_deals.add((effective_deal_ns, ext_exec_text))
+        for deal_text in order_list_deals:
+            order_scoped_deals.add((effective_deal_ns, deal_text))
         if len(order_scalar_deals) > 1:
             raise ValueError("trade time correction OpenD order deal id is conflicting")
         if order_scalar_deals and order_has_deal_ids_list:
             if next(iter(order_scalar_deals)) not in order_list_deals:
                 raise ValueError("trade time correction OpenD order deal id is conflicting")
+        for deal_ns, deal_text in order_scoped_deals:
+            scope_key = (order_physical, deal_ns, deal_text)
+            prior_order = seen_deals_by_scope.get(scope_key)
+            if prior_order is not None and prior_order != order_id:
+                raise ValueError("trade time correction OpenD deal id must be unique across orders")
+            seen_deals_by_scope[scope_key] = order_id
         order_has_declared_deals = order_has_deal_ids_list or bool(order_scalar_deals)
         if order_has_declared_deals:
             any_declared_deals = True
@@ -1080,7 +1122,7 @@ def adjust_patch_retired_combo_declarations_forbidden(
 
     def _has_strategy_or_group_declaration(container: Mapping[str, Any]) -> bool:
         return any(
-            key in container and container.get(key) is not None
+            key in container
             for key in _COMBO_RELATION_SEMANTIC_FIELDS
         ) or any(
             key in container and bool(str(container.get(key) or "").strip())
@@ -1139,17 +1181,18 @@ def adjust_patch_retired_combo_declarations_forbidden(
             snap.get("strategy_group_id")
         ):
             return True
-        if pre_is_retired:
-            for field in _COMBO_RELATION_SEMANTIC_FIELDS:
-                val = _normalize_combo_relation_field(field, snap.get(field))
-                if not val:
-                    continue
-                if val != pre_fields[field]:
+    if pre_is_retired:
+        for field in _COMBO_RELATION_SEMANTIC_FIELDS:
+            declared_vals = {
+                _normalize_combo_relation_field(field, container.get(field))
+                for container in containers
+                if field in container
+            }
+            if len(declared_vals) > 1:
+                return True
+            for val in declared_vals:
+                if val and val != pre_fields[field]:
                     return True
-                if field in patch and patch.get(field) is not None:
-                    top_val = _normalize_combo_relation_field(field, patch.get(field))
-                    if top_val != val:
-                        return True
     return False
 
 

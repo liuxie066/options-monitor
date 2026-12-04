@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass, field
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
@@ -14,8 +15,13 @@ from domain.domain.trade_execution import (
     _is_standard_execution,
     _parse_futu_option_code,
     _source_multiplier_errors,
+    canonical_decimal,
     canonical_trade_execution_content as canonical_trade_execution_content,
+    canonical_utc_instant,
+    execution_economic_content,
+    execution_identity_from_input,
     normalize_execution_input,
+    normalize_persisted_execution_input,
     execution_instant_milliseconds,
 )
 from src.application.multiplier_cache import resolve_multiplier_with_source_and_diagnostics
@@ -219,11 +225,195 @@ def _standard_account_reference_errors(
     return list(dict.fromkeys(errors))
 
 
-def _standard_trade_deal(src: dict[str, Any]) -> NormalizedTradeDeal:
-    execution = normalize_execution_input(
-        src.get("execution_input") if isinstance(src.get("execution_input"), dict) else src, source_payload=src,
+def _is_legal_broker_deal_completion_quantity(
+    src: Mapping[str, Any],
+    *,
+    expected_qty: str | None,
+    allocated_qty: str | None,
+) -> bool:
+    if not expected_qty or not allocated_qty:
+        return False
+    completion = src.get("broker_deal_completion")
+    if not isinstance(completion, Mapping) or not completion:
+        return False
+    try:
+        raw_expected = completion.get("expected_contracts")
+        raw_allocated = completion.get("allocated_contracts")
+        comp_expected = canonical_decimal(str(raw_expected) if isinstance(raw_expected, float) else raw_expected)
+        comp_allocated = canonical_decimal(str(raw_allocated) if isinstance(raw_allocated, float) else raw_allocated)
+    except ValueError:
+        return False
+    if comp_expected != expected_qty or comp_allocated != allocated_qty:
+        return False
+    alloc_dec = Decimal(allocated_qty)
+    exp_dec = Decimal(expected_qty)
+    return alloc_dec > 0 and alloc_dec <= exp_dec
+
+
+def _top_level_standard_execution_errors(
+    src: Mapping[str, Any],
+    execution: Mapping[str, Any],
+) -> list[str]:
+    """Reconcile top-level standard execution declarations against nested execution_input."""
+    if "execution_input" not in src or src.get("execution_input") is None:
+        return []
+    nested_raw = src.get("execution_input")
+    if nested_raw != {} and not isinstance(nested_raw, Mapping):
+        return ["invalid:execution_input:mapping_required"]
+    if not isinstance(nested_raw, Mapping):
+        return []
+
+    errors: list[str] = []
+    has_top_standard_declaration = bool(
+        src.get("schema_version") == "trade_execution.v1"
+        or isinstance(src.get("instrument_ref"), Mapping)
+        or (
+            isinstance(src.get("broker_account_ref"), Mapping)
+            and any(
+                src.get(key) not in (None, "")
+                for key in (
+                    "price",
+                    "quantity",
+                    "side",
+                    "occurred_at_utc",
+                    "currency",
+                    "external_execution_id",
+                    "external_id_namespace",
+                )
+            )
+        )
     )
-    for err in _standard_account_reference_errors(src, execution):
+
+    nested_order_ns = str(execution.get("external_order_namespace") or "").strip()
+    nested_order_id = str(execution.get("external_order_id") or "").strip()
+
+    if has_top_standard_declaration:
+        top_payload = {key: value for key, value in src.items() if key != "execution_input"}
+        top_exec = (
+            normalize_execution_input(top_payload, source_payload=src)
+            if top_payload.get("schema_version") not in (None, "")
+            else normalize_persisted_execution_input(top_payload, source_payload=src)
+        )
+        errors.extend(top_exec["errors"])
+        if execution_identity_from_input(top_exec) != execution_identity_from_input(execution):
+            errors.append("invalid:execution_input:top_level_identity_conflict")
+        top_content = execution_economic_content(top_exec)
+        nested_content = execution_economic_content(execution)
+        top_econ = dict(top_content["economic"])
+        nested_econ = dict(nested_content["economic"])
+        if top_econ.get("quantity") != nested_econ.get("quantity"):
+            if _is_legal_broker_deal_completion_quantity(
+                src,
+                expected_qty=nested_econ.get("quantity"),
+                allocated_qty=top_econ.get("quantity"),
+            ):
+                top_econ.pop("quantity", None)
+                nested_econ.pop("quantity", None)
+            else:
+                errors.append("invalid:execution_input:top_level_economic_conflict")
+        if top_econ != nested_econ:
+            errors.append("invalid:execution_input:top_level_economic_conflict")
+        if top_content["associations"] != nested_content["associations"]:
+            errors.append("invalid:execution_input:top_level_economic_conflict")
+        if (
+            top_exec.get("quantity_unit") != execution.get("quantity_unit")
+            or top_exec.get("data_type") != execution.get("data_type")
+        ):
+            errors.append("invalid:execution_input:top_level_economic_conflict")
+    else:
+        # Plain outer wrapper around execution_input: only reject explicit contradictions.
+        top_order_ns = str(src.get("external_order_namespace") or "").strip()
+        if top_order_ns and nested_order_ns and top_order_ns != nested_order_ns:
+            errors.append("invalid:execution_input:top_level_economic_conflict")
+        top_ext_order = str(src.get("external_order_id") or "").strip()
+        if top_ext_order and nested_order_id and top_ext_order != nested_order_id:
+            errors.append("invalid:execution_input:top_level_economic_conflict")
+
+        for price_key in ("price", "execution_price", "dealt_price"):
+            raw_price = src.get(price_key)
+            if raw_price in (None, ""):
+                continue
+            try:
+                norm_price = canonical_decimal(str(raw_price) if isinstance(raw_price, float) else raw_price)
+            except ValueError:
+                errors.append("invalid:execution_input:top_level_economic_conflict")
+                continue
+            if execution.get("price") is not None and norm_price != execution.get("price"):
+                errors.append("invalid:execution_input:top_level_economic_conflict")
+
+        raw_qty = src.get("quantity")
+        if raw_qty not in (None, ""):
+            try:
+                norm_qty = canonical_decimal(str(raw_qty) if isinstance(raw_qty, float) else raw_qty)
+            except ValueError:
+                errors.append("invalid:execution_input:top_level_economic_conflict")
+            else:
+                if (
+                    execution.get("quantity") is not None
+                    and norm_qty != execution.get("quantity")
+                    and not _is_legal_broker_deal_completion_quantity(
+                        src,
+                        expected_qty=execution.get("quantity"),
+                        allocated_qty=norm_qty,
+                    )
+                ):
+                    errors.append("invalid:execution_input:top_level_economic_conflict")
+
+        for ccy_key in ("currency", "currency_code", "ccy"):
+            raw_ccy = src.get(ccy_key)
+            if raw_ccy in (None, ""):
+                continue
+            try:
+                norm_ccy = normalize_currency(raw_ccy)
+            except Exception:
+                errors.append("invalid:execution_input:top_level_economic_conflict")
+                continue
+            if execution.get("currency") and norm_ccy != execution.get("currency"):
+                errors.append("invalid:execution_input:top_level_economic_conflict")
+
+        for side_key in ("side", "trd_side", "trade_side"):
+            raw_side = src.get(side_key)
+            if raw_side in (None, ""):
+                continue
+            norm_side = normalize_trade_side(raw_side)
+            if norm_side is None or (execution.get("side") and norm_side != execution.get("side")):
+                errors.append("invalid:execution_input:top_level_economic_conflict")
+
+        raw_effect = src.get("position_effect")
+        if raw_effect not in (None, ""):
+            norm_effect = normalize_position_effect(raw_effect)
+            if execution.get("position_effect") and norm_effect != execution.get("position_effect"):
+                errors.append("invalid:execution_input:top_level_economic_conflict")
+
+        raw_occurred = src.get("occurred_at_utc")
+        if raw_occurred not in (None, ""):
+            try:
+                norm_occurred = canonical_utc_instant(raw_occurred)
+            except ValueError:
+                errors.append("invalid:execution_input:top_level_economic_conflict")
+            else:
+                if execution.get("occurred_at_utc") and norm_occurred != execution.get("occurred_at_utc"):
+                    errors.append("invalid:execution_input:top_level_economic_conflict")
+
+    if nested_order_ns in {"", "futu.order"}:
+        for alias_key in ("order_id", "orderID"):
+            alias_val = str(src.get(alias_key) or "").strip()
+            if alias_val and nested_order_id and alias_val != nested_order_id:
+                errors.append("invalid:execution_input:top_level_economic_conflict")
+
+    return list(dict.fromkeys(errors))
+
+
+def _standard_trade_deal(src: dict[str, Any]) -> NormalizedTradeDeal:
+    nested_raw = src.get("execution_input")
+    execution = normalize_execution_input(
+        nested_raw if isinstance(nested_raw, Mapping) else src,
+        source_payload=src,
+    )
+    for err in (
+        *_standard_account_reference_errors(src, execution),
+        *_top_level_standard_execution_errors(src, execution),
+    ):
         if err not in execution["errors"]:
             execution["errors"].append(err)
     account = execution["broker_account_ref"]
