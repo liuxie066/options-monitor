@@ -768,6 +768,7 @@ def _render_user_view(
     ]
     lines.extend(_flat_field_line(item) for item in query_status if str(item).strip())
     lines.extend(_attribution_review_lines(view))
+    lines.extend(_render_position_risk_blocks(view, heading_level=heading_level + 1))
     planning_notice = str(view.get("planning_notice") or "")
     if planning_notice:
         lines.extend([_VISIBLE_BLANK_LINE, f"提示｜{planning_notice}"])
@@ -986,19 +987,7 @@ def _render_user_view_blocks(
     attribution = _attribution_review_lines(view)
     if attribution:
         blocks.append("\n".join(attribution), "gap")
-    risk_alerts = [
-        item for item in view.get("position_risk_alerts") or [] if isinstance(item, Mapping)
-    ]
-    if risk_alerts:
-        blocks.append(heading("🚨 持仓高危提醒"), "gap")
-        for item in risk_alerts:
-            sev_badge = "🔴" if item.get("severity") == "red" else "🟡"
-            lines = [
-                emphasis(f"{sev_badge} {item.get('holding')}｜{item.get('title')}"),
-                str(item.get("message") or ""),
-            ]
-            item_ids = (str(item["identity"]),) if item.get("identity") else ()
-            blocks.append("\n".join(line for line in lines if line), "gap", identities=item_ids)
+    blocks.extend(_render_position_risk_blocks(view, markdown=markdown))
     if view.get("planning_notice"):
         blocks.append(f"提示｜{view['planning_notice']}")
 
@@ -3573,6 +3562,47 @@ def _data_as_of_label(brief: Mapping[str, Any], *, context: Mapping[str, Any]) -
     return f"数据截至：{market_label} {market_text} / {user_label} {user_text}"
 
 
+def _render_position_risk_blocks(
+    view: Mapping[str, Any], *, markdown: bool = True, heading_level: int = 2,
+) -> list[_Block]:
+    # Source views are RED first. Insertion order keeps symbols, contracts and
+    # alert kinds in that order while repeated lots share one display unit.
+    symbols: dict[str, dict[tuple[Any, ...], list[Mapping[str, Any]]]] = {}
+    for item in view.get("position_risk_alerts") or []:
+        contracts = symbols.setdefault(item["symbol"], {})
+        contracts.setdefault(tuple(item["contract_key"]), []).append(item)
+    if not symbols:
+        return []
+
+    def emphasis(text: str) -> str:
+        return f"**{text}**" if markdown else text
+
+    heading = f"{'#' * heading_level} 持仓风险提醒" if markdown else "【持仓风险提醒】"
+    blocks = [_Block(heading, "gap")]
+    for symbol, contracts in symbols.items():
+        first = next(iter(contracts.values()))[0]
+        badge = "🔴" if first["severity"] == "red" else "🟡"
+        lines = [emphasis(f"{badge} {symbol}")]
+        identities: list[str] = []
+        for items in contracts.values():
+            lines.extend(["", emphasis(items[0]["contract"])])
+            alerts: dict[tuple[str, str], list[Mapping[str, Any]]] = {}
+            for item in items:
+                alerts.setdefault((item["alert_code"], item["title"]), []).append(item)
+                if item.get("identity"):
+                    identities.append(item["identity"])
+            for members in alerts.values():
+                first_alert = members[0]
+                badge = "🔴" if first_alert["severity"] == "red" else "🟡"
+                lines.extend(["", emphasis(f"{badge} {first_alert['title']}")])
+                # Keep distinct evidence/messages; never pick one lot's facts
+                # to stand in for a different explanation on another lot.
+                lines.extend(dict.fromkeys(item["message"] for item in members if item["message"]))
+        # Confirm all member identities only when this entire symbol block fits.
+        blocks.append(_Block("\n".join(lines), "gap", identities=dict.fromkeys(identities)))
+    return blocks
+
+
 def _collect_position_risk_alert_views(brief: Mapping[str, Any]) -> list[dict[str, Any]]:
     items: list[dict[str, Any]] = []
     account = brief.get("account")
@@ -3588,6 +3618,9 @@ def _collect_position_risk_alert_views(brief: Mapping[str, Any]) -> list[dict[st
         strike = row.get("strike")
         exp = str(row.get("expiration") or "").strip()
         holding = f"{symbol} {opt_type} {strike} ({exp})".strip()
+        strike_value = _decimal(strike)
+        strike_text = _decimal_text(strike_value) if strike_value is not None else "行权价未知"
+        contract = f"{opt_type or '类型未知'} {strike_text}｜{exp + ' 到期' if exp else '到期日未知'}"
         for alert in alerts:
             if not isinstance(alert, Mapping):
                 continue
@@ -3605,6 +3638,12 @@ def _collect_position_risk_alert_views(brief: Mapping[str, Any]) -> list[dict[st
                     "title": str(alert.get("title") or "持仓风险提醒"),
                     "message": str(alert.get("message") or ""),
                     "holding": holding,
+                    "symbol": symbol or "未知标的",
+                    "contract": contract,
+                    "contract_key": tuple(
+                        _decimal_text(value) if isinstance(value, Decimal) else value
+                        for value in (*_holding_contract_key(row), _upper(row.get("contract_symbol")))
+                    ),
                     "position_lot_id": row.get("position_lot_id"),
                 }
             )

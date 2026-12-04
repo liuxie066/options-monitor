@@ -438,10 +438,11 @@ def _evaluate_deep_itm_parity(ev: _NormalizedRiskEvidence) -> PositionRiskAlert 
     return PositionRiskAlert(
         alert_code=ALERT_DEEP_ITM_PARITY,
         severity=SEVERITY_WARN,
-        title="深度价内趋近零时间价值提醒",
+        title="提前指派风险提醒",
         message=(
-            f"短腿处于深度价内（现价 {spot_val:g} / 行权价 {strike_val:g}），"
-            "提前指派风险升高，请提前核验账户交割资金或正股持仓准备。"
+            f"现价 {spot_val:g}，{'低于' if ev.option_type == 'put' else '高于'}行权价 {strike_val:g}。"
+            "当前持仓触发提前指派风险提醒，请核验账户"
+            f"{'交割资金' if ev.option_type == 'put' else '正股持仓'}准备。"
         ),
         details={
             "delta": ev.delta,
