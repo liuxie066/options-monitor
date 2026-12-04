@@ -367,6 +367,9 @@ def normalize_trade_deal(
     execution = _futu_execution_input(
         {**src, "multiplier": multiplier} if raw_multiplier is None and multiplier is not None else src
     )
+    for err in _standard_account_reference_errors(src, execution):
+        if err not in execution["errors"]:
+            execution["errors"].append(err)
 
     return NormalizedTradeDeal(
         broker="富途",
