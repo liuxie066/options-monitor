@@ -400,13 +400,19 @@ def test_combo_reconciliation_migration_accepts_case_normalized_top_level_accoun
     }
     src_yaml = tmp_path / "config.yaml"
     src_yaml.write_text(yaml.safe_dump(doc, sort_keys=False), encoding="utf-8")
-    # Build succeeds under YAML authoring normalization.
-    built, _meta = resolve_yaml_runtime_config(repo_root=REPO, market="us", config_path=src_yaml)
-    assert built["accounts"] == ["lx"]
-    # Migration must agree with authoring normalization and remove inert combo_reconciliation.
+    # Stage-2 hard-rejects unmigrated combo_reconciliation even when inert 'off'.
+    with pytest.raises(AgentToolError, match="combo_reconciliation has been retired; run om config migrate-switches") as exc_info:
+        resolve_yaml_runtime_config(repo_root=REPO, market="us", config_path=src_yaml)
+    assert exc_info.value.code == "CONFIG_ERROR"
+    # Migration still accepts case-normalized top-level accounts and removes inert combo_reconciliation.
     migrated, changes = migrate_switch_document(doc)
     assert "combo_reconciliation" not in migrated.get("trade_intake", {})
     assert any(item["path"] == "trade_intake.combo_reconciliation" for item in changes)
+    # After migration, YAML authoring normalization builds cleanly.
+    migrated_yaml = tmp_path / "config.migrated.yaml"
+    migrated_yaml.write_text(yaml.safe_dump(migrated, sort_keys=False), encoding="utf-8")
+    built, _meta = resolve_yaml_runtime_config(repo_root=REPO, market="us", config_path=migrated_yaml)
+    assert built["accounts"] == ["lx"]
 
     # Duplicate account after normalization must still be rejected.
     dup_doc = deepcopy(doc)

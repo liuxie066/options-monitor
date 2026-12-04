@@ -27,18 +27,15 @@ _HK_EXECUTION = {"external_id_namespace": "futu.deal", "external_execution_id": 
                  "broker_account_ref": {"broker_id": "futu", "external_account_id": "1001", "environment": "REAL"}}
 
 
-def _source_document(*, account_id="1001", trd_env="REAL", hk_accounts=("lx",), combo_mode=None):
+def _source_document(*, account_id="1001", trd_env="REAL", hk_accounts=("lx",)):
     accounts = {"lx": {"type": "futu", "futu_account_id": account_id,
                        "futu": {"host": "127.0.0.1", "port": 11111, "trd_env": trd_env}}}
     if "sy" in hk_accounts:
         accounts["sy"] = {"type": "futu", "futu_account_id": "2002",
                           "futu": {"host": "127.0.0.1", "port": 22222, "trd_env": "REAL"}}
-    document = {"accounts": accounts,
-                "markets": {"us": {"accounts": ["lx"], "symbols": ["NVDA"]},
-                            "hk": {"accounts": list(hk_accounts), "symbols": ["0700.HK"]}}}
-    if combo_mode:
-        document["trade_intake"] = {"combo_reconciliation": {"accounts": {"lx": combo_mode}}}
-    return document
+    return {"accounts": accounts,
+            "markets": {"us": {"accounts": ["lx"], "symbols": ["NVDA"]},
+                        "hk": {"accounts": list(hk_accounts), "symbols": ["0700.HK"]}}}
 
 
 def _write_runtime_config(tmp_path, runtime_root, *, market, document, name=None):
@@ -128,9 +125,9 @@ def test_source_coordinator_binds_each_market_to_its_own_generated_config(tmp_pa
     repo, _fixture_config, runtime_root = _ledger_fixture(tmp_path, monkeypatch)
     cached = _stub_provider_boundaries(monkeypatch)
     source_yaml, us_path = _write_runtime_config(
-        tmp_path, runtime_root, market="us", document=_source_document(combo_mode="off"))
+        tmp_path, runtime_root, market="us", document=_source_document())
     _, hk_path = _write_runtime_config(
-        tmp_path, runtime_root, market="hk", document=_source_document(combo_mode="off"),
+        tmp_path, runtime_root, market="hk", document=_source_document(),
         name=source_yaml.name)
     _config_path, us_config = load_runtime_config(config_path=us_path, expected_market="us")
     hk_execution_key = execution_identity_from_input(_HK_EXECUTION)

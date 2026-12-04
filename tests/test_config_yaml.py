@@ -590,6 +590,8 @@ def test_yaml_config_rejects_retired_combo_yield_key(tmp_path: Path) -> None:
 def test_runtime_strategy_conversion_rejects_retired_combo_yield_key() -> None:
     with pytest.raises(AgentToolError, match="yield_enhancement has been retired"):
         runtime_strategy_keys_to_yaml_authoring({"yield_enhancement": {"enabled": True}})
+    with pytest.raises(AgentToolError, match="combo_yield has been retired"):
+        runtime_strategy_keys_to_yaml_authoring({"combo_yield": {"enabled": False}})
 
 
 def _wheel_yaml(*, put_min_dte: int = 14, generation: int = 2) -> str:
@@ -785,22 +787,22 @@ markets:
         ),
         pytest.param(
             'trade_intake:\n  combo_reconciliation:\n    default_mode: observe\n    accounts: {}\n',
-            'default_mode is retired',
+            'combo_reconciliation has been retired; run om config migrate-switches',
             id='invalid_combo_reconciliation-1',
         ),
         pytest.param(
             'trade_intake:\n  combo_reconciliation:\n    accounts:\n      LX: confirm\n',
-            'account labels must be lowercase',
+            'combo_reconciliation has been retired; run om config migrate-switches',
             id='invalid_combo_reconciliation-2',
         ),
         pytest.param(
             'trade_intake:\n  combo_reconciliation:\n    accounts:\n      unknown: confirm\n',
-            'is not a configured account',
+            'combo_reconciliation has been retired; run om config migrate-switches',
             id='invalid_combo_reconciliation-3',
         ),
         pytest.param(
             'trade_intake:\n  combo_reconciliation:\n    "accounts ":\n      lx: auto\n',
-            'is not supported in config.yaml',
+            'combo_reconciliation has been retired; run om config migrate-switches',
             id='invalid_combo_reconciliation-trailing-space-accounts',
         ),
         pytest.param(
@@ -810,7 +812,7 @@ markets:
         ),
         pytest.param(
             'trade_intake:\n  combo_reconciliation:\n    123:\n      lx: auto\n',
-            'is not supported in config.yaml',
+            'combo_reconciliation has been retired; run om config migrate-switches',
             id='invalid_combo_reconciliation-non-string-key',
         ),
         pytest.param(
@@ -837,32 +839,39 @@ markets:
         resolve_yaml_runtime_config(repo_root=REPO_ROOT, market="us", config_path=config_path)
 
 
-def test_yaml_combo_yield_stage1_strips_inert_and_rejects_active(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
-    inert_path = _write_yaml(
-        tmp_path / "inert.yaml",
-        _FUTU_ACCOUNTS_YAML
-        + """\
+@pytest.mark.parametrize(
+    "yaml_body,expected_path",
+    [
+        pytest.param(
+            """\
 markets:
   us:
     accounts: [lx]
-    symbols: [NVDA, FUTU]
+    symbols: [NVDA]
     overrides:
       NVDA:
         combo_yield: false
+""",
+            "markets\\.us\\.overrides\\.NVDA\\.combo_yield has been retired; run om config migrate-switches",
+            id="override_bool_false",
+        ),
+        pytest.param(
+            """\
+markets:
+  us:
+    accounts: [lx]
+    symbols: [FUTU]
+    overrides:
       FUTU:
         combo_yield:
           enabled: false
           min_net_credit_retention: 0.70
 """,
-    )
-    cfg, _meta = resolve_yaml_runtime_config(repo_root=REPO_ROOT, market="us", config_path=inert_path)
-    assert all("combo_yield" not in item for item in cfg["symbols"])
-    assert "retired and ignored" in capsys.readouterr().err
-
-    active_path = _write_yaml(
-        tmp_path / "active.yaml",
-        _FUTU_ACCOUNTS_YAML
-        + """\
+            "markets\\.us\\.overrides\\.FUTU\\.combo_yield has been retired; run om config migrate-switches",
+            id="override_dict_enabled_false",
+        ),
+        pytest.param(
+            """\
 markets:
   us:
     accounts: [lx]
@@ -871,9 +880,73 @@ markets:
       NVDA:
         combo_yield: true
 """,
-    )
-    with pytest.raises(AgentToolError, match="combo_yield has been retired"):
-        resolve_yaml_runtime_config(repo_root=REPO_ROOT, market="us", config_path=active_path)
+            "markets\\.us\\.overrides\\.NVDA\\.combo_yield has been retired; run om config migrate-switches",
+            id="override_bool_true",
+        ),
+        pytest.param(
+            """\
+symbol_defaults:
+  combo_yield: false
+markets:
+  us:
+    accounts: [lx]
+    symbols: [NVDA]
+""",
+            "config\\.yaml\\.symbol_defaults\\.combo_yield has been retired; run om config migrate-switches",
+            id="root_symbol_defaults_false",
+        ),
+        pytest.param(
+            """\
+templates:
+  put_base:
+    combo_yield:
+      enabled: false
+markets:
+  us:
+    accounts: [lx]
+    symbols: [NVDA]
+""",
+            "config\\.yaml\\.templates\\.put_base\\.combo_yield has been retired; run om config migrate-switches",
+            id="root_template_enabled_false",
+        ),
+        pytest.param(
+            """\
+markets:
+  us:
+    accounts: [lx]
+    symbols: [NVDA]
+    symbol_defaults:
+      combo_yield:
+        enabled: false
+""",
+            "markets\\.us\\.symbol_defaults\\.combo_yield has been retired; run om config migrate-switches",
+            id="market_symbol_defaults_enabled_false",
+        ),
+        pytest.param(
+            """\
+markets:
+  us:
+    accounts: [lx]
+    symbols: [NVDA]
+    templates:
+      put_base:
+        combo_yield: false
+""",
+            "markets\\.us\\.templates\\.put_base\\.combo_yield has been retired; run om config migrate-switches",
+            id="market_template_false",
+        ),
+    ],
+)
+def test_yaml_combo_yield_stage2_hard_rejects_all_values(
+    tmp_path: Path, yaml_body: str, expected_path: str
+) -> None:
+    from src.application.config_yaml import SYMBOL_OVERRIDE_AUTHORING_FIELDS
+
+    assert "combo_yield" not in SYMBOL_OVERRIDE_AUTHORING_FIELDS
+    config_path = _write_yaml(tmp_path / "config.yaml", _FUTU_ACCOUNTS_YAML + yaml_body)
+    with pytest.raises(AgentToolError, match=expected_path) as exc_info:
+        resolve_yaml_runtime_config(repo_root=REPO_ROOT, market="us", config_path=config_path)
+    assert exc_info.value.code == "CONFIG_ERROR"
 
 
 def test_yaml_config_keeps_explicit_sell_put_underwriting_thresholds(tmp_path: Path) -> None:
@@ -1765,49 +1838,52 @@ markets:
     }
 
 
-def test_yaml_config_stage1_strips_inert_combo_reconciliation_and_rejects_active(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
-    inert_path = _write_yaml(
-        tmp_path / "inert.yaml",
+@pytest.mark.parametrize(
+    "combo_reconciliation_yaml",
+    [
+        pytest.param(
+            "    accounts:\n      lx: off\n",
+            id="inert_accounts_off",
+        ),
+        pytest.param(
+            "    accounts:\n      lx: false\n",
+            id="inert_accounts_false",
+        ),
+        pytest.param(
+            "    accounts: {}\n",
+            id="empty_accounts",
+        ),
+        pytest.param(
+            "    accounts:\n      lx: auto\n",
+            id="active_accounts_auto",
+        ),
+    ],
+)
+def test_yaml_config_stage2_hard_rejects_all_combo_reconciliation(
+    tmp_path: Path, combo_reconciliation_yaml: str
+) -> None:
+    path = _write_yaml(
+        tmp_path / "config.yaml",
         _FUTU_ACCOUNTS_YAML
+        + "trade_intake:\n  combo_reconciliation:\n"
+        + combo_reconciliation_yaml
         + """\
-trade_intake:
-  combo_reconciliation:
-    accounts:
-      lx: off
 markets:
   us:
     accounts: [lx]
     symbols: [NVDA]
 """,
     )
-    cfg, _meta = resolve_yaml_runtime_config(
-        repo_root=REPO_ROOT,
-        market="us",
-        config_path=inert_path,
-    )
-    assert "combo_reconciliation" not in cfg.get("trade_intake", {})
-    assert "retired and ignored" in capsys.readouterr().err
-
-    active_path = _write_yaml(
-        tmp_path / "active.yaml",
-        _FUTU_ACCOUNTS_YAML
-        + """\
-trade_intake:
-  combo_reconciliation:
-    accounts:
-      lx: auto
-markets:
-  us:
-    accounts: [lx]
-    symbols: [NVDA]
-""",
-    )
-    with pytest.raises(AgentToolError, match="has been retired"):
+    with pytest.raises(
+        AgentToolError,
+        match="combo_reconciliation has been retired; run om config migrate-switches",
+    ) as exc_info:
         resolve_yaml_runtime_config(
             repo_root=REPO_ROOT,
             market="us",
-            config_path=active_path,
+            config_path=path,
         )
+    assert exc_info.value.code == "CONFIG_ERROR"
 
 
 def test_yaml_config_rejects_override_for_symbol_not_in_market(tmp_path: Path) -> None:

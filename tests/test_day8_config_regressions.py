@@ -638,22 +638,32 @@ def test_each_legal_symbol_override_survives_build_and_validation(tmp_path, key,
     validate_config(cfg)
 
 
-def test_inert_combo_yield_override_is_stripped_on_build_and_runtime_strictly_guards(tmp_path, capsys):
-    cfg = _yaml_config(tmp_path, override={"combo_yield": {"enabled": False}})
-    assert "combo_yield" not in cfg["symbols"][0]
-    assert "retired and ignored" in capsys.readouterr().err
-    validate_config(cfg)
+def test_stage2_hard_rejects_all_combo_yield_and_combo_reconciliation_in_yaml_and_runtime(tmp_path):
+    from src.application.config_validator import SYMBOL_RUNTIME_FIELDS
+    from src.application.config_yaml import SYMBOL_OVERRIDE_AUTHORING_FIELDS
 
-    # Generated runtime JSON tolerates ONLY strict {enabled: False} with warning; rejects {}, True, 0, None, etc.
-    validate_config(_runtime(symbols=[{"symbol": "NVDA", "combo_yield": {"enabled": False}}]))
-    assert "retired and ignored" in capsys.readouterr().err
-    for bad in (True, False, 0, None, "", [], {}, {"enabled": True}, {"enabled": "false"}, {"enabled": 0}):
+    assert "combo_yield" not in SYMBOL_RUNTIME_FIELDS
+    assert "combo_yield" not in SYMBOL_OVERRIDE_AUTHORING_FIELDS
+
+    # YAML authoring hard-rejects even inert combo_yield: {enabled: False} / False.
+    for val in (False, {"enabled": False}, True, {"enabled": True}):
+        with pytest.raises(AgentToolError, match=r"combo_yield has been retired; run om config migrate-switches"):
+            _yaml_config(tmp_path, override={"combo_yield": val})
+
+    # Runtime JSON validator hard-rejects all combo_yield values, including {enabled: False}.
+    for bad in ({"enabled": False}, True, False, 0, None, "", [], {}, {"enabled": True}, {"enabled": "false"}, {"enabled": 0}):
         with pytest.raises(SystemExit, match=r"NVDA\.combo_yield has been retired"):
             validate_config(_runtime(symbols=[{"symbol": "NVDA", "combo_yield": bad}]))
-    # templates.<name>.combo_yield also strictly checked
-    for bad in (True, 0, None, {}, {"enabled": True}):
+    for bad in ({"enabled": False}, False, True, 0, None, {}, {"enabled": True}):
         with pytest.raises(SystemExit, match=r"templates\.put_base\.combo_yield has been retired"):
             validate_config(_runtime(templates={"put_base": {"combo_yield": bad}}))
+    with pytest.raises(SystemExit, match=r"symbol_defaults\.combo_yield has been retired"):
+        validate_config(_runtime(symbol_defaults={"combo_yield": {"enabled": False}}))
+
+    # Runtime JSON validator hard-rejects trade_intake.combo_reconciliation, even all 'off'.
+    for bad_recon in ({"accounts": {"lx": "off"}}, {"accounts": {}}, {}, None, False):
+        with pytest.raises(SystemExit, match=r"trade_intake\.combo_reconciliation has been retired; run om config migrate-switches"):
+            validate_config(_runtime(accounts=["lx"], trade_intake={"combo_reconciliation": bad_recon}))
 
 
 def test_symbol_override_typo_rejected_in_authoring_and_runtime(tmp_path):

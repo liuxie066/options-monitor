@@ -83,10 +83,7 @@ def test_resolve_trade_intake_config_uses_defaults() -> None:
         "interval_sec": 300,
         "lookback_hours": 6.0,
     }
-    assert out["combo_reconciliation"] == {
-
-        "accounts": {},
-    }
+    assert "combo_reconciliation" not in out
     assert out["settlement_observation"] == {"enabled": True}
 
 
@@ -201,12 +198,6 @@ def test_resolve_trade_intake_sources_uses_account_opend_settings_for_multiple_a
                 "futu": {"account_id": "222", "host": "127.0.0.1", "port": 11112},
             },
         },
-        "trade_intake": {
-            "combo_reconciliation": {
-
-                "accounts": {"lx": "off", "sy": "off"},
-            }
-        },
     }
 
     out = resolve_trade_intake_sources(
@@ -227,10 +218,35 @@ def test_resolve_trade_intake_sources_uses_account_opend_settings_for_multiple_a
     assert out[1]["account_mapping"] == {"222": "sy"}
     assert str(out[0]["state_path"]) == "output_shared/state/trade_intake/lx/state.json"
     assert str(out[1]["status_path"]) == "output_shared/state/trade_intake/sy/status.json"
-    assert [item["combo_reconciliation_mode"] for item in out] == [
-        "off",
-        "off",
-    ]
+    assert all("combo_reconciliation_mode" not in item for item in out)
+
+
+@pytest.mark.parametrize(
+    "combo_reconciliation",
+    [
+        {"accounts": {"lx": "off", "sy": "off"}},
+        {"accounts": {}},
+        {},
+        None,
+    ],
+)
+def test_trade_intake_resolvers_hard_reject_retired_combo_reconciliation(
+    combo_reconciliation: object,
+) -> None:
+    cfg = {
+        "accounts": ["lx", "sy"],
+        "trade_intake": {"combo_reconciliation": combo_reconciliation},
+    }
+    with pytest.raises(
+        ValueError,
+        match=r"trade_intake\.combo_reconciliation has been retired; run om config migrate-switches",
+    ):
+        resolve_trade_intake_config(cfg)
+    with pytest.raises(
+        ValueError,
+        match=r"trade_intake\.combo_reconciliation has been retired; run om config migrate-switches",
+    ):
+        resolve_trade_intake_sources(cfg)
 
 
 def test_resolve_trade_intake_sources_keeps_legacy_paths_for_single_source() -> None:
