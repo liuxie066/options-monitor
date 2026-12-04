@@ -129,6 +129,9 @@ def test_underlying_alias_controls_reach_real_writer(tmp_path, monkeypatch, orig
     assert (after["status"], after["result"], after["payload_version"]) == (
         before["status"], before["result"], before["payload_version"])
     assert repo.list_trade_events() == events and len(repo.list_position_lots()) == 1
+    replayed = process(payload, config={"intake": {"symbol_aliases": aliases}}, allow_external_lookup=False)
+    assert (replayed["status"], replayed["reason"]) == ("skipped", "duplicate"), replayed
+    assert repo.list_trade_events() == events and len(repo.list_position_lots()) == 1
 
 
 def test_underlying_conflict_preview_has_no_inbox_or_ledger_write(tmp_path, monkeypatch):

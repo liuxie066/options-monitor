@@ -979,6 +979,10 @@ def normalize_trade_deal(
         for key in _SYMBOL_KEYS
         if key in src and src.get(key) not in (None, "")
     }
+    resolved_symbol_fields = {
+        key: normalize_symbol_candidate(value, symbol_aliases=symbol_aliases)
+        for key, value in raw_symbol_fields.items()
+    }
     symbol = pick_first_normalized_symbol(src, *_SYMBOL_KEYS, symbol_aliases=symbol_aliases)
     if symbol is None:
         root_symbol = normalize_symbol_candidate(
@@ -1059,6 +1063,14 @@ def normalize_trade_deal(
     execution = _futu_execution_input(
         {**src, "multiplier": multiplier} if raw_multiplier is None and multiplier is not None else src
     )
+    resolved_symbol_values = {value for value in resolved_symbol_fields.values() if value}
+    option_code_symbol = normalize_symbol_candidate(
+        option_code_info.get("option_code_root"), symbol_aliases=symbol_aliases
+    )
+    if len(resolved_symbol_values) > 1 or (
+        option_code_symbol and resolved_symbol_values and resolved_symbol_values != {option_code_symbol}
+    ):
+        execution["errors"].append("invalid:execution_input:top_level_economic_conflict")
     for err in _standard_account_reference_errors(src, execution):
         if err not in execution["errors"]:
             execution["errors"].append(err)
@@ -1088,6 +1100,7 @@ def normalize_trade_deal(
             "symbol": {
                 "canonical": symbol,
                 "raw_fields": raw_symbol_fields,
+                "resolved_fields": resolved_symbol_fields,
                 "option_code": option_code_info,
             },
             "multiplier_resolution": multiplier_diagnostics,

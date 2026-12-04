@@ -4296,6 +4296,18 @@ def _assert_flat_contract_fields_match(
             _consume_option_code(raw_val, opt_info)
             continue
         upper = raw_val.strip().upper()
+        resolved_aliases = raw_payload.get("_normalized_symbol_aliases")
+        resolved_alias = (
+            resolved_aliases.get(upper)
+            if isinstance(resolved_aliases, Mapping)
+            else None
+        )
+        if resolved_alias not in (None, ""):
+            resolved_canonical = canonical_symbol(resolved_alias) or canonical_contract_symbol(resolved_alias)
+            if not resolved_canonical or resolved_canonical != nested_symbol:
+                raise ValueError("trade_execution_economic_conflict")
+            parsed_symbols.add(resolved_canonical)
+            continue
         ident = resolve_symbol_identity(raw_val)
         if ident is not None:
             parsed_symbols.add(ident.canonical)
@@ -4689,6 +4701,36 @@ def _trade_event_from_normalized_deal(deal: Any) -> TradeEvent:
         if position_effect == "open"
         else strip_retired_strategy_metadata(raw_input)
     )
+    # Persist the normalizer's resolved spellings so later event replay can
+    # revalidate configured symbol aliases without treating them as conflicts.
+    raw_payload.pop("_normalized_symbol_aliases", None)
+    diagnostics = getattr(deal, "normalization_diagnostics", {}) or {}
+    symbol_diagnostics = diagnostics.get("symbol") if isinstance(diagnostics, Mapping) else None
+    resolved_symbol_fields = (
+        symbol_diagnostics.get("resolved_fields")
+        if isinstance(symbol_diagnostics, Mapping)
+        else None
+    )
+    if isinstance(resolved_symbol_fields, Mapping):
+        normalized_symbol = canonical_symbol(getattr(deal, "symbol", "") or "")
+        raw_symbol_fields = (
+            symbol_diagnostics.get("raw_fields")
+            if isinstance(symbol_diagnostics.get("raw_fields"), Mapping)
+            else {}
+        )
+        aliases = {
+            str(raw_value).strip().upper(): str(resolved_symbol_fields[field_name]).strip().upper()
+            for field_name, raw_value in raw_symbol_fields.items()
+            if field_name in resolved_symbol_fields
+            and resolved_symbol_fields[field_name] not in (None, "")
+        }
+        aliases = {
+            raw_value: resolved_value
+            for raw_value, resolved_value in aliases.items()
+            if raw_value and resolved_value == normalized_symbol
+        }
+        if aliases:
+            raw_payload["_normalized_symbol_aliases"] = aliases
     raw_payload.pop("fields", None)
     event_type = _event_type_from_position_effect(position_effect, raw_payload=raw_payload)
     outer_effect = (
