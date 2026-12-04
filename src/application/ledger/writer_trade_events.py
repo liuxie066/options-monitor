@@ -956,6 +956,15 @@ def persist_trade_event_object(repo: Any, event: Any) -> LedgerWriteResult:
             else item
             for item in storage_events
         ]
+        storage_events = [
+            _event_with_existing_audited_trade_time_correction(
+                item,
+                existing_by_id[item.event_id],
+            )
+            if item.event_id in existing_by_id
+            else item
+            for item in storage_events
+        ]
         observed_at_ms = utc_now_ms()
         storage_events = _prepare_fee_evidence_for_storage(
             storage_events,
@@ -1791,6 +1800,80 @@ def _event_with_existing_historical_combo_attribution(
     for key in changed_keys:
         raw_payload[key] = copy.deepcopy(existing_raw[key])
     return replace(event, raw_payload=raw_payload)
+
+
+def _event_with_existing_audited_trade_time_correction(
+    event: TradeEvent,
+    existing: Mapping[str, Any],
+) -> TradeEvent:
+    """Normalize verified controlled trade-time correction differences on historical open replay."""
+    if event.event_type != "open":
+        return event
+    existing_raw = existing.get("raw_payload")
+    if not isinstance(existing_raw, dict):
+        return event
+    if "trade_time_correction_provenance" not in existing_raw:
+        return event
+    stored_event = _canonical_storage_event(existing)
+    if stored_event.event_type != "open":
+        return event
+    incoming_time_ms = int(event.event_time_ms)
+    stored_time_ms = int(stored_event.event_time_ms)
+    if incoming_time_ms == stored_time_ms:
+        return event
+    if not _has_valid_audited_trade_time_correction(
+        stored_event,
+        existing_raw,
+        expected_before_ms=incoming_time_ms,
+        expected_after_ms=stored_time_ms,
+        outer_broker=normalize_broker(stored_event.contract_key.broker),
+        outer_event_type=str(stored_event.event_type or "").strip().lower(),
+        outer_contracts=_safe_finite_decimal(stored_event.contracts),
+    ):
+        return event
+    raw_payload = dict(event.raw_payload or {})
+    if "trade_time_correction_provenance" in raw_payload:
+        if raw_payload["trade_time_correction_provenance"] != existing_raw["trade_time_correction_provenance"]:
+            return event
+    else:
+        raw_payload["trade_time_correction_provenance"] = copy.deepcopy(
+            existing_raw["trade_time_correction_provenance"]
+        )
+    if "opend_order_evidence" in existing_raw:
+        if "opend_order_evidence" in raw_payload:
+            if raw_payload["opend_order_evidence"] != existing_raw["opend_order_evidence"]:
+                return event
+        else:
+            raw_payload["opend_order_evidence"] = copy.deepcopy(
+                existing_raw["opend_order_evidence"]
+            )
+    if (
+        "trade_time_ms" in raw_payload
+        and "trade_time_ms" in existing_raw
+        and raw_payload["trade_time_ms"] != existing_raw["trade_time_ms"]
+    ):
+        try:
+            if (
+                int(raw_payload["trade_time_ms"]) == incoming_time_ms
+                and int(existing_raw["trade_time_ms"]) == stored_time_ms
+            ):
+                raw_payload["trade_time_ms"] = existing_raw["trade_time_ms"]
+        except (TypeError, ValueError):
+            return event
+    if (
+        "occurred_at_utc" in raw_payload
+        and "occurred_at_utc" in existing_raw
+        and raw_payload["occurred_at_utc"] != existing_raw["occurred_at_utc"]
+    ):
+        try:
+            if (
+                execution_instant_milliseconds(raw_payload["occurred_at_utc"]) == incoming_time_ms
+                and execution_instant_milliseconds(existing_raw["occurred_at_utc"]) == stored_time_ms
+            ):
+                raw_payload["occurred_at_utc"] = existing_raw["occurred_at_utc"]
+        except ValueError:
+            return event
+    return replace(event, event_time_ms=stored_time_ms, raw_payload=raw_payload)
 
 
 def _safe_finite_decimal(value: Any) -> Decimal | None:
@@ -2854,6 +2937,10 @@ def verify_existing_normalized_open_replay(
         existing_dict,
         incoming_raw_input=raw_input,
     )
+    incoming_event = _event_with_existing_audited_trade_time_correction(
+        incoming_event,
+        existing_dict,
+    )
     incoming_event = _event_with_existing_fee_evidence(incoming_event, existing_dict)
     incoming_event = _event_with_existing_cash_conversions(incoming_event, existing_dict)
     existing_encoded = encode_trade_event_for_storage(existing_dict)
@@ -3133,6 +3220,15 @@ def persist_trade_event_objects_atomically(
                 raise ValueError("stock settlement allocation replay source conflicts")
         storage_events = [
             _event_with_existing_historical_combo_attribution(
+                event,
+                existing_by_id[event.event_id],
+            )
+            if event.event_id in existing_by_id
+            else event
+            for event in storage_events
+        ]
+        storage_events = [
+            _event_with_existing_audited_trade_time_correction(
                 event,
                 existing_by_id[event.event_id],
             )
@@ -3819,6 +3915,42 @@ def _canonical_close_events_from_resolution(
         )
     return out
 
+def _assert_raw_nested_execution_matches_dto(
+    raw_nested_exec: Mapping[str, Any],
+    normalized_dto_execution: Mapping[str, Any],
+) -> None:
+    """Reject economic or order-identity contradictions between raw_payload['execution_input'] and deal.execution_input."""
+    nested_explicit_errors = list(raw_nested_exec.get("errors") or [])
+    if nested_explicit_errors:
+        raise ValueError(
+            f"trade_execution_input_invalid:{','.join(dict.fromkeys(nested_explicit_errors))}"
+        )
+    nested_norm = (
+        normalize_persisted_execution_input(raw_nested_exec)
+        if raw_nested_exec.get("schema_version") in (None, "")
+        else normalize_execution_input(raw_nested_exec)
+    )
+    if nested_norm["errors"]:
+        raise ValueError(
+            f"trade_execution_input_invalid:{','.join(dict.fromkeys(nested_norm['errors']))}"
+        )
+    require_same_execution(nested_norm, dict(normalized_dto_execution))
+    # Controlled late order enrichment allows missing->present order binding, never erasing an existing order ID.
+    nested_order_id = str(nested_norm.get("external_order_id") or "").strip()
+    nested_order_ns = str(nested_norm.get("external_order_namespace") or "").strip()
+    dto_order_id = str(normalized_dto_execution.get("external_order_id") or "").strip()
+    dto_order_ns = str(normalized_dto_execution.get("external_order_namespace") or "").strip()
+    if nested_order_id and not dto_order_id:
+        raise ValueError("trade_execution_economic_conflict")
+    if nested_order_ns and not dto_order_ns:
+        raise ValueError("trade_execution_economic_conflict")
+    if dto_order_ns in {"", "futu.order"} and nested_order_ns in {"", "futu.order"}:
+        for alias_key in ("order_id", "orderID"):
+            alias_val = str(raw_nested_exec.get(alias_key) or "").strip()
+            if alias_val and alias_val != dto_order_id:
+                raise ValueError("trade_execution_economic_conflict")
+
+
 def _trade_event_from_normalized_deal(deal: Any) -> TradeEvent:
     trade_side = normalize_trade_side(getattr(deal, "side", None)) or ""
     position_effect = normalize_position_effect(getattr(deal, "position_effect", None)) or ""
@@ -3849,7 +3981,8 @@ def _trade_event_from_normalized_deal(deal: Any) -> TradeEvent:
         if is_invalid_physical_account_value(getattr(deal, "futu_account_id", None)):
             raise ValueError("trade_execution_identity_conflict")
         # Revalidate source economics before any write; split DTO quantities are allocations.
-        errors = normalize_execution_input(execution)["errors"]
+        normalized_execution = normalize_execution_input(execution)
+        errors = list(normalized_execution["errors"])
         errors.extend(execution.get("errors") or [])
         if errors:
             raise ValueError(f"trade_execution_input_invalid:{','.join(dict.fromkeys(errors))}")
@@ -3902,6 +4035,8 @@ def _trade_event_from_normalized_deal(deal: Any) -> TradeEvent:
             exec_physical and any(pid != exec_physical for pid in incoming_physical_ids)
         ):
             raise ValueError("trade_execution_identity_conflict")
+        if isinstance(raw_nested_exec, Mapping) and raw_nested_exec and raw_nested_exec is not execution:
+            _assert_raw_nested_execution_matches_dto(raw_nested_exec, normalized_execution)
     source_deal_id = str(getattr(deal, "deal_id", "") or "").strip()
     event_id = broker_external_event_key(deal)
     event_type = _event_type_from_position_effect(position_effect, raw_payload=raw_payload)

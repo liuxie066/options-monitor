@@ -757,7 +757,7 @@ def validate_opend_trade_time_evidence(
     order_accounts: set[str] = set()
     trade_times: list[int] = []
     any_declared_deals = False
-    order_deal_records: list[tuple[str, bool, bool]] = []
+    order_deal_records: list[tuple[str, bool, bool, bool]] = []
     quantity = 0
     for order in orders:
         if not isinstance(order, Mapping):
@@ -835,13 +835,20 @@ def validate_opend_trade_time_evidence(
         if order_has_declared_deals:
             any_declared_deals = True
         if expected_deal_id and order_has_declared_deals:
+            order_claims_expected_deal = (
+                expected_deal_id in order_scalar_deals
+                or expected_deal_id in order_list_deals
+            )
             if order_scalar_deals:
                 order_matches_expected_deal = next(iter(order_scalar_deals)) == expected_deal_id
             else:
                 order_matches_expected_deal = expected_deal_id in order_list_deals
         else:
+            order_claims_expected_deal = False
             order_matches_expected_deal = False
-        order_deal_records.append((order_id, order_has_declared_deals, order_matches_expected_deal))
+        order_deal_records.append(
+            (order_id, order_has_declared_deals, order_matches_expected_deal, order_claims_expected_deal)
+        )
         order_ids.append(order_id)
         trade_times.append(raw_time)
         quantity += raw_quantity
@@ -868,13 +875,23 @@ def validate_opend_trade_time_evidence(
             raise ValueError("trade time correction OpenD deal id does not match the event")
     if expected_deal_id and any_declared_deals:
         if is_historical_multi_order_aggregate:
-            if not any(matches for _oid, _has, matches in order_deal_records):
-                raise ValueError("trade time correction OpenD deal id does not match the event")
             if expected_order_id:
-                for oid, has_declared, matches in order_deal_records:
-                    if oid == expected_order_id and has_declared and not matches:
+                target_matched = False
+                for oid, has_declared, matches, claims in order_deal_records:
+                    if oid == expected_order_id:
+                        if not has_declared or not matches:
+                            raise ValueError("trade time correction OpenD deal id does not match the event")
+                        target_matched = True
+                    elif claims:
                         raise ValueError("trade time correction OpenD deal id does not match the event")
-        elif not all(has_declared and matches for _oid, has_declared, matches in order_deal_records):
+                if not target_matched:
+                    raise ValueError("trade time correction OpenD deal id does not match the event")
+            else:
+                matching_orders = [oid for oid, _has, matches, _claims in order_deal_records if matches]
+                claiming_orders = [oid for oid, _has, _matches, claims in order_deal_records if claims]
+                if len(matching_orders) != 1 or len(claiming_orders) != 1 or matching_orders != claiming_orders:
+                    raise ValueError("trade time correction OpenD deal id does not match the event")
+        elif not all(has_declared and matches for _oid, has_declared, matches, _claims in order_deal_records):
             raise ValueError("trade time correction OpenD deal id does not match the event")
     if expected_contracts is None or Decimal(quantity) != expected_contracts:
         raise ValueError("trade time correction OpenD quantity does not match the event")
@@ -1061,22 +1078,24 @@ def adjust_patch_retired_combo_declarations_forbidden(
     if not isinstance(patch, Mapping):
         return False
 
-    def _may_declare_retired(container: Mapping[str, Any]) -> bool:
-        return (
-            is_retired_combo_strategy(container.get("strategy"))
-            or is_retired_yield_enhancement_mode(container.get("yield_enhancement_mode"))
-            or is_retired_combo_group_id(container.get("strategy_group_id"))
-            or bool(str(container.get("leg_role") or "").strip())
-            or bool(str(container.get("pair_intent_id") or "").strip())
+    def _has_strategy_or_group_declaration(container: Mapping[str, Any]) -> bool:
+        return any(
+            key in container and container.get(key) is not None
+            for key in _COMBO_RELATION_SEMANTIC_FIELDS
+        ) or any(
+            key in container and bool(str(container.get(key) or "").strip())
+            for key in ("structure_mode", "expiry_structure")
         )
 
-    if not _may_declare_retired(patch) and not any(
+    if not _has_strategy_or_group_declaration(patch) and not any(
         isinstance(patch.get(key), Mapping) for key in _RETIRED_COMBO_SNAPSHOT_KEYS
     ):
         return False
     snapshots = _iter_retired_combo_snapshots(patch)
     containers: list[Mapping[str, Any]] = [patch, *(snap for _key, snap, _depth in snapshots)]
-    if not _may_declare_retired(patch) and not any(_may_declare_retired(snap) for _key, snap, _depth in snapshots):
+    if not _has_strategy_or_group_declaration(patch) and not any(
+        _has_strategy_or_group_declaration(snap) for _key, snap, _depth in snapshots
+    ):
         return False
     pre_is_retired = payload_has_retired_combo_attribution(pre_event_state)
     pre_fields = _effective_combo_relation_fields(pre_event_state)
@@ -1109,6 +1128,11 @@ def adjust_patch_retired_combo_declarations_forbidden(
         pair_id = _normalize_combo_relation_field("pair_intent_id", container.get("pair_intent_id"))
         if pair_id and pre_is_retired and pair_id != pre_fields["pair_intent_id"]:
             return True
+        if pre_is_retired:
+            for field in _COMBO_RELATION_SEMANTIC_FIELDS:
+                val = _normalize_combo_relation_field(field, container.get(field))
+                if val and val != pre_fields[field]:
+                    return True
 
     for snap_key, snap, depth in snapshots:
         if (depth > 1 or snap_key != "strategy_snapshot") and is_retired_combo_group_id(
@@ -1118,8 +1142,14 @@ def adjust_patch_retired_combo_declarations_forbidden(
         if pre_is_retired:
             for field in _COMBO_RELATION_SEMANTIC_FIELDS:
                 val = _normalize_combo_relation_field(field, snap.get(field))
-                if val and val != pre_fields[field]:
+                if not val:
+                    continue
+                if val != pre_fields[field]:
                     return True
+                if field in patch and patch.get(field) is not None:
+                    top_val = _normalize_combo_relation_field(field, patch.get(field))
+                    if top_val != val:
+                        return True
     return False
 
 
