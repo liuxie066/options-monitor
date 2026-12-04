@@ -766,6 +766,19 @@ def validate_opend_trade_time_evidence(
     if len(event_deal_ids) > 1:
         raise ValueError("trade time correction event execution identity is conflicting")
     expected_deal_id = next(iter(event_deal_ids), "")
+    expected_deal_ns = "futu.deal" if expected_deal_id else ""
+    if not expected_deal_id and not same_deal_ns:
+        ext_deal_ids = {
+            text
+            for val in (exec_map.get("external_execution_id"), raw.get("external_execution_id"))
+            for text in [str(val or "").strip()]
+            if text
+        }
+        if len(ext_deal_ids) > 1:
+            raise ValueError("trade time correction event execution identity is conflicting")
+        if ext_deal_ids:
+            expected_deal_id = next(iter(ext_deal_ids))
+            expected_deal_ns = exec_deal_ns
     is_standard_single_execution = bool(
         isinstance(execution, Mapping)
         and str(exec_map.get("external_execution_id") or "").strip()
@@ -840,8 +853,7 @@ def validate_opend_trade_time_evidence(
             if order_deal_ns in {"", "futu.deal"}
             else ("deal_id", "dealID")
         )
-        order_scalar_deals: set[str] = set()
-        order_scoped_deals: set[tuple[str, str]] = set()
+        order_scalar_deals_by_ns: dict[str, set[str]] = {}
         for deal_key in scalar_deal_keys:
             if deal_key in order and order.get(deal_key) is not None:
                 raw_scalar = order.get(deal_key)
@@ -850,8 +862,7 @@ def validate_opend_trade_time_evidence(
                 deal_text = str(raw_scalar).strip()
                 if not deal_text:
                     raise ValueError(f"trade time correction OpenD order {deal_key} is empty")
-                order_scalar_deals.add(deal_text)
-                order_scoped_deals.add(("futu.deal", deal_text))
+                order_scalar_deals_by_ns.setdefault("futu.deal", set()).add(deal_text)
         if order_deal_ns not in {"", "futu.deal"} and "external_execution_id" in order and order.get("external_execution_id") is not None:
             raw_ext_exec = order.get("external_execution_id")
             if is_invalid_physical_account_value(raw_ext_exec):
@@ -859,32 +870,42 @@ def validate_opend_trade_time_evidence(
             ext_exec_text = str(raw_ext_exec).strip()
             if not ext_exec_text:
                 raise ValueError("trade time correction OpenD order external_execution_id is empty")
-            order_scoped_deals.add((effective_deal_ns, ext_exec_text))
-        for deal_text in order_list_deals:
-            order_scoped_deals.add((effective_deal_ns, deal_text))
-        if len(order_scalar_deals) > 1:
-            raise ValueError("trade time correction OpenD order deal id is conflicting")
-        if order_scalar_deals and order_has_deal_ids_list:
-            if next(iter(order_scalar_deals)) not in order_list_deals:
+            order_scalar_deals_by_ns.setdefault(effective_deal_ns, set()).add(ext_exec_text)
+        for scalar_values in order_scalar_deals_by_ns.values():
+            if len(scalar_values) > 1:
                 raise ValueError("trade time correction OpenD order deal id is conflicting")
-        for deal_ns, deal_text in order_scoped_deals:
-            scope_key = (order_physical, deal_ns, deal_text)
+        order_scalar_scoped_deals: set[tuple[str, str, str]] = {
+            (order_physical, scalar_ns, deal_text)
+            for scalar_ns, scalar_values in order_scalar_deals_by_ns.items()
+            for deal_text in scalar_values
+        }
+        order_list_scoped_deals: set[tuple[str, str, str]] = {
+            (order_physical, effective_deal_ns, deal_text)
+            for deal_text in order_list_deals
+        }
+        if order_has_deal_ids_list:
+            for scope_key in order_scalar_scoped_deals:
+                if scope_key[1] == effective_deal_ns and scope_key not in order_list_scoped_deals:
+                    raise ValueError("trade time correction OpenD order deal id is conflicting")
+        order_scoped_deals = order_scalar_scoped_deals | order_list_scoped_deals
+        for scope_key in order_scoped_deals:
             prior_order = seen_deals_by_scope.get(scope_key)
             if prior_order is not None and prior_order != order_id:
                 raise ValueError("trade time correction OpenD deal id must be unique across orders")
             seen_deals_by_scope[scope_key] = order_id
-        order_has_declared_deals = order_has_deal_ids_list or bool(order_scalar_deals)
+        order_has_declared_deals = bool(order_scoped_deals)
         if order_has_declared_deals:
             any_declared_deals = True
-        if expected_deal_id and order_has_declared_deals:
-            order_claims_expected_deal = (
-                expected_deal_id in order_scalar_deals
-                or expected_deal_id in order_list_deals
-            )
-            if order_scalar_deals:
-                order_matches_expected_deal = next(iter(order_scalar_deals)) == expected_deal_id
+        if expected_deal_id and expected_deal_ns and order_has_declared_deals:
+            expected_deal_key = (order_physical, expected_deal_ns, expected_deal_id)
+            order_claims_expected_deal = expected_deal_key in order_scoped_deals
+            expected_ns_scalars = {
+                scope_key for scope_key in order_scalar_scoped_deals if scope_key[1] == expected_deal_ns
+            }
+            if expected_ns_scalars:
+                order_matches_expected_deal = expected_deal_key in expected_ns_scalars
             else:
-                order_matches_expected_deal = expected_deal_id in order_list_deals
+                order_matches_expected_deal = expected_deal_key in order_list_scoped_deals
         else:
             order_claims_expected_deal = False
             order_matches_expected_deal = False

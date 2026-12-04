@@ -9,6 +9,7 @@ from typing import Any
 from domain.domain.ledger.position_fields import normalize_option_type
 from domain.domain.option_position_identity import normalize_broker, normalize_currency
 from domain.domain.trade_execution import (
+    _FUTU_ECONOMIC_ALIASES,
     _SYMBOL_KEYS,
     _futu_asset_type,
     _futu_execution_input,
@@ -250,6 +251,159 @@ def _is_legal_broker_deal_completion_quantity(
     return alloc_dec > 0 and alloc_dec <= exp_dec
 
 
+def _has_full_top_level_standard_execution_declaration(src: Mapping[str, Any]) -> bool:
+    if not isinstance(src.get("execution_input"), Mapping):
+        return False
+    schema_version = str(src.get("schema_version") or "").strip()
+    return schema_version == "trade_execution.v1" or schema_version.startswith("trade_execution.")
+
+
+def _top_level_price_alias_conflict(src: Mapping[str, Any], execution: Mapping[str, Any]) -> bool:
+    parsed_prices: set[str] = set()
+    for price_key in _FUTU_ECONOMIC_ALIASES["price"]:
+        raw_price = src.get(price_key)
+        if raw_price in (None, ""):
+            continue
+        try:
+            norm_price = canonical_decimal(str(raw_price) if isinstance(raw_price, float) else raw_price)
+        except ValueError:
+            return True
+        if norm_price is not None:
+            parsed_prices.add(norm_price)
+    if len(parsed_prices) > 1:
+        return True
+    if len(parsed_prices) == 1:
+        norm_price = next(iter(parsed_prices))
+        if execution.get("price") is not None and norm_price != execution.get("price"):
+            return True
+    return False
+
+
+def _top_level_quantity_alias_conflict(src: Mapping[str, Any], execution: Mapping[str, Any]) -> bool:
+    parsed_quantities: set[str] = set()
+    for qty_key in _FUTU_ECONOMIC_ALIASES["quantity"]:
+        raw_qty = src.get(qty_key)
+        if raw_qty in (None, ""):
+            continue
+        try:
+            norm_qty = canonical_decimal(str(raw_qty) if isinstance(raw_qty, float) else raw_qty)
+        except ValueError:
+            return True
+        if norm_qty is not None:
+            parsed_quantities.add(norm_qty)
+    if len(parsed_quantities) > 1:
+        return True
+    if len(parsed_quantities) == 1:
+        norm_qty = next(iter(parsed_quantities))
+        if (
+            execution.get("quantity") is not None
+            and norm_qty != execution.get("quantity")
+            and not _is_legal_broker_deal_completion_quantity(
+                src,
+                expected_qty=execution.get("quantity"),
+                allocated_qty=norm_qty,
+            )
+        ):
+            return True
+    return False
+
+
+def _partial_instrument_ref_conflict(
+    top_inst: Any,
+    nested_inst: Mapping[str, Any],
+) -> bool:
+    if top_inst in (None, {}):
+        return False
+    if not isinstance(top_inst, Mapping):
+        return True
+    raw_asset_type = top_inst.get("asset_type")
+    if raw_asset_type not in (None, ""):
+        if isinstance(raw_asset_type, bool) or not isinstance(raw_asset_type, str):
+            return True
+        norm_asset_type = raw_asset_type.strip().lower()
+        if norm_asset_type not in {"stock", "option"}:
+            return True
+        if nested_inst.get("asset_type") and norm_asset_type != nested_inst.get("asset_type"):
+            return True
+    for upper_key in ("symbol", "market"):
+        raw_val = top_inst.get(upper_key)
+        if raw_val in (None, ""):
+            continue
+        if isinstance(raw_val, bool) or not isinstance(raw_val, str):
+            return True
+        norm_val = raw_val.strip().upper()
+        if nested_inst.get(upper_key) and norm_val != nested_inst.get(upper_key):
+            return True
+    raw_ccy = top_inst.get("currency")
+    if raw_ccy not in (None, ""):
+        try:
+            norm_ccy = normalize_currency(raw_ccy)
+        except Exception:
+            return True
+        if nested_inst.get("currency") and norm_ccy != nested_inst.get("currency"):
+            return True
+    raw_opt_type = top_inst.get("option_type")
+    if raw_opt_type not in (None, ""):
+        if isinstance(raw_opt_type, bool) or not isinstance(raw_opt_type, str):
+            return True
+        opt_lower = raw_opt_type.strip().lower()
+        norm_opt_type = {"p": "put", "c": "call"}.get(opt_lower, opt_lower)
+        if norm_opt_type not in {"put", "call"} or nested_inst.get("asset_type") == "stock":
+            return True
+        if nested_inst.get("option_type") and norm_opt_type != nested_inst.get("option_type"):
+            return True
+    raw_strike = top_inst.get("strike")
+    if raw_strike not in (None, ""):
+        if nested_inst.get("asset_type") == "stock":
+            return True
+        try:
+            norm_strike = canonical_decimal(str(raw_strike) if isinstance(raw_strike, float) else raw_strike)
+        except ValueError:
+            return True
+        if norm_strike is None or Decimal(norm_strike) <= 0:
+            return True
+        if nested_inst.get("strike") is not None and norm_strike != nested_inst.get("strike"):
+            return True
+    raw_exp = top_inst.get("expiration_ymd")
+    if raw_exp not in (None, ""):
+        if nested_inst.get("asset_type") == "stock":
+            return True
+        norm_exp = normalize_contract_expiration(raw_exp)
+        if not norm_exp:
+            return True
+        if nested_inst.get("expiration_ymd") and norm_exp != nested_inst.get("expiration_ymd"):
+            return True
+    raw_mult = top_inst.get("multiplier")
+    if raw_mult not in (None, ""):
+        if nested_inst.get("asset_type") == "stock":
+            return True
+        try:
+            norm_mult = canonical_decimal(str(raw_mult) if isinstance(raw_mult, float) else raw_mult)
+        except ValueError:
+            return True
+        if norm_mult is None or Decimal(norm_mult) <= 0 or Decimal(norm_mult) != Decimal(norm_mult).to_integral_value():
+            return True
+        if nested_inst.get("multiplier") is not None and norm_mult != nested_inst.get("multiplier"):
+            return True
+    if "deliverable" in top_inst and top_inst.get("deliverable") is not None:
+        if nested_inst.get("asset_type") == "stock":
+            return True
+        top_deliv = top_inst.get("deliverable")
+        if not isinstance(top_deliv, Mapping):
+            return True
+        norm_deliv = dict(top_deliv)
+        for num_key in ("quantity", "amount", "multiplier", "ratio"):
+            if num_key in norm_deliv and norm_deliv[num_key] not in (None, ""):
+                try:
+                    raw_num = norm_deliv[num_key]
+                    norm_deliv[num_key] = canonical_decimal(str(raw_num) if isinstance(raw_num, float) else raw_num)
+                except ValueError:
+                    return True
+        if norm_deliv != nested_inst.get("deliverable"):
+            return True
+    return False
+
+
 def _top_level_standard_execution_errors(
     src: Mapping[str, Any],
     execution: Mapping[str, Any],
@@ -264,25 +418,7 @@ def _top_level_standard_execution_errors(
         return []
 
     errors: list[str] = []
-    has_top_standard_declaration = bool(
-        src.get("schema_version") == "trade_execution.v1"
-        or isinstance(src.get("instrument_ref"), Mapping)
-        or (
-            isinstance(src.get("broker_account_ref"), Mapping)
-            and any(
-                src.get(key) not in (None, "")
-                for key in (
-                    "price",
-                    "quantity",
-                    "side",
-                    "occurred_at_utc",
-                    "currency",
-                    "external_execution_id",
-                    "external_id_namespace",
-                )
-            )
-        )
-    )
+    has_top_standard_declaration = _has_full_top_level_standard_execution_declaration(src)
 
     nested_order_ns = str(execution.get("external_order_namespace") or "").strip()
     nested_order_id = str(execution.get("external_order_id") or "").strip()
@@ -313,51 +449,50 @@ def _top_level_standard_execution_errors(
                 errors.append("invalid:execution_input:top_level_economic_conflict")
         if top_econ != nested_econ:
             errors.append("invalid:execution_input:top_level_economic_conflict")
-        if top_content["associations"] != nested_content["associations"]:
-            errors.append("invalid:execution_input:top_level_economic_conflict")
+        # Unidirectional enrichment (missing -> present) is allowed; erasing, swapping,
+        # or cross-namespace conflicts remain strictly forbidden.
+        top_assoc = top_content["associations"]
+        nested_assoc = nested_content["associations"]
+        for assoc_key in ("external_order_namespace", "external_order_id", "position_effect"):
+            top_val = top_assoc.get(assoc_key)
+            nested_val = nested_assoc.get(assoc_key)
+            if top_val is not None and top_val != nested_val:
+                errors.append("invalid:execution_input:top_level_economic_conflict")
         if (
             top_exec.get("quantity_unit") != execution.get("quantity_unit")
             or top_exec.get("data_type") != execution.get("data_type")
         ):
             errors.append("invalid:execution_input:top_level_economic_conflict")
+        if _top_level_price_alias_conflict(src, execution) or _top_level_quantity_alias_conflict(src, execution):
+            errors.append("invalid:execution_input:top_level_economic_conflict")
     else:
-        # Plain outer wrapper around execution_input: only reject explicit contradictions.
-        top_order_ns = str(src.get("external_order_namespace") or "").strip()
-        if top_order_ns and nested_order_ns and top_order_ns != nested_order_ns:
-            errors.append("invalid:execution_input:top_level_economic_conflict")
-        top_ext_order = str(src.get("external_order_id") or "").strip()
-        if top_ext_order and nested_order_id and top_ext_order != nested_order_id:
+        # Partial or plain outer wrapper around execution_input: only check explicitly supplied fields.
+        if "instrument_ref" in src and _partial_instrument_ref_conflict(
+            src.get("instrument_ref"),
+            execution.get("instrument_ref") if isinstance(execution.get("instrument_ref"), Mapping) else {},
+        ):
             errors.append("invalid:execution_input:top_level_economic_conflict")
 
-        for price_key in ("price", "execution_price", "dealt_price"):
-            raw_price = src.get(price_key)
-            if raw_price in (None, ""):
-                continue
-            try:
-                norm_price = canonical_decimal(str(raw_price) if isinstance(raw_price, float) else raw_price)
-            except ValueError:
+        raw_order_ns = src.get("external_order_namespace")
+        if isinstance(raw_order_ns, bool):
+            errors.append("invalid:execution_input:top_level_economic_conflict")
+        else:
+            top_order_ns = str(raw_order_ns or "").strip()
+            if top_order_ns and top_order_ns != nested_order_ns:
                 errors.append("invalid:execution_input:top_level_economic_conflict")
-                continue
-            if execution.get("price") is not None and norm_price != execution.get("price"):
+        raw_ext_order = src.get("external_order_id")
+        if isinstance(raw_ext_order, bool):
+            errors.append("invalid:execution_input:top_level_economic_conflict")
+        else:
+            top_ext_order = str(raw_ext_order or "").strip()
+            if top_ext_order and top_ext_order != nested_order_id:
                 errors.append("invalid:execution_input:top_level_economic_conflict")
 
-        raw_qty = src.get("quantity")
-        if raw_qty not in (None, ""):
-            try:
-                norm_qty = canonical_decimal(str(raw_qty) if isinstance(raw_qty, float) else raw_qty)
-            except ValueError:
-                errors.append("invalid:execution_input:top_level_economic_conflict")
-            else:
-                if (
-                    execution.get("quantity") is not None
-                    and norm_qty != execution.get("quantity")
-                    and not _is_legal_broker_deal_completion_quantity(
-                        src,
-                        expected_qty=execution.get("quantity"),
-                        allocated_qty=norm_qty,
-                    )
-                ):
-                    errors.append("invalid:execution_input:top_level_economic_conflict")
+        if _top_level_price_alias_conflict(src, execution):
+            errors.append("invalid:execution_input:top_level_economic_conflict")
+
+        if _top_level_quantity_alias_conflict(src, execution):
+            errors.append("invalid:execution_input:top_level_economic_conflict")
 
         for ccy_key in ("currency", "currency_code", "ccy"):
             raw_ccy = src.get(ccy_key)
@@ -382,7 +517,7 @@ def _top_level_standard_execution_errors(
         raw_effect = src.get("position_effect")
         if raw_effect not in (None, ""):
             norm_effect = normalize_position_effect(raw_effect)
-            if execution.get("position_effect") and norm_effect != execution.get("position_effect"):
+            if norm_effect is None or (execution.get("position_effect") and norm_effect != execution.get("position_effect")):
                 errors.append("invalid:execution_input:top_level_economic_conflict")
 
         raw_occurred = src.get("occurred_at_utc")
@@ -393,6 +528,24 @@ def _top_level_standard_execution_errors(
                 errors.append("invalid:execution_input:top_level_economic_conflict")
             else:
                 if execution.get("occurred_at_utc") and norm_occurred != execution.get("occurred_at_utc"):
+                    errors.append("invalid:execution_input:top_level_economic_conflict")
+
+        raw_unit = src.get("quantity_unit")
+        if raw_unit not in (None, ""):
+            if isinstance(raw_unit, bool) or not isinstance(raw_unit, str):
+                errors.append("invalid:execution_input:top_level_economic_conflict")
+            else:
+                norm_unit = raw_unit.strip().lower()
+                if execution.get("quantity_unit") and norm_unit != str(execution.get("quantity_unit")).strip().lower():
+                    errors.append("invalid:execution_input:top_level_economic_conflict")
+
+        raw_dtype = src.get("data_type")
+        if raw_dtype not in (None, ""):
+            if isinstance(raw_dtype, bool) or not isinstance(raw_dtype, str):
+                errors.append("invalid:execution_input:top_level_economic_conflict")
+            else:
+                norm_dtype = raw_dtype.strip().lower()
+                if execution.get("data_type") and norm_dtype != str(execution.get("data_type")).strip().lower():
                     errors.append("invalid:execution_input:top_level_economic_conflict")
 
     if nested_order_ns in {"", "futu.order"}:
