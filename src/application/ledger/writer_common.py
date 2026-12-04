@@ -49,6 +49,7 @@ from domain.domain.option_lifecycle import (
     build_lifecycle_case,
     expiration_observation_start_ms,
 )
+from .external_event_key import stored_order_identities_by_namespace
 
 from domain.domain.performance.models import canonical_decimal_text, quantize_money, to_decimal
 
@@ -706,7 +707,7 @@ def _collect_declared_namespaces(
             continue
         if isinstance(val, bool) or not isinstance(val, str):
             raise ValueError(error_msg)
-        text = val.strip().lower()
+        text = val.strip()
         if text:
             declared.add(text)
     return declared
@@ -770,30 +771,21 @@ def validate_opend_trade_time_evidence(
     if len(all_order_namespaces) > 1:
         raise ValueError("trade time correction event order identity is conflicting")
     exec_order_ns = next(iter(all_order_namespaces), "")
-    same_order_ns = exec_order_ns in {"", "futu.order"}
-    event_order_ids = {
-        text
-        for val in (
-            raw.get("order_id"),
-            raw.get("orderID"),
-            exec_map.get("external_order_id") if same_order_ns else None,
-            raw.get("external_order_id") if same_order_ns else None,
-        )
-        for text in [str(val or "").strip()]
-        if text
-    }
-    if len(event_order_ids) > 1:
+    event_order_by_ns, event_order_conflict = stored_order_identities_by_namespace({"raw_payload": raw})
+    if event_order_conflict:
         raise ValueError("trade time correction event order identity is conflicting")
-    if not same_order_ns:
-        ext_order_ids = {
-            text
-            for val in (exec_map.get("external_order_id"), raw.get("external_order_id"))
-            for text in [str(val or "").strip()]
-            if text
-        }
-        if len(ext_order_ids) > 1:
+    non_empty_event_order_ns = [(ns, ids) for ns, ids in event_order_by_ns.items() if ids]
+    if len(non_empty_event_order_ns) > 1:
+        raise ValueError("trade time correction event order identity is conflicting")
+    if non_empty_event_order_ns:
+        expected_order_ns, expected_order_id_set = non_empty_event_order_ns[0]
+        if len(expected_order_id_set) != 1:
             raise ValueError("trade time correction event order identity is conflicting")
-    expected_order_id = next(iter(event_order_ids), "")
+        expected_order_id = next(iter(expected_order_id_set))
+    else:
+        expected_order_ns = exec_order_ns
+        expected_order_id = ""
+    expected_order_identity = (expected_order_ns, expected_order_id) if expected_order_id else None
 
     exec_deal_namespaces = _collect_declared_namespaces(
         exec_map,
@@ -858,11 +850,12 @@ def validate_opend_trade_time_evidence(
             expected_deal_ns = declared_deal_ns if expected_deal_id else ""
 
     order_ids: list[str] = []
+    order_identities: list[tuple[str, str]] = []
     order_accounts: set[str] = set()
     trade_times: list[int] = []
     any_declared_deals = False
-    order_deal_records: list[tuple[str, bool, bool, bool]] = []
-    seen_deals_by_scope: dict[tuple[str, str, str], str] = {}
+    order_deal_records: list[tuple[tuple[str, str], bool, bool, bool]] = []
+    seen_deals_by_scope: dict[tuple[str, str, str], tuple[str, str]] = {}
     quantity = 0
     for order in orders:
         if not isinstance(order, Mapping):
@@ -925,17 +918,21 @@ def validate_opend_trade_time_evidence(
         if len(declared_order_ns) > 1:
             raise ValueError("trade time correction OpenD order namespace is conflicting")
         order_id_ns = next(iter(declared_order_ns), "")
-        if order_id_ns and exec_order_ns and order_id_ns != exec_order_ns:
+        effective_order_ns = order_id_ns or "futu.order"
+        order_by_ns, order_id_conflict = stored_order_identities_by_namespace(order)
+        if order_id_conflict:
+            raise ValueError("trade time correction OpenD order identity is conflicting")
+        non_empty_order_ns = [(ns, ids) for ns, ids in order_by_ns.items() if ids]
+        if len(non_empty_order_ns) != 1:
+            raise ValueError("trade time correction OpenD order identity is conflicting")
+        resolved_order_ns, resolved_order_ids = non_empty_order_ns[0]
+        if resolved_order_ns != effective_order_ns or resolved_order_ids != {order_id}:
+            raise ValueError("trade time correction OpenD order identity is conflicting")
+        order_identity = (effective_order_ns, order_id)
+        if expected_order_ns and effective_order_ns != expected_order_ns and not (
+            classification == "multi_order_aggregate" and not is_standard_single_execution
+        ):
             raise ValueError("trade time correction OpenD order namespace does not match the event")
-        if order_id_ns in {"", "futu.order"}:
-            for alias_oid_key in ("orderID", "external_order_id"):
-                raw_alias_oid = order.get(alias_oid_key)
-                if raw_alias_oid is None or raw_alias_oid == "":
-                    continue
-                if is_invalid_physical_account_value(raw_alias_oid):
-                    raise ValueError("trade time correction OpenD order identity is conflicting")
-                if str(raw_alias_oid).strip() != order_id:
-                    raise ValueError("trade time correction OpenD order identity is conflicting")
 
         declared_deal_ns = _collect_declared_namespaces(
             order,
@@ -988,9 +985,9 @@ def validate_opend_trade_time_evidence(
         order_scoped_deals = order_scalar_scoped_deals | order_list_scoped_deals
         for scope_key in order_scoped_deals:
             prior_order = seen_deals_by_scope.get(scope_key)
-            if prior_order is not None and prior_order != order_id:
+            if prior_order is not None and prior_order != order_identity:
                 raise ValueError("trade time correction OpenD deal id must be unique across orders")
-            seen_deals_by_scope[scope_key] = order_id
+            seen_deals_by_scope[scope_key] = order_identity
         order_has_declared_deals = bool(order_scoped_deals)
         if order_has_declared_deals:
             any_declared_deals = True
@@ -1008,38 +1005,39 @@ def validate_opend_trade_time_evidence(
             order_claims_expected_deal = False
             order_matches_expected_deal = False
         order_deal_records.append(
-            (order_id, order_has_declared_deals, order_matches_expected_deal, order_claims_expected_deal)
+            (order_identity, order_has_declared_deals, order_matches_expected_deal, order_claims_expected_deal)
         )
         order_ids.append(order_id)
+        order_identities.append(order_identity)
         trade_times.append(raw_time)
         quantity += raw_quantity
     if len(order_accounts) != 1:
         raise ValueError("trade time correction OpenD order accounts must match")
-    if len(order_ids) != len(set(order_ids)):
+    if len(order_ids) != len(set(order_ids)) or len(order_identities) != len(set(order_identities)):
         raise ValueError("trade time correction OpenD order ids must be unique")
     is_historical_multi_order_aggregate = (
         classification == "multi_order_aggregate" and not is_standard_single_execution
     )
-    if expected_order_id:
+    if expected_order_identity is not None:
         if classification == "single_order" or is_standard_single_execution:
-            if order_ids != [expected_order_id]:
+            if order_identities != [expected_order_identity]:
                 raise ValueError("trade time correction OpenD order id does not match the event")
-        elif len(order_ids) == 1:
-            if order_ids[0] != expected_order_id:
+        elif len(order_identities) == 1:
+            if order_identities[0] != expected_order_identity:
                 raise ValueError("trade time correction OpenD order id does not match the event")
-        elif expected_order_id not in order_ids:
+        elif expected_order_identity not in order_identities:
             raise ValueError("trade time correction OpenD order id does not match the event")
     elif is_standard_single_execution:
-        if len(order_ids) != 1:
+        if len(order_identities) != 1:
             raise ValueError("trade time correction OpenD order id does not match the event")
         if expected_deal_id and not order_deal_records[0][2]:
             raise ValueError("trade time correction OpenD deal id does not match the event")
     if expected_deal_id and any_declared_deals:
         if is_historical_multi_order_aggregate:
-            if expected_order_id:
+            if expected_order_identity is not None:
                 target_matched = False
-                for oid, has_declared, matches, claims in order_deal_records:
-                    if oid == expected_order_id:
+                for ord_identity, has_declared, matches, claims in order_deal_records:
+                    if ord_identity == expected_order_identity:
                         if not has_declared or not matches:
                             raise ValueError("trade time correction OpenD deal id does not match the event")
                         target_matched = True
@@ -1048,8 +1046,8 @@ def validate_opend_trade_time_evidence(
                 if not target_matched:
                     raise ValueError("trade time correction OpenD deal id does not match the event")
             else:
-                matching_orders = [oid for oid, _has, matches, _claims in order_deal_records if matches]
-                claiming_orders = [oid for oid, _has, _matches, claims in order_deal_records if claims]
+                matching_orders = [ord_identity for ord_identity, _has, matches, _claims in order_deal_records if matches]
+                claiming_orders = [ord_identity for ord_identity, _has, _matches, claims in order_deal_records if claims]
                 if len(matching_orders) != 1 or len(claiming_orders) != 1 or matching_orders != claiming_orders:
                     raise ValueError("trade time correction OpenD deal id does not match the event")
         elif not all(has_declared and matches for _oid, has_declared, matches, _claims in order_deal_records):

@@ -50,23 +50,35 @@ def broker_deal_completion_payload(
 
 
 _ORDER_NAMESPACE_ALIAS_KEYS = ("external_order_namespace", "order_id_namespace")
+_FUTU_ORDER_ID_ALIAS_KEYS = ("orderID", "futu_order_id")
+_GENERIC_ORDER_ID_ALIAS_KEYS = ("order_id", "broker_order_id")
+_EXTERNAL_ORDER_ID_ALIAS_KEYS = ("external_order_id",)
 
 
 def stored_order_identities_by_namespace(
     event: Mapping[str, Any],
 ) -> tuple[dict[str, set[str]], bool]:
-    """Collect every stored order ID alias across row, raw_payload, and execution_input keyed by namespace."""
+    """Collect every explicit order ID alias across row, raw_payload, and execution_input keyed by exact namespace."""
     if not isinstance(event, Mapping):
         return {}, False
     raw = event if event.get("stock_event_id") else event.get("raw_payload") or {}
     if not isinstance(raw, Mapping):
         raw = {}
-    execution = raw.get("execution_input")
+    execution = (
+        raw.get("execution_input")
+        if isinstance(raw.get("execution_input"), Mapping)
+        else event.get("execution_input")
+    )
     exec_map = execution if isinstance(execution, Mapping) else {}
+
+    containers: list[Mapping[str, Any]] = []
+    for candidate in (event, raw, exec_map):
+        if isinstance(candidate, Mapping) and candidate and not any(candidate is item for item in containers):
+            containers.append(candidate)
 
     declared_namespaces: set[str] = set()
     has_conflict = False
-    for container in (event, raw, exec_map):
+    for container in containers:
         for ns_key in _ORDER_NAMESPACE_ALIAS_KEYS:
             val = container.get(ns_key)
             if val in (None, ""):
@@ -74,7 +86,7 @@ def stored_order_identities_by_namespace(
             if isinstance(val, bool) or not isinstance(val, str):
                 has_conflict = True
                 continue
-            norm = val.strip().lower()
+            norm = val.strip()
             if norm:
                 declared_namespaces.add(norm)
     if len(declared_namespaces) > 1:
@@ -88,23 +100,24 @@ def stored_order_identities_by_namespace(
         nonlocal has_conflict
         if raw_val in (None, ""):
             return
-        if isinstance(raw_val, bool):
+        if isinstance(raw_val, bool) or not isinstance(raw_val, (str, int)):
             has_conflict = True
             return
         text = str(raw_val).strip()
         if text:
             by_ns.setdefault(ns, set()).add(text)
 
-    for futu_val in (event.get("orderID"), raw.get("orderID"), raw.get("futu_order_id")):
-        _add("futu.order", futu_val)
-    for generic_val in (event.get("order_id"), raw.get("order_id")):
-        _add(effective_ns, generic_val)
-    for ext_val in (raw.get("external_order_id"), exec_map.get("external_order_id")):
-        _add(effective_ns, ext_val)
+    for container in containers:
+        for futu_key in _FUTU_ORDER_ID_ALIAS_KEYS:
+            _add("futu.order", container.get(futu_key))
+        for generic_key in _GENERIC_ORDER_ID_ALIAS_KEYS:
+            _add(effective_ns, container.get(generic_key))
+        for ext_key in _EXTERNAL_ORDER_ID_ALIAS_KEYS:
+            _add(effective_ns, container.get(ext_key))
 
     if any(len(values) > 1 for values in by_ns.values()):
         has_conflict = True
-    if declared_ns and any(ns != declared_ns for ns in by_ns):
+    if declared_ns and any(ns != declared_ns and vals for ns, vals in by_ns.items()):
         has_conflict = True
     return by_ns, has_conflict
 
@@ -134,7 +147,7 @@ def applied_execution_association_conflicts(
     )
     incoming = content.get("associations") or {}
     inc_oid = str(incoming.get("external_order_id") or "").strip()
-    inc_ns = str(incoming.get("external_order_namespace") or "").strip().lower()
+    inc_ns = str(incoming.get("external_order_namespace") or "").strip()
     eff_ns = inc_ns or "futu.order"
     for event in rows:
         if not isinstance(event, Mapping):
