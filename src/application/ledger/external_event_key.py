@@ -49,6 +49,66 @@ def broker_deal_completion_payload(
     }
 
 
+_ORDER_NAMESPACE_ALIAS_KEYS = ("external_order_namespace", "order_id_namespace")
+
+
+def stored_order_identities_by_namespace(
+    event: Mapping[str, Any],
+) -> tuple[dict[str, set[str]], bool]:
+    """Collect every stored order ID alias across row, raw_payload, and execution_input keyed by namespace."""
+    if not isinstance(event, Mapping):
+        return {}, False
+    raw = event if event.get("stock_event_id") else event.get("raw_payload") or {}
+    if not isinstance(raw, Mapping):
+        raw = {}
+    execution = raw.get("execution_input")
+    exec_map = execution if isinstance(execution, Mapping) else {}
+
+    declared_namespaces: set[str] = set()
+    has_conflict = False
+    for container in (event, raw, exec_map):
+        for ns_key in _ORDER_NAMESPACE_ALIAS_KEYS:
+            val = container.get(ns_key)
+            if val in (None, ""):
+                continue
+            if isinstance(val, bool) or not isinstance(val, str):
+                has_conflict = True
+                continue
+            norm = val.strip().lower()
+            if norm:
+                declared_namespaces.add(norm)
+    if len(declared_namespaces) > 1:
+        has_conflict = True
+    declared_ns = next(iter(declared_namespaces), "") if len(declared_namespaces) == 1 else ""
+    effective_ns = declared_ns or "futu.order"
+
+    by_ns: dict[str, set[str]] = {}
+
+    def _add(ns: str, raw_val: Any) -> None:
+        nonlocal has_conflict
+        if raw_val in (None, ""):
+            return
+        if isinstance(raw_val, bool):
+            has_conflict = True
+            return
+        text = str(raw_val).strip()
+        if text:
+            by_ns.setdefault(ns, set()).add(text)
+
+    for futu_val in (event.get("orderID"), raw.get("orderID"), raw.get("futu_order_id")):
+        _add("futu.order", futu_val)
+    for generic_val in (event.get("order_id"), raw.get("order_id")):
+        _add(effective_ns, generic_val)
+    for ext_val in (raw.get("external_order_id"), exec_map.get("external_order_id")):
+        _add(effective_ns, ext_val)
+
+    if any(len(values) > 1 for values in by_ns.values()):
+        has_conflict = True
+    if declared_ns and any(ns != declared_ns for ns in by_ns):
+        has_conflict = True
+    return by_ns, has_conflict
+
+
 def applied_execution_association_conflicts(
     repo: Any,
     execution_id: str,
@@ -66,9 +126,35 @@ def applied_execution_association_conflicts(
                 rows.extend(result)
     else:
         rows = list(applied_events)
-    return execution_application_conflicts(
-        execution_id, content, rows, allow_legacy_identity=applied_events is not None,
+    allow_legacy_identity = applied_events is not None
+    conflicts = set(
+        execution_application_conflicts(
+            execution_id, content, rows, allow_legacy_identity=allow_legacy_identity,
+        )
     )
+    incoming = content.get("associations") or {}
+    inc_oid = str(incoming.get("external_order_id") or "").strip()
+    inc_ns = str(incoming.get("external_order_namespace") or "").strip().lower()
+    eff_ns = inc_ns or "futu.order"
+    for event in rows:
+        if not isinstance(event, Mapping):
+            continue
+        raw = event if event.get("stock_event_id") else event.get("raw_payload") or {}
+        if not isinstance(raw, Mapping):
+            continue
+        stored_id = execution_identity_from_input(raw.get("execution_input") or {})
+        if stored_id != execution_id and not (allow_legacy_identity and not stored_id):
+            continue
+        by_ns, has_internal_conflict = stored_order_identities_by_namespace(event)
+        if has_internal_conflict:
+            conflicts.add("external_order_id")
+        if inc_oid or inc_ns:
+            stored_in_ns = by_ns.get(eff_ns, set())
+            if inc_oid and any(val != inc_oid for val in stored_in_ns):
+                conflicts.add("external_order_id")
+            if inc_ns and any(ns != inc_ns and vals for ns, vals in by_ns.items()):
+                conflicts.add("external_order_namespace")
+    return sorted(conflicts)
 
 
 def ensure_execution_writer_guard(conn: Any) -> None:

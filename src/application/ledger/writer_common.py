@@ -41,7 +41,7 @@ from domain.domain.lifecycle_allocation import (
     terminal_event_id_for,
 )
 
-from domain.domain.option_position_identity import normalize_broker, normalize_currency
+from domain.domain.option_position_identity import normalize_broker, normalize_currency, normalize_option_type
 
 from domain.domain.strategy_vocab import STRATEGY_COMBO_YIELD, canonical_strategy_id
 
@@ -52,7 +52,7 @@ from domain.domain.option_lifecycle import (
 
 from domain.domain.performance.models import canonical_decimal_text, quantize_money, to_decimal
 
-from domain.domain.symbol_identity import canonical_symbol, symbol_market
+from domain.domain.symbol_identity import canonical_symbol, resolve_symbol_identity, symbol_market
 
 from domain.domain.trade_contract_identity import (
     canonical_contract_symbol,
@@ -684,6 +684,34 @@ def opend_trade_time_evidence_requires_event_physical_account(
     )
 
 
+_OPEND_DEAL_NAMESPACE_KEYS = (
+    "external_id_namespace",
+    "execution_id_namespace",
+    "deal_id_namespace",
+    "external_execution_namespace",
+)
+_OPEND_ORDER_NAMESPACE_KEYS = ("external_order_namespace", "order_id_namespace")
+
+
+def _collect_declared_namespaces(
+    mapping: Mapping[str, Any],
+    keys: Sequence[str],
+    *,
+    error_msg: str,
+) -> set[str]:
+    declared: set[str] = set()
+    for key in keys:
+        val = mapping.get(key)
+        if val is None or val == "":
+            continue
+        if isinstance(val, bool) or not isinstance(val, str):
+            raise ValueError(error_msg)
+        text = val.strip().lower()
+        if text:
+            declared.add(text)
+    return declared
+
+
 def validate_opend_trade_time_evidence(
     *,
     event_id: Any,
@@ -728,9 +756,20 @@ def validate_opend_trade_time_evidence(
 
     execution = raw.get("execution_input")
     exec_map = execution if isinstance(execution, Mapping) else {}
-    exec_order_ns = str(
-        exec_map.get("external_order_namespace") or raw.get("external_order_namespace") or ""
-    ).strip().lower()
+    exec_order_namespaces = _collect_declared_namespaces(
+        exec_map,
+        _OPEND_ORDER_NAMESPACE_KEYS,
+        error_msg="trade time correction event order identity is conflicting",
+    )
+    raw_order_namespaces = _collect_declared_namespaces(
+        raw,
+        _OPEND_ORDER_NAMESPACE_KEYS,
+        error_msg="trade time correction event order identity is conflicting",
+    )
+    all_order_namespaces = exec_order_namespaces | raw_order_namespaces
+    if len(all_order_namespaces) > 1:
+        raise ValueError("trade time correction event order identity is conflicting")
+    exec_order_ns = next(iter(all_order_namespaces), "")
     same_order_ns = exec_order_ns in {"", "futu.order"}
     event_order_ids = {
         text
@@ -745,44 +784,78 @@ def validate_opend_trade_time_evidence(
     }
     if len(event_order_ids) > 1:
         raise ValueError("trade time correction event order identity is conflicting")
-    expected_order_id = next(iter(event_order_ids), "")
-
-    exec_deal_ns = str(
-        exec_map.get("external_id_namespace") or raw.get("external_id_namespace") or ""
-    ).strip().lower()
-    same_deal_ns = exec_deal_ns in {"", "futu.deal"}
-    event_deal_ids = {
-        text
-        for val in (
-            raw.get("source_deal_id"),
-            raw.get("deal_id"),
-            raw.get("dealID"),
-            exec_map.get("external_execution_id") if same_deal_ns else None,
-            raw.get("external_execution_id") if same_deal_ns else None,
-        )
-        for text in [str(val or "").strip()]
-        if text
-    }
-    if len(event_deal_ids) > 1:
-        raise ValueError("trade time correction event execution identity is conflicting")
-    expected_deal_id = next(iter(event_deal_ids), "")
-    expected_deal_ns = "futu.deal" if expected_deal_id else ""
-    if not expected_deal_id and not same_deal_ns:
-        ext_deal_ids = {
+    if not same_order_ns:
+        ext_order_ids = {
             text
-            for val in (exec_map.get("external_execution_id"), raw.get("external_execution_id"))
+            for val in (exec_map.get("external_order_id"), raw.get("external_order_id"))
             for text in [str(val or "").strip()]
             if text
         }
-        if len(ext_deal_ids) > 1:
-            raise ValueError("trade time correction event execution identity is conflicting")
-        if ext_deal_ids:
-            expected_deal_id = next(iter(ext_deal_ids))
-            expected_deal_ns = exec_deal_ns
-    is_standard_single_execution = bool(
-        isinstance(execution, Mapping)
-        and str(exec_map.get("external_execution_id") or "").strip()
+        if len(ext_order_ids) > 1:
+            raise ValueError("trade time correction event order identity is conflicting")
+    expected_order_id = next(iter(event_order_ids), "")
+
+    exec_deal_namespaces = _collect_declared_namespaces(
+        exec_map,
+        _OPEND_DEAL_NAMESPACE_KEYS,
+        error_msg="trade time correction event execution identity is conflicting",
     )
+    raw_deal_namespaces = _collect_declared_namespaces(
+        raw,
+        _OPEND_DEAL_NAMESPACE_KEYS,
+        error_msg="trade time correction event execution identity is conflicting",
+    )
+    if len(exec_deal_namespaces) > 1 or len(raw_deal_namespaces) > 1:
+        raise ValueError("trade time correction event execution identity is conflicting")
+    exec_deal_id = str(exec_map.get("external_execution_id") or "").strip() if isinstance(execution, Mapping) else ""
+    is_standard_single_execution = bool(exec_deal_id)
+    if is_standard_single_execution:
+        if len(exec_deal_namespaces) != 1:
+            raise ValueError("trade time correction event execution identity is conflicting")
+        expected_deal_ns = next(iter(exec_deal_namespaces))
+        expected_deal_id = exec_deal_id
+        raw_matches_exec_ns = not raw_deal_namespaces or raw_deal_namespaces == {expected_deal_ns}
+        if raw_matches_exec_ns:
+            same_ns_top_values = [raw.get("external_execution_id"), raw.get("source_deal_id")]
+            if expected_deal_ns == "futu.deal":
+                same_ns_top_values.extend((raw.get("deal_id"), raw.get("dealID"), raw.get("futu_deal_id")))
+            for top_val in same_ns_top_values:
+                top_text = str(top_val or "").strip()
+                if top_text and top_text != expected_deal_id:
+                    raise ValueError("trade time correction event execution identity is conflicting")
+    else:
+        all_deal_namespaces = exec_deal_namespaces | raw_deal_namespaces
+        if len(all_deal_namespaces) > 1:
+            raise ValueError("trade time correction event execution identity is conflicting")
+        declared_deal_ns = next(iter(all_deal_namespaces), "")
+        if declared_deal_ns in {"", "futu.deal"}:
+            event_deal_ids = {
+                text
+                for val in (
+                    raw.get("source_deal_id"),
+                    raw.get("deal_id"),
+                    raw.get("dealID"),
+                    raw.get("futu_deal_id"),
+                    raw.get("external_execution_id"),
+                )
+                for text in [str(val or "").strip()]
+                if text
+            }
+            if len(event_deal_ids) > 1:
+                raise ValueError("trade time correction event execution identity is conflicting")
+            expected_deal_id = next(iter(event_deal_ids), "")
+            expected_deal_ns = "futu.deal" if expected_deal_id else ""
+        else:
+            ext_deal_ids = {
+                text
+                for val in (raw.get("external_execution_id"), raw.get("source_deal_id"))
+                for text in [str(val or "").strip()]
+                if text
+            }
+            if len(ext_deal_ids) > 1:
+                raise ValueError("trade time correction event execution identity is conflicting")
+            expected_deal_id = next(iter(ext_deal_ids), "")
+            expected_deal_ns = declared_deal_ns if expected_deal_id else ""
 
     order_ids: list[str] = []
     order_accounts: set[str] = set()
@@ -844,9 +917,34 @@ def validate_opend_trade_time_evidence(
                 if deal_text in order_list_deals:
                     raise ValueError("trade time correction OpenD order deal_ids must be unique")
                 order_list_deals.add(deal_text)
-        order_deal_ns = str(
-            order.get("external_id_namespace") or order.get("execution_id_namespace") or ""
-        ).strip().lower()
+        declared_order_ns = _collect_declared_namespaces(
+            order,
+            _OPEND_ORDER_NAMESPACE_KEYS,
+            error_msg="trade time correction OpenD order namespace is invalid",
+        )
+        if len(declared_order_ns) > 1:
+            raise ValueError("trade time correction OpenD order namespace is conflicting")
+        order_id_ns = next(iter(declared_order_ns), "")
+        if order_id_ns and exec_order_ns and order_id_ns != exec_order_ns:
+            raise ValueError("trade time correction OpenD order namespace does not match the event")
+        if order_id_ns in {"", "futu.order"}:
+            for alias_oid_key in ("orderID", "external_order_id"):
+                raw_alias_oid = order.get(alias_oid_key)
+                if raw_alias_oid is None or raw_alias_oid == "":
+                    continue
+                if is_invalid_physical_account_value(raw_alias_oid):
+                    raise ValueError("trade time correction OpenD order identity is conflicting")
+                if str(raw_alias_oid).strip() != order_id:
+                    raise ValueError("trade time correction OpenD order identity is conflicting")
+
+        declared_deal_ns = _collect_declared_namespaces(
+            order,
+            _OPEND_DEAL_NAMESPACE_KEYS,
+            error_msg="trade time correction OpenD order deal namespace is invalid",
+        )
+        if len(declared_deal_ns) > 1:
+            raise ValueError("trade time correction OpenD order deal namespace is conflicting")
+        order_deal_ns = next(iter(declared_deal_ns), "")
         effective_deal_ns = order_deal_ns or "futu.deal"
         scalar_deal_keys = (
             ("deal_id", "dealID", "external_execution_id")
