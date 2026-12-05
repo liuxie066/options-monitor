@@ -297,6 +297,49 @@ def restore_review_instructions(git, target: str, source: Path) -> None:
         destination.write_text(git("show", f"{target}:{name}") + "\n", encoding="utf-8")
 
 
+def _has_published_repair_prs(root: Path) -> bool:
+    repairs = root / "repairs"
+    if not repairs.exists():
+        return False
+    for path in sorted(repairs.glob("*/task.json")):
+        task = json.loads(path.read_text())
+        if task.get("status") == "awaiting_delivery_authorization" and task.get("delivery", {}).get("pr_url"):
+            return True
+    return False
+
+
+def restore_review_source(config: dict, mirror: Path, target: str, source: Path, deadline: float) -> None:
+    """Reviewers need the full frozen tree (tests, LESSONS.md, maintainer scripts), not the product archive."""
+    mirror = Path(mirror).resolve()
+    source = Path(source).resolve()
+    staging = source.parent / f".{source.name}.staging"
+    index = source.parent / "review-source.index"
+    index.unlink(missing_ok=True)
+    if staging.exists():
+        shutil.rmtree(staging)
+    staging.mkdir(parents=True, exist_ok=True)
+    env = {**os.environ, "GIT_INDEX_FILE": str(index)}
+    try:
+        for argv in ([config["git"], "--git-dir", str(mirror), "read-tree", target],
+                     [config["git"], "-c", "core.symlinks=false", "--git-dir", str(mirror),
+                      "--work-tree", str(staging), "checkout-index", "--all", "--force"]):
+            remaining = deadline - time.monotonic()
+            if remaining < 1:
+                raise TimeoutError("budget exhausted while materializing the review source")
+            result = subprocess.run(argv, env=env, capture_output=True, text=True, timeout=min(300, remaining))
+            if result.returncode:
+                raise RuntimeError(f"review source checkout failed: {result.stderr[:500]}")
+        if source.exists():
+            shutil.rmtree(source)
+        staging.rename(source)
+    except Exception:
+        if staging.exists():
+            shutil.rmtree(staging, ignore_errors=True)
+        raise
+    finally:
+        index.unlink(missing_ok=True)
+
+
 def review_prompt(
     root: Path, run: Path, plan: dict, *, max_units: int, smoke: bool = False, source_run: Path | None = None,
 ) -> str:
@@ -323,7 +366,7 @@ def review_prompt(
 - 缺陷标题统一标注严重度前缀 `[P0]`/`[P1]`/`[P2]`/`[P3]`：
   - **仅 P0–P2（正确性错误、数据/策略错算、交易/通知/账本/权限/安全边界破坏或真实功能失效的实证缺陷）**写入 `confirmed_findings` 进入自动修复队列；
   - 纯文档措辞小偏差、低风险观测细节等 `[P3]` 项仅记录在 `report_markdown` 的后续建议中，不写入 `confirmed_findings`，避免挤占每日自动修复名额。
-- 每条 `confirmed_findings` 必须包含：稳定的 `owner+故障机制` `key`、属于已完成范围的 `commit`、当前 work 目录下非空实测反例相对路径 `evidence_log`，以及**完整精确的相对文件列表 `fix_scope`**（不得用目录或通配符；必须同时包含：① owning 源码文件；② 对应回归测试文件至少一个 `tests/*.py`；③ 若涉及公开接口/模块结构变化，同步包含受影响的文档或 `docs/DEPENDENCY_GRAPH.md` 等生成物，避免下游修复因 scope 漏列而 blocked）。外层会先持久化记录，再启动全新上下文修复。
+- 每条 `confirmed_findings` 必须包含：稳定的 `owner+故障机制` `key`、属于已完成范围的 `commit`、当前 work 目录下非空实测反例相对路径 `evidence_log`，以及**完整精确的相对文件列表 `fix_scope`**（不得用目录或通配符；必须同时包含：① owning 源码文件；② 对应回归测试文件至少一个 `tests/*.py`；③ 受影响的文档；`docs/DEPENDENCY_GRAPH.md` 与 `docs/dependency_graph.mmd` 由宿主自动刷新，无需列入）。外层会先持久化记录，再启动全新上下文修复。
 
 ## 4. 输出格式与硬超时收尾
 - 本阶段硬超时为{timeout}秒（含读取、验证及结果生成），不是额外30分钟。至少预留最后 {reserve} 秒（min(60秒, 本阶段预算的四分之一)）停止新探针并生成最终 JSON，返回已完成结论或明确 partial/blocked，不能继续开工直到被杀。
@@ -617,7 +660,7 @@ def review_commits(
 def runtime_config(config: dict) -> dict:
     defaults = {"pull_requests_enabled": True, "pull_request_merge_enabled": True,
                 "pull_request_close_enabled": False, "comments_enabled": True, "release_enabled": True,
-                "max_pull_requests": 3, "pull_request_unit_timeout_seconds": 900, "max_repairs": 1,
+                "max_pull_requests": 3, "pull_request_unit_timeout_seconds": 900, "max_repairs": 3,
                 "review_max_unit_failures": 2}
     result = {**defaults, **config}
     for key in ("pull_requests_enabled", "pull_request_merge_enabled", "pull_request_close_enabled",
@@ -656,7 +699,7 @@ def phase_budgets(config: dict, *, smoke: bool = False) -> dict:
             "pull_requests": prs, "delivery": deliver}
 
 
-def run_repair_phase(root, config, run, source, target, issue_plan, issue_status, deadline):
+def run_repair_phase(root, config, run, source, target, issue_plan, issue_status, deadline, *, early_exclude=()):
     """Ownership checks belong to repair too, even when issue intake could not finish."""
     repair_config = {**config, "issue_target": target,
                      "issue_inputs": issue_plan.get("issue_inputs", {}) if issue_plan else {},
@@ -686,19 +729,23 @@ def run_repair_phase(root, config, run, source, target, issue_plan, issue_status
     authorized = bool(config.get("_deliver_repairs") or config.get("repair_delivery_enabled", True))
     approvals = config.get("_merge_approvals", {})
     # Existing ready work gets a bounded turn; local repair retains the rest of its allocation.
+    first_kwargs = {"authorized": authorized, "merge_approvals": approvals}
+    if early_exclude:
+        first_kwargs["exclude"] = list(early_exclude)
     first = repair.deliver_repairs(root, repair_config, run,
                                    min(deadline, time.monotonic() + min(120, max(0, deadline - time.monotonic()) / 4)),
-                                   authorized=authorized, merge_approvals=approvals)
+                                   **first_kwargs)
     result = repair.run_repairs(root, repair_config, run, deadline, invoke_agent, revalidate_issue=revalidate_issue)
     last = repair.deliver_repairs(root, repair_config, run, deadline, authorized=authorized,
-                                  merge_approvals=approvals, exclude=first["processed"])
+                                  merge_approvals=approvals, exclude=list(dict.fromkeys([*early_exclude, *first["processed"]])))
     delivered = first["processed"] + last["processed"]
     result["delivery"] = first["results"] + last["results"]
     for name in ("prs", "merged", "closed"):
         result[name] = first[name] + [value for value in last[name] if value not in first[name]]
     result["prs_created"] = [item for item in result["prs"] if item.get("created")]
     result["manual_todo"] = [item for item in result.get("manual_todo", []) if item["id"] not in delivered] + first["manual_todo"] + last["manual_todo"]
-    retained = repair.saved_delivery_results(root, merge_approvals=approvals, exclude=delivered)
+    retained = repair.saved_delivery_results(root, merge_approvals=approvals,
+                                             exclude=list(dict.fromkeys([*early_exclude, *delivered])))
     result["delivery_not_refreshed"] = retained
     observations = result["delivery"] + retained
     manual_ids = {item["id"] for item in result["manual_todo"]}
@@ -729,17 +776,29 @@ def save_daily_summary(run, receipt):
     phase = receipt.get("repair", {})
     inventory = phase.get("inventory", {})
     queued = sorted(set(receipt.get("repair_tasks", [])) | set(receipt.get("issues", {}).get("repair_tasks", [])))
+    early = receipt.get("early_delivery", {})
+    pr_results = receipt.get("pull_requests", {}).get("results", [])
+    merged_prs = list({item.get("id", item.get("number")): item for item in (early.get("prs", []) + phase.get("prs", []))}.values())
+    phase_rebased = [item["id"] for item in phase.get("delivery", []) if item.get("status") == "rebased"]
+    delivery_errors = list(receipt.get("delivery", {}).get("errors", []))
+    if early.get("error"):
+        delivery_errors.append(f"early_delivery: {early['error']}")
     summary = {"reviewed_commits": len(receipt.get("completed_commits", [])),
                "reviewed_issues": len(receipt.get("issues", {}).get("reviewed", [])),
                "reviewed_pull_requests": len(receipt.get("pull_requests", {}).get("reviewed", [])),
-               "pull_request_results": receipt.get("pull_requests", {}).get("results", []),
+               "pull_request_results": pr_results,
+               "pull_requests_merged": [item["number"] for item in pr_results if item.get("status") == "merged"],
+               "awaiting_human_merge": sorted({item["number"] for item in pr_results if item.get("status") == "awaiting_human_merge"}),
                "pending_pull_requests": receipt.get("pull_requests", {}).get("pending", []),
                "release": receipt.get("delivery", {}).get("release", {}),
                "reply_receipts": receipt.get("delivery", {}).get("comments", []),
-               "delivery_errors": receipt.get("delivery", {}).get("errors", []),
+               "skipped_duplicate_replies": receipt.get("delivery", {}).get("comments_skipped", []),
+               "delivery_errors": delivery_errors,
                "queued_repairs": queued, "repair_attempted": phase.get("attempted", []),
-               "local_verified": phase.get("local_verified", []), "prs": phase.get("prs", []),
-               "prs_created": phase.get("prs_created", []), "merged": phase.get("merged", []),
+               "local_verified": phase.get("local_verified", []), "prs": merged_prs,
+               "prs_created": list({item.get("id", item.get("number")): item for item in (early.get("prs_created", []) + phase.get("prs_created", []))}.values()),
+               "merged": list(dict.fromkeys(early.get("merged", []) + phase.get("merged", []))),
+               "rebased": list(dict.fromkeys(early.get("rebased", []) + phase_rebased)),
                "closed": sorted(set(phase.get("closed", [])) | set(receipt.get("delivery", {}).get("closed", []))),
                "issue_completions": receipt.get("delivery", {}).get("issue_completions", []),
                "pending": inventory.get("pending", []), "blocked": inventory.get("blocked", []),
@@ -764,6 +823,8 @@ def save_daily_summary(run, receipt):
              f"入队 {len(queued)}；尝试修复 {len(summary['repair_attempted'])}；本地验证通过 {len(summary['local_verified'])}；"
              f"新建 PR {len(summary['prs_created'])}；核实合并修复 {len(summary['merged'])}；确认关闭 issue {len(summary['closed'])}。"
              "入队、本地验证和开 PR 均不等于合并修复。",
+             f"等待人工合并（核心模块）PR {len(summary['awaiting_human_merge'])}；本轮自动合并 PR {len(summary['pull_requests_merged'])}；"
+             f"刷新到最新 main 的修复分支 {len(summary['rebased'])}；重复评论已跳过 {len(summary['skipped_duplicate_replies'])}。",
              f"等待合并批准 {len(summary['awaiting_merge_authorization'])}；CI 等待 {len(summary['ci_pending'])}；"
              f"CI 失败 {len(summary['ci_failed'])}（CI 状态与等待批准可重叠）。",
              f"剩余 pending {len(summary['pending'])}；blocked {len(summary['blocked'])}；待裁决 {len(summary['needs_triage'])}；"
@@ -909,8 +970,11 @@ def run_once(root: Path, *, smoke: bool = False, dry_run: bool = False,
                 repair_deadline = daily_deadline - budgets["delivery"]
                 repair_start = time.monotonic()
                 try:
+                    early_exclude = [item["id"] for item in receipt.get("early_delivery", {}).get("results", [])
+                                     if item.get("status") in {"rebased", "blocked"}]
+                    repair_kwargs = {"early_exclude": early_exclude} if early_exclude else {}
                     receipt["repair"] = run_repair_phase(root, config, run, source, target, issue_plan,
-                        receipt.get("issues", {}).get("status"), repair_deadline)
+                        receipt.get("issues", {}).get("status"), repair_deadline, **repair_kwargs)
                 except Exception as exc:
                     receipt["repair"] = {"status": "failed", "entered": True, "error": f"{type(exc).__name__}: {exc}"}
                 phase_mark("repair", repair_start, budgets["repair_reserved"], repair_deadline)
@@ -943,6 +1007,26 @@ def run_once(root: Path, *, smoke: bool = False, dry_run: bool = False,
             target = git("rev-parse", "refs/heads/main")
             commits = select_commits(git, state["cursor"], target, config["max_units"])
             receipt.update({"target": target, "planned_commits": commits})
+            if (not smoke and not dry_run and config.get("repair_enabled")
+                    and bool(config.get("_deliver_repairs") or config.get("repair_delivery_enabled", True))
+                    and _has_published_repair_prs(root)):
+                # Refresh published repair branches first so CI finishes before the PR review gate runs.
+                early_start = time.monotonic()
+                early_budget = int(config.get("early_delivery_seconds", 600))
+                early_deadline = min(daily_deadline - budgets["delivery"], early_start + early_budget)
+                try:
+                    early = repair.deliver_repairs(root, config, run, early_deadline, authorized=True,
+                                                   merge_approvals=config.get("_merge_approvals", {}),
+                                                   only_published_prs=True)
+                    receipt["early_delivery"] = {
+                        "processed": early["processed"], "results": early["results"], "prs": early["prs"],
+                        "merged": early["merged"],
+                        "prs_created": [item for item in early["prs"] if item.get("created")],
+                        "rebased": [item["id"] for item in early["results"] if item.get("status") == "rebased"],
+                    }
+                except Exception as exc:
+                    receipt["early_delivery"] = {"status": "failed", "error": f"{type(exc).__name__}: {exc}"}
+                phase_mark("early_delivery", early_start, early_budget, early_deadline)
             if smoke:
                 commits = []
             previous_report = Path(state["last_review"])
@@ -967,6 +1051,7 @@ def run_once(root: Path, *, smoke: bool = False, dry_run: bool = False,
                 with tarfile.open(archive) as bundle:
                     bundle.extractall(source, filter="data")
                 restore_review_instructions(git, target, source)
+                restore_review_source(config, mirror, target, source, deadline)
             deadline = review_deadline
             changes = run / "changes"
             changes.mkdir()
@@ -1154,6 +1239,7 @@ def run_issue_backfill(root: Path, *, resume_run: Path | None = None) -> dict:
                 with tarfile.open(archive) as bundle:
                     bundle.extractall(source, filter="data")
                 restore_review_instructions(git, target, source)
+                restore_review_source(config, mirror, target, source, setup_deadline)
                 plan["source_dir"] = str(source)
             write_json(run / "plan.json", plan)
             # Manual backfills are bounded per issue, independently of the daily 12000-second ceiling.

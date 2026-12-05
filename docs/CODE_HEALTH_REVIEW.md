@@ -39,7 +39,13 @@
 
 确认问题至少记录触发条件、预期和实际结果、源码位置、实际复现日志、稳定去重 key，以及明确的修复文件范围。没有实证日志的线索保留为验证缺口；例如首轮 V001 不自动变成当前业务故障。结构化确认记录先写入 `repairs/<问题标识>/task.json` 和本地 issue 草稿，再推进审查游标；同 key 复用任务，不重复开工。
 
-同次调度默认最多推进 1 个现有待办，由 `max_repairs` 覆盖，每个任务另受 `repair_unit_timeout_seconds`（默认 600 秒）限制。同一任务每轮最多选择一次，先处理尚无尝试的任务，再按最近尝试时间从旧到新处理；有归属或文件冲突时保留并说明原因。`attempts=0` 的历史任务直接沿原 task.json 续跑，保留 ID、来源及尝试历史，不另建任务。每个合格任务沿以下步骤推进：创建冻结基础的独立本地分支/worktree；在未修改业务源码时先补独立回归测试（避免与既有合法断言冲突、按真实路径构造 fixture）并由 runner 记录真实断言失败；启动另一个上下文修改 owning boundary，保持该回归文件逐字不变，并只执行与本次 `fix_scope` 直接相关的定向测试/Ruff/文档检查（staged guardrails 由宿主交付阶段统一执行，避免因与本次 diff 无关的本机检查误判 blocked）；由 runner 对同样用例重跑，要求失败/跳过/fixture error 为零；再启动全新只读审核上下文核对整个最终 diff、未跟踪测试、上下游、门禁和实测证据。若独立审核返回 `changes_required`，下一轮 `implement` 自动注入上轮审核 findings，各修复子阶段均附带剩余硬超时与收尾预留提示。提交增量巡检统一使用 `[P0]`–`[P3]` 严重度前缀，仅 P0–P2 实证缺陷进入自动修复队列并要求 `fix_scope` 完整覆盖源码、回归测试与受影响文档/生成物；P3 仅记入报告建议。
+同次调度默认最多推进 3 个现有待办，由 `max_repairs` 覆盖；停在 `blocked`、`needs_triage` 或异常的尝试不占名额，但单轮尝试总数受 `max_repair_attempts`（默认 `max_repairs` 的两倍）和修复预算限制，每个任务另受 `repair_unit_timeout_seconds`（默认 600 秒）限制。同一任务每轮最多选择一次，先处理尚无尝试的任务，再按最近尝试时间从旧到新处理；有归属或文件冲突时保留并说明原因。`attempts=0` 的历史任务直接沿原 task.json 续跑，保留 ID、来源及尝试历史，不另建任务。每个合格任务沿以下步骤推进：创建冻结基础的独立本地分支/worktree；在未修改业务源码时先补独立回归测试（避免与既有合法断言冲突、按真实路径构造 fixture）并由 runner 记录真实断言失败；启动另一个上下文修改 owning boundary，保持该回归文件逐字不变，并只执行与本次 `fix_scope` 直接相关的定向测试/Ruff/文档检查（staged guardrails 由宿主交付阶段统一执行，避免因与本次 diff 无关的本机检查误判 blocked）；由 runner 对同样用例重跑，要求失败/跳过/fixture error 为零；再启动全新只读审核上下文核对整个最终 diff、未跟踪测试、上下游、门禁和实测证据。若独立审核返回 `changes_required`，下一轮 `implement` 自动注入上轮审核 findings，各修复子阶段均附带剩余硬超时与收尾预留提示。提交增量巡检统一使用 `[P0]`–`[P3]` 严重度前缀，仅 P0–P2 实证缺陷进入自动修复队列并要求 `fix_scope` 完整覆盖源码、回归测试与受影响文档；P3 仅记入报告建议。
+
+修复任务按通道执行，上述步骤是默认的缺陷修复通道（`bugfix`）：
+
+- **保行为重构通道（`refactor`）**：经分诊为 `worthwhile` 且标题形如 `[code-entropy] complexity: <路径> <函数>` 的 issue，在任务尚未开工时记录目标函数并进入本通道。复现阶段改为在不动业务源码的前提下编写刻画测试，由 runner 确认其在冻结基础上全部通过并测量目标函数圈复杂度（宿主 AST 计算）；实现阶段只在原 owner 内拆分，刻画测试逐字不变；验证要求同一组用例仍全部通过、目标函数复杂度严格下降且新增 helper 不超过原复杂度，再经独立审核。PR 标题使用 `refactor(code-health):`，正文列出复杂度变化。
+- **文档通道（`docs`）**：`fix_scope` 只含 Markdown 时无法写回归测试，跳过复现，实现后以仓库文档措辞守卫和 `git diff --check` 作为验证，再经独立审核。PR 标题使用 `docs(code-health):`。
+- **派生生成物**：`docs/DEPENDENCY_GRAPH.md` 与 `docs/dependency_graph.mmd` 由 runner 在实现后用仓库生成器刷新，并始终属于允许范围，不必列入 `fix_scope`；它们不参与任务间与开放 PR 的文件冲突门禁。
 
 审核通过后生成本地 `pr-draft.md` 和 `approved-content.json`，状态为 `awaiting_delivery_authorization`；这是本地验证就绪标记，不代表远端 PR 已创建或修复已合并。runner 在同轮按交付配置继续发布；关闭发布时保留本地任务。清单绑定原 task ID、基线、分支、工作树、全部变更文件内容/模式及成功验证；验证前后和独立审核前后必须保持相同内容。遗留待交付任务缺少清单时，需要人工重新验证与审核，不能补造历史批准。审核要求修改时，下次日跑续接实现与复审；无法复现或关键证据不足时停为待裁决/blocked。`blocked`、`needs_triage` 保留失败原因和历史，不自动重置；`manual_todo` 列出所需人工动作、任务文件、证据与历次尝试。任务状态和审查游标分离，无新增 PR 时仍可继续待办；同次预算不足则保留阶段和脏分支，不删除或提交。
 
@@ -59,7 +65,7 @@ python scripts/code_health_review.py run \
 
 已存在的待交付任务先获得至多 120 秒、且不超过 repair 剩余额度四分之一的交付时间；其后推进本地任务，再用剩余时间交付新通过的任务。同一任务本轮只交付一次；同一分支已有 PR 时复用，HEAD 不变时不重复创建 PR 或 push。CI 未完成时保存 PR 和 HEAD，立即让出本轮时间。CI 失败记录 `ci_failed`、具体检查结果和首次失败证据 `delivery.ci_failure`，计入 blocked；不会触发 CI 重跑，也不会把任务重新送进本地修复来覆盖红灯。后续运行可回读外部检查状态，首次失败证据保留。合并要求 `checks` 及当前 [Guardrails](../.github/workflows/guardrails.yml) 的八个 `regression (0)` 至 `regression (7)` 全部成功，其余已返回检查不得失败或仍运行；缺失、跳过的必需检查不算成功。
 
-常规自动合并由下文“开放 PR 审查与实际验证”的独立阶段负责，`pull_request_merge_enabled=true` 才可在所有门禁通过后 squash 合并；本地修复者的 approve 不能替代该阶段。修复交付模块本身仍保留人工兼容入口：`--approve-repair-merge <16位任务ID>=<40位HEAD>`，须同时带 `--deliver-repairs`，仅用于当次指定 task/HEAD，使用原有 `--merge --match-head-commit` 并要求 `CLEAN`。关闭 PR 自动合并开关后，仍可由用户在 GitHub 人工合并或使用这个精确批准入口。任何路径都不使用 admin 或自动等待合并选项。`status`、`issues-backfill`、smoke、dry-run 均拒绝交付参数，也不运行新增评论/发布阶段。
+常规自动合并由下文“开放 PR 审查与实际验证”的独立阶段负责，`pull_request_merge_enabled=true` 才可在所有门禁通过后 squash 合并；本地修复者的 approve 不能替代该阶段。runner 开出的修复 PR 同样由该阶段审查和合并。生产代码（`domain/`、`src/`、`plugins/`）命中账本、绩效或生命周期核心路径（默认忽略大小写匹配 `*ledger*`、`*performance*`、`*lifecycle*`，可由 `human_merge_paths` 覆盖）的 PR，在全部自动门禁通过后记为 `awaiting_human_merge`，只开 PR、不自动合并，由用户人工合并；交付合并门禁在基于本地完整 diff 清单执行 squash 前还会二次核验。仓库强制分支与 main 同步：已发布的修复 PR 显示 `BEHIND`/`DIRTY` 时，runner 在每轮开头把该 PR 的单个已批准提交 rebase 到最新 main；只允许派生生成物冲突并重新生成，其他冲突中止并保留原分支；rebase 后重跑本通道验证、更新内容清单并以 `--force-with-lease` 更新 PR 分支，新 HEAD 仍须重新经过 CI 和独立 PR 审查。这一刷新只适用于已发布的修复分支，本地未完成的旧基线工作树仍不自动 rebase。修复交付模块本身仍保留人工兼容入口：`--approve-repair-merge <16位任务ID>=<40位HEAD>`，须同时带 `--deliver-repairs`，仅用于当次指定 task/HEAD，使用原有 `--merge --match-head-commit` 并要求 `CLEAN`。关闭 PR 自动合并开关后，仍可由用户在 GitHub 人工合并或使用这个精确批准入口。任何路径都不使用 admin 或自动等待合并选项。`status`、`issues-backfill`、smoke、dry-run 均拒绝交付参数，也不运行新增评论/发布阶段。
 
 合并命令成功仍不算完成。程序重新回读同仓库、同分支、base=`main`、同 HEAD 的 merged PR，再次核对上述必需 CI，记录合并 SHA 与时间，fetch 后证明修复 HEAD 属于合并提交、合并提交属于 `origin/main`，才记录任务为 `merged`。手工已合并 PR 和中断后的恢复路径同样必须满足 CI 证据，不能绕过后直接关单。合并证明只完成 PR 交付，不再直接关闭来源 issue；整个问题的解决范围由下文独立 issue 复核确认，新归属出现时保持开放。squash 后 HEAD 不再是合并提交的祖先时，须用 Git 证明合并树与已验证 HEAD 的内容完全一致；不能证明时保留人工核对。开放 PR 自动合并另要求 squash 的第一父提交等于实测 base，才把它交给发布阶段。
 
@@ -101,7 +107,7 @@ python scripts/code_health_review.py run \
 
 `scripts/code_health_delivery.py` 仅对本地确实处理过的 issue/PR 评论，使用 `gh issue comment` / `gh pr comment --body-file`。默认开启 `comments_enabled`，实现用户要求的明确反馈；关闭时不写 GitHub。回复包括分诊理由或问题清单，完成时包括复现、改动、实际验证命令/结果、合并 SHA，以及已核实的版本与 Release 链接。正文不得把未执行的测试或尚未发布写成完成，也不自动公开内部日志。标题、标签、状态和权限不在评论授权内；PR 不通过不会自动关闭。
 
-`comment-state.json` 在发送前持久化待发正文和标识。发生超时或响应丢失时，下一轮先按标识和实际发送账号 GET 回读，已存在则补收据，不重复发。评论必须绑定已复核记录或已有修复 PR/来源；仅凭远端编号不能获得评论权限。日常 issue 复核仍只取数、保存结论，由独立交付阶段发送；`issues-backfill`、status、smoke 和 dry-run 不发布评论。
+`comment-state.json` 在发送前持久化待发正文、标识与决策去重键（`dedupe_key`，如 `issue-decision:<决策+输入指纹摘要>`、`pr-status:<状态>:<HEAD>`）。发生超时或响应丢失时，下一轮先按标识和实际发送账号 GET 回读，已存在则补收据，不重复发；若同一目标已有同 `dedupe_key` 的已发布评论，则返回既往回执并记入 `skipped_duplicate_replies`，不再因措辞重述重复刷屏。评论必须绑定已复核记录或已有修复 PR/来源；仅凭远端编号不能获得评论权限。日常 issue 复核仍只取数、保存结论，由独立交付阶段发送；`issues-backfill`、status、smoke 和 dry-run 不发布评论。
 
 `release_enabled` 默认 true，但只由已核实合入 main 的本 loop 修复/实现触发；没有合并不定时制造版本，一轮可将多个已合并修复放入同一发布任务。复用 [发布流程](RELEASE_PROCESS.md) 和现有 `.github/workflows/guardrails.yml` 的 VERSION 触发链路：
 
@@ -152,13 +158,13 @@ GitHub issue 是已有问题与使用反馈的统一持久待办。对话或其�
 
 1. 冻结当前 `main` SHA 和 issue 讨论快照，先检查 assignee、最新讨论、关联开放或已合并 PR，以及本机正在处理该问题的任务。没有 assignee 不等于无人处理；范围重叠时复用已有工作或保留待办。
 2. 每日默认最多复核 5 条 issue，手动补扫按所选清单逐条进行，读取完整讨论和关联实现，追踪真实入口及上下游一跳。在冻结版本上分别记录“仍可复现”“已修复或部分修复”“证据不足或未复现”“需要产品或策略裁决”。后续评论可以纠正原报告，不能只按标题开修。
-3. 最多推进1条已确认、范围清楚且获授权的问题；明确当前剩余问题、owning boundary、文件范围和回归条件。沿现有本地复现、修复、验证与独立审核步骤处理；低影响的文档修正核对事实来源、链接和门禁即可，不为单行措辞新增镜像测试。没有合格问题时零修复有效。
+3. 默认最多推进 3 条已确认、范围清楚且获授权的问题；明确当前剩余问题、owning boundary、文件范围和回归条件。沿现有本地复现、修复、验证与独立审核步骤处理；低影响的文档修正核对事实来源、链接和门禁即可，不为单行措辞新增镜像测试。没有合格问题时零修复有效。
 4. 在 gitignored 的 `docs/reviews/` 保留本轮报告、命令退出码、必要反证和验证证据。报告按 issue 链接列出冻结版本、结论、已改与未改范围、证据位置、阻塞与下一步；它是执行证据，不作为第二套待办。issue 更新区分已完成和残留，交由日常评论阶段按已授权范围发送；人工关闭仍需另行明确授权。
 5. 有符合条件的真实使用反馈时，将其整理为新 issue 或原 issue 的补充，获授权后写入，再按同一流程复核。没有新反馈就明确记录“反馈建单未验收”，不能编造故障来演示。完成本地改动与审核后按上述已授权门禁交付 PR、核实合并，再由独立发布阶段处理发版和结果回复；不扩大生产操作权限。
 
 处理进度与合并后审查游标分开。issue 中的历史问题或使用反馈不属于本轮新增提交时，不改写 `completed_commits`，也不推进定时任务的覆盖游标。用户于 2026-11-03 授权将 issue 处理接入现有每日任务：`scripts/code_health_issues.py` 负责独立取数、复核及准入，复用 `scripts/code_health_repair.py`；不改变线上 Bot 权限。
 
-每日通过只读 GitHub API 分页读取全部开放 issue 摘要，默认选 5 条，由 `max_issues` 覆盖，不再存在三条硬上限。先排除已完成的 `(issue编号, target SHA, input_digest)`；身份历史保存在 `issue-state.json`，输入 A→B→A 也不会重复调用。版本 3 输入指纹包含该 issue 的有效字段、非 loop 自发评论及关联 PR 摘要；忽略仅更新时间/评论计数和已有回执绑定的自发评论，避免回复使同一 issue 无限重审。本地 repair 状态和无关开放 PR 不使同一身份失效。剩余候选按 `(bool(reviewed_at), last_attempted_at 或 reviewed_at 或空串, issue编号)` 排序，复核时间跨 target 保留。有活跃 repair 的 issue 不享受优先权；持续超时的条目保留尝试时间，其他未尝试条目先行。固定 64 条、每日实际完成 5 条时，首轮需 13 次调度；这不等于全部修复或关闭。
+每日通过只读 GitHub API 分页读取全部开放 issue 摘要，默认选 5 条，由 `max_issues` 覆盖，不再存在三条硬上限。先排除已完成的 `(issue编号, target SHA, input_digest)`；身份历史保存在 `issue-state.json`，输入 A→B→A 也不会重复调用。常规日跑在当前策略版本（`ISSUE_POLICY_VERSION = 2`）下，对讨论与关联 PR 指纹未变化且处于 `needs_decision`、`in_progress` 或已入队修复的非阻塞条目，在 `issue_recheck_days`（默认 7 天）窗口内跨 `main` 移动直接复用原结论，避免无新增输入时反复重审刷屏；策略版本升级后旧的 `needs_decision` 记录会自动失效并按新规则重审。版本 3 输入指纹包含该 issue 的有效字段、非 loop 自发评论及关联 PR 摘要；忽略仅更新时间/评论计数和已有回执绑定的自发评论，避免回复使同一 issue 无限重审。本地 repair 状态和无关开放 PR 不使同一身份失效。剩余候选按 `(bool(reviewed_at), last_attempted_at 或 reviewed_at 或空串, issue编号)` 排序，复核时间跨 target 保留。有活跃 repair 的 issue 不享受优先权；持续超时的条目保留尝试时间，其他未尝试条目先行。固定 64 条、每日实际完成 5 条时，首轮需 13 次调度；这不等于全部修复或关闭。
 
 身份规划在两种模式下均分页读取评论和 timeline，从本仓库 cross-reference、正文/评论 PR 链接，以及开放 PR 正文/标题中的 issue 引用构建关联集合。PR 摘要按编号排序，绑定标题、正文、状态、更新时间、HEAD 和合并信息，覆盖仍开放和已关闭的关联 PR；无关 PR 新建、编辑或合并不改该 issue 的指纹。`hydrate=False` 省去完整复核上下文，不省略这些身份读取，因此与完整 plan 的 digest 一致；代价是规划阶段也需要讨论和关联 PR 元数据请求，不依赖可能过期的本地关联缓存。全局开放 PR 的文件列表继续用于范围占用检查，独立于指纹，未链接但文件重叠的 PR 仍阻止准入。单条关联读取失败或请求超时而总预算尚足时，仅使该条身份不可用；总预算耗尽则停止规划。缺失信息不当成空关联集合。版本 3 与旧指纹不兼容，且复用结论必须含明确 triage：旧确认记录须重新复核，不能只改哈希后认可原结论；本次代码交付不迁移安装目录里的状态数据。
 
@@ -197,11 +203,11 @@ python scripts/code_health_review.py issues-backfill \
 
 ## 每日本地调度
 
-执行入口为 `scripts/code_health_review.py`，macOS 使用同一个用户级 launchd，每天本地时间 09:17 运行一轮。首次游标来自已完成首轮的完整 SHA；每轮先冻结远端 main，按配置 `max_units` 限制处理的 first-parent 主线单元数（默认 10，PR 合并或直接提交各计一个），并默认复核 5 条 issue（由 `max_issues` 覆盖）。没有增量时仍可处理 issue 和修复待办；两种输入均无待办时不调用模型。两种发现共用一个修复队列，每轮默认最多推进 1 个本地任务，不增加第二个日程。
+执行入口为 `scripts/code_health_review.py`，macOS 使用同一个用户级 launchd，每天本地时间 09:17 运行一轮。首次游标来自已完成首轮的完整 SHA；每轮先冻结远端 main，按配置 `max_units` 限制处理的 first-parent 主线单元数（默认 10，PR 合并或直接提交各计一个），并默认复核 5 条 issue（由 `max_issues` 覆盖）。没有增量时仍可处理 issue 和修复待办；两种输入均无待办时不调用模型。两种发现共用一个修复队列，每轮默认最多推进 3 个本地任务，不增加第二个日程。
 
 安装状态、规则副本、独立 Git mirror、游标与报告位于本机用户目录的 `Library/Application Support/options-monitor/code-health-review/`；任务工作区不作为调度运行依赖。每轮持久保存 `plan.json`、patch、报告、结构化结果及执行回执。`state.json` 保存连续已决策提交位置，以及 `review_unit_failures`（逐提交连续失败次数与诊断）、`review_needs_human`（已升级并跳过的提交）、`reviewed_units`（缺口之后已完成、下轮可直接复用的单元）；`issue-state.json` 保存各 issue 的尝试时间、已完成身份历史、输入指纹、验证 SHA、处置及报告/修复任务位置，作为 GitHub 待办的本地执行进度；`last-run.json` 保存最近执行状态；runner 每次成功运行后同时刷新已有 `installation.json` 的 `next_calendar_trigger`，记录完成时刻之后的下一个系统本地时间 09:17。定时巡检报告位于 `runs/<运行编号>/report.md`，issue 的完整快照、逐条报告与评论草稿位于同轮 `issues/`。评论草稿与实际发送回执分开保存；只有部署了新交付阶段且开关启用时才自动发送，草稿存在不代表已回复。部署须将同一修订的 runner.py 及 code_health_issues.py、code_health_repair.py、code_health_pull_requests.py、code_health_delivery.py 一起安装，并同步 policy.md；不能只替换旧的三个模块。本次不修改安装目录或其配置、队列。
 
-runner 先获取只读 GitHub 元数据和冻结源码，再用已有订阅登录的 Codex CLI 按 first-parent 顺序逐提交调用审查。Agent 不加载个人 CLI 配置或 MCP，模型网关和目录参数由本地任务配置明确指定；巡检和审核上下文只可在阶段 `work/` 写临时文件，复现/实现上下文额外只允许写独立修复树，均禁止网络和交互提权。外层 runner 负责写报告与游标。修复回归使用无网络验证沙箱与独立依赖环境，日志和 JUnit 由 runner 回读。运行锁防止手动与定时并发更新状态。
+runner 先获取只读 GitHub 元数据和冻结源码（通过 `git read-tree` 与 `checkout-index` 物化完整已跟踪树，保留 `tests/`、`LESSONS.md` 及维护脚本，不受 `.gitattributes` 的 `export-ignore` 裁剪），再用已有订阅登录的 Codex CLI 按 first-parent 顺序逐提交调用审查。Agent 不加载个人 CLI 配置或 MCP，模型网关和目录参数由本地任务配置明确指定；巡检和审核上下文只可在阶段 `work/` 写临时文件，复现/实现上下文额外只允许写独立修复树，均禁止网络和交互提权。外层 runner 负责写报告与游标。修复回归使用无网络验证沙箱与独立依赖环境，日志和 JUnit 由 runner 回读。运行锁防止手动与定时并发更新状态。
 
 每片只接收一个主线单元、上一轮报告、历史已确认 key 及本轮先前已确认的 key；源码和冻结目标共用，候选仍须在冻结目标验证。分片沿用原结果 schema 和 finding 校验，不降低报告、证据及范围要求；提示写明实际硬超时，并要求预留最后 `min(60秒, 本片预算的四分之一)` 停止新探针、生成结果。每片产物位于 `runs/<运行编号>/work/shards/<序号>-<SHA>/`，包括 `plan.json`、`result.json`、`report.md`、`receipt.json`、模型执行日志、超时诊断 `agent-diagnostics.json` 及片内 `work/` 中的复现证据。runner 先验证并持久化 finding 与证据，再合成顶层 `result.json`、`report.md` 和回执，最后保存 `state.json` 的连续已决策前缀。相同 key 只关联原任务的来源及证据，汇总 findings 不重复；历史 key 同时从 state 与修复记录读取。最终仍输出现有完整报告形状，证据路径相对于本轮顶层 `work/`。
 
@@ -211,7 +217,7 @@ runner 先获取只读 GitHub 元数据和冻结源码，再用已有订阅登�
 
 提交逐片只使用 `review_unit_timeout_seconds`（缺省 600 秒，最低 30 秒），调用超时为该上限与 review 剩余时间的较小值；剩余不足 30 秒不启动下一片。同一提交连续 `review_max_unit_failures`（缺省 2，最小 2）轮超时或未完成才升级 `needs_human`，模型无输出不计入该次数。准备源码和提交元数据计入 review 额度；提交元数据超时保存待续范围，继续 issue。提交额度为 0 时，共用准备先计入可用 issue 额度；两种审核额度均为 0 时，准备和现有任务预检使用 repair 自身额度，提交模型不启动。旧键 `review_timeout_seconds` 完全不控制逐提交超时，与 `review_unit_timeout_seconds` 同时存在时也不生效。
 
-阶段顺序为 review → issues → pull_requests → repair → delivery。review 截止 `Er = t0 + R`；issue 阶段实际开始时刻 `ti`，截止 `Ei = min(E - P - Q - L, ti + I + max(0, Er - ti))`，即 issue 自己的 `I` 加上 review 提前结束留下的未用额度，取数、逐条复核及证据校验共用该截止，每条另受 `issue_unit_timeout_seconds`（缺省 600 秒）限制；PR 阶段实际开始时刻 `tq`，截止 `Eq = min(E - P - L, tq + Q + max(0, Ei - tq))`，吸收 issue 的剩余额度（issue 阶段关闭时 `Ei` 不存在，review 的剩余额度直接计入 PR），每条另受 900 秒上限；repair 截止 `Ep = E - L`，自然吸收此前所有未用时间（其保底 `P` 已由 `E - P - ...` 的绝对截止保护）；交付开始时刻 `tl`，截止 `El = min(E, tl + L)`。任何阶段都不能借用 repair 保底、PR 或交付的预留额度；PR 超时不能借 issue、修复保底或发布额度。建议 `max_units=10`、`max_issues=5`、`max_pull_requests=3`、`max_repairs=1`。发布任务未完成时继续审查其他 PR，但暂停本 loop 的其他 PR 自动合并，避免先推进 main 使待发布覆盖失效。数量均是上限，超时不记成完成；执行失败不影响已持久化的其他阶段。`--smoke` 继续只受总预算剩余时间限制。
+阶段顺序为 review → issues → pull_requests → repair → delivery。review 截止 `Er = t0 + R`；issue 阶段实际开始时刻 `ti`，截止 `Ei = min(E - P - Q - L, ti + I + max(0, Er - ti))`，即 issue 自己的 `I` 加上 review 提前结束留下的未用额度，取数、逐条复核及证据校验共用该截止，每条另受 `issue_unit_timeout_seconds`（缺省 600 秒）限制；PR 阶段实际开始时刻 `tq`，截止 `Eq = min(E - P - L, tq + Q + max(0, Ei - tq))`，吸收 issue 的剩余额度（issue 阶段关闭时 `Ei` 不存在，review 的剩余额度直接计入 PR），每条另受 900 秒上限；repair 截止 `Ep = E - L`，自然吸收此前所有未用时间（其保底 `P` 已由 `E - P - ...` 的绝对截止保护）；交付开始时刻 `tl`，截止 `El = min(E, tl + L)`。任何阶段都不能借用 repair 保底、PR 或交付的预留额度；PR 超时不能借 issue、修复保底或发布额度。建议 `max_units=10`、`max_issues=5`、`max_pull_requests=3`、`max_repairs=3`。发布任务未完成时继续审查其他 PR，但暂停本 loop 的其他 PR 自动合并，避免先推进 main 使待发布覆盖失效。数量均是上限，超时不记成完成；执行失败不影响已持久化的其他阶段。`--smoke` 继续只受总预算剩余时间限制。
 
 发现中的 `evidence_log` 可以是阶段 `work/` 内的相对路径，或规范化后仍位于该目录内的绝对路径。绝对路径的原始组件含 `..` 或 `.git` 时拒绝；解析路径与 `work/` 的 symlink 后，必须能通过路径级 `relative_to(work)` 检查，转换结果还须满足原有相对路径校验（无 `..`、`.git`）。目录外路径、同前缀兄弟目录和通过 symlink 逃逸的路径仍拒绝。归一化后的 finding、持久化结构化结果与修复任务均保存相对 `work/` 的 `evidence_log`；入队仍要求该证据为目录内实际文件。`owner_path`、`fix_scope` 继续只允许原有规则下的相对路径。
 

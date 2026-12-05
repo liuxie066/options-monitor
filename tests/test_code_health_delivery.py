@@ -52,7 +52,7 @@ def test_defaults_and_independent_capacity_preserve_existing_allocations():
                                         "pull_request_merge_enabled", "pull_request_close_enabled")} == {
         "pull_requests_enabled": True, "comments_enabled": True, "release_enabled": True,
         "pull_request_merge_enabled": True, "pull_request_close_enabled": False}
-    assert config["max_repairs"] == 1 and config["max_pull_requests"] == 3
+    assert config["max_repairs"] == 3 and config["max_pull_requests"] == 3
     assert review.phase_budgets(config) == {"total": 15000, "review": 6600, "issues": 3600,
                                           "repair_reserved": 1800, "pull_requests": 1800, "delivery": 1200}
     for total in (12000, 14000):
@@ -740,3 +740,77 @@ def test_unchanged_digest_does_not_authorize_closing_owned_issue(issue_closure_t
     assert result["errors"]
     assert remote["state"] == "open"
     assert not any(call[1:3] == ["issue", "close"] for call in calls)
+
+
+def test_comment_dedupe_key_skips_reworded_duplicate_replies(tmp_path):
+    delivery.save_json(tmp_path / "issue-state.json", {
+        "issues": {"12": {"outcome": "needs_decision", "reviewed_at": "2026-12-05T00:00:00+00:00",
+                          "triage": {"decision": "needs_decision", "reason": "r", "third_party_service": False}}}})
+    calls, posted_comments = [], []
+
+    def command(argv, **kwargs):
+        calls.append(argv)
+        if argv[1:3] == ["api", "user"]:
+            return json.dumps({"login": "bot"})
+        if argv[1:3] == ["api", "repos/fixture/repo/issues/12"]:
+            return json.dumps({"number": 12, "state": "open"})
+        if argv[1] == "api" and "comments" in argv[-1]:
+            return json.dumps([posted_comments])
+        if argv[1:3] == ["issue", "comment"]:
+            body_text = Path(argv[argv.index("--body-file") + 1]).read_text()
+            idx = len(posted_comments) + 101
+            posted_comments.append({"id": idx, "body": body_text, "user": {"login": "bot"},
+                                    "html_url": f"https://github.com/fixture/repo/issues/12#issuecomment-{idx}"})
+            return posted_comments[-1]["html_url"]
+        raise AssertionError(f"unexpected command: {argv}")
+
+    config = {"gh": "gh", "repository": "fixture/repo", "comments_enabled": True}
+    first = delivery.comment(tmp_path, config, tmp_path / "r1", time.monotonic() + 60, command,
+                             kind="issue", number=12, body="First wording", dedupe_key="issue-decision:abc")
+    assert first["status"] == "posted" and not first.get("duplicate_of_previous")
+    calls.clear()
+
+    second = delivery.comment(tmp_path, config, tmp_path / "r2", time.monotonic() + 60, command,
+                              kind="issue", number=12, body="Reworded same decision", dedupe_key="issue-decision:abc")
+    assert second["duplicate_of_previous"] is True and second["url"] == first["url"]
+    assert calls == []
+
+    # Different dedupe_key (decision or input changed) posts a new comment.
+    third = delivery.comment(tmp_path, config, tmp_path / "r3", time.monotonic() + 60, command,
+                             kind="issue", number=12, body="Changed decision", dedupe_key="issue-decision:def")
+    assert third["status"] == "posted" and not third.get("duplicate_of_previous")
+    assert any(c[1:3] == ["issue", "comment"] for c in calls)
+
+    # Finding 8: a previously pending entry with the same dedupe_key is retired as superseded instead of looping forever.
+    import hashlib
+    stale_body = "Old failed attempt wording"
+    stale_token = hashlib.sha256(f"fixture/repo:issue:12:{stale_body}".encode()).hexdigest()
+    ledger = delivery.read_json(tmp_path / "comment-state.json", {})
+    ledger[stale_token] = {"repository": "fixture/repo", "kind": "issue", "number": 12, "status": "pending",
+                           "marker": f"<!-- code-health:{stale_token} -->", "body": stale_body,
+                           "purpose": "", "dedupe_key": "issue-decision:abc"}
+    delivery.save_json(tmp_path / "comment-state.json", ledger)
+    calls.clear()
+    retired = delivery.comment(tmp_path, config, tmp_path / "r4", time.monotonic() + 60, command,
+                               kind="issue", number=12, body=stale_body, dedupe_key="issue-decision:abc")
+    assert retired["duplicate_of_previous"] is True and calls == []
+    assert delivery.read_json(tmp_path / "comment-state.json", {})[stale_token]["status"] == "superseded"
+
+
+def test_merge_pull_requests_blocks_core_module_from_manifest_even_if_cached_changed_files_stale(pr_repository, monkeypatch):
+    pr_repository.change_head({"src/application/ledger/projection.py": "def calc():\n    return 1\n"})
+    # Pretend a cached/stale record reached merge_eligible with incomplete changed_files.
+    receipt = pr_repository.run()
+    row = receipt["results"][0]
+    assert row["status"] == "awaiting_human_merge"
+    row["status"] = "merge_eligible"
+    row["changed_files"] = ["calc.py"]
+    row.pop("human_merge_paths", None)
+    # Bypass _final_gate to isolate the merge_pull_requests manifest defense-in-depth check.
+    monkeypatch.setattr(prs, "_final_gate", lambda *a, **k: ("merge_eligible", "ok"))
+    delivery.merge_pull_requests(pr_repository.root, {**pr_repository.config, "pull_request_merge_enabled": True},
+                                 pr_repository.root / "merge-run", time.monotonic() + 60,
+                                 command=pr_repository.command, receipt=receipt)
+    assert row["status"] == "awaiting_human_merge"
+    assert "src/application/ledger/projection.py" in row["human_merge_paths"]
+    assert not any(call[:3] == ["gh", "pr", "merge"] for call in pr_repository.calls)

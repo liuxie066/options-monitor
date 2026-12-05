@@ -1554,3 +1554,401 @@ def test_repair_prompt_includes_timeout_and_prior_independent_review_findings(tm
     clean_task = {**task, "independent_review": {"verdict": "approve", "findings": []}}
     clean_text = repair.prompt(clean_task, tmp_path / "tree", "【阶段目标：根因修复】")
     assert "上轮独立审核打回意见" not in clean_text
+
+
+def test_derived_artifacts_refresh_and_exclude_scope_conflicts(tmp_path):
+    assert set(repair.DERIVED_ARTIFACTS) == {"docs/DEPENDENCY_GRAPH.md", "docs/dependency_graph.mmd"}
+    older = {"id": "1111111111111111", "status": "pending", "created_at": "2026-01-01T00:00:00+00:00",
+             "base_sha": A, "sources": [],
+             "finding": {**finding(), "fix_scope": ["src/a.py", "docs/DEPENDENCY_GRAPH.md", "docs/dependency_graph.mmd"]}}
+    newer = {"id": "2222222222222222", "status": "pending", "created_at": "2026-01-02T00:00:00+00:00",
+             "base_sha": A, "sources": [],
+             "finding": {**finding(), "fix_scope": ["src/b.py", "docs/DEPENDENCY_GRAPH.md", "docs/dependency_graph.mmd"]}}
+    assert repair._admission_reason(newer, [(tmp_path / "1.json", older), (tmp_path / "2.json", newer)], {}, {}) is None
+    assert set(repair.DERIVED_ARTIFACTS).issubset(set(repair.effective_scope(newer)))
+
+    tree = tmp_path / "tree"
+    (tree / "scripts").mkdir(parents=True)
+    (tree / "docs").mkdir(parents=True)
+    (tree / "docs/DEPENDENCY_GRAPH.md").write_text("old-md\n")
+    (tree / "docs/dependency_graph.mmd").write_text("old-mmd\n")
+    (tree / "scripts/generate_dependency_graph.py").write_text(
+        "from pathlib import Path\n"
+        "Path('docs/DEPENDENCY_GRAPH.md').write_text('new-md\\n')\n"
+        "Path('docs/dependency_graph.mmd').write_text('new-mmd\\n')\n"
+    )
+    changed = repair.refresh_derived_artifacts({"verification_python": sys.executable}, tree, time.monotonic() + 60)
+    assert set(changed) == {"docs/DEPENDENCY_GRAPH.md", "docs/dependency_graph.mmd"}
+    assert (tree / "docs/DEPENDENCY_GRAPH.md").read_text() == "new-md\n"
+    assert (tree / "docs/dependency_graph.mmd").read_text() == "new-mmd\n"
+
+
+def test_docs_lane_skips_reproduce_verifies_docs_and_blocks_on_guard_failure(tmp_path):
+    source = tmp_path / "source"
+    (source / "docs").mkdir(parents=True)
+    (source / "scripts").mkdir(parents=True)
+    (source / "docs/GUIDE.md").write_text("old doc\n")
+    (source / "scripts/guardrails_check.py").write_text(
+        "import sys\nfrom pathlib import Path\n"
+        "text = Path('docs/GUIDE.md').read_text()\n"
+        "sys.exit(1 if 'FORBIDDEN_WORD' in text else 0)\n"
+    )
+    git(source, "init", "-q")
+    git(source, "add", ".")
+    git(source, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "base")
+    base = git(source, "rev-parse", "HEAD")
+
+    root = tmp_path / "state"
+    root.mkdir()
+    subprocess.run(["git", "clone", "--bare", "-q", str(source), str(root / "repository.git")], check=True)
+    run = root / "review"
+    (run / "work").mkdir(parents=True)
+    (run / "work/probe.log").write_text("stale doc wording\n")
+    doc_finding = {**finding(), "key": "docs:guide", "commit": base, "owner_path": "docs/GUIDE.md",
+                   "fix_scope": ["docs/GUIDE.md"]}
+    task_id = repair.persist_findings(root, run, {"confirmed_findings": [doc_finding]}, base)[0]
+    record = root / "repairs" / task_id / "task.json"
+    assert repair.task_lane(json.loads(record.read_text())) == repair.DOCS_LANE
+
+    stages_seen = []
+
+    def invoke_docs(cfg, stage, prompt_text, *, result_schema, writable=()):
+        stage.mkdir(parents=True, exist_ok=True)
+        stages_seen.append(stage.name)
+        if stage.name == "implement":
+            (writable[0] / "docs/GUIDE.md").write_text("updated clean doc\n")
+            return {"outcome": "fixed", "report_markdown": "updated", "pr_title": "update guide", "pr_body": "clean"}
+        assert stage.name == "independent-review"
+        return {"verdict": "approve", "report_markdown": "ok", "findings": [], "third_party_service": False}
+
+    config = {"git": "git", "verification_python": sys.executable, "verification_source_sha": base,
+              "max_repairs": 1, "timeout_seconds": 120, "sandbox_exec": "/usr/bin/sandbox-exec"}
+    result = repair.repair_one(root, config, run, time.monotonic() + 120, invoke_docs)
+    assert result["status"] == "awaiting_delivery_authorization"
+    assert stages_seen == ["implement", "independent-review"]
+    task = json.loads(record.read_text())
+    assert task["fixed_verification"]["kind"] == "docs"
+    body = repair._repair_pr_body(task, config, task["verified_content"], [])
+    assert "## 文档偏差" in body and "文档检查：" in body
+
+    # Failure path: forbidden wording causes verify_docs to fail and block the task.
+    bad_finding = {**finding(), "key": "docs:guide-bad", "commit": base, "owner_path": "docs/GUIDE.md",
+                   "fix_scope": ["docs/GUIDE.md"]}
+    bad_id = repair.persist_findings(root, run, {"confirmed_findings": [bad_finding]}, base)[0]
+    def invoke_bad(cfg, stage, prompt_text, *, result_schema, writable=()):
+        stage.mkdir(parents=True, exist_ok=True)
+        (writable[0] / "docs/GUIDE.md").write_text("FORBIDDEN_WORD\n")
+        return {"outcome": "fixed", "report_markdown": "bad", "pr_title": "bad", "pr_body": "bad"}
+    # Mark first task merged so scope does not conflict with the failure-path test task.
+    task["status"] = "merged"
+    repair.save(record, task)
+    bad_result = repair.repair_one(root, config, run, time.monotonic() + 120, invoke_bad, _task_id=bad_id)
+    assert bad_result["status"] == "blocked"
+    assert "documentation verification failed" in bad_result["reason"]
+
+
+def test_refactor_lane_characterization_complexity_drop_and_guards(tmp_path):
+    assert repair.parse_entropy_target("[code-entropy] complexity: src/mod.py complex_fn") == {
+        "path": "src/mod.py", "symbol": "complex_fn"}
+    assert repair.parse_entropy_target("[code-entropy] complexity: ../escape.py fn") is None
+    assert repair.parse_entropy_target("[code-entropy] complexity: /abs.py fn") is None
+
+    with pytest.raises(ValueError, match="did not reduce"):
+        repair.validate_complexity_drop({"symbol": "f", "target": 5, "functions": {"f": 5}},
+                                        {"symbol": "f", "target": 5, "functions": {"f": 5}})
+    with pytest.raises(ValueError, match="did not reduce"):
+        repair.validate_complexity_drop({"symbol": "f", "target": 5, "functions": {"f": 5}},
+                                        {"symbol": "f", "target": 2, "functions": {"f": 2, "_helper": 5}})
+    with pytest.raises(ValueError, match="pass unchanged"):
+        repair.validate_equivalence_pair({"exit_code": 1, "failures": 1, "errors": 0, "skipped": 0, "cases": [["a", "b"]]},
+                                         {"exit_code": 0, "failures": 0, "errors": 0, "skipped": 0, "cases": [["a", "b"]]})
+
+    source = tmp_path / "source"
+    (source / "src").mkdir(parents=True)
+    (source / "tests").mkdir(parents=True)
+    (source / "src/mod.py").write_text(
+        "def complex_fn(x):\n"
+        "    if x == 1:\n        return 'one'\n"
+        "    if x == 2:\n        return 'two'\n"
+        "    if x == 3:\n        return 'three'\n"
+        "    if x == 4:\n        return 'four'\n"
+        "    return 'other'\n"
+    )
+    git(source, "init", "-q")
+    git(source, "add", ".")
+    git(source, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "base")
+    base = git(source, "rev-parse", "HEAD")
+
+    root = tmp_path / "state"
+    root.mkdir()
+    subprocess.run(["git", "clone", "--bare", "-q", str(source), str(root / "repository.git")], check=True)
+    run = root / "review"
+    (run / "work").mkdir(parents=True)
+    (run / "work/probe.log").write_text("cc=5\n")
+    ref_finding = {**finding(), "key": "entropy:mod:complex_fn", "commit": base, "owner_path": "src/mod.py",
+                   "fix_scope": ["src/mod.py", "tests/test_mod.py"]}
+    task_id = repair.persist_findings(root, run, {"confirmed_findings": [ref_finding]}, base)[0]
+    assert repair.assign_refactor_lane(root, task_id, {"path": "src/mod.py", "symbol": "complex_fn"}) is True
+    assert repair.assign_refactor_lane(root, task_id, {"path": "src/mod.py", "symbol": "other"}) is False
+
+    def invoke_refactor(cfg, stage, prompt_text, *, result_schema, writable=()):
+        stage.mkdir(parents=True, exist_ok=True)
+        if stage.name == "reproduce":
+            (writable[0] / "tests").mkdir(exist_ok=True)
+            (writable[0] / "tests/test_mod.py").write_text(
+                "from src.mod import complex_fn\n"
+                "def test_complex_fn():\n"
+                "    assert [complex_fn(i) for i in range(6)] == ['other', 'one', 'two', 'three', 'four', 'other']\n"
+            )
+            return {"outcome": "reproduced", "report_markdown": "characterized",
+                    "test_paths": ["tests/test_mod.py"], "selectors": ["tests/test_mod.py"]}
+        if stage.name == "implement":
+            (writable[0] / "src/mod.py").write_text(
+                "_LABELS = {1: 'one', 2: 'two', 3: 'three', 4: 'four'}\n\n"
+                "def complex_fn(x):\n"
+                "    return _LABELS.get(x, 'other')\n"
+            )
+            return {"outcome": "fixed", "report_markdown": "refactored", "pr_title": "simplify complex_fn", "pr_body": "table lookup"}
+        return {"verdict": "approve", "report_markdown": "ok", "findings": [], "third_party_service": False}
+
+    config = {"git": "git", "verification_python": sys.executable, "verification_source_sha": base,
+              "max_repairs": 1, "timeout_seconds": 120, "sandbox_exec": "/usr/bin/sandbox-exec"}
+    result = repair.repair_one(root, config, run, time.monotonic() + 120, invoke_refactor)
+    assert result["status"] == "awaiting_delivery_authorization"
+    task = json.loads((root / "repairs" / task_id / "task.json").read_text())
+    assert task["complexity_before"]["target"] == 5 and task["complexity_after"]["target"] == 1
+    body = repair._repair_pr_body(task, config, task["verified_content"], [1324])
+    assert "## 重构目标（保行为）" in body and "5 → 1" in body and "重构前刻画测试" in body
+
+
+def test_run_repairs_blocked_does_not_burn_productive_quota_but_respects_attempt_cap(tmp_path, monkeypatch):
+    root, config, run, _ = local_repository(tmp_path)
+    base = config["verification_source_sha"]
+    for idx in (2, 3):
+        item = {**finding(), "key": f"extra:{idx}", "commit": base,
+                "owner_path": f"src/e{idx}.py", "fix_scope": [f"src/e{idx}.py", f"tests/test_e{idx}.py"]}
+        repair.persist_findings(root, run, {"confirmed_findings": [item]}, base)
+    ordered = sorted((root / "repairs").glob("*/task.json"))
+    for idx, path in enumerate(ordered):
+        task = json.loads(path.read_text())
+        task["created_at"] = f"2026-01-0{idx + 1}T00:00:00+00:00"
+        repair.save(path, task)
+
+    outcomes = ["blocked", "awaiting_delivery_authorization", "awaiting_delivery_authorization"]
+    seen = []
+
+    def fake_one(root, config, run_dir, deadline, invoke, *, revalidate_issue=None, _task_id=None):
+        seen.append(_task_id)
+        status = outcomes[len(seen) - 1]
+        p = root / "repairs" / _task_id / "task.json"
+        t = json.loads(p.read_text())
+        t["status"] = status
+        t["attempts"].append(str(run_dir / _task_id))
+        repair.save(p, t)
+        return {"id": _task_id, "status": status}
+
+    monkeypatch.setattr(repair, "repair_one", fake_one)
+    # max_repairs=1 allows default max_repair_attempts=2: first blocks, second succeeds, third stops.
+    res = repair.run_repairs(root, {**config, "max_repairs": 1}, run, time.monotonic() + 300, lambda *a, **k: {})
+    assert len(res["processed"]) == 2 and res["local_verified"] == [seen[1]]
+
+    # Now reset all 3 to pending and block all of them: attempt_limit=2 stops before the 3rd.
+    for path in ordered:
+        t = json.loads(path.read_text())
+        t["status"] = "pending"
+        repair.save(path, t)
+    seen.clear()
+    outcomes[:] = ["blocked", "blocked", "awaiting_delivery_authorization"]
+    res2 = repair.run_repairs(root, {**config, "max_repairs": 1}, run, time.monotonic() + 300, lambda *a, **k: {})
+    assert len(res2["processed"]) == 2 and res2["local_verified"] == []
+
+
+def test_core_module_requires_human_merge_in_repair_delivery(repair_delivery):
+    assert repair.requires_human_merge(["domain/domain/ledger/a.py", "tests/test_ledger.py", "docs/ledger.md"]) == [
+        "domain/domain/ledger/a.py"]
+    assert repair.requires_human_merge(["src/application/performance/p.py", "plugins/x/src/lifecycle_mgr.py"]) == [
+        "plugins/x/src/lifecycle_mgr.py", "src/application/performance/p.py"]
+    assert repair.requires_human_merge(["scripts/code_health_repair.py", "src/application/helper.py"]) == []
+
+    root, config, _, record, tree, task, state, _, deliver = repair_delivery
+    (tree / "src/application/ledger").mkdir(parents=True)
+    (tree / "src/application/ledger/core.py").write_text("x = 1\n")
+    task["finding"]["fix_scope"].append("src/application/ledger/core.py")
+    files = repair._content_files(config, tree)
+    task["verified_content"] = files
+    manifest_path = Path(task["approved_content_manifest"])
+    manifest = json.loads(manifest_path.read_text())
+    manifest["files"] = files
+    repair.save(manifest_path, manifest)
+    repair.save(record, task)
+
+    result = deliver()
+    assert result["results"][0]["status"] == "awaiting_human_merge"
+    assert result["results"][0]["human_merge_paths"] == ["src/application/ledger/core.py"]
+    assert "自动门禁通过后仍需人工合并" in state["body"]
+    assert "by hand" in result["manual_todo"][0]["needed_action"]
+
+
+def test_rebase_repair_branch_clean_derived_conflict_non_derived_abort_and_push_rollback(tmp_path, monkeypatch):
+    source = tmp_path / "source"
+    (source / "src").mkdir(parents=True)
+    (source / "tests").mkdir(parents=True)
+    (source / "docs").mkdir(parents=True)
+    (source / "scripts").mkdir(parents=True)
+    (source / "src/example.py").write_text("def add(a, b):\n    return a - b\n")
+    (source / "docs/DEPENDENCY_GRAPH.md").write_text("graph-v1\n")
+    (source / "docs/dependency_graph.mmd").write_text("mmd-v1\n")
+    (source / "scripts/generate_dependency_graph.py").write_text(
+        "from pathlib import Path\n"
+        "src = Path('src/example.py').read_text()\n"
+        "extra = Path('src/other.py').read_text() if Path('src/other.py').exists() else ''\n"
+        "Path('docs/DEPENDENCY_GRAPH.md').write_text(f'graph:{len(src)}:{len(extra)}\\n')\n"
+        "Path('docs/dependency_graph.mmd').write_text(f'mmd:{len(src)}:{len(extra)}\\n')\n"
+    )
+    git(source, "init", "-q", "-b", "main")
+    git(source, "add", ".")
+    git(source, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "base")
+    base = git(source, "rev-parse", "HEAD")
+
+    root = tmp_path / "state"
+    root.mkdir()
+    subprocess.run(["git", "clone", "--mirror", "-q", str(source), str(root / "repository.git")], check=True)
+    run = root / "run"
+    (run / "work").mkdir(parents=True)
+    (run / "work/probe.log").write_text("fail\n")
+    task_id = repair.persist_findings(root, run, {"confirmed_findings": [{**finding(), "commit": base}]}, base)[0]
+    record = root / "repairs" / task_id / "task.json"
+    task = json.loads(record.read_text())
+    tree = record.parent / "worktree"
+    branch = f"codex/health-fix-{task_id}"
+    subprocess.run(["git", "--git-dir", str(root / "repository.git"), "worktree", "add", "-q", "-b", branch,
+                    str(tree), base], check=True)
+    git(tree, "config", "user.name", "Test")
+    git(tree, "config", "user.email", "test@example.invalid")
+    (tree / "src/example.py").write_text("def add(a, b):\n    return a + b\n")
+    (tree / "tests").mkdir(exist_ok=True)
+    (tree / "tests/test_example.py").write_text("from src.example import add\ndef test_add():\n    assert add(2, 1) == 3\n")
+    (tree / "docs/DEPENDENCY_GRAPH.md").write_text("graph-repair\n")
+    (tree / "docs/dependency_graph.mmd").write_text("mmd-repair\n")
+    git(tree, "add", ".")
+    git(tree, "commit", "-qm", f"fix(code-health): repair {task_id}")
+    old_head = git(tree, "rev-parse", "HEAD")
+
+    baseline = {"cases": [["tests.test_example", "test_add"]], "failures": 1, "errors": 0, "skipped": 0, "exit_code": 1}
+    fixed = {**baseline, "failures": 0, "exit_code": 0}
+    files = repair._content_files({"git": "git"}, tree, base_sha=base)
+    manifest = record.parent / "approved-content.json"
+    task.update({"status": "awaiting_delivery_authorization", "stage": "delivery", "worktree": str(tree), "branch": branch,
+                 "baseline": baseline, "fixed_verification": fixed,
+                 "reproduction": {"selectors": ["tests/test_example.py"], "test_paths": ["tests/test_example.py"]},
+                 "verified_content": files, "approved_content_manifest": str(manifest),
+                 "independent_review": {"verdict": "approve", "findings": [], "third_party_service": False},
+                 "delivery": {"head": old_head, "pr_url": "https://github.com/fixture/repo/pull/80", "pr_number": 80}})
+    repair.save(manifest, {"task_id": task_id, "base_sha": base, "branch": branch, "worktree": str(tree),
+                           "files": files, "verification": fixed})
+    repair.save(record, task)
+
+    # Advance origin/main with a derived-artifact conflict (both DEPENDENCY_GRAPH.md and dependency_graph.mmd).
+    (source / "src/other.py").write_text("y = 2\n")
+    (source / "docs/DEPENDENCY_GRAPH.md").write_text("graph-main-v2\n")
+    (source / "docs/dependency_graph.mmd").write_text("mmd-main-v2\n")
+    git(source, "add", ".")
+    git(source, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "main v2")
+    new_main = git(source, "rev-parse", "HEAD")
+
+    config = {"git": "git", "verification_python": sys.executable, "verification_source_sha": new_main,
+              "sandbox_exec": "/usr/bin/sandbox-exec"}
+    pushed = []
+    fail_push = {"flag": True}
+
+    def execute(*argv):
+        if argv[0] == "git" and argv[1] == "push":
+            if fail_push["flag"]:
+                raise RuntimeError("simulated network push failure")
+            pushed.append(argv)
+            return ""
+        return repair.run(list(argv), cwd=tree, timeout=60)
+
+    # First attempt: push fails -> local branch rolls back cleanly to old_head and task.json stays untouched.
+    with pytest.raises(RuntimeError, match="simulated network push failure"):
+        repair._rebase_repair_branch(root, config, run, time.monotonic() + 120, record, task, tree, execute)
+    assert git(tree, "rev-parse", "HEAD") == old_head
+    assert json.loads(record.read_text())["delivery"]["head"] == old_head
+
+    # Second attempt: derived-artifact conflict resolves by regeneration and force-with-lease pushes.
+    fail_push["flag"] = False
+    new_head = repair._rebase_repair_branch(root, config, run, time.monotonic() + 120, record, task, tree, execute)
+    assert new_head != old_head and git(tree, "rev-parse", "HEAD^") == new_main
+    assert pushed and f"--force-with-lease=refs/heads/{branch}:{old_head}" in pushed[0]
+    assert json.loads(record.read_text())["base_sha"] == new_main
+    assert json.loads(record.read_text())["delivery"]["head"] == new_head
+    assert "graph:" in (tree / "docs/DEPENDENCY_GRAPH.md").read_text()
+    assert "mmd:" in (tree / "docs/dependency_graph.mmd").read_text()
+
+    # Third attempt: non-derived conflict on src/example.py aborts cleanly and preserves new_head.
+    (source / "src/example.py").write_text("def add(a, b):\n    return a * b\n")
+    git(source, "add", ".")
+    git(source, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "conflict main")
+    conflict_main = git(source, "rev-parse", "HEAD")
+    config["verification_source_sha"] = conflict_main
+    updated_task = json.loads(record.read_text())
+    with pytest.raises(ValueError, match="conflicts outside derived artifacts"):
+        repair._rebase_repair_branch(root, config, run, time.monotonic() + 120, record, updated_task, tree, execute)
+    assert git(tree, "rev-parse", "HEAD") == new_head
+    assert git(tree, "status", "--porcelain") == ""
+
+
+def test_review_findings_hardening_core_paths_docs_scope_refactor_ast_and_only_published(tmp_path):
+    # Finding 1: case-insensitive + expanded core paths + reject string config.
+    assert repair.requires_human_merge([
+        "src/application/trades/LifecycleHelper.py",
+        "src/interfaces/cli/ledger_write_safety.py",
+        "src/infrastructure/performance_evidence_sqlite.py",
+        "tests/test_ledger_write_safety.py",
+    ]) == [
+        "src/application/trades/LifecycleHelper.py",
+        "src/infrastructure/performance_evidence_sqlite.py",
+        "src/interfaces/cli/ledger_write_safety.py",
+    ]
+    with pytest.raises(ValueError, match="list of path patterns"):
+        repair.requires_human_merge(["src/a.py"], {"human_merge_paths": "*ledger*"})
+
+    # Finding 6: docs lane effective_scope never includes DERIVED_ARTIFACTS.
+    docs_task = {"finding": {"fix_scope": ["docs/GUIDE.md"]}}
+    assert repair.effective_scope(docs_task) == ["docs/GUIDE.md"]
+
+    # Finding 7: lambda branches, nested def inside if, and inflated existing helpers are caught.
+    code = (
+        "def target(x):\n"
+        "    fn = lambda v: 1 if v > 0 else (2 if v < 0 else 0)\n"
+        "    if x:\n"
+        "        def nested(y):\n"
+        "            if y == 1:\n                return 1\n"
+        "            if y == 2:\n                return 2\n"
+        "            return 3\n"
+        "        return nested(x)\n"
+        "    return fn(x)\n"
+    )
+    scores = repair.function_complexities(code)
+    assert scores["target"] >= 4
+    assert scores["target.nested"] == 3
+    with pytest.raises(ValueError, match="did not reduce"):
+        repair.validate_complexity_drop(
+            {"symbol": "f", "target": 5, "functions": {"f": 5, "existing_helper": 2}},
+            {"symbol": "f", "target": 2, "functions": {"f": 2, "existing_helper": 5}},
+        )
+
+    # Finding 7: assign_refactor_lane rejects tasks with attempts or non-pending status.
+    task_dir = tmp_path / "repairs" / "t1"
+    task_dir.mkdir(parents=True)
+    record = task_dir / "task.json"
+    repair.save(record, {"id": "t1", "status": "pending", "stage": "reproduce", "attempts": ["a1"]})
+    assert repair.assign_refactor_lane(tmp_path, "t1", {"path": "src/a.py", "symbol": "f"}) is False
+    repair.save(record, {"id": "t1", "status": "blocked", "stage": "reproduce", "attempts": []})
+    assert repair.assign_refactor_lane(tmp_path, "t1", {"path": "src/a.py", "symbol": "f"}) is False
+
+    # Finding 3: deliver_repairs(only_published_prs=True) skips unpublished tasks.
+    repair.save(record, {"id": "t1", "status": "awaiting_delivery_authorization", "sources": [], "delivery": {}})
+    out = repair.deliver_repairs(tmp_path, {"git": "git"}, tmp_path / "run", time.monotonic() + 60,
+                                 authorized=True, only_published_prs=True)
+    assert out["processed"] == []
