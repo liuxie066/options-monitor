@@ -2728,6 +2728,10 @@ def _run_listener_source_loop(
 
     while not stop.is_set():
         try:
+            if restart_count == 0:
+                # Publish this generation before synchronous startup recovery can block.
+                _write_listener_status(status_path, status_state, status="starting", stage="listener_boot",
+                                       restart_count=restart_count, listener_connection_state="starting")
             _recover_local_intake_if_due()
             _write_listener_status(status_path, status_state, status="starting", stage="listener_start", restart_count=restart_count,
                                    listener_connection_state="starting")
