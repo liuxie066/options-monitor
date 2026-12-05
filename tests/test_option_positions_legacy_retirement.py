@@ -753,6 +753,13 @@ def test_ledger_import_guard_rejects_alias_and_relative_bypasses() -> None:
         assert not _private_ledger_accesses(source, package="src.application.trades"), source
 
 
+def test_ledger_query_facade_preserves_canonical_functions() -> None:
+    from src.application.ledger import api, query_api
+
+    assert query_api.list_canonical_position_lot_snapshots is api.list_canonical_position_lot_snapshots
+    assert query_api.open_position_query_ledger_from_data_config is api.open_position_query_ledger_from_data_config
+
+
 @pytest.mark.parametrize("source", [
     "from src.application.ledger.repository import SQLiteOptionPositionsRepository",
     "from src.application import ledger as store; store.repository.open()",

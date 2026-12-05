@@ -1455,6 +1455,16 @@
       "module": "src/application/account_config.py",
       "name": "combo_reconciliation_mode_for_account",
       "reason": "Stage-2 combo_yield retirement hard-locks trade_intake.combo_reconciliation as CONFIG_ERROR; per-account reconciliation mode lookup is removed."
+    },
+    {
+      "module": "src/application/futu_assignment_pending.py",
+      "name": "*",
+      "reason": "The Futu assignment and buyback pending-cash evidence adapter lost its only caller when funds capacity switched to counting aggregate pending once and deducting PM withdrawal reserves; fresh contexts never carry assignment_pending, and historical briefs are still normalized and rendered."
+    },
+    {
+      "module": "domain/domain/assignment_pending.py",
+      "name": "match_assignment_pending",
+      "reason": "Assignment and buyback pending inference from order history was retired with the withdrawal-reserve funds policy and had no remaining caller; only the finite decimal parser number stays for the money-fund compatibility reader."
     }
   ]
 }
