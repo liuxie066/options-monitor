@@ -332,6 +332,21 @@ def _final_gate(config, execute, root, pr, record):
         return ci, "Required CI has not positively passed for this head"
     if current.get("mergeable") != "MERGEABLE":
         return "blocked", "GitHub has not positively confirmed this head is mergeable"
+    files = record.get("changed_files")
+    if files is None:
+        coverage = record.get("review", {}).get("coverage")
+        if isinstance(coverage, list) and coverage and all(isinstance(row, dict) and row.get("path") for row in coverage):
+            files = [row["path"] for row in coverage]
+        else:
+            merge_base = _git(config, execute, root, "merge-base", record["base"], record["head"]).strip()
+            raw = _git(config, execute, root, "diff", "--no-renames", "--name-only", "-z", merge_base, record["head"])
+            files = [name for name in raw.split("\0") if name]
+        record["changed_files"] = files
+    core = repair.requires_human_merge(files, config)
+    if core:
+        record["human_merge_paths"] = core
+        return "awaiting_human_merge", "Core ledger/performance/lifecycle change; all automatic gates passed, a human must merge: " + ", ".join(core[:5])
+    record.pop("human_merge_paths", None)
     return "merge_eligible", "Review and host verification passed; the delivery gate must recheck the exact head/base"
 
 
@@ -359,6 +374,7 @@ def _review_one(root, config, stage, pr, base, deadline, invoke, command, record
     record["worktree"] = str(tree)
     manifest, patch = _manifest(config, execute, root, base, head, stage)
     record["diff_digest"] = manifest["diff_digest"]
+    record["changed_files"] = [item["path"] for item in manifest["files"]]
     repair.save(stage / "manifest.json", deepcopy(manifest))
     if any(item["path"] == "VERSION" or item["path"].startswith("release/") for item in manifest["files"]):
         record.update(status="needs_decision", reason="Release metadata must use the canonical full-delta release gate")
@@ -438,6 +454,8 @@ def _draft(record):
                          f"failures={result['failures']}, errors={result['errors']}, skipped={result['skipped']}.")
     if record.get("manual_close_candidate"):
         lines.append("Manual close recommendation only; a human must decide.")
+    if record.get("human_merge_paths"):
+        lines.append("核心模块改动：自动门禁已通过，按策略等待人工合并（" + ", ".join(f"`{name}`" for name in record["human_merge_paths"][:5]) + "）。")
     lines.append("合并与发布状态由后续交付阶段确认；当前记录仅证明本次审查和验证的结果。")
     return "\n\n".join(lines) + "\n"
 
@@ -518,6 +536,7 @@ def process_pull_requests(root, config, run_dir, deadline, invoke, *, command):
         record["comment_draft"] = _draft(record)
         (stage / "comment-draft.md").write_text(record["comment_draft"], encoding="utf-8")
         repair.save(stage / "receipt.json", record)
+        record["review_input_digest"] = review_input
         state["pull_requests"][str(number)] = {"input_digest": input_digest, "review_input_digest": review_input, "result": record}
         repair.save(state_path, state)
         summary["results"].append(record)

@@ -573,3 +573,29 @@ def test_pr_review_prompt_includes_timeout_chinese_guidance_and_skip_guard(tmp_p
     assert "Hard timeout for this PR review is 900s" in text
     assert "Use concise Chinese" in text
     assert "Avoid selecting tests with conditional skips/xfails" in text
+
+
+@pytest.mark.parametrize("core_path", [
+    "domain/domain/ledger/projection.py",
+    "src/application/performance/returns.py",
+    "src/application/option_lifecycle.py",
+])
+def test_core_module_pr_stops_at_awaiting_human_merge_even_when_auto_merge_enabled(repository, core_path):
+    repository.config["pull_request_merge_enabled"] = True
+    repository.change_head({core_path: "def calc():\n    return 42\n"})
+    result = one(repository.run())
+    assert result["status"] == "awaiting_human_merge"
+    assert result["human_merge_paths"] == [core_path]
+    assert "等待人工合并" in result["comment_draft"]
+    assert not any(call[:3] == ["gh", "pr", "merge"] for call in repository.calls)
+
+
+def test_non_core_test_touching_ledger_name_still_reaches_merge_eligible(repository):
+    repository.change_head({
+        "tests/test_ledger_lifecycle_note.py": "from calc import add\n\ndef test_ok():\n    assert add(2, 1) == 3\n",
+        "docs/ledger_lifecycle_note.md": "note\n",
+        "scripts/ledger_lifecycle_helper.py": "VALUE = 1\n",
+    })
+    repository.results = {1: {"affected_tests": ["tests/test_calc.py", "tests/test_ledger_lifecycle_note.py"]}}
+    result = one(repository.run())
+    assert result["status"] == "merge_eligible", result.get("reason")

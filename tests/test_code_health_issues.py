@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from copy import deepcopy
+from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
 import subprocess
@@ -1109,3 +1110,62 @@ def test_issue_prompt_includes_structured_triage_entropy_guidance_and_redaction(
     assert "严禁包含本机绝对路径" in text
     assert '"exit_code": 0' in text
     assert "本条硬超时 600 秒" in text
+
+
+def test_unchanged_waiting_review_and_policy_version_invalidation():
+    now_iso = datetime.now(timezone.utc).isoformat()
+    old_iso = (datetime.now(timezone.utc) - timedelta(days=8)).isoformat()
+    saved = {"target": A, "input_digest": "tok", "outcome": "needs_decision", "disposition": "needs_decision",
+             "triage": {"decision": "needs_decision", "reason": "r", "third_party_service": False},
+             "reviewed_at": now_iso, "policy_version": issues.ISSUE_POLICY_VERSION}
+    # Old needs_decision without current policy_version is invalidated for completed_review.
+    assert issues.completed_review({**saved, "policy_version": 1}, A, "tok") is None
+    assert issues.completed_review(saved, A, "tok") is not None
+    # Recent unchanged waiting decision is reused across main moves within issue_recheck_days.
+    assert issues.unchanged_waiting_review(saved, "tok", {}) is not None
+    assert issues.unchanged_waiting_review(saved, "different-tok", {}) is None
+    assert issues.unchanged_waiting_review({**saved, "reviewed_at": old_iso}, "tok", {}) is None
+    assert issues.unchanged_waiting_review({**saved, "review_outcome": "blocked"}, "tok", {}) is None
+    assert issues.unchanged_waiting_review({**saved, "outcome": "confirmed", "disposition": "repair"}, "tok", {}) is not None
+    # Finding 5: in_progress invalidates when overlapping PRs close; repair invalidates when local task blocks.
+    in_prog = {**saved, "outcome": "in_progress", "overlapping_prs": [42]}
+    assert issues.unchanged_waiting_review(in_prog, "tok", {}, open_pr_numbers={42}) is not None
+    assert issues.unchanged_waiting_review(in_prog, "tok", {}, open_pr_numbers={99}) is None
+    rep_row = {**saved, "outcome": "confirmed", "disposition": "repair", "repair_task": "t1"}
+    assert issues.unchanged_waiting_review(rep_row, "tok", {}, local_tasks=[{"id": "t1", "status": "pending"}]) is not None
+    assert issues.unchanged_waiting_review(rep_row, "tok", {}, local_tasks=[{"id": "t1", "status": "blocked"}]) is None
+
+
+def test_persist_decision_assigns_refactor_lane_and_ignores_derived_pr_overlap(tmp_path):
+    run = tmp_path / "run"
+    (run / "work").mkdir(parents=True)
+    (run / "work/probe.log").write_text("cc=25\n")
+    plan = {
+        "target": A,
+        "open_pull_requests": [{"number": 99, "files": ["docs/DEPENDENCY_GRAPH.md", "docs/dependency_graph.mmd"]}],
+    }
+    snapshot = {
+        "number": 1324, "input_digest": "tok", "fingerprint_version": 3,
+        "issue": {
+            "number": 1324, "title": "[code-entropy] complexity: src/mod.py huge_fn",
+            "html_url": "https://github.com/fixture/repo/issues/1324",
+            "assignees": [], "labels": [{"name": "code-entropy"}],
+        },
+        "linked_pull_requests": [],
+    }
+    item = {
+        "number": 1324, "outcome": "confirmed", "comment_draft": "enqueue refactor",
+        "triage": {"decision": "worthwhile", "reason": "high complexity", "third_party_service": False},
+        "finding": {
+            "key": "entropy:mod:huge_fn", "title": "reduce complexity of huge_fn",
+            "owner_path": "src/mod.py", "failure_scenario": "cc=25",
+            "expected": "cc<25", "actual": "cc=25", "evidence_log": "probe.log",
+            "fix_scope": ["src/mod.py", "tests/test_mod.py", "docs/DEPENDENCY_GRAPH.md"],
+        },
+    }
+    record, tasks = issues.persist_decision(tmp_path, {"repository": "fixture/repo"}, run, plan, snapshot, item, lambda *a, **k: "", time.monotonic() + 60)
+    assert record["disposition"] == "repair" and len(tasks) == 1
+    assert record["policy_version"] == issues.ISSUE_POLICY_VERSION
+    task = json.loads((tmp_path / "repairs" / tasks[0] / "task.json").read_text())
+    assert task["lane"] == repair.REFACTOR_LANE
+    assert task["refactor_target"] == {"path": "src/mod.py", "symbol": "huge_fn"}

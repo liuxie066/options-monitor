@@ -1289,3 +1289,78 @@ def test_cleanup_retention_respects_disabled_flag(tmp_path):
     (old_run / "source").mkdir(parents=True)
     assert review.cleanup_retention(root, {"retention_cleanup_enabled": False}) == {"status": "disabled"}
     assert (old_run / "source").is_dir()
+
+
+def test_restore_review_source_materializes_export_ignored_tests_and_lessons(tmp_path):
+    source = tmp_path / "repo"
+    (source / "tests").mkdir(parents=True)
+    (source / ".gitattributes").write_text("/* export-ignore\n/src -export-ignore\n")
+    (source / "src").mkdir()
+    (source / "src/app.py").write_text("x = 1\n")
+    (source / "tests/test_app.py").write_text("def test_x():\n    assert True\n")
+    (source / "LESSONS.md").write_text("# Lessons\n")
+    subprocess.run(["git", "-C", str(source), "init", "-q", "-b", "main"], check=True)
+    subprocess.run(["git", "-C", str(source), "add", "."], check=True)
+    subprocess.run(["git", "-C", str(source), "-c", "user.name=Test", "-c", "user.email=t@e.invalid",
+                    "commit", "-qm", "init"], check=True)
+    target = subprocess.check_output(["git", "-C", str(source), "rev-parse", "HEAD"], text=True).strip()
+    mirror = tmp_path / "mirror.git"
+    subprocess.run(["git", "clone", "--quiet", "--mirror", str(source), str(mirror)], check=True)
+
+    run = tmp_path / "run"
+    extracted = run / "source"
+    extracted.mkdir(parents=True)
+    archive = run / "source.tar"
+    subprocess.run(["git", "--git-dir", str(mirror), "archive", "--format=tar", "-o", str(archive), target], check=True)
+    import tarfile
+    with tarfile.open(archive) as bundle:
+        bundle.extractall(extracted, filter="data")
+    assert not (extracted / "tests/test_app.py").exists()
+    assert not (extracted / "LESSONS.md").exists()
+
+    review.restore_review_source({"git": "git"}, mirror, target, extracted, time.monotonic() + 60)
+    assert (extracted / "tests/test_app.py").is_file()
+    assert (extracted / "LESSONS.md").is_file()
+    assert not (run / "review-source.index").exists()
+
+
+def test_early_delivery_runs_when_published_repair_pr_exists_and_updates_summary(backfill_environment, monkeypatch):
+    root, config, _, _, git = backfill_environment
+    config.update({"repair_enabled": True, "repair_delivery_enabled": True, "issues_enabled": False,
+                   "pull_requests_enabled": True, "comments_enabled": True, "timeout_seconds": 15000})
+    review.write_json(root / "config.json", config)
+    review.write_json(root / "state.json", {"cursor": git("rev-parse", "HEAD"), "last_review": str(root / "previous.md")})
+    task_dir = root / "repairs" / ("a" * 16)
+    task_dir.mkdir(parents=True)
+    review.write_json(task_dir / "task.json", {
+        "id": "a" * 16, "status": "awaiting_delivery_authorization",
+        "finding": {"key": "demo:published", "fix_scope": ["src/demo.py"]},
+        "delivery": {"pr_url": "https://github.com/fixture/repo/pull/88", "head": "b" * 40},
+    })
+    order = []
+    def fake_deliver(r, cfg, run, deadline, **kwargs):
+        order.append("deliver")
+        if len(order) == 1:
+            return {"processed": ["a" * 16], "results": [{"id": "a" * 16, "status": "rebased"}],
+                    "prs": [], "merged": [], "closed": [], "manual_todo": []}
+        return {key: [] for key in ("results", "processed", "prs", "merged", "closed", "manual_todo")}
+    def fake_prs(*args, **kwargs):
+        order.append("pull_requests")
+        return {"status": "complete", "reviewed": [88, 89], "pending": [],
+                "results": [{"number": 88, "status": "merged"}, {"number": 89, "status": "awaiting_human_merge"}]}
+    monkeypatch.setattr(review.repair, "deliver_repairs", fake_deliver)
+    monkeypatch.setattr(review.repair, "run_repairs", lambda *a, **k: {"inventory": {}})
+    monkeypatch.setattr(review.pull_requests, "process_pull_requests", fake_prs)
+    monkeypatch.setattr(review.delivery, "process_delivery", lambda *a, **k: {
+        "status": "complete", "comments": [], "comments_skipped": [{"kind": "issue", "number": 12}], "errors": []})
+    monkeypatch.setattr(review, "invoke_agent", lambda *a, **k: {
+        "outcome": "complete", "completed_commits": [], "verification_gaps": [],
+        "confirmed_findings": [], "report_markdown": BACKFILL_REPORT})
+
+    receipt = review.run_once(root)
+    assert order[0] == "deliver" and "pull_requests" in order and order.index("deliver") < order.index("pull_requests")
+    summary = receipt["daily_summary"]
+    assert summary["rebased"] == ["a" * 16]
+    assert summary["pull_requests_merged"] == [88]
+    assert summary["awaiting_human_merge"] == [89]
+    assert len(summary["skipped_duplicate_replies"]) == 1

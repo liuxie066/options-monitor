@@ -91,8 +91,12 @@ def handled_target(root, kind, number):
     return False
 
 
-def comment(root, config, folder, deadline, command, *, kind, number, body, purpose=""):
-    """Only a handled record may enqueue a reply; reconcile ambiguous writes by owned marker."""
+def comment(root, config, folder, deadline, command, *, kind, number, body, purpose="", dedupe_key=None):
+    """Only a handled record may enqueue a reply; reconcile ambiguous writes by owned marker.
+
+    ``dedupe_key`` names the decision a reply announces; an already posted reply for the same
+    key is returned (marked ``duplicate_of_previous``) instead of posting reworded noise.
+    """
     if not config.get("comments_enabled", True):
         return {"status": "disabled", "number": number}
     if kind not in {"issue", "pr"} or type(number) is not int or number <= 0 or not body.strip():
@@ -105,9 +109,32 @@ def comment(root, config, folder, deadline, command, *, kind, number, body, purp
     ledger = read_json(ledger_path, {})
     if ledger.get(token, {}).get("status") == "posted":
         return ledger[token]
+    if dedupe_key:
+        previous = [row for row in ledger.values() if row.get("kind") == kind and row.get("number") == number
+                    and row.get("repository", config["repository"]) == config["repository"]
+                    and row.get("dedupe_key") == dedupe_key and row.get("status") == "posted"]
+        if previous:
+            pending_entry = ledger.get(token)
+            if pending_entry and pending_entry.get("status") == "pending":
+                if pending_entry.get("actor"):
+                    actor = pending_entry["actor"]
+                    marker = pending_entry["marker"]
+                    call = lambda *args: execute(config, folder, deadline, command, [config["gh"], *args])
+                    pages = json.loads(call("api", "--paginate", "--slurp",
+                                            f"repos/{config['repository']}/issues/{number}/comments?per_page=100"))
+                    existing = [row for page in pages for row in page
+                                if row.get("user", {}).get("login") == actor and marker in (row.get("body") or "")]
+                    if len(existing) == 1 and type(existing[0].get("id")) is int:
+                        pending_entry.update({"status": "posted", "id": existing[0]["id"], "url": existing[0].get("html_url")})
+                        save_json(ledger_path, ledger)
+                        return pending_entry
+                pending_entry.update({"status": "superseded", "superseded_by": previous[-1].get("url")})
+                save_json(ledger_path, ledger)
+            return {**previous[-1], "duplicate_of_previous": True}
     marker = f"<!-- code-health:{token} -->"
     call = lambda *args: execute(config, folder, deadline, command, [config["gh"], *args])
-    ledger[token] = {"number": number, "kind": kind, "status": "pending", "marker": marker, "body": body, "purpose": purpose}
+    ledger[token] = {"repository": config["repository"], "number": number, "kind": kind, "status": "pending",
+                     "marker": marker, "body": body, "purpose": purpose, "dedupe_key": dedupe_key}
     save_json(ledger_path, ledger)
     actor = json.loads(call("api", "user"))["login"]
     target = json.loads(call("api", f"repos/{config['repository']}/issues/{number}"))
@@ -121,8 +148,8 @@ def comment(root, config, folder, deadline, command, *, kind, number, body, purp
     existing = find_owned()
     if len(existing) > 1:
         raise ValueError("duplicate owned reply markers require inspection")
-    ledger[token] = {"number": number, "kind": kind, "status": "pending", "actor": actor,
-                     "marker": marker, "body": body, "purpose": purpose}
+    ledger[token] = {"repository": config["repository"], "number": number, "kind": kind, "status": "pending",
+                     "actor": actor, "marker": marker, "body": body, "purpose": purpose, "dedupe_key": dedupe_key}
     save_json(ledger_path, ledger)
     if not existing:
         body_file = folder / f"comment-{token}.md"
@@ -646,6 +673,16 @@ def merge_pull_requests(root, config, run_dir, deadline, *, command, receipt):
             gate = run_dir / "merge-gates" / str(row["number"])
             gate.mkdir(parents=True, exist_ok=True)
             manifest, _ = prs._manifest(config, call, root, row["base"], row["head"], gate)
+            manifest_files = [item["path"] for item in manifest["files"]]
+            row["changed_files"] = manifest_files
+            core = repair.requires_human_merge(manifest_files, config)
+            if core:
+                row.update(status="awaiting_human_merge", human_merge_paths=core,
+                           reason="Core ledger/performance/lifecycle change; all automatic gates passed, a human must merge: " + ", ".join(core[:5]))
+                row["comment_draft"] = prs._draft(row)
+                saved["result"] = row
+                save_json(state_path, state)
+                continue
             prs._schema(row["review"], prs.REVIEW_SCHEMA)
             prs._coverage(row["review"], current, manifest)
             if row["review"]["third_party_service"] or row["review"]["verdict"] != "approve" or row["review"]["findings"]:
@@ -685,10 +722,15 @@ def process_delivery(root, config, run_dir, deadline, invoke, *, command, receip
     run_dir.mkdir(parents=True, exist_ok=True)
     result = {"status": "complete", "comments": [], "github_closed": [], "release": {"status": "no_merged_work"}, "errors": []}
     result.update(closed=[], issue_completions=[])
-    def reply(kind, number, body, *, close_reason=None):
+    def reply(kind, number, body, *, close_reason=None, dedupe_key=None):
         try:
-            posted = comment(root, config, run_dir, deadline, command, kind=kind, number=number, body=body)
-            result["comments"].append(posted)
+            posted = comment(root, config, run_dir, deadline, command, kind=kind, number=number, body=body,
+                             dedupe_key=dedupe_key)
+            if posted.get("duplicate_of_previous"):
+                result.setdefault("comments_skipped", []).append(
+                    {"kind": kind, "number": number, "dedupe_key": dedupe_key, "previous_url": posted.get("url")})
+            else:
+                result["comments"].append(posted)
             if close_reason is not None and close_not_worthwhile(root, config, run_dir, deadline, command, posted, close_reason):
                 result["github_closed"].append(number)
         except Exception as exc:
@@ -696,7 +738,7 @@ def process_delivery(root, config, run_dir, deadline, invoke, *, command, receip
     # Retry only our own previously queued replies, including after a lost response.
     for row in read_json(root / "comment-state.json", {}).values():
         if row.get("status") == "pending" and row.get("purpose") != "completed_fix":
-            reply(row["kind"], row["number"], row["body"])
+            reply(row["kind"], row["number"], row["body"], dedupe_key=row.get("dedupe_key"))
     issues = read_json(root / "issue-state.json", {}).get("issues", {})
     closable = {int(number) for number, row in issues.items()
                 if row.get("outcome") == "not_worthwhile" and row.get("disposition") == "reply"
@@ -710,7 +752,11 @@ def process_delivery(root, config, run_dir, deadline, invoke, *, command, receip
             body = f"Code-health 分诊：{row['outcome']}。\n\n{row['triage']['reason']}\n\n{row.get('comment_draft', '')}"
             if row.get("disposition") == "repair":
                 body += "\n\n已进入修复队列；尚未完成修复或发版。"
-            reply("issue", number, body, close_reason=row["triage"]["reason"] if number in closable else None)
+            # Re-reviews at a newer main with unchanged discussion repeat the same decision; do not re-announce it.
+            key = hashlib.sha256(json.dumps([row.get("outcome"), row.get("disposition"), row.get("repair_task"),
+                                             row.get("input_digest")]).encode()).hexdigest()
+            reply("issue", number, body, close_reason=row["triage"]["reason"] if number in closable else None,
+                  dedupe_key="issue-decision:" + key)
     for number, row in issues.items():
         if row.get("close_recommendation", {}).get("completion"):
             if (row.get("completion_receipt", {}).get("status") == "closed"
@@ -732,7 +778,8 @@ def process_delivery(root, config, run_dir, deadline, invoke, *, command, receip
         save_json(issue_run / "receipt.json", issue_receipt)
     for row in receipt.get("pull_requests", {}).get("results", []):
         if row.get("comment_draft") and row.get("status") != "pending":
-            reply("pr", row["number"], row["comment_draft"])
+            pr_key = f"pr-status:{row.get('status')}:{row.get('head')}:{row.get('base', '')}:{row.get('review_input_digest', '')}"
+            reply("pr", row["number"], row["comment_draft"], dedupe_key=pr_key)
     sources = []
     try:
         sources = merged_sources(root, config, run_dir, deadline, command)
