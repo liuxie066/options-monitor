@@ -1,15 +1,16 @@
 from __future__ import annotations
 
 import subprocess
+import os
+import json
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable
 
 from src.application.account_config import accounts_from_config_path
-from src.application.payload_helpers import parse_utc
-from src.application.system_alerts import report_system_failure, report_system_recovery, retire_system_failure
+from src.application.system_alerts import report_system_failure, retire_system_failure
 from src.application.trades.account_mapping import resolve_trade_intake_config
-from src.application.trades.listener_status import NONWORKING_LISTENER_STATUSES
+from src.application.trades.listener_watchdog import check_source
 from src.infrastructure.io_utils import read_json
 from src.infrastructure.run_log import create_run_id
 
@@ -24,6 +25,9 @@ from src.infrastructure.run_log import create_run_id
 _HEARTBEAT_STALE_SECONDS = 1200
 
 def alert_failed_service(*, unit: str, market: str, config_path: str, runtime_root: str | Path) -> int:
+    if unit == "options-monitor-trade-intake.service":
+        return check_trade_intake_heartbeat(unit=unit, market=market, config_path=config_path,
+                                            runtime_root=runtime_root, unit_active_fn=lambda _unit: False)
     config_file = Path(config_path)
     config = read_json(config_file, {})
     if not isinstance(config, dict) or not config:
@@ -84,9 +88,23 @@ def check_trade_intake_heartbeat(
                    if source.get("enabled", True)]
         if not sources:
             raise ValueError("no enabled trade intake sources")
-        active = unit_active_fn(unit) if unit_active_fn is not None else subprocess.run(
-            ["systemctl", "is-active", "--quiet", unit], capture_output=True, timeout=5,
-        ).returncode == 0
+        service_started_at = None
+        if unit_active_fn is not None:
+            active = unit_active_fn(unit)
+        else:
+            result = subprocess.run(["systemctl", "show", unit, "--property=ActiveState",
+                                     "--property=ExecMainStartTimestamp"], capture_output=True, text=True, timeout=5,
+                                    env={**os.environ, "TZ": "UTC", "LC_ALL": "C"})
+            properties = dict(line.split("=", 1) for line in result.stdout.splitlines() if "=" in line)
+            label = properties.get("ActiveState") if result.returncode == 0 else None
+            active = True if label in {"active", "activating"} else False if label in {"inactive", "failed"} else None
+            raw_started = properties.get("ExecMainStartTimestamp", "")
+            if raw_started:
+                try:
+                    local = datetime.strptime(raw_started.rsplit(" ", 1)[0], "%a %Y-%m-%d %H:%M:%S")
+                    service_started_at = local.replace(tzinfo=timezone.utc)
+                except ValueError:
+                    active = None
         checked_at = now or datetime.now(timezone.utc)
         results: list[str] = []
         # Retire the old capacity incidents without claiming the disk recovered.
@@ -100,42 +118,18 @@ def check_trade_intake_heartbeat(
             status_path = Path(source["status_path"])
             if not status_path.is_absolute():
                 status_path = base / status_path
-            status = read_json(status_path, {})
+            missing = False
+            try:
+                status = json.loads(status_path.read_text(encoding="utf-8"))
+            except FileNotFoundError:
+                status, missing = {}, True
+            except (OSError, ValueError):
+                status = {}
             status = status if isinstance(status, dict) else {}
             account = str(source.get("account") or "").strip().lower()
-            heartbeat_raw = str(status.get("last_heartbeat_utc") or "")
-            heartbeat = parse_utc(heartbeat_raw)
-            age = float("inf") if heartbeat is None else (checked_at - heartbeat).total_seconds()
-            status_label = str(status.get("status") or "").strip().lower()
-            healthy = (
-                active
-                and status_label not in NONWORKING_LISTENER_STATUSES
-                and -60 <= age <= _HEARTBEAT_STALE_SECONDS
-            )
-            if healthy:
-                for failure_code, stage in (
-                    ("TRADE_INTAKE_PROCESS_DOWN", "heartbeat"),
-                    ("TRADE_INTAKE_HEARTBEAT_STALE", "heartbeat"),
-                    ("SERVICE_TERMINAL_FAILURE", "unit_failed"),
-                    ("OPEND_LOGIN_INVALID", "unit_failed"),
-                    ("OPEND_NEEDS_PHONE_VERIFY", "unit_failed"),
-                    ("OPEND_NEEDS_PIC_VERIFY", "unit_failed"),
-                ):
-                    results.append(report_system_recovery(
-                        base=base, config=config, unit=unit, market=market, account=account,
-                        failure_code=failure_code, stage=stage,
-                    ))
-                continue
-            failure_code = "TRADE_INTAKE_HEARTBEAT_STALE" if active else "TRADE_INTAKE_PROCESS_DOWN"
-            result = report_system_failure(
-                base=base, config=config, unit=unit, market=market, account=account,
-                failure_code=failure_code, stage="heartbeat", run_id=create_run_id(),
-                rc=0 if active else -1, first_error_at=heartbeat_raw or checked_at.isoformat(),
-                opend_login_state=str(status.get("reason_code") or "unknown"),
-            )
-            results.append(result)
-            if result != "suppressed":
-                print(f"<4>{failure_code} account={account} delivery={result}")
+            results.append(check_source(base=base, config=config, unit=unit, market=market, source=source,
+                                        status=status, active=active, now=checked_at,
+                                        service_started_at=service_started_at, status_missing=missing))
         if all(result in {"confirmed", "suppressed", "no_incident"} for result in results):
             return 0
         print("<3>INTAKE_HEARTBEAT_ALERT_UNCONFIRMED")

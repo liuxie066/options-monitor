@@ -2729,7 +2729,8 @@ def _run_listener_source_loop(
     while not stop.is_set():
         try:
             _recover_local_intake_if_due()
-            _write_listener_status(status_path, status_state, status="starting", stage="listener_start", restart_count=restart_count)
+            _write_listener_status(status_path, status_state, status="starting", stage="listener_start", restart_count=restart_count,
+                                   listener_connection_state="starting")
             listener.start(cancel_event=stop, on_wait=_recover_local_intake_if_due)
             _log(f"[OK] auto trade intake listener started source={source.get('id')} {host}:{port}")
             if status_state.get("last_error"):
@@ -2741,6 +2742,9 @@ def _run_listener_source_loop(
             while not stop.is_set():
                 _recover_local_intake_if_due()
                 listener.check_health()
+                if status_state.get("listener_connection_state") != "ready":
+                    _write_listener_status(status_path, status_state, status="listening", stage="listener_health_confirmed",
+                                           restart_count=restart_count, listener_connection_state="ready")
                 reconnect_delay_sec = reconnect_floor_sec
                 now_mono = time.monotonic()
                 fee_queue_times = _drain_fee_target_queue(fee_target_queue)
@@ -3067,7 +3071,8 @@ def _run_listener_source_loop(
             listener.close()
             history_client.close()
             _close_settlement_gateways()
-            _write_listener_status(status_path, status_state, status="stopped", stage="keyboard_interrupt", restart_count=restart_count)
+            _write_listener_status(status_path, status_state, status="stopped", stage="keyboard_interrupt", restart_count=restart_count,
+                                   listener_connection_state="stopped")
             return 0
         except TradeIntakeStartCancelled:
             listener.close()
@@ -3078,6 +3083,7 @@ def _run_listener_source_loop(
                 status_state,
                 status="stopped",
                 stage="start_cancelled",
+                listener_connection_state="stopped",
                 restart_count=restart_count,
             )
             return 0
@@ -3093,6 +3099,7 @@ def _run_listener_source_loop(
                 status_state,
                 status="blocked",
                 stage="auth_required",
+                listener_connection_state="blocked",
                 restart_count=restart_count,
                 last_error=str(exc),
                 error_code=exc.error_code,
@@ -3111,6 +3118,7 @@ def _run_listener_source_loop(
                 status_state,
                 status="reconnecting",
                 stage="listener_exception",
+                listener_connection_state="reconnecting",
                 restart_count=restart_count,
                 last_error=f"{type(exc).__name__}: {exc}",
                 reconnect_delay_sec=reconnect_delay_sec,
@@ -3124,7 +3132,8 @@ def _run_listener_source_loop(
     listener.close()
     history_client.close()
     _close_settlement_gateways()
-    _write_listener_status(status_path, status_state, status="stopped", stage="stop_event", restart_count=restart_count)
+    _write_listener_status(status_path, status_state, status="stopped", stage="stop_event", restart_count=restart_count,
+                           listener_connection_state="stopped")
     return 0
 
 
@@ -3734,6 +3743,9 @@ def _is_canonical_broker_source_key(value: str) -> bool:
 
 
 def _write_listener_status(path: Path, base_payload: dict[str, Any], *, status: str, stage: str, **extra: Any) -> None:
+    connection = extra.get("listener_connection_state")
+    if connection is not None and connection != base_payload.get("listener_connection_state"):
+        extra["listener_connection_changed_at_utc"] = utc_now()
     payload = dict(base_payload)
     payload.update(
         {
@@ -3749,6 +3761,9 @@ def _write_listener_status(path: Path, base_payload: dict[str, Any], *, status: 
     # they hold has to mirror what was just written.
     base_payload["status"] = payload["status"]
     base_payload["stage"] = payload["stage"]
+    for field in ("restart_count", "listener_connection_state", "listener_connection_changed_at_utc"):
+        if field in payload:
+            base_payload[field] = payload[field]
 
 
 def _update_status_from_backfill(status_state: dict[str, Any], result: dict[str, Any]) -> dict[str, Any]:

@@ -6,7 +6,7 @@ import json
 import os
 import stat
 import sys
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable
@@ -23,6 +23,7 @@ from src.application.notification_delivery_adapter import (
 )
 from src.application.notification_delivery_route import (
     notifications_enabled, resolve_notification_delivery_route, resolve_notification_delivery_routes,
+    notification_reminder_route_key,
 )
 from src.application.notification_fanout_delivery import send_notification_fanout, uses_proactive_fanout
 from src.application.notification_shells import render_system_notice
@@ -93,6 +94,7 @@ def _fingerprint(unit: str, market: str, account: str, failure_code: str, stage:
 
 def _send(
     base: Path, config: dict | None, message: str, key: str, *, account: str = "",
+    routes: list[dict] | None = None,
     deadline: float | None = None, cancelled: Callable[[], bool] | None = None,
 ) -> dict:
     check_fetch_control(deadline, cancelled)
@@ -101,8 +103,7 @@ def _send(
         return {"delivery_confirmed": False, "provider": None, "fallback_used": False,
                 "attempted": False, "reason": "notifications_disabled"}
     if uses_proactive_fanout(config):
-        routes = None
-        if account == "all" and (config or {}).get("notifications", {}).get("routes"):
+        if routes is None and account == "all" and (config or {}).get("notifications", {}).get("routes"):
             # Project global operational notices onto configured account routes;
             # "all" is never a wildcard for account-specific business messages.
             labels = accounts_from_config(config, fallback=())
@@ -151,7 +152,14 @@ def _send(
 
     if str(route.get("target") or "").strip():
         try:
-            return attempt(route, key, fallback_used=False)
+            identity = notification_reminder_route_key(config=config or {}, base=base)
+            if routes is not None and not any(item.get("identity_key") == identity for item in routes):
+                return {"delivery_confirmed": False, "provider": primary_provider, "fallback_used": False,
+                        "attempted": False, "reason": "recovery_recipient_unproven"}
+            result = attempt(route, key, fallback_used=False)
+            if result["delivery_confirmed"] and identity:
+                result["confirmed_recipients"] = [{"route_id": "legacy", "identity_key": identity}]
+            return result
         except ValueError as exc:
             missing = str(exc).startswith(("Feishu bot env missing required fields:",
                                            "Feishu bot user open_id is required",
@@ -219,19 +227,36 @@ def report_system_failure(
     opend_login_state: str,
     silence_seconds: int = _SILENCE_SECONDS,
     message: str | None = None,
+    incident_id: str | None = None,
+    reservation_guard: Callable | None = None,
 ) -> str:
     """Reserve an incident before delivery; an uncertain send is never retried inside the silence window."""
     key = _fingerprint(unit, market, account, failure_code, stage)
     path = base / "output_shared" / "state" / "system_alerts.json"
     path.parent.mkdir(parents=True, exist_ok=True)
-    with _state_lock(path):
+    with (reservation_guard() if reservation_guard is not None else nullcontext()), _state_lock(path):
         try:
             state = _read_state(path)
         except (OSError, ValueError) as exc:
             raise SystemAlertPreSendFailure("system alert initial state read failed") from exc
         now = datetime.now(timezone.utc)
         previous = state.get(key)
-        active = isinstance(previous, dict) and previous.get("status") == "failed"
+        active = isinstance(previous, dict) and (previous.get("status") == "failed" or (
+            incident_id is not None and previous.get("reserved_at") == incident_id
+            and previous.get("recovery_delivery") == "unknown"))
+        if active and previous.get("status") == "recovered":
+            # Silence suppresses transport, never a new observation of failure.
+            previous["status"] = "failed"
+            previous["recovery_delivery"] = "cancelled"
+            previous.pop("recovery_last_attempt_at", None)
+            previous.pop("recovered_at", None)
+            for field in ("delivery", "delivery_confirmed", "provider", "fallback_used"):
+                if "failure_" + field in previous:
+                    previous[field] = previous["failure_" + field]
+            atomic_write_json(path, state)
+        if active and previous.get("failure_recipients_frozen") is True:
+            # A frozen recovery plan must never acquire new failure recipients.
+            return "suppressed"
         if active and notifications_enabled(config) and previous.get("delivery") != "disabled":
             try:
                 prior = datetime.fromisoformat(str(previous.get("last_attempt_at") or previous["reserved_at"]))
@@ -239,7 +264,8 @@ def report_system_failure(
                     return "suppressed"
             except (KeyError, TypeError, ValueError):
                 pass
-        incident_at = str(previous.get("reserved_at") or now.isoformat()) if active else now.isoformat()
+        incident_at = str(previous.get("reserved_at") or now.isoformat()) if active else (incident_id or now.isoformat())
+        confirmed_recipients = previous.get("confirmed_recipients", []) if active else []
         state[key] = {
             "status": "failed", "reserved_at": incident_at, "last_attempt_at": now.isoformat(), "delivery": "unknown",
             "delivery_confirmed": False, "fallback_used": False, "provider": None,
@@ -247,6 +273,7 @@ def report_system_failure(
             "stage": stage, "run_id": run_id, "rc": rc,
             "first_error_at": previous.get("first_error_at", first_error_at) if active else first_error_at,
             "opend_login_state": opend_login_state,
+            "confirmed_recipients": confirmed_recipients,
         }
         atomic_write_json(path, _prune_state(state))
     message = message or render_system_notice(
@@ -270,6 +297,11 @@ def report_system_failure(
         state = _read_state(path)
         if isinstance(state.get(key), dict) and state[key].get("reserved_at") == incident_at and state[key].get("last_attempt_at") == now.isoformat():
             state[key].update(delivery)
+            recipients = [*confirmed_recipients, *delivery.get("confirmed_recipients", [])]
+            recipients.extend({"route_id": child["route_id"], "identity_key": child["identity_key"]}
+                              for child in delivery.get("children", []) if child.get("delivery_confirmed") is True)
+            state[key]["confirmed_recipients"] = list({(item["route_id"], item["identity_key"]): item
+                                                      for item in recipients}.values())
             state[key]["delivery"] = "disabled" if delivery.get("reason") == "notifications_disabled" else "confirmed" if delivery["delivery_confirmed"] else "unconfirmed" if delivery["attempted"] else "journal"
             atomic_write_json(path, state)
     _audit_delivery(base, run_id=run_id, incident={**state.get(key, {}), **delivery})
@@ -284,13 +316,16 @@ def report_system_recovery(
     *, base: Path, config: dict, unit: str, market: str, account: str,
     failure_code: str, stage: str, message: str | None = None,
     notify: bool = True, allow_without_incident: bool = False,
+    delivery_routes: list[dict] | None = None,
+    reservation_guard: Callable | None = None,
+    freeze_failure_recipients: bool = False,
 ) -> str:
     disabled = not notifications_enabled(config)
     notify = notify and not disabled
     key = _fingerprint(unit, market, account, failure_code, stage)
     path = base / "output_shared" / "state" / "system_alerts.json"
     path.parent.mkdir(parents=True, exist_ok=True)
-    with _state_lock(path):
+    with (reservation_guard() if reservation_guard is not None else nullcontext()), _state_lock(path):
         state = _read_state(path)
         previous = state.get(key)
         if previous is None and allow_without_incident:
@@ -315,6 +350,8 @@ def report_system_recovery(
                       "recovery_last_attempt_at": attempt_at,
                       "recovery_delivery": "unknown" if notify else "disabled",
                       "recovery_delivery_confirmed": False}
+        if freeze_failure_recipients:
+            state[key]["failure_recipients_frozen"] = True
         atomic_write_json(path, _prune_state(state))
     if not notify:
         if disabled:
@@ -324,7 +361,9 @@ def report_system_recovery(
     message = message or render_system_notice(component="扫描服务" if "tick" in unit else "运行服务", status="✅ 已恢复", fields=(("市场", market), ("账户", account)))
     try:
         recovery_key = hashlib.sha256((key + incident_at + "-recovery").encode()).hexdigest()
-        delivery = _send(base, config, message, recovery_key, **({"account": account} if uses_proactive_fanout(config) else {}))
+        delivery = _send(base, config, message, recovery_key,
+                         **({"account": account} if uses_proactive_fanout(config) else {}),
+                         **({"routes": delivery_routes} if delivery_routes is not None else {}))
     except Exception:
         delivery = {"delivery_confirmed": False, "provider": None, "fallback_used": False, "attempted": False}
     confirmed = delivery["delivery_confirmed"]
