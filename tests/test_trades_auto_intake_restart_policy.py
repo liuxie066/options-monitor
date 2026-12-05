@@ -725,3 +725,118 @@ def test_order_hint_cancellation_skips_deal_query(tmp_path: Path, monkeypatch) -
         process_lock=threading.RLock(), stop_event=stop,
     ) == 0
     assert calls == ["order"]
+
+
+@pytest.mark.parametrize("account", ["lx", "sy"])
+@pytest.mark.parametrize("market", ["HK", "US"])
+def test_generation_is_published_before_startup_recovery(tmp_path, monkeypatch, account, market):
+    from datetime import datetime, timedelta, timezone
+    from src.application.trades import listener_watchdog as watchdog
+    from src.application.trades.listener_status import classify_listener
+
+    stop = threading.Event()
+    source = _source(tmp_path)
+    source.update(id=account, account=account)
+    now = datetime(2026, 12, 5, 5, 1, 14, tzinfo=timezone.utc)
+    old = {"source_id": account, "account": account, "status": "listening",
+           "started_at_utc": (now - timedelta(hours=1)).isoformat(),
+           "last_heartbeat_utc": (now - timedelta(minutes=1)).isoformat()}
+    source["status_path"].write_text(json.dumps(old))
+    assert classify_listener(old, active=True, now=now, service_started_at=now) == "unknown"
+    monkeypatch.setattr(auto_intake, "utc_now", lambda: now.isoformat())
+    monkeypatch.setattr(auto_intake, "resolve_execution_inbox_path", lambda _repo, path: path)
+    monkeypatch.setattr(auto_intake, "recover_trade_intake_receipts", lambda **_: {})
+    observed = []
+    def recover(**_kwargs):
+        stop.set()
+        # Capture the file before this first slow recovery operation returns.
+        observed.append(json.loads(source["status_path"].read_text()))
+        return {}
+
+    class Client:
+        def __init__(self, **_kwargs):
+            pass
+
+        def start(self, *, cancel_event, **_kwargs):
+            assert cancel_event.is_set()
+            raise auto_intake.TradeIntakeStartCancelled()
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(auto_intake, "_reconcile_source_completion", recover)
+    monkeypatch.setattr(auto_intake, "OpenDTradePushListener", Client)
+    monkeypatch.setattr(auto_intake, "OpenDHistoryDealClient", Client)
+    assert auto_intake._run_listener_source_loop(
+        source=source, repo=object(), cfg={"market": market}, cfg_path=tmp_path / "config.json",
+        runtime_root=tmp_path, runtime_root_source="test", intake_cfg={"enabled": True, "mode": "auto", "account_mapping": {}},
+        apply_changes=True, receipt_callback=lambda _: {}, process_lock=threading.RLock(), stop_event=stop,
+    ) == 0
+    assert len(observed) == 1
+    state = observed[0]
+    assert state["started_at_utc"] == now.isoformat()
+    assert state["status"] == state["listener_connection_state"] == "starting"
+    assert state["stage"] == "listener_boot"
+    assert state["source_id"] == state["account"] == account
+    assert state["restart_count"] == 0
+    assert classify_listener(state, active=True, now=now, service_started_at=now) == "starting"
+    assert watchdog.check_source(
+        base=tmp_path, config={}, unit="options-monitor-trade-intake.service", market=market.lower(),
+        source=source, status=state, active=True, now=now + timedelta(seconds=53),
+        service_started_at=now, status_missing=False,
+    ) == "suppressed"
+    assert not (tmp_path / "output_shared/state/system_alerts.json").exists()
+    watchdog_state = json.loads((tmp_path / "output_shared/state/trade_intake_watchdog.json").read_text())
+    entry, = watchdog_state["sources"].values()
+    assert entry["startup_since"] == now.isoformat()
+    assert "first_observed_bad_at" not in entry
+    final = json.loads(source["status_path"].read_text())
+    assert final["status"] == final["listener_connection_state"] == "stopped"
+    assert final["started_at_utc"] == now.isoformat()
+
+
+def test_boot_and_ready_transitions_preserve_generation_on_reconnect(tmp_path, monkeypatch):
+    _, stop = _backoff_clock(monkeypatch, stop_when=lambda *_: False)
+    writes = []
+    write_status = auto_intake._write_listener_status
+
+    def record(path, state, **kwargs):
+        write_status(path, state, **kwargs)
+        writes.append(json.loads(path.read_text()))
+
+    class Listener:
+        starts = 0
+        health_checks = 0
+
+        def __init__(self, **_kwargs):
+            pass
+
+        def start(self, **_kwargs):
+            self.starts += 1
+
+        def check_health(self):
+            self.health_checks += 1
+            if self.health_checks == 2:
+                raise ConnectionResetError("synthetic disconnect after ready")
+            if self.starts == 2:
+                stop.set()
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(auto_intake, "_write_listener_status", record)
+    assert _run(tmp_path, monkeypatch, Listener, stop_event=stop) == 0
+    assert len({state["started_at_utc"] for state in writes}) == 1
+    assert [state["restart_count"] for state in writes if state["stage"] == "listener_boot"] == [0]
+    for count in (0, 1):
+        started, = [state for state in writes if state["stage"] == "listener_started"
+                    and state["restart_count"] == count]
+        ready, = [state for state in writes if state["stage"] == "listener_health_confirmed"
+                  and state["restart_count"] == count]
+        assert started["listener_connection_state"] == "starting"
+        assert ready["listener_connection_state"] == "ready"
+        assert writes.index(started) < writes.index(ready)
+    disconnected, = [state for state in writes if state["stage"] == "listener_exception"]
+    assert disconnected["restart_count"] == 1
+    assert disconnected["status"] == disconnected["listener_connection_state"] == "reconnecting"
+    assert writes[-1]["status"] == writes[-1]["listener_connection_state"] == "stopped"
