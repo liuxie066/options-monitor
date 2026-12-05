@@ -411,3 +411,814 @@ def test_full_group_lifecycle_classifies_assigned_stock_without_open_call() -> N
 
     assert lifecycle["summary_classification"] == "assigned_stock_only"
     assert lifecycle["residual_call_contracts"] == 0
+
+
+def test_option_group_inventory_baseline_full_outputs_and_immutability() -> None:
+    import copy
+
+    rows = [
+        # Ignored non-combo row and empty/None row
+        {
+            "record_id": "ignored-csp",
+            "account": "lx",
+            "symbol": "NVDA",
+            "option_type": "put",
+            "side": "short",
+            "contracts": 1,
+            "contracts_open": 1,
+            "contracts_closed": 0,
+            "expiration_ymd": "2026-09-18",
+            "strategy": "sell_put",
+            "strategy_group_id": "wheel:lx:1",
+        },
+        None,
+        # Active combo (US, funding_put + participation_call, strategy alias "ye", canonicalized US.NVDA)
+        {
+            "record_id": "us-put-1",
+            "account": "LX",
+            "symbol": "US.NVDA",
+            "option_type": "put",
+            "side": "short",
+            "contracts": 1,
+            "contracts_open": 2,
+            "contracts_closed": 1,
+            "expiration_ymd": "2026-09-18",
+            "strategy": "ye",
+            "leg_role": "funding_put",
+            "strategy_group_id": "combo_yield:lx:01-us-active",
+            "strategy_snapshot": {"expiry_structure": "same_expiry"},
+            "resolved_contracts_by_lot": {"lot-x": 0},
+            "lifecycle_state": "open",
+        },
+        {
+            "record_id": "us-call-1",
+            "account": "lx",
+            "symbol": "nvda",
+            "option_type": "call",
+            "side": "long",
+            "contracts": 3,
+            "contracts_open": 2,
+            "contracts_closed": "",
+            "expiration_ymd": "2026-09-18",
+            "strategy": "combo-yield",
+            "leg_role": "participation_call",
+            "strategy_group_id": "combo_yield:lx:01-us-active",
+            "strategy_snapshot": {"structure_mode": "same_expiry_pair"},
+        },
+        # In-flight HK 9992.HK Long Call (residual_call; put closed, call open; alias normalization POP -> 9992.HK)
+        {
+            "record_id": "hk-put-1",
+            "account": "lx",
+            "symbol": "HK.09992",
+            "option_type": "put",
+            "side": "short",
+            "contracts": 1,
+            "contracts_open": 0,
+            "contracts_closed": 1,
+            "expiration_ymd": "2026-12-30",
+            "strategy": "combo_yield",
+            "leg_role": "funding_put",
+            "strategy_group_id": "combo_yield:lx:02-hk-residual",
+        },
+        {
+            "record_id": "hk-call-1",
+            "account": "lx",
+            "symbol": "POP",
+            "option_type": "call",
+            "side": "long",
+            "contracts": 1,
+            "contracts_open": 1,
+            "contracts_closed": 0,
+            "expiration_ymd": "2026-12-30",
+            "strategy": "",
+            "leg_role": "",
+            "strategy_group_id": "combo_yield:lx:02-hk-residual",
+        },
+        # Fully closed group
+        _lot("closed-put", option_type="put", side="short", opened=2, open_count=0, group_id="combo_yield:lx:03-closed"),
+        _lot("closed-call", option_type="call", side="long", opened=2, open_count=0, group_id="combo_yield:lx:03-closed"),
+        # Missing group identity isolated by record_id vs row index
+        _lot("orphan-a", option_type="put", side="short", opened=1, open_count=1, group_id=None),
+        {
+            "record_id": "",
+            "account": "lx",
+            "symbol": "PDD",
+            "option_type": "call",
+            "side": "long",
+            "contracts": 1,
+            "contracts_open": 1,
+            "contracts_closed": 0,
+            "expiration_ymd": "2026-09-18",
+            "strategy": "combo_yield",
+            "strategy_group_id": "",
+        },
+    ]
+    snapshot_before = copy.deepcopy(rows)
+
+    result = build_option_group_inventory(rows)
+
+    assert rows == snapshot_before
+    assert result == [
+        {
+            "strategy_group_id": None,
+            "strategy": "combo_yield",
+            "symbol": "PDD",
+            "account": "lx",
+            "expiry_structure": "same_expiry",
+            "put_expiration": None,
+            "call_expiration": "2026-09-18",
+            "put_contracts_opened": 0,
+            "put_contracts_open": 0,
+            "put_contracts_closed": 0,
+            "call_contracts_opened": 1,
+            "call_contracts_open": 1,
+            "call_contracts_closed": 0,
+            "inventory_labels": ["call_open"],
+            "inventory_issues": ["missing_group_identity"],
+            "summary_classification": "review_required",
+            "evidence_scope": "option_lots",
+            "record_ids": [],
+        },
+        {
+            "strategy_group_id": None,
+            "strategy": "combo_yield",
+            "symbol": "PDD",
+            "account": "lx",
+            "expiry_structure": "same_expiry",
+            "put_expiration": "2026-09-18",
+            "call_expiration": None,
+            "put_contracts_opened": 1,
+            "put_contracts_open": 1,
+            "put_contracts_closed": 0,
+            "call_contracts_opened": 0,
+            "call_contracts_open": 0,
+            "call_contracts_closed": 0,
+            "inventory_labels": ["put_open"],
+            "inventory_issues": ["missing_group_identity"],
+            "summary_classification": "review_required",
+            "evidence_scope": "option_lots",
+            "record_ids": ["orphan-a"],
+        },
+        {
+            "strategy_group_id": "combo_yield:lx:01-us-active",
+            "strategy": "combo_yield",
+            "symbol": "NVDA",
+            "account": "lx",
+            "expiry_structure": "same_expiry",
+            "put_expiration": "2026-09-18",
+            "call_expiration": "2026-09-18",
+            "put_contracts_opened": 3,
+            "put_contracts_open": 2,
+            "put_contracts_closed": 1,
+            "call_contracts_opened": 3,
+            "call_contracts_open": 2,
+            "call_contracts_closed": 1,
+            "inventory_labels": ["call_closed", "call_open", "put_closed", "put_open"],
+            "inventory_issues": [],
+            "summary_classification": "active_combo",
+            "evidence_scope": "option_lots",
+            "record_ids": ["us-call-1", "us-put-1"],
+        },
+        {
+            "strategy_group_id": "combo_yield:lx:02-hk-residual",
+            "strategy": "combo_yield",
+            "symbol": "9992.HK",
+            "account": "lx",
+            "expiry_structure": "same_expiry",
+            "put_expiration": "2026-12-30",
+            "call_expiration": "2026-12-30",
+            "put_contracts_opened": 1,
+            "put_contracts_open": 0,
+            "put_contracts_closed": 1,
+            "call_contracts_opened": 1,
+            "call_contracts_open": 1,
+            "call_contracts_closed": 0,
+            "inventory_labels": ["call_open", "put_closed"],
+            "inventory_issues": [],
+            "summary_classification": "residual_call",
+            "evidence_scope": "option_lots",
+            "record_ids": ["hk-call-1", "hk-put-1"],
+        },
+        {
+            "strategy_group_id": "combo_yield:lx:03-closed",
+            "strategy": "combo_yield",
+            "symbol": "PDD",
+            "account": "lx",
+            "expiry_structure": "same_expiry",
+            "put_expiration": "2026-09-18",
+            "call_expiration": "2026-09-18",
+            "put_contracts_opened": 2,
+            "put_contracts_open": 0,
+            "put_contracts_closed": 2,
+            "call_contracts_opened": 2,
+            "call_contracts_open": 0,
+            "call_contracts_closed": 2,
+            "inventory_labels": ["call_closed", "put_closed"],
+            "inventory_issues": [],
+            "summary_classification": "closed",
+            "evidence_scope": "option_lots",
+            "record_ids": ["closed-call", "closed-put"],
+        },
+    ]
+    # Verify exact key ordering is preserved
+    expected_keys = [
+        "strategy_group_id",
+        "strategy",
+        "symbol",
+        "account",
+        "expiry_structure",
+        "put_expiration",
+        "call_expiration",
+        "put_contracts_opened",
+        "put_contracts_open",
+        "put_contracts_closed",
+        "call_contracts_opened",
+        "call_contracts_open",
+        "call_contracts_closed",
+        "inventory_labels",
+        "inventory_issues",
+        "summary_classification",
+        "evidence_scope",
+        "record_ids",
+    ]
+    assert all(list(item.keys()) == expected_keys for item in result)
+
+
+def test_option_group_inventory_issue_matrix_and_multi_issue_priority() -> None:
+    # 1. Group account mismatch + invalid role + invalid quantities + lifecycle terminal allocation + not-open + same-expiry mismatch + open qty mismatch
+    multi_issue_rows = [
+        {
+            "record_id": "lot-p1",
+            "account": "lx",
+            "symbol": "9992.HK",
+            "option_type": "put",
+            "side": "short",
+            "contracts": -2,
+            "contracts_open": 2,
+            "contracts_closed": 0,
+            "expiration_ymd": "2026-09-29",
+            "strategy": "combo_yield",
+            "leg_role": "enhancement_call",
+            "strategy_group_id": "combo_yield:other:multi",
+            "resolved_contracts_by_lot": {"r1": 1, "r2": "bad"},
+            "lifecycle_state": "assigned",
+        },
+        {
+            "record_id": "lot-c1",
+            "account": "lx",
+            "symbol": "9992.HK",
+            "option_type": "call",
+            "side": "long",
+            "contracts": 1.5,
+            "contracts_open": 1,
+            "contracts_closed": 0,
+            "expiration_ymd": "2026-12-30",
+            "strategy": "combo_yield",
+            "leg_role": "sell_put",
+            "strategy_group_id": "combo_yield:other:multi",
+            "resolved_contracts_by_lot": {"r3": 2},
+            "lifecycle_state": "expired",
+        },
+        {
+            "record_id": "lot-unsupported",
+            "account": "lx",
+            "symbol": "9992.HK",
+            "option_type": "call",
+            "side": "short",
+            "contracts": 1,
+            "contracts_open": 1,
+            "contracts_closed": 0,
+            "expiration_ymd": "2026-12-30",
+            "strategy": "combo_yield",
+            "strategy_group_id": "combo_yield:other:multi",
+        },
+    ]
+    multi = build_option_group_inventory(multi_issue_rows)[0]
+    assert multi == {
+        "strategy_group_id": "combo_yield:other:multi",
+        "strategy": "combo_yield",
+        "symbol": "9992.HK",
+        "account": "lx",
+        "expiry_structure": "same_expiry",
+        "put_expiration": "2026-09-29",
+        "call_expiration": "2026-12-30",
+        "put_contracts_opened": 2,
+        "put_contracts_open": 2,
+        "put_contracts_closed": 0,
+        "call_contracts_opened": 1,
+        "call_contracts_open": 1,
+        "call_contracts_closed": 0,
+        "inventory_labels": ["call_open", "put_open"],
+        "inventory_issues": [
+            "call_leg_role_invalid",
+            "group_account_mismatch",
+            "invalid_contract_quantity",
+            "invalid_lifecycle_resolved_quantity",
+            "lifecycle_not_open:assigned",
+            "lifecycle_not_open:expired",
+            "lifecycle_terminal_allocation",
+            "open_quantity_mismatch",
+            "put_leg_role_invalid",
+            "same_expiry_mismatch",
+            "unsupported_option_leg",
+        ],
+        "summary_classification": "review_required",
+        "evidence_scope": "option_lots",
+        "record_ids": ["lot-c1", "lot-p1", "lot-unsupported"],
+    }
+
+    # 2. Missing symbol, missing account, missing call expiration (even when closed)
+    missing_fields = build_option_group_inventory(
+        [
+            {
+                "record_id": "mf-1",
+                "account": "",
+                "symbol": "",
+                "option_type": "call",
+                "side": "long",
+                "contracts": 1,
+                "contracts_open": 0,
+                "contracts_closed": 1,
+                "expiration_ymd": "",
+                "strategy": "combo_yield",
+                "strategy_group_id": "custom-group-id",
+            }
+        ]
+    )[0]
+    assert missing_fields["inventory_issues"] == [
+        "account_missing",
+        "call_expiration_missing",
+        "symbol_missing",
+    ]
+    assert missing_fields["summary_classification"] == "review_required"
+
+    # 3. Multiple symbols, multiple accounts, multiple put/call expirations, mixed expiry structure
+    conflicts = build_option_group_inventory(
+        [
+            {
+                **_lot("p1", option_type="put", side="short", expiration="2026-08-21", group_id="combo_yield:lx:conflicts"),
+                "account": "lx",
+                "symbol": "PDD",
+            },
+            {
+                **_lot("p2", option_type="put", side="short", expiration="2026-09-18", group_id="combo_yield:lx:conflicts", structure="diagonal"),
+                "account": "alt",
+                "symbol": "NVDA",
+            },
+            {
+                **_lot("c1", option_type="call", side="long", expiration="2026-08-21", group_id="combo_yield:lx:conflicts"),
+                "account": "lx",
+                "symbol": "PDD",
+            },
+            {
+                **_lot("c2", option_type="call", side="long", expiration="2026-09-18", group_id="combo_yield:lx:conflicts"),
+                "account": "alt",
+                "symbol": "NVDA",
+            },
+        ]
+    )[0]
+    assert {
+        "mixed_expiry_structure",
+        "multiple_accounts",
+        "multiple_call_expirations",
+        "multiple_put_expirations",
+        "multiple_symbols",
+    }.issubset(set(conflicts["inventory_issues"]))
+    assert "group_account_mismatch" not in conflicts["inventory_issues"]
+    assert conflicts["summary_classification"] == "review_required"
+
+
+def test_full_group_lifecycle_baseline_full_outputs_and_immutability() -> None:
+    import copy
+
+    option_groups = [
+        # Ignored empty group_id
+        {"strategy_group_id": "   ", "account": "lx", "symbol": "PDD", "put_contracts_open": 1, "call_contracts_open": 1},
+        # Duplicate option group: first row must be overwritten by second row
+        {
+            "strategy_group_id": "combo_yield:lx:01-dup-offset",
+            "account": "stale",
+            "symbol": "OLD",
+            "put_contracts_open": 9,
+            "call_contracts_open": 9,
+            "inventory_issues": ["stale_issue"],
+            "record_ids": ["stale-rec"],
+        },
+        {
+            "strategy_group_id": "combo_yield:lx:01-dup-offset",
+            "account": "LX",
+            "symbol": "9992.HK",
+            "expiry_structure": "same_expiry",
+            "put_expiration": "2026-09-29",
+            "call_expiration": "2026-09-29",
+            "put_contracts_open": 1,
+            "call_contracts_open": 2,
+            "inventory_issues": ["open_quantity_mismatch"],
+            "summary_classification": "review_required",
+            "record_ids": ["rec-b", "rec-a"],
+        },
+        # Non-terminal active combo with no assigned stock
+        {
+            "strategy_group_id": "combo_yield:lx:02-not-terminal",
+            "account": "lx",
+            "symbol": "NVDA",
+            "expiry_structure": "same_expiry",
+            "put_expiration": "2026-09-18",
+            "call_expiration": "2026-09-18",
+            "put_contracts_open": 1,
+            "call_contracts_open": 1,
+            "inventory_issues": [],
+            "summary_classification": "active_combo",
+            "record_ids": ["nt-1"],
+        },
+        # Mixed active combo and assigned stock (put_open > 0, residual_call == 0, shares_remaining > 0)
+        {
+            "strategy_group_id": "combo_yield:lx:03-mixed",
+            "account": "lx",
+            "symbol": "PDD",
+            "expiry_structure": "same_expiry",
+            "put_expiration": "2026-09-18",
+            "call_expiration": "2026-09-18",
+            "put_contracts_open": 1,
+            "call_contracts_open": 1,
+            "inventory_issues": [],
+            "summary_classification": "active_combo",
+            "record_ids": ["mix-1"],
+        },
+    ]
+    assigned_stock_lots = [
+        # Ignored empty group_id
+        {"strategy_group_id": "", "stock_lot_id": "ignored-stock", "account": "lx", "symbol": "PDD", "shares_opened": 100, "shares_remaining": 100, "shares_sold": 0},
+        # Valid HK stock lot matching canonical 9992.HK via POP alias + one invalid stock lot skipped completely (even its bad account/symbol/lot_id!)
+        {
+            "stock_lot_id": "hk-stock-1",
+            "strategy_group_id": "combo_yield:lx:01-dup-offset",
+            "account": "lx",
+            "symbol": "POP",
+            "shares_opened": 200,
+            "shares_remaining": 200,
+            "shares_sold": 0,
+        },
+        {
+            "stock_lot_id": "hk-stock-invalid",
+            "strategy_group_id": "combo_yield:lx:01-dup-offset",
+            "account": "wrong-acct",
+            "symbol": "0700.HK",
+            "shares_opened": 200,
+            "shares_remaining": "bad",
+            "shares_sold": 0,
+        },
+        # Mixed group stock lot
+        _stock_lot("mix-stock-1", group_id="combo_yield:lx:03-mixed", shares_remaining=100, shares_sold=0),
+        # Missing-option group (stock only)
+        {
+            "stock_lot_id": "orphan-stock-1",
+            "strategy_group_id": "combo_yield:lx:04-no-option",
+            "account": "lx",
+            "symbol": "HK.00700",
+            "shares_opened": 100,
+            "shares_remaining": 100,
+            "shares_sold": 0,
+        },
+    ]
+    assignment_events = [
+        # Ignored empty group_id
+        {"strategy_group_id": None, "event_id": "ignored-ev", "contracts": 1},
+        # Offsets open_quantity_mismatch (put_open=1 + assignment=1 == call_open=2)
+        {"event_id": "ev-hk-1", "strategy_group_id": "combo_yield:lx:01-dup-offset", "contracts": 1, "stock_settlement_valid": True},
+        # Missing option group assignment
+        {"event_id": "ev-no-opt-1", "strategy_group_id": "combo_yield:lx:04-no-option", "contracts": 1, "stock_settlement_valid": True},
+        # Assignment without stock lots -> missing_assigned_stock_lot (valid settlement)
+        {"event_id": "ev-missing-lot", "strategy_group_id": "combo_yield:lx:05-missing-lot", "contracts": "bad", "stock_settlement_valid": True},
+    ]
+
+    opt_before = copy.deepcopy(option_groups)
+    stk_before = copy.deepcopy(assigned_stock_lots)
+    asg_before = copy.deepcopy(assignment_events)
+
+    result = build_full_group_lifecycle(
+        option_groups,
+        assigned_stock_lots=assigned_stock_lots,
+        assignment_events=assignment_events,
+    )
+
+    assert option_groups == opt_before
+    assert assigned_stock_lots == stk_before
+    assert assignment_events == asg_before
+
+    assert result == [
+        {
+            "strategy_group_id": "combo_yield:lx:01-dup-offset",
+            "strategy": "combo_yield",
+            "account": "LX",
+            "symbol": "9992.HK",
+            "expiry_structure": "same_expiry",
+            "put_expiration": "2026-09-29",
+            "call_expiration": "2026-09-29",
+            "put_contracts_open": 1,
+            "call_contracts_open": 2,
+            "residual_call_contracts": 1,
+            "assigned_contracts": 1,
+            "assigned_shares_opened": 200,
+            "assigned_shares_remaining": 200,
+            "assigned_shares_sold": 0,
+            "option_inventory_classification": "review_required",
+            "summary_classification": "review_required",
+            "lifecycle_issues": ["invalid_assigned_stock_quantity"],
+            "evidence_scope": "trade_events_and_assigned_stock_lots",
+            "option_record_ids": ["rec-b", "rec-a"],
+            "assignment_event_ids": ["ev-hk-1"],
+            "assigned_stock_lot_ids": ["hk-stock-1"],
+        },
+        {
+            "strategy_group_id": "combo_yield:lx:02-not-terminal",
+            "strategy": "combo_yield",
+            "account": "lx",
+            "symbol": "NVDA",
+            "expiry_structure": "same_expiry",
+            "put_expiration": "2026-09-18",
+            "call_expiration": "2026-09-18",
+            "put_contracts_open": 1,
+            "call_contracts_open": 1,
+            "residual_call_contracts": 0,
+            "assigned_contracts": 0,
+            "assigned_shares_opened": 0,
+            "assigned_shares_remaining": 0,
+            "assigned_shares_sold": 0,
+            "option_inventory_classification": "active_combo",
+            "summary_classification": "review_required",
+            "lifecycle_issues": ["full_lifecycle_not_terminal"],
+            "evidence_scope": "trade_events_and_assigned_stock_lots",
+            "option_record_ids": ["nt-1"],
+            "assignment_event_ids": [],
+            "assigned_stock_lot_ids": [],
+        },
+        {
+            "strategy_group_id": "combo_yield:lx:03-mixed",
+            "strategy": "combo_yield",
+            "account": "lx",
+            "symbol": "PDD",
+            "expiry_structure": "same_expiry",
+            "put_expiration": "2026-09-18",
+            "call_expiration": "2026-09-18",
+            "put_contracts_open": 1,
+            "call_contracts_open": 1,
+            "residual_call_contracts": 0,
+            "assigned_contracts": 0,
+            "assigned_shares_opened": 100,
+            "assigned_shares_remaining": 100,
+            "assigned_shares_sold": 0,
+            "option_inventory_classification": "active_combo",
+            "summary_classification": "review_required",
+            "lifecycle_issues": ["mixed_active_combo_and_assigned_stock"],
+            "evidence_scope": "trade_events_and_assigned_stock_lots",
+            "option_record_ids": ["mix-1"],
+            "assignment_event_ids": [],
+            "assigned_stock_lot_ids": ["mix-stock-1"],
+        },
+        {
+            "strategy_group_id": "combo_yield:lx:04-no-option",
+            "strategy": "combo_yield",
+            "account": "lx",
+            "symbol": "0700.HK",
+            "expiry_structure": None,
+            "put_expiration": None,
+            "call_expiration": None,
+            "put_contracts_open": 0,
+            "call_contracts_open": 0,
+            "residual_call_contracts": 0,
+            "assigned_contracts": 1,
+            "assigned_shares_opened": 100,
+            "assigned_shares_remaining": 100,
+            "assigned_shares_sold": 0,
+            "option_inventory_classification": None,
+            "summary_classification": "assigned_stock_only",
+            "lifecycle_issues": [],
+            "evidence_scope": "trade_events_and_assigned_stock_lots",
+            "option_record_ids": [],
+            "assignment_event_ids": ["ev-no-opt-1"],
+            "assigned_stock_lot_ids": ["orphan-stock-1"],
+        },
+        {
+            "strategy_group_id": "combo_yield:lx:05-missing-lot",
+            "strategy": "combo_yield",
+            "account": None,
+            "symbol": None,
+            "expiry_structure": None,
+            "put_expiration": None,
+            "call_expiration": None,
+            "put_contracts_open": 0,
+            "call_contracts_open": 0,
+            "residual_call_contracts": 0,
+            "assigned_contracts": 0,
+            "assigned_shares_opened": 0,
+            "assigned_shares_remaining": 0,
+            "assigned_shares_sold": 0,
+            "option_inventory_classification": None,
+            "summary_classification": "review_required",
+            "lifecycle_issues": [
+                "invalid_assignment_contract_quantity",
+                "missing_assigned_stock_lot",
+            ],
+            "evidence_scope": "trade_events_and_assigned_stock_lots",
+            "option_record_ids": [],
+            "assignment_event_ids": ["ev-missing-lot"],
+            "assigned_stock_lot_ids": [],
+        },
+    ]
+    expected_keys = [
+        "strategy_group_id",
+        "strategy",
+        "account",
+        "symbol",
+        "expiry_structure",
+        "put_expiration",
+        "call_expiration",
+        "put_contracts_open",
+        "call_contracts_open",
+        "residual_call_contracts",
+        "assigned_contracts",
+        "assigned_shares_opened",
+        "assigned_shares_remaining",
+        "assigned_shares_sold",
+        "option_inventory_classification",
+        "summary_classification",
+        "lifecycle_issues",
+        "evidence_scope",
+        "option_record_ids",
+        "assignment_event_ids",
+        "assigned_stock_lot_ids",
+    ]
+    assert all(list(item.keys()) == expected_keys for item in result)
+
+
+def test_full_group_lifecycle_cross_source_identity_conflicts_and_invalid_stock_only() -> None:
+    group_id = "combo_yield:lx:conflicts"
+    option_groups = [
+        {
+            "strategy_group_id": group_id,
+            "account": "lx",
+            "symbol": "PDD",
+            "put_contracts_open": 1,
+            "call_contracts_open": 3,
+            "inventory_issues": ["open_quantity_mismatch"],
+            "summary_classification": "review_required",
+            "record_ids": ["opt-1"],
+        }
+    ]
+    # Assignment contracts (1) does NOT equal call_open - put_open (2) -> open_quantity_mismatch retained.
+    # Also stock lots have multiple accounts/symbols AND mismatch option account/symbol.
+    lifecycle = build_full_group_lifecycle(
+        option_groups,
+        assigned_stock_lots=[
+            {"stock_lot_id": "s1", "strategy_group_id": group_id, "account": "acct-a", "symbol": "NVDA", "shares_opened": 100, "shares_remaining": 100, "shares_sold": 0},
+            {"stock_lot_id": "s2", "strategy_group_id": group_id, "account": "acct-b", "symbol": "AAPL", "shares_opened": 100, "shares_remaining": 100, "shares_sold": 0},
+        ],
+        assignment_events=[
+            {"event_id": "a1", "strategy_group_id": group_id, "contracts": 1, "stock_settlement_valid": True},
+        ],
+    )[0]
+    assert lifecycle["summary_classification"] == "review_required"
+    assert lifecycle["account"] == "lx"
+    assert lifecycle["symbol"] == "PDD"
+    assert lifecycle["lifecycle_issues"] == [
+        "assigned_stock_account_mismatch",
+        "assigned_stock_symbol_mismatch",
+        "multiple_assigned_stock_accounts",
+        "multiple_assigned_stock_symbols",
+        "open_quantity_mismatch",
+    ]
+
+    # When assignments exist and all stock lots are invalid (skipped), missing_assigned_stock_lot is NOT added.
+    invalid_only = build_full_group_lifecycle(
+        [],
+        assigned_stock_lots=[
+            {"stock_lot_id": "bad-s", "strategy_group_id": "combo_yield:lx:inv-only", "account": "lx", "symbol": "PDD", "shares_opened": -1, "shares_remaining": 0, "shares_sold": 0},
+        ],
+        assignment_events=[
+            {"event_id": "a-inv", "strategy_group_id": "combo_yield:lx:inv-only", "contracts": -1, "stock_settlement_valid": False},
+        ],
+    )[0]
+    assert invalid_only["summary_classification"] == "review_required"
+    assert invalid_only["assigned_stock_lot_ids"] == []
+    assert invalid_only["assignment_event_ids"] == ["a-inv"]
+    assert invalid_only["lifecycle_issues"] == [
+        "invalid_assigned_stock_quantity",
+        "invalid_assignment_contract_quantity",
+        "missing_assignment_settlement",
+    ]
+
+    # Even with valid settlement, invalid stock lot row still counts as present stock_lots (no missing_assigned_stock_lot).
+    invalid_stock_valid_settlement = build_full_group_lifecycle(
+        [],
+        assigned_stock_lots=[
+            {"stock_lot_id": "bad-s2", "strategy_group_id": "combo_yield:lx:inv-only-2", "account": "lx", "symbol": "PDD", "shares_opened": 100, "shares_remaining": 1.5, "shares_sold": 0},
+        ],
+        assignment_events=[
+            {"event_id": "a-ok", "strategy_group_id": "combo_yield:lx:inv-only-2", "contracts": 1, "stock_settlement_valid": True},
+        ],
+    )[0]
+    assert invalid_stock_valid_settlement["lifecycle_issues"] == ["invalid_assigned_stock_quantity"]
+    assert invalid_stock_valid_settlement["assigned_stock_lot_ids"] == []
+    assert invalid_stock_valid_settlement["account"] is None
+    assert invalid_stock_valid_settlement["symbol"] is None
+
+
+def test_option_group_inventory_and_lifecycle_boundary_mutations() -> None:
+    # 1. Non-finite floats (nan/inf/-inf), invalid contracts_closed, and non-dict strategy_snapshot top-level structure fallback
+    inv = build_option_group_inventory(
+        [
+            {
+                "record_id": "nan-put",
+                "account": "lx",
+                "symbol": "PDD",
+                "option_type": "put",
+                "side": "short",
+                "contracts": float("nan"),
+                "contracts_open": 1,
+                "contracts_closed": "bad-closed",
+                "expiration_ymd": "2026-09-18",
+                "strategy": "combo_yield",
+                "strategy_group_id": "combo_yield:lx:01-nan",
+                "strategy_snapshot": "legacy-non-dict",
+                "expiry_structure": "diagonal",
+                "resolved_contracts_by_lot": {"inf-lot": float("inf")},
+            },
+            {
+                "record_id": "inf-call",
+                "account": "lx",
+                "symbol": "PDD",
+                "option_type": "call",
+                "side": "long",
+                "contracts": 1,
+                "contracts_open": 1,
+                "contracts_closed": float("-inf"),
+                "expiration_ymd": "2026-09-18",
+                "strategy": "combo_yield",
+                "strategy_group_id": "combo_yield:lx:02-mode-fallback",
+                "strategy_snapshot": None,
+                "structure_mode": "staggered_expiry_pair",
+            },
+        ]
+    )
+    assert len(inv) == 2
+    assert inv[0]["expiry_structure"] == "diagonal"
+    assert inv[0]["inventory_issues"] == [
+        "invalid_contract_quantity",
+        "invalid_lifecycle_resolved_quantity",
+        "unsupported_expiry_structure",
+    ]
+    assert inv[0]["summary_classification"] == "review_required"
+
+    assert inv[1]["expiry_structure"] == "unknown"
+    assert inv[1]["inventory_issues"] == [
+        "invalid_contract_quantity",
+        "unsupported_expiry_structure",
+    ]
+    assert inv[1]["summary_classification"] == "review_required"
+
+    # 2. stock_settlement_valid omitted / None / 0 must NOT trigger missing_assignment_settlement (strict `is False` guard)
+    settlement_cases = build_full_group_lifecycle(
+        [],
+        assigned_stock_lots=[],
+        assignment_events=[
+            {"event_id": "ev-omitted", "strategy_group_id": "combo_yield:lx:s1-omitted", "contracts": 1},
+            {"event_id": "ev-none", "strategy_group_id": "combo_yield:lx:s2-none", "contracts": float("nan"), "stock_settlement_valid": None},
+            {"event_id": "ev-zero", "strategy_group_id": "combo_yield:lx:s3-zero", "contracts": float("inf"), "stock_settlement_valid": 0},
+        ],
+    )
+    assert [row["lifecycle_issues"] for row in settlement_cases] == [
+        ["missing_assigned_stock_lot"],
+        ["invalid_assignment_contract_quantity", "missing_assigned_stock_lot"],
+        ["invalid_assignment_contract_quantity", "missing_assigned_stock_lot"],
+    ]
+
+    # 3. Invalid shares_sold skips entire stock lot (shares, lot_id, account, symbol)
+    invalid_sold = build_full_group_lifecycle(
+        [],
+        assigned_stock_lots=[
+            {
+                "stock_lot_id": "bad-sold-lot",
+                "strategy_group_id": "combo_yield:lx:s4-bad-sold",
+                "account": "lx",
+                "symbol": "9992.HK",
+                "shares_opened": 200,
+                "shares_remaining": 100,
+                "shares_sold": float("nan"),
+            }
+        ],
+        assignment_events=[],
+    )[0]
+    assert invalid_sold["summary_classification"] == "review_required"
+    assert invalid_sold["lifecycle_issues"] == ["invalid_assigned_stock_quantity"]
+    assert invalid_sold["assigned_shares_opened"] == 0
+    assert invalid_sold["assigned_shares_remaining"] == 0
+    assert invalid_sold["assigned_shares_sold"] == 0
+    assert invalid_sold["assigned_stock_lot_ids"] == []
+    assert invalid_sold["account"] is None
+    assert invalid_sold["symbol"] is None
+
+    # 4. Empty/None top-level option_groups returns [], while None elements inside sequences preserve AttributeError parity
+    assert build_full_group_lifecycle(None) == []
+    with pytest.raises(AttributeError):
+        build_full_group_lifecycle([None])  # type: ignore[list-item]
