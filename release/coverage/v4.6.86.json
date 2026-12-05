@@ -1,0 +1,177 @@
+{
+  "schema_version": "release_delta_coverage.v2",
+  "target_version": "4.6.86",
+  "base": {
+    "tag": "v4.6.85",
+    "commit": "1fe1a4b54892193f8d7096d874acb7084ca55079"
+  },
+  "reviewed_head": "26299b8c106f0f69b314f0e7282295ee914e04fe",
+  "commits": [
+    {
+      "sha": "e232c344314e9c8a39ba801de18c45a82ecdb852",
+      "subject": "refactor(agent): minimize instructions and enforce repository checks"
+    },
+    {
+      "sha": "f3c0733aec96cd11548d75880e56ed28f52803bc",
+      "subject": "merge(main): sync base for instruction pruning"
+    },
+    {
+      "sha": "5cd317915ecea8280475dc0a2626e207cd009f9c",
+      "subject": "docs(agent): keep packaged documentation links resolvable"
+    },
+    {
+      "sha": "3072886b3c9804d829d5c43d92987a363fdb38b9",
+      "subject": "merge(main): sync latest release metadata for PR 1383"
+    },
+    {
+      "sha": "e463e3297c2783985b8e91131261d82148db535b",
+      "subject": "refactor(agent): minimize instructions and enforce repository checks (#1383)"
+    },
+    {
+      "sha": "fc41a74b9553291e97daf2bf751cca14e868826e",
+      "subject": "fix(trades): classify listener outages and correlate stable recovery (#1387)"
+    },
+    {
+      "sha": "77f9e3f27b84b721d7683d29e1ea0087de983ef6",
+      "subject": "fix(ledger): preserve sparse stock sale conflicts (#1388)"
+    },
+    {
+      "sha": "d7af6cc6244908bd6ecde5c73c6ea5dd7766247f",
+      "subject": "refactor(domain): decompose combo yield lifecycle builders (#1333, #1367) (#1389)"
+    },
+    {
+      "sha": "749d746af60d3c4b58675b9e59daca3b87e9ce64",
+      "subject": "feat(code-health): add refactor/docs lanes, core human-merge guard, and reply dedupe (#1390)"
+    },
+    {
+      "sha": "26299b8c106f0f69b314f0e7282295ee914e04fe",
+      "subject": "refactor(funds): retire legacy assignment-pending matcher (#1384) (#1391)"
+    }
+  ],
+  "release_notes": [
+    {
+      "category": "Improvements",
+      "text": "退役已脱离资金主流程的旧指派／平仓在途推断执行路径：移除 `match_assignment_pending` 订单配对与平仓费用核对算法及 `src.application.futu_assignment_pending` 取证适配器，资金读取继续按“聚合在途计一次、再扣出金预留”口径计算且不查询历史订单或成交费用；保留历史简报 `funds.assignment_pending` 的解析与展示、组合缓存对旧补款的拒用保护及货基核实凭证读取所需的数值解析。",
+      "commits": [
+        "26299b8c106f0f69b314f0e7282295ee914e04fe"
+      ]
+    },
+    {
+      "category": "Improvements",
+      "text": "优化 Code Health 巡检修复流水线：新增 `docs` 与保行为 `refactor` 修复通道（含前后特征测试、圈复杂度下降校验、自动刷新派生依赖图及过期 PR 自动 rebase），为核心账本、绩效与生命周期生产模块增加人工合并护栏，并引入评论去重与 7 天待审缓存。",
+      "commits": [
+        "749d746af60d3c4b58675b9e59daca3b87e9ce64"
+      ]
+    },
+    {
+      "category": "Bug Fixes",
+      "text": "修复交易成交监听异常告警与恢复关联：区分账户级监听中断并确认重连与稳定恢复，恢复通知严格关联已确认送达的故障接收方，同步完善运维排查指引。",
+      "commits": [
+        "fc41a74b9553291e97daf2bf751cca14e868826e"
+      ]
+    },
+    {
+      "category": "Bug Fixes",
+      "text": "修复账本稀疏正股卖出观测的字段冲突被过早归并的问题：当稀疏卖出观测的已知经济字段与已接收成交矛盾时保持待核验状态，防止误覆盖或错误核销。",
+      "commits": [
+        "77f9e3f27b84b721d7683d29e1ea0087de983ef6"
+      ]
+    }
+  ],
+  "no_release_note": [
+    {
+      "commit": "e232c344314e9c8a39ba801de18c45a82ecdb852",
+      "reason": "Internal developer/agent instruction pruning and repository CI boundary checks (PR #1383); no runtime, config, or user-facing behavior change."
+    },
+    {
+      "commit": "f3c0733aec96cd11548d75880e56ed28f52803bc",
+      "reason": "Branch base sync merge commit inside PR #1383; no runtime or user-facing behavior change."
+    },
+    {
+      "commit": "5cd317915ecea8280475dc0a2626e207cd009f9c",
+      "reason": "Internal packaged documentation link fix inside PR #1383; no runtime or user-facing behavior change."
+    },
+    {
+      "commit": "3072886b3c9804d829d5c43d92987a363fdb38b9",
+      "reason": "Branch base sync merge commit for release metadata inside PR #1383; no runtime or user-facing behavior change."
+    },
+    {
+      "commit": "e463e3297c2783985b8e91131261d82148db535b",
+      "reason": "Merge commit for PR #1383 (internal agent instruction pruning and CI/guardrail boundary checks); no runtime, config, or user-facing behavior change."
+    },
+    {
+      "commit": "d7af6cc6244908bd6ecde5c73c6ea5dd7766247f",
+      "reason": "Behavior-preserving internal decomposition of build_option_group_inventory (#1333) and build_full_group_lifecycle (#1367) in domain/domain/combo_yield_lifecycle.py with characterization tests (PR #1389); public exports, outputs, and historical compatibility unchanged."
+    }
+  ],
+  "design_evidence": [
+    {
+      "commit": "e232c344314e9c8a39ba801de18c45a82ecdb852",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1383",
+        "docs/GUARDRAILS.md"
+      ]
+    },
+    {
+      "commit": "f3c0733aec96cd11548d75880e56ed28f52803bc",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1383"
+      ]
+    },
+    {
+      "commit": "5cd317915ecea8280475dc0a2626e207cd009f9c",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1383",
+        "docs/GUARDRAILS.md"
+      ]
+    },
+    {
+      "commit": "3072886b3c9804d829d5c43d92987a363fdb38b9",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1383"
+      ]
+    },
+    {
+      "commit": "e463e3297c2783985b8e91131261d82148db535b",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1383",
+        "docs/GUARDRAILS.md"
+      ]
+    },
+    {
+      "commit": "fc41a74b9553291e97daf2bf751cca14e868826e",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1387",
+        "RUNBOOK.md"
+      ]
+    },
+    {
+      "commit": "77f9e3f27b84b721d7683d29e1ea0087de983ef6",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1388",
+        "docs/LEDGER_ARCHITECTURE.md"
+      ]
+    },
+    {
+      "commit": "d7af6cc6244908bd6ecde5c73c6ea5dd7766247f",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1389",
+        "docs/ARCHITECTURE.md"
+      ]
+    },
+    {
+      "commit": "749d746af60d3c4b58675b9e59daca3b87e9ce64",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1390",
+        "docs/CODE_HEALTH_REVIEW.md"
+      ]
+    },
+    {
+      "commit": "26299b8c106f0f69b314f0e7282295ee914e04fe",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1391",
+        "docs/WITHDRAWAL_RESERVES.md"
+      ]
+    }
+  ]
+}
