@@ -208,7 +208,7 @@ restore 同样输出安全阶段和失败码；共享二进制传输内部未细
 
 ### Narrow ledger snapshot queries
 
-Public read-only entry: src/application/ledger/query_api.py, exporting the existing open_position_query_ledger_from_data_config and list_canonical_position_lot_snapshots. The full ledger.api re-exports the same functions. Cash evidence consumers use the narrow facade to avoid importing Wheel and attribution workflows back into portfolio context; query semantics and storage ownership remain unchanged.
+Public read-only entry: src/application/ledger/query_api.py, exporting the existing open_position_query_ledger_from_data_config and list_canonical_position_lot_snapshots. The full ledger.api re-exports the same functions. Read-only portfolio analytics consumers (such as src/application/portfolio_greeks_stress.py) use the narrow facade to avoid importing Wheel and attribution workflows; query semantics and storage ownership remain unchanged.
 
 ### Put 指派期间当前估值
 

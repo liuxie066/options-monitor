@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+### Improvements
+- 退役已脱离资金主流程的旧指派／平仓在途推断执行路径：移除 `match_assignment_pending` 订单配对与平仓费用核对算法及 `src.application.futu_assignment_pending` 取证适配器，资金读取继续按“聚合在途计一次、再扣出金预留”口径计算且不查询历史订单或成交费用；保留历史简报 `funds.assignment_pending` 的解析与展示、组合缓存对旧补款的拒用保护及货基核实凭证读取所需的数值解析。
+
 ## 4.6.85 - 2026-12-04
 
 ### Improvements
