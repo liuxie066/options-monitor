@@ -447,7 +447,7 @@ def test_service_failure_handler_routes_terminal_state_without_broker(monkeypatc
     monkeypatch.setattr(service_failure_alert, "report_system_failure", lambda **kwargs: calls.append(kwargs) or "confirmed")
 
     assert service_failure_alert.alert_failed_service(
-        unit="options-monitor-trade-intake.service", market="us",
+        unit="fixture.service", market="us",
         config_path=str(config_path), runtime_root=tmp_path,
     ) == 0
     assert calls[0]["failure_code"] == "SERVICE_TERMINAL_FAILURE"
@@ -464,7 +464,7 @@ def test_service_failure_handler_logs_alert_infrastructure_failure(monkeypatch, 
     monkeypatch.setattr(service_failure_alert, "accounts_from_config_path", lambda *_args, **_kwargs: ["lx"])
     monkeypatch.setattr(service_failure_alert, "report_system_failure", lambda **_kwargs: (_ for _ in ()).throw(OSError("state unavailable")))
     assert service_failure_alert.alert_failed_service(
-        unit="options-monitor-trade-intake.service", market="us",
+        unit="fixture.service", market="us",
         config_path=str(config_path), runtime_root=tmp_path,
     ) == 1
     assert capsys.readouterr().out.strip() == "<3>SERVICE_ALERT_INFRA_FAILED"
@@ -518,7 +518,7 @@ def test_trade_intake_heartbeat_stale_and_terminal_incidents_recover_once(monkey
     assert service_failure_alert.check_trade_intake_heartbeat(**args, unit_active_fn=lambda _unit: True) == 0
     assert service_failure_alert.check_trade_intake_heartbeat(**args, unit_active_fn=lambda _unit: True) == 0
     assert len(sends) == 1
-    assert "成交监听长时间未更新" in sends[0]["message"]
+    assert "心跳超时" in sends[0]["message"]
     terminal = dict(base=tmp_path, config=_config(), unit=args["unit"], market="us", account="lx",
                     failure_code="SERVICE_TERMINAL_FAILURE", stage="unit_failed")
     assert system_alerts.report_system_failure(**terminal, run_id="run-1", rc=78,
@@ -526,8 +526,8 @@ def test_trade_intake_heartbeat_stale_and_terminal_incidents_recover_once(monkey
     status_path.write_text(json.dumps({"status": "listening", "last_heartbeat_utc": now.isoformat()}), encoding="utf-8")
     assert service_failure_alert.check_trade_intake_heartbeat(**args, unit_active_fn=lambda _unit: True) == 0
     assert service_failure_alert.check_trade_intake_heartbeat(**args, unit_active_fn=lambda _unit: True) == 0
-    assert len(sends) == 4
-    assert sum("已恢复" in send["message"] for send in sends) == 2
+    assert len(sends) == 2
+    assert sum("已恢复" in send["message"] for send in sends) == 0
 
 
 def test_trade_intake_heartbeat_ignores_transient_stage_labels(monkeypatch, tmp_path: Path) -> None:
@@ -570,12 +570,12 @@ def test_trade_intake_heartbeat_ignores_transient_stage_labels(monkeypatch, tmp_
 @pytest.mark.parametrize(("status_label", "expected_sends"), [
     ("listening", 0),
     ("starting", 0),
-    ("once", 0),
-    ("reconnecting", 1),
+    ("once", 1),
+    ("reconnecting", 0),
     ("blocked", 1),
     ("error", 1),
     ("stopped", 1),
-    ("failed", 0),  # Legacy quality label is not part of the watchdog's vocabulary.
+    ("failed", 1),  # Unknown labels cannot establish healthy listener evidence.
 ])
 def test_trade_intake_heartbeat_reads_the_status_vocabulary(monkeypatch, tmp_path: Path, status_label: str, expected_sends: int) -> None:
     """A not-working label must still alert, and the working ones must not.
@@ -610,7 +610,7 @@ def test_trade_intake_heartbeat_reads_the_status_vocabulary(monkeypatch, tmp_pat
     assert service_failure_alert.check_trade_intake_heartbeat(**args, unit_active_fn=lambda _unit: True) == 0
     assert len(sends) == expected_sends, status_label
     if expected_sends:
-        assert "成交监听长时间未更新" in sends[0]["message"]
+        assert "账户级成交监听" in sends[0]["message"]
 
 
 def test_trade_intake_heartbeat_rejects_a_future_heartbeat(monkeypatch, tmp_path: Path) -> None:
@@ -641,7 +641,7 @@ def test_trade_intake_heartbeat_rejects_a_future_heartbeat(monkeypatch, tmp_path
                 config_path=str(config_path), runtime_root=tmp_path, now=now)
     assert service_failure_alert.check_trade_intake_heartbeat(**args, unit_active_fn=lambda _unit: True) == 0
     assert len(sends) == 1
-    assert "成交监听长时间未更新" in sends[0]["message"]
+    assert "无法确认" in sends[0]["message"]
 
 
 def test_trade_intake_heartbeat_window_clears_measured_worst_case_yet_still_alerts(monkeypatch, tmp_path: Path) -> None:
@@ -677,7 +677,7 @@ def test_trade_intake_heartbeat_window_clears_measured_worst_case_yet_still_aler
         }), encoding="utf-8")
         assert service_failure_alert.check_trade_intake_heartbeat(**args, unit_active_fn=lambda _unit: True) == 0
         assert len(sends) == expected_sends, f"age={age_seconds}s"
-    assert "成交监听长时间未更新" in sends[0]["message"]
+    assert "心跳超时" in sends[0]["message"]
 
 
 def test_trade_intake_heartbeat_distinguishes_process_down_and_infra_failure(monkeypatch, tmp_path: Path, capsys) -> None:
@@ -696,10 +696,10 @@ def test_trade_intake_heartbeat_distinguishes_process_down_and_infra_failure(mon
     args = dict(unit="options-monitor-trade-intake.service", market="us",
                 config_path=str(config_path), runtime_root=tmp_path, now=now)
     assert service_failure_alert.check_trade_intake_heartbeat(**args, unit_active_fn=lambda _unit: False) == 0
-    assert "成交监听已停止" in sends[0]["message"]
+    assert "监听已停止" in sends[0]["message"]
     assert service_failure_alert.check_trade_intake_heartbeat(**args, unit_active_fn=lambda _unit: True) == 0
-    assert "已恢复" in sends[1]["message"]
-    monkeypatch.setattr(service_failure_alert, "report_system_failure", lambda **_kwargs: (_ for _ in ()).throw(OSError("state")))
+    assert len(sends) == 1  # Recovery needs stable observations.
+    monkeypatch.setattr(system_alerts, "report_system_failure", lambda **_kwargs: (_ for _ in ()).throw(OSError("state")))
     assert service_failure_alert.check_trade_intake_heartbeat(**args, unit_active_fn=lambda _unit: False) == 1
     assert "<3>INTAKE_HEARTBEAT_ALERT_INFRA_FAILED" in capsys.readouterr().out
 

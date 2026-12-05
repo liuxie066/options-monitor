@@ -1657,7 +1657,7 @@ def render_service_bundle(
         add(
             f"systemd/{heartbeat_timer}",
             _systemd_timer(description="Options Monitor trade intake heartbeat timer",
-                           unit_name=heartbeat_service, interval="1min"),
+                           unit_name=heartbeat_service, interval="1min", accuracy_sec="1s"),
             install_path=f"/etc/systemd/system/{heartbeat_timer}",
             kind="systemd_timer",
             service_name=heartbeat_timer,

@@ -12,8 +12,8 @@ Limitations: this captures Python import edges only. It does not see dynamic imp
 
 ## Summary
 
-- Python files scanned: 1586 (`src`: 632, `domain`: 104, `scripts`: 37, `tests`: 813)
-- Internal import edges: 14133 total, 4654 production/script edges excluding tests
+- Python files scanned: 1588 (`src`: 633, `domain`: 104, `scripts`: 37, `tests`: 814)
+- Internal import edges: 14152 total, 4662 production/script edges excluding tests
 - Parse errors: 0
 - Boundary guard status: **PASS**
 - Production module cycles: 0
@@ -33,8 +33,8 @@ flowchart LR
   storage["domain.storage"]
   application -->|746| domain
   application -->|4| domain_services
-  application -->|233| infrastructure
-  application -->|65| storage
+  application -->|234| infrastructure
+  application -->|66| storage
   domain_services -->|6| domain
   domain_services -->|2| storage
   infrastructure -->|48| application
@@ -49,7 +49,7 @@ flowchart LR
   scripts -->|2| tests
   src -->|1| application
   storage -->|1| domain
-  tests -->|7037| application
+  tests -->|7048| application
   tests -->|846| domain
   tests -->|2| domain_services
   tests -->|507| infrastructure
@@ -64,9 +64,9 @@ flowchart LR
 |---|---|---|
 | application | domain | 746 |
 | interfaces | application | 251 |
-| application | infrastructure | 233 |
+| application | infrastructure | 234 |
 | scripts | application | 105 |
-| application | storage | 65 |
+| application | storage | 66 |
 | infrastructure | application | 48 |
 | scripts | infrastructure | 11 |
 | infrastructure | domain | 9 |
@@ -85,7 +85,7 @@ flowchart LR
 
 | from | to | imports |
 |---|---|---|
-| tests | application | 7037 |
+| tests | application | 7048 |
 | tests | domain | 846 |
 | tests | interfaces | 529 |
 | tests | infrastructure | 507 |
@@ -106,8 +106,8 @@ The full compressed Mermaid graph is in [`docs/dependency_graph.mmd`](dependency
 | scripts | src.application | 85 |
 | src.application.ledger | domain.domain.ledger | 80 |
 | src.application.trades | domain.domain | 73 |
+| src.application.trades | src.application | 56 |
 | src.application | domain.storage | 51 |
-| src.application.trades | src.application | 50 |
 | src.infrastructure | src.application | 47 |
 | src.application | src.application.ledger | 45 |
 | src.application.research | src.application | 37 |
@@ -124,8 +124,8 @@ The full compressed Mermaid graph is in [`docs/dependency_graph.mmd`](dependency
 | src.application | domain.domain.ledger | 19 |
 | src.application.ledger | src.infrastructure | 19 |
 | src.application | src.application.multi_tick | 17 |
+| src.application.trades | src.infrastructure | 17 |
 | src.interfaces | src.application.trades | 17 |
-| src.application.trades | src.infrastructure | 16 |
 | src.application | src.application.positions | 13 |
 | src.application.multi_tick | src.infrastructure | 13 |
 | src.application.setup | src.application | 13 |

@@ -11,6 +11,44 @@ from src.application.payload_helpers import parse_utc
 NONWORKING_LISTENER_STATUSES = frozenset({"blocked", "error", "reconnecting", "stopped"})
 DEFAULT_LISTENER_HEARTBEAT_SECONDS = 300
 
+
+def classify_listener(status: Mapping[str, Any], *, active: bool | None, now: datetime,
+                      service_started_at: datetime | None = None, stale_seconds: int = 1200) -> str:
+    """Classify existing evidence; a fresh maintenance write is not a connection probe."""
+    if active is False:
+        return "stopped"
+    if active is None:
+        return "unknown"
+    label = status.get("status")
+    if not isinstance(label, str) or label not in {"listening", "starting", "reconnecting", "blocked", "error", "stopped"}:
+        return "unknown"
+    source_start = parse_utc(status.get("started_at_utc"))
+    if source_start is not None and (source_start - now).total_seconds() > 60:
+        return "unknown"
+    if service_started_at is not None and (source_start is None or source_start < service_started_at):
+        return "unknown"
+    connection = status.get("listener_connection_state")
+    if connection is not None:
+        if not isinstance(connection, str) or connection not in {"starting", "ready", "reconnecting", "blocked", "stopped"}:
+            return "unknown"
+        changed = parse_utc(status.get("listener_connection_changed_at_utc"))
+        if changed is None or (changed - now).total_seconds() > 60 or (source_start is not None and changed < source_start):
+            return "unknown"
+    if label == "stopped" or connection == "stopped":
+        return "stopped"
+    if label in {"blocked", "error"} or connection == "blocked":
+        return "blocked"
+    heartbeat = parse_utc(status.get("last_heartbeat_utc"))
+    if heartbeat is None or (now - heartbeat).total_seconds() < -60:
+        return "unknown"
+    if (now - heartbeat).total_seconds() > stale_seconds:
+        return "stale"
+    if label == "reconnecting" or connection == "reconnecting":
+        return "reconnecting"
+    if connection == "starting" or (connection is None and label == "starting"):
+        return "starting"
+    return "ready"
+
 OBSERVATION_STATUSES = frozenset({"ok", "partial", "unavailable", "not_required", "cancelled", "unknown"})
 OBSERVATION_REASONS = frozenset({
     "provider_timeout", "provider_worker_exited", "provider_unavailable", "cancelled",
