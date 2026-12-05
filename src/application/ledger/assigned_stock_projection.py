@@ -48,6 +48,7 @@ from src.application.ledger.publisher import (
     _project_decoded_trade_events,
     _project_stored_trade_events_with_decoded_events,
 )
+from src.application.payload_helpers import positive_integer
 
 
 def _event_time_ms(row: Mapping[str, Any]) -> int:
@@ -322,10 +323,10 @@ def qualify_assigned_stock_sell_observations(
             {"account": item.get("account"), "raw_payload": dict(item)},
         ) | ({durable} if durable else set())
 
+    economic_fields = ("account", "futu_account_id", "symbol", "currency", "shares", "price", "trade_time_ms")
+
     def economic(item: Mapping[str, Any]) -> tuple[Any, ...] | None:
-        if any(item.get(k) is None for k in (
-            "account", "futu_account_id", "symbol", "currency", "shares", "price", "trade_time_ms",
-        )):
+        if any(item.get(k) is None for k in economic_fields):
             return None
         try:
             amount = Decimal(str(item["price"]))
@@ -351,6 +352,12 @@ def qualify_assigned_stock_sell_observations(
     qualified = []
     for observation in observations:
         item = dict(observation)
+        if item.get("source_kind") == "state" and (raw_time := item.get("trade_time_ms")) is not None:
+            # Legacy state supplies raw values. An invalid time cannot prove
+            # equality or be used as a cutoff for historical inventory.
+            item["trade_time_ms"] = positive_integer(raw_time)
+            if item["trade_time_ms"] is None:
+                item["identity_errors"] = [*(item.get("identity_errors") or []), "invalid:trade_time_ms"]
         proof = economic(item)
         identity = keys(item)
         item["resolved"] = not item.get("identity_errors") and proof is not None and bool(identity) and any(
@@ -360,7 +367,7 @@ def qualify_assigned_stock_sell_observations(
     # Sparse state is not another economic trade. Link it only to an exact
     # scoped source identity whose complete peer is proved by accepted effects.
     for item in qualified:
-        if item.get("source_kind") != "state" or economic(item) is not None:
+        if item.get("source_kind") != "state" or item.get("identity_errors") or economic(item) is not None:
             continue
         identity = keys(item)
         peers = [p for p in qualified if p.get("source_kind") != "state" and economic(p) is not None
@@ -372,6 +379,11 @@ def qualify_assigned_stock_sell_observations(
         ):
             continue
         if peers and all(p["resolved"] for p in peers) and len({economic(p) for p in peers}) == 1:
+            # Fill only missing fields from the agreed peer. A supplied value
+            # must preserve the same economic proof, even without price or time.
+            known = {field: item[field] for field in (*economic_fields, "broker") if item.get(field) is not None}
+            if economic({**peers[0], **known}) != economic(peers[0]):
+                continue
             item["resolved"] = True
             item["resolution_source_ids"] = [p.get("source_id") for p in peers]
     historical: dict[int, list[dict[str, Any]]] = {}

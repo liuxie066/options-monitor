@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import json
 
+import pytest
+
 from src.application.ledger import api
 from src.application.positions.assignment_period_report import _affected
 from src.application.trades.inbox import read_stock_sell_observations
@@ -74,6 +76,12 @@ def test_sparse_stale_state_resolves_only_via_identical_full_accepted_source(tmp
     assert not any(item['resolved'] for item in api.qualify_assigned_stock_sell_observations(
         rows([sold]), different, as_of_ms=now,
     ))
+    for scope in ({'account': 'sy'}, {'futu_account_id': 'other-physical'}):
+        _, unrelated = api.qualify_assigned_stock_sell_observations(
+            rows([sold]), [observed[0], {**observed[1], **scope}], as_of_ms=now,
+        )
+        assert not unrelated['resolved']
+        assert not unrelated['accepted_sale_conflict']
 
 
 def test_structurally_valid_sale_rejected_by_projection_does_not_resolve():
@@ -103,6 +111,97 @@ def test_sparse_state_with_conflicting_source_revision_hash_stays_unresolved():
     result = api.qualify_assigned_stock_sell_observations(rows([recorded]), [complete, sparse], as_of_ms=4000)
     assert result[0]['resolved']
     assert not result[1]['resolved']
+
+
+@pytest.mark.parametrize('market,symbol,currency', [('US', 'NVDA', 'USD'), ('HK', '0700.HK', 'HKD')])
+@pytest.mark.parametrize('variant', [
+    'missing', 'matching', 'quantity', 'fractional', 'zero', 'revision', 'currency', 'symbol',
+    'time', 'fractional_time', 'invalid_time',
+])
+def test_period_report_qualifies_sparse_state_against_persisted_sale(tmp_path, monkeypatch, market, symbol, currency, variant):
+    from src.application.ledger.manual_trades import persist_manual_open_event
+    from src.application.ledger.repository import SQLiteOptionPositionsRepository
+    from src.application.positions.assignment_period_report import build_assignment_period_report
+    from src.application.positions.workflows import execute_broker_assigned_stock_sale
+    from src.application.trades.normalizer import normalize_trade_deal
+    from tests.test_assigned_stock_sale_intake import _ledger_dump
+
+    monkeypatch.setenv('OM_RUNTIME_ROOT', str(tmp_path))
+    repo = SQLiteOptionPositionsRepository(tmp_path / 'ledger.sqlite3')
+    inbox = tmp_path / 'ledger.sqlite3.trade_intake_inbox.sqlite3'
+    mapping = {'test-lx': 'lx'}
+    payload = {
+        **_sell(), 'quantity': '100', 'currency': currency,
+        'instrument_ref': {'asset_type': 'stock', 'market': market, 'symbol': symbol, 'currency': currency},
+        'external_id_namespace': f'futu-{market.lower()}-deals',
+    }
+    _inbox(inbox, [(payload, 'applied')])
+    source = read_stock_sell_observations(inbox, futu_account_mapping=mapping, accounts=['lx'])['observations'][0]
+    sale_at = source['trade_time_ms']
+    persist_manual_open_event(
+        repo, broker='富途', account='lx', symbol=symbol, option_type='put', side='short',
+        contracts=1, currency=currency, strike=100, multiplier=100, expiration_ymd='2026-09-25',
+        premium_per_share=2.5, opened_at_ms=sale_at - 2000,
+    )
+    api.record_manual_assignment(
+        repo, lot_id=repo.list_position_lots()[0]['record_id'], contracts_to_close=1,
+        stock_side='buy', stock_qty=100, stock_price=100, as_of_ms=sale_at - 1000,
+    )
+    deal = normalize_trade_deal(payload, futu_account_mapping=mapping, allow_opend_refresh=False)
+    execute_broker_assigned_stock_sale(repo, deal, dry_run=False)
+
+    entry = {
+        'account': 'lx', 'action': 'assigned_stock_sale', 'status': 'unresolved',
+        'source_deal_id': source['source_deal_id'], 'futu_account_id': source['futu_account_id'],
+        'broker_deal_key': source['execution_id'], 'diagnostics': {'candidates': [{'symbol': symbol}]},
+    }
+    entry.update({
+        'missing': {},
+        'matching': {'shares': '100.0', 'currency': currency, 'trade_time_ms': str(sale_at)},
+        'quantity': {'shares': 101},
+        'fractional': {'shares': '100.1'},
+        'zero': {'shares': 0},
+        'revision': {'economic_payload_hash': 'different-revision'},
+        'currency': {'currency': 'HKD' if currency == 'USD' else 'USD'},
+        'symbol': {'diagnostics': {'candidates': [{'symbol': 'FUTU' if market == 'US' else '0005.HK'}]}},
+        'time': {'trade_time_ms': sale_at + 1},
+        'fractional_time': {'trade_time_ms': sale_at + 0.75},
+        'invalid_time': {'trade_time_ms': 'unknown'},
+    }[variant])
+    state = tmp_path / 'output_shared/state/auto_trade_intake_state.json'
+    state.parent.mkdir(parents=True, exist_ok=True)
+    state.write_text(json.dumps({'unresolved_deal_ids': {'pending': entry}, 'failed_deal_ids': {}}))
+    before = (_ledger_dump(repo), inbox.read_bytes(), state.read_bytes())
+    result = build_assignment_period_report(
+        repo, {'assignment_year': 2026, 'account': 'lx', 'symbol': symbol, 'refresh_quotes': False},
+        cfg={
+            'accounts': ['lx'],
+            'account_settings': {'lx': {'type': 'futu', 'futu': {'account_id': 'test-lx'}}},
+            'trade_intake': {'account_mapping': {'futu': mapping}},
+        },
+        repo_base=lambda: tmp_path, now_ms=lambda: sale_at + 1000,
+        refresh_assigned_stock_quotes=lambda *a, **kw: pytest.fail('unexpected refresh'),
+    )
+    row, = result['rows']
+    assert row['book_shares_remaining'] == 0
+    assert before == (_ledger_dump(repo), inbox.read_bytes(), state.read_bytes())
+    if variant in {'missing', 'matching'}:
+        assert row['quantity_status'] == 'ledger_only'
+        assert row['stock_unrealized_pnl'] == '0'
+        assert result['unresolved_stock_sales'] == []
+    else:
+        assert row['quantity_status'] == 'pending'
+        assert row['shares_remaining'] is None
+        assert row['stock_unrealized_pnl'] is None
+        assert row['stock_realized_pnl'] is None
+        unresolved, = result['unresolved_stock_sales']
+        assert unresolved['source_deal_id'] == source['source_deal_id']
+        assert unresolved['shares'] == entry.get('shares')
+        assert unresolved['trade_time_ms'] == (sale_at + 1 if variant == 'time' else None)
+        for metric in ('stock_unrealized_pnl', 'stock_realized_pnl'):
+            total = result['summary']['by_currency'][currency][metric]
+            assert total['value'] is None
+            assert total['omitted_lot_ids'] == [row['stock_lot_id']]
 
 
 def test_same_execution_conflict_keeps_closed_sale_targets_affected():
