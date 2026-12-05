@@ -1647,7 +1647,8 @@ def test_docs_lane_skips_reproduce_verifies_docs_and_blocks_on_guard_failure(tmp
     assert "documentation verification failed" in bad_result["reason"]
 
 
-def test_refactor_lane_characterization_complexity_drop_and_guards(tmp_path):
+def test_refactor_lane_characterization_complexity_drop_and_guards(tmp_path, monkeypatch):
+    monkeypatch.setattr(repair, "sandbox_command", lambda config, tree, stage, argv: argv)
     assert repair.parse_entropy_target("[code-entropy] complexity: src/mod.py complex_fn") == {
         "path": "src/mod.py", "symbol": "complex_fn"}
     assert repair.parse_entropy_target("[code-entropy] complexity: ../escape.py fn") is None
@@ -1790,6 +1791,7 @@ def test_core_module_requires_human_merge_in_repair_delivery(repair_delivery):
 
 
 def test_rebase_repair_branch_clean_derived_conflict_non_derived_abort_and_push_rollback(tmp_path, monkeypatch):
+    monkeypatch.setattr(repair, "sandbox_command", lambda config, tree, stage, argv: argv)
     source = tmp_path / "source"
     (source / "src").mkdir(parents=True)
     (source / "tests").mkdir(parents=True)
