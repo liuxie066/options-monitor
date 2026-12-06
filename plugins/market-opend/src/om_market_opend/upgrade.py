@@ -14,6 +14,7 @@ import subprocess
 import sys
 import tarfile
 from tempfile import TemporaryDirectory
+import time
 import xml.etree.ElementTree as ET
 
 from src.application.agent_tool_contracts import AgentToolError
@@ -131,8 +132,24 @@ def _switch(instance: OpenDInstance, release: str) -> None:
 
 
 def _restart(instance: OpenDInstance, release: str) -> None:
+    """Retry full readiness for 300s after restart, including during rollback.
+
+    A probe already in flight retains its subprocess timeouts (at most 100s
+    total); the deadline prevents starting another probe after the window.
+    """
     _run("sudo", "-n", "systemctl", "restart", instance.unit, timeout=200)
-    _verify(instance, release)
+    deadline = time.monotonic() + 300
+    while True:
+        try:
+            _verify(instance, release)
+            return
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise
+            time.sleep(min(5, remaining))
+            if time.monotonic() >= deadline:
+                raise
 
 
 def _maintenance_window() -> bool:

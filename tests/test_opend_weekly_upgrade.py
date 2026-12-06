@@ -96,6 +96,86 @@ def test_upgrade_preview_staging_switch_and_rollback(tmp_path, monkeypatch, inst
         assert verified[-2:] == [(item, OLD) for item in reversed(entries)]
 
 
+@pytest.fixture
+def transient_startup(monkeypatch, instances, startup_failure):
+    upgrade, entries = instances
+    entry = entries[0]
+    for release in (OLD, NEW):
+        directory = entry.current.parent / release
+        directory.mkdir()
+        (directory / "FutuOpenD").write_text("fixture executable")
+        (directory / "AppData.dat").write_text("fixture data")
+
+    commands = []
+    observations = {"new_listener": 0, "new_login": 0}
+    resolve = Path.resolve
+
+    def resolve_process_executable(path, *args, **kwargs):
+        if path == Path("/proc/42421/exe"):
+            return entry.current.parent / entry.current.readlink() / "FutuOpenD"
+        return resolve(path, *args, **kwargs)
+
+    def run(*args, **kwargs):
+        commands.append(args)
+        if args[:2] == ("systemctl", "show"):
+            assert args[2] == entry.unit
+            return {"WorkingDirectory": str(entry.current), "User": "om-runner", "MainPID": "42421"}[args[4]]
+        if args == ("ss", "-ltnpH"):
+            if entry.current.readlink() == Path(NEW):
+                observations["new_listener"] += 1
+                if startup_failure == "listener" and observations["new_listener"] == 1:
+                    return ""
+            return f'LISTEN 0 128 127.0.0.1:{entry.port} 0.0.0.0:* users:(("FutuOpenD",pid=42421,fd=7))'
+        if args[:3] == (upgrade.sys.executable, "-m", "src.infrastructure.opend_watchdog"):
+            assert args[args.index("--required-capability") + 1] == "both"
+            assert "--ensure" not in args
+            if entry.current.readlink() == Path(NEW):
+                observations["new_login"] += 1
+                if startup_failure == "login" and observations["new_login"] == 1:
+                    raise subprocess.CalledProcessError(
+                        1, args, output=json.dumps({"ok": False, "code": "OPEND_QOT_NOT_LOGINED"})
+                    )
+            return json.dumps({"ok": True})
+        if args[:2] == ("systemctl", "list-units"):
+            return ""
+        if args == ("sudo", "-n", "systemctl", "restart", entry.unit):
+            return ""
+        raise AssertionError(f"unexpected external command: {args}")
+
+    monkeypatch.setattr(Path, "resolve", resolve_process_executable)
+    monkeypatch.setattr(upgrade, "_run", run)
+    monkeypatch.setattr(upgrade, "_latest", lambda: (NEW, f"https://softwaredownload.futunn.com/{NEW}.tar.gz"))
+    monkeypatch.setattr(upgrade, "_stage", lambda *args: None)
+    return upgrade, entry, commands, observations
+
+
+@pytest.mark.parametrize("startup_failure", ["listener", "login"])
+def test_same_release_passes_second_startup_observation(transient_startup, startup_failure):
+    upgrade, entry, commands, observations = transient_startup
+    upgrade._switch(entry, NEW)
+    expected_error = RuntimeError if startup_failure == "listener" else subprocess.CalledProcessError
+    with pytest.raises(expected_error):
+        upgrade._verify(entry, NEW)
+    upgrade._verify(entry, NEW)
+    assert observations["new_listener"] == 2
+    assert observations["new_login"] == (1 if startup_failure == "listener" else 2)
+    assert not any("restart" in args for args in commands)
+
+
+@pytest.mark.parametrize("startup_failure", ["listener", "login"])
+def test_upgrade_waits_for_transient_startup_before_rollback(tmp_path, transient_startup, startup_failure):
+    upgrade, entry, commands, observations = transient_startup
+    result = upgrade.run_upgrade(units=[entry.unit], runtime_root=tmp_path, confirm=True)
+
+    assert result["status"] == "upgraded", (result, observations, commands)
+    assert entry.current.readlink() == Path(NEW)
+    assert result["verified"] == [entry.unit]
+    assert "rollback_verified" not in result
+    assert observations["new_listener"] >= 2
+    assert observations["new_login"] >= (1 if startup_failure == "listener" else 2)
+    assert commands.count(("sudo", "-n", "systemctl", "restart", entry.unit)) == 1
+
+
 def test_timer_is_opt_in_and_round_trips_profile(tmp_path):
     _, _, _, kwargs = _fixture(tmp_path, "yaml", accounts=ACCOUNTS)
     kwargs.update(deploy_user="om", include_opend=False)
