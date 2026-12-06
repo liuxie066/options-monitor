@@ -117,7 +117,7 @@ def _brief(
             "expiration": "2026-08-21",
             "strike": 100,
             "contract_symbol": "NVDA260821P00100000",
-            "metrics": {"mid": 1.2, "capacity": {"contracts_available": 1}},
+            "metrics": {"sell_limit": 1.21, "mid": 1.2, "capacity": {"contracts_available": 1}},
         }
         actions.append(action)
         candidates["sell_put"].append({
@@ -128,7 +128,7 @@ def _brief(
             "expiration": "2026-08-21",
             "strike": 100,
             "contract_symbol": "NVDA260821P00100000",
-            "metrics": {"mid": 1.2},
+            "metrics": {"sell_limit": 1.21, "mid": 1.2},
             "capacity": {"contracts_available": 1},
         })
     if blocked:
@@ -654,7 +654,7 @@ def test_feishu_fixed_scan_persists_and_sends_exact_card_transport(monkeypatch, 
     assert "| 优先 | 合约 | 权利金 / 净收入 | 年化 | 风险 / 容量 |" not in card_markdown
     if candidate:
         assert "**NVDA｜CSP｜08-21 $100 Put（策略排序 1）**" in card_markdown
-        assert "权利金 $1.20 · 最多 1 手" in card_markdown
+        assert "权利金 $1.21 · 中点 $1.20 · 最多 1 手" in card_markdown
         assert "## 事件" in card_markdown
     else:
         assert "## CSP\n暂无合适合约" in card_markdown
@@ -2264,7 +2264,7 @@ def test_wechat_prepares_plain_text_without_feishu_projection(monkeypatch, tmp_p
         assert '本轮策略扫描未形成可靠结果' in message
         assert '恢复后补发完整报告' in message
     else:
-        assert '【CSP】' in message and '权利金 $1.20' in message
+        assert '【CSP】' in message and '权利金 $1.21' in message
         assert '【事件】' in message and '最多 1 手' in message
         if kind == 'fixed':
             assert '【持仓】' in message and '【资金】' in message

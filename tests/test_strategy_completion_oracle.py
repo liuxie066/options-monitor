@@ -60,6 +60,14 @@ def test_real_steps_match_pre_amendment_source(case, actual):
     signed_delta = -0.3 if case.startswith("put_") else 0.3
     observed = _checked_current_projection(observed, clock=clock, delta=signed_delta)
     expected = _historical_input_variant(FIXTURE["cases"][case], delta=signed_delta)
+    if case.startswith("put_"):
+        limits = {
+            (row["symbol"], row["expiration"], row["strike"]): row["sell_limit"]
+            for row in expected["finals"]
+        }
+        for summary in expected["summaries"]:
+            key = (summary["symbol"], summary["expiration"], summary["strike"])
+            summary["sell_limit"] = limits[key] if summary["candidate_count"] else None
     # Every original business field and candidate/reject order remains compared.
     assert observed == expected
 
