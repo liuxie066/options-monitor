@@ -1,0 +1,94 @@
+{
+  "schema_version": "release_delta_coverage.v2",
+  "target_version": "4.6.87",
+  "base": {
+    "tag": "v4.6.86",
+    "commit": "6c5dcf309f99193618c9567ef5215cb55c0d68fa"
+  },
+  "reviewed_head": "073f43b249a50c537818949abbb31174fa014f60",
+  "commits": [
+    {
+      "sha": "ad2329466353606507a91752da61b8fbe4ea6410",
+      "subject": "fix: publish listener startup status before intake recovery"
+    },
+    {
+      "sha": "7dbe3d555f5e1c4942011204697cc71747604b99",
+      "subject": "fix: 统一普通 CSP 简报的权利金展示口径"
+    },
+    {
+      "sha": "808804bcb38e9f7a845c3e9c23a0390f5121e2de",
+      "subject": "fix: 统一普通 CSP 摘要和告警的权利金口径"
+    },
+    {
+      "sha": "37daf5577c5d041ff01ab967d10ce36be5b9ab48",
+      "subject": "docs: 同步 CSP 展示回归测试的依赖图"
+    },
+    {
+      "sha": "8c362d9ea4163a1630ef2ff307fe2848f2f32be0",
+      "subject": "test: 核验普通 CSP 摘要及通知的卖出限价口径"
+    },
+    {
+      "sha": "073f43b249a50c537818949abbb31174fa014f60",
+      "subject": "Merge pull request #1399 from liuxie066/fix/csp-summary-sell-limit"
+    }
+  ],
+  "release_notes": [
+    {
+      "category": "Bug Fixes",
+      "text": "普通 CSP 的 Brief、摘要和提醒统一展示计算净收入及收益率所用的卖出限价；行情中点单独标注，历史记录缺限价时显示缺失。",
+      "commits": [
+        "7dbe3d555f5e1c4942011204697cc71747604b99",
+        "808804bcb38e9f7a845c3e9c23a0390f5121e2de",
+        "37daf5577c5d041ff01ab967d10ce36be5b9ab48",
+        "8c362d9ea4163a1630ef2ff307fe2848f2f32be0",
+        "073f43b249a50c537818949abbb31174fa014f60"
+      ]
+    },
+    {
+      "category": "Bug Fixes",
+      "text": "修复成交监听在启动恢复期间可能沿用上一代状态的问题，在开始恢复前先发布本次启动状态。",
+      "commits": [
+        "ad2329466353606507a91752da61b8fbe4ea6410"
+      ]
+    }
+  ],
+  "no_release_note": [],
+  "design_evidence": [
+    {
+      "commit": "ad2329466353606507a91752da61b8fbe4ea6410",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1393"
+      ]
+    },
+    {
+      "commit": "7dbe3d555f5e1c4942011204697cc71747604b99",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1399"
+      ]
+    },
+    {
+      "commit": "808804bcb38e9f7a845c3e9c23a0390f5121e2de",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1399"
+      ]
+    },
+    {
+      "commit": "37daf5577c5d041ff01ab967d10ce36be5b9ab48",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1399"
+      ]
+    },
+    {
+      "commit": "8c362d9ea4163a1630ef2ff307fe2848f2f32be0",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1399"
+      ]
+    },
+    {
+      "commit": "073f43b249a50c537818949abbb31174fa014f60",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1399"
+      ]
+    }
+  ]
+}
