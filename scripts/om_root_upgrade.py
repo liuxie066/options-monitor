@@ -222,8 +222,19 @@ def handle(args, content, files, restarts):
 
 def lock_upgrade_guard(account, inherited=None):
     path = RUNTIME / "locks" / "upgrade.lock.guard"
-    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW) if inherited is None else inherited
+    created = False
+    if inherited is None:
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+            created = True
+        except FileExistsError:
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    else:
+        fd = inherited
     try:
+        if created:
+            # The deployment user's native upgrader must be able to reopen it.
+            os.fchown(fd, account.pw_uid, account.pw_gid)
         metadata = os.fstat(fd)
         require(stat.S_ISREG(metadata.st_mode) and metadata.st_uid == account.pw_uid
                 and metadata.st_nlink == 1 and os.path.samestat(metadata, path.lstat()),
