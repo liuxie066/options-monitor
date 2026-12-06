@@ -36,21 +36,6 @@ from domain.domain.alert_rules import (
 )
 
 
-def _suggest_sell_price_tag(mid: str, bid: str | None, ask: str | None) -> str:
-    """Return suggested order price tag.
-
-    Keep the format aligned with the existing US-option notification style:
-      "建议挂单 1.980"
-
-    So we intentionally prefer a simple suggestion based on the mid used for return calc.
-    """
-    try:
-        v = mid.split(' ', 1)[1] if mid and ' ' in mid else ''
-        return f"建议挂单 {v}" if v else ''
-    except Exception:
-        return ''
-
-
 def read_text(path: Path) -> str:
     if path.exists() and path.stat().st_size > 0:
         return path.read_text(encoding='utf-8').strip()
@@ -231,13 +216,10 @@ def _parse_alert_line(raw_line: str) -> ParsedAlertLine | None:
     dte = next((p for p in parts if p.startswith('DTE')), '')
     strike_tag = next((p for p in parts if p.startswith('Strike ')), '')
     risk_tag = next((p for p in parts if p in ('保守', '中性', '激进')), '')
-    mid = next((p for p in parts if p.startswith('mid ')), '')
-    ccy = next((p for p in parts if p.startswith('ccy ')), '')
-
-    price_val = mid.split(' ', 1)[1] if mid and ' ' in mid else 'mid'
-    ccy_val = ccy.split(' ', 1)[1] if ccy and ' ' in ccy else ''
-    premium = f"{price_val} ({ccy_val})" if ccy_val else price_val
-    suggestion = _suggest_sell_price_tag(mid, None, None)
+    suggestion = extras.get('sell_limit' if strategy == STRATEGY_SELL_PUT else 'mid', '')
+    price_val = suggestion or ('—' if strategy == STRATEGY_SELL_PUT else 'mid')
+    ccy_val = extras.get('ccy', '')
+    premium = f"{price_val} ({ccy_val})" if ccy_val and price_val != '—' else price_val
     strike_from_tag = strike_tag.replace('Strike ', '').strip() if strike_tag else ''
     strike_val = strike_from_tag if not _is_missing_value(strike_from_tag) else _normalize_contract_strike(strike_from_contract)
     annual_val = _value_after_prefix(annual, '年化')
@@ -255,7 +237,7 @@ def _parse_alert_line(raw_line: str) -> ParsedAlertLine | None:
         strike_show=_present_or_missing(strike_val, reason='告警未提供Strike/合约行权价'),
         risk_tag=risk_tag or '-',
         premium=premium,
-        suggestion=suggestion.replace('建议挂单 ', '').strip() if suggestion else '',
+        suggestion=suggestion,
     )
 
 

@@ -35,6 +35,7 @@ COMMON_EMPTY_ROW = {
 }
 
 SELL_PUT_EMPTY_FIELDS = {
+    'sell_limit': None,
     'max_new_contracts': None,
     'cash_required_native': None,
     'cash_free_effective_native': None,
@@ -198,6 +199,7 @@ def _build_ranked_row(
 
 def _sell_put_extras(df: pd.DataFrame, top: pd.Series) -> dict[str, Any]:
     return {
+        'sell_limit': _safe_float(top.get('sell_limit')),
         'max_new_contracts': _safe_float(top.get('max_new_contracts')),
         'cash_required_native': _safe_float(top.get('cash_required_native')),
         'cash_free_effective_native': _safe_float(top.get('cash_free_effective_native')),

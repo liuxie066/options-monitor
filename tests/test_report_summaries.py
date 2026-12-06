@@ -75,3 +75,25 @@ def test_empty_sell_put_summary_keeps_capacity_unknown():
     summary = summarize_sell_put(pd.DataFrame(), "0700.HK")
     assert summary["max_new_contracts"] is None
     assert summary["cash_native_currency"] is None
+
+
+@pytest.mark.parametrize("limit", [0.83, None])
+def test_put_summary_notification_uses_candidate_limit(limit):
+    from domain.domain import normalize_processor_row
+    from src.application.alert_engine import top_pick_line
+    from src.application.notify_symbols import _format_alert_line, _format_alert_line_compact
+    from src.application.report_summaries import summarize_sell_put
+
+    row = {"symbol": "0700.HK", "strike": 310, "expiration": "2026-12-11",
+           "mid": 0.82, "net_income": 62, "sell_limit": limit}
+    summary = normalize_processor_row(summarize_sell_put(pd.DataFrame([row]), "0700.HK"))
+    line = top_pick_line(pd.Series(summary))
+    assert "mid 0.820" in line
+    assert "62" in _format_alert_line(line)
+    for render in (_format_alert_line, _format_alert_line_compact):
+        message = render(line)
+        assert "0.82" not in message
+        if limit is None:
+            assert "挂单" not in message and "—" in message
+        else:
+            assert "0.83" in message and "挂单" in message

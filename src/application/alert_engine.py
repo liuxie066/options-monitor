@@ -349,6 +349,9 @@ def _build_sell_put_extra_parts(row: pd.Series) -> list[str]:
             pass
 
     _append_option_quote_parts(parts, row, prepend=True)
+    limit = pd.to_numeric(row.get("sell_limit"), errors="coerce")
+    if pd.notna(limit) and math.isfinite(limit) and limit > 0:
+        parts.append(f"sell_limit {limit:.3f}")
 
     event_token = _event_summary_token(row)
     if event_token:

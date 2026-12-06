@@ -391,6 +391,43 @@ def test_candidate_metrics_show_own_capacity(render, family, contracts) -> None:
     assert_mobile_flat_markdown(message)
 
 
+@pytest.mark.parametrize("price_fields", [
+    {"sell_limit": 0.83}, {}, {"sell_limit": None}, {"sell_limit": 0},
+    {"sell_limit": "bad"}, {"sell_limit": float("nan")},
+])
+def test_csp_premium_uses_only_sealed_sell_limit(price_fields) -> None:
+    brief = _brief()
+    row = brief["candidates"]["sell_put"][0]
+    row["metrics"] = {"bid": 0.76, "ask": 0.88, "mid": 0.82, "net_income": 62,
+                      "period_net_return_on_cash_basis": 0.0062, **price_fields}
+    brief["candidates"] = {"sell_put": [row]}
+    original = deepcopy(brief)
+    premium = "$0.83" if price_fields.get("sell_limit") == 0.83 else "—"
+
+    view = build_daily_brief_user_view(brief)["candidates"][0]
+    assert view["income_card"] == f"{premium} / $62.00"
+    assert view["metric_fields"]["quote"] == f"权利金 {premium} · 中点 $0.82"
+    for render in (render_full_brief, render_fixed_report, render_fixed_report_card_markdown,
+                   render_fixed_report_text, render_query_brief):
+        message = render(brief)
+        assert f"权利金 {premium} · 中点 $0.82" in message
+        assert "预计净收入 $62.00" in message
+        assert "持有期净收益 0.6%" in message
+        assert "权利金 $0.82" not in message
+    assert brief == original
+
+
+def test_csp_without_limit_or_mid_keeps_bid_ask_as_market_quote() -> None:
+    brief = _brief()
+    row = brief["candidates"]["sell_put"][0]
+    row["metrics"] = {"bid": 0.76, "ask": 0.88, "net_income": 62}
+    brief["candidates"] = {"sell_put": [row]}
+
+    view = build_daily_brief_user_view(brief)["candidates"][0]
+    assert view["metric_fields"]["quote"] == "权利金 — · Bid/Ask $0.76/$0.88"
+    assert view["income_card"] == "— / $62.00"
+
+
 def test_fixed_report_renders_wheel_after_covered_call() -> None:
     brief = _brief()
     brief["wheel_batches"] = [
@@ -2313,7 +2350,7 @@ def test_fixed_report_card_renders_candidate_paragraphs_and_actionable_position_
     assert "### 策略候选" not in message
     assert "**MSFT｜CSP｜08-21 $400 Put（策略排序 1）**" in message
     assert "**NVDA｜CSP｜08-21 $100 Put（策略排序 2）**" in message
-    assert "**预计净收入 $480.00**\n权利金 $5.25 · 最多 2 手" in message
+    assert "**预计净收入 $480.00**\n权利金 — · 中点 $5.25 · 最多 2 手" in message
     assert "32 天 · Delta -0.24 · 门槛年化 18.1%" in message
     assert "## CC" in message
     assert "**AAPL｜CC｜08-21 $250 Call（策略排序 1）**" in message
@@ -2812,7 +2849,8 @@ def test_candidate_blocks_group_raw_metrics_and_preserve_zero_unknown(family, ze
     assert ("0 天" if zero else "32 天") in candidate
     assert "门槛年化 " in candidate
     quote = next(line for line in lines if line.startswith("权利金 "))
-    assert ("权利金 $0.00" if zero else "权利金 $5.25") in quote
+    expected = "权利金 — · 中点 " if family == "sell_put" else "权利金 "
+    assert expected + ("$0.00" if zero else "$5.25") in quote
     assert quote.endswith("最多 0 手" if zero else "最多手数暂不可用")
     assert "Position Sizing：当前 暂不可用\n指派后 暂不可用\n再卖 1 张指派后 暂不可用" in candidate
     text = render_fixed_report_text(brief)

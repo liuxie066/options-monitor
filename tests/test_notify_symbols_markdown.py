@@ -196,18 +196,18 @@ def test_notify_symbols_markdown_put_layout() -> None:
     alerts = """# Symbols Alerts
 
 ## 高优先级
-- [腾讯](0700.HK) | sell_put | 2026-04-29 460P | 年化 17.21% | 净收入 557.00 | DTE 26 | Strike 460 | 中性 | ccy HKD | ask 5.860 | bid 5.580 | mid 5.720 | delta -0.23 | cash_req_cny ¥110,720 | 通过准入后，收益/风险组合较强，值得优先看。
+- [腾讯](0700.HK) | sell_put | 2026-04-29 460P | 年化 17.21% | 净收入 557.00 | DTE 26 | Strike 460 | 中性 | ccy HKD | ask 5.860 | bid 5.580 | mid 5.720 | sell_limit 5.730 | delta -0.23 | cash_req_cny ¥110,720 | 通过准入后，收益/风险组合较强，值得优先看。
 """
     out = _render_legacy("", alerts, account_label="LX")
 
     expected = """CSP
 
 **[lx] 腾讯｜CSP｜2026-04-29 460P**
-收益｜权利金=5.720 (HKD) | 年化 17.21% | 净收 557
+收益｜权利金=5.730 (HKD) | 年化 17.21% | 净收 557
 合约｜行权价=460 | 数量=1张(默认) | DTE=26
 风控｜风险=中性 | delta=-0.23 | IV=暂不可用
 资金｜保证金占用=¥110,720 (CNY)
-操作｜建议挂单=5.720
+操作｜建议挂单=5.730
 备注｜通过准入后，收益/风险组合较强，值得优先看。
 """
     assert out == expected

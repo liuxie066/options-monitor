@@ -2103,6 +2103,7 @@ def _candidate_metrics(row: Mapping[str, Any], *, rank: int) -> dict[str, Any]:
         "portfolio_risk_warnings",
         "spot",
         "mid",
+        "sell_limit",
         "bid",
         "ask",
         "delta",
