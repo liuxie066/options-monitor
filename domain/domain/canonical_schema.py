@@ -107,6 +107,8 @@ def normalize_processor_row(raw: dict[str, Any] | Any) -> dict[str, Any]:
     for key in ("market", "account", "source", "run_id"):
         if key in src:
             out[key] = src.get(key)
+    if strategy == "sell_put":
+        out["sell_limit"] = src.get("sell_limit")
     return validate_canonical_payload(out, kind=SCHEMA_KIND_PROCESSOR_OUTPUT)
 
 
