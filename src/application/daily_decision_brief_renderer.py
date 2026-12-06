@@ -2176,7 +2176,17 @@ def _candidate_metric_fields(
     mid = _number(values.get("mid"))
     bid = _number(values.get("bid"))
     ask = _number(values.get("ask"))
-    if mid is not None:
+    if family == "sell_put":
+        sell_limit = _number(values.get("sell_limit"))
+        premium = _money(sell_limit, market=market) if sell_limit is not None and sell_limit > 0 else "—"
+        fields["quote"] = f"权利金 {premium}"
+        if mid is not None:
+            fields["quote"] += f" · 中点 {_money(mid, market=market)}"
+        elif bid is not None or ask is not None:
+            bid_text = _money(bid, market=market) if bid is not None else "-"
+            ask_text = _money(ask, market=market) if ask is not None else "-"
+            fields["quote"] += f" · Bid/Ask {bid_text}/{ask_text}"
+    elif mid is not None:
         fields["quote"] = f"权利金 {_money(mid, market=market)}"
     elif bid is not None or ask is not None:
         bid_text = _money(bid, market=market) if bid is not None else "-"
@@ -2307,7 +2317,10 @@ def _regular_candidate_card_fields(
     mid = _number(metrics.get("mid"))
     bid = _number(metrics.get("bid"))
     ask = _number(metrics.get("ask"))
-    if mid is not None:
+    if family == "sell_put":
+        sell_limit = _number(metrics.get("sell_limit"))
+        premium = _money(sell_limit, market=market) if sell_limit is not None and sell_limit > 0 else "—"
+    elif mid is not None:
         premium = _money(mid, market=market)
     elif bid is not None or ask is not None:
         bid_text = _money(bid, market=market) if bid is not None else "—"

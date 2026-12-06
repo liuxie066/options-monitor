@@ -864,6 +864,36 @@ def test_brief_preserves_candidate_range_provenance_through_normalization(tmp_pa
     assert candidate["rank"] == 1
 
 
+@pytest.mark.parametrize("price_fields", [{"sell_limit": 0.83}, {}])
+def test_csp_brief_preserves_sealed_limit_and_market_mid(tmp_path, price_fields) -> None:
+    from tests.candidate_evidence_helpers import seal_opening_candidate_fixture
+    from src.application.daily_decision_brief_renderer import render_fixed_report_card_markdown
+
+    _write_labeled_put_candidates(tmp_path)
+    row = {**_put_row(), "bid": 0.76, "ask": 0.88, "mid": 0.82,
+           "net_income": 62, "period_net_return_on_cash_basis": 0.0062, **price_fields}
+    seal_opening_candidate_fixture(tmp_path, run_id="run-1", accepted_rows=[row])
+
+    brief = _assemble(tmp_path)
+
+    candidate = brief["candidates"]["sell_put"][0]
+    representative = next(item["representative"] for item in brief["candidate_index"]
+                          if item["strategy_family"] == "sell_put")
+    action = next(item for item in brief["actions"] if item["strategy_family"] == "sell_put")
+    for projection in (candidate, representative, action):
+        metrics = projection["metrics"]
+        assert metrics["mid"] == 0.82
+        assert metrics.get("sell_limit") == price_fields.get("sell_limit")
+        assert metrics["net_income"] == 62
+        assert metrics["period_net_return_on_cash_basis"] == 0.0062
+    rendered = render_fixed_report_card_markdown(brief)
+    expected = "$0.83" if price_fields else "—"
+    assert f"权利金 {expected} · 中点 $0.82" in rendered
+    assert "预计净收入 $62.00" in rendered
+    assert "持有期净收益 0.6%" in rendered
+    assert "权利金 $0.82" not in rendered
+
+
 def test_wheel_batch_and_candidate_preserve_final_range_provenance(monkeypatch) -> None:
     from src.application import daily_decision_brief_service as service
 
