@@ -8,6 +8,7 @@ import json
 import math
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from domain.domain.symbol_identity import canonical_symbol
 from src.application.agent_tool_contracts import AgentToolError
@@ -19,7 +20,7 @@ from src.application.reports.prices import (
 
 
 from src.application.reports.strike_metrics import (
-    DIRECTIONS, RULES, assess_boundary, collect_candidate_evidence,
+    DIRECTIONS, RULES, _timestamp, assess_boundary, collect_candidate_evidence,
     load_candidate_evidence, report_conclusion, summarize_rejections,
 )
 
@@ -31,6 +32,7 @@ _MARKET_FILES: tuple[tuple[str, str], ...] = (("HK", "user.hk.json"), ("US", "us
 @dataclass(frozen=True)
 class ConfigReviewResult:
     markdown: str
+    detail_markdown: str
     payload: dict[str, Any]
     summary: dict[str, Any]
     evidence: dict[str, Any]
@@ -63,6 +65,7 @@ def build_config_review(
         markets=[item["market"] for item in markets],
         now=generated_at,
     )
+    config_data_gaps = list(data_gaps)
     data_gaps.extend(snapshot.data_gaps)
     market_payloads: list[dict[str, Any]] = []
     all_rows: list[dict[str, Any]] = []
@@ -87,7 +90,7 @@ def build_config_review(
     assessments = _assess_boundaries(all_rows, evidence=evidence, now=generated_at)
     conclusion = report_conclusion(assessments, data_gaps)
     summary = _summary(all_rows, snapshot=snapshot, data_gaps=data_gaps)
-    summary.update(conclusion=conclusion["state"], strike_rejection_coverage=rejections["coverage"])
+    summary.update(conclusion=conclusion["state"], strike_rejection_coverage=rejections["coverage"], period=evidence["period"])
     payload = {
         "period": evidence["period"], "conclusion": conclusion, "rules": dict(RULES),
         "strike_rejections": rejections, "boundary_assessments": assessments,
@@ -98,6 +101,8 @@ def build_config_review(
         "config_files": config_files,
         "price_runs": snapshot.runs,
         "price_diagnostics": list(snapshot.diagnostics),
+        "config_data_gaps": config_data_gaps,
+        "price_data_gaps": list(snapshot.data_gaps),
         "system_config": system_config,
         "price_source": snapshot.source,
         "price_observed_at_utc": snapshot.observed_at_utc,
@@ -115,8 +120,9 @@ def build_config_review(
         summary=summary,
         data_gaps=data_gaps,
     )
-    markdown = _render_review_sections(payload) + "\n" + markdown.partition("\n")[2].lstrip()
-    return ConfigReviewResult(markdown=markdown, payload=payload, summary=summary, evidence=evidence)
+    detail = _render_review_sections(payload) + "\n" + markdown.partition("\n")[2].lstrip()
+    return ConfigReviewResult(markdown=_render_short(payload), detail_markdown=detail,
+                              payload=payload, summary=summary, evidence=evidence)
 
 
 def _load_runtime_market_configs(
@@ -377,6 +383,8 @@ def _distance_entries(
             binding = "config_bound" if price > value else "spot_bound"
         elif side_name == "sell_call" and boundary_key == "min_strike":
             binding = "config_bound" if price < value else "spot_bound"
+        if side.get("enabled") is False:
+            binding = None
         entries.append(_distance_entry(
             path=f"{side_name}.{boundary_key}",
             label=f"{label_prefix}",
@@ -416,6 +424,85 @@ def _assess_boundaries(rows: list[dict[str, Any]], *, evidence: dict[str, Any], 
     return assessments
 
 
+def _render_short(payload: dict[str, Any]) -> str:
+    zone = ZoneInfo("Asia/Shanghai")
+
+    def local(value: str, fmt: str = "%m/%d %H:%M") -> str:
+        return _timestamp(value).astimezone(zone).strftime(fmt)
+
+    period = payload["period"]
+    times = []
+    for market in payload["markets"]:
+        stamps = set()
+        unknown = False
+        for row in market["symbols"]:
+            if row.get("price"):
+                try:
+                    stamps.add(_timestamp(row["price"].get("observed_at_utc")))
+                except (ValueError, TypeError):
+                    unknown = True
+        ordered = sorted(stamps)
+        label = "时间未知" if not ordered else local(ordered[0].isoformat())
+        if ordered and local(ordered[-1].isoformat()) != label:
+            label += "～" + local(ordered[-1].isoformat())
+        if ordered and unknown:
+            label += "（部分时间未知）"
+        times.append(f"{market['market']} {label}")
+    state = payload["conclusion"]["state"]
+    explanation = {"观察": "现有证据不足以支持调参，不给目标价。", "无需调整": "全部启用边界的数据和样本合格，未形成调整信号。",
+                   "建议调整": "部分边界达到人工复核门槛，请结合策略意图判断，不给目标价。"}[state]
+    window_label = "（完整自然周，右端不含）" if period["complete_week"] else " 截断（未完整周，右端不含）"
+    lines = [f"# 周度配置清单报告｜{local(payload['generated_at_utc'], '%Y-%m-%d')}",
+             f"观察期（北京时间）：{local(period['start_utc'])}～{local(period['end_utc'])}{window_label}",
+             "现价（北京时间）：" + " / ".join(times), "", f"**结论：{state}** {explanation}", ""]
+    items = []
+    different = []
+    active = [row for row in payload["boundary_assessments"] if row["enabled"]]
+    for row in active:
+        name = f"{row['market']} {row['symbol']} {'卖Put' if row['path'].startswith('sell_put') else '卖Call'}{'上限' if row['path'].endswith('max_strike') else '下限'} {_fmt_number(row['value'])}"
+        context = (f"（现价 {_fmt_number(row['price']['value'])}，{row['distance_pct']:+.1f}%）"
+                   if row["price"] and row["distance_pct"] is not None else "")
+        if row["conclusion"] == "建议调整":
+            items.append((0, f"{name}{context}：已达到复核条件，请确认该边界是否仍符合策略意图；不自动修改。"))
+        elif row["pressure_pct"] is not None and row["pressure_pct"] >= RULES["recommend_pressure_pct"]:
+            if row["zero_comparable_reason"] == "pre_policy_ineligible_only":
+                side = "卖Put" if row["path"].startswith("sell_put") else "卖Call"
+                items.append((1, f"{name}{context}：观察期内无可评估候选，请确认是否仍保留{side}意图。"))
+            elif row["R"] > 1 and row["C"] and row["rejection_rate_pct"] >= RULES["unchanged_rejection_rate_pct"]:
+                intent = "买入/卖Put上限" if row["path"] == "sell_put.max_strike" else "策略边界"
+                items.append((2, f"{name}{context}：多次触及边界被拒，尚未达调整门槛。请确认是否仍愿以 {_fmt_number(row['value'])} 作为{intent}。现有数据不足以直接给新数值。"))
+            elif row["path"] == "sell_call.min_strike" and row["zero_comparable_reason"] == "effective_policy_differs_from_config":
+                if min(row["observed_policy_values"]) > row["value"]:
+                    different.append(row["symbol"])
+    lines.extend(f"{i}. {text}" for i, (_, text) in enumerate(sorted(items, key=lambda item: item[0])[:3], 1))
+    if different:
+        selected = "、".join(different[:2])
+        if len(different) > 2:
+            selected += f"等 {len(different)} 标的"
+        lines.extend(["", f"**暂不据此调整**：{selected} 卖Call观察期内实际生效下限高于当前配置。"])
+    notes = []
+    missing = [row["symbol"] for market in payload["markets"] for row in market["symbols"] if not row.get("price")]
+    if missing:
+        notes.append("、".join(missing) + " 缺现价")
+    if payload["price_data_gaps"] or payload["price_diagnostics"]:
+        notes.append("部分行情不完整")
+    if payload["config_data_gaps"]:
+        notes.append("部分配置缺失")
+    coverage = payload["strike_rejections"]["coverage"]
+    if coverage != "complete":
+        notes.append("历史记录缺失" if coverage == "unavailable" else "部分历史记录不完整")
+    footer = ["**数据提示**：" + "；".join(notes) + "。"] if notes else []
+    if payload["summary"]["disabled_boundaries"]:
+        disabled = [f"{entry.split()[1]} {'卖Put' if entry.split()[2] == 'sell_put' else '卖Call'}"
+                    for entry in payload["summary"]["disabled_boundaries"]]
+        footer.append("停用项（" + "、".join(disabled) + "）未计入。")
+    footer.append("完整数字与清单见 detail.md。")
+    # Add separators only between nonempty blocks.
+    while lines and not lines[-1]:
+        lines.pop()
+    return "\n".join(lines + ["", "".join(footer)]).rstrip() + "\n"
+
+
 def _render_review_sections(payload: dict[str, Any]) -> str:
     conclusion, metric = payload["conclusion"], payload["strike_rejections"]
     coverage_text = {"complete": "已留存快照完整可判读", "partial": "部分数据", "unavailable": "该期无数据"}
@@ -445,11 +532,29 @@ def _render_review_sections(payload: dict[str, Any]) -> str:
                   "| --- | --- | ---: | ---: | ---: | ---: | ---: | --- |"])
     for row in payload["boundary_assessments"]:
         price = row["price"]
-        distance = f"{row['distance_pct']:+.2f}%" if row["distance_pct"] is not None else "无数据"
-        pressure = f"{row['pressure_pct']:+.2f}%" if row["pressure_pct"] is not None else "无数据"
+        distance = f"{row['distance_pct']:+.2f}%" if row["enabled"] and row["distance_pct"] is not None else "—"
+        pressure = f"{row['pressure_pct']:+.2f}%" if row["enabled"] and row["pressure_pct"] is not None else "—"
         lines.append(f"| {row['market']} {row['symbol']} | {row['path']} | {_fmt_number(row['value'])} | "
                      f"{_fmt_number(price['value']) if price else '无数据'} | {distance} | {pressure} | "
-                     f"{row['R']}/{row['N']} | {row['conclusion']}：{row['reason']} |")
+                     f"{row['R']}/{row['N']} | {row['conclusion'] if row['enabled'] else '停用'}：{row['reason']} |")
+    lines.extend(["", "### 边界观测事实", ""])
+    for row in payload["boundary_assessments"]:
+        values = "、".join(_fmt_number(value) for value in row["observed_policy_values"]) or "无可用观测"
+        zero = {None: "不适用（有同值样本）", "evidence_unavailable": "证据缺失",
+                "scope_coverage_partial": "该策略范围部分覆盖", "no_scope_observations": "无该策略范围观测",
+                "pre_policy_ineligible_only": "候选均在策略前淘汰",
+                "effective_policy_differs_from_config": "生效边界与当前配置不同",
+                "policy_input_missing": "策略边界输入缺失"}[row["zero_comparable_reason"]]
+
+        def reasons(items: list[dict[str, Any]]) -> str:
+            return "、".join(f"{item['reason']}（{item['count']}次）" for item in items) or "无"
+
+        lines.append(f"- {row['market']} {row['symbol']} {row['path']}：范围观测 {row['scope_observation_count']} 次；"
+                     f"策略前淘汰 {row['pre_policy_ineligible_count']} 次；生效值：{values}；"
+                     f"纯边界拒绝 {row['C']}/{row['N']}（{row['unique_contracts']}合约/{row['rejection_dates']}天）；"
+                     f"无同值样本原因：{zero}；同值拒绝共现：{reasons(row['top_co_reject_reasons'])}；"
+                     f"同值未通过风控：{reasons(row['top_scope_non_strike_reject_reasons'])}；"
+                     f"候选评估通过观测次数 {row['accepted_observation_count']}（含重复扫描，非独立交易机会/订单）。")
     lines.extend(["", "## 附录：数据与判定方法", "", "价格来源与采集时点："])
     seen = set()
     for row in payload["boundary_assessments"]:
@@ -458,6 +563,7 @@ def _render_review_sections(payload: dict[str, Any]) -> str:
         seen.add((row["market"], row["symbol"]))
         price = row["price"] or {}
         lines.append(f"- {row['market']} {row['symbol']}：{price.get('source', '无数据')}；{price.get('observed_at_utc') or '时点未知'}")
+    lines.extend(f"- 扫描诊断：{item}" for item in payload["price_diagnostics"])
     lines.extend(["", "判定门槛：至少30次可比决策、3个日期且证据完整、价格不超过96小时。建议人工复核须压力≥15%、"
                   "仅因strike拒绝≥20次且占比≥30%、至少5个合约和3个拒绝日期；无需调整须压力≤5%、拒绝率<10%；其余观察。",
                   "仅比较与当前边界相同的历史记录；调整边界不保证候选通过。", "",
@@ -475,8 +581,8 @@ def _summary(
     for row in rows:
         market_counts[row["market"]] = market_counts.get(row["market"], 0) + 1
     price_rows = [row for row in rows if row.get("price")]
-    put_cap = [row for row in rows if (row["strategies"]["sell_put"].get("max_strike")) is not None]
-    call_floor = [row for row in rows if (row["strategies"]["sell_call"].get("min_strike")) is not None]
+    put_cap = [row for row in rows if (row["strategies"]["sell_put"].get("max_strike")) is not None and row["strategies"]["sell_put"].get("enabled") is not False]
+    call_floor = [row for row in rows if (row["strategies"]["sell_call"].get("min_strike")) is not None and row["strategies"]["sell_call"].get("enabled") is not False]
     put_config_bound = [
         row["symbol"]
         for row in price_rows
@@ -514,6 +620,10 @@ def _summary(
         "put_spot_bound": put_spot_bound,
         "call_config_bound": call_config_bound,
         "call_spot_bound": call_spot_bound,
+        "disabled_boundaries": [f"{row['market']} {row['symbol']} {side}"
+                                for row in rows for side in ("sell_put", "sell_call")
+                                if row["strategies"][side].get("enabled") is False
+                                and any((row["strategies"][side].get(key) or 0) > 0 for key in ("min_strike", "max_strike"))],
         "data_gaps": list(data_gaps),
     }
 
@@ -533,7 +643,7 @@ def _render_markdown(
         "# 周度配置清单报告",
         "",
         f"- 生成时间：{_iso(generated_at)}",
-        "- 清单范围：用户配置中的行权价边界与本次现价；上方指标A列出上一完整周的边界拒绝观测与数据覆盖。",
+        f"- 清单范围：用户配置中的行权价边界与本次现价；指标A周期见上方统计周期（{summary['period']['label']}）。",
         "- 距离定义：(现价 − 边界) ÷ 边界 × 100%；正数表示现价高于边界，负数表示现价低于边界。",
         "",
         "## 数据来源",
@@ -578,11 +688,18 @@ def _render_markdown(
         for row in market["symbols"]:
             lines.append(_table_row(row))
         lines.append("")
-        lines.append("### 明细")
-        lines.append("")
         for row in market["symbols"]:
-            lines.extend(_detail_lines(row))
-            lines.append("")
+            parts = []
+            for label, side_name in (("卖Put", "sell_put"), ("卖Call", "sell_call")):
+                side = row["strategies"][side_name]
+                if not side.get("configured"):
+                    parts.append(f"{label}：未配置")
+                    continue
+                bounds = "；".join(f"{bound} {_fmt_number(side[field])}" if side.get(field) is not None
+                                  else f"{bound}未设置" for bound, field in (("下限", "min_strike"), ("上限", "max_strike")))
+                parts.append(f"{label}（{_state_text(side)}）：{bounds}；DTE {_dte_label(side)}")
+            lines.append(f"- {row['symbol']}：" + "；".join(parts))
+        lines.append("")
     return "\n".join(lines).rstrip() + "\n"
 
 
@@ -597,9 +714,9 @@ def _table_row(row: dict[str, Any]) -> str:
             row["symbol"],
             f"{price['value']:.2f}" if price else "—",
             _boundary_cell(put, "max_strike"),
-            _distance_cell(put_distance) if price else "—",
+            _distance_cell(put_distance) if price and put.get("enabled") is not False else "—",
             _boundary_cell(call, "min_strike"),
-            _distance_cell(call_distance) if price else "—",
+            _distance_cell(call_distance) if price and call.get("enabled") is not False else "—",
         ]
     ) + " |"
 
@@ -611,17 +728,6 @@ def _boundary_cell(side: dict[str, Any], key: str) -> str:
         return "停用"
     value = side.get(key)
     return _fmt_number(value) if value is not None else "未设置"
-
-
-def _enabled_cell(section: dict[str, Any]) -> str:
-    if not section.get("configured"):
-        return "未配置"
-    enabled = section.get("enabled")
-    if enabled is True:
-        return "启用"
-    if enabled is False:
-        return "停用"
-    return "未声明"
 
 
 def _distance_for(row: dict[str, Any], path: str) -> dict[str, Any] | None:
@@ -638,32 +744,6 @@ def _distance_cell(item: dict[str, Any] | None) -> str:
     if relation == "below":
         return f"低于 {pct:.1f}%"
     return "持平"
-
-
-def _detail_lines(row: dict[str, Any]) -> list[str]:
-    lines = [f"#### {row['symbol']}"]
-    use = "、".join(row.get("use") or []) or "未声明"
-    lines.append(f"- 策略模板：{use}")
-    price = row.get("price")
-    if price:
-        observed = price.get("observed_at_utc") or "时间未知"
-        lines.append(f"- 现价：{price['value']:.2f}（{price.get('source')}，观察于 {observed}）")
-    else:
-        lines.append("- 现价：不可用（所选扫描缺少可用行情，或显式价格输入无此标的）")
-    for label, side_name, side in (
-        ("卖出看跌", "sell_put", row["strategies"]["sell_put"]),
-        ("卖出看涨", "sell_call", row["strategies"]["sell_call"]),
-    ):
-        if not side.get("configured"):
-            lines.append(f"- {label}：未配置")
-            continue
-        parts = [
-            _boundary_text(row, f"{side_name}.min_strike", "下限", side.get("min_strike")),
-            _boundary_text(row, f"{side_name}.max_strike", "上限", side.get("max_strike")),
-            f"DTE {_dte_label(side)}",
-        ]
-        lines.append(f"- {label}（{_state_text(side)}）：" + "；".join(parts))
-    return lines
 
 
 def _state_text(section: dict[str, Any]) -> str:
@@ -683,22 +763,6 @@ def _dte_label(section: dict[str, Any]) -> str:
     text = _dte_text(section.get("min_dte"), section.get("max_dte"))
     if section.get("dte_source") == "market_default":
         text += "（继承）"
-    return text
-
-
-def _boundary_text(row: dict[str, Any], path: str, label: str, value: float | None) -> str:
-    if value is None:
-        return f"{label}未设置"
-    text = f"{label} {_fmt_number(value)}"
-    item = _distance_for(row, path)
-    if item is not None:
-        text += f"（{_distance_cell(item)}"
-        binding = item.get("binding")
-        if binding == "config_bound":
-            text += "；配置边界生效"
-        elif binding == "spot_bound":
-            text += "；现价成为实际边界"
-        text += "）"
     return text
 
 

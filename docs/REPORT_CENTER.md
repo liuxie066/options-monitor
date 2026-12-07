@@ -59,7 +59,8 @@ om report schedule [--format text|json]
 ```
 <runtime_root>/reports/<report_id>/<run_id>/
   run.json
-  report.md
+  report.md               # 手机短正文，默认查看与投递
+  detail.md               # config_review 完整明细
   report.json
   candidate_evidence.json  # config_review 的本次候选证据投影
 ```
@@ -99,9 +100,9 @@ om report schedule [--format text|json]
 
 ## 周度配置结论与候选证据
 
-`config_review.v2` 先显示 **建议调整 / 观察 / 无需调整**，再列 A、B 和配置清单。指标 owner 是 `src/application/reports/strike_metrics.py`；配置继承、价格选择、渲染和落盘仍使用原报告 owner。[完整定义与取舍](WEEKLY_CONFIG_REVIEW_COMPLETION_DESIGN.md)。
+`config_review.v2` 的 `report.md` 显示三态结论与最多三项人工复核事项，不含宽表。`detail.md` 保留指标 A/B、边界观测事实、停用状态、配置清单、扫描诊断和逐标的价格时点；飞书仅投递 `report.md`。默认查看短正文，完整明细用 `om report show config_review <run_id> --artifact detail.md`。指标 owner 是 `src/application/reports/strike_metrics.py`；配置继承、价格选择、渲染和落盘仍使用原报告 owner。[完整定义与取舍](WEEKLY_CONFIG_REVIEW_COMPLETION_DESIGN.md)。
 
-- A 读取 `output_runs/<run_id>/accounts/<account>/state/opening_candidate_snapshot.json`，按封存时间选取 **Asia/Shanghai 上一完整自然周**（周一 00:00 含，到下周一 00:00 不含）。只消费封存决定，不重跑策略。显式 `--candidate-evidence-file` 使用该文件独立的数据集，不与本机记录混合。
+- A 读取 `output_runs/<run_id>/accounts/<account>/state/opening_candidate_snapshot.json`，按封存时间选取 **Asia/Shanghai 本周一 00:00 至固定实际截断时点 as_of**（左闭右开，未完整周）；仅精确周一 00:00:00 回退上一完整自然周。只消费封存决定，不重跑策略。显式 `--candidate-evidence-file` 使用该文件独立的数据集及自身截断窗口，不与本机记录混合。同周较早导出可回放，报告与运行摘要共享该截断时点；导出时间须不早于截断且不晚于生成时间，可选周期元信息须自洽。跨周一零点旧窗口严格拒收。
 - 四种方向码为 `put_strike_below_min`、`put_strike_above_max`、`call_strike_below_min`、`call_strike_above_max`。同一观测同一方向去重，总量取观测并集。观测身份是 run/account/market/candidate；不同 tick 或账户重复扫描仍是不同观测，不是独立交易机会。
 - A 展示市场、标的、方向、独立合约和日期；另按当前配置的同值边界统计。策略的有效阈值也可能来自价格窗口或成本，“同值”不能证明用户配置是唯一原因。
 - 新快照的可选哈希字段 `strike_boundary_reason_codes_version: 1` 声明方向码能力。无能力标记、遗留 `hard_strike`、失败/未知 scope、缺失或不兼容文件不能证明零；未知计数为 `null`，正文写“该期无数据”或部分覆盖。无标记且没有方向码的文件提前记录为不支持，不计入已验证观测；无标记但有方向码的文件仍走原 loader，合格时保留部分观测。所有被采纳记录继续验证原始快照及依赖。只有完整、有标记的数据能报告真实 0。覆盖仅指留存记录，不证明每个历史 tick 都已保留。
@@ -116,6 +117,10 @@ om report schedule [--format text|json]
 | 观察 | 其余情形，包括数据不足、不可比较或边界停用 |
 
 任一启用边界达到建议条件，报告为“建议调整”；全部启用边界均合格且无数据缺口才是“无需调整”；其余为“观察”。停用边界展示但不驱动整体结论。阈值比较使用未四舍五入的值。
+
+停用边界不进入启用配置/生效统计与短正文决策区，仅保留停用注记与明细。通过计数均指候选评估通过观测次数（含重复扫描，非独立交易机会/订单）。`N=0` 区分证据不可用、受影响 scope 部分覆盖、无观测、策略前全淘汰、生效值不同与输入缺失，不据此推断调参可解决。
+
+运维边界：周日 20:00 调度保留；systemd 跨周一零点补跑会进入新周，旧证据文件不能沿用。遗留周一 08:00 launchd 入口只覆盖当周八小时，样本可能接近空窗口。报告明确显示实际截断与未完整周，不修改调度配置。
 
 ## 配置与价格来源（`config_review`）
 

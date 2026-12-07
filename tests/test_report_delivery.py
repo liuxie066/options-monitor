@@ -253,7 +253,9 @@ def test_report_run_delivers_and_records_manifest(
     assert main(_run_args(tmp_path)) == 0
     payload = json.loads(capsys.readouterr().out)
     assert len(messages) == 1
-    assert messages[0].index("**结论：观察**") < messages[0].index("## 行权价边界筛选")
+    assert messages[0] == (Path(payload["run_dir"]) / "report.md").read_text()
+    assert "## 行权价边界筛选" not in messages[0]
+    assert (Path(payload["run_dir"]) / "detail.md").is_file()
     assert payload["delivery"]["status"] == "delivered"
     assert payload["delivery"]["message_id"] == "om_message_1"
     run_dir = Path(payload["run_dir"])
@@ -344,3 +346,33 @@ def test_report_run_delivery_failure_text_mode_keeps_report_and_exits_nonzero(
     assert "运行成功" in captured.out
     assert "feishu_app 投递失败" in captured.out
 
+
+
+def test_sample_delivery_sends_only_readable_short_body(tmp_path, monkeypatch, capsys):
+    import runpy
+    from src.interfaces.cli.main import main
+
+    # Reuse the small offline sample without any broker or network collection.
+    helpers = runpy.run_path(str(Path(__file__).with_name("test_config_review_report.py")))
+    sample_root = tmp_path / "sample"
+    sample_root.mkdir()
+    sample = helpers["_sanitized_weekly_sample"](sample_root, monkeypatch)
+    monkeypatch.setattr("src.application.reports.runner.build_config_review", lambda **kwargs: sample)
+    monkeypatch.setattr("src.application.reports.delivery.channel_plugin_installed", lambda channel: True)
+    monkeypatch.setattr("src.application.reports.delivery.resolve_feishu_bot_config", lambda: _bot())
+    messages = []
+
+    def send(**kwargs):
+        messages.append(kwargs["message"])
+        return _feishu_success(**kwargs)
+
+    monkeypatch.setattr("src.application.reports.delivery.send_feishu_app_message", send)
+    assert main(_run_args(tmp_path)) == 0
+    receipt = json.loads(capsys.readouterr().out)
+    run_dir = Path(receipt["run_dir"])
+    assert messages == [sample.markdown] == [(run_dir / "report.md").read_text()]
+    helpers["assert_short_language"](messages[0])
+    assert helpers["visible_chars"](messages[0]) <= 500
+    assert (run_dir / "detail.md").read_text() == sample.detail_markdown
+    for phrase in ["20/30", "186.46", "含重复扫描，非独立交易机会/订单"]:
+        assert phrase in sample.detail_markdown and phrase not in messages[0]

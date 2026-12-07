@@ -174,7 +174,7 @@ def _clean_call_evidence(market_symbols: tuple[tuple[str, str], ...]) -> dict[st
                 "account": "fixture",
                 "market": market,
                 "scan_mode": "standard",
-                "sealed_at_utc": f"2026-11-0{day + 2}T04:00:00Z",
+                "sealed_at_utc": f"2026-11-{day + 9:02d}T04:00:00Z",
                 "content_sha256": str(day) * 64,
                 "source_path": f"fixture/{market}/{day}",
                 "strike_boundary_reason_codes_version": 1,
@@ -187,8 +187,8 @@ def _clean_call_evidence(market_symbols: tuple[tuple[str, str], ...]) -> dict[st
         "period": {
             "timezone": "Asia/Shanghai",
             "label": "2026-11-02..2026-11-08",
-            "start_utc": "2026-11-01T16:00:00Z",
-            "end_utc": "2026-11-08T16:00:00Z",
+            "start_utc": "2026-11-08T16:00:00Z",
+            "end_utc": NOW.isoformat().replace("+00:00", "Z"),
         },
         "exported_at_utc": NOW.isoformat(),
         "source": {"fixture": True},
@@ -277,7 +277,7 @@ def test_report_cli_persists_observe_and_gap_after_newer_scan_json_parse_failure
     run_dir = Path(receipt["run_dir"])
     assert run_dir.parent == tmp_path / "reports" / "config_review"
     payload = json.loads((run_dir / "report.json").read_text(encoding="utf-8"))
-    markdown = (run_dir / "report.md").read_text(encoding="utf-8")
+    markdown = (run_dir / "detail.md").read_text(encoding="utf-8")
     stored_receipt = json.loads((run_dir / "run.json").read_text(encoding="utf-8"))
     assert stored_receipt["status"] == "succeeded"
     assert stored_receipt["delivery"]["status"] == "skipped"

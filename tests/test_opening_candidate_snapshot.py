@@ -1760,7 +1760,7 @@ def test_weekly_report_uses_real_sealed_rejects_and_dependency_validation(tmp_pa
     _seal_snapshot(tmp_path, run_id="weekly", scan_statuses=[_scan_status("NVDA", "put", "completed")],
                    final_candidates={"put": []},
                    candidate_evaluations={"put": [{"normalized_input": candidate, "opening_decision": decision}]})
-    now = datetime(2026, 8, 10, 4, tzinfo=timezone.utc)
+    now = datetime(2026, 8, 9, 12, tzinfo=timezone.utc)
     def forbidden(*_args, **_kwargs):
         pytest.fail("report collection re-evaluated a strategy")
     monkeypatch.setattr("src.application.opening_candidate_snapshot.evaluate_opening_candidate_policy", forbidden)
@@ -1779,7 +1779,7 @@ def test_weekly_report_uses_real_sealed_rejects_and_dependency_validation(tmp_pa
     result = build_config_review(configs_root=configs, runtime_root=tmp_path, prices_file=prices, now=now)
     assert result.payload["strike_rejections"]["observed_count"] == 1
     assert "**结论：观察**" in result.markdown
-    assert result.markdown.index("**结论：") < result.markdown.index("## 行权价边界筛选")
+    assert "## 行权价边界筛选" in result.detail_markdown
     unknown = _snapshot_path(tmp_path, "unknown-mode")
     unknown.parent.mkdir(parents=True)
     unknown.write_text(json.dumps({"sealed_at_utc": NOW.isoformat(), "scan_mode": None}))

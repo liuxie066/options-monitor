@@ -205,7 +205,8 @@ def read_run_artifact(
     if artifact_name:
         record = next((item for item in records if item.get("name") == artifact_name), None)
     else:
-        record = next((item for item in records if str(item.get("name") or "").endswith(".md")), None)
+        record = next((item for item in records if item.get("name") == "report.md"), None)
+        record = record or next((item for item in records if str(item.get("name") or "").endswith(".md")), None)
         record = record or (records[0] if records else None)
     if record is None:
         raise AgentToolError(
