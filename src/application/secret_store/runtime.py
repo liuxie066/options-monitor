@@ -17,6 +17,16 @@ from src.application.secret_store.contracts import (
 _provider_override: ContextVar[SecretProvider | None] = ContextVar("options_monitor_secret_provider", default=None)
 _default_provider: SecretProvider | None = None
 _default_lock = RLock()
+_scoped_statuses: ContextVar[dict[tuple, SecretStatus] | None] = ContextVar("secret_status_reads", default=None)
+
+
+@contextmanager
+def _secret_status_read_scope() -> Iterator[None]:
+    token = _scoped_statuses.set({})
+    try:
+        yield
+    finally:
+        _scoped_statuses.reset(token)
 
 
 def default_secret_provider() -> SecretProvider:
@@ -94,8 +104,17 @@ def resolve_secret_status(
     environ: Mapping[str, str] | None = None,
     legacy_env_name: str | None = None,
 ) -> SecretStatus:
+    statuses = _scoped_statuses.get()
+    key = None
+    if statuses is not None and provider is None and environ is not None and _provider_override.get() is None:
+        # Explicit diagnostics mappings normally create a new provider for
+        # each lookup. Reuse only metadata within the current status read.
+        key = (frozenset(environ.items()), os.environ.get("OM_SECRET_BACKEND"), logical_name, legacy_env_name)
+        cached = statuses.get(key)
+        if cached is not None:
+            return cached
     try:
-        return _provider_for(provider=provider, environ=environ).status(
+        result = _provider_for(provider=provider, environ=environ).status(
             logical_name,
             legacy_env_name=legacy_env_name,
         )
@@ -107,12 +126,15 @@ def resolve_secret_status(
         configured = bool(
             legacy_env_name and str(env.get(legacy_env_name) or "").strip()
         )
-        return SecretStatus(
+        result = SecretStatus(
             logical_name=logical_name,
             configured=configured,
             backend="unavailable",
             source="legacy_env_fallback" if configured else "missing",
         )
+    if key is not None and statuses is not None:
+        statuses[key] = result
+    return result
 
 
 __all__ = [

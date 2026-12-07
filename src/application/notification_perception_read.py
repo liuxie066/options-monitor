@@ -398,6 +398,7 @@ def _read_window(
         raise AgentToolError(code="INPUT_ERROR", message=exc.code, details={"reason": exc.code}) from None
 
     top: list[tuple[float, int, dict[str, Any]]] = []
+    retain_count = offset + max_rows + 1
     matched = malformed = 0
     stop_reason: str | None = "segments_omitted" if omitted_segments else (
         "history_before_first_segment" if first_segment_at and start < first_segment_at else None
@@ -431,11 +432,12 @@ def _read_window(
             return None
         matched += 1
         row["_source_path"] = display
-        top.append((at.timestamp(), seq, row))
+        entry = (at.timestamp(), seq, row)
         seq += 1
-        if len(top) > offset + max_rows + 1:
-            top.sort(key=lambda item: (item[0], item[1]), reverse=True)
-            top.pop()
+        if len(top) < retain_count:
+            heapq.heappush(top, entry)
+        else:
+            heapq.heappushpop(top, entry)
         return None
 
     scan = _scan_audit_sources(base=base, paths=paths, consume=consume,

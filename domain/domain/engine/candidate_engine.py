@@ -461,6 +461,26 @@ def validate_option_contract_evidence(
     allow_closed_market_reference: bool = False,
     quote_integrity_mode: Literal["v2", "legacy_v1"] = "v2",
 ) -> dict[str, Any]:
+    """Validate a standard option observation for the side being estimated."""
+    evidence, _ = _validate_option_contract_evidence(
+        raw, mode=mode, quote_side=quote_side, now_utc=now_utc,
+        max_snapshot_age_seconds=max_snapshot_age_seconds,
+        allow_closed_market_reference=allow_closed_market_reference,
+        quote_integrity_mode=quote_integrity_mode,
+    )
+    return evidence
+
+
+def _validate_option_contract_evidence(
+    raw: dict[str, Any] | Any,
+    *,
+    mode: StrategyMode | str,
+    quote_side: Literal["buy", "sell"],
+    now_utc: Any,
+    max_snapshot_age_seconds: int,
+    allow_closed_market_reference: bool,
+    quote_integrity_mode: Literal["v2", "legacy_v1"],
+) -> tuple[dict[str, Any], tuple[str, ...]]:
     """Validate a standard option observation for the side being estimated.
 
     Buybacks can use a positive ask with zero bid. The normalized sell-side
@@ -713,7 +733,7 @@ def validate_option_contract_evidence(
         "dte": return_dte,
         "strike": strike,
         "spot": spot,
-    }
+    }, diagnostic_flags
 
 
 def calculate_opening_candidate_metrics(
@@ -736,9 +756,10 @@ def calculate_opening_candidate_metrics(
     """
 
     mode_norm = normalize_strategy_mode(mode)
-    evidence = validate_opening_contract_evidence(
+    evidence, diagnostic_flags = _validate_option_contract_evidence(
         raw,
         mode=mode_norm,
+        quote_side="sell",
         now_utc=now_utc,
         max_snapshot_age_seconds=max_snapshot_age_seconds,
         allow_closed_market_reference=allow_closed_market_reference,
@@ -755,24 +776,12 @@ def calculate_opening_candidate_metrics(
     implied_volatility = _required_positive_float(raw, "implied_volatility")
     quote_diagnostic_flags: tuple[str, ...] = ()
     if quote_integrity_mode == "v2":
-        iv_integrity = evaluate_option_quote_integrity(
-            option_type=mode_norm,
-            bid=bid,
-            ask=ask,
-            strike=strike,
-            spot=spot,
-            price_tick=price_tick,
-            implied_volatility=implied_volatility,
-            market=_first_text(raw, "market") or None,
-            spot_observed_at_utc=_parse_decision_time(raw.get("spot_observed_at_utc")),
-            snapshot_received_at_utc=_parse_decision_time(raw.get("snapshot_received_at_utc")),
-            is_closed_market_reference=allow_closed_market_reference,
-            check_iv=True,
-            check_intrinsic_lower_bound=False,
-            max_sync_drift_seconds=float(max(int(max_snapshot_age_seconds), 300)),
+        quote_diagnostic_flags = tuple(
+            flag for flag in diagnostic_flags
+            if flag != "iv_evidence_anomalous"
+            and (not allow_closed_market_reference or flag != "opening_session_first_30m")
         )
-        quote_diagnostic_flags = iv_integrity.diagnostic_flags
-        if "iv_evidence_anomalous" in iv_integrity.unavailable_reasons:
+        if not OPTION_IV_MIN_CONSERVATIVE <= implied_volatility <= OPTION_IV_MAX_CONSERVATIVE:
             raise CandidateCalculationError(
                 REJECT_EVIDENCE_UNAVAILABLE,
                 "implied volatility is outside conservative admission bounds",
@@ -982,6 +991,17 @@ def opening_qualification_rejects(
     min_abs_delta: Any = None,
 ) -> list[dict[str, Any]]:
     """Shared capacity, required value and earnings-evidence invariants."""
+    return _opening_qualification_rejects(
+        row, mode=mode, min_net_premium_cny=min_net_premium_cny,
+        max_abs_delta=max_abs_delta, min_abs_delta=min_abs_delta,
+        earnings_evidence=_evaluate_earnings_policy_evidence(row),
+    )
+
+
+def _opening_qualification_rejects(
+    row: dict[str, Any], *, mode: StrategyMode | str, min_net_premium_cny: float | None,
+    max_abs_delta: Any, min_abs_delta: Any, earnings_evidence: dict[str, Any],
+) -> list[dict[str, Any]]:
     mode_norm = normalize_strategy_mode(mode)
     src = row
     rejects: list[dict[str, Any]] = []
@@ -1035,7 +1055,6 @@ def opening_qualification_rejects(
             metric_value={"field": "net_income_cny", "reason_code": "net_premium_cny_unavailable"},
             threshold=resolved_min_net_premium_cny,
         )
-    earnings_evidence = _evaluate_earnings_policy_evidence(src)
     if not earnings_evidence["ready"]:
         _reject(
             rejects,
@@ -1111,9 +1130,10 @@ def evaluate_opening_candidate_policy(
         max_spread_ratio=max_spread_ratio, apply_default_call_strike_cap=apply_default_call_strike_cap,
     )
     _append_opening_hard_constraint_rejects(rejects, mode_norm=mode_norm, dte=dte, strike=strike, bounds=opt_bounds)
-    qualification = opening_qualification_rejects(
+    earnings_evidence = _evaluate_earnings_policy_evidence(src)
+    qualification = _opening_qualification_rejects(
         src, mode=mode_norm, min_net_premium_cny=floor_bounds["min_net_premium_cny"],
-        max_abs_delta=max_abs_delta, min_abs_delta=min_abs_delta,
+        max_abs_delta=max_abs_delta, min_abs_delta=min_abs_delta, earnings_evidence=earnings_evidence,
     )
     if check_capacity:
         rejects.extend(item for item in qualification if item["reason"] in (REJECT_HARD_CAPACITY_PUT, REJECT_HARD_CAPACITY_CALL))
@@ -1123,6 +1143,7 @@ def evaluate_opening_candidate_policy(
     spread_ratio, iv_rv_ratio, iv_minus_rv = _append_opening_risk_filter_rejects(
         rejects, src=src, bounds=floor_bounds, qualification=qualification,
         require_earnings_evidence=require_earnings_evidence, reject_known_earnings=reject_known_earnings,
+        earnings_evidence=earnings_evidence,
     )
     _append_opening_concentration_rejects(
         rejects,
@@ -1241,6 +1262,7 @@ def _append_opening_return_floor_rejects(
 def _append_opening_risk_filter_rejects(
     rejects: list[dict[str, Any]], *, src: dict[str, Any], bounds: Mapping[str, float],
     qualification: Sequence[dict[str, Any]], require_earnings_evidence: bool, reject_known_earnings: bool,
+    earnings_evidence: dict[str, Any],
 ) -> tuple[float | None, float | None, float | None]:
     spread_ratio, max_spread = _first_float(src, "spread_ratio"), bounds["max_spread_ratio"]
     if spread_ratio is None or spread_ratio > max_spread:
@@ -1255,7 +1277,6 @@ def _append_opening_risk_filter_rejects(
         _reject(rejects, stage=STAGE_RISK_FILTER, reason=REJECT_RISK_IV_MINUS_RV,
                 message="IV minus term-matched RV below minimum or unavailable", metric_value=iv_minus_rv, threshold=min_iv_minus)
     if require_earnings_evidence:
-        earnings_evidence = _evaluate_earnings_policy_evidence(src)
         rejects.extend(item for item in qualification if item["reason"] == REJECT_RISK_EARNINGS_UNAVAILABLE)
         if earnings_evidence["ready"] and reject_known_earnings and earnings_evidence["blocking"]:
             _reject(

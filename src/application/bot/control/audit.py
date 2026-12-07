@@ -23,6 +23,7 @@ from src.application.payload_helpers import optional_text as _optional_str
 
 _STATUS_SQLITE_TIMEOUT_SECONDS = 2.0
 _STATUS_SQLITE_RETRY_DELAYS = (0.1, 0.2)
+_initialized_schemas: dict[Path, tuple[int, int]] = {}
 
 
 def default_audit_db_path(
@@ -368,7 +369,15 @@ class InboundAuditStore:
 
     def _ensure_schema(self) -> None:
         try:
-            with self._connect() as conn:
+            try:
+                info = validate_private_sqlite_target(self.path)
+            except FileNotFoundError:
+                pass
+            else:
+                if _initialized_schemas.get(self.path) == (info.st_dev, info.st_ino):
+                    return
+            with closing(self._connect()) as conn, conn:
+                info = validate_private_sqlite_target(self.path)
                 conn.execute("BEGIN IMMEDIATE")
                 conn.execute(
                     """
@@ -413,6 +422,7 @@ class InboundAuditStore:
                 _ensure_column(conn, "execution_state", "TEXT NOT NULL DEFAULT 'completed'")
                 _ensure_column(conn, "execution_token", "TEXT")
                 _ensure_column(conn, "execution_expires_at_utc", "TEXT")
+            _initialized_schemas[self.path] = (info.st_dev, info.st_ino)
         except (OSError, sqlite3.Error) as exc:
             raise inbound_sqlite_error(self.path, exc) from exc
 

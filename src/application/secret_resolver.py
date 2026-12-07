@@ -24,11 +24,6 @@ DEFAULT_FEISHU_BOT_USER_OPEN_ID_ENV = "OM_FEISHU_BOT_USER_OPEN_ID"
 DEFAULT_FEISHU_BOT_ALLOWED_OPEN_IDS_ENV = "OM_FEISHU_BOT_ALLOWED_OPEN_IDS"
 
 
-def _env(environ: Mapping[str, str] | None, name: str) -> str:
-    env = build_effective_env(environ=environ).values
-    return _text(env.get(name))
-
-
 def _secret(
     logical_name: str,
     *,
@@ -159,6 +154,7 @@ def resolve_feishu_holdings_config(
     app_id_env = _text(feishu_cfg.get("app_id_env")) or DEFAULT_FEISHU_APP_ID_ENV
     app_secret_env = _text(feishu_cfg.get("app_secret_env")) or DEFAULT_FEISHU_APP_SECRET_ENV
     holdings_env = _text(tables.get("holdings_env") or feishu_cfg.get("holdings_env")) or DEFAULT_FEISHU_HOLDINGS_TABLE_ENV
+    env = build_effective_env(environ=environ).values
     if metadata_only:
         status = resolve_secret_status(
             FEISHU_HOLDINGS_APP_SECRET,
@@ -175,9 +171,9 @@ def resolve_feishu_holdings_config(
             legacy_env_name=app_secret_env,
         )
     return FeishuHoldingsConfig(
-        app_id=_env(environ, app_id_env),
+        app_id=_text(env.get(app_id_env)),
         app_secret=app_secret,
-        holdings_ref=_env(environ, holdings_env),
+        holdings_ref=_text(env.get(holdings_env)),
         app_id_env=app_id_env,
         app_secret_env=app_secret_env,
         app_secret_credential_name=FEISHU_HOLDINGS_APP_SECRET,
@@ -197,8 +193,9 @@ def resolve_feishu_bot_config(
     app_secret_env = DEFAULT_FEISHU_BOT_APP_SECRET_ENV
     user_open_id_env = DEFAULT_FEISHU_BOT_USER_OPEN_ID_ENV
     allowed_open_ids_env = DEFAULT_FEISHU_BOT_ALLOWED_OPEN_IDS_ENV
-    user_open_id = _env(environ, user_open_id_env)
-    allowed_open_ids = _split_csv(_env(environ, allowed_open_ids_env)) or ((user_open_id,) if user_open_id else ())
+    env = build_effective_env(environ=environ).values
+    user_open_id = _text(env.get(user_open_id_env))
+    allowed_open_ids = _split_csv(_text(env.get(allowed_open_ids_env))) or ((user_open_id,) if user_open_id else ())
     if metadata_only:
         # Check/diagnostic path: report credential presence without resolving the value.
         # Falls back to legacy env check so the health check works in any backend context.
@@ -217,7 +214,7 @@ def resolve_feishu_bot_config(
             legacy_env_name=app_secret_env,
         )
     return FeishuBotConfig(
-        app_id=_env(environ, app_id_env),
+        app_id=_text(env.get(app_id_env)),
         app_secret=app_secret,
         user_open_id=user_open_id,
         allowed_open_ids=allowed_open_ids,

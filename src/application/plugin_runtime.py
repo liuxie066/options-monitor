@@ -5,10 +5,11 @@ imports no plugin. Install selection belongs to the code release, not an account
 """
 from __future__ import annotations
 
+from copy import deepcopy
+from functools import lru_cache
 import hashlib
 import importlib
 import importlib.abc
-import importlib.metadata
 import importlib.util
 import json
 import os
@@ -16,7 +17,6 @@ from pathlib import Path
 import re
 import stat
 import sys
-import tomllib
 
 PLUGINS = {
     "pm": {"distribution": "om-pm-plugin", "module": "om_pm_plugin", "source": "portfolio-management"},
@@ -50,12 +50,17 @@ class PluginUnavailableError(RuntimeError):
 def expected_plugin_version(plugin_id: str, *, repo_root: Path | None = None) -> str:
     root = Path(repo_root).resolve() if repo_root is not None else code_root()
     project = root / "plugins" / PLUGINS[plugin_id]["source"] / "pyproject.toml"
-    return (tomllib.loads(project.read_text())["project"]["version"] if project.is_file()
-            else (root / "VERSION").read_text().strip())
+    if project.is_file():
+        import tomllib
+
+        return tomllib.loads(project.read_text())["project"]["version"]
+    return (root / "VERSION").read_text().strip()
 
 
 def _environment_version_matches(plugin_id: str) -> bool:
-    return importlib.metadata.version(PLUGINS[plugin_id]["distribution"]) == expected_plugin_version(plugin_id)
+    from importlib.metadata import version
+
+    return version(PLUGINS[plugin_id]["distribution"]) == expected_plugin_version(plugin_id)
 
 
 def plugin_installed(plugin_id: str) -> bool:
@@ -99,21 +104,7 @@ def _validate_inventory(site: Path, files: dict, *, dependency_tree: bool = Fals
                 or any(part in {"", ".", ".."} for part in name.split("/"))
                 or not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest)):
             raise ValueError("plugin file inventory mismatch")
-        if not dependency_tree:
-            path = site / name
-            if (not path.resolve().is_relative_to(site.resolve()) or path.is_symlink()
-                    or not path.is_file() or hashlib.sha256(path.read_bytes()).hexdigest() != digest):
-                raise ValueError("plugin file inventory mismatch")
-    if dependency_tree:
-        _validate_dependency_files(site, files)
-        return
-    for path in site.rglob("*"):
-        if path.is_symlink():
-            raise ValueError("plugin links are forbidden")
-        if path.is_file():
-            relative = path.relative_to(site)
-            if relative.as_posix() not in files and not is_listed_source_bytecode(relative, files):
-                raise ValueError("unlisted plugin file")
+    _validate_inventory_files(site, files)
 
 
 _ATOMIC_BYTECODE_TEMP_SUFFIX_RE = re.compile(r"\.[0-9]+")
@@ -152,11 +143,26 @@ def is_listed_source_bytecode(path: Path, files: dict) -> bool:
 _listed_source_bytecode = is_listed_source_bytecode
 
 
-def _validate_dependency_files(site: Path, files: dict) -> None:
-    found = 0
-    # Walk and hash in one pass. Open through the observed directory so path
-    # components do not need to be resolved again for every SDK file.
-    for directory, dirs, filenames, dir_fd in os.fwalk(site, follow_symlinks=False):
+def _file_identity(info: os.stat_result) -> tuple[int, int, int, int, int]:
+    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+
+@lru_cache(maxsize=32)
+def _inventory_cache(site: Path) -> dict[str, dict]:
+    return {}
+
+
+def _walk_error(error: OSError) -> None:
+    raise error
+
+
+def _validate_inventory_files(site: Path, files: dict) -> None:
+    cache = _inventory_cache(site)
+    previous = cache.get("verified", {})
+    verified = {}
+    # Revisit the entire tree to catch links and unlisted files. Rehash only
+    # files whose identity, metadata or expected digest has changed.
+    for directory, dirs, filenames, dir_fd in os.fwalk(site, onerror=_walk_error, follow_symlinks=False):
         relative_dir = os.path.relpath(directory, site)
         for name in dirs:
             mode = os.stat(name, dir_fd=dir_fd, follow_symlinks=False).st_mode
@@ -165,33 +171,48 @@ def _validate_dependency_files(site: Path, files: dict) -> None:
         for name in filenames:
             relative_name = name if relative_dir == "." else f"{relative_dir}/{name}"
             try:
-                mode = os.stat(name, dir_fd=dir_fd, follow_symlinks=False).st_mode
+                info = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
             except FileNotFoundError:
                 # Concurrent Python imports write __pycache__/*.pyc.<id> atomically
                 # and rename them away between scandir() and stat().
                 if _listed_source_bytecode_temp(Path(relative_name), files):
                     continue
                 raise
-            if stat.S_ISLNK(mode):
+            if stat.S_ISLNK(info.st_mode):
                 raise ValueError("plugin links are forbidden")
-            if not stat.S_ISREG(mode):
+            if not stat.S_ISREG(info.st_mode):
                 continue
             digest = files.get(relative_name)
             if digest is not None:
-                fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=dir_fd)
-                with os.fdopen(fd, "rb") as stream:
-                    if hashlib.sha256(stream.read()).hexdigest() != digest:
-                        raise ValueError("plugin file inventory mismatch")
-                found += 1
+                entry = (digest, _file_identity(info))
+                if previous.get(relative_name) != entry:
+                    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=dir_fd)
+                    with os.fdopen(fd, "rb") as stream:
+                        if (hashlib.file_digest(stream, "sha256").hexdigest() != digest
+                                or _file_identity(os.fstat(stream.fileno())) != entry[1]):
+                            raise ValueError("plugin file inventory mismatch")
+                verified[relative_name] = entry
                 continue
             if not is_listed_source_bytecode(Path(relative_name), files):
                 raise ValueError("unlisted plugin file")
-    if found != len(files):
+    if len(verified) != len(files):
         raise ValueError("plugin file inventory mismatch")
+    cache["verified"] = verified
+
+
+@lru_cache(maxsize=32)
+def _read_receipt(path: Path, identity: tuple[int, ...]) -> dict:
+    with path.open() as stream:
+        receipt = json.load(stream)
+        if _file_identity(os.fstat(stream.fileno())) != identity:
+            raise ValueError("plugin receipt changed during verification")
+    return receipt
 
 
 def validate_feishu_sdk() -> None:
     """Check the SDK's actual consumer APIs and effective dependencies, without connecting."""
+    from importlib.metadata import distribution
+
     import lark_oapi as lark
     from lark_oapi.core.enum import LogLevel
     from packaging.requirements import Requirement
@@ -206,12 +227,12 @@ def validate_feishu_sdk() -> None:
         if normalized in checked:
             continue
         checked.add(normalized)
-        dist = importlib.metadata.distribution(name)
+        dist = distribution(name)
         for declared in dist.requires or []:
             req = Requirement(declared)
             if req.marker and not req.marker.evaluate({"extra": ""}):
                 continue
-            dependency = importlib.metadata.distribution(req.name)
+            dependency = distribution(req.name)
             if req.url or not req.specifier.contains(dependency.version, prereleases=True):
                 raise ImportError(f"Feishu SDK dependency mismatch: {req.name}")
             pending.append(req.name)
@@ -240,11 +261,12 @@ def validate_plugin_import(plugin_id: str) -> None:
     elif plugin_id == "broker-longbridge":
         assert callable(plugin.LongbridgeGateway) and callable(plugin.resolve_portfolio_provider)
         try:
+            from importlib.metadata import version
             from longbridge.openapi import Config, TradeContext
             requirement = (code_root() / "requirements/longbridge.txt").read_text()
             pin = next(line.strip().split("==", 1)[1] for line in requirement.splitlines()
                        if line.strip().startswith("longbridge=="))
-            if importlib.metadata.version("longbridge") != pin or not (callable(Config) and callable(TradeContext)):
+            if version("longbridge") != pin or not (callable(Config) and callable(TradeContext)):
                 raise ImportError("incompatible Longbridge SDK")
         except (ImportError, OSError, StopIteration) as exc:
             raise ImportError("Longbridge SDK unavailable or incompatible; install requirements/longbridge.txt in the source runtime; immutable bundles are not modified") from exc
@@ -263,7 +285,8 @@ def read_managed_plugin(repo_root: Path, plugin_id: str) -> dict | None:
             raise ValueError("plugin directory must not be a symlink")
         if (target / "receipt.json").is_symlink():
             raise ValueError("plugin receipt must not be a symlink")
-        receipt = json.loads((target / "receipt.json").read_text())
+        receipt_path = target / "receipt.json"
+        receipt = _read_receipt(receipt_path, _file_identity(receipt_path.stat()))
         if (receipt.get("schema_version") != 1 or receipt.get("plugin_id") != plugin_id
                 or receipt.get("repo_root") != str(root)
                 or receipt.get("om_version") != (root / "VERSION").read_text().strip()
@@ -285,7 +308,7 @@ def read_managed_plugin(repo_root: Path, plugin_id: str) -> dict | None:
             _validate_inventory(target / "dependencies", dependencies, dependency_tree=True)
         elif (target / "dependencies").exists() or (target / "dependencies").is_symlink():
             raise ValueError("unlisted plugin dependencies")
-        return receipt
+        return deepcopy(receipt)
     except (OSError, TypeError, KeyError, AttributeError, json.JSONDecodeError) as exc:
         raise ValueError("invalid managed plugin installation") from exc
 
@@ -339,7 +362,8 @@ def read_source_plugin(repo_root: Path, plugin_id: str) -> dict | None:
     target = source_plugin_store(repo_root) / plugin_id
     if not target.exists():
         return None
-    receipt = json.loads((target / "receipt.json").read_text())
+    receipt_path = target / "receipt.json"
+    receipt = _read_receipt(receipt_path, _file_identity(receipt_path.stat()))
     item = PLUGINS[plugin_id]
     if (source_plugin_store(repo_root).is_symlink() or target.is_symlink()
             or not isinstance(receipt, dict) or receipt.get("schema_version") != 1
@@ -353,11 +377,13 @@ def read_source_plugin(repo_root: Path, plugin_id: str) -> dict | None:
     if not isinstance(files, dict) or f"{item['module']}/__init__.py" not in files:
         raise ValueError("source plugin file inventory missing")
     _validate_inventory(target / "site", files)
-    distributions = list(importlib.metadata.distributions(path=[str(target / "site")]))
-    if (len(distributions) != 1 or distributions[0].metadata["Name"] != item["distribution"]
-            or distributions[0].version != receipt["version"]):
+    from importlib.metadata import distributions
+
+    installed = list(distributions(path=[str(target / "site")]))
+    if (len(installed) != 1 or installed[0].metadata["Name"] != item["distribution"]
+            or installed[0].version != receipt["version"]):
         raise ValueError("source plugin installed distribution mismatch")
-    return receipt
+    return deepcopy(receipt)
 
 
 def register_plugin_finder() -> None:

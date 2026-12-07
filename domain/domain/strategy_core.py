@@ -8,6 +8,7 @@ from __future__ import annotations
 from copy import deepcopy
 from dataclasses import asdict, dataclass, field, fields, replace
 from datetime import datetime, timezone
+from functools import cached_property
 import json
 import math
 from typing import Any, Callable
@@ -28,9 +29,9 @@ from domain.domain.insurance_underwriting import (
     INSURANCE_UNDERWRITING_PROFILE, InsuranceUnderwritingConfig, evaluate_underwriting_candidate,
     underwriting_fields, build_underwriting_result,
 )
-from domain.domain.option_position_identity import normalize_currency
+from domain.domain.portfolio_assignment_scenario import normalize_scan_currency
 from domain.domain.risk_capacity import (
-    compute_sell_call_share_capacity, compute_sell_put_cash_capacity, compute_sell_put_effective_cash,
+    SellPutEffectiveCash, compute_sell_call_share_capacity, compute_sell_put_cash_capacity, compute_sell_put_effective_cash,
 )
 from domain.domain.sell_call_config import resolve_effective_sell_call_min_strike
 from domain.domain.short_vol_assessment import ShortVolPortfolioContext, _float, portfolio_concentration_fields
@@ -169,6 +170,16 @@ class ResolvedStrategy:
 
     @property
     def identity(self) -> dict[str, Any]:
+        identity = self._identity
+        return {
+            **identity,
+            "strike_inputs": identity["strike_inputs"].copy(),
+            "effective_parameters": identity["effective_parameters"].copy(),
+            "scope": identity["scope"].copy(),
+        }
+
+    @cached_property
+    def _identity(self) -> dict[str, Any]:
         window = DEFAULT_SELL_PUT_WINDOW if self.mode == "put" else DEFAULT_SELL_CALL_WINDOW
         baseline = InsuranceUnderwritingConfig(
             min_dte=window.min_dte, max_dte=window.max_dte, max_abs_delta=default_max_abs_delta(self.mode),
@@ -308,6 +319,7 @@ class PutCapacityInputs:
     fx_status: str | None = None
     unavailable_reason: str | None = None
     cross_currency_fx_haircut_pct: float = 0.0
+    prepare_headroom: bool = field(default=False, kw_only=True)
 
 
 @dataclass(frozen=True)
@@ -334,31 +346,46 @@ def calculate_capacity(
         if not isinstance(capacity_inputs, PutCapacityInputs):
             raise TypeError("CSP requires PutCapacityInputs")
         required = float(row["strike"]) * require_option_multiplier(row.get("multiplier"))
-        native = normalize_currency(row.get("currency"))
+        native = normalize_scan_currency(row.get("currency"))
         headroom = compute_sell_put_effective_cash(
             cash_by_currency=dict(capacity_inputs.cash_by_currency),
             cash_secured_by_currency=dict(capacity_inputs.cash_secured_by_currency),
-            native_currency=native, cash_required_native=required, fx_status=capacity_inputs.fx_status,
+            native_currency=native,
+            cash_required_native=None if capacity_inputs.prepare_headroom and required > 0 else required,
+            fx_status=capacity_inputs.fx_status,
             cross_currency_fx_haircut_pct=capacity_inputs.cross_currency_fx_haircut_pct,
             convert_currency=lambda amount, source, target: exchange_rate_converter.convert(
                 amount, from_ccy=source, to_ccy=target,
             ),
         )
-        available = headroom.available and not capacity_inputs.unavailable_reason
-        free = headroom.cash_free if available else None
+        free, reason = headroom.cash_free, headroom.reason
+        if capacity_inputs.prepare_headroom:
+            free, reason = _headroom_for_requirement(headroom, required)
+            out["headroom"] = headroom
+        available = headroom.available and free is not None and not capacity_inputs.unavailable_reason
+        free = free if available else None
         capacity = compute_sell_put_cash_capacity(
             cash_required_native=required, cash_free_effective_native=free, cash_native_currency=native,
         )
         out.update({
             "put_cash_required": required, "put_cash_free": free,
             "put_cash_capacity_available": bool(available),
-            "put_cash_capacity_reason": capacity_inputs.unavailable_reason or headroom.reason,
+            "put_cash_capacity_reason": capacity_inputs.unavailable_reason or reason,
             "cash_required_native": required, "cash_free_effective_native": free,
             "cash_native_currency": native, "cash_capacity_basis": capacity.basis,
             # The scan uses //; floor(free / required) differs at float boundaries.
             "max_new_contracts": int(free // required) if free is not None and required > 0 else 0,
         })
     return out
+
+
+def _headroom_for_requirement(
+    headroom: SellPutEffectiveCash, required: float,
+) -> tuple[float | None, str]:
+    # A positive requirement compares the same way to raw and zero-clamped headroom.
+    if headroom.cash_free is not None and headroom.skipped_positive_currencies and headroom.cash_free < required:
+        return None, headroom.reason.replace("known_cash_only_cross_currency_", "cross_currency_cash_", 1)
+    return headroom.cash_free, headroom.reason
 
 
 def calculate_constraints(
@@ -397,12 +424,14 @@ def calculate_constraints(
     return out
 
 
-def _constraint_fields(descriptor, row, *, mode, cfg):
-    if descriptor.constraints is _no_constraints:
-        # Validate the input contract once. No template receives these facts.
-        _stable(row)
-        return {}
-    fields = _invoke(descriptor.constraints, row, mode=mode, cfg=cfg)
+def _constraint_fields(descriptor, row, *, mode, cfg, input_validated=False):
+    operation = descriptor.constraints
+    if operation is _no_constraints or operation is _baseline_call_constraints:
+        if not input_validated:
+            _stable(row)
+        fields = operation(row, mode=mode, cfg=cfg)
+    else:
+        fields = _invoke(operation, row, mode=mode, cfg=cfg)
     if not isinstance(fields, dict) or any(
         not isinstance(key, str) or (key != "effective_min_strike" and not key.startswith("policy_"))
         or not (value is None or isinstance(value, (str, bool, int, float)))
@@ -427,7 +456,9 @@ def evaluate_candidate_decision(row: dict[str, Any], *, strategy: ResolvedStrate
     fields = {**{key: value for key, value in row.items() if key.startswith("policy_")}, **fields}
     canonical = {**row, **fields}
     # Reproject policy scalars after shared annotations; never recompute capacity here.
-    constraints = _constraint_fields(descriptor, canonical, mode=strategy.mode, cfg=strategy.config)
+    constraints = _constraint_fields(
+        descriptor, canonical, mode=strategy.mode, cfg=strategy.config, input_validated=True,
+    )
     if constraints.get("effective_min_strike") is not None:
         floor = _float(row.get("effective_min_strike"))
         if isinstance(row.get("effective_min_strike"), bool) or floor is None or not math.isfinite(floor):
@@ -435,19 +466,25 @@ def evaluate_candidate_decision(row: dict[str, Any], *, strategy: ResolvedStrate
     fields.update({key: value for key, value in constraints.items() if key.startswith("policy_")})
     canonical.update(fields)
     frozen_input = _stable(canonical)
-    policy = _invoke(descriptor.evaluate, canonical, frozen_facts=frozen_input,
-                     mode=strategy.mode, cfg=strategy.config)
-    policy = validate_candidate_decision_payload(policy)
-    if (_stable(policy.get("normalized_input")) != frozen_input
+    baseline = descriptor.evaluate is _baseline_evaluate
+    if baseline:
+        policy = descriptor.evaluate(canonical, mode=strategy.mode, cfg=strategy.config)
+    else:
+        policy = _invoke(descriptor.evaluate, canonical, frozen_facts=frozen_input,
+                         mode=strategy.mode, cfg=strategy.config)
+        policy = validate_candidate_decision_payload(policy)
+    if ((not baseline and _stable(policy.get("normalized_input")) != frozen_input)
             or policy["mode"] != strategy.mode
             or policy.get("symbol") != str(row.get("symbol") or "").strip().upper()
             or policy.get("contract_symbol") != _contract_id(row)
             or policy["accepted"] != (not policy["rejects"])):
         raise ValueError("template evaluator changed canonical input or decision scope")
-    rejects = merge_opening_rejects(policy["rejects"], opening_qualification_rejects(
+    # The built-in underwriting policy already enforces shared qualification.
+    qualification = [] if baseline else opening_qualification_rejects(
         canonical, mode=strategy.mode, min_net_premium_cny=strategy.config.min_net_income,
         max_abs_delta=strategy.config.max_abs_delta,
-    ))
+    )
+    rejects = merge_opening_rejects(policy["rejects"], qualification)
     opening = build_candidate_decision(
         mode=strategy.mode, symbol=policy["symbol"], contract_symbol=policy["contract_symbol"],
         accepted=not rejects, rejects=rejects, normalized_input=canonical,
@@ -585,6 +622,8 @@ def rank_candidates(rows: list[dict[str, Any]], *, mode: str,
     else:
         supplied = deepcopy(rows)
     ranked = descriptor.rank(supplied, mode=mode, ranking_profile=strategy.ranking_profile)
+    if descriptor.rank is _baseline_rank:
+        return ranked
     if len(supplied) != len(originals) or any(
         _stable(row) != expected for row, expected in zip(supplied, originals.values())
     ):

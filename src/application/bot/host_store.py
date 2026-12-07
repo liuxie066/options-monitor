@@ -6,6 +6,7 @@ import time
 from contextlib import closing
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
+from functools import lru_cache
 from math import isfinite
 from pathlib import Path
 from typing import Any, Callable
@@ -17,6 +18,13 @@ from src.application.bot.contracts import (
     contract_to_payload,
     new_id,
     utc_now_iso,
+)
+from src.application.bot.migration import (
+    _ReadinessState,
+    _bot_readiness,
+    _connect_bot_probe,
+    _readiness_state,
+    assert_bot_ready,
 )
 from src.infrastructure.private_storage import (
     connect_private_sqlite,
@@ -30,6 +38,22 @@ REPLY_CAPABILITY_TTL_SECONDS = 24 * 60 * 60
 FEISHU_REPLY_REPLAY_SECONDS = 60 * 60
 REPLY_OUTCOME_UNKNOWN = "delivery_outcome_unknown"
 _REPLY_PAYLOAD_CLEANUP_CONDITION = "status IN ('delivered', 'terminal_failed', 'expired') AND payload_json != '{}'"
+_schema_versions: dict[Path, tuple[int, int, int]] = {}
+
+
+@lru_cache(maxsize=256)
+def _cancel_checks(path: Path, run_id: str) -> dict[str, tuple[_ReadinessState, bool]]:
+    return {}
+
+
+def _scrub_terminal_replies(conn: sqlite3.Connection) -> None:
+    conn.execute(
+        f"""
+        UPDATE bot_reply_outbox
+        SET payload_json = '{{}}', last_error = NULL
+        WHERE {_REPLY_PAYLOAD_CLEANUP_CONDITION}
+        """
+    )
 
 
 class BotHostStore:
@@ -333,9 +357,14 @@ class BotHostStore:
     def request_cancel(self, run_id: str, *, connection: sqlite3.Connection | None = None) -> bool:
         if connection is None:
             self._ensure_schema()
-            with self._connect() as conn:
+            with closing(self._connect()) as conn, conn:
                 conn.execute("BEGIN IMMEDIATE")
-                return self.request_cancel(run_id, connection=conn)
+                cancelled = self.request_cancel(run_id, connection=conn)
+            if cancelled:
+                # Never publish cancellation before commit. Callers supplying
+                # their own transaction are observed through the database state.
+                _cancel_checks(self.path, run_id).clear()
+            return cancelled
         cursor = connection.execute(
             """
             UPDATE bot_runs
@@ -417,21 +446,28 @@ class BotHostStore:
             return state
 
     def is_cancel_requested(self, run_id: str) -> bool:
-        from src.application.bot.migration import assert_bot_ready
+        state = _readiness_state(self.path)
+        checks = _cancel_checks(self.path, run_id)
+        cached = checks.get("result")
+        if cached is not None and cached[0] == state:
+            return cached[1]
 
-        # Reader checkpoints poll concurrently with Host persistence; they must
-        # not initialize schema or run outbox cleanup on every cancellation check.
-        assert_bot_ready(self.path, connect=self._connect)
-        if not self.path.exists():
+        def connect() -> sqlite3.Connection:
+            return _connect_bot_probe(self.path, state, self._connect)
+
+        readiness = _bot_readiness(self.path, state, connect=connect)
+        if readiness is None or not readiness[1]:
             return False
-        with closing(self._connect()) as conn:
-            if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='bot_runs'").fetchone() is None:
-                return False
+        with closing(connect()) as conn:
+            conn.execute("PRAGMA query_only=ON")
             row = conn.execute(
                 "SELECT cancel_requested FROM bot_runs WHERE run_id = ?",
                 (run_id,),
             ).fetchone()
-        return bool(row and row[0])
+        cancelled = bool(row and row[0])
+        if state.cacheable and _readiness_state(self.path) == state:
+            checks["result"] = (state, cancelled)
+        return cancelled
 
     def run_record(self, run_id: str) -> dict[str, Any] | None:
         self._ensure_schema()
@@ -563,8 +599,6 @@ class BotHostStore:
         """Check for recovery or cleanup without claiming a reply."""
         if self._has_reply_work():
             return True
-        from src.application.bot.migration import assert_bot_ready
-
         assert_bot_ready(self.path, connect=self._connect)
         return False
 
@@ -585,6 +619,7 @@ class BotHostStore:
         with self._connect() as conn:
             conn.row_factory = sqlite3.Row
             conn.execute("BEGIN IMMEDIATE")
+            _scrub_terminal_replies(conn)
             conn.execute(
                 """UPDATE bot_reply_outbox SET last_error = 'delivery_outcome_unknown',
                    status = CASE WHEN status = 'delivering' THEN status ELSE 'delivery_unknown' END
@@ -825,9 +860,20 @@ class BotHostStore:
         return connect_private_sqlite(self.path, timeout=timeout)
 
     def _ensure_schema(self, *, deadline_monotonic: float | None = None) -> None:
-        from src.application.bot.migration import assert_bot_ready
-        assert_bot_ready(self.path, connect=lambda: self._connect(deadline_monotonic=deadline_monotonic))
-        with self._connect(deadline_monotonic=deadline_monotonic) as conn:
+        state = _readiness_state(self.path)
+        timeout = 1.0 if deadline_monotonic is None else max(0, min(1.0, deadline_monotonic - time.monotonic()))
+
+        def connect() -> sqlite3.Connection:
+            return self._connect(deadline_monotonic=deadline_monotonic)
+
+        readiness = _bot_readiness(
+            self.path, state, connect=lambda: _connect_bot_probe(self.path, state, connect, timeout=timeout),
+        )
+        if (state.database is not None and readiness is not None
+                and _schema_versions.get(self.path) == (*state.database[:2], readiness[0])):
+            return
+        with closing(connect()) as conn, conn:
+            identity = validate_private_sqlite_target(self.path)
             conn.executescript(
                 """
                 CREATE TABLE IF NOT EXISTS bot_sessions (
@@ -926,19 +972,15 @@ class BotHostStore:
                 conn.execute("ALTER TABLE bot_runs ADD COLUMN resume_attempts INTEGER NOT NULL DEFAULT 0")
             if "termination_reason" not in run_columns:
                 conn.execute("ALTER TABLE bot_runs ADD COLUMN termination_reason TEXT")
-            conn.execute(
-                f"""
-                UPDATE bot_reply_outbox
-                SET payload_json = '{{}}', last_error = NULL
-                WHERE {_REPLY_PAYLOAD_CLEANUP_CONDITION}
-                """
-            )
+            _scrub_terminal_replies(conn)
             if "metrics_json" not in run_columns:
                 conn.execute("ALTER TABLE bot_runs ADD COLUMN metrics_json TEXT NOT NULL DEFAULT '{}'")
             if "admission_state" not in run_columns:
                 conn.execute(
                     "ALTER TABLE bot_runs ADD COLUMN admission_state TEXT NOT NULL DEFAULT 'open'"
                 )
+            schema_version = conn.execute("PRAGMA schema_version").fetchone()[0]
+        _schema_versions[self.path] = (identity.st_dev, identity.st_ino, schema_version)
 
 
 def _termination_reason(event: AppEvent) -> str | None:

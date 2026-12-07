@@ -528,7 +528,7 @@ def option_candidates_tool(payload: dict[str, Any]) -> tuple[dict, list[str], di
     runtime = context.runtime_root or resolve_runtime_root(repo_root=repo_base()).runtime_root
     lock, stopped = threading.Lock(), threading.Event()
     prepared: dict[int, PreparedQuery] = {}
-    completed: dict[int, tuple[dict, dict]] = {}
+    completed: dict[int, tuple[dict, dict, datetime]] = {}
     preliminary = [_empty_result(query, index, start_time) for index, query in enumerate(queries)]
     intervals: dict[tuple, list] = {}
     earnings_requests: dict[tuple, dict] = {}
@@ -543,7 +543,7 @@ def option_candidates_tool(payload: dict[str, Any]) -> tuple[dict, list[str], di
         if cancelled() or time.monotonic() >= work_deadline:
             raise TimeoutError("option query budget exhausted")
 
-    def publish(index: int, result: dict, evidence: tuple[dict, dict] | None = None) -> None:
+    def publish(index: int, result: dict, evidence: tuple[dict, dict, datetime] | None = None) -> None:
         with lock:
             if not closed[0] and not cancelled() and time.monotonic() < work_deadline:
                 preliminary[index] = deepcopy(result)
@@ -626,9 +626,10 @@ def option_candidates_tool(payload: dict[str, Any]) -> tuple[dict, list[str], di
                     diagnostics["fx_ms"] = round((time.monotonic() - fx_start) * 1000)
                     check()
                 evaluation_start = time.monotonic()
-                result = _evaluate(item, bundle, fx or {}, index, _now())
+                evaluated_at = _now()
+                result = _evaluate(item, bundle, fx or {}, index, evaluated_at)
                 diagnostics["evaluation_ms"] = diagnostics.get("evaluation_ms", 0) + round((time.monotonic() - evaluation_start) * 1000)
-                publish(index, result, (bundle, fx or {}))
+                publish(index, result, (bundle, fx or {}, evaluated_at))
             check()
             with lock:
                 annotation_deadline[0] = min(work_deadline, time.monotonic() + 5)
@@ -664,8 +665,10 @@ def option_candidates_tool(payload: dict[str, Any]) -> tuple[dict, list[str], di
             frozen_requests = deepcopy(earnings_requests)
     final_time = _now()
     evaluation_start = time.monotonic()
-    for index, (bundle, fx) in frozen_completed.items():
-        results[index] = _evaluate(frozen_prepared[index], bundle, fx, index, final_time)
+    for index, (bundle, fx, evaluated_at) in frozen_completed.items():
+        # Earnings I/O can cross a quote expiry or market session boundary.
+        if final_time != evaluated_at:
+            results[index] = _evaluate(frozen_prepared[index], bundle, fx, index, final_time)
     _annotate_earnings(results, frozen_prepared, frozen_requests, frozen_intervals)
     statuses = [result["coverage"]["status"] for result in results]
     completion = ("complete" if all(value == "complete" for value in statuses) else

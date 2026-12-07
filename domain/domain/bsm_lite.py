@@ -81,6 +81,58 @@ def _validate_inputs(
     return s, k, t, r, q, vol, opt
 
 
+def _price_from_cdfs(s_df_q: float, k_df_r: float, n1: float, n2: float, *, is_call: bool) -> float:
+    return max(0.0, s_df_q * n1 - k_df_r * n2 if is_call else k_df_r * n2 - s_df_q * n1)
+
+
+def _bsm_d1(log_moneyness: float, rate_spread: float, vol: float, t: float, vol_sqrt_t: float) -> float:
+    return (log_moneyness + (rate_spread + 0.5 * vol * vol) * t) / vol_sqrt_t
+
+
+def _price_at_d1(s_df_q: float, k_df_r: float, d1: float, vol_sqrt_t: float, *, is_call: bool) -> float:
+    d2 = d1 - vol_sqrt_t
+    n1, n2 = (_norm_cdf(d1), _norm_cdf(d2)) if is_call else (_norm_cdf(-d1), _norm_cdf(-d2))
+    return _price_from_cdfs(s_df_q, k_df_r, n1, n2, is_call=is_call)
+
+
+def _price_grid(
+    *, spot: float, strike: float, t_years: float, rate: float, dividend_yield: float,
+    sigma: float, option_type: str, shocked_spots: tuple[float, ...], shocked_vols: tuple[float, ...],
+) -> tuple[float, list[list[float]]]:
+    """Price the base and a stress grid with one set of maturity terms."""
+    s, k, t, r, q, vol, opt = _validate_inputs(
+        spot=spot, strike=strike, t_years=t_years, rate=rate, dividend_yield=dividend_yield,
+        sigma=sigma, option_type=option_type,
+    )
+    if not all(math.isfinite(value) for value in (*shocked_spots, *shocked_vols)):
+        raise ValueError("BSM inputs must be finite real numbers")
+    is_call = opt == "call"
+    df_q = math.exp(-q * t)
+    k_df_r = k * math.exp(-r * t)
+    sqrt_t = math.sqrt(t)
+    rate_spread = r - q
+
+    def spot_prices(price_spot: float, vols: tuple[float, ...]) -> list[float]:
+        if not vols:
+            return []
+        if t == 0.0:
+            payoff = max(0.0, price_spot - k if is_call else k - price_spot)
+            return [payoff] * len(vols)
+        s_df_q = price_spot * df_q
+        log_moneyness = math.log(price_spot / k) if any(vols) else 0.0
+        prices = []
+        for price_vol in vols:
+            if price_vol == 0.0:
+                prices.append(max(0.0, s_df_q - k_df_r if is_call else k_df_r - s_df_q))
+                continue
+            vol_sqrt_t = price_vol * sqrt_t
+            d1 = _bsm_d1(log_moneyness, rate_spread, price_vol, t, vol_sqrt_t)
+            prices.append(_price_at_d1(s_df_q, k_df_r, d1, vol_sqrt_t, is_call=is_call))
+        return prices
+
+    return spot_prices(s, (vol,))[0], [spot_prices(price_spot, shocked_vols) for price_spot in shocked_spots]
+
+
 def bsm_price(
     *,
     spot: float,
@@ -117,13 +169,9 @@ def bsm_price(
         fwd_diff = s * df_q - k * df_r
         return max(0.0, fwd_diff) if opt == "call" else max(0.0, -fwd_diff)
 
-    sqrt_t = math.sqrt(t)
-    vol_sqrt_t = vol * sqrt_t
-    d1 = (math.log(s / k) + (r - q + 0.5 * vol * vol) * t) / vol_sqrt_t
-    d2 = d1 - vol_sqrt_t
-    if opt == "call":
-        return max(0.0, s * df_q * _norm_cdf(d1) - k * df_r * _norm_cdf(d2))
-    return max(0.0, k * df_r * _norm_cdf(-d2) - s * df_q * _norm_cdf(-d1))
+    vol_sqrt_t = vol * math.sqrt(t)
+    d1 = _bsm_d1(math.log(s / k), r - q, vol, t, vol_sqrt_t)
+    return _price_at_d1(s * df_q, k * df_r, d1, vol_sqrt_t, is_call=opt == "call")
 
 
 def bsm_greeks(
@@ -147,19 +195,13 @@ def bsm_greeks(
         sigma=sigma,
         option_type=option_type,
     )
-    price = bsm_price(
-        spot=s,
-        strike=k,
-        t_years=t,
-        rate=r,
-        dividend_yield=q,
-        sigma=vol,
-        option_type=opt,
-    )
+    df_q = math.exp(-q * t)
+    df_r = math.exp(-r * t)
+    is_call = opt == "call"
     if t == 0.0 or vol == 0.0:
-        df_q = math.exp(-q * t)
-        df_r = math.exp(-r * t)
-        fwd_itm = (s * df_q > k * df_r) if opt == "call" else (k * df_r > s * df_q)
+        s_df_q, k_df_r = s * df_q, k * df_r
+        price = max(0.0, s_df_q - k_df_r if is_call else k_df_r - s_df_q)
+        fwd_itm = (s_df_q > k_df_r) if is_call else (k_df_r > s_df_q)
         delta = (df_q if opt == "call" else -df_q) if fwd_itm else 0.0
         return BsmGreeks(
             price=price,
@@ -174,33 +216,34 @@ def bsm_greeks(
             dividend_yield=q,
         )
 
-    df_q = math.exp(-q * t)
-    df_r = math.exp(-r * t)
     sqrt_t = math.sqrt(t)
     vol_sqrt_t = vol * sqrt_t
-    d1 = (math.log(s / k) + (r - q + 0.5 * vol * vol) * t) / vol_sqrt_t
+    d1 = _bsm_d1(math.log(s / k), r - q, vol, t, vol_sqrt_t)
     d2 = d1 - vol_sqrt_t
     pdf_d1 = _norm_pdf(d1)
 
     gamma = (df_q * pdf_d1) / (s * vol_sqrt_t)
     vega = s * df_q * pdf_d1 * sqrt_t
-    if opt == "call":
-        delta = df_q * _norm_cdf(d1)
+    if is_call:
+        n1, n2 = _norm_cdf(d1), _norm_cdf(d2)
+        delta = df_q * n1
         theta_annual = (
             -(s * df_q * pdf_d1 * vol) / (2.0 * sqrt_t)
-            - r * k * df_r * _norm_cdf(d2)
-            + q * s * df_q * _norm_cdf(d1)
+            - r * k * df_r * n2
+            + q * s * df_q * n1
         )
-        rho = k * t * df_r * _norm_cdf(d2)
+        rho = k * t * df_r * n2
     else:
+        n1, n2 = _norm_cdf(-d1), _norm_cdf(-d2)
         delta = df_q * (_norm_cdf(d1) - 1.0)
         theta_annual = (
             -(s * df_q * pdf_d1 * vol) / (2.0 * sqrt_t)
-            + r * k * df_r * _norm_cdf(-d2)
-            - q * s * df_q * _norm_cdf(-d1)
+            + r * k * df_r * n2
+            - q * s * df_q * n1
         )
-        rho = -k * t * df_r * _norm_cdf(-d2)
+        rho = -k * t * df_r * n2
 
+    price = _price_from_cdfs(s * df_q, k * df_r, n1, n2, is_call=is_call)
     return BsmGreeks(
         price=price,
         delta=delta,
@@ -262,8 +305,26 @@ def bsm_implied_vol(
             f"market_price {px} exceeds European upper bound {upper_bound:.6f}",
         )
 
-    f_lo = bsm_price(spot=s, strike=k, t_years=t, rate=r, dividend_yield=q, sigma=low, option_type=opt) - px
-    f_hi = bsm_price(spot=s, strike=k, t_years=t, rate=r, dividend_yield=q, sigma=high, option_type=opt) - px
+    low_vol, high_vol = float(low), float(high)
+    if not all(math.isfinite(v) for v in (low_vol, high_vol)):
+        raise ValueError("BSM inputs must be finite real numbers")
+    if min(low_vol, high_vol) < 0.0:
+        raise ValueError("sigma must be non-negative")
+    sqrt_t = math.sqrt(t)
+    log_moneyness = math.log(s / k) if low_vol or high_vol else 0.0
+    s_df_q, k_df_r = s * df_q, k * df_r
+    is_call = opt == "call"
+    rate_spread = r - q
+
+    def price_at(vol: float) -> tuple[float, float | None]:
+        if vol == 0.0:
+            return lower_bound, None
+        vol_sqrt_t = vol * sqrt_t
+        d1 = _bsm_d1(log_moneyness, rate_spread, vol, t, vol_sqrt_t)
+        return _price_at_d1(s_df_q, k_df_r, d1, vol_sqrt_t, is_call=is_call), d1
+
+    f_lo = price_at(low_vol)[0] - px
+    f_hi = price_at(high_vol)[0] - px
     if abs(f_lo) <= tol:
         return low
     if abs(f_hi) <= tol:
@@ -277,16 +338,17 @@ def bsm_implied_vol(
     a, b = low, high
     sigma = min(max(0.3, a), b)
     for _ in range(max_iter):
-        g = bsm_greeks(spot=s, strike=k, t_years=t, rate=r, dividend_yield=q, sigma=sigma, option_type=opt)
-        diff = g.price - px
+        price, d1 = price_at(float(sigma))
+        diff = price - px
         if abs(diff) <= tol:
             return sigma
         if diff > 0.0:
             b = sigma
         else:
             a = sigma
-        if g.vega > 1e-10:
-            candidate = sigma - diff / g.vega
+        vega = s_df_q * _norm_pdf(d1) * sqrt_t if d1 is not None else 0.0
+        if vega > 1e-10:
+            candidate = sigma - diff / vega
             if a < candidate < b:
                 sigma = candidate
                 continue

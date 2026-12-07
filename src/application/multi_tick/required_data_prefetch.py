@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
+from contextvars import ContextVar
 from dataclasses import replace
 from datetime import date, datetime, timezone
 import json
@@ -46,6 +48,8 @@ from src.application.opend_market_snapshot_fetching import (
 from src.application.option_chain_fetching import classify_option_chain_error
 from src.application.opening_quote_evidence import normalize_underlier_observation
 from src.application.market_data_provider import fetch_symbol
+from src.application.opend_symbol_chain_fetching import _use_pooled_expiration_gateway
+from src.application.opend_symbol_fetching import _PREFETCH_RV_FACTS, _PrefetchRVFacts
 from src.application.opend_symbol_outputs import (
     finalize_required_data_quote_candidate,
     find_fresh_required_data_quote_receipts,
@@ -98,7 +102,28 @@ from src.infrastructure.opend_retcodes import classify_opend_error
 from src.infrastructure.private_storage import exclusive_private_file_lock
 
 
-_gateway_pool = ThreadLocalFutuGatewayPool()
+_PREFETCH_GATEWAYS: ContextVar[ThreadLocalFutuGatewayPool | None] = ContextVar(
+    "prefetch_gateways", default=None,
+)
+
+
+class _PrefetchGatewayPool(ThreadLocalFutuGatewayPool):
+    """Route scheduled work to its invocation's pool and allow standalone calls."""
+
+    def get_gateway(self, **kwargs: Any) -> Any:
+        pool = _PREFETCH_GATEWAYS.get()
+        return (pool or super()).get_gateway(**kwargs)
+
+    def mark_success(self) -> None:
+        pool = _PREFETCH_GATEWAYS.get()
+        (pool or super()).mark_success()
+
+    def mark_failure(self, failure: Any, *, close_after: int = 2) -> None:
+        pool = _PREFETCH_GATEWAYS.get()
+        (pool or super()).mark_failure(failure, close_after=close_after)
+
+
+_gateway_pool = _PrefetchGatewayPool()
 _logger = logging.getLogger(__name__)
 _DEFAULT_PREFETCH_MAX_WORKERS = 2
 
@@ -2142,21 +2167,30 @@ def _prefetch_required_data_unlocked(
             "global required-data planning identity incomplete for: "
             + ", ".join(sorted(_identity_failed))
         )
-    fetch_plan_cache: dict[int, RequiredDataFetchPlanBundle] = {
-        id(symbol_cfg): _build_prefetch_fetch_plan(
-            symbol_cfg,
-            market_data_provider=market_data_provider,
-            base=base,
-            shared_required=shared_required,
-            opend_fetch_cfg=opend_fetch_cfg,
-            expiration_discovery_cache=expiration_discovery_cache,
-            spot_observation_cache=spot_observation_cache,
-            planning_identities=planning_identities,
-            deadline=deadline,
-            cancelled=cancelled,
-        )
-        for symbol_cfg in fetch_syms
-    }
+    with ExitStack() as planning_resources:
+        if market_data_provider == "opend":
+            expiration_pool = ThreadLocalFutuGatewayPool()
+            planning_resources.callback(expiration_pool.close_registered)
+
+            def open_expiration_gateway(**kwargs: Any) -> Any:
+                return provider_by_name(market_data_provider).get_pooled_quote_gateway(expiration_pool, **kwargs)
+
+            planning_resources.enter_context(_use_pooled_expiration_gateway(open_expiration_gateway))
+        fetch_plan_cache: dict[int, RequiredDataFetchPlanBundle] = {
+            id(symbol_cfg): _build_prefetch_fetch_plan(
+                symbol_cfg,
+                market_data_provider=market_data_provider,
+                base=base,
+                shared_required=shared_required,
+                opend_fetch_cfg=opend_fetch_cfg,
+                expiration_discovery_cache=expiration_discovery_cache,
+                spot_observation_cache=spot_observation_cache,
+                planning_identities=planning_identities,
+                deadline=deadline,
+                cancelled=cancelled,
+            )
+            for symbol_cfg in fetch_syms
+        }
     invalid_plan_symbols = [
         str(symbol_cfg.get("symbol") or "").strip()
         for symbol_cfg in fetch_syms
@@ -2391,6 +2425,8 @@ def _prefetch_required_data_unlocked(
 
     configured_max_workers = _resolve_prefetch_max_workers(cfg)
     fail_budget_consecutive, fail_budget_total = _resolve_failure_budget(cfg)
+    rv_facts = _PrefetchRVFacts()
+    invocation_pool = ThreadLocalFutuGatewayPool() if execution_mode == "inprocess" else None
 
     def _dispatch(symbol_cfg: dict[str, Any]) -> dict[str, Any]:
         check_fetch_control(deadline, cancelled)
@@ -2407,52 +2443,61 @@ def _prefetch_required_data_unlocked(
             return payload
         if execution_mode == 'subprocess':
             return _fetch_one(symbol_cfg)
-        return _fetch_one_inprocess(
-            symbol_cfg,
-            market_data_provider=market_data_provider,
-            base=base,
-            shared_required=shared_required,
-            opend_fetch_cfg=opend_fetch_cfg,
-            batch_cfg=batch_cfg,
-            fetch_plan=_get_fetch_plan(symbol_cfg),
-            expected_fetch_contract=_get_expected_contract(symbol_cfg),
-            producer_run_id=producer_run_id,
-            deadline=deadline,
-            cancelled=cancelled,
-        )
+        pool_token = _PREFETCH_GATEWAYS.set(invocation_pool)
+        token = _PREFETCH_RV_FACTS.set(rv_facts)
+        try:
+            return _fetch_one_inprocess(
+                symbol_cfg,
+                market_data_provider=market_data_provider,
+                base=base,
+                shared_required=shared_required,
+                opend_fetch_cfg=opend_fetch_cfg,
+                batch_cfg=batch_cfg,
+                fetch_plan=_get_fetch_plan(symbol_cfg),
+                expected_fetch_contract=_get_expected_contract(symbol_cfg),
+                producer_run_id=producer_run_id,
+                deadline=deadline,
+                cancelled=cancelled,
+            )
+        finally:
+            _PREFETCH_RV_FACTS.reset(token)
+            _PREFETCH_GATEWAYS.reset(pool_token)
 
     wave_results: list[PrefetchCoordinatorResult] = []
     rate_limit_cooldowns: list[dict[str, Any]] = []
     effective_max_workers = 0
-    for wave_idx, wave in enumerate(budget_plan.waves):
-        check_fetch_control(deadline, cancelled)
-        wave_workers = max(1, min(configured_max_workers, len(wave.symbol_cfgs)))
-        effective_max_workers = max(effective_max_workers, wave_workers)
-        coordinator = PrefetchCoordinator(
-            symbol_cfgs=wave.symbol_cfgs,
-            max_workers=wave_workers,
-            execution_mode=execution_mode,
-            fail_budget_consecutive=fail_budget_consecutive,
-            fail_budget_total=fail_budget_total,
-            dispatch_fn=_dispatch,
-            cleanup_worker_fn=(_gateway_pool.close_current_thread if execution_mode == 'inprocess' else None),
-            short_circuit_rate_limits=False,
-            stop_on_failure_budget=False,
-        )
-        wave_result = coordinator.run()
-        wave_results.append(wave_result)
-        if wave_idx < len(budget_plan.waves) - 1 and _has_option_chain_rate_limit(wave_result.opend_rate_limit_items):
-            wait_sec = float(option_chain_fetch_cfg.get("window_sec") or 30.0)
-            rate_limit_cooldowns.append(
-                {
-                    "after_wave": int(wave.index),
-                    "reason": "opend_rate_limit",
-                    "wait_sec": wait_sec,
-                }
+    with ExitStack() as wave_resources:
+        if invocation_pool is not None:
+            wave_resources.callback(invocation_pool.close_registered)
+        executor = wave_resources.enter_context(ThreadPoolExecutor(max_workers=configured_max_workers))
+        for wave_idx, wave in enumerate(budget_plan.waves):
+            check_fetch_control(deadline, cancelled)
+            wave_workers = max(1, min(configured_max_workers, len(wave.symbol_cfgs)))
+            effective_max_workers = max(effective_max_workers, wave_workers)
+            coordinator = PrefetchCoordinator(
+                symbol_cfgs=wave.symbol_cfgs,
+                max_workers=wave_workers,
+                execution_mode=execution_mode,
+                fail_budget_consecutive=fail_budget_consecutive,
+                fail_budget_total=fail_budget_total,
+                dispatch_fn=_dispatch,
+                short_circuit_rate_limits=False,
+                stop_on_failure_budget=False,
             )
-            _sleep_after_rate_limit_wave(wait_sec, **(
-                {"deadline": deadline, "cancelled": cancelled} if deadline is not None or cancelled is not None else {}
-            ))
+            wave_result = coordinator._run_with_executor(executor)
+            wave_results.append(wave_result)
+            if wave_idx < len(budget_plan.waves) - 1 and _has_option_chain_rate_limit(wave_result.opend_rate_limit_items):
+                wait_sec = float(option_chain_fetch_cfg.get("window_sec") or 30.0)
+                rate_limit_cooldowns.append(
+                    {
+                        "after_wave": int(wave.index),
+                        "reason": "opend_rate_limit",
+                        "wait_sec": wait_sec,
+                    }
+                )
+                _sleep_after_rate_limit_wave(wait_sec, **(
+                    {"deadline": deadline, "cancelled": cancelled} if deadline is not None or cancelled is not None else {}
+                ))
     max_workers = effective_max_workers
     coordinator_result = _merge_coordinator_results(
         wave_results,
@@ -2472,9 +2517,6 @@ def _prefetch_required_data_unlocked(
         fetch_metrics=fetch_metrics,
         dedupe=symbol_plan.summary(),
     )
-
-    if execution_mode == 'inprocess':
-        _gateway_pool.close_registered()
 
     return {
         'schema_version': SCHEMA_VERSION_V1,

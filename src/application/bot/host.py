@@ -9,7 +9,7 @@ from contextlib import contextmanager
 from dataclasses import replace
 from threading import Lock
 
-from jsonschema import validate
+from jsonschema.validators import validator_for
 
 from src.application.bot import tools as bot_tools
 from src.application.bot.contracts import AppResult, ExecutionContract, new_id
@@ -223,6 +223,7 @@ def run_contract(contract: ExecutionContract, *, model_settings: ModelSettings |
         log.record("tool_discovery_mode", {"mode": mode, "allowed_tool_count": len(business_descriptions),
                                             "initial_tool_count": len(descriptions)})
         schemas = {item["name"]: item["input_schema"] for item in business_descriptions + descriptions}
+        validators = {}
         log.record("scene_prepared", {"scene": manifest.scene_name, "scene_version": manifest.scene_version,
                    "tool_count": len(descriptions), "runtime": "python", **manifest.provenance})
 
@@ -242,7 +243,12 @@ def run_contract(contract: ExecutionContract, *, model_settings: ModelSettings |
                 elif name in DISCOVERY_NAMES and discovery is not None:
                     response = discovery.call(name, arguments)
                 else:
-                    validate(arguments, schemas[name])
+                    if name not in validators:
+                        schema = schemas[name]
+                        validator = validator_for(schema)
+                        validator.check_schema(schema)
+                        validators[name] = validator(schema)
+                    validators[name].validate(arguments)
                 if rejection is not None or (discovery is not None and (not supplied or name in DISCOVERY_NAMES)):
                     pass
                 elif name == CONTROL_PREVIEW_TOOL:

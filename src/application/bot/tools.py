@@ -285,16 +285,20 @@ def _route_read_market(tool_name: str, explicit: dict[str, Any], fixed: dict[str
         target_path = runtime_root / DEFAULT_CONFIGS[target]
     else:
         target_path = primary_path
-    from src.application.bot.config_scope import BotConfigScopeError, resolve_trusted_config_scope
+    from src.application.bot.config_scope import (
+        BotConfigScopeError, _resolve_trusted_config, resolve_trusted_config_scope,
+    )
     try:
-        actual, canonical, _authority = resolve_trusted_config_scope(config_key=None, config_path=str(target_path))
+        if calibration is None:
+            actual, canonical, _authority = resolve_trusted_config_scope(config_key=None, config_path=str(target_path))
+        else:
+            actual, canonical, _authority, config = _resolve_trusted_config(config_key=None, config_path=str(target_path))
     except (BotConfigScopeError, OSError, RuntimeError, ValueError):
         return fixed, "selected market config is unavailable or stale"
     if actual != target:
         return fixed, "selected market config identity differs from the requested market"
     if calibration is not None:
         try:
-            _path, config = load_runtime_config(config_path=canonical)
             target_calibration = calibrate_symbol(calibration.canonical_symbol, config=config)
         except Exception:
             return fixed, "selected symbol configuration is unavailable"

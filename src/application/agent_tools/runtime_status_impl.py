@@ -21,12 +21,13 @@ from src.application.runtime_config_freshness import (
 )
 from src.application.runtime_config_paths import resolve_data_config_ref
 from src.application.runtime_trigger_context import build_trigger_context
-from src.application.service_deploy import service_status_from_profile
+from src.application.service_deploy import _service_status_read_scope, _systemd_properties, service_status_from_profile
 from src.application.service_drift import service_drift_status
 from src.application.notification_delivery_route import resolve_notification_delivery_route
 from src.application.system_alerts import system_alert_delivery_status
 from src.application.llm_provider_registry import provider_requires_api_key
 from src.application.secret_store import SecretError, resolve_secret_status
+from src.application.secret_store.runtime import _secret_status_read_scope
 from src.application.trades.account_mapping import resolve_trade_intake_config
 from src.application.trades.state import normalize_trade_intake_state_payload
 from src.application.trades.listener_status import (
@@ -36,6 +37,7 @@ from src.application.trades.state_reconcile import (
     TradeIntakePreviewObservation,
     preview_trade_intake_reconciliation_from_sqlite,
     trade_intake_preview_observation,
+    trade_intake_preview_read_scope,
 )
 from src.application.payload_helpers import as_dict as _dict
 from src.application.payload_helpers import first_text as _first_text
@@ -1329,10 +1331,13 @@ def _tick_health_from_artifacts(
 
 
 def _tick_unit_execution_status(market: str) -> str:
+    name = f"options-monitor-tick-{market}.service"
+    observed = _systemd_properties([name])
+    if name in observed:
+        return _tick_unit_result(observed[name])
     try:
         result = subprocess.run(
-            ["systemctl", "show", f"options-monitor-tick-{market}.service",
-             "--property=Result", "--property=ExecMainStatus"],
+            ["systemctl", "show", name, "--property=Result", "--property=ExecMainStatus"],
             capture_output=True, text=True, timeout=3, check=False,
         )
     except (OSError, subprocess.TimeoutExpired):
@@ -1340,6 +1345,10 @@ def _tick_unit_execution_status(market: str) -> str:
     if result.returncode != 0:
         return "unknown"
     fields = dict(line.split("=", 1) for line in result.stdout.splitlines() if "=" in line)
+    return _tick_unit_result(fields)
+
+
+def _tick_unit_result(fields: dict[str, str]) -> str:
     unit_result = fields.get("Result", "").strip()
     exit_status = fields.get("ExecMainStatus", "").strip()
     if unit_result and unit_result != "success":
@@ -2277,6 +2286,8 @@ def _latest_scanned_run_payload(
     }
 
 
+@_service_status_read_scope()
+@_secret_status_read_scope()
 def private_runtime_status_tool(
     payload: dict[str, Any],
     *,
@@ -2411,73 +2422,74 @@ def private_runtime_status_tool(
         sources_raw = intake_cfg.get("sources")
         sources = sources_raw if isinstance(sources_raw, list) else []
         if sources and not explicit_intake_paths:
-            for source in sources:
-                if not isinstance(source, dict):
-                    continue
-                if source.get("account") and source["account"] not in accounts:
-                    continue
-                source_status_path = _trade_intake_source_path(
-                    source.get("status_path"),
-                    base=base,
-                    state_dir=state_dir,
-                )
-                source_state_path = _trade_intake_source_path(
-                    source.get("state_path"),
-                    base=base,
-                    state_dir=state_dir,
-                )
-                source_audit_path = _trade_intake_source_path(
-                    source.get("audit_path"),
-                    base=base,
-                    state_dir=state_dir,
-                )
-                status_info = _json_file_info(
-                    source_status_path,
-                    base=base,
-                    read_json_object_or_empty=read_json_object_or_empty,
-                )
-                state_info = _trade_intake_state_info(
-                    source_state_path,
-                    base=base,
-                )
-                audit_info = _file_info(
-                    source_audit_path,
-                    base=base,
-                )
-                state_json = state_info.get("json")
-                status_json = status_info.get("json")
-                state_payload: dict[str, Any] = state_json if isinstance(state_json, dict) else {}
-                status_payload: dict[str, Any] = status_json if isinstance(status_json, dict) else {}
-                source_summary = _trade_intake_summary(state_payload, status_payload,
-                    accounts=[source["account"]] if source.get("account") else accounts,
-                    source=source.get("id"), market=desired_market)
-                if not source.get("enabled"):
-                    source_summary["attribution_observations"] = []
-                source_summary.update(_trade_intake_state_availability([
-                    {"enabled": bool(source.get("enabled")), "state": state_info},
-                ]))
-                source_summary.update(
-                    _trade_intake_reconciliation_summaries(
-                        state_path=source_state_path,
-                        audit_path=source_audit_path,
-                        ledger_store=ledger_store,
+            with trade_intake_preview_read_scope():
+                for source in sources:
+                    if not isinstance(source, dict):
+                        continue
+                    if source.get("account") and source["account"] not in accounts:
+                        continue
+                    source_status_path = _trade_intake_source_path(
+                        source.get("status_path"),
+                        base=base,
+                        state_dir=state_dir,
                     )
-                )
-                source_infos.append(
-                    {
-                        "id": source.get("id"),
-                        "account": source.get("account"),
-                        "enabled": bool(source.get("enabled")),
-                        "mode": source.get("mode"),
-                        "host": source.get("host"),
-                        "port": source.get("port"),
-                        "runtime_identity": str(ledger_runtime_root.resolve()),
-                        "status": status_info,
-                        "state": state_info,
-                        "audit": audit_info,
-                        "summary": source_summary,
-                    }
-                )
+                    source_state_path = _trade_intake_source_path(
+                        source.get("state_path"),
+                        base=base,
+                        state_dir=state_dir,
+                    )
+                    source_audit_path = _trade_intake_source_path(
+                        source.get("audit_path"),
+                        base=base,
+                        state_dir=state_dir,
+                    )
+                    status_info = _json_file_info(
+                        source_status_path,
+                        base=base,
+                        read_json_object_or_empty=read_json_object_or_empty,
+                    )
+                    state_info = _trade_intake_state_info(
+                        source_state_path,
+                        base=base,
+                    )
+                    audit_info = _file_info(
+                        source_audit_path,
+                        base=base,
+                    )
+                    state_json = state_info.get("json")
+                    status_json = status_info.get("json")
+                    state_payload: dict[str, Any] = state_json if isinstance(state_json, dict) else {}
+                    status_payload: dict[str, Any] = status_json if isinstance(status_json, dict) else {}
+                    source_summary = _trade_intake_summary(state_payload, status_payload,
+                        accounts=[source["account"]] if source.get("account") else accounts,
+                        source=source.get("id"), market=desired_market)
+                    if not source.get("enabled"):
+                        source_summary["attribution_observations"] = []
+                    source_summary.update(_trade_intake_state_availability([
+                        {"enabled": bool(source.get("enabled")), "state": state_info},
+                    ]))
+                    source_summary.update(
+                        _trade_intake_reconciliation_summaries(
+                            state_path=source_state_path,
+                            audit_path=source_audit_path,
+                            ledger_store=ledger_store,
+                        )
+                    )
+                    source_infos.append(
+                        {
+                            "id": source.get("id"),
+                            "account": source.get("account"),
+                            "enabled": bool(source.get("enabled")),
+                            "mode": source.get("mode"),
+                            "host": source.get("host"),
+                            "port": source.get("port"),
+                            "runtime_identity": str(ledger_runtime_root.resolve()),
+                            "status": status_info,
+                            "state": state_info,
+                            "audit": audit_info,
+                            "summary": source_summary,
+                        }
+                    )
 
         if source_infos:
             if len(source_infos) == 1:

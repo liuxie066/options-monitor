@@ -5,6 +5,7 @@ import json
 import re
 import shlex
 from datetime import datetime, timezone
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
@@ -392,15 +393,43 @@ def build_inline_generated_metadata(
     return generated
 
 
+@lru_cache(maxsize=32)
+def _yaml_source_cache(path: Path, market: str) -> dict[str, tuple]:
+    return {}
+
+
+def _yaml_effective_fingerprint(path: Path, *, market: str, expected_raw: str) -> dict[str, str]:
+    from src.application.config_yaml import (
+        _load_yaml_config_snapshot, market_user_config_fingerprint, yaml_to_market_user_config,
+    )
+
+    try:
+        info = path.stat()
+    except FileNotFoundError:
+        # Keep the existing missing-YAML error category.
+        _load_yaml_config_snapshot(path)
+        raise
+    state = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+    cache = _yaml_source_cache(path, market)
+    previous = cache.get("verified")
+    if previous is not None:
+        old_state, old_digest, old_fingerprint = previous
+        if state == old_state:
+            return old_fingerprint
+        if expected_raw == old_digest and _file_sha256(path) == old_digest:
+            # The YAML bytes were already validated for this market.
+            cache["verified"] = (state, old_digest, old_fingerprint)
+            return old_fingerprint
+    raw_cfg, digest = _load_yaml_config_snapshot(path)
+    current = market_user_config_fingerprint(yaml_to_market_user_config(raw_cfg, market=market), market=market)
+    cache["verified"] = (state, digest, current)
+    return current
+
+
 def _check_yaml_effective_source(
     item: dict[str, Any], *, repo_root: Path, market: str,
 ) -> dict[str, Any] | None:
-    from src.application.config_yaml import (
-        YAML_MARKET_USER_FINGERPRINT_KIND,
-        load_yaml_config_file,
-        market_user_config_fingerprint,
-        yaml_to_market_user_config,
-    )
+    from src.application.config_yaml import YAML_MARKET_USER_FINGERPRINT_KIND
 
     effective = item.get("effective")
     raw_path = item.get("path")
@@ -425,10 +454,7 @@ def _check_yaml_effective_source(
 
     try:
         path = _resolve_metadata_path(raw_path, repo_root=repo_root)
-        raw_cfg = load_yaml_config_file(path)
-        current = market_user_config_fingerprint(
-            yaml_to_market_user_config(raw_cfg, market=market), market=market,
-        )
+        current = _yaml_effective_fingerprint(path, market=market, expected_raw=item["sha256"].lower())
     except Exception as exc:
         # Parser/converter messages may contain source values; expose only the error category.
         return {

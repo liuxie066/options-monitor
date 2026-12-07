@@ -14,7 +14,7 @@ import math
 from numbers import Real
 from typing import Any, Iterable, Mapping
 
-from domain.domain.bsm_lite import BSM_MODEL_NAME, bsm_greeks, bsm_price
+from domain.domain.bsm_lite import BSM_MODEL_NAME, _price_grid, bsm_greeks
 from domain.domain.time_conventions import CALENDAR_DAYS_PER_YEAR, TRADING_DAYS_PER_YEAR
 
 PORTFOLIO_GREEKS_STRESS_SCHEMA_VERSION = "portfolio.greeks_stress.v1"
@@ -319,6 +319,11 @@ def _resolve_option_greeks(
     t_years: float,
     rate: float,
 ) -> tuple[float, float, float, float]:
+    if (
+        leg.provider_delta is not None and leg.provider_gamma is not None
+        and leg.provider_theta is not None and leg.provider_vega is not None
+    ):
+        return leg.provider_delta, leg.provider_gamma, leg.provider_theta, leg.provider_vega
     model_greeks = bsm_greeks(
         spot=leg.spot,
         strike=leg.strike,
@@ -344,36 +349,19 @@ def _option_stress_grid_deltas(
     spot_shocks: tuple[float, ...],
     vol_shocks: tuple[float, ...],
 ) -> dict[tuple[float, float], float]:
-    base_val = max(
-        bsm_price(
-            spot=leg.spot,
-            strike=leg.strike,
-            t_years=t_years,
-            rate=rate,
-            dividend_yield=leg.dividend_yield,
-            sigma=leg.implied_volatility,
-            option_type=leg.option_type,
-        ),
-        _intrinsic(leg.option_type, spot=leg.spot, strike=leg.strike),
+    shocked_spots = tuple(max(1e-6, leg.spot * (1.0 + ds)) for ds in spot_shocks)
+    shocked_vols = tuple(max(0.01, leg.implied_volatility + dv) for dv in vol_shocks)
+    base_price, grid = _price_grid(
+        spot=leg.spot, strike=leg.strike, t_years=t_years, rate=rate,
+        dividend_yield=leg.dividend_yield, sigma=leg.implied_volatility,
+        option_type=leg.option_type, shocked_spots=shocked_spots, shocked_vols=shocked_vols,
     )
+    base_val = max(base_price, _intrinsic(leg.option_type, spot=leg.spot, strike=leg.strike))
     deltas: dict[tuple[float, float], float] = {}
-    for ds in spot_shocks:
-        shocked_spot = max(1e-6, leg.spot * (1.0 + ds))
-        for dv in vol_shocks:
-            shocked_vol = max(0.01, leg.implied_volatility + dv)
-            shocked_val = max(
-                bsm_price(
-                    spot=shocked_spot,
-                    strike=leg.strike,
-                    t_years=t_years,
-                    rate=rate,
-                    dividend_yield=leg.dividend_yield,
-                    sigma=shocked_vol,
-                    option_type=leg.option_type,
-                ),
-                _intrinsic(leg.option_type, spot=shocked_spot, strike=leg.strike),
-            )
-            deltas[(ds, dv)] = signed_units * (shocked_val - base_val)
+    for ds, shocked_spot, prices in zip(spot_shocks, shocked_spots, grid):
+        intrinsic = _intrinsic(leg.option_type, spot=shocked_spot, strike=leg.strike)
+        for dv, price in zip(vol_shocks, prices):
+            deltas[(ds, dv)] = signed_units * (max(price, intrinsic) - base_val)
     return deltas
 
 

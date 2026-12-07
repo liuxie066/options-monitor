@@ -1,10 +1,14 @@
 from __future__ import annotations
 
+from collections import OrderedDict
 from contextlib import contextmanager
 from contextvars import ContextVar
+from copy import deepcopy
 from datetime import datetime, timezone
+from threading import Lock
 from typing import Any
 
+from src.application.ledger.api import performance_ledger_cache_token
 from src.application.performance.query_contracts import PerformanceQueryError
 from src.application.query_cursor import CursorError, decode_cursor, digest, encode_cursor
 from domain.domain.ledger.position_fields import normalize_account
@@ -31,6 +35,10 @@ _OPTION_PERFORMANCE_INPUT_FIELDS = frozenset(
         "cursor",
     }
 )
+
+_PAGE_CACHE_LIMIT = 8
+_PAGE_CACHE_LOCK = Lock()
+_PAGE_CACHE: OrderedDict[tuple[Any, ...], dict[str, Any]] = OrderedDict()
 
 
 def normalize_option_performance_request(
@@ -244,7 +252,7 @@ def option_performance_report_tool(
     mask_path,
     now_ms: int | None = None,
 ) -> tuple[dict[str, Any], list[str], dict[str, Any]]:
-    from src.application.performance.service import OptionPerformanceReadError
+    from src.application.performance.service import OptionPerformanceReadError, build_option_period_performance as canonical_report
 
     contextual_now_ms = _OPTION_PERFORMANCE_REPORT_NOW_MS.get()
     report_now_ms = int(
@@ -289,16 +297,36 @@ def option_performance_report_tool(
             details={"reason_codes": ["ledger_read_failed"]},
         ) from exc
     try:
-        data = build_option_period_performance(
-            repo,
-            period=window,
-            config_key=request["config_key"],
-            configured_accounts=accounts_from_config(cfg, fallback=()),
-            account=request.get("account"),
-            broker=request.get("broker"),
-            include_rows=request["include_rows"],
-            basis=request["basis"],
-        )
+        arguments = {
+            "period": window,
+            "config_key": request["config_key"],
+            "configured_accounts": accounts_from_config(cfg, fallback=()),
+            "account": request.get("account"),
+            "broker": request.get("broker"),
+            "include_rows": request["include_rows"],
+            "basis": request["basis"],
+        }
+        observation = (performance_ledger_cache_token(repo)
+                       if paged and query["view"] != "summary" and build_option_period_performance is canonical_report
+                       else None)
+        cache_key = (
+            observation, window, arguments["config_key"], tuple(arguments["configured_accounts"]),
+            arguments["account"], arguments["broker"], arguments["include_rows"], arguments["basis"],
+        ) if observation is not None else None
+        data = None
+        if cache_key is not None:
+            with _PAGE_CACHE_LOCK:
+                data = _PAGE_CACHE.get(cache_key)
+                if data is not None:
+                    _PAGE_CACHE.move_to_end(cache_key)
+        if data is None:
+            data = build_option_period_performance(repo, **arguments)
+            if cache_key is not None and observation == performance_ledger_cache_token(repo):
+                with _PAGE_CACHE_LOCK:
+                    _PAGE_CACHE[cache_key] = data
+                    _PAGE_CACHE.move_to_end(cache_key)
+                    if len(_PAGE_CACHE) > _PAGE_CACHE_LIMIT:
+                        _PAGE_CACHE.popitem(last=False)
     except OptionPerformanceReadError as exc:
         raise PerformanceQueryError(
             code="READ_ERROR",
@@ -307,6 +335,8 @@ def option_performance_report_tool(
         ) from exc
     if paged:
         data = _page_option_performance(data, query, page_state, report_now_ms=report_now_ms)
+        if cache_key is not None:
+            data = deepcopy(data)
     return (
         data,
         [],

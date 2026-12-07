@@ -1,10 +1,13 @@
 from __future__ import annotations
 
+from collections import OrderedDict
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 from functools import cached_property, partial
 from pathlib import Path
+import sqlite3
+from threading import Lock
 from typing import Any, Callable, Iterable, Mapping
 
 from domain.domain.lifecycle_allocation import resolve_allocations, validate_stock_settlement_allocation_group
@@ -99,6 +102,48 @@ def open_performance_query_ledger_from_data_config(*, base: Path, data_config: s
     resolved = resolve_position_data_config_path(base=base, data_config=data_config)
     sqlite_path = resolve_position_ledger_sqlite_path(base=base, data_config=resolved)
     return resolved, open_performance_query_repo(sqlite_path)
+
+
+_PERFORMANCE_CACHE_DATABASE_LIMIT = 8
+_PERFORMANCE_CACHE_DATABASE_LOCK = Lock()
+_PERFORMANCE_CACHE_DATABASES: OrderedDict[Path, tuple[tuple[int, int], object, sqlite3.Connection]] = OrderedDict()
+
+
+def performance_ledger_cache_token(repo: Any) -> tuple[Any, ...] | None:
+    """Identify one observed generation of the canonical performance ledger.
+
+    Other repository implementations have no proven change token.
+    """
+    from src.application.ledger.read_only_evidence import _ReadOnlyPerformanceQueryRepository
+
+    if type(repo) is not _ReadOnlyPerformanceQueryRepository:
+        return None
+    path = repo.db_path
+    try:
+        info = path.stat()
+        identity = (info.st_dev, info.st_ino)
+        sidecars = []
+        for suffix in ("-wal", "-journal"):
+            try:
+                stat = Path(f"{path}{suffix}").stat()
+                sidecars.append((stat.st_dev, stat.st_ino, stat.st_ctime_ns, stat.st_mtime_ns, stat.st_size))
+            except FileNotFoundError:
+                sidecars.append(None)
+        with _PERFORMANCE_CACHE_DATABASE_LOCK:
+            active = _PERFORMANCE_CACHE_DATABASES.get(path)
+            if active is None or active[0] != identity:
+                if active is not None:
+                    _PERFORMANCE_CACHE_DATABASES.pop(path)[2].close()
+                conn = sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True, check_same_thread=False)
+                active = (identity, object(), conn)
+                _PERFORMANCE_CACHE_DATABASES[path] = active
+                if len(_PERFORMANCE_CACHE_DATABASES) > _PERFORMANCE_CACHE_DATABASE_LIMIT:
+                    _PERFORMANCE_CACHE_DATABASES.popitem(last=False)[1][2].close()
+            _PERFORMANCE_CACHE_DATABASES.move_to_end(path)
+            version = active[2].execute("PRAGMA data_version").fetchone()[0]
+        return (path, active[1], version, info.st_ctime_ns, info.st_mtime_ns, info.st_size, *sidecars)
+    except (OSError, sqlite3.Error):
+        return None
 
 
 def resolve_position_data_config_path(
@@ -777,6 +822,21 @@ class _LifecycleTerminalEventIndex:
     def evidence_ids(self) -> set[str]:
         return {row["evidence_id"] for row in self.facts["account_lifecycle_evidence"]}
 
+    @cached_property
+    def case_resolutions_by_id(self) -> dict[str, dict[str, Any]]:
+        resolutions = {}
+        for row in (self.facts.get("account_lifecycle_resolution") or {}).get("case_resolutions", []):
+            resolutions.setdefault(row.get("case_id"), row)
+        return resolutions
+
+    @cached_property
+    def allocations_by_case_id(self) -> dict[str, list[dict[str, Any]]]:
+        allocations: dict[str, list[dict[str, Any]]] = {}
+        for row in self.facts.get("account_lifecycle_allocations") or []:
+            if isinstance(row, dict):
+                allocations.setdefault(row.get("case_id"), []).append(row)
+        return allocations
+
 
 def lifecycle_terminal_event_prover(
     facts: dict[str, Any],
@@ -792,8 +852,8 @@ def proven_lifecycle_terminal_events(
     manifest = case.get("target_contracts_by_lot")
     if not isinstance(manifest, dict) or not manifest or any(not _positive_contract_count(value) for value in manifest.values()):
         return []
-    case_resolution = next((row for row in (facts.get("account_lifecycle_resolution") or {}).get("case_resolutions", [])
-                            if row.get("case_id") == case["case_id"]), {})
+    index = _index if _index is not None else _LifecycleTerminalEventIndex(facts)
+    case_resolution = index.case_resolutions_by_id.get(case["case_id"], {})
     if case_resolution.get("status") not in {"direct", "bridged"}:
         return []
     anchored: dict[str, int] = {}
@@ -802,8 +862,7 @@ def proven_lifecycle_terminal_events(
             anchored[lot] = anchored.get(lot, 0) + _positive_contract_count(count)
     if anchored != manifest:
         return []
-    allocations = [row for row in facts.get("account_lifecycle_allocations") or [] if isinstance(row, dict) and row.get("case_id") == case["case_id"]]
-    index = _index if _index is not None else _LifecycleTerminalEventIndex(facts)
+    allocations = index.allocations_by_case_id.get(case["case_id"], [])
     voided = index.voided
     try:
         resolution = resolve_allocations(manifest, allocations, void_event_ids=voided)
@@ -1252,6 +1311,7 @@ def position_projection_verify_state(base: Path) -> dict[str, Any]:
 
 
 __all__ = [
+    "performance_ledger_cache_token",
     "AssignedStockEventLog",
     "assigned_stock_event_log",
     "PositionLotSnapshot",

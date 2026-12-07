@@ -80,20 +80,21 @@ class SnapshotSecretProvider:
         with self._lock:
             if key not in self._values:
                 self._values[key] = self._provider.get(logical_name, legacy_env_name=legacy_env_name)
+                self._statuses.pop(key, None)
             return self._values[key]
 
     def status(self, logical_name: str, *, legacy_env_name: str | None = None) -> SecretStatus:
         key = logical_name
         with self._lock:
+            if key not in self._statuses:
+                self._statuses[key] = self._provider.status(logical_name, legacy_env_name=legacy_env_name)
             if key in self._values:
                 return SecretStatus(
                     logical_name=logical_name,
                     configured=bool(self._values[key]),
                     backend=self.backend_name,
-                    source=self._provider.status(logical_name, legacy_env_name=legacy_env_name).source,
+                    source=self._statuses[key].source,
                 )
-            if key not in self._statuses:
-                self._statuses[key] = self._provider.status(logical_name, legacy_env_name=legacy_env_name)
             return self._statuses[key]
 
 

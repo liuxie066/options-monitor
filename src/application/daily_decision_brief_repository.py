@@ -3,12 +3,14 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+from collections import OrderedDict
 from contextlib import ExitStack, contextmanager, nullcontext
 from contextvars import ContextVar
 from copy import deepcopy
 from datetime import datetime, timezone
 from functools import lru_cache
 from pathlib import Path
+from threading import Lock
 from typing import Any, Callable, Iterable, Iterator, Mapping
 
 from domain.domain.daily_decision_brief import (
@@ -68,16 +70,22 @@ _SuccessfulRevisionSources = dict[
 # corruption and identity tampering must fail closed), but an observation whose
 # content hash is unchanged has already passed deep normalization; reuse that
 # result for this process. A changed payload gets a new key and is normalized
-# again, so a stale entry can never authorize changed evidence. Entries are
-# ~1MB deep per brief, so the bound is a count; when it is exceeded the oldest
-# observation is dropped rather than the whole table, which keeps a cyclic
-# read of one account's history (a few hundred sources) fully cached.
-_ValidatedBriefSources = dict[
-    tuple[str, str, str, str, int, str, str],
-    tuple[dict[str, Any], tuple[str, ...]],
-]
-_VALIDATED_BRIEF_CACHE: _ValidatedBriefSources = {}
-_VALIDATED_BRIEF_CACHE_LIMIT = 256
+# again. Bound retained source revisions and favor those read most recently.
+_BriefCacheKey = tuple[str, str, str, str, int, str, str]
+_ValidatedBrief = tuple[dict[str, Any], tuple[str, ...]]
+_VALIDATED_BRIEF_CACHE: OrderedDict[_BriefCacheKey, _ValidatedBrief] = OrderedDict()
+_VALIDATED_BRIEF_CACHE_LIMIT = 1024
+_VALIDATED_BRIEF_CACHE_LOCK = Lock()
+
+
+def _get_validated_brief(key: _BriefCacheKey) -> _ValidatedBrief | None:
+    with _VALIDATED_BRIEF_CACHE_LOCK:
+        value = _VALIDATED_BRIEF_CACHE.get(key)
+        if value is not None:
+            _VALIDATED_BRIEF_CACHE.move_to_end(key)
+        return value
+
+
 _MISSING = object()
 _RETIRED_AI_MESSAGE_MARKERS = (
     "AI建议",
@@ -530,23 +538,24 @@ def read_daily_decision_brief_recovery_source(
     store = DecisionHistoryStore(history_path(Path(base).resolve()))
     previous = None
     try:
-        for revision in store.revisions(account=account, market=market, market_date=day):
-            row = store.get(account=account, market=market, market_date=day, revision=revision, successful=True)
-            if row is None:
-                continue
-            brief = normalize_persisted_daily_decision_brief(row["payload"])
-            intent = row["input"].get("notification_recovery_intent")
-            if (isinstance(intent, Mapping)
-                    and intent.get("scheduled_target_market") == scheduled_target_market
-                    and intent.get("original_failure_key") == original_failure_key
-                    and intent.get("original_failure_digest") == original_failure_digest):
-                return {
-                    "available": True, "brief": brief, "previous_successful_brief": previous,
-                    "recovery_intent": deepcopy(dict(intent)),
-                    "current_revision": brief["revision"], "current_brief_digest": daily_brief_digest(brief),
-                    "current_candidate_identities": sorted(_candidate_identity_set(brief)),
-                }
-            previous = brief
+        with store.connect() as conn:
+            for revision in store.revisions(account=account, market=market, market_date=day, conn=conn):
+                row = store.get(account=account, market=market, market_date=day, revision=revision, successful=True, conn=conn)
+                if row is None:
+                    continue
+                brief = normalize_persisted_daily_decision_brief(row["payload"])
+                intent = row["input"].get("notification_recovery_intent")
+                if (isinstance(intent, Mapping)
+                        and intent.get("scheduled_target_market") == scheduled_target_market
+                        and intent.get("original_failure_key") == original_failure_key
+                        and intent.get("original_failure_digest") == original_failure_digest):
+                    return {
+                        "available": True, "brief": brief, "previous_successful_brief": previous,
+                        "recovery_intent": deepcopy(dict(intent)),
+                        "current_revision": brief["revision"], "current_brief_digest": daily_brief_digest(brief),
+                        "current_candidate_identities": sorted(_candidate_identity_set(brief)),
+                    }
+                previous = brief
     except (DecisionHistoryError, OSError) as exc:
         raise DailyDecisionBriefStateError(str(exc)) from exc
     return {"available": False}
@@ -1184,21 +1193,22 @@ def read_daily_brief_fanout_recovery_source(
     account, market, day = (_normalize_account(account), _normalize_market(market),
         _normalize_market_date(market_trading_date))
     try:
-        for revision in store.revisions(account=account, market=market, market_date=day):
-            row = store.get(account=account, market=market, market_date=day, revision=revision, successful=True)
-            if row is None:
-                continue
-            intent = row["input"].get("notification_recovery_intent") or {}
-            for recovery in intent.get("fanout_recoveries", []):
-                if (recovery["original_failure_child_id"] != original_failure_child_id
-                        or recovery["original_failure_spec_digest"] != original_failure_spec_digest):
+        with store.connect() as conn:
+            for revision in store.revisions(account=account, market=market, market_date=day, conn=conn):
+                row = store.get(account=account, market=market, market_date=day, revision=revision, successful=True, conn=conn)
+                if row is None:
                     continue
-                brief = normalize_persisted_daily_decision_brief(row["payload"])
-                generated = datetime.fromisoformat(brief["generated_at_utc"].replace("Z", "+00:00"))
-                if after < generated <= before and generated < datetime.fromisoformat(recovery["cutoff_utc"]):
-                    return {"brief": brief, "recovery_intent": deepcopy(recovery),
-                        "current_candidate_identities": sorted(_candidate_identity_set(brief)),
-                        "current_revision": brief["revision"], "current_brief_digest": daily_brief_digest(brief)}
+                intent = row["input"].get("notification_recovery_intent") or {}
+                for recovery in intent.get("fanout_recoveries", []):
+                    if (recovery["original_failure_child_id"] != original_failure_child_id
+                            or recovery["original_failure_spec_digest"] != original_failure_spec_digest):
+                        continue
+                    brief = normalize_persisted_daily_decision_brief(row["payload"])
+                    generated = datetime.fromisoformat(brief["generated_at_utc"].replace("Z", "+00:00"))
+                    if after < generated <= before and generated < datetime.fromisoformat(recovery["cutoff_utc"]):
+                        return {"brief": brief, "recovery_intent": deepcopy(recovery),
+                            "current_candidate_identities": sorted(_candidate_identity_set(brief)),
+                            "current_revision": brief["revision"], "current_brief_digest": daily_brief_digest(brief)}
     except (DecisionHistoryError, OSError) as exc:
         raise DailyDecisionBriefStateError(str(exc)) from exc
     return None
@@ -2001,7 +2011,7 @@ def _read_brief_result(
             cache_key = observation._validated_sources.pop(
                 (market_trading_date, revision, _observed_source_content_hash(raw)), None)
             if cache_key is not None:
-                validated = _VALIDATED_BRIEF_CACHE.get(cache_key)
+                validated = _get_validated_brief(cache_key)
         if validated is None:
             brief = _normalize_persisted_brief(
                 raw, path=path, account=account, market=market, source_digests=digests,
@@ -2832,7 +2842,7 @@ def _read_validated_successful_revision_source(
             raise DailyDecisionBriefStateError(f"daily brief state is not an object: {revision_path}")
         observation_digest = _observed_source_content_hash(raw)
         cache_key = (*key, observation_digest)
-        cached = _VALIDATED_BRIEF_CACHE.get(cache_key)
+        cached = _get_validated_brief(cache_key)
         if cached is not None:
             # Envelope validation only inspects this brief. Other callers receive
             # an independent object so their edits cannot change cached evidence.
@@ -2846,10 +2856,13 @@ def _read_validated_successful_revision_source(
                 raise DailyDecisionBriefStateError(
                     f"daily brief state is incompatible: {revision_path}: {exc}"
                 ) from exc
-            if len(_VALIDATED_BRIEF_CACHE) >= _VALIDATED_BRIEF_CACHE_LIMIT:
-                del _VALIDATED_BRIEF_CACHE[next(iter(_VALIDATED_BRIEF_CACHE))]
-            # Normalization produced a fresh tree. Mutable callers need an independent copy.
-            _VALIDATED_BRIEF_CACHE[cache_key] = (brief if read_only else deepcopy(brief), compatible_digests)
+            # Mutable callers need an independent copy.
+            entry = (brief if read_only else deepcopy(brief), compatible_digests)
+            with _VALIDATED_BRIEF_CACHE_LOCK:
+                _VALIDATED_BRIEF_CACHE[cache_key] = entry
+                _VALIDATED_BRIEF_CACHE.move_to_end(cache_key)
+                if len(_VALIDATED_BRIEF_CACHE) > _VALIDATED_BRIEF_CACHE_LIMIT:
+                    _VALIDATED_BRIEF_CACHE.popitem(last=False)
         if brief["account"] != account or brief["market"] != market:
             raise DailyDecisionBriefStateError(f"daily brief state identity mismatch: {revision_path}")
         if brief["market_trading_date"] != market_trading_date or int(brief["revision"]) != revision:

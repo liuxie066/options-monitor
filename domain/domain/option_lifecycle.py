@@ -163,27 +163,34 @@ def build_lifecycle_case(
     }
 
 
+def _active_close_event_id(allocation: dict[str, Any], voided: set[str]) -> str | None:
+    if str(allocation.get("terminal_type") or "").strip().lower() != "close":
+        return None
+    event_id = str(allocation.get("canonical_terminal_event_id") or "").strip()
+    return None if event_id in voided or bool(allocation.get("voided")) else event_id
+
+
+def _index_lifecycle_events(trade_events: Iterable[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    return {str(event.get("event_id") or ""): event for event in trade_events if isinstance(event, dict)}
+
+
 def pending_close_quantities(
     allocations: Iterable[dict[str, Any]],
     trade_events: Iterable[dict[str, Any]],
     *,
     void_event_ids: Iterable[str] = (),
+    _events_by_id: Mapping[str, dict[str, Any]] | None = None,
 ) -> dict[str, int]:
     """Read reason-pending quantities from effective close events."""
     voided = set(void_event_ids)
-    events = {
-        str(event.get("event_id") or ""): event
-        for event in trade_events
-        if isinstance(event, dict)
-    }
     pending: dict[str, int] = {}
     for allocation in allocations:
-        if str(allocation.get("terminal_type") or "").strip().lower() != "close":
+        event_id = _active_close_event_id(allocation, voided)
+        if event_id is None:
             continue
-        event_id = str(allocation.get("canonical_terminal_event_id") or "").strip()
-        if event_id in voided or bool(allocation.get("voided")):
-            continue
-        event = events.get(event_id)
+        if _events_by_id is None:
+            _events_by_id = _index_lifecycle_events(trade_events)
+        event = _events_by_id.get(event_id)
         if event is None:
             raise ValueError("lifecycle_close_event_missing")
         payload = event.get("raw_payload") or {}
@@ -574,6 +581,13 @@ def build_lifecycle_read_models_from_resolved_account(
         if isinstance(item, Mapping)
         and str(item.get("case_id") or "").strip()
     }
+    voided = set(void_event_ids)
+    events_by_id = (
+        _index_lifecycle_events(trade_events)
+        if any(_active_close_event_id(item, voided) is not None
+               for case_allocations in allocations_by_case.values() for item in case_allocations)
+        else None
+    )
     output: dict[str, dict[str, Any]] = {}
     for raw_resolution in account_resolution.get("case_resolutions") or []:
         if not isinstance(raw_resolution, Mapping):
@@ -601,6 +615,7 @@ def build_lifecycle_read_models_from_resolved_account(
                 timing_policy=timing_by_case.get(case_id),
                 position_lot_fields_by_id=lots_by_id,
                 void_event_ids=tuple(void_event_ids),
+                _events_by_id=events_by_id,
                 now_ms=now_ms,
             )
         except LifecycleCaseDataError as exc:
@@ -770,12 +785,14 @@ def _derive_case_read_model(
     quantity_drift: bool,
     effective_timing: dict[str, Any] | None,
     timing_policy: dict[str, Any] | None,
+    events_by_id: Mapping[str, dict[str, Any]] | None,
 ) -> tuple[dict[str, int], LifecycleReadModel]:
     try:
         pending_close = pending_close_quantities(
             allocations,
             trade_events,
             void_event_ids=void_event_ids,
+            _events_by_id=events_by_id,
         )
         observation_start_raw = lifecycle_case.get("observation_start_ms")
         observation_start_ms_override = (
@@ -964,6 +981,7 @@ def build_lifecycle_case_read_model_from_resolved_facts(
     position_lot_fields_by_id: dict[str, dict[str, Any]],
     void_event_ids: tuple[str, ...] | list[str],
     now_ms: int | None,
+    _events_by_id: Mapping[str, dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     case_id = str(lifecycle_case.get("case_id") or "").strip()
     if not case_id or str(case_resolution.get("case_id") or "") != case_id:
@@ -1000,6 +1018,7 @@ def build_lifecycle_case_read_model_from_resolved_facts(
         quantity_drift=quantity_drift,
         effective_timing=effective_timing,
         timing_policy=timing_policy,
+        events_by_id=_events_by_id,
     )
     has_effective_allocations, reference_ids = _collect_case_reference_ids(
         allocations=allocations,

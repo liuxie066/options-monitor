@@ -20,6 +20,24 @@ from src.infrastructure.private_storage import connect_private_sqlite, private_p
 
 _SCHEMA_COMPONENT = "option_performance_evidence"
 _SCHEMA_VERSION = 1
+_EVIDENCE_TABLES = {"performance_valuation_marks", "performance_fx_rate_facts"}
+
+
+def _evidence_schema_state(conn: sqlite3.Connection) -> str:
+    tables = {
+        row[0] for row in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name IN (?, ?, 'performance_evidence_schema')",
+            sorted(_EVIDENCE_TABLES),
+        )
+    }
+    if "performance_evidence_schema" not in tables:
+        return "not_initialized"
+    row = conn.execute(
+        "SELECT schema_version FROM performance_evidence_schema WHERE component = ?", (_SCHEMA_COMPONENT,),
+    ).fetchone()
+    if row is None:
+        return "not_initialized"
+    return "initialized_v1" if int(row[0]) == _SCHEMA_VERSION and _EVIDENCE_TABLES <= tables else "unsupported_schema"
 
 
 @dataclass(frozen=True)
@@ -63,6 +81,15 @@ class EvidenceImportResult:
 
 
 def migrate_evidence_schema(conn: sqlite3.Connection, *, migrated_at_ms: int) -> None:
+    instant = int(migrated_at_ms)
+    # Recheck the live schema, including its version row. An inode cache could
+    # wrongly trust an in-place schema edit or an uncommitted migration.
+    index_count = conn.execute(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name IN "
+        "('idx_performance_marks_identity_time','idx_performance_fx_pair_time')"
+    ).fetchone()[0]
+    if index_count == 2 and _evidence_schema_state(conn) == "initialized_v1":
+        return
     conn.execute(
         """
         CREATE TABLE IF NOT EXISTS performance_evidence_schema(
@@ -84,7 +111,7 @@ def migrate_evidence_schema(conn: sqlite3.Connection, *, migrated_at_ms: int) ->
         VALUES (?, ?, ?)
         ON CONFLICT(component) DO NOTHING
         """,
-        (_SCHEMA_COMPONENT, _SCHEMA_VERSION, int(migrated_at_ms)),
+        (_SCHEMA_COMPONENT, _SCHEMA_VERSION, instant),
     )
     conn.execute(
         """
@@ -156,21 +183,7 @@ class PerformanceEvidenceSQLiteRepository:
             return "not_initialized"
         try:
             with self._connect_readonly() as conn:
-                tables = {
-                    str(row[0]) for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
-                }
-                if "performance_evidence_schema" not in tables:
-                    return "not_initialized"
-                row = conn.execute(
-                    "SELECT schema_version FROM performance_evidence_schema WHERE component = ?",
-                    (_SCHEMA_COMPONENT,),
-                ).fetchone()
-                if row is None:
-                    return "not_initialized"
-                if int(row[0]) != _SCHEMA_VERSION:
-                    return "unsupported_schema"
-                required = {"performance_valuation_marks", "performance_fx_rate_facts"}
-                return "initialized_v1" if required.issubset(tables) else "unsupported_schema"
+                return _evidence_schema_state(conn)
         except sqlite3.DatabaseError:
             return "unsupported_schema"
 
@@ -222,11 +235,12 @@ class PerformanceEvidenceSQLiteRepository:
         candidates = tuple(candidates)
         validate_evidence_facts((), candidates, existing_rates=existing)
         fact_ids = {fact.fact_id for fact in existing}
+        changed = False
         for fact in candidates:
             if fact.fact_id not in fact_ids:
-                _insert_rate(conn, fact)
+                changed |= _insert_rate(conn, fact)
                 fact_ids.add(fact.fact_id)
-        return self._read_fx_rates_conn(conn)
+        return self._read_fx_rates_conn(conn) if changed else existing
 
     def import_envelope(
         self,
@@ -236,17 +250,14 @@ class PerformanceEvidenceSQLiteRepository:
         migrated_at_ms: int,
     ) -> EvidenceImportResult:
         envelope = value if isinstance(value, EvidenceEnvelope) else parse_evidence_envelope(value)
-        before = self.read_all()
-        if before.schema_state == "unsupported_schema":
-            raise ValueError(before.message or "unsupported evidence schema")
-        validate_evidence_facts(
-            envelope.valuation_marks,
-            envelope.fx_rates,
-            existing_marks=before.valuation_marks,
-            existing_rates=before.fx_rates,
-        )
-        idempotent = _idempotent_count(before, envelope)
         if not apply:
+            before = self.read_all()
+            if before.schema_state == "unsupported_schema":
+                raise ValueError(before.message or "unsupported evidence schema")
+            validate_evidence_facts(
+                envelope.valuation_marks, envelope.fx_rates,
+                existing_marks=before.valuation_marks, existing_rates=before.fx_rates,
+            )
             return EvidenceImportResult(
                 applied=False,
                 schema_state_before=before.schema_state,
@@ -254,21 +265,40 @@ class PerformanceEvidenceSQLiteRepository:
                 valuation_mark_count=len(envelope.valuation_marks),
                 fx_rate_count=len(envelope.fx_rates),
                 inserted_count=0,
-                idempotent_count=idempotent,
+                idempotent_count=_idempotent_count(before, envelope),
                 envelope=envelope,
             )
 
+        before_state = self.schema_state()
+        if before_state == "unsupported_schema":
+            raise ValueError("unsupported evidence schema")
+        if before_state == "not_initialized":
+            # Invalid input for a new store must not create a database.
+            validate_evidence_facts(envelope.valuation_marks, envelope.fx_rates)
         conn = connect_private_sqlite(self.db_path, isolation_level=None)
         try:
             conn.execute("BEGIN IMMEDIATE")
-            migrate_evidence_schema(conn, migrated_at_ms=int(migrated_at_ms))
-            existing = self._read_all_conn(conn)
+            try:
+                schema_before = _evidence_schema_state(conn)
+                existing = self._read_all_conn(conn) if schema_before == "initialized_v1" else EvidenceReadBundle(schema_before)
+            except sqlite3.DatabaseError as exc:
+                raise ValueError(str(exc)) from exc
+            if schema_before == "unsupported_schema":
+                raise ValueError("unsupported evidence schema")
             validate_evidence_facts(
                 envelope.valuation_marks,
                 envelope.fx_rates,
                 existing_marks=existing.valuation_marks,
                 existing_rates=existing.fx_rates,
             )
+            migrate_evidence_schema(conn, migrated_at_ms=int(migrated_at_ms))
+            if schema_before == "not_initialized":
+                # Pre-version stores can already have evidence tables.
+                existing = self._read_all_conn(conn)
+                validate_evidence_facts(
+                    envelope.valuation_marks, envelope.fx_rates,
+                    existing_marks=existing.valuation_marks, existing_rates=existing.fx_rates,
+                )
             inserted = 0
             idempotent = 0
             for mark in envelope.valuation_marks:
@@ -288,7 +318,7 @@ class PerformanceEvidenceSQLiteRepository:
             secure_sqlite_artifacts(self.db_path)
         return EvidenceImportResult(
             applied=True,
-            schema_state_before=before.schema_state,
+            schema_state_before=schema_before,
             schema_state_after="initialized_v1",
             valuation_mark_count=len(envelope.valuation_marks),
             fx_rate_count=len(envelope.fx_rates),

@@ -1101,10 +1101,11 @@ def persist_trade_event_objects_atomically(
         if conn is None:
             raise TypeError("atomic trade persistence requires SQLite transaction authority")
         storage_events: list[TradeEvent] = []
+        execution_index = _StorageExecutionIndex(sqlite_repo, conn)
         for event in events:
             expanded = [
                 _canonical_storage_event(item)
-                for item in _events_for_storage(sqlite_repo, event, conn=conn)
+                for item in _events_for_storage(sqlite_repo, event, conn=conn, _execution_index=execution_index)
             ]
             if len(expanded) != 1:
                 raise ValueError(
@@ -1537,11 +1538,34 @@ def reconcile_normalized_execution_order_identity(repo: Any, deal: Any) -> list[
     return with_sqlite_repo_transaction(repo, _run, require_projection_publication=True)
 
 
+class _StorageExecutionIndex:
+    def __init__(self, repo: Any, conn: Any) -> None:
+        self.repo = repo
+        self.conn = conn
+        self.rows: list[dict[str, Any]] | None = None
+
+    def lookup(self, execution_id: str, event_id: str) -> list[dict[str, Any]]:
+        if self.rows is None:
+            self.rows = self.repo.list_trade_events(conn=self.conn)
+            self.by_execution: dict[str, list[int]] = {}
+            self.by_event: dict[str, list[int]] = {}
+            self.voided = set()
+            for index, row in enumerate(self.rows):
+                identity = execution_identity_from_input((row.get("raw_payload") or {}).get("execution_input"))
+                if identity:
+                    self.by_execution.setdefault(identity, []).append(index)
+                self.by_event.setdefault(str(row.get("event_id") or ""), []).append(index)
+                self.voided.add(valid_void_target_event_id(row))
+        indices = {*self.by_execution.get(execution_id, ()), *self.by_event.get(event_id, ())}
+        return [self.rows[index] for index in sorted(indices)]
+
+
 def _events_for_storage(
     repo: Any,
     event: Any,
     *,
     conn: Any | None = None,
+    _execution_index: _StorageExecutionIndex | None = None,
 ) -> list[Any]:
     raw_payload = dict(getattr(event, "raw_payload", {}) or {})
     execution = raw_payload.get("execution_input")
@@ -1549,13 +1573,8 @@ def _events_for_storage(
     if execution_id:
         if execution_source_identity_conflicts(raw_payload, execution):
             raise ValueError("trade_execution_identity_conflict")
-        # ponytail: scan existing event metadata; index this lookup if intake volume warrants it.
-        ledger_rows = repo.list_trade_events(conn=conn)
-        existing = [
-            row for row in ledger_rows
-            if execution_identity_from_input((row.get("raw_payload") or {}).get("execution_input")) == execution_id
-            or str(row.get("event_id") or "") == str(event.event_id)
-        ]
+        index = _execution_index if _execution_index is not None else _StorageExecutionIndex(repo, conn)
+        existing = index.lookup(execution_id, str(event.event_id))
         if existing:
             for row in existing:
                 stored = (row.get("raw_payload") or {}).get("execution_input")
@@ -1570,12 +1589,14 @@ def _events_for_storage(
                 raise ValueError("trade_execution_applied_association_conflict")
             if not ledger_execution_event_set_is_complete(existing):
                 raise ValueError("trade_execution_split_incomplete")
-            voided = {valid_void_target_event_id(row) for row in ledger_rows}
-            if any(row["event_id"] in voided for row in existing):
+            if any(row["event_id"] in index.voided for row in existing):
                 raise ValueError("trade_execution_split_incomplete")
             if sum(Decimal(str(row["contracts"])) for row in existing) != Decimal(execution["quantity"]):
                 raise ValueError("trade_execution_split_incomplete")
-            existing = _enrich_execution_order_identity(repo, existing, execution, conn=conn)
+            enriched = _enrich_execution_order_identity(repo, existing, execution, conn=conn)
+            if enriched is not existing:
+                index.rows = None
+            existing = enriched
             target = str(getattr(event, "target_lot_id", None) or raw_payload.get("target_lot_id")
                          or raw_payload.get("record_id") or "")
             event_type = (event.event_type if isinstance(event, TradeEvent) else

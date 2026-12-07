@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
-from collections import defaultdict
-from collections.abc import Callable, Mapping
+from collections import Counter, defaultdict
+from collections.abc import Callable, Iterable, Mapping
 from decimal import Decimal, getcontext
 from functools import lru_cache
-from typing import Any, Sequence
+from itertools import groupby
+from typing import Any, Iterator, Sequence
 
 from domain.domain.decision_state_fingerprint import canonical_json_bytes, canonical_sha256
 from domain.domain.ledger import TradeEvent, project_trade_events
@@ -74,20 +75,23 @@ def _call_event_settlement_pending(event: Mapping[str, Any]) -> bool:
 def _call_settlement_allocation_pending(
     lot_id: str,
     fields: Mapping[str, Any],
-    trade_events: Sequence[Mapping[str, Any]],
+    pending_settlement_lot_ids: set[str],
 ) -> bool:
-    return fields.get("wheel_call_allocations") is not None and any(
-        _call_event_settlement_pending(event)
-        and str(event.get("target_lot_id") or "").strip() == lot_id
-        for event in trade_events
-    )
+    return fields.get("wheel_call_allocations") is not None and lot_id in pending_settlement_lot_ids
 
 
 def _call_allocation_held(lot_id: str, fields: Mapping[str, Any],
-                          trade_events: Sequence[Mapping[str, Any]]) -> bool:
-    if _contracts_open(fields) > 0:
-        return True
-    return _call_settlement_allocation_pending(lot_id, fields, trade_events)
+                          pending_settlement_lot_ids: set[str]) -> bool:
+    return _contracts_open(fields) > 0 or _call_settlement_allocation_pending(
+        lot_id, fields, pending_settlement_lot_ids)
+
+
+def _pending_settlement_lots(trade_events: Sequence[Mapping[str, Any]]) -> set[str]:
+    return {
+        str(event.get("target_lot_id") or "").strip()
+        for event in trade_events
+        if _call_event_settlement_pending(event)
+    }
 
 
 def _event_type(row: Mapping[str, Any]) -> str:
@@ -109,6 +113,42 @@ def lot_contract_key(fields: Mapping[str, Any]) -> Mapping[str, Any]:
     """
     key = fields.get("contract_key")
     return key if isinstance(key, Mapping) else {}
+
+
+_LotRow = tuple[str, dict[str, Any]]
+
+
+def _index_branch_lots(lots: Sequence[_LotRow]) -> tuple[
+    dict[tuple[str, str], dict[int, _LotRow]],
+    dict[tuple[str, str, str], dict[int, _LotRow]],
+    dict[str, list[tuple[str, Any]]],
+]:
+    direct: dict[tuple[str, str], dict[int, _LotRow]] = defaultdict(dict)
+    calls: dict[tuple[str, str, str], dict[int, _LotRow]] = defaultdict(dict)
+    invalid: dict[str, list[tuple[str, Any]]] = defaultdict(list)
+    for index, lot in enumerate(lots):
+        _, fields = lot
+        account = str(lot_contract_key(fields).get("account") or "").strip().lower()
+        branch = str(fields.get("source_wheel_branch_id") or "").strip()
+        if branch:
+            direct[account, branch][index] = lot
+        allocations = fields.get("wheel_call_allocations")
+        if allocations is None:
+            stock = str(fields.get("source_stock_lot_id") or "").strip()
+            if stock:
+                fallback_branch = str(fields.get("source_wheel_branch_id") or stock).strip()
+                calls[account, fallback_branch, stock][index] = lot
+            continue
+        try:
+            parsed = parse_wheel_call_allocations(allocations)
+        except ValueError:
+            # Legacy checks all rows for the account. V2 Call checks only
+            # allocations that did not already match a direct branch link.
+            invalid[account].append((branch, allocations))
+            continue
+        for stock, allocated_branch, _ in parsed:
+            calls[account, allocated_branch, stock][index] = lot
+    return direct, calls, invalid
 
 
 #: The strategy-metadata family (design §7.5). It left ``fields_json`` in the
@@ -152,6 +192,26 @@ def _pre_batch_snapshot_family(payload: Mapping[str, Any]) -> dict[str, Any]:
     return strategy_metadata_fields_from_payload(dict(snapshot))
 
 
+def _events_in_replay_order(
+    active: Sequence[dict[str, Any]], seen_by_id: dict[str, dict[str, Any]],
+) -> Iterator[tuple[dict[str, Any], bool]]:
+    def event_time(row: Mapping[str, Any]) -> int:
+        return int(row.get("event_time_ms") or 0)
+
+    source_identity_conflicts = False
+    ordered = sorted(active, key=lambda row: (event_time(row), str(row.get("event_id") or "")))
+    for _, group in groupby(ordered, key=event_time):
+        simultaneous = list(group)
+        # A decision can reference any proof at its own timestamp.
+        for row in simultaneous:
+            event_id = str(row.get("event_id") or "")
+            if event_id in seen_by_id and seen_by_id[event_id] != row:
+                source_identity_conflicts = True
+            seen_by_id[event_id] = row
+        for row in simultaneous:
+            yield row, source_identity_conflicts
+
+
 def lot_strategy_metadata_from_trade_events(
     trade_events: Sequence[Mapping[str, Any]],
     *,
@@ -177,10 +237,10 @@ def lot_strategy_metadata_from_trade_events(
             lot_id = lot_id_for_open_event(row)
             openings[event_id] = lot_id
             lot_ids_by_row[id(row)] = lot_id
+    opening_lot_id_counts = Counter(openings.values())
+    seen_by_id: dict[str, dict[str, Any]] = {}
     handled_proofs: set[str] = set()
-    for raw in sorted(active, key=lambda row: (int(row.get("event_time_ms") or 0), str(row.get("event_id") or ""))):
-        if not isinstance(raw, Mapping):
-            continue
+    for raw, source_identity_conflicts in _events_in_replay_order(active, seen_by_id):
         event_type = str(raw.get("event_type") or "").strip().lower()
         payload = raw.get("raw_payload")
         payload = payload if isinstance(payload, Mapping) else {}
@@ -207,12 +267,23 @@ def lot_strategy_metadata_from_trade_events(
         if not any(key in patch for key in STRATEGY_METADATA_KEYS):
             continue
         if "attribution_decision" in payload:
-            if raw["event_id"] in handled_proofs:
+            if raw["event_id"] in handled_proofs or source_identity_conflicts:
                 continue
             try:
                 decision = payload["attribution_decision"]
-                proofs = validate_attribution_decision(decision, events=active,
-                    opening_lot_ids=openings, as_of_ms=int(raw["event_time_ms"]))
+                members = decision["members"]
+                if not isinstance(members, list) or not all(isinstance(member, Mapping) for member in members):
+                    continue
+                if any(opening_lot_id_counts.get(member.get("lot_id")) != 1 for member in members):
+                    continue
+                referenced_ids = {member.get(field) for member in members
+                                  for field in ("open_event_id", "proof_event_id")}
+                proofs = validate_attribution_decision(
+                    decision,
+                    events=[seen_by_id[event_id] for event_id in referenced_ids if event_id in seen_by_id],
+                    opening_lot_ids={event_id: openings[event_id] for event_id in referenced_ids if event_id in openings},
+                    as_of_ms=int(raw["event_time_ms"]),
+                )
                 if any(any(by_lot_id.get(member["lot_id"], {}).get(key) != value
                            for key, value in member["before"].items()) for member in decision["members"]):
                     raise ValueError("attribution prior relationship differs")
@@ -771,8 +842,13 @@ def confirmed_ordinary_lot_ids(trade_events: Sequence[Mapping[str, Any]]) -> set
         return set()
     accepted: set[str] = set()
     metadata = lot_strategy_metadata_from_trade_events(active, accepted_proof_event_ids=accepted)
+    adjustments_by_lot: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for row in active:
+        lot_id = row.get("target_lot_id")
+        if row.get("event_type") == "adjust" and isinstance(lot_id, str) and lot_id in candidates:
+            adjustments_by_lot[lot_id].append(row)
     return {lot_id for lot_id in candidates if lot_id and ordinary_attribution_decision(
-        active, lot_id, metadata=metadata, accepted=accepted, allow_rule=True)}
+        adjustments_by_lot[lot_id], lot_id, metadata=metadata, accepted=accepted, allow_rule=True)}
 
 
 def project_wheel_call_linkage_candidates(
@@ -994,6 +1070,14 @@ def project_wheel_linkage_candidates(
         if str(event.get("event_type") or "").strip()
         == "wheel_put_linkage_rejected"
     }
+    put_branches_by_resource: dict[tuple[str, str], list[Mapping[str, Any]]] = defaultdict(list)
+    for branch in wheel_branches:
+        if (str(branch.get("direction") or "").strip().lower() == "put"
+                and branch.get("lifecycle_status") == "active"
+                and branch.get("integrity_status") == "trusted"):
+            resource = (str(branch.get("account") or "").strip().lower(),
+                        str(branch.get("symbol") or "").strip().upper())
+            put_branches_by_resource[resource].append(branch)
     put_candidates: list[dict[str, Any]] = []
     for row in unlinked_short_option_lots:
         fields = _lot_fields(row)
@@ -1013,16 +1097,9 @@ def project_wheel_linkage_candidates(
         )
         account = str(contract_key.get("account") or "").strip().lower()
         symbol = str(contract_key.get("underlying_symbol") or "").strip().upper()
-        for branch in wheel_branches:
+        for branch in put_branches_by_resource.get((account, symbol), ()):
             branch_id = str(branch.get("wheel_branch_id") or "").strip()
-            if (
-                str(branch.get("direction") or "").strip().lower() != "put"
-                or branch.get("lifecycle_status") != "active"
-                or branch.get("integrity_status") != "trusted"
-                or str(branch.get("account") or "").strip().lower() != account
-                or str(branch.get("symbol") or "").strip().upper() != symbol
-                or (open_event_id, branch_id) in rejected
-            ):
+            if (open_event_id, branch_id) in rejected:
                 continue
             try:
                 contracts = _contracts_open(fields)
@@ -1379,31 +1456,30 @@ def _is_valid_legacy_wheel_call_lot(
 def _compute_legacy_call_commitment(
     lot_id: str,
     linked_lots: Sequence[tuple[str, dict[str, Any]]],
-    active_trade_events: Sequence[Mapping[str, Any]],
+    pending_settlement_lot_ids: set[str],
+    assignment_ids_by_lot: Mapping[str, set[str]],
     shares_remaining: int | None,
 ) -> tuple[list[str], set[str], int, set[str]]:
     reasons: set[str] = set()
     active_call_lot_ids = sorted(
         call_lot_id
         for call_lot_id, fields in linked_lots
-        if _call_allocation_held(call_lot_id, fields, active_trade_events)
+        if _call_allocation_held(call_lot_id, fields, pending_settlement_lot_ids)
     )
-    linked_lot_id_set = {call_lot_id for call_lot_id, _fields in linked_lots}
     assignment_ids = {
-        str(row.get("event_id") or "").strip()
-        for row in active_trade_events
-        if _event_type(row) == "assignment"
-        and str(row.get("target_lot_id") or "").strip() in linked_lot_id_set
+        assignment_id
+        for call_lot_id, _fields in linked_lots
+        for assignment_id in assignment_ids_by_lot.get(call_lot_id, ())
     }
     if any(
-        _call_settlement_allocation_pending(call_lot_id, fields, active_trade_events)
+        _call_settlement_allocation_pending(call_lot_id, fields, pending_settlement_lot_ids)
         for call_lot_id, fields in linked_lots
     ):
         reasons.add("wheel_call_settlement_allocation_pending")
 
     locked_shares = 0
     for call_lot_id, fields in linked_lots:
-        if not _call_allocation_held(call_lot_id, fields, active_trade_events):
+        if not _call_allocation_held(call_lot_id, fields, pending_settlement_lot_ids):
             continue
         try:
             contracts = _call_contracts_for_branch(fields, branch_id=lot_id, stock_lot_id=lot_id)
@@ -1416,18 +1492,16 @@ def _compute_legacy_call_commitment(
 
 
 def _collect_legacy_linked_calls(
-    account: str,
     lot_id: str,
-    lots: Sequence[tuple[str, dict[str, Any]]],
-    active_trade_events: Sequence[Mapping[str, Any]],
+    lots: Iterable[_LotRow],
+    pending_settlement_lot_ids: set[str],
+    assignment_ids_by_lot: Mapping[str, set[str]],
     shares_remaining: int | None,
 ) -> tuple[list[tuple[str, dict[str, Any]]], list[str], set[str], int, set[str]]:
     linked_lots: list[tuple[str, dict[str, Any]]] = []
     reasons: set[str] = set()
     for call_lot_id, fields in lots:
         call_key = lot_contract_key(fields)
-        if str(call_key.get("account") or "").strip().lower() != account:
-            continue
         if _call_contracts_for_branch(fields, branch_id=lot_id, stock_lot_id=lot_id) is None:
             continue
         if not _is_valid_legacy_wheel_call_lot(call_key, fields):
@@ -1439,7 +1513,8 @@ def _collect_legacy_linked_calls(
         _compute_legacy_call_commitment(
             lot_id,
             linked_lots,
-            active_trade_events,
+            pending_settlement_lot_ids,
+            assignment_ids_by_lot,
             shares_remaining,
         )
     )
@@ -1447,32 +1522,23 @@ def _collect_legacy_linked_calls(
     return linked_lots, active_call_lot_ids, assignment_ids, locked_shares, reasons
 
 
-def _is_legacy_unresolved_call_candidate(
-    account: str,
-    stock_symbol: str,
-    call_lot_id: str,
-    fields: Mapping[str, Any],
-    ordinary_lot_ids: set[str],
-    rejected_call_event_ids: set[str],
-) -> bool:
-    call_key = lot_contract_key(fields)
-    return (
-        str(call_key.get("account") or "").strip().lower() == account
-        and str(call_key.get("underlying_symbol") or "").strip().upper() == stock_symbol
-        and str(call_key.get("option_type") or "").strip().lower() == "call"
-        and str(fields.get("position_side") or "").strip().lower() == "short"
-        and _contracts_open(fields) > 0
-        and not strategy_metadata_has_owner(fields)
-        and call_lot_id not in ordinary_lot_ids
-        and str(fields.get("open_event_id") or "").strip() not in rejected_call_event_ids
-    )
+def _legacy_unowned_short_calls(
+    lots: Sequence[_LotRow], ordinary_lot_ids: set[str],
+) -> list[_LotRow]:
+    candidates: list[_LotRow] = []
+    for call_lot_id, fields in lots:
+        contract = lot_contract_key(fields)
+        if (str(contract.get("option_type") or "").strip().lower() == "call"
+                and str(fields.get("position_side") or "").strip().lower() == "short"
+                and _contracts_open(fields) > 0
+                and not strategy_metadata_has_owner(fields)
+                and call_lot_id not in ordinary_lot_ids):
+            candidates.append((call_lot_id, fields))
+    return candidates
 
 
 def _collect_legacy_unresolved_calls(
-    account: str,
-    stock_symbol: str,
     lots: Sequence[tuple[str, dict[str, Any]]],
-    ordinary_lot_ids: set[str],
     batch_events: Sequence[Mapping[str, Any]],
     shares_remaining: int | None,
     locked_shares: int,
@@ -1484,14 +1550,7 @@ def _collect_legacy_unresolved_calls(
     }
     unresolved_lots: list[tuple[str, dict[str, Any]]] = []
     for call_lot_id, fields in lots:
-        if not _is_legacy_unresolved_call_candidate(
-            account,
-            stock_symbol,
-            call_lot_id,
-            fields,
-            ordinary_lot_ids,
-            rejected_call_event_ids,
-        ):
+        if str(fields.get("open_event_id") or "").strip() in rejected_call_event_ids:
             continue
         try:
             call_multiplier = int(float(fields.get("multiplier") or 0))
@@ -1659,7 +1718,7 @@ def _compute_legacy_batch_generation_hash(
     linked_lots: Sequence[tuple[str, dict[str, Any]]],
     unresolved_lots: Sequence[tuple[str, dict[str, Any]]],
     assignment_ids: set[str],
-    generation_trade_events: Sequence[dict[str, Any]],
+    generation_trade_index: Mapping[tuple[str, str], Mapping[int, dict[str, Any]]],
 ) -> str:
     all_batch_lots = [*linked_lots, *unresolved_lots]
     related_lot_ids = {call_lot_id for call_lot_id, _fields in all_batch_lots}
@@ -1669,12 +1728,11 @@ def _compute_legacy_batch_generation_hash(
         *{str(fields.get("open_event_id") or "").strip() for _lot_id, fields in linked_lots},
         *{str(item.get("source_trade_event_id") or "").strip() for item in batch_events},
     }
-    related_trades = [
-        row
-        for row in generation_trade_events
-        if str(row.get("event_id") or "").strip() in related_trade_ids
-        or str(row.get("target_lot_id") or "").strip() in related_lot_ids
-    ]
+    related_trades: dict[int, dict[str, Any]] = {}
+    for event_id in related_trade_ids:
+        related_trades.update(generation_trade_index.get(("event_id", event_id), {}))
+    for target_lot_id in related_lot_ids:
+        related_trades.update(generation_trade_index.get(("target_lot_id", target_lot_id), {}))
     generation_payload = {
         "schema_version": WHEEL_PROJECTION_SCHEMA,
         "account": account,
@@ -1687,7 +1745,7 @@ def _compute_legacy_batch_generation_hash(
             {"record_id": call_lot_id, "fields": fields}
             for call_lot_id, fields in all_batch_lots
         ],
-        "trade_events": related_trades,
+        "trade_events": [related_trades[index] for index in sorted(related_trades)],
         "assigned_stock": _stable_stock_fact(stock_row),
     }
     return canonical_sha256(generation_payload)
@@ -1717,7 +1775,7 @@ def _build_legacy_batch_result(
     lifecycle_status: str,
     phase: str | None,
     terminal: Mapping[str, Any] | None,
-    generation_trade_events: Sequence[dict[str, Any]],
+    generation_trade_index: Mapping[tuple[str, str], Mapping[int, dict[str, Any]]],
     include_projection_hash: bool,
 ) -> dict[str, Any]:
     batch_generation_hash = _compute_legacy_batch_generation_hash(
@@ -1729,7 +1787,7 @@ def _build_legacy_batch_result(
         linked_lots=linked_lots,
         unresolved_lots=unresolved_lots,
         assignment_ids=assignment_ids,
-        generation_trade_events=generation_trade_events,
+        generation_trade_index=generation_trade_index,
     )
     symbol = _legacy_batch_raw_symbol(stock_row, start_trade).strip().upper()
     committed_shares = None if "wheel_call_multiplier_invalid" in reasons else locked_shares
@@ -1809,6 +1867,26 @@ def project_wheel_lifecycles(
         )
         for row in position_lots
     ]
+    if not grouped:
+        return []
+    _, calls_by_branch, invalid_allocations = _index_branch_lots(lots)
+    lots_by_resource: dict[tuple[str, str], list[_LotRow]] = defaultdict(list)
+    for call_lot_id, fields in lots:
+        contract = lot_contract_key(fields)
+        resource = (str(contract.get("account") or "").strip().lower(),
+                    str(contract.get("underlying_symbol") or "").strip().upper())
+        lots_by_resource[resource].append((call_lot_id, fields))
+    unowned_calls_by_resource: dict[tuple[str, str], list[_LotRow]] = {}
+    pending_settlement_lot_ids = _pending_settlement_lots(active_trade_events)
+    assignment_ids_by_lot: dict[str, set[str]] = defaultdict(set)
+    for row in active_trade_events:
+        if _event_type(row) == "assignment":
+            assignment_ids_by_lot[str(row.get("target_lot_id") or "").strip()].add(
+                str(row.get("event_id") or "").strip())
+    generation_trade_index: dict[tuple[str, str], dict[int, dict[str, Any]]] = defaultdict(dict)
+    for index, row in enumerate(generation_trade_events):
+        for key in ("event_id", "target_lot_id"):
+            generation_trade_index[key, str(row.get(key) or "").strip()][index] = row
 
     results: list[dict[str, Any]] = []
     for group in sorted(grouped):
@@ -1838,23 +1916,25 @@ def project_wheel_lifecycles(
         ) = validated
         reasons = set(invalid_by_group.get(group, set())) | start_reasons
 
+        if account in invalid_allocations:
+            parse_wheel_call_allocations(invalid_allocations[account][0][1])
         linked_lots, active_call_lot_ids, assignment_ids, locked_shares, call_reasons = (
             _collect_legacy_linked_calls(
-                account,
                 lot_id,
-                lots,
-                active_trade_events,
+                calls_by_branch.get((account, lot_id, lot_id), {}).values(),
+                pending_settlement_lot_ids,
+                assignment_ids_by_lot,
                 shares_remaining,
             )
         )
         reasons.update(call_reasons)
 
-        stock_symbol = _legacy_batch_raw_symbol(stock_row, start_trade)
+        resource = (account, _legacy_batch_raw_symbol(stock_row, start_trade))
+        if resource not in unowned_calls_by_resource:
+            unowned_calls_by_resource[resource] = _legacy_unowned_short_calls(
+                lots_by_resource.get(resource, ()), ordinary_lot_ids)
         unresolved_lots, unresolved_call_lot_ids = _collect_legacy_unresolved_calls(
-            account,
-            stock_symbol,
-            lots,
-            ordinary_lot_ids,
+            unowned_calls_by_resource[resource],
             batch_events,
             shares_remaining,
             locked_shares,
@@ -1911,7 +1991,7 @@ def project_wheel_lifecycles(
                 lifecycle_status=lifecycle_status,
                 phase=phase,
                 terminal=terminal,
-                generation_trade_events=generation_trade_events,
+                generation_trade_index=generation_trade_index,
                 include_projection_hash=_include_projection_hash,
             )
         )
@@ -2043,6 +2123,8 @@ def project_wheel_branches(
         for item in position_lots
         if isinstance(item, Mapping)
     ]
+    direct_lots_by_branch, calls_by_branch, invalid_allocations = _index_branch_lots(lots)
+    pending_settlement_lot_ids = _pending_settlement_lots(active_trade_events)
     known_legacy_ids = {
         str(item.get("wheel_branch_id") or "") for item in branches
     }
@@ -2210,16 +2292,14 @@ def project_wheel_branches(
             lifecycle_status = "converted"
 
         lot_id = str(created.get("stock_lot_id") or "").strip() or None
-        linked_lots = [
-            (option_lot_id, fields)
-            for option_lot_id, fields in lots
-            if str(lot_contract_key(fields).get("account") or "").strip().lower() == account
-            and (
-                str(fields.get("source_wheel_branch_id") or "").strip() == branch_id
-                or (direction == "call" and lot_id
-                    and _call_contracts_for_branch(fields, branch_id=branch_id, stock_lot_id=lot_id) is not None)
-            )
-        ]
+        linked = direct_lots_by_branch.get((account, branch_id), {})
+        if direction == "call" and lot_id:
+            for source_branch, allocations in invalid_allocations.get(account, ()):
+                if source_branch != branch_id:
+                    parse_wheel_call_allocations(allocations)
+            linked = linked | calls_by_branch.get((account, branch_id, lot_id), {})
+        # Combine both link types without adding a row twice or changing hash order.
+        linked_lots = [linked[index] for index in sorted(linked)]
         realized_put_net_pnl: float | None = None
         if direction == "put":
             if allocations_by_lot is None:
@@ -2260,11 +2340,11 @@ def project_wheel_branches(
                 reasons.add("realized_put_net_pnl_unavailable")
         active_lot_ids = sorted(
             option_lot_id for option_lot_id, fields in linked_lots
-            if (_call_allocation_held(option_lot_id, fields, active_trade_events)
+            if (_call_allocation_held(option_lot_id, fields, pending_settlement_lot_ids)
                 if direction == "call" else _contracts_open(fields) > 0)
         )
         if direction == "call" and any(
-            _call_settlement_allocation_pending(option_lot_id, fields, active_trade_events)
+            _call_settlement_allocation_pending(option_lot_id, fields, pending_settlement_lot_ids)
             for option_lot_id, fields in linked_lots
         ):
             reasons.add("wheel_call_settlement_allocation_pending")
@@ -2336,7 +2416,7 @@ def project_wheel_branches(
                 if direction == "call" and fields.get("wheel_call_allocations") is not None
                 else _contracts_open(fields), fields.get("multiplier"))
                 for option_lot_id, fields in linked_lots
-                if (_call_allocation_held(option_lot_id, fields, active_trade_events)
+                if (_call_allocation_held(option_lot_id, fields, pending_settlement_lot_ids)
                     if direction == "call" else _contracts_open(fields) > 0))
         except (TypeError, ValueError):
             committed_shares = None
@@ -2451,7 +2531,7 @@ def project_wheel_branches(
                 if direction == "call" and fields.get("wheel_call_allocations") is not None
                 else _contracts_open(fields)
                 for option_lot_id, fields in linked_lots
-                if (_call_allocation_held(option_lot_id, fields, active_trade_events)
+                if (_call_allocation_held(option_lot_id, fields, pending_settlement_lot_ids)
                     if direction == "call" else _contracts_open(fields) > 0)),
             "active_option_committed_shares": committed_shares,
             "active_intent_ids": active_intent_ids,

@@ -39,6 +39,8 @@ from .current_decision_quality import (
     lifecycle_views_by_lot,
 )
 
+from .repository_common import _json_object
+
 from .current_decision_runtime_support import (
     _decision_generations,
     _projection_bindings_clean,
@@ -178,6 +180,19 @@ def defer_current_decision_projection(
         "published_accounts": [],
         "projection_dml_count": 0,
     }
+
+def _read_group_identities(conn: Any, group_ids: Sequence[str]) -> list[dict[str, Any]]:
+    identities = []
+    for offset in range(0, len(group_ids), 500):
+        batch = group_ids[offset:offset + 500]
+        placeholders = ",".join("?" for _ in batch)
+        rows = conn.execute(
+            f"SELECT raw_json FROM strategy_group_identities WHERE group_id IN ({placeholders}) ORDER BY group_id",
+            batch,
+        )
+        identities.extend(_json_object(row["raw_json"]) for row in rows)
+    return identities
+
 
 def finalize_current_decision_projection(
     repo: SQLiteOptionPositionsRepository,
@@ -322,14 +337,7 @@ def finalize_current_decision_projection(
         group_ids.update(str(metadata.get("strategy_group_id") or "").strip()
             for lot_id, metadata in family_by_lot_id.items()
             if lot_id in current_lot_ids)
-        inputs["identities"] = [
-            identity
-            for group_id in sorted(group_ids - {""})
-            if (
-                identity := repo.get_strategy_group_identity(group_id, conn=conn)
-            )
-            is not None
-        ]
+        inputs["identities"] = _read_group_identities(conn, sorted(group_ids - {""}))
         payload = build_current_decision_projection(
             repo,
             account=account,

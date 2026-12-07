@@ -22,6 +22,7 @@ from typing import Any, Iterable
 from domain.domain.symbol_identity import canonical_symbol, symbol_market
 from src.application.agent_tool_contracts import AgentToolError
 from src.application.required_data_snapshot import (
+    FrozenRequiredDataBatch,
     FrozenRequiredDataUnavailable,
     resolve_frozen_required_data_csv_bytes_batch,
 )
@@ -231,6 +232,8 @@ def load_runtime_scan_prices(
     observations: dict[str, PriceObservation] = {}
     runs: dict[str, str] = {}
     gaps: list[str] = []
+    batches: dict[Path, FrozenRequiredDataBatch] = {}
+    batch_errors: dict[Path, str] = {}
     for market in dict.fromkeys(str(value).upper() for value in markets):
         skipped: list[str] = []
         selected_seal: datetime | None = None
@@ -248,15 +251,19 @@ def load_runtime_scan_prices(
             if manifest.get("status") != "complete" or not successful:
                 skipped.append(f"{run_id}: incomplete or unsuccessful scan")
                 continue
-            try:
-                batch = resolve_frozen_required_data_csv_bytes_batch(
-                    manifest_path=path, expected_run_id=run_id,
-                    required_data_root=path.parent.parent / "required_data",
-                    require_fresh=False,
-                )
-            except (FrozenRequiredDataUnavailable, OSError, ValueError) as exc:
-                skipped.append(f"{run_id}: {exc}")
+            if path not in batches and path not in batch_errors:
+                try:
+                    batches[path] = resolve_frozen_required_data_csv_bytes_batch(
+                        manifest_path=path, expected_run_id=run_id,
+                        required_data_root=path.parent.parent / "required_data",
+                        require_fresh=False,
+                    )
+                except (FrozenRequiredDataUnavailable, OSError, ValueError) as exc:
+                    batch_errors[path] = str(exc)
+            if path in batch_errors:
+                skipped.append(f"{run_id}: {batch_errors[path]}")
                 continue
+            batch = batches[path]
             runs[market] = run_id
             selected_seal = _sealed
             for symbol in batch.manifest["symbols"]:

@@ -235,11 +235,15 @@ class DecisionHistoryStore:
     def insert(conn: sqlite3.Connection, *, source: Mapping[str, Any], payload: Mapping[str, Any],
                successful: bool, scope: Mapping[str, Any]) -> None:
         scope_json, input_json, payload_json = (canonical_json(item) for item in (scope, source, payload))
+        input_hash, payload_hash = _json_hash(input_json), _json_hash(payload_json)
         conn.execute("""INSERT INTO decisions(account,market,market_date,run_id,revision,successful,scope_json,scope_hash,
                      input_json,input_hash,payload_json,payload_hash) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
                      (payload["account"], payload["market"], payload["market_trading_date"], payload["run_id"], payload["revision"],
-                      int(successful), scope_json, _json_hash(scope_json), input_json, _json_hash(input_json),
-                      payload_json, _json_hash(payload_json)))
+                      int(successful), scope_json, _json_hash(scope_json), input_json, input_hash,
+                      payload_json, payload_hash))
+        known = _CANONICAL_HISTORY_HASHES.get()
+        if known is not None:
+            known.update((input_hash, payload_hash))
 
     @staticmethod
     def import_reports(conn: sqlite3.Connection, *, account: str, market: str) -> list[dict[str, Any]]:

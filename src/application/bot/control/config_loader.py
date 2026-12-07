@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import json
+from copy import deepcopy
+from functools import lru_cache
 from json import JSONDecodeError
 from pathlib import Path
 from typing import Any
@@ -27,15 +29,28 @@ def load_bot_config(
     repo_root: str | Path | None = None,
     missing_ok: bool = False,
 ) -> tuple[Path, dict[str, Any]]:
-    path = _resolve_path(config_path, default=default_bot_config_path(repo_root=repo_root))
-    if not path.exists():
+    path = (_resolve_path(config_path)
+            if config_path is not None and str(config_path).strip()
+            else default_bot_config_path(repo_root=repo_root))
+    try:
+        info = path.stat()
+        return path, deepcopy(_read_bot_config(
+            path, (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns),
+        ))
+    except FileNotFoundError:
         if missing_ok:
             return path, {}
         raise AgentToolError(
             code="CONFIG_ERROR",
             message=f"Bot config not found: {path}",
             hint="Run ./om config build-bot --source yaml, or pass --bot-config explicitly.",
-        )
+        ) from None
+    except OSError as exc:
+        raise _config_read_error(path, exc) from exc
+
+
+@lru_cache(maxsize=32)
+def _read_bot_config(path: Path, file_state: tuple[int, ...]) -> dict[str, Any]:
     try:
         payload = json.loads(path.read_text(encoding="utf-8"))
     except JSONDecodeError as exc:
@@ -46,15 +61,19 @@ def load_bot_config(
             hint="Fix the JSON syntax first.",
         ) from exc
     except Exception as exc:
-        raise AgentToolError(
-            code="CONFIG_ERROR",
-            message=f"failed to read Bot config: {path}",
-            details={"error": f"{type(exc).__name__}: {exc}"},
-        ) from exc
+        raise _config_read_error(path, exc) from exc
     if not isinstance(payload, dict):
         raise AgentToolError(code="CONFIG_ERROR", message=f"Bot config must be a JSON object: {path}")
     _validate_loaded_bot_config(payload, path=path)
-    return path, payload
+    return payload
+
+
+def _config_read_error(path: Path, exc: Exception) -> AgentToolError:
+    return AgentToolError(
+        code="CONFIG_ERROR",
+        message=f"failed to read Bot config: {path}",
+        details={"error": f"{type(exc).__name__}: {exc}"},
+    )
 
 
 def require_inbound_channel(channel: str, bot_config_path: str | None = None) -> None:
@@ -73,9 +92,7 @@ def _repo_root(raw: str | Path | None) -> Path:
     return Path(__file__).resolve().parents[4]
 
 
-def _resolve_path(raw: str | Path | None, *, default: Path) -> Path:
-    if raw is None or not str(raw).strip():
-        return default.resolve()
+def _resolve_path(raw: str | Path) -> Path:
     path = Path(raw).expanduser()
     if not path.is_absolute():
         path = path.resolve()

@@ -14,7 +14,7 @@ import pandas as pd
 from .expiration_normalization import normalize_expiration_ymd
 from src.application.opend_normalize import normalize_opend_option_type
 from src.infrastructure.io_utils import atomic_write_json
-from src.infrastructure.futu_gateway import check_fetch_control
+from src.infrastructure.futu_gateway import FutuGateway, check_fetch_control
 
 
 FreshnessPolicy = Literal["cache_first", "refresh_missing", "force_refresh"]
@@ -407,6 +407,32 @@ def _validate_query_chain_rows(rows: list[dict[str, Any]], expiration: str | Non
             raise ValueError("option chain contains an invalid strike")
 
 
+def _expiration_windows(expirations: list[str]) -> list[list[str]]:
+    windows: list[list[str]] = []
+    for expiration in sorted(set(expirations)):
+        # OpenD's maximum is 30 calendar days, including both endpoints.
+        if windows and (date.fromisoformat(expiration) - date.fromisoformat(windows[-1][0])).days < 30:
+            windows[-1].append(expiration)
+        else:
+            windows.append([expiration])
+    return windows
+
+
+def _split_option_chain_window(chain: Any, expirations: list[str]) -> dict[str, pd.DataFrame]:
+    frame = _chain_value_to_frame(chain)
+    if frame is None or not {"strike_time", "code"}.issubset(frame.columns):
+        raise ValueError("option chain window lacks expiration identity")
+    dates = frame["strike_time"].map(normalize_expiration_ymd)
+    rows = _chain_value_to_records(chain, frame=frame)
+    _validate_query_chain_rows(rows, None)
+    if frame["code"].duplicated().any() or not dates.between(expirations[0], expirations[-1]).all():
+        raise ValueError("option chain window contains conflicting rows")
+    shards = {expiry: frame[dates == expiry] for expiry in expirations}
+    if any(shard.empty for shard in shards.values()):
+        raise ValueError("option chain window is missing a requested expiration")
+    return shards
+
+
 def fetch_option_chains(
     *,
     gateway: Any,
@@ -447,6 +473,38 @@ def fetch_option_chains(
     observed_times: list[str] = []
     local_cache = request.query_cache
     identity = (str(base_dir.resolve()), request.host, int(request.port), request.underlier_code, asof_date)
+
+    def read_disk_shard(expiration: str | None) -> tuple[Path, list[dict[str, Any]] | None]:
+        path = option_chain_shard_cache_path(
+            base_dir, request.underlier_code, expiration, option_type_scope=option_type_scope,
+        )
+        cached_rows = load_option_chain_shard(path, asof_date=asof_date)
+        if not cached_rows and option_type_scope:
+            path = option_chain_shard_cache_path(base_dir, request.underlier_code, expiration)
+            cached_rows = load_option_chain_shard(path, asof_date=asof_date)
+        check_fetch_control(request.deadline, request.cancelled)
+        return path, cached_rows
+
+    disk_shards: dict[str | None, tuple[Path, list[dict[str, Any]] | None]] = {}
+    window_by_expiration: dict[str, list[str]] = {}
+    window_shards: dict[str, pd.DataFrame] = {}
+    # Only the native OpenD adapter promises a range response. Other adapters
+    # and query-budgeted work retain the established per-expiration contract.
+    if isinstance(gateway, FutuGateway) and local_cache is None and len(targets) > 1:
+        misses = []
+        for expiration in targets:
+            exp_norm = normalize_expiration_ymd(expiration)
+            if not exp_norm:
+                continue
+            if request.chain_cache and not force_refresh and asof_date:
+                disk_shards[exp_norm] = read_disk_shard(exp_norm)
+                if disk_shards[exp_norm][1]:
+                    continue
+            misses.append(exp_norm)
+        for window in _expiration_windows(misses):
+            if len(window) > 1:
+                window_by_expiration.update((expiry, window) for expiry in window)
+
     for exp in targets:
         check_fetch_control(request.deadline, request.cancelled)
         exp_norm = normalize_expiration_ymd(exp) if exp else None
@@ -475,12 +533,8 @@ def fetch_option_chains(
         )
         fallback_cache_path = option_chain_shard_cache_path(base_dir, request.underlier_code, exp_norm)
         if request.chain_cache and (not force_refresh) and asof_date:
-            loaded_path = cache_path
-            cached_rows = load_option_chain_shard(cache_path, asof_date=asof_date)
-            if not cached_rows and option_type_scope:
-                loaded_path = fallback_cache_path
-                cached_rows = load_option_chain_shard(fallback_cache_path, asof_date=asof_date)
-            check_fetch_control(request.deadline, request.cancelled)
+            cached_shard = disk_shards.get(exp_norm)
+            loaded_path, cached_rows = cached_shard or read_disk_shard(exp_norm)
             if cached_rows and local_cache is not None:
                 try:
                     _validate_query_chain_rows(cached_rows, exp_norm)
@@ -505,7 +559,7 @@ def fetch_option_chains(
         if local_cache is not None:
             local_cache.reserve_chain(local_key)
 
-        def _call_chain(exp0: str | None = exp_norm) -> Any:
+        def _call_chain(exp0: str | None = exp_norm, *, window_end: str | None = None) -> Any:
             def _mark_opend_call() -> None:
                 nonlocal opend_calls
                 opend_calls += 1
@@ -523,14 +577,15 @@ def fetch_option_chains(
                 request,
                 limiter,
                 exp0,
+                **({"window_end": window_end} if window_end is not None else {}),
                 on_opend_call=_mark_opend_call,
                 on_rate_gate_wait=_mark_rate_gate_wait,
             )
 
-        try:
-            chain = retry_call(
-                f"get_option_chain({exp_key})",
-                _call_chain,
+        def _retry_chain(name: str, call: Callable[[], Any]) -> Any:
+            return retry_call(
+                name,
+                call,
                 no_retry=bool(request.no_retry),
                 retry_max_attempts=int(request.retry_max_attempts),
                 retry_time_budget_sec=float(request.retry_time_budget_sec),
@@ -540,6 +595,25 @@ def fetch_option_chains(
                 **controls,
                 **({"diagnostics": local_cache.diagnostics} if local_cache is not None else {}),
             )
+
+        try:
+            window = window_by_expiration.get(exp_norm) if exp_norm is not None else None
+            if window is not None:
+                for expiry in window:
+                    window_by_expiration.pop(expiry, None)
+                try:
+                    combined = _retry_chain(
+                        f"get_option_chain({window[0]}..{window[-1]})",
+                        lambda: _call_chain(window[0], window_end=window[-1]),
+                    )
+                    window_shards.update(_split_option_chain_window(combined, window))
+                except Exception:
+                    # Incomplete or unsupported window responses cannot attest
+                    # any requested shard. Retry using the original day scopes.
+                    check_fetch_control(request.deadline, request.cancelled)
+            chain = window_shards.pop(exp_norm, None) if exp_norm is not None else None
+            if chain is None:
+                chain = _retry_chain(f"get_option_chain({exp_key})", _call_chain)
             check_fetch_control(request.deadline, request.cancelled)
         except Exception as exc:
             check_fetch_control(request.deadline, request.cancelled)
@@ -702,6 +776,7 @@ def _fetch_one_chain(
     limiter: FileRateLimiter,
     expiration: str | None,
     *,
+    window_end: str | None = None,
     on_opend_call: Callable[[], None] | None = None,
     on_rate_gate_wait: Callable[[float], None] | None = None,
 ) -> Any:
@@ -715,7 +790,7 @@ def _fetch_one_chain(
     kwargs = {"code": request.underlier_code, "is_force_refresh": bool(request.is_force_refresh), **controls}
     if expiration:
         kwargs["start"] = str(expiration)
-        kwargs["end"] = str(expiration)
+        kwargs["end"] = str(window_end or expiration)
     option_type = _single_option_type(request.option_types)
     if option_type:
         kwargs["option_type"] = option_type

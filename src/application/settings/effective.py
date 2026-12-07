@@ -1,8 +1,12 @@
 from __future__ import annotations
 
+import errno
+import hashlib
 import os
 import re
+from copy import deepcopy
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Mapping
 
@@ -136,9 +140,9 @@ def build_effective_env(
     duplicate_keys: tuple[dict[str, Any], ...] = ()
     if resolved_env_file is not None:
         try:
-            parsed_file = _parse_env_file_with_metadata(resolved_env_file.read_text(encoding="utf-8"))
+            parsed_file = _read_env_file(resolved_env_file)
             file_values = parsed_file.values
-            duplicate_keys = parsed_file.duplicate_keys
+            duplicate_keys = deepcopy(parsed_file.duplicate_keys)
         except FileNotFoundError:
             warnings.append(f"env file not found: {resolved_env_file}")
             file_values = {}
@@ -168,6 +172,38 @@ def build_effective_env(
 class _ParsedEnvFile:
     values: dict[str, str]
     duplicate_keys: tuple[dict[str, Any], ...] = ()
+
+
+@lru_cache(maxsize=16)
+def _parsed_env_file_cache(path: Path) -> dict[str, tuple[tuple[int, ...], bytes, _ParsedEnvFile]]:
+    return {}
+
+
+def _env_file_state(info: os.stat_result) -> tuple[int, ...]:
+    return (info.st_dev, info.st_ino, info.st_mode, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+
+def _read_env_file(path: Path) -> _ParsedEnvFile:
+    cache = _parsed_env_file_cache(path)
+    # Authorization depends on reading the source successfully now. Metadata
+    # alone cannot detect every permission or I/O failure on an unchanged file.
+    try:
+        info = path.stat()
+        if not info.st_mode & 0o444:
+            raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), str(path))
+        text = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeError):
+        cache.clear()
+        raise
+    state = _env_file_state(info)
+    digest = hashlib.sha256(text.encode("utf-8")).digest()
+    cached = cache.get("parsed")
+    if cached is not None and cached[:2] == (state, digest):
+        return cached[2]
+    cache.clear()
+    parsed = _parse_env_file_with_metadata(text)
+    cache["parsed"] = (state, digest, parsed)
+    return parsed
 
 
 def parse_env_file(text: str) -> dict[str, str]:

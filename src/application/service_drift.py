@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from src.application.service_deploy import (
+    _systemd_properties,
     DEFAULT_FEISHU_AGENT_CREDENTIAL_ENV_FILE,
     DEFAULT_FEISHU_AGENT_CREDENTIAL_HELPER,
     DEFAULT_FEISHU_AGENT_CREDENTIAL_STORE,
@@ -1337,6 +1338,13 @@ def _build_drift(ctx: dict[str, Any]) -> dict[str, Any]:
     expected_services = _service_names_from_profile(_bundle_profile(bundle))
     profile_services = _service_names_from_profile(persisted_profile)
     installed_units = _installed_units(provider=provider, expected_files=expected_files, ctx=ctx)
+    if provider == "systemd" and not ctx.get("run_cmd_injected") and _live_systemctl_enabled(ctx):
+        installed = set(installed_units)
+        probe_units = [
+            name for name in sorted(expected_files)
+            if name in installed and (name.endswith(".timer") or name == FEISHU_AGENT_CREDENTIAL_SERVICE)
+        ]
+        ctx = {**ctx, "systemd_properties": _systemd_properties(probe_units)}
     missing_profile_units = sorted(set(expected_services) - set(profile_services))
     extra_profile_units = sorted(set(profile_services) - set(expected_services))
     missing_installed_units = sorted(set(expected_files) - set(installed_units))
@@ -1703,10 +1711,7 @@ def _activation_states(
             and name != FEISHU_AGENT_CREDENTIAL_SERVICE
         ) or name not in installed:
             continue
-        result = _run_systemctl(ctx, ["is-enabled", name], run_cmd=ctx.get("run_cmd") or subprocess.run)
-        stdout = str(result.get("stdout") or "").strip().lower()
-        stderr = str(result.get("stderr") or "").strip().lower()
-        state = (stdout or stderr).splitlines()[0].strip() if (stdout or stderr) else ""
+        state = _observed_systemd_state(ctx, name, action="is-enabled", property_name="UnitFileState")
         if state not in {"enabled", "enabled-runtime", "disabled", "masked", "masked-runtime", "static", "indirect", "generated", "transient"}:
             state = "unknown"
         if state == "masked-runtime":
@@ -1729,10 +1734,7 @@ def _active_states(
     for name in sorted(expected_files):
         if not name.endswith(".timer") or name not in installed:
             continue
-        result = _run_systemctl(ctx, ["is-active", name], run_cmd=ctx.get("run_cmd") or subprocess.run)
-        stdout = str(result.get("stdout") or "").strip().lower()
-        stderr = str(result.get("stderr") or "").strip().lower()
-        state = (stdout or stderr).splitlines()[0].strip() if (stdout or stderr) else ""
+        state = _observed_systemd_state(ctx, name, action="is-active", property_name="ActiveState")
         if state not in {
             "active",
             "reloading",
@@ -1746,6 +1748,16 @@ def _active_states(
             state = "unknown"
         states[name] = state
     return states
+
+
+def _observed_systemd_state(ctx: dict[str, Any], name: str, *, action: str, property_name: str) -> str:
+    properties = ctx.get("systemd_properties", {})
+    if name in properties:
+        return str(properties[name].get(property_name, "")).strip().lower()
+    result = _run_systemctl(ctx, [action, name], run_cmd=ctx.get("run_cmd") or subprocess.run)
+    stdout = str(result.get("stdout") or "").strip()
+    output = (stdout or str(result.get("stderr") or "").strip()).lower().splitlines()
+    return output[0].strip() if output else ""
 
 
 def _execution_states(
@@ -1763,6 +1775,10 @@ def _execution_states(
         or FEISHU_AGENT_CREDENTIAL_SERVICE not in installed
     ):
         return {}
+    properties = ctx.get("systemd_properties", {})
+    if FEISHU_AGENT_CREDENTIAL_SERVICE in properties:
+        result_name = properties[FEISHU_AGENT_CREDENTIAL_SERVICE].get("Result")
+        return {FEISHU_AGENT_CREDENTIAL_SERVICE: str(result_name).strip().lower() if result_name else "query_failed"}
     result = _run_systemctl(
         ctx,
         [

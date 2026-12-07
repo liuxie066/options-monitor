@@ -5,9 +5,10 @@ from dataclasses import replace
 from decimal import Decimal, InvalidOperation
 from domain.domain.trade_contract_identity import contract_share_quantity
 from domain.domain.symbol_identity import symbol_market
-from domain.domain.wheel import project_wheel_branches, project_wheel_coverage, project_wheel_linkage_candidates
+from domain.domain.wheel import project_wheel_branches as _domain_project_wheel_branches
+from domain.domain.wheel import project_wheel_coverage, project_wheel_linkage_candidates
 
-from typing import Any, Mapping
+from typing import Any, Callable, Mapping, Sequence
 
 from domain.domain.assigned_stock import (
     _AssignedStockInventoryMemo,
@@ -28,6 +29,7 @@ from domain.domain.ledger.projection import (
 )
 from domain.domain.option_position_identity import normalize_broker
 from domain.domain.performance.models import (
+    OptionInstrumentKey,
     StockInstrumentKey,
     ValuationMarkFact,
     select_valuation_mark,
@@ -49,6 +51,9 @@ from src.application.ledger.publisher import (
     _project_stored_trade_events_with_decoded_events,
 )
 from src.application.payload_helpers import positive_integer
+
+
+project_wheel_branches = _domain_project_wheel_branches
 
 
 def _event_time_ms(row: Mapping[str, Any]) -> int:
@@ -194,20 +199,17 @@ class _HistoricalTradeRows:
 
 
 def _quote_rows(
-    valuation_marks: tuple[ValuationMarkFact, ...] | list[ValuationMarkFact],
+    marks_by_instrument: Mapping[str, list[ValuationMarkFact]],
     *,
     at_ms: int,
 ) -> list[dict[str, Any]]:
-    instruments = {
-        item.instrument_key: item.instrument
-        for item in valuation_marks
-        if isinstance(item.instrument, StockInstrumentKey)
-    }
     rows: list[dict[str, Any]] = []
-    for key in sorted(instruments):
-        instrument = instruments[key]
+    for key, marks in sorted(marks_by_instrument.items()):
+        instrument = marks[-1].instrument
+        if not isinstance(instrument, StockInstrumentKey):
+            continue
         selection = select_valuation_mark(
-            list(valuation_marks),
+            marks,
             instrument_key=instrument.instrument_key,
             at_ms=at_ms,
         )
@@ -226,6 +228,20 @@ def _quote_rows(
             }
         )
     return rows
+
+
+def _lot_valuation_marks(
+    lot: PositionLot, marks_by_instrument: Mapping[str, list[ValuationMarkFact]],
+) -> Sequence[ValuationMarkFact]:
+    if not marks_by_instrument or int(lot.contracts_open) <= 0:
+        return ()
+    try:
+        key = OptionInstrumentKey.from_contract_key(
+            lot.contract_key, currency=lot.currency, multiplier=lot.multiplier,
+        ).instrument_key
+    except (TypeError, ValueError):
+        return ()
+    return marks_by_instrument.get(key, ())
 
 
 def _raw_quote_rows(value: Any) -> list[dict[str, Any]]:
@@ -338,18 +354,47 @@ def qualify_assigned_stock_sell_observations(
         except (ValueError, TypeError, InvalidOperation):
             return None
 
-    current = project_assigned_stock_lifecycle_from_rows(rows, as_of_ms=as_of_ms, quote_snapshots=[])
+    historical_rows = _HistoricalTradeRows.from_rows(rows)
+    select_controlled_rows = _prepare_assigned_stock_trade_selection(rows) if historical_rows is None else None
+
+    def project_inventory(instant: int, *, inventory_only: bool = False) -> dict[str, Any]:
+        if select_controlled_rows is not None:
+            selected = select_controlled_rows(instant)
+            published, events = _project_stored_trade_events_with_decoded_events(
+                selected, with_publication_state=False,
+            )
+        else:
+            assert historical_rows is not None
+            selected = historical_rows.select(instant)
+            published, events = historical_rows.project(selected)
+        return _project_assigned_stock_from_prepared_rows(
+            rows, selected_rows=selected, published=published, events=events,
+            instant=instant, quote_snapshots=[], historical_rows=historical_rows,
+            inventory_only=inventory_only,
+        )
+
+    current = project_inventory(as_of_ms)
     accepted = {r["stock_event_id"] for r in current.get("assigned_stock_sale_rows") or []}
     accepted_sales = []
+    sales_by_identity: dict[str, list[int]] = {}
     for sale in rows.get("account_assigned_stock_events") or []:
         try:
             children = assigned_stock_sale_allocations(sale)
             if (children and all(child.get("stock_event_id") in accepted for child in children)
                     and sum(int(c.get("shares") or 0) for c in children) == int(sale.get("shares") or 0)):
-                accepted_sales.append(sale)
+                index = len(accepted_sales)
+                accepted_sales.append((sale, economic(sale), children))
+                for identity in keys(sale):
+                    sales_by_identity.setdefault(identity, []).append(index)
         except (ValueError, TypeError):
             continue
+    def matching_indices(index: dict[str, list[int]], identity: set[str]) -> list[int]:
+        return sorted({offset for key in identity for offset in index.get(key, ())})
+
     qualified = []
+    proofs = []
+    identities = []
+    peers_by_identity: dict[str, list[int]] = {}
     for observation in observations:
         item = dict(observation)
         if item.get("source_kind") == "state" and (raw_time := item.get("trade_time_ms")) is not None:
@@ -361,18 +406,22 @@ def qualify_assigned_stock_sell_observations(
         proof = economic(item)
         identity = keys(item)
         item["resolved"] = not item.get("identity_errors") and proof is not None and bool(identity) and any(
-            identity & keys(sale) and economic(sale) == proof for sale in accepted_sales
+            accepted_sales[index][1] == proof for index in matching_indices(sales_by_identity, identity)
         )
+        if item.get("source_kind") != "state" and proof is not None:
+            for key in identity:
+                peers_by_identity.setdefault(key, []).append(len(qualified))
+        proofs.append(proof)
+        identities.append(identity)
         qualified.append(item)
     # Sparse state is not another economic trade. Link it only to an exact
     # scoped source identity whose complete peer is proved by accepted effects.
-    for item in qualified:
-        if item.get("source_kind") != "state" or item.get("identity_errors") or economic(item) is not None:
+    for item, proof, identity in zip(qualified, proofs, identities, strict=True):
+        if item.get("source_kind") != "state" or item.get("identity_errors") or proof is not None:
             continue
-        identity = keys(item)
-        peers = [p for p in qualified if p.get("source_kind") != "state" and economic(p) is not None
-                 and identity and identity & keys(p)
-                 and p.get("account") == item.get("account")
+        peers = [qualified[index] for index in matching_indices(peers_by_identity, identity)]
+        peers = [p for p in peers
+                 if p.get("account") == item.get("account")
                  and str(p.get("futu_account_id") or "") == str(item.get("futu_account_id") or "")]
         if item.get("economic_payload_hash") and any(
             p.get("economic_payload_hash") != item["economic_payload_hash"] for p in peers
@@ -386,30 +435,29 @@ def qualify_assigned_stock_sell_observations(
                 continue
             item["resolved"] = True
             item["resolution_source_ids"] = [p.get("source_id") for p in peers]
-    historical: dict[int, list[dict[str, Any]]] = {}
+    historical: dict[int, list[dict[str, Any]]] = {as_of_ms: current.get("assigned_stock_lots") or []}
 
     def inventory_at(instant: int) -> list[dict[str, Any]]:
         if instant not in historical:
-            projection = project_assigned_stock_lifecycle_from_rows(rows, as_of_ms=instant, quote_snapshots=[])
-            historical[instant] = projection.get("assigned_stock_lots") or []
+            projection = project_inventory(instant, inventory_only=True)
+            historical[instant] = projection.get("_all_assigned_stock_lots") or []
         return historical[instant]
 
-    for item in qualified:
+    for item, identity in zip(qualified, identities, strict=True):
         instant = item.get("trade_time_ms")
         if item["resolved"]:
             continue
         # A presently observed revision is evidence against an already accepted
         # disposal even when the revised economic timestamp is unknown/future.
         # This does not apply the revised disposal or any future cash flow.
-        identity = keys(item)
         conflict_targets: set[str] = set()
-        for sale in accepted_sales:
-            if (identity and identity & keys(sale)
-                    and item.get("account") == sale.get("account")
+        for index in matching_indices(sales_by_identity, identity):
+            sale, _, children = accepted_sales[index]
+            if (item.get("account") == sale.get("account")
                     and item.get("futu_account_id")
                     and str(item["futu_account_id"]) == str(sale.get("futu_account_id") or "")
                     and normalize_broker(item.get("broker")) == normalize_broker(sale.get("broker"))):
-                conflict_targets.update(c["target_stock_lot_id"] for c in assigned_stock_sale_allocations(sale))
+                conflict_targets.update(c["target_stock_lot_id"] for c in children)
         item["accepted_sale_conflict"] = bool(conflict_targets)
         item["accepted_sale_conflict_lot_ids"] = sorted(conflict_targets)
         if instant is None or int(instant) > as_of_ms:
@@ -440,11 +488,18 @@ def qualify_assigned_stock_sell_observations(
 def _select_assigned_stock_trade_rows(
     rows: Mapping[str, Any], instant: int, *, account: str | None = None, broker: str | None = None,
 ) -> list[dict[str, Any]]:
+    return _prepare_assigned_stock_trade_selection(rows, account=account, broker=broker)(instant)
+
+
+def _prepare_assigned_stock_trade_selection(
+    rows: Mapping[str, Any], *, account: str | None = None, broker: str | None = None,
+) -> Callable[[int], list[dict[str, Any]]]:
     trade_rows = [dict(row) for row in rows.get("trade_events") or [] if isinstance(row, Mapping)]
+    timed_rows = [(_event_time_ms(row), row) for row in trade_rows]
     if not any(str(row.get("event_type") or "").strip().lower() in TARGET_EVENT_TYPES for row in trade_rows):
         # Only voids and repairs need targets outside the selected history.
         # The publisher still validates every selected economic event.
-        return [row for row in trade_rows if _event_time_ms(row) <= instant]
+        return lambda instant: [row for at, row in timed_rows if at <= instant]
     decoded = list(iter_import_stored_trade_events(trade_rows))
     events = [event for _row, event, _diagnostics in decoded if event is not None]
     validated = _validated_events(events)
@@ -460,19 +515,15 @@ def _select_assigned_stock_trade_rows(
         for diagnostic in diagnostics
     )
     _require_trusted_assigned_stock_projection(control_diagnostics, events, account=account, broker=broker)
-    historical_ids = {
-        event.event_id for row, event, _diagnostics in decoded
-        if event is not None and _event_time_ms(row) <= instant
-    }
-    future_ids = {
-        event.event_id for row, event, _diagnostics in decoded
-        if event is not None and _event_time_ms(row) > instant
-    } - historical_ids
-    return [
-        row
-        for row in trade_rows
-        if _event_time_ms(row) <= instant
-        or ((target := valid_void_target_event_id(row)) is not None and target not in future_ids)
+    first_times: dict[str, int] = {}
+    for row, event, _ in decoded:
+        if event is not None:
+            at = _event_time_ms(row)
+            first_times[event.event_id] = min(at, first_times.get(event.event_id, at))
+    controlled_rows = [(at, row, valid_void_target_event_id(row)) for at, row in timed_rows]
+    return lambda instant: [
+        row for at, row, target in controlled_rows
+        if at <= instant or (target is not None and first_times.get(target, instant) <= instant)
     ]
 
 
@@ -480,7 +531,7 @@ def project_position_lots_and_assigned_stock_from_rows(
     rows: Mapping[str, Any], *, account: str, as_of_ms: int,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Compose Wheel's scoped source rows without accepting prepared projections."""
-    lots, stock, _, _ = _project_position_lots_and_assigned_stock(rows, account=account, as_of_ms=as_of_ms)
+    lots, stock, _, _, _ = _project_position_lots_and_assigned_stock(rows, account=account, as_of_ms=as_of_ms)
     return lots, stock
 
 
@@ -488,7 +539,7 @@ def _project_position_lots_and_assigned_stock(
     rows: Mapping[str, Any], *, account: str, as_of_ms: int,
     historical_rows: _HistoricalTradeRows | None = None,
     inventory_only: bool = False,
-) -> tuple[list[dict[str, Any]], dict[str, Any], dict[str, dict[str, Any]], PublishedPositionLotProjection]:
+) -> tuple[list[dict[str, Any]], dict[str, Any], dict[str, dict[str, Any]], PublishedPositionLotProjection, list[TradeEvent]]:
     instant = int(as_of_ms)
     trade_events = rows.get("trade_events") or []
     if historical_rows is None:
@@ -497,6 +548,7 @@ def _project_position_lots_and_assigned_stock(
         )
     else:
         published, events = historical_rows.project(trade_events)
+    wheel_projection, wheel_trade_events = published, events
     # Keep Wheel's original failure order: publish, metadata, attach, then
     # assigned-stock selection and trust checks.
     strategy_by_lot_id = lot_strategy_metadata_from_trade_events(trade_events)
@@ -524,7 +576,22 @@ def _project_position_lots_and_assigned_stock(
         historical_rows=historical_rows,
         inventory_only=inventory_only,
     )
-    return position_lots, assigned_stock, strategy_by_lot_id, published
+    return position_lots, assigned_stock, strategy_by_lot_id, wheel_projection, wheel_trade_events
+
+
+def _wheel_allocations_from_prepared(
+    trade_rows: list[dict[str, Any]], events: list[TradeEvent], published: PublishedPositionLotProjection,
+) -> list[OptionEconomicAllocation] | None:
+    if len(trade_rows) != len(events):
+        return None
+    try:
+        for row, event in zip(trade_rows, events, strict=True):
+            direct = TradeEvent.from_dict(row)
+            if direct != event or direct.fees.as_tuple() != event.fees.as_tuple():
+                return None
+    except (TypeError, ValueError, ArithmeticError):
+        return None
+    return published.ledger_projection.allocations
 
 
 def _project_assigned_stock_from_prepared_rows(
@@ -562,6 +629,9 @@ def _project_assigned_stock_from_prepared_rows(
     }
     trade_row = (historical_rows.assigned_stock_trade_row if historical_rows is not None
                  else assigned_stock_trade_event_row)
+    marks_by_instrument: dict[str, list[ValuationMarkFact]] = {}
+    for mark in valuation_marks:
+        marks_by_instrument.setdefault(mark.instrument_key, []).append(mark)
     return project_assigned_stock_lifecycle(
         [
             trade_row(event)
@@ -576,7 +646,7 @@ def _project_assigned_stock_from_prepared_rows(
                     current_fields.get(item.lot_id) or {},
                     strategy_by_lot_id.get(item.lot_id, {}),
                 ),
-                valuation_marks=valuation_marks,
+                valuation_marks=_lot_valuation_marks(item, marks_by_instrument),
                 at_ms=instant,
             )
             for item in projection.lots
@@ -587,7 +657,7 @@ def _project_assigned_stock_from_prepared_rows(
             for item in rows.get("account_assigned_stock_events") or []
             if isinstance(item, Mapping) and assigned_stock_event_time_ms(item) <= instant
         ],
-        quote_snapshots=[*_quote_rows(valuation_marks, at_ms=instant), *_raw_quote_rows(quote_snapshots)],
+        quote_snapshots=[*_quote_rows(marks_by_instrument, at_ms=instant), *_raw_quote_rows(quote_snapshots)],
         stock_holdings=stock_holdings,
         account_norm=str(account or "").strip().lower() or None,
         broker_norm=str(broker or "").strip() or None,
@@ -717,12 +787,13 @@ def _build_wheel_read_model_base(
         "trade_events": trade_events,
         "account_wheel_events": wheel_events,
     }
-    position_lots, assigned_stock, strategy_by_lot_id, published = _project_position_lots_and_assigned_stock(
+    position_lots, assigned_stock, strategy_by_lot_id, published, decoded_events = _project_position_lots_and_assigned_stock(
         scoped_rows, account=account_value, as_of_ms=instant,
         historical_rows=historical_rows,
         inventory_only=inventory_only,
     )
     scoped_rows["account_position_lots"] = position_lots
+    supports_prepared_allocations = project_wheel_branches is _domain_project_wheel_branches
     # The historical scope excludes voids and repairs. With canonical times,
     # the Wheel projector's strategy slice is the same slice used by the lots.
     if historical_rows is not None and all(
@@ -735,18 +806,28 @@ def _build_wheel_read_model_base(
         and isinstance(row.get("raw_payload"), Mapping)
         for row in trade_events
     ):
+        def load_historical_allocations():
+            return historical_rows.wheel_allocations(trade_events, published)
+
         wheel_branches = project_wheel_branches(
             wheel_events, trade_events, position_lots, assigned_stock, instant,
             _strategy_by_lot_id=strategy_by_lot_id,
-            _load_allocations=lambda: historical_rows.wheel_allocations(trade_events, published),
             _include_projection_hash=not attribution_only,
             _normalization_memo=normalization_memo,
+            **({"_load_allocations": load_historical_allocations} if supports_prepared_allocations else {}),
         )
     else:
+        # Preceding legacy callers still compute the empty-stage availability
+        # from the direct replay. Prepared allocations matter for linked lots.
+        load_allocations = None
+        if supports_prepared_allocations and any(row["fields"].get("source_wheel_branch_id") for row in position_lots):
+            def load_allocations():
+                return _wheel_allocations_from_prepared(trade_events, decoded_events, published)
         wheel_branches = project_wheel_branches(
             wheel_events, trade_events, position_lots, assigned_stock, instant,
             _include_projection_hash=not attribution_only,
             _normalization_memo=normalization_memo,
+            **({"_load_allocations": load_allocations} if load_allocations is not None else {}),
         )
     ordinary_lot_ids = confirmed_ordinary_lot_ids(trade_events)
     return {
@@ -909,9 +990,13 @@ def build_wheel_read_model_with_capacity_from_rows(
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Derive independent market and account-wide views from one observation."""
     base = _build_wheel_read_model_base(rows, account=account, as_of_ms=as_of_ms)
-    market_model = _render_wheel_read_model(
-        deepcopy(base), market=market, monitoring_readiness=monitoring_readiness,
-    )
+    market_base = {
+        **base,
+        "assigned_stock": deepcopy(base["assigned_stock"]),
+        "wheel_branches": deepcopy(base["wheel_branches"]),
+        "batches": deepcopy(base["batches"]),
+    }
+    market_model = _render_wheel_read_model(market_base, market=market, monitoring_readiness=monitoring_readiness)
     capacity_model = _render_wheel_read_model(base)
     return market_model, capacity_model
 

@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Literal
+from typing import Any, Callable, Iterator, Literal
 
 import pandas as pd
 
@@ -37,6 +39,20 @@ ExpirationDiscoveryOutcome = Literal[
 
 class OptionExpirationParseError(RuntimeError):
     """The provider call completed but its expiration payload was invalid."""
+
+
+_EXPIRATION_GATEWAY_OPENER: ContextVar[Callable[..., Any] | None] = ContextVar(
+    "expiration_gateway_opener", default=None,
+)
+
+
+@contextmanager
+def _use_pooled_expiration_gateway(opener: Callable[..., Any]) -> Iterator[None]:
+    token = _EXPIRATION_GATEWAY_OPENER.set(opener)
+    try:
+        yield
+    finally:
+        _EXPIRATION_GATEWAY_OPENER.reset(token)
 
 
 def _utc_now_iso() -> str:
@@ -122,11 +138,21 @@ def list_option_expirations(
         ),
         field_name="option expiration as-of date",
     )
-    gateway = build_ready_futu_quote_gateway(
-        host=host,
-        port=int(port),
-        is_option_chain_cache_enabled=False,
-        **controls,
+    port = int(port)
+    cache_path = option_expiration_cache_path(
+        effective_base_dir, underlier.code, resolved_asof_date,
+    )
+    cached = load_option_expiration_cache(cache_path, asof_date=resolved_asof_date)
+    if cached is not None:
+        check_fetch_control(deadline, cancelled)
+        return cached
+    pooled_opener = _EXPIRATION_GATEWAY_OPENER.get()
+    gateway = (
+        pooled_opener(host=host, port=port, chain_cache=False, **controls)
+        if pooled_opener is not None else
+        build_ready_futu_quote_gateway(
+            host=host, port=port, is_option_chain_cache_enabled=False, **controls,
+        )
     )
     try:
         expiration_limit = OpenDFetchLimits.from_flat_kwargs(
@@ -145,10 +171,11 @@ def list_option_expirations(
             **controls,
         )
     finally:
-        try:
-            gateway.close()
-        except Exception:
-            pass
+        if pooled_opener is None:
+            try:
+                gateway.close()
+            except Exception:
+                pass
 
 
 def discover_option_expirations(
