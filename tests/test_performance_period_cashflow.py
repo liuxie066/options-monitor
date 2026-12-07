@@ -188,6 +188,35 @@ def test_nonzero_physical_terminal_price_is_partial(kind, side):
     assert next(f for f in facts if f["fact_kind"] == "option_trade_cash_gross")["amount"] is None
 
 
+@pytest.mark.parametrize("kind,close_type", [
+    ("expire_close", None),
+    ("close", "expire_auto_close"),
+    ("close", "expire_close"),
+    ("close", "expiration_close"),
+    ("close", "expired"),
+])
+@pytest.mark.parametrize("price", [0, 100])
+def test_expiry_close_aliases_reject_nonzero_period_option_cash(kind, close_type, price):
+    opened = _event(at=T0-DAY, price=3)
+    key = replace(opened.contract_key, expiration_ymd="2026-08-31")
+    opened = replace(opened, contract_key=key)
+    closed = replace(_event("end", kind, T0, price=price,
+                            raw={"close_type": close_type}), contract_key=key)
+    metric, facts = _reduce([opened, closed])
+    missing = ("physical_settlement_option_cash_invalid",) if price else ()
+    expected = {"amount": None if price else Decimal(0),
+                "status": "partial" if price else "observed", "missing": missing}
+    assert metric["by_currency"]["CNY"]["total"] == expected
+    assert metric["by_currency"]["CNY"]["gross"] == expected
+    assert metric["cny_total"] == {"currency": "CNY", **expected}
+    assert metric["status"] == expected["status"]
+    assert metric["missing"] == missing
+    assert metric["by_currency"]["CNY"]["fees"]["amount"] == 0
+    gross = next(f for f in facts if f["fact_kind"] == "option_trade_cash_gross")
+    assert gross["source_event_id"] == "end"
+    assert gross["amount"] == expected["amount"] and gross["missing"] == missing
+
+
 def test_missing_actual_fee_and_explicit_simulation():
     missing, _ = _reduce([_event(basis=None)])
     assert missing["by_currency"]["CNY"]["gross"]["amount"] == 200

@@ -121,6 +121,39 @@ def test_invalid_nonzero_physical_settlement_cash_is_never_proven_income(event_t
     assert result.bundle["option_net_cashflow"]["cny_total"]["amount"] is None
 
 
+@pytest.mark.parametrize("event_type,close_type", [
+    ("expire_close", None),
+    ("close", "expire_auto_close"),
+    ("close", "expire_close"),
+    ("close", "expiration_close"),
+    ("close", "expired"),
+])
+@pytest.mark.parametrize("price", [0, 100])
+def test_expiry_close_aliases_cannot_publish_nonzero_terminal_income(event_type, close_type, price):
+    key = _key(expiration="2026-08-31")
+    events = [
+        _event("open", "open", "2026-08-20T10:00:00", key=key, lot_id="lot", price=3),
+        _event("end", event_type, "2026-09-01T10:00:00", key=key, target_lot_id="lot",
+               price=price, close_type=close_type),
+    ]
+    result = reduce_option_performance(project_trade_events(events), period=_period(), basis="terminated")
+    assert len(result.facts) == 1
+    assert result.facts[0].terminal_kind == "expiry"
+    assert result.facts[0].state == "terminated"
+    report = build_option_period_performance(_Repo([event.to_dict() for event in events]),
+                                             period=_period(), config_key="us",
+                                             configured_accounts=("lx",), include_rows=True)
+    missing = ["physical_settlement_option_cash_invalid"] if price else []
+    expected = {"amount": None if price else Decimal(300),
+                "status": "partial" if price else "observed", "missing": missing}
+    assert report["terminated_option_net_income"]["by_currency"]["USD"] == expected
+    assert _cash(result) == {**expected, "missing": tuple(missing)}
+    assert report["quality"]["status"] == expected["status"]
+    assert report["quality"]["missing"] == missing
+    assert report["terminated_option_net_income"]["cny_total"]["amount"] == (None if price else 2100)
+    assert report["rows"][0]["terminated_option_net_income"] == expected["amount"]
+
+
 def test_partial_close_cny_matches_original_event_conversion_exactly():
     opened = _event("open", "open", "2026-08-20T10:00:00", lot_id="lot", contracts=2,
                     price=.003333335, fx_rate=7)

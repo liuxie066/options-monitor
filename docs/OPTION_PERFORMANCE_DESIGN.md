@@ -321,7 +321,13 @@ classification remain unknown: row/report quality and win rate stay partial, whi
 and return metrics are observed. A missing terminal event or conflicting terminal evidence still
 blocks the affected income and return metrics; no expiry income or zero is inferred. Physical settlement
 and expiry cannot carry nonzero option principal; the period-cash owner's validation also guards
-terminal income. Native income can remain observed when only CNY conversion is missing.
+terminal income. This includes `event_type=close` with `close_type` equal to `expire_auto_close`,
+`expire_close`, `expiration_close`, `expiration_zero_close`, or `expired` (trimmed and lowercased,
+as in terminal classification). Nonzero option prices on these expiry aliases produce
+`physical_settlement_option_cash_invalid`: affected period gross/total cash, terminal income and
+their CNY totals are partial/null, and report quality is partial. Valid zero-price expiry keeps
+period option principal at zero and admits allocated opening premium minus actual option fees
+to terminal income. Native income can remain observed when only CNY conversion is missing.
 
 CNY uses original event-time conversion evidence. Allocate opening gross CNY by contract shares;
 allocate opening fee CNY by the ledger's actual fee allocations. Cumulative rounding in canonical
