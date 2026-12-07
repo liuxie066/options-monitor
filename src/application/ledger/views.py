@@ -156,6 +156,7 @@ class RiskPositionView:
             "source_stock_lot_id": _text_or_none(
                 self.fields.get("source_stock_lot_id")
             ),
+            "source_wheel_branch_id": _text_or_none(self.fields.get("source_wheel_branch_id")),
             "yield_enhancement_mode": _text_or_none(self.fields.get("yield_enhancement_mode")),
             "strategy_snapshot": (
                 dict(self.fields["strategy_snapshot"])

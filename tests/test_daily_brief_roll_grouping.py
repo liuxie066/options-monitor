@@ -109,8 +109,8 @@ def test_same_roll_groups_lots_sizes_and_unrounded_credit_without_mutating_brief
     assert card["lot_count"] == 3
     assert card["contracts"] == 6
     assert card["net_credit"] == pytest.approx(300.375)
-    assert "合计 6 手" in card["details"]
-    assert "每手净收取：USD 50.06" in card["details"]
+    assert card["details"][2].startswith("6张 · 单张试算")
+    assert "本次净收 $50.06/张" in card["details"][2]
     assert all("共 3 笔" not in detail and "合计净收取" not in detail for detail in card["details"])
     assert view["position_total"] == 3
     assert view["position_actionable_total"] == 1
@@ -140,10 +140,10 @@ def test_roll_group_displays_total_contracts_with_one_contract_returns(option_ty
                    render_candidate_alert_text, render_candidate_alert_card_markdown):
         candidate_alert = render in (render_candidate_alert_text, render_candidate_alert_card_markdown)
         message = render(brief, identities) if candidate_alert else render(brief)
-        assert message.count("旧仓买回") == 1
-        assert "合计 4 手" in message
-        assert "每手净收取：HKD 487.00" in message
-        assert "增量期收益率 1.2%；增量年化 5.5%" in message
+        assert message.count("买回 ") == 1
+        assert "4张 · 单张试算" in message
+        assert "本次净收 HK$487/张" in message
+        assert "增量年化 5.5%" in message
         assert "共 3 笔" not in message
         assert "合计净收取" not in message
         assert "1008.20" not in message and "1,982.20" not in message
@@ -162,8 +162,8 @@ def test_old_multi_contract_roll_does_not_mislabel_total_as_per_contract_cash() 
 
     for render in (render_fixed_report_text, render_fixed_report_card_markdown):
         message = render(_brief([row]))
-        assert "合计 2 手" in message
-        assert "每手净收取：暂无法评估" in message
+        assert "2张 · 单张试算" in message
+        assert "本次净收 暂不可用" in message
         assert "1008.20" not in message and "504.10" not in message
         assert "增量期收益率" not in message and "增量年化" not in message
 
@@ -206,7 +206,7 @@ def test_account_limit_applies_after_roll_grouping_and_uses_stable_identity_orde
     view = _view(rows, limit=2)
     assert len(view["positions"]) == 2
     assert view["positions"][0]["lot_count"] == 2
-    assert "THIRD_TARGET" in " ".join(view["positions"][1]["details"])
+    assert view["positions"][1]["target_contract"] == "THIRD_TARGET"
     assert "SECOND_TARGET" not in str(view["positions"])
     assert view["position_actionable_total"] == 3
     assert view["positions"] == _view(list(reversed(rows)), limit=2)["positions"]
@@ -224,7 +224,7 @@ def test_changed_member_does_not_reorder_complete_roll_groups_with_equal_economi
     }}]}
     view = _view(rows, limit=1, diff=diff)
     card, = view["positions"]
-    assert "TEST260918P00095000" in " ".join(card["details"])
+    assert card["target_contract"] == "TEST260918P00095000"
     assert "CHANGED_TARGET" not in str(view["positions"])
     assert card["lot_count"] == 2
     assert set(card["roll_identities"]) == daily_brief_roll_notification_identities(_brief(rows[:2]))
@@ -327,7 +327,7 @@ def test_roll_cards_preserve_close_advice_for_each_close_member(grouped: bool) -
         assert "净兑现比例 80.0%" in message
         if grouped:
             assert "预计锁定收益 $40.00" in message
-            assert message.count("旧仓买回") == 1
+            assert message.count("买回 ") == 1
 
 
 @pytest.mark.parametrize("render", [render_fixed_report_text, render_fixed_report_card_markdown])
@@ -441,7 +441,7 @@ def test_historical_hk_briefs_render_three_distinct_roll_actions(account: str, e
         assert len(members) == lots
         assert card["contracts"] == contracts
         assert card["net_credit"] == pytest.approx(credit)
-        assert contract in card["details"][0]
+        assert card["target_contract"] == contract
         # Every displayed member matches the complete old-position/target key.
         for member in members:
             assert (member["symbol"], member["expiration"], member["strike"]) == (symbol, expiration, strike)
@@ -461,17 +461,17 @@ def test_historical_hk_briefs_render_three_distinct_roll_actions(account: str, e
         assert len(target_old_positions) == 3
         pop_details = cards_by_action[("9992.HK", "2026-11-27", 140, "HK.POP270128P137500")]["details"]
         tch_details = cards_by_action[("0700.HK", "2026-11-27", 420, "HK.TCH270128P410000")]["details"]
-        assert "合计 3 手" in pop_details
-        assert "每手净收取：HKD 642.00" in pop_details
-        assert "合计 2 手" in tch_details
-        assert "每手净收取：HKD 476.35" in tch_details
+        assert pop_details[2].startswith("3张 · 单张试算")
+        assert "本次净收 HK$642/张" in pop_details[2]
+        assert tch_details[2].startswith("2张 · 单张试算")
+        assert "本次净收 HK$476.35/张" in tch_details[2]
     else:
         assert target_old_positions["HK.POP270128P137500"] == {
             ("9992.HK", "2026-11-27", 140), ("9992.HK", "2026-12-30", 140),
         }
     for render in (render_fixed_report_text, render_fixed_report_card_markdown):
         message = render(brief, limits=limits)
-        assert message.count("旧仓买回") == 3
+        assert message.count("买回 ") == 3
         assert select_rendered_position_roll_identities(
             brief, delivery_kind="fixed_report", limits=limits, rendered_message=message,
         ) == daily_brief_roll_notification_identities(brief)

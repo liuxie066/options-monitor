@@ -12,7 +12,9 @@ from domain.domain.close_advice import has_complete_close_metrics
 
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+from collections import Counter
+import re
 from typing import Any, Callable, Iterable, Mapping
 
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -509,13 +511,17 @@ def select_rendered_position_roll_identities(
     rows = _position_views(source, plan=plan)
     shown: set[str] = set()
     occurrences: dict[str, int] = {}
+    rendered_blocks = Counter(re.split(r"\n(?:\u200b\n|\n)+", rendered_message or ""))
     for row in rows:
         if not row.get("roll_identity"):
             continue
         # 必须是同一张卡片连续完整的明细，不能借用另一组相同的金额或报价。
         details = "\n".join(str(detail) for detail in row.get("details") or [])
-        occurrences[details] = occurrences.get(details, 0) + 1
-        if rendered_message is None or rendered_message.count(details) >= occurrences[details]:
+        header = _position_roll_header(row)
+        block = header + "\n" + details
+        markdown = "**" + header + "**\n" + details
+        occurrences[block] = occurrences.get(block, 0) + 1
+        if rendered_message is None or rendered_blocks[block] + rendered_blocks[markdown] >= occurrences[block]:
             shown.update(row["roll_identities"])
     return shown
 
@@ -905,7 +911,7 @@ def _render_user_view(
             if section_rows:
                 lines.extend([_VISIBLE_BLANK_LINE, f"**持仓 · {label}**"])
             for item in section_rows:
-                lines.extend([_VISIBLE_BLANK_LINE, f"**{_flat_title(item['title'])}｜{item['status']}**"])
+                lines.extend([_VISIBLE_BLANK_LINE, f"**{_position_roll_header(item) if item.get('is_roll') else _flat_title(item['title']) + '｜' + item['status']}**"])
                 for detail in item.get("details") or []:
                     lines.append(str(detail) if item.get("is_roll") else f"参考｜{detail}")
         if fact_reviews:
@@ -1112,9 +1118,8 @@ def _render_user_view_blocks(
             if section_rows:
                 blocks.append(emphasis(f"持仓 · {label}"))
             for index, item in enumerate(section_rows, start=1):
-                lines = [emphasis(f"{index}｜{_flat_title(item.get('holding'))}｜{item.get('status')}")]
-                if item.get("has_close_alternative"):
-                    lines.append("平仓备选｜本卡同时列出已入选平仓建议，与移仓互斥。")
+                lines = [emphasis(_position_roll_header(item) if item.get("is_roll") else
+                                  f"{index}｜{_flat_title(item.get('holding'))}｜{item.get('status')}")]
                 if item.get("is_roll") or item.get("lot_count", 1) > 1:
                     lines.extend(str(detail) for detail in item.get("details") or [])
                 else:
@@ -1356,7 +1361,13 @@ def _holding_contract_key(row: Mapping[str, Any]) -> tuple[Any, ...]:
                 row.get("expiration"), _decimal(row.get("strike")))
     currency = _upper(row.get("currency") or position.get("currency"))
     # Incomplete old-contract evidence must not merge unrelated lots.
-    return (*contract, currency, "" if all(value is not None and value != "" for value in contract)
+    target = (advice.get("candidates") or [{}])[0]
+    conflict = (target.get("full_cycle") or {}).get("reason_code") == "strategy_attribution_conflict"
+    strategy_bucket = (("ordinary_csp",) if _is_ordinary_csp_member(row) and not conflict else tuple(
+        str(row.get(k) or position.get(k) or "")
+        for k in ("strategy_family", "strategy", "leg_role", "strategy_group_id", "source_wheel_branch_id")))
+    return (*contract, currency, strategy_bucket,
+            "" if all(value is not None and value != "" for value in contract)
             else str(row.get("position_lot_id") or _selection_identity(row)))
 
 
@@ -2431,9 +2442,10 @@ def _position_views(
             ]
             roll_fields = {
                 "lot_count": len(group), "contracts": contracts, "net_credit": float(net_credit),
+                "target_contract": roll[1]["contract"],
                 "roll_identities": identities,
             }
-            details = _position_roll_details(row, market=market, selected=roll, contracts=contracts)
+            details = _position_roll_details(row, market=market, selected=roll, contracts=contracts, multiple_lots=len(group) > 1)
             close_members = [member for member in group if _position_close_is_eligible(member)]
             if close_members:
                 status = _position_status_label(close_members[0])
@@ -2497,6 +2509,7 @@ def _position_views(
                 "roll_identity": daily_brief_position_roll_identity(
                     row, account=brief.get("account"), market=brief.get("market")),
                 "is_roll": roll is not None,
+                "roll_header": f"{symbol}｜{'向上移仓' if roll and roll[0] == 'roll_up' else '向下移仓'}" if roll else "",
                 "recommendation": _lower(row.get("recommendation")),
                 "details": details,
                 **roll_fields,
@@ -2623,58 +2636,74 @@ def _position_summary(
     return summary + "。"
 
 
+def _is_ordinary_csp_member(row: Mapping[str, Any]) -> bool:
+    advice = row.get("roll_advice") or {}
+    target = (advice.get("candidates") or [{}])[0]
+    position = advice.get("position") or {}
+    def field(key):
+        return row.get(key) or position.get(key)
+    if (target.get("full_cycle") or {}).get("reason_code") == "strategy_attribution_conflict":
+        return (_lower(row.get("option_type")) == "put"
+                and _lower(field("position_side") or field("side") or "short") == "short")
+    return (_lower(row.get("option_type")) == "put"
+            and _lower(field("position_side") or field("side") or "short") == "short"
+            and _lower(row.get("strategy_family")) in {"", "sell_put"}
+            and _lower(field("strategy")) in {"", "unassigned", "sell_put", "csp"}
+            and not any(field(k) for k in ("leg_role", "strategy_group_id", "source_wheel_branch_id"))
+            and (target.get("full_cycle") or {}).get("status") != "not_applicable")
+
+
+def _position_roll_header(item: Mapping[str, Any]) -> str:
+    return (str(item.get("roll_header") or "")
+            + (" · 同时建议平仓" if item.get("has_close_alternative") else ""))
+
+
 def _position_roll_details(
     row: Mapping[str, Any], *, market: str, selected: tuple[str, Mapping[str, Any]],
-    contracts: int = 0,
+    contracts: int = 0, multiple_lots: bool = False,
 ) -> list[str]:
-    direction, target = selected
+    _, target = selected
     result = row["roll_advice"]
     position = result["position"]
-    evidence = target.get("evidence") if isinstance(target.get("evidence"), Mapping) else {}
+    evidence = target.get("evidence") or {}
     currency = str(position.get("currency") or ("HKD" if market == "HK" else "USD"))
-    old = str(position.get("contract_symbol") or row.get("contract_symbol") or "").strip()
-    new = str(target.get("contract") or "").strip()
-    old_contract = _position_contract_label(row, market=market)
-    new_contract = _human_contract(expiration=target["expiration"], strike=target.get("strike"),
-                                  option_type=row.get("option_type"), market=market)
-    old_leg = f"{old_contract}（{old}）" if old else old_contract
-    new_leg = f"{new_contract}（{new}）" if new else new_contract
-    details = [f"旧仓买回：{old_leg}；新仓卖出：{new_leg}"]
-    quotes = []
-    for label, key in (("平仓 ask", "old_ask"), ("开仓 bid", "new_bid")):
+    prefix = "HK$" if currency == "HKD" else "$" if currency == "USD" else currency + " "
+    def contract(expiration, strike):
+        expiry = str(expiration or "")[-5:]
+        value = _number(strike)
+        return f"{expiry} {prefix}{_decimal_text(Decimal(str(value)))} {str(row.get('option_type') or '').title()}" if value is not None else "暂不可用"
+    def quote(key):
         value = _number(evidence.get(key))
-        if value is not None:
-            quotes.append(f"{label} {currency} {value:g}")
-    if quotes:
-        details.append("；".join(quotes))
-    old_strike, new_strike = _number(row.get("strike")), _number(target.get("strike"))
-    if old_strike is not None and new_strike is not None:
-        delta = new_strike - old_strike
-        pct = _number(target.get("strike_increase_pct")) if direction == "roll_up" else None
-        details.append(f"行权价变化：{currency} {delta:+g}" + (f"（{pct:+.2%}）" if pct is not None else ""))
+        return _decimal_text(Decimal(str(value))) if value is not None else "暂不可用"
+    details = [f"买回 {contract(position.get('expiration') or row.get('expiration'), position.get('strike', row.get('strike')))}｜ask {quote('old_ask')}",
+               f"卖出 {contract(target.get('expiration'), target.get('strike'))}｜bid {quote('new_bid')}"]
     contracts = contracts or _whole_number(target.get("contracts", position.get("contracts_open"))) or 0
-    if contracts:
-        details.append(f"合计 {contracts} 手")
-    per_contract = target.get("per_contract")
-    values = per_contract if isinstance(per_contract, Mapping) else {}
-    # An older one-contract result already has unit economics; a multi-contract
-    # result cannot be divided because its minimum and fixed fees differ.
-    if not values and _whole_number(target.get("contracts", position.get("contracts_open"))) == 1:
-        values = target
+    values = target.get("per_contract") or (target if _whole_number(target.get("contracts", position.get("contracts_open"))) == 1 else {})
     credit = _number(values.get("net_credit"))
-    if credit is not None:
-        details.append(f"每手净收取：{currency} {credit:.2f}")
-    else:
-        details.append("每手净收取：暂无法评估")
-    period = _number(values.get("incremental_period_return"))
     annualized = _number(values.get("incremental_annualized_return"))
-    if period is not None or annualized is not None:
-        rates = []
-        if period is not None:
-            rates.append(f"增量期收益率 {_percent(period)}")
-        if annualized is not None:
-            rates.append(f"增量年化 {_percent(annualized)}")
-        details.append("；".join(rates))
+    def rounded(value):
+        return Decimal(str(value)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    def money(value):
+        amount = abs(rounded(value))
+        return _decimal_text(amount) if amount == amount.to_integral() else f"{amount:.2f}"
+    def rate_text(value, places):
+        pct = (Decimal(str(value)) * 100).quantize(Decimal(1).scaleb(-places), rounding=ROUND_HALF_UP)
+        if pct == 0:
+            pct = abs(pct)
+        return f"{pct:.{places}f}%"
+    label = f"{contracts}张 · " + ("单张试算 · " if contracts > 1 else "")
+    label += f"本次{'净收' if rounded(credit) >= 0 else '净支'} {prefix}{money(credit)}/张" if credit is not None else "本次净收 暂不可用"
+    if annualized is not None:
+        label += f" · 增量年化 {rate_text(annualized, 1)}"
+    details.append(label)
+    if _is_ordinary_csp_member(row):
+        full = target.get("full_cycle") or {}
+        cash, rate = _number(full.get("net_cash_per_contract")), _number(full.get("annualized_return"))
+        unit = "（整单均摊）" if contracts > 1 else ""
+        if not multiple_lots and full.get("status") == "available" and cash is not None and rate is not None:
+            details.append(f"全程预计{'净收' if rounded(cash) >= 0 else '净支'} {prefix}{money(cash)}/张{unit} · 年化 {rate_text(rate, 2)}")
+        else:
+            details.append(f"全程预计净收{unit} 暂不可用")
     if result.get("status") == "partial":
         details.append("搜索覆盖不完整，展示当前已评估目标首选")
     return details

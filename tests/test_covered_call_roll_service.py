@@ -303,3 +303,12 @@ def test_optional_maximum_strike_and_outside_old_scope(tmp_path, covered_service
     assert result["outcome"] == "not_applicable"
     assert result["reason_codes"] == ["old_position_outside_roll_scope"]
     assert provider.requests == []
+
+
+def test_cc_request_does_not_build_csp_history(tmp_path,covered_service,monkeypatch):
+    def forbidden(*args,**kwargs):
+        raise AssertionError('CC request must not acquire CSP history')
+    monkeypatch.setattr('src.application.ledger.short_put_roll_history.build_roll_histories',forbidden)
+    result=run(tmp_path,covered_service)
+    assert result['outcome']=='found'
+    assert result['candidates'][0]['full_cycle']['status']=='not_applicable'

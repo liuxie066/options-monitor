@@ -230,6 +230,10 @@ def decision_state_snapshot_from_locked_rows(
     )
 
 
+class _DecisionSnapshot(dict):
+    """Serializable facts with a private, observation-local canonical reduction."""
+
+
 class _GlobalSnapshotProjection:
     """Private reductions of one frozen observation; no account results retained."""
 
@@ -253,6 +257,14 @@ class _GlobalSnapshotProjection:
         )
         self.error_count = sum(count for status, count in self.comparison["summary"].items() if status != "matched")
         self._fingerprints: tuple[str, str, str] | None = None
+        self._roll_history_index = None
+
+    def roll_history_index(self):
+        from src.application.ledger.short_put_roll_history import RollHistoryIndex
+
+        if self._roll_history_index is None:
+            self._roll_history_index = RollHistoryIndex(self.projection, self.events)
+        return self._roll_history_index
 
     def fingerprints(self) -> tuple[str, str, str]:
         # Account source/lifecycle/Combo validation must precede hashing. Only a
@@ -419,7 +431,7 @@ def _decision_state_snapshot_from_rows(
         trusted = error_count == 0 and source_constraints.get("status") == "trusted"
         reason_codes = ([] if error_count == 0 else ["same_snapshot_projection_mismatch"])
         reason_codes.extend(source_reasons)
-        snapshot = {
+        snapshot = _DecisionSnapshot({
             **fingerprint_payload,
             "fingerprint_schema_version": DECISION_STATE_FINGERPRINT_SCHEMA,
             "snapshot_status": (
@@ -433,7 +445,8 @@ def _decision_state_snapshot_from_rows(
             "source_observed_at": observed_at,
             "projection_comparison": comparison,
             "projection_diagnostics": [item.to_dict() for item in projection.diagnostics],
-        }
+        })
+        snapshot.roll_history_source = shared
         if isolate_projection:
             snapshot["projection_diagnostics"] = deepcopy(snapshot["projection_diagnostics"])
         snapshot["current_decision_shadow"] = _build_current_decision_shadow(

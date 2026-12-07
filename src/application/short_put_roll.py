@@ -162,7 +162,8 @@ def _evaluate_bundle(*, result: dict[str, Any], position: dict[str, Any], bundle
                      requirement: dict[str, Any], spot: float, market: str, now: datetime,
                      request: dict[str, Any], policy: Any,
                      enumeration_complete: bool | None = None,
-                     required_data_coverage: Mapping[str, Any] | None = None) -> dict[str, Any]:
+                     required_data_coverage: Mapping[str, Any] | None = None,
+                     full_cycle_history: Mapping[str, Any] | None = None) -> dict[str, Any]:
     partial_required_data = bool(required_data_coverage and required_data_coverage.get("status") == "partial")
     covered_call = position["option_type"] == "call"
     option_type = position["option_type"]
@@ -295,6 +296,13 @@ def _evaluate_bundle(*, result: dict[str, Any], position: dict[str, Any], bundle
                 "delta": row.get("delta") if not row.get("delta_reason_code") else None,
                 "delta_reason_code": row.get("delta_reason_code"), "iv": row.get("implied_volatility"),
                 "term_matched_rv": row.get("term_matched_rv"), **requirement}})
+        from domain.domain.short_put_roll_full_cycle import calculate_full_cycle
+
+        matched[-1]["full_cycle"] = calculate_full_cycle(
+            history=full_cycle_history or {"status": "unavailable", "reason_code": "history_unavailable"},
+            evaluation_date=today, expiration=expiry, strike=strike, contracts=qty,
+            multiplier=position["multiplier"], currency=position["currency"], net_credit=metrics["net_credit"],
+        ) if not covered_call else {"status": "not_applicable"}
         if partial_required_data:
             from src.application.required_data_coverage import required_data_candidate_coverage
 
@@ -452,6 +460,7 @@ def evaluate_frozen_position_roll(
             requirement=dict(requirement), spot=spot, market=market, now=now,
             request=request, policy=policy, enumeration_complete=complete,
             required_data_coverage=required_data_coverage,
+            full_cycle_history=(positions_context.get("roll_full_cycle_history_by_lot") or {}).get(position.get("lot_id")),
         )
         if result["candidates"]:
             anchors = [(datetime.fromisoformat(str(provenance["expires_at"]).replace("Z", "+00:00")), "required_data_expiry")]
@@ -602,6 +611,13 @@ def _roll_candidates(payload: Mapping[str, Any], *, config: dict[str, Any], conf
         result["reason_codes"] = [exc.code.lower()]
         return result
     records = _read_holdings(config=cfg, config_path=config_path, base_dir=base_dir, runtime_root=runtime_root, account=account)
+    from src.application.ledger.position_context import build_lifecycle_read_models_from_decision_snapshot
+    from src.application.ledger.short_put_roll_history import build_roll_histories
+
+    roll_snapshot = getattr(records, "decision_snapshot", {})
+    roll_histories = {} if covered_call else build_roll_histories(roll_snapshot,
+        account=account, broker=broker, target_lot_ids={request["lot_id"]}, lifecycle_by_lot=
+        build_lifecycle_read_models_from_decision_snapshot(roll_snapshot, now_ms=int(started.timestamp() * 1000)))
     positions, _ = select_ledger_positions({"lot_ids": [request["lot_id"]]}, records=records,
         account=account, broker=broker, now_utc=started)
     if len(positions) != 1 or positions[0].get("option_type") != option_type:
@@ -704,7 +720,8 @@ def _roll_candidates(payload: Mapping[str, Any], *, config: dict[str, Any], conf
             result["reason_codes"] = ["market_date_changed"]
             return result
         result = _evaluate_bundle(result=result, position=position, bundle=bundle, requirement=requirement,
-            spot=spot, market=market, now=evaluated_at, request=request, policy=policy)
+            spot=spot, market=market, now=evaluated_at, request=request, policy=policy,
+            full_cycle_history=roll_histories.get(position.get("lot_id")))
         check_run(stop, is_cancelled)
         result["reason_codes"] = list(dict.fromkeys(result["reason_codes"]))
         result["source"] = {"ledger": "canonical_position_lot", "lot_id": request["lot_id"], "market_data_provider": provider.name,

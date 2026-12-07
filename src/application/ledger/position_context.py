@@ -522,6 +522,11 @@ def build_position_risk_context(
         ),
         "strategy_family_source": STRATEGY_FAMILY_SOURCE,
     }
+    from src.application.ledger.short_put_roll_history import build_roll_histories
+
+    out["roll_full_cycle_history_by_lot"] = build_roll_histories(
+        decision_snapshot or {}, account=account_norm, broker=broker_norm, lifecycle_by_lot=lifecycle_by_lot
+    ) if account_norm and (decision_snapshot or {}).get("snapshot_status") == "trusted" else {}
     out["ledger"] = ledger_status
     return out
 
