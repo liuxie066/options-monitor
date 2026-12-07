@@ -1688,10 +1688,10 @@ def _candidate_views(
                     "choice": choice,
                     "symbol": symbol,
                     "candidate_id": str(row.get("candidate_id") or "") or None,
-                    "title": (f"{symbol} · {contract}（{choice}）" if family == "sell_put"
+                    "title": (f"{symbol} · {contract}（{choice}）" if family in {"sell_put", "covered_call"}
                               else f"{symbol} · {_STRATEGY_LABELS[family]} · {contract}（{choice}）"),
                     "metric_fields": _candidate_metric_fields(row, family=family, market=market),
-                    "event_identity": (f"{symbol} · {contract}（{choice}）" if family == "sell_put"
+                    "event_identity": (f"{symbol} · {contract}（{choice}）" if family in {"sell_put", "covered_call"}
                                        else f"{symbol} · {_STRATEGY_LABELS[family]} · {contract}（{choice}）"),
                     "event_normal": _lower((row.get("event_risk") or {}).get("user_state")) == "confirmed_none"
                     if isinstance(row.get("event_risk"), Mapping) else False,

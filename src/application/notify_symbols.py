@@ -263,7 +263,7 @@ def _build_notification_block(
     extra_detail_line: str = '',
 ) -> str:
     out = [
-        f"**[{account_label}] {symbol_name}｜{contract}**" if action_label == "CSP" else f"**[{account_label}] {symbol_name}｜{action_label}｜{contract}**",
+        f"**[{account_label}] {symbol_name}｜{contract}**" if action_label in {"CSP", "CC"} else f"**[{account_label}] {symbol_name}｜{action_label}｜{contract}**",
         _flat_notification_field(income_line),
         _flat_notification_field(contract_line),
         _flat_notification_field(risk_line),

@@ -252,7 +252,7 @@ def test_notify_symbols_markdown_call_layout_ignores_changes_input() -> None:
 """
     out = _render_legacy(changes, alerts, account_label="SY")
 
-    assert "**[sy] 英伟达｜CC｜2026-06-18 180C**" in out
+    assert "**[sy] 英伟达｜2026-06-18 180C**" in out
     assert "数量=2张(可覆盖)" in out
     assert "持仓｜总股数=200 | 已占用=0 | 可用=200 | 可覆盖=2张" in out
     assert "变化" not in out
@@ -523,7 +523,8 @@ def test_build_notification_keeps_per_strategy_capacity() -> None:
     assert "PUT5" in out
     assert "PUT6" not in out
     assert "CALL1" in out
-    assert out.count("｜CC｜") == 1
+    assert out.count("**[lx] CALL1｜2026-06-19 180C**") == 1
+    assert "｜CC｜" not in out
 
 
 def test_build_notification_keeps_medium_strategy_when_high_exists() -> None:

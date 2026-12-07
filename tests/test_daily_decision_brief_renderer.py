@@ -307,7 +307,7 @@ def test_full_renderer_is_compact_human_readable_and_allowlisted() -> None:
     assert "## 资金" in message
     assert "MSFT｜08-21 $400 Put（策略排序 1）" in message
     assert "NVDA｜08-21 $100 Put（策略排序 2）" in message
-    assert "AAPL｜CC｜08-21 $250 Call（策略排序 1）" in message
+    assert "AAPL｜08-21 $250 Call（策略排序 1）" in message
     assert "组合增强" not in message
     assert "TSLA" not in message
     assert message.count("暂无法评估") == 1
@@ -1764,7 +1764,8 @@ def test_notification_and_query_projections_use_plain_language_and_account_funds
     assert "## CSP" not in alert
     assert "### 新增策略候选" in alert
     assert "## 持仓" not in alert
-    assert "AAPL｜CC" in alert
+    assert "AAPL｜08-21 $250 Call（策略排序 1）" in alert
+    assert "## CC" in alert
     assert "补充｜CSP 本轮 2 个候选，入选 1 个，另有 1 个未展开" in alert
     assert "MSFT｜08-21 $400 Put" in alert
     assert "NVDA｜CSP" not in alert
@@ -2357,7 +2358,7 @@ def test_fixed_report_card_renders_candidate_paragraphs_and_actionable_position_
     assert "**净权利金 $480.00/张**\n建议卖出限价 — · 最多 2 手" in message
     assert "32 天 · Delta -0.24 · 折算年化 18.1%" in message
     assert "## CC" in message
-    assert "**AAPL｜CC｜08-21 $250 Call（策略排序 1）**" in message
+    assert "**AAPL｜08-21 $250 Call（策略排序 1）**" in message
     assert "| 优先 | 标的 | Put 侧 | Call 侧 | 收益 |" not in message
     assert "## 组合增强" not in message
     assert "TSLA" not in message

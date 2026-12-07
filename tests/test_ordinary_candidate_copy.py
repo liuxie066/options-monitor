@@ -17,6 +17,13 @@ EXPECTED_3690 = '\n'.join([
     '80 天 · Delta -0.21 · 折算年化 15.4%',
     'Position Sizing：当前 0.0%', '指派后 0.0%', '再卖 1 张指派后 0.8%'])
 
+EXPECTED_CC = '\n'.join([
+    '**9992.HK｜09-29 HK$200 Call（策略排序 1）**',
+    '**净权利金 HK$554.00/张**',
+    '建议卖出限价 — · 最多 5 手',
+    '60 天 · Delta 0.33 · 折算年化 10.3%',
+    'Position Sizing：当前 暂不可用', '指派后 暂不可用', '再卖 1 张指派后 暂不可用'])
+
 
 def brief_for(raw, family):
     return {'account':'fixture','market':'HK' if raw['currency']=='HKD' else 'US',
@@ -58,7 +65,7 @@ def test_native_limit_and_single_contract_income(family,currency,prefix,qty,limi
     assert f'净权利金 {prefix}899.00/张' in text
     assert f'最多 {qty} 手' in text
     assert '9.99' not in text
-    assert ('｜CC｜' in text)==(family=='covered_call')
+    assert '｜CC｜' not in text
 
 
 def test_real_archived_cc_missing_limit_is_not_replaced_by_mid():
@@ -66,11 +73,37 @@ def test_real_archived_cc_missing_limit_is_not_replaced_by_mid():
     assert raw['mid']*raw['multiplier']-raw['futu_fee']==raw['net_income']==554
     assert 'sell_limit' not in raw
     text=renderer.render_fixed_report_card_markdown(brief_for(raw,'covered_call'))
-    assert '9992.HK｜CC｜09-29 HK$200 Call（策略排序 1）' in text
+    assert EXPECTED_CC in text
     assert '建议卖出限价 — · 最多 5 手' in text
     assert '净权利金 HK$554.00/张' in text
     assert '折算年化 10.3%' in text
     assert 'HK$2.88' not in text and 'HK$2.875' not in text
+
+
+@pytest.mark.parametrize('render', [
+    renderer.render_fixed_report, renderer.render_fixed_report_card_markdown,
+    renderer.render_fixed_report_text, renderer.render_full_brief, renderer.render_query_brief,
+    renderer.render_candidate_alert, renderer.render_candidate_alert_card_markdown,
+    renderer.render_candidate_alert_text])
+def test_cc_title_omits_middle_label_and_keeps_section_across_brief_entries(render):
+    from domain.domain.daily_decision_brief import build_daily_brief_candidate_identity
+    brief = brief_for(INPUTS['cc'], 'covered_call')
+    candidate = brief['candidates']['covered_call'][0]
+    identity = build_daily_brief_candidate_identity(
+        account='fixture', market='HK', symbol='9992.HK', strategy_family='covered_call')
+    brief['candidate_index'] = [{'identity': identity, 'symbol': '9992.HK',
+        'strategy_family': 'covered_call', 'representative': candidate, 'contract_count': 1}]
+    before = deepcopy(brief)
+    args = [identity] if render.__name__.startswith('render_candidate_alert') else None
+    text = render(brief, args) if args is not None else render(brief)
+    assert '9992.HK｜09-29 HK$200 Call（策略排序 1）' in text
+    assert '｜CC｜' not in text
+    assert any(line.strip('# ') == 'CC' for line in text.splitlines())
+    assert '建议卖出限价 —' in text and '净权利金 HK$554.00/张' in text
+    assert '折算年化 10.3%' in text
+    assert brief == before
+    view = renderer.build_daily_brief_user_view(brief, delivery_kind='fixed_report')
+    assert view['candidates'][0]['event_identity'] == '9992.HK · 09-29 HK$200 Call（策略排序 1）'
 
 
 @pytest.mark.parametrize('family',['sell_put','covered_call'])
@@ -94,6 +127,10 @@ def test_actual_summary_alert_notify_chain_preserves_price_and_unit(family,style
     assert '净权利金 HK$899.00/张' in output
     assert '建议卖出限价 HK$0.00005' in output and '9.99' not in output
     assert '折算年化' in output
+    if family == 'covered_call' and style == 'legacy':
+        assert f"**[fixture] {raw['symbol']}｜{summary['top_contract']}**" in output
+        assert '｜CC｜' not in output
+        assert any(line.strip('# ') == 'CC' for line in output.splitlines())
 
 
 def test_shared_capacity_reminder_keeps_its_original_trigger():
