@@ -60,8 +60,23 @@ def previous_week(now: datetime) -> dict[str, str]:
             "label": f"{start:%Y-%m-%d %H:%M} ～ {end:%Y-%m-%d %H:%M}（右端不含）"}
 
 
+def review_window(now: datetime) -> dict[str, Any]:
+    """Shanghai calendar week through a fixed, exclusive evidence cutoff."""
+    if now.tzinfo is None:
+        raise ValueError("report time must include timezone")
+    local = now.astimezone(_SHANGHAI)
+    week_start = (local - timedelta(days=local.weekday())).replace(hour=0, minute=0, second=0, microsecond=0)
+    complete = local == week_start
+    start = week_start - timedelta(days=7) if complete else week_start
+    suffix = "完整自然周，右端不含" if complete else "截至实际截断时点，未完整周，右端不含"
+    return {"timezone": "Asia/Shanghai", "start_utc": _iso(start), "end_utc": _iso(now),
+            "as_of_utc": _iso(now), "complete_week": complete,
+            "window_kind": "complete_calendar_week" if complete else "week_to_as_of",
+            "label": f"{start:%Y-%m-%d %H:%M} ～ {local:%Y-%m-%d %H:%M}（{suffix}）"}
+
+
 def unavailable_evidence(now: datetime, reason: str) -> dict[str, Any]:
-    return {"schema_version": EVIDENCE_SCHEMA, "period": previous_week(now),
+    return {"schema_version": EVIDENCE_SCHEMA, "period": review_window(now),
             "exported_at_utc": _iso(now), "source": {}, "snapshots": [],
             "errors": [{"reason": reason}], "excluded_runs": 0}
 
@@ -171,12 +186,24 @@ def load_candidate_evidence(path: str | Path, now: datetime) -> dict[str, Any]:
 def _validate_evidence(evidence: Any, now: datetime) -> dict[str, Any]:
     if not isinstance(evidence, dict) or evidence.get("schema_version") != EVIDENCE_SCHEMA:
         raise ValueError("unsupported candidate evidence schema")
-    period = previous_week(now)
-    if not isinstance(evidence.get("period"), dict) or any(evidence["period"].get(key) != period[key] for key in ("start_utc", "end_utc", "timezone")):
+    expected = review_window(now)
+    supplied = evidence.get("period")
+    if (not isinstance(supplied, dict) or supplied.get("timezone") != "Asia/Shanghai"
+            or supplied.get("start_utc") != expected["start_utc"]):
         raise ValueError("candidate evidence period mismatch")
+    start, end = _timestamp(supplied["start_utc"]), _timestamp(supplied["end_utc"])
+    now_utc = now.astimezone(timezone.utc)
     exported = _timestamp(evidence.get("exported_at_utc"))
-    if exported > now.astimezone(timezone.utc):
-        raise ValueError("candidate evidence export is in the future")
+    if not start < end <= now_utc or not end <= exported <= now_utc:
+        raise ValueError("candidate evidence cutoff or export mismatch")
+    period = review_window(end)
+    if period["start_utc"] != expected["start_utc"] or period["end_utc"] != _iso(end):
+        raise ValueError("candidate evidence period mismatch")
+    if ("as_of_utc" in supplied and _timestamp(supplied["as_of_utc"]) != end
+            or "complete_week" in supplied and (type(supplied["complete_week"]) is not bool
+                                               or supplied["complete_week"] != period["complete_week"])
+            or "window_kind" in supplied and supplied["window_kind"] != period["window_kind"]):
+        raise ValueError("candidate evidence period metadata mismatch")
     if not isinstance(evidence.get("snapshots"), list) or not isinstance(evidence.get("errors"), list):
         raise ValueError("candidate evidence collections must be lists")
     start, end = _timestamp(period["start_utc"]), _timestamp(period["end_utc"])
@@ -348,6 +375,15 @@ def assess_boundary(*, market: str, symbol: str, path: str, value: float,
     snapshots = [s for s in evidence["snapshots"] if s["market"] == market and
                  ([symbol, mode] in s["scope_keys"] or any(r["symbol"] == symbol and r["strategy_mode"] == mode for r in s["candidate_decisions"]))]
     coverage = _coverage(evidence, snapshots, symbol, mode)
+    scope_rows = [row for snapshot in snapshots for row in snapshot["candidate_decisions"]
+                  if row["symbol"] == symbol and row["strategy_mode"] == mode]
+    accepted = sum(row["opening_decision"]["accepted"] is True for row in scope_rows)
+    pre_policy = sum(row["normalized_input"].get(policy_key) is None and "contract_ineligible" in _reasons(row)
+                     for row in scope_rows)
+    observed_values = sorted({round(v, 4) for row in scope_rows
+                              if (v := _number(row["normalized_input"].get(policy_key))) is not None})
+    co_reasons: Counter[str] = Counter()
+    scope_reasons: Counter[str] = Counter()
     n = r = c = 0
     exposure_dates, rejection_dates, contracts = set(), set(), set()
     for snapshot in snapshots:
@@ -356,10 +392,14 @@ def assess_boundary(*, market: str, symbol: str, path: str, value: float,
             if row["symbol"] != symbol or row["strategy_mode"] != mode or not _same(row["normalized_input"].get(policy_key), value):
                 continue
             n += 1
+            non_strike = _reasons(row) - DIRECTIONS.keys()
+            if not row["opening_decision"]["accepted"]:
+                scope_reasons.update(non_strike)
             exposure_dates.add(day)
             matching = any(item["reason"] == reason and _same(item.get("threshold"), value) for item in row["opening_decision"]["rejects"])
             if matching:
                 r += 1
+                co_reasons.update(non_strike)
                 if not (_reasons(row) - DIRECTIONS.keys()):
                     c += 1
                     rejection_dates.add(day)
@@ -389,6 +429,27 @@ def assess_boundary(*, market: str, symbol: str, path: str, value: float,
         conclusion, why = "建议调整", "建议人工复核该边界：明显价格压力且多日、多合约持续仅因strike被拒；不自动修改配置"
     elif pressure <= RULES["unchanged_pressure_pct"] and r / n * 100 < RULES["unchanged_rejection_rate_pct"]:
         conclusion, why = "无需调整", "价格压力不高于5%，同值边界拒绝率低于10%"
+    zero_reason = None
+    if n == 0:
+        affected = any(item.get("symbol") == symbol and item.get("strategy_mode") == mode
+                       for snapshot in snapshots for item in snapshot["universe"]["affected_scopes"])
+        if coverage == "unavailable":
+            zero_reason = "evidence_unavailable"
+        elif coverage == "partial" and affected and not scope_rows:
+            zero_reason = "scope_coverage_partial"
+        elif not scope_rows:
+            zero_reason = "no_scope_observations"
+        elif pre_policy == len(scope_rows):
+            zero_reason = "pre_policy_ineligible_only"
+        elif observed_values:
+            zero_reason = "effective_policy_differs_from_config"
+        else:
+            zero_reason = "policy_input_missing"
+
+    def top(counter: Counter[str]) -> list[dict[str, Any]]:
+        return [{"reason": reason, "count": count}
+                for reason, count in sorted(counter.items(), key=lambda item: (-item[1], item[0]))[:3]]
+
     return {"market": market, "symbol": symbol, "path": path, "value": value, "enabled": enabled,
             "price": price, "distance_pct": round(distance, 4) if distance is not None else None,
             "pressure_pct": round(pressure, 4) if pressure is not None else None,
@@ -396,7 +457,11 @@ def assess_boundary(*, market: str, symbol: str, path: str, value: float,
             "exposure_dates": len(exposure_dates), "rejection_dates": len(rejection_dates),
             "rejection_rate_pct": round(r / n * 100, 4) if n else None,
             "strike_only_rate_pct": round(c / n * 100, 4) if n else None,
-            "conclusion": conclusion, "reason": why}
+            "conclusion": conclusion, "reason": why,
+            "scope_observation_count": len(scope_rows), "accepted_observation_count": accepted,
+            "pre_policy_ineligible_count": pre_policy, "observed_policy_values": observed_values,
+            "top_co_reject_reasons": top(co_reasons), "top_scope_non_strike_reject_reasons": top(scope_reasons),
+            "zero_comparable_reason": zero_reason}
 
 
 def report_conclusion(assessments: list[dict[str, Any]], data_gaps: list[str]) -> dict[str, Any]:

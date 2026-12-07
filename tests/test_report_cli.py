@@ -124,7 +124,9 @@ def test_report_cli_run_history_show_list_and_schedule(tmp_path: Path, capsys: p
     assert main(["report", "show", "config_review", run_id, "--runtime-root", str(runtime)]) == 0
     shown = capsys.readouterr().out
     assert "# 周度配置清单报告" in shown
-    assert "403.20" in shown
+    assert shown.strip() == (run_dir / "report.md").read_text().strip()
+    assert main(["report", "show", "config_review", run_id, "--runtime-root", str(runtime), "--artifact", "detail.md"]) == 0
+    assert "403.20" in capsys.readouterr().out
 
     assert main(
         ["report", "list", "--runtime-root", str(runtime), "--configs-root", str(configs), "--json"]

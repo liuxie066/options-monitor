@@ -100,3 +100,13 @@ def test_failed_run_is_recorded_with_error(tmp_path: Path) -> None:
     assert loaded["error"] == {"code": "REPORT_CONFIG_INVALID", "message": "bad"}
     assert loaded["trigger"] == "manual"
     assert loaded["command"] == ["om"]
+
+
+@pytest.mark.parametrize("names,expected", [(["detail.md", "report.md"], "report.md"),
+                                            (["report.json", "legacy.md"], "legacy.md"),
+                                            (["report.json"], "report.json")])
+def test_default_artifact_prefers_report_then_legacy_markdown(tmp_path, names, expected):
+    handle = create_run(runtime_root=tmp_path, report_id="config_review", now=_now(), command=["om"])
+    records = write_artifacts(handle, [ReportArtifact(name, name) for name in names])
+    finalize_run(handle, status="succeeded", artifacts=records, summary={}, finished_at=_now(1))
+    assert read_run_artifact(get_run(tmp_path, "config_review", handle.run_id)).name == expected

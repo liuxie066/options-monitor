@@ -88,7 +88,7 @@ def test_weekly_entry_persists_real_report_and_never_reuses_old_files(tmp_path, 
     report = json.loads(reports[0].read_text())
     assert report["conclusion"]["state"] == "观察"
     assert report["strike_rejections"]["count"] is None
-    text = reports[0].with_name("report.md").read_text()
+    text = reports[0].with_name("detail.md").read_text()
     assert "999999" not in text
     assert ("115.00" in text) == (failure is None)
     run_receipt = json.loads(reports[0].with_name("run.json").read_text())
