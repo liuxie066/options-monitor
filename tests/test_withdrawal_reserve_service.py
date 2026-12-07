@@ -261,6 +261,52 @@ def test_manual_preview_readonly_and_offline_receipt_replay(tmp_path):
         correction(**kwargs, expected_hash="different", operation_id="offline")
 
 
+def test_deleted_settled_source_cancellation_preview_confirm_preserves_audit(tmp_path):
+    path = tmp_path / "output_shared" / "state" / "withdrawal_reserves.sqlite3"
+    assert observe(path, gateway=Gateway([FLOW]))["reserved_by_currency"] == {}
+    with service.transaction(path, persist=False) as conn:
+        settled = service.read_state(conn, "lx")
+    assert settled["records"]["pm1"]["status"] == "settled"
+
+    missing = observe(path, rows=[], gateway=Gateway([FLOW]))
+    assert missing["reason"] == "withdrawal_source_conflict"
+    assert missing["status"] == "unavailable"
+    assert missing["reserved_by_currency"] == {"HKD": 10000}
+    with service.transaction(path, persist=False) as conn:
+        before = service.read_state(conn, "lx")
+    assert before["records"]["pm1"]["source_missing"] is True
+    assert before["records"]["pm1"]["flows"] == ["flow1"]
+
+    kwargs = dict(cfg=CFG, account="lx", account_id="123", environment="REAL",
+                  record_id="pm1", action="cancel", flow_ids=[], actor="operator",
+                  reason="explicitly confirmed cancellation after PM deletion",
+                  path=path, client=pm([]), now=NOW,
+                  gateway_factory=lambda: pytest.fail("cancellation must not connect to OpenD"))
+    preview = correction(**kwargs)
+    assert not preview["applied"]
+    assert preview["after"]["status"] == "available"
+    assert preview["after"]["reserved_by_currency"] == {}
+    assert preview["flow_claims_before"] == preview["flow_claims_after"] == {"flow1": "pm1"}
+    assert preview["stored_record"] == before["records"]["pm1"]
+    assert preview["current_record"]["source_missing"] is True
+    with service.transaction(path, persist=False) as conn:
+        assert service.read_state(conn, "lx") == before
+
+    receipt = correction(**kwargs, expected_hash=preview["preview_hash"], operation_id="cancel-deleted")
+    assert receipt["applied"]
+    assert receipt["request"]["reason"] == kwargs["reason"]
+    assert receipt["request"]["actor"] == "operator"
+    with service.transaction(path, persist=False) as conn:
+        saved = service.read_state(conn, "lx")
+    assert saved["records"]["pm1"]["status"] == "cancelled"
+    assert saved["records"]["pm1"]["source"] == settled["records"]["pm1"]["source"]
+    assert saved["claimed"] == {"flow1": "pm1"}
+    assert saved["operations"]["cancel-deleted"] == receipt
+    reread = observe(path, rows=[], gateway=Gateway([FLOW]))
+    assert reread["status"] == "available"
+    assert reread["reserved_by_currency"] == {}
+
+
 def test_manual_preview_missing_store_does_not_create_database(tmp_path):
     path = tmp_path / "absent.db"
     with pytest.raises(ValueError, match="no matching"):
