@@ -13,7 +13,7 @@ Limitations: this captures Python import edges only. It does not see dynamic imp
 ## Summary
 
 - Python files scanned: 1590 (`src`: 633, `domain`: 105, `scripts`: 37, `tests`: 815)
-- Internal import edges: 14219 total, 4674 production/script edges excluding tests
+- Internal import edges: 14222 total, 4674 production/script edges excluding tests
 - Parse errors: 0
 - Boundary guard status: **PASS**
 - Production module cycles: 0
@@ -49,7 +49,7 @@ flowchart LR
   scripts -->|2| tests
   src -->|1| application
   storage -->|1| domain
-  tests -->|7088| application
+  tests -->|7091| application
   tests -->|853| domain
   tests -->|2| domain_services
   tests -->|507| infrastructure
@@ -85,7 +85,7 @@ flowchart LR
 
 | from | to | imports |
 |---|---|---|
-| tests | application | 7088 |
+| tests | application | 7091 |
 | tests | domain | 853 |
 | tests | interfaces | 530 |
 | tests | infrastructure | 507 |
@@ -109,7 +109,7 @@ The full compressed Mermaid graph is in [`docs/dependency_graph.mmd`](dependency
 | src.application.trades | src.application | 56 |
 | src.application | domain.storage | 51 |
 | src.infrastructure | src.application | 47 |
-| src.application | src.application.ledger | 46 |
+| src.application | src.application.ledger | 45 |
 | src.application.research | src.application | 37 |
 | src.application.trades | src.application.ledger | 32 |
 | domain.domain | domain.domain.ledger | 32 |
@@ -188,7 +188,7 @@ Package-level cycles are expected to be noisier because many flat `src.applicati
 | src.application.agent_tool_contracts | 152 |
 | domain.domain.symbol_identity | 104 |
 | src.application.payload_helpers | 99 |
-| src.application.ledger.api | 96 |
+| src.application.ledger.api | 97 |
 | src.application.agent_tool_config | 80 |
 | src.application.account_config | 80 |
 | domain.domain.trade_contract_identity | 73 |
@@ -205,7 +205,7 @@ Package-level cycles are expected to be noisier because many flat `src.applicati
 
 | module | outgoing imports |
 |---|---|
-| src.application.ledger.api | 57 |
+| src.application.ledger.api | 58 |
 | src.application.trades.auto_intake | 49 |
 | src.application.ledger.trade_attribution | 41 |
 | src.interfaces.cli.main | 41 |
@@ -214,9 +214,9 @@ Package-level cycles are expected to be noisier because many flat `src.applicati
 | src.application.agent_tools.runtime_status_impl | 37 |
 | src.infrastructure.futu_gateway | 37 |
 | src.application.pipeline_watchlist | 33 |
-| src.application.short_put_roll | 33 |
 | src.application.daily_decision_brief_service | 32 |
 | src.application.ledger.queries | 32 |
+| src.application.short_put_roll | 32 |
 | src.application.tick_notification_flow | 31 |
 | src.interfaces.cli.option_positions | 31 |
 | src.application.agent_tools.positions | 30 |

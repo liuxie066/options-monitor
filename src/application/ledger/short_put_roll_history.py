@@ -13,7 +13,7 @@ from domain.domain.ledger.fees import FeeBasis, fee_fact_for_event
 from domain.domain.strategy_membership import resolve_option_strategy_membership
 from domain.domain.symbol_identity import symbol_market
 from domain.domain.trade_execution import execution_instant_milliseconds, futu_execution_time
-from src.application.ledger.publisher import project_stored_trade_events_to_position_lots
+from src.application.ledger.queries import project_trade_event_log
 from src.application.ledger.order_fee_migration import _order_identity
 from src.application.ledger.order_fee_semantics import futu_order_namespace_issue
 
@@ -148,7 +148,9 @@ def build_roll_histories(
         index = source.roll_history_index()
     if index is None:
         events = list(snapshot.get("trade_events") or [])
-        index = RollHistoryIndex(project_stored_trade_events_to_position_lots(events), events)
+        # Plain frozen mappings lack the live observation-local reduction.
+        # Reuse the inventoried, pure read-only event-log projection owner.
+        index = RollHistoryIndex(project_trade_event_log(events), events)
     if not index.trusted:
         return {}
     opens, lots = index.opens, index.lots

@@ -226,3 +226,5 @@ Public read-only entry: src/application/ledger/query_api.py, exporting the exist
 不能重算或删除期间汇总金额。对应回归：
 `tests/test_assigned_stock_observation_qualification.py`、
 `tests/test_assignment_period_entry_contract.py`。
+
+普通 CSP 移仓历史只读组装：`src/application/ledger/api.py::build_roll_histories` 接收已冻结的可信账户快照、规范账户/券商和可选目标 lot；生命周期输入经同 facade 的 `build_lifecycle_read_models_from_decision_snapshot` 组装。live 快照复用已有投影/索引，plain dict 兼容路径复用已分类的 `queries.project_trade_event_log` 纯读事件投影，不读取数据库或写入账本。该入口只承诺历史证据与作用域边界，不改变候选准入、增量收益或展示格式。

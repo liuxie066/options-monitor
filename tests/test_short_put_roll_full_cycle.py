@@ -562,7 +562,7 @@ def test_review_f1_shared_snapshot_reuses_projection_and_index(tmp_path, monkeyp
         raise AssertionError("history repeated the frozen canonical projection")
 
     monkeypatch.setattr(history_owner, "RollHistoryIndex", index)
-    monkeypatch.setattr(history_owner, "project_stored_trade_events_to_position_lots", forbidden)
+    monkeypatch.setattr(history_owner, "project_trade_event_log", forbidden)
     shared = build_shared_position_risk_context([], broker="futu", decision_snapshots_by_account=snapshots)
     assert calls == [1]
     assert shared["all_accounts"].get("roll_full_cycle_history_by_lot", {}) == {}
@@ -719,3 +719,34 @@ def test_review_f3_unassigned_and_conflict_keep_unavailable_line(strategy,reason
     target=row['roll_advice']['candidates'][0]
     target['full_cycle']={'status':'unavailable','reason_code':reason}
     assert _position_roll_details(row,market='US',selected=('roll_down',target))[-1]=='全程预计净收 暂不可用'
+
+
+def test_public_history_facade_reuses_pure_projection_for_plain_frozen_snapshot(tmp_path, monkeypatch):
+    import sqlite3
+    from copy import deepcopy
+    from src.application.ledger import api, short_put_roll_history as owner
+
+    assert api.build_roll_histories is owner.build_roll_histories
+    assert "build_roll_histories" in api.__all__
+    repo = SQLiteOptionPositionsRepository(tmp_path / "public-history.sqlite3")
+    repo.upsert_trade_event(event())
+    events = repo.list_trade_events()
+    published = api.project_trade_event_log(events)
+    snapshot = {"snapshot_status": "trusted", "normalized_account": "fixture", "trade_events": events,
+                "account_position_lots": [lot.to_dict() for lot in published.lots]}
+    before = deepcopy(snapshot)
+    calls = []
+    original = owner.project_trade_event_log
+    def project(rows):
+        calls.append(rows)
+        return original(rows)
+    def forbidden(*args, **kwargs):
+        raise AssertionError("frozen history must not access a database")
+    monkeypatch.setattr(owner, "project_trade_event_log", project)
+    monkeypatch.setattr(sqlite3, "connect", forbidden)
+    result = api.build_roll_histories(snapshot, account="fixture", broker="futu", target_lot_ids={"lot-open"})
+    assert list(result) == ["lot-open"]
+    assert result["lot-open"]["status"] == "available"
+    assert Decimal(result["lot-open"]["net_cash"]) == 261
+    assert calls == [events]
+    assert snapshot == before

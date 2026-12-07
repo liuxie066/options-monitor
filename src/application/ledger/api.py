@@ -375,6 +375,8 @@ from src.application.ledger.wheel_commands import (
 )
 
 
+from src.application.ledger.short_put_roll_history import build_roll_histories
+
 from src.application.ledger.position_context import (
     validate_option_positions_context_account,
     build_position_risk_context,
@@ -449,6 +451,7 @@ __all__ = [
 
     "validate_option_positions_context_account",
     "build_position_risk_context",
+    "build_roll_histories",
     "build_shared_position_risk_context",
     "build_lifecycle_read_models_from_decision_snapshot",
     "slice_position_risk_context_for_account",

@@ -611,8 +611,7 @@ def _roll_candidates(payload: Mapping[str, Any], *, config: dict[str, Any], conf
         result["reason_codes"] = [exc.code.lower()]
         return result
     records = _read_holdings(config=cfg, config_path=config_path, base_dir=base_dir, runtime_root=runtime_root, account=account)
-    from src.application.ledger.position_context import build_lifecycle_read_models_from_decision_snapshot
-    from src.application.ledger.short_put_roll_history import build_roll_histories
+    from src.application.ledger.api import build_lifecycle_read_models_from_decision_snapshot, build_roll_histories
 
     roll_snapshot = getattr(records, "decision_snapshot", {})
     roll_histories = {} if covered_call else build_roll_histories(roll_snapshot,
