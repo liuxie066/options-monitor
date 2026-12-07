@@ -1,0 +1,63 @@
+{
+  "schema_version": "release_delta_coverage.v2",
+  "target_version": "4.6.90",
+  "base": {
+    "tag": "v4.6.89",
+    "commit": "5ce8ec5258fc732919b222f2cc60e6d8c4208712"
+  },
+  "reviewed_head": "11d7073caacf159e62373bb479aab6aead4bc724",
+  "commits": [
+    {
+      "sha": "b8660a1ace118948ac46bec5669fe48e29aa947e",
+      "subject": "perf: optimize tick data, pricing, ledger, storage, bot and CLI hot paths"
+    },
+    {
+      "sha": "06e28f255e83d39f6483890ef883a43c377e007d",
+      "subject": "Merge pull request #1411 from liuxie066/cindy/peaceful-cohen"
+    },
+    {
+      "sha": "11d7073caacf159e62373bb479aab6aead4bc724",
+      "subject": "fix(bot): validate sqlite header schema cookie in audit schema cache"
+    }
+  ],
+  "release_notes": [
+    {
+      "category": "Improvements",
+      "text": "全面优化高频 Tick 行情预取与覆盖校验热路径：到期日查询优先命中本地缓存再建 OpenD 网关，预取波次复用单线程池与调用级隔离网关池并共享有效交易日历及标的 QFQ/RV，原生 Futu 期权链按 30 天窗口合批拉取，覆盖校验由二次方改为单趟索引、财报日历按标的建索引并启用快照缓存、校验 blob 缓存升级为有界 LRU。",
+      "commits": [
+        "b8660a1ace118948ac46bec5669fe48e29aa947e",
+        "06e28f255e83d39f6483890ef883a43c377e007d"
+      ]
+    },
+    {
+      "category": "Improvements",
+      "text": "全面优化量化定价、账本存储与 Bot/CLI 运行时性能：组合集中度投影复用未舍入基线与增量计算、卖 Put 现金容量与承保风控去除逐行 `iterrows()`、平仓建议倒排去重与 Wheel 仅对胜出候选计算 grant 矩阵；策略元数据与 Wheel/行权股/生命周期投影去二次方，历史决策与期权绩效查询引入索引化/版本绑定缓存并保持 v4.6.83 投影指纹不变；Bot 取消检查/Schema/插件依赖树/配置新鲜度增加安全缓存，CLI 与 Agent 工具按需懒加载并合并 `om status` 服务批探测。",
+      "commits": [
+        "b8660a1ace118948ac46bec5669fe48e29aa947e",
+        "06e28f255e83d39f6483890ef883a43c377e007d",
+        "11d7073caacf159e62373bb479aab6aead4bc724"
+      ]
+    }
+  ],
+  "no_release_note": [],
+  "design_evidence": [
+    {
+      "commit": "b8660a1ace118948ac46bec5669fe48e29aa947e",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1411"
+      ]
+    },
+    {
+      "commit": "06e28f255e83d39f6483890ef883a43c377e007d",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1411"
+      ]
+    },
+    {
+      "commit": "11d7073caacf159e62373bb479aab6aead4bc724",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1414"
+      ]
+    }
+  ]
+}
