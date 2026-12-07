@@ -203,3 +203,184 @@ def test_tool_cash_query_uses_runtime_shared_cache_with_custom_output(tmp_path, 
     assert result["cash_available_total_cny"] == 92
     assert cache.read_bytes() == before
     assert not (tmp_path / "custom").exists()
+
+
+def _market_validation_case(instant="2026-09-30T15:00:00", source="tencent_quote"):
+    """Use the real evidence and conversion producers, with local fixed inputs."""
+    payload = quote()
+    for row in payload["pairs"].values():
+        row["source"] = source
+    captured = ms("2027-01-02T10:00:00")
+    conversion = build_cash_conversion(
+        cash_fact_id="cash:market-characterization",
+        amount="100",
+        currency="HKD",
+        fx_payload={"fx_rate_facts": cash_fx_observation_facts(payload, observed_at_ms=captured)},
+        effective_at_ms=ms(instant),
+        observed_at_ms=captured,
+    )
+    assert conversion["status"] == "observed"
+    assert conversion["method"] == "event_time_market_fx"
+    return conversion, dict(
+        cash_fact_id="cash:market-characterization",
+        native_amount="100",
+        native_currency="HKD",
+        effective_at_ms=ms(instant),
+    )
+
+
+class TestMarketCashConversionCharacterization:
+    @pytest.mark.parametrize("source", ["tencent_quote", "sina_quote"])
+    @pytest.mark.parametrize(
+        "instant,quality",
+        [
+            ("2026-09-30T15:00:00", "fresh"),
+            ("2026-10-07T20:00:00", "holiday_carried"),
+            ("2026-10-08T09:29:59.999", "holiday_carried"),
+        ],
+    )
+    def test_complete_result_uses_calendar_and_exempts_ordinary_window(self, instant, quality, source):
+        conversion, request = _market_validation_case(instant, source)
+        before = json.dumps(conversion, sort_keys=True)
+        assert conversion["rate_quote_quality"] == quality
+
+        result = validate_observed_cash_conversion(conversion, **request)
+
+        assert result == (Decimal("92.000000"), None)
+        assert type(result[0]) is Decimal
+        assert result[0].as_tuple() == Decimal("92.000000").as_tuple()
+        assert json.dumps(conversion, sort_keys=True) == before
+
+    @pytest.mark.parametrize(
+        "field,value,reason",
+        [
+            pytest.param("rate_source", "rate_cache", "fx_provenance_invalid", id="cache-source"),
+            pytest.param("rate_source", "realtime_snapshot", "fx_provenance_invalid", id="unprojected-source"),
+            pytest.param("rate_source", "manual_correction", "fx_provenance_invalid", id="official-source"),
+            pytest.param("rate_evidence_fact_id", None, "fx_provenance_invalid", id="no-evidence"),
+            pytest.param("rate_evidence_fact_id", "  ", "fx_provenance_invalid", id="blank-evidence"),
+            pytest.param("source_timestamp_verified", False, "fx_provenance_invalid", id="unverified-time"),
+            pytest.param("source_timestamp_verified", 1, "fx_provenance_invalid", id="verification-requires-bool"),
+            pytest.param("source_timestamp_verified", "true", "fx_provenance_invalid", id="string-verification"),
+            pytest.param("fx_calendar", {}, "fx_provenance_invalid", id="wrong-calendar"),
+            pytest.param("fx_calendar", None, "fx_provenance_invalid", id="no-calendar"),
+            pytest.param(
+                "rate_quote_quality", "holiday_carried", "fx_provenance_invalid", id="quality-disagrees-with-policy"
+            ),
+            pytest.param("rate_quote_quality", "unavailable", "fx_provenance_invalid", id="unavailable-quality"),
+            pytest.param(
+                "rate_observed_at_ms",
+                ms("2026-09-30T13:59:59.999"),
+                "fx_provenance_invalid",
+                id="observed-before-quote",
+            ),
+            pytest.param(
+                "rate_observed_at_ms",
+                ms("2027-01-02T10:00:00.001"),
+                "fx_provenance_invalid",
+                id="observed-after-capture",
+            ),
+            pytest.param("rate_observed_at_ms", None, "fx_provenance_invalid", id="no-observed-time"),
+            pytest.param("rate_observed_at_ms", "bad", "invalid_numeric_contract", id="observed-time-value-error"),
+            pytest.param("rate_observed_at_ms", {}, "fx_provenance_invalid", id="empty-observed-time"),
+            pytest.param("rate_observed_at_ms", [1], "invalid_numeric_contract", id="observed-time-type-error"),
+            pytest.param("rate_observed_at_ms", float("inf"), "invalid_numeric_contract", id="observed-time-overflow"),
+            pytest.param("rate_timestamp", "bad", "rate_timestamp_invalid", id="invalid-quote-time"),
+            pytest.param("conversion_id", "cashfx_forged", "conversion_id_mismatch", id="final-id-check"),
+        ],
+    )
+    def test_market_provenance_and_numeric_guards(self, field, value, reason):
+        conversion, request = _market_validation_case()
+        conversion[field] = value
+        assert validate_observed_cash_conversion(conversion, **request) == (None, reason)
+
+    @pytest.mark.parametrize(
+        "field",
+        [
+            "rate_evidence_fact_id",
+            "source_timestamp_verified",
+            "fx_calendar",
+            "rate_quote_quality",
+            "rate_observed_at_ms",
+        ],
+    )
+    def test_market_required_evidence_fields(self, field):
+        conversion, request = _market_validation_case()
+        conversion.pop(field)
+        assert validate_observed_cash_conversion(conversion, **request) == (None, "fx_provenance_invalid")
+
+    @pytest.mark.parametrize("position", ["quote", "capture"])
+    def test_market_observation_interval_endpoints_are_inclusive(self, position):
+        conversion, request = _market_validation_case()
+        conversion["rate_observed_at_ms"] = (
+            ms("2026-09-30T14:00:00") if position == "quote" else conversion["observed_at_ms"]
+        )
+        assert validate_observed_cash_conversion(conversion, **request) == (Decimal("92.000000"), None)
+
+    @pytest.mark.parametrize("rate,reason", [("999.999999", None), ("1000", "fx_provenance_invalid")])
+    def test_market_rate_ceiling_after_arithmetic_validation(self, rate, reason):
+        # Construct the above-ceiling persisted row using the public builder;
+        # the observation producer intentionally rejects such new evidence.
+        conversion = build_cash_conversion(
+            cash_fact_id="cash:market-characterization",
+            amount="100",
+            currency="HKD",
+            fx_payload={"rates": {"HKDCNY": rate}, "timestamp": "2026-09-30T06:00:00+00:00"},
+            effective_at_ms=ms("2026-09-30T15:00:00"),
+            observed_at_ms=ms("2027-01-02T10:00:00"),
+            method="event_time_market_fx",
+            rate_source="tencent_quote",
+            rate_source_id="market:ceiling",
+            rate_evidence_fact_id="market:ceiling",
+        )
+        evidence, request = _market_validation_case()
+        for field in ("source_timestamp_verified", "fx_calendar", "rate_quote_quality", "rate_observed_at_ms"):
+            conversion[field] = evidence[field]
+        assert validate_observed_cash_conversion(conversion, **request) == (
+            (None, reason) if reason else (Decimal("99999.999900"), None)
+        )
+
+    @pytest.mark.parametrize(
+        "instant",
+        [
+            "2026-10-08T09:30:00",
+            "2026-10-09T10:00:00",
+            "2027-01-01T10:00:00",
+            "2026-09-30T13:59:59.999",
+        ],
+        ids=["reopening", "session-gap", "unknown-calendar", "future-quote"],
+    )
+    def test_market_policy_rejection_precedes_window_and_id(self, instant):
+        conversion, request = _market_validation_case()
+        conversion["effective_at_ms"] = request["effective_at_ms"] = ms(instant)
+        conversion["conversion_id"] = "cashfx_forged"
+        assert validate_observed_cash_conversion(conversion, **request) == (None, "fx_provenance_invalid")
+
+    @pytest.mark.parametrize(
+        "changes,reason",
+        [
+            ({"amount_cny": "93", "rate_timestamp": "bad"}, "fx_arithmetic_mismatch"),
+            ({"rate_timestamp": "bad", "fx_calendar": {}}, "rate_timestamp_invalid"),
+            ({"rate_source": "rate_cache", "rate_observed_at_ms": "bad"}, "fx_provenance_invalid"),
+            ({"fx_calendar": {}, "rate_observed_at_ms": "bad"}, "fx_provenance_invalid"),
+            ({"rate_observed_at_ms": "bad", "conversion_id": "forged"}, "invalid_numeric_contract"),
+            ({"rate_observed_at_ms": None, "conversion_id": "forged"}, "fx_provenance_invalid"),
+        ],
+        ids=[
+            "arithmetic-before-time",
+            "time-before-policy",
+            "source-short-circuits-numeric",
+            "calendar-short-circuits-numeric",
+            "late-numeric-before-id",
+            "provenance-before-id",
+        ],
+    )
+    def test_market_first_error_precedence(self, changes, reason):
+        conversion, request = _market_validation_case()
+        conversion.update(changes)
+        assert validate_observed_cash_conversion(conversion, **request) == (None, reason)
+
+    def test_holiday_quality_label_must_match_actual_policy(self):
+        conversion, request = _market_validation_case("2026-10-07T20:00:00")
+        conversion["rate_quote_quality"] = "fresh"
+        assert validate_observed_cash_conversion(conversion, **request) == (None, "fx_provenance_invalid")

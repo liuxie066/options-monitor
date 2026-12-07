@@ -1,7 +1,8 @@
 from __future__ import annotations
 
 from dataclasses import replace
-from datetime import datetime
+from datetime import datetime, timezone
+from decimal import Decimal, DecimalException, InvalidOperation, Overflow
 import json
 from pathlib import Path
 import sqlite3
@@ -11,6 +12,7 @@ import pytest
 
 from domain.domain.ledger import ContractKey, TradeEvent
 from domain.domain.performance.cash_conversion import (
+    DAILY_CASH_FX_METHOD,
     HISTORICAL_BUSINESS_DAY_FX_CARRY_FORWARD_METHOD,
     MAX_HISTORICAL_CARRY_FORWARD_DISTANCE_MS,
     validate_observed_cash_conversion,
@@ -430,3 +432,490 @@ def test_stock_sale_failed_commit_rolls_back_daily_fx(tmp_path, monkeypatch, bro
     applied = _sale_request(repo, lot_id, broker=broker, dry_run=False)
     assert applied["sale_event"] == repo.list_assigned_stock_events()[0]
     assert len(PerformanceEvidenceSQLiteRepository(repo.db_path).read_all().fx_rates) == 2
+
+
+def _observed_validation_case(**overrides):
+    """Produce persisted evidence through the public builder, without any I/O."""
+    inputs = dict(
+        cash_fact_id="cash:characterization",
+        amount="200",
+        currency="USD",
+        fx_payload={"rates": {"USDCNY": "7.2"}, "timestamp": "2026-07-03T02:00:00+00:00"},
+        effective_at_ms=_ms("2026-07-03T10:00:00"),
+        observed_at_ms=_ms("2026-07-03T10:00:01"),
+        rate_source="tencent_quote",
+        rate_source_id="quote:characterization",
+        rate_evidence_fact_id="fx:characterization",
+    )
+    inputs.update(overrides)
+    conversion = build_cash_conversion(**inputs)
+    assert conversion["status"] == "observed"
+    request = dict(
+        cash_fact_id=inputs["cash_fact_id"],
+        native_amount=inputs["amount"],
+        native_currency=inputs["currency"],
+        effective_at_ms=inputs["effective_at_ms"],
+    )
+    return conversion, request
+
+
+def _rate_timestamp_at(timestamp_ms: int) -> str:
+    return datetime.fromtimestamp(timestamp_ms / 1000, tz=timezone.utc).isoformat()
+
+
+class TestObservedCashConversionCharacterization:
+    """Pre-refactor public-boundary results, including first-error precedence.
+
+    Expected results are literals, not a second implementation of the validator.
+    Tampering after construction models persisted evidence; no ledger is written.
+    """
+
+    @pytest.mark.parametrize(
+        "inputs,expected",
+        [
+            pytest.param({}, "1440.000000", id="booking"),
+            pytest.param({"method": "historical_fx_evidence_backfill"}, "1440.000000", id="backfill"),
+            pytest.param({"method": DAILY_CASH_FX_METHOD}, "1440.000000", id="daily"),
+            pytest.param(
+                {"method": DAILY_CASH_FX_METHOD, "effective_at_ms": _ms("2026-07-03T08:00:00")},
+                "1440.000000",
+                id="legacy-daily-later-quote",
+            ),
+            pytest.param(
+                {
+                    "method": HISTORICAL_BUSINESS_DAY_FX_CARRY_FORWARD_METHOD,
+                    "rate_source": "manual_correction",
+                    "effective_at_ms": _ms("2026-07-05T10:00:00"),
+                    "max_rate_distance_ms": MAX_HISTORICAL_CARRY_FORWARD_DISTANCE_MS,
+                },
+                "1440.000000",
+                id="official-carry",
+            ),
+            pytest.param({"amount": "0", "fx_payload": {}}, "0.000000", id="zero-foreign"),
+            pytest.param({"amount": "0", "currency": "CNY", "fx_payload": {}}, "0.000000", id="zero-cny"),
+            pytest.param({"amount": "0.00000049", "fx_payload": {}}, "0.000000", id="round-to-zero"),
+            pytest.param({"currency": "CNY", "amount": "1.2345675", "fx_payload": {}}, "1.234568", id="cny-half-up"),
+            pytest.param(
+                {"currency": "CNY", "amount": "-1.2345675", "fx_payload": {}}, "-1.234568", id="cny-negative-half-up"
+            ),
+            pytest.param({"amount": "200.00000049"}, "1440.000000", id="native-quantized-before-fx"),
+            pytest.param(
+                {
+                    "amount": "-2.3456785",
+                    "currency": "HKD",
+                    "fx_payload": {"rates": {"HKDCNY": "0.92"}, "timestamp": "2026-07-03T02:00:00+00:00"},
+                },
+                "-2.158025",
+                id="negative-native-and-product-rounding",
+            ),
+        ],
+    )
+    def test_complete_success_result_and_money_scale(self, inputs, expected):
+        conversion, request = _observed_validation_case(**inputs)
+        before = json.dumps(conversion, sort_keys=True)
+
+        result = validate_observed_cash_conversion(conversion, **request)
+
+        assert result == (Decimal(expected), None)
+        assert type(result[0]) is Decimal
+        assert result[0].as_tuple() == Decimal(expected).as_tuple()
+        assert json.dumps(conversion, sort_keys=True) == before
+
+    @pytest.mark.parametrize(
+        "field,value,reason",
+        [
+            ("schema_version", "cash_conversion.v2", "identity_contract_mismatch"),
+            ("status", "pending", "identity_contract_mismatch"),
+            ("cash_fact_id", "cash:other", "identity_contract_mismatch"),
+            ("quote_currency", "USD", "identity_contract_mismatch"),
+            ("native_amount", "200.000001", "identity_contract_mismatch"),
+            ("native_currency", "HKD", "identity_contract_mismatch"),
+            ("native_currency", "?", "identity_contract_mismatch"),
+            ("effective_at_ms", _ms("2026-07-03T10:00:00") + 1, "identity_contract_mismatch"),
+            ("observed_at_ms", 0, "identity_contract_mismatch"),
+            ("observed_at_ms", -1, "identity_contract_mismatch"),
+            ("rate_source_id", "  ", "rate_source_id_missing"),
+            ("method", "unknown", "fx_provenance_invalid"),
+            ("rate_source", "  ", "fx_provenance_invalid"),
+            ("fx_rate", None, "fx_rate_invalid"),
+            ("fx_rate", "0", "fx_rate_invalid"),
+            ("fx_rate", "-7.2", "fx_rate_invalid"),
+            ("amount_cny", "1440.000001", "fx_arithmetic_mismatch"),
+            ("rate_timestamp", "not-a-date", "rate_timestamp_invalid"),
+            ("rate_timestamp", None, "rate_timestamp_invalid"),
+            ("conversion_id", "cashfx_forged", "conversion_id_mismatch"),
+        ],
+    )
+    def test_individual_contract_guards(self, field, value, reason):
+        conversion, request = _observed_validation_case()
+        conversion[field] = value
+        assert validate_observed_cash_conversion(conversion, **request) == (None, reason)
+
+    @pytest.mark.parametrize(
+        "field,reason",
+        [
+            ("native_amount", "invalid_numeric_contract"),
+            ("amount_cny", "invalid_numeric_contract"),
+            ("fx_rate", "fx_rate_invalid"),
+            ("native_currency", "identity_contract_mismatch"),
+            ("effective_at_ms", "identity_contract_mismatch"),
+            ("observed_at_ms", "identity_contract_mismatch"),
+            ("schema_version", "identity_contract_mismatch"),
+            ("status", "identity_contract_mismatch"),
+            ("cash_fact_id", "identity_contract_mismatch"),
+            ("quote_currency", "identity_contract_mismatch"),
+            ("method", "fx_provenance_invalid"),
+            ("rate_source", "fx_provenance_invalid"),
+            ("rate_source_id", "rate_source_id_missing"),
+            ("rate_timestamp", "rate_timestamp_invalid"),
+            ("conversion_id", "conversion_id_mismatch"),
+        ],
+    )
+    def test_missing_fields_keep_their_specific_reason(self, field, reason):
+        conversion, request = _observed_validation_case()
+        conversion.pop(field)
+        assert validate_observed_cash_conversion(conversion, **request) == (None, reason)
+
+    @pytest.mark.parametrize("field", ["native_amount", "amount_cny", "fx_rate"])
+    @pytest.mark.parametrize("value", [True, None, "", "NaN", "Infinity", "1e999999", [], {}])
+    def test_numeric_failures_are_total_for_persisted_values(self, field, value):
+        conversion, request = _observed_validation_case()
+        conversion[field] = value
+        reason = "fx_rate_invalid" if field == "fx_rate" and value is None else "invalid_numeric_contract"
+        assert validate_observed_cash_conversion(conversion, **request) == (None, reason)
+
+    @pytest.mark.parametrize(
+        "inputs,changes,request_changes,reason",
+        [
+            pytest.param(
+                {},
+                {"native_amount": "NaN", "schema_version": "bad"},
+                {},
+                "invalid_numeric_contract",
+                id="numeric-before-identity",
+            ),
+            pytest.param(
+                {},
+                {"rate_source_id": ""},
+                {"native_currency": "?"},
+                "invalid_numeric_contract",
+                id="expected-currency-before-provenance",
+            ),
+            pytest.param(
+                {},
+                {"schema_version": "bad", "rate_source_id": ""},
+                {},
+                "identity_contract_mismatch",
+                id="identity-before-source",
+            ),
+            pytest.param(
+                {},
+                {"schema_version": "bad"},
+                {"effective_at_ms": "bad"},
+                "identity_contract_mismatch",
+                id="identity-short-circuits-event-coercion",
+            ),
+            pytest.param({}, {}, {"effective_at_ms": "bad"}, "invalid_numeric_contract", id="event-coercion-reached"),
+            pytest.param(
+                {"amount": "0"},
+                {"rate_source_id": "", "method": "wrong"},
+                {},
+                "rate_source_id_missing",
+                id="source-before-zero",
+            ),
+            pytest.param(
+                {"currency": "CNY"},
+                {"rate_source_id": "", "method": "wrong"},
+                {},
+                "rate_source_id_missing",
+                id="source-before-cny",
+            ),
+            pytest.param(
+                {"amount": "0", "currency": "CNY"},
+                {"method": "cny_identity", "fx_rate": "1"},
+                {},
+                "zero_identity_mismatch",
+                id="zero-before-cny",
+            ),
+            pytest.param(
+                {"amount": "0"},
+                {"method": "wrong", "conversion_id": "forged"},
+                {},
+                "zero_identity_mismatch",
+                id="zero-before-id",
+            ),
+            pytest.param(
+                {"currency": "CNY"},
+                {"rate_source": "wrong", "conversion_id": "forged"},
+                {},
+                "cny_identity_mismatch",
+                id="cny-before-id",
+            ),
+            pytest.param(
+                {}, {"method": "wrong", "fx_rate": "-1"}, {}, "fx_provenance_invalid", id="method-before-rate"
+            ),
+            pytest.param(
+                {}, {"rate_source": "", "fx_rate": None}, {}, "fx_provenance_invalid", id="source-before-rate"
+            ),
+            pytest.param(
+                {}, {"fx_rate": None, "amount_cny": "999"}, {}, "fx_rate_invalid", id="rate-before-arithmetic"
+            ),
+            pytest.param(
+                {},
+                {"amount_cny": "999", "rate_timestamp": "bad"},
+                {},
+                "fx_arithmetic_mismatch",
+                id="arithmetic-before-timestamp",
+            ),
+            pytest.param(
+                {"method": DAILY_CASH_FX_METHOD},
+                {"rate_timestamp": "bad", "fx_policy": "bad"},
+                {},
+                "rate_timestamp_invalid",
+                id="timestamp-before-daily-policy",
+            ),
+            pytest.param(
+                {"method": DAILY_CASH_FX_METHOD},
+                {"rate_timestamp": "2026-06-01T02:00:00+00:00", "conversion_id": "forged"},
+                {},
+                "fx_provenance_invalid",
+                id="daily-date-before-window-and-id",
+            ),
+            pytest.param(
+                {"method": HISTORICAL_BUSINESS_DAY_FX_CARRY_FORWARD_METHOD, "rate_source": "manual_correction"},
+                {"rate_timestamp": "2026-07-12T02:00:00+00:00", "conversion_id": "forged"},
+                {},
+                "fx_provenance_invalid",
+                id="carry-future-before-window-and-id",
+            ),
+            pytest.param(
+                {"method": HISTORICAL_BUSINESS_DAY_FX_CARRY_FORWARD_METHOD},
+                {"rate_timestamp": "2026-06-01T02:00:00+00:00"},
+                {},
+                "fx_provenance_invalid",
+                id="carry-source-before-window",
+            ),
+            pytest.param(
+                {},
+                {"rate_timestamp": "2026-06-01T02:00:00+00:00", "conversion_id": "forged"},
+                {},
+                "rate_timestamp_outside_booking_window",
+                id="booking-window-before-id",
+            ),
+            pytest.param(
+                {"method": HISTORICAL_BUSINESS_DAY_FX_CARRY_FORWARD_METHOD, "rate_source": "manual_correction"},
+                {"rate_timestamp": "2026-06-01T02:00:00+00:00", "conversion_id": "forged"},
+                {},
+                "rate_timestamp_outside_booking_window",
+                id="carry-window-before-id",
+            ),
+        ],
+    )
+    def test_first_error_precedence(self, inputs, changes, request_changes, reason):
+        conversion, request = _observed_validation_case(**inputs)
+        conversion.update(changes)
+        request.update(request_changes)
+        assert validate_observed_cash_conversion(conversion, **request) == (None, reason)
+
+    @pytest.mark.parametrize("field,value", [("method", "cny_identity"), ("fx_rate", "1"), ("amount_cny", "0.000001")])
+    def test_zero_identity_guards(self, field, value):
+        conversion, request = _observed_validation_case(amount="0")
+        conversion[field] = value
+        assert validate_observed_cash_conversion(conversion, **request) == (None, "zero_identity_mismatch")
+
+    @pytest.mark.parametrize(
+        "field,value",
+        [
+            ("method", "zero_identity"),
+            ("fx_rate", None),
+            ("fx_rate", "2"),
+            ("amount_cny", "201"),
+            ("rate_source", "tencent_quote"),
+        ],
+    )
+    def test_cny_identity_guards(self, field, value):
+        conversion, request = _observed_validation_case(currency="CNY")
+        conversion[field] = value
+        assert validate_observed_cash_conversion(conversion, **request) == (None, "cny_identity_mismatch")
+
+    @pytest.mark.parametrize("inputs", [{"amount": "0"}, {"currency": "CNY"}], ids=["zero", "cny"])
+    def test_identity_methods_do_not_require_foreign_quote_evidence(self, inputs):
+        conversion, request = _observed_validation_case(**inputs)
+        conversion.update(rate_timestamp="bad", rate_evidence_fact_id=None, fx_policy="bad")
+        if inputs.get("amount") == "0":
+            conversion["rate_source"] = "unrecognized"
+        assert validate_observed_cash_conversion(conversion, **request) == (
+            Decimal("0" if "amount" in inputs else "200"),
+            None,
+        )
+
+    @pytest.mark.parametrize("method", ["booking_fx_snapshot", "historical_fx_evidence_backfill"])
+    @pytest.mark.parametrize(
+        "delta_ms,reason",
+        [
+            (-86_400_001, "rate_timestamp_outside_booking_window"),
+            (-86_400_000, None),
+            (86_400_000, None),
+            (86_400_001, "rate_timestamp_outside_booking_window"),
+        ],
+    )
+    def test_ordinary_methods_have_symmetric_inclusive_24h_window(self, method, delta_ms, reason):
+        conversion, request = _observed_validation_case(
+            method=method, rate_source="custom_legacy_source", rate_evidence_fact_id=None
+        )
+        conversion["rate_timestamp"] = _rate_timestamp_at(request["effective_at_ms"] + delta_ms)
+        expected = (None, reason) if reason else (Decimal("1440.000000"), None)
+        assert validate_observed_cash_conversion(conversion, **request) == expected
+
+    @pytest.mark.parametrize("method", ["booking_fx_snapshot", "historical_fx_evidence_backfill"])
+    def test_ordinary_methods_do_not_inherit_market_rate_ceiling(self, method):
+        conversion, request = _observed_validation_case(
+            method=method, fx_payload={"rates": {"USDCNY": "1000"}, "timestamp": "2026-07-03T02:00:00+00:00"}
+        )
+        assert validate_observed_cash_conversion(conversion, **request) == (Decimal("200000.000000"), None)
+
+    @pytest.mark.parametrize(
+        "field,value",
+        [
+            ("fx_policy", "unknown"),
+            ("cash_fx_date", "2026-07-02"),
+            ("rate_evidence_fact_id", "  "),
+            ("rate_source", "rate_cache"),
+            ("rate_source", "manual_correction"),
+        ],
+    )
+    def test_daily_provenance_guards(self, field, value):
+        conversion, request = _observed_validation_case(method=DAILY_CASH_FX_METHOD)
+        conversion[field] = value
+        assert validate_observed_cash_conversion(conversion, **request) == (None, "fx_provenance_invalid")
+
+    @pytest.mark.parametrize("source", ["tencent_quote", "sina_quote"])
+    @pytest.mark.parametrize(
+        "timestamp,reason",
+        [
+            ("2026-07-02T15:59:59.999+00:00", "fx_provenance_invalid"),
+            ("2026-07-02T16:00:00+00:00", None),
+            ("2026-07-03T15:59:59.999+00:00", None),
+            ("2026-07-03T16:00:00+00:00", "fx_provenance_invalid"),
+        ],
+    )
+    def test_daily_uses_shanghai_date_and_both_market_sources(self, source, timestamp, reason):
+        conversion, request = _observed_validation_case(
+            method=DAILY_CASH_FX_METHOD, rate_source=source, effective_at_ms=_ms("2026-07-03T00:00:00")
+        )
+        conversion["rate_timestamp"] = timestamp
+        assert validate_observed_cash_conversion(conversion, **request) == (
+            (None, reason) if reason else (Decimal("1440.000000"), None)
+        )
+
+    @pytest.mark.parametrize("source", ["pbc_central_parity", "manual_correction"])
+    @pytest.mark.parametrize(
+        "delta_ms,reason",
+        [
+            (-604_800_001, "rate_timestamp_outside_booking_window"),
+            (-604_800_000, None),
+            (0, None),
+            (1, "fx_provenance_invalid"),
+        ],
+    )
+    def test_carry_has_inclusive_seven_day_past_only_window(self, source, delta_ms, reason):
+        conversion, request = _observed_validation_case(
+            method=HISTORICAL_BUSINESS_DAY_FX_CARRY_FORWARD_METHOD, rate_source=source
+        )
+        conversion["rate_timestamp"] = _rate_timestamp_at(request["effective_at_ms"] + delta_ms)
+        assert validate_observed_cash_conversion(conversion, **request) == (
+            (None, reason) if reason else (Decimal("1440.000000"), None)
+        )
+
+    @pytest.mark.parametrize(
+        "field,value",
+        [
+            ("rate_source", "tencent_quote"),
+            ("rate_source", "rate_cache"),
+            ("rate_evidence_fact_id", None),
+            ("rate_evidence_fact_id", "  "),
+        ],
+    )
+    def test_carry_requires_official_source_and_evidence(self, field, value):
+        conversion, request = _observed_validation_case(
+            method=HISTORICAL_BUSINESS_DAY_FX_CARRY_FORWARD_METHOD, rate_source="manual_correction"
+        )
+        conversion[field] = value
+        assert validate_observed_cash_conversion(conversion, **request) == (None, "fx_provenance_invalid")
+
+    @pytest.mark.parametrize(
+        "inputs",
+        [
+            {},
+            {"amount": "0"},
+            {"currency": "CNY"},
+            {"method": "historical_fx_evidence_backfill"},
+            {"method": DAILY_CASH_FX_METHOD},
+            {"method": HISTORICAL_BUSINESS_DAY_FX_CARRY_FORWARD_METHOD, "rate_source": "manual_correction"},
+        ],
+        ids=["booking", "zero", "cny", "backfill", "daily", "carry"],
+    )
+    def test_every_method_reaches_final_conversion_id_check(self, inputs):
+        conversion, request = _observed_validation_case(**inputs)
+        conversion["conversion_id"] = "cashfx_forged"
+        assert validate_observed_cash_conversion(conversion, **request) == (None, "conversion_id_mismatch")
+
+    def test_accepted_normalization_and_unused_metadata_do_not_change_result(self):
+        conversion, request = _observed_validation_case()
+        conversion.update(
+            status=" OBSERVED ",
+            quote_currency=" cny ",
+            native_currency=" usd ",
+            native_amount="200.0000004",
+            amount_cny="1440.0000004",
+            fx_rate="7.2000",
+            effective_at_ms=str(request["effective_at_ms"]),
+            observed_at_ms="1",
+            method=" booking_fx_snapshot ",
+            rate_source=" tencent_quote ",
+            rate_source_id=" quote:characterization ",
+            conversion_id=f" {conversion['conversion_id']} ",
+            rate_timestamp="2026-07-03T02:00:00",
+            arbitrary_metadata={"ignored": True},
+        )
+        request.update(native_amount="200.00000049", native_currency=" usd ")
+        assert validate_observed_cash_conversion(conversion, **request) == (Decimal("1440.000000"), None)
+
+    @pytest.mark.parametrize("instant", [0, -1])
+    def test_nonpositive_event_time_is_invalid_even_when_identity_matches(self, instant):
+        conversion, request = _observed_validation_case()
+        conversion["effective_at_ms"] = request["effective_at_ms"] = instant
+        assert validate_observed_cash_conversion(conversion, **request) == (None, "identity_contract_mismatch")
+
+    @pytest.mark.parametrize(
+        "error_type",
+        [
+            DecimalException,
+            InvalidOperation,
+            Overflow,
+            OverflowError,
+            TypeError,
+            ValueError,
+            AttributeError,
+            KeyError,
+            RuntimeError,
+        ],
+    )
+    def test_public_exception_boundary(self, error_type):
+        conversion, request = _observed_validation_case()
+        error = error_type("synthetic mapping read failure")
+
+        class FailingMapping(dict):
+            def get(self, key, default=None):
+                raise error
+
+        # Exercise the real public validator: numeric failures are translated,
+        # while unrelated caller failures retain their exception type and object.
+        failing = FailingMapping(conversion)
+        if error_type in (AttributeError, KeyError, RuntimeError):
+            with pytest.raises(error_type) as caught:
+                validate_observed_cash_conversion(failing, **request)
+            assert type(caught.value) is error_type
+            assert caught.value is error
+        else:
+            assert validate_observed_cash_conversion(failing, **request) == (None, "invalid_numeric_contract")

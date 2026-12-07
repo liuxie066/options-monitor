@@ -408,59 +408,19 @@ def _validate_observed_cash_conversion(
     rate_source_id = str(conversion.get("rate_source_id") or "").strip()
     if not rate_source_id:
         return None, "rate_source_id_missing"
-    if amount == 0:
-        if method != "zero_identity" or rate is not None or amount_cny != 0:
-            return None, "zero_identity_mismatch"
-    elif expected_currency == "CNY":
-        if method != "cny_identity" or rate != Decimal(1) or amount_cny != amount or rate_source != "identity":
-            return None, "cny_identity_mismatch"
-    else:
-        if method not in FOREIGN_METHODS or not rate_source:
-            return None, "fx_provenance_invalid"
-        if rate is None or rate <= 0:
-            return None, "fx_rate_invalid"
-        if amount_cny != quantize_money(amount * rate):
-            return None, "fx_arithmetic_mismatch"
-        rate_timestamp_ms = cash_conversion_timestamp_ms(conversion.get("rate_timestamp"))
-        if rate_timestamp_ms is None:
-            return None, "rate_timestamp_invalid"
-        if method == DAILY_CASH_FX_METHOD and (
-            conversion.get("fx_policy") != DAILY_CASH_FX_POLICY
-            or conversion.get("cash_fx_date") != cash_fx_date(conversion_effective_at_ms)
-            or cash_fx_date(rate_timestamp_ms) != cash_fx_date(conversion_effective_at_ms)
-            or not str(conversion.get("rate_evidence_fact_id") or "").strip()
-            or rate_source not in _MARKET_FX_SOURCES
-        ):
-            return None, "fx_provenance_invalid"
-        if method == HISTORICAL_BUSINESS_DAY_FX_CARRY_FORWARD_METHOD and (
-            rate_timestamp_ms > conversion_effective_at_ms
-            or rate_source not in OFFICIAL_CARRY_FORWARD_SOURCES
-            or not str(conversion.get("rate_evidence_fact_id") or "").strip()
-        ):
-            return None, "fx_provenance_invalid"
-        max_rate_distance_ms = (
-            MAX_HISTORICAL_CARRY_FORWARD_DISTANCE_MS
-            if method == HISTORICAL_BUSINESS_DAY_FX_CARRY_FORWARD_METHOD
-            else MAX_BOOKING_RATE_DISTANCE_MS
-        )
-        if method == MARKET_CASH_FX_METHOD:
-            quoted = datetime.fromtimestamp(rate_timestamp_ms / 1000, tz=timezone.utc)
-            quality, _ = quote_quality(
-                quoted, at=datetime.fromtimestamp(conversion_effective_at_ms / 1000, tz=timezone.utc)
-            )
-            if (
-                rate_source not in _MARKET_FX_SOURCES
-                or not str(conversion.get("rate_evidence_fact_id") or "").strip()
-                or conversion.get("source_timestamp_verified") is not True
-                or conversion.get("fx_calendar") != CALENDAR_EVIDENCE
-                or quality not in {"fresh", "holiday_carried"}
-                or conversion.get("rate_quote_quality") != quality
-                or not rate_timestamp_ms <= int(conversion.get("rate_observed_at_ms") or 0) <= observed_at_ms
-                or rate >= 1000
-            ):
-                return None, "fx_provenance_invalid"
-        elif abs(rate_timestamp_ms - conversion_effective_at_ms) > max_rate_distance_ms:
-            return None, "rate_timestamp_outside_booking_window"
+    issue = _validate_cash_conversion_amount(
+        conversion,
+        amount=amount,
+        amount_cny=amount_cny,
+        rate=rate,
+        expected_currency=expected_currency,
+        method=method,
+        rate_source=rate_source,
+        conversion_effective_at_ms=conversion_effective_at_ms,
+        observed_at_ms=observed_at_ms,
+    )
+    if issue is not None:
+        return None, issue
 
     identity = cash_conversion_identity(
         cash_fact_id=cash_fact_id,
@@ -474,6 +434,119 @@ def _validate_observed_cash_conversion(
     if str(conversion.get("conversion_id") or "").strip() != cash_conversion_id(identity):
         return None, "conversion_id_mismatch"
     return amount_cny, None
+
+
+def _validate_cash_conversion_amount(
+    conversion: Mapping[str, Any],
+    *,
+    amount: Decimal,
+    amount_cny: Decimal,
+    rate: Decimal | None,
+    expected_currency: str,
+    method: str,
+    rate_source: str,
+    conversion_effective_at_ms: int,
+    observed_at_ms: int,
+) -> str | None:
+    """Check identity amounts before foreign provenance, arithmetic and quote time."""
+    if amount == 0:
+        if method != "zero_identity" or rate is not None or amount_cny != 0:
+            return "zero_identity_mismatch"
+    elif expected_currency == "CNY":
+        if method != "cny_identity" or rate != Decimal(1) or amount_cny != amount or rate_source != "identity":
+            return "cny_identity_mismatch"
+    else:
+        if method not in FOREIGN_METHODS or not rate_source:
+            return "fx_provenance_invalid"
+        if rate is None or rate <= 0:
+            return "fx_rate_invalid"
+        if amount_cny != quantize_money(amount * rate):
+            return "fx_arithmetic_mismatch"
+        rate_timestamp_ms = cash_conversion_timestamp_ms(conversion.get("rate_timestamp"))
+        if rate_timestamp_ms is None:
+            return "rate_timestamp_invalid"
+        return _validate_cash_conversion_rate_policy(
+            conversion,
+            method=method,
+            rate_source=rate_source,
+            rate=rate,
+            rate_timestamp_ms=rate_timestamp_ms,
+            conversion_effective_at_ms=conversion_effective_at_ms,
+            observed_at_ms=observed_at_ms,
+        )
+    return None
+
+
+def _validate_cash_conversion_rate_policy(
+    conversion: Mapping[str, Any],
+    *,
+    method: str,
+    rate_source: str,
+    rate: Decimal,
+    rate_timestamp_ms: int,
+    conversion_effective_at_ms: int,
+    observed_at_ms: int,
+) -> str | None:
+    """Keep daily/carry provenance ahead of windows; market uses its own policy."""
+    if method == DAILY_CASH_FX_METHOD and (
+        conversion.get("fx_policy") != DAILY_CASH_FX_POLICY
+        or conversion.get("cash_fx_date") != cash_fx_date(conversion_effective_at_ms)
+        or cash_fx_date(rate_timestamp_ms) != cash_fx_date(conversion_effective_at_ms)
+        or not str(conversion.get("rate_evidence_fact_id") or "").strip()
+        or rate_source not in _MARKET_FX_SOURCES
+    ):
+        return "fx_provenance_invalid"
+    if method == HISTORICAL_BUSINESS_DAY_FX_CARRY_FORWARD_METHOD and (
+        rate_timestamp_ms > conversion_effective_at_ms
+        or rate_source not in OFFICIAL_CARRY_FORWARD_SOURCES
+        or not str(conversion.get("rate_evidence_fact_id") or "").strip()
+    ):
+        return "fx_provenance_invalid"
+    max_rate_distance_ms = (
+        MAX_HISTORICAL_CARRY_FORWARD_DISTANCE_MS
+        if method == HISTORICAL_BUSINESS_DAY_FX_CARRY_FORWARD_METHOD
+        else MAX_BOOKING_RATE_DISTANCE_MS
+    )
+    if method == MARKET_CASH_FX_METHOD:
+        return _validate_market_cash_conversion_evidence(
+            conversion,
+            rate_source=rate_source,
+            rate=rate,
+            rate_timestamp_ms=rate_timestamp_ms,
+            conversion_effective_at_ms=conversion_effective_at_ms,
+            observed_at_ms=observed_at_ms,
+        )
+    elif abs(rate_timestamp_ms - conversion_effective_at_ms) > max_rate_distance_ms:
+        return "rate_timestamp_outside_booking_window"
+    return None
+
+
+def _validate_market_cash_conversion_evidence(
+    conversion: Mapping[str, Any],
+    *,
+    rate_source: str,
+    rate: Decimal,
+    rate_timestamp_ms: int,
+    conversion_effective_at_ms: int,
+    observed_at_ms: int,
+) -> str | None:
+    """Evaluate quote quality before the ordered market provenance guards."""
+    quoted = datetime.fromtimestamp(rate_timestamp_ms / 1000, tz=timezone.utc)
+    quality, _ = quote_quality(
+        quoted, at=datetime.fromtimestamp(conversion_effective_at_ms / 1000, tz=timezone.utc)
+    )
+    if (
+        rate_source not in _MARKET_FX_SOURCES
+        or not str(conversion.get("rate_evidence_fact_id") or "").strip()
+        or conversion.get("source_timestamp_verified") is not True
+        or conversion.get("fx_calendar") != CALENDAR_EVIDENCE
+        or quality not in {"fresh", "holiday_carried"}
+        or conversion.get("rate_quote_quality") != quality
+        or not rate_timestamp_ms <= int(conversion.get("rate_observed_at_ms") or 0) <= observed_at_ms
+        or rate >= 1000
+    ):
+        return "fx_provenance_invalid"
+    return None
 
 
 def cash_conversion_timestamp_ms(value: Any) -> int | None:
