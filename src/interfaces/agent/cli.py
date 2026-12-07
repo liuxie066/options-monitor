@@ -3,13 +3,34 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from importlib import import_module
 from pathlib import Path
 
 from src.application.agent_tool_contracts import AgentToolError, build_error_payload, build_response
 from src.application.agent_tool_config import repo_base, write_tools_enabled
-from src.application.account_management import add_account, edit_account, remove_account
-from src.application.tool_execution import build_tool_manifest, execute_tool
 from src.application.settings import bootstrap_process_env
+
+_CLI_SYMBOL_MODULES = {
+    "src.application.account_management": ('add_account', 'edit_account', 'remove_account',),
+    "src.application.tool_execution": ('build_tool_manifest', 'execute_tool',),
+}
+_CLI_SYMBOL_OWNERS = {name: module for module, names in _CLI_SYMBOL_MODULES.items() for name in names}
+
+
+def __getattr__(name: str):
+    module = _CLI_SYMBOL_OWNERS.get(name)
+    if module is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    value = getattr(import_module(module), name)
+    globals()[name] = value
+    return value
+
+
+def _lazy_cli_symbol(name: str):
+    # Resolve through the module namespace so callers can still replace a dependency.
+    if name in globals():
+        return globals()[name]
+    return __getattr__(name)
 
 
 def dumps_json(payload: dict) -> str:
@@ -122,12 +143,12 @@ def main(argv: list[str] | None = None, *, discover_local: bool = False, prog: s
     args = parse_args(actual_argv, prog=prog)
     _bootstrap_runtime_env_from_args(args)
     if args.command == "spec":
-        sys.stdout.write(dumps_json(build_tool_manifest()))
+        sys.stdout.write(dumps_json(_lazy_cli_symbol("build_tool_manifest")()))
         return 0
     try:
         if args.command == "add-account":
             _enforce_account_write_gate(args)
-            result = add_account(
+            result = _lazy_cli_symbol("add_account")(
                 market=str(args.market),
                 account_label=str(args.account_label),
                 account_type=str(args.account_type),
@@ -142,7 +163,7 @@ def main(argv: list[str] | None = None, *, discover_local: bool = False, prog: s
             return 0
         if args.command == "edit-account":
             _enforce_account_write_gate(args)
-            result = edit_account(
+            result = _lazy_cli_symbol("edit_account")(
                 market=str(args.market),
                 account_label=str(args.account_label),
                 config_path=args.config_path,
@@ -157,7 +178,7 @@ def main(argv: list[str] | None = None, *, discover_local: bool = False, prog: s
             return 0
         if args.command == "remove-account":
             _enforce_account_write_gate(args)
-            result = remove_account(
+            result = _lazy_cli_symbol("remove_account")(
                 market=str(args.market),
                 account_label=str(args.account_label),
                 config_path=args.config_path,
@@ -167,7 +188,7 @@ def main(argv: list[str] | None = None, *, discover_local: bool = False, prog: s
             sys.stdout.write(dumps_json(build_response(tool_name="remove-account", ok=True, data=result)))
             return 0
         payload = _load_input_payload(args)
-        out = execute_tool(str(args.tool), payload)
+        out = _lazy_cli_symbol("execute_tool")(str(args.tool), payload)
         sys.stdout.write(dumps_json(out))
         return 0 if out.get("ok") else 2
     except AgentToolError as err:

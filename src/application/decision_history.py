@@ -14,7 +14,7 @@ from src.infrastructure.signed_cursor import (
     decode_cursor as decode_evidence_cursor,
     encode_cursor as encode_evidence_cursor,
 )
-from src.infrastructure.decision_history_sqlite import DecisionHistoryStore, DecisionHistoryError, content_hash, history_path
+from src.infrastructure.decision_history_sqlite import DecisionHistoryStore, DecisionHistoryError, canonical_json, content_hash, history_path
 
 
 def _original_candidates(brief: dict[str, Any]) -> list[dict[str, Any]]:
@@ -132,7 +132,8 @@ def read_decision_history(*, base: Path, account: str, market: str, scope: dict[
             conn.create_function("history_scope_proven", 1,
                                  lambda raw: int(history_scope_is_proven(json.loads(raw))), deterministic=True)
             unknown = conn.execute("SELECT COUNT(*) FROM decisions WHERE " + where +
-                " AND history_scope_proven(scope_json)=0", params).fetchone()[0]
+                " AND CASE WHEN scope_json=? THEN 0 ELSE history_scope_proven(scope_json)=0 END",
+                [*params, canonical_json(scope)]).fetchone()[0]
             if unknown:
                 result["missing"].append({"reason": "historical_scope_unproven", "count": unknown})
             if scope.get("broker_id") == "longbridge":
@@ -153,8 +154,22 @@ def read_decision_history(*, base: Path, account: str, market: str, scope: dict[
                     return result
                 where += " AND market_date=? AND revision=? AND run_id=?"
                 params.extend([reference["market_trading_date"], reference["revision"], reference["run_id"]])
-            total = conn.execute("SELECT COUNT(*) FROM decisions WHERE " + where, params).fetchone()[0]
-            rows = conn.execute("SELECT * FROM decisions WHERE " + where + " AND id>? ORDER BY id LIMIT ?", [*params, after, limit + 1]).fetchall()
+            if symbol:
+                # Materialize IDs only so the symbol walk is shared by the count
+                # and the page without keeping historical JSON blobs in memory.
+                rows = conn.execute(
+                    "WITH matching AS MATERIALIZED (SELECT id FROM decisions WHERE " + where + "), "
+                    "page AS (SELECT id FROM matching WHERE id>? ORDER BY id LIMIT ?) "
+                    "SELECT decisions.*, totals.total_count FROM (SELECT COUNT(*) AS total_count FROM matching) totals "
+                    "LEFT JOIN page ON TRUE LEFT JOIN decisions ON decisions.id=page.id ORDER BY decisions.id",
+                    [*params, after, limit + 1],
+                ).fetchall()
+                total = rows[0]["total_count"]
+                if rows[0]["id"] is None:
+                    rows = []
+            else:
+                total = conn.execute("SELECT COUNT(*) FROM decisions WHERE " + where, params).fetchone()[0]
+                rows = conn.execute("SELECT * FROM decisions WHERE " + where + " AND id>? ORDER BY id LIMIT ?", [*params, after, limit + 1]).fetchall()
             for raw in rows[:limit]:
                 if cancelled and cancelled():
                     raise ValueError("history_query_cancelled")

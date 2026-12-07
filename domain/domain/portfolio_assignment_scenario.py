@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 from collections import defaultdict
-from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+from dataclasses import dataclass
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP, getcontext
+from functools import cached_property, lru_cache
 from typing import Any, Iterable, Mapping, Sequence
 
 from domain.domain.trade_contract_identity import contract_share_quantity
@@ -14,8 +16,8 @@ from domain.domain.fee_calc import (
     calc_futu_stock_fee,
 )
 from domain.domain.ledger.position_fields import normalize_broker
-from domain.domain.option_position_identity import normalize_currency
-from domain.domain.symbol_identity import canonical_symbol
+from domain.domain.option_position_identity import normalize_currency as _normalize_currency
+from domain.domain.symbol_identity import SymbolIdentity, resolve_symbol_identity
 
 
 SCHEMA_VERSION = "portfolio.assignment_scenario.v1"
@@ -30,6 +32,26 @@ _MONEY = Decimal("0.01")
 _NATIVE_MONEY = Decimal("0.000001")
 _RATE = Decimal("0.000001")
 _ZERO = Decimal("0")
+
+
+@lru_cache(maxsize=4096)
+def _scan_symbol_identity(text: str) -> SymbolIdentity | None:
+    return resolve_symbol_identity(text)
+
+
+def canonical_symbol(value: Any) -> str | None:
+    identity = _scan_symbol_identity(str(value or "").strip())
+    return identity.canonical if identity else None
+
+
+@lru_cache(maxsize=4096)
+def _scan_currency(text: str) -> str:
+    return _normalize_currency(text)
+
+
+def normalize_scan_currency(value: Any) -> str:
+    return _scan_currency(str(value or "").strip().upper())
+
 
 
 def _decimal(value: Any) -> Decimal | None:
@@ -170,8 +192,8 @@ def _quote_native_value(
 ) -> tuple[Decimal | None, str | None]:
     if not isinstance(quote, Mapping):
         return None, "quote_missing"
-    currency = normalize_currency(quote.get("currency"))
-    if expected_currency and currency != normalize_currency(expected_currency):
+    currency = normalize_scan_currency(quote.get("currency"))
+    if expected_currency and currency != normalize_scan_currency(expected_currency):
         return None, "quote_currency_mismatch"
     native_price = _positive(quote.get("price_native") if "price_native" in quote else quote.get("price"))
     if native_price is None:
@@ -186,8 +208,8 @@ def _quote_values(
 ) -> tuple[Decimal | None, Decimal | None, Decimal | None, str | None]:
     if not isinstance(quote, Mapping):
         return None, None, None, "quote_missing"
-    currency = normalize_currency(quote.get("currency"))
-    if expected_currency and currency != normalize_currency(expected_currency):
+    currency = normalize_scan_currency(quote.get("currency"))
+    if expected_currency and currency != normalize_scan_currency(expected_currency):
         return None, None, None, "quote_currency_mismatch"
     native_price = _positive(quote.get("price_native") if "price_native" in quote else quote.get("price"))
     cny_price = _positive(quote.get("price_cny") if "price_cny" in quote else quote.get("cny_price"))
@@ -452,11 +474,23 @@ def assignment_asset_movement(*, option_type: str, shares: int, strike: Decimal,
     return stock_delta, cash_delta_native, stock_delta * spot_cny
 
 
-def project_non_option_assignment_assets(
+@dataclass(frozen=True)
+class _AssignmentBaseline:
+    accounts: set[str]
+    net: Decimal
+    stock_values: dict[str, Decimal]
+    stock_shares: dict[str, Decimal]
+    reasons: list[str]
+    evidence_incomplete: bool
+    direct_baselines: set[tuple[str, str]]
+    cash_brokers: set[tuple[str, str]]
+    quotes_by_symbol: dict[str, Mapping[str, Any]]
+    fx_rates_to_cny: Mapping[str, Any] | None
+
+
+def _prepare_assignment_baseline(
     *, accounts: Sequence[str], portfolio_evidence: Mapping[str, Any],
-    option_positions: Sequence[Mapping[str, Any]], candidate_net_premium_cny: Any = 0,
-) -> dict[str, Any]:
-    """Signed non-option net assets before assignment fees, with frozen prices."""
+) -> _AssignmentBaseline:
     selected_accounts = {_text(a).lower() for a in accounts}
     unavailable, partial, warnings, _ = _portfolio_evidence_quality(accounts=accounts, portfolio_evidence=portfolio_evidence)
     reasons = list(warnings) if unavailable or partial else []
@@ -467,9 +501,9 @@ def project_non_option_assignment_assets(
     stock_shares: dict[str, Decimal] = {}
     direct_baselines = _direct_broker_baselines(portfolio_evidence)
     cash_brokers: set[tuple[str, str]] = set()
-    unknown_stock_symbols: set[str] = set()
-    rates = portfolio_evidence.get("fx_rates_to_cny")
-    explicit_rates = isinstance(rates, Mapping)
+    raw_rates = portfolio_evidence.get("fx_rates_to_cny")
+    rates = raw_rates if isinstance(raw_rates, Mapping) else None
+    explicit_rates = rates is not None
     for holding in holdings:
         if not isinstance(holding, Mapping) or _text(holding.get("account")).lower() not in selected_accounts:
             continue
@@ -488,13 +522,13 @@ def project_non_option_assignment_assets(
         if quantity is None:
             reasons.append("holding_quantity_missing")
         if raw_type == "cash" and explicit_rates:
-            currency = normalize_currency(holding.get("currency"))
+            currency = normalize_scan_currency(holding.get("currency"))
             rate = Decimal(1) if currency == "CNY" else _positive(rates.get(f"{currency}CNY"))
             value = quantity * rate if quantity is not None and rate is not None else None
             if value is None:
                 reasons.append("cash_fx_evidence_missing")
         if _asset_category(holding) == "stock" and symbol and quantity is not None:
-            currency = normalize_currency(holding.get("currency"))
+            currency = normalize_scan_currency(holding.get("currency"))
             if explicit_rates:
                 native, quote_error = _quote_native_value(quotes.get(symbol), expected_currency=currency)
                 rate = Decimal("1") if currency == "CNY" else _positive(rates.get(f"{currency}CNY"))
@@ -523,57 +557,96 @@ def project_non_option_assignment_assets(
             reasons.append(f"{symbol or 'holding'}:market_value_missing")
         else:
             net += value
+    return _AssignmentBaseline(
+        selected_accounts, net, stock_values, stock_shares, reasons,
+        unavailable or partial, direct_baselines, cash_brokers, quotes, rates,
+    )
+
+
+def _assignment_delta(
+    baseline: _AssignmentBaseline, position: Mapping[str, Any], reasons: list[str],
+) -> tuple[str | None, bool, tuple[Decimal, Decimal, Decimal] | None]:
+    if not isinstance(position, Mapping):
+        reasons.append("assignment_row_invalid")
+        return None, False, None
+    account = _text(position.get("account")).lower()
+    if account not in baseline.accounts or _text(position.get("status")).lower() != "open" or _text(position.get("side")).lower() != "short":
+        return None, False, None
+    option_type = _text(position.get("option_type")).lower()
+    if option_type not in {"put", "call"}:
+        return None, False, None
+    symbol = canonical_symbol(position.get("symbol"))
+    currency = normalize_scan_currency(position.get("currency"))
+    broker = normalize_broker(position.get("broker")) or _text(position.get("broker"))
+    count, multiplier, strike = _integer(position.get("contracts_open")), _integer(position.get("multiplier")), _positive(position.get("strike"))
+    quote = baseline.quotes_by_symbol.get(symbol)
+    rates = baseline.fx_rates_to_cny
+    if rates is not None:
+        native, error = _quote_native_value(quote, expected_currency=currency)
+        rate = Decimal(1) if currency == "CNY" else _positive(rates.get(f"{currency}CNY"))
+        spot = native * rate if native is not None and rate is not None else None
+    else:
+        native, spot, quoted_rate, error = _quote_values(quote, expected_currency=currency)
+        rate = Decimal(1) if currency == "CNY" else quoted_rate
+    unknown_stock = ((broker in {"富途", "长桥"} and (account, broker) not in baseline.direct_baselines)
+            or (broker not in {"富途", "长桥"} and (account, broker) not in baseline.cash_brokers))
+    if unknown_stock:
+        reasons.append(f"{account}/{broker}:terminal_baseline_missing")
+    if position.get("state_warning"):
+        reasons.append(f"{symbol}:option_state_warning")
+    if position.get("lifecycle_state") == "conflict" or position.get("reason_state") == "conflict":
+        reasons.append(f"{symbol}:option_lifecycle_conflict")
+    for key in ("pending_close_contracts_by_lot", "reserved_contracts_by_lot"):
+        pending = position.get(key)
+        if isinstance(pending, Mapping) and any(_positive(value) is not None for value in pending.values()):
+            reasons.append(f"{symbol}:option_close_settlement_pending")
+    if not symbol or not currency or not broker or count is None or multiplier is None or strike is None or spot is None or rate is None or error:
+        reasons.append(f"{symbol or 'option'}:assignment_inputs_missing")
+        return symbol, unknown_stock, None
+    delta_shares, delta_cash, delta_value = assignment_asset_movement(option_type=option_type, shares=contract_share_quantity(count, multiplier), strike=strike, spot_cny=spot)
+    return symbol, unknown_stock, (delta_value + delta_cash * rate, delta_shares, delta_value)
+
+
+def _projection_reasons(
+    reasons: list[str], net: Decimal, baseline: _AssignmentBaseline,
+) -> list[str]:
+    if baseline.evidence_incomplete:
+        reasons.append("portfolio_evidence_incomplete")
+    if not reasons and net <= 0:
+        reasons.append("non_positive_net_assets")
+    return _dedupe_warnings(reasons)
+
+
+def _projection_net(
+    baseline: _AssignmentBaseline, candidate_net_premium_cny: Any, reasons: list[str],
+) -> Decimal:
     premium = _decimal(candidate_net_premium_cny)
     if premium is None:
         reasons.append("candidate_net_premium_missing")
-    else:
-        net += premium
+        return baseline.net
+    return baseline.net + premium
+
+
+def _project_assignment_assets(
+    baseline: _AssignmentBaseline, option_positions: Sequence[Mapping[str, Any]],
+    candidate_net_premium_cny: Any = 0,
+) -> dict[str, Any]:
+    reasons = baseline.reasons.copy()
+    net = _projection_net(baseline, candidate_net_premium_cny, reasons)
+    stock_values = baseline.stock_values.copy()
+    stock_shares = baseline.stock_shares.copy()
+    unknown_stock_symbols: set[str] = set()
     for position in option_positions:
-        if not isinstance(position, Mapping):
-            reasons.append("assignment_row_invalid")
-            continue
-        account = _text(position.get("account")).lower()
-        if account not in selected_accounts or _text(position.get("status")).lower() != "open" or _text(position.get("side")).lower() != "short":
-            continue
-        option_type = _text(position.get("option_type")).lower()
-        if option_type not in {"put", "call"}:
-            continue
-        symbol = canonical_symbol(position.get("symbol"))
-        currency = normalize_currency(position.get("currency"))
-        broker = normalize_broker(position.get("broker")) or _text(position.get("broker"))
-        count, multiplier, strike = _integer(position.get("contracts_open")), _integer(position.get("multiplier")), _positive(position.get("strike"))
-        quote = quotes.get(symbol)
-        if explicit_rates:
-            native, error = _quote_native_value(quote, expected_currency=currency)
-            rate = Decimal(1) if currency == "CNY" else _positive(rates.get(f"{currency}CNY"))
-            spot = native * rate if native is not None and rate is not None else None
-        else:
-            native, spot, quoted_rate, error = _quote_values(quote, expected_currency=currency)
-            rate = Decimal(1) if currency == "CNY" else quoted_rate
-        if ((broker in {"富途", "长桥"} and (account, broker) not in direct_baselines)
-                or (broker not in {"富途", "长桥"} and (account, broker) not in cash_brokers)):
-            reasons.append(f"{account}/{broker}:terminal_baseline_missing")
-            if symbol:
-                unknown_stock_symbols.add(symbol)
-                stock_values.setdefault(symbol, _ZERO)
-        if position.get("state_warning"):
-            reasons.append(f"{symbol}:option_state_warning")
-        if position.get("lifecycle_state") == "conflict" or position.get("reason_state") == "conflict":
-            reasons.append(f"{symbol}:option_lifecycle_conflict")
-        for key in ("pending_close_contracts_by_lot", "reserved_contracts_by_lot"):
-            pending = position.get(key)
-            if isinstance(pending, Mapping) and any(_positive(value) is not None for value in pending.values()):
-                reasons.append(f"{symbol}:option_close_settlement_pending")
-        if not symbol or not currency or not broker or count is None or multiplier is None or strike is None or spot is None or rate is None or error:
-            reasons.append(f"{symbol or 'option'}:assignment_inputs_missing")
-            continue
-        delta_shares, delta_cash, delta_value = assignment_asset_movement(option_type=option_type, shares=contract_share_quantity(count, multiplier), strike=strike, spot_cny=spot)
-        net += delta_value + delta_cash * rate
-        stock_shares[symbol] = stock_shares.get(symbol, _ZERO) + delta_shares
-        stock_values[symbol] = stock_values.get(symbol, _ZERO) + delta_value
-    if unavailable or partial:
-        reasons.append("portfolio_evidence_incomplete")
-    complete = not reasons
+        symbol, unknown_stock, movement = _assignment_delta(baseline, position, reasons)
+        if unknown_stock and symbol:
+            unknown_stock_symbols.add(symbol)
+            stock_values.setdefault(symbol, _ZERO)
+        if movement is not None:
+            delta_net, delta_shares, delta_value = movement
+            net += delta_net
+            stock_shares[symbol] = stock_shares.get(symbol, _ZERO) + delta_shares
+            stock_values[symbol] = stock_values.get(symbol, _ZERO) + delta_value
+    complete = not reasons and not baseline.evidence_incomplete
     return {
         "basis": POSITION_SIZING_BASIS,
         "net_assets_cny": _money(net) if complete else None,
@@ -583,8 +656,99 @@ def project_non_option_assignment_assets(
             for code in sorted(stock_shares.keys() | unknown_stock_symbols)
         },
         "weight_of_net_assets_by_symbol": {code: _rate(value / net) if complete and net > 0 else None for code, value in stock_values.items()},
-        "unavailable_reasons": _dedupe_warnings(reasons + (["non_positive_net_assets"] if complete and net <= 0 else [])),
+        "unavailable_reasons": _projection_reasons(reasons, net, baseline),
     }
+
+
+def project_non_option_assignment_assets(
+    *, accounts: Sequence[str], portfolio_evidence: Mapping[str, Any],
+    option_positions: Sequence[Mapping[str, Any]], candidate_net_premium_cny: Any = 0,
+) -> dict[str, Any]:
+    """Signed non-option net assets before assignment fees, with frozen prices."""
+    baseline = _prepare_assignment_baseline(accounts=accounts, portfolio_evidence=portfolio_evidence)
+    return _project_assignment_assets(baseline, option_positions, candidate_net_premium_cny)
+
+
+@dataclass(frozen=True)
+class _SymbolAssignmentProjection:
+    baseline: _AssignmentBaseline
+    net: Decimal
+    stock_value: Decimal
+    reasons: tuple[str, ...]
+    net_deltas: tuple[Decimal, ...]
+    min_exponent: int
+    max_adjusted: int
+    carry_digits: int
+
+    @cached_property
+    def facts(self) -> tuple[str | None, str | None, list[str]]:
+        return self._facts(self.net, self.stock_value, [*self.baseline.reasons, *self.reasons])
+
+    def _facts(
+        self, net: Decimal, stock_value: Decimal, reasons: list[str],
+    ) -> tuple[str | None, str | None, list[str]]:
+        complete = not reasons and not self.baseline.evidence_incomplete
+        return (
+            _money(net) if complete else None,
+            _rate(stock_value / net) if complete and net > 0 else None,
+            _projection_reasons(reasons, net, self.baseline),
+        )
+
+    def with_candidate(
+        self, candidate: Mapping[str, Any], candidate_net_premium_cny: Any,
+    ) -> tuple[str | None, str | None, list[str]]:
+        reasons = self.baseline.reasons.copy()
+        premium = _decimal(candidate_net_premium_cny)
+        if premium is None:
+            reasons.append("candidate_net_premium_missing")
+            net = self.net
+        else:
+            # The original sum applies premium before the assignment deltas.
+            # Reordering is exact only if every intermediate sum fits the context.
+            context = getcontext()
+            lowest = min(self.min_exponent, premium.as_tuple().exponent)
+            highest = max(self.max_adjusted, premium.adjusted()) + self.carry_digits
+            if (lowest >= context.Emin and highest <= context.Emax
+                    and highest - lowest < context.prec and not context.clamp):
+                net = self.net + premium
+            else:
+                net = self.baseline.net + premium
+                for delta in self.net_deltas:
+                    net += delta
+        reasons.extend(self.reasons)
+        _, _, movement = _assignment_delta(self.baseline, candidate, reasons)
+        stock_value = self.stock_value
+        if movement is not None:
+            delta_net, _, delta_value = movement
+            net += delta_net
+            stock_value += delta_value
+        return self._facts(net, stock_value, reasons)
+
+
+def _prepare_symbol_assignment(
+    baseline: _AssignmentBaseline, symbol: str | None,
+    positions: Sequence[Mapping[str, Any]],
+) -> _SymbolAssignmentProjection:
+    net = baseline.net + _ZERO
+    stock_value = baseline.stock_values.get(symbol, _ZERO)
+    reasons: list[str] = []
+    deltas: list[Decimal] = []
+    for position in positions:
+        position_symbol, _, movement = _assignment_delta(baseline, position, reasons)
+        if movement is not None:
+            delta_net, _, delta_value = movement
+            net += delta_net
+            if position_symbol == symbol:
+                stock_value += delta_value
+            deltas.append(delta_net)
+    terms = (baseline.net, _ZERO, *deltas)
+    return _SymbolAssignmentProjection(
+        baseline, net, stock_value, tuple(reasons), tuple(deltas),
+        min(value.as_tuple().exponent for value in terms),
+        # Allow enough carry digits for the sum of all terms plus the candidate premium.
+        max(value.adjusted() for value in terms), len(str(len(terms) + 1)),
+    )
+
 
 
 def project_assignment_scenario(
@@ -706,7 +870,7 @@ def project_assignment_scenario(
                                        "quantity_decimal": quantity, "market_value_decimal": value})
     cash_buckets: dict[tuple[str, str, str], dict[str, Any]] = {}
     for row in cash_rows:
-        currency = normalize_currency(row.get("currency")) or _text(row.get("currency")).upper()
+        currency = normalize_scan_currency(row.get("currency")) or _text(row.get("currency")).upper()
         bucket_key = (row["account"], row["broker"], currency)
         bucket = cash_buckets.setdefault(
             bucket_key,
@@ -719,7 +883,7 @@ def project_assignment_scenario(
         else:
             bucket["opening_value_cny"] += value
     for row in capacity_cash_rows:
-        currency = normalize_currency(row.get("currency"))
+        currency = normalize_scan_currency(row.get("currency"))
         value = row["market_value_decimal"]
         if has_baseline(row["account"], row["broker"]):
             if value is None:
@@ -773,11 +937,11 @@ def project_assignment_scenario(
     capacity_fx_complete = True
     if isinstance(capacity_fx, Mapping):
         required_currencies = {
-            normalize_currency(row.get("currency"))
+            normalize_scan_currency(row.get("currency"))
             for row in capacity_cash_rows
             if has_baseline(row["account"], row["broker"]) and row["quantity_decimal"] != 0
         } | {
-            normalize_currency(row.get("currency"))
+            normalize_scan_currency(row.get("currency"))
             for row in selected_positions
             if has_baseline(_text(row.get("account")).lower(), normalize_broker(row.get("broker")))
         }
@@ -805,7 +969,7 @@ def project_assignment_scenario(
         contracts = _integer(option.get("contracts_open"))
         multiplier = _integer(option.get("multiplier"))
         strike = _positive(option.get("strike"))
-        currency = normalize_currency(option.get("currency"))
+        currency = normalize_scan_currency(option.get("currency"))
         expiration = _text(option.get("expiration_ymd") or option.get("expiration"))[:10]
         if (
             not symbol
@@ -1381,7 +1545,7 @@ def project_assignment_scenario(
                 })
     else:
         for quote in quotes.values():
-            currency = normalize_currency(quote.get("currency"))
+            currency = normalize_scan_currency(quote.get("currency"))
             rate_value = (
                 Decimal("1")
                 if currency == "CNY"

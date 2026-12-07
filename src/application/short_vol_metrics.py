@@ -317,6 +317,7 @@ def fetch_realized_volatility_snapshot(
             try:
                 future_rows = _provider_calendar_rows(gateway, market=market_code,
                     trading_year=trading_day.year, start=future_start, end=future_end,
+                    accepts_rows=lambda rows: bool(rows) and _future_calendar_agrees(rows, schedule),
                     facts_cache=facts_cache, cache_key="calendar_future", deadline=deadline, cancelled=cancelled)
             except Exception as exc:
                 check_fetch_control(deadline, cancelled)
@@ -509,7 +510,19 @@ def _rows(value: Any) -> list[dict[str, Any]]:
 
 def _provider_calendar_rows(gateway: Any, *, market: str, trading_year: int,
         start: date, end: date, facts_cache: dict[str, Any] | None, cache_key: str,
-        deadline: float | None, cancelled: Callable[[], bool] | None) -> list[dict[str, Any]]:
+        deadline: float | None, cancelled: Callable[[], bool] | None,
+        accepts_rows: Callable[[list[dict[str, Any]]], bool] | None = None,
+        _shared_read: bool = False,
+) -> list[dict[str, Any]]:
+    shared = facts_cache.get("shared_calendar") if facts_cache is not None else None
+    if shared is not None:
+        with shared["lock"]:
+            check_fetch_control(deadline, cancelled)
+            return _provider_calendar_rows(
+                gateway, market=market, trading_year=trading_year, start=start, end=end,
+                facts_cache=shared, cache_key=cache_key, deadline=deadline, cancelled=cancelled,
+                accepts_rows=accepts_rows, _shared_read=True,
+            )
     cached = facts_cache.get(cache_key) if facts_cache is not None else None
     if not isinstance(cached, dict) or cached.get("market") != market or cached.get("trading_year") != trading_year:
         cached = None
@@ -521,6 +534,7 @@ def _provider_calendar_rows(gateway: Any, *, market: str, trading_year: int,
             ranges.append((start, cached["start"] - timedelta(days=1)))
         if end > cached["end"]:
             ranges.append((cached["end"] + timedelta(days=1), end))
+    cacheable = True
     for query_start, query_end in ranges:
         check_fetch_control(deadline, cancelled)
         try:
@@ -538,9 +552,15 @@ def _provider_calendar_rows(gateway: Any, *, market: str, trading_year: int,
                 raise ValueError("future trading calendar rows are malformed")
             if any(not query_start.isoformat() <= _calendar_row_date(row) <= query_end.isoformat() for row in incoming):
                 raise ValueError("future trading calendar row is outside requested range")
+        if _shared_read:
+            from_day, to_day = query_start.isoformat(), query_end.isoformat()
+            observed = [row for row in incoming if from_day <= _calendar_row_date(row) <= to_day]
+            accepted = accepts_rows(observed) if accepts_rows is not None else bool(_trading_calendar_dates(observed))
+            if not accepted:
+                cacheable = False
         rows.extend(incoming)
-    if facts_cache is not None:
-        # Only raw OpenD rows enter the run cache; reviewed supplements are recomputed.
+    if facts_cache is not None and cacheable:
+        # A response must be usable before advertising coverage to other underliers.
         facts_cache[cache_key] = {"market": market, "trading_year": trading_year,
             "start": min(start, cached["start"]) if cached else start,
             "end": max(end, cached["end"]) if cached else end, "rows": rows}

@@ -1,10 +1,18 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from decimal import getcontext
 from typing import Any, Literal
 
-from domain.domain.symbol_identity import canonical_symbol, symbol_currency
-from domain.domain.portfolio_assignment_scenario import project_non_option_assignment_assets, select_assignment_positions
+from domain.domain.portfolio_assignment_scenario import (
+    _AssignmentBaseline,
+    _SymbolAssignmentProjection,
+    _prepare_assignment_baseline,
+    _prepare_symbol_assignment,
+    _project_assignment_assets,
+    _scan_symbol_identity,
+    select_assignment_positions,
+)
 
 
 ShortVolMode = Literal["put", "call"]
@@ -22,6 +30,34 @@ class ShortVolPortfolioContext:
     account: str | None = None
     portfolio_evidence: dict[str, Any] | None = None
     assignment_positions: tuple[dict[str, Any], ...] | None = None
+    _prepared: _PreparedPortfolioAssignments | None = field(default=None, init=False, repr=False, compare=False)
+
+
+def _decimal_settings() -> tuple:
+    context = getcontext()
+    return context.prec, context.rounding, context.Emin, context.Emax, context.clamp, tuple(context.traps.items())
+
+
+class _PreparedPortfolioAssignments:
+    """Memoize projections for the lifetime of a single candidate scan."""
+
+    def __init__(self, baseline: _AssignmentBaseline) -> None:
+        self.baseline = baseline
+        self.settings = _decimal_settings()
+        self.current = _project_assignment_assets(baseline, ())
+        self.by_symbol: dict[tuple[ShortVolMode, str | None], _SymbolAssignmentProjection] = {}
+
+    def existing(
+        self, risk_ctx: ShortVolPortfolioContext, mode: ShortVolMode, symbol: str | None,
+    ) -> _SymbolAssignmentProjection:
+        key = (mode, symbol)
+        if key not in self.by_symbol:
+            positions = select_assignment_positions(
+                risk_ctx.assignment_positions or (), accounts=[risk_ctx.account] if risk_ctx.account else [],
+                scenario=f"short_{mode}", symbol=symbol,
+            )
+            self.by_symbol[key] = _prepare_symbol_assignment(self.baseline, symbol, positions)
+        return self.by_symbol[key]
 
 
 def portfolio_concentration_fields(
@@ -32,18 +68,22 @@ def portfolio_concentration_fields(
 ) -> dict[str, Any]:
     """Project candidate concentration facts without imposing an opening gate."""
 
-    symbol = canonical_symbol(row.get("symbol"))
+    identity = _scan_symbol_identity(str(row.get("symbol") or "").strip())
+    symbol = identity.canonical if identity else None
     account = risk_ctx.account
     evidence = risk_ctx.portfolio_evidence or {}
     accounts = [account] if account else []
-    baseline = project_non_option_assignment_assets(accounts=accounts, portfolio_evidence=evidence, option_positions=[])
-    positions = select_assignment_positions(
-        risk_ctx.assignment_positions or (), accounts=accounts,
-        scenario=f"short_{mode}", symbol=symbol,
-    )
-    existing = project_non_option_assignment_assets(
-        accounts=accounts, portfolio_evidence=evidence, option_positions=positions
-    )
+    prepared = risk_ctx._prepared
+    if prepared is None or prepared.settings != _decimal_settings():
+        prepared = _PreparedPortfolioAssignments(
+            _prepare_assignment_baseline(accounts=accounts, portfolio_evidence=evidence),
+        )
+    baseline = prepared.current
+    existing = prepared.existing(risk_ctx, mode, symbol)
+    currency = row.get("currency") or row.get("option_ccy")
+    if not currency and symbol:
+        canonical_identity = _scan_symbol_identity(symbol)
+        currency = canonical_identity.currency if canonical_identity else None
     candidate = {
         "account": account,
         "broker": row.get("broker") or "富途",
@@ -54,26 +94,19 @@ def portfolio_concentration_fields(
         "contracts_open": 1,
         "multiplier": row.get("multiplier"),
         "strike": row.get("strike"),
-        "currency": row.get("currency") or row.get("option_ccy") or symbol_currency(symbol),
+        "currency": currency,
     }
-    after = project_non_option_assignment_assets(
-        accounts=accounts,
-        portfolio_evidence=evidence,
-        option_positions=[*positions, candidate],
-        candidate_net_premium_cny=row.get("net_income_cny"),
-    )
+    existing_nav, existing_rate, _ = existing.facts
+    after_nav, after_rate, reasons = existing.with_candidate(candidate, row.get("net_income_cny"))
     options_known = risk_ctx.assignment_positions is not None
 
-    def weight(result: dict[str, Any]) -> float | None:
-        if result.get("unavailable_reasons"):
-            return None
-        # A complete empty symbol position is a trusted zero.
-        return _float(result["weight_of_net_assets_by_symbol"].get(symbol, "0"))
-
-    current = weight(baseline) if symbol and account else None
-    existing_weight = weight(existing) if options_known and symbol and account else None
-    after_weight = weight(after) if options_known and symbol and account else None
-    reasons = list(after.get("unavailable_reasons") or [])
+    current = (
+        _float(baseline["weight_of_net_assets_by_symbol"].get(symbol, "0"))
+        if symbol and account and not baseline["unavailable_reasons"]
+        else None
+    )
+    existing_weight = _float(existing_rate) if options_known and symbol and account else None
+    after_weight = _float(after_rate) if options_known and symbol and account else None
     if not options_known:
         reasons.append("assignment_positions_unavailable")
     assignment = _first_float(row, "assignment_notional_cny", "cash_required_cny")
@@ -86,10 +119,10 @@ def portfolio_concentration_fields(
         "symbol_concentration_after_existing_assignments": existing_weight,
         "symbol_concentration_after": after_weight,
         "portfolio_nav_cny": nav,
-        "portfolio_nav_after_existing_assignments_cny": _float(existing.get("net_assets_cny"))
+        "portfolio_nav_after_existing_assignments_cny": _float(existing_nav)
         if options_known
         else None,
-        "portfolio_nav_after_candidate_assignment_cny": _float(after.get("net_assets_cny")) if options_known else None,
+        "portfolio_nav_after_candidate_assignment_cny": _float(after_nav) if options_known else None,
         "assignment_notional_cny": assignment,
         "covered_notional_cny": covered,
         "existing_stock_value_cny_symbol": _float(baseline.get("stock_value_cny_by_symbol", {}).get(symbol, "0"))

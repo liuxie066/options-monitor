@@ -515,7 +515,16 @@ def run_wheel_call_scan(
                 scopes.append({**base_scope, "status": "unavailable", "reason_code": "assigned_stock_lot_unavailable"})
                 continue
             batch = _batch_economics(raw_batch, stock)
-            evaluated: list[dict[str, Any]] = []
+            evaluated: list[tuple[dict[str, Any], dict[str, Any], int, int, dict[str, Any]]] = []
+
+            def evaluate_grant(candidate, multiplier, grant):
+                fee = _exit_fee_fact(
+                    stock=stock, candidate=candidate, shares=grant * multiplier,
+                    fee_context=fee_context,
+                )
+                return evaluate_wheel_call_candidate(batch, candidate, policy, fee, grant)
+
+
             unavailable_candidates: list[dict[str, Any]] = []
             data_unavailable = False
             for candidate in common_candidates_by_symbol.get(symbol, []):
@@ -529,22 +538,10 @@ def run_wheel_call_scan(
                     contracts = shares // multiplier
                 except (TypeError, ValueError, ZeroDivisionError):
                     contracts = 0
-                grant_evaluations: dict[str, dict[str, Any]] = {}
-                for grant in range(1, contracts + 1):
-                    fee = _exit_fee_fact(
-                        stock=stock,
-                        candidate=candidate,
-                        shares=grant * max(multiplier, 0),
-                        fee_context=fee_context,
-                    )
-                    grant_evaluations[str(grant)] = evaluate_wheel_call_candidate(
-                        batch,
-                        candidate,
-                        policy,
-                        fee,
-                        grant,
-                    )
-                item = dict(grant_evaluations.get(str(contracts), {}))
+                if contracts <= 0:
+                    continue
+                full_evaluation = evaluate_grant(candidate, multiplier, contracts)
+                item = dict(full_evaluation)
                 if item.get("wheel_candidate_status") == "data_unavailable":
                     data_unavailable = True
                     unavailable_candidates.append(item)
@@ -563,10 +560,17 @@ def run_wheel_call_scan(
                     }
                 )[:24]
                 item["rank_key"] = build_wheel_call_rank_key(item)
-                item["_grant_evaluations"] = grant_evaluations
-                evaluated.append(item)
-            evaluated.sort(key=lambda row: tuple((row.get("rank_key") or {}).get("sort_tuple") or ()))
-            raw_by_batch[lot_id] = evaluated
+                evaluated.append((item, candidate, multiplier, contracts, full_evaluation))
+            evaluated.sort(key=lambda entry: tuple((entry[0].get("rank_key") or {}).get("sort_tuple") or ()))
+            ranked = [entry[0] for entry in evaluated]
+            if evaluated:
+                top, candidate, multiplier, requested, full_evaluation = evaluated[0]
+                top["_grant_evaluations"] = {
+                    str(grant): evaluate_grant(candidate, multiplier, grant)
+                    for grant in range(1, requested)
+                }
+                top["_grant_evaluations"][str(requested)] = full_evaluation
+            raw_by_batch[lot_id] = ranked
             evidence = evidence_summary_from_decisions(
                 decisions=decisions_by_symbol.get(symbol, []),
                 accepted_count=len(common_candidates_by_symbol.get(symbol, [])),
@@ -580,7 +584,7 @@ def run_wheel_call_scan(
                 candidate_count=len(evaluated),
             )
             if evaluated:
-                top = evaluated[0]
+                top = ranked[0]
                 claims.append(
                     {
                         "claim_id": f"wheel:call:{wheel_branch_id}",
@@ -771,7 +775,16 @@ def run_wheel_put_scan(
                 requested_contracts = int(branch.get("remaining_contracts") or 0)
             except (TypeError, ValueError):
                 requested_contracts = 0
-            evaluated: list[dict[str, Any]] = []
+            evaluated: list[tuple[dict[str, Any], dict[str, Any], int, int, dict[str, Any]]] = []
+
+            def evaluate_grant(candidate, multiplier, grant):
+                fee = _assignment_fee_fact(
+                    branch=branch, candidate=candidate, shares=grant * multiplier,
+                    fee_context=fee_context,
+                )
+                return evaluate_wheel_put_candidate(branch, candidate, policy, fee, grant)
+
+
             unavailable_candidates: list[dict[str, Any]] = []
             data_unavailable = requested_contracts <= 0
             for candidate in common_candidates_by_symbol.get(symbol, []):
@@ -781,22 +794,10 @@ def run_wheel_put_scan(
                     multiplier = 0
                 available = (branch.get("coverage") or project_wheel_coverage(branch))["available_shares"]
                 requested_contracts = int(available) // multiplier if multiplier > 0 and available is not None else 0
-                grant_evaluations: dict[str, dict[str, Any]] = {}
-                for grant in range(1, requested_contracts + 1):
-                    fee = _assignment_fee_fact(
-                        branch=branch,
-                        candidate=candidate,
-                        shares=grant * max(multiplier, 0),
-                        fee_context=fee_context,
-                    )
-                    grant_evaluations[str(grant)] = evaluate_wheel_put_candidate(
-                        branch,
-                        candidate,
-                        policy,
-                        fee,
-                        grant,
-                    )
-                item = dict(grant_evaluations.get(str(requested_contracts), {}))
+                if requested_contracts <= 0:
+                    continue
+                full_evaluation = evaluate_grant(candidate, multiplier, requested_contracts)
+                item = dict(full_evaluation)
                 if item.get("wheel_candidate_status") == "data_unavailable":
                     data_unavailable = True
                     unavailable_candidates.append(item)
@@ -820,14 +821,17 @@ def run_wheel_put_scan(
                     }
                 )[:24]
                 item["rank_key"] = build_wheel_put_rank_key(item)
-                item["_grant_evaluations"] = grant_evaluations
-                evaluated.append(item)
-            evaluated.sort(
-                key=lambda row: tuple(
-                    (row.get("rank_key") or {}).get("sort_tuple") or ()
-                )
-            )
-            raw_by_branch[branch_id] = evaluated
+                evaluated.append((item, candidate, multiplier, requested_contracts, full_evaluation))
+            evaluated.sort(key=lambda entry: tuple((entry[0].get("rank_key") or {}).get("sort_tuple") or ()))
+            ranked = [entry[0] for entry in evaluated]
+            if evaluated:
+                top, candidate, multiplier, requested, full_evaluation = evaluated[0]
+                top["_grant_evaluations"] = {
+                    str(grant): evaluate_grant(candidate, multiplier, grant)
+                    for grant in range(1, requested)
+                }
+                top["_grant_evaluations"][str(requested)] = full_evaluation
+            raw_by_branch[branch_id] = ranked
             evidence = evidence_summary_from_decisions(
                 decisions=decisions_by_symbol.get(symbol, []),
                 accepted_count=len(common_candidates_by_symbol.get(symbol, [])),
@@ -841,7 +845,7 @@ def run_wheel_put_scan(
                 candidate_count=len(evaluated),
             )
             if evaluated:
-                top = evaluated[0]
+                top = ranked[0]
                 claims.append(
                     {
                         "claim_id": f"wheel:put:{branch_id}",

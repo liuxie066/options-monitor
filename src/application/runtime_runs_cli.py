@@ -36,9 +36,14 @@ def collect_runtime_runs(
     requested = bool(str(run_id or "").strip() or str(run_dir or "").strip())
     selected_dir = _selected_run_dir(root=root, base=base, run_id=run_id, run_dir=run_dir)
     all_dirs = _run_dirs(root)
-    runs = [_run_summary(path, base=base) for path in all_dirs]
-    if scanned_only:
-        runs = [item for item in runs if item.get("ran_scan") is True]
+    runs = []
+    for path in all_dirs:
+        item = _run_summary(path, base=base)
+        if scanned_only and item.get("ran_scan") is not True:
+            continue
+        runs.append(item)
+        if 0 < limit == len(runs):
+            break
 
     selected_run = None
     requested_found = None
@@ -47,7 +52,6 @@ def collect_runtime_runs(
         requested_found = selected_dir is not None and selected_dir.exists() and selected_dir.is_dir()
         selected_run = _run_summary(selected_dir, base=base) if requested_found and selected_dir is not None else None
 
-    returned = runs if limit <= 0 else runs[: max(limit, 0)]
     ok = not requested or bool(requested_found)
     return {
         "schema_version": SCHEMA_VERSION,
@@ -57,14 +61,14 @@ def collect_runtime_runs(
             "ok": ok,
             "runs_root_exists": root.exists() and root.is_dir(),
             "total_count": len(all_dirs),
-            "returned_count": len(returned),
+            "returned_count": len(runs),
             "limit": limit,
             "scanned_only": scanned_only,
             "requested": requested,
             "requested_value": requested_value,
             "requested_found": requested_found,
         },
-        "runs": returned,
+        "runs": runs,
         "selected_run": selected_run,
     }
 

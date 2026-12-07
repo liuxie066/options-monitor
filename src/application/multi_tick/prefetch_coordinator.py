@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 import time
 from typing import Any, Callable
@@ -299,6 +300,11 @@ class PrefetchCoordinator:
         return payload
 
     def run(self) -> PrefetchCoordinatorResult:
+        return self._run_with_executor()
+
+    def _run_with_executor(
+        self, executor: ThreadPoolExecutor | None = None,
+    ) -> PrefetchCoordinatorResult:
         result = PrefetchCoordinatorResult(
             fail_budget_consecutive=self._fail_budget_consecutive,
             fail_budget_total=self._fail_budget_total,
@@ -312,7 +318,11 @@ class PrefetchCoordinator:
         def budget_exceeded() -> bool:
             return (fail_consecutive >= self._fail_budget_consecutive) or (fail_total >= self._fail_budget_total)
 
-        with ThreadPoolExecutor(max_workers=self._max_workers) as executor:
+        executor_scope = (
+            ThreadPoolExecutor(max_workers=self._max_workers)
+            if executor is None else nullcontext(executor)
+        )
+        with executor_scope as executor:
             futures: dict[Any, dict[str, Any]] = {}
 
             def submit_next() -> bool:

@@ -2,9 +2,10 @@ from __future__ import annotations
 
 import base64
 import binascii
-import csv
+from collections import OrderedDict
 from contextlib import contextmanager
 from contextvars import ContextVar
+import csv
 from datetime import datetime, timezone
 from functools import partial
 import gzip
@@ -15,6 +16,7 @@ import math
 import os
 from pathlib import Path, PurePosixPath
 import stat
+from threading import Lock
 from typing import Any, Iterator, Mapping, Sequence
 from uuid import uuid4
 
@@ -173,15 +175,50 @@ def _canonical_scan_blob_bytes_unchecked(payload: Mapping[str, Any]) -> bytes:
     ).encode("utf-8")
 
 
-_VERIFIED_PROJECTIONS: ContextVar[dict[str, tuple[bytes, bytes]] | None] = ContextVar(
+_MAX_VERIFIED_PROJECTION_BYTES = 64 * 1024 * 1024
+_MAX_VERIFIED_PROJECTION_ENTRIES = 128
+
+
+class _VerifiedProjectionCache:
+    def __init__(self) -> None:
+        self._entries: OrderedDict[str, tuple[bytes, bytes]] = OrderedDict()
+        self._size = 0
+        self._lock = Lock()
+
+    def get(self, digest: str) -> tuple[bytes, bytes] | None:
+        with self._lock:
+            entry = self._entries.get(digest)
+            if entry is not None:
+                self._entries.move_to_end(digest)
+            return entry
+
+    def store(self, digest: str, csv_bytes: bytes, raw_bytes: bytes) -> None:
+        size = len(csv_bytes) + len(raw_bytes)
+        if size > _MAX_VERIFIED_PROJECTION_BYTES:
+            return
+        with self._lock:
+            if digest in self._entries:
+                self._entries.move_to_end(digest)
+                return
+            while (
+                len(self._entries) >= _MAX_VERIFIED_PROJECTION_ENTRIES
+                or self._size + size > _MAX_VERIFIED_PROJECTION_BYTES
+            ):
+                _, (evicted_csv, evicted_raw) = self._entries.popitem(last=False)
+                self._size -= len(evicted_csv) + len(evicted_raw)
+            self._entries[digest] = (csv_bytes, raw_bytes)
+            self._size += size
+
+
+_VERIFIED_PROJECTIONS: ContextVar[_VerifiedProjectionCache | None] = ContextVar(
     "verified_scan_blob_projections", default=None,
 )
 
 
 @contextmanager
 def scan_blob_read_scope() -> Iterator[None]:
-    """Keep small, verified immutable projections during one tick."""
-    token = _VERIFIED_PROJECTIONS.set({})
+    """Reuse verified immutable projections within a bounded cache for one tick."""
+    token = _VERIFIED_PROJECTIONS.set(_VerifiedProjectionCache())
     try:
         yield
     finally:
@@ -234,8 +271,8 @@ def load_required_data_scan_blob(
         validated, csv_bytes, raw_bytes = _validate_required_data_scan_blob_payload(payload)
         if _canonical_scan_blob_bytes_unchecked(validated) != canonical:
             raise RequiredDataBlobError("required-data blob bytes are not canonical")
-        if projections is not None and len(projections) < 8 and len(csv_bytes) + len(raw_bytes) <= 1024 * 1024:
-            projections[digest] = (csv_bytes, raw_bytes)
+        if projections is not None:
+            projections.store(digest, csv_bytes, raw_bytes)
     else:
         # These exact bytes were canonical on the first read. Each caller owns
         # its decoded payload, and reopening and hashing still detects replacement.

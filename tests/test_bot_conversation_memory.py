@@ -609,7 +609,7 @@ def test_cancel_survives_short_schema_writer_contention(tmp_path, monkeypatch) -
 
     def traced_connect(**kwargs):
         conn = connect(**kwargs)
-        conn.set_trace_callback(lambda sql: reached_write.set() if "UPDATE bot_reply_outbox" in sql else None)
+        conn.set_trace_callback(lambda sql: reached_write.set() if sql == "BEGIN IMMEDIATE" else None)
         return conn
 
     monkeypatch.setattr(store, "_connect", traced_connect)

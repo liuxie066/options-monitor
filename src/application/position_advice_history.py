@@ -15,33 +15,70 @@ def find_position_reference(
     position: Mapping[str, Any], *, report_paths: list[Path], provider: str,
     now_utc: Any,
 ) -> dict[str, Any] | None:
-    candidates: list[tuple[Any, dict[str, Any]]] = []
-    for path in report_paths:
-        snapshot = read_close_advice_report_snapshot(
-            csv_path=path, account=str(position["account"]), expected_quote_mode="frozen_snapshot",
-        )
-        if not snapshot["validation"].get("ok"):
+    return find_position_references(
+        [position], report_paths=report_paths, provider=provider, now_utc=now_utc,
+    )[0]
+
+
+def find_position_references(
+    positions: list[Mapping[str, Any]], *, report_paths: list[Path], provider: str,
+    now_utc: Any,
+) -> list[dict[str, Any] | None]:
+    """Read each sealed account report once and return references in input order."""
+    results: list[dict[str, Any] | None] = [None] * len(positions)
+    if not positions or not report_paths:
+        return results
+
+    requests_by_account: dict[str, set[tuple[str, bool, Any]]] = {}
+    requests = {}
+    for index, position in enumerate(positions):
+        manual = position.get("input_source") == "user_provided"
+        manual_time = aware_time(position.get("input_as_of_utc")) if manual else None
+        if manual and manual_time is None:
             continue
-        rows = csv.DictReader(StringIO(snapshot["csv_bytes"].decode("utf-8")))
-        for row in rows:
-            observed = aware_time(row.get("assessment_as_of_utc"))
-            if observed is None or observed > now_utc or row.get("assessment_mode") != "current" or str(row.get("current_actionable")).lower() != "true":
+        account = position["account"]
+        lot = None if manual else position.get("lot_id") or position.get("record_id")
+        key = (position_economics_sha256(position), manual, lot)
+        requests[index] = (account, key, manual_time)
+        requests_by_account.setdefault(account, set()).add(key)
+
+    best = {}
+    for account, requested_keys in requests_by_account.items():
+        for path in dict.fromkeys(report_paths):
+            snapshot = read_close_advice_report_snapshot(
+                csv_path=path, account=str(account), expected_quote_mode="frozen_snapshot",
+            )
+            if not snapshot["validation"].get("ok"):
                 continue
-            if row.get("policy_version") != STRICT_CLOSE_POLICY_VERSION or row.get("market_data_provider") != provider or row.get("account") != position["account"]:
-                continue
-            if row.get("position_economics_sha256") != position_economics_sha256(position):
-                continue
-            if position.get("input_source") != "user_provided" and row.get("position_lot_id") != (position.get("lot_id") or position.get("record_id")):
-                continue
-            manual_time = aware_time(position.get("input_as_of_utc"))
-            if position.get("input_source") == "user_provided" and (manual_time is None or manual_time > observed):
-                continue
-            if row.get("recommendation_state") not in {"hold", "close"} or row.get("evaluation_status") != "priced" or row.get("decision_evidence_status") != "complete" or not has_complete_close_metrics(row):
-                continue
-            candidates.append((observed, {**row, "reference_report_path": str(path), "reference_run_id": snapshot["validation"].get("run_id")}))
-    if not candidates:
-        return None
-    _observed, reference = max(candidates, key=lambda item: item[0])
+            rows = csv.DictReader(StringIO(snapshot["csv_bytes"].decode("utf-8")))
+            for row in rows:
+                digest = row.get("position_economics_sha256")
+                keys = ((digest, True, None), (digest, False, row.get("position_lot_id")))
+                matching_keys = [key for key in keys if key in requested_keys]
+                if not matching_keys or row.get("policy_version") != STRICT_CLOSE_POLICY_VERSION or row.get("market_data_provider") != provider or row.get("account") != account:
+                    continue
+                observed = aware_time(row.get("assessment_as_of_utc"))
+                if observed is None or observed > now_utc or row.get("assessment_mode") != "current" or str(row.get("current_actionable")).lower() != "true":
+                    continue
+                if row.get("recommendation_state") not in {"hold", "close"} or row.get("evaluation_status") != "priced" or row.get("decision_evidence_status") != "complete" or not has_complete_close_metrics(row):
+                    continue
+                for key in matching_keys:
+                    index_key = (account, key)
+                    # max() retains the first encountered row on equal timestamps.
+                    if index_key not in best or observed > best[index_key][0]:
+                        best[index_key] = (observed, {
+                            **row, "reference_report_path": str(path),
+                            "reference_run_id": snapshot["validation"].get("run_id"),
+                        })
+
+    for index, (account, key, manual_time) in requests.items():
+        match = best.get((account, key))
+        if match is not None and (manual_time is None or manual_time <= match[0]):
+            results[index] = _position_reference(positions[index], match[1])
+    return results
+
+
+def _position_reference(position: Mapping[str, Any], reference: dict[str, Any]) -> dict[str, Any]:
     return {
         **reference,
         "input_source": position.get("input_source", "ledger"),

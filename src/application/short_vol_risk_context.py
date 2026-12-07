@@ -1,12 +1,13 @@
 from __future__ import annotations
 
+from numbers import Real
 from typing import Any
 
 import pandas as pd
 
 from domain.domain.cash_secured_utils import cash_secured_unavailable_for_cash_snapshot, normalize_cash_secured_total_by_ccy
-from domain.domain.short_vol_assessment import ShortVolPortfolioContext
-from domain.domain.portfolio_assignment_scenario import project_non_option_assignment_assets
+from domain.domain.short_vol_assessment import ShortVolPortfolioContext, _PreparedPortfolioAssignments
+from domain.domain.portfolio_assignment_scenario import _prepare_assignment_baseline
 from src.application.portfolio_context_service import cash_snapshot_is_usable
 from domain.domain.symbol_identity import canonical_symbol
 from domain.domain.currency_conversion import amount_to_cny, enrich_short_vol_contract_cny_fields
@@ -22,7 +23,9 @@ def build_portfolio_risk_context(
     *,
     portfolio_ctx: dict[str, Any] | None,
     exchange_rate_converter: CurrencyConverter,
+    prepare_for_candidates: bool = False,
 ) -> PortfolioRiskContext:
+    """Build risk facts and optionally reuse them for a scan over fixed evidence."""
     context = portfolio_ctx if isinstance(portfolio_ctx, dict) else {}
     evidence = context.get("position_sizing_evidence")
     option_ctx = context.get("option_ctx") if isinstance(context.get("option_ctx"), dict) else {}
@@ -41,9 +44,10 @@ def build_portfolio_risk_context(
         portfolio_ctx=context,
         exchange_rate_converter=exchange_rate_converter,
     )
-    baseline = project_non_option_assignment_assets(
-        accounts=[account] if account else [], portfolio_evidence=evidence or {}, option_positions=[]
-    )
+    prepared = _PreparedPortfolioAssignments(_prepare_assignment_baseline(
+        accounts=[account] if account else [], portfolio_evidence=evidence or {},
+    ))
+    baseline = prepared.current
     if not isinstance(evidence, dict):
         reasons.append("position_sizing_evidence_missing")
         if not cash_snapshot_is_usable(context):
@@ -53,7 +57,7 @@ def build_portfolio_risk_context(
             reasons.append("broker_positions_unavailable")
     else:
         reasons.extend(baseline.get("unavailable_reasons") or [])
-    return PortfolioRiskContext(
+    risk_ctx = PortfolioRiskContext(
         nav_cny=_float(baseline.get("net_assets_cny")),
         stock_value_cny_by_symbol={
             code: _float(value)
@@ -72,6 +76,25 @@ def build_portfolio_risk_context(
             if isinstance(quote, dict) and quote.get("valuation_quality") == "closed_market_carried"
         ) if isinstance(evidence, dict) else (),
     )
+    if prepare_for_candidates:
+        object.__setattr__(risk_ctx, "_prepared", prepared)
+    return risk_ctx
+
+
+def underwriting_result_frame(
+    source: pd.DataFrame, rows: list[dict[str, Any]],
+) -> pd.DataFrame:
+    """Keep scan columns in their original order and preserve enrichment dtypes."""
+    out = pd.DataFrame(rows, index=source.index)
+    for key in out.columns.difference(source.columns, sort=False):
+        first = next(row[key] for row in rows if key in row)
+        if isinstance(first, str):
+            continue
+        # Scalar assignment into a new column starts with missing values.
+        # Pandas therefore starts numeric columns as floats and booleans as objects.
+        dtype = "float64" if isinstance(first, Real) and not isinstance(first, bool) else object
+        out[key] = pd.Series([row.get(key, float("nan")) for row in rows], index=out.index, dtype=dtype)
+    return out
 
 
 def _short_put_assignment_from_option_ctx(

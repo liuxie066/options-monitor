@@ -81,7 +81,7 @@ def unavailable_evidence(now: datetime, reason: str) -> dict[str, Any]:
             "errors": [{"reason": reason}], "excluded_runs": 0}
 
 
-def _snapshot_sealed_at(path: Path) -> Any:
+def _snapshot_tail(path: Path) -> bytes:
     # Canonical snapshots put this root field after the large candidate/scope
     # arrays. Decode the suffix as an object: a nested match has unmatched outer
     # closings and fails. This selects the week only; admission still uses the
@@ -89,14 +89,23 @@ def _snapshot_sealed_at(path: Path) -> Any:
     with path.open("rb") as stream:
         stream.seek(0, 2)
         stream.seek(max(0, stream.tell() - 65536))
-        tail = stream.read()
-    offset = tail.rfind(b'"sealed_at_utc":')
+        return stream.read()
+
+
+def _snapshot_suffix(tail: bytes, key: str) -> dict[str, Any]:
+    offset = tail.rfind(json.dumps(key).encode() + b":")
     if offset >= 0:
         try:
-            suffix = json.loads(b"{" + tail[offset:])
-            return suffix["sealed_at_utc"]
-        except (ValueError, KeyError):
+            return json.loads(b"{" + tail[offset:])
+        except ValueError:
             pass
+    return {}
+
+
+def _snapshot_sealed_at(path: Path) -> Any:
+    suffix = _snapshot_suffix(_snapshot_tail(path), "sealed_at_utc")
+    if "sealed_at_utc" in suffix:
+        return suffix["sealed_at_utc"]
     # Unusual key order/format or a large trailing field retains the old reader.
     return json.loads(path.read_text(encoding="utf-8")).get("sealed_at_utc")
 
@@ -117,12 +126,22 @@ def collect_candidate_evidence(runtime_root: str | Path, now: datetime) -> dict[
         relative = path.relative_to(root).as_posix()
         try:
             # Select by the snapshot's seal, never its directory name or mtime.
-            sealed = _timestamp(_snapshot_sealed_at(path))
+            tail = _snapshot_tail(path)
+            envelope = _snapshot_suffix(tail, "scan_mode")
+            if "sealed_at_utc" not in envelope:
+                envelope = _snapshot_suffix(tail, "sealed_at_utc")
+            full_envelope = None
+            if "sealed_at_utc" not in envelope:
+                full_envelope = json.loads(path.read_text(encoding="utf-8"))
+                envelope = full_envelope
+            sealed = _timestamp(envelope.get("sealed_at_utc"))
             if sealed > now.astimezone(timezone.utc):
                 raise ValueError("snapshot seal is in the future")
             if not start <= sealed < end:
                 continue
-            envelope = json.loads(path.read_text(encoding="utf-8"))
+            if envelope.get("scan_mode") != "standard" or envelope.get("strike_boundary_reason_codes_version") is None:
+                envelope = (full_envelope if full_envelope is not None
+                            else json.loads(path.read_text(encoding="utf-8")))
             if _timestamp(envelope.get("sealed_at_utc")) != sealed:
                 raise ValueError("snapshot envelope changed during collection")
             if envelope.get("scan_mode") == "experience":

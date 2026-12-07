@@ -16,6 +16,8 @@ from domain.domain.fetch_source import normalize_fetch_source
 from src.application.opend_symbol_outputs import (
     REQUIRED_DATA_COLUMNS,
     REQUIRED_DATA_QUOTE_SNAPSHOT_SCHEMA,
+    _load_seal_scan_blob,
+    _seal_blob_read_scope,
     resolve_exact_fresh_required_data_quote_receipt,
     validate_required_data_quote_projection,
     validate_required_data_quote_candidate,
@@ -183,6 +185,7 @@ class FrozenRequiredDataBatch:
         )
 
 
+@_seal_blob_read_scope()
 def seal_required_data_snapshot(
     *,
     manifest_path: Path,
@@ -1533,9 +1536,10 @@ def _load_bundle_scan_data(
     validated_ref = validate_required_data_scan_blob_ref(bundle_ref)
     if validate_required_data_scan_blob_ref(expected_scan_blob_ref) != validated_ref:
         raise SourceReceiptError("manifest canonical blob ref mismatch")
-    loaded = load_required_data_scan_blob(
+    loaded = _load_seal_scan_blob(
         runtime_root=_runtime_root_from_required_data_root(root, run_id),
         blob_ref=validated_ref,
+        load=load_required_data_scan_blob,
     )
     raw_bytes = loaded["raw_json_bytes"]
     csv_bytes = loaded["required_data_csv_bytes"]

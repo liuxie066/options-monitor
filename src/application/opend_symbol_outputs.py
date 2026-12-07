@@ -2,14 +2,17 @@ from __future__ import annotations
 
 import base64
 import binascii
-from collections import Counter
+from collections import Counter, OrderedDict
+from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import date, datetime, timedelta, timezone
 import io
 import json
 import math
 from numbers import Number
+import os
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Callable, Iterator, Mapping
 
 import pandas as pd
 
@@ -25,10 +28,13 @@ from src.application.required_data_plan_identity import (
 )
 from src.application.required_data_blobs import (
     RequiredDataBlobError,
+    _open_blob_for_read,
+    _runtime_root,
     load_required_data_scan_blob,
     publish_required_data_scan_blob,
     required_data_shadow_base64_matches,
     required_data_shadow_file_matches,
+    validate_required_data_scan_blob_ref,
 )
 from src.application.source_receipts import (
     SourceReceiptError,
@@ -48,6 +54,70 @@ from src.application.close_advice_quote_cache import (
 
 
 REQUIRED_DATA_QUOTE_SNAPSHOT_SCHEMA = "required_data_quote_snapshot.v2"
+_SEAL_BLOB_CACHE_BYTES = 32 * 1024 * 1024
+_SEAL_BLOB_CACHE_ENTRIES = 128
+
+
+class _SealBlobReads:
+    def __init__(self) -> None:
+        self.entries: OrderedDict[tuple, tuple[int, dict[str, Any]]] = OrderedDict()
+        self.size = 0
+
+    def store(self, key: tuple, size: int, loaded: dict[str, Any]) -> None:
+        if size > _SEAL_BLOB_CACHE_BYTES:
+            return
+        while len(self.entries) >= _SEAL_BLOB_CACHE_ENTRIES or self.size + size > _SEAL_BLOB_CACHE_BYTES:
+            _, (old_size, _) = self.entries.popitem(last=False)
+            self.size -= old_size
+        self.entries[key] = (size, loaded)
+        self.size += size
+
+
+_SEAL_BLOB_READS: ContextVar[_SealBlobReads | None] = ContextVar("seal_blob_reads", default=None)
+
+
+@contextmanager
+def _seal_blob_read_scope() -> Iterator[None]:
+    token = _SEAL_BLOB_READS.set(_SealBlobReads())
+    try:
+        yield
+    finally:
+        _SEAL_BLOB_READS.reset(token)
+
+
+def _seal_blob_identity(root: Path, ref: Mapping[str, Any]) -> tuple[int, ...]:
+    fd = _open_blob_for_read(runtime_root=root, ref=ref)
+    try:
+        stat = os.fstat(fd)
+        return (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+    finally:
+        os.close(fd)
+
+
+def _load_seal_scan_blob(
+    *, runtime_root: Path, blob_ref: Mapping[str, Any], load: Callable[..., dict[str, Any]],
+) -> dict[str, Any]:
+    scope = _SEAL_BLOB_READS.get()
+    if scope is None:
+        return load(runtime_root=runtime_root, blob_ref=blob_ref)
+    root = _runtime_root(runtime_root)
+    ref = validate_required_data_scan_blob_ref(blob_ref)
+    identity = _seal_blob_identity(root, ref)
+    key = (root, canonical_sha256(ref), identity)
+    cached = scope.entries.get(key)
+    if cached is not None:
+        # Each seal opens the verified path again. Any rewritten or replaced
+        # file has a new identity and takes the full blob validation path.
+        scope.entries.move_to_end(key)
+        return cached[1]
+    loaded = load(runtime_root=root, blob_ref=ref)
+    if _seal_blob_identity(root, ref) != identity:
+        raise RequiredDataBlobError("required-data blob changed during seal")
+    size = len(loaded["canonical_bytes"]) + len(loaded["raw_json_bytes"]) + len(loaded["required_data_csv_bytes"])
+    scope.store(key, size, loaded)
+    return loaded
+
+
 SUCCESS_EMPTY_REASON_CODES = frozenset(
     {"no_expirations", "no_contract_rows", "no_feasible_strikes"}
 )
@@ -2201,18 +2271,13 @@ def _same_run_symbol_receipt_paths(
     producer_run_id: str,
     symbol: str,
 ) -> list[Path]:
-    run_key = canonical_sha256({"producer_run_id": producer_run_id})
+    return sorted(_quote_receipt_symbol_root(root, producer_run_id, symbol).glob("*/receipt.json"))
+
+
+def _quote_receipt_symbol_root(root: Path, run_id: str, symbol: str) -> Path:
+    run_key = canonical_sha256({"producer_run_id": run_id})
     symbol_key = canonical_sha256({"symbol": symbol})
-    receipt_root = (
-        root
-        / "source_receipts"
-        / "quotes"
-        / run_key
-        / symbol_key
-    )
-    if not receipt_root.exists():
-        return []
-    return sorted(receipt_root.glob("*/receipt.json"))
+    return root / "source_receipts" / "quotes" / run_key / symbol_key
 
 
 def find_fresh_required_data_quote_receipts(
@@ -2407,7 +2472,14 @@ def resolve_exact_fresh_required_data_quote_receipt(
         else None
     )
     matches: list[tuple[datetime, dict[str, Any]]] = []
-    for receipt_path in receipt_root.glob("*/*/*/receipt.json"):
+    receipt_paths = (
+        _same_run_symbol_receipt_paths(
+            root=root, producer_run_id=str(expected_producer_run_id).strip(), symbol=symbol_norm,
+        )
+        if expected_producer_run_id is not None
+        else receipt_root.glob("*/*/*/receipt.json")
+    )
+    for receipt_path in receipt_paths:
         try:
             receipt_relpath = receipt_path.relative_to(root).as_posix()
             validated_receipt_path = safe_existing_relative_path(
@@ -2486,9 +2558,10 @@ def resolve_exact_fresh_required_data_quote_receipt(
                 if runtime_root is None or not isinstance(scan_blob_ref, Mapping):
                     return None
                 try:
-                    loaded = load_required_data_scan_blob(
+                    loaded = _load_seal_scan_blob(
                         runtime_root=Path(runtime_root),
                         blob_ref=scan_blob_ref,
+                        load=load_required_data_scan_blob,
                     )
                 except RequiredDataBlobError:
                     return None

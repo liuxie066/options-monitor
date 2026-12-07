@@ -7,8 +7,10 @@ from __future__ import annotations
 
 from copy import deepcopy
 from dataclasses import asdict, dataclass
+from functools import lru_cache
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import time
@@ -71,14 +73,39 @@ def _path(base: Path, fanout_id: str) -> Path:
     return Path(base) / "output_shared/state/notification_fanout" / fanout_id[3:19] / (fanout_id + ".json")
 
 
-def _read(path: Path) -> dict[str, Any] | None:
-    if not path.exists():
-        return None
-    state = json.loads(path.read_text(encoding="utf-8"))
+def _stat_identity(info: os.stat_result) -> tuple[int, int, int, int, int]:
+    return info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns, info.st_size
+
+
+class _FanoutFileChanged(Exception):
+    pass
+
+
+def _read(path: Path, *, mutable: bool = True) -> dict[str, Any] | None:
+    while True:
+        try:
+            identity = _stat_identity(path.stat())
+            state = _read_validated(path.resolve(), path.stem, identity)
+        except FileNotFoundError:
+            return None
+        except _FanoutFileChanged:
+            continue
+        return deepcopy(state) if mutable else state
+
+
+@lru_cache(maxsize=256)
+def _read_validated(path: Path, fanout_id: str, identity: tuple[int, int, int, int, int]) -> dict[str, Any]:
+    with path.open("r", encoding="utf-8") as stream:
+        if _stat_identity(os.fstat(stream.fileno())) != identity:
+            raise _FanoutFileChanged
+        encoded = stream.read()
+        if _stat_identity(os.fstat(stream.fileno())) != identity:
+            raise _FanoutFileChanged
+    state = json.loads(encoded)
     if (not isinstance(state, dict) or state.get("schema_version") != SCHEMA_VERSION
             or not isinstance(state.get("plan"), dict) or not isinstance(state.get("children"), list)
             or state.get("plan_sha256") != _hash(state["plan"])
-            or state.get("fanout_id") != path.stem):
+            or state.get("fanout_id") != fanout_id):
         raise ValueError("notification fanout state is invalid")
     plan = state["plan"]
     if notification_fanout_id(account=plan["account"], logical_key=plan["logical_key"]) != state["fanout_id"]:
@@ -162,7 +189,7 @@ def prepare_notification_fanout(
     plan = json.loads(json.dumps(plan, ensure_ascii=False, allow_nan=False))
     path = _path(base, fanout_id)
     with exclusive_lock(path.with_suffix(".lock")):
-        previous = _read(path)
+        previous = _read(path, mutable=False)
         if previous is not None:
             if previous["plan_sha256"] != _hash(plan):
                 raise ValueError("notification fanout frozen plan changed")
@@ -183,7 +210,7 @@ def prepare_notification_fanout(
 
 
 def read_notification_fanout(*, base: Path, fanout_id: str) -> FanoutSnapshot | None:
-    state = _read(_path(base, fanout_id))
+    state = _read(_path(base, fanout_id), mutable=False)
     return _snapshot(state) if state is not None else None
 
 
@@ -201,7 +228,7 @@ def list_notification_fanouts(
     directory = Path(base) / "output_shared/state/notification_fanout" / _hash(str(account).strip().lower())[:16]
     snapshots = []
     for path in sorted(directory.glob("nf_*.json")):
-        state = _read(path)
+        state = _read(path, mutable=False)
         if state is None:
             continue
         if state["plan"]["account"] != str(account).strip().lower():

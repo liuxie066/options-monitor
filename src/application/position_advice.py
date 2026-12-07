@@ -23,7 +23,7 @@ from src.application.account_config import build_account_runtime_config, resolve
 from src.application.close_advice_report_manifest import read_close_advice_report_snapshot, normalize_close_advice_report_value
 from src.application.config_sections import resolve_watchlist_config, set_watchlist_config
 from src.application.market_data_provider import resolve_market_data_provider
-from src.application.position_advice_history import find_position_reference, reference_report_paths
+from src.application.position_advice_history import find_position_references, reference_report_paths
 from src.application.position_advice_inputs import (
     MAX_ADVICE_POSITIONS, advice_position_key, normalize_manual_positions, select_ledger_positions,
     read_advice_holdings as _read_holdings,
@@ -254,19 +254,30 @@ def evaluate_position_advice(
         current_rows, evidence = _run_current_assessment(config=cfg, account=account, positions=active_positions, records=selected_records, manual=manual, workspace=workspace, repo_root=base_dir, run_id=run_id, now_utc=instant)
     by_identity = {advice_position_key({**row, "lot_id": row.get("position_lot_id")}): row for row in current_rows}
     provider = resolve_market_data_provider(cfg).name
-    references = reference_report_paths(runtime_root, account=account)
+    assessed_rows = [by_identity.get(advice_position_key(pos)) for pos in positions]
+    reference_indices: list[int] = []
+    for index, (pos, row) in enumerate(zip(positions, assessed_rows)):
+        if row is not None or sessions.get(pos["symbol"]) not in _CLOSED_STATES:
+            continue
+        day = expiration_market_date(instant, symbol_market(pos["symbol"]))
+        try:
+            lifecycle_active = date.fromisoformat(pos.get("expiration_ymd") or pos.get("expiration")) > day
+        except (ValueError, TypeError):
+            lifecycle_active = False
+        if lifecycle_active:
+            reference_indices.append(index)
+    if reference_indices:
+        references = find_position_references(
+            [positions[index] for index in reference_indices],
+            report_paths=reference_report_paths(runtime_root, account=account),
+            provider=provider, now_utc=instant,
+        )
+        for index, reference in zip(reference_indices, references):
+            assessed_rows[index] = reference
+
     rows: list[dict[str, Any]] = []
-    for pos in positions:
-        row = by_identity.get(advice_position_key(pos))
+    for pos, row in zip(positions, assessed_rows):
         session = sessions.get(pos["symbol"], "UNKNOWN")
-        if row is None and session in _CLOSED_STATES:
-            day = expiration_market_date(instant, symbol_market(pos["symbol"]))
-            try:
-                lifecycle_active = date.fromisoformat(pos.get("expiration_ymd") or pos.get("expiration")) > day
-            except (ValueError, TypeError):
-                lifecycle_active = False
-            if lifecycle_active:
-                row = find_position_reference(pos, report_paths=references, provider=provider, now_utc=instant)
         if row is None:
             row = _unavailable(
                 pos,

@@ -4,6 +4,7 @@ import math
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import date
+from itertools import repeat
 from pathlib import Path
 from typing import Any
 
@@ -174,6 +175,10 @@ def _evaluate_required_data_rows(
         return "internal_contract_error", False
     active_request_count = 0
     any_rows = False
+    empty_frame = df.iloc[:0]
+    rows_by_side: dict[str, pd.DataFrame] = {}
+    expiration_rows_by_side: dict[str, dict[str, pd.DataFrame]] = {}
+    code_positions: dict[str, int] | None = None
     for request_index, raw_request in enumerate(merged_requests):
         if not isinstance(raw_request, Mapping):
             return "internal_contract_error", False
@@ -292,9 +297,11 @@ def _evaluate_required_data_rows(
             if effective_bounds is None:
                 return "internal_contract_error", False
             effective_min, effective_max = effective_bounds
-            side_df = _filter_option_type(df, option_type)
-            if not side_df.empty and "expiration" not in side_df.columns:
-                return "invalid_row_identity", False
+            if option_type not in rows_by_side:
+                side_df = _filter_option_type(df, option_type)
+                if not side_df.empty and "expiration" not in side_df.columns:
+                    return "invalid_row_identity", False
+                rows_by_side[option_type] = side_df
             for expiration in requested_expirations:
                 expiration_result = expiration_results.setdefault(
                     expiration,
@@ -318,29 +325,38 @@ def _evaluate_required_data_rows(
                     return "internal_contract_error", False
                 if proven_codes is not None:
                     if not proven_codes:
-                        exp_df = df.iloc[0:0].copy()
+                        exp_df = empty_frame
                     elif "contract_symbol" not in df.columns:
                         return "invalid_row_identity", False
                     else:
-                        exp_df = df[
-                            df["contract_symbol"]
-                            .astype(str)
-                            .str.strip()
-                            .isin(proven_codes)
-                        ].copy()
+                        if code_positions is None:
+                            code_positions = {
+                                code: position for position, code in enumerate(
+                                    df["contract_symbol"].astype(str).str.strip()
+                                )
+                            }
+                        positions = sorted(
+                            code_positions[code] for code in proven_codes if code in code_positions
+                        )
+                        exp_df = df.iloc[positions]
                 else:
-                    exp_df = (
-                        side_df[side_df["expiration"].astype(str) == expiration].copy()
-                        if "expiration" in side_df.columns else side_df.iloc[:0].copy()
-                    )
+                    if option_type not in expiration_rows_by_side:
+                        side_df = rows_by_side[option_type]
+                        expiration_rows_by_side[option_type] = (
+                            {expiry: rows for expiry, rows in side_df.groupby(
+                                side_df["expiration"].astype(str), sort=False,
+                            )}
+                            if "expiration" in side_df.columns else {}
+                        )
+                    expiration_rows = expiration_rows_by_side[option_type]
+                    exp_df = expiration_rows.get(expiration, empty_frame)
                 # Preserve the existing authority for the usable window:
                 # provider proof covers position-expanded scopes; without it,
                 # inferred completeness and retained rows use the base window.
                 range_min = request_scope_min if proven_codes is not None else effective_min
                 range_max = request_scope_max if proven_codes is not None else effective_max
-                strike_coverage = _strike_window_coverage(
-                    _numeric_series(exp_df, "strike"), range_min, range_max,
-                )
+                strikes = _numeric_series(exp_df, "strike")
+                strike_coverage = _strike_window_coverage(strikes, range_min, range_max)
                 strike_coverage.update({"request_index": request_index, "option_type": option_type})
                 expiration_result["strike_coverage"].append(strike_coverage)
                 expiration_result["covered_strikes"] = sorted(set(
@@ -381,7 +397,6 @@ def _evaluate_required_data_rows(
                     maximum=side_max_dte,
                 ):
                     return "invalid_row_identity", False
-                strikes = _numeric_series(exp_df, "strike")
                 row_codes = _frame_contract_codes(exp_df)
                 if proven_codes is not None and row_codes != proven_codes:
                     return "invalid_row_identity", False
@@ -752,15 +767,24 @@ def _validated_option_chain_scope_evidence(
             None,
             warnings=tuple(dict.fromkeys(warnings)),
         )
-    for (request_index, option_type, expiration), codes in resolved.items():
+    rows_by_code = {}
+    if frame_codes:
+        sides = df["option_type"] if "option_type" in df.columns else repeat(None)
+        expirations = df["expiration"] if "expiration" in df.columns else repeat(None)
+        rows_by_code = dict(zip(
+            df["contract_symbol"].astype(str).str.strip(), zip(sides, expirations),
+        ))
+        if len(rows_by_code) != len(frame_codes):
+            return _ScopeEvidenceResult(None, "invalid_row_identity")
+    for (_request_index, option_type, expiration), codes in resolved.items():
         for code in codes:
-            matches = df[df["contract_symbol"].astype(str).str.strip() == code]
-            if len(matches) != 1:
+            identity = rows_by_code.get(code)
+            if identity is None:
                 return _ScopeEvidenceResult(None, "invalid_row_identity")
-            row = matches.iloc[0]
+            row_side, row_expiration = identity
             if (
-                normalize_opend_option_type(row.get("option_type")) != option_type
-                or str(row.get("expiration") or "").strip() != expiration
+                normalize_opend_option_type(row_side) != option_type
+                or str(row_expiration or "").strip() != expiration
             ):
                 return _ScopeEvidenceResult(None, "scope_identity_mismatch")
     return _ScopeEvidenceResult(
@@ -1045,11 +1069,21 @@ def required_data_candidate_coverage(
             continue
         detail = dict(item)
         if "strike_coverage" in detail:
-            scopes = [scope for scope in detail["strike_coverage"] if scope.get("option_type") == side]
+            scopes = []
+            covered_strikes = set()
+            ranges = {
+                "covered_ranges": [], "missing_ranges": [], "missing_range_inclusive": [],
+            }
+            for scope in detail["strike_coverage"]:
+                if scope.get("option_type") != side:
+                    continue
+                scopes.append(scope)
+                covered_strikes.update(scope["covered_strikes"])
+                for field_name, values in ranges.items():
+                    values.extend(scope[field_name])
             detail["strike_coverage"] = scopes
-            detail["covered_strikes"] = sorted({strike for scope in scopes for strike in scope["covered_strikes"]})
-            for field_name in ("covered_ranges", "missing_ranges", "missing_range_inclusive"):
-                detail[field_name] = [value for scope in scopes for value in scope[field_name]]
+            detail["covered_strikes"] = sorted(covered_strikes)
+            detail.update(ranges)
         compact = {
             **coverage,
             "covered_expirations": [expiration] if item["status"] == "covered" else [],

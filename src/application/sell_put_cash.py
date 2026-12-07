@@ -18,10 +18,11 @@ from domain.domain.cash_secured_utils import (
     normalize_cash_secured_by_symbol_by_ccy,
     normalize_cash_secured_total_by_ccy,
 )
-from domain.domain.option_position_identity import normalize_currency
+from domain.domain.portfolio_assignment_scenario import normalize_scan_currency
 from domain.domain.trade_contract_identity import require_option_multiplier
 from domain.domain import strategy_core
 from domain.domain.risk_capacity import (
+    SellPutEffectiveCash,
     broker_capacity_binding,
     normalize_cross_currency_fx_haircut_pct,
 )
@@ -131,7 +132,7 @@ def sell_put_opening_capacity(
                 "put_cash_capacity_available": False,
                 "put_cash_capacity_reason": "cash_by_currency_missing",
             }
-        native_currency = normalize_currency(currency)
+        native_currency = normalize_scan_currency(currency)
         haircut_pct = normalize_cross_currency_fx_haircut_pct(
             portfolio_ctx.get("cross_currency_fx_haircut_pct")
         )
@@ -186,16 +187,22 @@ def enrich_sell_put_candidates_with_cash(
         out["cash_native_currency"] = out.get("currency", pd.NA)
         out["cash_capacity_basis"] = "demo_scenario"
         out["capacity_source"] = "demo_scenario"
-        out["max_new_contracts"] = valid.astype(int)
-        for idx in out.index[valid]:
-            # Demo supplies exactly one contract's collateral; no real cash authority.
-            native = normalize_currency(out.loc[idx].get("currency")) or "CNY"
+        contracts = valid.astype(int).tolist()
+        currencies = out["currency"] if "currency" in out else [None] * len(out)
+        for idx, (is_valid, currency, price, multiple, collateral) in enumerate(
+            zip(valid, currencies, strike, multiplier, required)
+        ):
+            if not is_valid:
+                continue
+            # Demo supplies a synthetic pool with exactly one contract's collateral.
+            native = normalize_scan_currency(currency) or "CNY"
             capacity = strategy_core.calculate_capacity(
-                {"strike": strike.loc[idx], "multiplier": multiplier.loc[idx], "currency": native},
+                {"strike": price, "multiplier": multiple, "currency": native},
                 mode="put", exchange_rate_converter=exchange_rate_converter,
-                capacity_inputs=strategy_core.PutCapacityInputs(((native, required.loc[idx]),)),
+                capacity_inputs=strategy_core.PutCapacityInputs(((native, collateral),)),
             )
-            out.at[idx, "max_new_contracts"] = capacity["max_new_contracts"]
+            contracts[idx] = capacity["max_new_contracts"]
+        out["max_new_contracts"] = contracts
         out["cash_pool_additive_across_candidates"] = False
         out["cash_secured_used_usd_total"] = 0.0
         out["cash_secured_used_usd_symbol"] = 0.0
@@ -227,6 +234,7 @@ def enrich_sell_put_candidates_with_cash(
         option_ctx, portfolio_ctx
     )
     total_by_ccy_norm: dict[str, float] = {}
+    collateral_error: Exception | None = None
     cny_rates = {
         "usdcny_exchange_rate": exchange_rate_converter.native_to_cny(1, native_ccy="USD"),
         "cny_per_hkd_exchange_rate": exchange_rate_converter.native_to_cny(1, native_ccy="HKD"),
@@ -238,9 +246,11 @@ def enrich_sell_put_candidates_with_cash(
             cash_secured_unavailable_reason,
         )
     if option_ctx and not cash_secured_unavailable_reason:
+        collateral_ready = False
         try:
             norm_by_ccy = normalize_cash_secured_by_symbol_by_ccy(option_ctx)
             total_by_ccy_norm = normalize_cash_secured_total_by_ccy(option_ctx, by_symbol_by_ccy=norm_by_ccy)
+            collateral_ready = True
             sym_used_by_ccy = cash_secured_symbol_by_ccy(option_ctx, symbol, by_symbol_by_ccy=norm_by_ccy)
 
             used_symbol_usd = float((sym_used_by_ccy or {}).get('USD') or 0.0)
@@ -248,6 +258,8 @@ def enrich_sell_put_candidates_with_cash(
             used_total_cny = sum_by_currency_to_cny(total_by_ccy_norm, **cny_rates)
             used_symbol_cny = sum_by_currency_to_cny(sym_used_by_ccy, **cny_rates)
         except Exception as e:
+            if not collateral_ready:
+                collateral_error = e
             log.warning("sell_put_cash: cash_secured calc failed for %s: %s", symbol, e)
             used_symbol_usd = 0.0
             used_total_usd = 0.0
@@ -343,7 +355,7 @@ def enrich_sell_put_candidates_with_cash(
 
         ccy = ""
         if 'currency' in df_sp_lab.columns and len(df_sp_lab) > 0:
-            ccy = normalize_currency(df_sp_lab['currency'].iloc[0])
+            ccy = normalize_scan_currency(df_sp_lab['currency'].iloc[0])
         if not ccy:
             df_sp_lab['cash_requirement_unavailable_reason'] = (
                 df_sp_lab['cash_requirement_unavailable_reason']
@@ -427,88 +439,110 @@ def enrich_sell_put_candidates_with_cash(
         if isinstance(portfolio_ctx, dict)
         else None
     )
-    for idx, row in df_sp_lab.iterrows():
-        native_currency = normalize_currency(row.get('currency'))
-        required_native = None
-        try:
-            strike_value = float(row.get('strike'))
-            multiplier_value = require_option_multiplier(row.get('multiplier'))
-            if strike_value > 0 and multiplier_value > 0:
-                required_native = strike_value * multiplier_value
-        except (TypeError, ValueError):
-            pass
-        if native_currency:
-            df_sp_lab.at[idx, 'cash_native_currency'] = native_currency
-        if required_native is not None:
-            df_sp_lab.at[idx, 'cash_required_native'] = required_native
-        if not native_currency or required_native is None:
-            continue
-        haircut_pct = normalize_cross_currency_fx_haircut_pct(
-            (portfolio_ctx or {}).get("cross_currency_fx_haircut_pct")
-            if isinstance(portfolio_ctx, dict)
-            else 0.0
-        )
-        available_headroom = strategy_core.calculate_capacity(
-            {"strike": row.get("strike"), "multiplier": row.get("multiplier"), "currency": native_currency},
-            mode="put", exchange_rate_converter=exchange_rate_converter,
-            capacity_inputs=strategy_core.PutCapacityInputs(
-                tuple((cash_by_ccy or {}).items()),
-                fx_status=fx_status,
-                cross_currency_fx_haircut_pct=haircut_pct,
-            ),
-        )
-        capacity = sell_put_opening_capacity(
-            symbol=symbol,
-            strike=row.get('strike'),
-            multiplier=row.get('multiplier'),
-            currency=native_currency,
-            portfolio_ctx=portfolio_ctx,
-            exchange_rate_converter=exchange_rate_converter,
-        )
-        capacity_reason = str(
-            capacity.get("put_cash_capacity_reason") or ""
-        ).strip()
-        df_sp_lab.at[idx, 'cash_fx_status'] = capacity_reason or pd.NA
-        if cash_secured_unavailable_reason:
-            continue
-        if (
-            capacity.get("put_cash_capacity_available") is not True
-            or capacity.get("put_cash_free") is None
-        ):
-            raw_reason = df_sp_lab.at[idx, 'cash_requirement_unavailable_reason']
-            empty_reason = '' if pd.isna(raw_reason) else str(raw_reason).strip()
-            if not empty_reason:
-                df_sp_lab.at[idx, 'cash_requirement_unavailable_reason'] = (
-                    capacity_reason or "sell_put_cash_capacity_unavailable"
-                )
-            continue
-        free_cash = float(capacity["put_cash_free"])
-        df_sp_lab.at[idx, 'cash_free_effective_native'] = free_cash
-        df_sp_lab.at[idx, 'max_new_contracts'] = capacity["max_new_contracts"]
-        if available_headroom["put_cash_capacity_available"] and available_headroom["put_cash_free"] is not None:
-            df_sp_lab.at[idx, 'cash_available_effective_native'] = available_headroom["put_cash_free"]
-        df_sp_lab.at[idx, 'cash_capacity_basis'] = f'same_currency_then_fx:{native_currency}'
+    def convert(amount: float, source: str, target: str) -> float | None:
+        return exchange_rate_converter.convert(amount, from_ccy=source, to_ccy=target)
 
-        if native_currency == 'USD':
-            df_sp_lab.at[idx, 'cash_free_usd'] = free_cash
-        free_cny = exchange_rate_converter.convert(
-            free_cash,
-            from_ccy=native_currency,
-            to_ccy='CNY',
+    headroom_by_currency: dict[str, tuple[SellPutEffectiveCash, SellPutEffectiveCash]] = {}
+    cny_headroom_by_currency: dict[str, tuple[float | None, float | None]] = {}
+    columns = {
+        key: df_sp_lab[key].tolist() for key in (
+            "cash_native_currency", "cash_required_native", "cash_fx_status",
+            "cash_requirement_unavailable_reason", "cash_free_effective_native",
+            "max_new_contracts", "cash_available_effective_native", "cash_capacity_basis",
+            "cash_free_usd", "cash_free_total_cny", "cash_available_total_cny",
         )
-        available_cny = (
-            exchange_rate_converter.convert(
-                available_headroom["put_cash_free"],
-                from_ccy=native_currency,
-                to_ccy='CNY',
+    }
+    currencies = df_sp_lab.get("currency", [None] * len(df_sp_lab))
+    strikes = df_sp_lab.get("strike", [None] * len(df_sp_lab))
+    multipliers = df_sp_lab.get("multiplier", [None] * len(df_sp_lab))
+    haircut_pct = None
+    for idx, (currency, strike, multiplier) in enumerate(zip(currencies, strikes, multipliers)):
+        native = normalize_scan_currency(currency)
+        if native:
+            columns["cash_native_currency"][idx] = native
+        try:
+            strike_value = float(strike)
+            multiplier_value = require_option_multiplier(multiplier)
+        except (TypeError, ValueError):
+            continue
+        if not strike_value > 0:
+            continue
+        required = strike_value * multiplier_value
+        columns["cash_required_native"][idx] = required
+        if not native:
+            continue
+
+        if haircut_pct is None:
+            haircut_pct = normalize_cross_currency_fx_haircut_pct(
+                portfolio_ctx.get("cross_currency_fx_haircut_pct") if isinstance(portfolio_ctx, dict) else 0.0,
             )
-            if available_headroom["put_cash_capacity_available"]
-            and available_headroom["put_cash_free"] is not None
-            else None
-        )
+        if cash_secured_unavailable_reason:
+            columns["cash_fx_status"][idx] = cash_secured_unavailable_reason
+            continue
+
+        if native not in headroom_by_currency:
+            capacity_row = {"strike": strike_value, "multiplier": multiplier_value, "currency": native}
+            capacity_kwargs = {
+                "cash_by_currency": tuple((cash_by_ccy or {}).items()),
+                "fx_status": fx_status,
+                "cross_currency_fx_haircut_pct": haircut_pct,
+                "prepare_headroom": True,
+            }
+            gross_result = strategy_core.calculate_capacity(
+                capacity_row, mode="put", exchange_rate_converter=exchange_rate_converter,
+                capacity_inputs=strategy_core.PutCapacityInputs(**capacity_kwargs),
+            )
+            gross = gross_result["headroom"]
+            gross_cash = gross_result["put_cash_free"]
+            if collateral_error is not None:
+                if not isinstance(collateral_error, (TypeError, ValueError)):
+                    raise collateral_error
+                net = SellPutEffectiveCash(False, native, None, "cash_capacity_inputs_invalid")
+                free_cash, reason, max_contracts = None, net.reason, 0
+            else:
+                net_result = strategy_core.calculate_capacity(
+                    capacity_row, mode="put", exchange_rate_converter=exchange_rate_converter,
+                    capacity_inputs=strategy_core.PutCapacityInputs(
+                        cash_secured_by_currency=tuple(total_by_ccy_norm.items()), **capacity_kwargs,
+                    ),
+                )
+                net = net_result["headroom"]
+                free_cash = net_result["put_cash_free"]
+                reason = net_result["put_cash_capacity_reason"]
+                max_contracts = net_result["max_new_contracts"]
+            headroom_by_currency[native] = gross, net
+        else:
+            gross, net = headroom_by_currency[native]
+            gross_cash, _ = strategy_core._headroom_for_requirement(gross, required)
+            free_cash, reason = strategy_core._headroom_for_requirement(net, required)
+            max_contracts = int(free_cash // required) if free_cash is not None else 0
+
+        columns["cash_fx_status"][idx] = reason or pd.NA
+        if free_cash is None:
+            raw_reason = columns["cash_requirement_unavailable_reason"][idx]
+            if pd.isna(raw_reason) or not str(raw_reason).strip():
+                columns["cash_requirement_unavailable_reason"][idx] = reason or "sell_put_cash_capacity_unavailable"
+            continue
+        columns["cash_free_effective_native"][idx] = free_cash
+        columns["max_new_contracts"][idx] = max_contracts
+        if gross_cash is not None:
+            columns["cash_available_effective_native"][idx] = gross_cash
+        columns["cash_capacity_basis"][idx] = f"same_currency_then_fx:{native}"
+
+        if native == "USD":
+            columns["cash_free_usd"][idx] = free_cash
+        if native not in cny_headroom_by_currency:
+            cny_headroom_by_currency[native] = (
+                convert(free_cash, native, "CNY"),
+                convert(gross.cash_free, native, "CNY") if gross.cash_free is not None else None,
+            )
+        free_cny, available_cny = cny_headroom_by_currency[native]
         if free_cny is not None:
-            df_sp_lab.at[idx, 'cash_free_total_cny'] = free_cny
-        if available_cny is not None:
-            df_sp_lab.at[idx, 'cash_available_total_cny'] = available_cny
+            columns["cash_free_total_cny"][idx] = free_cny
+        if gross_cash is not None and available_cny is not None:
+            columns["cash_available_total_cny"][idx] = available_cny
+
+    for key, values in columns.items():
+        df_sp_lab[key] = pd.Series(values, index=df_sp_lab.index, dtype=df_sp_lab[key].dtype)
 
     return df_sp_lab

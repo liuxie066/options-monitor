@@ -313,7 +313,16 @@ def _pending_close_correction(
 ) -> tuple[tuple[tuple[TradeEvent, ...], dict[str, TradeEvent]] | None, str | None]:
     """Select one complete broker anchor; leave partial evidence for review."""
     voided = set(void_event_ids)
-    events = {str(row.get("event_id") or ""): row for row in trade_events}
+    allocation_event_ids = {
+        event_id for allocation in allocations
+        if (event_id := str(allocation.get("canonical_terminal_event_id") or "")) and event_id not in voided
+    }
+    if not allocation_event_ids:
+        return None, None
+    events = {
+        event_id: row for row in trade_events
+        if (event_id := str(row.get("event_id") or "")) in allocation_event_ids
+    }
     pending: dict[str, list[tuple[dict[str, Any], TradeEvent]]] = {}
     for allocation in allocations:
         event_id = str(allocation.get("canonical_terminal_event_id") or "")

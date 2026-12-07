@@ -1165,6 +1165,7 @@ def _roll_quote_refresh(
     *,
     refresh_fn: Any,
     quotes: dict[tuple[str, str, str, str], dict[str, Any]],
+    quote_keys_by_symbol: Mapping[str, list[tuple[str, str, str, str]]],
     positions: list[dict[str, Any]],
     requirements: Mapping[str, Mapping[str, Any]],
     provenance: Mapping[str, Mapping[str, Any]],
@@ -1214,9 +1215,8 @@ def _roll_quote_refresh(
     for symbol, ranges in sorted(scopes.items()):
         keys = {
             key
-            for key in quotes
-            if key[0] == symbol
-            and key[1] == "put"
+            for key in quote_keys_by_symbol.get(symbol, ())
+            if key[1] == "put"
             and any(start <= key[2] <= end for start, end in ranges)
         }
         if not keys:
@@ -1747,9 +1747,13 @@ def run_close_advice(
             base_dir=Path(base_dir),
             provenance_by_symbol=frozen_provenance,
         )
+        quote_keys_by_symbol: dict[str, list[tuple[str, str, str, str]]] = {}
+        for quote_key in quotes:
+            quote_keys_by_symbol.setdefault(quote_key[0], []).append(quote_key)
         roll_quote_evidence, roll_quote_receipts = _roll_quote_refresh(
             refresh_fn=roll_quote_refresh_fn,
             quotes=quotes,
+            quote_keys_by_symbol=quote_keys_by_symbol,
             positions=quote_positions,
             requirements=frozen_requirements_by_lot,
             provenance=frozen_provenance,
@@ -1768,6 +1772,9 @@ def run_close_advice(
                 "message": str(exc),
             },
         )
+    quotes_by_symbol = {
+        symbol: [quotes[key] for key in keys] for symbol, keys in quote_keys_by_symbol.items()
+    }
     for position in quote_positions:
         key = _quote_key(
             position.get("symbol"),
@@ -1976,7 +1983,7 @@ def run_close_advice(
             roll = evaluate_frozen_position_roll(
                 position=pos0, positions_context=ctx, portfolio_context=portfolio_context_override,
                 requirement=requirement,
-                quotes=[value for quote_identity, value in quotes.items() if quote_identity[0] == key[0]],
+                quotes=quotes_by_symbol.get(key[0], []),
                 provenance=frozen_provenance.get(key[0], {}), config=config, now=decision_now,
                 unavailable_reason=frozen_plan_reasons.get(advice_position_key(pos0)),
                 quote_evidence=roll_quote_evidence.get(key[0]),

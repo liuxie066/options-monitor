@@ -19,11 +19,14 @@ Notes:
 
 import math
 import time
+from contextlib import nullcontext
+from contextvars import ContextVar
 from copy import deepcopy
 from dataclasses import dataclass, replace
 from functools import partial
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
+from threading import Lock
 from typing import Any, Callable, cast
 
 import pandas as pd
@@ -66,6 +69,31 @@ from src.application.option_chain_fetching import (
     OptionChainFetchRequest, fetch_option_chains,
 )
 from src.application.short_vol_metrics import RealizedVolatilitySnapshot, fetch_realized_volatility_snapshot
+
+
+class _PrefetchRVFacts:
+    """One tick's RV facts, partitioned by route, trading date and underlier."""
+
+    def __init__(self) -> None:
+        self._calendars: dict[tuple, dict[str, Any]] = {}
+        self._underliers: dict[tuple, dict[str, Any]] = {}
+        self._lock = Lock()
+
+    def for_underlier(self, identity: tuple) -> dict[str, Any]:
+        root, host, port, market, underlier, trading_day = identity
+        calendar_key = (root, host, port, market, trading_day)
+        with self._lock:
+            calendar = self._calendars.get(calendar_key)
+            if calendar is None:
+                calendar = {"lock": Lock()}
+                self._calendars[calendar_key] = calendar
+            return self._underliers.setdefault(
+                (*calendar_key, underlier),
+                {"shared_calendar": calendar, "snapshots": {}, "lock": Lock()},
+            )
+
+
+_PREFETCH_RV_FACTS: ContextVar[_PrefetchRVFacts | None] = ContextVar("prefetch_rv_facts", default=None)
 
 
 def to_float(v):
@@ -899,20 +927,36 @@ def fetch_symbol_request(
         phase_name, phase_started = "history_rv", time.monotonic()
         if request.include_realized_volatility:
             if option_codes:
-                rv_snapshot = fetch_realized_volatility_snapshot(
-                    gateway,
-                    underlier_code=u.code,
-                    trading_day=(date.fromisoformat(closed_market_reference["reference_date"])
-                                 if closed_market_reference else today),
-                    market=u.market,
-                    expirations=expirations,
-                    base_dir=effective_base_dir,
-                    history_kline_max_wait_sec=opend_limits.history_kline.max_wait_sec,
-                    history_kline_window_sec=opend_limits.history_kline.window_sec,
-                    history_kline_max_calls=opend_limits.history_kline.max_calls,
-                    **({"facts_cache": cache.history.setdefault(identity, {"diagnostics": cache.diagnostics})} if cache is not None else {}),
-                    **controls,
-                )
+                rv_date = date.fromisoformat(closed_market_reference["reference_date"]) if closed_market_reference else today
+                rv_identity = (*identity[:-1], rv_date.isoformat())
+                prefetch_facts = _PREFETCH_RV_FACTS.get()
+                facts_cache = None
+                if cache is not None:
+                    facts_cache = cache.history.setdefault(rv_identity, {"diagnostics": cache.diagnostics})
+                elif prefetch_facts is not None:
+                    facts_cache = prefetch_facts.for_underlier(rv_identity)
+                with (facts_cache or {}).get("lock", nullcontext()):
+                    check_fetch_control(**controls)
+                    snapshots = (facts_cache or {}).get("snapshots")
+                    rv_scope = tuple(expirations)
+                    if snapshots is not None and rv_scope in snapshots:
+                        rv_snapshot = deepcopy(snapshots[rv_scope])
+                    else:
+                        rv_snapshot = fetch_realized_volatility_snapshot(
+                            gateway,
+                            underlier_code=u.code,
+                            trading_day=rv_date,
+                            market=u.market,
+                            expirations=expirations,
+                            base_dir=effective_base_dir,
+                            history_kline_max_wait_sec=opend_limits.history_kline.max_wait_sec,
+                            history_kline_window_sec=opend_limits.history_kline.window_sec,
+                            history_kline_max_calls=opend_limits.history_kline.max_calls,
+                            **({"facts_cache": facts_cache} if facts_cache is not None else {}),
+                            **controls,
+                        )
+                        if snapshots is not None and rv_snapshot.status == "ok":
+                            snapshots[rv_scope] = deepcopy(rv_snapshot)
             else:
                 rv_snapshot = _no_contracts_realized_volatility()
 

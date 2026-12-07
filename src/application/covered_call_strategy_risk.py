@@ -17,7 +17,7 @@ from domain.domain.insurance_underwriting import (
     normalize_underwriting_strategy,
 )
 from domain.domain.sell_call_config import validate_min_strike_cost_multiplier
-from src.application.short_vol_risk_context import build_portfolio_risk_context
+from src.application.short_vol_risk_context import build_portfolio_risk_context, underwriting_result_frame
 from domain.domain.strategy_core import ResolvedStrategy, calculate_constraints, evaluate_candidates, evaluate_candidate_decision, resolve_strategy, rank_candidates
 from src.application.candidate_scanning import same_symbol_ranking_context
 from src.application.candidate_scanning import attach_strategy_identity, resolve_scan_strategy
@@ -94,20 +94,19 @@ def enrich_and_filter_covered_call_underwriting(
     if strategy is not None:
         cfg = strategy.config
 
-    risk_ctx = build_portfolio_risk_context(portfolio_ctx=portfolio_ctx, exchange_rate_converter=exchange_rate_converter)
+    risk_ctx = build_portfolio_risk_context(portfolio_ctx=portfolio_ctx, exchange_rate_converter=exchange_rate_converter, prepare_for_candidates=True)
     ranking_context = same_symbol_ranking_context(
         symbol=symbol, strategy=strategy, portfolio_ctx=portfolio_ctx,
     ) if strategy is not None else None
-    out = df_labeled.copy()
-    if strategy is not None:
-        out["strategy_core"] = pd.Series([None] * len(out), index=out.index, dtype=object)
-        out["same_symbol_ranking_context"] = pd.Series([None] * len(out), index=out.index, dtype=object)
+    enriched_rows: list[dict[str, Any]] = []
     keep_mask: list[bool] = []
     decision_records: list[dict[str, Any]] = []
 
-    for idx, row in df_labeled.iterrows():
+    for row in df_labeled.to_dict("records"):
+        enriched = dict(row)
+        enriched_rows.append(enriched)
         row_payload = calculate_constraints(
-            row.to_dict(), mode="call", risk_ctx=risk_ctx,
+            row, mode="call", risk_ctx=risk_ctx,
             exchange_rate_converter=exchange_rate_converter,
             strategy=strategy, min_strike=cfg.min_strike,
             min_strike_cost_multiplier=(
@@ -118,8 +117,8 @@ def enrich_and_filter_covered_call_underwriting(
         if strategy is not None:
             row_payload = attach_strategy_identity(row_payload, strategy)
             row_payload["same_symbol_ranking_context"] = ranking_context
-            out.at[idx, "same_symbol_ranking_context"] = ranking_context
-            out.at[idx, "strategy_core"] = row_payload["strategy_core"]
+            enriched["strategy_core"] = row_payload["strategy_core"]
+            enriched["same_symbol_ranking_context"] = ranking_context
         for key in (
             "effective_min_strike", "covered_notional_cny", "net_income_cny", "option_contract_point_value_cny",
             "position_sizing_basis", "symbol_concentration_current",
@@ -129,16 +128,16 @@ def enrich_and_filter_covered_call_underwriting(
             "concentration_evaluable", "portfolio_risk_warnings",
         ):
             if key in row_payload:
-                out.at[idx, key] = row_payload.get(key)
+                enriched[key] = row_payload[key]
         for key, value in row_payload.items():
             if key.startswith("policy_"):
-                out.at[idx, key] = value
+                enriched[key] = value
         if not cfg.enabled:
             keep_mask.append(True)
             continue
         decision = evaluate_candidate_decision(row_payload, strategy=strategy)
         for key, value in decision.get("fields", {}).items():
-            out.at[idx, key] = value
+            enriched[key] = value
         opening_decision = dict(decision.get("opening_decision") or {})
         normalized_input = dict(
             opening_decision.get("normalized_input") or row_payload
@@ -154,6 +153,7 @@ def enrich_and_filter_covered_call_underwriting(
             continue
         keep_mask.append(False)
 
+    out = underwriting_result_frame(df_labeled, enriched_rows)
     filtered = out.loc[keep_mask].copy()
     if not filtered.empty and cfg.enabled:
         filtered = pd.DataFrame(rank_candidates(filtered.to_dict("records"), mode="call", strategy=strategy))

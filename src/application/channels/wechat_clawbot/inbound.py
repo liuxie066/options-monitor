@@ -417,7 +417,6 @@ def poll_wechat_clawbot_once(
     reply_count = 0
 
     for message in messages:
-        require_inbound_channel("wechat_clawbot", bot_config_path)
         inbound_kwargs: dict[str, Any] = {
             "base": base,
             "label": label,

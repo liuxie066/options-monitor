@@ -7,6 +7,8 @@ import re
 import shlex
 import subprocess
 import time
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from json import JSONDecodeError
 from pathlib import Path
@@ -42,6 +44,66 @@ from src.application.positions.auto_close_schedule import MARKET_CLOCKS
 ServiceTarget = Literal["systemd", "launchd"]
 ServiceProvider = Literal["systemd", "launchd", "manual"]
 SecretCredentialDelivery = Literal["load-credential-encrypted", "runtime-files"]
+_SYSTEMD_STATUS_FIELDS = "Id,ActiveState,UnitFileState,Result,ExecMainStatus"
+_STATUS_RUNNER = subprocess.run
+_systemd_status_reads: ContextVar[dict[str, dict[str, str]] | None] = ContextVar(
+    "systemd_status_reads", default=None,
+)
+
+
+@contextmanager
+def _service_status_read_scope():
+    token = _systemd_status_reads.set({})
+    try:
+        yield
+    finally:
+        _systemd_status_reads.reset(token)
+
+
+def _systemd_properties(
+    names: list[str], *, run_cmd: Callable[..., Any] = _STATUS_RUNNER, timeout: float = 1.0,
+) -> dict[str, dict[str, str]]:
+    snapshot = _systemd_status_reads.get()
+    if snapshot is None:
+        snapshot = {}
+    unique_names = list(dict.fromkeys(names))
+    pending = [name for name in unique_names if name not in snapshot]
+    if len(unique_names) > 1 and pending:
+        fields_by_name = {}
+        try:
+            result = run_cmd(
+                ["systemctl", "show", f"--property={_SYSTEMD_STATUS_FIELDS}", "--", *pending],
+                capture_output=True, text=True, timeout=timeout, check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+        else:
+            for section in re.split(r"\n\s*\n", str(result.stdout or "").strip()):
+                fields = dict(line.split("=", 1) for line in section.splitlines() if "=" in line)
+                name = fields.get("Id")
+                if name in pending:
+                    fields_by_name[name] = fields
+        # A failed/unrecognized response cannot assert active or enabled state.
+        snapshot.update({name: fields_by_name.get(name, {}) for name in pending})
+    return {name: snapshot[name] for name in unique_names if name in snapshot}
+
+
+def _systemd_status_payload(name: str, fields: dict[str, str], *, enabled: bool = False) -> dict[str, Any]:
+    command = ["systemctl", "is-enabled" if enabled else "is-active", name]
+    value = fields.get("UnitFileState" if enabled else "ActiveState", "")
+    if not value:
+        return {"status": "unknown", "command": command, "reason": "probe_failed"}
+    if enabled:
+        ok = value in {
+            "enabled", "enabled-runtime", "linked", "linked-runtime", "alias",
+            "static", "indirect", "generated", "transient",
+        }
+        rc = 0 if ok else 1
+    else:
+        ok = value in {"active", "reloading", "refreshing"}
+        rc = 0 if ok else 3
+    return {"status": "ok" if ok else "warn", "command": command, "returncode": rc,
+            "stdout": value, "stderr": ""}
 
 _MARKET_TIMER_RE = re.compile(
     r"^options-monitor-(?:tick|auto-close|quality-day-end)-(us|hk)\.timer$"
@@ -2782,6 +2844,13 @@ def service_status_from_profile(
     local_deadline = monotonic() + max(0.0, min(float(query_timeout_sec), 10.0))
     if deadline_monotonic is not None:
         local_deadline = min(local_deadline, float(deadline_monotonic))
+    properties = {}
+    if (provider == "systemd" and run_cmd is _STATUS_RUNNER
+            and not _service_probe_stop_reason(deadline_monotonic=local_deadline, cancelled=cancelled, monotonic=monotonic)):
+        properties = _systemd_properties(
+            [item["name"] for item in normalized_services],
+            run_cmd=run_cmd, timeout=min(per_probe_timeout_sec, max(0.001, local_deadline - monotonic())),
+        )
     checked: list[dict[str, Any]] = []
     for service in normalized_services:
         name = str(service.get("name") or "")
@@ -2793,6 +2862,8 @@ def service_status_from_profile(
         active = (
             {"status": "unknown", "reason": stop_reason}
             if stop_reason
+            else _systemd_status_payload(name, properties[name])
+            if name in properties
             else _check_one_service(
                 provider=provider,
                 name=name,
@@ -2810,6 +2881,8 @@ def service_status_from_profile(
             enabled = (
                 {"status": "unknown", "reason": stop_reason}
                 if stop_reason
+                else _systemd_status_payload(name, properties[name], enabled=True)
+                if name in properties
                 else _check_one_service_enabled(
                     provider=provider,
                     name=name,

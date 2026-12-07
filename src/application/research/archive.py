@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import uuid
 from datetime import datetime, timezone
+from fnmatch import fnmatchcase
 from pathlib import Path
 from typing import Any, Callable
 
@@ -1209,9 +1210,10 @@ def _run_inventory(
         key=lambda path: (_mtime_utc(path), path.name),
         reverse=True,
     ):
-        files = [path for path in run_dir.rglob("*") if path.is_file() and not path.is_symlink()]
+        run_files = _run_files(run_dir)
+        files = [path for path in run_files if not path.is_symlink()]
         file_manifest = _file_manifest(run_dir)
-        critical = _critical_files(run_dir)
+        critical = _critical_files(run_dir, _files=run_files)
         classification = summarize_run_candidate_evidence(
             base=runs_root.parent,
             run_id=run_dir.name,
@@ -1255,71 +1257,71 @@ def _run_inventory(
     return out
 
 
-def _critical_files(run_dir: Path) -> dict[str, Any]:
-    candidate_manifests = _relative_matches(
-        run_dir,
-        (
-            "candidate_snapshot_manifest.v1.json",
-            "candidate_snapshot_manifest.v2.json",
-            "candidate_snapshot_manifest.v3.json",
-            "candidate_snapshot_manifest.v4.json",
-        ),
-    )
-    candidate_snapshots = _relative_matches(
-        run_dir,
-        (
-            "opening_candidate_snapshot.json",
-            "combo_yield_candidate_snapshot.json",
-            "cc_lp_candidate_snapshot.json",
-            "wheel_candidate_snapshot.json",
-            "wheel_candidate_snapshot.v2.json",
-            "wheel_candidate_snapshot.v3.json",
-        ),
-    )
-    candidate_status = _relative_matches(
-        run_dir,
-        (
-            "strategy_scan_status_index.v1.json",
-            "strategy_scan_status_index.v2.json",
-            "strategy_scan_status_index.v3.json",
-            "strategy_scan_status_index.v4.json",
-            "strategy_scan_status_index.v5.json",
-            "*_scan_status.json",
-            "*_wheel_*_scan_status.v2.json",
-            "*_scan_status.v3.json",
-        ),
-    )
-    trace_files = _relative_matches(run_dir, ("candidate_filter_trace.jsonl",))
-    legacy_candidate_files = _relative_matches(
-        run_dir,
-        (
-            "*_candidates.csv",
-            "*_candidates_labeled.csv",
-            "*_candidates_reject_log.csv",
-            "*_reject_log.csv",
-            "*_pair_diagnostics.csv",
-            "*_put_universe.csv",
-            "*_put_universe_labeled.csv",
-            "*_put_universe_cash_filtered.csv",
-            "*_put_universe_underwritten.csv",
-        ),
-    )
-    state_files = _relative_matches(run_dir, ("last_run.json", "tick_metrics.json", "scheduler_decision.json"))
-    return {
-        "candidate_manifest_files": candidate_manifests,
-        "candidate_snapshot_files": candidate_snapshots,
-        "candidate_status_files": candidate_status,
-        "trace_files": trace_files,
-        "legacy_candidate_files": legacy_candidate_files,
-        "state_files": state_files,
-    }
+_CRITICAL_FILE_PATTERNS = {
+    "candidate_manifest_files": (
+        "candidate_snapshot_manifest.v1.json",
+        "candidate_snapshot_manifest.v2.json",
+        "candidate_snapshot_manifest.v3.json",
+        "candidate_snapshot_manifest.v4.json",
+    ),
+    "candidate_snapshot_files": (
+        "opening_candidate_snapshot.json",
+        "combo_yield_candidate_snapshot.json",
+        "cc_lp_candidate_snapshot.json",
+        "wheel_candidate_snapshot.json",
+        "wheel_candidate_snapshot.v2.json",
+        "wheel_candidate_snapshot.v3.json",
+    ),
+    "candidate_status_files": (
+        "strategy_scan_status_index.v1.json",
+        "strategy_scan_status_index.v2.json",
+        "strategy_scan_status_index.v3.json",
+        "strategy_scan_status_index.v4.json",
+        "strategy_scan_status_index.v5.json",
+        "*_scan_status.json",
+        "*_wheel_*_scan_status.v2.json",
+        "*_scan_status.v3.json",
+    ),
+    "trace_files": ("candidate_filter_trace.jsonl",),
+    "legacy_candidate_files": (
+        "*_candidates.csv",
+        "*_candidates_labeled.csv",
+        "*_candidates_reject_log.csv",
+        "*_reject_log.csv",
+        "*_pair_diagnostics.csv",
+        "*_put_universe.csv",
+        "*_put_universe_labeled.csv",
+        "*_put_universe_cash_filtered.csv",
+        "*_put_universe_underwritten.csv",
+    ),
+    "state_files": ("last_run.json", "tick_metrics.json", "scheduler_decision.json"),
+}
 
 
-def _relative_matches(root: Path, patterns: tuple[str, ...]) -> list[str]:
-    out: list[str] = []
-    for pattern in patterns:
-        out.extend(str(path.relative_to(root)) for path in root.rglob(pattern) if path.is_file())
-    return sorted(set(out))
+def _run_files(root: Path) -> list[Path]:
+    files = []
+    pending = [root]
+    while pending:
+        directory = pending.pop()
+        try:
+            with os.scandir(directory) as entries:
+                for entry in entries:
+                    if entry.is_dir(follow_symlinks=False):
+                        pending.append(Path(entry.path))
+                    elif entry.is_file():
+                        files.append(Path(entry.path))
+        except (FileNotFoundError, NotADirectoryError, PermissionError):
+            continue
+    return files
+
+
+def _critical_files(run_dir: Path, *, _files: list[Path] | None = None) -> dict[str, Any]:
+    groups: dict[str, list[str]] = {key: [] for key in _CRITICAL_FILE_PATTERNS}
+    for path in _run_files(run_dir) if _files is None else _files:
+        for group, patterns in _CRITICAL_FILE_PATTERNS.items():
+            if any(fnmatchcase(path.name, pattern) for pattern in patterns):
+                groups[group].append(str(path.relative_to(run_dir)))
+    return {group: sorted(paths) for group, paths in groups.items()}
 
 
 def _dir_payload(path: Path, *, base: Path) -> dict[str, Any]:

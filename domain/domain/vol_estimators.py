@@ -10,6 +10,7 @@ Coverage stratification for the rolling 20-day RV cone (RR-04):
 
 from __future__ import annotations
 
+from collections import deque
 import math
 from numbers import Real
 from typing import Any, Iterable, Mapping
@@ -38,21 +39,23 @@ def _pos_float(value: Any) -> float | None:
     return None
 
 
-def _extract_valid_ohlc(rows: Iterable[Mapping[str, Any]]) -> list[dict[str, Any]]:
-    out: list[dict[str, Any]] = []
+def _ohlc_bar(row: Mapping[str, Any], close: float | None) -> dict[str, Any] | None:
+    o = _pos_float(row.get("open"))
+    h = _pos_float(row.get("high"))
+    lo = _pos_float(row.get("low"))
+    if close is None or o is None or h is None or lo is None:
+        return None
+    if h < lo or h < max(o, close) - 1e-12 or lo > min(o, close) + 1e-12:
+        return None
+    return {"open": o, "high": h, "low": lo, "close": close}
+
+
+def _extract_valid_ohlc(rows: Iterable[Mapping[str, Any]], *, limit: int) -> list[dict[str, Any]]:
+    bars: deque[dict[str, Any]] = deque(maxlen=limit)
     for row in rows:
-        if not isinstance(row, Mapping):
-            continue
-        o = _pos_float(row.get("open"))
-        h = _pos_float(row.get("high"))
-        lo = _pos_float(row.get("low"))
-        c = _pos_float(row.get("close"))
-        if o is None or h is None or lo is None or c is None:
-            continue
-        if h < lo or h < max(o, c) - 1e-12 or lo > min(o, c) + 1e-12:
-            continue
-        out.append({"date": str(row.get("date") or ""), "open": o, "high": h, "low": lo, "close": c})
-    return out
+        if isinstance(row, Mapping) and (bar := _ohlc_bar(row, _pos_float(row.get("close")))) is not None:
+            bars.append(bar)
+    return list(bars)
 
 
 def parkinson_rv(
@@ -65,7 +68,13 @@ def parkinson_rv(
 
     if window < 2:
         return None
-    bars = _extract_valid_ohlc(ohlc_rows)
+    bars = _extract_valid_ohlc(ohlc_rows, limit=window)
+    return _parkinson_from_bars(bars, window, trading_days_per_year)
+
+
+def _parkinson_from_bars(
+    bars: list[dict[str, Any]], window: int, trading_days_per_year: float,
+) -> float | None:
     if len(bars) < window:
         return None
     recent = bars[-window:]
@@ -86,7 +95,13 @@ def yang_zhang_rv(
 
     if window < 2:
         return None
-    bars = _extract_valid_ohlc(ohlc_rows)
+    bars = _extract_valid_ohlc(ohlc_rows, limit=window + 1)
+    return _yang_zhang_from_bars(bars, window, trading_days_per_year)
+
+
+def _yang_zhang_from_bars(
+    bars: list[dict[str, Any]], window: int, trading_days_per_year: float,
+) -> float | None:
     if len(bars) < window + 1:
         return None
     recent = bars[-(window + 1):]
@@ -134,7 +149,9 @@ def rolling_20d_rv_cone(
 ) -> dict[str, Any]:
     """Compute rolling 20-day close-to-close RV cone with strict coverage stratification."""
 
-    valid: list[tuple[str, float]] = []
+    close_limit = max(complete_samples, min_partial_samples) + max(1, window)
+    valid: deque[tuple[str, float]] = deque(maxlen=close_limit if complete_samples > 0 else None)
+    valid_count = 0
     for row in close_rows:
         if not isinstance(row, Mapping):
             continue
@@ -142,7 +159,17 @@ def rolling_20d_rv_cone(
         d = str(row.get("date") or "").strip()[:10]
         if c is not None and d:
             valid.append((d, c))
+            valid_count += 1
+    return _rolling_rv_cone(
+        list(valid), valid_count, window=window, complete_samples=complete_samples,
+        min_partial_samples=min_partial_samples, trading_days_per_year=trading_days_per_year,
+    )
 
+
+def _rolling_rv_cone(
+    valid: list[tuple[str, float]], valid_count: int, *, window: int,
+    complete_samples: int, min_partial_samples: int, trading_days_per_year: float,
+) -> dict[str, Any]:
     if len(valid) < window + 1:
         return {
             "rv_cone_status": "unavailable",
@@ -158,28 +185,28 @@ def rolling_20d_rv_cone(
             "rv_cone_p85": None,
         }
 
-    # Log returns aligned to end date of each return
-    log_rets: list[tuple[str, float]] = [
-        (valid[i][0], math.log(valid[i][1] / valid[i - 1][1]))
-        for i in range(1, len(valid))
-    ]
-    rolling: list[tuple[str, float]] = []
+    total_samples = valid_count - window
+    first_sample_date = valid[window][0]
+    if total_samples >= max(min_partial_samples, complete_samples) and complete_samples > 0:
+        valid = valid[-(complete_samples + window):]
+    returns = [math.log(valid[i][1] / valid[i - 1][1]) for i in range(1, len(valid))]
     ann_factor = math.sqrt(float(trading_days_per_year))
-    for end_idx in range(window - 1, len(log_rets)):
-        chunk = [log_rets[j][1] for j in range(end_idx - window + 1, end_idx + 1)]
-        mean_r = sum(chunk) / float(window)
-        var_r = sum((r - mean_r) ** 2 for r in chunk) / float(window - 1)
-        rolling.append((log_rets[end_idx][0], math.sqrt(max(0.0, var_r)) * ann_factor))
 
-    total_samples = len(rolling)
+    def exact_volatility(start: int) -> float:
+        chunk = returns[start:start + window]
+        mean = sum(chunk) / float(window)
+        variance = sum((value - mean) ** 2 for value in chunk) / float(window - 1)
+        return math.sqrt(max(0.0, variance)) * ann_factor
+
+    current = exact_volatility(len(returns) - window)
     if total_samples < min_partial_samples:
         return {
             "rv_cone_status": "unavailable",
             "rv_cone_reason": "insufficient_cone_history",
             "cone_sample_count": total_samples,
-            "cone_start_date": rolling[0][0] if rolling else None,
-            "cone_end_date": rolling[-1][0] if rolling else None,
-            "current_rv_20": round(rolling[-1][1], 6) if rolling else None,
+            "cone_start_date": first_sample_date,
+            "cone_end_date": valid[-1][0],
+            "current_rv_20": round(current, 6),
             "rv_percentile_observed": None,
             "rv_percentile_252d": None,
             "rv_cone_p15": None,
@@ -187,23 +214,51 @@ def rolling_20d_rv_cone(
             "rv_cone_p85": None,
         }
 
-    if total_samples >= complete_samples:
-        used = rolling[-complete_samples:]
-        status = "complete"
+    status = "complete" if total_samples >= complete_samples else "partial"
+    rolling_count = len(returns) - window + 1
+    # Center the returns before computing sliding first and second moments.
+    # The final observation and any near-tie that affects rank use the original two-pass calculation.
+    center = returns[-1]
+    centered = [value - center for value in returns]
+    squares = [value * value for value in centered]
+    sum_r = math.fsum(centered[:window])
+    sum_r2 = math.fsum(squares[:window])
+    max_square = max(squares)
+    variance_error = max_square * math.ulp(1.0) * (window + len(returns)) * 16 / (window - 1)
+    # Convert an absolute variance error bound to a bound in volatility units.
+    vol_error = math.sqrt(variance_error) * ann_factor
+    if max_square == 0.0:
+        values = [current] * rolling_count
     else:
-        used = rolling
-        status = "partial"
+        values = []
+        for start in range(rolling_count):
+            if start:
+                end = start + window - 1
+                sum_r += centered[end] - centered[start - 1]
+                sum_r2 += squares[end] - squares[start - 1]
+            variance = (sum_r2 - sum_r * sum_r / window) / (window - 1)
+            values.append(math.sqrt(max(0.0, variance)) * ann_factor)
 
-    values = [v for _, v in used]
-    current = values[-1]
-    pct_observed = sum(1 for v in values if v <= current) / float(len(values))
+        # Resolve near ties with the old summation so percentile counts and quantile order stay stable.
+        values[-1] = current
+        ordered = sorted(range(rolling_count), key=values.__getitem__)
+        quantile_values = [
+            values[ordered[index]]
+            for q in (0.15, 0.50, 0.85)
+            for index in {math.floor((rolling_count - 1) * q), math.ceil((rolling_count - 1) * q)}
+        ]
+        for index, approx in enumerate(values[:-1]):
+            if abs(approx - current) <= vol_error or any(abs(approx - value) <= 2 * vol_error for value in quantile_values):
+                values[index] = exact_volatility(index)
+
+    pct_observed = sum(1 for value in values if value <= current) / float(rolling_count)
     sorted_vals = sorted(values)
     return {
         "rv_cone_status": status,
         "rv_cone_reason": None,
-        "cone_sample_count": len(used),
-        "cone_start_date": used[0][0],
-        "cone_end_date": used[-1][0],
+        "cone_sample_count": rolling_count,
+        "cone_start_date": valid[window][0],
+        "cone_end_date": valid[-1][0],
         "current_rv_20": round(current, 6),
         "rv_percentile_observed": round(pct_observed, 6),
         "rv_percentile_252d": round(pct_observed, 6) if status == "complete" else None,
@@ -221,10 +276,26 @@ def evaluate_vol_regime_diagnostics(
 ) -> dict[str, Any]:
     """Compute OHLC RV diagnostics and 20d RV cone without affecting close-to-close RV."""
 
-    rows = [row for row in history_rows if isinstance(row, Mapping)]
-    p_rv = parkinson_rv(rows, window=window)
-    yz_rv = yang_zhang_rv(rows, window=window)
-    cone = rolling_20d_rv_cone(rows, window=window)
+    bars: deque[dict[str, Any]] = deque(maxlen=max(0, window + 1))
+    closes: deque[tuple[str, float]] = deque(maxlen=VOL_CONE_COMPLETE_SAMPLES + max(1, window))
+    close_count = 0
+    for row in history_rows:
+        if not isinstance(row, Mapping):
+            continue
+        close = _pos_float(row.get("close"))
+        if window >= 2 and (bar := _ohlc_bar(row, close)) is not None:
+            bars.append(bar)
+        day = str(row.get("date") or "").strip()[:10]
+        if close is not None and day:
+            closes.append((day, close))
+            close_count += 1
+    recent = list(bars)
+    p_rv = _parkinson_from_bars(recent, window, TRADING_DAYS_PER_YEAR) if window >= 2 else None
+    yz_rv = _yang_zhang_from_bars(recent, window, TRADING_DAYS_PER_YEAR) if window >= 2 else None
+    cone = _rolling_rv_cone(
+        list(closes), close_count, window=window, complete_samples=VOL_CONE_COMPLETE_SAMPLES,
+        min_partial_samples=VOL_CONE_MIN_PARTIAL_SAMPLES, trading_days_per_year=TRADING_DAYS_PER_YEAR,
+    )
 
     ref_rv = _pos_float(reference_c2c_rv) or _pos_float(cone.get("current_rv_20"))
     ratio = (yz_rv / ref_rv) if (yz_rv is not None and ref_rv is not None and ref_rv > 0) else None

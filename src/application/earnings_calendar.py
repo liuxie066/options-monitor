@@ -1,13 +1,14 @@
 from __future__ import annotations
 
-from copy import deepcopy
-
+from collections import OrderedDict
 from collections.abc import Callable, Iterable, Mapping
+from copy import deepcopy
 from datetime import date, datetime, timedelta, timezone
 from hashlib import sha256
 import json
 import math
 from pathlib import Path
+from threading import Lock
 from time import monotonic
 from types import MappingProxyType
 from typing import Any
@@ -292,12 +293,15 @@ def _build_earnings_calendar_snapshot(
         },
     }
     _validate_earnings_calendar_source(snapshot)
+    events_by_security, failed_intervals = _earnings_projection_inputs(snapshot)
     snapshot["evidence_by_underlier"] = {
         code: {
             expiration.isoformat(): _project_earnings_for_expiry(
                 snapshot,
                 underlier_code=code,
                 expiration=expiration,
+                events_by_security=events_by_security,
+                failed_intervals=failed_intervals,
             )
             for expiration in expirations
         }
@@ -361,6 +365,7 @@ def validate_earnings_calendar_snapshot(
         raise ValueError("earnings calendar projections are invalid")
     if set(stored_by_underlier) != set(expirations_by_underlier):
         raise ValueError("earnings calendar projection underliers mismatch")
+    events_by_security, failed_intervals = _earnings_projection_inputs(snapshot)
     for code, expirations in expirations_by_underlier.items():
         stored_expirations = stored_by_underlier.get(code)
         if not isinstance(stored_expirations, Mapping) or set(stored_expirations) != set(
@@ -372,10 +377,22 @@ def validate_earnings_calendar_snapshot(
                 snapshot,
                 underlier_code=str(code),
                 expiration=str(expiration),
+                events_by_security=events_by_security,
+                failed_intervals=failed_intervals,
             )
             stored = stored_expirations.get(expiration)
             if not isinstance(stored, Mapping) or dict(stored) != expected:
                 raise ValueError("earnings calendar stored projection mismatch")
+
+
+def _earnings_projection_inputs(
+    snapshot: Mapping[str, Any],
+) -> tuple[dict[str, list[Mapping[str, Any]]], list[Mapping[str, Any]]]:
+    events_by_security: dict[str, list[Mapping[str, Any]]] = {}
+    for event in snapshot["events"]:
+        events_by_security.setdefault(event["security"], []).append(event)
+    failed_intervals = [item for item in snapshot["intervals"] if item["status"] != "ok"]
+    return events_by_security, failed_intervals
 
 
 def _project_earnings_for_expiry(
@@ -383,6 +400,8 @@ def _project_earnings_for_expiry(
     *,
     underlier_code: str,
     expiration: str | date,
+    events_by_security: Mapping[str, list[Mapping[str, Any]]] | None = None,
+    failed_intervals: list[Mapping[str, Any]] | None = None,
 ) -> dict[str, Any]:
     scan_date = _strict_date(snapshot.get("scan_date"), field="scan_date")
     expiration_date = _strict_date(expiration, field="expiration")
@@ -398,9 +417,13 @@ def _project_earnings_for_expiry(
         expiration_date - timedelta(days=EARNINGS_NEAR_EXPIRY_WINDOW_DAYS),
     )
     soft_end = hard_start - timedelta(days=1) if hard_start > scan_date else None
+    events = (
+        events_by_security.get(code, ())
+        if events_by_security is not None else snapshot.get("events", [])
+    )
     matching_events = [
         dict(raw_event)
-        for raw_event in snapshot.get("events", [])
+        for raw_event in events
         if isinstance(raw_event, Mapping)
         and raw_event.get("security") == code
         and scan_date
@@ -413,20 +436,22 @@ def _project_earnings_for_expiry(
         expiration=expiration_date,
     )
 
-    failed_intervals = [
-        dict(item)
-        for item in snapshot.get("intervals", [])
-        if isinstance(item, Mapping) and item.get("status") != "ok"
-    ]
+    if failed_intervals is None:
+        failed_intervals = [
+            item
+            for item in snapshot.get("intervals", [])
+            if isinstance(item, Mapping) and item.get("status") != "ok"
+        ]
+    failed_copies = [dict(item) for item in failed_intervals]
     hard_failed = [
         item
-        for item in failed_intervals
+        for item in failed_copies
         if _interval_overlaps(item, start=hard_start, end=expiration_date)
     ]
     soft_failed = (
         [
             item
-            for item in failed_intervals
+            for item in failed_copies
             if _interval_overlaps(item, start=scan_date, end=soft_end)
         ]
         if soft_end is not None
@@ -779,12 +804,49 @@ def load_earnings_evidence_for_candidate(
     )
 
 
+_CANDIDATE_EARNINGS_CACHE_ENTRIES = 8
+_CANDIDATE_EARNINGS_CACHE_MAX_ARTIFACT_BYTES = 4 * 1024 * 1024
+_candidate_earnings_cache: OrderedDict[tuple[Any, ...], Mapping[str, Any]] = OrderedDict()
+_candidate_earnings_cache_lock = Lock()
+
+
+def _candidate_earnings_artifact_identity(path: Path) -> tuple[Path, int, int, int, int, int]:
+    resolved = path.resolve(strict=True)
+    info = resolved.stat()
+    # ctime also detects an in-place rewrite followed by restoring the mtime.
+    return resolved, info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns, info.st_size
+
+
+def _freeze_earnings_json(value: Any) -> Any:
+    if isinstance(value, dict):
+        return MappingProxyType({key: _freeze_earnings_json(item) for key, item in value.items()})
+    if isinstance(value, list):
+        return tuple(_freeze_earnings_json(item) for item in value)
+    return value
+
+
+def _copy_earnings_projection(value: Any) -> Any:
+    if isinstance(value, Mapping):
+        return {key: _copy_earnings_projection(item) for key, item in value.items()}
+    if isinstance(value, (tuple, list)):
+        return [_copy_earnings_projection(item) for item in value]
+    return deepcopy(value)
+
+
 def _load_candidate_earnings_snapshot(
     *, input_root: Path, market: str,
-) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+) -> tuple[Mapping[str, Any] | None, dict[str, Any] | None]:
     path = Path(input_root) / "earnings_calendar" / f"{market}.json"
     try:
-        snapshot = json.loads(path.read_text(encoding="utf-8"))
+        identity = _candidate_earnings_artifact_identity(path)
+        validate = validate_earnings_calendar_snapshot
+        key = (*identity, market, validate)
+        with _candidate_earnings_cache_lock:
+            cached = _candidate_earnings_cache.get(key)
+            if cached is not None:
+                _candidate_earnings_cache.move_to_end(key)
+                return cached, None
+        snapshot = json.loads(identity[0].read_text(encoding="utf-8"))
     except FileNotFoundError:
         return None, _candidate_earnings_unavailable(
             "earnings_calendar_snapshot_missing",
@@ -803,7 +865,7 @@ def _load_candidate_earnings_snapshot(
         )
     recorded_hash = str(snapshot.get("snapshot_hash") or "")
     try:
-        validate_earnings_calendar_snapshot(
+        validate(
             snapshot,
             expected_market=market,
         )
@@ -814,11 +876,27 @@ def _load_candidate_earnings_snapshot(
             snapshot_hash=recorded_hash or None,
             error=f"{type(exc).__name__}: {exc}",
         )
+    try:
+        if _candidate_earnings_artifact_identity(path) != identity:
+            raise ValueError("earnings calendar artifact changed during validation")
+    except (OSError, RuntimeError, ValueError) as exc:
+        return None, _candidate_earnings_unavailable(
+            "earnings_calendar_snapshot_invalid",
+            artifact_path=path,
+            error=f"{type(exc).__name__}: {exc}",
+        )
+    if identity[-1] <= _CANDIDATE_EARNINGS_CACHE_MAX_ARTIFACT_BYTES:
+        snapshot = _freeze_earnings_json(snapshot)
+        with _candidate_earnings_cache_lock:
+            _candidate_earnings_cache[key] = snapshot
+            _candidate_earnings_cache.move_to_end(key)
+            if len(_candidate_earnings_cache) > _CANDIDATE_EARNINGS_CACHE_ENTRIES:
+                _candidate_earnings_cache.popitem(last=False)
     return snapshot, None
 
 
 def _candidate_earnings_from_snapshot(
-    snapshot: dict[str, Any],
+    snapshot: Mapping[str, Any],
     *, input_root: Path, market: str, symbol: str, expiration: str,
 ) -> dict[str, Any]:
     path = Path(input_root) / "earnings_calendar" / f"{market}.json"
@@ -836,7 +914,7 @@ def _candidate_earnings_from_snapshot(
         if not isinstance(projection, Mapping):
             raise ValueError("earnings calendar stored projection mismatch")
         # The loader validated every stored projection; keep each result independently mutable.
-        projection = deepcopy(projection)
+        projection = _copy_earnings_projection(projection)
     except Exception as exc:
         return _candidate_earnings_unavailable(
             "earnings_calendar_candidate_identity_invalid",
@@ -912,7 +990,7 @@ def annotate_candidates_with_earnings_evidence(
     if candidates is None or not isinstance(candidates, pd.DataFrame) or candidates.empty:
         return candidates
     rows: list[dict[str, Any]] = []
-    snapshots: dict[str, tuple[dict[str, Any] | None, dict[str, Any] | None]] = {}
+    snapshots: dict[str, tuple[Mapping[str, Any] | None, dict[str, Any] | None]] = {}
     evidence_by_candidate: dict[tuple[str, str, str], dict[str, Any]] = {}
     for row in candidates.to_dict("records"):
         payload = dict(row)

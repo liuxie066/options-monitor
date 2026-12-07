@@ -4,11 +4,14 @@ from __future__ import annotations
 import hashlib
 import json
 import sqlite3
+import stat
+import threading
 from contextlib import closing, contextmanager
 from pathlib import Path
-from typing import Any, Callable, Sequence
+from typing import Any, Callable, NamedTuple, Sequence
 
 from src.infrastructure.private_storage import (
+    PRIVATE_DIRECTORY_MODE, PRIVATE_FILE_MODE,
     atomic_write_private_text, connect_private_sqlite, exclusive_private_file_lock, private_path,
 )
 
@@ -18,6 +21,57 @@ LEGACY_TABLES = (
 )
 MARKER = "bot_schema_migrations"
 VERSION = "bot-name-v1"
+_readiness_cache = threading.local()
+_FileState = tuple[int, int, int, int, int, int]
+
+
+class _ReadinessState(NamedTuple):
+    database: _FileState | None
+    manifest: _FileState | None
+    journal: _FileState | None
+    wal: _FileState | None
+    shm: _FileState | None
+    directory: _FileState | None
+
+    @property
+    def cacheable(self) -> bool:
+        # The WAL index is mmap-backed and can publish a commit after the WAL's
+        # metadata has changed. Rollback journals can also outlive a transaction.
+        return self.journal is None and self.wal is None
+
+
+def _file_state(path: Path) -> _FileState | None:
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return None
+    return (info.st_dev, info.st_ino, info.st_mode, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+
+def _readiness_state(path: Path) -> _ReadinessState:
+    return _ReadinessState(
+        _file_state(path),
+        _file_state(_manifest_path(path)),
+        _file_state(Path(f"{path}-journal")),
+        _file_state(Path(f"{path}-wal")),
+        _file_state(Path(f"{path}-shm")),
+        _file_state(path.parent),
+    )
+
+
+def _connect_bot_probe(
+    path: Path, state: _ReadinessState, connect: Callable[[], sqlite3.Connection], *, timeout: float = 1,
+) -> sqlite3.Connection:
+    # Keep the writer's SQLite open mode (especially on macOS) but avoid
+    # permission maintenance when every artifact already has private modes.
+    database, _, journal, wal, shm, directory = state
+    if (directory is not None and directory[2] == (stat.S_IFDIR | PRIVATE_DIRECTORY_MODE)
+            and database is not None and all(
+                entry is None or entry[2] == (stat.S_IFREG | PRIVATE_FILE_MODE)
+                for entry in (database, journal, wal, shm)
+            )):
+        return sqlite3.connect(path.as_uri() + "?mode=rw", uri=True, timeout=timeout)
+    return connect()
 
 
 @contextmanager
@@ -41,10 +95,10 @@ def _manifest_path(path: Path) -> Path:
 
 def _manifest(path: Path) -> dict[str, Any] | None:
     target = _manifest_path(path)
-    if not target.exists():
-        return None
     if target.is_symlink():
         raise ValueError("migration manifest must not be a symlink")
+    if not target.exists():
+        return None
     value = json.loads(target.read_text())
     if not isinstance(value, dict) or value.get("version") != VERSION or value.get("database") != str(path):
         raise ValueError("Bot migration manifest identity mismatch")
@@ -59,13 +113,23 @@ def _manifest(path: Path) -> dict[str, Any] | None:
 def assert_bot_ready(path: str | Path, *, connect: Callable[[], sqlite3.Connection] | None = None) -> None:
     """Check before schema ensure; connect must supply a fresh, owned connection to path."""
     target = private_path(path)
+    _bot_readiness(target, _readiness_state(target), connect=connect)
+
+
+def _bot_readiness(
+    target: Path, state: _ReadinessState, *, connect: Callable[[], sqlite3.Connection] | None,
+) -> tuple[int, bool] | None:
+    cached = getattr(_readiness_cache, "last", None)
+    key = (target, state, connect is not None)
+    if cached is not None and cached[0] == key:
+        return cached[1]
     manifest = _manifest(target)
     if manifest and manifest.get("status") != "complete":
         raise ValueError("Bot migration incomplete; run ./om bot migrate --dry-run")
-    if not target.exists():
+    if state.database is None:
         if manifest:
             raise ValueError("Bot migration database is missing")
-        return
+        return None
     # Online checks share the writer's open mode to avoid mixed-mode SQLite locks on macOS.
     with (closing(connect()) if connect is not None else _read_db(target)) as conn:
         conn.execute("PRAGMA query_only=ON")
@@ -80,6 +144,10 @@ def assert_bot_ready(path: str | Path, *, connect: Callable[[], sqlite3.Connecti
             row = conn.execute(f"SELECT database_id FROM {MARKER} WHERE version=?", (VERSION,)).fetchone()
             if not row or row[0] != manifest.get("database_id"):
                 raise ValueError("Bot migration database identity mismatch")
+        result = (conn.execute("PRAGMA schema_version").fetchone()[0], "bot_runs" in names)
+    if state.cacheable and _readiness_state(target) == state:
+        _readiness_cache.last = (key, result)
+    return result
 
 
 def _config(path: Path) -> tuple[dict[str, Any], str, bool]:

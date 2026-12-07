@@ -782,7 +782,6 @@ def _maybe_react(
         return {"attempted": False, "ok": True, "reason": "transport_managed"}
 
     try:
-        require_inbound_channel("feishu", settings.bot_config_path)
         api_response = reaction_fn(
             app_id=settings.app_id,
             app_secret=settings.app_secret,
@@ -898,6 +897,7 @@ def _maybe_reply(
             envelope=envelope,
             uuid=delivery_key or command_id,
             before_send=_reply_send_guard(claimed, authorize=authorize) if claimed is not None else None,
+            authorize_channel_in_guard=claimed is not None,
             allow_fallback=claimed is None or claimed.get("last_error") != REPLY_OUTCOME_UNKNOWN,
             select_fallback=(lambda: outbox.select_reply_fallback(delivery_key, attempt_count=claimed["attempt_count"]))
                             if outbox is not None else None,
@@ -1017,6 +1017,7 @@ def _retry_pending_feishu_reply(
             envelope=envelope,
             uuid=delivery_key,
             before_send=_reply_send_guard(record, authorize=authorize),
+            authorize_channel_in_guard=True,
             allow_fallback=record.get("last_error") != REPLY_OUTCOME_UNKNOWN,
             select_fallback=lambda: store.select_reply_fallback(delivery_key, attempt_count=record["attempt_count"]),
         )
@@ -1086,6 +1087,7 @@ def _deliver_feishu_reply(
     envelope: dict[str, Any],
     uuid: str | None,
     before_send: Callable[[], None] | None = None,
+    authorize_channel_in_guard: bool = False,
     allow_fallback: bool = True,
     select_fallback: Callable[[], bool] | None = None,
 ) -> dict[str, Any]:
@@ -1099,6 +1101,7 @@ def _deliver_feishu_reply(
             transport=transport,
             uuid=f"{uuid}:fallback" if selected and uuid else uuid,
             before_send=before_send,
+            authorize_channel_in_guard=authorize_channel_in_guard,
         )
         return {"api_response": api_response, "fallback_used": selected}
     except FeishuPermanentError as exc:
@@ -1120,6 +1123,7 @@ def _deliver_feishu_reply(
                 transport=fallback,
                 uuid=f"{uuid}:fallback" if uuid else None,
                 before_send=before_send,
+                authorize_channel_in_guard=authorize_channel_in_guard,
             )
         except ReplyAuthorizationError as blocked:
             raise ReplyAuthorizationError(str(blocked), provider_attempted=True, error_code=blocked.error_code) from blocked
@@ -1134,6 +1138,7 @@ def _call_feishu_reply_transport(
     transport: dict[str, Any],
     uuid: str | None,
     before_send: Callable[[], None] | None = None,
+    authorize_channel_in_guard: bool = False,
 ) -> dict[str, Any]:
     message_id = str(envelope.get("message_id") or "").strip()
     msg_type = str(transport.get("msg_type") or "").strip()
@@ -1150,10 +1155,11 @@ def _call_feishu_reply_transport(
         "reply_in_thread": bool(envelope.get("reply_in_thread")),
     }
     def authorize_send() -> None:
-        try:
-            require_inbound_channel("feishu", settings.bot_config_path)
-        except AgentToolError as exc:
-            raise ReplyAuthorizationError("reply channel unavailable", error_code=exc.code) from exc
+        if not authorize_channel_in_guard or before_send is None:
+            try:
+                require_inbound_channel("feishu", settings.bot_config_path)
+            except AgentToolError as exc:
+                raise ReplyAuthorizationError("reply channel unavailable", error_code=exc.code) from exc
         if before_send is not None:
             before_send()
 
