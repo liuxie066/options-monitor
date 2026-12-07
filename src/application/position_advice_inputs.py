@@ -12,6 +12,14 @@ from domain.domain.option_position_identity import normalize_account, normalize_
 from domain.domain.symbol_identity import canonical_symbol, symbol_market
 from domain.domain.trade_contract_identity import normalize_contract_expiration
 
+class AdviceHoldings(list):
+    """Holdings and the exact read snapshot from which they were selected."""
+
+    def __init__(self, rows, snapshot):
+        super().__init__(rows)
+        self.decision_snapshot = snapshot
+
+
 MAX_ADVICE_POSITIONS = 100
 
 
@@ -32,7 +40,8 @@ def read_advice_holdings(*, config: dict[str, Any], config_path: Path, base_dir:
     snapshot = snapshots.get(account) or {}
     if snapshot.get("snapshot_status") != "trusted":
         raise ValueError("canonical ledger evidence is unavailable; holdings were not treated as empty")
-    return attach_event_strategy_metadata(snapshot["account_position_lots"], snapshot.get("trade_events"))
+    return AdviceHoldings(attach_event_strategy_metadata(
+        snapshot["account_position_lots"], snapshot.get("trade_events")), snapshot)
 
 
 def aware_time(value: Any) -> datetime | None:

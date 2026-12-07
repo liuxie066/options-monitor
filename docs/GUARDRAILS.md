@@ -116,6 +116,8 @@ Wheel 纯配置、策略 hash 和启用窗口匹配由 `domain/domain/wheel/conf
 
 持仓风险上下文由 `ledger.api.build_position_risk_context` 等入口组装，旧 `positions.context_builder` 直接导出同一实现；账本内部不反向依赖持仓或交易编排。生命周期纯读模型与回执时间计算由领域层持有，原交易入口保留同一函数。`tests/test_position_context_owner.py` 验证入口同一性、真实快照的无数据库/取数组装、输入与账本不变，以及既有回执 hash 语义；原上下文与生命周期测试继续验证业务结果。
 
+普通 CSP 移仓历史的公共纯读入口是 `ledger.api.build_roll_histories`，由账本 history owner 处理账户、券商、lot 与正式费用证据；外部调用所需的生命周期组装沿用 `ledger.api.build_lifecycle_read_models_from_decision_snapshot`。live 决策快照复用同一观察的 canonical 投影和共享索引。重建的 plain dict 冻结快照没有该私有缓存，兼容路径复用已列入 `tests/test_position_projection_facade_inventory.py` 的 `queries.project_trade_event_log` 纯读投影入口；不另加直接 full-projection 调用，不开库、写入或发布投影。`tests/test_short_put_roll_full_cycle.py` 同时验证公共出口同一性、plain dict 无数据库调用、作用域隔离与 live 路径不重投影。
+
 Wheel 容量查询由 `ledger.api.read_wheel_capacity_context` 持有快照边界，复用既有只读仓储、决策快照和风险上下文 owner；不会初始化或修复账本。既有 writer lock 仍用于绑定账本与独立收件箱的证据，属于协调锁，不代表查询可以写业务数据。`tests/test_position_context_owner.py` 验证 SQLite query-only、跨进程锁实际持有、单次账本读取、账户隔离、缺失与真实空账户的区别，以及券商取数期间写入不会拼接进已冻结的两个上下文。
 
 历史成交恢复快照的八表 SQL 和恢复 hash 由 `ledger.api.read_trade_intake_recovery_snapshot` 统一持有；`auto_intake` 仅提供已校验的账户与 Inbox/state 观察，不自行访问业务 SQL。`tests/test_trade_recovery_snapshot_owner.py` 以迁移前协议的固定 hash 验证兼容，并覆盖八表账户隔离、WAL 并发提交下的一致快照、缺失证据拒绝和无初始化/修复。AST 门禁同时约束恢复编排重新开 SQLite 连接或执行 SQL，以及 outbox 经 facade 别名取得锁/事务或直接 CAS 的绕行；既有跨库 claim/恢复协调仍按各自 owner 保留，不能由这项读取测试推导其原子性。

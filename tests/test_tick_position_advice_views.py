@@ -121,9 +121,11 @@ def test_invalid_verified_roll_does_not_destroy_close_row(tmp_path: Path, roll_r
         assert any(gap["reason"] == "roll_advice_invalid" for gap in brief["data_gaps"])
 
 
-@pytest.mark.parametrize("option_type,label,delta", [("call", "CC 向上移仓", "+5"), ("put", "CSP 向下移仓", "-5")])
+@pytest.mark.parametrize("option_type,label,delta", [("call", "NVDA｜向上移仓", "+5"), ("put", "NVDA｜向下移仓", "-5")])
 def test_roll_concise_text_card_parity_and_first_target(tmp_path: Path, option_type, label, delta) -> None:
     row = position_row(option_type=option_type)
+    row["roll_advice"]["candidates"][1].update(strike=999, expiration="2026-09-18",
+        evidence={"old_ask":1,"new_bid":9.99})
     brief = roll_brief(base=tmp_path, rows=[row])
     identity = next(iter(daily_brief_roll_notification_identities(brief)))
     outputs = [renderer.render_candidate_alert(brief, [identity]),
@@ -132,13 +134,12 @@ def test_roll_concise_text_card_parity_and_first_target(tmp_path: Path, option_t
         renderer.render_fixed_report_text(brief), renderer.render_query_brief(brief)]
     for text in outputs:
         assert "持仓" in text and label in text
-        assert row["contract_symbol"] in text
-        assert row["roll_advice"]["candidates"][0]["contract"] in text
-        assert "SECOND_TARGET_NEVER_DISPLAY" not in text
-        assert "平仓 ask USD 1" in text and "开仓 bid USD 2" in text
-        assert f"USD {delta}" in text
-        assert "净收取" in text and "95" in text
-        assert "增量期收益率" in text and "增量年化" in text
+        kind = option_type.title()
+        target_strike = 105 if option_type == "call" else 95
+        assert f"买回 08-21 $100 {kind}｜ask 1" in text
+        assert f"卖出 08-21 ${target_strike} {kind}｜bid 2" in text
+        assert "SECOND_TARGET_NEVER_DISPLAY" not in text and "09-18 $999" not in text and "9.99" not in text
+        assert "1张 · 本次净收 $95/张 · 增量年化 11.2%" in text
         _assert_roll_explanations_absent(text)
         assert "预计锁定收益" not in text
 
@@ -173,13 +174,15 @@ def test_roll_notifications_omit_explanations_and_preserve_values(
         message = render(brief)
 
     lines = message.splitlines()
-    assert "平仓 ask USD 1.81234；开仓 bid USD 2.11234" in lines
-    assert "合计 2 手" in lines
-    assert "每手净收取：USD 24.37" in lines
+    kind = option_type.title()
+    strike = 105 if option_type == "call" else 95
+    assert f"买回 08-21 $100 {kind}｜ask 1.81234" in lines
+    assert f"卖出 08-21 ${strike} {kind}｜bid 2.11234" in lines
+    assert "2张 · 单张试算 · 本次净收 $24.37/张 · 增量年化 3.9%" in lines
     assert "共 2 笔" not in message and "合计净收取" not in message
-    assert message.count("旧仓买回") == 1
+    assert message.count("买回 ") == 1
     assert "24.3734" not in message
-    assert "增量期收益率 0.3%；增量年化 3.9%" in lines
+    assert ("全程预计净收（整单均摊） 暂不可用" in lines) == (option_type == "put")
     assert not any(line.startswith("参考｜") for line in lines)
     _assert_roll_explanations_absent(message)
     for removed in ("()", "（）"):
@@ -194,16 +197,14 @@ def test_roll_optional_contract_code_and_total_precision(tmp_path: Path, old_cod
     row["roll_advice"]["position"].update(contract_symbol=old_code, currency=currency)
     brief = roll_brief(base=tmp_path, rows=[row])
     message = renderer.render_fixed_report_card_markdown(brief)
-    contract_line = next(line for line in message.splitlines() if "旧仓买回：" in line)
-    old_leg = contract_line.split("；新仓卖出：", 1)[0]
-    assert "()" not in contract_line and "（）" not in contract_line
+    prefix = "$" if currency == "USD" else "HK$"
+    assert f"买回 08-21 {prefix}100 Put｜ask 1" in message
+    assert f"卖出 08-21 {prefix}95 Put｜bid 2" in message
+    assert "()" not in message and "（）" not in message
     if old_code and old_code.strip():
-        assert f"（{old_code}）" in old_leg
-    else:
-        assert "Put（" not in old_leg
-    assert f"（{row['roll_advice']['candidates'][0]['contract']}）" in contract_line
-    assert f"每手净收取：{currency} 1234.57" in message
-    assert f"平仓 ask {currency} 1；开仓 bid {currency} 2" in message
+        assert old_code not in message
+    assert row['roll_advice']['candidates'][0]['contract'] not in message
+    assert f"本次净收 {prefix}1234.57/张" in message
     _assert_roll_explanations_absent(message)
 
 
@@ -220,8 +221,8 @@ def test_debit_cc_is_not_revived_as_an_actionable_roll(tmp_path: Path) -> None:
     assert daily_brief_position_roll(row) is None
     assert not daily_brief_roll_notification_identities(brief)
     for text in (renderer.render_fixed_report_text(brief), renderer.render_query_brief(brief)):
-        assert "CC 向上移仓" not in text
-        assert "净收取" not in text
+        assert "NVDA｜向上移仓" not in text
+        assert "本次净收" not in text
         assert row["roll_advice"]["candidates"][0]["contract"] not in text
 
 
@@ -230,7 +231,7 @@ def test_zero_cash_rolls_suppressed_and_positive_same_expiration_eligible(tmp_pa
     row = position_row(credit=0, option_type=option_type)
     assert daily_brief_position_roll(row) is None
     text = renderer.render_fixed_report_text(roll_brief(base=tmp_path, rows=[row]))
-    assert "净收取：USD 0" not in text
+    assert "本次净收 $0/张" not in text
     assert daily_brief_position_roll(position_row(option_type=option_type)) is not None
 
 
@@ -240,22 +241,22 @@ def test_plain_hold_and_missing_disabled_roll_stay_suppressed(tmp_path: Path) ->
     brief = roll_brief(base=tmp_path, rows=[row])
     assert not daily_brief_roll_notification_identities(brief)
     text = renderer.render_fixed_report_text(brief)
-    assert "CC 向上移仓" not in text
+    assert "NVDA｜向上移仓" not in text
     assert "缺口摘要：1 条暂无法评估" in text
-    assert "旧仓买回" not in text
+    assert "买回 " not in text
 
     row.update(evaluation_status="evaluable", quote_status="priced")
     text = renderer.render_fixed_report_text(brief)
     assert "普通持有 1 条" in text
     assert "暂无法评估" not in text
-    assert "CC 向上移仓" not in text
+    assert "NVDA｜向上移仓" not in text
 
 
 def test_expired_roll_is_not_actionable_in_query_or_new_fixed_report(tmp_path: Path) -> None:
     brief = roll_brief(base=tmp_path)
     later = {"query_time_utc": "2026-07-21T14:02:00Z"}
-    assert "CC 向上移仓" not in renderer.render_query_brief(brief, context=later)
-    assert "CC 向上移仓" not in renderer.render_fixed_report_text(
+    assert "NVDA｜向上移仓" not in renderer.render_query_brief(brief, context=later)
+    assert "NVDA｜向上移仓" not in renderer.render_fixed_report_text(
         brief, context={"advice_time_utc": "2026-07-21T14:02:00Z"})
 
 
@@ -279,7 +280,7 @@ def test_roll_only_scheduled_alert_dedup_and_new_old_lot(monkeypatch, tmp_path: 
     calls = []
     _patch_sender(monkeypatch, calls=calls)
     assert _run_flow(_request(tmp_path, run_id="first", fixed=False).request) == 0
-    assert len(calls) == 1 and "持仓" in calls[0]["message"] and "CC 向上移仓" in calls[0]["message"]
+    assert len(calls) == 1 and "持仓" in calls[0]["message"] and "NVDA｜向上移仓" in calls[0]["message"]
     assert _run_flow(_request(tmp_path, run_id="again", fixed=False).request) == 0
     assert len(calls) == 1
     rows.append(position_row(lot="other-lot"))
@@ -319,9 +320,9 @@ def test_grouped_roll_alert_acknowledges_all_lots_and_does_not_repeat(monkeypatc
         roll_brief(base=tmp_path, rows=rows))
     assert not state["pending_candidates"]
     assert len(calls) == 1
-    assert calls[0]["message"].count("旧仓买回") == 1
-    assert "合计 3 手" in calls[0]["message"]
-    assert "每手净收取：USD 95.00" in calls[0]["message"]
+    assert calls[0]["message"].count("买回 ") == 1
+    assert "3张 · 单张试算" in calls[0]["message"]
+    assert "本次净收 $95/张" in calls[0]["message"]
     assert "共 3 笔" not in calls[0]["message"] and "合计净收取" not in calls[0]["message"]
     assert _run_flow(_request(tmp_path, run_id="grouped-again", fixed=False).request) == 0
     assert len(calls) == 1
@@ -341,7 +342,7 @@ def test_display_budget_acknowledges_only_shown_roll_positions(monkeypatch, tmp_
     assert len(state["pending_candidates"]) == 4
     expected = daily_brief_roll_notification_identities(roll_brief(base=tmp_path, rows=rows[:3]))
     assert set(state["alerted_candidates"]) == set(expected)
-    assert calls[0]["message"].count("旧仓买回") == 3
+    assert calls[0]["message"].count("买回 ") == 3
     assert all(row["position_lot_id"] not in calls[0]["message"] for row in rows)
 
 
@@ -375,7 +376,7 @@ def test_tick_roll_section_omissions_preserve_eligibility_and_acknowledgements(
     assert len(calls) == 1
     message = calls[0]["message"]
     shown = min(row_count, 3)
-    assert message.count("旧仓买回") == shown
+    assert message.count("买回 ") == shown
     if row_count > shown:
         assert f"{label}子区上限 3 条，另有 {row_count - shown} 条未展开" in message
     else:

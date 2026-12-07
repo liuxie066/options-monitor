@@ -254,5 +254,5 @@ def test_real_tick_report_flows_unchanged_into_agent_advice(tmp_path, monkeypatc
     assert output["rows"][0]["roll_advice"] == roll
     rendered = render_fixed_report(daily["brief"], context={"query_time_utc": now.isoformat()})
     assert "持仓" in rendered
-    assert roll["candidates"][0]["contract"] in rendered
-    assert "平仓 ask USD 5" in rendered and "开仓 bid USD 6.5" in rendered
+    assert "卖出 " in rendered
+    assert "｜ask 5" in rendered and "｜bid 6.5" in rendered

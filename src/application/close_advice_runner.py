@@ -96,6 +96,8 @@ OUTPUT_COLUMNS = [
     "strategy_group_id",
     "leg_role",
     "source_stock_lot_id",
+    "source_wheel_branch_id",
+    "strategy",
     "quote_mode",
     "required_data_snapshot_plan_id",
     "required_data_snapshot_manifest_sha256",
@@ -839,7 +841,7 @@ def _lifecycle_not_evaluable_row(
 def _position_relationship_fields(pos: dict[str, Any]) -> dict[str, str | None]:
     return {
         field: str(pos.get(field) or "").strip() or None
-        for field in ("strategy_group_id", "leg_role", "source_stock_lot_id")
+        for field in ("strategy_group_id", "leg_role", "source_stock_lot_id", "source_wheel_branch_id", "strategy")
     }
 
 

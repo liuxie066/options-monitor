@@ -12,8 +12,8 @@ Limitations: this captures Python import edges only. It does not see dynamic imp
 
 ## Summary
 
-- Python files scanned: 1587 (`src`: 632, `domain`: 104, `scripts`: 37, `tests`: 814)
-- Internal import edges: 14169 total, 4658 production/script edges excluding tests
+- Python files scanned: 1590 (`src`: 633, `domain`: 105, `scripts`: 37, `tests`: 815)
+- Internal import edges: 14222 total, 4674 production/script edges excluding tests
 - Parse errors: 0
 - Boundary guard status: **PASS**
 - Production module cycles: 0
@@ -31,7 +31,7 @@ flowchart LR
   domain_services["domain.services"]
   domain["domain.domain"]
   storage["domain.storage"]
-  application -->|745| domain
+  application -->|754| domain
   application -->|4| domain_services
   application -->|233| infrastructure
   application -->|66| storage
@@ -49,8 +49,8 @@ flowchart LR
   scripts -->|2| tests
   src -->|1| application
   storage -->|1| domain
-  tests -->|7063| application
-  tests -->|849| domain
+  tests -->|7091| application
+  tests -->|853| domain
   tests -->|2| domain_services
   tests -->|507| infrastructure
   tests -->|530| interfaces
@@ -62,7 +62,7 @@ flowchart LR
 
 | from | to | imports |
 |---|---|---|
-| application | domain | 745 |
+| application | domain | 754 |
 | interfaces | application | 251 |
 | application | infrastructure | 233 |
 | scripts | application | 105 |
@@ -85,8 +85,8 @@ flowchart LR
 
 | from | to | imports |
 |---|---|---|
-| tests | application | 7063 |
-| tests | domain | 849 |
+| tests | application | 7091 |
+| tests | domain | 853 |
 | tests | interfaces | 530 |
 | tests | infrastructure | 507 |
 | tests | scripts | 105 |
@@ -99,17 +99,17 @@ The full compressed Mermaid graph is in [`docs/dependency_graph.mmd`](dependency
 
 | from | to | imports |
 |---|---|---|
-| src.application | domain.domain | 325 |
+| src.application | domain.domain | 326 |
 | src.interfaces | src.application | 205 |
-| src.application.ledger | domain.domain | 190 |
+| src.application.ledger | domain.domain | 196 |
 | src.application | src.infrastructure | 172 |
 | scripts | src.application | 85 |
-| src.application.ledger | domain.domain.ledger | 80 |
+| src.application.ledger | domain.domain.ledger | 82 |
 | src.application.trades | domain.domain | 73 |
 | src.application.trades | src.application | 56 |
 | src.application | domain.storage | 51 |
 | src.infrastructure | src.application | 47 |
-| src.application | src.application.ledger | 44 |
+| src.application | src.application.ledger | 45 |
 | src.application.research | src.application | 37 |
 | src.application.trades | src.application.ledger | 32 |
 | domain.domain | domain.domain.ledger | 32 |
@@ -186,26 +186,26 @@ Package-level cycles are expected to be noisier because many flat `src.applicati
 | module | incoming imports |
 |---|---|
 | src.application.agent_tool_contracts | 152 |
-| domain.domain.symbol_identity | 103 |
+| domain.domain.symbol_identity | 104 |
 | src.application.payload_helpers | 99 |
-| src.application.ledger.api | 96 |
+| src.application.ledger.api | 97 |
 | src.application.agent_tool_config | 80 |
 | src.application.account_config | 80 |
 | domain.domain.trade_contract_identity | 73 |
-| domain.domain.option_position_identity | 65 |
+| domain.domain.option_position_identity | 66 |
 | src.infrastructure.io_utils | 61 |
 | domain.domain.decision_state_fingerprint | 61 |
 | src.application.runtime_paths | 60 |
 | domain.domain.ledger.position_fields | 55 |
 | src.application.plugin_runtime | 54 |
 | src.infrastructure.futu_gateway | 43 |
-| domain.domain.trade_execution | 42 |
+| domain.domain.trade_execution | 43 |
 
 ### Highest Fan-Out Production Modules
 
 | module | outgoing imports |
 |---|---|
-| src.application.ledger.api | 57 |
+| src.application.ledger.api | 58 |
 | src.application.trades.auto_intake | 49 |
 | src.application.ledger.trade_attribution | 41 |
 | src.interfaces.cli.main | 41 |
@@ -216,10 +216,10 @@ Package-level cycles are expected to be noisier because many flat `src.applicati
 | src.application.pipeline_watchlist | 33 |
 | src.application.daily_decision_brief_service | 32 |
 | src.application.ledger.queries | 32 |
+| src.application.short_put_roll | 32 |
 | src.application.tick_notification_flow | 31 |
 | src.interfaces.cli.option_positions | 31 |
 | src.application.agent_tools.positions | 30 |
-| src.application.channels.wechat_clawbot.inbound | 30 |
 
 ## Reading
 

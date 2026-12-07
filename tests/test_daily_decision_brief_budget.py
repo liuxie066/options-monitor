@@ -194,7 +194,7 @@ def test_channel_fitting_uses_actual_card_deadline_over_close_group_deadline() -
         context={"advice_time_utc": "2026-07-20T14:04:00Z", "next_fixed_report_at_utc": "2026-07-20T15:00:00Z"},
         fits=lambda blocks, text: sum(row.tier == "action" for row in blocks) <= 1)
     assert {row["identity"]: row["state"] for row in result["display_evidence"]} == {identity: "expanded"}
-    assert "CC 向上移仓" in result["text"]
+    assert "NVDA｜向上移仓" in result["text"]
     assert sum(row.tier == "action" for row in result["markdown_blocks"]) == 1
 
 
@@ -210,7 +210,7 @@ def test_cross_target_close_group_fitting_keeps_down_turn_and_exact_evidence() -
         fits=lambda blocks, text: sum(row.tier == "action" for row in blocks) <= 2)
     states = {row["identity"]: row["state"] for row in result["display_evidence"]}
     assert [states[identity] for identity in identities] == ["expanded", "not_shown", "not_shown", "expanded"]
-    assert "CC 向上移仓" in result["text"] and "CSP 向下移仓" in result["text"]
+    assert "NVDA｜向上移仓" in result["text"] and "NVDA｜向下移仓" in result["text"]
     assert sum(row.tier == "action" for row in result["markdown_blocks"]) == 2
 
 
