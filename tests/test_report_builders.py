@@ -35,7 +35,7 @@ def test_build_symbols_summary_tolerates_missing_annualized_return_column(tmp_pa
 
     txt = txt_path.read_text(encoding='utf-8')
     assert '年化 -' in txt
-    assert '净收入 -' in txt
+    assert '净权利金 —/张' in txt
 
     df = pd.read_csv(csv_path)
     assert 'annualized_return' in df.columns

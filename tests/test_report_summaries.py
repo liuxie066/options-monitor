@@ -96,4 +96,4 @@ def test_put_summary_notification_uses_candidate_limit(limit):
         if limit is None:
             assert "挂单" not in message and "—" in message
         else:
-            assert "0.83" in message and "挂单" in message
+            assert "0.83" in message and "建议卖出限价" in message

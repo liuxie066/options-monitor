@@ -12,7 +12,7 @@ from typing import Any
 import pandas as pd
 
 from domain.domain.strategy_core import rank_candidates, explain_ranked_candidates
-from domain.domain.symbol_identity import symbol_currency
+from src.application.report_formatting import native_option_currency
 from src.application.numeric_helpers import safe_float as _safe_float
 
 
@@ -179,9 +179,11 @@ def _build_ranked_row(
         'delta': _safe_float(top.get('delta')) if 'delta' in top else None,
         'iv': _safe_float(top.get('implied_volatility')) if 'implied_volatility' in top else None,
         'mid': _safe_float(top.get('mid')) if 'mid' in top else None,
+        'sell_limit': _safe_float(top.get('sell_limit')),
         'bid': _safe_float(top.get('bid')) if 'bid' in top else None,
         'ask': _safe_float(top.get('ask')) if 'ask' in top else None,
-        'option_ccy': symbol_currency(symbol),
+        'option_ccy': (native_option_currency(top.get('currency'))
+                       or native_option_currency(top.get('option_ccy'), symbol=symbol)),
         'symbol_concentration_current': _safe_float(top.get('symbol_concentration_current')),
         'position_sizing_basis': _safe_text(top.get('position_sizing_basis')),
         'symbol_concentration_after_existing_assignments': _safe_float(top.get('symbol_concentration_after_existing_assignments')),

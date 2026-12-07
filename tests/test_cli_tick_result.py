@@ -75,6 +75,8 @@ def test_human_tick_displays_only_this_run_with_existing_renderer(monkeypatch, t
         assert rendered[0]["run_id"] == "current"
         # Historical/expired live snapshots must use the existing freshness rule.
         assert rendered[0]["actionability"] == ("blocked" if kind == "failed" else "planning_only")
+        assert "多个候选共享现金" in output
+        assert "多个 CSP 候选共享" not in output
         assert "年化非收益承诺" in output
         assert "估算非成交" in output
         if kind == "failed":

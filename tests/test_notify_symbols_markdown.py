@@ -200,14 +200,11 @@ def test_notify_symbols_markdown_put_layout() -> None:
 """
     out = _render_legacy("", alerts, account_label="LX")
 
-    expected = """CSP
-
-**[lx] 腾讯｜CSP｜2026-04-29 460P**
-收益｜权利金=5.730 (HKD) | 年化 17.21% | 净收 557
+    expected = """**[lx] 腾讯｜2026-04-29 460P**
+收益｜建议卖出限价 HK$5.73 | 折算年化 17.21% | 净权利金 HK$557.00/张
 合约｜行权价=460 | 数量=1张(默认) | DTE=26
 风控｜风险=中性 | delta=-0.23 | IV=暂不可用
 资金｜保证金占用=¥110,720 (CNY)
-操作｜建议挂单=5.730
 备注｜通过准入后，收益/风险组合较强，值得优先看。
 """
     assert out == expected
@@ -255,7 +252,7 @@ def test_notify_symbols_markdown_call_layout_ignores_changes_input() -> None:
 """
     out = _render_legacy(changes, alerts, account_label="SY")
 
-    assert "**[sy] 英伟达｜CC｜2026-06-18 180C**" in out
+    assert "**[sy] 英伟达｜2026-06-18 180C**" in out
     assert "数量=2张(可覆盖)" in out
     assert "持仓｜总股数=200 | 已占用=0 | 可用=200 | 可覆盖=2张" in out
     assert "变化" not in out
@@ -448,7 +445,7 @@ def test_notification_ignores_option_contract_display_name(tmp_path) -> None:
 
     assert "PDD 260626 91.00C" not in alerts
     assert "PDD 260626 91.00C" not in out
-    assert "CSP PDD 78P" in out
+    assert "PDD 78P" in out
 
 
 def test_alert_engine_high_priority_orders_by_strategy_then_strength() -> None:
@@ -522,11 +519,12 @@ def test_build_notification_keeps_per_strategy_capacity() -> None:
 
     out = _render_legacy("", alerts, account_label="LX")
 
-    assert out.count("｜CSP｜") == 5
+    assert sum("PUT" in line and line.startswith("**[") for line in out.splitlines()) == 5
     assert "PUT5" in out
     assert "PUT6" not in out
     assert "CALL1" in out
-    assert out.count("｜CC｜") == 1
+    assert out.count("**[lx] CALL1｜2026-06-19 180C**") == 1
+    assert "｜CC｜" not in out
 
 
 def test_build_notification_keeps_medium_strategy_when_high_exists() -> None:
@@ -552,7 +550,7 @@ def test_build_notification_keeps_medium_strategy_when_high_exists() -> None:
 
     assert "NVDA" in out
     assert "MSFT" in out
-    assert out.index("CSP") < out.index("CC")
+    assert out.index("NVDA") < out.index("CC")
 
 
 @pytest.mark.parametrize("symbol,currency", [("NVDA", "USD"), ("0700.HK", "HKD")])

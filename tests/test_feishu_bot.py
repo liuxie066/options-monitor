@@ -671,7 +671,7 @@ def test_real_notification_renderers_preserve_content_and_visible_blank_paragrap
 
     assert daily_brief.startswith("# OM · 决策简报 · lx")
     assert "状态｜当前简报" in daily_brief
-    assert "\n## CSP\n" in daily_brief
+    assert "\n## CSP\n" not in daily_brief
     assert "合约｜2026-08-21 100 Put" in trade_receipt
     assert "## 可选批次" in trade_receipt
     assert "## 已完成" in maintenance_receipt and "## 失败" in maintenance_receipt

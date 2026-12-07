@@ -301,13 +301,13 @@ def test_full_renderer_is_compact_human_readable_and_allowlisted() -> None:
     assert "状态｜今日首次 · 10:00 批次" in message
     assert "市场｜美股" in message
     assert "数据｜美东 10:03 / 北京 22:03" in message
-    assert "## CSP" in message
+    assert "## CSP" not in message
     assert "## 持仓" in message
     assert "汇总｜共 3 条，需处理 1 条，缺口摘要：2 条暂无法评估。" in message
     assert "## 资金" in message
-    assert "MSFT｜CSP｜08-21 $400 Put（策略排序 1）" in message
-    assert "NVDA｜CSP｜08-21 $100 Put（策略排序 2）" in message
-    assert "AAPL｜CC｜08-21 $250 Call（策略排序 1）" in message
+    assert "MSFT｜08-21 $400 Put（策略排序 1）" in message
+    assert "NVDA｜08-21 $100 Put（策略排序 2）" in message
+    assert "AAPL｜08-21 $250 Call（策略排序 1）" in message
     assert "组合增强" not in message
     assert "TSLA" not in message
     assert message.count("暂无法评估") == 1
@@ -315,7 +315,7 @@ def test_full_renderer_is_compact_human_readable_and_allowlisted() -> None:
     assert "FUTU" not in message
     assert "MSFT 08-21 $400 Put｜按当前现金最多 2 手" in message
     assert "NVDA 08-21 $100 Put｜按当前现金最多 5 手" in message
-    assert "多个 CSP 候选共享同一现金额度，手数不能相加" in message
+    assert "多个候选共享同一现金额度，手数不能相加" in message
     assert_mobile_flat_markdown(message)
     _assert_no_internal_leak(message)
     _assert_no_internal_leak(view)
@@ -338,12 +338,16 @@ def test_fixed_report_always_shows_candidate_families(render, populated_family, 
 
     message = render(brief, context=_scheduled_context())
 
-    assert message.index("## CSP") < message.index("## CC") < message.index("## 持仓") < message.index("## 资金")
+    assert message.index("## CC") < message.index("## 持仓") < message.index("## 资金")
     assert "## 组合增强" not in message
     if with_wheel:
         assert message.index("## CC") < message.index("## Wheel") < message.index("## 持仓")
     for family, label in (("sell_put", "CSP"), ("covered_call", "CC")):
-        assert (f"## {label}\n暂无合适合约" in message) == (family != populated_family)
+        if family == "covered_call":
+            assert (f"## {label}\n暂无合适合约" in message) == (family != populated_family)
+        else:
+            assert "## CSP" not in message
+            assert ("暂无合适合约" in message.split("## CC", 1)[0]) == (family != populated_family)
     assert "本轮暂无符合条件的候选" not in message
     assert_mobile_flat_markdown(message)
 
@@ -360,7 +364,7 @@ def test_fixed_report_empty_family_preserves_data_failure(render, reason) -> Non
 
     message = render(brief, context=_scheduled_context())
 
-    assert "## CSP\n候选数据不完整，暂无法评估" in message
+    assert "候选数据不完整，暂无法评估" in message
     assert "## CC\n暂无合适合约" in message
     assert "## 组合增强" not in message
 
@@ -377,7 +381,7 @@ def test_candidate_metrics_show_own_capacity(render, family, contracts) -> None:
     brief["capacity"] = {family: {"contracts_available": 999}}
 
     message = render(brief, context=_scheduled_context())
-    prefix = "权利金 " if render is render_fixed_report_card_markdown else "指标｜"
+    prefix = "建议卖出限价 " if render is render_fixed_report_card_markdown else "指标｜"
     metric_line = next(line for line in message.splitlines() if line.startswith(prefix))
 
     expected = f"最多 {contracts} 手" if contracts is not None else "最多手数暂不可用"
@@ -405,13 +409,13 @@ def test_csp_premium_uses_only_sealed_sell_limit(price_fields) -> None:
     premium = "$0.83" if price_fields.get("sell_limit") == 0.83 else "—"
 
     view = build_daily_brief_user_view(brief)["candidates"][0]
-    assert view["income_card"] == f"{premium} / $62.00"
-    assert view["metric_fields"]["quote"] == f"权利金 {premium} · 中点 $0.82"
+    assert view["income_card"] == f"{premium} / 净权利金 $62.00/张"
+    assert view["metric_fields"]["quote"] == f"建议卖出限价 {premium}"
     for render in (render_full_brief, render_fixed_report, render_fixed_report_card_markdown,
                    render_fixed_report_text, render_query_brief):
         message = render(brief)
-        assert f"权利金 {premium} · 中点 $0.82" in message
-        assert "预计净收入 $62.00" in message
+        assert f"建议卖出限价 {premium}" in message
+        assert "净权利金 $62.00/张" in message
         assert "持有期净收益 0.6%" in message
         assert "权利金 $0.82" not in message
     assert brief == original
@@ -424,8 +428,8 @@ def test_csp_without_limit_or_mid_keeps_bid_ask_as_market_quote() -> None:
     brief["candidates"] = {"sell_put": [row]}
 
     view = build_daily_brief_user_view(brief)["candidates"][0]
-    assert view["metric_fields"]["quote"] == "权利金 — · Bid/Ask $0.76/$0.88"
-    assert view["income_card"] == "— / $62.00"
+    assert view["metric_fields"]["quote"] == "建议卖出限价 — · Bid/Ask $0.76/$0.88"
+    assert view["income_card"] == "— / 净权利金 $62.00/张"
 
 
 def test_fixed_report_renders_wheel_after_covered_call() -> None:
@@ -1076,7 +1080,7 @@ def test_delta_and_recovery_add_change_banner_but_keep_current_snapshot() -> Non
     assert "状态｜盘中更新 · 10:00 批次" in delta
     assert "较上一轮：新增 1 个 CSP 候选" in delta
     assert "MSFT 08-21 $400 Put 条件容量 1 → 2 手" in delta
-    assert "MSFT｜CSP｜08-21 $400 Put（策略排序 1）" in delta
+    assert "MSFT｜08-21 $400 Put（策略排序 1）" in delta
     assert "secret-in-diff" not in delta
 
     recovery = render_daily_brief_lifecycle(
@@ -1089,7 +1093,7 @@ def test_delta_and_recovery_add_change_banner_but_keep_current_snapshot() -> Non
     )
     assert "状态｜数据已恢复 · 10:00 批次" in recovery
     assert "数据已恢复，以下为当前结果。" in recovery
-    assert "MSFT｜CSP｜08-21 $400 Put（策略排序 1）" in recovery
+    assert "MSFT｜08-21 $400 Put（策略排序 1）" in recovery
 
 
 def test_old_candidate_diff_vocabulary_is_not_mislabeled_as_position_change() -> None:
@@ -1175,7 +1179,7 @@ def test_malformed_fields_and_unknown_enums_do_not_echo_raw_values() -> None:
     assert message.startswith("# OM · 决策简报 · lx")
     assert "市场｜市场" in message
     assert "数据｜数据时间未知" in message
-    assert "TCOM｜CSP｜合约信息不完整（策略排序 1）" in message
+    assert "TCOM｜合约信息不完整（策略排序 1）" in message
     for raw in (
         "FUTURE_MARKET",
         "FUTURE_STATE",
@@ -1245,13 +1249,13 @@ def test_renderer_honors_section_limits() -> None:
         },
     )
 
-    assert "P0｜CSP" in message
-    assert "P1｜CSP" in message
-    assert "P2｜CSP" not in message
+    assert "P0｜" in message
+    assert "P1｜" in message
+    assert "P2｜" not in message
     assert "汇总｜共 8 条，需处理 8 条，本消息展示 2 条。" in message
     assert "持仓未展开" not in message
-    assert "C0｜CSP" in message and "C6｜CSP" in message
-    assert "C7｜CSP" not in message
+    assert "C0｜" in message and "C6｜" in message
+    assert "C7｜" not in message
     assert "展示范围｜CSP 本轮 20 个候选，入选 7 个，另有 13 个未展开" in message
 
     # Retired mixed limits cannot consume independent section or opening quotas.
@@ -1264,8 +1268,8 @@ def test_renderer_honors_section_limits() -> None:
         candidate_brief,
         limits={"max_items_per_account": 7, "max_candidates_per_strategy": 7},
     )
-    assert "C6｜CSP" in message
-    assert "C7｜CSP" not in message
+    assert "C6｜" in message
+    assert "C7｜" not in message
     assert "展示范围｜CSP 本轮 20 个候选，入选 7 个，另有 13 个未展开" in message
     assert "C6 08-21 $106 Put｜按当前现金最多 1 手" in message
     assert "C7 08-21 $107 Put｜按当前现金最多 1 手" not in message
@@ -1397,8 +1401,8 @@ def test_candidate_omission_note_sits_after_its_family_cards(
     assert message.count(note) == 1
     assert "开仓分区上限" not in message
     assert (
-        message.index(csp_heading)
-        < message.index("C2｜CSP")
+        message.index("C0｜")
+        < message.index("C2｜")
         < message.index(note)
         < message.index(wheel_heading)
     )
@@ -1592,9 +1596,9 @@ def test_material_candidates_respect_limit_and_keep_funds_in_sync() -> None:
         limits={"max_total_items": 1},
     )
 
-    assert "C0｜CSP｜08-21 $100 Put（策略排序 1）" in message
-    assert "C2｜CSP" not in message
-    assert "C3｜CSP｜08-21 $103 Put（策略排序 4）" not in message
+    assert "C0｜08-21 $100 Put（策略排序 1）" in message
+    assert "C2｜" not in message
+    assert "C3｜08-21 $103 Put（策略排序 4）" not in message
     assert "展示范围｜CSP 本轮 4 个候选，入选 1 个，另有 3 个未展开" in message
     assert "C0 08-21 $100 Put｜按当前现金最多 1 手" in message
     assert "C3 08-21 $103 Put｜按当前现金最多 4 手" not in message
@@ -1702,7 +1706,7 @@ def test_renderer_honors_total_length_bound() -> None:
     assert len(message) <= 12_000
     assert "展示范围｜正文大小限制：撤去" in message
     for row in brief["candidates"]["sell_put"]:
-        title = f"{row['symbol']}｜CSP｜08-21 ${row['strike']} Put（策略排序 {row['rank']}）"
+        title = f"{row['symbol']}｜08-21 ${row['strike']} Put（策略排序 {row['rank']}）"
         assert (title in message) == (f"**{title}**\n" in message)
     assert "消息已按总长度上限截断" not in message
 
@@ -1742,7 +1746,7 @@ def test_notification_and_query_projections_use_plain_language_and_account_funds
     fixed = render_fixed_report(brief, context=_scheduled_context())
     assert fixed.startswith("# OM · 决策简报 · lx")
     assert "状态｜10:00 批次" in fixed
-    assert "## CSP" in fixed
+    assert "## CSP" not in fixed
     assert "现金总额｜$180,000.00" not in fixed
     assert "现金总额（折CNY）｜¥1,260,000.00" in fixed
     assert "可用于期权开仓｜$75,000.00" not in fixed
@@ -1757,12 +1761,13 @@ def test_notification_and_query_projections_use_plain_language_and_account_funds
         context=alert_context,
     )
     assert "状态｜新增候选 · 10:30 发现" in alert
-    assert "## CSP" in alert
+    assert "## CSP" not in alert
     assert "### 新增策略候选" in alert
     assert "## 持仓" not in alert
-    assert "AAPL｜CC" in alert
+    assert "AAPL｜08-21 $250 Call（策略排序 1）" in alert
+    assert "## CC" in alert
     assert "补充｜CSP 本轮 2 个候选，入选 1 个，另有 1 个未展开" in alert
-    assert "MSFT｜CSP" in alert
+    assert "MSFT｜08-21 $400 Put" in alert
     assert "NVDA｜CSP" not in alert
     assert "较上一轮" not in alert
     assert "现金总额｜$180,000.00" not in alert
@@ -2029,7 +2034,7 @@ def test_event_date_change_summary_names_candidate_and_expiry_relation() -> None
 
     assert "较上一轮：NVDA 08-21 $100 Put 财报日期调整至 8 月 5 日，现在早于当前 Put 到期日。" in message
     assert message.count("进入当前合约关注窗口") == 0
-    assert "NVDA｜CSP｜08-21 $100 Put（策略排序 2）" in message
+    assert "NVDA｜08-21 $100 Put（策略排序 2）" in message
 
 
 def test_event_evidence_degradation_summary_does_not_claim_event_removal() -> None:
@@ -2110,7 +2115,7 @@ def test_retired_ai_overlay_is_ignored_by_fixed_report_and_card() -> None:
         assert "AI建议" not in message
         assert "RETIRED-ADVICE-MUST-NOT-LEAK" not in message
         assert "RETIRED-SOURCE-MUST-NOT-LEAK" not in message
-        assert "C4｜CSP｜08-21 $104 Put（策略排序 4）" not in message
+        assert "C4｜08-21 $104 Put（策略排序 4）" not in message
 
 
 def test_fixed_report_card_compacts_status_and_hides_non_error_gaps() -> None:
@@ -2126,7 +2131,7 @@ def test_fixed_report_card_compacts_status_and_hides_non_error_gaps() -> None:
     assert "AI建议" not in message
     assert "### 策略候选" not in message
     assert "## CC\n暂无合适合约" in message
-    assert "多个 CSP 候选共享同一现金额度" not in message
+    assert "多个候选共享同一现金额度" not in message
     assert "## 提醒" not in message
     assert "提醒｜" not in message
     assert "GOOGL CSP：本轮部分数据不可用" not in message
@@ -2301,7 +2306,7 @@ def test_candidate_alert_ignores_retired_ai_candidate_selection() -> None:
 
     assert "AI建议" not in message
     assert "当前首选存在额外事件风险" not in message
-    assert "**MSFT｜CSP｜08-21 $400 Put（策略排序 1）**" in message
+    assert "**MSFT｜08-21 $400 Put（策略排序 1）**" in message
     assert "**NVDA｜CSP" not in message
 
 
@@ -2346,14 +2351,14 @@ def test_fixed_report_card_renders_candidate_paragraphs_and_actionable_position_
     message = _render_card(brief, limits={"max_items_per_account": 0})
 
     assert "| 优先 | 合约 | 权利金 / 净收入 | 年化 | 风险 / 容量 |" not in message
-    assert "## CSP" in message
+    assert "## CSP" not in message
     assert "### 策略候选" not in message
-    assert "**MSFT｜CSP｜08-21 $400 Put（策略排序 1）**" in message
-    assert "**NVDA｜CSP｜08-21 $100 Put（策略排序 2）**" in message
-    assert "**预计净收入 $480.00**\n权利金 — · 中点 $5.25 · 最多 2 手" in message
-    assert "32 天 · Delta -0.24 · 门槛年化 18.1%" in message
+    assert "**MSFT｜08-21 $400 Put（策略排序 1）**" in message
+    assert "**NVDA｜08-21 $100 Put（策略排序 2）**" in message
+    assert "**净权利金 $480.00/张**\n建议卖出限价 — · 最多 2 手" in message
+    assert "32 天 · Delta -0.24 · 折算年化 18.1%" in message
     assert "## CC" in message
-    assert "**AAPL｜CC｜08-21 $250 Call（策略排序 1）**" in message
+    assert "**AAPL｜08-21 $250 Call（策略排序 1）**" in message
     assert "| 优先 | 标的 | Put 侧 | Call 侧 | 收益 |" not in message
     assert "## 组合增强" not in message
     assert "TSLA" not in message
@@ -2398,9 +2403,9 @@ def test_candidate_alert_card_keeps_single_candidate_compact_and_events_explicit
         context=_scheduled_context(),
     )
 
-    assert "## CSP" in message
+    assert "## CSP" not in message
     assert "### 新增策略候选" in message
-    assert "**MSFT｜CSP｜08-21 $400 Put（策略排序 1）**" in message
+    assert "**MSFT｜08-21 $400 Put（策略排序 1）**" in message
     assert "| 优先 | 合约 |" not in message
     assert "\n\n## 事件\n\nMSFT｜事件数据不完整" in message
     assert message.count("MSFT｜事件数据不完整") == 1
@@ -2804,7 +2809,7 @@ def test_fixed_blocks_and_plain_text_share_content_and_compact_sections(state) -
         assert any(block.startswith("## 持仓\n汇总｜") for block in blocks)
         assert any(block.startswith("## 资金\n现金总额") for block in blocks)
     if state == "empty":
-        assert "## CSP\n暂无合适合约" in blocks
+        assert "暂无合适合约" in blocks
         assert "## CC\n暂无合适合约" in blocks
         assert "## 组合增强\n暂无合适合约" not in blocks
         assert "## 组合增强" not in card
@@ -2844,13 +2849,13 @@ def test_candidate_blocks_group_raw_metrics_and_preserve_zero_unknown(family, ze
     lines = candidate.splitlines()
     assert "策略排序 1" in lines[0]
     assert "legacy-poison" not in candidate
-    assert ("**持有期净收益 0.0% · 预计净收入 $0.00**" if zero else
-            "**持有期净收益 1.3% · 预计净收入 -$12.50**") in lines
+    assert ("**持有期净收益 0.0% · 净权利金 $0.00/张**" if zero else
+            "**持有期净收益 1.3% · 净权利金 -$12.50/张**") in lines
     assert ("0 天" if zero else "32 天") in candidate
-    assert "门槛年化 " in candidate
-    quote = next(line for line in lines if line.startswith("权利金 "))
-    expected = "权利金 — · 中点 " if family == "sell_put" else "权利金 "
-    assert expected + ("$0.00" if zero else "$5.25") in quote
+    assert "折算年化 " in candidate
+    quote = next(line for line in lines if line.startswith("建议卖出限价 "))
+    assert "建议卖出限价 —" in quote
+    assert "中点" not in quote
     assert quote.endswith("最多 0 手" if zero else "最多手数暂不可用")
     assert "Position Sizing：当前 暂不可用\n指派后 暂不可用\n再卖 1 张指派后 暂不可用" in candidate
     text = render_fixed_report_text(brief)
@@ -2928,9 +2933,9 @@ def test_event_block_identifies_symbols_and_preserves_candidate_ranks() -> None:
     rows[1]["event_risk"] = _render_event_risk("unknown")
     diff = {"changes": [{"change_type": "candidate_added", "action": _nvda_candidate_action()}]}
     blocks = render_fixed_report_card_blocks(brief, diff=diff)
-    candidate_blocks = [block for block in blocks[:blocks.index("## 事件")] if block.startswith("**") and "｜CSP｜" in block.splitlines()[0]]
-    assert candidate_blocks[0].startswith("**NVDA｜CSP｜08-21 $100 Put（策略排序 3）**")
-    assert candidate_blocks[1].startswith("**MSFT｜CSP｜08-21 $400 Put（策略排序 7）**")
+    candidate_blocks = [block for block in blocks[:blocks.index("## 事件")] if block.startswith("**") and " Put（" in block.splitlines()[0]]
+    assert candidate_blocks[0].startswith("**NVDA｜08-21 $100 Put（策略排序 3）**")
+    assert candidate_blocks[1].startswith("**MSFT｜08-21 $400 Put（策略排序 7）**")
     event_blocks = blocks[blocks.index("## 事件") + 1:]
     event = "\n\n".join(event_blocks)
     assert event_blocks[:2] == ["NVDA｜事件数据不完整", "MSFT｜08-05 财报"]
@@ -2950,10 +2955,10 @@ def test_event_block_identifies_symbols_and_preserves_candidate_ranks() -> None:
     text = render_fixed_report_text(brief, diff=diff)
     text_events = text.split("【事件】\n\n", 1)[1].split("【持仓】", 1)[0]
     assert text_events.startswith("CC\n已确认到期前无近期重要事件。")
-    assert "NVDA｜CSP｜08-21 $100 Put（策略排序 3）\n事件数据不完整" in text_events
-    assert "MSFT｜CSP｜08-21 $400 Put（策略排序 7）\n预计 8 月 5 日发布财报" in text_events
+    assert "NVDA｜08-21 $100 Put（策略排序 3）\n事件数据不完整" in text_events
+    assert "MSFT｜08-21 $400 Put（策略排序 7）\n预计 8 月 5 日发布财报" in text_events
     assert text_events.count("下单前复核事件和报价。") == 1
-    assert text_events.index("NVDA｜CSP") < text_events.index("MSFT｜CSP")
+    assert text_events.index("NVDA｜08-21") < text_events.index("MSFT｜08-21")
     assert "#1" not in event
     assert "AAPL" not in event and "TSLA" not in event
     assert all("预计 8 月" not in block for block in candidate_blocks)
@@ -2976,9 +2981,9 @@ def test_alert_blocks_follow_selected_identities_order_and_preserve_ranks_and_om
     assert _shared_channel_content(text) == _shared_channel_content(_plain_card_content(card))
     candidates = [block for block in blocks[:blocks.index("## 事件")] if block.startswith("**")]
     assert [block.splitlines()[0] for block in candidates] == [
-        "**NVDA｜CSP｜08-21 $100 Put（策略排序 2）**",
-        "**FUTU｜CSP｜08-21 $100 Put（策略排序 4）**",
-        "**PDD｜CSP｜08-21 $100 Put（策略排序 8）**",
+        "**NVDA｜08-21 $100 Put（策略排序 2）**",
+        "**FUTU｜08-21 $100 Put（策略排序 4）**",
+        "**PDD｜08-21 $100 Put（策略排序 8）**",
     ]
     assert "CSP 本轮 4 个候选，入选 3 个，另有 1 个未展开" in text
     assert "MSFT" not in text
@@ -3097,8 +3102,8 @@ def test_mixed_event_family_scopes_normal_conclusion_to_confirmed_contract(alert
     event = card.split('## 事件', 1)[1].split('\n\n## ', 1)[0]
     assert event.strip() == 'MSFT｜事件数据不完整'
     legacy_event = text.split('【事件】', 1)[1]
-    assert 'MSFT｜CSP｜08-21 $400 Put（策略排序 1）' in legacy_event
-    assert 'NVDA｜CSP｜08-21 $100 Put（策略排序 2）' in legacy_event
+    assert 'MSFT｜08-21 $400 Put（策略排序 1）' in legacy_event
+    assert 'NVDA｜08-21 $100 Put（策略排序 2）' in legacy_event
     assert 'CSP：已确认' not in legacy_event
     assert '无法' in legacy_event and '已确认' in legacy_event
 
@@ -3108,9 +3113,9 @@ def test_wechat_event_groups_separate_contracts_and_explanation_clauses() -> Non
 
     markdown = False
     identities = [
-        "3690.HK｜CSP｜01-28 HK$70 Put（策略排序 1）",
-        "9992.HK｜CSP｜01-28 HK$132.5 Put（策略排序 2）",
-        "0700.HK｜CSP｜01-28 HK$380 Put（策略排序 3）",
+        "3690.HK｜01-28 HK$70 Put（策略排序 1）",
+        "9992.HK｜01-28 HK$132.5 Put（策略排序 2）",
+        "0700.HK｜01-28 HK$380 Put（策略排序 3）",
         "0700.HK｜组合增强｜01-28 HK$390 Put / 01-28 HK$470 Call（策略排序 1）",
     ]
     normal = "已确认到期前无近期重要事件；下单前复核报价。"
@@ -3375,8 +3380,8 @@ def test_single_symbol_multiple_csp_contracts_omits_shared_cash_reminder_and_rem
     view = build_daily_brief_user_view(brief, delivery_kind="fixed_report")
     assert [(row["symbol"], row["rank"]) for row in view["candidates"]] == [("NVDA", 1)]
     assert view["candidate_omissions"] == []
-    assert "多个 CSP 候选共享同一现金额度，手数不能相加" not in view["reminders"]
-    assert "多个 CSP 候选共享同一现金额度，手数不能相加" not in view["fixed_report_reminders"]
+    assert "多个候选共享同一现金额度，手数不能相加" not in view["reminders"]
+    assert "多个候选共享同一现金额度，手数不能相加" not in view["fixed_report_reminders"]
 
 
 def test_opening_strategy_omission_counts_distinct_symbol_representatives() -> None:

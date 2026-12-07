@@ -60,12 +60,18 @@ def test_real_steps_match_pre_amendment_source(case, actual):
     signed_delta = -0.3 if case.startswith("put_") else 0.3
     observed = _checked_current_projection(observed, clock=clock, delta=signed_delta)
     expected = _historical_input_variant(FIXTURE["cases"][case], delta=signed_delta)
-    if case.startswith("put_"):
+    if case.startswith(("put_", "call_")):
+        # Ordinary Put/CC summaries now carry the already-sealed candidate limit.
+        # Derive the new field only from immutable expected finals, never actual.
         limits = {
             (row["symbol"], row["expiration"], row["strike"]): row["sell_limit"]
             for row in expected["finals"]
         }
         for summary in expected["summaries"]:
+            assert summary["strategy"] == ("sell_put" if case.startswith("put_") else "sell_call")
+            if case.startswith("call_") and not summary["candidate_count"]:
+                assert "sell_limit" not in summary
+                continue
             key = (summary["symbol"], summary["expiration"], summary["strike"])
             summary["sell_limit"] = limits[key] if summary["candidate_count"] else None
     # Every original business field and candidate/reject order remains compared.

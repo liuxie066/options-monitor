@@ -30,6 +30,8 @@ from domain.domain.strategy_vocab import (
     strategy_action_label,
     strategy_section_label,
 )
+from src.application.report_formatting import native_option_amount, native_option_currency
+
 from domain.domain.alert_rules import (
     SELL_CALL_NOTIFICATION_MEDIUM,
     SELL_PUT_NOTIFICATION_HIGH,
@@ -216,14 +218,18 @@ def _parse_alert_line(raw_line: str) -> ParsedAlertLine | None:
     dte = next((p for p in parts if p.startswith('DTE')), '')
     strike_tag = next((p for p in parts if p.startswith('Strike ')), '')
     risk_tag = next((p for p in parts if p in ('保守', '中性', '激进')), '')
-    suggestion = extras.get('sell_limit' if strategy == STRATEGY_SELL_PUT else 'mid', '')
-    price_val = suggestion or ('—' if strategy == STRATEGY_SELL_PUT else 'mid')
-    ccy_val = extras.get('ccy', '')
-    premium = f"{price_val} ({ccy_val})" if ccy_val and price_val != '—' else price_val
+    ordinary = strategy in {STRATEGY_SELL_PUT, STRATEGY_COVERED_CALL}
+    suggestion = extras.get('sell_limit' if ordinary else 'mid', '')
+    ccy_val = native_option_currency(extras.get('ccy'), symbol=_symbol_code)
+    premium = native_option_amount(suggestion, ccy_val, quote=True) if ordinary else suggestion
     strike_from_tag = strike_tag.replace('Strike ', '').strip() if strike_tag else ''
     strike_val = strike_from_tag if not _is_missing_value(strike_from_tag) else _normalize_contract_strike(strike_from_contract)
     annual_val = _value_after_prefix(annual, '年化')
 
+    income_value = _value_after_prefix(income, '净收入')
+    # The alert producer serializes numbers using grouped, two-place amounts.
+    if re.fullmatch(r'[-+]?\d{1,3}(?:,\d{3})+(?:\.\d+)?', income_value.strip()):
+        income_value = income_value.replace(',', '')
     return ParsedAlertLine(
         raw=raw,
         symbol_name=symbol_name,
@@ -231,8 +237,9 @@ def _parse_alert_line(raw_line: str) -> ParsedAlertLine | None:
         contract=contract,
         extras=extras,
         comment=comment,
-        annual_show=f"年化 {_present_or_missing(annual_val, reason='告警未提供年化')}",
-        income_show=_income_int_tag(income) or '净收 -',
+        annual_show=f"{'折算年化' if ordinary else '年化'} {_present_or_missing(annual_val, reason='告警未提供年化')}",
+        income_show=(f"净权利金 {native_option_amount(income_value, ccy_val)}/张"
+                     if ordinary else _income_int_tag(income) or '净收 -'),
         dte_show=dte.replace('DTE ', '').strip() if dte else '-',
         strike_show=_present_or_missing(strike_val, reason='告警未提供Strike/合约行权价'),
         risk_tag=risk_tag or '-',
@@ -256,7 +263,7 @@ def _build_notification_block(
     extra_detail_line: str = '',
 ) -> str:
     out = [
-        f"**[{account_label}] {symbol_name}｜{action_label}｜{contract}**",
+        f"**[{account_label}] {symbol_name}｜{contract}**" if action_label in {"CSP", "CC"} else f"**[{account_label}] {symbol_name}｜{action_label}｜{contract}**",
         _flat_notification_field(income_line),
         _flat_notification_field(contract_line),
         _flat_notification_field(risk_line),
@@ -359,17 +366,26 @@ def _build_notification_block_compact(
     qty_match = re.search(r'数量=(\d+)张', contract_line) if is_call else None
     zero_cover = qty_match is not None and int(qty_match.group(1)) == 0
     emoji = '🟡' if zero_cover else _action_emoji(action_label, risk_line)
-    action_display = 'CC' if is_call else 'CSP'
+    action_display = 'CC ' if is_call else ''
     expiry_display = exp_part.replace('@ ', '· ', 1)
 
     option_type = 'C' if is_call else 'P'
-    l1 = f"{emoji} {action_display} {symbol_name} {strike}{option_type} {expiry_display}"
+    l1 = f"{emoji} {action_display}{symbol_name} {strike}{option_type} {expiry_display}"
     if suggestion:
-        suggestion_text = _trim_decimal_tokens(suggestion)
-        l1 += f" · 挂单 {suggestion_text}"
+        suggestion_text = suggestion if "建议卖出限价" in income_line else _trim_decimal_tokens(suggestion)
+        l1 += f" · 建议卖出限价 {suggestion_text}"
 
     l2_parts = []
-    if '权利金' in income_line:
+    if '净权利金' in income_line:
+        for part in income_line.split('|'):
+            value = part.strip()
+            if value.startswith('净权利金'):
+                l2_parts.append(value)
+            elif value.startswith('折算年化'):
+                match = re.fullmatch(r'折算年化\s*([-+]?[\d.]+)%', value)
+                if match:
+                    l2_parts.append('折算年化 ' + _fmt_pct_compact(match.group(1) + '%'))
+    elif '权利金' in income_line:
         premium_match = re.search(r'权利金[=:]([^|]+)', income_line)
         annual_match = re.search(r'年化\s*([-+]?[\d.]+)%?', income_line)
         if premium_match:
@@ -537,13 +553,13 @@ def _format_alert_line(line: str, *, account_label: str = '当前账户') -> str
             symbol_name=parsed.symbol_name,
             action_label=strategy_action_label(STRATEGY_SELL_PUT),
             contract=parsed.contract,
-            income_line=f"- 收益: 权利金={parsed.premium} | {parsed.annual_show} | {parsed.income_show}",
+            income_line=f"- 收益: 建议卖出限价 {parsed.premium} | {parsed.annual_show} | {parsed.income_show}",
             contract_line=f"- 合约: 行权价={parsed.strike_show} | 数量=1张(默认) | DTE={parsed.dte_show}",
             risk_line=f"- 风控: 风险={parsed.risk_tag} | delta={delta_show} | IV={iv_show}",
             detail_line=f"- 资金: 保证金占用={_format_margin(cash_req_cny=cash_req_cny, cash_req_usd=cash_req_usd)}",
             extra_detail_line="\n".join(extra_detail_lines),
             note=note,
-            suggestion=parsed.suggestion,
+            suggestion="",
         )
 
     if parsed.strategy == STRATEGY_COVERED_CALL:
@@ -561,7 +577,7 @@ def _format_alert_line(line: str, *, account_label: str = '当前账户') -> str
             symbol_name=parsed.symbol_name,
             action_label=strategy_action_label(STRATEGY_COVERED_CALL),
             contract=parsed.contract,
-            income_line=f"- 收益: 权利金={parsed.premium} | {parsed.annual_show} | {parsed.income_show}",
+            income_line=f"- 收益: 建议卖出限价 {parsed.premium} | {parsed.annual_show} | {parsed.income_show}",
             contract_line=f"- 合约: 行权价={parsed.strike_show} | 数量={qty} | DTE={parsed.dte_show}",
             risk_line=f"- 风控: 风险={parsed.risk_tag} | delta={delta_show} | IV={iv_show}",
             detail_line=(
@@ -571,7 +587,7 @@ def _format_alert_line(line: str, *, account_label: str = '当前账户') -> str
                 f"可覆盖={_present_or_missing(cover, reason='告警未提供cover')}张"
             ),
             note=note,
-            suggestion=parsed.suggestion,
+            suggestion="",
         )
 
     return parsed.raw
@@ -599,13 +615,13 @@ def _format_alert_line_compact(line: str, *, account_label: str = '当前账户'
             symbol_name=parsed.symbol_name,
             action_label=strategy_action_label(STRATEGY_SELL_PUT),
             contract=parsed.contract,
-            income_line=f"- 收益: 权利金={parsed.premium} | {parsed.annual_show} | {parsed.income_show}",
+            income_line=f"- 收益: 建议卖出限价 {parsed.premium} | {parsed.annual_show} | {parsed.income_show}",
             contract_line=f"- 合约: 行权价={parsed.strike_show} | 数量=1张(默认) | DTE={parsed.dte_show}",
             risk_line=f"- 风控: 风险={parsed.risk_tag} | delta={delta_show} | IV={iv_show}",
             detail_line=f"- 资金: 保证金占用={_format_margin(cash_req_cny=cash_req_cny, cash_req_usd=cash_req_usd)}",
             extra_detail_line="\n".join(extra_detail_lines),
             note=note,
-            suggestion=parsed.suggestion,
+            suggestion=parsed.premium,
         )
 
     if parsed.strategy == STRATEGY_COVERED_CALL:
@@ -622,7 +638,7 @@ def _format_alert_line_compact(line: str, *, account_label: str = '当前账户'
             symbol_name=parsed.symbol_name,
             action_label=strategy_action_label(STRATEGY_COVERED_CALL),
             contract=parsed.contract,
-            income_line=f"- 收益: 权利金={parsed.premium} | {parsed.annual_show} | {parsed.income_show}",
+            income_line=f"- 收益: 建议卖出限价 {parsed.premium} | {parsed.annual_show} | {parsed.income_show}",
             contract_line=f"- 合约: 行权价={parsed.strike_show} | 数量={qty} | DTE={parsed.dte_show}",
             risk_line=f"- 风控: 风险={parsed.risk_tag} | delta={delta_show} | IV={iv_show}",
             detail_line=(
@@ -632,7 +648,7 @@ def _format_alert_line_compact(line: str, *, account_label: str = '当前账户'
                 f"可覆盖={_present_compact(cover)}张"
             ),
             note=note,
-            suggestion=parsed.suggestion,
+            suggestion=parsed.premium,
         )
 
     return parsed.raw
@@ -746,8 +762,9 @@ def build_notification(
         def emit_plain(title: str, items: list[str]):
             if not items:
                 return
-            lines.append(title)
-            lines.append('')
+            if title:
+                lines.append(title)
+                lines.append('')
             for x in items:
                 block = _format_alert_line(x, account_label=account_label).strip()
                 if not block:
@@ -766,8 +783,9 @@ def build_notification(
         def emit_compact(title: str, items: list[str]):
             if not items:
                 return
-            lines.append(title)
-            lines.append('')
+            if title:
+                lines.append(title)
+                lines.append('')
             for x in items:
                 block = _format_alert_line_compact(x, account_label=account_label).strip()
                 if not block:
@@ -778,8 +796,7 @@ def build_notification(
         emit_fn = emit_compact if use_compact else emit_plain
 
         if groups[STRATEGY_SELL_PUT]:
-            put_label = strategy_section_label(STRATEGY_SELL_PUT)
-            emit_fn(f'### {put_label}' if use_compact else put_label, groups[STRATEGY_SELL_PUT])
+            emit_fn('', groups[STRATEGY_SELL_PUT])
         if groups[STRATEGY_COVERED_CALL]:
             call_label = strategy_section_label(STRATEGY_COVERED_CALL)
             emit_fn('### CC' if use_compact else call_label, groups[STRATEGY_COVERED_CALL])
