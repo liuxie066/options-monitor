@@ -283,3 +283,35 @@ def test_report_requested_symbol_does_not_hide_identity_linked_revision(tmp_path
     assert result['rows'][0]['quantity_status'] == 'pending'
     assert result['rows'][0]['stock_unrealized_pnl'] is None
     assert result['unresolved_stock_sales'][0]['symbol'] == 'FUTU'
+
+
+@pytest.mark.parametrize('occurred_at', [None, 'invalid-time'], ids=['missing-time', 'invalid-time'])
+@pytest.mark.parametrize('currency', ['USD', 'HKD'], ids=['consistent-currency', 'conflicting-currency'])
+def test_unknown_sell_time_preserves_trusted_scope_despite_currency_conflict(tmp_path, occurred_at, currency):
+    runtime = tmp_path / 'runtime'
+    db = runtime / 'output_shared/state/option_positions.sqlite3'
+    db.parent.mkdir(parents=True)
+    payload = _sell()
+    payload['currency'] = currency  # instrument_ref.currency remains USD
+    if occurred_at is None:
+        payload.pop('occurred_at_utc')
+    else:
+        payload['occurred_at_utc'] = occurred_at
+    inbox = str(db) + '.trade_intake_inbox.sqlite3'
+    _inbox(inbox, [(payload, 'unresolved')])
+    observed = read_stock_sell_observations(
+        inbox, futu_account_mapping={'test-lx': 'lx'}, accounts=['lx'],
+    )['observations']
+    assert len(observed) == 1
+    assert observed[0]['trade_time_ms'] is None
+    assert observed[0]['currency'] == currency
+    assert ('invalid:currency:instrument_mismatch' in observed[0]['identity_errors']) == (currency == 'HKD')
+
+    data = rows([])
+    current = api.project_assigned_stock_lifecycle_from_rows(data, as_of_ms=6000)['assigned_stock_lots'][0]
+    qualified = api.qualify_assigned_stock_sell_observations(data, observed, as_of_ms=6000)[0]
+    assert not qualified['resolved']
+    # Unknown time broadens temporal uncertainty, but not account/broker/symbol scope.
+    for change in ({'account': 'sy'}, {'broker': 'longbridge'}, {'symbol': 'FUTU'}):
+        assert not _affected({**current, **change, 'stock_lot_id': 'other-lot'}, qualified)
+    assert _affected(current, qualified)
