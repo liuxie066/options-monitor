@@ -1,0 +1,66 @@
+{
+  "schema_version": "release_delta_coverage.v2",
+  "target_version": "4.6.89",
+  "base": {
+    "tag": "v4.6.88",
+    "commit": "ecc0429b467c7fa9b72e5b43b548447588e0848b"
+  },
+  "reviewed_head": "00af79dff98bff9f7593146fe52d1f24afac9f46",
+  "commits": [
+    {
+      "sha": "baff8ebfc755c9c81861cfdbc7d9bd9b91dcc669",
+      "subject": "fix(reports): align ordinary CSP and CC recommendation copy"
+    },
+    {
+      "sha": "cebc300e14c6ffc9159b28334228f07e79038e31",
+      "subject": "test(reports): retain CC limit in immutable oracle comparison"
+    },
+    {
+      "sha": "8f8f33c2338a4d81838fcfbfbe18a531cddde5fe",
+      "subject": "fix(reports): omit redundant CC label in candidate titles"
+    },
+    {
+      "sha": "00af79dff98bff9f7593146fe52d1f24afac9f46",
+      "subject": "Merge pull request #1409 from liuxie066/fix/ordinary-candidate-copy"
+    }
+  ],
+  "release_notes": [
+    {
+      "category": "Improvements",
+      "text": "精简普通 CSP/CC 推荐标题，统一展示单张净权利金、建议卖出限价与折算年化；保留原有容量、策略排序和 Position Sizing，缺失限价时明确显示缺失。",
+      "commits": [
+        "baff8ebfc755c9c81861cfdbc7d9bd9b91dcc669",
+        "cebc300e14c6ffc9159b28334228f07e79038e31",
+        "8f8f33c2338a4d81838fcfbfbe18a531cddde5fe",
+        "00af79dff98bff9f7593146fe52d1f24afac9f46"
+      ]
+    }
+  ],
+  "no_release_note": [],
+  "design_evidence": [
+    {
+      "commit": "baff8ebfc755c9c81861cfdbc7d9bd9b91dcc669",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1409"
+      ]
+    },
+    {
+      "commit": "cebc300e14c6ffc9159b28334228f07e79038e31",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1409"
+      ]
+    },
+    {
+      "commit": "8f8f33c2338a4d81838fcfbfbe18a531cddde5fe",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1409"
+      ]
+    },
+    {
+      "commit": "00af79dff98bff9f7593146fe52d1f24afac9f46",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1409"
+      ]
+    }
+  ]
+}
