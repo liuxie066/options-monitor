@@ -612,7 +612,8 @@ def test_fixed_scan_persists_commits_then_sends_full_and_confirms(monkeypatch, t
     assert set(state["days"][MARKET_DATE]["alerted_candidates"]) == {IDENTITY}
     assert calls[0]["idempotency_key"] == build_notification_transport_key(envelope["delivery_key"])
     assert "transport_envelope" not in calls[0]
-    assert "【CSP】" in calls[0]["message"]
+    assert "NVDA｜08-21 $100 Put" in calls[0]["message"]
+    assert "【CSP】" not in calls[0]["message"]
     assert "\n\n" in calls[0]["message"]
     assert "**" not in calls[0]["message"] and "# OM" not in calls[0]["message"]
     assert "\u200b" not in calls[0]["message"]
@@ -653,11 +654,11 @@ def test_feishu_fixed_scan_persists_and_sends_exact_card_transport(monkeypatch, 
     card_markdown = "\n\n".join(element["content"] for element in elements)
     assert "| 优先 | 合约 | 权利金 / 净收入 | 年化 | 风险 / 容量 |" not in card_markdown
     if candidate:
-        assert "**NVDA｜CSP｜08-21 $100 Put（策略排序 1）**" in card_markdown
-        assert "权利金 $1.21 · 中点 $1.20 · 最多 1 手" in card_markdown
+        assert "**NVDA｜08-21 $100 Put（策略排序 1）**" in card_markdown
+        assert "建议卖出限价 $1.21 · 最多 1 手" in card_markdown
         assert "## 事件" in card_markdown
     else:
-        assert "## CSP\n暂无合适合约" in card_markdown
+        assert "暂无合适合约" in card_markdown
     assert "## CC\n暂无合适合约" in card_markdown
     assert "组合增强" not in card_markdown
     assert "现金总额｜$100,000.00" in card_markdown
@@ -998,7 +999,7 @@ def test_fixed_report_without_candidates_still_contains_positions_and_funds(monk
     prep = _prepare_flow(bundle.request)
     message = prep.lifecycles_by_account["lx"]["envelope"]["rendered_message"]
 
-    assert "【CSP】\n暂无合适合约" in message
+    assert "暂无合适合约" in message
     assert "【CC】\n暂无合适合约" in message
     assert "组合增强" not in message
     assert "【持仓】" in message
@@ -2264,7 +2265,7 @@ def test_wechat_prepares_plain_text_without_feishu_projection(monkeypatch, tmp_p
         assert '本轮策略扫描未形成可靠结果' in message
         assert '恢复后补发完整报告' in message
     else:
-        assert '【CSP】' in message and '权利金 $1.21' in message
+        assert '【CSP】' not in message and '建议卖出限价 $1.21' in message
         assert '【事件】' in message and '最多 1 手' in message
         if kind == 'fixed':
             assert '【持仓】' in message and '【资金】' in message

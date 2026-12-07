@@ -19,7 +19,7 @@ from typing import Any, Callable, Iterable, Mapping
 
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from src.application.multi_tick_audit import daily_brief_phase
-from src.application.report_formatting import attribution_pending_text
+from src.application.report_formatting import attribution_pending_text, native_option_amount, native_option_currency
 from src.application.payload_helpers import parse_utc as _parse_datetime
 
 _DEFAULT_MAX_ACTIONS = 5
@@ -28,7 +28,7 @@ _DEFAULT_MAX_CANDIDATES = 3
 _DEFAULT_MAX_REJECTIONS = 5
 _MAX_TOTAL_ITEMS = 40
 _MAX_MESSAGE_CHARS = 12_000
-_SHARED_SELL_PUT_CAPACITY_REMINDER = "多个 CSP 候选共享同一现金额度，手数不能相加"
+_SHARED_SELL_PUT_CAPACITY_REMINDER = "多个候选共享同一现金额度，手数不能相加"
 
 # 飞书 post 消息的 md 标签会把纯空行折叠掉，段落之间没有可视间距；
 # 用零宽空格撑出可见空行（不是空白字符，不会被渲染端或 str.strip() 移除）。
@@ -821,7 +821,8 @@ def _render_user_view(
                 family_rows = [item for item in candidates if item.get("family") == family]
                 if not family_rows:
                     continue
-                lines.extend([_VISIBLE_BLANK_LINE, f"{section_mark} {_STRATEGY_LABELS[family]}"])
+                if family != "sell_put":
+                    lines.extend([_VISIBLE_BLANK_LINE, f"{section_mark} {_STRATEGY_LABELS[family]}"])
                 lines.extend([_VISIBLE_BLANK_LINE, f"{subsection_mark} 新增策略候选"])
                 for item in family_rows:
                     lines.extend([_VISIBLE_BLANK_LINE, f"**{_flat_title(item['title'])}**"])
@@ -849,7 +850,8 @@ def _render_user_view(
             family_rows = [item for item in candidates if item.get("family") == family]
             if family not in visible_families and not omissions_by_family.get(family):
                 continue
-            lines.extend([_VISIBLE_BLANK_LINE, f"{section_mark} {_STRATEGY_LABELS[family]}"])
+            if family != "sell_put":
+                lines.extend([_VISIBLE_BLANK_LINE, f"{section_mark} {_STRATEGY_LABELS[family]}"])
             if family_rows:
                 if projection != "fixed_report":
                     lines.append(f"{subsection_mark} 策略候选")
@@ -1061,7 +1063,10 @@ def _render_user_view_blocks(
             continue
         rows = [item for item in candidates if item.get("family") == family]
         family_heading = heading(_STRATEGY_LABELS[family])
-        blocks.append(family_heading if rows else family_heading + "\n" + view["candidate_empty_by_family"][family])
+        if family != "sell_put":
+            blocks.append(family_heading if rows else family_heading + "\n" + view["candidate_empty_by_family"][family])
+        elif not rows:
+            blocks.append(view["candidate_empty_by_family"][family])
         if rows and projection == "candidate_alert":
             blocks.append(heading("新增策略候选", 3))
         for item in rows:
@@ -1672,6 +1677,7 @@ def _candidate_views(
                 strike=row.get("strike"),
                 option_type=row.get("option_type"),
                 market=market,
+                currency=_candidate_currency(row, market=market) if family in {"sell_put", "covered_call"} else None,
             )
             out.append(
                 {
@@ -1682,9 +1688,11 @@ def _candidate_views(
                     "choice": choice,
                     "symbol": symbol,
                     "candidate_id": str(row.get("candidate_id") or "") or None,
-                    "title": (f"{symbol} · {_STRATEGY_LABELS[family]} · {contract}（{choice}）"),
+                    "title": (f"{symbol} · {contract}（{choice}）" if family == "sell_put"
+                              else f"{symbol} · {_STRATEGY_LABELS[family]} · {contract}（{choice}）"),
                     "metric_fields": _candidate_metric_fields(row, family=family, market=market),
-                    "event_identity": f"{symbol} · {_STRATEGY_LABELS[family]} · {contract}（{choice}）",
+                    "event_identity": (f"{symbol} · {contract}（{choice}）" if family == "sell_put"
+                                       else f"{symbol} · {_STRATEGY_LABELS[family]} · {contract}（{choice}）"),
                     "event_normal": _lower((row.get("event_risk") or {}).get("user_state")) == "confirmed_none"
                     if isinstance(row.get("event_risk"), Mapping) else False,
                     "event_summary": _candidate_event_summary(row),
@@ -2175,6 +2183,13 @@ def _wheel_reason_text(value: Any) -> str:
     }.get(reason, reason or "当前等待下一轮评估")
 
 
+def _candidate_currency(candidate: Mapping[str, Any], *, market: str) -> str:
+    metrics = candidate.get("metrics") if isinstance(candidate.get("metrics"), Mapping) else {}
+    return (native_option_currency(metrics.get("currency"))
+            or native_option_currency(candidate.get("currency"))
+            or native_option_currency(symbol=candidate.get("symbol"), market=market))
+
+
 def _candidate_metric_fields(
     candidate: Mapping[str, Any],
     *,
@@ -2187,15 +2202,12 @@ def _candidate_metric_fields(
     mid = _number(values.get("mid"))
     bid = _number(values.get("bid"))
     ask = _number(values.get("ask"))
-    if family == "sell_put":
-        sell_limit = _number(values.get("sell_limit"))
-        premium = _money(sell_limit, market=market) if sell_limit is not None and sell_limit > 0 else "—"
-        fields["quote"] = f"权利金 {premium}"
-        if mid is not None:
-            fields["quote"] += f" · 中点 {_money(mid, market=market)}"
-        elif bid is not None or ask is not None:
-            bid_text = _money(bid, market=market) if bid is not None else "-"
-            ask_text = _money(ask, market=market) if ask is not None else "-"
+    if family in {"sell_put", "covered_call"}:
+        currency = _candidate_currency(candidate, market=market)
+        fields["quote"] = "建议卖出限价 " + native_option_amount(values.get("sell_limit"), currency, quote=True)
+        if mid is None and (bid is not None or ask is not None):
+            bid_text = native_option_amount(bid, currency, quote=bid != 0) if bid is not None else "-"
+            ask_text = native_option_amount(ask, currency, quote=ask != 0) if ask is not None else "-"
             fields["quote"] += f" · Bid/Ask {bid_text}/{ask_text}"
     elif mid is not None:
         fields["quote"] = f"权利金 {_money(mid, market=market)}"
@@ -2205,7 +2217,7 @@ def _candidate_metric_fields(
         fields["quote"] = f"Bid/Ask {bid_text}/{ask_text}"
 
     # design 15.5: period (non-annualized) net return is the primary metric;
-    # the annualized value stays as an explicit "门槛年化" gate label.
+    # the existing annualized calculation is displayed as 折算年化 for ordinary candidates.
     period_key = {
         "sell_put": "period_net_return_on_cash_basis",
         "covered_call": "period_net_premium_return",
@@ -2221,7 +2233,7 @@ def _candidate_metric_fields(
     }.get(family)
     annualized = _number(values.get(annualized_key)) if annualized_key else None
     if annualized is not None:
-        fields["annualized"] = f"门槛年化 {_percent(annualized)}"
+        fields["annualized"] = f"{'折算年化' if family in {'sell_put', 'covered_call'} else '门槛年化'} {_percent(annualized)}"
     delta = _number(values.get("delta"))
     if delta is not None:
         fields["delta"] = f"Delta {delta:.2f}"
@@ -2230,7 +2242,8 @@ def _candidate_metric_fields(
         fields["dte"] = f"{max(0, int(dte))} 天"
     net_income = _number(values.get("net_income"))
     if net_income is not None:
-        fields["income"] = f"预计净收入 {_money(net_income, market=market)}"
+        fields["income"] = (f"净权利金 {native_option_amount(net_income, _candidate_currency(candidate, market=market))}/张"
+                            if family in {"sell_put", "covered_call"} else f"预计净收入 {_money(net_income, market=market)}")
     if family in {"sell_put", "covered_call"}:
         contracts = _capacity_contracts(candidate)
         fields["capacity"] = (
@@ -2328,9 +2341,8 @@ def _regular_candidate_card_fields(
     mid = _number(metrics.get("mid"))
     bid = _number(metrics.get("bid"))
     ask = _number(metrics.get("ask"))
-    if family == "sell_put":
-        sell_limit = _number(metrics.get("sell_limit"))
-        premium = _money(sell_limit, market=market) if sell_limit is not None and sell_limit > 0 else "—"
+    if family in {"sell_put", "covered_call"}:
+        premium = native_option_amount(metrics.get("sell_limit"), _candidate_currency(candidate, market=market), quote=True)
     elif mid is not None:
         premium = _money(mid, market=market)
     elif bid is not None or ask is not None:
@@ -2342,7 +2354,7 @@ def _regular_candidate_card_fields(
     net_income = _number(metrics.get("net_income"))
     income_card = premium
     if net_income is not None:
-        income_card += f" / {_money(net_income, market=market)}"
+        income_card += f" / 净权利金 {native_option_amount(net_income, _candidate_currency(candidate, market=market))}/张" if family in {"sell_put", "covered_call"} else f" / {_money(net_income, market=market)}"
     annualized_key = {
         "sell_put": "annualized_net_return_on_cash_basis",
         "covered_call": "annualized_net_premium_return",
@@ -3801,9 +3813,15 @@ def _blocked_summary(brief: Mapping[str, Any]) -> str:
     return "本轮关键数据不可用，暂时无法形成可靠决策。"
 
 
-def _human_contract(*, expiration: Any, strike: Any, option_type: Any, market: str) -> str:
+def _human_contract(*, expiration: Any, strike: Any, option_type: Any, market: str, currency: str | None = None) -> str:
     expiration_text = _expiration_label(expiration)
     strike_text = _strike_label(strike, market=market)
+    if currency is not None:
+        strike_text = native_option_amount(strike, currency, quote=True).replace(",", "")
+        if "." in strike_text:
+            strike_text = strike_text.rstrip("0").rstrip(".")
+        if strike_text == "—":
+            strike_text = ""
     option_label = _OPTION_LABELS.get(_lower(option_type))
     if not expiration_text or not strike_text or not option_label:
         return "合约信息不完整"

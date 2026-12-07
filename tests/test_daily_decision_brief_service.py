@@ -888,8 +888,8 @@ def test_csp_brief_preserves_sealed_limit_and_market_mid(tmp_path, price_fields)
         assert metrics["period_net_return_on_cash_basis"] == 0.0062
     rendered = render_fixed_report_card_markdown(brief)
     expected = "$0.83" if price_fields else "—"
-    assert f"权利金 {expected} · 中点 $0.82" in rendered
-    assert "预计净收入 $62.00" in rendered
+    assert f"建议卖出限价 {expected}" in rendered
+    assert "净权利金 $62.00/张" in rendered
     assert "持有期净收益 0.6%" in rendered
     assert "权利金 $0.82" not in rendered
 

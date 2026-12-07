@@ -258,6 +258,9 @@ def _build_sell_call_extra_parts(row: pd.Series) -> list[str]:
     cover_avail = _row_int(row.get('cover_avail'), default=0)
     parts: list[str] = []
     _append_option_quote_parts(parts, row)
+    limit = _row_float(row.get("sell_limit"))
+    if limit is not None and math.isfinite(limit) and limit > 0:
+        parts.append(f"sell_limit {limit}")
     parts.append(f"cover {cover_avail}")
     parts.append(f"shares {shares_total}(-{shares_locked})")
     return parts
@@ -351,7 +354,7 @@ def _build_sell_put_extra_parts(row: pd.Series) -> list[str]:
     _append_option_quote_parts(parts, row, prepend=True)
     limit = pd.to_numeric(row.get("sell_limit"), errors="coerce")
     if pd.notna(limit) and math.isfinite(limit) and limit > 0:
-        parts.append(f"sell_limit {limit:.3f}")
+        parts.append(f"sell_limit {limit}")
 
     event_token = _event_summary_token(row)
     if event_token:

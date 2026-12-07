@@ -1,0 +1,43 @@
+{
+  "csp": {
+    "symbol": "3690.HK",
+    "contract_symbol": "HK.MET270225P55000",
+    "expiration": "2027-02-25",
+    "strike": 55,
+    "rank": 2,
+    "currency": "HKD",
+    "multiplier": 500,
+    "sell_limit": 1.84,
+    "mid": 1.84,
+    "net_income": 899,
+    "estimated_full_sell_fees": 21,
+    "max_new_contracts": 8,
+    "dte": 80,
+    "delta": -0.21,
+    "period_net_return_on_cash_basis": 0.034,
+    "annualized_net_return_on_cash_basis": 0.154,
+    "position_sizing_basis": "non_option_net_assets_before_assignment_fees.v2",
+    "symbol_concentration_current": 0,
+    "symbol_concentration_after_existing_assignments": 0,
+    "symbol_concentration_after": 0.008
+  },
+  "cc": {
+    "symbol": "9992.HK",
+    "contract_symbol": "HK.POP260929C200000",
+    "expiration": "2026-09-29",
+    "strike": 200.0,
+    "rank": 1,
+    "mid": 2.875,
+    "bid": 2.58,
+    "ask": 3.17,
+    "delta": 0.329810513,
+    "dte": 60,
+    "net_income": 554.0,
+    "annualized_net_premium_return": 0.103443,
+    "currency": "HKD",
+    "multiplier": 200,
+    "covered_contracts_available": 5,
+    "gross_income": 575,
+    "futu_fee": 21
+  }
+}

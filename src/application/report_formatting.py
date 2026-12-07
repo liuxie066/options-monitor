@@ -40,3 +40,31 @@ def attribution_pending_text(row) -> str:
     if "attribution_evidence_incomplete" in reasons:
         return "归属证据不足，需核对"
     return "归属暂受阻，需核对" if reasons else "归属待核对"
+
+
+def native_option_currency(value=None, *, symbol=None, market=None) -> str:
+    """Keep supplied native currency, otherwise use canonical symbol identity."""
+    from domain.domain.option_position_identity import normalize_currency
+    from domain.domain.symbol_identity import symbol_currency
+    if not pd.isna(value) and str(value or "").strip().lower() not in {"", "nan", "none", "null"}:
+        return normalize_currency(value)
+    return symbol_currency(symbol) or {"HK": "HKD", "US": "USD"}.get(str(market or "").upper(), "")
+
+
+def native_option_amount(value, currency: str, *, quote: bool = False) -> str:
+    """Format a supplied native amount; quotes retain sub-cent precision."""
+    from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+    try:
+        currency = native_option_currency(currency)
+        if not currency:
+            return "—"
+        amount = Decimal(str(value))
+        if not amount.is_finite() or isinstance(value, bool) or (quote and amount <= 0):
+            return "—"
+        if not quote:
+            amount = amount.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    except (InvalidOperation, ValueError, TypeError):
+        return "—"
+    prefix = {"HKD": "HK$", "USD": "$", "CNY": "¥"}.get(currency, currency + " ")
+    digits = max(2, -amount.normalize().as_tuple().exponent) if quote else 2
+    return f"{'-' if amount < 0 else ''}{prefix}{abs(amount):,.{digits}f}"

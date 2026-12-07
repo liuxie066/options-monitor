@@ -2107,6 +2107,8 @@ def _candidate_metrics(row: Mapping[str, Any], *, rank: int) -> dict[str, Any]:
         "spot",
         "mid",
         "sell_limit",
+        "price_tick",
+        "currency",
         "bid",
         "ask",
         "delta",

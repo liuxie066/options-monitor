@@ -12,8 +12,8 @@ Limitations: this captures Python import edges only. It does not see dynamic imp
 
 ## Summary
 
-- Python files scanned: 1590 (`src`: 633, `domain`: 105, `scripts`: 37, `tests`: 815)
-- Internal import edges: 14222 total, 4674 production/script edges excluding tests
+- Python files scanned: 1591 (`src`: 633, `domain`: 105, `scripts`: 37, `tests`: 816)
+- Internal import edges: 14247 total, 4678 production/script edges excluding tests
 - Parse errors: 0
 - Boundary guard status: **PASS**
 - Production module cycles: 0
@@ -31,7 +31,7 @@ flowchart LR
   domain_services["domain.services"]
   domain["domain.domain"]
   storage["domain.storage"]
-  application -->|754| domain
+  application -->|756| domain
   application -->|4| domain_services
   application -->|233| infrastructure
   application -->|66| storage
@@ -49,7 +49,7 @@ flowchart LR
   scripts -->|2| tests
   src -->|1| application
   storage -->|1| domain
-  tests -->|7091| application
+  tests -->|7112| application
   tests -->|853| domain
   tests -->|2| domain_services
   tests -->|507| infrastructure
@@ -62,7 +62,7 @@ flowchart LR
 
 | from | to | imports |
 |---|---|---|
-| application | domain | 754 |
+| application | domain | 756 |
 | interfaces | application | 251 |
 | application | infrastructure | 233 |
 | scripts | application | 105 |
@@ -85,7 +85,7 @@ flowchart LR
 
 | from | to | imports |
 |---|---|---|
-| tests | application | 7091 |
+| tests | application | 7112 |
 | tests | domain | 853 |
 | tests | interfaces | 530 |
 | tests | infrastructure | 507 |
@@ -99,7 +99,7 @@ The full compressed Mermaid graph is in [`docs/dependency_graph.mmd`](dependency
 
 | from | to | imports |
 |---|---|---|
-| src.application | domain.domain | 326 |
+| src.application | domain.domain | 328 |
 | src.interfaces | src.application | 205 |
 | src.application.ledger | domain.domain | 196 |
 | src.application | src.infrastructure | 172 |
@@ -192,7 +192,7 @@ Package-level cycles are expected to be noisier because many flat `src.applicati
 | src.application.agent_tool_config | 80 |
 | src.application.account_config | 80 |
 | domain.domain.trade_contract_identity | 73 |
-| domain.domain.option_position_identity | 66 |
+| domain.domain.option_position_identity | 67 |
 | src.infrastructure.io_utils | 61 |
 | domain.domain.decision_state_fingerprint | 61 |
 | src.application.runtime_paths | 60 |

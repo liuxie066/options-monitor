@@ -201,5 +201,5 @@ def _display_tick_result(result: TickExecutionResult) -> int:
         elif brief.get("status") == "degraded":
             sys.stdout.write(f"账户 {account}｜本次部分数据不可用，候选结果不完整；请查看简报缺口。\n")
         sys.stdout.write(render_query_brief(brief, context={"query_time_utc": now.isoformat()}).rstrip() + "\n")
-    sys.stdout.write("阅读提示｜多个 CSP 候选共享现金，最多手数不能相加；年化非收益承诺，估算非成交，请自行复核。\n")
+    sys.stdout.write("阅读提示｜多个候选共享现金，最多手数不能相加；年化非收益承诺，估算非成交，请自行复核。\n")
     return result.rc or (0 if complete else 2)
