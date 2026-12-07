@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import sqlite3
+import stat
 import time
 from contextlib import closing, contextmanager
 from pathlib import Path
@@ -23,7 +25,33 @@ from src.application.payload_helpers import optional_text as _optional_str
 
 _STATUS_SQLITE_TIMEOUT_SECONDS = 2.0
 _STATUS_SQLITE_RETRY_DELAYS = (0.1, 0.2)
-_initialized_schemas: dict[Path, tuple[int, int]] = {}
+_SQLITE_HEADER_MAGIC = b"SQLite format 3\x00"
+_initialized_schemas: dict[Path, tuple[int, int, int, int]] = {}
+
+
+def _audit_schema_header_token(path: Path) -> tuple[int, int, int, int] | None:
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    except OSError:
+        return None
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_size < 100:
+            return None
+        header = os.read(fd, 100)
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+    if len(header) < 100 or header[:16] != _SQLITE_HEADER_MAGIC:
+        return None
+    schema_cookie = int.from_bytes(header[40:44], "big")
+    if schema_cookie <= 0:
+        return None
+    if (path.parent / f"{path.name}-wal").exists():
+        return None
+    page_size = int.from_bytes(header[16:18], "big")
+    return (info.st_dev, info.st_ino, schema_cookie, page_size)
 
 
 def default_audit_db_path(
@@ -370,14 +398,15 @@ class InboundAuditStore:
     def _ensure_schema(self) -> None:
         try:
             try:
-                info = validate_private_sqlite_target(self.path)
+                validate_private_sqlite_target(self.path)
             except FileNotFoundError:
-                pass
+                _initialized_schemas.pop(self.path, None)
             else:
-                if _initialized_schemas.get(self.path) == (info.st_dev, info.st_ino):
+                token = _audit_schema_header_token(self.path)
+                if token is not None and _initialized_schemas.get(self.path) == token:
                     return
             with closing(self._connect()) as conn, conn:
-                info = validate_private_sqlite_target(self.path)
+                validate_private_sqlite_target(self.path)
                 conn.execute("BEGIN IMMEDIATE")
                 conn.execute(
                     """
@@ -422,7 +451,11 @@ class InboundAuditStore:
                 _ensure_column(conn, "execution_state", "TEXT NOT NULL DEFAULT 'completed'")
                 _ensure_column(conn, "execution_token", "TEXT")
                 _ensure_column(conn, "execution_expires_at_utc", "TEXT")
-            _initialized_schemas[self.path] = (info.st_dev, info.st_ino)
+            token = _audit_schema_header_token(self.path)
+            if token is not None:
+                _initialized_schemas[self.path] = token
+            else:
+                _initialized_schemas.pop(self.path, None)
         except (OSError, sqlite3.Error) as exc:
             raise inbound_sqlite_error(self.path, exc) from exc
 

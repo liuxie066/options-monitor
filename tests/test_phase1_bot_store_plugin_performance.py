@@ -145,6 +145,21 @@ def test_schema_initialization_reused_and_rechecked_after_replacement(tmp_path, 
     assert audit.list_recent() == []
 
 
+def test_audit_schema_cache_reinitializes_truncated_or_recycled_inode_db(tmp_path):
+    audit_path = tmp_path / "inbound_control.sqlite3"
+    audit = InboundAuditStore(audit_path)
+    assert audit.list_recent() == []
+
+    # Simulate an OS inode-recycling collision where the same path & inode now
+    # holds an empty file (0 bytes) or a newly initialized DB with a different schema.
+    audit_path.write_bytes(b"")
+    assert audit.list_recent() == []
+
+    with closing(sqlite3.connect(audit_path)) as conn, conn:
+        conn.execute("DROP TABLE inbound_command_audit")
+    assert audit.list_recent() == []
+
+
 @pytest.mark.parametrize("source", [False, True])
 def test_warm_plugin_checks_names_file_metadata_and_receipt(tmp_path, monkeypatch, source):
     plugin_id = "feishu"
