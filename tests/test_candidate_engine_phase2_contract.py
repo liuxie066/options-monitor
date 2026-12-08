@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from copy import deepcopy
 from datetime import datetime, timezone
 
 import pytest
@@ -15,6 +16,7 @@ from domain.domain.engine import (
     rank_candidate_rows,
     validate_opening_contract_evidence,
 )
+from domain.domain.engine.candidate_engine import validate_option_contract_evidence
 
 
 def _earnings_evidence(*, event_date: str | None = None) -> dict:
@@ -59,6 +61,507 @@ def _opening_row(*, mode: str = "put", currency: str = "USD", **overrides):  # t
     row.update(overrides)
     row.setdefault("spot_observed_at_utc", row["snapshot_received_at_utc"])
     return row
+
+
+# Pre-refactor characterization: exercise public callers, never the private
+# validator or replacement helpers. Expected errors include every public field.
+_CONTRACT_NOW = datetime(2026, 8, 6, 15, tzinfo=timezone.utc)
+
+
+def _contract_row(**overrides):
+    return _opening_row(**{
+        "snapshot_received_at_utc": "2026-08-06T14:59:00+00:00",
+        "spot_observed_at_utc": "2026-08-06T14:59:00+00:00",
+        **overrides,
+    })
+
+
+def _assert_contract_error(exc, reason, message, metric_value=None, threshold=None):
+    assert type(exc) is CandidateCalculationError
+    assert exc.args == (message,)
+    assert str(exc) == message
+    assert vars(exc) == {
+        "reason": reason, "message": message,
+        "metric_value": metric_value, "threshold": threshold,
+    }
+    assert exc.to_payload() == {
+        "rule": reason, "message": message,
+        "metric_value": metric_value, "threshold": threshold,
+    }
+
+
+@pytest.fixture(params=["opening", "sell", "buy"])
+def contract_entry(request):
+    def validate(row, **options):
+        kwargs = {"mode": "put", "now_utc": _CONTRACT_NOW, **options}
+        if request.param == "opening":
+            return validate_opening_contract_evidence(row, **kwargs)
+        return validate_option_contract_evidence(row, quote_side=request.param, **kwargs)
+    return validate
+
+
+@pytest.mark.parametrize(
+    "overrides,reason,message,metric_value,threshold",
+    [
+        pytest.param(
+            {"opening_contract_status": None, "underlier_observation_status": None},
+            "evidence_unavailable", "normalized OpenD opening contract is not ready",
+            {"status": None, "reason_codes": ""}, "ready", id="opening-status-before-underlier"),
+        pytest.param(
+            {"opening_contract_status": " Ineligible ", "opening_contract_reason_codes": ["option_suspended"],
+             "snapshot_received_at_utc": None},
+            "contract_ineligible", "normalized OpenD opening contract is not ready",
+            {"status": "ineligible", "reason_codes": ["option_suspended"]}, "ready",
+            id="ordinary-ineligible-before-freshness"),
+        pytest.param(
+            {"opening_contract_status": "data_unavailable", "opening_contract_reason_codes": ["provider_gap"]},
+            "evidence_unavailable", "normalized OpenD opening contract is not ready",
+            {"status": "data_unavailable", "reason_codes": ["provider_gap"]}, "ready", id="unavailable-status"),
+        pytest.param(
+            {"opening_contract_status": "ineligible", "opening_contract_reason_codes": "option_no_current_bid",
+             "snapshot_received_at_utc": None},
+            "contract_ineligible", "normalized OpenD opening contract is not ready",
+            {"status": "ineligible", "reason_codes": "option_no_current_bid"}, "ready",
+            id="string-reasons-do-not-enable-zero-bid-exception"),
+        pytest.param(
+            {"underlier_observation_status": None, "underlier_observation_reason_code": "source_gap",
+             "snapshot_received_at_utc": None},
+            "evidence_unavailable", "normalized OpenD underlier observation status is missing",
+            {"status": None, "reason_code": "source_gap"}, "ready", id="underlier-before-receipt"),
+        pytest.param(
+            {"underlier_observation_status": " INELIGIBLE ", "underlier_observation_reason_code": "suspended",
+             "snapshot_received_at_utc": None},
+            "opening_underlier_not_ready", "normalized OpenD underlier observation is not ready",
+            {"status": "ineligible", "reason_code": "suspended"}, "ready", id="underlier-not-ready"),
+        pytest.param(
+            {"snapshot_received_at_utc": None, "spot_observed_at_utc": None, "option_type": None},
+            "evidence_unavailable", "OpenD option snapshot receipt timestamp is missing or invalid",
+            {"snapshot_received_at_utc": None, "reason_code": "option_snapshot_receipt_missing"},
+            "present UTC receipt", id="receipt-before-source-and-identity"),
+        pytest.param(
+            {"snapshot_received_at_utc": "2026-08-06T14:59:00"},
+            "evidence_unavailable", "OpenD option snapshot receipt timestamp is missing or invalid",
+            {"snapshot_received_at_utc": "2026-08-06T14:59:00", "reason_code": "option_snapshot_receipt_missing"},
+            "present UTC receipt", id="naive-receipt"),
+        pytest.param(
+            {"snapshot_received_at_utc": "2026-08-06T15:00:01+00:00", "spot_observed_at_utc": None},
+            "evidence_unavailable", "OpenD option snapshot receipt is in the future",
+            {"snapshot_age_seconds": -1.0, "reason_code": "option_snapshot_receipt_in_future"},
+            ">= 0", id="future-receipt-before-source"),
+        pytest.param(
+            {"snapshot_received_at_utc": "2026-08-06T14:54:59+00:00", "spot_observed_at_utc": None},
+            "evidence_unavailable", "OpenD option snapshot is stale relative to the decision moment",
+            {"snapshot_age_seconds": 301.0, "reason_code": "option_snapshot_stale"},
+            300, id="stale-receipt-before-source"),
+        pytest.param(
+            {"spot_observed_at_utc": None, "option_type": None},
+            "evidence_unavailable", "OpenD underlier source timestamp is missing or invalid",
+            {"spot_observed_at_utc": None, "reason_code": "underlier_update_time_missing_or_invalid"},
+            "present timezone-aware source time", id="source-before-identity"),
+        pytest.param(
+            {"spot_observed_at_utc": "2026-08-06T14:59:00"},
+            "evidence_unavailable", "OpenD underlier source timestamp is missing or invalid",
+            {"spot_observed_at_utc": "2026-08-06T14:59:00",
+             "reason_code": "underlier_update_time_missing_or_invalid"},
+            "present timezone-aware source time", id="naive-source"),
+        pytest.param(
+            {"spot_observed_at_utc": "2026-08-06T15:00:01+00:00"},
+            "evidence_unavailable", "OpenD underlier source timestamp is in the future",
+            {"spot_age_seconds": -1.0, "reason_code": "underlier_update_time_in_future"},
+            ">= 0", id="future-source"),
+        pytest.param(
+            {"spot_observed_at_utc": "2026-08-06T14:54:59+00:00", "option_type": None},
+            "evidence_unavailable", "OpenD underlier quote is stale relative to the decision moment",
+            {"spot_age_seconds": 301.0, "reason_code": "underlier_quote_stale"},
+            300, id="stale-source-before-identity"),
+        pytest.param(
+            {"option_type": None, "option_standard_type": "NON_STANDARD"},
+            "evidence_unavailable", "OpenD option type evidence is missing", None, "put",
+            id="missing-type-before-standard"),
+        pytest.param(
+            {"option_type": " CALL ", "option_standard_type": None},
+            "option_type_mismatch", "option type does not match strategy mode", "call", "put",
+            id="wrong-type-before-missing-standard"),
+        pytest.param(
+            {"option_standard_type": None, "stock_owner": None},
+            "evidence_unavailable", "OpenD option standard type evidence is missing", None, "STANDARD",
+            id="standard-before-owner"),
+        pytest.param(
+            {"option_standard_type": " non_standard ", "stock_owner": None},
+            "option_non_standard", "only OpenD STANDARD option contracts are eligible",
+            " non_standard ", "STANDARD", id="nonstandard-preserves-raw-metric"),
+        pytest.param(
+            {"stock_owner": " ", "bid": -1},
+            "evidence_unavailable", "OpenD stock_owner binding is required", None, "non-empty",
+            id="owner-before-prices"),
+        pytest.param(
+            {"bid": -1, "ask": 0}, "bid_non_positive", "bid must be positive", -1.0, 0,
+            id="bid-before-ask"),
+        pytest.param(
+            {"ask": 0, "price_tick": 0}, "ask_non_positive", "ask must be positive", 0.0, 0,
+            id="ask-before-tick"),
+        pytest.param(
+            {"bid": 2, "ask": 1, "price_tick": None},
+            "option_ask_below_bid", "ask must be greater than or equal to bid",
+            {"bid": 2.0, "ask": 1.0}, "ask >= bid", id="spread-before-tick"),
+        pytest.param(
+            {"price_tick": None, "multiplier": None},
+            "price_tick_missing_or_invalid", "price_tick must be a finite positive number", None, "> 0",
+            id="tick-before-multiplier"),
+        pytest.param(
+            {"multiplier": None, "chain_multiplier": None, "snapshot_multiplier": None},
+            "evidence_unavailable", "OpenD multiplier binding is missing", {"multiplier": None},
+            "positive integer", id="first-missing-multiplier"),
+        pytest.param(
+            {"multiplier": -1, "chain_multiplier": None},
+            "evidence_unavailable", "OpenD chain_multiplier binding is missing", {"chain_multiplier": None},
+            "positive integer", id="all-bindings-presence-before-numeric-validity"),
+        pytest.param(
+            {"chain_multiplier": "bad", "snapshot_multiplier": None},
+            "evidence_unavailable", "OpenD snapshot_multiplier binding is missing", {"snapshot_multiplier": None},
+            "positive integer", id="snapshot-presence-before-chain-validity"),
+        pytest.param(
+            {"multiplier": 1.5, "chain_multiplier": -1},
+            "multiplier_not_integer", "multiplier must be a positive integer", 1.5, "positive integer",
+            id="multiplier-validity-before-chain-validity"),
+        pytest.param(
+            {"chain_multiplier": 1.5, "snapshot_multiplier": -1},
+            "chain_multiplier_not_integer", "chain_multiplier must be a positive integer", 1.5, "positive integer",
+            id="chain-validity-before-snapshot-validity"),
+        pytest.param(
+            {"snapshot_multiplier": -1, "dte": 0},
+            "snapshot_multiplier_non_positive", "snapshot_multiplier must be positive", -1.0, 0,
+            id="snapshot-validity-before-dte"),
+        pytest.param(
+            {"chain_multiplier": 50, "dte": 0},
+            "option_multiplier_conflict", "chain and snapshot multiplier bindings disagree",
+            {"multiplier": 100, "chain_multiplier": 50, "snapshot_multiplier": 100}, "all equal",
+            id="multiplier-conflict-before-dte"),
+        pytest.param(
+            {"dte": 0, "strike": 0}, "dte_non_positive", "dte must be positive", 0.0, 0,
+            id="dte-before-strike"),
+        pytest.param(
+            {"strike": 0, "spot": 0}, "strike_non_positive", "strike must be positive", 0.0, 0,
+            id="strike-before-spot"),
+        pytest.param(
+            {"bid": 101, "ask": 102, "spot": 0}, "spot_non_positive", "spot must be positive", 0.0, 0,
+            id="spot-before-integrity"),
+    ],
+)
+def test_contract_characterization_error_payload_and_order(
+    contract_entry, overrides, reason, message, metric_value, threshold,
+):
+    row = _contract_row(**overrides)
+    before = deepcopy(row)
+    with pytest.raises(CandidateCalculationError) as caught:
+        contract_entry(row)
+    _assert_contract_error(caught.value, reason, message, metric_value, threshold)
+    assert row == before
+
+
+@pytest.mark.parametrize("field", [
+    "bid", "ask", "price_tick", "multiplier", "chain_multiplier", "snapshot_multiplier", "dte", "strike", "spot",
+])
+@pytest.mark.parametrize("value", ["bad", 0, -1], ids=["invalid", "zero", "negative"])
+@pytest.mark.parametrize("integrity_mode", ["v2", "legacy_v1"])
+def test_contract_characterization_numeric_errors(field, value, integrity_mode):
+    with pytest.raises(CandidateCalculationError) as caught:
+        validate_opening_contract_evidence(
+            _contract_row(**{field: value}), mode="put", now_utc=_CONTRACT_NOW,
+            quote_integrity_mode=integrity_mode,
+        )
+    if value == "bad":
+        _assert_contract_error(caught.value, f"{field}_missing_or_invalid",
+            f"{field} must be a finite positive number", value, "> 0")
+    else:
+        _assert_contract_error(caught.value, f"{field}_non_positive",
+            f"{field} must be positive", float(value), 0)
+
+
+@pytest.mark.parametrize("field", ["multiplier", "chain_multiplier", "snapshot_multiplier", "dte"])
+def test_contract_characterization_integer_errors(field, contract_entry):
+    with pytest.raises(CandidateCalculationError) as caught:
+        contract_entry(_contract_row(**{field: 1.5}))
+    _assert_contract_error(caught.value, f"{field}_not_integer",
+        f"{field} must be a positive integer", 1.5, "positive integer")
+
+
+@pytest.mark.parametrize("quote_side,mode,expected", [
+    ("invalid", "invalid", "quote_side must be buy or sell"),
+    ("sell", "invalid", "unsupported candidate strategy mode: invalid"),
+    ("buy", None, "unsupported candidate strategy mode: None"),
+])
+def test_contract_characterization_argument_order(quote_side, mode, expected):
+    with pytest.raises(ValueError) as caught:
+        validate_option_contract_evidence([], mode=mode, quote_side=quote_side, now_utc=_CONTRACT_NOW)
+    assert type(caught.value) is ValueError
+    assert caught.value.args == (expected,)
+
+
+@pytest.mark.parametrize("raw", [None, [], "row"])
+def test_contract_characterization_non_object(raw, contract_entry):
+    with pytest.raises(CandidateCalculationError) as caught:
+        contract_entry(raw)
+    _assert_contract_error(caught.value, "candidate_input_invalid",
+        "candidate input must be an object", type(raw).__name__, "object")
+
+
+@pytest.mark.parametrize("overrides,options", [
+    pytest.param({}, {}, id="ordinary"),
+    pytest.param({"snapshot_received_at_utc": "2026-08-06T14:55:00Z",
+                  "spot_observed_at_utc": "2026-08-06T14:55:00Z"}, {}, id="both-at-300s"),
+    pytest.param({"snapshot_received_at_utc": "2026-08-06T23:00:00+08:00",
+                  "spot_observed_at_utc": "2026-08-06T23:00:00+08:00"}, {}, id="aware-offset-at-zero-age"),
+    pytest.param({"snapshot_received_at_utc": "2026-08-06T14:50:00Z"},
+                 {"max_snapshot_age_seconds": 600}, id="custom-receipt-window-and-sync-limit"),
+    pytest.param({"snapshot_received_at_utc": "2026-08-06T15:00:00Z",
+                  "spot_observed_at_utc": "2026-08-06T14:55:00Z"}, {}, id="sync-at-300s-not-policy-120s"),
+    pytest.param({"option_type": " PUT ", "option_standard_type": " standard ",
+                  "opening_contract_status": " READY ", "underlier_observation_status": " READY ",
+                  "bid": "1.0", "ask": "1.01", "multiplier": "100", "dte": "43"},
+                 {"mode": " PUT "}, id="normalization"),
+])
+def test_contract_characterization_complete_return_and_no_mutation(contract_entry, overrides, options):
+    row = _contract_row(**overrides)
+    before = deepcopy(row)
+    assert contract_entry(row, **options) == {
+        "bid": 1.0, "ask": 1.01, "price_tick": 0.05, "multiplier": 100,
+        "dte": 43, "strike": 100.0, "spot": 110.0,
+    }
+    assert row == before
+
+
+def test_contract_characterization_custom_receipt_limit_does_not_relax_spot(contract_entry):
+    with pytest.raises(CandidateCalculationError) as caught:
+        contract_entry(_contract_row(spot_observed_at_utc="2026-08-06T14:54:59Z"),
+                       max_snapshot_age_seconds=600)
+    _assert_contract_error(caught.value, "evidence_unavailable",
+        "OpenD underlier quote is stale relative to the decision moment",
+        {"spot_age_seconds": 301.0, "reason_code": "underlier_quote_stale"}, 300)
+
+
+@pytest.mark.parametrize("quote_side", ["buy", "sell"])
+@pytest.mark.parametrize("reason_codes", [
+    ["option_no_current_bid"], ("option_no_current_bid", "option_no_current_bid"),
+], ids=["list", "duplicate-tuple"])
+def test_contract_characterization_zero_bid_side_difference(quote_side, reason_codes):
+    row = _contract_row(bid=0, opening_contract_status="ineligible", opening_contract_reason_codes=reason_codes)
+    before = deepcopy(row)
+    if quote_side == "buy":
+        assert validate_option_contract_evidence(row, mode="put", quote_side=quote_side, now_utc=_CONTRACT_NOW) == {
+            "bid": 0.0, "ask": 1.01, "price_tick": 0.05, "multiplier": 100,
+            "dte": 43, "strike": 100.0, "spot": 110.0,
+        }
+    else:
+        with pytest.raises(CandidateCalculationError) as caught:
+            validate_option_contract_evidence(row, mode="put", quote_side=quote_side, now_utc=_CONTRACT_NOW)
+        _assert_contract_error(caught.value, "contract_ineligible", "normalized OpenD contract has no current bid",
+            {"status": "ineligible", "reason_codes": reason_codes}, "ready")
+    assert row == before
+
+
+@pytest.mark.parametrize("quote_side", ["buy", "sell"])
+@pytest.mark.parametrize("overrides,reason,message,metric_value,threshold", [
+    pytest.param({"snapshot_received_at_utc": "2026-08-06T14:54:59Z", "option_type": None},
+        "evidence_unavailable", "OpenD option snapshot is stale relative to the decision moment",
+        {"snapshot_age_seconds": 301.0, "reason_code": "option_snapshot_stale"}, 300,
+        id="receipt-before-no-bid"),
+    pytest.param({"spot_observed_at_utc": "2026-08-06T14:54:59Z", "option_type": None},
+        "evidence_unavailable", "OpenD underlier quote is stale relative to the decision moment",
+        {"spot_age_seconds": 301.0, "reason_code": "underlier_quote_stale"}, 300,
+        id="source-before-no-bid"),
+    pytest.param({"underlier_observation_status": "market_closed", "underlier_observation_reason_code": "closed"},
+        "opening_underlier_not_ready", "normalized OpenD underlier observation is not ready",
+        {"status": "market_closed", "reason_code": "closed"}, "ready", id="underlier-before-no-bid"),
+    pytest.param({"opening_contract_reason_codes": ["option_no_current_bid", "option_suspended"], "option_type": None},
+        "contract_ineligible", "normalized OpenD contract has no current bid",
+        {"status": "ineligible", "reason_codes": ["option_no_current_bid", "option_suspended"]}, "ready",
+        id="mixed-reasons-never-buyback-before-identity"),
+    pytest.param({"bid": 1, "option_type": None},
+        "contract_ineligible", "normalized OpenD contract has no current bid",
+        {"status": "ineligible", "reason_codes": ["option_no_current_bid"]}, "ready",
+        id="nonzero-bid-does-not-enable-buyback"),
+])
+def test_contract_characterization_no_bid_order(quote_side, overrides, reason, message, metric_value, threshold):
+    row = _contract_row(**{
+        "bid": 0, "opening_contract_status": "ineligible",
+        "opening_contract_reason_codes": ["option_no_current_bid"], **overrides,
+    })
+    with pytest.raises(CandidateCalculationError) as caught:
+        validate_option_contract_evidence(row, mode="put", quote_side=quote_side, now_utc=_CONTRACT_NOW)
+    _assert_contract_error(caught.value, reason, message, metric_value, threshold)
+
+
+@pytest.mark.parametrize("overrides,reason,message,metric_value,threshold", [
+    pytest.param({"option_type": None}, "evidence_unavailable", "OpenD option type evidence is missing",
+                 None, "put", id="identity-still-required"),
+    pytest.param({"ask": 0}, "ask_non_positive", "ask must be positive", 0.0, 0, id="zero-ask-not-buyable"),
+    pytest.param({"ask": None}, "ask_missing_or_invalid", "ask must be a finite positive number",
+                 None, "> 0", id="missing-ask-not-buyable"),
+    pytest.param({"snapshot_multiplier": 50}, "option_multiplier_conflict",
+        "chain and snapshot multiplier bindings disagree",
+        {"multiplier": 100, "chain_multiplier": 100, "snapshot_multiplier": 50}, "all equal",
+        id="multiplier-still-required"),
+])
+def test_contract_characterization_buyback_exception_is_narrow(overrides, reason, message, metric_value, threshold):
+    with pytest.raises(CandidateCalculationError) as caught:
+        validate_option_contract_evidence(_contract_row(
+            bid=0, opening_contract_status="ineligible", opening_contract_reason_codes=["option_no_current_bid"],
+            **overrides), mode="put", quote_side="buy", now_utc=_CONTRACT_NOW)
+    _assert_contract_error(caught.value, reason, message, metric_value, threshold)
+
+
+_REFERENCE_NOW = datetime(2026, 8, 9, 15, tzinfo=timezone.utc)
+
+
+def _reference_contract_row(**overrides):
+    # Static provider evidence: do not derive the expected reference with the
+    # resolver under test. Sunday query DTE=40, Friday reference DTE=42.
+    return _contract_row(**{
+        "underlier_observation_status": "market_closed", "market_state": "CLOSED",
+        "underlier_sec_status": "NORMAL", "underlier_suspension": False,
+        "spot_observed_at_utc": "2026-08-07T20:00:00+00:00",
+        "snapshot_received_at_utc": "2026-08-09T14:59:00+00:00", "dte": 40, "reference_dte": 42,
+        "closed_market_reference": {
+            "market": "US", "reference_date": "2026-08-07",
+            "underlying_observed_at_utc": "2026-08-07T20:00:00+00:00",
+            "valid_until_utc": "2026-08-10T13:30:00+00:00", "market_state": "CLOSED",
+            "calendar": {"request_start": "2026-08-06", "request_end": "2026-08-10",
+                "sessions": {"2026-08-07": "WHOLE", "2026-08-10": "WHOLE"},
+                "coverage_complete": True, "pagination_complete": True},
+        },
+        **overrides,
+    })
+
+
+@pytest.mark.parametrize("integrity_mode", ["v2", "legacy_v1"])
+@pytest.mark.parametrize("decision_time,receipt", [
+    (_REFERENCE_NOW, "2026-08-09T14:59:00+00:00"),
+    (datetime(2026, 8, 10, 0, 30, tzinfo=timezone.utc), "2026-08-10T00:29:00+00:00"),
+], ids=["sunday", "utc-monday-still-sunday-in-us"])
+def test_contract_characterization_reference_returns_reference_dte(contract_entry, integrity_mode, decision_time, receipt):
+    row = _reference_contract_row(snapshot_received_at_utc=receipt)
+    before = deepcopy(row)
+    assert contract_entry(row, now_utc=decision_time, allow_closed_market_reference=True,
+                          quote_integrity_mode=integrity_mode) == {
+        "bid": 1.0, "ask": 1.01, "price_tick": 0.05, "multiplier": 100,
+        "dte": 42, "strike": 100.0, "spot": 110.0,
+    }
+    assert row == before
+
+
+@pytest.mark.parametrize("field", [
+    "market", "reference_date", "underlying_observed_at_utc", "valid_until_utc", "market_state",
+])
+def test_contract_characterization_reference_rechecks_every_sealed_field(contract_entry, field):
+    row = _reference_contract_row(snapshot_received_at_utc=None)
+    row["closed_market_reference"][field] = "tampered"
+    before = deepcopy(row)
+    with pytest.raises(CandidateCalculationError) as caught:
+        contract_entry(row, now_utc=_REFERENCE_NOW, allow_closed_market_reference=True)
+    _assert_contract_error(caught.value, "evidence_unavailable",
+        "closed-market reference evidence is unavailable", "closed_market_reference_mismatch",
+        "verified latest trading date")
+    assert type(caught.value.__cause__) is ValueError
+    assert row == before
+
+
+@pytest.mark.parametrize("overrides,reason,message,metric_value,threshold", [
+    pytest.param({"closed_market_reference": {}, "snapshot_received_at_utc": None}, "evidence_unavailable",
+        "closed-market reference evidence is unavailable", "'calendar'", "verified latest trading date",
+        id="missing-calendar-before-receipt"),
+    pytest.param({"closed_market_reference": None, "snapshot_received_at_utc": None}, "evidence_unavailable",
+        "closed-market reference evidence is unavailable", "'NoneType' object is not subscriptable",
+        "verified latest trading date", id="invalid-reference-container"),
+    pytest.param({"underlier_sec_status": "SUSPENDED"}, "evidence_unavailable",
+        "closed-market reference evidence is unavailable", "security_not_normal", "verified latest trading date",
+        id="reference-revalidates-observation"),
+    pytest.param({"opening_contract_status": "market_closed"}, "evidence_unavailable",
+        "normalized OpenD opening contract is not ready", {"status": "market_closed", "reason_codes": ""},
+        "ready", id="reference-does-not-bypass-option-status"),
+    pytest.param({"snapshot_received_at_utc": "2026-08-09T14:54:59Z"}, "evidence_unavailable",
+        "OpenD option snapshot is stale relative to the decision moment",
+        {"snapshot_age_seconds": 301.0, "reason_code": "option_snapshot_stale"}, 300,
+        id="reference-does-not-exempt-receipt"),
+    pytest.param({"dte": 39, "strike": 0}, "evidence_unavailable",
+        "reference and query DTE evidence disagree", None, "expiry bound to both dates",
+        id="query-dte-before-strike"),
+    pytest.param({"reference_dte": 41}, "evidence_unavailable",
+        "reference and query DTE evidence disagree", None, "expiry bound to both dates", id="wrong-reference-dte"),
+    pytest.param({"reference_dte": None}, "evidence_unavailable",
+        "reference and query DTE evidence disagree", None, "expiry bound to both dates", id="missing-reference-dte"),
+    pytest.param({"expiration": "not-a-date"}, "evidence_unavailable",
+        "reference and query DTE evidence disagree", None, "expiry bound to both dates", id="invalid-expiration"),
+])
+def test_contract_characterization_reference_error_order(
+    contract_entry, overrides, reason, message, metric_value, threshold,
+):
+    with pytest.raises(CandidateCalculationError) as caught:
+        contract_entry(_reference_contract_row(**overrides), now_utc=_REFERENCE_NOW, allow_closed_market_reference=True)
+    _assert_contract_error(caught.value, reason, message, metric_value, threshold)
+
+
+def test_contract_characterization_reference_requires_opt_in(contract_entry):
+    with pytest.raises(CandidateCalculationError) as caught:
+        contract_entry(_reference_contract_row(), now_utc=_REFERENCE_NOW)
+    _assert_contract_error(caught.value, "opening_underlier_not_ready",
+        "normalized OpenD underlier observation is not ready", {"status": "market_closed", "reason_code": None},
+        "ready")
+
+
+def test_contract_characterization_ready_does_not_consume_reference(contract_entry):
+    row = _contract_row(closed_market_reference={"invalid": True}, reference_dte=999)
+    assert contract_entry(row, allow_closed_market_reference=True) == {
+        "bid": 1.0, "ask": 1.01, "price_tick": 0.05, "multiplier": 100,
+        "dte": 43, "strike": 100.0, "spot": 110.0,
+    }
+
+
+@pytest.mark.parametrize("quote_side", ["buy", "sell"])
+def test_contract_characterization_ready_zero_bid_is_side_specific(quote_side):
+    row = _contract_row(bid=0)
+    if quote_side == "buy":
+        assert validate_option_contract_evidence(row, mode="put", quote_side="buy", now_utc=_CONTRACT_NOW) == {
+            "bid": 0.0, "ask": 1.01, "price_tick": 0.05, "multiplier": 100,
+            "dte": 43, "strike": 100.0, "spot": 110.0,
+        }
+    else:
+        with pytest.raises(CandidateCalculationError) as caught:
+            validate_option_contract_evidence(row, mode="put", quote_side="sell", now_utc=_CONTRACT_NOW)
+        _assert_contract_error(caught.value, "bid_non_positive", "bid must be positive", 0.0, 0)
+
+
+@pytest.mark.parametrize("integrity_mode,allow_reference", [
+    ("v2", False), ("v2", True), ("legacy_v1", False),
+])
+def test_contract_characterization_metrics_preserve_complete_output_and_diagnostics(integrity_mode, allow_reference):
+    row = _contract_row(snapshot_received_at_utc="2026-08-06T13:45:00+00:00",
+                        spot_observed_at_utc="2026-08-06T13:45:00+00:00")
+    before = deepcopy(row)
+    expected = {
+        "raw_mid": 1.005, "mid": 1.005, "raw_spread": 0.01, "spread": 0.01,
+        "spread_ratio": 0.0099502488, "half_spread_cost": 0.5, "price_tick": 0.05,
+        "sell_limit": 1.05, "gross_premium": 105.0, "gross_income": 105.0,
+        "estimated_full_sell_fees": 2.8233, "futu_fee": 2.8233,
+        "fee_schedule_version": "futu_option_sell_fee.v1",
+        "fee_basis": "futu_us_candidate_upper_bound_2026-08-06",
+        "fee_schedule_url": "https://www.futuhk.com/en/support/topic2_283",
+        "net_income": 102.1767, "implied_volatility": 0.3, "term_matched_rv": 0.2,
+        "iv_rv_ratio": 1.5, "iv_minus_rv": 0.1, "assignment_notional": 10000.0,
+        "put_cash_required": 10000.0, "net_cash_basis": 9897.8233, "cash_basis": 9897.8233,
+        "period_net_return": 0.0103231485, "period_net_return_on_cash_basis": 0.0103231485,
+        "annualized_net_return": 0.0876267259, "annualized_net_return_on_cash_basis": 0.0876267259,
+        "breakeven": 98.978233, "net_assignment_discount_pct": 0.1001978818, "otm_pct": 0.0909090909,
+    }
+    if integrity_mode == "v2":
+        expected["quote_integrity_mode"] = "v2"
+        if not allow_reference:
+            expected["quote_diagnostic_flags"] = ["opening_session_first_30m"]
+    assert calculate_opening_candidate_metrics(
+        row, mode="put", now_utc=datetime(2026, 8, 6, 13, 46, tzinfo=timezone.utc),
+        quote_integrity_mode=integrity_mode, allow_closed_market_reference=allow_reference,
+    ) == expected
+    assert row == before
 
 
 def test_sell_put_uses_tick_rounded_wait_price_and_net_cash_period_return() -> None:
