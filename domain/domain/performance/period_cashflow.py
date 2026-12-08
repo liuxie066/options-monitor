@@ -20,8 +20,9 @@ PERIOD_OPTION_NET_CASHFLOW_SCHEMA = "period_option_net_cashflow.v1"
 _ATTRIBUTION_DIAGNOSTICS = frozenset({
     "cc_lp_membership_incomplete", "combo_membership_incomplete", "csp_lc_membership_incomplete",
 })
-# Keep expiry aliases aligned with weighted_reducer._terminal_kind.
-_EXPIRY_CLOSE_TYPES = frozenset({
+# Keep zero-principal terminal aliases aligned with weighted_reducer._terminal_kind.
+_ZERO_PRINCIPAL_CLOSE_TYPES = frozenset({
+    "assignment", "exercise",
     "expire_auto_close", "expire_close", "expiration_close", "expiration_zero_close", "expired",
 })
 
@@ -176,7 +177,7 @@ def reduce_period_option_cashflow(
             payload = event.raw_payload if isinstance(event.raw_payload, dict) else {}
             close_type = str(payload.get("close_type") or event.event_type).strip().lower()
             if event.event_type in {"assignment", "exercise", "expire_close"} or (
-                event.event_type in CLOSE_EVENT_TYPES and close_type in _EXPIRY_CLOSE_TYPES
+                event.event_type in CLOSE_EVENT_TYPES and close_type in _ZERO_PRINCIPAL_CLOSE_TYPES
             ):
                 missing.add("physical_settlement_option_cash_invalid")
         if missing:

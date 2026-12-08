@@ -357,3 +357,42 @@ def test_pending_exception_does_not_admit_conflicting_terminal_identity(conflict
         return
     assert _cash(result)["amount"] is None
     assert result.bundle["option_return"]["by_currency"]["USD"]["rate"] is None
+
+
+@pytest.mark.parametrize("close_type,side,option_type", [
+    ("assignment", "short", "put"), ("exercise", "long", "call"),
+    (" Assignment ", "short", "put"), ("EXERCISE", "long", "call"),
+])
+@pytest.mark.parametrize("price", [0, 100])
+def test_physical_close_aliases_guard_terminal_income_and_report(close_type, side, option_type, price):
+    key = _key(side=side, option_type=option_type)
+    events = [
+        _event("open", "open", "2026-08-20T10:00:00", key=key, lot_id="lot", price=3, fee=2),
+        _event("end", "close", "2026-09-02T10:00:00", key=key, target_lot_id="lot",
+               price=price, fee=1, close_type=close_type,
+               raw={"stock_settlement": {
+                   "shares": 100, "price": 100, "side": "buy", "currency": "USD", "fees": 99,
+                   "fee_provenance": {"basis": "actual", "amount": 99, "source": "test"},
+               }}),
+    ]
+    result = reduce_option_performance(project_trade_events(events), period=_period(), basis="terminated")
+    assert len(result.facts) == 1
+    assert result.facts[0].terminal_kind == close_type.strip().lower()
+    assert result.facts[0].state == "terminated"
+    missing = ("physical_settlement_option_cash_invalid",) if price else ()
+    status = "partial" if price else "observed"
+    amount = None if price else (300 if side == "short" else -300) - 3
+    expected = {"amount": amount, "status": status, "missing": missing}
+    assert _cash(result) == expected
+    cny_expected = {**expected, "amount": None if price else amount * 7}
+    assert result.bundle["option_net_cashflow"]["cny_total"] == {"currency": "CNY", **cny_expected}
+    report = build_option_period_performance(_Repo([event.to_dict() for event in events]),
+                                             period=_period(), config_key="us",
+                                             configured_accounts=("lx",), include_rows=True)
+    assert report["terminated_option_net_income"]["by_currency"]["USD"] == {**expected, "missing": list(missing)}
+    assert report["terminated_option_net_income"]["cny_total"] == {
+        "currency": "CNY", **cny_expected, "missing": list(missing),
+    }
+    assert report["rows"][0]["terminated_option_net_income"] == amount
+    assert report["quality"]["status"] == status
+    assert report["quality"]["missing"] == list(missing)
