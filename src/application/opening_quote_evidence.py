@@ -596,8 +596,89 @@ def normalize_option_observation(
     )
 
 
+def _live_book_mid_unavailable_reason(snapshot, observation, valuation_at_ms):
+    """Validate valuation-only evidence without changing transaction readiness."""
+    from decimal import Decimal, InvalidOperation
+    from domain.domain.performance.strategy_evaluation import validate_intraday_live_book_calendar
+
+    if snapshot.get("quote_status") != "intraday_live_book_mid":
+        return "valuation_live_book_status_invalid"
+    if observation.suspension is not False or observation.sec_status != "NORMAL":
+        return "valuation_security_not_normal"
+    if observation.status != "data_unavailable" or observation.reason_code != "underlier_quote_stale":
+        return "valuation_live_book_requires_stale_trade"
+    received = _parse_receipt_time(snapshot.get("snapshot_received_at_utc"))
+    if received is None:
+        return "valuation_snapshot_receipt_missing_or_invalid"
+    received_ms = int(received.timestamp() * 1000)
+    age = valuation_at_ms - received_ms
+    if age < 0:
+        return "valuation_snapshot_receipt_in_future"
+    if age > 300_000:
+        return "valuation_snapshot_receipt_stale"
+    requested_raw = snapshot.get("snapshot_requested_at_utc")
+    if requested_raw is not None:
+        requested = _parse_receipt_time(requested_raw)
+        if requested is None or requested > received:
+            return "valuation_snapshot_request_invalid"
+    try:
+        observed = datetime.fromisoformat(observation.observed_at_utc)
+        original_stamp = datetime.fromisoformat(str(snapshot["quote_observation"].get("observed_at_utc")))
+        if (original_stamp.utcoffset() is None
+                or int(original_stamp.timestamp() * 1000) != int(observed.timestamp() * 1000)):
+            return "quote_observation_time_mismatch"
+        if int(observed.timestamp() * 1000) > received_ms:
+            return "underlier_update_time_in_future"
+        if int(snapshot.get("quote_time_ms")) != received_ms:
+            return "quote_observation_time_mismatch"
+        rights = snapshot.get("quote_rights_evidence")
+        if not isinstance(rights, Mapping):
+            return "valuation_quote_rights_missing"
+        rights_at = _parse_receipt_time(rights.get("received_at_utc"))
+        if (rights.get("status") != "ok" or rights.get("market") != observation.market
+                or rights.get("underlier_right") not in {"LV1", "LV2", "LV3"}
+                or rights_at is None
+                or not 0 <= valuation_at_ms - int(rights_at.timestamp() * 1000) <= 300_000):
+            return "valuation_quote_rights_invalid"
+        book = snapshot.get("orderbook_evidence")
+        if not isinstance(book, Mapping):
+            return "valuation_orderbook_missing"
+        if isinstance(book.get("last_price"), bool):
+            return "quote_price_invalid"
+        def number(raw):
+            if isinstance(raw, bool):
+                raise ValueError("valuation_orderbook_invalid")
+            value = Decimal(str(raw))
+            if not value.is_finite() or value <= 0:
+                raise ValueError("valuation_orderbook_invalid")
+            return value
+        bid, ask = number(book.get("bid_price")), number(book.get("ask_price"))
+        if bid > ask:
+            return "valuation_orderbook_crossed"
+        for key in ("bid_vol", "ask_vol"):
+            raw = book.get(key)
+            if raw is not None and not (isinstance(raw, str) and raw.strip() in {"", "N/A"}):
+                number(raw)
+        mid = (bid + ask) / Decimal("2")
+        spread = (ask - bid) / mid
+        if spread > Decimal("0.03"):
+            return "valuation_orderbook_spread_too_wide"
+        if Decimal(str(snapshot.get("spot"))) != mid:
+            return "valuation_orderbook_mid_mismatch"
+        validate_intraday_live_book_calendar(
+            market=observation.market, market_state=observation.market_state,
+            observed_at_utc=observed, received_at_utc=received,
+            now_utc=datetime.fromtimestamp(valuation_at_ms / 1000, timezone.utc),
+            calendar=snapshot.get("session_calendar_evidence"), at_ms=valuation_at_ms,
+        )
+    except (ValueError, TypeError, InvalidOperation, OverflowError) as exc:
+        return str(exc) or "valuation_live_book_evidence_invalid"
+    return None
+
+
 def stock_valuation_quote_unavailable_reason(
     snapshot: Mapping[str, Any], valuation_at_ms: int, *, expected_currency: str | None = None,
+    allow_intraday_live_book_mid: bool = False,
 ) -> str | None:
     """Revalidate original observations with the canonical quote-age policy.
 
@@ -613,11 +694,13 @@ def stock_valuation_quote_unavailable_reason(
             return 'quote_price_or_symbol_invalid'
     except (InvalidOperation, ValueError, TypeError):
         return 'quote_price_invalid'
-    from domain.domain.symbol_identity import symbol_currency
+    from domain.domain.symbol_identity import symbol_currency, symbol_market
 
     currency = expected_currency or symbol_currency(norm_symbol(snapshot.get("symbol")))
     if snapshot.get("currency") and snapshot["currency"] != currency:
         return 'quote_currency_mismatch'
+    if snapshot.get("price_field") == "bid_ask_mid" and snapshot.get("market_evidence") is not None:
+        return "valuation_live_book_evidence_conflict"
     market_evidence = snapshot.get("market_evidence")
     if isinstance(market_evidence, dict):
         from domain.domain.performance.strategy_evaluation import eligible_stock_marks
@@ -641,13 +724,19 @@ def stock_valuation_quote_unavailable_reason(
         # Frozen inputs must explicitly carry a qualification receipt, not just
         # a scalar with a caller-selected 'fresh' label.
         return 'quote_qualification_receipt_missing'
+    if evidence.get("market") != symbol_market(snapshot.get("symbol")):
+        return "quote_observation_market_mismatch"
+    if isinstance(evidence.get("last_price"), bool):
+        return "quote_price_invalid"
     try:
         if (symbol_currency(norm_symbol(evidence.get("code"))) != currency
                 or norm_symbol(evidence.get("code")) != norm_symbol(snapshot.get("symbol"))
-                or Decimal(str(evidence.get("last_price"))) != spot):
+                or (snapshot.get("price_field") != "bid_ask_mid"
+                    and Decimal(str(evidence.get("last_price"))) != spot)):
             return 'quote_observation_identity_or_price_mismatch'
         market_stamp = datetime.fromisoformat(str(evidence.get("observed_at_utc")))
-        if market_stamp.utcoffset() is None or int(market_stamp.timestamp() * 1000) != int(snapshot.get("quote_time_ms")):
+        if market_stamp.utcoffset() is None or (snapshot.get("price_field") != "bid_ask_mid"
+                and int(market_stamp.timestamp() * 1000) != int(snapshot.get("quote_time_ms"))):
             return 'quote_observation_time_mismatch'
     except (ValueError, TypeError, InvalidOperation):
         return 'quote_observation_invalid'
@@ -660,6 +749,10 @@ def stock_valuation_quote_unavailable_reason(
         market_state_row={"code": evidence.get("code"), "market_state": evidence.get("market_state")},
         now_utc=valuation_at,
     )
+    if snapshot.get("price_field") == "bid_ask_mid":
+        if not allow_intraday_live_book_mid:
+            return "valuation_live_book_not_allowed"
+        return _live_book_mid_unavailable_reason(snapshot, observation, valuation_at_ms)
     if observation.status != "ready" or observation.observed_at_utc is None:
         session_calendar = snapshot.get("session_calendar_evidence")
         if (
@@ -673,13 +766,13 @@ def stock_valuation_quote_unavailable_reason(
             received_at = _parse_receipt_time(snapshot.get("snapshot_received_at_utc"))
             if received_at is None:
                 return "valuation_snapshot_receipt_missing_or_invalid"
-            receipt_age = (valuation_at - received_at).total_seconds()
+            receipt_age = (valuation_at_ms - int(received_at.timestamp() * 1000)) / 1000
             if receipt_age < 0:
                 return "valuation_snapshot_receipt_in_future"
             if receipt_age > OPENING_QUOTE_MAX_AGE_SECONDS:
                 return "valuation_snapshot_receipt_stale"
             observed_at = datetime.fromisoformat(observation.observed_at_utc)
-            if observed_at > received_at:
+            if int(observed_at.timestamp() * 1000) > int(received_at.timestamp() * 1000):
                 return "underlier_update_time_in_future"
             from domain.domain.performance.strategy_evaluation import intraday_trading_age_from_calendar
 
