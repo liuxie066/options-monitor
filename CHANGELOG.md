@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+## 4.6.91 - 2026-12-08
+
+### Bug Fixes
+- 治本修复 HK/US 连续盘中低流动性持仓在 Position Sizing / 组合估值中的伪 `underlier_quote_stale` 误伤：仅对显式启用 `allow_intraday_live_book_mid=True` 的组合估值路径允许在连续常规交易时段使用活盘口双边中点价（严格要求未停牌、`NORMAL` 状态、有效实时行情权限与 300s 接收新鲜度、规则 7a 上一已完成交易日开盘以来有成交且相对价差 `<= 3%`），交易与候选扫描门禁 100% 零放宽，不波及 Assigned Stock 报表与历史绩效时序。
+- 修复原生 `upgrade.lock.guard` 尚未初始化时 root 首次确认升级失败的问题，确认前安全独占创建归部署用户所有、权限为 0600 的 guard 并持锁预检。
+- 修复 OpenD 周度升级重启后单次就绪检查因端口或登录短暂未就绪误触发回滚的问题，在 300s 有界启动预算内重试完整就绪验收。
+- 修复已平账出金记录被 PM 删除标为 `source_missing` 后取消、恢复与平账订正互相阻断的问题，允许明确取消同时保留原流水占用与审计证据。
+- 修复正股卖出观测时间缺失或非法且币种矛盾时仍以原始矛盾币种错误排除接货批次的问题，在可信账户、券商与标的范围（含已清仓批次）保持待核实状态并阻断暂估值汇总。
+- 修复期权到期别名（`expire_auto_close`、`expire_close`、`expiration_close`、`expiration_zero_close`、`expired`）绕过非零期权本金校验的问题，阻断矛盾现金证据发布已确认终结净收益。
+- 修复 Code Health 已发布修复 PR 跨依赖基线迁移被前置依赖检查或非 `BEHIND`/`DIRTY` 状态阻断的问题，在临时新基线工作树重跑回归与复杂度门禁后安全更新原分支。
+
+### Improvements
+- 在原领域 owner 内完成三项保行为拆分重构，降低核心维护与回归审查复杂度且保持全部公开契约与输出等价：`domain/domain/risk_capacity.py::allocate_wheel_put_cash_capacity`（复杂度 56 → 12）、`domain/domain/performance/cash_conversion.py::_validate_observed_cash_conversion`（复杂度 64 → 25）与 `domain/domain/performance/offline.py::calculate_option_performance`（复杂度 49 → 6）。
+
 ## 4.6.90 - 2026-12-08
 
 ### Improvements
