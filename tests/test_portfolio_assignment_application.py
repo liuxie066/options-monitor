@@ -1428,6 +1428,10 @@ def test_hk_lunch_reopen_valuation_uses_lazy_calendar_and_preserves_rejected_aud
     calendar_calls = []
 
     class Gateway:
+        def get_quote_rights(self, *, market, **_kwargs):
+            # Explicit rejected counterexample: no real-time stock rights.
+            return {"status": "ok", "market": market, "underlier_right": "BMP"}
+
         def close(self):
             pass
 
@@ -1514,6 +1518,12 @@ def test_hk_lunch_reopen_valuation_uses_lazy_calendar_and_preserves_rejected_aud
     assert stale_rec["bid_price"] == 21.34
     assert stale_rec["ask_price"] == 21.38
     assert stale_rec["prev_close_price"] == 21.40
+    assert stale_rec["bid_vol"] is None
+    assert stale_rec["ask_vol"] is None
+    assert stale_rec["spread_ratio"] is not None
+    assert stale_rec["quote_rights_status"] == "ok"
+    assert stale_rec["underlier_right"] == "BMP"
+    assert stale_rec["intraday_fallback_reject_reason"] == "valuation_quote_rights_invalid"
 
     bad_price_rec = rejected[1]
     assert bad_price_rec["reject_reason"] == "quote_price_or_symbol_invalid"
@@ -1551,6 +1561,10 @@ def test_prepare_position_sizing_evidence_isolates_rejected_quotes_and_omits_fal
     monkeypatch.setattr("src.infrastructure.exchange_rates._utc_now", lambda: reopen_utc)
 
     class Gateway:
+        def get_quote_rights(self, *, market, **_kwargs):
+            # Explicit rejected counterexample: no real-time stock rights.
+            return {"status": "ok", "market": market, "underlier_right": "BMP"}
+
         def close(self):
             pass
 
@@ -1728,9 +1742,126 @@ def test_get_underlier_observations_opend_populates_receipt_and_raw_diagnostics(
     assert obs.snapshot_requested_at_utc == "2026-12-02T05:00:36+00:00"
     assert obs.snapshot_received_at_utc == "2026-12-02T05:00:37+00:00"
     assert obs.raw_snapshot_diagnostics == {
+        "last_price": 38.92,
         "bid_price": 38.90,
         "ask_price": 38.96,
         "prev_close_price": 38.94,
         "volume": 4200.0,
     }
     assert set(obs.to_dict()) == set(OpeningUnderlierObservation.__dataclass_fields__)
+
+
+def test_9898_live_mid_restores_0700_position_sizing_end_to_end(monkeypatch):
+    """The production 9898 holding must not disable the account's 0700 sizing."""
+    from decimal import Decimal
+    from domain.domain.short_vol_assessment import portfolio_concentration_fields
+    from src.application.opend_market_snapshot_fetching import OpenDUnderlierObservation
+    from src.application.opening_quote_evidence import normalize_underlier_observation
+    from src.application.short_vol_risk_context import build_portfolio_risk_context
+    from src.infrastructure.exchange_rates import CurrencyConverter, ExchangeRates
+
+    received = datetime.fromisoformat("2026-12-08T07:00:38.409729+00:00")
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return received.astimezone(tz) if tz else received.replace(tzinfo=None)
+
+    monkeypatch.setattr(application, "datetime", Clock)
+    monkeypatch.setattr("src.infrastructure.exchange_rates._utc_now", lambda: received)
+    calls = []
+
+    class Gateway:
+        def close(self):
+            pass
+
+        def get_trading_days_with_receipt(self, **kwargs):
+            calls.append(("calendar", kwargs["market"]))
+            return _calendar(["2026-12-07", "2026-12-08", "2026-12-09"])
+
+        def get_quote_rights(self, *, market, **_kwargs):
+            calls.append(("rights", market))
+            return {"status": "ok", "market": market, "underlier_right": "LV1"}
+
+    monkeypatch.setattr(application, "build_ready_futu_quote_gateway", lambda **_kw: Gateway())
+    monkeypatch.setattr(application, "resolve_futu_quote_route", lambda _cfg: SimpleNamespace(
+        ok=True, status="ok", host="offline", port=11111))
+
+    def make_obs(code, last, update, bid, ask):
+        base = normalize_underlier_observation(
+            code=code, market="HK",
+            snapshot_row={"code": code, "last_price": last, "update_time": update,
+                          "sec_status": "NORMAL", "suspension": False},
+            market_state_row={"code": code, "market_state": "AFTERNOON"}, now_utc=received)
+        return OpenDUnderlierObservation(
+            **base.to_dict(), snapshot_requested_at_utc="2026-12-08T07:00:38.348342+00:00",
+            snapshot_received_at_utc=received.isoformat(),
+            raw_snapshot_diagnostics={"bid_price": bid, "ask_price": ask,
+                                      "bid_vol": "N/A", "ask_vol": "N/A"})
+
+    observations = {
+        "HK.00700": make_obs("HK.00700", 340.6, "2026-12-08 15:00:35", 340.4, 340.8),
+        "HK.09898": make_obs("HK.09898", 38.58, "2026-12-08 14:55:18", 38.54, 38.60),
+    }
+    assert observations["HK.09898"].reason_code == "underlier_quote_stale"
+    monkeypatch.setattr(application, "get_underlier_observations_opend", lambda *a, **kw: observations)
+    context = cash_portfolio({
+        "cash_by_currency": {"CNY": 674716.3}, "source_observed_at": received.isoformat(),
+        "position_snapshot_input": {"rows": [{
+            "instrument_ref": {"asset_type": "stock", "market": "HK", "symbol": "9898.HK", "currency": "HKD"},
+            "position_side": "long", "quantity": "700"}], "errors": []},
+    }, account="sy", evaluated_at=received)
+    fx = {"source": "sina_quote", "timestamp": received.isoformat(), "evaluated_at_utc": received.isoformat(),
+          "rates": {"HKDCNY": 0.85, "USDCNY": 6.66}, "pairs": {
+              pair: {"rate": rate, "quality": "fresh", "display_eligible": True, "capacity_eligible": True,
+                     "quote_at_utc": received.isoformat(), "observed_at_utc": received.isoformat(), "source": "sina_quote"}
+              for pair, rate in (("HKDCNY", 0.85), ("USDCNY", 6.66))}}
+    prepared = application.prepare_position_sizing_evidence(
+        context=context, runtime_config={"symbols": ["0700.HK"], "portfolio": {"holdings": {"enabled": False}}},
+        account="sy", fx_observation=fx)
+    evidence = prepared["position_sizing_evidence"]
+    assert evidence["status"] == "complete", evidence["warnings"]
+    assert evidence["freshness"]["trust_status"] == "trusted"
+    assert evidence.get("rejected_quotes", []) == []
+    mid = next(q for q in evidence["quotes"] if q["code"] == "9898.HK")
+    assert mid["price_native"] == "38.57"
+    assert mid["source"] == "futu_opend_market_snapshot"
+    assert mid["price_field"] == "bid_ask_mid"
+    assert mid["valuation_quality"] == "intraday_live_book_mid"
+    assert mid["is_stale"] is False
+    assert Decimal(mid["price_cny"]) == Decimal("38.57") * Decimal("0.85")
+    assert mid["snapshot_received_at_utc"] == received.isoformat()
+    assert mid["orderbook_evidence"]["bid_vol"] == "N/A"
+    assert mid["quote_rights_evidence"]["underlier_right"] == "LV1"
+    assert calls == [("calendar", "HK"), ("rights", "HK")]
+    prepared["option_ctx"] = {"context_status": "available", "decision_snapshot_status": "trusted", "assignment_positions": []}
+    fields = portfolio_concentration_fields(
+        {"symbol": "0700.HK", "strike": 335, "multiplier": 100, "currency": "HKD", "net_income_cny": 905.25},
+        mode="put", risk_ctx=build_portfolio_risk_context(
+            portfolio_ctx=prepared, exchange_rate_converter=CurrencyConverter(
+                ExchangeRates(cny_per_hkd=0.85, usd_per_cny=1 / 6.66))))
+    assert fields["concentration_evaluable"] is True, fields["concentration_unavailable_reason"]
+    assert fields["concentration_unavailable_reason"] is None
+    assert fields["symbol_concentration_after"] is not None
+    assert observations["HK.09898"].reason_code == "underlier_quote_stale"
+
+
+@pytest.mark.parametrize("age_seconds,recovers", [(299, True), (301, False)])
+def test_recovery_keeps_live_mid_source_subject_to_300_second_recheck(sizing_recovery_inputs, age_seconds, recovers):
+    from datetime import timedelta
+    context, cfg, batch = sizing_recovery_inputs
+    now = application.datetime.now(timezone.utc)
+    # The second quote is already accepted; recovery of TIGR must still check it.
+    mid = {**_futu_quote("NVDA", 100), "market": "US", "source": "futu_opend_market_snapshot",
+           "price_field": "bid_ask_mid", "valuation_quality": "intraday_live_book_mid", "is_stale": False,
+           "observed_at": (now - timedelta(seconds=age_seconds)).isoformat()}
+    context["position_sizing_evidence"]["quotes"].append(mid)
+    updated = application.recover_position_sizing_quotes(
+        context=context, runtime_config=cfg, account="lx", run_id="run-1", quotes=batch)
+    if recovers:
+        assert updated is not context
+        assert updated["position_sizing_evidence"]["status"] == "complete"
+        assert updated["position_sizing_evidence"]["quotes"][1] == mid
+    else:
+        assert updated is context
+        assert updated["position_sizing_evidence"]["status"] == "partial"

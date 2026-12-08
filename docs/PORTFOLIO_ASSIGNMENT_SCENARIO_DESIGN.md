@@ -103,6 +103,9 @@
 - 构造 portfolio.valuation_evidence.v1 时，从每个实际来源的完整性、时间和 trust 推导 status/freshness；保留 Futu、PM、quote、FX、账本各自时间和 snapshot identity。完整富途基线与 PM 补充失败并存时，聚合 status=partial，PM 缺失作为单独原因；已纳入富途数据的 freshness/trust 仍按其自身证据判断，不把 PM unavailable 覆盖成聚合 unavailable，也不伪称 PM fresh/trusted。与此相反，富途完整性失败直接 unavailable。不会因为函数成功返回就设置 fresh/trusted；过期 quote 即使有 is_stale 标志也必须使整体 partial，因为领域 _quote_values 不检查该标志。
 - 富途估值报价在市场休市时，只有完整 OpenD 交易日历证明报价不早于最近已开始交易日、且提供方确认非连续交易状态时，才可沿用；保留报价时间和日历回执。开市旧报价、跨交易日缺口、日历读取失败/不完整仍使整体 partial。5 分钟内报价沿用原新鲜度门槛。对于港股全日市午休（12:00–13:00）后进入 `AFTERNOON` 连续交易的估值报价，估值复验在同时具备完整原生交易日历回执（证实当日为 `WHOLE` 交易日且观测在同日开盘后）及新鲜快照接收回执（`snapshot_received_at_utc` 距估值时刻 <= 300 秒）时，按连续交易有效年龄扣除法定午休空窗；半日市、跨日、缺失日历、缓存过期与美股无午休时段均不扣除。被拒绝的富途报价不得进入 `quotes`，而独立记录于 `position_sizing_evidence.rejected_quotes` 供审计复盘；领域净资产投影将报价缺失与显式 FX 缺失正交拆开，FX 正常时不再将报价缺失误标为 `fx_evidence_missing`。上述规则只用于资产估值，不放宽开仓/平仓实时报价门禁。
 
+- 仅 Position Sizing / Portfolio Assignment 的组合估值可在最后成交超过 300 秒时使用 `bid_ask_mid=(bid+ask)/2`；调用与独立复验均须显式允许，其他正股估值与全部开仓/平仓/Roll 门禁不变。优先保留上述午休扣除后有效年龄不超过 300 秒的 `last_price`。盘口中间价须同时满足：显式 `suspension is False`、`sec_status=NORMAL`、原始身份/币种/成交价及时间有效、真实快照接收与实时 LV1/LV2/LV3 权限回执在 300 秒内（按毫秒比较，不合成快照回执）、完整原生日历证明接收与估值在同一左闭右开常规子时段且 HK 早午盘状态匹配。
+- 双边盘口须有限且正、无倒挂，以 Decimal 精确计算相对价差不超过 3%；挂单量若下发必须有限且正，缺失或 `N/A` 仅记录缺口。最后成交不得早于上一已完成交易日开盘，允许今日尚无首笔成交，连续多日无成交拒收。快照保留原始 `quote_observation`、盘口、权限、日历及真实接收回执；组合估值保留默认行情来源、`price_field=bid_ask_mid`、`valuation_quality=intraday_live_book_mid` 与 300 秒恢复复核。失败诊断保留盘口量、价差、权限及具体降级拒因。极端未同步除权或异常窄价差盘口仍可能短期影响估值，不能将此证据当作成交报价。
+
 ### 失败与状态
 
 | 情况 | 行为 |

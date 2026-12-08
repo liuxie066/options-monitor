@@ -40,6 +40,7 @@ class OpenDUnderlierObservation(OpeningUnderlierObservation):
 
 
 _UNDERLIER_RAW_DIAGNOSTIC_FIELDS = (
+    "last_price",
     "bid_price",
     "ask_price",
     "bid_vol",
@@ -58,9 +59,13 @@ def _extract_raw_snapshot_diagnostics(row: Mapping[str, Any] | None) -> dict[str
     for key in _UNDERLIER_RAW_DIAGNOSTIC_FIELDS:
         if key not in row:
             continue
-        value = _to_float(row.get(key))
-        if value is not None:
-            out[key] = value
+        raw = row.get(key)
+        # Preserve missing markers and invalid values for fail-closed valuation
+        # checks; never turn a dirty supplied quantity into an absent one.
+        if raw is None or isinstance(raw, (str, bool, int, float)):
+            out[key] = raw if not isinstance(raw, float) or math.isfinite(raw) else str(raw)
+        else:
+            out[key] = str(raw)
     return out
 
 
@@ -1367,6 +1372,8 @@ def _completed_close_quote(*, symbol, underlier, evidence, observation_received,
 def get_stock_valuation_quote(
     gateway, *, symbol, underlier, observation, base_dir, calendar_cache,
     history_limit, now_ms, deadline=None, cancelled=None,
+    quote_rights_cache: dict[str, Any] | None = None,
+    allow_intraday_live_book_mid: bool = False,
 ):
     """Resolve a received stock observation into a valuation quote.
 
@@ -1376,6 +1383,9 @@ def get_stock_valuation_quote(
     on the same trading day lazily attach the native provider calendar receipt
     and snapshot receipt timestamp so valuation revalidation can exclude only
     the scheduled lunch interval without changing opening-quote readiness.
+    Explicit portfolio valuation callers may qualify stale trades using a
+    received tight live book, real-time rights and the native regular calendar.
+    Qualification keeps the original frozen trading observation unchanged.
     Callers keep the original observation even if close acquisition raises.
     """
     from copy import deepcopy
@@ -1426,4 +1436,82 @@ def get_stock_valuation_quote(
             except Exception:
                 # Fail closed on calendar failure; keep the original stale observation.
                 pass
+    if (allow_intraday_live_book_mid and evidence.get("status") == "data_unavailable"
+            and evidence.get("reason_code") == "underlier_quote_stale"):
+        from decimal import Decimal, InvalidOperation
+        from src.application.opening_quote_evidence import (
+            _parse_receipt_time, stock_valuation_quote_unavailable_reason,
+        )
+
+        raw_diag = getattr(observation, "raw_snapshot_diagnostics", None)
+        book = deepcopy(dict(raw_diag)) if isinstance(raw_diag, Mapping) else {}
+        if isinstance(book.get("last_price"), bool):
+            out.update(spot=None, intraday_fallback_reject_reason="quote_price_invalid")
+            return out
+        if observation.suspension is not False or observation.sec_status != "NORMAL":
+            out["intraday_fallback_reject_reason"] = "valuation_security_not_normal"
+            return out
+        # Preserve the existing lunch-adjusted last-price preference.
+        if stock_valuation_quote_unavailable_reason(out, int(now_ms())) is None:
+            return out
+        out["orderbook_evidence"] = book
+        try:
+            def positive_number(raw):
+                if isinstance(raw, bool):
+                    raise ValueError("valuation_orderbook_invalid")
+                try:
+                    value = Decimal(str(raw))
+                except (InvalidOperation, ValueError, TypeError):
+                    raise ValueError("valuation_orderbook_invalid") from None
+                if not value.is_finite() or value <= 0:
+                    raise ValueError("valuation_orderbook_invalid")
+                return value
+
+            bid, ask = positive_number(book.get("bid_price")), positive_number(book.get("ask_price"))
+            if bid > ask:
+                raise ValueError("valuation_orderbook_crossed")
+            mid = (bid + ask) / Decimal("2")
+            spread = (ask - bid) / mid
+            book["spread_ratio"] = format(spread, "f")
+            if spread > Decimal("0.03"):
+                raise ValueError("valuation_orderbook_spread_too_wide")
+            for key in ("bid_vol", "ask_vol"):
+                raw = book.get(key)
+                if raw is not None and not (isinstance(raw, str) and raw.strip() in {"", "N/A"}):
+                    positive_number(raw)
+            calendar = _ensure_market_calendar(
+                market=observation.market, calendars=calendar_cache, gateway=gateway,
+                state_base_dir=base_dir, limits=history_limit, now_ms=now_ms,
+                deadline=deadline, cancelled=cancelled,
+            )
+            out["session_calendar_evidence"] = deepcopy(calendar)
+            rights_cache = quote_rights_cache if quote_rights_cache is not None else {}
+            if observation.market not in rights_cache:
+                controls = {}
+                if deadline is not None:
+                    controls["deadline"] = deadline
+                if cancelled is not None:
+                    controls["cancelled"] = cancelled
+                rights = gateway.get_quote_rights(market=observation.market, **controls)
+                rights_cache[observation.market] = {
+                    "status": rights.get("status"), "market": rights.get("market"),
+                    "underlier_right": rights.get("underlier_right"),
+                    "received_at_utc": datetime.fromtimestamp(int(now_ms()) / 1000, timezone.utc).isoformat(),
+                }
+            out["quote_rights_evidence"] = deepcopy(rights_cache[observation.market])
+            real_received = getattr(observation, "snapshot_received_at_utc", None)
+            candidate = {**out, "spot": format(mid.normalize(), "f"),
+                         "price_field": "bid_ask_mid", "quote_status": "intraday_live_book_mid",
+                         "snapshot_received_at_utc": real_received,
+                         "snapshot_requested_at_utc": getattr(observation, "snapshot_requested_at_utc", None)}
+            parsed = _parse_receipt_time(real_received)
+            candidate["quote_time_ms"] = int(parsed.timestamp() * 1000) if parsed is not None else None
+            reason = stock_valuation_quote_unavailable_reason(
+                candidate, int(now_ms()), allow_intraday_live_book_mid=True)
+            if reason is None:
+                return candidate
+            out["intraday_fallback_reject_reason"] = reason
+        except Exception as exc:
+            check_fetch_control(deadline, cancelled)
+            out["intraday_fallback_reject_reason"] = str(exc) or type(exc).__name__
     return out

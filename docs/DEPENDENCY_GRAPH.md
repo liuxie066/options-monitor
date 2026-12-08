@@ -12,8 +12,8 @@ Limitations: this captures Python import edges only. It does not see dynamic imp
 
 ## Summary
 
-- Python files scanned: 1597 (`src`: 633, `domain`: 105, `scripts`: 37, `tests`: 822)
-- Internal import edges: 14285 total, 4638 production/script edges excluding tests
+- Python files scanned: 1599 (`src`: 633, `domain`: 105, `scripts`: 37, `tests`: 824)
+- Internal import edges: 14299 total, 4640 production/script edges excluding tests
 - Parse errors: 0
 - Boundary guard status: **PASS**
 - Production module cycles: 0
@@ -31,7 +31,7 @@ flowchart LR
   domain_services["domain.services"]
   domain["domain.domain"]
   storage["domain.storage"]
-  application -->|757| domain
+  application -->|758| domain
   application -->|4| domain_services
   application -->|233| infrastructure
   application -->|66| storage
@@ -49,10 +49,10 @@ flowchart LR
   scripts -->|2| tests
   src -->|1| application
   storage -->|1| domain
-  tests -->|7160| application
-  tests -->|870| domain
+  tests -->|7170| application
+  tests -->|871| domain
   tests -->|2| domain_services
-  tests -->|511| infrastructure
+  tests -->|512| infrastructure
   tests -->|530| interfaces
   tests -->|105| scripts
   tests -->|79| storage
@@ -62,7 +62,7 @@ flowchart LR
 
 | from | to | imports |
 |---|---|---|
-| application | domain | 757 |
+| application | domain | 758 |
 | interfaces | application | 247 |
 | application | infrastructure | 233 |
 | scripts | application | 105 |
@@ -85,10 +85,10 @@ flowchart LR
 
 | from | to | imports |
 |---|---|---|
-| tests | application | 7160 |
-| tests | domain | 870 |
+| tests | application | 7170 |
+| tests | domain | 871 |
 | tests | interfaces | 530 |
-| tests | infrastructure | 511 |
+| tests | infrastructure | 512 |
 | tests | scripts | 105 |
 | tests | storage | 79 |
 | tests | domain_services | 2 |
@@ -99,7 +99,7 @@ The full compressed Mermaid graph is in [`docs/dependency_graph.mmd`](dependency
 
 | from | to | imports |
 |---|---|---|
-| src.application | domain.domain | 328 |
+| src.application | domain.domain | 329 |
 | src.interfaces | src.application | 201 |
 | src.application.ledger | domain.domain | 197 |
 | src.application | src.infrastructure | 172 |

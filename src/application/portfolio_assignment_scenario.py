@@ -312,6 +312,7 @@ def _build_rejected_quote_record(
     reject_reason: str,
     evaluated_at_ms: int,
     calendar: Mapping[str, Any] | None = None,
+    snapshot: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     evaluated_dt = datetime.fromtimestamp(evaluated_at_ms / 1000, timezone.utc)
     raw_obs = observed.to_dict() if hasattr(observed, "to_dict") else {}
@@ -358,6 +359,12 @@ def _build_rejected_quote_record(
         "suspension": raw_obs.get("suspension"),
         "bid_price": diag.get("bid_price"),
         "ask_price": diag.get("ask_price"),
+        "bid_vol": diag.get("bid_vol"),
+        "ask_vol": diag.get("ask_vol"),
+        "spread_ratio": ((snapshot or {}).get("orderbook_evidence") or {}).get("spread_ratio"),
+        "quote_rights_status": ((snapshot or {}).get("quote_rights_evidence") or {}).get("status"),
+        "underlier_right": ((snapshot or {}).get("quote_rights_evidence") or {}).get("underlier_right"),
+        "intraday_fallback_reject_reason": (snapshot or {}).get("intraday_fallback_reject_reason"),
         "prev_close_price": diag.get("prev_close_price"),
         "volume": diag.get("volume"),
         "fetch_diagnostics": list(getattr(observed, "fetch_diagnostics", None) or []),
@@ -416,6 +423,7 @@ def _read_futu_quotes(
     gateway = None
     quotes: list[dict[str, Any]] = []
     calendars: dict[str, Any] = {}
+    quote_rights_cache: dict[str, Any] = {}
     fetch_limits = resolve_opend_fetch_limits(dict(runtime_config))
     now_ms = lambda: int(datetime.now(timezone.utc).timestamp() * 1000)
     try:
@@ -443,12 +451,14 @@ def _read_futu_quotes(
                 snapshot = get_stock_valuation_quote(
                     gateway, symbol=code, underlier=underlier, observation=observed,
                     base_dir=repo_base(), calendar_cache=calendars,
-                    history_limit=fetch_limits.history_kline, now_ms=now_ms, **provider_kwargs,
+                    history_limit=fetch_limits.history_kline, now_ms=now_ms,
+                    quote_rights_cache=quote_rights_cache, allow_intraday_live_book_mid=True, **provider_kwargs,
                 )
                 stage = "revalidation"
                 eval_ms = now_ms()
                 reason = stock_valuation_quote_unavailable_reason(
-                    snapshot, eval_ms, expected_currency=underlier.currency)
+                    snapshot, eval_ms, expected_currency=underlier.currency,
+                    allow_intraday_live_book_mid=True)
                 if reason:
                     raise ValueError(reason)
             except Exception as exc:
@@ -463,6 +473,7 @@ def _read_futu_quotes(
                             reject_stage=stage,
                             reject_reason=str(exc) or type(exc).__name__,
                             evaluated_at_ms=now_ms(),
+                            snapshot=snapshot,
                             calendar=(
                                 snapshot.get("session_calendar_evidence")
                                 if isinstance(snapshot, Mapping) and isinstance(snapshot.get("session_calendar_evidence"), Mapping)
@@ -497,6 +508,10 @@ def _read_futu_quotes(
                 quote["snapshot_received_at_utc"] = snapshot["snapshot_received_at_utc"]
             if snapshot.get("session_calendar_evidence"):
                 quote["session_calendar_evidence"] = snapshot["session_calendar_evidence"]
+            if snapshot.get("price_field") == "bid_ask_mid":
+                quote.update(price_field="bid_ask_mid", valuation_quality="intraday_live_book_mid", is_stale=False)
+                for key in ("orderbook_evidence", "quote_rights_evidence", "snapshot_requested_at_utc"):
+                    quote[key] = snapshot.get(key)
             if market_evidence:
                 quote["market_evidence"] = market_evidence
             quotes.append(quote)

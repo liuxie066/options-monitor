@@ -298,6 +298,57 @@ def intraday_trading_age_from_calendar(
     )
 
 
+def validate_intraday_live_book_calendar(
+    *, market: str, market_state: str, observed_at_utc: datetime,
+    received_at_utc: datetime, now_utc: datetime, calendar: Mapping[str, Any],
+    at_ms: int,
+) -> None:
+    """Qualify a live-book valuation's session and previous-session trade anchor.
+
+    This valuation-only rule does not relax the trading observation age policy.
+    Native sessions, including half days and US DST, are the authority for the
+    left-closed, right-open regular-session boundaries.
+    """
+    _integer(at_ms, "at_ms", minimum=1)
+    if market not in {"HK", "US"} or not isinstance(calendar, dict) or calendar.get("schema_version") is not None:
+        raise ValueError("session_calendar_requires_native_calendar")
+    if market_state not in {"MORNING", "AFTERNOON"}:
+        raise ValueError("session_calendar_market_state_invalid")
+    for stamp in (observed_at_utc, received_at_utc, now_utc):
+        if not isinstance(stamp, datetime) or stamp.utcoffset() is None:
+            raise ValueError("session_calendar_timestamp_invalid")
+    start, end, source_time, rows = _closed_calendar(calendar, market)
+    known = datetime.fromisoformat(_text(source_time, "calendar observed time").replace("Z", "+00:00"))
+    if known.utcoffset() is None or int(known.timestamp() * 1000) > at_ms:
+        raise ValueError("session_calendar_in_future")
+    zone = ZoneInfo(INSTRUMENT_POLICY_REGISTRY[f"{market}:standard_equity_option"]["timezone"])
+    today = now_utc.astimezone(zone).date()
+    intervals = regular_trading_intervals({
+        "request_start": start.isoformat(), "request_end": end.isoformat(),
+        "coverage_complete": True, "pagination_complete": True,
+        "sessions": {(r.get("time") or r.get("date") or r.get("trade_date")):
+                     str(r["trade_date_type"]).strip().upper() for r in rows},
+    }, market=market, source_date=today, current_date=today)
+    matching = [(opening, closing) for day, opening, closing in intervals
+                if day == today and opening <= received_at_utc < closing
+                and opening <= now_utc < closing]
+    if not matching:
+        raise ValueError("session_calendar_outside_same_regular_segment")
+    opening, closing = matching[0]
+    if market == "HK":
+        opening_local, closing_local = opening.astimezone(zone), closing.astimezone(zone)
+        if ((market_state == "MORNING" and (closing_local.hour, closing_local.minute) > (12, 0))
+                or (market_state == "AFTERNOON" and (opening_local.hour, opening_local.minute) < (13, 0))):
+            raise ValueError("session_calendar_market_state_mismatch")
+    previous_days = [day for day, _, _ in intervals if day < today]
+    if not previous_days:
+        raise ValueError("session_calendar_previous_session_missing")
+    previous_day = max(previous_days)
+    previous_open = min(opening for day, opening, _ in intervals if day == previous_day)
+    if observed_at_utc < previous_open:
+        raise ValueError("underlier_trade_anchor_too_old")
+
+
 def _completed_daily_close_mark(carry: dict, *, symbol: str, at_ms: int) -> dict:
     if set(carry) != {"schema_version", "observation_at_ms", "calendars", "daily_close", "session_observation"}:
         raise ValueError("completed_close_carry_schema_invalid")
@@ -463,4 +514,5 @@ __all__ = [
     "completed_daily_close_market",
     "trading_calendar_dates",
     "intraday_trading_age_from_calendar",
+    "validate_intraday_live_book_calendar",
 ]
