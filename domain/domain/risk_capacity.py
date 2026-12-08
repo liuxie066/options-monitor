@@ -753,18 +753,19 @@ def _cash_claim_reservation(
     return currency, amount
 
 
-def allocate_wheel_put_cash_capacity(
-    *,
-    cash_capacity_fact: Mapping[str, Any],
-    ordinary_put_claims: Sequence[Mapping[str, Any]],
-    active_wheel_put_intents: Sequence[Mapping[str, Any]],
-    wheel_put_claims: Sequence[Mapping[str, Any]],
-    convert_currency: Callable[[float, str, str], float | None],
-    accept_grant: Callable[[Mapping[str, Any]], bool] | None = None,
-) -> dict[str, Any]:
-    """Grant claims in order, reserving cash only after optional candidate acceptance."""
+@dataclass(frozen=True)
+class _WheelPutCashFacts:
+    raw: Mapping[str, Any]
+    account: str
+    authority: Mapping[str, Any]
+    cash: dict[str, float] | None
+    existing_secured: dict[str, float] | None
+    fx_snapshot: Any
+    available: bool
 
-    fact = dict(cash_capacity_fact or {})
+
+def _normalize_wheel_put_cash_facts(fact: Mapping[str, Any]) -> _WheelPutCashFacts:
+    """Normalize physical cash facts once, before copying or hashing claims."""
     account = str(fact.get("account") or "").strip().lower()
     authority = fact.get("cash_authority")
     authority = dict(authority) if isinstance(authority, Mapping) else {}
@@ -783,24 +784,39 @@ def allocate_wheel_put_cash_capacity(
         and existing_secured is not None
         and isinstance(fx_snapshot, Mapping)
     )
-    ordinary_rows = [dict(item) for item in ordinary_put_claims]
-    intent_rows = [dict(item) for item in active_wheel_put_intents]
-    wheel_rows = [dict(item) for item in wheel_put_claims]
+    return _WheelPutCashFacts(
+        raw=fact,
+        account=account,
+        authority=authority,
+        cash=cash,
+        existing_secured=existing_secured,
+        fx_snapshot=fx_snapshot,
+        available=fact_available,
+    )
+
+
+def _wheel_put_cash_identity_hashes(
+    facts: _WheelPutCashFacts,
+    ordinary_rows: list[dict[str, Any]],
+    intent_rows: list[dict[str, Any]],
+    wheel_rows: list[dict[str, Any]],
+) -> tuple[str, str]:
+    """Hash the capacity facts and then the claims, independently of input order."""
     ordinary_identity_rows = sorted(ordinary_rows, key=canonical_sha256)
     intent_identity_rows = sorted(intent_rows, key=canonical_sha256)
     wheel_identity_rows = sorted(wheel_rows, key=canonical_sha256)
     capacity_identity_hash = canonical_sha256(
         {
             "schema_version": "wheel_put_cash_capacity.v1",
-            "account": account,
-            "cash_authority": authority,
-            "cash_authority_hash": fact.get("cash_authority_hash"),
-            "cash_capacity_fact_identity_hash": fact.get("capacity_identity_hash"),
-            "cash_by_currency": cash,
-            "cash_secured_by_currency": existing_secured,
+            "account": facts.account,
+            "cash_authority": facts.authority,
+            "cash_authority_hash": facts.raw.get("cash_authority_hash"),
+            "cash_capacity_fact_identity_hash": facts.raw.get("capacity_identity_hash"),
+            "cash_by_currency": facts.cash,
+            "cash_secured_by_currency": facts.existing_secured,
             "ordinary_put_claims": ordinary_identity_rows,
             "active_wheel_put_intents": intent_identity_rows,
-            "fx_snapshot": dict(fx_snapshot) if isinstance(fx_snapshot, Mapping) else None,
+            "fx_snapshot": dict(facts.fx_snapshot) if isinstance(facts.fx_snapshot, Mapping) else None,
         }
     )
     allocation_input_hash = canonical_sha256(
@@ -809,30 +825,181 @@ def allocate_wheel_put_cash_capacity(
             "wheel_put_claims": wheel_identity_rows,
         }
     )
-    secured = dict(existing_secured or {})
+    return capacity_identity_hash, allocation_input_hash
+
+
+def _wheel_put_prior_cash_reservations(
+    facts: _WheelPutCashFacts,
+    ordinary_rows: list[dict[str, Any]],
+    intent_rows: list[dict[str, Any]],
+) -> tuple[dict[str, float], bool]:
+    """Accumulate valid prior claims even when another prior claim is invalid."""
+    secured = dict(facts.existing_secured or {})
     prior_invalid = False
     for row in [*ordinary_rows, *intent_rows]:
         reservation = _cash_claim_reservation(row)
         if (
             reservation is None
-            or str(row.get("account") or account).strip().lower() != account
+            or str(row.get("account") or facts.account).strip().lower() != facts.account
         ):
             prior_invalid = True
             continue
         currency, amount = reservation
         secured[currency] = secured.get(currency, 0.0) + amount
 
+    return secured, prior_invalid
+
+
+def _wheel_put_duplicate_claim_indexes(wheel_rows: list[dict[str, Any]]) -> set[int]:
+    """Reject every occurrence of a duplicate or blank normalized claim ID."""
     claim_indexes: dict[str, list[int]] = {}
     for index, row in enumerate(wheel_rows):
         claim_indexes.setdefault(str(row.get("claim_id") or "").strip(), []).append(
             index
         )
-    duplicate_indexes = {
+    return {
         index
         for claim_id, indexes in claim_indexes.items()
         if not claim_id or len(indexes) != 1
         for index in indexes
     }
+
+
+def _grant_wheel_put_cash_claim(
+    result: dict[str, Any],
+    *,
+    facts: _WheelPutCashFacts,
+    reservation: tuple[str, float],
+    requested: int,
+    secured: dict[str, float],
+    convert_currency: Callable[[float, str, str], float | None],
+    accept_grant: Callable[[Mapping[str, Any]], bool] | None,
+) -> None:
+    """Offer a grant on the output row; reserve unrounded cash only if accepted."""
+    currency, unit_required = reservation
+    effective = compute_sell_put_effective_cash(
+        cash_by_currency=facts.cash,
+        cash_secured_by_currency=secured,
+        native_currency=currency,
+        convert_currency=convert_currency,
+        cash_required_native=unit_required,
+        fx_status=str(facts.raw.get("fx_status") or ""),
+        cross_currency_fx_haircut_pct=facts.raw.get("cross_currency_fx_haircut_pct", 0.0),
+    )
+    if not effective.available or effective.cash_free is None:
+        result["allocation_reason"] = effective.reason
+        return
+    capacity = compute_sell_put_cash_capacity(
+        cash_required_native=unit_required,
+        cash_free_effective_native=effective.cash_free,
+        cash_native_currency=currency,
+    )
+    granted = min(requested, capacity.max_new_contracts)
+    reserved_amount = unit_required * granted
+    before = float(effective.cash_free)
+    after = max(0.0, before - reserved_amount)
+    result.update(
+        granted_contracts=granted,
+        cash_reservation_amount=round(reserved_amount, 6),
+        capacity_before=round(before, 6),
+        capacity_after=round(after, 6),
+        allocation_status="allocated" if granted else "blocked",
+        allocation_reason=(
+            "cash_capacity_supported"
+            if granted == requested
+            else "cash_capacity_partially_supported"
+            if granted
+            else "effective_native_cash_insufficient"
+        ),
+    )
+    if granted and accept_grant is not None and not accept_grant(result):
+        result.update(
+            granted_contracts=0,
+            cash_reservation_amount=0.0,
+            capacity_after=round(before, 6),
+            allocation_status="blocked",
+            allocation_reason="wheel_capacity_grant_candidate_rejected",
+        )
+    elif granted:
+        secured[currency] = secured.get(currency, 0.0) + reserved_amount
+
+
+def _allocate_wheel_put_cash_claim(
+    row: dict[str, Any],
+    *,
+    facts: _WheelPutCashFacts,
+    identity_hashes: tuple[str, str],
+    invalid_identity: bool,
+    prior_invalid: bool,
+    secured: dict[str, float],
+    convert_currency: Callable[[float, str, str], float | None],
+    accept_grant: Callable[[Mapping[str, Any]], bool] | None,
+) -> dict[str, Any]:
+    """Apply claim gates in their established reason precedence, then offer cash."""
+    capacity_identity_hash, allocation_input_hash = identity_hashes
+    reservation = _cash_claim_reservation(
+        {**row, "requested_contracts": 1}
+    )
+    try:
+        requested = _to_nonnegative_int(row.get("requested_contracts"))
+    except (TypeError, ValueError):
+        requested = 0
+    result = {
+        **row,
+        "capacity_identity_hash": capacity_identity_hash,
+        "allocation_input_hash": allocation_input_hash,
+        "requested_contracts": requested,
+        "granted_contracts": 0,
+        "cash_reservation_amount": 0.0,
+        "cash_reservation_currency": reservation[0] if reservation else None,
+        "capacity_before": None,
+        "capacity_after": None,
+        "allocation_status": "blocked",
+        "allocation_reason": "cash_capacity_fact_unavailable",
+    }
+    if invalid_identity or reservation is None or requested <= 0:
+        result["allocation_reason"] = "cash_capacity_claim_invalid"
+    elif str(row.get("account") or "").strip().lower() != facts.account:
+        result["allocation_reason"] = "cash_capacity_claim_account_mismatch"
+    elif not facts.available:
+        pass
+    elif prior_invalid:
+        result["allocation_reason"] = "prior_cash_claim_invalid"
+    else:
+        _grant_wheel_put_cash_claim(
+            result,
+            facts=facts,
+            reservation=reservation,
+            requested=requested,
+            secured=secured,
+            convert_currency=convert_currency,
+            accept_grant=accept_grant,
+        )
+    return result
+
+
+def allocate_wheel_put_cash_capacity(
+    *,
+    cash_capacity_fact: Mapping[str, Any],
+    ordinary_put_claims: Sequence[Mapping[str, Any]],
+    active_wheel_put_intents: Sequence[Mapping[str, Any]],
+    wheel_put_claims: Sequence[Mapping[str, Any]],
+    convert_currency: Callable[[float, str, str], float | None],
+    accept_grant: Callable[[Mapping[str, Any]], bool] | None = None,
+) -> dict[str, Any]:
+    """Grant claims in order, reserving cash only after optional candidate acceptance."""
+
+    fact = dict(cash_capacity_fact or {})
+    facts = _normalize_wheel_put_cash_facts(fact)
+    ordinary_rows = [dict(item) for item in ordinary_put_claims]
+    intent_rows = [dict(item) for item in active_wheel_put_intents]
+    wheel_rows = [dict(item) for item in wheel_put_claims]
+    identity_hashes = _wheel_put_cash_identity_hashes(
+        facts, ordinary_rows, intent_rows, wheel_rows,
+    )
+    capacity_identity_hash, allocation_input_hash = identity_hashes
+    secured, prior_invalid = _wheel_put_prior_cash_reservations(facts, ordinary_rows, intent_rows)
+    duplicate_indexes = _wheel_put_duplicate_claim_indexes(wheel_rows)
     allocations_by_index: dict[int, dict[str, Any]] = {}
     order = sorted(
         range(len(wheel_rows)),
@@ -844,87 +1011,20 @@ def allocate_wheel_put_cash_capacity(
         ),
     )
     for index in order:
-        row = wheel_rows[index]
-        reservation = _cash_claim_reservation(
-            {**row, "requested_contracts": 1}
+        allocations_by_index[index] = _allocate_wheel_put_cash_claim(
+            wheel_rows[index],
+            facts=facts,
+            identity_hashes=identity_hashes,
+            invalid_identity=index in duplicate_indexes,
+            prior_invalid=prior_invalid,
+            secured=secured,
+            convert_currency=convert_currency,
+            accept_grant=accept_grant,
         )
-        try:
-            requested = _to_nonnegative_int(row.get("requested_contracts"))
-        except (TypeError, ValueError):
-            requested = 0
-        result = {
-            **row,
-            "capacity_identity_hash": capacity_identity_hash,
-            "allocation_input_hash": allocation_input_hash,
-            "requested_contracts": requested,
-            "granted_contracts": 0,
-            "cash_reservation_amount": 0.0,
-            "cash_reservation_currency": reservation[0] if reservation else None,
-            "capacity_before": None,
-            "capacity_after": None,
-            "allocation_status": "blocked",
-            "allocation_reason": "cash_capacity_fact_unavailable",
-        }
-        if index in duplicate_indexes or reservation is None or requested <= 0:
-            result["allocation_reason"] = "cash_capacity_claim_invalid"
-        elif str(row.get("account") or "").strip().lower() != account:
-            result["allocation_reason"] = "cash_capacity_claim_account_mismatch"
-        elif not fact_available:
-            pass
-        elif prior_invalid:
-            result["allocation_reason"] = "prior_cash_claim_invalid"
-        else:
-            currency, unit_required = reservation
-            effective = compute_sell_put_effective_cash(
-                cash_by_currency=cash,
-                cash_secured_by_currency=secured,
-                native_currency=currency,
-                convert_currency=convert_currency,
-                cash_required_native=unit_required,
-                fx_status=str(fact.get("fx_status") or ""),
-                cross_currency_fx_haircut_pct=fact.get("cross_currency_fx_haircut_pct", 0.0),
-            )
-            if not effective.available or effective.cash_free is None:
-                result["allocation_reason"] = effective.reason
-            else:
-                capacity = compute_sell_put_cash_capacity(
-                    cash_required_native=unit_required,
-                    cash_free_effective_native=effective.cash_free,
-                    cash_native_currency=currency,
-                )
-                granted = min(requested, capacity.max_new_contracts)
-                reserved_amount = unit_required * granted
-                before = float(effective.cash_free)
-                after = max(0.0, before - reserved_amount)
-                result.update(
-                    granted_contracts=granted,
-                    cash_reservation_amount=round(reserved_amount, 6),
-                    capacity_before=round(before, 6),
-                    capacity_after=round(after, 6),
-                    allocation_status="allocated" if granted else "blocked",
-                    allocation_reason=(
-                        "cash_capacity_supported"
-                        if granted == requested
-                        else "cash_capacity_partially_supported"
-                        if granted
-                        else "effective_native_cash_insufficient"
-                    ),
-                )
-                if granted and accept_grant is not None and not accept_grant(result):
-                    result.update(
-                        granted_contracts=0,
-                        cash_reservation_amount=0.0,
-                        capacity_after=round(before, 6),
-                        allocation_status="blocked",
-                        allocation_reason="wheel_capacity_grant_candidate_rejected",
-                    )
-                elif granted:
-                    secured[currency] = secured.get(currency, 0.0) + reserved_amount
-        allocations_by_index[index] = result
     allocations = [allocations_by_index[index] for index in range(len(wheel_rows))]
     return {
-        "account": account,
-        "status": "available" if fact_available and not prior_invalid else "unavailable",
+        "account": facts.account,
+        "status": "available" if facts.available and not prior_invalid else "unavailable",
         "capacity_identity_hash": capacity_identity_hash,
         "allocation_input_hash": allocation_input_hash,
         "allocations": allocations,
