@@ -10,7 +10,7 @@ from typing import Any
 
 from domain.domain.ledger.cash_facts import OptionFeeCashEvent
 from domain.domain.ledger.events import TradeEvent
-from domain.domain.ledger.projection import project_trade_events
+from domain.domain.ledger.projection import ProjectionResult, project_trade_events
 from domain.domain.option_position_identity import normalize_account, normalize_broker
 from domain.domain.performance.cash_conversion import cash_conversion_timestamp_ms
 from domain.domain.performance.period import PeriodWindow
@@ -58,23 +58,10 @@ def _observation_times(item: TradeEvent | OptionFeeCashEvent) -> list[int]:
     return times
 
 
-def calculate_option_performance(
-    events: Iterable[TradeEvent],
-    *,
-    period: PeriodWindow,
+def _normalize_scope(
     accounts: Iterable[str],
-    broker: str | None = None,
-    fee_cash_events: Iterable[OptionFeeCashEvent] = (),
-    fee_mode: str = "actual",
-    knowledge_cutoff_ms: int | None = None,
-    input_evidence: Mapping[str, Mapping[str, Any]] | None = None,
-) -> PerformanceReduction:
-    """Calculate the same domain metrics as OM, without repository or clock reads.
-
-    Point-in-time use requires archived availability evidence for every input.
-    Hashes validate binding, not the archive's authenticity or completeness.
-    Supply one version per identity; this function does not reconstruct history.
-    """
+    broker: str | None,
+) -> tuple[tuple[str, ...], str | None]:
     if isinstance(accounts, (str, bytes)):
         raise ValueError("accounts must be an explicit nonempty collection")
     account_values = tuple(accounts)
@@ -84,6 +71,14 @@ def calculate_option_performance(
     if broker is not None and (not isinstance(broker, str) or not broker.strip()):
         raise ValueError("broker must be a nonblank name")
     broker_scope = normalize_broker(broker) if broker is not None else None
+    return scope, broker_scope
+
+
+def _copy_unique_inputs(
+    events: Iterable[TradeEvent],
+    fee_cash_events: Iterable[OptionFeeCashEvent],
+) -> dict[str, TradeEvent | OptionFeeCashEvent]:
+    """Copy trades before fees, retaining first-seen identity order for validation."""
     records: dict[str, TradeEvent | OptionFeeCashEvent] = {}
     for prefix, items, expected in (("trade", events, TradeEvent), ("fee", fee_cash_events, OptionFeeCashEvent)):
         for original in items:
@@ -97,7 +92,17 @@ def calculate_option_performance(
             if key in records and cashflow_input_digest(records[key]) != cashflow_input_digest(item):
                 raise ValueError(f"conflicting input versions: {key}")
             records[key] = item
-    evidence = deepcopy(input_evidence)
+    return records
+
+
+def _validate_archive_evidence(
+    records: Mapping[str, TradeEvent | OptionFeeCashEvent],
+    *,
+    period: PeriodWindow,
+    knowledge_cutoff_ms: int | None,
+    evidence: Mapping[str, Mapping[str, Any]] | None,
+) -> str:
+    """Validate availability of every copied input, regardless of report scope."""
     if knowledge_cutoff_ms is None:
         if evidence is not None:
             raise ValueError("input_evidence requires knowledge_cutoff_ms")
@@ -121,8 +126,17 @@ def calculate_option_performance(
             if not 0 < effective <= available <= cutoff or any(t > available for t in _observation_times(item)):
                 raise ValueError(f"input was not available by the declared cutoff: {key}")
         visibility = "point_in_time_archive"
-    ordered = {key: records[key].to_dict() for key in sorted(records)}
-    projection = project_trade_events([item for key, item in sorted(records.items()) if key.startswith("trade:")])
+    return visibility
+
+
+def _validate_projection_admission(
+    projection: ProjectionResult,
+    *,
+    scope: tuple[str, ...],
+    broker_scope: str | None,
+    knowledge_cutoff_ms: int | None,
+) -> None:
+    """Check all effective cash times before applying scope to fatal diagnostics."""
     if knowledge_cutoff_ms is not None and any(
         not 0 < event.event_time_ms <= knowledge_cutoff_ms
         for event in projection.effective_cash_events
@@ -134,6 +148,36 @@ def calculate_option_performance(
     ) and (not broker_scope or not item.broker or normalize_broker(item.broker) == broker_scope)
            for item in projection.diagnostics):
         raise ValueError("invalid frozen ledger projection")
+
+
+def calculate_option_performance(
+    events: Iterable[TradeEvent],
+    *,
+    period: PeriodWindow,
+    accounts: Iterable[str],
+    broker: str | None = None,
+    fee_cash_events: Iterable[OptionFeeCashEvent] = (),
+    fee_mode: str = "actual",
+    knowledge_cutoff_ms: int | None = None,
+    input_evidence: Mapping[str, Mapping[str, Any]] | None = None,
+) -> PerformanceReduction:
+    """Calculate the same domain metrics as OM, without repository or clock reads.
+
+    Point-in-time use requires archived availability evidence for every input.
+    Hashes validate binding, not the archive's authenticity or completeness.
+    Supply one version per identity; this function does not reconstruct history.
+    """
+    scope, broker_scope = _normalize_scope(accounts, broker)
+    records = _copy_unique_inputs(events, fee_cash_events)
+    evidence = deepcopy(input_evidence)
+    visibility = _validate_archive_evidence(
+        records, period=period, knowledge_cutoff_ms=knowledge_cutoff_ms, evidence=evidence,
+    )
+    ordered = {key: records[key].to_dict() for key in sorted(records)}
+    projection = project_trade_events([item for key, item in sorted(records.items()) if key.startswith("trade:")])
+    _validate_projection_admission(
+        projection, scope=scope, broker_scope=broker_scope, knowledge_cutoff_ms=knowledge_cutoff_ms,
+    )
     result = reduce_option_performance(
         projection, period=period, accounts=scope, broker=broker_scope,
         fee_cash_events=tuple(item for key, item in sorted(records.items()) if key.startswith("fee:")),

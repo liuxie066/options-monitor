@@ -113,6 +113,13 @@ or future evidence rejects instead of silently discarding records and breaking p
 Canonical effective cash times after adjustments must also be no later than cutoff.
 Earlier snapshots must omit revisions not yet known; the function does not reconstruct history.
 
+Validation normalizes account/broker scope first, then copies and deduplicates trades before fees,
+then validates archive evidence in first-seen input identity order, before sorting for projection.
+Archive checks cover every input, including out-of-scope and subsequently voided records.
+After projection, effective cash cutoff checks also cover all accounts and brokers; only fatal
+projection diagnostic admission is limited by the requested account/broker scope. These checks
+precede reduction, so scope filtering cannot hide invalid archive evidence or future effective cash.
+
 The result adds `bundle['cashflow_source']`:
 
 ```text
