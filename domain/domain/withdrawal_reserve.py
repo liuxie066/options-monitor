@@ -223,7 +223,8 @@ def correct(state, *, record_id, action, flow_ids, flows, today, reason):
         # Retain disputed claims. They can be reused only by explicit correction.
         record.update(status="manual", flows=[])
     elif action == "cancel":
-        if record.get("flows"):
+        # A missing source cannot be restored; explicit cancellation retains its claims.
+        if record.get("flows") and not record.get("source_missing"):
             raise ValueError("restore disputed settlement before cancellation")
         record["status"] = "cancelled"
     else:

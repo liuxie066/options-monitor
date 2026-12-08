@@ -115,6 +115,36 @@ def test_explicit_cancellation_of_deleted_source_survives_next_read():
     assert reserve_summary(run(cancelled, sources=[]))["status"] == "available"
 
 
+def test_deleted_settled_source_can_be_explicitly_cancelled_with_claim_preserved():
+    settled = run(flows=[FLOW])
+    assert settled["records"]["pm1"]["status"] == "settled"
+    missing = run(settled, sources=[], flows=[FLOW])
+    record = missing["records"]["pm1"]
+    assert record["source_missing"] is True
+    assert record["flows"] == ["flow1"]
+    assert missing["claimed"] == {"flow1": "pm1"}
+    assert reserve_summary(missing)["reason"] == "withdrawal_source_conflict"
+    assert reserve_summary(missing)["reserved_by_currency"] == {"HKD": 10000}
+
+    # A missing source cannot be restored or settled using its historical amount.
+    for action in ("restore", "settle"):
+        with pytest.raises(ValueError, match="current PM record missing"):
+            correct(missing, record_id="pm1", action=action, flow_ids=["flow1"],
+                    flows={"flow1": FLOW}, today=TODAY, reason="source removed")
+
+    cancelled = correct(missing, record_id="pm1", action="cancel", flow_ids=[], flows={},
+                        today=TODAY, reason="explicitly confirmed cancellation after PM deletion")
+    assert cancelled["records"]["pm1"]["status"] == "cancelled"
+    assert cancelled["records"]["pm1"]["source"] == record["source"]
+    assert cancelled["claimed"] == missing["claimed"]
+    assert missing["records"]["pm1"]["status"] == "conflict"
+    reread = run(cancelled, sources=[], flows=[FLOW])
+    assert reread["records"]["pm1"]["status"] == "cancelled"
+    assert reread["claimed"] == {"flow1": "pm1"}
+    assert reserve_summary(reread)["status"] == "available"
+    assert reserve_summary(reread)["reserved_by_currency"] == {}
+
+
 def test_conflict_reversion_restores_current_pm_amount():
     settled = run(sources=[{**SOURCE, "amount": "-20000"}], flows=[{**FLOW, "cashflow_amount": "-20000"}])
     changed = run(settled, sources=[SOURCE])
