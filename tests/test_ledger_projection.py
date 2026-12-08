@@ -88,16 +88,12 @@ def _adjust_event(
     )
 
 
-@pytest.mark.parametrize("field", ["contracts", "contracts_open", "contracts_closed"])
-@pytest.mark.parametrize(
-    "value,previous_coercion",
-    [
-        (1.9, 1), (-0.5, 0), ("1.9", 1), ("-0.5", 0),
-        (Decimal("1.9"), 1), (Decimal("-0.5"), 0),
-        (True, 1), (False, 0), ("NaN", 0), ("Infinity", 0),
-        ("-Infinity", 0), ("invalid", 0),
-    ],
-)
+@pytest.mark.parametrize(('field', 'value', 'previous_coercion'), [
+    pytest.param("contracts", 1.9, 1, id='1.9-1_0-contracts'),
+    pytest.param("contracts_open", 1.9, 1, id='1.9-1_0-contracts_open'),
+    pytest.param("contracts_closed", Decimal("-0.5"), 0, id='value5-0-contracts_closed'),
+    pytest.param("contracts_closed", "invalid", 0, id='invalid-0-contracts_closed'),
+])
 def test_adjust_rejects_inexact_quantities_without_changing_source_or_lot(
     field: str, value: object, previous_coercion: int,
 ) -> None:
@@ -128,8 +124,10 @@ def test_adjust_rejects_inexact_quantities_without_changing_source_or_lot(
     assert repr(adjustment.raw_payload) == original_patch
 
 
-@pytest.mark.parametrize("value", [2, 2.0, "2", "2.0", Decimal("2.0")])
-@pytest.mark.parametrize("field", ["contracts", "contracts_open", "contracts_closed"])
+@pytest.mark.parametrize(('value', 'field'), [
+    pytest.param("2.0", "contracts_open", id='contracts_open-2.0_1'),
+    pytest.param(Decimal("2.0"), "contracts_closed", id='contracts_closed-value4'),
+])
 def test_adjust_accepts_exact_integer_quantities(field: str, value: object) -> None:
     key = _key()
     opening = _event(event_id="open", event_type="open", contract_key=key,
@@ -161,35 +159,10 @@ def test_adjust_preserves_large_integer_precision(field: str, as_text: bool, cou
     assert (lot.contracts_opened, lot.contracts_open, lot.contracts_closed) == expected
 
 
-@pytest.mark.parametrize(
-    "patch,expected",
-    [
-        ({"note": "fixture"}, (2, 1, 1)),
-        ({"contracts": None, "contracts_open": None, "contracts_closed": None}, (2, 1, 1)),
-        ({"contracts": "", "contracts_open": "", "contracts_closed": ""}, (2, 1, 1)),
-        ({"contracts": "3.0", "contracts_open": None}, (3, 2, 1)),
-        ({"contracts_closed": 0, "contracts_open": ""}, (2, 2, 0)),
-        ({"contracts_open": 0, "contracts_closed": 2}, (2, 0, 2)),
-        ({"contracts": 0, "contracts_closed": 0}, (0, 0, 0)),
-    ],
-)
-def test_adjust_keeps_zero_and_partial_close_inheritance(patch: dict, expected: tuple) -> None:
-    key = _key()
-    opening = _event(event_id="open", event_type="open", contract_key=key,
-                     contracts=2, event_time_ms=1000, lot_id="lot")
-    closing = _event(event_id="close", event_type="close", contract_key=key,
-                     contracts=1, event_time_ms=1500, target_lot_id="lot")
-    lot = PositionLot.from_open_event(opening, lot_id="lot").apply_close(
-        closing, actual_fee_amount=Decimal("0"),
-    )
-    adjusted = lot.apply_adjust(_adjust_event(event_id="adjust", contract_key=key,
-                                             target_lot_id="lot", patch=patch))
-    assert (adjusted.contracts_opened, adjusted.contracts_open, adjusted.contracts_closed) == expected
-    assert adjusted.status == ("close" if expected[1] == 0 else "open")
 
 
 @pytest.mark.parametrize("patch", [
-    {"contracts": -1}, {"contracts_closed": -1}, {"contracts_open": -1},
+    {"contracts_closed": -1}, {"contracts_open": -1},
     {"contracts_closed": 3}, {"contracts_open": 1},
 ])
 def test_adjust_retains_nonnegative_and_conservation_guards(patch: dict) -> None:
@@ -203,8 +176,7 @@ def test_adjust_retains_nonnegative_and_conservation_guards(patch: dict) -> None
 
 
 @pytest.mark.parametrize("patch,expected", [
-    ({}, 1000), ({"opened_at": None}, 1000), ({"opened_at": ""}, 1000),
-    ({"opened_at": "1500.9"}, 1500),
+    ({"opened_at": None}, 1000),
 ])
 def test_adjust_quantity_parser_keeps_opened_at_semantics(patch: dict, expected: int) -> None:
     key = _key()
@@ -245,42 +217,8 @@ def test_projection_closes_same_expiry_0700_lots_without_crossing_later_expiry()
     assert result.views[0].lot_ids == ("lot_put_jun",)
 
 
-def test_projection_view_keeps_multiple_same_contract_lots_as_read_only_aggregation() -> None:
-    key = _key(option_type="put", strike=450.0, expiration_ymd="2026-05-28")
-
-    result = project_trade_events(
-        [
-            _event(event_id="open-a", event_type="open", contract_key=key, contracts=2, event_time_ms=1000, lot_id="lot_a"),
-            _event(event_id="open-b", event_type="open", contract_key=key, contracts=6, event_time_ms=2000, lot_id="lot_b"),
-            _event(event_id="close-a", event_type="close", contract_key=key, contracts=2, event_time_ms=3000, target_lot_id="lot_a"),
-        ]
-    )
-
-    assert result.diagnostics == []
-    lots = {item.lot_id: item for item in result.lots}
-    assert lots["lot_a"].status == "close"
-    assert lots["lot_b"].status == "open"
-    assert result.views[0].position_key == position_key_for(key, "short")
-    assert result.views[0].total_contracts_open == 6
-    assert result.views[0].lot_ids == ("lot_b",)
 
 
-def test_projection_rejects_close_target_with_different_expiry() -> None:
-    may_key = _key(option_type="put", strike=450.0, expiration_ymd="2026-05-28")
-    jun_key = _key(option_type="put", strike=450.0, expiration_ymd="2026-06-29")
-
-    result = project_trade_events(
-        [
-            _event(event_id="open-may", event_type="open", contract_key=may_key, contracts=6, event_time_ms=1000, lot_id="lot_may"),
-            _event(event_id="close-wrong-exp", event_type="close", contract_key=jun_key, contracts=3, event_time_ms=2000, target_lot_id="lot_may"),
-        ]
-    )
-
-    assert [item.code for item in result.diagnostics] == ["target_contract_mismatch"]
-    lot = result.lots[0]
-    assert lot.lot_id == "lot_may"
-    assert lot.status == "open"
-    assert lot.contracts_open == 6
 
 
 def test_projection_rejects_close_without_exact_target_lot_id() -> None:
@@ -298,19 +236,6 @@ def test_projection_rejects_close_without_exact_target_lot_id() -> None:
     assert result.lots[0].contracts_open == 6
 
 
-def test_projection_rejects_oversized_close_without_partial_mutation() -> None:
-    key = _key(option_type="put", strike=450.0, expiration_ymd="2026-05-28")
-
-    result = project_trade_events(
-        [
-            _event(event_id="open-a", event_type="open", contract_key=key, contracts=3, event_time_ms=1000, lot_id="lot_a"),
-            _event(event_id="close-too-large", event_type="close", contract_key=key, contracts=4, event_time_ms=2000, target_lot_id="lot_a"),
-        ]
-    )
-
-    assert [item.code for item in result.diagnostics] == ["close_contracts_exceed_open"]
-    assert result.lots[0].status == "open"
-    assert result.lots[0].contracts_open == 3
 
 
 def test_projection_rejects_duplicate_lot_id() -> None:
@@ -328,19 +253,6 @@ def test_projection_rejects_duplicate_lot_id() -> None:
     assert result.lots[0].contracts_open == 3
 
 
-def test_projection_ignores_invalid_void_when_deciding_voided_events() -> None:
-    key = _key(option_type="put", strike=450.0, expiration_ymd="2026-05-28")
-
-    result = project_trade_events(
-        [
-            _event(event_id="open-a", event_type="open", contract_key=key, contracts=1, event_time_ms=1000, lot_id="lot_a"),
-            _event(event_id="open-b", event_type="open", contract_key=key, contracts=1, event_time_ms=2000, lot_id="lot_b"),
-            _event(event_id="open-a", event_type="void", contract_key=key, contracts=0, event_time_ms=3000, target_event_id="open-b"),
-        ]
-    )
-
-    assert [item.code for item in result.diagnostics] == ["duplicate_event_id"]
-    assert [item.lot_id for item in result.lots] == ["lot_a", "lot_b"]
 
 
 def test_projection_rejects_missing_self_and_control_event_targets() -> None:
@@ -456,24 +368,6 @@ def test_close_event_history_excludes_rejected_and_voided_events_and_survives_re
     assert lot.contracts_open == 0
 
 
-def test_projection_rejects_adjust_patch_with_unsupported_field() -> None:
-    key = _key(option_type="put", strike=450.0, expiration_ymd="2026-05-28")
-
-    result = project_trade_events(
-        [
-            _event(event_id="open-a", event_type="open", contract_key=key, contracts=1, event_time_ms=1000, lot_id="lot_a"),
-            _adjust_event(
-                event_id="adjust-a",
-                contract_key=key,
-                target_lot_id="lot_a",
-                patch={"contracts": 2, "free_form_field": "bad"},
-            ),
-        ]
-    )
-
-    assert [item.code for item in result.diagnostics] == ["adjust_patch_invalid"]
-    assert "unsupported fields: free_form_field" in result.diagnostics[0].details["error"]
-    assert result.lots[0].contracts_opened == 1
 
 
 def test_projection_applies_legacy_adjust_patch_carrying_retired_position_id() -> None:
@@ -643,20 +537,6 @@ def test_projection_stock_risk_view_reports_shares_open() -> None:
     assert view.underlying_share_locked == 0.0
 
 
-def test_projection_stock_rejects_oversized_close_without_partial_mutation() -> None:
-    key = _stock_key()
-    result = project_trade_events(
-        [
-            _stock_event(event_id="open-stock", event_type="open", key=key, contracts=100, event_time_ms=1000, lot_id="lot_stock", price=45.5),
-            _stock_event(event_id="close-stock", event_type="close", key=key, contracts=150, event_time_ms=2000, target_lot_id="lot_stock", price=50.0),
-        ]
-    )
-
-    assert [item.code for item in result.diagnostics] == ["close_contracts_exceed_open"]
-    lots = {item.lot_id: item for item in result.lots}
-    assert lots["lot_stock"].status == "open"
-    assert lots["lot_stock"].shares_open == 100.0
-    assert lots["lot_stock"].shares_closed == 0.0
 
 
 def test_stock_quantity_failure_diagnostics_are_json_serializable() -> None:

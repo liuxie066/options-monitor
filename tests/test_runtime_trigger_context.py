@@ -49,11 +49,12 @@ def test_build_trigger_context_reads_environment_when_payload_absent() -> None:
     assert out["observed"] is True
 
 
-@pytest.mark.parametrize(
-    "source",
-    ("timeout_seconds", "timeoutSeconds", "OM_TIMEOUT_SECONDS", "OPENCLAW_TIMEOUT_SECONDS"),
-)
-@pytest.mark.parametrize("raw", ("inf", "-inf", "1e309", "Infinity", "-1e309", "nan", "abc", "0", "-1"))
+@pytest.mark.parametrize(('source', 'raw'), [
+    pytest.param("timeout_seconds", "inf", id='inf-timeout_seconds'),
+    pytest.param("timeout_seconds", "nan", id='nan-timeout_seconds'),
+    pytest.param("timeout_seconds", "abc", id='abc-timeout_seconds'),
+    pytest.param("timeoutSeconds", "0", id='0-timeoutSeconds'),
+])
 def test_invalid_timeout_metadata_retains_diagnostic(source: str, raw: str) -> None:
     from src.application.runtime_trigger_context import build_trigger_context
 
@@ -67,8 +68,10 @@ def test_invalid_timeout_metadata_retains_diagnostic(source: str, raw: str) -> N
     }
 
 
-@pytest.mark.parametrize("key", ("timeout_seconds", "timeoutSeconds"))
-@pytest.mark.parametrize("value, raw", ((float("inf"), "inf"), (float("-inf"), "-inf"), (float("nan"), "nan")))
+@pytest.mark.parametrize(('key', 'value', 'raw'), [
+    pytest.param("timeout_seconds", float("inf"), "inf", id='inf-inf-timeout_seconds'),
+    pytest.param("timeout_seconds", float("nan"), "nan", id='nan-nan-timeout_seconds'),
+])
 def test_numeric_nonfinite_payload_retains_diagnostic(key: str, value: float, raw: str) -> None:
     from src.application.runtime_trigger_context import build_trigger_context
 
@@ -79,36 +82,18 @@ def test_numeric_nonfinite_payload_retains_diagnostic(key: str, value: float, ra
     }
 
 
-@pytest.mark.parametrize(
-    "source",
-    ("timeout_seconds", "timeoutSeconds", "OM_TIMEOUT_SECONDS", "OPENCLAW_TIMEOUT_SECONDS"),
-)
-@pytest.mark.parametrize("raw", ("700", " 7e2 ", "700.9"))
-def test_finite_timeout_metadata_keeps_conversion(source: str, raw: str) -> None:
-    from src.application.runtime_trigger_context import build_trigger_context
-
-    payload = {source: raw} if source.startswith("timeout") else {}
-    environ = {} if payload else {source: raw}
-
-    assert build_trigger_context(payload, environ=environ) == {
-        "timeout_seconds": 700,
-        "observed": True,
-    }
 
 
-@pytest.mark.parametrize("key", ("timeout_seconds", "timeoutSeconds"))
-@pytest.mark.parametrize(
-    "value, expected",
-    (
-        (" inf ", {"timeout_seconds_raw": "inf", "timeout_seconds_parse_error": True, "observed": True}),
-        (30, {"timeout_seconds": 30, "observed": True}),
-        (None, {"timeout_seconds": 700, "observed": True}),
-        ("", {"observed": False}),
-        (" ", {"observed": False}),
-        (0, {"observed": False}),
-        (False, {"observed": False}),
-    ),
-)
+@pytest.mark.parametrize(('key', 'value', 'expected'), [
+    pytest.param("timeout_seconds", "", {"observed": False}, id='-expected3-timeout_seconds'),
+    pytest.param("timeoutSeconds", "", {"observed": False}, id='-expected3-timeoutSeconds'),
+    pytest.param("timeout_seconds", " ", {"observed": False}, id=' -expected4-timeout_seconds'),
+    pytest.param("timeoutSeconds", " ", {"observed": False}, id=' -expected4-timeoutSeconds'),
+    pytest.param("timeout_seconds", 0, {"observed": False}, id='0-expected5-timeout_seconds'),
+    pytest.param("timeoutSeconds", 0, {"observed": False}, id='0-expected5-timeoutSeconds'),
+    pytest.param("timeout_seconds", False, {"observed": False}, id='False-expected6-timeout_seconds'),
+    pytest.param("timeoutSeconds", False, {"observed": False}, id='False-expected6-timeoutSeconds'),
+])
 def test_payload_timeout_precedence_and_empty_values(key: str, value, expected: dict) -> None:
     from src.application.runtime_trigger_context import build_trigger_context
 

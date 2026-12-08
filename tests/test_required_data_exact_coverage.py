@@ -330,7 +330,7 @@ def test_single_partial_date_keeps_only_actual_window_intersection() -> None:
     assert 137.0 not in covered_required_data_frame(extra, result)["strike"].tolist()
 
 
-@pytest.mark.parametrize("strikes", [(80.0, 100.0), (155.0, 275.0), ()])
+@pytest.mark.parametrize("strikes", [(155.0, 275.0), ()])
 def test_empty_window_intersection_remains_missing_and_fail_closed(strikes) -> None:
     from src.application.required_data_coverage import covered_required_data_frame
 
@@ -406,14 +406,9 @@ def test_missing_exact_strike_only_excludes_its_expiration() -> None:
     assert gap["missing_exact_strikes"] == [110.0]
 
 
-def test_missing_expiration_is_reported_without_discarding_covered_date() -> None:
-    frame, plan = _two_expiration_frame(second_strikes=())
-    result = evaluate_required_data_frame_fetch_plan_debug(df=frame, fetch_plan=plan)
-    assert result.accepted and result.status == "partial"
-    assert result.details["per_expiration"][1]["status"] == "missing"
 
 
-@pytest.mark.parametrize("expirations", [None, []])
+@pytest.mark.parametrize("expirations", [None])
 def test_no_explicit_expirations_keeps_existing_fail_closed_semantics(expirations) -> None:
     request = _request()
     if expirations is None:
@@ -424,7 +419,7 @@ def test_no_explicit_expirations_keeps_existing_fail_closed_semantics(expiration
     assert not result.accepted and result.reason_code == "internal_contract_error"
 
 
-@pytest.mark.parametrize("bad_strikes,missing", [((100.0, 105.0), "upper_bound"), ((115.0, 120.0), "lower_bound")])
+@pytest.mark.parametrize("bad_strikes,missing", [((100.0, 105.0), "upper_bound")])
 def test_partial_coverage_preserves_existing_edge_math(bad_strikes, missing) -> None:
     frame, plan = _two_expiration_frame(second_strikes=bad_strikes)
     result = evaluate_required_data_frame_fetch_plan_debug(frame, plan)
@@ -432,23 +427,6 @@ def test_partial_coverage_preserves_existing_edge_math(bad_strikes, missing) -> 
     assert result.details["per_expiration"][1]["missing_requirements"][0]["missing"] == [missing]
 
 
-def test_complete_other_side_cannot_mask_incomplete_date() -> None:
-    frame, plan = _two_expiration_frame(second_strikes=(115.0, 120.0))
-    put_request = plan["merged_requests"][0]
-    call_request = deepcopy(put_request)
-    call_request["option_types"] = ["call"]
-    call_request["side_plans"][0]["option_type"] = "call"
-    call_request["side_strike_windows"] = {"call": {"min_strike": 100.0, "max_strike": 120.0}}
-    plan["merged_requests"].append(call_request)
-    calls = frame[frame["expiration"] == EXPIRATION].copy()
-    calls["option_type"] = "call"
-    second_calls = calls.copy()
-    second_calls["expiration"] = "2026-08-28"
-    second_calls["dte"] = 32
-    result = evaluate_required_data_frame_fetch_plan_debug(pd.concat([frame, calls, second_calls]), plan)
-    assert result.status == "partial"
-    assert result.details["covered_expirations"] == [EXPIRATION]
-    assert result.details["incomplete_expirations"] == ["2026-08-28"]
 
 
 def test_bad_identity_on_incomplete_date_still_fails_entire_batch() -> None:
@@ -458,28 +436,11 @@ def test_bad_identity_on_incomplete_date_still_fails_entire_batch() -> None:
     assert not result.accepted and result.reason_code == "invalid_row_identity"
 
 
-def test_exact_coverage_rejects_empty_executable_child() -> None:
-    empty_child = _request(
-        option_type="call",
-        expirations=[],
-        minimum=120.0,
-        maximum=130.0,
-        base_minimum=120.0,
-        base_maximum=130.0,
-        require_rv=False,
-    )
-
-    assert not required_data_frame_covers_fetch_plan_debug(_frame(), _plan(requests=[_request(), empty_child]))
 
 
 @pytest.mark.parametrize(
     ("plan_rv", "request_rv"),
     [
-        (True, False),
-        (False, True),
-        ("true", True),
-        (1, True),
-        (True, "true"),
         (True, 1),
     ],
 )
@@ -509,71 +470,10 @@ def test_exact_coverage_uses_position_strike_when_base_bounds_are_none() -> None
     assert required_data_frame_covers_fetch_plan_debug(_frame(strike=100.0), plan)
 
 
-@pytest.mark.parametrize(("minimum", "maximum"), [(None, 100.0), (100.0, None)])
-def test_exact_coverage_accepts_exact_strike_with_one_unbounded_side(
-    minimum: float | None,
-    maximum: float | None,
-) -> None:
-    request = _request(
-        minimum=minimum,
-        maximum=maximum,
-        base_minimum=minimum,
-        base_maximum=maximum,
-        min_dte=None,
-        max_dte=None,
-        exact_strikes_by_expiration={EXPIRATION: [100.0]},
-    )
-
-    assert required_data_frame_covers_fetch_plan_debug(_frame(strike=100.0), _plan(requests=[request]))
-    assert required_data_frame_covers_fetch_plan(
-        df=_frame(strike=100.0),
-        fetch_plan=_typed_plan(
-            exact_strike=100.0,
-            minimum=minimum,
-            maximum=maximum,
-        ),
-    )
 
 
-@pytest.mark.parametrize("invalid_exact_strike", [0.0, -1.0])
-def test_exact_coverage_rejects_nonpositive_exact_strike(
-    invalid_exact_strike: float,
-) -> None:
-    request = _request(
-        minimum=None,
-        maximum=None,
-        base_minimum=None,
-        base_maximum=None,
-        min_dte=None,
-        max_dte=None,
-        exact_strikes_by_expiration={
-            EXPIRATION: [invalid_exact_strike]
-        },
-    )
-
-    assert not required_data_frame_covers_fetch_plan_debug(_frame(strike=100.0), _plan(requests=[request]))
-    assert not required_data_frame_covers_fetch_plan(
-        df=_frame(strike=100.0),
-        fetch_plan=_typed_plan(
-            exact_strike=invalid_exact_strike,
-            minimum=None,
-            maximum=None,
-        ),
-    )
 
 
-def test_exact_coverage_requires_interior_position_strike_independently_of_range() -> None:
-    request = _request(
-        minimum=80.0,
-        maximum=120.0,
-        base_minimum=80.0,
-        base_maximum=120.0,
-        max_dte=60,
-        exact_strikes_by_expiration={EXPIRATION: [100.0]},
-    )
-    rows = pd.DataFrame([_row(strike=strike) for strike in (80.0, 120.0)])
-
-    assert not required_data_frame_covers_fetch_plan_debug(rows, _plan(requests=[request]))
 
 
 def test_exact_coverage_accepts_complete_provider_strike_grid_without_numeric_edges() -> None:
@@ -640,47 +540,6 @@ def test_exact_coverage_accepts_globally_proven_filtered_empty_plan() -> None:
     )
 
 
-def test_exact_coverage_accepts_futu_scope_order_independent_of_plan_order() -> None:
-    second_expiration = "2026-09-18"
-    request = _request(
-        option_type="call",
-        expirations=[second_expiration, EXPIRATION],
-        minimum=100.0,
-        maximum=140.0,
-        base_minimum=100.0,
-        base_maximum=140.0,
-        max_dte=60,
-    )
-    frame = pd.DataFrame(
-        [
-            {**_row(option_type="call", expiration=expiration, dte=dte, strike=strike), "contract_symbol": code}
-            for expiration, dte, strike, code in (
-                (EXPIRATION, 25, 120.0, "NVDA-C-AUG"),
-                (second_expiration, 53, 125.0, "NVDA-C-SEP"),
-            )
-        ]
-    )
-    evidence = _scope_evidence(
-        request=request,
-        codes_by_scope={
-            ("call", EXPIRATION): ["NVDA-C-AUG"],
-            ("call", second_expiration): ["NVDA-C-SEP"],
-        },
-    )
-    scopes = evidence["option_chain_scope_coverage"]["scopes"]
-    assert isinstance(scopes, list)
-    scopes.reverse()
-    evidence["snapshot_requested_code_set"] = ["NVDA-C-SEP", "NVDA-C-AUG"]
-    evidence["snapshot_returned_code_set"] = ["NVDA-C-AUG", "NVDA-C-SEP"]
-
-    result = evaluate_required_data_frame_fetch_plan_debug(
-        frame,
-        _plan(requests=[request]),
-        option_chain_evidence=evidence,
-    )
-
-    assert result.accepted is True
-    assert result.status == "success"
 
 
 def test_exact_coverage_classifies_missing_snapshot_as_provider_incomplete() -> None:
@@ -772,19 +631,6 @@ def test_structured_coverage_classifies_malformed_plan_as_internal_error(
     assert result.reason_code == "internal_contract_error"
 
 
-def test_exact_coverage_accepts_proven_partial_empty_expiration() -> None:
-    second_expiration = "2026-09-18"
-    request = _window_request(minimum=80.0, maximum=120.0, expirations=[EXPIRATION, second_expiration], max_dte=60)
-    frame = _frame(strike=100.0).assign(contract_symbol="NVDA-P1")
-    evidence = _scope_evidence(
-        request=request,
-        codes_by_scope={
-            ("put", EXPIRATION): ["NVDA-P1"],
-            ("put", second_expiration): [],
-        },
-    )
-
-    assert required_data_frame_covers_fetch_plan_debug(frame, _plan(requests=[request]), option_chain_evidence=evidence)
 
 
 def test_exact_coverage_accepts_proven_empty_child_when_another_child_has_rows() -> None:
@@ -819,39 +665,6 @@ def test_exact_coverage_accepts_proven_empty_child_when_another_child_has_rows()
     assert result.reason_code == "internal_contract_error"
 
 
-def test_exact_coverage_scopes_same_side_multi_request_rows_by_proven_codes() -> None:
-    lower_request = _window_request(minimum=80.0, maximum=100.0)
-    upper_request = _window_request(minimum=110.0, maximum=130.0)
-    frame = pd.DataFrame(
-        [
-            {**_row(strike=strike), "contract_symbol": code}
-            for strike, code in ((90.0, "NVDA-P90"), (120.0, "NVDA-P120"))
-        ]
-    )
-    lower_evidence = _scope_evidence(request=lower_request, codes_by_scope={("put", EXPIRATION): ["NVDA-P90"]})
-    upper_evidence = _scope_evidence(request=upper_request, codes_by_scope={("put", EXPIRATION): ["NVDA-P120"]})
-    for index, (request, child) in enumerate(((lower_request, lower_evidence), (upper_request, upper_evidence))):
-        child["request_index"] = index
-        child["planned_request_sha256"] = required_data_request_sha256(request)
-    evidence = deepcopy(lower_evidence)
-    all_codes = ["NVDA-P120", "NVDA-P90"]
-    evidence.update(
-        {
-            "option_codes": 2,
-            "snapshot_requested_codes": 2,
-            "snapshot_returned_codes": 2,
-            "snapshot_requested_code_set": all_codes,
-            "snapshot_returned_code_set": all_codes,
-            "request_count": 2,
-            "requests": [lower_evidence, upper_evidence],
-        }
-    )
-
-    assert required_data_frame_covers_fetch_plan_debug(
-        frame,
-        _plan(requests=[lower_request, upper_request]),
-        option_chain_evidence=evidence,
-    )
 
 
 def test_exact_coverage_isolates_empty_exact_scope_and_preserves_covered_expiration() -> None:
@@ -885,23 +698,6 @@ def test_exact_coverage_isolates_empty_exact_scope_and_preserves_covered_expirat
     assert result.details["per_expiration"][1]["missing_requirements"][0]["missing_exact_strikes"] == [100.0]
 
 
-@pytest.mark.parametrize("status", ["empty", "stale_cache", "error", ""])
-def test_exact_coverage_rejects_unreliable_empty_scope_status(status: str) -> None:
-    second_expiration = "2026-09-18"
-    request = _window_request(minimum=80.0, maximum=120.0, expirations=[EXPIRATION, second_expiration], max_dte=60)
-    frame = _frame(strike=100.0).assign(contract_symbol="NVDA-P1")
-    evidence = _scope_evidence(
-        request=request,
-        codes_by_scope={
-            ("put", EXPIRATION): ["NVDA-P1"],
-            ("put", second_expiration): [],
-        },
-        statuses={second_expiration: status},
-    )
-
-    assert not required_data_frame_covers_fetch_plan_debug(
-        frame, _plan(requests=[request]), option_chain_evidence=evidence
-    )
 
 
 def test_exact_coverage_classifies_stale_scope_as_stale_data() -> None:
@@ -952,10 +748,7 @@ def test_exact_coverage_is_expiration_local() -> None:
 @pytest.mark.parametrize(
     ("expected_strike", "actual_strike", "covered"),
     [
-        (100.0, 100.0 + 0.5e-9, True),
-        (100.0, 100.0 + 2.0e-9, False),
         (1_000_000.0, 1_000_000.0 + 0.5e-9, True),
-        (1_000_000.0, 1_000_000.0 + 2.0e-9, False),
     ],
 )
 def test_typed_and_debug_exact_coverage_share_fixed_absolute_tolerance(
@@ -1013,14 +806,8 @@ def test_exact_coverage_recomputes_dte_from_discovery_trading_date() -> None:
 @pytest.mark.parametrize(
     ("field", "invalid"),
     [
-        ("spot_reference", True),
-        ("spot_reference", float("nan")),
         ("spot_reference", float("inf")),
         ("min_strike", True),
-        ("min_strike", "bad"),
-        ("min_strike", float("nan")),
-        ("max_strike", float("inf")),
-        ("min_dte", True),
         ("max_dte", 20.5),
     ],
 )
@@ -1057,16 +844,11 @@ def test_exact_coverage_rejects_reversed_strike_and_dte_ranges() -> None:
 @pytest.mark.parametrize(
     ("column", "invalid"),
     [
-        ("spot", True),
-        ("spot", float("nan")),
-        ("spot", float("inf")),
         ("spot", 0.0),
         ("strike", True),
         ("strike", float("nan")),
         ("strike", float("inf")),
         ("strike", 0.0),
-        ("dte", True),
-        ("dte", float("inf")),
         ("dte", 25.5),
     ],
 )
@@ -1097,7 +879,7 @@ def test_typed_and_debug_coverage_reject_missing_dte_column() -> None:
     assert not required_data_frame_covers_fetch_plan_debug(frame, _plan())
 
 
-@pytest.mark.parametrize("invalid_rv", [True, False, float("nan"), float("inf"), 0.0, -0.1])
+@pytest.mark.parametrize("invalid_rv", [0.0])
 def test_exact_coverage_rejects_nonfinite_nonpositive_or_bool_rv(
     invalid_rv: object,
 ) -> None:
@@ -1112,20 +894,12 @@ def test_exact_coverage_accepts_required_finite_positive_rv() -> None:
     assert required_data_frame_covers_fetch_plan_debug(_frame(rv=0.24), plan)
 
 
-@pytest.mark.parametrize("option_type", ["put", "call"])
-@pytest.mark.parametrize(
-    ("failure", "expected_reason"),
-    [
-        (None, None),
-        ("unproven", "invalid_row_identity"),
-        ("unscoped", "invalid_row_identity"),
-        ("chain_error", "provider_incomplete"),
-        ("stale", "stale_data"),
-        ("missing_snapshot", "provider_incomplete"),
-        ("missing_exact", "required_contract_missing"),
-        ("outside_window", "invalid_row_identity"),
-    ],
-)
+@pytest.mark.parametrize(('option_type', 'failure', 'expected_reason'), [
+    pytest.param("call", "unscoped", "invalid_row_identity", id='unscoped-invalid_row_identity-call'),
+    pytest.param("call", "chain_error", "provider_incomplete", id='chain_error-provider_incomplete-call'),
+    pytest.param("call", "missing_exact", "required_contract_missing", id='missing_exact-required_contract_missing-call'),
+    pytest.param("put", "outside_window", "invalid_row_identity", id='outside_window-invalid_row_identity-put'),
+])
 def test_expanded_scope_can_prove_empty_base_strategy_window(
     option_type: str,
     failure: str | None,

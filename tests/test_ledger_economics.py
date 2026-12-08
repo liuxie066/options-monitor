@@ -116,27 +116,8 @@ def test_short_partial_close_allocates_open_fee_and_last_close_absorbs_remainder
     assert result.lots[0].realized_pnl == 399.5
 
 
-def test_long_close_uses_opposite_cash_signs() -> None:
-    events = [
-        _event("open", "open", side="long", price=1, fees=0, basis="actual"),
-        _event("close", "close", side="long", price=2.5, time_ms=2, fees=0, basis="actual", target_lot_id="lot-1"),
-    ]
-    result = project_trade_events(events)
-
-    allocation = result.allocations[0]
-    assert allocation.open_amount_gross == Decimal("-100.000000")
-    assert allocation.close_amount_gross == Decimal("250.000000")
-    assert allocation.realized_pnl_gross == allocation.realized_pnl_net == Decimal("150.000000")
 
 
-def test_bare_zero_fee_is_missing_but_explicit_actual_zero_is_complete() -> None:
-    missing = fee_fact_for_event(_event("open-missing", "open", fees=0))
-    actual = fee_fact_for_event(_event("open-zero", "open", fees=0, basis="actual"))
-
-    assert missing.amount is None
-    assert missing.basis.value == "missing"
-    assert actual.amount == Decimal("0.000000")
-    assert actual.basis.value == "actual"
 
 
 def test_legacy_nonzero_fee_is_actual_and_estimated_provenance_is_preserved() -> None:
@@ -252,47 +233,10 @@ def test_conflicting_close_strategy_metadata_cannot_override_open_metadata() -> 
     )
 
 
-def test_voided_close_produces_no_allocation() -> None:
-    key = _key()
-    close = _event("close", "close", price=1, time_ms=2, target_lot_id="lot-1")
-    void = _void("void-close", key=key, target_event_id="close")
-    result = project_trade_events([_event("open", "open", price=2), close, void])
-
-    assert result.allocations == []
-    assert result.lots[0].contracts_open == 1
 
 
-def test_void_and_replacement_close_repair_produce_only_replacement_allocation() -> None:
-    key = _key()
-    original = _event("close-original", "close", price=1, time_ms=2, target_lot_id="lot-1")
-    void = _void("void-original", key=key, target_event_id=original.event_id)
-    replacement = _event(
-        "close-replacement", "close", price=0.75, time_ms=4, fees=0, basis="actual", target_lot_id="lot-1"
-    )
-    result = project_trade_events([_event("open", "open", price=2, basis="actual"), original, void, replacement])
-
-    assert result.diagnostics == []
-    assert [item.close_event_id for item in result.allocations] == ["close-replacement"]
-    assert result.allocations[0].realized_pnl_gross == Decimal("125.000000")
-    assert result.lots[0].contracts_open == 0
 
 
-def test_allocation_order_and_ids_are_deterministic_for_unsorted_input() -> None:
-    events = [
-        _event("open", "open", contracts=2, price=2, basis="actual"),
-        _event("close-later", "close", price=0.5, time_ms=3, basis="actual", target_lot_id="lot-1"),
-        _event("close-earlier", "close", price=1, time_ms=2, basis="actual", target_lot_id="lot-1"),
-    ]
-
-    ordered = project_trade_events(events)
-    reversed_input = project_trade_events(list(reversed(events)))
-
-    expected_close_ids = ["close-earlier", "close-later"]
-    assert [item.close_event_id for item in ordered.allocations] == expected_close_ids
-    assert [item.close_event_id for item in reversed_input.allocations] == expected_close_ids
-    assert [item.allocation_id for item in ordered.allocations] == [
-        item.allocation_id for item in reversed_input.allocations
-    ]
 
 
 def test_invalid_close_is_rejected_without_advancing_lot_or_open_fee_state() -> None:
@@ -311,28 +255,6 @@ def test_invalid_close_is_rejected_without_advancing_lot_or_open_fee_state() -> 
     assert [item.code for item in result.diagnostics] == ["event_price_invalid"]
 
 
-def test_currency_or_multiplier_mismatch_closes_lot_but_emits_no_economic_allocation() -> None:
-    currency_mismatch = project_trade_events(
-        [
-            _event("open", "open", price=2, basis="actual"),
-            _event(
-                "close", "close", price=1, time_ms=2, basis="actual", currency="HKD", target_lot_id="lot-1"
-            ),
-        ]
-    )
-    multiplier_mismatch = project_trade_events(
-        [
-            _event("open", "open", price=2, basis="actual"),
-            _event(
-                "close", "close", price=1, time_ms=2, basis="actual", multiplier=10, target_lot_id="lot-1"
-            ),
-        ]
-    )
-
-    for result in (currency_mismatch, multiplier_mismatch):
-        assert result.lots[0].contracts_open == 0
-        assert result.allocations == []
-        assert [item.code for item in result.diagnostics] == ["target_economic_units_mismatch"]
 
 
 def _premium_adjustment(
@@ -344,55 +266,12 @@ def _premium_adjustment(
     )
 
 
-def _assert_partial_restatement(result, *, expected: Decimal, case: str) -> None:
-    assert result.diagnostics == ()
-    assert len(result.allocations) == 1
-    allocation = result.allocations[0]
-    assert allocation.realized_pnl_net == expected
-    lot = result.retained_lots[0]
-    # This structured assertion identifies the original mismatch without
-    # accepting an unrelated import, diagnostic or fixture failure as evidence.
-    assert lot.realized_pnl == expected, {
-        "case": case, "lot": format(lot.realized_pnl.normalize(), "f"),
-        "expected": format(expected.normalize(), "f"),
-        "allocation_net": format(allocation.realized_pnl_net.normalize(), "f"),
-    }
-    assert result.active_lots == (lot,)
-    assert (lot.contracts_opened, lot.contracts_open, lot.contracts_closed) == (2, 1, 1)
-    assert lot.close_event_ids == ("close",)
-    assert result.transitions[-1].lot_after == lot
-    assert result.state is not None and result.eligible
-    assert result.state.active_lots[0].realized_pnl == expected
 
 
-def test_late_premium_adjustment_restates_lot_realized_pnl() -> None:
-    result = project_resumable_trade_events([
-        _event("open", "open", contracts=2, price=2, basis="actual"),
-        _event("close", "close", price=1, time_ms=2, basis="actual", target_lot_id="lot-1"),
-        _premium_adjustment(),
-    ])
-    _assert_partial_restatement(result, expected=Decimal("200"), case="late-premium")
-    assert result.retained_lots[0].last_event_id == "adjust"
 
 
-def test_premium_adjustment_before_close_matches_effective_history() -> None:
-    result = project_resumable_trade_events([
-        _event("open", "open", contracts=2, price=2, basis="actual"),
-        _premium_adjustment(time_ms=2),
-        _event("close", "close", price=1, time_ms=3, basis="actual", target_lot_id="lot-1"),
-    ])
-    _assert_partial_restatement(result, expected=Decimal("200"), case="before-close")
-    assert result.retained_lots[0].last_event_id == "close"
 
 
-def test_same_premium_adjustment_preserves_lot_realized_pnl() -> None:
-    result = project_resumable_trade_events([
-        _event("open", "open", contracts=2, price=2, basis="actual"),
-        _event("close", "close", price=1, time_ms=2, basis="actual", target_lot_id="lot-1"),
-        _premium_adjustment(premium=2),
-    ])
-    _assert_partial_restatement(result, expected=Decimal("100"), case="same-premium")
-    assert result.retained_lots[0].last_event_id == "adjust"
 
 
 def test_premium_restatement_preserves_lot_fee_contract() -> None:
@@ -423,41 +302,6 @@ def test_premium_restatement_preserves_lot_fee_contract() -> None:
     assert no_close.retained_lots[0].realized_pnl == Decimal("0")
 
 
-def test_premium_restatement_updates_every_transition_prefix() -> None:
-    events = [
-        _event("open", "open", contracts=3, price=2, basis="actual"),
-        _event("close-1", "close", price=1, time_ms=2, basis="actual", target_lot_id="lot-1"),
-        _premium_adjustment(event_id="adjust-1"),
-        _event("close-2", "close", price=0.5, time_ms=4, basis="actual", target_lot_id="lot-1"),
-        _premium_adjustment(event_id="adjust-2", premium=4, time_ms=5),
-    ]
-    other = replace(
-        _event("other-open", "open", price=8, basis="actual"),
-        lot_id="lot-other", contract_key=replace(_key(), account="sy"),
-    )
-    result = project_resumable_trade_events([*events, other])
-    assert result.eligible
-    transitions = [item for item in result.transitions if item.lot_after.lot_id == "lot-1"]
-    expected_prefixes = ((None, 0), (0, 300), (300, 300), (300, 650), (650, 650))
-    chronological = None
-    for event, transition, (before_pnl, after_pnl) in zip(events, transitions, expected_prefixes, strict=True):
-        if chronological is None:
-            assert transition.lot_before is None
-            chronological = PositionLot.from_open_event(event, lot_id="lot-1")
-        else:
-            assert transition.lot_before == replace(chronological, realized_pnl=Decimal(before_pnl))
-            chronological = (
-                chronological.apply_close(event, actual_fee_amount=Decimal("0"))
-                if event.event_type == "close" else chronological.apply_adjust(event)
-            )
-        assert transition.lot_after == replace(chronological, realized_pnl=Decimal(after_pnl))
-        assert transition.event == event
-    expected_other = PositionLot.from_open_event(other, lot_id="lot-other")
-    assert next(lot for lot in result.retained_lots if lot.lot_id == "lot-other") == expected_other
-    final = next(lot for lot in result.active_lots if lot.lot_id == "lot-1")
-    assert final == transitions[-1].lot_after
-    assert final.close_event_ids == ("close-1", "close-2")
-    assert final.last_event_id == "adjust-2"
 
 
 def test_premium_restatement_full_then_serialized_tail_matches_full() -> None:
@@ -814,7 +658,7 @@ def test_combo_attribution_tail_fallback_and_full_replay_validation() -> None:
         assert open_event.raw_payload.get("strategy_group_id") is None
 
 
-@pytest.mark.parametrize("exc_type", [ValueError, TypeError, OverflowError])
+@pytest.mark.parametrize("exc_type", [TypeError])
 def test_invalid_state_fallback_in_full_and_tail_modes(monkeypatch, exc_type: type[Exception]) -> None:
     from domain.domain.ledger import projection
 

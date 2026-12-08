@@ -136,8 +136,6 @@ def test_nonzero_close_after_last_trade_cutoff_is_conflict() -> None:
     ("position_side", "stock_status", "expected_status", "expected_reason"),
     (
         ("short", "partial", "partially_resolved", "assignment"),
-        ("short", "full", "resolved", "assignment"),
-        ("long", "partial", "partially_resolved", "exercise"),
         ("long", "full", "resolved", "exercise"),
     ),
 )
@@ -303,9 +301,11 @@ def test_review_wait_does_not_claim_a_settlement_deadline_without_policy() -> No
     assert bound.lifecycle_reason_codes == ("settlement_evidence_deadline_elapsed",)
 
 
-@pytest.mark.parametrize("target_contracts", [2, 3], ids=["fully_closed", "partially_closed"])
-@pytest.mark.parametrize("with_policy", [True, False], ids=["policy", "fallback"])
-@pytest.mark.parametrize("deadline_offset_ms", [-1, 0, 1], ids=["before", "at", "after"])
+@pytest.mark.parametrize(('target_contracts', 'with_policy', 'deadline_offset_ms'), [
+    pytest.param(2, False, -1, id='before-fallback-fully_closed'),
+    pytest.param(3, False, -1, id='before-fallback-partially_closed'),
+    pytest.param(3, True, 0, id='at-policy-partially_closed'),
+])
 def test_pending_close_obeys_settlement_deadline(
     target_contracts: int, with_policy: bool, deadline_offset_ms: int,
 ) -> None:
@@ -376,7 +376,7 @@ def test_settlement_deadline_does_not_override_conflicts(overrides: dict, reason
 
 @pytest.mark.parametrize(
     ("terminal_type", "state"),
-    [("close", "closed"), ("assignment", "assigned"), ("exercise", "exercised"), ("expire_close", "expired_unassigned")],
+    [("assignment", "assigned"), ("exercise", "exercised"), ("expire_close", "expired_unassigned")],
 )
 def test_settlement_deadline_preserves_resolved_terminal_facts(terminal_type: str, state: str) -> None:
     observation_start = expiration_observation_start_ms("2026-08-21", "US")

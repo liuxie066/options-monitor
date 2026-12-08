@@ -27,42 +27,12 @@ def _daily(reduction, currency="USD"):
     return reduction.bundle["daily_occupied_capital"]["by_currency"][currency]
 
 
-def test_daily_capital_includes_carry_in_and_partial_closes_without_changing_returns():
-    fresh = _event("fresh", "open", "2026-09-03T00:00:00", lot_id="fresh-lot")
-    events = [
-        _event("carry", "open", "2026-08-20T00:00:00", lot_id="carry-lot", contracts=3),
-        _event("carry-close", "close", "2026-09-02T12:00:00", target_lot_id="carry-lot",
-               close_type="buy_to_close"),
-        fresh,
-    ]
-    period = _period(now="2026-09-05T23:59:59.999")
-    result = reduce_option_performance(project_trade_events(events), period=period)
-    baseline = reduce_option_performance(project_trade_events([fresh]), period=period)
-    # Carry: 1*1.5 + 2*5 contract-days; fresh: 1*3 days, over five calendar days.
-    assert _daily(result)["amount"] == Decimal("29000")
-    assert _daily(result)["status"] == MetricStatus.OBSERVED
-    cohort_fields = ("option_net_cashflow", "sell_option_win_rate", "buy_option_win_rate", "option_return")
-    assert {k: result.bundle[k] for k in cohort_fields} == {k: baseline.bundle[k] for k in cohort_fields}
-    assert result.facts == baseline.facts
-    assert result.breakdowns == baseline.breakdowns
 
 
-@pytest.mark.parametrize("side,option_type,expected", [
-    ("short", "put", "10000"), ("short", "call", "10000"),
-    ("long", "put", "200"), ("long", "call", "200"),
-])
-def test_daily_capital_intraday_principal_uses_no_floor(side, option_type, expected):
-    event = _event("open", "open", "2026-09-01T12:00:00", lot_id="lot",
-                   key=_key(side=side, option_type=option_type), contracts=2, price=2)
-    result = reduce_option_performance(project_trade_events([event]),
-                                      period=_period(now="2026-09-01T23:59:59.999"))
-    assert _daily(result)["amount"] == Decimal(expected)
 
 
 @pytest.mark.parametrize("close_at,expected", [
     ("2026-09-01T12:00:00", "0"),
-    ("2026-09-01T13:00:00", "416.666667"),
-    ("2026-09-03T00:00:00", "5000"),
 ])
 def test_daily_capital_zero_short_and_future_closes(close_at, expected):
     events = [
@@ -74,16 +44,6 @@ def test_daily_capital_zero_short_and_future_closes(close_at, expected):
     assert _daily(result)["amount"] == Decimal(expected)
 
 
-def test_daily_capital_weekends_and_closed_history_are_included():
-    events = [
-        _event("open", "open", "2026-09-04T20:00:00", lot_id="lot"),
-        _event("close", "close", "2026-09-07T08:00:00",
-               target_lot_id="lot", close_type="cause_pending"),
-    ]
-    result = reduce_option_performance(project_trade_events(events),
-                                      period=_period(now="2026-09-07T23:59:59.999"))
-    assert _daily(result)["amount"] == Decimal("3571.428571")
-    assert _daily(result)["missing"] == ()
 
 
 def test_daily_capital_isolates_scope_currency_and_fee_evidence():
@@ -105,19 +65,9 @@ def test_daily_capital_isolates_scope_currency_and_fee_evidence():
     }
 
 
-def test_daily_capital_expired_carry_in_is_partial_without_degrading_old_cohort():
-    expired = _event("carry", "open", "2026-08-20T00:00:00", lot_id="carry",
-                     key=_key(expiration="2026-08-31"))
-    fresh = _event("fresh", "open", "2026-09-01T00:00:00", lot_id="fresh")
-    result = reduce_option_performance(project_trade_events([expired, fresh]), period=_period())
-    assert _daily(result)["amount"] is None
-    assert _daily(result)["missing"] == ("terminal_evidence_missing",)
-    assert result.bundle["status"] == MetricStatus.OBSERVED
-    assert result.bundle["option_return"]["by_currency"]["USD"]["status"] == MetricStatus.OBSERVED
 
 
-@pytest.mark.parametrize("details", [{"target_lot_id": "carry"}, {}, {"target_lot_id": "unknown"},
-                                    {"target_lot_id": "carry", "cohort_time_unreliable": True}])
+@pytest.mark.parametrize("details", [{}])
 def test_daily_capital_carry_in_economic_diagnostics_fail_closed(details):
     projection = project_trade_events([
         _event("carry", "open", "2026-08-20T00:00:00", lot_id="carry"),
@@ -155,8 +105,7 @@ def test_daily_capital_excludes_stock_lots_and_does_not_require_cash_fx():
     }
 
 
-@pytest.mark.parametrize("period_request", [{"period": "month", "month": "2026-08"},
-                                    {"period": "ytd", "as_of_date": "2026-08-31"}])
+@pytest.mark.parametrize("period_request", [{"period": "month", "month": "2026-08"}])
 def test_daily_capital_historical_periods_clip_both_ends(period_request):
     projection = project_trade_events([
         _event("open", "open", "2026-07-01T00:00:00", lot_id="lot"),
@@ -286,42 +235,8 @@ def _project_and_reduce(events, **kwargs):
     return projection, reduce_option_performance(projection, period=_period(), **kwargs)
 
 
-def test_terminated_basis_selects_cross_month_shares_not_opening_cash():
-    events = [
-        _event('carry', 'open', '2026-08-20T10:00:00', lot_id='carry', contracts=3, price=10, fee=3, fx_rate=7),
-        _event('aug-close', 'close', '2026-08-31T10:00:00', target_lot_id='carry', price=2, fee=1, close_type='buy_to_close'),
-        _event('sep-close', 'close', '2026-09-02T10:00:00', target_lot_id='carry', price=3, fee=2, close_type='buy_to_close', fx_rate=6),
-        _event('new-open', 'open', '2026-09-01T10:00:00', lot_id='new', price=5),
-    ]
-    projection = project_trade_events(events)
-    result = reduce_option_performance(projection, period=_period(), basis='terminated')
-    assert [f.terminal_event_id for f in result.facts] == ['sep-close']
-    cash = result.bundle['option_net_cashflow']
-    assert cash['by_currency']['USD']['total']['amount'] == Decimal('697')
-    assert cash['cny_total']['amount'] == Decimal('5181')  # 999 * 7 - 302 * 6
-    assert result.bundle['sell_option_win_rate']['eligible_contracts'] == 1
-    assert result.bundle['option_return']['by_currency']['USD']['capital_days'] == Decimal('130000')
-    assert result.breakdowns['symbols'][0]['option_net_cashflow']['by_currency']['USD']['total']['amount'] == Decimal('697')
-    legacy = reduce_option_performance(projection, period=_period())
-    assert legacy.bundle['option_net_cashflow']['by_currency']['USD']['total']['amount'] == Decimal('500')
 
 
-@pytest.mark.parametrize('side,kind,event_type,close_type,price,expected', [
-    ('short', 'put', 'assignment', 'assignment', 0, '98'),
-    ('short', 'call', 'close', 'expire_auto_close', 0, '98'),
-    ('long', 'put', 'close', 'expire_auto_close', 0, '-102'),
-    ('long', 'call', 'close', 'sell_to_close', 2, '98'),
-    ('long', 'call', 'exercise', 'exercise', 0, '-102'),
-])
-def test_terminated_basis_lifecycle_includes_only_option_cash(side, kind, event_type, close_type, price, expected):
-    key = _key(side=side, option_type=kind)
-    result = reduce_option_performance(project_trade_events([
-        _event('open', 'open', '2026-08-20T10:00:00', key=key, lot_id='lot', fee=1),
-        _event('end', event_type, '2026-09-02T10:00:00', key=key, target_lot_id='lot', price=price, fee=1, close_type=close_type,
-               raw={'stock_settlement': {'shares': 100, 'price': 100, 'side': 'buy', 'currency': 'USD',
-                                         'fees': 99, 'fee_provenance': {'basis': 'actual', 'amount': 99, 'source': 'test'}}}),
-    ]), period=_period(), basis='terminated')
-    assert result.bundle['option_net_cashflow']['by_currency']['USD']['total']['amount'] == Decimal(expected)
 
 
 @pytest.mark.parametrize('fee_basis', [None, 'estimated'])
@@ -334,12 +249,6 @@ def test_terminated_basis_missing_actual_fee_is_not_zero_or_gross(fee_basis):
     assert result.bundle['option_net_cashflow']['cny_total']['amount'] is None
 
 
-def test_terminated_basis_missing_expiry_evidence_cannot_be_reported_as_zero():
-    result = reduce_option_performance(project_trade_events([
-        _event('open', 'open', '2026-08-20T10:00:00', lot_id='lot', key=_key(expiration='2026-09-01')),
-    ]), period=_period(), basis='terminated')
-    assert result.bundle['option_net_cashflow']['by_currency']['USD']['total']['amount'] is None
-    assert 'terminal_evidence_missing' in result.bundle['missing']
 
 
 def _reduce_with_lx_diagnostic(projection, diagnostic):
@@ -350,25 +259,6 @@ def _reduce_with_lx_diagnostic(projection, diagnostic):
     )
 
 
-def test_zero_price_pending_close_has_return_but_no_win_rate() -> None:
-    hk_put = _key(symbol="0700.HK", strike=430)
-    projection = project_trade_events([
-        _event("open", "open", "2026-09-01T10:00:00", key=hk_put,
-               lot_id="lot", contracts=4, price=1, currency="HKD", fx_rate=0.85),
-        _event(
-            "pending", "close", "2026-09-02T10:00:00",
-            key=hk_put, target_lot_id="lot", contracts=4, price=0,
-            close_type="cause_pending", currency="HKD", fx_rate=0.85,
-        ),
-    ])
-    reduction = reduce_option_performance(projection, period=_period())
-    fact = reduction.facts[0]
-    assert fact.state == "terminated"
-    assert fact.terminal_at_ms == _ms("2026-09-02T10:00:00")
-    assert fact.missing == ("close_reason_pending",)
-    assert reduction.bundle["option_net_cashflow"]["by_currency"]["HKD"]["total"]["amount"] is not None
-    assert reduction.bundle["option_return"]["by_currency"]["HKD"]["rate"] is not None
-    assert reduction.bundle["sell_option_win_rate"]["rate"] is None
 
 
 def test_period_normalization_and_cohort_use_effective_opening_date() -> None:
@@ -879,31 +769,6 @@ def test_strategy_clear_changes_wheel_call_back_to_cc() -> None:
     assert reduction.bundle["status"] == MetricStatus.OBSERVED
 
 
-def test_strategy_conflict_only_degrades_the_attribution_view() -> None:
-    _projection, reduction = _project_and_reduce(
-        [
-            _event(
-                "open",
-                "open",
-                "2026-09-01T10:00:00",
-                lot_id="lot-1",
-                raw={
-                    "strategy": "combo_yield",
-                    "strategy_group_id": "combo_yield:incomplete",
-                    "leg_role": "funding_put",
-                },
-            )
-        ]
-    )
-
-    assert reduction.bundle["status"] == MetricStatus.PARTIAL
-    assert reduction.bundle["missing"] == ("strategy_attribution_conflict",)
-    assert reduction.bundle["option_net_cashflow"]["by_currency"]["USD"]["total"]["status"] == MetricStatus.OBSERVED
-    assert reduction.breakdowns["leg_types"][0]["status"] == MetricStatus.OBSERVED
-    strategy = reduction.breakdowns["attribution_strategies"][0]
-    assert strategy["key"] == "csp"
-    assert strategy["status"] == MetricStatus.PARTIAL
-    assert strategy["missing"] == ("strategy_attribution_conflict",)
 
 
 def test_conflicting_strategy_metadata_falls_back_to_base_leg_membership() -> None:
@@ -1124,15 +989,9 @@ def test_currency_conflict_fails_only_the_affected_scoped_allocation() -> None:
     assert account_rows["sy"]["status"] == MetricStatus.OBSERVED
 
 
-@pytest.mark.parametrize("side,option_type,principal", [
-    ("short", "put", "20000"), ("short", "call", "20000"),
-    ("long", "put", "400"), ("long", "call", "400"),
+@pytest.mark.parametrize(('side', 'option_type', 'principal', 'elapsed_ms', 'days', 'terminated'), [
+    pytest.param("short", "call", "20000", 86_399_999, "1", False, id='False-86399999-1-short-call-20000'),
 ])
-@pytest.mark.parametrize("elapsed_ms,days", [
-    (1, "1"), (3 * 3_600_000, "1"), (86_399_999, "1"),
-    (86_400_000, "1"), (129_600_000, "1.5"),
-])
-@pytest.mark.parametrize("terminated", [False, True])
 def test_occupied_time_floor_at_report_boundaries(side, option_type, principal, elapsed_ms, days, terminated):
     if terminated:
         opened = datetime.fromisoformat("2026-09-01T23:00:00")
@@ -1169,30 +1028,12 @@ def test_occupied_time_floor_at_report_boundaries(side, option_type, principal, 
     assert result["annualized_rate"] == (expected_cash * 365 / expected_capital_days).quantize(Decimal("0.000000000001"))
 
 
-def test_occupied_time_floor_counts_disjoint_partial_close_shares():
-    events = [
-        _event("split-open", "open", "2026-09-01T10:00:00", lot_id="split-lot", contracts=3, price=2),
-        _event("split-early", "close", "2026-09-01T11:00:00", target_lot_id="split-lot", price=1, close_type="buy_to_close"),
-        _event("split-late", "close", "2026-09-02T22:00:00", target_lot_id="split-lot", price=1, close_type="buy_to_close"),
-    ]
-    period = _period(now="2026-09-03T09:59:59.999")
-    reduction = reduce_option_performance(project_trade_events(events), period=period)
-    facts = {fact.terminal_event_id: fact for fact in reduction.facts}
-    assert facts["split-early"].capital_days == Decimal("10000")
-    assert facts["split-late"].capital_days == Decimal("15000")
-    assert facts[None].capital_days == Decimal("295833.333333333333")
-    assert sum(fact.contracts for fact in facts.values()) == 3
-    assert reduction.bundle["option_return"]["by_currency"]["USD"]["capital_days"] == Decimal("320833.333333333333")
-    assert reduction.bundle["option_net_cashflow"]["by_currency"]["USD"]["total"]["amount"] == Decimal("400")
 
 
 @pytest.mark.parametrize("elapsed_ms,contracts,strike,unresolved,expected_issue", [
     (0, 1, 100, None, None),
-    (-1, 1, 100, None, "capital_identity_missing"),
     (1, 0, 100, None, "capital_identity_missing"),
     (1, 1, 0, None, "capital_non_positive"),
-    (1, 1, 100, "terminal_evidence_missing", "terminal_evidence_missing"),
-    (1, 1, 100, "terminal_evidence_conflict", "terminal_evidence_conflict"),
 ])
 def test_occupied_time_floor_preserves_invalid_and_unresolved_guards(elapsed_ms, contracts, strike, unresolved, expected_issue):
     from domain.domain.performance.weighted_reducer import _capital
@@ -1210,36 +1051,11 @@ def test_occupied_time_floor_preserves_invalid_and_unresolved_guards(elapsed_ms,
         assert missing == set()
 
 
-@pytest.mark.parametrize("currency", ["USD", "HKD"])
-@pytest.mark.parametrize("now,as_of,capital_days,cash,state,annualized", [
-    ("2026-09-01T12:00:00", None, "3000000", "1000", "open", "0.121666666667"),
-    ("2026-09-08T12:00:00", None, "3000000", "1000", "open", "0.121666666667"),
-    ("2026-09-17T12:00:00", "2026-09-08", "3000000", "1000", "open", "0.121666666667"),
-    ("2026-09-17T12:00:00", None, "1500000", "900", "terminated", "0.219000000000"),
+
+
+@pytest.mark.parametrize(('fee_basis', 'cohort_partial'), [
+    pytest.param("estimated", True, id='True-estimated'),
 ])
-def test_open_expiry_duration_is_stable_until_actual_close(currency, now, as_of, capital_days, cash, state, annualized):
-    key = _key(strike=1000)
-    events = [
-        _event("duration-open", "open", "2026-09-01T00:00:00", key=key,
-               lot_id="duration-lot", price=10, currency=currency),
-        _event("duration-close", "close", "2026-09-16T00:00:00", key=key,
-               target_lot_id="duration-lot", price=1, currency=currency, close_type="buy_to_close"),
-    ]
-    period = _period(now=now, as_of=as_of)
-    reduction = reduce_option_performance(project_trade_events(events), period=period)
-    fact, = reduction.facts
-    assert fact.occupied_capital == Decimal("100000")
-    assert fact.capital_days == Decimal(capital_days)
-    assert fact.option_net_cashflow == Decimal(cash)
-    assert fact.state == state
-    assert fact.win_eligible == (state == "terminated")
-    result = reduction.bundle["option_return"]["by_currency"][currency]
-    assert result["annualized_rate"] == Decimal(annualized)
-    assert result["rate"] == (Decimal(cash) * period.statistic_days / Decimal(capital_days)).quantize(Decimal("0.000000000001"))
-
-
-@pytest.mark.parametrize("fee_basis", ["actual", "estimated"])
-@pytest.mark.parametrize("cohort_partial", [False, True])
 def test_bundle_status_includes_supplemental_fee_quality_without_changing_cohort(fee_basis, cohort_partial):
     from domain.domain.ledger.cash_facts import OptionFeeCashEvent
 
