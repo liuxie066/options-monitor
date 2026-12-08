@@ -306,3 +306,100 @@ def test_late_stock_settlement_after_expire_close_triggers_passive_guardrail(
             payload={"symbol": "NVDA", "side": "buy", "qty": 100, "price": 100.0},
         )
         assert "延迟正股交割成交" in receipt
+
+
+def test_after_deadline_stock_settlement_persists_conflict_in_case_and_trusted_snapshot(
+    tmp_path: Path,
+) -> None:
+    from src.application.ledger.api import build_lifecycle_read_models_from_decision_snapshot
+    from src.application.ledger.current_decision_projection import read_lifecycle_case_decision_fact
+    from src.application.ledger.decision_snapshot import decision_state_snapshot
+    from src.application.trades.close_reason_reconciliation import reconcile_lifecycle_close_reason
+    from src.application.trades.lifecycle import resolve_lifecycle_trade_deal
+    from src.application.trades.normalizer import normalize_trade_deal
+
+    repo, case, policy, _anchor_ms = fixtures._repo_with_pending_case(tmp_path)
+    case_id = str(case["case_id"])
+    deadline_ms = int(policy["settlement_deadline_ms"])
+    assert deadline_ms == _ms("2026-08-24T11:30:00-04:00")
+    fixtures._bootstrap_current_decision_shadow(repo, now_ms=deadline_ms)
+    observation = fixtures._collect_broker_observation(
+        repo, lifecycle_case=case, case_id=case_id,
+        gateway=fixtures._Gateway(), now_ms=deadline_ms,
+    )
+    assert observation["complete"] is True
+    resolved = reconcile_lifecycle_close_reason(
+        repo, case_id=case_id, now_ms=deadline_ms,
+        observation=observation, apply_changes=True,
+    )
+    assert resolved["decision"]["close_reason"] == "expiration_no_settlement"
+    state_fields = ("lifecycle_state", "reason_state", "lifecycle_evidence_status")
+    before = lifecycle_case_read_model(repo, case_id=case_id, now_ms=deadline_ms)
+    assert tuple(before[field] for field in state_fields) == ("expired_unassigned", "resolved", "complete")
+    events_before = deepcopy(repo.list_trade_events())
+    allocations_before = deepcopy(repo.list_trade_lifecycle_allocations(case_id=case_id))
+    expire_event = next(event for event in events_before if event["event_type"] == "expire_close")
+
+    # T+1 afternoon is beyond the new negative-evidence gate, but before market close.
+    stock_time_ms = _ms("2026-08-24T14:00:00-04:00")
+    assert deadline_ms < stock_time_ms < _ms("2026-08-24T16:00:00-04:00")
+    deal = normalize_trade_deal(
+        {
+            "deal_id": "late-stock-after-deadline",
+            "order_id": "order-late-after-deadline",
+            "futu_account_id": "1001",
+            "environment": "REAL",
+            "code": "US.NVDA",
+            "trd_side": "BUY",
+            "qty": 100,
+            "price": 100.0,
+            "trade_time_ms": stock_time_ms,
+        },
+        futu_account_mapping={"1001": "lx"},
+        allow_opend_refresh=False,
+    )
+    resolution = resolve_lifecycle_trade_deal(deal, repo=repo, apply_changes=True)
+    assert resolution is not None
+    assert resolution.handled is True
+    assert resolution.status == "unresolved"
+    reason = "late_settlement_conflicts_with_expire_close"
+    assert resolution.reason == reason
+    assert resolution.diagnostics["retryable"] is False
+    assert resolution.diagnostics["conflicting_case_id"] == case_id
+    assert resolution.diagnostics["conflicting_expire_close_event_id"] == expire_event["event_id"]
+    assert resolution.diagnostics["late_assignment_after_expire_close"] is True
+
+    # Reopen the isolated ledger and use production readers, without rebuilding the shadow.
+    repo = type(repo)(tmp_path / "ledger.sqlite3")
+    assert repo.list_trade_events() == events_before
+    assert repo.list_trade_lifecycle_allocations(case_id=case_id) == allocations_before
+    persisted_case = repo.get_trade_lifecycle_case(case_id)
+    assert persisted_case is not None
+    live_model = lifecycle_case_read_model(repo, case_id=case_id, now_ms=stock_time_ms)
+    snapshot = decision_state_snapshot(
+        repo, account="lx", portfolio_scope_id="futu:lx",
+        current_decision_now_ms=stock_time_ms,
+    )
+    assert snapshot["snapshot_status"] == "trusted"
+    assert snapshot["current_decision_read"]["status"] == "trusted"
+    frozen_model = build_lifecycle_read_models_from_decision_snapshot(snapshot, now_ms=stock_time_ms)["lot-1"]
+    assert frozen_model["lifecycle_case_id"] == case_id
+    assert frozen_model["lifecycle_generation_token"] == live_model["lifecycle_generation_token"]
+    with repo._connect() as conn:
+        decision_fact = read_lifecycle_case_decision_fact(repo, case_id=case_id, conn=conn)
+    assert decision_fact is not None
+    assert {
+        "case_status": persisted_case["status"],
+        "conflict_reason_persisted": reason in persisted_case["derived_summary"].get("lifecycle_reason_codes", []),
+        "decision_status": decision_fact["status"],
+        "decision_reason_state": decision_fact["decision"]["reason_state"],
+        "live_state": tuple(live_model[field] for field in state_fields),
+        "snapshot_state": tuple(frozen_model[field] for field in state_fields),
+    } == {
+        "case_status": "conflict",
+        "conflict_reason_persisted": True,
+        "decision_status": "conflict",
+        "decision_reason_state": "conflict",
+        "live_state": ("conflict", "conflict", "conflict"),
+        "snapshot_state": ("conflict", "conflict", "conflict"),
+    }

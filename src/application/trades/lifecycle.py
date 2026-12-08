@@ -46,6 +46,7 @@ from src.application.ledger.api import (
     LotCloseResolutionError,
     record_lifecycle_assignment,
     record_lifecycle_exercise,
+    advance_lifecycle_case_state,
     record_lifecycle_observation_attempt_atomically,
 )
 from src.application.ledger.api import (
@@ -601,6 +602,26 @@ def _resolve_stock_settlement_evidence(
         )
         if late_expire_match is not None:
             late_case, conflict_event = late_expire_match
+            prior_summary = dict(late_case.get("derived_summary") or {})
+            # Advance both status and reason_state: an evidence issue alone
+            # preserves the prior resolved reason in the decision fact.
+            state_result = advance_lifecycle_case_state(
+                repo,
+                case_id=str(late_case["case_id"]),
+                status="conflict",
+                derived_summary={
+                    "reason_state": "conflict",
+                    "lifecycle_reason_codes": ["late_settlement_conflicts_with_expire_close"],
+                    "conflict_evidence_ids": sorted(
+                        set(prior_summary.get("conflict_evidence_ids") or [])
+                        | {str(evidence["evidence_id"])},
+                    ),
+                },
+                public_transition="conflict",
+                expected_lifecycle_generation_token=expected_lifecycle_generation_token,
+                evidence=attempt_evidence,
+                attempt_audit=attempt_audit,
+            )
             conflict_diagnostics = {
                 **diagnostics,
                 "matching_lifecycle_case": late_case,
@@ -612,7 +633,10 @@ def _resolve_stock_settlement_evidence(
                 ),
                 "late_assignment_after_expire_close": True,
                 "retryable": False,
+                "ledger_result": state_result,
             }
+            if attempt_audit is not None:
+                conflict_diagnostics["attempt_result"] = state_result
             return LifecycleTradeResolution(
                 handled=True,
                 status="unresolved",
@@ -624,7 +648,7 @@ def _resolve_stock_settlement_evidence(
                         conflict_diagnostics,
                     )
                 ],
-                diagnostics=_attempt_diagnostics(conflict_diagnostics),
+                diagnostics=conflict_diagnostics,
             )
         related_case = _find_contract_related_option_case(
             repo,
@@ -1544,6 +1568,11 @@ def _stock_settlement_has_lifecycle_context(repo: Any, *, stock_evidence: dict[s
         statuses=PENDING_STATUSES | FINAL_STATUSES,
     ):
         return True
+    if _find_conflicting_expired_lifecycle_case(
+        repo,
+        stock_evidence=stock_evidence,
+    ) is not None:
+        return True
     related_case = _find_contract_related_option_case(
         repo,
         stock_evidence=stock_evidence,
@@ -1784,7 +1813,7 @@ def _find_conflicting_expired_lifecycle_case(
     for row in list_fn():
         if not isinstance(row, dict):
             continue
-        if str(row.get("status") or "").strip().lower() not in FINAL_STATUSES:
+        if str(row.get("status") or "").strip().lower() not in FINAL_STATUSES | {"conflict"}:
             continue
         if str(row.get("superseded_by_case_id") or "").strip():
             continue
