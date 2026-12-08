@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from dataclasses import replace
 import json
 
 import pytest
@@ -307,11 +308,31 @@ def test_unknown_sell_time_preserves_trusted_scope_despite_currency_conflict(tmp
     assert observed[0]['currency'] == currency
     assert ('invalid:currency:instrument_mismatch' in observed[0]['identity_errors']) == (currency == 'HKD')
 
-    data = rows([])
-    current = api.project_assigned_stock_lifecycle_from_rows(data, as_of_ms=6000)['assigned_stock_lots'][0]
+    # The closed batch's confirmed sale is independent of the unknown fill:
+    # it has no execution key that could trigger accepted-sale conflict handling.
+    data = rows([sale(4000)])
+    for name, scope in (
+        ('same-scope', {}),
+        ('other-account', {'account': 'sy'}),
+        ('other-broker', {'broker': 'longbridge'}),
+        ('other-symbol', {'underlying_symbol': 'FUTU'}),
+    ):
+        key = replace(_trade().contract_key, **scope)
+        data['trade_events'].extend([
+            _trade(event_id=name + '-open', lot_id=name + '-lot', contract_key=key).to_dict(),
+            _assign_put(event_id=name + '-assignment', target_lot_id=name + '-lot', contract_key=key).to_dict(),
+        ])
+    lots = {lot['stock_lot_id']: lot for lot in
+            api.project_assigned_stock_lifecycle_from_rows(data, as_of_ms=6000)['assigned_stock_lots']}
+    assert len(lots) == 5
+    assert lots['assigned-stock-assign-put']['shares_remaining'] == 0
+    assert lots['assigned-stock-same-scope-assignment']['shares_remaining'] == 100
     qualified = api.qualify_assigned_stock_sell_observations(data, observed, as_of_ms=6000)[0]
     assert not qualified['resolved']
-    # Unknown time broadens temporal uncertainty, but not account/broker/symbol scope.
-    for change in ({'account': 'sy'}, {'broker': 'longbridge'}, {'symbol': 'FUTU'}):
-        assert not _affected({**current, **change, 'stock_lot_id': 'other-lot'}, qualified)
-    assert _affected(current, qualified)
+    assert not qualified['accepted_sale_conflict']
+    assert qualified['accepted_sale_conflict_lot_ids'] == []
+    assert qualified['currency'] == currency
+    affected_ids = {'assigned-stock-assign-put', 'assigned-stock-same-scope-assignment'}
+    assert set(qualified['candidate_stock_lot_ids']) == affected_ids
+    for lot_id, lot in lots.items():
+        assert _affected(lot, qualified) == (lot_id in affected_ids)
