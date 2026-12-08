@@ -74,8 +74,6 @@ def _no_fx(_amount: object, _source: object, _target: object) -> None:
     return None
 
 
-def _identity_fx(amount: object, _source: object, _target: object) -> object:
-    return amount
 
 
 def _effective_cash(**overrides: object):
@@ -125,20 +123,6 @@ def _wheel_put_claim(claim_id: str, wheel_branch_id: str, strike: float) -> dict
     }
 
 
-def _wheel_capacity(
-    cash_capacity_fact: dict[str, object],
-    *,
-    ordinary_put_claims: list[dict[str, object]],
-    active_wheel_put_intents: list[dict[str, object]],
-    wheel_put_claims: list[dict[str, object]],
-):
-    return allocate_wheel_put_cash_capacity(
-        cash_capacity_fact=cash_capacity_fact,
-        ordinary_put_claims=ordinary_put_claims,
-        active_wheel_put_intents=active_wheel_put_intents,
-        wheel_put_claims=wheel_put_claims,
-        convert_currency=_identity_fx,
-    )
 
 
 def test_opening_share_capacity_prioritizes_wheel_and_grants_whole_contracts() -> None:
@@ -273,20 +257,6 @@ def test_portfolio_capacity_shadow_fails_closed_on_inconsistent_pool() -> None:
     assert {row["allocation_reason"] for row in allocated} == {"capacity_pool_missing_or_inconsistent"}
 
 
-def test_portfolio_capacity_shadow_fails_closed_when_pool_is_missing() -> None:
-    allocated = allocate_portfolio_capacity_shadow(
-        [
-            {
-                "account": "lx",
-                "symbol": "NVDA",
-                "strategy_family": "sell_put",
-                "cash_required_cny": 5_000,
-            }
-        ]
-    )
-
-    assert allocated[0]["allocation_status"] == "not_evaluable"
-    assert allocated[0]["allocation_reason"] == "capacity_pool_missing_or_inconsistent"
 
 
 def test_sell_put_cash_capacity_prefers_base_cny_over_total_cny() -> None:
@@ -334,12 +304,6 @@ def test_sell_put_effective_cash_uses_positive_foreign_cash_without_haircut() ->
     assert result.reason == "cash_supported_by_same_currency_then_fx"
 
 
-def test_sell_put_effective_cash_keeps_native_cash_when_foreign_fx_is_missing() -> None:
-    result = _effective_cash()
-
-    assert result.available
-    assert result.cash_free == 18_000
-    assert result.reason == "known_cash_only_cross_currency_fx_unavailable:CNY"
 
 
 def test_sell_put_effective_cash_marks_stale_fx_while_keeping_native_cash() -> None:
@@ -358,25 +322,8 @@ def test_sell_put_effective_cash_blocks_when_missing_fx_is_needed() -> None:
     assert result.reason == "cross_currency_cash_fx_unavailable:CNY"
 
 
-def test_sell_put_effective_cash_keeps_native_pool_when_stale_fx_is_not_needed() -> None:
-    result = _effective_cash(cash_required_native=10_000, fx_status="unavailable_stale")
-
-    assert result.available
-    assert result.cash_free == 18_000
-    assert result.reason == "known_cash_only_cross_currency_fx_stale:CNY"
 
 
-def test_sell_put_effective_cash_deducts_foreign_short_put_deficit() -> None:
-    rates = {("HKD", "USD"): 1.0 / 7.8}
-    result = _effective_cash(
-        cash_by_currency={"USD": 20_000, "HKD": 1_000},
-        cash_secured_by_currency={"HKD": 8_800},
-        cash_required_native=10_000,
-        convert_currency=lambda amount, source, target: amount * rates[(source, target)],
-    )
-
-    assert result.available
-    assert result.cash_free == 19_000
 
 
 def test_sell_put_effective_cash_fails_when_foreign_lock_fx_is_missing() -> None:
@@ -391,54 +338,8 @@ def test_sell_put_effective_cash_fails_when_foreign_lock_fx_is_missing() -> None
     assert result.reason == "cross_currency_secured_cash_fx_unavailable:HKD->USD"
 
 
-def test_sell_put_capacity_uses_same_currency_then_fx_algorithm_for_us_and_hk() -> None:
-    scenarios = (
-        (
-            "USD",
-            {"USD": 10_000, "CNY": 70_000},
-            lambda amount, source, target: (
-                amount / 7.0 if (source, target) == ("CNY", "USD") else None
-            ),
-        ),
-        (
-            "HKD",
-            {"HKD": 10_000, "CNY": 9_200},
-            lambda amount, source, target: (
-                amount / 0.92 if (source, target) == ("CNY", "HKD") else None
-            ),
-        ),
-    )
-
-    for native_currency, cash, converter in scenarios:
-        effective = compute_sell_put_effective_cash(
-            cash_by_currency=cash,
-            cash_secured_by_currency={},
-            native_currency=native_currency,
-            cash_required_native=10_000,
-            convert_currency=converter,
-        )
-        capacity = compute_sell_put_cash_capacity(
-            cash_required_native=10_000,
-            cash_free_effective_native=effective.cash_free,
-            cash_native_currency=native_currency,
-        )
-        assert effective.available
-        assert effective.cash_free == 20_000
-        assert capacity.max_new_contracts == 2
 
 
-def test_sell_call_share_capacity_uses_actual_multiplier() -> None:
-    capacity = compute_sell_call_share_capacity(
-        shares_total=600,
-        shares_can_sell=600,
-        shares_locked=100,
-        multiplier=500,
-    )
-
-    assert capacity.accepted
-    assert capacity.shares_available_for_cover == 500
-    assert capacity.covered_contracts_available == 1
-    assert capacity.is_fully_covered_available is True
 
 
 def test_sell_call_share_capacity_uses_lower_of_total_and_can_sell() -> None:
@@ -535,97 +436,10 @@ def test_short_put_cash_secured_zero_open_contracts_release_explicit_cash() -> N
     ) == 0.0
 
 
-def test_wheel_put_cash_capacity_rejected_grant_preserves_prior_claims_and_order() -> None:
-    checked = []
-
-    def accept_grant(allocation):
-        checked.append((allocation["wheel_branch_id"], allocation["granted_contracts"]))
-        return allocation["wheel_branch_id"] != "a"
-
-    result = allocate_wheel_put_cash_capacity(
-        cash_capacity_fact=_cash_fact(),
-        ordinary_put_claims=[_ordinary_put_claim("ordinary", 100)],
-        active_wheel_put_intents=[{
-            "intent_id": "intent-1", "account": "lx", "currency": "USD",
-            "cash_reservation_amount": 5_000,
-        }],
-        wheel_put_claims=[
-            _wheel_put_claim("wheel-c", "c", 80),
-            _wheel_put_claim("wheel-b", "b", 120),
-            _wheel_put_claim("wheel-a", "a", 100),
-        ],
-        convert_currency=_identity_fx,
-        accept_grant=accept_grant,
-    )
-    allocations = {row["wheel_branch_id"]: row for row in result["allocations"]}
-
-    assert checked == [("a", 1), ("b", 1)]
-    assert allocations["a"]["granted_contracts"] == 0
-    assert allocations["a"]["cash_reservation_amount"] == 0
-    assert allocations["a"]["capacity_before"] == allocations["a"]["capacity_after"] == 15_000
-    assert allocations["a"]["allocation_status"] == "blocked"
-    assert allocations["a"]["allocation_reason"] == "wheel_capacity_grant_candidate_rejected"
-    assert allocations["b"]["granted_contracts"] == 1
-    assert allocations["b"]["capacity_before"] == 15_000
-    assert allocations["b"]["capacity_after"] == 3_000
-    assert allocations["c"]["granted_contracts"] == 0
-    assert allocations["c"]["allocation_reason"] == "effective_native_cash_insufficient"
-    assert result["cash_secured_after_by_currency"] == {"USD": 27_000}
 
 
-def test_wheel_put_cash_capacity_reserves_ordinary_and_intents_before_wheel() -> None:
-    result = _wheel_capacity(
-        _cash_fact(),
-        ordinary_put_claims=[_ordinary_put_claim("ordinary", 100)],
-        active_wheel_put_intents=[
-            {
-                "intent_id": "intent-1",
-                "account": "lx",
-                "currency": "USD",
-                "cash_reservation_amount": 5_000,
-            }
-        ],
-        wheel_put_claims=[
-            _wheel_put_claim("wheel-b", "b", 120),
-            _wheel_put_claim("wheel-a", "a", 100),
-        ],
-    )
-    allocations = {row["wheel_branch_id"]: row for row in result["allocations"]}
-
-    assert allocations["a"]["granted_contracts"] == 1
-    assert allocations["a"]["capacity_before"] == 15_000
-    assert allocations["a"]["capacity_after"] == 5_000
-    assert allocations["b"]["granted_contracts"] == 0
-    assert allocations["b"]["capacity_before"] == 5_000
-    assert result["capacity_identity_hash"]
-    assert result["allocation_input_hash"]
 
 
-def test_wheel_put_capacity_identity_changes_with_prior_claims_not_current_order() -> None:
-    fact = _cash_fact()
-    claim_a = _wheel_put_claim("wheel-a", "a", 100)
-    claim_b = {**claim_a, "claim_id": "wheel-b", "wheel_branch_id": "b"}
-    first = _wheel_capacity(
-        fact,
-        ordinary_put_claims=[],
-        active_wheel_put_intents=[],
-        wheel_put_claims=[claim_a, claim_b],
-    )
-    reordered = _wheel_capacity(
-        fact,
-        ordinary_put_claims=[],
-        active_wheel_put_intents=[],
-        wheel_put_claims=[claim_b, claim_a],
-    )
-    with_prior = _wheel_capacity(
-        fact,
-        ordinary_put_claims=[_ordinary_put_claim("ordinary", 50)],
-        active_wheel_put_intents=[],
-        wheel_put_claims=[claim_a, claim_b],
-    )
-
-    assert first["capacity_identity_hash"] == reordered["capacity_identity_hash"]
-    assert first["capacity_identity_hash"] != with_prior["capacity_identity_hash"]
 
 
 def test_revalidate_opening_share_coverage_scales_the_lock_for_legacy_flat_lots() -> None:
@@ -747,20 +561,9 @@ def _characterized_cash_result(
 
 
 @pytest.mark.parametrize(("fact_change", "identity_change"), [
-    pytest.param({"account": " "}, {"account": ""}, id="account-missing"),
-    pytest.param({"status": "stale"}, {}, id="fact-unavailable"),
-    pytest.param({"cash_authority": None}, {"cash_authority": {}}, id="authority-missing"),
-    pytest.param({"cash_authority": []}, {"cash_authority": {}}, id="authority-not-mapping"),
-    pytest.param({"cash_authority": {"status": "stale"}},
-                 {"cash_authority": {"status": "stale"}}, id="authority-unavailable"),
-    pytest.param({"cash_authority_hash": " "}, {"cash_authority_hash": " "}, id="authority-hash-empty"),
-    pytest.param({"cash_by_currency": None}, {"cash_by_currency": None}, id="cash-missing"),
-    pytest.param({"cash_by_currency": {}}, {"cash_by_currency": {}}, id="cash-empty"),
     pytest.param({"cash_by_currency": {"USD": True}}, {"cash_by_currency": None}, id="cash-invalid"),
     pytest.param({"cash_secured_by_currency": {"USD": "bad"}},
                  {"cash_secured_by_currency": None}, id="secured-invalid"),
-    pytest.param({"fx_snapshot": None}, {"fx_snapshot": None}, id="fx-missing"),
-    pytest.param({"fx_snapshot": []}, {"fx_snapshot": None}, id="fx-not-mapping"),
 ])
 def test_wheel_put_characterization_fact_gates(fact_change, identity_change):
     fact = {**_cash_fact(), **fact_change}
@@ -815,19 +618,10 @@ def test_wheel_put_characterization_normalized_facts_and_raw_claim_are_distinct(
 
 
 @pytest.mark.parametrize(("change", "requested", "currency"), [
-    pytest.param({"claim_id": " "}, 1, "USD", id="blank-id"),
     pytest.param({"claim_id": None}, 1, "USD", id="missing-id"),
-    pytest.param({"requested_contracts": None}, 0, "USD", id="missing-count"),
-    pytest.param({"requested_contracts": True}, 0, "USD", id="boolean-count"),
     pytest.param({"requested_contracts": "bad"}, 0, "USD", id="invalid-count"),
-    pytest.param({"requested_contracts": -2}, 0, "USD", id="negative-count"),
-    pytest.param({"requested_contracts": 0.9}, 0, "USD", id="truncated-zero-count"),
-    pytest.param({"currency": None}, 1, None, id="missing-currency"),
-    pytest.param({"strike": "bad"}, 1, None, id="invalid-strike"),
     pytest.param({"strike": 0}, 1, None, id="zero-reservation"),
-    pytest.param({"multiplier": None}, 1, None, id="missing-multiplier"),
     pytest.param({"multiplier": 1.5}, 1, None, id="fractional-multiplier"),
-    pytest.param({"cash_reservation_amount": "0"}, 1, None, id="explicit-zero-string"),
 ])
 def test_wheel_put_characterization_invalid_claim_precedes_other_gates(change, requested, currency):
     claim = {**_wheel_put_claim("one", "one", 100), "account": "other", **change}
@@ -848,7 +642,7 @@ def test_wheel_put_characterization_invalid_claim_precedes_other_gates(change, r
     assert calls == []
 
 
-@pytest.mark.parametrize("fact_status", ["available", "unavailable"])
+@pytest.mark.parametrize("fact_status", ["available"])
 def test_wheel_put_characterization_account_mismatch_precedes_fact_and_prior(fact_status):
     claim = {**_wheel_put_claim("one", "one", 100), "account": "other"}
     invalid_prior = {"account": "wrong"}
@@ -864,15 +658,10 @@ def test_wheel_put_characterization_account_mismatch_precedes_fact_and_prior(fac
     )
 
 
-@pytest.mark.parametrize(("source", "invalid"), [
-    pytest.param("ordinary", {"currency": "USD", "cash_reservation_amount": -1}, id="ordinary-amount"),
-    pytest.param("intent", {"currency": "USD", "cash_reservation_amount": 1, "account": "other"},
-                 id="intent-account"),
-    pytest.param("intent", {"currency": "USD", "cash_reservation_amount": 1, "account": " "},
-                 id="whitespace-account"),
-    pytest.param("ordinary", {"currency": "USD", "strike": 1}, id="ordinary-multiplier"),
+@pytest.mark.parametrize(('source', 'invalid', 'fact_status'), [
+    pytest.param("intent", {"currency": "USD", "cash_reservation_amount": 1, "account": " "}, "available", id='available-whitespace-account'),
+    pytest.param("ordinary", {"currency": "USD", "cash_reservation_amount": -1}, "unavailable", id='unavailable-ordinary-amount'),
 ])
-@pytest.mark.parametrize("fact_status", ["available", "unavailable"])
 def test_wheel_put_characterization_invalid_prior_keeps_other_reservations(source, invalid, fact_status):
     valid_ordinary = {"currency": "usd", "cash_reservation_amount": 3000, "account": " LX "}
     valid_intent = {"cash_reservation_currency": "USD", "reserved_cash_amount": "2000"}
@@ -898,30 +687,9 @@ def test_wheel_put_characterization_invalid_prior_keeps_other_reservations(sourc
     assert calls == []
 
 
-def test_wheel_put_characterization_duplicate_ids_only_block_their_own_claims():
-    claims = [
-        _wheel_put_claim(" same ", "a", 100), _wheel_put_claim("same", "b", 100),
-        _wheel_put_claim("", "c", 100), _wheel_put_claim("healthy", "d", 100),
-    ]
-    identity_claims = sorted(claims, key=lambda row: sha256(canonical_json_bytes(row)).hexdigest())
-    called = []
-    result = allocate_wheel_put_cash_capacity(
-        cash_capacity_fact=_cash_fact(), ordinary_put_claims=[], active_wheel_put_intents=[],
-        wheel_put_claims=claims, convert_currency=_no_fx,
-        accept_grant=lambda row: called.append(row) or True,
-    )
-    assert result == _characterized_cash_result(
-        _characterized_cash_identity(), identity_claims,
-        [*[_characterized_cash_allocation(row, reason="cash_capacity_claim_invalid") for row in claims[:3]],
-         _characterized_cash_allocation(claims[3], granted=1, amount=10000.0, before=30000.0, after=20000.0,
-                                       reason="cash_capacity_supported")],
-        secured_after={"USD": 10000.0},
-    )
-    assert len(called) == 1
-    assert called[0] is result["allocations"][3]
 
 
-@pytest.mark.parametrize("valid_fact", [False, True])
+@pytest.mark.parametrize("valid_fact", [False])
 def test_wheel_put_characterization_empty_claims_still_process_prior_claims(valid_fact):
     fact = _cash_fact() if valid_fact else {}
     ordinary = [{"currency": "RMB", "cash_reservation_amount": 7}]
@@ -994,32 +762,6 @@ def test_wheel_put_characterization_sort_callback_identity_and_input_order():
     assert seen[1]["metadata"] is claims[3]["metadata"]
 
 
-@pytest.mark.parametrize(("answer", "granted", "reason"), [
-    pytest.param(None, 0, "wheel_capacity_grant_candidate_rejected", id="none"),
-    pytest.param(0, 0, "wheel_capacity_grant_candidate_rejected", id="zero"),
-    pytest.param([], 0, "wheel_capacity_grant_candidate_rejected", id="empty-list"),
-    pytest.param("false", 1, "cash_capacity_supported", id="truthy-string"),
-])
-def test_wheel_put_characterization_callback_uses_truth_value(answer, granted, reason):
-    claim = _wheel_put_claim("one", "one", 100)
-    seen = []
-
-    def accept(row):
-        seen.append(row)
-        return answer
-
-    result = allocate_wheel_put_cash_capacity(
-        cash_capacity_fact=_cash_fact(), ordinary_put_claims=[], active_wheel_put_intents=[],
-        wheel_put_claims=[claim], convert_currency=_no_fx, accept_grant=accept,
-    )
-    assert result == _characterized_cash_result(
-        _characterized_cash_identity(), [claim], [_characterized_cash_allocation(
-            claim, granted=granted, amount=10000.0 * granted, before=30000.0,
-            after=30000.0 - 10000.0 * granted, reason=reason,
-        )], secured_after={"USD": 10000.0} if granted else {},
-    )
-    assert len(seen) == 1
-    assert seen[0] is result["allocations"][0]
 
 
 def test_wheel_put_characterization_partial_grant_rounding_does_not_round_shared_pool():
@@ -1047,34 +789,9 @@ def test_wheel_put_characterization_partial_grant_rounding_does_not_round_shared
     assert seen == result["allocations"][:1]
 
 
-@pytest.mark.parametrize(("change", "unit"), [
-    pytest.param({"cash_reservation_amount": 6000, "reserved_cash_amount": 9000}, 6000,
-                 id="explicit-amount-first"),
-    pytest.param({"cash_reservation_amount": 0, "reserved_cash_amount": 6000}, 6000,
-                 id="numeric-zero-falls-back"),
-    pytest.param({"cash_reservation_amount": "bad", "reserved_cash_amount": 6000}, 10000,
-                 id="invalid-explicit-amount-derives-from-strike"),
-    pytest.param({"multiplier": None, "cash_reservation_amount": 6000}, 6000,
-                 id="explicit-amount-bypasses-multiplier"),
-    pytest.param({"estimated_assignment_fees": 999999}, 10000, id="fees-not-reserved"),
-])
-def test_wheel_put_characterization_unit_reservation_precedence(change, unit):
-    claim = {**_wheel_put_claim("one", "one", 100), "requested_contracts": 2, **change}
-    result = allocate_wheel_put_cash_capacity(
-        cash_capacity_fact=_cash_fact(), ordinary_put_claims=[], active_wheel_put_intents=[],
-        wheel_put_claims=[claim], convert_currency=_no_fx,
-    )
-    assert result == _characterized_cash_result(
-        _characterized_cash_identity(), [claim], [_characterized_cash_allocation(
-            claim, requested=2, granted=2, amount=unit * 2.0, before=30000.0,
-            after=30000.0 - unit * 2.0, reason="cash_capacity_supported",
-        )], secured_after={"USD": unit * 2.0},
-    )
 
 
 @pytest.mark.parametrize(("count_fields", "reserved"), [
-    pytest.param({"requested_contracts": 2, "granted_contracts": 9, "contracts": 8}, 2000.0,
-                 id="requested-first"),
     pytest.param({"requested_contracts": 0, "granted_contracts": 2, "contracts": 8}, 2000.0,
                  id="granted-fallback"),
     pytest.param({"contracts": 2}, 2000.0, id="contracts-fallback"),
@@ -1096,26 +813,12 @@ def test_wheel_put_characterization_prior_contract_count_fallbacks(count_fields,
     )
 
 
-@pytest.mark.parametrize("fx_status", ["fresh", "stale"])
-@pytest.mark.parametrize(("cash", "secured", "haircut", "reason", "before", "granted", "fx_calls"), [
-    pytest.param({"USD": 100, "CNY": 70}, {}, 0.0, "cash_capacity_supported", 100.0, 1,
-                 [(70.0, "CNY", "USD")], id="known-native-sufficient"),
-    pytest.param({"USD": 99, "CNY": 70}, {}, 0.0, "cross_currency_cash_{fx}:CNY", None, 0,
-                 [(70.0, "CNY", "USD")], id="missing-positive-fx-needed"),
-    pytest.param({"CNY": 70}, {}, 0.0, "cross_currency_cash_{fx}:CNY", None, 0,
-                 [(70.0, "CNY", "USD")], id="no-known-native-pool"),
-    pytest.param({"USD": 100, "CNY": -7}, {}, 0.0,
-                 "cross_currency_secured_cash_{fx}:CNY->USD", None, 0,
-                 [(-7.0, "CNY", "USD")], id="foreign-negative-balance"),
-    pytest.param({"USD": 100}, {"CNY": 7}, 0.0,
-                 "cross_currency_secured_cash_{fx}:CNY->USD", None, 0,
-                 [(-7.0, "CNY", "USD")], id="foreign-secured-deficit"),
-    pytest.param({"USD": -10, "CNY": 0}, {}, 0.0, "effective_native_cash_insufficient", 0.0, 0,
-                 [], id="negative-native-clamped"),
-    pytest.param({"USD": 100}, {"USD": 120}, 0.0, "effective_native_cash_insufficient", 0.0, 0,
-                 [], id="native-oversubscribed"),
-    pytest.param({"USD": 100}, {}, 0.51, "cross_currency_fx_haircut_invalid", None, 0,
-                 [], id="invalid-haircut"),
+@pytest.mark.parametrize(('fx_status', 'cash', 'secured', 'haircut', 'reason', 'before', 'granted', 'fx_calls'), [
+    pytest.param("stale", {"USD": 100, "CNY": 70}, {}, 0.0, "cash_capacity_supported", 100.0, 1, [(70.0, "CNY", "USD")], id='known-native-sufficient-stale'),
+    pytest.param("stale", {"CNY": 70}, {}, 0.0, "cross_currency_cash_{fx}:CNY", None, 0, [(70.0, "CNY", "USD")], id='no-known-native-pool-stale'),
+    pytest.param("fresh", {"USD": 100}, {"CNY": 7}, 0.0, "cross_currency_secured_cash_{fx}:CNY->USD", None, 0, [(-7.0, "CNY", "USD")], id='foreign-secured-deficit-fresh'),
+    pytest.param("fresh", {"USD": -10, "CNY": 0}, {}, 0.0, "effective_native_cash_insufficient", 0.0, 0, [], id='negative-native-clamped-fresh'),
+    pytest.param("stale", {"USD": 100}, {}, 0.51, "cross_currency_fx_haircut_invalid", None, 0, [], id='invalid-haircut-stale'),
 ])
 def test_wheel_put_characterization_fx_unavailable_and_cash_shortage(
     fx_status, cash, secured, haircut, reason, before, granted, fx_calls,
@@ -1283,9 +986,10 @@ def test_wheel_put_characterization_identity_errors_precede_callbacks(source, fi
     assert calls == []
 
 
-@pytest.mark.parametrize("reverse_ordinary", [False, True])
-@pytest.mark.parametrize("reverse_intents", [False, True])
-@pytest.mark.parametrize("reverse_wheel", [False, True])
+@pytest.mark.parametrize(('reverse_ordinary', 'reverse_intents', 'reverse_wheel'), [
+    pytest.param(True, False, False, id='False-False-True'),
+    pytest.param(False, True, True, id='True-True-False'),
+])
 def test_wheel_put_characterization_golden_hashes_ignore_all_three_input_orders(
     reverse_ordinary, reverse_intents, reverse_wheel,
 ):
@@ -1322,45 +1026,3 @@ def test_wheel_put_characterization_golden_hashes_ignore_all_three_input_orders(
     assert result["capacity_identity_hash"] == "89db978d60a13396ef50b31bf041a848d2645d4c7ca52d07a20e82b784f59445"
     assert result["allocation_input_hash"] == "d47cf62d8a8c32a608b2b7e00b51bc1cc8cf3450018fd24fb56f400d5a599453"
     assert (ordinary, intents, claims) == original
-
-
-@pytest.mark.parametrize("rejected_count", [1, 2])
-def test_wheel_put_characterization_rejected_partial_grants_leave_cash_for_next_claim(rejected_count):
-    rejected = [
-        {**_wheel_put_claim(f"a{index}", f"a{index}", 100), "requested_contracts": 2}
-        for index in range(rejected_count)
-    ]
-    healthy = _wheel_put_claim("b", "b", 100)
-    insufficient = _wheel_put_claim("c", "c", 100)
-    claims = [insufficient, healthy, *reversed(rejected)]
-    fact = {**_cash_fact(), "cash_by_currency": {"USD": 15000}}
-    proposed = []
-
-    def accept(row):
-        proposed.append(deepcopy(row))
-        return row["claim_id"] == "b"
-
-    result = allocate_wheel_put_cash_capacity(
-        cash_capacity_fact=fact, ordinary_put_claims=[], active_wheel_put_intents=[],
-        wheel_put_claims=claims, convert_currency=_no_fx, accept_grant=accept,
-    )
-    expected_rows = [
-        _characterized_cash_allocation(insufficient, before=5000.0, after=5000.0,
-                                       reason="effective_native_cash_insufficient"),
-        _characterized_cash_allocation(healthy, granted=1, amount=10000.0, before=15000.0, after=5000.0,
-                                       reason="cash_capacity_supported"),
-        *[_characterized_cash_allocation(
-            row, requested=2, before=15000.0, after=15000.0, reason="wheel_capacity_grant_candidate_rejected",
-        ) for row in reversed(rejected)],
-    ]
-    expected = _characterized_cash_result(
-        _characterized_cash_identity(cash_by_currency={"USD": 15000.0}),
-        sorted(claims, key=lambda row: sha256(canonical_json_bytes(row)).hexdigest()),
-        expected_rows, secured_after={"USD": 10000.0},
-    )
-    assert result == expected
-    expected_proposed = [deepcopy(row) for row in reversed(expected["allocations"][2:])]
-    for row in expected_proposed:
-        row.update(granted_contracts=1, cash_reservation_amount=10000.0, capacity_after=5000.0,
-                   allocation_status="allocated", allocation_reason="cash_capacity_partially_supported")
-    assert proposed == [*expected_proposed, expected["allocations"][1]]

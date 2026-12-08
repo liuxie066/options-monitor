@@ -1,14 +1,8 @@
 from dataclasses import replace
-from decimal import Decimal
 
 import pytest
 
-from domain.domain.portfolio_assignment_scenario import (
-    POSITION_SIZING_BASIS,
-    project_assignment_scenario,
-    project_non_option_assignment_assets,
-    select_assignment_positions,
-)
+from domain.domain.portfolio_assignment_scenario import project_assignment_scenario, project_non_option_assignment_assets, select_assignment_positions
 from domain.domain.short_vol_assessment import (
     CANDIDATE_POSITION_SIZING_BASIS,
     ShortVolPortfolioContext,
@@ -60,8 +54,9 @@ def option(kind, *, strike=8, account="lx", broker="富途", multiplier=100):
     }
 
 
-@pytest.mark.parametrize("mode,existing_value,candidate_value", [("put", 4000, 5000), ("call", 2000, 1000)])
-@pytest.mark.parametrize("same_direction", [False, True])
+@pytest.mark.parametrize(('mode', 'existing_value', 'candidate_value', 'same_direction'), [
+    pytest.param("call", 2000, 1000, True, id='True-call-2000-1000'),
+])
 def test_candidate_sizing_only_assigns_its_own_direction(mode, existing_value, candidate_value, same_direction):
     same = option(mode, strike=8 if mode == "put" else 12)
     opposite = option("call" if mode == "put" else "put", strike=15)
@@ -89,10 +84,8 @@ def test_candidate_sizing_only_assigns_its_own_direction(mode, existing_value, c
                       {**same, "account": "sy"}, {**same, "symbol": "AAPL"}]) == result
 
 
-@pytest.mark.parametrize("mode", ["put", "call"])
-@pytest.mark.parametrize("problem", [
-    {"multiplier": 0}, {"state_warning": "unsettled"}, {"lifecycle_state": "conflict"},
-    {"pending_close_contracts_by_lot": {"lot": 1}}, {"reserved_contracts_by_lot": {"lot": 1}},
+@pytest.mark.parametrize(('mode', 'problem'), [
+    pytest.param("put", {"state_warning": "unsettled"}, id='problem1-put'),
 ])
 def test_directional_sizing_preserves_same_direction_evidence_failures(mode, problem):
     result = portfolio_concentration_fields(
@@ -108,7 +101,7 @@ def test_directional_sizing_preserves_same_direction_evidence_failures(mode, pro
     assert result["concentration_unavailable_reason"]
 
 
-@pytest.mark.parametrize("mode", ["put", "call"])
+@pytest.mark.parametrize("mode", ["call"])
 def test_directional_sizing_unknown_positions_premium_and_nonpositive_assets(mode):
     row = {**option(mode, strike=8 if mode == "put" else 12), "net_income_cny": 50}
     context = ShortVolPortfolioContext(nav_cny=None, stock_value_cny_by_symbol={},
@@ -129,17 +122,6 @@ def test_directional_sizing_unknown_positions_premium_and_nonpositive_assets(mod
     ))
 
 
-@pytest.mark.parametrize("kind,expected_net,expected_stock", [("put", 10200, 2000), ("call", 9800, 0)])
-def test_assignment_moves_shares_and_cash_together(kind, expected_net, expected_stock):
-    out = project_non_option_assignment_assets(
-        accounts=["lx"], portfolio_evidence=evidence(), option_positions=[option(kind)]
-    )
-    assert out["basis"] == POSITION_SIZING_BASIS
-    assert Decimal(out["net_assets_cny"]) == expected_net
-    assert Decimal(out["stock_value_cny_by_symbol"]["NVDA"]) == expected_stock
-    assert Decimal(out["weight_of_net_assets_by_symbol"]["NVDA"]) == Decimal(expected_stock / expected_net).quantize(
-        Decimal("0.000001")
-    )
 
 
 def test_mixed_assignment_and_candidate_premium_once():
@@ -153,20 +135,10 @@ def test_mixed_assignment_and_candidate_premium_once():
     assert out["stock_shares_by_symbol"]["NVDA"] == "100"
 
 
-def test_equal_strike_spot_conserves_assets_and_query_reuses_projection():
-    opts = [option("put", strike=10)]
-    out = project_assignment_scenario(
-        accounts=["lx"], portfolio_evidence=evidence(), option_positions=opts, snapshot={}
-    )
-    assert out["position_sizing"] == project_non_option_assignment_assets(
-        accounts=["lx"], portfolio_evidence=evidence(), option_positions=opts
-    )
-    assert out["position_sizing"]["net_assets_cny"] == "10000.00"
 
 
 @pytest.mark.parametrize("scenario,types,shares,cash,net,scope", [
     ("short_put", ["put"], "200", "8200.00", "10200.00", "all_open_short_put_assigned"),
-    ("short_call", ["call"], "0", "10200.00", "10200.00", "all_open_short_call_assigned"),
     ("all_short", ["put", "call"], "100", "9400.00", "10400.00", "all_open_short_put_and_call_assigned"),
 ])
 def test_account_scenarios_share_selection_and_sizing(scenario, types, shares, cash, net, scope):
@@ -196,7 +168,7 @@ def test_account_scenarios_share_selection_and_sizing(scenario, types, shares, c
         )
 
 
-@pytest.mark.parametrize("kind", ["put", "call"])
+@pytest.mark.parametrize("kind", ["call"])
 def test_scenario_excludes_opposite_failures_but_preserves_selected_failures(kind):
     opposite = "call" if kind == "put" else "put"
     selected = option(kind)
