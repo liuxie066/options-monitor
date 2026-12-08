@@ -460,13 +460,18 @@ def qualify_assigned_stock_sell_observations(
                 conflict_targets.update(c["target_stock_lot_id"] for c in children)
         item["accepted_sale_conflict"] = bool(conflict_targets)
         item["accepted_sale_conflict_lot_ids"] = sorted(conflict_targets)
-        if instant is None or int(instant) > as_of_ms:
-            continue
-        instant = int(instant)
-        # Independent fills sharing one millisecond have no proven ordering.
-        # Include inventory just before and at that instant, including a batch
-        # first assigned there even if a confirmed fill also closes it there.
-        inventory = [*inventory_at(max(0, instant - 1)), *inventory_at(instant)]
+        if instant is None:
+            # Without a disposal time, neither assignment time nor current
+            # remaining shares can exclude a batch in the trusted scope.
+            inventory = current.get("assigned_stock_lots") or []
+        else:
+            instant = int(instant)
+            if instant > as_of_ms:
+                continue
+            # Independent fills sharing one millisecond have no proven ordering.
+            # Include inventory just before and at that instant, including a batch
+            # first assigned there even if a confirmed fill also closes it there.
+            inventory = [*inventory_at(max(0, instant - 1)), *inventory_at(instant)]
         # An explicitly invalidated currency is evidence, not a trusted scope
         # discriminator. Keep the original value for provenance/economic proof,
         # but never use it to prove a same-account/symbol sale affects no lot.
@@ -474,7 +479,8 @@ def qualify_assigned_stock_sell_observations(
         if "invalid:currency:instrument_mismatch" in (item.get("identity_errors") or []):
             scope["currency"] = None
         candidate_ids = {r["stock_lot_id"] for r in inventory
-            if (int(r.get("shares_remaining") or 0) > 0 or int(r.get("assigned_at_ms") or 0) == instant)
+            if (instant is None or int(r.get("shares_remaining") or 0) > 0
+                or int(r.get("assigned_at_ms") or 0) == instant)
             and all(not scope.get(k) or scope[k] == r.get(k) for k in ("account", "symbol", "currency"))
             and (not item.get("broker") or normalize_broker(item["broker"]) == normalize_broker(r.get("broker")))}
         # A revision conflicting with an accepted disposal is evidence against

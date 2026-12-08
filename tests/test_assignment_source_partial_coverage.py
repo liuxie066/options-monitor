@@ -91,6 +91,111 @@ def test_real_reader_projection_partial_scope_runtime_and_metric_coverage(tmp_pa
     assert all(p.read_bytes() == content for p, content in before.items())
 
 
+@pytest.mark.parametrize('occurred_at', [None, 'invalid-time'], ids=['missing-time', 'invalid-time'])
+@pytest.mark.parametrize('currency', ['USD', 'HKD'], ids=['consistent-currency', 'conflicting-currency'])
+def test_unknown_sell_time_currency_conflict_blocks_provisional_amounts(tmp_path, monkeypatch, occurred_at, currency):
+    runtime = tmp_path / 'runtime'
+    now = ms('2026-11-25T12:51:00')
+    cfg = {'accounts': ['lx', 'sy'], 'account_settings': {a: {
+        'account_type': 'futu', 'futu': {'account_id': 'test-' + a, 'host': '127.0.0.1', 'port': 11111},
+    } for a in ('lx', 'sy')}, 'trade_intake': {
+        'account_mapping': {'futu': {'test-lx': 'lx', 'test-sy': 'sy'}}}}
+    for account in cfg['accounts']:
+        state = runtime / f'output_shared/state/trade_intake/{account}/state.json'
+        state.parent.mkdir(parents=True)
+        state.write_text(json.dumps({'unresolved_deal_ids': {}, 'failed_deal_ids': {}}))
+    events = []
+    for name, broker, account, symbol, day in (
+        ('old', 'futu', 'lx', 'NVDA', '2026-11-01T12:00:00'),
+        ('closed', 'futu', 'lx', 'NVDA', '2026-11-15T12:00:00'),
+        ('other-broker', 'longbridge', 'lx', 'NVDA', '2026-11-21T12:00:00'),
+        ('new', 'futu', 'lx', 'NVDA', '2026-11-20T12:00:00'),
+        ('other-symbol', 'futu', 'lx', 'FUTU', '2026-11-21T12:00:00'),
+        ('other-account', 'futu', 'sy', 'NVDA', '2026-11-21T12:00:00'),
+    ):
+        key = ContractKey.from_values(broker=broker, account=account, underlying_symbol=symbol,
+            option_type='put', strike=100, expiration_ymd='2026-12-18')
+        for kind in ('open', 'assignment'):
+            event = _event(name + '-' + kind, kind, time_ms=ms(day) - (kind == 'open'),
+                price=2 if kind == 'open' else 0, basis='actual',
+                target_lot_id=name + '-lot' if kind == 'assignment' else None,
+                raw={'stock_settlement': {'side': 'buy', 'shares': 100, 'price': 100, 'fees': 0,
+                    'fee_provenance': {'basis': 'actual', 'source': 'fixture'}}} if kind == 'assignment' else {})
+            events.append(api.trade_event_application_payload(
+                replace(event, contract_key=key, lot_id=name + '-lot' if kind == 'open' else None).to_dict()))
+    # A confirmed full disposal without an execution-key conflict must not
+    # exclude this batch when the unresolved fill has no usable economic time.
+    confirmed_sale = {
+        'stock_event_id': 'independent-confirmed-sale', 'event_type': 'sale',
+        'account': 'lx', 'broker': 'futu', 'symbol': 'NVDA', 'currency': 'USD', 'side': 'sell',
+        'target_stock_lot_id': 'assigned-stock-closed-assignment', 'shares': 100,
+        'price': 105, 'fees': 0, 'trade_time_ms': ms('2026-11-22T12:00:00'),
+        'fee_provenance': {'basis': 'actual', 'source': 'fixture'},
+    }
+    data = {'trade_events': events, 'account_assigned_stock_events': [confirmed_sale], 'diagnostics': []}
+    monkeypatch.setattr(report.ledger_api, 'read_assigned_stock_query_inputs', lambda repo: data)
+    db = runtime / 'output_shared/state/option_positions.sqlite3'
+    payload = _sell()
+    payload['currency'] = currency  # instrument_ref.currency remains independently USD
+    if occurred_at is None:
+        payload.pop('occurred_at_utc')
+    else:
+        payload['occurred_at_utc'] = occurred_at
+    inbox = str(db) + '.trade_intake_inbox.sqlite3'
+    _inbox(inbox, [(payload, 'unresolved')])
+    monkeypatch.setattr(report, 'assigned_stock_quote_is_usable', lambda *a, **kw: True)
+    monkeypatch.setattr(report, 'project_exchange_rate_snapshot', lambda *a, **kw: {'pairs': {
+        'USDCNY': {'display_eligible': True, 'quote_at_utc': '2026-11-25T04:50:00Z',
+                   'rate': '7', 'source': 'fixture'}}})
+
+    def forbidden(*a, **kw):
+        pytest.fail('must not fetch quotes or FX')
+
+    monkeypatch.setattr(report, 'current_exchange_rate_snapshot', forbidden)
+    before = {p: p.read_bytes() for p in runtime.rglob('*') if p.is_file()}
+    result = report.build_assignment_period_report(SimpleNamespace(path=db), {
+        'assignment_month': '2026-11', 'refresh_quotes': False,
+        'quote_snapshots': [{'symbol': s, 'spot': 105, 'quote_time_ms': now - 1000}
+                            for s in ('NVDA', 'FUTU')],
+    }, cfg=cfg, repo_base=lambda: tmp_path, quote_state_base_dir=runtime,
+        refresh_assigned_stock_quotes=forbidden, now_ms=lambda: now)
+    assert all(p.read_bytes() == content for p, content in before.items())
+    assert len(result['unresolved_stock_sales']) == 1
+    assert result['unresolved_stock_sales'][0]['trade_time_ms'] is None
+    lots = {r['source_assignment_event_id']: r for r in result['rows']}
+    assert len(lots) == 6
+    observed = report.read_stock_sell_observations(
+        inbox, futu_account_mapping={'test-lx': 'lx', 'test-sy': 'sy'}, accounts=cfg['accounts'],
+    )['observations']
+    qualified = api.qualify_assigned_stock_sell_observations(data, observed, as_of_ms=now)[0]
+    assert qualified['currency'] == currency
+    assert not qualified['accepted_sale_conflict']
+    assert qualified['accepted_sale_conflict_lot_ids'] == []
+    assert set(qualified['candidate_stock_lot_ids']) == {
+        lots[name + '-assignment']['stock_lot_id'] for name in ('old', 'new', 'closed')}
+    affected_ids = []
+    for name in ('old', 'new', 'closed'):
+        row = lots[name + '-assignment']
+        affected_ids.append(row['stock_lot_id'])
+        assert row['book_shares_remaining'] == (0 if name == 'closed' else 100)
+        assert row['book_shares_sold'] == (100 if name == 'closed' else 0)
+        assert (row['quantity_status'], row['provisional'], row['stock_unrealized_pnl']) == ('pending', None, None)
+        assert row['valuation_basis'] == 'unavailable'
+        assert all(row[key] is None for key in (
+            'shares_remaining', 'shares_sold', 'stock_realized_pnl'))
+        assert all(value is None for value in row['confirmed'].values())
+    for name in ('other-symbol', 'other-account', 'other-broker'):
+        row = lots[name + '-assignment']
+        assert row['quantity_status'] == 'ledger_only'
+        assert row['provisional']['shares_remaining'] == 100
+        assert row['stock_unrealized_pnl'] == '500'
+    summary = result['summary']['by_currency']['USD']['stock_unrealized_pnl']
+    assert summary['value'] == '1500.00' and summary['coverage'] == 'partial'
+    assert set(summary['omitted_lot_ids']) == set(affected_ids)
+    assert not set(affected_ids).intersection(summary['included_lot_ids'])
+    assert result['summary']['cny_estimate']['metrics']['stock_unrealized_pnl']['value'] == '10500.00'
+
+
 def test_two_frozen_observation_instants_do_not_mix_assignment_cohorts():
     # Synthetic temporal fixture only: no prices/account evidence are replayed.
     events = []
