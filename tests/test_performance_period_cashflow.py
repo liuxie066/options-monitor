@@ -430,3 +430,59 @@ def test_epoch_zero_window_preserves_cash_selection_and_weighted_entry():
     result = reduce_option_performance(project_trade_events(events), period=period, accounts=("lx",))
     assert result.bundle["period_option_net_cashflow"] == metric
     assert result.cashflow_facts == facts
+
+
+@pytest.mark.parametrize("close_type,side,option_type", [
+    ("assignment", "short", "put"), ("exercise", "long", "call"),
+    (" Assignment ", "short", "put"), ("EXERCISE", "long", "call"),
+])
+@pytest.mark.parametrize("price", [0, 100])
+def test_physical_close_aliases_preserve_fees_and_exclude_stock(close_type, side, option_type, price):
+    events = [
+        _event(at=T0-DAY, side=side, option_type=option_type),
+        _event("end", "close", T0, side=side, option_type=option_type, price=price, fee=1,
+               raw={"close_type": close_type, "stock_settlement": {
+                   "shares": 100, "price": 100, "side": "buy", "currency": "CNY", "fees": 99,
+                   "fee_provenance": {"basis": "actual", "amount": 99, "source": "fixture"},
+               }}),
+    ]
+    metric, facts = _reduce(events)
+    missing = ("physical_settlement_option_cash_invalid",) if price else ()
+    status = "partial" if price else "observed"
+    native = metric["by_currency"]["CNY"]
+    assert native["gross"] == {"amount": None if price else 0, "status": status, "missing": missing}
+    assert native["fees"] == {"amount": -1, "status": "observed", "missing": ()}
+    expected = {"amount": None if price else -1, "status": status, "missing": missing}
+    assert native["total"] == expected
+    assert metric["cny_total"] == {"currency": "CNY", **expected}
+    assert metric["status"] == status and metric["missing"] == missing
+    assert {fact["fact_kind"] for fact in facts} == {"option_trade_cash_gross", "option_fee_cash"}
+
+
+@pytest.mark.parametrize("side,close_type,expected", [
+    ("short", "buy_to_close", -201), ("long", "sell_to_close", 199), ("short", None, -201),
+])
+def test_ordinary_nonzero_close_cash_is_observed(side, close_type, expected):
+    metric, _ = _reduce([
+        _event(at=T0-DAY, side=side),
+        _event("end", "close", T0, side=side, price=2, fee=1, raw={"close_type": close_type}),
+    ])
+    assert metric["status"] == "observed"
+    assert _total(metric) == expected
+
+
+def test_open_with_terminal_alias_keeps_nonzero_premium():
+    metric, _ = _reduce([_event(price=2, raw={"close_type": "assignment"})])
+    assert metric["status"] == "observed"
+    assert _total(metric) == 200
+
+
+@pytest.mark.parametrize("kind,side", [("assignment", "short"), ("exercise", "long"), ("expire_close", "short")])
+def test_explicit_terminal_type_rejects_nonzero_cash_despite_conflicting_alias(kind, side):
+    metric, _ = _reduce([
+        _event(at=T0-DAY, side=side),
+        _event("end", kind, T0, side=side, price=100, raw={"close_type": "buy_to_close"}),
+    ])
+    assert metric["status"] == "partial"
+    assert _total(metric) is None
+    assert metric["missing"] == ("physical_settlement_option_cash_invalid",)
