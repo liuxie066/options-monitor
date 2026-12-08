@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import re
 import shlex
+import shutil
 import signal
 import subprocess
 import time
@@ -1008,9 +1009,10 @@ def _delivery_command(config, folder, deadline, argv, *, cwd=None):
     entry = {"argv": argv, "started_at": timestamp()}
     env = None
     if cwd is not None and argv and argv[0] == config.get("verification_python"):
+        env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1"}
         pythonpath = worktree_pythonpath(cwd)
         if pythonpath:
-            env = {**os.environ, "PYTHONPATH": pythonpath}
+            env["PYTHONPATH"] = pythonpath
     try:
         output = run(argv, cwd=cwd, timeout=min(120, remaining), env=env)
         entry.update({"exit_code": 0, "output": output})
@@ -1023,7 +1025,7 @@ def _delivery_command(config, folder, deadline, argv, *, cwd=None):
             log.write(json.dumps(entry, ensure_ascii=False) + "\n")
 
 
-def _delivery_content(root, config, task, tree):
+def _delivery_content(root, config, task, tree, *, check_dependencies=True):
     manifest_path = Path(task.get("approved_content_manifest", ""))
     folder = root / "repairs" / task["id"]
     if not manifest_path.is_file() or not manifest_path.resolve().is_relative_to(folder.resolve()):
@@ -1059,7 +1061,8 @@ def _delivery_content(root, config, task, tree):
         raise ValueError("version or release changes require a separate human delivery")
     if git(config, tree, "branch", "--show-current") != task["branch"]:
         raise ValueError("repair branch identity changed")
-    dependency_inputs_match(config, root, task["base_sha"])
+    if check_dependencies:
+        dependency_inputs_match(config, root, task["base_sha"])
     return files
 
 
@@ -1131,7 +1134,82 @@ def _abort_rebase_if_active(config, tree):
         subprocess.run([config["git"], "-C", str(tree), "rebase", "--abort"], capture_output=True, text=True, timeout=60)
 
 
-def _rebase_repair_branch(root, config, run_dir, deadline, record, task, tree, execute, *, ownership=None):
+def _safe_test_file(tree, name):
+    path = Path(name)
+    if (not name or path.is_absolute() or ".." in path.parts or ".git" in path.parts or str(path) in {".", ""}
+            or path.suffix != ".py" or (path.parts[0] != "tests" and not path.name.startswith("test_"))):
+        raise ValueError("baseline re-verification must use scoped Python test paths")
+    source = tree / path
+    if (not source.is_file() or tree.is_symlink()
+            or any((tree / Path(*path.parts[:index])).is_symlink() for index in range(1, len(path.parts) + 1))
+            or not source.resolve().is_relative_to(tree.resolve())):
+        raise ValueError("baseline re-verification test path must be a regular file inside the worktree")
+    return path
+
+
+def _copy_rebased_test_files(tree, baseline_tree, test_paths):
+    if not test_paths:
+        raise ValueError("baseline re-verification requires recorded reproduction test_paths")
+    expanded = set()
+    for name in test_paths:
+        path = _safe_test_file(tree, name)
+        expanded.add(str(path))
+        for parent in path.parents:
+            conftest = parent / "conftest.py"
+            if (tree / conftest).is_file():
+                expanded.add(str(conftest))
+    for name in sorted(expanded):
+        path = Path(name)
+        if name == "conftest.py":
+            source = tree / path
+            if source.is_symlink() or not source.is_file():
+                raise ValueError("baseline re-verification fixtures cannot be symlinks")
+        else:
+            _safe_test_file(tree, name)
+            source = tree / path
+        destination = baseline_tree / path
+        if (baseline_tree.is_symlink()
+                or any((baseline_tree / Path(*path.parts[:index])).is_symlink() for index in range(1, len(path.parts) + 1))):
+            raise ValueError("baseline re-verification cannot traverse symlinks")
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        if not destination.resolve().is_relative_to(baseline_tree.resolve()):
+            raise ValueError("baseline re-verification target escapes baseline worktree")
+        shutil.copyfile(source, destination)
+        if _file_digest(destination) != _file_digest(source):
+            raise ValueError("copied baseline test file does not match rebased worktree")
+
+
+def _verify_rebased_baseline(root, config, stage, deadline, task, tree, new_base):
+    """Run the rebased test suite on an isolated new_base worktree to prove baseline continuity."""
+    lane = task_lane(task)
+    baseline_tree = stage / "baseline-worktree"
+    stage.mkdir(parents=True, exist_ok=True)
+    run([config["git"], "--git-dir", str(root / "repository.git"), "worktree", "add", "--detach",
+         str(baseline_tree), new_base], timeout=_git_timeout(config))
+    try:
+        _copy_rebased_test_files(tree, baseline_tree, task.get("reproduction", {}).get("test_paths") or [])
+        remaining = deadline - time.monotonic()
+        if remaining < 5:
+            raise TimeoutError("repair budget exhausted before reverifying baseline on current main")
+        baseline = verify_tests(config, baseline_tree, stage / "baseline", task["reproduction"]["selectors"], remaining)
+        if lane == REFACTOR_LANE:
+            if baseline["exit_code"] != 0 or baseline["failures"] or baseline["errors"] or baseline["skipped"] or not baseline["cases"]:
+                raise ValueError("rebased characterization tests must pass on current main")
+            return baseline, measure_refactor_target(baseline_tree, task["refactor_target"])
+        if baseline["exit_code"] != 1 or baseline["errors"] or not baseline["failures"] or baseline["skipped"]:
+            raise ValueError("rebased baseline did not demonstrate a failure on current main")
+        return baseline, None
+    finally:
+        subprocess.run([config["git"], "--git-dir", str(root / "repository.git"), "worktree", "remove", "--force",
+                        str(baseline_tree)], capture_output=True, text=True, timeout=60)
+        if baseline_tree.exists():
+            shutil.rmtree(baseline_tree, ignore_errors=True)
+        subprocess.run([config["git"], "--git-dir", str(root / "repository.git"), "worktree", "prune"],
+                       capture_output=True, text=True, timeout=60)
+
+
+def _rebase_repair_branch(root, config, run_dir, deadline, record, task, tree, execute, *, ownership=None,
+                          reverify_baseline=False):
     """Replay the single approved repair commit onto current main, reverify it and update the PR branch.
 
     Only host-derived artifacts may conflict; they are regenerated. Any other conflict aborts and
@@ -1152,6 +1230,10 @@ def _rebase_repair_branch(root, config, run_dir, deadline, record, task, tree, e
     dependency_inputs_match(config, root, new_base)
     touched_worktree = False
     pushed_remote = False
+    new_baseline = None
+    complexity_before = None
+    complexity_after = None
+    new_test_hashes = None
     try:
         touched_worktree = True
         try:
@@ -1175,25 +1257,47 @@ def _rebase_repair_branch(root, config, run_dir, deadline, record, task, tree, e
         new_head = git(config, tree, "rev-parse", "HEAD")
         if git(config, tree, "rev-parse", "HEAD^") != new_base or git(config, tree, "status", "--porcelain"):
             raise ValueError("rebased repair branch is not one clean commit on current main")
-        stage = record.parent / ("rebase-" + datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ"))
-        complexity_after = None
-        if lane == DOCS_LANE:
-            fixed = verify_docs(config, tree, stage / "fixed", deadline)
-        else:
-            remaining = deadline - time.monotonic()
-            if remaining < 5:
-                raise TimeoutError("repair budget exhausted before reverifying rebased branch")
-            fixed = verify_tests(config, tree, stage / "fixed", task["reproduction"]["selectors"], remaining)
-            if lane == REFACTOR_LANE:
-                validate_equivalence_pair(task["baseline"], fixed)
-                complexity_after = measure_refactor_target(tree, task["refactor_target"])
-                validate_complexity_drop(task["complexity_before"], complexity_after)
-            else:
-                validate_test_pair(task["baseline"], fixed)
+        dependency_inputs_match(config, root, new_head)
         files = _content_files(config, tree, base_sha=new_base)
         check_scope(files, effective_scope(task))
         if lane == DOCS_LANE and not all(str(path).endswith(DOC_SUFFIXES) for path in files):
             raise ValueError("docs lane rebase may only modify markdown files")
+        stage = record.parent / ("rebase-" + datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ"))
+        if lane == DOCS_LANE:
+            fixed = verify_docs(config, tree, stage / "fixed", deadline)
+        else:
+            if reverify_baseline:
+                new_baseline, complexity_before = _verify_rebased_baseline(
+                    root, config, stage, deadline, task, tree, new_base
+                )
+            remaining = deadline - time.monotonic()
+            if remaining < 5:
+                raise TimeoutError("repair budget exhausted before reverifying rebased branch")
+            fixed = verify_tests(config, tree, stage / "fixed", task["reproduction"]["selectors"], remaining)
+            active_baseline = new_baseline if new_baseline is not None else task["baseline"]
+            active_complexity_before = complexity_before if complexity_before is not None else task.get("complexity_before")
+            if lane == REFACTOR_LANE:
+                validate_equivalence_pair(active_baseline, fixed)
+                if new_baseline is not None:
+                    validate_equivalence_pair(task["baseline"], fixed)
+                complexity_after = measure_refactor_target(tree, task["refactor_target"])
+                validate_complexity_drop(active_complexity_before, complexity_after)
+            else:
+                validate_test_pair(active_baseline, fixed)
+                if new_baseline is not None:
+                    validate_test_pair(task["baseline"], fixed)
+            new_test_hashes = file_hashes(tree, task["reproduction"]["test_paths"])
+        if reverify_baseline:
+            python = config["verification_python"]
+            execute(python, "scripts/guardrails_check.py", "--check-doc-wording", "--check-runtime-config-tracking",
+                    "--check-sensitive-artifacts", "--check-public-surface", "--public-surface-base", new_base)
+            paths = [name for name in files if name.endswith(".py") and (tree / name).is_file()]
+            if paths:
+                execute(python, "-m", "ruff", "check", "--no-cache", *paths)
+            if lane != DOCS_LANE:
+                execute(python, "scripts/generate_dependency_graph.py", "--check")
+        if git(config, tree, "status", "--porcelain"):
+            raise ValueError("rebased worktree became dirty during verification")
         owned_changed = sorted(name for name in files if name not in DERIVED_ARTIFACTS
                                and files[name] != task.get("verified_content", {}).get(name))
         try:
@@ -1218,15 +1322,24 @@ def _rebase_repair_branch(root, config, run_dir, deadline, record, task, tree, e
     manifest_old = Path(task["approved_content_manifest"])
     manifest = json.loads(manifest_old.read_text())
     manifest.update({"base_sha": new_base, "files": files, "verification": fixed})
+    if reverify_baseline:
+        manifest.update({"baseline_reverified": True, "migrated_from_base_sha": old_base})
     manifest_new = record.parent / f"approved-content-{new_head[:12]}.json"
     save(manifest_new, manifest)
     task.setdefault("rebases", []).append({"from_base_sha": old_base, "to_base_sha": new_base, "from_head": old_head,
                                            "to_head": new_head, "owned_content_changed": owned_changed,
+                                           "reverified_baseline": reverify_baseline,
                                            "verification": str(stage), "run_dir": str(run_dir), "rebased_at": timestamp()})
     task.update({"base_sha": new_base, "fixed_verification": fixed, "verified_content": files,
                  "approved_content_manifest": str(manifest_new)})
+    if new_baseline is not None:
+        task["baseline"] = new_baseline
+    if complexity_before is not None:
+        task["complexity_before"] = complexity_before
     if complexity_after is not None:
         task["complexity_after"] = complexity_after
+    if new_test_hashes is not None:
+        task["test_hashes"] = new_test_hashes
     delivery.update({"head": new_head, "rebased_at": timestamp()})
     save(record, task)
     return new_head
@@ -1283,10 +1396,24 @@ def _deliver_one(root, config, run_dir, deadline, record, task, approved_head):
             delivery.setdefault("ci_failure", {"head": delivery["head"], "checks": result["ci_checks"], "observed_at": timestamp()})
         return False
     try:
-        files = _delivery_content(root, config, task, tree)
+        files = _delivery_content(root, config, task, tree, check_dependencies=False)
+        stale_dependency_base = False
+        stale_dependency_error = None
+        try:
+            dependency_inputs_match(config, root, task["base_sha"])
+        except ValueError as exc:
+            if "dependency inputs changed" not in str(exc):
+                raise
+            stale_dependency_base = True
+            stale_dependency_error = exc
         head = git(config, tree, "rev-parse", "HEAD")
         kind = LANE_COMMIT_TYPES[task_lane(task)]
         subject = f"{kind}(code-health): repair {task['id']}"
+        if stale_dependency_base and (
+            not delivery.get("pr_url") or not delivery.get("head")
+            or head == task["base_sha"] or approved_head == head
+        ):
+            raise stale_dependency_error
         if head == task["base_sha"]:
             ownership()
             execute(config["git"], "add", "--", *files)
@@ -1307,7 +1434,7 @@ def _deliver_one(root, config, run_dir, deadline, record, task, approved_head):
             raise ValueError("delivery HEAD is not this task's single approved repair commit")
         if delivery.get("head", head) != head or git(config, tree, "status", "--porcelain"):
             raise ValueError("delivery commit or worktree changed")
-        _delivery_content(root, config, task, tree)
+        _delivery_content(root, config, task, tree, check_dependencies=not stale_dependency_base)
         delivery.update({"head": head, "run_dir": str(run_dir)})
         save(record, task)
         if delivery.get("pr_url"):
@@ -1356,10 +1483,17 @@ def _deliver_one(root, config, run_dir, deadline, record, task, approved_head):
         result["merge_approval_required"] = pr["state"] == "OPEN" and approved_head != head
         if pr["state"] == "CLOSED":
             raise ValueError("repair PR was closed without a merge; human decision required")
-        if pr["state"] == "OPEN" and pr.get("mergeStateStatus") in REBASE_STATES and approved_head != head:
+        if pr["state"] == "OPEN" and approved_head != head and (
+            stale_dependency_base or pr.get("mergeStateStatus") in REBASE_STATES
+        ):
             # Strict branch protection only merges current heads; refresh the published branch onto main.
-            new_head = _rebase_repair_branch(root, config, run_dir, deadline, record, task, tree, execute, ownership=ownership)
+            new_head = _rebase_repair_branch(
+                root, config, run_dir, deadline, record, task, tree, execute,
+                ownership=ownership, reverify_baseline=stale_dependency_base,
+            )
             if new_head is None:
+                if stale_dependency_base:
+                    raise stale_dependency_error
                 result.update({"status": "pending",
                                "reason": "GitHub still reports an outdated merge state while local main matches base_sha; waiting for GitHub to refresh"})
                 return result
@@ -1367,6 +1501,8 @@ def _deliver_one(root, config, run_dir, deadline, record, task, approved_head):
             result.update({"status": "rebased", "rebased_from": head,
                            "reason": "repair branch rebased onto current main and reverified; awaiting CI and independent PR review"})
             return result
+        if stale_dependency_base:
+            raise stale_dependency_error
         if pr["state"] != "MERGED":
             if not ci_passed(pr):
                 return result

@@ -1954,3 +1954,388 @@ def test_review_findings_hardening_core_paths_docs_scope_refactor_ast_and_only_p
     out = repair.deliver_repairs(tmp_path, {"git": "git"}, tmp_path / "run", time.monotonic() + 60,
                                  authorized=True, only_published_prs=True)
     assert out["processed"] == []
+
+
+def _stale_dependency_pr_fixture(tmp_path, monkeypatch, *, lane="bugfix", repair_touches_pyproject=False):
+    monkeypatch.setattr(repair, "sandbox_command", lambda config, tree, stage, argv: argv)
+    source = tmp_path / "source"
+    (source / "src").mkdir(parents=True)
+    (source / "tests").mkdir(parents=True)
+    (source / "docs").mkdir(parents=True)
+    (source / "scripts").mkdir(parents=True)
+    (source / "pyproject.toml").write_text('[build-system]\nrequires = ["setuptools>=77"]\n')
+    if lane == "refactor":
+        (source / "src/example.py").write_text(
+            "def add(a, b):\n"
+            "    if a == 0:\n        return b\n"
+            "    if b == 0:\n        return a\n"
+            "    if a < 0:\n        return a + b\n"
+            "    if b < 0:\n        return a + b\n"
+            "    return a + b\n"
+        )
+    else:
+        (source / "src/example.py").write_text("def add(a, b):\n    return a - b\n")
+    (source / "docs/DEPENDENCY_GRAPH.md").write_text("graph-v1\n")
+    (source / "docs/dependency_graph.mmd").write_text("mmd-v1\n")
+    (source / "scripts/generate_dependency_graph.py").write_text(
+        "import sys\n"
+        "from pathlib import Path\n"
+        "if '--check' in sys.argv:\n"
+        "    raise SystemExit(0)\n"
+        "Path('docs/DEPENDENCY_GRAPH.md').write_text('graph-rebased\\n')\n"
+        "Path('docs/dependency_graph.mmd').write_text('mmd-rebased\\n')\n"
+    )
+    (source / "scripts/guardrails_check.py").write_text("raise SystemExit(0)\n")
+    git(source, "init", "-q", "-b", "main")
+    git(source, "add", ".")
+    git(source, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "old base")
+    old_base = git(source, "rev-parse", "HEAD")
+
+    root = tmp_path / "state"
+    root.mkdir()
+    subprocess.run(["git", "clone", "--mirror", "-q", str(source), str(root / "repository.git")], check=True)
+    run = root / "run"
+    (run / "work").mkdir(parents=True)
+    (run / "work/probe.log").write_text("fail\n")
+    item = {**finding(), "commit": old_base}
+    if repair_touches_pyproject:
+        item["fix_scope"] = [*item["fix_scope"], "constraints/extra.txt"]
+    task_id = repair.persist_findings(root, run, {"confirmed_findings": [item]}, old_base)[0]
+    record = root / "repairs" / task_id / "task.json"
+    task = json.loads(record.read_text())
+    tree = record.parent / "worktree"
+    branch = f"codex/health-fix-{task_id}"
+    subprocess.run(["git", "--git-dir", str(root / "repository.git"), "worktree", "add", "-q", "-b", branch,
+                    str(tree), old_base], check=True)
+    git(tree, "config", "user.name", "Test")
+    git(tree, "config", "user.email", "test@example.invalid")
+    (tree / "src/example.py").write_text("def add(a, b):\n    return a + b\n")
+    (tree / "tests").mkdir(exist_ok=True)
+    (tree / "tests/test_example.py").write_text(
+        "from src.example import add\n\n\ndef test_add():\n    assert add(2, 1) == 3\n"
+    )
+    if repair_touches_pyproject:
+        (tree / "constraints").mkdir(exist_ok=True)
+        (tree / "constraints/extra.txt").write_text("pytest==9.0.0\n")
+    kind = repair.LANE_COMMIT_TYPES[lane]
+    git(tree, "add", ".")
+    git(tree, "commit", "-qm", f"{kind}(code-health): repair {task_id}")
+    old_head = git(tree, "rev-parse", "HEAD")
+
+    if lane == "refactor":
+        baseline = {"cases": [["tests.test_example", "test_add"]], "failures": 0, "errors": 0, "skipped": 0, "exit_code": 0}
+        fixed = dict(baseline)
+        extra = {
+            "lane": "refactor",
+            "refactor_target": {"path": "src/example.py", "symbol": "add"},
+            "complexity_before": {"path": "src/example.py", "symbol": "add", "target": 5, "functions": {"add": 5}},
+            "complexity_after": {"path": "src/example.py", "symbol": "add", "target": 1, "functions": {"add": 1}},
+        }
+    else:
+        baseline = {"cases": [["tests.test_example", "test_add"]], "failures": 1, "errors": 0, "skipped": 0, "exit_code": 1}
+        fixed = {**baseline, "failures": 0, "exit_code": 0}
+        extra = {}
+    files = repair._content_files({"git": "git"}, tree, base_sha=old_base)
+    manifest = record.parent / "approved-content.json"
+    task.update({
+        "status": "awaiting_delivery_authorization", "stage": "delivery", "worktree": str(tree), "branch": branch,
+        "baseline": baseline, "fixed_verification": fixed,
+        "reproduction": {"selectors": ["tests/test_example.py::test_add"], "test_paths": ["tests/test_example.py"]},
+        "test_hashes": repair.file_hashes(tree, ["tests/test_example.py"]),
+        "verified_content": files, "approved_content_manifest": str(manifest),
+        "independent_review": {"verdict": "approve", "findings": [], "third_party_service": False},
+        "delivery": {"head": old_head, "pr_url": "https://github.com/fixture/repo/pull/1397", "pr_number": 1397},
+        **extra,
+    })
+    repair.save(manifest, {"task_id": task_id, "base_sha": old_base, "branch": branch, "worktree": str(tree),
+                           "files": files, "verification": fixed})
+    repair.save(record, task)
+
+    # Advance main with a pyproject.toml change (like packaging cleanup) and pin verification_source_sha there.
+    (source / "pyproject.toml").write_text("[tool.ruff]\nline-length = 120\n")
+    (source / "docs/NOTE.md").write_text("newer main\n")
+    git(source, "add", ".")
+    git(source, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "new main deps")
+    new_main = git(source, "rev-parse", "HEAD")
+    subprocess.run(["git", "--git-dir", str(root / "repository.git"), "fetch", "-q", "origin",
+                    "+refs/heads/main:refs/heads/main"], check=True)
+
+    config = {
+        "git": "git", "gh": "github-client", "repository": "fixture/repo", "repository_url": str(source),
+        "verification_python": sys.executable, "verification_source_sha": new_main,
+        "sandbox_exec": "/usr/bin/sandbox-exec",
+    }
+    return source, root, config, run, record, tree, task_id, old_base, old_head, new_main, branch
+
+
+def test_stale_dependency_published_open_pr_migrates_and_reverifies_baseline_regardless_of_merge_state(tmp_path, monkeypatch):
+    source, root, config, run, record, tree, task_id, old_base, old_head, new_main, branch = (
+        _stale_dependency_pr_fixture(tmp_path, monkeypatch)
+    )
+    original_run = repair.run
+    seen_gates, pushed = [], []
+    pr_state = {"state": "OPEN", "mergeStateStatus": "UNKNOWN"}
+
+    def fake_run(argv, **kwargs):
+        if argv[0] == "github-client":
+            assert argv[1:3] == ["pr", "view"]
+            return json.dumps({
+                "number": 1397, "url": "https://github.com/fixture/repo/pull/1397",
+                "state": pr_state["state"], "headRefOid": old_head, "headRefName": branch,
+                "baseRefName": "main", "headRepository": {"nameWithOwner": "fixture/repo"},
+                "mergeCommit": None, "mergedAt": None, "statusCheckRollup": [],
+                "mergeable": "MERGEABLE", "mergeStateStatus": pr_state["mergeStateStatus"],
+            })
+        if argv[0] == sys.executable and len(argv) >= 3 and argv[1:3] == ["-m", "ruff"]:
+            seen_gates.append(argv)
+            return ""
+        if argv[0] == sys.executable and len(argv) >= 2 and argv[1] in {
+            "scripts/guardrails_check.py", "scripts/generate_dependency_graph.py"
+        }:
+            seen_gates.append(argv)
+            return original_run(argv, **kwargs)
+        if argv[0] == "git" and "push" in argv:
+            pushed.append(argv)
+            return ""
+        return original_run(argv, **kwargs)
+
+    monkeypatch.setattr(repair, "run", fake_run)
+    delivery = repair.deliver_repairs(root, config, run, time.monotonic() + 120, authorized=True, only_published_prs=True)
+    res = delivery["results"][0]
+    assert res["status"] == "rebased"
+    assert res["rebased_from"] == old_head
+    new_head = res["pr"]["head"]
+    assert new_head != old_head and git(tree, "rev-parse", "HEAD^") == new_main
+    assert pushed and f"--force-with-lease=refs/heads/{branch}:{old_head}" in pushed[0]
+    assert any("scripts/guardrails_check.py" in argv and "--public-surface-base" in argv and new_main in argv for argv in seen_gates)
+    assert any(argv[1:4] == ["-m", "ruff", "check"] for argv in seen_gates)
+    assert any("scripts/generate_dependency_graph.py" in argv and "--check" in argv for argv in seen_gates)
+
+    updated = json.loads(record.read_text())
+    assert updated["base_sha"] == new_main
+    assert updated["delivery"]["head"] == new_head
+    assert updated["baseline"]["exit_code"] == 1 and updated["baseline"]["failures"] == 1
+    assert updated["fixed_verification"]["exit_code"] == 0
+    assert updated["rebases"][-1]["reverified_baseline"] is True
+    manifest = json.loads(Path(updated["approved_content_manifest"]).read_text())
+    assert manifest["base_sha"] == new_main and manifest["baseline_reverified"] is True
+    assert manifest["migrated_from_base_sha"] == old_base
+    # Temporary baseline worktree must be cleaned up.
+    assert not list(record.parent.glob("rebase-*/baseline-worktree"))
+
+
+def test_stale_dependency_pr_blocks_when_rebased_head_modifies_dependency_inputs(tmp_path, monkeypatch):
+    _, root2, config2, run2, _, tree2, _, _, old_head2, _, branch2 = (
+        _stale_dependency_pr_fixture(tmp_path / "deps-in-pr", monkeypatch, repair_touches_pyproject=True)
+    )
+    original_run = repair.run
+    pushed = []
+
+    def fake_run(argv, **kwargs):
+        if argv[0] == "github-client":
+            return json.dumps({
+                "number": 1397, "url": "https://github.com/fixture/repo/pull/1397",
+                "state": "OPEN", "headRefOid": old_head2, "headRefName": branch2,
+                "baseRefName": "main", "headRepository": {"nameWithOwner": "fixture/repo"},
+                "mergeCommit": None, "mergedAt": None, "statusCheckRollup": [],
+                "mergeable": "MERGEABLE", "mergeStateStatus": "BEHIND",
+            })
+        if argv[0] == "git" and "push" in argv:
+            pushed.append(argv)
+            return ""
+        return original_run(argv, **kwargs)
+
+    monkeypatch.setattr(repair, "run", fake_run)
+    # Repair commit itself adds constraints/extra.txt: rebase onto new_main is conflict-free,
+    # then dependency_inputs_match(new_head) rejects it and rolls back the worktree cleanly.
+    res = repair.deliver_repairs(root2, config2, run2, time.monotonic() + 120, authorized=True, only_published_prs=True)["results"][0]
+    assert res["status"] == "blocked"
+    assert "dependency inputs changed" in res["reason"]
+    assert not pushed
+    assert git(tree2, "rev-parse", "HEAD") == old_head2
+    assert git(tree2, "status", "--porcelain") == ""
+
+
+def test_stale_dependency_pr_blocks_when_baseline_no_longer_reproduces_on_new_main(tmp_path, monkeypatch):
+    monkeypatch.setattr(repair, "sandbox_command", lambda config, tree, stage, argv: argv)
+    source = tmp_path / "source"
+    (source / "src").mkdir(parents=True)
+    (source / "tests").mkdir(parents=True)
+    (source / "scripts").mkdir(parents=True)
+    (source / "pyproject.toml").write_text('[build-system]\nrequires = ["setuptools>=77"]\n')
+    (source / "src/calc.py").write_text("def op(a, b):\n    return a - b\n")
+    (source / "src/example.py").write_text("from src.calc import op\n\ndef add(a, b):\n    return op(a, b)\n")
+    (source / "scripts/guardrails_check.py").write_text("raise SystemExit(0)\n")
+    (source / "scripts/generate_dependency_graph.py").write_text("raise SystemExit(0)\n")
+    git(source, "init", "-q", "-b", "main")
+    git(source, "add", ".")
+    git(source, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "old base")
+    old_base = git(source, "rev-parse", "HEAD")
+
+    root = tmp_path / "state"
+    root.mkdir()
+    subprocess.run(["git", "clone", "--mirror", "-q", str(source), str(root / "repository.git")], check=True)
+    run = root / "run"
+    (run / "work").mkdir(parents=True)
+    (run / "work/probe.log").write_text("fail\n")
+    task_id = repair.persist_findings(root, run, {"confirmed_findings": [{**finding(), "commit": old_base}]}, old_base)[0]
+    record = root / "repairs" / task_id / "task.json"
+    task = json.loads(record.read_text())
+    tree = record.parent / "worktree"
+    branch = f"codex/health-fix-{task_id}"
+    subprocess.run(["git", "--git-dir", str(root / "repository.git"), "worktree", "add", "-q", "-b", branch,
+                    str(tree), old_base], check=True)
+    git(tree, "config", "user.name", "Test")
+    git(tree, "config", "user.email", "test@example.invalid")
+    (tree / "src/example.py").write_text("def add(a, b):\n    return a + b\n")
+    (tree / "tests").mkdir(exist_ok=True)
+    (tree / "tests/test_example.py").write_text("from src.example import add\n\ndef test_add():\n    assert add(2, 1) == 3\n")
+    git(tree, "add", ".")
+    git(tree, "commit", "-qm", f"fix(code-health): repair {task_id}")
+    old_head = git(tree, "rev-parse", "HEAD")
+
+    baseline = {"cases": [["tests.test_example", "test_add"]], "failures": 1, "errors": 0, "skipped": 0, "exit_code": 1}
+    fixed = {**baseline, "failures": 0, "exit_code": 0}
+    files = repair._content_files({"git": "git"}, tree, base_sha=old_base)
+    manifest = record.parent / "approved-content.json"
+    task.update({
+        "status": "awaiting_delivery_authorization", "stage": "delivery", "worktree": str(tree), "branch": branch,
+        "baseline": baseline, "fixed_verification": fixed,
+        "reproduction": {"selectors": ["tests/test_example.py::test_add"], "test_paths": ["tests/test_example.py"]},
+        "test_hashes": repair.file_hashes(tree, ["tests/test_example.py"]),
+        "verified_content": files, "approved_content_manifest": str(manifest),
+        "independent_review": {"verdict": "approve", "findings": [], "third_party_service": False},
+        "delivery": {"head": old_head, "pr_url": "https://github.com/fixture/repo/pull/1398", "pr_number": 1398},
+    })
+    repair.save(manifest, {"task_id": task_id, "base_sha": old_base, "branch": branch, "worktree": str(tree),
+                           "files": files, "verification": fixed})
+    repair.save(record, task)
+
+    # New main updates pyproject.toml AND fixes src/calc.py (so no merge conflict, but bug is already gone on main).
+    (source / "pyproject.toml").write_text("[tool.ruff]\nline-length = 120\n")
+    (source / "src/calc.py").write_text("def op(a, b):\n    return a + b\n")
+    git(source, "add", ".")
+    git(source, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "fixed on main")
+    new_main = git(source, "rev-parse", "HEAD")
+    subprocess.run(["git", "--git-dir", str(root / "repository.git"), "fetch", "-q", "origin",
+                    "+refs/heads/main:refs/heads/main"], check=True)
+
+    config = {
+        "git": "git", "gh": "github-client", "repository": "fixture/repo", "repository_url": str(source),
+        "verification_python": sys.executable, "verification_source_sha": new_main,
+        "sandbox_exec": "/usr/bin/sandbox-exec",
+    }
+    original_run = repair.run
+    pushed = []
+
+    def fake_run(argv, **kwargs):
+        if argv[0] == "github-client":
+            return json.dumps({
+                "number": 1398, "url": "https://github.com/fixture/repo/pull/1398",
+                "state": "OPEN", "headRefOid": old_head, "headRefName": branch,
+                "baseRefName": "main", "headRepository": {"nameWithOwner": "fixture/repo"},
+                "mergeCommit": None, "mergedAt": None, "statusCheckRollup": [],
+                "mergeable": "MERGEABLE", "mergeStateStatus": "CLEAN",
+            })
+        if argv[0] == "git" and "push" in argv:
+            pushed.append(argv)
+            return ""
+        return original_run(argv, **kwargs)
+
+    monkeypatch.setattr(repair, "run", fake_run)
+    res = repair.deliver_repairs(root, config, run, time.monotonic() + 120, authorized=True, only_published_prs=True)["results"][0]
+    assert res["status"] == "blocked"
+    assert "rebased baseline did not demonstrate a failure" in res["reason"]
+    assert not pushed
+    assert git(tree, "rev-parse", "HEAD") == old_head
+    assert not list(record.parent.glob("rebase-*/baseline-worktree"))
+
+
+def test_stale_dependency_narrow_channel_blocks_unpublished_merge_approval_merged_and_unchanged_main(tmp_path, monkeypatch):
+    source, root, config, run, record, tree, task_id, old_base, old_head, new_main, branch = (
+        _stale_dependency_pr_fixture(tmp_path, monkeypatch)
+    )
+    original_run = repair.run
+    gh_calls, pushed = [], []
+    pr_state = {"state": "MERGED"}
+
+    def fake_run(argv, **kwargs):
+        if argv[0] == "github-client":
+            gh_calls.append(argv)
+            return json.dumps({
+                "number": 1397, "url": "https://github.com/fixture/repo/pull/1397",
+                "state": pr_state["state"], "headRefOid": old_head, "headRefName": branch,
+                "baseRefName": "main", "headRepository": {"nameWithOwner": "fixture/repo"},
+                "mergeCommit": {"oid": old_head} if pr_state["state"] == "MERGED" else None,
+                "mergedAt": "2026-12-08T00:00:00Z" if pr_state["state"] == "MERGED" else None,
+                "statusCheckRollup": [], "mergeable": "MERGEABLE", "mergeStateStatus": "CLEAN",
+            })
+        if argv[0] == "git" and "push" in argv:
+            pushed.append(argv)
+            return ""
+        return original_run(argv, **kwargs)
+
+    monkeypatch.setattr(repair, "run", fake_run)
+
+    # 1. Explicit merge approval for the stale old_head must be blocked BEFORE calling gh.
+    res = repair.deliver_repairs(root, config, run, time.monotonic() + 120, authorized=True,
+                                 merge_approvals={task_id: old_head})["results"][0]
+    assert res["status"] == "blocked" and "dependency inputs changed" in res["reason"]
+    assert not gh_calls and not pushed
+
+    # 2. Published PR already MERGED on GitHub must still block on stale dependency base (no silent merge proof).
+    res = repair.deliver_repairs(root, config, run, time.monotonic() + 120, authorized=True)["results"][0]
+    assert res["status"] == "blocked" and "dependency inputs changed" in res["reason"]
+    assert not pushed
+
+    # 3. Unpublished task (no pr_url) must block immediately without creating a PR.
+    task = json.loads(record.read_text())
+    task["delivery"] = {"head": old_head}
+    repair.save(record, task)
+    gh_calls.clear()
+    res = repair.deliver_repairs(root, config, run, time.monotonic() + 120, authorized=True)["results"][0]
+    assert res["status"] == "blocked" and "dependency inputs changed" in res["reason"]
+    assert not gh_calls and not pushed
+
+    # 4. Published OPEN PR when origin/main has NOT moved past old_base must block (never return pending).
+    task["delivery"] = {"head": old_head, "pr_url": "https://github.com/fixture/repo/pull/1397", "pr_number": 1397}
+    repair.save(record, task)
+    git(source, "reset", "--hard", old_base)
+    pr_state["state"] = "OPEN"
+    res = repair.deliver_repairs(root, config, run, time.monotonic() + 120, authorized=True)["results"][0]
+    assert res["status"] == "blocked" and "dependency inputs changed" in res["reason"]
+    assert not pushed
+
+
+def test_stale_dependency_refactor_pr_remeasures_complexity_and_characterization_on_new_main(tmp_path, monkeypatch):
+    source, root, config, run, record, tree, task_id, old_base, old_head, new_main, branch = (
+        _stale_dependency_pr_fixture(tmp_path, monkeypatch, lane="refactor")
+    )
+    original_run = repair.run
+    pushed = []
+
+    def fake_run(argv, **kwargs):
+        if argv[0] == "github-client":
+            return json.dumps({
+                "number": 1397, "url": "https://github.com/fixture/repo/pull/1397",
+                "state": "OPEN", "headRefOid": old_head, "headRefName": branch,
+                "baseRefName": "main", "headRepository": {"nameWithOwner": "fixture/repo"},
+                "mergeCommit": None, "mergedAt": None, "statusCheckRollup": [],
+                "mergeable": "MERGEABLE", "mergeStateStatus": "CLEAN",
+            })
+        if argv[0] == sys.executable and len(argv) >= 3 and argv[1:3] == ["-m", "ruff"]:
+            return ""
+        if argv[0] == "git" and "push" in argv:
+            pushed.append(argv)
+            return ""
+        return original_run(argv, **kwargs)
+
+    monkeypatch.setattr(repair, "run", fake_run)
+    res = repair.deliver_repairs(root, config, run, time.monotonic() + 120, authorized=True, only_published_prs=True)["results"][0]
+    assert res["status"] == "rebased"
+    assert pushed
+    updated = json.loads(record.read_text())
+    assert updated["base_sha"] == new_main
+    assert updated["complexity_before"]["target"] == 5 and updated["complexity_after"]["target"] == 1
+    assert updated["baseline"]["exit_code"] == 0 and updated["fixed_verification"]["exit_code"] == 0
+    assert not list(record.parent.glob("rebase-*/baseline-worktree"))
