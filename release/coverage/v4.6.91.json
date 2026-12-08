@@ -1,0 +1,174 @@
+{
+  "schema_version": "release_delta_coverage.v2",
+  "target_version": "4.6.91",
+  "base": {
+    "tag": "v4.6.90",
+    "commit": "40de24727a23e03e682de0b34770caded1d8a089"
+  },
+  "reviewed_head": "cd04962089893093dd73baf5b413ab545e196bba",
+  "commits": [
+    {
+      "sha": "19efa7e5b01114be1f894d17263a0374bdfc0943",
+      "subject": "fix(code-health): migrate published repair PRs across dependency base changes (#1418)"
+    },
+    {
+      "sha": "52de6b346130f80e2ba8979fc977c44b5a6a8559",
+      "subject": "fix(code-health): repair 17af388ec09c52c2 (#1397)"
+    },
+    {
+      "sha": "829b15d52da83131f8ca893377c42133fd924658",
+      "subject": "fix(code-health): repair 71f42ad05ed2a914 (#1398)"
+    },
+    {
+      "sha": "7f6957cc12d478e9296876537faa1556c48bf90f",
+      "subject": "refactor(code-health): repair 7d3628426bf94670 (#1406)"
+    },
+    {
+      "sha": "273c99f586b40d9ee9cdcbf59f4aa79bd2ad5885",
+      "subject": "fix(code-health): repair 78da96639cdf5c43 (#1405)"
+    },
+    {
+      "sha": "609a509b4355020cb4eb1f2d2121e1273ff60420",
+      "subject": "fix(code-health): [P2] 卖出时间未知时仍用矛盾币种排除接货批次 (#1404)"
+    },
+    {
+      "sha": "531382f5ca94bbeb180c1f6f048b58176da42d24",
+      "subject": "fix(code-health): repair 1ba51e7bd27752c6 (#1415)"
+    },
+    {
+      "sha": "4e0c31ab60cab8b4398d635ba4ca798d78b9bea5",
+      "subject": "refactor(code-health): repair 92fd1df8fd2fc834 (#1416)"
+    },
+    {
+      "sha": "65ce5d80290bb2a69ee8eb3cf40ff8b47b6d5641",
+      "subject": "refactor(code-health): repair e0e72078b0015b77 (#1417)"
+    },
+    {
+      "sha": "cd04962089893093dd73baf5b413ab545e196bba",
+      "subject": "fix(valuation): support intraday live bid-ask mid for illiquid position sizing holdings (#1419)"
+    }
+  ],
+  "release_notes": [
+    {
+      "category": "Bug Fixes",
+      "text": "治本修复 HK/US 连续盘中低流动性持仓在 Position Sizing / 组合估值中的伪 `underlier_quote_stale` 误伤：仅对显式启用 `allow_intraday_live_book_mid=True` 的组合估值路径允许在连续常规交易时段使用活盘口双边中点价（严格要求未停牌、`NORMAL` 状态、有效实时行情权限与 300s 接收新鲜度、规则 7a 上一已完成交易日开盘以来有成交且相对价差 `<= 3%`），交易与候选扫描门禁 100% 零放宽，不波及 Assigned Stock 报表与历史绩效时序。",
+      "commits": [
+        "cd04962089893093dd73baf5b413ab545e196bba"
+      ]
+    },
+    {
+      "category": "Bug Fixes",
+      "text": "修复原生 `upgrade.lock.guard` 尚未初始化时 root 首次确认升级失败的问题，确认前安全独占创建归部署用户所有、权限为 0600 的 guard 并持锁预检。",
+      "commits": [
+        "52de6b346130f80e2ba8979fc977c44b5a6a8559"
+      ]
+    },
+    {
+      "category": "Bug Fixes",
+      "text": "修复 OpenD 周度升级重启后单次就绪检查因端口或登录短暂未就绪误触发回滚的问题，在 300s 有界启动预算内重试完整就绪验收。",
+      "commits": [
+        "829b15d52da83131f8ca893377c42133fd924658"
+      ]
+    },
+    {
+      "category": "Bug Fixes",
+      "text": "修复已平账出金记录被 PM 删除标为 `source_missing` 后取消、恢复与平账订正互相阻断的问题，允许明确取消同时保留原流水占用与审计证据。",
+      "commits": [
+        "273c99f586b40d9ee9cdcbf59f4aa79bd2ad5885"
+      ]
+    },
+    {
+      "category": "Bug Fixes",
+      "text": "修复正股卖出观测时间缺失或非法且币种矛盾时仍以原始矛盾币种错误排除接货批次的问题，在可信账户、券商与标的范围（含已清仓批次）保持待核实状态并阻断暂估值汇总。",
+      "commits": [
+        "609a509b4355020cb4eb1f2d2121e1273ff60420"
+      ]
+    },
+    {
+      "category": "Bug Fixes",
+      "text": "修复期权到期别名（`expire_auto_close`、`expire_close`、`expiration_close`、`expiration_zero_close`、`expired`）绕过非零期权本金校验的问题，阻断矛盾现金证据发布已确认终结净收益。",
+      "commits": [
+        "531382f5ca94bbeb180c1f6f048b58176da42d24"
+      ]
+    },
+    {
+      "category": "Bug Fixes",
+      "text": "修复 Code Health 已发布修复 PR 跨依赖基线迁移被前置依赖检查或非 `BEHIND`/`DIRTY` 状态阻断的问题，在临时新基线工作树重跑回归与复杂度门禁后安全更新原分支。",
+      "commits": [
+        "19efa7e5b01114be1f894d17263a0374bdfc0943"
+      ]
+    },
+    {
+      "category": "Improvements",
+      "text": "在原领域 owner 内完成三项保行为拆分重构，降低核心维护与回归审查复杂度且保持全部公开契约与输出等价：`domain/domain/risk_capacity.py::allocate_wheel_put_cash_capacity`（复杂度 56 → 12）、`domain/domain/performance/cash_conversion.py::_validate_observed_cash_conversion`（复杂度 64 → 25）与 `domain/domain/performance/offline.py::calculate_option_performance`（复杂度 49 → 6）。",
+      "commits": [
+        "7f6957cc12d478e9296876537faa1556c48bf90f",
+        "4e0c31ab60cab8b4398d635ba4ca798d78b9bea5",
+        "65ce5d80290bb2a69ee8eb3cf40ff8b47b6d5641"
+      ]
+    }
+  ],
+  "no_release_note": [],
+  "design_evidence": [
+    {
+      "commit": "19efa7e5b01114be1f894d17263a0374bdfc0943",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1418"
+      ]
+    },
+    {
+      "commit": "52de6b346130f80e2ba8979fc977c44b5a6a8559",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1397"
+      ]
+    },
+    {
+      "commit": "829b15d52da83131f8ca893377c42133fd924658",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1398"
+      ]
+    },
+    {
+      "commit": "7f6957cc12d478e9296876537faa1556c48bf90f",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1406"
+      ]
+    },
+    {
+      "commit": "273c99f586b40d9ee9cdcbf59f4aa79bd2ad5885",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1405"
+      ]
+    },
+    {
+      "commit": "609a509b4355020cb4eb1f2d2121e1273ff60420",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1404"
+      ]
+    },
+    {
+      "commit": "531382f5ca94bbeb180c1f6f048b58176da42d24",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1415"
+      ]
+    },
+    {
+      "commit": "4e0c31ab60cab8b4398d635ba4ca798d78b9bea5",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1416"
+      ]
+    },
+    {
+      "commit": "65ce5d80290bb2a69ee8eb3cf40ff8b47b6d5641",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1417"
+      ]
+    },
+    {
+      "commit": "cd04962089893093dd73baf5b413ab545e196bba",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1419"
+      ]
+    }
+  ]
+}
