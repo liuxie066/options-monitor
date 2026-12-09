@@ -1369,11 +1369,25 @@ def _deliver_one(root, config, run_dir, deadline, record, task, approved_head):
             issue = api(number)
             if issue["state"] != "open" or not isinstance(issue.get("assignees"), list) or issue["assignees"]:
                 raise ValueError(f"source issue #{number} changed state or ownership; human revalidation required")
-    def read_pr(ref):
+    def read_pr(ref, *, allow_external_merged=False):
         pr = json.loads(gh("pr", "view", str(ref), "--repo", config["repository"], "--json",
                            "number,url,state,headRefOid,headRefName,baseRefName,headRepository,mergeCommit,mergedAt,statusCheckRollup,mergeable,mergeStateStatus"))
-        if (not isinstance(pr, dict) or type(pr.get("number")) is not int
-                or pr.get("headRefOid") != delivery.get("head") or pr.get("headRefName") != task["branch"]
+        number = pr.get("number") if isinstance(pr, dict) else None
+        expected_url = f"https://github.com/{config['repository']}/pull/{number}" if type(number) is int else ""
+        head_oid = pr.get("headRefOid") if isinstance(pr, dict) else None
+        external_merged = (
+            allow_external_merged
+            and isinstance(pr, dict)
+            and pr.get("state") == "MERGED"
+            and bool(re.fullmatch(r"[0-9a-f]{40}", str(head_oid or "")))
+            and head_oid != delivery.get("head")
+        )
+        if (not isinstance(pr, dict) or type(number) is not int
+                or pr.get("url") != expected_url
+                or (delivery.get("pr_number") is not None and number != delivery["pr_number"])
+                or (delivery.get("pr_url") and pr.get("url") != delivery["pr_url"])
+                or (not external_merged and head_oid != delivery.get("head"))
+                or pr.get("headRefName") != task["branch"]
                 or pr.get("baseRefName") != "main" or pr.get("headRepository", {}).get("nameWithOwner") != config["repository"]
                 or pr.get("state") not in {"OPEN", "CLOSED", "MERGED"}):
             raise ValueError("GitHub PR readback does not match this repository, branch, base and approved head")
@@ -1393,7 +1407,7 @@ def _deliver_one(root, config, run_dir, deadline, record, task, approved_head):
         result.update({"status": state, "reason": reason})
         if state == "ci_failed":
             # Keep the first red CI observation even if a later readback becomes green; never rerun CI here.
-            delivery.setdefault("ci_failure", {"head": delivery["head"], "checks": result["ci_checks"], "observed_at": timestamp()})
+            delivery.setdefault("ci_failure", {"head": pr.get("headRefOid") or delivery["head"], "checks": result["ci_checks"], "observed_at": timestamp()})
         return False
     try:
         files = _delivery_content(root, config, task, tree, check_dependencies=False)
@@ -1450,7 +1464,7 @@ def _deliver_one(root, config, run_dir, deadline, record, task, approved_head):
             if not isinstance(existing, list) or len(existing) > 1:
                 raise ValueError("repair branch has ambiguous PR ownership")
             if existing:
-                pr = read_pr(existing[0]["number"])
+                pr = read_pr(existing[0]["number"], allow_external_merged=True)
             else:
                 ownership()
                 if git(config, tree, "remote", "get-url", "origin") != config["repository_url"]:
@@ -1475,8 +1489,9 @@ def _deliver_one(root, config, run_dir, deadline, record, task, approved_head):
             delivery.update({"pr_url": pr["url"], "pr_number": pr["number"]})
             save(record, task)
         else:
-            pr = read_pr(delivery["pr_url"])
-        result["pr"] = {"id": task["id"], "number": pr["number"], "url": pr["url"], "head": head, "created": created, "readback_confirmed": True}
+            pr = read_pr(delivery["pr_url"], allow_external_merged=True)
+        external_head_merged = pr["state"] == "MERGED" and pr["headRefOid"] != head
+        result["pr"] = {"id": task["id"], "number": pr["number"], "url": pr["url"], "head": pr["headRefOid"], "created": created, "readback_confirmed": True}
         result["pr_state"] = pr["state"]
         core = requires_human_merge(files, config)
         result["human_merge_paths"] = core
@@ -1501,7 +1516,7 @@ def _deliver_one(root, config, run_dir, deadline, record, task, approved_head):
             result.update({"status": "rebased", "rebased_from": head,
                            "reason": "repair branch rebased onto current main and reverified; awaiting CI and independent PR review"})
             return result
-        if stale_dependency_base:
+        if stale_dependency_base and not external_head_merged:
             raise stale_dependency_error
         if pr["state"] != "MERGED":
             if not ci_passed(pr):
@@ -1528,16 +1543,28 @@ def _deliver_one(root, config, run_dir, deadline, record, task, approved_head):
         if not ci_passed(pr):
             return result
         execute(config["git"], "fetch", "origin", "+refs/heads/main:refs/remotes/origin/main")
-        try:
-            execute(config["git"], "merge-base", "--is-ancestor", head, merge)
-        except RuntimeError:
-            # Squash merges have a new identity; require the exact verified tree instead.
-            execute(config["git"], "diff", "--exit-code", head, merge)
-        execute(config["git"], "merge-base", "--is-ancestor", merge, "refs/remotes/origin/main")
+        if external_head_merged:
+            if merge == task["base_sha"]:
+                raise ValueError("merged PR commit matches unchanged base_sha")
+            execute(config["git"], "merge-base", "--is-ancestor", task["base_sha"], merge)
+            execute(config["git"], "merge-base", "--is-ancestor", merge, "refs/remotes/origin/main")
+            if stale_dependency_base:
+                dependency_inputs_match(config, root, merge)
+        else:
+            try:
+                execute(config["git"], "merge-base", "--is-ancestor", head, merge)
+            except RuntimeError:
+                # Squash merges have a new identity; require the exact verified tree instead.
+                execute(config["git"], "diff", "--exit-code", head, merge)
+            execute(config["git"], "merge-base", "--is-ancestor", merge, "refs/remotes/origin/main")
         result["merged"] = not delivery.get("merge_proof")
         result["merge_proven"] = True
         result["pr"].update({"merge_commit": merge, "merged_at": pr["mergedAt"]})
-        delivery["merge_proof"] = {"head": head, "merge_commit": merge, "merged_at": pr["mergedAt"], "main_ref": "refs/remotes/origin/main"}
+        proof = {"head": head, "merge_commit": merge, "merged_at": pr["mergedAt"], "main_ref": "refs/remotes/origin/main"}
+        if external_head_merged:
+            proof.update({"merged_head": pr["headRefOid"], "external_head_updated": True})
+            result["external_head_updated"] = True
+        delivery["merge_proof"] = proof
         task["status"] = "merged"
         save(record, task)
         # Merge proves the repair revision, not resolution of every source issue.
