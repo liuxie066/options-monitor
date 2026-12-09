@@ -17,6 +17,7 @@ from .writer_decision import (
     _finish_lifecycle_decision_projection,
     _match_lifecycle_attempt_replay,
     _persist_settlement_admission_evidence,
+    _persist_direct_stock_settlement_evidence,
     _prepare_settlement_admission,
     _require_lifecycle_generation,
 )
@@ -37,6 +38,7 @@ def advance_lifecycle_case_state_atomically(
     expected_lifecycle_generation_token: str | None = None,
     evidence: dict[str, Any] | None = None,
     attempt_audit: LifecycleAttemptAuditEnvelope | None = None,
+    conflict_evidence: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Advance a derived lifecycle state and optional fixed Outbox slot."""
 
@@ -56,6 +58,8 @@ def advance_lifecycle_case_state_atomically(
         raise ValueError("lifecycle public transition is invalid")
 
     def _run(sqlite_repo: Any, conn: Any | None) -> dict[str, Any]:
+        if conn is None and conflict_evidence:
+            return {"case_id": case_id_value, "status": "conflict", "business_state_changed": False}
         if conn is None:
             raise TypeError(
                 "lifecycle state advance requires SQLite authority"
@@ -84,6 +88,8 @@ def advance_lifecycle_case_state_atomically(
             raise ValueError(
                 f"lifecycle case not found: {case_id_value}"
             )
+        if conflict_evidence and lifecycle_case.get("schema_version") != "lifecycle_case.v2":
+            return {"case_id": case_id_value, "status": "conflict", "business_state_changed": False}
         _require_lifecycle_generation(
             sqlite_repo,
             conn=conn,
@@ -126,6 +132,18 @@ def advance_lifecycle_case_state_atomically(
             if isinstance(lifecycle_case.get("derived_summary"), dict)
             else {}
         )
+        if conflict_evidence:
+            # Keep diagnostic stock evidence unbound: it cannot allocate another
+            # terminal event against the already expired contracts.
+            conflict_payload = {**conflict_evidence, "case_id": None}
+            conflict_id = str(conflict_payload["evidence_id"])
+            _persist_direct_stock_settlement_evidence(sqlite_repo, conn=conn, evidence=conflict_payload)
+            summary_input["conflict_evidence_ids"] = sorted(
+                set(prior_summary.get("conflict_evidence_ids") or []) | {conflict_id}
+            )
+        for key in ("lifecycle_reason_codes", "conflict_evidence_ids"):
+            if conflict_evidence and key in summary_input:
+                summary_input[key] = sorted(set(prior_summary.get(key) or []) | set(summary_input[key]))
         void_event_ids = _effective_void_target_ids(
             sqlite_repo,
             conn=conn,

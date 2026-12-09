@@ -529,11 +529,25 @@ def _resolve_stock_settlement_evidence(
         )
         return {**payload, "attempt_result": attempt_result}
 
+    late_expire_matches = _find_conflicting_expired_lifecycle_case(repo, stock_evidence=evidence)
+    if len(late_expire_matches) > 1:
+        return LifecycleTradeResolution(
+            handled=True, status="unresolved", action="lifecycle",
+            reason="ambiguous_lifecycle_case_match",
+            diagnostics={**diagnostics, "retryable": False},
+        )
+    if late_expire_matches and observed_case_id and observed_case_id != str(late_expire_matches[0][0]["case_id"]):
+        return LifecycleTradeResolution(
+            handled=True, status="unresolved", action="lifecycle",
+            reason="polled_settlement_case_mismatch",
+            diagnostics={**diagnostics, "retryable": False},
+        )
     # Polled reconciliation carries a prepared generation token and must not
     # create an unbound evidence row before the transaction-local CAS.  The
     # paired lifecycle evidence is persisted later by the atomic writer.
     if (
-        attempt_audit is None
+        not late_expire_matches
+        and attempt_audit is None
         and not str(expected_lifecycle_generation_token or "").strip()
     ):
         try:
@@ -595,33 +609,31 @@ def _resolve_stock_settlement_evidence(
                 {**diagnostics, "retryable": False}
             ),
         )
-    if not matching_case:
-        late_expire_match = _find_conflicting_expired_lifecycle_case(
-            repo,
-            stock_evidence=evidence,
-        )
-        if late_expire_match is not None:
-            late_case, conflict_event = late_expire_match
-            prior_summary = dict(late_case.get("derived_summary") or {})
-            # Advance both status and reason_state: an evidence issue alone
-            # preserves the prior resolved reason in the decision fact.
-            state_result = advance_lifecycle_case_state(
-                repo,
-                case_id=str(late_case["case_id"]),
-                status="conflict",
-                derived_summary={
-                    "reason_state": "conflict",
-                    "lifecycle_reason_codes": ["late_settlement_conflicts_with_expire_close"],
-                    "conflict_evidence_ids": sorted(
-                        set(prior_summary.get("conflict_evidence_ids") or [])
-                        | {str(evidence["evidence_id"])},
-                    ),
-                },
-                public_transition="conflict",
-                expected_lifecycle_generation_token=expected_lifecycle_generation_token,
-                evidence=attempt_evidence,
-                attempt_audit=attempt_audit,
-            )
+    if not matching_case or (late_expire_matches and _is_expired_no_settlement_case(repo, matching_case)):
+        if late_expire_matches:
+            late_case, conflict_event = late_expire_matches[0]
+            try:
+                state_result = advance_lifecycle_case_state(
+                    repo,
+                    case_id=str(late_case["case_id"]), status="conflict",
+                    derived_summary={
+                        "reason_state": "conflict",
+                        "lifecycle_reason_codes": ["late_settlement_conflicts_with_expire_close"],
+                    },
+                    public_transition="conflict",
+                    expected_lifecycle_generation_token=expected_lifecycle_generation_token,
+                    evidence=attempt_evidence if consume_unresolved_attempt else None,
+                    attempt_audit=attempt_audit if consume_unresolved_attempt else None,
+                    conflict_evidence=evidence,
+                )
+            except ValueError as exc:
+                if str(exc) != "lifecycle evidence economic payload conflict":
+                    raise
+                return LifecycleTradeResolution(
+                    handled=True, status="unresolved", action="lifecycle",
+                    reason="broker_evidence_economic_conflict",
+                    diagnostics={**diagnostics, "error": str(exc), "retryable": False},
+                )
             conflict_diagnostics = {
                 **diagnostics,
                 "matching_lifecycle_case": late_case,
@@ -635,7 +647,7 @@ def _resolve_stock_settlement_evidence(
                 "retryable": False,
                 "ledger_result": state_result,
             }
-            if attempt_audit is not None:
+            if attempt_audit is not None and consume_unresolved_attempt:
                 conflict_diagnostics["attempt_result"] = state_result
             return LifecycleTradeResolution(
                 handled=True,
@@ -1461,9 +1473,11 @@ def _find_contract_related_option_case(
     list_fn = getattr(repo, "list_trade_lifecycle_cases", None)
     if not callable(list_fn):
         return None
-    allowed_statuses = set(statuses or (PENDING_STATUSES | FINAL_STATUSES))
+    allowed_statuses = set(statuses or (PENDING_STATUSES | FINAL_STATUSES | {"conflict"}))
     rows = list_fn()
     for row in rows:
+        if str(row.get("superseded_by_case_id") or "").strip():
+            continue
         if str(row.get("status") or "").strip().lower() not in allowed_statuses:
             continue
         if normalize_account(row.get("account")) != normalize_account(stock_evidence.get("account")):
@@ -1571,7 +1585,7 @@ def _stock_settlement_has_lifecycle_context(repo: Any, *, stock_evidence: dict[s
     if _find_conflicting_expired_lifecycle_case(
         repo,
         stock_evidence=stock_evidence,
-    ) is not None:
+    ):
         return True
     related_case = _find_contract_related_option_case(
         repo,
@@ -1802,14 +1816,15 @@ def _find_conflicting_expired_lifecycle_case(
     repo: Any,
     *,
     stock_evidence: dict[str, Any],
-) -> tuple[dict[str, Any], dict[str, Any] | None] | None:
+) -> list[tuple[dict[str, Any], dict[str, Any] | None]]:
     list_fn = getattr(repo, "list_trade_lifecycle_cases", None)
     if not callable(list_fn):
-        return None
+        return []
     stock_trade_time_ms = _stock_trade_time_ms(stock_evidence)
     if stock_trade_time_ms <= 0:
-        return None
+        return []
     get_policy = getattr(repo, "get_trade_lifecycle_timing_policy", None)
+    matches = []
     for row in list_fn():
         if not isinstance(row, dict):
             continue
@@ -1861,8 +1876,8 @@ def _find_conflicting_expired_lifecycle_case(
         )
         if guard_end_ms is None or stock_trade_time_ms > guard_end_ms:
             continue
-        return dict(row), _find_conflicting_expire_close_event(repo, row)
-    return None
+        matches.append((dict(row), _find_conflicting_expire_close_event(repo, row)))
+    return sorted(matches, key=lambda match: str(match[0].get("case_id") or ""))
 
 
 def _find_conflicting_expire_close_event(repo: Any, case: dict[str, Any]) -> dict[str, Any] | None:

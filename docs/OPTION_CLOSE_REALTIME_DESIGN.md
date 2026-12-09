@@ -89,7 +89,8 @@ attempt 退避继续查询。成功但尚未完成的早期观察，其 `next_at
 `expire_close` 后，正股成交监听在 T+1 收盘前仍收到同合约的延迟正股交割单，被动拦截为
 `late_settlement_conflicts_with_expire_close`（`needs_review/conflict`，不可自动重试），不增加额外
 主动查询。截止门后的守卫通过既有 `ledger/api.py::advance_lifecycle_case_state` 原子边界，
-在匹配 case 记录交割证据 ID、持久化 `conflict` 状态、`reason_state` 及原因码，
+在同一事务保存迟到 `stock_settlement_leg` 证据（`case_id=None`，不参与终态分配），
+在匹配 case 的 `conflict_evidence_ids` 引用它，并与既有原因码、证据 ID 做排序并集；持久化 `conflict` 状态、`reason_state` 及原因码，
 并在同一事务发布对应代次的决策事实；不能只更新 status 而保留旧的 resolved 原因。
 直接生命周期查询与可信决策快照均显示 `lifecycle_state=conflict`、`reason_state=conflict`、
 `lifecycle_evidence_status=conflict`。重复送达复用已有证据及冲突状态；窗口内后续匹配交割成交

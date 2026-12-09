@@ -308,8 +308,9 @@ def test_late_stock_settlement_after_expire_close_triggers_passive_guardrail(
         assert "延迟正股交割成交" in receipt
 
 
+@pytest.mark.parametrize("stock_time_iso", ["2026-08-24T11:00:00-04:00", "2026-08-24T14:00:00-04:00"])
 def test_after_deadline_stock_settlement_persists_conflict_in_case_and_trusted_snapshot(
-    tmp_path: Path,
+    tmp_path: Path, stock_time_iso: str,
 ) -> None:
     from src.application.ledger.api import build_lifecycle_read_models_from_decision_snapshot
     from src.application.ledger.current_decision_projection import read_lifecycle_case_decision_fact
@@ -340,9 +341,8 @@ def test_after_deadline_stock_settlement_persists_conflict_in_case_and_trusted_s
     allocations_before = deepcopy(repo.list_trade_lifecycle_allocations(case_id=case_id))
     expire_event = next(event for event in events_before if event["event_type"] == "expire_close")
 
-    # T+1 afternoon is beyond the new negative-evidence gate, but before market close.
-    stock_time_ms = _ms("2026-08-24T14:00:00-04:00")
-    assert deadline_ms < stock_time_ms < _ms("2026-08-24T16:00:00-04:00")
+    # Both sides of the negative-evidence gate remain inside the T+1 session.
+    stock_time_ms = _ms(stock_time_iso)
     deal = normalize_trade_deal(
         {
             "deal_id": "late-stock-after-deadline",
@@ -403,3 +403,211 @@ def test_after_deadline_stock_settlement_persists_conflict_in_case_and_trusted_s
         "live_state": ("conflict", "conflict", "conflict"),
         "snapshot_state": ("conflict", "conflict", "conflict"),
     }
+
+    for view in (snapshot["current_decision_read"]["lifecycle_by_lot"]["lot-1"],
+                 snapshot["current_decision_read"]["lifecycle_by_case"][case_id]):
+        assert tuple(view[field] for field in state_fields) == ("conflict", "conflict", "conflict")
+
+
+def _expired_case_for_late_stock(tmp_path: Path):
+    from src.application.trades.close_reason_reconciliation import reconcile_lifecycle_close_reason
+
+    repo, case, policy, _ = fixtures._repo_with_pending_case(tmp_path)
+    deadline = int(policy["settlement_deadline_ms"])
+    fixtures._bootstrap_current_decision_shadow(repo, now_ms=deadline)
+    observation = fixtures._collect_broker_observation(
+        repo, lifecycle_case=case, case_id=case["case_id"],
+        gateway=fixtures._Gateway(), now_ms=deadline,
+    )
+    reconcile_lifecycle_close_reason(repo, case_id=case["case_id"], now_ms=deadline,
+                                     observation=observation, apply_changes=True)
+    return repo, repo.get_trade_lifecycle_case(case["case_id"]), observation
+
+
+def _late_stock_deal(**overrides):
+    from src.application.trades.normalizer import normalize_trade_deal
+
+    return normalize_trade_deal({
+        "deal_id": "late-stock", "order_id": "late-order", "futu_account_id": "1001",
+        "environment": "REAL", "code": "US.NVDA", "trd_side": "BUY", "qty": 100,
+        "price": 100.0, "trade_time_ms": _ms("2026-08-24T14:00:00-04:00"), **overrides,
+    }, futu_account_mapping={"1001": "lx", "1002": "lx"}, allow_opend_refresh=False)
+
+
+def test_late_stock_replay_accumulates_evidence_and_preserves_economics_and_receipt(tmp_path: Path):
+    from src.application.trades import auto_intake
+    from src.application.trades.resolver import resolve_trade_deal
+
+    repo, case, _ = _expired_case_for_late_stock(tmp_path)
+    case_id = case["case_id"]
+    repo.upsert_trade_lifecycle_case({**case, "derived_summary": {
+        **case["derived_summary"], "lifecycle_reason_codes": ["prior_conflict_reason"],
+    }})
+    events = deepcopy(repo.list_trade_events())
+    allocations = deepcopy(repo.list_trade_lifecycle_allocations(case_id=case_id))
+    callback = auto_intake._build_receipt_callback(
+        base=tmp_path, cfg={}, receipt_config={"enabled": True}, repo=repo,
+    )
+    deal = _late_stock_deal()
+    first = resolve_trade_deal(deal, repo=repo, state={}, apply_changes=True).to_dict()
+    assert first["reason"] == "late_settlement_conflicts_with_expire_close"
+    summary = deepcopy(repo.get_trade_lifecycle_case(case_id)["derived_summary"])
+    notifications = deepcopy(repo.list_trade_lifecycle_notifications(case_id=case_id))
+    evidence = deepcopy(repo.list_trade_lifecycle_evidence())
+    replay = resolve_trade_deal(deal, repo=repo, state={}, apply_changes=True).to_dict()
+    assert replay["diagnostics"]["ledger_result"]["business_state_changed"] is False
+    assert repo.get_trade_lifecycle_case(case_id)["derived_summary"] == summary
+    assert repo.list_trade_lifecycle_notifications(case_id=case_id) == notifications
+    assert repo.list_trade_lifecycle_evidence() == evidence
+    for result in (first, replay):
+        receipt = callback({"apply_changes": True, "state": {}, "deal": deal,
+                            "result": result, "effective_payload": deal.raw_payload})
+        assert receipt["status"] == "outbox_managed"
+        assert receipt["outbox_readback_confirmed"] is True
+    second = resolve_trade_deal(_late_stock_deal(deal_id="late-second", order_id="second"),
+                                repo=repo, state={}, apply_changes=True).to_dict()
+    assert second["reason"] == first["reason"]
+    summary = repo.get_trade_lifecycle_case(case_id)["derived_summary"]
+    assert summary["lifecycle_reason_codes"] == ["late_settlement_conflicts_with_expire_close", "prior_conflict_reason"]
+    assert len(summary["conflict_evidence_ids"]) == 2
+    for evidence_id in summary["conflict_evidence_ids"]:
+        assert repo.get_trade_lifecycle_evidence(evidence_id)["case_id"] is None
+    outside = resolve_trade_deal(_late_stock_deal(deal_id="outside", trade_time_ms=_ms("2026-08-26T14:00:00-04:00")),
+                                 repo=repo, state={}, apply_changes=True).to_dict()
+    assert outside["reason"] == "stock_settlement_outside_lifecycle_window"
+    assert outside["diagnostics"]["retryable"] is False
+    assert repo.list_trade_events() == events
+    assert repo.list_trade_lifecycle_allocations(case_id=case_id) == allocations
+
+
+def test_late_stock_ambiguous_expired_cases_do_not_change_either_case(tmp_path: Path):
+    from src.application.trades.lifecycle import resolve_lifecycle_trade_deal
+
+    repo, case, _ = _expired_case_for_late_stock(tmp_path)
+    repo.upsert_trade_lifecycle_case({**case, "case_id": "second-expired", "case_key": "second-expired", "decision_type": "expire_close",
+                                      "settlement_deadline_ms": _ms("2026-08-24T11:30:00-04:00")})
+    before = deepcopy(repo.list_trade_lifecycle_cases())
+    evidence_before = deepcopy(repo.list_trade_lifecycle_evidence())
+    result = resolve_lifecycle_trade_deal(_late_stock_deal(), repo=repo, apply_changes=True)
+    assert result.reason == "ambiguous_lifecycle_case_match"
+    assert result.diagnostics["retryable"] is False
+    assert repo.list_trade_lifecycle_cases() == before
+    assert repo.list_trade_lifecycle_evidence() == evidence_before
+
+
+@pytest.mark.parametrize("with_audit", [False, True])
+@pytest.mark.parametrize("hour", [11, 14])
+def test_late_polled_stock_rejects_foreign_case_before_attempt_or_generation_check(tmp_path: Path, with_audit: bool, hour: int):
+    from types import SimpleNamespace
+    from src.application.trades.lifecycle import _evidence_from_deal, reconcile_polled_stock_settlement_evidence
+
+    repo, case, _ = _expired_case_for_late_stock(tmp_path)
+    before = deepcopy(repo.list_trade_lifecycle_cases())
+    evidence = _evidence_from_deal(_late_stock_deal(), evidence_type="stock_settlement_leg", case_id=None)
+    evidence["trade_time_ms"] = _ms(f"2026-08-24T{hour}:00:00-04:00")
+    evidence["observed_case_id"] = "unrelated-case"
+    result = reconcile_polled_stock_settlement_evidence(
+        repo, evidence=evidence, apply_changes=True, expected_lifecycle_generation_token="foreign-token",
+        attempt_evidence={"evidence_id": "unpersisted"} if with_audit else None,
+        attempt_audit=SimpleNamespace(case_id="unrelated-case") if with_audit else None,
+    )
+    assert result.reason == "polled_settlement_case_mismatch"
+    assert result.diagnostics["retryable"] is False
+    assert repo.list_trade_lifecycle_cases() == before
+    assert repo.get_trade_lifecycle_evidence("unpersisted") is None
+
+
+def test_late_polled_stock_does_not_consume_disallowed_attempt(tmp_path: Path):
+    from types import SimpleNamespace
+    from src.application.trades.lifecycle import _evidence_from_deal, reconcile_polled_stock_settlement_evidence
+
+    repo, case, _ = _expired_case_for_late_stock(tmp_path)
+    evidence = _evidence_from_deal(_late_stock_deal(), evidence_type="stock_settlement_leg", case_id=None)
+    evidence["observed_case_id"] = case["case_id"]
+    result = reconcile_polled_stock_settlement_evidence(
+        repo, evidence=evidence, apply_changes=True, consume_unresolved_attempt=False,
+        attempt_evidence={"evidence_id": "unpersisted"}, attempt_audit=SimpleNamespace(case_id=case["case_id"]),
+    )
+    assert result.reason == "late_settlement_conflicts_with_expire_close"
+    assert "attempt_result" not in result.diagnostics
+    assert repo.get_trade_lifecycle_evidence("unpersisted") is None
+    assert repo.get_trade_lifecycle_evidence(evidence["evidence_id"]) is not None
+    assert repo.get_trade_lifecycle_case(case["case_id"])["derived_summary"]["conflict_evidence_ids"] == [evidence["evidence_id"]]
+
+
+@pytest.mark.parametrize("legacy", [True, False])
+def test_late_stock_legacy_or_non_sqlite_repo_returns_nonretryable_conflict(tmp_path: Path, legacy: bool):
+    from types import SimpleNamespace
+    from src.application.trades.lifecycle import resolve_lifecycle_trade_deal
+
+    repo, case, _ = _expired_case_for_late_stock(tmp_path)
+    if legacy:
+        repo.upsert_trade_lifecycle_case({**case, "schema_version": "lifecycle_case.v1", "target_contracts_by_lot": {}, "contracts": 1})
+        case = repo.get_trade_lifecycle_case(case["case_id"])
+    else:
+        repo = SimpleNamespace(list_trade_lifecycle_cases=repo.list_trade_lifecycle_cases,
+                               list_trade_lifecycle_evidence=repo.list_trade_lifecycle_evidence,
+                               list_trade_events=repo.list_trade_events,
+                               list_position_lots=repo.list_position_lots,
+                               get_trade_lifecycle_timing_policy=repo.get_trade_lifecycle_timing_policy)
+    result = resolve_lifecycle_trade_deal(_late_stock_deal(), repo=repo, apply_changes=True)
+    assert result.reason == "late_settlement_conflicts_with_expire_close"
+    assert result.diagnostics["retryable"] is False
+    assert repo.list_trade_lifecycle_cases()[0] == case
+
+
+@pytest.mark.parametrize("overrides", [
+    {"futu_account_id": "1002"}, {"price": 101}, {"qty": 50}, {"qty": 200}, {"trd_side": "SELL"},
+])
+def test_late_stock_contract_mismatch_does_not_mark_expired_case_conflict(tmp_path: Path, overrides: dict):
+    from src.application.trades.lifecycle import resolve_lifecycle_trade_deal
+
+    repo, case, _ = _expired_case_for_late_stock(tmp_path)
+    result = resolve_lifecycle_trade_deal(_late_stock_deal(**overrides), repo=repo, apply_changes=True)
+    assert result is None or result.reason != "late_settlement_conflicts_with_expire_close"
+    assert repo.get_trade_lifecycle_case(case["case_id"]) == case
+
+
+def test_late_stock_assigned_or_superseded_case_does_not_trigger_expiry_conflict(tmp_path: Path):
+    from src.application.trades.lifecycle import resolve_lifecycle_trade_deal
+
+    repo, case, _ = _expired_case_for_late_stock(tmp_path)
+    for update in ({"decision_type": "assignment"}, {"superseded_by_case_id": "replacement"}):
+        repo.upsert_trade_lifecycle_case({**case, **update})
+        before = repo.get_trade_lifecycle_case(case["case_id"])
+        result = resolve_lifecycle_trade_deal(_late_stock_deal(), repo=repo, apply_changes=True)
+        assert result is None or result.reason != "late_settlement_conflicts_with_expire_close"
+        assert repo.get_trade_lifecycle_case(case["case_id"]) == before
+
+
+def test_late_stock_atomic_failure_does_not_leave_evidence_or_summary(tmp_path: Path, monkeypatch):
+    from src.application.trades.lifecycle import _evidence_from_deal, resolve_lifecycle_trade_deal
+
+    repo, case, _ = _expired_case_for_late_stock(tmp_path)
+    deal = _late_stock_deal()
+    evidence = _evidence_from_deal(deal, evidence_type="stock_settlement_leg", case_id=None)
+    before = deepcopy(repo.list_trade_lifecycle_notifications())
+
+    def fail(**kwargs):
+        raise RuntimeError("injected state update failure")
+
+    monkeypatch.setattr(repo, "update_trade_lifecycle_case_derived_status", fail)
+    with pytest.raises(RuntimeError, match="injected state update failure"):
+        resolve_lifecycle_trade_deal(deal, repo=repo, apply_changes=True)
+    assert repo.get_trade_lifecycle_evidence(evidence["evidence_id"]) is None
+    assert repo.get_trade_lifecycle_case(case["case_id"]) == case
+    assert repo.list_trade_lifecycle_notifications() == before
+
+
+def test_late_stock_same_source_economic_drift_returns_nonretryable_conflict(tmp_path: Path):
+    from src.application.trades.lifecycle import resolve_lifecycle_trade_deal
+
+    repo, case, _ = _expired_case_for_late_stock(tmp_path)
+    resolve_lifecycle_trade_deal(_late_stock_deal(), repo=repo, apply_changes=True)
+    before = deepcopy(repo.get_trade_lifecycle_case(case["case_id"]))
+    result = resolve_lifecycle_trade_deal(
+        _late_stock_deal(trade_time_ms=_ms("2026-08-24T15:00:00-04:00")), repo=repo, apply_changes=True,
+    )
+    assert result.reason == "broker_evidence_economic_conflict"
+    assert result.diagnostics["retryable"] is False
+    assert repo.get_trade_lifecycle_case(case["case_id"]) == before

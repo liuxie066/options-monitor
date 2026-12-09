@@ -1741,7 +1741,11 @@ def record_lifecycle_evidence_issue_atomically(
             "resolved_contracts_by_terminal_type": (
                 resolution.resolved_contracts_by_terminal_type
             ),
-            "lifecycle_reason_codes": reasons,
+            **({"reason_state": "conflict"} if status_value == "conflict" else {}),
+            "lifecycle_reason_codes": (
+                sorted(set(prior_summary.get("lifecycle_reason_codes") or []) | set(reasons))
+                if status_value == "conflict" else reasons
+            ),
             "conflict_evidence_ids": sorted(
                 set(prior_conflicts + [evidence_id])
             ),

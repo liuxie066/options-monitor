@@ -79,6 +79,7 @@ from src.application.ledger.preflight import (
     preflight_manual_open,
 )
 from src.application.ledger.repository import (
+    SQLiteOptionPositionsRepository,
     require_option_positions_read_repo,
     with_sqlite_repo_writer_lock,
 )
@@ -2470,7 +2471,10 @@ def advance_lifecycle_case_state(
     expected_lifecycle_generation_token: str | None = None,
     evidence: dict[str, Any] | None = None,
     attempt_audit: LifecycleAttemptAuditEnvelope | None = None,
+    conflict_evidence: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
+    if conflict_evidence and not isinstance(getattr(repo, "primary_repo", repo), SQLiteOptionPositionsRepository):
+        return {"case_id": case_id, "status": "conflict", "business_state_changed": False}
     return advance_lifecycle_case_state_atomically(
         repo,
         case_id=case_id,
@@ -2482,6 +2486,7 @@ def advance_lifecycle_case_state(
         ),
         evidence=evidence,
         attempt_audit=attempt_audit,
+        conflict_evidence=conflict_evidence,
     )
 
 
