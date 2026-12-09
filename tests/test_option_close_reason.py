@@ -1,5 +1,9 @@
 from __future__ import annotations
 
+from copy import deepcopy
+from dataclasses import asdict
+from decimal import Decimal
+
 import pytest
 
 from domain.domain.lifecycle_allocation import (
@@ -436,3 +440,540 @@ def test_close_terminal_allocation_maps_to_trade_close() -> None:
     assert model.lifecycle_state == "closed"
     assert model.reason_state == "resolved"
     assert model.close_reason == "trade_close"
+
+
+# Frozen public-entry characterization for the in-module refactor. Expected
+# outputs below are explicit snapshots, not another implementation of the rules.
+# Deliberately distinguish original target (9) from frozen remaining (3), and
+# keep allocations out of lot order so sorting/reallocation cannot go unnoticed.
+_CHARACTERIZATION_IDS = ("a-evidence", "z-evidence")
+_CHARACTERIZATION_ALLOCATIONS = (
+    {"target_lot_id": "lot-b", "contracts_allocated": 1, "source": "stock-b"},
+    {"target_lot_id": "lot-a", "contracts_allocated": 2, "source": "stock-a"},
+)
+
+
+def _characterization_target(**overrides) -> CloseReasonTarget:
+    return _target(**{
+        "target_contracts_by_lot": {"lot-a": 5, "lot-b": 3, "lot-empty": 1},
+        "frozen_preterminal_remaining_by_lot": {"lot-a": 2, "lot-b": 1, "lot-empty": 0},
+        **overrides,
+    })
+
+
+def _characterization_evidence(**overrides) -> CloseReasonEvidenceBundle:
+    return _zero_evidence(**{
+        "evidence_ids": (" z-evidence ", "a-evidence", "z-evidence", "", "  "),
+        "proposed_allocations": deepcopy(_CHARACTERIZATION_ALLOCATIONS),
+        **overrides,
+    })
+
+
+def _characterization_output(
+    status: str,
+    *,
+    close_reason: str | None = None,
+    contracts: int = 0,
+    allocations: tuple = (),
+    codes: tuple[str, ...] = (),
+    transition: str | None = None,
+) -> dict:
+    """Spell out all seven public output fields, including empty/default fields."""
+    return {
+        "status": status,
+        "close_reason": close_reason,
+        "contracts_resolved": contracts,
+        "proposed_allocations": deepcopy(allocations),
+        "evidence_ids": _CHARACTERIZATION_IDS,
+        "reason_codes": codes,
+        "public_transition": transition,
+    }
+
+
+@pytest.mark.parametrize("overrides", [
+    pytest.param({"account": " "}, id="blank-account"),
+    pytest.param({"futu_account_id": None}, id="missing-broker-account"),
+    pytest.param({"position_side": "both"}, id="invalid-side"),
+    pytest.param({"option_type": "stock"}, id="invalid-option-type"),
+    pytest.param({"expiration_ymd": ""}, id="missing-expiration"),
+])
+def test_resolve_characterization_identity_validation_precedes_evidence(overrides: dict) -> None:
+    decision = resolve_close_reason(
+        _characterization_target(**overrides),
+        _characterization_evidence(
+            stock_match_status="invalid", stock_contracts="invalid",
+            mutually_exclusive_terminal_facts=True,
+        ),
+        None,
+        "invalid",
+    )
+
+    assert asdict(decision) == _characterization_output(
+        "needs_review", codes=("target_identity_invalid",), transition="needs_review",
+    )
+
+
+@pytest.mark.parametrize("overrides", [
+    pytest.param({"target_contracts_by_lot": {}}, id="empty-target"),
+    pytest.param({"target_contracts_by_lot": {" ": 2}}, id="blank-lot-id"),
+    pytest.param({"target_contracts_by_lot": {"lot-1": True}}, id="boolean-target"),
+    pytest.param({"target_contracts_by_lot": {"lot-1": 0}}, id="zero-target"),
+    pytest.param({"target_contracts_by_lot": {"lot-1": -1}}, id="negative-target"),
+    pytest.param({"target_contracts_by_lot": {"lot-1": "1.5"}}, id="fractional-target"),
+    pytest.param({"target_contracts_by_lot": {"lot-1": "NaN"}}, id="nonfinite-target"),
+    pytest.param({"target_contracts_by_lot": {"lot-1": "bad"}}, id="nonnumeric-target"),
+    pytest.param({"frozen_preterminal_remaining_by_lot": None}, id="missing-remaining"),
+    pytest.param({"frozen_preterminal_remaining_by_lot": {"other": 2}}, id="different-lots"),
+    pytest.param({"frozen_preterminal_remaining_by_lot": {"lot-1": True}}, id="boolean-remaining"),
+    pytest.param({"frozen_preterminal_remaining_by_lot": {"lot-1": -1}}, id="negative-remaining"),
+    pytest.param({"frozen_preterminal_remaining_by_lot": {"lot-1": 3}}, id="excess-remaining"),
+    pytest.param({"frozen_preterminal_remaining_by_lot": {"lot-1": 0}}, id="exhausted-remaining"),
+    pytest.param({"frozen_preterminal_remaining_by_lot": {"lot-1": "1.5"}}, id="fractional-remaining"),
+    pytest.param({"frozen_preterminal_remaining_by_lot": {"lot-1": "Infinity"}}, id="nonfinite-remaining"),
+])
+def test_resolve_characterization_quantity_validation_precedes_evidence(overrides: dict) -> None:
+    decision = resolve_close_reason(
+        _target(**overrides),
+        _characterization_evidence(stock_contracts="invalid", projection_drift=True),
+        None,
+        "invalid",
+    )
+
+    assert asdict(decision) == _characterization_output(
+        "needs_review", codes=("target_quantity_invalid",), transition="needs_review",
+    )
+
+
+@pytest.mark.parametrize(("status", "quantity", "code"), [
+    pytest.param("invalid", "bad", "stock_match_status_invalid", id="invalid-status-before-int"),
+    pytest.param("", 0, "stock_match_status_invalid", id="empty-status"),
+    pytest.param(None, 0, "stock_match_status_invalid", id="missing-status"),
+    pytest.param("none", -1, "stock_settlement_quantity_conflict", id="negative-quantity"),
+    pytest.param("full", 4, "stock_settlement_quantity_conflict", id="above-frozen-remaining"),
+    pytest.param("none", 1, "stock_match_status_quantity_mismatch", id="none-with-partial"),
+    pytest.param("none", 3, "stock_match_status_quantity_mismatch", id="none-with-full"),
+    pytest.param("partial", 0, "stock_match_status_quantity_mismatch", id="partial-with-zero"),
+    pytest.param("partial", 3, "stock_match_status_quantity_mismatch", id="partial-with-full"),
+    pytest.param("full", 0, "stock_match_status_quantity_mismatch", id="full-with-zero"),
+    pytest.param("full", 2, "stock_match_status_quantity_mismatch", id="full-with-partial"),
+    pytest.param("conflict", 0, "stock_match_status_quantity_mismatch", id="declared-conflict-zero"),
+    pytest.param("conflict", 1, "stock_match_status_quantity_mismatch", id="declared-conflict-partial"),
+    pytest.param("conflict", 3, "stock_match_status_quantity_mismatch", id="declared-conflict-full"),
+])
+def test_resolve_characterization_stock_precheck_precedence(status, quantity, code: str) -> None:
+    # Even absent option evidence and all other conflict flags do not supersede
+    # the stock status/quantity checks. Literal "conflict" is a mismatch here.
+    decision = resolve_close_reason(
+        _characterization_target(),
+        _characterization_evidence(
+            option_close_present=False, stock_match_status=status, stock_contracts=quantity,
+            mutually_exclusive_terminal_facts=True, duplicate_source_consumption=True,
+            over_allocation=True, projection_drift=True,
+        ),
+        None,
+        "invalid",
+    )
+
+    expected_status = "needs_review" if code == "stock_match_status_invalid" else "conflict"
+    assert asdict(decision) == _characterization_output(
+        expected_status, codes=(code,), transition=expected_status,
+    )
+
+
+@pytest.mark.parametrize(("flags", "codes"), [
+    ({"mutually_exclusive_terminal_facts": True}, ("mutually_exclusive_terminal_facts",)),
+    ({"duplicate_source_consumption": True}, ("duplicate_source_consumption",)),
+    ({"over_allocation": True}, ("allocation_exceeds_target",)),
+    ({"projection_drift": True}, ("target_projection_drift",)),
+    (
+        {"mutually_exclusive_terminal_facts": True, "duplicate_source_consumption": True,
+         "over_allocation": True, "projection_drift": True},
+        ("allocation_exceeds_target", "duplicate_source_consumption",
+         "mutually_exclusive_terminal_facts", "target_projection_drift"),
+    ),
+], ids=["terminal-facts", "source-consumption", "allocation", "projection", "all-sorted"])
+@pytest.mark.parametrize("stage", ["not-started", "normal-trade", "cash", "stock", "expiration"])
+def test_resolve_characterization_conflicts_precede_all_reason_paths(flags, codes, stage: str) -> None:
+    evidence_overrides = {
+        "observation_complete": True,
+        "broker_option_position_absent": True,
+        "projection_matches_frozen_remaining": True,
+        "no_stock_settlement": True,
+        "no_normal_order": True,
+        **flags,
+    }
+    timing = _timing()
+    if stage == "not-started":
+        evidence_overrides["option_close_present"] = False
+    elif stage == "normal-trade":
+        evidence_overrides.update(
+            option_close_price=1, exact_normal_order=True, exact_normal_close_deal=True,
+        )
+    elif stage == "cash":
+        timing = _timing(settlement_style="cash")
+    elif stage == "stock":
+        evidence_overrides.update(stock_match_status="full", stock_contracts=3)
+
+    decision = resolve_close_reason(
+        _characterization_target(), _characterization_evidence(**evidence_overrides), timing, 300,
+    )
+
+    assert asdict(decision) == _characterization_output("conflict", codes=codes, transition="conflict")
+
+
+@pytest.mark.parametrize(("present", "order", "deal", "expected"), [
+    (False, False, False, _characterization_output("not_started")),
+    (False, True, False, _characterization_output("not_started")),
+    (False, False, True, _characterization_output(
+        "needs_review", codes=("nonzero_close_order_evidence_missing",), transition="needs_review",
+    )),
+    (True, False, False, _characterization_output(
+        "needs_review", codes=("nonzero_close_order_evidence_missing",), transition="needs_review",
+    )),
+    (True, True, False, _characterization_output(
+        "needs_review", codes=("nonzero_close_order_evidence_missing",), transition="needs_review",
+    )),
+    (True, False, True, _characterization_output(
+        "needs_review", codes=("nonzero_close_order_evidence_missing",), transition="needs_review",
+    )),
+    (False, True, True, _characterization_output(
+        "resolved", close_reason="trade_close", contracts=3,
+        allocations=_CHARACTERIZATION_ALLOCATIONS, transition="resolution_confirmed",
+    )),
+], ids=["absent", "order-only", "deal-only", "present-only", "present-order", "present-deal", "exact-deal"])
+def test_resolve_characterization_normal_evidence_gates(present, order, deal, expected) -> None:
+    decision = resolve_close_reason(
+        _characterization_target(),
+        _characterization_evidence(
+            option_close_present=present, exact_normal_order=order, exact_normal_close_deal=deal,
+            option_close_price="1.25", option_execution_local_ymd="2026-08-20",
+        ),
+        None,
+        "invalid",
+    )
+
+    assert asdict(decision) == expected
+
+
+@pytest.mark.parametrize(("ymd", "execution", "timing", "expected"), [
+    pytest.param(" 2026-08-20 ", "bad", None, _characterization_output(
+        "resolved", close_reason="trade_close", contracts=3,
+        allocations=_CHARACTERIZATION_ALLOCATIONS, transition="resolution_confirmed",
+    ), id="prior-date-bypasses-missing-policy-and-invalid-execution"),
+    pytest.param("2026-08-21", None, None, _characterization_output(
+        "needs_review", codes=("last_trade_cutoff_unavailable",), transition="needs_review",
+    ), id="missing-policy-before-missing-execution"),
+    pytest.param("2026-08-21", None, _timing(), _characterization_output(
+        "needs_review", codes=("option_execution_time_missing",), transition="needs_review",
+    ), id="missing-execution"),
+    pytest.param("2026-08-21", 149, _timing(settlement_style="cash"), _characterization_output(
+        "resolved", close_reason="trade_close", contracts=3,
+        allocations=_CHARACTERIZATION_ALLOCATIONS, transition="resolution_confirmed",
+    ), id="before-cutoff-trade-precedes-cash"),
+    pytest.param("2026-08-21", "150", _timing(), _characterization_output(
+        "resolved", close_reason="trade_close", contracts=3,
+        allocations=_CHARACTERIZATION_ALLOCATIONS, transition="resolution_confirmed",
+    ), id="at-cutoff-inclusive-coerced-time"),
+    pytest.param("2026-08-21", 151, _timing(), _characterization_output(
+        "conflict", codes=("nonzero_close_after_last_trade_cutoff",), transition="conflict",
+    ), id="after-cutoff"),
+    pytest.param(None, 150, _timing(), _characterization_output(
+        "resolved", close_reason="trade_close", contracts=3,
+        allocations=_CHARACTERIZATION_ALLOCATIONS, transition="resolution_confirmed",
+    ), id="missing-local-date-uses-cutoff"),
+    pytest.param("2026-08-22", 150, _timing(), _characterization_output(
+        "resolved", close_reason="trade_close", contracts=3,
+        allocations=_CHARACTERIZATION_ALLOCATIONS, transition="resolution_confirmed",
+    ), id="later-local-date-still-uses-cutoff"),
+])
+def test_resolve_characterization_trade_date_and_cutoff(ymd, execution, timing, expected) -> None:
+    decision = resolve_close_reason(
+        _characterization_target(),
+        _characterization_evidence(
+            exact_normal_order=True, exact_normal_close_deal=True, option_close_price="1.25",
+            option_execution_local_ymd=ymd, option_execution_time_ms=execution,
+            stock_match_status="full", stock_contracts=3,
+        ),
+        timing,
+        "invalid",
+    )
+
+    assert asdict(decision) == expected
+
+
+@pytest.mark.parametrize("price", [None, True, False, "bad", "NaN", "sNaN", "Infinity", "-Infinity", -1],
+                         ids=["none", "true", "false", "text", "nan", "snan", "inf", "negative-inf", "negative"])
+def test_resolve_characterization_invalid_price_precedes_settlement(price) -> None:
+    decision = resolve_close_reason(
+        _characterization_target(),
+        _characterization_evidence(
+            option_close_price=price, exact_normal_order=True, exact_normal_close_deal=True,
+            stock_match_status="full", stock_contracts=3,
+        ),
+        _timing(settlement_style="cash"),
+        "invalid",
+    )
+
+    assert asdict(decision) == _characterization_output(
+        "needs_review", codes=("option_close_price_invalid",), transition="needs_review",
+    )
+
+
+@pytest.mark.parametrize("price", [0, " 0.00 ", "-0", Decimal("0E-8")],
+                         ids=["integer", "decimal-string", "signed-zero", "decimal"])
+def test_resolve_characterization_zero_price_ignores_normal_order_and_cutoff(price) -> None:
+    decision = resolve_close_reason(
+        _characterization_target(),
+        _characterization_evidence(
+            option_close_present=False, exact_normal_order=True, exact_normal_close_deal=True,
+            option_close_price=price, option_execution_time_ms="invalid",
+        ),
+        _timing(last_trade_cutoff_ms="invalid", settlement_style=" CaSh "),
+        "invalid",
+    )
+
+    assert asdict(decision) == _characterization_output(
+        "needs_review", close_reason="cash_settlement",
+        codes=("cash_settlement_unsupported_v1",), transition="needs_review",
+    )
+
+
+@pytest.mark.parametrize(("side", "reason"), [(" ShOrT ", "assignment"), (" LoNg ", "exercise")])
+@pytest.mark.parametrize(("status", "quantity", "expected_status", "transition"), [
+    (" PARTIAL ", "1", "partially_resolved", "option_leg_closed"),
+    ("partial", 2, "partially_resolved", "option_leg_closed"),
+    ("full", 3, "resolved", "resolution_confirmed"),
+])
+@pytest.mark.parametrize("timing", [None, _timing(), _timing(settlement_style="unknown")],
+                         ids=["no-policy", "physical", "unknown-style"])
+def test_resolve_characterization_stock_settlement_without_waiting(
+    side, reason, status, quantity, expected_status, transition, timing,
+) -> None:
+    decision = resolve_close_reason(
+        _characterization_target(position_side=side, option_type=" CaLl "),
+        _characterization_evidence(stock_match_status=status, stock_contracts=quantity),
+        timing,
+        "invalid",
+    )
+
+    assert asdict(decision) == _characterization_output(
+        expected_status, close_reason=reason, contracts=int(quantity),
+        allocations=_CHARACTERIZATION_ALLOCATIONS, transition=transition,
+    )
+
+
+@pytest.mark.parametrize("quantity", [0, 1, 3], ids=["no-stock", "partial-stock", "full-stock"])
+def test_resolve_characterization_cash_precedes_stock(quantity: int) -> None:
+    decision = resolve_close_reason(
+        _characterization_target(),
+        _characterization_evidence(
+            stock_match_status={0: "none", 1: "partial", 3: "full"}[quantity], stock_contracts=quantity,
+        ),
+        _timing(settlement_style=" CASH "),
+        "invalid",
+    )
+
+    assert asdict(decision) == _characterization_output(
+        "needs_review", close_reason="cash_settlement",
+        codes=("cash_settlement_unsupported_v1",), transition="needs_review",
+    )
+
+
+@pytest.mark.parametrize(("timing", "code"), [
+    (None, "lifecycle_timing_policy_unavailable"),
+    (_timing(settlement_style=""), "physical_settlement_not_proven"),
+    (_timing(settlement_style=None), "physical_settlement_not_proven"),
+    (_timing(settlement_style="unknown"), "physical_settlement_not_proven"),
+], ids=["missing-policy", "empty-style", "missing-style", "unknown-style"])
+def test_resolve_characterization_missing_physical_proof_precedes_clock(timing, code) -> None:
+    decision = resolve_close_reason(
+        _characterization_target(), _characterization_evidence(), timing, "invalid",
+    )
+
+    assert asdict(decision) == _characterization_output(
+        "needs_review", codes=(code,), transition="needs_review",
+    )
+
+
+@pytest.mark.parametrize(("now", "expected"), [
+    (199, _characterization_output("cause_pending", codes=("awaiting_out_of_order_pair",))),
+    (200, _characterization_output(
+        "cause_pending", codes=("awaiting_settlement_evidence",), transition="option_leg_closed",
+    )),
+    (299, _characterization_output(
+        "cause_pending", codes=("awaiting_settlement_evidence",), transition="option_leg_closed",
+    )),
+    ("300", _characterization_output(
+        "resolved", close_reason="expiration_no_settlement", contracts=3,
+        allocations=_CHARACTERIZATION_ALLOCATIONS, transition="resolution_confirmed",
+    )),
+    (301, _characterization_output(
+        "resolved", close_reason="expiration_no_settlement", contracts=3,
+        allocations=_CHARACTERIZATION_ALLOCATIONS, transition="resolution_confirmed",
+    )),
+], ids=["before-pairing", "at-pairing", "before-deadline", "at-deadline", "after-deadline"])
+def test_resolve_characterization_expiration_time_boundaries(now, expected) -> None:
+    decision = resolve_close_reason(
+        _characterization_target(),
+        _characterization_evidence(
+            observation_complete=True, broker_option_position_absent=True,
+            projection_matches_frozen_remaining=True, no_stock_settlement=True, no_normal_order=True,
+        ),
+        _timing(settlement_style=" PHYSICAL "),
+        now,
+    )
+
+    assert asdict(decision) == expected
+
+
+@pytest.mark.parametrize(("target_overrides", "evidence_overrides"), [
+    ({}, {"observation_complete": False}),
+    ({}, {"broker_option_position_absent": False}),
+    ({}, {"projection_matches_frozen_remaining": False}),
+    ({"reservation_exclusive": False}, {}),
+    ({"competing_effective_consumption": True}, {}),
+    ({}, {"no_stock_settlement": False}),
+    ({}, {"no_normal_order": False}),
+], ids=["observation", "position", "projection", "reservation", "consumption", "stock", "order"])
+def test_resolve_characterization_each_expiration_proof_is_required(target_overrides, evidence_overrides) -> None:
+    decision = resolve_close_reason(
+        _characterization_target(**target_overrides),
+        _characterization_evidence(**{
+            "observation_complete": True,
+            "broker_option_position_absent": True,
+            "projection_matches_frozen_remaining": True,
+            "no_stock_settlement": True,
+            "no_normal_order": True,
+            **evidence_overrides,
+        }),
+        _timing(),
+        300,
+    )
+
+    assert asdict(decision) == _characterization_output(
+        "needs_review", codes=("settlement_observation_incomplete",), transition="needs_review",
+    )
+
+
+@pytest.mark.parametrize(("timing", "now", "expected"), [
+    (_timing(pairing_until_ms=300, settlement_deadline_ms=200), 250, _characterization_output(
+        "cause_pending", codes=("awaiting_out_of_order_pair",),
+    )),
+    (_timing(pairing_until_ms=300, settlement_deadline_ms=300), 300, _characterization_output(
+        "needs_review", codes=("settlement_observation_incomplete",), transition="needs_review",
+    )),
+    (_timing(settlement_deadline_ms="invalid"), 199, _characterization_output(
+        "cause_pending", codes=("awaiting_out_of_order_pair",),
+    )),
+], ids=["pairing-checked-before-deadline", "coincident-boundaries", "deadline-not-read-before-pairing"])
+def test_resolve_characterization_wait_check_order(timing, now, expected) -> None:
+    decision = resolve_close_reason(
+        _characterization_target(), _characterization_evidence(), timing, now,
+    )
+
+    assert asdict(decision) == expected
+
+
+@pytest.mark.parametrize(("stock_contracts", "exception_type"), [
+    (None, TypeError), ("1.0", ValueError), ("bad", ValueError),
+    (float("nan"), ValueError), (float("inf"), OverflowError),
+], ids=["none", "decimal-string", "text", "nan", "inf"])
+def test_resolve_characterization_stock_conversion_exceptions_precede_conflicts(
+    stock_contracts, exception_type,
+) -> None:
+    with pytest.raises(exception_type) as caught:
+        resolve_close_reason(
+            _characterization_target(),
+            _characterization_evidence(
+                option_close_present=False, stock_contracts=stock_contracts, projection_drift=True,
+            ),
+            None,
+            "invalid",
+        )
+
+    assert type(caught.value) is exception_type
+
+
+@pytest.mark.parametrize("stock_contracts", [True, 1.9, " 1 "], ids=["bool", "fraction", "padded-string"])
+def test_resolve_characterization_stock_int_coercion(stock_contracts) -> None:
+    # The typed input is normally an int. Freeze the existing coercion at this
+    # public boundary too; this refactor must not silently add stricter checks.
+    decision = resolve_close_reason(
+        _characterization_target(),
+        _characterization_evidence(stock_match_status="partial", stock_contracts=stock_contracts),
+        None,
+        "invalid",
+    )
+
+    assert asdict(decision) == _characterization_output(
+        "partially_resolved", close_reason="assignment", contracts=1,
+        allocations=_CHARACTERIZATION_ALLOCATIONS, transition="option_leg_closed",
+    )
+
+
+@pytest.mark.parametrize(("evidence_overrides", "timing", "now", "exception_type"), [
+    pytest.param(
+        {"option_close_price": 1, "exact_normal_order": True, "exact_normal_close_deal": True,
+         "option_execution_time_ms": "bad"},
+        _timing(last_trade_cutoff_ms=None), 100, ValueError, id="execution-before-cutoff",
+    ),
+    pytest.param(
+        {"option_close_price": 1, "exact_normal_order": True, "exact_normal_close_deal": True},
+        _timing(last_trade_cutoff_ms=None), 100, TypeError, id="cutoff-conversion",
+    ),
+    pytest.param({}, _timing(pairing_until_ms=None), "bad", ValueError, id="now-before-pairing"),
+    pytest.param({}, _timing(pairing_until_ms=None), 100, TypeError, id="pairing-conversion"),
+    pytest.param({}, _timing(settlement_deadline_ms=None), 200, TypeError, id="deadline-conversion"),
+    pytest.param(
+        {"stock_match_status": "full", "stock_contracts": 3, "proposed_allocations": (None,)},
+        None, "bad", TypeError, id="resolved-allocation-copy",
+    ),
+    pytest.param(
+        {"option_close_present": False, "evidence_ids": None},
+        None, "bad", TypeError, id="evidence-id-normalization-even-when-not-started",
+    ),
+])
+def test_resolve_characterization_conversion_exceptions(evidence_overrides, timing, now, exception_type) -> None:
+    with pytest.raises(exception_type) as caught:
+        resolve_close_reason(
+            _characterization_target(), _characterization_evidence(**evidence_overrides), timing, now,
+        )
+
+    assert type(caught.value) is exception_type
+
+
+@pytest.mark.parametrize(("remaining", "evidence_overrides", "exception_type"), [
+    ("2.0", {"option_close_present": False}, ValueError),
+    ("2", {"stock_match_status": "full", "stock_contracts": 2,
+           "option_close_price": 1, "exact_normal_order": True, "exact_normal_close_deal": True}, TypeError),
+], ids=["remaining-int-conversion", "trade-raw-remaining-sum"])
+def test_resolve_characterization_remaining_conversion_exceptions(remaining, evidence_overrides, exception_type) -> None:
+    with pytest.raises(exception_type) as caught:
+        resolve_close_reason(
+            _target(frozen_preterminal_remaining_by_lot={"lot-1": remaining}),
+            _characterization_evidence(**evidence_overrides),
+            _timing(),
+            100,
+        )
+
+    assert type(caught.value) is exception_type
+
+
+def test_resolve_characterization_decision_copies_allocations_and_preserves_inputs() -> None:
+    target = _characterization_target()
+    evidence = _characterization_evidence(stock_match_status="full", stock_contracts=3)
+    before_target = deepcopy(target)
+    before_evidence = deepcopy(evidence)
+
+    decision = resolve_close_reason(target, evidence, None, "invalid")
+
+    assert asdict(decision) == _characterization_output(
+        "resolved", close_reason="assignment", contracts=3,
+        allocations=_CHARACTERIZATION_ALLOCATIONS, transition="resolution_confirmed",
+    )
+    assert target == before_target
+    assert evidence == before_evidence
+    for output_allocation, input_allocation in zip(decision.proposed_allocations, evidence.proposed_allocations):
+        assert output_allocation is not input_allocation
+    decision.proposed_allocations[0]["contracts_allocated"] = 999
+    assert evidence == before_evidence

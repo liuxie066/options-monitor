@@ -21,12 +21,19 @@ case（包括 2026-09-30 约 20:48 CST 只读观察到的 `lx/0700.HK/430P` 四�
 | 责任 | owner |
 | --- | --- |
 | 零价 close 入口与预览 | `src/application/trades/lifecycle.py::_resolve_zero_price_option_close` |
+| 平仓原因领域决策 | `domain/domain/option_close_reason.py::resolve_close_reason` |
 | 公开记账边界 | `src/application/ledger/api.py::record_zero_price_option_close` |
 | 单事务即时经济平仓 | `src/application/ledger/writer_lifecycle_evidence.py::record_zero_price_option_close_atomically` |
 | 待定原因与精确 replacement | `src/application/trades/lifecycle_reconciliation.py`、`src/application/ledger/writer_lifecycle_allocation.py` |
 | 经济事实、资本时间与原因待定收益 | `domain/domain/ledger/economics.py`、`domain/domain/performance/weighted_reducer.py` |
 
 新成交入口原子写入已确认经济平仓；旧 reservation facade 仍有自身兼容职责，不能从它的结果推断新成交未写 close。风险与仓位消费者按同一有效代次读取数量和待交收约束。
+
+`resolve_close_reason` 保留为唯一领域决策 owner 和公开入口。同模块私有 helper 分别核对
+股票数量与匹配状态、收集证据冲突、判断普通成交截止、处理零价交割和到期负证据。
+入口维持目标校验、股票状态与数量校验、证据冲突、成交是否存在、价格与精确普通成交证据的顺序；
+零价路径先处理现金交割复核，再处理股票匹配，最后检查实物交割等待窗和完整负证据。
+张数、逐 lot 分配、证据 ID、原因码、公开转换及转换异常均沿用原合同；不提前转换时间或合并数量求和。
 
 ## 当前合同
 
@@ -237,6 +244,7 @@ Control 仍以同一有效投影看剩余张数，不把原因未定伪装成已
 
 ## 验证入口
 
+- `tests/test_option_close_reason.py`：公开入口的冻结刻画覆盖完整输出、优先级、截止边界、输入转换异常和分配副本；重构前后使用逐字相同的测试文件。
 - `tests/test_trades_resolver_close.py`、`tests/test_trades_lifecycle_runtime.py`：真实 resolver/生命周期 facade 的即时数量变化、原因 pending、重复及失败回滚。
 - `tests/test_lifecycle_settlement_semantics.py`、`tests/test_trade_receipt_inbox_lifecycle.py`：结算、Inbox 与幂等恢复。
 - `tests/test_lifecycle_review_timing.py::test_after_deadline_stock_settlement_persists_conflict_in_case_and_trusted_snapshot`：截止门后迟到交割持久化冲突，重开隔离账本后直接查询与可信快照一致，原经济事件与 allocation 不变。
