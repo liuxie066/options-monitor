@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## 4.6.92 - 2026-12-09
+
+### Bug Fixes
+- 去掉每日决策简报中 Covered Call（CC）持仓平仓标题行多余的 `CC` 策略标签，统一展示为 `标的｜到期日 行权价 Call｜建议平仓`（卡片与纯文本保留序号前缀），保留 `CSP`、`Wheel`、`组合增强` 及参考指标展示不变。
+- 修复期权绩效现金流归约中经 `close_type` 标记的 `assignment` / `exercise` 平仓别名未阻断非零期权本金的问题，与 `expire_*` 零本金终结校验口径保持一致。
+- 修复 Code Health 已发布修复 PR 在人工合并前被外部 rebase 或更新分支后无法核销为 `merged` 的问题，在核验 PR 身份、全部必需 CI 与 `mergeCommit` 严格前进于基线且属于 `origin/main` 后记录 `external_head_updated=true` 结单，同时继续阻断开放或关闭态的外部 HEAD 变更。
+
 ## 4.6.91 - 2026-12-08
 
 ### Bug Fixes

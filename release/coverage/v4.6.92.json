@@ -1,0 +1,96 @@
+{
+  "schema_version": "release_delta_coverage.v2",
+  "target_version": "4.6.92",
+  "base": {
+    "tag": "v4.6.91",
+    "commit": "23c1333e79fc0f8a1e37fd4dc20377e0f775c0d5"
+  },
+  "reviewed_head": "45c705d00f6e0e67af11249226027c965238a4bf",
+  "commits": [
+    {
+      "sha": "46560b6128bb9feb59355e9693b24461e5931e6a",
+      "subject": "fix(performance): guard nonzero option price on assignment/exercise close aliases (#1421)"
+    },
+    {
+      "sha": "d58c018d3f0e110fb8283f9899b2521b85f22daf",
+      "subject": "test(prune): prune 520 redundant pure-domain tests via mutation set cover (#1422)"
+    },
+    {
+      "sha": "c2b6ce5e19fa9129703691a262751035b36e53fa",
+      "subject": "fix(code-health): reconcile externally rebased merged repair PRs (#1428)"
+    },
+    {
+      "sha": "441e39fb32a69e903424bc35d6aa992cd58aee42",
+      "subject": "test(prune): prune 114 redundant pure-domain tests via mutation set cover (batch 2) (#1429)"
+    },
+    {
+      "sha": "45c705d00f6e0e67af11249226027c965238a4bf",
+      "subject": "fix(reports): omit redundant CC label in position close headers (#1430)"
+    }
+  ],
+  "release_notes": [
+    {
+      "category": "Bug Fixes",
+      "text": "去掉每日决策简报中 Covered Call（CC）持仓平仓标题行多余的 `CC` 策略标签，统一展示为 `标的｜到期日 行权价 Call｜建议平仓`（卡片与纯文本保留序号前缀），保留 `CSP`、`Wheel`、`组合增强` 及参考指标展示不变。",
+      "commits": [
+        "45c705d00f6e0e67af11249226027c965238a4bf"
+      ]
+    },
+    {
+      "category": "Bug Fixes",
+      "text": "修复期权绩效现金流归约中经 `close_type` 标记的 `assignment` / `exercise` 平仓别名未阻断非零期权本金的问题，与 `expire_*` 零本金终结校验口径保持一致。",
+      "commits": [
+        "46560b6128bb9feb59355e9693b24461e5931e6a"
+      ]
+    },
+    {
+      "category": "Bug Fixes",
+      "text": "修复 Code Health 已发布修复 PR 在人工合并前被外部 rebase 或更新分支后无法核销为 `merged` 的问题，在核验 PR 身份、全部必需 CI 与 `mergeCommit` 严格前进于基线且属于 `origin/main` 后记录 `external_head_updated=true` 结单，同时继续阻断开放或关闭态的外部 HEAD 变更。",
+      "commits": [
+        "c2b6ce5e19fa9129703691a262751035b36e53fa"
+      ]
+    }
+  ],
+  "no_release_note": [
+    {
+      "commit": "d58c018d3f0e110fb8283f9899b2521b85f22daf",
+      "reason": "Internal test-suite deduplication via mutation set cover only; zero production code or user-facing behavior changed."
+    },
+    {
+      "commit": "441e39fb32a69e903424bc35d6aa992cd58aee42",
+      "reason": "Internal test-suite deduplication (batch 2) via mutation set cover only; zero production code or user-facing behavior changed."
+    }
+  ],
+  "design_evidence": [
+    {
+      "commit": "46560b6128bb9feb59355e9693b24461e5931e6a",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1421"
+      ]
+    },
+    {
+      "commit": "d58c018d3f0e110fb8283f9899b2521b85f22daf",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1422"
+      ]
+    },
+    {
+      "commit": "c2b6ce5e19fa9129703691a262751035b36e53fa",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1428"
+      ]
+    },
+    {
+      "commit": "441e39fb32a69e903424bc35d6aa992cd58aee42",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1429"
+      ]
+    },
+    {
+      "commit": "45c705d00f6e0e67af11249226027c965238a4bf",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1430"
+      ]
+    }
+  ]
+}
