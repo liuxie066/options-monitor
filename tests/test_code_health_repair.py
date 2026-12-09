@@ -2339,3 +2339,152 @@ def test_stale_dependency_refactor_pr_remeasures_complexity_and_characterization
     assert updated["complexity_before"]["target"] == 5 and updated["complexity_after"]["target"] == 1
     assert updated["baseline"]["exit_code"] == 0 and updated["fixed_verification"]["exit_code"] == 0
     assert not list(record.parent.glob("rebase-*/baseline-worktree"))
+
+
+def _passing_repair_checks():
+    return [
+        {"name": name, "status": "COMPLETED", "conclusion": "SUCCESS"}
+        for name in sorted(repair.REQUIRED_REPAIR_CHECKS)
+    ]
+
+
+def test_external_rebased_merged_pr_reconciles_and_unblocks_overlapping_work(tmp_path, monkeypatch):
+    source, root, config, run, record, tree, task_id, old_base, old_head, new_main, branch = (
+        _stale_dependency_pr_fixture(tmp_path, monkeypatch)
+    )
+    # Simulate a human rebasing and squash-merging the PR onto new_main on GitHub.
+    (source / "src/example.py").write_text("def add(a, b):\n    return a + b\n")
+    git(source, "add", "src/example.py")
+    git(source, "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+        "commit", "-qm", f"fix(code-health): repair {task_id} (#1397)")
+    merge_commit = git(source, "rev-parse", "HEAD")
+    external_head = "a" * 40
+    assert external_head != old_head and external_head != merge_commit
+
+    # Add a downstream overlapping task touching src/example.py; it must be unblocked after reconciliation.
+    second_item = {**finding(), "key": "example:followup-bug", "commit": new_main,
+                   "title": "Follow-up on example.py", "summary": "second"}
+    second_id = repair.persist_findings(root, run, {"confirmed_findings": [second_item]}, new_main)[0]
+    assert second_id != task_id
+    second_record = root / "repairs" / second_id / "task.json"
+    second_task = json.loads(second_record.read_text())
+    second_task["created_at"] = "2099-01-01T00:00:00+00:00"
+    repair.save(second_record, second_task)
+    before_all = [(p, json.loads(p.read_text())) for p in sorted((root / "repairs").glob("*/task.json"))]
+    assert f"overlapping earlier local work requires resolution: {task_id}" in (
+        repair._admission_reason(second_task, before_all, config, {}, root=root, path=second_record) or ""
+    )
+
+    original_run = repair.run
+    pushed = []
+
+    def fake_run(argv, **kwargs):
+        if argv[0] == "github-client":
+            return json.dumps({
+                "number": 1397, "url": "https://github.com/fixture/repo/pull/1397",
+                "state": "MERGED", "headRefOid": external_head, "headRefName": branch,
+                "baseRefName": "main", "headRepository": {"nameWithOwner": "fixture/repo"},
+                "mergeCommit": {"oid": merge_commit}, "mergedAt": "2026-12-08T08:20:41Z",
+                "statusCheckRollup": _passing_repair_checks(),
+                "mergeable": "UNKNOWN", "mergeStateStatus": "UNKNOWN",
+            })
+        if argv[0] == "git" and "push" in argv:
+            pushed.append(argv)
+            return ""
+        return original_run(argv, **kwargs)
+
+    monkeypatch.setattr(repair, "run", fake_run)
+    out = repair.deliver_repairs(root, config, run, time.monotonic() + 120, authorized=True, only_published_prs=True)
+    assert out["merged"] == [task_id] and out["manual_todo"] == [] and not pushed
+    res = out["results"][0]
+    assert res["status"] == "merged" and res["merge_proven"] and res["external_head_updated"]
+    assert res["pr"]["head"] == external_head and res["pr"]["merge_commit"] == merge_commit
+
+    saved = json.loads(record.read_text())
+    assert saved["status"] == "merged" and saved["delivery"]["complete"] is True
+    # Keep delivery.head at the locally verified head so downstream release gates never misrepresent external edits.
+    assert saved["delivery"]["head"] == old_head
+    assert saved["delivery"]["merge_proof"] == {
+        "head": old_head,
+        "merged_head": external_head,
+        "external_head_updated": True,
+        "merge_commit": merge_commit,
+        "merged_at": "2026-12-08T08:20:41Z",
+        "main_ref": "refs/remotes/origin/main",
+    }
+    after_all = [(p, json.loads(p.read_text())) for p in sorted((root / "repairs").glob("*/task.json"))]
+    assert repair._admission_reason(second_task, after_all, config, {}, root=root, path=second_record) is None
+    # Re-running delivery is idempotent and skips completed tasks.
+    assert repair.deliver_repairs(root, config, run, time.monotonic() + 120, authorized=True, only_published_prs=True)["processed"] == []
+
+
+@pytest.mark.parametrize("case", ["ci_failed", "ci_pending", "open_wrong_head", "wrong_pr_number", "unchanged_base", "unreachable_merge", "stale_merge_deps"])
+def test_external_merged_pr_still_enforces_all_safety_gates(tmp_path, monkeypatch, case):
+    source, root, config, run, record, tree, task_id, old_base, old_head, new_main, branch = (
+        _stale_dependency_pr_fixture(tmp_path, monkeypatch)
+    )
+    (source / "src/example.py").write_text("def add(a, b):\n    return a + b\n")
+    git(source, "add", "src/example.py")
+    git(source, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "merged on main")
+    valid_merge = git(source, "rev-parse", "HEAD")
+
+    # Prepare an unreachable commit off main and a stale-deps commit on main when needed.
+    external_head = "b" * 40
+    checks = _passing_repair_checks()
+    pr_state = "MERGED"
+    pr_number = 1397
+    merge_commit = valid_merge
+    if case == "ci_failed":
+        checks[0]["conclusion"] = "FAILURE"
+    elif case == "ci_pending":
+        checks.pop()
+    elif case == "open_wrong_head":
+        pr_state = "OPEN"
+    elif case == "wrong_pr_number":
+        pr_number = 9999
+    elif case == "unchanged_base":
+        merge_commit = old_base
+    elif case == "unreachable_merge":
+        git(source, "checkout", "-q", "-b", "detached-side", new_main)
+        (source / "docs/NOTE.md").write_text("side branch\n")
+        git(source, "add", "docs/NOTE.md")
+        git(source, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "side")
+        merge_commit = git(source, "rev-parse", "HEAD")
+        git(source, "checkout", "-q", "main")
+    elif case == "stale_merge_deps":
+        # Revert pyproject.toml back to old_base on main so merge_commit fails dependency_inputs_match.
+        (source / "pyproject.toml").write_text("[tool.ruff]\nline-length = 100\n")
+        git(source, "add", "pyproject.toml")
+        git(source, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "stale deps")
+        merge_commit = git(source, "rev-parse", "HEAD")
+
+    original_run = repair.run
+
+    def fake_run(argv, **kwargs):
+        if argv[0] == "github-client":
+            return json.dumps({
+                "number": pr_number, "url": f"https://github.com/fixture/repo/pull/{pr_number}",
+                "state": pr_state, "headRefOid": external_head, "headRefName": branch,
+                "baseRefName": "main", "headRepository": {"nameWithOwner": "fixture/repo"},
+                "mergeCommit": {"oid": merge_commit} if pr_state == "MERGED" else None,
+                "mergedAt": "2026-12-08T08:20:41Z" if pr_state == "MERGED" else None,
+                "statusCheckRollup": checks,
+                "mergeable": "MERGEABLE", "mergeStateStatus": "CLEAN",
+            })
+        return original_run(argv, **kwargs)
+
+    monkeypatch.setattr(repair, "run", fake_run)
+    out = repair.deliver_repairs(root, config, run, time.monotonic() + 120, authorized=True, only_published_prs=True)
+    res = out["results"][0]
+    assert out["merged"] == []
+    saved = json.loads(record.read_text())
+    assert saved["status"] == "awaiting_delivery_authorization" and not saved["delivery"].get("complete")
+    if case == "ci_failed":
+        assert res["status"] == "ci_failed"
+        assert saved["delivery"]["ci_failure"]["head"] == external_head
+    elif case == "ci_pending":
+        assert res["status"] == "ci_pending"
+    elif case == "stale_merge_deps":
+        assert res["status"] == "blocked" and "dependency inputs changed" in res["reason"]
+    else:
+        assert res["status"] == "blocked"
