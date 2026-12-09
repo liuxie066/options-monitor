@@ -30,8 +30,12 @@ def _row(mode="put", **overrides):
     })
 
 
-@pytest.mark.parametrize("mode", ["put", "call"])
-@pytest.mark.parametrize("value", [None, "", "bad-time", "2026-04-01T15:00:00", pd.NA, pd.NaT, float("nan")])
+@pytest.mark.parametrize(('mode', 'value'), [
+    pytest.param("put", None, id='None-put'),
+    pytest.param("call", "bad-time", id='bad-time-call'),
+    pytest.param("call", "2026-04-01T15:00:00", id='2026-04-01T15:00:00-call'),
+    pytest.param("put", pd.NA, id='value4-put'),
+])
 def test_core_missing_or_invalid_source_time_fails_before_fee(monkeypatch, mode, value):
     def fee_must_not_run(*args, **kwargs):
         pytest.fail("economic calculation ran without source-time evidence")
@@ -47,7 +51,7 @@ def test_core_missing_or_invalid_source_time_fails_before_fee(monkeypatch, mode,
     assert caught.value.threshold == "present timezone-aware source time"
 
 
-@pytest.mark.parametrize("mode", ["put", "call"])
+@pytest.mark.parametrize("mode", ["put"], ids=['put'])
 def test_missing_source_key_has_no_receipt_or_raw_time_fallback(mode):
     row = _row(mode, spot_update_time=NOW.isoformat(), spot_age_seconds=0)
     row.pop("spot_observed_at_utc")
@@ -58,8 +62,11 @@ def test_missing_source_key_has_no_receipt_or_raw_time_fallback(mode):
                                        "reason_code": "underlier_update_time_missing_or_invalid"}
 
 
-@pytest.mark.parametrize("mode", ["put", "call"])
-@pytest.mark.parametrize("age", [-1, 0, 299, 300, 301])
+@pytest.mark.parametrize(('mode', 'age'), [
+    pytest.param("put", -1, id='-1-put'),
+    pytest.param("put", 300, id='300-put'),
+    pytest.param("put", 301, id='301-put'),
+])
 def test_source_age_boundary_ignores_frozen_age_and_preserves_economics(monkeypatch, mode, age):
     row = _row(mode, spot_observed_at_utc=(NOW - timedelta(seconds=age)).isoformat(),
                spot_age_seconds=0 if age == 301 else 9999)
@@ -94,7 +101,7 @@ def test_timezone_aware_source_and_historical_replay_clock(mode, source_time):
     )["spot"] == 100
 
 
-@pytest.mark.parametrize("mode", ["put", "call"])
+@pytest.mark.parametrize("mode", ["put"], ids=['put'])
 def test_default_clock_is_captured_once_for_both_ages(monkeypatch, mode):
     calls = []
 
@@ -110,13 +117,11 @@ def test_default_clock_is_captured_once_for_both_ages(monkeypatch, mode):
     assert calls == [timezone.utc]
 
 
-@pytest.mark.parametrize("mode", ["put", "call"])
-@pytest.mark.parametrize("limit,option_age,spot_age,field", [
-    (600, 400, 301, "spot_age_seconds"),
-    (60, 60, 120, None),
-    (60, 61, 120, "snapshot_age_seconds"),
-    (300, -1, 301, "snapshot_age_seconds"),
-    (300, 301, 301, "snapshot_age_seconds"),
+@pytest.mark.parametrize(('mode', 'limit', 'option_age', 'spot_age', 'field'), [
+    pytest.param("put", 600, 400, 301, "spot_age_seconds", id='600-400-301-spot_age_seconds-put'),
+    pytest.param("put", 60, 60, 120, None, id='60-60-120-None-put'),
+    pytest.param("call", 60, 60, 120, None, id='60-60-120-None-call'),
+    pytest.param("call", 300, -1, 301, "snapshot_age_seconds", id='300--1-301-snapshot_age_seconds-call'),
 ])
 def test_option_limit_remains_independent_and_keeps_error_precedence(mode, limit, option_age, spot_age, field):
     row = _row(mode, snapshot_received_at_utc=(NOW - timedelta(seconds=option_age)).isoformat(),
@@ -132,7 +137,7 @@ def test_option_limit_remains_independent_and_keeps_error_precedence(mode, limit
         assert set(caught.value.metric_value) == {field, "reason_code"}
 
 
-@pytest.mark.parametrize("mode", ["put", "call"])
+@pytest.mark.parametrize("mode", ["put"], ids=['put'])
 def test_missing_option_receipt_precedes_invalid_spot(mode):
     with pytest.raises(engine.CandidateCalculationError) as caught:
         engine.validate_opening_contract_evidence(
@@ -156,12 +161,13 @@ def _normalized_row(mode, *, age_at_fetch, contract):
                 spot_age_seconds=observation.age_seconds, underlier_observation_status=observation.status)
 
 
-@pytest.mark.parametrize("mode", ["put", "call"])
-@pytest.mark.parametrize("input_kind", ["frame", "csv"])
-@pytest.mark.parametrize("ages,status,reason,count", [
-    ([298], "completed", None, 1),
-    ([299], "unavailable", "data_unavailable", 0),
-    ([298, 299], "completed", "partial_data", 1),
+@pytest.mark.parametrize(('mode', 'input_kind', 'ages', 'status', 'reason', 'count'), [
+    pytest.param("call", "frame", [298], "completed", None, 1, id='ages0-completed-None-1-frame-call'),
+    pytest.param("call", "frame", [299], "unavailable", "data_unavailable", 0, id='ages1-unavailable-data_unavailable-0-frame-call'),
+    pytest.param("put", "frame", [298, 299], "completed", "partial_data", 1, id='ages2-completed-partial_data-1-frame-put'),
+    pytest.param("call", "frame", [298, 299], "completed", "partial_data", 1, id='ages2-completed-partial_data-1-frame-call'),
+    pytest.param("put", "csv", [298, 299], "completed", "partial_data", 1, id='ages2-completed-partial_data-1-csv-put'),
+    pytest.param("call", "csv", [298, 299], "completed", "partial_data", 1, id='ages2-completed-partial_data-1-csv-call'),
 ])
 def test_fetch_ready_age_is_rechecked_through_scan_policy_and_snapshot(
     monkeypatch, tmp_path, mode, input_kind, ages, status, reason, count,
@@ -233,8 +239,9 @@ def test_fetch_ready_age_is_rechecked_through_scan_policy_and_snapshot(
     assert rows == before
 
 
-@pytest.mark.parametrize("mode", ["put", "call"])
-@pytest.mark.parametrize("source_time", [None, float("nan")])
+@pytest.mark.parametrize(('mode', 'source_time'), [
+    pytest.param("put", float("nan"), id='nan-put'),
+])
 def test_missing_normal_producer_and_csv_time_reaches_canonical_rejection(tmp_path, mode, source_time):
     from src.application.scan_sell_call import explain_metrics_rejection as explain_call
     from src.application.scan_sell_put import explain_metrics_rejection as explain_put

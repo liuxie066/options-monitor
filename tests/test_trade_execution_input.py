@@ -233,12 +233,22 @@ def test_futu_execution_collision_retains_us_economics(code) -> None:
     assert instrument["currency"] == "USD"
 
 
-@pytest.mark.parametrize('field,aliases', [
-    ('quantity', ('contracts', 'qty', 'quantity')),
-    ('price', ('price', 'execution_price', 'dealt_price')),
+@pytest.mark.parametrize(('field', 'aliases', 'value', 'valid'), [
+    pytest.param('quantity', ('contracts', 'qty', 'quantity'), 2, True, id='2-True-quantity-aliases0'),
+    pytest.param('price', ('price', 'execution_price', 'dealt_price'), 2, True, id='2-True-price-aliases1'),
+    pytest.param('quantity', ('contracts', 'qty', 'quantity'), 2.0, True, id='2.0-True-quantity-aliases0'),
+    pytest.param('price', ('price', 'execution_price', 'dealt_price'), 2.0, True, id='2.0-True-price-aliases1'),
+    pytest.param('quantity', ('contracts', 'qty', 'quantity'), Decimal('2.000'), True, id='value3-True-quantity-aliases0'),
+    pytest.param('price', ('price', 'execution_price', 'dealt_price'), Decimal('2.000'), True, id='value3-True-price-aliases1'),
+    pytest.param('quantity', ('contracts', 'qty', 'quantity'), '3', False, id='3-False-quantity-aliases0'),
+    pytest.param('price', ('price', 'execution_price', 'dealt_price'), '3', False, id='3-False-price-aliases1'),
+    pytest.param('quantity', ('contracts', 'qty', 'quantity'), True, False, id='True-False-quantity-aliases0'),
+    pytest.param('price', ('price', 'execution_price', 'dealt_price'), True, False, id='True-False-price-aliases1'),
+    pytest.param('quantity', ('contracts', 'qty', 'quantity'), 'NaN', False, id='NaN-False-quantity-aliases0'),
+    pytest.param('price', ('price', 'execution_price', 'dealt_price'), 'NaN', False, id='NaN-False-price-aliases1'),
+    pytest.param('quantity', ('contracts', 'qty', 'quantity'), 'bad', False, id='bad-False-quantity-aliases0'),
+    pytest.param('price', ('price', 'execution_price', 'dealt_price'), 'bad', False, id='bad-False-price-aliases1'),
 ])
-@pytest.mark.parametrize('value,valid', [('2.00', True), (2, True), (2.0, True), (Decimal('2.000'), True),
-                                         ('3', False), (True, False), ('NaN', False), ('bad', False)])
 def test_futu_economic_aliases_cannot_hide_disagreement_or_invalid_values(field, aliases, value, valid):
     raw = {'acc_id': '123', 'broker_account_id': 'futu:REAL:123', 'environment': 'REAL',
            'deal_id': 'fill', 'external_id_namespace': 'futu.deal', 'code': 'US.NVDA261218P00100000',

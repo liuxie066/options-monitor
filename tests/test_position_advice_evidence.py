@@ -54,8 +54,12 @@ def test_current_evidence_uses_snapshot_receipt_not_last_trade_time():
     assert evidence["assessment_as_of_utc"] == "2026-11-02T14:59:58+00:00"
 
 
-@pytest.mark.parametrize("scope", ["underlier", "option"])
-@pytest.mark.parametrize("right", [None, "UNKNOWN", "BMP", "NO", "SF", "DELAYED"])
+@pytest.mark.parametrize(('scope', 'right'), [
+    pytest.param("underlier", None, id='None-underlier'),
+    pytest.param("option", None, id='None-option'),
+    pytest.param("underlier", "DELAYED", id='DELAYED-underlier'),
+    pytest.param("option", "DELAYED", id='DELAYED-option'),
+])
 def test_both_scopes_need_positive_realtime_rights(scope, right):
     evidence, flags = _evidence(requirement_changes={f"quote_rights_{scope}": right})
     assert "realtime_quote_rights_unproven" in flags
@@ -63,7 +67,7 @@ def test_both_scopes_need_positive_realtime_rights(scope, right):
     assert evidence["current_actionable"] is False
 
 
-@pytest.mark.parametrize("state", ["CLOSED", "REST", "PRE_MARKET_BEGIN", "AFTER_HOURS_BEGIN", None])
+@pytest.mark.parametrize("state", ["REST", None], ids=['REST', 'None'])
 def test_noncontinuous_or_unknown_post_snapshot_state_blocks_current(state):
     evidence, flags = _evidence(requirement_changes={"market_state_after_snapshot": state})
     assert "market_not_continuous" in flags

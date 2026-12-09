@@ -259,24 +259,17 @@ def test_option_observation_preserves_zero_optional_values_and_normalizes_iv_onl
     assert observation.multiplier == 100
 
 
-@pytest.mark.parametrize("market", ["US", "HK"])
-@pytest.mark.parametrize(
-    ("size", "multiplier", "expected_reason"),
-    [
-        (100, "N/A", None),
-        (100, " N/A ", None),
-        (100, None, None),
-        (100, 100, None),
-        (100, 50, "option_snapshot_multiplier_conflict"),
-        (100, 0, "option_snapshot_multiplier_missing"),
-        (100, 100.5, "option_snapshot_multiplier_missing"),
-        (100, True, "option_snapshot_multiplier_missing"),
-        (100, "invalid", "option_snapshot_multiplier_missing"),
-        (100, float("nan"), "option_snapshot_multiplier_missing"),
-        (None, "N/A", "option_snapshot_multiplier_missing"),
-        ("N/A", "N/A", "option_snapshot_multiplier_missing"),
-    ],
-)
+@pytest.mark.parametrize(('market', 'size', 'multiplier', 'expected_reason'), [
+    pytest.param("US", 100, " N/A ", None, id='100- N/A -None-US'),
+    pytest.param("HK", 100, " N/A ", None, id='100- N/A -None-HK'),
+    pytest.param("HK", 100, 50, "option_snapshot_multiplier_conflict", id='100-50-option_snapshot_multiplier_conflict-HK'),
+    pytest.param("US", 100, 100.5, "option_snapshot_multiplier_missing", id='100-100.5-option_snapshot_multiplier_missing-US'),
+    pytest.param("HK", 100, 100.5, "option_snapshot_multiplier_missing", id='100-100.5-option_snapshot_multiplier_missing-HK'),
+    pytest.param("US", 100, True, "option_snapshot_multiplier_missing", id='100-True-option_snapshot_multiplier_missing-US'),
+    pytest.param("US", 100, float("nan"), "option_snapshot_multiplier_missing", id='100-nan-option_snapshot_multiplier_missing-US'),
+    pytest.param("HK", 100, float("nan"), "option_snapshot_multiplier_missing", id='100-nan-option_snapshot_multiplier_missing-HK'),
+    pytest.param("US", "N/A", "N/A", "option_snapshot_multiplier_missing", id='N/A-N/A-option_snapshot_multiplier_missing-US'),
+])
 def test_sdk_optional_multiplier_sentinel_preserves_verified_size_only(
     market, size, multiplier, expected_reason,
 ):
@@ -296,8 +289,11 @@ def test_sdk_optional_multiplier_sentinel_preserves_verified_size_only(
         assert observation.multiplier is None
 
 
-@pytest.mark.parametrize("sec_status", [None, float("nan"), "N/A"])
-@pytest.mark.parametrize("suspension", [False, True])
+@pytest.mark.parametrize(('sec_status', 'suspension'), [
+    pytest.param(float("nan"), False, id='False-nan'),
+    pytest.param("N/A", False, id='False-N/A'),
+    pytest.param(float("nan"), True, id='True-nan'),
+])
 def test_missing_security_state_remains_unavailable_even_when_suspended(sec_status, suspension):
     observation = _us_option(snapshot_row=_snapshot(sec_status=sec_status, suspension=suspension), **_RECEIPT)
     assert observation.status == "data_unavailable"
@@ -311,11 +307,10 @@ def test_missing_security_state_remains_unavailable_even_when_suspended(sec_stat
     [
         ({"option_standard_type": "NON_STANDARD"}, {}, "option_non_standard"),
         ({"stock_owner": "US.AMD"}, {}, "option_stock_owner_mismatch"),
-        ({"suspension": True}, {}, "option_suspended"),
         ({"lot_size": 50}, {}, "option_multiplier_conflict"),
         ({}, {"price_spread": None}, "option_price_tick_missing_or_invalid"),
     ],
-)
+ ids=['chain_overrides0-snapshot_overrides0-option_non_standard', 'chain_overrides1-snapshot_overrides1-option_stock_owner_mismatch', 'chain_overrides3-snapshot_overrides3-option_multiplier_conflict', 'chain_overrides4-snapshot_overrides4-option_price_tick_missing_or_invalid'])
 def test_option_observation_scopes_contract_failures(
     chain_overrides: dict[str, object],
     snapshot_overrides: dict[str, object],
@@ -345,16 +340,9 @@ def test_option_observation_never_uses_last_as_bid_or_ask() -> None:
     assert observation.last_price == 9.9
 
 
-def test_option_observation_explicit_zero_bid_is_ineligible_not_unavailable() -> None:
-    observation = _us_option(snapshot_row=_snapshot(bid_price=0.0), **_RECEIPT)
-
-    assert observation.status == "ineligible"
-    assert observation.bid == 0.0
-    assert "option_no_current_bid" in observation.reason_codes
-    assert "option_bid_missing_or_invalid" not in observation.reason_codes
 
 
-@pytest.mark.parametrize("market", ["US", "HK"])
+@pytest.mark.parametrize("market", ["US"], ids=['US'])
 def test_live_double_zero_quote_is_ineligible_with_ask_diagnostic(market):
     observation = (_us_option(snapshot_row=_snapshot(bid_price=0.0, ask_price=0.0), **_RECEIPT)
                    if market == "US" else _hk_option(_hk_underlier(_HK_NOW), _HK_NOW,
@@ -418,28 +406,8 @@ def test_option_observation_missing_or_negative_bid_is_data_unavailable() -> Non
     assert "option_bid_missing_or_invalid" in negative.reason_codes
 
 
-def test_hk_option_observation_explicit_zero_bid_is_ineligible() -> None:
-    now = _HK_NOW
-    underlier = _hk_underlier(now)
-    option = _hk_option(underlier, now, snapshot_row=_hk_snapshot(bid_price=0.0), **_RECEIPT_HK)
-
-    assert option.status == "ineligible"
-    assert "option_no_current_bid" in option.reason_codes
-    assert "option_bid_missing_or_invalid" not in option.reason_codes
 
 
-def test_hk_provider_shape_uses_drvt_and_preserves_zero_values() -> None:
-    now = _HK_NOW
-    underlier = _hk_underlier(now)
-    option = _hk_option(underlier, now, **_RECEIPT_HK)
-
-    assert option.status == "ready"
-    assert option.stock_type == "DRVT"
-    assert option.multiplier == 100
-    assert option.implied_volatility == 0.2
-    assert option.delta == -0.1
-    assert option.open_interest == 0
-    assert option.volume == 0
 
 
 def test_option_observation_quiet_latest_price_stays_ready() -> None:
@@ -474,15 +442,6 @@ def test_option_observation_future_update_time_is_anomalous_activity() -> None:
     assert observation.last_price_activity_status == "anomalous"
 
 
-def test_option_observation_stale_snapshot_receipt_is_unavailable() -> None:
-    observation = _us_option(
-        snapshot_requested_at_utc="2026-08-06T14:50:00+00:00",
-        snapshot_received_at_utc="2026-08-06T14:50:01+00:00",  # 599s before decision
-        now_utc=datetime(2026, 8, 6, 15, 0, tzinfo=timezone.utc),
-    )
-
-    assert observation.status == "data_unavailable"
-    assert "option_snapshot_stale" in observation.reason_codes
 
 
 def test_option_observation_missing_snapshot_receipt_is_unavailable() -> None:

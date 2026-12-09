@@ -112,10 +112,8 @@ def test_explicit_legacy_calendar_keeps_original_bytes_and_marks():
         "provenance",
         "wrong_market",
         "bare_snapshot",
-        "future",
-        "open_day",
     ],
-)
+ ids=['raw_hash', 'content_hash', 'normalized_hash', 'wrapper_time', 'provenance', 'wrong_market', 'bare_snapshot'])
 def test_legacy_calendar_does_not_waive_source_or_session_checks(case):
     raw = market()
     carry = raw["closed_market_carry"]

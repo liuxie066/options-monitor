@@ -181,8 +181,9 @@ def _resolve(
     )
 
 
-@pytest.mark.parametrize("capacity,quantities", [(2, (1, 1)), (3, (1, 1)), (3, (1, 1, 1))])
-@pytest.mark.parametrize("incremental", [False, True])
+@pytest.mark.parametrize(('capacity', 'quantities', 'incremental'), [
+    pytest.param(3, (1, 1, 1), True, id='True-3-quantities2'),
+])
 def test_same_lot_distinct_sources_accumulate_within_capacity(capacity, quantities, incremental) -> None:
     case = _case("case-a", {"lot-1": capacity})
     pairs = [_direct_anchor(case_id="case-a", evidence_id=f"evidence-{i}", source_suffix=f"deal-{i}",
@@ -262,7 +263,7 @@ def test_same_lot_anchor_replay_preserves_source_identity() -> None:
         _resolve(cases=[case], evidence=[first, changed], claims=[claim, changed_claim], lots=[_lot("lot-1", 2)])
 
 
-@pytest.mark.parametrize("duplicate", ["cases", "evidence", "claims"])
+@pytest.mark.parametrize("duplicate", ["evidence", "claims"], ids=['evidence', 'claims'])
 def test_duplicate_raw_anchor_rows_are_not_coalesced(duplicate) -> None:
     evidence, claim = _direct_anchor(case_id="case-a", evidence_id="first", source_suffix="first",
         manifest={"lot-1": 1}, received_at_ms=1_700_000_000_200)

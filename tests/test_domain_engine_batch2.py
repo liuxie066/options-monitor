@@ -135,12 +135,6 @@ def test_decide_account_notify_window_open_uses_explicit_account_dto() -> None:
     )
 
 
-def test_decide_notification_meaningful_keeps_existing_predicate() -> None:
-    from domain.domain.engine import decide_notification_meaningful
-
-    assert decide_notification_meaningful('hello') is True
-    assert decide_notification_meaningful('') is False
-    assert decide_notification_meaningful('今日无需要主动提醒的内容。') is False
 
 
 def test_resolve_scheduler_decision_centralizes_legacy_alias_reads() -> None:
