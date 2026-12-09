@@ -471,32 +471,12 @@ def validate_option_contract_evidence(
     return evidence
 
 
-def _validate_option_contract_evidence(
-    raw: dict[str, Any] | Any,
+def _validate_option_opening_status(
+    raw: dict[str, Any],
     *,
-    mode: StrategyMode | str,
     quote_side: Literal["buy", "sell"],
-    now_utc: Any,
-    max_snapshot_age_seconds: int,
-    allow_closed_market_reference: bool,
-    quote_integrity_mode: Literal["v2", "legacy_v1"],
-) -> tuple[dict[str, Any], tuple[str, ...]]:
-    """Validate a standard option observation for the side being estimated.
-
-    Buybacks can use a positive ask with zero bid. The normalized sell-side
-    ``option_no_current_bid`` exclusion is the only non-ready observation accepted for buys;
-    all identity, freshness and other eligibility checks remain required.
-    """
-    if quote_side not in {"buy", "sell"}:
-        raise ValueError("quote_side must be buy or sell")
-    mode_norm = normalize_strategy_mode(mode)
-    if not isinstance(raw, dict):
-        raise CandidateCalculationError(
-            "candidate_input_invalid",
-            "candidate input must be an object",
-            metric_value=type(raw).__name__,
-            threshold="object",
-        )
+) -> tuple[str, Any, bool, bool]:
+    """Check ordinary status failures, deferring no-bid rejection until freshness."""
     opening_status = _first_text(raw, "opening_contract_status").lower()
     reason_codes = raw.get("opening_contract_reason_codes")
     no_bid_observation = (
@@ -520,6 +500,16 @@ def _validate_option_contract_evidence(
             },
             threshold="ready",
         )
+    return opening_status, reason_codes, no_bid_observation, buyback_without_bid
+
+
+def _validate_option_underlier_status(
+    raw: dict[str, Any],
+    *,
+    now_utc: Any,
+    allow_closed_market_reference: bool,
+) -> dict[str, Any] | None:
+    """Require a ready underlier or reverify the explicitly allowed closed reference."""
     underlier_status = _first_text(raw, "underlier_observation_status").lower()
     if not underlier_status:
         raise CandidateCalculationError(
@@ -559,12 +549,16 @@ def _validate_option_contract_evidence(
             },
             threshold="ready",
         )
+    return reference
 
-    decision_now = _decision_now(now_utc)
-    validate_opening_quote_freshness(
-        raw, now_utc=decision_now, max_snapshot_age_seconds=max_snapshot_age_seconds,
-    )
 
+def _validate_option_spot_freshness(
+    raw: dict[str, Any],
+    *,
+    decision_now: datetime,
+    reference: dict[str, Any] | None,
+) -> datetime:
+    """Check source time independently of receipt age, retaining reference exemptions."""
     spot_observed_text = _first_text(raw, "spot_observed_at_utc")
     spot_observed = _parse_decision_time(spot_observed_text)
     if spot_observed is None:
@@ -591,15 +585,11 @@ def _validate_option_contract_evidence(
             metric_value={"spot_age_seconds": spot_age, "reason_code": "underlier_quote_stale"},
             threshold=300,
         )
+    return spot_observed
 
-    # No current bid is a time-sensitive market fact, unlike contract identity.
-    # Recheck both source and receipt age before treating it as a definite skip.
-    if no_bid_observation and not buyback_without_bid:
-        raise CandidateCalculationError(
-            REJECT_CONTRACT_INELIGIBLE, "normalized OpenD contract has no current bid",
-            metric_value={"status": opening_status, "reason_codes": reason_codes}, threshold="ready",
-        )
 
+def _validate_option_identity(raw: dict[str, Any], *, mode_norm: StrategyMode) -> None:
+    """Check option type, standard deliverable and owner binding in that order."""
     option_type = _first_text(raw, "option_type").lower()
     if not option_type:
         raise CandidateCalculationError(
@@ -635,6 +625,11 @@ def _validate_option_contract_evidence(
             threshold="non-empty",
         )
 
+
+def _validate_option_bid_ask(
+    raw: dict[str, Any], *, quote_side: Literal["buy", "sell"],
+) -> tuple[float, float]:
+    """Allow zero bid only for buys while requiring a positive, uncrossed ask."""
     if quote_side == "buy" and _coerce_float(raw.get("bid")) == 0:
         bid = 0.0
     else:
@@ -647,7 +642,11 @@ def _validate_option_contract_evidence(
             metric_value={"bid": bid, "ask": ask},
             threshold="ask >= bid",
         )
-    price_tick = _required_positive_float(raw, "price_tick")
+    return bid, ask
+
+
+def _validate_option_multiplier(raw: dict[str, Any]) -> int:
+    """Check all bindings are present before validating and comparing their values."""
     for field in ("multiplier", "chain_multiplier", "snapshot_multiplier"):
         if _is_missing(raw.get(field)):
             raise CandidateCalculationError(
@@ -670,7 +669,16 @@ def _validate_option_contract_evidence(
             },
             threshold="all equal",
         )
+    return multiplier
 
+
+def _validate_option_dte(
+    raw: dict[str, Any],
+    *,
+    decision_now: datetime,
+    reference: dict[str, Any] | None,
+) -> int:
+    """Validate query DTE and, for closed references, return the verified reference DTE."""
     dte = _required_positive_int(raw, "dte")
     return_dte = dte
     if reference is not None:
@@ -685,18 +693,30 @@ def _validate_option_contract_evidence(
         except (TypeError, ValueError) as exc:
             raise CandidateCalculationError(REJECT_EVIDENCE_UNAVAILABLE,
                 "reference and query DTE evidence disagree", threshold="expiry bound to both dates") from exc
-    strike = _required_positive_float(raw, "strike")
-    spot = _required_positive_float(raw, "spot")
+    return return_dte
+
+
+def _validate_option_evidence_integrity(
+    raw: dict[str, Any],
+    evidence: dict[str, Any],
+    *,
+    mode_norm: StrategyMode,
+    quote_integrity_mode: Literal["v2", "legacy_v1"],
+    spot_observed: datetime,
+    reference: dict[str, Any] | None,
+    max_snapshot_age_seconds: int,
+) -> tuple[str, ...]:
+    """Adapt the shared integrity result without admitting IV or intrinsic policy here."""
     diagnostic_flags: tuple[str, ...] = ()
     sync_drift_seconds: float | None = None
     if quote_integrity_mode == "v2":
         integrity = evaluate_option_quote_integrity(
             option_type=mode_norm,
-            bid=bid,
-            ask=ask,
-            strike=strike,
-            spot=spot,
-            price_tick=price_tick,
+            bid=evidence["bid"],
+            ask=evidence["ask"],
+            strike=evidence["strike"],
+            spot=evidence["spot"],
+            price_tick=evidence["price_tick"],
             implied_volatility=_coerce_float(raw.get("implied_volatility")),
             market=_first_text(raw, "market") or None,
             spot_observed_at_utc=spot_observed,
@@ -725,7 +745,63 @@ def _validate_option_contract_evidence(
                 },
                 threshold=threshold,
             )
-    return {
+    return diagnostic_flags
+
+
+def _validate_option_contract_evidence(
+    raw: dict[str, Any] | Any,
+    *,
+    mode: StrategyMode | str,
+    quote_side: Literal["buy", "sell"],
+    now_utc: Any,
+    max_snapshot_age_seconds: int,
+    allow_closed_market_reference: bool,
+    quote_integrity_mode: Literal["v2", "legacy_v1"],
+) -> tuple[dict[str, Any], tuple[str, ...]]:
+    """Validate a standard option observation for the side being estimated.
+
+    Buybacks can use a positive ask with zero bid. The normalized sell-side
+    ``option_no_current_bid`` exclusion is the only non-ready observation accepted for buys;
+    all identity, freshness and other eligibility checks remain required.
+    """
+    if quote_side not in {"buy", "sell"}:
+        raise ValueError("quote_side must be buy or sell")
+    mode_norm = normalize_strategy_mode(mode)
+    if not isinstance(raw, dict):
+        raise CandidateCalculationError(
+            "candidate_input_invalid",
+            "candidate input must be an object",
+            metric_value=type(raw).__name__,
+            threshold="object",
+        )
+    opening_status, reason_codes, no_bid_observation, buyback_without_bid = _validate_option_opening_status(
+        raw, quote_side=quote_side,
+    )
+    reference = _validate_option_underlier_status(
+        raw, now_utc=now_utc, allow_closed_market_reference=allow_closed_market_reference,
+    )
+    decision_now = _decision_now(now_utc)
+    validate_opening_quote_freshness(
+        raw, now_utc=decision_now, max_snapshot_age_seconds=max_snapshot_age_seconds,
+    )
+    spot_observed = _validate_option_spot_freshness(raw, decision_now=decision_now, reference=reference)
+
+    # No current bid is a time-sensitive market fact, unlike contract identity.
+    # Recheck both source and receipt age before treating it as a definite skip.
+    if no_bid_observation and not buyback_without_bid:
+        raise CandidateCalculationError(
+            REJECT_CONTRACT_INELIGIBLE, "normalized OpenD contract has no current bid",
+            metric_value={"status": opening_status, "reason_codes": reason_codes}, threshold="ready",
+        )
+
+    _validate_option_identity(raw, mode_norm=mode_norm)
+    bid, ask = _validate_option_bid_ask(raw, quote_side=quote_side)
+    price_tick = _required_positive_float(raw, "price_tick")
+    multiplier = _validate_option_multiplier(raw)
+    return_dte = _validate_option_dte(raw, decision_now=decision_now, reference=reference)
+    strike = _required_positive_float(raw, "strike")
+    spot = _required_positive_float(raw, "spot")
+    evidence = {
         "bid": bid,
         "ask": ask,
         "price_tick": price_tick,
@@ -733,7 +809,13 @@ def _validate_option_contract_evidence(
         "dte": return_dte,
         "strike": strike,
         "spot": spot,
-    }, diagnostic_flags
+    }
+    diagnostic_flags = _validate_option_evidence_integrity(
+        raw, evidence, mode_norm=mode_norm, quote_integrity_mode=quote_integrity_mode,
+        spot_observed=spot_observed, reference=reference,
+        max_snapshot_age_seconds=max_snapshot_age_seconds,
+    )
+    return evidence, diagnostic_flags
 
 
 def calculate_opening_candidate_metrics(
