@@ -553,7 +553,11 @@ def _require_duplicate_settlement_issue_state(
         raise SettlementAdmissionStateIncoherent(
             "duplicate settlement issue reasons are incoherent"
         ) from exc
-    if actual_reasons != sorted(set(requested_reasons)):
+    if (
+        not set(requested_reasons).issubset(actual_reasons)
+        if status == "conflict"
+        else actual_reasons != sorted(set(requested_reasons))
+    ):
         raise SettlementAdmissionStateIncoherent(
             "duplicate settlement issue reasons are incoherent"
         )

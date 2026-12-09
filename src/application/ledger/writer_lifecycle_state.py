@@ -58,8 +58,6 @@ def advance_lifecycle_case_state_atomically(
         raise ValueError("lifecycle public transition is invalid")
 
     def _run(sqlite_repo: Any, conn: Any | None) -> dict[str, Any]:
-        if conn is None and conflict_evidence:
-            return {"case_id": case_id_value, "status": "conflict", "business_state_changed": False}
         if conn is None:
             raise TypeError(
                 "lifecycle state advance requires SQLite authority"
@@ -88,8 +86,6 @@ def advance_lifecycle_case_state_atomically(
             raise ValueError(
                 f"lifecycle case not found: {case_id_value}"
             )
-        if conflict_evidence and lifecycle_case.get("schema_version") != "lifecycle_case.v2":
-            return {"case_id": case_id_value, "status": "conflict", "business_state_changed": False}
         _require_lifecycle_generation(
             sqlite_repo,
             conn=conn,
@@ -136,8 +132,8 @@ def advance_lifecycle_case_state_atomically(
             # Keep diagnostic stock evidence unbound: it cannot allocate another
             # terminal event against the already expired contracts.
             conflict_payload = {**conflict_evidence, "case_id": None}
-            conflict_id = str(conflict_payload["evidence_id"])
             _persist_direct_stock_settlement_evidence(sqlite_repo, conn=conn, evidence=conflict_payload)
+            conflict_id = str(conflict_payload["evidence_id"]).strip()
             summary_input["conflict_evidence_ids"] = sorted(
                 set(prior_summary.get("conflict_evidence_ids") or []) | {conflict_id}
             )
@@ -241,6 +237,7 @@ def advance_lifecycle_case_state_atomically(
         )
         notification_intent: dict[str, Any] | None = None
         outbox_created = False
+        existing_transition = None
         if transition_value:
             transition_key = (
                 f"lifecycle:{case_id_value}:{transition_value}"
@@ -382,8 +379,8 @@ def advance_lifecycle_case_state_atomically(
             "state_fingerprint": state_fingerprint,
             "notification_outbox_id": (
                 notification_intent.get("outbox_id")
-                if notification_intent is not None
-                else None
+                if outbox_created
+                else (existing_transition.get("outbox_id") if existing_transition is not None else None)
             ),
             "notification_outbox_created": outbox_created,
             "notification_audit_codes": notification_audit_codes,

@@ -530,23 +530,16 @@ def _resolve_stock_settlement_evidence(
         return {**payload, "attempt_result": attempt_result}
 
     late_expire_matches = _find_conflicting_expired_lifecycle_case(repo, stock_evidence=evidence)
-    if len(late_expire_matches) > 1:
-        return LifecycleTradeResolution(
-            handled=True, status="unresolved", action="lifecycle",
-            reason="ambiguous_lifecycle_case_match",
-            diagnostics={**diagnostics, "retryable": False},
-        )
-    if late_expire_matches and observed_case_id and observed_case_id != str(late_expire_matches[0][0]["case_id"]):
-        return LifecycleTradeResolution(
-            handled=True, status="unresolved", action="lifecycle",
-            reason="polled_settlement_case_mismatch",
-            diagnostics={**diagnostics, "retryable": False},
-        )
+    use_expired_conflict_guard = (
+        len(matching_cases) <= 1
+        and bool(late_expire_matches)
+        and (matching_case is None or _is_expired_no_settlement_case(repo, matching_case))
+    )
     # Polled reconciliation carries a prepared generation token and must not
     # create an unbound evidence row before the transaction-local CAS.  The
     # paired lifecycle evidence is persisted later by the atomic writer.
     if (
-        not late_expire_matches
+        not use_expired_conflict_guard
         and attempt_audit is None
         and not str(expected_lifecycle_generation_token or "").strip()
     ):
@@ -586,6 +579,20 @@ def _resolve_stock_settlement_evidence(
                 {**diagnostics, "retryable": False}
             ),
         )
+    if use_expired_conflict_guard and len(late_expire_matches) > 1:
+        return LifecycleTradeResolution(
+            handled=True, status="unresolved", action="lifecycle",
+            reason="ambiguous_lifecycle_case_match",
+            operations=[_lifecycle_operation("lifecycle_case_match_conflict", diagnostics)],
+            diagnostics=_attempt_diagnostics({**diagnostics, "retryable": False}),
+        )
+    if use_expired_conflict_guard and observed_case_id and observed_case_id != str(late_expire_matches[0][0]["case_id"]):
+        return LifecycleTradeResolution(
+            handled=True, status="unresolved", action="lifecycle",
+            reason="polled_settlement_case_mismatch",
+            operations=[_lifecycle_operation("lifecycle_case_match_conflict", diagnostics)],
+            diagnostics=_attempt_diagnostics({**diagnostics, "retryable": False}),
+        )
     if (
         matching_case is not None
         and observed_case_id
@@ -609,31 +616,38 @@ def _resolve_stock_settlement_evidence(
                 {**diagnostics, "retryable": False}
             ),
         )
-    if not matching_case or (late_expire_matches and _is_expired_no_settlement_case(repo, matching_case)):
-        if late_expire_matches:
+    if not matching_case or use_expired_conflict_guard:
+        if use_expired_conflict_guard:
             late_case, conflict_event = late_expire_matches[0]
-            try:
-                state_result = advance_lifecycle_case_state(
-                    repo,
-                    case_id=str(late_case["case_id"]), status="conflict",
-                    derived_summary={
-                        "reason_state": "conflict",
-                        "lifecycle_reason_codes": ["late_settlement_conflicts_with_expire_close"],
-                    },
-                    public_transition="conflict",
-                    expected_lifecycle_generation_token=expected_lifecycle_generation_token,
-                    evidence=attempt_evidence if consume_unresolved_attempt else None,
-                    attempt_audit=attempt_audit if consume_unresolved_attempt else None,
-                    conflict_evidence=evidence,
-                )
-            except ValueError as exc:
-                if str(exc) != "lifecycle evidence economic payload conflict":
-                    raise
-                return LifecycleTradeResolution(
-                    handled=True, status="unresolved", action="lifecycle",
-                    reason="broker_evidence_economic_conflict",
-                    diagnostics={**diagnostics, "error": str(exc), "retryable": False},
-                )
+            state_result = {}
+            if not _is_v2_lifecycle_case(late_case) or not callable(
+                getattr(repo, "update_trade_lifecycle_case_derived_status", None)
+            ):
+                if attempt_audit is not None and consume_unresolved_attempt:
+                    raise LegacySettlementSemanticUnavailable("legacy_semantic_unavailable")
+            else:
+                try:
+                    state_result = advance_lifecycle_case_state(
+                        repo,
+                        case_id=str(late_case["case_id"]), status="conflict",
+                        derived_summary={
+                            "reason_state": "conflict",
+                            "lifecycle_reason_codes": ["late_settlement_conflicts_with_expire_close"],
+                        },
+                        public_transition="conflict",
+                        expected_lifecycle_generation_token=expected_lifecycle_generation_token,
+                        evidence=attempt_evidence if consume_unresolved_attempt else None,
+                        attempt_audit=attempt_audit if consume_unresolved_attempt else None,
+                        conflict_evidence=evidence,
+                    )
+                except ValueError as exc:
+                    if str(exc) != "lifecycle evidence economic payload conflict":
+                        raise
+                    return LifecycleTradeResolution(
+                        handled=True, status="unresolved", action="lifecycle",
+                        reason="broker_evidence_economic_conflict",
+                        diagnostics={**diagnostics, "error": str(exc), "retryable": False},
+                    )
             conflict_diagnostics = {
                 **diagnostics,
                 "matching_lifecycle_case": late_case,
@@ -647,7 +661,7 @@ def _resolve_stock_settlement_evidence(
                 "retryable": False,
                 "ledger_result": state_result,
             }
-            if attempt_audit is not None and consume_unresolved_attempt:
+            if state_result.get("audit_ordinal") is not None:
                 conflict_diagnostics["attempt_result"] = state_result
             return LifecycleTradeResolution(
                 handled=True,
