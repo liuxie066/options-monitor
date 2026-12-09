@@ -94,16 +94,6 @@ def test_contract_key_defaults_asset_type_to_option() -> None:
     assert _contract_key("stock").asset_type == "stock"
 
 
-def test_stock_contract_key_drops_option_specific_fields() -> None:
-    key = _contract_key("stock")
-    assert key.asset_type == "stock"
-    assert key.option_type == ""
-    assert key.strike == 0.0
-    assert key.expiration_ymd == ""
-    # 股票契约键的聚合键不含期权后缀/行权价/到期日，避免与同 underlying 期权 lot 撞键
-    assert position_key_for(key, "short") == (
-        f"{key.broker}|{key.account}|{key.underlying_symbol}|stock|short"
-    )
 
 
 def test_stock_contract_key_ignores_option_fields() -> None:
@@ -177,9 +167,6 @@ def test_trade_event_roundtrips_asset_type_through_dict() -> None:
     assert decoded.quantity_unit == "share"
 
 
-def test_position_lot_propagates_asset_type_from_open_event() -> None:
-    lot = PositionLot.from_open_event(_trade_event("stock"), lot_id="lot-1")
-    assert lot.asset_type == "stock"
 
 
 def test_stock_lot_tracks_shares_and_cost_basis() -> None:

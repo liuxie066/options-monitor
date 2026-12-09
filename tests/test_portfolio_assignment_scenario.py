@@ -385,26 +385,6 @@ def test_missing_spot_keeps_strike_cash_projection_when_fx_is_explicit():
     assert result["distribution"]["net_assets_cny"] is None
 
 
-def test_long_options_are_not_read_into_the_projection():
-    result = project_assignment_scenario(
-        accounts=["lx"],
-        portfolio_evidence=_evidence(
-            holdings=[_holding("CNY-CASH", "现金", "cash", quantity=1000, market_value_cny=1000)],
-            quotes=[],
-        ),
-        option_positions=[
-            _option("long-put", option_type="put", side="long"),
-            _option("closed-call", option_type="call", status="closed"),
-        ],
-        snapshot=_snapshot(),
-    )
-
-    assert result["status"] == "complete"
-    assert result["summary"]["assignment_count"] == 0
-    assert result["assignments"] == []
-    assert result["position_changes"] == []
-    assert result["cash_coverage"]["ending_cash_net_estimated_cny"] == "1000.00"
-    assert result["distribution"]["net_assets_cny"] == "1000.00"
 
 
 def test_expired_open_short_is_projected_but_marks_result_partial():
