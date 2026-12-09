@@ -1,11 +1,14 @@
+from copy import deepcopy
 from datetime import datetime, timezone
+from hashlib import sha256
+import json
 from types import SimpleNamespace
 
 import pytest
 
 from src.application import withdrawal_reserve as service
 from src.application.withdrawal_correction import correction
-from test_withdrawal_reserve import SOURCE, FLOW
+from test_withdrawal_reserve import SOURCE, FLOW, expected_record, expected_state
 
 NOW = datetime(2026, 11, 26, 3, tzinfo=timezone.utc)
 CFG = {"_resolved": {"market": "us"}, "account_settings": {
@@ -445,3 +448,83 @@ def test_revalidation_read_error_never_falls_back_to_old_zero(tmp_path, monkeypa
     result = observe(path, persist=persist)
     assert result["status"] == "unavailable"
     assert result["reason"] == "withdrawal_state_revalidation_unavailable"
+
+
+class TestReadOnlyReconcileCharacterization:
+    @pytest.mark.parametrize("status,flow_mode,source_mode,reason,expected_calls", [
+        ("pending", "none", "same", "ok", 2),
+        ("pending", "match", "same", "ok", 2),
+        ("pending", "unavailable", "same", "ok", 1),
+        ("matched", "match", "same", "ok", 2),
+        ("settled", "none", "same", "ok", 2),
+        ("pending", "match", "increased", "withdrawal_storage_unavailable", 2),
+        ("settled", "match", "missing", "withdrawal_storage_unavailable", 0),
+        ("conflict", "match", "same", "withdrawal_storage_unavailable", 2),
+    ])
+    def test_observe_preserves_durable_state_and_full_summary(
+        self, tmp_path, monkeypatch, status, flow_mode, source_mode, reason, expected_calls,
+    ):
+        path = tmp_path / "readonly-characterization.db"
+        has_claim = status in {"matched", "settled"}
+        stored = expected_state({"pm1": expected_record(status=status, flows=["flow1"] if has_claim else [])},
+                                claimed={"flow1": "pm1"} if has_claim else {}, generation=7)
+        stored["operations"] = {"old-operation": {"receipt": ["unchanged"]}}
+        # This is only an isolated reservation fixture, never the runtime store.
+        with service.transaction(path) as conn:
+            service.save_state(conn, "lx", stored)
+        before = path.read_bytes()
+
+        def no_save(*args, **kwargs):
+            pytest.fail("read-only observation must not save reservations")
+
+        monkeypatch.setattr(service, "save_state", no_save)
+        rows = [] if source_mode == "missing" else [
+            {**SOURCE, "amount": "-12000"} if source_mode == "increased" else dict(SOURCE)
+        ]
+        inputs = deepcopy(rows)
+        gateway = Gateway([dict(FLOW)] if flow_mode == "match" else [])
+        if flow_mode == "unavailable":
+            def unavailable(**kwargs):
+                gateway.calls.append(kwargs)
+                raise OSError("offline fixture: flows unavailable")
+            gateway.get_cash_flows = unavailable
+        result = observe(path, rows=rows, gateway=gateway, persist=False)
+        if reason != "ok":
+            assert result == {"status": "unavailable", "reason": reason, "reserved_by_currency": {}}
+        else:
+            stable_scope = {key: stored[key] for key in ("binding", "records", "claimed")}
+            digest = sha256(json.dumps(stable_scope, sort_keys=True, ensure_ascii=False,
+                                       separators=(",", ":")).encode()).hexdigest()
+            assert result == {
+                "state_fingerprint": digest, "status": "available", "reason": "ok",
+                "reserved_by_currency": {} if status == "settled" else {"HKD": 10000.0},
+                "statuses_by_currency": {} if status == "settled" else {"HKD": [status]},
+                "flow_complete": flow_mode != "unavailable",
+            }
+        assert rows == inputs
+        assert gateway.rows == ([FLOW] if flow_mode == "match" else [])
+        assert path.read_bytes() == before
+        with service.transaction(path, persist=False) as conn:
+            assert service.read_state(conn, "lx") == stored
+        assert gateway.calls == [dict(acc_id="123", trd_env="REAL", clearing_date=day)
+                                 for day in ("2026-11-25", "2026-11-26")[:expected_calls]]
+
+    @pytest.mark.parametrize("with_source", [False, True])
+    def test_observe_without_store_never_creates_one(self, tmp_path, monkeypatch, with_source):
+        path = tmp_path / "absent-readonly.db"
+
+        def no_save(*args, **kwargs):
+            pytest.fail("read-only observation must not create reservations")
+
+        monkeypatch.setattr(service, "save_state", no_save)
+        result = observe(path, rows=[SOURCE] if with_source else [], gateway=Gateway([FLOW]), persist=False)
+        if with_source:
+            assert result == {"status": "unavailable", "reason": "withdrawal_storage_unavailable",
+                              "reserved_by_currency": {}}
+        else:
+            scope = {"binding": "futu:REAL:123", "records": {}, "claimed": {}}
+            digest = sha256(json.dumps(scope, sort_keys=True, ensure_ascii=False,
+                                       separators=(",", ":")).encode()).hexdigest()
+            assert result == {"state_fingerprint": digest, "status": "available", "reason": "ok",
+                              "reserved_by_currency": {}, "statuses_by_currency": {}, "flow_complete": True}
+        assert not path.exists()
