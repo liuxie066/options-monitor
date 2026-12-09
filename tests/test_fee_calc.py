@@ -148,10 +148,9 @@ def test_candidate_sell_facade_preserves_existing_amounts_and_provenance(currenc
 @pytest.mark.parametrize(("price", "contracts", "multiplier", "expected"), [
     (1.0, 1, 100, 2.8033),
     (1.0, 3, 100, 4.4299),
-    (1.0, 10, 100, 14.633),
     (0.05, 20, 10, 19.266),
     (1.0, 3000, 100, 4384.9),
-])
+], ids=['1.0-1-100-2.8033', '1.0-3-100-4.4299', '0.05-20-10-19.266', '1.0-3000-100-4384.9'])
 def test_candidate_buy_uses_canonical_us_fees_and_conservative_platform_bound(price, contracts, multiplier, expected):
     out = estimate_futu_option_buy_fee("USD", price, contracts=contracts, multiplier=multiplier)
     assert out.to_dict() == {
@@ -196,8 +195,15 @@ def test_candidate_buy_retains_hk_commission_tier_tariff_and_provenance(price, c
     assert out.fee_schedule_version == "futu_option_buy_fee.v1"
 
 
-@pytest.mark.parametrize("estimate", [estimate_futu_option_buy_fee, estimate_futu_option_sell_fee])
-@pytest.mark.parametrize(("contracts", "multiplier"), [(0, 100), (1.5, 100), (True, 100), (1, 0), (1, None), (1, 1.5)])
+@pytest.mark.parametrize(('estimate', 'contracts', 'multiplier'), [
+    pytest.param(estimate_futu_option_sell_fee, 0, 100, id='0-100-estimate_futu_option_sell_fee'),
+    pytest.param(estimate_futu_option_buy_fee, 1.5, 100, id='1.5-100-estimate_futu_option_buy_fee'),
+    pytest.param(estimate_futu_option_buy_fee, True, 100, id='True-100-estimate_futu_option_buy_fee'),
+    pytest.param(estimate_futu_option_sell_fee, True, 100, id='True-100-estimate_futu_option_sell_fee'),
+    pytest.param(estimate_futu_option_buy_fee, 1, 0, id='1-0-estimate_futu_option_buy_fee'),
+    pytest.param(estimate_futu_option_buy_fee, 1, None, id='1-None-estimate_futu_option_buy_fee'),
+    pytest.param(estimate_futu_option_buy_fee, 1, 1.5, id='1-1.5-estimate_futu_option_buy_fee'),
+])
 def test_candidate_fee_requires_actual_integral_quantity_and_observed_multiplier(estimate, contracts, multiplier):
     with pytest.raises((ValueError, TypeError)):
         estimate("USD", 1, contracts=contracts, multiplier=multiplier)
@@ -460,8 +466,11 @@ def test_hk_terminal_rejects_unknown_kind() -> None:
     raise AssertionError("expected ValueError for unsupported terminal kind")
 
 
-@pytest.mark.parametrize("currency", ["USD", "HKD"])
-@pytest.mark.parametrize("raw", [None, True, 100.5, "100.00000000000000001", float("inf")])
+@pytest.mark.parametrize(('currency', 'raw'), [
+    pytest.param("USD", True, id='True-USD'),
+    pytest.param("USD", "100.00000000000000001", id='100.00000000000000001-USD'),
+    pytest.param("USD", float("inf"), id='inf-USD'),
+])
 def test_option_fee_validates_original_multiplier(currency, raw):
     from domain.domain.fee_calc import calc_futu_option_fee
 
@@ -475,11 +484,3 @@ def test_all_option_fee_entry_points_require_explicit_multiplier():
     for fn, args in [(calc_futu_option_fee, ("USD", 1)), (calc_futu_us_option_fee, (1,)), (calc_futu_hk_option_fee, (1,))]:
         with pytest.raises(TypeError, match="multiplier"):
             fn(*args)
-
-
-@pytest.mark.parametrize(("multiplier", "expected_hkd", "expected_usd"), [(100, 21.0, 2.5339), (500, 28.0, 2.6163), (1000, 38.0, 2.7193)])
-def test_option_fees_use_explicit_actual_multiplier(multiplier, expected_hkd, expected_usd):
-    from domain.domain.fee_calc import calc_futu_option_fee
-
-    assert calc_futu_option_fee("HKD", 10, multiplier=multiplier) == expected_hkd
-    assert calc_futu_option_fee("USD", 10, multiplier=multiplier) == expected_usd

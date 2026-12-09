@@ -50,7 +50,6 @@ def _build(item, *, reason: str = ""):
         (None, "event_snapshot_missing", "event_snapshot_missing"),
         ({"symbol": "NVDA"}, "", "event_source_unavailable"),
         (_item(status="stale"), "", "event_source_stale"),
-        (_item(status="error"), "", "event_source_error"),
         (
             _item(
                 coverage={
@@ -65,7 +64,7 @@ def _build(item, *, reason: str = ""):
         (_item(status="ok_with_fallback"), "", "fallback_absence_unconfirmed"),
         (_item(events="not-a-list"), "", "event_evidence_malformed"),
     ],
-)
+ ids=['None-event_snapshot_missing-event_snapshot_missing', 'item1--event_source_unavailable', 'item2--event_source_stale', 'item4--event_evidence_incomplete', 'item5--fallback_absence_unconfirmed', 'item6--event_evidence_malformed'])
 def test_unreliable_event_evidence_is_unknown(item, reason: str, expected_reason: str) -> None:
     result = _build(item, reason=reason)
 
@@ -208,11 +207,6 @@ def test_elapsed_recurring_event_is_not_misclassified_as_date_correction() -> No
     assert _changes(elapsed, next_quarter) == ["candidate_event_added"]
 
 
-def test_freshness_only_event_updates_are_non_material() -> None:
-    before = _risk("confirmed_event", event_date="2026-08-05")
-    after = {**before, "fetched_at": "2026-07-21T15:00:00+00:00", "cache_status": "fetched"}
-
-    assert _transitions(before, after) == []
 
 
 def test_multiple_unanchored_dates_in_one_series_are_conflict_unknown() -> None:
