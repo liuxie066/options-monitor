@@ -46,6 +46,7 @@ from src.application.ledger.api import (
     LotCloseResolutionError,
     record_lifecycle_assignment,
     record_lifecycle_exercise,
+    advance_lifecycle_case_state,
     record_lifecycle_observation_attempt_atomically,
 )
 from src.application.ledger.api import (
@@ -528,11 +529,18 @@ def _resolve_stock_settlement_evidence(
         )
         return {**payload, "attempt_result": attempt_result}
 
+    late_expire_matches = _find_conflicting_expired_lifecycle_case(repo, stock_evidence=evidence)
+    use_expired_conflict_guard = (
+        len(matching_cases) <= 1
+        and bool(late_expire_matches)
+        and (matching_case is None or _is_expired_no_settlement_case(repo, matching_case))
+    )
     # Polled reconciliation carries a prepared generation token and must not
     # create an unbound evidence row before the transaction-local CAS.  The
     # paired lifecycle evidence is persisted later by the atomic writer.
     if (
-        attempt_audit is None
+        not use_expired_conflict_guard
+        and attempt_audit is None
         and not str(expected_lifecycle_generation_token or "").strip()
     ):
         try:
@@ -571,6 +579,20 @@ def _resolve_stock_settlement_evidence(
                 {**diagnostics, "retryable": False}
             ),
         )
+    if use_expired_conflict_guard and len(late_expire_matches) > 1:
+        return LifecycleTradeResolution(
+            handled=True, status="unresolved", action="lifecycle",
+            reason="ambiguous_lifecycle_case_match",
+            operations=[_lifecycle_operation("lifecycle_case_match_conflict", diagnostics)],
+            diagnostics=_attempt_diagnostics({**diagnostics, "retryable": False}),
+        )
+    if use_expired_conflict_guard and observed_case_id and observed_case_id != str(late_expire_matches[0][0]["case_id"]):
+        return LifecycleTradeResolution(
+            handled=True, status="unresolved", action="lifecycle",
+            reason="polled_settlement_case_mismatch",
+            operations=[_lifecycle_operation("lifecycle_case_match_conflict", diagnostics)],
+            diagnostics=_attempt_diagnostics({**diagnostics, "retryable": False}),
+        )
     if (
         matching_case is not None
         and observed_case_id
@@ -594,13 +616,38 @@ def _resolve_stock_settlement_evidence(
                 {**diagnostics, "retryable": False}
             ),
         )
-    if not matching_case:
-        late_expire_match = _find_conflicting_expired_lifecycle_case(
-            repo,
-            stock_evidence=evidence,
-        )
-        if late_expire_match is not None:
-            late_case, conflict_event = late_expire_match
+    if not matching_case or use_expired_conflict_guard:
+        if use_expired_conflict_guard:
+            late_case, conflict_event = late_expire_matches[0]
+            state_result = {}
+            if not _is_v2_lifecycle_case(late_case) or not callable(
+                getattr(repo, "update_trade_lifecycle_case_derived_status", None)
+            ):
+                if attempt_audit is not None and consume_unresolved_attempt:
+                    raise LegacySettlementSemanticUnavailable("legacy_semantic_unavailable")
+            else:
+                try:
+                    state_result = advance_lifecycle_case_state(
+                        repo,
+                        case_id=str(late_case["case_id"]), status="conflict",
+                        derived_summary={
+                            "reason_state": "conflict",
+                            "lifecycle_reason_codes": ["late_settlement_conflicts_with_expire_close"],
+                        },
+                        public_transition="conflict",
+                        expected_lifecycle_generation_token=expected_lifecycle_generation_token,
+                        evidence=attempt_evidence if consume_unresolved_attempt else None,
+                        attempt_audit=attempt_audit if consume_unresolved_attempt else None,
+                        conflict_evidence=evidence,
+                    )
+                except ValueError as exc:
+                    if str(exc) != "lifecycle evidence economic payload conflict":
+                        raise
+                    return LifecycleTradeResolution(
+                        handled=True, status="unresolved", action="lifecycle",
+                        reason="broker_evidence_economic_conflict",
+                        diagnostics={**diagnostics, "error": str(exc), "retryable": False},
+                    )
             conflict_diagnostics = {
                 **diagnostics,
                 "matching_lifecycle_case": late_case,
@@ -612,7 +659,10 @@ def _resolve_stock_settlement_evidence(
                 ),
                 "late_assignment_after_expire_close": True,
                 "retryable": False,
+                "ledger_result": state_result,
             }
+            if state_result.get("audit_ordinal") is not None:
+                conflict_diagnostics["attempt_result"] = state_result
             return LifecycleTradeResolution(
                 handled=True,
                 status="unresolved",
@@ -624,7 +674,7 @@ def _resolve_stock_settlement_evidence(
                         conflict_diagnostics,
                     )
                 ],
-                diagnostics=_attempt_diagnostics(conflict_diagnostics),
+                diagnostics=conflict_diagnostics,
             )
         related_case = _find_contract_related_option_case(
             repo,
@@ -1437,9 +1487,11 @@ def _find_contract_related_option_case(
     list_fn = getattr(repo, "list_trade_lifecycle_cases", None)
     if not callable(list_fn):
         return None
-    allowed_statuses = set(statuses or (PENDING_STATUSES | FINAL_STATUSES))
+    allowed_statuses = set(statuses or (PENDING_STATUSES | FINAL_STATUSES | {"conflict"}))
     rows = list_fn()
     for row in rows:
+        if str(row.get("superseded_by_case_id") or "").strip():
+            continue
         if str(row.get("status") or "").strip().lower() not in allowed_statuses:
             continue
         if normalize_account(row.get("account")) != normalize_account(stock_evidence.get("account")):
@@ -1542,6 +1594,11 @@ def _stock_settlement_has_lifecycle_context(repo: Any, *, stock_evidence: dict[s
         repo,
         stock_evidence=stock_evidence,
         statuses=PENDING_STATUSES | FINAL_STATUSES,
+    ):
+        return True
+    if _find_conflicting_expired_lifecycle_case(
+        repo,
+        stock_evidence=stock_evidence,
     ):
         return True
     related_case = _find_contract_related_option_case(
@@ -1773,18 +1830,19 @@ def _find_conflicting_expired_lifecycle_case(
     repo: Any,
     *,
     stock_evidence: dict[str, Any],
-) -> tuple[dict[str, Any], dict[str, Any] | None] | None:
+) -> list[tuple[dict[str, Any], dict[str, Any] | None]]:
     list_fn = getattr(repo, "list_trade_lifecycle_cases", None)
     if not callable(list_fn):
-        return None
+        return []
     stock_trade_time_ms = _stock_trade_time_ms(stock_evidence)
     if stock_trade_time_ms <= 0:
-        return None
+        return []
     get_policy = getattr(repo, "get_trade_lifecycle_timing_policy", None)
+    matches = []
     for row in list_fn():
         if not isinstance(row, dict):
             continue
-        if str(row.get("status") or "").strip().lower() not in FINAL_STATUSES:
+        if str(row.get("status") or "").strip().lower() not in FINAL_STATUSES | {"conflict"}:
             continue
         if str(row.get("superseded_by_case_id") or "").strip():
             continue
@@ -1832,8 +1890,8 @@ def _find_conflicting_expired_lifecycle_case(
         )
         if guard_end_ms is None or stock_trade_time_ms > guard_end_ms:
             continue
-        return dict(row), _find_conflicting_expire_close_event(repo, row)
-    return None
+        matches.append((dict(row), _find_conflicting_expire_close_event(repo, row)))
+    return sorted(matches, key=lambda match: str(match[0].get("case_id") or ""))
 
 
 def _find_conflicting_expire_close_event(repo: Any, case: dict[str, Any]) -> dict[str, Any] | None:

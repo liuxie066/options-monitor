@@ -2470,6 +2470,7 @@ def advance_lifecycle_case_state(
     expected_lifecycle_generation_token: str | None = None,
     evidence: dict[str, Any] | None = None,
     attempt_audit: LifecycleAttemptAuditEnvelope | None = None,
+    conflict_evidence: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     return advance_lifecycle_case_state_atomically(
         repo,
@@ -2482,6 +2483,7 @@ def advance_lifecycle_case_state(
         ),
         evidence=evidence,
         attempt_audit=attempt_audit,
+        conflict_evidence=conflict_evidence,
     )
 
 

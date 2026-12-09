@@ -162,6 +162,8 @@ def derive_lifecycle_case_current_view(
     conflicts = set(fact["resolution"]["contested_reason_codes"])
     if fact["resolution"]["status"] == "conflict" and not conflicts:
         conflicts.add("lifecycle_compact_resolution_conflict")
+    if str(fact["status"]) == "conflict":
+        conflicts.update(fact["decision"]["reason_codes"] or ["lifecycle_case_conflict"])
     timing = fact["timing"]
     model = derive_lifecycle_read_model(
         expiration_ymd=fact["contract"]["expiration_ymd"],

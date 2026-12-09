@@ -1690,6 +1690,7 @@ def _claimed_lifecycle_notification_outbox_ids(
 
     diagnostics = result.get("diagnostics")
     if isinstance(diagnostics, dict):
+        _append(diagnostics.get("ledger_result"))
         lifecycle_v2 = diagnostics.get("lifecycle_v2")
         if isinstance(lifecycle_v2, dict):
             _append(lifecycle_v2.get("ledger_result"))

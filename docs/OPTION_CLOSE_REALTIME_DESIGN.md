@@ -88,7 +88,15 @@ attempt 退避继续查询。成功但尚未完成的早期观察，其 `next_at
 晚于首次复核的股票腿仍按原窗口接受；可信的指派/行权正证据可沿原流程更正原因。若已自动落账
 `expire_close` 后，正股成交监听在 T+1 收盘前仍收到同合约的延迟正股交割单，被动拦截为
 `late_settlement_conflicts_with_expire_close`（`needs_review/conflict`，不可自动重试），不增加额外
-主动查询。复核时点及原因更新均不单独授权现金、担保或股份释放。
+主动查询。整个 T+1 收盘前守卫窗（包括截止门前后）统一通过既有 `ledger/api.py::advance_lifecycle_case_state` 原子边界，
+在同一事务保存迟到 `stock_settlement_leg` 证据（`case_id=None`，不参与终态分配），
+在匹配 case 的 `conflict_evidence_ids` 引用它，并与既有原因码、证据 ID 做排序并集；持久化 `conflict` 状态、`reason_state` 及原因码，
+并在同一事务发布对应代次的决策事实；不能只更新 status 而保留旧的 resolved 原因。
+直接生命周期查询与可信决策快照均显示 `lifecycle_state=conflict`、`reason_state=conflict`、
+`lifecycle_evidence_status=conflict`。重复送达复用已有证据及冲突状态；窗口内后续匹配交割成交
+仍进入该 case 的被动守卫，不因 case 已变为 conflict 而落入普通股票成交路径。
+保留原 `expire_close` 及所有经济事件和 allocation，不自动更正为指派或创建股票批次。
+复核时点及原因更新均不单独授权现金、担保或股份释放。
 
 旧 v1 策略原文和 `timing_policy_hash` 保持不可变；有效时序版本 v3 在读取时应用同一
 复核和半日市规则，不覆盖策略表或经济事件。调度的 case/provider scope 包含有效时序
@@ -231,6 +239,7 @@ Control 仍以同一有效投影看剩余张数，不把原因未定伪装成已
 
 - `tests/test_trades_resolver_close.py`、`tests/test_trades_lifecycle_runtime.py`：真实 resolver/生命周期 facade 的即时数量变化、原因 pending、重复及失败回滚。
 - `tests/test_lifecycle_settlement_semantics.py`、`tests/test_trade_receipt_inbox_lifecycle.py`：结算、Inbox 与幂等恢复。
+- `tests/test_lifecycle_review_timing.py::test_after_deadline_stock_settlement_persists_conflict_in_case_and_trusted_snapshot`：截止门后迟到交割持久化冲突，重开隔离账本后直接查询与可信快照一致，原经济事件与 allocation 不变。
 - `tests/test_positions_context_builder_partial_close.py` 及绩效消费者测试：canonical 剩余量、待交收约束和原因/费用缺口分别保留。
 
 隔离验证覆盖账户/市场/物理身份、部分成交、重复/乱序、实际零费与缺费、同合约再开平仓、完整单 anchor 更正和部分证据拒绝。历史已经接受但缺经济事件的半成品不能借重放补账；须重新盘点、预览并走授权修复。

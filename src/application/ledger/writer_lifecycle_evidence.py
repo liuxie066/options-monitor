@@ -1727,6 +1727,10 @@ def record_lifecycle_evidence_issue_atomically(
         )
         prior_summary = dict(lifecycle_case.get("derived_summary") or {})
         prior_conflicts = list(prior_summary.get("conflict_evidence_ids") or [])
+        effective_reasons = (
+            sorted(set(prior_summary.get("lifecycle_reason_codes") or []) | set(reasons))
+            if status_value == "conflict" else reasons
+        )
         void_event_ids = _effective_void_target_ids(
             sqlite_repo,
             conn=conn,
@@ -1741,7 +1745,8 @@ def record_lifecycle_evidence_issue_atomically(
             "resolved_contracts_by_terminal_type": (
                 resolution.resolved_contracts_by_terminal_type
             ),
-            "lifecycle_reason_codes": reasons,
+            **({"reason_state": "conflict"} if status_value == "conflict" else {}),
+            "lifecycle_reason_codes": effective_reasons,
             "conflict_evidence_ids": sorted(
                 set(prior_conflicts + [evidence_id])
             ),
@@ -1821,7 +1826,7 @@ def record_lifecycle_evidence_issue_atomically(
                 "expiration_ymd": lifecycle_case.get(
                     "expiration_ymd"
                 ),
-                "reason_codes": reasons,
+                "reason_codes": effective_reasons,
                 "evidence_id": evidence_id,
             },
         )
@@ -1904,13 +1909,16 @@ def record_lifecycle_evidence_issue_atomically(
             "evidence_created": evidence_created,
             "evidence_bound": evidence_bound,
             "status": status_value,
-            "reason_codes": reasons,
+            "reason_codes": effective_reasons,
             "status_changed": status_changed,
             "source_claim_created": source_claim_created,
             "resolution_revision": resolution_revision,
             "state_fingerprint": state_fingerprint,
             "business_state_changed": business_state_changed,
-            "notification_outbox_id": notification_intent["outbox_id"],
+            "notification_outbox_id": (
+                notification_intent.get("outbox_id") if outbox_created
+                else (existing_transition.get("outbox_id") if existing_transition is not None else None)
+            ),
             "notification_outbox_created": outbox_created,
             "notification_audit_codes": notification_audit_codes,
             "terminal_event_ids": [],
