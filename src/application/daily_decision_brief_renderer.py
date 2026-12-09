@@ -2533,6 +2533,8 @@ def _position_views(
 
 def _position_strategy_label(row: Mapping[str, Any]) -> str:
     family = _lower(row.get("strategy_family"))
+    if family == "covered_call":
+        return ""
     if family == "combo_yield":
         leg = _COMBO_LEG_LABELS.get(_lower(row.get("leg_role")))
         return f"组合增强（{leg}）" if leg else "组合增强"

@@ -3464,3 +3464,52 @@ def test_daily_brief_reports_contain_no_combo_yield_copy() -> None:
     candidate_part, position_part = legacy_report.split("## 持仓", 1)
     assert forbidden_re.search(candidate_part) is None
     assert "组合增强（Call 侧）" in position_part
+
+
+def test_covered_call_close_position_header_omits_cc_label() -> None:
+    brief = _brief()
+    brief["market"] = "HK"
+    brief["positions"] = [
+        {
+            "symbol": "3690.HK",
+            "strategy_family": "covered_call",
+            "expiration": "2026-12-30",
+            "strike": 82.5,
+            "option_type": "call",
+            "recommendation_state": "close",
+            "notification_eligible": True,
+            "evaluation_status": "evaluated",
+            "quote_status": "priced",
+            "metrics": {
+                "ask": 0.19,
+                "estimated_pnl_if_close_net": 808.0,
+                "net_capture_ratio": 0.874,
+                "remaining_max_annualized_return": 0.06,
+                "capital_basis": 33450.0,
+            },
+        }
+    ]
+
+    view = build_daily_brief_user_view(brief, delivery_kind="fixed_report", context=_scheduled_context())
+    assert view["positions"][0]["title"] == "3690.HK · 12-30 HK$82.5 Call"
+    assert view["positions"][0]["holding"] == "3690.HK · 12-30 HK$82.5 Call"
+
+    card_markdown = render_fixed_report_card_markdown(brief, context=_scheduled_context())
+    assert "**1｜3690.HK｜12-30 HK$82.5 Call｜建议平仓**" in card_markdown
+    assert (
+        "参考｜买回参考价 HK$0.19 · 预计锁定损益 +HK$808.00 · 净兑现比例 87.4% · "
+        "剩余最高年化 6.0% · Call 标的市值代理 HK$33,450.00"
+    ) in card_markdown
+    assert "｜CC｜" not in card_markdown
+
+    plain_text = render_fixed_report_text(brief, context=_scheduled_context())
+    assert "1｜3690.HK｜12-30 HK$82.5 Call｜建议平仓" in plain_text
+    assert "｜CC｜" not in plain_text
+
+    for output in (
+        render_fixed_report(brief, context=_scheduled_context()),
+        render_full_brief(brief, context=_scheduled_context()),
+        render_query_brief(brief, context=_scheduled_context()),
+    ):
+        assert "**3690.HK｜12-30 HK$82.5 Call｜建议平仓**" in output
+        assert "｜CC｜" not in output
