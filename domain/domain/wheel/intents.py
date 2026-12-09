@@ -823,18 +823,16 @@ def plan_wheel_put_intent_cancel(
     )
 
 
-def _plan_intent_consume(
+def _intent_consume_open_event(
     source: Mapping[str, Any],
     intent: Mapping[str, Any],
     fill: Any,
-    capacity_fact: Mapping[str, Any],
     *,
     direction: str,
-    recorded_at_ms: int,
+    direction_label: str,
 ) -> dict[str, Any]:
-    """Consume a Wheel intent from a matching fill; Call and Put differ only by these facts."""
+    """Check lifecycle eligibility before interpreting the Short open fill."""
 
-    direction_label = "Call" if direction == "call" else "Put"
     source_label = "batch" if direction == "call" else "branch"
     if source.get("lifecycle_status") != "active" or source.get("integrity_status") != "trusted":
         raise ValueError(f"Wheel {source_label} is not an active trusted lifecycle")
@@ -849,14 +847,17 @@ def _plan_intent_consume(
         or _trade_position_side(event) != "short"
     ):
         raise ValueError(f"Wheel {direction_label} intent can only consume a Short {direction_label} open")
-    payload = intent.get("payload")
-    intent_payload = payload if isinstance(payload, Mapping) else intent
-    symbol = str(source.get("symbol") or "")
-    if direction == "call":
-        account = str(source.get("account") or "")
-    else:
-        account = _required_text(source.get("account"), "account").lower()
-        _validate_put_intent_reservation(intent_payload, capacity_fact, account=account)
+    return event
+
+
+def _intent_consume_fill_facts(
+    event: Mapping[str, Any],
+    intent: Mapping[str, Any],
+    *,
+    direction_label: str,
+) -> tuple[str, int, int, int]:
+    """Read fill identity and units, then check remainder and the inclusive window."""
+
     fill_event_id = _required_text(event.get("event_id"), "source_trade_event_id")
     contracts = _positive_int(event.get("contracts"), "fill contracts")
     multiplier = _positive_int(event.get("multiplier"), "fill multiplier")
@@ -869,6 +870,20 @@ def _plan_intent_consume(
         <= int(intent.get("expires_at_ms") or 0)
     ):
         raise ValueError(f"Wheel {direction_label} fill is outside the intent window")
+    return fill_event_id, contracts, multiplier, occurred_at_ms
+
+
+def _validate_intent_consume_match(
+    event: Mapping[str, Any],
+    intent_payload: Mapping[str, Any],
+    *,
+    account: str,
+    symbol: str,
+    multiplier: int,
+    direction_label: str,
+) -> None:
+    """Match the contract before checking an optional bound broker order."""
+
     if (
         _trade_account(event) != account
         or _trade_symbol(event) != symbol
@@ -885,11 +900,24 @@ def _plan_intent_consume(
         or futu_order_namespace_issue(fill_payload) is not None
     ):
         raise ValueError(f"Wheel {direction_label} fill does not match the bound order")
-    if direction == "call":
-        _coverage_capacity(
-            capacity_fact, account=account, symbol=symbol,
-            contracts=contracts, multiplier=multiplier,
-        )
+
+
+def _build_intent_consumed_event(
+    source: Mapping[str, Any],
+    intent: Mapping[str, Any],
+    intent_payload: Mapping[str, Any],
+    event: Mapping[str, Any],
+    *,
+    direction: str,
+    account: str,
+    fill_event_id: str,
+    contracts: int,
+    multiplier: int,
+    occurred_at_ms: int,
+    recorded_at_ms: int,
+) -> dict[str, Any]:
+    """Encode the consumed payload and select the current or legacy event builder."""
+
     intent_id = _required_text(intent.get("intent_id"), "intent_id")
     consumed_payload = {
         "schema_version": f"wheel_{direction}_intent_consumed.v1",
@@ -932,6 +960,50 @@ def _plan_intent_consume(
         intent_id=intent_id,
         source_trade_event_id=fill_event_id,
         payload=consumed_payload,
+    )
+
+
+def _plan_intent_consume(
+    source: Mapping[str, Any],
+    intent: Mapping[str, Any],
+    fill: Any,
+    capacity_fact: Mapping[str, Any],
+    *,
+    direction: str,
+    recorded_at_ms: int,
+) -> dict[str, Any]:
+    """Consume a matching fill, preserving the directional capacity check order."""
+
+    direction_label = "Call" if direction == "call" else "Put"
+    event = _intent_consume_open_event(
+        source, intent, fill, direction=direction, direction_label=direction_label,
+    )
+    payload = intent.get("payload")
+    intent_payload = payload if isinstance(payload, Mapping) else intent
+    symbol = str(source.get("symbol") or "")
+    # Put revalidates its cash reservation before reading fill identity or units.
+    if direction == "call":
+        account = str(source.get("account") or "")
+    else:
+        account = _required_text(source.get("account"), "account").lower()
+        _validate_put_intent_reservation(intent_payload, capacity_fact, account=account)
+    fill_event_id, contracts, multiplier, occurred_at_ms = _intent_consume_fill_facts(
+        event, intent, direction_label=direction_label,
+    )
+    _validate_intent_consume_match(
+        event, intent_payload, account=account, symbol=symbol,
+        multiplier=multiplier, direction_label=direction_label,
+    )
+    # Call checks coverage only after contract and bound-order matching succeed.
+    if direction == "call":
+        _coverage_capacity(
+            capacity_fact, account=account, symbol=symbol,
+            contracts=contracts, multiplier=multiplier,
+        )
+    return _build_intent_consumed_event(
+        source, intent, intent_payload, event, direction=direction, account=account,
+        fill_event_id=fill_event_id, contracts=contracts, multiplier=multiplier,
+        occurred_at_ms=occurred_at_ms, recorded_at_ms=recorded_at_ms,
     )
 
 

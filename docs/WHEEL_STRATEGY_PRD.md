@@ -325,6 +325,13 @@ Intent 过期由显式 `expires_at_ms` 和 `as_of_ms` 派生，不新增过期�
 同一订单的多笔部分成交可在 intent 数量和覆盖容量内逐笔累计，但单笔 fill 不拆分，
 也不跨 Wheel 批次分配。当前责任边界见第 11 节。
 
+消费规划由 `domain/domain/wheel/intents.py::_plan_intent_consume` 编排，生命周期资格、成交数量与
+时间窗、合约与订单匹配、事件编码分别由同模块私有 helper 承担。共同资格通过后，Put 先复核现金
+预留，再读取成交 ID、数量并匹配合约；Call 先匹配成交合约及绑定订单，再检查股票覆盖容量。
+这些顺序差异与异常类型、消息均保留。v1 legacy Call 和 v2 消费事件继续使用原事件构造器，保持
+完整字段、hash、ID、时间戳及金额六位舍入不变；`tests/test_wheel_intent_regressions.py` 的冻结刻画
+用例约束上述兼容行为。
+
 ## 5. CC 候选
 
 ### 5.1 独立配置，复用策略能力
