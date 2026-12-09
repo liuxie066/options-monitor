@@ -283,6 +283,14 @@ Asia/Shanghai。期间明细的 `assigned_date` 也从 `assigned_at_ms` 按同�
 未归属股票卖出的候选按其经济时点有效库存确定，不能只按指派日期或当前余股判断。
 旧 state 的重复观察只有在精确作用域/执行身份、完整源经济内容及已应用分配都得到
 证明时才能解除。仅状态字符串或结构上可解析的 sale 不构成已生效分配证明。
+稀疏 state 只允许由完整 peer 补足缺失字段；state 已提供的 broker、标的、币种、
+股数、价格和经济时间必须按完整观察的同一规范化规则与 peer 一致，已有经济 hash
+也必须一致。缺少价格、时间或 hash 不会使已知数量矛盾失效。例如同一执行在账本与
+完整 inbox 中均卖出 100 股，而旧 state 保留 101 股时，state 仍为 unresolved，
+已接受 sale 的目标批次即使已全部售出也保持 `quantity_status=pending`，浮盈亏为
+null，账本股数不改写。回归证据：
+`tests/test_assigned_stock_observation_qualification.py::test_sparse_state_known_quantity_conflict_cannot_resolve_via_accepted_peer`
+及 `tests/test_assignment_period_entry_contract.py::test_period_sparse_state_quantity_conflict_keeps_closed_batch_pending`。
 
 Bot 超过观察预算时保留 owner 已计算的完整概览、分户汇总和每项 basis/coverage，
 明确省略明细；轻量批次索引与同期间 `stock_lot_id` 选择支持下钻。索引自身截断时

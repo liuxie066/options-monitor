@@ -88,6 +88,80 @@ def test_period_renderer_uses_full_owner_totals_and_preserves_null():
     assert '含 Put' not in text and '含Put' not in text
 
 
+def test_period_sparse_state_quantity_conflict_keeps_closed_batch_pending(tmp_path, monkeypatch):
+    import json
+    from types import SimpleNamespace
+
+    from src.application.ledger import api
+    from src.application.positions import assignment_period_report as report
+    from src.application.trades.inbox import read_stock_sell_observations
+    from tests.test_assigned_stock_observation_qualification import sale
+    from tests.test_assigned_stock_query_inputs import _inbox, _sell
+    from tests.test_performance_assignment import _assign_put, _trade
+
+    ledger_path = tmp_path / 'output_shared/state/option_positions.sqlite3'
+    ledger_path.parent.mkdir(parents=True)
+    inbox_path = ledger_path.with_name(ledger_path.name + '.trade_intake_inbox.sqlite3')
+    _inbox(inbox_path, [({**_sell(), 'quantity': '100',
+                          'occurred_at_utc': '2026-08-20T01:02:03Z'}, 'applied')])
+    cfg = {'accounts': ['lx'], 'trade_intake': {'account_mapping': {'futu': {'test-lx': 'lx'}}}}
+    complete = read_stock_sell_observations(
+        inbox_path, futu_account_mapping={'test-lx': 'lx'}, accounts=['lx'],
+    )['observations'][0]
+    state_path = tmp_path / 'output_shared/state/auto_trade_intake_state.json'
+    state_path.write_text(json.dumps({'unresolved_deal_ids': {'old': {
+        'account': 'lx', 'action': 'assigned_stock_sale', 'status': 'unresolved',
+        'source_deal_id': complete['source_deal_id'], 'futu_account_id': complete['futu_account_id'],
+        'broker_deal_key': complete['execution_id'], 'shares': 101,
+        'diagnostics': {'candidates': [{'symbol': 'NVDA', 'stock_lot_id': 'assigned-stock-assign-put'}]},
+    }}, 'failed_deal_ids': {}}))
+    observations = read_stock_sell_observations(
+        inbox_path, futu_account_mapping={'test-lx': 'lx'}, config=cfg,
+        accounts=['lx'], runtime_root=tmp_path,
+    )
+    assert observations['coverage'] == 'complete'
+    assert observations['diagnostics'] == []
+    assert len(observations['observations']) == 2
+    sparse = next(o for o in observations['observations'] if o['source_kind'] == 'state')
+    assert sparse['shares'] == 101
+    assert all(sparse.get(key) is None for key in ('price', 'trade_time_ms', 'economic_payload_hash'))
+
+    instant = complete['trade_time_ms']
+    data = {
+        'trade_events': [api.trade_event_application_payload(event.to_dict()) for event in (
+            _trade(event_time_ms=instant - 2000), _assign_put(event_time_ms=instant - 1000),
+        )],
+        'account_assigned_stock_events': [sale(
+            instant, source_deal_id=complete['source_deal_id'],
+            futu_account_id=complete['futu_account_id'], execution_id=complete['execution_id'],
+        )],
+    }
+    monkeypatch.setattr(report.ledger_api, 'read_assigned_stock_query_inputs', lambda repo: data)
+
+    def no_quote_refresh(*args, **kwargs):
+        pytest.fail('the frozen report must not refresh quotes')
+
+    before = (inbox_path.read_bytes(), state_path.read_bytes())
+    result = report.build_assignment_period_report(
+        SimpleNamespace(path=ledger_path),
+        {'assignment_year': 2026, 'account': 'lx', 'symbol': 'NVDA', 'refresh_quotes': False},
+        cfg=cfg, repo_base=lambda: tmp_path, quote_state_base_dir=tmp_path,
+        now_ms=lambda: instant + 1000, refresh_assigned_stock_quotes=no_quote_refresh,
+    )
+    assert (inbox_path.read_bytes(), state_path.read_bytes()) == before
+    assert len(result['rows']) == 1
+    row = result['rows'][0]
+    assert row['book_shares_sold'] == 100
+    assert row['book_shares_remaining'] == 0
+    assert (row['quantity_status'], row['stock_unrealized_pnl'], result['unresolved_stock_sales']) == (
+        'pending', None, [{'account': 'lx', 'symbol': 'NVDA', 'shares': 101,
+                           'trade_time_ms': None, 'source_deal_id': complete['source_deal_id']}],
+    )
+    assert row['valuation_basis'] == 'unavailable'
+    assert row['provisional'] is None
+    assert result['summary']['by_currency']['USD']['stock_unrealized_pnl']['value'] is None
+
+
 @pytest.mark.parametrize("scenario", ["open", "sold", "pending", "priced", "wrong_account_quote", "wrong_broker_quote"])
 def test_public_period_schema_to_real_report_refreshes_current_quote(tmp_path, monkeypatch, scenario):
     import json

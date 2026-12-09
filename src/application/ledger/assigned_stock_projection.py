@@ -371,6 +371,13 @@ def qualify_assigned_stock_sell_observations(
             p.get("economic_payload_hash") != item["economic_payload_hash"] for p in peers
         ):
             continue
+        # Missing fields may be supplied by a proved peer; known fields must
+        # still agree under the same normalization as complete observations.
+        known_economics = {k: item[k] for k in (
+            "account", "futu_account_id", "broker", "symbol", "currency", "shares", "price", "trade_time_ms",
+        ) if item.get(k) is not None}
+        if any(economic({**p, **known_economics}) != economic(p) for p in peers):
+            continue
         if peers and all(p["resolved"] for p in peers) and len({economic(p) for p in peers}) == 1:
             item["resolved"] = True
             item["resolution_source_ids"] = [p.get("source_id") for p in peers]

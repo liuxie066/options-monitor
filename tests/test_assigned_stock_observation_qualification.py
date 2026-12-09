@@ -105,6 +105,27 @@ def test_sparse_state_with_conflicting_source_revision_hash_stays_unresolved():
     assert not result[1]['resolved']
 
 
+def test_sparse_state_known_quantity_conflict_cannot_resolve_via_accepted_peer():
+    recorded = sale(3000, source_deal_id='d', futu_account_id='test-lx')
+    complete = {**recorded, 'source_kind': 'inbox', 'source_id': 'full'}
+    sparse = {'source_kind': 'state', 'account': 'lx', 'futu_account_id': 'test-lx',
+              'source_deal_id': 'd', 'broker': '富途', 'shares': 101}
+    data = rows([recorded])
+    current = api.project_assigned_stock_lifecycle_from_rows(
+        data, as_of_ms=4000,
+    )['assigned_stock_lots'][0]
+    assert current['shares_sold'] == 100
+    assert current['shares_remaining'] == 0
+
+    complete_result, conflict = api.qualify_assigned_stock_sell_observations(
+        data, [complete, sparse], as_of_ms=4000,
+    )
+    assert complete_result['resolved']
+    assert not conflict['resolved']
+    assert conflict['accepted_sale_conflict_lot_ids'] == [current['stock_lot_id']]
+    assert _affected(current, conflict)
+
+
 def test_same_execution_conflict_keeps_closed_sale_targets_affected():
     recorded = sale(4000, source_deal_id='d', futu_account_id='test-lx')
     data = rows([recorded])
