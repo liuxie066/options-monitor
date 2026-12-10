@@ -197,43 +197,14 @@ def _stock_reason(position_side: str) -> str | None:
     return None
 
 
-def resolve_close_reason(
-    target: CloseReasonTarget,
-    evidence: CloseReasonEvidenceBundle,
-    timing: EffectiveLifecycleTiming | None,
-    now_ms: int,
-) -> CloseReasonDecision:
-    """Resolve an option close reason from already-normalized immutable facts."""
-
-    target_reason = _target_validation_reason(target)
-    if target_reason:
-        return _decision(
-            status="needs_review",
-            evidence=evidence,
-            reason_codes=(target_reason,),
-            public_transition="needs_review",
-        )
-
-    stock_match_status = str(evidence.stock_match_status or "").strip().lower()
-    if stock_match_status not in STOCK_MATCH_STATUSES:
-        return _decision(
-            status="needs_review",
-            evidence=evidence,
-            reason_codes=("stock_match_status_invalid",),
-            public_transition="needs_review",
-        )
-    target_contracts = sum(
-        int(value)
-        for value in target.frozen_preterminal_remaining_by_lot.values()
-    )
-    stock_contracts = int(evidence.stock_contracts)
+def _stock_quantity_conflict_reason(
+    stock_match_status: str,
+    stock_contracts: int,
+    target_contracts: int,
+) -> str | None:
+    """Check that the normalized status agrees with the frozen remaining quantity."""
     if stock_contracts < 0 or stock_contracts > target_contracts:
-        return _decision(
-            status="conflict",
-            evidence=evidence,
-            reason_codes=("stock_settlement_quantity_conflict",),
-            public_transition="conflict",
-        )
+        return "stock_settlement_quantity_conflict"
     derived_stock_match_status = (
         "none"
         if stock_contracts == 0
@@ -242,16 +213,14 @@ def resolve_close_reason(
         else "partial"
     )
     if stock_match_status != derived_stock_match_status:
-        return _decision(
-            status="conflict",
-            evidence=evidence,
-            reason_codes=(
-                "stock_match_status_quantity_mismatch",
-            ),
-            public_transition="conflict",
-        )
-    stock_match_status = derived_stock_match_status
+        return "stock_match_status_quantity_mismatch"
+    return None
 
+
+def _evidence_conflict_codes(
+    evidence: CloseReasonEvidenceBundle,
+    stock_match_status: str,
+) -> tuple[str, ...]:
     conflict_codes: list[str] = []
     for matched, code in (
         (evidence.mutually_exclusive_terminal_facts, "mutually_exclusive_terminal_facts"),
@@ -262,81 +231,68 @@ def resolve_close_reason(
     ):
         if matched:
             conflict_codes.append(code)
-    if conflict_codes:
+    return tuple(conflict_codes)
+
+
+def _resolve_normal_trade_close(
+    target: CloseReasonTarget,
+    evidence: CloseReasonEvidenceBundle,
+    timing: EffectiveLifecycleTiming | None,
+) -> CloseReasonDecision:
+    """Resolve an exact normal order/deal with an already-validated positive price."""
+    execution_ymd = str(evidence.option_execution_local_ymd or "").strip()
+    expiration_ymd = str(target.expiration_ymd or "").strip()
+    if execution_ymd and execution_ymd < expiration_ymd:
         return _decision(
-            status="conflict",
+            status="resolved",
             evidence=evidence,
-            reason_codes=tuple(conflict_codes),
-            public_transition="conflict",
+            close_reason="trade_close",
+            contracts_resolved=sum(target.frozen_preterminal_remaining_by_lot.values()),
+            proposed_allocations=evidence.proposed_allocations,
+            public_transition="resolution_confirmed",
         )
-
-    if not evidence.option_close_present and not evidence.exact_normal_close_deal:
-        return _decision(status="not_started", evidence=evidence)
-
-    price = _price(evidence.option_close_price)
-    if (
-        evidence.exact_normal_order
-        and evidence.exact_normal_close_deal
-        and price is not None
-        and price > 0
-    ):
-        execution_ymd = str(evidence.option_execution_local_ymd or "").strip()
-        expiration_ymd = str(target.expiration_ymd or "").strip()
-        if execution_ymd and execution_ymd < expiration_ymd:
-            return _decision(
-                status="resolved",
-                evidence=evidence,
-                close_reason="trade_close",
-                contracts_resolved=sum(target.frozen_preterminal_remaining_by_lot.values()),
-                proposed_allocations=evidence.proposed_allocations,
-                public_transition="resolution_confirmed",
-            )
-        if timing is None:
-            return _decision(
-                status="needs_review",
-                evidence=evidence,
-                reason_codes=("last_trade_cutoff_unavailable",),
-                public_transition="needs_review",
-            )
-        execution_time_ms = evidence.option_execution_time_ms
-        if execution_time_ms is None:
-            return _decision(
-                status="needs_review",
-                evidence=evidence,
-                reason_codes=("option_execution_time_missing",),
-                public_transition="needs_review",
-            )
-        if int(execution_time_ms) <= int(timing.last_trade_cutoff_ms):
-            return _decision(
-                status="resolved",
-                evidence=evidence,
-                close_reason="trade_close",
-                contracts_resolved=sum(target.frozen_preterminal_remaining_by_lot.values()),
-                proposed_allocations=evidence.proposed_allocations,
-                public_transition="resolution_confirmed",
-            )
-        return _decision(
-            status="conflict",
-            evidence=evidence,
-            reason_codes=("nonzero_close_after_last_trade_cutoff",),
-            public_transition="conflict",
-        )
-
-    if price is None or price < 0:
+    if timing is None:
         return _decision(
             status="needs_review",
             evidence=evidence,
-            reason_codes=("option_close_price_invalid",),
+            reason_codes=("last_trade_cutoff_unavailable",),
             public_transition="needs_review",
         )
-    if price > 0:
+    execution_time_ms = evidence.option_execution_time_ms
+    if execution_time_ms is None:
         return _decision(
             status="needs_review",
             evidence=evidence,
-            reason_codes=("nonzero_close_order_evidence_missing",),
+            reason_codes=("option_execution_time_missing",),
             public_transition="needs_review",
         )
+    if int(execution_time_ms) <= int(timing.last_trade_cutoff_ms):
+        return _decision(
+            status="resolved",
+            evidence=evidence,
+            close_reason="trade_close",
+            contracts_resolved=sum(target.frozen_preterminal_remaining_by_lot.values()),
+            proposed_allocations=evidence.proposed_allocations,
+            public_transition="resolution_confirmed",
+        )
+    return _decision(
+        status="conflict",
+        evidence=evidence,
+        reason_codes=("nonzero_close_after_last_trade_cutoff",),
+        public_transition="conflict",
+    )
 
+
+def _resolve_zero_price_close(
+    target: CloseReasonTarget,
+    evidence: CloseReasonEvidenceBundle,
+    timing: EffectiveLifecycleTiming | None,
+    now_ms: int,
+    *,
+    stock_match_status: str,
+    stock_contracts: int,
+) -> CloseReasonDecision:
+    """Prefer cash review and positive stock matches over expiration evidence."""
     settlement_style = (
         str(timing.settlement_style or "").strip().lower()
         if timing is not None
@@ -372,6 +328,20 @@ def resolve_close_reason(
             ),
         )
 
+    return _resolve_expiration_close(
+        target, evidence, timing, now_ms, settlement_style=settlement_style,
+    )
+
+
+def _resolve_expiration_close(
+    target: CloseReasonTarget,
+    evidence: CloseReasonEvidenceBundle,
+    timing: EffectiveLifecycleTiming | None,
+    now_ms: int,
+    *,
+    settlement_style: str,
+) -> CloseReasonDecision:
+    """Check the physical wait windows before reading the negative evidence."""
     if timing is None:
         return _decision(
             status="needs_review",
@@ -421,6 +391,91 @@ def resolve_close_reason(
         evidence=evidence,
         reason_codes=("settlement_observation_incomplete",),
         public_transition="needs_review",
+    )
+
+
+def resolve_close_reason(
+    target: CloseReasonTarget,
+    evidence: CloseReasonEvidenceBundle,
+    timing: EffectiveLifecycleTiming | None,
+    now_ms: int,
+) -> CloseReasonDecision:
+    """Resolve an option close reason from already-normalized immutable facts."""
+
+    target_reason = _target_validation_reason(target)
+    if target_reason:
+        return _decision(
+            status="needs_review",
+            evidence=evidence,
+            reason_codes=(target_reason,),
+            public_transition="needs_review",
+        )
+
+    stock_match_status = str(evidence.stock_match_status or "").strip().lower()
+    if stock_match_status not in STOCK_MATCH_STATUSES:
+        return _decision(
+            status="needs_review",
+            evidence=evidence,
+            reason_codes=("stock_match_status_invalid",),
+            public_transition="needs_review",
+        )
+    target_contracts = sum(
+        int(value)
+        for value in target.frozen_preterminal_remaining_by_lot.values()
+    )
+    stock_contracts = int(evidence.stock_contracts)
+    stock_reason = _stock_quantity_conflict_reason(
+        stock_match_status, stock_contracts, target_contracts,
+    )
+    if stock_reason:
+        return _decision(
+            status="conflict",
+            evidence=evidence,
+            reason_codes=(stock_reason,),
+            public_transition="conflict",
+        )
+
+    # The supplied status now equals the quantity-derived status.
+    conflict_codes = _evidence_conflict_codes(evidence, stock_match_status)
+    if conflict_codes:
+        return _decision(
+            status="conflict",
+            evidence=evidence,
+            reason_codes=conflict_codes,
+            public_transition="conflict",
+        )
+
+    if not evidence.option_close_present and not evidence.exact_normal_close_deal:
+        return _decision(status="not_started", evidence=evidence)
+
+    price = _price(evidence.option_close_price)
+    if (
+        evidence.exact_normal_order
+        and evidence.exact_normal_close_deal
+        and price is not None
+        and price > 0
+    ):
+        return _resolve_normal_trade_close(target, evidence, timing)
+
+    if price is None or price < 0:
+        return _decision(
+            status="needs_review",
+            evidence=evidence,
+            reason_codes=("option_close_price_invalid",),
+            public_transition="needs_review",
+        )
+    if price > 0:
+        return _decision(
+            status="needs_review",
+            evidence=evidence,
+            reason_codes=("nonzero_close_order_evidence_missing",),
+            public_transition="needs_review",
+        )
+
+    return _resolve_zero_price_close(
+        target, evidence, timing, now_ms,
+        stock_match_status=stock_match_status,
+        stock_contracts=stock_contracts,
     )
 
 
