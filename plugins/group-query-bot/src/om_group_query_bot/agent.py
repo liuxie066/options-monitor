@@ -813,6 +813,8 @@ class GroupQueryAgent:
                 response = self._request(
                     settings=call_settings, api_key=self._api_key,
                     messages=messages, tools=MODEL_TOOLS, timeout=timeout)
+                # A completed transport can still return after the turn deadline.
+                budget.reserve_tokens(0)
             except BudgetExhausted as exc:
                 status = "limited"
                 reasons.append(exc.reason)

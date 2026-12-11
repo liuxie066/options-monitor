@@ -835,6 +835,67 @@ def _service(tmp_path, model, replies):
         clock=lambda: CLOCK)
 
 
+@pytest.mark.parametrize(
+    ("elapsed_seconds", "expected_status", "expected_reasons", "expected_text"),
+    [
+        pytest.param(89, "clarification", ["clarification_required"],
+                     "请告诉我标的。", id="before-deadline"),
+        pytest.param(91, "limited", ["deadline_exceeded"],
+                     "本次查询在限制内未能完成（deadline_exceeded），请缩小范围或稍后重试。",
+                     id="after-deadline"),
+    ],
+)
+def test_bot_service_checks_deadline_before_persisting_and_delivering_model_text(
+        tmp_path, elapsed_seconds, expected_status, expected_reasons, expected_text):
+    """A completed transport must not make late model prose deliverable."""
+    clock = [CLOCK]
+    model = _ScriptedModel([_text_response("请告诉我标的。")])
+    replies = _Replies()
+    api = _FakeAPI()
+
+    def slow_model(**kwargs):
+        response = model(**kwargs)
+        clock[0] += elapsed_seconds
+        return response
+
+    service = BotService(
+        _settings(tmp_path, turn_seconds=90), secret_provider=_Secrets(),
+        request=slow_model, reply_fn=replies, clock=lambda: clock[0],
+        now=lambda: NOW + timedelta(seconds=clock[0] - CLOCK))
+    service.agent.api_client = api
+
+    result = service.handle_payload(_payload(), "ou_bot")
+
+    assert len(model.calls) == 1
+    assert clock[0] == CLOCK + elapsed_seconds
+    assert api.calls == []
+    with service.conversations.connect() as db:
+        assistant_texts = [row["content"] for row in db.execute(
+            "SELECT content FROM messages WHERE role = 'assistant'")]
+        outbox_texts = [row["body"] for row in db.execute(
+            "SELECT body FROM outbox_payloads")]
+        audits = [(row["status"], json.loads(row["reason_codes"]))
+                  for row in db.execute("SELECT status, reason_codes FROM audit")]
+
+    # Check every boundary together so a failure shows whether late prose was
+    # stored, put in the outbox, and acknowledged by the delivery substitute.
+    assert {
+        "agent_status": result["agent_status"],
+        "delivery_status": result["status"],
+        "assistant_texts": assistant_texts,
+        "outbox_texts": outbox_texts,
+        "delivered_texts": [call["text"] for call in replies.calls],
+        "audit": audits,
+    } == {
+        "agent_status": expected_status,
+        "delivery_status": "acknowledged",
+        "assistant_texts": [expected_text],
+        "outbox_texts": [expected_text],
+        "delivered_texts": [expected_text],
+        "audit": [(expected_status, expected_reasons)],
+    }
+
+
 def test_bot_service_physically_cleans_expired_bodies_at_startup(tmp_path):
     settings = _settings(tmp_path, user_per_minute=30)
     conversations = ConversationStore(settings.data_dir)
