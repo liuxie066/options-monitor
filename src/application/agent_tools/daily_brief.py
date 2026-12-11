@@ -73,6 +73,7 @@ _OUTPUT_CONTRACT: dict[str, Any] = {
         "brief.actions[]",
         "brief.positions[]",
         "brief.funds",
+        "brief.macro_risk_context",
         "brief.capacity",
         "brief.candidates",
         "brief.rejections",

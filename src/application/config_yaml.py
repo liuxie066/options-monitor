@@ -81,6 +81,7 @@ TRADE_INTAKE_AUTHORING_KEYS = {
     "settlement_observation",
 }
 ROOT_KEYS = {
+    "macro_events",
     "accounts",
     "features",
     "markets",
@@ -779,6 +780,8 @@ def yaml_to_market_user_config(raw_cfg: dict[str, Any], *, market: str) -> dict[
         runtime_symbols.append(item)
 
     out = _copy_passthrough(raw_cfg, path="config.yaml")
+    if "macro_events" in raw_cfg:
+        out["macro_events"] = deepcopy(raw_cfg["macro_events"])
     out = _deep_merge(out, _copy_passthrough(market_cfg, path=f"markets.{normalized_market}"))
     if "portfolio_management" in raw_cfg:
         out["portfolio_management"] = deepcopy(raw_cfg["portfolio_management"])

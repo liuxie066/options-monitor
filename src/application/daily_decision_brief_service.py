@@ -527,7 +527,9 @@ def assemble_daily_decision_brief(
         data_gaps=data_gaps,
         required=True,
     )
+    display_fx_context = _display_exchange_rates(option_positions_context, portfolio_context)
     funds, cash_total_reliable = _build_funds(
+        display_fx_context=display_fx_context,
         portfolio_context=portfolio_context,
         option_positions_context=option_positions_context,
         data_gaps=data_gaps,
@@ -705,6 +707,29 @@ def assemble_daily_decision_brief(
         "assemble", operation="payload", started=checkpoint_started,
     )
     checkpoint_started = monotonic()
+    from domain.domain.macro_event_risk import evaluate_macro_risk
+    from src.application.macro_calendar import load_macro_calendar
+
+    try:
+        calendar = load_macro_calendar()
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        calendar = {}
+    macro = evaluate_macro_risk(
+        calendar=calendar, now_utc=effective_now, market=market_norm,
+        market_trading_date=market_date, option_positions_context=option_positions_context,
+        portfolio_context=portfolio_context, funds=funds, close_rows=close_rows,
+        candidates=candidate_payloads, config=config_map.get("macro_events"),
+    )
+    coverage = macro["portfolio_exposure"]["assignment_coverage"]
+    display_fx, _, _ = display_fx_context
+    rates = display_fx.get("rates") or {}
+    notional = coverage.get("near_expiry_put_notional_by_currency")
+    coverage["near_expiry_put_notional_cny"] = (
+        sum_by_currency_to_cny(notional, usdcny_exchange_rate=_number(rates.get("USDCNY")),
+                               cny_per_hkd_exchange_rate=_number(rates.get("HKDCNY")))
+        if isinstance(notional, Mapping) else None
+    )
+    brief_payload["macro_risk_context"] = macro
     normalized_brief = normalize_daily_decision_brief(brief_payload)
     daily_brief_checkpoint(
         "assemble", operation="normalize", started=checkpoint_started,
@@ -1422,6 +1447,7 @@ def _build_funds(
     portfolio_context: Mapping[str, Any],
     option_positions_context: Mapping[str, Any],
     data_gaps: list[dict[str, Any]],
+    display_fx_context: tuple[dict[str, Any], bool, str] | None = None,
 ) -> tuple[dict[str, Any], bool]:
     from src.application.portfolio_context_service import withdrawal_reserve_is_usable
 
@@ -1486,23 +1512,8 @@ def _build_funds(
     if not withdrawal_usable:
         reason = "withdrawal_reserve_unavailable"
 
-    option_fx = option_positions_context.get("exchange_rates")
-    portfolio_fx = portfolio_context.get("exchange_rates")
-    option_hash = (option_positions_context.get("prepared_authority") or {}).get("run_fx_snapshot_sha256") if isinstance(option_positions_context.get("prepared_authority"), Mapping) else None
-    portfolio_hash = portfolio_context.get("fx_snapshot_sha256")
-    fx_mismatch = bool(option_hash or portfolio_hash) and option_hash != portfolio_hash
-    if isinstance(option_fx, Mapping) and isinstance(portfolio_fx, Mapping):
-        option_pairs = option_fx.get("pairs")
-        portfolio_pairs = portfolio_fx.get("pairs")
-        if isinstance(option_pairs, Mapping) and isinstance(portfolio_pairs, Mapping):
-            for pair in ("USDCNY", "HKDCNY"):
-                for field in ("rate", "source", "quote_at_utc", "observed_at_utc"):
-                    left = option_pairs.get(pair) if isinstance(option_pairs.get(pair), Mapping) else {}
-                    right = portfolio_pairs.get(pair) if isinstance(portfolio_pairs.get(pair), Mapping) else {}
-                    if left.get(field) != right.get(field):
-                        fx_mismatch = True
-    raw_fx = option_fx if isinstance(option_fx, Mapping) and isinstance(option_fx.get("pairs"), Mapping) else portfolio_fx
-    display_fx = project_exchange_rate_snapshot(raw_fx, purpose="display") if isinstance(raw_fx, Mapping) and not fx_mismatch else {}
+    display_fx, fx_mismatch, fx_hash = (display_fx_context if display_fx_context is not None
+        else _display_exchange_rates(option_positions_context, portfolio_context))
     rates = display_fx.get("rates")
     rates = rates if isinstance(rates, Mapping) else {}
     usdcny_rate = _number(rates.get("USDCNY"))
@@ -1571,7 +1582,7 @@ def _build_funds(
             "option_opening_reliable": cash_total_reliable and secured_reliable and withdrawal_usable,
             "cash_total_cny_unavailable_reason": "现金来源不可靠" if not cash_total_reliable else fx_reason,
             "option_opening_cny_unavailable_reason": reason if not (cash_total_reliable and secured_reliable and withdrawal_usable) else fx_reason,
-            "fx_snapshot_sha256": "" if fx_mismatch else option_hash or portfolio_hash or "",
+            "fx_snapshot_sha256": fx_hash,
             "fx_pairs": {
                 pair: {key: row.get(key) for key in ("source", "quote_at_utc", "quality", "reason")}
                 for pair, row in pairs.items() if isinstance(row, Mapping)
@@ -2916,3 +2927,24 @@ def _text(value: Any) -> str:
 
 
 __all__ = ["assemble_daily_decision_brief", "assemble_daily_decision_briefs"]
+
+
+def _display_exchange_rates(option_positions_context: Mapping[str, Any], portfolio_context: Mapping[str, Any]) -> tuple[dict[str, Any], bool, str]:
+    option_fx = option_positions_context.get("exchange_rates")
+    portfolio_fx = portfolio_context.get("exchange_rates")
+    option_hash = (option_positions_context.get("prepared_authority") or {}).get("run_fx_snapshot_sha256") if isinstance(option_positions_context.get("prepared_authority"), Mapping) else None
+    portfolio_hash = portfolio_context.get("fx_snapshot_sha256")
+    fx_mismatch = bool(option_hash or portfolio_hash) and option_hash != portfolio_hash
+    if isinstance(option_fx, Mapping) and isinstance(portfolio_fx, Mapping):
+        option_pairs = option_fx.get("pairs")
+        portfolio_pairs = portfolio_fx.get("pairs")
+        if isinstance(option_pairs, Mapping) and isinstance(portfolio_pairs, Mapping):
+            for pair in ("USDCNY", "HKDCNY"):
+                for field in ("rate", "source", "quote_at_utc", "observed_at_utc"):
+                    left = option_pairs.get(pair) if isinstance(option_pairs.get(pair), Mapping) else {}
+                    right = portfolio_pairs.get(pair) if isinstance(portfolio_pairs.get(pair), Mapping) else {}
+                    if left.get(field) != right.get(field):
+                        fx_mismatch = True
+    raw_fx = option_fx if isinstance(option_fx, Mapping) and isinstance(option_fx.get("pairs"), Mapping) else portfolio_fx
+    display_fx = project_exchange_rate_snapshot(raw_fx, purpose="display") if isinstance(raw_fx, Mapping) and not fx_mismatch else {}
+    return display_fx, fx_mismatch, "" if fx_mismatch else option_hash or portfolio_hash or ""
