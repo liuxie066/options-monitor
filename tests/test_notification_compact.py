@@ -72,7 +72,7 @@ def test_build_notification_compact_style() -> None:
     alerts_text = "## 高优先级\n腾讯 | sell_put | 2026-04-29 460 | 年化 12% | 净收入 2300 | DTE 29 | Strike 460 | mid 2.3 | ccy USD | 风险 保守 | 通过准入\n"
     out = build_notification("", alerts_text, render_style="compact")
 
-    assert "### CSP" not in out
+    assert "### CSP" in out
     assert "🟢 腾讯" in out
     assert "---" not in out
 
@@ -129,7 +129,7 @@ def test_build_notification_compact_keeps_medium_strategy_with_total_limit() -> 
     assert "PUT6" not in out
     assert "CALL1" in out
     assert "🟢 CC CALL1" in out
-    assert out.index("PUT1") < out.index("### CC")
+    assert out.index("### CSP") < out.index("### CC")
 
 
 @pytest.mark.parametrize("strategy", ["sell_put", "sell_call"])

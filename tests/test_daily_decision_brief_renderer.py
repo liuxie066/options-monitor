@@ -301,7 +301,7 @@ def test_full_renderer_is_compact_human_readable_and_allowlisted() -> None:
     assert "状态｜今日首次 · 10:00 批次" in message
     assert "市场｜美股" in message
     assert "数据｜美东 10:03 / 北京 22:03" in message
-    assert "## CSP" not in message
+    assert "## CSP" in message
     assert "## 持仓" in message
     assert "汇总｜共 3 条，需处理 1 条，缺口摘要：2 条暂无法评估。" in message
     assert "## 资金" in message
@@ -338,16 +338,12 @@ def test_fixed_report_always_shows_candidate_families(render, populated_family, 
 
     message = render(brief, context=_scheduled_context())
 
-    assert message.index("## CC") < message.index("## 持仓") < message.index("## 资金")
+    assert message.index("## CSP") < message.index("## CC") < message.index("## 持仓") < message.index("## 资金")
     assert "## 组合增强" not in message
     if with_wheel:
         assert message.index("## CC") < message.index("## Wheel") < message.index("## 持仓")
     for family, label in (("sell_put", "CSP"), ("covered_call", "CC")):
-        if family == "covered_call":
-            assert (f"## {label}\n暂无合适合约" in message) == (family != populated_family)
-        else:
-            assert "## CSP" not in message
-            assert ("暂无合适合约" in message.split("## CC", 1)[0]) == (family != populated_family)
+        assert (f"## {label}\n暂无合适合约" in message) == (family != populated_family)
     assert "本轮暂无符合条件的候选" not in message
     assert_mobile_flat_markdown(message)
 
@@ -1746,7 +1742,7 @@ def test_notification_and_query_projections_use_plain_language_and_account_funds
     fixed = render_fixed_report(brief, context=_scheduled_context())
     assert fixed.startswith("# OM · 决策简报 · lx")
     assert "状态｜10:00 批次" in fixed
-    assert "## CSP" not in fixed
+    assert "## CSP" in fixed
     assert "现金总额｜$180,000.00" not in fixed
     assert "现金总额（折CNY）｜¥1,260,000.00" in fixed
     assert "可用于期权开仓｜$75,000.00" not in fixed
@@ -1761,7 +1757,7 @@ def test_notification_and_query_projections_use_plain_language_and_account_funds
         context=alert_context,
     )
     assert "状态｜新增候选 · 10:30 发现" in alert
-    assert "## CSP" not in alert
+    assert "## CSP" in alert
     assert "### 新增策略候选" in alert
     assert "## 持仓" not in alert
     assert "AAPL｜08-21 $250 Call（策略排序 1）" in alert
@@ -2351,7 +2347,7 @@ def test_fixed_report_card_renders_candidate_paragraphs_and_actionable_position_
     message = _render_card(brief, limits={"max_items_per_account": 0})
 
     assert "| 优先 | 合约 | 权利金 / 净收入 | 年化 | 风险 / 容量 |" not in message
-    assert "## CSP" not in message
+    assert "## CSP" in message
     assert "### 策略候选" not in message
     assert "**MSFT｜08-21 $400 Put（策略排序 1）**" in message
     assert "**NVDA｜08-21 $100 Put（策略排序 2）**" in message
@@ -2403,7 +2399,7 @@ def test_candidate_alert_card_keeps_single_candidate_compact_and_events_explicit
         context=_scheduled_context(),
     )
 
-    assert "## CSP" not in message
+    assert "## CSP" in message
     assert "### 新增策略候选" in message
     assert "**MSFT｜08-21 $400 Put（策略排序 1）**" in message
     assert "| 优先 | 合约 |" not in message
@@ -2809,7 +2805,7 @@ def test_fixed_blocks_and_plain_text_share_content_and_compact_sections(state) -
         assert any(block.startswith("## 持仓\n汇总｜") for block in blocks)
         assert any(block.startswith("## 资金\n现金总额") for block in blocks)
     if state == "empty":
-        assert "暂无合适合约" in blocks
+        assert "## CSP\n暂无合适合约" in blocks
         assert "## CC\n暂无合适合约" in blocks
         assert "## 组合增强\n暂无合适合约" not in blocks
         assert "## 组合增强" not in card

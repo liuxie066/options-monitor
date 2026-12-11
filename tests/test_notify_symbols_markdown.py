@@ -200,7 +200,9 @@ def test_notify_symbols_markdown_put_layout() -> None:
 """
     out = _render_legacy("", alerts, account_label="LX")
 
-    expected = """**[lx] 腾讯｜2026-04-29 460P**
+    expected = """CSP
+
+**[lx] 腾讯｜2026-04-29 460P**
 收益｜建议卖出限价 HK$5.73 | 折算年化 17.21% | 净权利金 HK$557.00/张
 合约｜行权价=460 | 数量=1张(默认) | DTE=26
 风控｜风险=中性 | delta=-0.23 | IV=暂不可用

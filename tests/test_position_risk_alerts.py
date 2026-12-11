@@ -182,6 +182,74 @@ def test_same_day_expiry_with_and_without_quote_and_never_settlement_pending() -
     assert sev_sp == SEVERITY_NONE
 
 
+@pytest.mark.parametrize("option_type,spot,strike,market,currency", [
+    ("put", 346.4, 320.0, "HK", "HKD"),
+    ("call", 300.0, 320.0, "HK", "HKD"),
+    ("put", 105.0, 100.0, "US", "USD"),
+])
+def test_same_day_expiry_otm_suppresses_alert_and_omits_notification(
+    option_type, spot, strike, market, currency
+) -> None:
+    alerts, sev, diag = evaluate_position_risk_alerts(
+        option_type=option_type,
+        lifecycle_state="expiry_day",
+        dte=0,
+        market=market,
+        currency=currency,
+        spot=spot,
+        strike=strike,
+    )
+    assert alerts == ()
+    assert sev == SEVERITY_NONE
+    assert diag["moneyness_status"] == "otm"
+    assert diag["pin_risk_status"] == "clear"
+
+    brief = _risk_brief([_risk_row("otm-exp", option_type=option_type, strike=strike, risk_alerts=[])])
+    assert daily_brief_position_risk_alert_identities(brief) == set()
+    rendered = select_daily_brief_notification(brief, delivery_kind="fixed_report")
+    assert "持仓风险提醒" not in rendered["text"]
+
+
+@pytest.mark.parametrize("option_type,spot,strike,market,currency,dte", [
+    ("put", 101.0, 100.0, "HK", "HKD", 0),
+    ("call", 99.0, 100.0, "HK", "HKD", 0),
+    ("put", 20.45, 20.0, "US", "USD", 0),
+    ("put", 101.0, 100.0, "HK", "HKD", None),
+])
+def test_same_day_expiry_near_strike_otm_still_triggers_red_pin_risk(
+    option_type, spot, strike, market, currency, dte
+) -> None:
+    alerts, sev, diag = evaluate_position_risk_alerts(
+        option_type=option_type,
+        lifecycle_state="expiry_day",
+        dte=dte,
+        market=market,
+        currency=currency,
+        spot=spot,
+        strike=strike,
+    )
+    assert sev == SEVERITY_RED
+    assert [a.alert_code for a in alerts] == [ALERT_PIN_RISK]
+    assert diag["moneyness_status"] == "otm"
+    assert diag["pin_risk_status"] == "triggered"
+
+
+def test_same_day_expiry_atm_still_triggers_red_disposition_and_pin_risk() -> None:
+    alerts, sev, diag = evaluate_position_risk_alerts(
+        option_type="put",
+        lifecycle_state="expiry_day",
+        dte=0,
+        market="HK",
+        currency="HKD",
+        spot=321.0,
+        strike=320.0,
+    )
+    assert sev == SEVERITY_RED
+    assert [a.alert_code for a in alerts] == [ALERT_SAME_DAY_EXPIRY, ALERT_PIN_RISK]
+    assert diag["moneyness_status"] == "atm"
+    assert diag["pin_risk_status"] == "triggered"
+
+
 def test_pin_risk_severity_and_cc_ex_dividend_strict_itm_currency_and_extrinsic() -> None:
     # dte == 2 -> WARN; dte == 1 -> RED
     alerts_d2, sev_d2, _ = evaluate_position_risk_alerts(
