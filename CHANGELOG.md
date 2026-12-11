@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+## 4.6.93 - 2026-12-11
+
+### Bug Fixes
+- 补回每日决策简报及标的通知中遗漏的 `CSP` 小节标题（与 `CC` 对齐，单条候选标题仍保持简洁不重复展示策略标签），并调整当日到期持仓风险提醒：有有效标的价且明确处于价外（OTM，偏离行权价 `> 0.5%`）时不再发红色到期预警，价内/贴价及行情不可用保持红色预警，临近行权价的价外仓位仍由 `pin_risk_warning` 兜底报红。
+- 修复截止门后迟到交割未持久化冲突导致生命周期仍显示已到期未指派的问题，保留交割权威判定与持久化冲突回执。
+
+### Improvements
+- 在原领域模块内完成三项保行为复杂度拆分重构并补充回归测试：`domain/domain/wheel/intents.py`、`domain/domain/engine/candidate_engine.py` 与 `domain/domain/option_close_reason.py`。
+
 ## 4.6.92 - 2026-12-09
 
 ### Bug Fixes

@@ -1,0 +1,89 @@
+{
+  "schema_version": "release_delta_coverage.v2",
+  "target_version": "4.6.93",
+  "base": {
+    "tag": "v4.6.92",
+    "commit": "538dc065ccfaddd53e0cf79d1120b55ecbb23f02"
+  },
+  "reviewed_head": "5469a410523d1325324299352ee8b7c0474c786d",
+  "commits": [
+    {
+      "sha": "81a4e7e2446e509e5c18a6b8d9332dbdbfcdd306",
+      "subject": "refactor(code-health): repair 3235cc3552a029a9 (#1425)"
+    },
+    {
+      "sha": "f8fcc964ea0dcb6783ae9360509ee3591b2bfb35",
+      "subject": "refactor(code-health): repair cef3ca29ee70a9a7 (#1427)"
+    },
+    {
+      "sha": "6f50ba37a86399e2c62f23a5c4a19499d49be949",
+      "subject": "fix(code-health): [P2] 截止门后迟到交割未持久化冲突，生命周期仍显示已到期未指派 (#1426)"
+    },
+    {
+      "sha": "cdfd00844571bdb781a646ee843c2d41f0cf0ec1",
+      "subject": "refactor(code-health): repair 42449dda7a246bab (#1434)"
+    },
+    {
+      "sha": "5469a410523d1325324299352ee8b7c0474c786d",
+      "subject": "fix(notify): restore CSP section heading and suppress OTM same-day expiry alert (#1441)"
+    }
+  ],
+  "release_notes": [
+    {
+      "category": "Bug Fixes",
+      "text": "补回每日决策简报及标的通知中遗漏的 `CSP` 小节标题（与 `CC` 对齐，单条候选标题仍保持简洁不重复展示策略标签），并调整当日到期持仓风险提醒：有有效标的价且明确处于价外（OTM，偏离行权价 `> 0.5%`）时不再发红色到期预警，价内/贴价及行情不可用保持红色预警，临近行权价的价外仓位仍由 `pin_risk_warning` 兜底报红。",
+      "commits": [
+        "5469a410523d1325324299352ee8b7c0474c786d"
+      ]
+    },
+    {
+      "category": "Bug Fixes",
+      "text": "修复截止门后迟到交割未持久化冲突导致生命周期仍显示已到期未指派的问题，保留交割权威判定与持久化冲突回执。",
+      "commits": [
+        "6f50ba37a86399e2c62f23a5c4a19499d49be949"
+      ]
+    },
+    {
+      "category": "Improvements",
+      "text": "在原领域模块内完成三项保行为复杂度拆分重构并补充回归测试：`domain/domain/wheel/intents.py`、`domain/domain/engine/candidate_engine.py` 与 `domain/domain/option_close_reason.py`。",
+      "commits": [
+        "81a4e7e2446e509e5c18a6b8d9332dbdbfcdd306",
+        "f8fcc964ea0dcb6783ae9360509ee3591b2bfb35",
+        "cdfd00844571bdb781a646ee843c2d41f0cf0ec1"
+      ]
+    }
+  ],
+  "no_release_note": [],
+  "design_evidence": [
+    {
+      "commit": "81a4e7e2446e509e5c18a6b8d9332dbdbfcdd306",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1425"
+      ]
+    },
+    {
+      "commit": "f8fcc964ea0dcb6783ae9360509ee3591b2bfb35",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1427"
+      ]
+    },
+    {
+      "commit": "6f50ba37a86399e2c62f23a5c4a19499d49be949",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1426"
+      ]
+    },
+    {
+      "commit": "cdfd00844571bdb781a646ee843c2d41f0cf0ec1",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1434"
+      ]
+    },
+    {
+      "commit": "5469a410523d1325324299352ee8b7c0474c786d",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1441"
+      ]
+    }
+  ]
+}
