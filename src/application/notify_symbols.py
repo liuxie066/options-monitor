@@ -796,7 +796,8 @@ def build_notification(
         emit_fn = emit_compact if use_compact else emit_plain
 
         if groups[STRATEGY_SELL_PUT]:
-            emit_fn('', groups[STRATEGY_SELL_PUT])
+            put_label = strategy_section_label(STRATEGY_SELL_PUT)
+            emit_fn(f'### {put_label}' if use_compact else put_label, groups[STRATEGY_SELL_PUT])
         if groups[STRATEGY_COVERED_CALL]:
             call_label = strategy_section_label(STRATEGY_COVERED_CALL)
             emit_fn('### CC' if use_compact else call_label, groups[STRATEGY_COVERED_CALL])

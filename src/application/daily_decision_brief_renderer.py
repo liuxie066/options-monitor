@@ -821,8 +821,7 @@ def _render_user_view(
                 family_rows = [item for item in candidates if item.get("family") == family]
                 if not family_rows:
                     continue
-                if family != "sell_put":
-                    lines.extend([_VISIBLE_BLANK_LINE, f"{section_mark} {_STRATEGY_LABELS[family]}"])
+                lines.extend([_VISIBLE_BLANK_LINE, f"{section_mark} {_STRATEGY_LABELS[family]}"])
                 lines.extend([_VISIBLE_BLANK_LINE, f"{subsection_mark} 新增策略候选"])
                 for item in family_rows:
                     lines.extend([_VISIBLE_BLANK_LINE, f"**{_flat_title(item['title'])}**"])
@@ -850,8 +849,7 @@ def _render_user_view(
             family_rows = [item for item in candidates if item.get("family") == family]
             if family not in visible_families and not omissions_by_family.get(family):
                 continue
-            if family != "sell_put":
-                lines.extend([_VISIBLE_BLANK_LINE, f"{section_mark} {_STRATEGY_LABELS[family]}"])
+            lines.extend([_VISIBLE_BLANK_LINE, f"{section_mark} {_STRATEGY_LABELS[family]}"])
             if family_rows:
                 if projection != "fixed_report":
                     lines.append(f"{subsection_mark} 策略候选")
@@ -1063,10 +1061,7 @@ def _render_user_view_blocks(
             continue
         rows = [item for item in candidates if item.get("family") == family]
         family_heading = heading(_STRATEGY_LABELS[family])
-        if family != "sell_put":
-            blocks.append(family_heading if rows else family_heading + "\n" + view["candidate_empty_by_family"][family])
-        elif not rows:
-            blocks.append(view["candidate_empty_by_family"][family])
+        blocks.append(family_heading if rows else family_heading + "\n" + view["candidate_empty_by_family"][family])
         if rows and projection == "candidate_alert":
             blocks.append(heading("新增策略候选", 3))
         for item in rows:

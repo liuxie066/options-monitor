@@ -1,7 +1,7 @@
 """Pure domain rules for core position risk alerts (decoupled from optional stop-profit plugin).
 
 Covers:
-- R-144: ``same_day_expiry_disposition`` (expiry_day only; never settlement_pending)
+- R-144: ``same_day_expiry_disposition`` (expiry_day ITM/ATM or quote-unavailable; never OTM or settlement_pending)
 - R-124: ``pin_risk_warning`` (0 <= dte <= 2 near strike; explicit unavailable when spot missing)
 - R-12/R-23: ``cc_ex_dividend_early_assignment`` (American + Short Call + strictly ITM + same currency + extrinsic < dividend)
 - R-122: ``deep_itm_parity_assignment`` (strictly ITM short option with |delta| > 0.95 or extrinsic <= 2 * price_tick)
@@ -221,7 +221,9 @@ def _evaluate_same_day_expiry(
         spot_val = float(ev.spot)
         strike_val = float(ev.strike)
         moneyness = _moneyness_label(ev.option_type, spot=spot_val, strike=strike_val)
-        label_cn = {"itm": "价内(ITM)", "atm": "贴价(ATM)", "otm": "价外(OTM)"}[moneyness]
+        if moneyness == "otm":
+            return None, {"moneyness_status": moneyness}
+        label_cn = {"itm": "价内(ITM)", "atm": "贴价(ATM)"}[moneyness]
         return (
             PositionRiskAlert(
                 alert_code=ALERT_SAME_DAY_EXPIRY,
@@ -263,16 +265,25 @@ def _is_short_option(ev: _NormalizedRiskEvidence) -> bool:
     return ev.side == "short" and ev.option_type in {"call", "put"}
 
 
-def _is_near_expiry(dte_val: int | None, sessions_val: int | None) -> bool:
-    return (dte_val is not None and 0 <= dte_val <= 2) or (
-        sessions_val is not None and 0 <= sessions_val <= 2
+def _is_near_expiry(
+    dte_val: int | None,
+    sessions_val: int | None,
+    *,
+    lifecycle: str = "",
+) -> bool:
+    return (
+        lifecycle == "expiry_day"
+        or (dte_val is not None and 0 <= dte_val <= 2)
+        or (sessions_val is not None and 0 <= sessions_val <= 2)
     )
 
 
 def _evaluate_pin_risk(
     ev: _NormalizedRiskEvidence,
 ) -> tuple[PositionRiskAlert | None, dict[str, Any]]:
-    if not _is_near_expiry(ev.dte, ev.remaining_trading_sessions) or not _is_short_option(ev):
+    if not _is_near_expiry(
+        ev.dte, ev.remaining_trading_sessions, lifecycle=ev.lifecycle
+    ) or not _is_short_option(ev):
         return None, {}
     if not ev.has_spot_strike:
         return None, {"pin_risk_status": "unavailable"}
@@ -286,7 +297,11 @@ def _evaluate_pin_risk(
     if not (hit_rel or hit_us_abs):
         return None, {"pin_risk_status": "clear"}
 
-    eff_dte = ev.dte if ev.dte is not None else ev.remaining_trading_sessions
+    eff_dte = (
+        ev.dte
+        if ev.dte is not None
+        else (ev.remaining_trading_sessions if ev.remaining_trading_sessions is not None else 0)
+    )
     pin_sev = SEVERITY_RED if (eff_dte is not None and eff_dte <= 1) else SEVERITY_WARN
     return (
         PositionRiskAlert(

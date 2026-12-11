@@ -46,7 +46,8 @@ def test_approved_3690_seven_lines_and_all_brief_paths():
         assert '3690.HK｜02-25 HK$55 Put（策略排序 2）' in text
         assert '净权利金 HK$899.00/张' in text and '建议卖出限价 HK$1.84' in text
         assert '折算年化 15.4%' in text
-        assert '## CSP' not in text and '3690.HK｜CSP' not in text and '中点' not in text
+        assert any(line.strip('# 【】') == 'CSP' for line in text.splitlines())
+        assert '3690.HK｜CSP' not in text and '中点' not in text
         assert not any(line.strip('# ')=='' and line.startswith('#') for line in text.splitlines())
     assert brief==before
 
@@ -78,6 +79,32 @@ def test_real_archived_cc_missing_limit_is_not_replaced_by_mid():
     assert '净权利金 HK$554.00/张' in text
     assert '折算年化 10.3%' in text
     assert 'HK$2.88' not in text and 'HK$2.875' not in text
+
+
+@pytest.mark.parametrize('render', [
+    renderer.render_fixed_report, renderer.render_fixed_report_card_markdown,
+    renderer.render_fixed_report_text, renderer.render_full_brief, renderer.render_query_brief,
+    renderer.render_candidate_alert, renderer.render_candidate_alert_card_markdown,
+    renderer.render_candidate_alert_text])
+def test_csp_title_omits_middle_label_and_keeps_section_across_brief_entries(render):
+    from domain.domain.daily_decision_brief import build_daily_brief_candidate_identity
+    brief = brief_for(INPUTS['csp'], 'sell_put')
+    candidate = brief['candidates']['sell_put'][0]
+    identity = build_daily_brief_candidate_identity(
+        account='fixture', market='HK', symbol='3690.HK', strategy_family='sell_put')
+    brief['candidate_index'] = [{'identity': identity, 'symbol': '3690.HK',
+        'strategy_family': 'sell_put', 'representative': candidate, 'contract_count': 1}]
+    before = deepcopy(brief)
+    args = [identity] if render.__name__.startswith('render_candidate_alert') else None
+    text = render(brief, args) if args is not None else render(brief)
+    assert '3690.HK｜02-25 HK$55 Put（策略排序 2）' in text
+    assert '｜CSP｜' not in text
+    assert any(line.strip('# 【】') == 'CSP' for line in text.splitlines())
+    assert '建议卖出限价 HK$1.84' in text and '净权利金 HK$899.00/张' in text
+    assert '折算年化 15.4%' in text
+    assert brief == before
+    view = renderer.build_daily_brief_user_view(brief, delivery_kind='fixed_report')
+    assert view['candidates'][0]['event_identity'] == '3690.HK · 02-25 HK$55 Put（策略排序 2）'
 
 
 @pytest.mark.parametrize('render', [
@@ -127,10 +154,11 @@ def test_actual_summary_alert_notify_chain_preserves_price_and_unit(family,style
     assert '净权利金 HK$899.00/张' in output
     assert '建议卖出限价 HK$0.00005' in output and '9.99' not in output
     assert '折算年化' in output
-    if family == 'covered_call' and style == 'legacy':
+    if style == 'legacy':
+        expected_label = 'CSP' if family == 'sell_put' else 'CC'
         assert f"**[fixture] {raw['symbol']}｜{summary['top_contract']}**" in output
-        assert '｜CC｜' not in output
-        assert any(line.strip('# ') == 'CC' for line in output.splitlines())
+        assert f'｜{expected_label}｜' not in output
+        assert any(line.strip('# ') == expected_label for line in output.splitlines())
 
 
 def test_shared_capacity_reminder_keeps_its_original_trigger():
