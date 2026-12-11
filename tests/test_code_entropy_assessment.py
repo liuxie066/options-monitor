@@ -286,6 +286,80 @@ def test_dead_source_change_invalidates_cached_evidence(tmp_path):
     assert first["evidence_digest"] != second["evidence_digest"]
 
 
+def test_automatic_review_blocked_prefix_does_not_starve_eligible_tail(tmp_path):
+    source = tmp_path / "source"
+    dead_path = "src/retired.py"
+    put(source, dead_path, "".join(
+        f"def _retired_{index}():\n    return {index}\n\n" for index in range(15)
+    ))
+    coverage = {dead_path: {
+        "executed_lines": [index * 3 + 1 for index in range(15)],
+        "missing_lines": [index * 3 + 2 for index in range(15)],
+        "missing_branches": [],
+    }}
+    dead = [row for row in scan.scan(source, [dead_path], coverage)[1]
+            if row["rule"] == "dead-code"]
+    assert len(dead) == 15
+    assert all(assessment.objective(row) and scan.dead_code(row["facts"]) for row in dead)
+    tail, = complexity_rows(source)
+    assert all(assessment.priority(row) < assessment.priority(tail) for row in dead)
+    unproven = [row for row in scan.scan(source, [dead_path])[1] if row["rule"] == "dead-code"]
+    assert len(unproven) == 15
+    assert all(row["facts"]["no_runtime_hits"] is None and not assessment.objective(row)
+               for row in unproven)
+
+    # Use the real persistence boundary; only the external model transport is fake.
+    config = {"auto_review": {"enabled": True, "client": sys.executable, "model": "fixture-model"}}
+    calls = []
+
+    def execute(argv, *, cwd, input_text, timeout):
+        assert argv[0] == sys.executable
+        packet = json.loads(input_text)
+        batch = [item["candidate"] for item in packet["candidates"]]
+        assert 1 <= len(batch) <= 3
+        assert [row["key"] for row in batch] == [tail["key"]]
+        calls.append([row["key"] for row in batch])
+        return {"exit_code": 0, "text": json.dumps({
+            "subtype": "success", "is_error": False,
+            "structured_output": {"reviews": [verdict(row) for row in batch]},
+        })}
+
+    control = tmp_path / "control" / "code-entropy-review"
+    control_output = control / "runs" / "control"
+    control_output.mkdir(parents=True)
+    review.write_json(control / "review-queue.json", {tail["key"]: tail})
+    ready, summary = review.automatic_review(
+        source, [], control, config, control_output, "a" * 40, None, execute,
+    )
+    assert ready == [tail] and summary["reviewed"] == 1
+    assert calls == [[tail["key"]]]
+    calls.clear()
+
+    state = tmp_path / "blocked" / "code-entropy-review"
+    state.mkdir(parents=True)
+    review.write_json(state / "review-queue.json", {row["key"]: row for row in [*dead, tail]})
+    dead_keys = {row["key"] for row in dead}
+    summaries, delivered = [], set()
+    for index in range(3):
+        output = state / "runs" / f"round-{index}"
+        output.mkdir(parents=True)
+        ready, summary = review.automatic_review(
+            source, [], state, config, output, "a" * 40, None, execute,
+        )
+        summaries.append(summary)
+        assert summary["reviewed"] <= 3
+        assert set(summary["evidence_blocked"]) <= dead_keys
+        queue = review.read_json(state / "review-queue.json")
+        decisions = review.read_json(state / "decisions.json")
+        assert all(queue.get(row["key"]) == row for row in dead)
+        assert dead_keys.isdisjoint(decisions)
+        assert all(row["key"] == tail["key"] and review.eligible(row, decisions) for row in ready)
+        delivered.update(row["key"] for row in ready)
+
+    assert tail["key"] in delivered, f"eligible tail starved across three persisted rounds: {summaries}"
+    assert calls == [[tail["key"]]]
+
+
 def test_unmute_invalidates_auto_review_cache(tmp_path):
     row, = complexity_rows(tmp_path)
     state = tmp_path / "code-entropy-review"
