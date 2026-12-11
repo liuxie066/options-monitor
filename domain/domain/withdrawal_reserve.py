@@ -76,15 +76,32 @@ def reconcile(previous, sources, flows, *, today, account, broker="富途",
     """
     state = deepcopy(previous or {"records": {}, "claimed": {}, "operations": {}})
     records = state["records"]
+    _normalize_stored_records(records)
+    if state.get("binding") not in (None, binding):
+        raise ValueError("withdrawal physical account changed")
+    state["binding"] = binding
+    start = discovery_start(state, today)
+    _reconcile_sources(records, sources, start=start, today=today, account=account,
+                       broker=broker, foreign_record_ids=foreign_record_ids)
+    unique_flows = _deduplicate_flows(flows)
+    if flow_complete:
+        candidates = _collect_flow_candidates(state, unique_flows, today)
+        _claim_unique_flows(state, candidates, funds_usable=funds_usable)
+    state["covered_since"] = today.isoformat()
+    state["generation"] = int(state.get("generation", 0)) + 1
+    return state
+
+
+def _normalize_stored_records(records):
     for record in records.values():
         record["source"] = normalize_source(record["source"])
         record["version"] = fingerprint(record["source"])
         if "proposed" in record:
             record["proposed"] = normalize_source(record["proposed"])
-    if state.get("binding") not in (None, binding):
-        raise ValueError("withdrawal physical account changed")
-    state["binding"] = binding
-    start = discovery_start(state, today)
+
+
+def _reconcile_sources(records, sources, *, start, today, account, broker, foreign_record_ids):
+    """Update source evidence in snapshot order, then mark missing records."""
     seen = set()
     for raw in sources:
         source = normalize_source(raw)
@@ -96,62 +113,85 @@ def reconcile(previous, sources, flows, *, today, account, broker="富途",
         relevant = source["account"] == account and source["broker"] == broker
         if not relevant and existing is None:
             continue
-        if key in foreign_record_ids and relevant and money(source["amount"]) < 0:
-            if existing is None:
-                existing = records[key] = {"source": source, "version": fingerprint(source),
-                                           "status": "conflict", "flows": []}
-            existing.update(status="conflict", foreign_owner=True)
-        elif existing:
-            existing.pop("foreign_owner", None)
-        version = fingerprint(source)
-        if existing:
-            existing.pop("source_missing", None)
-            if existing["status"] == "conflict":
-                existing["proposed"] = source
-            elif existing["version"] != version:
-                if (existing["status"] != "pending" or existing.get("flows") or not relevant
-                        or any(existing["source"][k] != source[k]
-                               for k in ("account", "broker", "currency")) or money(source["amount"]) >= 0):
-                    existing.update(status="conflict", proposed=source)
-                else:
-                    existing.update(source=source, version=version)
-        elif relevant and money(source["amount"]) < 0 and start <= date.fromisoformat(source["flow_date"]) <= today:
-            records[key] = {"source": source, "version": version, "status": "pending", "flows": []}
+        _reconcile_source(records, source, existing, relevant=relevant, start=start,
+                          today=today, foreign_record_ids=foreign_record_ids)
     # Disappearance never releases a reservation or erases a settled decision.
     for key in records.keys() - seen:
         if records[key]["status"] != "cancelled":
             records[key].update(status="conflict", source_missing=True)
+
+
+def _reconcile_source(records, source, existing, *, relevant, start, today, foreign_record_ids):
+    """Resolve ownership before applying a source version or discovering a withdrawal."""
+    key = source["record_id"]
+    if key in foreign_record_ids and relevant and money(source["amount"]) < 0:
+        if existing is None:
+            existing = records[key] = {"source": source, "version": fingerprint(source),
+                                       "status": "conflict", "flows": []}
+        existing.update(status="conflict", foreign_owner=True)
+    elif existing:
+        existing.pop("foreign_owner", None)
+    version = fingerprint(source)
+    if existing:
+        _update_existing_source(existing, source, version, relevant=relevant)
+    elif relevant and money(source["amount"]) < 0 and start <= date.fromisoformat(source["flow_date"]) <= today:
+        records[key] = {"source": source, "version": version, "status": "pending", "flows": []}
+
+
+def _update_existing_source(existing, source, version, *, relevant):
+    """Keep conflicts sticky; adopting changes requires pending status and no flow evidence."""
+    existing.pop("source_missing", None)
+    if existing["status"] == "conflict":
+        existing["proposed"] = source
+    elif existing["version"] != version:
+        if (existing["status"] != "pending" or existing.get("flows") or not relevant
+                or any(existing["source"][k] != source[k]
+                       for k in ("account", "broker", "currency")) or money(source["amount"]) >= 0):
+            existing.update(status="conflict", proposed=source)
+        else:
+            existing.update(source=source, version=version)
+
+
+def _deduplicate_flows(flows):
     unique_flows = {}
     for row in flows:
         fid = str(row.get("cashflow_id") or "")
         if not fid or (fid in unique_flows and unique_flows[fid] != row):
             raise ValueError("invalid or conflicting cash flow identity")
         unique_flows[fid] = row
+    return unique_flows
+
+
+def _collect_flow_candidates(state, unique_flows, today):
+    """Collect all candidates before claims change, including provisional competitors."""
+    records = state["records"]
     candidates = {}
-    if flow_complete:
-        for key, record in records.items():
-            if record["status"] not in {"pending", "matched"}:
-                continue
-            source = record["source"]
-            matches = [fid for fid, flow in unique_flows.items()
-                       if (state["claimed"].get(fid) in (None, key)
-                           or records[state["claimed"][fid]]["status"] == "matched")
-                       and eligible_flow(flow, source, today)
-                       and money(flow["cashflow_amount"]) == money(source["amount"])]
-            candidates[key] = matches
-        for key, matches in candidates.items():
-            if len(matches) != 1 or sum(matches[0] in values for values in candidates.values()) != 1:
-                continue
-            record = records[key]
-            if state["claimed"].get(matches[0]) not in (None, key):
-                continue
-            if record["status"] == "matched" and record["flows"] != matches:
-                continue
-            record.update(flows=matches, status="settled" if funds_usable else "matched")
-            state["claimed"][matches[0]] = key
-    state["covered_since"] = today.isoformat()
-    state["generation"] = int(state.get("generation", 0)) + 1
-    return state
+    for key, record in records.items():
+        if record["status"] not in {"pending", "matched"}:
+            continue
+        source = record["source"]
+        matches = [fid for fid, flow in unique_flows.items()
+                   if (state["claimed"].get(fid) in (None, key)
+                       or records[state["claimed"][fid]]["status"] == "matched")
+                   and eligible_flow(flow, source, today)
+                   and money(flow["cashflow_amount"]) == money(source["amount"])]
+        candidates[key] = matches
+    return candidates
+
+
+def _claim_unique_flows(state, candidates, *, funds_usable):
+    """Claim only bidirectionally unique matches without replacing provisional evidence."""
+    records = state["records"]
+    for key, matches in candidates.items():
+        if len(matches) != 1 or sum(matches[0] in values for values in candidates.values()) != 1:
+            continue
+        record = records[key]
+        if state["claimed"].get(matches[0]) not in (None, key):
+            continue
+        if record["status"] == "matched" and record["flows"] != matches:
+            continue
+        record.update(flows=matches, status="settled" if funds_usable else "matched")
+        state["claimed"][matches[0]] = key
 
 
 def reserve_summary(state):
