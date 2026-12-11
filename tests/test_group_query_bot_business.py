@@ -765,6 +765,81 @@ def test_closed_market_contract_quote_is_last_known_not_unavailable(tmp_path, mo
     assert data["underlier"]["last_price_update_time"] == "2026-11-10 18:32:10.786"
 
 
+@pytest.mark.parametrize("trade_time", [
+    pytest.param("not-a-timestamp", id="invalid-trade-time"),
+    pytest.param("2026-11-09", id="date-only-trade-time"),
+])
+def test_closed_market_option_with_unrenderable_trade_time_is_unavailable(
+        tmp_path, monkeypatch, trade_time):
+    from test_group_query_bot_api import _body, _service
+    from om_group_query_bot.render import render_quotes
+    from src.application.opening_quote_evidence import (
+        normalize_option_observation,
+        normalize_underlier_observation,
+    )
+
+    service, recorder = _service(tmp_path)
+    underlier = normalize_underlier_observation(
+        code="US.NVDA", market="US",
+        snapshot_row={"code": "US.NVDA", "last_price": 185.0,
+                      "update_time": "2026-11-09 18:32:10.786",
+                      "sec_status": "NORMAL", "suspension": False},
+        market_state_row={"code": "US.NVDA", "market_state": "AFTER_HOURS_BEGIN"},
+        now_utc=NOW)
+    option = normalize_option_observation(
+        expected_owner="US.NVDA", market="US", currency="USD",
+        chain_row={"code": "US.NVDA261218P00180000", "option_type": "put",
+                   "strike_price": 180.0, "option_standard_type": "STANDARD",
+                   "stock_owner": "US.NVDA", "stock_type": "DRVT",
+                   "lot_size": 100, "suspension": False},
+        snapshot_row={"code": "US.NVDA261218P00180000", "last_price": 3.25,
+                      "update_time": trade_time, "sec_status": "NORMAL",
+                      "suspension": False, "option_contract_size": 100,
+                      "price_spread": 0.01},
+        underlier_observation=underlier,
+        snapshot_received_at_utc=NOW.isoformat(), now_utc=NOW)
+    # Closed-market normalization preserves the raw trade time and missing
+    # book. A valid snapshot receipt does not supply the trade's own clock.
+    assert option.status == "market_closed"
+    assert option.bid is None and option.ask is None
+    assert option.last_price == 3.25
+    assert option.last_price_update_time == trade_time
+    assert option.snapshot_received_at_utc == NOW.isoformat()
+    row = {
+        "contract_symbol": option.contract_symbol, "option_type": "put",
+        "expiration": "2026-12-18", "strike": 180.0, "currency": option.currency,
+        "last_price": option.last_price, "bid": option.bid, "ask": option.ask,
+        "last_price_update_time": option.last_price_update_time,
+        "snapshot_received_at_utc": option.snapshot_received_at_utc,
+        "opening_contract_status": option.status,
+        "option_sec_status": option.sec_status, "option_suspension": option.suspension,
+        "spot": underlier.last_price, "spot_update_time": underlier.update_time,
+        "spot_observed_at_utc": underlier.observed_at_utc,
+        "market_state": underlier.market_state,
+        "underlier_observation_status": underlier.status,
+        "underlier_sec_status": underlier.sec_status,
+        "underlier_suspension": underlier.suspension,
+    }
+    plan = _fake_plan({"fetch_plan": {}, "expected_fetch_contract": {},
+                       "global_required_data_plan": {"plan_id": "p"}})
+    payload = {"symbol": "NVDA", "underlier_code": "NVDA", "meta": {}, "rows": [row]}
+    monkeypatch.setattr(service.business, "_fetch", lambda **kwargs: ([payload], plan))
+    envelope, status = service.handle("query_quotes", _body({
+        "symbol": "US.NVDA", "contract": {
+            "option_type": "put", "expiration": "2026-12-18", "strike": 180.0}}))
+    assert status == 200
+    assert recorder.calls == []
+    data = envelope["data"]
+    text = render_quotes(data)
+    option_line = next(line for line in text.splitlines() if line.startswith("合约行情："))
+    assert "最新价" not in option_line
+    assert "买一" not in option_line and "卖一" not in option_line
+    assert "取数时间" in option_line
+    assert (data["quote_status"], data["missing_requirements"]) == (
+        "unavailable", ["option_quote_unavailable"]), text
+    assert "最近已知报价" not in text
+
+
 def test_scenario_reports_the_closed_market_instead_of_a_generic_reason():
     from om_group_query_bot.business import _scenario_evidence_reason
 

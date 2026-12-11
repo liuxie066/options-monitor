@@ -255,6 +255,52 @@ def test_quote_render_converts_an_offset_aware_update_time():
     assert "最新价时间 2026-11-10 18:32:10（纽约时间）" in text
 
 
+@pytest.mark.parametrize("trade_time,trade_visible", [
+    pytest.param("not-a-timestamp", False, id="invalid"),
+    pytest.param("2026-11-10", False, id="date-only"),
+    pytest.param("2026-02-30 18:32:10", False, id="invalid-date"),
+    pytest.param("2026-11-10 18:32:10.786", True, id="market-local"),
+    pytest.param("2026-11-10T23:32:10Z", True, id="utc"),
+    pytest.param("2026-11-11T07:32:10+08:00", True, id="offset"),
+])
+@pytest.mark.parametrize("book", [
+    pytest.param({}, id="no-book"),
+    pytest.param({"bid": 3.1}, id="bid-only"),
+    pytest.param({"ask": 3.4}, id="ask-only"),
+])
+def test_closed_quote_status_matches_prices_visible_in_reply_and_card(
+        trade_time, trade_visible, book):
+    from datetime import datetime
+
+    from om_group_query_bot.business import _quote_status
+
+    received = "2026-11-10T23:32:10.786000+00:00"
+    quote = {
+        "contract_symbol": "US.NVDA261218P00180000", "last_price": 3.25,
+        "last_price_update_time": trade_time,
+        "snapshot_received_at_utc": received,
+        "opening_contract_status": "market_closed", **book,
+    }
+    missing = []
+    status = _quote_status(quote, datetime.fromisoformat(received), missing)
+    displayable = trade_visible or bool(book)
+    assert status == ("last_known" if displayable else "unavailable")
+    assert missing == ([] if displayable else ["option_quote_unavailable"])
+    data = {
+        "quote_status": status, "market": "US", "option": quote,
+        "effective_parameters": {"contract_requested": True},
+        "missing_requirements": missing,
+    }
+    for text in (render_quotes(data), fact_card("query_quotes", data)):
+        option_line = next(line for line in text.splitlines() if line.startswith("合约行情："))
+        assert ("最新价 3.2500" in option_line) == trade_visible
+        assert ("最新价时间" in option_line) == trade_visible
+        assert ("买一 3.1000" in option_line) == ("bid" in book)
+        assert ("卖一 3.4000" in option_line) == ("ask" in book)
+        assert "取数时间 2026-11-10 18:32:10（纽约时间）" in option_line
+        assert ("最近已知报价" in text) == displayable
+
+
 def test_end_of_session_states_keep_their_meaning():
     for state, label in (("AFTER_HOURS_END", "盘后结束"),
                          ("PRE_MARKET_END", "盘前结束"),
