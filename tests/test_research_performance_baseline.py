@@ -1016,6 +1016,62 @@ def test_parent_publishes_all_six_artifacts_atomically_and_labels_smoke(
     assert acceptance["readiness"] == "not_ready"
 
 
+@pytest.mark.parametrize("scenario", ["phase_3a", None], ids=["phase_3a", "default_all"])
+def test_public_benchmark_completes_after_combo_retirement(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    scenario: str | None,
+) -> None:
+    # Keep the production scenario identities, historical Combo fixture and
+    # real SQLite measurement path. Only reduce cardinalities for an offline
+    # smoke run; new Combo writes must remain rejected by the ledger owner.
+    for name, value in {
+        "PHASE_3A_EVENT_COUNT": 20,
+        "PHASE_3A_LOT_COUNT": 4,
+        "PHASE_3A_STATE_10X_LOT_COUNT": 8,
+        "DEFAULT_CURRENT_EVENTS": 20,
+        "DEFAULT_CURRENT_LOTS": 4,
+        "DEFAULT_ACCOUNT_COUNT": 1,
+        "MIN_HISTORY_EVENTS": 20,
+        "STORAGE_STATUS_PARTITION_COUNT": 4,
+    }.items():
+        monkeypatch.setattr(module, name, value)
+    monkeypatch.setattr(
+        module,
+        "_host_profile",
+        lambda: {"schema_version": "data_storage_projection_host_profile.v1", "fingerprint": "a" * 64},
+    )
+
+    def real_worker(
+        *,
+        repo_root: Path,
+        mode: str,
+        worker_spec: dict[str, Any],
+    ) -> dict[str, Any]:
+        # Run the real worker body in process so the reduced dimensions apply
+        # to every mode without changing the measured operations or guards.
+        return module._worker_payload(mode=mode, worker_spec=worker_spec)
+
+    output = tmp_path / "benchmark-output"
+    selection = {} if scenario is None else {"scenario": scenario}
+    result = module.run_data_storage_projection_benchmark(
+        repo_root=Path(__file__).resolve().parents[1],
+        output_dir=output,
+        warmups=0,
+        repetitions=1,
+        worker_runner=real_worker,
+        **selection,
+    )
+
+    assert result["status"] == "complete"
+    assert result["run_label"] == "non_acceptance_smoke"
+    assert {path.name for path in output.iterdir()} == set(module.ARTIFACT_FILENAMES)
+    for filename in ("timing.json", "cpu-profile.json", "allocation-profile.json"):
+        artifact = json.loads((output / filename).read_text(encoding="utf-8"))
+        assert artifact["phase_3a"]["fixture_sha256"]
+        assert artifact["phase_3a"]["setup_included"] is False
+
+
 def test_phase_3a_gate_passes_only_complete_reference_evidence() -> None:
     timing, allocation = _passing_phase_gate_inputs()
 
