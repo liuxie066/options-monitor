@@ -9,6 +9,7 @@ from domain.domain.daily_decision_brief import (
 )
 from domain.domain.short_vol_assessment import CANDIDATE_POSITION_SIZING_BASIS
 from domain.domain.close_advice import has_complete_close_metrics
+from domain.domain.macro_event_risk import candidate_match_key
 
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -153,6 +154,184 @@ class _RenderBudget:
         return selected
 
 
+def _include_macro_for_delivery(delivery_kind: str, *, blocked: bool) -> bool:
+    return not blocked and delivery_kind in {"fixed_report", "query"}
+
+
+def _macro_context(brief: Mapping[str, Any]) -> Mapping[str, Any]:
+    context = brief.get("macro_risk_context")
+    return context if isinstance(context, Mapping) else {}
+
+
+def _macro_silent(brief: Mapping[str, Any]) -> bool:
+    exposure = _macro_context(brief).get("portfolio_exposure") or {}
+    candidates = brief.get("candidates") or {}
+    return (exposure.get("confirmed_empty") is True and not brief.get("positions")
+            and not any(candidates.values()) and not brief.get("wheel_batches"))
+
+
+def _macro_events(brief: Mapping[str, Any]) -> list[Mapping[str, Any]]:
+    if _macro_silent(brief):
+        return []
+    return [event for event in _macro_context(brief).get("active_events") or []
+            if isinstance(event, Mapping)]
+
+
+def _macro_event_name(event: Mapping[str, Any]) -> str:
+    return {"fomc_rate_decision": "FOMC", "us_cpi": "CPI", "us_nfp": "非农",
+            "us_pce": "核心 PCE"}.get(str(event.get("event_code")), str(event.get("title_cn") or ""))
+
+
+def _macro_event_relative(brief: Mapping[str, Any], event: Mapping[str, Any]) -> str:
+    try:
+        event_date = datetime.fromisoformat(str(event.get("event_market_date"))).date()
+        market_date = datetime.fromisoformat(str(brief.get("market_trading_date"))).date()
+    except ValueError:
+        return "明晚" if event.get("stage") == "pre_t1" else "今夜"
+    days = (event_date - market_date).days
+    return "今夜" if days == 0 else "明晚" if days == 1 else event_date.strftime("%m-%d")
+
+
+def _macro_event_phrase(brief: Mapping[str, Any], event: Mapping[str, Any]) -> str:
+    return _macro_event_relative(brief, event) + " " + _macro_event_name(event)
+
+
+def _macro_headline(brief: Mapping[str, Any]) -> str:
+    if _macro_silent(brief):
+        return ""
+    context = _macro_context(brief)
+    events = _macro_events(brief)
+    if not events:
+        return "宏观｜日历待更新" if context.get("status") == "unavailable" else ""
+    parts = []
+    for event in events:
+        scheduled = _parse_datetime(event.get("scheduled_at_utc"))
+        if scheduled is None:
+            continue
+        time = scheduled.astimezone(ZoneInfo("Asia/Shanghai")).strftime("%H:%M")
+        relative = _macro_event_relative(brief, event)
+        name = _macro_event_name(event)
+        sep = "（含点阵图）" if event.get("has_sep") else ""
+        parts.append(f"{relative} {time} {name}{sep}")
+    return "宏观｜" + "；".join(parts) if parts else ""
+
+
+def _macro_candidate_notes(brief: Mapping[str, Any], row: Mapping[str, Any]) -> list[str]:
+    events = _macro_events(brief)
+    if brief.get("actionability") == "blocked" or not events:
+        return []
+    guidance = (_macro_context(brief).get("candidate_guidance") or {}).get("sell_put") or []
+    event_by_id = {event.get("event_id"): event for event in events}
+    for item in guidance:
+        if not isinstance(item, Mapping):
+            continue
+        with_contract = bool(item.get("contract_symbol") and row.get("contract_symbol"))
+        if candidate_match_key(item, include_contract=with_contract) != candidate_match_key(row, include_contract=with_contract):
+            continue
+        event = event_by_id.get(item.get("event_id"))
+        days = item.get("days_after_event")
+        crossing = item.get("short_expiry_crossing") and event is not None and days is not None
+        if crossing and item.get("cash_tight"):
+            return [f"⚠️ 跨{_macro_event_phrase(brief, event)}（+{days}天）且现金偏紧，慎开短腿"]
+        if crossing:
+            return [f"⚠️ 跨{_macro_event_phrase(brief, event)} 到期（+{days}天），慎开短腿"]
+        if item.get("cash_tight"):
+            return ["⚠️ 宏观窗口现金偏紧，控仓位"]
+    return []
+
+
+def _macro_position_crossing(brief: Mapping[str, Any], group: list[Mapping[str, Any]]) -> str:
+    events = {event.get("event_id"): event for event in _macro_events(brief)}
+    lot_ids = {lot for row in group if (lot := str(row.get("position_lot_id") or "").strip())}
+    exposure = _macro_context(brief).get("portfolio_exposure") or {}
+    for position in exposure.get("exposed_positions") or []:
+        if str(position.get("lot_id") or "").strip() not in lot_ids:
+            continue
+        event = events.get(position.get("event_id"))
+        days = position.get("days_after_event")
+        if event is not None and days is not None:
+            return f"跨{_macro_event_phrase(brief, event)}（+{days}天）"
+    return ""
+
+
+def _macro_fact_reviews(brief: Mapping[str, Any]) -> list[dict[str, str]]:
+    events = {event.get("event_id"): event for event in _macro_events(brief)}
+    action_lots = {lot for row in brief.get("positions") or []
+                   if isinstance(row, Mapping) and _position_has_advice(row)
+                   and (lot := str(row.get("position_lot_id") or "").strip())}
+    exposure = _macro_context(brief).get("portfolio_exposure") or {}
+    out = []
+    seen = set()
+    for position in exposure.get("exposed_positions") or []:
+        lot_id = str(position.get("lot_id") or "").strip()
+        event = events.get(position.get("event_id"))
+        if not lot_id or not position.get("pressure") or lot_id in action_lots or lot_id in seen or event is None:
+            continue
+        seen.add(lot_id)
+        symbol = str(position.get("symbol") or "")
+        strike = _decimal(position.get("strike"))
+        title = f"{symbol} {_upper(position.get('option_type'))} {_decimal_text(strike) if strike is not None else ''}".strip()
+        parts = [f"+{position['days_after_event']}天"]
+        distance = _number(position.get("strike_distance_rel"))
+        if distance is not None:
+            parts.append(f"距行权价 {distance:+.1%}")
+        residual = position.get("residual_value") or {}
+        capture = _number(residual.get("net_capture_ratio"))
+        if residual.get("status") != "unavailable" and capture is not None:
+            parts.append(f"已兑现 {capture:.0%}")
+        hint = "，可评估落袋" if residual.get("status") in {"close_recommended", "thin_residual_hint"} else ""
+        out.append({"lot_id": lot_id, "contract_label": title,
+                    "summary": f"{' · '.join(parts)} — 跨 {_macro_event_name(event)}{hint}"})
+    if len(out) > 5:
+        return [*out[:5], {"lot_id": "", "contract_label": "",
+                          "summary": f"另有 {len(out) - 5} 笔跨事件持仓，请查账户明细。"}]
+    return out
+
+
+def _macro_review_line(item: Mapping[str, Any], *, markdown: bool = True) -> str:
+    label = str(item.get("contract_label") or "")
+    summary = str(item.get("summary") or "")
+    if not label:
+        return summary
+    return (f"**{label}**" if markdown else label) + "｜" + summary
+
+
+def _macro_funds_notes(brief: Mapping[str, Any]) -> list[str]:
+    if not _macro_events(brief):
+        return []
+    exposure = _macro_context(brief).get("portfolio_exposure") or {}
+    coverage = exposure.get("assignment_coverage") or {}
+    call = exposure.get("short_call_coverage") or {}
+    notes = []
+    put_unavailable = "宏观接货｜接货覆盖暂无法核验，请查账户明细"
+    if coverage.get("status") == "tight_or_deficit":
+        raw_amounts = coverage.get("near_expiry_put_notional_by_currency")
+        amounts = _currency_amounts(raw_amounts)
+        positive = {currency: amount for currency, amount in amounts.items() if amount > 0}
+        if not isinstance(raw_amounts, Mapping) or len(amounts) != len(raw_amounts):
+            notes.append(put_unavailable)
+        elif positive:
+            cny = _number(coverage.get("near_expiry_put_notional_cny"))
+            if cny is not None and cny > 0:
+                label, amount = "宏观接货（折CNY）", _currency_money("CNY", cny)
+            else:
+                label, amount = "宏观接货", " + ".join(
+                    _currency_money(currency, value) for currency, value in positive.items())
+            ratio = _number(coverage.get("effective_ratio_cny"))
+            notes.append(f"{label}｜7日内到期 Put 接货 {amount}，有效覆盖 {ratio:.2f}x（偏紧）"
+                         if ratio is not None else put_unavailable)
+        # Whole-account cash can be tight while all Put expiries are outside the window.
+    elif coverage.get("status") == "unavailable":
+        notes.append(put_unavailable)
+    if call.get("status") == "oversubscribed":
+        symbols = "、".join(call.get("symbols") or [])
+        scope = f"（{symbols}）" if symbols else ""
+        notes.append(f"宏观正股｜Short Call 正股覆盖超额{scope}，请核查持仓")
+    elif call.get("status") == "unavailable":
+        notes.append("宏观正股｜Short Call 正股覆盖暂无法核验，请查账户明细")
+    return notes
+
+
 def build_daily_brief_user_view(
     brief: Mapping[str, Any],
     *,
@@ -199,11 +378,14 @@ def build_daily_brief_user_view(
         next_fixed_report_at_utc=ctx.get("next_fixed_report_at_utc"),
         delivery_kind=delivery_kind,
     )
-    position_views = _position_views(brief, plan=plan)
+    position_views = _position_views(brief, plan=plan, include_macro=_include_macro_for_delivery(
+        delivery_kind, blocked=actionability == "blocked"))
     position_total = selection["position_total"]
     position_actionable_total = selection["position_actionable_total"]
     position_review_total = selection["position_review_total"]
-    candidate_views, selected_candidate_rows = _candidate_views(brief, plan=plan)
+    candidate_views, selected_candidate_rows = _candidate_views(
+        brief, plan=plan, include_macro=actionability != "blocked"
+        and delivery_kind in {"fixed_report", "query", "candidate_alert"})
     candidate_omissions = list(selection["candidate_omissions"])
     candidate_omissions.extend(selection["position_omissions"])
     wheel_batches = _wheel_batch_views(
@@ -360,6 +542,10 @@ def build_daily_brief_user_view(
             if delivery_kind in {"fixed_report", "candidate_alert"} else None
         ),
     }
+    include_macro = _include_macro_for_delivery(delivery_kind, blocked=view["blocked"])
+    view["macro_headline"] = _macro_headline(brief) if include_macro else ""
+    view["macro_fact_reviews"] = _macro_fact_reviews(brief) if include_macro else []
+    view["macro_funds_notes"] = _macro_funds_notes(brief) if include_macro else []
     return view
 
 
@@ -508,7 +694,8 @@ def select_rendered_position_roll_identities(
         now_utc=_parse_datetime(now_utc) if now_utc is not None else None,
         delivery_kind=delivery_kind,
     )
-    rows = _position_views(source, plan=plan)
+    rows = _position_views(source, plan=plan, include_macro=_include_macro_for_delivery(
+        delivery_kind, blocked=source.get("actionability") == "blocked"))
     shown: set[str] = set()
     occurrences: dict[str, int] = {}
     rendered_blocks = Counter(re.split(r"\n(?:\u200b\n|\n)+", rendered_message or ""))
@@ -772,6 +959,8 @@ def _render_user_view(
         f"市场｜{view['market_label']}",
         f"数据｜{_strip_display_label(view['data_as_of'], '数据截至：')}",
     ]
+    if not view.get("blocked") and view.get("macro_headline"):
+        lines.append(str(view["macro_headline"]))
     lines.extend(_flat_field_line(item) for item in query_status if str(item).strip())
     lines.extend(_attribution_review_lines(view))
     lines.extend(_render_position_risk_blocks(view, heading_level=heading_level + 1))
@@ -829,6 +1018,7 @@ def _render_user_view(
                         lines.append(_flat_field_line(leg))
                     for detail in item.get("details") or []:
                         lines.append(f"{_candidate_detail_label(detail)}｜{detail}")
+                    lines.extend(item.get("macro_notes") or [])
             for note in view.get("candidate_omissions") or []:
                 lines.append(f"补充｜{note}")
     else:
@@ -859,6 +1049,7 @@ def _render_user_view(
                         lines.append(_flat_field_line(leg))
                     for detail in item.get("details") or []:
                         lines.append(f"{_candidate_detail_label(detail)}｜{detail}")
+                    lines.extend(item.get("macro_notes") or [])
             else:
                 lines.append(view["candidate_empty_by_family"][family])
             for note in omissions_by_family.get(family) or []:
@@ -911,10 +1102,11 @@ def _render_user_view(
             if section_rows:
                 lines.extend([_VISIBLE_BLANK_LINE, f"**持仓 · {label}**"])
             for item in section_rows:
-                lines.extend([_VISIBLE_BLANK_LINE, f"**{_position_roll_header(item) if item.get('is_roll') else _flat_title(item['title']) + '｜' + item['status']}**"])
+                lines.extend([_VISIBLE_BLANK_LINE, f"**{_position_roll_header(item) if item.get('is_roll') else _flat_title(item['title']) + '｜' + item['status'] + item.get('macro_tag', '')}**"])
                 for detail in item.get("details") or []:
                     lines.append(str(detail) if item.get("is_roll") else f"参考｜{detail}")
-        if fact_reviews:
+        macro_reviews = view.get("macro_fact_reviews") or []
+        if fact_reviews or macro_reviews:
             lines.extend(
                 [
                     _VISIBLE_BLANK_LINE,
@@ -930,11 +1122,12 @@ def _render_user_view(
                 )
                 for detail in item.get("details") or []:
                     lines.append(f"说明｜{detail}")
+            lines.extend(_macro_review_line(item) for item in macro_reviews)
 
     funds = [str(item) for item in view.get("funds") or [] if str(item).strip()]
     capacity = [str(item) for item in view.get("capacity") or [] if str(item).strip()]
     lines.extend([_VISIBLE_BLANK_LINE, f"{section_mark} 资金"])
-    lines.extend(_flat_field_line(item) for item in [*funds, *capacity])
+    lines.extend(_flat_field_line(item) for item in [*funds, *capacity, *(view.get("macro_funds_notes") or [])])
 
     reminder_key = "fixed_report_reminders" if projection == "fixed_report" else "reminders"
     reminders = [str(item) for item in view.get(reminder_key) or [] if str(item).strip()]
@@ -989,6 +1182,7 @@ def _render_user_view_blocks(
         heading(f"OM · 决策简报 · {view['account']}", 1),
         f"状态｜{view['phase_line']} · {view['market_label']}",
         f"数据｜{_strip_display_label(view['data_as_of'], '数据截至：')}",
+        *([str(view["macro_headline"])] if not view.get("blocked") and view.get("macro_headline") else []),
     ]))
     attribution = _attribution_review_lines(view)
     if attribution:
@@ -1082,6 +1276,7 @@ def _render_user_view_blocks(
                 lines.append("Position Sizing：" + sizing[0])
                 lines.extend(sizing[1:])
             lines.extend(item.get("required_data_details") or [])
+            lines.extend(item.get("macro_notes") or [])
             identity = (view.get("notification_identities") or {}).get((item["symbol"], family))
             blocks.append("\n".join(lines), "info" if item.get("selection_tier") == "C" else "candidate",
                           -int(item.get("selection_rank", item.get("rank") or 0)), identities=(identity,))
@@ -1119,7 +1314,7 @@ def _render_user_view_blocks(
                 blocks.append(emphasis(f"持仓 · {label}"))
             for index, item in enumerate(section_rows, start=1):
                 lines = [emphasis(_position_roll_header(item) if item.get("is_roll") else
-                                  f"{index}｜{_flat_title(item.get('holding'))}｜{item.get('status')}")]
+                                  f"{index}｜{_flat_title(item.get('holding'))}｜{item.get('status')}{item.get('macro_tag', '')}")]
                 if item.get("is_roll") or item.get("lot_count", 1) > 1:
                     lines.extend(str(detail) for detail in item.get("details") or [])
                 else:
@@ -1142,10 +1337,17 @@ def _render_user_view_blocks(
                     emphasis(f"{_flat_title(item['title'])}｜{item['status']}"),
                     *[f"说明｜{detail}" for detail in item.get("details") or []],
                 ]), "aux")
+            for review in view.get("macro_fact_reviews") or []:
+                blocks.append(_macro_review_line(review, markdown=markdown), "aux")
+        elif view.get("macro_fact_reviews"):
+            reviews = [_macro_review_line(review, markdown=markdown)
+                       for review in view["macro_fact_reviews"]]
+            blocks.append("\n".join([heading("持仓提醒（非交易建议）"), *reviews]), "aux")
 
     funds = [str(item) for item in view.get("funds") or [] if str(item).strip()]
     blocks.append(heading("资金") + "\n" + (
-        "\n".join(_flat_field_line(item) for item in funds) if funds else "资金数据暂不可用。"
+        "\n".join(_flat_field_line(item) for item in [*funds, *(view.get("macro_funds_notes") or [])])
+        if funds or view.get("macro_funds_notes") else "资金数据暂不可用。"
     ), "gap" if not funds or any(has_gap(item) for item in funds) else "aux")
     reminder_key = "fixed_report_reminders" if projection == "fixed_report" else "reminders"
     reminders = [str(item) for item in view.get(reminder_key) or [] if str(item).strip()]
@@ -1651,7 +1853,7 @@ def _selection_plan(
 
 
 def _candidate_views(
-    brief: Mapping[str, Any], *, plan: list[dict[str, Any]],
+    brief: Mapping[str, Any], *, plan: list[dict[str, Any]], include_macro: bool = False,
 ) -> tuple[list[dict[str, Any]], dict[str, list[Mapping[str, Any]]]]:
     out: list[dict[str, Any]] = []
     selected_by_family: dict[str, list[Mapping[str, Any]]] = {}
@@ -1692,6 +1894,7 @@ def _candidate_views(
                     if isinstance(row.get("event_risk"), Mapping) else False,
                     "event_summary": _candidate_event_summary(row),
                     "required_data_details": _candidate_required_data_details(row),
+                    "macro_notes": _macro_candidate_notes(brief, row) if include_macro and family == "sell_put" else [],
                     "details": [
                         *_candidate_metric_details(row, family=family, market=market),
                         _candidate_event_line(row, family=family),
@@ -2412,7 +2615,7 @@ def _candidate_event_line(candidate: Mapping[str, Any], *, family: str) -> str:
 
 
 def _position_views(
-    brief: Mapping[str, Any], *, plan: list[dict[str, Any]],
+    brief: Mapping[str, Any], *, plan: list[dict[str, Any]], include_macro: bool = False,
 ) -> list[dict[str, Any]]:
     selected = [item for item in plan if item["kind"] == "position"]
     market = _upper(brief.get("market"))
@@ -2503,8 +2706,13 @@ def _position_views(
                                        f"{label}待核实：来源未提供带时区的有效时刻。")
                 if deadline:
                     status = "持仓时间提醒"
+        crossing = _macro_position_crossing(brief, group) if include_macro else ""
+        if crossing and roll is not None:
+            details.append("宏观｜" + crossing)
+        macro_tag = "（" + crossing.replace("（", " ").replace("）", "") + "）" if crossing and roll is None and display_kind == "advice" else ""
         out.append(
             {
+                "macro_tag": macro_tag,
                 "title": " · ".join(title_parts),
                 "holding": " · ".join(title_parts),
                 "status": status,
@@ -3798,7 +4006,7 @@ def _fixed_scan_status(brief: Mapping[str, Any], diff: Mapping[str, Any]) -> str
                         for row in brief.get("wheel_batches") or []
                         if isinstance(row, Mapping))):
         parts.append("本轮无符合条件的候选、平仓或移仓动作")
-    return "；".join(parts) + "。"
+    return "；".join(parts) + "。" if len(parts) > 1 else ""
 
 
 def _blocked_summary(brief: Mapping[str, Any]) -> str:

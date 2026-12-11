@@ -1,0 +1,570 @@
+{
+  "schema_version": "macro_scheduled_calendar.v1",
+  "dataset_version": "US_TIER1_20261211_v1",
+  "coverage_start": "2026-12-01",
+  "coverage_end": "2027-12-31",
+  "sources": [
+    {
+      "publisher": "Federal Reserve",
+      "url": "https://www.federalreserve.gov/monetarypolicy/fomccalendars.htm",
+      "raw_html_sha256": "239aa99060d6ffe607e32176e22e78df11ae177911ea8fcd3a2248fbf97d00b8",
+      "retrieved_at_utc": "2026-12-11T08:10:00Z"
+    },
+    {
+      "publisher": "BEA",
+      "url": "https://apps.bea.gov/API/signup/release_dates.json",
+      "raw_json_sha256": "7779001870e21381b3221ef86fd4913d4e4038e56bee83ad0cab26d1a34f3519",
+      "retrieved_at_utc": "2026-12-11T08:10:00Z"
+    },
+    {
+      "publisher": "BEA",
+      "url": "https://www.bea.gov/news/schedule/next-year",
+      "raw_html_sha256": "2e9b6265d52936c95987a5ca1a78e8dff9381e195644f7358298d40c181c2634",
+      "retrieved_at_utc": "2026-12-11T08:10:00Z"
+    },
+    {
+      "publisher": "BLS",
+      "url": "https://www.bls.gov/schedule/news_release/cpi.htm",
+      "evidence_basis": "bls_official_schedule_via_web_search_grounding",
+      "retrieved_at_utc": "2026-12-11T08:10:00Z"
+    },
+    {
+      "publisher": "BLS",
+      "url": "https://www.bls.gov/schedule/news_release/empsit.htm",
+      "evidence_basis": "bls_official_schedule_via_web_search_grounding",
+      "retrieved_at_utc": "2026-12-11T08:10:00Z"
+    }
+  ],
+  "limits": [
+    "Scheduled official releases only; no emergency meetings or unscheduled changes.",
+    "2027-10-26–27 is a Monetary Policy Strategy Meeting without a rate decision and is excluded. No December 2027 FOMC meeting; the Q4 SEP meeting is November 16–17.",
+    "Only published dates through 2027-12-31 are included. BLS script access returned HTTP 403; no page hash is claimed."
+  ],
+  "events": [
+    {
+      "event_id": "us_nfp:2026-12-04",
+      "event_code": "us_nfp",
+      "title_cn": "非农",
+      "severity": "tier1",
+      "event_market_date": "2026-12-04",
+      "event_timezone": "America/New_York",
+      "scheduled_at_utc": "2026-12-04T13:30:00Z",
+      "pre_t1_market_date": "2026-12-03",
+      "has_sep": false
+    },
+    {
+      "event_id": "fomc_rate_decision:2026-12-09",
+      "event_code": "fomc_rate_decision",
+      "title_cn": "FOMC",
+      "severity": "tier1",
+      "event_market_date": "2026-12-09",
+      "event_timezone": "America/New_York",
+      "scheduled_at_utc": "2026-12-09T19:00:00Z",
+      "pre_t1_market_date": "2026-12-08",
+      "has_sep": true,
+      "hk_pre_market_date": "2026-12-09"
+    },
+    {
+      "event_id": "us_cpi:2026-12-10",
+      "event_code": "us_cpi",
+      "title_cn": "CPI",
+      "severity": "tier1",
+      "event_market_date": "2026-12-10",
+      "event_timezone": "America/New_York",
+      "scheduled_at_utc": "2026-12-10T13:30:00Z",
+      "pre_t1_market_date": "2026-12-09",
+      "has_sep": false
+    },
+    {
+      "event_id": "us_pce:2026-12-23",
+      "event_code": "us_pce",
+      "title_cn": "核心 PCE",
+      "severity": "tier1",
+      "event_market_date": "2026-12-23",
+      "event_timezone": "America/New_York",
+      "scheduled_at_utc": "2026-12-23T13:30:00Z",
+      "pre_t1_market_date": "2026-12-22",
+      "has_sep": false
+    },
+    {
+      "event_id": "us_nfp:2027-01-08",
+      "event_code": "us_nfp",
+      "title_cn": "非农",
+      "severity": "tier1",
+      "event_market_date": "2027-01-08",
+      "event_timezone": "America/New_York",
+      "scheduled_at_utc": "2027-01-08T13:30:00Z",
+      "pre_t1_market_date": "2027-01-07",
+      "has_sep": false
+    },
+    {
+      "event_id": "us_cpi:2027-01-13",
+      "event_code": "us_cpi",
+      "title_cn": "CPI",
+      "severity": "tier1",
+      "event_market_date": "2027-01-13",
+      "event_timezone": "America/New_York",
+      "scheduled_at_utc": "2027-01-13T13:30:00Z",
+      "pre_t1_market_date": "2027-01-12",
+      "has_sep": false
+    },
+    {
+      "event_id": "fomc_rate_decision:2027-01-27",
+      "event_code": "fomc_rate_decision",
+      "title_cn": "FOMC",
+      "severity": "tier1",
+      "event_market_date": "2027-01-27",
+      "event_timezone": "America/New_York",
+      "scheduled_at_utc": "2027-01-27T19:00:00Z",
+      "pre_t1_market_date": "2027-01-26",
+      "has_sep": false,
+      "hk_pre_market_date": "2027-01-27"
+    },
+    {
+      "event_id": "us_pce:2027-01-28",
+      "event_code": "us_pce",
+      "title_cn": "核心 PCE",
+      "severity": "tier1",
+      "event_market_date": "2027-01-28",
+      "event_timezone": "America/New_York",
+      "scheduled_at_utc": "2027-01-28T13:30:00Z",
+      "pre_t1_market_date": "2027-01-27",
+      "has_sep": false
+    },
+    {
+      "event_id": "us_nfp:2027-02-05",
+      "event_code": "us_nfp",
+      "title_cn": "非农",
+      "severity": "tier1",
+      "event_market_date": "2027-02-05",
+      "event_timezone": "America/New_York",
+      "scheduled_at_utc": "2027-02-05T13:30:00Z",
+      "pre_t1_market_date": "2027-02-04",
+      "has_sep": false
+    },
+    {
+      "event_id": "us_cpi:2027-02-11",
+      "event_code": "us_cpi",
+      "title_cn": "CPI",
+      "severity": "tier1",
+      "event_market_date": "2027-02-11",
+      "event_timezone": "America/New_York",
+      "scheduled_at_utc": "2027-02-11T13:30:00Z",
+      "pre_t1_market_date": "2027-02-10",
+      "has_sep": false
+    },
+    {
+      "event_id": "us_pce:2027-02-25",
+      "event_code": "us_pce",
+      "title_cn": "核心 PCE",
+      "severity": "tier1",
+      "event_market_date": "2027-02-25",
+      "event_timezone": "America/New_York",
+      "scheduled_at_utc": "2027-02-25T13:30:00Z",
+      "pre_t1_market_date": "2027-02-24",
+      "has_sep": false
+    },
+    {
+      "event_id": "us_nfp:2027-03-05",
+      "event_code": "us_nfp",
+      "title_cn": "非农",
+      "severity": "tier1",
+      "event_market_date": "2027-03-05",
+      "event_timezone": "America/New_York",
+      "scheduled_at_utc": "2027-03-05T13:30:00Z",
+      "pre_t1_market_date": "2027-03-04",
+      "has_sep": false
+    },
+    {
+      "event_id": "us_cpi:2027-03-10",
+      "event_code": "us_cpi",
+      "title_cn": "CPI",
+      "severity": "tier1",
+      "event_market_date": "2027-03-10",
+      "event_timezone": "America/New_York",
+      "scheduled_at_utc": "2027-03-10T13:30:00Z",
+      "pre_t1_market_date": "2027-03-09",
+      "has_sep": false
+    },
+    {
+      "event_id": "fomc_rate_decision:2027-03-17",
+      "event_code": "fomc_rate_decision",
+      "title_cn": "FOMC",
+      "severity": "tier1",
+      "event_market_date": "2027-03-17",
+      "event_timezone": "America/New_York",
+      "scheduled_at_utc": "2027-03-17T18:00:00Z",
+      "pre_t1_market_date": "2027-03-16",
+      "has_sep": true,
+      "hk_pre_market_date": "2027-03-17"
+    },
+    {
+      "event_id": "us_pce:2027-03-31",
+      "event_code": "us_pce",
+      "title_cn": "核心 PCE",
+      "severity": "tier1",
+      "event_market_date": "2027-03-31",
+      "event_timezone": "America/New_York",
+      "scheduled_at_utc": "2027-03-31T12:30:00Z",
+      "pre_t1_market_date": "2027-03-30",
+      "has_sep": false
+    },
+    {
+      "event_id": "us_nfp:2027-04-02",
+      "event_code": "us_nfp",
+      "title_cn": "非农",
+      "severity": "tier1",
+      "event_market_date": "2027-04-02",
+      "event_timezone": "America/New_York",
+      "scheduled_at_utc": "2027-04-02T12:30:00Z",
+      "pre_t1_market_date": "2027-04-01",
+      "has_sep": false
+    },
+    {
+      "event_id": "us_cpi:2027-04-13",
+      "event_code": "us_cpi",
+      "title_cn": "CPI",
+      "severity": "tier1",
+      "event_market_date": "2027-04-13",
+      "event_timezone": "America/New_York",
+      "scheduled_at_utc": "2027-04-13T12:30:00Z",
+      "pre_t1_market_date": "2027-04-12",
+      "has_sep": false
+    },
+    {
+      "event_id": "fomc_rate_decision:2027-04-28",
+      "event_code": "fomc_rate_decision",
+      "title_cn": "FOMC",
+      "severity": "tier1",
+      "event_market_date": "2027-04-28",
+      "event_timezone": "America/New_York",
+      "scheduled_at_utc": "2027-04-28T18:00:00Z",
+      "pre_t1_market_date": "2027-04-27",
+      "has_sep": false,
+      "hk_pre_market_date": "2027-04-28"
+    },
+    {
+      "event_id": "us_pce:2027-04-29",
+      "event_code": "us_pce",
+      "title_cn": "核心 PCE",
+      "severity": "tier1",
+      "event_market_date": "2027-04-29",
+      "event_timezone": "America/New_York",
+      "scheduled_at_utc": "2027-04-29T12:30:00Z",
+      "pre_t1_market_date": "2027-04-28",
+      "has_sep": false
+    },
+    {
+      "event_id": "us_nfp:2027-05-07",
+      "event_code": "us_nfp",
+      "title_cn": "非农",
+      "severity": "tier1",
+      "event_market_date": "2027-05-07",
+      "event_timezone": "America/New_York",
+      "scheduled_at_utc": "2027-05-07T12:30:00Z",
+      "pre_t1_market_date": "2027-05-06",
+      "has_sep": false
+    },
+    {
+      "event_id": "us_cpi:2027-05-12",
+      "event_code": "us_cpi",
+      "title_cn": "CPI",
+      "severity": "tier1",
+      "event_market_date": "2027-05-12",
+      "event_timezone": "America/New_York",
+      "scheduled_at_utc": "2027-05-12T12:30:00Z",
+      "pre_t1_market_date": "2027-05-11",
+      "has_sep": false
+    },
+    {
+      "event_id": "us_pce:2027-05-27",
+      "event_code": "us_pce",
+      "title_cn": "核心 PCE",
+      "severity": "tier1",
+      "event_market_date": "2027-05-27",
+      "event_timezone": "America/New_York",
+      "scheduled_at_utc": "2027-05-27T12:30:00Z",
+      "pre_t1_market_date": "2027-05-26",
+      "has_sep": false
+    },
+    {
+      "event_id": "us_nfp:2027-06-04",
+      "event_code": "us_nfp",
+      "title_cn": "非农",
+      "severity": "tier1",
+      "event_market_date": "2027-06-04",
+      "event_timezone": "America/New_York",
+      "scheduled_at_utc": "2027-06-04T12:30:00Z",
+      "pre_t1_market_date": "2027-06-03",
+      "has_sep": false
+    },
+    {
+      "event_id": "fomc_rate_decision:2027-06-09",
+      "event_code": "fomc_rate_decision",
+      "title_cn": "FOMC",
+      "severity": "tier1",
+      "event_market_date": "2027-06-09",
+      "event_timezone": "America/New_York",
+      "scheduled_at_utc": "2027-06-09T18:00:00Z",
+      "pre_t1_market_date": "2027-06-08",
+      "has_sep": true,
+      "hk_pre_market_date": "2027-06-08"
+    },
+    {
+      "event_id": "us_cpi:2027-06-10",
+      "event_code": "us_cpi",
+      "title_cn": "CPI",
+      "severity": "tier1",
+      "event_market_date": "2027-06-10",
+      "event_timezone": "America/New_York",
+      "scheduled_at_utc": "2027-06-10T12:30:00Z",
+      "pre_t1_market_date": "2027-06-09",
+      "has_sep": false
+    },
+    {
+      "event_id": "us_pce:2027-06-25",
+      "event_code": "us_pce",
+      "title_cn": "核心 PCE",
+      "severity": "tier1",
+      "event_market_date": "2027-06-25",
+      "event_timezone": "America/New_York",
+      "scheduled_at_utc": "2027-06-25T12:30:00Z",
+      "pre_t1_market_date": "2027-06-24",
+      "has_sep": false
+    },
+    {
+      "event_id": "us_nfp:2027-07-02",
+      "event_code": "us_nfp",
+      "title_cn": "非农",
+      "severity": "tier1",
+      "event_market_date": "2027-07-02",
+      "event_timezone": "America/New_York",
+      "scheduled_at_utc": "2027-07-02T12:30:00Z",
+      "pre_t1_market_date": "2027-07-01",
+      "has_sep": false
+    },
+    {
+      "event_id": "us_cpi:2027-07-14",
+      "event_code": "us_cpi",
+      "title_cn": "CPI",
+      "severity": "tier1",
+      "event_market_date": "2027-07-14",
+      "event_timezone": "America/New_York",
+      "scheduled_at_utc": "2027-07-14T12:30:00Z",
+      "pre_t1_market_date": "2027-07-13",
+      "has_sep": false
+    },
+    {
+      "event_id": "fomc_rate_decision:2027-07-28",
+      "event_code": "fomc_rate_decision",
+      "title_cn": "FOMC",
+      "severity": "tier1",
+      "event_market_date": "2027-07-28",
+      "event_timezone": "America/New_York",
+      "scheduled_at_utc": "2027-07-28T18:00:00Z",
+      "pre_t1_market_date": "2027-07-27",
+      "has_sep": false,
+      "hk_pre_market_date": "2027-07-28"
+    },
+    {
+      "event_id": "us_pce:2027-07-29",
+      "event_code": "us_pce",
+      "title_cn": "核心 PCE",
+      "severity": "tier1",
+      "event_market_date": "2027-07-29",
+      "event_timezone": "America/New_York",
+      "scheduled_at_utc": "2027-07-29T12:30:00Z",
+      "pre_t1_market_date": "2027-07-28",
+      "has_sep": false
+    },
+    {
+      "event_id": "us_nfp:2027-08-06",
+      "event_code": "us_nfp",
+      "title_cn": "非农",
+      "severity": "tier1",
+      "event_market_date": "2027-08-06",
+      "event_timezone": "America/New_York",
+      "scheduled_at_utc": "2027-08-06T12:30:00Z",
+      "pre_t1_market_date": "2027-08-05",
+      "has_sep": false
+    },
+    {
+      "event_id": "us_cpi:2027-08-11",
+      "event_code": "us_cpi",
+      "title_cn": "CPI",
+      "severity": "tier1",
+      "event_market_date": "2027-08-11",
+      "event_timezone": "America/New_York",
+      "scheduled_at_utc": "2027-08-11T12:30:00Z",
+      "pre_t1_market_date": "2027-08-10",
+      "has_sep": false
+    },
+    {
+      "event_id": "us_pce:2027-08-25",
+      "event_code": "us_pce",
+      "title_cn": "核心 PCE",
+      "severity": "tier1",
+      "event_market_date": "2027-08-25",
+      "event_timezone": "America/New_York",
+      "scheduled_at_utc": "2027-08-25T12:30:00Z",
+      "pre_t1_market_date": "2027-08-24",
+      "has_sep": false
+    },
+    {
+      "event_id": "us_nfp:2027-09-03",
+      "event_code": "us_nfp",
+      "title_cn": "非农",
+      "severity": "tier1",
+      "event_market_date": "2027-09-03",
+      "event_timezone": "America/New_York",
+      "scheduled_at_utc": "2027-09-03T12:30:00Z",
+      "pre_t1_market_date": "2027-09-02",
+      "has_sep": false
+    },
+    {
+      "event_id": "us_cpi:2027-09-14",
+      "event_code": "us_cpi",
+      "title_cn": "CPI",
+      "severity": "tier1",
+      "event_market_date": "2027-09-14",
+      "event_timezone": "America/New_York",
+      "scheduled_at_utc": "2027-09-14T12:30:00Z",
+      "pre_t1_market_date": "2027-09-13",
+      "has_sep": false
+    },
+    {
+      "event_id": "fomc_rate_decision:2027-09-15",
+      "event_code": "fomc_rate_decision",
+      "title_cn": "FOMC",
+      "severity": "tier1",
+      "event_market_date": "2027-09-15",
+      "event_timezone": "America/New_York",
+      "scheduled_at_utc": "2027-09-15T18:00:00Z",
+      "pre_t1_market_date": "2027-09-14",
+      "has_sep": true,
+      "hk_pre_market_date": "2027-09-15"
+    },
+    {
+      "event_id": "us_pce:2027-09-30",
+      "event_code": "us_pce",
+      "title_cn": "核心 PCE",
+      "severity": "tier1",
+      "event_market_date": "2027-09-30",
+      "event_timezone": "America/New_York",
+      "scheduled_at_utc": "2027-09-30T12:30:00Z",
+      "pre_t1_market_date": "2027-09-29",
+      "has_sep": false
+    },
+    {
+      "event_id": "us_nfp:2027-10-08",
+      "event_code": "us_nfp",
+      "title_cn": "非农",
+      "severity": "tier1",
+      "event_market_date": "2027-10-08",
+      "event_timezone": "America/New_York",
+      "scheduled_at_utc": "2027-10-08T12:30:00Z",
+      "pre_t1_market_date": "2027-10-07",
+      "has_sep": false
+    },
+    {
+      "event_id": "us_cpi:2027-10-14",
+      "event_code": "us_cpi",
+      "title_cn": "CPI",
+      "severity": "tier1",
+      "event_market_date": "2027-10-14",
+      "event_timezone": "America/New_York",
+      "scheduled_at_utc": "2027-10-14T12:30:00Z",
+      "pre_t1_market_date": "2027-10-13",
+      "has_sep": false
+    },
+    {
+      "event_id": "us_pce:2027-10-28",
+      "event_code": "us_pce",
+      "title_cn": "核心 PCE",
+      "severity": "tier1",
+      "event_market_date": "2027-10-28",
+      "event_timezone": "America/New_York",
+      "scheduled_at_utc": "2027-10-28T12:30:00Z",
+      "pre_t1_market_date": "2027-10-27",
+      "has_sep": false
+    },
+    {
+      "event_id": "us_nfp:2027-11-05",
+      "event_code": "us_nfp",
+      "title_cn": "非农",
+      "severity": "tier1",
+      "event_market_date": "2027-11-05",
+      "event_timezone": "America/New_York",
+      "scheduled_at_utc": "2027-11-05T12:30:00Z",
+      "pre_t1_market_date": "2027-11-04",
+      "has_sep": false
+    },
+    {
+      "event_id": "us_cpi:2027-11-10",
+      "event_code": "us_cpi",
+      "title_cn": "CPI",
+      "severity": "tier1",
+      "event_market_date": "2027-11-10",
+      "event_timezone": "America/New_York",
+      "scheduled_at_utc": "2027-11-10T13:30:00Z",
+      "pre_t1_market_date": "2027-11-09",
+      "has_sep": false
+    },
+    {
+      "event_id": "fomc_rate_decision:2027-11-17",
+      "event_code": "fomc_rate_decision",
+      "title_cn": "FOMC",
+      "severity": "tier1",
+      "event_market_date": "2027-11-17",
+      "event_timezone": "America/New_York",
+      "scheduled_at_utc": "2027-11-17T19:00:00Z",
+      "pre_t1_market_date": "2027-11-16",
+      "has_sep": true,
+      "hk_pre_market_date": "2027-11-17"
+    },
+    {
+      "event_id": "us_pce:2027-11-24",
+      "event_code": "us_pce",
+      "title_cn": "核心 PCE",
+      "severity": "tier1",
+      "event_market_date": "2027-11-24",
+      "event_timezone": "America/New_York",
+      "scheduled_at_utc": "2027-11-24T13:30:00Z",
+      "pre_t1_market_date": "2027-11-23",
+      "has_sep": false
+    },
+    {
+      "event_id": "us_nfp:2027-12-03",
+      "event_code": "us_nfp",
+      "title_cn": "非农",
+      "severity": "tier1",
+      "event_market_date": "2027-12-03",
+      "event_timezone": "America/New_York",
+      "scheduled_at_utc": "2027-12-03T13:30:00Z",
+      "pre_t1_market_date": "2027-12-02",
+      "has_sep": false
+    },
+    {
+      "event_id": "us_cpi:2027-12-10",
+      "event_code": "us_cpi",
+      "title_cn": "CPI",
+      "severity": "tier1",
+      "event_market_date": "2027-12-10",
+      "event_timezone": "America/New_York",
+      "scheduled_at_utc": "2027-12-10T13:30:00Z",
+      "pre_t1_market_date": "2027-12-09",
+      "has_sep": false
+    },
+    {
+      "event_id": "us_pce:2027-12-22",
+      "event_code": "us_pce",
+      "title_cn": "核心 PCE",
+      "severity": "tier1",
+      "event_market_date": "2027-12-22",
+      "event_timezone": "America/New_York",
+      "scheduled_at_utc": "2027-12-22T13:30:00Z",
+      "pre_t1_market_date": "2027-12-21",
+      "has_sep": false
+    }
+  ]
+}

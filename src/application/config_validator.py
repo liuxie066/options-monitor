@@ -975,7 +975,44 @@ def validate_retired_symbol_worker_config(cfg: dict) -> None:
             )
 
 
+def _validate_macro_events_config(raw) -> None:
+    if raw is None:
+        return
+    if not isinstance(raw, dict):
+        die('macro_events must be an object')
+    defaults = {
+        'near_expiry_days': 7, 'critical_expiry_days': 3,
+        'near_strike_rel_pct': 0.05, 'profit_lock_hint_min_capture': 0.70,
+        'coverage_buffer_ratio_min': 1.05, 'include_hk_fomc_pre_notice': False,
+    }
+    for key in raw:
+        if key not in defaults:
+            die(f'macro_events.{key} is not supported')
+    for key, default in defaults.items():
+        value = raw.get(key, default)
+        if isinstance(default, bool):
+            if not isinstance(value, bool):
+                die(f'macro_events.{key} must be boolean')
+        elif isinstance(default, int):
+            if not isinstance(value, int) or isinstance(value, bool):
+                die(f'macro_events.{key} must be an integer')
+            validate_non_negative_integer(value, f'macro_events.{key}')
+        else:
+            if not isinstance(value, (int, float)) or isinstance(value, bool):
+                die(f'macro_events.{key} must be a number')
+            validate_positive_number(value, f'macro_events.{key}')
+            if not math.isfinite(float(value)):
+                die(f'macro_events.{key} must be finite')
+            if key != 'coverage_buffer_ratio_min' and value > 1:
+                die(f'macro_events.{key} must be <= 1')
+            if key == 'coverage_buffer_ratio_min' and value < 1:
+                die(f'macro_events.{key} must be >= 1')
+    if raw.get('critical_expiry_days', 3) > raw.get('near_expiry_days', 7):
+        die('macro_events.critical_expiry_days must be <= near_expiry_days')
+
+
 def validate_config(cfg: dict):
+    _validate_macro_events_config(cfg.get('macro_events'))
     try:
         normalize_portfolio_management_config(cfg)
     except ValueError as exc:
