@@ -232,6 +232,9 @@ def _contract_terms_drifts(
     broker_rows: list[dict[str, Any]],
     raw_comparison: dict[str, dict[str, str]],
 ) -> list[dict[str, str]]:
+    # A terms drift requires two distinct mismatched contract keys.
+    if len(raw_comparison) < 2:
+        return []
     compared_keys = set(raw_comparison)
     proposals: list[tuple[str, str, Decimal, str]] = []
     code_quantities: dict[str, tuple[str, Decimal]] = {}

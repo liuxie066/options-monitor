@@ -270,15 +270,19 @@ def run_sell_call_scan_and_summarize(
             decision_sink_fn=candidate_decisions.extend,
             resolved_strategy=strategy,
         )
+    candidate_records = None
     if final_candidates_sink_fn is not None:
+        candidate_records = df_cc.to_dict("records")
         final_candidates_sink_fn(
             "call",
-            [dict(item) for item in df_cc.to_dict("records")],
+            [dict(item) for item in candidate_records],
         )
     if candidate_decisions_sink_fn is not None:
         candidate_decisions_sink_fn("call", candidate_decisions)
 
-    summary = summarize_sell_call(df_cc, symbol, symbol_cfg=symbol_cfg)
+    summary = summarize_sell_call(
+        df_cc, symbol, symbol_cfg=symbol_cfg, candidate_records=candidate_records,
+    )
     evidence = evidence_summary_from_decisions(
         decisions=candidate_decisions,
         accepted_count=len(df_cc),

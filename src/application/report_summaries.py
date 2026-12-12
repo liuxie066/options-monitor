@@ -238,6 +238,22 @@ def _sell_put_extras(df: pd.DataFrame, top: pd.Series) -> dict[str, Any]:
     }
 
 
+def _top_candidate(records: list[dict[str, Any]], *, mode: str) -> pd.Series | None:
+    ranked = rank_candidates(records, mode=mode)
+    if not ranked:
+        return None
+    top = pd.Series(ranked[0])
+    if any(row.get("strategy_core") for row in records):
+        contract = str(top.get("contract_symbol") or top.get("option_symbol") or "")
+        # Priority depends on the whole group, even when only the winner is displayed.
+        explanation = explain_ranked_candidates(
+            records, mode=mode, only_contract=contract,
+        ).get(contract, {})
+        if "net_delivery_tier" in explanation:
+            top["ranking"] = explanation
+    return top
+
+
 def summarize_sell_put(
     df: pd.DataFrame,
     symbol: str,
@@ -251,13 +267,7 @@ def summarize_sell_put(
         return row
 
     records = df.to_dict("records") if candidate_records is None else candidate_records
-    ranked = rank_candidates(records, mode="put")
-    explanations = explain_ranked_candidates(records, mode="put") if any(r.get("strategy_core") for r in records) else {}
-    top = pd.Series(ranked[0]) if ranked else None
-    if top is not None:
-        explanation = explanations.get(str(top.get("contract_symbol") or top.get("option_symbol") or ""), {})
-        if "net_delivery_tier" in explanation:
-            top["ranking"] = explanation
+    top = _top_candidate(records, mode="put")
     if top is None:
         row['candidate_count'] = len(df)
         return row
@@ -274,20 +284,17 @@ def summarize_sell_put(
     )
 
 
-def summarize_sell_call(df: pd.DataFrame, symbol: str, *, symbol_cfg: dict | None = None) -> dict[str, Any]:
+def summarize_sell_call(
+    df: pd.DataFrame, symbol: str, *, symbol_cfg: dict | None = None,
+    candidate_records: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
     _ = symbol_cfg or {}
     row = _empty_summary_row(symbol, 'sell_call')
     if df.empty:
         return row
 
-    records = df.to_dict("records")
-    ranked = rank_candidates(records, mode="call")
-    explanations = explain_ranked_candidates(records, mode="call") if any(r.get("strategy_core") for r in records) else {}
-    top = pd.Series(ranked[0]) if ranked else None
-    if top is not None:
-        explanation = explanations.get(str(top.get("contract_symbol") or top.get("option_symbol") or ""), {})
-        if "net_delivery_tier" in explanation:
-            top["ranking"] = explanation
+    records = df.to_dict("records") if candidate_records is None else candidate_records
+    top = _top_candidate(records, mode="call")
     if top is None:
         row['candidate_count'] = len(df)
         return row

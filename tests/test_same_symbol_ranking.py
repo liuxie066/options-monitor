@@ -153,3 +153,25 @@ def test_new_identity_cannot_omit_parameter_or_existing_delta_gate():
         row["strategy_core"]["effective_policy_hash"] = implementation_policy_hash(row["strategy_core"])
         with pytest.raises(ValueError):
             validate_strategy_identity(row, mode="put")
+
+
+@pytest.mark.parametrize("mode", ["put", "call"])
+def test_summary_explains_only_winner_with_all_group_evidence(mode, monkeypatch):
+    import pandas as pd
+    from domain.domain import strategy_core
+    from src.application.report_summaries import summarize_sell_call, summarize_sell_put
+
+    rows = _rows(mode)
+    winner = rank_candidates(rows, mode=mode)[0]["contract_symbol"]
+    expected = explain_ranked_candidates(rows, mode=mode)[winner]
+    calls = []
+    explain = strategy_core._explain_rank
+
+    def tracked(row, **kwargs):
+        calls.append(row["contract_symbol"])
+        return explain(row, **kwargs)
+
+    monkeypatch.setattr(strategy_core, "_explain_rank", tracked)
+    summarize = summarize_sell_put if mode == "put" else summarize_sell_call
+    assert summarize(pd.DataFrame(rows), "NVDA")["ranking"] == expected
+    assert calls == [winner]

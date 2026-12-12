@@ -221,10 +221,18 @@ def resolve_strategy(
 
 def validate_strategy_identity(
     row: dict[str, Any], *, mode: str, account: str | None = None, market: str | None = None,
+    resolved: ResolvedStrategy | None = None,
 ) -> ResolvedStrategy | None:
     """Restore a validated resolution at the evaluation/application boundary."""
     identity = _validated_strategy_identity(row, mode=mode, account=account, market=market)
-    return _restore_strategy(identity) if identity is not None else None
+    if identity is None:
+        return None
+    # Scope, runtime and policy hash were checked for this row. A matching
+    # local resolution already has the exact configuration and template.
+    if resolved is not None and all(identity.get(k) == v for k, v in resolved._identity.items()):
+        _execution_template(resolved)
+        return resolved
+    return _restore_strategy(identity)
 
 
 def _restore_strategy(identity: dict[str, Any]) -> ResolvedStrategy:
@@ -428,7 +436,7 @@ def _constraint_fields(descriptor, row, *, mode, cfg, input_validated=False):
     operation = descriptor.constraints
     if operation is _no_constraints or operation is _baseline_call_constraints:
         if not input_validated:
-            _stable(row)
+            _validate_builtin_facts(row)
         fields = operation(row, mode=mode, cfg=cfg)
     else:
         fields = _invoke(operation, row, mode=mode, cfg=cfg)
@@ -445,7 +453,7 @@ def _constraint_fields(descriptor, row, *, mode, cfg, input_validated=False):
 def evaluate_candidate_decision(row: dict[str, Any], *, strategy: ResolvedStrategy) -> dict[str, Any]:
     """Evaluate one prepared row without ranking the accepted universe."""
     descriptor = _execution_template(strategy)
-    transported = validate_strategy_identity(row, mode=strategy.mode)
+    transported = validate_strategy_identity(row, mode=strategy.mode, resolved=strategy)
     if transported is not None and transported != strategy:
         raise ValueError("candidate identity conflicts with evaluated strategy")
     for field, expected in (("account", strategy.account), ("market", strategy.market), ("option_type", strategy.mode)):
@@ -465,11 +473,12 @@ def evaluate_candidate_decision(row: dict[str, Any], *, strategy: ResolvedStrate
             raise ValueError("candidate requires calculate_constraints before evaluation: invalid effective_min_strike")
     fields.update({key: value for key, value in constraints.items() if key.startswith("policy_")})
     canonical.update(fields)
-    frozen_input = _stable(canonical)
     baseline = descriptor.evaluate is _baseline_evaluate
     if baseline:
+        _validate_builtin_facts(canonical)
         policy = descriptor.evaluate(canonical, mode=strategy.mode, cfg=strategy.config)
     else:
+        frozen_input = _stable(canonical)
         policy = _invoke(descriptor.evaluate, canonical, frozen_facts=frozen_input,
                          mode=strategy.mode, cfg=strategy.config)
         policy = validate_candidate_decision_payload(policy)
@@ -518,6 +527,25 @@ def _execution_template(strategy: ResolvedStrategy) -> StrategyTemplate:
     if descriptor != strategy.descriptor:
         raise ValueError("resolved template implementation changed")
     return descriptor
+
+
+def _validate_builtin_facts(row: dict[str, Any]) -> None:
+    """Built-ins need input validation, but never compare a frozen copy."""
+    for key, value in row.items():
+        if type(key) is not str:
+            _stable(row)  # Preserve ordering errors for mixed key types.
+            return
+        kind = type(value)
+        if value is None or kind is str or kind is bool:
+            continue
+        if kind is float and not math.isinf(value):
+            continue  # NaN is a missing value in _stable.
+        if kind is int and value.bit_length() <= 64:
+            continue
+        if kind is dict:
+            _validate_builtin_facts(value)
+        else:
+            _stable(value)
 
 
 def _stable(value: Any, numbers: dict | None = None) -> Any:
@@ -612,7 +640,12 @@ def rank_candidates(rows: list[dict[str, Any]], *, mode: str,
     descriptor = _execution_template(strategy)
     if not rows:
         return []
-    originals = {_contract_id(row): _stable(row) for row in rows}
+    if descriptor.rank is _baseline_rank:
+        for row in rows:
+            _validate_builtin_facts(row)
+        originals = dict.fromkeys(_contract_id(row) for row in rows)
+    else:
+        originals = {_contract_id(row): _stable(row) for row in rows}
     if len(originals) != len(rows) or "" in originals:
         raise ValueError("duplicate or missing ranking contract identity")
     if type(rows) is list:
@@ -647,7 +680,9 @@ def explain_rank(row: dict[str, Any], *, mode: str) -> dict[str, Any]:
     return _explain_rank(row, mode=mode)
 
 
-def explain_ranked_candidates(rows: list[dict[str, Any]], *, mode: str) -> dict[str, dict[str, Any]]:
+def explain_ranked_candidates(
+    rows: list[dict[str, Any]], *, mode: str, only_contract: str | None = None,
+) -> dict[str, dict[str, Any]]:
     """Internal batch path: callers supply the complete, pre-truncation accepted set."""
     ranking_profile_from_identities([_validated_strategy_identity(row, mode=mode) for row in rows])
     groups: dict[str, list[dict[str, Any]]] = {}
@@ -661,6 +696,8 @@ def explain_ranked_candidates(rows: list[dict[str, Any]], *, mode: str) -> dict[
         evaluation = evaluate_net_delivery_group(group, mode=mode)
         for row in group:
             contract = _contract_id(row)
+            if only_contract is not None and contract != only_contract:
+                continue
             # Do not deepcopy the complete group's candidate map once per explanation.
             row_evaluation = {**evaluation, "candidates": {contract: evaluation["candidates"][contract]}}
             explanations[contract] = _explain_rank(row, mode=mode, group_evaluation=row_evaluation)

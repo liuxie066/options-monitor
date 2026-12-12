@@ -29,6 +29,12 @@ def _opening_reason_codes(value: Any) -> list[str] | str:
 
 
 def _as_float(value: Any) -> float | None:
+    if value is None:
+        return None
+    if type(value) is float:
+        return None if math.isnan(value) else value
+    if type(value) is int and value.bit_length() <= 63:
+        return float(value)
     try:
         coerced = pd.to_numeric(value, errors="coerce")
     except Exception:

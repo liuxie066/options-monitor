@@ -580,3 +580,28 @@ def test_provider_normalization_to_scan_underwriting_and_sealed_delta(
     stored = sealed["candidate_decisions"][0]["opening_decision"]["normalized_input"]
     assert stored["delta"] == signed_delta
     assert stored["delta_source"] == observed.delta_source
+
+
+@pytest.mark.parametrize("mode", ["put", "call"])
+def test_matching_strategy_reused_only_after_row_validation(mode):
+    from domain.domain.strategy_core import validate_strategy_identity
+
+    strategy = _strategy(mode)
+    row = attach_strategy_identity({"symbol": "NVDA", "account": "lx"}, strategy)
+    assert validate_strategy_identity(row, mode=mode, resolved=strategy) is strategy
+    other = replace(strategy, config=replace(strategy.config, min_dte=8))
+    assert validate_strategy_identity(row, mode=mode, resolved=other) == strategy
+    with pytest.raises(ValueError, match="account"):
+        validate_strategy_identity({**row, "account": "other"}, mode=mode, resolved=strategy)
+    row["strategy_core"]["effective_parameters"]["min_dte"] = 8
+    with pytest.raises(ValueError, match="effective policy"):
+        validate_strategy_identity(row, mode=mode, resolved=strategy)
+
+
+@pytest.mark.parametrize("mode", ["put", "call"])
+def test_builtin_ranking_rejects_nonfinite_nested_facts(mode):
+    from domain.domain.strategy_core import rank_candidates
+
+    row = attach_strategy_identity({"symbol": "NVDA", "contract_symbol": "A"}, _strategy(mode))
+    with pytest.raises(ValueError, match="non-finite numeric value"):
+        rank_candidates([{**row, "extra": {"amount": float("inf")}}], mode=mode)

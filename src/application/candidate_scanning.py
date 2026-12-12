@@ -28,6 +28,7 @@ from domain.domain.strategy_core import (
     validate_strategy_identity,
 )
 from domain.domain.symbol_identity import symbol_market
+from src.infrastructure.futu_dataframe import futu_dataframe_records
 from src.application.candidate_models import CandidateBaseValues, CandidateContractInput
 from src.application.earnings_calendar import annotate_candidates_with_earnings_evidence
 from src.application.required_data_coverage import required_data_candidate_coverage
@@ -110,12 +111,12 @@ def same_symbol_ranking_context(*, symbol: str, strategy: ResolvedStrategy, port
 
 
 def attach_strategy_identity(row: dict[str, Any], strategy: ResolvedStrategy) -> dict[str, Any]:
-    previous = validate_strategy_identity(row, mode=strategy.mode)
+    previous = validate_strategy_identity(row, mode=strategy.mode, resolved=strategy)
     if previous is not None and previous != strategy:
         raise ValueError("candidate identity conflicts with resolved strategy")
     out = {**row, "strategy_core": {**strategy.identity, "runtime": runtime_identity()}}
     validate_strategy_identity(
-        out, mode=strategy.mode, market=(symbol_market(row.get("symbol")) or "").lower() or None,
+        out, mode=strategy.mode, resolved=strategy, market=(symbol_market(row.get("symbol")) or "").lower() or None,
     )
     return out
 
@@ -302,7 +303,7 @@ def run_candidate_scan(
             mode=config.mode,
             frames=config.required_data_frames,
         )
-        for raw_row in data.to_dict("records"):
+        for raw_row in futu_dataframe_records(data):
             contract = CandidateContractInput.from_row(raw_row, mode=config.mode)
             metrics = deps.compute_metrics_fn(contract)
             base_values = _base_values(contract, metrics or {})

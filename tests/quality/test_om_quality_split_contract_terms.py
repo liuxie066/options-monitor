@@ -319,6 +319,22 @@ def _enriched(contracts=2, **extra):
     return {**_row(contracts), **_terms(), **extra}
 
 
+def test_matched_positions_skip_repeated_contract_normalization(monkeypatch):
+    from src.application.quality import position_checks
+
+    rows = [_enriched(option_strike_price=100, option_contract_multiplier=100)]
+    positions, errors = normalize_opend_positions(rows)
+    assert not errors and positions == {OLD_KEY: Decimal("-2")}
+
+    def unexpected_normalization(*args, **kwargs):
+        pytest.fail("matched positions were normalized again")
+
+    monkeypatch.setattr(position_checks, "normalize_opend_positions", unexpected_normalization)
+    assert _contract_terms_drifts(
+        local=positions, broker=positions.copy(), broker_rows=rows, raw_comparison={}
+    ) == []
+
+
 @pytest.mark.parametrize("invalid", ["quantity", "multiplier-missing", "multiplier-negative"])
 @pytest.mark.parametrize("reverse", [False, True])
 def test_invalid_same_code_row_disqualifies_entire_drift_group(invalid, reverse):
