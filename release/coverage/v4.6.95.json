@@ -1,0 +1,40 @@
+{
+  "schema_version": "release_delta_coverage.v2",
+  "target_version": "4.6.95",
+  "base": {
+    "tag": "v4.6.94",
+    "commit": "105257431597643ab5940a7fff2d4697cb8089fb"
+  },
+  "reviewed_head": "89fede72da402b2657adb2b45b24063582728c61",
+  "commits": [
+    {
+      "sha": "89fede72da402b2657adb2b45b24063582728c61",
+      "subject": "perf(scan): reduce repeated candidate evaluation and position matching work (#1450)"
+    }
+  ],
+  "release_notes": [
+    {
+      "category": "Improvements",
+      "text": "加快现金担保卖出认沽（CSP）和备兑卖出看涨（CC）从行情筛选到推荐的计算，减少重复的策略解析、数据转换和候选解释。两只标的、400 份合约的离线回放中，11 轮中位耗时从 418 毫秒降至 193 毫秒，候选顺序、拒绝记录和推荐摘要一致。该测量不含网络取数及推送。",
+      "commits": [
+        "89fede72da402b2657adb2b45b24063582728c61"
+      ]
+    },
+    {
+      "category": "Improvements",
+      "text": "持仓核对时，若存在差异的合约不足两项，跳过无法构成条款变更的重复解析，保留数量差异检查。",
+      "commits": [
+        "89fede72da402b2657adb2b45b24063582728c61"
+      ]
+    }
+  ],
+  "no_release_note": [],
+  "design_evidence": [
+    {
+      "commit": "89fede72da402b2657adb2b45b24063582728c61",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1450"
+      ]
+    }
+  ]
+}
