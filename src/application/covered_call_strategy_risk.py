@@ -17,6 +17,7 @@ from domain.domain.insurance_underwriting import (
     normalize_underwriting_strategy,
 )
 from domain.domain.sell_call_config import validate_min_strike_cost_multiplier
+from src.infrastructure.futu_dataframe import futu_dataframe_records
 from src.application.short_vol_risk_context import build_portfolio_risk_context, underwriting_result_frame
 from domain.domain.strategy_core import ResolvedStrategy, calculate_constraints, evaluate_candidates, evaluate_candidate_decision, resolve_strategy, rank_candidates
 from src.application.candidate_scanning import same_symbol_ranking_context
@@ -102,7 +103,7 @@ def enrich_and_filter_covered_call_underwriting(
     keep_mask: list[bool] = []
     decision_records: list[dict[str, Any]] = []
 
-    for row in df_labeled.to_dict("records"):
+    for row in futu_dataframe_records(df_labeled):
         enriched = dict(row)
         enriched_rows.append(enriched)
         row_payload = calculate_constraints(
@@ -156,7 +157,7 @@ def enrich_and_filter_covered_call_underwriting(
     out = underwriting_result_frame(df_labeled, enriched_rows)
     filtered = out.loc[keep_mask].copy()
     if not filtered.empty and cfg.enabled:
-        filtered = pd.DataFrame(rank_candidates(filtered.to_dict("records"), mode="call", strategy=strategy))
+        filtered = pd.DataFrame(rank_candidates(futu_dataframe_records(filtered), mode="call", strategy=strategy))
     if decision_sink_fn is not None and cfg.enabled:
         decision_sink_fn(decision_records)
     return filtered

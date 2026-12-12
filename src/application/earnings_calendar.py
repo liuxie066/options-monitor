@@ -20,6 +20,7 @@ from domain.domain.engine import (
     classify_pending_earnings_events,
 )
 from domain.domain.symbol_identity import resolve_symbol_identity
+from src.infrastructure.futu_dataframe import futu_dataframe_records
 from src.infrastructure.futu_gateway import (
     FutuGatewayCapabilityUnavailableError,
     build_ready_futu_quote_gateway,
@@ -992,7 +993,7 @@ def annotate_candidates_with_earnings_evidence(
     rows: list[dict[str, Any]] = []
     snapshots: dict[str, tuple[Mapping[str, Any] | None, dict[str, Any] | None]] = {}
     evidence_by_candidate: dict[tuple[str, str, str], dict[str, Any]] = {}
-    for row in candidates.to_dict("records"):
+    for row in futu_dataframe_records(candidates):
         payload = dict(row)
         market = str(payload.get("market") or "").strip().upper()
         symbol = str(payload.get("symbol") or "")
