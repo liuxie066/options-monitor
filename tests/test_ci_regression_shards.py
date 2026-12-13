@@ -282,6 +282,7 @@ def test_diagnostic_upload_is_separate_nonblocking_and_not_in_coverage_download(
     steps = workflow["jobs"]["regression"]["steps"]
     diagnostic = next(s for s in steps if s["name"] == "Preserve phase duration diagnostics")
     original = next(s for s in steps if s["name"] == "Preserve regression diagnostics")
+    assert original["uses"] == diagnostic["uses"] == "actions/upload-artifact@v7"
     assert diagnostic["continue-on-error"] is True
     assert diagnostic["if"] == "${{ always() }}"
     assert diagnostic["with"]["if-no-files-found"] == "warn"

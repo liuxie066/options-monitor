@@ -300,6 +300,14 @@ def test_runtime_candidate_workflow_never_publishes_and_release_waits_for_qualif
     assert workflow['permissions'] == {'contents': 'read'}
     assert set(workflow['on']) == {'workflow_call', 'workflow_dispatch', 'pull_request'}
     assert '.gitattributes' in workflow['on']['pull_request']['paths']
+    upload = next(s for s in workflow['jobs']['build']['steps']
+                  if s.get('uses', '').startswith('actions/upload-artifact@'))
+    assert upload['uses'] == 'actions/upload-artifact@v7'
+    assert upload['with'] == {
+        'name': 'runtime-bundle-${{ matrix.platform }}',
+        'path': '${{ runner.temp }}/bundles/*',
+        'if-no-files-found': 'error',
+    }
     text = str(workflow)
     assert 'softprops/action-gh-release' not in text and 'gh release' not in text
     assert 'release_platforms' in text and 'runtime_bundle.lock.json' in text

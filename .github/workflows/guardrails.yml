@@ -244,7 +244,7 @@ jobs:
             -o faulthandler_timeout=60 2>&1 | tee "$RUNNER_TEMP/full-regression.log"
       - name: Preserve regression diagnostics
         if: ${{ always() }}
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: full-regression-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.shard }}
           path: |
@@ -256,7 +256,7 @@ jobs:
       - name: Preserve phase duration diagnostics
         if: ${{ always() }}
         continue-on-error: true
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: phase-durations-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.shard }}
           path: ${{ runner.temp }}/regression/durations.json
