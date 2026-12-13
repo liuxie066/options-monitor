@@ -558,15 +558,76 @@ def _intent_state(
     return active, reasons, summaries
 
 
+def _conflict_resolution_event_index(
+    events: Sequence[Mapping[str, Any]],
+) -> dict[str, Mapping[str, Any]] | None:
+    """Coalesce identical active events; reject conflicting copies of an ID."""
+    by_id = {}
+    for event in events:
+        if event["event_id"] in by_id and by_id[event["event_id"]] != event:
+            return None
+        by_id[event["event_id"]] = event
+    return by_id
+
+
+def _conflict_resolution_proof_opening(
+    proof: Mapping[str, Any], raw: Mapping[str, Any],
+    resolution: Mapping[str, Any], conflict: Mapping[str, Any],
+    by_id: Mapping[str, Mapping[str, Any]], openings: Mapping[str, str],
+) -> Mapping[str, Any] | None:
+    """Check one proof's eligibility, then resolve its unique same-account opening."""
+    if (proof.get("event_type") != "adjust"
+            or proof.get("source") not in {"trade_attribution", "wheel_linkage", "post_trade_combo_reconciliation"}
+            or raw.get("attribution_origin") != "manual" or not raw.get("actor") or not raw.get("attribution_request_id")
+            or not conflict["occurred_at_ms"] <= int(proof.get("event_time_ms") or 0) <= resolution["occurred_at_ms"]
+            or _trade_account(proof) != conflict["account"]
+            or not set(conflict["payload"].get("candidate_ids") or []) <= set(raw.get("attribution_candidate_ids") or [])):
+        return None
+    matching = [by_id[key] for key, lot in openings.items() if lot == proof.get("target_lot_id")]
+    if len(matching) != 1 or _trade_account(matching[0]) != conflict["account"]:
+        return None
+    return matching[0]
+
+
+def _conflict_resolution_manifest_matches(
+    manifest: Mapping[str, Any], resolution: Mapping[str, Any], conflict: Mapping[str, Any],
+) -> bool:
+    """Bind a manifest to this conflict and the recorded resolution identity."""
+    if (conflict["event_id"] not in manifest["conflict_event_ids"]
+            or manifest["request_id"] != resolution["payload"]["request_id"]
+            or manifest["actor"] != resolution["payload"]["actor"]
+            or manifest["input_hash"] != resolution["payload"]["input_hash"]
+            or manifest["branch_generations"].get(conflict["wheel_branch_id"])
+            != resolution["payload"]["branch_generation_hash"]):
+        return False
+    return True
+
+
+def _conflict_resolution_decision_replays(
+    decision: Mapping[str, Any], ids: Sequence[str], covered: Sequence[str],
+    events: Sequence[Mapping[str, Any]],
+) -> bool:
+    """Require the selected proof IDs, whole-decision acceptance and current after values."""
+    expected = {member["proof_event_id"] for member in decision["members"] if member["execution_key"] in covered}
+    if set(ids) != expected:
+        return False
+    accepted: set[str] = set()
+    current = lot_strategy_metadata_from_trade_events(events, accepted_proof_event_ids=accepted)
+    if not {member["proof_event_id"] for member in decision["members"]} <= accepted:
+        return False
+    for member in decision["members"]:
+        if any(current.get(member["lot_id"], {}).get(key) != value for key, value in member["after"].items()):
+            return False
+    return True
+
+
 def _conflict_resolution_has_proof(resolution: Mapping[str, Any], conflict: Mapping[str, Any],
                                    trade_events: Sequence[Mapping[str, Any]]) -> bool:
     events = _active_trade_events(trade_events)
     try:
-        by_id = {}
-        for event in events:
-            if event["event_id"] in by_id and by_id[event["event_id"]] != event:
-                return False
-            by_id[event["event_id"]] = event
+        by_id = _conflict_resolution_event_index(events)
+        if by_id is None:
+            return False
         openings = {key: lot_id_for_open_event(row) for key, row in by_id.items() if row.get("event_type") == "open"}
         ids = resolution["payload"].get("resolution_evidence_event_ids") or [resolution["payload"]["resolution_evidence_event_id"]]
         covered = []
@@ -574,41 +635,20 @@ def _conflict_resolution_has_proof(resolution: Mapping[str, Any], conflict: Mapp
         for proof_id in ids:
             proof = by_id.get(proof_id, {})
             raw = proof.get("raw_payload") or {}
-            if (proof.get("event_type") != "adjust"
-                    or proof.get("source") not in {"trade_attribution", "wheel_linkage", "post_trade_combo_reconciliation"}
-                    or raw.get("attribution_origin") != "manual" or not raw.get("actor") or not raw.get("attribution_request_id")
-                    or not conflict["occurred_at_ms"] <= int(proof.get("event_time_ms") or 0) <= resolution["occurred_at_ms"]
-                    or _trade_account(proof) != conflict["account"]
-                    or not set(conflict["payload"].get("candidate_ids") or []) <= set(raw.get("attribution_candidate_ids") or [])):
+            opening = _conflict_resolution_proof_opening(proof, raw, resolution, conflict, by_id, openings)
+            if opening is None:
                 return False
-            matching = [by_id[key] for key, lot in openings.items() if lot == proof.get("target_lot_id")]
-            if len(matching) != 1 or _trade_account(matching[0]) != conflict["account"]:
-                return False
-            covered.append(execution_identity_from_input((matching[0].get("raw_payload") or {}).get("execution_input") or {}))
+            covered.append(execution_identity_from_input((opening.get("raw_payload") or {}).get("execution_input") or {}))
             manifest = raw.get("attribution_decision")
             if not manifest or decision is not None and decision != manifest:
                 return False
             decision = manifest
-            if (conflict["event_id"] not in manifest["conflict_event_ids"]
-                    or manifest["request_id"] != resolution["payload"]["request_id"]
-                    or manifest["actor"] != resolution["payload"]["actor"]
-                    or manifest["input_hash"] != resolution["payload"]["input_hash"]
-                    or manifest["branch_generations"].get(conflict["wheel_branch_id"])
-                    != resolution["payload"]["branch_generation_hash"]):
+            if not _conflict_resolution_manifest_matches(manifest, resolution, conflict):
                 return False
         if len(set(covered)) != len(covered) or set(covered) != set(conflict["payload"]["execution_keys"]):
             return False
-        if decision:
-            expected = {member["proof_event_id"] for member in decision["members"] if member["execution_key"] in covered}
-            if set(ids) != expected:
-                return False
-            accepted: set[str] = set()
-            current = lot_strategy_metadata_from_trade_events(events, accepted_proof_event_ids=accepted)
-            if not {member["proof_event_id"] for member in decision["members"]} <= accepted:
-                return False
-            for member in decision["members"]:
-                if any(current.get(member["lot_id"], {}).get(key) != value for key, value in member["after"].items()):
-                    return False
+        if decision and not _conflict_resolution_decision_replays(decision, ids, covered, events):
+            return False
     except (TypeError, ValueError, KeyError, AttributeError):
         return False
     return True
