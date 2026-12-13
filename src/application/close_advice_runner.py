@@ -1772,6 +1772,10 @@ def run_close_advice(
                 "message": str(exc),
             },
         )
+    # Refresh can receive evidence after the runner started. Validate close and
+    # roll advice against the same post-refresh time; explicit replay clocks stay fixed.
+    if now_utc is None:
+        decision_now = datetime.now(timezone.utc)
     quotes_by_symbol = {
         symbol: [quotes[key] for key in keys] for symbol, keys in quote_keys_by_symbol.items()
     }

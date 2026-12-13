@@ -13,6 +13,8 @@ from pathlib import Path
 import sys
 from types import MethodType
 
+import pytest
+
 from src.application import short_put_roll
 from src.application.close_advice_required_data import (
     PLAN_FILE_NAME,
@@ -54,6 +56,8 @@ def _run_close_advice(
     sealed_age_seconds=SEALED_AGE_SECONDS,
     refresh_fn=None,
     refresh_rows_age_seconds=0,
+    refresh_duration_seconds=0,
+    use_runner_clock=False,
 ):
     """Run the real sealed pipeline with put rows observed ``sealed_age_seconds`` ago."""
     from test_position_advice_service import config
@@ -64,6 +68,7 @@ def _run_close_advice(
     # Exercise quote age without also crossing a New York session date.
     scan_at = datetime.now(timezone.utc).replace(hour=15, minute=0, second=0, microsecond=0)
     evaluation_now = scan_at + timedelta(seconds=sealed_age_seconds)
+    refresh_completed_at = evaluation_now + timedelta(seconds=refresh_duration_seconds)
     now = scan_at
     old_expiry = provider.payload["expirations"][0]
     new_expiry = (now + timedelta(days=35)).date().isoformat()
@@ -94,7 +99,11 @@ def _run_close_advice(
     class EvidenceClock(datetime):
         @classmethod
         def now(cls, tz=None):
-            observed = scan_at if state["phase"] == "sealed" else evaluation_now
+            observed = {
+                "sealed": scan_at,
+                "evaluation": evaluation_now,
+                "refresh": refresh_completed_at,
+            }[state["phase"]]
             return observed.astimezone(tz) if tz is not None else observed.replace(tzinfo=None)
 
     # Keep post-snapshot rights/state receipts on the same clock as the rows.
@@ -102,13 +111,15 @@ def _run_close_advice(
     monkeypatch.setattr("src.application.roll_quote_refresh.datetime", EvidenceClock)
     monkeypatch.setattr("src.application.required_data_snapshot.datetime", EvidenceClock)
     monkeypatch.setattr("src.application.opend_symbol_outputs.datetime", EvidenceClock)
+    if use_runner_clock:
+        monkeypatch.setattr("src.application.close_advice_runner.datetime", EvidenceClock)
 
     def fetch(self, request, **kwargs):
         self.calls.append(("fetch", request))
         if state["phase"] == "sealed":
             received = scan_at
         else:
-            received = evaluation_now - timedelta(seconds=refresh_rows_age_seconds)
+            received = refresh_completed_at - timedelta(seconds=refresh_rows_age_seconds)
         rows = []
         for expiry in request.explicit_expirations:
             for strike in (100, 95):
@@ -182,6 +193,8 @@ def _run_close_advice(
         refresh_kwargs = (
             {} if refresh_fn is None else {"roll_quote_refresh_fn": refresh}
         )
+        state["phase"] = "evaluation"
+        clock_kwargs = {} if use_runner_clock else {"now_utc": evaluation_now}
         result = run_close_advice(
             config=cfg,
             context_path=output_dir / "state" / "option_positions_context.json",
@@ -194,7 +207,7 @@ def _run_close_advice(
             close_advice_required_data_plan=plan_path,
             account="sample",
             markets_to_run=["US"],
-            now_utc=evaluation_now,
+            **clock_kwargs,
             **refresh_kwargs,
         )
     assert forbidden_calls == []
@@ -271,6 +284,43 @@ def test_point_of_use_refresh_keeps_put_roll_deliverable(tmp_path, monkeypatch, 
     assert daily_brief_position_roll_identity(_view(row), account="sample", market="US") in (
         daily_brief_roll_notification_identities(brief, now_utc=send_at)
     )
+
+
+@pytest.mark.parametrize("refresh_duration_seconds", [0, 1], ids=["instant", "one-second"])
+def test_runner_clock_accepts_evidence_received_during_put_refresh(
+    tmp_path, monkeypatch, pipeline, refresh_duration_seconds,
+):
+    """The default runner clock must include time spent obtaining fresh evidence."""
+    from src.application.roll_quote_refresh import refresh_roll_quote_evidence
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("point-of-use clock regression attempted live I/O")
+
+    monkeypatch.setattr("socket.create_connection", forbidden)
+    monkeypatch.setattr("urllib.request.urlopen", forbidden)
+    monkeypatch.setattr("src.infrastructure.futu_gateway.build_ready_futu_quote_gateway", forbidden)
+    started_at, row, roll = _run_close_advice(
+        tmp_path, monkeypatch, pipeline,
+        refresh_fn=refresh_roll_quote_evidence,
+        refresh_duration_seconds=refresh_duration_seconds,
+        use_runner_clock=True,
+    )
+    completed_at = started_at + timedelta(seconds=refresh_duration_seconds)
+    evidence = roll["quote_evidence"]
+    assert evidence["source"] == "point_of_use_refresh"
+    assert evidence["status"] == "refreshed"
+    assert datetime.fromisoformat(evidence["observed_at_utc"]) == completed_at
+    assert datetime.fromisoformat(row["assessment_as_of_utc"]) == completed_at
+    assert datetime.fromisoformat(row["quote_rights_received_at_utc"]) == completed_at
+    assert (
+        roll["status"], roll["outcome"], len(roll.get("candidates") or []),
+        row["assessment_mode"], row["current_actionable"], row["evaluation_status"],
+    ) == ("success", "found", 2, "current", True, "priced"), {
+        "runner_started_at": started_at.isoformat(),
+        "refresh_completed_at": completed_at.isoformat(),
+        "roll_reasons": roll.get("reason_codes"),
+        "close_flags": row.get("data_quality_flags"),
+    }
 
 
 def test_refresh_with_stale_quotes_keeps_candidate_dropped(tmp_path, monkeypatch, pipeline):  # noqa: F811
