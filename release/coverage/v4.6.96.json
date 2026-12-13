@@ -1,0 +1,167 @@
+{
+  "schema_version": "release_delta_coverage.v2",
+  "target_version": "4.6.96",
+  "base": {
+    "tag": "v4.6.95",
+    "commit": "49e9ef4f40e2cbb954eb723699c868ad5fdbb321"
+  },
+  "reviewed_head": "9e95374e6782ab1051cf80e385bb667d0bcf0226",
+  "commits": [
+    {
+      "sha": "88bc021f79815b400e40746a92b4c38bbff40f40",
+      "subject": "fix(code-health): repair 560eef3d0cc51721 (#1454)"
+    },
+    {
+      "sha": "cd7a0e3f07a02f4b90c9c8e61cdb85b893303576",
+      "subject": "fix(code-health): repair d32079cb48aaef22 (#1448)"
+    },
+    {
+      "sha": "9952c8238bce761f4e2b2cfcff3c97080898c38e",
+      "subject": "fix(code-health): repair e153c79dbaab4ac7 (#1440)"
+    },
+    {
+      "sha": "1b672cc30dd4fc6f5c43d3a05a86435389e5d4f1",
+      "subject": "refactor(code-health): repair ef5df96187317c92 (#1456)"
+    },
+    {
+      "sha": "9d4cd9f54166bfc8d5b3b38c2d95bfd2e2e0b19e",
+      "subject": "fix(code-health): repair cd334d850acefbd7 (#1455)"
+    },
+    {
+      "sha": "edfc569d95a73676ca9221799d5a6f8d4a880491",
+      "subject": "fix(code-health): repair 62c93e45ec32c73a (#1447)"
+    },
+    {
+      "sha": "26308b6a7fbd0fdfb5b0b5653041483b3718f42f",
+      "subject": "refactor(code-health): repair 3a18e44400bc51ed (#1439)"
+    },
+    {
+      "sha": "f3a127df123332da6413f1597c542be9949df82f",
+      "subject": "fix(code-health): repair e8db10713d8b4afe (#1449)"
+    },
+    {
+      "sha": "266cc9db4740cbe41a25235a083a45dcb1cf75fb",
+      "subject": "refactor(code-health): repair e2b80c6a11ee78a0 (#1436)"
+    },
+    {
+      "sha": "107b6feb3e0153bf4c41c2c08aac8cf0e2ef54bf",
+      "subject": "ci: use download-artifact v7 in Guardrails (#1457)"
+    },
+    {
+      "sha": "9e95374e6782ab1051cf80e385bb667d0bcf0226",
+      "subject": "ci: use upload-artifact v7 for regression reports and runtime bundles (#1458)"
+    }
+  ],
+  "release_notes": [
+    {
+      "category": "Improvements",
+      "text": "拆分每日简报中待指派金额的校验、轮动策略有效事件的冲突处理和提款预留的资金流水匹配逻辑，补充回归测试。",
+      "commits": [
+        "1b672cc30dd4fc6f5c43d3a05a86435389e5d4f1",
+        "26308b6a7fbd0fdfb5b0b5653041483b3718f42f",
+        "266cc9db4740cbe41a25235a083a45dcb1cf75fb"
+      ]
+    },
+    {
+      "category": "Improvements",
+      "text": "Guardrails 使用 download-artifact v7 下载产物，回归报告和运行包使用 upload-artifact v7 上传。",
+      "commits": [
+        "107b6feb3e0153bf4c41c2c08aac8cf0e2ef54bf",
+        "9e95374e6782ab1051cf80e385bb667d0bcf0226"
+      ]
+    },
+    {
+      "category": "Bug Fixes",
+      "text": "平仓和移仓建议在行情刷新后使用同一时点校验数据，避免把刷新期间收到的行情误判为未来数据。显式指定的回放时间保持不变。",
+      "commits": [
+        "9d4cd9f54166bfc8d5b3b38c2d95bfd2e2e0b19e"
+      ]
+    },
+    {
+      "category": "Bug Fixes",
+      "text": "群查询机器人在模型返回后再次检查超时，并拒绝用只有日期的字段或快照接收时间代替最新成交时间。",
+      "commits": [
+        "9952c8238bce761f4e2b2cfcff3c97080898c38e",
+        "f3a127df123332da6413f1597c542be9949df82f"
+      ]
+    },
+    {
+      "category": "Bug Fixes",
+      "text": "代码审查队列刷新待审文件的工具证据，避免缺少证据的条目长期挡住后续候选。存储投影基准移除已退役的组合归属写入测量，保留历史组合平仓等检查。",
+      "commits": [
+        "88bc021f79815b400e40746a92b4c38bbff40f40",
+        "cd7a0e3f07a02f4b90c9c8e61cdb85b893303576",
+        "edfc569d95a73676ca9221799d5a6f8d4a880491"
+      ]
+    }
+  ],
+  "no_release_note": [],
+  "design_evidence": [
+    {
+      "commit": "88bc021f79815b400e40746a92b4c38bbff40f40",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1454"
+      ]
+    },
+    {
+      "commit": "cd7a0e3f07a02f4b90c9c8e61cdb85b893303576",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1448"
+      ]
+    },
+    {
+      "commit": "9952c8238bce761f4e2b2cfcff3c97080898c38e",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1440"
+      ]
+    },
+    {
+      "commit": "1b672cc30dd4fc6f5c43d3a05a86435389e5d4f1",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1456"
+      ]
+    },
+    {
+      "commit": "9d4cd9f54166bfc8d5b3b38c2d95bfd2e2e0b19e",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1455"
+      ]
+    },
+    {
+      "commit": "edfc569d95a73676ca9221799d5a6f8d4a880491",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1447"
+      ]
+    },
+    {
+      "commit": "26308b6a7fbd0fdfb5b0b5653041483b3718f42f",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1439"
+      ]
+    },
+    {
+      "commit": "f3a127df123332da6413f1597c542be9949df82f",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1449"
+      ]
+    },
+    {
+      "commit": "266cc9db4740cbe41a25235a083a45dcb1cf75fb",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1436"
+      ]
+    },
+    {
+      "commit": "107b6feb3e0153bf4c41c2c08aac8cf0e2ef54bf",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1457"
+      ]
+    },
+    {
+      "commit": "9e95374e6782ab1051cf80e385bb667d0bcf0226",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1458"
+      ]
+    }
+  ]
+}
