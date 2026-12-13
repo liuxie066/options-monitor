@@ -5,7 +5,7 @@
     "tag": "v4.6.95",
     "commit": "49e9ef4f40e2cbb954eb723699c868ad5fdbb321"
   },
-  "reviewed_head": "9e95374e6782ab1051cf80e385bb667d0bcf0226",
+  "reviewed_head": "b8032693c572cc5343f3dbe3e4f6d07651505e9d",
   "commits": [
     {
       "sha": "88bc021f79815b400e40746a92b4c38bbff40f40",
@@ -50,6 +50,10 @@
     {
       "sha": "9e95374e6782ab1051cf80e385bb667d0bcf0226",
       "subject": "ci: use upload-artifact v7 for regression reports and runtime bundles (#1458)"
+    },
+    {
+      "sha": "b8032693c572cc5343f3dbe3e4f6d07651505e9d",
+      "subject": "chore: release 4.6.96 (#1459)"
     }
   ],
   "release_notes": [
@@ -95,7 +99,12 @@
       ]
     }
   ],
-  "no_release_note": [],
+  "no_release_note": [
+    {
+      "commit": "b8032693c572cc5343f3dbe3e4f6d07651505e9d",
+      "reason": "PR #1459 仅更新本次发布的版本号、变更日志和覆盖清单，无新增业务改动。"
+    }
+  ],
   "design_evidence": [
     {
       "commit": "88bc021f79815b400e40746a92b4c38bbff40f40",
@@ -161,6 +170,12 @@
       "commit": "9e95374e6782ab1051cf80e385bb667d0bcf0226",
       "references": [
         "https://github.com/liuxie066/options-monitor/pull/1458"
+      ]
+    },
+    {
+      "commit": "b8032693c572cc5343f3dbe3e4f6d07651505e9d",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1459"
       ]
     }
   ]
