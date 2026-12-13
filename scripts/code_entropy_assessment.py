@@ -232,7 +232,6 @@ def assess(source, candidates, queue, decisions, ledger, config, invoke, *, sha,
                if decisions.get(row["key"], {}).get("reviewed_evidence") != row["evidence_digest"]
                or decisions.get(row["key"], {}).get("review_policy") != POLICY_VERSION
                or decisions.get(row["key"], {}).get("accepted_evidence") == row["evidence_digest"]]
-    pending = pending[:limit * 4 + 3]
     paths = sorted({row["path"] for row in pending})
     blocked = []
     if paths:
@@ -252,6 +251,9 @@ def assess(source, candidates, queue, decisions, ledger, config, invoke, *, sha,
             else:
                 queue.pop(key, None)
         pending = [queue[row["key"]] for row in pending if row["key"] in queue and row["key"] not in blocked]
+    # Bound review preparation only after refresh: missing proof must not occupy
+    # the window forever while objectively eligible candidates wait behind it.
+    pending = pending[:limit * 4 + 3]
     ready = [row for row in pending if decisions.get(row["key"], {}).get("accepted_evidence") == row["evidence_digest"]
              and decisions[row["key"]].get("reason")]
     max_accepts = max(0, 3 - len(ready))
