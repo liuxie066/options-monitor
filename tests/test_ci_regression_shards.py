@@ -291,7 +291,8 @@ def test_diagnostic_upload_is_separate_nonblocking_and_not_in_coverage_download(
     assert original["with"]["if-no-files-found"] == "error"
     assert "durations.json" not in original["with"]["path"]
     downloads = [s for s in workflow["jobs"]["guardrails"]["steps"] if s.get("uses", "").startswith("actions/download-artifact")]
-    assert all(s["with"]["pattern"].startswith("full-regression-") for s in downloads)
+    assert [s["uses"] for s in downloads] == ["actions/download-artifact@v7"]
+    assert downloads[0]["with"]["pattern"].startswith("full-regression-")
 
 
 def test_real_xdist_forwards_all_duration_phases_to_controller(tmp_path, monkeypatch):

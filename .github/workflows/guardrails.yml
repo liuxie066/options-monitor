@@ -300,7 +300,7 @@ jobs:
           ref: ${{ github.sha }}
       - name: Download regression receipts
         if: ${{ github.event_name == 'pull_request' || needs.plan.outputs.release_tag != '' }}
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v7
         with:
           pattern: full-regression-${{ github.run_id }}-${{ github.run_attempt }}-*
           path: ${{ runner.temp }}/regression-receipts
@@ -357,7 +357,7 @@ jobs:
 
       - name: Download qualified runtime artifacts
         if: ${{ needs.release.result == 'success' && needs.bundles.result == 'success' }}
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v7
         with:
           pattern: runtime-bundle-*
           path: runtime-bundles

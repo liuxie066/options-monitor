@@ -357,7 +357,7 @@ def test_runtime_appender_handles_build_failure_without_upload_and_preserves_tag
                                      'cancel-in-progress': 'false'}
     assert append['permissions'] == {'contents': 'write', 'actions': 'read'}
     steps = append['steps']
-    protected = [step for step in steps if step.get('uses') == 'actions/download-artifact@v4'
+    protected = [step for step in steps if step.get('uses') == 'actions/download-artifact@v7'
                  or '--bundle-dir runtime-bundles' in step.get('run', '') or 'gh release upload' in step.get('run', '')]
     assert len(protected) == 4
     assert all(step['if'] == "${{ needs.release.result == 'success' && needs.bundles.result == 'success' }}"
@@ -373,7 +373,7 @@ def test_core_publication_is_independent_and_explicitly_defers_runtime_bundles()
     core = jobs['release']
     assert 'needs' not in core
     steps = core['steps']
-    assert not any(s.get('uses') == 'actions/download-artifact@v4' for s in steps)
+    assert not any(s.get('uses', '').startswith('actions/download-artifact@') for s in steps)
     metadata = next(s for s in steps if s.get('name') == 'Validate release metadata')
     assert '--defer-runtime-bundles' in metadata['run']
     assert 'runtime_release.py prepare-notes' in metadata['run']
