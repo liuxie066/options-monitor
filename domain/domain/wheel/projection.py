@@ -617,17 +617,33 @@ def _conflict_resolution_has_proof(resolution: Mapping[str, Any], conflict: Mapp
 _WheelEventNormalizationMemo = dict[int, tuple[Mapping[str, Any], dict[str, Any] | None]]
 
 
-def effective_wheel_events(
+def _normalize_wheel_event_cached(
+    raw: Mapping[str, Any],
+    memo: _WheelEventNormalizationMemo | None,
+) -> dict[str, Any] | None:
+    cached = memo.get(id(raw)) if memo is not None else None
+    if cached is None:
+        try:
+            event = normalize_persisted_wheel_event(raw)
+        except (TypeError, ValueError):
+            event = None
+        if memo is not None:
+            # Keep the source alive for the lifetime of this read scope.
+            memo[id(raw)] = (raw, event)
+    else:
+        event = cached[1]
+    return event
+
+
+def _index_effective_wheel_events(
     wheel_events: Sequence[Mapping[str, Any]],
     *,
-    as_of_ms: int | None = None,
-    known_trade_event_ids: set[str] | None = None,
-    trade_events: Sequence[Mapping[str, Any]] = (),
-    conflict_statuses: dict[str, dict[str, Any]] | None = None,
-    _normalization_memo: _WheelEventNormalizationMemo | None = None,
-) -> tuple[list[dict[str, Any]], dict[tuple[str, str], set[str]]]:
+    as_of_ms: int | None,
+    normalization_memo: _WheelEventNormalizationMemo | None,
+    invalid_by_group: dict[tuple[str, str], set[str]],
+) -> dict[str, dict[str, Any]]:
+    """Index first-seen IDs, retaining the earliest recording of each payload."""
     events_by_id: dict[str, dict[str, Any]] = {}
-    invalid_by_group: dict[tuple[str, str], set[str]] = defaultdict(set)
     for raw in wheel_events:
         group = (
             str(raw.get("account") or "").strip().lower(),
@@ -637,17 +653,7 @@ def effective_wheel_events(
                 or ""
             ).strip(),
         )
-        cached = _normalization_memo.get(id(raw)) if _normalization_memo is not None else None
-        if cached is None:
-            try:
-                event = normalize_persisted_wheel_event(raw)
-            except (TypeError, ValueError):
-                event = None
-            if _normalization_memo is not None:
-                # Keep the source alive for the lifetime of this read scope.
-                _normalization_memo[id(raw)] = (raw, event)
-        else:
-            event = cached[1]
+        event = _normalize_wheel_event_cached(raw, normalization_memo)
         if event is None:
             if all(group):
                 invalid_by_group[group].add("invalid_wheel_event")
@@ -665,7 +671,14 @@ def effective_wheel_events(
             continue
         if previous is None or event["recorded_at_ms"] < previous["recorded_at_ms"]:
             events_by_id[event["event_id"]] = event
+    return events_by_id
 
+
+def _wheel_event_voids(
+    events_by_id: Mapping[str, dict[str, Any]],
+    invalid_by_group: dict[tuple[str, str], set[str]],
+) -> tuple[set[str], set[str]]:
+    """Collect valid void relations and diagnose invalid targets in their own group."""
     voided_ids: set[str] = set()
     valid_void_ids: set[str] = set()
     for event in events_by_id.values():
@@ -683,7 +696,19 @@ def effective_wheel_events(
             continue
         voided_ids.add(target_id)
         valid_void_ids.add(event["event_id"])
+    return voided_ids, valid_void_ids
 
+
+def _diagnose_wheel_attribution_conflicts(
+    events_by_id: Mapping[str, dict[str, Any]],
+    *,
+    as_of_ms: int | None,
+    known_trade_event_ids: set[str] | None,
+    trade_events: Sequence[Mapping[str, Any]],
+    conflict_statuses: dict[str, dict[str, Any]] | None,
+    invalid_by_group: dict[tuple[str, str], set[str]],
+) -> None:
+    """Recheck current proofs, then update conflict statuses and blocking errors."""
     trade_events = [row for row in trade_events if as_of_ms is None or int(row.get("event_time_ms") or 0) <= as_of_ms]
     conflicts = {event["event_id"]: event for event in events_by_id.values()
                  if event["event_type"] == "wheel_attribution_conflict"}
@@ -714,6 +739,32 @@ def effective_wheel_events(
             if invalid_resolutions[event_id]:
                 invalid_by_group[(event["account"], event["wheel_branch_id"])].add("invalid_attribution_conflict_resolution")
 
+
+def effective_wheel_events(
+    wheel_events: Sequence[Mapping[str, Any]],
+    *,
+    as_of_ms: int | None = None,
+    known_trade_event_ids: set[str] | None = None,
+    trade_events: Sequence[Mapping[str, Any]] = (),
+    conflict_statuses: dict[str, dict[str, Any]] | None = None,
+    _normalization_memo: _WheelEventNormalizationMemo | None = None,
+) -> tuple[list[dict[str, Any]], dict[tuple[str, str], set[str]]]:
+    invalid_by_group: dict[tuple[str, str], set[str]] = defaultdict(set)
+    events_by_id = _index_effective_wheel_events(
+        wheel_events,
+        as_of_ms=as_of_ms,
+        normalization_memo=_normalization_memo,
+        invalid_by_group=invalid_by_group,
+    )
+    voided_ids, valid_void_ids = _wheel_event_voids(events_by_id, invalid_by_group)
+    _diagnose_wheel_attribution_conflicts(
+        events_by_id,
+        as_of_ms=as_of_ms,
+        known_trade_event_ids=known_trade_event_ids,
+        trade_events=trade_events,
+        conflict_statuses=conflict_statuses,
+        invalid_by_group=invalid_by_group,
+    )
     return (
         [
             event
