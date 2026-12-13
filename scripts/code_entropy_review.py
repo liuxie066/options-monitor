@@ -649,7 +649,14 @@ def run_scan(state, mode, *, publish=False, coverage_manifest=None, timeout_seco
             coverage = coverage_evidence(coverage_manifest, sha)
             if coverage is not None:
                 write_json(output / "coverage-evidence.json", coverage)
-            tools, tool_findings, evidence = tool_runs(source, selected, execute)
+            # Queue refresh needs current tool evidence even outside the daily increment.
+            # Only the increment contributes scorecard metrics and new findings below.
+            tool_paths = set(selected)
+            auto_review = config.get("auto_review", {})
+            if publish and isinstance(auto_review, dict) and auto_review.get("enabled") is True:
+                queue = read_json(state / "review-queue.json", {})
+                tool_paths.update(row["path"] for row in queue.values())
+            tools, tool_findings, evidence = tool_runs(source, sorted(tool_paths), execute)
             if coverage is None and mode == "weekly" and tools.get("coverage", {}).get("available") is True:
                 record["stage"] = "coverage-workload"
                 write_json(output / "progress.json", record)
@@ -671,7 +678,7 @@ def run_scan(state, mode, *, publish=False, coverage_manifest=None, timeout_seco
             metrics, findings = scan.scan(source, selected, coverage,
                                            vulture_unused=evidence.get("vulture"),
                                            radon_complexity=evidence.get("radon"))
-            findings.extend(tool_findings)
+            findings.extend(row for row in tool_findings if row["path"] in selected)
             if mode == "daily" and cursor and selected:
                 previous = snapshot(cursor["sha"], "previous", scratch)
                 _, old_tool_findings, old_evidence = tool_runs(previous, selected, execute)

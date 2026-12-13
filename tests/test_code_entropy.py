@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import sys
 import sysconfig
+import tarfile
 import time
 
 import pytest
@@ -671,6 +672,90 @@ def test_tool_runs_parses_vulture_and_radon_evidence(tmp_path, monkeypatch):
     assert tools["coverage"]["available"] is True
     assert not findings
     assert any("--min-confidence" in argv for argv in seen)
+
+
+def test_daily_scan_refreshes_queued_radon_complexity_without_changed_files(tmp_path, monkeypatch):
+    from radon.complexity import cc_visit
+
+    source = tmp_path / "snapshot"
+    path = "src/application/route.py"
+    body = "def route(value):\n    return (lambda: " + " or ".join(
+        f"value == {index}" for index in range(13)) + ")()\n"
+    put(source, path, body)
+    block, = cc_visit(body)
+    assert block.complexity == 13
+    assert scan.complexity(ast.parse(body).body[0]) == 1
+    _, rows = scan.scan(source, [path], radon_complexity={path: {block.lineno: block.complexity}})
+    row, = [item for item in rows if item["rule"] == "complexity"]
+
+    # Start with the persisted remainder of an earlier radon-backed review.
+    state = tmp_path / "code-entropy-review"
+    state.mkdir()
+    (state / "mirror.git").mkdir()
+    baseline = put(state, "baseline.md", "fixture baseline version 1\n")
+    sha = "a" * 40
+    client = put(tmp_path, "reviewer", "fixture client; intercepted below\n")
+    review.write_json(state / "config.json", {
+        "repository": "fixture/repo", "remote": "https://example.invalid/fixture/repo.git",
+        "retention_cleanup_enabled": False,
+        "auto_review": {"enabled": True, "client": str(client), "max_candidates": 3},
+    })
+    review.write_json(state / "daily-cursor.json", {
+        "sha": sha, "baseline_digest": hashlib.sha256(baseline.read_bytes()).hexdigest(),
+    })
+    review.write_json(state / "review-queue.json", {row["key"]: row})
+    seen = []
+    actual_command = review.command
+    radon = [sys.executable, "-I", "-m", "radon"]
+
+    def command(argv, cwd, log, timeout, **options):
+        if argv[:len(radon)] == radon:
+            return actual_command(argv, cwd, log, timeout, **options)
+        if argv[0] == str(client):
+            packet = json.loads(options["input_text"])
+            batch = [item["candidate"] for item in packet["candidates"]]
+            seen.extend(item["key"] for item in batch)
+            text = json.dumps({"subtype": "success", "is_error": False, "structured_output": {
+                "reviews": [{"key": item["key"], "evidence_digest": item["evidence_digest"],
+                             "decision": "accept", "reason": "Separate the independent routing rules.",
+                             "proposal": "Extract the rules while preserving route behavior."} for item in batch],
+            }})
+        else:
+            assert argv[:3] == ["git", "-C", str(state / "mirror.git")], argv
+            operation = argv[3]
+            assert operation in {"fetch", "rev-parse", "archive", "merge-base", "diff"}, argv
+            text = sha if operation == "rev-parse" else ""
+            if operation == "archive":
+                with tarfile.open(argv[argv.index("--output") + 1], "w") as archive:
+                    archive.add(source / "src", arcname="src")
+        log.write_text(text)
+        log.with_suffix(".stderr").write_text("")
+        return {"command": argv, "exit_code": 0, "output": log.name,
+                "stderr": log.with_suffix(".stderr").name}
+
+    monkeypatch.setattr(review, "command", command)
+    monkeypatch.setattr(review, "tool_command", lambda name: radon if name == "radon" else None)
+    monkeypatch.setattr(review, "space_free_temporary_directory",
+                        lambda: review.tempfile.TemporaryDirectory(dir=tmp_path))
+    # Exercise real assessment/persistence without any issue delivery.
+    monkeypatch.setattr(review, "deliver", lambda *args: [])
+    with review.run_lock(state):
+        result = review.run_scan(state, "daily", publish=True, timeout_seconds=30)
+
+    assert result["status"] == "complete", result["gaps"]
+    assert result["main_sha"] == sha
+    assert result["selected_files"] == [] and result["metrics"]["files"] == 0
+    assert review.read_json(state / "runs" / result["run_id"] / "candidates.json") == []
+    persisted = review.read_json(state / "review-queue.json")
+    assert row["key"] in persisted, (
+        f"Unchanged radon complexity=13 candidate was removed: queue={persisted}, "
+        f"model_calls={seen}, assessment={result['auto_review']}"
+    )
+    assert seen == [row["key"]]
+    assert result["auto_review"]["reviewed"] == 1
+    reviewed = review.read_json(state / "runs" / result["run_id"] / "reviewed-candidates.json")
+    assert [item["key"] for item in reviewed] == [row["key"]]
+    assert reviewed[0]["tool"] == "radon" and reviewed[0]["facts"]["complexity"] == 13
 
 
 def test_self_coverage_builds_disposable_environment_and_removes_build_artifacts(tmp_path, monkeypatch):
