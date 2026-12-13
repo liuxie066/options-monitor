@@ -120,11 +120,18 @@ def _finite_or_none(value: Any) -> float | None:
     return parsed if math.isfinite(parsed) else None
 
 
-_PRICE_TIME_SENTINELS = {"", "N/A", "NA", "NONE", "NAN", "UNKNOWN", "NULL", "-"}
-
-
 def _price_time_present(value: Any) -> bool:
-    return str(value or "").strip().upper() not in _PRICE_TIME_SENTINELS
+    """Require a parseable trade clock, matching render._price_time.
+
+    OpenD market-local times need a clock component; a date alone cannot
+    timestamp a last trade.  Snapshot receipt time cannot fill that gap.
+    """
+    text = str(value or "").strip()
+    try:
+        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return False
+    return parsed.tzinfo is not None or ":" in text
 
 
 def _has_displayable_price(quote: dict[str, Any]) -> bool:
