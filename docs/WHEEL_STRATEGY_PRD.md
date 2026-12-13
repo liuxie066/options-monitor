@@ -1074,6 +1074,14 @@ cancel 都在事务内重读全部 reservation，并校验 capacity hash、curre
 继续使用现有账户+标的股票覆盖池。候选推荐本身只在冻结快照内分配展示额度，不形成持久 broker 或
 ledger 预留；只有显式 intent 才持久预留相应股票或现金。
 
+Call 确认时的股票复验继续由 `domain/domain/risk_capacity.py::revalidate_opening_share_coverage`
+在调用方当前事务内执行。模块内私有 helper 分别负责嵌套/扁平字段兼容读取、Short Call 锁股累计、
+active Wheel 预留累计、旧事实基数回推和结果组装。执行顺序保持为事实资格、锁股依据、Wheel 预留、
+eligible 基数；首个失败 reason 和既有异常传播规则不变。嵌套身份字段仅在 `None` 或空字符串时回退；
+旧事实缺少 `shares_eligible` 或该字段为 `None` 时，以旧可用量加旧锁股和旧预留回推，返回字典保留该字段原状。
+可用股数仍为 `max(0, eligible - locked - reserved)`；仅锁股或预留变化时，才以旧身份、标准化账户/
+标的及当前 eligible/锁股/预留生成新身份 hash。输入不变、完整返回字段和事务边界由既有刻画及相邻测试核验。
+
 新双向 run 只产一份 sealed `wheel_candidate_snapshot.v3.json`，schema 为
 `wheel_candidate_snapshot.v3`。其 `scope_results` 数据 scope 以 `(symbol, direction)` 唯一，branch
 batch/claim 以 `(wheel_branch_id, direction)` 唯一，并绑定 projection、policy、required-data、capacity
