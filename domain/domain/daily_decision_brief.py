@@ -839,55 +839,7 @@ def _normalize_daily_brief_funds(value: Any) -> dict[str, Any]:
         "reason": str(funds.get("reason") or ("ok" if available else "unavailable")).strip(),
     }
     if funds.get("assignment_pending") is not None:
-        pending = _mapping(funds["assignment_pending"], field="funds.assignment_pending")
-        status = str(pending.get("status") or "").strip()
-        if status not in {"none", "matched", "unmatched", "verified_mmf"}:
-            raise ValueError("funds.assignment_pending has invalid status")
-        normalized_pending = {
-            "status": status,
-            "reason": str(pending.get("reason") or "").strip(),
-            "currency": _upper(pending.get("currency")),
-        }
-        for key in ("pending_amount", "adjustment"):
-            raw = pending.get(key)
-            if raw is None:
-                normalized_pending[key] = None
-            else:
-                if isinstance(raw, bool):
-                    raise ValueError(f"funds.assignment_pending.{key} must be finite")
-                try:
-                    amount = float(raw)
-                except (TypeError, ValueError, OverflowError) as exc:
-                    raise ValueError(f"funds.assignment_pending.{key} must be finite") from exc
-                if not math.isfinite(amount) or amount < 0:
-                    raise ValueError(f"funds.assignment_pending.{key} must be nonnegative and finite")
-                normalized_pending[key] = amount
-        if isinstance(pending.get("items"), list):
-            normalized_pending["items"] = []
-            for index, item in enumerate(pending["items"]):
-                item = _mapping(item, field=f"funds.assignment_pending.items[{index}]")
-                item_status = str(item.get("status") or "").strip()
-                if item_status not in {"none", "matched", "unmatched"}:
-                    raise ValueError("funds.assignment_pending.items has invalid status")
-                normalized_item = {"status": item_status,
-                                   "reason": str(item.get("reason") or "").strip(),
-                                   "currency": _upper(item.get("currency"))}
-                for key in ("pending_amount", "adjustment"):
-                    raw = item.get(key)
-                    if raw is None:
-                        normalized_item[key] = None
-                    else:
-                        if isinstance(raw, bool):
-                            raise ValueError(f"funds.assignment_pending.items[{index}].{key} must be finite")
-                        try:
-                            amount = float(raw)
-                        except (TypeError, ValueError, OverflowError) as exc:
-                            raise ValueError(f"funds.assignment_pending.items[{index}].{key} must be finite") from exc
-                        if not math.isfinite(amount) or amount < 0:
-                            raise ValueError(f"funds.assignment_pending.items[{index}].{key} must be nonnegative and finite")
-                        normalized_item[key] = amount
-                normalized_pending["items"].append(normalized_item)
-        out["assignment_pending"] = normalized_pending
+        out["assignment_pending"] = _normalize_assignment_pending(funds["assignment_pending"])
     if "cash_secured_unavailable_by_symbol" in funds:
         out["cash_secured_unavailable_by_symbol"] = {
             str(symbol): str(reason or "").strip()
@@ -942,6 +894,54 @@ def _normalize_daily_brief_funds(value: Any) -> dict[str, Any]:
                     for key in ("source", "quote_at_utc", "quality", "reason")
                 }
     return out
+
+
+def _normalize_assignment_pending_amount(value: Any, *, field: str) -> float | None:
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        raise ValueError(f"{field} must be finite")
+    try:
+        amount = float(value)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError(f"{field} must be finite") from exc
+    if not math.isfinite(amount) or amount < 0:
+        raise ValueError(f"{field} must be nonnegative and finite")
+    return amount
+
+
+def _normalize_assignment_pending(value: Any) -> dict[str, Any]:
+    pending = _mapping(value, field="funds.assignment_pending")
+    status = str(pending.get("status") or "").strip()
+    if status not in {"none", "matched", "unmatched", "verified_mmf"}:
+        raise ValueError("funds.assignment_pending has invalid status")
+    normalized_pending = {
+        "status": status,
+        "reason": str(pending.get("reason") or "").strip(),
+        "currency": _upper(pending.get("currency")),
+    }
+    for key in ("pending_amount", "adjustment"):
+        normalized_pending[key] = _normalize_assignment_pending_amount(
+            pending.get(key), field=f"funds.assignment_pending.{key}",
+        )
+    if isinstance(pending.get("items"), list):
+        normalized_pending["items"] = []
+        for index, item in enumerate(pending["items"]):
+            item = _mapping(item, field=f"funds.assignment_pending.items[{index}]")
+            item_status = str(item.get("status") or "").strip()
+            if item_status not in {"none", "matched", "unmatched"}:
+                raise ValueError("funds.assignment_pending.items has invalid status")
+            normalized_item = {
+                "status": item_status,
+                "reason": str(item.get("reason") or "").strip(),
+                "currency": _upper(item.get("currency")),
+            }
+            for key in ("pending_amount", "adjustment"):
+                normalized_item[key] = _normalize_assignment_pending_amount(
+                    item.get(key), field=f"funds.assignment_pending.items[{index}].{key}",
+                )
+            normalized_pending["items"].append(normalized_item)
+    return normalized_pending
 
 
 def _normalize_currency_amounts(value: Any, *, field: str) -> dict[str, float]:
