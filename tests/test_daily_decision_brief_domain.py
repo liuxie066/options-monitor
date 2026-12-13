@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from copy import deepcopy
 from datetime import datetime, timezone
+from decimal import Decimal
 import hashlib
 import json
 import os
@@ -696,6 +697,326 @@ def test_old_brief_without_additive_fields_remains_readable() -> None:
     }
     assert normalized["candidate_index"][0]["identity"] == "candidate:v1:lx:US:NVDA:sell_put"
     assert normalized["candidate_index"][0]["contract_count"] == 1
+
+
+@pytest.fixture(params=[normalize_daily_decision_brief, normalize_persisted_daily_decision_brief],
+                ids=["current", "persisted"])
+def funds_normalizer(request):
+    return request.param
+
+
+def _characterized_funds(**fields) -> dict:
+    return {
+        "as_of_utc": "",
+        "cash_total_by_currency": {},
+        "option_opening_available_by_currency": {},
+        "available": False,
+        "reason": "unavailable",
+        **fields,
+    }
+
+
+def _assert_funds_characterization(normalize, fields: dict, expected_funds: dict) -> None:
+    payload = {**_brief(revision=0), **deepcopy(fields)}
+    original = deepcopy(payload)
+    expected = {
+        **_brief(revision=0),
+        "brief_id": "daily-brief-ec8386876fb6e20d4972d3a2",
+        "candidate_index": [],
+        "funds": expected_funds,
+    }
+    actual = normalize(payload)
+    assert actual == expected
+    # Also distinguish float conversion and signed zero from equal int values.
+    assert json.dumps(actual, sort_keys=True, allow_nan=False) == json.dumps(
+        expected, sort_keys=True, allow_nan=False
+    )
+    assert payload == original
+
+
+@pytest.mark.parametrize(("fields", "expected"), [
+    pytest.param({}, _characterized_funds(reason="not_recorded"), id="absent"),
+    pytest.param({"funds": None}, _characterized_funds(reason="not_recorded"), id="null"),
+    pytest.param({"funds": {}}, _characterized_funds(), id="empty-object"),
+    pytest.param({"funds": {"assignment_pending": None}}, _characterized_funds(), id="null-pending"),
+    pytest.param({"funds": {"available": "false", "reason": 0}},
+                 _characterized_funds(available=True, reason="ok"), id="truthy-available"),
+    pytest.param({"funds": {"available": [], "reason": "  "}},
+                 _characterized_funds(reason=""), id="blank-reason"),
+    pytest.param({"funds": {
+        "cash_total_by_currency": None, "option_opening_available_by_currency": None,
+        "cash_secured_unavailable_by_symbol": None, "cash_secured_unavailable_by_ccy": None,
+        "cash_secured_pending_by_symbol_by_ccy": None, "fx_pairs": None,
+        "cash_total_cny_unavailable_reason": None, "option_opening_cny_unavailable_reason": False,
+        "fx_snapshot_sha256": 0,
+    }}, _characterized_funds(
+        cash_secured_unavailable_by_symbol={}, cash_secured_unavailable_by_ccy={},
+        cash_secured_pending_by_symbol_by_ccy={}, fx_pairs={},
+        cash_total_cny_unavailable_reason="", option_opening_cny_unavailable_reason="",
+        fx_snapshot_sha256="",
+    ), id="explicit-null-maps-and-falsy-text"),
+])
+def test_funds_characterization_defaults(funds_normalizer, fields, expected) -> None:
+    _assert_funds_characterization(funds_normalizer, fields, expected)
+
+
+def test_funds_characterization_complete_output(funds_normalizer) -> None:
+    funds = {
+        "as_of_utc": " 2026-07-20T21:39:30+08:00 ", "available": 1, "reason": " ok ",
+        "cash_total_by_currency": {" usd ": "12.5", "hkd": -3, "USD": "15.5"},
+        "option_opening_available_by_currency": {" hkd ": "-4.25", "USD": 0},
+        "assignment_pending": {
+            "status": " verified_mmf ", "reason": " reconciled ", "currency": " usd ",
+            "pending_amount": "12.5", "adjustment": 0, "ignored": True,
+            "items": [
+                {"status": " none ", "reason": None, "currency": " hkd ", "pending_amount": None},
+                {"status": "matched", "reason": " settled ", "currency": " usd ",
+                 "pending_amount": 2, "adjustment": "1.25", "ignored": True},
+                {"status": "unmatched", "pending_amount": "0", "adjustment": "-0.0"},
+            ],
+        },
+        "cash_secured_unavailable_by_symbol": {" PDD ": " missing ", 7: None},
+        "cash_secured_unavailable_by_ccy": {" usd ": [" PDD ", 7, None]},
+        "cash_secured_pending_by_symbol_by_ccy": {" PDD ": {" usd ": "-1.25"}, 7: None},
+        "cash_total_cny": "100.5", "cash_secured_total_cny": None, "option_opening_available_cny": -5,
+        "cash_total_reliable": True, "option_opening_reliable": False,
+        "cash_total_cny_unavailable_reason": " stale ", "option_opening_cny_unavailable_reason": 7,
+        "fx_snapshot_sha256": " snapshot ",
+        "fx_pairs": {
+            "USDCNY": {"source": " batch ", "quote_at_utc": " not-a-date ",
+                       "quality": " verified ", "reason": None, "rate": "ignored"},
+            "HKDCNY": None, "EURCNY": [], "usdcny": [],
+        },
+        "ignored": "discarded",
+    }
+    expected = _characterized_funds(
+        as_of_utc="2026-07-20T13:39:30+00:00", available=True, reason="ok",
+        cash_total_by_currency={"HKD": -3.0, "USD": 15.5},
+        option_opening_available_by_currency={"HKD": -4.25, "USD": 0.0},
+        assignment_pending={
+            "status": "verified_mmf", "reason": "reconciled", "currency": "USD",
+            "pending_amount": 12.5, "adjustment": 0.0,
+            "items": [
+                {"status": "none", "reason": "", "currency": "HKD", "pending_amount": None, "adjustment": None},
+                {"status": "matched", "reason": "settled", "currency": "USD", "pending_amount": 2.0,
+                 "adjustment": 1.25},
+                {"status": "unmatched", "reason": "", "currency": "", "pending_amount": 0.0, "adjustment": -0.0},
+            ],
+        },
+        cash_secured_unavailable_by_symbol={" PDD ": "missing", "7": ""},
+        cash_secured_unavailable_by_ccy={" usd ": [" PDD ", "7", "None"]},
+        cash_secured_pending_by_symbol_by_ccy={" PDD ": {"USD": -1.25}, "7": {}},
+        cash_total_cny=100.5, cash_secured_total_cny=None, option_opening_available_cny=-5.0,
+        cash_total_reliable=True, option_opening_reliable=False,
+        cash_total_cny_unavailable_reason="stale", option_opening_cny_unavailable_reason="7",
+        fx_snapshot_sha256="snapshot",
+        fx_pairs={
+            "USDCNY": {"source": "batch", "quote_at_utc": "not-a-date", "quality": "verified", "reason": ""},
+            "HKDCNY": {"source": "", "quote_at_utc": "", "quality": "", "reason": ""},
+        },
+    )
+    _assert_funds_characterization(funds_normalizer, {"funds": funds}, expected)
+
+
+@pytest.mark.parametrize("status", ["none", "matched", "unmatched", "verified_mmf"])
+def test_funds_characterization_summary_status(funds_normalizer, status) -> None:
+    _assert_funds_characterization(
+        funds_normalizer, {"funds": {"assignment_pending": {"status": f" {status} ", "items": []}}},
+        _characterized_funds(assignment_pending={
+            "status": status, "reason": "", "currency": "", "pending_amount": None, "adjustment": None, "items": [],
+        }),
+    )
+
+
+@pytest.mark.parametrize("items", [None, (), ({"status": "invalid"},), {}, "invalid", 1, False])
+def test_funds_characterization_nonlist_items_are_omitted(funds_normalizer, items) -> None:
+    _assert_funds_characterization(
+        funds_normalizer, {"funds": {"assignment_pending": {"status": "none", "items": items}}},
+        _characterized_funds(assignment_pending={
+            "status": "none", "reason": "", "currency": "", "pending_amount": None, "adjustment": None,
+        }),
+    )
+
+
+@pytest.mark.parametrize("location", ["summary", "item"])
+@pytest.mark.parametrize("key", ["pending_amount", "adjustment"])
+@pytest.mark.parametrize(("raw", "amount"), [
+    pytest.param(None, None, id="null"), pytest.param(0, 0.0, id="zero"),
+    pytest.param("-0.0", -0.0, id="negative-zero"), pytest.param(12, 12.0, id="integer"),
+    pytest.param(" 1.25e2 ", 125.0, id="numeric-string"),
+    pytest.param(Decimal("0.125"), 0.125, id="decimal"), pytest.param(1e308, 1e308, id="large-finite"),
+])
+def test_funds_characterization_valid_pending_amount(funds_normalizer, location, key, raw, amount) -> None:
+    pending = {"status": "matched", key: raw}
+    expected = {"status": "matched", "reason": "", "currency": "", "pending_amount": None, "adjustment": None,
+                key: amount}
+    if location == "item":
+        pending = {"status": "none", "items": [pending]}
+        expected = {"status": "none", "reason": "", "currency": "", "pending_amount": None, "adjustment": None,
+                    "items": [expected]}
+    _assert_funds_characterization(funds_normalizer, {"funds": {"assignment_pending": pending}},
+                                 _characterized_funds(assignment_pending=expected))
+
+
+@pytest.mark.parametrize("location", ["summary", "item"])
+@pytest.mark.parametrize("key", ["pending_amount", "adjustment"])
+@pytest.mark.parametrize(("raw", "message", "cause_type"), [
+    pytest.param(True, "must be finite", type(None), id="true"),
+    pytest.param(False, "must be finite", type(None), id="false"),
+    pytest.param("bad", "must be finite", ValueError, id="invalid-string"),
+    pytest.param([], "must be finite", TypeError, id="invalid-type"),
+    pytest.param(10 ** 400, "must be finite", OverflowError, id="overflow"),
+    pytest.param(float("nan"), "must be nonnegative and finite", type(None), id="nan"),
+    pytest.param(float("inf"), "must be nonnegative and finite", type(None), id="infinity"),
+    pytest.param("-inf", "must be nonnegative and finite", type(None), id="negative-infinity-string"),
+    pytest.param(-1, "must be nonnegative and finite", type(None), id="negative"),
+])
+def test_funds_characterization_invalid_pending_amount(funds_normalizer, location, key, raw, message, cause_type):
+    pending = {"status": "matched", key: raw}
+    path = "funds.assignment_pending"
+    if location == "item":
+        pending = {"status": "none", "items": [{"status": "none"}, pending]}
+        path += ".items[1]"
+    with pytest.raises(ValueError) as caught:
+        funds_normalizer({**_brief(revision=0), "funds": {"assignment_pending": pending}})
+    assert type(caught.value) is ValueError
+    assert str(caught.value) == f"{path}.{key} {message}"
+    assert type(caught.value.__cause__) is cause_type
+
+
+@pytest.mark.parametrize(("funds", "message"), [
+    pytest.param([], "funds must be an object", id="funds-object"),
+    pytest.param({"as_of_utc": "bad"}, "invalid ISO datetime: bad", id="timestamp"),
+    pytest.param({"cash_total_by_currency": []}, "funds.cash_total_by_currency must be an object", id="cash-map"),
+    pytest.param({"option_opening_available_by_currency": {"": 1}},
+                 "funds.option_opening_available_by_currency contains an invalid currency or amount", id="empty-currency"),
+    pytest.param({"cash_total_by_currency": {"usd": True}},
+                 "funds.cash_total_by_currency contains an invalid currency or amount", id="boolean-cash"),
+    pytest.param({"cash_total_by_currency": {"usd": "bad"}},
+                 "funds.cash_total_by_currency.USD must be a finite number", id="invalid-cash"),
+    pytest.param({"option_opening_available_by_currency": {"usd": float("inf")}},
+                 "funds.option_opening_available_by_currency.USD must be a finite number", id="infinite-available"),
+    pytest.param({"assignment_pending": []}, "funds.assignment_pending must be an object", id="pending-object"),
+    pytest.param({"assignment_pending": {}}, "funds.assignment_pending has invalid status", id="missing-status"),
+    pytest.param({"assignment_pending": {"status": "MATCHED"}},
+                 "funds.assignment_pending has invalid status", id="case-sensitive-summary-status"),
+    pytest.param({"assignment_pending": {"status": "none", "items": [None]}},
+                 "funds.assignment_pending.items has invalid status", id="null-item-status"),
+    pytest.param({"assignment_pending": {"status": "none", "items": [{"status": "verified_mmf"}]}},
+                 "funds.assignment_pending.items has invalid status", id="summary-only-status"),
+    pytest.param({"assignment_pending": {"status": "none", "items": [{"status": "MATCHED"}]}},
+                 "funds.assignment_pending.items has invalid status", id="case-sensitive-item-status"),
+    pytest.param({"assignment_pending": {"status": "none", "items": [{"status": "none"}, []]}},
+                 "funds.assignment_pending.items[1] must be an object", id="indexed-item-object"),
+    pytest.param({"cash_secured_unavailable_by_symbol": []},
+                 "funds.cash_secured_unavailable_by_symbol must be an object", id="unavailable-symbol-map"),
+    pytest.param({"cash_secured_unavailable_by_ccy": []},
+                 "funds.cash_secured_unavailable_by_ccy must be an object", id="unavailable-currency-map"),
+    pytest.param({"cash_secured_unavailable_by_ccy": {"USD": ()}},
+                 "funds.cash_secured_unavailable_by_ccy symbols must be a list", id="symbols-list"),
+    pytest.param({"cash_secured_pending_by_symbol_by_ccy": []},
+                 "funds.cash_secured_pending_by_symbol_by_ccy must be an object", id="secured-symbol-map"),
+    pytest.param({"cash_secured_pending_by_symbol_by_ccy": {"PDD": []}},
+                 "funds.cash_secured_pending_by_symbol_by_ccy.amounts must be an object", id="secured-amount-map"),
+    pytest.param({"cash_secured_pending_by_symbol_by_ccy": {"PDD": {"usd": float("nan")}}},
+                 "funds.cash_secured_pending_by_symbol_by_ccy.amounts.USD must be a finite number", id="secured-nan"),
+    pytest.param({"fx_pairs": []}, "funds.fx_pairs must be an object", id="fx-map"),
+    pytest.param({"fx_pairs": {"USDCNY": []}}, "funds.fx_pairs.USDCNY must be an object", id="usd-fx-row"),
+    pytest.param({"fx_pairs": {"HKDCNY": []}}, "funds.fx_pairs.HKDCNY must be an object", id="hkd-fx-row"),
+])
+def test_funds_characterization_invalid_structure(funds_normalizer, funds, message) -> None:
+    with pytest.raises(ValueError) as caught:
+        funds_normalizer({**_brief(revision=0), "funds": funds})
+    assert type(caught.value) is ValueError
+    assert str(caught.value) == message
+
+
+@pytest.mark.parametrize(("raw", "amount"), [
+    pytest.param(None, None, id="null"), pytest.param("-12.5", -12.5, id="negative-string"),
+    pytest.param(0, 0.0, id="zero"), pytest.param(Decimal("1.25"), 1.25, id="decimal"),
+    pytest.param(float("nan"), None, id="nan"), pytest.param(float("inf"), None, id="infinity"),
+    pytest.param("-inf", None, id="negative-infinity-string"), pytest.param("NaN", None, id="nan-string"),
+])
+def test_funds_characterization_cny_conversion_and_cleanup(funds_normalizer, raw, amount) -> None:
+    keys = ("cash_total_cny", "cash_secured_total_cny", "option_opening_available_cny")
+    _assert_funds_characterization(funds_normalizer, {"funds": dict.fromkeys(keys, raw)},
+                                 _characterized_funds(**dict.fromkeys(keys, amount)))
+
+
+@pytest.mark.parametrize("key", ["cash_total_cny", "cash_secured_total_cny", "option_opening_available_cny"])
+@pytest.mark.parametrize(("raw", "error_type", "cause_type"), [
+    pytest.param(True, ValueError, type(None), id="true"),
+    pytest.param(False, ValueError, type(None), id="false"),
+    pytest.param("bad", ValueError, type(None), id="invalid-string"),
+    pytest.param([], ValueError, type(None), id="invalid-type"),
+    pytest.param(10 ** 400, OverflowError, type(None), id="uncaught-overflow"),
+])
+def test_funds_characterization_cny_error_contract(funds_normalizer, key, raw, error_type, cause_type) -> None:
+    with pytest.raises(error_type) as caught:
+        funds_normalizer({**_brief(revision=0), "funds": {key: raw}})
+    assert type(caught.value) is error_type
+    assert str(caught.value) == (
+        "int too large to convert to float" if error_type is OverflowError else f"funds.{key} must be a number"
+    )
+    assert type(caught.value.__cause__) is cause_type
+
+
+@pytest.mark.parametrize("key", ["cash_total_reliable", "option_opening_reliable"])
+@pytest.mark.parametrize("raw", [None, 0, 1, "true"])
+def test_funds_characterization_reliability_requires_bool(funds_normalizer, key, raw) -> None:
+    with pytest.raises(ValueError) as caught:
+        funds_normalizer({**_brief(revision=0), "funds": {key: raw}})
+    assert type(caught.value) is ValueError
+    assert str(caught.value) == f"funds.{key} must be a boolean"
+
+
+@pytest.mark.parametrize(("funds", "message"), [
+    pytest.param({"as_of_utc": "bad", "cash_total_by_currency": []},
+                 "invalid ISO datetime: bad", id="timestamp-before-cash"),
+    pytest.param({"cash_total_by_currency": [], "option_opening_available_by_currency": []},
+                 "funds.cash_total_by_currency must be an object", id="cash-before-available"),
+    pytest.param({"option_opening_available_by_currency": [], "assignment_pending": {}},
+                 "funds.option_opening_available_by_currency must be an object", id="available-before-pending"),
+    pytest.param({"assignment_pending": {"status": "bad", "pending_amount": True}},
+                 "funds.assignment_pending has invalid status", id="status-before-summary-amount"),
+    pytest.param({"assignment_pending": {"status": "none", "pending_amount": True, "adjustment": True}},
+                 "funds.assignment_pending.pending_amount must be finite", id="summary-amount-before-adjustment"),
+    pytest.param({"assignment_pending": {"status": "none", "adjustment": True, "items": [[]]}},
+                 "funds.assignment_pending.adjustment must be finite", id="summary-before-items"),
+    pytest.param({"assignment_pending": {"status": "none", "items": [{"status": "bad", "pending_amount": True}]}},
+                 "funds.assignment_pending.items has invalid status", id="item-status-before-amount"),
+    pytest.param({"assignment_pending": {"status": "none", "items": [
+        {"status": "none", "pending_amount": True, "adjustment": True}]}},
+        "funds.assignment_pending.items[0].pending_amount must be finite", id="item-amount-before-adjustment"),
+    pytest.param({"assignment_pending": {"status": "none", "items": [
+        {"status": "none", "adjustment": True}, {"status": "bad"}]}},
+        "funds.assignment_pending.items[0].adjustment must be finite", id="item-list-order"),
+    pytest.param({"assignment_pending": {}, "cash_secured_unavailable_by_symbol": []},
+                 "funds.assignment_pending has invalid status", id="pending-before-secured"),
+    pytest.param({"cash_secured_unavailable_by_symbol": [], "cash_secured_unavailable_by_ccy": []},
+                 "funds.cash_secured_unavailable_by_symbol must be an object", id="symbol-before-currency"),
+    pytest.param({"cash_secured_unavailable_by_ccy": [], "cash_secured_pending_by_symbol_by_ccy": []},
+                 "funds.cash_secured_unavailable_by_ccy must be an object", id="unavailable-before-pending-secured"),
+    pytest.param({"cash_secured_pending_by_symbol_by_ccy": [], "cash_total_cny": True},
+                 "funds.cash_secured_pending_by_symbol_by_ccy must be an object", id="secured-before-cny"),
+    pytest.param({"cash_total_cny": True, "cash_secured_total_cny": True},
+                 "funds.cash_total_cny must be a number", id="cash-before-secured-cny"),
+    pytest.param({"cash_secured_total_cny": True, "option_opening_available_cny": True},
+                 "funds.cash_secured_total_cny must be a number", id="secured-before-opening-cny"),
+    pytest.param({"option_opening_available_cny": True, "cash_total_reliable": None},
+                 "funds.option_opening_available_cny must be a number", id="cny-before-reliability"),
+    pytest.param({"cash_total_reliable": None, "option_opening_reliable": None},
+                 "funds.cash_total_reliable must be a boolean", id="cash-before-opening-reliability"),
+    pytest.param({"option_opening_reliable": None, "fx_pairs": []},
+                 "funds.option_opening_reliable must be a boolean", id="reliability-before-fx"),
+    pytest.param({"fx_pairs": {"HKDCNY": [], "USDCNY": []}},
+                 "funds.fx_pairs.USDCNY must be an object", id="usd-before-hkd-regardless-of-input-order"),
+])
+def test_funds_characterization_validation_order(funds_normalizer, funds, message) -> None:
+    with pytest.raises(ValueError) as caught:
+        funds_normalizer({**_brief(revision=0), "funds": funds})
+    assert type(caught.value) is ValueError
+    assert str(caught.value) == message
 
 
 def test_effective_actionability_downgrades_expired_live_brief() -> None:
