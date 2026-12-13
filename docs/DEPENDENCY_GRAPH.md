@@ -13,7 +13,7 @@ Limitations: this captures Python import edges only. It does not see dynamic imp
 ## Summary
 
 - Python files scanned: 1605 (`src`: 634, `domain`: 106, `scripts`: 38, `tests`: 827)
-- Internal import edges: 14377 total, 4652 production/script edges excluding tests
+- Internal import edges: 14375 total, 4650 production/script edges excluding tests
 - Parse errors: 0
 - Boundary guard status: **PASS**
 - Production module cycles: 0
@@ -43,7 +43,7 @@ flowchart LR
   interfaces -->|4| domain
   interfaces -->|6| infrastructure
   scripts -->|105| application
-  scripts -->|7| domain
+  scripts -->|5| domain
   scripts -->|11| infrastructure
   scripts -->|2| interfaces
   scripts -->|2| tests
@@ -70,9 +70,9 @@ flowchart LR
 | infrastructure | application | 48 |
 | scripts | infrastructure | 11 |
 | infrastructure | domain | 9 |
-| scripts | domain | 7 |
 | interfaces | infrastructure | 6 |
 | domain_services | domain | 6 |
+| scripts | domain | 5 |
 | application | domain_services | 4 |
 | interfaces | domain | 4 |
 | domain_services | storage | 2 |
@@ -150,13 +150,13 @@ The full compressed Mermaid graph is in [`docs/dependency_graph.mmd`](dependency
 | scripts | src.application.trades | 6 |
 | src.application.ledger | src.application.trades | 4 |
 | src.application.settings | src.application | 4 |
-| scripts | domain.domain | 4 |
 | src.application.inbound | src.infrastructure | 3 |
 | src.application | domain.services | 3 |
 | src.application.research | src.application.ledger | 3 |
 | src.application.trades | src.application.positions | 3 |
 | src.interfaces | domain.domain | 3 |
 | src.interfaces | src.application.positions | 3 |
+| scripts | domain.domain | 3 |
 | src.application.ledger | src.application.settings | 2 |
 | src.application.multi_tick | domain.storage | 2 |
 

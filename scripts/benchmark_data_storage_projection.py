@@ -26,9 +26,6 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from domain.domain.combo_identity import build_combo_identity_intent
-from domain.domain.ledger import ContractKey, TradeEvent
-
 # Offline fixture/measurement primitives are shared with the slice-2 current
 # decision benchmark. The underscore-prefixed names are deliberately reused
 # across the two benchmark scripts; `scripts.benchmark_support` owns them.
@@ -64,7 +61,6 @@ from src.application.ledger.api import (
     open_position_ledger,
     project_trade_event_log as project_stored_trade_events_to_position_lots,
     read_current_position_projection,
-    record_manual_position_adjustments,
     record_manual_position_close,
     refresh_position_lot_projection as rebuild_position_lots_from_trade_events,
 )
@@ -82,6 +78,9 @@ ALLOCATION_PROFILE_SCHEMA = "data_storage_projection_allocation_profile.v1"
 DECISION_SCHEMA = "data_storage_projection_gate_decision.v1"
 PHASE_3A_ACCEPTANCE_SCHEMA = "data_storage_projection_phase3a_acceptance.v1"
 PHASE_3A_FIXTURE_SCHEMA = "data_storage_projection_phase3a_fixture.v1"
+# Historical Combo lots still support close/settlement. Creating or rebinding
+# Combo attribution is retired and must not be scheduled by any worker mode.
+PHASE_3A_COMPARABLE_FACADES = ("single_combo_metadata_close",)
 WORKER_SPEC_SCHEMA = "data_storage_projection_worker_spec.v1"
 SEED = 20260813
 DEFAULT_WARMUPS = 5
@@ -599,11 +598,8 @@ def _phase_3a_fixture_spec(*, seed: int) -> dict[str, Any]:
         "schema_version": PHASE_3A_FIXTURE_SCHEMA,
         "seed": int(seed),
         "references": identities,
-        "comparable_facades": [
-            "single_combo_metadata_close",
-            "atomic_batch_combo_metadata_adjust",
-        ],
-        "force_full_facades": ["special_combo_identity_membership"],
+        "comparable_facades": list(PHASE_3A_COMPARABLE_FACADES),
+        "force_full_facades": [],
         "rotation_boundaries": ["100_events", "1_mib"],
     }
     return {
@@ -991,11 +987,6 @@ def _phase_3a_lot_id(spec: Mapping[str, Any], index: int) -> str:
     return f"lot-{slug}-{int(index):06d}"
 
 
-def _phase_3a_open_event_id(spec: Mapping[str, Any], index: int) -> str:
-    slug = str(spec.get("key") or "").replace(".", "-").replace("_", "-")
-    return f"bench-{slug}-{int(index):06d}-open"
-
-
 @contextmanager
 def _temporary_phase_3a_clone(
     base: Mapping[str, Any],
@@ -1143,83 +1134,7 @@ def _phase_3a_operation(repo: Any, *, key: str, spec: Mapping[str, Any]) -> Any:
             close_reason="phase_3a_benchmark",
             as_of_ms=1_900_000_000_000,
         )
-    if key == "atomic_batch_combo_metadata_adjust":
-        group_id = "bench-ordinary-combo"
-        return record_manual_position_adjustments(
-            repo,
-            [
-                {
-                    "record_id": _phase_3a_lot_id(spec, index),
-                    "strategy": "combo_yield",
-                    "leg_role": role,
-                    "strategy_group_id": group_id,
-                    "strategy_snapshot": {
-                        "schema_version": "benchmark_strategy_snapshot.v1"
-                    },
-                    "as_of_ms": 1_900_000_000_100 + index,
-                }
-                for index, role in ((2, "funding_put"), (3, "participation_call"))
-            ],
-        )
     if key == "special_combo_identity_membership":
-        put_key = ContractKey.from_values(
-            broker="futu",
-            account="bench00",
-            underlying_symbol="NVDA",
-            option_type="put",
-            strike=10,
-            expiration_ymd="2028-12-15",
-        )
-        call_key = ContractKey.from_values(
-            broker="futu",
-            account="bench00",
-            underlying_symbol="NVDA",
-            option_type="call",
-            strike=25,
-            expiration_ymd="2028-12-15",
-        )
-        event = TradeEvent(
-            event_id="bench-phase3a-special-call-open",
-            event_type="open",
-            event_time_ms=1_850_000_000_500,
-            contract_key=call_key,
-            contracts=1,
-            price=0.5,
-            currency="USD",
-            source="synthetic_benchmark",
-            multiplier=100,
-            lot_id="lot-phase3a-special-call",
-            raw_payload={
-                "side": "buy",
-                "strategy": "combo_yield",
-                "leg_role": "participation_call",
-                "strategy_group_id": "bench-special-combo",
-            },
-        )
-        intent = build_combo_identity_intent(
-            first_leg={
-                "strategy_group_id": "bench-special-combo",
-                "strategy": "combo_yield",
-                "leg_role": "funding_put",
-                "account": "bench00",
-                "symbol": "NVDA",
-                "contracts": 1,
-                "open_event_id": _phase_3a_open_event_id(spec, 0),
-                "record_id": _phase_3a_lot_id(spec, 0),
-                "contract_key": put_key.to_dict(),
-            },
-            second_leg={
-                "strategy_group_id": "bench-special-combo",
-                "strategy": "combo_yield",
-                "leg_role": "participation_call",
-                "account": "bench00",
-                "symbol": "NVDA",
-                "contracts": 1,
-                "open_event_id": event.event_id,
-                "record_id": str(event.lot_id),
-                "contract_key": call_key.to_dict(),
-            },
-        )
         raise ValueError("combo_trade_open benchmark operation retired alongside combo_yield")
     raise ValueError(f"unsupported Phase 3A operation: {key}")
 
@@ -1600,10 +1515,7 @@ def _measure_phase_3a_timing(
                 warmups=warmups,
                 repetitions=repetitions,
             )
-            for operation in (
-                "single_combo_metadata_close",
-                "atomic_batch_combo_metadata_adjust",
-            )
+            for operation in PHASE_3A_COMPARABLE_FACADES
         ]
         no_rotation = comparable[0]["fast"]
         rotation_100 = _measure_phase_3a_distribution(
@@ -1621,13 +1533,6 @@ def _measure_phase_3a_timing(
             warmups=warmups,
             repetitions=repetitions,
             tail_events=_phase_3a_tail_events(count=1, payload_bytes=1_048_576),
-        )
-        force_full = _measure_phase_3a_distribution(
-            reference,
-            operation="special_combo_identity_membership",
-            checkpoint_mode="enabled",
-            warmups=warmups,
-            repetitions=repetitions,
         )
         current_read = _phase_3a_current_read(
             reference,
@@ -1667,13 +1572,7 @@ def _measure_phase_3a_timing(
             "rotation_100_events": rotation_100,
             "rotation_1_mib": rotation_1_mib,
         },
-        "force_full_facades": [
-            {
-                "key": "special_combo_identity_membership",
-                "reason": "immutable_identity_and_membership_transaction",
-                "measurement": force_full,
-            }
-        ],
+        "force_full_facades": [],
         "current_reads": {
             "current": current_read,
             "current_state_10x": state_read,
@@ -1759,29 +1658,14 @@ def _measure_phase_3a_cpu(spec: Mapping[str, Any], *, seed: int) -> dict[str, An
                     allocation=False,
                 ),
             }
-            for operation in (
-                "single_combo_metadata_close",
-                "atomic_batch_combo_metadata_adjust",
-            )
+            for operation in PHASE_3A_COMPARABLE_FACADES
         ]
-        force_full = _phase_3a_profile_operation(
-            reference,
-            operation="special_combo_identity_membership",
-            checkpoint_mode="enabled",
-            allocation=False,
-        )
     return {
         "schema_version": "data_storage_projection_phase3a_cpu_profile.v1",
         "fixture_sha256": str(spec.get("fixture_sha256") or ""),
         "setup_included": False,
         "comparable_facades": comparable,
-        "force_full_facades": [
-            {
-                "key": "special_combo_identity_membership",
-                "reason": "immutable_identity_and_membership_transaction",
-                "measurement": force_full,
-            }
-        ],
+        "force_full_facades": [],
     }
 
 
@@ -1801,10 +1685,7 @@ def _measure_phase_3a_allocation(spec: Mapping[str, Any], *, seed: int) -> dict[
                     allocation=True,
                 ),
             }
-            for operation in (
-                "single_combo_metadata_close",
-                "atomic_batch_combo_metadata_adjust",
-            )
+            for operation in PHASE_3A_COMPARABLE_FACADES
         ]
         rotations = {
             "rotation_100_events": _phase_3a_profile_operation(
@@ -2375,12 +2256,15 @@ def _validate_phase_3a_worker_artifacts(
             raise RuntimeError(f"Phase 3A worker artifact contract failed: {schema}")
     phase_timing = timing["phase_3a"]
     comparable = phase_timing.get("comparable_facades")
-    if not isinstance(comparable, list) or {row.get("key") for row in comparable} != {
-        "single_combo_metadata_close",
-        "atomic_batch_combo_metadata_adjust",
-    }:
+    # v1 artifacts may contain retired rows. Only supported operations are
+    # required and evaluated; historical extras cannot affect readiness.
+    if not isinstance(comparable, list) or not set(PHASE_3A_COMPARABLE_FACADES).issubset(
+        row.get("key") for row in comparable
+    ):
         raise RuntimeError("Phase 3A comparable facade set is incomplete")
     for row in comparable:
+        if row.get("key") not in PHASE_3A_COMPARABLE_FACADES:
+            continue
         for mode in ("forced_full", "fast"):
             payload = row.get(mode)
             if not isinstance(payload, Mapping):
@@ -2394,21 +2278,6 @@ def _validate_phase_3a_worker_artifacts(
                 payload.get("cpu_time_ns"),
                 repetitions=repetitions,
                 label=f"phase_3a.{row.get('key')}.{mode}.cpu_time_ns",
-            )
-    force_full = phase_timing.get("force_full_facades")
-    if not isinstance(force_full, list) or {row.get("key") for row in force_full} != {
-        "special_combo_identity_membership"
-    }:
-        raise RuntimeError("Phase 3A force-full facade set is incomplete")
-    for row in force_full:
-        payload = row.get("measurement")
-        if not isinstance(payload, Mapping) or not row.get("reason"):
-            raise RuntimeError("Phase 3A force-full measurement is incomplete")
-        for clock in ("wall_time_ns", "cpu_time_ns"):
-            _validate_timing_distribution(
-                payload.get(clock),
-                repetitions=repetitions,
-                label=f"phase_3a.{row.get('key')}.{clock}",
             )
     checkpoint = phase_timing.get("checkpoint")
     if not isinstance(checkpoint, Mapping):
@@ -2668,6 +2537,8 @@ def _phase_3a_gate(
         comparable_rows = []
     for row in comparable_rows:
         key = str(row.get("key") or "")
+        if key not in PHASE_3A_COMPARABLE_FACADES:
+            continue
         fast = row.get("fast") if isinstance(row, Mapping) else None
         improvement = row.get("improvement") if isinstance(row, Mapping) else None
         if not isinstance(fast, Mapping) or not isinstance(improvement, Mapping):
@@ -2688,7 +2559,7 @@ def _phase_3a_gate(
             resource_failures.append(f"{key}:full_prefix_read")
         if int(calls.get("full_lot_list_calls") or 0) != 0:
             resource_failures.append(f"{key}:full_lot_list_read")
-        expected_ids = 2 if key.startswith("atomic_batch") else 1
+        expected_ids = 1
         required_candidate_metrics = {
             "candidate_event_ids_unique",
             "candidate_event_id_max_batch",
@@ -2717,11 +2588,9 @@ def _phase_3a_gate(
         if peak < 0 or peak > max(PHASE_3A_ALLOCATION_FLOOR_BYTES, 2 * one_state):
             resource_failures.append(f"{key}:allocation_limit_exceeded")
 
-    required_keys = {
-        "single_combo_metadata_close",
-        "atomic_batch_combo_metadata_adjust",
-    }
-    if {str(row.get("key") or "") for row in comparable_rows} != required_keys:
+    if not set(PHASE_3A_COMPARABLE_FACADES).issubset(
+        str(row.get("key") or "") for row in comparable_rows
+    ):
         resource_failures.append("comparable_facade_set_incomplete")
 
     checkpoint = timing.get("checkpoint") or {}

@@ -55,6 +55,14 @@ CC 的核心目标是：在愿意以合适价格卖出正股、但不主动追�
 
 Combo Yield（含 `sp_lc` 与 `cc_lp` 两个变体）已退出活跃开仓扫描、候选快照写入与通知推荐面；开仓扫描仅保留普通 CSP、CC 与 Wheel 策略。历史 `combo_yield` 快照、台账重放与在途历史组合持仓仅维持只读回放与到期/平仓/行权结案兼容，不再新增扫描或新建组合记录。
 
+存储投影基准 `scripts/benchmark_data_storage_projection.py` 的 `phase_3a`（默认 `all` 也包含）
+仅调度仍受支持的历史组合平仓、checkpoint 轮换、读取及索引迁移测量。平仓沿用产物键
+`single_combo_metadata_close`；新增组合归属的 `atomic_batch_combo_metadata_adjust` 与
+`special_combo_identity_membership` 已退出 fixture 身份、timing / CPU / allocation 调度及验收要求，
+`force_full_facades` 输出为空。旧 v1 产物中的退役测量行不参与当前验收；其余平仓一致性、资源和
+checkpoint 门槛保留。历史组合 fixture 仅在临时 SQLite 中重放，不恢复任何退役业务写入。
+回归见 `tests/test_research_performance_baseline.py::test_public_benchmark_completes_after_combo_retirement`。
+
 ### required-data 全局计划
 
 每次 run 在抓取期权链前先完成一次全局决策：
