@@ -880,9 +880,11 @@ def test_run_one_account_projects_frozen_close_advice_integrity_failure(
     assert close_events[-1]["status"] == "error"
 
 
+@pytest.mark.parametrize("has_short_put", [False, True], ids=["no-put", "short-put"])
 def test_run_one_account_reuses_validated_close_inputs_without_legacy_text_projection(
     monkeypatch,
     tmp_path: Path,
+    has_short_put: bool,
 ) -> None:
     prepared_manifest = tmp_path / "prepared-option-context.manifest.json"
     request = _prepared_close_request(tmp_path, prepared_manifest)
@@ -897,7 +899,10 @@ def test_run_one_account_reuses_validated_close_inputs_without_legacy_text_proje
     monkeypatch.setattr(env["mod"], "load_prepared_portfolio_context", load_portfolio)
     validated_context = {
         "context_status": "available",
-        "open_positions_min": [],
+        "open_positions_min": (
+            [{"option_type": "put", "side": "short", "contracts_open": 1}]
+            if has_short_put else []
+        ),
     }
     monkeypatch.setattr(
         env["mod"],
@@ -934,6 +939,14 @@ def test_run_one_account_reuses_validated_close_inputs_without_legacy_text_proje
 
     assert observed["context_override"] == validated_context
     assert observed["portfolio_context_override"] == portfolio
+    # The runner owns the evaluation clock so it can advance after quote refresh.
+    assert observed.get("now_utc") is None
+    refresh = observed["roll_quote_refresh_fn"]
+    if has_short_put:
+        assert refresh.func is env["mod"].refresh_roll_quote_evidence
+        assert refresh.keywords == {"deadline": request.deadline, "cancelled": request.cancelled}
+    else:
+        assert refresh is None
     assert portfolio_reads[0]["expected_run_id"] == request.run_id
     assert portfolio_reads[0]["expected_account"] == "lx"
     assert portfolio_reads[0]["expected_account_config_sha256"] == request.account_config_authority.account_config_sha256
@@ -959,7 +972,7 @@ def test_run_one_account_reuses_validated_close_inputs_without_legacy_text_proje
         "account": "lx",
         "gate": False,
         "refreshed": False,
-        "quote_refresh_gate": False,
+        "quote_refresh_gate": has_short_put,
     }
     assert all(
         isinstance(event["duration_ms"], int)
