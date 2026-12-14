@@ -309,3 +309,107 @@ def test_frozen_legacy_card_is_read_back_without_changes(version: str) -> None:
         ))
     assert normalize_feishu_notification_envelope(envelope) == envelope
     assert feishu_notification_envelope_sha256(envelope) == digest(canonical(envelope))
+
+
+@pytest.mark.parametrize("version", ["1", "2", "3", "4"])
+def test_normalize_feishu_notification_envelope_with_sha256_matches_two_step_across_versions(version: str) -> None:
+    import hashlib
+    import json
+    from src.application.channels.feishu_notification_renderer import (
+        feishu_notification_envelope_sha256,
+        normalize_feishu_notification_envelope,
+        normalize_feishu_notification_envelope_with_sha256,
+        render_feishu_notification_card,
+    )
+    from src.infrastructure.feishu_bot import (
+        build_message_payload,
+        build_post_message_payload,
+        feishu_request_body_bytes,
+    )
+
+    if version == "4":
+        envelope = render_feishu_notification_card(
+            markdown="# 标题\n\n## 分区\n正文",
+            fallback_text="标题｜正文",
+            fallback_open_id="ou_v4",
+            markdown_blocks=["# 标题", "## 分区\n正文"],
+        )
+        expected_text = "标题｜正文"
+    else:
+        def digest(value: str) -> str:
+            return hashlib.sha256(value.encode()).hexdigest()
+
+        def canonical(value: object) -> str:
+            return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+
+        if version in {"1", "2"}:
+            transport = {"msg_type": "interactive", "content": {"schema": "2.0", "body": {"elements": [
+                {"tag": "markdown", "element_id": "notification_body", "content": "# 旧简报\n\n原文", "text_size": "normal"},
+            ]}}}
+        else:
+            transport = {"msg_type": "interactive", "content": {"schema": "2.0", "body": {"elements": [
+                {"tag": "markdown", "element_id": "notification_1", "content": "# 旧简报",
+                 "text_size": "normal", "margin": "0px 0px 0px 0px"},
+                {"tag": "markdown", "element_id": "notification_2", "content": "原文",
+                 "text_size": "normal", "margin": "12px 0px 0px 0px"},
+            ]}}}
+        expected_text = "旧备用正文"
+        render_meta = {
+            "renderer_version": version,
+            "card_schema": "2.0",
+            "source_chars": 9,
+            "source_sha256": digest("# 旧简报\n\n原文"),
+            "rendered_sha256": digest(canonical(transport)),
+            "rendered_content_bytes": len("# 旧简报\n\n原文".encode()),
+            "markdown_table_detected": False,
+            "truncated": False,
+        }
+        if version in {"2", "3"}:
+            render_meta.update({
+                "fallback_sha256": digest(expected_text),
+                "fallback_truncated": False,
+                "fallback_receive_id_json_bytes": len(json.dumps("ou_old").encode()),
+                "fallback_request_body_bytes": feishu_request_body_bytes(build_post_message_payload(
+                    open_id="ou_old", markdown=expected_text, uuid="om-" + "0" * 32 + ":fallback",
+                )),
+            })
+        if version == "3":
+            render_meta["primary_request_body_bytes"] = feishu_request_body_bytes(build_message_payload(
+                open_id="ou_old", msg_type="interactive", content=transport["content"], uuid="om-" + "0" * 32,
+            ))
+        envelope = {
+            "schema_version": "feishu-proactive-notification.v1",
+            "provider": "feishu_app",
+            "text": expected_text,
+            "render_mode": "card_markdown_v2",
+            "transport": transport,
+            "fallback": {"msg_type": "post", "markdown": expected_text},
+            "render_meta": render_meta,
+        }
+
+    normalized, sha = normalize_feishu_notification_envelope_with_sha256(envelope, expected_text=expected_text)
+    assert normalized == normalize_feishu_notification_envelope(envelope, expected_text=expected_text)
+    assert sha == feishu_notification_envelope_sha256(normalized)
+
+    with pytest.raises(ValueError, match="fallback text does not match"):
+        normalize_feishu_notification_envelope_with_sha256(envelope, expected_text="mismatch")
+
+
+def test_normalized_feishu_envelope_sha256_matches_independent_canonical_hash() -> None:
+    import hashlib
+    import json
+    from src.application.channels.feishu_notification_renderer import (
+        normalize_feishu_notification_envelope,
+        normalized_feishu_notification_envelope_sha256,
+        render_feishu_notification_card,
+    )
+
+    envelope = render_feishu_notification_card(
+        markdown="# 标题\n\n内容",
+        fallback_text="标题｜内容",
+        fallback_open_id="ou_hash_check",
+    )
+    normalized = normalize_feishu_notification_envelope(envelope, expected_text="标题｜内容")
+    canonical = json.dumps(normalized, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    expected_sha = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+    assert normalized_feishu_notification_envelope_sha256(normalized) == expected_sha

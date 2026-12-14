@@ -310,14 +310,14 @@ def build_daily_brief_action_id(action: Mapping[str, Any]) -> str:
         if not candidate_pair_id:
             raise ValueError("candidate_pair_id is required for Combo action identity")
         identity["candidate_pair_id"] = candidate_pair_id
-    return "action-" + _digest(identity)[:24]
+    return "action-" + _digest_string_mapping(identity)[:24]
 
 
 def _build_legacy_combo_action_id(action: Mapping[str, Any]) -> str:
     identity = _legacy_action_identity(action)
     if identity["action_type"] != "open_combo_yield":
         raise ValueError("legacy Combo action identity requires open_combo_yield")
-    return "action-" + _digest(identity)[:24]
+    return "action-" + _digest_string_mapping(identity)[:24]
 
 
 def _legacy_action_identity(action: Mapping[str, Any]) -> dict[str, str]:
@@ -439,7 +439,7 @@ def _normalize_daily_brief_action(
         else:
             raise ValueError("persisted Combo action_id does not match a supported algorithm")
     else:
-        expected_id = "action-" + _digest(_legacy_action_identity(out))[:24]
+        expected_id = "action-" + _digest_string_mapping(_legacy_action_identity(out))[:24]
         if supplied_id != expected_id:
             raise ValueError(
                 f"persisted daily brief action_id mismatch: {supplied_id!r} != {expected_id!r}"
@@ -465,6 +465,7 @@ def _normalize_daily_decision_brief(
     *,
     persisted: bool,
     legacy_hold_actions: Mapping[str, Mapping[str, Any]] | None = None,
+    already_json_safe: bool = False,
 ) -> dict[str, Any]:
     src = dict(payload or {})
     if persisted and src.get("schema_version") in (None, ""):
@@ -541,6 +542,7 @@ def _normalize_daily_decision_brief(
                 actionability=actionability,
                 actions=normalized_actions,
                 persisted=persisted,
+                already_json_safe=already_json_safe,
             ),
             "rejections": _mapping(src.get("rejections"), field="rejections"),
             "events": _mapping_list(src.get("events"), field="events"),
@@ -553,7 +555,7 @@ def _normalize_daily_decision_brief(
             src.get("wheel_batches"), field="wheel_batches"
         )
     # Match the canonical digest contract: non-finite evidence is missing, not a JSON number.
-    return _json_safe(out)
+    return out if already_json_safe else _json_safe(out)
 
 
 def _candidate_gap_matches(action: Mapping[str, Any], gap: Mapping[str, Any]) -> bool:
@@ -872,9 +874,10 @@ def _normalize_daily_brief_funds(value: Any) -> dict[str, Any]:
         if isinstance(raw, bool):
             raise ValueError(f"funds.{key} must be a number")
         try:
-            out[key] = float(raw)
+            amount = float(raw)
         except (TypeError, ValueError):
             raise ValueError(f"funds.{key} must be a number") from None
+        out[key] = amount if math.isfinite(amount) else None
     for key in ("cash_total_reliable", "option_opening_reliable"):
         if key in funds:
             if not isinstance(funds[key], bool):
@@ -969,6 +972,7 @@ def _normalize_candidate_index(
     actionability: str,
     actions: list[dict[str, Any]],
     persisted: bool,
+    already_json_safe: bool = False,
 ) -> list[dict[str, Any]]:
     if actionability != "live_actionable":
         if value not in (None, []):
@@ -979,6 +983,7 @@ def _normalize_candidate_index(
             actions,
             account=account,
             market=market,
+            already_json_safe=already_json_safe,
         )
         for item in derived:
             _validate_candidate_representative(
@@ -1018,6 +1023,7 @@ def _normalize_candidate_index(
             representative,
             symbol=symbol,
             strategy_family=family_norm,
+            already_json_safe=already_json_safe,
         )
         _validate_candidate_representative(
             representative_view,
@@ -1043,7 +1049,7 @@ def _validate_candidate_representative(
     persisted: bool,
 ) -> None:
     capacity = representative.get("capacity")
-    contracts = capacity.get("contracts_available") if isinstance(capacity, Mapping) else None
+    contracts = capacity.get("contracts_available") if (type(capacity) is dict or isinstance(capacity, Mapping)) else None
     if contracts is None or _nonnegative_int(contracts, field="contracts_available") < 1:
         raise ValueError("candidate representative capacity must be at least one contract")
     if family == "combo_yield":
@@ -1072,6 +1078,7 @@ def _derive_candidate_index_from_actions(
     *,
     account: str,
     market: str,
+    already_json_safe: bool = False,
 ) -> list[dict[str, Any]]:
     grouped: dict[str, dict[str, Any]] = {}
     for action in actions:
@@ -1108,6 +1115,7 @@ def _derive_candidate_index_from_actions(
                     action,
                     symbol=symbol,
                     strategy_family=family,
+                    already_json_safe=already_json_safe,
                 ),
                 "contract_count": 1,
             }
@@ -1121,9 +1129,10 @@ def _candidate_representative_view(
     *,
     symbol: str | None,
     strategy_family: str,
+    already_json_safe: bool = False,
 ) -> dict[str, Any]:
     out = {
-        field: _json_safe(value.get(field))
+        field: (value.get(field) if already_json_safe else _json_safe(value.get(field)))
         for field in _CANDIDATE_REPRESENTATIVE_FIELDS
         if value.get(field) is not None
         and (
@@ -1133,8 +1142,10 @@ def _candidate_representative_view(
     }
     if "capacity" not in out:
         metrics = out.get("metrics")
-        if isinstance(metrics, Mapping) and isinstance(metrics.get("capacity"), Mapping):
-            out["capacity"] = _json_safe(metrics["capacity"])
+        if (type(metrics) is dict or isinstance(metrics, Mapping)):
+            cap = metrics.get("capacity")
+            if type(cap) is dict or isinstance(cap, Mapping):
+                out["capacity"] = cap if already_json_safe else _json_safe(cap)
     out["symbol"] = symbol or ""
     out["strategy_family"] = strategy_family
     return out
@@ -1149,7 +1160,7 @@ def _normalize_candidate_groups(value: Any) -> dict[str, Any]:
             continue
         out[family] = [
             {**dict(item), "event_risk": normalize_candidate_event_risk(item.get("event_risk"))}
-            if isinstance(item, Mapping)
+            if (type(item) is dict or isinstance(item, Mapping))
             else item
             for item in items
         ]
@@ -1484,10 +1495,16 @@ def daily_brief_compatible_digests(brief: Mapping[str, Any]) -> tuple[str, ...]:
 
 def normalize_persisted_daily_decision_brief_with_digests(
     brief: Mapping[str, Any],
+    *,
+    already_json_safe: bool = False,
 ) -> tuple[dict[str, Any], tuple[str, ...]]:
     """Normalize once and derive integrity digests from the same raw observation."""
     source = dict(brief or {})
-    normalized = normalize_persisted_daily_decision_brief(brief)
+    normalized = (
+        _normalize_daily_decision_brief(brief, persisted=True, already_json_safe=True)
+        if already_json_safe
+        else normalize_persisted_daily_decision_brief(brief)
+    )
     payload = {
         key: value
         for key, value in normalized.items()
@@ -1536,10 +1553,10 @@ def _is_opening_candidate_action(action: Mapping[str, Any]) -> bool:
 
 def _candidate_capacity_contracts(action: Mapping[str, Any]) -> int | None:
     metrics = action.get("metrics")
-    if not isinstance(metrics, Mapping):
+    if type(metrics) is not dict and not isinstance(metrics, Mapping):
         return None
     capacity = metrics.get("capacity")
-    if not isinstance(capacity, Mapping):
+    if type(capacity) is not dict and not isinstance(capacity, Mapping):
         return None
     raw = capacity.get("contracts_available")
     if raw is None:
@@ -1672,7 +1689,7 @@ def _nonnegative_int(value: Any, *, field: str) -> int:
 def _mapping(value: Any, *, field: str) -> dict[str, Any]:
     if value is None:
         return {}
-    if not isinstance(value, Mapping):
+    if type(value) is not dict and not isinstance(value, Mapping):
         raise ValueError(f"{field} must be an object")
     return dict(value)
 
@@ -1684,7 +1701,7 @@ def _mapping_list(value: Any, *, field: str) -> list[dict[str, Any]]:
         raise ValueError(f"{field} must be a list")
     out: list[dict[str, Any]] = []
     for item in value:
-        if not isinstance(item, Mapping):
+        if type(item) is not dict and not isinstance(item, Mapping):
             raise ValueError(f"{field} items must be objects")
         out.append(dict(item))
     return out
@@ -1711,6 +1728,17 @@ def _parse_datetime(value: Any) -> datetime | None:
     if parsed.tzinfo is None:
         parsed = parsed.replace(tzinfo=timezone.utc)
     return parsed
+
+
+def _digest_string_mapping(value: Mapping[str, str]) -> str:
+    raw = json.dumps(
+        value,
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+        allow_nan=False,
+    )
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
 def _digest(value: Any) -> str:

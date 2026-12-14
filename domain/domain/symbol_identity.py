@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
+from functools import lru_cache
 import re
 from typing import Any
 
@@ -190,10 +191,7 @@ def _explicit_us_identity(
     return identity
 
 
-def resolve_symbol_identity(value: Any, *, symbol_aliases: SymbolAliases = None) -> SymbolIdentity | None:
-    raw = str(value or "").strip()
-    if not raw:
-        return None
+def _resolve_symbol_identity_impl(raw: str, symbol_aliases: SymbolAliases) -> SymbolIdentity | None:
     upper = raw.upper()
     option_code_match = OPTION_CODE_RE.match(upper)
     if option_code_match:
@@ -239,6 +237,23 @@ def resolve_symbol_identity(value: Any, *, symbol_aliases: SymbolAliases = None)
         if alias:
             return alias
     return None
+
+
+@lru_cache(maxsize=2048)
+def _resolve_symbol_identity_default(raw: str) -> SymbolIdentity | None:
+    return _resolve_symbol_identity_impl(raw, None)
+
+
+def resolve_symbol_identity(value: Any, *, symbol_aliases: SymbolAliases = None) -> SymbolIdentity | None:
+    if symbol_aliases is None and type(value) is str:
+        raw = value.strip()
+        if not raw:
+            return None
+        return _resolve_symbol_identity_default(raw)
+    raw = str(value or "").strip()
+    if not raw:
+        return None
+    return _resolve_symbol_identity_impl(raw, symbol_aliases)
 
 
 def canonical_symbol(value: Any, *, symbol_aliases: SymbolAliases = None) -> str | None:

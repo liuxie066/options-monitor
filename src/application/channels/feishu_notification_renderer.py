@@ -315,9 +315,22 @@ def feishu_notification_visible_markdown(value: Mapping[str, Any]) -> tuple[str,
     return primary, normalized["fallback"]["markdown"]
 
 
-def feishu_notification_envelope_sha256(value: Mapping[str, Any]) -> str:
-    normalized = normalize_feishu_notification_envelope(value)
+def normalized_feishu_notification_envelope_sha256(normalized: Mapping[str, Any]) -> str:
+    """Hash an envelope already returned by normalize_feishu_notification_envelope."""
     return _sha256(_canonical_json(normalized))
+
+
+def normalize_feishu_notification_envelope_with_sha256(
+    value: Any,
+    *,
+    expected_text: str | None = None,
+) -> tuple[dict[str, Any], str]:
+    normalized = normalize_feishu_notification_envelope(value, expected_text=expected_text)
+    return normalized, normalized_feishu_notification_envelope_sha256(normalized)
+
+
+def feishu_notification_envelope_sha256(value: Mapping[str, Any]) -> str:
+    return normalize_feishu_notification_envelope_with_sha256(value)[1]
 
 
 def _mapping(value: Any) -> dict[str, Any]:
@@ -337,5 +350,7 @@ __all__ = [
     "feishu_notification_visible_markdown",
     "is_feishu_notification_envelope",
     "normalize_feishu_notification_envelope",
+    "normalize_feishu_notification_envelope_with_sha256",
+    "normalized_feishu_notification_envelope_sha256",
     "render_feishu_notification_card",
 ]

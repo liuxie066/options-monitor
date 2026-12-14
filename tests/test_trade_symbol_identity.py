@@ -89,3 +89,27 @@ def test_explicit_us_alias_key_keeps_matching_market_precedence():
     for code in ("US.CNC", "CNC.US", "US.CNC260320C30000"):
         identity = resolve_symbol_identity(code, symbol_aliases=aliases)
         assert (identity.canonical, identity.market, identity.futu_code) == ("NVDA", "US", "US.NVDA")
+
+
+def test_resolve_symbol_identity_caches_builtin_str_bypasses_aliases_and_handles_unhashable_subclass():
+    from domain.domain.symbol_identity import _resolve_symbol_identity_default
+
+    _resolve_symbol_identity_default.cache_clear()
+    first = resolve_symbol_identity("  0700.HK  ")
+    second = resolve_symbol_identity("0700.HK")
+    assert first is not None and first == second and first is second
+    info = _resolve_symbol_identity_default.cache_info()
+    assert info.hits >= 1 and info.misses == 1
+
+    # Explicit aliases must bypass default LRU cache.
+    aliased = resolve_symbol_identity("0700.HK", symbol_aliases={"0700.HK": "NVDA"})
+    assert aliased is not None and aliased.canonical == "NVDA"
+    assert resolve_symbol_identity("0700.HK").canonical == "0700.HK"
+
+    # Unhashable custom str subclass must bypass LRU without raising TypeError.
+    class UnhashableStr(str):
+        __hash__ = None  # type: ignore[assignment]
+
+    custom = UnhashableStr("0700.HK")
+    resolved_custom = resolve_symbol_identity(custom)
+    assert resolved_custom is not None and resolved_custom.canonical == "0700.HK"

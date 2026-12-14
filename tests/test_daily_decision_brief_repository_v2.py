@@ -2227,9 +2227,9 @@ def test_unchanged_source_normalization_is_reused_across_independent_reads(
     calls: list[int] = []
     original = repository.normalize_persisted_daily_decision_brief_with_digests
 
-    def counted(raw):
+    def counted(raw, **kwargs):
         calls.append(1)
-        return original(raw)
+        return original(raw, **kwargs)
 
     monkeypatch.setattr(
         repository, "normalize_persisted_daily_decision_brief_with_digests", counted,
@@ -2247,9 +2247,9 @@ def test_changed_source_payload_is_normalized_again(tmp_path: Path, monkeypatch)
     calls: list[int] = []
     original = repository.normalize_persisted_daily_decision_brief_with_digests
 
-    def counted(raw):
+    def counted(raw, **kwargs):
         calls.append(1)
-        return original(raw)
+        return original(raw, **kwargs)
 
     monkeypatch.setattr(
         repository, "normalize_persisted_daily_decision_brief_with_digests", counted,

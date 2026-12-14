@@ -98,11 +98,21 @@ def test_exposure_reobserves_source_without_repeating_delivery_normalization(tmp
     scope = repo.DailyBriefReadScope(**args)
     repo.read_daily_decision_brief_delivery_state(**args, read_scope=scope)
     original = repo._history_raw
+    original_verify = repo.DecisionHistoryStore.verify_payload_hashes_batch
     reads = []
+    warm_batches = []
+
     def counted(**kwargs):
         reads.append(kwargs["revision"])
         return original(**kwargs)
+
+    def track_verify(store, **kwargs):
+        key_list = list(kwargs.get("keys") or ())
+        warm_batches.append((kwargs.get("account"), kwargs.get("market"), key_list))
+        return original_verify(store, **{**kwargs, "keys": key_list})
+
     monkeypatch.setattr(repo, "_history_raw", counted)
+    monkeypatch.setattr(repo.DecisionHistoryStore, "verify_payload_hashes_batch", track_verify)
     validations = []
     normalizer = repo._normalize_delivery_state
 
@@ -112,8 +122,9 @@ def test_exposure_reobserves_source_without_repeating_delivery_normalization(tmp
 
     monkeypatch.setattr(repo, "_normalize_delivery_state", normalized)
     repo.read_combo_candidate_exposures(**args, market_trading_date=MARKET_DATE, read_scope=scope)
-    # One fresh dependency observation, then the exposure owner's own source read.
-    assert reads == [0, 0]
+    # One fresh batch dependency observation, then the exposure owner's own source read.
+    assert warm_batches == [('lx', 'US', [(MARKET_DATE, 0)])]
+    assert reads == [0]
     assert validations == []
 
 

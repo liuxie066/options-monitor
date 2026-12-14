@@ -16,29 +16,40 @@ def test_warm_validation_is_measured_and_reads_sources_without_per_row_events(tm
     persisted = _persist(tmp_path)
     _prepare_fixed(tmp_path, persisted)
     expected = repo.read_daily_decision_brief_delivery_state(base=tmp_path, account="lx", market="US")
-    source_reads = []
+    cold_batches = []
+    warm_batches = []
     normalize_calls = []
-    original_get = repo.DecisionHistoryStore.get
+    original_rows_batch = repo.DecisionHistoryStore.get_rows_batch
+    original_verify_batch = repo.DecisionHistoryStore.verify_payload_hashes_batch
     original_normalize = repo._normalize_delivery_state
 
-    def get(store, **kwargs):
-        source_reads.append((kwargs.get("account"), kwargs.get("market")))
-        return original_get(store, **kwargs)
+    def track_rows(store, **kwargs):
+        key_list = list(kwargs.get("keys") or ())
+        cold_batches.append((kwargs.get("account"), kwargs.get("market"), key_list))
+        return original_rows_batch(store, **{**kwargs, "keys": key_list})
+
+    def track_verify(store, **kwargs):
+        key_list = list(kwargs.get("keys") or ())
+        warm_batches.append((kwargs.get("account"), kwargs.get("market"), key_list))
+        return original_verify_batch(store, **{**kwargs, "keys": key_list})
 
     def normalize(*args, **kwargs):
         normalize_calls.append(1)
         return original_normalize(*args, **kwargs)
 
-    monkeypatch.setattr(repo.DecisionHistoryStore, "get", get)
+    monkeypatch.setattr(repo.DecisionHistoryStore, "get_rows_batch", track_rows)
+    monkeypatch.setattr(repo.DecisionHistoryStore, "verify_payload_hashes_batch", track_verify)
     monkeypatch.setattr(repo, "_normalize_delivery_state", normalize)
     log = RunLog()
     with repo.daily_brief_delivery_validation_scope():
         with audit.daily_brief_timing_scope(runlog=log, account="lx", market="US"):
             first = repo.read_daily_decision_brief_delivery_state(base=tmp_path, account="lx", market="US")
-            first_reads = len(source_reads)
+            first_cold = list(cold_batches)
             second = repo.read_daily_decision_brief_delivery_state(base=tmp_path, account="lx", market="US")
     assert first == second == expected
-    assert first_reads > 0 and len(source_reads) > first_reads
+    expected_key = [("lx", "US", [(persisted["brief"]["market_trading_date"], persisted["current_revision"])])]
+    assert first_cold == expected_key
+    assert warm_batches == expected_key
     assert len(normalize_calls) == 1
     phases = [e for e in log.events if e["data"]["phase"] in NEW_PHASES]
     assert [(e["data"]["phase"], e["status"]) for e in phases] == [
