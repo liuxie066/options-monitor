@@ -1315,3 +1315,44 @@ def test_recovery_report_precedes_candidates_but_fixed_point_takes_over():
     assert decide_daily_brief_notification(**arguments, fixed_due=True)['action'] == 'fixed_report'
     arguments['pipeline_reliable'] = False
     assert decide_daily_brief_notification(**arguments, fixed_due=False)['action'] == 'none'
+
+
+def test_brief_symbol_identity_helper_caches_builtin_str_and_falls_back_safely():
+    from domain.domain.daily_decision_brief import (
+        _canonical_symbol,
+        _resolve_symbol_identity_cached,
+        _resolve_symbol_identity_cached_str,
+        _symbol_market,
+    )
+    from domain.domain.symbol_identity import (
+        canonical_symbol,
+        resolve_symbol_identity,
+        symbol_market,
+    )
+
+    _resolve_symbol_identity_cached_str.cache_clear()
+    first = _resolve_symbol_identity_cached("  0700.HK  ")
+    second = _resolve_symbol_identity_cached("0700.HK")
+    assert first is not None and first == second and first is second
+    info = _resolve_symbol_identity_cached_str.cache_info()
+    assert info.hits >= 1 and info.misses == 1
+
+    # Unhashable custom str subclass and non-str values must bypass LRU without error.
+    class UnhashableStr(str):
+        __hash__ = None  # type: ignore[assignment]
+
+    for sample in (
+        UnhashableStr("0700.HK"),
+        None,
+        "",
+        "   ",
+        700,
+        "NVDA",
+        "US.NVDA",
+        "HK.00700",
+        "NVDA260821P00100000",
+        "invalid ??? symbol",
+    ):
+        assert _resolve_symbol_identity_cached(sample) == resolve_symbol_identity(sample)
+        assert _canonical_symbol(sample) == canonical_symbol(sample)
+        assert _symbol_market(sample) == symbol_market(sample)

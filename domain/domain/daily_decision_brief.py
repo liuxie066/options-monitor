@@ -5,6 +5,7 @@ import json
 import math
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
+from functools import lru_cache
 from typing import Any, Mapping
 
 from domain.domain.daily_decision_event_risk import (
@@ -12,7 +13,31 @@ from domain.domain.daily_decision_event_risk import (
     normalize_candidate_event_risk,
 )
 from domain.domain.strategy_vocab import canonical_strategy_id
-from domain.domain.symbol_identity import canonical_symbol, symbol_market
+from domain.domain.symbol_identity import SymbolIdentity, resolve_symbol_identity
+
+
+@lru_cache(maxsize=2048)
+def _resolve_symbol_identity_cached_str(raw: str) -> SymbolIdentity | None:
+    return resolve_symbol_identity(raw)
+
+
+def _resolve_symbol_identity_cached(value: Any) -> SymbolIdentity | None:
+    if type(value) is str:
+        raw = value.strip()
+        if not raw:
+            return None
+        return _resolve_symbol_identity_cached_str(raw)
+    return resolve_symbol_identity(value)
+
+
+def _canonical_symbol(value: Any) -> str | None:
+    identity = _resolve_symbol_identity_cached(value)
+    return identity.canonical if identity else None
+
+
+def _symbol_market(value: Any) -> str | None:
+    identity = _resolve_symbol_identity_cached(value)
+    return identity.market if identity else None
 
 
 DAILY_DECISION_BRIEF_SCHEMA_VERSION = "daily_decision_brief.v1"
@@ -108,7 +133,7 @@ def build_daily_brief_candidate_identity(
 ) -> str:
     account_norm = _lower(account)
     market_norm = _upper(market)
-    symbol_norm = canonical_symbol(symbol)
+    symbol_norm = _canonical_symbol(symbol)
     family_norm = canonical_strategy_id(str(strategy_family or ""))
     if family_norm == "sell_call":
         family_norm = "covered_call"
@@ -116,7 +141,7 @@ def build_daily_brief_candidate_identity(
         raise ValueError("valid account is required for candidate identity")
     if market_norm not in {"US", "HK", "CN"}:
         raise ValueError(f"unsupported candidate market: {market_norm}")
-    if not symbol_norm or symbol_market(symbol_norm) != market_norm:
+    if not symbol_norm or _symbol_market(symbol_norm) != market_norm:
         raise ValueError(f"candidate symbol does not belong to market {market_norm}: {symbol!r}")
     if family_norm not in _CANDIDATE_STRATEGY_FAMILIES:
         raise ValueError(f"unsupported candidate strategy family: {strategy_family!r}")
@@ -149,7 +174,7 @@ def daily_brief_position_roll(row: Mapping[str, Any]) -> tuple[str, Mapping[str,
     lot = str(row.get("position_lot_id") or "").strip()
     option_type = _lower(row.get("option_type"))
     if (not lot or lot != str(position.get("lot_id") or position.get("position_lot_id") or "").strip()
-            or canonical_symbol(row.get("symbol")) != canonical_symbol(position.get("symbol"))
+            or _canonical_symbol(row.get("symbol")) != _canonical_symbol(position.get("symbol"))
             or option_type not in {"call", "put"}
             or option_type != _lower(position.get("option_type"))):
         return None
@@ -196,7 +221,7 @@ def daily_brief_position_roll_identity(
     selected = daily_brief_position_roll(row)
     if selected is None:
         return None
-    binding = [_lower(account), _upper(market), canonical_symbol(row.get("symbol")),
+    binding = [_lower(account), _upper(market), _canonical_symbol(row.get("symbol")),
                str(row.get("position_lot_id") or "").strip(), selected[0]]
     return f"position-roll:v1:{binding[0]}:{binding[1]}:{selected[0]}:" + _digest(binding)
 
@@ -217,7 +242,7 @@ def daily_brief_position_risk_alert_identity(
     mkt = _upper(market)
     if not acct or not mkt:
         return None
-    binding = [acct, mkt, canonical_symbol(row.get("symbol")), lot_id, alert_code, severity]
+    binding = [acct, mkt, _canonical_symbol(row.get("symbol")), lot_id, alert_code, severity]
     return f"position-risk-alert:v1:{acct}:{mkt}:{severity}:{alert_code}:" + _digest(binding)
 
 
@@ -997,7 +1022,7 @@ def _normalize_candidate_index(
     seen: set[str] = set()
     for item in items:
         representative = _mapping(item.get("representative"), field="candidate_index.representative")
-        symbol = canonical_symbol(item.get("symbol") or representative.get("symbol"))
+        symbol = _canonical_symbol(item.get("symbol") or representative.get("symbol"))
         family = item.get("strategy_family") or representative.get("strategy_family")
         identity = build_daily_brief_candidate_identity(
             account=account,
@@ -1106,7 +1131,7 @@ def _derive_candidate_index_from_actions(
             family = canonical_strategy_id(str(action.get("strategy_family") or ""))
             if family == "sell_call":
                 family = "covered_call"
-            symbol = canonical_symbol(action.get("symbol"))
+            symbol = _canonical_symbol(action.get("symbol"))
             grouped[identity] = {
                 "identity": identity,
                 "symbol": symbol,
