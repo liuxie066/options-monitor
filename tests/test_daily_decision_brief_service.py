@@ -3324,3 +3324,133 @@ def test_close_source_state_survives_assembly_and_both_renderers(tmp_path, sourc
             assert "汇总｜共 0 条" not in message
         else:
             assert "暂无操作建议" in message
+
+
+def test_brief_rechecks_ledger_before_rendering_funds(tmp_path, monkeypatch):
+    from dataclasses import replace
+
+    from domain.domain.portfolio_scope import portfolio_scope_id
+    from src.application import daily_decision_brief_service as service
+    from src.application.daily_decision_brief_renderer import select_daily_brief_notification
+    from src.application.multi_account_tick import _prepare_tick_notification_sources
+    from tests.test_daily_decision_brief_notification_flow import _request
+    from src.application.ledger import api, store_resolution
+    from src.application.ledger.manual_trades import persist_manual_open_event
+    from src.application.trades.close_reason_reconciliation import reconcile_lifecycle_close_reason
+    from src.infrastructure import exchange_rates as fx
+    from tests import test_settlement_observation as settlement
+
+    code = "HK.TCH260821P320000"
+    contract = settlement.ContractKey.from_values(
+        broker="futu", account="lx", underlying_symbol="0700.HK", option_type="put",
+        strike=320, expiration_ymd=settlement.EXPIRATION_YMD,
+    )
+    event = settlement.TradeEvent(
+        event_id="open-1", event_type="open", event_time_ms=1_700_000_000_000,
+        contract_key=contract, contracts=1, price=2, currency="HKD", source="test",
+        multiplier=100, lot_id="lot-1", raw_payload={"fields": {"side": "short"}},
+    )
+    repo, case, policy, _ = settlement._repo_with_pending_case(
+        tmp_path, symbol="0700.HK", market="HK", option_code=code, opening_event=event,
+    )
+    persist_manual_open_event(
+        repo, broker="富途", account="lx", symbol="0700.HK", option_type="put",
+        side="short", contracts=8, currency="HKD", strike=335, multiplier=100,
+        expiration_ymd="2027-08-20", premium_per_share=2, opened_at_ms=1_700_000_001_000,
+    )
+    monkeypatch.setattr(store_resolution, "build_effective_env", lambda: {})
+    monkeypatch.setattr(store_resolution, "LEDGER_DB_RELATIVE_PATH", Path("ledger.sqlite3"))
+    config = _config(timezone_name="Asia/Hong_Kong")
+    config["portfolio"] = {"data_config": "../portfolio.runtime.json"}
+    now_ms = int(policy["settlement_deadline_ms"])
+    settlement._bootstrap_current_decision_shadow(repo, now_ms=now_ms)
+    snapshot = api.decision_state_snapshot(repo, account="lx", portfolio_scope_id=portfolio_scope_id("lx"))
+    old = api.build_position_risk_context([], broker="富途", account="lx", decision_snapshot=snapshot)
+    assert old["cash_secured_pending_by_symbol_by_ccy"] == {"0700.HK": {"HKD": 32_000}}
+    assert old["cash_secured_total_by_ccy"] == {"HKD": 300_000}
+    monkeypatch.setattr(fx, "_utc_now", lambda: datetime(2026, 10, 2, 1, 43, tzinfo=timezone.utc))
+    old["prepared_authority"] = {"run_fx_snapshot_sha256": "a" * 64}
+    old["exchange_rates"] = {"pairs": {
+        pair: {"rate": rate, "source": "tencent_quote", "quote_at_utc": "2026-09-30T07:00:00+00:00",
+               "observed_at_utc": "2026-09-30T07:01:00+00:00"}
+        for pair, rate in (("USDCNY", 7.0), ("HKDCNY", 0.9))
+    }}
+    state = _write_labeled_put_candidates(tmp_path, header_only=True) / "state"
+    (state.parent / "nvda_sell_put_candidates_labeled.csv").rename(state.parent / "0700.hk_sell_put_candidates_labeled.csv")
+    path = state / "option_positions_context.json"
+    path.write_text(json.dumps(old))
+    (state / "portfolio_context.json").write_text(json.dumps(cash_portfolio({
+        "as_of_utc": "2026-07-17T13:59:00+00:00", "cash_by_currency": {"HKD": 480_000},
+        "fx_snapshot_sha256": "a" * 64,
+    })))
+    with monkeypatch.context() as unchanged:
+        unchanged.setattr(service, "build_position_risk_context", lambda *a, **kw: pytest.fail("redundant refresh"))
+        assert service._brief_position_context(base=tmp_path, config={}, account="lx", context=old) is old
+
+    gateway = settlement._Gateway()
+    gateway.history_deal_rows[0]["code"] = code
+    observation = settlement._collect_broker_observation(
+        repo, lifecycle_case=case, case_id=case["case_id"], gateway=gateway, now_ms=now_ms,
+    )
+    result = reconcile_lifecycle_close_reason(
+        repo, case_id=case["case_id"], now_ms=now_ms, observation=observation, apply_changes=True,
+    )
+    assert result["decision"]["close_reason"] == "expiration_no_settlement"
+
+    _materialize_opening_snapshot_fixture(tmp_path, market="HK")
+    _materialize_combo_snapshot_fixture(tmp_path, market="HK")
+    _materialize_candidate_bundle_fixture(tmp_path)
+    request = _request(tmp_path, run_id="run-1", markets_to_run=("HK",), config=config, no_send=True).request
+    request = replace(request, cfg_path=tmp_path / "configs" / "config.hk.json")
+    source = _prepare_tick_notification_sources(request, {}).sources[("lx", "HK")]
+    brief = source["persisted"]["brief"]
+    funds = brief["funds"]
+    assert funds["cash_total_by_currency"] == {"HKD": 480_000}
+    assert funds["option_opening_reliable"] is True
+    assert funds["cash_secured_total_cny"] == 268_000 * 0.9
+    assert funds["option_opening_available_by_currency"] == {"HKD": 212_000}
+    assert funds["cash_secured_pending_by_symbol_by_ccy"] == {}
+    assert funds["fx_snapshot_sha256"] == "a" * 64
+    selection = select_daily_brief_notification(brief, delivery_kind="fixed_report")
+    for message in (selection["text"], "\n".join(selection["markdown_blocks"])):
+        assert "可用于期权开仓" in message and "¥190,800.00" in message
+        assert "归属未定" not in message and "¥162,000.00" not in message
+    assert path.read_text() == json.dumps(old)
+
+
+@pytest.mark.parametrize("failure", ["read", "untrusted", "projection"])
+def test_brief_rechecks_ledger_failure_keeps_cash_only(tmp_path, monkeypatch, failure):
+    from src.application import daily_decision_brief_service as service
+
+    path = _write_labeled_put_candidates(tmp_path, header_only=True) / "state" / "option_positions_context.json"
+    old = json.loads(path.read_text())
+    old.update(decision_state_fingerprint="old", filters={"account": "lx", "broker": "富途"},
+               open_positions_min=[], cash_secured_pending_by_symbol_by_ccy={"0700.HK": {"HKD": 32_000}})
+    path.write_text(json.dumps(old))
+
+    calls = []
+
+    def read(**kwargs):
+        calls.append("read")
+        if failure == "read":
+            raise OSError("unavailable")
+        return None, {"lx": {
+            "normalized_account": "lx", "snapshot_status": "untrusted" if failure == "untrusted" else "trusted",
+            "decision_state_fingerprint": "new", "source_observed_at": old["as_of_utc"],
+        }}
+
+    def project(*args, **kwargs):
+        calls.append("projection")
+        raise ValueError("invalid projection")
+
+    monkeypatch.setattr(service, "read_position_query_ledger", read)
+    monkeypatch.setattr(service, "build_position_risk_context", project)
+    brief = _assemble(tmp_path)
+    assert calls == (["read", "projection"] if failure == "projection" else ["read"])
+    funds = brief["funds"]
+    assert funds["cash_total_reliable"] is True
+    assert funds["option_opening_reliable"] is False
+    assert funds["option_opening_available_by_currency"] == {}
+    assert funds["cash_secured_total_cny"] is funds["option_opening_available_cny"] is None
+    assert funds["cash_secured_pending_by_symbol_by_ccy"] == {}
+    assert funds["reason"] == "option_cash_secured_unavailable"

@@ -78,6 +78,8 @@ from src.application.close_advice_report_manifest import (
     read_close_advice_report_snapshot,
 )
 from src.application.ledger.api import (
+    build_position_risk_context, read_position_query_ledger,
+    validate_option_positions_context_account,
     open_trade_reconciliation_evidence_repo, resolve_position_ledger_sqlite_path,
 )
 _MARKET_TIMEZONES = {"US": "America/New_York", "HK": "Asia/Hong_Kong", "CN": "Asia/Shanghai"}
@@ -125,7 +127,7 @@ def assemble_daily_decision_brief(
     opening_candidate_snapshot: Mapping[str, Any] | None = None,
     candidate_snapshot_unavailable_reason: str | None = None,
 ) -> dict[str, Any]:
-    """Assemble one market-qualified brief from structured run artifacts only."""
+    """Assemble a market brief, checking run positions against the ledger before publication."""
 
     checkpoint_started = monotonic()
     base_path = Path(base).resolve()
@@ -528,6 +530,9 @@ def assemble_daily_decision_brief(
         required=True,
     )
     display_fx_context = _display_exchange_rates(option_positions_context, portfolio_context)
+    option_positions_context = _brief_position_context(
+        base=base_path, config=config_map, account=account_norm, context=option_positions_context,
+    )
     funds, cash_total_reliable = _build_funds(
         display_fx_context=display_fx_context,
         portfolio_context=portfolio_context,
@@ -1440,6 +1445,40 @@ def _strategy_family_from_failure(row: Mapping[str, Any]) -> str:
         return "sell_put"
     return ""
 
+
+def _brief_position_context(
+    *, base: Path, config: dict[str, Any], account: str, context: dict[str, Any],
+) -> dict[str, Any]:
+    # Legacy artifacts have no decision version. Never upgrade an unavailable scan.
+    if context.get("decision_snapshot_status") != "trusted" or (
+        "decision_state_fingerprint" not in context and not context.get("context_source")
+    ):
+        return context
+
+    from src.application.account_config import resolve_account_broker
+
+    try:
+        broker = resolve_account_broker(config, account=account)
+        validate_option_positions_context_account(context, account=account, broker=broker)
+        _, snapshots = read_position_query_ledger(base=base, cfg=config, accounts=[account])
+        snapshot = snapshots[account]
+        fingerprint = snapshot.get("decision_state_fingerprint")
+        if (snapshot.get("snapshot_status") != "trusted" or not fingerprint
+                or snapshot.get("normalized_account") != account):
+            raise ValueError("untrusted brief position snapshot")
+        if fingerprint == context.get("decision_state_fingerprint"):
+            return context
+        observed = _parse_datetime(snapshot.get("source_observed_at"))
+        if observed is None:
+            raise ValueError("missing brief position observation time")
+        return build_position_risk_context(
+            [], broker=broker, account=account, rates=context.get("exchange_rates"),
+            decision_snapshot=snapshot, observed_at=observed,
+            lifecycle_now_ms=int(observed.timestamp() * 1000),
+        )
+    except Exception:
+        # Keep the run FX evidence for cash, but expose no stale collateral or pending amounts.
+        return {"decision_snapshot_status": "snapshot_unavailable"}
 
 
 def _build_funds(
