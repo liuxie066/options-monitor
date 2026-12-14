@@ -1,0 +1,44 @@
+{
+  "schema_version": "release_delta_coverage.v2",
+  "target_version": "4.6.97",
+  "base": {
+    "tag": "v4.6.96",
+    "commit": "8768d121e45f10bf632cbf0660c890bd82ccb720"
+  },
+  "reviewed_head": "a8fe035cefad8be8afb49ddb6e610038a584e46e",
+  "commits": [
+    {
+      "sha": "bf3660dfd9e7ac0fb46afe54ff6d439316b177fb",
+      "subject": "fix: 简报发送前核验期权台账并刷新担保和开仓资金"
+    },
+    {
+      "sha": "a8fe035cefad8be8afb49ddb6e610038a584e46e",
+      "subject": "Merge pull request #1466 from liuxie066/cindy/earnest-hopper"
+    }
+  ],
+  "release_notes": [
+    {
+      "category": "Bug Fixes",
+      "text": "每日决策简报组装并发送前核验期权持仓台账快照指纹，台账更新时复用既有风险投影重算担保、可用资金及待定项，沿用本轮现金与汇率证据；无变化不重复刷新，核验或重算失败沿用资金不可用保护。",
+      "commits": [
+        "bf3660dfd9e7ac0fb46afe54ff6d439316b177fb",
+        "a8fe035cefad8be8afb49ddb6e610038a584e46e"
+      ]
+    }
+  ],
+  "no_release_note": [],
+  "design_evidence": [
+    {
+      "commit": "bf3660dfd9e7ac0fb46afe54ff6d439316b177fb",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1466"
+      ]
+    },
+    {
+      "commit": "a8fe035cefad8be8afb49ddb6e610038a584e46e",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1466"
+      ]
+    }
+  ]
+}
