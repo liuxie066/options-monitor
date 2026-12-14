@@ -1151,8 +1151,16 @@ def _prepare_tick_notification_sources(
             (request.markets_to_run or request.scheduler_markets) if str(value).strip()))
         briefs = TickBriefPreparation(markets=markets)
     else:
+        from src.application.ledger.api import resolve_position_data_config_path
+
+        # Resolve relative paths against the same config as the prepared positions.
+        data_path = resolve_position_data_config_path(
+            base=request.base, cfg=request.base_cfg, config_path=request.cfg_path,
+        ).resolve()
+        portfolio = dict(request.base_cfg.get("portfolio") or {})
+        portfolio["data_config"] = str(data_path)
         briefs = prepare_tick_briefs(
-            base=request.base, run_id=request.run_id, config=request.base_cfg,
+            base=request.base, run_id=request.run_id, config={**request.base_cfg, "portfolio": portfolio},
             markets=request.markets_to_run or request.scheduler_markets,
             results=request.results, ran_pipeline_accounts=request.ran_pipeline_accounts,
             scheduled_scan_targets_by_account=request.scheduled_scan_targets_by_account,
