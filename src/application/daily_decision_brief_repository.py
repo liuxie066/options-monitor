@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import sqlite3
 from collections import OrderedDict
 from contextlib import ExitStack, contextmanager, nullcontext
 from contextvars import ContextVar
@@ -34,11 +35,19 @@ from domain.storage.json_io import atomic_write_json
 from src.application.channels.feishu_notification_renderer import (
     feishu_notification_envelope_sha256,
     normalize_feishu_notification_envelope,
+    normalized_feishu_notification_envelope_sha256,
 )
 from src.application.file_locks import exclusive_lock as _shared_exclusive_lock
 from src.application.multi_tick_audit import daily_brief_phase
 from src.infrastructure.io_utils import utc_now as _utc_now_iso
-from src.infrastructure.decision_history_sqlite import DecisionHistoryStore, DecisionHistoryError, content_hash, history_path
+from src.infrastructure.decision_history_sqlite import (
+    DecisionHistoryError,
+    DecisionHistoryStore,
+    _SQLITE_INT64_MAX,
+    content_hash,
+    history_path,
+    is_read_transaction_active,
+)
 
 
 CURRENT_INDEX_SCHEMA_VERSION = "daily_decision_brief_current_index.v1"
@@ -98,6 +107,124 @@ class DailyDecisionBriefStateError(RuntimeError):
     """Raised when persisted Daily Decision Brief state is unsafe to infer from."""
 
 
+class _DeferredDeliveryBytes:
+    __slots__ = ("raw_bytes", "file_sha256")
+
+    def __init__(self, *, raw_bytes: bytes, file_sha256: str) -> None:
+        self.raw_bytes = raw_bytes
+        self.file_sha256 = file_sha256
+
+    def decode_json(self, *, path: Path) -> Any:
+        try:
+            return json.loads(self.raw_bytes.decode("utf-8"))
+        except json.JSONDecodeError as exc:
+            raise DailyDecisionBriefStateError(f"failed to read daily brief state: {path}: {exc}") from exc
+
+
+def _invalidate_file_state(file_identity: tuple[str, str, str, str] | None) -> None:
+    if file_identity is None:
+        return
+    validation = _DELIVERY_VALIDATION.get()
+    if validation is not None:
+        validation._file_states.pop(file_identity, None)
+
+
+def _extract_delivery_revision_pairs(raw_days: Mapping[str, Any]) -> list[tuple[str, int]]:
+    pairs: list[tuple[str, int]] = []
+    seen: set[tuple[str, int]] = set()
+
+    def _add(day: str, raw_rev: Any) -> None:
+        if isinstance(raw_rev, bool) or raw_rev is None:
+            return
+        try:
+            rev = int(raw_rev)
+        except (TypeError, ValueError, OverflowError):
+            return
+        if rev < 0 or rev > _SQLITE_INT64_MAX:
+            return
+        pair = (day, rev)
+        if pair not in seen:
+            seen.add(pair)
+            pairs.append(pair)
+
+    for raw_date, raw_day in sorted(raw_days.items()):
+        if not isinstance(raw_day, Mapping):
+            continue
+        try:
+            market_date = _normalize_market_date(raw_date)
+        except ValueError:
+            continue
+        fixed_raw = raw_day.get("fixed_reports")
+        if isinstance(fixed_raw, Mapping):
+            for _raw_target, raw_env in sorted(fixed_raw.items()):
+                if isinstance(raw_env, Mapping) and str(raw_env.get("source_kind") or "").strip().lower() == "successful_brief":
+                    _add(market_date, raw_env.get("revision"))
+        alerted_raw = raw_day.get("alerted_candidates")
+        if isinstance(alerted_raw, Mapping):
+            for _raw_id, raw_alerted in sorted(alerted_raw.items()):
+                if isinstance(raw_alerted, Mapping):
+                    _add(market_date, raw_alerted.get("revision"))
+        candidate_raw = raw_day.get("candidate_delivery")
+        if isinstance(candidate_raw, Mapping) and str(candidate_raw.get("source_kind") or "").strip().lower() == "successful_brief":
+            _add(market_date, candidate_raw.get("revision"))
+        history_raw = raw_day.get("candidate_delivery_history")
+        if isinstance(history_raw, list):
+            for raw_env in history_raw:
+                if isinstance(raw_env, Mapping) and str(raw_env.get("source_kind") or "").strip().lower() == "successful_brief":
+                    _add(market_date, raw_env.get("revision"))
+        recovery_raw = raw_day.get("recovery_reports")
+        if isinstance(recovery_raw, Mapping):
+            for raw_item in recovery_raw.values():
+                if isinstance(raw_item, Mapping):
+                    _add(market_date, raw_item.get("revision"))
+    return pairs
+
+
+def _materialize_delivery_state(
+    *,
+    schema_version: str,
+    account: str,
+    market: str,
+    current: dict[str, tuple[str, dict, dict[tuple, str]]],
+    copy_mode: str,
+    target_date: str | None,
+) -> dict[str, Any]:
+    if copy_mode == "readonly":
+        days = {market_date: cached[1] for market_date, cached in sorted(current.items())}
+    elif copy_mode == "writable_day":
+        days = {
+            market_date: (deepcopy(cached[1]) if market_date == target_date else cached[1])
+            for market_date, cached in sorted(current.items())
+        }
+    else:
+        days = {market_date: deepcopy(cached[1]) for market_date, cached in sorted(current.items())}
+    return {
+        "schema_version": schema_version,
+        "account": account,
+        "market": market,
+        "days": days,
+    }
+
+
+def _verify_warm_dependencies(
+    *,
+    observation: _BriefHistoryObservation | None,
+    base: Path,
+    account: str,
+    market: str,
+    ordered_pairs: list[tuple[str, int]],
+) -> dict[tuple[str, int], str]:
+    if not ordered_pairs:
+        return {}
+    try:
+        if observation is not None and observation.matches(base=base, account=account, market=market):
+            return observation.verify_warm_dependencies(ordered_pairs)
+        store = DecisionHistoryStore(history_path(base))
+        return store.verify_payload_hashes_batch(account=account, market=market, keys=ordered_pairs)
+    except (DecisionHistoryError, OSError) as exc:
+        raise DailyDecisionBriefStateError(str(exc)) from exc
+
+
 class _DeliveryValidation:
     """Reuse days only when freshly read delivery AND source content match.
 
@@ -108,65 +235,265 @@ class _DeliveryValidation:
 
     def __init__(self) -> None:
         self._states: dict[tuple, dict[str, tuple[str, dict, dict[tuple, str]]]] = {}
+        self._file_states: dict[
+            tuple[str, str, str, str],
+            tuple[str, str, tuple[str, ...], dict[str, tuple[str, dict, dict[tuple, str]]]],
+        ] = {}
 
-    def normalize(self, raw: Any, *, base: Path, path: Path, account: str, market: str) -> dict[str, Any]:
-        raw_days = _delivery_raw_days(raw, path=path, account=account, market=market)
-        identity = (str(base.resolve()), str(path.resolve()), account, market, raw["schema_version"])
-        # Legacy date aliases and nonfinite render metadata are accepted by
-        # the existing persistence contract. Keep their full validation path;
-        # normalized aliases must never borrow a canonical day's content hash.
-        try:
-            canonical_dates = all(_normalize_market_date(day) == day for day in raw_days)
-        except ValueError:
-            canonical_dates = False
-        if not canonical_dates:
-            self._states.pop(identity, None)
-            return _normalize_delivery_state(raw, base=base, path=path, account=account, market=market)
-        previous = self._states.get(identity, {})
-        observed_sources: dict[tuple, str | None] = {}
-        changed: dict[str, Any] = {}
-        changed_hashes: dict[str, str] = {}
-        current: dict[str, tuple[str, dict, dict[tuple, str]]] = {}
-        for market_date, raw_day in raw_days.items():
-            try:
-                day_hash = content_hash(raw_day)
-            except (TypeError, ValueError):
-                self._states.pop(identity, None)
-                return _normalize_delivery_state(raw, base=base, path=path, account=account, market=market)
-            cached = previous.get(market_date)
-            reusable = cached is not None and cached[0] == day_hash
-            if reusable:
-                for key, digest in cached[2].items():
-                    if key not in observed_sources:
-                        _, _, _, source_date, revision, _ = key
-                        source = _history_raw(
-                            base=base, account=account, market=market,
-                            market_date=source_date, revision=revision,
-                        )
-                        observed_sources[key] = _observed_source_content_hash(source) if isinstance(source, Mapping) else None
-                    if observed_sources[key] != digest:
-                        reusable = False
-            if reusable:
-                current[market_date] = cached
-            else:
-                changed[market_date] = raw_day
-                changed_hashes[market_date] = day_hash
-        if changed or identity not in self._states:
-            sources: _SuccessfulRevisionSources = {}
-            normalized = _normalize_delivery_state(
-                {**raw, "days": changed}, base=base, path=path, account=account, market=market,
-                successful_sources=sources,
+    def _normalize_changed_days(
+        self,
+        *,
+        raw_obj: Mapping[str, Any],
+        changed: dict[str, Any],
+        changed_hashes: dict[str, str],
+        current: dict[str, tuple[str, dict, dict[tuple, str]]],
+        observation: _BriefHistoryObservation | None,
+        base: Path,
+        path: Path,
+        account: str,
+        market: str,
+    ) -> None:
+        if observation is not None and changed:
+            observation.prefetch_rows(_extract_delivery_revision_pairs(changed))
+        sources: _SuccessfulRevisionSources = {}
+        normalized = _normalize_delivery_state(
+            {**raw_obj, "days": changed},
+            base=base,
+            path=path,
+            account=account,
+            market=market,
+            successful_sources=sources,
+        )
+        dependencies_by_date: dict[str, dict[tuple, str]] = {}
+        for key, (_, source_raw) in sources.items():
+            dependencies_by_date.setdefault(key[3], {})[key] = _observed_source_content_hash(source_raw)
+        for market_date, day in normalized["days"].items():
+            current[market_date] = (
+                changed_hashes[market_date], day, dependencies_by_date.get(market_date, {}),
             )
-            dependencies_by_date: dict[str, dict[tuple, str]] = {}
-            for key, (_, source_raw) in sources.items():
-                dependencies_by_date.setdefault(key[3], {})[key] = _observed_source_content_hash(source_raw)
-            for market_date, day in normalized["days"].items():
-                current[market_date] = (
-                    changed_hashes[market_date], deepcopy(day), dependencies_by_date.get(market_date, {}),
-                )
+
+    def _publish_and_materialize(
+        self,
+        *,
+        file_id: tuple[str, str, str, str],
+        identity: tuple[str, str, str, str, str],
+        schema_version: str,
+        account: str,
+        market: str,
+        file_sha256: str | None,
+        is_live_file: bool,
+        file_day_order: tuple[str, ...],
+        current: dict[str, tuple[str, dict, dict[tuple, str]]],
+        copy_mode: str,
+        target_date: str | None,
+    ) -> dict[str, Any]:
         self._states[identity] = current
-        return {"schema_version": raw["schema_version"], "account": account, "market": market,
-                "days": {market_date: deepcopy(cached[1]) for market_date, cached in sorted(current.items())}}
+        if is_live_file and file_sha256 is not None:
+            self._file_states[file_id] = (file_sha256, schema_version, file_day_order, current)
+        else:
+            self._file_states.pop(file_id, None)
+        return _materialize_delivery_state(
+            schema_version=schema_version,
+            account=account,
+            market=market,
+            current=current,
+            copy_mode=copy_mode,
+            target_date=target_date,
+        )
+
+    def normalize(
+        self,
+        raw: Any,
+        *,
+        base: Path,
+        path: Path,
+        account: str,
+        market: str,
+        file_sha256: str | None = None,
+        copy_mode: str = "full",
+        target_date: str | None = None,
+        base_key: str | None = None,
+        path_key: str | None = None,
+    ) -> dict[str, Any]:
+        base_str = base_key if base_key is not None else str(base.resolve())
+        path_str = path_key if path_key is not None else str(path.resolve())
+        file_id = (base_str, path_str, account, market)
+        observation = _BRIEF_HISTORY_OBSERVATION.get()
+        obs_matches = observation is not None and observation.matches(base=base, account=account, market=market)
+        active_obs = observation if obs_matches else None
+        is_live_file = file_sha256 is not None and (not obs_matches or observation._snapshot is None)
+
+        try:
+            if isinstance(raw, _DeferredDeliveryBytes):
+                cached_file = self._file_states.get(file_id)
+                if cached_file is not None and cached_file[0] == raw.file_sha256:
+                    _cached_sha, schema_version, file_day_order, cached_days = cached_file
+                    identity = (*file_id, schema_version)
+                    ordered_pairs: list[tuple[str, int]] = []
+                    seen_pairs: set[tuple[str, int]] = set()
+                    for market_date in file_day_order:
+                        cached = cached_days[market_date]
+                        for key in cached[2]:
+                            pair = (key[3], key[4])
+                            if pair not in seen_pairs:
+                                seen_pairs.add(pair)
+                                ordered_pairs.append(pair)
+                    verified_hashes = _verify_warm_dependencies(
+                        observation=active_obs,
+                        base=base,
+                        account=account,
+                        market=market,
+                        ordered_pairs=ordered_pairs,
+                    )
+                    changed_dates = [
+                        market_date
+                        for market_date in file_day_order
+                        if any(
+                            verified_hashes.get((key[3], key[4])) != digest
+                            for key, digest in cached_days[market_date][2].items()
+                        )
+                    ]
+                    if not changed_dates:
+                        return self._publish_and_materialize(
+                            file_id=file_id,
+                            identity=identity,
+                            schema_version=schema_version,
+                            account=account,
+                            market=market,
+                            file_sha256=raw.file_sha256,
+                            is_live_file=is_live_file,
+                            file_day_order=file_day_order,
+                            current=cached_days,
+                            copy_mode=copy_mode,
+                            target_date=target_date,
+                        )
+                    raw_obj = raw.decode_json(path=path)
+                    raw_days = _delivery_raw_days(raw_obj, path=path, account=account, market=market)
+                    changed_set = set(changed_dates)
+                    current = {d: cached_days[d] for d in file_day_order if d not in changed_set}
+                    changed = {d: raw_days[d] for d in changed_dates}
+                    changed_hashes = {d: cached_days[d][0] for d in changed_dates}
+                    self._normalize_changed_days(
+                        raw_obj=raw_obj,
+                        changed=changed,
+                        changed_hashes=changed_hashes,
+                        current=current,
+                        observation=active_obs,
+                        base=base,
+                        path=path,
+                        account=account,
+                        market=market,
+                    )
+                    return self._publish_and_materialize(
+                        file_id=file_id,
+                        identity=identity,
+                        schema_version=schema_version,
+                        account=account,
+                        market=market,
+                        file_sha256=raw.file_sha256,
+                        is_live_file=is_live_file,
+                        file_day_order=file_day_order,
+                        current=current,
+                        copy_mode=copy_mode,
+                        target_date=target_date,
+                    )
+                raw = raw.decode_json(path=path)
+
+            raw_days = _delivery_raw_days(raw, path=path, account=account, market=market)
+            schema_version = raw["schema_version"]
+            identity = (*file_id, schema_version)
+            # Legacy date aliases and nonfinite render metadata are accepted by
+            # the existing persistence contract. Keep their full validation path;
+            # normalized aliases must never borrow a canonical day's content hash.
+            try:
+                canonical_dates = all(_normalize_market_date(day) == day for day in raw_days)
+            except ValueError:
+                canonical_dates = False
+            if not canonical_dates:
+                self._states.pop(identity, None)
+                self._file_states.pop(file_id, None)
+                if active_obs is not None:
+                    active_obs.prefetch_rows(_extract_delivery_revision_pairs(raw_days))
+                return _normalize_delivery_state(raw, base=base, path=path, account=account, market=market)
+
+            previous = self._states.get(identity, {})
+            day_hashes: dict[str, str] = {}
+            reusable_candidates: list[tuple[str, tuple[str, dict, dict[tuple, str]]]] = []
+            changed = {}
+            changed_hashes = {}
+            ordered_pairs = []
+            seen_pairs = set()
+            hit_nonfinite = False
+            for market_date, raw_day in raw_days.items():
+                try:
+                    day_hash = content_hash(raw_day)
+                except (TypeError, ValueError):
+                    hit_nonfinite = True
+                    break
+                day_hashes[market_date] = day_hash
+                cached = previous.get(market_date)
+                if cached is not None and cached[0] == day_hash:
+                    reusable_candidates.append((market_date, cached))
+                    for key in cached[2]:
+                        pair = (key[3], key[4])
+                        if pair not in seen_pairs:
+                            seen_pairs.add(pair)
+                            ordered_pairs.append(pair)
+                else:
+                    changed[market_date] = raw_day
+                    changed_hashes[market_date] = day_hash
+
+            verified_hashes = _verify_warm_dependencies(
+                observation=active_obs,
+                base=base,
+                account=account,
+                market=market,
+                ordered_pairs=ordered_pairs,
+            )
+
+            if hit_nonfinite:
+                self._states.pop(identity, None)
+                self._file_states.pop(file_id, None)
+                if active_obs is not None:
+                    active_obs.prefetch_rows(_extract_delivery_revision_pairs(raw_days))
+                return _normalize_delivery_state(raw, base=base, path=path, account=account, market=market)
+
+            current = {}
+            for market_date, cached in reusable_candidates:
+                if all(verified_hashes.get((key[3], key[4])) == digest for key, digest in cached[2].items()):
+                    current[market_date] = cached
+                else:
+                    changed[market_date] = raw_days[market_date]
+                    changed_hashes[market_date] = day_hashes[market_date]
+
+            if changed or identity not in self._states:
+                self._normalize_changed_days(
+                    raw_obj=raw,
+                    changed=changed,
+                    changed_hashes=changed_hashes,
+                    current=current,
+                    observation=active_obs,
+                    base=base,
+                    path=path,
+                    account=account,
+                    market=market,
+                )
+            return self._publish_and_materialize(
+                file_id=file_id,
+                identity=identity,
+                schema_version=schema_version,
+                account=account,
+                market=market,
+                file_sha256=file_sha256,
+                is_live_file=is_live_file,
+                file_day_order=tuple(raw_days.keys()),
+                current=current,
+                copy_mode=copy_mode,
+                target_date=target_date,
+            )
+        except BaseException:
+            self._file_states.pop(file_id, None)
+            raise
 
 
 _DELIVERY_VALIDATION: ContextVar[_DeliveryValidation | None] = ContextVar("daily_brief_delivery_validation", default=None)
@@ -184,6 +511,7 @@ def daily_brief_delivery_validation_scope() -> Iterator[None]:
         yield
     finally:
         validation._states.clear()
+        validation._file_states.clear()
         _DELIVERY_VALIDATION.reset(token)
 
 
@@ -194,15 +522,30 @@ class DailyBriefReadScope:
         self._identity = (Path(base).resolve(), _normalize_account(account), _normalize_market(market))
         self._validation = _DeliveryValidation()
 
-    def delivery_state(self, *, base: Path, account: str, market: str) -> dict[str, Any]:
+    def _delivery_state_with_mode(
+        self,
+        *,
+        base: Path,
+        account: str,
+        market: str,
+        copy_mode: str = "full",
+    ) -> dict[str, Any]:
         identity = (Path(base).resolve(), _normalize_account(account), _normalize_market(market))
         if identity != self._identity:
             raise ValueError("daily brief read scope identity mismatch")
         token = _DELIVERY_VALIDATION.set(_DELIVERY_VALIDATION.get() or self._validation)
         try:
-            return read_daily_decision_brief_delivery_state(base=identity[0], account=identity[1], market=identity[2])
+            return _read_daily_decision_brief_delivery_state_internal(
+                base=identity[0],
+                account=identity[1],
+                market=identity[2],
+                copy_mode=copy_mode,
+            )
         finally:
             _DELIVERY_VALIDATION.reset(token)
+
+    def delivery_state(self, *, base: Path, account: str, market: str) -> dict[str, Any]:
+        return self._delivery_state_with_mode(base=base, account=account, market=market, copy_mode="full")
 
 
 class _BriefHistoryObservation(DailyBriefReadScope):
@@ -210,9 +553,12 @@ class _BriefHistoryObservation(DailyBriefReadScope):
 
     def __init__(self, *, base: Path, account: str, market: str, stack: ExitStack) -> None:
         super().__init__(base=base, account=account, market=market)
+        self._base_key = str(self._identity[0])
         self._store = DecisionHistoryStore(history_path(self._identity[0]))
         self._stack = stack
         self._connection = None
+        self._connection_error: Exception | None = None
+        self._prefetched_rows: dict[tuple[str, int], sqlite3.Row | None] = {}
         self._snapshot = None
         self._snapshot_error: Exception | None = None
         self._delivery_raw: Any = _MISSING
@@ -226,9 +572,15 @@ class _BriefHistoryObservation(DailyBriefReadScope):
         self._fanout_by_date: dict[str, list[dict[str, Any]]] | None = None
 
     def matches(self, *, base: Path, account: str, market: str) -> bool:
-        return self._identity == (Path(base).resolve(), account, market)
+        if self._identity[1] != account or self._identity[2] != market:
+            return False
+        if base == self._identity[0]:
+            return True
+        return self._identity[0] == Path(base).resolve()
 
     def connection(self):
+        if self._connection_error is not None:
+            raise self._connection_error
         if self._connection is None:
             self._connection = self._stack.enter_context(self._store.connect())
         return self._connection
@@ -236,6 +588,7 @@ class _BriefHistoryObservation(DailyBriefReadScope):
     def capture(self, market_dates: Iterable[str]) -> None:
         base, account, market = self._identity
         path = _delivery_path(base, account, market)
+        _invalidate_file_state((self._base_key, str(path.resolve()), account, market))
         dates = set(market_dates)
         try:
             self._delivery_raw = _read_json_strict(path)
@@ -255,12 +608,72 @@ class _BriefHistoryObservation(DailyBriefReadScope):
         except (DecisionHistoryError, OSError) as exc:
             self._snapshot_error = exc
 
-    def delivery_raw(self, path: Path) -> Any:
+    def delivery_raw(
+        self,
+        path: Path,
+        *,
+        file_identity: tuple[str, str, str, str] | None = None,
+    ) -> tuple[Any, str | None]:
         if self._snapshot is None:
-            return _read_json_strict(path)
+            return _read_delivery_state_raw(path, file_identity=file_identity)
+        _invalidate_file_state(file_identity)
         if self._delivery_read_error is not None:
             raise self._delivery_read_error
-        return self._delivery_raw
+        return self._delivery_raw, None
+
+    def prefetch_rows(self, keys: Iterable[tuple[str, int]]) -> None:
+        if self._snapshot is not None:
+            return
+        missing = list(
+            dict.fromkeys(
+                (day, rev)
+                for day, rev in keys
+                if type(day) is str
+                and type(rev) is int
+                and 0 <= rev <= _SQLITE_INT64_MAX
+                and (day, rev) not in self._prefetched_rows
+            )
+        )
+        if not missing:
+            return
+        try:
+            conn = self.connection()
+        except (DecisionHistoryError, OSError) as exc:
+            self._connection_error = exc
+            return
+        try:
+            rows_by_key = self._store.get_rows_batch(
+                account=self._identity[1],
+                market=self._identity[2],
+                keys=missing,
+                conn=conn,
+            )
+        except sqlite3.Error as exc:
+            if not is_read_transaction_active(conn):
+                self._connection_error = exc
+                raise
+            return
+        for key in missing:
+            self._prefetched_rows[key] = rows_by_key.get(key)
+
+    def verify_warm_dependencies(self, ordered_pairs: list[tuple[str, int]]) -> dict[tuple[str, int], str]:
+        if not ordered_pairs:
+            return {}
+        if self._snapshot is not None:
+            if self._snapshot_error is not None:
+                raise self._snapshot_error
+            hashes: dict[tuple[str, int], str] = {}
+            for market_date, revision in ordered_pairs:
+                raw = self._snapshot.get(market_date, {}).get(revision)
+                if raw is not None:
+                    hashes[(market_date, revision)] = self._store.verify_row_payload_hash(raw)
+            return hashes
+        return self._store.verify_payload_hashes_batch(
+            account=self._identity[1],
+            market=self._identity[2],
+            keys=ordered_pairs,
+            conn=self.connection(),
+        )
 
     def payload(self, *, market_date: str | None, revision: int | None, successful: bool) -> Any:
         key = (market_date, revision, successful)
@@ -268,14 +681,33 @@ class _BriefHistoryObservation(DailyBriefReadScope):
             if self._snapshot_error is not None:
                 raise self._snapshot_error
             if self._snapshot is None:
-                row = self._store.get(account=self._identity[1], market=self._identity[2],
-                                      market_date=market_date, revision=revision, successful=successful,
-                                      conn=self.connection(), _payload_only=True)
+                if (
+                    not successful
+                    and market_date is not None
+                    and revision is not None
+                    and (market_date, revision) in self._prefetched_rows
+                ):
+                    raw_row = self._prefetched_rows[(market_date, revision)]
+                    row = self._store.decode_row(raw_row, _payload_only=True) if raw_row is not None else None
+                else:
+                    row = self._store.get(
+                        account=self._identity[1],
+                        market=self._identity[2],
+                        market_date=market_date,
+                        revision=revision,
+                        successful=successful,
+                        conn=self.connection(),
+                        _payload_only=True,
+                    )
             else:
                 if market_date is None or revision is None:
                     raise DecisionHistoryError("history_snapshot_requires_revision")
                 raw = self._snapshot.get(market_date, {}).get(revision)
-                row = self._store.decode(raw, _payload_only=True) if raw is not None and (not successful or raw["successful"]) else None
+                row = (
+                    self._store.decode_row(raw, _payload_only=True)
+                    if raw is not None and (not successful or raw["successful"])
+                    else None
+                )
             self._payloads[key] = row["payload"] if row else None
             if row is not None:
                 # decode already verified this hash; the private raw payload stays read-only.
@@ -306,6 +738,16 @@ class _BriefHistoryObservation(DailyBriefReadScope):
                     by_date.setdefault(day, []).append(child)
             self._fanout_by_date = by_date
         return self._fanout_by_date.get(market_date, [])
+
+    def _delivery_state_with_mode(
+        self,
+        *,
+        base: Path,
+        account: str,
+        market: str,
+        copy_mode: str = "full",
+    ) -> dict[str, Any]:
+        return self.delivery_state(base=base, account=account, market=market)
 
     def delivery_state(self, *, base: Path, account: str, market: str) -> dict[str, Any]:
         if not self.matches(base=base, account=_normalize_account(account), market=_normalize_market(market)):
@@ -350,17 +792,58 @@ def _brief_history_observation(*, base: Path, account: str, market: str,
             yield observation
         finally:
             observation._validated_sources.clear()
+            observation._prefetched_rows.clear()
+            observation._payload_hashes.clear()
+            observation._payloads.clear()
             _BRIEF_HISTORY_OBSERVATION.reset(token)
 
 
 @daily_brief_phase("delivery_observation", operation="validate_delivery_state", measure_cpu=True)
-def _observe_delivery_state(raw: Any, *, base: Path, path: Path, account: str, market: str) -> dict[str, Any]:
+def _observe_delivery_state(
+    raw: Any,
+    *,
+    base: Path,
+    path: Path,
+    account: str,
+    market: str,
+    file_sha256: str | None = None,
+    _copy_mode: str = "full",
+    _target_date: str | None = None,
+    _base_key: str | None = None,
+    _path_key: str | None = None,
+) -> dict[str, Any]:
     validation = _DELIVERY_VALIDATION.get()
-    normalize = validation.normalize if validation is not None else _normalize_delivery_state
     # A new independent observation always reopens history. A batch's nested
     # normalization shares only that batch's already-open read-only transaction.
-    with _brief_history_observation(base=base, account=account, market=market):
-        return normalize(raw, base=base, path=path, account=account, market=market)
+    with _brief_history_observation(base=base, account=account, market=market) as observation:
+        if validation is not None:
+            return validation.normalize(
+                raw,
+                base=base,
+                path=path,
+                account=account,
+                market=market,
+                file_sha256=file_sha256,
+                copy_mode=_copy_mode,
+                target_date=_target_date,
+                base_key=_base_key,
+                path_key=_path_key,
+            )
+        raw_obj = raw.decode_json(path=path) if isinstance(raw, _DeferredDeliveryBytes) else raw
+        if (
+            isinstance(raw_obj, Mapping)
+            and raw_obj.get("schema_version") in {DELIVERY_STATE_SCHEMA_VERSION, DELIVERY_STATE_V3}
+            and isinstance(raw_obj.get("days"), Mapping)
+        ):
+            try:
+                if (
+                    _normalize_account(raw_obj.get("account")) == account
+                    and _normalize_market(raw_obj.get("market")) == market
+                ):
+                    observation.prefetch_rows(_extract_delivery_revision_pairs(raw_obj["days"]))
+            except ValueError:
+                pass
+        return _normalize_delivery_state(raw_obj, base=base, path=path, account=account, market=market)
 
 
 @contextmanager
@@ -705,7 +1188,12 @@ def record_daily_decision_brief_fixed_recovery(
     delivery_path = _delivery_path(base_path, account_norm, market_norm)
     recovery_path = _delivery_recovery_path(base_path, account_norm, market_norm)
     with _exclusive_lock(lock_path):
-        delivery_raw = _read_json_strict(delivery_path)
+        base_key = str(base_path)
+        path_key = str(delivery_path.resolve())
+        delivery_raw, file_sha256 = _read_delivery_state_raw(
+            delivery_path,
+            file_identity=(base_key, path_key, account_norm, market_norm),
+        )
         if delivery_raw is not _MISSING:
             delivery = _observe_delivery_state(
                 delivery_raw,
@@ -713,6 +1201,10 @@ def record_daily_decision_brief_fixed_recovery(
                 path=delivery_path,
                 account=account_norm,
                 market=market_norm,
+                file_sha256=file_sha256,
+                _copy_mode="readonly",
+                _base_key=base_key,
+                _path_key=path_key,
             )
             day = delivery["days"].get(date_norm)
             if isinstance(day, Mapping) and target_norm in day["fixed_reports"]:
@@ -791,8 +1283,12 @@ def read_daily_decision_brief_fixed_recovery(
         market=market_norm,
     )
     fixed_reports: Mapping[str, Any] = {}
-    delivery_result = read_daily_decision_brief_delivery_state(
-        base=base_path, account=account_norm, market=market_norm, read_scope=read_scope,
+    delivery_result = _read_daily_decision_brief_delivery_state_internal(
+        base=base_path,
+        account=account_norm,
+        market=market_norm,
+        read_scope=read_scope,
+        copy_mode="readonly",
     )
     if delivery_result.get("reason") == "state_invalid":
         raise DailyDecisionBriefStateError(delivery_result["error"])
@@ -881,7 +1377,7 @@ def prepare_daily_decision_brief_delivery(
     if kind_norm == "fixed_failure" and rendered_transport_norm is not None:
         raise ValueError("fixed_failure must remain a plain-text notification")
     rendered_transport_sha256 = (
-        feishu_notification_envelope_sha256(rendered_transport_norm)
+        normalized_feishu_notification_envelope_sha256(rendered_transport_norm)
         if rendered_transport_norm is not None
         else None
     )
@@ -1080,6 +1576,59 @@ def prepare_daily_decision_brief_delivery(
         }
 
 
+def _read_daily_decision_brief_delivery_state_internal(
+    *,
+    base: Path,
+    account: str,
+    market: str,
+    bounded: bool = False,
+    read_scope: DailyBriefReadScope | None = None,
+    copy_mode: str = "full",
+) -> dict[str, Any]:
+    if read_scope is not None:
+        if bounded:
+            raise ValueError("bounded receipt reads cannot share an unbounded read scope")
+        return read_scope._delivery_state_with_mode(
+            base=base, account=account, market=market, copy_mode=copy_mode,
+        )
+
+    base_path = Path(base).resolve()
+    account_norm = _normalize_account(account)
+    market_norm = _normalize_market(market)
+    path = _delivery_path(base_path, account_norm, market_norm)
+    base_key = str(base_path)
+    path_key = str(path.resolve())
+    file_identity = (base_key, path_key, account_norm, market_norm)
+    if bounded:
+        _invalidate_file_state(file_identity)
+        from src.application.receipt_query import read_receipt_json
+        raw = read_receipt_json(path)
+        file_sha256 = None
+    else:
+        observation = _BRIEF_HISTORY_OBSERVATION.get()
+        if observation is not None and observation.matches(base=base_path, account=account_norm, market=market_norm):
+            raw, file_sha256 = observation.delivery_raw(path, file_identity=file_identity)
+        else:
+            raw, file_sha256 = _read_delivery_state_raw(path, file_identity=file_identity)
+    if raw is _MISSING:
+        return {"available": False, "reason": "not_found", "state": None, "path": path}
+    try:
+        state = _observe_delivery_state(
+            raw,
+            base=base_path,
+            path=path,
+            account=account_norm,
+            market=market_norm,
+            file_sha256=file_sha256,
+            _copy_mode=copy_mode,
+            _base_key=base_key,
+            _path_key=path_key,
+        )
+    except DailyDecisionBriefStateError as exc:
+        return {"available": False, "reason": "state_invalid", "error": str(exc), "state": None, "path": path}
+    return {"available": True, "reason": "ok", "state": state, "path": path}
+
+
 def read_daily_decision_brief_delivery_state(
     *,
     base: Path,
@@ -1090,38 +1639,14 @@ def read_daily_decision_brief_delivery_state(
 ) -> dict[str, Any]:
     """Read and validate only v2 delivery state without writing anything."""
 
-    if read_scope is not None:
-        if bounded:
-            raise ValueError("bounded receipt reads cannot share an unbounded read scope")
-        return read_scope.delivery_state(base=base, account=account, market=market)
-
-    base_path = Path(base).resolve()
-    account_norm = _normalize_account(account)
-    market_norm = _normalize_market(market)
-    path = _delivery_path(base_path, account_norm, market_norm)
-    if bounded:
-        from src.application.receipt_query import read_receipt_json
-        raw = read_receipt_json(path)
-    else:
-        observation = _BRIEF_HISTORY_OBSERVATION.get()
-        raw = (
-            observation.delivery_raw(path)
-            if observation is not None and observation.matches(base=base_path, account=account_norm, market=market_norm)
-            else _read_json_strict(path)
-        )
-    if raw is _MISSING:
-        return {"available": False, "reason": "not_found", "state": None, "path": path}
-    try:
-        state = _observe_delivery_state(
-            raw,
-            base=base_path,
-            path=path,
-            account=account_norm,
-            market=market_norm,
-        )
-    except DailyDecisionBriefStateError as exc:
-        return {"available": False, "reason": "state_invalid", "error": str(exc), "state": None, "path": path}
-    return {"available": True, "reason": "ok", "state": state, "path": path}
+    return _read_daily_decision_brief_delivery_state_internal(
+        base=base,
+        account=account,
+        market=market,
+        bounded=bounded,
+        read_scope=read_scope,
+        copy_mode="full",
+    )
 
 
 def read_confirmed_attribution_render_context(
@@ -1129,8 +1654,8 @@ def read_confirmed_attribution_render_context(
     read_scope: DailyBriefReadScope | None = None,
 ) -> dict[str, Any]:
     """Return the latest successful confirmed envelope's frozen render context."""
-    result = read_daily_decision_brief_delivery_state(
-        base=base, account=account, market=market, read_scope=read_scope,
+    result = _read_daily_decision_brief_delivery_state_internal(
+        base=base, account=account, market=market, read_scope=read_scope, copy_mode="readonly",
     )
     confirmed = []
     for day in (result.get("state") or {}).get("days", {}).values():
@@ -1144,11 +1669,11 @@ def read_confirmed_attribution_render_context(
     if not confirmed:
         return {}
     latest = max(confirmed, key=lambda item: (item["confirmed_at_utc"], item["delivery_key"]))
-    context = dict(latest.get("render_context") or {})
+    context = latest.get("render_context") or {}
     if (not context.get("attribution_route_key")
             or context["attribution_route_key"] != latest.get("confirmed_attribution_route_key")):
         return {}
-    return context
+    return deepcopy(dict(context))
 
 
 def read_daily_brief_fanout_children(
@@ -1311,7 +1836,9 @@ def list_pending_legacy_daily_brief_deliveries(
     now_utc: datetime | str | None = None,
 ) -> list[dict[str, Any]]:
     """Select original envelopes independently; ambiguous siblings never retry."""
-    result = read_daily_decision_brief_delivery_state(base=base, account=account, market=market)
+    result = _read_daily_decision_brief_delivery_state_internal(
+        base=base, account=account, market=market, copy_mode="readonly",
+    )
     if not result.get("available"):
         if result.get("reason") == "state_invalid":
             raise DailyDecisionBriefStateError("legacy daily brief delivery state invalid")
@@ -1322,7 +1849,7 @@ def list_pending_legacy_daily_brief_deliveries(
     if candidate and set(candidate["candidate_identities"]).issubset(day.get("pending_candidates", {})):
         envelopes.append(candidate)
     now = _coerce_utc_iso(now_utc)
-    return [dict(envelope) for envelope in envelopes if envelope["status"] == "pending"
+    return [deepcopy(envelope) for envelope in envelopes if envelope["status"] == "pending"
         and (envelope["delivery_kind"] != "fixed_recovery_report" or now < envelope["cutoff_utc"])]
 
 
@@ -1409,7 +1936,7 @@ def record_daily_decision_brief_delivery_attempt(
             return {
                 "updated": False,
                 "reason": "already_final",
-                "envelope": dict(envelope),
+                "envelope": deepcopy(envelope),
                 "path": delivery_path,
             }
         envelope["last_attempt_at_utc"] = attempted_at
@@ -1423,7 +1950,7 @@ def record_daily_decision_brief_delivery_attempt(
         return {
             "updated": True,
             "reason": "ambiguous" if ambiguous else "definite_failure",
-            "envelope": dict(envelope),
+            "envelope": deepcopy(envelope),
             "path": delivery_path,
         }
 
@@ -1455,7 +1982,7 @@ def validate_daily_decision_brief_delivery_identity(
             "available": True,
             "delivery_kind": str(envelope["delivery_kind"]),
             "status": str(envelope["status"]),
-            "envelope": dict(envelope),
+            "envelope": deepcopy(envelope),
             "path": delivery_path,
         }
 
@@ -1494,7 +2021,7 @@ def confirm_daily_decision_brief_delivery_v2(
             return {
                 "advanced": False,
                 "reason": "already_confirmed",
-                "envelope": dict(envelope),
+                "envelope": deepcopy(envelope),
                 "path": delivery_path,
             }
         _mark_delivery_envelope_confirmed(
@@ -1507,7 +2034,7 @@ def confirm_daily_decision_brief_delivery_v2(
         return {
             "advanced": True,
             "reason": "confirmed",
-            "envelope": dict(envelope),
+            "envelope": deepcopy(envelope),
             "path": delivery_path,
         }
 
@@ -1586,7 +2113,7 @@ def reconcile_daily_decision_brief_delivery_resolution(
                 if would_change
                 else "already_pending"
             ),
-            "envelope": dict(envelope),
+            "envelope": deepcopy(envelope),
             "path": delivery_path,
         }
 
@@ -1647,7 +2174,12 @@ def expire_daily_decision_brief_delivery_day(
     delivery_path = _delivery_path(base_path, account_norm, market_norm)
     lock_path = paths.account_state_dir(base_path, account_norm) / f"daily_decision_brief.{market_norm}.lock"
     with _exclusive_lock(lock_path):
-        raw = _read_json_strict(delivery_path)
+        base_key = str(base_path)
+        path_key = str(delivery_path.resolve())
+        raw, file_sha256 = _read_delivery_state_raw(
+            delivery_path,
+            file_identity=(base_key, path_key, account_norm, market_norm),
+        )
         if raw is _MISSING:
             return {"updated": False, "reason": "not_found", "path": delivery_path}
         state = _observe_delivery_state(
@@ -1656,6 +2188,11 @@ def expire_daily_decision_brief_delivery_day(
             path=delivery_path,
             account=account_norm,
             market=market_norm,
+            file_sha256=file_sha256,
+            _copy_mode="writable_day",
+            _target_date=date_norm,
+            _base_key=base_key,
+            _path_key=path_key,
         )
         day = state["days"].get(date_norm)
         if not day:
@@ -2110,8 +2647,15 @@ def _load_or_create_delivery_state(
     path: Path,
     account: str,
     market: str,
+    copy_mode: str = "full",
+    target_date: str | None = None,
 ) -> dict[str, Any]:
-    raw = _read_json_strict(path)
+    base_key = str(base.resolve())
+    path_key = str(path.resolve())
+    raw, file_sha256 = _read_delivery_state_raw(
+        path,
+        file_identity=(base_key, path_key, account, market),
+    )
     if raw is _MISSING:
         return _empty_delivery_state(account=account, market=market)
     return _observe_delivery_state(
@@ -2120,6 +2664,11 @@ def _load_or_create_delivery_state(
         path=path,
         account=account,
         market=market,
+        file_sha256=file_sha256,
+        _copy_mode=copy_mode,
+        _target_date=target_date,
+        _base_key=base_key,
+        _path_key=path_key,
     )
 
 
@@ -2572,7 +3121,7 @@ def _normalize_delivery_envelope(
             raise DailyDecisionBriefStateError(
                 f"daily brief delivery transport is invalid: {path}: {exc}"
             ) from exc
-        actual_transport_sha256 = feishu_notification_envelope_sha256(rendered_transport)
+        actual_transport_sha256 = normalized_feishu_notification_envelope_sha256(rendered_transport)
         if rendered_transport_sha256 != actual_transport_sha256:
             raise DailyDecisionBriefStateError(f"daily brief delivery transport digest mismatch: {path}")
     if delivery_kind == "fixed_failure" and rendered_transport is not None:
@@ -2749,7 +3298,12 @@ def _locked_delivery_envelope(
     delivery_path = _delivery_path(base_path, account_norm, market_norm)
     lock_path = paths.account_state_dir(base_path, account_norm) / f"daily_decision_brief.{market_norm}.lock"
     with _exclusive_lock(lock_path):
-        raw = _read_json_strict(delivery_path)
+        base_key = str(base_path)
+        path_key = str(delivery_path.resolve())
+        raw, file_sha256 = _read_delivery_state_raw(
+            delivery_path,
+            file_identity=(base_key, path_key, account_norm, market_norm),
+        )
         if raw is _MISSING:
             raise DailyDecisionBriefStateError(f"daily brief delivery state is missing: {delivery_path}")
         state = _observe_delivery_state(
@@ -2758,6 +3312,11 @@ def _locked_delivery_envelope(
             path=delivery_path,
             account=account_norm,
             market=market_norm,
+            file_sha256=file_sha256,
+            _copy_mode="writable_day",
+            _target_date=date_norm,
+            _base_key=base_key,
+            _path_key=path_key,
         )
         day = state["days"].get(date_norm)
         if not day:
@@ -2824,13 +3383,15 @@ def _read_validated_successful_revision_source(
 ) -> tuple[dict[str, Any], Mapping[str, Any]]:
     # Keep history batches at their enclosing owner; do not emit per-source events.
     observation = _BRIEF_HISTORY_OBSERVATION.get()
+    obs_matches = observation is not None and observation.matches(base=base, account=account, market=market)
     timing = (
         daily_brief_phase("source_read", operation="validated_successful_revision", measure_cpu=True)
-        if observation is None or not observation.matches(base=base, account=account, market=market)
+        if not obs_matches
         else nullcontext()
     )
     with timing:
-        key = (str(base.resolve()), account, market, market_trading_date, revision, source_digest)
+        base_key = observation._base_key if obs_matches else str(base.resolve())
+        key = (base_key, account, market, market_trading_date, revision, source_digest)
         if successful_sources is not None and key in successful_sources:
             brief, raw = successful_sources[key]
             return (brief if read_only else deepcopy(brief)), raw
@@ -2840,7 +3401,10 @@ def _read_validated_successful_revision_source(
             raise DailyDecisionBriefStateError(f"daily brief delivery references a missing revision: {revision_path}")
         if not isinstance(raw, Mapping):
             raise DailyDecisionBriefStateError(f"daily brief state is not an object: {revision_path}")
-        observation_digest = _observed_source_content_hash(raw)
+        observed_entry = observation._payload_hashes.get(id(raw)) if obs_matches else None
+        has_observed_proof = observed_entry is not None and observed_entry[0] is raw
+        observation_digest = observed_entry[1] if has_observed_proof else _observed_source_content_hash(raw)
+        is_private_canonical = read_only and has_observed_proof
         cache_key = (*key, observation_digest)
         cached = _get_validated_brief(cache_key)
         if cached is not None:
@@ -2851,7 +3415,9 @@ def _read_validated_successful_revision_source(
                 brief = deepcopy(brief)
         else:
             try:
-                brief, compatible_digests = normalize_persisted_daily_decision_brief_with_digests(raw)
+                brief, compatible_digests = normalize_persisted_daily_decision_brief_with_digests(
+                    raw, already_json_safe=is_private_canonical,
+                )
             except (TypeError, ValueError) as exc:
                 raise DailyDecisionBriefStateError(
                     f"daily brief state is incompatible: {revision_path}: {exc}"
@@ -2869,7 +3435,7 @@ def _read_validated_successful_revision_source(
             raise DailyDecisionBriefStateError(f"daily brief delivery revision identity mismatch: {revision_path}")
         if source_digest not in compatible_digests:
             raise DailyDecisionBriefStateError(f"daily brief delivery source digest mismatch: {revision_path}")
-        if observation is not None and observation.matches(base=base, account=account, market=market):
+        if obs_matches:
             observation._validated_sources[(market_trading_date, revision, observation_digest)] = cache_key
         if successful_sources is not None:
             successful_sources[key] = (brief, raw)
@@ -3147,7 +3713,9 @@ def read_daily_decision_brief_recovery_report(
     read_scope: DailyBriefReadScope | None = None,
 ) -> dict[str, Any]:
     date = _normalize_market_date(market_trading_date)
-    state = read_daily_decision_brief_delivery_state(base=base, account=account, market=market, read_scope=read_scope)
+    state = _read_daily_decision_brief_delivery_state_internal(
+        base=base, account=account, market=market, read_scope=read_scope, copy_mode="readonly",
+    )
     result = {"available": False, "recovery": None, "brief": None, "brief_digest": None, "candidate_identities": []}
     if not state.get("available"):
         return {**result, "reason": state.get("reason")}
@@ -3166,13 +3734,14 @@ def read_daily_decision_brief_recovery_report(
                 revision=item["revision"],
                 source_digest=item["source_digest"],
             )
+            copied = deepcopy(item)
             return {
                 "available": True,
                 "reason": "ok",
-                "recovery": dict(item),
+                "recovery": copied,
                 "brief": brief,
                 "brief_digest": item["source_digest"],
-                "candidate_identities": item["candidate_identities"],
+                "candidate_identities": list(copied["candidate_identities"]),
             }
     return {**result, "reason": "none"}
 
@@ -3190,8 +3759,11 @@ def expire_daily_decision_brief_recovery_reports(
     lock = paths.account_state_dir(base, account) / f"daily_decision_brief.{market}.lock"
     with _exclusive_lock(lock):
         if not path.exists():
+            _invalidate_file_state((str(base), str(path.resolve()), account, market))
             return {"updated": False, "reason": "not_found"}
-        state = _load_or_create_delivery_state(base=base, path=path, account=account, market=market)
+        state = _load_or_create_delivery_state(
+            base=base, path=path, account=account, market=market, copy_mode="writable_day", target_date=date,
+        )
         changed = False
         for item in state["days"].get(date, {}).get("recovery_reports", {}).values():
             if item["status"] == "pending" and _coerce_utc_iso(now_utc) >= item["cutoff_utc"]:
@@ -3229,16 +3801,16 @@ def begin_daily_decision_brief_recovery_attempt(
             raise DailyDecisionBriefStateError("not a recovery delivery")
         status = envelope["status"]
         if status in {"confirmed", "expired_unconfirmed"}:
-            return {"started": False, "reason": "already_final", "envelope": dict(envelope)}
+            return {"started": False, "reason": "already_final", "envelope": deepcopy(envelope)}
         if status == "pending" and now >= envelope["cutoff_utc"]:
             envelope["status"] = "expired_unconfirmed"
             _persist_json(path, state)
-            return {"started": False, "reason": "expired", "envelope": dict(envelope)}
+            return {"started": False, "reason": "expired", "envelope": deepcopy(envelope)}
         envelope["attempt_prior_status"] = status
         envelope["status"] = "ambiguous"
         envelope["last_attempt_at_utc"] = now
         _persist_json(path, state)
-        return {"started": True, "reason": "started", "envelope": dict(envelope)}
+        return {"started": True, "reason": "started", "envelope": deepcopy(envelope)}
 
 
 def _candidate_delivery_key(
@@ -3445,6 +4017,33 @@ def _candidate_identity_set(brief: Mapping[str, Any] | None) -> set[str]:
         except ValueError:
             continue
     return identities
+
+
+@daily_brief_phase("state_read", operation="json_read", measure_cpu=True)
+def _read_delivery_state_raw(
+    path: Path,
+    *,
+    file_identity: tuple[str, str, str, str] | None = None,
+) -> tuple[Any, str | None]:
+    try:
+        raw_bytes = path.read_bytes()
+        file_sha256 = hashlib.sha256(raw_bytes).hexdigest()
+        if file_identity is not None:
+            validation = _DELIVERY_VALIDATION.get()
+            if validation is not None:
+                cached_file = validation._file_states.get(file_identity)
+                if cached_file is not None and cached_file[0] == file_sha256:
+                    return _DeferredDeliveryBytes(raw_bytes=raw_bytes, file_sha256=file_sha256), file_sha256
+        return json.loads(raw_bytes.decode("utf-8")), file_sha256
+    except FileNotFoundError:
+        _invalidate_file_state(file_identity)
+        return _MISSING, None
+    except (OSError, json.JSONDecodeError) as exc:
+        _invalidate_file_state(file_identity)
+        raise DailyDecisionBriefStateError(f"failed to read daily brief state: {path}: {exc}") from exc
+    except BaseException:
+        _invalidate_file_state(file_identity)
+        raise
 
 
 @daily_brief_phase("state_read", operation="json_read", measure_cpu=True)

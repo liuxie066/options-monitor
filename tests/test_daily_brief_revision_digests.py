@@ -86,3 +86,36 @@ def test_revision_digest_reuse_preserves_repository_validation(tmp_path, monkeyp
     assert result["reason"] == "state_invalid"
     assert result["brief"] is None
     assert message in result["error"]
+
+
+@pytest.mark.parametrize("field", ["cash_total_cny", "cash_secured_total_cny", "option_opening_available_cny"])
+@pytest.mark.parametrize("raw_value,expected_value", [
+    ("12.5", 12.5),
+    ("NaN", None),
+    ("1e999", None),
+    ("-Infinity", None),
+])
+@pytest.mark.parametrize("retired", [False, True])
+def test_funds_string_numeric_and_nonfinite_conversion_matches_with_already_json_safe(
+    field, raw_value, expected_value, retired,
+):
+    raw = _brief(run_id=f"funds-{field}-{raw_value}-{retired}")
+    raw["funds"] = {field: raw_value}
+    if retired:
+        raw[domain.RETIRED_DAILY_BRIEF_FIELDS[0]] = {"note": "legacy"}
+    base_brief, base_digests = domain.normalize_persisted_daily_decision_brief_with_digests(
+        deepcopy(raw), already_json_safe=False,
+    )
+    fast_brief, fast_digests = domain.normalize_persisted_daily_decision_brief_with_digests(
+        deepcopy(raw), already_json_safe=True,
+    )
+    assert fast_brief == base_brief
+    assert fast_digests == base_digests
+    assert fast_brief["funds"][field] == expected_value
+
+
+def test_already_json_safe_guard_fails_closed_on_unsanitized_bare_nan():
+    raw = _brief(run_id="bare-nan-guard")
+    raw["positions"] = [{"symbol": "NVDA", "unrealized": float("nan")}]
+    with pytest.raises(ValueError):
+        domain.normalize_persisted_daily_decision_brief_with_digests(raw, already_json_safe=True)
