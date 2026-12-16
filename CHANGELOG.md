@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+## 4.6.98 - 2026-12-16
+
+### Improvements
+- 每日决策简报正文和通知卡片为 CSP 开仓候选展示标的归零时的单张理论最大亏损及其占组合净值的比例。缺少净值或所需汇率时保留原币金额，显示“占组合暂不可用”。仅当占比严格超过 `notifications.daily_brief.csp_max_loss_nav_warning_threshold`（默认 `0.01`，即 1%）时显示“⚠️ 占组合 XX.XX%”，不影响筛选、排序或策略哈希。
+
 ## 4.6.97 - 2026-12-14
 
 ### Bug Fixes
