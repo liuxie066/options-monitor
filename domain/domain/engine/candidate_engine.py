@@ -960,7 +960,10 @@ def calculate_opening_candidate_metrics(
                 threshold=0,
             )
         period_return = net_premium / net_cash_basis
-        breakeven = strike - (net_premium / multiplier)
+        profit_per_share = net_premium / shares_per_contract
+        breakeven = strike - profit_per_share
+        if cny_rate is not None and cny_rate > 0:
+            out["max_loss_per_contract_cny"] = round(net_cash_basis * cny_rate, 6)
         out.update(
             {
                 "assignment_notional": round(assignment_notional, 6),
@@ -972,6 +975,10 @@ def calculate_opening_candidate_metrics(
                 "annualized_net_return": round(period_return * 365.0 / dte, 10),
                 "annualized_net_return_on_cash_basis": round(period_return * 365.0 / dte, 10),
                 "breakeven": round(breakeven, 6),
+                "max_profit_per_share": round(profit_per_share, 6),
+                "max_profit_per_contract": out["net_income"],
+                "max_loss_per_share": round(breakeven, 6),
+                "max_loss_per_contract": round(net_cash_basis, 6),
                 "net_assignment_discount_pct": round((spot - breakeven) / spot, 10),
                 "otm_pct": round((spot - strike) / spot, 10),
             }

@@ -112,7 +112,7 @@ def portfolio_concentration_fields(
     assignment = _first_float(row, "assignment_notional_cny", "cash_required_cny")
     covered = _first_float(row, "covered_notional_cny", "underlying_notional_cny")
     nav = _float(baseline.get("net_assets_cny"))
-    return {
+    fields = {
         **({"position_sizing_quote_recovery": evidence["quote_recovery"]} if evidence.get("quote_recovery") else {}),
         "position_sizing_basis": CANDIDATE_POSITION_SIZING_BASIS,
         "symbol_concentration_current": current,
@@ -150,6 +150,14 @@ def portfolio_concentration_fields(
         "concentration_unavailable_reason": ";".join(reasons) or None,
         "portfolio_risk_warnings": ";".join(risk_ctx.warnings) or None,
     }
+    if mode == "put":
+        loss = _float(row.get("max_loss_per_contract_cny"))
+        fields["max_loss_nav_pct_per_contract"] = (
+            loss / nav
+            if loss is not None and 0 < loss < float("inf") and nav is not None and 0 < nav < float("inf")
+            else None
+        )
+    return fields
 
 
 def _first_float(row: dict[str, Any], *keys: str) -> float | None:

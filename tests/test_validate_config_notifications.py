@@ -650,3 +650,10 @@ def test_notification_render_style_rejects_unknown_or_wrong_type() -> None:
             "notifications.render_style must be one of: compact, legacy",
             notifications={"render_style": value},
         )
+
+
+def test_csp_max_loss_warning_threshold_is_a_positive_fraction():
+    key = "csp_max_loss_nav_warning_threshold"
+    mod.validate_config(_config(notifications={"daily_brief": {key: 0.025}}))
+    for value in (0, -1, True, None, float("inf")):
+        _reject_config(f"notifications.daily_brief.{key} must be", notifications={"daily_brief": {key: value}})

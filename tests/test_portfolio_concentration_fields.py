@@ -90,3 +90,16 @@ def test_missing_option_snapshot_only_blocks_assigned_scenarios():
     fields = portfolio_concentration_fields(candidate(), mode="put", risk_ctx=replace(ctx, assignment_positions=None))
     assert fields["symbol_concentration_current"] == 0.1
     assert fields["symbol_concentration_after_existing_assignments"] is None
+
+
+def test_csp_max_loss_uses_current_nav_only():
+    row = candidate(max_loss_per_contract_cny=750)
+    ctx = context(positions=[option("put")])
+    key = "max_loss_nav_pct_per_contract"
+    assert portfolio_concentration_fields(row, mode="put", risk_ctx=ctx)[key] == 0.075
+    assert key not in portfolio_concentration_fields(row, mode="call", risk_ctx=ctx)
+    for missing in (context(cash=-1000), ShortVolPortfolioContext(10000, {}, {}, 0)):
+        assert portfolio_concentration_fields(row, mode="put", risk_ctx=missing)[key] is None
+    for loss in (None, float("nan"), float("inf"), 0, -1):
+        invalid = candidate(max_loss_per_contract_cny=loss)
+        assert portfolio_concentration_fields(invalid, mode="put", risk_ctx=ctx)[key] is None

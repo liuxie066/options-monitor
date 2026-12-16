@@ -161,6 +161,7 @@ def test_display_budget_migration_preview_apply_and_market_readback(tmp_path):
     old = legacy()
     new_limits = {"max_total_items": 24, "max_close_items": 0,
                   "max_roll_up_items": 8, "max_roll_down_items": 2,
+                  "csp_max_loss_nav_warning_threshold": 0.01,
                   "max_candidates_per_strategy": 6, "max_rejection_reasons": 4}
     old["notifications"] = {"enabled": False, "daily_brief": {
         **new_limits, "max_items_per_account": 2, "max_actions_per_priority": 1,

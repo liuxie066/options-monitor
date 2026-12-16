@@ -23,6 +23,14 @@ CONVERTER = CurrencyConverter(RATES)
 UNKNOWN = ShortVolPortfolioContext(None, {}, {}, None)
 
 
+def _check_put_payoff(metrics, case):
+    expected = case["metrics"]
+    assert metrics.pop("max_loss_per_contract") == expected["net_cash_basis"]
+    assert metrics.pop("max_loss_per_share") == expected["breakeven"]
+    assert metrics.pop("max_profit_per_contract") == expected["net_income"]
+    assert metrics.pop("max_profit_per_share") == round(expected["net_income"] / case["row"]["multiplier"], 6)
+
+
 @pytest.mark.parametrize("case", BASELINE["cases"], ids=lambda case: case["name"])
 def test_independent_old_source_baseline(case):
     before = deepcopy(case)
@@ -48,6 +56,11 @@ def test_independent_old_source_baseline(case):
             assert metrics.pop("net_sale_price") == round(
                 case["row"]["strike"] + case["metrics"]["net_income"] / case["row"]["multiplier"], 6,
             )
+        else:
+            _check_put_payoff(metrics, case)
+            loss = case["metrics"]["net_cash_basis"]
+            expected_cny = loss / 0.14 if case["row"]["currency"] == "USD" else loss * 0.920000046
+            assert metrics.pop("max_loss_per_contract_cny") == round(expected_cny, 6)
         assert metrics == {**case["metrics"], **case["cny_fields"]}
         strategy = resolve_strategy(mode=case["mode"], config=InsuranceUnderwritingConfig(max_abs_delta=None))
         result = evaluate_candidates([case["policy_row"]], strategy=strategy)
@@ -93,6 +106,7 @@ def test_cc_cost_and_spot_floor_and_missing_fx():
     m0 = calculate_metrics(c["row"], mode="put", now_utc=datetime.fromisoformat(c["now_utc"]))
     assert m0.pop("quote_integrity_mode") == "v2"
     m0.pop("half_spread_cost")
+    _check_put_payoff(m0, c)
     assert m0 == c["metrics"]
 
 
@@ -195,6 +209,14 @@ def test_complete_passes_and_representatives_and_experimental_order():
     strategy = resolve_strategy(mode="put", config=InsuranceUnderwritingConfig())
     default = evaluate_candidates(rows, strategy=strategy)
     experiment = evaluate_candidates(rows, strategy=replace(strategy, ranking_profile="concentration_first"))
+    enriched = evaluate_candidates([
+        {**row, "max_loss_per_contract": 10000, "max_loss_nav_pct_per_contract": 2 / (i + 1)}
+        for i, row in enumerate(rows)
+    ], strategy=strategy)
+    assert enriched["identity"]["effective_policy_hash"] == default["identity"]["effective_policy_hash"]
+    assert [d["accepted"] for d in enriched["decisions"]] == [d["accepted"] for d in default["decisions"]]
+    for key in ("accepted", "representatives"):
+        assert [r["contract_symbol"] for r in enriched[key]] == [r["contract_symbol"] for r in default[key]]
     assert len(default["decisions"]) == 5
     assert len(default["accepted"]) == 4
     assert [r["contract_symbol"] for r in default["representatives"]] == ["NVDA-1", "AMD-1"]
