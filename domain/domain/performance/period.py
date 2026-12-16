@@ -111,6 +111,9 @@ class PeriodWindow:
     valuation_open_at_ms: int
     valuation_end_at_ms: int
     status: str
+    # A request for today and a rolling request can have identical timestamps.
+    # Keep that distinction internally without changing the legacy wire format.
+    explicit_end: bool = False
 
     @property
     def is_current(self) -> bool:
@@ -215,6 +218,7 @@ def normalize_performance_period(
         valuation_open_at_ms=start_at_ms - 1,
         valuation_end_at_ms=end_exclusive_ms - 1,
         status=status,
+        explicit_end=bool(request.as_of_date) or kind in {"month", "year"} or cutoff_ms_override is not None,
     )
 
 

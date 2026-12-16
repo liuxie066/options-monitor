@@ -131,9 +131,12 @@ def option_performance_report_tool(
     if url:
         from src.infrastructure.option_performance_client import query_option_performance
 
-        return query_option_performance(payload, url=url, token=os.environ.get("OM_PERFORMANCE_SERVICE_TOKEN", ""))
+        return query_option_performance(payload, url=url, token=os.environ.get("OM_PERFORMANCE_SERVICE_TOKEN", ""),
+                                        replay_at_ms=now_ms if payload.get("basis") == "evaluation" else None)
     return query_local_option_performance(
         payload, load_runtime_config=load_runtime_config,
+        evaluation_evidence_file=(os.environ.get("OM_PERFORMANCE_EVIDENCE_FILE", "").strip() or None)
+                                 if payload.get("basis") == "evaluation" and "evidence_file" not in payload else None,
         resolve_public_data_config_path=resolve_public_data_config_path,
         normalize_broker=normalize_broker, resolve_option_positions_repo=resolve_option_positions_repo,
         build_option_period_performance=build_option_period_performance,

@@ -735,6 +735,63 @@ def open_performance_query_repo(sqlite_path: str | Path) -> Any:
 
 
 class _ReadOnlyPerformanceQueryRepository(_ReadOnlyTradeReconciliationEvidenceRepository):
+    @staticmethod
+    def _event_scope(accounts: tuple[str, ...], broker: str | None, *, indexed_owner: bool) -> tuple[str, str, tuple]:
+        """Filter by the index owner first. A contradictory selected payload must fail closed."""
+        if not accounts:
+            return "event_json", "", ()
+        owner = "lower(trim(coalesce(json_extract(event_json,'$.contract_key.account'),json_extract(event_json,'$.account'))))"
+        # Historical event tables have no owner index. Scope their canonical
+        # JSON in SQL too, without a migration or an unscoped fallback.
+        indexed = "nullif(lower(trim(account)), '')" if indexed_owner else "NULL"
+        marks = ",".join("?" for _ in accounts)
+        where = f" WHERE coalesce({indexed}, {owner}) IN ({marks})"
+        # Never return a different owner's JSON to the application. A NULL is
+        # explicitly rejected by the strict decoder instead of dropping a trade.
+        column = f"CASE WHEN {owner}=coalesce({indexed},{owner}) THEN event_json END AS event_json"
+        if broker:
+            venue = "coalesce(json_extract(event_json,'$.contract_key.broker'),json_extract(event_json,'$.broker'))"
+            where += f" AND (om_broker({venue}) IN (?, '') OR {owner} IS NOT coalesce({indexed},{owner}))"
+            return column, where, (*accounts, broker)
+        return column, where, accounts
+
+    def read_evaluation_inputs(self, *, accounts: tuple[str, ...] = (), broker: str | None = None) -> dict[str, Any]:
+        """Freeze the required sources in one scoped transaction, including carry-in and late voids."""
+        from domain.domain.option_position_identity import normalize_broker
+        from src.infrastructure.performance_evidence_sqlite import read_evaluation_facts
+
+        broker = normalize_broker(broker) if broker else None
+        with closing(self._connect()) as conn:
+            conn.create_function("om_broker", 1, normalize_broker, deterministic=True)
+            conn.execute("BEGIN")
+            if not self._table_exists(conn, "trade_events"):
+                raise sqlite3.DatabaseError("evaluation requires the canonical trade event table")
+            result = {"source_status": {}}
+            for table, key in (("trade_events", "event_id"), ("assigned_stock_events", "stock_event_id")):
+                present = self._table_exists(conn, table)
+                result["source_status"][table] = "received" if present else "uncollected"
+                indexed = present and any(r["name"] == "account" for r in conn.execute(f"PRAGMA table_info({table})"))
+                column, where, params = self._event_scope(accounts, broker, indexed_owner=indexed)
+                events = self._read_json_query_from_conn(
+                    conn, f"SELECT {column} FROM {table}{where} ORDER BY trade_time_ms, {key}",
+                    params, column="event_json", strict=True,
+                ) if present else []
+                result[table] = [trade_event_application_payload(row) for row in events] if table == "trade_events" else events
+            # Position lots are projected from the selected events. No need to
+            # materialize the store-wide cache or unrelated lifecycle tables.
+            owners = " WHERE account IN (" + ",".join("?" for _ in accounts) + ")" if accounts else ""
+            for table in ("wheel_events", "strategy_group_identities", "performance_valuation_marks", "performance_fx_rate_facts"):
+                present = self._table_exists(conn, table)
+                result["source_status"][table] = "received" if present else "uncollected"
+                if not present:
+                    result[table] = []
+                elif table.startswith("performance_"):
+                    result[table] = read_evaluation_facts(conn, table, accounts=accounts, broker=broker)
+                else:
+                    result[table] = [dict(row) for row in conn.execute(
+                        f"SELECT * FROM {table}{owners} ORDER BY rowid", accounts)]
+            return result
+
     def list_trade_events(self) -> list[dict[str, Any]]:
         from src.application.ledger.repository_core import assert_final_lot_identity_shape
 

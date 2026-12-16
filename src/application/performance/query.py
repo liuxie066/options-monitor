@@ -9,10 +9,14 @@ from threading import Lock
 from typing import Any
 
 from src.application.ledger.api import performance_ledger_cache_token
-from src.application.performance.query_contracts import PerformanceQueryError
+from src.application.performance.query_contracts import (
+    EVALUATION_FILTERS, EVALUATION_PERIODS, EVALUATION_STRATEGIES, EVALUATION_VIEWS, EXACT_WINDOW_FIELDS, PerformanceQueryError,
+)
+from domain.domain.trade_contract_identity import canonical_contract_symbol
 from src.application.query_cursor import CursorError, decode_cursor, digest, encode_cursor
 from domain.domain.ledger.position_fields import normalize_account
 from domain.domain.performance.period import PeriodRequest, PeriodWindow, normalize_performance_period
+from domain.domain.performance.evaluation_window import EvaluationWindow, evaluation_calendar_window
 from src.application.account_config import accounts_from_config
 
 _OPTION_PERFORMANCE_INPUT_FIELDS = frozenset(
@@ -33,6 +37,8 @@ _OPTION_PERFORMANCE_INPUT_FIELDS = frozenset(
         "symbol",
         "limit",
         "cursor",
+        "evidence_file",
+        *EXACT_WINDOW_FIELDS, *EVALUATION_FILTERS,
     }
 )
 
@@ -57,8 +63,42 @@ def normalize_option_performance_request(
     if config_key not in {"us", "hk"}:
         raise PerformanceQueryError("INPUT_ERROR", "config_key must be us or hk")
     basis = payload.get("basis", "terminated")
-    if basis not in ("terminated", "opening_cohort", "cashflow"):
-        raise PerformanceQueryError("INPUT_ERROR", "basis must be terminated, opening_cohort, or cashflow")
+    if basis not in ("terminated", "opening_cohort", "cashflow", "evaluation"):
+        raise PerformanceQueryError("INPUT_ERROR", "basis must be terminated, opening_cohort, cashflow, or evaluation")
+    if basis == "evaluation" and (payload.get("include_rows") or any(
+        name in payload for name in ("view", "group_by", "symbol", "limit", "cursor")
+    )):
+        raise PerformanceQueryError("INPUT_ERROR", "Evaluation does not use legacy row pagination.")
+    if "evidence_file" in payload and basis != "evaluation":
+        raise PerformanceQueryError("INPUT_ERROR", "evidence_file requires basis=evaluation.")
+    if "evidence_file" in payload and (not isinstance(payload["evidence_file"], str) or not payload["evidence_file"].strip()):
+        raise PerformanceQueryError("INPUT_ERROR", "evidence_file must be a nonempty local file path.")
+    if basis != "evaluation" and any(k in payload for k in EVALUATION_FILTERS):
+        raise PerformanceQueryError("INPUT_ERROR", "Evaluation filters require basis=evaluation.")
+    selectors = {}
+    if basis == "evaluation":
+        view = payload.get("eval_view", "overview")
+        if view not in EVALUATION_VIEWS:
+            raise PerformanceQueryError("INPUT_ERROR", "Invalid evaluation view.")
+        selectors["eval_view"] = view
+        if "eval_symbol" in payload:
+            symbol = payload["eval_symbol"]
+            if not isinstance(symbol, str) or not 0 < len(symbol.strip()) <= 128 or not canonical_contract_symbol(symbol):
+                raise PerformanceQueryError("INPUT_ERROR", "Invalid evaluation symbol.")
+            selectors["eval_symbol"] = canonical_contract_symbol(symbol)
+        if "eval_strategy" in payload:
+            owner = payload["eval_strategy"]
+            if not isinstance(owner, str) or owner.lower() not in EVALUATION_STRATEGIES:
+                raise PerformanceQueryError("INPUT_ERROR", "Invalid evaluation strategy.")
+            selectors["eval_strategy"] = owner.lower()
+        if view in ("strategy", "symbol", "account", "behavior", "capital") and len(selectors) > 1:
+            raise PerformanceQueryError("INPUT_ERROR", "Use a cycle, trade, collateral or gaps view for detail filters.")
+    exact_fields = set(EXACT_WINDOW_FIELDS)
+    exact = bool(exact_fields & payload.keys())
+    if exact and (basis != "evaluation" or not exact_fields <= payload.keys()):
+        raise PerformanceQueryError("INPUT_ERROR", "Exact windows require basis=evaluation, window_kind, start_at_ms, and end_at_ms.")
+    if exact and any(key in payload for key in ("period", "as_of_date", "month", "year")):
+        raise PerformanceQueryError("INPUT_ERROR", "Choose an exact window or a calendar period, not both.")
     if basis == "cashflow" and (payload.get("include_rows") or payload.get("view", "summary") != "summary"
                                or any(name in payload for name in ("group_by", "symbol", "limit", "cursor"))):
         raise PerformanceQueryError("INPUT_ERROR", "Cashflow reconciliation supports summary only.")
@@ -66,13 +106,24 @@ def normalize_option_performance_request(
     if include_rows is not None and not isinstance(include_rows, bool):
         raise PerformanceQueryError("INPUT_ERROR", "include_rows must be a boolean")
     try:
-        period_request = PeriodRequest.from_mapping(
-            {name: payload[name] for name in ("period", "as_of_date", "month", "year") if name in payload}
-        )
+        kind = str(payload.get("period") or ("ytd" if basis == "evaluation" else "mtd")).strip().lower()
+        extended = basis == "evaluation" and kind in EVALUATION_PERIODS
+        period_request = PeriodRequest.from_mapping({"period": "ytd" if extended else kind,
+            **{name: payload[name] for name in ("as_of_date", "month", "year") if name in payload}})
         window = normalize_performance_period(
             period_request,
             report_now_ms=now_ms,
         )
+        if extended:
+            window = evaluation_calendar_window(kind, window)
+        if exact:
+            window = EvaluationWindow(payload["window_kind"], payload["start_at_ms"], payload["end_at_ms"])
+            cutoff_now = now_ms if now_ms is not None else int(datetime.now(timezone.utc).timestamp() * 1000)
+            # A current calendar page freezes [start, now + 1). Its last
+            # included millisecond is now, including a same-tick replay.
+            last_included = window.effective_end_exclusive_at_ms - int(window.balance_boundary == "before_events")
+            if last_included > cutoff_now:
+                raise ValueError("evaluation window cannot end in the future")
     except ValueError as exc:
         raise PerformanceQueryError("INPUT_ERROR", str(exc)) from exc
 
@@ -90,7 +141,7 @@ def normalize_option_performance_request(
         "data_config": payload.get("data_config"),
         "account": account,
         "broker": broker,
-        "period": period_request.period,
+        "period": kind, **selectors,
         "as_of_date": period_request.as_of_date,
         "month": period_request.month,
         "year": period_request.year,
@@ -100,6 +151,12 @@ def normalize_option_performance_request(
     normalized.update(
         {name: payload[name] for name in ("view", "group_by", "symbol", "limit", "cursor") if name in payload}
     )
+    if "evidence_file" in payload:
+        normalized["evidence_file"] = payload["evidence_file"]
+    if exact:
+        for key in ("period", "as_of_date", "month", "year"):
+            normalized.pop(key, None)
+        normalized.update({key: payload[key] for key in exact_fields})
     return normalized, window
 
 
@@ -251,6 +308,7 @@ def option_performance_report_tool(
     repo_base,
     mask_path,
     now_ms: int | None = None,
+    evaluation_evidence_file=None,
 ) -> tuple[dict[str, Any], list[str], dict[str, Any]]:
     from src.application.performance.service import OptionPerformanceReadError, build_option_period_performance as canonical_report
 
@@ -306,6 +364,11 @@ def option_performance_report_tool(
             "include_rows": request["include_rows"],
             "basis": request["basis"],
         }
+        if request["basis"] == "evaluation":
+            arguments["evidence_file"] = evaluation_evidence_file or request.get("evidence_file")
+            if build_option_period_performance is canonical_report:
+                arguments["evaluation_config"] = cfg
+            arguments.update({k: request[k] for k in EVALUATION_FILTERS if k in request})
         observation = (performance_ledger_cache_token(repo)
                        if paged and query["view"] != "summary" and build_option_period_performance is canonical_report
                        else None)

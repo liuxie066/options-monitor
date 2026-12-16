@@ -76,6 +76,7 @@ def prepare_portfolio_contexts(
     account_state_dirs: Mapping[str, Path],
     shared_state_dir: Path,
     timeout_sec: float,
+    smoke: bool = False,
     fx_snapshot_sha256: str | None = None,
     python_executable: Path | None = None,
     kill_grace_sec: float = DEFAULT_KILL_GRACE_SEC,
@@ -276,6 +277,7 @@ def prepare_portfolio_contexts(
             authority = authorities_by_account[account]
             request_payload = {
                 "schema_version": "prepared_portfolio_context_worker_request.v1",
+                "smoke": smoke,
                 "token": token,
                 "run_id": run_id_norm,
                 "account": account,
@@ -797,6 +799,16 @@ def run_worker(request_path: Path) -> int:
         if fx_hash is not None:
             context = dict(context)
             context["fx_snapshot_sha256"] = fx_hash
+        if request.get("smoke") is False and context.get("context_source") == "futu_direct":
+            # Optional evidence must never change the result of preparing an account.
+            try:
+                from src.application.futu_resource_observation import capture_scope
+
+                scope = capture_scope(context, cfg, account, account_config_sha256)
+                if scope is not None:
+                    context = {**context, "evaluation_resource_scope": scope}
+            except Exception:
+                logs.append("evaluation_resource_scope_unavailable")
         source_name, source_account = _resolve_context_source_binding(
             config=cfg,
             account=account,

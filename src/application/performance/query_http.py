@@ -7,6 +7,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
 from pathlib import Path
 import socket
+import time
 
 from src.application.account_config import accounts_from_config
 from src.application.agent_tool_config import load_runtime_config, repo_base
@@ -16,6 +17,7 @@ from src.application.agent_tools.runtime_helpers import normalize_broker, resolv
 from src.application.ledger.api import open_performance_query_ledger_from_data_config
 from src.application.performance.query import normalize_option_performance_request, option_performance_report_tool
 from src.application.performance.service import build_option_period_performance
+from src.application.performance.evaluation_evidence import EvaluationEvidenceError
 from src.infrastructure.option_performance_client import (
     API_VERSION,
     QUERY_PATH,
@@ -31,9 +33,13 @@ CONNECTION_TIMEOUT_SECONDS = 5
 
 
 def create_performance_query_server(
-    *, config_key: str, config_path: str | Path, token: str, data_config: str | Path | None = None, port: int = 8766
+    *, config_key: str, config_path: str | Path, token: str, data_config: str | Path | None = None, port: int = 8766,
+    evidence_file: str | Path | None = None,
 ) -> HTTPServer:
     validate_service_token(token)
+    if evidence_file is not None:
+        from src.application.performance.evaluation_evidence import load_evaluation_evidence
+        load_evaluation_evidence(evidence_file)
     if config_key not in {"us", "hk"} or type(port) is not int or not 0 <= port <= 65535:
         raise PerformanceQueryError("INPUT_ERROR", "Choose config_key=us|hk and a valid port.")
     bound_path, cfg = load_runtime_config(config_key=config_key, config_path=config_path)
@@ -123,25 +129,41 @@ def create_performance_query_server(
                         and value is not None
                         and not isinstance(value, str)
                         and not (name == "year" and type(value) is int)
+                        and not (payload.get("basis") == "evaluation" and name in {"start_at_ms", "end_at_ms"} and type(value) is int)
                     ):
                         raise PerformanceQueryError("INPUT_ERROR", "Performance query field types are invalid.")
-                if any(payload.get(name) not in (None, "") for name in ("config_path", "data_config")):
+                if "evidence_file" in payload or any(payload.get(name) not in (None, "") for name in ("config_path", "data_config")):
                     raise PerformanceQueryError(
-                        "INPUT_ERROR", "Service mode does not accept config_path or data_config overrides."
+                        "INPUT_ERROR", "Service mode does not accept config_path, data_config, or evidence_file overrides."
                     )
-                request, _window = normalize_option_performance_request(payload, normalize_broker=normalize_broker)
+                replay = self.headers.get_all("X-OM-Evaluation-Replay-Ms", [])
+                now_ms = None
+                if replay:
+                    if (payload.get("basis") != "evaluation" or len(replay) != 1 or not replay[0].isascii()
+                            or not replay[0].isdigit() or len(replay[0]) > 15
+                            or not 0 < int(replay[0]) <= time.time_ns() // 1_000_000):
+                        raise PerformanceQueryError("INPUT_ERROR", "Invalid evaluation replay time.")
+                    now_ms = int(replay[0])
+                request, _window = normalize_option_performance_request(payload, normalize_broker=normalize_broker, now_ms=now_ms)
                 if request["config_key"] != config_key or (request["account"] and request["account"] not in accounts):
                     raise PerformanceQueryError("SCOPE_ERROR", "Performance query is outside the bound service scope.")
-                data, warnings, meta = option_performance_report_tool(
-                    payload,
-                    load_runtime_config=lambda **kw: (bound_path, cfg),
-                    resolve_public_data_config_path=lambda *args: bound_data,
-                    normalize_broker=normalize_broker,
-                    resolve_option_positions_repo=lambda **kw: (_resolved, reader),
-                    build_option_period_performance=build_option_period_performance,
-                    repo_base=repo_base,
-                    mask_path=lambda path: "<bound-runtime>",
-                )
+                try:
+                    data, warnings, meta = option_performance_report_tool(
+                        payload,
+                        load_runtime_config=lambda **kw: (bound_path, cfg),
+                        resolve_public_data_config_path=lambda *args: bound_data,
+                        normalize_broker=normalize_broker,
+                        resolve_option_positions_repo=lambda **kw: (_resolved, reader),
+                        build_option_period_performance=build_option_period_performance,
+                        repo_base=repo_base,
+                        mask_path=lambda path: "<bound-runtime>",
+                        evaluation_evidence_file=evidence_file,
+                        now_ms=now_ms,
+                    )
+                except EvaluationEvidenceError as exc:
+                    if evidence_file is not None:
+                        raise PerformanceQueryError("READ_ERROR", "Bound evaluation evidence is unavailable.") from exc
+                    raise
                 self._send(200, data=data, warnings=warnings, meta=meta)
             except (PerformanceQueryError, AgentToolError) as exc:
                 error = PerformanceQueryError(exc.code, exc.message, hint=exc.hint, details=exc.details)

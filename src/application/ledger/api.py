@@ -71,6 +71,8 @@ from src.application.ledger.commands import (
     verify_position_lot_projection,
 )
 from src.application.ledger.event_codec import (
+    import_stored_trade_events,
+    stored_trade_event_to_ledger_event,
     trade_event_application_payload,
     valid_void_target_event_id,
 )
@@ -79,7 +81,6 @@ from src.application.ledger.assigned_stock_projection import (
     WHEEL_READ_MODEL_SCHEMA,
     resolve_wheel_batch_from_rows,
     resolve_wheel_branch_from_rows,
-    build_assigned_stock_projection_from_rows,
     build_wheel_read_model_from_rows,
     build_wheel_read_model_with_capacity_from_rows,
     project_assigned_stock_lifecycle_from_rows,
@@ -94,6 +95,7 @@ from src.application.ledger.external_event_key import (
     read_execution_event_candidates,
 )
 from src.application.ledger.read_only_evidence import (
+    open_performance_query_repo,
     read_assigned_stock_query_inputs,
     read_trade_intake_recovery_snapshot,
     open_option_execution_preview_repo,
@@ -270,6 +272,8 @@ from src.application.ledger.decision_snapshot import (
     validate_position_fact_snapshot_contract,
 )
 from src.application.ledger.combo_membership import (
+    resolve_combo_assignment_proof,
+    resolve_combo_group_membership,
     validate_combo_group_membership,
     validate_combo_pair_success,
 )
@@ -464,7 +468,6 @@ __all__ = [
     "reject_wheel_linkage",
     "resolve_wheel_batch_from_rows",
     "WHEEL_READ_MODEL_SCHEMA",
-    "build_assigned_stock_projection_from_rows",
     "build_wheel_read_model_from_rows",
     "build_wheel_read_model_with_capacity_from_rows",
     "trade_attribution_capacity_check",
@@ -642,6 +645,7 @@ __all__ = [
     "open_position_ledger_from_data_config",
     "open_position_query_ledger_from_data_config",
     "open_performance_query_ledger_from_data_config",
+    "open_performance_query_repo",
     "performance_ledger_cache_token",
     "open_position_ledger_from_runtime_config",
     "read_position_query_ledger",
@@ -702,6 +706,8 @@ __all__ = [
     "refresh_position_lot_projection",
     "resolve_broker_trade_close_lots",
     "resolve_broker_trade_close_targets",
+    "resolve_combo_assignment_proof",
+    "resolve_combo_group_membership",
     "resolve_manual_position_close_lot",
     "resolve_manual_position_close_target",
     "resolve_position_lot_snapshots",
@@ -713,6 +719,8 @@ __all__ = [
     "finalize_trade_event_decision_projection",
     "preview_current_decision_projection_oracle",
     "trade_event_economic_allocations",
+    "import_stored_trade_events",
+    "stored_trade_event_to_ledger_event",
     "trade_event_application_payload",
     "trade_event_log",
     "trade_event_page",

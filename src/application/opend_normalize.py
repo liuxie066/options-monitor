@@ -7,6 +7,13 @@ import math
 from typing import Any
 
 
+# The snapshot writer and historical reader must recognize the same native columns.
+POSITION_ACCOUNT_FIELDS = ("acc_id", "account_id", "trade_acc_id", "trd_acc_id", "accID")
+POSITION_CODE_FIELDS = ("code", "stock_code", "symbol")
+POSITION_QUANTITY_FIELDS = ("qty", "quantity", "hold_qty", "shares")
+POSITION_CURRENCY_FIELDS = ("currency", "currency_code", "ccy")
+
+
 def normalize_iv(iv: float | None) -> float | None:
     """Convert OpenD's percent-valued IV to the downstream decimal contract."""
     try:

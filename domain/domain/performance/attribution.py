@@ -1,18 +1,28 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Mapping
+from typing import Any, Mapping, Sequence
 
 from domain.domain.ledger.events import TradeEvent
 from domain.domain.performance.models import StrategyAttribution
-from domain.domain.strategy_membership import (
-    resolve_expiry_structure,
-    resolve_strategy_metadata,
-)
+from domain.domain.strategy_membership import resolve_strategy_metadata
 
 _COMBO_YIELD = "combo_yield"
 _FUNDING_PUT = "funding_put"
 _PARTICIPATION_CALL = "participation_call"
+
+
+def valid_combo_group_ids(open_events: Sequence[TradeEvent]) -> set[str]:
+    """Shared two-member check for the cashflow and weighted performance views."""
+    counts: dict[str, int] = {}
+    for event in open_events:
+        resolved = resolve_strategy_metadata(event.raw_payload, source_id=event.event_id)
+        group = resolved.metadata.strategy_group_id or ""
+        if not resolved.issues and group and (
+            resolved.metadata.strategy == _COMBO_YIELD or group.startswith(f"{_COMBO_YIELD}:")
+        ):
+            counts[group] = counts.get(group, 0) + 1
+    return {group for group, count in counts.items() if count == 2}
 
 
 @dataclass(frozen=True)
@@ -97,24 +107,9 @@ def _text(value: Any) -> str:
     return str(value or "").strip()
 
 
-def resolve_expiry_structure_from_fields(
-    snapshot: Mapping[str, Any] | None,
-    payload: Mapping[str, Any] | None,
-) -> str | None:
-    """Resolve Combo expiry structure with the same fallback as the lifecycle layer.
-
-    Explicit ``expiry_structure`` wins; otherwise ``structure_mode`` maps
-    ``same_expiry_pair`` to ``same_expiry`` and any other explicit value to
-    ``unknown`` (fail-closed: unsupported structures must not be treated as
-    same-expiry). Missing structure metadata stays ``None`` so production
-    same-expiry rows keep their serialized shape.
-    """
-    return resolve_expiry_structure(snapshot, payload)
-
-
 __all__ = [
     "AttributionResolution",
     "resolve_allocation_attribution",
     "resolve_event_attribution",
-    "resolve_expiry_structure_from_fields",
+    "valid_combo_group_ids",
 ]

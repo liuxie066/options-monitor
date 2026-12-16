@@ -53,10 +53,30 @@ def test_catalog_and_scene_preserve_all_baseline_input_constraints() -> None:
     # selectors exactly reproduces every prior tool constraint/default.
     baseline = deepcopy(catalog)
     performance_schema = next(item["input_schema"] for item in baseline if item["name"] == "option_performance_report")
-    assert _without_descriptions(performance_schema["properties"].pop("basis")) == {
-        "type": "string", "enum": ["terminated", "cashflow", "opening_cohort"],
+    properties = performance_schema["properties"]
+    assert _without_descriptions(properties.pop("basis")) == {
+        "type": "string", "enum": ["terminated", "cashflow", "opening_cohort", "evaluation"],
     }
-    # The new basis selector is the only constraint change in this task.
+    # Strip exactly the additive evaluation contract before checking the old
+    # catalog. Include all original filters, limits, types and defaults.
+    assert properties["eval_view"]["enum"].pop() == "capital"
+    assert properties["eval_view"]["enum"][1:3] == ["behavior", "collateral"]
+    del properties["eval_view"]["enum"][1:3]
+    assert properties["eval_strategy"]["enum"][2:4] == ["long_call", "long_put"]
+    del properties["eval_strategy"]["enum"][2:4]
+    evaluation = {
+        "eval_view": {"type": "string", "enum": ["overview", "strategy", "symbol", "cycle", "trade", "gaps", "account"]},
+        "eval_strategy": {"type": "string", "enum": ["csp", "cc", "csp_lc", "cc_lp", "unattributed", "other"]},
+        "eval_symbol": {"type": "string", "minLength": 1, "maxLength": 128},
+        "window_kind": {"type": "string", "enum": ["statement", "observation"]},
+        "start_at_ms": {"type": "integer", "minimum": 1},
+        "end_at_ms": {"type": "integer", "minimum": 1},
+    }
+    for name, expected in evaluation.items():
+        assert _without_descriptions(properties.pop(name)) == expected
+    assert properties["period"]["enum"][4:] == [
+        "day", "week", "quarter", "rolling30", "rolling90", "rolling1y", "inception"]
+    del properties["period"]["enum"][4:]
     assert _constraint_fingerprint(baseline) == "7af33ee533c388856dd2802406732ffa8f22859dd3abaceaa01b17fcd36dad18"
     positions_schema = next(item["input_schema"] for item in baseline if item["name"] == "option_positions_read")
     additions = {

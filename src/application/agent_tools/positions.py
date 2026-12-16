@@ -14,7 +14,10 @@ from src.application.agent_tools.operations_impl import (
 )
 from src.application.agent_tools.materialization_impl import option_performance_report_tool
 from src.application.agent_tools.performance_presentation import present_option_performance
-from src.application.performance.query_contracts import PerformanceQueryError
+from src.application.performance.query_contracts import (
+    EVALUATION_FILTERS, EVALUATION_STRATEGIES, EVALUATION_VIEWS, EXACT_WINDOW_FIELDS,
+    PERFORMANCE_PERIODS, PerformanceQueryError,
+)
 from src.application.agent_tools.base import AgentTool, build_agent_tool
 from src.application.positions.inspection import build_lot_event_history
 from src.application.positions.inspection import inspect_projection_state
@@ -376,6 +379,20 @@ _OPTION_POSITIONS_INSPECT_OUTPUT_CONTRACT = {
 
 
 def _option_performance_output_contract(payload: Mapping[str, Any]) -> dict[str, Any]:
+    if payload.get("basis") == "evaluation":
+        facts = ["schema_version", "basis", "primary_view", "period", "scope", "quality", "homepage", "detail", "rows"]
+        return {"evidence_type": "aggregate", "bounded_projection": "contract_fields",
+                "coverage": "source_declared", "freshness": "source_declared", "pagination": {"mode": "keyset"},
+                "source_label": "OM option performance", "fact_fields": facts,
+                "model_value_fields": facts + ["coverage", "pagination", "next_cursor", "continuation_status",
+                                               "text", "body_range", "body_complete"],
+                "model_preview_fields": ["primary_view", "period", "scope", "homepage", "detail", "rows"],
+                "freshness_fields": ["period.freshness_status", "period.effective_end_exclusive_at_ms",
+                                     "period.valuation_end_at_ms", "period.snapshot_status"],
+                "missing_data_fields": ["quality.strategy_coverage.missing_reasons", "homepage.*.behavior.net_pnl.missing_reasons",
+                    "homepage.*.earnings.net_pnl.missing_reasons",
+                    "homepage.*.risk.sharpe.missing_reasons", "homepage.*.capital_efficiency.full_period_return.missing_reasons",
+                    "homepage.*.capital_efficiency.allocated_return.missing_reasons"]}
     contract = dict(_OPTION_PERFORMANCE_OUTPUT_CONTRACT)
     fields = list(contract["model_value_fields"])
     if not any(name in payload for name in ("view", "group_by", "symbol", "limit", "cursor")):
@@ -393,10 +410,12 @@ def _mask_path_str(value: Any) -> str:
 def _option_performance_report_tool(
     payload: dict[str, Any],
 ) -> tuple[dict[str, Any], list[str], dict[str, Any]]:
+    if "evidence_file" in payload or "evaluation_evidence_file" in payload:
+        raise AgentToolError("INPUT_ERROR", "The evidence source is process-bound.")
     try:
         return present_option_performance(
-            payload, query=lambda request: option_performance_report_tool(
-                request,
+            payload, query=lambda request, now_ms=None: option_performance_report_tool(
+                request, now_ms=now_ms,
                 load_runtime_config=load_runtime_config,
                 resolve_public_data_config_path=resolve_public_data_config_path,
                 normalize_broker=normalize_broker,
@@ -1041,42 +1060,49 @@ def _normalize_option_performance_bot_input(payload: Mapping[str, Any]) -> dict[
     as_of_date = normalized.get("as_of_date")
     if "as_of_date" in normalized and isinstance(as_of_date, str) and not as_of_date.strip():
         raise ValueError("as_of_date must be non-empty when provided")
+    if normalized.get("basis") == "evaluation":
+        if not any(k in normalized for k in EXACT_WINDOW_FIELDS):
+            normalized.setdefault("period", "ytd")
+        return normalized
     if not any(name in normalized for name in ("view", "group_by", "symbol", "limit", "cursor")):
         normalized["view"] = "summary"
     return normalized
 
 
 _PERFORMANCE_BASIS_INPUT = {
-    "type": "string", "enum": ["terminated", "cashflow", "opening_cohort"],
-    "description": "Default terminated income; cashflow for reconciliation; opening_cohort for batch analysis.",
+    "type": "string", "enum": ["terminated", "cashflow", "opening_cohort", "evaluation"],
 }
 
 
 _PERFORMANCE_READ_INPUT = {
     "basis": _PERFORMANCE_BASIS_INPUT,
-    "view": {"type": "string", "enum": ["summary", "breakdowns", "rows"], "description": "Summary or existing breakdown/detail pages"},
-    "group_by": {"type": "string", "enum": ["opening_years", "opening_months", "accounts", "currencies", "leg_types", "attribution_strategies", "parent_universes", "symbols"], "description": "Existing breakdown dimension; default symbols"},
-    "symbol": {"type": "string", "minLength": 1, "maxLength": 128, "description": "Symbol for breakdowns or rows"},
+    "eval_view": {"type": "string", "enum": list(EVALUATION_VIEWS)},
+    "eval_strategy": {"type": "string", "enum": list(EVALUATION_STRATEGIES)},
+    "eval_symbol": {"type": "string", "minLength": 1, "maxLength": 128},
+    "window_kind": {"type": "string", "enum": ["statement", "observation"]},
+    "start_at_ms": {"type": "integer", "minimum": 1},
+    "end_at_ms": {"type": "integer", "minimum": 1},
+    "view": {"type": "string", "enum": ["summary", "breakdowns", "rows"]},
+    "group_by": {"type": "string", "enum": ["opening_years", "opening_months", "accounts", "currencies", "leg_types", "attribution_strategies", "parent_universes", "symbols"]},
+    "symbol": {"type": "string", "minLength": 1, "maxLength": 128},
     "limit": {"type": "integer", "minimum": 1, "maximum": 40},
-    "cursor": {"type": "string", "minLength": 1, "maxLength": 8192, "description": "Keep filters; ledger changes invalidate cursors"},
+    "cursor": {"type": "string", "minLength": 1, "maxLength": 8192},
 }
 
 
 OPTION_PERFORMANCE_REPORT_TOOL = build_agent_tool(
     name="option_performance_report",
-    catalog_summary="默认查询本月已终结期权净收益；对账现金流和开仓批次分析需明确选择。",
+    catalog_summary="期权表现用 evaluation，默认今年按交易行为，另查策略和担保。原收益、对账、开仓批次保留。",
     description=(
-        "Read-only; default mtd/terminated: 本月已终结期权净收益. Select ended shares by actual close/expiry/"
-        "assignment/exercise time, including carry-in and partial closes. Include allocated opening cash "
-        "and actual option fees; exclude stock principal, fees and PnL. Rows, groups, wins and returns use "
-        "this basis. cashflow is reconciliation (summary only); opening_cohort is explicit batch analysis. "
-        "Never substitute cash metrics for income. Cohort open returns assume expiry; daily principal "
-        "includes carry-in and is not the return denominator. CNY uses persisted event FX, never live quotes/FX. "
-        "actual_fee_missing/fee_estimated mean unconfirmed actual fees, not sync status; never estimate net amounts. "
-        "Only independent current evidence proves pending sync; preserve failed or overdue evidence. A hash change "
-        "proves neither rebuild loss/actor nor rebuild/backfill. freshness.as_of is statistical cutoff, "
-        "not sync time. Explain gaps only for affected metrics/currencies."
-
+        "今年期权策略表现 basis=evaluation (YTD). Lead with behavior including unattributed lots. Keep strategy, collateral "
+        "and behavior separate via eval_view. No sums across views or implied CSP/CC. Show subtotal, gaps, both "
+        "occupation returns, allocated return (eval_view=capital) and strategy Sharpe. Never substitute account or contract P&L. "
+        "Exact window needs both ms bounds. "
+        "Default mtd/terminated: 本月已终结期权净收益 by ended shares incl carry-in, opening cash and actual option fees, "
+        "excluding stock. cashflow reconciles only. opening_cohort groups openings, assumes expiry for open returns. "
+        "Daily principal differs from return base. Use stored FX. actual_fee_missing/fee_estimated: unconfirmed, "
+        "never estimate. Pending sync needs independent current evidence. Preserve failed or overdue evidence. "
+        "A hash change cannot prove rebuild, loss or actor. freshness.as_of: statistical cutoff only. Scope gaps by metric/currency."
     ),
     requires=("runtime_config", "sqlite_data_config"),
     capabilities=("option_performance", "income_report", "option_positions", "read_only"),
@@ -1088,13 +1114,13 @@ OPTION_PERFORMANCE_REPORT_TOOL = build_agent_tool(
         "broker": "optional broker; omitted aggregates all",
         "period": {
             "type": "string",
-            "enum": ["mtd", "ytd", "month", "year"],
+            "enum": list(PERFORMANCE_PERIODS),
             "description": "mtd/ytd accept optional as_of_date; month/year require matching field.",
         },
         "as_of_date": {
             "type": ["string", "null"],
             "format": "date",
-            "description": "Optional cutoff only when period is mtd or ytd.",
+            "description": "Explicit cutoff for mtd/ytd and evaluation relative periods.",
         },
         "month": {
             "type": ["string", "null"],
@@ -1119,6 +1145,7 @@ OPTION_PERFORMANCE_REPORT_TOOL = build_agent_tool(
         {"input": {"period": "ytd", "as_of_date": "2026-07-17"}},
         {"input": {"period": "mtd", "include_rows": True}},
         {"input": {"period": "mtd", "basis": "cashflow"}},
+        {"input": {"basis": "evaluation"}},
     ),
     output_contract=_OPTION_PERFORMANCE_OUTPUT_CONTRACT,
     output_contract_resolver=_option_performance_output_contract,
@@ -1129,39 +1156,31 @@ OPTION_PERFORMANCE_REPORT_TOOL = build_agent_tool(
         "period",
         "as_of_date",
         "month",
-        "year", "basis", "view", "group_by", "symbol", "limit", "cursor",
+        "year", "basis", "view", "group_by", "symbol", "limit", "cursor", *EVALUATION_FILTERS, *EXACT_WINDOW_FIELDS,
     ),
     bot_input_schema={
         "type": "object",
         "properties": {
             **_PERFORMANCE_READ_INPUT,
             "config_key": {"type": "string", "enum": ["us", "hk"]},
-            "account": {
-                "type": "string",
-                "description": "Optional account filter. Omit or use all for all accounts.",
-            },
-            "broker": {
-                "type": "string",
-                "description": "Optional broker filter. Omit or use all for all brokers.",
-            },
+            "account": {"type": "string"},
+            "broker": {"type": "string"},
             "period": {
                 "type": "string",
-                "enum": ["mtd", "ytd", "month", "year"],
-                "description": "Choose one period: mtd/ytd use an optional as_of_date; month requires month; year requires year.",
+                "enum": list(PERFORMANCE_PERIODS),
+                "description": "month requires month, year requires year. Extra windows: evaluation only.",
             },
             "as_of_date": {
                 "type": "string",
                 "format": "date",
-                "description": "Optional cutoff only when period is mtd or ytd and the current message explicitly supplies it.",
+                "description": "Explicit only. Legacy only when period is mtd or ytd.",
             },
             "month": {
                 "type": "string",
                 "pattern": "^\\d{4}-(0[1-9]|1[0-2])$",
-                "description": "Required YYYY-MM only when period is month.",
             },
             "year": {
                 "type": ["integer", "string"],
-                "description": "Required YYYY only when period is year.",
             },
         },
         "additionalProperties": False,

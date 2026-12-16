@@ -300,6 +300,7 @@ def project_assigned_stock_lifecycle_from_rows(
     account: str | None = None,
     broker: str | None = None,
     stock_holdings: list[dict[str, Any]] | None = None,
+    delivery_shares_by_event: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     instant = int(as_of_ms)
     selected_rows = _select_assigned_stock_trade_rows(rows, instant, account=account, broker=broker)
@@ -310,6 +311,7 @@ def project_assigned_stock_lifecycle_from_rows(
         rows, selected_rows=selected_rows, published=published, events=events, instant=instant,
         valuation_marks=valuation_marks, quote_snapshots=quote_snapshots,
         account=account, broker=broker, stock_holdings=stock_holdings,
+        delivery_shares_by_event=delivery_shares_by_event,
     )
 
 
@@ -609,6 +611,7 @@ def _project_assigned_stock_from_prepared_rows(
     strategy_by_lot_id: dict[str, dict[str, Any]] | None = None,
     historical_rows: _HistoricalTradeRows | None = None,
     inventory_only: bool = False,
+    delivery_shares_by_event: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     _require_trusted_assigned_stock_projection(
         published.diagnostics, events,
@@ -640,7 +643,10 @@ def _project_assigned_stock_from_prepared_rows(
         marks_by_instrument.setdefault(mark.instrument_key, []).append(mark)
     return project_assigned_stock_lifecycle(
         [
-            trade_row(event)
+            # Historical fee and inventory caches use the original row's identity.
+            {**trade_row(event), "delivery_shares_per_contract": delivery_shares_by_event[event.event_id]}
+            if delivery_shares_by_event and event.event_id in delivery_shares_by_event
+            else trade_row(event)
             for event in events
             if event.event_id in selected_ids
         ],
@@ -1007,18 +1013,6 @@ def build_wheel_read_model_with_capacity_from_rows(
     return market_model, capacity_model
 
 
-def build_assigned_stock_projection_from_rows(
-    rows: Mapping[str, Any],
-    *,
-    account: str,
-    as_of_ms: int,
-) -> dict[str, Any]:
-    return project_assigned_stock_lifecycle_from_rows(
-        rows,
-        as_of_ms=int(as_of_ms),
-        quote_snapshots=[],
-        account=str(account or "").strip().lower(),
-    )
 
 
 def resolve_wheel_batch_from_rows(

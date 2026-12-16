@@ -4,7 +4,6 @@ from typing import Any, Mapping
 
 from src.application.ledger.api import (
     WHEEL_READ_MODEL_SCHEMA as WHEEL_READ_MODEL_SCHEMA,
-    build_assigned_stock_projection_from_rows as build_assigned_stock_projection_from_rows,
     build_wheel_read_model_from_rows as build_wheel_read_model_from_rows,
     build_wheel_read_model_with_capacity_from_rows as build_wheel_read_model_with_capacity_from_rows,
 )
@@ -34,7 +33,6 @@ def build_wheel_read_model(
 
 __all__ = [
     "WHEEL_READ_MODEL_SCHEMA",
-    "build_assigned_stock_projection_from_rows",
     "build_wheel_read_model",
     "build_wheel_read_model_from_rows",
     "build_wheel_read_model_with_capacity_from_rows",

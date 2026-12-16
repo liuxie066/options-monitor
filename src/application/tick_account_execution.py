@@ -589,6 +589,7 @@ def run_tick_account_execution(request: TickAccountExecutionRequest) -> TickAcco
                 account_state_dirs=account_state_dirs,
                 shared_state_dir=run_state_dir,
                 timeout_sec=portfolio_timeout_sec,
+                smoke=request.smoke,
                 fx_snapshot_sha256=fx_snapshot_sha256,
                 python_executable=request.vpy,
                 deadline=request.deadline,
@@ -813,6 +814,23 @@ def run_tick_account_execution(request: TickAccountExecutionRequest) -> TickAcco
                     prepared_option_manifest_paths[account] = manifest_path.resolve()
                     prepared_option_manifest_sha256_by_account[account] = (
                         manifest_sha256
+                    )
+                if not request.smoke and "evaluation_position_receipt" in prepared_contexts.get(account, {}):
+                    try:
+                        from src.application.performance.evaluation_archive import retain_prepared_book
+
+                        stored = retain_prepared_book(
+                            root=request.base, run_id=request.run_id, account=account,
+                            config=scanning_configs[account],
+                            config_digest=scanning_config_authorities[account].account_config_sha256,
+                            portfolio_digest=prepared_manifest_sha256_by_account[account],
+                            option_digest=manifest_sha256,
+                        )
+                    except Exception:
+                        # Evidence storage is best effort and cannot interrupt portfolio decisions.
+                        stored = False
+                    request.runlog.safe_event(
+                        "option_performance_position_evidence", "ok" if stored else "degraded",
                     )
 
             request.runlog.safe_event(
