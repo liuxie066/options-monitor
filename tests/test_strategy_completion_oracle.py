@@ -90,6 +90,30 @@ def _checked_current_projection(value, *, clock, delta):
     }
     if isinstance(value, dict):
         value = dict(value)
+        if "max_loss_nav_pct_per_contract" in value:
+            nav = value.get("portfolio_nav_cny")
+            loss_cny = value.get("max_loss_per_contract_cny")
+            ratio = value.pop("max_loss_nav_pct_per_contract")
+            if loss_cny is None:
+                assert ratio is None
+            else:
+                assert nav is not None and nav > 0
+                assert ratio == loss_cny / nav
+        if "net_cash_basis" in value and "breakeven" in value:
+            expected_loss_cny = None
+            if value.get("net_income_cny") is not None and value.get("net_income"):
+                rate = value["net_income_cny"] / value["net_income"]
+                expected_loss_cny = round(value["net_cash_basis"] * rate, 6)
+            payoff = {
+                "max_loss_per_share": value["breakeven"],
+                "max_loss_per_contract": value["net_cash_basis"],
+                "max_profit_per_share": round(value["net_income"] / value["multiplier"], 6),
+                "max_profit_per_contract": value["net_income"],
+            }
+            if expected_loss_cny is not None:
+                payoff["max_loss_per_contract_cny"] = expected_loss_cny
+            for key, expected in payoff.items():
+                assert value.pop(key) == expected, key
         if "half_spread_cost" in value and all(k in value for k in ("bid", "ask", "multiplier")):
             expected_hsc = round(((value["ask"] - value["bid"]) / 2.0) * value["multiplier"], 6)
             assert value.pop("half_spread_cost") == expected_hsc
