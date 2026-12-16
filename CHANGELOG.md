@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+## 4.6.99 - 2026-12-16
+
+### Bug Fixes
+- 补齐 `docs/AGENT_GETTING_STARTED.md`、`docs/RELEASE_PROCESS.md` 和 `docs/AGENT_INTEGRATION.md` 中 `om config init` 示例与说明遗漏的必填参数 `--account-label`，避免按示例初始化时因缺少账户标签而失败。
+
 ## 4.6.98 - 2026-12-16
 
 ### Improvements

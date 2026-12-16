@@ -1,0 +1,44 @@
+{
+  "schema_version": "release_delta_coverage.v2",
+  "target_version": "4.6.99",
+  "base": {
+    "tag": "v4.6.98",
+    "commit": "bce3b222c9d052243a9fa5d460fdf87d055984fe"
+  },
+  "reviewed_head": "66db0d802a9078403d969bf5878d3ef4bf3ecdf6",
+  "commits": [
+    {
+      "sha": "cdd4dfab84184033057f66e722a36ef66c0857cf",
+      "subject": "docs: include required account label in config init examples"
+    },
+    {
+      "sha": "66db0d802a9078403d969bf5878d3ef4bf3ecdf6",
+      "subject": "Merge pull request #1477 from liuxie066/cindy/peaceful-darwin"
+    }
+  ],
+  "release_notes": [
+    {
+      "category": "Bug Fixes",
+      "text": "补齐 `docs/AGENT_GETTING_STARTED.md`、`docs/RELEASE_PROCESS.md` 和 `docs/AGENT_INTEGRATION.md` 中 `om config init` 示例与说明遗漏的必填参数 `--account-label`，避免按示例初始化时因缺少账户标签而失败。",
+      "commits": [
+        "cdd4dfab84184033057f66e722a36ef66c0857cf",
+        "66db0d802a9078403d969bf5878d3ef4bf3ecdf6"
+      ]
+    }
+  ],
+  "no_release_note": [],
+  "design_evidence": [
+    {
+      "commit": "cdd4dfab84184033057f66e722a36ef66c0857cf",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1477"
+      ]
+    },
+    {
+      "commit": "66db0d802a9078403d969bf5878d3ef4bf3ecdf6",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1477"
+      ]
+    }
+  ]
+}
