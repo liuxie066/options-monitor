@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import sqlite3
 from datetime import datetime
 from decimal import Decimal
 from enum import Enum
@@ -61,6 +62,11 @@ def build_option_period_performance(
     broker: str | None = None,
     include_rows: bool = False,
     basis: str = "terminated",
+    evidence_file: Any = None,
+    eval_view: str = "overview",
+    eval_strategy: str | None = None,
+    eval_symbol: str | None = None,
+    evaluation_config: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     authority_accounts = tuple(
         sorted(
@@ -80,6 +86,17 @@ def build_option_period_performance(
         (requested_account,) if requested_account else authority_accounts
     )
     broker_scope = normalize_broker(str(broker or "").strip()) if broker else None
+
+    if basis == "evaluation":
+        from src.application.performance.evaluation_service import build_evaluation_report
+
+        try:
+            return build_evaluation_report(repo, period=period, accounts=selected_accounts,
+                                           broker=broker_scope, config_key=config_key, evidence_file=evidence_file,
+                                           eval_view=eval_view, eval_strategy=eval_strategy, eval_symbol=eval_symbol,
+                                           config=evaluation_config)
+        except (OSError, ValueError, sqlite3.Error, KeyError, TypeError, ArithmeticError) as exc:
+            raise OptionPerformanceReadError("evaluation_input_invalid") from exc
 
     try:
         rows = ledger_api.trade_event_log(repo)

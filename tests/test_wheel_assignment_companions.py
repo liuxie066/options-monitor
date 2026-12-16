@@ -16,9 +16,9 @@ from domain.domain.trade_contract_identity import derive_trade_side
 from src.application.ledger.repository import SQLiteOptionPositionsRepository
 from src.application.ledger.writer import persist_trade_event_objects_atomically
 from src.application.wheel.read_model import (
-    build_assigned_stock_projection_from_rows,
     build_wheel_read_model,
 )
+from src.application.ledger.assigned_stock_projection import project_assigned_stock_lifecycle_from_rows
 from src.application.wheel.scanning import run_wheel_put_scan
 from src.infrastructure.exchange_rates import CurrencyConverter, ExchangeRates
 
@@ -570,7 +570,7 @@ def test_same_millisecond_group_requires_independent_sufficient_stock_for_cc_lp_
     assert all(branch["phase"] == "ready" and not branch["reason_codes"] for branch in model["wheel_branches"])
     before = repo.read_lifecycle_account_rows(account="lx")
     if stock_basis == "missing":
-        stock_report = build_assigned_stock_projection_from_rows(before, account="lx", as_of_ms=3_000)
+        stock_report = project_assigned_stock_lifecycle_from_rows(before, account="lx", as_of_ms=3_000)
         assert "incomplete_inventory_basis" in json.dumps(stock_report)
     for group in reversed(groups):
         retried = persist_trade_event_objects_atomically(repo, list(reversed(group)))

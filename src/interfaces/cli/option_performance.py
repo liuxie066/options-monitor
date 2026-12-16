@@ -26,6 +26,7 @@ from src.application.ledger.api import (
     open_performance_query_ledger_from_data_config,
 )
 from src.application.performance.service import build_option_period_performance
+from src.application.performance.query_contracts import EVALUATION_FILTERS, EVALUATION_VIEWS, EVALUATION_STRATEGIES, PERFORMANCE_PERIODS
 from src.application.performance.query_contracts import PerformanceQueryError
 from src.interfaces.cli.ledger_write_safety import (
     add_write_flags,
@@ -70,19 +71,28 @@ def add_option_performance_commands(subparsers: argparse._SubParsersAction) -> N
     _add_config_scope_args(report)
     report.add_argument(
         "--period",
-        choices=["mtd", "ytd", "month", "year"],
-        default="mtd",
+        choices=PERFORMANCE_PERIODS,
+        default=None,
     )
     report.add_argument("--as-of-date", default=None, help="MTD/YTD inclusive YYYY-MM-DD")
     report.add_argument("--month", default=None, help="Natural month YYYY-MM")
     report.add_argument("--year", default=None, help="Natural year YYYY")
     report.add_argument("--include-rows", action="store_true")
-    report.add_argument("--basis", choices=["terminated", "cashflow", "opening_cohort"], default="terminated",
-                        help="Default terminal-period option net income; cashflow for reconciliation")
+    report.add_argument("--basis", choices=["terminated", "cashflow", "opening_cohort", "evaluation"], default="terminated",
+                        help="Defaults to terminated option income. Evaluation shows YTD opening behavior.")
+    report.add_argument("--eval-view", choices=EVALUATION_VIEWS,
+                        help="Opening behavior, strategy, collateral and capital (allocation and daily returns)")
+    report.add_argument("--eval-strategy", choices=EVALUATION_STRATEGIES)
+    report.add_argument("--eval-symbol")
+    report.add_argument("--evidence-file", default=None)
+    report.add_argument("--window-kind", choices=["observation", "statement"], default=None)
+    report.add_argument("--start-at-ms", type=int, default=None)
+    report.add_argument("--end-at-ms", type=int, default=None)
 
     serve = sub.add_parser("serve", help="serve the canonical read-only query on authenticated loopback HTTP")
     _add_config_args(serve)
     serve.add_argument("--port", type=int, default=8766)
+    serve.add_argument("--evidence-file", default=None)
 
     evidence = sub.add_parser("evidence", help="validate, import, or capture performance evidence")
     evidence_sub = evidence.add_subparsers(dest="evidence_command", required=True)
@@ -138,15 +148,24 @@ def _scope_payload(args: argparse.Namespace) -> dict[str, Any]:
 
 
 def _report_payload(args: argparse.Namespace) -> dict[str, Any]:
-    return {
+    result = {
+        **({"evidence_file": args.evidence_file} if getattr(args, "evidence_file", None) else {}),
+        **({key: getattr(args, key) for key in ("window_kind", "start_at_ms", "end_at_ms")}
+           if any(getattr(args, key, None) is not None for key in ("window_kind", "start_at_ms", "end_at_ms")) else {}),
         **_scope_payload(args),
-        "period": args.period,
+        "period": args.period or ("ytd" if args.basis == "evaluation" else "mtd"),
+        **{key: getattr(args, key) for key in EVALUATION_FILTERS if getattr(args, key, None) is not None},
         "basis": args.basis,
         "as_of_date": args.as_of_date,
         "month": args.month,
         "year": args.year,
         "include_rows": bool(args.include_rows),
     }
+    if any(key in result for key in ("window_kind", "start_at_ms", "end_at_ms")):
+        for key in ("period", "as_of_date", "month", "year"):
+            if getattr(args, key, None) is None:
+                result.pop(key, None)
+    return result
 
 
 def _import_evidence(args: argparse.Namespace) -> dict[str, Any]:
@@ -326,6 +345,7 @@ def handle_option_performance_command(args: argparse.Namespace) -> dict[str, Any
                 config_key=args.config_key, config_path=args.config_path,
                 data_config=args.data_config, port=args.port,
                 token=os.environ.get("OM_PERFORMANCE_SERVICE_TOKEN", ""),
+                **({"evidence_file": args.evidence_file} if getattr(args, "evidence_file", None) else {}),
             )
         except PerformanceQueryError as exc:
             raise AgentToolError(exc.code, exc.message, hint=exc.hint, details=exc.details) from exc

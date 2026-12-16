@@ -206,7 +206,8 @@ def _event_stock_settlement(event: dict[str, Any]) -> dict[str, Any]:
     return persisted_stock_settlement(raw)
 
 
-def _settlement_time(stock: Mapping[str, Any], event_at: int) -> int | None:
+def stock_settlement_time_ms(stock: Mapping[str, Any], event_at: int) -> int | None:
+    """Stock delivery can become effective after its option terminal."""
     raw_time = stock.get("event_time_ms")
     if raw_time is None:
         raw_time = stock.get("trade_time_ms")
@@ -227,7 +228,7 @@ class _AssignedStockInventoryMemo:
             kind = _event_close_type(event)
             at_ms = None
             if kind in {"assignment", "exercise"}:
-                at_ms = _settlement_time(_event_stock_settlement(event), int(_event_ts(event) or 0))
+                at_ms = stock_settlement_time_ms(_event_stock_settlement(event), int(_event_ts(event) or 0))
             self.trade_facts[key] = (event, kind, at_ms)
         _, kind, at_ms = self.trade_facts[key]
         return kind, at_ms
@@ -1415,7 +1416,7 @@ def project_assigned_stock_lifecycle(
             else None
         )
         raw_stock_fee = stock.get("fees")
-        settlement_at = _settlement_time(stock, event_at)
+        settlement_at = stock_settlement_time_ms(stock, event_at)
         if (
             not stock
             or stock_side != expected_stock_side
@@ -1447,7 +1448,7 @@ def project_assigned_stock_lifecycle(
         event_month = month_from_ms(settlement_at)
         option_rows = option_rows_by_event.get(event_id, [])
         contracts = _positive_integer(event.get("contracts"))
-        multiplier = _positive_integral(event.get("multiplier"))
+        multiplier = _positive_integral(event.get("delivery_shares_per_contract", event.get("multiplier")))
         allocation = option_rows[0] if len(option_rows) == 1 else None
         allocation_contracts = (
             _positive_integer(allocation.get("contracts_closed"))
@@ -2277,6 +2278,7 @@ __all__ = [
     "assigned_stock_allocation_row",
     "assigned_put_remaining_economics",
     "assigned_stock_event_time_ms",
+    "stock_settlement_time_ms",
     "assigned_stock_fee_fact",
     "assigned_stock_lot_to_position_lot",
     "assigned_stock_position_lot_row",
@@ -2287,11 +2289,13 @@ __all__ = [
 
 def assigned_put_remaining_economics(
     lot: Mapping[str, Any], *, price: Any = None, quantity_usable: bool = True,
+    settlement_kind: str = "assignment", allocated_cost_sold: Any = None, allocated_market_value: Any = None,
 ) -> dict[str, Any]:
-    """Value the stock received from this Put, excluding option economics.
+    """Value delivered stock, excluding option economics.
 
     The application owns quantity and quote qualification. Missing actual fees
-    suppress only the amounts that depend on them; book values remain upstream.
+    suppress only the amounts that depend on them. A preallocated share of a
+    mixed book is already a total for the remaining shares, never a unit price.
     """
     opened = int(lot.get("shares_opened") or 0)
     remaining = int(lot.get("shares_remaining") or 0)
@@ -2301,10 +2305,19 @@ def assigned_put_remaining_economics(
     facts = list(lot.get("fee_evidence") or [])
     by_component = {str(f.get("component")): f for f in facts}
     reasons: list[str] = []
-    stock_fact = by_component.get("assignment_stock_fee", {})
+    stock_fact = by_component.get(f"{settlement_kind}_stock_fee", {})
     stock_actual = stock_fact.get("basis") == "actual"
     cost = to_decimal(lot.get("stock_cost_basis_total"), field_name="stock_cost_basis_total")
     remaining_cost = cost * Decimal(remaining) / Decimal(opened)
+    final_cost_adjustment = Decimal(0)
+    if sold and allocated_cost_sold is not None:
+        # The projection rounds each sale's allocated cost to money precision.
+        # The remaining shares carry the exact residual until the last sale.
+        residual = cost - to_decimal(allocated_cost_sold, field_name="stock_cost_basis_sold")
+        if remaining:
+            remaining_cost = residual
+        else:
+            final_cost_adjustment = residual
     spot = price if price is not None else lot.get("spot")
     stock_pnl = None
     if not quantity_usable:
@@ -2313,6 +2326,8 @@ def assigned_put_remaining_economics(
         stock_pnl = Decimal(0)
     elif not stock_actual:
         reasons.append("actual_stock_settlement_fee_missing")
+    elif allocated_market_value is not None:
+        stock_pnl = to_decimal(allocated_market_value, field_name="allocated_market_value") - remaining_cost
     elif spot is None:
         reasons.append("qualified_quote_missing")
     else:
@@ -2320,7 +2335,7 @@ def assigned_put_remaining_economics(
     sale_facts = [f for f in facts if "sale" in str(f.get("component"))]
     sold_actual = all(f.get("basis") == "actual" for f in sale_facts) and (sold == 0 or bool(sale_facts))
     realized = (None if not quantity_usable else Decimal(0) if sold == 0 else
-                to_decimal(lot.get("assigned_stock_realized_pnl", 0), field_name="realized")
+                to_decimal(lot.get("assigned_stock_realized_pnl", 0), field_name="realized") - final_cost_adjustment
                 if sold_actual and stock_actual else None)
     if quantity_usable and sold > 0:
         if not stock_actual and "actual_stock_settlement_fee_missing" not in reasons:

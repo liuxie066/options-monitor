@@ -449,7 +449,13 @@ def _parse_income(
     accounts: frozenset[str],
 ) -> ControlCommand:
     account: str | None = None
-    period = "mtd"
+    evaluation = any(arg.lower() in {"评价", "evaluation"} for arg in args)
+    period = "ytd" if evaluation else "mtd"
+    detail = {}
+    views = {"策略": "strategy", "标的": "symbol", "周期": "cycle", "交易": "trade", "明细": "trade", "待核": "gaps",
+             "行为": "behavior", "担保": "collateral", "资金": "capital"}
+    periods = {"今日": "day", "本周": "week", "本季": "quarter", "近30天": "rolling30",
+               "近90天": "rolling90", "近1年": "rolling1y", "成立以来": "inception"}
     selector: dict[str, object] = {}
     basis: str | None = None
     for arg in args:
@@ -460,6 +466,18 @@ def _parse_income(
             account = normalized
         elif normalized in {"all", "全部"}:
             continue
+        elif normalized in {"评价", "evaluation"}:
+            if basis and basis != "evaluation":
+                raise _bad_arg(command, arg, "只能选择一种统计口径。")
+            basis = "evaluation"
+        elif evaluation and normalized in periods:
+            period, selector = periods[normalized], {}
+        elif evaluation and normalized in views:
+            detail["eval_view"] = views[normalized]
+        elif evaluation and normalized in {"csp", "cc", "long_call", "long_put", "csp_lc", "cc_lp"}:
+            detail["eval_strategy"] = normalized
+        elif evaluation and normalized.startswith("symbol=") and len(normalized) > 7:
+            detail["eval_symbol"] = normalized[7:].upper()
         elif normalized in {"对账", "cashflow", "opening_cohort", "开仓批次"}:
             selected_basis = "cashflow" if normalized in {"对账", "cashflow"} else "opening_cohort"
             if basis is not None and basis != selected_basis:
@@ -491,7 +509,7 @@ def _parse_income(
                 arg,
                 "支持：/income [账户] mtd|ytd|上月|YYYY-MM|YYYY [对账|开仓批次]。",
             )
-    payload: dict[str, object] = {"period": period, **selector}
+    payload: dict[str, object] = {"period": period, **selector, **detail}
     if basis:
         payload["basis"] = basis
     if account:

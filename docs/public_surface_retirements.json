@@ -1465,6 +1465,21 @@
       "module": "domain/domain/assignment_pending.py",
       "name": "match_assignment_pending",
       "reason": "Assignment and buyback pending inference from order history was retired with the withdrawal-reserve funds policy and had no remaining caller; only the finite decimal parser number stays for the money-fund compatibility reader."
+    },
+    {
+      "module": "domain/domain/performance/attribution.py",
+      "name": "resolve_expiry_structure_from_fields",
+      "reason": "The performance wrapper forwarded both arguments unchanged. Use domain.domain.strategy_membership.resolve_expiry_structure(snapshot, payload) for the same expiry rules."
+    },
+    {
+      "module": "src/application/ledger/api.py",
+      "name": "build_assigned_stock_projection_from_rows",
+      "reason": "The former adapter only normalized the account and cutoff. Use src.application.ledger.api.project_assigned_stock_lifecycle_from_rows with the normalized account, integer as_of_ms and quote_snapshots=[] for the same inventory projection."
+    },
+    {
+      "module": "src/application/wheel/read_model.py",
+      "name": "build_assigned_stock_projection_from_rows",
+      "reason": "Wheel re-exported the retired ledger adapter. Its consumer now calls src.application.ledger.assigned_stock_projection.project_assigned_stock_lifecycle_from_rows directly and retains the inventory assertions."
     }
   ]
 }

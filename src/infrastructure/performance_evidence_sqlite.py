@@ -428,6 +428,38 @@ def _rate_from_row(row: Iterable[Any]) -> FXRateFact:
     return fact
 
 
+def read_evaluation_facts(conn: sqlite3.Connection, table: str, *, accounts: tuple[str, ...] = (),
+                          broker: str | None = None) -> list[dict[str, Any]]:
+    """Reuse the persisted fact codec, with failures local to their instrument."""
+    query, decode = {
+        "performance_valuation_marks": (_MARK_SELECT, _mark_from_row),
+        "performance_fx_rate_facts": (_FX_SELECT, _rate_from_row),
+    }[table]
+    params = ()
+    if accounts:
+        owner = "lower(trim(coalesce(json_extract(raw_json,'$.raw.account'),json_extract(raw_json,'$.account'))))"
+        venue = "coalesce(json_extract(raw_json,'$.raw.broker'),json_extract(raw_json,'$.broker'))"
+        condition = f"{owner} IN ({','.join('?' for _ in accounts)})"
+        params = accounts
+        if broker:
+            condition += f" AND om_broker({venue}) IN (?, '')"
+            params = (*accounts, broker)
+        if table == "performance_fx_rate_facts":
+            condition = f"{owner} IS NULL OR ({condition})"  # public rates
+        query = query.replace("ORDER BY", f"WHERE {condition} ORDER BY")
+    result = []
+    for row in conn.execute(query, params):
+        try:
+            fact = decode(row)
+            payload = fact.normalized_payload()
+            if isinstance(fact, ValuationMarkFact):
+                payload["instrument_key"] = fact.instrument.instrument_key
+        except (TypeError, ValueError, KeyError):
+            payload = {**dict(row), "_invalid_fact": True}
+        result.append(payload)
+    return result
+
+
 def _insert_mark(conn: sqlite3.Connection, mark: ValuationMarkFact) -> bool:
     existing = conn.execute(
         "SELECT raw_json FROM performance_valuation_marks WHERE fact_id = ? OR (source = ? AND source_id = ? AND revision = ?)",

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from domain.domain.ledger.events import TradeEvent, lot_id_for_open_event
 from domain.domain.ledger.identity import ContractKey
-from domain.domain.performance.attribution import resolve_event_attribution
+from domain.domain.performance.attribution import resolve_event_attribution, valid_combo_group_ids
 
 
 def _open_event(*, event_id: str = "put-open", raw_payload: dict | None = None) -> TradeEvent:
@@ -25,6 +25,22 @@ def _open_event(*, event_id: str = "put-open", raw_payload: dict | None = None) 
         source="test",
         raw_payload=raw_payload or {},
     )
+
+
+def test_combo_groups_count_only_consistent_effective_openings() -> None:
+    group = "combo_yield:pair"
+    first = _open_event(event_id="first", raw_payload={"strategy_group_id": group})
+    second = _open_event(event_id="second", raw_payload={"strategy_snapshot": {"strategy_group_id": group}})
+    conflict = _open_event(event_id="conflict", raw_payload={
+        "strategy_group_id": "different", "strategy_snapshot": {"strategy_group_id": group},
+    })
+    extra = _open_event(event_id="extra", raw_payload={"strategy_group_id": group})
+    explicit = [_open_event(event_id=key, raw_payload={"strategy": "combo_yield", "strategy_group_id": "old"})
+                for key in ("left", "right")]
+
+    assert valid_combo_group_ids([first, conflict]) == set()
+    assert valid_combo_group_ids([first, second, *explicit]) == {group, "old"}
+    assert valid_combo_group_ids([second, extra, first, *explicit]) == {"old"}
 
 
 def test_combo_yield_funding_cycle_identity_comes_from_open_lot() -> None:

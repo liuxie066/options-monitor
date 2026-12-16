@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+from datetime import datetime
 from typing import Any, Callable, cast
+from zoneinfo import ZoneInfo
 
 from domain.domain.money import quantize_money, to_decimal
 from domain.domain.trade_contract_identity import contract_share_quantity
@@ -366,7 +368,337 @@ def _format_config_mapping(value: dict[str, Any]) -> str:
     return ", ".join(parts)
 
 
+def _evaluation_metric(value: dict, fmt: str = "+,.6f") -> str:
+    if value.get("value") is None:
+        reasons = value.get("missing_reasons") or [value.get("reason_code") or value.get("status", "-")]
+        return " / ".join(str(code) for code in reasons)
+    rendered = format(to_decimal(value["value"]), fmt)
+    return rendered.rstrip("0").rstrip(".") if fmt.endswith("6f") else rendered
+
+
+def _evaluation_earnings(row: dict) -> str:
+    if row["net_pnl"]["value"] is not None:
+        return "策略净损益 " + _evaluation_metric(row["net_pnl"])
+    parts = ["已核小计 " + _evaluation_metric(row["verified_subtotal"])]
+    if row["pending_amount"]["value"] is not None:
+        parts.append("待核 " + _evaluation_metric(row["pending_amount"]))
+    parts.append("策略净损益 " + _evaluation_metric(row["net_pnl"]))
+    return " · ".join(parts)
+
+
+_BEHAVIOR_NAMES = {"sell_put": "卖 Put", "sell_call": "卖 Call", "buy_put": "买 Put", "buy_call": "买 Call"}
+_COLLATERAL_NAMES = {"sufficient": "足额", "insufficient_observed": "观测不足", "unknown": "未知", "not_applicable": "不适用"}
+
+
+def _behavior_line(row, title):
+    complete = row.get("net_pnl", {}).get("value") is not None
+    amount = row["net_pnl"] if complete else row["known_subtotal"]
+    result = _evaluation_metric(amount) if amount.get("value") is not None else "缺证"
+    label = "期间损益" if complete else "已知小计"
+    remaining = "待核" if row["open_contracts"] is None else f"{row['open_contracts']} 张"
+    line = f"{title} · {row['lots']} 批 {row['contracts']} 张 · 未平 {remaining} · {label} {result}"
+    if row["missing_lots"]:
+        line += f" · 缺项 {row['missing_lots']} 批"
+    if row.get("missing_sources"):
+        line += f" · 缺金额 {row['missing_sources']}/{row['sources']} 条"
+    if row.get("unverified_execution_lots"):
+        line += f" · 成交分配待核 {row['unverified_execution_lots']} 批"
+    return line
+
+
+def _opening_labels(period):
+    current_year = period.get("kind") == "ytd" and "snapshot_status" in period
+    return {"overall": "今年整体表现" if current_year else "本期整体表现",
+            "new": "今年新开交易" if current_year else "本期新开交易",
+            "carry_in": "往年带入交易" if current_year else "期前带入交易", "unlinked": "无法挂接"}
+
+
+def _opening_lines(row, period):
+    labels = _opening_labels(period)
+    lines = []
+    for group, part in row.get("by_opening", {}).items():
+        if group == "unlinked":
+            withheld = part["withheld_amount"]
+            amount = " " + _evaluation_metric(withheld) if withheld.get("value") is not None else ""
+            lines.append(f"无法挂接 · {part['sources']} 条{amount} · 未计入")
+        elif not part["sources"] and not part.get("lots"):
+            lines.append(f"{labels[group]} · 无相关记录")
+        else:
+            lines.append(_behavior_line(part, labels[group]))
+    return lines
+
+
+def _observed_range(row):
+    if row.get("first_observed_at_ms") is None:
+        return ""
+    start, end = (datetime.fromtimestamp(row[k] / 1000, ZoneInfo("Asia/Shanghai")).isoformat(timespec="seconds")
+                  for k in ("first_observed_at_ms", "last_observed_at_ms"))
+    return " · 观测 " + (start if start == end else f"{start} 至 {end}")
+
+
+def _quality_lines(quality):
+    counts = (f"完整周期 {quality['closed_n']} · 未结束 {quality['open_n']} · 待核 {quality['pending_n']} 个周期")
+    if "completed_win_rate" not in quality:
+        return [counts]
+
+    def ratio(key):
+        item = quality[key]
+        wins, count = item["numerator"], item["denominator"]
+        value = format(to_decimal(wins) / count, ".2%") if count else "不可算"
+        return f"{value}（{wins}/{count}）"
+
+    scope = "已核 CSP/CC" + (" · 仅可核样本" if quality["sample_only"] else "")
+    if quality["pending_attribution_lots"]:
+        scope += f" · 归属待核 {quality['pending_attribution_lots']} 批"
+    if quality["historical_unresolved_n"]:
+        scope += f" · 历史待核 {quality['historical_unresolved_n']} 个周期"
+    change = quality["open_impact_pp"]
+    delta = _evaluation_metric(change, "+.2f") + " 个百分点" if change["value"] is not None else "不可算"
+    impact = "未平仓影响 " + delta
+    uncertain = quality.get("holding_pending_n", 0)
+    if quality["open_pending_n"] or uncertain:
+        impact = f"未平仓影响待核（可核样本差 {delta}）"
+    if uncertain:
+        scope += f" · 持仓状态待核 {uncertain}"
+    return [scope, f"已完成交易胜率 {ratio('completed_win_rate')} · 已完成打平 {quality['breakeven_n']}",
+            f"当前盈利交易占比 {ratio('current_profit_share')}", impact,
+            f"未平仓 · 盈利 {quality['open_wins']} · 亏损 {quality['open_losses']} · "
+            f"打平 {quality['open_breakeven_n']} · 待核 {quality['open_pending_n']}", counts]
+
+
+_LEG_NAMES = {"csp": "CSP", "cc": "CC", "long_call": "Long Call", "long_put": "Long Put"}
+
+
+def _strategy_amount(name, item):
+    if item.get("net_pnl", {}).get("value") is not None:
+        return name + " " + _evaluation_metric(item["net_pnl"])
+    if item["verified_subtotal"]["value"] is not None:
+        return name + " 已核小计 " + _evaluation_metric(item["verified_subtotal"])
+    return name + " 缺证"
+
+
+def _leg_amounts(item):
+    return " · ".join(_strategy_amount(_LEG_NAMES[leg["leg"]], leg) for leg in item.get("legs", ()))
+
+
+_POOL_GAPS = {
+    "pool_history_missing": "缺划拨记录", "pool_account_coverage_missing": "划拨账户范围未覆盖",
+    "pool_physical_account_unverified": "实物账户未核实", "pool_history_scope_mismatch": "划拨范围不符",
+    "pool_history_conflict": "划拨来源冲突", "pool_history_withdrawn_or_unverified": "划拨凭证未核实或已撤回",
+    "pool_balance_at_cutoff_missing": "缺切点余额", "pool_active_price_missing": "缺主动股切点估值",
+    "pool_active_inventory_conflict": "主动持股份额不符", "pool_monitor_history_missing": "缺监控生效记录",
+    "pool_cash_basis_unverified": "现金与冻结范围待核", "pool_cash_components_conflict": "现金分项不符",
+    "pool_stock_payment_missing": "缺买卖实收实付", "pool_delivery_allocation_unverified": "交付批次待核",
+    "pool_equity_bridge_mismatch": "划拨净权益与策略损益未对上", "pool_nonpositive_principal": "分段本金非正",
+    "strategy_ownership_pending": "策略归属待核", "strategy_daily_calendar_unproven": "缺日界凭证",
+    "stock_inventory_baseline_missing": "缺库存凭证", "pool_deliverable_basis_unverified": "可交付数量待核",
+    "pool_evidence_invalid": "划拨凭证待核", "pool_revision_unverified": "划拨修订待核",
+    "pool_source_conflict": "资金来源重复或冲突", "pool_source_unverified": "缺原始资金凭证",
+    "pool_allocation_unverified": "划拨范围待核", "pool_strategy_scope_unverified": "资金与策略范围不符",
+    "pool_strategy_exclusion_conflict": "策略排除证明与划拨冲突", "pool_strategy_sources_mismatch": "分段与期间损益来源不符",
+    "pool_strategy_ledger_coverage_missing": "缺策略交易覆盖证明", "pool_strategy_pnl_incomplete": "策略净损益缺证",
+    "pool_cash_coverage_missing": "缺划拨现金覆盖证明", "pool_cash_unverified": "划拨现金待核",
+    "pool_frozen_unverified": "冻结金额待核", "pool_allocated_equity_conflict": "划拨净权益分项不符",
+    "pool_movements_coverage_missing": "缺资金进出覆盖证明", "pool_movement_unverified": "资金进出待核",
+    "pool_balances_unverified": "缺划拨余额凭证", "pool_balance_conflict": "切点余额冲突",
+    "pool_balance_time_unverified": "余额时点待核", "pool_future_balance_unusable": "缺请求截止前的可靠余额",
+    "pool_unsettled_overlap_unverified": "未结项可能与现金或持仓重叠", "pool_unsettled_unverified": "未结项净额待核",
+    "pool_flow_time_unverified": "划拨时点待核", "pool_flow_outside_window": "划拨不在本期",
+    "pool_simultaneous_flow_order_unverified": "同刻划拨与交易先后待核", "pool_simultaneous_flow_unverified": "同刻划拨批次待核",
+    "pool_simultaneous_membership_unverified": "同刻监控与持股变化先后待核", "pool_transfer_source_unverified": "缺外部划拨来源",
+    "pool_cash_movement_unverified": "进出池金额待核", "pool_cash_movement_mismatch": "进出池金额与实收实付不符",
+    "pool_cash_time_outside_window": "收付时点在本期外", "pool_income_time_missing": "缺收支时点",
+    "pool_monitoring_coverage_missing": "缺监控历史覆盖证明", "pool_monitor_history_unverified": "监控生效时间待核",
+    "pool_monitor_allocation_unverified": "监控变化涉及份额待核", "pool_monitored_shares_incomplete": "监控标的未全量划拨",
+    "pool_stock_positions_coverage_missing": "缺库存覆盖证明", "pool_active_inventory_missing": "缺主动股库存",
+    "pool_active_origin_unverified": "主动股来源待核", "pool_stock_identity_unverified": "股票标的待核",
+    "pool_stock_source_unverified": "主动交易来源待核", "pool_stock_allocation_unverified": "主动交易份额待核",
+    "pool_inventory_overlap": "主动股与接股重叠", "pool_custody_inventory_conflict": "持仓快照与批次股数不符",
+    "pool_inventory_projection_missing": "缺接股批次", "pool_cutoff_position_conflict": "切点持仓衔接不符",
+    "pool_actual_stock_fee_missing": "缺主动交易实费", "pool_split_fee_unverified": "分批费用待核",
+    "pool_stock_price_conflict": "股票估值冲突", "pool_daily_calendar_conflict": "日界不一致",
+    "pool_delivery_overlap": "交付与股票成交重叠", "pool_delivery_cash_unverified": "交付收付待核",
+    "pool_delivery_time_unverified": "交付时点待核", "pool_call_release_unverified": "备兑释放时点待核",
+    "pool_dedicated_lock_unverified": "缺专属锁量证明", "pool_coverage_evidence_invalid": "备兑凭证待核",
+    "pool_coverage_stock_mismatch": "备兑批次与持仓不符", "pool_coverage_terms_conflict": "备兑交付条款冲突",
+    "book_mark_at_cutoff_missing": "缺切点估值", "stock_dividend_completeness_unproven": "缺股息覆盖证明",
+}
+
+
+def _allocation_metric(value, fmt=".2%"):
+    return " / ".join(_POOL_GAPS.get(reason, reason) for reason in _evaluation_metric(value, fmt).split(" / "))
+
+
+def _capital_line(row):
+    def stamp(key):
+        return datetime.fromtimestamp(row[key] / 1000, ZoneInfo("Asia/Shanghai")).isoformat(timespec="milliseconds")
+
+    def amount(key, fmt="+,.6f"):
+        return _evaluation_metric({"value": row[key]}, fmt)
+
+    kind = row["kind"]
+    if kind == "allocation":
+        text = "划拨资金收益率 " + _allocation_metric(row["allocated_return"])
+        if row["allocated_return"]["value"] is not None:
+            text += (f" · {row['accounts_n']} 户 · 期初 {amount('opening_equity', ',.6f')} · 期末 {amount('closing_equity', ',.6f')}"
+                     f" · 净划拨 {amount('net_flow')} · 剔除主动股 {amount('excluded_active_pnl')}"
+                     f" · 策略净损益 {amount('strategy_pnl')} · {row['segments']} 段"
+                     f" · 可核日数 {_allocation_metric(row['derived_days'], ',.6f')}")
+        return text
+    if kind == "balance":
+        return (f"{stamp('at_ms')} · 划拨现金 {amount('allocated_cash')} · 期权 {amount('option_value')}"
+                f" · 接股 {amount('assigned_value')} · 主动股 {amount('active_value')}"
+                f" · 在途 {amount('net_unsettled')} · 划拨净权益 {amount('allocated_equity')}")
+    if kind == "movement":
+        label = {"active_buy": "主动买入", "active_sell": "主动卖出", "transfer": "现金划拨",
+                 "monitor_on": "开启监控", "monitor_off": "关闭监控"}[row["movement"]]
+        return (f"{stamp('at_ms')} · {label} · 净划拨 {amount('net_flow')} · 池内收付 {amount('internal_cash')}")
+    if kind == "shares":
+        enabled = {True: "开启", False: "关闭", None: "待核"}[row["monitor_enabled"]]
+        available = "可新增备兑股数" if row["monitor_enabled"] else "未锁可交付股数"
+        return (f"监控{enabled} · 主动股已划拨 {row['allocated_active_shares']}/{row['active_shares']}"
+                f" · 接股 {row['assigned_shares']} · 已锁 {_allocation_metric(row['locked_shares'], ',.6f')}"
+                f" · {available} {_allocation_metric(row['unlocked_deliverable_shares'], ',.6f')}")
+    span = f"{stamp('start_at_ms')} 至 {stamp('end_at_ms')}"
+    if kind == "day":
+        return f"{span} · 策略净损益 {amount('strategy_pnl')} · 划拨日收益率 {amount('daily_return', '+.4%')}"
+    return (f"{span} · 本金 {amount('principal', ',.6f')} · 策略净损益 {amount('strategy_pnl')}"
+            f" · 分段收益率 {amount('segment_return', '+.4%')}")
+
+
+def _render_evaluation(data: dict[str, Any]) -> str:
+    period = data["period"]
+    view = data["detail"]["view"]
+    dates = (f"{period['requested_start_date']} 至 {period['requested_end_date']}"
+             if period.get("requested_start_date") else
+             f"{period['start_at_ms']}–{period['end_at_ms']} {period['event_inclusion']}")
+    scope_hint = "、".join(data.get("scope", {}).get("accounts") or ())
+    lines = [f"期权表现 · {period['kind'].upper()} · {dates}" + (f" · {scope_hint}" if scope_hint else "")]
+    unavailable = period.get("snapshot_status") == "unavailable"
+    cutoff = period.get("requested_end_at_ms" if unavailable else "valuation_end_at_ms")
+    if cutoff is not None:
+        at = datetime.fromtimestamp(cutoff / 1000, ZoneInfo("Asia/Shanghai"))
+        timestamp = at.strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
+        boundary = "事件后" if period.get("balance_boundary") == "after_events" else "事件前"
+        label = "持仓估值截至" if period.get("snapshot_status") == "matched" else "估值端点"
+        lines.append(f"请求截至 {timestamp} 北京时间" if unavailable else f"{label} {timestamp} 北京时间 · {boundary}")
+    if unavailable:
+        lines.append("缺少可靠的共同持仓快照，按请求区间列示可核项")
+    if view != "overview":
+        rows = data.get("rows", data["detail"].get("rows", []))
+        lines.append(f"{view} · {len(rows)}/{data['detail']['count']}")
+        for gap in data["detail"].get("metric_gaps", []):
+            lines.append(f"{gap['currency']} {gap['indicator']} · {' / '.join(gap['reasons'])}")
+        for row in rows:
+            scope = " ".join(str(row[k]) for k in ("currency", "account", "broker", "symbol") if row.get(k))
+            strategy = str(row.get("group_strategy") or row.get("strategy") or "").upper()
+            if row.get("leg") in _LEG_NAMES:
+                strategy += " " + _LEG_NAMES[row["leg"]]
+            elif row.get("strategy") in _LEG_NAMES:
+                strategy = _LEG_NAMES[row["strategy"]]
+            part = data.get("row_page")
+            if view == "behavior":
+                lines.append(_behavior_line(row, scope + " " + _BEHAVIOR_NAMES.get(row["behavior"], "待核行为")))
+                lines.extend(_opening_lines(row, period))
+                names = {"option": "期权", "stock": "接股", "dividend": "股息", "other_net_income": "其他"}
+                lines.append(" · ".join(names[k] + " " + (_evaluation_metric(v["known_subtotal"])
+                    if v["known_subtotal"]["value"] is not None else "缺证") for k, v in row["components"].items()))
+                continue
+            if view == "capital":
+                lines.append(f"{scope} · " + _capital_line(row))
+                continue
+            if view == "collateral":
+                name = _BEHAVIOR_NAMES.get(row["behavior"], "待核行为")
+                lines.append(f"{scope} {name} · 开仓 {_COLLATERAL_NAMES[row['opening']]} · "
+                             f"存续 {_COLLATERAL_NAMES[row['lifetime']]}" + _observed_range(row))
+                continue
+            span = f"{part['field']} {part['offset'] + 1}–{part['end_exclusive']}/{part['total']}" if part else ""
+            if part and "value" not in row and "closed_cycle_pnl" not in row:
+                amount = span
+            elif "earnings" in row:
+                amount = _evaluation_earnings(row["earnings"])
+                if row.get("legs"):
+                    amount += "（" + _leg_amounts(row) + "）"
+            elif "closed_cycle_pnl" in row:
+                amount = row["status"]
+                if amount == "open" and "current_cycle_pnl" in row:
+                    amount += " " + _evaluation_metric(row["current_cycle_pnl"])
+                elif amount != "open":
+                    amount += " " + _evaluation_metric(row["closed_cycle_pnl"])
+                if span:
+                    amount += " · " + span
+            else:
+                amount = " ".join((str(row.get("source_kind", "")), row["attribution"], _evaluation_metric(row["value"])))
+                amount += " " + " / ".join(row.get("attribution_reasons", []))
+            label = _BEHAVIOR_NAMES.get(row.get("behavior"))
+            if row.get("opening_group"):
+                amount += " · " + _opening_labels(period)[row["opening_group"]]
+            for endpoint in row.get("missing_price_at", ()):
+                amount += " · " + ("缺期初价" if endpoint == "opening" else "缺期末价")
+            lines.append(f"{scope} {strategy} · " + (f"{label} · " if label else "") + amount)
+            if row.get("trade_quality"):
+                lines.extend(_quality_lines(row["trade_quality"]))
+        return "\n".join(lines)
+    if data.get("pagination"):
+        lines.append(f"{len(data['homepage'])}/{data['pagination']['matched_count']}")
+    if not data["homepage"] and not data.get("pagination"):
+        lines.append(_evaluation_metric(data["quality"]["strategy_coverage"]))
+    for row in data["homepage"]:
+        behavior = row["behavior"]
+        lines.append(_behavior_line(behavior, row["currency"] + " · " + _opening_labels(period)["overall"] + " · 交易行为"))
+        lines.extend(_opening_lines(behavior, period))
+        for item in behavior["by_behavior"]:
+            lines.append(_behavior_line(item, _BEHAVIOR_NAMES.get(item["behavior"], "待核行为")))
+        if behavior.get("estimated_stock_sale_fees"):
+            lines.append("卖股估费 " + _evaluation_metric(behavior["estimated_stock_sale_fees"], ",.6f") + " · 未计入")
+        collateral = row["risk"]["collateral"]
+        lines.append("担保批数 · 原币现款或可交付股票" + _observed_range(collateral))
+        for phase, key in (("开仓", "opening"), ("存续", "lifetime")):
+            lines.append(phase + " · " + " · ".join(f"{label} {collateral[key][code]}" for code, label in _COLLATERAL_NAMES.items()))
+        lines.append("策略归属 · 与行为不累加")
+        lines.append(f"开仓方向 {behavior['classified_lots']} 批 {behavior['classified_contracts']} 张 · "
+                     f"原凭证 {behavior['documented_lots']} 批 {behavior['documented_contracts']} 张 · "
+                     f"配对待核 {behavior['disputed_pair_lots']} 批")
+        earnings = row["earnings"]
+        lines.append(f"{row['currency']} · {_evaluation_earnings(earnings)}")
+        if row["currency"] != "CNY" and earnings["net_pnl_cny"]["value"] is not None:
+            lines.append("CNY · " + _evaluation_metric(earnings["net_pnl_cny"]))
+        parts = []
+        for item in sorted(row["by_strategy"], key=lambda r: r["strategy"] != "csp"):
+            part = _strategy_amount(_LEG_NAMES.get(item["strategy"], item["strategy"].upper()), item)
+            parts.append(part)
+        if parts:
+            lines.append(" · ".join(parts))
+        for group in row.get("by_group", ()):
+            lines.append("组合 · 不累加 · " + _strategy_amount(group["strategy"].upper(), group)
+                         + "（" + _leg_amounts(group) + "）")
+        capital = row["capital_efficiency"]
+        for label, prefix in (("全区间", "full"), ("持仓期", "holding")):
+            avg = capital[prefix + "_period_average"]
+            line = label + "平均占用 " + _evaluation_metric(avg, ",.6f")
+            if avg["value"] is not None:
+                line += " · 收益率 " + _evaluation_metric(capital[prefix + "_period_return"], ".2%")
+            if prefix == "holding" and capital.get("holding_days") is not None:
+                line += f"（{capital['holding_days']}/{capital['elapsed_days']} 天）"
+            lines.append(line)
+        if "allocated_return" in capital:
+            lines.append("划拨资金收益率 " + _allocation_metric(capital["allocated_return"]))
+        ratio = row["risk"]["sharpe"]
+        sharpe = "策略夏普 " + _evaluation_metric(ratio, ".3f")
+        if ratio.get("series_source") == "derived_strategy_pool":
+            sharpe += " · 按划拨日收益"
+        if ratio.get("return_method"):
+            sharpe += f" · {ratio['return_method']} · n={ratio['sample_n']}"
+        if ratio.get("return_method") and ratio.get("annualization_trading_days"):
+            sharpe += f" · 按 {ratio['annualization_trading_days']} 交易日年化"
+        lines.append(sharpe)
+        lines.extend(_quality_lines(row["trade_quality"]))
+    return "\n".join(lines)
+
+
 def _render_option_performance(data: dict[str, Any]) -> str:
+    if data.get("basis") == "evaluation":
+        return _render_evaluation(data)
     period = _dict(data.get("period"))
     scope = _dict(data.get("scope"))
     quality = _dict(data.get("quality"))

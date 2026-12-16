@@ -49,11 +49,13 @@ def service(tmp_path, monkeypatch, request):
     writer = SQLiteOptionPositionsRepository(path)
     for n in range(3):
         event = _event(f"open-{n}", "open", "2026-09-01T10:00:00")
+        if getattr(request, "param", None) == "explicit_csp":
+            event = replace(event, raw_payload={**event.raw_payload, "strategy": "csp"})
         writer.upsert_trade_event(
             replace(event, lot_id=f"lot-{n}", contract_key=replace(event.contract_key, underlying_symbol=f"TEST{n}"))
         )
         close = _event(f"close-{n}", "close", "2026-09-02T10:00:00", target_lot_id=f"lot-{n}")
-        if getattr(request, "param", False):
+        if getattr(request, "param", False) is True:
             from test_performance_weighted_reducer import _event as economic_event
             close = economic_event(f"close-{n}", "close", "2026-09-02T10:00:00",
                                    target_lot_id=f"lot-{n}", price=0, close_type="cause_pending")

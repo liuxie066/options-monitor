@@ -12,9 +12,10 @@ from domain.domain.ledger.fees import FeeBasis
 from domain.domain.ledger.projection import ProjectionResult
 from domain.domain.money import quantize_money
 from domain.domain.option_position_identity import normalize_broker, normalize_currency
+from domain.domain.performance.attribution import valid_combo_group_ids
 from domain.domain.performance.cash_conversion import validate_observed_cash_conversion
 from domain.domain.performance.period import PeriodWindow
-from domain.domain.strategy_membership import resolve_option_strategy_membership, resolve_strategy_metadata
+from domain.domain.strategy_membership import resolve_option_strategy_membership
 
 PERIOD_OPTION_NET_CASHFLOW_SCHEMA = "period_option_net_cashflow.v1"
 _ATTRIBUTION_DIAGNOSTICS = frozenset({
@@ -82,15 +83,7 @@ def reduce_period_option_cashflow(
         fees[fee.fee_id] = fee
 
     opens = {lot_id_for_open_event(event): event for event in projection.effective_open_events}
-    group_counts: Counter[str] = Counter()
-    for event in opens.values():
-        resolved = resolve_strategy_metadata(event.raw_payload, source_id=event.event_id)
-        group = resolved.metadata.strategy_group_id or ""
-        if not resolved.issues and group and (
-            resolved.metadata.strategy == "combo_yield" or group.startswith("combo_yield:")
-        ):
-            group_counts[group] += 1
-    valid_groups = {group for group, count in group_counts.items() if count == 2}
+    valid_groups = valid_combo_group_ids(list(opens.values()))
     lots = {lot.lot_id: lot for lot in projection.lots}
     event_lots: dict[str, set[str]] = {}
     for event in events.values():

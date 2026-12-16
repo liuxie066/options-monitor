@@ -5,7 +5,7 @@
 - Work unit：`weekly-config-review-completion`；整个方案只交付一条 draft PR。
 - 基线：`origin/main = 0844bb12ecf2cfc58cfe4ce20e08d5f2faf9ef54`。
 - 任务分支：`feat/weekly-config-review-metrics`。
-- 独立工作区：`/private/tmp/om-weekly-config-review-20261112`。
+- 独立工作区路径示例为 `${TMPDIR:-/tmp}/om-weekly-config-review`。
 - 本文是 goal confirmation 的审阅材料。确认前只写设计，不修改实现、不提交、不推送、不安装或触发任务。
 
 ## 1. 目标、边界和成功信号

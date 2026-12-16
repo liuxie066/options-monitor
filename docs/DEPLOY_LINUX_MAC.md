@@ -231,12 +231,12 @@ DeepSeek 逻辑凭据。运行数据清理与密钥删除必须分别授权，�
 传入 `--deploy-user "$DEPLOY_USER"` 后，渲染出的 systemd unit 会包含：
 
 ```ini
-User=liuxie
-Environment="HOME=/home/liuxie"
+User=<deploy-user>
+Environment="HOME=/home/<deploy-user>"
 Environment="OM_RUNTIME_ROOT=/var/lib/options-monitor"
 ```
 
-`liuxie` 只是上面示例里的服务器运行用户，不是代码默认值。如果 HOME 不在 `/home/<user>`，再传 `--deploy-home <path>`。如果不传 `--deploy-user` 且未设置 `OM_DEPLOY_USER` / `DEPLOY_USER`，systemd unit 不会写 `User=` / `HOME=`。
+示例中的两处 `<deploy-user>` 都代表传给 `--deploy-user` 的服务器运行用户。如果实际 HOME 不在 `/home/<deploy-user>`，再传 `--deploy-home <path>`。如果不传 `--deploy-user` 且未设置 `OM_DEPLOY_USER` / `DEPLOY_USER`，systemd unit 不会写 `User=` / `HOME=`。
 
 自动升级 timer 也会以该用户运行。systemd 系统级 service 的重启需要 root 权限，因此渲染出的 `service.profile.json` 会把长期 trade-intake / Feishu WS 重启策略标记为 `sudo -n systemctl restart ...`。请给部署用户配置最小 sudoers 授权：
 

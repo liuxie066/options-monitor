@@ -5,8 +5,6 @@ from src.infrastructure.exchange_rates import shared_exchange_rate_cache_path
 
 from concurrent.futures import CancelledError
 
-import hashlib
-import json
 import math
 import re
 from datetime import datetime, timezone
@@ -24,6 +22,7 @@ from src.infrastructure.futu_gateway import (
 from src.infrastructure.futu_dataframe import futu_dataframe_records
 from src.application.futu_quote_routing import resolve_futu_quote_route
 from src.application.futu_option_terms import _enrich_option_contract_terms
+from src.application.futu_position_book import evaluation_position_receipt, evidence_digest
 from domain.domain.ledger.position_fields import normalize_account
 from domain.domain.option_position_identity import normalize_currency
 from domain.domain.position_snapshot import (
@@ -40,7 +39,10 @@ from domain.domain.symbol_identity import (
     symbol_market,
 )
 from domain.domain.trade_contract_identity import normalize_contract_expiration
-from src.application.opend_normalize import normalize_opend_option_type
+from src.application.opend_normalize import (
+    POSITION_ACCOUNT_FIELDS, POSITION_CODE_FIELDS, POSITION_CURRENCY_FIELDS, POSITION_QUANTITY_FIELDS,
+    normalize_opend_option_type,
+)
 from src.application.account_config import resolve_futu_account_ids
 from src.infrastructure.exchange_rates import (
     exchange_rate_observation_status,
@@ -134,14 +136,14 @@ def build_futu_position_snapshot(
     account_id = str(broker_account_ref.get("external_account_id") or "")
     environment = str(broker_account_ref.get("environment") or "").upper()
     for index, row in enumerate(rows):
-        row_account = _pick(row, "acc_id", "account_id", "trade_acc_id", "trd_acc_id", "accID")
+        row_account = _pick(row, *POSITION_ACCOUNT_FIELDS)
         if row_account is not None and str(row_account) != account_id:
             errors.append(f"position_row_account_mismatch:{index}")
             continue
         if _row_trd_env(row) not in (None, environment):
             errors.append(f"position_row_environment_mismatch:{index}")
             continue
-        code = str(_pick(row, "code", "stock_code", "symbol") or "").strip().upper()
+        code = str(_pick(row, *POSITION_CODE_FIELDS) or "").strip().upper()
         sec_type = str(_pick(row, "sec_type", "secType", "security_type") or "").upper()
         asset = "option" if _row_looks_like_option_position(row) or sec_type in {"DRVT", "OPTION"} else "stock" if _is_stock_position(row) else None
         if asset is None:
@@ -149,7 +151,7 @@ def build_futu_position_snapshot(
             continue
         if asset not in asset_types:
             continue
-        raw_qty = _pick(row, "qty", "quantity", "hold_qty", "shares")
+        raw_qty = _pick(row, *POSITION_QUANTITY_FIELDS)
         try:
             quantity = Decimal(str(raw_qty))
             if not quantity.is_finite() or isinstance(raw_qty, bool):
@@ -165,7 +167,7 @@ def build_futu_position_snapshot(
             continue
         instrument = {
             "asset_type": asset, "symbol": symbol, "market": row_market,
-            "currency": _pick(row, "currency", "currency_code", "ccy") or symbol_currency(symbol),
+            "currency": _pick(row, *POSITION_CURRENCY_FIELDS) or symbol_currency(symbol),
             "source_code": code, "source_security_type": sec_type or None,
         }
         if asset == "option":
@@ -231,15 +233,7 @@ def build_futu_position_snapshot(
         data_type="position",
         source_record_identity=content["snapshot_id"],
         payload_version="futu-opend-position.v1",
-        content_digest=hashlib.sha256(
-            json.dumps(
-                rows,
-                ensure_ascii=False,
-                sort_keys=True,
-                separators=(",", ":"),
-                default=str,
-            ).encode()
-        ).hexdigest(),
+        content_digest=evidence_digest(rows),
         received_at_ms=received_at_ms,
         original_time=source_as_of_utc or observed_at_utc,
         source_timezone="UTC",
@@ -988,15 +982,17 @@ def fetch_futu_portfolio_context(
         )
         from src.application.withdrawal_reserve import observe as observe_withdrawals
 
+        balance_count = len(balance_rows)
         balance_rows = _filter_rows_for_account_ids(balance_rows, account_ids, trd_env=trd_env)
         cash_observed_at = datetime.now(timezone.utc).isoformat()
 
         def refresh_withdrawal_funds():
-            nonlocal balance_rows, cash_observed_at
+            nonlocal balance_rows, balance_count, cash_observed_at
             balance_rows = _query_rows_for_account_ids(
                 gateway, "get_account_balance", account_ids, trd_env=trd_env,
                 currency="CNH", refresh_cache=False, **controls,
             )
+            balance_count = len(balance_rows)
             balance_rows = _filter_rows_for_account_ids(balance_rows, account_ids, trd_env=trd_env)
             if len(balance_rows) != 1:
                 raise ValueError("withdrawal funds snapshot unavailable")
@@ -1048,6 +1044,7 @@ def fetch_futu_portfolio_context(
     check_fetch_control(deadline, cancelled)
 
     balance_rows = _filter_rows_for_account_ids(balance_rows, account_ids, trd_env=trd_env)
+    response_count = len(position_rows)
     position_rows = _filter_rows_for_account_ids(position_rows, account_ids, trd_env=trd_env)
     if include_options and not position_errors:
         option_indexes = [index for index, row in enumerate(position_rows) if _row_looks_like_option_position(row)]
@@ -1102,6 +1099,22 @@ def fetch_futu_portfolio_context(
     )
     from src.application.withdrawal_reserve import apply as apply_withdrawals
 
+    if trd_env == "REAL" and not include_options:
+        context["evaluation_position_receipt"] = evaluation_position_receipt(
+            position_rows, external=physical_account_id, snapshot=snapshot_input,
+            complete=not position_errors and len(position_rows) == response_count,
+        )
+        # Bind the final balance response before any withdrawal adjustments.
+        # A filtered multi-account response cannot certify a single-account ceiling.
+        context["evaluation_position_receipt"]["balance"] = {
+            "complete": balance_count == len(balance_rows) == 1,
+            "observed_at": cash_observed_at,
+            "response_sha256": evidence_digest(context["cash_source_rows"]),
+        }
+        # The portfolio v1 normalizer intentionally omits version extensions.
+        context["evaluation_position_receipt"].update(
+            {k: snapshot_input[k] for k in ("revision", "withdrawn", "revoked") if k in snapshot_input}
+        )
     apply_withdrawals(context, withdrawal_summary, balance_rows)
     check_fetch_control(deadline, cancelled)
     return context

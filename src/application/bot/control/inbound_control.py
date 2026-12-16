@@ -169,6 +169,8 @@ def execute_explicit_control(
 
     tool_decision = enforce_tool_allowed(tool_name)
     result = execute_tool_fn(tool_name, dict(payload))
+    if tool_name == "option_performance_report" and payload.get("basis") == "evaluation" and not payload.get("cursor"):
+        result = _evaluation_currency_screen(result, payload, execute_tool_fn)
     ok = bool(result.get("ok", False))
     error = result.get("error") if not ok and isinstance(result.get("error"), dict) else None
     data = result.get("data") if isinstance(result.get("data"), dict) else {}
@@ -190,6 +192,34 @@ def execute_explicit_control(
         ok=ok,
         requires_confirmation=requires_confirmation,
     )
+
+
+def _evaluation_currency_screen(first, payload, execute):
+    """A human currency summary may span several signed model pages."""
+    data = first.get("data") or {}
+    view = (data.get("detail") or {}).get("view")
+    if not first.get("ok") or view not in ("overview", "behavior") or not data.get("next_cursor"):
+        return first
+    key = "homepage" if view == "overview" else "rows"
+    rows = list(data[key])
+    total = data["pagination"]["matched_count"]
+    page = data
+    # Only aggregate short summaries. Larger reports keep the regular limits
+    # and signed continuation, as do all trade and collateral details.
+    for _ in range(4):
+        if not page.get("next_cursor"):
+            break
+        more = execute("option_performance_report", {**payload, "cursor": page["next_cursor"]})
+        page = more.get("data") or {}
+        if (not more.get("ok") or not page.get(key) or page["quality"]["input_digest"] != data["quality"]["input_digest"]
+                or page["period"] != data["period"] or page["scope"] != data["scope"]):
+            return first
+        rows.extend(page[key])
+    if len(rows) != total or page.get("next_cursor"):
+        return first
+    return {**first, "data": {**data, key: rows, "next_cursor": None,
+            "coverage": {**data["coverage"], "included_count": total, "omitted_count": 0, "has_more": False},
+            "pagination": {**data["pagination"], "returned_count": total, "has_more": False, "next_cursor": None}}}
 
 
 def _unsupported(
@@ -266,8 +296,13 @@ def _tool_payload(
             if request.config_key and request.config_key != config_key:
                 raise AgentToolError("SCOPE_ERROR", "Performance query runtime scope is inconsistent.")
             base = {"config_key": config_key}
-        payload = {**base, "period": str(arguments.get("period") or "mtd")}
-        for key in ("account", "broker", "as_of_date", "month", "year", "basis"):
+        payload = dict(base)
+        if arguments.get("period") or "window_kind" not in arguments:
+            payload["period"] = str(arguments.get("period") or ("ytd" if arguments.get("basis") == "evaluation" else "mtd"))
+        if arguments.get("basis") == "evaluation" and arguments.get("cursor"):
+            payload["cursor"] = arguments["cursor"]
+        for key in ("account", "broker", "as_of_date", "month", "year", "basis", "eval_view", "eval_strategy", "eval_symbol",
+                    "window_kind", "start_at_ms", "end_at_ms"):
             if arguments.get(key) not in (None, ""):
                 payload[key] = arguments[key]
         return payload

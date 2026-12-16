@@ -186,6 +186,7 @@ from domain.domain.trade_execution import execution_identity_from_input
 from domain.domain.wheel.projection import lot_strategy_metadata_from_trade_events
 from src.application.ledger import repository as old_repo_mod
 from src.application.ledger.position_projection_runtime import run_position_projection_forced_full
+from src.application.ledger.projector_implementation import EXPECTED_PROJECTOR_IMPLEMENTATION_FINGERPRINT as OLD_PROJECTOR_FINGERPRINT
 from src.application.ledger.writer import persist_trade_event_objects_atomically
 from src.application.performance import query as old_perf_query
 from src.application.performance import service as old_perf_service
@@ -507,6 +508,7 @@ yearly_report = _old_perf({{"config_key": "us", "account": "lx", "period": "year
 
 print(json.dumps({{
     "version": {OLD_VERSION!r},
+    "projector_fingerprint": OLD_PROJECTOR_FINGERPRINT,
     "group_ids": group_ids,
     "open_long_call_lot_ids": open_long_call_lot_ids,
     "ordinary_execution_key": execution_identity_from_input(ord_exec),
@@ -545,7 +547,7 @@ def test_cross_version_sqlite_schema_cookie_11_groups_3_settlements_and_retired_
     assert baseline["source_state"]["sqlite_schema_cookie"] is not None
     assert (
         baseline["source_state"]["projector_implementation_fingerprint"]
-        == EXPECTED_PROJECTOR_IMPLEMENTATION_FINGERPRINT
+        == baseline["projector_fingerprint"]
     )
     assert baseline["head_lx"]["status"] == "trusted"
 
@@ -557,10 +559,19 @@ def test_cross_version_sqlite_schema_cookie_11_groups_3_settlements_and_retired_
     assert reopened_source_state["sqlite_schema_cookie"] == baseline["source_state"]["sqlite_schema_cookie"]
     assert (
         reopened_source_state["projector_implementation_fingerprint"]
-        == EXPECTED_PROJECTOR_IMPLEMENTATION_FINGERPRINT
+        == baseline["projector_fingerprint"]
     )
     reopened_head_lx = _projection_head_row(base_db, "lx")
     assert reopened_head_lx == baseline["head_lx"]
+    # Source identity changes invalidate cached projections without altering facts.
+    # Rebuild the synthetic fixture under the current implementation before comparing
+    # its business semantics with the historical report.
+    from src.application.ledger.position_projection_runtime import run_position_projection_forced_full
+    before_counts = _table_counts(base_db)
+    run_position_projection_forced_full(reopened)
+    assert _projection_source_state_row(base_db)["projector_implementation_fingerprint"] == EXPECTED_PROJECTOR_IMPLEMENTATION_FINGERPRINT
+    assert _projection_head_row(base_db, "lx")["projector_implementation_fingerprint"] == EXPECTED_PROJECTOR_IMPLEMENTATION_FINGERPRINT
+    assert _table_counts(base_db) == before_counts
 
     # 2. Verify all 11 historical groups' identities, exact memberships, inventory, read-only inference adapter,
     #    AND exact cross-version monthly & yearly performance amounts and attribution via public query entry.

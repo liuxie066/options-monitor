@@ -15,6 +15,7 @@ from domain.domain.ledger.lots import PositionLot
 from domain.domain.ledger.projection import ProjectionResult
 from domain.domain.money import quantize_money, to_decimal
 from domain.domain.option_position_identity import normalize_broker
+from domain.domain.performance.attribution import valid_combo_group_ids
 from domain.domain.performance.cash_conversion import validate_observed_cash_conversion
 from domain.domain.performance.models import (
     CAPITAL_DAYS_QUANTUM,
@@ -194,7 +195,7 @@ def reduce_option_performance(
         raise PerformanceScopeError("effective opening facts are incomplete")
     if set(allocations_by_lot) - set(lots_by_id):
         raise PerformanceScopeError("economic allocation targets an unknown lot")
-    valid_combo_group_ids = _valid_combo_group_ids(projection.effective_open_events)
+    valid_groups = valid_combo_group_ids(projection.effective_open_events)
     allocation_facts = _build_allocation_facts(
         selected_lot_ids,
         lots_by_id=lots_by_id,
@@ -202,7 +203,7 @@ def reduce_option_performance(
         allocations_by_lot=allocations_by_lot,
         affected_lot_missing=affected_lot_missing,
         failed_lot_ids=failed_lot_ids,
-        valid_combo_group_ids=valid_combo_group_ids,
+        valid_combo_group_ids=valid_groups,
         period=period,
     )
     ordered_facts = (
@@ -352,6 +353,8 @@ def _select_lot_ids(
 ) -> set[str]:
     selected: set[str] = set()
     for lot_id, lot in lots_by_id.items():
+        if lot.asset_type != "option":
+            continue
         if accounts and lot.contract_key.account not in accounts:
             continue
         if broker and lot.contract_key.broker != broker:
@@ -370,25 +373,6 @@ def _select_lot_ids(
     return selected
 
 
-def _valid_combo_group_ids(open_events: Sequence[TradeEvent]) -> set[str]:
-    combo_group_counts: dict[str, int] = defaultdict(int)
-    for event in open_events:
-        resolved_metadata = resolve_strategy_metadata(
-            event.raw_payload,
-            source_id=event.event_id,
-        )
-        metadata = resolved_metadata.metadata
-        group_id = metadata.strategy_group_id or ""
-        if (
-            not resolved_metadata.issues
-            and group_id
-            and (
-                metadata.strategy == "combo_yield"
-                or group_id.startswith("combo_yield:")
-            )
-        ):
-            combo_group_counts[group_id] += 1
-    return {group_id for group_id, count in combo_group_counts.items() if count == 2}
 
 
 def _build_allocation_facts(

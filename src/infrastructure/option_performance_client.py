@@ -75,6 +75,30 @@ class _NoRedirect(HTTPRedirectHandler):
 
 
 def _validate_business_page(data: dict, payload: dict) -> None:
+    if payload.get("basis") == "evaluation":
+        if (data.get("schema_version") != "performance_evaluation.report.v2" or data.get("basis") != "evaluation"
+                or data.get("primary_view") != "behavior"):
+            raise ValueError
+        if any(not isinstance(data.get(key), dict) for key in ("period", "scope", "quality", "accounting", "analysis", "detail", "policy_assumptions")):
+            raise ValueError
+        expected = payload.get("eval_view", "overview")
+        if expected == "overview" and (payload.get("eval_strategy") or payload.get("eval_symbol")):
+            expected = "trade"
+        detail = data["detail"]
+        if (not isinstance(data.get("homepage"), list) or not isinstance(detail.get("rows"), list)
+                or detail.get("count") != len(detail["rows"]) or detail.get("view") != expected
+                or not isinstance(data["quality"].get("strategy_coverage"), dict)
+                or any(not isinstance(row, dict) or not isinstance(row.get("currency"), str)
+                    or not all(isinstance(row.get(key), dict) for key in ("behavior", "earnings", "risk", "capital_efficiency", "trade_quality"))
+                    or not isinstance(row["behavior"].get("by_behavior"), list)
+                    or not isinstance(row["risk"].get("collateral"), dict)
+                    or not isinstance(row["earnings"].get("net_pnl"), dict) or not isinstance(row["risk"].get("sharpe"), dict)
+                    for row in data["homepage"])):
+            raise ValueError
+        if (not isinstance(data["quality"].get("input_digest"), str) or not data["quality"]["input_digest"]
+                or data["period"].get("freshness_status") not in {"current", "historical"}):
+            raise ValueError
+        return
     has_page_options = any(name in payload for name in ("group_by", "symbol", "limit", "cursor"))
     expected_view = str(payload.get("view") or ("breakdowns" if has_page_options else "summary"))
     # Only unpaged requests may receive a legacy report without view.
@@ -145,11 +169,12 @@ def _validate_business_page(data: dict, payload: dict) -> None:
         raise ValueError
 
 
-def query_option_performance(payload: dict, *, url: str, token: str) -> tuple[dict, list[str], dict]:
+def query_option_performance(payload: dict, *, url: str, token: str,
+                             replay_at_ms: int | None = None) -> tuple[dict, list[str], dict]:
     origin = validate_service_origin(url)
     validate_service_token(token)
-    if any(payload.get(name) not in (None, "") for name in ("config_path", "data_config")):
-        raise PerformanceQueryError("INPUT_ERROR", "Service mode does not accept config_path or data_config overrides.")
+    if "evidence_file" in payload or any(payload.get(name) not in (None, "") for name in ("config_path", "data_config")):
+        raise PerformanceQueryError("INPUT_ERROR", "Service mode does not accept config_path, data_config, or evidence_file overrides.")
     try:
         body = json.dumps(payload, ensure_ascii=False, allow_nan=False).encode("utf-8")
     except (TypeError, ValueError) as exc:
@@ -162,6 +187,8 @@ def query_option_performance(payload: dict, *, url: str, token: str) -> tuple[di
         headers={"Authorization": "Bearer " + token, "Content-Type": "application/json"},
         method="POST",
     )
+    if replay_at_ms is not None:
+        request.add_header("X-OM-Evaluation-Replay-Ms", str(replay_at_ms))
     opener = build_opener(ProxyHandler({}), _NoRedirect())
     try:
         try:

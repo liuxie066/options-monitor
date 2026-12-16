@@ -86,6 +86,9 @@ def build_tool_payload(
         if value is not None
     }
     payload.update(explicit_payload)
+    if (tool_name == "option_performance_report" and explicit_payload.get("basis") == "evaluation"
+            and "window_kind" in explicit_payload and "period" not in explicit_payload):
+        payload.pop("period", None)
     assignment_period_read = tool_name == "option_positions_read" and payload.get("action") == "assigned-stock" and any(
         name in payload for name in ("assignment_year", "assignment_month", "assignment_start_date", "assignment_end_date")
     )
@@ -913,8 +916,33 @@ def _assignment_period_overview(response: dict[str, Any]) -> dict[str, Any]:
     return projected
 
 
+def _evaluation_model_rows(rows):
+    """Keep cross-view links without exposing trade IDs embedded in lot and fact names."""
+    def reference(identity):
+        if not isinstance(identity, str) or not identity:
+            return identity
+        return "ref_" + hashlib.sha256(identity.encode("utf-8")).hexdigest()[:20]
+
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        item = {**row}
+        for key in row:
+            if key.endswith("_event_id") or key in {"stock_lot_id", "fact_id"}:
+                item[key] = reference(row[key])
+        if "stock_lot_ids" in row:
+            item["stock_lot_ids"] = [reference(identity) for identity in row["stock_lot_ids"]]
+        if "sales" in row:
+            item["sales"] = [{**sale, "stock_event_id": reference(sale["stock_event_id"])} for sale in row["sales"]]
+        yield item
+
+
 def model_observation(tool_name: str, response: dict[str, Any]) -> dict[str, Any]:
     """Pass source-owned data once, redacted and bounded; never expire successful reads."""
+    if tool_name == "option_performance_report" and isinstance(response, dict):
+        report = response.get("data")
+        if isinstance(report, dict) and report.get("basis") == "evaluation" and isinstance(report.get("rows"), list):
+            response = {**response, "data": {**report, "rows": list(_evaluation_model_rows(report["rows"]))}}
     clean = _without_model_provenance(redact_value(response))
     if not isinstance(clean, dict):
         return {"ok": False, "tool_name": tool_name, "error": {"code": "INVALID_RESULT"}}
