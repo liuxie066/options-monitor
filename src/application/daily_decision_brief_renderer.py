@@ -27,6 +27,8 @@ _DEFAULT_MAX_ACTIONS = 5
 _DEFAULT_MAX_ROLL_ACTIONS = 3
 _DEFAULT_MAX_CANDIDATES = 3
 _DEFAULT_MAX_REJECTIONS = 5
+_CSP_LOSS_THRESHOLD = "csp_max_loss_nav_warning_threshold"
+_DEFAULT_CSP_LOSS_THRESHOLD = 0.01
 _MAX_TOTAL_ITEMS = 40
 _MAX_MESSAGE_CHARS = 12_000
 _SHARED_SELL_PUT_CAPACITY_REMINDER = "多个候选共享同一现金额度，手数不能相加"
@@ -383,8 +385,11 @@ def build_daily_brief_user_view(
     position_total = selection["position_total"]
     position_actionable_total = selection["position_actionable_total"]
     position_review_total = selection["position_review_total"]
+    threshold = _number(cfg.get(_CSP_LOSS_THRESHOLD, brief.get(_CSP_LOSS_THRESHOLD)))
     candidate_views, selected_candidate_rows = _candidate_views(
-        brief, plan=plan, include_macro=actionability != "blocked"
+        brief, plan=plan,
+        loss_threshold=threshold if threshold is not None and threshold > 0 else _DEFAULT_CSP_LOSS_THRESHOLD,
+        include_macro=actionability != "blocked"
         and delivery_kind in {"fixed_report", "query", "candidate_alert"})
     candidate_omissions = list(selection["candidate_omissions"])
     candidate_omissions.extend(selection["position_omissions"])
@@ -1266,6 +1271,7 @@ def _render_user_view_blocks(
                 (("period", "income"), True),
                 (("quote", "capacity"), False),
                 (("dte", "delta", "annualized"), False),
+                (("max_loss",), False),
             ):
                 parts = [str(fields[key]) for key in keys if fields.get(key)]
                 if parts:
@@ -1853,7 +1859,7 @@ def _selection_plan(
 
 
 def _candidate_views(
-    brief: Mapping[str, Any], *, plan: list[dict[str, Any]], include_macro: bool = False,
+    brief: Mapping[str, Any], *, plan: list[dict[str, Any]], loss_threshold: float, include_macro: bool = False,
 ) -> tuple[list[dict[str, Any]], dict[str, list[Mapping[str, Any]]]]:
     out: list[dict[str, Any]] = []
     selected_by_family: dict[str, list[Mapping[str, Any]]] = {}
@@ -1866,6 +1872,7 @@ def _candidate_views(
         selected_by_family.setdefault(family, []).extend(selected)
         for position, row in enumerate(selected, start=1):
             rank = _positive_rank(row.get("rank"), fallback=position)
+            fields = _candidate_metric_fields(row, family=family, market=market, loss_threshold=loss_threshold)
             choice = f"策略排序 {rank}"
             symbol = _upper(row.get("symbol")) or "未知标的"
 
@@ -1887,7 +1894,7 @@ def _candidate_views(
                     "candidate_id": str(row.get("candidate_id") or "") or None,
                     "title": (f"{symbol} · {contract}（{choice}）" if family in {"sell_put", "covered_call"}
                               else f"{symbol} · {_STRATEGY_LABELS[family]} · {contract}（{choice}）"),
-                    "metric_fields": _candidate_metric_fields(row, family=family, market=market),
+                    "metric_fields": fields,
                     "event_identity": (f"{symbol} · {contract}（{choice}）" if family in {"sell_put", "covered_call"}
                                        else f"{symbol} · {_STRATEGY_LABELS[family]} · {contract}（{choice}）"),
                     "event_normal": _lower((row.get("event_risk") or {}).get("user_state")) == "confirmed_none"
@@ -1896,7 +1903,7 @@ def _candidate_views(
                     "required_data_details": _candidate_required_data_details(row),
                     "macro_notes": _macro_candidate_notes(brief, row) if include_macro and family == "sell_put" else [],
                     "details": [
-                        *_candidate_metric_details(row, family=family, market=market),
+                        *_candidate_metric_details(row, family=family, market=market, fields=fields),
                         _candidate_event_line(row, family=family),
                     ],
                     "legs": [],
@@ -2393,6 +2400,7 @@ def _candidate_metric_fields(
     *,
     family: str,
     market: str,
+    loss_threshold: float = _DEFAULT_CSP_LOSS_THRESHOLD,
 ) -> dict[str, Any]:
     metrics = candidate.get("metrics")
     values = metrics if isinstance(metrics, Mapping) else {}
@@ -2447,6 +2455,16 @@ def _candidate_metric_fields(
         fields["capacity"] = (
             f"最多 {contracts} 手" if contracts is not None else "最多手数暂不可用"
         )
+    if family == "sell_put":
+        loss = _number(values.get("max_loss_per_contract"))
+        if loss is not None and loss > 0 and currency:
+            amount = native_option_amount(loss, currency).removesuffix(".00")
+            ratio = _number(values.get("max_loss_nav_pct_per_contract"))
+            share = "占组合暂不可用"
+            if ratio is not None and ratio > 0:
+                warning = "⚠️ " if ratio > loss_threshold else ""
+                share = f"{warning}占组合 {ratio:.2%}"
+            fields["max_loss"] = f"最大亏损 {amount}/张（{share}）"
     if family in {"sell_put", "covered_call"}:
         sizing = []
         is_current_basis = values.get("position_sizing_basis") in {
@@ -2473,8 +2491,10 @@ def _candidate_metric_details(
     *,
     family: str,
     market: str,
+    fields: Mapping[str, Any] | None = None,
 ) -> list[str]:
-    fields = _candidate_metric_fields(candidate, family=family, market=market)
+    if fields is None:
+        fields = _candidate_metric_fields(candidate, family=family, market=market)
     parts = [fields[key] for key in (
         "quote", "period", "annualized", "delta", "dte", "income", "capacity",
     ) if fields.get(key)]
@@ -2523,6 +2543,8 @@ def _candidate_metric_details(
                     details.append(
                         f"📉 低波环境提示：当前 20d RV 处于近 {int(sample_n)} 个交易日样本分位（不足 1 年，{_percent(pct_val)} 分位），权利金偏薄"
                     )
+    if fields.get("max_loss"):
+        details.append(fields["max_loss"])
     if fields.get("sizing"):
         details.append("Position Sizing：" + " · ".join(fields["sizing"]))
     details.extend(_candidate_required_data_details(candidate))
@@ -4111,9 +4133,11 @@ def _safe_zoneinfo(name: str) -> ZoneInfo:
         return ZoneInfo("UTC")
 
 
-def resolve_daily_brief_render_limits(value: Mapping[str, Any] | None) -> dict[str, int]:
+def resolve_daily_brief_render_limits(value: Mapping[str, Any] | None) -> dict[str, Any]:
     src = value if isinstance(value, Mapping) else {}
+    threshold = _number(src.get(_CSP_LOSS_THRESHOLD))
     return {
+        **({_CSP_LOSS_THRESHOLD: threshold} if threshold is not None and threshold > 0 else {}),
         "max_total_items": (src["max_total_items"]
             if type(src.get("max_total_items")) is int and 1 <= src["max_total_items"] <= _MAX_TOTAL_ITEMS
             else _MAX_TOTAL_ITEMS),

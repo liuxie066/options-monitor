@@ -119,10 +119,12 @@ def _consumer_outputs(base, snapshot):
         ranked.extend(page["ranked"])
         cursor = page.get("next_cursor")
     explained["ranked"] = ranked
+    config = _config()
+    config["notifications"]["daily_brief"]["csp_max_loss_nav_warning_threshold"] = 0.025
     brief = assemble_daily_decision_brief(
         base=base, run_id="run-1", account="lx", market="US",
         scheduler_decision={"in_run_window": True}, account_result=_result(),
-        pipeline_succeeded=True, config=_config(), now_utc=NOW,
+        pipeline_succeeded=True, config=config, now_utc=NOW,
         opening_candidate_snapshot=snapshot,
     )
     text = render_fixed_report(brief)
@@ -148,6 +150,14 @@ def test_experiment_survives_snapshot_brief_and_notification_and_reverts(tmp_pat
         explained, brief, text = _consumer_outputs(base, snapshot)
         candidates = brief["candidates"]["sell_put"]
         assert [r["symbol"] for r in candidates][:2] == order[:2]
+        metrics = candidates[0]["metrics"]
+        assert metrics["max_loss_per_contract"] == metrics["net_cash_basis"]
+        assert metrics["max_loss_per_share"] == metrics["breakeven"]
+        assert metrics["max_loss_per_contract_cny"] == round(metrics["net_cash_basis"] / 0.14, 6)
+        assert metrics["max_loss_nav_pct_per_contract"] == pytest.approx(
+            metrics["max_loss_per_contract_cny"] / metrics["portfolio_nav_cny"])
+        assert brief["csp_max_loss_nav_warning_threshold"] == 0.025
+        assert "最大亏损" in text and "/张（⚠️ 占组合 " in text
         assert text.index(order[0]) < text.index(order[1])
         assert [r["symbol"] for r in explained["ranked"]][:2] == order[:2]
         assert all(r["ranking_profile"] == profile for r in explained["ranked"])

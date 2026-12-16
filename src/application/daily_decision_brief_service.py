@@ -734,6 +734,10 @@ def assemble_daily_decision_brief(
                                cny_per_hkd_exchange_rate=_number(rates.get("HKDCNY")))
         if isinstance(notional, Mapping) else None
     )
+    # Query and replay renderers may only have the persisted brief.
+    daily_cfg = (config_map.get("notifications") or {}).get("daily_brief") or {}
+    if candidate_payloads["sell_put"] and "csp_max_loss_nav_warning_threshold" in daily_cfg:
+        brief_payload["csp_max_loss_nav_warning_threshold"] = daily_cfg["csp_max_loss_nav_warning_threshold"]
     brief_payload["macro_risk_context"] = macro
     normalized_brief = normalize_daily_decision_brief(brief_payload)
     daily_brief_checkpoint(
@@ -2148,6 +2152,12 @@ def _candidate_metrics(row: Mapping[str, Any], *, rank: int) -> dict[str, Any]:
         "position_sizing_basis",
         "symbol_concentration_after_existing_assignments",
         "portfolio_nav_cny",
+        "breakeven",
+        "net_cash_basis",
+        "max_loss_per_share",
+        "max_loss_per_contract",
+        "max_loss_per_contract_cny",
+        "max_loss_nav_pct_per_contract",
         "portfolio_nav_after_existing_assignments_cny",
         "portfolio_nav_after_candidate_assignment_cny",
         "concentration_unavailable_reason",

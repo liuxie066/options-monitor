@@ -147,6 +147,7 @@ NOTIFICATION_DAILY_BRIEF_KEYS = {
     'max_roll_down_items',
     'max_items_per_account',  # Deprecated; accepted and validated, ignored by selection.
     'max_actions_per_priority',  # Deprecated; accepted and validated, ignored by selection.
+    'csp_max_loss_nav_warning_threshold',
     'max_candidates_per_strategy',
     'max_rejection_reasons',
 }
@@ -1187,6 +1188,11 @@ def validate_config(cfg: dict):
                 die(
                     'notifications.daily_brief contains unsupported keys: '
                     + ', '.join(unknown_daily_brief_keys)
+                )
+            if 'csp_max_loss_nav_warning_threshold' in daily_brief:
+                validate_positive_number(
+                    daily_brief['csp_max_loss_nav_warning_threshold'],
+                    'notifications.daily_brief.csp_max_loss_nav_warning_threshold',
                 )
             for key, minimum, maximum in (
                 ('max_total_items', 1, 40),

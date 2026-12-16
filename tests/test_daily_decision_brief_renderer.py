@@ -3509,3 +3509,46 @@ def test_covered_call_close_position_header_omits_cc_label() -> None:
     ):
         assert "**3690.HK｜12-30 HK$82.5 Call｜建议平仓**" in output
         assert "｜CC｜" not in output
+
+
+@pytest.mark.parametrize("ratio,threshold,expected", [
+    (None, None, "占组合暂不可用"),
+    (0.008, None, "占组合 0.80%"),
+    (0.01, None, "占组合 1.00%"),
+    (0.010001, None, "⚠️ 占组合 1.00%"),
+    (0.0102, None, "⚠️ 占组合 1.02%"),
+    (0.048, None, "⚠️ 占组合 4.80%"),
+    (0.048, 0.05, "占组合 4.80%"),
+    (0.048, 0.025, "⚠️ 占组合 4.80%"),
+])
+def test_csp_loss_is_one_inline_metric_in_reports_and_alerts(ratio, threshold, expected):
+    brief = _brief()
+    row = brief["candidates"]["sell_put"][0]
+    row["metrics"].update(max_loss_per_contract=9670, max_loss_nav_pct_per_contract=ratio)
+    brief["candidates"] = {"sell_put": [row]}
+    identity = build_daily_brief_candidate_identity(
+        account="lx", market="US", symbol=row["symbol"], strategy_family="sell_put")
+    brief["candidate_index"] = [{"identity": identity, "symbol": row["symbol"], "strategy_family": "sell_put",
+                                 "representative": row, "contract_count": 1}]
+    limits = {"csp_max_loss_nav_warning_threshold": threshold} if threshold else {}
+    for render in (render_full_brief, render_fixed_report, render_fixed_report_card_markdown,
+                   render_fixed_report_text, render_query_brief, render_candidate_alert,
+                   render_candidate_alert_card_markdown, render_candidate_alert_text):
+        args = ([identity],) if render in (render_candidate_alert, render_candidate_alert_card_markdown,
+                                          render_candidate_alert_text) else ()
+        text = render(brief, *args, limits=limits)
+        assert text.count("最大亏损") == 1
+        assert f"最大亏损 $9,670/张（{expected}）" in text
+        assert text.index("折算年化") < text.index("最大亏损") < text.index("Position Sizing")
+        assert "最高获利" not in text
+
+
+def test_csp_loss_legacy_and_other_families_and_hkd():
+    brief = _brief()
+    brief["candidates"]["covered_call"][0]["metrics"]["max_loss_per_contract"] = 500
+    for render in (render_full_brief, render_fixed_report_card_markdown):
+        assert "最大亏损" not in render(brief)
+    row = brief["candidates"]["sell_put"][0]
+    row["metrics"].update(currency="HKD", max_loss_per_contract=49873.25)
+    for render in (render_full_brief, render_fixed_report_card_markdown):
+        assert "最大亏损 HK$49,873.25/张（占组合暂不可用）" in render(brief)

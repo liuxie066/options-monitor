@@ -27,6 +27,7 @@
       "max_close_items": 5,
       "max_roll_up_items": 3,
       "max_roll_down_items": 3,
+      "csp_max_loss_nav_warning_threshold": 0.01,
       "max_candidates_per_strategy": 3,
       "max_rejection_reasons": 5
     },

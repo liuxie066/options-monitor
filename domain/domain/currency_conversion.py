@@ -112,6 +112,10 @@ def enrich_short_vol_contract_cny_fields(
         net_income_cny = amount_to_cny(net_income, ccy, exchange_rate_converter=exchange_rate_converter)
         if net_income_cny is not None:
             fields["net_income_cny"] = net_income_cny
+    if "max_loss_per_contract" in row and _float(row.get("max_loss_per_contract_cny")) is None:
+        loss_cny = amount_to_cny(row["max_loss_per_contract"], ccy, exchange_rate_converter=exchange_rate_converter)
+        if loss_cny is not None and 0 < loss_cny < float("inf"):
+            fields["max_loss_per_contract_cny"] = round(loss_cny, 6)
     if _float(row.get("option_contract_point_value_cny")) is None:
         multiplier = _first_float(row, "multiplier", "option_contract_multiplier", "option_contract_size")
         point_value_cny = amount_to_cny(multiplier, ccy, exchange_rate_converter=exchange_rate_converter)

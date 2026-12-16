@@ -112,6 +112,8 @@ def enrich_and_filter_sell_put_underwriting(
         for key in (
             "net_income_cny",
             "option_contract_point_value_cny",
+            "max_loss_per_contract_cny",
+            "max_loss_nav_pct_per_contract",
             "position_sizing_basis",
             "portfolio_nav_cny",
             "portfolio_nav_after_existing_assignments_cny",

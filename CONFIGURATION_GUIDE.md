@@ -299,6 +299,8 @@ Feishu long-connection、WeChat ClawBot 和本地 Bot 共享 Control/Bot 安全�
 
 不要复制旧 OpenClaw、Feishu option-position mirror 或 `notifications.daily_brief.enabled` 作为路由开关。scheduled ordinary notification 的 renderer authority 是 Daily Brief；兼容 preview 不具有 scheduled sender authority。
 
+简报的 `notifications.daily_brief.csp_max_loss_nav_warning_threshold` 控制 CSP 单张理论归零最大亏损占组合净值的提示阈值，取正数，默认 `0.01`（1%）。仅严格超过时在亏损行内提示，不参与筛选、排序或策略哈希。
+
 简报的 `notifications.daily_brief.max_total_items` 默认 `40`，严格接受整数 `1..40`，限制单账户、单市场、单份报告完整展开的卡片总数。`max_close_items`、`max_roll_up_items`、`max_roll_down_items` 分别控制平仓、CC 上移、Put 下移，默认分别为 `5`、`3`、`3`，严格接受整数 `0..20`；`0` 只取消对应分区条数上限，整份和正文／渠道大小限制继续生效。三个分区彼此独立，不借名额；各开仓策略沿用 `max_candidates_per_strategy` 默认 `3`、整数 `1..20`，不消耗持仓分区额度。上述整数均拒绝布尔、浮点、字符串和 `null`。
 
 旧 `notifications.daily_brief.max_items_per_account`（整数 `0..20`）及 `max_actions_per_priority`（整数 `1..20`）继续校验并提示弃用，但不再分配名额；使用 `om config migrate-switches` 显式删除，不自动复制旧值到新键。`close_advice.max_items_per_account` 保留给独立 Close Advice，Daily Brief 使用全部领域合格平仓行生成来源与 action，再按独立 `max_close_items` 展示。每个有效固定批次仍需报告，包括正常无变化与真实空态，额度不控制报告频率。迁移步骤、建议与卡片计数区别见[通知简报条数与配置迁移](docs/NOTIFICATION_BRIEF_SELECTION.md)。

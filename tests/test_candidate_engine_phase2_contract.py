@@ -551,6 +551,8 @@ def test_contract_characterization_metrics_preserve_complete_output_and_diagnost
         "put_cash_required": 10000.0, "net_cash_basis": 9897.8233, "cash_basis": 9897.8233,
         "period_net_return": 0.0103231485, "period_net_return_on_cash_basis": 0.0103231485,
         "annualized_net_return": 0.0876267259, "annualized_net_return_on_cash_basis": 0.0876267259,
+        "max_profit_per_share": 1.021767, "max_profit_per_contract": 102.1767,
+        "max_loss_per_share": 98.978233, "max_loss_per_contract": 9897.8233,
         "breakeven": 98.978233, "net_assignment_discount_pct": 0.1001978818, "otm_pct": 0.0909090909,
     }
     if integrity_mode == "v2":
@@ -1020,3 +1022,17 @@ def test_formal_rank_profiles_keep_missing_concentration_last(mode: str, profile
     ]
     ranked = rank_candidate_rows(rows, mode=mode, sell_put_ranking_profile=profile)
     assert [r["symbol"] for r in ranked] == ["ZERO", "POSITIVE", "MISSING_NARROW", "MISSING_WIDE"]
+
+
+@pytest.mark.parametrize("currency,multiplier,rate", [("USD", 100, 7.2), ("HKD", 500, 0.92)])
+def test_put_zero_price_payoff_after_fees(currency, multiplier, rate):
+    row = _opening_row(currency=currency, multiplier=multiplier, chain_multiplier=multiplier,
+                       snapshot_multiplier=multiplier)
+    metrics = calculate_opening_candidate_metrics(row, mode="put", cny_per_currency_unit=rate)
+    profit = metrics["gross_income"] - metrics["estimated_full_sell_fees"]
+    loss = row["strike"] * multiplier - profit
+    assert metrics["max_profit_per_share"] == round(profit / multiplier, 6)
+    assert metrics["max_profit_per_contract"] == round(profit, 6)
+    assert metrics["max_loss_per_share"] == round(loss / multiplier, 6)
+    assert metrics["max_loss_per_contract"] == round(loss, 6)
+    assert metrics["max_loss_per_contract_cny"] == round(loss * rate, 6)

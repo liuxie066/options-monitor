@@ -40,6 +40,11 @@ def test_original_metric_and_policy_contract(case):
     if case["mode"] == "call":
         assert metrics.pop("net_sale_price") == round(
             raw["strike"] + case["metrics"]["net_income"] / raw["multiplier"], 6)
+    else:
+        assert metrics.pop("max_loss_per_contract") == metrics["net_cash_basis"]
+        assert metrics.pop("max_loss_per_share") == metrics["breakeven"]
+        assert metrics.pop("max_profit_per_contract") == metrics["net_income"]
+        assert metrics.pop("max_profit_per_share") == round(metrics["net_income"] / raw["multiplier"], 6)
     assert metrics == case["metrics"]
     fields = enrich_short_vol_contract_cny_fields(
         {**raw, **metrics}, exchange_rate_converter=CurrencyConverter(RATES),
