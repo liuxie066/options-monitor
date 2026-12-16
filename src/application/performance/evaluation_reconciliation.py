@@ -4,7 +4,7 @@ from decimal import Decimal
 from domain.domain.ledger.fees import FeeBasis, fee_fact_for_event
 from domain.domain.ledger.events import CLOSE_EVENT_TYPES
 from domain.domain.ledger.projection import project_resumable_trade_events, project_trade_events
-from src.application.ledger.event_codec import import_stored_trade_events
+from src.application.ledger.api import import_stored_trade_events
 from domain.domain.performance.evaluation import has_evidence_refs, metric, number
 from domain.domain.performance.evaluation_income import stock_dividend_contribution
 from domain.domain.performance.evaluation_window import precedes_cutoff, window_matches

@@ -4,7 +4,7 @@ from collections import defaultdict
 from domain.domain.option_position_identity import normalize_broker, normalize_currency
 from domain.domain.performance.evaluation import metric
 from domain.domain.performance.evaluation_window import precedes_cutoff
-from src.application.ledger.event_codec import valid_void_target_event_id
+from src.application.ledger.api import valid_void_target_event_id
 from src.application.performance.evaluation_inventory import assigned_stock_period_sources
 
 

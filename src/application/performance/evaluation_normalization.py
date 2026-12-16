@@ -4,7 +4,7 @@ from copy import deepcopy
 
 from domain.domain.ledger.projection import _validated_events, _append_target_event_graph_diagnostics
 from domain.domain.ledger.fees import FeeBasis, fee_fact_for_event
-from src.application.ledger.event_codec import stored_trade_event_to_ledger_event
+from src.application.ledger.api import stored_trade_event_to_ledger_event
 
 
 def normalize_terminal_aliases(snapshot, evidence, *, end_ms, include_end=False):

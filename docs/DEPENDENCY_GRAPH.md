@@ -13,7 +13,7 @@ Limitations: this captures Python import edges only. It does not see dynamic imp
 ## Summary
 
 - Python files scanned: 1677 (`src`: 667, `domain`: 115, `scripts`: 38, `tests`: 857)
-- Internal import edges: 15054 total, 4943 production/script edges excluding tests
+- Internal import edges: 15050 total, 4939 production/script edges excluding tests
 - Parse errors: 0
 - Boundary guard status: **PASS**
 - Production module cycles: 0
@@ -106,8 +106,8 @@ The full compressed Mermaid graph is in [`docs/dependency_graph.mmd`](dependency
 | scripts | src.application | 85 |
 | src.application.ledger | domain.domain.ledger | 82 |
 | src.application.trades | domain.domain | 73 |
-| src.application | src.application.ledger | 59 |
 | src.application.trades | src.application | 56 |
+| src.application | src.application.ledger | 55 |
 | src.application | domain.storage | 52 |
 | src.infrastructure | src.application | 47 |
 | src.application | domain.domain.ledger | 39 |
@@ -187,8 +187,8 @@ Package-level cycles are expected to be noisier because many flat `src.applicati
 |---|---|
 | src.application.agent_tool_contracts | 153 |
 | domain.domain.symbol_identity | 109 |
+| src.application.ledger.api | 107 |
 | src.application.payload_helpers | 99 |
-| src.application.ledger.api | 99 |
 | domain.domain.trade_contract_identity | 88 |
 | src.application.account_config | 83 |
 | src.application.agent_tool_config | 81 |
@@ -214,8 +214,8 @@ Package-level cycles are expected to be noisier because many flat `src.applicati
 | src.infrastructure.futu_gateway | 37 |
 | src.application.daily_decision_brief_service | 35 |
 | src.application.ledger.queries | 33 |
-| src.application.performance.evaluation_service | 33 |
 | src.application.pipeline_watchlist | 33 |
+| src.application.performance.evaluation_service | 32 |
 | src.application.short_put_roll | 32 |
 | src.application.tick_notification_flow | 31 |
 | src.interfaces.cli.option_positions | 31 |

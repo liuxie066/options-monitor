@@ -18,7 +18,7 @@ from src.application.futu_resource_observation import project_resources, same_st
 from src.application.performance.evaluation_retention import retain_generation, retained_generations
 from src.application import agent_tool_config
 from src.application.agent_tool_contracts import AgentToolError
-from src.application.ledger.store_resolution import LEDGER_DB_RELATIVE_PATH
+from src.application.ledger.api import LEDGER_DB_RELATIVE_PATH
 from src.application.opend_normalize import (
     POSITION_ACCOUNT_FIELDS, POSITION_CODE_FIELDS, POSITION_CURRENCY_FIELDS, POSITION_QUANTITY_FIELDS,
 )

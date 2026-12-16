@@ -8,7 +8,7 @@ from domain.domain.ledger.projection import project_resumable_trade_events, proj
 from domain.domain.performance.evaluation import DAY_MS, metric, number, occupied_capital
 from domain.domain.performance.models import StockInstrumentKey
 from domain.domain.trade_contract_identity import canonical_contract_symbol
-from src.application.ledger.event_codec import import_stored_trade_events
+from src.application.ledger.api import import_stored_trade_events
 from src.application.performance.evaluation_attribution import scope_of
 from src.application.performance.evaluation_capital import contract_delivery_size
 from src.application.performance.evaluation_capital_history import occupation

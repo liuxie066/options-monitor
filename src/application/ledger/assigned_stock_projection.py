@@ -643,8 +643,10 @@ def _project_assigned_stock_from_prepared_rows(
         marks_by_instrument.setdefault(mark.instrument_key, []).append(mark)
     return project_assigned_stock_lifecycle(
         [
-            {**trade_row(event), **({"delivery_shares_per_contract": delivery_shares_by_event[event.event_id]}
-                                   if delivery_shares_by_event and event.event_id in delivery_shares_by_event else {})}
+            # Historical fee and inventory caches use the original row's identity.
+            {**trade_row(event), "delivery_shares_per_contract": delivery_shares_by_event[event.event_id]}
+            if delivery_shares_by_event and event.event_id in delivery_shares_by_event
+            else trade_row(event)
             for event in events
             if event.event_id in selected_ids
         ],

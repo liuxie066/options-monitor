@@ -12,14 +12,13 @@ from domain.domain.lifecycle_allocation import allocate_stock_settlement, valida
 from domain.domain.option_position_identity import normalize_account, normalize_broker, normalize_currency
 from domain.domain.performance.evaluation import has_evidence_refs, metric, number
 from domain.domain.performance.models import StockInstrumentKey
-from src.application.ledger.assigned_stock_projection import project_assigned_stock_lifecycle_from_rows
+from src.application.ledger.api import import_stored_trade_events, project_assigned_stock_lifecycle_from_rows
 from src.application.performance.evaluation_sources import strict_price, evaluation_marks
 from domain.domain.performance.evaluation_coverage import coverage_snapshot
 from domain.domain.trade_contract_identity import (
     canonical_contract_symbol, normalize_trade_side, require_option_multiplier, stock_settlement_side,
 )
 from domain.domain.performance.evaluation_income import stock_dividend_contribution
-from src.application.ledger.event_codec import import_stored_trade_events
 from src.application.performance.evaluation_capital import contract_delivery_size
 from src.application.performance.evaluation_custody import endpoint_prices
 from src.application.performance.evaluation_attribution import lifecycle_allocation_key, lifecycle_fifo_complete, scope_of
