@@ -1,0 +1,75 @@
+{
+  "schema_version": "release_delta_coverage.v2",
+  "target_version": "4.6.100",
+  "base": {
+    "tag": "v4.6.99",
+    "commit": "7ceedcf93f539892a39f3480367568acf1e48ff8"
+  },
+  "reviewed_head": "e195f76c359aeb22e594f5e03c8f43bd5c331235",
+  "commits": [
+    {
+      "sha": "9518340754a65ff7ec2078cdcefc2fef687b84b5",
+      "subject": "feat(performance): unify option evaluation and retain account observations"
+    },
+    {
+      "sha": "c5054b9a54ee3dacc3cdcac79769aeaf4b689f50",
+      "subject": "fix(performance): preserve ledger projection compatibility"
+    },
+    {
+      "sha": "e195f76c359aeb22e594f5e03c8f43bd5c331235",
+      "subject": "Merge pull request #1479 from liuxie066/cindy/om-performance-retention"
+    }
+  ],
+  "release_notes": [
+    {
+      "category": "New Features",
+      "text": "新增期权绩效评价，可在 CLI、HTTP、Agent 和 Bot 的 `/income 评价` 中按币种查看今年整体、新开和往年带入交易，区分已知损益、完整净利及缺失凭证。原 `/income` 仍默认查询本月已终结期权净收益。",
+      "commits": [
+        "9518340754a65ff7ec2078cdcefc2fef687b84b5",
+        "c5054b9a54ee3dacc3cdcac79769aeaf4b689f50",
+        "e195f76c359aeb22e594f5e03c8f43bd5c331235"
+      ]
+    },
+    {
+      "category": "New Features",
+      "text": "按有效开仓方向归类 CSP、CC、Long Call 和 Long Put，分别核对组合关联、担保与交付。展示卖方已完成交易胜率、当前盈利交易占比和未平仓影响，并在证据充分时计算资金占用、划拨收益和风险指标。",
+      "commits": [
+        "9518340754a65ff7ec2078cdcefc2fef687b84b5",
+        "c5054b9a54ee3dacc3cdcac79769aeaf4b689f50",
+        "e195f76c359aeb22e594f5e03c8f43bd5c331235"
+      ]
+    },
+    {
+      "category": "Improvements",
+      "text": "富途实盘账户的正常扫描按实户隔离留存持仓、余额及备兑监控观测，供运行档轮换后查询。仅使用当时取得的证据，历史缺项不会自动补齐。",
+      "commits": [
+        "9518340754a65ff7ec2078cdcefc2fef687b84b5",
+        "e195f76c359aeb22e594f5e03c8f43bd5c331235"
+      ]
+    }
+  ],
+  "no_release_note": [],
+  "design_evidence": [
+    {
+      "commit": "9518340754a65ff7ec2078cdcefc2fef687b84b5",
+      "references": [
+        "docs/PERFORMANCE_EVALUATION.md",
+        "https://github.com/liuxie066/options-monitor/pull/1479"
+      ]
+    },
+    {
+      "commit": "c5054b9a54ee3dacc3cdcac79769aeaf4b689f50",
+      "references": [
+        "docs/PERFORMANCE_EVALUATION.md",
+        "https://github.com/liuxie066/options-monitor/pull/1479"
+      ]
+    },
+    {
+      "commit": "e195f76c359aeb22e594f5e03c8f43bd5c331235",
+      "references": [
+        "docs/PERFORMANCE_EVALUATION.md",
+        "https://github.com/liuxie066/options-monitor/pull/1479"
+      ]
+    }
+  ]
+}
