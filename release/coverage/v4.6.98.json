@@ -1,0 +1,55 @@
+{
+  "schema_version": "release_delta_coverage.v2",
+  "target_version": "4.6.98",
+  "base": {
+    "tag": "v4.6.97",
+    "commit": "02c1a0d184f2c7dae55a0a1c25edd162c5ea62f2"
+  },
+  "reviewed_head": "58d928411e138ee0eedbb0323de167b4461df6ea",
+  "commits": [
+    {
+      "sha": "33786cb2e3246d55dd0e853008f42046b4ab60ab",
+      "subject": "feat(brief): 展示 CSP 开仓候选单张最大亏损和组合占比警示"
+    },
+    {
+      "sha": "f192556a03ff9f695e8279add68009dc2896a85e",
+      "subject": "test: cover CSP max-loss fields in regression fixtures"
+    },
+    {
+      "sha": "58d928411e138ee0eedbb0323de167b4461df6ea",
+      "subject": "Merge pull request #1475 from liuxie066/cindy/fierce-mendel"
+    }
+  ],
+  "release_notes": [
+    {
+      "category": "Improvements",
+      "text": "每日决策简报正文和通知卡片为 CSP 开仓候选展示标的归零时的单张理论最大亏损及其占组合净值的比例。缺少净值或所需汇率时保留原币金额，显示“占组合暂不可用”。仅当占比严格超过 `notifications.daily_brief.csp_max_loss_nav_warning_threshold`（默认 `0.01`，即 1%）时显示“⚠️ 占组合 XX.XX%”，不影响筛选、排序或策略哈希。",
+      "commits": [
+        "33786cb2e3246d55dd0e853008f42046b4ab60ab",
+        "f192556a03ff9f695e8279add68009dc2896a85e",
+        "58d928411e138ee0eedbb0323de167b4461df6ea"
+      ]
+    }
+  ],
+  "no_release_note": [],
+  "design_evidence": [
+    {
+      "commit": "33786cb2e3246d55dd0e853008f42046b4ab60ab",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1475"
+      ]
+    },
+    {
+      "commit": "f192556a03ff9f695e8279add68009dc2896a85e",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1475"
+      ]
+    },
+    {
+      "commit": "58d928411e138ee0eedbb0323de167b4461df6ea",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1475"
+      ]
+    }
+  ]
+}
