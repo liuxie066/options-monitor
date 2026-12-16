@@ -42,7 +42,7 @@ python3.12 -m venv .venv
 
 ```bash
 ./om setup check
-./om config init --market us --us-symbol YOUR_US_SYMBOL --symbol-strategy YOUR_US_SYMBOL=csp --csp-max-strike YOUR_US_SYMBOL=YOUR_MAX_STRIKE --output config.yaml --runtime-output-dir . --futu-acc-id YOUR_FUTU_ACCOUNT_ID
+./om config init --account-label YOUR_ACCOUNT_LABEL --market us --us-symbol YOUR_US_SYMBOL --symbol-strategy YOUR_US_SYMBOL=csp --csp-max-strike YOUR_US_SYMBOL=YOUR_MAX_STRIKE --output config.yaml --runtime-output-dir . --futu-acc-id YOUR_FUTU_ACCOUNT_ID
 ```
 
 首次初始化通常会生成：
