@@ -21,6 +21,7 @@ from domain.domain.trade_contract_identity import (
 from domain.domain.performance.evaluation_income import stock_dividend_contribution
 from src.application.performance.evaluation_capital import contract_delivery_size
 from src.application.performance.evaluation_custody import endpoint_prices
+from src.application.performance.evaluation_pool_contract import baseline_deliverable_shares
 from src.application.performance.evaluation_attribution import lifecycle_allocation_key, lifecycle_fifo_complete, scope_of
 from src.application.performance.evaluation_decisions import event_physical_ref
 from domain.domain.ledger.projection import project_resumable_trade_events
@@ -69,9 +70,14 @@ def coverage_reports(baselines, *, projection, accounts, broker, at_ms, projecti
                 calls = [{"open_event_id": lot.open_event_id, "contracts": lot.contracts_open,
                           "delivery_shares_per_contract": terms.get(lot.open_event_id, {}).get("delivery_shares_per_contract")}
                          for lot in lots]
+                allocations = baseline.get("cc_allocations", [])
+                try:
+                    deliverable = baseline_deliverable_shares(baseline, calls, allocations)
+                except (ValueError, KeyError, TypeError):
+                    deliverable = None
                 result = coverage_snapshot(total_shares=baseline["total_shares"],
-                    deliverable_shares=baseline.get("can_sell_qty"), lots=baseline.get("lots", []),
-                    calls=calls, allocations=baseline.get("cc_allocations", []))
+                    deliverable_shares=deliverable, lots=baseline.get("lots", []),
+                    calls=calls, allocations=allocations)
         except (ValueError, KeyError, TypeError):
             result = {key: metric(missing=("stock_inventory_evidence_invalid",))
                       for key in ("locked_shares", "unlocked_deliverable_shares")}
@@ -492,7 +498,7 @@ def assigned_stock_period_sources(snapshot, facts, *, period, accounts, broker, 
                                      balance_boundary=boundary)
                 shares = number(current["shares_remaining"])
                 allocated = None
-                if (book is not None and book.difference and shares and price["value"] is not None
+                if (book is not None and book.needs_allocation and shares and price["value"] is not None
                         and number(price["value"]) == book.unit_price):
                     # Lots are ordered by their stable identities. Unassigned
                     # shares stay outside this prefix, even in a mixed book.

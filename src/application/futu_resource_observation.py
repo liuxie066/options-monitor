@@ -114,8 +114,10 @@ def _sellable(raw, row):
         responses = {number(raw[k]) for k in ("can_sell_qty", "can_sell_quantity", "sellable_qty")
                      if raw.get(k) not in (None, "")}
         value = number(row["sellable_quantity"])
-        if responses == {value} and 0 <= value <= number(row["quantity"]) and value == value.to_integral_value():
-            return int(value)
+        if responses == {value} and 0 <= value <= number(row["quantity"]):
+            # Preserve the existing integer wire format and the exact decimal
+            # for a partial share. This observation is not a deliverable count.
+            return int(value) if value == value.to_integral_value() else str(value)
     except _INVALID:
         pass
     return None

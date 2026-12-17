@@ -22,7 +22,7 @@ from test_evaluation_dispatch import call_bot
 from test_evaluation_inventory_proof import direct_sale, settlement
 from test_evaluation_phase1 import BATCH, DAY, END, SCOPE, START, option, val
 from test_performance_query_service import TOKEN, _running
-from test_tick_account_execution_barrier import _lx_request, _outcome, _seal_stub
+from test_tick_account_execution_barrier import _outcome, _request, _seal_stub
 
 _STOCK = {"code": "US.SYNTH", "currency": "USD", "qty": 110, "nominal_price": 94,
           "market_val": 10340, "sec_type": "STOCK", "stock_name": "private-trade-description"}
@@ -52,7 +52,7 @@ def _db(root):
 
 
 def _collect(tmp_path, monkeypatch, rows, *, run="tick-1", at=TICK, smoke=False, amend=None,
-             balance=None, balance_at=None, market="us"):
+             balance=None, balance_at=None, market="us", account="lx", external=EXTERNAL):
     root = tmp_path.resolve()
     config = root / f"config.{market}.json"
     if not config.exists():
@@ -62,7 +62,7 @@ def _collect(tmp_path, monkeypatch, rows, *, run="tick-1", at=TICK, smoke=False,
 
     class Gateway:
         def get_account_balance(self, *, acc_id, **kwargs):
-            assert acc_id == int(EXTERNAL)
+            assert acc_id == int(external)
             if balance_at is not None:
                 Time.tick = balance_at
             if balance is not None:
@@ -71,7 +71,7 @@ def _collect(tmp_path, monkeypatch, rows, *, run="tick-1", at=TICK, smoke=False,
             return [{"currency": "CNY", "cn_cash": 220000, "acc_id": acc_id}]
 
         def get_positions(self, *, acc_id, trd_env, **kwargs):
-            assert acc_id == int(EXTERNAL) and trd_env == "REAL"
+            assert acc_id == int(external) and trd_env == "REAL"
             Time.tick = at
             calls.append(acc_id)
             if rows is None:
@@ -114,7 +114,8 @@ def _collect(tmp_path, monkeypatch, rows, *, run="tick-1", at=TICK, smoke=False,
     cfg["portfolio"]["data_config"] = str(data)
     run_dir = root / "output_runs" / run
     (run_dir / "required_data").mkdir(parents=True, exist_ok=True)
-    request = replace(_lx_request(root), base_cfg=cfg, cfg_path=config, smoke=smoke, run_id=run,
+    request = replace(_request(root, accounts=[account], workers=1, force=False),
+                      base_cfg=cfg, cfg_path=config, smoke=smoke, run_id=run,
                       markets_to_run=[market.upper()],
                       run_dir=run_dir, shared_required=run_dir / "required_data")
     monkeypatch.setattr(tick, "prepare_portfolio_contexts", prepare)
@@ -130,7 +131,7 @@ def _collect(tmp_path, monkeypatch, rows, *, run="tick-1", at=TICK, smoke=False,
     monkeypatch.setattr(tick, "_retire_required_data_shadows_after_manifest", lambda **kw: None)
     monkeypatch.setattr(tick, "run_one_account", lambda *, request, **kw: _outcome(request.acct))
     result = tick.run_tick_account_execution(request)
-    assert result.ran_pipeline_accounts == ["lx"]
+    assert result.ran_pipeline_accounts == [account]
     assert len(calls) <= 1
     return [e["status"] for e in request.runlog.events if e["step"] == "option_performance_position_evidence"]
 
@@ -147,7 +148,7 @@ def _homes(result):
     return {h["currency"]: h["behavior"] for h in result["homepage"]}
 
 
-def _fresh_query(root, market="us"):
+def _fresh_query(root, market="us", account="lx"):
     env = {key: os.environ[key] for key in ("OM_RUNTIME_ROOT", "OM_ENV_FILE", "OM_DATA_CONFIG", "PYTHONPATH",
                                             "PATH", "LANG", "TMPDIR") if key in os.environ}
     env["HOME"] = str(root)
@@ -168,10 +169,10 @@ class Clock(datetime):
     def now(cls, tz=None):
         return cls.fromtimestamp(int(sys.argv[1])/1000, tz)
 query.datetime = Clock
-args = parse_args(["option-performance", "report", "--config-key", sys.argv[2], "--account", "lx", "--basis", "evaluation"])
+args = parse_args(["option-performance", "report", "--config-key", sys.argv[2], "--account", sys.argv[3], "--basis", "evaluation"])
 print(json.dumps(cli.handle_option_performance_command(args)))
 """
-    run = subprocess.run([sys.executable, "-B", "-c", code, str(NOW), market], capture_output=True, text=True,
+    run = subprocess.run([sys.executable, "-B", "-c", code, str(NOW), market, account], capture_output=True, text=True,
                          cwd=Path(__file__).resolve().parents[1], env=env, timeout=30)
     assert run.returncode == 0, run.stderr[-650:]
     return json.loads(run.stdout.strip().splitlines()[-1])
