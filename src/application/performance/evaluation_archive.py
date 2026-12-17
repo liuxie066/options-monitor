@@ -109,8 +109,8 @@ def _book_rows(book, external, *, at, source_time, scoped_response=False):
         if ((explicit or not scoped_response) and _source_field(raw, POSITION_ACCOUNT_FIELDS, str) != external
                 or _CURRENCY[market] != currency
                 or _source_field(raw, POSITION_CURRENCY_FIELDS, _source_text) != currency
-                or code != instrument["source_code"] or shares <= 0 or shares != shares.to_integral_value()
-                or abs(quantity) != shares):
+                or code != instrument["source_code"] or shares <= 0 or quantity.copy_abs() != shares
+                or (shares != shares.to_integral_value() and not (native and instrument["asset_type"] == "stock"))):
             raise ValueError("position_source_mismatch")
         if instrument["asset_type"] == "stock":
             symbol = canonical_contract_symbol(instrument["symbol"])
@@ -124,7 +124,9 @@ def _book_rows(book, external, *, at, source_time, scoped_response=False):
             # No cash or free-share certification can be inferred from a holding.
             nominal = _observed_amount(raw.get("nominal_price"))
             total = _observed_amount(raw.get("market_val"))
-            if (not same_stock_instant(book, raw, at, source_time)
+            # The share count used to apportion value must match the same
+            # holding instant as the collateral observation.
+            if (not same_stock_instant(book, raw, at, source_time, holding=True)
                     or not native and nominal and total and number(nominal) * shares != number(total)):
                 nominal = None
             stocks[currency][symbol] = {"symbol": symbol, "position_side": "long", "total_shares": str(shares),

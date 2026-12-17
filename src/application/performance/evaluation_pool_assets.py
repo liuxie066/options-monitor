@@ -375,7 +375,7 @@ class ActiveBook:
             mark = number(quote["value"])
             require(book is None or mark == book.unit_price, "pool_stock_price_conflict")
             require(mark > 0, "pool_active_price_missing")
-            if book is None or not book.difference:
+            if book is None or not book.needs_allocation:
                 return shares * mark
         elif quote["missing_reasons"] != ["book_mark_at_cutoff_missing"]:
             raise PoolGap("pool_stock_price_conflict")

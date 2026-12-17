@@ -49,8 +49,10 @@ def _resource(item, cash):
                     or type(count) is not int or count <= 0 or not has_evidence_refs(lock)):
                 return None
             allocated[event] = (value, count)
+        # A fractional total only bounds the inventory. The independently
+        # proven free quantity and each dedicated lock must be whole shares.
         if not cash and any(v < 0 or v != v.to_integral_value()
-                            for v in [free, upper, *(a for a, _ in allocated.values())] if v is not None):
+                            for v in [free, *(a for a, _ in allocated.values())]):
             return None
         if upper is not None and free + sum(v for v, _ in allocated.values()) > upper:
             return None
