@@ -8,7 +8,9 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from typing import Any, Mapping
 
-from domain.domain.expiration_dates import expiration_market_date
+from zoneinfo import ZoneInfo
+
+from domain.domain.expiration_dates import MARKET_TIMEZONES, expiration_market_date
 from src.application.opening_quote_evidence import OPENING_QUOTE_MAX_AGE_SECONDS
 from src.application.position_advice_inputs import aware_time
 
@@ -49,7 +51,11 @@ def current_position_advice_evidence(
         flags.append("option_snapshot_not_current")
     if requested is None or snapshot is None or not requested <= snapshot or not recent(requested):
         flags.append("option_snapshot_interval_invalid")
-    if (not recent(spot_time) or quote.get("underlier_observation_status") != "ready"
+    closed = str(quote.get("market_state") or "").upper() in {"CLOSED", "AFTERNOON_END", "AFTER_HOURS_BEGIN"}
+    underlier_ok = quote.get("underlier_observation_status") == "ready" or (
+        closed and quote.get("underlier_observation_status") == "market_closed"
+    )
+    if (not recent(spot_time) or not underlier_ok
         or str(quote.get("underlier_sec_status") or "").upper() != "NORMAL"
         or str(quote.get("underlier_suspension")).strip().lower() == "true"):
         flags.append("underlier_observation_not_current")
@@ -80,6 +86,14 @@ def current_position_advice_evidence(
         input_time = aware_time(position.get("input_as_of_utc"))
         if input_time is None or snapshot is None or input_time > snapshot or input_time > now_utc:
             flags.append("manual_input_time_invalid")
+    # Never make a closed quote actionable. Only retain the close when both
+    # observations are at the regular close, with all other checks intact.
+    if closed and state == snapshot_state and flags == ["market_not_continuous"]:
+        close = snapshot.astimezone(ZoneInfo(MARKET_TIMEZONES[market])).replace(
+            hour=16, minute=0, second=0, microsecond=0,
+        )
+        if min(requested, spot_time) >= close and (snapshot - close).total_seconds() <= max_age:
+            evidence["closing_snapshot"] = True
     if not flags:
         evidence["assessment_mode"] = "current"
         evidence["current_actionable"] = True

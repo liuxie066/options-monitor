@@ -42,6 +42,7 @@ def test_closed_reference_preserves_original_prices_and_dte_without_fake_lot(tmp
     row = find_position_reference(pos, report_paths=[path], provider="opend", now_utc=NOW)
     assert row["assessment_mode"] == "historical_reference"
     assert row["reference_recommendation_state"] == "close"
+    assert row["policy_version"] == STRICT_CLOSE_POLICY_VERSION
     assert row["recommendation_state"] == "not_evaluable"
     assert row["current_actionable"] is False
     assert row["dte"] == "28" and row["assessment_as_of_utc"] == ASOF

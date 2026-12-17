@@ -80,10 +80,12 @@ def test_trusted_empty_holdings_are_successful_empty_result(tmp_path, monkeypatc
     assert "持仓评估：成功" in output and "合法空结果" in output
 
 
-@pytest.mark.parametrize("mode", ["text", "json"])
-def test_active_cli_reuses_sealed_pipeline(pipeline, tmp_path, monkeypatch, capsys, mode):
+@pytest.mark.parametrize("mode,version", [("text", None), ("json", None), ("json", "v3")])
+def test_active_cli_reuses_sealed_pipeline(pipeline, tmp_path, monkeypatch, capsys, mode, version):
     _, provider, root = pipeline
     cfg = config()
+    if version:
+        cfg["close_advice"]["policy_version"] = version
     cfg.update(market_data={"provider": provider.name}, runtime={"prefetch_max_workers": 1})
     monkeypatch.setattr(public, "load_runtime_config", lambda **_: (tmp_path / "config.us.json", cfg))
     monkeypatch.setattr(service, "_observe_sessions", lambda *_: {"NVDA": "MORNING"})
@@ -100,6 +102,7 @@ def test_active_cli_reuses_sealed_pipeline(pipeline, tmp_path, monkeypatch, caps
     else:
         data = json.loads(output)
         assert data["rows"][0]["assessment_mode"] == "current"
+        assert data["rows"][0]["policy_version"] == f"remaining_yield_capture.{version or 'v4'}"
         assert data == json.loads(Path(data["report_path"]).read_text())
     assert any(name == "fetch" for name, _ in provider.calls)
     assert not (root / "output_runs").exists() and not list(root.rglob("*.sqlite*"))

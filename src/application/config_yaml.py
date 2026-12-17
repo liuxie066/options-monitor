@@ -385,6 +385,8 @@ def _normalize_strategy(
 
 def _normalize_close_advice(raw: Any, *, path: str) -> dict[str, Any]:
     out = _normalize_strategy(raw, path=path, allow_ranges=False, allowed_keys=CLOSE_ADVICE_ALLOWED_FIELDS)
+    if out.get("policy_version", "v4") not in ("v3", "v4"):
+        raise AgentToolError(code="CONFIG_ERROR", message=f"{path}.policy_version must be v3 or v4")
     if "enabled" in out and not isinstance(out["enabled"], bool):
         raise AgentToolError(code="CONFIG_ERROR", message=f"{path}.enabled must be a boolean")
     return out

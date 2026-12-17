@@ -374,7 +374,7 @@ om plugins uninstall position-advice         # 预览移除；加 --confirm 才�
 
 首次向导中的手动扫描默认不发送通知；通知和后台服务还需要单独配置与验证。普通手动扫描也不会自动发送计划普通通知。
 
-持仓建议需要安装可选包并启用 `close_advice.enabled`，可随计划扫描生成，也可通过 `om position-advice evaluate --request-file <JSON>` 主动评估账本选择或临时输入的多笔 short Put/Call。读取旧报告与开启功能不会自动生成新建议；休市只显示兼容历史参考或不可用，不发送新的平仓提醒。见[持仓建议说明](docs/CLOSE_ADVICE_CONTRACT.md)。
+持仓建议需要安装可选包并启用 `close_advice.enabled`，可随计划扫描生成，也可通过 `om position-advice evaluate --request-file <JSON>` 主动评估账本选择或临时输入的多笔 short Put/Call。读取旧报告与开启功能不会自动生成新建议；休市只显示兼容历史参考或不可用，不发送新的平仓提醒。CSP 和 CC 默认使用 v4 止盈，YAML 中可将 `features.close_advice.policy_version` 设为 `v3` 回退。见[持仓建议说明](docs/CLOSE_ADVICE_CONTRACT.md)。
 
 飞书与微信消息渠道可独立安装、移除及启停；每个渠道分别控制收信和主动通知，回复保留在原会话。
 可按账户选择一个或多个通知目标，各目标独立记录回执和重试。均不安装也可使用本地扫描与报告。

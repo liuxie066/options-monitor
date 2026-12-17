@@ -73,6 +73,7 @@ from src.application.candidate_snapshot_manifest import (
     CandidateSnapshotManifestError,
     load_candidate_snapshot_bundle,
 )
+from src.application.position_advice_history import attach_close_changes
 from src.application.close_advice_report_manifest import (
     normalize_close_advice_report_value,
     read_close_advice_report_snapshot,
@@ -361,6 +362,8 @@ def assemble_daily_decision_brief(
         max_items_per_account=0,
     )
     actionable_close_row_ids = {id(row) for row in actionable_close_rows}
+    attach_close_changes(actionable_close_rows, base=base_path, account=account_norm,
+                         market=market_norm, market_date=market_date)
     _load_strategy_step_failures(
         failure_path=strategy_failure_path, run_account_dir=run_account_dir,
         account=account_norm, run_id=run_id_norm, market=market_norm,
@@ -2039,6 +2042,8 @@ def _close_action(row: Mapping[str, Any], *, account: str) -> dict[str, Any]:
                 "net_capture_ratio",
                 "capital_basis",
                 "remaining_max_annualized_return",
+                "unlock_cost_rate",
+                "currency",
                 "opening_net_credit",
                 "all_in_close_cost",
                 "close_cost_ratio",
@@ -2104,6 +2109,11 @@ def _position_view(
         key: _json_safe(row.get(key))
         for key in (
             "ask",
+            "dte",
+            "unlock_cost_rate",
+            "otm_distance",
+            "previous_otm_distance",
+            "previous_abs_delta",
             "delta",
             "remaining_trading_sessions",
             "remaining_trading_sessions_min",

@@ -476,8 +476,9 @@ evaluation facade and safe notification/completeness helpers.
 `src.application.close_advice_runner` assembles option-position inputs, required
 data quotes, quality flags, Futu fee estimates, rows, and output files around
 that domain logic.
-Domain policy owns one fixed `remaining_yield_capture.v3` rule for short puts and
-short calls. It emits only `close`, `hold`, or `not_evaluable`; it does not pair
+Short puts and calls default to `remaining_yield_capture.v4`. Setting
+`close_advice.policy_version` to `v3` selects the previous policy.
+The evaluator runs only the selected policy. It emits only `close`, `hold`, or `not_evaluable`; it does not pair
 combo-yield legs, compare opening candidates, or produce roll,
 replacement, reallocation, short-vol, or long-option exit actions. The runner
 preserves those decisions, including fail-closed `not_evaluable` rows,

@@ -2,7 +2,10 @@
 from __future__ import annotations
 
 import json
+
 from typing import Any
+
+from domain.domain.close_advice import V4_CLOSE_POLICY_VERSION
 
 
 def _value(value: Any, *, percent: bool = False) -> str:
@@ -35,6 +38,9 @@ def render_position_advice(result: dict[str, Any]) -> str:
         mode = row.get("assessment_mode")
         mode_label = {"current": "当前评估", "historical_reference": "历史参考（不代表当前建议）",
                       "unavailable": "不可评估"}.get(mode, "不可评估")
+        unlock = row.get("policy_version") == V4_CLOSE_POLICY_VERSION and row.get("option_type") == "call"
+        rate_label, rate = (("解锁成本率", "unlock_cost_rate") if unlock
+                            else ("剩余最高年化", "remaining_max_annualized_return"))
         lines.extend([
             "",
             f"合约：{_value(row.get('symbol'))} {_value(row.get('option_type'))} "
@@ -43,11 +49,13 @@ def render_position_advice(result: dict[str, Any]) -> str:
             f"评估模式：{mode_label}；数据时间：{_value(row.get('assessment_as_of_utc'))}",
             f"现价：{_value(row.get('spot'))}；买/卖价：{_value(row.get('bid'))}/{_value(row.get('ask'))}；DTE：{_value(row.get('dte'))}",
             f"净兑现比例：{_value(row.get('net_capture_ratio'), percent=True)}；"
-            f"剩余最高年化：{_value(row.get('remaining_max_annualized_return'), percent=True)}；"
+            f"{rate_label}：{_value(row.get(rate), percent=True)}；"
             f"资金分母：{_value(row.get('capital_basis'))} {_value(row.get('currency'))}",
         ])
         decision = row.get("recommendation_state")
         labels = {"hold": "本策略未触发平仓条件（hold）", "close": "可考虑买回平仓（close）"}
+        if row.get("decision_basis") in {"watch_high_risk", "watch_low_return"}:
+            labels["hold"] = "观察（hold）"
         if mode == "historical_reference":
             reference = row.get("reference_recommendation_state")
             lines.append(f"历史结论：{labels.get(reference, '不可评估')}；当前不可据此平仓")

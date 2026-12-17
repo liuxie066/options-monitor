@@ -13,7 +13,7 @@ from domain.domain.close_advice import (
     RECOMMENDATION_CLOSE,
     RECOMMENDATION_HOLD,
     RECOMMENDATION_NOT_EVALUABLE,
-    STRICT_CLOSE_POLICY_VERSION,
+    CLOSE_POLICY_VERSIONS,
     has_complete_close_metrics,
     sort_advice_rows,
 )
@@ -879,6 +879,9 @@ def _public_row(row: dict[str, Any]) -> dict[str, Any]:
         "net_capture_ratio",
         "capital_basis",
         "remaining_max_annualized_return",
+        "unlock_cost_rate",
+        "otm_distance",
+        "v4_risk_level",
         "close_cost_ratio",
         "fee_calc_status",
         "fee_calc_basis",
@@ -933,7 +936,7 @@ def _decision_fields_for_read(row: dict[str, Any]) -> dict[str, Any]:
     sealed_provenance = _has_sealed_report_provenance(row)
     if (
         sealed_provenance
-        and policy_version == STRICT_CLOSE_POLICY_VERSION
+        and policy_version in CLOSE_POLICY_VERSIONS.values()
         and recommendation
         in {
             RECOMMENDATION_CLOSE,
@@ -957,7 +960,7 @@ def _decision_fields_for_read(row: dict[str, Any]) -> dict[str, Any]:
 
     if not sealed_provenance:
         invalid_basis = "unsealed_or_incomplete_report_provenance"
-    elif policy_version != STRICT_CLOSE_POLICY_VERSION:
+    elif policy_version not in CLOSE_POLICY_VERSIONS.values():
         invalid_basis = "unsupported_or_missing_strict_policy_version"
     elif recommendation not in {
         RECOMMENDATION_CLOSE,

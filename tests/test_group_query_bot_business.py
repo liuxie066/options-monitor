@@ -1592,3 +1592,22 @@ def test_mixed_roll_evidence_gap_reaches_both_renderers(tmp_path, direction):
     assert fact_card(method, partial) != fact_card(method, valid)
     assert "原因：" in render_roll(partial)
     assert "原因：" in fact_card(method, partial)
+
+
+def test_v4_close_scenario_uses_cc_unlock_cost(tmp_path):
+    from om_group_query_bot.render import _metric_facts
+    from test_group_query_bot_scenario_contract import _build, _scenario
+    scenario = _scenario()
+    scenario["position"]["contract"]["option_type"] = "call"
+    plan = _build(tmp_path, scenario)
+    plan["strategy_version"] = "remaining_yield_capture.v4"
+    old, _ = _scenario_rows()
+    old.update(option_type="call", contract_symbol="US.NVDA261218C180000",
+               spot=178, delta=.23, bid=.04, ask=.05)
+    result = _evaluate_scenario(
+        plan=plan, rows=[old], original=old, contract_evidence=_contract_evidence(plan, old),
+        now=NOW, limit=int(plan["limit"]), effective_scope=_effective_scope(plan))
+    assert result["policy_version"] == plan["strategy_version"]
+    assert result["recommendation_state"] == "close"
+    facts = _metric_facts(result["metrics"])
+    assert "解锁成本率" in facts and "年化" not in facts

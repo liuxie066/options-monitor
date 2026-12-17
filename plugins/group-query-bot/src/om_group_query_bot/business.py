@@ -1101,6 +1101,7 @@ def _evaluate_scenario(*, plan: dict[str, Any], rows: list[dict[str, Any]],
     from domain.domain.close_advice import (
         evaluate_conditional_covered_call_roll,
         evaluate_user_provided_close_advice,
+        STRICT_CLOSE_POLICY_VERSION,
         evaluate_user_provided_short_put_roll,
         UserProvidedCloseAdviceInput,
     )
@@ -1210,7 +1211,9 @@ def _evaluate_scenario(*, plan: dict[str, Any], rows: list[dict[str, Any]],
                                              multiplier=multiplier, sell=True)
         close_fee, close_basis = _scenario_fee(currency, ask, contracts=contracts,
                                                multiplier=multiplier, sell=False)
+        v4 = plan.get("strategy_version") not in ("v3", STRICT_CLOSE_POLICY_VERSION)
         advice = evaluate_user_provided_close_advice(UserProvidedCloseAdviceInput(
+            policy_version="v4" if v4 else "v3",
             symbol=plan["symbol"], option_type=plan["original_contract"]["option_type"],
             side="short", expiration=old_expiration,
             strike=float(plan["original_contract"]["strike"]),
@@ -1245,6 +1248,9 @@ def _evaluate_scenario(*, plan: dict[str, Any], rows: list[dict[str, Any]],
         common["evaluation_status"] = advice.get("evaluation_status")
         common["quote"] = _public_quote(original)
         common["metrics"] = {field: advice.get(field) for field in CLOSE_METRIC_FIELDS}
+        if v4 and advice.get("option_type") == "call":
+            common["metrics"].pop("remaining_max_annualized_return")
+            common["metrics"]["unlock_cost_rate"] = advice.get("unlock_cost_rate")
         common["policy_version"] = advice.get("policy_version")
         common["reason"] = advice.get("reason")
         common["reason_codes"] = [flag for flag in evidence_flags.split(";") if flag]

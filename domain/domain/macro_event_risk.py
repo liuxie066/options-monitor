@@ -9,7 +9,7 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 from domain.domain.cash_secured_utils import normalize_cash_secured_total_by_ccy
-from domain.domain.close_advice import STRICT_CLOSE_POLICY_VERSION, has_complete_close_metrics
+from domain.domain.close_advice import CLOSE_POLICY_VERSIONS, has_complete_close_metrics
 from domain.domain.risk_capacity import compute_short_put_cash_secured
 from domain.domain.symbol_identity import canonical_symbol, symbol_market
 
@@ -99,7 +99,7 @@ def _spot(row: Mapping[str, Any]) -> float | None:
 def _residual(row: Mapping[str, Any], config: Mapping[str, Any]) -> dict[str, Any]:
     if (not _priced(row) or not has_complete_close_metrics(dict(row))
             or ("assessment_mode" in row and row["assessment_mode"] != "current")
-            or str(row.get("policy_version") or "").strip() != STRICT_CLOSE_POLICY_VERSION):
+            or str(row.get("policy_version") or "").strip() not in CLOSE_POLICY_VERSIONS.values()):
         return {"status": "unavailable", "reason": "close_advice_metrics_unavailable"}
     capture = _number(row.get("net_capture_ratio"))
     state = row.get("recommendation_state")

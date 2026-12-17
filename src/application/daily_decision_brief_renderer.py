@@ -8,7 +8,8 @@ from domain.domain.daily_decision_brief import (
     daily_brief_roll_notification_identities,
 )
 from domain.domain.short_vol_assessment import CANDIDATE_POSITION_SIZING_BASIS
-from domain.domain.close_advice import has_complete_close_metrics
+from domain.domain.close_advice import V4_CLOSE_POLICY_VERSION, has_complete_close_metrics
+from src.application.close_advice_display import v4_close_lines
 from domain.domain.macro_event_risk import candidate_match_key
 
 from dataclasses import dataclass
@@ -52,6 +53,7 @@ class _Block(str):
         block.removable = removable
         block.identities = tuple(identity for identity in identities if identity)
         block.summary_family = summary_family
+        block.warning_lots = []
         block.plain_text = text
         return block
 
@@ -1107,9 +1109,9 @@ def _render_user_view(
             if section_rows:
                 lines.extend([_VISIBLE_BLANK_LINE, f"**持仓 · {label}**"])
             for item in section_rows:
-                lines.extend([_VISIBLE_BLANK_LINE, f"**{_position_roll_header(item) if item.get('is_roll') else _flat_title(item['title']) + '｜' + item['status'] + item.get('macro_tag', '')}**"])
+                lines.extend([_VISIBLE_BLANK_LINE, f"**{_position_roll_header(item) if item.get('is_roll') else item.get('compact_close') or _flat_title(item['title']) + '｜' + item['status'] + item.get('macro_tag', '')}**"])
                 for detail in item.get("details") or []:
-                    lines.append(str(detail) if item.get("is_roll") else f"参考｜{detail}")
+                    lines.append(str(detail) if item.get("is_roll") or item.get("compact_close") else f"参考｜{detail}")
         macro_reviews = view.get("macro_fact_reviews") or []
         if fact_reviews or macro_reviews:
             lines.extend(
@@ -1320,8 +1322,8 @@ def _render_user_view_blocks(
                 blocks.append(emphasis(f"持仓 · {label}"))
             for index, item in enumerate(section_rows, start=1):
                 lines = [emphasis(_position_roll_header(item) if item.get("is_roll") else
-                                  f"{index}｜{_flat_title(item.get('holding'))}｜{item.get('status')}{item.get('macro_tag', '')}")]
-                if item.get("is_roll") or item.get("lot_count", 1) > 1:
+                                  item.get("compact_close") or f"{index}｜{_flat_title(item.get('holding'))}｜{item.get('status')}{item.get('macro_tag', '')}")]
+                if item.get("compact_close") or item.get("is_roll") or item.get("lot_count", 1) > 1:
                     lines.extend(str(detail) for detail in item.get("details") or [])
                 else:
                     facts = []
@@ -1336,6 +1338,7 @@ def _render_user_view_blocks(
                         lines.append("参考｜" + " · ".join(facts))
                 blocks.append("\n".join(lines), "action", -int(item.get("selection_rank", index)),
                               identities=item.get("roll_identities") or ())
+                blocks[-1].warning_lots = item.get("warning_lots", [])
         if fact_reviews:
             blocks.append(heading("持仓提醒（非交易建议）"))
             for item in fact_reviews:
@@ -1437,6 +1440,7 @@ def select_daily_brief_notification(
         identities.extend(sorted(daily_brief_position_risk_alert_identities(brief)))
     evidence = _display_evidence(brief, identities, selected_blocks, kept)
     return {"markdown_blocks": kept, "text": "\n\n".join(block.plain_text for block in kept),
+            "warning_lots": sorted({lot for block in kept for lot in block.warning_lots}),
             "display_evidence": evidence}
 
 
@@ -2728,6 +2732,7 @@ def _position_views(
                                        f"{label}待核实：来源未提供带时区的有效时刻。")
                 if deadline:
                     status = "持仓时间提醒"
+        compact = roll is None and row.get("policy_version") == V4_CLOSE_POLICY_VERSION and _position_close_is_eligible(row)
         crossing = _macro_position_crossing(brief, group) if include_macro else ""
         if crossing and roll is not None:
             details.append("宏观｜" + crossing)
@@ -2737,6 +2742,12 @@ def _position_views(
                 "macro_tag": macro_tag,
                 "title": " · ".join(title_parts),
                 "holding": " · ".join(title_parts),
+                "compact_close": v4_close_lines(row)[0] if compact else "",
+                "warning_lots": [
+                    member["position_lot_id"] for member in group
+                    if member.get("position_lot_id") and _position_close_is_eligible(member)
+                    and (member.get("metrics") or {}).get("previous_abs_delta") is not None
+                ],
                 "status": status,
                 "display_kind": display_kind,
                 "section": item.get("section", "info"),
@@ -2812,7 +2823,7 @@ def _position_close_is_eligible(row: Mapping[str, Any]) -> bool:
     close_row = {key: value for key, value in row.items() if key != "roll_advice"}
     metrics = row.get("metrics") if isinstance(row.get("metrics"), Mapping) else {}
     return (row.get("notification_eligible") is not False
-            and has_complete_close_metrics(dict(metrics))
+            and has_complete_close_metrics({**row, **metrics})
             and _position_status_label(close_row) in _POSITION_ACTIONABLE_LABELS)
 
 
@@ -2962,6 +2973,8 @@ def _position_close_details(row: Mapping[str, Any], *, market: str, status: str)
     ):
         return []
     metrics = row.get("metrics") if isinstance(row.get("metrics"), Mapping) else {}
+    if row.get("policy_version") == V4_CLOSE_POLICY_VERSION:
+        return v4_close_lines(row)[1:] if _position_close_is_eligible(row) else []
     parts: list[str] = []
     close_ask = _number(metrics.get("ask"))
     if close_ask is not None:

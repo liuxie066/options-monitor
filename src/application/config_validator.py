@@ -65,7 +65,7 @@ WHEEL_ALLOWED_FIELDS = {
     'activation_by_account',
     *WHEEL_LEGACY_POLICY_FIELDS,
 }
-CLOSE_ADVICE_ACTIVE_FIELDS = {'enabled', 'quote_source', 'max_items_per_account'}
+CLOSE_ADVICE_ACTIVE_FIELDS = {'policy_version', 'enabled', 'quote_source', 'max_items_per_account'}
 CLOSE_ADVICE_IGNORED_STRICT_POLICY_FIELDS = {
     'notify_levels',
     'max_spread_ratio',
@@ -1304,6 +1304,8 @@ def validate_config(cfg: dict):
     if close_advice and not isinstance(close_advice, dict):
         die('close_advice must be an object')
     if isinstance(close_advice, dict):
+        if close_advice.get('policy_version', 'v4') not in ('v3', 'v4'):
+            die('close_advice.policy_version must be v3 or v4')
         if 'position_advice_authority' in close_advice:
             die(
                 'close_advice.position_advice_authority has been removed; '
@@ -1312,7 +1314,7 @@ def validate_config(cfg: dict):
         if 'strategy' in close_advice or 'strategy_profile' in close_advice:
             die(
                 'close_advice.strategy is not supported; '
-                'close_advice uses the fixed remaining_yield_capture.v3 policy'
+                'use close_advice.policy_version (v3 or v4)'
             )
         if 'optimizer' in close_advice:
             die('close_advice.optimizer has been removed')
@@ -1330,7 +1332,7 @@ def validate_config(cfg: dict):
         if ignored_strict_policy_keys:
             warn(
                 'CLOSE_ADVICE_STRICT_POLICY_KEYS_IGNORED: '
-                'remaining_yield_capture.v3 uses fixed versioned thresholds; '
+                'remaining_yield_capture uses fixed versioned thresholds; '
                 'remove close_advice.'
                 + ', close_advice.'.join(ignored_strict_policy_keys)
             )
