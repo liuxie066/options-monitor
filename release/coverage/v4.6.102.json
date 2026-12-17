@@ -1,0 +1,46 @@
+{
+  "schema_version": "release_delta_coverage.v2",
+  "target_version": "4.6.102",
+  "base": {
+    "tag": "v4.6.101",
+    "commit": "1b8392b4f98d16cb57329bf2356eeede94393d00"
+  },
+  "reviewed_head": "05fa233f94636b90844c1ebfa4d32984730931bf",
+  "commits": [
+    {
+      "sha": "105e5b234a95963cce1df8e11cb2fe6e7031532e",
+      "subject": "fix(performance): 保留富途股票碎股精度并隔离错时估值"
+    },
+    {
+      "sha": "05fa233f94636b90844c1ebfa4d32984730931bf",
+      "subject": "Merge pull request #1492 from liuxie066/fix/evaluation-fractional-stock"
+    }
+  ],
+  "release_notes": [
+    {
+      "category": "Bug Fixes",
+      "text": "修复富途股票持有碎股时整份持仓观测被拒的问题。绩效评价保留股票原始数量，按已核接股份额分配市值。行级估值时间不一致时保留缺项，整股可交付数量仍需独立凭证。",
+      "commits": [
+        "105e5b234a95963cce1df8e11cb2fe6e7031532e",
+        "05fa233f94636b90844c1ebfa4d32984730931bf"
+      ]
+    }
+  ],
+  "no_release_note": [],
+  "design_evidence": [
+    {
+      "commit": "105e5b234a95963cce1df8e11cb2fe6e7031532e",
+      "references": [
+        "docs/PERFORMANCE_EVALUATION.md",
+        "https://github.com/liuxie066/options-monitor/pull/1492"
+      ]
+    },
+    {
+      "commit": "05fa233f94636b90844c1ebfa4d32984730931bf",
+      "references": [
+        "docs/PERFORMANCE_EVALUATION.md",
+        "https://github.com/liuxie066/options-monitor/pull/1492"
+      ]
+    }
+  ]
+}
