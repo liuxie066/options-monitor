@@ -393,6 +393,22 @@ def _api_config(tmp_path, **overrides):
     return path
 
 
+def test_public_policy_version_defaults_to_v4_and_preserves_v3(tmp_path):
+    path = _api_config(tmp_path)
+    assert load_api_settings(path).public_policy.strategy_version == "remaining_yield_capture.v3"
+    payload = json.loads(path.read_text())
+    payload["public_policy"]["strategy_version"] = "insurance_underwriting@0.2.0"
+    path.write_text(json.dumps(payload))
+    assert load_api_settings(path).public_policy.strategy_version == "insurance_underwriting@0.2.0"
+    payload["public_policy"]["strategy_version"] = "v99"
+    path.write_text(json.dumps(payload))
+    with pytest.raises(ValueError, match="strategy_version"):
+        load_api_settings(path)
+    payload["public_policy"].pop("strategy_version")
+    path.write_text(json.dumps(payload))
+    assert load_api_settings(path).public_policy.strategy_version == "remaining_yield_capture.v4"
+
+
 def test_api_settings_require_loopback_dedicated_credential_and_no_account_scope(tmp_path):
     settings = load_api_settings(_api_config(tmp_path))
     assert settings.bind_host == "127.0.0.1"

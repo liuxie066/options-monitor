@@ -343,6 +343,7 @@ def test_agent_yaml_init_minimal_config() -> None:
         assert "min_annualized_net_return" not in sell_put_template
         assert cfg["runtime"]["symbol_timeout_sec"] == 120
         assert cfg["close_advice"] == {
+            "policy_version": "v4",
             "enabled": True,
             "quote_source": "auto",
             "max_items_per_account": 5,

@@ -1,7 +1,9 @@
 # Position Advice
 
 `om-position-advice-plugin` is the optional pure policy and Chinese explanation
-package for OM's existing `remaining_yield_capture.v3` short Put/Call advice.
+package for OM's short Put/Call advice. New and existing configurations
+default to `remaining_yield_capture.v4`. Set `close_advice.policy_version` to
+`v3` to use the previous policy. Only the selected policy runs.
 It has no network, ledger, configuration or notification writes. OM supplies
 validated observations, fees, market timing and report I/O.
 

@@ -375,6 +375,8 @@ _NUMERIC_PUBLIC_FIELDS = frozenset(
         "net_capture_ratio",
         "capital_basis",
         "remaining_max_annualized_return",
+        "unlock_cost_rate",
+        "otm_distance",
         "close_cost_ratio",
         "estimated_pnl_if_close_net",
     }

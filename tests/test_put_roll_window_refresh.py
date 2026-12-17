@@ -127,7 +127,7 @@ def _run_close_advice(
                     strike, expiry,
                     bid=4.9 if strike == 100 else 6.5,
                     ask=5 if strike == 100 else 6.6,
-                    option_type="put", spot=spot,
+                    option_type="put", spot=spot, delta=-0.6 if strike == 100 else -0.3,
                     contract_symbol=(
                         f"US.NVDA{expiry.replace('-', '')[2:]}P{strike * 1000:08d}"
                     ),

@@ -73,7 +73,9 @@ def pipeline(monkeypatch, tmp_path):
     request = {"account": "sample", "positions": [{"input_id": "manual", "input_as_of_utc": now.isoformat(),
         "symbol": "NVDA", "option_type": "put", "expiration": expiry, "strike": 100,
         "contracts_open": 1, "premium": 2, "currency": "USD", "multiplier": 100}]}
-    def evaluate():
+    def evaluate(*, version=None):
+        if version:
+            cfg["close_advice"]["policy_version"] = version
         return service.evaluate_position_advice(request, config=cfg, config_path=tmp_path / "config.us.json",
             base_dir=Path(__file__).resolve().parents[1], runtime_root=tmp_path)
     return evaluate, provider, tmp_path
@@ -91,12 +93,24 @@ def test_active_entry_seals_selected_holdings_and_reuses_scheduled_evaluator(pip
     assert isinstance(row["is_otm"], bool)
     assert row["required_data_payload_sha256"] and row["required_data_receipt_hash"]
     assert row["input_source"] == "user_provided" and not row["position_lot_id"]
-    assert row["policy_version"] == "remaining_yield_capture.v3"
+    assert row["policy_version"] == "remaining_yield_capture.v4"
     assert result["notify_rows"] == 0
     assert result["evidence"]["report_validation"]["ok"]
     assert [value for name, value in provider.calls if name == "fetch"]
     assert not (root / "output_runs").exists()
     assert not list(root.rglob("*.sqlite*"))
+
+
+@pytest.mark.parametrize("version", ["v3", "v4"])
+def test_active_selected_sealed_pipeline(pipeline, version):
+    evaluate, _, _ = pipeline
+    result = evaluate(version=version)
+    row = result["rows"][0]
+    assert row["policy_version"] == row["strategy_profile"] == f"remaining_yield_capture.{version}"
+    assert row["recommendation_state"] == "close"
+    assert not row.get("v3_recommendation_state") and not row.get("v4_recommendation_state")
+    assert bool(row["v4_risk_level"]) == (version == "v4")
+    assert result["evidence"]["report_validation"]["ok"] and not result["notify_rows"]
 
 
 @pytest.mark.parametrize("right", ["BMP", "NO", "UNKNOWN"])

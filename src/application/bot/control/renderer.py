@@ -4,6 +4,7 @@ from datetime import datetime
 from typing import Any, Callable, cast
 from zoneinfo import ZoneInfo
 
+from domain.domain.close_advice import V4_CLOSE_POLICY_VERSION
 from domain.domain.money import quantize_money, to_decimal
 from domain.domain.trade_contract_identity import contract_share_quantity
 
@@ -1262,6 +1263,8 @@ def _close_advice_source_text(source: dict[str, Any]) -> str:
 
 def _close_advice_conclusion(row: dict[str, Any]) -> str:
     recommendation = str(row.get("recommendation_state") or "").strip().lower()
+    if recommendation == "hold" and row.get("reason") == "观察":
+        return "观察"
     return {
         "close": "建议平仓",
         "hold": "继续持有",
@@ -1284,6 +1287,8 @@ def _close_advice_metric_text(row: dict[str, Any]) -> str:
     close_cost = row.get("all_in_close_cost")
     if close_cost is not None:
         parts.append(f"全成本买回 {_money(close_cost, row.get('currency'))}")
+    if row.get("unlock_cost_rate") is not None and row.get("policy_version") == V4_CLOSE_POLICY_VERSION:
+        parts.append(f"解锁成本率 {_pct(row['unlock_cost_rate'])}")
     remaining = row.get("remaining_max_annualized_return")
     if remaining is not None:
         parts.append(f"剩余最高年化 {_pct(remaining)}")

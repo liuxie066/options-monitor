@@ -10,7 +10,7 @@ import sys
 from typing import Any
 from uuid import uuid4
 
-from domain.domain.close_advice import CloseAdviceInput
+from domain.domain.close_advice import DEFAULT_CLOSE_POLICY, CloseAdviceInput
 from domain.domain.position_risk_alerts import (
     evaluate_position_risk_alerts,
     serialize_position_risk_alerts,
@@ -130,6 +130,7 @@ def _unavailable(
     now_utc: datetime,
     reason: str,
     plugin_available: bool = True,
+    policy_version: str = DEFAULT_CLOSE_POLICY,
 ) -> dict[str, Any]:
     market = str(symbol_market(position["symbol"]) or "").upper()
     day = expiration_market_date(now_utc, market)
@@ -140,6 +141,7 @@ def _unavailable(
         dte = None
     if plugin_available:
         row = evaluate_close_advice(CloseAdviceInput(
+            policy_version=policy_version,
             account=position["account"], position_lot_id=position.get("lot_id") or position.get("record_id"),
             symbol=position["symbol"], option_type=position["option_type"], side="short", expiration=expiration,
             strike=position.get("strike"), contracts_open=position.get("contracts_open"), premium=position.get("premium"),
@@ -284,6 +286,7 @@ def evaluate_position_advice(
                 now_utc=instant,
                 reason="当前没有兼容的有效行情；休市参考不可用" if session in _CLOSED_STATES else "持仓生命周期、行情状态或封存证据不可用",
                 plugin_available=plugin_available,
+                policy_version=(cfg.get("close_advice") or {}).get("policy_version", DEFAULT_CLOSE_POLICY),
             )
         rows.append({key: normalize_close_advice_report_value(key, value) for key, value in {**row, "request_market_state": session}.items()})
     result = {"schema_version": "position_advice.output.v1", "status": "success" if all(row.get("assessment_mode") in {"current", "historical_reference"} for row in rows) else "partial", "request_id": run_id, "account": account, "input_source": "user_provided" if manual else "ledger", "evaluated_at_utc": instant.isoformat(), "rows": rows, "returned_count": len(rows), "notify_rows": 0, "evidence": evidence, "report_path": str(workspace / "position_advice.json"), "interpretation": "hold仅表示本策略未触发平仓条件；历史参考不代表当前建议"}
