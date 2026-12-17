@@ -727,3 +727,205 @@ def test_broker_account_tools_reject_missing_or_blank_scope_before_handler(monke
     result = execute_tool(tool, {"config_key": "us", **selector})
     assert result["ok"] is False
     assert result["error"]["code"] == "INPUT_ERROR"
+
+
+@pytest.fixture
+def full_report_http(monkeypatch):
+    """OM-local synthetic responses over real HTTP, not a PM cross-repo test."""
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from threading import Thread
+    from src.application.tool_execution import execute_tool
+    from src.interfaces.agent.cli import dumps_json
+    from om_pm_plugin import PortfolioManagementClient
+
+    state = {"requests": []}
+    original = PortfolioManagementClient.read_view
+    calls = []
+
+    def read_view(self, *args, **kwargs):
+        calls.append((args, kwargs))
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(PortfolioManagementClient, "read_view", read_view)
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            state["requests"].append(self.path)
+            self.send_response(state.get("status", 200))
+            for key, value in state.get("headers", {"X-PM-API-Version": "portfolio.api.v1"}).items():
+                self.send_header(key, value)
+            self.end_headers()
+            self.wfile.write(json.dumps(state["body"], ensure_ascii=False).encode())
+
+        def log_message(self, *_args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = Thread(target=lambda: server.serve_forever(poll_interval=0.01), daemon=True)
+    thread.start()
+    monkeypatch.setenv("PORTFOLIO_SERVICE_URL", f"http://127.0.0.1:{server.server_port}")
+
+    def consume(body, *, status=200, headers=None, payload=None, bot=False):
+        state.update(body=body, status=status, headers=(
+            {"X-PM-API-Version": "portfolio.api.v1"} if headers is None else headers))
+        request = {"view": "full_report", "account": "sample"} if payload is None else payload
+        before = len(calls)
+        if bot:
+            result = bot_tools.call_read_tool("portfolio_query", request, allowed_tools=("portfolio_query",))
+        else:
+            result = execute_tool("portfolio_query", request)
+        observation = bot_tools.model_observation("portfolio_query", result)
+        # CLI serialization must preserve nested insertion order and values too.
+        serialized = json.loads(dumps_json(observation))
+        assert serialized == observation
+        if len(state["requests"]):
+            assert all(urlsplit(path).path == "/api/v1/report/full" for path in state["requests"])
+        if result["ok"]:
+            assert len(calls) == before + 1  # Actual installed plugin, not a transport fake.
+        return serialized
+
+    consume.requests = state["requests"]
+    try:
+        yield consume
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join()
+
+
+def _full_report_evidence(distribution):
+    metadata = {key: value for key, value in _cash_evidence().items()
+                if key in {"success", "freshness", "retrieved_at_utc"}}
+    return {**metadata, "overview": {}, "returns": {}, "distribution": distribution,
+            "top_holdings": [], "generated_at": "2026-10-26T02:16:29Z"}
+
+
+_REPORT_ROWS = [
+    {"type": "stock", "weight": 0.7, "market_value": 21},
+    {"type": "fund", "market_value": None, "weight": None},
+]
+
+
+@pytest.mark.parametrize("distribution", [
+    {"by_type": []}, {"by_type": _REPORT_ROWS}, [], _REPORT_ROWS,
+    {"label": "synthetic", "by_type": _REPORT_ROWS, "extra": {"unchanged": None}},
+])
+def test_full_report_http_distribution_complete_and_unchanged(full_report_http, distribution):
+    source = _full_report_evidence(distribution)
+    before = json.dumps(source, ensure_ascii=False)
+    result = full_report_http(source)
+    assert result["ok"] is True
+    data = result["data"]
+    assert data["coverage"] == {"status": "complete", "complete_for": "report_summary"}
+    assert data["assessment"]["status"] == "reported_facts_only"
+    assert data["assessment"]["scope_binding"] == "request"
+    assert data["assessment"]["supported_claims"] == ["pm_reported_full_report_as_of"]
+    assert json.dumps(data["distribution"], ensure_ascii=False) == json.dumps(distribution, ensure_ascii=False)
+    assert json.dumps(source, ensure_ascii=False) == before
+    assert parse_qs(urlsplit(full_report_http.requests[0]).query) == {"account": ["sample"]}
+
+
+@pytest.mark.parametrize("distribution", [
+    None, {}, {"other": []}, {"by_asset": []}, {"by_type": None}, {"by_type": {}},
+    {"by_type": "stock"}, {"by_type": 123}, {"by_type": True},
+    {"by_type": [None]}, {"by_type": ["stock"]}, [None], ["stock"], "[]", 123, True, False,
+])
+def test_full_report_http_invalid_distribution_is_unqualified(full_report_http, distribution):
+    result = full_report_http(_full_report_evidence(distribution))
+    assert result["ok"] is True
+    data = result["data"]
+    assert data["coverage"] == {"status": "unknown", "complete_for": "report_summary"}
+    assert data["assessment"]["status"] == "unable"
+    assert "PM_QUERY_INCOMPLETE" in data["assessment"]["reason_codes"]
+    assert data["assessment"]["supported_claims"] == []
+    assert json.dumps(data["distribution"]) == json.dumps(distribution)
+
+
+@pytest.mark.parametrize("field", ["distribution", "overview", "returns", "top_holdings", "generated_at"])
+def test_full_report_http_missing_structure_stays_incomplete(full_report_http, field):
+    source = _full_report_evidence({"by_type": []})
+    source.pop(field)
+    result = full_report_http(source)
+    assert result["ok"] is True
+    assert result["data"]["coverage"]["status"] == "unknown"
+    assert result["data"]["assessment"]["supported_claims"] == []
+    assert "PM_QUERY_INCOMPLETE" in result["data"]["assessment"]["reason_codes"]
+
+
+@pytest.mark.parametrize("change", [
+    {"status": "partial"}, {"coverage": {"status": "partial"}},
+    {"overview": []}, {"returns": None}, {"top_holdings": {}}, {"generated_at": ""},
+])
+def test_full_report_http_other_coverage_checks_remain(full_report_http, change):
+    result = full_report_http({**_full_report_evidence({"by_type": []}), **change})
+    assert result["ok"] is True
+    assert result["data"]["coverage"]["status"] != "complete"
+    assert result["data"]["assessment"]["status"] == "unable"
+    assert "PM_QUERY_INCOMPLETE" in result["data"]["assessment"]["reason_codes"]
+
+
+@pytest.mark.parametrize("distribution", [
+    {"by_type": [{"account": "other"}]}, {"by_type": [], "account": "other"},
+    {"by_type": [], "extra": {"accounts": ["other"]}},
+])
+def test_full_report_http_recursive_account_rejection(full_report_http, distribution):
+    result = full_report_http(_full_report_evidence(distribution))
+    assert result["ok"] is False
+    assert result["error"]["code"] == "PORTFOLIO_MANAGEMENT_INCOMPATIBLE"
+    assert not result.get("data")
+
+
+@pytest.mark.parametrize("change", [
+    None, {"status": "stale"}, {"trust_status": "partial"}, {"observed_at_utc": None},
+    {"observed_at_utc": "invalid"}, {"observed_at_utc": "2026-10-26T03:00:00Z"},
+])
+def test_full_report_http_freshness_stays_required(full_report_http, change):
+    source = _full_report_evidence({"by_type": []})
+    if change is None:
+        source.pop("freshness")
+    else:
+        source["freshness"].update(change)
+    result = full_report_http(source)
+    assert result["ok"] is True
+    assert result["data"]["assessment"]["status"] == "unable"
+    assert result["data"]["assessment"]["supported_claims"] == []
+
+
+@pytest.mark.parametrize("status, headers, success, code", [
+    (200, {}, True, "PORTFOLIO_MANAGEMENT_INCOMPATIBLE"),
+    (200, {"X-PM-API-Version": "wrong"}, True, "PORTFOLIO_MANAGEMENT_INCOMPATIBLE"),
+    (200, None, False, "PORTFOLIO_MANAGEMENT_INCOMPATIBLE"),
+    (422, None, False, "PORTFOLIO_MANAGEMENT_INCOMPATIBLE"),
+    (503, None, False, "PORTFOLIO_MANAGEMENT_UNAVAILABLE"),
+])
+def test_full_report_http_protocol_errors(full_report_http, status, headers, success, code):
+    source = {**_full_report_evidence({"by_type": []}), "success": success,
+              "error_code": "SYNTHETIC_ERROR", "message": "synthetic failure", "details": {},
+              "request_id": "synthetic-request"}
+    result = full_report_http(source, status=status, headers=headers)
+    assert result["ok"] is False
+    assert result["error"]["code"] == code
+    assert not result.get("data")
+
+
+@pytest.mark.parametrize("market, selector, allowed", [
+    ("us", {"account": "lx"}, True), ("us", {"account": "other"}, False),
+    ("hk", {"account": "lx"}, False), ("us", {"accounts": ["lx"]}, False),
+    ("us", {}, False),
+])
+def test_full_report_http_bot_scope_gate(full_report_http, monkeypatch, example_config_path, market, selector, allowed):
+    monkeypatch.setenv("OM_RUNTIME_ROOT", str(example_config_path.parent))
+    payload, error = bot_tools.build_tool_payload(
+        "portfolio_query", {"view": "full_report", **selector}, fixed_input={"config_key": market})
+    if error:
+        assert not allowed
+        assert full_report_http.requests == []
+    else:
+        result = full_report_http(_full_report_evidence({"by_type": []}), payload=payload, bot=True)
+        assert result["ok"] is allowed
+        if allowed:
+            assert result["data"]["coverage"] == {"status": "complete", "complete_for": "report_summary"}
+            assert result["data"]["assessment"]["status"] == "reported_facts_only"
+            assert len(full_report_http.requests) == 1
+        else:
+            assert full_report_http.requests == []
