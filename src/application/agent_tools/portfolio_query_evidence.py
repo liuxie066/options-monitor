@@ -77,6 +77,11 @@ def portfolio_query_evidence(
     return coverage, assessment
 
 
+def _valid_full_report_distribution(value: Any) -> bool:
+    rows = value.get("by_type") if isinstance(value, dict) else value
+    return isinstance(rows, list) and all(isinstance(row, dict) for row in rows)
+
+
 def _coverage(view: str, data: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
     rows: Any = None
     declared: Any = None
@@ -123,7 +128,7 @@ def _coverage(view: str, data: dict[str, Any], payload: dict[str, Any]) -> dict[
         structure_valid = structure_valid and (not expected or set(accounts) == set(expected))
     elif view == "full_report":
         structure_valid = all(isinstance(data.get(k), dict) for k in ("overview", "returns"))
-        structure_valid = structure_valid and isinstance(data.get("distribution"), list)
+        structure_valid = structure_valid and _valid_full_report_distribution(data.get("distribution"))
         structure_valid = structure_valid and isinstance(data.get("top_holdings"), list) and bool(data.get("generated_at"))
         return {"status": "complete" if structure_valid else "unknown", "complete_for": "report_summary"}
 
