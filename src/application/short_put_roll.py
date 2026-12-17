@@ -159,7 +159,7 @@ def _complete_enumeration(bundle: Mapping[str, Any], start: date, end: date) -> 
 
 
 def _evaluate_bundle(*, result: dict[str, Any], position: dict[str, Any], bundle: Mapping[str, Any],
-                     requirement: dict[str, Any], spot: float, market: str, now: datetime,
+                     requirement: dict[str, Any], spot: float | None, market: str, now: datetime,
                      request: dict[str, Any], policy: Any,
                      enumeration_complete: bool | None = None,
                      required_data_coverage: Mapping[str, Any] | None = None,
@@ -197,6 +197,15 @@ def _evaluate_bundle(*, result: dict[str, Any], position: dict[str, Any], bundle
     if old_flags:
         result["reason_codes"].extend(old_flags)
         return result
+    use_quote_spot = spot is None
+    if use_quote_spot:
+        # Frozen plans define search coverage, not the price of refreshed rows.
+        # Qualify the old leg before using its spot for either leg's moneyness.
+        spot = _positive(old.get("spot"), "spot")
+        in_scope = policy.old_covered_call_in_roll_scope if covered_call else policy.old_position_in_roll_scope
+        if not in_scope(strike=position["strike"], spot=spot):
+            result.update(status="success", outcome="not_applicable", reason_codes=["old_position_outside_roll_scope"])
+            return result
     qty = position["contracts_open"]
     old_fee = estimate_futu_option_buy_fee(position["currency"], old["ask"], contracts=qty, multiplier=position["multiplier"])
     old_expiry, max_expiry = date.fromisoformat(position["expiration"]), date.fromisoformat(request["max_new_expiration"])
@@ -226,7 +235,7 @@ def _evaluate_bundle(*, result: dict[str, Any], position: dict[str, Any], bundle
                 and (request.get("max_new_strike") is None or strike <= request["max_new_strike"]))
         else:
             in_scope = (old_expiry <= expiry <= max_expiry and row.get("option_type") == "put"
-                and strike < position["strike"] and strike < spot
+                and strike < position["strike"] and (use_quote_spot or strike < spot)
                 and (request.get("min_new_strike") is None or strike >= request["min_new_strike"]))
         if not in_scope:
             continue
@@ -245,6 +254,11 @@ def _evaluate_bundle(*, result: dict[str, Any], position: dict[str, Any], bundle
         try:
             validate_opening_quote_freshness(row, now_utc=now)
             validate_opening_contract_evidence(row, mode=option_type, now_utc=now)
+            # For frozen inputs, qualify a coherent price before the policy
+            # decides whether the replacement is still strictly OTM.
+            if use_quote_spot and _positive(row.get("spot"), "spot") != spot:
+                missing["underlier_spot_mismatch"] += 1
+                continue
             new_fee = estimate_futu_option_sell_fee(position["currency"], row["bid"], contracts=qty, multiplier=position["multiplier"])
             candidate = {**row, "contracts": qty}
             economics = dict(old_quote=old, spot=spot, old_dte=old_dte, new_dte=(expiry - today).days,
@@ -414,11 +428,6 @@ def evaluate_frozen_position_roll(
             result.update(status="success", outcome="not_applicable", reason_codes=["roll_expiration_window_empty"])
             return result
         plan = (provenance.get("expected_fetch_contract") or {}).get("fetch_plan") or {}
-        spot = _positive(plan.get("spot_reference"), "spot")
-        in_scope = policy.old_covered_call_in_roll_scope if covered_call else policy.old_position_in_roll_scope
-        if not in_scope(strike=position["strike"], spot=spot):
-            result.update(status="success", outcome="not_applicable", reason_codes=["old_position_outside_roll_scope"])
-            return result
         if covered_call:
             errors = portfolio_position_snapshot_errors(
                 portfolio_context or {}, account=account, asset_type="stock", now_utc=now, market=market,
@@ -457,7 +466,7 @@ def evaluate_frozen_position_roll(
             return result
         result = _evaluate_bundle(
             result=result, position=position, bundle={"rows": quotes, "expirations": expirations},
-            requirement=dict(requirement), spot=spot, market=market, now=now,
+            requirement=dict(requirement), spot=None, market=market, now=now,
             request=request, policy=policy, enumeration_complete=complete,
             required_data_coverage=required_data_coverage,
             full_cycle_history=(positions_context.get("roll_full_cycle_history_by_lot") or {}).get(position.get("lot_id")),
