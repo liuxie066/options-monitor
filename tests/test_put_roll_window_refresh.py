@@ -58,6 +58,7 @@ def _run_close_advice(
     refresh_rows_age_seconds=0,
     refresh_duration_seconds=0,
     use_runner_clock=False,
+    refresh_spot=None,
 ):
     """Run the real sealed pipeline with put rows observed ``sealed_age_seconds`` ago."""
     from test_position_advice_service import config
@@ -127,7 +128,9 @@ def _run_close_advice(
                     strike, expiry,
                     bid=4.9 if strike == 100 else 6.5,
                     ask=5 if strike == 100 else 6.6,
-                    option_type="put", spot=spot, delta=-0.6 if strike == 100 else -0.3,
+                    option_type="put",
+                    spot=spot if state["phase"] == "sealed" or refresh_spot is None else refresh_spot,
+                    delta=-0.6 if strike == 100 else -0.3,
                     contract_symbol=(
                         f"US.NVDA{expiry.replace('-', '')[2:]}P{strike * 1000:08d}"
                     ),
@@ -284,6 +287,62 @@ def test_point_of_use_refresh_keeps_put_roll_deliverable(tmp_path, monkeypatch, 
     assert daily_brief_position_roll_identity(_view(row), account="sample", market="US") in (
         daily_brief_roll_notification_identities(brief, now_utc=send_at)
     )
+
+
+def test_refreshed_spot_excludes_put_that_became_itm(tmp_path, monkeypatch, pipeline):  # noqa: F811
+    """A strike 95 Put stops being OTM when the qualified spot falls from 98 to 94."""
+    from src.application import close_advice_runner
+    from src.application.roll_quote_refresh import refresh_roll_quote_evidence
+
+    evaluated_inputs = []
+    evaluate = short_put_roll.evaluate_frozen_position_roll
+
+    def capture_evaluation(**kwargs):
+        evaluated_inputs.append(deepcopy(kwargs))
+        return evaluate(**kwargs)
+
+    monkeypatch.setattr(close_advice_runner, "evaluate_frozen_position_roll", capture_evaluation)
+    now, row, roll = _run_close_advice(
+        tmp_path, monkeypatch, pipeline,
+        refresh_fn=refresh_roll_quote_evidence, refresh_spot=94,
+    )
+    assert len(evaluated_inputs) == 1
+    inputs = evaluated_inputs[0]
+    plan = inputs["provenance"]["expected_fetch_contract"]["fetch_plan"]
+    assert plan["spot_reference"] == 98
+    assert inputs["position"]["strike"] == 100
+    assert {quote_row["spot"] for quote_row in inputs["quotes"]} == {94}
+    assert {quote_row["strike"] for quote_row in inputs["quotes"]} == {95, 100}
+    # Establish current, coherent evidence independently of the candidate result.
+    # No elapsed refresh time is needed, isolating this from the runner-clock bug.
+    assert inputs["now"] == now
+    assert row["spot"] == 94
+    assert (row["assessment_mode"], row["evaluation_status"]) == ("current", "priced")
+    evidence = roll["quote_evidence"]
+    assert (evidence["source"], evidence["status"]) == ("point_of_use_refresh", "refreshed")
+    assert datetime.fromisoformat(evidence["observed_at_utc"]) == now
+    for quote_row in inputs["quotes"]:
+        _, flags = short_put_roll.current_position_advice_evidence(
+            position=inputs["position"], quote=quote_row, requirement=inputs["requirement"],
+            market="US", now_utc=now,
+        )
+        assert flags == []
+        short_put_roll.validate_opening_quote_freshness(quote_row, now_utc=now)
+        short_put_roll.validate_opening_contract_evidence(quote_row, mode="put", now_utc=now)
+    assert roll["status"] == "success" and roll["coverage"]["status"] == "complete"
+    send_at = now + timedelta(seconds=DELIVERY_DELAY_SECONDS)
+    identities = daily_brief_roll_notification_identities(_brief_with(tmp_path, row), now_utc=send_at)
+    if roll["candidates"]:
+        assert datetime.fromisoformat(roll["actionable_until_utc"]) > send_at
+    assert roll["candidates"] == [], {
+        "sealed_spot": plan["spot_reference"], "refreshed_spot": row["spot"],
+        "candidates": [
+            {key: candidate[key] for key in ("strike", "new_otm_pct")}
+            for candidate in roll["candidates"]
+        ],
+        "notification_identity_count": len(identities),
+    }
+    assert identities == set()
 
 
 @pytest.mark.parametrize("refresh_duration_seconds", [0, 1], ids=["instant", "one-second"])
