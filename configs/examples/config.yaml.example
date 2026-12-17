@@ -22,6 +22,10 @@ portfolio:
   holdings:
     enabled: false
 
+features:
+  close_advice:
+    policy_version: v4  # 省略时默认 v4，显式指定 v3 可回退
+
 templates:
   put_base:
     sell_put:

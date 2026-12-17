@@ -5,6 +5,7 @@ import json
 from copy import deepcopy
 from typing import Any
 
+from domain.domain.close_advice import DEFAULT_CLOSE_POLICY
 from domain.domain.candidate_defaults import DEFAULT_SELL_CALL_MAX_ABS_DELTA, DEFAULT_SELL_PUT_MAX_ABS_DELTA
 
 
@@ -178,6 +179,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
             },
         },
         "close_advice": {
+            "policy_version": DEFAULT_CLOSE_POLICY,
             "enabled": True,
             "quote_source": "auto",
             "max_items_per_account": 5,

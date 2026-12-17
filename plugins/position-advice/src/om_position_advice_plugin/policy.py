@@ -1,4 +1,4 @@
-"""Pure v3 policy; all I/O and observation eligibility stay with OM."""
+"""Pure v3 and v4 policies; all I/O and observation eligibility stay with OM."""
 from __future__ import annotations
 
 import math
@@ -15,7 +15,7 @@ from domain.domain.close_advice import (
     RECOMMENDATION_CLOSE,
     RECOMMENDATION_HOLD,
     RECOMMENDATION_NOT_EVALUABLE,
-    STRICT_CLOSE_POLICY_VERSION,
+    CLOSE_POLICY_VERSIONS,
     STRICT_MAX_REMAINING_ANNUALIZED_RETURN,
     STRICT_MIN_NET_CAPTURE_RATIO,
     safe_float,
@@ -36,6 +36,37 @@ def evaluate_close_advice(inp: CloseAdviceInput) -> dict[str, Any]:
 def evaluate_user_provided_close_advice(inp: UserProvidedCloseAdviceInput) -> dict[str, Any]:
     """Evaluate an account-free user scenario through the same economic policy."""
     return _evaluate_close(inp, formal_identity=False)
+
+
+def _at_most(value: float, limit: float) -> bool:
+    # Preserve inclusive decimal cutoffs after binary fee and price arithmetic.
+    return value <= limit or math.isclose(value, limit, rel_tol=1e-13)
+
+
+def _v4_decision(*, delta, distance, capture, low_return, sessions_min, sessions_max, sessions_valid):
+    if delta is None or abs(delta) > 1 or not math.isfinite(distance):
+        return RECOMMENDATION_NOT_EVALUABLE, "invalid_risk_inputs", None
+    if distance <= 0:
+        return RECOMMENDATION_HOLD, "option_not_otm", None
+    delta = abs(delta)
+    if delta >= 0.20 or _at_most(distance, 0.02):
+        risk = "high"
+    elif delta <= 0.05 and _at_most(0.05, distance):
+        risk = "low"
+    else:
+        risk = "regular"
+    if not _at_most(STRICT_MIN_NET_CAPTURE_RATIO, capture):
+        return RECOMMENDATION_HOLD, "net_capture_below_threshold", risk
+    if delta <= EXPIRY_HOLD_MAX_ABS_DELTA:
+        if not sessions_valid or sessions_min <= EXPIRY_HOLD_MAX_TRADING_SESSIONS < sessions_max:
+            return RECOMMENDATION_NOT_EVALUABLE, "expiry_hold_evidence_unavailable", risk
+        if sessions_max <= EXPIRY_HOLD_MAX_TRADING_SESSIONS:
+            return RECOMMENDATION_HOLD, "near_expiry_far_otm_hold", risk
+    if low_return and risk == "high":
+        return RECOMMENDATION_CLOSE, "low_return_high_risk", risk
+    if risk == "high" or (low_return and risk == "regular"):
+        return RECOMMENDATION_HOLD, "watch_high_risk" if risk == "high" else "watch_low_return", risk
+    return RECOMMENDATION_HOLD, "hold", risk
 
 
 def _evaluate_close(inp: Any, *, formal_identity: bool) -> dict[str, Any]:
@@ -211,7 +242,8 @@ def _evaluate_close(inp: Any, *, formal_identity: bool) -> dict[str, Any]:
 
     net_capture_ratio = 1.0 - all_in_close_cost / opening_net_credit
     close_cost_ratio = all_in_close_cost / strike_notional
-    remaining_max_annualized_return = _remaining_max_annualized_return(
+    unlock = inp.policy_version == "v4" and option_type == "call"
+    rate = all_in_close_cost / capital_basis if unlock else _remaining_max_annualized_return(
         remaining_cash=all_in_close_cost, capital_basis=capital_basis, dte=dte,
     )
     if not all(
@@ -219,7 +251,7 @@ def _evaluate_close(inp: Any, *, formal_identity: bool) -> dict[str, Any]:
         for value in (
             net_capture_ratio,
             close_cost_ratio,
-            remaining_max_annualized_return,
+            rate,
         )
     ):
         return _result(
@@ -230,30 +262,40 @@ def _evaluate_close(inp: Any, *, formal_identity: bool) -> dict[str, Any]:
         )
     is_otm = spot > strike if option_type == "put" else spot < strike
 
-    failed_gates: list[str] = []
-    if not is_otm:
-        failed_gates.append("option_not_otm")
-    if net_capture_ratio < STRICT_MIN_NET_CAPTURE_RATIO:
-        failed_gates.append("net_capture_below_threshold")
-    if remaining_max_annualized_return > STRICT_MAX_REMAINING_ANNUALIZED_RETURN:
-        failed_gates.append("remaining_annualized_above_threshold")
-    if failed_gates:
-        recommendation = RECOMMENDATION_HOLD
-    elif (delta is not None and abs(delta) <= 1 and abs(delta) > EXPIRY_HOLD_MAX_ABS_DELTA) or (
-        sessions_valid and sessions_min > EXPIRY_HOLD_MAX_TRADING_SESSIONS
-    ):
-        recommendation = RECOMMENDATION_CLOSE
-    elif (
-        delta is not None
-        and abs(delta) <= EXPIRY_HOLD_MAX_ABS_DELTA
-        and sessions_valid
-        and sessions_max <= EXPIRY_HOLD_MAX_TRADING_SESSIONS
-    ):
-        recommendation = RECOMMENDATION_HOLD
-        failed_gates.append("near_expiry_far_otm_hold")
+    risk = distance = None
+    if inp.policy_version == "v4":
+        distance = (spot - strike if option_type == "put" else strike - spot) / spot
+        recommendation, basis, risk = _v4_decision(
+            delta=delta, distance=distance, capture=net_capture_ratio,
+            low_return=_at_most(rate, 0.001 if unlock else 0.05),
+            sessions_min=sessions_min, sessions_max=sessions_max, sessions_valid=sessions_valid,
+        )
+        failed_gates = [basis]
     else:
-        recommendation = RECOMMENDATION_NOT_EVALUABLE
-        failed_gates.append("expiry_hold_evidence_unavailable")
+        failed_gates: list[str] = []
+        if not is_otm:
+            failed_gates.append("option_not_otm")
+        if net_capture_ratio < STRICT_MIN_NET_CAPTURE_RATIO:
+            failed_gates.append("net_capture_below_threshold")
+        if rate > STRICT_MAX_REMAINING_ANNUALIZED_RETURN:
+            failed_gates.append("remaining_annualized_above_threshold")
+        if failed_gates:
+            recommendation = RECOMMENDATION_HOLD
+        elif (delta is not None and abs(delta) <= 1 and abs(delta) > EXPIRY_HOLD_MAX_ABS_DELTA) or (
+            sessions_valid and sessions_min > EXPIRY_HOLD_MAX_TRADING_SESSIONS
+        ):
+            recommendation = RECOMMENDATION_CLOSE
+        elif (
+            delta is not None
+            and abs(delta) <= EXPIRY_HOLD_MAX_ABS_DELTA
+            and sessions_valid
+            and sessions_max <= EXPIRY_HOLD_MAX_TRADING_SESSIONS
+        ):
+            recommendation = RECOMMENDATION_HOLD
+            failed_gates.append("near_expiry_far_otm_hold")
+        else:
+            recommendation = RECOMMENDATION_NOT_EVALUABLE
+            failed_gates.append("expiry_hold_evidence_unavailable")
     return _result(
         inp,
         recommendation=recommendation,
@@ -266,7 +308,10 @@ def _evaluate_close(inp: Any, *, formal_identity: bool) -> dict[str, Any]:
         close_cost_ratio=close_cost_ratio,
         remaining_term_ratio=remaining_term_ratio,
         capital_basis=capital_basis,
-        remaining_max_annualized_return=remaining_max_annualized_return,
+        remaining_max_annualized_return=None if unlock else rate,
+        unlock_cost_rate=rate if unlock else None,
+        otm_distance=safe_float(distance),
+        risk_level=risk,
         is_otm=is_otm,
         formal_identity=formal_identity,
     )
@@ -297,6 +342,9 @@ def _result(
     remaining_term_ratio: float | None = None,
     capital_basis: float | None = None,
     remaining_max_annualized_return: float | None = None,
+    unlock_cost_rate: float | None = None,
+    otm_distance: float | None = None,
+    risk_level: str | None = None,
     is_otm: bool | None = None,
     formal_identity: bool = True,
 ) -> dict[str, Any]:
@@ -363,12 +411,14 @@ def _result(
         "estimated_pnl_if_close_net": estimated_pnl,
         "fee_calc_status": inp.fee_calc_status,
         "fee_calc_basis": inp.fee_calc_basis,
-        "reason": format_close_advice_reason(recommendation=recommendation, flags=flags),
+        "reason": format_close_advice_reason(recommendation=recommendation, flags=flags, policy_version=inp.policy_version),
         "recommendation_state": recommendation,
-        "policy_version": STRICT_CLOSE_POLICY_VERSION,
+        "policy_version": CLOSE_POLICY_VERSIONS[inp.policy_version],
+        **({"unlock_cost_rate": unlock_cost_rate, "otm_distance": otm_distance,
+            "v4_risk_level": risk_level} if inp.policy_version == "v4" else {}),
         "decision_basis": ";".join(basis),
         "decision_evidence_status": evidence_status,
         "evaluation_status": "priced" if is_evaluable else "not_evaluable",
         "quote_status": "priced" if is_evaluable else "not_evaluable",
-        "data_quality_flags": ";".join(flags),
+        "data_quality_flags": "" if recommendation == RECOMMENDATION_CLOSE else ";".join(flags),
     }

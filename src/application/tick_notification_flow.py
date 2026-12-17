@@ -297,8 +297,30 @@ def _record_expired_roll_candidates(
         pass
 
 
+def _without_repeated_close_warnings(brief, *, base):
+    """A frozen delivery owns only the change line, never the close itself."""
+    positions = brief.get("positions") or []
+    if not any((row.get("metrics") or {}).get("previous_abs_delta") is not None for row in positions):
+        return brief
+    scope = {"base": base, "account": brief["account"], "market": brief["market"]}
+    date = brief["market_trading_date"]
+    legacy = read_daily_decision_brief_delivery_state(**scope)
+    day = (legacy.get("state") or {}).get("days", {}).get(date, {})
+    envelopes = [*day.get("fixed_reports", {}).values(), *day.get("recovery_reports", {}).values(),
+                 *(day.get("candidate_delivery_history") or []), day.get("candidate_delivery") or {}]
+    envelopes.extend(child["spec"]["metadata"] for child in
+                     read_daily_brief_fanout_children(**scope, market_trading_date=date))
+    seen = {lot for envelope in envelopes
+            for lot in (envelope.get("render_context") or {}).get("close_warning_lots", [])}
+    return {**brief, "positions": [
+        {**row, "metrics": {k: v for k, v in (row.get("metrics") or {}).items()
+                            if k not in {"previous_abs_delta", "previous_otm_distance"}}}
+        if row.get("position_lot_id") in seen else row for row in positions
+    ]}
+
+
 def _select_daily_brief_delivery(
-    brief, *, kind, identities, diff, limits, context, card, open_id, preserve_context=False,
+    brief, *, kind, identities, diff, limits, context, card, open_id, base=None, preserve_context=False,
 ):
     now = utc_now()
     selected_identities = list(identities)
@@ -309,12 +331,15 @@ def _select_daily_brief_delivery(
             return "", None, []
     render_brief = _daily_brief_roll_render_source(
         brief, selected_identities, now_utc=now)
+    render_brief = _without_repeated_close_warnings(render_brief, base=base)
     selection = select_daily_brief_notification(
         render_brief, delivery_kind="candidate_alert" if kind == "candidate_alert" else "fixed_report",
         candidate_identities=selected_identities, diff=diff, limits=limits, context=context,
         fits=(lambda blocks, text: feishu_notification_blocks_fit(blocks, text, open_id=open_id))
         if card else None,
     )
+    if selection.get("warning_lots"):
+        context["close_warning_lots"] = selection["warning_lots"]
     states = {row["identity"]: row["state"] for row in selection["display_evidence"]}
     selection["display_evidence"] = [
         {"identity": identity, "state": states.get(identity, "not_shown")}
@@ -348,7 +373,7 @@ def _daily_brief_fanout_spec(request, route, brief, *, kind, identities, diff, s
         display_evidence = []
     else:
         message, envelope, display_evidence = _select_daily_brief_delivery(
-            brief, kind=kind, identities=identities, diff=diff, limits=limits,
+            brief, base=request.base, kind=kind, identities=identities, diff=diff, limits=limits,
             context=context, card=card, open_id=route["target"],
         )
     # Secrets stay in the transport's credential owner. Only binding locators
@@ -1681,7 +1706,7 @@ def _prepare_daily_brief_notification(
                             ))
                             identities = persisted["current_candidate_identities"] if action == "fixed_report" else pending
                             message, rendered_transport, display_evidence = _select_daily_brief_delivery(
-                                persisted["brief"], kind=action, identities=identities, diff=diff,
+                                persisted["brief"], base=request.base, kind=action, identities=identities, diff=diff,
                                 limits=daily_limits, context=render_context, card=feishu_card_delivery,
                                 open_id=resolve_feishu_bot_send_target(notifications=request.base_cfg.get("notifications"))
                                 if feishu_card_delivery else "",
@@ -2115,7 +2140,7 @@ def _rebuild_daily_brief_delivery(
     if recovering_report:
         feishu_card_delivery = bool(render_context["recovery_card_delivery"])
     message, rendered_transport, display_evidence = _select_daily_brief_delivery(
-        brief, kind=action, identities=identities, diff=diff, limits=daily_limits,
+        brief, base=request.base, kind=action, identities=identities, diff=diff, limits=daily_limits,
         context=render_context, card=feishu_card_delivery, preserve_context=recovering_report,
         open_id=(render_context.get("recovery_fallback_open_id") if recovering_report
                  else resolve_feishu_bot_send_target(notifications=request.base_cfg.get("notifications")))

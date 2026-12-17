@@ -13,6 +13,7 @@ from domain.domain.close_advice import (
 
 def _input(**overrides: object) -> CloseAdviceInput:
     values: dict[str, object] = {
+        "policy_version": "v3",
         "account": "lx",
         "position_lot_id": "lot-nvda-put-1",
         "symbol": "NVDA",

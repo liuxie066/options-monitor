@@ -1516,6 +1516,21 @@ def test_yaml_bot_model_profiles_reject_inline_api_key(tmp_path: Path) -> None:
         resolve_yaml_bot_config(repo_root=REPO_ROOT, config_path=config_path)
 
 
+@pytest.mark.parametrize("setting,expected", [
+    (None, "v4"), (True, "v4"), ({"enabled": True}, "v4"),
+    ({"policy_version": "v3"}, "v3"), ({"policy_version": "v4"}, "v4"),
+])
+def test_close_version_resolution(tmp_path, setting, expected):
+    payload = yaml.safe_load(_minimal_yaml())
+    if setting is None:
+        payload.pop("features")
+    else:
+        payload["features"]["close_advice"] = setting
+    source = _write_yaml(tmp_path / "config.yaml", yaml.safe_dump(payload))
+    cfg, _ = resolve_yaml_runtime_config(repo_root=REPO_ROOT, market="us", config_path=source)
+    assert cfg["close_advice"]["policy_version"] == expected
+
+
 def test_default_config_matches_legacy_system_json() -> None:
     system_json = json.loads((REPO_ROOT / "configs" / "system.json").read_text(encoding="utf-8"))
 

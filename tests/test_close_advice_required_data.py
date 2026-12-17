@@ -1017,10 +1017,10 @@ def _frozen_workspace(
 
 
 @pytest.fixture
-def calendar_clock(monkeypatch):
+def calendar_clock(monkeypatch, request):
     from src.application import close_advice_required_data, required_data_snapshot
 
-    now = datetime(2026, 7, 29, 14, 40, tzinfo=timezone.utc)
+    now = getattr(request, "param", datetime(2026, 7, 29, 14, 40, tzinfo=timezone.utc))
 
     class Clock(datetime):
         @classmethod
@@ -1052,6 +1052,7 @@ def test_frozen_v3_decision_uses_sealed_calendar_and_delta(
         quote_delta=delta,
         calendar_days=[market_day.isoformat(), expiry.isoformat()],
     )
+    frozen.config["close_advice"]["policy_version"] = "v3"
     result = run_close_advice(**frozen.run_kwargs(tmp_path, now_utc=calendar_clock))
     row = pd.read_csv(frozen[3] / "close_advice.csv").iloc[0]
 
@@ -1078,6 +1079,7 @@ def test_frozen_v3_missing_calendar_uses_delta_only_when_conclusive(
         tmp_path, run_started_at_utc=started, quote_expiration=expiry.isoformat(),
         quote_ask=0.1, quote_delta=delta,
     )
+    frozen.config["close_advice"]["policy_version"] = "v3"
     result = run_close_advice(**frozen.run_kwargs(tmp_path, now_utc=calendar_clock))
     row = pd.read_csv(frozen[3] / "close_advice.csv").iloc[0]
 
@@ -1759,3 +1761,26 @@ def test_position_lifecycle_marks_fully_reserved_early_assignment_settlement_pen
         business_date=date(2026, 8, 10),
     )
     assert conflict_state == "active"
+
+
+@pytest.mark.parametrize("calendar_clock", [datetime(2026, 7, 31, 20, 0, 15, tzinfo=timezone.utc)], indirect=True)
+def test_v4_sealed_close_is_reference_only_for_next_trading_day(tmp_path, calendar_clock):
+    from src.application.close_advice_runner import run_close_advice
+    from src.application.position_advice_history import attach_close_changes
+
+    frozen = _frozen_workspace(
+        tmp_path, run_started_at_utc=calendar_clock - timedelta(seconds=10),
+        quote_ask=.30, quote_delta=-.12, market_state="CLOSED",
+        quote_fields={"market_state": "CLOSED", "underlier_observation_status": "market_closed"},
+        calendar_days=["2026-07-31", "2026-08-03", "2026-08-28"],
+    )
+    result = run_close_advice(**frozen.run_kwargs(tmp_path, now_utc=calendar_clock))
+    old = pd.read_csv(frozen.output_dir / "close_advice.csv", keep_default_na=False).iloc[0].to_dict()
+    assert old["policy_version"] == "remaining_yield_capture.v4"
+    assert old["recommendation_state"] == "not_evaluable" and not result["notify_rows"]
+    assert old["closing_baseline_for"] == "2026-08-03"
+    current = {**old, "assessment_mode": "current", "v4_risk_level": "high",
+               "recommendation_state": "close", "otm_distance": .018, "delta": -.23,
+               "all_in_close_cost": 20}
+    attach_close_changes([current], base=tmp_path, market="US", account="lx", market_date="2026-08-03")
+    assert current["previous_abs_delta"] == .12

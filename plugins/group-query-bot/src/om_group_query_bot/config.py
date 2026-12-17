@@ -9,6 +9,7 @@ import re
 from urllib.parse import urlparse
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from domain.domain.close_advice import CLOSE_POLICY_VERSIONS, V4_CLOSE_POLICY_VERSION
 from src.application.bot.model_config import ModelSettings
 from src.application.secret_store.registry import (
     GROUP_QUERY_BOT_FEISHU_APP_SECRET,
@@ -239,16 +240,25 @@ def load_api_settings(path: str | Path) -> APISettings:
     max_budget = _range(raw["max_budget_seconds"], "max_budget_seconds", low=1, high=90)
     principal_per_minute = _int_range(raw.get("principal_requests_per_minute", 30),
                                       "principal_requests_per_minute", low=1, high=120)
-    policy = _object(raw["public_policy"], {"policy", "fee_model_id",
+    policy_config = raw["public_policy"]
+    if isinstance(policy_config, dict):
+        policy_config = {"strategy_version": V4_CLOSE_POLICY_VERSION, **policy_config}
+    policy = _object(policy_config, {"policy", "fee_model_id",
                                             "fee_model_version", "strategy_version"})
     if not isinstance(policy["policy"], dict):
         raise ValueError("public policy payload must be an object")
     _reject_account_keys(policy["policy"])
+    # This shared field also identifies opening strategies in existing deployments.
+    version = _text(policy["strategy_version"])
+    if (version.startswith("remaining_yield_capture.") or re.fullmatch(r"v[0-9]+", version)) and (
+        version not in CLOSE_POLICY_VERSIONS and version not in CLOSE_POLICY_VERSIONS.values()
+    ):
+        raise ValueError("unsupported close strategy_version")
     public_policy = PublicPolicySettings(
         policy=dict(policy["policy"]),
         fee_model_id=_text(policy["fee_model_id"]),
         fee_model_version=_text(policy["fee_model_version"]),
-        strategy_version=_text(policy["strategy_version"]),
+        strategy_version=version,
     )
     return APISettings(
         instance_id=instance, data_dir=data_dir, bind_host="127.0.0.1",

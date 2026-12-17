@@ -171,6 +171,7 @@ CLOSE_METRIC_LABELS = {
     "remaining_term_ratio": ("剩余期限比例", "pct"),
     "capital_basis": ("保证金基数", "money"),
     "remaining_max_annualized_return": ("剩余最高年化", "pct"),
+    "unlock_cost_rate": ("解锁成本率", "pct"),
     "estimated_pnl_if_close_net": ("平仓后预计净盈亏", "money"),
 }
 
@@ -667,7 +668,7 @@ def _close_card(data: dict[str, Any]) -> str:
         lines.append(f"持仓：{position}")
     state = str(data.get("recommendation_state") or "")
     evaluation = str(data.get("evaluation_status") or "")
-    conclusion = RECOMMENDATION_TEXT.get(state, "评估状态未知")
+    conclusion = "观察" if state == "hold" and data.get("reason") == "观察" else RECOMMENDATION_TEXT.get(state, "评估状态未知")
     if evaluation:
         conclusion += f"（{EVALUATION_TEXT.get(evaluation, evaluation)}）"
     lines.append(f"结论：{conclusion}")
@@ -769,7 +770,7 @@ def render_close(data: dict[str, Any]) -> str:
         lines.append(position)
     state = str(data.get("recommendation_state") or "")
     evaluation = str(data.get("evaluation_status") or "")
-    conclusion = RECOMMENDATION_TEXT.get(state, "评估状态未知")
+    conclusion = "观察" if state == "hold" and data.get("reason") == "观察" else RECOMMENDATION_TEXT.get(state, "评估状态未知")
     if evaluation:
         conclusion += f"（{EVALUATION_TEXT.get(evaluation, evaluation)}）"
     lines.append(f"平仓评估：{conclusion}")

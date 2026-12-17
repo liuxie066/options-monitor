@@ -1,10 +1,10 @@
 # Close Advice Contract
 
-本文前半部记录持仓评估与建议（Position Advice）的现行契约、`remaining_yield_capture.v3` 止盈策略、Short Put 向下移仓及 Covered Call 上滚的调度评估与主动查询；后半部保留 v2 和 v3 的设计过程作为历史资料。运行规则以前半部及代码为准。
+本文前半部记录持仓评估与建议（Position Advice）的现行契约、v4 和 v3 止盈策略、Short Put 向下移仓及 Covered Call 上滚的调度评估与主动查询；后半部保留 v2 和 v3 的设计过程作为历史资料。运行规则以前半部及代码为准。
 
-Close Advice 判断已有 short Put / short Call 是否值得提前买回：净兑现至少 80% 开仓净权利金，且继续持有到期归零所能多取得的最高期权收益年化不超过 10% 时考虑提示平仓；临期远价外的仓位优先持有。OM 接受 Put 接股及 Covered Call 交股；指派本身不是提前平仓理由。
+Close Advice 判断已有 short Put / short Call 是否值得提前买回。默认使用 `remaining_yield_capture.v4`，显式设置 `close_advice.policy_version: v3` 可回退。每次只计算所选版本。OM 接受 Put 接股及 Covered Call 交股；指派本身不是提前平仓理由。
 
-Close Advice 止盈策略不建议新开仓，不 roll，不比较替代标的，不 reallocate，不根据方向、集中度或 short-vol thesis 产生平仓建议，也不处理 long option 的止盈或止损。Delta 只用于临期持有例外，不单独触发平仓。开仓候选仍由 Candidate Engine 负责。Position Advice 的同级移仓策略在 Tick 中评估 Short Put 向下移仓和 Covered Call 上滚；`short_put_roll_candidates`、`covered_call_roll_candidates` 另提供主动查询。移仓结论保留在独立的 `roll_advice` 中，不改变止盈策略的 `close/hold/not_evaluable` 含义，也不要求先取得 `close` 结论。
+Close Advice 止盈策略不建议新开仓，不 roll，不比较替代标的，不 reallocate，不根据方向、集中度或 short-vol thesis 产生平仓建议，也不处理 long option 的止盈或止损。Delta 用于 v4 风险分级和临期持有保护。开仓候选仍由 Candidate Engine 负责。Position Advice 的同级移仓策略在 Tick 中评估 Short Put 向下移仓和 Covered Call 上滚；`short_put_roll_candidates`、`covered_call_roll_candidates` 另提供主动查询。移仓结论保留在独立的 `roll_advice` 中，不改变止盈策略的 `close/hold/not_evaluable` 含义，也不要求先取得 `close` 结论。
 
 ## 决策状态
 
@@ -16,11 +16,30 @@ Close Advice 止盈策略不建议新开仓，不 roll，不比较替代标的�
 | `hold` | 必需经济数据有效，但经济性条件未通过，或满足临期远价外持有例外 | 否 |
 | `not_evaluable` | 持仓、日期、双边报价或手续费证据不完整/不一致 | 否 |
 
-新报告不再生成 `tier`、`tier_label`、`exit_state` 或 `close_action` 等平行状态。读取旧报告时，如果没有明确的 `recommendation_state`，或 `policy_version` 不是当前版本，读取面不猜测旧字段的含义，而是保守投影为 `not_evaluable`。Daily Brief 的平仓建议只接受当前版本、当前时点证据有效且决策指标完整的 `close` 行；移仓建议另验证当前 `roll_advice` 的证据与候选。`hold` 仅表示这一止盈规则没有触发平仓，不代表对持仓整体风险的认可。
+新报告不再生成 `tier`、`tier_label`、`exit_state` 或 `close_action` 等平行状态。读取旧报告时，如果没有明确的 `recommendation_state`，或 `policy_version` 不属于 v3、v4，读取面不猜测旧字段的含义，而是保守投影为 `not_evaluable`。Daily Brief 的平仓建议只接受受支持版本、当前时点证据有效且决策指标完整的 `close` 行；移仓建议另验证当前 `roll_advice` 的证据与候选。`hold` 仅表示这一止盈规则没有触发平仓，不代表对持仓整体风险的认可。
 
 ## 剩余收益止盈策略
 
-当前唯一策略版本是 `remaining_yield_capture.v3`。以下经济条件必须全部成立：
+### 默认 v4
+
+仅评估未到期的卖方持仓。按可执行 Ask 和双边手续费计算净兑现，虚值且净兑现至少 80% 才进入止盈判断。缺少有效 Delta 时不可评估。若绝对 Delta ≤ 0.05 且剩余交易日 ≤ 3，优先持有。无法确定是否适用临期保护时不发建议。
+
+以下为待验证的初始阈值。设买回总成本为 C，合约乘数乘以张数为 Q，现价为 S，行权价为 K。
+
+| 持仓 | 剩余指标 | 低收益条件 | 虚值距离 |
+|---|---|---|---|
+| CSP | 剩余年化 C / (K × Q) × 365 / 剩余自然日 | ≤ 5% | (S − K) / S |
+| CC | 解锁成本率 C / (S × Q) | ≤ 0.10% | (K − S) / S |
+
+绝对 Delta ≤ 0.05 且虚值距离 ≥ 5% 为低风险。绝对 Delta ≥ 0.20 或虚值距离 ≤ 2% 为较高风险。其余为常规风险。低收益且较高风险时建议平仓。低收益且常规风险、收益充足且较高风险时观察，沿用 `hold` 状态。其他情况持有。
+
+收盘基准复用最近 100 个调度运行中的封存报告。常规收盘时点按美东或香港当地 16:00 计算。请求和标的观测均须已到收盘，快照在既有新鲜度窗口内，前后状态一致并明确收盘，权限、证券状态及交易日历有效。以封存日历的下一个交易日标记 `closing_baseline_for`。没有合格快照、提前收盘无法确认或跨年日历缺失时只跳过变化行。
+
+同账户、同 lot、持仓经济字段和数据源均一致时，若由常规变为较高风险，买回总成本下降、绝对 Delta 增大、虚值距离缩小且本次建议平仓，简报追加一行 ⚠️。按实际保留的展示块在投递记录中记下 lot，后续同交易日仅省略该变化行。变化本身不触发通知。
+
+### 显式回退 v3
+
+`remaining_yield_capture.v3` 要求以下经济条件全部成立。
 
 1. 持仓为有效的 short Put 或 short Call。
 2. 期权仍为 OTM：Put 要求 `spot > strike`，Call 要求 `spot < strike`。
@@ -66,9 +85,9 @@ remaining_max_annualized_return
 - 同一份封存行情中的 spot、bid 和 ask；
 - Futu 开仓与平仓手续费估算及它们的 fee basis。
 
-输出 `close` 还需同一份封存行情中的有效 Delta，或已封存且完整的市场交易日日历能够证实剩余可交易日超过 3 个。低 Delta 的临期持有结论则同时需要有效 Delta 和日历；无法排除该例外时为 `not_evaluable`。
+v4 要求同一份封存行情中的有效 Delta。v3 也允许用完整日历证实剩余可交易日超过 3 个来排除临期例外。低 Delta 的临期持有结论则同时需要有效 Delta 和日历；无法排除该例外时为 `not_evaluable`。
 
-任一必需证据缺失、非法、不一致，或封存行情 receipt/payload 校验失败，都必须 fail closed。算术结果也必须有限；新版本 `close` 缺少有效资金分母、剩余最高年化或净兑现比例时，读取与提醒都 fail closed。
+任一必需证据缺失、非法、不一致，或封存行情 receipt/payload 校验失败，都必须 fail closed。算术结果也必须有限；`close` 缺少有效资金分母、相应版本的剩余指标或净兑现比例时，读取与提醒都 fail closed。
 
 ## 生命周期
 
@@ -181,7 +200,7 @@ partial 的零候选结果也不表示完整排除了所有目标。
 - 账本选择：`symbols`、`lot_ids`、`contracts`（symbol/option_type/expiration/strike）可选，提供多类选择时取交集；全部省略则选择该账户及配置券商的 open short Put/Call，最多 100 笔。账本缺失或不可信不当作空持仓。
 - 临时输入：`positions` 列表最多 100 笔，每笔必需 input_id、input_as_of_utc、symbol、option_type、expiration、strike；可提供 contracts_open、multiplier、currency、premium、opened_at。缺少数量、成本或费用等证据仍显示已知诊断，不产生支持不足的结论。账户/券商绑定到请求配置；不接受 lot_id/record_id，不写 ledger。
 
-人工 CLI 默认展示合约、原数据时间、评估模式、净兑现比例、剩余最高年化、资金分母、结论及原因；缺失指标显示不可用。追加 `--format json` 保留原业务 JSON 对象，`om tools run --tool position_advice_evaluate --input-file <JSON>`（兼容 `om-agent run`）保留工具 envelope。`success`、`partial`、合法空行、`disabled` 和 `unavailable` 都是完成请求，退出 0；输入或执行错误退出 2。部分与不可评估不会转换为合法空结果。历史参考单列历史结论；hold 仅说明现有策略未触发平仓条件。
+人工 CLI 默认展示合约、原数据时间、评估模式、净兑现比例、剩余年化或 CC 解锁成本率、资金分母、结论及原因；缺失指标显示不可用。追加 `--format json` 保留原业务 JSON 对象，`om tools run --tool position_advice_evaluate --input-file <JSON>`（兼容 `om-agent run`）保留工具 envelope。`success`、`partial`、合法空行、`disabled` 和 `unavailable` 都是完成请求，退出 0；输入或执行错误退出 2。部分与不可评估不会转换为合法空结果。历史参考单列历史结论；hold 仅说明现有策略未触发平仓条件。
 
 多个标的使用已配置且唯一的行情路由；非 watchlist 标的只在可解析到唯一有效路由时评估。行情链发现可能返回额外合约，但只评估所选持仓，不运行开仓候选策略。每次主动请求使用独立目录：`output_shared/position_advice_requests/<request_id>/`，其内部保留 `output_runs/<request_id>/required_data` 与封存报告；不会覆盖调度 latest。主动入口不发送通知，不更新 Daily Brief。显式选择的 runtime root 优先；没有选择实例时，使用所加载配置的父目录，账本、质量门禁和请求报告保持同一实例范围。
 

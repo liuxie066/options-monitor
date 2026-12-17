@@ -7,7 +7,10 @@ from typing import Any
 from domain.domain.option_position_identity import normalize_account
 
 
+DEFAULT_CLOSE_POLICY = "v4"
 STRICT_CLOSE_POLICY_VERSION = "remaining_yield_capture.v3"
+V4_CLOSE_POLICY_VERSION = "remaining_yield_capture.v4"
+CLOSE_POLICY_VERSIONS = {"v3": STRICT_CLOSE_POLICY_VERSION, "v4": V4_CLOSE_POLICY_VERSION}
 STRICT_MIN_NET_CAPTURE_RATIO = 0.80
 STRICT_MAX_REMAINING_ANNUALIZED_RETURN = 0.10
 EXPIRY_HOLD_MAX_TRADING_SESSIONS = 3
@@ -73,6 +76,7 @@ class CloseAdviceInput:
     input_source: str = "ledger"
     input_id: str | None = None
     input_as_of_utc: str | None = None
+    policy_version: str = DEFAULT_CLOSE_POLICY
 
 
 @dataclass(frozen=True)
@@ -104,6 +108,7 @@ class UserProvidedCloseAdviceInput:
     input_source: str = "user_provided"
     input_id: str | None = None
     input_as_of_utc: str | None = None
+    policy_version: str = DEFAULT_CLOSE_POLICY
 
 
 class PositionAdviceUnavailableError(RuntimeError):
@@ -179,13 +184,28 @@ def sort_advice_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
 def has_complete_close_metrics(row: dict[str, Any]) -> bool:
     basis = safe_float(row.get("capital_basis"))
-    annualized = safe_float(row.get("remaining_max_annualized_return"))
+    metric = "remaining_max_annualized_return"
+    if row.get("policy_version") == V4_CLOSE_POLICY_VERSION:
+        if row.get("option_type") not in ("put", "call"):
+            return False
+        if row["option_type"] == "call":
+            metric = "unlock_cost_rate"
+        delta = safe_float(row.get("delta"))
+        if (delta is None or abs(delta) > 1 or (safe_int(row.get("dte")) or 0) <= 0
+                or (safe_float(row.get("ask")) or 0) <= 0
+                or (safe_float(row.get("strike")) or 0) <= 0
+                or safe_float(row.get("otm_distance")) is None
+                or safe_float(row.get("estimated_pnl_if_close_net")) is None
+                or (safe_float(row.get("all_in_close_cost")) or 0) <= 0
+                or row.get("currency") not in ("USD", "HKD")):
+            return False
+    rate = safe_float(row.get(metric))
     capture = safe_float(row.get("net_capture_ratio"))
     return (
         basis is not None
         and basis > 0
-        and annualized is not None
-        and annualized >= 0
+        and rate is not None
+        and rate >= 0
         and capture is not None
     )
 
@@ -200,7 +220,7 @@ def select_close_advice_notification_rows(
     for row in sort_advice_rows(rows):
         if "assessment_mode" in row and row["assessment_mode"] != "current":
             continue
-        if str(row.get("policy_version") or "").strip() != STRICT_CLOSE_POLICY_VERSION:
+        if str(row.get("policy_version") or "").strip() not in CLOSE_POLICY_VERSIONS.values():
             continue
         if str(row.get("evaluation_status") or "").strip().lower() != "priced":
             continue

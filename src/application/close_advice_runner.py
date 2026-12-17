@@ -22,7 +22,9 @@ from domain.domain.close_advice import (
     CloseAdviceInput,
     DECISION_EVIDENCE_NOT_EVALUABLE,
     RECOMMENDATION_NOT_EVALUABLE,
-    STRICT_CLOSE_POLICY_VERSION,
+    CLOSE_POLICY_VERSIONS,
+    DEFAULT_CLOSE_POLICY,
+    V4_CLOSE_POLICY_VERSION,
     safe_float,
     safe_int,
     select_close_advice_notification_rows,
@@ -64,6 +66,7 @@ from src.application.close_advice_required_data import (
     resolve_bound_close_advice_required_data_plan_snapshot,
 )
 from src.application.position_advice_inputs import advice_position_key, position_economics_sha256, aware_time
+from src.application.close_advice_display import v4_close_lines
 from src.application.position_advice_evidence import current_position_advice_evidence, QUOTE_RIGHTS_FIELDS
 from src.application.position_advice_plugin import evaluate_close_advice, position_advice_plugin_status, require_position_advice_plugin, PositionAdviceUnavailableError
 from src.application.source_receipts import sha256_bytes
@@ -154,6 +157,10 @@ OUTPUT_COLUMNS = [
     "net_capture_ratio",
     "capital_basis",
     "remaining_max_annualized_return",
+    "unlock_cost_rate",
+    "otm_distance",
+    "v4_risk_level",
+    "closing_baseline_for",
     "opening_gross_credit",
     "estimated_open_fee",
     "opening_net_credit",
@@ -708,6 +715,7 @@ def _position_to_input(
     *,
     business_date: date,
     calendar_evidence: Mapping[str, Any] | None = None,
+    policy_version: str = DEFAULT_CLOSE_POLICY,
 ) -> tuple[CloseAdviceInput, list[str]]:
     expiration = _position_expiration(pos)
     mid, quote_flags = _mid_from_quote(quote)
@@ -719,6 +727,7 @@ def _position_to_input(
     )
     return (
         CloseAdviceInput(
+            policy_version=policy_version,
             account=normalize_account(pos.get("account")),
             position_lot_id=str(pos.get("lot_id") or pos.get("record_id") or "").strip() or None,
             input_source=str(pos.get("input_source") or "ledger"),
@@ -759,6 +768,8 @@ def _evaluate_position_close_advice(
 ) -> dict[str, Any]:
     del quote
     row = evaluate_close_advice(inp)
+    if row["policy_version"] != CLOSE_POLICY_VERSIONS[inp.policy_version]:
+        raise PositionAdviceUnavailableError("Installed Position Advice plugin lacks the selected policy")
     row.update(
         {
             "broker": normalize_broker(pos.get("broker")),
@@ -767,7 +778,7 @@ def _evaluate_position_close_advice(
             "strategy_family": (
                 "sell_put" if inp.option_type == "put" else "covered_call"
             ),
-            "strategy_profile": STRICT_CLOSE_POLICY_VERSION,
+            "strategy_profile": row["policy_version"],
         }
     )
     return row
@@ -818,12 +829,11 @@ def _lifecycle_not_evaluable_row(
         "data_quality_flags": flags[lifecycle_state],
         "currency": str(inp.currency or "").strip().upper() or None,
         "spot": safe_float(inp.spot),
-        "policy_version": STRICT_CLOSE_POLICY_VERSION,
+        "policy_version": CLOSE_POLICY_VERSIONS[(config.get("close_advice") or {}).get("policy_version", DEFAULT_CLOSE_POLICY)],
         "recommendation_state": RECOMMENDATION_NOT_EVALUABLE,
         "decision_basis": flags[lifecycle_state],
         "decision_evidence_status": DECISION_EVIDENCE_NOT_EVALUABLE,
     }
-    del config
     row.update(
         {
             "broker": normalize_broker(pos.get("broker")),
@@ -832,7 +842,7 @@ def _lifecycle_not_evaluable_row(
             "strategy_family": (
                 "sell_put" if inp.option_type == "put" else "covered_call"
             ),
-            "strategy_profile": STRICT_CLOSE_POLICY_VERSION,
+            "strategy_profile": row["policy_version"],
         }
     )
     return row
@@ -900,6 +910,9 @@ def render_markdown(rows: list[dict[str, Any]], *, max_items: int) -> str:
             lines.append("")
         lines.append(f"### [{acct}] 提前止盈提醒")
         for row in acct_rows:
+            if row.get("policy_version") == V4_CLOSE_POLICY_VERSION:
+                lines.extend(v4_close_lines(row))
+                continue
             opt = "Put" if str(row.get("option_type")) == "put" else "Call"
             exp = row.get("expiration") or "-"
             strike = _num(row.get("strike"))
@@ -1883,6 +1896,7 @@ def run_close_advice(
             quote,
             business_date=as_of_market_day,
             calendar_evidence=calendar_evidence,
+            policy_version=advice_cfg.get("policy_version", DEFAULT_CLOSE_POLICY),
         )
         if effective_stop_profit:
             row = _evaluate_position_close_advice(
@@ -1929,6 +1943,7 @@ def run_close_advice(
             },
             market=market, now_utc=decision_now,
         )
+        closing_snapshot = observation.pop("closing_snapshot", False)
         row.update(observation)
         row["market_data_provider"] = frozen_plan.get("market_data_provider", "opend")
         if observation_flags:
@@ -1959,6 +1974,12 @@ def run_close_advice(
             )
         issue_reason = str(frozen_plan_reasons.get(lot_id) or coverage_reasons.get(key) or "").strip()
         row = _with_extra_flags(row, _quote_observability_flags(key, quote, {key: issue_reason}))
+        if (closing_snapshot and snapshot_aligned and not issue_reason
+                and row.get("input_source") == "ledger" and row.get("v4_risk_level")
+                and calendar_evidence.get("trading_calendar_status") == "ok"):
+            days = json.loads(calendar_evidence["trading_calendar_dates"])
+            if len(days) > 1 and days[0] == as_of_market_day.isoformat():
+                row["closing_baseline_for"] = days[1]
         if issue_reason.startswith("required_data_") or issue_reason == "close_advice_plan_unavailable":
             row = _mark_not_evaluable(
                 row,

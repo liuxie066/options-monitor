@@ -88,9 +88,10 @@ runtime:
 - 旧 `trade_intake.holdings_sync.enabled` 只保留一个版本的迁移读取，旧队列、重试、
   超时和状态目录参数不再生效；
 - account label 在 trim + lowercase 后必须唯一；账户隔离、ledger scope 和报告归属都依赖该标识；
-- `close_advice` 只保留 `enabled`、`quote_source` 和 `max_items_per_account`
-  运行配置。安装 `om-position-advice-plugin` 后仍需 enabled 才生效；止盈公式与门槛在 `remaining_yield_capture.v3` 中固定，
-  不提供可调的策略键；
+- 安装持仓建议插件并启用 `close_advice.enabled` 后，CSP 和 CC 每次只运行一个止盈版本。
+  新旧配置省略 `policy_version` 时均使用 `v4`。YAML 写在 `features.close_advice.policy_version`，
+  运行配置对应 `close_advice.policy_version`。显式设为 `v3` 可回退，历史报告保留封存时的版本和结论。
+  `quote_source` 和 `max_items_per_account` 的含义不变。初始阈值见[止盈契约](docs/CLOSE_ADVICE_CONTRACT.md)。
 - 旧 `notify_levels`、`max_spread_ratio`、`strong_remaining_annualized_max`、
   `medium_remaining_annualized_max` 和 `quote_max_age_sec` 不再影响决策，
   验证器只输出迁移警告；
