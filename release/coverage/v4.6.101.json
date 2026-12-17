@@ -1,0 +1,78 @@
+{
+  "schema_version": "release_delta_coverage.v2",
+  "target_version": "4.6.101",
+  "base": {
+    "tag": "v4.6.100",
+    "commit": "e04fa7642c943b348da0bc91a112bbf19d00418a"
+  },
+  "reviewed_head": "7d0803c1bc66f3ad9e0573f560f59601e141f896",
+  "commits": [
+    {
+      "sha": "989e90972d4f981af269faf990ee073084911527",
+      "subject": "feat(close-advice): default CSP and CC to v4 with daily risk changes"
+    },
+    {
+      "sha": "85d46ae8da19ccb99fe6aa19191d214683d27a8a",
+      "subject": "test(close-advice): verify v4 in generated starter config"
+    },
+    {
+      "sha": "e9a6c888cc2d1013fc715dd2ea9c1feda5700d10",
+      "subject": "test(close-advice): supply delta for refreshed quotes under v4"
+    },
+    {
+      "sha": "7d0803c1bc66f3ad9e0573f560f59601e141f896",
+      "subject": "Merge pull request #1487 from liuxie066/feat/close-advice-v4"
+    }
+  ],
+  "release_notes": [
+    {
+      "category": "Improvements",
+      "text": "CSP 和 CC 的虚值盈利止盈建议默认使用 V4。按卖一价（Ask）和手续费计算净兑现，达到 80% 后结合风险判断，CSP 显示剩余年化，CC 显示解锁成本率。旧配置未指定版本时自动使用 V4，设置 `close_advice.policy_version: v3` 可切回 V3。",
+      "commits": [
+        "989e90972d4f981af269faf990ee073084911527",
+        "85d46ae8da19ccb99fe6aa19191d214683d27a8a",
+        "e9a6c888cc2d1013fc715dd2ea9c1feda5700d10",
+        "7d0803c1bc66f3ad9e0573f560f59601e141f896"
+      ]
+    },
+    {
+      "category": "Improvements",
+      "text": "简报和卡片统一显示可锁定收益和买回成本。满足平仓条件且相对上一交易日有效收盘快照风险恶化时，同一持仓每天最多追加一次变化提示。",
+      "commits": [
+        "989e90972d4f981af269faf990ee073084911527",
+        "7d0803c1bc66f3ad9e0573f560f59601e141f896"
+      ]
+    }
+  ],
+  "no_release_note": [],
+  "design_evidence": [
+    {
+      "commit": "989e90972d4f981af269faf990ee073084911527",
+      "references": [
+        "docs/CLOSE_ADVICE_CONTRACT.md",
+        "https://github.com/liuxie066/options-monitor/pull/1487"
+      ]
+    },
+    {
+      "commit": "85d46ae8da19ccb99fe6aa19191d214683d27a8a",
+      "references": [
+        "docs/CLOSE_ADVICE_CONTRACT.md",
+        "https://github.com/liuxie066/options-monitor/pull/1487"
+      ]
+    },
+    {
+      "commit": "e9a6c888cc2d1013fc715dd2ea9c1feda5700d10",
+      "references": [
+        "docs/CLOSE_ADVICE_CONTRACT.md",
+        "https://github.com/liuxie066/options-monitor/pull/1487"
+      ]
+    },
+    {
+      "commit": "7d0803c1bc66f3ad9e0573f560f59601e141f896",
+      "references": [
+        "docs/CLOSE_ADVICE_CONTRACT.md",
+        "https://github.com/liuxie066/options-monitor/pull/1487"
+      ]
+    }
+  ]
+}
