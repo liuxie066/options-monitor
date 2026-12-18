@@ -637,6 +637,34 @@ def test_wheel_candidate_uses_batch_cost_floor_and_lifecycle_pnl() -> None:
     assert below_cost["wheel_candidate_status"] == "rejected"
     assert "wheel_call_strike_below_cost_floor" in below_cost["reason_codes"]
     assert negative_delta["wheel_candidate_status"] == "accepted"
+    low = evaluate_wheel_call_candidate(
+        {**batch, "symbol": "NVDA"}, {**candidate, "delta": .24}, policy, fee_fact, 1,
+    )
+    assert low["reason_codes"] == ["wheel_call_abs_delta_below_min"]
+    hk = evaluate_wheel_call_candidate(
+        {**batch, "symbol": "0700.HK", "currency": "HKD"},
+        {**candidate, "symbol": "0700.HK", "currency": "HKD", "strike": 100.2, "delta": .12},
+        policy, fee_fact, 1,
+    )
+    assert hk["reason_codes"] == ["wheel_call_strike_below_cost_floor"]
+
+
+@pytest.mark.parametrize(("delta", "reason"), [
+    (0.0, None), (0.01, None), (-0.2499, None), (0.25, None), (0.35, None),
+    (0.3501, "wheel_call_abs_delta_above_max"), (-0.3501, "wheel_call_abs_delta_above_max"),
+    (None, "delta_unavailable"), (True, "delta_unavailable"), ("bad", "delta_unavailable"),
+    (float("nan"), "delta_unavailable"), (float("inf"), "delta_unavailable"),
+])
+def test_hk_wheel_call_ignores_only_delta_floor(delta, reason):
+    batch = {"symbol": "0700.HK", "currency": "HKD", "shares_remaining": 100,
+             "remaining_stock_cost_basis": 10_000, "realized_sell_put_net_pnl": 0,
+             "realized_prior_call_net_pnl": 0, "realized_prior_stock_sale_net_pnl": 0}
+    candidate = {"currency": "HKD", "strike": 102, "spot": 99, "delta": delta,
+                 "multiplier": 100, "net_income": 190}
+    fee = {"basis": "estimated", "amount": 15}
+    result = evaluate_wheel_call_candidate(batch, candidate, {}, fee, 1)
+    assert result["accepted"] is (reason is None)
+    assert result["reason_codes"] == ([] if reason is None else [reason])
 
 
 def test_wheel_candidate_rank_uses_lifecycle_pnl_before_covered_call_ties() -> None:
@@ -864,6 +892,10 @@ def test_wheel_put_candidate_enforces_principal_spot_and_abs_delta() -> None:
     above_spot = evaluate_wheel_put_candidate(branch, {**candidate, "strike": 101}, policy, fee_fact, 1)
 
     assert accepted["accepted"] is True
+    low = evaluate_wheel_put_candidate(
+        {**branch, "symbol": "NVDA"}, {**candidate, "delta": -.24}, policy, fee_fact, 1,
+    )
+    assert low["reason_codes"] == ["wheel_put_abs_delta_below_min"]
     assert accepted["projected_assignment_total"] == 9_910
     assert accepted["replenishment_cash_remainder"] == 280
     assert accepted["cash_reservation_amount"] == 9_900

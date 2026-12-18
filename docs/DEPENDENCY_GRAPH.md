@@ -13,7 +13,7 @@ Limitations: this captures Python import edges only. It does not see dynamic imp
 ## Summary
 
 - Python files scanned: 1680 (`src`: 668, `domain`: 115, `scripts`: 38, `tests`: 859)
-- Internal import edges: 15079 total, 4948 production/script edges excluding tests
+- Internal import edges: 15081 total, 4949 production/script edges excluding tests
 - Parse errors: 0
 - Boundary guard status: **PASS**
 - Production module cycles: 0
@@ -49,7 +49,7 @@ flowchart LR
   scripts -->|2| tests
   src -->|1| application
   storage -->|1| domain
-  tests -->|7450| application
+  tests -->|7451| application
   tests -->|997| domain
   tests -->|2| domain_services
   tests -->|536| infrastructure
@@ -85,7 +85,7 @@ flowchart LR
 
 | from | to | imports |
 |---|---|---|
-| tests | application | 7450 |
+| tests | application | 7451 |
 | tests | domain | 997 |
 | tests | interfaces | 563 |
 | tests | infrastructure | 536 |
@@ -186,7 +186,7 @@ Package-level cycles are expected to be noisier because many flat `src.applicati
 | module | incoming imports |
 |---|---|
 | src.application.agent_tool_contracts | 153 |
-| domain.domain.symbol_identity | 109 |
+| domain.domain.symbol_identity | 110 |
 | src.application.ledger.api | 107 |
 | src.application.payload_helpers | 99 |
 | domain.domain.trade_contract_identity | 88 |

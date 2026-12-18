@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Any, Mapping
 
 from domain.domain.engine.candidate_engine import build_candidate_rank_key
+from domain.domain.symbol_identity import is_hk_symbol
 
 from ._common import _finite_float, _wheel_abs_delta_bounds
 from .events import _positive_int
@@ -28,7 +29,10 @@ def evaluate_wheel_call_candidate(
         contract_count = 0
         unavailable.append("contracts_unavailable")
     multiplier = _finite_float(result.get("multiplier"))
+    hk = is_hk_symbol(batch.get("symbol"))
     delta = _finite_float(result.get("delta"))
+    if hk and result.get("delta_reason_code"):
+        delta = None
     strike = _finite_float(result.get("strike"))
     spot = _finite_float(result.get("spot"))
     net_premium_per_contract = _finite_float(
@@ -95,7 +99,7 @@ def evaluate_wheel_call_candidate(
     if covered_shares <= 0 or covered_shares > int(shares_remaining):
         reasons.append("wheel_batch_capacity_insufficient")
     absolute_delta = abs(delta)
-    if absolute_delta < min_abs_delta:
+    if not hk and absolute_delta < min_abs_delta:
         reasons.append("wheel_call_abs_delta_below_min")
     if absolute_delta > max_abs_delta:
         reasons.append("wheel_call_abs_delta_above_max")
@@ -170,7 +174,10 @@ def evaluate_wheel_put_candidate(
         contract_count = 0
         unavailable.append("contracts_unavailable")
     multiplier = _finite_float(result.get("multiplier"))
+    hk = is_hk_symbol(branch.get("symbol"))
     delta = _finite_float(result.get("delta"))
+    if hk and result.get("delta_reason_code"):
+        delta = None
     strike = _finite_float(result.get("strike"))
     spot = _finite_float(result.get("spot"))
     net_premium_per_contract = _finite_float(
@@ -262,7 +269,7 @@ def evaluate_wheel_put_candidate(
         }
 
     absolute_delta = abs(delta)
-    if absolute_delta < min_abs_delta:
+    if not hk and absolute_delta < min_abs_delta:
         reasons.append("wheel_put_abs_delta_below_min")
     if absolute_delta > max_abs_delta:
         reasons.append("wheel_put_abs_delta_above_max")
