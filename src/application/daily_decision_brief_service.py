@@ -2104,6 +2104,10 @@ def _position_view(
     parsed_alerts = parse_position_risk_alerts(row.get("risk_alerts_json") or row.get("risk_alerts"))
     if parsed_alerts:
         out["risk_alerts"] = parsed_alerts
+        if row.get("spot") is not None:
+            out["spot"] = _json_safe(row["spot"])
+        if row.get("account"):
+            out["account"] = _text(row["account"])
         out["highest_risk_alert_severity"] = highest_severity_from_row(row)
     out["metrics"] = {
         key: _json_safe(row.get(key))
