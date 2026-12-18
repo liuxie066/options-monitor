@@ -23,6 +23,7 @@ from src.application.wheel.capacity import (
     revalidate_selected_wheel_put_candidate,
     revalidate_selected_wheel_put_candidate_from_rows,
 )
+from src.application.wheel.config import resolve_wheel_config
 from src.application.wheel.scanning import run_wheel_put_scan
 from src.application.wheel.candidate_snapshot import (
     WheelCandidateSnapshotError,
@@ -695,6 +696,35 @@ def test_wheel_call_currency_guard_reaches_final_capacity(
         assert all(scope["status"] == "unavailable" for scope in scan["scope_results"])
 
 
+@pytest.mark.parametrize(("delta", "reason"), [
+    (0.12, None), (0.12, "delta_source_unverified"), (-0.12, "delta_sign_invalid"),
+])
+def test_hk_wheel_call_scan_with_legacy_floor(delta, reason):
+    model = _read_model()
+    symbol = "0700.HK"
+    model["batches"][0].update(symbol=symbol, currency="HKD", wheel_branch_id="stock-1")
+    stock = model["assigned_stock_projection"]["_all_assigned_stock_lots"][0]
+    stock.update(symbol=symbol, currency="HKD", remaining_stock_cost_basis=10_010)
+    policy = resolve_wheel_config(
+        {"wheel": {"call": {"min_abs_delta": 0.30}}}, "lx", market="hk",
+    )
+    assert policy["call"]["min_abs_delta"] == 0.30
+    row = phase2_opening_row(_call_row(
+        symbol=symbol, currency="HKD", contract_symbol="0700.HK-CALL-110",
+        delta=delta, delta_reason_code=reason,
+    ))
+    scan = run_wheel_call_scan(
+        model, policy, {"frames": {symbol: pd.DataFrame([row])}}, {},
+        {"exchange_rate_converter": _converter()}, decision_time_ms=int(AS_OF.timestamp() * 1000),
+    )
+    if reason:
+        assert not scan["capacity_claims"]
+        assert scan["scope_results"][0]["reason_code"] == "wheel_candidate_data_unavailable"
+    else:
+        assert len(scan["capacity_claims"]) == 1
+        assert scan["raw_candidates"]["stock-1"][0]["delta"] == delta
+
+
 def test_wheel_scan_reuses_frozen_call_universe_and_builds_one_claim(tmp_path: Path) -> None:
     row = phase2_opening_row(_call_row())
     result = _scan_call_rows(_read_model(), [row])
@@ -1209,6 +1239,41 @@ def test_partial_capacity_grant_recomputes_final_candidate_economics() -> None:
     assert final["candidate_covered_shares"] == 100
     assert final["estimated_stock_exit_fees"] == 10
     assert final["candidate_call_net_premium"] * 2 == raw["candidate_call_net_premium"]
+
+
+@pytest.mark.parametrize(("delta", "reason", "anchor", "expected"), [
+    (-0.12, None, 9_910, "candidates_found"),
+    (0.0, None, 9_910, "candidates_found"),
+    (-0.25, None, 9_910, "candidates_found"),
+    (-0.35, None, 9_910, "candidates_found"),
+    (-0.3501, None, 9_910, "no_candidate"),
+    (-0.12, None, 9_909, "no_candidate"),
+    (-0.12, "delta_source_unverified", 9_910, "wheel_candidate_data_unavailable"),
+    (0.12, "delta_sign_invalid", 9_910, "wheel_candidate_data_unavailable"),
+    (None, None, 9_910, "wheel_candidate_data_unavailable"),
+    (float("inf"), None, 9_910, "wheel_candidate_data_unavailable"),
+])
+def test_hk_wheel_put_scan_keeps_delta_cap_and_assignment_cost(delta, reason, anchor, expected):
+    symbol = "0700.HK"
+    model = _eligibility_model("put", symbol=symbol, currency="HKD", principal_anchor=anchor)
+    policy = resolve_wheel_config({"wheel": {"put": {"min_abs_delta": 0.30}}}, "lx", market="hk")
+    assert policy["put"]["min_abs_delta"] == 0.30
+    row = phase2_opening_row(_call_row(
+        symbol=symbol, currency="HKD", option_type="put", contract_symbol="0700.HK-PUT-99",
+        strike=99, delta=delta, delta_reason_code=reason,
+    ))
+    scan = run_wheel_put_scan(
+        model, policy, {"frames": {symbol: pd.DataFrame([row])}},
+        {"exchange_rate_converter": _converter(),
+         "stock_assignment_fee_fact_fn": lambda *_: {"basis": "estimated", "amount": 10}},
+        decision_time_ms=int(AS_OF.timestamp() * 1000),
+    )
+    assert scan["scope_results"][0]["reason_code"] == expected
+    assert len(scan["capacity_claims"]) == int(expected == "candidates_found")
+    if expected == "candidates_found":
+        candidate = scan["raw_candidates"]["stock-1"][0]
+        assert candidate["projected_assignment_total"] == 9_910
+        assert candidate["cash_reservation_amount"] == 9_900
 
 
 def test_wheel_put_scan_and_account_cash_grant_are_direction_aware(tmp_path: Path) -> None:

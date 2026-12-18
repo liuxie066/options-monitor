@@ -750,8 +750,8 @@ scheduler 和通知通道。不得新增平行排序器、账本、投影表、b
 
 ## 13. 双向 Wheel 实现合同
 
-本节的产品输入和验收唯一真源是 `codex/om-wheel-prd.md`，包括 S1～S5、A01～A16 和第 8 节
-批准依据。本节确定当前实现边界、owner、数据流和迁移方式，不修改该产品合同。实现完成不授权
+除港股 Wheel Call 和 Put 取消绝对 Delta 下限（包括 A08 的 0.24 用例）外，本节的产品输入和验收依据是 `codex/om-wheel-prd.md`，包括 S1～S5、A01～A16 和第 8 节
+批准依据。本节确定当前实现边界、owner、数据流和迁移方式。实现完成不授权
 commit、push、merge、发布、部署、运行时配置修改、生产数据写入或 broker 操作。
 
 ### 13.1 目标、成功信号与非目标
@@ -766,7 +766,7 @@ OM 完成，实际下单继续由用户完成。
 1. 四种入口和转换严格符合 `codex/om-wheel-prd.md` §3.1；普通策略入口自动启动，Wheel 内部
    指派必须等待用户决定。
 2. 部分指派按实际数量拆出独立分支，原分支未转换余量继续原方向，不复制本金、收益或容量。
-3. Wheel CC 和 Wheel CSP 均执行 `0.25 <= abs(delta) <= 0.35`，本金底线无交集时等待，不放宽。
+3. 港股 Wheel Call 和 Put 要求 Delta 有限且无行情源无效标记，默认 `abs(delta) <= 0.35`，美股 Wheel Call 和 Put 默认执行 `0.25 <= abs(delta) <= 0.35`，本金底线无交集时等待，不放宽。
 4. CSP 的历史卖出净收入只决定价格预算；当前可用现金仍由既有物理账户容量决定。
 5. 唯一有效意图才自动归属；无匹配、多匹配、事实缺失或冲突均不猜测，真实仓位仍计入占用。
 6. 启用前普通指派不补建；重复事件、重复决定和终态重放不重复启动或复活分支。
@@ -788,7 +788,7 @@ OM 完成，实际下单继续由用户完成。
 - 当前 `wheel_trade_companions` 已在 trade writer 同一事务中追加 Wheel 事件并校验投影，具有
   event ID 与 payload hash 幂等基础；新设计继续使用该原子边界。
 - 当前扫描、候选快照、Daily Brief 和公开写入口只理解 Wheel Call；配置是单层 `wheel` policy，
-  当时的平铺 Delta 键 `min_delta=0.30` 已退役；当前 Call 只读取 `wheel.call.min_abs_delta`，默认 `0.25`。
+  当时的平铺 Delta 键 `min_delta=0.30` 已退役；美股 Call 下限读取 `wheel.call.min_abs_delta`，默认 `0.25`，港股 Call 不执行下限。
 - 已有 Call coverage、普通 CSP 现金容量、assignment stock settlement cash facts、实际费用和
   assigned-stock 成本投影可复用，但当前没有 Wheel Put intent 现金预留或多分支现金 grant。
 - 当前只保存运行时 enabled 布尔值，没有可用于迟到事件判断的账户级持久化启用时间。
@@ -967,7 +967,7 @@ Wheel policy 演进为市场级独立 `wheel.call` 和 `wheel.put` 子配置。�
 IV/RV 和 `min_abs_delta` / `max_abs_delta`；初始 Delta 均为 `0.25` / `0.35`。解析优先级固定为：嵌套 v2
 显式值覆盖 Wheel 自有 defaults；legacy 平铺字段只迁移 Call 的公共字段，已废弃的 `min_delta` 不得覆盖
 新的绝对 Delta 区间。Put 初始 defaults 在代码中从 canonical CSP defaults 复制一次，此后不得在运行时
-联动普通 CSP；现有 Call 从下一次有效扫描起同样强制使用 `0.25 <= abs(delta) <= 0.35`。配置构建、
+联动普通 CSP；港股 Call 和 Put 保留下限配置的校验及哈希兼容性，评估时检查 Delta 有效性及绝对值上限。配置构建、
 resolved policy 和真实 scan 必须由同一组测试串联验证。
 
 自动 child 的唯一启停真源是 SQLite 中最小的 market/account-scoped `wheel_activation_windows`，每行
