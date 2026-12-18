@@ -13,7 +13,7 @@ Limitations: this captures Python import edges only. It does not see dynamic imp
 ## Summary
 
 - Python files scanned: 1680 (`src`: 668, `domain`: 115, `scripts`: 38, `tests`: 859)
-- Internal import edges: 15081 total, 4949 production/script edges excluding tests
+- Internal import edges: 15084 total, 4950 production/script edges excluding tests
 - Parse errors: 0
 - Boundary guard status: **PASS**
 - Production module cycles: 0
@@ -31,7 +31,7 @@ flowchart LR
   domain_services["domain.services"]
   domain["domain.domain"]
   storage["domain.storage"]
-  application -->|913| domain
+  application -->|914| domain
   application -->|4| domain_services
   application -->|240| infrastructure
   application -->|67| storage
@@ -49,7 +49,7 @@ flowchart LR
   scripts -->|2| tests
   src -->|1| application
   storage -->|1| domain
-  tests -->|7451| application
+  tests -->|7453| application
   tests -->|997| domain
   tests -->|2| domain_services
   tests -->|536| infrastructure
@@ -62,7 +62,7 @@ flowchart LR
 
 | from | to | imports |
 |---|---|---|
-| application | domain | 913 |
+| application | domain | 914 |
 | interfaces | application | 248 |
 | application | infrastructure | 240 |
 | scripts | application | 105 |
@@ -85,7 +85,7 @@ flowchart LR
 
 | from | to | imports |
 |---|---|---|
-| tests | application | 7451 |
+| tests | application | 7453 |
 | tests | domain | 997 |
 | tests | interfaces | 563 |
 | tests | infrastructure | 536 |
@@ -99,7 +99,7 @@ The full compressed Mermaid graph is in [`docs/dependency_graph.mmd`](dependency
 
 | from | to | imports |
 |---|---|---|
-| src.application | domain.domain | 463 |
+| src.application | domain.domain | 464 |
 | src.interfaces | src.application | 202 |
 | src.application.ledger | domain.domain | 198 |
 | src.application | src.infrastructure | 178 |

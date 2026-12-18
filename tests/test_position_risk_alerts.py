@@ -787,3 +787,128 @@ def test_ex_dividend_first_hit_date_window_currency_and_negative_time_value() ->
     assert combo_sev == SEVERITY_WARN
     assert [a.alert_code for a in combo_only] == [ALERT_COMBO_LEG_GUARD]
     assert combo_only[0].details["single_leg_unwind_prohibited"] is True
+
+
+def _futu_position(*, option="put", spot=89.115, dte=0, delta=-0.97):
+    from src.application.daily_decision_brief_service import _position_view
+
+    alerts, severity, _ = evaluate_position_risk_alerts(
+        option_type=option, side="short", lifecycle_state="expiry_day" if not dte else "active",
+        dte=dte, market="US", currency="USD", spot=spot, strike=95, delta=delta,
+    )
+    row = _risk_row("futu", symbol="FUTU", account="lx", option_type=option, position_side="short",
+                    strike=95, expiration="2026-12-18", currency="USD", spot=spot, dte=dte,
+                    risk_alerts_json=serialize_position_risk_alerts(alerts),
+                    highest_risk_alert_severity=severity, risk_alerts=[])
+    return _position_view(row, notification_eligible=False, close_actionable=False)
+
+
+@pytest.mark.parametrize("kind", ["fixed_report", "candidate_alert"])
+def test_futu_expiry_delivery_merges_only_presentation(kind):
+    from src.application.tick_notification_flow import _select_daily_brief_delivery
+
+    position = _futu_position()
+    brief = dict(_risk_brief([position]), market="US", market_trading_date="2026-12-18")
+    original = deepcopy(brief)
+    assert [item["alert_code"] for item in position["risk_alerts"]] == [
+        ALERT_SAME_DAY_EXPIRY, ALERT_DEEP_ITM_PARITY,
+    ]
+    ids = sorted(daily_brief_position_risk_alert_identities(brief))
+    assert len(ids) == 1
+    expected = "🔴 FUTU PUT 95 · 今日到期\n现价 89.115 · 价内 6.19%\n请确认平仓、展期或接货安排。"
+    for card in (False, True):
+        text, envelope, evidence = _select_daily_brief_delivery(
+            brief, kind=kind, identities=ids, diff={}, limits={}, context={}, card=card, open_id="fixture",
+        )
+        assert expected in text.split("\n\n")
+        assert text.count("现价") == 1 and "提前指派" not in text
+        assert evidence == [{"identity": ids[0], "state": "expanded"}]
+        if card:
+            elements = envelope["transport"]["content"]["body"]["elements"]
+            assert [e["content"].replace("**", "") for e in elements if "FUTU" in e["content"]] == [expected]
+            assert envelope["fallback"]["markdown"] == text
+    assert brief == original
+
+
+@pytest.mark.parametrize("option,spot,dte,delta,price,action", [
+    ("put", 89.115, 3, -0.97, "现价 89.115 · 价内 6.19%", "存在提前指派风险，请确认接货资金。"),
+    ("call", 98.50, 3, 0.97, "现价 98.50 · 价内 3.68%", "存在提前指派风险，请确认交割股票。"),
+    ("call", 98.50, 0, 0.97, "现价 98.50 · 价内 3.68%", "请确认平仓、展期或交割股票安排。"),
+    ("put", 89.115, 0, None, "现价 89.115 · 价内 6.19%", "请确认平仓、展期或接货安排。"),
+    ("put", 95, 0, None, "现价 95.00 · 平值", "双向指派"),
+    ("call", 94, 0, None, "现价 94.00 · 价外 1.05%", "双向指派"),
+    ("put", None, 0, None, "当前行情不可用", "请确认平仓、展期或接货安排。"),
+])
+def test_expiry_render_single_and_combined_risks(option, spot, dte, delta, price, action):
+    position = _futu_position(option=option, spot=spot, dte=dte, delta=delta)
+    brief = _risk_brief([position])
+    text = select_daily_brief_notification(brief, delivery_kind="fixed_report")["text"]
+    term = "🟡 FUTU " + option.upper() + " 95 · 剩余 3 天" if dte else "🔴 FUTU " + option.upper() + " 95 · 今日到期"
+    assert f"{term}\n{price}" in text and action in text
+    if dte:
+        assert not daily_brief_position_risk_alert_identities(brief)
+    if spot is None or spot == 95:
+        assert "价内 " not in text and "价外 " not in text
+
+
+def test_expiry_display_preserves_severity_and_other_actions():
+    row = _futu_position(spot=98.5)
+    assert not row.get("risk_alerts")  # No new OTM trigger.
+    row["spot"] = 98.5
+    row["risk_alerts"] = [{"alert_code": "near_expiry", "severity": "warn"}]
+    brief = _risk_brief([row])
+    text = select_daily_brief_notification(brief, delivery_kind="fixed_report")["text"]
+    assert "🟡 FUTU PUT 95 · 今日到期\n现价 98.50 · 价外 3.68%" in text.split("\n\n")
+    row = _futu_position(dte=3)
+    row["risk_alerts"].extend([
+        {"alert_code": "near_expiry", "severity": "warn", "title": "临近到期"},
+        {"alert_code": "in_the_money", "severity": "warn", "title": "普通价内"},
+        {"alert_code": "cash", "severity": "red", "title": "⚠️ 资金不足", "message": "缺口 100 USD"},
+        {"alert_code": ALERT_COMBO_LEG_GUARD, "severity": "warn", "message": "保护腿不可单独平仓"},
+    ])
+    result = select_daily_brief_notification(_risk_brief([row]), delivery_kind="fixed_report")
+    block, = [b for b in result["markdown_blocks"] if "FUTU" in b]
+    assert block.count("🔴") == 1 and "🟡" not in block and "⚠️" not in block
+    assert "临近到期" not in block and "普通价内" not in block
+    assert all(s in block for s in ("提前指派", "资金不足", "缺口 100 USD", "保护腿不可单独平仓"))
+
+
+@pytest.mark.parametrize("change", [
+    {"account": "other"}, {"expiration": "2026-12-25"}, {"strike": 96}, {"option_type": "call"},
+    {"position_side": "long"}, {"contract_symbol": "FUTU1"}, {"expiration": None}, {"strike": None},
+])
+def test_expiry_group_isolation(change):
+    row = _futu_position()
+    second = dict(row, position_lot_id="other", **change)
+    third = dict(row, position_lot_id="same", strike="95.00", strategy_group_id="other-group")
+    result = select_daily_brief_notification(_risk_brief([row, second, third]), delivery_kind="fixed_report")
+    assert result["text"].count("今日到期") == 2
+    assert len(result["display_evidence"]) == 3
+    assert all(e["state"] == "expanded" for e in result["display_evidence"])
+
+
+def test_expiry_split_lots_keep_all_evidence_and_repeat_next_batch():
+    row = _futu_position()
+    expiry, assignment = row["risk_alerts"]
+    rows = [
+        dict(row, risk_alerts=[expiry]),
+        dict(row, position_lot_id="second", risk_alerts=[assignment]),
+    ]
+    brief = _risk_brief(rows)
+    original = deepcopy(brief)
+    for batch in (brief, dict(brief, generated_at_utc="2026-12-04T05:30:00Z")):
+        result = select_daily_brief_notification(batch, delivery_kind="fixed_report")
+        assert result["text"].count("今日到期") == result["text"].count("现价") == 1
+        assert "提前指派" not in result["text"]
+        assert {i for block in result["markdown_blocks"] for i in block.identities} == (
+            daily_brief_position_risk_alert_identities(batch, min_severity="warn")
+        )
+    assert brief == original
+
+
+def test_near_expiry_and_itm_show_one_price_without_inventing_assignment():
+    row = _futu_position(dte=3)
+    row["risk_alerts"] = [{"alert_code": code, "severity": "warn"} for code in ("near_expiry", "in_the_money")]
+    result = select_daily_brief_notification(_risk_brief([row]), delivery_kind="fixed_report")
+    assert "🟡 FUTU PUT 95 · 剩余 3 天\n现价 89.115 · 价内 6.19%" in result["text"].split("\n\n")
+    assert "提前指派" not in result["text"]

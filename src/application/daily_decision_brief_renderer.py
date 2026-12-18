@@ -7,6 +7,9 @@ from domain.domain.daily_decision_brief import (
     daily_brief_position_roll, daily_brief_position_roll_identity, daily_brief_position_roll_is_current,
     daily_brief_roll_notification_identities,
 )
+from domain.domain.position_risk_alerts import (
+    ALERT_DEEP_ITM_PARITY, ALERT_PIN_RISK, ALERT_SAME_DAY_EXPIRY,
+)
 from domain.domain.short_vol_assessment import CANDIDATE_POSITION_SIZING_BASIS
 from domain.domain.close_advice import V4_CLOSE_POLICY_VERSION, has_complete_close_metrics
 from src.application.close_advice_display import v4_close_lines
@@ -3856,6 +3859,59 @@ def _data_as_of_label(brief: Mapping[str, Any], *, context: Mapping[str, Any]) -
     return f"数据截至：{market_label} {market_text} / {user_label} {user_text}"
 
 
+_EXPIRY_RISKS = {ALERT_SAME_DAY_EXPIRY, ALERT_DEEP_ITM_PARITY, ALERT_PIN_RISK,
+                 "near_expiry", "in_the_money"}
+
+
+def _risk_price_line(spot: Decimal | None, strike: Decimal | None, option: str) -> str:
+    if spot is None or spot <= 0:
+        return "当前行情不可用，请核验标的最新价与价内外状态。"
+    price = _decimal_text(spot)
+    if len(price.partition(".")[2]) < 2:
+        price = f"{spot:.2f}"
+    if strike is None or strike <= 0 or option not in {"PUT", "CALL"}:
+        return f"现价 {price}"
+    if spot == strike:
+        return f"现价 {price} · 平值"
+    itm = (spot < strike) if option == "PUT" else (spot > strike)
+    distance = (abs(spot - strike) * 100 / strike).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    return f"现价 {price} · {'价内' if itm else '价外'} {distance}%"
+
+
+def _expiry_risk_lines(items: list[Mapping[str, Any]], *, markdown: bool, distinguish: bool) -> list[str]:
+    first = items[0]
+    codes = {item["alert_code"] for item in items}
+    dte = next((item["dte"] for item in items if item["dte"] is not None), None)
+    today = ALERT_SAME_DAY_EXPIRY in codes or dte == 0
+    term = "今日到期" if today else (
+        f"剩余 {dte} 天" if dte is not None else first["expiry_label"]
+    )
+    badge = "🔴" if first["severity"] == "red" else "🟡"
+    label = first["label"]
+    if distinguish:
+        label += " · " + first["contract_ref"]
+    title = f"{badge} {label} · {term}"
+    lines = [f"**{title}**" if markdown else title]
+    option = first["option"]
+    spots = dict.fromkeys(_decimal(item["spot"]) for item in items if item["spot"] is not None)
+    lines.extend(_risk_price_line(spot, _decimal(first["strike"]), option) for spot in spots or [None])
+    if today and codes.intersection({ALERT_SAME_DAY_EXPIRY, ALERT_DEEP_ITM_PARITY, "in_the_money"}):
+        action = {"PUT": "接货", "CALL": "交割股票"}.get(option, "交割")
+        lines.append(f"请确认平仓、展期或{action}安排。")
+    elif ALERT_DEEP_ITM_PARITY in codes:
+        preparation = {"PUT": "接货资金", "CALL": "交割股票"}.get(option, "交割安排")
+        lines.append(f"存在提前指派风险，请确认{preparation}。")
+    if ALERT_PIN_RISK in codes:
+        lines.append("存在临到期双向指派与盘后跳空风险，建议提前评估平仓或展期。")
+    for item in items:
+        if item["alert_code"] not in _EXPIRY_RISKS:
+            for line in (item["title"], item["message"]):
+                line = line.replace("⚠️", "").strip()
+                if line and line not in lines:
+                    lines.append(line)
+    return lines
+
+
 def _render_position_risk_blocks(
     view: Mapping[str, Any], *, markdown: bool = True, heading_level: int = 2,
 ) -> list[_Block]:
@@ -3874,11 +3930,21 @@ def _render_position_risk_blocks(
     heading = f"{'#' * heading_level} 持仓风险提醒" if markdown else "【持仓风险提醒】"
     blocks = [_Block(heading, "gap")]
     for symbol, contracts in symbols.items():
-        first = next(iter(contracts.values()))[0]
-        badge = "🔴" if first["severity"] == "red" else "🟡"
-        lines = [emphasis(f"{badge} {symbol}")]
+        labels = Counter(items[0]["label"] for items in contracts.values())
+        lines: list[str] = []
         identities: list[str] = []
         for items in contracts.values():
+            if any(item["alert_code"] in _EXPIRY_RISKS for item in items):
+                risk_lines = _expiry_risk_lines(
+                    items, markdown=markdown, distinguish=labels[items[0]["label"]] > 1,
+                )
+                blocks.append(_Block("\n".join(risk_lines), "gap", identities=dict.fromkeys(
+                    item["identity"] for item in items if item.get("identity")
+                )))
+                continue
+            if not lines:
+                badge = "🔴" if items[0]["severity"] == "red" else "🟡"
+                lines.append(emphasis(f"{badge} {symbol}"))
             lines.extend(["", emphasis(items[0]["contract"])])
             alerts: dict[tuple[str, str], list[Mapping[str, Any]]] = {}
             for item in items:
@@ -3893,7 +3959,8 @@ def _render_position_risk_blocks(
                 # to stand in for a different explanation on another lot.
                 lines.extend(dict.fromkeys(item["message"] for item in members if item["message"]))
         # Confirm all member identities only when this entire symbol block fits.
-        blocks.append(_Block("\n".join(lines), "gap", identities=dict.fromkeys(identities)))
+        if lines:
+            blocks.append(_Block("\n".join(lines), "gap", identities=dict.fromkeys(identities)))
     return blocks
 
 
@@ -3901,7 +3968,7 @@ def _collect_position_risk_alert_views(brief: Mapping[str, Any]) -> list[dict[st
     items: list[dict[str, Any]] = []
     account = brief.get("account")
     market = brief.get("market")
-    for row in brief.get("positions") or []:
+    for index, row in enumerate(brief.get("positions") or []):
         if not isinstance(row, Mapping):
             continue
         alerts = row.get("risk_alerts")
@@ -3915,6 +3982,20 @@ def _collect_position_risk_alert_views(brief: Mapping[str, Any]) -> list[dict[st
         strike_value = _decimal(strike)
         strike_text = _decimal_text(strike_value) if strike_value is not None else "行权价未知"
         contract = f"{opt_type or '类型未知'} {strike_text}｜{exp + ' 到期' if exp else '到期日未知'}"
+        owner = str(row.get("account") or account or "").strip()
+        side = _lower(row.get("position_side") or row.get("side"))
+        label = f"{symbol or '未知标的'} {opt_type or '类型未知'} {strike_text}"
+        if owner and owner != account:
+            label = f"{owner} · {label}"
+            contract = f"{owner} · {contract}"
+        metrics = row.get("metrics") if isinstance(row.get("metrics"), Mapping) else {}
+        contract_ref = _upper(row.get("contract_symbol")) or exp or "到期日未知"
+        if side:
+            contract_ref += f" {side.upper()}"
+        complete = owner and symbol and exp and opt_type in {"PUT", "CALL"} and strike_value and strike_value > 0
+        key = (owner, _upper(row.get("market") or market), symbol, opt_type, exp, strike_text,
+               side, _upper(row.get("currency")), _upper(row.get("contract_symbol")),
+               None if complete else index)
         for alert in alerts:
             if not isinstance(alert, Mapping):
                 continue
@@ -3924,6 +4005,12 @@ def _collect_position_risk_alert_views(brief: Mapping[str, Any]) -> list[dict[st
             identity = daily_brief_position_risk_alert_identity(
                 row, account=account, market=market, alert=alert
             )
+            details = alert.get("details") if isinstance(alert.get("details"), Mapping) else {}
+            days = _decimal(row.get("dte", metrics.get("dte", details.get("dte"))))
+            dte = int(days) if days is not None and days >= 0 and days == int(days) else None
+            if dte is None and exp and exp == brief.get("market_trading_date"):
+                dte = 0
+            spot = _decimal(row.get("spot", metrics.get("spot", details.get("spot"))))
             items.append(
                 {
                     "identity": identity,
@@ -3934,10 +4021,14 @@ def _collect_position_risk_alert_views(brief: Mapping[str, Any]) -> list[dict[st
                     "holding": holding,
                     "symbol": symbol or "未知标的",
                     "contract": contract,
-                    "contract_key": tuple(
-                        _decimal_text(value) if isinstance(value, Decimal) else value
-                        for value in (*_holding_contract_key(row), _upper(row.get("contract_symbol")))
-                    ),
+                    "contract_key": key,
+                    "label": label,
+                    "contract_ref": contract_ref,
+                    "expiry_label": f"{exp} 到期" if exp else "到期日未知",
+                    "option": opt_type,
+                    "strike": strike_text,
+                    "spot": _decimal_text(spot) if spot is not None else None,
+                    "dte": dte,
                     "position_lot_id": row.get("position_lot_id"),
                 }
             )
