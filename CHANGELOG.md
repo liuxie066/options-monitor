@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+## 4.6.103 - 2026-12-18
+
+### Improvements
+- 港股 Wheel Call 和 Put 取消绝对 Delta 下限，仍检查 Delta 有效性和上限（默认 0.35）。Call 保留扣费后的批次成本保护，Put 保留含费接货本金限制。年化净收益、流动性和 IV/RV 等约束不变，美股及普通 CC、CSP 不受影响。
+
 ## 4.6.102 - 2026-12-17
 
 ### Bug Fixes
