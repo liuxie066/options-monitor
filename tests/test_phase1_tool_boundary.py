@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from datetime import date, timedelta
 from pathlib import Path
 
 import pytest
@@ -11,13 +12,16 @@ import pytest
 def _keep_prefetch_planning_offline(monkeypatch: pytest.MonkeyPatch) -> None:
     from src.application.multi_tick import required_data_prefetch as prefetch_mod
 
+    trading_day = date(2026, 12, 4)
+    monkeypatch.setattr("src.application.opend_utils.get_trading_date", lambda market: trading_day)
+
     monkeypatch.setattr(
         "src.application.required_data_planning.get_underlier_spot",
         lambda *_args, **_kwargs: 100.0,
     )
     monkeypatch.setattr(
         "src.application.required_data_planning.list_option_expirations",
-        lambda *_args, **_kwargs: ["2026-12-18"],
+        lambda *_args, **_kwargs: [(trading_day + timedelta(days=14)).isoformat()],
     )
     monkeypatch.setattr(
         prefetch_mod,
