@@ -52,6 +52,13 @@ PRODUCTION_RUNTIME_MAX_SEC = 175
 PRODUCTION_TIMEOUT_STOP_SEC = 5
 PRODUCTION_OUT_TMPFS_DEFAULT_SIZE = "16M"
 PRODUCTION_DEFAULT_LOOPBACK_PORT = 18443
+PRODUCTION_DEFAULT_ROOT_IMAGE = "/var/lib/om-analysis/worker.squashfs"
+PRODUCTION_DEFAULT_ROOT_IMAGE_OPTIONS = "root:ro"
+PRODUCTION_DEFAULT_JOBS_HOST_ROOT = "/var/lib/om-analysis/jobs"
+PRODUCTION_MODE_B_UNIT_TEMPLATE_DEFAULT = "om-analysis-modeb@%i.service"
+PRODUCTION_DEFAULT_ENTRYPOINT = "/entry.sh"
+PRODUCTION_SANDBOX_PROXY_DIR = "/proxy"
+PRODUCTION_SANDBOX_SOCKET_PATH = "/proxy/model.sock"
 
 PRODUCTION_DENIED_SYSCALL_GROUPS: tuple[str, ...] = (
     "~@network-io",
@@ -60,7 +67,9 @@ PRODUCTION_DENIED_SYSCALL_GROUPS: tuple[str, ...] = (
     "@swap",
     "@raw-io",
     "@debug",
-    "io_uring_*",
+    "io_uring_setup",
+    "io_uring_enter",
+    "io_uring_register",
 )
 PRODUCTION_ALLOWED_NETWORK_SYSCALLS: tuple[str, ...] = (
     "socket",
@@ -108,12 +117,30 @@ _FORBIDDEN_UNIT_DIRECTIVES = frozenset(
         "LoadCredentialEncrypted",
         "PassEnvironment",
         "SupplementaryGroups",
-        "RootImage",
         "ExecStartPre",
         "ExecStartPost",
         "ExecReload",
         "DynamicUser",
     }
+)
+
+_ALLOWED_HOST_ROOT_PREFIXES: tuple[str, ...] = (
+    "/var/lib/om-analysis/",
+    "/run/",
+)
+
+_FORBIDDEN_ENTRYPOINT_PREFIXES: tuple[str, ...] = (
+    "/out",
+    "/tmp",
+    "/input",
+    "/proxy",
+    "/dev",
+    "/proc",
+    "/sys",
+    "/run",
+    "/var",
+    "/home",
+    "/root",
 )
 
 
@@ -137,6 +164,54 @@ def _validate_clean_abs_path(value: str, *, label: str) -> str:
     ):
         raise ProductionAnalysisError("INVALID_PATH", f"{label} must be a clean absolute path without traversal")
     return value.rstrip("/") or "/"
+
+
+def _validate_restricted_entrypoint_path(value: str, *, label: str = "adapter_bin") -> str:
+    clean = _validate_clean_abs_path(value, label=label)
+    if clean == "/":
+        raise ProductionAnalysisError("INVALID_ENTRYPOINT_PATH", f"{label} must point to a file inside the read-only root")
+    if not all(
+        ("a" <= ch <= "z") or ("A" <= ch <= "Z") or ("0" <= ch <= "9") or ch in "._/-"
+        for ch in clean
+    ):
+        raise ProductionAnalysisError("INVALID_ENTRYPOINT_PATH", f"{label} contains disallowed path characters")
+    for prefix in _FORBIDDEN_ENTRYPOINT_PREFIXES:
+        if clean == prefix or clean.startswith(f"{prefix}/"):
+            raise ProductionAnalysisError(
+                "INVALID_ENTRYPOINT_PATH",
+                f"{label} must reside inside the immutable root image, not under {prefix}",
+            )
+    return clean
+
+
+def validate_mode_b_unit_template(template_name: str) -> str:
+    """Validate a Mode B systemd template unit name (default: om-analysis-modeb@%i.service)."""
+    if not isinstance(template_name, str) or not template_name.endswith("@%i.service"):
+        raise ProductionAnalysisError(
+            "INVALID_UNIT_TEMPLATE",
+            f"Mode B unit template must end with '@%i.service': {template_name!r}",
+        )
+    prefix = template_name[: -len("@%i.service")]
+    if (
+        not (len("om-analysis") <= len(prefix) <= 64)
+        or not prefix.startswith("om-analysis")
+        or not all(("a" <= ch <= "z") or ("0" <= ch <= "9") or ch in "-_" for ch in prefix)
+    ):
+        raise ProductionAnalysisError(
+            "INVALID_UNIT_TEMPLATE",
+            f"Mode B unit template prefix must start with 'om-analysis' and use [a-z0-9_-]: {template_name!r}",
+        )
+    return template_name
+
+
+def format_mode_b_unit_name(template_name: str, run_id: str) -> str:
+    """Instantiate a validated Mode B systemd unit name for a single run_id."""
+    clean_tpl = validate_mode_b_unit_template(template_name)
+    try:
+        validate_trial_run_id(run_id)
+    except Trial1b0Error as exc:
+        raise ProductionAnalysisError(exc.code, exc.message) from exc
+    return clean_tpl.replace("%i", run_id, 1)
 
 
 def verify_pinned_codex_binary_file(
@@ -281,11 +356,15 @@ class ProductionModeBUnitConfig:
     loopback_port: int = PRODUCTION_DEFAULT_LOOPBACK_PORT
     uid: int = PRODUCTION_SANDBOX_UID
     gid: int = PRODUCTION_SANDBOX_GID
-    root_directory: str = "/var/lib/om-analysis/immutable-root"
-    jobs_host_root: str = "/run/om-analysis/jobs"
-    proxy_socket_host_root: str = "/run/om-analysis-proxy"
+    root_image: str | None = PRODUCTION_DEFAULT_ROOT_IMAGE
+    root_image_options: str = PRODUCTION_DEFAULT_ROOT_IMAGE_OPTIONS
+    root_directory: str | None = None
+    jobs_host_root: str = PRODUCTION_DEFAULT_JOBS_HOST_ROOT
+    proxy_socket_host_root: str | None = None
     out_tmpfs_size: str = PRODUCTION_OUT_TMPFS_DEFAULT_SIZE
-    adapter_bin: str = "/bin/analysis-adapter"
+    adapter_bin: str = PRODUCTION_DEFAULT_ENTRYPOINT
+    pass_adapter_args: bool = True
+    unit_template: str = PRODUCTION_MODE_B_UNIT_TEMPLATE_DEFAULT
 
     def validate(self) -> None:
         try:
@@ -312,19 +391,37 @@ class ProductionModeBUnitConfig:
             raise ProductionAnalysisError("INVALID_SANDBOX_UID", "Sandbox UID must be a non-root positive integer")
         if not isinstance(self.gid, int) or isinstance(self.gid, bool) or self.gid <= 0:
             raise ProductionAnalysisError("INVALID_SANDBOX_GID", "Sandbox GID must be a non-root positive integer")
-        _validate_clean_abs_path(self.root_directory, label="root_directory")
+        if (self.root_image is None) == (self.root_directory is None):
+            raise ProductionAnalysisError(
+                "INVALID_ROOT_CONFIG",
+                "Exactly one of root_image or root_directory must be configured",
+            )
+        if self.root_image is not None:
+            clean_img = _validate_clean_abs_path(self.root_image, label="root_image")
+            if clean_img == "/":
+                raise ProductionAnalysisError("INVALID_ROOT_CONFIG", "root_image must point to a squashfs image file")
+            if self.root_image_options != PRODUCTION_DEFAULT_ROOT_IMAGE_OPTIONS:
+                raise ProductionAnalysisError(
+                    "INVALID_ROOT_IMAGE_OPTIONS",
+                    f"root_image_options must be {PRODUCTION_DEFAULT_ROOT_IMAGE_OPTIONS!r}",
+                )
+        if self.root_directory is not None:
+            clean_dir = _validate_clean_abs_path(self.root_directory, label="root_directory")
+            if clean_dir == "/":
+                raise ProductionAnalysisError("INVALID_ROOT_CONFIG", "root_directory must not be '/'")
         jobs_root = _validate_clean_abs_path(self.jobs_host_root, label="jobs_host_root")
-        if not jobs_root.startswith("/run/"):
+        if not any(jobs_root.startswith(prefix) for prefix in _ALLOWED_HOST_ROOT_PREFIXES):
             raise ProductionAnalysisError(
                 "INVALID_JOBS_HOST_ROOT",
-                "jobs_host_root must reside under tmpfs-backed /run/ for Mode B /out tmpfs contract",
+                "jobs_host_root must reside under /var/lib/om-analysis/ or /run/",
             )
-        proxy_root = _validate_clean_abs_path(self.proxy_socket_host_root, label="proxy_socket_host_root")
-        if not proxy_root.startswith("/run/"):
-            raise ProductionAnalysisError(
-                "INVALID_PROXY_SOCKET_ROOT",
-                "proxy_socket_host_root must reside under /run/",
-            )
+        if self.proxy_socket_host_root is not None:
+            proxy_root = _validate_clean_abs_path(self.proxy_socket_host_root, label="proxy_socket_host_root")
+            if not any(proxy_root.startswith(prefix) for prefix in _ALLOWED_HOST_ROOT_PREFIXES):
+                raise ProductionAnalysisError(
+                    "INVALID_PROXY_SOCKET_ROOT",
+                    "proxy_socket_host_root must reside under /var/lib/om-analysis/ or /run/",
+                )
         try:
             tmpfs_bytes = parse_systemd_bytes(self.out_tmpfs_size)
         except Trial1b0Error as exc:
@@ -334,21 +431,45 @@ class ProductionModeBUnitConfig:
                 "INVALID_OUT_TMPFS_SIZE",
                 "out_tmpfs_size must be between 1M and 256M",
             )
-        _validate_clean_abs_path(self.adapter_bin, label="adapter_bin")
+        _validate_restricted_entrypoint_path(self.adapter_bin, label="adapter_bin")
+        if not isinstance(self.pass_adapter_args, bool):
+            raise ProductionAnalysisError("INVALID_EXEC_START", "pass_adapter_args must be a boolean")
+        validate_mode_b_unit_template(self.unit_template)
 
 
 def render_production_mode_b_service_unit(config: ProductionModeBUnitConfig) -> str:
-    """Render the production Mode B om-analysis@.service aligned with the verified 1b-0 Linux baseline."""
+    """Render the production Mode B systemd template aligned with the verified 1b-0/ECS Linux baseline."""
     config.validate()
-    root_dir = _validate_clean_abs_path(config.root_directory, label="root_directory")
     jobs_root = _validate_clean_abs_path(config.jobs_host_root, label="jobs_host_root")
-    proxy_root = _validate_clean_abs_path(config.proxy_socket_host_root, label="proxy_socket_host_root")
-    adapter_bin = _validate_clean_abs_path(config.adapter_bin, label="adapter_bin")
-
-    exec_start = (
-        f"{adapter_bin} --mode loopback-uds --loopback-port {config.loopback_port} "
-        "--input /input/request.json --output /out/result.json --socket /model.sock"
+    proxy_root = (
+        _validate_clean_abs_path(config.proxy_socket_host_root, label="proxy_socket_host_root")
+        if config.proxy_socket_host_root is not None
+        else None
     )
+    proxy_bind_src = f"{jobs_root}/%i/proxy" if proxy_root is None else f"{proxy_root}/%i/proxy"
+    adapter_bin = _validate_restricted_entrypoint_path(config.adapter_bin, label="adapter_bin")
+
+    if config.root_image is not None:
+        root_img = _validate_clean_abs_path(config.root_image, label="root_image")
+        root_dir = None
+        root_lines = [
+            f"RootImage={root_img}",
+            f"RootImageOptions={config.root_image_options}",
+        ]
+    else:
+        assert config.root_directory is not None
+        root_img = None
+        root_dir = _validate_clean_abs_path(config.root_directory, label="root_directory")
+        root_lines = [f"RootDirectory={root_dir}"]
+
+    if config.pass_adapter_args:
+        exec_start = (
+            f"{adapter_bin} --mode loopback-uds --loopback-port {config.loopback_port} "
+            f"--input /input/request.json --output /out/result.json --socket {PRODUCTION_SANDBOX_SOCKET_PATH}"
+        )
+    else:
+        exec_start = adapter_bin
+
     lines = [
         "[Unit]",
         "Description=Options Monitor isolated analysis sandbox (%i, mode_b_production)",
@@ -359,7 +480,7 @@ def render_production_mode_b_service_unit(config: ProductionModeBUnitConfig) -> 
         "Slice=omanalysis.slice",
         f"User={config.uid}",
         f"Group={config.gid}",
-        f"RootDirectory={root_dir}",
+        *root_lines,
         "WorkingDirectory=/out",
         "MountAPIVFS=yes",
         "PrivateDevices=yes",
@@ -384,8 +505,8 @@ def render_production_mode_b_service_unit(config: ProductionModeBUnitConfig) -> 
         "IPAddressDeny=any",
         "IPAddressAllow=localhost",
         f"BindReadOnlyPaths={jobs_root}/%i/input:/input",
-        f"BindReadOnlyPaths={proxy_root}/%i/model.sock:/model.sock",
         f"BindPaths={jobs_root}/%i/out:/out",
+        f"BindPaths={proxy_bind_src}:{PRODUCTION_SANDBOX_PROXY_DIR}:norbind",
         f"TemporaryFileSystem=/out/tmp:rw,nosuid,nodev,noexec,size={config.out_tmpfs_size}",
         "ReadWritePaths=/out",
         "Environment=HOME=/out/home TMPDIR=/out/tmp",
@@ -414,10 +535,12 @@ def render_production_mode_b_service_unit(config: ProductionModeBUnitConfig) -> 
         unit_text,
         expected_uid=config.uid,
         expected_gid=config.gid,
-        expected_loopback_port=config.loopback_port,
+        expected_loopback_port=config.loopback_port if config.pass_adapter_args else None,
+        expected_root_image=root_img,
         expected_root_directory=root_dir,
         expected_jobs_host_root=jobs_root,
         expected_proxy_socket_host_root=proxy_root,
+        expected_adapter_bin=adapter_bin,
     )
     return unit_text
 
@@ -496,11 +619,13 @@ def validate_production_mode_b_service_unit(
     expected_uid: int = PRODUCTION_SANDBOX_UID,
     expected_gid: int = PRODUCTION_SANDBOX_GID,
     expected_loopback_port: int | None = None,
-    expected_root_directory: str = "/var/lib/om-analysis/immutable-root",
-    expected_jobs_host_root: str = "/run/om-analysis/jobs",
-    expected_proxy_socket_host_root: str = "/run/om-analysis-proxy",
+    expected_root_image: str | None = PRODUCTION_DEFAULT_ROOT_IMAGE,
+    expected_root_directory: str | None = None,
+    expected_jobs_host_root: str = PRODUCTION_DEFAULT_JOBS_HOST_ROOT,
+    expected_proxy_socket_host_root: str | None = None,
+    expected_adapter_bin: str | None = None,
 ) -> dict[str, list[str]]:
-    """Fail-closed static validation of the production Mode B om-analysis@.service unit."""
+    """Fail-closed static validation of the production Mode B systemd worker unit."""
     svc = _parse_service_section(unit_text)
 
     for forbidden in _FORBIDDEN_UNIT_DIRECTIVES:
@@ -519,31 +644,92 @@ def validate_production_mode_b_service_unit(
             "UNIT_IDENTITY_MISMATCH",
             f"Expected User={expected_uid} Group={expected_gid}, got User={svc.get('User')!r} Group={svc.get('Group')!r}",
         )
-    if svc.get("RootDirectory") != [expected_root_directory]:
+
+    has_root_image = "RootImage" in svc
+    has_root_directory = "RootDirectory" in svc
+    if has_root_image and has_root_directory:
         raise ProductionAnalysisError(
             "UNIT_ROOT_MISMATCH",
-            f"Expected RootDirectory={expected_root_directory!r}, got {svc.get('RootDirectory')!r}",
+            "Worker unit must not declare both RootImage and RootDirectory",
         )
+    if not has_root_image and not has_root_directory:
+        raise ProductionAnalysisError(
+            "UNIT_ROOT_MISMATCH",
+            "Worker unit must declare either RootImage (with RootImageOptions=root:ro) or RootDirectory",
+        )
+    if expected_root_directory is not None:
+        if has_root_image or "RootImageOptions" in svc:
+            raise ProductionAnalysisError(
+                "UNIT_ROOT_MISMATCH",
+                "Expected RootDirectory mode, but RootImage/RootImageOptions was declared",
+            )
+        if svc.get("RootDirectory") != [expected_root_directory]:
+            raise ProductionAnalysisError(
+                "UNIT_ROOT_MISMATCH",
+                f"Expected RootDirectory={expected_root_directory!r}, got {svc.get('RootDirectory')!r}",
+            )
+    elif has_root_image:
+        if len(svc["RootImage"]) != 1:
+            raise ProductionAnalysisError("UNIT_ROOT_MISMATCH", "Expected single RootImage directive")
+        img_val = _validate_clean_abs_path(svc["RootImage"][0], label="RootImage")
+        if img_val == "/":
+            raise ProductionAnalysisError("UNIT_ROOT_MISMATCH", "RootImage must point to a squashfs image file")
+        if expected_root_image is not None and svc["RootImage"] != [expected_root_image]:
+            raise ProductionAnalysisError(
+                "UNIT_ROOT_MISMATCH",
+                f"Expected RootImage={expected_root_image!r}, got {svc.get('RootImage')!r}",
+            )
+        if svc.get("RootImageOptions") != [PRODUCTION_DEFAULT_ROOT_IMAGE_OPTIONS]:
+            raise ProductionAnalysisError(
+                "UNIT_ROOT_MISMATCH",
+                f"RootImage requires RootImageOptions={PRODUCTION_DEFAULT_ROOT_IMAGE_OPTIONS!r}, "
+                f"got {svc.get('RootImageOptions')!r}",
+            )
+    else:
+        if expected_root_image is not None:
+            raise ProductionAnalysisError(
+                "UNIT_ROOT_MISMATCH",
+                f"Expected RootImage={expected_root_image!r}, got RootDirectory={svc.get('RootDirectory')!r}",
+            )
+        if "RootImageOptions" in svc:
+            raise ProductionAnalysisError("UNIT_ROOT_MISMATCH", "RootImageOptions is invalid without RootImage")
+        if len(svc["RootDirectory"]) != 1:
+            raise ProductionAnalysisError("UNIT_ROOT_MISMATCH", "Expected single RootDirectory directive")
+        dir_val = _validate_clean_abs_path(svc["RootDirectory"][0], label="RootDirectory")
+        if dir_val == "/":
+            raise ProductionAnalysisError("UNIT_ROOT_MISMATCH", "RootDirectory must not be '/'")
 
-    # Exact two-line SystemCallFilter order: deny baseline groups first, then append ONLY allowed network syscalls.
+    # Exact two-line SystemCallFilter order: explicitly reject systemd 255.4 ignored wildcard io_uring_*,
+    # then verify baseline deny list (with explicit io_uring_setup/enter/register) followed by allowed network syscalls.
     syscall_filters = svc.get("SystemCallFilter", [])
+    if any(token == "io_uring_*" or "io_uring_*" in token for line in syscall_filters for token in line.split()):
+        raise ProductionAnalysisError(
+            "UNIT_SYSCALL_WILDCARD_FORBIDDEN",
+            "Wildcard 'io_uring_*' is silently ignored by systemd 255.4; list io_uring_setup io_uring_enter io_uring_register explicitly",
+        )
     if syscall_filters != [PRODUCTION_SYSCALL_DENY_SPEC, PRODUCTION_SYSCALL_ALLOW_SPEC]:
         raise ProductionAnalysisError(
             "UNIT_SYSCALL_FILTER_MISMATCH",
             "SystemCallFilter must deny baseline groups first and append only the verified network syscall list",
         )
 
-    # Bind mounts: read-only /input and /model.sock; tmpfs-backed /run/.../out -> /out + nosuid/nodev/noexec /out/tmp.
-    expected_ro = [
-        f"{expected_jobs_host_root}/%i/input:/input",
-        f"{expected_proxy_socket_host_root}/%i/model.sock:/model.sock",
-    ]
+    # Bind mounts: read-only /input; writable /out; directory-level /proxy:norbind (never single-file BindReadOnlyPaths model.sock).
+    expected_ro = [f"{expected_jobs_host_root}/%i/input:/input"]
     if svc.get("BindReadOnlyPaths") != expected_ro:
         raise ProductionAnalysisError(
             "UNIT_BIND_MISMATCH",
             f"BindReadOnlyPaths mismatch: {svc.get('BindReadOnlyPaths')!r}",
         )
-    if svc.get("BindPaths") != [f"{expected_jobs_host_root}/%i/out:/out"]:
+    expected_proxy_bind_src = (
+        f"{expected_jobs_host_root}/%i/proxy"
+        if expected_proxy_socket_host_root is None
+        else f"{expected_proxy_socket_host_root}/%i/proxy"
+    )
+    expected_rw_binds = [
+        f"{expected_jobs_host_root}/%i/out:/out",
+        f"{expected_proxy_bind_src}:{PRODUCTION_SANDBOX_PROXY_DIR}:norbind",
+    ]
+    if svc.get("BindPaths") != expected_rw_binds:
         raise ProductionAnalysisError(
             "UNIT_BIND_MISMATCH",
             f"BindPaths mismatch: {svc.get('BindPaths')!r}",
@@ -582,30 +768,54 @@ def validate_production_mode_b_service_unit(
     if tasks_max < 4:
         raise ProductionAnalysisError("INVALID_RESOURCE_LIMIT", "TasksMax must be >= 4")
 
-    # ExecStart verification
+    # ExecStart verification: restricted absolute entrypoint inside read-only root,
+    # either bare image script (e.g. /entry.sh) or full Mode B loopback-uds arguments targeting /proxy/model.sock.
     exec_vals = svc.get("ExecStart", [])
     if len(exec_vals) != 1:
         raise ProductionAnalysisError("INVALID_EXEC_START", "Expected single ExecStart directive")
     tokens = exec_vals[0].split()
-    if (
-        len(tokens) != 11
-        or not tokens[0].startswith("/")
-        or tokens[1:3] != ["--mode", "loopback-uds"]
-        or tokens[3] != "--loopback-port"
-        or tokens[5:] != ["--input", "/input/request.json", "--output", "/out/result.json", "--socket", "/model.sock"]
-    ):
-        raise ProductionAnalysisError("MODE_B_EXEC_VIOLATION", f"Unexpected Mode B ExecStart: {exec_vals[0]!r}")
-    try:
-        port = int(tokens[4])
-    except ValueError as exc:
-        raise ProductionAnalysisError("INVALID_LOOPBACK_PORT", "Loopback port in ExecStart must be an integer") from exc
-    if not (1024 <= port <= 65535):
-        raise ProductionAnalysisError("INVALID_LOOPBACK_PORT", "Loopback port out of 1024..65535 range")
-    if expected_loopback_port is not None and port != expected_loopback_port:
+    if not tokens:
+        raise ProductionAnalysisError("MODE_B_EXEC_VIOLATION", "Empty ExecStart directive")
+    entrypoint = _validate_restricted_entrypoint_path(tokens[0], label="ExecStart")
+    if expected_adapter_bin is not None and entrypoint != expected_adapter_bin:
         raise ProductionAnalysisError(
             "MODE_B_EXEC_VIOLATION",
-            f"Loopback port mismatch: expected {expected_loopback_port}, got {port}",
+            f"ExecStart entrypoint mismatch: expected {expected_adapter_bin!r}, got {entrypoint!r}",
         )
+    if len(tokens) == 1:
+        if expected_loopback_port is not None:
+            raise ProductionAnalysisError(
+                "MODE_B_EXEC_VIOLATION",
+                f"Expected --loopback-port {expected_loopback_port} in ExecStart, got bare entrypoint {entrypoint!r}",
+            )
+    elif len(tokens) == 11:
+        if (
+            tokens[1:3] != ["--mode", "loopback-uds"]
+            or tokens[3] != "--loopback-port"
+            or tokens[5:]
+            != [
+                "--input",
+                "/input/request.json",
+                "--output",
+                "/out/result.json",
+                "--socket",
+                PRODUCTION_SANDBOX_SOCKET_PATH,
+            ]
+        ):
+            raise ProductionAnalysisError("MODE_B_EXEC_VIOLATION", f"Unexpected Mode B ExecStart: {exec_vals[0]!r}")
+        try:
+            port = int(tokens[4])
+        except ValueError as exc:
+            raise ProductionAnalysisError("INVALID_LOOPBACK_PORT", "Loopback port in ExecStart must be an integer") from exc
+        if not (1024 <= port <= 65535):
+            raise ProductionAnalysisError("INVALID_LOOPBACK_PORT", "Loopback port out of 1024..65535 range")
+        if expected_loopback_port is not None and port != expected_loopback_port:
+            raise ProductionAnalysisError(
+                "MODE_B_EXEC_VIOLATION",
+                f"Loopback port mismatch: expected {expected_loopback_port}, got {port}",
+            )
+    else:
+        raise ProductionAnalysisError("MODE_B_EXEC_VIOLATION", f"Unexpected Mode B ExecStart: {exec_vals[0]!r}")
     return svc
 
 
@@ -620,13 +830,20 @@ __all__ = [
     "PINNED_CODEX_LIBC",
     "PINNED_CODEX_VERSION",
     "PRODUCTION_ALLOWED_NETWORK_SYSCALLS",
+    "PRODUCTION_DEFAULT_ENTRYPOINT",
+    "PRODUCTION_DEFAULT_JOBS_HOST_ROOT",
     "PRODUCTION_DEFAULT_LOOPBACK_PORT",
+    "PRODUCTION_DEFAULT_ROOT_IMAGE",
+    "PRODUCTION_DEFAULT_ROOT_IMAGE_OPTIONS",
     "PRODUCTION_DENIED_SYSCALL_GROUPS",
     "PRODUCTION_ENTRY_ENABLED_DEFAULT",
     "PRODUCTION_MODE_B_ADDRESS_FAMILIES",
+    "PRODUCTION_MODE_B_UNIT_TEMPLATE_DEFAULT",
     "PRODUCTION_OUT_TMPFS_DEFAULT_SIZE",
     "PRODUCTION_RUNTIME_MAX_SEC",
     "PRODUCTION_SANDBOX_GID",
+    "PRODUCTION_SANDBOX_PROXY_DIR",
+    "PRODUCTION_SANDBOX_SOCKET_PATH",
     "PRODUCTION_SANDBOX_UID",
     "PRODUCTION_SYSCALL_ALLOW_SPEC",
     "PRODUCTION_SYSCALL_DENY_SPEC",
@@ -636,8 +853,10 @@ __all__ = [
     "SandboxResourceLimits",
     "SliceResourceLimits",
     "build_production_codex_argv",
+    "format_mode_b_unit_name",
     "render_om_analysis_slice_unit",
     "render_production_mode_b_service_unit",
+    "validate_mode_b_unit_template",
     "validate_production_codex_argv",
     "validate_production_mode_b_service_unit",
     "validate_rendered_slice_unit",

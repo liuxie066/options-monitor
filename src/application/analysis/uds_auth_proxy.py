@@ -17,7 +17,7 @@ Security invariants:
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 import hashlib
 import hmac
@@ -48,7 +48,7 @@ from src.application.analysis.production_baseline import (
     ProductionAnalysisError,
 )
 from src.application.analysis.trial_1b0.fake_proxy import (
-    ALLOWED_CLIENT_HEADERS,
+    ALLOWED_CLIENT_HEADERS as _BASE_ALLOWED_CLIENT_HEADERS,
     ALLOWED_RESPONSES_TOP_KEYS,
     ALLOWED_SSE_EVENT_TYPES,
     FORBIDDEN_OUTPUT_ITEM_TYPES,
@@ -72,8 +72,36 @@ ALLOWED_PROTOCOL_PATHS: dict[str, frozenset[str]] = {
     "deepseek_chat_completions": frozenset({"/v1/chat/completions", "/chat/completions"}),
 }
 
+# Real Codex 0.128.0 client metadata headers accepted at the local UDS boundary
+# and strictly stripped (never forwarded upstream).
+CODEX_STRIPPED_CLIENT_HEADERS = frozenset(
+    {
+        "originator",
+        "session_id",
+        "x-client-request-id",
+        "x-codex-beta-features",
+        "x-codex-turn-metadata",
+        "x-codex-window-id",
+    }
+)
+
+ALLOWED_CLIENT_HEADERS = _BASE_ALLOWED_CLIENT_HEADERS | CODEX_STRIPPED_CLIENT_HEADERS
+
 # Option A exempted incoming client keys that are ALWAYS stripped / overwritten before upstream forwarding.
 OPTION_A_STRIPPED_CLIENT_KEYS = frozenset({"tools", "tool_choice", "parallel_tool_calls"})
+
+# Real Codex 0.128.0 top-level metadata keys accepted at the local UDS boundary and strictly stripped
+# (never forwarded upstream).
+CODEX_STRIPPED_RESPONSES_KEYS = frozenset({"client_metadata", "include", "prompt_cache_key"})
+
+# Controlled minimal financial analysis system prompt replacing Codex 0.128.0's built-in 14.7 KB coding
+# instructions (which contain literal 'https://.' triggering egress_guard false positives and wasting tokens).
+CONTROLLED_ANALYSIS_SYSTEM_INSTRUCTIONS = (
+    "You are a read-only financial options analysis assistant. "
+    "Analyze only the supplied structured input facts and never invent external data. "
+    "Return strictly valid JSON conforming to the om.analysis.result.v1 schema with no markdown wrapper. "
+    "Do not call any tools, functions, commands, or external actions."
+)
 
 # Non-exempted keys strictly forbidden in incoming client requests.
 FORBIDDEN_CLIENT_RESPONSES_KEYS = frozenset(
@@ -91,9 +119,36 @@ FORBIDDEN_CLIENT_RESPONSES_KEYS = frozenset(
     }
 )
 
-ALLOWED_INCOMING_RESPONSES_KEYS = ALLOWED_RESPONSES_TOP_KEYS | OPTION_A_STRIPPED_CLIENT_KEYS
+ALLOWED_INCOMING_RESPONSES_KEYS = (
+    ALLOWED_RESPONSES_TOP_KEYS | OPTION_A_STRIPPED_CLIENT_KEYS | CODEX_STRIPPED_RESPONSES_KEYS
+)
 ALLOWED_SHIM_INPUT_ROLES = frozenset({"system", "developer", "user", "assistant"})
 ALLOWED_SHIM_CONTENT_PART_TYPES = frozenset({"input_text", "output_text", "text"})
+
+
+def validate_extra_client_headers(headers: Iterable[str]) -> frozenset[str]:
+    """Validate optional extra client header allowlist entries (all stripped before upstream forwarding)."""
+    if isinstance(headers, (str, bytes)):
+        raise ProductionAnalysisError(
+            "PROXY_INVALID_EXTRA_HEADERS",
+            "extra_allowed_client_headers must be a collection of header names, not a string",
+        )
+    normalized: set[str] = set()
+    for raw in headers:
+        if not isinstance(raw, str):
+            raise ProductionAnalysisError("PROXY_INVALID_EXTRA_HEADERS", "Header name must be a string")
+        hdr = raw.strip().lower()
+        if (
+            not (1 <= len(hdr) <= 128)
+            or hdr == "transfer-encoding"
+            or not all(("a" <= ch <= "z") or ("0" <= ch <= "9") or ch in "-_" for ch in hdr)
+        ):
+            raise ProductionAnalysisError(
+                "PROXY_INVALID_EXTRA_HEADERS",
+                f"Invalid extra allowed client header name: {raw!r}",
+            )
+        normalized.add(hdr)
+    return frozenset(normalized)
 
 
 def generate_one_time_dummy_token() -> str:
@@ -358,6 +413,7 @@ class ProductionProxyAuditEvent:
     input_tokens: int | None = None
     output_tokens: int | None = None
     total_tokens: int | None = None
+    instructions_replaced: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -373,6 +429,7 @@ class ProductionProxyAuditEvent:
             "stripped_tool_count": self.stripped_tool_count,
             "forwarded_to_upstream": self.forwarded_to_upstream,
             "peer_verified_by_linux_kernel": self.peer_verified_by_linux_kernel,
+            "instructions_replaced": self.instructions_replaced,
             "result_sha256": self.result_sha256,
             "input_tokens": self.input_tokens,
             "output_tokens": self.output_tokens,
@@ -487,7 +544,9 @@ def sanitize_responses_request_option_a(
     if "instructions" in payload and payload["instructions"] is not None:
         if not isinstance(payload["instructions"], str):
             raise ProductionAnalysisError("PROXY_INVALID_INSTRUCTIONS", "'instructions' must be a string")
-        sanitized["instructions"] = payload["instructions"]
+    # Unconditionally replace incoming instructions (e.g. Codex 0.128.0 built-in 14.7 KB coding prompt)
+    # with the controlled minimal financial analysis prompt; CODEX_STRIPPED_RESPONSES_KEYS are never copied.
+    sanitized["instructions"] = CONTROLLED_ANALYSIS_SYSTEM_INSTRUCTIONS
 
     if "max_output_tokens" in payload and payload["max_output_tokens"] is not None:
         max_tok = payload["max_output_tokens"]
@@ -994,8 +1053,8 @@ class UdsAuthProxyServer:
         self.require_linux_peer_check = bool(require_linux_peer_check)
         self.socket_mode = int(socket_mode)
         self._dns_resolver = dns_resolver
-        self._allowed_client_headers = frozenset(ALLOWED_CLIENT_HEADERS) | frozenset(
-            h.lower() for h in extra_allowed_client_headers
+        self._allowed_client_headers = frozenset(ALLOWED_CLIENT_HEADERS) | validate_extra_client_headers(
+            extra_allowed_client_headers
         )
         self._listener_identity = (run_auth.run_id, run_auth.epoch, run_auth.worker_uid, run_auth.worker_gid)
         self._lock = threading.Lock()
@@ -1059,6 +1118,7 @@ class UdsAuthProxyServer:
                 stripped_tools: int = 0,
                 forwarded: bool = False,
                 peer_linux_ok: bool = False,
+                instructions_replaced: bool = False,
                 redact_secret: str | None = None,
             ) -> None:
                 safe_msg = message
@@ -1084,6 +1144,7 @@ class UdsAuthProxyServer:
                             stripped_tool_count=stripped_tools,
                             forwarded_to_upstream=forwarded,
                             peer_verified_by_linux_kernel=peer_linux_ok,
+                            instructions_replaced=instructions_replaced,
                         )
                     )
                 self.send_response(status)
@@ -1122,6 +1183,7 @@ class UdsAuthProxyServer:
                 stripped_tools = 0
                 peer_linux_ok = False
                 forwarded = False
+                instructions_replaced = False
                 ephemeral_secret: str | None = None
                 try:
                     peer = self._check_peer()
@@ -1202,6 +1264,7 @@ class UdsAuthProxyServer:
                         raw_payload,
                         run_auth=outer.run_auth,
                     )
+                    instructions_replaced = True
 
                     if outer.upstream.provider_protocol == "deepseek_chat_completions":
                         outbound_obj = translate_responses_to_deepseek_chat(sanitized_responses)
@@ -1380,6 +1443,7 @@ class UdsAuthProxyServer:
                                 input_tokens=(usage or {}).get("input_tokens"),
                                 output_tokens=(usage or {}).get("output_tokens"),
                                 total_tokens=(usage or {}).get("total_tokens"),
+                                instructions_replaced=instructions_replaced,
                             )
                         )
 
@@ -1427,6 +1491,7 @@ class UdsAuthProxyServer:
                         stripped_tools=stripped_tools,
                         forwarded=forwarded,
                         peer_linux_ok=peer_linux_ok,
+                        instructions_replaced=instructions_replaced,
                         redact_secret=ephemeral_secret,
                     )
 
@@ -1468,11 +1533,15 @@ class UdsAuthProxyServer:
 
 
 __all__ = [
+    "ALLOWED_CLIENT_HEADERS",
     "ALLOWED_INCOMING_RESPONSES_KEYS",
     "ALLOWED_PROTOCOL_PATHS",
     "ALLOWED_PROVIDER_PROTOCOLS",
     "ALLOWED_SHIM_CONTENT_PART_TYPES",
     "ALLOWED_SHIM_INPUT_ROLES",
+    "CODEX_STRIPPED_CLIENT_HEADERS",
+    "CODEX_STRIPPED_RESPONSES_KEYS",
+    "CONTROLLED_ANALYSIS_SYSTEM_INSTRUCTIONS",
     "DEFAULT_ALLOWED_UPSTREAM_HOSTS",
     "FORBIDDEN_CLIENT_RESPONSES_KEYS",
     "OPTION_A_STRIPPED_CLIENT_KEYS",
@@ -1489,4 +1558,5 @@ __all__ = [
     "sanitize_responses_request_option_a",
     "translate_responses_to_deepseek_chat",
     "validate_deepseek_chat_response_bytes",
+    "validate_extra_client_headers",
 ]

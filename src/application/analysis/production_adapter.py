@@ -39,7 +39,9 @@ from src.application.analysis.production_baseline import (
     ProductionAnalysisError,
     ProductionModeBUnitConfig,
     build_production_codex_argv,
+    format_mode_b_unit_name,
     render_production_mode_b_service_unit,
+    validate_mode_b_unit_template,
     validate_production_codex_argv,
 )
 from src.application.analysis.trial_1b0.sandbox_spec import (
@@ -54,6 +56,7 @@ from src.application.analysis.uds_auth_proxy import (
     UdsAuthProxyServer,
     UpstreamEndpointConfig,
     generate_one_time_dummy_token,
+    validate_extra_client_headers,
 )
 
 
@@ -81,12 +84,14 @@ class ProductionAdapterConfig:
     upstream: UpstreamEndpointConfig
     allowed_models: frozenset[str]
     jobs_dir: Path
-    proxy_socket_dir: Path
+    proxy_socket_dir: Path | None = None
     enabled: bool = PRODUCTION_ENTRY_ENABLED_DEFAULT
     codex_bin: str = "/bin/codex"
     schema_path: str = "/schema/result.json"
     output_path: str = "/out/result.json"
     upstream_model_override: str | None = None
+    extra_allowed_client_headers: frozenset[str] = frozenset()
+    unit_template: str | None = None
     max_input_bytes: int = 131072
     max_result_bytes: int = 65536
     max_requests: int = 1
@@ -98,6 +103,9 @@ class ProductionAdapterConfig:
     def validate(self) -> None:
         self.unit_config.validate()
         self.upstream.validate()
+        validate_extra_client_headers(self.extra_allowed_client_headers)
+        if self.unit_template is not None:
+            validate_mode_b_unit_template(self.unit_template)
         if not self.allowed_models:
             raise ProductionAnalysisError("INVALID_MODEL_ALLOWLIST", "allowed_models must be non-empty")
         if (
@@ -212,11 +220,27 @@ SandboxExecutorFn = Callable[[SandboxExecutionContext], SandboxExecutionResult]
 SandboxCleanupFn = Callable[[SandboxExecutionContext], None]
 
 
-def build_systemctl_start_argv(unit_name: str) -> tuple[str, ...]:
+def build_systemctl_start_argv(
+    unit_name: str,
+    *,
+    unit_template: str | None = None,
+) -> tuple[str, ...]:
     """Build fixed systemd invocation argv for starting a single Mode B worker unit."""
-    if not unit_name.startswith("om-analysis@") or not unit_name.endswith(".service"):
+    if not isinstance(unit_name, str) or "@" not in unit_name or not unit_name.endswith(".service"):
         raise ProductionAnalysisError("INVALID_UNIT_NAME", f"Unexpected unit name: {unit_name!r}")
-    run_id = unit_name[len("om-analysis@") : -len(".service")]
+    if unit_template is not None:
+        clean_tpl = validate_mode_b_unit_template(unit_template)
+        prefix = clean_tpl[: -len("%i.service")]
+        if not unit_name.startswith(prefix):
+            raise ProductionAnalysisError("INVALID_UNIT_NAME", f"Unit name {unit_name!r} does not match template {clean_tpl!r}")
+        run_id = unit_name[len(prefix) : -len(".service")]
+    else:
+        tpl_prefix, rest = unit_name.split("@", 1)
+        try:
+            validate_mode_b_unit_template(f"{tpl_prefix}@%i.service")
+        except ProductionAnalysisError as exc:
+            raise ProductionAnalysisError("INVALID_UNIT_NAME", f"Unexpected unit name: {unit_name!r}") from exc
+        run_id = rest[: -len(".service")]
     try:
         validate_trial_run_id(run_id)
     except Trial1b0Error as exc:
@@ -224,9 +248,13 @@ def build_systemctl_start_argv(unit_name: str) -> tuple[str, ...]:
     return ("systemctl", "start", "--wait", unit_name)
 
 
-def build_systemctl_cleanup_argvs(unit_name: str) -> tuple[tuple[str, ...], tuple[str, ...]]:
+def build_systemctl_cleanup_argvs(
+    unit_name: str,
+    *,
+    unit_template: str | None = None,
+) -> tuple[tuple[str, ...], tuple[str, ...]]:
     """Build fixed systemd stop + reset-failed commands for deterministic timeout/error cleanup."""
-    build_systemctl_start_argv(unit_name)
+    build_systemctl_start_argv(unit_name, unit_template=unit_template)
     return (
         ("systemctl", "stop", unit_name),
         ("systemctl", "reset-failed", unit_name),
@@ -494,18 +522,27 @@ class ProductionModeBAdapter:
         input_sha256 = hashlib.sha256(input_bytes).hexdigest()
 
         jobs_root = Path(self.config.jobs_dir)
-        proxy_root = Path(self.config.proxy_socket_dir)
         job_dir = jobs_root / request.run_id
         input_dir = job_dir / "input"
         out_dir = job_dir / "out"
-        socket_dir = proxy_root / request.run_id
+        separate_socket_dir = self.config.proxy_socket_dir is not None
+        if separate_socket_dir:
+            assert self.config.proxy_socket_dir is not None
+            proxy_root = Path(self.config.proxy_socket_dir)
+            socket_dir = proxy_root / request.run_id
+            symlink_checks: tuple[Path, ...] = (jobs_root, proxy_root, job_dir, socket_dir)
+        else:
+            proxy_root = None
+            socket_dir = job_dir / "proxy"
+            symlink_checks = (jobs_root, job_dir, socket_dir)
         socket_path = socket_dir / "model.sock"
-        unit_name = f"om-analysis@{request.run_id}.service"
+        resolved_unit_template = self.config.unit_template or self.config.unit_config.unit_template
+        unit_name = format_mode_b_unit_name(resolved_unit_template, request.run_id)
 
-        for check_path in (jobs_root, proxy_root, job_dir, socket_dir):
+        for check_path in symlink_checks:
             if check_path.is_symlink():
                 return _make_outcome(ok=False, reason_code="ADAPTER_SYMLINK_REJECTED", input_sha256=input_sha256)
-        if job_dir.exists() or socket_dir.exists():
+        if job_dir.exists() or (separate_socket_dir and socket_dir.exists()):
             return _make_outcome(ok=False, reason_code="ADAPTER_RUN_DIR_OCCUPIED", input_sha256=input_sha256)
 
         proxy: UdsAuthProxyServer | None = None
@@ -521,11 +558,13 @@ class ProductionModeBAdapter:
 
         try:
             jobs_root.mkdir(mode=0o750, parents=True, exist_ok=True)
-            proxy_root.mkdir(mode=0o750, parents=True, exist_ok=True)
+            if proxy_root is not None:
+                proxy_root.mkdir(mode=0o750, parents=True, exist_ok=True)
             job_dir.mkdir(mode=0o750)
             input_dir.mkdir(mode=0o750)
             out_dir.mkdir(mode=0o700)
             socket_dir.mkdir(mode=0o750)
+            os.chmod(socket_dir, 0o750)
             staged = True
 
             input_file = input_dir / "request.json"
@@ -558,9 +597,14 @@ class ProductionModeBAdapter:
                 credential_provider=self._credential_provider,
                 peer_inspector=self._peer_inspector,
                 require_linux_peer_check=self.config.require_linux_peer_check,
+                socket_mode=0o660,
                 dns_resolver=self._dns_resolver,
+                extra_allowed_client_headers=self.config.extra_allowed_client_headers,
             )
             proxy.start()
+            # Host proxy/ directory is tightened to 0o550 after binding 0o660 model.sock so the sandbox
+            # has no directory write permission under BindPaths <job_dir>/proxy:/proxy:norbind yet can connect().
+            os.chmod(socket_dir, 0o550)
 
             ctx = SandboxExecutionContext(
                 run_id=request.run_id,
@@ -626,6 +670,11 @@ class ProductionModeBAdapter:
         except OSError as exc:
             failure_code = f"ADAPTER_IO_ERROR:{type(exc).__name__}"
         finally:
+            if staged and socket_dir.exists() and not socket_dir.is_symlink():
+                try:
+                    os.chmod(socket_dir, 0o700)
+                except OSError:
+                    pass
             if proxy is not None:
                 try:
                     proxy.stop()
@@ -640,7 +689,8 @@ class ProductionModeBAdapter:
                 except Exception as exc:
                     cleanup_errors.append(f"executor_cleanup:{type(exc).__name__}")
             if staged and self.config.cleanup_on_finish:
-                for path_to_clean in (socket_dir, job_dir):
+                paths_to_clean = (socket_dir, job_dir) if separate_socket_dir else (job_dir,)
+                for path_to_clean in paths_to_clean:
                     try:
                         _safe_rmtree(path_to_clean)
                     except Exception as exc:
