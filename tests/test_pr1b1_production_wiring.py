@@ -12,6 +12,7 @@ import http.client
 import json
 from pathlib import Path
 import socket
+import stat
 import tempfile
 import time
 from typing import Any
@@ -37,8 +38,15 @@ from src.application.analysis.production_baseline import (
     PINNED_CODEX_LIBC,
     PINNED_CODEX_VERSION,
     PRODUCTION_ALLOWED_NETWORK_SYSCALLS,
+    PRODUCTION_DEFAULT_ENTRYPOINT,
+    PRODUCTION_DEFAULT_JOBS_HOST_ROOT,
+    PRODUCTION_DEFAULT_ROOT_IMAGE,
+    PRODUCTION_DEFAULT_ROOT_IMAGE_OPTIONS,
+    PRODUCTION_DENIED_SYSCALL_GROUPS,
+    PRODUCTION_MODE_B_UNIT_TEMPLATE_DEFAULT,
     PRODUCTION_RUNTIME_MAX_SEC,
     PRODUCTION_SANDBOX_GID,
+    PRODUCTION_SANDBOX_SOCKET_PATH,
     PRODUCTION_SANDBOX_UID,
     PRODUCTION_SYSCALL_ALLOW_SPEC,
     PRODUCTION_SYSCALL_DENY_SPEC,
@@ -46,7 +54,9 @@ from src.application.analysis.production_baseline import (
     ProductionModeBUnitConfig,
     SandboxResourceLimits,
     build_production_codex_argv,
+    format_mode_b_unit_name,
     render_production_mode_b_service_unit,
+    validate_mode_b_unit_template,
     validate_production_codex_argv,
     validate_production_mode_b_service_unit,
     verify_pinned_codex_binary_file,
@@ -59,6 +69,11 @@ from src.application.analysis.trial_1b0.fake_proxy import (
 )
 from src.application.analysis.trial_1b0.loopback_adapter import LoopbackToUdsBridge, _UnixHTTPConnection
 from src.application.analysis.uds_auth_proxy import (
+    ALLOWED_CLIENT_HEADERS,
+    ALLOWED_INCOMING_RESPONSES_KEYS,
+    CODEX_STRIPPED_CLIENT_HEADERS,
+    CODEX_STRIPPED_RESPONSES_KEYS,
+    CONTROLLED_ANALYSIS_SYSTEM_INSTRUCTIONS,
     ProductionProxyRunAuth,
     UdsAuthProxyServer,
     UpstreamEndpointConfig,
@@ -70,7 +85,7 @@ from src.application.analysis.uds_auth_proxy import (
 
 
 RUN_ID = "0123456789abcdef0123456789abcdef"
-UNIT_NAME = f"om-analysis@{RUN_ID}.service"
+UNIT_NAME = f"om-analysis-modeb@{RUN_ID}.service"
 CGROUP = f"0::/omanalysis.slice/{UNIT_NAME}"
 TEST_UPSTREAM_SECRET = "host-only-upstream-token-never-in-sandbox"
 SCOPE_US_A = {
@@ -266,11 +281,23 @@ def test_verify_pinned_codex_binary_file_checks_elf64_and_sha256(tmp_path: Path)
 
 def test_render_and_validate_production_mode_b_unit() -> None:
     cfg = _sample_unit_config()
+    assert cfg.unit_template == PRODUCTION_MODE_B_UNIT_TEMPLATE_DEFAULT == "om-analysis-modeb@%i.service"
+    assert cfg.root_image == PRODUCTION_DEFAULT_ROOT_IMAGE == "/var/lib/om-analysis/worker.squashfs"
+    assert cfg.root_image_options == PRODUCTION_DEFAULT_ROOT_IMAGE_OPTIONS == "root:ro"
+    assert cfg.root_directory is None
+    assert cfg.jobs_host_root == PRODUCTION_DEFAULT_JOBS_HOST_ROOT == "/var/lib/om-analysis/jobs"
+    assert cfg.adapter_bin == PRODUCTION_DEFAULT_ENTRYPOINT == "/entry.sh"
+    assert "io_uring_*" not in PRODUCTION_DENIED_SYSCALL_GROUPS
+    assert {"io_uring_setup", "io_uring_enter", "io_uring_register"}.issubset(set(PRODUCTION_DENIED_SYSCALL_GROUPS))
+
     unit_text = render_production_mode_b_service_unit(cfg)
     svc = validate_production_mode_b_service_unit(unit_text, expected_loopback_port=18443)
 
     assert svc["User"] == ["999"]
     assert svc["Group"] == ["988"]
+    assert svc["RootImage"] == ["/var/lib/om-analysis/worker.squashfs"]
+    assert svc["RootImageOptions"] == ["root:ro"]
+    assert "RootDirectory" not in svc
     assert svc["PrivateNetwork"] == ["yes"]
     assert svc["NoNewPrivileges"] == ["yes"]
     assert svc["ProtectProc"] == ["invisible"]
@@ -281,18 +308,70 @@ def test_render_and_validate_production_mode_b_unit() -> None:
     assert svc["IPAddressDeny"] == ["any"]
     assert svc["IPAddressAllow"] == ["localhost"]
     assert svc["SystemCallFilter"] == [PRODUCTION_SYSCALL_DENY_SPEC, PRODUCTION_SYSCALL_ALLOW_SPEC]
+    assert "io_uring_*" not in unit_text
+    assert "io_uring_setup io_uring_enter io_uring_register" in svc["SystemCallFilter"][0]
     assert len(PRODUCTION_ALLOWED_NETWORK_SYSCALLS) == 16
     assert svc["TemporaryFileSystem"] == ["/out/tmp:rw,nosuid,nodev,noexec,size=16M"]
-    assert svc["BindPaths"] == ["/run/om-analysis/jobs/%i/out:/out"]
-    assert svc["BindReadOnlyPaths"] == [
-        "/run/om-analysis/jobs/%i/input:/input",
-        "/run/om-analysis-proxy/%i/model.sock:/model.sock",
+    assert svc["BindReadOnlyPaths"] == ["/var/lib/om-analysis/jobs/%i/input:/input"]
+    assert svc["BindPaths"] == [
+        "/var/lib/om-analysis/jobs/%i/out:/out",
+        "/var/lib/om-analysis/jobs/%i/proxy:/proxy:norbind",
     ]
+    assert svc["ExecStart"] == [
+        f"/entry.sh --mode loopback-uds --loopback-port 18443 --input /input/request.json --output /out/result.json --socket {PRODUCTION_SANDBOX_SOCKET_PATH}"
+    ]
+
+
+def test_mode_b_unit_supports_root_directory_run_jobs_and_bare_entrypoint() -> None:
+    # 1. Optional RootDirectory fallback + /run/om-analysis/jobs + bare /entry.sh entrypoint
+    cfg_dir = ProductionModeBUnitConfig(
+        limits=_sample_limits(),
+        root_image=None,
+        root_directory="/var/lib/om-analysis/immutable-root",
+        jobs_host_root="/run/om-analysis/jobs",
+        adapter_bin="/entry.sh",
+        pass_adapter_args=False,
+        unit_template="om-analysis-canary@%i.service",
+    )
+    unit_text = render_production_mode_b_service_unit(cfg_dir)
+    svc = validate_production_mode_b_service_unit(
+        unit_text,
+        expected_root_image=None,
+        expected_root_directory="/var/lib/om-analysis/immutable-root",
+        expected_jobs_host_root="/run/om-analysis/jobs",
+        expected_adapter_bin="/entry.sh",
+    )
+    assert svc["RootDirectory"] == ["/var/lib/om-analysis/immutable-root"]
+    assert "RootImage" not in svc
+    assert svc["BindReadOnlyPaths"] == ["/run/om-analysis/jobs/%i/input:/input"]
+    assert svc["BindPaths"] == [
+        "/run/om-analysis/jobs/%i/out:/out",
+        "/run/om-analysis/jobs/%i/proxy:/proxy:norbind",
+    ]
+    assert svc["ExecStart"] == ["/entry.sh"]
+
+    # 2. Custom restricted absolute entrypoint inside read-only root
+    cfg_custom = ProductionModeBUnitConfig(
+        limits=_sample_limits(),
+        adapter_bin="/usr/local/bin/om-entry.sh",
+    )
+    unit_custom = render_production_mode_b_service_unit(cfg_custom)
+    svc_custom = validate_production_mode_b_service_unit(
+        unit_custom,
+        expected_loopback_port=18443,
+        expected_adapter_bin="/usr/local/bin/om-entry.sh",
+    )
+    assert svc_custom["ExecStart"][0].startswith("/usr/local/bin/om-entry.sh --mode loopback-uds")
 
 
 @pytest.mark.parametrize(
     ("needle", "replacement", "expected_code"),
     [
+        (
+            "io_uring_setup io_uring_enter io_uring_register",
+            "io_uring_*",
+            "UNIT_SYSCALL_WILDCARD_FORBIDDEN",
+        ),
         (
             f"SystemCallFilter={PRODUCTION_SYSCALL_DENY_SPEC}\nSystemCallFilter={PRODUCTION_SYSCALL_ALLOW_SPEC}",
             f"SystemCallFilter={PRODUCTION_SYSCALL_ALLOW_SPEC}\nSystemCallFilter={PRODUCTION_SYSCALL_DENY_SPEC}",
@@ -303,6 +382,20 @@ def test_render_and_validate_production_mode_b_unit() -> None:
             f"SystemCallFilter={PRODUCTION_SYSCALL_ALLOW_SPEC} ptrace",
             "UNIT_SYSCALL_FILTER_MISMATCH",
         ),
+        ("RootImageOptions=root:ro", "RootImageOptions=root:rw", "UNIT_ROOT_MISMATCH"),
+        ("RootImageOptions=root:ro\n", "", "UNIT_ROOT_MISMATCH"),
+        (
+            "BindPaths=/var/lib/om-analysis/jobs/%i/proxy:/proxy:norbind",
+            "BindPaths=/var/lib/om-analysis/jobs/%i/proxy:/proxy",
+            "UNIT_BIND_MISMATCH",
+        ),
+        (
+            "BindPaths=/var/lib/om-analysis/jobs/%i/proxy:/proxy:norbind",
+            "BindReadOnlyPaths=/var/lib/om-analysis/jobs/%i/proxy/model.sock:/model.sock",
+            "UNIT_BIND_MISMATCH",
+        ),
+        ("--socket /proxy/model.sock", "--socket /model.sock", "MODE_B_EXEC_VIOLATION"),
+        ("ExecStart=/entry.sh ", "ExecStart=/out/evil.sh ", "INVALID_ENTRYPOINT_PATH"),
         ("PrivateNetwork=yes", "PrivateNetwork=no", "UNIT_HARDENING_MISMATCH"),
         ("NoNewPrivileges=yes", "NoNewPrivileges=no", "UNIT_HARDENING_MISMATCH"),
         ("ProtectProc=invisible", "ProtectProc=default", "UNIT_HARDENING_MISMATCH"),
@@ -326,11 +419,34 @@ def test_mode_b_unit_validator_rejects_hardening_regressions(
         validate_production_mode_b_service_unit(tampered)
 
 
-def test_mode_b_unit_config_rejects_non_run_jobs_root_and_root_uid() -> None:
+def test_mode_b_unit_config_validation_rules() -> None:
+    # Allowed host roots: /var/lib/om-analysis/... and /run/...
+    ProductionModeBUnitConfig(limits=_sample_limits(), jobs_host_root="/var/lib/om-analysis/jobs").validate()
+    ProductionModeBUnitConfig(limits=_sample_limits(), jobs_host_root="/run/om-analysis/jobs").validate()
+
+    # Disallowed host root, root UID, ambiguous root config, writable entrypoint, bad unit template
     with pytest.raises(ProductionAnalysisError, match="INVALID_JOBS_HOST_ROOT"):
-        ProductionModeBUnitConfig(limits=_sample_limits(), jobs_host_root="/var/lib/om-analysis/jobs").validate()
+        ProductionModeBUnitConfig(limits=_sample_limits(), jobs_host_root="/tmp/om-analysis/jobs").validate()
     with pytest.raises(ProductionAnalysisError, match="INVALID_SANDBOX_UID"):
         ProductionModeBUnitConfig(limits=_sample_limits(), uid=0).validate()
+    with pytest.raises(ProductionAnalysisError, match="INVALID_ROOT_CONFIG"):
+        ProductionModeBUnitConfig(
+            limits=_sample_limits(),
+            root_image="/var/lib/om-analysis/worker.squashfs",
+            root_directory="/var/lib/om-analysis/immutable-root",
+        ).validate()
+    with pytest.raises(ProductionAnalysisError, match="INVALID_ROOT_CONFIG"):
+        ProductionModeBUnitConfig(limits=_sample_limits(), root_image=None, root_directory=None).validate()
+    with pytest.raises(ProductionAnalysisError, match="INVALID_ROOT_IMAGE_OPTIONS"):
+        ProductionModeBUnitConfig(limits=_sample_limits(), root_image_options="root:rw").validate()
+    with pytest.raises(ProductionAnalysisError, match="INVALID_ENTRYPOINT_PATH"):
+        ProductionModeBUnitConfig(limits=_sample_limits(), adapter_bin="/out/payload.sh").validate()
+    with pytest.raises(ProductionAnalysisError, match="INVALID_ENTRYPOINT_PATH"):
+        ProductionModeBUnitConfig(limits=_sample_limits(), adapter_bin="/tmp/payload.sh").validate()
+    with pytest.raises(ProductionAnalysisError, match="INVALID_UNIT_TEMPLATE"):
+        ProductionModeBUnitConfig(limits=_sample_limits(), unit_template="sshd@%i.service").validate()
+    assert validate_mode_b_unit_template("om-analysis-modeb@%i.service") == "om-analysis-modeb@%i.service"
+    assert format_mode_b_unit_name("om-analysis-modeb@%i.service", RUN_ID) == UNIT_NAME
 
 
 # ---------------------------------------------------------------------------
@@ -496,20 +612,23 @@ def test_option_a_openai_responses_passthrough_strips_codex_tools_and_injects_re
                 assert hdrs["content-type"].startswith("text/event-stream")
                 assert json.loads(_extract_sse_completed_text(body)) == result_obj
 
-                # Verify upstream received zero tools, forced tool_choice="none", no parallel_tool_calls, real cred
+                # Verify upstream received zero tools, forced tool_choice="none", controlled instructions,
+                # no parallel_tool_calls, and real cred
                 assert len(upstream.captured_requests) == 1
                 captured = upstream.captured_requests[0]
                 assert captured.path == "/v1/responses"
                 assert captured.headers["authorization"] == f"Bearer {TEST_UPSTREAM_SECRET}"
                 assert captured.body_json["tools"] == []
                 assert captured.body_json["tool_choice"] == "none"
+                assert captured.body_json["instructions"] == CONTROLLED_ANALYSIS_SYSTEM_INSTRUCTIONS
                 assert "parallel_tool_calls" not in captured.body_json
 
-                # Audit records 4 stripped tools and NEVER contains real secret or dummy token
+                # Audit records 4 stripped tools, instructions_replaced=True, and NEVER contains secrets
                 assert len(proxy.audit_events) == 1
                 ev = proxy.audit_events[0]
                 assert ev.outcome == "allowed"
                 assert ev.stripped_tool_count == 4
+                assert ev.instructions_replaced is True
                 audit_json = json.dumps(ev.to_dict())
                 assert TEST_UPSTREAM_SECRET not in audit_json
                 assert dummy not in audit_json
@@ -630,10 +749,11 @@ def test_deepseek_shim_translates_request_validates_schema_and_wraps_responses_s
                 assert cap.body_json["max_tokens"] == 1024
                 assert cap.body_json["response_format"] == {"type": "json_object"}
                 assert cap.body_json["messages"] == [
-                    {"role": "system", "content": "Produce JSON matching schema."},
+                    {"role": "system", "content": CONTROLLED_ANALYSIS_SYSTEM_INSTRUCTIONS},
                     {"role": "system", "content": "Stay factual."},
                     {"role": "user", "content": "Review weekly snapshot."},
                 ]
+                assert proxy.audit_events[0].instructions_replaced is True
 
                 # Verify non-stream (stream=False) DeepSeek shim returns Responses JSON
                 req_obj["stream"] = False
@@ -1496,10 +1616,22 @@ def test_systemctl_argv_builders_reject_invalid_unit_names() -> None:
         ("systemctl", "stop", UNIT_NAME),
         ("systemctl", "reset-failed", UNIT_NAME),
     )
+    # Also accepts configured Mode A / custom om-analysis-* templates and enforces explicit template match.
+    custom_unit = f"om-analysis-canary@{RUN_ID}.service"
+    assert build_systemctl_start_argv(custom_unit, unit_template="om-analysis-canary@%i.service") == (
+        "systemctl",
+        "start",
+        "--wait",
+        custom_unit,
+    )
+    with pytest.raises(ProductionAnalysisError, match="INVALID_UNIT_NAME"):
+        build_systemctl_start_argv(UNIT_NAME, unit_template="om-analysis-canary@%i.service")
     with pytest.raises(ProductionAnalysisError, match="INVALID_UNIT_NAME"):
         build_systemctl_start_argv("sshd.service")
+    with pytest.raises(ProductionAnalysisError, match="INVALID_UNIT_NAME"):
+        build_systemctl_start_argv(f"sshd@{RUN_ID}.service")
     with pytest.raises(ProductionAnalysisError, match="INVALID_TRIAL_RUN_ID"):
-        build_systemctl_start_argv("om-analysis@../evil.service")
+        build_systemctl_start_argv("om-analysis-modeb@../evil.service")
 
 
 def test_production_adapter_config_rejects_wall_timeout_above_180s(tmp_path: Path) -> None:
@@ -1512,10 +1644,338 @@ def test_production_adapter_config_rejects_wall_timeout_above_180s(tmp_path: Pat
         ),
         allowed_models=frozenset({"deepseek-chat"}),
         jobs_dir=tmp_path / "jobs",
-        proxy_socket_dir=tmp_path / "proxy",
         wall_timeout_sec=181.0,
     )
     with pytest.raises(ProductionAnalysisError, match="INVALID_WALL_TIMEOUT"):
         cfg.validate()
     # Confirm replace with 180.0 is accepted
     replace(cfg, wall_timeout_sec=180.0).validate()
+
+
+# ---------------------------------------------------------------------------
+# 6. ECS / Codex 0.128.0 Real-Machine Compatibility Regression Tests
+# ---------------------------------------------------------------------------
+
+
+def test_codex_0128_client_metadata_headers_and_fields_stripped_and_instructions_replaced() -> None:
+    expected_codex_headers = frozenset(
+        {
+            "originator",
+            "session_id",
+            "x-client-request-id",
+            "x-codex-beta-features",
+            "x-codex-turn-metadata",
+            "x-codex-window-id",
+        }
+    )
+    assert CODEX_STRIPPED_CLIENT_HEADERS == expected_codex_headers
+    assert expected_codex_headers.issubset(ALLOWED_CLIENT_HEADERS)
+    assert CODEX_STRIPPED_RESPONSES_KEYS == frozenset({"client_metadata", "include", "prompt_cache_key"})
+    assert CODEX_STRIPPED_RESPONSES_KEYS.issubset(ALLOWED_INCOMING_RESPONSES_KEYS)
+
+    # Simulate Codex 0.128.0 built-in 14.7 KB coding instructions containing literal 'https://.'
+    codex_builtin_instructions = (
+        "You are Codex, a coding agent. Follow style rules and never fetch https://. links. "
+        + ("coding-instructions-padding " * 540)
+    )
+    assert len(codex_builtin_instructions.encode("utf-8")) > 14700
+    assert "https://." in codex_builtin_instructions
+
+    result_obj = _valid_result_v1()
+    result_json_text = json.dumps(result_obj, ensure_ascii=False, separators=(",", ":"))
+    deepseek_reply = json.dumps(
+        {
+            "id": "chatcmpl_codex_compat",
+            "object": "chat.completion",
+            "choices": [
+                {
+                    "index": 0,
+                    "finish_reason": "stop",
+                    "message": {"role": "assistant", "content": result_json_text},
+                }
+            ],
+            "usage": {"prompt_tokens": 90, "completion_tokens": 55, "total_tokens": 145},
+        }
+    ).encode("utf-8")
+    openai_reply = build_fake_responses_sse(result_obj)
+
+    for protocol, upstream_path, reply_ct, reply_body in (
+        ("deepseek_chat_completions", "/v1/chat/completions", "application/json", deepseek_reply),
+        ("openai_responses", "/v1/responses", "text/event-stream; charset=utf-8", openai_reply),
+    ):
+        upstream = FakeModelUpstreamServer(
+            handler=lambda _req, ct=reply_ct, body=reply_body: (200, {"Content-Type": ct}, body)
+        )
+        host, port = upstream.start()
+        try:
+            with _short_uds_dir() as tmp:
+                dummy = generate_one_time_dummy_token()
+                auth = ProductionProxyRunAuth(
+                    run_id=RUN_ID,
+                    allowed_models=frozenset({"deepseek-chat"}),
+                    dummy_client_token=dummy,
+                    expected_cgroup_suffix=UNIT_NAME,
+                    expected_kind="weekly",
+                    expected_scope=SCOPE_US_A,
+                    expected_snapshot_sha256=SNAPSHOT_SHA,
+                    real_account_labels=("lx_real_acct",),
+                    max_requests=5,
+                )
+                endpoint = UpstreamEndpointConfig(
+                    provider_protocol=protocol,  # type: ignore[arg-type]
+                    scheme="http",
+                    host=host,
+                    port=port,
+                    path=upstream_path,
+                    allowed_hosts=frozenset({host}),
+                    allow_insecure_loopback_http=True,
+                    timeout_sec=5.0,
+                )
+                proxy = UdsAuthProxyServer(
+                    socket_path=Path(tmp) / "model.sock",
+                    run_auth=auth,
+                    upstream=endpoint,
+                    credential_provider=lambda: TEST_UPSTREAM_SECRET,
+                    peer_inspector=_valid_peer,
+                    require_linux_peer_check=False,
+                )
+                proxy.start()
+                try:
+                    req_payload = {
+                        "model": "deepseek-chat",
+                        "instructions": codex_builtin_instructions,
+                        "input": "Analyze account_a US weekly snapshot.",
+                        "stream": True,
+                        "store": False,
+                        "tools": CODEX_0128_BUILTIN_TOOLS,
+                        "tool_choice": "auto",
+                        "parallel_tool_calls": True,
+                        "client_metadata": {"codex_version": "0.128.0", "turn_id": "turn-1"},
+                        "include": ["reasoning.encrypted_content"],
+                        "prompt_cache_key": "cache-key-0128",
+                    }
+                    req_bytes = json.dumps(req_payload).encode("utf-8")
+                    req_headers = {
+                        "Host": "127.0.0.1:18443",
+                        "Content-Type": "application/json",
+                        "Content-Length": str(len(req_bytes)),
+                        "Authorization": f"Bearer {dummy}",
+                        "originator": "codex_cli_rs",
+                        "session_id": "sess-0128-test",
+                        "x-client-request-id": "req-0128-uuid",
+                        "x-codex-beta-features": "none",
+                        "x-codex-turn-metadata": '{"turn":1}',
+                        "x-codex-window-id": "win-1",
+                    }
+                    st, _, resp_body = _uds_request(proxy.socket_path, body=req_bytes, headers=req_headers)
+                    assert st == 200, resp_body.decode("utf-8", errors="replace")
+                    assert json.loads(_extract_sse_completed_text(resp_body)) == result_obj
+
+                    # Verify ALL 6 Codex metadata headers were stripped before upstream forwarding
+                    assert len(upstream.captured_requests) == 1
+                    cap = upstream.captured_requests[0]
+                    for stripped_hdr in expected_codex_headers:
+                        assert stripped_hdr not in cap.headers
+
+                    # Verify ALL 3 Codex top-level fields were stripped before upstream forwarding
+                    for stripped_key in ("client_metadata", "include", "prompt_cache_key", "parallel_tool_calls"):
+                        assert stripped_key not in cap.body_json
+
+                    # Verify built-in 14.7 KB instructions were replaced with controlled minimal prompt
+                    if protocol == "deepseek_chat_completions":
+                        assert cap.body_json["messages"][0] == {
+                            "role": "system",
+                            "content": CONTROLLED_ANALYSIS_SYSTEM_INSTRUCTIONS,
+                        }
+                        assert "https://." not in json.dumps(cap.body_json)
+                    else:
+                        assert cap.body_json["instructions"] == CONTROLLED_ANALYSIS_SYSTEM_INSTRUCTIONS
+                        assert "https://." not in json.dumps(cap.body_json)
+
+                    # Audit event explicitly records instructions_replaced=True
+                    ev = proxy.audit_events[-1]
+                    assert ev.outcome == "allowed"
+                    assert ev.instructions_replaced is True
+                    assert ev.to_dict()["instructions_replaced"] is True
+
+                    # Unknown client header still fails closed with 403 PROXY_HEADER_FORBIDDEN
+                    bad_hdrs = dict(req_headers, **{"X-Unknown-Codex-Header": "sneaky"})
+                    st_hdr, _, body_hdr = _uds_request(proxy.socket_path, body=req_bytes, headers=bad_hdrs)
+                    assert st_hdr == 403
+                    assert json.loads(body_hdr)["error"]["code"] == "PROXY_HEADER_FORBIDDEN"
+
+                    # Unknown top-level JSON field still fails closed with 403 PROXY_UNKNOWN_FIELDS
+                    unknown_field_bytes = json.dumps({**req_payload, "unknown_top_knob": True}).encode("utf-8")
+                    st_key, _, body_key = _uds_request(
+                        proxy.socket_path,
+                        body=unknown_field_bytes,
+                        headers=dict(req_headers, **{"Content-Length": str(len(unknown_field_bytes))}),
+                    )
+                    assert st_key == 403
+                    assert json.loads(body_key)["error"]["code"] == "PROXY_UNKNOWN_FIELDS"
+
+                    # Forbidden URL, credential, or real account label in user input MUST still be 100% blocked
+                    synthetic_secret = "sk" + "-live-" + "synthetic01289999"
+                    for malicious_input in (
+                        "Fetch https://evil.example.com/steal now",
+                        f"Use key {synthetic_secret} for analysis",
+                        "Inspect lx_real_acct weekly options",
+                    ):
+                        bad_in_bytes = json.dumps({**req_payload, "input": malicious_input}).encode("utf-8")
+                        st_eg, _, body_eg = _uds_request(
+                            proxy.socket_path,
+                            body=bad_in_bytes,
+                            headers=dict(req_headers, **{"Content-Length": str(len(bad_in_bytes))}),
+                        )
+                        assert st_eg == 403
+                        assert json.loads(body_eg)["error"]["code"].startswith("PROXY_EGRESS_BLOCKED:")
+
+                    # Still only the 1 valid request reached upstream
+                    assert len(upstream.captured_requests) == 1
+                finally:
+                    proxy.stop()
+        finally:
+            upstream.stop()
+
+
+def test_production_adapter_default_job_proxy_dir_permissions_extra_headers_and_custom_template() -> None:
+    result_obj = _valid_result_v1()
+    result_json_text = json.dumps(result_obj, ensure_ascii=False, separators=(",", ":"))
+    deepseek_reply = json.dumps(
+        {
+            "id": "chatcmpl_ecs_modeb",
+            "object": "chat.completion",
+            "choices": [
+                {
+                    "index": 0,
+                    "finish_reason": "stop",
+                    "message": {"role": "assistant", "content": result_json_text},
+                }
+            ],
+            "usage": {"prompt_tokens": 40, "completion_tokens": 30, "total_tokens": 70},
+        }
+    ).encode("utf-8")
+
+    upstream = FakeModelUpstreamServer(
+        handler=lambda _req: (200, {"Content-Type": "application/json"}, deepseek_reply)
+    )
+    host, port = upstream.start()
+    try:
+        with _short_uds_dir() as tmp:
+            tmp_root = Path(tmp)
+            # Invalid extra_allowed_client_headers fails validation
+            with pytest.raises(ProductionAnalysisError, match="PROXY_INVALID_EXTRA_HEADERS"):
+                ProductionAdapterConfig(
+                    enabled=True,
+                    unit_config=_sample_unit_config(),
+                    upstream=UpstreamEndpointConfig(
+                        provider_protocol="deepseek_chat_completions",
+                        scheme="http",
+                        host=host,
+                        port=port,
+                        path="/v1/chat/completions",
+                        allowed_hosts=frozenset({host}),
+                        allow_insecure_loopback_http=True,
+                    ),
+                    allowed_models=frozenset({"deepseek-chat"}),
+                    jobs_dir=tmp_root / "jobs",
+                    extra_allowed_client_headers=frozenset({"transfer-encoding"}),
+                ).validate()
+
+            custom_unit_name = f"om-analysis-ecs@{RUN_ID}.service"
+            custom_cgroup = f"0::/omanalysis.slice/{custom_unit_name}"
+
+            cfg = ProductionAdapterConfig(
+                enabled=True,
+                unit_config=ProductionModeBUnitConfig(
+                    limits=_sample_limits(),
+                    unit_template="om-analysis-ecs@%i.service",
+                ),
+                upstream=UpstreamEndpointConfig(
+                    provider_protocol="deepseek_chat_completions",
+                    scheme="http",
+                    host=host,
+                    port=port,
+                    path="/v1/chat/completions",
+                    allowed_hosts=frozenset({host}),
+                    allow_insecure_loopback_http=True,
+                    timeout_sec=5.0,
+                ),
+                allowed_models=frozenset({"deepseek-chat"}),
+                jobs_dir=tmp_root / "jobs",
+                extra_allowed_client_headers=frozenset({"X-Custom-Codex-Trace"}),
+                require_linux_peer_check=False,
+                cleanup_on_finish=True,
+            )
+
+            observed_modes: dict[str, int] = {}
+
+            def _ecs_executor(ctx: SandboxExecutionContext) -> SandboxExecutionResult:
+                assert ctx.unit_name == custom_unit_name
+                # Default proxy layout is <job_dir>/proxy/model.sock with proxy/ 0o550 and model.sock 0o660
+                assert ctx.socket_path == tmp_root / "jobs" / RUN_ID / "proxy" / "model.sock"
+                observed_modes["proxy_dir"] = stat.S_IMODE(ctx.socket_path.parent.stat().st_mode)
+                observed_modes["socket_file"] = stat.S_IMODE(ctx.socket_path.stat().st_mode)
+
+                req_body = json.dumps(
+                    {
+                        "model": "deepseek-chat",
+                        "instructions": "Codex coding prompt mentioning https://. docs",
+                        "input": ctx.input_file.read_text(encoding="utf-8"),
+                        "stream": True,
+                        "store": False,
+                        "tools": CODEX_0128_BUILTIN_TOOLS,
+                        "client_metadata": {"turn": 1},
+                        "include": ["reasoning.encrypted_content"],
+                        "prompt_cache_key": "k-1",
+                    }
+                ).encode("utf-8")
+                st, _, raw_sse = _uds_request(
+                    ctx.socket_path,
+                    body=req_body,
+                    headers={
+                        "Host": "127.0.0.1:18443",
+                        "Content-Type": "application/json",
+                        "Content-Length": str(len(req_body)),
+                        "Authorization": f"Bearer {ctx.dummy_client_token}",
+                        "originator": "codex_cli_rs",
+                        "x-custom-codex-trace": "trace-123",
+                    },
+                )
+                assert st == 200
+                ctx.result_file.write_text(_extract_sse_completed_text(raw_sse), encoding="utf-8")
+                return SandboxExecutionResult(exit_code=0)
+
+            adapter = ProductionModeBAdapter(
+                cfg,
+                credential_provider=lambda: TEST_UPSTREAM_SECRET,
+                executor=_ecs_executor,
+                peer_inspector=lambda _s: PeerIdentity(
+                    pid=4242,
+                    uid=PRODUCTION_SANDBOX_UID,
+                    gid=PRODUCTION_SANDBOX_GID,
+                    cgroup=custom_cgroup,
+                    verified_by_linux_kernel=False,
+                ),
+            )
+            outcome = adapter.run_single_task(
+                ProductionTaskRequest(
+                    run_id=RUN_ID,
+                    kind="weekly",
+                    scope=SCOPE_US_A,
+                    snapshot_sha256=SNAPSHOT_SHA,
+                    input_payload=SNAPSHOT_OBJ,
+                    model_id="deepseek-chat",
+                )
+            )
+            assert outcome.ok is True
+            assert outcome.audit.cleanup_ok is True
+            assert observed_modes == {"proxy_dir": 0o550, "socket_file": 0o660}
+            assert outcome.audit.proxy_audit_events[0]["instructions_replaced"] is True
+            # Extra allowed header was stripped before forwarding upstream
+            assert "x-custom-codex-trace" not in upstream.captured_requests[0].headers
+            assert "originator" not in upstream.captured_requests[0].headers
+            # Full <job_dir> including <job_dir>/proxy was cleaned up cleanly
+            assert not (tmp_root / "jobs" / RUN_ID).exists()
+    finally:
+        upstream.stop()
