@@ -41,6 +41,14 @@ from tests.service_deploy_test_support import (
     _credential_migration_runner,
 )
 
+_DETERMINISTIC_BOT_SMOKE_IMPORT = (
+    "import src.application.bot.control.inbound_service; "
+    "import src.application.bot.control.audit; "
+    "import src.application.bot.control.runtime; "
+    "import src.application.bot.host_store; "
+    "import src.application.bot.host_schema"
+)
+
 
 @pytest.fixture(autouse=True)
 def _offline_published_release_metadata(
@@ -2622,7 +2630,7 @@ def test_service_upgrade_bot_prepare_failure_keeps_current_and_precedes_config(m
         if command[:3] == [CURRENT_PYTHON, "-m", "venv"]:
             _create_fake_venv_python_at(Path(command[-1]))
             return subprocess.CompletedProcess(command, 0, stdout="venv\n", stderr="")
-        if command[1:] == ["-c", service_upgrade_module._DETERMINISTIC_BOT_SMOKE_IMPORT]:
+        if command[1:] == ["-c", _DETERMINISTIC_BOT_SMOKE_IMPORT]:
             return subprocess.CompletedProcess(command, 1, stdout="", stderr="Bot import failed\n")
         _fake_dependency_wheel(command)
         return subprocess.CompletedProcess(command, 0, stdout="ok\n", stderr="")
@@ -2643,8 +2651,11 @@ def test_service_upgrade_bot_prepare_failure_keeps_current_and_precedes_config(m
     assert "import src.application.bot.control.inbound_service" in out["error"]
     assert out["operations"][-1]["returncode"] == 1
     assert out["operations"][-1]["stderr"] == "Bot import failed\n"
-    assert out["operations"][-1]["command"] == [str(target / ".venv/bin/python"), "-c",
-                                                service_upgrade_module._DETERMINISTIC_BOT_SMOKE_IMPORT]
+    assert out["operations"][-1]["command"] == [
+        str(target / ".venv/bin/python"),
+        "-c",
+        _DETERMINISTIC_BOT_SMOKE_IMPORT,
+    ]
     assert out["operations"][-1]["ok"] is False
     assert out["runtime_prepare"]["duration_seconds"] >= 0
 
@@ -5322,7 +5333,7 @@ def transition_case(monkeypatch, tmp_path):
                 return result()
             if command[1:2] == ["scripts/release_check.py"] or command == ["./om-agent", "spec"]:
                 return result()
-            if command[1:] == ["-c", upgrade._DETERMINISTIC_BOT_SMOKE_IMPORT]:
+            if command[1:] == ["-c", _DETERMINISTIC_BOT_SMOKE_IMPORT]:
                 return result()
             if command[:3] in (["./om", "config", "build"], ["./om", "config", "build-bot"]):
                 emit("build", command=command)
