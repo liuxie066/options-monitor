@@ -1287,3 +1287,62 @@ def test_stream_stops_at_invalid_frame_and_enforces_bounds() -> None:
             fake_proxy._read_validated_sse(BytesIO(valid), replace(auth, **limit))
     with pytest.raises(Trial1b0Error, match="PROXY_SSE_INCOMPLETE_TERMINAL"):
         fake_proxy._read_validated_sse(BytesIO(valid[:-1]), auth)
+
+
+def test_egress_guard_single_digit_suffix_matchers_are_linear_and_preserve_semantics() -> None:
+    import time
+
+    from src.application.analysis import egress_guard
+    from src.application.analysis.contracts import AnalysisExportError
+
+    pad = " " * 50000
+    t0 = time.perf_counter()
+    for text in (
+        f"本户:{pad}5",
+        f"账户{pad}5",
+        f"账户:{pad}$ {pad}5",
+        f"account is{pad}5",
+    ):
+        with pytest.raises(AnalysisExportError, match="EGRESS_SENSITIVE_LITERAL_BLOCKED"):
+            egress_guard.validate_egress_text(
+                text,
+                field_name="redos_block",
+                forbidden_literals=("5",),
+                max_length=120000,
+            )
+
+    for text in (
+        f"${pad}5",
+        f"usd {pad}5",
+        f"iv:{pad}5",
+        f"本户{pad}5%",
+    ):
+        assert (
+            egress_guard.validate_egress_text(
+                text,
+                field_name="redos_allow",
+                forbidden_literals=("5",),
+                max_length=120000,
+            )
+            == text
+        )
+
+    for benign_long in (
+        f"-----BEGIN{pad}END",
+        f"券商号{pad}END",
+        f"本户{pad}END",
+        f"账户{pad}END",
+        f"${pad}END",
+        f"usd {pad}END",
+        f"iv:{pad}END",
+    ):
+        assert (
+            egress_guard.validate_egress_text(
+                benign_long,
+                field_name="redos_benign",
+                forbidden_literals=("5",),
+                max_length=120000,
+            )
+            == benign_long
+        )
+    assert time.perf_counter() - t0 < 2.0
