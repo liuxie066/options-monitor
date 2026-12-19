@@ -1,17 +1,14 @@
 from __future__ import annotations
 
 import json
+from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from src.application.agent_tool_config import repo_base, resolve_runtime_config_path
 from src.application.agent_tool_contracts import AgentToolError, build_response
 from src.application.bot.control.contracts import BotInboundRequest, ControlCommand
-from src.application.bot.control.llm_model_profiles import (
-    configured_model_profiles_payload,
-    current_model_payload,
-    switch_active_model_profile,
-)
 from src.application.bot.control.operation_lifecycle import (
     cancel_pending_operation_or_raise,
     confirm_and_apply_operation,
@@ -21,16 +18,56 @@ from src.application.bot.control.operation_lifecycle import (
 from src.application.bot.control.operation_policy import enforce_model_write_allowed
 from src.application.bot.control.operation_store import InboundOperationStore
 from src.application.bot.control.operation_status_text import operation_candidate_hint
-from src.application.config_authoring_transaction import config_source_sha256, publish_yaml_config_generation
-from src.application.config_yaml import default_yaml_bot_config_path, default_yaml_config_path, load_yaml_config_file, resolve_yaml_config_path
 from src.application.runtime_config_freshness import GENERATED_KEY
-from src.application.config_yaml import RESOLVED_KEY
 from src.application.payload_helpers import optional_text as _optional_text
 from src.application.payload_helpers import nested, required_text
-from functools import partial
 
 
+_RESOLVED_KEY = "_resolved"
 _required_text = partial(required_text, error=lambda m: AgentToolError(code="NEEDS_CLARIFICATION", message=m))
+
+
+@dataclass(frozen=True)
+class ModelOperationDeps:
+    configured_model_profiles_payload: Callable[..., dict[str, Any]]
+    current_model_payload: Callable[..., dict[str, Any]]
+    switch_active_model_profile: Callable[..., tuple[dict[str, Any], Any]]
+    config_source_sha256: Callable[[Path], str]
+    publish_yaml_config_generation: Callable[..., dict[str, Any]]
+    default_yaml_bot_config_path: Callable[..., Path]
+    default_yaml_config_path: Callable[..., Path]
+    load_yaml_config_file: Callable[[Path], dict[str, Any]]
+    resolve_yaml_config_path: Callable[..., Path]
+
+
+def _default_model_operation_deps() -> ModelOperationDeps:
+    from src.application.bot.control.llm_model_profiles import (
+        configured_model_profiles_payload,
+        current_model_payload,
+        switch_active_model_profile,
+    )
+    from src.application.config_authoring_transaction import (
+        config_source_sha256,
+        publish_yaml_config_generation,
+    )
+    from src.application.config_yaml import (
+        default_yaml_bot_config_path,
+        default_yaml_config_path,
+        load_yaml_config_file,
+        resolve_yaml_config_path,
+    )
+
+    return ModelOperationDeps(
+        configured_model_profiles_payload=configured_model_profiles_payload,
+        current_model_payload=current_model_payload,
+        switch_active_model_profile=switch_active_model_profile,
+        config_source_sha256=config_source_sha256,
+        publish_yaml_config_generation=publish_yaml_config_generation,
+        default_yaml_bot_config_path=default_yaml_bot_config_path,
+        default_yaml_config_path=default_yaml_config_path,
+        load_yaml_config_file=load_yaml_config_file,
+        resolve_yaml_config_path=resolve_yaml_config_path,
+    )
 
 
 LIST_INTENTS = frozenset({"model_list"})
@@ -48,38 +85,46 @@ def handle_model_operation(
     *,
     command_id: str,
     store: InboundOperationStore,
+    deps: ModelOperationDeps | None = None,
 ) -> dict[str, Any]:
     if intent.intent_name in LIST_INTENTS:
-        return _list_models(request)
+        return _list_models(request, deps=deps or _default_model_operation_deps())
     policy = enforce_model_write_allowed(channel=request.channel, sender_id=request.sender_id)
     if intent.intent_name in PREVIEW_INTENTS:
-        payload = _build_model_payload(intent.intent_name, dict(intent.arguments), request=request)
+        resolved_deps = deps or _default_model_operation_deps()
+        payload = _build_model_payload(intent.intent_name, dict(intent.arguments), request=request, deps=resolved_deps)
         return _preview_and_save(
             payload,
             request=request,
             command_id=command_id,
             store=store,
             ttl_seconds=policy.confirm_ttl_seconds,
+            deps=resolved_deps,
         )
     if intent.intent_name == "model_confirm":
-        return _confirm_operation(operation_id=_optional_text(intent.arguments.get("operation_id")), request=request, store=store)
+        return _confirm_operation(
+            operation_id=_optional_text(intent.arguments.get("operation_id")),
+            request=request,
+            store=store,
+            deps=deps or _default_model_operation_deps(),
+        )
     if intent.intent_name == "model_cancel":
         return _cancel_operation(operation_id=_optional_text(intent.arguments.get("operation_id")), request=request, store=store)
     raise AgentToolError(code="INPUT_ERROR", message=f"unsupported Bot model operation intent: {intent.intent_name}")
 
 
-def _list_models(request: BotInboundRequest) -> dict[str, Any]:
-    config_yaml_path = _resolve_config_yaml_path(request)
-    config_doc = load_yaml_config_file(config_yaml_path)
-    bot_config_path = _resolve_bot_config_path(request, config_yaml_path=config_yaml_path)
+def _list_models(request: BotInboundRequest, *, deps: ModelOperationDeps) -> dict[str, Any]:
+    config_yaml_path = _resolve_config_yaml_path(request, deps=deps)
+    config_doc = deps.load_yaml_config_file(config_yaml_path)
+    bot_config_path = _resolve_bot_config_path(request, config_yaml_path=config_yaml_path, deps=deps)
     runtime_bot_cfg = _load_json_if_exists(bot_config_path)
-    payload = configured_model_profiles_payload(
+    payload = deps.configured_model_profiles_payload(
         config_doc=config_doc,
         repo_root=repo_base(),
     )
     payload["config_yaml_path"] = str(config_yaml_path)
     payload["bot_config_path"] = str(bot_config_path)
-    payload["current"] = current_model_payload(
+    payload["current"] = deps.current_model_payload(
         config_doc=config_doc,
         runtime_bot_config=runtime_bot_cfg,
     )
@@ -98,6 +143,7 @@ def _preview_and_save(
     command_id: str,
     store: InboundOperationStore,
     ttl_seconds: int,
+    deps: ModelOperationDeps,
 ) -> dict[str, Any]:
     return preview_and_save_operation(
         payload,
@@ -106,12 +152,18 @@ def _preview_and_save(
         store=store,
         ttl_seconds=ttl_seconds,
         tool_name="inbound.model",
-        preview_operation=_preview_operation,
+        preview_operation=lambda item: _preview_operation(item, deps=deps),
         render=render_model_response,
     )
 
 
-def _confirm_operation(*, operation_id: str | None, request: BotInboundRequest, store: InboundOperationStore) -> dict[str, Any]:
+def _confirm_operation(
+    *,
+    operation_id: str | None,
+    request: BotInboundRequest,
+    store: InboundOperationStore,
+    deps: ModelOperationDeps,
+) -> dict[str, Any]:
     return confirm_and_apply_operation(
         operation_id=operation_id,
         request=request,
@@ -123,8 +175,8 @@ def _confirm_operation(*, operation_id: str | None, request: BotInboundRequest, 
         expired_hint=_EXPIRED_HINT,
         hash_mismatch_message="pending model operation payload hash mismatch; refusing to write config",
         apply_failure_message="model switch failed before config write could be confirmed",
-        preview_operation=_preview_operation,
-        apply_operation=_apply_operation,
+        preview_operation=lambda item: _preview_operation(item, deps=deps),
+        apply_operation=lambda item: _apply_operation(item, deps=deps),
         render=render_model_response,
     )
 
@@ -171,9 +223,15 @@ def _model_candidate_hint(action: str, candidates: Any) -> str:
     return operation_candidate_hint("/confirm model" if action == "确认" else "/cancel model", candidates, heading="候选切换")
 
 
-def _build_model_payload(operation_type: str, arguments: dict[str, Any], *, request: BotInboundRequest) -> dict[str, Any]:
-    config_yaml_path = _resolve_config_yaml_path(request)
-    bot_config_path = _resolve_bot_config_path(request, config_yaml_path=config_yaml_path)
+def _build_model_payload(
+    operation_type: str,
+    arguments: dict[str, Any],
+    *,
+    request: BotInboundRequest,
+    deps: ModelOperationDeps,
+) -> dict[str, Any]:
+    config_yaml_path = _resolve_config_yaml_path(request, deps=deps)
+    bot_config_path = _resolve_bot_config_path(request, config_yaml_path=config_yaml_path, deps=deps)
     runtime_root = bot_config_path.parent.parent if bot_config_path.parent.name == "resolved" else config_yaml_path.parent
     return {
         "schema_version": "1.0",
@@ -185,20 +243,21 @@ def _build_model_payload(operation_type: str, arguments: dict[str, Any], *, requ
             "config_yaml_path": str(config_yaml_path),
             "bot_config_path": str(bot_config_path),
             "runtime_root": str(runtime_root),
-            "source_sha256": config_source_sha256(config_yaml_path),
+            "source_sha256": deps.config_source_sha256(config_yaml_path),
         },
     }
 
 
-def _preview_operation(payload: dict[str, Any]) -> dict[str, Any]:
-    config_yaml_path, bot_config_path, config_doc = _load_config_for_payload(payload)
+def _preview_operation(payload: dict[str, Any], *, deps: ModelOperationDeps | None = None) -> dict[str, Any]:
+    resolved_deps = deps or _default_model_operation_deps()
+    config_yaml_path, bot_config_path, config_doc = _load_config_for_payload(payload, deps=resolved_deps)
     target = _target_profile(payload)
-    before = current_model_payload(
+    before = resolved_deps.current_model_payload(
         config_doc=config_doc,
         runtime_bot_config=_load_json_if_exists(bot_config_path),
     )
-    after_doc, profile = switch_active_model_profile(config_doc, name=target)
-    after = current_model_payload(config_doc=after_doc)
+    after_doc, profile = resolved_deps.switch_active_model_profile(config_doc, name=target)
+    after = resolved_deps.current_model_payload(config_doc=after_doc)
     return {
         "config_yaml_path": str(config_yaml_path),
         "bot_config_path": str(bot_config_path),
@@ -212,21 +271,22 @@ def _preview_operation(payload: dict[str, Any]) -> dict[str, Any]:
         "before": before,
         "after": after,
         "source_revision": {
-            "before_sha256": config_source_sha256(config_yaml_path),
+            "before_sha256": resolved_deps.config_source_sha256(config_yaml_path),
         },
     }
 
 
-def _apply_operation(payload: dict[str, Any]) -> dict[str, Any]:
-    config_yaml_path, bot_config_path, config_doc = _load_config_for_payload(payload)
+def _apply_operation(payload: dict[str, Any], *, deps: ModelOperationDeps | None = None) -> dict[str, Any]:
+    resolved_deps = deps or _default_model_operation_deps()
+    config_yaml_path, bot_config_path, config_doc = _load_config_for_payload(payload, deps=resolved_deps)
     target = _target_profile(payload)
-    after_doc, profile = switch_active_model_profile(config_doc, name=target)
+    after_doc, profile = resolved_deps.switch_active_model_profile(config_doc, name=target)
     config = payload.get("config") if isinstance(payload.get("config"), dict) else {}
     runtime_root = _resolve_path(
         config.get("runtime_root"),
         default=bot_config_path.parent.parent if bot_config_path.parent.name == "resolved" else config_yaml_path.parent,
     )
-    transaction = publish_yaml_config_generation(
+    transaction = resolved_deps.publish_yaml_config_generation(
         repo_root=repo_base(),
         config_yaml_path=config_yaml_path,
         config_doc=after_doc,
@@ -325,17 +385,17 @@ def render_model_response(
     return "\n".join(str(line) for line in lines)
 
 
-def _load_config_for_payload(payload: dict[str, Any]) -> tuple[Path, Path, dict[str, Any]]:
+def _load_config_for_payload(payload: dict[str, Any], *, deps: ModelOperationDeps) -> tuple[Path, Path, dict[str, Any]]:
     config = payload.get("config") if isinstance(payload.get("config"), dict) else {}
-    config_yaml_path = resolve_yaml_config_path(config.get("config_yaml_path"), repo_root=repo_base())
+    config_yaml_path = deps.resolve_yaml_config_path(config.get("config_yaml_path"), repo_root=repo_base())
     bot_config_path = _resolve_path(
         config.get("bot_config_path"),
-        default=default_yaml_bot_config_path(repo_root=repo_base()),
+        default=deps.default_yaml_bot_config_path(repo_root=repo_base()),
     )
-    return config_yaml_path, bot_config_path, load_yaml_config_file(config_yaml_path)
+    return config_yaml_path, bot_config_path, deps.load_yaml_config_file(config_yaml_path)
 
 
-def _resolve_config_yaml_path(request: BotInboundRequest) -> Path:
+def _resolve_config_yaml_path(request: BotInboundRequest, *, deps: ModelOperationDeps) -> Path:
     repo_root = repo_base()
     for raw_path in (request.bot_config_path, request.config_path):
         path_text = str(raw_path or "").strip()
@@ -356,17 +416,22 @@ def _resolve_config_yaml_path(request: BotInboundRequest) -> Path:
             config_yaml = _config_yaml_path_from_json(runtime_path, repo_root=repo_root)
             if config_yaml is not None:
                 return config_yaml
-    return default_yaml_config_path(repo_root=repo_root)
+    return deps.default_yaml_config_path(repo_root=repo_root)
 
 
-def _resolve_bot_config_path(request: BotInboundRequest, *, config_yaml_path: Path) -> Path:
+def _resolve_bot_config_path(
+    request: BotInboundRequest,
+    *,
+    config_yaml_path: Path,
+    deps: ModelOperationDeps,
+) -> Path:
     if request.bot_config_path:
-        return _resolve_path(request.bot_config_path, default=default_yaml_bot_config_path(repo_root=repo_base()))
+        return _resolve_path(request.bot_config_path, default=deps.default_yaml_bot_config_path(repo_root=repo_base()))
     if request.config_path:
         runtime_path = _resolve_path(request.config_path, default=Path())
         return (runtime_path.parent / "resolved" / "config.bot.json").resolve()
     del config_yaml_path
-    return default_yaml_bot_config_path(repo_root=repo_base())
+    return deps.default_yaml_bot_config_path(repo_root=repo_base())
 
 
 def _config_yaml_path_from_json(path: Path, *, repo_root: Path) -> Path | None:
@@ -374,7 +439,7 @@ def _config_yaml_path_from_json(path: Path, *, repo_root: Path) -> Path | None:
     if not payload:
         return None
     for candidate in (
-        _optional_text(nested(payload, RESOLVED_KEY, "config_yaml_path")),
+        _optional_text(nested(payload, _RESOLVED_KEY, "config_yaml_path")),
         _optional_text(nested(payload, GENERATED_KEY, "config_yaml_path")),
         _generated_source_path(payload),
     ):
@@ -442,4 +507,4 @@ def _markets_in_doc(config_doc: dict[str, Any]) -> list[str]:
     if not isinstance(markets, dict):
         return []
     return [market for market in ("us", "hk") if isinstance(markets.get(market), dict)]
-__all__ = ["handle_model_operation", "render_model_response"]
+__all__ = ["ModelOperationDeps", "handle_model_operation", "render_model_response"]

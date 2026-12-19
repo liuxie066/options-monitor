@@ -1,11 +1,14 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
 from src.application.agent_tool_contracts import mask_path
 from src.application.agent_tool_registry import pure_read_tool_names, pure_read_toolsets
-from src.application.bot.control.config_loader import load_bot_config
+from src.application.bot.control.config_loader import (
+    load_bot_config,
+    load_bot_config_with_status,
+)
 from src.application.llm_provider_registry import (
     is_supported_llm_provider,
     normalize_llm_provider,
@@ -16,9 +19,62 @@ from src.application.llm_provider_registry import (
 from src.application.bot.control.settings import BotSettings, BotLlmSettings
 from src.application.settings import build_effective_env
 from src.application.secret_store import SecretProvider, resolve_secret_status
-from src.infrastructure.openai_chat_completions import resolve_chat_completions_url
-from src.infrastructure.openai_responses import resolve_responses_url
 from src.infrastructure.secret_store.factory import build_secret_provider
+
+
+def check_bot_control_status(
+    *,
+    repo_root: str | Path,
+    config_path: str | Path | None = None,
+    env_file: str | Path | None = None,
+    include_local_env_file: bool = True,
+) -> dict[str, Any]:
+    """Deterministic Bot configuration and capability check without loading legacy model providers."""
+    explicit_config_path = bool(config_path is not None and str(config_path).strip())
+    path, cfg, config_loaded = load_bot_config_with_status(
+        config_path=config_path,
+        repo_root=repo_root,
+        missing_ok=not explicit_config_path,
+    )
+    runtime_settings = BotSettings.from_runtime_config(cfg)
+    effective_env = build_effective_env(
+        repo_root=repo_root,
+        env_file=env_file,
+        include_local_env_file=include_local_env_file,
+    )
+    checks: list[dict[str, Any]] = []
+    validation_ok = _append_bot_config_check(
+        checks,
+        cfg=cfg,
+        settings=runtime_settings,
+        loaded=config_loaded,
+    )
+    error_count = sum(1 for item in checks if item.get("status") == "error")
+    warning_count = sum(1 for item in checks if item.get("status") == "warn")
+    ok = bool(validation_ok) and error_count == 0
+    return {
+        "summary": {
+            "ok": ok,
+            "status": "ready" if ok and runtime_settings.enabled else ("disabled" if ok else "error"),
+            "bot_enabled": bool(runtime_settings.enabled),
+            "configured_enabled": bool(runtime_settings.enabled),
+            "readiness_scope": "deterministic_configuration",
+            "error_count": error_count,
+            "warning_count": warning_count,
+        },
+        "config": {
+            "config_kind": "bot",
+            "config_path": mask_path(path),
+            "loaded": config_loaded,
+        },
+        "env": {
+            "env_file": mask_path(effective_env.env_file) if effective_env.env_file is not None else None,
+            "env_file_loaded": bool(effective_env.env_file_loaded),
+            "warnings": ["env settings warning" for _item in effective_env.warnings],
+        },
+        "capabilities": _capability_summary(),
+        "checks": checks,
+    }
 
 
 def check_bot_llm(
@@ -99,8 +155,8 @@ def check_bot_llm(
         "llm": {
             **settings.public_payload(),
             "endpoint_url": _provider_endpoint_url(settings),
-            "responses_url": resolve_responses_url(settings.base_url) if _provider_api_kind(settings) == "responses" else None,
-            "chat_completions_url": resolve_chat_completions_url(settings.base_url)
+            "responses_url": _resolve_legacy_responses_url(settings.base_url) if _provider_api_kind(settings) == "responses" else None,
+            "chat_completions_url": _resolve_legacy_chat_completions_url(settings.base_url)
             if _provider_api_kind(settings) == "chat_completions"
             else None,
             "api_key_configured": (
@@ -117,8 +173,15 @@ def check_bot_llm(
     }
 
 
-def _append_bot_config_check(checks: list[dict[str, Any]], *, cfg: dict[str, Any], settings: BotSettings) -> bool:
-    if not cfg:
+def _append_bot_config_check(
+    checks: list[dict[str, Any]],
+    *,
+    cfg: dict[str, Any],
+    settings: BotSettings,
+    loaded: bool | None = None,
+) -> bool:
+    is_loaded = bool(cfg) if loaded is None else bool(loaded)
+    if not is_loaded:
         checks.append({
             "name": "bot_config",
             "status": "warn",
@@ -195,10 +258,10 @@ def _config_checks(settings: BotLlmSettings, *, secret_provider: SecretProvider)
         "value": {
             "base_url": settings.base_url,
             "endpoint_url": _provider_endpoint_url(settings),
-            "responses_url": resolve_responses_url(settings.base_url)
+            "responses_url": _resolve_legacy_responses_url(settings.base_url)
             if _provider_api_kind(settings) == "responses"
             else None,
-            "chat_completions_url": resolve_chat_completions_url(settings.base_url)
+            "chat_completions_url": _resolve_legacy_chat_completions_url(settings.base_url)
             if _provider_api_kind(settings) == "chat_completions"
             else None,
         },
@@ -278,10 +341,22 @@ def _provider_api_kind(settings: BotLlmSettings) -> str:
     return provider_api_kind(provider)
 
 
+def _resolve_legacy_chat_completions_url(base_url: str) -> str:
+    from src.infrastructure.openai_chat_completions import resolve_chat_completions_url
+
+    return resolve_chat_completions_url(base_url)
+
+
+def _resolve_legacy_responses_url(base_url: str) -> str:
+    from src.infrastructure.openai_responses import resolve_responses_url
+
+    return resolve_responses_url(base_url)
+
+
 def _provider_endpoint_url(settings: BotLlmSettings) -> str:
     if _provider_api_kind(settings) == "chat_completions":
-        return resolve_chat_completions_url(settings.base_url)
-    return resolve_responses_url(settings.base_url)
+        return _resolve_legacy_chat_completions_url(settings.base_url)
+    return _resolve_legacy_responses_url(settings.base_url)
 
 
 def _base_url_message(settings: BotLlmSettings) -> str:

@@ -7,11 +7,13 @@ import re
 import sqlite3
 import time
 import uuid
+from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any
 
 from src.application.bot.contracts import contract_from_payload
+from src.application.bot.host_schema import ensure_memory_schema
 from src.infrastructure.io_utils import utc_now as _now
 
 
@@ -53,7 +55,7 @@ def scope_from_contract(contract: Any, allowed_accounts: Any = ()) -> MemoryScop
     generation = str(data.get("read_generation") or "").strip()
     bot_path = str(data.get("bot_config_path") or "").strip()
     if generation or bot_path:
-        from src.application.bot.model_config import load_bot_read_scope
+        from src.application.bot.control.config_loader import load_bot_read_scope
 
         primary = key or ("hk" if path.lower().endswith("config.hk.json") else "us")
         markets, expected = load_bot_read_scope(config_path=bot_path, primary_market=primary)
@@ -65,22 +67,7 @@ def scope_from_contract(contract: Any, allowed_accounts: Any = ()) -> MemoryScop
 
 
 def ensure_schema(conn: sqlite3.Connection) -> None:
-    conn.executescript("""
-        CREATE TABLE IF NOT EXISTS bot_memory (
-            id TEXT PRIMARY KEY, owner_scope TEXT NOT NULL, account_scope TEXT,
-            kind TEXT NOT NULL, content TEXT NOT NULL, source_refs_json TEXT NOT NULL,
-            superseded_source_refs_json TEXT NOT NULL DEFAULT '[]', source_time TEXT NOT NULL,
-            revision INTEGER NOT NULL, state TEXT NOT NULL, updated_at TEXT NOT NULL
-        );
-        CREATE INDEX IF NOT EXISTS bot_memory_scope ON bot_memory(owner_scope, state, account_scope, kind, updated_at);
-        CREATE TABLE IF NOT EXISTS bot_memory_jobs (
-            run_id TEXT PRIMARY KEY, owner_scope TEXT NOT NULL, source_refs_json TEXT NOT NULL,
-            memory_epoch INTEGER NOT NULL, lease_id TEXT, lease_until REAL,
-            attempt INTEGER NOT NULL DEFAULT 0, state TEXT NOT NULL DEFAULT 'pending',
-            cost_json TEXT NOT NULL DEFAULT '{}', last_error TEXT, updated_at TEXT NOT NULL
-        );
-        CREATE INDEX IF NOT EXISTS bot_memory_jobs_pending ON bot_memory_jobs(state, updated_at);
-    """)
+    ensure_memory_schema(conn)
 
 
 def _json(value: Any) -> str:
@@ -115,13 +102,24 @@ def _public(row: dict) -> dict:
 
 
 class BotMemoryStore:
-    """Composition only: schema and connection lifetime remain owned by BotHostStore."""
+    """Composition only: connection lifetime remains owned by BotHostStore; memory schema is initialized on legacy entry."""
 
     def __init__(self, host_store: Any) -> None:
         self.host_store = host_store
+        self._schema_ready = False
+        if hasattr(host_store, "_ensure_schema") and hasattr(host_store, "_connect"):
+            self._ensure_schema()
+
+    def _ensure_schema(self) -> None:
+        if self._schema_ready:
+            return
+        self.host_store._ensure_schema()
+        with closing(self.host_store._connect()) as conn, conn:
+            ensure_schema(conn)
+        self._schema_ready = True
 
     def _connect(self) -> sqlite3.Connection:
-        # Host calls ensure_schema once during its own schema initialization.
+        self._ensure_schema()
         conn = self.host_store._connect()
         conn.execute("PRAGMA busy_timeout=100")
         return conn

@@ -99,7 +99,7 @@ def resolve_trusted_config_scope(*, config_key: str | None, config_path: str | N
 
 def resolve_replay_authorization(request: Any) -> dict[str, Any]:
     """Freeze channel authority from validated owners, never cached response content."""
-    from src.application.bot.model_config import load_bot_read_scope
+    from src.application.bot.control.config_loader import load_bot_read_scope
     from src.application.conversation_scope import derive_session_id
 
     identity = {

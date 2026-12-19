@@ -69,6 +69,7 @@ def _run_research_collect(
             read_json_object_or_empty=_read_json_object_or_empty,
             repo_base=repo_base_fn,
             mask_path=mask_path,
+            include_legacy_llm_diagnostics=False,
         )
 
     def _healthcheck_tool(payload: dict[str, Any]) -> tuple[dict[str, Any], list[str], dict[str, Any]]:

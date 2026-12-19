@@ -13,6 +13,10 @@ from uuid import uuid4
 
 from src.application.agent_tool_contracts import AgentToolError, mask_path
 from src.application.agent_tool_config import repo_base
+from src.application.inbound_audit_paths import (
+    default_audit_db_path as _default_audit_db_path,
+    inbound_sqlite_error,
+)
 from src.application.settings import build_effective_env
 from src.infrastructure.private_storage import (
     connect_private_sqlite,
@@ -57,13 +61,9 @@ def _audit_schema_header_token(path: Path) -> tuple[int, int, int, int] | None:
 def default_audit_db_path(
     *, repo_root: str | Path | None = None, environ: Mapping[str, str] | None = None,
 ) -> Path:
-    root = Path(repo_root).expanduser() if repo_root is not None else repo_base()
-    values = environ if environ is not None else build_effective_env(repo_root=repo_root).values
-    raw = str(values.get("OM_INBOUND_AUDIT_DB") or "").strip()
-    if raw:
-        path = Path(raw).expanduser()
-        return private_path(path if path.is_absolute() else root / path)
-    return private_path(root / "output_shared" / "state" / "inbound_control.sqlite3")
+    effective_root = repo_root if repo_root is not None else repo_base()
+    effective_env = environ if environ is not None else build_effective_env(repo_root=repo_root).values
+    return _default_audit_db_path(repo_root=effective_root, environ=effective_env)
 
 
 def build_command_id(*, channel: str, sender_id: str, message_id: str | None, text: str) -> str:
@@ -507,18 +507,6 @@ def connect_inbound_sqlite(path: Path, *, deadline_monotonic: float | None = Non
         return connect_private_sqlite(path, timeout=timeout)
     except (OSError, sqlite3.Error) as exc:
         raise inbound_sqlite_error(path, exc) from exc
-
-
-def inbound_sqlite_error(path: Path, exc: BaseException) -> AgentToolError:
-    return AgentToolError(
-        code="CONFIG_ERROR",
-        message="failed to open inbound audit SQLite database",
-        hint="Set OM_INBOUND_AUDIT_DB to a writable SQLite path, or pass --audit-db for local one-shot testing.",
-        details={
-            "audit_db": mask_path(path),
-            "error_type": type(exc).__name__,
-        },
-    )
 
 
 def _json(value: Any) -> str:

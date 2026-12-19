@@ -97,8 +97,8 @@ def parse_bot_control_command(
     if command in _COMMANDS["pending_operations"]:
         _reject_extra(command, args)
         return _intent("pending_operations")
-    if command in _COMMANDS["model_list"] or command in _COMMANDS["model_use"]:
-        return _parse_model_command(command, args)
+    if is_model_command(command):
+        return parse_model_command(command, args)
     if command in _COMMANDS["attribution_preview"]:
         if len(args) == 3 and args[0] in account_set and args[1] == "batch":
             try:
@@ -539,7 +539,11 @@ def _parse_logs(command: str, args: list[str]) -> ControlCommand:
     return _intent("runtime_logs", {"run_id": args[0], "kind": "all", "lines": 50})
 
 
-def _parse_model_command(command: str, args: list[str]) -> ControlCommand:
+def is_model_command(command: str) -> bool:
+    return command in _COMMANDS["model_list"] or command in _COMMANDS["model_use"]
+
+
+def parse_model_command(command: str, args: list[str]) -> ControlCommand:
     if not args:
         return _intent("model_list")
     action = args[0].lower()
@@ -552,6 +556,9 @@ def _parse_model_command(command: str, args: list[str]) -> ControlCommand:
             raise _bad_arg(command, " ".join(args[1:]), "支持：/model use <name>。")
         return _intent("model_use", {"model_profile": args[1]})
     raise _bad_arg(command, args[0], "支持：/model、/model list、/model use <name>。")
+
+
+_parse_model_command = parse_model_command
 
 
 def _parse_operation_command(

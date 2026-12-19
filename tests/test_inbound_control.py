@@ -5181,6 +5181,7 @@ def _enabled_bot_fixture(tmp_path, monkeypatch):
 
 @pytest.fixture
 def operation_timeline_query(tmp_path, monkeypatch):
+    from src.application import inbound_audit_paths, operation_timeline
     from src.application.bot.control import audit, operation_diagnostics, operation_store
     from src.application.tool_execution import execute_tool
 
@@ -5238,6 +5239,7 @@ def operation_timeline_query(tmp_path, monkeypatch):
             raise AssertionError(f"unexpected timeline I/O: {name}")
         return fail
 
+    monkeypatch.setattr(inbound_audit_paths, "default_audit_db_path", forbidden("inbound_audit_paths.default_path"))
     monkeypatch.setattr(audit, "default_audit_db_path", forbidden("audit.default_path"))
     monkeypatch.setattr(audit, "build_effective_env", forbidden("audit.effective_env"))
     monkeypatch.setattr(operation_store, "default_audit_db_path", forbidden("operations.default_path"))
@@ -5255,9 +5257,11 @@ def operation_timeline_query(tmp_path, monkeypatch):
         assert kwargs == {"uri": True}
         return sqlite3.connect(database_uri, *args, **kwargs)
 
-    monkeypatch.setattr(operation_diagnostics, "sqlite3", SimpleNamespace(
+    fake_sqlite = SimpleNamespace(
         connect=connect, Row=sqlite3.Row, Error=sqlite3.Error,
-    ))
+    )
+    monkeypatch.setattr(operation_timeline, "sqlite3", fake_sqlite)
+    monkeypatch.setattr(operation_diagnostics, "sqlite3", fake_sqlite)
 
     def inventory():
         return {

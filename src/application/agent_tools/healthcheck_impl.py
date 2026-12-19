@@ -9,7 +9,7 @@ from domain.domain.multi_tick import FEISHU_APP_NOTIFICATION_PROVIDER, normalize
 from src.application.account_config import resolve_configured_accounts
 from src.application.agent_tool_config import repo_base
 from src.application.agent_tool_contracts import AgentToolError
-from src.application.bot.control.audit import default_audit_db_path
+from src.application.inbound_audit_paths import default_audit_db_path
 from src.application.channels.status import build_channel_status
 from src.application.environment_status import build_effective_env_with_status
 from src.application.secret_store.contracts import SecretError

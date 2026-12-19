@@ -15,10 +15,20 @@ from typing import Any, Iterable
 from src.application.agent_tool_config import load_runtime_config
 from src.application.agent_tool_contracts import AgentToolError
 from src.application import runtime_bundle
-from src.application.bot.control.audit import default_audit_db_path
-from src.application.bot.control.config_loader import default_bot_config_path, load_bot_config
+from src.application.bot.control.config_loader import (
+    default_bot_config_path,
+    load_bot_config,
+    load_bot_config_with_status,
+)
+from src.application.bot.control.settings import BotSettings
+from src.application.channels.plugins import (
+    CHANNEL_PLUGIN_IDS,
+    channel_activity_enabled,
+    channel_plugin_installed,
+)
 from src.application.config_yaml import load_yaml_config_file, resolve_yaml_bot_config
 from src.application.config_yaml_init import DEFAULT_FUTU_ACCOUNT_ID
+from src.application.inbound_audit_paths import default_audit_db_path
 from src.application.platform_profile import PlatformProfile, current_platform_profile
 from src.application.bot.model_config import ModelSettings, load_bot_llm_config
 from src.application.runtime_config_readiness import evaluate_runtime_config_readiness
@@ -145,14 +155,25 @@ def run_setup_check(
 
     bot_config = default_bot_config_path(repo_root=root, runtime_root=runtime.runtime_root)
     source_path = runtime.runtime_root / "config.yaml"
+    has_source_yaml = source_path.exists() or source_path.is_symlink()
     bot_disabled = False
+    source_bot_explicitly_disabled = False
+    validated_bot: dict[str, Any] | None = None
+    validated_bot_settings: BotSettings | None = None
+    channel_bot_config: dict[str, Any] | None = None
+    deterministic_config_error: str | None = None
+    channel_error: str | None = None
     model_raw, model_error = None, None
+    expected_bot_config: dict[str, Any] | None = None
     try:
-        expected_bot_config = None
-        if source_path.exists() or source_path.is_symlink():
+        if has_source_yaml:
             authoring = load_yaml_config_file(source_path)
             # An explicit source opt-out does not need a generated snapshot or model.
-            bot_disabled = isinstance(authoring.get("bot"), dict) and authoring["bot"].get("enabled") is False
+            source_bot_explicitly_disabled = (
+                isinstance(authoring.get("bot"), dict)
+                and authoring["bot"].get("enabled") is False
+            )
+            bot_disabled = source_bot_explicitly_disabled
             if not bot_disabled:
                 expected_bot_config, _ = resolve_yaml_bot_config(repo_root=root, config_path=source_path)
                 bot_disabled = expected_bot_config["bot"].get("enabled") is False
@@ -164,22 +185,78 @@ def run_setup_check(
                                 and bot_document["bot"].get("enabled") is False)
             if not bot_disabled:
                 _, validated_bot = load_bot_config(config_path=bot_config, repo_root=root)
-                if expected_bot_config is not None:
-                    # Compare owner-resolved content and source identity; generation time is not freshness.
-                    generated = validated_bot.get("_generated")
-                    generation_matches = isinstance(generated, dict) and all(
-                        generated.get(key) == value for key, value in expected_bot_config["_generated"].items()
-                        if key != "generated_at"
-                    )
-                    if not generation_matches or any(validated_bot.get(key) != expected_bot_config.get(key)
-                                                     for key in ("bot", "inbound", "_resolved")):
-                        model_error = "stale_bot_config"
+                if expected_bot_config is not None and not _bot_snapshot_matches_expected(
+                    validated_bot, expected_bot_config
+                ):
+                    deterministic_config_error = "stale_bot_config"
+                    model_error = "stale_bot_config"
+                if deterministic_config_error is None:
+                    validated_bot_settings = BotSettings.from_runtime_config(validated_bot)
+                    if expected_bot_config is None or _bot_snapshot_matches_expected(
+                        validated_bot, expected_bot_config, include_channels=True
+                    ):
+                        channel_bot_config = validated_bot
+                    else:
+                        channel_error = "stale_bot_config"
         if not bot_disabled and model_error is None:
             model_raw, model_error = load_bot_llm_config(config_path=bot_config, require_config=True)
     except FileNotFoundError:
+        deterministic_config_error = "bot_config_not_found"
         model_error = "bot_config_not_found"
     except (AgentToolError, OSError, UnicodeError, ValueError, SystemExit):
+        deterministic_config_error = "invalid_bot_config"
         model_error = "invalid_bot_config"
+    channels_skipped = source_bot_explicitly_disabled if has_source_yaml else bot_disabled
+    if not channels_skipped and channel_bot_config is None:
+        if expected_bot_config is not None and bot_disabled:
+            try:
+                _, snapshot_bot, snapshot_loaded = load_bot_config_with_status(
+                    config_path=bot_config,
+                    repo_root=root,
+                    missing_ok=True,
+                )
+            except (AgentToolError, OSError, UnicodeError, ValueError, SystemExit):
+                channel_error = "invalid_bot_config"
+            else:
+                if not snapshot_loaded:
+                    channel_error = "bot_config_not_found"
+                elif _bot_snapshot_matches_expected(
+                    snapshot_bot, expected_bot_config, include_channels=True
+                ):
+                    channel_bot_config = snapshot_bot
+                else:
+                    channel_error = "stale_bot_config"
+        elif channel_error is None:
+            channel_error = deterministic_config_error
+    deterministic_config_valid = (
+        not bot_disabled
+        and validated_bot is not None
+        and validated_bot_settings is not None
+        and deterministic_config_error is None
+    )
+    bot_enabled = bool(validated_bot_settings.enabled) if deterministic_config_valid and validated_bot_settings is not None else False
+    deterministic_config_disabled = bot_disabled or (deterministic_config_valid and not bot_enabled)
+    deterministic_config_ok = deterministic_config_valid and bot_enabled
+    channel_config_valid = not channels_skipped and channel_bot_config is not None
+    channel_names = tuple(sorted(CHANNEL_PLUGIN_IDS))
+    installed_channels = {name: channel_plugin_installed(name) for name in channel_names}
+    receive_channels = {
+        name: (
+            channel_activity_enabled(channel_bot_config, name, activity="receive")
+            if channel_config_valid and channel_bot_config is not None
+            else False
+        )
+        for name in channel_names
+    }
+    ready_channels = [name for name in channel_names if installed_channels[name] and receive_channels[name]]
+    channel_diagnostics = {
+        "ok": bool(channel_config_valid and ready_channels),
+        "skipped": channels_skipped,
+        "installed": installed_channels,
+        "receive_enabled": receive_channels,
+        "ready_channels": ready_channels,
+        "error": None if channels_skipped else channel_error,
+    }
     model_settings: ModelSettings | None = None
     if model_raw is not None and model_error is None:
         try:
@@ -187,6 +264,7 @@ def run_setup_check(
         except Exception:
             model_error = "invalid_model_config"
     model_context_ok = model_settings is not None
+    model_diagnostic_error = None if bot_disabled else model_error or (None if model_settings else "model_context_missing")
     add(
         "bot.model_context",
         "info" if bot_disabled else ("ok" if model_context_ok else "error"),
@@ -195,7 +273,7 @@ def run_setup_check(
             "config_path": str(bot_config),
             "context_window_tokens": model_settings.context_window_tokens if model_settings else None,
             "max_output_tokens": model_settings.max_output_tokens if model_settings else None,
-            "error": None if bot_disabled else model_error or (None if model_settings else "model_context_missing"),
+            "error": model_diagnostic_error,
         },
         hint=None if bot_disabled or model_context_ok else (
             f"Fix config.yaml if needed, then preview: om config build-bot --source yaml"
@@ -204,6 +282,16 @@ def run_setup_check(
     )
 
     session_path_ok = False
+    storage_diagnostics: dict[str, Any] = {
+        "ok": False,
+        "skipped": bot_disabled,
+        "host_audit_db": None,
+        "session_path": None,
+        "parent_exists": None,
+        "parent_is_symlink": None,
+        "session_exists": None,
+        "error": None,
+    }
     if bot_disabled:
         add("bot.session_path", "info", "Bot is disabled; session path check skipped")
     else:
@@ -225,6 +313,20 @@ def run_setup_check(
             except OSError as exc:
                 session_target_error = str(exc)
         session_path_ok = session_parent_ok and session_target_error is None
+        storage_diagnostics = {
+            "ok": session_path_ok,
+            "skipped": False,
+            "host_audit_db": str(audit_db),
+            "session_path": str(session_path),
+            "parent_exists": session_parent.is_dir(),
+            "parent_is_symlink": session_parent_is_symlink,
+            "session_exists": session_path.exists(),
+            "error": (
+                session_target_error
+                if session_target_error is not None
+                else (None if session_parent_ok else "session_parent_not_writable")
+            ),
+        }
         session_message = "Bot Host parent exists and is writable" if session_parent_ok else "Bot Host parent is missing or not writable"
         session_hint = None if session_parent_ok else f"Create and grant write access to the Session parent: {session_parent}"
         if session_target_error is not None:
@@ -244,6 +346,24 @@ def run_setup_check(
             },
             hint=session_hint,
         )
+    bot_diagnostics = {
+        "deterministic_config": {
+            "enabled": bot_enabled,
+            "disabled": deterministic_config_disabled,
+            "ok": deterministic_config_ok,
+            "config_path": str(bot_config),
+            "error": None if bot_disabled else deterministic_config_error,
+        },
+        "channels": channel_diagnostics,
+        "storage": storage_diagnostics,
+        "model": {
+            "ok": model_context_ok,
+            "skipped": bot_disabled,
+            "context_window_tokens": model_settings.context_window_tokens if model_settings else None,
+            "max_output_tokens": model_settings.max_output_tokens if model_settings else None,
+            "error": model_diagnostic_error,
+        },
+    }
     if bundle_declared:
         add("upgrade.runtime_bundle", "info", "runtime bundle upgrades use verified complete runtime artifacts")
     else:
@@ -419,9 +539,38 @@ def run_setup_check(
         "repo_root": str(root),
         "markets": selected_markets,
         "platform_profile": profile.to_dict(),
+        "bot_diagnostics": bot_diagnostics,
         "checks": checks,
         "next_steps": next_steps,
     }
+
+
+def _bot_snapshot_matches_expected(
+    validated_bot: dict[str, Any],
+    expected_bot_config: dict[str, Any],
+    *,
+    include_channels: bool = False,
+) -> bool:
+    # Compare owner-resolved content and source identity; generation time is not freshness.
+    generated = validated_bot.get("_generated")
+    generation_matches = isinstance(generated, dict) and all(
+        generated.get(key) == value
+        for key, value in expected_bot_config["_generated"].items()
+        if key != "generated_at"
+    )
+    if not generation_matches:
+        return False
+    if any(
+        validated_bot.get(key) != expected_bot_config.get(key)
+        for key in ("bot", "inbound", "_resolved")
+    ):
+        return False
+    if include_channels:
+        return (
+            ("channels" in validated_bot) == ("channels" in expected_bot_config)
+            and validated_bot.get("channels") == expected_bot_config.get("channels")
+        )
+    return True
 
 
 def _normalize_markets(markets: Iterable[str] | None) -> list[str]:

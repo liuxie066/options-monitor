@@ -268,6 +268,8 @@ def _runtime_status_tool(
 
 def _private_runtime_status_tool(
     payload: dict[str, Any],
+    *,
+    include_legacy_llm_diagnostics: bool | None = None,
 ) -> tuple[dict[str, Any], list[str], dict[str, Any]]:
     """Collect full local status for trusted in-process operational checks only."""
 
@@ -281,6 +283,7 @@ def _private_runtime_status_tool(
         read_json_object_or_empty=read_json_object_or_empty,
         repo_base=repo_base,
         mask_path=mask_path,
+        include_legacy_llm_diagnostics=include_legacy_llm_diagnostics,
     )
 
 
@@ -295,7 +298,7 @@ def _scheduled_tasks_tool(
 def _operation_timeline_tool(
     payload: dict[str, Any],
 ) -> tuple[dict[str, Any], list[str], dict[str, Any]]:
-    from src.application.bot.control.operation_diagnostics import collect_operation_timeline, format_operation_timeline
+    from src.application.operation_timeline import collect_operation_timeline, format_operation_timeline
 
     channel, sender_id, conversation_id = _diagnostic_identity_scope(payload)
 

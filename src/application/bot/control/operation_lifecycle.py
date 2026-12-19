@@ -10,6 +10,7 @@ from src.application.bot.control.operation_signature import hash_operation_paylo
 from src.application.bot.control.operation_status_text import cannot_repeat_message
 from src.application.bot.control.operation_store import InboundOperationStore, operation_is_expired
 from src.application.bot.control.permission_request import build_permission_request
+from src.application.operation_timeline import ACTION_LIFECYCLE_SCHEMA_VERSION, build_action_lifecycle
 
 
 CandidateHintFn = Callable[[str, Any], str]
@@ -18,7 +19,6 @@ PreviewOperationFn = Callable[[dict[str, Any]], dict[str, Any]]
 ApplyOperationFn = Callable[[dict[str, Any]], dict[str, Any]]
 RenderOperationResponseFn = Callable[..., str]
 PreviewResponseTextFn = Callable[[dict[str, Any]], str]
-ACTION_LIFECYCLE_SCHEMA_VERSION = "om-agent-action-lifecycle-v1"
 
 
 @dataclass(frozen=True)
@@ -381,153 +381,6 @@ def confirm_and_apply_operation(
         },
         meta={"audit_db": mask_path(store.path)},
     )
-
-
-def build_action_lifecycle(
-    *,
-    operation_id: str,
-    operation_type: str,
-    status: str,
-    result: dict[str, Any] | None = None,
-    source: str = "operation_response",
-) -> dict[str, Any]:
-    normalized = _normalize_lifecycle_status(status)
-    stages = [
-        _lifecycle_stage("preview", normalized),
-        _lifecycle_stage("confirm", normalized),
-        _lifecycle_stage("execute", normalized),
-        _lifecycle_stage("verify", normalized),
-        _lifecycle_stage("audit", normalized, operation_id=operation_id),
-    ]
-    return {
-        "schema_version": ACTION_LIFECYCLE_SCHEMA_VERSION,
-        "operation_id": str(operation_id or ""),
-        "operation_type": str(operation_type or ""),
-        "status": normalized,
-        "phase": _lifecycle_phase(normalized),
-        "stages": stages,
-        "required_next_action": _lifecycle_next_action(normalized),
-        "verify_status": _lifecycle_verify_status(normalized),
-        "audit_status": "recorded" if str(operation_id or "").strip() else "missing_operation_id",
-        "source": str(source or "operation_response"),
-        "result_status": str((result or {}).get("status") or normalized),
-    }
-
-
-def _normalize_lifecycle_status(status: str) -> str:
-    normalized = str(status or "").strip().lower()
-    if normalized == "canceled":
-        return "cancelled"
-    return normalized or "unknown"
-
-
-def _lifecycle_phase(status: str) -> str:
-    if status == "previewed":
-        return "preview"
-    if status == "confirmed":
-        return "confirm"
-    if status == "running":
-        return "execute"
-    if status in {"applied", "skipped", "failed"}:
-        return "verify"
-    if status in {"cancelled", "expired"}:
-        return "audit"
-    return "unknown"
-
-
-def _lifecycle_next_action(status: str) -> str | None:
-    if status == "previewed":
-        return "confirm_or_cancel"
-    if status == "confirmed":
-        return "execute"
-    if status == "running":
-        return "wait_for_worker_or_query_operation_timeline"
-    if status == "failed":
-        return "inspect_operation_timeline"
-    if status == "expired":
-        return "create_new_preview"
-    return None
-
-
-def _lifecycle_verify_status(status: str) -> str:
-    if status == "applied":
-        return "verified_applied"
-    if status == "skipped":
-        return "verified_skipped"
-    if status == "cancelled":
-        return "verified_cancelled"
-    if status == "failed":
-        return "verified_failed"
-    if status == "expired":
-        return "verified_expired"
-    if status in {"previewed", "confirmed", "running"}:
-        return "pending_final_readback"
-    return "unknown"
-
-
-def _lifecycle_stage(stage: str, status: str, *, operation_id: str = "") -> dict[str, str]:
-    table: dict[str, dict[str, tuple[str, str]]] = {
-        "previewed": {
-            "preview": ("complete", "preview_saved"),
-            "confirm": ("pending", "operator_confirmation_required"),
-            "execute": ("blocked", "pending_confirmation"),
-            "verify": ("blocked", "pending_execution"),
-            "audit": ("complete", "pending_operation_recorded"),
-        },
-        "confirmed": {
-            "preview": ("complete", "preview_saved"),
-            "confirm": ("complete", "operator_confirmed"),
-            "execute": ("pending", "awaiting_execution"),
-            "verify": ("blocked", "pending_execution"),
-            "audit": ("complete", "pending_operation_recorded"),
-        },
-        "running": {
-            "preview": ("complete", "preview_saved"),
-            "confirm": ("complete", "operator_confirmed"),
-            "execute": ("running", "worker_running"),
-            "verify": ("pending", "awaiting_final_readback"),
-            "audit": ("complete", "pending_operation_recorded"),
-        },
-        "applied": {
-            "preview": ("complete", "preview_saved"),
-            "confirm": ("complete", "operator_confirmed"),
-            "execute": ("complete", "operation_applied"),
-            "verify": ("complete", "final_readback_applied"),
-            "audit": ("complete", "operation_result_recorded"),
-        },
-        "skipped": {
-            "preview": ("complete", "preview_saved"),
-            "confirm": ("complete", "operator_confirmed"),
-            "execute": ("skipped", "operation_skipped"),
-            "verify": ("complete", "final_readback_skipped"),
-            "audit": ("complete", "operation_result_recorded"),
-        },
-        "cancelled": {
-            "preview": ("complete", "preview_saved"),
-            "confirm": ("cancelled", "operator_cancelled"),
-            "execute": ("skipped", "cancelled_before_execution"),
-            "verify": ("complete", "final_readback_cancelled"),
-            "audit": ("complete", "operation_result_recorded"),
-        },
-        "failed": {
-            "preview": ("complete", "preview_saved"),
-            "confirm": ("complete", "operator_confirmed_or_not_required"),
-            "execute": ("failed", "operation_failed"),
-            "verify": ("complete", "final_readback_failed"),
-            "audit": ("complete", "operation_result_recorded"),
-        },
-        "expired": {
-            "preview": ("expired", "confirmation_ttl_expired"),
-            "confirm": ("skipped", "not_confirmed"),
-            "execute": ("skipped", "not_executed"),
-            "verify": ("complete", "final_readback_expired"),
-            "audit": ("complete", "operation_result_recorded"),
-        },
-    }
-    stage_status, code = table.get(status, {}).get(stage, ("unknown", "unknown_status"))
-    if stage == "audit" and not str(operation_id or "").strip() and stage_status == "complete":
-        return {"name": stage, "status": "failed", "code": "missing_operation_id"}
-    return {"name": stage, "status": stage_status, "code": code}
 
 
 def _operation_resolution_details(resolution: dict[str, Any]) -> dict[str, Any]:
