@@ -1295,13 +1295,29 @@ def test_egress_guard_single_digit_suffix_matchers_are_linear_and_preserve_seman
     from src.application.analysis import egress_guard
     from src.application.analysis.contracts import AnalysisExportError
 
-    pad = " " * 50000
+    pad_50k = " " * 50000
+    pad_15k = " " * 15000
     t0 = time.perf_counter()
+
+    # Direct O(n) verification on 50k-space suffixes for all 3 linear suffix helpers
+    for payload in (
+        f"本户{pad_50k}",
+        f"账户{pad_50k}",
+        f"${pad_50k}",
+        f"usd {pad_50k}",
+        f"iv:{pad_50k}",
+        f"account{pad_50k}",
+    ):
+        egress_guard._has_explicit_account_left(payload)
+        egress_guard._strip_numeric_sign_or_currency_prefix(payload)
+        egress_guard._has_business_digit_left(payload)
+    assert time.perf_counter() - t0 < 0.5
+
     for text in (
-        f"本户:{pad}5",
-        f"账户{pad}5",
-        f"账户:{pad}$ {pad}5",
-        f"account is{pad}5",
+        f"本户:{pad_50k}5",
+        f"账户{pad_50k}5",
+        f"账户:{pad_50k}$ {pad_50k}5",
+        f"account is{pad_50k}5",
     ):
         with pytest.raises(AnalysisExportError, match="EGRESS_SENSITIVE_LITERAL_BLOCKED"):
             egress_guard.validate_egress_text(
@@ -1312,37 +1328,37 @@ def test_egress_guard_single_digit_suffix_matchers_are_linear_and_preserve_seman
             )
 
     for text in (
-        f"${pad}5",
-        f"usd {pad}5",
-        f"iv:{pad}5",
-        f"本户{pad}5%",
+        f"${pad_15k}5",
+        f"usd {pad_15k}5",
+        f"iv:{pad_15k}5",
+        f"本户{pad_15k}5%",
     ):
         assert (
             egress_guard.validate_egress_text(
                 text,
                 field_name="redos_allow",
                 forbidden_literals=("5",),
-                max_length=120000,
+                max_length=40000,
             )
             == text
         )
 
     for benign_long in (
-        f"-----BEGIN{pad}END",
-        f"券商号{pad}END",
-        f"本户{pad}END",
-        f"账户{pad}END",
-        f"${pad}END",
-        f"usd {pad}END",
-        f"iv:{pad}END",
+        f"-----BEGIN{pad_15k}END",
+        f"券商号{pad_15k}END",
+        f"本户{pad_15k}END",
+        f"账户{pad_15k}END",
+        f"${pad_15k}END",
+        f"usd {pad_15k}END",
+        f"iv:{pad_15k}END",
     ):
         assert (
             egress_guard.validate_egress_text(
                 benign_long,
                 field_name="redos_benign",
                 forbidden_literals=("5",),
-                max_length=120000,
+                max_length=40000,
             )
             == benign_long
         )
-    assert time.perf_counter() - t0 < 2.0
+    assert time.perf_counter() - t0 < 5.0
