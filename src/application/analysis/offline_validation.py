@@ -70,13 +70,13 @@ def _escape(text):
     return re.sub(r"([\\`*_{}\[\]()#+.!|>~-])", r"\\\1", html.escape(text))
 
 
-def validate_and_render(export, rid, raw):
+def checked_explanations(export, rid, raw, *, kind, coverage):
     scope = export.snapshot["scope"]
     auth = export.authorization
     parse_and_validate_result_v1_bytes(
         raw,
         expected_run_id=rid,
-        expected_kind="weekly",
+        expected_kind=kind,
         expected_snapshot_sha256=export.snapshot_sha256,
         expected_scope=scope,
         real_account_labels=tuple({auth.real_account, *auth.known_other_accounts, *auth.market_accounts}),
@@ -84,8 +84,6 @@ def validate_and_render(export, rid, raw):
     # Strict parsing above checks encoding, duplicate keys, schema and egress.
     # Re-read the same bytes for exact decimal values, never a rounded float.
     result = json.loads(raw, parse_float=Decimal)
-    coverage = export.snapshot["rejection_stats"]["coverage"]
-    gaps = export.snapshot["gaps"]
     if coverage not in {"complete", "partial", "unavailable"}:
         raise Refused("missing coverage")
     if not result["findings"] and (
@@ -126,6 +124,14 @@ def validate_and_render(export, rid, raw):
                 raise Refused("no rejection evidence")
             _check_text(text, local.values(), coverage)
         explanations.append("- " + " — ".join(map(_escape, texts)) + " " + " ".join(f"`{fid}`" for fid in local))
+    return explanations, used
+
+
+def validate_and_render(export, rid, raw):
+    scope = export.snapshot["scope"]
+    coverage = export.snapshot["rejection_stats"]["coverage"]
+    gaps = export.snapshot["gaps"]
+    explanations, used = checked_explanations(export, rid, raw, kind="weekly", coverage=coverage)
     lines = [
         "# 人工审核草稿（离线试验）",
         "",
