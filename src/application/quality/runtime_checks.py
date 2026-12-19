@@ -22,8 +22,10 @@ def build_runtime_checks(
     checks: list[dict[str, Any]] = []
     service_rows: list[dict[str, Any]] = []
     timer_rows: list[dict[str, Any]] = []
+    manual_review = False
     for item in runtime_statuses:
         profile = item.get("service_profile") if isinstance(item.get("service_profile"), dict) else {}
+        manual_review = manual_review or bool(profile.get("manual_review_required"))
         for row in profile.get("services") or []:
             if not isinstance(row, dict):
                 continue
@@ -44,7 +46,7 @@ def build_runtime_checks(
         _effective_service_status(item, timer_names=timer_names)
         for item in service_rows
     }
-    if service_rows and service_statuses == {"ok"}:
+    if service_rows and service_statuses == {"ok"} and not manual_review:
         service_status, service_reason, service_message = (
             "pass",
             "OM_SERVICES_ACTIVE",
@@ -72,6 +74,7 @@ def build_runtime_checks(
             message=service_message,
             observed={
                 "service_count": len(service_rows),
+                **({"manual_review_required": True} if manual_review else {}),
                 "statuses": sorted(service_statuses),
                 "normally_inactive_timer_service_count": len(inactive_oneshot_rows),
             },

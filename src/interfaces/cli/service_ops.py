@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import argparse
-import json
 import os
 from pathlib import Path
 import sqlite3
@@ -74,9 +73,6 @@ def add_service_update_commands(subparsers: Any) -> None:
             _add_opend_upgrade_render_options(lifecycle)
             lifecycle.add_argument("--include-feishu-ws", action="store_true")
             lifecycle.add_argument("--include-wechat-clawbot", action="store_true")
-            lifecycle.add_argument(
-                "--group-query-bot-instances", default=None,
-                help="JSON file listing explicit group-query bot/API instances")
             lifecycle.add_argument("--channel-market", choices=("us", "hk"), default=None)
     opend_upgrade = service_sub.add_parser("opend-upgrade", help="check or upgrade selected OpenD systemd services")
     opend_upgrade.add_argument("--unit", nargs="+", required=True)
@@ -134,10 +130,6 @@ def add_service_update_commands(subparsers: Any) -> None:
     )
     service_render.add_argument("--wechat-clawbot-config-key", default=None, choices=("us", "hk"))
     service_render.add_argument("--wechat-clawbot-label", default=None)
-    service_render.add_argument(
-        "--group-query-bot-instances", default=None,
-        help="JSON file listing explicit group-query bot/API instances; absent keeps the default service set",
-    )
     service_render.add_argument(
         "--wechat-clawbot-allowed-senders",
         default=None,
@@ -386,19 +378,6 @@ def _config_paths_from_args(args: argparse.Namespace) -> dict[str, str]:
     }
 
 
-def _group_query_bot_instances_from_args(args: argparse.Namespace) -> list[dict[str, Any]] | None:
-    path = getattr(args, "group_query_bot_instances", None)
-    if not path:
-        return None
-    try:
-        payload = json.loads(Path(path).expanduser().read_text(encoding="utf-8"))
-    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
-        raise ValueError("group-query bot instances must be a readable JSON list") from exc
-    if not isinstance(payload, list):
-        raise ValueError("group-query bot instances must be a JSON list")
-    return payload
-
-
 def handle_service_update_command(
     args: argparse.Namespace,
     *,
@@ -487,9 +466,6 @@ def handle_service_update_command(
             if args.opend_upgrade_units is not None or args.opend_upgrade_send_receipt:
                 options.update(opend_upgrade_units=args.opend_upgrade_units,
                                opend_upgrade_send_receipt=args.opend_upgrade_send_receipt)
-            group_query_instances = _group_query_bot_instances_from_args(args)
-            if group_query_instances is not None:
-                options["group_query_bot_instances"] = group_query_instances
         data = service_lifecycle_fn(args.service_command, repo_root=repo, runtime_root=runtime,
                                     confirm=args.confirm, expected_preview_sha256=args.expected_preview_sha256, **options)
         return build_response(tool_name=f"service.{args.service_command}", ok=bool(data.get("ok")), data=data,
@@ -518,7 +494,6 @@ def handle_service_update_command(
             feishu_ws_config_key=args.feishu_ws_config_key,
             include_wechat_clawbot=bool(args.include_wechat_clawbot),
             wechat_clawbot_config_key=args.wechat_clawbot_config_key,
-            group_query_bot_instances=_group_query_bot_instances_from_args(args),
             wechat_clawbot_label=args.wechat_clawbot_label,
             wechat_clawbot_allowed_senders=args.wechat_clawbot_allowed_senders,
             include_quality_monitoring=bool(args.include_quality_monitoring),

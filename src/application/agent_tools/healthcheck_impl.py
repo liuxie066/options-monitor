@@ -1133,6 +1133,8 @@ def _feishu_ws_service_check(payload: dict[str, Any], *, mask_path: Callable[[An
             "service": feishu_service,
         }
     )
+    if service_status.get("manual_review_required"):
+        value["manual_review_required"] = service_status["manual_review_required"]
     if feishu_service is None:
         return (
             {
