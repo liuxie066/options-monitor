@@ -21,7 +21,10 @@ from src.application.runtime_config_freshness import (
 )
 from src.application.runtime_config_paths import resolve_data_config_ref
 from src.application.runtime_trigger_context import build_trigger_context
-from src.application.service_deploy import _service_status_read_scope, _systemd_properties, service_status_from_profile
+from src.application.service_deploy import (
+    GROUP_QUERY_REVIEW, _service_status_read_scope, _systemd_properties,
+    has_group_query_deployment, service_status_from_profile,
+)
 from src.application.service_drift import service_drift_status
 from src.application.notification_delivery_route import resolve_notification_delivery_route
 from src.application.system_alerts import system_alert_delivery_status
@@ -1181,6 +1184,8 @@ def _check_upgrade_services(profile: dict[str, Any], *, failed_services: list[st
     if not profile:
         return {"checked": False, "reason": "service_profile_missing", "all_active": False, "services": []}
     status = service_status_from_profile(profile, include_status=True)
+    if status.get("manual_review_required"):
+        return {**status, "checked": False, "reason": status["manual_review_required"], "all_active": False}
     services_raw = status.get("services")
     services = services_raw if isinstance(services_raw, list) else []
     wanted = {name for name in failed_services if name}
@@ -2905,6 +2910,8 @@ def private_runtime_status_tool(
         mask_path=mask_path,
     )
     service_profile = _service_profile_summary(payload)
+    if has_group_query_deployment(explicit_profile or runtime_profile or {}):
+        service_profile["manual_review_required"] = GROUP_QUERY_REVIEW
     if profile_meta is not None:
         service_profile["profile"] = profile_meta
 
@@ -3585,6 +3592,8 @@ def _status_safe_service_profile(value: Any) -> dict[str, Any]:
         **_pick(source, {"loaded"}),
         "provider": source.get("provider") or source.get("service_provider"),
         "service_count": len(services),
+        **({"manual_review_required": GROUP_QUERY_REVIEW}
+           if source.get("manual_review_required") == GROUP_QUERY_REVIEW else {}),
         "status_counts": statuses,
     }
 
