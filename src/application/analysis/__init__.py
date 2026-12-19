@@ -1,0 +1,71 @@
+"""Stage 1a offline weekly analysis export, scope-manifest verification, fact table, and egress guard."""
+
+from src.application.analysis.contracts import (
+    ALLOWED_ACCOUNT_ALIASES,
+    ALLOWED_BOUNDARY_PATHS,
+    ALLOWED_MARKETS,
+    AnalysisExportError,
+    EXPORT_BUNDLE_SCHEMA_VERSION,
+    EXPORTER_RULE_VERSION,
+    FACT_TABLE_SCHEMA_VERSION,
+    GAP_CODES,
+    SCOPE_MANIFEST_SCHEMA_VERSION,
+    SNAPSHOT_SCHEMA_VERSION,
+    canonical_json_bytes,
+    canonical_json_sha256,
+    load_strict_json_bytes,
+)
+from src.application.analysis.egress_guard import (
+    validate_egress_payload,
+    validate_egress_text,
+)
+from src.application.analysis.scope_manifest import (
+    GenerationChainRecord,
+    ScopeManifestTrustStore,
+    SymbolAuthorization,
+    VerifiedScopeAuthorization,
+    compute_run_binding_sha256,
+    compute_symbol_authorizations_sha256,
+    issue_scope_manifest,
+    sign_scope_manifest_payload,
+    verify_scope_manifest,
+)
+from src.application.analysis.weekly_export import (
+    ALLOWED_PROJECTED_REASONS,
+    KNOWN_REJECT_REASONS,
+    KNOWN_STAGE_CODES,
+    WeeklyAnalysisExport,
+    export_weekly_analysis_snapshot,
+)
+
+__all__ = [
+    "ALLOWED_ACCOUNT_ALIASES",
+    "ALLOWED_BOUNDARY_PATHS",
+    "ALLOWED_MARKETS",
+    "ALLOWED_PROJECTED_REASONS",
+    "AnalysisExportError",
+    "EXPORT_BUNDLE_SCHEMA_VERSION",
+    "EXPORTER_RULE_VERSION",
+    "FACT_TABLE_SCHEMA_VERSION",
+    "GAP_CODES",
+    "GenerationChainRecord",
+    "KNOWN_REJECT_REASONS",
+    "KNOWN_STAGE_CODES",
+    "SCOPE_MANIFEST_SCHEMA_VERSION",
+    "SNAPSHOT_SCHEMA_VERSION",
+    "ScopeManifestTrustStore",
+    "SymbolAuthorization",
+    "VerifiedScopeAuthorization",
+    "WeeklyAnalysisExport",
+    "canonical_json_bytes",
+    "canonical_json_sha256",
+    "compute_run_binding_sha256",
+    "compute_symbol_authorizations_sha256",
+    "export_weekly_analysis_snapshot",
+    "issue_scope_manifest",
+    "load_strict_json_bytes",
+    "sign_scope_manifest_payload",
+    "validate_egress_payload",
+    "validate_egress_text",
+    "verify_scope_manifest",
+]
