@@ -30,7 +30,6 @@ from src.application.bot.control.policy import PURE_READ_TOOLS, check_sender_all
 from src.application.bot.control.renderer import render_inbound_text
 from src.application.bot.control.inbound_service import handle_bot_request
 from src.application.bot.contracts import AppResult
-from src.application.bot.control_handoff import control_preview_tool_description
 from src.application.bot.control.runtime import handle_bot_turn
 from src.application.bot.control.settings import BotSettings
 
@@ -141,10 +140,9 @@ def _bot_turn_response(response_text: str = "状态查询完成。") -> BotTurnR
     )
 
 
-def test_control_preview_contract_tells_agent_to_collect_required_trade_fields() -> None:
+def test_control_preview_contract_requires_trade_fields() -> None:
     specs = preview_operation_capabilities()
     manual_open = next(item for item in specs if item["intent_name"] == "manual_trade_open")
-    description = control_preview_tool_description(specs)["description"]
 
     assert manual_open["required_information"] == [
         "account",
@@ -156,7 +154,6 @@ def test_control_preview_contract_tells_agent_to_collect_required_trade_fields()
         "expiration_ymd",
         "premium_per_share",
     ]
-    assert "If required_information is missing, ask the user" in description
 
 
 @pytest.mark.parametrize(
@@ -5462,7 +5459,6 @@ def integral_manual_trade_flow(tmp_path: Path, request: pytest.FixtureRequest):
     from src.application import agent_tool_config, multiplier_cache, notification_delivery_adapter
     from src.application.bot import config_scope
     from src.application.bot.control import audit, manual_trade_operations, operation_store
-    from src.application.bot.control_handoff import build_control_preview_request
     from src.application.ledger import repository_common, repository_core, repository_schema
     from src.application.ledger.api import open_position_ledger_from_runtime_config
     from src.application.positions import workflows

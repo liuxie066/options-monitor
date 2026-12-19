@@ -1480,6 +1480,86 @@
       "module": "src/application/wheel/read_model.py",
       "name": "build_assigned_stock_projection_from_rows",
       "reason": "Wheel re-exported the retired ledger adapter. Its consumer now calls src.application.ledger.assigned_stock_projection.project_assigned_stock_lifecycle_from_rows directly and retains the inventory assertions."
+    },
+    {
+      "module": "src/application/bot/control_handoff.py",
+      "name": "CONTROL_PREVIEW_TOOL",
+      "reason": "Phase 3 batch 1 retired the legacy in-process LLM harness model-to-control preview handoff after Phase 0b closed implicit model execution; explicit deterministic control commands remain."
+    },
+    {
+      "module": "src/application/bot/control_handoff.py",
+      "name": "build_control_preview_request",
+      "reason": "Phase 3 batch 1 retired the legacy in-process LLM harness model-to-control preview handoff after Phase 0b closed implicit model execution; explicit deterministic control commands remain."
+    },
+    {
+      "module": "src/application/bot/control_handoff.py",
+      "name": "control_preview_tool_description",
+      "reason": "Phase 3 batch 1 retired the legacy in-process LLM harness model-to-control preview handoff after Phase 0b closed implicit model execution; explicit deterministic control commands remain."
+    },
+    {
+      "module": "src/application/bot/eval_fixtures.py",
+      "name": "MODEL_SYNTHESIS_REQUIRED_FIXTURES",
+      "reason": "Phase 3 batch 1 retired the legacy in-process LLM harness evaluation fixtures after closing implicit model execution; deterministic business assertions were migrated to supported tool/control paths."
+    },
+    {
+      "module": "src/application/bot/eval_fixtures.py",
+      "name": "fixture_observations",
+      "reason": "Phase 3 batch 1 retired the legacy in-process LLM harness evaluation fixtures after closing implicit model execution; deterministic business assertions were migrated to supported tool/control paths."
+    },
+    {
+      "module": "src/application/bot/eval_fixtures.py",
+      "name": "fixture_requires_model_synthesis",
+      "reason": "Phase 3 batch 1 retired the legacy in-process LLM harness evaluation fixtures after closing implicit model execution; deterministic business assertions were migrated to supported tool/control paths."
+    },
+    {
+      "module": "src/application/bot/memory.py",
+      "name": "bounded_memory_context",
+      "reason": "Phase 3 batch 1 retired the unused legacy LLM prompt memory context helper; historical memory ownership validation and storage remain intact."
+    },
+    {
+      "module": "src/application/bot/memory.py",
+      "name": "memory_tool_description",
+      "reason": "Phase 3 batch 1 retired the unused legacy LLM memory tool schema helper; historical memory ownership validation and storage remain intact."
+    },
+    {
+      "module": "src/application/bot/runtime.py",
+      "name": "compact_messages",
+      "reason": "Phase 3 batch 1 retired the legacy in-process LLM agent loop and message compactor while preserving shared model transport, token estimation, and read-execution compatibility exports."
+    },
+    {
+      "module": "src/application/bot/runtime.py",
+      "name": "run_agent",
+      "reason": "Phase 3 batch 1 retired the legacy in-process LLM agent loop after Phase 0b closed implicit model execution; shared transport helpers and deterministic control paths remain."
+    },
+    {
+      "module": "src/application/bot/scene.py",
+      "name": "scene_phase_readiness",
+      "reason": "Phase 3 batch 1 retired unused legacy scene phase readiness helpers that had no remaining callers after closing the old LLM harness; scene catalog and scope contracts remain."
+    },
+    {
+      "module": "src/application/bot/scene.py",
+      "name": "scene_policy_rejection_reason",
+      "reason": "Phase 3 batch 1 retired unused legacy scene policy rejection helpers that had no remaining callers after closing the old LLM harness; scene catalog and scope contracts remain."
+    },
+    {
+      "module": "src/application/bot/tool_discovery.py",
+      "name": "DISCOVERY_NAMES",
+      "reason": "Phase 3 batch 1 retired the legacy dynamic LLM tool discovery module after closing implicit model execution; explicit deterministic read tools remain under src.application.bot.tools."
+    },
+    {
+      "module": "src/application/bot/tool_discovery.py",
+      "name": "MAX_MATCHES",
+      "reason": "Phase 3 batch 1 retired the legacy dynamic LLM tool discovery module after closing implicit model execution; explicit deterministic read tools remain under src.application.bot.tools."
+    },
+    {
+      "module": "src/application/bot/tool_discovery.py",
+      "name": "ToolDiscovery",
+      "reason": "Phase 3 batch 1 retired the legacy dynamic LLM tool discovery module after closing implicit model execution; explicit deterministic read tools remain under src.application.bot.tools."
+    },
+    {
+      "module": "src/application/bot/tool_discovery.py",
+      "name": "discovery_mode",
+      "reason": "Phase 3 batch 1 retired the legacy dynamic LLM tool discovery module after closing implicit model execution; explicit deterministic read tools remain under src.application.bot.tools."
     }
   ]
 }

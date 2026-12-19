@@ -234,7 +234,7 @@ def build_tool_payload(
 def _route_read_market(tool_name: str, explicit: dict[str, Any], fixed: dict[str, Any]) -> tuple[dict[str, Any], str | None]:
     from domain.domain.symbol_identity import symbol_market
     from src.application.agent_tool_config import DEFAULT_CONFIGS, repo_base
-    from src.application.bot.model_config import load_bot_read_scope
+    from src.application.bot.control.config_loader import load_bot_read_scope
     from src.application.runtime_paths import resolve_runtime_root
 
     primary_path = Path(str(fixed.get("config_path") or ""))
@@ -361,7 +361,7 @@ def _call_option_candidates(payload, *, trusted_input, deadline, cancelled):
     from src.application.agent_tool_config import DEFAULT_CONFIGS, repo_base
     from src.application.agent_tool_contracts import AgentToolError
     from src.application.bot.config_scope import BotConfigScopeError, resolve_trusted_config_scope
-    from src.application.bot.model_config import load_bot_read_scope
+    from src.application.bot.control.config_loader import load_bot_read_scope
     from src.application.option_candidates import normalize_queries, option_candidates_context
     from src.application.runtime_paths import resolve_runtime_root
 

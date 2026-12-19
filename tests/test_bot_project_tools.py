@@ -108,13 +108,9 @@ def test_line_controls_error_is_actionable_through_gateway_and_host(tmp_path, mo
     for key in controls:
         assert "action=read only" in tools._bot_input_schema(definition)["properties"][key]["description"]
 
-    from tests.test_bot_python_runtime import MODEL, answer, call, contract, run_contract, script
-    captured = []
-    result = run_contract(contract("读取项目参考资料"), model_settings=MODEL,
-        model_request=script([call("project_files", payload), answer(hint)], captured))
-    observed = json.loads(captured[-1]["messages"][-1]["content"])
+    observed = tools.model_observation("project_files", response)
     assert not observed["ok"] and observed["error"]["message"] == "line_controls_require_read"
-    assert result.ok and hint in result.user_response
+    assert observed["error"]["hint"] == hint
 
 
 @pytest.mark.parametrize("status", ["incomplete", "covered"])

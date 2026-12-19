@@ -170,11 +170,12 @@ def test_command_and_bot_model_selectors_before_safe_defaults(tmp_path, monkeypa
 
 def test_bot_both_market_grants_and_no_path_forwarding(tmp_path, monkeypatch):
     from src.application import agent_tool_config
-    from src.application.bot import config_scope, model_config
+    from src.application.bot import config_scope
+    from src.application.bot.control import config_loader
     _, config, _ = bound(tmp_path, monkeypatch)
     monkeypatch.setenv("OM_PERFORMANCE_SERVICE_URL", "http://127.0.0.1:1")
     fixed = {"config_key": "us", "config_path": str(config), "read_generation": "test", "read_markets": ["us"]}
-    monkeypatch.setattr(model_config, "load_bot_read_scope", lambda **kw: (fixed["read_markets"], "test"))
+    monkeypatch.setattr(config_loader, "load_bot_read_scope", lambda **kw: (fixed["read_markets"], "test"))
     monkeypatch.setattr(config_scope, "resolve_trusted_config_scope", lambda **kw:
                         (Path(kw["config_path"]).name.split(".")[1], Path(kw["config_path"]), {}))
     monkeypatch.setattr(agent_tool_config, "load_runtime_config", lambda **kw: (config, {"accounts": ["lx"]}))
@@ -299,19 +300,10 @@ def test_multi_currency_homepage_pages_without_mixing_hk_and_us(tmp_path, monkey
     assert seen == {"USD": 154, "HKD": 495, "CNY": 100}
 
 
-def test_bot_discovery_and_offline_model_transcript_use_real_evaluation_payload(tmp_path, monkeypatch):
-    from test_bot_tool_discovery import ExecutionContract, MODEL, answer, call, run_contract, script
+def test_performance_read_keeps_behavior_and_earnings(tmp_path, monkeypatch):
     _, _, evidence = bound(tmp_path, monkeypatch)
     monkeypatch.setenv("OM_PERFORMANCE_EVIDENCE_FILE", str(evidence))
-    text = "今年现有期权策略表现怎么样"
-    request = ExecutionContract("eval-case", "eval-case", "om_chat", "eval", {"user_message": text}, {"read_only": True}, {})
-    turns = []
-    result = run_contract(request, model_settings=MODEL, process_environ={"OM_BOT_TOOL_DISCOVERY": "index"},
-        model_request=script([call("find_tools", {"query": text}, id="find"), call(TOOL, YTD, id="performance"), answer()], turns))
-    assert result.ok
-    search = next(json.loads(m["content"]) for m in turns[1]["messages"] if m.get("tool_call_id") == "find")
-    assert search["data"]["activated"][0] == TOOL
-    data = next(json.loads(m["content"])["data"] for m in turns[2]["messages"] if m.get("tool_call_id") == "performance")
+    _, data = call_bot(YTD)
     assert data["period"]["kind"] == "ytd"
     assert val(data["homepage"][0]["earnings"], "net_pnl") == 154
     assert data["primary_view"] == "behavior" and val(data["homepage"][0]["behavior"], "net_pnl") == 154

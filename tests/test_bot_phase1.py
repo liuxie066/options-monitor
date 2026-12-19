@@ -9,11 +9,6 @@ import pytest
 from src.application.bot import local_harness, tools as bot_tools
 from src.application.bot import scene as bot_scene
 from src.application.bot.contracts import AppResult, BotRequest, BotScope, SceneManifest, new_id
-from src.application.bot.control_handoff import (
-    CONTROL_PREVIEW_TOOL,
-    build_control_preview_request,
-    control_preview_tool_description,
-)
 from src.application.bot.control.capability_catalog import preview_operation_capabilities
 from src.application.bot.host_store import BotHostStore
 from src.application.bot import channel_facade
@@ -81,61 +76,6 @@ def _model_config(**overrides: object) -> str:
     }
     base.update(overrides)
     return json.dumps(base)
-
-
-def _run_prepared(prepared, **overrides: object):
-    """Run one prepared contract with the Python Host assistant turn this module repeats.
-
-    A call site that deliberately has no turn passes ``model_turn_json=None``.
-    """
-    base: dict[str, object] = {"model_turn_json": json.dumps({"text": "Bot runtime ready."})}
-    base.update(overrides)
-    return local_harness.run_prepared_contract(prepared, **base)
-
-
-def _channel_request(
-    monkeypatch,
-    tmp_path,
-    example_config_path,
-    user_response: str = "结论：请明确要修改哪条预览。",
-    **overrides: object,
-):
-    """Run one channel request through a stubbed model gate.
-
-    The defaults are the pending-Control snapshot request this module repeats most
-    often, so a call site spells out only the fields that differ from it. Returns
-    the answered result and the messages the contract handed to the model.
-    """
-    captured: dict[str, object] = {}
-
-    def fake_run(prepared, **_kwargs):  # type: ignore[no-untyped-def]
-        captured["messages"] = prepared.input["messages"]
-        return AppResult(status="answered", user_response=user_response)
-
-    monkeypatch.setattr(channel_facade, "_channel_model_gate", lambda _path: None)
-    monkeypatch.setattr(channel_facade, "run_prepared_contract", fake_run)
-    monkeypatch.setenv("OM_RUNTIME_ROOT", str(example_config_path.parent))
-    (tmp_path / "assistant.json").write_text(json.dumps({"bot": {'enabled': True}}))
-    base: dict[str, object] = {
-        "user_message": "改成 1.2.400",
-        "config_key": "us",
-        "bot_config_path": str(tmp_path / "assistant.json"),
-        "channel": "wechat",
-        "sender_id": "ou_1",
-        "conversation_id": "conversation-1",
-        "host_db_path": str(tmp_path / "bot.sqlite3"),
-        "control_context": (
-            {
-                "operation_id": "in_upgrade",
-                "operation_type": "upgrade_now",
-                "status": "previewed",
-                "summary": "升级到最新版",
-            },
-        ),
-    }
-    base.update(overrides)
-    result = channel_facade.run_channel_request(**base)
-    return result, captured["messages"]
 
 
 def _build_payload(name: str, arguments: dict, **fixed_input: object):
@@ -607,114 +547,22 @@ def test_option_period_tool_parameters_explain_valid_combinations() -> None:
     assert "only when period is mtd or ytd" in report_properties["as_of_date"]["description"]
 
 
-def test_eval_model_turn_skips_implicit_bot_toolset_loading(monkeypatch) -> None:
-    prepared = prepare_contract(_request("检查入口", environment="eval"), reference_year=2026)
-    assert not isinstance(prepared, AppResult)
-    captured: dict[str, object] = {}
-
-    def unexpected_load(**_kwargs):
-        raise AssertionError("implicit Assistant config must not be read")
-
-    def fake_run(_prepared, **kwargs):
-        captured.update(kwargs)
-        return AppResult(status="answered", user_response="Bot runtime ready.")
-
-    monkeypatch.setattr(local_harness, "bot_config_error", unexpected_load)
-    monkeypatch.setattr(local_harness, "run_contract", fake_run)
-
-    result = _run_prepared(prepared)
-
-    assert result.status == "answered"
-    assert "enabled_optional_toolsets" not in captured
+@pytest.mark.parametrize("kwargs", [
+    {}, {"model_turn_json": "{}"}, {"model_config_json": _model_config()},
+    {"model_turn_json": "{}", "bot_config_path": "missing.json"},
+    {"model_turn_json": "{}", "model_config_json": _model_config()},
+])
+def test_prepared_execution_is_closed_before_config_or_model_loading(kwargs):
+    result = local_harness.run_prepared_contract(_contract(), **kwargs)
+    assert not result.ok and result.error["code"] == "LEGACY_MODEL_PATH_DISABLED"
+    assert result.events == []
 
 
-def test_ordinary_run_still_rejects_invalid_implicit_bot_toolsets(monkeypatch) -> None:
-    calls = 0
-
-    def invalid_load(**_kwargs):
-        nonlocal calls
-        calls += 1
-        return "invalid_bot_config"
-
-    monkeypatch.setattr(local_harness, "bot_config_error", invalid_load)
-    result = _run_prepared(
-        _contract("检查入口"), model_turn_json=None, model_config_json=_model_config()
-    )
-
-    assert calls == 1
-    assert result.error == {"code": "MODEL_CONFIG_ERROR", "reason": "invalid_bot_config"}
-
-
-def test_eval_model_turn_with_explicit_bot_config_fails_closed(monkeypatch, tmp_path) -> None:
-    config_path = tmp_path / "config.bot.json"
-    calls: list[str | None] = []
-
-    def valid_load(*, config_path, require_config):
-        calls.append(config_path)
-        assert require_config is True
-        return None
-
-    monkeypatch.setattr(local_harness, "bot_config_error", valid_load)
-    prepared = prepare_contract(_request("检查入口", environment="eval"), reference_year=2026)
-    assert not isinstance(prepared, AppResult)
-
-    result = _run_prepared(prepared, bot_config_path=str(config_path))
-
-    assert calls == [str(config_path)]
-    assert result.error == {
-        "code": "MODEL_CONFIG_ERROR",
-        "reason": "model_turn_conflicts_with_model_config",
-    }
-
-
-def test_eval_model_turn_with_model_config_still_fails_closed(monkeypatch) -> None:
-    def unexpected_load(**_kwargs):
-        raise AssertionError("implicit Assistant config must not be read")
-
-    monkeypatch.setattr(local_harness, "bot_config_error", unexpected_load)
-    prepared = prepare_contract(_request("检查入口", environment="eval"), reference_year=2026)
-    assert not isinstance(prepared, AppResult)
-
-    result = _run_prepared(prepared, model_config_json=_model_config())
-
-    assert result.error == {
-        "code": "MODEL_CONFIG_ERROR",
-        "reason": "model_turn_conflicts_with_model_config",
-    }
-
-
-def test_every_catalog_preview_capability_uses_the_generic_control_handoff() -> None:
-    preview_specs = preview_operation_capabilities()
-    definition = control_preview_tool_description(preview_specs)
-
-    assert set(definition["input_schema"]["properties"]["intent_name"]["enum"]) == {
-        str(spec["intent_name"])
-        for spec in preview_specs
-    }
-    for spec in preview_specs:
-        arguments = {str(name): "test" for name in spec.get("arguments") or ()}
-        request, error = build_control_preview_request(
-            {"intent_name": spec["intent_name"], "arguments": arguments},
-            user_message="测试写操作预览",
-            specs=preview_specs,
-        )
-
-        assert error is None
-        assert request is not None
-        assert request["intent_name"] == spec["intent_name"]
-        assert request["source"] == "bot_control_preview"
-
-
-@pytest.mark.parametrize("intent_name", ["upgrade_confirm", "manual_trade_confirm", "symbol_cancel"])
-def test_channel_control_preview_rejects_confirm_and_cancel_intents(intent_name: str) -> None:
-    request, error = build_control_preview_request(
-        {"intent_name": intent_name, "arguments": {}},
-        user_message="确认执行",
-        specs=preview_operation_capabilities(),
-    )
-
-    assert request is None
-    assert error
+def test_preview_catalog_excludes_confirm_cancel_and_model_handoff():
+    names = {spec["intent_name"] for spec in preview_operation_capabilities()}
+    assert "manual_trade_open" in names
+    assert names.isdisjoint({"upgrade_confirm", "manual_trade_confirm", "symbol_cancel"})
+    assert "request_control_preview" not in bot_tools.available_read_tools()
 
 
 def test_host_preserves_conversation_context() -> None:
@@ -728,31 +576,17 @@ def test_host_preserves_conversation_context() -> None:
     assert manifest.messages[-3:] == [*context, {"role": "user", "content": "结论呢"}]
 
 
-def test_channel_injects_only_current_authoritative_pending_snapshot(monkeypatch, tmp_path, example_config_path) -> None:
-    result, messages = _channel_request(monkeypatch, tmp_path, example_config_path)
-
-    assert result.status == "answered"
-    assert isinstance(messages, list)
-    assert len(messages) == 2
-    assert messages[-2]["role"] == "system"
-    assert "Authoritative pending Control operations" in messages[-2]["content"]
-    assert '"operation_id": "in_upgrade"' in messages[-2]["content"]
-    assert messages[-1] == {"role": "user", "content": "改成 1.2.400"}
-
-
-def test_channel_injects_empty_pending_snapshot_to_override_stale_history(monkeypatch, tmp_path, example_config_path) -> None:
-    result, messages = _channel_request(
-        monkeypatch, tmp_path, example_config_path,
-        "结论：当前没有待确认操作。",
-        user_message="刚才那个还在吗",
-        conversation_id="conversation-empty",
-        control_context=(),
+@pytest.mark.parametrize("pending", [(), ({"operation_id": "in_upgrade", "status": "previewed"},)])
+def test_channel_never_hands_pending_control_to_a_model(tmp_path, pending):
+    db = tmp_path / "bot.sqlite3"
+    result = channel_facade.run_channel_request(
+        user_message="改成 1.2.400", config_key="us", channel="wechat", sender_id="ou_1",
+        conversation_id="conversation-1", host_db_path=str(db), control_context=pending,
+        control_preview_specs=preview_operation_capabilities(),
+        reply_builder=lambda *a, **kw: pytest.fail("unexpected reply"),
     )
-
-    assert result.status == "answered"
-    assert isinstance(messages, list)
-    assert len(messages) == 2
-    assert "pending_operations=[]" in messages[-2]["content"]
+    assert not result.ok and result.error["code"] == "LEGACY_MODEL_PATH_DISABLED"
+    assert not result.events and not db.exists() and "in_upgrade" not in result.user_response
 
 
 def test_host_store_session_run_lease_is_cross_instance(tmp_path) -> None:

@@ -16,7 +16,7 @@ from src.application.analysis_routing import (
 )
 from src.application.bot.control.config_loader import load_bot_read_scope
 from src.application.bot.host_store import BotHostStore
-from src.application.bot.session import derive_session_id
+from src.application.conversation_scope import derive_session_id
 
 
 def cancel_channel_analysis(

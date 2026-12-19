@@ -1,13 +1,10 @@
 """Expanded Scene selectors stay bound before any external portfolio/report read."""
-from dataclasses import replace
 from pathlib import Path
 
 import pytest
 
 from src.application.bot import tools
-from src.application.bot.host import run_contract
-from tests.test_bot_cross_market_read import _contract, _scope
-from tests.test_bot_python_runtime import MODEL, answer, call, script
+from tests.test_bot_cross_market_read import _scope
 
 
 @pytest.mark.parametrize("name,args,market", [
@@ -32,7 +29,6 @@ def test_report_native_market_is_bound(monkeypatch, tmp_path, name, args, market
         assert payload["market"] == market.upper()
 
 
-@pytest.mark.parametrize("mode", ["full", "index"])
 @pytest.mark.parametrize("name,args", [
     ("daily_decision_brief_read", {}),
     ("close_advice_read", {}),
@@ -45,27 +41,32 @@ def test_report_native_market_is_bound(monkeypatch, tmp_path, name, args, market
     ("portfolio_assignment_scenario", {"accounts": ["unconfigured"]}),
     ("portfolio_query", {"config_key": "hk", "view": "cash", "account": "lx"}),
 ])
-def test_discovery_never_bypasses_selector_rejections(monkeypatch, tmp_path, mode, name, args):
+def test_discovery_never_bypasses_selector_rejections(monkeypatch, tmp_path, name, args):
     _configs, fixed = _scope(tmp_path, monkeypatch, ["us", "hk"])
     attempted = []
     def forbidden(*args, **kwargs):
         attempted.append((args, kwargs))
         raise AssertionError("rejected request reached business execution")
     monkeypatch.setattr(tools, "execute_tool", forbidden)
-    replies = ([call("find_tools", {"query": name}, id="find")] if mode == "index" else [])
-    replies += [call(name, args, id="business"), answer("该范围尚未获准读取。")]
-    captured = []
-    c = replace(_contract(fixed), execution_environment="eval")
-    result = run_contract(c, model_settings=MODEL, process_environ={"OM_BOT_TOOL_DISCOVERY": mode},
-                          model_request=script(replies, captured))
-    assert result.ok, result
-    observations = [event.payload for event in result.events if event.type == "tool_result" and event.payload["tool_name"] == name]
-    assert len(observations) == 1 and not observations[0]["ok"]
+    payload, error = tools.build_tool_payload(name, args, fixed_input=fixed)
+    assert payload is None and error
+    if "config_key" in args:
+        assert "config_key" in error
+    else:
+        # A missing market must not mask the account checks in a single market.
+        _, single = _scope(tmp_path, monkeypatch, ["us"])
+        payload, error = tools.build_tool_payload(name, args, fixed_input=single)
+        assert payload is None and error and "specify the market" not in error
+        if "unconfigured" in args.get("accounts", []):
+            assert "outside" in error
+        elif "market_scope" in args:
+            assert "market_scope" in error
+        else:
+            assert "account" in error
     assert not attempted
 
 
-@pytest.mark.parametrize("mode", ["full", "index"])
-def test_real_portfolio_owner_receives_only_selected_accounts(monkeypatch, tmp_path, mode):
+def test_real_portfolio_owner_receives_only_selected_accounts(monkeypatch, tmp_path):
     from src.application.agent_tools import portfolio
 
     configs, fixed = _scope(tmp_path, monkeypatch, ["us"])
@@ -79,16 +80,14 @@ def test_real_portfolio_owner_receives_only_selected_accounts(monkeypatch, tmp_p
         config_reads.append(config)
         return Client()
     monkeypatch.setattr(portfolio, "resolve_portfolio_management_client", resolve)
-    replies = ([call("find_tools", {"query": "portfolio_query"}, id="find")] if mode == "index" else [])
-    replies += [call("portfolio_query", {"view": "overview", "accounts": [account]}, id="read"), answer("已读取指定账户的组合记录。")]
-    result = run_contract(replace(_contract(fixed), execution_environment="eval"), model_settings=MODEL,
-                          process_environ={"OM_BOT_TOOL_DISCOVERY": mode}, model_request=script(replies, []))
-    assert result.ok, result
-    observation = next(event.payload for event in result.events if event.type == "tool_result" and event.payload["tool_name"] == "portfolio_query")
+    payload, error = tools.build_tool_payload(
+        "portfolio_query", {"view": "overview", "accounts": [account]}, fixed_input=fixed)
+    assert error is None and payload["accounts"] == [account]
+    observation = tools.call_read_tool("portfolio_query", payload, allowed_tools=("portfolio_query",),
+                                       trusted_input=fixed)
     assert observation["ok"], observation
     assert client_calls == [("overview", {"accounts": account})]
     assert config_reads[0]["accounts"] == configs["us"][1]["accounts"]
-    assert observation["tool_input"]["accounts"] == [account]
 
 
 def test_portfolio_cannot_ignore_a_trusted_config_path(monkeypatch, tmp_path):
