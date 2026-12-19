@@ -180,11 +180,16 @@ def _reply_row(store, key):
 def test_retry_requires_current_authority_without_claiming(scoped, channel, problem):
     request, store, key = _pending(scoped, channel, legacy=problem == "legacy")
     if problem == "destination":
+        from src.application.bot.host_schema import canonical_reply_payload_sha256
+
         with sqlite3.connect(store.path) as conn:
             row = _reply_row(store, key)
             payload = json.loads(row["payload_json"])
             payload["message_id" if channel == "feishu" else "to_user_id"] = "different-recipient"
-            conn.execute("UPDATE bot_reply_outbox SET payload_json=? WHERE delivery_key=?", (json.dumps(payload), key))
+            conn.execute(
+                "UPDATE bot_reply_outbox SET payload_json=?, payload_sha256=? WHERE delivery_key=?",
+                (json.dumps(payload), canonical_reply_payload_sha256(payload), key),
+            )
     if problem == "config":
         request = replace(request, config_key="hk")
     before = _reply_row(store, key)
@@ -324,7 +329,7 @@ def test_first_unscoped_live_reply_cannot_consume_legacy_collision(scoped, tmp_p
         sends.append(kwargs)
         raise feishu_ws.FeishuTransientError("synthetic outage")
     result = feishu_ws._maybe_reply(inbound=inbound, settings=settings, reply_fn=failure)
-    assert result["reason"] == ("authorization_blocked" if collision else "reply_failed")
+    assert result["reason"] == ("reply_payload_conflict" if collision else "reply_failed")
     assert len(sends) == (0 if collision else 1)
     if collision:
         assert "legacy-private-must-not-send" in _reply_row(store, key)["payload_json"]
@@ -339,8 +344,13 @@ def test_feishu_known_primary_failure_then_revoke_prevents_fallback(scoped):
     envelope = render_feishu_conversation_reply(message_id=request.message_id,
         text="| synthetic | value |\n|---|---|\n| private | secret |", reply_in_thread=False,
         max_chars=3500, render_route="bot")
+    from src.application.bot.host_schema import canonical_reply_payload_sha256
+
     with sqlite3.connect(store.path) as conn:
-        conn.execute("UPDATE bot_reply_outbox SET payload_json=? WHERE delivery_key=?", (json.dumps(envelope), key))
+        conn.execute(
+            "UPDATE bot_reply_outbox SET payload_json=?, payload_sha256=? WHERE delivery_key=?",
+            (json.dumps(envelope), canonical_reply_payload_sha256(envelope), key),
+        )
     allowed = [True]
     settings = feishu_ws.FeishuWsSettings(config_key="us", audit_db=request.audit_db,
         app_id="synthetic-app", app_secret="synthetic-secret",

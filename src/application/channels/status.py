@@ -9,7 +9,7 @@ from typing import Any, Callable, Mapping
 
 from domain.domain.multi_tick import FEISHU_APP_NOTIFICATION_PROVIDER, WECHAT_CLAWBOT_NOTIFICATION_PROVIDER
 from src.application.agent_tool_contracts import build_response, mask_path as default_mask_path
-from src.application.bot.control.audit import default_audit_db_path
+from src.application.inbound_audit_paths import default_audit_db_path
 from src.application.bot.control.config_loader import default_bot_config_path
 from src.application.channels.plugins import channel_activity_enabled, channel_plugin_installed
 from src.application.runtime_paths import runtime_root_scope

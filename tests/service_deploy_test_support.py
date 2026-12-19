@@ -59,11 +59,17 @@ def _write_upgrade_release_skeleton(path: Path, version: str) -> None:
     (path / "requirements" / "runtime.txt").write_text("", encoding="utf-8")
     (path / "constraints" / "runtime.txt").write_text("", encoding="utf-8")
     bot = path / "src/application/bot"
-    bot.mkdir(parents=True, exist_ok=True)
-    for package in (path / "src", path / "src/application", bot):
+    control = bot / "control"
+    control.mkdir(parents=True, exist_ok=True)
+    for package in (path / "src", path / "src/application", bot, control):
         (package / "__init__.py").write_text("", encoding="utf-8")
     (bot / "host.py").write_text("# Isolated Python Bot host fixture\n", encoding="utf-8")
     (bot / "runtime.py").write_text("# Isolated Python Bot runtime fixture\n", encoding="utf-8")
+    (bot / "host_store.py").write_text("# Isolated deterministic outbox fixture\n", encoding="utf-8")
+    (bot / "host_schema.py").write_text("# Isolated deterministic host schema fixture\n", encoding="utf-8")
+    (control / "inbound_service.py").write_text("# Isolated deterministic inbound fixture\n", encoding="utf-8")
+    (control / "audit.py").write_text("# Isolated deterministic audit fixture\n", encoding="utf-8")
+    (control / "runtime.py").write_text("# Isolated deterministic runtime fixture\n", encoding="utf-8")
     (path / "scripts").mkdir(exist_ok=True)
 
 

@@ -526,15 +526,13 @@ def test_feishu_ws_can_route_through_assistant(tmp_path: Path) -> None:
 
 
 def test_feishu_ws_routes_free_form_cashflow_question_to_bot(monkeypatch: Any, tmp_path: Path) -> None:
+    from src.application.analysis_routing import UNKNOWN_PRIVATE_HELP_TEXT
+
     replies: list[dict[str, Any]] = []
     calls: list[tuple[str, dict[str, Any]]] = []
     bot_config_path = tmp_path / "config.bot.json"
     bot_config_path.write_text(
-        json.dumps(
-            {
-                "bot": {'enabled': True, 'llm': {'provider': 'openai', 'model': 'gpt-5.2', 'api_key_env': 'OM_LLM_API_KEY', 'context_window_tokens': 24000, 'max_output_tokens': 2048}}
-            }
-        ),
+        json.dumps({"bot": {"enabled": True}}),
         encoding="utf-8",
     )
 
@@ -542,20 +540,15 @@ def test_feishu_ws_routes_free_form_cashflow_question_to_bot(monkeypatch: Any, t
         calls.append((tool_name, payload))
         return build_response(tool_name=tool_name, ok=True, data={"unexpected": True})
 
-    bot_calls: list[dict[str, Any]] = []
-
-    def _run_channel_request(**kwargs: Any) -> AppResult:
-        bot_calls.append(dict(kwargs))
-        return AppResult(status="completed", user_response="结论：6月净现金流来自已实现收益和权利金。")
-
-    monkeypatch.setattr("src.application.bot.control.inbound_service.run_channel_request", _run_channel_request)
-
     def _reply(**kwargs: Any) -> dict[str, Any]:
         replies.append(dict(kwargs))
         return {"code": 0, "data": {"message_id": "reply_1"}}
 
+    payload = _message_payload(text="分析 lx 6月的净现金流明细")
+    payload["event"]["message"]["chat_type"] = "p2p"
+    payload["event"]["message"]["chat_id"] = "oc_p2p_1"
     out = handle_feishu_ws_event(
-        _message_payload(text="分析 lx 6月的净现金流明细"),
+        payload,
         settings=_settings(
             bot_config_path=str(bot_config_path),
             audit_db=str(tmp_path / "audit.sqlite3"),
@@ -567,26 +560,22 @@ def test_feishu_ws_routes_free_form_cashflow_question_to_bot(monkeypatch: Any, t
     inbound_result = out["data"]["inbound"]
     assert out["ok"] is True
     assert calls == []
-    assert bot_calls[0]["user_message"] == "分析 lx 6月的净现金流明细"
     assert replies
-    assert replies[0]["msg_type"] == "interactive"
-    assert replies[0]["content"]["body"]["elements"][0]["content"].startswith("结论：")
-    assert inbound_result["decision_reason"] == "bot_freeform"
-    assert inbound_result["route"] == "bot"
+    assert replies[0]["text"] == UNKNOWN_PRIVATE_HELP_TEXT
+    assert inbound_result["decision_reason"] == "unknown_private_help"
+    assert inbound_result["route"] == "deterministic_control"
 
 
 def test_feishu_ws_free_form_bot_does_not_read_legacy_audit_context(
     monkeypatch: Any,
     tmp_path: Path,
 ) -> None:
+    from src.application.analysis_routing import UNKNOWN_PRIVATE_HELP_TEXT
+
     replies: list[dict[str, Any]] = []
     bot_config_path = tmp_path / "config.bot.json"
     bot_config_path.write_text(
-        json.dumps(
-            {
-                "bot": {'enabled': True, 'llm': {'provider': 'openai', 'model': 'gpt-5.2', 'api_key_env': 'OM_LLM_API_KEY', 'context_window_tokens': 24000, 'max_output_tokens': 2048}}
-            }
-        ),
+        json.dumps({"bot": {"enabled": True}}),
         encoding="utf-8",
     )
 
@@ -595,28 +584,18 @@ def test_feishu_ws_free_form_bot_does_not_read_legacy_audit_context(
 
     monkeypatch.setattr(InboundAuditStore, "list_recent", _broken_list_recent)
 
-    monkeypatch.setattr(
-        "src.application.bot.control.inbound_service.run_channel_request",
-        lambda **_kwargs: AppResult(status="completed", user_response="结论：系统运行正常。"),
-    )
-
     def _execute(tool_name: str, payload: dict[str, Any]) -> dict[str, Any]:
-        return build_response(
-            tool_name=tool_name,
-            ok=True,
-            data={
-                "schema_version": "analysis.query.output.v2",
-                "views_used": list(payload.get("views") or []),
-                "view_datasets": {"runtime_tick_status": {"rows": [{"status": "ok"}]}},
-            },
-        )
+        raise AssertionError("free-form private text must not execute deterministic tools")
 
     def _reply(**kwargs: Any) -> dict[str, Any]:
         replies.append(dict(kwargs))
         return {"code": 0, "data": {"message_id": "reply_1"}}
 
+    payload = _message_payload(text="系统健康检查")
+    payload["event"]["message"]["chat_type"] = "p2p"
+    payload["event"]["message"]["chat_id"] = "oc_p2p_1"
     out = handle_feishu_ws_event(
-        _message_payload(text="系统健康检查"),
+        payload,
         settings=_settings(
             bot_config_path=str(bot_config_path),
             audit_db=str(tmp_path / "audit.sqlite3"),
@@ -628,9 +607,8 @@ def test_feishu_ws_free_form_bot_does_not_read_legacy_audit_context(
     inbound_result = out["data"]["inbound"]
     assert out["ok"] is True
     assert replies
-    assert replies[0]["msg_type"] == "interactive"
-    assert replies[0]["content"]["body"]["elements"][0]["content"] == "结论：系统运行正常。"
-    assert inbound_result["route"] == "bot"
+    assert replies[0]["text"] == UNKNOWN_PRIVATE_HELP_TEXT
+    assert inbound_result["route"] == "deterministic_control"
 
 
 def test_feishu_ws_reaction_failure_does_not_fail_inbound_or_reply(tmp_path: Path) -> None:
@@ -1501,7 +1479,6 @@ def test_queued_feishu_budget_terminal_reply_is_authorized_and_idempotent(tmp_pa
         raise AssertionError('expired request must not prepare, model, execute, retry or react')
     monkeypatch.setattr(feishu_ws, '_retry_pending_feishu_reply', forbidden)
     monkeypatch.setattr('src.application.bot.control.inbound_service._parse_command', forbidden)
-    monkeypatch.setattr('src.application.bot.control.inbound_service._run_bot', forbidden)
     replies = []
     def reply(**kwargs):
         kwargs.pop('before_send', None)

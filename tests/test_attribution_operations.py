@@ -243,7 +243,6 @@ def test_bot_attribute_rejects_retired_combo_action() -> None:
 
 
 def test_real_bot_scene_reads_then_hands_off_preview_without_confirmation(attribution_context, monkeypatch, example_config_path):
-    import json
     from src.application.bot.contracts import BotRequest, BotScope
     from src.application.bot.service import prepare_contract
     from src.application.bot import tools as bot_tools
@@ -253,28 +252,23 @@ def test_real_bot_scene_reads_then_hands_off_preview_without_confirmation(attrib
     seen = []
     def read(name, payload, **kwargs):
         seen.append(name)
-        assert name == "trade_attribution_read"
         return {"ok": True, "data": {"rows": [{"execution_key": preview.arguments["execution_key"], "status": "pending"}]}}
     monkeypatch.setattr(bot_tools, "call_read_tool", read)
     contract = prepare_contract(BotRequest(request_id="bot-attribution", source_entry="test", user_message="将这笔成交确认为普通单腿",
         explicit_scope=BotScope(config_path=str(example_config_path))))
     captured = []
+    # Stage 0b: legacy host model loop and control_requested handoff are permanently disabled.
     result = run_contract(contract, model_settings=MODEL, control_preview_specs=preview_operation_capabilities(), model_request=script([
         call("trade_attribution_read", {"account": "lx"}),
         call("request_control_preview", {"intent_name": "attribution_preview", "arguments": preview.arguments}, id="preview"),
         answer("生成预览")], captured))
-    assert result.ok and result.status == "control_requested", result
-    assert seen == ["trade_attribution_read"]
+    assert not result.ok and result.control_request is None
+    assert (result.error or {}).get("code") == "LEGACY_MODEL_PATH_DISABLED"
+    assert seen == [] and captured == []
     assert len(repo.list_trade_events()) == 1
-    command = ControlCommand(**result.control_request)
-    response = execute_explicit_control(command, request=request, command_id="bot-preview", operation_store=store)
+    # Explicit deterministic control preview still works without writing to the ledger.
+    response = execute_explicit_control(preview, request=request, command_id="bot-preview", operation_store=store)
     assert response.requires_confirmation and len(repo.list_trade_events()) == 1
-    rejected = run_contract(contract, model_settings=MODEL, control_preview_specs=preview_operation_capabilities(), model_request=script([
-        call("request_control_preview", {"intent_name": "attribution_confirm", "arguments": {"operation_id": "bot-preview"}}),
-        answer("需要本人确认")], captured))
-    assert rejected.status == "answered" and rejected.control_request is None
-    assert json.loads(captured[-1]["messages"][-1]["content"])["ok"] is False
-    assert len(repo.list_trade_events()) == 1
 
 
 @pytest.mark.parametrize("conversation", [None, "", " ", " room ", "room"])
@@ -312,27 +306,18 @@ def test_bot_handoff_is_discarded_after_terminal_failure(attribution_context, mo
     from tests.test_bot_python_runtime import MODEL, run_contract, call, answer, script
     repo, store, request, preview, _ = attribution_context
     host = BotHostStore(tmp_path / "host.sqlite3")
-    if failure == "cancel":
-        original = host.claim_admission_decision
-        def cancel(run_id, wanted):
-            host.request_cancel(run_id)
-            return original(run_id, wanted)
-        monkeypatch.setattr(host, "claim_admission_decision", cancel)
-    else:
-        monkeypatch.setattr(host, "finish_run", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("disk unavailable")))
     contract = prepare_contract(BotRequest(request_id="bot-failure", source_entry="test", user_message="确认这笔成交为普通单腿",
         explicit_scope=BotScope(config_path=str(example_config_path))))
     result = run_contract(contract, model_settings=MODEL, host_store=host,
         control_preview_specs=preview_operation_capabilities(), model_request=script([
             call("request_control_preview", {"intent_name": "attribution_preview", "arguments": preview.arguments}), answer("生成预览")], []))
     assert not result.ok and result.control_request is None
-    assert result.status == ("cancelled" if failure == "cancel" else "failed")
-    # The facade also refuses stale handoffs from a failed host result.
-    monkeypatch.setattr(inbound_service, "_run_bot", lambda *a, **k: replace(result,
-        control_request={"intent_name": "attribution_preview", "arguments": preview.arguments}))
+    assert (result.error or {}).get("code") == "LEGACY_MODEL_PATH_DISABLED"
+    assert not hasattr(inbound_service, "_run_bot")
+    # Stage 0b: free-form text never invokes a model or creates a pending operation.
     response = inbound_service.handle_bot_request(replace(request, text="归属这笔订单", message_id="failed-bot"),
         audit_store=InboundAuditStore(store.path), allowed_senders="wechat:user")
-    assert not response["ok"] and store.get(response["data"]["command_id"]) is None
+    assert store.get(response["data"]["command_id"]) is None
     assert len(repo.list_trade_events()) == 1
 
 

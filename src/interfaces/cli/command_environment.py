@@ -7,7 +7,13 @@ from pathlib import Path
 from typing import Iterator
 
 from src.application.runtime_paths import read_runtime_root_record, runtime_root_record_path, runtime_root_scope
-from src.application.settings import bootstrap_process_env
+from src.application.settings import (
+    bootstrap_process_env,
+    command_env_file_scope,
+    resolve_env_file_path,
+    restore_bootstrapped_env_file_sources,
+    snapshot_bootstrapped_env_file_sources,
+)
 
 
 def _option(argv: list[str], *names: str) -> str | None:
@@ -32,6 +38,7 @@ def command_environment(
         yield
         return
     before = dict(os.environ)
+    before_sources = snapshot_bootstrapped_env_file_sources()
     env_file = _option(argv, "--env-file") or before.get("OM_ENV_FILE")
     root = _option(argv, "--runtime-root", "--rebuild-runtime-root")
     source = "argument"
@@ -51,21 +58,27 @@ def command_environment(
         candidate = Path(root).expanduser() / "options-monitor.env"
         if candidate.is_file():
             env_file = str(candidate)
+    resolved_env_file: Path | None = None
     try:
         try:
             if env_file or allow_discovery:
-                bootstrap_process_env(
+                effective = bootstrap_process_env(
                     repo_root=repo_root, env_file=env_file,
                     include_local_env_file=allow_discovery and not root,
                 )
+                if effective is not None and getattr(effective, "env_file", None) is not None:
+                    resolved_env_file = effective.env_file
+            if resolved_env_file is None and env_file:
+                resolved_env_file = resolve_env_file_path(env_file, repo_root=repo_root)
             # The selected instance takes precedence over an env-file's runtime pointer.
             if root:
                 os.environ["OM_RUNTIME_ROOT"] = str(Path(root).expanduser().resolve())
         finally:
             # Bootstrap can fail after setting some keys; those also belong to us.
             changed = {key for key in before.keys() | os.environ.keys() if before.get(key) != os.environ.get(key)}
-        with runtime_root_scope(root, source=source):
-            yield
+        with command_env_file_scope(resolved_env_file, raw_env_file=env_file):
+            with runtime_root_scope(root, source=source):
+                yield
     finally:
         # Restore only our bootstrap keys; unrelated command state is not ours.
         for key in changed:
@@ -73,3 +86,4 @@ def command_environment(
                 os.environ[key] = before[key]
             else:
                 os.environ.pop(key, None)
+        restore_bootstrapped_env_file_sources(before_sources)

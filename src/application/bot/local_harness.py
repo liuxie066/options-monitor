@@ -1,54 +1,10 @@
 from __future__ import annotations
 
-import json
-import os
-import time
-from dataclasses import replace
-from pathlib import Path
 from typing import Any
 
 from src.application.bot.contracts import AppResult, BotRequest, ExecutionContract
-from src.application.bot.eval_fixtures import fixture_observations
-from src.application.bot.host import run_contract
+from src.application.analysis_routing import PROMPT_NOT_OPEN_TEXT
 from src.application.bot.host_store import BotHostStore
-from src.application.bot.model_config import (
-    ModelSettings,
-    _resolve_model_api_key,
-    bot_config_error,
-    load_bot_llm_config,
-)
-from src.application.llm_provider_registry import provider_requires_api_key
-from src.application.bot.service import prepare_contract
-
-
-_EVAL_MODEL = ModelSettings(
-    provider="deepseek",
-    api_kind="openai-completions",
-    model="om-eval-fixture",
-    base_url="https://example.invalid/v1",
-    api_key_env="",
-    credential_name="",
-    timeout_seconds=90,
-    context_window_tokens=64_000,
-    max_output_tokens=2_048,
-    max_attempts=1,
-)
-_CHILD_ENV_NAMES = (
-    "PATH",
-    "LANG",
-    "LC_ALL",
-    "TZ",
-    "SSL_CERT_FILE",
-    "SSL_CERT_DIR",
-    "NODE_EXTRA_CA_CERTS",
-    "HTTP_PROXY",
-    "HTTPS_PROXY",
-    "NO_PROXY",
-    "http_proxy",
-    "https_proxy",
-    "no_proxy",
-    "OM_BOT_TOOL_DISCOVERY",
-)
 
 
 def run_local_request(
@@ -61,33 +17,15 @@ def run_local_request(
     host_store: BotHostStore | None = None,
     session_key: str | None = None,
 ) -> AppResult:
-    received = request.received_monotonic if request.received_monotonic is not None else time.monotonic()
-    deadline = min(received + 180, request.deadline_monotonic if request.deadline_monotonic is not None else float("inf"))
-    request = replace(request, received_monotonic=received, deadline_monotonic=deadline)
-    if time.monotonic() >= deadline:
-        return _budget_exhausted(request.request_id)
-    try:
-        prepared = prepare_contract(request, reference_year=reference_year)
-    except Exception:
-        return AppResult(
-            status="failed",
-            user_response="Bot 未能准备执行合同。",
-            error={"code": "PREPARE_CONTRACT_FAILED"},
-            request_id=request.request_id,
-            decision_trace={"service_error": "prepare_contract_failed"},
-            ok=False,
-        )
-    if time.monotonic() >= deadline:
-        return _budget_exhausted(request.request_id)
-    if isinstance(prepared, AppResult):
-        return prepared
-    return run_prepared_contract(
-        prepared,
-        model_config_json=model_config_json,
-        bot_config_path=bot_config_path,
-        model_turn_json=model_turn_json,
-        host_store=host_store,
-        session_key=session_key,
+    """Legacy local model harness entry retired in Stage 0b."""
+    del reference_year, model_config_json, bot_config_path, model_turn_json, host_store, session_key
+    return AppResult(
+        status="not_ready",
+        user_response=PROMPT_NOT_OPEN_TEXT,
+        error={"code": "LEGACY_MODEL_PATH_DISABLED", "reason": "legacy_local_harness_disabled"},
+        request_id=request.request_id,
+        decision_trace={"legacy_model_disabled": True},
+        ok=False,
     )
 
 
@@ -102,190 +40,36 @@ def run_prepared_contract(
     control_preview_specs: tuple[dict[str, Any], ...] = (),
     reply_builder: Any = None,
 ) -> AppResult:
-    received = prepared.received_monotonic if prepared.received_monotonic is not None else time.monotonic()
-    deadline = min(received + 180, prepared.deadline_monotonic if prepared.deadline_monotonic is not None else float("inf"))
-    prepared = replace(prepared, received_monotonic=received, deadline_monotonic=deadline)
-    if time.monotonic() >= deadline:
-        return _budget_exhausted(prepared.request_id)
-    implicit_model_turn = model_turn_json is not None and not str(bot_config_path or "").strip()
-    if implicit_model_turn:
-        settings_error = None
-    else:
-        settings_error = bot_config_error(
-            config_path=bot_config_path,
-            require_config=True,
-        )
-    if settings_error == "bot_disabled":
-        return AppResult(status="disabled", user_response="Bot 已关闭。",
-                         error={"code": settings_error.upper(), "reason": settings_error},
-                         request_id=prepared.request_id, contract_id=prepared.contract_id, ok=False)
-    if settings_error:
-        return _invalid_model_config_result(prepared, settings_error or "invalid_bot_config")
-    model_settings, debug, model_error = _resolve_model(
-        model_config_json=model_config_json,
-        bot_config_path=bot_config_path,
-        model_turn_json=model_turn_json,
-        execution_environment=prepared.execution_environment,
+    """Legacy prepared-contract model harness entry retired in Stage 0b."""
+    del (
+        model_config_json,
+        bot_config_path,
+        model_turn_json,
+        host_store,
+        session_key,
+        control_preview_specs,
+        reply_builder,
     )
-    if model_error:
-        return _invalid_model_config_result(prepared, model_error)
-    try:
-        api_key = (
-            None
-            if debug is not None or model_settings is None
-            else _resolve_model_api_key(model_settings)
-        )
-    except Exception:
-        api_key = None
-    if (
-        model_settings is not None
-        and debug is None
-        and provider_requires_api_key(model_settings.provider)
-        and not api_key
-    ):
-        reason = (
-            "bot_model_api_key_missing"
-            if str(bot_config_path or "").strip()
-            else "model_api_key_missing"
-        )
-        return _invalid_model_config_result(prepared, reason)
-    child_environ = {
-        name: os.environ[name]
-        for name in _CHILD_ENV_NAMES
-        if name in os.environ and (os.environ[name] or name == "OM_BOT_TOOL_DISCOVERY")
-    }
-    if api_key:
-        child_environ["OM_BOT_MODEL_API_KEY"] = api_key
-    if time.monotonic() >= deadline:
-        return _budget_exhausted(prepared.request_id)
-    return run_contract(
-        prepared,
-        model_settings=model_settings,
-        debug=debug,
-        process_environ=child_environ,
-        fixture_observations_loader=fixture_observations,
-        host_store=host_store,
-        session_key=session_key,
-        control_preview_specs=control_preview_specs,
-        reply_builder=reply_builder,
-    )
-
-
-def _budget_exhausted(request_id: str) -> AppResult:
-    return AppResult(status="failed", user_response="Bot 已耗尽本次总时间预算，本次未完成。",
-        error={"code": "BUDGET_EXHAUSTED", "reason": "time_deadline"},
-        request_id=request_id, decision_trace={"termination_reason": "time_deadline"}, ok=False)
-
-
-def _resolve_model(
-    *,
-    model_config_json: str | None,
-    bot_config_path: str | None,
-    model_turn_json: str | None,
-    execution_environment: str,
-) -> tuple[ModelSettings | None, dict[str, Any] | None, str | None]:
-    configured_sources = sum(bool(str(item or "").strip()) for item in (model_config_json, bot_config_path))
-    if configured_sources > 1:
-        return None, None, "ambiguous_model_source"
-    if model_turn_json is not None:
-        if configured_sources:
-            return None, None, "model_turn_conflicts_with_model_config"
-        return _eval_model(model_turn_json, execution_environment=execution_environment)
-    if model_config_json:
-        settings, error = _model_from_json(model_config_json)
-        return settings, None, error
-    settings, error = _model_from_bot_config(bot_config_path)
-    return settings, None, error
-
-
-def _eval_model(
-    model_turn_json: str,
-    *,
-    execution_environment: str,
-) -> tuple[ModelSettings | None, dict[str, Any] | None, str | None]:
-    if execution_environment != "eval":
-        return None, None, "model_turn_requires_eval"
-    try:
-        raw = json.loads(model_turn_json)
-        items = raw if isinstance(raw, list) else [raw]
-        turns = [_fixture_turn(item) for item in items]
-        if not turns:
-            raise ValueError("at least one model turn is required")
-    except Exception:
-        return None, None, "invalid_model_turn"
-    return _EVAL_MODEL, {"fixture_turns": turns, "delay_ms": 0}, None
-
-
-def _fixture_turn(raw: Any) -> dict[str, Any]:
-    if not isinstance(raw, dict):
-        raise ValueError("model turn must be an object")
-    calls: list[dict[str, Any]] = []
-    for index, item in enumerate(raw.get("tool_calls") or [], start=1):
-        if not isinstance(item, dict):
-            raise ValueError("tool call must be an object")
-        tool_name = str(item.get("name") or "").strip()
-        arguments = item.get("arguments") or {}
-        if not tool_name or not isinstance(arguments, dict):
-            raise ValueError("tool call is invalid")
-        calls.append(
-            {
-                "call_id": str(item.get("call_id") or item.get("id") or f"call_{index}"),
-                "tool_name": tool_name,
-                "arguments": dict(arguments),
-            }
-        )
-    return {"tool_calls": calls} if calls else {"text": str(raw.get("text") or "").strip()}
-
-
-def _model_from_json(model_config_json: str) -> tuple[ModelSettings | None, str | None]:
-    try:
-        raw = json.loads(model_config_json)
-        if not isinstance(raw, dict):
-            raise ValueError("model config must be an object")
-        return ModelSettings.from_config(raw), None
-    except Exception:
-        return None, "invalid_model_config"
-
-
-def _model_from_bot_config(path: str | None) -> tuple[ModelSettings | None, str | None]:
-    require_config = bool(str(path or "").strip())
-    if not require_config:
-        return None, None
-    raw, load_error = load_bot_llm_config(config_path=path, require_config=True)
-    if load_error:
-        return None, load_error
-    if not raw:
-        return None, None
-    try:
-        return ModelSettings.from_config(raw), None
-    except Exception:
-        return None, "invalid_model_config"
-
-
-def _invalid_model_config_result(contract: ExecutionContract, reason: str) -> AppResult:
     return AppResult(
-        status="failed",
-        user_response=f"Bot 模型配置无效：{_model_error_text(reason)}。",
-        error={"code": "MODEL_CONFIG_ERROR", "reason": reason},
-        request_id=contract.request_id,
-        contract_id=contract.contract_id,
-        decision_trace={**contract.decision_trace, "model_config_error": reason},
+        status="not_ready",
+        user_response=PROMPT_NOT_OPEN_TEXT,
+        error={"code": "LEGACY_MODEL_PATH_DISABLED", "reason": "legacy_local_harness_disabled"},
+        request_id=prepared.request_id,
+        contract_id=prepared.contract_id,
+        decision_trace={"legacy_model_disabled": True},
         ok=False,
     )
 
 
-def _model_error_text(reason: str) -> str:
-    return {
-        "ambiguous_model_source": "模型来源不唯一",
-        "bot_config_not_found": "Bot 配置文件不存在",
-        "bot_model_api_key_missing": "模型 API key 环境变量未配置",
-        "invalid_bot_config": "Bot 配置无效",
-        "invalid_model_config": "模型配置无效",
-        "invalid_model_turn": "评估模型轮次无效",
-        "model_api_key_missing": "模型 API key 环境变量未配置",
-        "model_turn_conflicts_with_model_config": "评估模型轮次与模型配置冲突",
-        "model_turn_requires_eval": "显式模型轮次只允许用于评估环境",
-    }.get(reason, reason)
+def _budget_exhausted(request_id: str) -> AppResult:
+    return AppResult(
+        status="failed",
+        user_response="Bot 已耗尽本次总时间预算，本次未完成。",
+        error={"code": "BUDGET_EXHAUSTED", "reason": "time_deadline"},
+        request_id=request_id,
+        decision_trace={"termination_reason": "time_deadline"},
+        ok=False,
+    )
 
 
 __all__ = ["run_local_request", "run_prepared_contract"]

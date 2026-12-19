@@ -45,8 +45,9 @@ def test_current_runtime_never_executes_retired_tool(monkeypatch, name):
     seen=[]
     result=run_contract(_contract(), model_settings=_TEST_MODEL,
                         model_request=script([call(name),answer("工具不可用。")],seen))
-    assert result.ok
-    assert not (RETIRED | {"tool_directory", "request_control_preview"}) & {t["name"] for t in seen[0]["tools"]}
+    assert not result.ok and result.error["code"] == "LEGACY_MODEL_PATH_DISABLED"
+    assert seen == []
+    assert name not in bot_tools.available_read_tools()
 
 
 def test_public_cash_bridge_still_reports_unavailable_without_transport(monkeypatch):

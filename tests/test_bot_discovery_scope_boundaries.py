@@ -6,31 +6,19 @@ from pathlib import Path
 import pytest
 
 from src.application.bot import tools
-from src.application.bot.host import run_contract
 from tests.test_bot_cross_market_read import _scope
-from tests.test_bot_python_runtime import MODEL, answer, call, script
 
 
-def _observation(fixed, name, args, mode):
-    from src.application.bot.contracts import BotRequest, BotScope, new_id
-    from src.application.bot.service import prepare_contract
-
-    request = BotRequest(request_id=new_id("scope_test"), source_entry="test", user_message="读取已授权数据",
-                         explicit_scope=BotScope(config_key=fixed["config_key"], config_path=fixed["config_path"]),
-                         execution_environment="eval", trusted_tool_scope=fixed)
-    contract = prepare_contract(request, reference_year=2026)
-    replies = [call("get_tool_schema", {"name": name}, id="schema")] if mode == "index" else []
-    replies += [call(name, args, id="business"), answer("测试读取完成。")]
-    result = run_contract(contract, model_settings=MODEL,
-                          process_environ={"OM_BOT_TOOL_DISCOVERY": mode}, model_request=script(replies, []))
-    assert result.ok, result
-    return next(e.payload for e in result.events if e.type == "tool_result" and e.payload["tool_name"] == name)
+def _observation(fixed, name, args):
+    payload, error = tools.build_tool_payload(name, args, fixed_input=fixed)
+    assert error is None, error
+    result = tools.call_read_tool(name, payload, allowed_tools=(name,), trusted_input=fixed)
+    return dict(result, tool_input=payload)
 
 
-@pytest.mark.parametrize("mode", ["full", "index"])
 @pytest.mark.parametrize("args", [{}, {"account": "lx"}])
 @pytest.mark.parametrize("producer_checks", [False, True])
-def test_quality_status_requires_account_and_scopes_final_evidence(monkeypatch, tmp_path, mode, args, producer_checks):
+def test_quality_status_requires_account_and_scopes_final_evidence(monkeypatch, tmp_path, args, producer_checks):
     from src.application.quality.model import check_result, dataset_status, summarize, validated_quality_status
     from src.application.quality.paths import default_quality_artifact_path
 
@@ -75,10 +63,11 @@ def test_quality_status_requires_account_and_scopes_final_evidence(monkeypatch, 
     artifact = default_quality_artifact_path()
     artifact.parent.mkdir(parents=True, exist_ok=True)
     artifact.write_text(json.dumps(status))
-    event = _observation(fixed, "quality_status", args, mode)
     if not args:
-        assert not event["ok"] and event["error"]["code"] == "INPUT_ERROR"
+        payload, error = tools.build_tool_payload("quality_status", args, fixed_input=fixed)
+        assert payload is None and "account" in error
         return
+    event = _observation(fixed, "quality_status", args)
     assert event["ok"] and event["tool_input"] == {"account": "lx", "market": "us"}
     data = event["data"]
     assert [row["scope"] for row in data["datasets"]] == [{"account": "lx", "market": "us"}]
@@ -91,10 +80,9 @@ def test_quality_status_requires_account_and_scopes_final_evidence(monkeypatch, 
     assert validated_quality_status(data) is not None
 
 
-@pytest.mark.parametrize("mode", ["full", "index"])
 @pytest.mark.parametrize("grant", [["us"], ["hk"]])
-def test_account_wide_performance_rejects_single_market_before_owner(monkeypatch, tmp_path, mode, grant):
-    from src.application.bot.model_config import load_bot_read_scope
+def test_account_wide_performance_rejects_single_market_before_owner(monkeypatch, tmp_path, grant):
+    from src.application.bot.control.config_loader import load_bot_read_scope
 
     configs, fixed = _scope(tmp_path, monkeypatch, ["us"])
     Path(fixed["bot_config_path"]).write_text(json.dumps({"bot": {"enabled": True, "read_markets": grant}}))
@@ -108,9 +96,8 @@ def test_account_wide_performance_rejects_single_market_before_owner(monkeypatch
         raise AssertionError("account-wide report executed without both market grants")
 
     monkeypatch.setattr(tools, "execute_tool", forbidden)
-    event = _observation(fixed, "option_performance_report", {"account": "lx"}, mode)
-    assert not event["ok"] and event["error"]["code"] == "INPUT_ERROR"
-    assert "both US and HK" in event["error"]["message"] and invoked == []
+    payload, error = tools.build_tool_payload("option_performance_report", {"account": "lx"}, fixed_input=fixed)
+    assert payload is None and "both US and HK" in error and invoked == []
 
 
 @pytest.mark.parametrize("account", [None, "lx"])
@@ -127,8 +114,7 @@ def test_account_wide_performance_verifies_both_config_account_authorities(monke
     assert payload is None and error
 
 
-@pytest.mark.parametrize("mode", ["full", "index"])
-def test_authorized_account_wide_performance_keeps_real_two_market_reducer(monkeypatch, tmp_path, mode):
+def test_authorized_account_wide_performance_keeps_real_two_market_reducer(monkeypatch, tmp_path):
     from domain.domain.ledger import ContractKey
     from src.application.agent_tools import positions
     from src.application.ledger import api as ledger_api
@@ -145,16 +131,15 @@ def test_authorized_account_wide_performance_keeps_real_two_market_reducer(monke
                         lambda *args, **kwargs: (tmp_path / "fixture-data.json", object()))
     monkeypatch.setattr(ledger_api, "trade_event_log", lambda repo: [event.to_dict() for event in (us, hk)])
     event = _observation(fixed, "option_performance_report", {
-        "config_key": "us", "account": "lx", "period": "month", "month": "2026-09", "basis": "cashflow"}, mode)
+        "config_key": "us", "account": "lx", "period": "month", "month": "2026-09", "basis": "cashflow"})
     assert event["ok"], event
     cash = event["data"]["period_option_net_cashflow"]["by_currency"]
     assert {currency: row["total"]["amount"] for currency, row in cash.items()} == {"HKD": 200.0, "USD": 200.0}
     assert event["data"]["scope"]["accounts"] == ["lx"]
 
 
-@pytest.mark.parametrize("mode", ["full", "index"])
 @pytest.mark.parametrize("grant", [["us"], ["us", "hk"]])
-def test_configured_symbol_alias_cannot_switch_unverified_market(monkeypatch, tmp_path, mode, grant):
+def test_configured_symbol_alias_cannot_switch_unverified_market(monkeypatch, tmp_path, grant):
     from src.application.config_yaml import build_yaml_runtime_config_file
 
     _configs, fixed = _scope(tmp_path, monkeypatch, grant)
@@ -167,10 +152,12 @@ def test_configured_symbol_alias_cannot_switch_unverified_market(monkeypatch, tm
         build_yaml_runtime_config_file(repo_root=root, market=market,
             config_path=root / "configs/examples/config.yaml.example", system_config_path=system_path,
             output_config_path=tmp_path / f"config.{market}.json")
-    event = _observation(fixed, "symbol_config_read", {"symbol": "CHINA_OIL", "strategy": "csp"}, mode)
+    args = {"symbol": "CHINA_OIL", "strategy": "csp"}
     if grant == ["us"]:
-        assert not event["ok"] and event["error"]["code"] == "INPUT_ERROR"
+        payload, error = tools.build_tool_payload("symbol_config_read", args, fixed_input=fixed)
+        assert payload is None and "outside the trusted Bot read scope" in error
     else:
+        event = _observation(fixed, "symbol_config_read", args)
         assert event["ok"], event
         assert event["tool_input"]["config_key"] == "hk"
         assert event["tool_input"]["symbol"] == "0700.HK"

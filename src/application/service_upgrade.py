@@ -2211,15 +2211,32 @@ def _venv_python(venv_dir: Path) -> Path:
     return venv_dir / "bin" / "python"
 
 
+_DETERMINISTIC_BOT_SMOKE_IMPORT = (
+    "import src.application.bot.control.inbound_service; "
+    "import src.application.bot.control.audit; "
+    "import src.application.bot.control.runtime; "
+    "import src.application.bot.host_store; "
+    "import src.application.bot.host_schema"
+)
+
+
 def _ensure_bot_runtime(
     target_dir: Path,
     run_cmd: Callable[..., Any],
     operations: list[dict[str, Any]],
 ) -> dict[str, Any]:
     readiness = _runtime_readiness(release_dir=target_dir)
-    _run_required([str(_release_python(target_dir)), "-c",
-                   "import src.application.bot.host; import src.application.bot.runtime"],
-                  cwd=target_dir, run_cmd=run_cmd, operations=operations, timeout=30)
+    _run_required(
+        [
+            str(_release_python(target_dir)),
+            "-c",
+            _DETERMINISTIC_BOT_SMOKE_IMPORT,
+        ],
+        cwd=target_dir,
+        run_cmd=run_cmd,
+        operations=operations,
+        timeout=30,
+    )
     return readiness
 
 
@@ -3461,7 +3478,12 @@ def _switch_current_symlink(*, current_link: Path, target_dir: Path) -> None:
 
 
 def _runtime_readiness(*, release_dir: Path) -> dict[str, Any]:
-    if not (release_dir / "src/application/bot/runtime.py").is_file():
+    has_deterministic = (
+        (release_dir / "src/application/bot/control/inbound_service.py").is_file()
+        and (release_dir / "src/application/bot/host_store.py").is_file()
+    )
+    has_legacy_python = (release_dir / "src/application/bot/runtime.py").is_file()
+    if not (has_deterministic or has_legacy_python):
         raise ServiceTransitionError(
             f"Unsupported Bot runtime in release: {release_dir}; a Python Bot release is required",
             status="unsupported_runtime",

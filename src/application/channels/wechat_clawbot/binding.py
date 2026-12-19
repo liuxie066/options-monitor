@@ -3,6 +3,7 @@ from __future__ import annotations
 import time
 from pathlib import Path
 from typing import Any, Callable
+from uuid import uuid4
 
 from src.application.agent_tool_contracts import AgentToolError, build_response
 from src.application.bot.control.policy import require_inbound_channel
@@ -10,6 +11,7 @@ from src.application.channels.wechat_clawbot.ilink_client import DEFAULT_ILINK_B
 from src.application.channels.wechat_clawbot.message import (
     extract_first_string,
     extract_messages,
+    is_sensitive_wechat_event,
     message_chat_key,
     message_context_token,
     message_group_id,
@@ -34,6 +36,17 @@ ProgressFn = Callable[[dict[str, Any]], None]
 SleepFn = Callable[[float], None]
 
 
+def retained_binding_last_text(message: dict[str, Any]) -> str:
+    """Single retention policy shared by all 4 WeChat binding write paths (design v2 §8.1).
+
+    For /prompt, analysis cancellation/replacement, or any event that cannot be proven
+    free of analysis text, overwrite last_text with "" instead of keeping prior or new plaintext.
+    """
+    if is_sensitive_wechat_event(message):
+        return ""
+    return message_text(message)[:500]
+
+
 def _state_dir(*, base: Path, label: str, state_dir: str | None = None) -> Path:
     notifications = {"wechat_clawbot_state_dir": state_dir} if state_dir else None
     return resolve_wechat_clawbot_state_dir(base=base, label=label, notifications=notifications)
@@ -46,6 +59,18 @@ def _state_store(*, base: Path, label: str, state_dir: str | None = None) -> Wec
 def _load_store_json(load_fn: Callable[..., dict[str, Any]], *, default: dict[str, Any] | None = None) -> dict[str, Any]:
     try:
         return load_fn(default=default)
+    except ValueError as exc:
+        raise AgentToolError(code="STATE_ERROR", message=str(exc)) from exc
+
+
+def _mutate_store_bindings(
+    store: WechatClawbotStateStore,
+    mutator: Callable[[dict[str, Any]], tuple[dict[str, Any] | None, Any]],
+    *,
+    create_if_missing: bool = True,
+) -> Any:
+    try:
+        return store.mutate_bindings(mutator, create_if_missing=create_if_missing)
     except ValueError as exc:
         raise AgentToolError(code="STATE_ERROR", message=str(exc)) from exc
 
@@ -216,21 +241,30 @@ def bind_wechat_clawbot_target(
             data={"label": label, "state_dir": str(store.state_dir), "binding_name": binding_name, "candidate_count": len(messages)},
         )
 
+    now = utc_now()
     binding = {
         "to_user_id": message_user_id(selected),
         "context_token": message_context_token(selected),
         "group_id": message_group_id(selected) or None,
         "chat_key": message_chat_key(selected) or None,
         "last_message_id": message_id(selected) or None,
-        "last_text": message_text(selected)[:500],
-        "updated_at_utc": utc_now(),
+        "last_text": retained_binding_last_text(selected),
+        "binding_generation": f"bg_{uuid4().hex}",
+        "bound_at_utc": now,
+        "updated_at_utc": now,
     }
-    bindings_payload = _load_store_json(store.load_bindings, default={"bindings": {}})
-    bindings = bindings_payload.get("bindings") if isinstance(bindings_payload.get("bindings"), dict) else {}
-    bindings[str(binding_name)] = binding
-    bindings_payload["bindings"] = bindings
-    bindings_payload["updated_at_utc"] = binding["updated_at_utc"]
-    store.save_bindings(bindings_payload)
+    def _apply_bind(bindings_payload: dict[str, Any]) -> tuple[dict[str, Any], None]:
+        bindings = bindings_payload.get("bindings") if isinstance(bindings_payload.get("bindings"), dict) else {}
+        next_bindings = dict(bindings)
+        next_bindings[str(binding_name)] = binding
+        next_payload = {
+            **bindings_payload,
+            "bindings": next_bindings,
+            "updated_at_utc": binding["updated_at_utc"],
+        }
+        return next_payload, None
+
+    _mutate_store_bindings(store, _apply_bind, create_if_missing=True)
     if new_buf:
         state["get_updates_buf"] = new_buf
         state["updated_at_utc"] = binding["updated_at_utc"]
@@ -249,12 +283,66 @@ def bind_wechat_clawbot_target(
     )
 
 
+def snapshot_wechat_clawbot_binding_target(
+    *,
+    base: Path,
+    target: str,
+    notifications: dict[str, Any] | None = None,
+    prefetched_store_dir: Path | None = None,
+    prefetched_bindings: dict[str, Any] | None = None,
+) -> tuple[dict[str, Any], str] | None:
+    """Capture the current target binding record and generation proof before handling a polled batch."""
+    try:
+        resolved = resolve_wechat_clawbot_target(target, notifications=notifications)
+        state_dir = resolve_wechat_clawbot_state_dir(base=base, label=resolved.label, notifications=notifications)
+        store = WechatClawbotStateStore(state_dir)
+        if prefetched_store_dir is not None:
+            if (
+                prefetched_bindings is None
+                or store.state_dir.resolve() != prefetched_store_dir.resolve()
+            ):
+                return None
+            bindings_payload = prefetched_bindings
+        else:
+            bindings_payload = _load_store_json(store.load_bindings, default={"bindings": {}})
+    except Exception:
+        return None
+    bindings = bindings_payload.get("bindings") if isinstance(bindings_payload.get("bindings"), dict) else {}
+    raw_binding = bindings.get(resolved.binding_name)
+    if not isinstance(raw_binding, dict):
+        return None
+    return dict(raw_binding), store.binding_generation_for_match(resolved.binding_name, raw_binding)
+
+
+def snapshot_wechat_clawbot_binding_generation_for_message(
+    *,
+    snapshot: tuple[dict[str, Any], str] | None,
+    message: dict[str, Any],
+) -> str:
+    """Return the snapped generation if the message matches the pre-batch binding snapshot, else ''."""
+    if snapshot is None:
+        return ""
+    raw_binding, generation = snapshot
+    user_id = message_user_id(message)
+    if not user_id:
+        return ""
+    if not _binding_matches_message(
+        raw_binding,
+        user_id=user_id,
+        group_id=message_group_id(message) or None,
+        chat_key=message_chat_key(message) or None,
+    ):
+        return ""
+    return generation
+
+
 def refresh_wechat_clawbot_bindings_from_message(
     *,
     base: Path,
     label: str = DEFAULT_WECHAT_CLAWBOT_LABEL,
     message: dict[str, Any],
     state_dir: str | None = None,
+    expected_binding_generation: str | None = None,
 ) -> dict[str, Any]:
     user_id = message_user_id(message)
     context_token = message_context_token(message)
@@ -262,48 +350,71 @@ def refresh_wechat_clawbot_bindings_from_message(
         return {"attempted": False, "updated_count": 0, "reason": "missing_context"}
 
     store = _state_store(base=base, label=label, state_dir=state_dir)
-    bindings_payload = _load_store_json(store.load_bindings, default={"bindings": {}})
-    bindings = bindings_payload.get("bindings") if isinstance(bindings_payload.get("bindings"), dict) else {}
-    if not bindings:
-        return {"attempted": True, "updated_count": 0, "reason": "no_bindings"}
-
     group_id = message_group_id(message) or None
     chat_key = message_chat_key(message) or None
-    now = utc_now()
-    updated_names: list[str] = []
-    next_bindings = dict(bindings)
-    for name, raw_binding in bindings.items():
-        if not isinstance(raw_binding, dict):
-            continue
-        if not _binding_matches_message(raw_binding, user_id=user_id, group_id=group_id, chat_key=chat_key):
-            continue
-        refreshed = {
-            **raw_binding,
-            "to_user_id": user_id,
-            "context_token": context_token,
-            "group_id": group_id,
-            "chat_key": chat_key,
-            "last_message_id": message_id(message) or raw_binding.get("last_message_id"),
-            "last_text": message_text(message)[:500],
+    inbound_message_id = message_id(message) or None
+    last_text = retained_binding_last_text(message)
+
+    def _apply_refresh(bindings_payload: dict[str, Any]) -> tuple[dict[str, Any] | None, dict[str, Any]]:
+        bindings = bindings_payload.get("bindings") if isinstance(bindings_payload.get("bindings"), dict) else {}
+        if not bindings:
+            return None, {"attempted": True, "updated_count": 0, "reason": "no_bindings"}
+
+        now = utc_now()
+        updated_names: list[str] = []
+        generation_mismatched = False
+        next_bindings = dict(bindings)
+        for name, raw_binding in bindings.items():
+            if not isinstance(raw_binding, dict):
+                continue
+            if not _binding_matches_message(raw_binding, user_id=user_id, group_id=group_id, chat_key=chat_key):
+                continue
+            if expected_binding_generation is not None:
+                current_generation = store.binding_generation_for_match(str(name), raw_binding)
+                if not expected_binding_generation or current_generation != expected_binding_generation:
+                    generation_mismatched = True
+                    continue
+            bound_anchor = (
+                raw_binding.get("bound_at_utc")
+                if "bound_at_utc" in raw_binding
+                else (raw_binding.get("updated_at_utc") or "")
+            )
+            refreshed = {
+                **raw_binding,
+                "to_user_id": user_id,
+                "context_token": context_token,
+                "group_id": group_id,
+                "chat_key": chat_key,
+                "last_message_id": inbound_message_id or raw_binding.get("last_message_id"),
+                "last_text": last_text,
+                "bound_at_utc": bound_anchor,
+                "updated_at_utc": now,
+                "refreshed_from_inbound_at_utc": now,
+            }
+            if refreshed != raw_binding:
+                next_bindings[str(name)] = refreshed
+                updated_names.append(str(name))
+
+        if not updated_names:
+            return None, {
+                "attempted": True,
+                "updated_count": 0,
+                "reason": "binding_generation_mismatch" if generation_mismatched else "no_matching_binding",
+            }
+
+        next_payload = {
+            **bindings_payload,
+            "bindings": next_bindings,
             "updated_at_utc": now,
-            "refreshed_from_inbound_at_utc": now,
         }
-        if refreshed != raw_binding:
-            next_bindings[str(name)] = refreshed
-            updated_names.append(str(name))
+        return next_payload, {
+            "attempted": True,
+            "updated_count": len(updated_names),
+            "updated_bindings": updated_names,
+            "reason": "refreshed",
+        }
 
-    if not updated_names:
-        return {"attempted": True, "updated_count": 0, "reason": "no_matching_binding"}
-
-    bindings_payload["bindings"] = next_bindings
-    bindings_payload["updated_at_utc"] = now
-    store.save_bindings(bindings_payload)
-    return {
-        "attempted": True,
-        "updated_count": len(updated_names),
-        "updated_bindings": updated_names,
-        "reason": "refreshed",
-    }
+    return _mutate_store_bindings(store, _apply_refresh, create_if_missing=False)
 
 
 def refresh_wechat_clawbot_binding_from_inbound_message(
@@ -312,6 +423,7 @@ def refresh_wechat_clawbot_binding_from_inbound_message(
     target: str,
     message: dict[str, Any],
     notifications: dict[str, Any] | None = None,
+    expected_binding_generation: str | None = None,
 ) -> dict[str, Any]:
     user_id = message_user_id(message)
     context_token = message_context_token(message)
@@ -321,58 +433,86 @@ def refresh_wechat_clawbot_binding_from_inbound_message(
     resolved = resolve_wechat_clawbot_target(target, notifications=notifications)
     state_dir = resolve_wechat_clawbot_state_dir(base=base, label=resolved.label, notifications=notifications)
     store = WechatClawbotStateStore(state_dir)
-    bindings_payload = _load_store_json(store.load_bindings, default={"bindings": {}})
-    bindings = bindings_payload.get("bindings") if isinstance(bindings_payload.get("bindings"), dict) else {}
-    raw_binding = bindings.get(resolved.binding_name)
-    if not isinstance(raw_binding, dict):
-        return {
-            "attempted": True,
-            "updated_count": 0,
-            "target": resolved.raw,
-            "reason": "binding_not_found",
-        }
-
-    if not _binding_matches_message(
-        raw_binding, user_id=user_id, group_id=message_group_id(message) or None,
-        chat_key=message_chat_key(message) or None,
-    ):
-        return {"attempted": True, "updated_count": 0, "target": resolved.raw,
-                "reason": "no_matching_binding"}
-
-    now = utc_now()
+    group_id = message_group_id(message) or None
+    chat_key = message_chat_key(message) or None
     inbound_message_id = message_id(message) or None
-    refreshed = {
-        **raw_binding,
-        "to_user_id": user_id,
-        "context_token": context_token,
-        "group_id": message_group_id(message) or None,
-        "chat_key": message_chat_key(message) or None,
-        "last_message_id": inbound_message_id or raw_binding.get("last_message_id"),
-        "last_text": message_text(message)[:500],
-        "updated_at_utc": now,
-        "refreshed_from_inbound_at_utc": now,
-        "last_inbound_message_id": inbound_message_id,
-    }
-    if refreshed == raw_binding:
-        return {
+    last_text = retained_binding_last_text(message)
+
+    def _apply_inbound_refresh(bindings_payload: dict[str, Any]) -> tuple[dict[str, Any] | None, dict[str, Any]]:
+        bindings = bindings_payload.get("bindings") if isinstance(bindings_payload.get("bindings"), dict) else {}
+        raw_binding = bindings.get(resolved.binding_name)
+        if not isinstance(raw_binding, dict):
+            return None, {
+                "attempted": True,
+                "updated_count": 0,
+                "target": resolved.raw,
+                "reason": "binding_not_found",
+            }
+
+        if not _binding_matches_message(
+            raw_binding, user_id=user_id, group_id=group_id,
+            chat_key=chat_key,
+        ):
+            return None, {
+                "attempted": True,
+                "updated_count": 0,
+                "target": resolved.raw,
+                "reason": "no_matching_binding",
+            }
+
+        if expected_binding_generation is not None:
+            current_generation = store.binding_generation_for_match(resolved.binding_name, raw_binding)
+            if not expected_binding_generation or current_generation != expected_binding_generation:
+                return None, {
+                    "attempted": True,
+                    "updated_count": 0,
+                    "target": resolved.raw,
+                    "reason": "binding_generation_mismatch",
+                }
+
+        now = utc_now()
+        bound_anchor = (
+            raw_binding.get("bound_at_utc")
+            if "bound_at_utc" in raw_binding
+            else (raw_binding.get("updated_at_utc") or "")
+        )
+        refreshed = {
+            **raw_binding,
+            "to_user_id": user_id,
+            "context_token": context_token,
+            "group_id": group_id,
+            "chat_key": chat_key,
+            "last_message_id": inbound_message_id or raw_binding.get("last_message_id"),
+            "last_text": last_text,
+            "bound_at_utc": bound_anchor,
+            "updated_at_utc": now,
+            "refreshed_from_inbound_at_utc": now,
+            "last_inbound_message_id": inbound_message_id,
+        }
+        if refreshed == raw_binding:
+            return None, {
+                "attempted": True,
+                "updated_count": 0,
+                "target": resolved.raw,
+                "reason": "unchanged",
+            }
+
+        next_bindings = dict(bindings)
+        next_bindings[resolved.binding_name] = refreshed
+        next_payload = {
+            **bindings_payload,
+            "bindings": next_bindings,
+            "updated_at_utc": now,
+        }
+        return next_payload, {
             "attempted": True,
-            "updated_count": 0,
+            "updated_count": 1,
+            "updated_bindings": [resolved.binding_name],
             "target": resolved.raw,
-            "reason": "unchanged",
+            "reason": "refreshed_from_inbound",
         }
 
-    next_bindings = dict(bindings)
-    next_bindings[resolved.binding_name] = refreshed
-    bindings_payload["bindings"] = next_bindings
-    bindings_payload["updated_at_utc"] = now
-    store.save_bindings(bindings_payload)
-    return {
-        "attempted": True,
-        "updated_count": 1,
-        "updated_bindings": [resolved.binding_name],
-        "target": resolved.raw,
-        "reason": "refreshed_from_inbound",
-    }
+    return _mutate_store_bindings(store, _apply_inbound_refresh, create_if_missing=False)
 
 
 def refresh_wechat_clawbot_binding_from_reply(
@@ -382,6 +522,7 @@ def refresh_wechat_clawbot_binding_from_reply(
     message: dict[str, Any],
     reply_status: dict[str, Any],
     notifications: dict[str, Any] | None = None,
+    expected_binding_generation: str | None = None,
 ) -> dict[str, Any]:
     user_id = message_user_id(message)
     context_token = message_context_token(message)
@@ -393,59 +534,88 @@ def refresh_wechat_clawbot_binding_from_reply(
     resolved = resolve_wechat_clawbot_target(target, notifications=notifications)
     state_dir = resolve_wechat_clawbot_state_dir(base=base, label=resolved.label, notifications=notifications)
     store = WechatClawbotStateStore(state_dir)
-    bindings_payload = _load_store_json(store.load_bindings, default={"bindings": {}})
-    bindings = bindings_payload.get("bindings") if isinstance(bindings_payload.get("bindings"), dict) else {}
-    raw_binding = bindings.get(resolved.binding_name)
-    if not isinstance(raw_binding, dict):
-        return {
-            "attempted": True,
-            "updated_count": 0,
-            "target": resolved.raw,
-            "reason": "binding_not_found",
-        }
-
-    if not _binding_matches_message(
-        raw_binding, user_id=user_id, group_id=message_group_id(message) or None,
-        chat_key=message_chat_key(message) or None,
-    ):
-        return {"attempted": True, "updated_count": 0, "target": resolved.raw,
-                "reason": "no_matching_binding"}
-
-    now = utc_now()
+    group_id = message_group_id(message) or None
+    chat_key = message_chat_key(message) or None
     inbound_message_id = message_id(message) or None
-    refreshed = {
-        **raw_binding,
-        "to_user_id": user_id,
-        "context_token": context_token,
-        "group_id": message_group_id(message) or None,
-        "chat_key": message_chat_key(message) or None,
-        "last_message_id": inbound_message_id or raw_binding.get("last_message_id"),
-        "last_text": message_text(message)[:500],
-        "updated_at_utc": now,
-        "refreshed_from_reply_at_utc": now,
-        "last_inbound_message_id": inbound_message_id,
-        "reply_message_id": _reply_message_id(reply_status),
-    }
-    if refreshed == raw_binding:
-        return {
+    last_text = retained_binding_last_text(message)
+    reply_msg_id = _reply_message_id(reply_status)
+
+    def _apply_reply_refresh(bindings_payload: dict[str, Any]) -> tuple[dict[str, Any] | None, dict[str, Any]]:
+        bindings = bindings_payload.get("bindings") if isinstance(bindings_payload.get("bindings"), dict) else {}
+        raw_binding = bindings.get(resolved.binding_name)
+        if not isinstance(raw_binding, dict):
+            return None, {
+                "attempted": True,
+                "updated_count": 0,
+                "target": resolved.raw,
+                "reason": "binding_not_found",
+            }
+
+        if not _binding_matches_message(
+            raw_binding, user_id=user_id, group_id=group_id,
+            chat_key=chat_key,
+        ):
+            return None, {
+                "attempted": True,
+                "updated_count": 0,
+                "target": resolved.raw,
+                "reason": "no_matching_binding",
+            }
+
+        if expected_binding_generation is not None:
+            current_generation = store.binding_generation_for_match(resolved.binding_name, raw_binding)
+            if not expected_binding_generation or current_generation != expected_binding_generation:
+                return None, {
+                    "attempted": True,
+                    "updated_count": 0,
+                    "target": resolved.raw,
+                    "reason": "binding_generation_mismatch",
+                }
+
+        now = utc_now()
+        bound_anchor = (
+            raw_binding.get("bound_at_utc")
+            if "bound_at_utc" in raw_binding
+            else (raw_binding.get("updated_at_utc") or "")
+        )
+        refreshed = {
+            **raw_binding,
+            "to_user_id": user_id,
+            "context_token": context_token,
+            "group_id": group_id,
+            "chat_key": chat_key,
+            "last_message_id": inbound_message_id or raw_binding.get("last_message_id"),
+            "last_text": last_text,
+            "bound_at_utc": bound_anchor,
+            "updated_at_utc": now,
+            "refreshed_from_reply_at_utc": now,
+            "last_inbound_message_id": inbound_message_id,
+            "reply_message_id": reply_msg_id,
+        }
+        if refreshed == raw_binding:
+            return None, {
+                "attempted": True,
+                "updated_count": 0,
+                "target": resolved.raw,
+                "reason": "unchanged",
+            }
+
+        next_bindings = dict(bindings)
+        next_bindings[resolved.binding_name] = refreshed
+        next_payload = {
+            **bindings_payload,
+            "bindings": next_bindings,
+            "updated_at_utc": now,
+        }
+        return next_payload, {
             "attempted": True,
-            "updated_count": 0,
+            "updated_count": 1,
+            "updated_bindings": [resolved.binding_name],
             "target": resolved.raw,
-            "reason": "unchanged",
+            "reason": "refreshed_from_reply",
         }
 
-    next_bindings = dict(bindings)
-    next_bindings[resolved.binding_name] = refreshed
-    bindings_payload["bindings"] = next_bindings
-    bindings_payload["updated_at_utc"] = now
-    store.save_bindings(bindings_payload)
-    return {
-        "attempted": True,
-        "updated_count": 1,
-        "updated_bindings": [resolved.binding_name],
-        "target": resolved.raw,
-        "reason": "refreshed_from_reply",
-    }
+    return _mutate_store_bindings(store, _apply_reply_refresh, create_if_missing=False)
 
 
 def _reply_message_id(reply_status: dict[str, Any]) -> str | None:

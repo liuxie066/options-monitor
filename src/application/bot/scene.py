@@ -143,19 +143,6 @@ def build_scene_manifest(
     )
 
 
-def scene_policy_rejection_reason(contract: ExecutionContract) -> str | None:
-    if contract.scene_name != GENERAL_SCENE:
-        return "unknown_scene"
-    policy = contract.policy if isinstance(contract.policy, dict) else {}
-    if set(policy) - {"read_only"}:
-        return "unsupported_policy_override"
-    return None
-
-
-def scene_phase_readiness(scene_name: str) -> str:
-    return "channel_ready" if scene_name == GENERAL_SCENE else ""
-
-
 def _context_slots(value: Any) -> tuple[dict[str, str], ...]:
     if not isinstance(value, list) or not value:
         raise ValueError("om_chat scene must declare context slots")
@@ -223,6 +210,4 @@ __all__ = [
     "GENERAL_SCENE",
     "build_scene_manifest",
     "load_general_scene",
-    "scene_phase_readiness",
-    "scene_policy_rejection_reason",
 ]

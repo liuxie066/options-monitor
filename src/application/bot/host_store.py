@@ -19,6 +19,19 @@ from src.application.bot.contracts import (
     new_id,
     utc_now_iso,
 )
+from src.application.bot.host_schema import (
+    REPLY_PAYLOAD_CLEANUP_CONDITION as _REPLY_PAYLOAD_CLEANUP_CONDITION,
+    UNKNOWN_DELIVERY_TTL_SECONDS,
+    _minimal_expiry_authorization_json,
+    canonical_reply_payload_sha256,
+    compute_unknown_delivery_expiry,
+    effective_reply_payload_expiry,
+    ensure_host_schema,
+    has_expired_reply_payloads as _has_expired_reply_payloads,
+    is_valid_payload_sha256,
+    scrub_terminal_replies as _scrub_terminal_replies,
+    verify_reply_payload_integrity,
+)
 from src.application.bot.migration import (
     _ReadinessState,
     _bot_readiness,
@@ -37,23 +50,31 @@ REPLY_DELIVERY_LEASE_SECONDS = 300
 REPLY_CAPABILITY_TTL_SECONDS = 24 * 60 * 60
 FEISHU_REPLY_REPLAY_SECONDS = 60 * 60
 REPLY_OUTCOME_UNKNOWN = "delivery_outcome_unknown"
-_REPLY_PAYLOAD_CLEANUP_CONDITION = "status IN ('delivered', 'terminal_failed', 'expired') AND payload_json != '{}'"
 _schema_versions: dict[Path, tuple[int, int, int]] = {}
+_AUTH_CONFLICT_KEYS = (
+    "channel",
+    "sender_id",
+    "conversation_id",
+    "message_id",
+    "scope",
+    "transport_identity",
+    "destination",
+    "binding_generation",
+)
+
+
+class ReplyPayloadConflictError(ValueError):
+    """Explicit conflict when the same delivery_key is reused with mismatched payload, channel, target, or authority."""
+
+    code = "REPLY_PAYLOAD_CONFLICT"
+
+    def __init__(self, message: str = "REPLY_PAYLOAD_CONFLICT") -> None:
+        super().__init__(message)
 
 
 @lru_cache(maxsize=256)
 def _cancel_checks(path: Path, run_id: str) -> dict[str, tuple[_ReadinessState, bool]]:
     return {}
-
-
-def _scrub_terminal_replies(conn: sqlite3.Connection) -> None:
-    conn.execute(
-        f"""
-        UPDATE bot_reply_outbox
-        SET payload_json = '{{}}', last_error = NULL
-        WHERE {_REPLY_PAYLOAD_CLEANUP_CONDITION}
-        """
-    )
 
 
 class BotHostStore:
@@ -384,7 +405,12 @@ class BotHostStore:
         if not database or Path(database).resolve() != self.path.resolve() or not connection.in_transaction:
             raise ValueError("analysis cancellation requires the same inbound database transaction")
         if connection.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='bot_runs'").fetchone() is None:
-            return {"status": "not_ready", "target_run_id": None}
+            return {
+                "status": "no_active_run",
+                "target_run_id": None,
+                "target_run_ids": [],
+                "cancelled_run_ids": [],
+            }
         if set(trusted_identity) == {
             "authenticated_channel", "authenticated_sender_id", "authenticated_conversation_id",
             "authority_scope", "config_path",
@@ -406,17 +432,52 @@ class BotHostStore:
             rows = connection.execute("""SELECT run_id, admission_state, contract_json FROM bot_runs
                 WHERE session_key = ? AND status IN ('running', 'waiting_model', 'waiting_tool')
                 ORDER BY started_at DESC, run_id DESC""", (session_key,)).fetchall()
-            if any(any(str(json.loads(row["contract_json"]).get("input", {}).get(key) or "") != value
-                       for key, value in trusted_identity.items()) for row in rows):
-                return {"status": "not_ready", "target_run_id": None}
+            try:
+                mismatch = any(
+                    any(
+                        str(json.loads(row["contract_json"]).get("input", {}).get(key) or "") != value
+                        for key, value in trusted_identity.items()
+                    )
+                    for row in rows
+                )
+            except (TypeError, ValueError, AttributeError):
+                mismatch = True
+            if mismatch:
+                return {
+                    "status": "not_ready",
+                    "target_run_id": None,
+                    "target_run_ids": [],
+                    "cancelled_run_ids": [],
+                }
         if not rows:
-            return {"status": "no_active_run", "target_run_id": None}
+            return {
+                "status": "no_active_run",
+                "target_run_id": None,
+                "target_run_ids": [],
+                "cancelled_run_ids": [],
+            }
         outcomes = [(row, self.request_cancel(row["run_id"], connection=connection)) for row in rows]
-        winner = next(((row, "cancelled") for row, cancelled in outcomes
-                       if cancelled or row["admission_state"] == "cancel"), None)
-        if winner is None:
-            winner = (rows[0], "completed" if rows[0]["admission_state"] == "commit" else "not_ready")
-        return {"status": winner[1], "target_run_id": winner[0]["run_id"]}
+        target_ids = [str(row["run_id"]) for row in rows]
+        cancelled_ids = [
+            str(row["run_id"])
+            for row, cancelled in outcomes
+            if cancelled or row["admission_state"] == "cancel"
+        ]
+        if cancelled_ids:
+            status = "cancelled"
+            primary_run_id = cancelled_ids[0]
+        elif rows[0]["admission_state"] == "commit":
+            status = "completed"
+            primary_run_id = str(rows[0]["run_id"])
+        else:
+            status = "not_ready"
+            primary_run_id = str(rows[0]["run_id"])
+        return {
+            "status": status,
+            "target_run_id": primary_run_id,
+            "target_run_ids": target_ids,
+            "cancelled_run_ids": cancelled_ids,
+        }
 
     def claim_admission_decision(self, run_id: str, desired: str) -> str:
         if desired not in {"commit", "discard"}:
@@ -532,23 +593,72 @@ class BotHostStore:
         session_key: str | None = None,
         run_id: str | None = None,
         authorization: dict[str, Any] | None = None,
+        reply_route: str = "deterministic",
+        payload_ttl_seconds: int | None = None,
     ) -> dict[str, Any]:
         self._ensure_schema()
         with self._connect() as conn:
-            return self._enqueue_reply(conn, delivery_key=delivery_key, channel=channel, payload=payload, authorization=authorization, session_key=session_key, run_id=run_id)
+            conn.execute("BEGIN IMMEDIATE")
+            return self._enqueue_reply(
+                conn,
+                delivery_key=delivery_key,
+                channel=channel,
+                payload=payload,
+                authorization=authorization,
+                session_key=session_key,
+                run_id=run_id,
+                reply_route=reply_route,
+                payload_ttl_seconds=payload_ttl_seconds,
+            )
 
     @staticmethod
-    def _enqueue_reply(conn: sqlite3.Connection, *, delivery_key: str, channel: str, payload: dict[str, Any], session_key: str | None = None, run_id: str | None = None, authorization: dict[str, Any] | None = None) -> dict[str, Any]:
+    def _enqueue_reply(
+        conn: sqlite3.Connection,
+        *,
+        delivery_key: str,
+        channel: str,
+        payload: dict[str, Any],
+        session_key: str | None = None,
+        run_id: str | None = None,
+        authorization: dict[str, Any] | None = None,
+        reply_route: str = "deterministic",
+        payload_ttl_seconds: int | None = None,
+    ) -> dict[str, Any]:
         from src.application.bot.config_scope import freeze_reply_authorization
 
+        normalized_route = str(reply_route or "deterministic").strip() or "deterministic"
+        payload_sha256 = canonical_reply_payload_sha256(payload)
         frozen = freeze_reply_authorization(authorization, channel=channel, payload=payload)
+        if (
+            isinstance(authorization, dict)
+            and authorization.get("destination") is not None
+            and frozen is not None
+            and authorization.get("destination") != frozen.get("destination")
+        ):
+            raise ReplyPayloadConflictError("REPLY_PAYLOAD_CONFLICT: authorization destination mismatch")
         now = utc_now_iso()
+        # Always scrub expired/terminal payloads BEFORE checking or returning an existing key.
+        _scrub_terminal_replies(conn, now_iso=now)
+        payload_expires_at: str | None = None
+        if normalized_route == "analysis":
+            ttl = UNKNOWN_DELIVERY_TTL_SECONDS
+            if payload_ttl_seconds is not None:
+                ttl = min(ttl, max(1, int(payload_ttl_seconds)))
+            payload_expires_at = compute_unknown_delivery_expiry(now, ttl_seconds=ttl)
+        elif payload_ttl_seconds is not None:
+            payload_expires_at = (
+                datetime.fromisoformat(now.replace("Z", "+00:00"))
+                + timedelta(seconds=max(1, int(payload_ttl_seconds)))
+            ).isoformat()
+
+        encoded_payload = json.dumps(payload, ensure_ascii=False, allow_nan=False)
         cursor = conn.execute(
             """
             INSERT INTO bot_reply_outbox (
-                delivery_key, channel, session_key, run_id, payload_json, status,
+                delivery_key, channel, session_key, run_id, payload_json, payload_sha256,
+                payload_expires_at, reply_route, status,
                 attempt_count, next_attempt_at, last_error, created_at, updated_at, delivered_at, authorization_json
-            ) VALUES (?, ?, ?, ?, ?, 'pending', 0, ?, NULL, ?, ?, NULL, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', 0, ?, NULL, ?, ?, NULL, ?)
             ON CONFLICT(delivery_key) DO NOTHING
             """,
             (
@@ -556,7 +666,10 @@ class BotHostStore:
                 str(channel),
                 session_key,
                 run_id,
-                json.dumps(payload, ensure_ascii=False, default=str),
+                encoded_payload,
+                payload_sha256,
+                payload_expires_at,
+                normalized_route,
                 now,
                 now,
                 now,
@@ -568,15 +681,62 @@ class BotHostStore:
             "SELECT * FROM bot_reply_outbox WHERE delivery_key = ?",
             (str(delivery_key),),
         ).fetchone()
-        return {**dict(row), "enqueued_new": bool(cursor.rowcount)} if row is not None else {}
+        if row is None:
+            return {}
+        existing = dict(row)
+        if not cursor.rowcount:
+            _assert_reply_idempotent_match(
+                existing=existing,
+                channel=str(channel),
+                reply_route=normalized_route,
+                payload_sha256=payload_sha256,
+                frozen_authorization=frozen,
+            )
+            stored_payload = str(existing.get("payload_json") or "").strip()
+            if stored_payload != "{}":
+                if verify_reply_payload_integrity(existing.get("payload_json"), existing.get("payload_sha256")) is None:
+                    raise ReplyPayloadConflictError(
+                        "REPLY_PAYLOAD_CONFLICT: stored reply payload integrity verification failed"
+                    )
+        return {**existing, "enqueued_new": bool(cursor.rowcount)}
 
-    def reply_payload(self, delivery_key: str) -> dict[str, Any]:
+    def purge_expired_replies(self, *, now: str | None = None) -> int:
+        """Standalone maintenance pass that clears terminal and expired unknown/analysis reply bodies."""
         self._ensure_schema()
+        now_text = now or utc_now_iso()
         with self._connect() as conn:
-            row = conn.execute("SELECT payload_json FROM bot_reply_outbox WHERE delivery_key=?", (delivery_key,)).fetchone()
-        return json.loads(row[0]) if row else {}
+            conn.execute("BEGIN IMMEDIATE")
+            return _scrub_terminal_replies(conn, now_iso=now_text)
 
-    def _has_reply_work(self) -> bool:
+    def reply_payload(self, delivery_key: str, *, now: str | None = None) -> dict[str, Any]:
+        self._ensure_schema()
+        now_text = now or utc_now_iso()
+        with self._connect() as conn:
+            conn.row_factory = sqlite3.Row
+            conn.execute("BEGIN IMMEDIATE")
+            _scrub_terminal_replies(conn, now_iso=now_text)
+            row = conn.execute(
+                "SELECT payload_json, payload_sha256, status, created_at, payload_expires_at, reply_route FROM bot_reply_outbox WHERE delivery_key=?",
+                (delivery_key,),
+            ).fetchone()
+        if row is None:
+            return {}
+        expiry = effective_reply_payload_expiry(
+            created_at=row["created_at"],
+            payload_expires_at=row["payload_expires_at"],
+            status=str(row["status"] or ""),
+            reply_route=str(row["reply_route"] or "deterministic"),
+        )
+        if expiry is not None:
+            now_dt = datetime.fromisoformat(str(now_text).replace("Z", "+00:00"))
+            if now_dt.tzinfo is None:
+                now_dt = now_dt.replace(tzinfo=timezone.utc)
+            if now_dt.astimezone(timezone.utc) >= expiry:
+                return {}
+        verified = verify_reply_payload_integrity(row["payload_json"], row["payload_sha256"])
+        return verified if isinstance(verified, dict) else {}
+
+    def _has_reply_work(self, *, now: str | None = None) -> bool:
         try:
             validate_private_sqlite_target(self.path)
         except FileNotFoundError:
@@ -586,18 +746,20 @@ class BotHostStore:
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name='bot_reply_outbox'",
             ).fetchone() is None:
                 return False
-            return conn.execute(
+            if conn.execute(
                 f"""
                 SELECT 1 FROM bot_reply_outbox
                 WHERE status IN ('pending', 'retryable_failed', 'delivering')
                    OR ({_REPLY_PAYLOAD_CLEANUP_CONDITION})
                 LIMIT 1
                 """,
-            ).fetchone() is not None
+            ).fetchone() is not None:
+                return True
+            return _has_expired_reply_payloads(conn, now_iso=now)
 
-    def has_reply_recovery_work(self) -> bool:
+    def has_reply_recovery_work(self, *, now: str | None = None) -> bool:
         """Check for recovery or cleanup without claiming a reply."""
-        if self._has_reply_work():
+        if self._has_reply_work(now=now):
             return True
         assert_bot_ready(self.path, connect=self._connect)
         return False
@@ -610,36 +772,51 @@ class BotHostStore:
         before: str | None = None,
         authorize: Callable[[dict[str, Any]], bool] | None = None,
     ) -> dict[str, Any] | None:
-        # Polls skip the write path when there is no recovery or legacy payload cleanup.
+        # Polls skip the write path when there is no recovery or legacy/expired payload cleanup.
         # Check all channels because lease and expiry maintenance below is shared.
-        if not delivery_key and not self.has_reply_recovery_work():
+        if not delivery_key and not self.has_reply_recovery_work(now=before):
             return None
         self._ensure_schema()
         now = before or utc_now_iso()
         with self._connect() as conn:
             conn.row_factory = sqlite3.Row
             conn.execute("BEGIN IMMEDIATE")
-            _scrub_terminal_replies(conn)
+            _scrub_terminal_replies(conn, now_iso=now)
             conn.execute(
                 """UPDATE bot_reply_outbox SET last_error = 'delivery_outcome_unknown',
                    status = CASE WHEN status = 'delivering' THEN status ELSE 'delivery_unknown' END
                    WHERE channel = 'feishu' AND attempt_count > 0 AND replay_until IS NULL
                      AND status IN ('pending', 'retryable_failed', 'delivering')"""
             )
+            now_dt = datetime.fromisoformat(str(now).replace("Z", "+00:00"))
+            if now_dt.tzinfo is None:
+                now_dt = now_dt.replace(tzinfo=timezone.utc)
             capability_cutoff = (
-                datetime.now(timezone.utc) - timedelta(seconds=REPLY_CAPABILITY_TTL_SECONDS)
+                now_dt - timedelta(seconds=REPLY_CAPABILITY_TTL_SECONDS)
             ).isoformat()
             delivery_cutoff = (
-                datetime.fromisoformat(str(now).replace("Z", "+00:00"))
-                - timedelta(seconds=REPLY_DELIVERY_LEASE_SECONDS)
+                now_dt - timedelta(seconds=REPLY_DELIVERY_LEASE_SECONDS)
             ).isoformat()
+            # Analysis replies freeze immediately on lease loss across ALL channels (never auto-retry).
+            conn.execute(
+                """
+                UPDATE bot_reply_outbox
+                SET status = 'delivery_unknown',
+                    last_error = 'delivery_outcome_unknown',
+                    updated_at = ?
+                WHERE status = 'delivering'
+                  AND reply_route = 'analysis'
+                  AND updated_at <= ?
+                """,
+                (now, delivery_cutoff),
+            )
             conn.execute(
                 """
                 UPDATE bot_reply_outbox
                 SET status = 'retryable_failed', next_attempt_at = ?,
                     last_error = CASE WHEN channel = 'feishu' THEN 'delivery_outcome_unknown'
                                       ELSE 'delivery lease expired' END, updated_at = ?
-                WHERE status = 'delivering' AND updated_at <= ?
+                WHERE status = 'delivering' AND reply_route != 'analysis' AND updated_at <= ?
                 """,
                 (now, now, delivery_cutoff),
             )
@@ -652,58 +829,125 @@ class BotHostStore:
                 """,
                 (now, now),
             )
+            # Ensure newly-frozen unknown rows also get backfilled expiry anchored at created_at, then scrub expired.
+            _scrub_terminal_replies(conn, now_iso=now)
             # Recovered leases must pass the same capability TTL as pending replies.
             conn.execute(
                 """
                 UPDATE bot_reply_outbox
-                SET status = CASE WHEN channel = 'feishu' AND last_error = 'delivery_outcome_unknown'
+                SET status = CASE WHEN (channel = 'feishu' OR reply_route = 'analysis') AND last_error = 'delivery_outcome_unknown'
                                   THEN 'delivery_unknown' ELSE 'expired' END,
-                    payload_json = CASE WHEN channel = 'feishu' AND last_error = 'delivery_outcome_unknown'
+                    payload_json = CASE WHEN (channel = 'feishu' OR reply_route = 'analysis') AND last_error = 'delivery_outcome_unknown'
                                         THEN payload_json ELSE '{}' END,
-                    last_error = CASE WHEN channel = 'feishu' AND last_error = 'delivery_outcome_unknown'
+                    last_error = CASE WHEN (channel = 'feishu' OR reply_route = 'analysis') AND last_error = 'delivery_outcome_unknown'
                                       THEN last_error ELSE NULL END, updated_at = ?
                 WHERE status IN ('pending', 'retryable_failed') AND created_at <= ?
                 """,
-                (utc_now_iso(), capability_cutoff),
+                (now, capability_cutoff),
             )
+            _scrub_terminal_replies(conn, now_iso=now)
             if delivery_key:
-                row = conn.execute(
+                candidates = conn.execute(
                     """
                     SELECT * FROM bot_reply_outbox
                     WHERE delivery_key = ?
                       AND status IN ('pending', 'retryable_failed')
+                      AND payload_json != '{}'
                       AND next_attempt_at <= ?
                     """,
                     (str(delivery_key), now),
-                ).fetchone()
+                ).fetchall()
             elif channel:
-                row = conn.execute(
+                candidates = conn.execute(
                     """
                     SELECT * FROM bot_reply_outbox
                     WHERE channel = ?
                       AND status IN ('pending', 'retryable_failed')
+                      AND payload_json != '{}'
                       AND next_attempt_at <= ?
-                    ORDER BY next_attempt_at, created_at, delivery_key LIMIT 1
+                    ORDER BY next_attempt_at, created_at, delivery_key
                     """,
                     (str(channel), now),
-                ).fetchone()
+                ).fetchall()
             else:
-                row = conn.execute(
+                candidates = conn.execute(
                     """
                     SELECT * FROM bot_reply_outbox
-                    WHERE status IN ('pending', 'retryable_failed') AND next_attempt_at <= ?
-                    ORDER BY next_attempt_at, created_at, delivery_key LIMIT 1
+                    WHERE status IN ('pending', 'retryable_failed')
+                      AND payload_json != '{}'
+                      AND next_attempt_at <= ?
+                    ORDER BY next_attempt_at, created_at, delivery_key
                     """,
                     (now,),
-                ).fetchone()
+                ).fetchall()
+            row = None
+            for candidate in candidates:
+                if verify_reply_payload_integrity(candidate["payload_json"], candidate["payload_sha256"]) is None:
+                    # Quarantine unrecoverable/corrupt/NaN/digest-missing row without forging a digest
+                    # and without blocking the next healthy row in queue order.
+                    conn.execute(
+                        """
+                        UPDATE bot_reply_outbox
+                        SET status = 'terminal_failed',
+                            payload_json = '{}',
+                            receipt_json = '{}',
+                            last_error = 'reply_payload_integrity_failed',
+                            updated_at = ?
+                        WHERE delivery_key = ?
+                        """,
+                        (now, candidate["delivery_key"]),
+                    )
+                    if delivery_key:
+                        return None
+                    continue
+                if _is_retired_model_outbox_row(conn, candidate):
+                    conn.execute(
+                        """
+                        UPDATE bot_reply_outbox
+                        SET status = 'terminal_failed',
+                            payload_json = '{}',
+                            receipt_json = '{}',
+                            last_error = 'retired_model_preview_blocked',
+                            updated_at = ?
+                        WHERE delivery_key = ?
+                        """,
+                        (now, candidate["delivery_key"]),
+                    )
+                    if delivery_key:
+                        return None
+                    continue
+                row = candidate
+                break
             if row is None:
                 return None
-            if authorize is not None and not authorize(dict(row)):
-                next_attempt = (datetime.fromisoformat(str(now).replace("Z", "+00:00"))
-                                + timedelta(seconds=30)).isoformat()
-                conn.execute("UPDATE bot_reply_outbox SET next_attempt_at=? WHERE delivery_key=?",
-                             (next_attempt, row["delivery_key"]))
-                return {"authorization_blocked": True, "delivery_key": row["delivery_key"]}
+            if authorize is not None:
+                auth_outcome = authorize(dict(row))
+                if auth_outcome is not True:
+                    is_analysis = str(row["reply_route"] or "deterministic") == "analysis"
+                    if is_analysis and auth_outcome is False:
+                        minimal_auth = _minimal_expiry_authorization_json(row["authorization_json"])
+                        conn.execute(
+                            """
+                            UPDATE bot_reply_outbox
+                            SET status = 'terminal_failed',
+                                payload_json = '{}',
+                                receipt_json = '{}',
+                                authorization_json = ?,
+                                last_error = 'authorization_revoked',
+                                updated_at = ?
+                            WHERE delivery_key = ?
+                            """,
+                            (minimal_auth, now, row["delivery_key"]),
+                        )
+                        return {
+                            "authorization_blocked": True,
+                            "authorization_revoked": True,
+                            "delivery_key": row["delivery_key"],
+                        }
+                    next_attempt = (now_dt + timedelta(seconds=30)).isoformat()
+                    conn.execute("UPDATE bot_reply_outbox SET next_attempt_at=? WHERE delivery_key=?",
+                                 (next_attempt, row["delivery_key"]))
+                    return {"authorization_blocked": True, "delivery_key": row["delivery_key"]}
             conn.execute(
                 """
                 UPDATE bot_reply_outbox
@@ -713,11 +957,68 @@ class BotHostStore:
                                         THEN ? ELSE replay_until END
                 WHERE delivery_key = ?
                 """,
-                (utc_now_iso(), (datetime.fromisoformat(str(now).replace("Z", "+00:00"))
-                                + timedelta(seconds=FEISHU_REPLY_REPLAY_SECONDS)).isoformat(), row["delivery_key"]),
+                (now, (now_dt + timedelta(seconds=FEISHU_REPLY_REPLAY_SECONDS)).isoformat(), row["delivery_key"]),
             )
             return dict(conn.execute("SELECT * FROM bot_reply_outbox WHERE delivery_key = ?",
                                      (row["delivery_key"],)).fetchone())
+
+    def verify_reply_claim_ready(
+        self,
+        delivery_key: str,
+        *,
+        attempt_count: int | None = None,
+        now: str | None = None,
+    ) -> tuple[bool, str | None]:
+        """Re-check live outbox row state, claim lease, payload integrity, and expiry before transport send."""
+        self._ensure_schema()
+        with self._connect() as conn:
+            conn.row_factory = sqlite3.Row
+            row = conn.execute(
+                """
+                SELECT status, attempt_count, channel, reply_route, created_at,
+                       payload_expires_at, replay_until, payload_json, payload_sha256
+                FROM bot_reply_outbox
+                WHERE delivery_key = ?
+                """,
+                (str(delivery_key),),
+            ).fetchone()
+        if row is None:
+            return False, "reply_claim_missing"
+        status = str(row["status"] or "")
+        if status != "delivering":
+            return False, "reply_claim_superseded"
+        if attempt_count is not None and int(row["attempt_count"] or 0) != int(attempt_count):
+            return False, "reply_claim_superseded"
+        if verify_reply_payload_integrity(row["payload_json"], row["payload_sha256"]) is None:
+            return False, "reply_payload_scrubbed"
+        # Sample fresh clock AFTER SQLite lock acquisition & query completion
+        # so lock waits cannot carry a stale pre-lock timestamp past expiry.
+        fresh_now_dt = datetime.now(timezone.utc)
+        if now is not None:
+            supplied_dt = datetime.fromisoformat(str(now).replace("Z", "+00:00"))
+            if supplied_dt.tzinfo is None:
+                supplied_dt = supplied_dt.replace(tzinfo=timezone.utc)
+            now_dt = max(supplied_dt, fresh_now_dt)
+        else:
+            now_dt = fresh_now_dt
+        expiry_dt = effective_reply_payload_expiry(
+            created_at=row["created_at"],
+            payload_expires_at=row["payload_expires_at"],
+            status=status,
+            reply_route=str(row["reply_route"] or "deterministic"),
+        )
+        if expiry_dt is not None and now_dt >= expiry_dt:
+            return False, "reply_payload_expired"
+        if str(row["channel"] or "") == "feishu" and row["replay_until"]:
+            try:
+                replay_dt = datetime.fromisoformat(str(row["replay_until"]).replace("Z", "+00:00"))
+                if replay_dt.tzinfo is None:
+                    replay_dt = replay_dt.replace(tzinfo=timezone.utc)
+                if now_dt >= replay_dt:
+                    return False, "reply_replay_window_expired"
+            except ValueError:
+                return False, "reply_replay_window_expired"
+        return True, None
 
     def mark_reply_delivered(
         self, delivery_key: str, *, attempt_count: int | None = None, receipt: dict[str, Any] | None = None,
@@ -759,6 +1060,7 @@ class BotHostStore:
                 """UPDATE bot_reply_outbox
                    SET payload_json = json_set(payload_json, '$.fallback_selected', json('true'))
                    WHERE delivery_key = ? AND channel = 'feishu' AND status = 'delivering'
+                     AND reply_route != 'analysis'
                      AND attempt_count = ? AND last_error IS NOT 'delivery_outcome_unknown'""",
                 (delivery_key, attempt_count),
             )
@@ -776,52 +1078,205 @@ class BotHostStore:
     ) -> bool:
         self._ensure_schema()
         now = datetime.now(timezone.utc)
-        next_attempt = now + timedelta(seconds=max(1, int(retry_after_seconds)))
-        with self._connect() as conn:
-            cursor = conn.execute(
-                """
-                UPDATE bot_reply_outbox
-                SET status = CASE
-                      WHEN channel = 'feishu' AND (? OR last_error = 'delivery_outcome_unknown')
-                      THEN CASE WHEN NOT ? OR julianday(replay_until) IS NULL
-                                          OR julianday(replay_until) <= julianday(?)
-                                THEN 'delivery_unknown' ELSE 'retryable_failed' END
-                      ELSE ? END,
-                    next_attempt_at = ?,
-                    payload_json = CASE WHEN ? OR (channel = 'feishu' AND
-                                      (? OR last_error = 'delivery_outcome_unknown'))
-                                        THEN payload_json ELSE '{}' END,
-                    last_error = CASE WHEN channel = 'feishu' AND
-                                          (? OR last_error = 'delivery_outcome_unknown')
-                                      THEN 'delivery_outcome_unknown' ELSE ? END,
-                    updated_at = ?
-                WHERE delivery_key = ? AND status = 'delivering'
-                  AND ((? IS NULL AND channel != 'feishu') OR attempt_count = ?)
-                """,
-                (
-                    delivery_unknown, retryable, now.isoformat(),
-                    "retryable_failed" if retryable else "terminal_failed",
-                    next_attempt.isoformat(),
-                    1 if retryable else 0,
-                    delivery_unknown, delivery_unknown,
-                    "retryable_delivery_error" if retryable else "terminal_delivery_error",
-                    now.isoformat(),
-                    str(delivery_key),
-                    attempt_count,
-                    attempt_count,
-                ),
-            )
-        return bool(cursor.rowcount)
-
-    def list_replies(self, *, limit: int = 50) -> tuple[dict[str, Any], ...]:
-        self._ensure_schema()
+        next_attempt = now + timedelta(seconds=max(0, int(retry_after_seconds)))
         with self._connect() as conn:
             conn.row_factory = sqlite3.Row
+            conn.execute("BEGIN IMMEDIATE")
+            existing = conn.execute(
+                "SELECT channel, reply_route, created_at, payload_expires_at, last_error, replay_until, authorization_json FROM bot_reply_outbox WHERE delivery_key = ? AND status = 'delivering'",
+                (str(delivery_key),),
+            ).fetchone()
+            if existing is None:
+                return False
+            is_analysis = str(existing["reply_route"] or "deterministic") == "analysis"
+            is_unknown = bool(delivery_unknown) or str(existing["last_error"] or "") == REPLY_OUTCOME_UNKNOWN
+            unknown_expiry = existing["payload_expires_at"]
+            if is_unknown and unknown_expiry is None:
+                unknown_expiry = compute_unknown_delivery_expiry(existing["created_at"])
+
+            if error == "authorization_revoked" and not retryable:
+                minimal_auth = _minimal_expiry_authorization_json(existing["authorization_json"])
+                cursor = conn.execute(
+                    """
+                    UPDATE bot_reply_outbox
+                    SET status = 'terminal_failed',
+                        payload_json = '{}',
+                        receipt_json = '{}',
+                        authorization_json = ?,
+                        last_error = 'authorization_revoked',
+                        updated_at = ?
+                    WHERE delivery_key = ? AND status = 'delivering'
+                      AND ((? IS NULL AND channel != 'feishu') OR attempt_count = ?)
+                    """,
+                    (
+                        minimal_auth,
+                        now.isoformat(),
+                        str(delivery_key),
+                        attempt_count,
+                        attempt_count,
+                    ),
+                )
+            elif is_analysis and is_unknown:
+                # Analysis unknown outcome freezes immediately across all channels; TTL stays anchored at created_at.
+                expiry_dt = effective_reply_payload_expiry(
+                    created_at=existing["created_at"],
+                    payload_expires_at=unknown_expiry,
+                    status="delivery_unknown",
+                    reply_route="analysis",
+                )
+                if expiry_dt is None or now >= expiry_dt:
+                    minimal_auth = _minimal_expiry_authorization_json(existing["authorization_json"])
+                    cursor = conn.execute(
+                        """
+                        UPDATE bot_reply_outbox
+                        SET status = 'delivery_unknown',
+                            payload_json = '{}',
+                            receipt_json = '{}',
+                            authorization_json = ?,
+                            next_attempt_at = ?,
+                            last_error = 'delivery_outcome_unknown',
+                            payload_expires_at = COALESCE(payload_expires_at, ?),
+                            updated_at = ?
+                        WHERE delivery_key = ? AND status = 'delivering'
+                          AND ((? IS NULL AND channel != 'feishu') OR attempt_count = ?)
+                        """,
+                        (
+                            minimal_auth,
+                            next_attempt.isoformat(),
+                            unknown_expiry,
+                            now.isoformat(),
+                            str(delivery_key),
+                            attempt_count,
+                            attempt_count,
+                        ),
+                    )
+                else:
+                    cursor = conn.execute(
+                        """
+                        UPDATE bot_reply_outbox
+                        SET status = 'delivery_unknown',
+                            next_attempt_at = ?,
+                            last_error = 'delivery_outcome_unknown',
+                            payload_expires_at = COALESCE(payload_expires_at, ?),
+                            updated_at = ?
+                        WHERE delivery_key = ? AND status = 'delivering'
+                          AND ((? IS NULL AND channel != 'feishu') OR attempt_count = ?)
+                        """,
+                        (
+                            next_attempt.isoformat(),
+                            unknown_expiry,
+                            now.isoformat(),
+                            str(delivery_key),
+                            attempt_count,
+                            attempt_count,
+                        ),
+                    )
+            elif is_analysis and not is_unknown and not retryable:
+                # Analysis explicit failure scrubs payload, receipt, and non-essential authorization immediately.
+                minimal_auth = _minimal_expiry_authorization_json(existing["authorization_json"])
+                fixed_error = (
+                    error
+                    if error in {
+                        "authorization_revoked",
+                        "reply_payload_integrity_failed",
+                        "retired_model_preview_blocked",
+                    }
+                    else "terminal_delivery_error"
+                )
+                cursor = conn.execute(
+                    """
+                    UPDATE bot_reply_outbox
+                    SET status = 'terminal_failed',
+                        payload_json = '{}',
+                        receipt_json = '{}',
+                        authorization_json = ?,
+                        last_error = ?,
+                        updated_at = ?
+                    WHERE delivery_key = ? AND status = 'delivering'
+                      AND ((? IS NULL AND channel != 'feishu') OR attempt_count = ?)
+                    """,
+                    (
+                        minimal_auth,
+                        fixed_error,
+                        now.isoformat(),
+                        str(delivery_key),
+                        attempt_count,
+                        attempt_count,
+                    ),
+                )
+            else:
+                cursor = conn.execute(
+                    """
+                    UPDATE bot_reply_outbox
+                    SET status = CASE
+                          WHEN channel = 'feishu' AND (? OR last_error = 'delivery_outcome_unknown')
+                          THEN CASE WHEN NOT ? OR julianday(replay_until) IS NULL
+                                              OR julianday(replay_until) <= julianday(?)
+                                    THEN 'delivery_unknown' ELSE 'retryable_failed' END
+                          ELSE ? END,
+                        next_attempt_at = ?,
+                        payload_json = CASE WHEN ? OR (channel = 'feishu' AND
+                                          (? OR last_error = 'delivery_outcome_unknown'))
+                                            THEN payload_json ELSE '{}' END,
+                        payload_expires_at = CASE
+                          WHEN (channel = 'feishu' AND (? OR last_error = 'delivery_outcome_unknown'))
+                          THEN COALESCE(payload_expires_at, ?)
+                          ELSE payload_expires_at END,
+                        last_error = CASE WHEN channel = 'feishu' AND
+                                              (? OR last_error = 'delivery_outcome_unknown')
+                                          THEN 'delivery_outcome_unknown' ELSE ? END,
+                        updated_at = ?
+                    WHERE delivery_key = ? AND status = 'delivering'
+                      AND ((? IS NULL AND channel != 'feishu') OR attempt_count = ?)
+                    """,
+                    (
+                        delivery_unknown, retryable, now.isoformat(),
+                        "retryable_failed" if retryable else "terminal_failed",
+                        next_attempt.isoformat(),
+                        1 if retryable else 0,
+                        delivery_unknown,
+                        delivery_unknown,
+                        unknown_expiry,
+                        delivery_unknown,
+                        (
+                            error
+                            if error in {
+                                "authorization_revoked",
+                                "reply_payload_integrity_failed",
+                                "retired_model_preview_blocked",
+                                "reply_claim_check_unavailable",
+                            }
+                            else ("retryable_delivery_error" if retryable else "terminal_delivery_error")
+                        ),
+                        now.isoformat(),
+                        str(delivery_key),
+                        attempt_count,
+                        attempt_count,
+                    ),
+                )
+            _scrub_terminal_replies(conn, now_iso=now.isoformat())
+        return bool(cursor.rowcount)
+
+    def list_replies(self, *, limit: int = 50, now: str | None = None) -> tuple[dict[str, Any], ...]:
+        self._ensure_schema()
+        now_text = now or utc_now_iso()
+        with self._connect() as conn:
+            conn.row_factory = sqlite3.Row
+            conn.execute("BEGIN IMMEDIATE")
+            _scrub_terminal_replies(conn, now_iso=now_text)
             rows = conn.execute(
                 "SELECT * FROM bot_reply_outbox ORDER BY created_at DESC LIMIT ?",
                 (max(1, min(int(limit), 500)),),
             ).fetchall()
-        return tuple(dict(row) for row in rows)
+        out: list[dict[str, Any]] = []
+        for row in rows:
+            item = dict(row)
+            raw_payload = str(item.get("payload_json") or "").strip()
+            if raw_payload != "{}" and verify_reply_payload_integrity(item.get("payload_json"), item.get("payload_sha256")) is None:
+                item["payload_json"] = "{}"
+                item["payload_integrity_failed"] = True
+            out.append(item)
+        return tuple(out)
 
     def acquire_lane(self, lane: str, lease_id: str, *, limit: int, ttl_seconds: int, deadline_monotonic: float | None = None) -> bool:
         if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
@@ -874,111 +1329,7 @@ class BotHostStore:
             return
         with closing(connect()) as conn, conn:
             identity = validate_private_sqlite_target(self.path)
-            conn.executescript(
-                """
-                CREATE TABLE IF NOT EXISTS bot_sessions (
-                    session_key TEXT PRIMARY KEY,
-                    messages_json TEXT NOT NULL,
-                    turns_json TEXT NOT NULL DEFAULT '[]',
-                    memory_json TEXT NOT NULL DEFAULT '{}',
-                    updated_at TEXT NOT NULL
-                );
-                CREATE TABLE IF NOT EXISTS bot_session_runs (
-                    session_key TEXT PRIMARY KEY,
-                    run_id TEXT NOT NULL,
-                    expires_at TEXT NOT NULL
-                );
-                CREATE TABLE IF NOT EXISTS bot_runs (
-                    run_id TEXT PRIMARY KEY,
-                    request_id TEXT NOT NULL,
-                    contract_id TEXT NOT NULL,
-                    session_key TEXT,
-                    status TEXT NOT NULL,
-                    cancel_requested INTEGER NOT NULL DEFAULT 0,
-                    events_json TEXT NOT NULL,
-                    started_at TEXT NOT NULL,
-                    finished_at TEXT,
-                    response_json TEXT,
-                    contract_json TEXT NOT NULL DEFAULT '{}',
-                    resumed_from TEXT,
-                    resume_attempts INTEGER NOT NULL DEFAULT 0,
-                    termination_reason TEXT,
-                    metrics_json TEXT NOT NULL DEFAULT '{}',
-                    admission_state TEXT NOT NULL DEFAULT 'open'
-                );
-                CREATE TABLE IF NOT EXISTS bot_reply_outbox (
-                    delivery_key TEXT PRIMARY KEY,
-                    channel TEXT NOT NULL,
-                    session_key TEXT,
-                    run_id TEXT,
-                    payload_json TEXT NOT NULL,
-                    status TEXT NOT NULL,
-                    attempt_count INTEGER NOT NULL DEFAULT 0,
-                    next_attempt_at TEXT NOT NULL,
-                    last_error TEXT,
-                    created_at TEXT NOT NULL,
-                    updated_at TEXT NOT NULL,
-                    delivered_at TEXT,
-                    receipt_json TEXT NOT NULL DEFAULT '{}'
-                );
-                CREATE TABLE IF NOT EXISTS bot_lane_leases (
-                    lane TEXT NOT NULL,
-                    lease_id TEXT NOT NULL,
-                    expires_at TEXT NOT NULL,
-                    PRIMARY KEY (lane, lease_id)
-                );
-                """
-            )
-            columns = {str(row[1]) for row in conn.execute("PRAGMA table_info(bot_sessions)")}
-            if "turns_json" not in columns:
-                conn.execute("ALTER TABLE bot_sessions ADD COLUMN turns_json TEXT NOT NULL DEFAULT '[]'")
-            if "memory_json" not in columns:
-                conn.execute("ALTER TABLE bot_sessions ADD COLUMN memory_json TEXT NOT NULL DEFAULT '{}'")
-            run_columns = {str(row[1]) for row in conn.execute("PRAGMA table_info(bot_runs)")}
-            reply_columns = {str(row[1]) for row in conn.execute("PRAGMA table_info(bot_reply_outbox)")}
-            if "receipt_json" not in reply_columns:
-                conn.execute("BEGIN IMMEDIATE")
-                if "receipt_json" not in {str(row[1]) for row in conn.execute("PRAGMA table_info(bot_reply_outbox)")}:
-                    conn.execute("ALTER TABLE bot_reply_outbox ADD COLUMN receipt_json TEXT NOT NULL DEFAULT '{}'")
-                conn.commit()
-            if "authorization_json" not in reply_columns:
-                conn.execute("BEGIN IMMEDIATE")
-                if "authorization_json" not in {str(row[1]) for row in conn.execute("PRAGMA table_info(bot_reply_outbox)")}:
-                    conn.execute("ALTER TABLE bot_reply_outbox ADD COLUMN authorization_json TEXT")
-                conn.commit()
-            if "replay_until" not in reply_columns:
-                conn.execute("BEGIN IMMEDIATE")
-                reply_columns = {str(row[1]) for row in conn.execute("PRAGMA table_info(bot_reply_outbox)")}
-                if "replay_until" not in reply_columns:
-                    conn.execute("ALTER TABLE bot_reply_outbox ADD COLUMN replay_until TEXT")
-                    # Legacy attempts have no proven provider replay window; keep their evidence.
-                    conn.execute(
-                        """UPDATE bot_reply_outbox SET last_error = 'delivery_outcome_unknown',
-                           status = CASE WHEN status = 'delivering' THEN status ELSE 'delivery_unknown' END
-                           WHERE channel = 'feishu' AND attempt_count > 0 AND replay_until IS NULL
-                             AND status IN ('pending', 'retryable_failed', 'delivering')"""
-                    )
-            for column, definition in (("lease_id", "TEXT"), ("deadline_at", "TEXT"), ("progress_json", "TEXT NOT NULL DEFAULT '{}'")):
-                if column not in run_columns:
-                    conn.execute(f"ALTER TABLE bot_runs ADD COLUMN {column} {definition}")
-            conn.execute("CREATE INDEX IF NOT EXISTS bot_runs_progress_owner ON bot_runs(json_extract(progress_json, '$.owner_scope'), started_at)")
-            from src.application.bot.memory import ensure_schema
-            ensure_schema(conn)
-            if "contract_json" not in run_columns:
-                conn.execute("ALTER TABLE bot_runs ADD COLUMN contract_json TEXT NOT NULL DEFAULT '{}'")
-            if "resumed_from" not in run_columns:
-                conn.execute("ALTER TABLE bot_runs ADD COLUMN resumed_from TEXT")
-            if "resume_attempts" not in run_columns:
-                conn.execute("ALTER TABLE bot_runs ADD COLUMN resume_attempts INTEGER NOT NULL DEFAULT 0")
-            if "termination_reason" not in run_columns:
-                conn.execute("ALTER TABLE bot_runs ADD COLUMN termination_reason TEXT")
-            _scrub_terminal_replies(conn)
-            if "metrics_json" not in run_columns:
-                conn.execute("ALTER TABLE bot_runs ADD COLUMN metrics_json TEXT NOT NULL DEFAULT '{}'")
-            if "admission_state" not in run_columns:
-                conn.execute(
-                    "ALTER TABLE bot_runs ADD COLUMN admission_state TEXT NOT NULL DEFAULT 'open'"
-                )
+            ensure_host_schema(conn)
             schema_version = conn.execute("PRAGMA schema_version").fetchone()[0]
         _schema_versions[self.path] = (identity.st_dev, identity.st_ino, schema_version)
 
@@ -1025,4 +1376,114 @@ def _memory_integer(value: Any, *, default: int, minimum: int) -> int | None:
     return normalized if normalized >= minimum else default
 
 
-__all__ = ["BotHostStore"]
+def _assert_reply_idempotent_match(
+    *,
+    existing: dict[str, Any],
+    channel: str,
+    reply_route: str,
+    payload_sha256: str,
+    frozen_authorization: dict[str, Any] | None,
+) -> None:
+    existing_digest = existing.get("payload_sha256")
+    if not is_valid_payload_sha256(existing_digest):
+        raise ReplyPayloadConflictError("REPLY_PAYLOAD_CONFLICT: existing reply payload digest is unknown")
+    if existing_digest != payload_sha256:
+        raise ReplyPayloadConflictError("REPLY_PAYLOAD_CONFLICT: payload digest mismatch")
+    if str(existing.get("channel") or "") != channel:
+        raise ReplyPayloadConflictError("REPLY_PAYLOAD_CONFLICT: channel mismatch")
+    existing_route = str(existing.get("reply_route") or "deterministic")
+    if existing_route != reply_route:
+        raise ReplyPayloadConflictError("REPLY_PAYLOAD_CONFLICT: reply route mismatch")
+
+    raw_existing_auth = existing.get("authorization_json")
+    existing_auth: dict[str, Any] | None = None
+    if raw_existing_auth:
+        try:
+            loaded = json.loads(str(raw_existing_auth))
+            if not isinstance(loaded, dict):
+                raise ReplyPayloadConflictError("REPLY_PAYLOAD_CONFLICT: invalid stored authorization")
+            existing_auth = loaded
+        except ReplyPayloadConflictError:
+            raise
+        except Exception as exc:
+            raise ReplyPayloadConflictError("REPLY_PAYLOAD_CONFLICT: corrupt stored authorization") from exc
+
+    if (existing_auth is None) != (frozen_authorization is None):
+        raise ReplyPayloadConflictError("REPLY_PAYLOAD_CONFLICT: authorization presence mismatch")
+    if existing_auth is not None and frozen_authorization is not None:
+        for key in _AUTH_CONFLICT_KEYS:
+            if key in existing_auth or key in frozen_authorization:
+                if existing_auth.get(key) != frozen_authorization.get(key):
+                    raise ReplyPayloadConflictError(f"REPLY_PAYLOAD_CONFLICT: authorization {key} mismatch")
+
+
+def _is_retired_model_outbox_row(conn: sqlite3.Connection, row: sqlite3.Row) -> bool:
+    delivery_key = str(row["delivery_key"] or "")
+    command_id = ""
+    for prefix in ("feishu:", "wechat:"):
+        if delivery_key.startswith(prefix):
+            command_id = delivery_key[len(prefix):]
+            break
+    if command_id:
+        if conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='inbound_command_audit'",
+        ).fetchone() is not None:
+            audit_row = conn.execute(
+                "SELECT intent_name, tool_name, control_json, response_json FROM inbound_command_audit WHERE command_id = ? LIMIT 1",
+                (command_id,),
+            ).fetchone()
+            if audit_row is not None:
+                if str(audit_row["intent_name"] or "").strip().startswith("model_"):
+                    return True
+                if str(audit_row["tool_name"] or "").strip() == "inbound.model":
+                    return True
+                try:
+                    ctrl = json.loads(str(audit_row["control_json"] or "{}"))
+                    if isinstance(ctrl, dict) and str(ctrl.get("intent_name") or "").strip().startswith("model_"):
+                        return True
+                except Exception:
+                    pass
+                try:
+                    resp = json.loads(str(audit_row["response_json"] or "{}"))
+                    data = resp.get("data") if isinstance(resp, dict) else None
+                    if isinstance(data, dict) and str(data.get("operation_type") or "").strip().startswith("model_"):
+                        return True
+                except Exception:
+                    pass
+        if conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='inbound_pending_operations'",
+        ).fetchone() is not None:
+            op_row = conn.execute(
+                "SELECT operation_type FROM inbound_pending_operations WHERE command_id = ? LIMIT 1",
+                (command_id,),
+            ).fetchone()
+            if op_row is not None and str(op_row["operation_type"] or "").strip().startswith("model_"):
+                return True
+    payload_text = str(row["payload_json"] or "").lower()
+    if "/confirm model" in payload_text or "/cancel model" in payload_text:
+        return True
+    return False
+
+
+def purge_existing_expired_replies(db_path: Path | None, *, now: str | None = None) -> int:
+    """Purge expired/terminal outbox payloads ONLY if the SQLite database file already exists."""
+    if db_path is None:
+        return 0
+    resolved = private_path(db_path)
+    if not resolved.is_file():
+        return 0
+    try:
+        store = BotHostStore(resolved)
+        if not store._has_reply_work(now=now):
+            return 0
+        return store.purge_expired_replies(now=now)
+    except Exception:
+        return 0
+
+
+__all__ = [
+    "BotHostStore",
+    "REPLY_OUTCOME_UNKNOWN",
+    "ReplyPayloadConflictError",
+    "purge_existing_expired_replies",
+]

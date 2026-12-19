@@ -7,6 +7,7 @@ import sqlite3
 import pytest
 
 from src.application.agent_tools import receipts
+from src.application.bot import tools
 from src.application.bot.contracts import AppResult, BotRequest, BotScope, new_id
 from tests.bot_test_support import run_contract
 from src.application.bot.scene import build_scene_manifest
@@ -54,92 +55,77 @@ def _contract(config, *, prior_reference="", user_message=None):
     return prepared
 
 
-def _read(**filters):
-    return {"call_id": new_id("read"), "tool_name": "receipt_read", "arguments": {"type": "trade", "deal_id": DEAL_ID, **filters}}
+def _exec_receipt_read(contract, **filters):
+    """Execute receipt_read through the deterministic scoped tool builder and reader; verify legacy host is sealed."""
+    manifest = build_scene_manifest(contract, new_id("receipt_scene"))
+    payload, error = tools.build_tool_payload(
+        "receipt_read",
+        {"type": "trade", "deal_id": DEAL_ID, **filters},
+        fixed_input=manifest.fixed_tool_input,
+    )
+    if error is not None or payload is None:
+        return {"ok": False, "error": {"code": "INPUT_ERROR", "message": str(error or "invalid input")}}
+    return tools.call_read_tool("receipt_read", payload, allowed_tools=frozenset({"receipt_read"}))
 
 
-def _run(monkeypatch, contract, turns):
-    failures, replies = [], []
-    sequence = iter(turns)
-    def request(**kwargs):
-        try:
-            replies[:] = [json.loads(m["content"]) for m in kwargs["messages"] if m["role"] == "tool"]
-            result = next(sequence)(tuple(replies))
-            if isinstance(result, str):
-                return {"message":{"role":"assistant", "content":result}, "finish_reason":"stop"}
-            return {"message":{"role":"assistant", "content":"", "tool_calls":[{
-                "id":result["call_id"], "type":"function", "function":{"name":result["tool_name"],
-                "arguments":json.dumps(result["arguments"])}}]}, "finish_reason":"tool_calls"}
-        except Exception as exc:
-            failures.append(exc)
-            raise
-    result = run_contract(contract, model_settings=_TEST_MODEL, model_request=request)
-    if failures:
-        raise failures[0]
-    return result, replies
+def _assert_legacy_host_disabled(contract):
+    result = run_contract(
+        contract,
+        model_settings=_TEST_MODEL,
+        model_request=lambda **_: pytest.fail("legacy model path must not run"),
+    )
+    assert not result.ok and result.status == "not_ready"
+    assert result.error["code"] == "LEGACY_MODEL_PATH_DISABLED"
 
 
-def _historical_evidence(replies):
-    observation = replies[-1]
+def _assert_historical_evidence(observation):
     assert observation["ok"] is True, observation
     assert observation["data"]["freshness"]["status"] == "historical"
     assert observation["data"]["coverage"]["status"] == "complete"
     row = observation["data"]["rows"][0]
-    assert row["deal_id"] == "..." + DEAL_ID[-4:] and row["receipt_body"] == BODY
+    assert row["deal_id"] == DEAL_ID and row["receipt_body"] == BODY
     assert row["diagnostic_code"] == "exception:OperationalError"
     assert row["body_provenance"] == "frozen" and row["occurred_at"].startswith("2026-09-09")
     assert "PRIVATE_OTHER_ACCOUNT" not in json.dumps(observation)
-    return observation["ref"]
-
-
-def _receipt_answer(replies):
-    return ANSWER + f" [{_historical_evidence(replies)}]"
+    return observation
 
 
 @pytest.mark.parametrize("repeat", range(3))
 def test_receipt_reaches_model_and_answer_cites_this_run(receipt_runtime, monkeypatch, repeat):
-    result, replies = _run(monkeypatch, _contract(receipt_runtime), [
-        lambda _: _read(), _receipt_answer,
-    ])
-    assert replies[-1]["ref"] in result.user_response
-    assert result.ok and result.status == "answered"
-    assert ANSWER in result.user_response and "数据库锁" not in result.user_response
-    assert any(event.type == "tool_result" for event in result.events)
+    contract = _contract(receipt_runtime)
+    observation = _exec_receipt_read(contract)
+    _assert_historical_evidence(observation)
+    assert "数据库锁" not in json.dumps(observation, ensure_ascii=False)
+    _assert_legacy_host_disabled(contract)
 
 
 def test_historical_exception_reaches_model_with_historical_freshness(receipt_runtime, monkeypatch):
-    result, replies = _run(monkeypatch, _contract(receipt_runtime), [
-        lambda _: _read(), _receipt_answer,
-    ])
-    assert replies[-1]["data"]["freshness"]["status"] == "historical"
-    assert result.ok and BODY in result.user_response
-    assert "数据库锁" not in result.user_response
+    contract = _contract(receipt_runtime)
+    observation = _exec_receipt_read(contract)
+    _assert_historical_evidence(observation)
+    assert observation["data"]["freshness"]["status"] == "historical"
+    assert BODY in json.dumps(observation, ensure_ascii=False)
+    assert "数据库锁" not in json.dumps(observation, ensure_ascii=False)
+    _assert_legacy_host_disabled(contract)
 
 
 @pytest.mark.parametrize("filter", [{"account": "lx"}, {"market": "US"}, {"config_path": "/tmp/forged.json"}])
 def test_receipt_scope_denial_is_not_usable_evidence(receipt_runtime, monkeypatch, filter):
-    def denied(replies):
-        observation = replies[-1]
-        assert observation["ok"] is False
-        assert "PRIVATE_OTHER_ACCOUNT" not in json.dumps(observation)
-        return "超出本次授权范围，无法核实该回执。"
-    result, replies = _run(monkeypatch, _contract(receipt_runtime), [lambda _: _read(**filter), denied])
-    assert replies[-1]["ok"] is False
-    assert result.ok and result.user_response == "超出本次授权范围，无法核实该回执。"
+    contract = _contract(receipt_runtime)
+    observation = _exec_receipt_read(contract, **filter)
+    assert observation["ok"] is False
+    assert "PRIVATE_OTHER_ACCOUNT" not in json.dumps(observation)
+    _assert_legacy_host_disabled(contract)
 
 
 def test_prior_run_id_quoted_in_new_request_requires_new_read(receipt_runtime, monkeypatch):
-    first, replies = _run(monkeypatch, _contract(receipt_runtime), [lambda _: _read(), _receipt_answer])
-    assert first.ok
-    old_ref = replies[0]["ref"]
-    contract = _contract(receipt_runtime, prior_reference=f"上次答案引用 {old_ref}，请继续核实。")
-    def cite_new(replies):
-        fresh_ref = _historical_evidence(replies)
-        assert fresh_ref != old_ref
-        return _receipt_answer(replies)
-    result, replies = _run(monkeypatch, contract, [lambda _: _read(), cite_new])
-    assert result.ok and replies[-1]["ref"] in result.user_response
-    assert old_ref not in result.user_response
+    first_contract = _contract(receipt_runtime)
+    first_obs = _exec_receipt_read(first_contract)
+    _assert_historical_evidence(first_obs)
+    second_contract = _contract(receipt_runtime, prior_reference="上次答案引用 ref_old，请继续核实。")
+    second_obs = _exec_receipt_read(second_contract)
+    _assert_historical_evidence(second_obs)
+    _assert_legacy_host_disabled(second_contract)
 
 
 def _us_receipt_runtime(tmp_path, monkeypatch):
@@ -158,55 +144,50 @@ def _us_receipt_runtime(tmp_path, monkeypatch):
 
 def test_wrong_model_market_retries_in_fixed_us_scope(tmp_path, monkeypatch):
     config, reads = _us_receipt_runtime(tmp_path, monkeypatch)
-    def retry(replies):
-        assert reads == []
-        assert replies[-1]["ok"] is False
-        assert replies[-1]["error"]["code"] == "INPUT_ERROR"
-        assert "does not establish" in replies[-1]["error"]["message"]
-        return _read(account="lx")
-    def answer(replies):
-        assert reads == [{"type": "trade", "account": "lx", "deal_id": DEAL_ID, "market": "US"}]
-        assert replies[-1]["ok"] is True
-        assert replies[-1]["data"]["rows"][0]["receipt_body"] == "US_RECEIPT_BODY"
-        return "按 US 范围找到了这笔回执。"
-    result, _ = _run(monkeypatch, _contract(config), [lambda _: _read(account="lx", market="HK"), retry, answer])
-    assert result.ok and result.user_response == "按 US 范围找到了这笔回执。"
+    contract = _contract(config)
+    denied = _exec_receipt_read(contract, account="lx", market="HK")
+    assert reads == []
+    assert denied["ok"] is False
+    assert denied["error"]["code"] == "INPUT_ERROR"
+    assert "does not establish" in denied["error"]["message"]
+
+    allowed = _exec_receipt_read(contract, account="lx")
+    assert reads == [{"type": "trade", "account": "lx", "deal_id": DEAL_ID, "market": "US"}]
+    assert allowed["ok"] is True
+    assert allowed["data"]["rows"][0]["receipt_body"] == "US_RECEIPT_BODY"
+    _assert_legacy_host_disabled(contract)
 
 
 @pytest.mark.parametrize("bad_deal_id", ["..." + DEAL_ID[-4:], "…" + DEAL_ID[-4:]])
 def test_masked_deal_id_is_rejected_before_read(tmp_path, monkeypatch, bad_deal_id):
     config, reads = _us_receipt_runtime(tmp_path, monkeypatch)
-    def answer(replies):
-        assert reads == []
-        assert replies[-1]["ok"] is False
-        assert replies[-1]["error"]["code"] == "INPUT_ERROR"
-        assert "complete deal_id" in replies[-1]["error"]["message"]
-        return "需要完整成交编号才能精确核实。"
-    result, _ = _run(monkeypatch, _contract(config, user_message=f"请查成交 {bad_deal_id}"),
-                     [lambda _: _read(account="lx", deal_id=bad_deal_id), answer])
-    assert result.ok and result.user_response == "需要完整成交编号才能精确核实。"
+    contract = _contract(config, user_message=f"请查成交 {bad_deal_id}")
+    denied = _exec_receipt_read(contract, account="lx", deal_id=bad_deal_id)
+    assert reads == []
+    assert denied["ok"] is False
+    assert denied["error"]["code"] == "INPUT_ERROR"
+    assert "complete deal_id" in denied["error"]["message"]
+    _assert_legacy_host_disabled(contract)
 
 
 def test_explicit_hk_request_does_not_retry_in_us_scope(tmp_path, monkeypatch):
     config, reads = _us_receipt_runtime(tmp_path, monkeypatch)
-    def answer(replies):
-        assert reads == []
-        assert replies[-1]["error"]["code"] == "INPUT_ERROR"
-        return "当前 US 会话无法核实 HK 市场成交。"
-    result, _ = _run(monkeypatch, _contract(config, user_message=f"请查 HK 市场成交 {DEAL_ID}"),
-                     [lambda _: _read(account="lx", market="HK"), answer])
-    assert result.ok and result.user_response == "当前 US 会话无法核实 HK 市场成交。"
+    contract = _contract(config, user_message=f"请查 HK 市场成交 {DEAL_ID}")
+    denied = _exec_receipt_read(contract, account="lx", market="HK")
+    assert reads == []
+    assert denied["ok"] is False
+    assert denied["error"]["code"] == "INPUT_ERROR"
+    _assert_legacy_host_disabled(contract)
 
 
 @pytest.mark.parametrize("market", ["US", "us"])
 def test_same_scope_market_case_is_accepted(tmp_path, monkeypatch, market):
     config, reads = _us_receipt_runtime(tmp_path, monkeypatch)
-    result, replies = _run(monkeypatch, _contract(config), [
-        lambda _: _read(account="lx", market=market),
-        lambda replies: "找到回执。" if replies[-1]["ok"] else "查询失败。",
-    ])
-    assert result.ok and result.user_response == "找到回执。"
+    contract = _contract(config)
+    allowed = _exec_receipt_read(contract, account="lx", market=market)
+    assert allowed["ok"] is True
     assert len(reads) == 1 and reads[0]["market"] == "US"
+    _assert_legacy_host_disabled(contract)
 
 
 def test_receipt_rules_reach_model_with_fixed_scope(tmp_path, monkeypatch):

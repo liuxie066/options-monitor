@@ -1994,8 +1994,9 @@ def test_service_upgrade_runtime_prepare_auto_uses_pip_when_uv_missing(monkeypat
     assert Path(out["shared_venv_path"]).exists()
     assert not Path(out["shared_venv_build_path"]).exists()
     assert out["bot_runtime"] == {"ok": True, "runtime": "python"}
+    from src.application.service_upgrade import _DETERMINISTIC_BOT_SMOKE_IMPORT
     assert [str(target / ".venv/bin/python"), "-c",
-            "import src.application.bot.host; import src.application.bot.runtime"] in calls
+            _DETERMINISTIC_BOT_SMOKE_IMPORT] in calls
     assert not any(command[0] in {"node", "npm"} for command in calls)
     assert operations and all("duration_seconds" in item for item in operations)
 
@@ -2005,6 +2006,7 @@ def test_service_upgrade_rejects_legacy_runtime_before_dependency_install(tmp_pa
     target = tmp_path / "legacy"
     _write_runtime_target_with_server_deps(target)
     (target / "src/application/bot/runtime.py").unlink()
+    (target / "src/application/bot/control/inbound_service.py").unlink()
     operations: list[dict] = []
     with pytest.raises(ServiceTransitionError) as caught:
         _ensure_release_runtime(
@@ -2256,11 +2258,13 @@ def test_service_upgrade_bot_prepare_retries_after_import_failure(monkeypatch, t
     _write_runtime_target_with_server_deps(target)
     attempts = 0
 
+    from src.application.service_upgrade import _DETERMINISTIC_BOT_SMOKE_IMPORT
+
     def _run_cmd(command, **_kwargs):
         nonlocal attempts
         if command[:3] == [CURRENT_PYTHON, "-m", "venv"]:
             _create_fake_venv_python_at(Path(command[-1]))
-        if command[1:] == ["-c", "import src.application.bot.host; import src.application.bot.runtime"]:
+        if command[1:] == ["-c", _DETERMINISTIC_BOT_SMOKE_IMPORT]:
             attempts += 1
             if attempts == 1:
                 return subprocess.CompletedProcess(command, 1, stdout="", stderr="Bot import failed\n")
@@ -2268,12 +2272,12 @@ def test_service_upgrade_bot_prepare_retries_after_import_failure(monkeypatch, t
         return subprocess.CompletedProcess(command, 0, stdout="ok\n", stderr="")
 
     operations: list[dict] = []
-    with pytest.raises(RuntimePrepareError, match="import src.application.bot.host"):
+    with pytest.raises(RuntimePrepareError, match="import src.application.bot.control.inbound_service"):
         _ensure_release_runtime(target_dir=target, run_cmd=_run_cmd, operations=operations)
     assert operations[-1]["returncode"] == 1
     assert operations[-1]["stderr"] == "Bot import failed\n"
     assert operations[-1]["command"] == [str(target / ".venv/bin/python"), "-c",
-                                          "import src.application.bot.host; import src.application.bot.runtime"]
+                                          _DETERMINISTIC_BOT_SMOKE_IMPORT]
     out = _ensure_release_runtime(target_dir=target, run_cmd=_run_cmd, operations=[])
     assert attempts == 2
     assert out["bot_runtime"] == {"ok": True, "runtime": "python"}
@@ -2286,10 +2290,12 @@ def test_service_upgrade_bot_smoke_timeout_keeps_structured_prepare_evidence(mon
     _write_runtime_target_with_server_deps(target)
     operations: list[dict] = []
 
+    from src.application.service_upgrade import _DETERMINISTIC_BOT_SMOKE_IMPORT
+
     def _run_cmd(command, **_kwargs):
         if command[:3] == [CURRENT_PYTHON, "-m", "venv"]:
             _create_fake_venv_python_at(Path(command[-1]))
-        if command[1:] == ["-c", "import src.application.bot.host; import src.application.bot.runtime"]:
+        if command[1:] == ["-c", _DETERMINISTIC_BOT_SMOKE_IMPORT]:
             raise subprocess.TimeoutExpired(command, timeout=30)
         _fake_dependency_wheel(command)
         return subprocess.CompletedProcess(command, 0, stdout="ok\n", stderr="")
@@ -2600,7 +2606,7 @@ def test_python_bot_runtime_import_preserves_legacy_store(tmp_path: Path) -> Non
     assert out == {"ok": True, "runtime": "python"}
     assert module._runtime_readiness(release_dir=release) == out
     assert len(operations) == 1 and operations[0]["ok"] is True
-    assert operations[0]["command"] == [str(python), "-c", "import src.application.bot.host; import src.application.bot.runtime"]
+    assert operations[0]["command"] == [str(python), "-c", module._DETERMINISTIC_BOT_SMOKE_IMPORT]
     assert legacy_db.read_bytes() == before
 
 
@@ -2620,6 +2626,7 @@ def test_failed_compensation_never_restores_or_starts_incompatible_runtime(
     runtime.mkdir()
 
     (previous / "src/application/bot/runtime.py").unlink()
+    (previous / "src/application/bot/control/inbound_service.py").unlink()
     monkeypatch.setattr(module, "_switch_current_symlink", lambda **_kwargs: pytest.fail("compensation restored old runtime"))
     monkeypatch.setattr(module, "service_drift", lambda **_kwargs: pytest.fail("compensation reconciled old services"))
     monkeypatch.setattr(module, "_restart_services_from_loaded_profile", lambda **_kwargs: pytest.fail("compensation started old service"))

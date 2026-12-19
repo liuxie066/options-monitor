@@ -12,7 +12,7 @@ from src.application.bot.scene import build_scene_manifest, load_general_scene
 from src.application.bot.session import session_key_for_contract
 from src.application.read_execution import bounded_call
 from tests.test_bot_cross_market_read import _contract, _scope
-from tests.test_bot_python_runtime import MODEL, answer, call, script
+from tests.test_bot_python_runtime import MODEL
 
 
 BATCH = {'queries': [
@@ -122,45 +122,41 @@ def test_strict_normalization_rejects_before_executor(monkeypatch, tmp_path, pay
     assert result['error']['code'] == 'INPUT_ERROR'
 
 
-def test_host_preserves_verified_markets_and_permission_denial(monkeypatch, tmp_path):
+def test_batch_preserves_verified_markets_and_permission_denial(monkeypatch, tmp_path):
     _, fixed = _scope(tmp_path, monkeypatch, ['us', 'hk'])
-    request = _contract(fixed)
-    captured = []
-    monkeypatch.setattr(tools, 'execute_tool', lambda *a: {'ok': True, 'data': {'results': []}})
-    result = run_contract(request, model_settings=MODEL, session_key=session_key_for_contract(request),
-                          model_request=script([call('option_candidates', BATCH), answer('查询已完成')], captured))
-    observation = next(event.payload for event in result.events if event.type == 'tool_result')
+    calls = []
+
+    def execute(name, payload):
+        calls.append((name, payload))
+        return {'ok': True, 'data': {'results': []}}
+
+    monkeypatch.setattr(tools, 'execute_tool', execute)
+    observation = invoke(trusted_input=fixed)
+    assert observation['ok'] and calls == [('option_candidates', BATCH)]
     assert observation['host_scope'] == {'tool': 'option_candidates', 'markets': ['hk', 'us']}
-    assert any(load_general_scene()['option_candidates_guidance'] == msg.get('content')
-               for msg in captured[0]['messages'] if msg['role'] == 'system')
     _, fixed = _scope(tmp_path, monkeypatch, ['us'])
-    request = _contract(fixed)
-    monkeypatch.setattr(tools, 'execute_tool', lambda *a: pytest.fail('denied execution'))
-    result = run_contract(request, model_settings=MODEL, session_key=session_key_for_contract(request),
-                          model_request=script([call('option_candidates', BATCH), answer('市场未获授权')], []))
-    observation = next(event.payload for event in result.events if event.type == 'tool_result')
+    observation = invoke(trusted_input=fixed)
     assert observation['error']['code'] == 'PERMISSION_DENIED'
-    assert 'host_scope' not in observation
+    assert 'host_scope' not in observation and len(calls) == 1
 
 
 @pytest.mark.parametrize('message', ['腾讯370P', 'NVDA 230c', 'put', 'call?', '腾讯put', 'NVDA call', '卖put',
     '卖370P', '腾讯买370P', '卖出平仓370P',
     '腾讯卖call，370P', '腾讯卖370P，行权价380', '腾讯和NVDA卖370P和230c'])
-def test_dialogue_can_clarify_with_zero_calls(monkeypatch, tmp_path, message):
+def test_ambiguous_text_cannot_start_model_or_read(monkeypatch, tmp_path, message):
     _, fixed = _scope(tmp_path, monkeypatch, ['us', 'hk'])
     request = _contract(fixed)
     request = replace(request, input={**request.input, 'user_message': message})
-    captured = []
-    def clarify(**kwargs):
-        captured.append(kwargs)
-        assert kwargs['require_tool'] is False
-        guidance = load_general_scene()['option_candidates_guidance']
-        assert any(msg.get('content') == guidance for msg in kwargs['messages'])
-        return answer('请先澄清方向、标的或合约条件；仅支持卖出开仓。')
-    monkeypatch.setattr(tools, 'call_read_tool', lambda *a, **kw: pytest.fail('unexpected read'))
-    result = run_contract(request, model_settings=MODEL, session_key=session_key_for_contract(request), model_request=clarify)
-    assert result.ok and captured
-    assert not any(event.type == 'tool_call' for event in result.events)
+    _assert_closed(request, monkeypatch)
+
+
+def _assert_closed(request, monkeypatch):
+    with monkeypatch.context() as guard:
+        guard.setattr(tools, 'call_read_tool', lambda *a, **kw: pytest.fail('unexpected read'))
+        result = run_contract(request, model_settings=MODEL, session_key=session_key_for_contract(request),
+                              model_request=lambda **kw: pytest.fail('unexpected model request'))
+    assert not result.ok and result.error['code'] == 'LEGACY_MODEL_PATH_DISABLED'
+    assert not result.events
 
 
 @pytest.mark.parametrize('message,symbol,strategy,strike,history', [
@@ -177,8 +173,8 @@ def test_dialogue_can_clarify_with_zero_calls(monkeypatch, tmp_path, message):
 def test_dialogue_standard_json_reaches_real_schema(monkeypatch, tmp_path, message, symbol, strategy, strike, history):
     _, fixed = _scope(tmp_path, monkeypatch, ['us', 'hk'])
     request = _contract(fixed)
-    request = replace(request, input={**request.input, 'user_message': message,
-        'messages': history + [{'role': 'user', 'content': message}]})
+    _assert_closed(replace(request, input={**request.input, 'user_message': message,
+                           'messages': history + [{'role': 'user', 'content': message}]}), monkeypatch)
     payload = {'queries': [{'symbol': symbol, 'strategy': strategy, 'strike': strike}]}
     calls = []
     def execute(name, value):
@@ -186,9 +182,10 @@ def test_dialogue_standard_json_reaches_real_schema(monkeypatch, tmp_path, messa
         assert value == payload and 'dte' not in value['queries'][0]
         return {'ok': True, 'data': {'results': []}}
     monkeypatch.setattr(tools, 'execute_tool', execute)
-    result = run_contract(request, model_settings=MODEL, session_key=session_key_for_contract(request),
-        model_request=script([call('option_candidates', payload), answer('条件查询完成')], []))
-    assert result.ok and calls == [('option_candidates', payload)]
+    request, error = tools.build_tool_payload('option_candidates', payload, fixed_input=fixed)
+    assert error is None and request == payload
+    result = invoke(request, trusted_input=fixed)
+    assert result['ok'] and calls == [('option_candidates', payload)]
 
 
 def test_scene_exposes_real_tool_schema_and_complete_dialogue_guidance(monkeypatch, tmp_path):
@@ -254,28 +251,11 @@ def test_cli_execution_does_not_require_bot_trusted_input(monkeypatch, tmp_path)
     '查看最近报错', 'HK.00700261030P00370000', 'prefix370Psuffix', 'NVDA230c',
     '为什么腾讯370P被过滤？', '解释370P的筛选规则', 'explain call strategy',
     'INPUT', 'callback', 'NVDAcall', 'US.PUT', 'HK.00700261030P00370000'])
-def test_host_keeps_first_read_required_for_general_questions_and_identifiers(monkeypatch, tmp_path, message):
+def test_general_questions_and_identifiers_cannot_start_model_or_read(monkeypatch, tmp_path, message):
     _, fixed = _scope(tmp_path, monkeypatch, ['us', 'hk'])
     request = _contract(fixed)
     request = replace(request, input={**request.input, 'user_message': message})
-    captured = []
-    monkeypatch.setattr(tools, 'call_read_tool', lambda *a, **kw: {'ok': True, 'data': {}})
-    result = run_contract(request, model_settings=MODEL, session_key=session_key_for_contract(request),
-        model_request=script([call('project_context', {'config_key': 'us'}), answer('已读取相关证据')], captured))
-    assert result.ok
-    assert captured[0]['require_tool'] is True
-    assert any(event.type == 'tool_call' for event in result.events)
-
-
-def test_runtime_does_not_infer_clarification_from_available_tool_names():
-    from src.application.bot.runtime import run_agent
-    description = tools.tool_descriptions(('option_candidates',))
-    captured = []
-    run_agent(settings=MODEL, api_key='', messages=[{'role': 'user', 'content': '解释策略'}],
-        tools=description, call_tool=lambda *args: {'ok': True}, deadline=time.monotonic() + 5,
-        cancelled=lambda: False, event=lambda *args: None, reserve_seconds=0,
-        request=script([call('option_candidates', BATCH), answer('答案')], captured))
-    assert captured[0]['require_tool'] is True
+    _assert_closed(request, monkeypatch)
 
 
 @pytest.mark.parametrize('entry', ['bot', 'cli'])

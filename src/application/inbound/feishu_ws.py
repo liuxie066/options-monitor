@@ -5,6 +5,7 @@ import json
 import logging
 import os
 import queue
+import sqlite3
 import threading
 import time
 from contextlib import contextmanager
@@ -14,7 +15,7 @@ from pathlib import Path
 from typing import Any, Callable, Mapping, cast
 
 from src.application.bot.control.config_loader import load_bot_config
-from src.application.bot.control.audit import InboundAuditStore
+from src.application.bot.control.audit import InboundAuditStore, default_audit_db_path
 from src.application.bot.control.policy import (ReplyAuthorizationError, check_reply_authorization, reply_authorization_predicate, require_inbound_channel)
 from src.application.bot.control.settings import DEFAULT_CONTEXT_WINDOW_MESSAGES, BotSettings, BotLlmSettings
 from src.application.agent_tool_contracts import AgentToolError, build_error_payload, build_response, mask_path
@@ -35,14 +36,26 @@ from src.application.channels.reply_decision import (
     permission_denied_message as _permission_denied_message,
     permission_denied_should_stay_silent as _permission_denied_should_stay_silent,
 )
-from src.application.bot.host_store import BotHostStore, REPLY_OUTCOME_UNKNOWN
+from src.application.analysis_routing import ANALYSIS_REPLY_ROUTE, DETERMINISTIC_REPLY_ROUTE
+from src.application.bot.host_schema import (
+    effective_reply_payload_expiry,
+    verify_reply_payload_integrity,
+)
+from src.application.bot.host_store import (
+    BotHostStore,
+    REPLY_OUTCOME_UNKNOWN,
+    ReplyPayloadConflictError,
+    purge_existing_expired_replies,
+)
+from src.application.inbound_audit_paths import resolve_audit_db_path
+from src.infrastructure.private_storage import private_path
 from src.application.inbound.feishu import prepare_feishu_ack_target, prepare_feishu_analysis_control
 from src.application.secret_resolver import (
     DEFAULT_FEISHU_BOT_APP_ID_ENV,
     resolve_feishu_bot_config,
 )
 from src.application.secret_store import FEISHU_BOT_APP_SECRET
-from src.application.settings import build_effective_env
+from src.application.settings import bootstrapped_env_file_keys_for, build_effective_env
 from src.infrastructure.feishu_bitable import (
     FeishuAuthError,
     FeishuPermissionError,
@@ -173,26 +186,41 @@ def build_feishu_ws_settings(
     effective_env = build_effective_env(environ=environ, env_file=env_file)
     acl_keys = {"OM_FEISHU_BOT_ALLOWED_OPEN_IDS", "OM_FEISHU_BOT_USER_OPEN_ID"}
     file_owned = {key for key in acl_keys if effective_env.source_of(key) and effective_env.source_of(key).source == "env_file"}
+    if effective_env.env_file is not None:
+        file_owned.update(
+            bootstrapped_env_file_keys_for(
+                acl_keys,
+                env_file=effective_env.env_file,
+                environ=effective_env.values,
+            )
+        )
     # Systemd can inject ACLs from a root-only EnvironmentFile. Bind the ordinary
-    # file for refresh only when this loader actually sourced an ACL key from it.
+    # file for refresh only when this loader (or CLI bootstrap) actually sourced
+    # an ACL key from it.
     bound_env_file = effective_env.env_file if file_owned else None
+    bound_credential_env_file: Path | None = None
     if credential_env_file is not None and str(credential_env_file).strip():
         effective_env = build_effective_env(
             environ=effective_env.values,
             env_file=credential_env_file,
         )
+        bound_credential_env_file = effective_env.env_file
     file_owned.update(key for key in acl_keys if effective_env.source_of(key) and effective_env.source_of(key).source == "env_file")
 
     def current_allowlist() -> str:
         base = dict(os.environ if environ is None else environ)
         for key in file_owned:
             base.pop(key, None)
-        for bound_file in (bound_env_file, credential_env_file):
+        for bound_file in (bound_env_file, bound_credential_env_file):
             if bound_file is None or not str(bound_file).strip():
                 continue
             loaded = build_effective_env(environ=base, env_file=bound_file)
             if not loaded.env_file_loaded or loaded.warnings:
-                raise ReplyAuthorizationError("sender authorization source unavailable")
+                is_temp_io = loaded.env_file_error_kind == "io_error"
+                raise ReplyAuthorizationError(
+                    "sender authorization source unavailable",
+                    revoked=not is_temp_io,
+                )
             base = loaded.values
         # Resolve the refreshed values without an implicit second env-file load,
         # which would also overwrite the explicit credential-file overlay.
@@ -390,6 +418,7 @@ def serve_feishu_ws(
     start_client_fn: StartClientFn = start_feishu_ws_client,
     lock_path: str | os.PathLike[str] | None = None,
 ) -> None:
+    _purge_existing_feishu_expired_replies(settings.audit_db)
     require_inbound_channel("feishu", settings.bot_config_path)
     settings.validate_for_serve()
     with _single_instance_lock(lock_path):
@@ -542,6 +571,11 @@ class _FeishuWsWorker:
                 return
             self._accepting = False
             self._stop_requested.set()
+            while True:
+                try:
+                    self._queue.get_nowait()
+                except queue.Empty:
+                    break
             try:
                 self._queue.put_nowait(None)
             except queue.Full:
@@ -593,9 +627,13 @@ class _FeishuWsWorker:
                     return
                 continue
             if job is None or self._stop_requested.is_set():
+                job = None
                 return
             process_started = time.monotonic()
             status = "ok"
+            event_ref = job.event_ref
+            received_monotonic = job.received_monotonic
+            result: dict[str, Any] | None = None
             try:
                 result = handle_feishu_ws_event(
                     job.payload,
@@ -604,7 +642,7 @@ class _FeishuWsWorker:
                     reaction_fn=self._reaction_fn,
                     execute_tool_fn=self._execute_tool_fn,
                     react_in_handler=False,
-                    received_monotonic=job.received_monotonic,
+                    received_monotonic=received_monotonic,
                 )
                 if not bool(result.get("ok", False)):
                     status = "failed"
@@ -612,17 +650,22 @@ class _FeishuWsWorker:
                 status = "failed"
                 LOG.warning(
                     "failed to process Feishu WebSocket event event_ref=%s error_type=%s",
-                    job.event_ref,
+                    event_ref,
                     type(exc).__name__,
                 )
+            finally:
+                # Release payload and response references immediately so idle workers
+                # never retain sensitive inbound text when no further traffic arrives.
+                job = None
+                result = None
             finished = time.monotonic()
             LOG.info(
                 "feishu_ws_event event_ref=%s status=%s queue_wait_ms=%d process_ms=%d total_ms=%d",
-                job.event_ref,
+                event_ref,
                 status,
-                _duration_ms(job.received_monotonic, process_started),
+                _duration_ms(received_monotonic, process_started),
                 _duration_ms(process_started, finished),
-                _duration_ms(job.received_monotonic, finished),
+                _duration_ms(received_monotonic, finished),
             )
 
 
@@ -710,12 +753,15 @@ class _FeishuAckWorker:
                 return
 
             reaction_started = time.monotonic()
-            queue_wait_ms = _duration_ms(job.received_monotonic, reaction_started)
-            if reaction_started - job.received_monotonic > 3.0:
+            event_ref = job.event_ref
+            received_monotonic = job.received_monotonic
+            queue_wait_ms = _duration_ms(received_monotonic, reaction_started)
+            if reaction_started - received_monotonic > 3.0:
+                job = None
                 LOG.warning(
                     "feishu_ws_ack event_ref=%s status=stale_dropped queue_wait_ms=%d "
                     "reaction_ms=0 total_ms=%d",
-                    job.event_ref,
+                    event_ref,
                     queue_wait_ms,
                     queue_wait_ms,
                 )
@@ -735,16 +781,18 @@ class _FeishuAckWorker:
             except Exception as exc:
                 status = "failed"
                 error_type = type(exc).__name__
+            finally:
+                job = None
             finished = time.monotonic()
             log_fn = LOG.info if status == "sent" else LOG.warning
             log_fn(
                 "feishu_ws_ack event_ref=%s status=%s queue_wait_ms=%d reaction_ms=%d "
                 "total_ms=%d error_type=%s",
-                job.event_ref,
+                event_ref,
                 status,
                 queue_wait_ms,
                 _duration_ms(reaction_started, finished),
-                _duration_ms(job.received_monotonic, finished),
+                _duration_ms(received_monotonic, finished),
                 error_type or "none",
             )
 
@@ -845,15 +893,26 @@ def _maybe_reply(
     outbox: BotHostStore | None = None
     delivery_key: str | None = None
     claimed: dict[str, Any] | None = None
+    reply_route = _inbound_reply_route(decision.inbound_result)
     if command_id:
         outbox = BotHostStore(InboundAuditStore(settings.audit_db).path)
         delivery_key = f"feishu:{command_id}"
-        record = outbox.enqueue_reply(
-            delivery_key=delivery_key,
-            channel="feishu",
-            payload=envelope,
-            authorization=InboundAuditStore(settings.audit_db).replay_authorization(command_id),
-        )
+        try:
+            record = outbox.enqueue_reply(
+                delivery_key=delivery_key,
+                channel="feishu",
+                payload=envelope,
+                authorization=InboundAuditStore(settings.audit_db).replay_authorization(command_id),
+                reply_route=reply_route,
+            )
+        except ReplyPayloadConflictError:
+            return {
+                "attempted": False,
+                "ok": False,
+                "reason": "reply_payload_conflict",
+                "error_code": "REPLY_PAYLOAD_CONFLICT",
+                "delivery_key": delivery_key,
+            }
         if str(record.get("status") or "") == "delivered":
             return {
                 "attempted": False,
@@ -891,32 +950,74 @@ def _maybe_reply(
                 "error_code": type(exc).__name__,
             }
     try:
+        is_analysis = reply_route == ANALYSIS_REPLY_ROUTE or (
+            claimed is not None and claimed.get("reply_route") == ANALYSIS_REPLY_ROUTE
+        )
         delivery = _deliver_feishu_reply(
             settings=settings,
             reply_fn=reply_fn,
             envelope=envelope,
             uuid=delivery_key or command_id,
-            before_send=_reply_send_guard(claimed, authorize=authorize) if claimed is not None else None,
+            before_send=_reply_send_guard(claimed, store=outbox, authorize=authorize) if claimed is not None else None,
             authorize_channel_in_guard=claimed is not None,
-            allow_fallback=claimed is None or claimed.get("last_error") != REPLY_OUTCOME_UNKNOWN,
+            allow_fallback=(not is_analysis) and (claimed is None or claimed.get("last_error") != REPLY_OUTCOME_UNKNOWN),
             select_fallback=(lambda: outbox.select_reply_fallback(delivery_key, attempt_count=claimed["attempt_count"]))
-                            if outbox is not None else None,
+                            if (outbox is not None and not is_analysis) else None,
         )
         api_response = delivery["api_response"]
     except ReplyAuthorizationError as blocked:
         if outbox is not None and delivery_key:
-            outbox.mark_reply_failed(delivery_key, error="authorization_blocked", retryable=True,
-                                    attempt_count=claimed["attempt_count"])
+            revoke_now = is_analysis and blocked.revoked
+            outbox.mark_reply_failed(
+                delivery_key,
+                error="authorization_revoked" if revoke_now else "authorization_blocked",
+                retryable=not revoke_now,
+                attempt_count=claimed["attempt_count"],
+            )
         return {"attempted": blocked.provider_attempted, "ok": False, "reason": "authorization_blocked", "delivery_key": delivery_key,
                 **({"error_code": blocked.error_code} if blocked.error_code else {})}
-    except Exception as exc:
+    except _FeishuReplySendBlockedError as blocked:
         if outbox is not None and delivery_key:
             outbox.mark_reply_failed(
                 delivery_key,
-                error=f"{type(exc).__name__}: {exc}",
-                retryable=_reply_exception_is_retryable(exc),
+                error=blocked.reason,
+                retryable=False,
                 attempt_count=claimed["attempt_count"],
-                delivery_unknown=_reply_exception_outcome_unknown(exc),
+                delivery_unknown=False,
+            )
+        return {
+            "attempted": blocked.provider_attempted,
+            "ok": False,
+            "reason": blocked.reason,
+            **({"delivery_key": delivery_key} if delivery_key else {}),
+            **({"error_code": blocked.error_code} if blocked.error_code else {}),
+        }
+    except _FeishuReplySendDeferredError as deferred:
+        if outbox is not None and delivery_key:
+            outbox.mark_reply_failed(
+                delivery_key,
+                error=deferred.reason,
+                retryable=True,
+                retry_after_seconds=0,
+                attempt_count=claimed["attempt_count"],
+                delivery_unknown=False,
+            )
+        return {
+            "attempted": deferred.provider_attempted,
+            "ok": False,
+            "reason": deferred.reason,
+            "delivery_key": delivery_key,
+            **({"error_code": deferred.error_code} if deferred.error_code else {}),
+        }
+    except Exception as exc:
+        if outbox is not None and delivery_key:
+            unknown_outcome = _reply_exception_outcome_unknown(exc)
+            outbox.mark_reply_failed(
+                delivery_key,
+                error=f"{type(exc).__name__}: {exc}",
+                retryable=False if is_analysis else _reply_exception_is_retryable(exc),
+                attempt_count=claimed["attempt_count"],
+                delivery_unknown=unknown_outcome,
             )
         return {
             "attempted": True,
@@ -932,12 +1033,13 @@ def _maybe_reply(
         }
     if not _reply_api_success(api_response):
         if outbox is not None and delivery_key:
+            unknown_outcome = _reply_response_outcome_unknown(api_response)
             outbox.mark_reply_failed(
                 delivery_key,
                 error="channel returned an unsuccessful response",
-                retryable=True,
+                retryable=False if is_analysis else True,
                 attempt_count=claimed["attempt_count"],
-                delivery_unknown=_reply_response_outcome_unknown(api_response),
+                delivery_unknown=unknown_outcome,
             )
         return {
             "attempted": True,
@@ -975,10 +1077,32 @@ def _maybe_reply(
     return reply_status
 
 
+def purge_existing_feishu_expired_replies(
+    audit_db: str | None = None,
+    *,
+    environ: Mapping[str, str] | None = None,
+    env_file: str | Path | None = None,
+) -> int:
+    explicit = _first_text(audit_db)
+    if explicit:
+        target = private_path(explicit)
+    else:
+        env_values = build_effective_env(environ=environ, env_file=env_file).values
+        target = resolve_audit_db_path(env_values.get("OM_INBOUND_AUDIT_DB"), environ=env_values)
+    return purge_existing_expired_replies(target)
+
+
+def _purge_existing_feishu_expired_replies(audit_db: str | None) -> None:
+    target = private_path(audit_db) if audit_db else default_audit_db_path()
+    purge_existing_expired_replies(target)
+
+
 def _retry_pending_feishu_reply(
     *, settings: FeishuWsSettings, reply_fn: ReplyFn, stop_requested: threading.Event | None = None,
     _background_poll: bool = False,
 ) -> dict[str, Any]:
+    # Decouple expired/terminal payload scrubbing from send switches and channel checks.
+    _purge_existing_feishu_expired_replies(settings.audit_db)
     store = None
     if (_background_poll and settings.reply_enabled and settings.app_id and settings.app_secret
             and (stop_requested is None or not stop_requested.is_set())):
@@ -1005,6 +1129,7 @@ def _retry_pending_feishu_reply(
     delivery_key = str(record.get("delivery_key") or "")
     if record.get("authorization_blocked"):
         return {"attempted": False, "ok": False, "reason": "authorization_blocked", "delivery_key": delivery_key}
+    is_analysis = record.get("reply_route") == ANALYSIS_REPLY_ROUTE
     try:
         envelope = _reply_envelope_from_outbox_record(record)
         if stop_requested is not None and stop_requested.is_set():
@@ -1016,33 +1141,75 @@ def _retry_pending_feishu_reply(
             reply_fn=reply_fn,
             envelope=envelope,
             uuid=delivery_key,
-            before_send=_reply_send_guard(record, authorize=authorize),
+            before_send=_reply_send_guard(record, store=store, authorize=authorize),
             authorize_channel_in_guard=True,
-            allow_fallback=record.get("last_error") != REPLY_OUTCOME_UNKNOWN,
-            select_fallback=lambda: store.select_reply_fallback(delivery_key, attempt_count=record["attempt_count"]),
+            allow_fallback=(not is_analysis) and record.get("last_error") != REPLY_OUTCOME_UNKNOWN,
+            select_fallback=(
+                (lambda: store.select_reply_fallback(delivery_key, attempt_count=record["attempt_count"]))
+                if not is_analysis
+                else None
+            ),
         )
         api_response = delivery["api_response"]
     except ReplyAuthorizationError as blocked:
-        store.mark_reply_failed(delivery_key, error="authorization_blocked", retryable=True,
-                                attempt_count=record["attempt_count"])
+        revoke_now = is_analysis and blocked.revoked
+        store.mark_reply_failed(
+            delivery_key,
+            error="authorization_revoked" if revoke_now else "authorization_blocked",
+            retryable=not revoke_now,
+            attempt_count=record["attempt_count"],
+        )
         return {"attempted": blocked.provider_attempted, "ok": False, "reason": "authorization_blocked", "delivery_key": delivery_key,
                 **({"error_code": blocked.error_code} if blocked.error_code else {})}
+    except _FeishuReplySendBlockedError as blocked:
+        store.mark_reply_failed(
+            delivery_key,
+            error=blocked.reason,
+            retryable=False,
+            attempt_count=record["attempt_count"],
+            delivery_unknown=False,
+        )
+        return {
+            "attempted": blocked.provider_attempted,
+            "ok": False,
+            "reason": blocked.reason,
+            "delivery_key": delivery_key,
+            **({"error_code": blocked.error_code} if blocked.error_code else {}),
+        }
+    except _FeishuReplySendDeferredError as deferred:
+        store.mark_reply_failed(
+            delivery_key,
+            error=deferred.reason,
+            retryable=True,
+            retry_after_seconds=0,
+            attempt_count=record["attempt_count"],
+            delivery_unknown=False,
+        )
+        return {
+            "attempted": deferred.provider_attempted,
+            "ok": False,
+            "reason": deferred.reason,
+            "delivery_key": delivery_key,
+            **({"error_code": deferred.error_code} if deferred.error_code else {}),
+        }
     except Exception as exc:
+        unknown_outcome = _reply_exception_outcome_unknown(exc)
         store.mark_reply_failed(
             delivery_key,
             error=f"{type(exc).__name__}: {exc}",
-            retryable=_reply_exception_is_retryable(exc),
+            retryable=False if is_analysis else _reply_exception_is_retryable(exc),
             attempt_count=record["attempt_count"],
-            delivery_unknown=_reply_exception_outcome_unknown(exc),
+            delivery_unknown=unknown_outcome,
         )
         return {"attempted": True, "ok": False, "reason": "reply_failed", "delivery_key": delivery_key}
     if not _reply_api_success(api_response):
+        unknown_outcome = _reply_response_outcome_unknown(api_response)
         store.mark_reply_failed(
             delivery_key,
             error="channel returned an unsuccessful response",
-            retryable=True,
+            retryable=False if is_analysis else True,
             attempt_count=record["attempt_count"],
-            delivery_unknown=_reply_response_outcome_unknown(api_response),
+            delivery_unknown=unknown_outcome,
         )
         return {"attempted": True, "ok": False, "reason": "reply_failed", "delivery_key": delivery_key}
     reply_status = {
@@ -1067,9 +1234,9 @@ def _retry_pending_feishu_reply(
 
 
 def _reply_envelope_from_outbox_record(record: dict[str, Any]) -> dict[str, Any]:
-    payload = json.loads(str(record.get("payload_json") or "{}"))
-    if not isinstance(payload, dict):
-        raise ValueError("Feishu reply outbox payload must be an object")
+    payload = verify_reply_payload_integrity(record.get("payload_json"), record.get("payload_sha256"))
+    if payload is None:
+        raise ValueError("Feishu reply outbox payload integrity verification failed")
     if is_feishu_reply_envelope(payload):
         return payload
     if "text" in payload:
@@ -1104,6 +1271,8 @@ def _deliver_feishu_reply(
             authorize_channel_in_guard=authorize_channel_in_guard,
         )
         return {"api_response": api_response, "fallback_used": selected}
+    except _FeishuReplySendBlockedError:
+        raise
     except FeishuPermanentError as exc:
         fallback = _dict(envelope.get("fallback"))
         if (
@@ -1113,6 +1282,10 @@ def _deliver_feishu_reply(
             or not _card_permanent_failure_allows_fallback(exc)
         ):
             raise
+        primary_attempted = (
+            str((exc.response if isinstance(exc.response, dict) else {}).get("local_error_code") or "")
+            != FEISHU_REPLY_TOO_LARGE
+        )
         if select_fallback is not None and not select_fallback():
             raise FeishuTransientError("reply claim superseded before fallback")
         try:
@@ -1126,7 +1299,26 @@ def _deliver_feishu_reply(
                 authorize_channel_in_guard=authorize_channel_in_guard,
             )
         except ReplyAuthorizationError as blocked:
-            raise ReplyAuthorizationError(str(blocked), provider_attempted=True, error_code=blocked.error_code) from blocked
+            raise ReplyAuthorizationError(
+                str(blocked),
+                provider_attempted=primary_attempted or blocked.provider_attempted,
+                error_code=blocked.error_code,
+                revoked=blocked.revoked,
+            ) from blocked
+        except _FeishuReplySendDeferredError as deferred:
+            raise _FeishuReplySendDeferredError(
+                str(deferred),
+                reason=deferred.reason,
+                provider_attempted=primary_attempted or deferred.provider_attempted,
+                error_code=deferred.error_code,
+            ) from deferred
+        except _FeishuReplySendBlockedError as blocked:
+            raise _FeishuReplySendBlockedError(
+                str(blocked),
+                reason=blocked.reason,
+                provider_attempted=primary_attempted or blocked.provider_attempted,
+                error_code=blocked.error_code,
+            ) from blocked
         return {"api_response": api_response, "fallback_used": True}
 
 
@@ -1159,7 +1351,7 @@ def _call_feishu_reply_transport(
             try:
                 require_inbound_channel("feishu", settings.bot_config_path)
             except AgentToolError as exc:
-                raise ReplyAuthorizationError("reply channel unavailable", error_code=exc.code) from exc
+                raise ReplyAuthorizationError("reply channel unavailable", error_code=exc.code, revoked=False) from exc
         if before_send is not None:
             before_send()
 
@@ -1181,15 +1373,122 @@ def _feishu_reply_authorizer(settings: FeishuWsSettings, *, allow_unscoped: bool
     return check
 
 
-def _reply_send_guard(record: dict[str, Any], *, authorize: Callable[[dict[str, Any]], None] | None = None) -> Callable[[], None]:
-    expires = datetime.fromisoformat(str(record["replay_until"]).replace("Z", "+00:00"))
-    deadline = time.monotonic() + (expires - datetime.now(timezone.utc)).total_seconds()
+def _parse_optional_utc(raw: Any) -> datetime | None:
+    text = str(raw or "").strip()
+    if not text:
+        return None
+    try:
+        dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)
+
+
+class _FeishuReplySendDeferredError(RuntimeError):
+    """Local pre-send claim readiness check failed transiently before provider transport."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        reason: str = "reply_claim_check_unavailable",
+        provider_attempted: bool = False,
+        error_code: str | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.reason = reason
+        self.provider_attempted = provider_attempted
+        self.error_code = error_code
+
+
+class _FeishuReplySendBlockedError(FeishuPermanentError):
+    """Local pre-send expiry or claim-readiness block before provider transport."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        reason: str,
+        provider_attempted: bool = False,
+        error_code: str | None = None,
+    ) -> None:
+        super().__init__(message, response={"local_error_code": reason})
+        self.reason = reason
+        self.provider_attempted = provider_attempted
+        self.error_code = error_code
+
+
+def _reply_send_guard(
+    record: dict[str, Any],
+    *,
+    store: BotHostStore | None = None,
+    authorize: Callable[[dict[str, Any]], None] | None = None,
+) -> Callable[[], None]:
+    replay_expires = _parse_optional_utc(record.get("replay_until"))
+    payload_expires = effective_reply_payload_expiry(
+        created_at=record.get("created_at"),
+        payload_expires_at=record.get("payload_expires_at"),
+        status=str(record.get("status") or ""),
+        reply_route=str(record.get("reply_route") or DETERMINISTIC_REPLY_ROUTE),
+    )
+    deadlines = [dt for dt in (replay_expires, payload_expires) if dt is not None]
+    effective_expires = min(deadlines) if deadlines else None
+    deadline = (
+        time.monotonic() + (effective_expires - datetime.now(timezone.utc)).total_seconds()
+        if effective_expires is not None
+        else None
+    )
+    delivery_key = str(record.get("delivery_key") or "").strip()
+    claimed_attempt = record.get("attempt_count")
+
+    def _check_local_deadline() -> None:
+        now_utc = datetime.now(timezone.utc)
+        if effective_expires is not None and (
+            now_utc >= effective_expires or (deadline is not None and time.monotonic() >= deadline)
+        ):
+            if payload_expires is not None and (
+                now_utc >= payload_expires
+                or (replay_expires is None or payload_expires <= replay_expires)
+            ):
+                raise _FeishuReplySendBlockedError(
+                    "reply payload expired",
+                    reason="reply_payload_expired",
+                )
+            raise _FeishuReplySendBlockedError(
+                "reply replay window expired",
+                reason="reply_replay_window_expired",
+            )
+
+    def _verify_deadline_and_claim() -> None:
+        _check_local_deadline()
+        if store is not None and delivery_key:
+            try:
+                ready, reason = store.verify_reply_claim_ready(
+                    delivery_key,
+                    attempt_count=claimed_attempt,
+                )
+            except sqlite3.OperationalError as exc:
+                _check_local_deadline()
+                raise _FeishuReplySendDeferredError(
+                    "reply claim readiness temporarily unavailable",
+                    error_code=type(exc).__name__,
+                ) from exc
+            if not ready:
+                raise _FeishuReplySendBlockedError(
+                    f"reply claim no longer ready: {reason}",
+                    reason=reason or "reply_claim_superseded",
+                )
+        # Re-check wall clock and original monotonic deadline AFTER SQLite read
+        # (including any lock wait) immediately before returning to transport.
+        _check_local_deadline()
+
     def check() -> None:
-        if datetime.now(timezone.utc) >= expires or time.monotonic() >= deadline:
-            raise FeishuPermanentError("reply replay window expired",
-                                      response={"local_error_code": "reply_replay_window_expired"})
+        # Run potentially blocking authorization BEFORE the final TTL & claim check
+        # so an expiry or concurrent purge during authorization still blocks send.
         if authorize is not None:
             authorize(record)
+        _verify_deadline_and_claim()
+
     return check
 
 
@@ -1198,13 +1497,26 @@ def _reply_response_outcome_unknown(response: Any) -> bool:
     return not (type(code) is int and code != 0)
 
 
+def _is_explicit_client_http_error(http_status: Any) -> bool:
+    return (
+        isinstance(http_status, int)
+        and not isinstance(http_status, bool)
+        and 400 <= http_status <= 499
+        and http_status != 408
+    )
+
+
 def _reply_exception_outcome_unknown(exc: Exception) -> bool:
     if isinstance(exc, (ValueError, FeishuAuthError, FeishuPermissionError, FeishuRateLimitError)):
         return False
-    if isinstance(exc, FeishuPermanentError) and (
-        exc.code is not None or str(exc.response.get("local_error_code") or "")
-    ):
-        return False
+    if isinstance(exc, FeishuPermanentError):
+        response = exc.response if isinstance(exc.response, dict) else {}
+        if (
+            exc.code is not None
+            or str(response.get("local_error_code") or "")
+            or _is_explicit_client_http_error(response.get("http_status"))
+        ):
+            return False
     return True
 
 
@@ -1215,10 +1527,7 @@ def _reply_exception_is_retryable(exc: Exception) -> bool:
         response = exc.response if isinstance(exc.response, dict) else {}
         if str(response.get("local_error_code") or ""):
             return False
-        http_status = response.get("http_status")
-        if exc.code is not None or (
-            isinstance(http_status, int) and 400 <= http_status <= 499
-        ):
+        if exc.code is not None or _is_explicit_client_http_error(response.get("http_status")):
             return False
         return True
     if isinstance(
@@ -1240,6 +1549,23 @@ def _inbound_render_route(inbound_result: dict[str, Any]) -> str | None:
     meta = _dict(inbound_result.get("meta"))
     bot_config = _dict(meta.get("bot", meta.get("assistant")))
     return _first_text(bot_config.get("route"))
+
+
+def _inbound_reply_route(inbound_result: dict[str, Any]) -> str:
+    meta = _dict(inbound_result.get("meta"))
+    if str(meta.get("reply_route") or "").strip() == ANALYSIS_REPLY_ROUTE:
+        return ANALYSIS_REPLY_ROUTE
+    if str(meta.get("sensitivity") or "").strip() not in ("", "none"):
+        return ANALYSIS_REPLY_ROUTE
+    route = str(_inbound_render_route(inbound_result) or "").strip()
+    if route.startswith("analysis"):
+        return ANALYSIS_REPLY_ROUTE
+    data = _dict(inbound_result.get("data"))
+    decision = _dict(data.get("decision"))
+    reason = str(decision.get("reason") or "").strip()
+    if reason.startswith("analysis_"):
+        return ANALYSIS_REPLY_ROUTE
+    return DETERMINISTIC_REPLY_ROUTE
 
 
 def _reply_render_status(

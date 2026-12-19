@@ -13,7 +13,6 @@ from src.application.bot.control.audit import InboundAuditStore
 from src.application.bot.control.contracts import BotInboundRequest
 from src.application.bot.control.runtime import handle_bot_turn
 from src.application.bot.control.settings import BotSettings
-from src.application.bot.contracts import AppResult
 
 
 PRIVATE = "synthetic-private-result"
@@ -34,11 +33,7 @@ def business(monkeypatch, example_config_path):
         calls.append(("tool", name, payload))
         return build_response(tool_name=name, ok=True, data={"private": PRIVATE})
 
-    def bot(**kwargs):
-        calls.append(("bot", kwargs["user_message"]))
-        return AppResult(status="answered", user_response=PRIVATE)
-
-    monkeypatch.setattr(inbound_service, "run_channel_request", bot)
+    assert not hasattr(inbound_service, "run_channel_request")
     return tool, calls
 
 
@@ -48,7 +43,7 @@ def _rows(path):
         return [dict(row) for row in conn.execute("SELECT * FROM inbound_command_audit ORDER BY id")]
 
 
-@pytest.mark.parametrize("text", ["/status", "请分析风险"])
+@pytest.mark.parametrize("text", ["/status", "/health"])
 @pytest.mark.parametrize("expired", [False, True])
 @pytest.mark.parametrize("allowlist", ["", "feishu:sender_b"])
 def test_revoked_replay_denies_without_exposing_or_overwriting_cache(tmp_path, business, text, expired, allowlist):
@@ -82,7 +77,8 @@ def test_fresh_denial_is_durable_without_parsing_or_business(tmp_path, monkeypat
         raise AssertionError("unauthorized request reached business processing")
 
     monkeypatch.setattr(inbound_service, "_parse_command", forbidden)
-    monkeypatch.setattr(inbound_service, "_run_bot", forbidden)
+    monkeypatch.setattr(inbound_service, "execute_explicit_control", forbidden)
+    assert not hasattr(inbound_service, "_run_bot")
     request = _request(tmp_path, message_id=message_id)
     denied = handle_bot_turn(request, execute_tool_fn=forbidden, allowed_senders="", settings=SETTINGS)
     assert denied.error["code"] == "PERMISSION_DENIED"
