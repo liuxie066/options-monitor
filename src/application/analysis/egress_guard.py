@@ -35,7 +35,7 @@ _CREDENTIAL_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ),
     ("bearer_or_basic_auth", re.compile(r"(?<![A-Za-z0-9_])(?:bearer|basic)\s+[A-Za-z0-9._~+/=-]{8,}", re.IGNORECASE)),
     ("jwt_token", re.compile(r"(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}(?![A-Za-z0-9_-])")),
-    ("pem_private_key", re.compile(r"-----BEGIN\s+[A-Z0-9 ]*PRIVATE KEY-----")),
+    ("pem_private_key", re.compile(r"-----BEGIN\s+(?:[A-Z0-9][A-Z0-9 ]*)?PRIVATE KEY-----")),
     ("cookie_header", re.compile(r"(?<![A-Za-z0-9_-])['\"]?(?:set[-_]?)?cookies?['\"]?\s*[:=]\s*['\"]?[^\s'\"}{,;]+", re.IGNORECASE)),
     (
         "cookie_token",
@@ -61,7 +61,7 @@ _IDENTITY_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "broker_account_number",
         re.compile(
-            r"(?:(?:券商号|资金账号|真实账号)\s*[:=：]?\s*['\"]?[A-Za-z0-9_-]{4,}"
+            r"(?:(?:券商号|资金账号|真实账号)(?:\s*[:=：])?\s*['\"]?[A-Za-z0-9_-]{4,}"
             r"|(?<![A-Za-z0-9_])['\"]?(?:broker[_\s-]?account(?:[_\s-]?(?:id|no|num|number))?|futu[_\s-]?acc(?:ount)?[_\s-]?id|real[_\s-]?account)['\"]?\s*[:=：]\s*['\"]?[A-Za-z0-9_-]{4,}"
             r"|(?<![A-Za-z0-9_])(?:broker[_\s-]?account(?:[_\s-]?(?:id|no|num|number))?|futu[_\s-]?acc(?:ount)?[_\s-]?id|real[_\s-]?account)\s+[A-Za-z0-9_-]{4,})",
             re.IGNORECASE,
@@ -322,21 +322,43 @@ def _prepare_forbidden_literals(forbidden_literals: Iterable[str] | None) -> tup
     return tuple(prepared)
 
 
-_EXPLICIT_ACCOUNT_LEFT_RE = re.compile(
-    r"(?:"
-    r"(?:真实|原始|实际|他|本|甲|乙|子|资金|券商|交易)?(?:账户|账号|户名|户号|用户|客户|标签|标识|代号)"
-    r"(?:(?:名|名称|标签|标识|编号|号|id|code|label|tag)?[ \u00a0\u3000]*(?:为|是|[:=：#]))?"
-    r"|(?:本户|他户|甲户|乙户|该户)[ \u00a0\u3000]*(?:(?:标签|标识|名|名称|编号|号|id|code|label|tag)?[ \u00a0\u3000]*(?:为|是|[:=：#]))"
-    r"|(?<![a-z0-9_])(?:(?:real|actual|raw|other|own|broker|fund|futu|sub|client|member|target|source)[ _-]*)?"
-    r"(?:account|acct|user|owner|client|holder|trader|operator|actor|label|tag|identifier|id)"
-    r"(?:[ _-]*(?:id|no|num|number|name|label|tag|code))?"
-    r"(?:[ \u00a0\u3000]+(?:is|was|as))?[ \u00a0\u3000]*(?:[:=：#-])?"
-    r")[ \u00a0\u3000]*['\"「『“(\[]?[ \u00a0\u3000]*$"
-)
+_HWS = " \u00a0\u3000"
+_OPEN_QUOTE_CHARS = "'\"「『“(["
+_ASCII_WORD_CHARS = frozenset("abcdefghijklmnopqrstuvwxyz0123456789_")
 
-_NUMERIC_SIGN_OR_CURRENCY_PREFIX_RE = re.compile(
-    r"(?:(?:us\$|hk\$|[\$＄¥￥€£]|(?<![a-z0-9_])(?:usd|hkd|cny|rmb|eur|gbp|jpy|cad|aud|sgd|chf|usdt))[ \u00a0\u3000]*)?[+-]?[ \u00a0\u3000]*$"
+_CURRENCY_SYMBOL_END_RE = re.compile(r"(?:us\$|hk\$|[\$＄¥￥€£])$")
+_CURRENCY_CODE_END_RE = re.compile(r"(?<![a-z0-9_])(?:usd|hkd|cny|rmb|eur|gbp|jpy|cad|aud|sgd|chf|usdt)$")
+_CURRENCY_PREFIX_END_RE = re.compile(
+    r"(?:us\$|hk\$|[\$＄¥￥€£]|(?<![a-z0-9_])(?:usd|hkd|cny|rmb|eur|gbp|jpy|cad|aud|sgd|chf|usdt))$"
 )
+_DIGIT_DOT_END_RE = re.compile(r"\d\.$")
+_DTE_END_RE = re.compile(r"(?<![a-z0-9_])dte$")
+_ZH_ACCOUNT_NOUN_END_RE = re.compile(r"(?:账户|账号|户名|户号|用户|客户|标签|标识|代号)$")
+_ZH_ACCOUNT_NOUN_OPT_SUFFIX_END_RE = re.compile(
+    r"(?:账户|账号|户名|户号|用户|客户|标签|标识|代号)(?:名称|标签|标识|编号|名|号|id|code|label|tag)?$"
+)
+_ZH_SELF_ACCOUNT_END_RE = re.compile(r"(?:本户|他户|甲户|乙户|该户)$")
+_ZH_OPT_SUBNOUN_SUFFIXES = ("标签", "标识", "名称", "名", "编号", "号", "id", "code", "label", "tag")
+_EN_ACCOUNT_NOUNS = (
+    "identifier",
+    "operator",
+    "account",
+    "client",
+    "holder",
+    "trader",
+    "owner",
+    "actor",
+    "label",
+    "acct",
+    "user",
+    "tag",
+    "id",
+)
+_EN_ACCOUNT_PREFIX_END_RE = re.compile(
+    r"(?<![a-z0-9_])(?:real|actual|raw|other|own|broker|fund|futu|sub|client|member|target|source)$"
+)
+_EN_ACCOUNT_SUBNOUNS = ("number", "label", "name", "code", "num", "tag", "id", "no")
+_EN_COPULAS = ("was", "is", "as")
 
 _BUSINESS_UNIT_SUFFIX_BODY = (
     r"(?:"
@@ -367,33 +389,109 @@ _BUSINESS_DIGIT_RIGHT_RE = re.compile(
     r")"
 )
 
-_BUSINESS_DIGIT_LEFT_RE = re.compile(
-    r"(?:"
-    r"\d\."
-    r"|(?:us\$|hk\$|[\$＄¥￥€£])[ \u00a0\u3000]*[+-]?[ \u00a0\u3000]*"
-    r"|(?<![a-z0-9_])(?:usd|hkd|cny|rmb|eur|gbp|jpy|cad|aud|sgd|chf|usdt)[ \u00a0\u3000]+[+-]?[ \u00a0\u3000]*"
-    r"|(?<![a-z0-9_])(?:"
+_BUSINESS_METRIC_KEY_END_RE = re.compile(
+    r"(?<![a-z0-9_])(?:"
     r"dte|min_dte|max_dte|strike|min_strike|max_strike|price|cost|threshold|signed_pct|iv|rv"
     r"|count|observed_count|snapshot_count|decision_count|unique_contracts|strike_only_count"
     r"|min_observations|min_exposure_dates|recommend_pressure_pct|recommend_strike_only_count"
     r"|recommend_strike_only_rate_pct|recommend_unique_contracts|recommend_rejection_dates"
     r"|unchanged_pressure_pct|unchanged_rejection_rate_pct|max_price_age_hours"
-    r")[ \u00a0\u3000]*[:=：][ \u00a0\u3000]*[+-]?[ \u00a0\u3000]*"
-    r"|(?<![a-z0-9_])dte[ \u00a0\u3000]+"
     r")$"
 )
+
+
+def _is_en_account_head(text: str) -> bool:
+    for noun in _EN_ACCOUNT_NOUNS:
+        if not text.endswith(noun):
+            continue
+        pos = len(text) - len(noun)
+        if pos == 0 or text[pos - 1] not in _ASCII_WORD_CHARS:
+            return True
+        if _EN_ACCOUNT_PREFIX_END_RE.search(text[:pos].rstrip(" _-")):
+            return True
+    return False
+
+
+def _has_explicit_account_left(left: str) -> bool:
+    core = left.rstrip(_HWS)
+    if core and core[-1] in _OPEN_QUOTE_CHARS:
+        core = core[:-1].rstrip(_HWS)
+    if not core:
+        return False
+
+    if _ZH_ACCOUNT_NOUN_END_RE.search(core):
+        return True
+
+    if core[-1] in "为是:=：#":
+        before_conn = core[:-1].rstrip(_HWS)
+        if _ZH_ACCOUNT_NOUN_OPT_SUFFIX_END_RE.search(before_conn):
+            return True
+        if _ZH_SELF_ACCOUNT_END_RE.search(before_conn):
+            return True
+        for sub in _ZH_OPT_SUBNOUN_SUFFIXES:
+            if before_conn.endswith(sub) and _ZH_SELF_ACCOUNT_END_RE.search(
+                before_conn[: -len(sub)].rstrip(_HWS)
+            ):
+                return True
+
+    step1 = core[:-1].rstrip(_HWS) if core[-1] in ":=：#-" else core
+    step2 = step1
+    for cop in _EN_COPULAS:
+        if step1.endswith(cop):
+            before_cop = step1[: -len(cop)]
+            if before_cop and before_cop[-1] in _HWS:
+                step2 = before_cop.rstrip(_HWS)
+                break
+    if _is_en_account_head(step2):
+        return True
+    for sub in _EN_ACCOUNT_SUBNOUNS:
+        if step2.endswith(sub) and _is_en_account_head(step2[: -len(sub)].rstrip(" _-")):
+            return True
+    return False
+
+
+def _strip_numeric_sign_or_currency_prefix(left: str) -> str:
+    trimmed = left.rstrip(_HWS)
+    after_sign = trimmed[:-1] if trimmed and trimmed[-1] in "+-" else trimmed
+    before_currency = after_sign.rstrip(_HWS)
+    match = _CURRENCY_PREFIX_END_RE.search(before_currency)
+    if match is not None:
+        return before_currency[: match.start()]
+    return after_sign
+
+
+def _has_business_digit_left(left: str) -> bool:
+    if _DIGIT_DOT_END_RE.search(left):
+        return True
+    trimmed = left.rstrip(_HWS)
+    had_trailing_hws = len(trimmed) < len(left)
+    if had_trailing_hws and _DTE_END_RE.search(trimmed):
+        return True
+    has_sign = bool(trimmed) and trimmed[-1] in "+-"
+    after_sign = trimmed[:-1] if has_sign else trimmed
+    before_sign_trimmed = after_sign.rstrip(_HWS)
+    had_hws_before = len(before_sign_trimmed) < len(after_sign) if has_sign else had_trailing_hws
+    if _CURRENCY_SYMBOL_END_RE.search(before_sign_trimmed):
+        return True
+    if had_hws_before and _CURRENCY_CODE_END_RE.search(before_sign_trimmed):
+        return True
+    if before_sign_trimmed and before_sign_trimmed[-1] in ":=：":
+        metric_prefix = before_sign_trimmed[:-1].rstrip(_HWS)
+        if _BUSINESS_METRIC_KEY_END_RE.search(metric_prefix):
+            return True
+    return False
 
 
 def _is_explicit_business_digit_occurrence(haystack_casefold: str, start: int, end: int) -> bool:
     """Return True iff a single-digit occurrence is an unambiguous P1 business quantity, not an identity label."""
     left = haystack_casefold[:start]
     right = haystack_casefold[end:]
-    if _EXPLICIT_ACCOUNT_LEFT_RE.search(left):
+    if _has_explicit_account_left(left):
         return False
-    left_without_prefix = _NUMERIC_SIGN_OR_CURRENCY_PREFIX_RE.sub("", left)
-    if left_without_prefix != left and _EXPLICIT_ACCOUNT_LEFT_RE.search(left_without_prefix):
+    left_without_prefix = _strip_numeric_sign_or_currency_prefix(left)
+    if left_without_prefix != left and _has_explicit_account_left(left_without_prefix):
         return False
-    return bool(_BUSINESS_DIGIT_RIGHT_RE.match(right) or _BUSINESS_DIGIT_LEFT_RE.search(left))
+    return bool(_BUSINESS_DIGIT_RIGHT_RE.match(right) or _has_business_digit_left(left))
 
 
 def _contains_literal_token(haystack_casefold: str, needle_casefold: str) -> bool:
