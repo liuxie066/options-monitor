@@ -78,6 +78,8 @@ def binding(export):
 class OfflineRunner:
     """One local owner per isolated directory. Re-export on every authority boundary."""
 
+    instructions = QUESTION
+
     def __init__(
         self,
         root: Path,
@@ -281,7 +283,7 @@ class OfflineRunner:
                     unit,
                     MODEL,
                     expected_input_sha256=sha256_bytes(data),
-                    expected_instructions_sha256=sha256_bytes(QUESTION.encode()),
+                    expected_instructions_sha256=sha256_bytes(self.instructions.encode()),
                     deadline_monotonic=time.monotonic() + max(0, row["deadline"] - 5 - self.clock()),
                 )
                 proxy = TrialAuthProxyServer(
@@ -305,7 +307,7 @@ class OfflineRunner:
                         body=canonical_json_bytes(
                             {
                                 "model": MODEL,
-                                "instructions": QUESTION,
+                                "instructions": self.instructions,
                                 "input": data.decode(),
                                 "stream": False,
                                 "store": False,
