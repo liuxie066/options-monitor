@@ -1,0 +1,716 @@
+"""Phase 1b-1 Mode B single-task production adapter (default-closed, UDS proxy bound, audited cleanup).
+
+Safety boundary:
+- Real production entry stays CLOSED by default (``PRODUCTION_ENTRY_ENABLED_DEFAULT = False``).
+  Calling ``run_single_task`` while ``config.enabled`` is False fails closed with
+  ``PRODUCTION_ENTRY_DISABLED`` before creating directories, sockets, or launching any subprocess.
+- Never wires into existing tick, notification, report, or IM hot paths.
+- Never passes real upstream credentials into the sandbox, staged files, argv, or audit output.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
+from datetime import datetime, timezone
+import hashlib
+import os
+from pathlib import Path
+import shutil
+import socket
+import stat
+import subprocess
+import sys
+import time
+from typing import Any, Literal
+
+from src.application.analysis.contracts import (
+    AnalysisExportError,
+    canonical_json_bytes,
+    format_utc_iso,
+    is_sha256_hex,
+)
+from src.application.analysis.egress_guard import validate_egress_payload
+from src.application.analysis.production_baseline import (
+    ANALYSIS_RESULT_V1_SCHEMA,
+    PRODUCTION_ENTRY_ENABLED_DEFAULT,
+    PRODUCTION_RUNTIME_MAX_SEC,
+    PRODUCTION_TIMEOUT_STOP_SEC,
+    ProductionAnalysisError,
+    ProductionModeBUnitConfig,
+    build_production_codex_argv,
+    render_production_mode_b_service_unit,
+    validate_production_codex_argv,
+)
+from src.application.analysis.trial_1b0.sandbox_spec import (
+    ALLOWED_RESULT_KINDS,
+    Trial1b0Error,
+    parse_and_validate_result_v1_bytes,
+    validate_trial_run_id,
+)
+from src.application.analysis.uds_auth_proxy import (
+    PeerIdentity,
+    ProductionProxyRunAuth,
+    UdsAuthProxyServer,
+    UpstreamEndpointConfig,
+    generate_one_time_dummy_token,
+)
+
+
+TaskKind = Literal["weekly", "instant"]
+
+
+@dataclass(frozen=True)
+class ProductionTaskRequest:
+    """Single-run immutable task request staged for Mode B sandbox execution."""
+
+    run_id: str
+    kind: TaskKind
+    scope: Mapping[str, Any]
+    snapshot_sha256: str
+    input_payload: Mapping[str, Any]
+    model_id: str
+    real_account_labels: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class ProductionAdapterConfig:
+    """Configuration for the Mode B production single-task adapter (default-closed)."""
+
+    unit_config: ProductionModeBUnitConfig
+    upstream: UpstreamEndpointConfig
+    allowed_models: frozenset[str]
+    jobs_dir: Path
+    proxy_socket_dir: Path
+    enabled: bool = PRODUCTION_ENTRY_ENABLED_DEFAULT
+    codex_bin: str = "/bin/codex"
+    schema_path: str = "/schema/result.json"
+    output_path: str = "/out/result.json"
+    upstream_model_override: str | None = None
+    max_input_bytes: int = 131072
+    max_result_bytes: int = 65536
+    max_requests: int = 1
+    require_linux_peer_check: bool = True
+    verify_peer_cgroup: bool = True
+    cleanup_on_finish: bool = True
+    wall_timeout_sec: float = float(PRODUCTION_RUNTIME_MAX_SEC + PRODUCTION_TIMEOUT_STOP_SEC)
+
+    def validate(self) -> None:
+        self.unit_config.validate()
+        self.upstream.validate()
+        if not self.allowed_models:
+            raise ProductionAnalysisError("INVALID_MODEL_ALLOWLIST", "allowed_models must be non-empty")
+        if (
+            not isinstance(self.max_input_bytes, int)
+            or isinstance(self.max_input_bytes, bool)
+            or not (256 <= self.max_input_bytes <= 262144)
+        ):
+            raise ProductionAnalysisError("INVALID_MAX_INPUT_BYTES", "max_input_bytes must be in 256..262144")
+        if (
+            not isinstance(self.max_result_bytes, int)
+            or isinstance(self.max_result_bytes, bool)
+            or not (256 <= self.max_result_bytes <= 65536)
+        ):
+            raise ProductionAnalysisError("INVALID_MAX_RESULT_BYTES", "max_result_bytes must be in 256..65536")
+        if not isinstance(self.max_requests, int) or isinstance(self.max_requests, bool) or self.max_requests < 1:
+            raise ProductionAnalysisError("INVALID_MAX_REQUESTS", "max_requests must be >= 1")
+        max_wall = float(PRODUCTION_RUNTIME_MAX_SEC + PRODUCTION_TIMEOUT_STOP_SEC)
+        if (
+            isinstance(self.wall_timeout_sec, bool)
+            or not isinstance(self.wall_timeout_sec, (int, float))
+            or not (0.1 <= float(self.wall_timeout_sec) <= max_wall)
+        ):
+            raise ProductionAnalysisError("INVALID_WALL_TIMEOUT", f"wall_timeout_sec must be within 0.1..{max_wall}s")
+
+
+@dataclass(frozen=True)
+class SandboxExecutionContext:
+    """Per-run execution handoff passed to the sandbox runner (contains one-time dummy token only)."""
+
+    run_id: str
+    unit_name: str
+    input_file: Path
+    schema_file: Path
+    out_dir: Path
+    result_file: Path
+    socket_path: Path
+    dummy_client_token: str
+    codex_argv: tuple[str, ...]
+    service_unit_text: str
+    timeout_sec: float
+
+
+@dataclass(frozen=True)
+class SandboxExecutionResult:
+    """Exit summary returned by the Mode B sandbox executor."""
+
+    exit_code: int | None
+    timed_out: bool = False
+    error_code: str | None = None
+
+
+@dataclass(frozen=True)
+class ProductionTaskAuditRecord:
+    """Structured per-task audit record (guaranteed free of upstream secrets and dummy tokens)."""
+
+    ok: bool
+    reason_code: str
+    run_id: str
+    kind: str
+    provider_protocol: str
+    model_id: str
+    input_sha256: str | None
+    result_sha256: str | None
+    result_bytes: int
+    stripped_tool_count: int
+    executor_exit_code: int | None
+    timed_out: bool
+    unexpected_out_entries: tuple[str, ...]
+    proxy_audit_events: tuple[dict[str, Any], ...]
+    cleanup_ok: bool
+    cleanup_errors: tuple[str, ...]
+    started_at_utc: str
+    finished_at_utc: str
+    elapsed_sec: float
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "ok": self.ok,
+            "reason_code": self.reason_code,
+            "run_id": self.run_id,
+            "kind": self.kind,
+            "provider_protocol": self.provider_protocol,
+            "model_id": self.model_id,
+            "input_sha256": self.input_sha256,
+            "result_sha256": self.result_sha256,
+            "result_bytes": self.result_bytes,
+            "stripped_tool_count": self.stripped_tool_count,
+            "executor_exit_code": self.executor_exit_code,
+            "timed_out": self.timed_out,
+            "unexpected_out_entries": list(self.unexpected_out_entries),
+            "proxy_audit_events": list(self.proxy_audit_events),
+            "cleanup_ok": self.cleanup_ok,
+            "cleanup_errors": list(self.cleanup_errors),
+            "started_at_utc": self.started_at_utc,
+            "finished_at_utc": self.finished_at_utc,
+            "elapsed_sec": self.elapsed_sec,
+        }
+
+
+@dataclass(frozen=True)
+class ProductionModeBOutcome:
+    """Final fail-closed outcome of one Mode B production adapter invocation."""
+
+    ok: bool
+    reason_code: str
+    result_payload: dict[str, Any] | None
+    result_bytes: bytes | None
+    audit: ProductionTaskAuditRecord
+
+
+SandboxExecutorFn = Callable[[SandboxExecutionContext], SandboxExecutionResult]
+SandboxCleanupFn = Callable[[SandboxExecutionContext], None]
+
+
+def build_systemctl_start_argv(unit_name: str) -> tuple[str, ...]:
+    """Build fixed systemd invocation argv for starting a single Mode B worker unit."""
+    if not unit_name.startswith("om-analysis@") or not unit_name.endswith(".service"):
+        raise ProductionAnalysisError("INVALID_UNIT_NAME", f"Unexpected unit name: {unit_name!r}")
+    run_id = unit_name[len("om-analysis@") : -len(".service")]
+    try:
+        validate_trial_run_id(run_id)
+    except Trial1b0Error as exc:
+        raise ProductionAnalysisError(exc.code, exc.message) from exc
+    return ("systemctl", "start", "--wait", unit_name)
+
+
+def build_systemctl_cleanup_argvs(unit_name: str) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """Build fixed systemd stop + reset-failed commands for deterministic timeout/error cleanup."""
+    build_systemctl_start_argv(unit_name)
+    return (
+        ("systemctl", "stop", unit_name),
+        ("systemctl", "reset-failed", unit_name),
+    )
+
+
+def default_systemd_executor(ctx: SandboxExecutionContext) -> SandboxExecutionResult:
+    """Default Linux systemd executor; refuses to execute on non-Linux hosts."""
+    if sys.platform != "linux":
+        return SandboxExecutionResult(exit_code=None, timed_out=False, error_code="ADAPTER_NON_LINUX_HOST")
+    argv = build_systemctl_start_argv(ctx.unit_name)
+    try:
+        completed = subprocess.run(
+            list(argv),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=ctx.timeout_sec,
+            check=False,
+        )
+        return SandboxExecutionResult(exit_code=int(completed.returncode), timed_out=False)
+    except subprocess.TimeoutExpired:
+        return SandboxExecutionResult(exit_code=None, timed_out=True, error_code="ADAPTER_SANDBOX_TIMEOUT")
+
+
+def default_systemd_cleanup(ctx: SandboxExecutionContext) -> None:
+    """Stop and reset-failed the systemd unit on Linux hosts."""
+    if sys.platform != "linux":
+        return
+    for argv in build_systemctl_cleanup_argvs(ctx.unit_name):
+        subprocess.run(
+            list(argv),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=float(PRODUCTION_TIMEOUT_STOP_SEC + 2),
+            check=False,
+        )
+
+
+def _write_readonly_regular_file(path: Path, data: bytes) -> None:
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(str(path), flags, 0o600)
+    try:
+        view = memoryview(data)
+        written = 0
+        while written < len(view):
+            n = os.write(fd, view[written:])
+            if n <= 0:
+                raise OSError("short write")
+            written += n
+        os.fsync(fd)
+        os.fchmod(fd, 0o440)
+    finally:
+        os.close(fd)
+
+
+def _read_regular_result_file(path: Path, *, max_bytes: int) -> bytes:
+    if path.is_symlink():
+        raise ProductionAnalysisError("ADAPTER_RESULT_SYMLINK_REJECTED", "Result file must not be a symlink")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(str(path), flags)
+    except OSError as exc:
+        raise ProductionAnalysisError("ADAPTER_RESULT_MISSING", f"Cannot open /out/result.json: {type(exc).__name__}") from exc
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+            raise ProductionAnalysisError("ADAPTER_RESULT_NOT_REGULAR", "/out/result.json must be a private regular file")
+        if st.st_size < 1 or st.st_size > max_bytes:
+            raise ProductionAnalysisError(
+                "ADAPTER_RESULT_SIZE_OUT_OF_RANGE",
+                f"/out/result.json size {st.st_size} out of bounds (1..{max_bytes})",
+            )
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                raise ProductionAnalysisError("ADAPTER_RESULT_SIZE_OUT_OF_RANGE", "/out/result.json exceeded size limit")
+            chunks.append(chunk)
+        return b"".join(chunks)
+    finally:
+        os.close(fd)
+
+
+def _inspect_out_directory(out_dir: Path) -> tuple[str, ...]:
+    """Return unexpected entries in /out; only result.json and empty home/ tmp/ dirs are allowed."""
+    if out_dir.is_symlink() or not out_dir.is_dir():
+        raise ProductionAnalysisError("ADAPTER_OUT_DIR_INVALID", "/out directory is missing or symlinked")
+    unexpected: list[str] = []
+    for entry in sorted(out_dir.iterdir(), key=lambda p: p.name):
+        if entry.is_symlink():
+            unexpected.append(f"symlink:{entry.name}")
+            continue
+        if entry.name == "result.json":
+            if not entry.is_file():
+                unexpected.append(f"nonfile:{entry.name}")
+            continue
+        if entry.name in {"home", "tmp"} and entry.is_dir():
+            for dirpath, dirnames, filenames in os.walk(entry, followlinks=False):
+                dp = Path(dirpath)
+                rel_dir = dp.relative_to(out_dir)
+                for dname in dirnames:
+                    unexpected.append(str((rel_dir / dname).as_posix()) + "/")
+                for fname in filenames:
+                    unexpected.append(str((rel_dir / fname).as_posix()))
+            continue
+        unexpected.append(entry.name)
+    return tuple(sorted(unexpected))
+
+
+def _safe_rmtree(path: Path) -> None:
+    if path.is_symlink():
+        path.unlink()
+        return
+    if not path.exists():
+        return
+    for dirpath, dirnames, filenames in os.walk(path, topdown=False, followlinks=False):
+        dp = Path(dirpath)
+        for fname in filenames:
+            fp = dp / fname
+            if not fp.is_symlink():
+                try:
+                    os.chmod(fp, 0o600)
+                except OSError:
+                    pass
+        for dname in dirnames:
+            sub = dp / dname
+            if not sub.is_symlink():
+                try:
+                    os.chmod(sub, 0o700)
+                except OSError:
+                    pass
+    try:
+        os.chmod(path, 0o700)
+    except OSError:
+        pass
+    shutil.rmtree(path)
+
+
+class ProductionModeBAdapter:
+    """Single-task Mode B production adapter binding input staging, UDS proxy, validation, and cleanup."""
+
+    def __init__(
+        self,
+        config: ProductionAdapterConfig,
+        *,
+        credential_provider: Callable[[], str],
+        executor: SandboxExecutorFn | None = None,
+        cleanup_executor: SandboxCleanupFn | None = None,
+        peer_inspector: Callable[[socket.socket], PeerIdentity] | None = None,
+        dns_resolver: Callable[[str, int], list[str]] | None = None,
+        utc_now: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
+    ) -> None:
+        config.validate()
+        if not callable(credential_provider):
+            raise ProductionAnalysisError("PROXY_INVALID_CREDENTIAL_PROVIDER", "credential_provider must be callable")
+        self.config = config
+        self._credential_provider = credential_provider
+        self._executor = executor or default_systemd_executor
+        self._cleanup_executor = cleanup_executor or default_systemd_cleanup
+        self._peer_inspector = peer_inspector
+        self._dns_resolver = dns_resolver
+        self._utc_now = utc_now
+
+    def run_single_task(self, request: ProductionTaskRequest) -> ProductionModeBOutcome:
+        started_dt = self._utc_now()
+        started_mono = time.monotonic()
+
+        def _make_outcome(
+            *,
+            ok: bool,
+            reason_code: str,
+            input_sha256: str | None = None,
+            result_payload: dict[str, Any] | None = None,
+            result_bytes: bytes | None = None,
+            result_sha256: str | None = None,
+            stripped_tool_count: int = 0,
+            executor_exit_code: int | None = None,
+            timed_out: bool = False,
+            unexpected_out: tuple[str, ...] = (),
+            proxy_events: tuple[dict[str, Any], ...] = (),
+            cleanup_ok: bool = True,
+            cleanup_errors: tuple[str, ...] = (),
+        ) -> ProductionModeBOutcome:
+            finished_dt = self._utc_now()
+            audit = ProductionTaskAuditRecord(
+                ok=ok,
+                reason_code=reason_code,
+                run_id=str(request.run_id),
+                kind=str(request.kind),
+                provider_protocol=self.config.upstream.provider_protocol,
+                model_id=str(request.model_id),
+                input_sha256=input_sha256,
+                result_sha256=result_sha256,
+                result_bytes=len(result_bytes) if result_bytes is not None else 0,
+                stripped_tool_count=stripped_tool_count,
+                executor_exit_code=executor_exit_code,
+                timed_out=timed_out,
+                unexpected_out_entries=unexpected_out,
+                proxy_audit_events=proxy_events,
+                cleanup_ok=cleanup_ok,
+                cleanup_errors=cleanup_errors,
+                started_at_utc=format_utc_iso(started_dt),
+                finished_at_utc=format_utc_iso(finished_dt),
+                elapsed_sec=max(0.0, time.monotonic() - started_mono),
+            )
+            return ProductionModeBOutcome(
+                ok=ok,
+                reason_code=reason_code,
+                result_payload=result_payload,
+                result_bytes=result_bytes,
+                audit=audit,
+            )
+
+        # Gate 0: Real production entry stays default-closed unless explicitly enabled.
+        if not self.config.enabled:
+            return _make_outcome(ok=False, reason_code="PRODUCTION_ENTRY_DISABLED")
+
+        # Validate task request, Codex 0.128.0 argv, Mode B unit template, and egress safety before touching disk.
+        try:
+            validate_trial_run_id(request.run_id)
+        except Trial1b0Error as exc:
+            return _make_outcome(ok=False, reason_code=exc.code)
+        if request.kind not in ALLOWED_RESULT_KINDS:
+            return _make_outcome(ok=False, reason_code="ADAPTER_INVALID_TASK_KIND")
+        if not is_sha256_hex(request.snapshot_sha256):
+            return _make_outcome(ok=False, reason_code="ADAPTER_INVALID_SNAPSHOT_SHA256")
+        if request.model_id not in self.config.allowed_models:
+            return _make_outcome(ok=False, reason_code="ADAPTER_MODEL_NOT_ALLOWED")
+
+        try:
+            service_unit_text = render_production_mode_b_service_unit(self.config.unit_config)
+            codex_argv = build_production_codex_argv(
+                codex_bin=self.config.codex_bin,
+                schema_path=self.config.schema_path,
+                output_path=self.config.output_path,
+                model_id=request.model_id,
+            )
+            validate_production_codex_argv(
+                codex_argv,
+                expected_codex_bin=self.config.codex_bin,
+                expected_schema_path=self.config.schema_path,
+                expected_output_path=self.config.output_path,
+                real_account_labels=request.real_account_labels,
+            )
+            validate_egress_payload(
+                dict(request.input_payload),
+                context="question",
+                forbidden_literals=request.real_account_labels,
+                max_text_length=max(4096, self.config.max_input_bytes),
+                allow_newlines=True,
+            )
+            input_bytes = canonical_json_bytes(request.input_payload)
+            schema_bytes = canonical_json_bytes(ANALYSIS_RESULT_V1_SCHEMA)
+        except (ProductionAnalysisError, AnalysisExportError) as exc:
+            return _make_outcome(ok=False, reason_code=exc.code)
+
+        if len(input_bytes) > self.config.max_input_bytes:
+            return _make_outcome(ok=False, reason_code="ADAPTER_INPUT_TOO_LARGE")
+        input_sha256 = hashlib.sha256(input_bytes).hexdigest()
+
+        jobs_root = Path(self.config.jobs_dir)
+        proxy_root = Path(self.config.proxy_socket_dir)
+        job_dir = jobs_root / request.run_id
+        input_dir = job_dir / "input"
+        out_dir = job_dir / "out"
+        socket_dir = proxy_root / request.run_id
+        socket_path = socket_dir / "model.sock"
+        unit_name = f"om-analysis@{request.run_id}.service"
+
+        for check_path in (jobs_root, proxy_root, job_dir, socket_dir):
+            if check_path.is_symlink():
+                return _make_outcome(ok=False, reason_code="ADAPTER_SYMLINK_REJECTED", input_sha256=input_sha256)
+        if job_dir.exists() or socket_dir.exists():
+            return _make_outcome(ok=False, reason_code="ADAPTER_RUN_DIR_OCCUPIED", input_sha256=input_sha256)
+
+        proxy: UdsAuthProxyServer | None = None
+        ctx: SandboxExecutionContext | None = None
+        cleanup_errors: list[str] = []
+        exec_result: SandboxExecutionResult | None = None
+        staged = False
+        failure_code: str | None = None
+        unexpected_out: tuple[str, ...] = ()
+        validated_payload: dict[str, Any] | None = None
+        raw_result: bytes | None = None
+        result_sha256: str | None = None
+
+        try:
+            jobs_root.mkdir(mode=0o750, parents=True, exist_ok=True)
+            proxy_root.mkdir(mode=0o750, parents=True, exist_ok=True)
+            job_dir.mkdir(mode=0o750)
+            input_dir.mkdir(mode=0o750)
+            out_dir.mkdir(mode=0o700)
+            socket_dir.mkdir(mode=0o750)
+            staged = True
+
+            input_file = input_dir / "request.json"
+            schema_file = input_dir / "result.schema.json"
+            _write_readonly_regular_file(input_file, input_bytes)
+            _write_readonly_regular_file(schema_file, schema_bytes)
+
+            dummy_token = generate_one_time_dummy_token()
+            run_auth = ProductionProxyRunAuth(
+                run_id=request.run_id,
+                allowed_models=self.config.allowed_models,
+                dummy_client_token=dummy_token,
+                worker_uid=self.config.unit_config.uid,
+                worker_gid=self.config.unit_config.gid,
+                expected_cgroup_suffix=unit_name if self.config.verify_peer_cgroup else None,
+                upstream_model_override=self.config.upstream_model_override,
+                max_requests=self.config.max_requests,
+                max_request_bytes=self.config.max_input_bytes,
+                expected_kind=request.kind,
+                expected_scope=request.scope,
+                expected_snapshot_sha256=request.snapshot_sha256,
+                real_account_labels=request.real_account_labels,
+                enforce_result_v1_schema=True,
+                deadline_monotonic=time.monotonic() + float(self.config.unit_config.limits.runtime_max_sec),
+            )
+            proxy = UdsAuthProxyServer(
+                socket_path=socket_path,
+                run_auth=run_auth,
+                upstream=self.config.upstream,
+                credential_provider=self._credential_provider,
+                peer_inspector=self._peer_inspector,
+                require_linux_peer_check=self.config.require_linux_peer_check,
+                dns_resolver=self._dns_resolver,
+            )
+            proxy.start()
+
+            ctx = SandboxExecutionContext(
+                run_id=request.run_id,
+                unit_name=unit_name,
+                input_file=input_file,
+                schema_file=schema_file,
+                out_dir=out_dir,
+                result_file=out_dir / "result.json",
+                socket_path=socket_path,
+                dummy_client_token=dummy_token,
+                codex_argv=codex_argv,
+                service_unit_text=service_unit_text,
+                timeout_sec=float(self.config.wall_timeout_sec),
+            )
+
+            try:
+                exec_result = self._executor(ctx)
+            except Exception:
+                proxy.revoke()
+                exec_result = SandboxExecutionResult(exit_code=None, timed_out=False, error_code="ADAPTER_EXECUTOR_EXCEPTION")
+                failure_code = "ADAPTER_EXECUTOR_EXCEPTION"
+
+            if exec_result is not None and (exec_result.timed_out or exec_result.error_code or exec_result.exit_code != 0):
+                proxy.revoke()
+                if exec_result.timed_out:
+                    failure_code = "ADAPTER_SANDBOX_TIMEOUT"
+                elif exec_result.error_code:
+                    failure_code = exec_result.error_code
+                else:
+                    failure_code = "ADAPTER_SANDBOX_NONZERO_EXIT"
+            elif failure_code is None:
+                # Stop accepting further proxy requests before inspecting /out/result.json.
+                proxy.revoke()
+                unexpected_out = _inspect_out_directory(out_dir)
+                if unexpected_out:
+                    failure_code = "ADAPTER_UNEXPECTED_OUT_FILES"
+                else:
+                    raw_result = _read_regular_result_file(out_dir / "result.json", max_bytes=self.config.max_result_bytes)
+                    result_sha256 = hashlib.sha256(raw_result).hexdigest()
+                    try:
+                        validated_payload = parse_and_validate_result_v1_bytes(
+                            raw_result,
+                            max_bytes=self.config.max_result_bytes,
+                            expected_run_id=request.run_id,
+                            expected_kind=request.kind,
+                            expected_scope=request.scope,
+                            expected_snapshot_sha256=request.snapshot_sha256,
+                            real_account_labels=request.real_account_labels,
+                        )
+                    except Trial1b0Error as exc:
+                        failure_code = exc.code
+                    else:
+                        allowed_events = [ev for ev in proxy.audit_events if ev.outcome == "allowed"]
+                        if (
+                            len(allowed_events) != 1
+                            or allowed_events[0].result_sha256 != result_sha256
+                        ):
+                            failure_code = "ADAPTER_UNVERIFIED_PROXY_EXCHANGE"
+                            validated_payload = None
+                            raw_result = None
+        except ProductionAnalysisError as exc:
+            failure_code = exc.code
+        except OSError as exc:
+            failure_code = f"ADAPTER_IO_ERROR:{type(exc).__name__}"
+        finally:
+            if proxy is not None:
+                try:
+                    proxy.stop()
+                except Exception as exc:
+                    cleanup_errors.append(f"proxy_stop:{type(exc).__name__}")
+            if ctx is not None and (
+                failure_code is not None
+                or (exec_result is not None and (exec_result.timed_out or exec_result.exit_code != 0))
+            ):
+                try:
+                    self._cleanup_executor(ctx)
+                except Exception as exc:
+                    cleanup_errors.append(f"executor_cleanup:{type(exc).__name__}")
+            if staged and self.config.cleanup_on_finish:
+                for path_to_clean in (socket_dir, job_dir):
+                    try:
+                        _safe_rmtree(path_to_clean)
+                    except Exception as exc:
+                        cleanup_errors.append(f"rmtree:{path_to_clean.name}:{type(exc).__name__}")
+
+        proxy_events_tuple = tuple(ev.to_dict() for ev in (proxy.audit_events if proxy is not None else ()))
+        stripped_total = sum(ev.stripped_tool_count for ev in (proxy.audit_events if proxy is not None else ()))
+        cleanup_ok = len(cleanup_errors) == 0
+
+        if failure_code is not None:
+            return _make_outcome(
+                ok=False,
+                reason_code=failure_code,
+                input_sha256=input_sha256,
+                result_sha256=result_sha256,
+                stripped_tool_count=stripped_total,
+                executor_exit_code=exec_result.exit_code if exec_result else None,
+                timed_out=bool(exec_result.timed_out) if exec_result else False,
+                unexpected_out=unexpected_out,
+                proxy_events=proxy_events_tuple,
+                cleanup_ok=cleanup_ok,
+                cleanup_errors=tuple(cleanup_errors),
+            )
+
+        if not cleanup_ok:
+            return _make_outcome(
+                ok=False,
+                reason_code="ADAPTER_CLEANUP_FAILED",
+                input_sha256=input_sha256,
+                result_sha256=result_sha256,
+                stripped_tool_count=stripped_total,
+                executor_exit_code=exec_result.exit_code if exec_result else None,
+                timed_out=False,
+                unexpected_out=unexpected_out,
+                proxy_events=proxy_events_tuple,
+                cleanup_ok=False,
+                cleanup_errors=tuple(cleanup_errors),
+            )
+
+        return _make_outcome(
+            ok=True,
+            reason_code="OK",
+            input_sha256=input_sha256,
+            result_payload=validated_payload,
+            result_bytes=raw_result,
+            result_sha256=result_sha256,
+            stripped_tool_count=stripped_total,
+            executor_exit_code=exec_result.exit_code if exec_result else 0,
+            timed_out=False,
+            unexpected_out=(),
+            proxy_events=proxy_events_tuple,
+            cleanup_ok=True,
+            cleanup_errors=(),
+        )
+
+
+__all__ = [
+    "PRODUCTION_ENTRY_ENABLED_DEFAULT",
+    "ProductionAdapterConfig",
+    "ProductionModeBAdapter",
+    "ProductionModeBOutcome",
+    "ProductionTaskAuditRecord",
+    "ProductionTaskRequest",
+    "SandboxCleanupFn",
+    "SandboxExecutionContext",
+    "SandboxExecutionResult",
+    "SandboxExecutorFn",
+    "TaskKind",
+    "build_systemctl_cleanup_argvs",
+    "build_systemctl_start_argv",
+    "default_systemd_cleanup",
+    "default_systemd_executor",
+]
