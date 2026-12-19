@@ -87,30 +87,13 @@ def handle_model_operation(
     store: InboundOperationStore,
     deps: ModelOperationDeps | None = None,
 ) -> dict[str, Any]:
-    if intent.intent_name in LIST_INTENTS:
-        return _list_models(request, deps=deps or _default_model_operation_deps())
-    policy = enforce_model_write_allowed(channel=request.channel, sender_id=request.sender_id)
-    if intent.intent_name in PREVIEW_INTENTS:
-        resolved_deps = deps or _default_model_operation_deps()
-        payload = _build_model_payload(intent.intent_name, dict(intent.arguments), request=request, deps=resolved_deps)
-        return _preview_and_save(
-            payload,
-            request=request,
-            command_id=command_id,
-            store=store,
-            ttl_seconds=policy.confirm_ttl_seconds,
-            deps=resolved_deps,
-        )
-    if intent.intent_name == "model_confirm":
-        return _confirm_operation(
-            operation_id=_optional_text(intent.arguments.get("operation_id")),
-            request=request,
-            store=store,
-            deps=deps or _default_model_operation_deps(),
-        )
-    if intent.intent_name == "model_cancel":
-        return _cancel_operation(operation_id=_optional_text(intent.arguments.get("operation_id")), request=request, store=store)
-    raise AgentToolError(code="INPUT_ERROR", message=f"unsupported Bot model operation intent: {intent.intent_name}")
+    del request, command_id, store, deps
+    raise AgentToolError(
+        code="UNSUPPORTED_OPERATION",
+        message="/model 及模型切换确认入口已退役，历史预览只读，禁止写入模型配置。",
+        hint="使用 /help 查看支持的命令。",
+        details={"intent_name": intent.intent_name, "retired": True},
+    )
 
 
 def _list_models(request: BotInboundRequest, *, deps: ModelOperationDeps) -> dict[str, Any]:

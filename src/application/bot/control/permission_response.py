@@ -67,17 +67,6 @@ _FAMILIES: tuple[_PermissionFamily, ...] = (
         not_found_message="找不到待确认的升级操作。",
     ),
     _PermissionFamily(
-        key="model",
-        operation_types=frozenset({"model_use"}),
-        confirm_intent="model_confirm",
-        cancel_intent="model_cancel",
-        subject="模型切换",
-        aliases=frozenset({"模型", "model", "models"}),
-        retry_hint="请先使用 /model use <name> 生成预览，或使用 /pending 查看待确认操作。",
-        wrong_family_message="这不是模型切换操作，不能用确认模型/取消模型处理。",
-        not_found_message="找不到待确认的模型切换操作。",
-    ),
-    _PermissionFamily(
         key="monitor-run",
         operation_types=frozenset({"monitor_run_now"}),
         confirm_intent="monitor_run_confirm",
@@ -110,6 +99,13 @@ def parse_permission_response(
     if resolved_family is None and operation_id:
         operation = store.get(operation_id) or {}
         operation_type = str(operation.get("operation_type") or "").strip()
+        if operation_type.startswith("model_"):
+            raise AgentToolError(
+                code="UNSUPPORTED_OPERATION",
+                message="模型切换确认入口已退役，历史模型切换预览只读，禁止写入模型配置。",
+                hint="使用 /help 查看支持的命令。",
+                details={"operation_id": operation_id, "operation_type": operation_type, "retired": True},
+            )
         resolved_family = _FAMILY_BY_OPERATION_TYPE.get(operation_type)
         if resolved_family is None:
             raise AgentToolError(
@@ -155,6 +151,14 @@ def _parse_permission_text(text: str) -> tuple[str, _PermissionFamily | None, st
     for action, cn, en in (("confirm", "确认", "confirm"), ("cancel", "取消", "cancel")):
         if compact in {cn, f"{cn}执行"} or spaced == en:
             return action, None, operation_id
+        for retired_alias in ("模型", "model", "models"):
+            if compact == f"{cn}{retired_alias}" or spaced == f"{en} {retired_alias}":
+                raise AgentToolError(
+                    code="UNSUPPORTED_OPERATION",
+                    message="模型切换确认入口已退役，历史模型切换预览只读，禁止写入模型配置。",
+                    hint="使用 /help 查看支持的命令。",
+                    details={"retired": True},
+                )
         for family in _FAMILIES:
             for alias in family.aliases:
                 alias_lower = alias.lower()
@@ -169,17 +173,37 @@ def _resolve_unique_family_for_bare_response(
     request: BotInboundRequest,
     store: InboundOperationStore,
 ) -> _PermissionFamily:
-    matches: list[_PermissionFamily] = []
-    for family in _FAMILIES:
-        operations = store.list_pending_operations(
-            channel=request.channel,
-            sender_id=request.sender_id,
-            conversation_id=request.conversation_id,
-            operation_types=family.operation_types,
-            limit=2,
-        )
-        if operations:
-            matches.append(family)
+    all_pending = store.list_pending_operations(
+        channel=request.channel,
+        sender_id=request.sender_id,
+        conversation_id=request.conversation_id,
+    )
+    matched_keys: set[str] = set()
+    retired_types: set[str] = set()
+    for operation in all_pending:
+        operation_type = str(operation.get("operation_type") or "").strip()
+        family = _FAMILY_BY_OPERATION_TYPE.get(operation_type)
+        if family is not None:
+            matched_keys.add(family.key)
+        elif operation_type:
+            retired_types.add(operation_type)
+    matches = [family for family in _FAMILIES if family.key in matched_keys]
+    if retired_types:
+        if matches:
+            retired_labels = ["model"] if any(item.startswith("model_") for item in retired_types) else ["other"]
+            raise AgentToolError(
+                code="NEEDS_CLARIFICATION",
+                message=f"有多类待{_action_label(action)}操作，请说明要确认或取消哪一类。",
+                hint="请使用 /pending 查看当前待确认操作，或使用 /confirm <type> <operation_id>。",
+                details={"families": [item.key for item in matches] + retired_labels},
+            )
+        if any(item.startswith("model_") for item in retired_types):
+            raise AgentToolError(
+                code="UNSUPPORTED_OPERATION",
+                message="模型切换确认入口已退役，历史模型切换预览只读，禁止写入模型配置。",
+                hint="使用 /help 查看支持的命令。",
+                details={"retired": True, "operation_types": sorted(retired_types)},
+            )
     if len(matches) == 1:
         return matches[0]
     if len(matches) > 1:

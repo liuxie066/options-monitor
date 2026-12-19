@@ -22,8 +22,9 @@ from src.application.runtime_config_freshness import (
 
 
 class BotConfigScopeError(ValueError):
-    def __init__(self, reason: str):
+    def __init__(self, reason: str, *, temporary: bool = False):
         self.reason = reason
+        self.temporary = bool(temporary)
         super().__init__(reason)
 
 
@@ -62,8 +63,11 @@ def _resolve_trusted_config(
             if isinstance(errors, list) and errors
             else "config_unreadable"
         )
-        raise BotConfigScopeError(reason) from exc
-    except (OSError, RuntimeError, ValueError) as exc:
+        is_temp_io = isinstance(exc.__cause__, OSError) and not isinstance(exc.__cause__, FileNotFoundError)
+        raise BotConfigScopeError(reason, temporary=is_temp_io and reason == "config_unreadable") from exc
+    except OSError as exc:
+        raise BotConfigScopeError("config_unreadable", temporary=not isinstance(exc, FileNotFoundError)) from exc
+    except (RuntimeError, ValueError) as exc:
         raise BotConfigScopeError("config_unreadable") from exc
 
     canonical_path = str(resolved.resolve())
@@ -82,9 +86,17 @@ def _resolve_trusted_config(
             runtime_config_path=resolved,
         )
     except RuntimeConfigFreshnessError as exc:
+        errors = exc.result.get("errors") if isinstance(getattr(exc, "result", None), dict) else None
+        is_temp_io = (
+            isinstance(errors, list)
+            and bool(errors)
+            and all(isinstance(item, dict) and bool(item.get("temporary_io_error")) for item in errors)
+        )
+        if is_temp_io:
+            raise BotConfigScopeError("config_unreadable", temporary=True) from exc
         raise BotConfigScopeError("config_stale") from exc
     except OSError as exc:
-        raise BotConfigScopeError("config_unreadable") from exc
+        raise BotConfigScopeError("config_unreadable", temporary=not isinstance(exc, FileNotFoundError)) from exc
 
     if key:
         return actual_market, canonical_path, f"key:{key}", cfg
@@ -108,7 +120,37 @@ def resolve_replay_authorization(request: Any) -> dict[str, Any]:
         "message_id": request.message_id, "config_key": request.config_key,
         "config_path": request.config_path, "bot_config_path": request.bot_config_path,
     }
-    identity["transport_identity"] = (request.reply_context or {}).get("reply_sender_identity")
+    reply_ctx = request.reply_context if isinstance(request.reply_context, dict) else {}
+    identity["transport_identity"] = reply_ctx.get("reply_sender_identity")
+    wechat_binding_suffix = ""
+    if identity["channel"] == "wechat":
+        snapshot_checked = bool(reply_ctx.get("binding_snapshot_checked"))
+        expected_bg = str(reply_ctx.get("binding_generation") or "").strip() or None
+        state_dir_raw = str(reply_ctx.get("state_dir") or reply_ctx.get("reply_sender_identity") or "").strip()
+        if state_dir_raw and (Path(state_dir_raw).is_absolute() or Path(state_dir_raw).is_dir()):
+            from src.application.channels.wechat_clawbot.state_store import WechatClawbotStateStore
+
+            req_group_id = str(reply_ctx.get("group_id") or "").strip() or None
+            req_chat_key = str(reply_ctx.get("chat_key") or "").strip() or None
+            if req_chat_key is None:
+                conv_id = str(request.conversation_id or "").strip()
+                if conv_id.startswith("wechat:") and len(conv_id) > len("wechat:"):
+                    req_chat_key = conv_id[len("wechat:"):].strip() or None
+            req_chat_kind = getattr(request, "chat_kind", "unknown")
+            require_group = req_chat_kind == "group" or bool(req_group_id)
+            binding_gen = WechatClawbotStateStore(Path(state_dir_raw)).resolve_binding_generation(
+                sender_id=str(request.sender_id or ""),
+                group_id=req_group_id,
+                chat_key=req_chat_key,
+                require_group=require_group,
+                propagate_io_error=True,
+            )
+            if (expected_bg is not None or snapshot_checked) and binding_gen != expected_bg:
+                raise BotConfigScopeError("wechat_binding_changed")
+            identity["binding_generation"] = binding_gen
+            wechat_binding_suffix = f"|bg:{binding_gen or 'unbound'}"
+        elif expected_bg is not None or snapshot_checked:
+            raise BotConfigScopeError("wechat_binding_changed")
     if not (request.config_key or request.config_path):
         if request.channel != "local":
             raise BotConfigScopeError("channel_identity_or_scope_invalid")
@@ -127,7 +169,7 @@ def resolve_replay_authorization(request: Any) -> dict[str, Any]:
                 configs[secondary] = {**secondary_cfg, "config_source_path": secondary_path}
         digest = hashlib.sha256(json.dumps(configs, sort_keys=True, ensure_ascii=False,
                                           allow_nan=False).encode()).hexdigest()
-        authority = f"{authority}|{path}|{digest}|{generation}"
+        authority = f"{authority}|{path}|{digest}|{generation}{wechat_binding_suffix}"
     identity["scope"] = derive_session_id(identity["channel"], identity["sender_id"],
                                          identity["conversation_id"], authority)
     return identity

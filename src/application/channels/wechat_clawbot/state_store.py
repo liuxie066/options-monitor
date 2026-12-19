@@ -1,21 +1,48 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import html
 import json
 import mimetypes
 import os
 import stat
+import threading
+import weakref
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any, Callable, Iterator, TypeVar
 
 from src.infrastructure.private_storage import (
     atomic_write_private_bytes,
     atomic_write_private_text,
     ensure_private_directory,
+    exclusive_private_file_lock,
     private_path,
 )
+
+_T = TypeVar("_T")
+
+
+class _BindingsLockBox:
+    __slots__ = ("lock", "__weakref__")
+
+    def __init__(self) -> None:
+        self.lock = threading.RLock()
+
+
+_BINDINGS_LOCKS_GUARD = threading.Lock()
+_BINDINGS_LOCKS: weakref.WeakValueDictionary[str, _BindingsLockBox] = weakref.WeakValueDictionary()
+
+
+def _bindings_lock_box(state_dir: Path) -> _BindingsLockBox:
+    key = str(state_dir.resolve())
+    with _BINDINGS_LOCKS_GUARD:
+        box = _BINDINGS_LOCKS.get(key)
+        if box is None:
+            box = _BindingsLockBox()
+            _BINDINGS_LOCKS[key] = box
+        return box
 
 
 class WechatClawbotStateStore:
@@ -25,6 +52,7 @@ class WechatClawbotStateStore:
         self.state_path = self.state_dir / "state.json"
         self.pending_login_path = self.state_dir / "pending_login.json"
         self.bindings_path = self.state_dir / "bindings.json"
+        self.bindings_lock_path = self.state_dir / ".bindings.lock"
         self.outbound_receipts_path = self.state_dir / "outbound_receipts.json"
 
     @contextmanager
@@ -67,8 +95,55 @@ class WechatClawbotStateStore:
     def load_bindings(self, default: dict[str, Any] | None = None) -> dict[str, Any]:
         return self._read_json_object(self.bindings_path, default=default)
 
+    @contextmanager
+    def _bindings_write_lock(self) -> Iterator[None]:
+        box = _bindings_lock_box(self.state_dir)
+        with box.lock, exclusive_private_file_lock(self.bindings_lock_path):
+            yield
+
     def save_bindings(self, payload: dict[str, Any]) -> None:
-        self._write_json_object(self.bindings_path, payload)
+        with self._bindings_write_lock():
+            self._write_json_object(self.bindings_path, payload)
+
+    def mutate_bindings(
+        self,
+        mutator: Callable[[dict[str, Any]], tuple[dict[str, Any] | None, _T]],
+        *,
+        create_if_missing: bool = True,
+    ) -> _T:
+        """Linearize bindings.json read-modify-write under per-directory thread and file locks."""
+        box = _bindings_lock_box(self.state_dir)
+        with box.lock:
+            if not create_if_missing:
+                try:
+                    os.lstat(self.bindings_path)
+                except FileNotFoundError:
+                    next_payload, result = mutator({"bindings": {}})
+                    if next_payload is None:
+                        return result
+                    raise ValueError(
+                        f"{self.bindings_path.name} does not exist and create_if_missing=False"
+                    )
+                except OSError as exc:
+                    raise ValueError(f"failed to read {self.bindings_path.name}: {exc}") from exc
+            with exclusive_private_file_lock(self.bindings_lock_path):
+                if not create_if_missing:
+                    try:
+                        os.lstat(self.bindings_path)
+                    except FileNotFoundError:
+                        next_payload, result = mutator({"bindings": {}})
+                        if next_payload is None:
+                            return result
+                        raise ValueError(
+                            f"{self.bindings_path.name} does not exist and create_if_missing=False"
+                        )
+                    except OSError as exc:
+                        raise ValueError(f"failed to read {self.bindings_path.name}: {exc}") from exc
+                current_payload = self.load_bindings(default={"bindings": {}})
+                next_payload, result = mutator(current_payload)
+                if next_payload is not None:
+                    self._write_json_object(self.bindings_path, next_payload)
+                return result
 
     def load_outbound_receipts(self, default: dict[str, Any] | None = None) -> dict[str, Any]:
         return self._read_json_object(self.outbound_receipts_path, default=default)
@@ -123,6 +198,136 @@ class WechatClawbotStateStore:
                 continue
             out[str(name)] = {k: v for k, v in value.items() if k != "context_token"}
         return out
+
+    def match_binding_in_payload(
+        self,
+        bindings_payload: dict[str, Any] | None,
+        *,
+        sender_id: str,
+        group_id: str | None = None,
+        chat_key: str | None = None,
+        require_private: bool = False,
+        require_group: bool = False,
+    ) -> tuple[str, dict[str, Any]] | None:
+        normalized_sender = str(sender_id or "").strip()
+        if not normalized_sender:
+            return None
+        req_group_id = str(group_id or "").strip()
+        req_chat_key = str(chat_key or "").strip()
+        if require_private and (req_group_id or require_group):
+            return None
+        bindings = (
+            bindings_payload.get("bindings")
+            if isinstance(bindings_payload, dict) and isinstance(bindings_payload.get("bindings"), dict)
+            else {}
+        )
+        for name, raw_binding in bindings.items():
+            if not isinstance(raw_binding, dict):
+                continue
+            if str(raw_binding.get("to_user_id") or "").strip() != normalized_sender:
+                continue
+            if not str(raw_binding.get("context_token") or "").strip():
+                continue
+            binding_group_id = str(raw_binding.get("group_id") or "").strip()
+            if require_private and binding_group_id:
+                continue
+            if require_group and not binding_group_id:
+                continue
+            if req_group_id:
+                if binding_group_id != req_group_id:
+                    continue
+            elif not require_group and binding_group_id:
+                continue
+            binding_chat_key = str(
+                raw_binding.get("chat_key") or binding_group_id or raw_binding.get("to_user_id") or ""
+            ).strip()
+            if req_chat_key and binding_chat_key and binding_chat_key != req_chat_key:
+                continue
+            return str(name), raw_binding
+        return None
+
+    def match_binding(
+        self,
+        *,
+        sender_id: str,
+        group_id: str | None = None,
+        chat_key: str | None = None,
+        require_private: bool = False,
+        require_group: bool = False,
+        propagate_io_error: bool = False,
+    ) -> tuple[str, dict[str, Any]] | None:
+        normalized_sender = str(sender_id or "").strip()
+        if not normalized_sender:
+            return None
+        req_group_id = str(group_id or "").strip()
+        if require_private and (req_group_id or require_group):
+            return None
+        try:
+            bindings_payload = self.load_bindings(default={"bindings": {}})
+        except OSError:
+            if propagate_io_error:
+                raise
+            return None
+        except ValueError as exc:
+            if propagate_io_error and isinstance(exc.__cause__, OSError) and not isinstance(exc.__cause__, FileNotFoundError):
+                raise exc.__cause__ from exc
+            return None
+        except Exception:
+            return None
+        return self.match_binding_in_payload(
+            bindings_payload,
+            sender_id=normalized_sender,
+            group_id=group_id,
+            chat_key=chat_key,
+            require_private=require_private,
+            require_group=require_group,
+        )
+
+    def binding_generation_for_match(self, name: str, raw_binding: dict[str, Any]) -> str:
+        binding_group_id = str(raw_binding.get("group_id") or "").strip()
+        to_user_id = str(raw_binding.get("to_user_id") or "").strip()
+        effective_chat_key = str(raw_binding.get("chat_key") or binding_group_id or to_user_id).strip()
+        explicit_gen = str(raw_binding.get("binding_generation") or "").strip()
+        if "bound_at_utc" in raw_binding:
+            bound_anchor = str(raw_binding.get("bound_at_utc") or "").strip()
+        else:
+            bound_anchor = str(raw_binding.get("updated_at_utc") or "").strip()
+        proof = [
+            str(self.state_dir.resolve()),
+            str(name),
+            to_user_id,
+            binding_group_id,
+            effective_chat_key,
+            explicit_gen,
+            bound_anchor,
+        ]
+        digest = hashlib.sha256(
+            json.dumps(proof, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        ).hexdigest()
+        return f"bg:{digest}"
+
+    def resolve_binding_generation(
+        self,
+        *,
+        sender_id: str,
+        group_id: str | None = None,
+        chat_key: str | None = None,
+        require_private: bool = False,
+        require_group: bool = False,
+        propagate_io_error: bool = True,
+    ) -> str | None:
+        matched = self.match_binding(
+            sender_id=sender_id,
+            group_id=group_id,
+            chat_key=chat_key,
+            require_private=require_private,
+            require_group=require_group,
+            propagate_io_error=propagate_io_error,
+        )
+        if matched is None:
+            return None
+        name, raw_binding = matched
+        return self.binding_generation_for_match(name, raw_binding)
 
     def _read_json_object(self, path: Path, *, default: dict[str, Any] | None = None) -> dict[str, Any]:
         try:

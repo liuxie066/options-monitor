@@ -136,9 +136,11 @@ def check_bot_llm(
             "configured_enabled": bool(runtime_settings.enabled),
             "bot_enabled": bool(runtime_settings.enabled),
             "readiness_scope": "configuration",
+            "legacy_diagnostic": True,
             "activity_observed": None,
             "live_requested": bool(live),
             "live_checked": False,
+            "live_disabled": True,
             "error_count": sum(1 for item in checks if item.get("status") == "error"),
             "warning_count": sum(1 for item in checks if item.get("status") == "warn"),
         },
@@ -342,15 +344,23 @@ def _provider_api_kind(settings: BotLlmSettings) -> str:
 
 
 def _resolve_legacy_chat_completions_url(base_url: str) -> str:
-    from src.infrastructure.openai_chat_completions import resolve_chat_completions_url
+    try:
+        from src.infrastructure.openai_chat_completions import resolve_chat_completions_url
 
-    return resolve_chat_completions_url(base_url)
+        return resolve_chat_completions_url(base_url)
+    except ImportError:
+        base = (base_url or "").strip().rstrip("/") or "https://api.deepseek.com"
+        return base if base.endswith("/chat/completions") else f"{base}/chat/completions"
 
 
 def _resolve_legacy_responses_url(base_url: str) -> str:
-    from src.infrastructure.openai_responses import resolve_responses_url
+    try:
+        from src.infrastructure.openai_responses import resolve_responses_url
 
-    return resolve_responses_url(base_url)
+        return resolve_responses_url(base_url)
+    except ImportError:
+        base = (base_url or "").strip().rstrip("/") or "https://api.openai.com/v1"
+        return base if base.endswith("/responses") else f"{base}/responses"
 
 
 def _provider_endpoint_url(settings: BotLlmSettings) -> str:
@@ -372,11 +382,12 @@ def _live_probe_check(
     return {
         "name": "live_probe",
         "status": "skipped",
-        "message": "provider diagnostics are configuration-only; use Bot execution for an end-to-end model probe",
+        "message": "legacy model live probe is disabled; diagnostics are read-only and configuration-only",
         "value": {
             "live_requested": bool(live),
             "probe_count": 0,
-            "bot_runtime": True,
+            "bot_runtime": False,
+            "live_disabled": True,
         },
     }
 

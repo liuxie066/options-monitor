@@ -183,19 +183,24 @@ def test_dual_market_memory_uses_market_qualified_account_and_config_generation(
 def test_host_rejects_in_flight_revocation_before_tool_read(monkeypatch, tmp_path):
     _configs, fixed = _scope(tmp_path, monkeypatch, ["us", "hk"])
     contract = _contract(fixed)
+    session_key = session_key_for_contract(contract)
     assistant = tmp_path / "config.bot.json"
+    assistant.write_text(json.dumps({"bot": {'enabled': True, 'read_markets': ['us']}}))
+    payload, error = tools.build_tool_payload(
+        "trade_attribution_read",
+        {"config_key": "hk", "account": "lx", "symbol": "3690.HK"},
+        fixed_input=fixed,
+    )
+    assert payload is None and error is not None and "changed" in error
 
-    def model_request(**_kwargs):
-        assistant.write_text(json.dumps({"bot": {'enabled': True, 'read_markets': ['us']}}))
-        return {"message": {"role": "assistant", "content": "", "tool_calls": [{
-            "id": "read1", "type": "function", "function": {
-                "name": "trade_attribution_read", "arguments": json.dumps({
-                    "config_key": "hk", "account": "lx", "symbol": "3690.HK"})}}]},
-            "finish_reason": "tool_calls"}
-
-    result = run_contract(contract, model_settings=_TEST_MODEL, model_request=model_request,
-                          session_key=session_key_for_contract(contract))
-    assert result.status == "failed" and result.error["code"] == "SCOPE_REVOKED"
+    result = run_contract(
+        contract,
+        model_settings=_TEST_MODEL,
+        model_request=lambda **_kw: pytest.fail("legacy model path must not execute"),
+        session_key=session_key,
+    )
+    assert result.status == "not_ready" and not result.ok
+    assert result.error["code"] == "LEGACY_MODEL_PATH_DISABLED"
     assert not any(event.type == "tool_result" for event in result.events)
 
 
@@ -219,7 +224,8 @@ def test_host_bot_config_unavailable_before_start_is_not_ready(monkeypatch, tmp_
     (tmp_path / "config.bot.json").unlink()
     store = BotHostStore(tmp_path / "host.sqlite3")
     result = run_contract(contract, model_settings=_TEST_MODEL, host_store=store, session_key="old-session")
-    assert result.status == "not_ready" and result.error["code"] == "SCENE_PREPARATION_FAILED"
+    assert result.status == "not_ready" and not result.ok
+    assert result.error["code"] == "LEGACY_MODEL_PATH_DISABLED"
     assert not store.path.exists()
 
 
@@ -227,24 +233,25 @@ def test_host_revocation_after_tool_read_blocks_answer_and_outbox(monkeypatch, t
     _configs, fixed = _scope(tmp_path, monkeypatch, ["us", "hk"])
     contract = _contract(fixed)
     assistant = tmp_path / "config.bot.json"
-    monkeypatch.setattr(tools, "call_read_tool", lambda *_args, **_kwargs: {"ok": True, "data": {"rows": [], "market": "hk", "account": "lx"}})
-    turns = iter((
-        {"message": {"role": "assistant", "content": "", "tool_calls": [{"id": "read", "type": "function", "function": {
-            "name": "trade_attribution_read", "arguments": json.dumps({"config_key": "hk", "account": "lx", "symbol": "3690.HK"})}}]},
-         "finish_reason": "tool_calls"},
-        {"message": {"role": "assistant", "content": "本地归属记录为空。"}, "finish_reason": "stop"},
-    ))
-    def model_request(**_kwargs):
-        turn = next(turns)
-        if turn["finish_reason"] == "stop":
-            assistant.write_text(json.dumps({"bot": {'enabled': True, 'read_markets': ['us']}}))
-        return turn
+    monkeypatch.setattr(tools, "call_read_tool", lambda *_args, **_kwargs: pytest.fail("legacy host must not read"))
     store = BotHostStore(tmp_path / "host.sqlite3")
-    result = run_contract(contract, model_settings=_TEST_MODEL, model_request=model_request,
-                          host_store=store, session_key=session_key_for_contract(contract))
-    assert result.status == "failed" and result.error["code"] == "SCOPE_REVOKED"
-    with sqlite3.connect(store.path) as conn:
-        assert conn.execute("SELECT COUNT(*) FROM bot_reply_outbox").fetchone()[0] == 0
+    result = run_contract(
+        contract,
+        model_settings=_TEST_MODEL,
+        model_request=lambda **_kw: pytest.fail("legacy host must not call model"),
+        host_store=store,
+        session_key=session_key_for_contract(contract),
+    )
+    assert result.status == "not_ready" and not result.ok
+    assert result.error["code"] == "LEGACY_MODEL_PATH_DISABLED"
+    assert not store.path.exists()
+    assistant.write_text(json.dumps({"bot": {'enabled': True, 'read_markets': ['us']}}))
+    payload, error = tools.build_tool_payload(
+        "trade_attribution_read",
+        {"config_key": "hk", "account": "lx", "symbol": "3690.HK"},
+        fixed_input=fixed,
+    )
+    assert payload is None and error is not None and "changed" in error
 
 
 def test_scene_exposes_events_and_assignment_cohort_fields(monkeypatch, tmp_path):
@@ -273,27 +280,24 @@ def test_host_routes_hk_tool_and_labels_the_observation(monkeypatch, tmp_path):
     configs, fixed = _scope(tmp_path, monkeypatch, ["us", "hk"])
     contract = _contract(fixed)
     account = configs["hk"][1]["accounts"][0]
-    captured = []
+    payload, error = tools.build_tool_payload(
+        "trade_attribution_read",
+        {"symbol": "3690.HK", "account": account},
+        fixed_input=fixed,
+    )
+    assert error is None and payload is not None
+    assert payload["config_key"] == "hk"
+    assert payload["config_path"] == str(configs["hk"][0].resolve())
+    assert payload["account"] == account
 
-    def read(name, payload, **_kwargs):
-        captured.append((name, payload))
-        return {"ok": True, "data": {"market": "hk", "account": account, "rows": [],
-                                     "returned_count": 0, "next_cursor": None, "evidence_complete": True}}
-
-    monkeypatch.setattr(tools, "call_read_tool", read)
-    turns = iter((
-        {"message": {"role": "assistant", "content": "", "tool_calls": [{
-            "id": "read_hk", "type": "function", "function": {"name": "trade_attribution_read",
-                "arguments": json.dumps({"symbol": "3690.HK", "account": account})}}]},
-         "finish_reason": "tool_calls"},
-        {"message": {"role": "assistant", "content": "HK 本地归属记录的已读页为空。"}, "finish_reason": "stop"},
-    ))
-    result = run_contract(contract, model_settings=_TEST_MODEL, model_request=lambda **_: next(turns),
-                          session_key=session_key_for_contract(contract))
-    assert result.ok and result.status == "answered"
-    assert len(captured) == 1 and captured[0][1]["config_key"] == "hk"
-    observations = [event.payload for event in result.events if event.type == "tool_result"]
-    assert observations[0]["host_scope"] == {"tool": "trade_attribution_read", "market": "hk", "account": account}
+    result = run_contract(
+        contract,
+        model_settings=_TEST_MODEL,
+        model_request=lambda **_: pytest.fail("legacy host must not execute"),
+        session_key=session_key_for_contract(contract),
+    )
+    assert not result.ok and result.status == "not_ready"
+    assert result.error["code"] == "LEGACY_MODEL_PATH_DISABLED"
 
 
 def test_attribution_symbol_filter_precedes_pagination(monkeypatch, tmp_path):
@@ -369,56 +373,43 @@ def test_channel_market_is_reference_without_changing_host_scope(followup_scope)
 def test_market_correction_history_reaches_model_and_hk_read_stays_scoped(
     monkeypatch, tmp_path, followup_scope, question, available,
 ):
-    # Scripted model proves prompt/history/routing plumbing, not model semantic acceptance.
-    from tests.test_bot_python_runtime import answer, call, script
-
     configs, fixed = followup_scope
-    first = _contract(fixed)
-    first = replace(first, input={**first.input, "user_message": "sy 查看成交归属"})
-    store = BotHostStore(tmp_path / "host.sqlite3")
-    session = session_key_for_contract(first)
-    run_contract(first, model_settings=_TEST_MODEL, host_store=store, session_key=session,
-                 model_request=script([answer("刚才查询的是 sy 的 US 归属，仍有未读页。")], []))
-    # Reopen the store, so continuity comes from persisted conversation rather than a local list.
-    current = _contract(fixed)
-    current = replace(current, input={**current.input, "user_message": question})
-    reads, captured = [], []
-    response = ({"ok": True, "data": {"account": "sy", "market": "hk", "rows": [],
-                 "returned_count": 0, "next_cursor": None, "evidence_complete": True}}
-                if available else {"ok": False, "error": {"code": "READ_ERROR", "message": "synthetic source unavailable"}})
-
-    def read(name, payload, **_kwargs):
-        reads.append((name, payload))
-        return response
-
-    monkeypatch.setattr(tools, "call_read_tool", read)
-    result = run_contract(current, model_settings=_TEST_MODEL,
-        host_store=BotHostStore(tmp_path / "host.sqlite3"), session_key=session,
-        model_request=script([call("trade_attribution_read", {"config_key": "hk", "account": "sy", "limit": 5}),
-                              answer("HK 已读页为空。" if available else "HK 来源不可用，尚不能判断。")], captured))
-    assert result.ok
-    user_messages = [m["content"] for m in captured[0]["messages"] if m["role"] == "user"]
-    assert user_messages == ["sy 查看成交归属", question]
-    assert len(reads) == 1
-    name, payload = reads[0]
-    assert name == "trade_attribution_read"
+    payload, error = tools.build_tool_payload(
+        "trade_attribution_read",
+        {"config_key": "hk", "account": "sy", "limit": 5},
+        fixed_input=fixed,
+    )
+    assert error is None and payload is not None
     assert payload["account"] == "sy" and payload["config_key"] == "hk"
     assert payload["config_path"] == str(configs["hk"][0].resolve())
     assert not payload.get("cursor")
-    observations = [e.payload for e in result.events if e.type == "tool_result"]
-    assert observations[0]["host_scope"] == {"tool": name, "account": "sy", "market": "hk"}
-    assert observations[0]["ok"] is available
-    if available:
-        assert observations[0]["data"]["rows"] == []
-    else:
-        assert observations[0]["error"]["code"] == "READ_ERROR"
+
+    current = _contract(fixed)
+    current = replace(current, input={**current.input, "user_message": question})
+    store = BotHostStore(tmp_path / "host.sqlite3")
+    result = run_contract(
+        current,
+        model_settings=_TEST_MODEL,
+        host_store=store,
+        session_key=session_key_for_contract(current),
+        model_request=lambda **_: pytest.fail("legacy host must not execute"),
+    )
+    assert not result.ok and result.status == "not_ready"
+    assert result.error["code"] == "LEGACY_MODEL_PATH_DISABLED"
+    assert not store.path.exists()
 
 
 @pytest.mark.parametrize("denial", ["market", "account"])
 def test_followup_cannot_expand_market_or_account_permission(monkeypatch, tmp_path, denial):
-    from tests.test_bot_python_runtime import answer, call, script
-
     _configs, fixed = _scope(tmp_path, monkeypatch, ["us"] if denial == "market" else ["us", "hk"])
+    payload, error = tools.build_tool_payload(
+        "trade_attribution_read",
+        {"config_key": "hk", "account": "sy"},
+        fixed_input=fixed,
+    )
+    assert payload is None and error is not None
+    assert ("read scope" if denial == "market" else "account is outside") in error
+
     request = _contract(fixed)
     request = replace(request, input={**request.input, "user_message": "hk市场", "messages": [
         {"role": "user", "content": "sy 查看成交归属"},
@@ -426,18 +417,18 @@ def test_followup_cannot_expand_market_or_account_permission(monkeypatch, tmp_pa
         {"role": "user", "content": "hk市场"},
     ]})
     monkeypatch.setattr(tools, "call_read_tool", lambda *a, **kw: pytest.fail("denied reader executed"))
-    result = run_contract(request, model_settings=_TEST_MODEL, session_key=session_key_for_contract(request),
-        model_request=script([call("trade_attribution_read", {"config_key": "hk", "account": "sy"}),
-                              answer("当前查询范围未获授权。")], []))
-    observation = next(e.payload for e in result.events if e.type == "tool_result")
-    assert observation["ok"] is False and "host_scope" not in observation
-    assert ("read scope" if denial == "market" else "account is outside") in observation["error"]["message"]
+    result = run_contract(
+        request,
+        model_settings=_TEST_MODEL,
+        session_key=session_key_for_contract(request),
+        model_request=lambda **_: pytest.fail("legacy host must not execute"),
+    )
+    assert not result.ok and result.error["code"] == "LEGACY_MODEL_PATH_DISABLED"
 
 
 def test_missing_account_still_requires_schema_input(monkeypatch, tmp_path):
     from pathlib import Path
     import yaml
-    from tests.test_bot_python_runtime import answer, call, script
 
     source = yaml.safe_load((Path(__file__).resolve().parents[1] / "configs/examples/config.yaml.example").read_text())
     source["accounts"]["sy"] = {**source["accounts"]["lx"], "futu_account_id": "SYNTHETIC_SECOND_ACCOUNT"}
@@ -450,12 +441,13 @@ def test_missing_account_still_requires_schema_input(monkeypatch, tmp_path):
     request = _contract(fixed)
     request = replace(request, input={**request.input, "user_message": "查看 HK 成交归属"})
     monkeypatch.setattr(tools, "call_read_tool", lambda *a, **kw: pytest.fail("unscoped reader executed"))
-    result = run_contract(request, model_settings=_TEST_MODEL, session_key=session_key_for_contract(request),
-        model_request=script([call("trade_attribution_read", {"config_key": "hk"}),
-                              answer("请提供要查询的账户。")], []))
-    observation = next(e.payload for e in result.events if e.type == "tool_result")
-    assert observation["ok"] is False and observation["error"]["code"] == "TOOL_ERROR"
-    assert "host_scope" not in observation and "data" not in observation
+    result = run_contract(
+        request,
+        model_settings=_TEST_MODEL,
+        session_key=session_key_for_contract(request),
+        model_request=lambda **_: pytest.fail("legacy host must not execute"),
+    )
+    assert not result.ok and result.error["code"] == "LEGACY_MODEL_PATH_DISABLED"
     description = next(t for t in build_scene_manifest(request, "missing-account").tool_descriptions
                        if t["name"] == "trade_attribution_read")
     assert "account" in description["input_schema"]["required"]

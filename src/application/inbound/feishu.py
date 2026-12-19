@@ -6,6 +6,7 @@ import time
 from typing import Any, Callable, cast
 
 from src.application.agent_tool_contracts import AgentToolError, build_response
+from src.application.analysis_routing import classify_sensitive_routing
 from src.application.bot.control.contracts import BotInboundRequest
 from src.application.bot.control.policy import check_sender_allowed, require_inbound_channel
 from src.application.payload_helpers import as_dict as _dict
@@ -60,8 +61,9 @@ def prepare_feishu_analysis_control(
     config_path: str | None, audit_db: str | None, received_monotonic: float,
     bot_config_path: str | None = None,
 ) -> dict[str, Any] | None:
+    from src.application.analysis_routing import analysis_control_replacement
     from src.application.bot.control.audit import InboundAuditStore
-    from src.application.bot.channel_facade import analysis_control_replacement, cancel_channel_analysis
+    from src.application.bot.channel_facade import cancel_channel_analysis
 
     require_inbound_channel("feishu", bot_config_path)
     if _extract_event_type(payload) != "im.message.receive_v1":
@@ -72,7 +74,14 @@ def prepare_feishu_analysis_control(
             received_monotonic=received_monotonic)
     except AgentToolError:
         return None
-    if analysis_control_replacement(request.text) is None:
+    if (
+        request.chat_kind != "private"
+        or request.origin != "direct_text"
+        or not request.native_message_id
+        or not request.native_text
+    ):
+        return None
+    if analysis_control_replacement(request.native_text) is None:
         return None
     decision = check_sender_allowed(channel="feishu", sender_id=request.sender_id, allowed_senders=allowed_senders)
     if not decision.allowed:
@@ -205,9 +214,11 @@ def feishu_payload_to_inbound_request(
             code="INPUT_ERROR",
             message="failed to extract Feishu sender id",
         )
+    native_sender_id = _extract_native_sender_id(sender, sender_ids)
 
+    raw_message_id = _strict_native_str(message.get("message_id"))
     message_id = _first_text(
-        message.get("message_id"),
+        raw_message_id,
         _dict(payload.get("header")).get("event_id"),
         payload.get("uuid"),
     )
@@ -219,6 +230,20 @@ def feishu_payload_to_inbound_request(
             message="failed to extract Feishu text message",
             hint="Only Feishu text messages are supported by the thin inbound adapter.",
         )
+
+    event_type = _extract_event_type(payload)
+    strict_event_type = _strict_native_str(_dict(payload.get("header")).get("event_type"))
+    chat_kind = _extract_chat_kind(message, chat_id=chat_id, sender_id=native_sender_id)
+    origin, native_text = _extract_native_text_and_origin(
+        message,
+        event_type=strict_event_type,
+        raw_message_id=raw_message_id,
+    )
+    payload_sensitivity = classify_sensitive_routing(
+        text=text,
+        native_text=native_text,
+        raw_payload=payload,
+    )
 
     return BotInboundRequest(
         text=text,
@@ -232,12 +257,111 @@ def feishu_payload_to_inbound_request(
         config_path=config_path,
         audit_db=audit_db,
         bot_config_path=bot_config_path,
+        chat_kind=chat_kind,
+        native_text=native_text,
+        native_message_id=raw_message_id,
+        origin=origin,
+        payload_sensitivity=payload_sensitivity,
     )
+
+
+def _strict_native_str(value: Any) -> str | None:
+    if isinstance(value, str) and value and value == value.strip():
+        return value
+    return None
+
+
+def _extract_native_sender_id(sender: dict[str, Any], sender_ids: dict[str, Any]) -> str | None:
+    raw_sender_ids = sender.get("sender_id")
+    if raw_sender_ids is not None and not isinstance(raw_sender_ids, dict):
+        return None
+    for candidate in (
+        sender_ids.get("open_id"),
+        sender_ids.get("user_id"),
+        sender_ids.get("union_id"),
+        sender.get("open_id"),
+        sender.get("user_id"),
+        sender.get("union_id"),
+    ):
+        if candidate is None:
+            continue
+        if isinstance(candidate, str):
+            if not candidate.strip():
+                continue
+            return _strict_native_str(candidate)
+        return None
+    return None
 
 
 def _extract_event_type(payload: dict[str, Any]) -> str | None:
     header = _dict(payload.get("header"))
     return _first_text(header.get("event_type"), _dict(payload.get("event")).get("type"))
+
+
+_FEISHU_NON_DIRECT_KEYS = (
+    "parent_id",
+    "root_id",
+    "upper_message_id",
+    "quote",
+    "quoted_message",
+    "forward",
+    "forwarded_from",
+    "history",
+    "card",
+)
+_FEISHU_AT_RE = re.compile(r"<at\b", flags=re.IGNORECASE)
+
+
+def _extract_chat_kind(message: dict[str, Any], *, chat_id: str | None, sender_id: str | None) -> Any:
+    raw_chat_type = message.get("chat_type")
+    if not isinstance(raw_chat_type, str):
+        return "unknown"
+    if raw_chat_type == "p2p":
+        native_chat_id = _strict_native_str(message.get("chat_id"))
+        return "private" if (native_chat_id and chat_id and sender_id) else "unknown"
+    if raw_chat_type in {"group", "topic_group"}:
+        return "group"
+    return "unknown"
+
+
+def _extract_native_text_and_origin(
+    message: dict[str, Any],
+    *,
+    event_type: str | None,
+    raw_message_id: str | None,
+) -> tuple[Any, str | None]:
+    if event_type != "im.message.receive_v1":
+        return "unknown", None
+    raw_message_type = message.get("message_type")
+    if not isinstance(raw_message_type, str) or not raw_message_type:
+        return "unknown", None
+    if raw_message_type != "text":
+        return "other", None
+    if any(bool(message.get(key)) for key in _FEISHU_NON_DIRECT_KEYS):
+        return "other", None
+
+    content = message.get("content")
+    if isinstance(content, str):
+        parsed = _parse_json_object(content)
+        if parsed is None:
+            return "unknown", None
+    elif isinstance(content, dict):
+        parsed = content
+    else:
+        return "unknown", None
+
+    if set(parsed.keys()) != {"text"}:
+        return "other", None
+    raw_text = parsed.get("text")
+    if not isinstance(raw_text, str) or not raw_text:
+        return "unknown", None
+
+    mentions = message.get("mentions")
+    if (mentions is not None and mentions != []) or _FEISHU_AT_RE.search(raw_text):
+        return "other", raw_text
+    if not raw_message_id:
+        return "unknown", raw_text
+    return "direct_text", raw_text
 
 
 def _extract_message_text(message: dict[str, Any]) -> str | None:

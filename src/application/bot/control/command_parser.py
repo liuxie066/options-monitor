@@ -23,6 +23,33 @@ _VERSION_RE = re.compile(r"^v?(\d+\.\d+\.\d+(?:[-+][A-Za-z0-9_.-]+)?)$")
 _DEFAULT_COMMAND_ACCOUNTS = ("lx", "sy")
 _ATTRIBUTION_BATCH_MAX_BYTES = 16_384
 _COMMANDS = commands_by_intent()
+_KNOWN_SLASH_COMMANDS = frozenset(
+    cmd.lower()
+    for intent in (
+        "help",
+        "runtime_status",
+        "healthcheck",
+        "config_validate",
+        "position_query",
+        "assigned_stock_position_query",
+        "option_performance_report",
+        "runtime_runs",
+        "runtime_logs",
+        "symbol_list",
+        "symbol_add",
+        "pending_operations",
+        "attribution_preview",
+        "manual_trade_open",
+        "manual_trade_close",
+        "manual_expiry",
+        "manual_trade_update",
+        "manual_trade_confirm",
+        "manual_trade_cancel",
+        "upgrade_now",
+        "monitor_run_now",
+    )
+    for cmd in _COMMANDS.get(intent, ())
+)
 _CONFIRM_TARGETS = operation_target_intents("confirm")
 _CANCEL_TARGETS = operation_target_intents("cancel")
 
@@ -64,7 +91,21 @@ def parse_bot_control_command(
     raw = str(text or "").strip()
     if not raw.startswith("/"):
         return None
-    parts = _split_command(raw)
+    head = raw.split(maxsplit=1)[0].lower()
+    if is_model_command(head):
+        return parse_model_command(head, [])
+    if head not in _KNOWN_SLASH_COMMANDS:
+        try:
+            parts = _split_command(raw)
+        except AgentToolError:
+            raise AgentToolError(
+                code="NEEDS_CLARIFICATION",
+                message=f"未知 command：{head}",
+                hint="使用 /help 查看支持的 command。",
+                details={"command": head, "unknown_command": True},
+            )
+    else:
+        parts = _split_command(raw)
     command = parts[0].lower()
     args = parts[1:]
     today = now_fn() if now_fn is not None else date.today()
@@ -152,7 +193,7 @@ def parse_bot_control_command(
         code="NEEDS_CLARIFICATION",
         message=f"未知 command：{command}",
         hint="使用 /help 查看支持的 command。",
-        details={"command": command},
+        details={"command": command, "unknown_command": True},
     )
 
 
@@ -540,22 +581,17 @@ def _parse_logs(command: str, args: list[str]) -> ControlCommand:
 
 
 def is_model_command(command: str) -> bool:
-    return command in _COMMANDS["model_list"] or command in _COMMANDS["model_use"]
+    return command in {"/model", "/models"}
 
 
 def parse_model_command(command: str, args: list[str]) -> ControlCommand:
-    if not args:
-        return _intent("model_list")
-    action = args[0].lower()
-    if action in {"list", "ls", "current", "show"}:
-        if len(args) != 1:
-            raise _bad_arg(command, " ".join(args[1:]), "支持：/model、/model list、/model use <name>。")
-        return _intent("model_list", {"view": "current" if action in {"current", "show"} else "list"})
-    if action == "use":
-        if len(args) != 2:
-            raise _bad_arg(command, " ".join(args[1:]), "支持：/model use <name>。")
-        return _intent("model_use", {"model_profile": args[1]})
-    raise _bad_arg(command, args[0], "支持：/model、/model list、/model use <name>。")
+    del args
+    raise AgentToolError(
+        code="UNSUPPORTED_OPERATION",
+        message="/model 命令已退役，不再支持通过聊天查询或切换模型。",
+        hint="使用 /help 查看支持的命令。",
+        details={"command": command, "retired": True},
+    )
 
 
 _parse_model_command = parse_model_command
@@ -572,9 +608,16 @@ def _parse_operation_command(
         raise AgentToolError(
             code="NEEDS_CLARIFICATION",
             message=f"请指定要{action_label}的操作类型。",
-            hint=f"示例：{command} trade in_xxx、{command} symbol in_xxx、{command} upgrade in_xxx、{command} model in_xxx、{command} monitor-run in_xxx。",
+            hint=f"示例：{command} trade in_xxx、{command} symbol in_xxx、{command} upgrade in_xxx、{command} monitor-run in_xxx。",
         )
     target = args[0].lower()
+    if target in {"model", "models", "模型"}:
+        raise AgentToolError(
+            code="UNSUPPORTED_OPERATION",
+            message="模型切换确认入口已退役，历史模型切换预览只读，禁止写入模型配置。",
+            hint="使用 /help 查看支持的命令。",
+            details={"target": target, "retired": True},
+        )
     if _OPERATION_ID_RE.match(args[0]):
         raise AgentToolError(
             code="NEEDS_CLARIFICATION",
@@ -583,7 +626,7 @@ def _parse_operation_command(
         )
     intent_name = target_map.get(target)
     if not intent_name:
-        raise _bad_arg(command, args[0], "操作类型只支持 trade、symbol、upgrade、model、monitor-run。")
+        raise _bad_arg(command, args[0], "操作类型只支持 attribution、trade、symbol、upgrade、monitor-run。")
     if len(args) > 2:
         raise _bad_arg(command, " ".join(args[2:]), f"支持：{command} {args[0]} 或 {command} {args[0]} in_xxx。")
     operation_id = args[1] if len(args) == 2 else None

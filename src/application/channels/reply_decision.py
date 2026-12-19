@@ -56,6 +56,42 @@ def decide_inbound_reply(
             inbound_result=inbound_result,
         )
 
+    meta = _dict(inbound_result.get("meta"))
+    if meta.get("retired_model_replay") is True:
+        return InboundReplyDecision(
+            False,
+            {"attempted": False, "ok": True, "reason": "retired_model_replay"},
+            data=data,
+            inbound_result=inbound_result,
+        )
+    if meta.get("suppress_reply_delivery") is True:
+        suppress_reason = str(meta.get("suppress_reply_reason") or "").strip() or "sensitive_idempotent_replay"
+        return InboundReplyDecision(
+            False,
+            {"attempted": False, "ok": True, "reason": suppress_reason},
+            data=data,
+            inbound_result=inbound_result,
+        )
+    if meta.get("idempotent_replay") is True:
+        result_data = _dict(inbound_result.get("data"))
+        decision_info = _dict(result_data.get("decision"))
+        bot_meta = _dict(meta.get("bot", meta.get("assistant")))
+        render_route = str(inbound_result.get("render_route") or bot_meta.get("route") or "").strip()
+        decision_reason = str(decision_info.get("reason") or "").strip()
+        if (
+            str(meta.get("reply_route") or "").strip() == "analysis"
+            or str(meta.get("sensitivity") or "").strip() not in ("", "none")
+            or render_route.startswith("analysis")
+            or decision_reason.startswith("analysis_")
+            or isinstance(result_data.get("analysis_control"), dict)
+        ):
+            return InboundReplyDecision(
+                False,
+                {"attempted": False, "ok": True, "reason": "sensitive_idempotent_replay"},
+                data=data,
+                inbound_result=inbound_result,
+            )
+
     response_text = trim_reply(str(data.get("response_text") or ""), max_chars=max_reply_chars)
     send_reason = "permission_denied_sent" if permission_denied else "sent"
     if not response_text and permission_denied and permission_denied_message_fn is not None:

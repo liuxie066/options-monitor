@@ -122,10 +122,12 @@ def render_pending_operations(operations: list[dict[str, Any]]) -> str:
         operation_id = str(operation.get("operation_id") or "").strip()
         operation_type = str(operation.get("operation_type") or "").strip()
         summary = str(operation.get("summary") or operation_type or "-").strip()
-        confirm, cancel = _pending_operation_commands(operation_type)
         label = _pending_operation_label(operation_type)
         lines.append(f"{idx}. {operation_id} | {label} | {summary}")
-        if operation_id:
+        if operation_type.startswith("model_"):
+            lines.append("   状态：已退役（历史预览只读，不再允许确认写入模型配置）")
+        elif operation_id:
+            confirm, cancel = _pending_operation_commands(operation_type)
             lines.append(f"   确认：{confirm} {operation_id}")
             lines.append(f"   取消：{cancel} {operation_id}")
         expires_at = str(operation.get("expires_at") or "").strip()
@@ -143,8 +145,6 @@ def _pending_operation_commands(operation_type: str) -> tuple[str, str]:
         return "/confirm symbol", "/cancel symbol"
     if operation_type.startswith("upgrade_"):
         return "/confirm upgrade", "/cancel upgrade"
-    if operation_type.startswith("model_"):
-        return "/confirm model", "/cancel model"
     if operation_type.startswith("monitor_run"):
         return "/confirm monitor-run", "/cancel monitor-run"
     return "/confirm trade", "/cancel trade"

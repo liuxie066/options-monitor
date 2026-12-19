@@ -7,6 +7,7 @@ from typing import Any, Callable
 
 from src.application.bot.control.settings import BotSettings, request_with_default_market_scope as _request_with_default_market_scope
 from src.application.bot.control.contracts import BotInboundRequest, BotTurnResult
+from src.application.analysis_routing import ANALYSIS_REPLY_ROUTE, sanitize_sensitive_audit_response
 from src.application.bot.control.audit import InboundAuditStore
 from src.application.bot.control.inbound_service import ExecuteToolFn, handle_bot_request
 from src.application.bot.control.turn_result import (
@@ -70,24 +71,32 @@ def _run_bot_turn_response(
         now_fn=now_fn,
     )
     recorded_response = response
+    recorded_meta = recorded_response.get("meta") if isinstance(recorded_response.get("meta"), dict) else {}
     route = _response_route(response)
+    is_sensitive = (
+        route.startswith("analysis")
+        or str(recorded_meta.get("reply_route") or "").strip() == ANALYSIS_REPLY_ROUTE
+        or str(recorded_meta.get("sensitivity") or "none").strip() not in ("", "none")
+    )
     response = _with_bot_meta(
         response,
         route=route,
         settings=runtime_settings,
     )
     response = with_bot_turn_result(response, route=route)
-    _update_audit_response(store=store, response=response, expected_response=recorded_response)
+    persisted_response = sanitize_sensitive_audit_response(response) if is_sensitive else response
+    persisted_expected = sanitize_sensitive_audit_response(recorded_response) if is_sensitive else recorded_response
+    _update_audit_response(store=store, response=persisted_response, expected_response=persisted_expected)
     return response
 
 
 def _update_audit_response(*, store: InboundAuditStore, response: dict[str, Any], expected_response: dict[str, Any]) -> None:
     error = response.get("error")
-    if isinstance(error, dict) and error.get("code") == "PERMISSION_DENIED":
-        # A current denial must not overwrite a prior authorized response.
+    if isinstance(error, dict) and error.get("code") in {"PERMISSION_DENIED", "UNTRUSTED_SENSITIVE_ORIGIN"}:
+        # A current denial or untrusted sensitive rejection must not overwrite a prior authorized response.
         return
     meta = response.get("meta")
-    if isinstance(meta, dict) and bool(meta.get("idempotent_replay")):
+    if isinstance(meta, dict) and (bool(meta.get("idempotent_replay")) or meta.get("persisted") is False):
         return
     data = response.get("data")
     command_id = data.get("command_id") if isinstance(data, dict) else None
@@ -110,7 +119,7 @@ def _with_bot_meta(
     }
     bot_meta["decision"] = {
         "route": route,
-        "source": "bot" if route == "bot" else "deterministic_control",
+        "source": "analysis_route" if route.startswith("analysis") else "deterministic_control",
     }
     meta["bot"] = bot_meta
     return {**response, "meta": meta}
@@ -119,6 +128,7 @@ def _with_bot_meta(
 def _response_route(response: dict[str, Any]) -> str:
     data = response.get("data") if isinstance(response.get("data"), dict) else {}
     decision = data.get("decision") if isinstance(data.get("decision"), dict) else {}
-    if str(decision.get("reason") or "") == "bot_freeform":
-        return "bot"
+    reason = str(decision.get("reason") or "")
+    if reason in {"analysis_prompt_not_open", "analysis_control", "analysis_help", "analysis_ignored", "analysis_untrusted_origin"}:
+        return reason
     return "deterministic_control"

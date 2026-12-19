@@ -6415,6 +6415,7 @@ def test_upgrade_verify_reports_unsupported_runtime(monkeypatch, tmp_path: Path)
 
     current, previous, _target, runtime = _upgrade_fixture(tmp_path)
     (previous / "src/application/bot/runtime.py").unlink()
+    (previous / "src/application/bot/control/inbound_service.py").unlink()
     (runtime / "config.us.json").write_text("{}\n", encoding="utf-8")
     monkeypatch.setattr(module, "_load_service_profile", lambda _runtime: {})
     monkeypatch.setattr(module, "_runtime_config_verify_summary", lambda **_kwargs: {"ok": True})
@@ -6478,6 +6479,7 @@ def test_rollback_rejects_legacy_runtime_before_config_switch_or_restart(monkeyp
     current.unlink()
     current.symlink_to(new, target_is_directory=True)
     (old / "src/application/bot/runtime.py").unlink()
+    (old / "src/application/bot/control/inbound_service.py").unlink()
     monkeypatch.setattr(module, "_prepare_runtime_configs_for_release", _fail_lambda("legacy rollback prepared config"))
     monkeypatch.setattr(module, "_switch_current_symlink", _fail_lambda("rollback switched current"))
     monkeypatch.setattr(module, "_restart_services_from_loaded_profile", _fail_lambda("rollback restarted service"))
@@ -6591,6 +6593,7 @@ def test_cleanup_retains_legacy_release_without_parsing_receipts(monkeypatch, tm
     releases, created, current = _cleanup_fixture(tmp_path, ["3.5.3", "3.5.2", "3.5.1", "3.5.0"])
     _active, _previous, legacy, stale = created
     (legacy / "src/application/bot/runtime.py").unlink()
+    (legacy / "src/application/bot/control/inbound_service.py").unlink()
     historical = legacy / "output_shared/state/pi_sessions.sqlite3.migration.json"
     historical.parent.mkdir(parents=True)
     historical.write_bytes(b"invalid historical receipt; never parsed")

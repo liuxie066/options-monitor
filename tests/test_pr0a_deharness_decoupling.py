@@ -610,20 +610,17 @@ def test_pr0a_setup_check_splits_diagnostics_but_preserves_bot_ready_formula(mon
     assert "installed" in diag["channels"] and "receive_enabled" in diag["channels"]
     assert diag["model"]["ok"] is False
     assert diag["model"]["error"] == "model_context_missing"
-    assert checks["bot.model_context"]["status"] == "error"
+    assert checks["bot.deterministic_config"]["status"] == "ok"
+    assert checks["bot.model_context"]["status"] == "info"
     assert checks["bot.session_path"]["status"] == "ok"
-    assert missing_model["summary"]["bot_ready"] is False
-    assert missing_model["summary"]["ok"] is False
-    assert missing_model["summary"]["error_count"] >= 1
-    assert "可选 Bot：未就绪或未配置" in render_setup_check(missing_model)
+    expected_ready = bool(diag["channels"]["ok"])
+    assert missing_model["summary"]["bot_ready"] is expected_ready
+    if expected_ready:
+        assert "可选 Bot：就绪" in render_setup_check(missing_model)
+    else:
+        assert "可选 Bot：未就绪或未配置" in render_setup_check(missing_model)
 
-    monkeypatch.setattr(cli, "repo_base", lambda: root)
-    exit_code = cli.main(["setup", "check", "--market", "us", "--no-local-env-file", "--format", "text"])
-    rendered_cli = capsys.readouterr().out
-    assert exit_code == 2
-    assert "可选 Bot：未就绪或未配置" in rendered_cli
-
-    # Now add a valid model context -> bot_ready becomes True and home view reflects it.
+    # Disabling all channels makes bot_ready False even when model is configured.
     bot_cfg.write_text(
         json.dumps(
             {
@@ -636,15 +633,42 @@ def test_pr0a_setup_check_splits_diagnostics_but_preserves_bot_ready_formula(mon
                         "context_window_tokens": 24000,
                         "max_output_tokens": 2048,
                     },
-                }
+                },
+                "channels": {
+                    "feishu": {"enabled": False, "receive_enabled": False},
+                    "wechat_clawbot": {"enabled": False, "receive_enabled": False},
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    no_channel = run_setup_check(repo_root=root, markets=["us"], include_local_env_file=False)
+    assert no_channel["bot_diagnostics"]["model"]["ok"] is True
+    assert no_channel["bot_diagnostics"]["channels"]["ok"] is False
+    assert no_channel["summary"]["bot_ready"] is False
+    assert "可选 Bot：未就绪或未配置" in render_setup_check(no_channel)
+    monkeypatch.setattr(cli, "repo_base", lambda: root)
+    exit_code = cli.main(["setup", "check", "--market", "us", "--no-local-env-file", "--format", "text"])
+    rendered_cli = capsys.readouterr().out
+    assert exit_code == 2
+    assert "可选 Bot：未就绪或未配置" in rendered_cli
+
+    # Enabling a ready channel makes bot_ready True even without model config.
+    monkeypatch.setattr("src.application.setup.check.channel_plugin_installed", lambda name: name == "feishu")
+    bot_cfg.write_text(
+        json.dumps(
+            {
+                "bot": {"enabled": True},
+                "channels": {"feishu": {"enabled": True, "receive_enabled": True}},
             }
         ),
         encoding="utf-8",
     )
     ready = run_setup_check(repo_root=root, markets=["us"], include_local_env_file=False)
     assert ready["bot_diagnostics"]["deterministic_config"]["ok"] is True
+    assert ready["bot_diagnostics"]["channels"]["ok"] is True
     assert ready["bot_diagnostics"]["storage"]["ok"] is True
-    assert ready["bot_diagnostics"]["model"]["ok"] is True
+    assert ready["bot_diagnostics"]["model"]["ok"] is False
     assert ready["summary"]["bot_ready"] is True
     assert "可选 Bot：就绪" in render_setup_check(ready)
 
@@ -706,84 +730,26 @@ print(json.dumps({
     assert model_ops_import["authoring_tx_loaded"] is False
     assert model_ops_import["loaded_blocked"] == []
 
-    # 2. Existing /model parse and preview/cancel/list semantics remain unchanged.
+    # 2. Stage 0b: /model commands and model confirmation entries are retired.
     from src.application.bot.control.command_parser import parse_bot_control_command
     from src.application.bot.control.contracts import BotInboundRequest
-    from src.application.bot.control.model_operations import ModelOperationDeps, handle_model_operation
+    from src.application.bot.control.model_operations import handle_model_operation
     from src.application.bot.control.operation_store import InboundOperationStore
 
-    assert parse_bot_control_command("/model").intent_name == "model_list"
-    assert parse_bot_control_command("/model list").arguments == {"view": "list"}
-    assert parse_bot_control_command("/model current").arguments == {"view": "current"}
-    assert parse_bot_control_command("/model use fast-model").intent_name == "model_use"
-    assert parse_bot_control_command("/model use fast-model").arguments == {"model_profile": "fast-model"}
-    assert parse_bot_control_command("/confirm model").intent_name == "model_confirm"
-    assert parse_bot_control_command("/cancel model").intent_name == "model_cancel"
-    with pytest.raises(AgentToolError):
-        parse_bot_control_command("/model use")
+    for retired in ("/model", "/model list", "/model current", "/model use fast-model", "/confirm model", "/cancel model"):
+        with pytest.raises(AgentToolError):
+            parse_bot_control_command(retired)
 
-    cfg_yaml = tmp_path / "config.yaml"
-    cfg_yaml.write_text("bot:\n  enabled: true\n", encoding="utf-8")
-    bot_json = tmp_path / "config.bot.json"
-    bot_json.write_text(json.dumps({"bot": {"enabled": True}}), encoding="utf-8")
-    fake_profile = SimpleNamespace(
-        name="fast-model",
-        public_payload=lambda active=True: {
-            "name": "fast-model",
-            "active": active,
-            "provider": "openai",
-            "model": "gpt-test",
-        },
-    )
-    deps = ModelOperationDeps(
-        configured_model_profiles_payload=lambda **kw: {
-            "summary": {"active_model": "base-model"},
-            "models": [{"name": "base-model", "active": True, "provider": "openai", "model": "gpt-base", "api_key_configured": True}],
-        },
-        current_model_payload=lambda **kw: {"summary": {"active_model": kw["config_doc"].get("active", "base-model")}},
-        switch_active_model_profile=lambda doc, name: ({**doc, "active": name}, fake_profile),
-        config_source_sha256=lambda _p: "sha256-fixture",
-        publish_yaml_config_generation=lambda **kw: {"write_applied": True, "backup_path": None, "audit_id": "a1", "source_revision": {}, "bot": {}, "markets": {}},
-        default_yaml_bot_config_path=lambda **kw: bot_json,
-        default_yaml_config_path=lambda **kw: cfg_yaml,
-        load_yaml_config_file=lambda _p: {"active": "base-model", "markets": {"us": {}}},
-        resolve_yaml_config_path=lambda _p, **kw: cfg_yaml,
-    )
-    store = InboundOperationStore(tmp_path / "model_ops.sqlite3")
-    req = BotInboundRequest(
-        channel="local",
-        sender_id="op",
-        conversation_id="conv",
-        text="/model",
-        bot_config_path=str(bot_json),
-    )
-
-    monkeypatch.setenv("OM_INBOUND_OPERATIONS_ENABLED", "1")
-    monkeypatch.setenv("OM_INBOUND_MODEL_WRITE_ENABLED", "1")
-    monkeypatch.setenv("OM_INBOUND_ADMIN_OPEN_IDS", "local:op")
-    monkeypatch.setenv("OM_INBOUND_OPERATION_HMAC_KEY", "test-hmac-key-pr0a")
-
-    listed = handle_model_operation(parse_bot_control_command("/model"), req, command_id="in_m1", store=store, deps=deps)
-    assert listed["ok"] is True
-    assert listed["data"]["status"] == "listed"
-    assert "当前模型：base-model" in listed["data"]["response_text"]
-
-    preview = handle_model_operation(parse_bot_control_command("/model use fast-model"), req, command_id="in_m2", store=store, deps=deps)
-    assert preview["ok"] is True
-    assert preview["data"]["status"] == "previewed"
-    op_id = preview["data"]["operation_id"]
-
-    cancelled = handle_model_operation(parse_bot_control_command(f"/cancel model {op_id}"), req, command_id="in_m3", store=store, deps=deps)
-    assert cancelled["ok"] is True
-    assert cancelled["data"]["status"] == "cancelled"
-
-    preview2 = handle_model_operation(parse_bot_control_command("/model use fast-model"), req, command_id="in_m4", store=store, deps=deps)
-    assert preview2["ok"] is True
-    op_id2 = preview2["data"]["operation_id"]
-    applied = handle_model_operation(parse_bot_control_command(f"/confirm model {op_id2}"), req, command_id="in_m5", store=store, deps=deps)
-    assert applied["ok"] is True
-    assert applied["data"]["status"] == "applied"
-    assert applied["data"]["result"]["active_model"] == "fast-model"
+    store = InboundOperationStore(tmp_path / "ops.sqlite3")
+    req = BotInboundRequest(channel="local", sender_id="op", conversation_id="conv", text="/model")
+    with pytest.raises(AgentToolError) as caught:
+        handle_model_operation(
+            SimpleNamespace(intent_name="model_list", arguments={"view": "list"}),
+            req,
+            command_id="cmd_model_retired",
+            store=store,
+        )
+    assert caught.value.code == "UNSUPPORTED_OPERATION"
 
 
 def test_pr0a_legacy_bot_memory_initializes_lazily_without_model_config(tmp_path: Path) -> None:
@@ -1087,13 +1053,12 @@ def test_pr0a_setup_check_bot_diagnostics_matches_bot_settings_enabled(
     assert det["disabled"] is expected_disabled, case
     assert det["ok"] is expected_ok, case
     assert det["error"] == expected_error, case
-    assert out["summary"]["bot_ready"] is expected_bot_ready, case
-
+    expected_stage0b_ready = expected_ok and bool(out["bot_diagnostics"]["channels"]["ok"]) and bool(out["bot_diagnostics"]["storage"]["ok"])
+    assert out["summary"]["bot_ready"] is expected_stage0b_ready, case
+    assert checks["bot.model_context"]["status"] == "info"
     if case == "explicit_disabled":
-        assert checks["bot.model_context"]["status"] == "info"
         assert checks["bot.session_path"]["status"] == "info"
     else:
-        assert checks["bot.model_context"]["status"] == "error"
         assert checks["bot.session_path"]["status"] == "ok"
 
     if content is not None:
@@ -1160,7 +1125,7 @@ def test_pr0a_setup_check_channels_receive_enabled_independent_of_default_bot_di
     assert diag["channels"]["error"] is None
     assert diag["storage"]["ok"] is True
     assert diag["model"]["ok"] is False
-    assert checks["bot.model_context"]["status"] == "error"
+    assert checks["bot.model_context"]["status"] == "info"
     assert checks["bot.session_path"]["status"] == "ok"
     assert out["summary"]["bot_ready"] is False
     assert "可选 Bot：未就绪或未配置" in render_setup_check(out)
@@ -1423,9 +1388,9 @@ def test_pr0a_setup_check_yaml_cli_channels_vs_explicit_bot_opt_out(
         assert checks["bot.session_path"]["status"] == "info"
         assert "可选 Bot：未就绪或未配置" in rendered
     elif case == "enabled_missing_model_feishu_on":
-        assert rc == 2 and response["ok"] is False, case
-        assert data["summary"]["error_count"] == 1, case
-        assert data["summary"]["bot_ready"] is False, case
+        assert rc == 0 and response["ok"] is True, case
+        assert data["summary"]["error_count"] == 0, case
+        assert data["summary"]["bot_ready"] is True, case
         assert det["enabled"] is True and det["disabled"] is False and det["ok"] is True and det["error"] is None
         assert channels["skipped"] is False
         assert channels["receive_enabled"] == {"feishu": True, "wechat_clawbot": False}
@@ -1434,9 +1399,9 @@ def test_pr0a_setup_check_yaml_cli_channels_vs_explicit_bot_opt_out(
         assert channels["error"] is None
         assert diag["storage"]["ok"] is True and diag["storage"]["skipped"] is False
         assert diag["model"]["ok"] is False and diag["model"]["skipped"] is False
-        assert checks["bot.model_context"]["status"] == "error"
+        assert checks["bot.model_context"]["status"] == "info"
         assert checks["bot.session_path"]["status"] == "ok"
-        assert "可选 Bot：未就绪或未配置" in rendered
+        assert "可选 Bot：就绪" in rendered
     else:
         assert case == "enabled_valid_model_feishu_on"
         assert rc == 0 and response["ok"] is True, case
@@ -1607,8 +1572,12 @@ def test_pr0a_setup_check_yaml_cli_channel_snapshot_drift_and_error_distinction(
     channels = diag["channels"]
     rendered = render_setup_check(data)
 
-    assert rc == 0 and response["ok"] is True, case
-    assert data["summary"]["error_count"] == 0, case
+    if enabled_bot_case:
+        assert rc == 2 and response["ok"] is False, case
+        assert data["summary"]["error_count"] == 1, case
+    else:
+        assert rc == 0 and response["ok"] is True, case
+        assert data["summary"]["error_count"] == 0, case
     assert channels["installed"] == installed_map, case
     assert channels["skipped"] is False, case
     assert {p.relative_to(runtime_dir): p.read_bytes() for p in runtime_dir.rglob("*") if p.is_file()} == before, case
@@ -1625,18 +1594,19 @@ def test_pr0a_setup_check_yaml_cli_channel_snapshot_drift_and_error_distinction(
         assert checks["bot.session_path"]["status"] == "info"
         assert "可选 Bot：未就绪或未配置" in rendered
     elif enabled_bot_case:
-        # Tightening channel snapshot parity must not alter legacy enabled-Bot error counts or exit codes.
-        assert data["summary"]["bot_ready"] is True, case
+        # Stage 0b: stale/tampered channel snapshot blocks deterministic bot_ready.
+        assert data["summary"]["bot_ready"] is False, case
         assert det["enabled"] is True and det["disabled"] is False and det["ok"] is True and det["error"] is None
         assert diag["storage"]["ok"] is True and diag["storage"]["skipped"] is False
         assert diag["model"]["ok"] is True and diag["model"]["skipped"] is False
+        assert checks["bot.channels"]["status"] == "error"
         assert checks["bot.model_context"]["status"] == "ok"
         assert checks["bot.session_path"]["status"] == "ok"
         assert channels["ok"] is False
         assert channels["receive_enabled"] == {"feishu": False, "wechat_clawbot": False}
         assert channels["ready_channels"] == []
         assert channels["error"] == "stale_bot_config"
-        assert "可选 Bot：就绪" in rendered
+        assert "可选 Bot：未就绪或未配置" in rendered
     else:
         expected_error = (
             "invalid_bot_config"

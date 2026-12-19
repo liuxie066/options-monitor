@@ -479,7 +479,12 @@ def test_wechat_clawbot_message_adapter_builds_bot_request(tmp_path: Path) -> No
             "to_user_id": "user_1",
             "context_token": "ctx_1",
             "group_id": "group_1",
+            "chat_key": "group_1",
         },
+        chat_kind="group",
+        native_text="状态",
+        native_message_id="msg_1",
+        origin="direct_text",
     )
 
 
@@ -1986,7 +1991,6 @@ def test_expired_wechat_batch_terminal_reply_uses_existing_outbox(tmp_path, monk
     def forbidden(*args, **kwargs):
         raise AssertionError('expired message must not parse, prepare, execute or invoke a model')
     monkeypatch.setattr('src.application.bot.control.inbound_service._parse_command', forbidden)
-    monkeypatch.setattr('src.application.bot.control.inbound_service._run_bot', forbidden)
     replies = []
     class Client:
         def __init__(self, **kwargs):

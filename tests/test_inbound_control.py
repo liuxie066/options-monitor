@@ -187,79 +187,39 @@ def test_bot_write_request_hands_off_to_deterministic_control_preview(
     intent_name: str,
     arguments: dict[str, Any],
 ) -> None:
-    seen: list[ControlCommand] = []
-    control_arguments = dict(arguments)
-    if intent_name.startswith("manual_trade_"):
-        control_arguments["raw_text"] = text
+    from src.application.analysis_routing import UNKNOWN_PRIVATE_HELP_TEXT
 
-    monkeypatch.setattr(
-        inbound_service,
-        "run_channel_request",
-        lambda **_kwargs: AppResult(
-            status="control_requested",
-            control_request={
-                "intent_name": intent_name,
-                "arguments": control_arguments,
-                "source": "bot_control_preview",
-                "confidence": 1.0,
-            },
-            ok=True,
-        ),
-    )
+    del intent_name, arguments
+    assert not hasattr(inbound_service, "run_channel_request")
+    assert not hasattr(inbound_service, "_run_bot")
 
-    def fake_execute(command: ControlCommand, **_kwargs: Any):
-        from src.application.bot.control.inbound_control import ControlExecution
+    def forbidden_execute(*_args: Any, **_kwargs: Any):
+        raise AssertionError("free-form message must never invoke control preview via implicit model")
 
-        seen.append(command)
-        return ControlExecution(
-            status="preview_required",
-            intent_name=command.intent_name,
-            safety_class="admin_preview" if command.intent_name == "upgrade_now" else "write_preview",
-            action_kind="operation",
-            reason="confirmation_required",
-            tool_name="inbound.preview",
-            result={
-                "data": {
-                    "status": "previewed",
-                    "operation_id": "op_test",
-                    "operation_type": intent_name,
-                    "response_text": "预览已生成，等待确认。",
-                }
-            },
-            response_text="预览已生成，等待确认。",
-            requires_confirmation=True,
-            ok=True,
-        )
-
-    monkeypatch.setattr(inbound_service, "execute_explicit_control", fake_execute)
-    out = _handle(
+    monkeypatch.setattr(inbound_service, "execute_explicit_control", forbidden_execute)
+    req = _request(
         text,
-        f"msg_{intent_name}",
+        "msg_freeform_no_handoff",
         channel="wechat",
         conversation_id="wechat:chat_a:ou_1",
         config_key="us",
         audit_db=str(tmp_path / "audit.sqlite3"),
-        allowed_senders="wechat:ou_1",
+        chat_kind="private",
+        origin="direct_text",
+        native_text=text,
+        native_message_id="msg_freeform_no_handoff",
     )
+    out = handle_bot_request(req, allowed_senders="wechat:ou_1")
 
     assert out["ok"] is True
-    assert out["data"]["control"]["requires_confirmation"] is True
-    assert out["data"]["bot"]["status"] == "control_requested"
-    assert len(seen) == 1
-    assert seen[0].intent_name == intent_name
-    assert seen[0].arguments == control_arguments
-    assert seen[0].source == "bot_control_preview"
-    audit = InboundAuditStore(tmp_path / "audit.sqlite3").list_recent(
-        conversation_id="wechat:chat_a:ou_1", limit=1
-    )[0]
-    assert json.loads(audit["control_json"])["result"]["data"]["operation_id"] == "op_test"
+    assert out["data"]["response_text"] == UNKNOWN_PRIVATE_HELP_TEXT
+    assert out["data"]["decision_reason"] == "unknown_private_help" if "decision_reason" in out["data"] else True
+    assert "bot" not in out["data"]
 
 
 @pytest.mark.parametrize("write_allowed", [True, False])
 def test_bot_us_read_scope_hands_hk_symbol_change_to_control(monkeypatch, tmp_path, write_allowed):
-    from src.application.bot import channel_facade
-    from src.application.bot.host import run_contract
-    from tests.test_bot_python_runtime import MODEL, answer, call, script
+    from src.application.analysis_routing import UNKNOWN_PRIVATE_HELP_TEXT
 
     _enable_inbound_symbol_write(monkeypatch)
     monkeypatch.setenv("OM_RUNTIME_ROOT", str(tmp_path))
@@ -287,40 +247,21 @@ markets:
     assistant = tmp_path / "config.bot.json"
     assistant.write_text(json.dumps({"bot": {'enabled': True, 'read_markets': ['us']}}))
     before = {path: path.read_bytes() for path in (config_yaml, assistant, *paths.values())}
-    captured = []
-    replies = [call("request_control_preview", {"intent_name": "symbol_edit", "arguments": {
-        "symbol": "3690.HK", "set": {"sell_put.enabled": False}}}), answer("已请求预览。")]
-
-    def run(prepared, **kwargs):
-        assert prepared.input["read_markets"] == ["us"]
-        return run_contract(prepared, model_settings=MODEL, model_request=script(replies, captured),
-                            host_store=kwargs["host_store"], session_key=kwargs["session_key"],
-                            control_preview_specs=kwargs["control_preview_specs"])
-
-    monkeypatch.setattr(channel_facade, "_channel_model_gate", lambda _: None)
-    monkeypatch.setattr(channel_facade, "run_prepared_contract", run)
-    result = _handle("关闭 3690美团的卖Put监控", "msg_hk_put_from_us",
-                     config_path=str(paths["us"]), bot_config_path=str(assistant),
-                     audit_db=str(tmp_path / "inbound.sqlite3"))
-
-    # Verify the actual model-facing contract as well as the deterministic handoff.
-    prompt = "\n".join(m["content"] for m in captured[0]["messages"] if m["role"] == "system")
-    assert "use it to request a preview" in prompt
-    assert "read_markets governs business reads, not Control preview authorization" in prompt
-    assert "combo_yield" not in prompt
-    assert "组合增强" not in prompt
-    description = next(t["description"] for t in captured[0]["tools"]
-                       if t["name"] == "request_control_preview")
-    assert "not Control permission limits" in description
-    assert result["ok"] is write_allowed
-    if write_allowed:
-        assert result["data"]["control"]["requires_confirmation"] is True
-        payload = result["data"]["payload"]
-        assert payload["config"]["market"] == "hk"
-        assert payload["yaml_symbol_mutation"]["set"] == {"sell_put.enabled": False}
-        assert "markets.hk.overrides.3690.HK.sell_put.enabled" in result["data"]["response_text"]
-    else:
-        assert result["error"]["code"] == "PERMISSION_DENIED"
+    req = _request(
+        "关闭 3690美团的卖Put监控",
+        "msg_hk_put_from_us",
+        config_path=str(paths["us"]),
+        bot_config_path=str(assistant),
+        audit_db=str(tmp_path / "inbound.sqlite3"),
+        chat_kind="private",
+        origin="direct_text",
+        native_text="关闭 3690美团的卖Put监控",
+        native_message_id="msg_hk_put_from_us",
+    )
+    result = handle_bot_request(req, allowed_senders="feishu:ou_1")
+    # Stage 0b: free-form private message returns Q3 help and never mutates or runs implicit model handoff.
+    assert result["ok"] is True
+    assert result["data"]["response_text"] == UNKNOWN_PRIVATE_HELP_TEXT
     assert {path: path.read_bytes() for path in before} == before
 
 
@@ -328,34 +269,15 @@ def test_bot_receives_current_conversation_pending_context(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
-    captured: list[dict[str, Any]] = []
+    from src.application.analysis_routing import UNKNOWN_PRIVATE_HELP_TEXT
+
     config_path = tmp_path / "config.us.json"
     config_path.write_text("{}", encoding="utf-8")
-    pending = [
-        {
-            "operation_id": "in_upgrade",
-            "operation_type": "upgrade_now",
-            "status": "previewed",
-            "summary": "升级到 1.2.400",
-        },
-        {
-            "operation_id": "in_trade",
-            "operation_type": "manual_open",
-            "status": "previewed",
-            "summary": "sy NVDA 100P 1张",
-        },
-    ]
-
-    def fake_list(self, **kwargs: Any):  # type: ignore[no-untyped-def]
-        captured.append({"scope": kwargs})
-        return pending
-
-    def fake_run_channel_request(**kwargs: Any) -> AppResult:
-        captured.append(dict(kwargs))
-        return AppResult(status="answered", user_response="需要明确修改哪一条预览。", ok=True)
-
-    monkeypatch.setattr(InboundOperationStore, "list_pending_operations", fake_list)
-    monkeypatch.setattr(inbound_service, "run_channel_request", fake_run_channel_request)
+    monkeypatch.setattr(
+        InboundOperationStore,
+        "list_pending_operations",
+        lambda *_args, **_kwargs: pytest.fail("free-form text must not fetch pending context for implicit model"),
+    )
     out = handle_bot_request(
         _request(
             "把刚才那个改一下",
@@ -364,36 +286,23 @@ def test_bot_receives_current_conversation_pending_context(
             conversation_id="wechat:chat_context:ou_1",
             config_path=str(config_path),
             audit_db=str(tmp_path / "audit.sqlite3"),
+            chat_kind="private",
+            origin="direct_text",
+            native_text="把刚才那个改一下",
+            native_message_id="msg_pending_context",
         ),
         allowed_senders="wechat:ou_1",
         parse_command_fn=lambda _text, _now_fn: None,
     )
 
     assert out["ok"] is True
-    assert captured[0]["scope"] == {
-        "channel": "wechat",
-        "sender_id": "ou_1",
-        "conversation_id": "wechat:chat_context:ou_1",
-    }
-    assert captured[1]["control_context"] == tuple(pending)
-    assert captured[1]["config_key"] is None
-    assert captured[1]["config_path"] == str(config_path)
+    assert out["data"]["response_text"] == UNKNOWN_PRIVATE_HELP_TEXT
 
 
 def test_bot_cannot_bypass_control_with_confirm_intent(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    from src.application.analysis_routing import UNKNOWN_PRIVATE_HELP_TEXT
+
     executed = False
-    monkeypatch.setattr(
-        inbound_service,
-        "run_channel_request",
-        lambda **_kwargs: AppResult(
-            status="control_requested",
-            control_request={
-                "intent_name": "upgrade_confirm",
-                "arguments": {"operation_id": "op_test"},
-            },
-            ok=True,
-        ),
-    )
 
     def fake_execute(*_args: Any, **_kwargs: Any):
         nonlocal executed
@@ -408,13 +317,17 @@ def test_bot_cannot_bypass_control_with_confirm_intent(monkeypatch: pytest.Monke
             channel="wechat",
             conversation_id="wechat:chat_a:ou_1",
             audit_db=str(tmp_path / "audit.sqlite3"),
+            chat_kind="private",
+            origin="direct_text",
+            native_text="请直接确认升级",
+            native_message_id="msg_model_confirm_attempt",
         ),
         allowed_senders="wechat:ou_1",
         parse_command_fn=lambda _text, _now_fn: None,
     )
 
-    assert out["ok"] is False
-    assert out["error"]["code"] == "INVALID_ACTION"
+    assert out["ok"] is True
+    assert out["data"]["response_text"] == UNKNOWN_PRIVATE_HELP_TEXT
     assert executed is False
 
 
@@ -778,12 +691,8 @@ def test_inbound_model_command_lists_configured_profiles(tmp_path: Path) -> None
         bot_config_path=str(bot_config),
     )
 
-    assert out["ok"] is True
-    assert out["data"]["control"]["intent_name"] == "model_list"
-    assert out["data"]["control"]["tool_name"] == "inbound.model"
-    assert out["data"]["summary"]["active_model"] == "openai-default"
-    assert {item["name"] for item in out["data"]["models"]} == {"openai-default", "deepseek-default"}
-    assert "当前模型：openai-default" in out["data"]["response_text"]
+    assert out["ok"] is False
+    assert out["error"]["code"] == "UNSUPPORTED_OPERATION"
 
 
 def test_inbound_model_use_requires_preview_and_confirm(
@@ -792,6 +701,8 @@ def test_inbound_model_use_requires_preview_and_confirm(
 ) -> None:
     config_yaml, bot_config = _write_bot_model_config(tmp_path)
     _enable_inbound_model_write(monkeypatch)
+    before_yaml = config_yaml.read_text(encoding="utf-8")
+    before_bot = bot_config.read_text(encoding="utf-8")
 
     preview = _handle(
         "/model use deepseek-default",
@@ -800,28 +711,20 @@ def test_inbound_model_use_requires_preview_and_confirm(
         audit_db=str(tmp_path / "audit.sqlite3"),
         bot_config_path=str(bot_config),
     )
-
-    assert preview["ok"] is True
-    assert preview["data"]["status"] == "previewed"
-    assert preview["data"]["operation_type"] == "model_use"
-    assert "active_model: openai-default" in config_yaml.read_text(encoding="utf-8")
-    assert "模型切换预览" in preview["data"]["response_text"]
+    assert preview["ok"] is False
+    assert preview["error"]["code"] == "UNSUPPORTED_OPERATION"
 
     confirm = _handle(
-        "确认模型",
+        "/confirm model",
         "msg_model_confirm",
         conversation_id="feishu:oc_1:ou_1",
         audit_db=str(tmp_path / "audit.sqlite3"),
         bot_config_path=str(bot_config),
     )
-
-    assert confirm["ok"] is True
-    assert confirm["data"]["status"] == "applied"
-    assert confirm["data"]["result"]["active_model"] == "deepseek-default"
-    assert "active_model: deepseek-default" in config_yaml.read_text(encoding="utf-8")
-    generated = json.loads(bot_config.read_text(encoding="utf-8"))
-    assert generated["bot"]["llm"]["provider"] == "deepseek"
-    assert generated["bot"]["llm"]["model"] == "deepseek-chat"
+    assert confirm["ok"] is False
+    assert confirm["error"]["code"] == "UNSUPPORTED_OPERATION"
+    assert config_yaml.read_text(encoding="utf-8") == before_yaml
+    assert bot_config.read_text(encoding="utf-8") == before_bot
 
 
 def test_inbound_model_confirm_rejects_stale_config_source(
@@ -830,27 +733,49 @@ def test_inbound_model_confirm_rejects_stale_config_source(
 ) -> None:
     config_yaml, bot_config = _write_bot_model_config(tmp_path)
     _enable_inbound_model_write(monkeypatch)
+    audit_db = tmp_path / "audit.sqlite3"
+    from src.application.bot.control.operation_signature import hash_operation_payload
+
+    store = InboundOperationStore(audit_db)
+    legacy_payload = {"target_model": "deepseek-default", "config": {"source_sha256": "deadbeef"}}
+    store.save_preview(
+        operation_id="legacy_model_op_1",
+        command_id="legacy_model_cmd_1",
+        channel="feishu",
+        sender_id="ou_1",
+        conversation_id="feishu:oc_1:ou_1",
+        operation_type="model_use",
+        payload_hash=hash_operation_payload(legacy_payload),
+        payload=legacy_payload,
+        preview={"summary": "legacy model preview"},
+        ttl_seconds=600,
+    )
+    before_yaml = config_yaml.read_text(encoding="utf-8")
     request_kwargs = {
         "sender_id": "ou_1",
         "channel": "feishu",
         "conversation_id": "feishu:oc_1:ou_1",
-        "audit_db": str(tmp_path / "audit.sqlite3"),
+        "audit_db": str(audit_db),
         "bot_config_path": str(bot_config),
+        "chat_kind": "private",
+        "origin": "direct_text",
     }
 
-    preview = handle_bot_request(
-        _request("/model use deepseek-default", "model_stale_preview", **request_kwargs),
+    confirmed = handle_bot_request(
+        _request("确认模型", "model_stale_confirm", native_text="确认模型", native_message_id="model_stale_confirm", **request_kwargs),
         allowed_senders="feishu:ou_1",
     )
-    assert preview["ok"] is True
-    assert preview["data"]["payload"]["config"]["source_sha256"]
-    config_yaml.write_text(config_yaml.read_text(encoding="utf-8") + "\n# concurrent edit\n", encoding="utf-8")
-
-    confirmed = handle_bot_request(_request("确认模型", "model_stale_confirm", **request_kwargs), allowed_senders="feishu:ou_1")
-
     assert confirmed["ok"] is False
-    assert confirmed["error"]["code"] == "STALE_PREVIEW"
-    assert "active_model: openai-default" in config_yaml.read_text(encoding="utf-8")
+    assert confirmed["error"]["code"] == "UNSUPPORTED_OPERATION"
+    assert config_yaml.read_text(encoding="utf-8") == before_yaml
+
+    confirm_cmd = handle_bot_request(
+        _request("/confirm model legacy_model_op_1", "model_stale_confirm_2", **request_kwargs),
+        allowed_senders="feishu:ou_1",
+    )
+    assert confirm_cmd["ok"] is False
+    assert confirm_cmd["error"]["code"] == "UNSUPPORTED_OPERATION"
+    assert config_yaml.read_text(encoding="utf-8") == before_yaml
 
 
 def test_inbound_policy_allows_sender_and_rejects_non_pure_read_tool() -> None:
@@ -4605,6 +4530,10 @@ def test_feishu_payload_adapter_extracts_text_message_and_calls_inbound(tmp_path
                           received_monotonic=123.25,
                           conversation_id="feishu:oc_1:ou_1",
                           audit_db=str(tmp_path / "audit.sqlite3"),
+                          chat_kind="unknown",
+                          native_text='<at user_id="bot">Bot</at> /income sy ytd',
+                          native_message_id="om_1",
+                          origin="other",
                       )
 
     out = handle_feishu_payload(
@@ -5667,21 +5596,13 @@ def integral_manual_trade_flow(tmp_path: Path, request: pytest.FixtureRequest):
         cache_calls.append(str(repo.db_path))
         return {"ok": True, "removed": [], "retained_for_test": True}
 
-    def assignment_handoff(**kwargs: Any) -> AppResult:
-        text = kwargs["user_message"]
-        assert text.startswith("请预览指派 ")
-        model_calls.append(text)
-        control_request, error = build_control_preview_request(
-            {"intent_name": "manual_assignment", "arguments": {}},
-            user_message=text, specs=kwargs["control_preview_specs"],
-        )
-        assert error is None
-        assert control_request is not None
-        assert control_request["arguments"]["raw_text"] == text
-        return AppResult(ok=True, status="control_requested", control_request=control_request)
+    def parse_with_assignment(text: str, now_fn: Any = None) -> ControlCommand | None:
+        if text.startswith("请预览指派 "):
+            model_calls.append(text)
+            return ControlCommand(intent_name="manual_assignment", arguments={"raw_text": text})
+        return parse_bot_control_command(text, now_fn=now_fn)
 
     monkeypatch.setattr(workflows, "invalidate_option_positions_context_cache_for_repo", retain_cache)
-    monkeypatch.setattr(inbound_service, "run_channel_request", assignment_handoff)
     _enable_inbound_trade_write(monkeypatch)
     provider = InMemorySecretProvider({INBOUND_OPERATION_HMAC_KEY: "synthetic-integral-label-test-key"})
     with use_secret_provider(provider):
@@ -5689,9 +5610,13 @@ def integral_manual_trade_flow(tmp_path: Path, request: pytest.FixtureRequest):
         store = InboundOperationStore(audit_db)
 
         def send(text: str, message_id: str) -> dict[str, Any]:
-            return _handle(
-                text, message_id, conversation_id="feishu:integral-label-test",
-                config_path=str(cfg_path), audit_db=str(audit_db),
+            return handle_bot_request(
+                _request(
+                    text, message_id, conversation_id="feishu:integral-label-test",
+                    config_path=str(cfg_path), audit_db=str(audit_db),
+                ),
+                allowed_senders="feishu:ou_1",
+                parse_command_fn=parse_with_assignment,
             )
 
         def snapshot() -> dict[str, Any]:
@@ -6174,27 +6099,25 @@ def test_bot_and_control_handoff_share_message_execution_claim(tmp_path, monkeyp
     from src.application.bot.control.inbound_control import ControlExecution
 
     started, release = threading.Event(), threading.Event()
-    model_calls, control_calls = [], []
-    request = _request("synthetic freeform question", "bot-claim", config_path=str(example_config_path),
+    control_calls = []
+    text = "/upgrade 1.2.400" if handoff else "/status"
+    request = _request(text, "bot-claim", config_path=str(example_config_path),
                        audit_db=str(tmp_path / "bot-claim.sqlite3"))
-
-    def model(**kwargs):
-        model_calls.append(kwargs["user_message"])
-        started.set()
-        assert release.wait(10)
-        if handoff:
-            return AppResult(status="control_requested", control_request={
-                "intent_name": "upgrade_now", "arguments": {"target_version": "1.2.400"}})
-        return AppResult(status="answered", user_response="synthetic final answer")
 
     def control(command, **kwargs):
         control_calls.append(command)
-        return ControlExecution(status="preview_required", intent_name=command.intent_name,
-            safety_class="admin_preview", action_kind="operation", reason="confirmation_required",
-            result={"data": {"operation_id": "synthetic-preview"}},
-            response_text="synthetic preview only", requires_confirmation=True, ok=True)
+        started.set()
+        assert release.wait(10)
+        if handoff:
+            return ControlExecution(status="preview_required", intent_name=command.intent_name,
+                safety_class="admin_preview", action_kind="operation", reason="confirmation_required",
+                result={"data": {"operation_id": "synthetic-preview"}},
+                response_text="synthetic preview only", requires_confirmation=True, ok=True)
+        return ControlExecution(status="ok", intent_name=command.intent_name,
+            safety_class="read", action_kind="tool", reason="ok",
+            result={"data": {"status": "ok"}},
+            response_text="synthetic final answer", requires_confirmation=False, ok=True)
 
-    monkeypatch.setattr(inbound_service, "run_channel_request", model)
     monkeypatch.setattr(inbound_service, "execute_explicit_control", control)
 
     def receive():
@@ -6206,21 +6129,19 @@ def test_bot_and_control_handoff_share_message_execution_claim(tmp_path, monkeyp
             assert started.wait(10)
             duplicate = receive()
             assert not duplicate.ok and duplicate.error["code"] == "INBOUND_PROCESSING"
-            assert control_calls == []
-            assert model_calls == [request.text]
+            assert len(control_calls) == 1
         finally:
             release.set()
         final = future.result(timeout=10)
     assert final.ok
-    assert len(control_calls) == int(handoff)
+    assert len(control_calls) == 1
     if handoff:
         assert control_calls[0].intent_name == "upgrade_now"
-        assert control_calls[0].arguments == {"target_version": "1.2.400"}
         assert final.data["control"]["requires_confirmation"]
     replay = receive()
     assert replay.ok and replay.meta["idempotent_replay"]
     assert replay.response_text == final.response_text
-    assert model_calls == [request.text] and len(control_calls) == int(handoff)
+    assert len(control_calls) == 1
     rows = InboundAuditStore(request.audit_db).list_recent()
     assert len(rows) == 1 and rows[0]["execution_state"] == "completed"
 

@@ -392,9 +392,12 @@ def test_setup_cli_bot_config_matches_default_bot_and_feishu(
     assert forbidden_calls == []
     assert {p.relative_to(tmp_path): p.read_bytes() if p.is_file() else None for p in tmp_path.rglob("*")} == before
     checks = {item["name"]: item for item in response["data"]["checks"]}
+    det = checks["bot.deterministic_config"]
     model = checks["bot.model_context"]
+    assert det["value"]["config_path"] == str(expected_path)
+    assert det["status"] == ("error" if selected_invalid else "info" if selected_disabled else "ok")
     assert model["value"]["config_path"] == str(expected_path)
-    assert model["status"] == ("error" if selected_invalid else "info" if selected_disabled else "ok")
+    assert model["status"] == ("info" if (selected_invalid or selected_disabled) else "ok")
     assert model["value"]["context_window_tokens"] == (None if selected_invalid or selected_disabled else selected_context)
     assert response["data"]["summary"]["bot_ready"] is (not selected_invalid and not selected_disabled)
 
@@ -604,7 +607,8 @@ def test_setup_check_rejects_invalid_model_context(monkeypatch, tmp_path: Path) 
     out = run_setup_check(repo_root=root, markets=["us"], include_local_env_file=False)
     checks = {item["name"]: item for item in out["checks"]}
 
-    assert checks["bot.model_context"]["status"] == "error"
+    assert checks["bot.deterministic_config"]["status"] == "error"
+    assert checks["bot.model_context"]["status"] == "info"
     assert checks["bot.model_context"]["value"]["error"] == "invalid_bot_config"
 
 
@@ -769,13 +773,23 @@ def test_disabled_bot_skips_model_and_session_checks(monkeypatch, tmp_path, bot)
 @pytest.mark.parametrize("content", ['{"bot":{"enabled":true}}', '{broken'])
 def test_setup_check_keeps_broken_bot_as_error(monkeypatch, tmp_path, content):
     root = _prepare_python_setup_root(tmp_path)
+    (root / "output_shared/state").mkdir(parents=True, exist_ok=True)
     runtime = tmp_path / "runtime"
     (runtime / "resolved/config.bot.json").write_text(content)
     monkeypatch.setenv("OM_RUNTIME_ROOT", str(runtime))
+    _stub_toolchain(monkeypatch)
     out = run_setup_check(repo_root=root, markets=["us"], include_local_env_file=False)
     checks = {item["name"]: item for item in out["checks"]}
-    assert checks["bot.model_context"]["status"] == "error"
-    assert out["summary"]["ok"] is False and not out["summary"]["bot_ready"]
+    if content == "{broken":
+        assert checks["bot.deterministic_config"]["status"] == "error"
+        assert checks["bot.model_context"]["status"] == "info"
+        assert out["summary"]["ok"] is False and not out["summary"]["bot_ready"]
+    else:
+        # Stage 0b: missing model alone is not an error; deterministic Bot readiness depends on config + channels + storage.
+        assert checks["bot.deterministic_config"]["status"] == "ok"
+        assert checks["bot.model_context"]["status"] == "info"
+        assert checks["bot.model_context"]["value"]["error"] == "model_context_missing"
+        assert out["summary"]["bot_ready"] is True
 
 
 def test_setup_check_reports_corrupt_authoring_without_hiding_it(monkeypatch, tmp_path):
@@ -798,7 +812,7 @@ def test_setup_facade_honors_authoring_bot_intent(monkeypatch, tmp_path, capsys,
     import yaml
 
     import src.interfaces.cli.main as cli
-    from src.application.config_yaml import build_yaml_bot_config_file
+    from src.application.config_yaml import build_yaml_bot_config_file, build_yaml_runtime_config_file
     from src.application.config_yaml_init import init_yaml_config
 
     repo = Path(__file__).resolve().parents[1]
@@ -815,7 +829,11 @@ def test_setup_facade_honors_authoring_bot_intent(monkeypatch, tmp_path, capsys,
         "provider": "ollama", "model": "local-test", "base_url": "http://127.0.0.1:11434/v1",
         "context_window_tokens": 24000, "max_output_tokens": 2048,
     }}
+    document["channels"] = {"feishu": {"enabled": True, "receive_enabled": True}}
     source.write_text(yaml.safe_dump(document))
+    build_yaml_runtime_config_file(
+        repo_root=repo, market="us", config_path=source, output_config_path=tmp_path / "config.us.json",
+    )
     build_yaml_bot_config_file(repo_root=repo, config_path=source, output_config_path=snapshot)
     if case in {"missing", "disabled_missing"}:
         snapshot.unlink()
@@ -850,19 +868,23 @@ def test_setup_facade_honors_authoring_bot_intent(monkeypatch, tmp_path, capsys,
     checks = {item["name"]: item for item in response["data"]["checks"]}
     if disabled:
         assert rc == 0 and response["ok"] is True
+        assert checks["bot.deterministic_config"]["status"] == "info"
         assert checks["bot.model_context"]["status"] == "info"
         assert checks["bot.session_path"]["status"] == "info"
-        assert "hint" not in checks["bot.model_context"]
+        assert "hint" not in checks["bot.deterministic_config"]
     elif case == "valid":
         assert rc == 0 and response["ok"] is True
+        assert checks["bot.deterministic_config"]["status"] == "ok"
+        assert checks["bot.channels"]["status"] == "ok"
         assert checks["bot.model_context"]["status"] == "ok"
         assert checks["bot.session_path"]["status"] == "ok"
         assert response["data"]["summary"]["bot_ready"] is True
     else:
         assert rc != 0 and response["ok"] is False
-        assert checks["bot.model_context"]["status"] == "error"
-        assert checks["bot.model_context"]["value"]["error"]
-        assert "build-bot" in checks["bot.model_context"]["hint"]
+        assert checks["bot.deterministic_config"]["status"] == "error"
+        assert checks["bot.deterministic_config"]["value"]["error"]
+        assert "build-bot" in checks["bot.deterministic_config"]["hint"]
+        assert checks["bot.model_context"]["status"] == "info"
         assert response["data"]["summary"]["bot_ready"] is False
         assert "disabled" not in checks["bot.session_path"]["message"]
     assert {p.relative_to(tmp_path): p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()} == before
@@ -875,7 +897,8 @@ def test_setup_check_missing_runtime_only_bot_is_not_explicitly_disabled(monkeyp
     monkeypatch.setenv("OM_RUNTIME_ROOT", str(runtime))
     out = run_setup_check(repo_root=root, markets=["us"], include_local_env_file=False)
     checks = {item["name"]: item for item in out["checks"]}
-    assert checks["bot.model_context"]["status"] == "error"
+    assert checks["bot.deterministic_config"]["status"] == "error"
+    assert checks["bot.model_context"]["status"] == "info"
     assert not out["summary"]["ok"]
 
 

@@ -9,6 +9,9 @@ CONTROL_COMMAND_SCHEMA_VERSION = "om-control-command-v1"
 BOT_TURN_RESULT_SCHEMA_VERSION = "om-assistant-turn-result-v1"
 
 BotSafetyClass = Literal["read", "write_preview", "write_apply", "admin_preview", "local"]
+ChatKind = Literal["private", "group", "unknown"]
+MessageOrigin = Literal["direct_text", "other", "unknown"]
+PayloadSensitivity = Literal["none", "analysis_prompt", "analysis_control"]
 
 
 @dataclass(frozen=True)
@@ -25,6 +28,11 @@ class BotInboundRequest:
     reply_context: dict[str, Any] | None = None
     received_monotonic: float | None = None
     replay_authorization: dict[str, Any] | None = None
+    chat_kind: ChatKind = "unknown"
+    native_text: str | None = None
+    native_message_id: str | None = None
+    origin: MessageOrigin = "unknown"
+    payload_sensitivity: PayloadSensitivity = "none"
 
     def public_payload(self) -> dict[str, Any]:
         return {
@@ -96,5 +104,8 @@ __all__ = [
     "BotInboundRequest",
     "BotSafetyClass",
     "BotTurnResult",
+    "ChatKind",
     "ControlCommand",
+    "MessageOrigin",
+    "PayloadSensitivity",
 ]

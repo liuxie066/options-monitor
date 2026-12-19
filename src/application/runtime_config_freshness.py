@@ -426,6 +426,17 @@ def _yaml_effective_fingerprint(path: Path, *, market: str, expected_raw: str) -
     return current
 
 
+def _is_temporary_os_error(exc: BaseException) -> bool:
+    seen: set[int] = set()
+    cur: BaseException | None = exc
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        if isinstance(cur, OSError) and not isinstance(cur, FileNotFoundError):
+            return True
+        cur = cur.__cause__
+    return False
+
+
 def _check_yaml_effective_source(
     item: dict[str, Any], *, repo_root: Path, market: str,
 ) -> dict[str, Any] | None:
@@ -462,6 +473,7 @@ def _check_yaml_effective_source(
             "code": "source_check_failed",
             "message": "cannot read or convert YAML market source; fix the source and rebuild",
             "error_type": type(exc).__name__,
+            **({"temporary_io_error": True} if _is_temporary_os_error(exc) else {}),
         }
     if current["sha256"] != effective["sha256"].lower():
         return {

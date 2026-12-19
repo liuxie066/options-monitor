@@ -225,7 +225,11 @@ def validate_runtime(root: Path) -> dict:
         commands = [
             [str(root / PYTHON), "-c", "import sys,ssl,sqlite3,ctypes,subprocess,importlib.metadata as m; "
              "import pandas,numpy,yaml,futu,jsonschema; "
-             "import src.application.bot.host,src.application.bot.runtime; "
+             "import src.application.bot.control.inbound_service,"
+             "src.application.bot.control.audit,"
+             "src.application.bot.control.runtime,"
+             "src.application.bot.host_store,"
+             "src.application.bot.host_schema; "
              "assert sys.version.split()[0] == " + repr(manifest["python"]["version"]) + "; "
              "expected=" + repr(manifest["dependencies"]) + "; "
              "assert all(m.version(n)==v for n,v in expected.items()); "

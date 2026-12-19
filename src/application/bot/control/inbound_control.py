@@ -31,7 +31,6 @@ _OPERATION_TOOLS = frozenset(
         "inbound.attribution",
         "inbound.symbols",
         "inbound.upgrade",
-        "inbound.model",
         "inbound.monitor_run",
     }
 )
@@ -415,7 +414,12 @@ def _handle_operation(
     if tool_name == "inbound.upgrade":
         return handle_upgrade_operation(command, request, command_id=command_id, store=store)
     if tool_name == "inbound.model":
-        return _handle_model_operation(command, request, command_id=command_id, store=store)
+        raise AgentToolError(
+            code="UNSUPPORTED_OPERATION",
+            message="/model 及模型切换确认入口已退役，历史预览只读，禁止写入模型配置。",
+            hint="使用 /help 查看支持的命令。",
+            details={"intent_name": command.intent_name, "retired": True},
+        )
     if tool_name == "inbound.monitor_run":
         return handle_monitor_run_operation(command, request, command_id=command_id, store=store)
     return {

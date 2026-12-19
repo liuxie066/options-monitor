@@ -30,13 +30,21 @@ from src.application.config_yaml import load_yaml_config_file, resolve_yaml_bot_
 from src.application.config_yaml_init import DEFAULT_FUTU_ACCOUNT_ID
 from src.application.inbound_audit_paths import default_audit_db_path
 from src.application.platform_profile import PlatformProfile, current_platform_profile
-from src.application.bot.model_config import ModelSettings, load_bot_llm_config
 from src.application.runtime_config_readiness import evaluate_runtime_config_readiness
 from src.application.runtime_config_freshness import configured_runtime_markets
 from src.application.runtime_paths import resolve_runtime_root
 from src.application.settings import build_effective_env, diagnose_effective_settings
 from src.infrastructure.futu_gateway import inspect_futu_sdk_earnings_calendar_capability
 from src.infrastructure.private_storage import validate_private_sqlite_target
+
+
+def load_bot_llm_config(*, config_path: str | Path, require_config: bool = True) -> tuple[dict[str, Any] | None, str | None]:
+    """Optional lazy bridge to legacy model config loader; tolerates missing legacy module."""
+    try:
+        from src.application.bot.model_config import load_bot_llm_config as _load
+    except ImportError:
+        return None, "legacy_model_module_unavailable"
+    return _load(config_path=config_path, require_config=require_config)
 
 
 def run_setup_check(
@@ -257,28 +265,83 @@ def run_setup_check(
         "ready_channels": ready_channels,
         "error": None if channels_skipped else channel_error,
     }
-    model_settings: ModelSettings | None = None
+    model_settings: Any = None
     if model_raw is not None and model_error is None:
         try:
+            from src.application.bot.model_config import ModelSettings
+
             model_settings = ModelSettings.from_config(model_raw)
+        except ImportError:
+            model_error = "legacy_model_module_unavailable"
         except Exception:
             model_error = "invalid_model_config"
     model_context_ok = model_settings is not None
     model_diagnostic_error = None if bot_disabled else model_error or (None if model_settings else "model_context_missing")
+    bot_rebuild_hint = (
+        f"Fix config.yaml if needed, then preview: om config build-bot --source yaml"
+        f" --config-yaml {shlex.quote(str(source_path))} --output {shlex.quote(str(bot_config))} --dry-run"
+    )
+    add(
+        "bot.deterministic_config",
+        "info" if deterministic_config_disabled else ("ok" if deterministic_config_ok else "error"),
+        (
+            "Bot is disabled; deterministic config check skipped"
+            if deterministic_config_disabled
+            else (
+                "deterministic Bot configuration is valid"
+                if deterministic_config_ok
+                else "deterministic Bot configuration is missing, stale, or invalid"
+            )
+        ),
+        {
+            "config_path": str(bot_config),
+            "enabled": bot_enabled,
+            "disabled": deterministic_config_disabled,
+            "error": None if deterministic_config_disabled else deterministic_config_error,
+        },
+        hint=None if (deterministic_config_disabled or deterministic_config_ok) else bot_rebuild_hint,
+    )
+    add(
+        "bot.channels",
+        "info" if deterministic_config_disabled else ("ok" if channel_diagnostics["ok"] else "error"),
+        (
+            "Bot is disabled; channel readiness check skipped"
+            if deterministic_config_disabled
+            else (
+                "Bot inbound channel is installed and receive-enabled"
+                if channel_diagnostics["ok"]
+                else (
+                    "Bot channel snapshot is stale or invalid"
+                    if channel_error
+                    else "no Bot inbound channel is installed and receive-enabled"
+                )
+            )
+        ),
+        channel_diagnostics,
+        hint=(
+            None
+            if (deterministic_config_disabled or channel_diagnostics["ok"])
+            else (bot_rebuild_hint if channel_error else "Install and enable receive for feishu or wechat_clawbot in config.yaml.")
+        ),
+    )
     add(
         "bot.model_context",
-        "info" if bot_disabled else ("ok" if model_context_ok else "error"),
-        "Bot is disabled; model check skipped" if bot_disabled else ("active Bot model context is valid" if model_context_ok else "active Bot model context is missing or invalid"),
+        "info" if (bot_disabled or not model_context_ok) else "ok",
+        (
+            "Bot is disabled; model check skipped"
+            if bot_disabled
+            else (
+                "legacy Bot model context is valid"
+                if model_context_ok
+                else "legacy Bot model context is missing or invalid (optional; not required for deterministic Bot readiness)"
+            )
+        ),
         {
             "config_path": str(bot_config),
             "context_window_tokens": model_settings.context_window_tokens if model_settings else None,
             "max_output_tokens": model_settings.max_output_tokens if model_settings else None,
             "error": model_diagnostic_error,
         },
-        hint=None if bot_disabled or model_context_ok else (
-            f"Fix config.yaml if needed, then preview: om config build-bot --source yaml"
-            f" --config-yaml {shlex.quote(str(source_path))} --output {shlex.quote(str(bot_config))} --dry-run"
-        ),
     )
 
     session_path_ok = False
@@ -529,10 +592,15 @@ def run_setup_check(
     )
     error_count = sum(1 for item in checks if item.get("status") == "error")
     warning_count = sum(1 for item in checks if item.get("status") == "warn")
+    bot_ready = bool(
+        deterministic_config_ok
+        and channel_diagnostics["ok"]
+        and storage_diagnostics["ok"]
+    )
     return {
         "summary": {
             "ok": error_count == 0,
-            "bot_ready": model_context_ok and session_path_ok,
+            "bot_ready": bot_ready,
             "error_count": error_count,
             "warning_count": warning_count,
         },

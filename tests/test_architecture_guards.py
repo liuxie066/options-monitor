@@ -322,16 +322,12 @@ def test_bot_cli_entry_wires_service_to_host_without_agent_internals() -> None:
                 forbidden_modules.append(module)
 
     assert forbidden_modules == []
-    assert "from src.application.bot.local_harness import run_local_request" in cli_text
+    assert "from src.application.bot.local_harness import run_local_request" not in cli_text
     assert "from src.application.bot.service import prepare_contract" not in cli_text
     assert "from src.application.bot.host import run_contract" not in cli_text
-    assert "BotRequest(" in cli_text
+    assert "BotRequest(" not in cli_text
     assert "ExecutionContract" not in cli_text
-    assert "return run_local_request(" in cli_text
-    assert "model_turn_json=model_turn_json" in cli_text
-    assert "model_config_json" not in cli_text.split("BotRequest(", 1)[1].split(")", 1)[0]
-    assert "bot_config_path" not in cli_text.split("BotRequest(", 1)[1].split(")", 1)[0]
-    assert "model_turn_json" not in cli_text.split("BotRequest(", 1)[1].split(")", 1)[0]
+    assert "LEGACY_MODEL_PATH_DISABLED" in cli_text
     assert "use_default_bot_config" not in cli_text
     assert "build_action_model" not in cli_text
     assert "ModelActionDecider" not in cli_text
@@ -348,9 +344,9 @@ def test_bot_local_harness_is_phase1_composition_only() -> None:
     harness_text = harness_path.read_text(encoding="utf-8")
     imports = set(_imported_modules(harness_path))
 
-    assert "src.application.bot.service" in imports
-    assert "src.application.bot.host" in imports
-    assert "src.application.bot.model_config" in imports
+    assert "src.application.bot.service" not in imports
+    assert "src.application.bot.host" not in imports
+    assert "src.application.bot.model_config" not in imports
     assert "src.application.bot.model_client" not in imports
     assert "src.application.bot.conversation_memory" not in imports
     assert "src.application.bot.model_decider" not in imports
@@ -359,12 +355,13 @@ def test_bot_local_harness_is_phase1_composition_only() -> None:
     assert "src.application.bot.engine" not in imports
     assert "src.application.agent_tool_registry" not in imports
     assert "src.application.tool_execution" not in imports
+    assert "LEGACY_MODEL_PATH_DISABLED" in harness_text
     assert "monthly_option_review" not in harness_text
     assert "operations_diagnostics" not in harness_text
     assert "candidate_filter_diagnostics" not in harness_text
     assert "analysis_query" not in harness_text
-    assert "ModelSettings" in harness_text
-    assert "def _resolve_model(" in harness_text
+    assert "ModelSettings" not in harness_text
+    assert "def _resolve_model(" not in harness_text
 
 
 def test_bot_has_no_retired_python_agent_runtime() -> None:
