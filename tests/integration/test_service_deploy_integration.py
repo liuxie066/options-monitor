@@ -2622,7 +2622,7 @@ def test_service_upgrade_bot_prepare_failure_keeps_current_and_precedes_config(m
         if command[:3] == [CURRENT_PYTHON, "-m", "venv"]:
             _create_fake_venv_python_at(Path(command[-1]))
             return subprocess.CompletedProcess(command, 0, stdout="venv\n", stderr="")
-        if command[1:] == ["-c", "import src.application.bot.host; import src.application.bot.runtime"]:
+        if command[1:] == ["-c", service_upgrade_module._DETERMINISTIC_BOT_SMOKE_IMPORT]:
             return subprocess.CompletedProcess(command, 1, stdout="", stderr="Bot import failed\n")
         _fake_dependency_wheel(command)
         return subprocess.CompletedProcess(command, 0, stdout="ok\n", stderr="")
@@ -2640,11 +2640,11 @@ def test_service_upgrade_bot_prepare_failure_keeps_current_and_precedes_config(m
     assert out["symlink_switched"] is False
     assert current.resolve() == previous.resolve()
     assert config_prepare_called is False
-    assert "import src.application.bot.host" in out["error"]
+    assert "import src.application.bot.control.inbound_service" in out["error"]
     assert out["operations"][-1]["returncode"] == 1
     assert out["operations"][-1]["stderr"] == "Bot import failed\n"
     assert out["operations"][-1]["command"] == [str(target / ".venv/bin/python"), "-c",
-                                                "import src.application.bot.host; import src.application.bot.runtime"]
+                                                service_upgrade_module._DETERMINISTIC_BOT_SMOKE_IMPORT]
     assert out["operations"][-1]["ok"] is False
     assert out["runtime_prepare"]["duration_seconds"] >= 0
 
@@ -5322,7 +5322,7 @@ def transition_case(monkeypatch, tmp_path):
                 return result()
             if command[1:2] == ["scripts/release_check.py"] or command == ["./om-agent", "spec"]:
                 return result()
-            if command[1:] == ["-c", "import src.application.bot.host; import src.application.bot.runtime"]:
+            if command[1:] == ["-c", upgrade._DETERMINISTIC_BOT_SMOKE_IMPORT]:
                 return result()
             if command[:3] in (["./om", "config", "build"], ["./om", "config", "build-bot"]):
                 emit("build", command=command)
