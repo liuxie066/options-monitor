@@ -42,6 +42,8 @@ from src.application.analysis.production_baseline import (
     format_mode_b_unit_name,
     parse_and_validate_result_v1_bytes,
     render_production_mode_b_service_unit,
+    resolve_host_codex_binary,
+    _validate_restricted_entrypoint_path,
     validate_mode_b_unit_template,
     validate_production_codex_argv,
     validate_trial_run_id,
@@ -80,9 +82,7 @@ class ProductionAdapterConfig:
     jobs_dir: Path
     proxy_socket_dir: Path | None = None
     enabled: bool = PRODUCTION_ENTRY_ENABLED_DEFAULT
-    codex_bin: str = "/bin/codex"
-    schema_path: str = "/schema/result.json"
-    output_path: str = "/out/result.json"
+    codex_bin: str | None = None
     upstream_model_override: str | None = None
     unit_template: str | None = None
     max_input_bytes: int = 131072
@@ -94,6 +94,8 @@ class ProductionAdapterConfig:
 
     def validate(self) -> None:
         self.unit_config.validate()
+        if self.codex_bin is not None:
+            _validate_restricted_entrypoint_path(self.codex_bin, label="codex_bin")
         self.upstream.validate()
         if self.unit_config.proxy_socket_host_root is not None:
             if self.proxy_socket_dir is None:
@@ -451,7 +453,7 @@ def _read_regular_result_file(path: Path, *, max_bytes: int) -> bytes:
 
 
 def _inspect_out_directory(out_dir: Path) -> tuple[str, ...]:
-    """Return unexpected entries in /out; only result.json and empty home/ tmp/ dirs are allowed."""
+    """Return unexpected entries in /out; only result.json is allowed."""
     if out_dir.is_symlink() or not out_dir.is_dir():
         raise ProductionAnalysisError("ADAPTER_OUT_DIR_INVALID", "/out directory is missing or symlinked")
     unexpected: list[str] = []
@@ -462,15 +464,6 @@ def _inspect_out_directory(out_dir: Path) -> tuple[str, ...]:
         if entry.name == "result.json":
             if not entry.is_file():
                 unexpected.append(f"nonfile:{entry.name}")
-            continue
-        if entry.name in {"home", "tmp"} and entry.is_dir():
-            for dirpath, dirnames, filenames in os.walk(entry, followlinks=False):
-                dp = Path(dirpath)
-                rel_dir = dp.relative_to(out_dir)
-                for dname in dirnames:
-                    unexpected.append(str((rel_dir / dname).as_posix()) + "/")
-                for fname in filenames:
-                    unexpected.append(str((rel_dir / fname).as_posix()))
             continue
         unexpected.append(entry.name)
     return tuple(sorted(unexpected))
@@ -600,17 +593,21 @@ class ProductionModeBAdapter:
 
         try:
             service_unit_text = render_production_mode_b_service_unit(self.config.unit_config)
+            selected_codex = (resolve_host_codex_binary(self.config.codex_bin)
+                              if self._executor is default_systemd_executor and sys.platform == "linux" else (self.config.codex_bin or "/usr/local/bin/codex"))
+            schema_path = f"{self.config.unit_config.mount_root}/input/result.schema.json"
+            output_path = f"{self.config.unit_config.mount_root}/out/result.json"
             codex_argv = build_production_codex_argv(
-                codex_bin=self.config.codex_bin,
-                schema_path=self.config.schema_path,
-                output_path=self.config.output_path,
+                codex_bin=selected_codex,
+                schema_path=schema_path,
+                output_path=output_path,
                 model_id=request.model_id,
             )
             validate_production_codex_argv(
                 codex_argv,
-                expected_codex_bin=self.config.codex_bin,
-                expected_schema_path=self.config.schema_path,
-                expected_output_path=self.config.output_path,
+                expected_codex_bin=selected_codex,
+                expected_schema_path=schema_path,
+                expected_output_path=output_path,
                 real_account_labels=request.real_account_labels,
             )
             reject_forbidden_literals(
@@ -684,11 +681,6 @@ class ProductionModeBAdapter:
             out_dir.mkdir(mode=0o770)
             os.chmod(out_dir, _dir_mode(0o770))
             _apply_sandbox_ownership(out_dir, uid=sandbox_uid, gid=sandbox_gid, require_gid=enforce_gid)
-            for sub_name in ("home", "tmp"):
-                sub_dir = out_dir / sub_name
-                sub_dir.mkdir(mode=0o770)
-                os.chmod(sub_dir, _dir_mode(0o770))
-                _apply_sandbox_ownership(sub_dir, uid=sandbox_uid, gid=sandbox_gid, require_gid=enforce_gid)
             if socket_run_dir is not None:
                 socket_run_dir.mkdir(mode=0o750)
                 os.chmod(socket_run_dir, _dir_mode(0o750))
@@ -710,8 +702,7 @@ class ProductionModeBAdapter:
                     "snapshot_sha256": request.snapshot_sha256,
                     "model_id": request.model_id,
                     "dummy_client_token": dummy_token,
-                    "schema_path": self.config.schema_path,
-                    "output_path": self.config.output_path,
+                    "codex_argv": list(codex_argv),
                 }
             )
             _write_readonly_regular_file(input_file, input_bytes)

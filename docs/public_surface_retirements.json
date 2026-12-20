@@ -1825,6 +1825,51 @@
       "module": "src/application/reports/strike_metrics.py",
       "name": "report_conclusion",
       "reason": "Retired deterministic config_review conclusions; raw configuration, prices and candidate evidence remain available to weekly AI analysis."
+    },
+    {
+      "module": "src/application/analysis/production_baseline.py",
+      "name": "ALLOWED_LINUX_ARCHES",
+      "reason": "Linux light sandbox uses host Codex compatibility probes and standard-library worker entry instead of an immutable pinned root image."
+    },
+    {
+      "module": "src/application/analysis/production_baseline.py",
+      "name": "PINNED_CODEX_ARCH",
+      "reason": "Linux light sandbox uses host Codex compatibility probes and standard-library worker entry instead of an immutable pinned root image."
+    },
+    {
+      "module": "src/application/analysis/production_baseline.py",
+      "name": "PINNED_CODEX_BINARY_SHA256",
+      "reason": "Linux light sandbox uses host Codex compatibility probes and standard-library worker entry instead of an immutable pinned root image."
+    },
+    {
+      "module": "src/application/analysis/production_baseline.py",
+      "name": "PINNED_CODEX_LIBC",
+      "reason": "Linux light sandbox uses host Codex compatibility probes and standard-library worker entry instead of an immutable pinned root image."
+    },
+    {
+      "module": "src/application/analysis/production_baseline.py",
+      "name": "PINNED_CODEX_VERSION",
+      "reason": "Linux light sandbox uses host Codex compatibility probes and standard-library worker entry instead of an immutable pinned root image."
+    },
+    {
+      "module": "src/application/analysis/production_baseline.py",
+      "name": "PRODUCTION_DEFAULT_ENTRYPOINT",
+      "reason": "Linux light sandbox uses host Codex compatibility probes and standard-library worker entry instead of an immutable pinned root image."
+    },
+    {
+      "module": "src/application/analysis/production_baseline.py",
+      "name": "PRODUCTION_DEFAULT_ROOT_IMAGE",
+      "reason": "Linux light sandbox uses host Codex compatibility probes and standard-library worker entry instead of an immutable pinned root image."
+    },
+    {
+      "module": "src/application/analysis/production_baseline.py",
+      "name": "PRODUCTION_DEFAULT_ROOT_IMAGE_OPTIONS",
+      "reason": "Linux light sandbox uses host Codex compatibility probes and standard-library worker entry instead of an immutable pinned root image."
+    },
+    {
+      "module": "src/application/analysis/production_baseline.py",
+      "name": "verify_pinned_codex_binary_file",
+      "reason": "Linux light sandbox uses host Codex compatibility probes and standard-library worker entry instead of an immutable pinned root image."
     }
   ]
 }

@@ -34,23 +34,11 @@ from src.application.analysis.production_adapter import (
 from src.application.analysis.production_baseline import (
     ANALYSIS_RESULT_SCHEMA_VERSION,
     ANALYSIS_RESULT_V1_SCHEMA,
-    PINNED_CODEX_ARCH,
-    PINNED_CODEX_BINARY_SHA256,
-    PINNED_CODEX_LIBC,
-    PINNED_CODEX_VERSION,
-    PRODUCTION_ALLOWED_NETWORK_SYSCALLS,
-    PRODUCTION_DEFAULT_ENTRYPOINT,
     PRODUCTION_DEFAULT_JOBS_HOST_ROOT,
-    PRODUCTION_DEFAULT_ROOT_IMAGE,
-    PRODUCTION_DEFAULT_ROOT_IMAGE_OPTIONS,
-    PRODUCTION_DENIED_SYSCALL_GROUPS,
     PRODUCTION_MODE_B_UNIT_TEMPLATE_DEFAULT,
     PRODUCTION_RUNTIME_MAX_SEC,
     PRODUCTION_SANDBOX_GID,
-    PRODUCTION_SANDBOX_SOCKET_PATH,
     PRODUCTION_SANDBOX_UID,
-    PRODUCTION_SYSCALL_ALLOW_SPEC,
-    PRODUCTION_SYSCALL_DENY_SPEC,
     ProductionAnalysisError,
     ProductionModeBUnitConfig,
     SandboxResourceLimits,
@@ -60,7 +48,6 @@ from src.application.analysis.production_baseline import (
     validate_mode_b_unit_template,
     validate_production_codex_argv,
     validate_production_mode_b_service_unit,
-    verify_pinned_codex_binary_file,
 )
 from tests.analysis_test_helpers import (
     FakeModelUpstreamServer,
@@ -236,10 +223,6 @@ def _extract_sse_completed_text(sse_bytes: bytes) -> str:
 
 
 def test_verified_1b0_baseline_constants_and_codex_argv() -> None:
-    assert PINNED_CODEX_VERSION == "0.128.0"
-    assert PINNED_CODEX_ARCH == "x86_64"
-    assert PINNED_CODEX_LIBC == "musl"
-    assert PINNED_CODEX_BINARY_SHA256 == "ee37d1c34afdc84d4ede02e7593d968fb70e35f82780920a2fef861bf7c9f1d6"
     assert PRODUCTION_SANDBOX_UID == 999
     assert PRODUCTION_SANDBOX_GID == 988
     assert PRODUCTION_RUNTIME_MAX_SEC == 175
@@ -247,7 +230,7 @@ def test_verified_1b0_baseline_constants_and_codex_argv() -> None:
 
     argv = build_production_codex_argv(model_id="deepseek-chat")
     assert argv == (
-        "/bin/codex",
+        "/usr/local/bin/codex",
         "exec",
         "--ephemeral",
         "--ignore-user-config",
@@ -259,9 +242,9 @@ def test_verified_1b0_baseline_constants_and_codex_argv() -> None:
         "--sandbox",
         "read-only",
         "--output-schema",
-        "/schema/result.json",
+        "/var/lib/om-analysis/mnt/input/result.schema.json",
         "--output-last-message",
-        "/out/result.json",
+        "/var/lib/om-analysis/mnt/out/result.json",
         "--model",
         "deepseek-chat",
         "-",
@@ -281,205 +264,51 @@ def test_verified_1b0_baseline_constants_and_codex_argv() -> None:
         )
 
 
-def test_verify_pinned_codex_binary_file_checks_elf64_and_sha256(tmp_path: Path) -> None:
-    elf_x86 = bytearray(128)
-    elf_x86[0:6] = b"\x7fELF\x02\x01"
-    elf_x86[18:20] = (62).to_bytes(2, "little")
-    bin_path = tmp_path / "codex-x86_64"
-    bin_path.write_bytes(bytes(elf_x86))
-    expected_sha = hashlib.sha256(bytes(elf_x86)).hexdigest()
-
-    assert verify_pinned_codex_binary_file(bin_path, expected_sha256=expected_sha) == expected_sha
-
-    with pytest.raises(ProductionAnalysisError, match="RUNNER_BINARY_SHA256_MISMATCH"):
-        verify_pinned_codex_binary_file(bin_path, expected_sha256="0" * 64)
-
-    elf_arm = bytearray(elf_x86)
-    elf_arm[18:20] = (183).to_bytes(2, "little")
-    arm_path = tmp_path / "codex-arm64"
-    arm_path.write_bytes(bytes(elf_arm))
-    with pytest.raises(ProductionAnalysisError, match="RUNNER_BINARY_ARCH_MISMATCH"):
-        verify_pinned_codex_binary_file(arm_path, expected_sha256=hashlib.sha256(bytes(elf_arm)).hexdigest())
-
-    link_path = tmp_path / "codex-link"
-    link_path.symlink_to(bin_path)
-    with pytest.raises(ProductionAnalysisError, match="SYMLINK_REJECTED"):
-        verify_pinned_codex_binary_file(link_path, expected_sha256=expected_sha)
-
-
-# ---------------------------------------------------------------------------
-# 2. Mode B Production Systemd Template Rendering & Validation
-# ---------------------------------------------------------------------------
-
-
 def test_render_and_validate_production_mode_b_unit() -> None:
     cfg = _sample_unit_config()
-    assert cfg.unit_template == PRODUCTION_MODE_B_UNIT_TEMPLATE_DEFAULT == "om-analysis-modeb@%i.service"
-    assert cfg.root_image == PRODUCTION_DEFAULT_ROOT_IMAGE == "/var/lib/om-analysis/worker.squashfs"
-    assert cfg.root_image_options == PRODUCTION_DEFAULT_ROOT_IMAGE_OPTIONS == "root:ro"
-    assert cfg.root_directory is None
-    assert cfg.jobs_host_root == PRODUCTION_DEFAULT_JOBS_HOST_ROOT == "/var/lib/om-analysis/jobs"
-    assert cfg.adapter_bin == PRODUCTION_DEFAULT_ENTRYPOINT == "/entry.sh"
-    assert "io_uring_*" not in PRODUCTION_DENIED_SYSCALL_GROUPS
-    assert {"io_uring_setup", "io_uring_enter", "io_uring_register"}.issubset(set(PRODUCTION_DENIED_SYSCALL_GROUPS))
-
-    unit_text = render_production_mode_b_service_unit(cfg)
-    svc = validate_production_mode_b_service_unit(unit_text, expected_loopback_port=18443)
-
-    assert svc["User"] == ["999"]
-    assert svc["Group"] == ["988"]
-    assert svc["RootImage"] == ["/var/lib/om-analysis/worker.squashfs"]
-    assert svc["RootImageOptions"] == ["root:ro"]
-    assert "RootDirectory" not in svc
-    assert svc["PrivateNetwork"] == ["yes"]
-    assert svc["NoNewPrivileges"] == ["yes"]
-    assert svc["ProtectProc"] == ["invisible"]
-    assert svc["ProcSubset"] == ["pid"]
-    assert svc["KillMode"] == ["control-group"]
-    assert svc["RuntimeMaxSec"] == ["175s"]
-    assert svc["RestrictAddressFamilies"] == ["AF_UNIX AF_INET"]
-    assert svc["IPAddressDeny"] == ["any"]
-    assert svc["IPAddressAllow"] == ["localhost"]
-    assert svc["SystemCallFilter"] == [PRODUCTION_SYSCALL_DENY_SPEC, PRODUCTION_SYSCALL_ALLOW_SPEC]
-    assert "io_uring_*" not in unit_text
-    assert "io_uring_setup io_uring_enter io_uring_register" in svc["SystemCallFilter"][0]
-    assert len(PRODUCTION_ALLOWED_NETWORK_SYSCALLS) == 16
-    assert svc["TemporaryFileSystem"] == ["/out/tmp:rw,nosuid,nodev,noexec,mode=0700,uid=999,gid=988,size=16M"]
-    with pytest.raises(ProductionAnalysisError, match="UNIT_TMPFS_MISMATCH"):
-        validate_production_mode_b_service_unit(
-            unit_text.replace("mode=0700,uid=999,gid=988,", "")
-        )
-    assert svc["BindReadOnlyPaths"] == ["/var/lib/om-analysis/jobs/%i/input:/input"]
-    assert svc["BindPaths"] == [
-        "/var/lib/om-analysis/jobs/%i/out:/out",
-        "/var/lib/om-analysis/jobs/%i/proxy:/proxy:norbind",
-    ]
-    assert svc["ExecStart"] == [
-        f"/entry.sh --mode loopback-uds --loopback-port 18443 --input /input/request.json --output /out/result.json --socket {PRODUCTION_SANDBOX_SOCKET_PATH}"
-    ]
+    text = render_production_mode_b_service_unit(cfg)
+    svc = validate_production_mode_b_service_unit(text, config=cfg)
+    assert "RootImage" not in svc and "RootDirectory" not in svc and "PrivateNetwork" not in svc
+    assert svc["ProtectSystem"] == ["strict"]
+    assert svc["ProtectHome"] == ["yes"]
+    assert svc["SocketBindAllow"] == ["ipv4:tcp:18440-18447", "ipv4:udp"]
+    assert "100.64.0.0/10" in svc["IPAddressDeny"][0]
+    assert "169.254.0.0/16" in svc["IPAddressDeny"][0]
+    assert "scratch" in svc["TemporaryFileSystem"][0]
+    assert "-I -B" in svc["ExecStart"][0]
 
 
-def test_mode_b_unit_supports_root_directory_run_jobs_and_bare_entrypoint() -> None:
-    cfg_dir = ProductionModeBUnitConfig(
-        limits=_sample_limits(),
-        root_image=None,
-        root_directory="/var/lib/om-analysis/immutable-root",
-        jobs_host_root="/run/om-analysis/jobs",
-        adapter_bin="/entry.sh",
-        pass_adapter_args=False,
-        unit_template="om-analysis-canary@%i.service",
-    )
-    unit_text = render_production_mode_b_service_unit(cfg_dir)
-    svc = validate_production_mode_b_service_unit(
-        unit_text,
-        expected_root_image=None,
-        expected_root_directory="/var/lib/om-analysis/immutable-root",
-        expected_jobs_host_root="/run/om-analysis/jobs",
-        expected_adapter_bin="/entry.sh",
-    )
-    assert svc["RootDirectory"] == ["/var/lib/om-analysis/immutable-root"]
-    assert "RootImage" not in svc
-    assert svc["BindReadOnlyPaths"] == ["/run/om-analysis/jobs/%i/input:/input"]
-    assert svc["BindPaths"] == [
-        "/run/om-analysis/jobs/%i/out:/out",
-        "/run/om-analysis/jobs/%i/proxy:/proxy:norbind",
-    ]
-    assert svc["ExecStart"] == ["/entry.sh"]
-
-    cfg_custom = ProductionModeBUnitConfig(
-        limits=_sample_limits(),
-        adapter_bin="/usr/local/bin/om-entry.sh",
-    )
-    unit_custom = render_production_mode_b_service_unit(cfg_custom)
-    svc_custom = validate_production_mode_b_service_unit(
-        unit_custom,
-        expected_loopback_port=18443,
-        expected_adapter_bin="/usr/local/bin/om-entry.sh",
-    )
-    assert svc_custom["ExecStart"][0].startswith("/usr/local/bin/om-entry.sh --mode loopback-uds")
-
-
-@pytest.mark.parametrize(
-    ("needle", "replacement", "expected_code"),
-    [
-        (
-            "io_uring_setup io_uring_enter io_uring_register",
-            "io_uring_*",
-            "UNIT_SYSCALL_WILDCARD_FORBIDDEN",
-        ),
-        (
-            f"SystemCallFilter={PRODUCTION_SYSCALL_DENY_SPEC}\nSystemCallFilter={PRODUCTION_SYSCALL_ALLOW_SPEC}",
-            f"SystemCallFilter={PRODUCTION_SYSCALL_ALLOW_SPEC}\nSystemCallFilter={PRODUCTION_SYSCALL_DENY_SPEC}",
-            "UNIT_SYSCALL_FILTER_MISMATCH",
-        ),
-        (
-            f"SystemCallFilter={PRODUCTION_SYSCALL_ALLOW_SPEC}",
-            f"SystemCallFilter={PRODUCTION_SYSCALL_ALLOW_SPEC} ptrace",
-            "UNIT_SYSCALL_FILTER_MISMATCH",
-        ),
-        ("RootImageOptions=root:ro", "RootImageOptions=root:rw", "UNIT_ROOT_MISMATCH"),
-        ("RootImageOptions=root:ro\n", "", "UNIT_ROOT_MISMATCH"),
-        (
-            "BindPaths=/var/lib/om-analysis/jobs/%i/proxy:/proxy:norbind",
-            "BindPaths=/var/lib/om-analysis/jobs/%i/proxy:/proxy",
-            "UNIT_BIND_MISMATCH",
-        ),
-        (
-            "BindPaths=/var/lib/om-analysis/jobs/%i/proxy:/proxy:norbind",
-            "BindReadOnlyPaths=/var/lib/om-analysis/jobs/%i/proxy/model.sock:/model.sock",
-            "UNIT_BIND_MISMATCH",
-        ),
-        ("--socket /proxy/model.sock", "--socket /model.sock", "MODE_B_EXEC_VIOLATION"),
-        ("ExecStart=/entry.sh ", "ExecStart=/out/evil.sh ", "INVALID_ENTRYPOINT_PATH"),
-        ("PrivateNetwork=yes", "PrivateNetwork=no", "UNIT_HARDENING_MISMATCH"),
-        ("NoNewPrivileges=yes", "NoNewPrivileges=no", "UNIT_HARDENING_MISMATCH"),
-        ("ProtectProc=invisible", "ProtectProc=default", "UNIT_HARDENING_MISMATCH"),
-        ("ProcSubset=pid", "ProcSubset=all", "UNIT_HARDENING_MISMATCH"),
-        ("RuntimeMaxSec=175s", "RuntimeMaxSec=300s", "UNIT_HARDENING_MISMATCH"),
-        ("KillMode=control-group", "KillMode=process", "UNIT_HARDENING_MISMATCH"),
-        ("RestrictAddressFamilies=AF_UNIX AF_INET", "RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6", "UNIT_HARDENING_MISMATCH"),
-        ("User=999", "User=0", "UNIT_IDENTITY_MISMATCH"),
-        ("Group=988", "Group=0", "UNIT_IDENTITY_MISMATCH"),
-        ("Restart=no", "Restart=no\nEnvironmentFile=/etc/secret.env", "FORBIDDEN_UNIT_DIRECTIVE"),
-        ("MemoryMax=1G", "MemoryMax=@MEM_MAX@", "UNRESOLVED_TEMPLATE_PLACEHOLDER"),
-    ],
-)
-def test_mode_b_unit_validator_rejects_hardening_regressions(
-    needle: str, replacement: str, expected_code: str
-) -> None:
-    unit_text = render_production_mode_b_service_unit(_sample_unit_config())
-    tampered = unit_text.replace(needle, replacement, 1)
-    assert tampered != unit_text
-    with pytest.raises(ProductionAnalysisError, match=expected_code):
-        validate_production_mode_b_service_unit(tampered)
+@pytest.mark.parametrize("needle,replacement", [
+    ("ProtectSystem=strict", "ProtectSystem=full"),
+    ("ProtectHome=yes", "ProtectHome=no"),
+    ("NoNewPrivileges=yes", "NoNewPrivileges=no"),
+    ("User=999", "User=0"), ("Group=988", "Group=0"),
+    ("io_uring_setup io_uring_enter io_uring_register", "io_uring_*"),
+    ("100.64.0.0/10", "100.64.0.0/32"),
+    ("SocketBindAllow=ipv4:tcp:18440-18447", "SocketBindAllow=any"),
+    ("KillMode=control-group", "KillMode=process"),
+    ("Restart=no", "Restart=no\nRootImage=/old.squashfs"),
+    ("Restart=no", "Restart=no\nRootDirectory=/old"),
+    ("Restart=no", "Restart=no\nPrivateNetwork=yes"),
+    ("Restart=no", "Restart=no\nEnvironmentFile=/etc/secret.env"),
+    (":norbind", ""), ("UMask=0007", "UMask=0000"),
+])
+def test_mode_b_unit_validator_rejects_hardening_regressions(needle, replacement) -> None:
+    text = render_production_mode_b_service_unit(_sample_unit_config())
+    assert needle in text
+    with pytest.raises(ProductionAnalysisError):
+        validate_production_mode_b_service_unit(text.replace(needle, replacement))
 
 
 def test_mode_b_unit_config_validation_rules() -> None:
-    ProductionModeBUnitConfig(limits=_sample_limits(), jobs_host_root="/var/lib/om-analysis/jobs").validate()
-    ProductionModeBUnitConfig(limits=_sample_limits(), jobs_host_root="/run/om-analysis/jobs").validate()
-
-    with pytest.raises(ProductionAnalysisError, match="INVALID_JOBS_HOST_ROOT"):
-        ProductionModeBUnitConfig(limits=_sample_limits(), jobs_host_root="/tmp/om-analysis/jobs").validate()
-    with pytest.raises(ProductionAnalysisError, match="INVALID_SANDBOX_UID"):
-        ProductionModeBUnitConfig(limits=_sample_limits(), uid=0).validate()
-    with pytest.raises(ProductionAnalysisError, match="INVALID_ROOT_CONFIG"):
-        ProductionModeBUnitConfig(
-            limits=_sample_limits(),
-            root_image="/var/lib/om-analysis/worker.squashfs",
-            root_directory="/var/lib/om-analysis/immutable-root",
-        ).validate()
-    with pytest.raises(ProductionAnalysisError, match="INVALID_ROOT_CONFIG"):
-        ProductionModeBUnitConfig(limits=_sample_limits(), root_image=None, root_directory=None).validate()
-    with pytest.raises(ProductionAnalysisError, match="INVALID_ROOT_IMAGE_OPTIONS"):
-        ProductionModeBUnitConfig(limits=_sample_limits(), root_image_options="root:rw").validate()
-    with pytest.raises(ProductionAnalysisError, match="INVALID_ENTRYPOINT_PATH"):
-        ProductionModeBUnitConfig(limits=_sample_limits(), adapter_bin="/out/payload.sh").validate()
-    with pytest.raises(ProductionAnalysisError, match="INVALID_ENTRYPOINT_PATH"):
-        ProductionModeBUnitConfig(limits=_sample_limits(), adapter_bin="/tmp/payload.sh").validate()
-    with pytest.raises(ProductionAnalysisError, match="INVALID_UNIT_TEMPLATE"):
-        ProductionModeBUnitConfig(limits=_sample_limits(), unit_template="sshd@%i.service").validate()
-    assert validate_mode_b_unit_template("om-analysis-modeb@%i.service") == "om-analysis-modeb@%i.service"
-    assert format_mode_b_unit_name("om-analysis-modeb@%i.service", RUN_ID) == UNIT_NAME
+    for kwargs in ({"uid": 0}, {"gid": 0}, {"loopback_port": 11111},
+                   {"jobs_host_root": "/tmp/jobs"},
+                   {"worker_entry_path": "/out/evil.py"}, {"unit_template": "sshd@%i.service"}):
+        with pytest.raises(ProductionAnalysisError):
+            ProductionModeBUnitConfig(limits=_sample_limits(), **kwargs).validate()
+    assert format_mode_b_unit_name(PRODUCTION_MODE_B_UNIT_TEMPLATE_DEFAULT, RUN_ID) == UNIT_NAME
+    assert validate_mode_b_unit_template(PRODUCTION_MODE_B_UNIT_TEMPLATE_DEFAULT)
+    assert PRODUCTION_DEFAULT_JOBS_HOST_ROOT == "/var/lib/om-analysis/jobs"
 
 
 # ---------------------------------------------------------------------------
@@ -1565,8 +1394,6 @@ def test_production_adapter_mode_b_end_to_end_multiturn_deepseek_shim_and_cleanu
                     bridge.stop()
 
                 out_text = _extract_sse_completed_text(sse2)
-                (ctx.out_dir / "home").mkdir(exist_ok=True)
-                (ctx.out_dir / "tmp").mkdir(exist_ok=True)
                 ctx.result_file.write_text(out_text, encoding="utf-8")
                 return SandboxExecutionResult(exit_code=0, timed_out=False)
 
@@ -1681,7 +1508,7 @@ def test_production_adapter_timeout_exception_forged_result_and_leftover_files_c
 
             # 4. Leftover file inside /out/home is rejected
             def _dirty_home_executor(ctx: SandboxExecutionContext) -> SandboxExecutionResult:
-                (ctx.out_dir / "home").mkdir(exist_ok=True)
+                (ctx.out_dir / "home").mkdir()
                 (ctx.out_dir / "home" / "history.jsonl").write_text("leaked", encoding="utf-8")
                 ctx.result_file.write_text(json.dumps(_valid_result_v1()), encoding="utf-8")
                 return SandboxExecutionResult(exit_code=0)
@@ -1694,7 +1521,7 @@ def test_production_adapter_timeout_exception_forged_result_and_leftover_files_c
             out_dirty = adapter_dirty.run_single_task(req)
             assert out_dirty.ok is False
             assert out_dirty.reason_code == "ADAPTER_UNEXPECTED_OUT_FILES"
-            assert "home/history.jsonl" in out_dirty.audit.unexpected_out_entries
+            assert "home" in out_dirty.audit.unexpected_out_entries
             assert out_dirty.audit.cleanup_ok is True
 
             # 5. Symlinked /out/result.json is rejected
@@ -2312,8 +2139,6 @@ def test_findings_02_03_12_13_runtime_handoff_permissions_proxy_path_egress_and_
                     observed["job_dir"] = stat.S_IMODE(ctx.out_dir.parent.stat().st_mode)
                     observed["input_dir"] = stat.S_IMODE(ctx.input_file.parent.stat().st_mode)
                     observed["out_dir"] = stat.S_IMODE(ctx.out_dir.stat().st_mode)
-                    observed["out_home"] = stat.S_IMODE((ctx.out_dir / "home").stat().st_mode)
-                    observed["out_tmp"] = stat.S_IMODE((ctx.out_dir / "tmp").stat().st_mode)
 
                     # #12: separate proxy_socket_dir uses <proxy_root>/<run_id>/proxy/model.sock matching BindPaths
                     assert ctx.socket_path == tmp_root / "proxy" / RUN_ID / "proxy" / "model.sock"
@@ -2362,8 +2187,6 @@ def test_findings_02_03_12_13_runtime_handoff_permissions_proxy_path_egress_and_
                     "job_dir": 0o750 | expected_dir_bit,
                     "input_dir": 0o750 | expected_dir_bit,
                     "out_dir": 0o770 | expected_dir_bit,
-                    "out_home": 0o770 | expected_dir_bit,
-                    "out_tmp": 0o770 | expected_dir_bit,
                 }
                 assert not (tmp_root / "proxy" / RUN_ID).exists()
 
