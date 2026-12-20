@@ -144,6 +144,16 @@ execution; aggregate tools without an account retain their existing defaults.
 
 ## Bot evidence projection and Wheel activation
 
+For successful canonical Tool responses, `model_observation()` preserves the exact
+strings at `data.next_cursor` and `data.pagination.next_cursor` before checking the
+observation budget. These opaque continuation values can contain fragments such as
+`om_` that also match provider identifier redaction; they must not be rewritten as
+body text. Continue with the same query scope and filters. Body fields still redact
+provider identifiers, and audit projections replace cursors with SHA-256 hashes.
+Projection does not modify the original response. Regression coverage:
+`test_model_capital_cursor_with_provider_like_signature_can_continue` and
+`test_model_cursor_preservation_keeps_body_redaction_and_audit_hashes`.
+
 For “Wheel 有没有正常激活？”, use the existing read-only status tool:
 
 ```bash

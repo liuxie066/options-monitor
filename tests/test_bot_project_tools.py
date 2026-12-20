@@ -89,6 +89,28 @@ def test_unknown_context_source_remains_redacted(source):
         assert tools.redact_model_observation(wrong_owner) == redact_value(wrong_owner)
 
 
+def test_model_cursor_preservation_keeps_body_redaction_and_audit_hashes():
+    import hashlib
+    from copy import deepcopy
+
+    cursor = "opaque-page.om_cursor_fixture"
+    response = {"ok": True, "data": {
+        "basis": "evaluation", "rows": [{"kind": "allocation", "note": "provider om_body_fixture"}],
+        "next_cursor": cursor, "pagination": {"next_cursor": cursor},
+    }}
+    original = deepcopy(response)
+    observed = tools.model_observation("option_performance_report", response)
+    assert observed["ok"]
+    assert observed["data"]["rows"][0]["note"] == "provider ***REDACTED_ID***"
+    audit = tools.audit_tool_event_payload(response)
+    expected_hash = {"sha256": hashlib.sha256(cursor.encode("utf-8")).hexdigest()}
+    assert audit["data"]["next_cursor"] == expected_hash
+    assert audit["data"]["pagination"]["next_cursor"] == expected_hash
+    assert audit["data"]["rows"][0]["note"] == "provider ***REDACTED_ID***"
+    assert response == original
+    assert (observed["data"]["next_cursor"], observed["data"]["pagination"]["next_cursor"]) == (cursor, cursor)
+
+
 @pytest.mark.parametrize("action", ["list", "search"])
 @pytest.mark.parametrize("controls", [{"max_lines": 40}, {"start_line": 2}])
 def test_line_controls_error_is_actionable_through_gateway_and_host(tmp_path, monkeypatch, action, controls):

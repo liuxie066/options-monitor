@@ -234,6 +234,45 @@ def test_capital_days_and_sharpe_use_one_signed_origin_through_the_last_page(tmp
         assert rows[-1]["currency"] == "USD" and rows[-1]["allocated_return"]["value"] is None
 
 
+def test_model_capital_cursor_with_provider_like_signature_can_continue(tmp_path, monkeypatch):
+    from src.application import query_cursor
+    from src.application.bot import tools
+
+    writer, _, evidence = bound(tmp_path, monkeypatch, market="hk", mixed=True)
+    period = EvaluationWindow("statement", START, START + 60 * DAY)
+    facts, _ = daily_pool(writer, period, currency="HKD")
+    evidence.write_text(json.dumps(facts))
+    monkeypatch.setenv("OM_PERFORMANCE_EVIDENCE_FILE", str(evidence))
+    # This synthetic key and clock make the real fixture's signature start with
+    # om_: an opaque continuation must not be mistaken for a provider identifier.
+    monkeypatch.setattr(query_cursor, "_key", lambda: "synthetic-redaction-cursor-74884")
+    monkeypatch.setattr(signed_cursor, "time", SimpleNamespace(time=lambda: 1_800_000_000))
+    request = {"basis": "evaluation", "account": "lx", "config_key": "hk",
+               "as_of_date": "2026-03-01", "eval_view": "capital"}
+
+    def read(cursor=None):
+        supplied = request if cursor is None else {**request, "cursor": cursor}
+        payload, error = tools.build_tool_payload("option_performance_report", supplied)
+        assert error is None
+        return tools.call_read_tool("option_performance_report", payload,
+                                    allowed_tools=("option_performance_report",))
+
+    first = read()
+    assert first["ok"], first.get("error")
+    cursor = first["data"]["next_cursor"]
+    assert cursor.rsplit(".", 1)[1].startswith("om_")
+    original_next = read(cursor)
+    assert original_next["ok"], original_next.get("error")
+    assert len(original_next["data"]["rows"]) == 14
+
+    observed = tools.model_observation("option_performance_report", first)
+    assert observed["ok"], observed.get("error")
+    projected_next = read(observed["data"]["next_cursor"])
+    assert projected_next["ok"], projected_next.get("error")
+    assert observed["data"]["next_cursor"] == cursor
+    assert projected_next["data"] == original_next["data"]
+
+
 def test_bad_usd_allocation_keeps_both_currencies_and_strategy_amounts(tmp_path, monkeypatch):
     from test_evaluation_phase1 import BATCH
     _, _, path = paired_pool(tmp_path, monkeypatch)

@@ -947,6 +947,14 @@ def model_observation(tool_name: str, response: dict[str, Any]) -> dict[str, Any
     if not isinstance(clean, dict):
         return {"ok": False, "tool_name": tool_name, "error": {"code": "INVALID_RESULT"}}
     data = clean.get("data")
+    if clean.get("ok") is True and isinstance(data, dict):
+        # Canonical continuation tokens are opaque protocol values, not body text.
+        original_data = response["data"]
+        for source, target in ((original_data, data), (original_data.get("pagination"), data.get("pagination"))):
+            if isinstance(source, dict) and isinstance(target, dict):
+                cursor = source.get("next_cursor")
+                if isinstance(cursor, str):
+                    target["next_cursor"] = cursor
     if tool_name == "runtime_runs" and isinstance(data, dict):
         for row in data.get("runs") or ():
             if not isinstance(row, dict):
