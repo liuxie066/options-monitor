@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+## 4.6.106 - 2026-12-20
+
+### New Features
+- 默认开启私聊 `/prompt` 实时分析与周报 AI 分析接线：将 `PRODUCTION_ENTRY_ENABLED_DEFAULT` 切为默认开启（支持 `OM_ANALYSIS_ENABLED=0` / `--no-analysis` 显式关闭），新增宿主机零落盘 DeepSeek 凭据读取与独立 `om analysis weekly` 入口，并在 `om report run config_review` 完成后自动衔接 `weekly_export` 与 Mode B 沙箱产出分析结果（AI 分析失败或超时绝不影响主周报产物与成功退出码）；飞书 WebSocket 服务端新增独立分析工作线程，保证慢分析不阻塞确定性命令（#1525）。
+
+### Improvements
+- 彻底瘦身旧自研 Harness 兼容壳与 `src/application/analysis/` 试验及离线模拟层：移除 `trial_1b0/`、`egress_guard`、`scope_manifest`、`offline_*` 模块及已退役旧 Bot 壳层与废弃测试（净减超 2 万行代码），仅保留支撑实机 DeepSeek 跑通的精简 Mode B 核心并补齐 `/out/tmp` 挂载属主参数（#1523）。
+
+### Bug Fixes
+- 修复 ECS 非 root 生产环境下的凭据、权限、取消与超时稳定性问题（F1–F8）：为周报定时模板同步物化 `om-llm-deepseek-api-key` 并在 `feature_aware_credentials` 下保留 `feishu-ws` 所需 DeepSeek 凭据；为 Mode B 单元补充 `UMask=0007`、保留 Linux 目录 `S_ISGID` 位并强校验沙箱属组；在 `/input/runtime.json` 与 `/input/request.json` 透传统一 `snapshot_sha256`；接入 `BotHostStore` 支持在途 `/prompt` 取消、迟到回复拦截、180 秒审计预算分离、SQLite 锁等待保底与停机可中断清场，同时消除合成 `"default"` 账户名误杀与多账户静默截断（#1525）。
+
 ## 4.6.105 - 2026-12-20
 
 ### New Features
