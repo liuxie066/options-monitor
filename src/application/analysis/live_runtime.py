@@ -34,7 +34,6 @@ from src.application.analysis.production_adapter import (
 )
 from src.application.analysis.production_baseline import (
     PRODUCTION_DEFAULT_JOBS_HOST_ROOT,
-    PRODUCTION_DEFAULT_ROOT_IMAGE,
     PRODUCTION_ENTRY_ENABLED_DEFAULT,
     PRODUCTION_MODE_B_UNIT_TEMPLATE_DEFAULT,
     ProductionAnalysisError,
@@ -69,7 +68,7 @@ WEEKLY_ANALYSIS_GUIDANCE = (
     "Treat representative_samples as bounded diagnostic examples (check occurrence_count "
     "and candidate_summary.compaction), not an exhaustive contract list. "
     "Use snapshot_timeline, snapshots, rejection_stats.coverage, and gaps for completeness. "
-    "Preserve run_id, kind, scope, and snapshot_sha256 exactly as provided in /input/runtime.json."
+    "Preserve run_id, kind, scope, and snapshot_sha256 exactly as provided in this task request."
 )
 
 _ACCOUNT_ALIAS_ORDER: tuple[str, ...] = ("account_a", "account_b")
@@ -199,9 +198,14 @@ def build_default_production_adapter(
     """Build the lean Mode B production adapter using verified 1b-0 defaults."""
     env = os.environ if environ is None else environ
     selected_model = str(model_id or default_analysis_model(environ=env)).strip() or DEFAULT_ANALYSIS_MODEL
-    jobs_root = str(env.get("OM_ANALYSIS_JOBS_DIR") or PRODUCTION_DEFAULT_JOBS_HOST_ROOT).strip()
-    root_image = str(env.get("OM_ANALYSIS_ROOT_IMAGE") or PRODUCTION_DEFAULT_ROOT_IMAGE).strip()
-    unit_template = str(env.get("OM_ANALYSIS_UNIT_TEMPLATE") or PRODUCTION_MODE_B_UNIT_TEMPLATE_DEFAULT).strip()
+    jobs_root = str(env.get("OM_ANALYSIS_JOBS_DIR") or "").strip() or PRODUCTION_DEFAULT_JOBS_HOST_ROOT
+    codex_bin = str(env.get("OM_ANALYSIS_CODEX_BIN") or "").strip() or None
+    unit_template = str(env.get("OM_ANALYSIS_UNIT_TEMPLATE") or "").strip() or PRODUCTION_MODE_B_UNIT_TEMPLATE_DEFAULT
+
+    python_override = str(env.get("OM_ANALYSIS_PYTHON_BIN") or "").strip()
+    if python_override and python_override != "/usr/bin/python3":
+        raise ProductionAnalysisError("ANALYSIS_PYTHON_REQUIRES_UNIT_INSTALL",
+                                      "Python changes require rendering and installing the systemd unit")
 
     limits = SandboxResourceLimits(
         file_max="32M",
@@ -212,7 +216,6 @@ def build_default_production_adapter(
     )
     unit_config = ProductionModeBUnitConfig(
         limits=limits,
-        root_image=root_image,
         jobs_host_root=jobs_root,
         unit_template=unit_template,
     )
@@ -223,6 +226,7 @@ def build_default_production_adapter(
     )
     cfg_kwargs: dict[str, Any] = {
         "unit_config": unit_config,
+        "codex_bin": codex_bin,
         "upstream": upstream,
         "allowed_models": frozenset({selected_model}),
         "jobs_dir": Path(jobs_root),

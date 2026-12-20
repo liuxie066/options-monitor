@@ -1,16 +1,19 @@
-"""Phase 1b-1 verified 1b-0 production baseline, Codex 0.128.0 argv contract, and Mode B systemd template."""
+"""Linux light sandbox, host Codex compatibility probes and analysis result contract."""
 
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
-import hashlib
 import math
 import os
 from pathlib import Path
 import re
+import shutil
+import subprocess
 import stat
+import sys
+import threading
 from typing import Any
 
 from src.application.analysis.contracts import (
@@ -36,17 +39,12 @@ UNRESOLVED_PLACEHOLDER_RE = re.compile(r"@[A-Z0-9_]+@")
 FACT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
 UNIT_RE = re.compile(r"^[A-Za-z0-9_%./-]{1,32}$")
 
-ALLOWED_LINUX_ARCHES = frozenset({"x86_64", "aarch64"})
 ALLOWED_RESULT_KINDS = frozenset({"weekly", "instant"})
 
 
 PRODUCTION_ENTRY_ENABLED_DEFAULT = True
 
 PINNED_CODEX_CLI_NAME = "codex"
-PINNED_CODEX_VERSION = "0.128.0"
-PINNED_CODEX_ARCH = "x86_64"
-PINNED_CODEX_LIBC = "musl"
-PINNED_CODEX_BINARY_SHA256 = "ee37d1c34afdc84d4ede02e7593d968fb70e35f82780920a2fef861bf7c9f1d6"
 
 PINNED_CODEX_BASELINE_FLAGS: tuple[str, ...] = (
     "--ephemeral",
@@ -63,17 +61,13 @@ PRODUCTION_RUNTIME_MAX_SEC = 175
 PRODUCTION_TIMEOUT_STOP_SEC = 5
 PRODUCTION_OUT_TMPFS_DEFAULT_SIZE = "16M"
 PRODUCTION_DEFAULT_LOOPBACK_PORT = 18443
-PRODUCTION_DEFAULT_ROOT_IMAGE = "/var/lib/om-analysis/worker.squashfs"
-PRODUCTION_DEFAULT_ROOT_IMAGE_OPTIONS = "root:ro"
 PRODUCTION_DEFAULT_JOBS_HOST_ROOT = "/var/lib/om-analysis/jobs"
 PRODUCTION_MODE_B_UNIT_TEMPLATE_DEFAULT = "om-analysis-modeb@%i.service"
-PRODUCTION_DEFAULT_ENTRYPOINT = "/entry.sh"
-PRODUCTION_SANDBOX_PROXY_DIR = "/proxy"
-PRODUCTION_SANDBOX_SOCKET_PATH = "/proxy/model.sock"
+PRODUCTION_SANDBOX_PROXY_DIR = "/var/lib/om-analysis/mnt/proxy"
+PRODUCTION_SANDBOX_SOCKET_PATH = PRODUCTION_SANDBOX_PROXY_DIR + "/model.sock"
 
 PRODUCTION_DENIED_SYSCALL_GROUPS: tuple[str, ...] = (
-    "~@network-io",
-    "@mount",
+    "~@mount",
     "@reboot",
     "@swap",
     "@raw-io",
@@ -639,10 +633,12 @@ def _validate_clean_abs_path(value: str, *, label: str) -> str:
 
 def _validate_restricted_entrypoint_path(value: str, *, label: str = "adapter_bin") -> str:
     clean = _validate_clean_abs_path(value, label=label)
+    if UNRESOLVED_PLACEHOLDER_RE.search(clean):
+        raise ProductionAnalysisError("INVALID_ENTRYPOINT_PATH", f"{label} contains unresolved placeholders")
     if clean == "/":
         raise ProductionAnalysisError("INVALID_ENTRYPOINT_PATH", f"{label} must point to a file inside the read-only root")
     if not all(
-        ("a" <= ch <= "z") or ("A" <= ch <= "Z") or ("0" <= ch <= "9") or ch in "._/-"
+        ("a" <= ch <= "z") or ("A" <= ch <= "Z") or ("0" <= ch <= "9") or ch in "._/-@"
         for ch in clean
     ):
         raise ProductionAnalysisError("INVALID_ENTRYPOINT_PATH", f"{label} contains disallowed path characters")
@@ -650,7 +646,7 @@ def _validate_restricted_entrypoint_path(value: str, *, label: str = "adapter_bi
         if clean == prefix or clean.startswith(f"{prefix}/"):
             raise ProductionAnalysisError(
                 "INVALID_ENTRYPOINT_PATH",
-                f"{label} must reside inside the immutable root image, not under {prefix}",
+                f"{label} must reside inside the read-only host paths, not under {prefix}",
             )
     return clean
 
@@ -682,67 +678,77 @@ def format_mode_b_unit_name(template_name: str, run_id: str) -> str:
     return clean_tpl.replace("%i", run_id, 1)
 
 
-def verify_pinned_codex_binary_file(
-    path: Path,
-    *,
-    expected_sha256: str = PINNED_CODEX_BINARY_SHA256,
-    expected_arch: str = PINNED_CODEX_ARCH,
-) -> str:
-    """Verify a local Linux ELF64 runner binary matches the pinned 1b-0 SHA-256 without executing it."""
-    if expected_arch not in ALLOWED_LINUX_ARCHES:
-        raise ProductionAnalysisError("INVALID_LINUX_ARCH", f"Unsupported Linux arch: {expected_arch!r}")
-    if path.is_symlink():
-        raise ProductionAnalysisError("SYMLINK_REJECTED", "Pinned Codex binary path must not be a symlink")
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+_CODEX_COMPAT_CACHE: set[tuple[str, int, int, int, int]] = set()
+_CODEX_COMPAT_LOCK = threading.Lock()
+_CODEX_REQUIRED_FLAGS = (
+    "--ephemeral", "--ignore-user-config", "--skip-git-repo-check",
+    "--output-schema", "--output-last-message", "--sandbox",
+)
+
+
+def resolve_host_codex_binary(path: str | None = None) -> str:
+    """Discover and locally probe Codex once per file identity/metadata; never run a task."""
+    candidate = path if path is not None else (os.environ.get("OM_ANALYSIS_CODEX_BIN", "").strip() or shutil.which("codex") or "/usr/local/bin/codex")
+    _validate_restricted_entrypoint_path(candidate, label="codex_bin")
+    candidate_path = Path(candidate)
+    if candidate_path.is_symlink():
+        target = candidate_path.readlink()
+        if target.is_absolute():
+            _validate_restricted_entrypoint_path(str(target), label="codex_bin")
+    binary = candidate_path.resolve()
+    # Linux npm distributions keep the native executable alongside the JS wrapper.
+    if binary.suffix == ".js":
+        import platform
+        triple = {"x86_64": "x86_64-unknown-linux-musl", "aarch64": "aarch64-unknown-linux-musl"}.get(platform.machine())
+        if triple:
+            package = binary.parent.parent
+            platform_package = "codex-linux-x64" if platform.machine() == "x86_64" else "codex-linux-arm64"
+            for root in (
+                package,
+                package / "node_modules" / "@openai" / platform_package,
+                package.parent / platform_package,
+                package.parent.parent / "@openai" / platform_package,
+            ):
+                for relative in ("bin/codex", "codex/codex"):
+                    native = root / "vendor" / triple / relative
+                    if native.is_file():
+                        binary = native.resolve()
+                        break
+                if binary != Path(candidate).resolve():
+                    break
+    clean = _validate_restricted_entrypoint_path(str(binary), label="codex_bin")
     try:
-        fd = os.open(str(path), flags)
-    except OSError as exc:
-        raise ProductionAnalysisError("RUNNER_BINARY_UNREADABLE", f"Cannot open runner binary: {type(exc).__name__}") from exc
-    try:
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode):
-            raise ProductionAnalysisError("RUNNER_BINARY_NOT_REGULAR", "Pinned Codex binary must be a regular file")
-        if st.st_size < 64:
-            raise ProductionAnalysisError("RUNNER_BINARY_INVALID", "Pinned Codex binary is truncated")
-        hasher = hashlib.sha256()
-        first = os.read(fd, 65536)
-        header = first[:64]
-        expected_machine = {"x86_64": 62, "aarch64": 183}[expected_arch]
-        if (
-            len(header) < 64
-            or not header.startswith(b"\x7fELF\x02\x01")
-            or int.from_bytes(header[18:20], "little") != expected_machine
-        ):
-            raise ProductionAnalysisError(
-                "RUNNER_BINARY_ARCH_MISMATCH",
-                f"Runner binary is not a valid Linux ELF64 {expected_arch} executable",
-            )
-        hasher.update(first)
-        while True:
-            chunk = os.read(fd, 65536)
-            if not chunk:
-                break
-            hasher.update(chunk)
-        digest = hasher.hexdigest()
-    finally:
-        os.close(fd)
-    if digest != expected_sha256:
-        raise ProductionAnalysisError(
-            "RUNNER_BINARY_SHA256_MISMATCH",
-            "Runner binary SHA-256 does not match verified 1b-0 pin",
-            details={"expected": expected_sha256, "actual": digest},
-        )
-    return digest
+        info = binary.stat()
+        if not binary.is_file() or not os.access(binary, os.X_OK):
+            raise OSError("not executable")
+        if sys.platform == "linux":
+            required = (stat.S_IRUSR | stat.S_IXUSR) if info.st_uid == 999 else (
+                (stat.S_IRGRP | stat.S_IXGRP) if info.st_gid == 988 else (stat.S_IROTH | stat.S_IXOTH))
+            if info.st_mode & required != required:
+                raise OSError("Codex is not readable/executable by the sandbox identity")
+        key = (clean, info.st_dev, info.st_ino, info.st_mtime_ns, info.st_size)
+        with _CODEX_COMPAT_LOCK:
+            if key not in _CODEX_COMPAT_CACHE:
+                env = {"PATH": "/usr/local/bin:/usr/bin:/bin"}
+                version = subprocess.run([clean, "--version"], capture_output=True, timeout=10, env=env, check=True)
+                help_result = subprocess.run([clean, "exec", "--help"], capture_output=True, timeout=10, env=env, check=True)
+                help_text = help_result.stdout.decode("utf-8", errors="replace")
+                if not version.stdout.startswith(b"codex-cli ") or any(flag not in help_text.split() for flag in _CODEX_REQUIRED_FLAGS):
+                    raise ValueError("incompatible CLI")
+                _CODEX_COMPAT_CACHE.add(key)
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        raise ProductionAnalysisError("CODEX_COMPATIBILITY_FAILED", "Host Codex is unavailable or incompatible") from exc
+    return clean
 
 
 def build_production_codex_argv(
     *,
-    codex_bin: str = "/bin/codex",
-    schema_path: str = "/schema/result.json",
-    output_path: str = "/out/result.json",
+    codex_bin: str = "/usr/local/bin/codex",
+    schema_path: str = "/var/lib/om-analysis/mnt/input/result.schema.json",
+    output_path: str = "/var/lib/om-analysis/mnt/out/result.json",
     model_id: str | None = None,
 ) -> tuple[str, ...]:
-    """Build the verified 1b-0 Codex 0.128.0 non-interactive read-only stdin-only argv."""
+    """Build the verified 1b-0 Codex non-interactive read-only stdin-only argv."""
     clean_bin = _validate_clean_abs_path(codex_bin, label="codex_bin")
     clean_schema = _validate_clean_abs_path(schema_path, label="schema_path")
     clean_out = _validate_clean_abs_path(output_path, label="output_path")
@@ -769,12 +775,12 @@ def build_production_codex_argv(
 def validate_production_codex_argv(
     argv: Sequence[str],
     *,
-    expected_codex_bin: str = "/bin/codex",
-    expected_schema_path: str = "/schema/result.json",
-    expected_output_path: str = "/out/result.json",
+    expected_codex_bin: str = "/usr/local/bin/codex",
+    expected_schema_path: str = "/var/lib/om-analysis/mnt/input/result.schema.json",
+    expected_output_path: str = "/var/lib/om-analysis/mnt/out/result.json",
     real_account_labels: Sequence[str] = (),
 ) -> None:
-    """Strictly verify Codex 0.128.0 argv matches the 1b-0 real-machine verified baseline."""
+    """Strictly verify Codex argv matches the 1b-0 real-machine verified baseline."""
     expected_prefix = [
         expected_codex_bin,
         "exec",
@@ -789,7 +795,7 @@ def validate_production_codex_argv(
     ]
     base_len = len(expected_prefix) + 1
     if not isinstance(argv, (list, tuple)) or len(argv) not in {base_len, base_len + 2}:
-        raise ProductionAnalysisError("INVALID_CLI_ARGV", "CLI argv length does not match verified Codex 0.128.0 baseline")
+        raise ProductionAnalysisError("INVALID_CLI_ARGV", "CLI argv length does not match verified Codex baseline")
     if any(not isinstance(item, str) or not item for item in argv):
         raise ProductionAnalysisError("INVALID_CLI_ARGV", "CLI argv items must be non-empty strings")
     for token in argv:
@@ -799,7 +805,7 @@ def validate_production_codex_argv(
     if list(argv[: len(expected_prefix)]) != expected_prefix:
         raise ProductionAnalysisError(
             "INVALID_CLI_ARGV",
-            "CLI argv does not match verified Codex 0.128.0 ephemeral/no-user-config/no-history/no-bundled-skills baseline",
+            "CLI argv does not match verified Codex ephemeral/no-user-config/no-history/no-bundled-skills baseline",
         )
     if argv[-1] != "-":
         raise ProductionAnalysisError("INVALID_CLI_ARGV", "CLI must read task input strictly from stdin via trailing '-'")
@@ -814,469 +820,157 @@ def validate_production_codex_argv(
 
 @dataclass(frozen=True)
 class ProductionModeBUnitConfig:
-    """Verified 1b-0 Mode B systemd worker template configuration."""
+    """Linux host-binary light sandbox configuration."""
 
     limits: SandboxResourceLimits
     loopback_port: int = PRODUCTION_DEFAULT_LOOPBACK_PORT
     uid: int = PRODUCTION_SANDBOX_UID
     gid: int = PRODUCTION_SANDBOX_GID
-    root_image: str | None = PRODUCTION_DEFAULT_ROOT_IMAGE
-    root_image_options: str = PRODUCTION_DEFAULT_ROOT_IMAGE_OPTIONS
-    root_directory: str | None = None
     jobs_host_root: str = PRODUCTION_DEFAULT_JOBS_HOST_ROOT
     proxy_socket_host_root: str | None = None
-    out_tmpfs_size: str = PRODUCTION_OUT_TMPFS_DEFAULT_SIZE
-    adapter_bin: str = PRODUCTION_DEFAULT_ENTRYPOINT
-    pass_adapter_args: bool = True
+    python_bin: str = "/usr/bin/python3"
+    worker_entry_path: str = "/opt/options-monitor/current/src/application/analysis/worker_entry.py"
+    resolv_conf_path: str = "/var/lib/om-analysis/resolv.conf"
+    mount_root: str = "/var/lib/om-analysis/mnt"
+    scratch_tmpfs_size: str = "64M"
     unit_template: str = PRODUCTION_MODE_B_UNIT_TEMPLATE_DEFAULT
 
     def validate(self) -> None:
         self.limits.validate()
-        if self.limits.runtime_max_sec != PRODUCTION_RUNTIME_MAX_SEC:
-            raise ProductionAnalysisError(
-                "INVALID_TIMEOUT_LIMIT",
-                f"Production Mode B RuntimeMaxSec must be {PRODUCTION_RUNTIME_MAX_SEC}s",
-            )
-        if self.limits.timeout_stop_sec != PRODUCTION_TIMEOUT_STOP_SEC:
-            raise ProductionAnalysisError(
-                "INVALID_TIMEOUT_LIMIT",
-                f"Production Mode B TimeoutStopSec must be {PRODUCTION_TIMEOUT_STOP_SEC}s",
-            )
-        if (
-            not isinstance(self.loopback_port, int)
-            or isinstance(self.loopback_port, bool)
-            or not (1024 <= self.loopback_port <= 65535)
-        ):
-            raise ProductionAnalysisError("INVALID_LOOPBACK_PORT", "loopback_port must be in 1024..65535")
-        if not isinstance(self.uid, int) or isinstance(self.uid, bool) or self.uid <= 0:
-            raise ProductionAnalysisError("INVALID_SANDBOX_UID", "Sandbox UID must be a non-root positive integer")
-        if not isinstance(self.gid, int) or isinstance(self.gid, bool) or self.gid <= 0:
-            raise ProductionAnalysisError("INVALID_SANDBOX_GID", "Sandbox GID must be a non-root positive integer")
-        if (self.root_image is None) == (self.root_directory is None):
-            raise ProductionAnalysisError(
-                "INVALID_ROOT_CONFIG",
-                "Exactly one of root_image or root_directory must be configured",
-            )
-        if self.root_image is not None:
-            clean_img = _validate_clean_abs_path(self.root_image, label="root_image")
-            if clean_img == "/":
-                raise ProductionAnalysisError("INVALID_ROOT_CONFIG", "root_image must point to a squashfs image file")
-            if self.root_image_options != PRODUCTION_DEFAULT_ROOT_IMAGE_OPTIONS:
-                raise ProductionAnalysisError(
-                    "INVALID_ROOT_IMAGE_OPTIONS",
-                    f"root_image_options must be {PRODUCTION_DEFAULT_ROOT_IMAGE_OPTIONS!r}",
-                )
-        if self.root_directory is not None:
-            clean_dir = _validate_clean_abs_path(self.root_directory, label="root_directory")
-            if clean_dir == "/":
-                raise ProductionAnalysisError("INVALID_ROOT_CONFIG", "root_directory must not be '/'")
-        jobs_root = _validate_clean_abs_path(self.jobs_host_root, label="jobs_host_root")
-        if not any(jobs_root.startswith(prefix) for prefix in _ALLOWED_HOST_ROOT_PREFIXES):
-            raise ProductionAnalysisError(
-                "INVALID_JOBS_HOST_ROOT",
-                "jobs_host_root must reside under /var/lib/om-analysis/ or /run/",
-            )
-        if self.proxy_socket_host_root is not None:
-            proxy_root = _validate_clean_abs_path(self.proxy_socket_host_root, label="proxy_socket_host_root")
-            if not any(proxy_root.startswith(prefix) for prefix in _ALLOWED_HOST_ROOT_PREFIXES):
-                raise ProductionAnalysisError(
-                    "INVALID_PROXY_SOCKET_ROOT",
-                    "proxy_socket_host_root must reside under /var/lib/om-analysis/ or /run/",
-                )
-        try:
-            tmpfs_bytes = parse_systemd_bytes(self.out_tmpfs_size)
-        except ProductionAnalysisError as exc:
-            raise ProductionAnalysisError("INVALID_OUT_TMPFS_SIZE", exc.message) from exc
-        if tmpfs_bytes < 1024 * 1024 or tmpfs_bytes > 256 * 1024 * 1024:
-            raise ProductionAnalysisError(
-                "INVALID_OUT_TMPFS_SIZE",
-                "out_tmpfs_size must be between 1M and 256M",
-            )
-        _validate_restricted_entrypoint_path(self.adapter_bin, label="adapter_bin")
-        if not isinstance(self.pass_adapter_args, bool):
-            raise ProductionAnalysisError("INVALID_EXEC_START", "pass_adapter_args must be a boolean")
+        if self.uid != 999 or self.gid != 988:
+            raise ProductionAnalysisError("INVALID_SANDBOX_IDENTITY", "Sandbox requires uid 999 and gid 988")
+        if isinstance(self.loopback_port, bool) or not isinstance(self.loopback_port, int) or not 18440 <= self.loopback_port <= 18447:
+            raise ProductionAnalysisError("INVALID_LOOPBACK_PORT", "Bridge port must be in 18440..18447")
+        for label in ("python_bin", "worker_entry_path"):
+            _validate_restricted_entrypoint_path(getattr(self, label), label=label)
+        for label in ("jobs_host_root", "mount_root", "resolv_conf_path", "proxy_socket_host_root"):
+            value = getattr(self, label)
+            if value is not None:
+                clean = _validate_clean_abs_path(value, label=label)
+                if not any(clean.startswith(prefix) for prefix in _ALLOWED_HOST_ROOT_PREFIXES) or "%" in clean or ":" in clean:
+                    raise ProductionAnalysisError("INVALID_PATH", f"Invalid {label}")
+        if not 1024**2 <= parse_systemd_bytes(self.scratch_tmpfs_size) <= 256 * 1024**2:
+            raise ProductionAnalysisError("INVALID_OUT_TMPFS_SIZE", "Scratch must be 1M..256M")
         validate_mode_b_unit_template(self.unit_template)
 
 
+_PRIVATE_NETWORKS = "10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 100.64.0.0/10 169.254.0.0/16 0.0.0.0/8 224.0.0.0/4 240.0.0.0/4"
+_SENSITIVE_PATHS = "/var/lib/options-monitor /etc/options-monitor /etc/credstore.encrypted /run/options-monitor /etc/sudoers /etc/sudoers.d"
+
+
 def render_production_mode_b_service_unit(config: ProductionModeBUnitConfig) -> str:
-    """Render the production Mode B systemd template aligned with the verified 1b-0/ECS Linux baseline."""
+    """Render the Linux light sandbox, retaining the existing adapter callback contract."""
     config.validate()
-    jobs_root = _validate_clean_abs_path(config.jobs_host_root, label="jobs_host_root")
-    proxy_root = (
-        _validate_clean_abs_path(config.proxy_socket_host_root, label="proxy_socket_host_root")
-        if config.proxy_socket_host_root is not None
-        else None
-    )
-    proxy_bind_src = f"{jobs_root}/%i/proxy" if proxy_root is None else f"{proxy_root}/%i/proxy"
-    adapter_bin = _validate_restricted_entrypoint_path(config.adapter_bin, label="adapter_bin")
-
-    if config.root_image is not None:
-        root_img = _validate_clean_abs_path(config.root_image, label="root_image")
-        root_dir = None
-        root_lines = [
-            f"RootImage={root_img}",
-            f"RootImageOptions={config.root_image_options}",
-        ]
-    else:
-        assert config.root_directory is not None
-        root_img = None
-        root_dir = _validate_clean_abs_path(config.root_directory, label="root_directory")
-        root_lines = [f"RootDirectory={root_dir}"]
-
-    if config.pass_adapter_args:
-        exec_start = (
-            f"{adapter_bin} --mode loopback-uds --loopback-port {config.loopback_port} "
-            f"--input /input/request.json --output /out/result.json --socket {PRODUCTION_SANDBOX_SOCKET_PATH}"
-        )
-    else:
-        exec_start = adapter_bin
-
-    lines = [
-        "[Unit]",
-        "Description=Options Monitor isolated analysis sandbox (%i, mode_b_production)",
-        "PartOf=omanalysis.slice",
-        "",
-        "[Service]",
-        "Type=exec",
-        "Slice=omanalysis.slice",
-        f"User={config.uid}",
-        f"Group={config.gid}",
-        "UMask=0007",
-        *root_lines,
-        "WorkingDirectory=/out",
-        "MountAPIVFS=yes",
-        "PrivateDevices=yes",
-        "PrivateNetwork=yes",
-        "PrivateIPC=yes",
-        "ProtectSystem=strict",
-        "ProtectHome=yes",
-        "ProtectProc=invisible",
-        "ProcSubset=pid",
-        "NoNewPrivileges=yes",
-        "CapabilityBoundingSet=",
-        "AmbientCapabilities=",
-        "ProtectKernelTunables=yes",
-        "ProtectKernelModules=yes",
-        "ProtectControlGroups=yes",
-        "RestrictNamespaces=yes",
-        "RestrictSUIDSGID=yes",
-        "SystemCallArchitectures=native",
-        f"SystemCallFilter={PRODUCTION_SYSCALL_DENY_SPEC}",
-        f"SystemCallFilter={PRODUCTION_SYSCALL_ALLOW_SPEC}",
-        f"RestrictAddressFamilies={PRODUCTION_MODE_B_ADDRESS_FAMILIES}",
-        "IPAddressDeny=any",
-        "IPAddressAllow=localhost",
-        f"BindReadOnlyPaths={jobs_root}/%i/input:/input",
-        f"BindPaths={jobs_root}/%i/out:/out",
-        f"BindPaths={proxy_bind_src}:{PRODUCTION_SANDBOX_PROXY_DIR}:norbind",
-        f"TemporaryFileSystem=/out/tmp:rw,nosuid,nodev,noexec,mode=0700,uid={config.uid},gid={config.gid},size={config.out_tmpfs_size}",
-        "ReadWritePaths=/out",
-        "Environment=HOME=/out/home TMPDIR=/out/tmp",
-        f"ExecStart={exec_start}",
-        "StandardInput=null",
-        "StandardOutput=null",
-        "StandardError=null",
-        "LimitCORE=0",
-        f"LimitFSIZE={config.limits.file_max}",
-        f"MemoryHigh={config.limits.memory_high}",
-        f"MemoryMax={config.limits.memory_max}",
-        "MemorySwapMax=0",
-        f"CPUQuota={config.limits.cpu_quota}",
-        f"TasksMax={config.limits.tasks_max}",
-        f"RuntimeMaxSec={config.limits.runtime_max_sec}s",
-        f"TimeoutStopSec={config.limits.timeout_stop_sec}s",
-        "KillMode=control-group",
-        "KillSignal=SIGTERM",
-        "SendSIGKILL=yes",
-        "FinalKillSignal=SIGKILL",
-        "Restart=no",
-        "",
-    ]
-    unit_text = "\n".join(lines)
-    validate_production_mode_b_service_unit(
-        unit_text,
-        expected_uid=config.uid,
-        expected_gid=config.gid,
-        expected_loopback_port=config.loopback_port if config.pass_adapter_args else None,
-        expected_root_image=root_img,
-        expected_root_directory=root_dir,
-        expected_jobs_host_root=jobs_root,
-        expected_proxy_socket_host_root=proxy_root,
-        expected_adapter_bin=adapter_bin,
-    )
-    return unit_text
-
-
-def _parse_service_section(unit_text: str) -> dict[str, list[str]]:
-    return _parse_unit_section(unit_text, "Service")
-
-
-_REQUIRED_PRODUCTION_SERVICE_EXACT: dict[str, str] = {
-    "Type": "exec",
-    "Slice": "omanalysis.slice",
-    "UMask": "0007",
-    "WorkingDirectory": "/out",
-    "MountAPIVFS": "yes",
-    "PrivateDevices": "yes",
-    "PrivateNetwork": "yes",
-    "PrivateIPC": "yes",
-    "ProtectSystem": "strict",
-    "ProtectHome": "yes",
-    "ProtectProc": "invisible",
-    "ProcSubset": "pid",
-    "NoNewPrivileges": "yes",
-    "CapabilityBoundingSet": "",
-    "AmbientCapabilities": "",
-    "ProtectKernelTunables": "yes",
-    "ProtectKernelModules": "yes",
-    "ProtectControlGroups": "yes",
-    "RestrictNamespaces": "yes",
-    "RestrictSUIDSGID": "yes",
-    "SystemCallArchitectures": "native",
-    "RestrictAddressFamilies": PRODUCTION_MODE_B_ADDRESS_FAMILIES,
-    "IPAddressDeny": "any",
-    "IPAddressAllow": "localhost",
-    "ReadWritePaths": "/out",
-    "Environment": "HOME=/out/home TMPDIR=/out/tmp",
-    "StandardInput": "null",
-    "StandardOutput": "null",
-    "StandardError": "null",
-    "LimitCORE": "0",
-    "MemorySwapMax": "0",
-    "RuntimeMaxSec": f"{PRODUCTION_RUNTIME_MAX_SEC}s",
-    "TimeoutStopSec": f"{PRODUCTION_TIMEOUT_STOP_SEC}s",
-    "KillMode": "control-group",
-    "KillSignal": "SIGTERM",
-    "SendSIGKILL": "yes",
-    "FinalKillSignal": "SIGKILL",
-    "Restart": "no",
-}
+    m = config.mount_root
+    proxy = config.proxy_socket_host_root or config.jobs_host_root
+    hidden_roots = [config.jobs_host_root]
+    if proxy != config.jobs_host_root and not Path(proxy).is_relative_to(config.jobs_host_root):
+        hidden_roots.append(proxy)
+    values = {
+        "Type": "exec", "Slice": "omanalysis.slice", "User": str(config.uid), "Group": str(config.gid),
+        "UMask": "0007", "WorkingDirectory": f"{m}/scratch",
+        "NoNewPrivileges": "yes", "CapabilityBoundingSet": "", "AmbientCapabilities": "",
+        "RestrictNamespaces": "yes", "RestrictSUIDSGID": "yes", "LockPersonality": "yes",
+        "PrivateTmp": "yes", "PrivateDevices": "yes", "PrivateIPC": "yes",
+        "ProtectSystem": "strict", "ProtectHome": "yes", "ProtectProc": "invisible", "ProcSubset": "pid",
+        "ProtectKernelTunables": "yes", "ProtectKernelModules": "yes", "ProtectControlGroups": "yes",
+        "InaccessiblePaths": " ".join([*("-" + p for p in _SENSITIVE_PATHS.split()), *hidden_roots]),
+        "SystemCallArchitectures": "native", "SystemCallFilter": PRODUCTION_SYSCALL_DENY_SPEC,
+        "RestrictAddressFamilies": PRODUCTION_MODE_B_ADDRESS_FAMILIES,
+        "IPAddressDeny": _PRIVATE_NETWORKS + " ::/0", "SocketBindDeny": "any", "SocketBindAllow": "ipv4:tcp:18440-18447",
+        "TemporaryFileSystem": f"{m}/scratch:rw,nosuid,nodev,mode=0700,uid=999,gid=988,size={config.scratch_tmpfs_size}",
+        "ReadWritePaths": f"{m}/out",
+        "Environment": f"HOME={m}/scratch/home CODEX_HOME={m}/scratch/codex CODEX_SQLITE_HOME={m}/scratch/codex TMPDIR={m}/scratch/tmp PATH=/usr/local/bin:/usr/bin:/bin",
+        "ExecStart": f"{config.python_bin} -I -B {config.worker_entry_path} --input-dir {m}/input --out-dir {m}/out --scratch-dir {m}/scratch --socket {m}/proxy/model.sock --loopback-port {config.loopback_port}",
+        "StandardInput": "null", "StandardOutput": "null", "StandardError": "null", "LimitCORE": "0",
+        "LimitFSIZE": config.limits.file_max, "MemoryHigh": config.limits.memory_high, "MemoryMax": config.limits.memory_max,
+        "MemorySwapMax": "0", "CPUQuota": config.limits.cpu_quota, "TasksMax": str(config.limits.tasks_max),
+        "RuntimeMaxSec": "175s", "TimeoutStopSec": "5s", "KillMode": "control-group", "KillSignal": "SIGTERM",
+        "SendSIGKILL": "yes", "FinalKillSignal": "SIGKILL", "Restart": "no",
+    }
+    lines = ["[Unit]", "Description=Options Monitor light analysis sandbox (%i)", "PartOf=omanalysis.slice", "", "[Service]"]
+    lines += [f"{k}={v}" for k, v in values.items()]
+    lines += ["SocketBindAllow=ipv4:udp"]
+    lines += [f"BindReadOnlyPaths={config.jobs_host_root}/%i/input:{m}/input", f"BindReadOnlyPaths={config.resolv_conf_path}:/etc/resolv.conf",
+              f"BindPaths={config.jobs_host_root}/%i/out:{m}/out", f"BindPaths={proxy}/%i/proxy:{m}/proxy:norbind"]
+    return "\n".join(lines) + "\n"
 
 
 def validate_production_mode_b_service_unit(
-    unit_text: str,
-    *,
-    expected_uid: int = PRODUCTION_SANDBOX_UID,
-    expected_gid: int = PRODUCTION_SANDBOX_GID,
+    unit_text: str, *, expected_uid: int = 999, expected_gid: int = 988,
     expected_loopback_port: int | None = None,
-    expected_root_image: str | None = PRODUCTION_DEFAULT_ROOT_IMAGE,
-    expected_root_directory: str | None = None,
     expected_jobs_host_root: str = PRODUCTION_DEFAULT_JOBS_HOST_ROOT,
     expected_proxy_socket_host_root: str | None = None,
-    expected_adapter_bin: str | None = None,
+    config: ProductionModeBUnitConfig | None = None,
 ) -> dict[str, list[str]]:
-    """Fail-closed static validation of the production Mode B systemd worker unit."""
-    svc = _parse_service_section(unit_text)
-
-    for forbidden in _FORBIDDEN_UNIT_DIRECTIVES:
-        if forbidden in svc:
-            raise ProductionAnalysisError("FORBIDDEN_UNIT_DIRECTIVE", f"Worker unit must not declare {forbidden}")
-
-    for key, expected_val in _REQUIRED_PRODUCTION_SERVICE_EXACT.items():
-        if svc.get(key) != [expected_val]:
-            raise ProductionAnalysisError(
-                "UNIT_HARDENING_MISMATCH",
-                f"Expected {key}={expected_val!r}, got {svc.get(key)!r}",
-            )
-
-    if svc.get("User") != [str(expected_uid)] or svc.get("Group") != [str(expected_gid)]:
-        raise ProductionAnalysisError(
-            "UNIT_IDENTITY_MISMATCH",
-            f"Expected User={expected_uid} Group={expected_gid}, got User={svc.get('User')!r} Group={svc.get('Group')!r}",
-        )
-
-    has_root_image = "RootImage" in svc
-    has_root_directory = "RootDirectory" in svc
-    if has_root_image and has_root_directory:
-        raise ProductionAnalysisError(
-            "UNIT_ROOT_MISMATCH",
-            "Worker unit must not declare both RootImage and RootDirectory",
-        )
-    if not has_root_image and not has_root_directory:
-        raise ProductionAnalysisError(
-            "UNIT_ROOT_MISMATCH",
-            "Worker unit must declare either RootImage (with RootImageOptions=root:ro) or RootDirectory",
-        )
-    if expected_root_directory is not None:
-        if has_root_image or "RootImageOptions" in svc:
-            raise ProductionAnalysisError(
-                "UNIT_ROOT_MISMATCH",
-                "Expected RootDirectory mode, but RootImage/RootImageOptions was declared",
-            )
-        if svc.get("RootDirectory") != [expected_root_directory]:
-            raise ProductionAnalysisError(
-                "UNIT_ROOT_MISMATCH",
-                f"Expected RootDirectory={expected_root_directory!r}, got {svc.get('RootDirectory')!r}",
-            )
-    elif has_root_image:
-        if len(svc["RootImage"]) != 1:
-            raise ProductionAnalysisError("UNIT_ROOT_MISMATCH", "Expected single RootImage directive")
-        img_val = _validate_clean_abs_path(svc["RootImage"][0], label="RootImage")
-        if img_val == "/":
-            raise ProductionAnalysisError("UNIT_ROOT_MISMATCH", "RootImage must point to a squashfs image file")
-        if expected_root_image is not None and svc["RootImage"] != [expected_root_image]:
-            raise ProductionAnalysisError(
-                "UNIT_ROOT_MISMATCH",
-                f"Expected RootImage={expected_root_image!r}, got {svc.get('RootImage')!r}",
-            )
-        if svc.get("RootImageOptions") != [PRODUCTION_DEFAULT_ROOT_IMAGE_OPTIONS]:
-            raise ProductionAnalysisError(
-                "UNIT_ROOT_MISMATCH",
-                f"RootImage requires RootImageOptions={PRODUCTION_DEFAULT_ROOT_IMAGE_OPTIONS!r}, "
-                f"got {svc.get('RootImageOptions')!r}",
-            )
-    else:
-        if expected_root_image is not None:
-            raise ProductionAnalysisError(
-                "UNIT_ROOT_MISMATCH",
-                f"Expected RootImage={expected_root_image!r}, got RootDirectory={svc.get('RootDirectory')!r}",
-            )
-        if "RootImageOptions" in svc:
-            raise ProductionAnalysisError("UNIT_ROOT_MISMATCH", "RootImageOptions is invalid without RootImage")
-        if len(svc["RootDirectory"]) != 1:
-            raise ProductionAnalysisError("UNIT_ROOT_MISMATCH", "Expected single RootDirectory directive")
-        dir_val = _validate_clean_abs_path(svc["RootDirectory"][0], label="RootDirectory")
-        if dir_val == "/":
-            raise ProductionAnalysisError("UNIT_ROOT_MISMATCH", "RootDirectory must not be '/'")
-
-    # Exact two-line SystemCallFilter order: explicitly reject systemd 255.4 ignored wildcard io_uring_*,
-    # then verify baseline deny list (with explicit io_uring_setup/enter/register) followed by allowed network syscalls.
-    syscall_filters = svc.get("SystemCallFilter", [])
-    if any(token == "io_uring_*" or "io_uring_*" in token for line in syscall_filters for token in line.split()):
-        raise ProductionAnalysisError(
-            "UNIT_SYSCALL_WILDCARD_FORBIDDEN",
-            "Wildcard 'io_uring_*' is silently ignored by systemd 255.4; list io_uring_setup io_uring_enter io_uring_register explicitly",
-        )
-    if syscall_filters != [PRODUCTION_SYSCALL_DENY_SPEC, PRODUCTION_SYSCALL_ALLOW_SPEC]:
-        raise ProductionAnalysisError(
-            "UNIT_SYSCALL_FILTER_MISMATCH",
-            "SystemCallFilter must deny baseline groups first and append only the verified network syscall list",
-        )
-
-    # Bind mounts: read-only /input; writable /out; directory-level /proxy:norbind (never single-file BindReadOnlyPaths model.sock).
-    expected_ro = [f"{expected_jobs_host_root}/%i/input:/input"]
-    if svc.get("BindReadOnlyPaths") != expected_ro:
-        raise ProductionAnalysisError(
-            "UNIT_BIND_MISMATCH",
-            f"BindReadOnlyPaths mismatch: {svc.get('BindReadOnlyPaths')!r}",
-        )
-    expected_proxy_bind_src = (
-        f"{expected_jobs_host_root}/%i/proxy"
-        if expected_proxy_socket_host_root is None
-        else f"{expected_proxy_socket_host_root}/%i/proxy"
-    )
-    expected_rw_binds = [
-        f"{expected_jobs_host_root}/%i/out:/out",
-        f"{expected_proxy_bind_src}:{PRODUCTION_SANDBOX_PROXY_DIR}:norbind",
-    ]
-    if svc.get("BindPaths") != expected_rw_binds:
-        raise ProductionAnalysisError(
-            "UNIT_BIND_MISMATCH",
-            f"BindPaths mismatch: {svc.get('BindPaths')!r}",
-        )
-    tmpfs_entries = svc.get("TemporaryFileSystem", [])
-    expected_tmpfs_prefix = (
-        f"/out/tmp:rw,nosuid,nodev,noexec,mode=0700,uid={expected_uid},gid={expected_gid},size="
-    )
-    if len(tmpfs_entries) != 1 or not tmpfs_entries[0].startswith(expected_tmpfs_prefix):
-        raise ProductionAnalysisError(
-            "UNIT_TMPFS_MISMATCH",
-            f"TemporaryFileSystem must mount /out/tmp with {expected_tmpfs_prefix}<N>: {tmpfs_entries!r}",
-        )
-    tmpfs_size_str = tmpfs_entries[0].split("size=", 1)[1]
+    """Reject any deviation from the explicitly configured thin sandbox contract."""
+    if not isinstance(unit_text, str) or not unit_text.strip():
+        raise ProductionAnalysisError("EMPTY_UNIT_TEXT", "Systemd unit text is empty")
+    sections = [line.strip()[1:-1] for line in unit_text.splitlines()
+                if line.strip().startswith("[") and line.strip().endswith("]")]
+    if sections != ["Unit", "Service"]:
+        raise ProductionAnalysisError("UNIT_HARDENING_MISMATCH", "Only one Unit and one Service section are allowed")
+    unit = _parse_unit_section(unit_text, "Unit")
+    svc = _parse_unit_section(unit_text, "Service")
+    if expected_loopback_port is not None and (isinstance(expected_loopback_port, bool)
+            or not isinstance(expected_loopback_port, int) or not 18440 <= expected_loopback_port <= 18447):
+        raise ProductionAnalysisError("INVALID_LOOPBACK_PORT", "Expected bridge port must be in 18440..18447")
+    for key in _FORBIDDEN_UNIT_DIRECTIVES | {"RootImage", "RootImageOptions", "RootDirectory", "PrivateNetwork", "IPAddressAllow"}:
+        if key in svc:
+            raise ProductionAnalysisError("FORBIDDEN_UNIT_DIRECTIVE", f"Forbidden {key}")
+    if any("io_uring_*" in v for v in svc.get("SystemCallFilter", [])):
+        raise ProductionAnalysisError("UNIT_SYSCALL_WILDCARD_FORBIDDEN", "List io_uring syscalls explicitly")
+    tasks_values = svc.get("TasksMax", [])
+    if len(tasks_values) != 1 or not re.fullmatch(r"[1-9][0-9]*", tasks_values[0]):
+        raise ProductionAnalysisError("INVALID_RESOURCE_LIMIT", "TasksMax must be a positive decimal integer")
     try:
-        tmpfs_bytes = parse_systemd_bytes(tmpfs_size_str)
-    except ProductionAnalysisError as exc:
-        raise ProductionAnalysisError("UNIT_TMPFS_MISMATCH", exc.message) from exc
-    if tmpfs_bytes < 1024 * 1024 or tmpfs_bytes > 256 * 1024 * 1024:
-        raise ProductionAnalysisError("UNIT_TMPFS_MISMATCH", "TemporaryFileSystem size out of bounds (1M..256M)")
-
-    # Resource bounds
-    for req_key in ("LimitFSIZE", "MemoryHigh", "MemoryMax", "CPUQuota", "TasksMax"):
-        if len(svc.get(req_key, [])) != 1:
-            raise ProductionAnalysisError("MISSING_RESOURCE_LIMIT", f"Expected single {req_key} directive")
-    mem_high = parse_systemd_bytes(svc["MemoryHigh"][0])
-    mem_max = parse_systemd_bytes(svc["MemoryMax"][0])
-    parse_systemd_bytes(svc["LimitFSIZE"][0])
-    parse_cpu_quota_pct(svc["CPUQuota"][0])
-    if mem_high >= mem_max:
-        raise ProductionAnalysisError("INVALID_RESOURCE_LIMIT", "MemoryHigh must be strictly less than MemoryMax")
-    try:
-        tasks_max = int(svc["TasksMax"][0])
+        tasks_max = int(tasks_values[0])
     except ValueError as exc:
-        raise ProductionAnalysisError("INVALID_RESOURCE_LIMIT", "TasksMax must be an integer") from exc
-    if tasks_max < 4:
-        raise ProductionAnalysisError("INVALID_RESOURCE_LIMIT", "TasksMax must be >= 4")
-
-    # ExecStart verification: restricted absolute entrypoint inside read-only root,
-    # either bare image script (e.g. /entry.sh) or full Mode B loopback-uds arguments targeting /proxy/model.sock.
-    exec_vals = svc.get("ExecStart", [])
-    if len(exec_vals) != 1:
-        raise ProductionAnalysisError("INVALID_EXEC_START", "Expected single ExecStart directive")
-    tokens = exec_vals[0].split()
-    if not tokens:
-        raise ProductionAnalysisError("MODE_B_EXEC_VIOLATION", "Empty ExecStart directive")
-    entrypoint = _validate_restricted_entrypoint_path(tokens[0], label="ExecStart")
-    if expected_adapter_bin is not None and entrypoint != expected_adapter_bin:
-        raise ProductionAnalysisError(
-            "MODE_B_EXEC_VIOLATION",
-            f"ExecStart entrypoint mismatch: expected {expected_adapter_bin!r}, got {entrypoint!r}",
+        raise ProductionAnalysisError("INVALID_RESOURCE_LIMIT", "TasksMax is out of range") from exc
+    if config is None:
+        config = ProductionModeBUnitConfig(
+            limits=SandboxResourceLimits(file_max=svc.get("LimitFSIZE", [""])[0], memory_high=svc.get("MemoryHigh", [""])[0],
+                memory_max=svc.get("MemoryMax", [""])[0], cpu_quota=svc.get("CPUQuota", [""])[0], tasks_max=tasks_max),
+            uid=expected_uid, gid=expected_gid, loopback_port=PRODUCTION_DEFAULT_LOOPBACK_PORT if expected_loopback_port is None else expected_loopback_port,
+            jobs_host_root=expected_jobs_host_root, proxy_socket_host_root=expected_proxy_socket_host_root,
         )
-    if len(tokens) == 1:
-        if expected_loopback_port is not None:
-            raise ProductionAnalysisError(
-                "MODE_B_EXEC_VIOLATION",
-                f"Expected --loopback-port {expected_loopback_port} in ExecStart, got bare entrypoint {entrypoint!r}",
-            )
-    elif len(tokens) == 11:
-        if (
-            tokens[1:3] != ["--mode", "loopback-uds"]
-            or tokens[3] != "--loopback-port"
-            or tokens[5:]
-            != [
-                "--input",
-                "/input/request.json",
-                "--output",
-                "/out/result.json",
-                "--socket",
-                PRODUCTION_SANDBOX_SOCKET_PATH,
-            ]
-        ):
-            raise ProductionAnalysisError("MODE_B_EXEC_VIOLATION", f"Unexpected Mode B ExecStart: {exec_vals[0]!r}")
-        try:
-            port = int(tokens[4])
-        except ValueError as exc:
-            raise ProductionAnalysisError("INVALID_LOOPBACK_PORT", "Loopback port in ExecStart must be an integer") from exc
-        if not (1024 <= port <= 65535):
-            raise ProductionAnalysisError("INVALID_LOOPBACK_PORT", "Loopback port out of 1024..65535 range")
-        if expected_loopback_port is not None and port != expected_loopback_port:
-            raise ProductionAnalysisError(
-                "MODE_B_EXEC_VIOLATION",
-                f"Loopback port mismatch: expected {expected_loopback_port}, got {port}",
-            )
-    else:
-        raise ProductionAnalysisError("MODE_B_EXEC_VIOLATION", f"Unexpected Mode B ExecStart: {exec_vals[0]!r}")
+    rendered = render_production_mode_b_service_unit(config)
+    expected = _parse_unit_section(rendered, "Service")
+    if svc != expected or unit != _parse_unit_section(rendered, "Unit"):
+        raise ProductionAnalysisError("UNIT_HARDENING_MISMATCH", "Unit differs from configured Linux sandbox contract")
     return svc
 
 
+def render_linux_egress_nftables() -> str:
+    """Render the fixed UID-scoped egress rules (installation is an operator action)."""
+    denied = ", ".join(("127.0.0.0/8", *_PRIVATE_NETWORKS.split()))
+    return ("add table inet om_analysis_egress\ndelete table inet om_analysis_egress\n"
+            "table inet om_analysis_egress {\n    chain output {\n"
+            "        type filter hook output priority 0; policy accept;\n"
+            "        meta skuid 999 jump uid999_egress\n    }\n    chain uid999_egress {\n"
+            "        meta nfproto ipv6 counter drop\n        ct state established,related accept\n"
+            "        ip daddr 127.0.0.1 tcp dport 18440-18447 accept\n"
+            f"        ip daddr {{ {denied} }} counter drop\n"
+            "        meta l4proto { udp, tcp } th dport 53 accept\n"
+            "        tcp dport { 80, 443 } accept\n        counter drop\n    }\n}\n")
+
+
+def validate_linux_egress_nftables(text: str) -> None:
+    """Fail closed on changed rule order, identity or destinations."""
+    if text != render_linux_egress_nftables():
+        raise ProductionAnalysisError("INVALID_EGRESS_RULES", "Egress rules differ from approved template")
+
+
 __all__ = [
-    "ALLOWED_LINUX_ARCHES",
     "ALLOWED_RESULT_KINDS",
     "ANALYSIS_RESULT_SCHEMA_VERSION",
     "ANALYSIS_RESULT_V1_SCHEMA",
     "DUMMY_API_KEY_PLACEHOLDER",
-    "PINNED_CODEX_ARCH",
     "PINNED_CODEX_BASELINE_FLAGS",
-    "PINNED_CODEX_BINARY_SHA256",
     "PINNED_CODEX_CLI_NAME",
-    "PINNED_CODEX_LIBC",
-    "PINNED_CODEX_VERSION",
     "PRODUCTION_ALLOWED_NETWORK_SYSCALLS",
-    "PRODUCTION_DEFAULT_ENTRYPOINT",
     "PRODUCTION_DEFAULT_JOBS_HOST_ROOT",
     "PRODUCTION_DEFAULT_LOOPBACK_PORT",
-    "PRODUCTION_DEFAULT_ROOT_IMAGE",
-    "PRODUCTION_DEFAULT_ROOT_IMAGE_OPTIONS",
     "PRODUCTION_DENIED_SYSCALL_GROUPS",
     "PRODUCTION_ENTRY_ENABLED_DEFAULT",
     "PRODUCTION_MODE_B_ADDRESS_FAMILIES",
@@ -1308,5 +1002,7 @@ __all__ = [
     "validate_rendered_slice_unit",
     "validate_result_v1_payload",
     "validate_trial_run_id",
-    "verify_pinned_codex_binary_file",
+    "resolve_host_codex_binary",
+    "render_linux_egress_nftables",
+    "validate_linux_egress_nftables",
 ]
