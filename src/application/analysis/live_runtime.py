@@ -603,7 +603,7 @@ def run_weekly_analysis(
 ) -> dict[str, Any]:
     """Run weekly_export -> ProductionModeBAdapter for a completed config_review run.
 
-    Hard protection: never modifies or rolls back report.json / report.md / candidate_evidence.json / run.json;
+    Hard protection: never modifies or rolls back report.json / candidate_evidence.json / run.json;
     optional AI artifacts are written under ``<run_dir>/analysis/`` only.
     """
     runtime_dir = Path(runtime_root).expanduser().resolve()

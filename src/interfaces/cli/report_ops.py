@@ -59,7 +59,7 @@ def add_report_commands(subparsers: argparse._SubParsersAction) -> None:
     show = report_sub.add_parser("show", help="查看某次运行与产物")
     show.add_argument("report_id")
     show.add_argument("run_id")
-    show.add_argument("--artifact", default=None, help="产物文件名；默认 markdown 报告")
+    show.add_argument("--artifact", default=None, help="产物文件名；默认正文或原始数据")
     show.add_argument("--runtime-root", default=None)
     show.add_argument("--json", action="store_true")
 

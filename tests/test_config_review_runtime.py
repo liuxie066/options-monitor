@@ -81,8 +81,6 @@ def test_report_defaults_to_generated_runtime_config_and_preserves_explicit_loca
     pdd = next(m for m in runtime.payload["markets"] if m["market"] == "US")["symbols"][0]
     assert pdd["strategies"]["sell_call"]["min_strike"] == minimum
     assert runtime.payload["config_source"] == "runtime"
-    assert "config.us.json" not in runtime.markdown
-    assert "user.us.json" not in runtime.markdown
     local_result = build_config_review(runtime_root=tmp_path, configs_root=local, prices_file=prices, now=NOW)
     assert local_result.payload["config_source"] == "local_user"
     assert local_result.payload["markets"][0]["symbols"][0]["strategies"]["sell_call"]["min_strike"] == 130
@@ -266,7 +264,6 @@ def test_report_cli_persists_observe_and_gap_after_newer_scan_json_parse_failure
     evidence_file.write_text(json.dumps(_clean_call_evidence(market_symbols)), encoding="utf-8")
     baseline = build_config_review(runtime_root=tmp_path, candidate_evidence_file=evidence_file, now=NOW)
     assert baseline.payload["data_gaps"] == []
-    assert baseline.payload["conclusion"]["state"] == "无需调整"
 
     latest = _scan(tmp_path, monkeypatch, run_id="new-US", symbol="PDD", market="US",
                    sealed_at=NOW - timedelta(days=1))
@@ -277,7 +274,6 @@ def test_report_cli_persists_observe_and_gap_after_newer_scan_json_parse_failure
     run_dir = Path(receipt["run_dir"])
     assert run_dir.parent == tmp_path / "reports" / "config_review"
     payload = json.loads((run_dir / "report.json").read_text(encoding="utf-8"))
-    markdown = (run_dir / "detail.md").read_text(encoding="utf-8")
     stored_receipt = json.loads((run_dir / "run.json").read_text(encoding="utf-8"))
     assert stored_receipt["status"] == "succeeded"
     assert stored_receipt["delivery"]["status"] == "skipped"
@@ -286,18 +282,11 @@ def test_report_cli_persists_observe_and_gap_after_newer_scan_json_parse_failure
     assert pdd["price"]["value"] == 110
     assert pdd["price"]["observed_at_utc"] == (NOW - timedelta(days=2, minutes=1)).isoformat()
 
-    actual = {
-        "report_conclusion": payload["conclusion"]["state"],
-        "cli_conclusion": receipt["summary"]["conclusion"],
-        "stored_conclusion": stored_receipt["summary"]["conclusion"],
-        "market_gap": any("US" in gap and "new-US" in gap for gap in payload["data_gaps"]),
-        "markdown_gap": "new-US" in markdown,
-        "markdown_conclusion": "**结论：观察**" in markdown,
-    }
-    assert actual == {
-        "report_conclusion": "观察", "cli_conclusion": "观察", "stored_conclusion": "观察",
-        "market_gap": True, "markdown_gap": True, "markdown_conclusion": True,
-    }, {"actual": actual, "data_gaps": payload["data_gaps"], "diagnostics": payload["price_diagnostics"]}
+    assert any("US" in gap and "new-US" in gap for gap in payload["data_gaps"])
+    assert "conclusion" not in payload
+    assert "conclusion" not in receipt["summary"]
+    assert "conclusion" not in stored_receipt["summary"]
+    assert not (run_dir / "detail.md").exists()
 
 
 def test_stale_quote_stays_stale_and_missing_symbol_is_not_filled_from_older_run(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -312,8 +301,6 @@ def test_stale_quote_stays_stale_and_missing_symbol_is_not_filled_from_older_run
     rows = {row["symbol"]: row for row in result.payload["markets"][0]["symbols"]}
     assert rows["PDD"]["price"] is None
     assert rows["NVDA"]["price"]["value"] == 110
-    assert all(row["conclusion"] == "观察" for row in result.payload["boundary_assessments"])
-    assert any("96" in row["reason"] for row in result.payload["boundary_assessments"] if row["symbol"] == "NVDA")
     snapshot = load_runtime_scan_prices(tmp_path, markets=["US"], now=NOW)
     assert snapshot.get("NVDA").observed_at_utc == (NOW - timedelta(days=5, minutes=1)).isoformat()
     assert snapshot.get("PDD") is None
@@ -331,10 +318,10 @@ def test_no_brief_fallback_when_no_scan_exists(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize("status,message_id,command_exit,expected", [
-    ("delivered", "fixture-message", 0, 0), ("delivered", None, 0, 1),
-    ("skipped", None, 0, 1), ("failed", None, 1, 1),
+    ("delivered", "fixture-message", 0, 0), ("delivered", None, 0, 0),
+    ("skipped", None, 0, 0), ("failed", None, 1, 1),
 ])
-def test_systemd_runner_requires_delivery_without_duplicate_send(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, status: str, message_id: str | None, command_exit: int, expected: int) -> None:
+def test_systemd_runner_accepts_collection_without_delivery(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, status: str, message_id: str | None, command_exit: int, expected: int) -> None:
     spec = importlib.util.spec_from_file_location("systemd_weekly_fixture", ROOT / "deploy/systemd/run-config-review-weekly.py")
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)

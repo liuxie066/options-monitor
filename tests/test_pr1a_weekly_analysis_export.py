@@ -372,8 +372,13 @@ def test_real_formal_weekly_report_compatibility_and_zero_mutation(tmp_path: Pat
         ),
         command=["om", "report", "run", "config_review", "--no-deliver"],
         deliver=False,
+        run_analysis=False,
     )
     run_dir = Path(receipt["run_dir"])
+    assert {p.name for p in run_dir.iterdir()} == {"report.json", "candidate_evidence.json", "run.json"}
+    raw = json.loads((run_dir / "report.json").read_text())
+    assert "conclusion" not in raw and "boundary_assessments" not in raw
+    assert receipt["delivery"]["channel"] == "none"
     before_hashes = {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in sorted(run_dir.iterdir())}
     exported = export_weekly_analysis_snapshot(
         runtime_root=runtime_root,
