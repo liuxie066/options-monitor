@@ -23,6 +23,28 @@ DEFAULT_MAX_NODES = 100000
 _ZERO_WIDTH_RE = re.compile(r"[\u200b\u200c\u200d\u2060\ufeff\u00ad]")
 _BIDI_RE = re.compile(r"[\u202a-\u202e\u2066-\u2069\u200e\u200f\u061c]")
 _CONTROL_CHAR_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]")
+_INVISIBLE_MN_RE = re.compile(
+    r"[\u034f\u115f\u1160\u17b4\u17b5\u180b-\u180e\u3164\ufe00-\ufe0f\U000e0100-\U000e01ef]"
+)
+_SAFE_NUMERIC_METRIC_KEYS = frozenset(
+    {
+        "count",
+        "decision_count",
+        "delta",
+        "dte",
+        "max_dte",
+        "min_dte",
+        "multiplier",
+        "observed_count",
+        "precision",
+        "price",
+        "quantity",
+        "snapshot_count",
+        "strike",
+        "unique_contracts",
+        "value",
+    }
+)
 
 # High-confidence credential / secret / cookie patterns (P1 & T08).
 # Use ASCII identifier boundaries so markers adjacent to CJK characters are still caught.
@@ -56,7 +78,13 @@ _CREDENTIAL_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 # IM / external identity markers (P1 & T08).
 _IDENTITY_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("feishu_id", re.compile(r"(?<![A-Za-z0-9_])(?:ou|oc|on|om)_[a-f0-9]{12,}(?![A-Za-z0-9_])", re.IGNORECASE)),
-    ("wechat_id", re.compile(r"(?<![A-Za-z0-9_])(?:wxid_[A-Za-z0-9_-]{4,}|[A-Za-z0-9_.-]+@chatroom)(?![A-Za-z0-9_])", re.IGNORECASE)),
+    (
+        "wechat_id",
+        re.compile(
+            r"(?:(?<![A-Za-z0-9_])wxid_[A-Za-z0-9_-]{4,}|(?<![A-Za-z0-9_.-])[A-Za-z0-9_.-]+@chatroom)(?![A-Za-z0-9_])",
+            re.IGNORECASE,
+        ),
+    ),
     ("email_address", re.compile(r"(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}(?![A-Za-z0-9.-])")),
     (
         "broker_account_number",
@@ -539,7 +567,9 @@ def validate_egress_text(
             f"{field_name} contains forbidden bidirectional control character",
             details={"field": field_name, "category": "bidi_control"},
         )
-    if _ZERO_WIDTH_RE.search(text):
+    if _ZERO_WIDTH_RE.search(text) or _INVISIBLE_MN_RE.search(text) or any(
+        unicodedata.category(ch) == "Cf" for ch in text
+    ):
         raise AnalysisExportError(
             "EGRESS_CONTROL_CHAR_FORBIDDEN",
             f"{field_name} contains forbidden zero-width/format character",
@@ -626,6 +656,9 @@ def validate_egress_payload(
     """Recursively validate an outbound JSON-compatible structure with fail-closed rules."""
     prepared_literals = _prepare_forbidden_literals(forbidden_literals)
     literal_strings = tuple(raw for raw, _ in prepared_literals)
+    numeric_forbidden_literals = frozenset(
+        norm for _, norm in prepared_literals if norm.isdigit() and len(norm) >= 4
+    )
     effective_allowed_keys: frozenset[str] | None = None
     effective_value_validators: Mapping[str, Callable[[str], bool]] | None = trusted_value_validators
     if allowed_keys is not None:
@@ -654,6 +687,15 @@ def validate_egress_payload(
         if node is None or isinstance(node, bool):
             return
         if isinstance(node, int):
+            if numeric_forbidden_literals:
+                leaf_key = path.rsplit(".", 1)[-1].split("[", 1)[0]
+                if not (effective_allowed_keys is not None and leaf_key in _SAFE_NUMERIC_METRIC_KEYS):
+                    if str(node) in numeric_forbidden_literals:
+                        raise AnalysisExportError(
+                            "EGRESS_SENSITIVE_LITERAL_BLOCKED",
+                            f"{path} contains forbidden trusted-domain numeric identifier",
+                            details={"field": path, "category": "trusted_literal"},
+                        )
             return
         if isinstance(node, float):
             if not math.isfinite(node):
@@ -740,10 +782,11 @@ def validate_egress_payload(
                 _walk(value, child_path, depth + 1)
                 if isinstance(value, str) or (isinstance(value, (int, float)) and not isinstance(value, bool)):
                     pair_text = f"{key}={value}"
+                    pair_forbidden = () if key_is_allowlisted else literal_strings
                     validate_egress_text(
                         pair_text,
                         field_name=child_path,
-                        forbidden_literals=(),
+                        forbidden_literals=pair_forbidden,
                         reject_control_commands=reject_control_commands,
                         max_length=max_text_length + len(key) + 1,
                         allow_newlines=allow_newlines,

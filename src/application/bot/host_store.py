@@ -623,6 +623,7 @@ class BotHostStore:
         authorization: dict[str, Any] | None = None,
         reply_route: str = "deterministic",
         payload_ttl_seconds: int | None = None,
+        now: str | None = None,
     ) -> dict[str, Any]:
         from src.application.bot.config_scope import freeze_reply_authorization
 
@@ -636,7 +637,7 @@ class BotHostStore:
             and authorization.get("destination") != frozen.get("destination")
         ):
             raise ReplyPayloadConflictError("REPLY_PAYLOAD_CONFLICT: authorization destination mismatch")
-        now = utc_now_iso()
+        now = now or utc_now_iso()
         # Always scrub expired/terminal payloads BEFORE checking or returning an existing key.
         _scrub_terminal_replies(conn, now_iso=now)
         payload_expires_at: str | None = None

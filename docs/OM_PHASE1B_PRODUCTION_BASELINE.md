@@ -1,6 +1,6 @@
 # Phase 1b-0 实机验收基线与 Phase 1b-1 生产接线契约
 
-本文固化阿里云实机已完成验收的 Phase 1b-0 沙箱基线、选项 A（`dayu-research` 方向）宿主机 UDS 认证代理豁免口径、DeepSeek 本地协议 shim 契约，以及 Phase 1b-1 模式 B 生产适配器的默认关闭边界。
+本文固化阿里云实机已完成验收的 Phase 1b-0 沙箱基线、宿主机 UDS 协议转换与凭据注入代理契约（OpenAI `/v1/responses` ↔ DeepSeek `/v1/chat/completions`），以及 Phase 1b-1 模式 B 生产适配器的默认关闭边界。
 
 ## 1. 1b-0 阿里云实机验收基线（已解除阻断）
 
@@ -16,38 +16,37 @@
   - 文件系统与进程隔离：默认使用只读 squashfs 镜像 `RootImage=/var/lib/om-analysis/worker.squashfs` + `RootImageOptions=root:ro`（同时保留可选 `RootDirectory` 兼容路径，二选一互斥）；`ProtectSystem=strict`、`ProtectHome=yes`；`jobs_host_root` 默认 `/var/lib/om-analysis/jobs`（同时支持 `/run/...`）；只读绑定 `BindReadOnlyPaths=<jobs_root>/%i/input:/input`，可写绑定 `BindPaths=<jobs_root>/%i/out:/out`，以及目录级 UDS 代理绑定 `BindPaths=<jobs_root>/%i/proxy:/proxy:norbind`（宿主机 `proxy/` 目录权限 `0o550`、`model.sock` 权限 `0o660`，避免 Linux VFS 下单文件只读绑定导致 `connect(AF_UNIX)` 报 `EROFS`，同时保持沙箱对 `/proxy` 目录无写权限）；为 `/out/tmp` 配置 `TemporaryFileSystem=/out/tmp:rw,nosuid,nodev,noexec,size=...`；`/proc` 启用 `ProtectProc=invisible` 与 `ProcSubset=pid`（即 `hidepid=invisible,subset=pid`）。
   - 入口与生命周期：`ExecStart` 默认对齐只读镜像内入口脚本 `/entry.sh`（支持配置只读根内受限绝对路径，禁止指向 `/out`、`/tmp` 等可写路径），可选带标准 Mode B 参数指向 `--socket /proxy/model.sock` 或直接执行受限入口脚本；`RuntimeMaxSec=175s`、`TimeoutStopSec=5s`、`KillMode=control-group`、`KillSignal=SIGTERM`、`SendSIGKILL=yes`、`FinalKillSignal=SIGKILL`、`Restart=no`。
 
-## 2. 选项 A / `dayu-research` 宿主机 UDS 认证代理口径
+## 2. 宿主机 UDS 协议代理与 API Key 注入边界
 
-对应实现 `src/application/analysis/uds_auth_proxy.py`（复用 `src/application/analysis/contracts.py`、`src/application/analysis/egress_guard.py` 及 `src/application/analysis/trial_1b0/` 契约组件）：
+对应实现 `src/application/analysis/uds_auth_proxy.py`（仅保留协议转换 + 凭据注入，不内置 `SO_PEERCRED`/cgroup 校验、客户端 Header 白名单、入参顶层键白名单、`egress_guard` 扫描、强制 `instructions` 替换或安全导向洗工具）：
 
-- **豁免范围（仅限客户端请求清洗）**：
-  - Codex `0.128.0` 客户端在 `POST /v1/responses` 中会强带内置工具定义与客户端元数据；宿主机 UDS 代理在入口接收 `tools`、`tool_choice`、`parallel_tool_calls` 及 3 个 Codex 顶层字段（`client_metadata`、`include`、`prompt_cache_key`），在审计中记录被剥离工具数（`stripped_tool_count`），**强制覆写转发请求为 `tools=[]`、`tool_choice="none"`**，并显式剥离 `parallel_tool_calls`、`client_metadata`、`include`、`prompt_cache_key`（绝不转发上游；其余未知顶层键仍拒绝）。
-  - 在 `ALLOWED_CLIENT_HEADERS` 放行 Codex `0.128.0` 6 个客户端元数据头（`originator`、`session_id`、`x-client-request-id`、`x-codex-beta-features`、`x-codex-turn-metadata`、`x-codex-window-id`）以及 `ProductionAdapterConfig.extra_allowed_client_headers` 可选扩展头，并在构造上游请求时严格剥离，绝不透传上游；其余未知请求头仍按 `403 PROXY_HEADER_FORBIDDEN` fail-closed 拒绝。
-  - **受控系统提示词替换**：Codex `0.128.0` 内置约 14.7 KB 编程 `instructions`（含字面 URL 片段会触发 `egress_guard` 误杀并浪费 token）；Option A 清洗阶段（DeepSeek shim 与 OpenAI responses 透传均适用）将入站 `instructions` 统一替换为 `CONTROLLED_ANALYSIS_SYSTEM_INSTRUCTIONS`（声明仅分析给定结构化输入、严格按 `om.analysis.result.v1` 输出 JSON、禁止调用任何工具），在审计中记录 `instructions_replaced=True`，随后对**实际出站载荷**（含用户 `input`、`text` 与替换后的 `instructions`）继续严格执行 `validate_egress_payload`。
-- **上游工具事件零容忍**：继续严格拦截任何上游返回的 `function_call`、`tool_calls`、非 `message` 输出项与非法 SSE 事件；发现即拒绝且不向沙箱释放内容。
 - **连接与鉴权边界**：
-  - UDS 端通过 `SO_PEERCRED` 校验对端 UID/GID（默认 `999/988`）及可选 cgroup 路径（测试支持注入 `peer_inspector`）。
-  - 沙箱仅持有单任务一次性 `dummy` token（常时间比对）；真实上游凭据仅在所有校验通过后由宿主机 `credential_provider` 回调按次注入请求头，绝不进入沙箱、日志、错误响应或审计记录。
-- **出域与防 SSRF 约束**：
-  - 仅允许 `POST /v1/responses`，严禁 `CONNECT`、非 `POST` 方法、分块请求与越界请求/响应体。
-  - 强制校验模型白名单、上游 HTTPS 域名白名单（默认 `api.deepseek.com`、`api.openai.com`）、TLS 1.2+ 证书与主机名校验、DNS 解析结果禁私有/环回/链路本地/保留 IP、禁 `3xx` 重定向、零自动重试、单任务请求次数上限与截止时间。
-  - 清洗后的出站请求体与上游返回正文均经过 `src/application/analysis/egress_guard.py::validate_egress_payload` 强校验。
+  - 宿主机监听单任务 UDS（默认权限 `0o660`）；沙箱仅持有单任务一次性 `dummy` token（常时间比对，可选关闭）；真实上游凭据仅在转发前由宿主机 `credential_provider` 回调按次注入请求头，绝不进入沙箱、日志、错误响应或审计记录。
+  - 客户端多余 HTTP Header 与未知 Responses JSON 顶层字段均安静忽略，不报错拒收；转发上游时直接组装干净的 `Host`、`Content-Type`、`Content-Length`、`Authorization`、`Accept`、`Connection: close`。
+  - 支持 `Content-Length` 与 `Transfer-Encoding: chunked` 请求体读取。
+- **出域传输安全约束**：
+  - 仅允许 `POST /v1/responses`，拒绝 `CONNECT`、非 `POST` 方法与其他路径。
+  - 校验模型白名单（并支持 `upstream_model_override`）、上游 HTTPS 域名白名单（默认 `api.deepseek.com`、`api.openai.com`）、TLS 1.2+ 证书与主机名校验、DNS 解析禁私有/环回/链路本地/保留 IP、禁 `3xx` 重定向、零自动重试、单任务请求次数上限与截止时间。
 
-## 3. DeepSeek `POST /v1/responses` ↔ `POST /v1/chat/completions` 本地 shim 契约
+## 3. OpenAI `POST /v1/responses` ↔ DeepSeek `POST /v1/chat/completions` 协议转换契约
 
-在 `src/application/analysis/uds_auth_proxy.py` 中，宿主机代理按上游协议区分两种受控模式：
+在 `src/application/analysis/uds_auth_proxy.py` 中，宿主机代理按上游协议区分两种模式：
 
-1. **DeepSeek `/v1/chat/completions` 本地 shim（`provider_protocol="deepseek_chat_completions"`）**：
-   - 请求翻译（`translate_responses_to_deepseek_chat`）：将 `instructions` 映射为 `system` 消息，将字符串或纯文本消息列表 `input` 映射为 `messages`（`developer` 映射为 `system`，拒绝含工具调用或非文本分片的条目），映射 `max_output_tokens -> max_tokens`，强制 `tools=[]`、`tool_choice="none"`、`stream=false`，并在请求声明结构化 JSON 输出时设置 `response_format={"type":"json_object"}`；翻译后再次通过 `egress_guard` 校验。
-   - 响应强校验（`validate_deepseek_chat_response_bytes`）：严格 JSON 解析，仅接受单条 `finish_reason="stop"` 的 `assistant` 文本响应；拒绝任何 `tool_calls` / `function_call`；在宿主机执行 `egress_guard` 与 `om.analysis.result.v1` JSON Schema 强校验。
-   - 协议回封：校验全部通过后，按客户端 `stream` 标志封装回标准 OpenAI Responses SSE 流（`build_responses_sse_from_text`）或 Responses JSON（`build_responses_json_from_text`）。
+1. **DeepSeek `/v1/chat/completions` 双向协议 shim（`provider_protocol="deepseek_chat_completions"`）**：
+   - **请求翻译（`translate_responses_to_deepseek_chat`）**：
+     - `instructions` 原样作为前置 `system` 消息透传；`input` 支持字符串及消息/工具条目列表（`developer` 映射为 `system`，`function_call` 归并到对应 `assistant` 消息的 `tool_calls`，`function_call_output` 映射为 `role: "tool"` 消息，其余 Responses 专属条目如 `reasoning` 安静跳过）。
+     - **工具兼容翻译**：标准 `type == "function"` 工具（兼容 Responses 扁平格式与嵌套格式）翻译为 DeepSeek Chat Completions 标准 `{"type": "function", "function": {"name", "description", "parameters"}}`；非 `function` Responses 专属内置工具（如 `custom` / `apply_patch` / `web_search` / `view_image`）在协议映射时安静跳过（不报安全错误、不强塞 `tool_choice="none"`）；当有效函数工具列表为空时省略 `tools`/`tool_choice` 字段，避免 DeepSeek 返回 HTTP 400。
+     - 映射 `max_output_tokens -> max_tokens`、`temperature`、`top_p`；当 `text.format.type` 为 `json_schema` 时将紧凑 JSON Schema 注入前置 `system` 提示，并在 `json_schema`/`json_object` 下保证消息含 `JSON` 字样并设置 `response_format={"type":"json_object"}`；未知顶层字段安静忽略。
+   - **响应翻译与回封（`translate_deepseek_chat_response_bytes`、`build_responses_sse_from_output`、`build_responses_json_from_output`）**：
+     - 将 DeepSeek 返回的 `assistant` 文本内容翻译为 Responses `message` 输出项，将 `tool_calls` 翻译为标准 Responses `function_call` 输出项（支持单轮同时包含文本与多个并行工具调用，并支持思考模型 `reasoning_content` 兜底）；将 `finish_reason="length"/"content_filter"` 准确映射为 `status="incomplete"` 与 `response.incomplete` 事件；为上游 `400`/`402`/`422`/`429` 保留原状态码与脱敏错误摘要。
+     - 按客户端 `stream` 标志封装回标准 OpenAI Responses SSE 流（携带单调递增 `sequence_number`，含 `response.output_text.*` 与 `response.function_call_arguments.*` 事件）或 Responses JSON。
 2. **OpenAI 原生 `/v1/responses` 透传（`provider_protocol="openai_responses"`）**：
-   - 同样强制清洗 `tools=[]`、`tool_choice="none"` 与 `egress_guard` 校验；流式响应逐帧缓冲验证 SSE（拒绝 `function_call`、坏帧、越界与缺终结事件），校验全部通过（含 `om.analysis.result.v1` Schema）后才一次性释放给沙箱。
+   - 保留客户端 `instructions`、`tools`、`tool_choice` 及其他 Responses 字段（仅按需覆盖 `model`），注入真实 API Key 后直接透传 `/v1/responses` 请求与上游 JSON/SSE 响应，仅做尽力而为的文本摘要与 token 用量审计提取。
 
 ## 4. 模式 B 单任务生产适配器与默认关闭边界
 
 对应实现 `src/application/analysis/production_adapter.py`：
 
-- 完成单任务输入装填（只读 `request.json` 与 `result.schema.json`）、一次性 `dummy` token 与 UDS 代理生命周期绑定、systemd 模式 B 单元执行接口、`/out/result.json` 防符号链接安全读取与 `om.analysis.result.v1` 校验、代理审计摘要互证、结构化审计输出以及超时/异常确定性清场。
+- 完成单任务输入装填（只读 `request.json`、`result.schema.json` 及不含真实密钥的运行时交接文件 `runtime.json`，目录显式 `chmod` 并在 Linux 按沙箱 UID/GID 归属对齐，独立代理目录统一对齐 `<proxy_root>/<run_id>/proxy/model.sock`）、一次性 `dummy` token 与 UDS 代理生命周期绑定、systemd 模式 B 单元执行接口、`/out/result.json` 防符号链接安全读取与 `om.analysis.result.v1`/出域校验、代理最终响应摘要互证（兼容多轮工具调用）、结构化审计输出以及超时/异常/中断确定性清场。
 - **真实生产入口默认关闭**：`PRODUCTION_ENTRY_ENABLED_DEFAULT = False`；未显式启用时 `run_single_task` 直接返回 `PRODUCTION_ENTRY_DISABLED`，不创建任务目录、不启动代理、不调用 `systemctl`。本阶段不接入现有监控扫描、通知、报告或 IM 业务热路径。
 - 离线验收测试位于 `tests/test_pr1b1_production_wiring.py`，全部使用本机回环 mock 上游与注入执行器，不访问公网或阿里云 ECS。

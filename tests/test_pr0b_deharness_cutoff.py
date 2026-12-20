@@ -9494,3 +9494,152 @@ def test_r11_01_sensitive_payload_and_sender_conflicts_suppress_outbox_delivery(
     assert det_on_det["ok"] is False and det_on_det["error"]["code"] == "PERMISSION_DENIED"
     assert bool(det_on_det["data"]["response_text"])
     assert det_on_det["data"]["inbound_result"]["meta"].get("suppress_reply_delivery") is not True
+
+
+def test_finding_05_channel_plugin_not_installed_is_temporary_not_revoked(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from src.application.bot.control import policy as bot_policy
+
+    def _missing_plugin(channel: str, bot_config_path: str | None = None) -> None:
+        del channel, bot_config_path
+        raise AgentToolError(
+            code="CHANNEL_PLUGIN_NOT_INSTALLED",
+            message="channel plugin temporarily unavailable",
+        )
+
+    monkeypatch.setattr(bot_policy, "require_inbound_channel", _missing_plugin)
+
+    db_path = tmp_path / "f05_outbox.sqlite3"
+    store = BotHostStore(db_path)
+    payload = {"message_id": "om_f05", "text": "analysis answer to preserve"}
+    store.enqueue_reply(
+        delivery_key="feishu:f05_analysis",
+        channel="feishu",
+        payload=payload,
+        authorization={"channel": "feishu", "sender_id": "ou_1"},
+        reply_route=ANALYSIS_REPLY_ROUTE,
+    )
+    record = store.list_replies()[0]
+
+    with pytest.raises(bot_policy.ReplyAuthorizationError) as exc_info:
+        bot_policy.check_reply_authorization(
+            record,
+            channel="feishu",
+            current_allowed_senders=lambda: "feishu:ou_1",
+            config_key=None,
+            config_path=None,
+            bot_config_path=None,
+        )
+    assert exc_info.value.revoked is False
+    assert exc_info.value.error_code == "CHANNEL_PLUGIN_NOT_INSTALLED"
+
+    predicate = bot_policy.reply_authorization_predicate(
+        lambda rec: bot_policy.check_reply_authorization(
+            rec,
+            channel="feishu",
+            current_allowed_senders=lambda: "feishu:ou_1",
+            config_key=None,
+            config_path=None,
+            bot_config_path=None,
+        )
+    )
+    assert predicate(record) == "temporary_unavailable"
+
+    claimed = store.claim_reply(delivery_key="feishu:f05_analysis", authorize=predicate)
+    assert claimed == {"delivery_key": "feishu:f05_analysis", "authorization_blocked": True}
+    after = store.list_replies()[0]
+    assert after["status"] == "pending"
+    assert json.loads(after["payload_json"]) == payload
+
+
+def test_finding_08_claim_message_analysis_control_conflict_suppressed_and_early_sensitive_errors_tagged(
+    tmp_path: Path,
+    example_config_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    audit_db = tmp_path / "f08.sqlite3"
+    bot_cfg = tmp_path / "config.bot.json"
+    bot_cfg.write_text(json.dumps({"bot": {"enabled": True}}), encoding="utf-8")
+
+    # 1. Seed feishu:analysis_control subrow, then send conflicting /help via feishu_ws -> suppressed & zero outbox rows.
+    orig_payload = _feishu_p2p_payload(text="取消当前分析，改为 /prompt F08", message_id="om_f08_conflict")
+    pre = feishu_inbound.prepare_feishu_analysis_control(
+        orig_payload,
+        allowed_senders="feishu:ou_1",
+        config_key=None,
+        config_path=str(example_config_path),
+        audit_db=str(audit_db),
+        received_monotonic=time.monotonic(),
+        bot_config_path=str(bot_cfg),
+    )
+    assert pre is not None and pre["status"] == "no_active_run"
+
+    settings = feishu_ws.FeishuWsSettings(
+        config_path=str(example_config_path),
+        audit_db=str(audit_db),
+        bot_config_path=str(bot_cfg),
+        allowed_senders="feishu:ou_1,feishu:ou_2",
+        app_id="app_f08",
+        app_secret="sec_f08",
+    )
+    swapped_inbound = feishu_inbound.handle_feishu_payload(
+        _feishu_p2p_payload(text="/help", message_id="om_f08_conflict"),
+        config_path=str(example_config_path),
+        audit_db=str(audit_db),
+        bot_config_path=str(bot_cfg),
+        allowed_senders="feishu:ou_1,feishu:ou_2",
+    )
+    assert swapped_inbound["ok"] is False and swapped_inbound["error"]["code"] == "PERMISSION_DENIED"
+    inbound_res = swapped_inbound["data"]["inbound_result"]
+    assert inbound_res["meta"]["suppress_reply_delivery"] is True
+    assert inbound_res["meta"]["suppress_reply_reason"] == "analysis_control_conflict"
+    assert inbound_res["meta"]["reply_route"] == ANALYSIS_REPLY_ROUTE
+    assert inbound_res["data"]["response_text"] == ""
+
+    swapped_ws = feishu_ws.handle_feishu_ws_event(
+        _feishu_p2p_payload(text="/help", message_id="om_f08_conflict"),
+        settings=settings,
+        reply_fn=lambda **_kw: (_ for _ in ()).throw(AssertionError("analysis_control conflict must be silent")),
+        react_in_handler=False,
+    )
+    assert swapped_ws["ok"] is False and swapped_ws["error"]["code"] == "PERMISSION_DENIED"
+    assert swapped_ws["data"]["reply"] == {"attempted": False, "ok": True, "reason": "analysis_control_conflict"}
+    assert list(BotHostStore(audit_db).list_replies()) == []
+
+    # 2. Early timeout and find_by_message error on sensitive /prompt still attach analysis route metadata.
+    expired_req = replace(
+        _private_req(
+            "/prompt F08_EXPIRED",
+            "om_f08_exp",
+            sender_id="ou_evil",
+            audit_db=audit_db,
+            config_path=str(example_config_path),
+            bot_config_path=str(bot_cfg),
+        ),
+        received_monotonic=time.monotonic() - 300.0,
+    )
+    exp_out = handle_bot_request(expired_req, allowed_senders="feishu:ou_1")
+    assert exp_out["ok"] is False
+    assert exp_out["meta"]["reply_route"] == ANALYSIS_REPLY_ROUTE
+    assert exp_out["meta"]["sensitivity"] == "analysis_prompt"
+
+    def _boom_find(self: InboundAuditStore, **_kw: Any) -> Any:
+        raise AgentToolError(code="STORAGE_BUSY", message="db busy")
+
+    monkeypatch.setattr(InboundAuditStore, "find_by_message", _boom_find)
+    find_err_out = handle_bot_request(
+        _private_req(
+            "/prompt F08_DB_BUSY",
+            "om_f08_busy",
+            audit_db=audit_db,
+            config_path=str(example_config_path),
+            bot_config_path=str(bot_cfg),
+        ),
+        allowed_senders="feishu:ou_1",
+    )
+    assert find_err_out["ok"] is False
+    assert find_err_out["meta"]["reply_route"] == ANALYSIS_REPLY_ROUTE
+    assert find_err_out["meta"]["sensitivity"] == "analysis_prompt"
+

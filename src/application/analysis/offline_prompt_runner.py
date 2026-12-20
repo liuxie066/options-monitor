@@ -1,11 +1,40 @@
 """Instant variant of the synthetic single-owner runner. No executable transport."""
 
+import json
 import sqlite3
+import unicodedata
 
 from .contracts import canonical_json_bytes, canonical_json_sha256, sha256_bytes
 from .offline_budget import Refused, transaction
 from .offline_runner import OfflineRunner, MAX_RESULT
 from .offline_validation import checked_explanations, _quantity
+
+_SAFE_SHORT_DOMAIN_TOKENS = frozenset(
+    {
+        "put",
+        "call",
+        "sell_put",
+        "covered_call",
+        "strike",
+        "delta",
+        "dte",
+        "iv",
+        "usd",
+        "hkd",
+        "cny",
+        "cash",
+        "margin",
+        "position",
+        "positions",
+        "snapshot",
+        "risk",
+        "risks",
+        "gap",
+        "gaps",
+        "us",
+        "hk",
+    }
+)
 
 
 class PromptRunner(OfflineRunner):
@@ -37,6 +66,16 @@ class PromptRunner(OfflineRunner):
                     row["reason_code"] or ("timed_out" if late else "cancelled"),
                 )
         limit, reason = self.deferred[key]
+        if reason == "completed":
+            self.live.discard(key)
+            try:
+                with transaction(self.db):
+                    if self.row(key[0])["state"] == "validating":
+                        self._move(key, ("validating",), "completed")
+                del self.deferred[key]
+            except sqlite3.OperationalError:
+                return
+            return
         if self.clock() >= limit and key in self.live:
             self.signals.append((key, "KILL"))
             self.live.discard(key)
@@ -56,7 +95,13 @@ class PromptRunner(OfflineRunner):
         except sqlite3.OperationalError:
             return
 
+    def defer_terminal(self, key, target_state):
+        self.live.discard(key)
+        self.deferred[key] = (self.clock(), target_state)
+
     def fail(self, key):
+        if key in self.deferred and self.deferred[key][1] == "completed":
+            return
         try:
             super().fail(key)
         except sqlite3.OperationalError:
@@ -134,6 +179,29 @@ class PromptRunner(OfflineRunner):
         if export.snapshot["gaps"] and coverage == "complete":
             coverage = "partial"
         explanations, used = checked_explanations(export, key[0], raw, kind="instant", coverage=coverage)
+        raw_result = json.loads(raw)
+        model_texts: list[str] = []
+        for item in [
+            raw_result,
+            *raw_result.get("findings", ()),
+            *raw_result.get("risks", ()),
+            *raw_result.get("limitations", ()),
+        ]:
+            for field in ("summary", "topic", "interpretation", "text"):
+                val = item.get(field)
+                if isinstance(val, str):
+                    model_texts.append(unicodedata.normalize("NFKC", val).casefold())
+        q_norm = unicodedata.normalize("NFKC", export.snapshot["question"]).strip().casefold()
+        allowed_single_tokens = {
+            unicodedata.normalize("NFKC", s).casefold()
+            for s in export.authorization.authorized_symbols
+        } | _SAFE_SHORT_DOMAIN_TOKENS
+        echo_blocked = (
+            bool(q_norm)
+            and q_norm not in allowed_single_tokens
+            and not (len(q_norm) == 4 and q_norm.isdigit())
+            and any(q_norm in text for text in model_texts)
+        )
         body = "\n".join(
             [
                 export.snapshot["scope"]["as_of"],
@@ -142,6 +210,6 @@ class PromptRunner(OfflineRunner):
                 *export.snapshot["gaps"],
             ]
         )
-        if len(body) > 2000 or export.snapshot["question"] in body:
+        if len(body) > 2000 or echo_blocked:
             raise Refused("unsafe reply")
         return body

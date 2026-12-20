@@ -1560,6 +1560,66 @@
       "module": "src/application/bot/tool_discovery.py",
       "name": "discovery_mode",
       "reason": "Phase 3 batch 1 retired the legacy dynamic LLM tool discovery module after closing implicit model execution; explicit deterministic read tools remain under src.application.bot.tools."
+    },
+    {
+      "module": "src/application/analysis/uds_auth_proxy.py",
+      "name": "ALLOWED_CLIENT_HEADERS",
+      "reason": "Simplified the UDS proxy shim to protocol translation and API key injection; extra client HTTP headers are now ignored when assembling clean upstream headers rather than rejected by a strict header allowlist."
+    },
+    {
+      "module": "src/application/analysis/uds_auth_proxy.py",
+      "name": "ALLOWED_INCOMING_RESPONSES_KEYS",
+      "reason": "Simplified the UDS proxy shim to protocol translation and API key injection; unknown Responses API top-level JSON fields are now quietly ignored during translation rather than rejected by a strict key allowlist."
+    },
+    {
+      "module": "src/application/analysis/uds_auth_proxy.py",
+      "name": "CODEX_STRIPPED_CLIENT_HEADERS",
+      "reason": "Simplified the UDS proxy shim to protocol translation and API key injection; client header allowlist/stripping constants are retired because upstream headers are built cleanly from scratch."
+    },
+    {
+      "module": "src/application/analysis/uds_auth_proxy.py",
+      "name": "CODEX_STRIPPED_RESPONSES_KEYS",
+      "reason": "Simplified the UDS proxy shim to protocol translation and API key injection; Responses top-level key allowlist/stripping constants are retired because translation reads only protocol fields and ignores unknown keys."
+    },
+    {
+      "module": "src/application/analysis/uds_auth_proxy.py",
+      "name": "CONTROLLED_ANALYSIS_SYSTEM_INSTRUCTIONS",
+      "reason": "Simplified the UDS proxy shim to protocol translation and API key injection; incoming instructions are now passed through directly as system messages instead of being forcibly replaced."
+    },
+    {
+      "module": "src/application/analysis/uds_auth_proxy.py",
+      "name": "FORBIDDEN_CLIENT_RESPONSES_KEYS",
+      "reason": "Simplified the UDS proxy shim to protocol translation and API key injection; incoming Responses top-level key denylist checks were removed in favor of direct protocol field extraction."
+    },
+    {
+      "module": "src/application/analysis/uds_auth_proxy.py",
+      "name": "OPTION_A_STRIPPED_CLIENT_KEYS",
+      "reason": "Simplified the UDS proxy shim to protocol translation and API key injection; Option A tool washing and forced tool_choice=none were retired in favor of bidirectional function tool translation."
+    },
+    {
+      "module": "src/application/analysis/uds_auth_proxy.py",
+      "name": "PeerIdentity",
+      "reason": "Simplified the UDS proxy shim to protocol translation and API key injection; SO_PEERCRED and Linux cgroup peer verification were removed from the production UDS proxy (retained in trial_1b0.fake_proxy for 1b-0 tests)."
+    },
+    {
+      "module": "src/application/analysis/uds_auth_proxy.py",
+      "name": "read_linux_uds_peer_identity",
+      "reason": "Simplified the UDS proxy shim to protocol translation and API key injection; SO_PEERCRED and Linux cgroup peer verification were removed from the production UDS proxy (retained in trial_1b0.fake_proxy for 1b-0 tests)."
+    },
+    {
+      "module": "src/application/analysis/uds_auth_proxy.py",
+      "name": "sanitize_responses_request_option_a",
+      "reason": "Simplified the UDS proxy shim to protocol translation and API key injection; Option A request sanitization, egress scanning inside the shim, and tool stripping were retired in favor of direct protocol translation."
+    },
+    {
+      "module": "src/application/analysis/uds_auth_proxy.py",
+      "name": "validate_deepseek_chat_response_bytes",
+      "reason": "Replaced by translate_deepseek_chat_response_bytes, which translates both assistant text messages and tool_calls into Responses output items without blocking function calls or enforcing result schema inside the shim."
+    },
+    {
+      "module": "src/application/analysis/uds_auth_proxy.py",
+      "name": "validate_extra_client_headers",
+      "reason": "Simplified the UDS proxy shim to protocol translation and API key injection; extra client HTTP headers are now ignored rather than validated against an explicit allowlist."
     }
   ]
 }

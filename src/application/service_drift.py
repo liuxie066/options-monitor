@@ -1151,7 +1151,7 @@ def _effective_profile_with_legacy_feishu_credential(
         for path in dropin_root.glob(
             f"options-monitor-*.service.d/{FEISHU_AGENT_CREDENTIAL_DROPIN}"
         )
-        if path.is_file()
+        if path.is_file() and not is_group_query_unit(path.parent.name)
     ) if dropin_root.exists() else []
     inferred_from_legacy = unit_path.is_file() and bool(legacy_dropins)
     if not inferred_from_profile and not inferred_from_legacy:
@@ -1585,7 +1585,7 @@ def _installed_units(*, provider: str, expected_files: dict[str, dict[str, Any]]
         root = Path(ctx["systemd_unit_root"])
         names = {
             path.name for path in root.glob("options-monitor*")
-            if path.suffix in {".service", ".timer"} and path.is_file()
+            if path.suffix in {".service", ".timer"} and path.is_file() and not is_group_query_unit(path.name)
         } if root.exists() else set()
         for name, item in expected_files.items():
             if _install_path(item, provider=provider, ctx=ctx).exists():

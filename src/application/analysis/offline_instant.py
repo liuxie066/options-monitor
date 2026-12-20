@@ -57,7 +57,7 @@ def question_text(text, auth):
     )
 
 
-def instant_input(auth, runs, question, now: datetime):
+def instant_input(auth, runs, question, now: datetime, *, fresh_at: datetime | None = None):
     if (
         not isinstance(auth, VerifiedScopeAuthorization)
         or auth.account_alias not in ALLOWED_ACCOUNT_ALIASES
@@ -87,11 +87,13 @@ def instant_input(auth, runs, question, now: datetime):
     ):
         raise Refused("source binding")
 
+    check_now = fresh_at if fresh_at is not None else now
+
     def fresh(role, raw):
         limit = run.max_age.get(role)
         if type(limit) is not int or limit <= 0:
             raise Refused("age policy")
-        age = (now - parse_utc_timestamp(raw, field_name=role)).total_seconds()
+        age = (check_now - parse_utc_timestamp(raw, field_name=role)).total_seconds()
         if age < 0:
             raise Refused("future source")
         return age <= limit

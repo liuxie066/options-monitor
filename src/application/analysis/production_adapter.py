@@ -17,7 +17,6 @@ import hashlib
 import os
 from pathlib import Path
 import shutil
-import socket
 import stat
 import subprocess
 import sys
@@ -51,12 +50,10 @@ from src.application.analysis.trial_1b0.sandbox_spec import (
     validate_trial_run_id,
 )
 from src.application.analysis.uds_auth_proxy import (
-    PeerIdentity,
     ProductionProxyRunAuth,
     UdsAuthProxyServer,
     UpstreamEndpointConfig,
     generate_one_time_dummy_token,
-    validate_extra_client_headers,
 )
 
 
@@ -90,20 +87,30 @@ class ProductionAdapterConfig:
     schema_path: str = "/schema/result.json"
     output_path: str = "/out/result.json"
     upstream_model_override: str | None = None
-    extra_allowed_client_headers: frozenset[str] = frozenset()
     unit_template: str | None = None
     max_input_bytes: int = 131072
     max_result_bytes: int = 65536
-    max_requests: int = 1
-    require_linux_peer_check: bool = True
-    verify_peer_cgroup: bool = True
+    max_requests: int = 16
     cleanup_on_finish: bool = True
     wall_timeout_sec: float = float(PRODUCTION_RUNTIME_MAX_SEC + PRODUCTION_TIMEOUT_STOP_SEC)
 
     def validate(self) -> None:
         self.unit_config.validate()
         self.upstream.validate()
-        validate_extra_client_headers(self.extra_allowed_client_headers)
+        if self.unit_config.proxy_socket_host_root is not None:
+            if self.proxy_socket_dir is None:
+                raise ProductionAnalysisError(
+                    "INVALID_PROXY_SOCKET_CONFIG",
+                    "proxy_socket_dir must be configured when unit_config.proxy_socket_host_root is set",
+                )
+            proxy_dir_str = str(self.proxy_socket_dir)
+            if proxy_dir_str.startswith(("/var/lib/om-analysis/", "/run/")) and Path(proxy_dir_str) != Path(
+                self.unit_config.proxy_socket_host_root
+            ):
+                raise ProductionAnalysisError(
+                    "INVALID_PROXY_SOCKET_CONFIG",
+                    "proxy_socket_dir must match unit_config.proxy_socket_host_root",
+                )
         if self.unit_template is not None:
             validate_mode_b_unit_template(self.unit_template)
         if not self.allowed_models:
@@ -139,6 +146,7 @@ class SandboxExecutionContext:
     unit_name: str
     input_file: Path
     schema_file: Path
+    runtime_file: Path
     out_dir: Path
     result_file: Path
     socket_path: Path
@@ -170,7 +178,6 @@ class ProductionTaskAuditRecord:
     input_sha256: str | None
     result_sha256: str | None
     result_bytes: int
-    stripped_tool_count: int
     executor_exit_code: int | None
     timed_out: bool
     unexpected_out_entries: tuple[str, ...]
@@ -192,7 +199,6 @@ class ProductionTaskAuditRecord:
             "input_sha256": self.input_sha256,
             "result_sha256": self.result_sha256,
             "result_bytes": self.result_bytes,
-            "stripped_tool_count": self.stripped_tool_count,
             "executor_exit_code": self.executor_exit_code,
             "timed_out": self.timed_out,
             "unexpected_out_entries": list(self.unexpected_out_entries),
@@ -293,6 +299,16 @@ def default_systemd_cleanup(ctx: SandboxExecutionContext) -> None:
             timeout=float(PRODUCTION_TIMEOUT_STOP_SEC + 2),
             check=False,
         )
+
+
+def _apply_sandbox_ownership(path: Path, *, uid: int = -1, gid: int = -1) -> None:
+    """Best-effort Linux ownership adjustment for sandbox UID/GID (no-op on non-Linux or unprivileged dev hosts)."""
+    if sys.platform != "linux" or (uid < 0 and gid < 0):
+        return
+    try:
+        os.chown(str(path), uid, gid)
+    except PermissionError:
+        pass
 
 
 def _write_readonly_regular_file(path: Path, data: bytes) -> None:
@@ -409,7 +425,6 @@ class ProductionModeBAdapter:
         credential_provider: Callable[[], str],
         executor: SandboxExecutorFn | None = None,
         cleanup_executor: SandboxCleanupFn | None = None,
-        peer_inspector: Callable[[socket.socket], PeerIdentity] | None = None,
         dns_resolver: Callable[[str, int], list[str]] | None = None,
         utc_now: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
     ) -> None:
@@ -420,7 +435,6 @@ class ProductionModeBAdapter:
         self._credential_provider = credential_provider
         self._executor = executor or default_systemd_executor
         self._cleanup_executor = cleanup_executor or default_systemd_cleanup
-        self._peer_inspector = peer_inspector
         self._dns_resolver = dns_resolver
         self._utc_now = utc_now
 
@@ -436,7 +450,6 @@ class ProductionModeBAdapter:
             result_payload: dict[str, Any] | None = None,
             result_bytes: bytes | None = None,
             result_sha256: str | None = None,
-            stripped_tool_count: int = 0,
             executor_exit_code: int | None = None,
             timed_out: bool = False,
             unexpected_out: tuple[str, ...] = (),
@@ -455,7 +468,6 @@ class ProductionModeBAdapter:
                 input_sha256=input_sha256,
                 result_sha256=result_sha256,
                 result_bytes=len(result_bytes) if result_bytes is not None else 0,
-                stripped_tool_count=stripped_tool_count,
                 executor_exit_code=executor_exit_code,
                 timed_out=timed_out,
                 unexpected_out_entries=unexpected_out,
@@ -529,10 +541,12 @@ class ProductionModeBAdapter:
         if separate_socket_dir:
             assert self.config.proxy_socket_dir is not None
             proxy_root = Path(self.config.proxy_socket_dir)
-            socket_dir = proxy_root / request.run_id
-            symlink_checks: tuple[Path, ...] = (jobs_root, proxy_root, job_dir, socket_dir)
+            socket_run_dir: Path | None = proxy_root / request.run_id
+            socket_dir = socket_run_dir / "proxy"
+            symlink_checks: tuple[Path, ...] = (jobs_root, proxy_root, job_dir, socket_run_dir, socket_dir)
         else:
             proxy_root = None
+            socket_run_dir = None
             socket_dir = job_dir / "proxy"
             symlink_checks = (jobs_root, job_dir, socket_dir)
         socket_path = socket_dir / "model.sock"
@@ -542,7 +556,7 @@ class ProductionModeBAdapter:
         for check_path in symlink_checks:
             if check_path.is_symlink():
                 return _make_outcome(ok=False, reason_code="ADAPTER_SYMLINK_REJECTED", input_sha256=input_sha256)
-        if job_dir.exists() or (separate_socket_dir and socket_dir.exists()):
+        if job_dir.exists() or (socket_run_dir is not None and socket_run_dir.exists()):
             return _make_outcome(ok=False, reason_code="ADAPTER_RUN_DIR_OCCUPIED", input_sha256=input_sha256)
 
         proxy: UdsAuthProxyServer | None = None
@@ -557,37 +571,60 @@ class ProductionModeBAdapter:
         result_sha256: str | None = None
 
         try:
+            sandbox_uid = self.config.unit_config.uid
+            sandbox_gid = self.config.unit_config.gid
             jobs_root.mkdir(mode=0o750, parents=True, exist_ok=True)
             if proxy_root is not None:
                 proxy_root.mkdir(mode=0o750, parents=True, exist_ok=True)
             job_dir.mkdir(mode=0o750)
+            os.chmod(job_dir, 0o750)
+            _apply_sandbox_ownership(job_dir, gid=sandbox_gid)
             input_dir.mkdir(mode=0o750)
-            out_dir.mkdir(mode=0o700)
+            os.chmod(input_dir, 0o750)
+            _apply_sandbox_ownership(input_dir, gid=sandbox_gid)
+            out_dir.mkdir(mode=0o770)
+            os.chmod(out_dir, 0o770)
+            _apply_sandbox_ownership(out_dir, uid=sandbox_uid, gid=sandbox_gid)
+            for sub_name in ("home", "tmp"):
+                sub_dir = out_dir / sub_name
+                sub_dir.mkdir(mode=0o770)
+                os.chmod(sub_dir, 0o770)
+                _apply_sandbox_ownership(sub_dir, uid=sandbox_uid, gid=sandbox_gid)
+            if socket_run_dir is not None:
+                socket_run_dir.mkdir(mode=0o750)
+                os.chmod(socket_run_dir, 0o750)
+                _apply_sandbox_ownership(socket_run_dir, gid=sandbox_gid)
             socket_dir.mkdir(mode=0o750)
             os.chmod(socket_dir, 0o750)
+            _apply_sandbox_ownership(socket_dir, gid=sandbox_gid)
             staged = True
 
+            dummy_token = generate_one_time_dummy_token()
             input_file = input_dir / "request.json"
             schema_file = input_dir / "result.schema.json"
+            runtime_file = input_dir / "runtime.json"
+            runtime_handoff_bytes = canonical_json_bytes(
+                {
+                    "run_id": request.run_id,
+                    "model_id": request.model_id,
+                    "dummy_client_token": dummy_token,
+                    "schema_path": self.config.schema_path,
+                    "output_path": self.config.output_path,
+                }
+            )
             _write_readonly_regular_file(input_file, input_bytes)
             _write_readonly_regular_file(schema_file, schema_bytes)
+            _write_readonly_regular_file(runtime_file, runtime_handoff_bytes)
+            for ro_file in (input_file, schema_file, runtime_file):
+                _apply_sandbox_ownership(ro_file, gid=sandbox_gid)
 
-            dummy_token = generate_one_time_dummy_token()
             run_auth = ProductionProxyRunAuth(
                 run_id=request.run_id,
                 allowed_models=self.config.allowed_models,
                 dummy_client_token=dummy_token,
-                worker_uid=self.config.unit_config.uid,
-                worker_gid=self.config.unit_config.gid,
-                expected_cgroup_suffix=unit_name if self.config.verify_peer_cgroup else None,
                 upstream_model_override=self.config.upstream_model_override,
                 max_requests=self.config.max_requests,
-                max_request_bytes=self.config.max_input_bytes,
-                expected_kind=request.kind,
-                expected_scope=request.scope,
-                expected_snapshot_sha256=request.snapshot_sha256,
-                real_account_labels=request.real_account_labels,
-                enforce_result_v1_schema=True,
+                max_request_bytes=max(self.config.max_input_bytes * 4, 524288),
                 deadline_monotonic=time.monotonic() + float(self.config.unit_config.limits.runtime_max_sec),
             )
             proxy = UdsAuthProxyServer(
@@ -595,13 +632,11 @@ class ProductionModeBAdapter:
                 run_auth=run_auth,
                 upstream=self.config.upstream,
                 credential_provider=self._credential_provider,
-                peer_inspector=self._peer_inspector,
-                require_linux_peer_check=self.config.require_linux_peer_check,
                 socket_mode=0o660,
                 dns_resolver=self._dns_resolver,
-                extra_allowed_client_headers=self.config.extra_allowed_client_headers,
             )
             proxy.start()
+            _apply_sandbox_ownership(socket_path, gid=sandbox_gid)
             # Host proxy/ directory is tightened to 0o550 after binding 0o660 model.sock so the sandbox
             # has no directory write permission under BindPaths <job_dir>/proxy:/proxy:norbind yet can connect().
             os.chmod(socket_dir, 0o550)
@@ -611,6 +646,7 @@ class ProductionModeBAdapter:
                 unit_name=unit_name,
                 input_file=input_file,
                 schema_file=schema_file,
+                runtime_file=runtime_file,
                 out_dir=out_dir,
                 result_file=out_dir / "result.json",
                 socket_path=socket_path,
@@ -654,14 +690,11 @@ class ProductionModeBAdapter:
                             expected_snapshot_sha256=request.snapshot_sha256,
                             real_account_labels=request.real_account_labels,
                         )
-                    except Trial1b0Error as exc:
+                    except (Trial1b0Error, AnalysisExportError) as exc:
                         failure_code = exc.code
                     else:
                         allowed_events = [ev for ev in proxy.audit_events if ev.outcome == "allowed"]
-                        if (
-                            len(allowed_events) != 1
-                            or allowed_events[0].result_sha256 != result_sha256
-                        ):
+                        if not allowed_events or allowed_events[-1].result_sha256 != result_sha256:
                             failure_code = "ADAPTER_UNVERIFIED_PROXY_EXCHANGE"
                             validated_payload = None
                             raw_result = None
@@ -682,14 +715,16 @@ class ProductionModeBAdapter:
                     cleanup_errors.append(f"proxy_stop:{type(exc).__name__}")
             if ctx is not None and (
                 failure_code is not None
-                or (exec_result is not None and (exec_result.timed_out or exec_result.exit_code != 0))
+                or exec_result is None
+                or exec_result.timed_out
+                or exec_result.exit_code != 0
             ):
                 try:
                     self._cleanup_executor(ctx)
                 except Exception as exc:
                     cleanup_errors.append(f"executor_cleanup:{type(exc).__name__}")
             if staged and self.config.cleanup_on_finish:
-                paths_to_clean = (socket_dir, job_dir) if separate_socket_dir else (job_dir,)
+                paths_to_clean = (socket_run_dir, job_dir) if socket_run_dir is not None else (job_dir,)
                 for path_to_clean in paths_to_clean:
                     try:
                         _safe_rmtree(path_to_clean)
@@ -697,7 +732,6 @@ class ProductionModeBAdapter:
                         cleanup_errors.append(f"rmtree:{path_to_clean.name}:{type(exc).__name__}")
 
         proxy_events_tuple = tuple(ev.to_dict() for ev in (proxy.audit_events if proxy is not None else ()))
-        stripped_total = sum(ev.stripped_tool_count for ev in (proxy.audit_events if proxy is not None else ()))
         cleanup_ok = len(cleanup_errors) == 0
 
         if failure_code is not None:
@@ -706,7 +740,6 @@ class ProductionModeBAdapter:
                 reason_code=failure_code,
                 input_sha256=input_sha256,
                 result_sha256=result_sha256,
-                stripped_tool_count=stripped_total,
                 executor_exit_code=exec_result.exit_code if exec_result else None,
                 timed_out=bool(exec_result.timed_out) if exec_result else False,
                 unexpected_out=unexpected_out,
@@ -721,7 +754,6 @@ class ProductionModeBAdapter:
                 reason_code="ADAPTER_CLEANUP_FAILED",
                 input_sha256=input_sha256,
                 result_sha256=result_sha256,
-                stripped_tool_count=stripped_total,
                 executor_exit_code=exec_result.exit_code if exec_result else None,
                 timed_out=False,
                 unexpected_out=unexpected_out,
@@ -737,7 +769,6 @@ class ProductionModeBAdapter:
             result_payload=validated_payload,
             result_bytes=raw_result,
             result_sha256=result_sha256,
-            stripped_tool_count=stripped_total,
             executor_exit_code=exec_result.exit_code if exec_result else 0,
             timed_out=False,
             unexpected_out=(),
