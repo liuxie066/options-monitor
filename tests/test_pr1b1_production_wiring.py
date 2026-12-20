@@ -764,8 +764,10 @@ def test_deepseek_shim_translates_codex_payload_skips_non_function_tools_and_pas
                 assert cap.body_json["max_tokens"] == 1024
                 assert cap.body_json["temperature"] == 0.2
                 assert cap.body_json["response_format"] == {"type": "json_object"}
-                assert cap.body_json["messages"] == [
-                    {"role": "system", "content": codex_instructions},
+                assert cap.body_json["messages"][0]["role"] == "system"
+                assert cap.body_json["messages"][0]["content"].startswith(codex_instructions)
+                assert "JSON Schema (result)" in cap.body_json["messages"][0]["content"]
+                assert cap.body_json["messages"][1:] == [
                     {"role": "system", "content": "Stay factual."},
                     {"role": "user", "content": "Review weekly snapshot."},
                 ]
@@ -1845,5 +1847,539 @@ def test_production_adapter_default_job_proxy_dir_permissions_and_custom_templat
             assert "x-custom-codex-trace" not in upstream.captured_requests[0].headers
             assert "originator" not in upstream.captured_requests[0].headers
             assert not (tmp_root / "jobs" / RUN_ID).exists()
+    finally:
+        upstream.stop()
+
+
+# ---------------------------------------------------------------------------
+# 6. Regression Tests for Locked Findings #02, #03, #04, #12, #13, #14, #15, #16
+# ---------------------------------------------------------------------------
+
+
+def test_finding_04_json_schema_injected_and_json_keyword_guaranteed() -> None:
+    # 1. json_schema injects compact schema + JSON instruction even without instructions
+    schema = {"type": "object", "properties": {"score": {"type": "integer"}}, "required": ["score"]}
+    chat = translate_responses_to_deepseek_chat(
+        {
+            "model": "deepseek-chat",
+            "input": "Evaluate position risk.",
+            "text": {"format": {"type": "json_schema", "name": "risk_score", "schema": schema}},
+        }
+    )
+    assert chat["response_format"] == {"type": "json_object"}
+    assert chat["messages"][0]["role"] == "system"
+    assert "risk_score" in chat["messages"][0]["content"]
+    assert '"required":["score"]' in chat["messages"][0]["content"]
+    assert "json" in chat["messages"][0]["content"].lower()
+
+    # 2. json_object without any 'json' word in prompt still guarantees 'json' appears in messages
+    chat2 = translate_responses_to_deepseek_chat(
+        {
+            "model": "deepseek-chat",
+            "input": "Summarize AAPL put strike pressure.",
+            "text": {"format": {"type": "json_object"}},
+        }
+    )
+    assert chat2["response_format"] == {"type": "json_object"}
+    assert any("json" in str(m.get("content") or "").lower() for m in chat2["messages"])
+
+
+def test_finding_14_finish_reason_sse_sequence_number_and_large_sse_response() -> None:
+    # 1. finish_reason="length" -> status="incomplete", response.incomplete, monotonic sequence_number
+    # 2. finish_reason="content_filter" -> reason="content_filter"
+    # 3. 250KB response under max_response_bytes=524288 succeeds as SSE (no 5x bloat false 502)
+    big_text = "A" * 250_000
+    replies = [
+        (
+            200,
+            {"Content-Type": "application/json"},
+            json.dumps(
+                {
+                    "id": "chatcmpl_len",
+                    "choices": [
+                        {
+                            "finish_reason": "length",
+                            "message": {"role": "assistant", "content": "truncated output"},
+                        }
+                    ],
+                }
+            ).encode("utf-8"),
+        ),
+        (
+            200,
+            {"Content-Type": "application/json"},
+            json.dumps(
+                {
+                    "id": "chatcmpl_cf",
+                    "choices": [
+                        {
+                            "finish_reason": "content_filter",
+                            "message": {"role": "assistant", "content": "filtered"},
+                        }
+                    ],
+                }
+            ).encode("utf-8"),
+        ),
+        (
+            200,
+            {"Content-Type": "application/json"},
+            json.dumps(
+                {
+                    "id": "chatcmpl_big",
+                    "choices": [
+                        {
+                            "finish_reason": "stop",
+                            "message": {"role": "assistant", "content": big_text},
+                        }
+                    ],
+                }
+            ).encode("utf-8"),
+        ),
+    ]
+    idx = {"i": 0}
+
+    def _handler(_req: Any) -> tuple[int, dict[str, str], bytes]:
+        i = idx["i"]
+        idx["i"] += 1
+        return replies[i]
+
+    upstream = FakeModelUpstreamServer(handler=_handler)
+    host, port = upstream.start()
+    try:
+        with _short_uds_dir() as tmp:
+            dummy = generate_one_time_dummy_token()
+            auth = ProductionProxyRunAuth(
+                run_id=RUN_ID,
+                allowed_models=frozenset({"deepseek-chat"}),
+                dummy_client_token=dummy,
+                max_requests=5,
+                max_response_bytes=524_288,
+            )
+            endpoint = UpstreamEndpointConfig(
+                provider_protocol="deepseek_chat_completions",
+                scheme="http",
+                host=host,
+                port=port,
+                path="/v1/chat/completions",
+                allowed_hosts=frozenset({host}),
+                allow_insecure_loopback_http=True,
+                timeout_sec=5.0,
+            )
+            proxy = UdsAuthProxyServer(
+                socket_path=Path(tmp) / "model.sock",
+                run_auth=auth,
+                upstream=endpoint,
+                credential_provider=lambda: TEST_UPSTREAM_SECRET,
+            )
+            proxy.start()
+            try:
+                # 1. length (SSE)
+                req1 = json.dumps({"model": "deepseek-chat", "input": "hi", "stream": True}).encode("utf-8")
+                st1, _, body1 = _uds_request(
+                    proxy.socket_path,
+                    body=req1,
+                    headers={"Content-Type": "application/json", "Content-Length": str(len(req1)), "Authorization": f"Bearer {dummy}"},
+                )
+                assert st1 == 200
+                evs1 = _parse_sse_events(body1)
+                seqs1 = [obj["sequence_number"] for _, obj in evs1]
+                assert seqs1 == list(range(len(evs1)))
+                assert evs1[-1][0] == "response.incomplete"
+                assert evs1[-1][1]["response"]["status"] == "incomplete"
+                assert evs1[-1][1]["response"]["incomplete_details"] == {"reason": "max_output_tokens"}
+
+                # 2. content_filter (JSON)
+                req2 = json.dumps({"model": "deepseek-chat", "input": "hi", "stream": False}).encode("utf-8")
+                st2, _, body2 = _uds_request(
+                    proxy.socket_path,
+                    body=req2,
+                    headers={"Content-Type": "application/json", "Content-Length": str(len(req2)), "Authorization": f"Bearer {dummy}"},
+                )
+                assert st2 == 200
+                parsed2 = json.loads(body2)
+                assert parsed2["status"] == "incomplete"
+                assert parsed2["incomplete_details"] == {"reason": "content_filter"}
+
+                # 3. 250KB SSE succeeds without 5x bloat 502
+                st3, _, body3 = _uds_request(
+                    proxy.socket_path,
+                    body=req1,
+                    headers={"Content-Type": "application/json", "Content-Length": str(len(req1)), "Authorization": f"Bearer {dummy}"},
+                )
+                assert st3 == 200
+                assert len(body3) > 524_288
+                assert _extract_sse_completed_text(body3) == big_text
+            finally:
+                proxy.stop()
+    finally:
+        upstream.stop()
+
+
+def test_finding_15_multiturn_invariants_reasoning_fallback_and_upstream_error_status_codes() -> None:
+    # 1. Intervening assistant text merged with assistant(tool_calls); orphan tool output dropped;
+    #    mid-conversation developer hoisted to front system.
+    chat = translate_responses_to_deepseek_chat(
+        {
+            "model": "deepseek-chat",
+            "instructions": "Base instructions.",
+            "input": [
+                {"type": "message", "role": "user", "content": "Check risk."},
+                {"type": "function_call", "call_id": "c_valid", "name": "read_snapshot", "arguments": "{}"},
+                {"type": "function_call", "call_id": "c_bad", "name": "", "arguments": "{}"},
+                {"type": "message", "role": "assistant", "content": "Reading snapshot now."},
+                {"type": "function_call_output", "call_id": "c_valid", "output": '{"ok":true}'},
+                {"type": "function_call_output", "call_id": "c_bad", "output": "should be dropped"},
+                {"type": "function_call_output", "call_id": "c_orphan", "output": "also dropped"},
+                {"type": "message", "role": "developer", "content": "Late developer directive."},
+                {"type": "message", "role": "user", "content": "Proceed."},
+            ],
+        }
+    )
+    assert chat["messages"] == [
+        {"role": "system", "content": "Base instructions."},
+        {"role": "system", "content": "Late developer directive."},
+        {"role": "user", "content": "Check risk."},
+        {
+            "role": "assistant",
+            "content": "Reading snapshot now.",
+            "tool_calls": [
+                {"id": "c_valid", "type": "function", "function": {"name": "read_snapshot", "arguments": "{}"}}
+            ],
+        },
+        {"role": "tool", "tool_call_id": "c_valid", "content": '{"ok":true}'},
+        {"role": "user", "content": "Proceed."},
+    ]
+
+    # 2. deepseek-reasoner reasoning_content fallback when content & tool_calls are empty
+    items, digest, _, _, inc = translate_deepseek_chat_response_bytes(
+        json.dumps(
+            {
+                "id": "chatcmpl_r1",
+                "choices": [
+                    {
+                        "finish_reason": "length",
+                        "message": {"role": "assistant", "content": None, "reasoning_content": "Step-by-step thought"},
+                    }
+                ],
+            }
+        ).encode("utf-8")
+    )
+    assert items[0]["type"] == "message"
+    assert items[0]["content"][0]["text"] == "Step-by-step thought"
+    assert digest == hashlib.sha256(b"Step-by-step thought").hexdigest()
+    assert inc == {"reason": "max_output_tokens"}
+
+    # 3. Upstream 400 / 402 / 429 preserve HTTP status code & redacted error summary
+    upstream_errors = [
+        (400, {"Content-Type": "application/json"}, json.dumps({"error": {"type": "invalid_request_error", "message": f"bad params with {TEST_UPSTREAM_SECRET}"}}).encode("utf-8")),
+        (402, {"Content-Type": "application/json"}, json.dumps({"error": {"code": "insufficient_balance", "message": "Insufficient balance"}}).encode("utf-8")),
+        (429, {"Content-Type": "application/json"}, json.dumps({"error": {"type": "rate_limit_error", "message": "Too many requests"}}).encode("utf-8")),
+    ]
+    eidx = {"i": 0}
+
+    def _err_handler(_req: Any) -> tuple[int, dict[str, str], bytes]:
+        i = eidx["i"]
+        eidx["i"] += 1
+        return upstream_errors[i]
+
+    upstream = FakeModelUpstreamServer(handler=_err_handler)
+    host, port = upstream.start()
+    try:
+        with _short_uds_dir() as tmp:
+            dummy = generate_one_time_dummy_token()
+            auth = ProductionProxyRunAuth(
+                run_id=RUN_ID,
+                allowed_models=frozenset({"deepseek-chat"}),
+                dummy_client_token=dummy,
+                max_requests=5,
+            )
+            endpoint = UpstreamEndpointConfig(
+                provider_protocol="deepseek_chat_completions",
+                scheme="http",
+                host=host,
+                port=port,
+                path="/v1/chat/completions",
+                allowed_hosts=frozenset({host}),
+                allow_insecure_loopback_http=True,
+                timeout_sec=5.0,
+            )
+            proxy = UdsAuthProxyServer(
+                socket_path=Path(tmp) / "model.sock",
+                run_auth=auth,
+                upstream=endpoint,
+                credential_provider=lambda: TEST_UPSTREAM_SECRET,
+            )
+            proxy.start()
+            try:
+                req = json.dumps({"model": "deepseek-chat", "input": "hi"}).encode("utf-8")
+                hdrs = {"Content-Type": "application/json", "Content-Length": str(len(req)), "Authorization": f"Bearer {dummy}"}
+                for expected_status, expected_snippet in (
+                    (400, "invalid_request_error"),
+                    (402, "insufficient_balance"),
+                    (429, "rate_limit_error"),
+                ):
+                    st, _, body = _uds_request(proxy.socket_path, body=req, headers=hdrs)
+                    assert st == expected_status
+                    text = body.decode("utf-8")
+                    assert TEST_UPSTREAM_SECRET not in text
+                    err_obj = json.loads(text)["error"]
+                    assert err_obj["code"] == f"PROXY_UPSTREAM_HTTP_{expected_status}"
+                    assert expected_snippet in err_obj["message"]
+            finally:
+                proxy.stop()
+    finally:
+        upstream.stop()
+
+
+def test_finding_16_loopback_bridge_forwards_chunked_requests_end_to_end() -> None:
+    deepseek_reply = json.dumps(
+        {
+            "id": "chatcmpl_chunked",
+            "choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": '{"ok":true}'}}],
+        }
+    ).encode("utf-8")
+    upstream = FakeModelUpstreamServer(
+        handler=lambda _req: (200, {"Content-Type": "application/json"}, deepseek_reply)
+    )
+    host, port = upstream.start()
+    try:
+        with _short_uds_dir() as tmp:
+            dummy = generate_one_time_dummy_token()
+            auth = ProductionProxyRunAuth(
+                run_id=RUN_ID,
+                allowed_models=frozenset({"deepseek-chat"}),
+                dummy_client_token=dummy,
+                max_requests=3,
+            )
+            endpoint = UpstreamEndpointConfig(
+                provider_protocol="deepseek_chat_completions",
+                scheme="http",
+                host=host,
+                port=port,
+                path="/v1/chat/completions",
+                allowed_hosts=frozenset({host}),
+                allow_insecure_loopback_http=True,
+                timeout_sec=5.0,
+            )
+            proxy = UdsAuthProxyServer(
+                socket_path=Path(tmp) / "model.sock",
+                run_auth=auth,
+                upstream=endpoint,
+                credential_provider=lambda: TEST_UPSTREAM_SECRET,
+            )
+            proxy.start()
+            bridge = LoopbackToUdsBridge(socket_path=proxy.socket_path, port=0)
+            b_host, b_port = bridge.start()
+            try:
+                payload = json.dumps({"model": "deepseek-chat", "input": "chunked through bridge", "stream": False}).encode("utf-8")
+                p1, p2 = payload[:18], payload[18:]
+                raw_chunked = (
+                    b"POST /v1/responses HTTP/1.1\r\n"
+                    + f"Host: {b_host}:{b_port}\r\n".encode("ascii")
+                    + b"Content-Type: application/json\r\n"
+                    + b"Transfer-Encoding: chunked\r\n"
+                    + f"Authorization: Bearer {dummy}\r\n\r\n".encode("ascii")
+                    + f"{len(p1):x}\r\n".encode("ascii") + p1 + b"\r\n"
+                    + f"{len(p2):x}\r\n".encode("ascii") + p2 + b"\r\n0\r\n\r\n"
+                )
+                with socket.create_connection((b_host, b_port), timeout=5.0) as sock:
+                    sock.sendall(raw_chunked)
+                    chunks: list[bytes] = []
+                    while data := sock.recv(4096):
+                        chunks.append(data)
+                reply = b"".join(chunks).decode("utf-8")
+                assert "200 OK" in reply
+                reply_json = json.loads(reply.split("\r\n\r\n", 1)[1])
+                assert reply_json["output"][0]["content"][0]["text"] == '{"ok":true}'
+                assert bridge.forwarded_requests == 1
+                assert bridge.successful_requests == 1
+
+                # Truncated Content-Length request rejected with 400 ADAPTER_TRUNCATED_REQUEST
+                raw_trunc = (
+                    b"POST /v1/responses HTTP/1.1\r\n"
+                    + f"Host: {b_host}:{b_port}\r\n".encode("ascii")
+                    + b"Content-Type: application/json\r\n"
+                    + b"Content-Length: 100\r\n\r\nshort"
+                )
+                with socket.create_connection((b_host, b_port), timeout=5.0) as sock:
+                    sock.sendall(raw_trunc)
+                    sock.shutdown(socket.SHUT_WR)
+                    trunc_reply = sock.recv(4096).decode("utf-8")
+                assert "400 Bad Request" in trunc_reply
+                assert "ADAPTER_TRUNCATED_REQUEST" in trunc_reply
+            finally:
+                bridge.stop()
+                proxy.stop()
+    finally:
+        upstream.stop()
+
+
+def test_findings_02_03_12_13_runtime_handoff_permissions_proxy_path_egress_and_sigint(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import os as _os
+
+    # #12 config validation rejects proxy_socket_host_root without proxy_socket_dir
+    with pytest.raises(ProductionAnalysisError, match="INVALID_PROXY_SOCKET_CONFIG"):
+        ProductionAdapterConfig(
+            enabled=True,
+            unit_config=ProductionModeBUnitConfig(
+                limits=_sample_limits(),
+                proxy_socket_host_root="/run/om-analysis-proxy",
+            ),
+            upstream=UpstreamEndpointConfig(
+                provider_protocol="deepseek_chat_completions",
+                host="api.deepseek.com",
+                path="/v1/chat/completions",
+            ),
+            allowed_models=frozenset({"deepseek-chat"}),
+            jobs_dir=Path("/tmp/om-unused-jobs"),
+            proxy_socket_dir=None,
+        ).validate()
+
+    result_obj = _valid_result_v1()
+    result_text = json.dumps(result_obj, ensure_ascii=False, separators=(",", ":"))
+    leaked_obj = _valid_result_v1(summary="Account lx_real_secret has put pressure.")
+    leaked_text = json.dumps(leaked_obj, ensure_ascii=False, separators=(",", ":"))
+
+    replies = [
+        (200, {"Content-Type": "application/json"}, json.dumps({"id": "c1", "choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": result_text}}]}).encode("utf-8")),
+        (200, {"Content-Type": "application/json"}, json.dumps({"id": "c2", "choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": leaked_text}}]}).encode("utf-8")),
+    ]
+    ridx = {"i": 0}
+    upstream = FakeModelUpstreamServer(handler=lambda _r: replies[ridx.__setitem__("i", ridx["i"] + 1) or (ridx["i"] - 1)])
+    host, port = upstream.start()
+    try:
+        with _short_uds_dir() as tmp:
+            tmp_root = Path(tmp)
+            cfg = ProductionAdapterConfig(
+                enabled=True,
+                unit_config=ProductionModeBUnitConfig(
+                    limits=_sample_limits(),
+                    proxy_socket_host_root="/run/om-analysis-proxy",
+                ),
+                upstream=UpstreamEndpointConfig(
+                    provider_protocol="deepseek_chat_completions",
+                    scheme="http",
+                    host=host,
+                    port=port,
+                    path="/v1/chat/completions",
+                    allowed_hosts=frozenset({host}),
+                    allow_insecure_loopback_http=True,
+                    timeout_sec=5.0,
+                ),
+                allowed_models=frozenset({"deepseek-chat"}),
+                jobs_dir=tmp_root / "jobs",
+                proxy_socket_dir=tmp_root / "proxy",
+                cleanup_on_finish=True,
+            )
+
+            # Verify #02 runtime.json handoff, #03 permissions under strict umask 0o077, and #12 /proxy subdir alignment
+            observed: dict[str, Any] = {}
+            old_umask = _os.umask(0o077)
+            try:
+                def _inspect_executor(ctx: SandboxExecutionContext) -> SandboxExecutionResult:
+                    # #02: runtime.json carries dummy_client_token & model_id without real secret
+                    rt = json.loads(ctx.runtime_file.read_text(encoding="utf-8"))
+                    assert rt["dummy_client_token"] == ctx.dummy_client_token
+                    assert rt["model_id"] == "deepseek-chat"
+                    assert rt["run_id"] == RUN_ID
+                    assert TEST_UPSTREAM_SECRET not in ctx.runtime_file.read_text(encoding="utf-8")
+                    assert ctx.dummy_client_token not in ctx.input_file.read_text(encoding="utf-8")
+                    observed["runtime_mode"] = stat.S_IMODE(ctx.runtime_file.stat().st_mode)
+
+                    # #03: directory permissions survive umask 0o077
+                    observed["job_dir"] = stat.S_IMODE(ctx.out_dir.parent.stat().st_mode)
+                    observed["input_dir"] = stat.S_IMODE(ctx.input_file.parent.stat().st_mode)
+                    observed["out_dir"] = stat.S_IMODE(ctx.out_dir.stat().st_mode)
+                    observed["out_home"] = stat.S_IMODE((ctx.out_dir / "home").stat().st_mode)
+                    observed["out_tmp"] = stat.S_IMODE((ctx.out_dir / "tmp").stat().st_mode)
+
+                    # #12: separate proxy_socket_dir uses <proxy_root>/<run_id>/proxy/model.sock matching BindPaths
+                    assert ctx.socket_path == tmp_root / "proxy" / RUN_ID / "proxy" / "model.sock"
+                    svc = validate_production_mode_b_service_unit(
+                        ctx.service_unit_text,
+                        expected_loopback_port=18443,
+                        expected_proxy_socket_host_root="/run/om-analysis-proxy",
+                    )
+                    bind_src = svc["BindPaths"][1].split(":")[0].replace("%i", RUN_ID)
+                    assert bind_src.endswith(f"/{RUN_ID}/proxy")
+                    assert ctx.socket_path.parent.name == "proxy"
+
+                    req_body = json.dumps({"model": rt["model_id"], "input": "go", "stream": False}).encode("utf-8")
+                    st, _, resp_body = _uds_request(
+                        ctx.socket_path,
+                        body=req_body,
+                        headers={
+                            "Content-Type": "application/json",
+                            "Content-Length": str(len(req_body)),
+                            "Authorization": f"Bearer {rt['dummy_client_token']}",
+                        },
+                    )
+                    assert st == 200
+                    ctx.result_file.write_text(json.loads(resp_body)["output"][0]["content"][0]["text"], encoding="utf-8")
+                    return SandboxExecutionResult(exit_code=0)
+
+                adapter = ProductionModeBAdapter(
+                    cfg,
+                    credential_provider=lambda: TEST_UPSTREAM_SECRET,
+                    executor=_inspect_executor,
+                )
+                req = ProductionTaskRequest(
+                    run_id=RUN_ID,
+                    kind="weekly",
+                    scope=SCOPE_US_A,
+                    snapshot_sha256=SNAPSHOT_SHA,
+                    input_payload=SNAPSHOT_OBJ,
+                    model_id="deepseek-chat",
+                    real_account_labels=("lx_real_secret",),
+                )
+                out1 = adapter.run_single_task(req)
+                assert out1.ok is True
+                assert observed == {
+                    "runtime_mode": 0o440,
+                    "job_dir": 0o750,
+                    "input_dir": 0o750,
+                    "out_dir": 0o770,
+                    "out_home": 0o770,
+                    "out_tmp": 0o770,
+                }
+                assert not (tmp_root / "proxy" / RUN_ID).exists()
+
+                # #13a: AnalysisExportError from egress_guard on /out/result.json is caught fail-closed
+                cleanup_calls: list[str] = []
+                adapter_egress = ProductionModeBAdapter(
+                    cfg,
+                    credential_provider=lambda: TEST_UPSTREAM_SECRET,
+                    executor=_inspect_executor,
+                    cleanup_executor=lambda ctx: cleanup_calls.append(ctx.unit_name),
+                )
+                out2 = adapter_egress.run_single_task(req)
+                assert out2.ok is False
+                assert out2.reason_code == "EGRESS_SENSITIVE_LITERAL_BLOCKED"
+                assert out2.audit.cleanup_ok is True
+                assert cleanup_calls == [UNIT_NAME]
+                assert not (tmp_root / "jobs" / RUN_ID).exists()
+                assert not (tmp_root / "proxy" / RUN_ID).exists()
+
+                # #13b: KeyboardInterrupt during executor still runs cleanup_executor before rmtree
+                cleanup_calls.clear()
+
+                def _interrupt_executor(_ctx: SandboxExecutionContext) -> SandboxExecutionResult:
+                    raise KeyboardInterrupt("simulated SIGINT")
+
+                adapter_sigint = ProductionModeBAdapter(
+                    cfg,
+                    credential_provider=lambda: TEST_UPSTREAM_SECRET,
+                    executor=_interrupt_executor,
+                    cleanup_executor=lambda ctx: cleanup_calls.append(ctx.unit_name),
+                )
+                with pytest.raises(KeyboardInterrupt):
+                    adapter_sigint.run_single_task(req)
+                assert cleanup_calls == [UNIT_NAME]
+                assert not (tmp_root / "jobs" / RUN_ID).exists()
+                assert not (tmp_root / "proxy" / RUN_ID).exists()
+            finally:
+                _os.umask(old_umask)
     finally:
         upstream.stop()

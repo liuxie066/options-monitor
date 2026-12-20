@@ -417,9 +417,12 @@ def translate_responses_to_deepseek_chat(
 
     - Passes ``instructions`` through intact as a leading ``system`` message.
     - Translates message items, ``function_call`` items (grouped into assistant ``tool_calls``), and
-      ``function_call_output`` items (into ``role: "tool"`` messages).
+      ``function_call_output`` items (into ``role: "tool"`` messages), maintaining strict
+      ``assistant(tool_calls)`` -> ``tool`` adjacency and filtering orphan tool outputs.
     - Translates standard ``type == "function"`` tools into nested Chat Completions ``tools`` and skips
       Responses-only non-function tool types so DeepSeek never returns HTTP 400.
+    - Preserves ``text.format.type == "json_schema"`` by injecting the schema constraint into the leading
+      system prompt and guaranteeing ``"JSON"`` appears in messages whenever ``response_format=json_object``.
     - Quietly ignores unknown top-level Responses fields.
     """
     if not isinstance(responses_payload, Mapping):
@@ -429,57 +432,115 @@ def translate_responses_to_deepseek_chat(
     if not isinstance(model, str) or not model.strip():
         raise ProductionAnalysisError("PROXY_INVALID_PAYLOAD", "Request must include a non-empty 'model'")
 
-    messages: list[dict[str, Any]] = []
+    system_messages: list[dict[str, Any]] = []
+    conv_messages: list[dict[str, Any]] = []
     instructions = responses_payload.get("instructions")
     if isinstance(instructions, str) and instructions.strip():
-        messages.append({"role": "system", "content": instructions})
+        system_messages.append({"role": "system", "content": instructions})
+
+    pending_tool_call_ids: set[str] = set()
+    active_assistant_idx: int | None = None
+    last_tool_insert_idx: int | None = None
+
+    def _finalize_pending_tool_calls() -> None:
+        nonlocal active_assistant_idx, last_tool_insert_idx
+        if active_assistant_idx is not None and pending_tool_call_ids:
+            # Drop unfulfilled tool_calls so DeepSeek never rejects dangling tool_call_ids.
+            asst = conv_messages[active_assistant_idx]
+            kept = [tc for tc in asst.get("tool_calls", []) if tc["id"] not in pending_tool_call_ids]
+            if kept:
+                asst["tool_calls"] = kept
+            else:
+                asst.pop("tool_calls", None)
+                if asst.get("content") is None:
+                    conv_messages.pop(active_assistant_idx)
+        pending_tool_call_ids.clear()
+        active_assistant_idx = None
+        last_tool_insert_idx = None
 
     inp = responses_payload.get("input")
     if isinstance(inp, str):
         if inp.strip():
-            messages.append({"role": "user", "content": inp})
+            conv_messages.append({"role": "user", "content": inp})
     elif isinstance(inp, list):
         for idx, item in enumerate(inp):
             if not isinstance(item, Mapping):
                 continue
             item_type = item.get("type")
             if item_type == "function_call":
-                call_id = item.get("call_id") or item.get("id") or f"call_{idx}"
                 name = item.get("name")
                 if not isinstance(name, str) or not name.strip():
                     continue
+                call_id = str(item.get("call_id") or item.get("id") or f"call_{idx}")
                 tc = {
-                    "id": str(call_id),
+                    "id": call_id,
                     "type": "function",
                     "function": {
                         "name": name,
                         "arguments": _stringify_tool_arguments(item.get("arguments")),
                     },
                 }
-                if messages and messages[-1].get("role") == "assistant":
-                    messages[-1].setdefault("tool_calls", []).append(tc)
+                if (
+                    active_assistant_idx is not None
+                    and last_tool_insert_idx == active_assistant_idx
+                ):
+                    conv_messages[active_assistant_idx].setdefault("tool_calls", []).append(tc)
+                elif conv_messages and conv_messages[-1].get("role") == "assistant" and not conv_messages[-1].get("tool_calls"):
+                    active_assistant_idx = len(conv_messages) - 1
+                    last_tool_insert_idx = active_assistant_idx
+                    conv_messages[active_assistant_idx]["tool_calls"] = [tc]
                 else:
-                    messages.append({"role": "assistant", "content": None, "tool_calls": [tc]})
+                    _finalize_pending_tool_calls()
+                    conv_messages.append({"role": "assistant", "content": None, "tool_calls": [tc]})
+                    active_assistant_idx = len(conv_messages) - 1
+                    last_tool_insert_idx = active_assistant_idx
+                pending_tool_call_ids.add(call_id)
             elif item_type == "function_call_output":
                 call_id = item.get("call_id") or item.get("id")
                 if not isinstance(call_id, str) or not call_id.strip():
                     continue
-                messages.append(
-                    {
-                        "role": "tool",
-                        "tool_call_id": call_id,
-                        "content": _stringify_tool_output(item.get("output")),
-                    }
-                )
+                if call_id not in pending_tool_call_ids or last_tool_insert_idx is None:
+                    # Drop orphan function_call_output with no matching active function_call.
+                    continue
+                tool_msg = {
+                    "role": "tool",
+                    "tool_call_id": call_id,
+                    "content": _stringify_tool_output(item.get("output")),
+                }
+                insert_at = last_tool_insert_idx + 1
+                conv_messages.insert(insert_at, tool_msg)
+                last_tool_insert_idx = insert_at
+                pending_tool_call_ids.discard(call_id)
+                if not pending_tool_call_ids:
+                    active_assistant_idx = None
+                    last_tool_insert_idx = None
             elif item_type in (None, "message"):
                 raw_role = item.get("role")
                 if raw_role not in ALLOWED_SHIM_INPUT_ROLES:
                     continue
-                mapped_role = "system" if raw_role == "developer" else str(raw_role)
-                messages.append({"role": mapped_role, "content": _extract_content_text(item.get("content"))})
+                text = _extract_content_text(item.get("content"))
+                if raw_role in {"system", "developer"}:
+                    # Keep all system/developer directives at the front so mid-conversation
+                    # developer notes never violate DeepSeek's role ordering rules.
+                    system_messages.append({"role": "system", "content": text})
+                    continue
+                if raw_role == "assistant" and active_assistant_idx is not None and pending_tool_call_ids:
+                    # Merge intervening assistant text into the active assistant(tool_calls) turn
+                    # so tool responses stay strictly adjacent after assistant(tool_calls).
+                    existing = conv_messages[active_assistant_idx].get("content")
+                    if text:
+                        conv_messages[active_assistant_idx]["content"] = (
+                            f"{existing}\n{text}" if isinstance(existing, str) and existing else text
+                        )
+                    continue
+                _finalize_pending_tool_calls()
+                conv_messages.append({"role": str(raw_role), "content": text})
             # Unsupported Responses-only items (e.g. reasoning, item_reference) are quietly skipped.
     elif inp is not None:
         raise ProductionAnalysisError("PROXY_INVALID_INPUT", "Request 'input' must be a string or list")
+
+    _finalize_pending_tool_calls()
+    messages = [*system_messages, *conv_messages]
 
     if not messages:
         raise ProductionAnalysisError("PROXY_SHIM_EMPTY_MESSAGES", "Translated chat messages list is empty")
@@ -515,6 +576,31 @@ def translate_responses_to_deepseek_chat(
     if isinstance(text_cfg, Mapping):
         fmt = text_cfg.get("format")
         if isinstance(fmt, Mapping) and fmt.get("type") in {"json_schema", "json_object"}:
+            fmt_type = fmt.get("type")
+            if fmt_type == "json_schema" and isinstance(fmt.get("schema"), Mapping):
+                schema_name = fmt.get("name")
+                schema_label = f" ({schema_name})" if isinstance(schema_name, str) and schema_name.strip() else ""
+                compact_schema = json.dumps(dict(fmt["schema"]), ensure_ascii=False, separators=(",", ":"))
+                schema_directive = (
+                    f"Respond strictly with valid JSON matching JSON Schema{schema_label} "
+                    f"with no markdown wrapper:\n{compact_schema}"
+                )
+                if messages[0]["role"] == "system":
+                    messages[0] = {
+                        "role": "system",
+                        "content": f"{messages[0]['content']}\n\n{schema_directive}",
+                    }
+                else:
+                    messages.insert(0, {"role": "system", "content": schema_directive})
+            if not any("json" in str(m.get("content") or "").lower() for m in messages):
+                # DeepSeek requires the word 'json' in messages whenever response_format=json_object.
+                if messages[0]["role"] == "system":
+                    messages[0] = {
+                        "role": "system",
+                        "content": f"{messages[0]['content']}\n\nRespond with valid JSON.",
+                    }
+                else:
+                    messages.insert(0, {"role": "system", "content": "Respond with valid JSON."})
             chat_payload["response_format"] = {"type": "json_object"}
 
     return chat_payload
@@ -533,15 +619,24 @@ def _normalize_usage(raw_usage: Any) -> dict[str, int] | None:
     return result or None
 
 
+def _incomplete_details_from_finish_reason(finish_reason: Any) -> dict[str, str] | None:
+    if finish_reason == "length":
+        return {"reason": "max_output_tokens"}
+    if finish_reason == "content_filter":
+        return {"reason": "content_filter"}
+    return None
+
+
 def translate_deepseek_chat_response_bytes(
     raw_bytes: bytes,
     *,
     fallback_response_id: str = "resp_shim",
-) -> tuple[list[dict[str, Any]], str | None, dict[str, int] | None, str]:
+) -> tuple[list[dict[str, Any]], str | None, dict[str, int] | None, str, dict[str, str] | None]:
     """Translate DeepSeek ``/v1/chat/completions`` JSON into OpenAI Responses output items.
 
-    Supports assistant text messages, ``tool_calls`` -> ``function_call`` items, or both in one turn.
-    Returns ``(output_items, text_sha256_or_none, usage, response_id)``.
+    Supports assistant text messages, ``tool_calls`` -> ``function_call`` items, ``reasoning_content`` fallback
+    for reasoning models, and maps ``finish_reason`` (``length``/``content_filter``) to ``incomplete_details``.
+    Returns ``(output_items, text_sha256_or_none, usage, response_id, incomplete_details)``.
     """
     try:
         parsed = load_strict_json_bytes(raw_bytes, label="deepseek_chat_response.json")
@@ -561,6 +656,8 @@ def translate_deepseek_chat_response_bytes(
 
     raw_id = parsed.get("id")
     resp_id = raw_id if isinstance(raw_id, str) and 1 <= len(raw_id) <= 128 else fallback_response_id
+    incomplete_details = _incomplete_details_from_finish_reason(choice.get("finish_reason"))
+    item_status = "incomplete" if incomplete_details is not None else "completed"
 
     output_items: list[dict[str, Any]] = []
     text_sha256: str | None = None
@@ -573,7 +670,7 @@ def translate_deepseek_chat_response_bytes(
                 "id": f"msg_{resp_id}",
                 "type": "message",
                 "role": "assistant",
-                "status": "completed",
+                "status": item_status,
                 "content": [{"type": "output_text", "text": content}],
             }
         )
@@ -599,7 +696,21 @@ def translate_deepseek_chat_response_bytes(
                     "call_id": call_id,
                     "name": name,
                     "arguments": _stringify_tool_arguments(func.get("arguments")),
-                    "status": "completed",
+                    "status": item_status,
+                }
+            )
+
+    if not output_items:
+        reasoning_content = message.get("reasoning_content")
+        if isinstance(reasoning_content, str) and reasoning_content.strip():
+            text_sha256 = hashlib.sha256(reasoning_content.encode("utf-8")).hexdigest()
+            output_items.append(
+                {
+                    "id": f"msg_{resp_id}",
+                    "type": "message",
+                    "role": "assistant",
+                    "status": item_status,
+                    "content": [{"type": "output_text", "text": reasoning_content}],
                 }
             )
 
@@ -610,7 +721,7 @@ def translate_deepseek_chat_response_bytes(
         )
 
     usage = _normalize_usage(parsed.get("usage"))
-    return output_items, text_sha256, usage, resp_id
+    return output_items, text_sha256, usage, resp_id, incomplete_details
 
 
 def build_responses_json_from_output(
@@ -618,14 +729,17 @@ def build_responses_json_from_output(
     *,
     response_id: str,
     usage: Mapping[str, int] | None = None,
+    incomplete_details: Mapping[str, Any] | None = None,
 ) -> bytes:
     """Wrap Responses output items (message and/or function_call) into an OpenAI /v1/responses JSON envelope."""
     envelope: dict[str, Any] = {
         "id": response_id,
         "object": "response",
-        "status": "completed",
+        "status": "incomplete" if incomplete_details is not None else "completed",
         "output": output_items,
     }
+    if incomplete_details is not None:
+        envelope["incomplete_details"] = dict(incomplete_details)
     if usage:
         envelope["usage"] = dict(usage)
     return json.dumps(envelope, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
@@ -637,16 +751,21 @@ def build_responses_sse_from_output(
     response_id: str,
     usage: Mapping[str, int] | None = None,
     chunk_size: int = 1024,
+    incomplete_details: Mapping[str, Any] | None = None,
 ) -> tuple[bytes, int]:
     """Wrap Responses output items (message and/or function_call) into a canonical OpenAI /v1/responses SSE stream."""
-    completed_resp: dict[str, Any] = {
+    terminal_status = "incomplete" if incomplete_details is not None else "completed"
+    terminal_event = "response.incomplete" if incomplete_details is not None else "response.completed"
+    final_resp: dict[str, Any] = {
         "id": response_id,
         "object": "response",
-        "status": "completed",
+        "status": terminal_status,
         "output": output_items,
     }
+    if incomplete_details is not None:
+        final_resp["incomplete_details"] = dict(incomplete_details)
     if usage:
-        completed_resp["usage"] = dict(usage)
+        final_resp["usage"] = dict(usage)
 
     in_progress_resp = {"id": response_id, "object": "response", "status": "in_progress", "output": []}
     events: list[tuple[str, dict[str, Any]]] = [
@@ -792,12 +911,14 @@ def build_responses_sse_from_output(
                 ]
             )
 
-    events.append(("response.completed", {"type": "response.completed", "response": completed_resp}))
+    events.append((terminal_event, {"type": terminal_event, "response": final_resp}))
 
     parts: list[str] = []
-    for ev_name, ev_data in events:
+    for seq, (ev_name, ev_data) in enumerate(events):
+        framed = dict(ev_data)
+        framed["sequence_number"] = seq
         parts.append(f"event: {ev_name}\n")
-        parts.append(f"data: {json.dumps(ev_data, ensure_ascii=False, separators=(',', ':'))}\n\n")
+        parts.append(f"data: {json.dumps(framed, ensure_ascii=False, separators=(',', ':'))}\n\n")
     return "".join(parts).encode("utf-8"), len(events)
 
 
@@ -904,6 +1025,31 @@ def _inspect_openai_responses_payload(
         if isinstance(ev, Mapping) and ev.get("type") == "response.completed" and isinstance(ev.get("response"), Mapping):
             digest, usage = _extract_responses_metadata_from_obj(ev["response"])
     return frames, digest, usage
+
+
+def _summarize_upstream_error_body(raw_error: bytes) -> str:
+    """Extract a bounded, clean summary (<=256 chars) from an upstream non-200 error body."""
+    if not raw_error:
+        return ""
+    try:
+        parsed = json.loads(raw_error.decode("utf-8", errors="replace"))
+    except Exception:
+        text = " ".join(raw_error.decode("utf-8", errors="replace").split())
+        return text[:256]
+    if isinstance(parsed, Mapping):
+        err = parsed.get("error")
+        if isinstance(err, Mapping):
+            parts: list[str] = []
+            for key in ("type", "code", "message"):
+                val = err.get(key)
+                if isinstance(val, str) and val.strip():
+                    parts.append(val.strip())
+            if parts:
+                return ": ".join(parts)[:256]
+        msg = parsed.get("message")
+        if isinstance(msg, str) and msg.strip():
+            return msg.strip()[:256]
+    return ""
 
 
 def _read_http_request_body(handler: BaseHTTPRequestHandler, *, max_bytes: int) -> bytes:
@@ -1197,9 +1343,13 @@ class UdsAuthProxyServer:
                                     f"Upstream redirect {upstream_status} is forbidden",
                                 )
                             if upstream_status != 200:
+                                raw_err = upstream_resp.read(4096)
+                                err_summary = _summarize_upstream_error_body(raw_err)
+                                detail_suffix = f": {err_summary}" if err_summary else ""
                                 raise ProductionAnalysisError(
                                     f"PROXY_UPSTREAM_HTTP_{upstream_status}",
-                                    f"Upstream rejected request with HTTP {upstream_status}",
+                                    f"Upstream rejected request with HTTP {upstream_status}{detail_suffix}",
+                                    details={"upstream_status": upstream_status},
                                 )
 
                             raw_upstream = upstream_resp.read(outer.run_auth.max_response_bytes + 1)
@@ -1215,15 +1365,18 @@ class UdsAuthProxyServer:
                                 )
 
                             if outer.upstream.provider_protocol == "deepseek_chat_completions":
-                                output_items, result_sha256, usage, resp_id = translate_deepseek_chat_response_bytes(
-                                    raw_upstream,
-                                    fallback_response_id=f"resp_shim_{outer.run_auth.run_id[:12]}",
+                                output_items, result_sha256, usage, resp_id, incomplete_details = (
+                                    translate_deepseek_chat_response_bytes(
+                                        raw_upstream,
+                                        fallback_response_id=f"resp_shim_{outer.run_auth.run_id[:12]}",
+                                    )
                                 )
                                 if client_stream:
                                     client_resp_bytes, sse_frames = build_responses_sse_from_output(
                                         output_items,
                                         response_id=resp_id,
                                         usage=usage,
+                                        incomplete_details=incomplete_details,
                                     )
                                     client_resp_ct = "text/event-stream; charset=utf-8"
                                 else:
@@ -1231,6 +1384,7 @@ class UdsAuthProxyServer:
                                         output_items,
                                         response_id=resp_id,
                                         usage=usage,
+                                        incomplete_details=incomplete_details,
                                     )
                                     sse_frames = 0
                                     client_resp_ct = "application/json"
@@ -1254,7 +1408,14 @@ class UdsAuthProxyServer:
                     finally:
                         conn.close()
 
-                    if len(client_resp_bytes) > outer.run_auth.max_response_bytes:
+                    # Translated DeepSeek SSE repeats text across delta/done/part/item/completed (~5x);
+                    # raw upstream bytes were already strictly bounded by max_response_bytes above.
+                    max_framed_bytes = (
+                        max(outer.run_auth.max_response_bytes * 6, 4 * 1024 * 1024)
+                        if (outer.upstream.provider_protocol == "deepseek_chat_completions" and client_stream)
+                        else outer.run_auth.max_response_bytes
+                    )
+                    if len(client_resp_bytes) > max_framed_bytes:
                         raise ProductionAnalysisError(
                             "PROXY_RESPONSE_TOO_LARGE",
                             "Translated response exceeds max_response_bytes",
@@ -1297,7 +1458,10 @@ class UdsAuthProxyServer:
 
                 except ProductionAnalysisError as exc:
                     status = 403
-                    if exc.code == "PROXY_REQUEST_LIMIT_EXCEEDED":
+                    upstream_http_status = exc.details.get("upstream_status")
+                    if isinstance(upstream_http_status, int) and upstream_http_status in {400, 402, 422, 429}:
+                        status = upstream_http_status
+                    elif exc.code == "PROXY_REQUEST_LIMIT_EXCEEDED":
                         status = 429
                     elif exc.code == "PROXY_UPSTREAM_TIMEOUT":
                         status = 504

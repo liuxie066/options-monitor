@@ -30,6 +30,7 @@ import threading
 import time
 from typing import Any
 
+from src.application.analysis.contracts import AnalysisExportError
 from src.application.analysis.trial_1b0.fake_proxy import TrialAuthProxyServer
 from src.application.analysis.trial_1b0.sandbox_spec import (
     DUMMY_API_KEY_PLACEHOLDER,
@@ -47,8 +48,12 @@ class _UnixHTTPConnection(http.client.HTTPConnection):
 
     def connect(self) -> None:
         sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        sock.settimeout(self.timeout)
-        sock.connect(self._socket_path)
+        try:
+            sock.settimeout(self.timeout)
+            sock.connect(self._socket_path)
+        except Exception:
+            sock.close()
+            raise
         self.sock = sock
 
 
@@ -99,6 +104,69 @@ class LoopbackToUdsBridge:
                 self.wfile.write(body)
                 self.wfile.flush()
 
+            def _read_bounded_body(self) -> bytes | None:
+                te_values = [v.lower() for v in (self.headers.get_all("Transfer-Encoding") or [])]
+                if any("chunked" in v for v in te_values):
+                    buf = bytearray()
+                    while True:
+                        size_line = self.rfile.readline(128)
+                        if not size_line or not size_line.endswith(b"\n"):
+                            self._send_err(400, "ADAPTER_BAD_CHUNKED_REQUEST", "Malformed chunk size line")
+                            return None
+                        size_str = size_line.split(b";", 1)[0].strip()
+                        try:
+                            chunk_size = int(size_str, 16)
+                        except ValueError:
+                            self._send_err(400, "ADAPTER_BAD_CHUNKED_REQUEST", "Invalid chunk size")
+                            return None
+                        if chunk_size < 0:
+                            self._send_err(400, "ADAPTER_BAD_CHUNKED_REQUEST", "Negative chunk size")
+                            return None
+                        if chunk_size == 0:
+                            trailer_lines = 0
+                            while True:
+                                trailer = self.rfile.readline(4096)
+                                if not trailer or trailer in (b"\r\n", b"\n"):
+                                    break
+                                trailer_lines += 1
+                                if trailer_lines > 64:
+                                    self._send_err(400, "ADAPTER_BAD_CHUNKED_REQUEST", "Too many chunked trailers")
+                                    return None
+                            break
+                        if len(buf) + chunk_size > outer.max_request_bytes:
+                            self._send_err(413, "ADAPTER_REQUEST_TOO_LARGE", "Request exceeds adapter byte limit")
+                            return None
+                        chunk = self.rfile.read(chunk_size)
+                        if len(chunk) != chunk_size:
+                            self._send_err(400, "ADAPTER_TRUNCATED_REQUEST", "Truncated chunked request body")
+                            return None
+                        buf.extend(chunk)
+                        crlf = self.rfile.readline(4)
+                        if crlf not in (b"\r\n", b"\n"):
+                            self._send_err(400, "ADAPTER_BAD_CHUNKED_REQUEST", "Missing CRLF after chunk")
+                            return None
+                    return bytes(buf)
+
+                cl_headers = self.headers.get_all("Content-Length") or []
+                if len(cl_headers) > 1:
+                    self._send_err(400, "ADAPTER_BAD_CONTENT_LENGTH", "Duplicate Content-Length headers")
+                    return None
+                if len(cl_headers) == 0:
+                    return b""
+                try:
+                    n = int(cl_headers[0])
+                except ValueError:
+                    self._send_err(400, "ADAPTER_BAD_CONTENT_LENGTH", "Invalid Content-Length")
+                    return None
+                if n < 0 or n > outer.max_request_bytes:
+                    self._send_err(413, "ADAPTER_REQUEST_TOO_LARGE", "Request exceeds adapter byte limit")
+                    return None
+                body = self.rfile.read(n) if n > 0 else b""
+                if len(body) != n:
+                    self._send_err(400, "ADAPTER_TRUNCATED_REQUEST", "Truncated request body")
+                    return None
+                return body
+
             def _forward(self) -> None:
                 if self.command == "CONNECT":
                     self._send_err(405, "ADAPTER_CONNECT_FORBIDDEN", "CONNECT method is forbidden")
@@ -106,24 +174,18 @@ class LoopbackToUdsBridge:
                 if "://" in self.path:
                     self._send_err(403, "ADAPTER_ABSOLUTE_URI_FORBIDDEN", "Absolute URI request target is forbidden")
                     return
-                raw_len = self.headers.get("Content-Length")
-                body = b""
-                if raw_len is not None:
-                    try:
-                        n = int(raw_len)
-                    except ValueError:
-                        self._send_err(400, "ADAPTER_BAD_CONTENT_LENGTH", "Invalid Content-Length")
-                        return
-                    if n < 0 or n > outer.max_request_bytes:
-                        self._send_err(413, "ADAPTER_REQUEST_TOO_LARGE", "Request exceeds adapter byte limit")
-                        return
-                    body = self.rfile.read(n) if n > 0 else b""
+                body = self._read_bounded_body()
+                if body is None:
+                    return
 
                 fwd_headers = {
                     k: v
                     for k, v in self.headers.items()
-                    if k.lower() not in {"connection", "proxy-connection", "keep-alive", "transfer-encoding"}
+                    if k.lower()
+                    not in {"connection", "proxy-connection", "keep-alive", "transfer-encoding", "content-length"}
                 }
+                if body or self.headers.get("Content-Length") is not None or self.headers.get("Transfer-Encoding") is not None:
+                    fwd_headers["Content-Length"] = str(len(body))
                 fwd_headers["Connection"] = "close"
 
                 conn = _UnixHTTPConnection(str(outer.socket_path), timeout=outer.uds_timeout_sec)
@@ -145,6 +207,8 @@ class LoopbackToUdsBridge:
 
                 with outer._lock:
                     outer.forwarded_requests += 1
+                    if status == 200:
+                        outer.successful_requests += 1
 
                 self.send_response(status)
                 self.send_header("Content-Type", ct)
@@ -154,8 +218,6 @@ class LoopbackToUdsBridge:
                 if resp_body:
                     self.wfile.write(resp_body)
                 self.wfile.flush()
-                if status == 200:
-                    outer.successful_requests += 1
 
             def do_POST(self) -> None:
                 self._forward()
@@ -348,6 +410,19 @@ def run_mode_b_adapter_trial(
                 proc.wait(timeout=2.0)
             exit_code = proc.returncode
     finally:
+        if proc is not None and proc.poll() is None:
+            try:
+                os.killpg(proc.pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+            try:
+                proc.wait(timeout=kill_grace_sec)
+            except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                proc.wait(timeout=2.0)
         bridge.stop()
 
     after_files = _snapshot_tree_files(out_dir)
@@ -423,7 +498,7 @@ def run_mode_b_adapter_trial(
             or trial_proxy.audit_events[0].result_sha256 != result_sha
         ):
             raise Trial1b0Error("ADAPTER_UNVERIFIED_EXCHANGE", "Result lacks a matching successful JSON exchange")
-    except Trial1b0Error as exc:
+    except (Trial1b0Error, AnalysisExportError) as exc:
         return AdapterTrialOutcome(
             ok=False,
             reason_code=exc.code,

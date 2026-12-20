@@ -36,10 +36,10 @@
    - **请求翻译（`translate_responses_to_deepseek_chat`）**：
      - `instructions` 原样作为前置 `system` 消息透传；`input` 支持字符串及消息/工具条目列表（`developer` 映射为 `system`，`function_call` 归并到对应 `assistant` 消息的 `tool_calls`，`function_call_output` 映射为 `role: "tool"` 消息，其余 Responses 专属条目如 `reasoning` 安静跳过）。
      - **工具兼容翻译**：标准 `type == "function"` 工具（兼容 Responses 扁平格式与嵌套格式）翻译为 DeepSeek Chat Completions 标准 `{"type": "function", "function": {"name", "description", "parameters"}}`；非 `function` Responses 专属内置工具（如 `custom` / `apply_patch` / `web_search` / `view_image`）在协议映射时安静跳过（不报安全错误、不强塞 `tool_choice="none"`）；当有效函数工具列表为空时省略 `tools`/`tool_choice` 字段，避免 DeepSeek 返回 HTTP 400。
-     - 映射 `max_output_tokens -> max_tokens`、`temperature`、`top_p`，并在 `text.format.type` 为 `json_schema`/`json_object` 时设置 `response_format={"type":"json_object"}`；未知顶层字段安静忽略。
+     - 映射 `max_output_tokens -> max_tokens`、`temperature`、`top_p`；当 `text.format.type` 为 `json_schema` 时将紧凑 JSON Schema 注入前置 `system` 提示，并在 `json_schema`/`json_object` 下保证消息含 `JSON` 字样并设置 `response_format={"type":"json_object"}`；未知顶层字段安静忽略。
    - **响应翻译与回封（`translate_deepseek_chat_response_bytes`、`build_responses_sse_from_output`、`build_responses_json_from_output`）**：
-     - 将 DeepSeek 返回的 `assistant` 文本内容翻译为 Responses `message` 输出项，将 `tool_calls` 翻译为标准 Responses `function_call` 输出项（支持单轮同时包含文本与多个并行工具调用）。
-     - 按客户端 `stream` 标志封装回标准 OpenAI Responses SSE 流（含 `response.output_text.*` 与 `response.function_call_arguments.*` 事件）或 Responses JSON。
+     - 将 DeepSeek 返回的 `assistant` 文本内容翻译为 Responses `message` 输出项，将 `tool_calls` 翻译为标准 Responses `function_call` 输出项（支持单轮同时包含文本与多个并行工具调用，并支持思考模型 `reasoning_content` 兜底）；将 `finish_reason="length"/"content_filter"` 准确映射为 `status="incomplete"` 与 `response.incomplete` 事件；为上游 `400`/`402`/`422`/`429` 保留原状态码与脱敏错误摘要。
+     - 按客户端 `stream` 标志封装回标准 OpenAI Responses SSE 流（携带单调递增 `sequence_number`，含 `response.output_text.*` 与 `response.function_call_arguments.*` 事件）或 Responses JSON。
 2. **OpenAI 原生 `/v1/responses` 透传（`provider_protocol="openai_responses"`）**：
    - 保留客户端 `instructions`、`tools`、`tool_choice` 及其他 Responses 字段（仅按需覆盖 `model`），注入真实 API Key 后直接透传 `/v1/responses` 请求与上游 JSON/SSE 响应，仅做尽力而为的文本摘要与 token 用量审计提取。
 
@@ -47,6 +47,6 @@
 
 对应实现 `src/application/analysis/production_adapter.py`：
 
-- 完成单任务输入装填（只读 `request.json` 与 `result.schema.json`）、一次性 `dummy` token 与 UDS 代理生命周期绑定、systemd 模式 B 单元执行接口、`/out/result.json` 防符号链接安全读取与 `om.analysis.result.v1` 校验、代理最终响应摘要互证（兼容多轮工具调用）、结构化审计输出以及超时/异常确定性清场。
+- 完成单任务输入装填（只读 `request.json`、`result.schema.json` 及不含真实密钥的运行时交接文件 `runtime.json`，目录显式 `chmod` 并在 Linux 按沙箱 UID/GID 归属对齐，独立代理目录统一对齐 `<proxy_root>/<run_id>/proxy/model.sock`）、一次性 `dummy` token 与 UDS 代理生命周期绑定、systemd 模式 B 单元执行接口、`/out/result.json` 防符号链接安全读取与 `om.analysis.result.v1`/出域校验、代理最终响应摘要互证（兼容多轮工具调用）、结构化审计输出以及超时/异常/中断确定性清场。
 - **真实生产入口默认关闭**：`PRODUCTION_ENTRY_ENABLED_DEFAULT = False`；未显式启用时 `run_single_task` 直接返回 `PRODUCTION_ENTRY_DISABLED`，不创建任务目录、不启动代理、不调用 `systemctl`。本阶段不接入现有监控扫描、通知、报告或 IM 业务热路径。
 - 离线验收测试位于 `tests/test_pr1b1_production_wiring.py`，全部使用本机回环 mock 上游与注入执行器，不访问公网或阿里云 ECS。
