@@ -144,6 +144,8 @@ worker 显式复制 ContextVar；应用在自身预算内保留已完成结果�
 
 ## 原消息重放与待发回复权限
 
+Wechat 当前入站消息的 `message_id`、`context_token`、`group_id` 和显式 `chat_key` 仅从当前消息顶层及既有别名按原优先级读取；保留标量转字符串、去除首尾空白和数值 `0` 的兼容行为，跳过空值、布尔值和容器。不从 `quote`、`ref_msg`、`forward`、`history` 或 `item_list` 等嵌套内容补取这些字段，文本条目 ID 也不作为当前消息 ID。缺少 ID、token 或群组时保留既有空值；会话键仍按顶层显式键 → 当前群组 → 当前用户回退。绑定刷新缺少当前 token 时返回 `missing_context`，不使用历史引用 token 更新绑定。二维码、登录等响应字段保留共享解析器原有的递归行为，响应状态码和响应消息 ID 的解析保持不变。回归见 `tests/test_wechat_clawbot_channel.py` 的嵌套元数据、文本条目 ID、引用 token 刷新、顶层别名与共享响应解析用例。
+
 普通入站缓存由 `bot.config_scope` 和 inbound audit owner 绑定可信渠道、用户、会话、有效运行配置内容（包含账户集合）、规范配置路径与 Bot 读取代际；双市场还包含获准的另一市场配置。规范路径别名保持同一身份，运行配置内容或 Bot 配置代际改变则不能沿用旧结果。重放先核验当前 sender，再核验 scope，之后才能解析原回答；作用域缺失、不可读取或不匹配时返回 `CHANNEL_NOT_READY`，保留原成功响应并要求发送新消息，不重新执行原业务。旧无绑定记录保留但不猜测补绑。合法请求的审计查找失败明确报错，runtime 注释只以原响应 CAS 更新已录入结果，不覆盖原成功缓存；新合法失败仍正常保存。
 
 Feishu 和 Wechat reply outbox 冻结上述权限、原接收上下文与发送配置路由。每次 claim 前和实际发送前重新核验当前权限与 scope；拒绝或缺证据返回 `authorization_blocked`，不当作空队列或 provider 成功。claim 前只延后现有下次尝试时间，不增加 attempt、延长 provider 窗口或改写冻结正文；claim 后本地阻塞保留已有 attempt fence、UUID、窗口及 UNKNOWN，不把未调用 provider 说成未知送达。已拒绝的队首延期，使其他合法回复可以继续。Feishu 的 no-reply 门禁保持；Wechat public poll 在禁回复时于待发重试的审计与队列初始化前返回 `reply_disabled`，不 claim 或改写已有待发记录；重新启用后沿用原发送标识和当前权限校验重试。stop、过期、取消及可靠 fallback 沿原 owner 处理。
