@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+## 4.6.107 - 2026-12-20
+
+### Bug Fixes
+- 修复生产周报 AI 分析在 `candidate_evidence.json` 体积超过 `64 MiB` 时触发 `FILE_TOO_LARGE` 降级的问题：在 `src/application/analysis/weekly_export.py` 新增并导出 `MAX_EVIDENCE_ARTIFACT_BYTES`（`256 MiB`）专用于 `candidate_evidence.json` 读取校验，同时保持 `MAX_ARTIFACT_BYTES`（`64 MiB`）对 `run.json` 与 `report.json` 的原有体积限制不变（#1528）。
+
 ## 4.6.106 - 2026-12-20
 
 ### New Features
