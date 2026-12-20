@@ -5,6 +5,7 @@ from __future__ import annotations
 from datetime import datetime, timedelta, timezone
 import hashlib
 import json
+import os
 from pathlib import Path
 from typing import Any
 
@@ -22,6 +23,7 @@ from src.application.analysis import (
     load_strict_json_bytes,
     reject_forbidden_literals,
 )
+from src.application.analysis import weekly_export
 from src.application.reports.config_review import CONFIG_REVIEW_SCHEMA_VERSION
 from src.application.reports.registry import report_definition
 from src.application.reports.runner import ReportRunContext, execute_report
@@ -631,3 +633,165 @@ def test_directional_mismatch_microseconds_and_strict_json_guards(tmp_path: Path
     with pytest.raises(AnalysisExportError) as exc_lit:
         reject_forbidden_literals({"summary": "account lx_real_secret review"}, ["lx_real_secret"])
     assert exc_lit.value.code == "EGRESS_FORBIDDEN_LITERAL"
+
+
+def test_evidence_and_report_artifact_size_limits_unpatched_defaults(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    assert weekly_export.MAX_ARTIFACT_BYTES == 64 * 1024 * 1024
+    assert weekly_export.MAX_EVIDENCE_ARTIFACT_BYTES == 256 * 1024 * 1024
+
+    run_dir = _write_source_run(tmp_path)
+    observed_limits: dict[str, int | None] = {}
+    real_read = weekly_export.read_regular_file_bytes_nofollow
+
+    def _spy_read(path: Path, *, label: str, max_bytes: int | None = None) -> bytes:
+        observed_limits[label] = max_bytes
+        return real_read(path, label=label, max_bytes=max_bytes)
+
+    monkeypatch.setattr(weekly_export, "read_regular_file_bytes_nofollow", _spy_read)
+    exported = export_weekly_analysis_snapshot(
+        runtime_root=tmp_path,
+        source_run_id="20261112T040000Z-config-review",
+        market="US",
+        account_alias="account_a",
+        real_account="lx",
+    )
+    assert exported.snapshot["scope"]["market"] == "US"
+    assert observed_limits == {
+        "run.json": 64 * 1024 * 1024,
+        "report.json": 64 * 1024 * 1024,
+        "candidate_evidence.json": 256 * 1024 * 1024,
+    }
+    monkeypatch.undo()
+
+    # Lightweight fstat size override verifying unpatched 64 MiB / 256 MiB gates without writing huge files
+    evidence_stat = (run_dir / "candidate_evidence.json").stat()
+    report_stat = (run_dir / "report.json").stat()
+    real_fstat = os.fstat
+    override_sizes: dict[tuple[int, int], int] = {}
+
+    def _fake_fstat(fd: int) -> os.stat_result:
+        st = real_fstat(fd)
+        key = (st.st_dev, st.st_ino)
+        if key in override_sizes:
+            return os.stat_result(
+                (
+                    st.st_mode,
+                    st.st_ino,
+                    st.st_dev,
+                    st.st_nlink,
+                    st.st_uid,
+                    st.st_gid,
+                    override_sizes[key],
+                    st.st_atime,
+                    st.st_mtime,
+                    st.st_ctime,
+                )
+            )
+        return st
+
+    monkeypatch.setattr(os, "fstat", _fake_fstat)
+
+    # candidate_evidence.json above 64 MiB (e.g. ~131.5 MiB observed in production) and at 256 MiB passes
+    for allowed_size in (64 * 1024 * 1024 + 1, 137_854_448, 256 * 1024 * 1024):
+        override_sizes.clear()
+        override_sizes[(evidence_stat.st_dev, evidence_stat.st_ino)] = allowed_size
+        ok_exp = export_weekly_analysis_snapshot(
+            runtime_root=tmp_path,
+            source_run_id="20261112T040000Z-config-review",
+            market="US",
+            account_alias="account_a",
+            real_account="lx",
+        )
+        assert ok_exp.snapshot["scope"]["market"] == "US"
+
+    # candidate_evidence.json strictly above 256 MiB fails closed with FILE_TOO_LARGE
+    override_sizes.clear()
+    override_sizes[(evidence_stat.st_dev, evidence_stat.st_ino)] = 256 * 1024 * 1024 + 1
+    with pytest.raises(AnalysisExportError) as exc_ev_too_large:
+        export_weekly_analysis_snapshot(
+            runtime_root=tmp_path,
+            source_run_id="20261112T040000Z-config-review",
+            market="US",
+            account_alias="account_a",
+            real_account="lx",
+        )
+    assert exc_ev_too_large.value.code == "FILE_TOO_LARGE"
+    assert "candidate_evidence.json" in str(exc_ev_too_large.value)
+
+    # report.json remains strictly bounded by 64 MiB (MAX_ARTIFACT_BYTES)
+    override_sizes.clear()
+    override_sizes[(report_stat.st_dev, report_stat.st_ino)] = 64 * 1024 * 1024 + 1
+    with pytest.raises(AnalysisExportError) as exc_rep_too_large:
+        export_weekly_analysis_snapshot(
+            runtime_root=tmp_path,
+            source_run_id="20261112T040000Z-config-review",
+            market="US",
+            account_alias="account_a",
+            real_account="lx",
+        )
+    assert exc_rep_too_large.value.code == "FILE_TOO_LARGE"
+    assert "report.json" in str(exc_rep_too_large.value)
+
+
+def test_evidence_and_report_size_limits_real_bytes_enforcement(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Build a run whose candidate_evidence.json is strictly larger than report.json and run.json
+    snap_lx = _snapshot(
+        run_id="run_size_01",
+        account="lx",
+        market="US",
+        decisions=[
+            _decision(candidate_id=f"cand_{idx:03d}", symbol="AAPL")
+            for idx in range(12)
+        ],
+    )
+    run_dir = _write_source_run(tmp_path, snapshots=[snap_lx])
+    run_size = (run_dir / "run.json").stat().st_size
+    report_size = (run_dir / "report.json").stat().st_size
+    evidence_size = (run_dir / "candidate_evidence.json").stat().st_size
+    assert evidence_size > max(run_size, report_size)
+
+    # candidate_evidence.json exceeds MAX_ARTIFACT_BYTES but is within MAX_EVIDENCE_ARTIFACT_BYTES -> passes
+    artifact_cap = max(run_size, report_size)
+    monkeypatch.setattr(weekly_export, "MAX_ARTIFACT_BYTES", artifact_cap)
+    monkeypatch.setattr(weekly_export, "MAX_EVIDENCE_ARTIFACT_BYTES", evidence_size)
+    exported = export_weekly_analysis_snapshot(
+        runtime_root=tmp_path,
+        source_run_id="20261112T040000Z-config-review",
+        market="US",
+        account_alias="account_a",
+        real_account="lx",
+    )
+    assert exported.snapshot["rejection_stats"]["count"] == 12
+
+    # candidate_evidence.json exceeding MAX_EVIDENCE_ARTIFACT_BYTES by 1 byte -> FILE_TOO_LARGE
+    monkeypatch.setattr(weekly_export, "MAX_EVIDENCE_ARTIFACT_BYTES", evidence_size - 1)
+    with pytest.raises(AnalysisExportError) as exc_ev:
+        export_weekly_analysis_snapshot(
+            runtime_root=tmp_path,
+            source_run_id="20261112T040000Z-config-review",
+            market="US",
+            account_alias="account_a",
+            real_account="lx",
+        )
+    assert exc_ev.value.code == "FILE_TOO_LARGE"
+    assert "candidate_evidence.json" in str(exc_ev.value)
+
+    # report.json exceeding MAX_ARTIFACT_BYTES by 1 byte (even when evidence cap is large) -> FILE_TOO_LARGE
+    monkeypatch.setattr(weekly_export, "MAX_ARTIFACT_BYTES", report_size - 1)
+    monkeypatch.setattr(weekly_export, "MAX_EVIDENCE_ARTIFACT_BYTES", evidence_size * 4)
+    with pytest.raises(AnalysisExportError) as exc_rep:
+        export_weekly_analysis_snapshot(
+            runtime_root=tmp_path,
+            source_run_id="20261112T040000Z-config-review",
+            market="US",
+            account_alias="account_a",
+            real_account="lx",
+        )
+    assert exc_rep.value.code == "FILE_TOO_LARGE"
+    assert "report.json" in str(exc_rep.value)

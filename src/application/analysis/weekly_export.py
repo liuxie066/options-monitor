@@ -65,6 +65,9 @@ from src.application.reports.strike_metrics import (
 
 
 MAX_ARTIFACT_BYTES = 64 * 1024 * 1024
+# Production config_review candidate_evidence.json projections routinely exceed 64 MiB
+# (~115-132 MiB); keep run.json and report.json at 64 MiB while giving evidence a 256 MiB ceiling.
+MAX_EVIDENCE_ARTIFACT_BYTES = 256 * 1024 * 1024
 
 _POLICY_KEYS: tuple[str, ...] = (
     "policy_min_strike",
@@ -340,7 +343,10 @@ def _load_and_verify_source_run(
         by_name[name] = record
 
     loaded: dict[str, tuple[dict[str, Any], str]] = {}
-    for required_name in ("report.json", "candidate_evidence.json"):
+    for required_name, max_bytes in (
+        ("report.json", MAX_ARTIFACT_BYTES),
+        ("candidate_evidence.json", MAX_EVIDENCE_ARTIFACT_BYTES),
+    ):
         record = by_name.get(required_name)
         if record is None:
             raise AnalysisExportError("RUN_ARTIFACT_MISSING", f"run.json is missing required artifact {required_name}")
@@ -361,7 +367,7 @@ def _load_and_verify_source_run(
         raw_bytes = read_regular_file_bytes_nofollow(
             file_path,
             label=required_name,
-            max_bytes=MAX_ARTIFACT_BYTES,
+            max_bytes=max_bytes,
         )
         if len(raw_bytes) != expected_bytes:
             raise AnalysisExportError("RUN_ARTIFACT_SIZE_MISMATCH", f"artifact {required_name} byte size mismatch")
@@ -1625,6 +1631,7 @@ __all__ = [
     "KNOWN_REJECT_REASONS",
     "KNOWN_STAGE_CODES",
     "MAX_ARTIFACT_BYTES",
+    "MAX_EVIDENCE_ARTIFACT_BYTES",
     "WeeklyAnalysisExport",
     "WeeklyExportScope",
     "export_weekly_analysis_snapshot",
