@@ -184,6 +184,18 @@ def _uds_request(
         conn.close()
 
 
+def _recv_until_eof(sock: socket.socket, *, timeout_sec: float = 5.0) -> bytes:
+    """Read a raw socket response completely until peer closes the connection."""
+    sock.settimeout(timeout_sec)
+    chunks: list[bytes] = []
+    while True:
+        data = sock.recv(4096)
+        if not data:
+            break
+        chunks.append(data)
+    return b"".join(chunks)
+
+
 def _parse_sse_events(sse_bytes: bytes) -> list[tuple[str | None, dict[str, Any]]]:
     text = sse_bytes.decode("utf-8")
     blocks = [b for b in text.split("\n\n") if b.strip()]
@@ -1141,13 +1153,7 @@ def test_deepseek_shim_supports_chunked_request_body_and_passthrough_function_ca
                     raw_sock.settimeout(3.0)
                     raw_sock.connect(str(proxy.socket_path))
                     raw_sock.sendall(raw_chunked)
-                    chunks: list[bytes] = []
-                    while True:
-                        data = raw_sock.recv(4096)
-                        if not data:
-                            break
-                        chunks.append(data)
-                raw_reply = b"".join(chunks).decode("utf-8")
+                    raw_reply = _recv_until_eof(raw_sock, timeout_sec=3.0).decode("utf-8")
                 assert "200 OK" in raw_reply
                 assert '"type":"function_call"' in raw_reply
             finally:
@@ -1242,7 +1248,7 @@ def test_proxy_rejects_bad_methods_paths_tokens_oversize_models_and_redirects() 
                     raw_sock.settimeout(3.0)
                     raw_sock.connect(str(proxy.socket_path))
                     raw_sock.sendall(raw_smuggle)
-                    raw_reply = raw_sock.recv(4096).decode("utf-8")
+                    raw_reply = _recv_until_eof(raw_sock, timeout_sec=3.0).decode("utf-8")
                 assert "400 Bad Request" in raw_reply
                 assert "PROXY_DUPLICATE_CONTENT_LENGTH" in raw_reply
 
@@ -2184,10 +2190,7 @@ def test_finding_16_loopback_bridge_forwards_chunked_requests_end_to_end() -> No
                 )
                 with socket.create_connection((b_host, b_port), timeout=5.0) as sock:
                     sock.sendall(raw_chunked)
-                    chunks: list[bytes] = []
-                    while data := sock.recv(4096):
-                        chunks.append(data)
-                reply = b"".join(chunks).decode("utf-8")
+                    reply = _recv_until_eof(sock, timeout_sec=5.0).decode("utf-8")
                 assert "200 OK" in reply
                 reply_json = json.loads(reply.split("\r\n\r\n", 1)[1])
                 assert reply_json["output"][0]["content"][0]["text"] == '{"ok":true}'
@@ -2204,10 +2207,7 @@ def test_finding_16_loopback_bridge_forwards_chunked_requests_end_to_end() -> No
                 with socket.create_connection((b_host, b_port), timeout=5.0) as sock:
                     sock.sendall(raw_trunc)
                     sock.shutdown(socket.SHUT_WR)
-                    trunc_chunks: list[bytes] = []
-                    while data := sock.recv(4096):
-                        trunc_chunks.append(data)
-                trunc_reply = b"".join(trunc_chunks).decode("utf-8")
+                    trunc_reply = _recv_until_eof(sock, timeout_sec=5.0).decode("utf-8")
                 assert "400 Bad Request" in trunc_reply
                 assert "ADAPTER_TRUNCATED_REQUEST" in trunc_reply
             finally:
