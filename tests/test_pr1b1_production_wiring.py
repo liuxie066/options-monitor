@@ -2204,7 +2204,10 @@ def test_finding_16_loopback_bridge_forwards_chunked_requests_end_to_end() -> No
                 with socket.create_connection((b_host, b_port), timeout=5.0) as sock:
                     sock.sendall(raw_trunc)
                     sock.shutdown(socket.SHUT_WR)
-                    trunc_reply = sock.recv(4096).decode("utf-8")
+                    trunc_chunks: list[bytes] = []
+                    while data := sock.recv(4096):
+                        trunc_chunks.append(data)
+                trunc_reply = b"".join(trunc_chunks).decode("utf-8")
                 assert "400 Bad Request" in trunc_reply
                 assert "ADAPTER_TRUNCATED_REQUEST" in trunc_reply
             finally:
