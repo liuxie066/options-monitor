@@ -316,6 +316,8 @@ def handle_feishu_ws_event(
     channel_service: ChannelService | None = None,
     execute_tool_fn: ExecuteToolFn | None = None,
     analysis_runner: Any | None = None,
+    stop_event: threading.Event | None = None,
+    retry_outbox: bool = True,
     react_in_handler: bool = True,
     received_monotonic: float | None = None,
 ) -> dict[str, Any]:
@@ -329,8 +331,12 @@ def handle_feishu_ws_event(
     expired = handler_started >= received_monotonic + 180
 
     stage_started = time.monotonic()
-    outbox_retry = ({"attempted": False, "reason": "budget_exhausted"} if expired else
-                    _retry_pending_feishu_reply(settings=settings, reply_fn=reply_fn))
+    if not retry_outbox:
+        outbox_retry = {"attempted": False, "reason": "worker_outbox_disabled"}
+    elif expired:
+        outbox_retry = {"attempted": False, "reason": "budget_exhausted"}
+    else:
+        outbox_retry = _retry_pending_feishu_reply(settings=settings, reply_fn=reply_fn)
     outbox_retry_ms = _duration_ms(stage_started, time.monotonic())
 
     inbound_kwargs: dict[str, Any] = {"allowed_senders": settings.current_allowed_senders(),
@@ -342,6 +348,8 @@ def handle_feishu_ws_event(
         inbound_kwargs["execute_tool_fn"] = execute_tool_fn
     if analysis_runner is not None:
         inbound_kwargs["analysis_runner"] = analysis_runner
+    if stop_event is not None:
+        inbound_kwargs["stop_event"] = stop_event
     service = channel_service or build_feishu_inbound_channel_service()
 
     stage_started = time.monotonic()
@@ -474,6 +482,7 @@ def serve_feishu_ws(
             analysis_runner=analysis_runner,
             worker_name="om-feishu-ws-analysis-worker",
             poll_outbox=False,
+            stop_join_timeout=15.0,
         )
         emoji_type = _normalize_ack_reaction(settings.ack_reaction)
         ack_worker = (
@@ -605,13 +614,16 @@ class _FeishuWsWorker:
         analysis_runner: Any | None = None,
         worker_name: str = "om-feishu-ws-worker",
         poll_outbox: bool = True,
+        stop_join_timeout: float = 5.0,
     ) -> None:
         self._settings = settings
         self._reply_fn = reply_fn
         self._reaction_fn = reaction_fn
         self._execute_tool_fn = execute_tool_fn
         self._analysis_runner = analysis_runner
+        self._worker_name = worker_name
         self._poll_outbox = bool(poll_outbox)
+        self._stop_join_timeout = float(stop_join_timeout)
         self._queue: queue.Queue[_FeishuBusinessJob | None] = queue.Queue(
             maxsize=max(1, int(settings.queue_size))
         )
@@ -638,9 +650,13 @@ class _FeishuWsWorker:
                 self._queue.put_nowait(None)
             except queue.Full:
                 pass
-        self._thread.join(timeout=5)
+        self._thread.join(timeout=self._stop_join_timeout)
         if self._thread.is_alive():
-            LOG.warning("Feishu business worker did not stop within 5 seconds")
+            LOG.warning(
+                "Feishu worker %s did not stop within %.1f seconds",
+                self._worker_name,
+                self._stop_join_timeout,
+            )
 
     def submit(
         self,
@@ -700,6 +716,8 @@ class _FeishuWsWorker:
                     reaction_fn=self._reaction_fn,
                     execute_tool_fn=self._execute_tool_fn,
                     analysis_runner=self._analysis_runner,
+                    stop_event=self._stop_requested,
+                    retry_outbox=self._poll_outbox,
                     react_in_handler=False,
                     received_monotonic=received_monotonic,
                 )

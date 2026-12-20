@@ -19,26 +19,8 @@ from src.application.bot.host_store import BotHostStore
 from src.application.conversation_scope import derive_session_id
 
 
-def cancel_channel_analysis(
-    *,
-    request: Any,
-    audit_store: Any,
-    claim_command_id: str | None = None,
-    claim_token: str | None = None,
-) -> dict[str, Any]:
-    # Sender authorization is performed by the inbound owner before this facade.
-    native_msg_id = getattr(request, "native_message_id", None) or getattr(request, "message_id", None)
-    native_text = getattr(request, "native_text", None)
-    if (
-        not native_msg_id
-        or not getattr(request, "sender_id", None)
-        or getattr(request, "channel", None) != "feishu"
-        or not isinstance(native_text, str)
-        or not native_text
-    ):
-        raise AgentToolError(code="INPUT_ERROR", message="analysis control identity unavailable")
-    if getattr(request, "chat_kind", "unknown") != "private" or getattr(request, "origin", "unknown") != "direct_text":
-        raise AgentToolError(code="INPUT_ERROR", message="analysis control requires trusted private direct text")
+def build_analysis_session_identity(request: Any) -> tuple[str, dict[str, str]]:
+    """Build the canonical (session_key, trusted_identity) shared by live /prompt runs and cancellation."""
     try:
         primary_market, resolved_path, authority_scope = resolve_trusted_config_scope(
             config_key=request.config_key,
@@ -62,12 +44,36 @@ def cancel_channel_analysis(
         authority_scope=_session_authority(authority_scope, generation),
     )
     identity = {
-        "authenticated_channel": request.channel,
-        "authenticated_sender_id": request.sender_id,
+        "authenticated_channel": str(request.channel),
+        "authenticated_sender_id": str(request.sender_id),
         "authenticated_conversation_id": str(conversation or ""),
         "authority_scope": authority_scope,
         "config_path": resolved_path,
     }
+    return session_key, identity
+
+
+def cancel_channel_analysis(
+    *,
+    request: Any,
+    audit_store: Any,
+    claim_command_id: str | None = None,
+    claim_token: str | None = None,
+) -> dict[str, Any]:
+    # Sender authorization is performed by the inbound owner before this facade.
+    native_msg_id = getattr(request, "native_message_id", None) or getattr(request, "message_id", None)
+    native_text = getattr(request, "native_text", None)
+    if (
+        not native_msg_id
+        or not getattr(request, "sender_id", None)
+        or getattr(request, "channel", None) != "feishu"
+        or not isinstance(native_text, str)
+        or not native_text
+    ):
+        raise AgentToolError(code="INPUT_ERROR", message="analysis control identity unavailable")
+    if getattr(request, "chat_kind", "unknown") != "private" or getattr(request, "origin", "unknown") != "direct_text":
+        raise AgentToolError(code="INPUT_ERROR", message="analysis control requires trusted private direct text")
+    session_key, identity = build_analysis_session_identity(request)
     store = BotHostStore(audit_store.path)
     return audit_store.record_analysis_control_once(
         channel=request.channel,
@@ -167,6 +173,7 @@ def _session_authority(authority_scope: str, generation: str) -> str:
 __all__ = [
     "BotConfigScopeError",
     "analysis_control_replacement",
+    "build_analysis_session_identity",
     "cancel_channel_analysis",
     "config_scope_error_message",
     "resolve_trusted_config_scope",

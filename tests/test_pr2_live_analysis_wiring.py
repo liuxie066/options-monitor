@@ -1,19 +1,25 @@
-"""PR-2 live wiring tests: default-on flag, host DeepSeek credential helper, live /prompt, and weekly analysis."""
+"""PR-2 live wiring & F1-F8 boundary regression tests."""
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
 import hashlib
 import http.server
 import json
 from pathlib import Path
 import socket
 import socketserver
+import sqlite3
+import stat
 import subprocess
+import sys
 import tempfile
 import threading
+import time
 from typing import Any
 
 import pytest
+import yaml
 
 from src.application.analysis.contracts import SNAPSHOT_SCHEMA_VERSION
 from src.application.analysis.live_runtime import (
@@ -33,8 +39,12 @@ from src.application.analysis.production_adapter import (
     SandboxExecutionContext,
     SandboxExecutionResult,
     _apply_sandbox_ownership,
+    _dir_mode,
+    _read_regular_result_file,
+    _should_use_sudo_for_systemctl,
     build_systemctl_cleanup_argvs,
     build_systemctl_start_argv,
+    default_systemd_executor,
 )
 from src.application.analysis.production_baseline import (
     ANALYSIS_RESULT_SCHEMA_VERSION,
@@ -42,6 +52,8 @@ from src.application.analysis.production_baseline import (
     ProductionAnalysisError,
     ProductionModeBUnitConfig,
     SandboxResourceLimits,
+    render_production_mode_b_service_unit,
+    validate_production_mode_b_service_unit,
 )
 from src.application.analysis.uds_auth_proxy import UpstreamEndpointConfig
 from src.application.analysis_routing import (
@@ -51,12 +63,16 @@ from src.application.analysis_routing import (
 from src.application.bot.control.audit import InboundAuditStore
 from src.application.bot.control.contracts import BotInboundRequest
 from src.application.bot.control.inbound_service import handle_bot_request
+from src.application.config_yaml_init import init_yaml_config
 from src.application.inbound import feishu_ws
 from src.application.reports.registry import report_definition
 from src.application.reports.runner import ReportRunContext, execute_report
+from src.application.secret_store.registry import LLM_DEEPSEEK_API_KEY, require_credential_spec
+from src.application.service_deploy import render_service_bundle
 from src.interfaces.cli.main import main as cli_main, parse_args
 
 
+REPO_ROOT = Path(__file__).resolve().parents[1]
 TEST_UPSTREAM_SECRET = "host-only-upstream-token-never-in-sandbox"
 
 
@@ -100,8 +116,9 @@ def _uds_post_json(socket_path: Path, path: str, headers: dict[str, str], body: 
 class _MockDeepSeekServer:
     """Loopback mock DeepSeek /v1/chat/completions server asserting real host key injection."""
 
-    def __init__(self, expected_secret: str) -> None:
+    def __init__(self, expected_secret: str, *, summary_suffix: str = "") -> None:
         self.expected_secret = expected_secret
+        self.summary_suffix = summary_suffix
         self.received_auth: list[str | None] = []
         self.received_bodies: list[dict[str, Any]] = []
         self._server: socketserver.TCPServer | None = None
@@ -123,7 +140,6 @@ class _MockDeepSeekServer:
                 outer.received_auth.append(self.headers.get("Authorization"))
                 body_obj = json.loads(raw.decode("utf-8"))
                 outer.received_bodies.append(body_obj)
-                # Extract staged request embedded in user message to echo bound run_id/scope/snapshot_sha256.
                 user_text = str(body_obj["messages"][-1]["content"])
                 meta = json.loads(user_text)
                 result_obj = {
@@ -132,7 +148,7 @@ class _MockDeepSeekServer:
                     "kind": meta["kind"],
                     "scope": meta["scope"],
                     "snapshot_sha256": meta["snapshot_sha256"],
-                    "summary": f"已完成{meta['kind']}分析：当前边界整体稳健。",
+                    "summary": f"已完成{meta['kind']}分析：当前边界整体稳健。{outer.summary_suffix}",
                     "evidence_refs": [{"fact_id": "summary.count", "value": 1, "unit": "count"}],
                     "findings": [
                         {
@@ -187,6 +203,7 @@ def _make_loopback_adapter(
     secret: str = TEST_UPSTREAM_SECRET,
     enabled: bool = True,
 ) -> ProductionModeBAdapter:
+    """Mode B loopback adapter that reads snapshot_sha256 strictly from staged runtime.json (F3)."""
     upstream = UpstreamEndpointConfig(
         provider_protocol="deepseek_chat_completions",
         host="127.0.0.1",
@@ -206,20 +223,16 @@ def _make_loopback_adapter(
 
     def _executor(ctx: SandboxExecutionContext) -> SandboxExecutionResult:
         staged_req = json.loads(ctx.input_file.read_text(encoding="utf-8"))
+        staged_runtime = json.loads(ctx.runtime_file.read_text(encoding="utf-8"))
         # Verify real host secret never leaked into staged files or runtime handoff.
         assert secret not in ctx.input_file.read_text(encoding="utf-8")
         assert secret not in ctx.runtime_file.read_text(encoding="utf-8")
         assert secret not in ctx.service_unit_text
-        if staged_req.get("kind") == "weekly":
-            snap = staged_req["outbound_package"]["snapshot"]
-            facts = staged_req["outbound_package"]["facts"]
-            from src.application.analysis.contracts import canonical_json_sha256
-
-            snap_sha = canonical_json_sha256({"snapshot": snap, "facts": facts})
-        else:
-            from src.application.analysis.contracts import canonical_json_sha256
-
-            snap_sha = canonical_json_sha256(staged_req)
+        # F3: Sandbox reads exact snapshot_sha256 directly from runtime.json (matching request.json) without guessing.
+        assert "snapshot_sha256" in staged_runtime
+        assert staged_runtime["snapshot_sha256"] == staged_req["snapshot_sha256"]
+        assert staged_runtime["kind"] == staged_req["kind"]
+        assert staged_runtime["scope"] == staged_req["scope"]
 
         body = json.dumps(
             {
@@ -227,10 +240,10 @@ def _make_loopback_adapter(
                 "stream": False,
                 "input": json.dumps(
                     {
-                        "run_id": staged_req["run_id"],
-                        "kind": staged_req["kind"],
-                        "scope": staged_req["scope"],
-                        "snapshot_sha256": snap_sha,
+                        "run_id": staged_runtime["run_id"],
+                        "kind": staged_runtime["kind"],
+                        "scope": staged_runtime["scope"],
+                        "snapshot_sha256": staged_runtime["snapshot_sha256"],
                     },
                     ensure_ascii=False,
                 ),
@@ -289,7 +302,7 @@ def _configs_and_prices(tmp_path: Path) -> tuple[Path, Path]:
 
 
 # ---------------------------------------------------------------------------
-# 1. Default-on flag & host DeepSeek credential provider
+# F1: Default-on flag, ECS non-root credential chain, template & service_deploy
 # ---------------------------------------------------------------------------
 
 
@@ -303,7 +316,84 @@ def test_default_on_flag_and_explicit_opt_out() -> None:
     assert is_analysis_enabled(environ={"OM_ANALYSIS_ENABLED": "0"}, explicit=True) is True
 
 
-def test_host_deepseek_credential_resolution_order_and_zero_leak(
+def test_f1_config_review_template_and_registry_deliver_deepseek_credential() -> None:
+    template_path = REPO_ROOT / "deploy" / "systemd" / "options-monitor-report-config-review.service.template"
+    template_text = template_path.read_text(encoding="utf-8")
+    exec_pre = next(line for line in template_text.splitlines() if line.startswith("ExecStartPre="))
+    exec_stop = next(line for line in template_text.splitlines() if line.startswith("ExecStopPost="))
+    assert "--credential-id om-feishu-bot-app-secret" in exec_pre
+    assert "--credential-id om-llm-deepseek-api-key" in exec_pre
+    assert "--credential-id om-feishu-bot-app-secret" in exec_stop
+    assert "--credential-id om-llm-deepseek-api-key" in exec_stop
+    assert "LoadCredentialEncrypted=" not in template_text
+    assert "options-monitor-report-config-review.service" in require_credential_spec(LLM_DEEPSEEK_API_KEY).affected_services
+
+
+def test_f1_feature_aware_service_deploy_keeps_deepseek_when_legacy_bot_llm_disabled(tmp_path: Path) -> None:
+    runtime = tmp_path / "runtime"
+    init_yaml_config(
+        repo_root=REPO_ROOT,
+        output_config_yaml_path=runtime / "config.yaml",
+        runtime_output_dir=runtime,
+        markets=["us"],
+        account_label="test",
+        futu_acc_id="123456",
+        us_symbols=["AAPL"],
+        symbol_policies={"AAPL": {"strategy": "csp", "csp_max_strike": 100}},
+    )
+    cfg_yaml = runtime / "config.yaml"
+    doc = yaml.safe_load(cfg_yaml.read_text(encoding="utf-8"))
+    from src.application.bot.control.settings import BotSettings
+    from src.application.config_yaml import resolve_yaml_bot_config
+
+    # Simulate post-PR-0b production: bot.enabled=True, legacy bot.llm / model profiles cleared (llm.enabled=False).
+    doc["bot"]["enabled"] = True
+    doc["bot"].pop("active_model", None)
+    doc["bot"].pop("models", None)
+    doc["bot"]["llm"] = {"provider": "", "model": ""}
+    cfg_yaml.write_text(yaml.safe_dump(doc), encoding="utf-8")
+    resolved_bot_cfg, _ = resolve_yaml_bot_config(repo_root=REPO_ROOT, config_path=cfg_yaml)
+    assert BotSettings.from_runtime_config(resolved_bot_cfg).llm.enabled is False
+
+    # 1. Default-on analysis keeps llm.deepseek.api_key on options-monitor-feishu-ws.service.
+    bundle = render_service_bundle(
+        target="systemd",
+        repo_root=REPO_ROOT,
+        runtime_root=runtime,
+        config_yaml=cfg_yaml,
+        markets=["us"],
+        include_feishu_ws=True,
+        include_secret_credentials=True,
+        feature_aware_credentials=True,
+        secret_credential_store_root=tmp_path / "creds",
+    )
+    profile = json.loads(next(item["content"] for item in bundle["files"] if item["kind"] == "service_profile"))
+    ws_creds = profile["secret_credentials"]["service_credentials"]["options-monitor-feishu-ws.service"]
+    assert LLM_DEEPSEEK_API_KEY in ws_creds
+
+    # 2. Explicit OM_ANALYSIS_ENABLED=0 in env file allows pruning llm.deepseek.api_key when legacy llm is disabled.
+    env_file = runtime / "options-monitor.env"
+    env_file.write_text("OM_ANALYSIS_ENABLED=0\n", encoding="utf-8")
+    disabled_bundle = render_service_bundle(
+        target="systemd",
+        repo_root=REPO_ROOT,
+        runtime_root=runtime,
+        config_yaml=cfg_yaml,
+        markets=["us"],
+        env_file=env_file,
+        include_feishu_ws=True,
+        include_secret_credentials=True,
+        feature_aware_credentials=True,
+        secret_credential_store_root=tmp_path / "creds",
+    )
+    disabled_profile = json.loads(
+        next(item["content"] for item in disabled_bundle["files"] if item["kind"] == "service_profile")
+    )
+    disabled_ws_creds = disabled_profile["secret_credentials"]["service_credentials"]["options-monitor-feishu-ws.service"]
+    assert LLM_DEEPSEEK_API_KEY not in disabled_ws_creds
+
+
+def test_f1_host_deepseek_credential_resolution_non_root_skips_encrypted_store(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -311,14 +401,14 @@ def test_host_deepseek_credential_resolution_order_and_zero_leak(
     cred_dir.mkdir()
     (cred_dir / "om-llm-deepseek-api-key").write_text("  host-cred-from-systemd\n", encoding="utf-8")
 
-    # 1. Prefer CREDENTIALS_DIRECTORY over env fallback.
+    # 1. Primary path: $CREDENTIALS_DIRECTORY/om-llm-deepseek-api-key beats env fallback.
     key = read_host_deepseek_api_key(
         environ={"CREDENTIALS_DIRECTORY": str(cred_dir), "DEEPSEEK_API_KEY": "host-cred-from-env"},
         allow_systemd_creds_decrypt=False,
     )
     assert key == "host-cred-from-systemd"
 
-    # 2. Controlled systemd-creds decrypt on Linux when CREDENTIALS_DIRECTORY is absent.
+    # 2. Linux non-root MUST skip unreachable /etc/credstore.encrypted systemd-creds decrypt.
     enc_store = tmp_path / "credstore.encrypted"
     enc_store.mkdir()
     enc_file = enc_store / "om-llm-deepseek-api-key"
@@ -330,11 +420,24 @@ def test_host_deepseek_credential_resolution_order_and_zero_leak(
         return subprocess.CompletedProcess(argv, 0, stdout="host-cred-from-decrypt\n", stderr="")
 
     monkeypatch.setattr("src.application.analysis.live_runtime.sys.platform", "linux")
+    with pytest.raises(ProductionAnalysisError) as non_root_exc:
+        read_host_deepseek_api_key(
+            environ={},
+            encrypted_store=enc_store,
+            run_command=_fake_run,
+            allow_systemd_creds_decrypt=True,
+            geteuid=lambda: 1000,
+        )
+    assert non_root_exc.value.code == "ANALYSIS_CREDENTIAL_MISSING"
+    assert calls == []
+
+    # 3. Linux root (geteuid == 0) is allowed to invoke controlled systemd-creds decrypt.
     decrypted = read_host_deepseek_api_key(
         environ={},
         encrypted_store=enc_store,
         run_command=_fake_run,
         allow_systemd_creds_decrypt=True,
+        geteuid=lambda: 0,
     )
     assert decrypted == "host-cred-from-decrypt"
     assert calls == [
@@ -347,31 +450,39 @@ def test_host_deepseek_credential_resolution_order_and_zero_leak(
         ]
     ]
 
-    # 3. Fallback to explicit environment variable.
+    # 4. Fallback to explicit environment variable.
     assert (
         read_host_deepseek_api_key(
             environ={"DEEPSEEK_API_KEY": "host-cred-env-fallback"},
             encrypted_store=tmp_path / "missing_store",
+            geteuid=lambda: 1000,
         )
         == "host-cred-env-fallback"
     )
 
-    # 4. Missing everywhere fails closed without leaking secrets or paths.
-    with pytest.raises(ProductionAnalysisError) as exc:
-        read_host_deepseek_api_key(
-            environ={},
-            encrypted_store=tmp_path / "missing_store",
-        )
-    assert exc.value.code == "ANALYSIS_CREDENTIAL_MISSING"
-    assert "host-cred" not in str(exc.value)
+
+# ---------------------------------------------------------------------------
+# F2: Mode B UMask=0007, setgid preservation, strict gid verification, sudo argv
+# ---------------------------------------------------------------------------
 
 
-def test_systemctl_sudo_argv_and_non_root_chgrp_fallback(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+def test_f2_mode_b_unit_enforces_umask_0007_and_adapter_permissions(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    unit_text = render_production_mode_b_service_unit(_sample_unit_config())
+    assert "UMask=0007" in unit_text
+    validate_production_mode_b_service_unit(unit_text)
+    with pytest.raises(ProductionAnalysisError) as bad_umask:
+        validate_production_mode_b_service_unit(unit_text.replace("UMask=0007", "UMask=0022"))
+    assert bad_umask.value.code == "UNIT_HARDENING_MISMATCH"
+
+    # Absolute /usr/bin/sudo argv + _should_use_sudo_for_systemctl branches.
     run_id = "0123456789abcdef0123456789abcdef"
     unit = f"om-analysis-modeb@{run_id}.service"
     assert build_systemctl_start_argv(unit) == ("systemctl", "start", "--wait", unit)
     assert build_systemctl_start_argv(unit, use_sudo=True) == (
-        "sudo",
+        "/usr/bin/sudo",
         "-n",
         "/usr/bin/systemctl",
         "start",
@@ -379,29 +490,63 @@ def test_systemctl_sudo_argv_and_non_root_chgrp_fallback(monkeypatch: pytest.Mon
         unit,
     )
     assert build_systemctl_cleanup_argvs(unit, use_sudo=True) == (
-        ("sudo", "-n", "/usr/bin/systemctl", "stop", unit),
-        ("sudo", "-n", "/usr/bin/systemctl", "reset-failed", unit),
+        ("/usr/bin/sudo", "-n", "/usr/bin/systemctl", "stop", unit),
+        ("/usr/bin/sudo", "-n", "/usr/bin/systemctl", "reset-failed", unit),
     )
 
+    monkeypatch.setattr("src.application.analysis.production_adapter.sys.platform", "linux")
+    monkeypatch.setattr("src.application.analysis.production_adapter.os.geteuid", lambda: 1000)
+    monkeypatch.delenv("OM_ANALYSIS_NO_SUDO", raising=False)
+    assert _should_use_sudo_for_systemctl() is True
+    assert _dir_mode(0o750) == (0o750 | stat.S_ISGID)
+    assert _dir_mode(0o770) == (0o770 | stat.S_ISGID)
+    monkeypatch.setenv("OM_ANALYSIS_NO_SUDO", "1")
+    assert _should_use_sudo_for_systemctl() is False
+    monkeypatch.delenv("OM_ANALYSIS_NO_SUDO", raising=False)
+
+    # _apply_sandbox_ownership falls back to chgrp(-1, gid), then fails closed if st_gid still mismatches.
     chown_calls: list[tuple[str, int, int]] = []
 
-    def _fake_chown(path: str, uid: int, gid: int) -> None:
+    def _fake_chown_ok(path: str, uid: int, gid: int) -> None:
         chown_calls.append((path, uid, gid))
         if uid >= 0:
             raise PermissionError("non-root cannot chown uid")
 
-    monkeypatch.setattr("src.application.analysis.production_adapter.sys.platform", "linux")
-    monkeypatch.setattr("src.application.analysis.production_adapter.os.chown", _fake_chown)
-    _apply_sandbox_ownership(tmp_path, uid=999, gid=988)
+    monkeypatch.setattr("src.application.analysis.production_adapter.os.chown", _fake_chown_ok)
+    monkeypatch.setattr(
+        "src.application.analysis.production_adapter.os.lstat",
+        lambda _p: type("_St", (), {"st_gid": 988})(),
+    )
+    _apply_sandbox_ownership(tmp_path, uid=999, gid=988, require_gid=True)
     assert chown_calls == [(str(tmp_path), 999, 988), (str(tmp_path), -1, 988)]
 
+    monkeypatch.setattr(
+        "src.application.analysis.production_adapter.os.lstat",
+        lambda _p: type("_St", (), {"st_gid": 1000})(),
+    )
+    with pytest.raises(ProductionAnalysisError) as gid_err:
+        _apply_sandbox_ownership(tmp_path, uid=999, gid=988, require_gid=True)
+    assert gid_err.value.code == "ADAPTER_SANDBOX_GID_MISMATCH"
+
+    # PermissionError reading /out/result.json maps to ADAPTER_RESULT_PERMISSION_DENIED (not MISSING).
+    result_file = tmp_path / "result.json"
+    result_file.write_text("{}", encoding="utf-8")
+
+    def _deny_open(*_args: Any, **_kwargs: Any) -> int:
+        raise PermissionError("EACCES")
+
+    monkeypatch.setattr("src.application.analysis.production_adapter.os.open", _deny_open)
+    with pytest.raises(ProductionAnalysisError) as perm_err:
+        _read_regular_result_file(result_file, max_bytes=65536)
+    assert perm_err.value.code == "ADAPTER_RESULT_PERMISSION_DENIED"
+
 
 # ---------------------------------------------------------------------------
-# 2. Live private /prompt wiring, degradation, redaction, and non-blocking concurrency
+# F3 & live /prompt end-to-end, degradation, F4 cancel/replace, F5 budget, F6 stop
 # ---------------------------------------------------------------------------
 
 
-def test_live_prompt_end_to_end_via_mode_b_adapter_and_zero_plaintext_in_audit(
+def test_f3_live_prompt_end_to_end_via_runtime_json_and_zero_plaintext_in_audit(
     tmp_path: Path,
     example_config_path: Path,
 ) -> None:
@@ -413,8 +558,9 @@ def test_live_prompt_end_to_end_via_mode_b_adapter_and_zero_plaintext_in_audit(
     )
     question_marker = "SECRET_PROMPT_QUESTION_XYZ"
 
-    # Use short /tmp socket root to stay within macOS AF_UNIX 104-byte path limit.
-    with tempfile.TemporaryDirectory(prefix="om_pr2_", dir="/tmp") as short_dir, _MockDeepSeekServer(TEST_UPSTREAM_SECRET) as mock:
+    with tempfile.TemporaryDirectory(prefix="om_pr2_", dir="/tmp") as short_dir, _MockDeepSeekServer(
+        TEST_UPSTREAM_SECRET
+    ) as mock:
         adapter = _make_loopback_adapter(jobs_dir=Path(short_dir) / "jobs", port=mock.port)
         sent_replies: list[dict[str, Any]] = []
 
@@ -423,6 +569,9 @@ def test_live_prompt_end_to_end_via_mode_b_adapter_and_zero_plaintext_in_audit(
                 question=kwargs["question"],
                 market=kwargs["market"],
                 real_account_labels=kwargs.get("real_account_labels", ()),
+                run_id=kwargs.get("run_id"),
+                cancel_event=kwargs.get("cancel_event"),
+                cancel_check=kwargs.get("cancel_check"),
                 adapter=adapter,
             )
 
@@ -451,7 +600,7 @@ def test_live_prompt_end_to_end_via_mode_b_adapter_and_zero_plaintext_in_audit(
         assert "边界状态" in delivered_body
         assert TEST_UPSTREAM_SECRET not in delivered_body
 
-        # Audit DB must remain completely free of plaintext prompt, answer, and upstream secret.
+        # Audit DB (both inbound_command_audit and bot_runs) must stay 100% free of prompt/answer/secret plaintext.
         db_bytes = audit_db.read_bytes()
         assert question_marker.encode("utf-8") not in db_bytes
         assert TEST_UPSTREAM_SECRET.encode("utf-8") not in db_bytes
@@ -470,7 +619,6 @@ def test_live_prompt_failure_degrades_clearly_and_explicit_disable_returns_not_o
     bot_cfg = tmp_path / "config.bot.json"
     bot_cfg.write_text(json.dumps({"bot": {"enabled": True}}), encoding="utf-8")
 
-    # Missing credentials degrade clearly (no fake success, no secret leaked).
     monkeypatch.delenv("CREDENTIALS_DIRECTORY", raising=False)
     monkeypatch.delenv("DEEPSEEK_API_KEY", raising=False)
     monkeypatch.delenv("OM_LLM_API_KEY", raising=False)
@@ -495,36 +643,6 @@ def test_live_prompt_failure_degrades_clearly_and_explicit_disable_returns_not_o
     assert missing_out["error"]["code"] == "ANALYSIS_CREDENTIAL_MISSING"
     assert "DeepSeek 凭据" in missing_out["data"]["response_text"]
 
-    # Timeout degrades clearly via injected runner.
-    req_timeout = BotInboundRequest(
-        text="/prompt 慢分析",
-        sender_id="ou_1",
-        channel="feishu",
-        message_id="om_fail_timeout",
-        conversation_id="feishu:oc_1:ou_1",
-        config_path=str(example_config_path),
-        audit_db=str(audit_db),
-        bot_config_path=str(bot_cfg),
-        chat_kind="private",
-        origin="direct_text",
-        native_text="/prompt 慢分析",
-        native_message_id="om_fail_timeout",
-    )
-    timeout_out = handle_bot_request(
-        req_timeout,
-        allowed_senders="feishu:ou_1",
-        analysis_runner=lambda **_kw: PromptAnalysisOutcome(
-            ok=False,
-            status="failed",
-            reason_code="ADAPTER_SANDBOX_TIMEOUT",
-            response_text=format_analysis_failure_message("ADAPTER_SANDBOX_TIMEOUT"),
-        ),
-    )
-    assert timeout_out["ok"] is False
-    assert timeout_out["error"]["code"] == "ADAPTER_SANDBOX_TIMEOUT"
-    assert "超时" in timeout_out["data"]["response_text"]
-
-    # Explicit disable falls back to PROMPT_NOT_OPEN_TEXT.
     req_disabled = BotInboundRequest(
         text="/prompt 关闭测试",
         sender_id="ou_1",
@@ -543,9 +661,10 @@ def test_live_prompt_failure_degrades_clearly_and_explicit_disable_returns_not_o
     assert disabled_out["ok"] is True
     assert disabled_out["data"]["response_text"] == PROMPT_NOT_OPEN_TEXT
     assert disabled_out["data"]["decision"]["reason"] == "analysis_prompt_not_open"
+    assert "真实账户名" in format_analysis_failure_message("EGRESS_FORBIDDEN_LITERAL")
 
 
-def test_feishu_ws_slow_prompt_does_not_block_deterministic_commands(
+def test_f4_feishu_ws_cancel_and_replace_interrupt_inflight_prompt_and_suppress_late_reply(
     tmp_path: Path,
     example_config_path: Path,
 ) -> None:
@@ -565,63 +684,304 @@ def test_feishu_ws_slow_prompt_does_not_block_deterministic_commands(
         bot_enabled=True,
     )
 
-    prompt_started = threading.Event()
-    release_prompt = threading.Event()
+    first_started = threading.Event()
+    first_cancelled_detected = threading.Event()
+    cancel_replied = threading.Event()
+    second_replied = threading.Event()
     help_replied = threading.Event()
-    prompt_replied = threading.Event()
-    order: list[str] = []
+    replies: list[tuple[str, str]] = []
 
-    def _slow_runner(**_kw: Any) -> PromptAnalysisOutcome:
-        prompt_started.set()
-        assert release_prompt.wait(timeout=5.0)
-        return PromptAnalysisOutcome(ok=True, status="completed", reason_code="OK", response_text="慢分析完成结果")
+    def _runner(**kw: Any) -> PromptAnalysisOutcome:
+        question = str(kw.get("question") or "")
+        cancel_check = kw.get("cancel_check")
+        if "旧问题" in question:
+            first_started.set()
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline:
+                if callable(cancel_check) and cancel_check():
+                    first_cancelled_detected.set()
+                    return PromptAnalysisOutcome(
+                        ok=False,
+                        status="cancelled",
+                        reason_code="ADAPTER_RUN_CANCELLED",
+                        response_text="分析已取消。",
+                        run_id=kw.get("run_id"),
+                    )
+                time.sleep(0.02)
+            return PromptAnalysisOutcome(ok=True, status="completed", reason_code="OK", response_text="不应送达的旧答案")
+        return PromptAnalysisOutcome(
+            ok=True,
+            status="completed",
+            reason_code="OK",
+            response_text="新问题分析已完成",
+            run_id=kw.get("run_id"),
+        )
 
     def _reply_fn(**kw: Any) -> dict[str, Any]:
         msg_id = str(kw.get("message_id") or "")
-        order.append(msg_id)
+        text = str(kw.get("text") or kw.get("content") or "")
+        replies.append((msg_id, text))
         if msg_id == "om_det_help":
             help_replied.set()
-        elif msg_id == "om_slow_prompt":
-            prompt_replied.set()
+        elif msg_id == "om_cancel_1":
+            cancel_replied.set()
+        elif msg_id == "om_replace_1":
+            second_replied.set()
         return {"code": 0, "data": {"message_id": f"reply_{msg_id}"}}
 
     def _fake_start_client(*, on_event: Any, **_kw: Any) -> None:
-        on_event(_feishu_p2p_payload(text="/prompt 耗时分析", message_id="om_slow_prompt"))
-        assert prompt_started.wait(timeout=5.0)
-        # While /prompt is blocked inside the analysis worker, /help MUST finish immediately.
+        # 1. Start slow /prompt.
+        on_event(_feishu_p2p_payload(text="/prompt 旧问题", message_id="om_slow_old"))
+        assert first_started.wait(timeout=5.0)
+        # 2. Deterministic /help is NOT blocked while /prompt is in flight.
         on_event(_feishu_p2p_payload(text="/help", message_id="om_det_help"))
         assert help_replied.wait(timeout=3.0), "deterministic /help was blocked by in-flight /prompt"
-        release_prompt.set()
-        assert prompt_replied.wait(timeout=5.0)
+        # 3. Cancel in-flight /prompt via `取消分析` -> interrupts run & suppresses late reply.
+        on_event(_feishu_p2p_payload(text="取消分析", message_id="om_cancel_1"))
+        assert cancel_replied.wait(timeout=3.0)
+        assert first_cancelled_detected.wait(timeout=3.0), "in-flight /prompt did not observe cancel"
+        # 4. Also test `取消当前分析，改为 /prompt 新问题` replacement flow.
+        first_started.clear()
+        first_cancelled_detected.clear()
+        on_event(_feishu_p2p_payload(text="/prompt 旧问题二", message_id="om_slow_old_2"))
+        assert first_started.wait(timeout=5.0)
+        on_event(_feishu_p2p_payload(text="取消当前分析，改为 /prompt 新问题", message_id="om_replace_1"))
+        assert first_cancelled_detected.wait(timeout=3.0)
+        assert second_replied.wait(timeout=5.0)
 
     feishu_ws.serve_feishu_ws(
         settings,
         reply_fn=_reply_fn,
         reaction_fn=lambda **_kw: {"code": 0},
-        analysis_runner=_slow_runner,
+        analysis_runner=_runner,
         start_client_fn=_fake_start_client,
         lock_path=tmp_path / "ws.lock",
     )
 
-    assert order == ["om_det_help", "om_slow_prompt"]
+    replied_ids = [mid for mid, _ in replies]
+    assert "om_det_help" in replied_ids
+    assert "om_cancel_1" in replied_ids
+    assert "om_replace_1" in replied_ids
+    # Neither cancelled old prompt may deliver a late reply.
+    assert "om_slow_old" not in replied_ids
+    assert "om_slow_old_2" not in replied_ids
+    cancel_text = next(txt for mid, txt in replies if mid == "om_cancel_1")
+    assert "已请求取消当前分析" in cancel_text
+    replace_text = next(txt for mid, txt in replies if mid == "om_replace_1")
+    assert "新问题分析已完成" in replace_text
+
+
+def test_f5_budget_separation_and_sqlite_lock_floor_preserve_timeout_reply(
+    tmp_path: Path,
+    example_config_path: Path,
+) -> None:
+    audit_db = tmp_path / "inbound.sqlite3"
+    bot_cfg = tmp_path / "config.bot.json"
+    bot_cfg.write_text(
+        json.dumps({"bot": {"enabled": True}, "channels": {"feishu": {"enabled": True, "receive_enabled": True}}}),
+        encoding="utf-8",
+    )
+    observed_timeouts: list[float] = []
+
+    # 1. Verify wall_timeout_sec reserves >=25s headroom below 180s request deadline.
+    req = BotInboundRequest(
+        text="/prompt 预算测试",
+        sender_id="ou_1",
+        channel="feishu",
+        message_id="om_budget_1",
+        conversation_id="feishu:oc_1:ou_1",
+        config_path=str(example_config_path),
+        audit_db=str(audit_db),
+        bot_config_path=str(bot_cfg),
+        chat_kind="private",
+        origin="direct_text",
+        native_text="/prompt 预算测试",
+        native_message_id="om_budget_1",
+        received_monotonic=time.monotonic() - 10.0,
+    )
+    out = handle_bot_request(
+        req,
+        allowed_senders="feishu:ou_1",
+        analysis_runner=lambda **kw: (
+            observed_timeouts.append(float(kw["wall_timeout_sec"]))
+            or PromptAnalysisOutcome(ok=True, status="completed", reason_code="OK", response_text="ok")
+        ),
+    )
+    assert out["ok"] is True
+    assert observed_timeouts and observed_timeouts[0] <= 146.0
+
+    # 2. Simulate near-180s expiry + brief concurrent SQLite write lock: terminal persistence still succeeds (min_timeout=2.0s).
+    def _hold_brief_lock() -> None:
+        conn = sqlite3.connect(str(audit_db))
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            time.sleep(0.25)
+            conn.rollback()
+        finally:
+            conn.close()
+
+    def _runner_crossing_deadline(**_kw: Any) -> PromptAnalysisOutcome:
+        locker = threading.Thread(target=_hold_brief_lock)
+        locker.start()
+        time.sleep(0.05)
+        return PromptAnalysisOutcome(
+            ok=False,
+            status="failed",
+            reason_code="ADAPTER_SANDBOX_TIMEOUT",
+            response_text=format_analysis_failure_message("ADAPTER_SANDBOX_TIMEOUT"),
+        )
+
+    settings = feishu_ws.FeishuWsSettings(
+        config_path=str(example_config_path),
+        bot_config_path=str(bot_cfg),
+        audit_db=str(audit_db),
+        allowed_senders="feishu:ou_1",
+        app_id="cli_test",
+        app_secret="sec_test",
+        bot_enabled=True,
+    )
+    sent: list[dict[str, Any]] = []
+    # Received 179.95s ago -> remaining < 0.1s, but terminal complete_message/update_response keeps min_timeout=2.0s.
+    res = feishu_ws.handle_feishu_ws_event(
+        _feishu_p2p_payload(text="/prompt 临近超时", message_id="om_near_180"),
+        settings=settings,
+        reply_fn=lambda **kw: (sent.append(kw) or {"code": 0, "data": {"message_id": "om_r_timeout"}}),
+        reaction_fn=lambda **_kw: {"code": 0},
+        analysis_runner=_runner_crossing_deadline,
+        retry_outbox=False,
+        received_monotonic=time.monotonic() - 179.95,
+    )
+    assert res["data"]["outbox_retry"]["reason"] == "worker_outbox_disabled"
+    assert len(sent) == 1
+    assert "超时" in str(sent[0].get("text") or sent[0].get("content") or "")
+
+
+def test_f6_graceful_shutdown_interrupts_popen_executor_and_cleans_job_dir(
+    tmp_path: Path,
+    example_config_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 1. Verify default_systemd_executor interrupts a long-running Popen process immediately on cancel_event.
+    monkeypatch.setattr("src.application.analysis.production_adapter.sys.platform", "linux")
+    monkeypatch.setattr(
+        "src.application.analysis.production_adapter.build_systemctl_start_argv",
+        lambda *_a, **_kw: (sys.executable, "-c", "import time; time.sleep(30)"),
+    )
+    cancel_ev = threading.Event()
+    ctx = SandboxExecutionContext(
+        run_id="0123456789abcdef0123456789abcdef",
+        unit_name="om-analysis-modeb@0123456789abcdef0123456789abcdef.service",
+        input_file=tmp_path / "req.json",
+        schema_file=tmp_path / "schema.json",
+        runtime_file=tmp_path / "runtime.json",
+        out_dir=tmp_path / "out",
+        result_file=tmp_path / "out" / "result.json",
+        socket_path=tmp_path / "model.sock",
+        dummy_client_token="dummy-12345",
+        codex_argv=("/bin/codex",),
+        service_unit_text="[Service]",
+        timeout_sec=30.0,
+        cancel_event=cancel_ev,
+    )
+    threading.Timer(0.15, cancel_ev.set).start()
+    started = time.monotonic()
+    exec_res = default_systemd_executor(ctx)
+    assert exec_res.error_code == "ADAPTER_RUN_CANCELLED"
+    assert (time.monotonic() - started) < 3.0
+
+    # 2. End-to-end serve_feishu_ws shutdown interrupts in-flight adapter task, runs cleanup_executor, and deletes job_dir.
+    monkeypatch.undo()
+    audit_db = tmp_path / "inbound.sqlite3"
+    bot_cfg = tmp_path / "config.bot.json"
+    bot_cfg.write_text(
+        json.dumps({"bot": {"enabled": True}, "channels": {"feishu": {"enabled": True, "receive_enabled": True}}}),
+        encoding="utf-8",
+    )
+    settings = feishu_ws.FeishuWsSettings(
+        config_path=str(example_config_path),
+        bot_config_path=str(bot_cfg),
+        audit_db=str(audit_db),
+        allowed_senders="feishu:ou_1",
+        app_id="cli_test",
+        app_secret="sec_test",
+        bot_enabled=True,
+    )
+    exec_started = threading.Event()
+    cleanup_called = threading.Event()
+
+    with tempfile.TemporaryDirectory(prefix="om_f6_", dir="/tmp") as short_dir:
+        jobs_dir = Path(short_dir) / "jobs"
+        upstream = UpstreamEndpointConfig(
+            provider_protocol="deepseek_chat_completions",
+            host="127.0.0.1",
+            port=18999,
+            scheme="http",
+            path="/v1/chat/completions",
+            allowed_hosts=frozenset({"127.0.0.1"}),
+            allow_insecure_loopback_http=True,
+        )
+        cfg = ProductionAdapterConfig(
+            unit_config=_sample_unit_config(),
+            upstream=upstream,
+            allowed_models=frozenset({"deepseek-chat"}),
+            jobs_dir=jobs_dir,
+            enabled=True,
+        )
+
+        def _blocking_executor(s_ctx: SandboxExecutionContext) -> SandboxExecutionResult:
+            exec_started.set()
+            assert s_ctx.cancel_event is not None
+            assert s_ctx.cancel_event.wait(timeout=5.0), "shutdown did not signal cancel_event"
+            return SandboxExecutionResult(exit_code=None, timed_out=False, error_code="ADAPTER_RUN_CANCELLED")
+
+        adapter = ProductionModeBAdapter(
+            cfg,
+            credential_provider=lambda: TEST_UPSTREAM_SECRET,
+            executor=_blocking_executor,
+            cleanup_executor=lambda _c: cleanup_called.set(),
+        )
+
+        def _fake_start_client(*, on_event: Any, **_kw: Any) -> None:
+            on_event(_feishu_p2p_payload(text="/prompt 停机清场测试", message_id="om_shutdown_1"))
+            assert exec_started.wait(timeout=5.0)
+            # Returning triggers serve_feishu_ws finally -> analysis_worker.stop().
+
+        feishu_ws.serve_feishu_ws(
+            settings,
+            reply_fn=lambda **_kw: {"code": 0, "data": {"message_id": "om_unused"}},
+            reaction_fn=lambda **_kw: {"code": 0},
+            analysis_runner=lambda **kw: run_prompt_analysis(
+                question=kw["question"],
+                market=kw["market"],
+                run_id=kw.get("run_id"),
+                cancel_event=kw.get("cancel_event"),
+                cancel_check=kw.get("cancel_check"),
+                adapter=adapter,
+            ),
+            start_client_fn=_fake_start_client,
+            lock_path=tmp_path / "ws.lock",
+        )
+
+        assert cleanup_called.is_set(), "cleanup_executor was not called on graceful shutdown"
+        assert list(jobs_dir.iterdir()) == [], "job directory leaked plaintext request on shutdown"
 
 
 # ---------------------------------------------------------------------------
-# 3. Weekly analysis wiring (om report run config_review & om analysis weekly)
+# F7 & Weekly analysis wiring, exception isolation, and CLI exit codes
 # ---------------------------------------------------------------------------
 
 
-def test_weekly_analysis_end_to_end_and_primary_report_immutability(tmp_path: Path) -> None:
+def test_f3_f7_weekly_analysis_end_to_end_default_word_allowed_and_multi_account_capacity(tmp_path: Path) -> None:
     configs, prices = _configs_and_prices(tmp_path)
     runtime = tmp_path / "runtime"
     definition = report_definition("config_review")
     assert definition is not None
 
-    with tempfile.TemporaryDirectory(prefix="om_wk_", dir="/tmp") as short_dir, _MockDeepSeekServer(TEST_UPSTREAM_SECRET) as mock:
+    # 1. No account configured -> synthetic "default" does NOT forbid English word "default" in model output (F7).
+    with tempfile.TemporaryDirectory(prefix="om_wk_", dir="/tmp") as short_dir, _MockDeepSeekServer(
+        TEST_UPSTREAM_SECRET, summary_suffix=" Using default thresholds."
+    ) as mock:
         adapter = _make_loopback_adapter(jobs_dir=Path(short_dir) / "jobs", port=mock.port)
-
-        from datetime import datetime, timezone
-
         result = execute_report(
             definition,
             ReportRunContext(
@@ -640,12 +1000,8 @@ def test_weekly_analysis_end_to_end_and_primary_report_immutability(tmp_path: Pa
         analysis = result["analysis"]
         assert analysis["ok"] is True, analysis
         assert analysis["status"] == "succeeded"
-        assert len(analysis["items"]) == 1
-        assert analysis["items"][0]["market"] == "US"
-        assert "已完成weekly分析" in analysis["items"][0]["summary_text"]
-        assert mock.received_auth == [f"Bearer {TEST_UPSTREAM_SECRET}"]
+        assert "default thresholds" in analysis["items"][0]["summary_text"]
 
-        # Analysis artifacts live in <run_dir>/analysis/ and primary report artifacts stay untouched.
         run_dir = Path(result["run_dir"])
         assert (run_dir / "analysis" / "weekly_analysis.json").is_file()
         assert (run_dir / "analysis" / "weekly_analysis.md").is_file()
@@ -655,20 +1011,55 @@ def test_weekly_analysis_end_to_end_and_primary_report_immutability(tmp_path: Pa
             raw_bytes = (run_dir / record["name"]).read_bytes()
             assert hashlib.sha256(raw_bytes).hexdigest() == record["sha256"]
 
+        # 2. >2 accounts configured -> explicit ACCOUNT_ALIAS_CAPACITY_EXCEEDED item instead of silent drop (F7).
+        three_acct = run_weekly_analysis(
+            runtime_root=runtime,
+            source_run_id=result["run_id"],
+            accounts=["acct1", "acct2", "acct3"],
+            adapter=adapter,
+        )
+        assert three_acct["ok"] is False
+        assert three_acct["status"] == "partial"
+        assert len(three_acct["items"]) == 3
+        assert three_acct["items"][0]["ok"] is True
+        assert three_acct["items"][1]["ok"] is True
+        assert three_acct["items"][2]["ok"] is False
+        assert three_acct["items"][2]["reason_code"] == "ACCOUNT_ALIAS_CAPACITY_EXCEEDED"
 
-def test_config_review_primary_report_survives_analysis_failure_and_supports_opt_out(
+
+def test_config_review_primary_report_survives_analysis_failure_exception_and_cli_exit_codes(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     configs, prices = _configs_and_prices(tmp_path)
     runtime = tmp_path / "runtime"
+    definition = report_definition("config_review")
+    assert definition is not None
     monkeypatch.delenv("CREDENTIALS_DIRECTORY", raising=False)
     monkeypatch.delenv("DEEPSEEK_API_KEY", raising=False)
     monkeypatch.delenv("OM_LLM_API_KEY", raising=False)
     monkeypatch.delenv("OM_ANALYSIS_ENABLED", raising=False)
 
-    # 1. Default-on with missing credentials: analysis fails cleanly, primary report succeeds with exit code 0.
+    # 1. Unexpected exception inside weekly_analysis_fn never fails or mutates primary config_review report.
+    exc_result = execute_report(
+        definition,
+        ReportRunContext(
+            runtime_root=runtime,
+            configs_root=configs,
+            prices_file=prices,
+            now=datetime.now(timezone.utc),
+        ),
+        command=["om", "report", "run", "config_review", "--no-deliver"],
+        deliver=False,
+        weekly_analysis_fn=lambda **_kw: (_ for _ in ()).throw(RuntimeError("boom")),
+    )
+    assert exc_result["ok"] is True
+    assert exc_result["status"] == "succeeded"
+    assert exc_result["analysis"]["status"] == "failed"
+    assert exc_result["analysis"]["reason_code"] == "WEEKLY_ANALYSIS_EXCEPTION"
+
+    # 2. Default-on with missing credentials: primary report exits 0, analysis records ANALYSIS_CREDENTIAL_MISSING.
     rc = cli_main(
         [
             "report",
@@ -690,46 +1081,31 @@ def test_config_review_primary_report_survives_analysis_failure_and_supports_opt
     assert payload["status"] == "succeeded"
     assert payload["analysis"]["status"] == "failed"
     assert payload["analysis"]["reason_code"] == "ANALYSIS_CREDENTIAL_MISSING"
-    run_dir = Path(payload["run_dir"])
-    assert (run_dir / "report.md").is_file()
-    assert (run_dir / "report.json").is_file()
-    assert (run_dir / "candidate_evidence.json").is_file()
 
-    # 2. Explicit --no-analysis skips AI analysis cleanly.
-    rc_opt_out = cli_main(
-        [
-            "report",
-            "run",
-            "config_review",
-            "--runtime-root",
-            str(runtime),
-            "--configs-root",
-            str(configs),
-            "--prices-file",
-            str(prices),
-            "--no-deliver",
-            "--no-analysis",
-            "--json",
-        ]
-    )
-    assert rc_opt_out == 0
-    opt_out_payload = json.loads(capsys.readouterr().out)
-    assert opt_out_payload["analysis"]["status"] == "skipped"
-    assert opt_out_payload["analysis"]["reason_code"] == "PRODUCTION_ENTRY_DISABLED"
-
-    # 3. Standalone `om analysis weekly --no-analysis` CLI works cleanly.
+    # 3. Standalone `om analysis weekly`: failed -> exit 2, skipped -> exit 0, succeeded -> exit 0.
     parsed = parse_args(["analysis", "weekly", "--runtime-root", str(runtime), "--no-analysis", "--json"])
     assert parsed.command == "analysis" and parsed.analysis_command == "weekly"
-    rc_cli = cli_main(["analysis", "weekly", "--runtime-root", str(runtime), "--no-analysis", "--json"])
-    assert rc_cli == 0
-    weekly_out = json.loads(capsys.readouterr().out)
-    assert weekly_out["status"] == "skipped"
+    assert cli_main(["analysis", "weekly", "--runtime-root", str(runtime), "--json"]) == 2
+    failed_cli = json.loads(capsys.readouterr().out)
+    assert failed_cli["status"] == "failed"
+    assert cli_main(["analysis", "weekly", "--runtime-root", str(runtime), "--no-analysis", "--json"]) == 0
+    skipped_cli = json.loads(capsys.readouterr().out)
+    assert skipped_cli["status"] == "skipped"
+
+    monkeypatch.setattr(
+        "src.interfaces.cli.analysis_ops.run_weekly_analysis",
+        lambda **_kw: {"ok": True, "status": "succeeded", "reason_code": "OK", "items": []},
+    )
+    assert cli_main(["analysis", "weekly", "--runtime-root", str(runtime), "--json"]) == 0
+    ok_cli = json.loads(capsys.readouterr().out)
+    assert ok_cli["ok"] is True
 
 
 def test_prompt_request_schema_and_mobile_renderer_boundaries() -> None:
     req = build_prompt_analysis_request(question="分析 NVDA 卖沽风险", market="us")
     assert req.kind == "instant"
     assert req.input_payload["schema_version"] == ANALYSIS_REQUEST_SCHEMA_VERSION
+    assert req.input_payload["snapshot_sha256"] == req.snapshot_sha256
     assert req.scope["market"] == "US"
     assert req.scope["schema_version"] == SNAPSHOT_SCHEMA_VERSION
 

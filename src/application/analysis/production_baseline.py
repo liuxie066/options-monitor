@@ -941,6 +941,7 @@ def render_production_mode_b_service_unit(config: ProductionModeBUnitConfig) -> 
         "Slice=omanalysis.slice",
         f"User={config.uid}",
         f"Group={config.gid}",
+        "UMask=0007",
         *root_lines,
         "WorkingDirectory=/out",
         "MountAPIVFS=yes",
@@ -1013,6 +1014,7 @@ def _parse_service_section(unit_text: str) -> dict[str, list[str]]:
 _REQUIRED_PRODUCTION_SERVICE_EXACT: dict[str, str] = {
     "Type": "exec",
     "Slice": "omanalysis.slice",
+    "UMask": "0007",
     "WorkingDirectory": "/out",
     "MountAPIVFS": "yes",
     "PrivateDevices": "yes",

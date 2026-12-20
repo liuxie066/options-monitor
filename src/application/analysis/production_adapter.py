@@ -19,6 +19,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import threading
 import time
 from typing import Any, Literal
 
@@ -89,6 +90,7 @@ class ProductionAdapterConfig:
     max_requests: int = 16
     cleanup_on_finish: bool = True
     wall_timeout_sec: float = float(PRODUCTION_RUNTIME_MAX_SEC + PRODUCTION_TIMEOUT_STOP_SEC)
+    require_sandbox_gid: bool | None = None
 
     def validate(self) -> None:
         self.unit_config.validate()
@@ -150,6 +152,8 @@ class SandboxExecutionContext:
     codex_argv: tuple[str, ...]
     service_unit_text: str
     timeout_sec: float
+    cancel_event: threading.Event | None = None
+    cancel_check: Callable[[], bool] | None = None
 
 
 @dataclass(frozen=True)
@@ -246,7 +250,7 @@ def build_systemctl_start_argv(
         run_id = rest[: -len(".service")]
     validate_trial_run_id(run_id)
     if use_sudo:
-        return ("sudo", "-n", "/usr/bin/systemctl", "start", "--wait", unit_name)
+        return ("/usr/bin/sudo", "-n", "/usr/bin/systemctl", "start", "--wait", unit_name)
     return ("systemctl", "start", "--wait", unit_name)
 
 
@@ -260,8 +264,8 @@ def build_systemctl_cleanup_argvs(
     build_systemctl_start_argv(unit_name, unit_template=unit_template, use_sudo=use_sudo)
     if use_sudo:
         return (
-            ("sudo", "-n", "/usr/bin/systemctl", "stop", unit_name),
-            ("sudo", "-n", "/usr/bin/systemctl", "reset-failed", unit_name),
+            ("/usr/bin/sudo", "-n", "/usr/bin/systemctl", "stop", unit_name),
+            ("/usr/bin/sudo", "-n", "/usr/bin/systemctl", "reset-failed", unit_name),
         )
     return (
         ("systemctl", "stop", unit_name),
@@ -278,23 +282,64 @@ def _should_use_sudo_for_systemctl() -> bool:
     return callable(geteuid) and int(geteuid()) != 0
 
 
+def _is_execution_cancelled(ctx: SandboxExecutionContext) -> bool:
+    if ctx.cancel_event is not None and ctx.cancel_event.is_set():
+        return True
+    if ctx.cancel_check is not None:
+        try:
+            return bool(ctx.cancel_check())
+        except Exception:
+            return False
+    return False
+
+
+def _terminate_wait_process(proc: subprocess.Popen[Any]) -> None:
+    try:
+        proc.terminate()
+    except OSError:
+        return
+    try:
+        proc.wait(timeout=1.0)
+    except subprocess.TimeoutExpired:
+        try:
+            proc.kill()
+            proc.wait(timeout=1.0)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+
+
 def default_systemd_executor(ctx: SandboxExecutionContext) -> SandboxExecutionResult:
-    """Default Linux systemd executor; refuses to execute on non-Linux hosts."""
+    """Default interruptible Linux systemd executor; refuses to execute on non-Linux hosts."""
     if sys.platform != "linux":
         return SandboxExecutionResult(exit_code=None, timed_out=False, error_code="ADAPTER_NON_LINUX_HOST")
+    if _is_execution_cancelled(ctx):
+        return SandboxExecutionResult(exit_code=None, timed_out=False, error_code="ADAPTER_RUN_CANCELLED")
     argv = build_systemctl_start_argv(ctx.unit_name, use_sudo=_should_use_sudo_for_systemctl())
     try:
-        completed = subprocess.run(
+        proc = subprocess.Popen(
             list(argv),
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
-            timeout=ctx.timeout_sec,
-            check=False,
         )
-        return SandboxExecutionResult(exit_code=int(completed.returncode), timed_out=False)
-    except subprocess.TimeoutExpired:
-        return SandboxExecutionResult(exit_code=None, timed_out=True, error_code="ADAPTER_SANDBOX_TIMEOUT")
+    except OSError:
+        return SandboxExecutionResult(exit_code=None, timed_out=False, error_code="ADAPTER_EXECUTOR_SPAWN_FAILED")
+    deadline = time.monotonic() + float(ctx.timeout_sec)
+    while True:
+        rc = proc.poll()
+        if rc is not None:
+            return SandboxExecutionResult(exit_code=int(rc), timed_out=False)
+        if _is_execution_cancelled(ctx):
+            _terminate_wait_process(proc)
+            return SandboxExecutionResult(exit_code=None, timed_out=False, error_code="ADAPTER_RUN_CANCELLED")
+        if time.monotonic() >= deadline:
+            _terminate_wait_process(proc)
+            return SandboxExecutionResult(exit_code=None, timed_out=True, error_code="ADAPTER_SANDBOX_TIMEOUT")
+        sleep_slice = min(0.05, max(0.005, deadline - time.monotonic()))
+        if ctx.cancel_event is not None:
+            ctx.cancel_event.wait(timeout=sleep_slice)
+        else:
+            time.sleep(sleep_slice)
 
 
 def default_systemd_cleanup(ctx: SandboxExecutionContext) -> None:
@@ -313,8 +358,19 @@ def default_systemd_cleanup(ctx: SandboxExecutionContext) -> None:
         )
 
 
-def _apply_sandbox_ownership(path: Path, *, uid: int = -1, gid: int = -1) -> None:
-    """Best-effort Linux ownership adjustment for sandbox UID/GID (falls back to chgrp for non-root host users)."""
+def _dir_mode(base_mode: int) -> int:
+    """Preserve S_ISGID on Linux staging directories so child entries inherit the sandbox group."""
+    return (base_mode | stat.S_ISGID) if sys.platform == "linux" else base_mode
+
+
+def _apply_sandbox_ownership(
+    path: Path,
+    *,
+    uid: int = -1,
+    gid: int = -1,
+    require_gid: bool = False,
+) -> None:
+    """Linux ownership alignment for sandbox UID/GID with fail-closed gid verification when required."""
     if sys.platform != "linux" or (uid < 0 and gid < 0):
         return
     try:
@@ -325,6 +381,19 @@ def _apply_sandbox_ownership(path: Path, *, uid: int = -1, gid: int = -1) -> Non
                 os.chown(str(path), -1, gid)
             except PermissionError:
                 pass
+    if require_gid and gid >= 0:
+        try:
+            st = os.lstat(str(path))
+        except OSError as exc:
+            raise ProductionAnalysisError(
+                "ADAPTER_SANDBOX_GID_MISMATCH",
+                f"Cannot verify group ownership for staged path: {type(exc).__name__}",
+            ) from exc
+        if int(st.st_gid) != int(gid):
+            raise ProductionAnalysisError(
+                "ADAPTER_SANDBOX_GID_MISMATCH",
+                f"Staged path group {st.st_gid} does not match required sandbox gid {gid}",
+            )
 
 
 def _write_readonly_regular_file(path: Path, data: bytes) -> None:
@@ -350,6 +419,11 @@ def _read_regular_result_file(path: Path, *, max_bytes: int) -> bytes:
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
     try:
         fd = os.open(str(path), flags)
+    except PermissionError as exc:
+        raise ProductionAnalysisError(
+            "ADAPTER_RESULT_PERMISSION_DENIED",
+            "Host user lacks read permission for /out/result.json (check sandbox UMask=0007 and group membership)",
+        ) from exc
     except OSError as exc:
         raise ProductionAnalysisError("ADAPTER_RESULT_MISSING", f"Cannot open /out/result.json: {type(exc).__name__}") from exc
     try:
@@ -454,7 +528,13 @@ class ProductionModeBAdapter:
         self._dns_resolver = dns_resolver
         self._utc_now = utc_now
 
-    def run_single_task(self, request: ProductionTaskRequest) -> ProductionModeBOutcome:
+    def run_single_task(
+        self,
+        request: ProductionTaskRequest,
+        *,
+        cancel_event: threading.Event | None = None,
+        cancel_check: Callable[[], bool] | None = None,
+    ) -> ProductionModeBOutcome:
         started_dt = self._utc_now()
         started_mono = time.monotonic()
 
@@ -587,30 +667,35 @@ class ProductionModeBAdapter:
         try:
             sandbox_uid = self.config.unit_config.uid
             sandbox_gid = self.config.unit_config.gid
+            enforce_gid = (
+                bool(self.config.require_sandbox_gid)
+                if self.config.require_sandbox_gid is not None
+                else (self._executor is default_systemd_executor)
+            )
             jobs_root.mkdir(mode=0o750, parents=True, exist_ok=True)
             if proxy_root is not None:
                 proxy_root.mkdir(mode=0o750, parents=True, exist_ok=True)
             job_dir.mkdir(mode=0o750)
-            os.chmod(job_dir, 0o750)
-            _apply_sandbox_ownership(job_dir, gid=sandbox_gid)
+            os.chmod(job_dir, _dir_mode(0o750))
+            _apply_sandbox_ownership(job_dir, gid=sandbox_gid, require_gid=enforce_gid)
             input_dir.mkdir(mode=0o750)
-            os.chmod(input_dir, 0o750)
-            _apply_sandbox_ownership(input_dir, gid=sandbox_gid)
+            os.chmod(input_dir, _dir_mode(0o750))
+            _apply_sandbox_ownership(input_dir, gid=sandbox_gid, require_gid=enforce_gid)
             out_dir.mkdir(mode=0o770)
-            os.chmod(out_dir, 0o770)
-            _apply_sandbox_ownership(out_dir, uid=sandbox_uid, gid=sandbox_gid)
+            os.chmod(out_dir, _dir_mode(0o770))
+            _apply_sandbox_ownership(out_dir, uid=sandbox_uid, gid=sandbox_gid, require_gid=enforce_gid)
             for sub_name in ("home", "tmp"):
                 sub_dir = out_dir / sub_name
                 sub_dir.mkdir(mode=0o770)
-                os.chmod(sub_dir, 0o770)
-                _apply_sandbox_ownership(sub_dir, uid=sandbox_uid, gid=sandbox_gid)
+                os.chmod(sub_dir, _dir_mode(0o770))
+                _apply_sandbox_ownership(sub_dir, uid=sandbox_uid, gid=sandbox_gid, require_gid=enforce_gid)
             if socket_run_dir is not None:
                 socket_run_dir.mkdir(mode=0o750)
-                os.chmod(socket_run_dir, 0o750)
-                _apply_sandbox_ownership(socket_run_dir, gid=sandbox_gid)
+                os.chmod(socket_run_dir, _dir_mode(0o750))
+                _apply_sandbox_ownership(socket_run_dir, gid=sandbox_gid, require_gid=enforce_gid)
             socket_dir.mkdir(mode=0o750)
-            os.chmod(socket_dir, 0o750)
-            _apply_sandbox_ownership(socket_dir, gid=sandbox_gid)
+            os.chmod(socket_dir, _dir_mode(0o750))
+            _apply_sandbox_ownership(socket_dir, gid=sandbox_gid, require_gid=enforce_gid)
             staged = True
 
             dummy_token = generate_one_time_dummy_token()
@@ -620,6 +705,9 @@ class ProductionModeBAdapter:
             runtime_handoff_bytes = canonical_json_bytes(
                 {
                     "run_id": request.run_id,
+                    "kind": request.kind,
+                    "scope": dict(request.scope),
+                    "snapshot_sha256": request.snapshot_sha256,
                     "model_id": request.model_id,
                     "dummy_client_token": dummy_token,
                     "schema_path": self.config.schema_path,
@@ -630,7 +718,7 @@ class ProductionModeBAdapter:
             _write_readonly_regular_file(schema_file, schema_bytes)
             _write_readonly_regular_file(runtime_file, runtime_handoff_bytes)
             for ro_file in (input_file, schema_file, runtime_file):
-                _apply_sandbox_ownership(ro_file, gid=sandbox_gid)
+                _apply_sandbox_ownership(ro_file, gid=sandbox_gid, require_gid=enforce_gid)
 
             run_auth = ProductionProxyRunAuth(
                 run_id=request.run_id,
@@ -650,10 +738,11 @@ class ProductionModeBAdapter:
                 dns_resolver=self._dns_resolver,
             )
             proxy.start()
-            _apply_sandbox_ownership(socket_path, gid=sandbox_gid)
-            # Host proxy/ directory is tightened to 0o550 after binding 0o660 model.sock so the sandbox
-            # has no directory write permission under BindPaths <job_dir>/proxy:/proxy:norbind yet can connect().
-            os.chmod(socket_dir, 0o550)
+            _apply_sandbox_ownership(socket_path, gid=sandbox_gid, require_gid=enforce_gid)
+            # Host proxy/ directory is tightened to 0o550 (preserving S_ISGID on Linux) after binding
+            # 0o660 model.sock so the sandbox has no directory write permission under BindPaths
+            # <job_dir>/proxy:/proxy:norbind yet can connect().
+            os.chmod(socket_dir, _dir_mode(0o550))
 
             ctx = SandboxExecutionContext(
                 run_id=request.run_id,
@@ -668,6 +757,8 @@ class ProductionModeBAdapter:
                 codex_argv=codex_argv,
                 service_unit_text=service_unit_text,
                 timeout_sec=float(self.config.wall_timeout_sec),
+                cancel_event=cancel_event,
+                cancel_check=cancel_check,
             )
 
             try:
@@ -685,6 +776,9 @@ class ProductionModeBAdapter:
                     failure_code = exec_result.error_code
                 else:
                     failure_code = "ADAPTER_SANDBOX_NONZERO_EXIT"
+            elif _is_execution_cancelled(ctx):
+                proxy.revoke()
+                failure_code = "ADAPTER_RUN_CANCELLED"
             elif failure_code is None:
                 # Stop accepting further proxy requests before inspecting /out/result.json.
                 proxy.revoke()

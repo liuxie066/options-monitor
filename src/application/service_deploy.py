@@ -18,6 +18,7 @@ from src.application.account_config import (
     accounts_from_config,
     build_account_runtime_plan,
 )
+from src.application.analysis.live_runtime import is_analysis_enabled
 from src.application.bot.control.config_loader import require_inbound_channel
 from src.application.config_yaml import (
     load_yaml_config_file,
@@ -30,6 +31,7 @@ from src.application.secret_store import (
     FEISHU_BOT_APP_SECRET,
     FEISHU_HOLDINGS_APP_SECRET,
     INBOUND_OPERATION_HMAC_KEY,
+    LLM_DEEPSEEK_API_KEY,
     credential_spec,
     legacy_secret_env_names,
 )
@@ -715,6 +717,7 @@ def _systemd_secret_bindings(
     bot_credential_name: str | None,
     feature_configs: dict[str, dict[str, Any]] | None = None,
     inbound_operations_enabled: bool = False,
+    analysis_credential_name: str | None = None,
 ) -> dict[str, tuple[str, ...]]:
     available = set(service_names)
     bindings: dict[str, list[str]] = {}
@@ -743,6 +746,7 @@ def _systemd_secret_bindings(
         FEISHU_HOLDINGS_APP_SECRET,
         INBOUND_OPERATION_HMAC_KEY,
         bot_credential_name,
+        analysis_credential_name,
     )
     bind(
         "options-monitor-wechat-clawbot.service",
@@ -1962,6 +1966,7 @@ def render_service_bundle(
         if include_secret_credentials:
             feature_configs = None
             inbound_operations_enabled = False
+            analysis_credential_name: str | None = None
             if feature_aware_credentials:
                 if config_yaml_path is None:
                     raise ValueError("feature-aware credentials require config_yaml")
@@ -1972,15 +1977,19 @@ def render_service_bundle(
                     for market in market_values
                 }
                 bot_config, _ = resolve_yaml_bot_config(repo_root=repo, config_path=config_yaml_path)
-                if not BotSettings.from_runtime_config(bot_config).llm.enabled:
-                    bot_credential_name = None
+                bot_settings = BotSettings.from_runtime_config(bot_config)
                 effective = build_effective_env(environ={}, env_file=env_file_path)
                 inbound_operations_enabled = str(effective.get("OM_INBOUND_OPERATIONS_ENABLED")).lower() in {"1", "true", "yes"}
+                if not bot_settings.llm.enabled:
+                    bot_credential_name = None
+                if bot_settings.enabled and is_analysis_enabled(environ=effective.values):
+                    analysis_credential_name = LLM_DEEPSEEK_API_KEY
             secret_credential_bindings = _systemd_secret_bindings(
                 service_names=service_names,
                 bot_credential_name=bot_credential_name,
                 feature_configs=feature_configs,
                 inbound_operations_enabled=inbound_operations_enabled,
+                analysis_credential_name=analysis_credential_name,
             )
             if opend_upgrade_send_receipt:
                 secret_credential_bindings[OPEND_UPGRADE_SERVICE] = (FEISHU_BOT_APP_SECRET,)

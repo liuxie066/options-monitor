@@ -12,6 +12,7 @@ import secrets
 import stat
 import subprocess
 import sys
+import threading
 from typing import Any
 
 from src.application.account_config import accounts_from_config
@@ -100,12 +101,16 @@ def read_host_deepseek_api_key(
     encrypted_store: str | Path = DEFAULT_ENCRYPTED_STORE,
     run_command: Callable[..., Any] = subprocess.run,
     allow_systemd_creds_decrypt: bool = True,
+    geteuid: Callable[[], int] | None = None,
 ) -> str:
     """Read host DeepSeek API key in memory (never written to disk, sandbox, or logs).
 
     Resolution order:
-    1. ``$CREDENTIALS_DIRECTORY/om-llm-deepseek-api-key`` (aligned with active systemd services).
-    2. Controlled ``/usr/bin/systemd-creds decrypt /etc/credstore.encrypted/om-llm-deepseek-api-key -`` (Linux).
+    1. ``$CREDENTIALS_DIRECTORY/om-llm-deepseek-api-key`` (primary path for systemd services in both
+       ``runtime-files`` and ``load-credential-encrypted`` modes).
+    2. Controlled ``/usr/bin/systemd-creds decrypt /etc/credstore.encrypted/om-llm-deepseek-api-key -``
+       (Linux root diagnostic/manual CLI invocation only; skipped for non-root users because
+       ``/etc/credstore.encrypted`` is ``0700 root:root``).
     3. Explicit host environment fallback (``DEEPSEEK_API_KEY`` / ``OM_LLM_API_KEY``).
     """
     env = os.environ if environ is None else environ
@@ -120,7 +125,9 @@ def read_host_deepseek_api_key(
         if key:
             return key
 
-    if allow_systemd_creds_decrypt and sys.platform == "linux":
+    euid_fn = geteuid if geteuid is not None else getattr(os, "geteuid", None)
+    is_root = callable(euid_fn) and int(euid_fn()) == 0
+    if allow_systemd_creds_decrypt and sys.platform == "linux" and is_root:
         store_path = Path(encrypted_store)
         cred_path = store_path / spec.systemd_credential_id
         try:
@@ -174,6 +181,7 @@ def build_default_production_adapter(
     environ: Mapping[str, str] | None = None,
     enabled: bool | None = None,
     model_id: str | None = None,
+    wall_timeout_sec: float | None = None,
     credential_provider: Callable[[], str] | None = None,
     executor: SandboxExecutorFn | None = None,
     cleanup_executor: SandboxCleanupFn | None = None,
@@ -203,14 +211,17 @@ def build_default_production_adapter(
         host=DEFAULT_DEEPSEEK_HOST,
         path=DEFAULT_DEEPSEEK_PATH,
     )
-    config = ProductionAdapterConfig(
-        unit_config=unit_config,
-        upstream=upstream,
-        allowed_models=frozenset({selected_model}),
-        jobs_dir=Path(jobs_root),
-        enabled=is_analysis_enabled(environ=env, explicit=enabled),
-        unit_template=unit_template,
-    )
+    cfg_kwargs: dict[str, Any] = {
+        "unit_config": unit_config,
+        "upstream": upstream,
+        "allowed_models": frozenset({selected_model}),
+        "jobs_dir": Path(jobs_root),
+        "enabled": is_analysis_enabled(environ=env, explicit=enabled),
+        "unit_template": unit_template,
+    }
+    if wall_timeout_sec is not None:
+        cfg_kwargs["wall_timeout_sec"] = float(wall_timeout_sec)
+    config = ProductionAdapterConfig(**cfg_kwargs)
     provider = credential_provider or (lambda: read_host_deepseek_api_key(environ=env))
     return ProductionModeBAdapter(
         config,
@@ -245,14 +256,20 @@ def build_prompt_analysis_request(
         "as_of": as_of,
         "schema_version": SNAPSHOT_SCHEMA_VERSION,
     }
+    snapshot_body = {
+        "kind": "instant",
+        "scope": scope,
+        "question": cleaned_question,
+    }
+    snapshot_sha256 = canonical_json_sha256(snapshot_body)
     input_payload = {
         "schema_version": ANALYSIS_REQUEST_SCHEMA_VERSION,
         "run_id": task_run_id,
         "kind": "instant",
         "scope": scope,
+        "snapshot_sha256": snapshot_sha256,
         "question": cleaned_question,
     }
-    snapshot_sha256 = canonical_json_sha256(input_payload)
     selected_model = str(model_id or default_analysis_model()).strip() or DEFAULT_ANALYSIS_MODEL
     return ProductionTaskRequest(
         run_id=task_run_id,
@@ -317,12 +334,20 @@ def format_analysis_failure_message(reason_code: str) -> str:
     code = str(reason_code or "ANALYSIS_FAILED").strip() or "ANALYSIS_FAILED"
     if code == "PRODUCTION_ENTRY_DISABLED":
         return PROMPT_NOT_OPEN_TEXT
+    if code == "ADAPTER_RUN_CANCELLED":
+        return "分析已取消。"
     if code in {"ANALYSIS_CREDENTIAL_MISSING", "PROXY_CREDENTIAL_UNAVAILABLE", "PROXY_CREDENTIAL_INVALID"}:
         return "分析未执行：宿主机未就绪 DeepSeek 凭据，请检查凭据配置后重试。"
     if code == "ADAPTER_SANDBOX_TIMEOUT":
         return "分析超时未完成，请稍后重试或简化问题。"
     if code == "ADAPTER_NON_LINUX_HOST":
         return "分析未执行：当前宿主机不是 Linux systemd 沙箱环境。"
+    if code == "ADAPTER_SANDBOX_GID_MISMATCH":
+        return "分析未执行：宿主机任务目录属组未对齐沙箱组（ADAPTER_SANDBOX_GID_MISMATCH），请检查部署用户属组并重启服务。"
+    if code == "ADAPTER_RESULT_PERMISSION_DENIED":
+        return "分析执行失败：宿主机无权读取沙箱输出（ADAPTER_RESULT_PERMISSION_DENIED），请检查沙箱 UMask=0007 与属组配置。"
+    if code == "EGRESS_FORBIDDEN_LITERAL":
+        return "分析未执行：请求或结果包含真实账户名，请去掉具体账户名后重试。"
     return f"分析执行失败（{code}），未生成有效结论，请稍后重试。"
 
 
@@ -345,6 +370,10 @@ def run_prompt_analysis(
     market: str = "US",
     account_alias: str = "account_a",
     real_account_labels: Sequence[str] = (),
+    run_id: str | None = None,
+    wall_timeout_sec: float | None = None,
+    cancel_event: threading.Event | None = None,
+    cancel_check: Callable[[], bool] | None = None,
     enabled: bool | None = None,
     adapter: ProductionModeBAdapter | None = None,
     model_id: str | None = None,
@@ -369,6 +398,7 @@ def run_prompt_analysis(
             market=market,
             account_alias=account_alias,
             model_id=effective_model or default_analysis_model(environ=environ),
+            run_id=run_id,
             real_account_labels=real_account_labels,
         )
     except ProductionAnalysisError as exc:
@@ -396,6 +426,7 @@ def run_prompt_analysis(
                 environ=environ,
                 enabled=True,
                 model_id=task_req.model_id,
+                wall_timeout_sec=wall_timeout_sec,
             )
         except ProductionAnalysisError as exc:
             return PromptAnalysisOutcome(
@@ -408,7 +439,11 @@ def run_prompt_analysis(
     else:
         live_adapter = adapter
 
-    outcome: ProductionModeBOutcome = live_adapter.run_single_task(task_req)
+    outcome: ProductionModeBOutcome = live_adapter.run_single_task(
+        task_req,
+        cancel_event=cancel_event,
+        cancel_check=cancel_check,
+    )
     audit_dict = outcome.audit.to_dict()
     if outcome.reason_code == "PRODUCTION_ENTRY_DISABLED":
         return PromptAnalysisOutcome(
@@ -416,6 +451,15 @@ def run_prompt_analysis(
             status="not_open",
             reason_code=outcome.reason_code,
             response_text=PROMPT_NOT_OPEN_TEXT,
+            run_id=task_req.run_id,
+            audit=audit_dict,
+        )
+    if outcome.reason_code == "ADAPTER_RUN_CANCELLED":
+        return PromptAnalysisOutcome(
+            ok=False,
+            status="cancelled",
+            reason_code=outcome.reason_code,
+            response_text=format_analysis_failure_message(outcome.reason_code),
             run_id=task_req.run_id,
             audit=audit_dict,
         )
@@ -444,7 +488,8 @@ def _discover_accounts_for_market(
     runtime_root: Path,
     market: str,
     evidence_payload: Mapping[str, Any] | None,
-) -> list[str]:
+) -> tuple[list[str], bool]:
+    """Return (all_accounts, is_synthetic_default) without silently truncating accounts."""
     found: list[str] = []
     seen: set[str] = set()
 
@@ -472,8 +517,8 @@ def _discover_accounts_for_market(
                     _add(snap.get("account"))
 
     if not found:
-        _add("default")
-    return found[: len(_ACCOUNT_ALIAS_ORDER)]
+        return ["default"], True
+    return found, False
 
 
 def render_weekly_analysis_markdown(report: Mapping[str, Any]) -> str:
@@ -635,16 +680,31 @@ def run_weekly_analysis(
     first_error_code = "OK"
 
     for market in selected_markets:
-        market_accounts = (
-            [str(a).strip().lower() for a in accounts if str(a).strip()][: len(_ACCOUNT_ALIAS_ORDER)]
-            if accounts
-            else _discover_accounts_for_market(
+        if accounts:
+            market_accounts = [str(a).strip().lower() for a in accounts if str(a).strip()]
+            is_synthetic_default = False
+        else:
+            market_accounts, is_synthetic_default = _discover_accounts_for_market(
                 runtime_root=runtime_dir,
                 market=market,
                 evidence_payload=evidence_payload,
             )
-        )
+        forbidden_account_labels = () if is_synthetic_default else tuple(market_accounts)
         for idx, real_account in enumerate(market_accounts):
+            if idx >= len(_ACCOUNT_ALIAS_ORDER):
+                any_failed = True
+                if first_error_code == "OK":
+                    first_error_code = "ACCOUNT_ALIAS_CAPACITY_EXCEEDED"
+                items.append(
+                    {
+                        "ok": False,
+                        "market": market,
+                        "account_alias": f"unmapped_{idx + 1}",
+                        "reason_code": "ACCOUNT_ALIAS_CAPACITY_EXCEEDED",
+                        "message": f"市场 {market} 账户数量超出别名容量上限（最多支持 {len(_ACCOUNT_ALIAS_ORDER)} 个账户），已显式跳过超出账户。",
+                    }
+                )
+                continue
             alias = _ACCOUNT_ALIAS_ORDER[idx]
             other_accounts = tuple(acct for acct in market_accounts if acct != real_account)
             try:
@@ -678,6 +738,7 @@ def run_weekly_analysis(
                 "run_id": task_run_id,
                 "kind": "weekly",
                 "scope": exported.snapshot["scope"],
+                "snapshot_sha256": exported.snapshot_sha256,
                 "outbound_package": exported.outbound_package,
             }
             req = ProductionTaskRequest(
@@ -687,7 +748,7 @@ def run_weekly_analysis(
                 snapshot_sha256=exported.snapshot_sha256,
                 input_payload=input_payload,
                 model_id=effective_model,
-                real_account_labels=tuple(market_accounts),
+                real_account_labels=forbidden_account_labels,
             )
             outcome = live_adapter.run_single_task(req)
             if outcome.ok and isinstance(outcome.result_payload, dict):

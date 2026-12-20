@@ -17,7 +17,7 @@
 - **固定启动参数**：`--ephemeral --ignore-user-config -c history.persistence="none" -c skills.bundled.enabled=false`，并结合 `--skip-git-repo-check --sandbox read-only --output-schema /schema/result.json --output-last-message /out/result.json [--model <pinned>] -`；业务输入严格经 stdin 传入，禁止经 argv 传递或附加任何越权标志。
 - **模式 B systemd 沙箱基线**（渲染与静态校验见 `src/application/analysis/production_baseline.py::render_production_mode_b_service_unit` 与 `src/application/analysis/production_baseline.py::validate_production_mode_b_service_unit`）：
   - 模板名：默认 `om-analysis-modeb@%i.service`（支持通过 `unit_template` 配置 `om-analysis*@%i.service`，避免与模式 A `om-analysis@%i.service` 冲突）。
-  - 身份与权限：`User=999`、`Group=988`、`NoNewPrivileges=yes`（对应内核 `NoNewPrivs=1`）、`CapabilityBoundingSet=`、`AmbientCapabilities=`、`RestrictNamespaces=yes`、`RestrictSUIDSGID=yes`。
+  - 身份与权限：`User=999`、`Group=988`、`UMask=0007`（确保沙箱在 `/out` 写出的 `result.json` 与临时子目录对同组 `gid=988` 可读可写，供非 root 宿主机用户读取与清场）、`NoNewPrivileges=yes`（对应内核 `NoNewPrivs=1`）、`CapabilityBoundingSet=`、`AmbientCapabilities=`、`RestrictNamespaces=yes`、`RestrictSUIDSGID=yes`。
   - 网络隔离：`PrivateNetwork=yes`、`RestrictAddressFamilies=AF_UNIX AF_INET`、`IPAddressDeny=any`、`IPAddressAllow=localhost`，仅通过沙箱内环回适配器桥接至宿主机 UDS `/proxy/model.sock`。
   - 系统调用过滤：`SystemCallArchitectures=native`，先声明 `SystemCallFilter=~@network-io @mount @reboot @swap @raw-io @debug io_uring_setup io_uring_enter io_uring_register`（Ubuntu 24.04 systemd 255.4 会静默忽略通配符 `io_uring_*`，静态校验显式拒绝 `io_uring_*` 防回退），再仅追加 `SystemCallFilter=socket socketpair bind listen accept accept4 connect getsockname getpeername getsockopt setsockopt sendto recvfrom sendmsg recvmsg shutdown`（两行顺序与清单均严格校验）。
   - 文件系统与进程隔离：默认使用只读 squashfs 镜像 `RootImage=/var/lib/om-analysis/worker.squashfs` + `RootImageOptions=root:ro`（同时保留可选 `RootDirectory` 兼容路径，二选一互斥）；`ProtectSystem=strict`、`ProtectHome=yes`；`jobs_host_root` 默认 `/var/lib/om-analysis/jobs`（同时支持 `/run/...`）；只读绑定 `BindReadOnlyPaths=<jobs_root>/%i/input:/input`，可写绑定 `BindPaths=<jobs_root>/%i/out:/out`，以及目录级 UDS 代理绑定 `BindPaths=<jobs_root>/%i/proxy:/proxy:norbind`（宿主机 `proxy/` 目录权限 `0o550`、`model.sock` 权限 `0o660`，避免 Linux VFS 下单文件只读绑定导致 `connect(AF_UNIX)` 报 `EROFS`，同时保持沙箱对 `/proxy` 目录无写权限）；为 `/out/tmp` 配置 `TemporaryFileSystem=/out/tmp:rw,nosuid,nodev,noexec,mode=0700,uid=999,gid=988,size=...`（按沙箱 UID/GID 显式指定挂载属主与权限）；`/proc` 启用 `ProtectProc=invisible` 与 `ProcSubset=pid`（即 `hidepid=invisible,subset=pid`）。
@@ -52,14 +52,25 @@
 
 ## 4. 模式 B 生产接线、默认开启开关与 ECS 最小权限边界
 
-对应实现 `src/application/analysis/production_adapter.py`、`src/application/analysis/live_runtime.py`、`src/application/bot/control/inbound_service.py`、`src/application/inbound/feishu_ws.py`、`src/application/reports/runner.py` 与 `src/interfaces/cli/analysis_ops.py`：
+对应实现 `src/application/analysis/production_adapter.py`、`src/application/analysis/live_runtime.py`、`src/application/bot/control/inbound_service.py`、`src/application/inbound/feishu_ws.py`、`src/application/reports/runner.py`、`src/application/service_deploy.py`、`deploy/systemd/options-monitor-report-config-review.service.template` 与 `src/interfaces/cli/analysis_ops.py`：
 
 - **默认开启，支持显式关闭**：`PRODUCTION_ENTRY_ENABLED_DEFAULT = True`；通过 `OM_ANALYSIS_ENABLED=0`、适配器 `enabled=False` 或 CLI `--no-analysis` 均可显式关闭并安全回退（不创建任务目录、不启动代理、不调用 `systemctl`）。
-- **宿主机凭据读取（零落盘、零日志暴露）**：`read_host_deepseek_api_key` 优先读取 `$CREDENTIALS_DIRECTORY/om-llm-deepseek-api-key`，Linux 下次选受控 `systemd-creds decrypt --name=om-llm-deepseek-api-key /etc/credstore.encrypted/om-llm-deepseek-api-key -`，最后回退显式宿主机环境变量 `DEEPSEEK_API_KEY` / `OM_LLM_API_KEY`。真实密钥仅留在宿主机内存中用于上游转发，绝不写盘、不进沙箱、不进审计或异常文本。
-- **私聊 `/prompt` 接线与异步隔离**：信任私聊直达 `/prompt <问题>` 封装标准 `om.analysis.request.v1` 请求调用 Mode B 适配器，将 `om.analysis.result.v1` 渲染为简洁适配手机的中文回复经现有 outbox 送出；飞书 WebSocket 服务端将 `/prompt` 派发到独立 `om-feishu-ws-analysis-worker` 线程，绝不阻塞 `/status`、`/positions`、`/help`、`取消分析` 等确定性命令；超时、缺凭据或沙箱失败时清晰降级提示且审计库零明文留存。
-- **周报分析接线与硬保护**：支持 `om analysis weekly` 独立执行，以及 `om report run config_review` 完成后自动衔接 `weekly_export` → `ProductionModeBAdapter`，将 AI 产物保存到 `<run_dir>/analysis/weekly_analysis.{json,md}`；AI 分析任何失败/超时/缺凭据均**绝不破坏、修改或回滚原确定性 `config_review` 周报主产物与成功退出码**。
+- **宿主机凭据读取（零落盘、零日志暴露）**：`read_host_deepseek_api_key` 主路径直读 `$CREDENTIALS_DIRECTORY/om-llm-deepseek-api-key`（兼容 `runtime-files` 与 `load-credential-encrypted` 两种 systemd 交付模式）；仅 Linux root (`geteuid() == 0`) 下才尝试受控 `/usr/bin/systemd-creds decrypt --name=om-llm-deepseek-api-key /etc/credstore.encrypted/om-llm-deepseek-api-key -`（非 root 直接跳过不可达的 `0700 root:root` 加密库），最后回退显式宿主机环境变量 `DEEPSEEK_API_KEY` / `OM_LLM_API_KEY`。真实密钥仅留在宿主机内存中用于上游转发，绝不写盘、不进沙箱、不进审计或异常文本。
+- **统一 `snapshot_sha256` 交接契约**：宿主机在 staging 时将精确 `snapshot_sha256` 同时写入 `/input/runtime.json`（连同 `run_id`、`kind`、`scope`）与 `/input/request.json`，沙箱 `/entry.sh` / Codex 无需反推即可产出与回读校验一致的 `om.analysis.result.v1`。
+- **私聊 `/prompt` 接线、取消与可中断停机**：
+  - 信任私聊直达 `/prompt <问题>` 登记至 `BotHostStore`（`bot_runs`，仅存脱敏身份元数据，零明文问题），封装标准 `om.analysis.request.v1` 调用 Mode B 适配器，将 `om.analysis.result.v1` 渲染为简洁适配手机的中文回复经现有 outbox 送出；
+  - 飞书 WebSocket 服务端将 `/prompt` 派发到独立 `om-feishu-ws-analysis-worker` 线程（`retry_outbox=False`，由主 `business_worker` 独占 outbox 轮询消除双线程 SQLite 写锁竞争），确保 ~10s 分析任务绝不阻塞 `/status`、`/positions`、`/help`、`取消分析` 等确定性命令；
+  - 为审计落库与清理预留 25s 安全余量（单次私聊沙箱 `wall_timeout_sec <= 155s`，且审计收尾写盘保底 `min_timeout=2.0s`），消除 180s 截止线与 `SQLITE_BUSY` 撞车；
+  - 收到 `取消分析` / `停止分析` / `取消当前分析，改为...` 或服务 `SIGTERM` 停机时，`default_systemd_executor`（基于 `Popen` 轮询 `cancel_event`/`cancel_check`）立即中断在途沙箱、触发 `systemctl stop` + `reset-failed`、`proxy.stop()` 与 `/var/lib/om-analysis/jobs/<run_id>` 清场，并通过 `claim_admission_decision` 拦截迟到回复不送达。
+- **周报分析接线与硬保护**：支持 `om analysis weekly` 独立执行，以及 `om report run config_review` 完成后自动衔接 `weekly_export` → `ProductionModeBAdapter`，将 AI 产物保存到 `<run_dir>/analysis/weekly_analysis.{json,md}`；合成占位账户 `"default"` 不污染 `real_account_labels`，超 2 账户显式报告 `ACCOUNT_ALIAS_CAPACITY_EXCEEDED` 不静默截断；AI 分析任何失败/超时/缺凭据均**绝不破坏、修改或回滚原确定性 `config_review` 周报主产物与成功退出码**。
 - **ECS 最小运维权限（上线 `v4.6.106` 核对项）**：
-  1. 部署用户（如 `liuxie`）加入沙箱属组 `gid=988`（`om-analysis`），`/var/lib/om-analysis/jobs` 权限 `2770`（`chown liuxie:988` + setgid），保证非 root 宿主创建的 `input/`、`out/`、`proxy/model.sock` 自动归属 `gid=988`（适配器亦会在非 root `chown` 报 `PermissionError` 时自动回退 `chgrp` 至 `gid=988`）；
-  2. 最小 `sudoers` 授权 `liuxie` 免密执行 `om-analysis-modeb@*.service` 的 `start --wait` / `stop` / `reset-failed`（与现有 `sudo -n systemctl restart ...` 惯例一致）；
-  3. 确认 `options-monitor-feishu-ws.service` 与 `options-monitor-report-config-review.service` 的 drop-in 均挂载 `LoadCredentialEncrypted=om-llm-deepseek-api-key:/etc/credstore.encrypted/om-llm-deepseek-api-key`（若未启用 `bot.llm.enabled`，需显式确认该 drop-in 未被裁掉）。
+  1. **目录属组与 `UMask=0007`**：部署用户（如 `liuxie`）加入沙箱属组 `gid=988`（`om-analysis`）并**重启**服务加载新补充组；`/var/lib/om-analysis/jobs` 设置 `chown liuxie:988` 与 `chmod 2770`；适配器在 Linux 下保留目录 `S_ISGID` 位并强校验 `st_gid == 988`（不匹配立即 fail-closed 报 `ADAPTER_SANDBOX_GID_MISMATCH`）；已安装的 `om-analysis-modeb@.service` 同步包含 `UMask=0007` 与 `/out/tmp` `mode=0700,uid=999,gid=988`；
+  2. **最小 `sudoers` 授权**（`/etc/sudoers.d/om-analysis`，与既有 `sudo -n systemctl` 惯例一致；非 root Linux 默认调用 `/usr/bin/sudo -n /usr/bin/systemctl`，可通过 `OM_ANALYSIS_NO_SUDO=1` 关闭）：
+     - `liuxie ALL=(root) NOPASSWD: /usr/bin/systemctl start --wait om-analysis-modeb@*.service`
+     - `liuxie ALL=(root) NOPASSWD: /usr/bin/systemctl stop om-analysis-modeb@*.service`
+     - `liuxie ALL=(root) NOPASSWD: /usr/bin/systemctl reset-failed om-analysis-modeb@*.service`
+  3. **Systemd 凭据交付（严禁混配 `runtime-files` 与 `LoadCredentialEncrypted=`）**：
+     - 确认 `/etc/credstore.encrypted/om-llm-deepseek-api-key` 已加密落盘（`0600 root:root`）；
+     - `runtime-files` 模式（如 `options-monitor-report-config-review.service` 与使用 `zzzz-secret-runtime-files.conf` 的 `options-monitor-feishu-ws.service`）：通过 `options-monitor-materialize-service-credentials` 的 `--credential-id om-llm-deepseek-api-key` 物化至 `/run/options-monitor/credentials/<unit>/om-llm-deepseek-api-key`；
+     - `load-credential-encrypted` 模式：由 `service_deploy` 在 `bot.enabled=true` 且分析未显式关闭时自动绑定 `LoadCredentialEncrypted=om-llm-deepseek-api-key:/etc/credstore.encrypted/om-llm-deepseek-api-key`（即使旧 `bot.llm.enabled=false` 也不再裁掉）。
 - 离线验收测试位于 `tests/test_pr1b1_production_wiring.py` 与 `tests/test_pr2_live_analysis_wiring.py`，全部使用本机回环 mock 上游与注入执行器，不访问公网或阿里云 ECS。

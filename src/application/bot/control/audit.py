@@ -234,7 +234,8 @@ class InboundAuditStore:
         values = _record_values(record)
         _validate_sensitive_record_values(values)
         command_id = values.pop("command_id")
-        with self._transaction() as conn:
+        # Reserve a minimum lock-wait floor so terminal persistence never drops on timeout=0.0 SQLITE_BUSY.
+        with self._transaction(min_timeout=2.0) as conn:
             updated = conn.execute(
                 "UPDATE inbound_command_audit SET " + ", ".join(f"{key}=?" for key in values)
                 + ", execution_state='completed' WHERE command_id=? AND execution_token=? AND execution_state='processing'",
@@ -244,7 +245,7 @@ class InboundAuditStore:
 
     def interrupt_message(self, *, command_id: str, token: str, response: dict[str, Any]) -> bool:
         self._ensure_schema()
-        with self._transaction() as conn:
+        with self._transaction(min_timeout=2.0) as conn:
             row = conn.execute(
                 "SELECT raw_text, decision FROM inbound_command_audit WHERE command_id = ?",
                 (command_id,),
@@ -263,9 +264,9 @@ class InboundAuditStore:
             return updated.rowcount == 1
 
     @contextmanager
-    def _transaction(self):
+    def _transaction(self, *, min_timeout: float = 0.0):
         try:
-            with self._connect() as conn:
+            with self._connect(min_timeout=min_timeout) as conn:
                 conn.execute("BEGIN IMMEDIATE")
                 yield conn
         except (OSError, sqlite3.Error) as exc:
@@ -353,7 +354,7 @@ class InboundAuditStore:
         if not normalized_command_id:
             return
         self._ensure_schema()
-        with self._connect() as conn:
+        with self._connect(min_timeout=2.0) as conn:
             row = conn.execute(
                 "SELECT raw_text, decision FROM inbound_command_audit WHERE command_id = ?",
                 (normalized_command_id,),
@@ -454,8 +455,12 @@ class InboundAuditStore:
                 (utc_now_iso(), _optional_str(sender_id), str(decision or "idempotent_replay"), str(command_id)),
             )
 
-    def _connect(self) -> sqlite3.Connection:
-        conn = connect_inbound_sqlite(self.path, deadline_monotonic=self.deadline_monotonic)
+    def _connect(self, *, min_timeout: float = 0.0) -> sqlite3.Connection:
+        conn = connect_inbound_sqlite(
+            self.path,
+            deadline_monotonic=self.deadline_monotonic,
+            min_timeout=min_timeout,
+        )
         conn.row_factory = sqlite3.Row
         return conn
 
@@ -649,9 +654,15 @@ def _insert_record(conn: sqlite3.Connection, record: dict[str, Any], *,
                       record.get("channel"), record.get("message_id")))
 
 
-def connect_inbound_sqlite(path: Path, *, deadline_monotonic: float | None = None) -> sqlite3.Connection:
+def connect_inbound_sqlite(
+    path: Path,
+    *,
+    deadline_monotonic: float | None = None,
+    min_timeout: float = 0.0,
+) -> sqlite3.Connection:
     try:
-        timeout = 5.0 if deadline_monotonic is None else max(0.0, min(5.0, deadline_monotonic - time.monotonic()))
+        floor = max(0.0, min(5.0, float(min_timeout)))
+        timeout = 5.0 if deadline_monotonic is None else max(floor, min(5.0, deadline_monotonic - time.monotonic()))
         return connect_private_sqlite(path, timeout=timeout)
     except (OSError, sqlite3.Error) as exc:
         raise inbound_sqlite_error(path, exc) from exc
