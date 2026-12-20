@@ -9,7 +9,7 @@ from src.application.bot.control.settings import BotSettings, request_with_defau
 from src.application.bot.control.contracts import BotInboundRequest, BotTurnResult
 from src.application.analysis_routing import ANALYSIS_REPLY_ROUTE, sanitize_sensitive_audit_response
 from src.application.bot.control.audit import InboundAuditStore
-from src.application.bot.control.inbound_service import ExecuteToolFn, handle_bot_request
+from src.application.bot.control.inbound_service import ExecuteToolFn, PromptAnalysisRunner, handle_bot_request
 from src.application.bot.control.turn_result import (
     bot_turn_result_from_response_payload,
     with_bot_turn_result,
@@ -25,6 +25,7 @@ def handle_bot_turn(
     allowed_senders: str | None = None,
     now_fn: Callable[[], date] | None = None,
     settings: BotSettings | None = None,
+    analysis_runner: PromptAnalysisRunner | None = None,
 ) -> BotTurnResult:
     if request.received_monotonic is None:
         request = replace(request, received_monotonic=time.monotonic())
@@ -47,6 +48,7 @@ def handle_bot_turn(
         allowed_senders=allowed_senders,
         now_fn=now_fn,
         settings=runtime_settings,
+        analysis_runner=analysis_runner,
     )
     return bot_turn_result_from_response_payload(response)
 
@@ -59,6 +61,7 @@ def _run_bot_turn_response(
     allowed_senders: str | None = None,
     now_fn: Callable[[], date] | None = None,
     settings: BotSettings | None = None,
+    analysis_runner: PromptAnalysisRunner | None = None,
 ) -> dict[str, Any]:
     runtime_settings = settings or BotSettings()
     request = _request_with_default_market_scope(request, runtime_settings)
@@ -69,6 +72,7 @@ def _run_bot_turn_response(
         execute_tool_fn=execute_tool_fn,
         allowed_senders=allowed_senders,
         now_fn=now_fn,
+        analysis_runner=analysis_runner,
     )
     recorded_response = response
     recorded_meta = recorded_response.get("meta") if isinstance(recorded_response.get("meta"), dict) else {}
@@ -129,6 +133,14 @@ def _response_route(response: dict[str, Any]) -> str:
     data = response.get("data") if isinstance(response.get("data"), dict) else {}
     decision = data.get("decision") if isinstance(data.get("decision"), dict) else {}
     reason = str(decision.get("reason") or "")
-    if reason in {"analysis_prompt_not_open", "analysis_control", "analysis_help", "analysis_ignored", "analysis_untrusted_origin"}:
+    if reason in {
+        "analysis_prompt",
+        "analysis_prompt_failed",
+        "analysis_prompt_not_open",
+        "analysis_control",
+        "analysis_help",
+        "analysis_ignored",
+        "analysis_untrusted_origin",
+    }:
         return reason
     return "deterministic_control"

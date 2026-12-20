@@ -1,10 +1,9 @@
-"""Phase 1b-1 Mode B single-task production adapter (default-closed, UDS proxy bound, audited cleanup).
+"""Phase 1b-1 Mode B single-task production adapter (default-on, UDS proxy bound, audited cleanup).
 
 Safety boundary:
-- Real production entry stays CLOSED by default (``PRODUCTION_ENTRY_ENABLED_DEFAULT = False``).
-  Calling ``run_single_task`` while ``config.enabled`` is False fails closed with
+- Production entry defaults to ON (``PRODUCTION_ENTRY_ENABLED_DEFAULT = True``) and can be explicitly
+  disabled via ``config.enabled = False`` (or ``OM_ANALYSIS_ENABLED=0``), which fails closed with
   ``PRODUCTION_ENTRY_DISABLED`` before creating directories, sockets, or launching any subprocess.
-- Never wires into existing tick, notification, report, or IM hot paths.
 - Never passes real upstream credentials into the sandbox, staged files, argv, or audit output.
 """
 
@@ -72,7 +71,7 @@ class ProductionTaskRequest:
 
 @dataclass(frozen=True)
 class ProductionAdapterConfig:
-    """Configuration for the Mode B production single-task adapter (default-closed)."""
+    """Configuration for the Mode B production single-task adapter (default-on, opt-out via enabled=False)."""
 
     unit_config: ProductionModeBUnitConfig
     upstream: UpstreamEndpointConfig
@@ -227,6 +226,7 @@ def build_systemctl_start_argv(
     unit_name: str,
     *,
     unit_template: str | None = None,
+    use_sudo: bool = False,
 ) -> tuple[str, ...]:
     """Build fixed systemd invocation argv for starting a single Mode B worker unit."""
     if not isinstance(unit_name, str) or "@" not in unit_name or not unit_name.endswith(".service"):
@@ -245,6 +245,8 @@ def build_systemctl_start_argv(
             raise ProductionAnalysisError("INVALID_UNIT_NAME", f"Unexpected unit name: {unit_name!r}") from exc
         run_id = rest[: -len(".service")]
     validate_trial_run_id(run_id)
+    if use_sudo:
+        return ("sudo", "-n", "/usr/bin/systemctl", "start", "--wait", unit_name)
     return ("systemctl", "start", "--wait", unit_name)
 
 
@@ -252,20 +254,35 @@ def build_systemctl_cleanup_argvs(
     unit_name: str,
     *,
     unit_template: str | None = None,
+    use_sudo: bool = False,
 ) -> tuple[tuple[str, ...], tuple[str, ...]]:
     """Build fixed systemd stop + reset-failed commands for deterministic timeout/error cleanup."""
-    build_systemctl_start_argv(unit_name, unit_template=unit_template)
+    build_systemctl_start_argv(unit_name, unit_template=unit_template, use_sudo=use_sudo)
+    if use_sudo:
+        return (
+            ("sudo", "-n", "/usr/bin/systemctl", "stop", unit_name),
+            ("sudo", "-n", "/usr/bin/systemctl", "reset-failed", unit_name),
+        )
     return (
         ("systemctl", "stop", unit_name),
         ("systemctl", "reset-failed", unit_name),
     )
 
 
+def _should_use_sudo_for_systemctl() -> bool:
+    if sys.platform != "linux":
+        return False
+    if str(os.environ.get("OM_ANALYSIS_NO_SUDO") or "").strip().lower() in {"1", "true", "yes", "on"}:
+        return False
+    geteuid = getattr(os, "geteuid", None)
+    return callable(geteuid) and int(geteuid()) != 0
+
+
 def default_systemd_executor(ctx: SandboxExecutionContext) -> SandboxExecutionResult:
     """Default Linux systemd executor; refuses to execute on non-Linux hosts."""
     if sys.platform != "linux":
         return SandboxExecutionResult(exit_code=None, timed_out=False, error_code="ADAPTER_NON_LINUX_HOST")
-    argv = build_systemctl_start_argv(ctx.unit_name)
+    argv = build_systemctl_start_argv(ctx.unit_name, use_sudo=_should_use_sudo_for_systemctl())
     try:
         completed = subprocess.run(
             list(argv),
@@ -284,7 +301,8 @@ def default_systemd_cleanup(ctx: SandboxExecutionContext) -> None:
     """Stop and reset-failed the systemd unit on Linux hosts."""
     if sys.platform != "linux":
         return
-    for argv in build_systemctl_cleanup_argvs(ctx.unit_name):
+    use_sudo = _should_use_sudo_for_systemctl()
+    for argv in build_systemctl_cleanup_argvs(ctx.unit_name, use_sudo=use_sudo):
         subprocess.run(
             list(argv),
             stdin=subprocess.DEVNULL,
@@ -296,13 +314,17 @@ def default_systemd_cleanup(ctx: SandboxExecutionContext) -> None:
 
 
 def _apply_sandbox_ownership(path: Path, *, uid: int = -1, gid: int = -1) -> None:
-    """Best-effort Linux ownership adjustment for sandbox UID/GID (no-op on non-Linux or unprivileged dev hosts)."""
+    """Best-effort Linux ownership adjustment for sandbox UID/GID (falls back to chgrp for non-root host users)."""
     if sys.platform != "linux" or (uid < 0 and gid < 0):
         return
     try:
         os.chown(str(path), uid, gid)
     except PermissionError:
-        pass
+        if uid >= 0 and gid >= 0:
+            try:
+                os.chown(str(path), -1, gid)
+            except PermissionError:
+                pass
 
 
 def _write_readonly_regular_file(path: Path, data: bytes) -> None:
@@ -480,7 +502,7 @@ class ProductionModeBAdapter:
                 audit=audit,
             )
 
-        # Gate 0: Real production entry stays default-closed unless explicitly enabled.
+        # Gate 0: Fail closed when explicitly disabled (defaults to enabled=True).
         if not self.config.enabled:
             return _make_outcome(ok=False, reason_code="PRODUCTION_ENTRY_DISABLED")
 

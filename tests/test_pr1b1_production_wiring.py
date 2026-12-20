@@ -242,7 +242,7 @@ def test_verified_1b0_baseline_constants_and_codex_argv() -> None:
     assert PRODUCTION_SANDBOX_UID == 999
     assert PRODUCTION_SANDBOX_GID == 988
     assert PRODUCTION_RUNTIME_MAX_SEC == 175
-    assert PRODUCTION_ENTRY_ENABLED_DEFAULT is False
+    assert PRODUCTION_ENTRY_ENABLED_DEFAULT is True
 
     argv = build_production_codex_argv(model_id="deepseek-chat")
     assert argv == (
@@ -1374,19 +1374,29 @@ def test_translate_helpers_edge_cases_and_pathological_input_resilience() -> Non
 # ---------------------------------------------------------------------------
 
 
-def test_production_adapter_is_default_closed(tmp_path: Path) -> None:
+def test_production_adapter_is_default_on_and_explicit_disable_fails_closed(tmp_path: Path) -> None:
     called = {"executor": 0, "cred": 0}
     upstream = UpstreamEndpointConfig(
         provider_protocol="deepseek_chat_completions",
         host="api.deepseek.com",
         path="/v1/chat/completions",
     )
+    default_cfg = ProductionAdapterConfig(
+        unit_config=_sample_unit_config(),
+        upstream=upstream,
+        allowed_models=frozenset({"deepseek-chat"}),
+        jobs_dir=tmp_path / "jobs",
+        proxy_socket_dir=tmp_path / "proxy",
+    )
+    assert default_cfg.enabled is True
+
     cfg = ProductionAdapterConfig(
         unit_config=_sample_unit_config(),
         upstream=upstream,
         allowed_models=frozenset({"deepseek-chat"}),
         jobs_dir=tmp_path / "jobs",
         proxy_socket_dir=tmp_path / "proxy",
+        enabled=False,
     )
     assert cfg.enabled is False
 

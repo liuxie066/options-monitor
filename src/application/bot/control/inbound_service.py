@@ -9,6 +9,12 @@ from typing import Any, Callable
 from src.application.account_config import accounts_from_config
 from src.application.agent_tool_config import load_runtime_config
 from src.application.agent_tool_contracts import AgentToolError, build_error_payload, build_response, mask_path
+from src.application.analysis.live_runtime import (
+    PromptAnalysisOutcome,
+    format_analysis_failure_message,
+    is_analysis_enabled,
+    run_prompt_analysis,
+)
 from src.application.bot.channel_facade import cancel_channel_analysis
 from src.application.bot.config_scope import BotConfigScopeError, resolve_replay_authorization
 from src.application.analysis_routing import (
@@ -41,6 +47,7 @@ from src.application.tool_execution import execute_tool
 
 
 ParseCommandFn = Callable[[str, Callable[[], date] | None], ControlCommand | None]
+PromptAnalysisRunner = Callable[..., PromptAnalysisOutcome]
 _ACCOUNT_SCOPED_COMMANDS = frozenset(
     command
     for intent_name in (
@@ -61,6 +68,8 @@ def handle_bot_request(
     allowed_senders: str | None = None,
     now_fn: Callable[[], date] | None = None,
     parse_command_fn: ParseCommandFn | None = None,
+    analysis_runner: PromptAnalysisRunner | None = None,
+    analysis_enabled: bool | None = None,
 ) -> dict[str, Any]:
     if request.received_monotonic is None:
         request = replace(request, received_monotonic=time.monotonic())
@@ -347,12 +356,22 @@ def handle_bot_request(
                                 code="CHANNEL_NOT_READY",
                                 message="当前分析作用域不可用，本次未执行。",
                             )
-                        response = _analysis_prompt_not_open_response(
-                            normalized_request,
-                            command_id=command_id,
-                            audit_db=store.path,
-                        )
-                        decision = "analysis_prompt_not_open"
+                        if not is_analysis_enabled(explicit=analysis_enabled):
+                            response = _analysis_prompt_not_open_response(
+                                normalized_request,
+                                command_id=command_id,
+                                audit_db=store.path,
+                            )
+                            decision = "analysis_prompt_not_open"
+                        else:
+                            business_started = True
+                            response, decision, error_code = _execute_live_prompt_analysis(
+                                normalized_request,
+                                question=str(prompt_match.question or ""),
+                                command_id=command_id,
+                                audit_db=store.path,
+                                analysis_runner=analysis_runner,
+                            )
                     elif is_private_direct:
                         response = _help_response(
                             normalized_request,
@@ -679,6 +698,97 @@ def _analysis_prompt_not_open_response(
         },
         meta={"audit_db": mask_path(audit_db)},
     )
+
+
+def _analysis_market_and_accounts(request: BotInboundRequest) -> tuple[str, tuple[str, ...]]:
+    market = str(request.config_key or "").strip().upper()
+    accounts: tuple[str, ...] = ()
+    try:
+        _path, cfg = load_runtime_config(
+            config_key=request.config_key,
+            config_path=request.config_path,
+        )
+        accounts = tuple(accounts_from_config(cfg, fallback=()))
+        if market not in {"US", "HK"}:
+            cfg_market = str(cfg.get("market") or "").strip().upper()
+            if cfg_market in {"US", "HK"}:
+                market = cfg_market
+    except (AgentToolError, OSError, ValueError):
+        pass
+    if market not in {"US", "HK"}:
+        auth_scope = str((request.replay_authorization or {}).get("scope") or "").lower()
+        market = "HK" if "hk" in auth_scope and "us" not in auth_scope else "US"
+    return market, accounts
+
+
+def _execute_live_prompt_analysis(
+    request: BotInboundRequest,
+    *,
+    question: str,
+    command_id: str,
+    audit_db: Any,
+    analysis_runner: PromptAnalysisRunner | None,
+) -> tuple[dict[str, Any], str, str | None]:
+    market, real_accounts = _analysis_market_and_accounts(request)
+    runner = analysis_runner or run_prompt_analysis
+    try:
+        outcome = runner(
+            question=question,
+            market=market,
+            real_account_labels=real_accounts,
+        )
+    except Exception:
+        code = "ANALYSIS_RUNNER_EXCEPTION"
+        message = format_analysis_failure_message(code)
+        outcome = PromptAnalysisOutcome(
+            ok=False,
+            status="failed",
+            reason_code=code,
+            response_text=message,
+        )
+
+    if outcome.status == "not_open":
+        return (
+            _analysis_prompt_not_open_response(request, command_id=command_id, audit_db=audit_db),
+            "analysis_prompt_not_open",
+            None,
+        )
+
+    if outcome.ok:
+        response = build_response(
+            tool_name="bot.handle",
+            ok=True,
+            data={
+                "command_id": command_id,
+                "request": request.public_payload(),
+                "decision": {"allowed": True, "reason": "analysis_prompt"},
+                "status": "completed",
+                **({"run_id": outcome.run_id} if outcome.run_id else {}),
+                "response_text": outcome.response_text,
+            },
+            meta={"audit_db": mask_path(audit_db)},
+        )
+        return response, "analysis_prompt", None
+
+    err_code = str(outcome.reason_code or "ANALYSIS_FAILED")
+    err_text = str(outcome.response_text or format_analysis_failure_message(err_code))
+    err = AgentToolError(code=err_code, message=err_text)
+    response = build_response(
+        tool_name="bot.handle",
+        ok=False,
+        data={
+            "command_id": command_id,
+            "request": request.public_payload(),
+            "decision": {"allowed": True, "reason": "analysis_prompt_failed"},
+            "status": "failed",
+            "reason_code": err_code,
+            **({"run_id": outcome.run_id} if outcome.run_id else {}),
+            "response_text": err_text,
+        },
+        error=build_error_payload(err),
+        meta={"audit_db": mask_path(audit_db)},
+    )
+    return response, "analysis_prompt_failed", err_code
 
 
 def _help_response(
@@ -1239,4 +1349,4 @@ def _normalize_request(request: BotInboundRequest) -> BotInboundRequest:
     )
 
 
-__all__ = ["ExecuteToolFn", "ParseCommandFn", "handle_bot_request"]
+__all__ = ["ExecuteToolFn", "ParseCommandFn", "PromptAnalysisRunner", "handle_bot_request"]
