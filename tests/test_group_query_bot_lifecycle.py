@@ -237,3 +237,66 @@ def test_saved_profile_alone_blocks_compensation_and_embedded_restart(tmp_path):
     with pytest.raises(upgrade.ServiceTransitionError, match=deploy.GROUP_QUERY_REVIEW):
         upgrade._restart_services_from_loaded_profile(profile={**profile, "service_provider": "systemd"},
                                                        run_cmd=forbidden, operations=[])
+
+
+def test_finding_09_independent_group_query_units_excluded_from_drift_and_legacy_feishu_cred(
+    tmp_path, monkeypatch
+):
+    # Independent decoupled group-query systemd units + legacy drop-in coexist on host
+    unit_dir = tmp_path / "systemd-units"
+    unit_dir.mkdir()
+    for unit in (BOT_UNIT, API_UNIT):
+        (unit_dir / unit).write_text("[Unit]\nDescription=independent\n")
+    dropin_dir = unit_dir / f"{BOT_UNIT}.d"
+    dropin_dir.mkdir()
+    (dropin_dir / drift.FEISHU_AGENT_CREDENTIAL_DROPIN).write_text("[Service]\n")
+    legacy_dir = tmp_path / "legacy-cred"
+    legacy_dir.mkdir()
+    fake_legacy_unit = legacy_dir / "options-monitor-feishu-agent-credential.service"
+    fake_legacy_unit.write_text("[Unit]\n")
+    monkeypatch.setattr(drift, "LEGACY_FEISHU_AGENT_CREDENTIAL_UNIT_PATH", fake_legacy_unit)
+
+    # _installed_units excludes independent group-query units (matches _installed_managed_files)
+    assert drift._installed_units(
+        provider="systemd",
+        expected_files={},
+        ctx={"systemd_unit_root": unit_dir},
+    ) == []
+
+    # _effective_profile_with_legacy_feishu_credential ignores group-query drop-ins
+    clean_profile = {"service_provider": "systemd", "services": [NORMAL]}
+    effective, notes = drift._effective_profile_with_legacy_feishu_credential(
+        clean_profile,
+        ctx={"provider": "systemd", "systemd_unit_root": unit_dir},
+    )
+    assert "feishu_agent_credential" not in effective
+    assert notes == []
+
+    # Clean OM bundle + coexisting independent group-query units produce zero extra_installed_units
+    om_root = tmp_path / "om"
+    om_root.mkdir()
+    bundle = _render(om_root)
+    profile = _profile(bundle)
+    unit_root = tmp_path / "etc-systemd"
+    unit_root.mkdir()
+    (unit_root / BOT_UNIT).write_text("[Unit]\nDescription=independent bot\n")
+    (unit_root / API_UNIT).write_text("[Unit]\nDescription=independent api\n")
+    for item in bundle["files"]:
+        if item.get("kind") == "systemd_unit":
+            name = item["relative_path"].split("/")[-1]
+            (unit_root / name).write_text(item["content"])
+    expected_units = {
+        item["relative_path"].split("/")[-1]: item
+        for item in bundle["files"]
+        if item.get("kind") == "systemd_unit"
+    }
+    installed = drift._installed_units(
+        provider="systemd",
+        expected_files=expected_units,
+        ctx={"systemd_unit_root": unit_root},
+    )
+    assert BOT_UNIT not in installed
+    assert API_UNIT not in installed
+    assert set(installed) == set(expected_units)
+    assert profile["service_provider"] == "systemd"
+

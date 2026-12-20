@@ -131,7 +131,10 @@ def handle_bot_request(
     except AgentToolError as err:
         sender_error = err
         if time.monotonic() >= normalized_request.received_monotonic + 180:
-            return _error_response(command_id=command_id, request=normalized_request, err=err, audit_db=store.path)
+            return _attach_sensitive_reply_meta(
+                _error_response(command_id=command_id, request=normalized_request, err=err, audit_db=store.path),
+                sensitivity=sensitivity,
+            )
 
     try:
         existing = store.find_by_message(
@@ -140,7 +143,15 @@ def handle_bot_request(
             command_id=command_id,
         )
     except AgentToolError as err:
-        return _error_response(command_id=command_id, request=normalized_request, err=sender_error or err, audit_db=store.path)
+        return _attach_sensitive_reply_meta(
+            _error_response(
+                command_id=command_id,
+                request=normalized_request,
+                err=sender_error or err,
+                audit_db=store.path,
+            ),
+            sensitivity=sensitivity,
+        )
 
     if sender_error is not None:
         response = _attach_sensitive_reply_meta(
@@ -228,7 +239,18 @@ def handle_bot_request(
     try:
         claim = store.claim_message(record)
     except AgentToolError as err:
-        return _error_response(command_id=command_id, request=normalized_request, err=err, audit_db=store.path)
+        response = _error_response(command_id=command_id, request=normalized_request, err=err, audit_db=store.path)
+        is_analysis_control_conflict = (
+            err.code == "PERMISSION_DENIED"
+            and "analysis control" in str(err.message or "").lower()
+        )
+        if is_analysis_control_conflict:
+            effective_sens: SensitivityKind = sensitivity if sensitivity != "none" else "analysis_control"
+            return _attach_sensitive_reply_meta(
+                _suppress_conflict_delivery(response, reason="analysis_control_conflict"),
+                sensitivity=effective_sens,
+            )
+        return _attach_sensitive_reply_meta(response, sensitivity=sensitivity)
     if not claim["claimed"]:
         return _replay_existing(
             store,
