@@ -35,6 +35,7 @@ from src.application.analysis.contracts import (
     GAP_CODES,
     MARKET_CURRENCY,
     SNAPSHOT_SCHEMA_VERSION,
+    canonical_json_bytes,
     canonical_json_sha256,
     decimal_precision,
     finite_decimal,
@@ -68,6 +69,83 @@ MAX_ARTIFACT_BYTES = 64 * 1024 * 1024
 # Production config_review candidate_evidence.json projections routinely exceed 64 MiB
 # (~115-132 MiB); keep run.json and report.json at 64 MiB while giving evidence a 256 MiB ceiling.
 MAX_EVIDENCE_ARTIFACT_BYTES = 256 * 1024 * 1024
+
+# Hard byte budget for the serialized outbound_package so that after live_runtime.py adds its
+# om.analysis.request.v1 envelope & guidance (~1 KiB), /input/request.json stays safely <= 96 KiB
+# (well below ProductionModeBAdapter.max_input_bytes = 128 KiB).
+MAX_ADAPTER_INPUT_TARGET_BYTES = 96 * 1024
+DEFAULT_MAX_OUTBOUND_BYTES = 88 * 1024
+DEFAULT_MAX_REPRESENTATIVE_SAMPLES_PER_SCOPE = 3
+
+_SAMPLE_KIND_PRIORITY: dict[str, int] = {
+    "directional_strike_only": 0,
+    "directional_mixed": 1,
+    "hard_strike": 2,
+    "accepted": 3,
+    "other_reject": 4,
+}
+
+
+@dataclass(frozen=True)
+class _CompactionLevel:
+    level: int
+    max_samples_per_scope: int
+    snapshots_mode: str
+    include_sample_policy: bool
+    include_scope_rates: bool
+
+
+_COMPACTION_LADDER: tuple[_CompactionLevel, ...] = (
+    _CompactionLevel(
+        level=0,
+        max_samples_per_scope=DEFAULT_MAX_REPRESENTATIVE_SAMPLES_PER_SCOPE,
+        snapshots_mode="full",
+        include_sample_policy=True,
+        include_scope_rates=True,
+    ),
+    _CompactionLevel(
+        level=1,
+        max_samples_per_scope=DEFAULT_MAX_REPRESENTATIVE_SAMPLES_PER_SCOPE,
+        snapshots_mode="timeline_rollup",
+        include_sample_policy=True,
+        include_scope_rates=True,
+    ),
+    _CompactionLevel(
+        level=2,
+        max_samples_per_scope=2,
+        snapshots_mode="timeline_rollup",
+        include_sample_policy=True,
+        include_scope_rates=True,
+    ),
+    _CompactionLevel(
+        level=3,
+        max_samples_per_scope=1,
+        snapshots_mode="timeline_rollup",
+        include_sample_policy=True,
+        include_scope_rates=True,
+    ),
+    _CompactionLevel(
+        level=4,
+        max_samples_per_scope=1,
+        snapshots_mode="timeline_rollup",
+        include_sample_policy=False,
+        include_scope_rates=True,
+    ),
+    _CompactionLevel(
+        level=5,
+        max_samples_per_scope=0,
+        snapshots_mode="timeline_rollup",
+        include_sample_policy=False,
+        include_scope_rates=True,
+    ),
+    _CompactionLevel(
+        level=6,
+        max_samples_per_scope=0,
+        snapshots_mode="summary_only",
+        include_sample_policy=False,
+        include_scope_rates=False,
+    ),
+)
 
 _POLICY_KEYS: tuple[str, ...] = (
     "policy_min_strike",
@@ -1071,9 +1149,12 @@ def _build_fact_table(
     symbols: list[dict[str, Any]],
     rejection_stats: dict[str, Any],
 ) -> list[dict[str, Any]]:
-    """Build deterministic model-visible fact table with exact lineage & null exclusion (§3.3)."""
+    """Build deterministic compact model-visible fact table with exact lineage & null exclusion.
+
+    All rows inherit ``snapshot.scope`` (including ``as_of``), avoiding per-row scope duplication
+    while preserving every unique semantic fact and ``depends_on`` lineage reference.
+    """
     currency = MARKET_CURRENCY[scope["market"]]
-    as_of_utc = scope["as_of"]
     facts: list[dict[str, Any]] = []
 
     def _add_fact(
@@ -1091,24 +1172,26 @@ def _build_fact_table(
         depends_on: list[str] | None = None,
     ) -> str:
         fact_id = f"fact_{len(facts) + 1:04d}"
-        facts.append(
-            {
-                "fact_id": fact_id,
-                "scope": dict(scope),
-                "source_version": source_version,
-                "field": field,
-                "symbol": symbol,
-                "side": side,
-                "boundary_path": boundary_path,
-                "observed_at_utc": observed_at_utc,
-                "as_of_utc": as_of_utc,
-                "value": value,
-                "unit": unit,
-                "precision": precision,
-                "semantic_kind": semantic_kind,
-                "depends_on": list(depends_on or ()),
-            }
-        )
+        entry: dict[str, Any] = {
+            "fact_id": fact_id,
+            "source_version": source_version,
+            "field": field,
+            "value": value,
+            "unit": unit,
+            "precision": precision,
+            "semantic_kind": semantic_kind,
+        }
+        if symbol is not None:
+            entry["symbol"] = symbol
+        if side is not None:
+            entry["side"] = side
+        if boundary_path is not None:
+            entry["boundary_path"] = boundary_path
+        if observed_at_utc is not None:
+            entry["observed_at_utc"] = observed_at_utc
+        if depends_on:
+            entry["depends_on"] = list(depends_on)
+        facts.append(entry)
         return fact_id
 
     for s_idx, sym_row in enumerate(symbols):
@@ -1170,19 +1253,6 @@ def _build_fact_table(
             b_path = dist["path"]
             side_name = b_path.split(".", 1)[0]
             boundary_fid = boundary_fact_ids.get(b_path)
-            _add_fact(
-                source_version=SNAPSHOT_SCHEMA_VERSION,
-                field=f"symbols[{s_idx}].distances[{d_idx}].value",
-                symbol=sym,
-                side=side_name,
-                boundary_path=b_path,
-                observed_at_utc=None,
-                value=dist["value"],
-                unit=currency,
-                precision=decimal_precision(dist["value"]),
-                semantic_kind="config_boundary",
-                depends_on=[boundary_fid] if boundary_fid else [],
-            )
             deps = [fid for fid in (price_fact_id, boundary_fid) if fid]
             _add_fact(
                 source_version=SNAPSHOT_SCHEMA_VERSION,
@@ -1266,6 +1336,441 @@ def _build_fact_table(
     return facts
 
 
+def _update_numeric_range(
+    store: dict[str, dict[str, int | float]],
+    key: str,
+    value: int | float,
+) -> None:
+    entry = store.get(key)
+    if entry is None:
+        store[key] = {"min": value, "max": value, "latest": value}
+    else:
+        if value < entry["min"]:
+            entry["min"] = value
+        if value > entry["max"]:
+            entry["max"] = value
+        entry["latest"] = value
+
+
+def _rate_pct(count: int, total: int) -> float:
+    if total <= 0:
+        return 0.0
+    val = round((count / total) * 100.0, 2)
+    return 0.0 if val == 0.0 else val
+
+
+def _classify_sample_kind(*, accepted: bool, projected_reasons: set[str]) -> str:
+    if accepted:
+        return "accepted"
+    has_directional = bool(projected_reasons & DIRECTIONS.keys())
+    if has_directional:
+        if not (projected_reasons - DIRECTIONS.keys()):
+            return "directional_strike_only"
+        return "directional_mixed"
+    if "hard_strike" in projected_reasons:
+        return "hard_strike"
+    return "other_reject"
+
+
+def _select_representative_samples(
+    sample_buckets: Mapping[tuple[str, str, tuple[tuple[str, str | None, int | float | None], ...]], dict[str, Any]],
+    *,
+    max_samples: int,
+    include_policy: bool,
+) -> list[dict[str, Any]]:
+    """Deterministically select bounded near-boundary & diagnostic samples for one (symbol, strategy_mode)."""
+    if max_samples <= 0 or not sample_buckets:
+        return []
+
+    ranked = sorted(
+        sample_buckets.values(),
+        key=lambda item: (
+            _SAMPLE_KIND_PRIORITY[item["sample_kind"]],
+            -int(item["occurrence_count"]),
+            -int(item["_last_snap_idx"]),
+            str(item["contract_ref"]),
+            str(item["candidate_ref"]),
+        ),
+    )
+
+    chosen: list[dict[str, Any]] = []
+    chosen_keys: set[tuple[str, str]] = set()
+    chosen_contracts: set[str] = set()
+
+    # Pass 1: cover distinct diagnostic kinds in priority order (preferring distinct contracts).
+    by_kind: dict[str, list[dict[str, Any]]] = {}
+    for item in ranked:
+        by_kind.setdefault(item["sample_kind"], []).append(item)
+    for kind in sorted(by_kind.keys(), key=lambda k: _SAMPLE_KIND_PRIORITY[k]):
+        if len(chosen) >= max_samples:
+            break
+        candidates = by_kind[kind]
+        pick = next((c for c in candidates if c["contract_ref"] not in chosen_contracts), candidates[0])
+        chosen.append(pick)
+        chosen_keys.add((pick["contract_ref"], pick["candidate_ref"]))
+        chosen_contracts.add(pick["contract_ref"])
+
+    # Pass 2: fill remaining slots preferring unseen contract_refs first.
+    if len(chosen) < max_samples:
+        for item in ranked:
+            if len(chosen) >= max_samples:
+                break
+            ident = (item["contract_ref"], item["candidate_ref"])
+            if ident in chosen_keys or item["contract_ref"] in chosen_contracts:
+                continue
+            chosen.append(item)
+            chosen_keys.add(ident)
+            chosen_contracts.add(item["contract_ref"])
+
+    # Pass 3: fill any remaining slots by strict priority rank.
+    if len(chosen) < max_samples:
+        for item in ranked:
+            if len(chosen) >= max_samples:
+                break
+            ident = (item["contract_ref"], item["candidate_ref"])
+            if ident in chosen_keys:
+                continue
+            chosen.append(item)
+            chosen_keys.add(ident)
+
+    rendered: list[dict[str, Any]] = []
+    for item in chosen:
+        sample: dict[str, Any] = {
+            "sample_kind": item["sample_kind"],
+            "snapshot_ref": item["snapshot_ref"],
+            "candidate_ref": item["candidate_ref"],
+            "contract_ref": item["contract_ref"],
+            "accepted": item["accepted"],
+            "rejects": item["rejects"],
+            "occurrence_count": item["occurrence_count"],
+        }
+        if include_policy and item["policy_boundaries"]:
+            sample["policy_boundaries"] = dict(item["policy_boundaries"])
+        rendered.append(sample)
+    return rendered
+
+
+def _select_snapshots_for_mode(
+    compact_snapshots_full: Sequence[dict[str, Any]],
+    *,
+    snapshots_mode: str,
+) -> list[dict[str, Any]]:
+    if snapshots_mode == "full":
+        return list(compact_snapshots_full)
+    if snapshots_mode == "summary_only":
+        return []
+    if not compact_snapshots_full:
+        return []
+    # timeline_rollup: always keep earliest, latest, and every partial / non-v1 snapshot.
+    last_idx = len(compact_snapshots_full) - 1
+    kept: list[dict[str, Any]] = []
+    for idx, snap in enumerate(compact_snapshots_full):
+        is_endpoint = idx == 0 or idx == last_idx
+        is_anomalous = (
+            snap["universe"]["status"] != "complete"
+            or snap["strike_boundary_reason_codes_version"] != 1
+        )
+        if is_endpoint or is_anomalous:
+            kept.append(snap)
+    return kept
+
+
+def _aggregate_retained_snapshots(
+    *,
+    retained_snapshots: Sequence[dict[str, Any]],
+    market: str,
+    projected_thresholds_by_decision: Mapping[tuple[str, str, str, str], list[int | float | None]],
+    gaps: set[str],
+) -> tuple[list[dict[str, Any]], dict[str, Any], dict[tuple[str, str], dict[str, Any]]]:
+    """Host-side single-pass aggregation over all validated decisions; never inlines raw decision arrays."""
+    sorted_snapshots = sorted(
+        retained_snapshots,
+        key=lambda item: (item["sealed_at_utc"], item["run_id"], item["content_sha256"]),
+    )
+    contract_ref_map: dict[tuple[str, str, str, str], str] = {}
+    compact_snapshots_full: list[dict[str, Any]] = []
+    scope_accumulators: dict[tuple[str, str], dict[str, Any]] = {}
+
+    def _get_scope_acc(sym: str, mode: str) -> dict[str, Any]:
+        key = (sym, mode)
+        acc = scope_accumulators.get(key)
+        if acc is None:
+            acc = {
+                "symbol": sym,
+                "strategy_mode": mode,
+                "snapshot_refs": set(),
+                "partial_snapshot_refs": set(),
+                "decision_count": 0,
+                "accepted_count": 0,
+                "rejected_count": 0,
+                "directional_rejected_count": 0,
+                "strike_only_rejected_count": 0,
+                "unique_contract_refs": set(),
+                "reason_counts": {},
+                "stage_counts": {},
+                "policy_boundaries": {},
+                "reject_thresholds": {},
+                "sample_buckets": {},
+            }
+            scope_accumulators[key] = acc
+        return acc
+
+    complete_snapshots = 0
+    partial_snapshots = 0
+    reason_version_counts: dict[str, int] = {}
+    total_decisions = 0
+    total_accepted = 0
+    total_rejected = 0
+    total_directional_rejected = 0
+
+    for snap_idx, snap in enumerate(sorted_snapshots, start=1):
+        snapshot_ref = f"snap_{snap_idx:03d}"
+        reason_ver = snap["strike_boundary_reason_codes_version"]
+        if reason_ver is None:
+            gaps.add("direction_capability_unavailable")
+        ver_key = "null" if reason_ver is None else str(reason_ver)
+        reason_version_counts[ver_key] = reason_version_counts.get(ver_key, 0) + 1
+
+        if snap["universe"]["status"] == "partial":
+            gaps.add("partial_universe")
+            partial_snapshots += 1
+        else:
+            complete_snapshots += 1
+
+        sorted_affected = [
+            {"symbol": sym, "strategy_mode": mode}
+            for sym, mode in sorted(
+                {(item["symbol"], item["strategy_mode"]) for item in snap["universe"]["affected_scopes"]}
+            )
+        ]
+        declared_scope_pairs = sorted({(pair[0], pair[1]) for pair in snap["scope_keys"]})
+        for sym, mode in declared_scope_pairs:
+            _get_scope_acc(sym, mode)["snapshot_refs"].add(snapshot_ref)
+        for item in sorted_affected:
+            acc = _get_scope_acc(item["symbol"], item["strategy_mode"])
+            acc["snapshot_refs"].add(snapshot_ref)
+            acc["partial_snapshot_refs"].add(snapshot_ref)
+
+        sorted_decisions = sorted(
+            snap["candidate_decisions"],
+            key=lambda row: (row["symbol"], row["strategy_mode"], row["contract_symbol"], row["candidate_id"]),
+        )
+        snap_accepted = 0
+        snap_rejected = 0
+        snap_directional = 0
+        snap_scopes_seen: set[tuple[str, str]] = set(declared_scope_pairs)
+
+        for cand_idx, row in enumerate(sorted_decisions, start=1):
+            sym = row["symbol"]
+            mode = row["strategy_mode"]
+            snap_scopes_seen.add((sym, mode))
+            acc = _get_scope_acc(sym, mode)
+            acc["snapshot_refs"].add(snapshot_ref)
+
+            contract_key = (market, sym, mode, row["contract_symbol"])
+            contract_ref = contract_ref_map.get(contract_key)
+            if contract_ref is None:
+                contract_ref = f"ctr_{len(contract_ref_map) + 1:04d}"
+                contract_ref_map[contract_key] = contract_ref
+            acc["unique_contract_refs"].add(contract_ref)
+
+            non_null_policy: dict[str, int | float] = {}
+            for pkey in _POLICY_KEYS:
+                pval = row["normalized_input"].get(pkey)
+                if pval is not None:
+                    non_null_policy[pkey] = pval
+                    _update_numeric_range(acc["policy_boundaries"], pkey, pval)
+
+            decision_thresholds = projected_thresholds_by_decision[
+                (snap["run_id"], snap["account"], snap["market"], row["candidate_id"])
+            ]
+            projected_rejects: list[dict[str, Any]] = []
+            projected_reason_set: set[str] = set()
+            projected_stage_set: set[str] = set()
+            reject_sig_items: list[tuple[str, str | None, int | float | None]] = []
+
+            for reject, projected_threshold in zip(
+                row["opening_decision"]["rejects"], decision_thresholds, strict=True
+            ):
+                raw_reason = reject["reason"]
+                if raw_reason in DIRECTIONS or raw_reason == "hard_strike":
+                    proj_reason = raw_reason
+                else:
+                    proj_reason = "other"
+                    if raw_reason not in KNOWN_REJECT_REASONS:
+                        gaps.add("unknown_reject_reason")
+                raw_stage = reject["stage"]
+                proj_stage = raw_stage if raw_stage in KNOWN_STAGE_CODES else None
+                projected_rejects.append(
+                    {
+                        "reason": proj_reason,
+                        "stage": proj_stage,
+                        "threshold": projected_threshold,
+                    }
+                )
+                projected_reason_set.add(proj_reason)
+                projected_stage_set.add(proj_stage if proj_stage is not None else "unspecified")
+                reject_sig_items.append((proj_reason, proj_stage, projected_threshold))
+                if projected_threshold is not None:
+                    _update_numeric_range(acc["reject_thresholds"], proj_reason, projected_threshold)
+
+            accepted = bool(row["opening_decision"]["accepted"])
+            acc["decision_count"] += 1
+            total_decisions += 1
+            if accepted:
+                acc["accepted_count"] += 1
+                snap_accepted += 1
+                total_accepted += 1
+            else:
+                acc["rejected_count"] += 1
+                snap_rejected += 1
+                total_rejected += 1
+
+            if projected_reason_set & DIRECTIONS.keys():
+                acc["directional_rejected_count"] += 1
+                snap_directional += 1
+                total_directional_rejected += 1
+                if not (projected_reason_set - DIRECTIONS.keys()):
+                    acc["strike_only_rejected_count"] += 1
+
+            for r_code in projected_reason_set:
+                acc["reason_counts"][r_code] = acc["reason_counts"].get(r_code, 0) + 1
+            for s_code in projected_stage_set:
+                acc["stage_counts"][s_code] = acc["stage_counts"].get(s_code, 0) + 1
+
+            sample_kind = _classify_sample_kind(accepted=accepted, projected_reasons=projected_reason_set)
+            bucket_key = (contract_ref, sample_kind, tuple(reject_sig_items))
+            candidate_ref = f"{snapshot_ref}:cand_{cand_idx:04d}"
+            bucket = acc["sample_buckets"].get(bucket_key)
+            if bucket is None:
+                acc["sample_buckets"][bucket_key] = {
+                    "sample_kind": sample_kind,
+                    "snapshot_ref": snapshot_ref,
+                    "candidate_ref": candidate_ref,
+                    "contract_ref": contract_ref,
+                    "accepted": accepted,
+                    "rejects": projected_rejects,
+                    "policy_boundaries": non_null_policy,
+                    "occurrence_count": 1,
+                    "_last_snap_idx": snap_idx,
+                }
+            else:
+                bucket["occurrence_count"] += 1
+                bucket["snapshot_ref"] = snapshot_ref
+                bucket["candidate_ref"] = candidate_ref
+                bucket["rejects"] = projected_rejects
+                bucket["policy_boundaries"] = non_null_policy
+                bucket["_last_snap_idx"] = snap_idx
+
+        compact_snapshots_full.append(
+            {
+                "snapshot_ref": snapshot_ref,
+                "sealed_at_utc": snap["sealed_at_utc"],
+                "scan_mode": "standard",
+                "strike_boundary_reason_codes_version": reason_ver,
+                "universe": {
+                    "status": snap["universe"]["status"],
+                    "affected_scopes": sorted_affected,
+                },
+                "scope_count": len(snap_scopes_seen),
+                "decision_count": len(sorted_decisions),
+                "accepted_count": snap_accepted,
+                "rejected_count": snap_rejected,
+                "directional_rejected_count": snap_directional,
+            }
+        )
+
+    snapshot_timeline = {
+        "total_snapshots": len(compact_snapshots_full),
+        "complete_snapshots": complete_snapshots,
+        "partial_snapshots": partial_snapshots,
+        "reason_code_version_counts": {k: reason_version_counts[k] for k in sorted(reason_version_counts)},
+        "earliest_sealed_at_utc": compact_snapshots_full[0]["sealed_at_utc"] if compact_snapshots_full else None,
+        "latest_sealed_at_utc": compact_snapshots_full[-1]["sealed_at_utc"] if compact_snapshots_full else None,
+        "total_decisions": total_decisions,
+        "total_accepted": total_accepted,
+        "total_rejected": total_rejected,
+        "total_directional_rejected": total_directional_rejected,
+    }
+    return compact_snapshots_full, snapshot_timeline, scope_accumulators
+
+
+def _render_candidate_summary(
+    scope_accumulators: Mapping[tuple[str, str], dict[str, Any]],
+    *,
+    rung: _CompactionLevel,
+    total_snapshots_full: int,
+    selected_snapshots_count: int,
+    max_outbound_bytes: int,
+) -> dict[str, Any]:
+    scope_summaries: list[dict[str, Any]] = []
+    total_decisions_summarized = 0
+    total_unique_patterns = 0
+    total_samples_kept = 0
+
+    for scope_key in sorted(scope_accumulators.keys()):
+        acc = scope_accumulators[scope_key]
+        dec_count = int(acc["decision_count"])
+        acc_count = int(acc["accepted_count"])
+        rej_count = int(acc["rejected_count"])
+        total_decisions_summarized += dec_count
+        total_unique_patterns += len(acc["sample_buckets"])
+
+        sorted_reasons = {k: acc["reason_counts"][k] for k in sorted(acc["reason_counts"])}
+        sorted_stages = {k: acc["stage_counts"][k] for k in sorted(acc["stage_counts"])}
+        sorted_policy = {k: dict(acc["policy_boundaries"][k]) for k in sorted(acc["policy_boundaries"])}
+        sorted_thresholds = {k: dict(acc["reject_thresholds"][k]) for k in sorted(acc["reject_thresholds"])}
+        samples = _select_representative_samples(
+            acc["sample_buckets"],
+            max_samples=rung.max_samples_per_scope,
+            include_policy=rung.include_sample_policy,
+        )
+        total_samples_kept += len(samples)
+
+        scope_entry: dict[str, Any] = {
+            "symbol": acc["symbol"],
+            "strategy_mode": acc["strategy_mode"],
+            "snapshot_count": len(acc["snapshot_refs"]),
+            "partial_snapshot_count": len(acc["partial_snapshot_refs"]),
+            "decision_count": dec_count,
+            "accepted_count": acc_count,
+            "rejected_count": rej_count,
+            "accepted_rate_pct": _rate_pct(acc_count, dec_count),
+            "rejected_rate_pct": _rate_pct(rej_count, dec_count),
+            "unique_contracts": len(acc["unique_contract_refs"]),
+            "directional_rejected_count": int(acc["directional_rejected_count"]),
+            "strike_only_rejected_count": int(acc["strike_only_rejected_count"]),
+            "reason_counts": sorted_reasons,
+            "stage_counts": sorted_stages,
+            "policy_boundaries": sorted_policy,
+            "reject_thresholds": sorted_thresholds,
+            "representative_samples": samples,
+        }
+        if rung.include_scope_rates:
+            scope_entry["reason_rates_pct"] = {k: _rate_pct(v, dec_count) for k, v in sorted_reasons.items()}
+            scope_entry["stage_rates_pct"] = {k: _rate_pct(v, dec_count) for k, v in sorted_stages.items()}
+        scope_summaries.append(scope_entry)
+
+    return {
+        "aggregation_mode": "compact_host_aggregated",
+        "scope_summaries": scope_summaries,
+        "compaction": {
+            "compacted": bool(rung.level > 0),
+            "level": rung.level,
+            "target_max_outbound_bytes": max_outbound_bytes,
+            "max_samples_per_scope": rung.max_samples_per_scope,
+            "samples_truncated": bool(total_unique_patterns > total_samples_kept),
+            "snapshots_mode": rung.snapshots_mode,
+            "snapshots_omitted_count": max(0, total_snapshots_full - selected_snapshots_count),
+            "include_sample_policy": rung.include_sample_policy,
+            "include_scope_rates": rung.include_scope_rates,
+            "total_candidate_decisions_summarized": total_decisions_summarized,
+            "total_unique_sample_patterns": total_unique_patterns,
+            "total_samples_kept": total_samples_kept,
+        },
+    }
+
+
 def export_weekly_analysis_snapshot(
     *,
     runtime_root: str | Path,
@@ -1276,14 +1781,17 @@ def export_weekly_analysis_snapshot(
     authorized_symbols: Iterable[str] | None = None,
     known_other_accounts: Iterable[str] = (),
     require_delivered: bool = False,
+    max_outbound_bytes: int = DEFAULT_MAX_OUTBOUND_BYTES,
 ) -> WeeklyAnalysisExport:
-    """Trusted single-account weekly exporter: dual-JSON validation, error scoping, distances & fact table."""
+    """Trusted single-account weekly exporter: dual-JSON validation, host-side aggregation, distances & fact table."""
     if market not in ALLOWED_MARKETS:
         raise AnalysisExportError("INVALID_MARKET", "market must be HK or US")
     if account_alias not in ALLOWED_ACCOUNT_ALIASES:
         raise AnalysisExportError("INVALID_ACCOUNT_ALIAS", f"unsupported account_alias: {account_alias!r}")
     if not is_valid_account_label(real_account):
         raise AnalysisExportError("INVALID_ACCOUNT_LABEL", f"invalid real_account: {real_account!r}")
+    if isinstance(max_outbound_bytes, bool) or not isinstance(max_outbound_bytes, int) or max_outbound_bytes <= 0:
+        raise AnalysisExportError("INVALID_MAX_OUTBOUND_BYTES", "max_outbound_bytes must be a positive integer")
     if isinstance(known_other_accounts, (str, bytes)):
         raise AnalysisExportError("INVALID_OTHER_ACCOUNTS", "known_other_accounts must be a collection of labels")
     other_accounts: set[str] = set()
@@ -1461,95 +1969,16 @@ def export_weekly_analysis_snapshot(
         gaps=gaps,
     )
 
-    # 7. Project snapshots with deterministic task-local opaque refs & projected reason/stage enums (§3.3).
-    sorted_snapshots = sorted(
-        retained_snapshots,
-        key=lambda item: (item["sealed_at_utc"], item["run_id"], item["content_sha256"]),
+    # 7. Aggregate all validated candidate decisions host-side into compact scope summaries,
+    #    bounded representative samples, and compact snapshot metadata (never inline raw decision arrays).
+    compact_snapshots_full, snapshot_timeline, scope_accumulators = _aggregate_retained_snapshots(
+        retained_snapshots=retained_snapshots,
+        market=market,
+        projected_thresholds_by_decision=projected_thresholds_by_decision,
+        gaps=gaps,
     )
-    contract_ref_map: dict[tuple[str, str, str, str], str] = {}
-    projected_snapshots: list[dict[str, Any]] = []
 
-    for snap_idx, snap in enumerate(sorted_snapshots, start=1):
-        snapshot_ref = f"snap_{snap_idx:03d}"
-        if snap["strike_boundary_reason_codes_version"] is None:
-            gaps.add("direction_capability_unavailable")
-        if snap["universe"]["status"] == "partial":
-            gaps.add("partial_universe")
-
-        sorted_affected = [
-            {"symbol": sym, "strategy_mode": mode}
-            for sym, mode in sorted({(item["symbol"], item["strategy_mode"]) for item in snap["universe"]["affected_scopes"]})
-        ]
-        sorted_scope_keys = [
-            {"symbol": sym, "strategy_mode": mode}
-            for sym, mode in sorted({(pair[0], pair[1]) for pair in snap["scope_keys"]})
-        ]
-
-        sorted_decisions = sorted(
-            snap["candidate_decisions"],
-            key=lambda row: (row["symbol"], row["strategy_mode"], row["contract_symbol"], row["candidate_id"]),
-        )
-        projected_decisions: list[dict[str, Any]] = []
-        for cand_idx, row in enumerate(sorted_decisions, start=1):
-            contract_key = (market, row["symbol"], row["strategy_mode"], row["contract_symbol"])
-            contract_ref = contract_ref_map.get(contract_key)
-            if contract_ref is None:
-                contract_ref = f"ctr_{len(contract_ref_map) + 1:04d}"
-                contract_ref_map[contract_key] = contract_ref
-
-            policy = {pkey: row["normalized_input"].get(pkey, None) for pkey in _POLICY_KEYS}
-            decision_thresholds = projected_thresholds_by_decision[
-                (snap["run_id"], snap["account"], snap["market"], row["candidate_id"])
-            ]
-            projected_rejects: list[dict[str, Any]] = []
-            for reject, projected_threshold in zip(row["opening_decision"]["rejects"], decision_thresholds, strict=True):
-                raw_reason = reject["reason"]
-                if raw_reason in DIRECTIONS or raw_reason == "hard_strike":
-                    proj_reason = raw_reason
-                else:
-                    proj_reason = "other"
-                    if raw_reason not in KNOWN_REJECT_REASONS:
-                        gaps.add("unknown_reject_reason")
-                raw_stage = reject["stage"]
-                proj_stage = raw_stage if raw_stage in KNOWN_STAGE_CODES else None
-                projected_rejects.append(
-                    {
-                        "reason": proj_reason,
-                        "stage": proj_stage,
-                        "threshold": projected_threshold,
-                    }
-                )
-
-            projected_decisions.append(
-                {
-                    "candidate_ref": f"{snapshot_ref}:cand_{cand_idx:04d}",
-                    "symbol": row["symbol"],
-                    "strategy_mode": row["strategy_mode"],
-                    "contract_ref": contract_ref,
-                    "normalized_input": policy,
-                    "opening_decision": {
-                        "accepted": row["opening_decision"]["accepted"],
-                        "rejects": projected_rejects,
-                    },
-                }
-            )
-
-        projected_snapshots.append(
-            {
-                "snapshot_ref": snapshot_ref,
-                "sealed_at_utc": snap["sealed_at_utc"],
-                "scan_mode": "standard",
-                "strike_boundary_reason_codes_version": snap["strike_boundary_reason_codes_version"],
-                "universe": {
-                    "status": snap["universe"]["status"],
-                    "affected_scopes": sorted_affected,
-                },
-                "scope_keys": sorted_scope_keys,
-                "candidate_decisions": projected_decisions,
-            }
-        )
-
-    # 8. Assemble closed Weekly snapshot & fact table from scratch.
+    # 8. Assemble closed Weekly snapshot & fact table under deterministic hard byte budget.
     scope = {
         "account_alias": account_alias,
         "market": market,
@@ -1571,33 +2000,65 @@ def export_weekly_analysis_snapshot(
     if not set(sorted_gaps).issubset(GAP_CODES):
         raise AnalysisExportError("INVALID_GAP_CODE", "unexpected gap code emitted")
 
-    weekly_snapshot = {
-        "kind": "weekly",
-        "scope": scope,
-        "report_version": CONFIG_REVIEW_SCHEMA_VERSION,
-        "evidence_version": EVIDENCE_SCHEMA,
-        "generated_at_utc": generated_at_iso,
-        "exported_at_utc": exported_at_iso,
-        "period": period,
-        "rules": dict(RULES),
-        "symbols": projected_symbols,
-        "snapshots": projected_snapshots,
-        "rejection_stats": rejection_stats,
-        "gaps": sorted_gaps,
-    }
-
     facts = _build_fact_table(
         scope=scope,
         symbols=projected_symbols,
         rejection_stats=rejection_stats,
     )
 
-    outbound_package = {
-        "schema_version": EXPORT_BUNDLE_SCHEMA_VERSION,
-        "fact_table_version": FACT_TABLE_SCHEMA_VERSION,
-        "snapshot": weekly_snapshot,
-        "facts": facts,
-    }
+    weekly_snapshot: dict[str, Any] | None = None
+    outbound_package: dict[str, Any] | None = None
+    final_outbound_bytes = 0
+    for rung in _COMPACTION_LADDER:
+        selected_snapshots = _select_snapshots_for_mode(
+            compact_snapshots_full,
+            snapshots_mode=rung.snapshots_mode,
+        )
+        candidate_summary = _render_candidate_summary(
+            scope_accumulators,
+            rung=rung,
+            total_snapshots_full=len(compact_snapshots_full),
+            selected_snapshots_count=len(selected_snapshots),
+            max_outbound_bytes=max_outbound_bytes,
+        )
+        candidate_snapshot = {
+            "kind": "weekly",
+            "scope": scope,
+            "report_version": CONFIG_REVIEW_SCHEMA_VERSION,
+            "evidence_version": EVIDENCE_SCHEMA,
+            "generated_at_utc": generated_at_iso,
+            "exported_at_utc": exported_at_iso,
+            "period": period,
+            "rules": dict(RULES),
+            "symbols": projected_symbols,
+            "snapshot_timeline": snapshot_timeline,
+            "snapshots": selected_snapshots,
+            "candidate_summary": candidate_summary,
+            "rejection_stats": rejection_stats,
+            "gaps": sorted_gaps,
+        }
+        candidate_outbound = {
+            "schema_version": EXPORT_BUNDLE_SCHEMA_VERSION,
+            "fact_table_version": FACT_TABLE_SCHEMA_VERSION,
+            "snapshot": candidate_snapshot,
+            "facts": facts,
+        }
+        final_outbound_bytes = len(canonical_json_bytes(candidate_outbound))
+        if final_outbound_bytes <= max_outbound_bytes:
+            weekly_snapshot = candidate_snapshot
+            outbound_package = candidate_outbound
+            break
+
+    if weekly_snapshot is None or outbound_package is None:
+        raise AnalysisExportError(
+            "OUTBOUND_PACKAGE_TOO_LARGE",
+            f"compacted outbound_package ({final_outbound_bytes} bytes) exceeds budget ({max_outbound_bytes} bytes)",
+            details={
+                "actual_bytes": final_outbound_bytes,
+                "max_outbound_bytes": max_outbound_bytes,
+                "symbol_count": len(projected_symbols),
+            },
+        )
 
     snapshot_sha256 = canonical_json_sha256({"snapshot": weekly_snapshot, "facts": facts})
 
@@ -1628,8 +2089,11 @@ def export_weekly_analysis_snapshot(
 
 __all__ = [
     "ALLOWED_PROJECTED_REASONS",
+    "DEFAULT_MAX_OUTBOUND_BYTES",
+    "DEFAULT_MAX_REPRESENTATIVE_SAMPLES_PER_SCOPE",
     "KNOWN_REJECT_REASONS",
     "KNOWN_STAGE_CODES",
+    "MAX_ADAPTER_INPUT_TARGET_BYTES",
     "MAX_ARTIFACT_BYTES",
     "MAX_EVIDENCE_ARTIFACT_BYTES",
     "WeeklyAnalysisExport",

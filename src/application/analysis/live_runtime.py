@@ -42,7 +42,7 @@ from src.application.analysis.production_baseline import (
     SandboxResourceLimits,
 )
 from src.application.analysis.uds_auth_proxy import UpstreamEndpointConfig
-from src.application.analysis.weekly_export import export_weekly_analysis_snapshot
+from src.application.analysis.weekly_export import WeeklyAnalysisExport, export_weekly_analysis_snapshot
 from src.application.analysis_routing import PROMPT_NOT_OPEN_TEXT
 from src.application.reports.store import get_run, list_runs
 from src.application.secret_store.contracts import SecretBackendUnavailable
@@ -61,6 +61,16 @@ ANALYSIS_ENABLED_ENV = "OM_ANALYSIS_ENABLED"
 DEFAULT_ANALYSIS_MODEL = "deepseek-chat"
 DEFAULT_DEEPSEEK_HOST = "api.deepseek.com"
 DEFAULT_DEEPSEEK_PATH = "/v1/chat/completions"
+WEEKLY_ANALYSIS_GUIDANCE = (
+    "Weekly input is host-validated and compactly aggregated. "
+    "Base quantitative findings on outbound_package.snapshot.rejection_stats, "
+    "candidate_summary.scope_summaries (per symbol and strategy_mode counts, rates, "
+    "policy_boundaries, and reject_thresholds), symbols, and facts. "
+    "Treat representative_samples as bounded diagnostic examples (check occurrence_count "
+    "and candidate_summary.compaction), not an exhaustive contract list. "
+    "Use snapshot_timeline, snapshots, rejection_stats.coverage, and gaps for completeness. "
+    "Preserve run_id, kind, scope, and snapshot_sha256 exactly as provided in /input/runtime.json."
+)
 
 _ACCOUNT_ALIAS_ORDER: tuple[str, ...] = ("account_a", "account_b")
 _FALSE_VALUES = frozenset({"0", "false", "no", "off", "disabled"})
@@ -276,6 +286,37 @@ def build_prompt_analysis_request(
         kind="instant",
         scope=scope,
         snapshot_sha256=snapshot_sha256,
+        input_payload=input_payload,
+        model_id=selected_model,
+        real_account_labels=tuple(str(item) for item in real_account_labels if str(item).strip()),
+    )
+
+
+def build_weekly_analysis_request(
+    *,
+    exported: WeeklyAnalysisExport,
+    model_id: str | None = None,
+    run_id: str | None = None,
+    real_account_labels: Sequence[str] = (),
+) -> ProductionTaskRequest:
+    """Wrap a host-aggregated WeeklyAnalysisExport into a standard om.analysis.request.v1 task request."""
+    task_run_id = run_id or secrets.token_hex(16)
+    scope = dict(exported.snapshot["scope"])
+    input_payload = {
+        "schema_version": ANALYSIS_REQUEST_SCHEMA_VERSION,
+        "run_id": task_run_id,
+        "kind": "weekly",
+        "scope": scope,
+        "snapshot_sha256": exported.snapshot_sha256,
+        "analysis_guidance": WEEKLY_ANALYSIS_GUIDANCE,
+        "outbound_package": exported.outbound_package,
+    }
+    selected_model = str(model_id or default_analysis_model()).strip() or DEFAULT_ANALYSIS_MODEL
+    return ProductionTaskRequest(
+        run_id=task_run_id,
+        kind="weekly",
+        scope=scope,
+        snapshot_sha256=exported.snapshot_sha256,
         input_payload=input_payload,
         model_id=selected_model,
         real_account_labels=tuple(str(item) for item in real_account_labels if str(item).strip()),
@@ -732,24 +773,12 @@ def run_weekly_analysis(
                 )
                 continue
 
-            task_run_id = secrets.token_hex(16)
-            input_payload = {
-                "schema_version": ANALYSIS_REQUEST_SCHEMA_VERSION,
-                "run_id": task_run_id,
-                "kind": "weekly",
-                "scope": exported.snapshot["scope"],
-                "snapshot_sha256": exported.snapshot_sha256,
-                "outbound_package": exported.outbound_package,
-            }
-            req = ProductionTaskRequest(
-                run_id=task_run_id,
-                kind="weekly",
-                scope=exported.snapshot["scope"],
-                snapshot_sha256=exported.snapshot_sha256,
-                input_payload=input_payload,
+            req = build_weekly_analysis_request(
+                exported=exported,
                 model_id=effective_model,
                 real_account_labels=forbidden_account_labels,
             )
+            task_run_id = req.run_id
             outcome = live_adapter.run_single_task(req)
             if outcome.ok and isinstance(outcome.result_payload, dict):
                 items.append(
@@ -829,8 +858,10 @@ __all__ = [
     "DEFAULT_DEEPSEEK_HOST",
     "DEFAULT_DEEPSEEK_PATH",
     "PromptAnalysisOutcome",
+    "WEEKLY_ANALYSIS_GUIDANCE",
     "build_default_production_adapter",
     "build_prompt_analysis_request",
+    "build_weekly_analysis_request",
     "default_analysis_model",
     "format_analysis_failure_message",
     "is_analysis_enabled",
