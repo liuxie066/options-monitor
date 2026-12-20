@@ -10,7 +10,7 @@ from src.application.bot.host_store import BotHostStore
 
 
 def add_bot_commands(subparsers: Any) -> argparse.ArgumentParser:
-    bot = subparsers.add_parser("bot", help="Bot control, durable inspection, and migration commands")
+    bot = subparsers.add_parser("bot", help="Bot control and durable inspection commands")
     bot_sub = bot.add_subparsers(dest="bot_command", required=True)
     from src.interfaces.cli.bot_control_ops import register_bot_control_subcommands
     from src.interfaces.cli.feature_ops import add_feature_configure_parser
@@ -90,13 +90,6 @@ def add_bot_commands(subparsers: Any) -> argparse.ArgumentParser:
     replies = bot_sub.add_parser("replies", help="list durable Bot reply outbox entries")
     replies.add_argument("--host-db", required=True)
     replies.add_argument("--limit", type=int, default=50)
-    migrate = bot_sub.add_parser("migrate", help="inspect or apply one-time Bot migration while all writers are stopped")
-    migrate.add_argument("--host-db", required=True)
-    migrate.add_argument("--config", action="append", default=[])
-    mode = migrate.add_mutually_exclusive_group(required=True)
-    mode.add_argument("--dry-run", action="store_true")
-    mode.add_argument("--apply", action="store_true")
-    migrate.add_argument("--writers-stopped", action="store_true")
     return bot
 
 
@@ -107,9 +100,6 @@ def handle_bot_command(args: argparse.Namespace) -> dict[str, Any] | int:
     if args.bot_command == "configure":
         from src.interfaces.cli.feature_ops import run_feature_configure
         return run_feature_configure(args)
-    if args.bot_command == "migrate":
-        from src.application.bot.migration import migrate_bot
-        return migrate_bot(host_db=args.host_db, config_paths=args.config, apply=args.apply, writers_stopped=args.writers_stopped)
     if args.bot_command == "run":
         request_id = new_id("req")
         return to_payload(

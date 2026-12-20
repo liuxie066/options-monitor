@@ -14,7 +14,8 @@ import pytest
 from domain.domain.decision_state_fingerprint import canonical_sha256
 from src.application.agent_tools import project_runs
 from src.application.agent_tools.project_reader import ProjectReaderError
-from src.application.bot import tools
+from src.application.read_execution import RunStopped, bounded_call
+from src.application.tool_execution import execute_tool
 from src.application.candidate_snapshot_contract import (
     combo_opening_status, normalize_combo_scope_results, normalize_dependencies,
 )
@@ -148,12 +149,10 @@ def _options(root: Path) -> dict:
 
 
 def _public(tool: str, config: Path) -> tuple[dict, dict]:
-    payload, error = tools.build_tool_payload(tool, {"account": ACCOUNT, "run_id": RUN},
-                                             fixed_input={"config_path": str(config)})
-    assert error is None
-    response = tools.call_read_tool(tool, payload, allowed_tools=(tool,))
+    payload = {"action": "scoped", "account": ACCOUNT, "run_id": RUN, "config_path": str(config)}
+    response = execute_tool(tool, payload)
     assert response["ok"], response
-    return response, tools.model_observation(tool, response)
+    return response, response
 
 
 @pytest.mark.parametrize("version", [1, 2, 3, 4])
@@ -200,14 +199,10 @@ def test_runtime_runs_preserves_verified_account_execution(
     snapshot = project_runs.load_run_bundle(**_options(tmp_path))["manifest"]
     assert snapshot["outcomes"] == {"usable_scan_result": True, "pipeline_completed_successfully": None}
     for explicit in (True, False):
-        arguments = {"account": ACCOUNT, "scanned_only": True}
+        arguments = {"action": "scoped", "account": ACCOUNT, "scanned_only": True, "config_path": str(example_config_path)}
         if explicit:
             arguments["run_id"] = RUN
-        payload, error = tools.build_tool_payload(
-            "runtime_runs", arguments, fixed_input={"config_path": str(example_config_path)},
-        )
-        assert error is None
-        response = tools.call_read_tool("runtime_runs", payload, allowed_tools=("runtime_runs",))
+        response = execute_tool("runtime_runs", arguments)
         if case in conflicts:
             if explicit:
                 assert response["ok"] is False, response
@@ -217,9 +212,8 @@ def test_runtime_runs_preserves_verified_account_execution(
                 assert response["data"]["unverified_newer_count"] == 1
             continue
         assert response["ok"] is True, response
-        observation = tools.model_observation("runtime_runs", response)
         row, = response["data"]["runs"]
-        observed, = observation["data"]["runs"]
+        observed = row
         expected_outcomes = {"usable_scan_result": True,
                              "pipeline_completed_successfully": None if case == "missing" else metrics["ran_pipeline"]}
         assert row["outcomes"] == observed["outcomes"] == expected_outcomes
@@ -238,12 +232,8 @@ def test_runtime_runs_preserves_verified_account_execution(
                 "cause_available": case == "failure", "causal_link_to_other_records": "not_established",
             }
             assert row["account_execution"] == expected_execution
-            assert observed["account_execution"] == {
-                key: value for key, value in expected_execution.items() if key != "revision"
-            }
             assert row["resource_categories"] == ["candidate_snapshot", "status_index", "account_diagnostics"]
-        assert "scanned" not in observed and "terminal" not in observed
-        assert "SYNTHETIC_DETAIL_DO_NOT_EXPOSE" not in json.dumps(observation)
+        assert "SYNTHETIC_DETAIL_DO_NOT_EXPOSE" not in json.dumps(response)
     assert forbidden_calls == []
     assert example_config_path.read_bytes() == config_before
     assert {str(path): hashlib.sha256(path.read_bytes()).hexdigest()
@@ -365,8 +355,6 @@ def test_positive_bundle_without_metrics_and_legacy_bot_fallback(tmp_path):
     record = project_runs.load_run_record(**_options(tmp_path))
     assert record["outcomes"] == {"usable_scan_result": True, "pipeline_completed_successfully": None}
     assert "account_execution" not in record
-    legacy = tools.model_observation("runtime_runs", {"ok": True, "data": {"runs": [{"scanned": True, "ran_pipeline": False}]}})
-    assert legacy["data"]["runs"][0]["outcomes"] == {"usable_scan_result": None, "pipeline_completed_successfully": False}
 
 
 def test_present_corrupt_bundle_cannot_fall_back_to_metrics(tmp_path):
@@ -388,18 +376,14 @@ def test_public_scope_cancellation_budgets_and_recovery(tmp_path, monkeypatch, e
     _metrics(tmp_path)
     monkeypatch.setenv("OM_RUNTIME_ROOT", str(tmp_path))
     for tool in ("runtime_runs", "runtime_logs"):
-        payload, error = tools.build_tool_payload(tool, {"account": ACCOUNT, "run_id": RUN},
-                                                 fixed_input={"config_path": str(example_config_path)})
-        assert error is None
-        for kwargs, code in (({"cancelled": lambda: True}, "CANCELLED"),
-                             ({"deadline_monotonic": time.monotonic() - 1}, "BUDGET_EXHAUSTED")):
-            response = tools.call_read_tool(tool, payload, allowed_tools=(tool,), **kwargs)
-            assert not response["ok"]
-            # Runs keeps its historical READ_ERROR envelope; logs has typed codes.
-            assert response["error"]["code"] == ("READ_ERROR" if tool == "runtime_runs" else code)
-            if tool == "runtime_runs":
-                assert response["error"]["message"] == ("cancelled" if code == "CANCELLED" else "time_deadline")
-        from src.application.tool_execution import execute_tool
+        payload = {"action": "scoped", "account": ACCOUNT, "run_id": RUN, "config_path": str(example_config_path)}
+        for kwargs, code in (
+            ({"deadline": time.monotonic() + 60, "cancelled": lambda: True}, "CANCELLED"),
+            ({"deadline": time.monotonic() - 1, "cancelled": lambda: False}, "BUDGET_EXHAUSTED"),
+        ):
+            with pytest.raises(RunStopped) as exc:
+                bounded_call(lambda: execute_tool(tool, payload), **kwargs)
+            assert exc.value.code == code
         unauthorized = execute_tool(tool, {**payload, "account": "unauthorized802"})
         assert not unauthorized["ok"]
         assert unauthorized["error"]["code"] == "PERMISSION_DENIED"
@@ -425,12 +409,10 @@ def test_diagnostic_cursor_binds_bundle_and_preserves_rows(tmp_path, monkeypatch
     audit.parent.mkdir(parents=True, exist_ok=True)
     with audit.open("x") as stream:
         stream.write(json.dumps(row) + "\n")
-    payload, error = tools.build_tool_payload("runtime_logs", {"account": ACCOUNT, "run_id": RUN, "limit": 1},
-                                              fixed_input={"config_path": str(example_config_path)})
-    assert error is None
-    first = tools.call_read_tool("runtime_logs", payload, allowed_tools=("runtime_logs",))
+    payload = {"action": "scoped", "account": ACCOUNT, "run_id": RUN, "limit": 1, "config_path": str(example_config_path)}
+    first = execute_tool("runtime_logs", payload)
     assert first["ok"] and first["data"]["next_cursor"], first
-    second = tools.call_read_tool("runtime_logs", {**payload, "cursor": first["data"]["next_cursor"]}, allowed_tools=("runtime_logs",))
+    second = execute_tool("runtime_logs", {**payload, "cursor": first["data"]["next_cursor"]})
     assert second["ok"] and not second["data"]["next_cursor"]
     rows = first["data"]["diagnostics"] + second["data"]["diagnostics"]
     assert {item["source_kind"] for item in rows} == {"account_metrics", "run_audit"}
@@ -441,7 +423,7 @@ def test_diagnostic_cursor_binds_bundle_and_preserves_rows(tmp_path, monkeypatch
     data["sealed_at_utc"] = "2026-10-21T00:00:01Z"
     updated = _signed({key: value for key, value in data.items() if key != "content_sha256"})
     manifest.write_text(json.dumps(updated))
-    changed = tools.call_read_tool("runtime_logs", {**payload, "cursor": first["data"]["next_cursor"]}, allowed_tools=("runtime_logs",))
+    changed = execute_tool("runtime_logs", {**payload, "cursor": first["data"]["next_cursor"]})
     assert not changed["ok"] and changed["error"]["message"] == "source_changed"
 
 
@@ -457,9 +439,7 @@ def test_metrics_identity_conflicts_still_fail_closed(tmp_path, monkeypatch, exa
     path.write_text(json.dumps({**json.loads(path.read_bytes()), **change}))
     monkeypatch.setenv("OM_RUNTIME_ROOT", str(tmp_path))
     for tool in ("runtime_runs", "runtime_logs"):
-        payload, error = tools.build_tool_payload(tool, {"account": ACCOUNT, "run_id": RUN},
-                                                 fixed_input={"config_path": str(example_config_path)})
-        assert error is None
-        response = tools.call_read_tool(tool, payload, allowed_tools=(tool,))
+        payload = {"action": "scoped", "account": ACCOUNT, "run_id": RUN, "config_path": str(example_config_path)}
+        response = execute_tool(tool, payload)
         assert not response["ok"] and response["error"]["message"] == code
         assert not response.get("data")

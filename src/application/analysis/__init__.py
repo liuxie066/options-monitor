@@ -1,4 +1,4 @@
-"""Stage 1a offline weekly analysis export, scope-manifest verification, fact table, and egress guard."""
+"""Analysis export contracts, weekly exporter, Mode B baseline, UDS proxy, and adapter."""
 
 from src.application.analysis.contracts import (
     ALLOWED_ACCOUNT_ALIASES,
@@ -9,32 +9,18 @@ from src.application.analysis.contracts import (
     EXPORTER_RULE_VERSION,
     FACT_TABLE_SCHEMA_VERSION,
     GAP_CODES,
-    SCOPE_MANIFEST_SCHEMA_VERSION,
     SNAPSHOT_SCHEMA_VERSION,
     canonical_json_bytes,
     canonical_json_sha256,
     load_strict_json_bytes,
-)
-from src.application.analysis.egress_guard import (
-    validate_egress_payload,
-    validate_egress_text,
-)
-from src.application.analysis.scope_manifest import (
-    GenerationChainRecord,
-    ScopeManifestTrustStore,
-    SymbolAuthorization,
-    VerifiedScopeAuthorization,
-    compute_run_binding_sha256,
-    compute_symbol_authorizations_sha256,
-    issue_scope_manifest,
-    sign_scope_manifest_payload,
-    verify_scope_manifest,
+    reject_forbidden_literals,
 )
 from src.application.analysis.weekly_export import (
     ALLOWED_PROJECTED_REASONS,
     KNOWN_REJECT_REASONS,
     KNOWN_STAGE_CODES,
     WeeklyAnalysisExport,
+    WeeklyExportScope,
     export_weekly_analysis_snapshot,
 )
 
@@ -48,24 +34,14 @@ __all__ = [
     "EXPORTER_RULE_VERSION",
     "FACT_TABLE_SCHEMA_VERSION",
     "GAP_CODES",
-    "GenerationChainRecord",
     "KNOWN_REJECT_REASONS",
     "KNOWN_STAGE_CODES",
-    "SCOPE_MANIFEST_SCHEMA_VERSION",
     "SNAPSHOT_SCHEMA_VERSION",
-    "ScopeManifestTrustStore",
-    "SymbolAuthorization",
-    "VerifiedScopeAuthorization",
     "WeeklyAnalysisExport",
+    "WeeklyExportScope",
     "canonical_json_bytes",
     "canonical_json_sha256",
-    "compute_run_binding_sha256",
-    "compute_symbol_authorizations_sha256",
     "export_weekly_analysis_snapshot",
-    "issue_scope_manifest",
     "load_strict_json_bytes",
-    "sign_scope_manifest_payload",
-    "validate_egress_payload",
-    "validate_egress_text",
-    "verify_scope_manifest",
+    "reject_forbidden_literals",
 ]

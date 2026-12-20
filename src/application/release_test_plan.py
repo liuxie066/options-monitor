@@ -138,7 +138,6 @@ TEST_RULES: tuple[TestRule, ...] = (
         patterns=(
             ".github/workflows/_release-reusable.yml",
             ".github/workflows/guardrails.yml",
-            "scripts/bot_p1_eval.py",
             "scripts/install.sh",
             "scripts/release_preflight.sh",
             "src/application/bot/**",
@@ -147,7 +146,6 @@ TEST_RULES: tuple[TestRule, ...] = (
             "src/application/setup/check.py",
             "tests/test_architecture_guards.py",
             "tests/test_pi_retirement.py",
-            "tests/test_bot_p1_eval.py",
             "tests/test_bot_*.py",
             "tests/test_inbound_control.py",
             "tests/test_setup_check.py",
@@ -157,19 +155,17 @@ TEST_RULES: tuple[TestRule, ...] = (
             "tests/*/test_service_deploy_*.py",
             "tests/test_release_check.py",
             "tests/test_release_test_plan.py",
-            "tests/bot_eval/**",
         ),
         reason="Python Bot runtime, packaging, or public contract files changed",
         commands=(
-            "./.venv/bin/python -m pytest tests/test_bot_python_runtime.py tests/test_bot_long_term_memory.py",
+            "./.venv/bin/python -m pytest tests/test_bot_python_runtime.py",
             "./.venv/bin/python -m pytest tests/test_pi_retirement.py",
-            "./.venv/bin/python -m pytest tests/test_bot_phase1.py "
-            "tests/test_bot_conversation_memory.py tests/test_bot_p1_eval.py "
+            "./.venv/bin/python -m pytest "
+            "tests/test_bot_conversation_memory.py "
             "tests/test_inbound_control.py "
             "tests/test_setup_check.py tests/test_cli_operator_commands.py "
             "tests/test_install_script.py tests/*/test_service_deploy_*.py "
-            "tests/test_release_check.py tests/test_release_test_plan.py "
-            "tests/bot_eval/test_answer_quality.py",
+            "tests/test_release_check.py tests/test_release_test_plan.py",
         ),
     ),
     TestRule(

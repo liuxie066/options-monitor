@@ -74,7 +74,7 @@ jobs:
           ./om --help >/dev/null
           ./om-agent spec >/dev/null
           "${CHECKOUT_PYTHON}" scripts/release_check.py --tag "${{ inputs.tag }}"
-          "${CHECKOUT_PYTHON}" -c 'import src.application.bot.host; import src.application.bot.runtime'
+          "${CHECKOUT_PYTHON}" -c 'import src.application.bot.host_store; import src.application.bot.runtime'
 
       - name: Verify official plugin publication set
         run: ./.venv/bin/python scripts/build_plugin_wheels.py --output plugin-wheels --verify-only

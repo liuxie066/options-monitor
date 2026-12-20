@@ -1,6 +1,6 @@
 # Bot / Python runtime / Scene v7
 
-> 历史设计。通用 Bot 模型入口已关闭。Phase 3 第一批移除了旧执行循环、动态工具发现和模型转控制预览。群聊插件仍依赖共享模型传输。私聊离线开发边界见 [Phase 2 说明](OM_PHASE2_OFFLINE.md)。
+> 历史设计。通用 Bot 模型入口已关闭，旧自研 Harness 兼容壳/工具/场景/记忆/迁移模块已移除；群聊插件仍依赖共享模型传输。模式 B 分析沙箱基线见 [Phase 1b 生产基线](OM_PHASE1B_PRODUCTION_BASELINE.md)。
 
 Bot 支持解释 OM 策略、分析已记录的报错、说明历史过滤原因和查询当前卖出开仓候选，并提供连续对话、个人记忆和只读工具调用。本文描述开发中的源码合同；是否已发布、是否部署以及真实模型的效果需要分别验证。
 
@@ -158,6 +158,6 @@ Feishu 绑定配置 app_id；Wechat 绑定规范连接 profile 目录。目录�
 
 ## 验证
 
-`tests/test_bot_python_runtime.py` 覆盖模型工具循环、两个 HTTP 协议、当前轮压缩、上下文事务、个人记忆隔离、取消、真实源码读取、真实过滤快照和报错写入记录。`tests/test_bot_tool_discovery.py` 覆盖检索激活、同批拒绝、两次未命中恢复、持久化审计、两个适配器的动态 schema、常驻工具和容量边界；`tests/test_bot_discovery_scope.py` 与 `tests/test_bot_discovery_scope_boundaries.py` 覆盖新增读取的账户/市场限制、真实组合客户端参数绑定、账户级绩效、质量最终结果与配置别名路由。`tests/bot_eval/test_tool_discovery.py` 用现有夹具比较两种模式的业务结果、请求数与输入 token 代理。渠道 HTTP、取消、业务工具与安装升级测试分别验证相邻边界。脚本化模型结果不等同于真实模型语义验收；真实模型必须回答同一组问题后再评估效果。
+`tests/test_bot_python_runtime.py` 覆盖共享模型传输协议（供 `plugins/group-query-bot` 使用）与 `BotHostStore` 原子提交/取消边界；`tests/test_bot_conversation_memory.py`、`tests/test_inbound_control.py`、`tests/test_inbound_feishu_ws.py`、`tests/test_pr0a_deharness_decoupling.py` 与 `tests/test_pr0b_deharness_cutoff.py` 覆盖现役确定性控制、权限审计、回复 outbox 与旧自研 Harness 退役边界。渠道 HTTP、取消、业务工具与安装升级测试分别验证相邻边界。
 
 同一 `deepseek-flash` 下进行两轮成对复验：完整证据直答与 Bot 工具路径都覆盖策略主要边界；报错回答都保留两条独立记录的证据边界，没有再把它们拼成因果链。结果保存在本次运行的临时目录中。复验时可用 `mktemp -d "${TMPDIR:-/tmp}/om-python-paired-XXXXXX"` 创建独立目录。这是本轮目标题的回归证据，不代表生产状态或长期可靠性统计。

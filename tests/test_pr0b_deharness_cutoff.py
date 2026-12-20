@@ -29,9 +29,9 @@ from src.application.analysis_routing import (
     parse_strict_prompt,
     sha256_utf8,
 )
-from src.application.bot import channel_facade, host as bot_host, local_harness
+from src.application.bot import channel_facade
 from src.application.bot.config_scope import resolve_replay_authorization
-from src.application.bot.contracts import BotRequest, BotScope
+from src.application.bot.contracts import BotRequest, BotScope, ExecutionContract, new_id
 from src.application.bot.control import inbound_service
 from src.application.bot.control.audit import InboundAuditStore
 from src.application.bot.control.command_parser import parse_bot_control_command
@@ -246,8 +246,7 @@ from src.application.bot.control.inbound_service import handle_bot_request
 from src.application.bot.control.diagnostics import check_bot_llm
 from src.application.setup.check import run_setup_check
 from src.application import service_upgrade, runtime_bundle
-from src.application.bot import host as bot_host, local_harness, channel_facade
-from src.application.bot.contracts import BotRequest, ExecutionContract, BotScope
+from src.application.bot import channel_facade
 from src.interfaces.cli import bot_ops
 import src.application.setup.check as setup_check_mod
 
@@ -280,16 +279,6 @@ setup_out = run_setup_check(repo_root=Path({str(root)!r}), markets=["us"], inclu
 readiness = service_upgrade._runtime_readiness(release_dir=Path({str(release)!r}))
 llm_diag = check_bot_llm(repo_root=Path({str(root)!r}), config_path=Path(bot_cfg), live=True)
 
-contract = ExecutionContract(
-    contract_id="c1", request_id="r1", scene_name="general",
-    execution_environment="local", input={{"user_message": "hi"}},
-    policy={{}}, decision_trace={{}},
-)
-host_res = bot_host.run_contract(contract)
-harness_res = local_harness.run_local_request(
-    BotRequest(request_id="r2", source_entry="cli", user_message="hi"),
-    reference_year=2026,
-)
 facade_res = channel_facade.run_channel_request(
     user_message="hi", config_key="us", channel="feishu", sender_id="ou_1", conversation_id="feishu:oc_1:ou_1",
 )
@@ -315,8 +304,6 @@ print(json.dumps({{
         and "src.application.bot.runtime" not in [part.strip().removeprefix("import ").strip() for part in service_upgrade._DETERMINISTIC_BOT_SMOKE_IMPORT.split(";")]
     ),
     "llm_diag_summary": llm_diag["summary"],
-    "host_err": (host_res.error or {{}}).get("code"),
-    "harness_err": (harness_res.error or {{}}).get("code"),
     "facade_err": (facade_res.error or {{}}).get("code"),
     "cli_err": (cli_res.get("error") or {{}}).get("code") if isinstance(cli_res, dict) else None,
     "loaded_blocked": sorted(m for m in sys.modules if m in BLOCKED),
@@ -338,8 +325,6 @@ print(json.dumps({{
     assert result["llm_diag_summary"]["legacy_diagnostic"] is True
     assert result["llm_diag_summary"]["live_disabled"] is True
     assert result["llm_diag_summary"]["live_checked"] is False
-    assert result["host_err"] == "LEGACY_MODEL_PATH_DISABLED"
-    assert result["harness_err"] == "LEGACY_MODEL_PATH_DISABLED"
     assert result["facade_err"] == "LEGACY_MODEL_PATH_DISABLED"
     assert result["cli_err"] == "LEGACY_MODEL_PATH_DISABLED"
     assert result["loaded_blocked"] == []
@@ -619,17 +604,21 @@ def test_t04_prompt_smuggling_and_cancel_replace_routing_priority(
     # Cancel + replace with `/prompt /confirm trade op_1` cancels active run once and routes replacement to /prompt Q3 notice.
     host = BotHostStore(audit_db)
     _, cfg_path, authority = channel_facade.resolve_trusted_config_scope(config_key=None, config_path=str(example_config_path))
-    from src.application.bot.service import prepare_contract
-
-    contract = prepare_contract(BotRequest(request_id="r_act", source_entry="channel:feishu", user_message="old", explicit_scope=BotScope(config_path=cfg_path)))
-    contract.input.update(
-        {
+    contract = ExecutionContract(
+        contract_id=new_id("contract"),
+        request_id="r_act",
+        scene_name="om_chat",
+        execution_environment="channel",
+        input={
+            "user_message": "old",
             "authenticated_channel": "feishu",
             "authenticated_sender_id": "ou_1",
             "authenticated_conversation_id": "feishu:oc_p2p_1:ou_1",
             "authority_scope": authority,
             "config_path": cfg_path,
-        }
+        },
+        policy={"read_only": True},
+        decision_trace={},
     )
     session = channel_facade._channel_session_key(
         channel="feishu", sender_id="ou_1", conversation_id="feishu:oc_p2p_1:ou_1", authority_scope=authority,
@@ -1930,17 +1919,21 @@ def test_r1_12_cancel_empty_db_not_not_ready_and_multigen_records_full_set(
     multi_db = tmp_path / "r1_12_multi.sqlite3"
     host = BotHostStore(multi_db)
     _, cfg_path, authority = channel_facade.resolve_trusted_config_scope(config_key=None, config_path=str(example_config_path))
-    from src.application.bot.service import prepare_contract
-
-    contract = prepare_contract(BotRequest(request_id="r_m", source_entry="channel:feishu", user_message="old", explicit_scope=BotScope(config_path=cfg_path)))
-    contract.input.update(
-        {
+    contract = ExecutionContract(
+        contract_id=new_id("contract"),
+        request_id="r_m",
+        scene_name="om_chat",
+        execution_environment="channel",
+        input={
+            "user_message": "old",
             "authenticated_channel": "feishu",
             "authenticated_sender_id": "ou_1",
             "authenticated_conversation_id": "feishu:oc_p2p_1:ou_1",
             "authority_scope": authority,
             "config_path": cfg_path,
-        }
+        },
+        policy={"read_only": True},
+        decision_trace={},
     )
     session = channel_facade._channel_session_key(
         channel="feishu", sender_id="ou_1", conversation_id="feishu:oc_p2p_1:ou_1", authority_scope=authority

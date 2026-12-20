@@ -10,7 +10,6 @@ import pytest
 from src.application.agent_tool_contracts import AgentToolError
 from src.application.agent_tool_registry import get_tool_definition, pure_read_toolsets
 from src.application.agent_tools import portfolio
-from src.application.bot import tools as bot_tools
 
 
 @pytest.fixture(autouse=True)
@@ -137,19 +136,12 @@ def test_assignment_scenario_tool_has_optional_scenario_contract(monkeypatch) ->
 
 @pytest.mark.parametrize("scenario", ["short_put", "short_call", "all_short"])
 def test_assignment_tool_forwards_assumption(monkeypatch, scenario, example_config_path):
-    from src.application.bot.tools import build_tool_payload
-
     monkeypatch.setenv("OM_RUNTIME_ROOT", str(example_config_path.parent))
     calls = []
     monkeypatch.setattr(portfolio, "query_portfolio_assignment_scenario", lambda accounts, **kwargs: (
         calls.append((accounts, kwargs)) or {"warnings": []}
     ))
-    payload, error = build_tool_payload(
-        "portfolio_assignment_scenario", {"accounts": ["lx"], "scenario": scenario},
-        fixed_input={"config_key": "us", "config_path": str(example_config_path)},
-    )
-    assert error is None
-    _tool("portfolio_assignment_scenario").call(payload)
+    _tool("portfolio_assignment_scenario").call({"accounts": ["lx"], "scenario": scenario})
     assert calls == [(["lx"], {"scenario": scenario})]
 
 
@@ -562,12 +554,11 @@ def _cash_gateway(monkeypatch, response, payload=None):
     return execute_tool("portfolio_query", payload or {"view": "cash", "account": "sample"})
 
 
-def test_account_evidence_public_gateway_to_bot_preserves_fact_boundaries(monkeypatch):
+def test_account_evidence_public_gateway_preserves_fact_boundaries(monkeypatch):
     source = _cash_evidence()
     response = _cash_gateway(monkeypatch, source)
-    observation = bot_tools.model_observation("portfolio_query", response)
     assert response["ok"] is True
-    data = observation["data"]
+    data = response["data"]
     assert data["scope"] == {"view": "cash", "account": "sample"}
     assert data["source"]["service"] == "portfolio-management"
     assert data["freshness"] == source["freshness"]
@@ -586,8 +577,7 @@ def test_account_evidence_public_gateway_to_bot_preserves_fact_boundaries(monkey
     {"accounts": ["sample", "other"]},
 ])
 def test_wrong_account_response_never_becomes_requested_account_facts(monkeypatch, change):
-    response = _cash_gateway(monkeypatch, {**_cash_evidence(), **change})
-    observation = bot_tools.model_observation("portfolio_query", response)
+    observation = _cash_gateway(monkeypatch, {**_cash_evidence(), **change})
     assert observation["ok"] is False
     assert observation["error"]["code"] == "PORTFOLIO_MANAGEMENT_INCOMPATIBLE"
     assert not observation.get("data")
@@ -602,7 +592,7 @@ def test_wrong_account_response_never_becomes_requested_account_facts(monkeypatc
 def test_unusable_source_time_or_trust_does_not_support_current_facts(monkeypatch, change):
     source = _cash_evidence()
     source["freshness"].update(change)
-    observation = bot_tools.model_observation("portfolio_query", _cash_gateway(monkeypatch, source))
+    observation = _cash_gateway(monkeypatch, source)
     assert observation["ok"] is True  # Transport succeeded, evidence did not.
     assert observation["data"]["assessment"]["status"] == "unable"
     assert observation["data"]["assessment"]["supported_claims"] == []
@@ -635,7 +625,7 @@ def test_account_query_failure_cannot_be_projected_as_zero_cash(monkeypatch):
     def unavailable(*_args, **_kwargs):
         raise socket.timeout("synthetic timeout")
     monkeypatch.setattr(portfolio.urllib.request, "urlopen", unavailable)
-    result = bot_tools.model_observation("portfolio_query", execute_tool("portfolio_query", {"view": "cash", "account": "sample"}))
+    result = execute_tool("portfolio_query", {"view": "cash", "account": "sample"})
     assert result["ok"] is False
     assert result["error"]["code"] == "PORTFOLIO_MANAGEMENT_UNAVAILABLE"
     assert not result.get("data")
@@ -709,9 +699,8 @@ def test_returned_holdings_do_not_establish_source_completeness(monkeypatch, dec
     source.update({"by_market": {"US": rows}} if grouped else {"holdings": rows})
     if declared_count is not None:
         source["count"] = declared_count
-    result = _cash_gateway(monkeypatch, source,
+    observed = _cash_gateway(monkeypatch, source,
                            {"view": "holdings", "account": "sample", "group_by_market": grouped})
-    observed = bot_tools.model_observation("portfolio_query", result)
     assert observed["ok"] is True
     assert observed["data"]["coverage"]["status"] != "complete"
     assert observed["data"]["assessment"]["supported_claims"] == []
@@ -766,18 +755,15 @@ def full_report_http(monkeypatch):
     monkeypatch.setenv("PORTFOLIO_SERVICE_URL", f"http://127.0.0.1:{server.server_port}")
 
     def consume(body, *, status=200, headers=None, payload=None, bot=False):
+        del bot
         state.update(body=body, status=status, headers=(
             {"X-PM-API-Version": "portfolio.api.v1"} if headers is None else headers))
         request = {"view": "full_report", "account": "sample"} if payload is None else payload
         before = len(calls)
-        if bot:
-            result = bot_tools.call_read_tool("portfolio_query", request, allowed_tools=("portfolio_query",))
-        else:
-            result = execute_tool("portfolio_query", request)
-        observation = bot_tools.model_observation("portfolio_query", result)
+        result = execute_tool("portfolio_query", request)
         # CLI serialization must preserve nested insertion order and values too.
-        serialized = json.loads(dumps_json(observation))
-        assert serialized == observation
+        serialized = json.loads(dumps_json(result))
+        assert serialized == result
         if len(state["requests"]):
             assert all(urlsplit(path).path == "/api/v1/report/full" for path in state["requests"])
         if result["ok"]:
@@ -908,24 +894,4 @@ def test_full_report_http_protocol_errors(full_report_http, status, headers, suc
     assert not result.get("data")
 
 
-@pytest.mark.parametrize("market, selector, allowed", [
-    ("us", {"account": "lx"}, True), ("us", {"account": "other"}, False),
-    ("hk", {"account": "lx"}, False), ("us", {"accounts": ["lx"]}, False),
-    ("us", {}, False),
-])
-def test_full_report_http_bot_scope_gate(full_report_http, monkeypatch, example_config_path, market, selector, allowed):
-    monkeypatch.setenv("OM_RUNTIME_ROOT", str(example_config_path.parent))
-    payload, error = bot_tools.build_tool_payload(
-        "portfolio_query", {"view": "full_report", **selector}, fixed_input={"config_key": market})
-    if error:
-        assert not allowed
-        assert full_report_http.requests == []
-    else:
-        result = full_report_http(_full_report_evidence({"by_type": []}), payload=payload, bot=True)
-        assert result["ok"] is allowed
-        if allowed:
-            assert result["data"]["coverage"] == {"status": "complete", "complete_for": "report_summary"}
-            assert result["data"]["assessment"]["status"] == "reported_facts_only"
-            assert len(full_report_http.requests) == 1
-        else:
-            assert full_report_http.requests == []
+

@@ -132,7 +132,7 @@ if (( FULL == 1 || FOCUSED == 1 )); then
   run_step "test plugin environment" "${PYTHON_BIN}" scripts/release_environment.py --repo-root "${ROOT}"
 fi
 
-run_step "Python Bot import" "${PYTHON_BIN}" -c 'import src.application.bot.host; import src.application.bot.runtime'
+run_step "Python Bot import" "${PYTHON_BIN}" -c 'import src.application.bot.host_store; import src.application.bot.runtime'
 
 VERSION="$(tr -d '\n' < "${ROOT}/VERSION")"
 run_step "release metadata" \
@@ -147,9 +147,7 @@ if [[ "${FOCUSED}" -eq 1 && "${FULL}" -eq 0 ]]; then
     "${PYTHON_BIN}" -m pytest tests/test_bot_python_runtime.py
   run_step "Bot, Control, and operations focused tests" \
     "${PYTHON_BIN}" -m pytest \
-      tests/test_bot_phase1.py \
       tests/test_bot_conversation_memory.py \
-      tests/test_bot_p1_eval.py \
       tests/test_inbound_control.py \
       tests/test_setup_check.py \
       tests/test_cli_operator_commands.py \
@@ -158,8 +156,7 @@ if [[ "${FOCUSED}" -eq 1 && "${FULL}" -eq 0 ]]; then
       tests/integration/test_service_deploy_integration.py \
       tests/unit/test_service_deploy_unit.py \
       tests/test_release_check.py \
-      tests/test_release_test_plan.py \
-      tests/bot_eval/test_answer_quality.py
+      tests/test_release_test_plan.py
   run_step "agent/plugin focused tests" \
     "${PYTHON_BIN}" -m pytest tests/test_agent_plugin_contract.py tests/test_agent_plugin_smoke.py
   run_step "research domain focused tests" \

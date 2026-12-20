@@ -1,8 +1,8 @@
-"""Trusted offline single-account weekly report exporter & fact table builder (Stage 1a / F2)."""
+"""Trusted single-account weekly report exporter & fact table builder."""
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from decimal import Decimal
@@ -47,15 +47,6 @@ from src.application.analysis.contracts import (
     parse_utc_timestamp,
     read_regular_file_bytes_nofollow,
     sha256_bytes,
-)
-from src.application.analysis.egress_guard import (
-    validate_egress_payload,
-    validate_egress_text,
-)
-from src.application.analysis.scope_manifest import (
-    ScopeManifestTrustStore,
-    VerifiedScopeAuthorization,
-    verify_scope_manifest,
 )
 from src.application.candidate_scanning import calculation_rejection
 from src.application.reports.config_review import CONFIG_REVIEW_SCHEMA_VERSION
@@ -156,182 +147,8 @@ def _build_known_non_numeric_thresholds() -> dict[str, frozenset[str]]:
 
 _KNOWN_NON_NUMERIC_THRESHOLDS: dict[str, frozenset[str]] = _build_known_non_numeric_thresholds()
 
-_UTC_ISO_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z$")
-_SNAPSHOT_REF_RE = re.compile(r"^snap_\d{3,}$")
-_CANDIDATE_REF_RE = re.compile(r"^snap_\d{3,}:cand_\d{4,}$")
-_CONTRACT_REF_RE = re.compile(r"^ctr_\d{4,}$")
-_FACT_ID_RE = re.compile(r"^fact_\d{4,}$")
-_FACT_FIELD_RE = re.compile(
-    r"^(?:"
-    r"symbols\[\d+\]\.price\.value"
-    r"|symbols\[\d+\]\.strategies\.(?:sell_put|sell_call)\.(?:min_strike|max_strike|min_dte|max_dte)"
-    r"|symbols\[\d+\]\.distances\[\d+\]\.(?:value|signed_pct)"
-    r"|rejection_stats\.(?:snapshot_count|decision_count|count|observed_count|strike_only_count|unique_contracts)"
-    r"|rejection_stats\.(?:observed_direction_counts|direction_counts)\.(?:put_strike_below_min|put_strike_above_max|call_strike_below_min|call_strike_above_max)"
-    r")$"
-)
 
-_WEEKLY_OUTBOUND_ALLOWED_KEYS: frozenset[str] = (
-    frozenset(
-        {
-            "schema_version",
-            "fact_table_version",
-            "snapshot",
-            "facts",
-            "kind",
-            "scope",
-            "account_alias",
-            "market",
-            "as_of",
-            "report_version",
-            "evidence_version",
-            "generated_at_utc",
-            "exported_at_utc",
-            "period",
-            "timezone",
-            "start_utc",
-            "end_utc",
-            "as_of_utc",
-            "complete_week",
-            "window_kind",
-            "rules",
-            "symbols",
-            "canonical_symbol",
-            "price",
-            "value",
-            "observed_at_utc",
-            "strategies",
-            "sell_put",
-            "sell_call",
-            "configured",
-            "enabled",
-            "min_strike",
-            "max_strike",
-            "min_dte",
-            "max_dte",
-            "distances",
-            "path",
-            "signed_pct",
-            "relation",
-            "binding",
-            "snapshots",
-            "snapshot_ref",
-            "sealed_at_utc",
-            "scan_mode",
-            "strike_boundary_reason_codes_version",
-            "universe",
-            "status",
-            "affected_scopes",
-            "scope_keys",
-            "symbol",
-            "strategy_mode",
-            "candidate_decisions",
-            "candidate_ref",
-            "contract_ref",
-            "normalized_input",
-            "opening_decision",
-            "accepted",
-            "rejects",
-            "reason",
-            "stage",
-            "threshold",
-            "rejection_stats",
-            "coverage",
-            "snapshot_count",
-            "decision_count",
-            "count",
-            "observed_count",
-            "strike_only_count",
-            "unique_contracts",
-            "direction_counts",
-            "observed_direction_counts",
-            "gaps",
-            "fact_id",
-            "source_version",
-            "field",
-            "side",
-            "boundary_path",
-            "unit",
-            "precision",
-            "semantic_kind",
-            "depends_on",
-        }
-    )
-    | frozenset(RULES.keys())
-    | frozenset(_POLICY_KEYS)
-    | frozenset(_DIRECTION_KEYS)
-)
-
-
-def _build_weekly_outbound_value_validators(
-    authorized_symbol_set: frozenset[str],
-) -> dict[str, Callable[[str], bool]]:
-    def _is_utc(value: str) -> bool:
-        return bool(_UTC_ISO_RE.fullmatch(value))
-
-    return {
-        "schema_version": lambda v: v == EXPORT_BUNDLE_SCHEMA_VERSION,
-        "fact_table_version": lambda v: v == FACT_TABLE_SCHEMA_VERSION,
-        "snapshot.kind": lambda v: v == "weekly",
-        "snapshot.scope.account_alias": lambda v: v in ALLOWED_ACCOUNT_ALIASES,
-        "snapshot.scope.market": lambda v: v in ALLOWED_MARKETS,
-        "snapshot.scope.as_of": _is_utc,
-        "snapshot.scope.schema_version": lambda v: v == SNAPSHOT_SCHEMA_VERSION,
-        "snapshot.report_version": lambda v: v == CONFIG_REVIEW_SCHEMA_VERSION,
-        "snapshot.evidence_version": lambda v: v == EVIDENCE_SCHEMA,
-        "snapshot.generated_at_utc": _is_utc,
-        "snapshot.exported_at_utc": _is_utc,
-        "snapshot.period.timezone": lambda v: v == "Asia/Shanghai",
-        "snapshot.period.start_utc": _is_utc,
-        "snapshot.period.end_utc": _is_utc,
-        "snapshot.period.as_of_utc": _is_utc,
-        "snapshot.period.window_kind": lambda v: v in {"complete_calendar_week", "week_to_as_of"},
-        "snapshot.rules.distance_denominator": lambda v: v == str(RULES["distance_denominator"]),
-        "snapshot.symbols[].canonical_symbol": lambda v: v in authorized_symbol_set,
-        "snapshot.symbols[].price.observed_at_utc": _is_utc,
-        "snapshot.symbols[].distances[].path": lambda v: v in ALLOWED_BOUNDARY_PATH_SET,
-        "snapshot.symbols[].distances[].relation": lambda v: v in {"above", "below", "equal"},
-        "snapshot.symbols[].distances[].binding": lambda v: v in {"config_bound", "spot_bound"},
-        "snapshot.snapshots[].snapshot_ref": lambda v: bool(_SNAPSHOT_REF_RE.fullmatch(v)),
-        "snapshot.snapshots[].sealed_at_utc": _is_utc,
-        "snapshot.snapshots[].scan_mode": lambda v: v == "standard",
-        "snapshot.snapshots[].universe.status": lambda v: v in {"complete", "partial"},
-        "snapshot.snapshots[].universe.affected_scopes[].symbol": lambda v: v in authorized_symbol_set,
-        "snapshot.snapshots[].universe.affected_scopes[].strategy_mode": lambda v: v in ALLOWED_STRATEGY_MODES,
-        "snapshot.snapshots[].scope_keys[].symbol": lambda v: v in authorized_symbol_set,
-        "snapshot.snapshots[].scope_keys[].strategy_mode": lambda v: v in ALLOWED_STRATEGY_MODES,
-        "snapshot.snapshots[].candidate_decisions[].candidate_ref": lambda v: bool(_CANDIDATE_REF_RE.fullmatch(v)),
-        "snapshot.snapshots[].candidate_decisions[].symbol": lambda v: v in authorized_symbol_set,
-        "snapshot.snapshots[].candidate_decisions[].strategy_mode": lambda v: v in ALLOWED_STRATEGY_MODES,
-        "snapshot.snapshots[].candidate_decisions[].contract_ref": lambda v: bool(_CONTRACT_REF_RE.fullmatch(v)),
-        "snapshot.snapshots[].candidate_decisions[].opening_decision.rejects[].reason": lambda v: v in ALLOWED_PROJECTED_REASONS,
-        "snapshot.snapshots[].candidate_decisions[].opening_decision.rejects[].stage": lambda v: v in KNOWN_STAGE_CODES,
-        "snapshot.rejection_stats.coverage": lambda v: v in {"complete", "partial", "unavailable"},
-        "snapshot.gaps[]": lambda v: v in GAP_CODES,
-        "facts[].fact_id": lambda v: bool(_FACT_ID_RE.fullmatch(v)),
-        "facts[].scope.account_alias": lambda v: v in ALLOWED_ACCOUNT_ALIASES,
-        "facts[].scope.market": lambda v: v in ALLOWED_MARKETS,
-        "facts[].scope.as_of": _is_utc,
-        "facts[].scope.schema_version": lambda v: v == SNAPSHOT_SCHEMA_VERSION,
-        "facts[].source_version": lambda v: v in {CONFIG_REVIEW_SCHEMA_VERSION, EVIDENCE_SCHEMA, SNAPSHOT_SCHEMA_VERSION},
-        "facts[].field": lambda v: bool(_FACT_FIELD_RE.fullmatch(v)),
-        "facts[].symbol": lambda v: v in authorized_symbol_set,
-        "facts[].side": lambda v: v in {"sell_put", "sell_call", "put", "call"},
-        "facts[].boundary_path": lambda v: v in ALLOWED_BOUNDARY_PATH_SET,
-        "facts[].observed_at_utc": _is_utc,
-        "facts[].as_of_utc": _is_utc,
-        "facts[].unit": lambda v: v in {"USD", "HKD", "days", "percent", "snapshots", "decisions", "rejections", "contracts"},
-        "facts[].semantic_kind": lambda v: v in {"spot_price", "config_boundary", "config_dte", "distance_pct", "observed", "complete_total"},
-        "facts[].depends_on[]": lambda v: bool(_FACT_ID_RE.fullmatch(v)),
-    }
-
-
-def _project_reject_threshold(
-    reason: str,
-    threshold: Any,
-    *,
-    forbidden_literals: Sequence[str],
-) -> int | float | None:
+def _project_reject_threshold(reason: str, threshold: Any) -> int | float | None:
     """Validate an own-account reject threshold and project known formal non-numeric thresholds to null."""
     if threshold is None:
         return None
@@ -349,19 +166,7 @@ def _project_reject_threshold(
         )
     if isinstance(threshold, str):
         if threshold in _KNOWN_NON_NUMERIC_THRESHOLDS.get(reason, frozenset()):
-            validate_egress_text(
-                threshold,
-                field_name="candidate_decision.reject.threshold",
-                forbidden_literals=(),
-                reject_control_commands=True,
-            )
             return None
-        validate_egress_text(
-            threshold,
-            field_name="candidate_decision.reject.threshold",
-            forbidden_literals=forbidden_literals,
-            reject_control_commands=True,
-        )
         raise AnalysisExportError(
             "EVIDENCE_REJECT_INVALID",
             f"reject threshold for {reason} must be finite number or null",
@@ -378,7 +183,7 @@ def _project_reject_threshold(
         f"reject threshold for {reason} must be finite number or null",
     )
 
-# Exact relative snapshot path regex required by design v2 §3.2.
+
 _SNAPSHOT_ERROR_PATH_RE = re.compile(
     r"^output_runs/([^/]+)/accounts/([a-z0-9][a-z0-9_-]{0,63})/state/(.+)$"
 )
@@ -386,8 +191,19 @@ _EXPECTED_SNAPSHOT_TAIL = "opening_candidate_snapshot.json"
 
 
 @dataclass(frozen=True)
+class WeeklyExportScope:
+    """Normalized account/market/symbol export scope for a single weekly export."""
+
+    market: str
+    account_alias: str
+    real_account: str
+    authorized_symbols: tuple[str, ...]
+    known_other_accounts: frozenset[str] = frozenset()
+
+
+@dataclass(frozen=True)
 class WeeklyAnalysisExport:
-    """Result of Stage 1a export: strict separation between model-visible package and trusted local audit."""
+    """Result of weekly export: model-visible snapshot/facts separated from local audit metadata."""
 
     outbound_package: dict[str, Any]
     snapshot: dict[str, Any]
@@ -395,7 +211,7 @@ class WeeklyAnalysisExport:
     snapshot_sha256: str
     trusted_versions: dict[str, Any]
     trusted_versions_sha256: str
-    authorization: VerifiedScopeAuthorization
+    scope: WeeklyExportScope
 
 
 def _is_clean_relative_snapshot_path(raw_path: Any) -> tuple[str, str, str] | None:
@@ -1450,26 +1266,38 @@ def export_weekly_analysis_snapshot(
     source_run_id: str,
     market: str,
     account_alias: str,
-    scope_manifest_path: str | Path,
-    trust_store: ScopeManifestTrustStore,
-    account_alias_map: Mapping[str, str],
-    operator_authorized_accounts: Iterable[str],
-    extra_known_accounts: Iterable[str] = (),
+    real_account: str,
+    authorized_symbols: Iterable[str] | None = None,
+    known_other_accounts: Iterable[str] = (),
     require_delivered: bool = False,
 ) -> WeeklyAnalysisExport:
-    """Trusted offline Stage 1a exporter: dual-JSON validation, Q1 auth, error scoping, distance & fact table."""
+    """Trusted single-account weekly exporter: dual-JSON validation, error scoping, distances & fact table."""
     if market not in ALLOWED_MARKETS:
         raise AnalysisExportError("INVALID_MARKET", "market must be HK or US")
+    if account_alias not in ALLOWED_ACCOUNT_ALIASES:
+        raise AnalysisExportError("INVALID_ACCOUNT_ALIAS", f"unsupported account_alias: {account_alias!r}")
+    if not is_valid_account_label(real_account):
+        raise AnalysisExportError("INVALID_ACCOUNT_LABEL", f"invalid real_account: {real_account!r}")
+    if isinstance(known_other_accounts, (str, bytes)):
+        raise AnalysisExportError("INVALID_OTHER_ACCOUNTS", "known_other_accounts must be a collection of labels")
+    other_accounts: set[str] = set()
+    for acct in known_other_accounts:
+        if not is_valid_account_label(acct):
+            raise AnalysisExportError("INVALID_ACCOUNT_LABEL", f"invalid other account label: {acct!r}")
+        if acct == real_account:
+            raise AnalysisExportError("ACCOUNT_SCOPE_CONFLICT", "real_account must not appear in known_other_accounts")
+        other_accounts.add(acct)
+    other_accounts_frozen = frozenset(other_accounts)
 
-    # 1. Verify flat run ID, directory ownership, run.json, and exact dual-JSON artifact integrity (§3.2).
-    formal_reports_dir, run_dir = _resolve_verified_run_dir(runtime_root, source_run_id)
+    # 1. Verify flat run ID, directory ownership, run.json, and exact dual-JSON artifact integrity.
+    _formal_reports_dir, run_dir = _resolve_verified_run_dir(runtime_root, source_run_id)
     _run_manifest, report_payload, report_sha256, evidence_payload, evidence_sha256 = _load_and_verify_source_run(
         run_dir=run_dir,
         source_run_id=source_run_id,
         require_delivered=require_delivered,
     )
 
-    # 2. Strictly validate report.json and candidate_evidence.json with source generated_at_utc (§3.2).
+    # 2. Strictly validate report.json and candidate_evidence.json with source generated_at_utc.
     generated_at_dt, config_source, period, start_dt, end_dt, report_symbols_by_canonical = _validate_report_payload(
         report_payload,
         requested_market=market,
@@ -1483,60 +1311,46 @@ def export_weekly_analysis_snapshot(
         end_dt=end_dt,
     )
 
-    # 3. Verify same-generation Q1 scope-manifest BEFORE building any refs or stats (§3.1).
-    auth = verify_scope_manifest(
-        manifest_path=scope_manifest_path,
-        formal_reports_dir=formal_reports_dir,
-        trust_store=trust_store,
-        expected_source_run_id=source_run_id,
-        expected_report_sha256=report_sha256,
-        expected_evidence_sha256=evidence_sha256,
-        expected_generated_at_utc=generated_at_iso,
-        expected_config_source=config_source,
-        requested_market=market,
-        expected_market_symbols=report_symbols_by_canonical.keys(),
-        requested_account_alias=account_alias,
-        account_alias_map=account_alias_map,
-        operator_authorized_accounts=operator_authorized_accounts,
-        extra_known_accounts=extra_known_accounts,
+    # 3. Resolve authorized symbols for this account/market export.
+    if authorized_symbols is None:
+        resolved_symbols = tuple(sorted(report_symbols_by_canonical.keys()))
+    else:
+        if isinstance(authorized_symbols, (str, bytes)):
+            raise AnalysisExportError("INVALID_AUTHORIZED_SYMBOLS", "authorized_symbols must be a collection of symbols")
+        seen_syms: set[str] = set()
+        for raw_sym in authorized_symbols:
+            if not isinstance(raw_sym, str) or not raw_sym.strip():
+                raise AnalysisExportError("INVALID_AUTHORIZED_SYMBOLS", "authorized symbol must be non-empty string")
+            ident = resolve_symbol_identity(raw_sym)
+            if ident is None or ident.market != market:
+                raise AnalysisExportError(
+                    "INVALID_AUTHORIZED_SYMBOLS",
+                    f"authorized symbol {raw_sym!r} is not valid for market {market}",
+                )
+            canonical = ident.canonical
+            if canonical not in report_symbols_by_canonical:
+                raise AnalysisExportError(
+                    "AUTHORIZED_SYMBOL_NOT_IN_REPORT",
+                    f"authorized symbol {canonical!r} is missing from report.json",
+                )
+            seen_syms.add(canonical)
+        resolved_symbols = tuple(sorted(seen_syms))
+    authorized_symbol_set = frozenset(resolved_symbols)
+
+    export_scope = WeeklyExportScope(
+        market=market,
+        account_alias=account_alias,
+        real_account=real_account,
+        authorized_symbols=resolved_symbols,
+        known_other_accounts=other_accounts_frozen,
     )
 
-    authorized_symbol_set = frozenset(auth.authorized_symbols)
-
-    # Build trusted forbidden literals for fail-closed egress verification (P1 / T08).
-    forbidden_literals: list[str] = [
-        auth.real_account,
-        *sorted(auth.known_other_accounts),
-        *sorted(auth.market_accounts),
-        source_run_id,
-        str(Path(runtime_root).expanduser().resolve()),
-        str(Path(scope_manifest_path).expanduser().resolve()),
-        auth.config_generation_id,
-        auth.config_sha256,
-        auth.manifest_sha256,
-    ]
-    for err_item in raw_errors:
-        if isinstance(err_item, dict):
-            err_path = err_item.get("path")
-            if isinstance(err_path, str):
-                cleaned_err_path = err_path.strip()
-                if len(cleaned_err_path) >= 4 and ("/" in cleaned_err_path or "\\" in cleaned_err_path):
-                    forbidden_literals.append(cleaned_err_path)
-    for sym_row in report_symbols_by_canonical.values():
-        raw_p = sym_row.get("price")
-        if isinstance(raw_p, dict):
-            p_src = raw_p.get("source_path")
-            if isinstance(p_src, str):
-                cleaned_p_src = p_src.strip()
-                if len(cleaned_p_src) >= 4 and ("/" in cleaned_p_src or "\\" in cleaned_p_src):
-                    forbidden_literals.append(cleaned_p_src)
-
-    # 4. Strictly filter snapshots by (real_account, market) and reject unauthorized/conflicting scopes (§3.1 #3).
+    # 4. Strictly filter snapshots by (real_account, market) and reject unauthorized/conflicting scopes.
     retained_snapshots: list[dict[str, Any]] = []
     projected_thresholds_by_decision: dict[tuple[str, str, str, str], list[int | float | None]] = {}
     has_missing_scope_keys = False
     for snap in validated_snapshots:
-        if snap["account"] != auth.real_account or snap["market"] != auth.market:
+        if snap["account"] != real_account or snap["market"] != market:
             continue
         snap_key = (snap["run_id"], snap["account"], snap["market"])
         for raw_sp in observed_source_paths.get(snap_key, ()):
@@ -1551,7 +1365,6 @@ def export_weekly_analysis_snapshot(
                     "SNAPSHOT_SOURCE_PATH_CONFLICT",
                     "snapshot source_path conflicts with snapshot run_id/account identity",
                 )
-            forbidden_literals.append(str(raw_sp))
 
         declared_scopes: set[tuple[str, str]] = set()
         for sym, mode in snap["scope_keys"]:
@@ -1589,47 +1402,21 @@ def export_weekly_analysis_snapshot(
                     "EVIDENCE_SCOPE_CONFLICT",
                     "candidate decision (symbol, strategy_mode) conflicts with declared scope_keys",
                 )
-            forbidden_literals.append(row["candidate_id"])
-            forbidden_literals.append(row["contract_symbol"])
             decision_projected_thresholds: list[int | float | None] = []
             for reject in row["opening_decision"]["rejects"]:
-                # Fail-closed T08 check on raw reject reason/stage/threshold BEFORE projection.
-                # Known closed engine enum codes are validated for patterns/control chars without colliding
-                # with unrelated real account labels; unknown/untrusted text is checked against all literals.
-                reason_literals: Sequence[str] = () if reject["reason"] in KNOWN_REJECT_REASONS else forbidden_literals
-                validate_egress_text(
-                    reject["reason"],
-                    field_name="candidate_decision.reject.reason",
-                    forbidden_literals=reason_literals,
-                    reject_control_commands=True,
-                )
-                if reject["stage"] is not None:
-                    stage_literals: Sequence[str] = () if reject["stage"] in KNOWN_STAGE_CODES else forbidden_literals
-                    validate_egress_text(
-                        reject["stage"],
-                        field_name="candidate_decision.reject.stage",
-                        forbidden_literals=stage_literals,
-                        reject_control_commands=True,
-                    )
                 decision_projected_thresholds.append(
-                    _project_reject_threshold(
-                        reject["reason"],
-                        reject["threshold"],
-                        forbidden_literals=forbidden_literals,
-                    )
+                    _project_reject_threshold(reject["reason"], reject["threshold"])
                 )
             projected_thresholds_by_decision[(snap["run_id"], snap["account"], snap["market"], row["candidate_id"])] = (
                 decision_projected_thresholds
             )
-        forbidden_literals.append(snap["run_id"])
-        forbidden_literals.append(snap["content_sha256"])
         retained_snapshots.append(snap)
 
-    # 5. Classify errors & construct local evidence BEFORE calling summarize_rejections (§3.2).
+    # 5. Classify errors & construct local evidence BEFORE calling summarize_rejections.
     local_errors, gaps = _classify_evidence_errors(
         raw_errors,
-        real_account=auth.real_account,
-        known_other_accounts=auth.known_other_accounts,
+        real_account=real_account,
+        known_other_accounts=other_accounts_frozen,
     )
     local_evidence = {
         "schema_version": EVIDENCE_SCHEMA,
@@ -1660,9 +1447,9 @@ def export_weekly_analysis_snapshot(
     if raw_stats["legacy_hard_strike_count"] > 0:
         gaps.add("legacy_hard_strike_present")
 
-    # 6. Project authorized symbols, enforce price freshness, and recompute/verify distances (§3.2, §3.3).
+    # 6. Project authorized symbols, enforce price freshness, and recompute/verify distances.
     projected_symbols = _project_symbols(
-        authorized_symbols=auth.authorized_symbols,
+        authorized_symbols=resolved_symbols,
         report_symbols_by_canonical=report_symbols_by_canonical,
         as_of_dt=end_dt,
         gaps=gaps,
@@ -1698,7 +1485,7 @@ def export_weekly_analysis_snapshot(
         )
         projected_decisions: list[dict[str, Any]] = []
         for cand_idx, row in enumerate(sorted_decisions, start=1):
-            contract_key = (auth.market, row["symbol"], row["strategy_mode"], row["contract_symbol"])
+            contract_key = (market, row["symbol"], row["strategy_mode"], row["contract_symbol"])
             contract_ref = contract_ref_map.get(contract_key)
             if contract_ref is None:
                 contract_ref = f"ctr_{len(contract_ref_map) + 1:04d}"
@@ -1756,10 +1543,10 @@ def export_weekly_analysis_snapshot(
             }
         )
 
-    # 8. Assemble closed Weekly snapshot & fact table from scratch (§3.3).
+    # 8. Assemble closed Weekly snapshot & fact table from scratch.
     scope = {
-        "account_alias": auth.account_alias,
-        "market": auth.market,
+        "account_alias": account_alias,
+        "market": market,
         "as_of": period["as_of_utc"],
         "schema_version": SNAPSHOT_SCHEMA_VERSION,
     }
@@ -1806,29 +1593,14 @@ def export_weekly_analysis_snapshot(
         "facts": facts,
     }
 
-    # Final fail-closed egress scan over the entire outbound package (P1 / T08).
-    # Closed protocol keys and verified closed-domain enum/ref/timestamp/ticker values are distinguished
-    # from untrusted free text so benign collisions with other-account labels or bad error paths cannot
-    # break fixed business fields while real sensitive identifiers and patterns remain strictly blocked.
-    validate_egress_payload(
-        outbound_package,
-        context="weekly_outbound_package",
-        forbidden_literals=forbidden_literals,
-        reject_control_commands=True,
-        allowed_keys=_WEEKLY_OUTBOUND_ALLOWED_KEYS,
-        trusted_value_validators=_build_weekly_outbound_value_validators(authorized_symbol_set),
-    )
-
     snapshot_sha256 = canonical_json_sha256({"snapshot": weekly_snapshot, "facts": facts})
 
     # Trusted local-only version record (never leaves trusted domain).
     trusted_versions = {
         "source_run_id": source_run_id,
+        "config_source": config_source,
         "report_sha256": report_sha256,
         "evidence_sha256": evidence_sha256,
-        "scope_manifest_sha256": auth.manifest_sha256,
-        "config_generation_id": auth.config_generation_id,
-        "config_sha256": auth.config_sha256,
         "exporter_rule_version": EXPORTER_RULE_VERSION,
         "snapshot_schema_version": SNAPSHOT_SCHEMA_VERSION,
         "fact_table_schema_version": FACT_TABLE_SCHEMA_VERSION,
@@ -1844,7 +1616,7 @@ def export_weekly_analysis_snapshot(
         snapshot_sha256=snapshot_sha256,
         trusted_versions=trusted_versions,
         trusted_versions_sha256=trusted_versions_sha256,
-        authorization=auth,
+        scope=export_scope,
     )
 
 
@@ -1854,5 +1626,6 @@ __all__ = [
     "KNOWN_STAGE_CODES",
     "MAX_ARTIFACT_BYTES",
     "WeeklyAnalysisExport",
+    "WeeklyExportScope",
     "export_weekly_analysis_snapshot",
 ]

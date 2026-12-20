@@ -14,7 +14,8 @@ from src.application.agent_tools import scheduled_tasks_impl
 from src.application.config_yaml import build_yaml_runtime_config_file
 from src.application.inbound.feishu_ws import FeishuWsSettings, handle_feishu_ws_event
 from tests.test_inbound_feishu_ws import _message_payload
-from src.application.bot import channel_facade, runtime, tools
+from src.application.bot import channel_facade, runtime
+from src.application.tool_execution import execute_tool
 
 
 REPO = Path(__file__).resolve().parents[1]
@@ -109,9 +110,7 @@ def _verify_silent_text_and_readers(tmp_path, config, market, text, names):
     assert out["ok"] and out["data"]["inbound"]["status"] == "ignored"
     assert not replies
     for name in names:
-        payload, error = tools.build_tool_payload(name, {}, fixed_input={"config_path": str(config), "config_key": market})
-        assert error is None, error
-        result = tools.call_read_tool(name, payload, allowed_tools=(name,))
+        result = execute_tool(name, {"config_path": str(config), "config_key": market})
         assert result["ok"], result
 
 

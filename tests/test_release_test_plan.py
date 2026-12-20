@@ -112,19 +112,16 @@ def test_release_test_plan_maps_bot_changes_to_minimal_runtime_gate() -> None:
     [
         ".github/workflows/_release-reusable.yml",
         ".github/workflows/guardrails.yml",
-        "scripts/bot_p1_eval.py",
         "scripts/install.sh",
         "scripts/release_preflight.sh",
         "src/application/bot/runtime.py",
-        "src/application/bot/host.py",
+        "src/application/bot/host_store.py",
         "src/application/release_test_plan.py",
         "src/application/service_upgrade.py",
         "src/application/setup/check.py",
         "tests/test_architecture_guards.py",
         "tests/test_bot_python_runtime.py",
         "tests/test_pi_retirement.py",
-        "tests/test_bot_p1_eval.py",
-        "tests/test_bot_phase1.py",
         "tests/test_bot_conversation_memory.py",
         "tests/test_inbound_control.py",
         "tests/test_setup_check.py",
@@ -136,7 +133,6 @@ def test_release_test_plan_maps_bot_changes_to_minimal_runtime_gate() -> None:
         "tests/e2e/test_service_deploy_e2e.py",
         "tests/test_release_check.py",
         "tests/test_release_test_plan.py",
-        "tests/bot_eval/test_answer_quality.py",
     ],
 )
 def test_release_test_plan_maps_every_python_runtime_surface(changed_file: str) -> None:
@@ -147,8 +143,7 @@ def test_release_test_plan_maps_every_python_runtime_surface(changed_file: str) 
     assert "bot_runtime" in {rule["name"] for rule in plan["matched_rules"]}
     assert not any(command.startswith("npm ") for command in plan["commands"])
     assert any("tests/test_bot_python_runtime.py" in command for command in plan["commands"])
-    assert any("tests/test_bot_p1_eval.py" in command for command in plan["commands"])
-    assert any("tests/bot_eval/test_answer_quality.py" in command for command in plan["commands"])
+    assert any("tests/test_bot_conversation_memory.py" in command for command in plan["commands"])
 
 
 
@@ -182,8 +177,7 @@ def test_release_preflight_maps_to_service_and_python_runtime_gates() -> None:
     assert {"service_release", "bot_runtime"} <= matched_rules
     assert not any(command.startswith("npm ") for command in plan["commands"])
     assert any("tests/test_bot_python_runtime.py" in command for command in plan["commands"])
-    assert any("tests/test_bot_p1_eval.py" in command for command in plan["commands"])
-    assert any("tests/bot_eval/test_answer_quality.py" in command for command in plan["commands"])
+    assert any("tests/test_bot_conversation_memory.py" in command for command in plan["commands"])
     assert any("tests/test_release_test_plan.py" in command for command in plan["commands"])
 
 
@@ -387,8 +381,6 @@ def test_release_workflow_gates_python_runtime() -> None:
     workflow = root / ".github" / "workflows" / "_release-reusable.yml"
     required_suites = (
         "tests/test_bot_python_runtime.py",
-        "tests/test_bot_p1_eval.py",
-        "tests/test_bot_phase1.py",
         "tests/test_bot_conversation_memory.py",
         "tests/test_inbound_control.py",
         "tests/test_setup_check.py",
@@ -397,7 +389,6 @@ def test_release_workflow_gates_python_runtime() -> None:
         "tests/*/test_service_deploy_*.py",
         "tests/test_release_check.py",
         "tests/test_release_test_plan.py",
-        "tests/bot_eval/test_answer_quality.py",
     )
 
     text = workflow.read_text(encoding="utf-8")
@@ -583,14 +574,14 @@ def test_release_preflight_non_full_mode_keeps_focused_tests(tmp_path: Path) -> 
     assert pytest_commands == [
         "-m pytest tests/test_bot_python_runtime.py",
         (
-            "-m pytest tests/test_bot_phase1.py tests/test_bot_conversation_memory.py "
-            "tests/test_bot_p1_eval.py tests/test_inbound_control.py "
+            "-m pytest tests/test_bot_conversation_memory.py "
+            "tests/test_inbound_control.py "
             "tests/test_setup_check.py "
             "tests/test_cli_operator_commands.py tests/test_install_script.py "
             "tests/e2e/test_service_deploy_e2e.py "
             "tests/integration/test_service_deploy_integration.py "
             "tests/unit/test_service_deploy_unit.py tests/test_release_check.py "
-            "tests/test_release_test_plan.py tests/bot_eval/test_answer_quality.py"
+            "tests/test_release_test_plan.py"
         ),
         "-m pytest tests/test_agent_plugin_contract.py tests/test_agent_plugin_smoke.py",
         "-m pytest tests/test_research.py tests/test_research_archive.py",

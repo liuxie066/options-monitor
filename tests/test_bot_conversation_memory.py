@@ -10,16 +10,9 @@ from contextlib import closing
 
 import pytest
 
-from src.application.bot import channel_facade, tools as bot_tools
-from src.application.bot.contracts import AppResult, BotRequest, BotScope, new_id
-from tests.bot_test_support import (
-    _TEST_MODEL,
-    ModelTurn,
-    ToolCall,
-    run_contract,
-)
+from src.application.bot import channel_facade
+from src.application.bot.contracts import AppResult, ExecutionContract, new_id
 from src.application.bot.host_store import BotHostStore, ReplyPayloadConflictError
-from src.application.bot.service import prepare_contract
 from src.interfaces.cli import bot_ops
 from src.interfaces.cli.bot_ops import add_bot_commands, handle_bot_command
 from src.application.conversation_scope import derive_session_id
@@ -378,12 +371,12 @@ def test_cancel_and_commit_compare_and_set_have_exactly_one_winner(tmp_path) -> 
 
 @pytest.mark.parametrize("initialize", [False, True])
 def test_readiness_reader_allows_concurrent_admission_writer(tmp_path, monkeypatch, initialize) -> None:
-    from src.application.bot import migration
+    from src.application.bot import host_store
 
     store = _store(tmp_path, "readiness_race")
     reading = threading.Event()
     release = threading.Event()
-    tables = migration._tables
+    tables = host_store._tables
 
     def hold_read_snapshot(conn):
         conn.execute("BEGIN")
@@ -392,7 +385,7 @@ def test_readiness_reader_allows_concurrent_admission_writer(tmp_path, monkeypat
         assert release.wait(2)
         return names
 
-    monkeypatch.setattr(migration, "_tables", hold_read_snapshot)
+    monkeypatch.setattr(host_store, "_tables", hold_read_snapshot)
     with ThreadPoolExecutor(max_workers=1) as pool:
         reader = (pool.submit(store._ensure_schema) if initialize
                   else pool.submit(store.is_cancel_requested, "readiness_race"))
@@ -405,7 +398,7 @@ def test_readiness_reader_allows_concurrent_admission_writer(tmp_path, monkeypat
         finally:
             release.set()
         reader.result(timeout=2)
-    monkeypatch.setattr(migration, "_tables", tables)
+    monkeypatch.setattr(host_store, "_tables", tables)
     assert store.claim_admission_decision("readiness_race", "commit") == "cancel"
 
 
@@ -543,18 +536,15 @@ def test_channel_capacity_exhaustion_does_not_invoke_model_runtime(
 
 
 def _contract(text: str):
-    prepared = prepare_contract(
-        BotRequest(
-            request_id=new_id("req"),
-            source_entry="test",
-            user_message=text,
-            explicit_scope=BotScope(config_key="us"),
-            execution_environment="local",
-        ),
-        reference_year=2026,
+    return ExecutionContract(
+        contract_id=new_id("contract"),
+        request_id=new_id("req"),
+        scene_name="om_chat",
+        execution_environment="local",
+        input={"user_message": text, "config_key": "us"},
+        policy={"read_only": True},
+        decision_trace={},
     )
-    assert not isinstance(prepared, AppResult)
-    return prepared
 
 
 def test_cancel_survives_short_schema_writer_contention(tmp_path, monkeypatch) -> None:

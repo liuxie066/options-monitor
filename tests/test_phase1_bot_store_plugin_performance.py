@@ -11,7 +11,6 @@ from contextlib import closing
 import pytest
 
 from src.application import plugin_runtime
-from src.application.bot import migration
 from src.application.bot.control.audit import InboundAuditStore
 from src.application.bot.control.config_loader import load_bot_config
 from src.application.bot.host_store import BotHostStore
@@ -90,30 +89,9 @@ def test_cancel_observes_external_commit_and_ignores_rollback(tmp_path, wal):
         assert store.is_cancel_requested("run")
 
 
-def test_warm_readiness_rechecks_manifest_and_database_identity(tmp_path):
+def test_warm_readiness_rejects_legacy_copilot_tables(tmp_path):
     store = _host(tmp_path)
-    with closing(sqlite3.connect(store.path)) as conn, conn:
-        conn.execute(f"CREATE TABLE {migration.MARKER}(version TEXT, database_id TEXT)")
-        conn.execute(f"INSERT INTO {migration.MARKER} VALUES (?, 'good')", (migration.VERSION,))
-    manifest = tmp_path / "bot-migration.json"
-    contents = {
-        "database": str(store.path),
-        "backup": str(store.path.with_name("host.sqlite3.pre-bot.sqlite3")),
-        "version": migration.VERSION,
-        "status": "complete",
-        "database_id": "good",
-    }
-    manifest.write_text(json.dumps(contents))
     assert not store.is_cancel_requested("run")
-    assert not store.is_cancel_requested("run")
-
-    manifest.write_text(json.dumps({**contents, "database_id": "fake"}))
-    with pytest.raises(ValueError, match="identity mismatch"):
-        store.is_cancel_requested("run")
-    manifest.unlink()
-    with pytest.raises(ValueError, match="manifest missing"):
-        store.is_cancel_requested("run")
-    manifest.write_text(json.dumps(contents))
     replacement = tmp_path / "replacement.sqlite3"
     with closing(sqlite3.connect(replacement)) as conn:
         conn.execute("CREATE TABLE copilot_runs(value TEXT)")
