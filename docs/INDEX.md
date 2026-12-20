@@ -83,7 +83,7 @@
 - [Runtime Status History Query PRD](RUNTIME_STATUS_HISTORY_QUERY_PRD.md)：历史查询请求内去重与按需装配的已确认需求和开发分支验证；不代表已经部署。
 - [Runtime Failure Evidence and Retention Design](RUNTIME_FAILURE_EVIDENCE_DESIGN.md)：Tick/OpenD 故障终态、取证可读性与保留预览的当前合同。
 - [Runtime Failure Operations](RUNTIME_FAILURE_OPERATIONS.md)：Tick 故障取证、审计时间窗、drift 导出与只读回收预览。
-- [Phase 1b Production Baseline](OM_PHASE1B_PRODUCTION_BASELINE.md)：1b-0 阿里云实机验收基线、选项 A UDS 认证代理与 DeepSeek 本地 shim 契约、模式 B 默认关闭边界。
+- [Mode B 当前生产实现](OM_PHASE1B_PRODUCTION_BASELINE.md#当前生产实现mode-b-平台支持边界)：私聊 `/prompt` 与周报 AI 当前仅支持 Linux + systemd，含实机基线及与 dayu-research 的对照。另见[双端统一轻沙箱目标架构（待实施）](OM_PHASE1B_PRODUCTION_BASELINE.md#目标架构双端统一轻沙箱待实施)。
 - [Dependency Graph](https://github.com/liuxie066/options-monitor/blob/main/docs/DEPENDENCY_GRAPH.md)：由生成脚本维护的 Python import graph。
 
 ## Tool Gateway、Bot 与消息入口

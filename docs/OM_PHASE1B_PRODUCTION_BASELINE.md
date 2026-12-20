@@ -9,6 +9,26 @@
 - `src/application/analysis/production_adapter.py`：Mode B 单任务宿主机执行器（默认开启，支持显式关闭回退安全拒绝）。
 - `src/application/analysis/live_runtime.py`：宿主机 DeepSeek 凭据读取（零落盘）、私聊 `/prompt` 适配与周报 AI 分析编排。
 
+## 当前生产实现：Mode B 平台支持边界
+
+[OM 本体部署](DEPLOY_LINUX_MAC.md)支持 Linux（systemd）和 macOS（launchd）。**私聊 `/prompt` 与周报 AI 的 Mode B 生产执行仅支持 Linux + systemd**，还需下文的沙箱和 Runner。分析入口默认开启，macOS 上一旦进入 `default_systemd_executor`，执行器就返回 `ADAPTER_NON_LINUX_HOST`，不会退回宿主机直接运行 Codex。凭据等前置检查可能更早失败。周报 AI 失败不影响原始 `config_review` 产物和成功退出码。
+
+第 1 至 4 节记录当前生产基线。Linux 实机验收使用只读 squashfs 根镜像（`RootImage`）和固定的 ELF64 Runner。[双端统一轻沙箱](#目标架构双端统一轻沙箱待实施)尚未实施。
+
+### 现状对照：OM 与 dayu-research 网站执行 Agent
+
+对照范围为 `dayu-research` 提交 `d253e34f888d` 的投研网站执行启动器 A 及其一次性 Agent。依据为 `dayu-research/README.md` 和 `dayu-research/src/website/` 下的 `README.md`、`launch.py`、`jobs.py`、`scheduler_bridge.py`。原常驻调度 Agent 不在比较范围内。
+
+| 维度 | OM Mode B | dayu-research 网站执行 Agent | 差异来源 |
+|---|---|---|---|
+| 目标系统 | Linux systemd 单任务服务 | 网站启动检查 Darwin 和 `/usr/bin/sandbox-exec` | 平台依赖仅限各自的执行路径 |
+| 外层沙箱 | `systemctl start --wait` 启动实例，systemd 限制身份、挂载、网络和系统调用 | `sandbox-exec -f` 加载按角色生成的 Seatbelt 策略，子进程继承限制 | 隔离机制随平台变化，放行范围由产品决定 |
+| Runner 与启动 | 固定 Linux x86_64 musl Codex 0.128.0，校验 ELF 与 SHA-256。镜像默认入口 `/entry.sh`，`codex exec` 以只读、临时模式从 stdin 接收输入 | 安装时复制本机 `codex-agent-run`，任务用 `--provider`、`--cwd`、`--prompt-file`、`--no-persist --full-access` 启动。Full Access 仍受 Seatbelt 限制 | 二进制格式取决于平台，版本固定、封装与权限是实现选择 |
+| 文件与 Home | 只读根镜像或根目录，屏蔽宿主 Home。只读 `/input`，结果写入 `/out`，`HOME=/out/home` | 清空继承环境后设置专用 HOME，按安装版本隔离 `CODEX_HOME` 和 `CODEX_SQLITE_HOME`。允许读写指定研究目录，不导入宿主会话、MCP、hooks 或插件 | 挂载与路径策略是平台机制，快照或研究目录是业务选择 |
+| 网络与模型协议 | 私有网络内经环回桥接到 `/proxy/model.sock`。宿主 UDS 代理将 Responses 与 DeepSeek Chat Completions 双向转换，也支持原生 Responses 透传 | A 默认允许公网 DNS、HTTP、HTTPS。provider 需要本机 shim 时显式用 `--allow-local-port` 放行。独立调度代理只对接指定调度线程，不做模型协议转换 | 网络控制手段随平台变化，是否统一代理与转换由产品决定 |
+| 凭据 | 宿主从 systemd 凭据或下文所列回退来源取密钥，转发时注入。沙箱仅持任务用 dummy token | `prepare_agent_home` 复制选定模型配置、规则及存在的 `auth.json`（0600）。执行身份与同权限工具之间没有凭据隔离 | 凭据存储接口随平台变化，工具能否接触凭据是设计选择 |
+| 交互与工具 | 单轮交付，一次请求对应一份经校验的 `om.analysis.result.v1`。代理支持函数调用和结果回传，单任务默认最多 16 次代理请求 | 一次性 Agent 可按研究协议自主多轮调用工具、读写产物并给出最终答复。补充请求另启 Agent，沿用任务产物 | 产品定位决定交付形式。一次 JSON 交付可包含多次模型请求和工具调用 |
+
 ## 1. 1b-0 阿里云实机验收基线（已解除阻断）
 
 以下参数已在阿里云 Linux 实机完成验收，作为 Phase 1b-1 生产代码与静态校验的固定真源（对应实现 `src/application/analysis/production_baseline.py`）：
@@ -74,3 +94,40 @@
      - `runtime-files` 模式（如 `options-monitor-report-config-review.service` 与使用 `zzzz-secret-runtime-files.conf` 的 `options-monitor-feishu-ws.service`）：通过 `options-monitor-materialize-service-credentials` 的 `--credential-id om-llm-deepseek-api-key` 物化至 `/run/options-monitor/credentials/<unit>/om-llm-deepseek-api-key`；
      - `load-credential-encrypted` 模式：由 `service_deploy` 在 `bot.enabled=true` 且分析未显式关闭时自动绑定 `LoadCredentialEncrypted=om-llm-deepseek-api-key:/etc/credstore.encrypted/om-llm-deepseek-api-key`（即使旧 `bot.llm.enabled=false` 也不再裁掉）。
 - 离线验收测试位于 `tests/test_pr1b1_production_wiring.py` 与 `tests/test_pr2_live_analysis_wiring.py`，全部使用本机回环 mock 上游与注入执行器，不访问公网或阿里云 ECS。
+
+---
+
+## 目标架构：双端统一轻沙箱（待实施）
+
+**以下是设计方向，尚未实施或验收。** 当前部署仍以[现行生产基线](#当前生产实现mode-b-平台支持边界)为准。
+
+### 统一执行方式
+
+两端都计划使用**宿主机本机 Codex + 隔离的 `CODEX_HOME` + 一层平台沙箱**。Linux 将移除专用 squashfs 根镜像（`RootImage`），不再统一打包维护单一固定的 Linux ELF64 产物。各平台改为核对本机 Codex 的可执行路径、架构、版本及参数兼容性。任务只使用专用 Home，不继承个人 Codex 配置、会话或凭据。
+
+- **Linux** 用 systemd 路径白名单限定本机程序、依赖和任务目录，配合 `ProtectSystem=strict`、`ProtectHome=yes`，仅开放必要的写入路径。
+- **macOS** 用 `sandbox-exec` 加载 Seatbelt 路径白名单，覆盖同样的程序、依赖和任务目录。
+
+安全边界以 dayu-research 网站执行 Agent 为上限，不额外叠加沙箱。OM 仍按任务交付一份 JSON，保留超时、取消和清场语义。
+
+### 网络、凭据与可复用层
+
+两端计划开放 DNS、HTTP、HTTPS（53、80、443），同时阻断非白名单回环端口，保护 OpenD、PM 和本机控制面。目的地址限制按平台区分。
+
+- **阶段一（Linux ECS）**：宿主机 Codex 安装在 `/usr/local/bin/codex`，取消固定的二进制 SHA-256 锁，启动前校验可执行性和 `codex exec` 必需参数兼容性并缓存结果。用 systemd 的 `IPAddressDeny` 阻断私网及云元数据地址，覆盖 `169.254.0.0/16`（含 `169.254.169.254`）和 `100.64.0.0/10`（含阿里云 `100.100.100.200`）。轻量静态 `nftables` 规则仅针对 UID 999，回环只放行白名单桥接端口，公网出站仅放行 53、80、443。
+- **阶段二（macOS）**：`sandbox-exec` 的 Seatbelt 网络规则不支持按具体 IP 或 CIDR 过滤，按协议、端口和 socket 分四步限制出站：默认拒绝，放行必要的 Unix socket 和 53、80、443，拒绝 `localhost:*`，最后仅放行本机任务桥接端口。与 dayu-research 一致，接受这一原生上限，**无法按 CIDR 阻断 RFC1918 局域网**，允许的端口仍可能访问内网服务。
+
+模型请求仍通过宿主机 UDS 代理完成协议转换和鉴权。真实 DeepSeek API Key 仅由宿主机在转发时注入，不进入沙箱。Linux 复用现有宿主凭据读取路径，macOS 将接入[现有 Login Keychain](SECRET_STORAGE.md) 的 `llm.deepseek.api_key`。
+
+共用代码沿用 `contracts.py` 的严格 JSON 和账户检查、`weekly_export.py` 的 `export_weekly_analysis_snapshot` 与事实表聚合、`live_runtime.py` 的私聊和周报编排、`production_baseline.py` 的结果校验，以及 `uds_auth_proxy.py` 的 `UdsAuthProxyServer`、协议转换和凭据回调。
+
+### 残余风险：公网外访与数据外泄
+
+**允许公网外访意味着放弃现行 Mode B 通过内核隔离阻止沙箱直接联网外传数据的保证。** 宿主代理能保护 API Key，但无法约束沙箱另行发出的公网请求。
+
+风险评估须将脱敏后的真实持仓、收益快照视为敏感输入。后续若引入联网检索或外部网页读取，网页中的恶意指令可能通过间接提示注入（prompt injection）诱导工具把快照内容发送到外部站点。落地时须按场景显式评估外泄风险，必要时收紧相关任务的公网访问范围。
+
+### 分步落地与验收（待实施）
+
+1. **阶段一，先精简 Linux。** 保留输入输出契约和宿主代理，将镜像执行器切换为本机 Codex、隔离的 `CODEX_HOME` 和 systemd 薄沙箱。在 ECS 实机重新验证私聊与周报、公网放行、本地服务与内网及云元数据阻断、凭据隔离和任务清理。现有镜像验收结果不覆盖这条新路径。
+2. **阶段二，再对齐 macOS。** 在同一执行器抽象下新增 Seatbelt 实现，接通 Login Keychain 和 launchd，补齐安装说明。在 macOS 实机按上述 Seatbelt 边界完成验收后，再更新[部署指南](DEPLOY_LINUX_MAC.md)和[文档索引](INDEX.md)中的平台支持声明。

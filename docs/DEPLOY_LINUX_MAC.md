@@ -1,6 +1,6 @@
 # Linux / Mac Deployment
 
-这份文档用于把 `options-monitor` 部署成长期运行的本机服务。Linux 和 Mac 共用同一套 CLI，差别只在服务管理器。
+这份文档用于把 `options-monitor` 部署成长期运行的本机服务。OM 本体在 Linux（systemd）和 macOS（launchd）共用同一套 CLI。私聊 `/prompt` 和周报 AI 当前仅支持 Linux + systemd，部署请按 [Mode B 现行生产基线](OM_PHASE1B_PRODUCTION_BASELINE.md#当前生产实现mode-b-平台支持边界)执行。[双端统一轻沙箱](OM_PHASE1B_PRODUCTION_BASELINE.md#目标架构双端统一轻沙箱待实施)仍待实施，尚不能用于部署。
 
 ## 1. 运行时目录契约
 
