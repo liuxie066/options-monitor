@@ -1,0 +1,345 @@
+{
+  "schema_version": "release_delta_coverage.v2",
+  "target_version": "4.6.105",
+  "base": {
+    "tag": "v4.6.104",
+    "commit": "7af41b0da299e22461fe12e0712fa4c1db0317b3"
+  },
+  "reviewed_head": "901ffbcd30a4a6f3602d5bfeca57c44cd7ba2f2e",
+  "commits": [
+    {
+      "sha": "5fe2083ae44a105c3f39f90d46f102e10c404994",
+      "subject": "refactor(bot): decouple deterministic diagnostics, read permissions, and outbox schema (Phase 0a)"
+    },
+    {
+      "sha": "67c979829e0c533410971c072bfd4cc6559926f5",
+      "subject": "feat(bot): enforce trusted channel origin, close implicit model fallback, and harden outbox/audit retention (Phase 0b)"
+    },
+    {
+      "sha": "37942a48f3974d34d6fef4e49c485ab4d8f27c2f",
+      "subject": "refactor(bot): retire legacy LLM harness modules, migrate tests, and record public surface retirements (Phase 3a)"
+    },
+    {
+      "sha": "b71fb7f162c9e97786b6c5c54c1d5322c7bdc50f",
+      "subject": "test(upgrade): align bot runtime smoke mock and 86f0582 baseline restoration for PR-1"
+    },
+    {
+      "sha": "a4b5c0ab535094c4b37c642737c5ebb7ce0bfd1a",
+      "subject": "test(pr1): avoid private service_upgrade attr in deploy integration test"
+    },
+    {
+      "sha": "4eaadeb2b07ff6cb46e3eb4e619329f783dc49c9",
+      "subject": "Merge pull request #1503 from liuxie066/feat/om-deharness-pr1-phase0ab"
+    },
+    {
+      "sha": "b33ba8b7f9b5751b34beb8502a71f687f57c3932",
+      "subject": "feat(analysis): add Phase 1a weekly single-account export, claim validation, and egress guard"
+    },
+    {
+      "sha": "05aef0247e58633f514c98481e67c2e05b3503be",
+      "subject": "Merge pull request #1504 from liuxie066/feat/om-deharness-pr2-phase1a"
+    },
+    {
+      "sha": "e90e5eb49851bb716f11d2889734e0e86cf3f00c",
+      "subject": "feat(analysis): add Phase 1b-0/1b-1/1c offline trial, budget, runner, and draft validation foundation"
+    },
+    {
+      "sha": "5c773711dd90b67df831549e5686de887798c0cd",
+      "subject": "fix(analysis): make egress_guard suffix and credential regexes linear-time (CodeQL ReDoS)"
+    },
+    {
+      "sha": "fc5588f1cc2e3f10849cf0fdfebd0125644f6dbd",
+      "subject": "test(pr3): bound full-pipeline ReDoS test wall-clock budget for CI runners"
+    },
+    {
+      "sha": "42a9d284da94eb937122727b676a4811b45e416b",
+      "subject": "Merge pull request #1505 from liuxie066/feat/om-deharness-pr3-phase1bc"
+    },
+    {
+      "sha": "1036fd3273fd23f5889987b09de89236817d40b2",
+      "subject": "feat(analysis): add Phase 2 private-chat offline analysis implementation and docs"
+    },
+    {
+      "sha": "933d1252e9cf49363887cb99757cd4b85aff5cbb",
+      "subject": "Merge pull request #1506 from liuxie066/feat/om-deharness-pr4-phase2"
+    },
+    {
+      "sha": "945dfa6a7d64d9d541ea5e443a9aa5dbce890044",
+      "subject": "refactor(deploy): decouple group-query Bot/API deployment and auto-recovery (Phase 3b)"
+    },
+    {
+      "sha": "dd73e3f83585be9dc4fe660dde889e9c5711cbfd",
+      "subject": "Merge pull request #1507 from liuxie066/feat/om-deharness-pr5-phase3b"
+    },
+    {
+      "sha": "3d12eed76710d44959c820c2f64f93e8a0409a65",
+      "subject": "feat(analysis): add Phase 1b-1 UDS auth proxy, DeepSeek shim, and Mode B baseline adapter"
+    },
+    {
+      "sha": "02659d48c43a1c9b3e704a049638f0d90a0fb29e",
+      "subject": "Merge pull request #1509 from liuxie066/feat/om-deharness-phase1b1-production-wiring"
+    },
+    {
+      "sha": "c7853254b1b319527de2b477381a88fd3ee92446",
+      "subject": "fix(analysis): apply Phase 1b-1 ECS and Codex 0.128.0 compatibility fixes"
+    },
+    {
+      "sha": "26a40909d88b29f6f639fb6ba151465f38ec4f01",
+      "subject": "Merge pull request #1510 from liuxie066/feat/om-deharness-phase1b1-ecs-compat-fixes"
+    },
+    {
+      "sha": "7da22e721696337c8d2883e747cdddef1e5b1772",
+      "subject": "refactor(analysis): simplify UDS shim to protocol translation and API key injection"
+    },
+    {
+      "sha": "cf09577e92bcdc710176dd4a81eda9e5666e5596",
+      "subject": "fix(analysis): resolve Phase 1b-1 adapter and DeepSeek shim critical/high findings (#02,#03,#04,#12-#16)"
+    },
+    {
+      "sha": "f25ae85a4bef4fdbe6177f336aaab711fa85f12e",
+      "subject": "fix(bot,drift): resolve live hot-path high findings (#05,#08,#09)"
+    },
+    {
+      "sha": "cc375a78dd7704425e2faa78c234eb67783d987e",
+      "subject": "fix(analysis): resolve Phase 1a export, egress guard, and Phase 2 critical/high findings (#01,#10,#11,#17-#20)"
+    },
+    {
+      "sha": "a0fa72585afde50312dcc0844b9a1afd82368d81",
+      "subject": "Merge pull request #1511 from liuxie066/refactor/om-simplify-shim-protocol-only"
+    },
+    {
+      "sha": "e125dc6c6b99a30d210e475a5b6bae7ecfbfdeab",
+      "subject": "test: read complete loopback error response"
+    },
+    {
+      "sha": "901ffbcd30a4a6f3602d5bfeca57c44cd7ba2f2e",
+      "subject": "Merge pull request #1517 from liuxie066/fix/om-chunked-bridge-test-recv-loop"
+    }
+  ],
+  "release_notes": [
+    {
+      "category": "New Features",
+      "text": "新增离线周报与私聊分析隔离管线（Phase 1a/1b/1c/2）：支持单账户周报脱敏导出、外发护栏（egress guard）与声明校验，提供 Mode B 沙箱离线试跑/预算/草案验收、私聊离线提示词执行路径以及默认关闭的 Phase 1b-1 UDS 认证代理与 Mode B 单任务生产适配器（#1504、#1505、#1506、#1509）。",
+      "commits": [
+        "b33ba8b7f9b5751b34beb8502a71f687f57c3932",
+        "05aef0247e58633f514c98481e67c2e05b3503be",
+        "e90e5eb49851bb716f11d2889734e0e86cf3f00c",
+        "42a9d284da94eb937122727b676a4811b45e416b",
+        "1036fd3273fd23f5889987b09de89236817d40b2",
+        "933d1252e9cf49363887cb99757cd4b85aff5cbb",
+        "3d12eed76710d44959c820c2f64f93e8a0409a65",
+        "02659d48c43a1c9b3e704a049638f0d90a0fb29e"
+      ]
+    },
+    {
+      "category": "Improvements",
+      "text": "完成 OM 去自研 Harness 主线收口（Phase 0a/0b/3a/3b）：退役旧版自研 LLM Harness 模块，解耦确定性诊断、读权限与发件箱架构，强制可信渠道来源与关闭隐式模型回退，并将群查询 Bot/API 与自动恢复解耦（#1503、#1507）。",
+      "commits": [
+        "5fe2083ae44a105c3f39f90d46f102e10c404994",
+        "67c979829e0c533410971c072bfd4cc6559926f5",
+        "37942a48f3974d34d6fef4e49c485ab4d8f27c2f",
+        "b71fb7f162c9e97786b6c5c54c1d5322c7bdc50f",
+        "a4b5c0ab535094c4b37c642737c5ebb7ce0bfd1a",
+        "4eaadeb2b07ff6cb46e3eb4e619329f783dc49c9",
+        "945dfa6a7d64d9d541ea5e443a9aa5dbce890044",
+        "dd73e3f83585be9dc4fe660dde889e9c5711cbfd"
+      ]
+    },
+    {
+      "category": "Improvements",
+      "text": "将 Phase 1b-1 UDS 代理 shim 精简为纯 OpenAI Responses API 与 DeepSeek Chat Completions 双向协议转换及 API Key 注入，移除冗余安检与洗工具拦截，保持标准 function/tool_calls 兼容（#1511）。",
+      "commits": [
+        "7da22e721696337c8d2883e747cdddef1e5b1772",
+        "a0fa72585afde50312dcc0844b9a1afd82368d81"
+      ]
+    },
+    {
+      "category": "Bug Fixes",
+      "text": "修复 Phase 1b-1 ECS 与 Codex 0.128.0 沙箱兼容性问题，并清零本轮全量深度审查中锁定范围内的全部 18 项严重与高危缺陷，覆盖 Mode B 适配器与 DeepSeek shim 协议边界、现役 Bot 与漂移检测热路径、周报导出时间精度、egress guard 正则线性时间/校验及私聊离线执行边界（#1505、#1510、#1511）。",
+      "commits": [
+        "5c773711dd90b67df831549e5686de887798c0cd",
+        "fc5588f1cc2e3f10849cf0fdfebd0125644f6dbd",
+        "c7853254b1b319527de2b477381a88fd3ee92446",
+        "26a40909d88b29f6f639fb6ba151465f38ec4f01",
+        "cf09577e92bcdc710176dd4a81eda9e5666e5596",
+        "f25ae85a4bef4fdbe6177f336aaab711fa85f12e",
+        "cc375a78dd7704425e2faa78c234eb67783d987e",
+        "a0fa72585afde50312dcc0844b9a1afd82368d81"
+      ]
+    }
+  ],
+  "no_release_note": [
+    {
+      "commit": "e125dc6c6b99a30d210e475a5b6bae7ecfbfdeab",
+      "reason": "Test-only reliability fix in tests/test_pr1b1_production_wiring.py to loop sock.recv() until EOF; no user-facing or runtime change."
+    },
+    {
+      "commit": "901ffbcd30a4a6f3602d5bfeca57c44cd7ba2f2e",
+      "reason": "Merge commit for test-only reliability fix PR #1517; no user-facing or runtime change."
+    }
+  ],
+  "design_evidence": [
+    {
+      "commit": "5fe2083ae44a105c3f39f90d46f102e10c404994",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1503"
+      ]
+    },
+    {
+      "commit": "67c979829e0c533410971c072bfd4cc6559926f5",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1503"
+      ]
+    },
+    {
+      "commit": "37942a48f3974d34d6fef4e49c485ab4d8f27c2f",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1503"
+      ]
+    },
+    {
+      "commit": "b71fb7f162c9e97786b6c5c54c1d5322c7bdc50f",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1503"
+      ]
+    },
+    {
+      "commit": "a4b5c0ab535094c4b37c642737c5ebb7ce0bfd1a",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1503"
+      ]
+    },
+    {
+      "commit": "4eaadeb2b07ff6cb46e3eb4e619329f783dc49c9",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1503"
+      ]
+    },
+    {
+      "commit": "b33ba8b7f9b5751b34beb8502a71f687f57c3932",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1504"
+      ]
+    },
+    {
+      "commit": "05aef0247e58633f514c98481e67c2e05b3503be",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1504"
+      ]
+    },
+    {
+      "commit": "e90e5eb49851bb716f11d2889734e0e86cf3f00c",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1505"
+      ]
+    },
+    {
+      "commit": "5c773711dd90b67df831549e5686de887798c0cd",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1505"
+      ]
+    },
+    {
+      "commit": "fc5588f1cc2e3f10849cf0fdfebd0125644f6dbd",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1505"
+      ]
+    },
+    {
+      "commit": "42a9d284da94eb937122727b676a4811b45e416b",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1505"
+      ]
+    },
+    {
+      "commit": "1036fd3273fd23f5889987b09de89236817d40b2",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1506"
+      ]
+    },
+    {
+      "commit": "933d1252e9cf49363887cb99757cd4b85aff5cbb",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1506"
+      ]
+    },
+    {
+      "commit": "945dfa6a7d64d9d541ea5e443a9aa5dbce890044",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1507"
+      ]
+    },
+    {
+      "commit": "dd73e3f83585be9dc4fe660dde889e9c5711cbfd",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1507"
+      ]
+    },
+    {
+      "commit": "3d12eed76710d44959c820c2f64f93e8a0409a65",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1509"
+      ]
+    },
+    {
+      "commit": "02659d48c43a1c9b3e704a049638f0d90a0fb29e",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1509"
+      ]
+    },
+    {
+      "commit": "c7853254b1b319527de2b477381a88fd3ee92446",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1510"
+      ]
+    },
+    {
+      "commit": "26a40909d88b29f6f639fb6ba151465f38ec4f01",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1510"
+      ]
+    },
+    {
+      "commit": "7da22e721696337c8d2883e747cdddef1e5b1772",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1511"
+      ]
+    },
+    {
+      "commit": "cf09577e92bcdc710176dd4a81eda9e5666e5596",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1511"
+      ]
+    },
+    {
+      "commit": "f25ae85a4bef4fdbe6177f336aaab711fa85f12e",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1511"
+      ]
+    },
+    {
+      "commit": "cc375a78dd7704425e2faa78c234eb67783d987e",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1511"
+      ]
+    },
+    {
+      "commit": "a0fa72585afde50312dcc0844b9a1afd82368d81",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1511"
+      ]
+    },
+    {
+      "commit": "e125dc6c6b99a30d210e475a5b6bae7ecfbfdeab",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1517"
+      ]
+    },
+    {
+      "commit": "901ffbcd30a4a6f3602d5bfeca57c44cd7ba2f2e",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1517"
+      ]
+    }
+  ]
+}
