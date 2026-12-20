@@ -57,7 +57,7 @@ from src.application.reports.runner import ReportRunContext, execute_report
 from src.interfaces.cli.main import main as cli_main, parse_args
 
 
-TEST_UPSTREAM_SECRET = "sk-deepseek-live-secret-do-not-leak-987654"
+TEST_UPSTREAM_SECRET = "host-only-upstream-token-never-in-sandbox"
 
 
 def _sample_unit_config(jobs_root: str = "/var/lib/om-analysis/jobs") -> ProductionModeBUnitConfig:
@@ -309,14 +309,14 @@ def test_host_deepseek_credential_resolution_order_and_zero_leak(
 ) -> None:
     cred_dir = tmp_path / "creds"
     cred_dir.mkdir()
-    (cred_dir / "om-llm-deepseek-api-key").write_text("  sk-from-systemd-cred\n", encoding="utf-8")
+    (cred_dir / "om-llm-deepseek-api-key").write_text("  host-cred-from-systemd\n", encoding="utf-8")
 
     # 1. Prefer CREDENTIALS_DIRECTORY over env fallback.
     key = read_host_deepseek_api_key(
-        environ={"CREDENTIALS_DIRECTORY": str(cred_dir), "DEEPSEEK_API_KEY": "sk-from-env"},
+        environ={"CREDENTIALS_DIRECTORY": str(cred_dir), "DEEPSEEK_API_KEY": "host-cred-from-env"},
         allow_systemd_creds_decrypt=False,
     )
-    assert key == "sk-from-systemd-cred"
+    assert key == "host-cred-from-systemd"
 
     # 2. Controlled systemd-creds decrypt on Linux when CREDENTIALS_DIRECTORY is absent.
     enc_store = tmp_path / "credstore.encrypted"
@@ -327,7 +327,7 @@ def test_host_deepseek_credential_resolution_order_and_zero_leak(
 
     def _fake_run(argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
         calls.append(list(argv))
-        return subprocess.CompletedProcess(argv, 0, stdout="sk-from-decrypt\n", stderr="")
+        return subprocess.CompletedProcess(argv, 0, stdout="host-cred-from-decrypt\n", stderr="")
 
     monkeypatch.setattr("src.application.analysis.live_runtime.sys.platform", "linux")
     decrypted = read_host_deepseek_api_key(
@@ -336,7 +336,7 @@ def test_host_deepseek_credential_resolution_order_and_zero_leak(
         run_command=_fake_run,
         allow_systemd_creds_decrypt=True,
     )
-    assert decrypted == "sk-from-decrypt"
+    assert decrypted == "host-cred-from-decrypt"
     assert calls == [
         [
             "/usr/bin/systemd-creds",
@@ -350,10 +350,10 @@ def test_host_deepseek_credential_resolution_order_and_zero_leak(
     # 3. Fallback to explicit environment variable.
     assert (
         read_host_deepseek_api_key(
-            environ={"DEEPSEEK_API_KEY": "sk-env-fallback"},
+            environ={"DEEPSEEK_API_KEY": "host-cred-env-fallback"},
             encrypted_store=tmp_path / "missing_store",
         )
-        == "sk-env-fallback"
+        == "host-cred-env-fallback"
     )
 
     # 4. Missing everywhere fails closed without leaking secrets or paths.
@@ -363,7 +363,7 @@ def test_host_deepseek_credential_resolution_order_and_zero_leak(
             encrypted_store=tmp_path / "missing_store",
         )
     assert exc.value.code == "ANALYSIS_CREDENTIAL_MISSING"
-    assert "sk-" not in str(exc.value)
+    assert "host-cred" not in str(exc.value)
 
 
 def test_systemctl_sudo_argv_and_non_root_chgrp_fallback(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
