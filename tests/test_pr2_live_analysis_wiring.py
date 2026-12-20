@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import hashlib
 import http.server
 import json
@@ -21,10 +21,15 @@ from typing import Any
 import pytest
 import yaml
 
-from src.application.analysis.contracts import SNAPSHOT_SCHEMA_VERSION
+from src.application.analysis.contracts import (
+    SNAPSHOT_SCHEMA_VERSION,
+    canonical_json_bytes,
+    canonical_json_sha256,
+)
 from src.application.analysis.live_runtime import (
     ANALYSIS_REQUEST_SCHEMA_VERSION,
     PromptAnalysisOutcome,
+    WEEKLY_ANALYSIS_GUIDANCE,
     build_prompt_analysis_request,
     format_analysis_failure_message,
     is_analysis_enabled,
@@ -1124,3 +1129,594 @@ def test_prompt_request_schema_and_mobile_renderer_boundaries() -> None:
     )
     assert len(rendered) <= 45
     assert "截断" in rendered
+
+
+def test_weekly_analysis_high_volume_production_scale_adapter_input_within_96kib(tmp_path: Path) -> None:
+    """End-to-end 60 scans x 10 symbols x 2 modes x 20 contracts (~9-10 MiB evidence) stays <= 96 KiB into Mode B adapter."""
+    from src.application.reports.strike_metrics import EVIDENCE_SCHEMA, review_window
+
+    symbols_list = ["AAPL", "AMD", "AMZN", "AVGO", "GOOGL", "META", "MSFT", "NFLX", "NVDA", "TSLA"]
+    now_dt = datetime(2026, 11, 12, 4, 0, 0, tzinfo=timezone.utc)
+    end_cutoff = now_dt - timedelta(minutes=5)
+    base_seal = datetime(2026, 11, 9, 1, 0, 0, tzinfo=timezone.utc)
+    scan_count = 60
+    contracts_per_scope = 20
+
+    configs = tmp_path / "configs"
+    configs.mkdir()
+    (configs / "user.hk.json").write_text('{"symbols":[]}', encoding="utf-8")
+    (configs / "user.us.json").write_text(
+        json.dumps(
+            {
+                "symbols": [
+                    {
+                        "symbol": sym,
+                        "sell_put": {"enabled": True, "min_strike": 180 + i * 5, "max_strike": 200 + i * 5},
+                        "sell_call": {"enabled": True, "min_strike": 220 + i * 5, "max_strike": 240 + i * 5},
+                    }
+                    for i, sym in enumerate(symbols_list)
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    prices = tmp_path / "prices.json"
+    prices.write_text(
+        json.dumps(
+            {
+                "generated_at_utc": (end_cutoff - timedelta(minutes=10)).isoformat().replace("+00:00", "Z"),
+                "prices": {sym: 210.0 + i * 5.0 for i, sym in enumerate(symbols_list)},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    snapshots: list[dict[str, Any]] = []
+    expected_scope_reasons: dict[tuple[str, str], dict[str, int]] = {}
+    expected_direction_counts = {
+        "put_strike_below_min": 0,
+        "put_strike_above_max": 0,
+        "call_strike_below_min": 0,
+        "call_strike_above_max": 0,
+    }
+    expected_directional_total = 0
+
+    for scan_idx in range(scan_count):
+        sealed_iso = (base_seal + timedelta(hours=scan_idx)).isoformat().replace("+00:00", "Z")
+        decisions: list[dict[str, Any]] = []
+        scope_keys: list[list[str]] = []
+        for s_idx, sym in enumerate(symbols_list):
+            p_min, p_max = 180.0 + s_idx * 5.0, 200.0 + s_idx * 5.0
+            c_min, c_max = 220.0 + s_idx * 5.0, 240.0 + s_idx * 5.0
+            for mode in ("put", "call"):
+                scope_keys.append([sym, mode])
+                rc = expected_scope_reasons.setdefault((sym, mode), {})
+                for c_idx in range(contracts_per_scope):
+                    opt = "P" if mode == "put" else "C"
+                    contract_sym = f"US.{sym}261120{opt}{int((p_min if mode == 'put' else c_min) + c_idx):06d}"
+                    mod = c_idx % 4
+                    if mod == 0:
+                        accepted = True
+                        rejects: list[dict[str, Any]] = []
+                    elif mod == 1:
+                        accepted = False
+                        reason = "put_strike_above_max" if mode == "put" else "call_strike_below_min"
+                        thr = p_max if mode == "put" else c_min
+                        rejects = [{"reason": reason, "stage": "stage1_hard_constraints", "threshold": thr}]
+                        rc[reason] = rc.get(reason, 0) + 1
+                        expected_direction_counts[reason] += 1
+                        expected_directional_total += 1
+                    elif mod == 2:
+                        accepted = False
+                        reason = "put_strike_below_min" if mode == "put" else "call_strike_above_max"
+                        thr = p_min if mode == "put" else c_max
+                        rejects = [{"reason": reason, "stage": "stage1_hard_constraints", "threshold": thr}]
+                        rc[reason] = rc.get(reason, 0) + 1
+                        expected_direction_counts[reason] += 1
+                        expected_directional_total += 1
+                    else:
+                        accepted = False
+                        rejects = [{"reason": "spread_too_wide", "stage": "stage1_hard_constraints", "threshold": 0.25}]
+                        rc["other"] = rc.get("other", 0) + 1
+                    decisions.append(
+                        {
+                            "candidate_id": f"ev_{scan_idx:02d}_{sym}_{mode}_{c_idx:02d}",
+                            "symbol": sym,
+                            "strategy_mode": mode,
+                            "contract_symbol": contract_sym,
+                            "normalized_input": {
+                                "policy_min_strike": p_min if mode == "put" else c_min,
+                                "policy_max_strike": p_max if mode == "put" else c_max,
+                            },
+                            "opening_decision": {"accepted": accepted, "rejects": rejects},
+                        }
+                    )
+        snapshots.append(
+            {
+                "run_id": f"ecs_scan_{scan_idx:03d}",
+                "account": "acct_primary_secret",
+                "market": "US",
+                "sealed_at_utc": sealed_iso,
+                "scan_mode": "standard",
+                "content_sha256": hashlib.sha256(f"ecs:{scan_idx}".encode()).hexdigest(),
+                "strike_boundary_reason_codes_version": 1,
+                "universe": {"status": "complete", "affected_scopes": []},
+                "scope_keys": scope_keys,
+                "candidate_decisions": decisions,
+            }
+        )
+
+    # Second account snapshot that must stay strictly isolated from account_a export.
+    snapshots.append(
+        {
+            "run_id": "ecs_other_001",
+            "account": "acct_other_secret",
+            "market": "US",
+            "sealed_at_utc": base_seal.isoformat().replace("+00:00", "Z"),
+            "scan_mode": "standard",
+            "content_sha256": hashlib.sha256(b"ecs:other").hexdigest(),
+            "strike_boundary_reason_codes_version": 1,
+            "universe": {"status": "complete", "affected_scopes": []},
+            "scope_keys": [["AAPL", "put"]],
+            "candidate_decisions": [
+                {
+                    "candidate_id": "other_cand_999",
+                    "symbol": "AAPL",
+                    "strategy_mode": "put",
+                    "contract_symbol": "US.AAPL261120P199000",
+                    "normalized_input": {"policy_min_strike": 180.0, "policy_max_strike": 200.0},
+                    "opening_decision": {
+                        "accepted": False,
+                        "rejects": [{"reason": "put_strike_above_max", "stage": "stage1_hard_constraints", "threshold": 200.0}],
+                    },
+                }
+            ],
+        }
+    )
+
+    evidence_file = tmp_path / "candidate_evidence.json"
+    evidence_payload = {
+        "schema_version": EVIDENCE_SCHEMA,
+        "period": review_window(end_cutoff),
+        "exported_at_utc": (now_dt - timedelta(minutes=1)).isoformat().replace("+00:00", "Z"),
+        "source": {"runs_root": "/srv/private/options-monitor/output_runs"},
+        "snapshots": snapshots,
+        "errors": [],
+        "excluded_runs": 0,
+    }
+    evidence_file.write_text(json.dumps(evidence_payload, ensure_ascii=False), encoding="utf-8")
+    assert evidence_file.stat().st_size >= 6 * 1024 * 1024
+
+    runtime = tmp_path / "runtime"
+    definition = report_definition("config_review")
+    assert definition is not None
+    report_receipt = execute_report(
+        definition,
+        ReportRunContext(
+            runtime_root=runtime,
+            configs_root=configs,
+            prices_file=prices,
+            candidate_evidence_file=evidence_file,
+            now=now_dt,
+        ),
+        command=["om", "report", "run", "config_review", "--no-deliver"],
+        deliver=False,
+    )
+    assert report_receipt["ok"] is True
+
+    observed_staged_requests: list[tuple[bytes, dict[str, Any], dict[str, Any]]] = []
+
+    with tempfile.TemporaryDirectory(prefix="om_hv_", dir="/tmp") as short_dir, _MockDeepSeekServer(
+        TEST_UPSTREAM_SECRET
+    ) as mock:
+        upstream = UpstreamEndpointConfig(
+            provider_protocol="deepseek_chat_completions",
+            host="127.0.0.1",
+            port=mock.port,
+            scheme="http",
+            path="/v1/chat/completions",
+            allowed_hosts=frozenset({"127.0.0.1"}),
+            allow_insecure_loopback_http=True,
+        )
+        cfg = ProductionAdapterConfig(
+            unit_config=_sample_unit_config(),
+            upstream=upstream,
+            allowed_models=frozenset({"deepseek-chat"}),
+            jobs_dir=Path(short_dir) / "jobs",
+            enabled=True,
+        )
+        assert cfg.max_input_bytes == 128 * 1024
+
+        def _inspecting_executor(ctx: SandboxExecutionContext) -> SandboxExecutionResult:
+            req_bytes = ctx.input_file.read_bytes()
+            staged_req = json.loads(req_bytes.decode("utf-8"))
+            staged_runtime = json.loads(ctx.runtime_file.read_text(encoding="utf-8"))
+            observed_staged_requests.append((req_bytes, staged_req, staged_runtime))
+
+            assert len(req_bytes) <= 96 * 1024, f"adapter input exceeded 96 KiB: {len(req_bytes)} bytes"
+            assert staged_req["analysis_guidance"] == WEEKLY_ANALYSIS_GUIDANCE
+            assert staged_runtime["snapshot_sha256"] == staged_req["snapshot_sha256"]
+            pkg = staged_req["outbound_package"]
+            recomputed_sha = canonical_json_sha256({"snapshot": pkg["snapshot"], "facts": pkg["facts"]})
+            assert staged_runtime["snapshot_sha256"] == recomputed_sha
+
+            body = json.dumps(
+                {
+                    "model": "deepseek-chat",
+                    "stream": False,
+                    "input": json.dumps(
+                        {
+                            "run_id": staged_runtime["run_id"],
+                            "kind": staged_runtime["kind"],
+                            "scope": staged_runtime["scope"],
+                            "snapshot_sha256": staged_runtime["snapshot_sha256"],
+                        },
+                        ensure_ascii=False,
+                    ),
+                }
+            ).encode("utf-8")
+            status, resp_body = _uds_post_json(
+                ctx.socket_path,
+                "/v1/responses",
+                {"Authorization": f"Bearer {ctx.dummy_client_token}", "Content-Type": "application/json"},
+                body,
+            )
+            assert status == 200
+            parsed = json.loads(resp_body.decode("utf-8"))
+            ctx.result_file.write_text(parsed["output"][0]["content"][0]["text"], encoding="utf-8")
+            return SandboxExecutionResult(exit_code=0)
+
+        adapter = ProductionModeBAdapter(
+            cfg,
+            credential_provider=lambda: TEST_UPSTREAM_SECRET,
+            executor=_inspecting_executor,
+            cleanup_executor=lambda _ctx: None,
+        )
+
+        # Run twice to assert end-to-end determinism of snapshot_sha256 & outbound_package bytes.
+        first = run_weekly_analysis(
+            runtime_root=runtime,
+            source_run_id=report_receipt["run_id"],
+            markets=["US"],
+            accounts=["acct_primary_secret"],
+            adapter=adapter,
+        )
+        second = run_weekly_analysis(
+            runtime_root=runtime,
+            source_run_id=report_receipt["run_id"],
+            markets=["US"],
+            accounts=["acct_primary_secret"],
+            adapter=adapter,
+        )
+
+    assert first["ok"] is True, first
+    assert second["ok"] is True, second
+    assert len(observed_staged_requests) == 2
+
+    req_bytes_1, req_1, rt_1 = observed_staged_requests[0]
+    req_bytes_2, req_2, rt_2 = observed_staged_requests[1]
+    assert len(req_bytes_1) <= 96 * 1024
+    assert len(req_bytes_2) <= 96 * 1024
+    assert rt_1["snapshot_sha256"] == rt_2["snapshot_sha256"]
+    assert canonical_json_bytes(req_1["outbound_package"]) == canonical_json_bytes(req_2["outbound_package"])
+
+    # Exact host-aggregated counts inside the actual staged /input/request.json
+    snap = req_1["outbound_package"]["snapshot"]
+    assert snap["rejection_stats"]["coverage"] == "complete"
+    assert snap["rejection_stats"]["decision_count"] == scan_count * len(symbols_list) * 2 * contracts_per_scope
+    assert snap["rejection_stats"]["count"] == expected_directional_total
+    assert snap["rejection_stats"]["direction_counts"] == expected_direction_counts
+    for snap_item in snap["snapshots"]:
+        assert "candidate_decisions" not in snap_item
+    actual_scope_reasons = {
+        (item["symbol"], item["strategy_mode"]): item["reason_counts"]
+        for item in snap["candidate_summary"]["scope_summaries"]
+    }
+    assert actual_scope_reasons == expected_scope_reasons
+
+    # Zero leakage of real accounts, raw contracts, candidate_ids, private paths, or upstream secret
+    raw_req_text = req_bytes_1.decode("utf-8")
+    for forbidden in (
+        "acct_primary_secret",
+        "acct_other_secret",
+        "ecs_scan_",
+        "ecs_other_001",
+        "ev_00_AAPL",
+        "US.AAPL261120P",
+        "/srv/private/",
+        TEST_UPSTREAM_SECRET,
+    ):
+        assert forbidden not in raw_req_text
+
+
+def test_weekly_analysis_high_volume_20_symbols_with_dte_end_to_end_within_96kib(tmp_path: Path) -> None:
+    """[F1/F2] End-to-end 60 scans x 20 symbols x 2 modes x 25 contracts with DTE & all 6 policy keys <= 96 KiB."""
+    from src.application.reports.strike_metrics import EVIDENCE_SCHEMA, review_window
+
+    symbols_list = [
+        "AAPL", "AMD", "AMZN", "AVGO", "COST",
+        "CRM", "GOOGL", "INTC", "JPM", "KO",
+        "LLY", "META", "MSFT", "NFLX", "NVDA",
+        "ORCL", "PLTR", "QCOM", "TSLA", "TSM",
+    ]
+    now_dt = datetime(2026, 11, 12, 4, 0, 0, tzinfo=timezone.utc)
+    end_cutoff = now_dt - timedelta(minutes=5)
+    base_seal = datetime(2026, 11, 9, 1, 0, 0, tzinfo=timezone.utc)
+    scan_count = 60
+    contracts_per_scope = 25
+
+    configs = tmp_path / "configs"
+    configs.mkdir()
+    (configs / "user.hk.json").write_text('{"symbols":[]}', encoding="utf-8")
+    (configs / "user.us.json").write_text(
+        json.dumps(
+            {
+                "symbols": [
+                    {
+                        "symbol": sym,
+                        "sell_put": {
+                            "enabled": True,
+                            "min_strike": 180 + i * 5,
+                            "max_strike": 200 + i * 5,
+                            "min_dte": 14,
+                            "max_dte": 45,
+                        },
+                        "sell_call": {
+                            "enabled": True,
+                            "min_strike": 220 + i * 5,
+                            "max_strike": 240 + i * 5,
+                            "min_dte": 14,
+                            "max_dte": 45,
+                        },
+                    }
+                    for i, sym in enumerate(symbols_list)
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    prices = tmp_path / "prices.json"
+    prices.write_text(
+        json.dumps(
+            {
+                "generated_at_utc": (end_cutoff - timedelta(minutes=10)).isoformat().replace("+00:00", "Z"),
+                "prices": {sym: 210.0 + i * 5.0 for i, sym in enumerate(symbols_list)},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    snapshots: list[dict[str, Any]] = []
+    expected_scope_reasons: dict[tuple[str, str], dict[str, int]] = {}
+    expected_direction_counts = {
+        "put_strike_below_min": 0,
+        "put_strike_above_max": 0,
+        "call_strike_below_min": 0,
+        "call_strike_above_max": 0,
+    }
+    expected_directional_total = 0
+
+    for scan_idx in range(scan_count):
+        sealed_iso = (base_seal + timedelta(hours=scan_idx)).isoformat().replace("+00:00", "Z")
+        decisions: list[dict[str, Any]] = []
+        scope_keys: list[list[str]] = []
+        for s_idx, sym in enumerate(symbols_list):
+            p_min, p_max = 180.0 + s_idx * 5.0, 200.0 + s_idx * 5.0
+            c_min, c_max = 220.0 + s_idx * 5.0, 240.0 + s_idx * 5.0
+            full_policy = {
+                "policy_min_strike": p_min,
+                "policy_max_strike": p_max,
+                "policy_put_min_strike": p_min,
+                "policy_put_max_strike": p_max,
+                "policy_call_min_strike": c_min,
+                "policy_call_max_strike": c_max,
+            }
+            for mode in ("put", "call"):
+                scope_keys.append([sym, mode])
+                rc = expected_scope_reasons.setdefault((sym, mode), {})
+                for c_idx in range(contracts_per_scope):
+                    opt = "P" if mode == "put" else "C"
+                    contract_sym = f"US.{sym}261120{opt}{int((p_min if mode == 'put' else c_min) + c_idx):06d}"
+                    mod = c_idx % 5
+                    if mod == 0:
+                        accepted = True
+                        rejects: list[dict[str, Any]] = []
+                    elif mod in (1, 3):
+                        accepted = False
+                        reason = "put_strike_above_max" if mode == "put" else "call_strike_below_min"
+                        thr = p_max if mode == "put" else c_min
+                        rejects = [{"reason": reason, "stage": "stage1_hard_constraints", "threshold": thr}]
+                        rc[reason] = rc.get(reason, 0) + 1
+                        expected_direction_counts[reason] += 1
+                        expected_directional_total += 1
+                    elif mod == 2:
+                        accepted = False
+                        reason = "put_strike_below_min" if mode == "put" else "call_strike_above_max"
+                        thr = p_min if mode == "put" else c_max
+                        rejects = [
+                            {"reason": reason, "stage": "stage1_hard_constraints", "threshold": thr},
+                            {"reason": "spread_too_wide", "stage": "stage1_hard_constraints", "threshold": 0.25},
+                        ]
+                        rc[reason] = rc.get(reason, 0) + 1
+                        rc["other"] = rc.get("other", 0) + 1
+                        expected_direction_counts[reason] += 1
+                        expected_directional_total += 1
+                    else:
+                        accepted = False
+                        rejects = [{"reason": "min_open_interest", "stage": "stage1_hard_constraints", "threshold": 50}]
+                        rc["other"] = rc.get("other", 0) + 1
+                    decisions.append(
+                        {
+                            "candidate_id": f"ev20_{scan_idx:02d}_{sym}_{mode}_{c_idx:02d}",
+                            "symbol": sym,
+                            "strategy_mode": mode,
+                            "contract_symbol": contract_sym,
+                            "normalized_input": full_policy,
+                            "opening_decision": {"accepted": accepted, "rejects": rejects},
+                        }
+                    )
+        snapshots.append(
+            {
+                "run_id": f"ecs20_scan_{scan_idx:03d}",
+                "account": "acct20_primary_secret",
+                "market": "US",
+                "sealed_at_utc": sealed_iso,
+                "scan_mode": "standard",
+                "content_sha256": hashlib.sha256(f"ecs20:{scan_idx}".encode()).hexdigest(),
+                "strike_boundary_reason_codes_version": 1,
+                "universe": {"status": "complete", "affected_scopes": []},
+                "scope_keys": scope_keys,
+                "candidate_decisions": decisions,
+            }
+        )
+
+    evidence_file = tmp_path / "candidate_evidence_20.json"
+    evidence_payload = {
+        "schema_version": EVIDENCE_SCHEMA,
+        "period": review_window(end_cutoff),
+        "exported_at_utc": (now_dt - timedelta(minutes=1)).isoformat().replace("+00:00", "Z"),
+        "source": {"runs_root": "/srv/private/options-monitor/output_runs"},
+        "snapshots": snapshots,
+        "errors": [],
+        "excluded_runs": 0,
+    }
+    evidence_file.write_text(json.dumps(evidence_payload, ensure_ascii=False), encoding="utf-8")
+    assert evidence_file.stat().st_size >= 20 * 1024 * 1024
+
+    runtime = tmp_path / "runtime"
+    definition = report_definition("config_review")
+    assert definition is not None
+    report_receipt = execute_report(
+        definition,
+        ReportRunContext(
+            runtime_root=runtime,
+            configs_root=configs,
+            prices_file=prices,
+            candidate_evidence_file=evidence_file,
+            now=now_dt,
+        ),
+        command=["om", "report", "run", "config_review", "--no-deliver"],
+        deliver=False,
+    )
+    assert report_receipt["ok"] is True
+
+    observed_staged_requests: list[tuple[bytes, dict[str, Any], dict[str, Any]]] = []
+
+    with tempfile.TemporaryDirectory(prefix="om_hv20_", dir="/tmp") as short_dir, _MockDeepSeekServer(
+        TEST_UPSTREAM_SECRET
+    ) as mock:
+        upstream = UpstreamEndpointConfig(
+            provider_protocol="deepseek_chat_completions",
+            host="127.0.0.1",
+            port=mock.port,
+            scheme="http",
+            path="/v1/chat/completions",
+            allowed_hosts=frozenset({"127.0.0.1"}),
+            allow_insecure_loopback_http=True,
+        )
+        cfg = ProductionAdapterConfig(
+            unit_config=_sample_unit_config(),
+            upstream=upstream,
+            allowed_models=frozenset({"deepseek-chat"}),
+            jobs_dir=Path(short_dir) / "jobs",
+            enabled=True,
+        )
+
+        def _inspecting_executor(ctx: SandboxExecutionContext) -> SandboxExecutionResult:
+            req_bytes = ctx.input_file.read_bytes()
+            staged_req = json.loads(req_bytes.decode("utf-8"))
+            staged_runtime = json.loads(ctx.runtime_file.read_text(encoding="utf-8"))
+            observed_staged_requests.append((req_bytes, staged_req, staged_runtime))
+
+            assert len(req_bytes) <= 96 * 1024, f"20-symbol adapter input exceeded 96 KiB: {len(req_bytes)} bytes"
+            assert staged_runtime["snapshot_sha256"] == staged_req["snapshot_sha256"]
+            pkg = staged_req["outbound_package"]
+            recomputed_sha = canonical_json_sha256({"snapshot": pkg["snapshot"], "facts": pkg["facts"]})
+            assert staged_runtime["snapshot_sha256"] == recomputed_sha
+
+            body = json.dumps(
+                {
+                    "model": "deepseek-chat",
+                    "stream": False,
+                    "input": json.dumps(
+                        {
+                            "run_id": staged_runtime["run_id"],
+                            "kind": staged_runtime["kind"],
+                            "scope": staged_runtime["scope"],
+                            "snapshot_sha256": staged_runtime["snapshot_sha256"],
+                        },
+                        ensure_ascii=False,
+                    ),
+                }
+            ).encode("utf-8")
+            status, resp_body = _uds_post_json(
+                ctx.socket_path,
+                "/v1/responses",
+                {"Authorization": f"Bearer {ctx.dummy_client_token}", "Content-Type": "application/json"},
+                body,
+            )
+            assert status == 200
+            parsed = json.loads(resp_body.decode("utf-8"))
+            ctx.result_file.write_text(parsed["output"][0]["content"][0]["text"], encoding="utf-8")
+            return SandboxExecutionResult(exit_code=0)
+
+        adapter = ProductionModeBAdapter(
+            cfg,
+            credential_provider=lambda: TEST_UPSTREAM_SECRET,
+            executor=_inspecting_executor,
+            cleanup_executor=lambda _ctx: None,
+        )
+
+        first = run_weekly_analysis(
+            runtime_root=runtime,
+            source_run_id=report_receipt["run_id"],
+            markets=["US"],
+            accounts=["acct20_primary_secret"],
+            adapter=adapter,
+        )
+        second = run_weekly_analysis(
+            runtime_root=runtime,
+            source_run_id=report_receipt["run_id"],
+            markets=["US"],
+            accounts=["acct20_primary_secret"],
+            adapter=adapter,
+        )
+
+    assert first["ok"] is True, first
+    assert second["ok"] is True, second
+    assert len(observed_staged_requests) == 2
+
+    req_bytes_1, req_1, rt_1 = observed_staged_requests[0]
+    req_bytes_2, req_2, rt_2 = observed_staged_requests[1]
+    assert len(req_bytes_1) <= 96 * 1024
+    assert len(req_bytes_2) <= 96 * 1024
+    assert rt_1["snapshot_sha256"] == rt_2["snapshot_sha256"]
+    assert canonical_json_bytes(req_1["outbound_package"]) == canonical_json_bytes(req_2["outbound_package"])
+
+    snap = req_1["outbound_package"]["snapshot"]
+    comp = snap["candidate_summary"]["compaction"]
+    assert comp["level"] >= 7
+    assert comp["facts_mode"] == "compact"
+    assert comp["scope_detail_mode"] == "compact"
+    assert snap["rejection_stats"]["coverage"] == "complete"
+    assert snap["rejection_stats"]["decision_count"] == scan_count * len(symbols_list) * 2 * contracts_per_scope == 60_000
+    assert snap["rejection_stats"]["count"] == expected_directional_total
+    assert snap["rejection_stats"]["direction_counts"] == expected_direction_counts
+    actual_scope_reasons = {
+        (item["symbol"], item["strategy_mode"]): item["reason_counts"]
+        for item in snap["candidate_summary"]["scope_summaries"]
+    }
+    assert actual_scope_reasons == expected_scope_reasons
+    for item in snap["candidate_summary"]["scope_summaries"]:
+        assert "other" not in item.get("reject_thresholds", {})
+
+    raw_req_text = req_bytes_1.decode("utf-8")
+    for forbidden in (
+        "acct20_primary_secret",
+        "ecs20_scan_",
+        "ev20_00_AAPL",
+        "US.AAPL261120P",
+        "/srv/private/",
+        TEST_UPSTREAM_SECRET,
+    ):
+        assert forbidden not in raw_req_text

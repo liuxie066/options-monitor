@@ -15,10 +15,15 @@ from src.application.analysis import (
     ALLOWED_BOUNDARY_PATHS,
     ALLOWED_PROJECTED_REASONS,
     AnalysisExportError,
+    DEFAULT_MAX_OUTBOUND_BYTES,
     EXPORT_BUNDLE_SCHEMA_VERSION,
     FACT_TABLE_SCHEMA_VERSION,
     GAP_CODES,
+    MAX_ADAPTER_INPUT_TARGET_BYTES,
     SNAPSHOT_SCHEMA_VERSION,
+    build_weekly_analysis_request,
+    canonical_json_bytes,
+    canonical_json_sha256,
     export_weekly_analysis_snapshot,
     load_strict_json_bytes,
     reject_forbidden_literals,
@@ -273,10 +278,27 @@ def test_single_account_projection_isolates_other_account_and_omits_real_identif
     assert exported.snapshot["scope"]["schema_version"] == SNAPSHOT_SCHEMA_VERSION
     assert [s["canonical_symbol"] for s in exported.snapshot["symbols"]] == ["AAPL"]
     assert len(exported.snapshot["snapshots"]) == 1
-    assert exported.snapshot["snapshots"][0]["snapshot_ref"] == "snap_001"
-    dec = exported.snapshot["snapshots"][0]["candidate_decisions"][0]
+    snap_summary = exported.snapshot["snapshots"][0]
+    assert snap_summary["snapshot_ref"] == "snap_001"
+    assert "candidate_decisions" not in snap_summary
+    assert snap_summary["decision_count"] == 1
+    assert snap_summary["rejected_count"] == 1
+    assert snap_summary["directional_rejected_count"] == 1
+
+    cand_summary = exported.snapshot["candidate_summary"]
+    assert cand_summary["aggregation_mode"] == "compact_host_aggregated"
+    assert len(cand_summary["scope_summaries"]) == 1
+    scope_summary = cand_summary["scope_summaries"][0]
+    assert scope_summary["symbol"] == "AAPL"
+    assert scope_summary["strategy_mode"] == "put"
+    assert scope_summary["decision_count"] == 1
+    assert scope_summary["rejected_count"] == 1
+    assert scope_summary["reason_counts"] == {"put_strike_above_max": 1}
+    dec = scope_summary["representative_samples"][0]
+    assert dec["snapshot_ref"] == "snap_001"
     assert dec["candidate_ref"] == "snap_001:cand_0001"
     assert dec["contract_ref"] == "ctr_0001"
+    assert dec["occurrence_count"] == 1
     assert exported.snapshot["rejection_stats"]["coverage"] == "complete"
     assert exported.snapshot["rejection_stats"]["count"] == 1
     assert exported.scope.real_account == "lx_real"
@@ -568,7 +590,10 @@ def test_complete_calendar_week_distances_fact_lineage_and_formal_non_numeric_th
     )
     assert exported.snapshot["period"]["window_kind"] == "complete_calendar_week"
     assert exported.snapshot["period"]["complete_week"] is True
-    rejects = exported.snapshot["snapshots"][0]["candidate_decisions"][0]["opening_decision"]["rejects"]
+    assert "candidate_decisions" not in exported.snapshot["snapshots"][0]
+    scope_summary = exported.snapshot["candidate_summary"]["scope_summaries"][0]
+    assert scope_summary["reason_counts"] == {"other": 1, "put_strike_above_max": 1}
+    rejects = scope_summary["representative_samples"][0]["rejects"]
     assert [r["reason"] for r in rejects] == ["put_strike_above_max", "other"]
     assert all(r["reason"] in ALLOWED_PROJECTED_REASONS for r in rejects)
     assert rejects[1]["threshold"] is None
@@ -795,3 +820,644 @@ def test_evidence_and_report_size_limits_real_bytes_enforcement(
         )
     assert exc_rep.value.code == "FILE_TOO_LARGE"
     assert "report.json" in str(exc_rep.value)
+
+
+def test_high_volume_production_scale_compact_aggregation_and_byte_budget(tmp_path: Path) -> None:
+    """Simulate ECS production scale: 60 scans x 10 symbols x 2 modes x 25 contracts (~12 MiB raw)."""
+    symbols_list = ["AAPL", "AMD", "AMZN", "AVGO", "GOOGL", "META", "MSFT", "NFLX", "NVDA", "TSLA"]
+    symbol_rows = [
+        _symbol_row(
+            symbol=sym,
+            market="US",
+            price=210.0 + idx * 5.0,
+            put_min=180.0 + idx * 5.0,
+            put_max=200.0 + idx * 5.0,
+            call_min=220.0 + idx * 5.0,
+            call_max=240.0 + idx * 5.0,
+        )
+        for idx, sym in enumerate(symbols_list)
+    ]
+
+    snapshots: list[dict[str, Any]] = []
+    expected_direction_counts = {
+        "put_strike_below_min": 0,
+        "put_strike_above_max": 0,
+        "call_strike_below_min": 0,
+        "call_strike_above_max": 0,
+    }
+    expected_scope_counts: dict[tuple[str, str], dict[str, Any]] = {}
+    expected_total_decisions = 0
+    expected_directional_total = 0
+    expected_strike_only_total = 0
+    expected_directional_contracts: set[tuple[str, str, str, str]] = set()
+
+    base_seal = datetime(2026, 11, 9, 1, 0, 0, tzinfo=timezone.utc)
+    contracts_per_scope = 25
+    scan_count = 60
+
+    for scan_idx in range(scan_count):
+        sealed_iso = (base_seal + timedelta(hours=scan_idx)).isoformat().replace("+00:00", "Z")
+        own_decisions: list[dict[str, Any]] = []
+        scope_keys: list[list[str]] = []
+
+        for s_idx, sym in enumerate(symbols_list):
+            p_min = 180.0 + s_idx * 5.0
+            p_max = 200.0 + s_idx * 5.0
+            c_min = 220.0 + s_idx * 5.0
+            c_max = 240.0 + s_idx * 5.0
+            for mode in ("put", "call"):
+                scope_keys.append([sym, mode])
+                sc = expected_scope_counts.setdefault(
+                    (sym, mode),
+                    {
+                        "decision_count": 0,
+                        "accepted_count": 0,
+                        "rejected_count": 0,
+                        "directional_rejected_count": 0,
+                        "strike_only_rejected_count": 0,
+                        "reason_counts": {},
+                        "stage_counts": {},
+                        "contracts": set(),
+                    },
+                )
+                for c_idx in range(contracts_per_scope):
+                    opt_letter = "P" if mode == "put" else "C"
+                    strike_int = int((p_min if mode == "put" else c_min) + c_idx)
+                    contract_sym = f"US.{sym}261120{opt_letter}{strike_int:06d}"
+                    cand_id = f"cand_{scan_idx:02d}_{sym}_{mode}_{c_idx:02d}"
+                    bucket = c_idx % 5
+                    if bucket == 0:
+                        accepted = True
+                        rejects: list[dict[str, Any]] = []
+                    elif bucket == 1:
+                        accepted = False
+                        dir_reason = "put_strike_above_max" if mode == "put" else "call_strike_below_min"
+                        thr = p_max if mode == "put" else c_min
+                        rejects = [{"reason": dir_reason, "stage": "stage1_hard_constraints", "threshold": thr}]
+                    elif bucket == 2:
+                        accepted = False
+                        dir_reason = "put_strike_below_min" if mode == "put" else "call_strike_above_max"
+                        thr = p_min if mode == "put" else c_max
+                        rejects = [
+                            {"reason": dir_reason, "stage": "stage1_hard_constraints", "threshold": thr},
+                            {
+                                "reason": "risk_earnings_event",
+                                "stage": "stage3_risk_filter",
+                                "threshold": "no pending event within six calendar days of expiration",
+                            },
+                        ]
+                    elif bucket == 3:
+                        accepted = False
+                        dir_reason = "put_strike_above_max" if mode == "put" else "call_strike_below_min"
+                        thr = p_max if mode == "put" else c_min
+                        rejects = [{"reason": dir_reason, "stage": "stage1_hard_constraints", "threshold": thr}]
+                    else:
+                        accepted = False
+                        rejects = [{"reason": "spread_too_wide", "stage": "stage1_hard_constraints", "threshold": 0.2}]
+
+                    own_decisions.append(
+                        _decision(
+                            candidate_id=cand_id,
+                            symbol=sym,
+                            strategy_mode=mode,
+                            contract_symbol=contract_sym,
+                            accepted=accepted,
+                            rejects=rejects,
+                            policy={
+                                "policy_min_strike": p_min if mode == "put" else c_min,
+                                "policy_max_strike": p_max if mode == "put" else c_max,
+                            },
+                        )
+                    )
+
+                    expected_total_decisions += 1
+                    sc["decision_count"] += 1
+                    sc["contracts"].add(contract_sym)
+                    if accepted:
+                        sc["accepted_count"] += 1
+                    else:
+                        sc["rejected_count"] += 1
+                        proj_reasons = set()
+                        proj_stages = set()
+                        for r in rejects:
+                            rr = r["reason"]
+                            pr = rr if rr in expected_direction_counts else "other"
+                            proj_reasons.add(pr)
+                            proj_stages.add(r["stage"])
+                        for pr in proj_reasons:
+                            sc["reason_counts"][pr] = sc["reason_counts"].get(pr, 0) + 1
+                        for ps in proj_stages:
+                            sc["stage_counts"][ps] = sc["stage_counts"].get(ps, 0) + 1
+                        dirs_hit = proj_reasons & expected_direction_counts.keys()
+                        if dirs_hit:
+                            expected_directional_total += 1
+                            sc["directional_rejected_count"] += 1
+                            expected_directional_contracts.add(("US", sym, mode, contract_sym))
+                            for d_code in dirs_hit:
+                                expected_direction_counts[d_code] += 1
+                            if not (proj_reasons - expected_direction_counts.keys()):
+                                expected_strike_only_total += 1
+                                sc["strike_only_rejected_count"] += 1
+
+        snapshots.append(
+            _snapshot(
+                run_id=f"run_prod_lx_{scan_idx:03d}",
+                account="lx_prod_secret",
+                market="US",
+                sealed_at_utc=sealed_iso,
+                decisions=own_decisions,
+                scope_keys=scope_keys,
+            )
+        )
+
+    # Also include another account's snapshots to assert strict cross-account isolation at scale.
+    snapshots.append(
+        _snapshot(
+            run_id="run_prod_sy_001",
+            account="sy_secret_acct",
+            market="US",
+            sealed_at_utc=base_seal.isoformat().replace("+00:00", "Z"),
+            decisions=[
+                _decision(
+                    candidate_id="sy_cand_secret_1",
+                    symbol="AAPL",
+                    strategy_mode="put",
+                    contract_symbol="US.AAPL261120P199000",
+                )
+            ],
+        )
+    )
+
+    run_dir = _write_source_run(tmp_path, symbols=symbol_rows, snapshots=snapshots)
+    raw_evidence_bytes = (run_dir / "candidate_evidence.json").stat().st_size
+    assert raw_evidence_bytes >= 8 * 1024 * 1024, f"expected multi-MB raw evidence, got {raw_evidence_bytes}"
+
+    exported = export_weekly_analysis_snapshot(
+        runtime_root=tmp_path,
+        source_run_id="20261112T040000Z-config-review",
+        market="US",
+        account_alias="account_a",
+        real_account="lx_prod_secret",
+        known_other_accounts=["sy_secret_acct"],
+    )
+    exported_repeat = export_weekly_analysis_snapshot(
+        runtime_root=tmp_path,
+        source_run_id="20261112T040000Z-config-review",
+        market="US",
+        account_alias="account_a",
+        real_account="lx_prod_secret",
+        known_other_accounts=["sy_secret_acct"],
+    )
+
+    # 1. Exact determinism
+    outbound_bytes = canonical_json_bytes(exported.outbound_package)
+    assert exported.snapshot_sha256 == exported_repeat.snapshot_sha256
+    assert outbound_bytes == canonical_json_bytes(exported_repeat.outbound_package)
+
+    # 2. Strict byte budgets (outbound_package <= 88 KiB, full live_runtime adapter request <= 96 KiB)
+    assert len(outbound_bytes) <= DEFAULT_MAX_OUTBOUND_BYTES
+    task_req = build_weekly_analysis_request(
+        exported=exported,
+        run_id="0123456789abcdef0123456789abcdef",
+        real_account_labels=("lx_prod_secret", "sy_secret_acct"),
+    )
+    adapter_input_bytes = canonical_json_bytes(task_req.input_payload)
+    assert len(adapter_input_bytes) <= MAX_ADAPTER_INPUT_TARGET_BYTES
+    assert len(adapter_input_bytes) <= 96 * 1024
+
+    # 3. Never inline candidate_decisions in snapshots[]
+    for snap_entry in exported.snapshot["snapshots"]:
+        assert "candidate_decisions" not in snap_entry
+
+    # 4. 100% exact reconciliation of rejection_stats, snapshot_timeline, scope_summaries, and fact_table
+    rstats = exported.snapshot["rejection_stats"]
+    assert rstats["coverage"] == "complete"
+    assert rstats["snapshot_count"] == scan_count
+    assert rstats["decision_count"] == expected_total_decisions == 30_000
+    assert rstats["count"] == expected_directional_total
+    assert rstats["observed_count"] == expected_directional_total
+    assert rstats["strike_only_count"] == expected_strike_only_total
+    assert rstats["unique_contracts"] == len(expected_directional_contracts)
+    assert rstats["direction_counts"] == expected_direction_counts
+    assert rstats["observed_direction_counts"] == expected_direction_counts
+
+    timeline = exported.snapshot["snapshot_timeline"]
+    assert timeline["total_snapshots"] == scan_count
+    assert timeline["complete_snapshots"] == scan_count
+    assert timeline["partial_snapshots"] == 0
+    assert timeline["total_decisions"] == expected_total_decisions
+    assert timeline["total_directional_rejected"] == expected_directional_total
+
+    summaries_by_key = {
+        (item["symbol"], item["strategy_mode"]): item
+        for item in exported.snapshot["candidate_summary"]["scope_summaries"]
+    }
+    assert set(summaries_by_key.keys()) == set(expected_scope_counts.keys())
+    for key, exp in expected_scope_counts.items():
+        actual = summaries_by_key[key]
+        assert actual["snapshot_count"] == scan_count
+        assert actual["partial_snapshot_count"] == 0
+        assert actual["decision_count"] == exp["decision_count"]
+        assert actual["accepted_count"] == exp["accepted_count"]
+        assert actual["rejected_count"] == exp["rejected_count"]
+        assert actual["directional_rejected_count"] == exp["directional_rejected_count"]
+        assert actual["strike_only_rejected_count"] == exp["strike_only_rejected_count"]
+        assert actual["unique_contracts"] == len(exp["contracts"])
+        assert actual["reason_counts"] == exp["reason_counts"]
+        assert actual["stage_counts"] == exp["stage_counts"]
+        assert actual["policy_boundaries"]
+        assert actual["reject_thresholds"]
+        assert "other" not in actual["reject_thresholds"]
+        assert actual["representative_samples"]
+        for sample in actual["representative_samples"]:
+            assert sample["contract_ref"].startswith("ctr_")
+            assert sample["occurrence_count"] == scan_count
+
+    # Fact table retains all 10 symbols' prices, boundaries, distances (with lineage), and rejection_stats
+    fact_by_field = {f["field"]: f for f in exported.facts}
+    fact_ids = {f["fact_id"] for f in exported.facts}
+    assert fact_by_field["rejection_stats.decision_count"]["value"] == expected_total_decisions
+    assert fact_by_field["rejection_stats.count"]["value"] == expected_directional_total
+    assert fact_by_field["rejection_stats.strike_only_count"]["value"] == expected_strike_only_total
+    for d_code, d_val in expected_direction_counts.items():
+        assert fact_by_field[f"rejection_stats.direction_counts.{d_code}"]["value"] == d_val
+    dist_facts = [f for f in exported.facts if f["semantic_kind"] == "distance_pct"]
+    assert len(dist_facts) == len(symbols_list) * len(ALLOWED_BOUNDARY_PATHS)
+    for df in dist_facts:
+        assert df["depends_on"]
+        assert set(df["depends_on"]).issubset(fact_ids)
+
+    # 5. Zero leakage of real accounts, raw contract symbols, candidate_ids, run_ids, or private paths
+    reject_forbidden_literals(exported.outbound_package, ["lx_prod_secret", "sy_secret_acct"])
+    serialized = outbound_bytes.decode("utf-8")
+    for forbidden in (
+        "lx_prod_secret",
+        "sy_secret_acct",
+        "run_prod_lx_",
+        "run_prod_sy_",
+        "cand_00_AAPL",
+        "sy_cand_secret_1",
+        "US.AAPL261120P",
+        "/private/cache",
+    ):
+        assert forbidden not in serialized
+
+
+def test_progressive_compaction_ladder_preserves_core_structures_and_fails_closed(tmp_path: Path) -> None:
+    """Verify deterministic compaction steps shrink samples/snapshots without dropping gaps or core stats."""
+    base_seal = datetime(2026, 11, 9, 1, 0, 0, tzinfo=timezone.utc)
+    snapshots: list[dict[str, Any]] = []
+    for s_idx in range(12):
+        sealed_iso = (base_seal + timedelta(hours=s_idx)).isoformat().replace("+00:00", "Z")
+        decs = [
+            _decision(
+                candidate_id=f"c_{s_idx}_{c_idx}",
+                symbol="AAPL",
+                strategy_mode="put",
+                contract_symbol=f"US.AAPL261120P{190 + c_idx:03d}000",
+                accepted=(c_idx == 0),
+                rejects=(
+                    []
+                    if c_idx == 0
+                    else (
+                        [{"reason": "custom_unknown_reason_xyz", "stage": "stage3_risk_filter", "threshold": None}]
+                        if (s_idx == 5 and c_idx == 4)
+                        else [{"reason": "put_strike_above_max", "stage": "stage1_hard_constraints", "threshold": 200.0}]
+                    )
+                ),
+            )
+            for c_idx in range(6)
+        ]
+        is_partial = s_idx == 4
+        snapshots.append(
+            _snapshot(
+                run_id=f"run_cmp_{s_idx:02d}",
+                account="lx",
+                market="US",
+                sealed_at_utc=sealed_iso,
+                decisions=decs,
+                universe_status="partial" if is_partial else "complete",
+                affected_scopes=[{"symbol": "AAPL", "strategy_mode": "put"}] if is_partial else [],
+            )
+        )
+
+    _write_source_run(tmp_path, symbols=[_symbol_row(symbol="AAPL")], snapshots=snapshots)
+
+    full_exp = export_weekly_analysis_snapshot(
+        runtime_root=tmp_path,
+        source_run_id="20261112T040000Z-config-review",
+        market="US",
+        account_alias="account_a",
+        real_account="lx",
+    )
+    full_size = len(canonical_json_bytes(full_exp.outbound_package))
+    assert full_exp.snapshot["candidate_summary"]["compaction"]["level"] == 0
+    assert full_exp.snapshot["candidate_summary"]["compaction"]["snapshots_mode"] == "full"
+    assert len(full_exp.snapshot["snapshots"]) == 12
+
+    # Tight budget forces timeline_rollup + sample reduction while keeping partial snapshot, gaps, facts, and counts.
+    tight_budget = full_size - 2200
+    compacted_exp = export_weekly_analysis_snapshot(
+        runtime_root=tmp_path,
+        source_run_id="20261112T040000Z-config-review",
+        market="US",
+        account_alias="account_a",
+        real_account="lx",
+        max_outbound_bytes=tight_budget,
+    )
+    compacted_bytes = canonical_json_bytes(compacted_exp.outbound_package)
+    assert len(compacted_bytes) <= tight_budget
+    comp = compacted_exp.snapshot["candidate_summary"]["compaction"]
+    assert comp["compacted"] is True
+    assert comp["level"] >= 1
+    assert comp["snapshots_mode"] in {"timeline_rollup", "summary_only"}
+    assert comp["samples_truncated"] is True
+
+    # Core structures & host-side gaps remain 100% intact across compaction levels.
+    assert compacted_exp.snapshot["symbols"] == full_exp.snapshot["symbols"]
+    assert compacted_exp.snapshot["rejection_stats"] == full_exp.snapshot["rejection_stats"]
+    assert compacted_exp.facts == full_exp.facts
+    assert compacted_exp.snapshot["gaps"] == full_exp.snapshot["gaps"]
+    assert "partial_universe" in compacted_exp.snapshot["gaps"]
+    assert "unknown_reject_reason" in compacted_exp.snapshot["gaps"]
+    assert compacted_exp.snapshot["snapshot_timeline"] == full_exp.snapshot["snapshot_timeline"]
+    if comp["snapshots_mode"] == "timeline_rollup":
+        assert any(s["universe"]["status"] == "partial" for s in compacted_exp.snapshot["snapshots"])
+    assert (
+        compacted_exp.snapshot["candidate_summary"]["scope_summaries"][0]["reason_counts"]
+        == full_exp.snapshot["candidate_summary"]["scope_summaries"][0]["reason_counts"]
+    )
+
+    # Impossible tiny budget fails closed rather than silently corrupting symbols/facts/rejection_stats/gaps.
+    with pytest.raises(AnalysisExportError) as exc_budget:
+        export_weekly_analysis_snapshot(
+            runtime_root=tmp_path,
+            source_run_id="20261112T040000Z-config-review",
+            market="US",
+            account_alias="account_a",
+            real_account="lx",
+            max_outbound_bytes=512,
+        )
+    assert exc_budget.value.code == "OUTBOUND_PACKAGE_TOO_LARGE"
+
+
+def test_reject_thresholds_excludes_other_mixed_unit_reasons(tmp_path: Path) -> None:
+    """[F2] Non-strike 'other' reasons have incompatible units and must never be aggregated in reject_thresholds."""
+    snap = _snapshot(
+        run_id="run_f2_01",
+        account="lx",
+        market="US",
+        decisions=[
+            _decision(
+                candidate_id="c_dir_high",
+                symbol="AAPL",
+                strategy_mode="put",
+                contract_symbol="US.AAPL261120P205000",
+                rejects=[
+                    {"reason": "put_strike_above_max", "stage": "stage1_hard_constraints", "threshold": 200.0},
+                    {"reason": "spread_too_wide", "stage": "stage1_hard_constraints", "threshold": 0.2},
+                ],
+            ),
+            _decision(
+                candidate_id="c_dir_low",
+                symbol="AAPL",
+                strategy_mode="put",
+                contract_symbol="US.AAPL261120P175000",
+                rejects=[
+                    {"reason": "put_strike_below_min", "stage": "stage1_hard_constraints", "threshold": 180.0},
+                    {"reason": "min_open_interest", "stage": "stage1_hard_constraints", "threshold": 50},
+                ],
+            ),
+            _decision(
+                candidate_id="c_other_only",
+                symbol="AAPL",
+                strategy_mode="put",
+                contract_symbol="US.AAPL261120P190000",
+                rejects=[
+                    {"reason": "max_abs_delta", "stage": "stage2_delta_filter", "threshold": 0.35},
+                    {"reason": "min_net_premium_cny", "stage": "stage3_risk_filter", "threshold": 50.0},
+                ],
+            ),
+            _decision(
+                candidate_id="c_hard_strike",
+                symbol="AAPL",
+                strategy_mode="put",
+                contract_symbol="US.AAPL261120P195000",
+                rejects=[
+                    {"reason": "hard_strike", "stage": "stage1_hard_constraints", "threshold": 195.0},
+                ],
+            ),
+        ],
+    )
+    _write_source_run(tmp_path, symbols=[_symbol_row(symbol="AAPL")], snapshots=[snap])
+
+    exported = export_weekly_analysis_snapshot(
+        runtime_root=tmp_path,
+        source_run_id="20261112T040000Z-config-review",
+        market="US",
+        account_alias="account_a",
+        real_account="lx",
+    )
+    scope_summary = exported.snapshot["candidate_summary"]["scope_summaries"][0]
+    assert scope_summary["reason_counts"]["other"] == 3
+    thresholds = scope_summary["reject_thresholds"]
+    assert "other" not in thresholds
+    assert thresholds == {
+        "hard_strike": {"min": 195.0, "max": 195.0, "latest": 195.0},
+        "put_strike_above_max": {"min": 200.0, "max": 200.0, "latest": 200.0},
+        "put_strike_below_min": {"min": 180.0, "max": 180.0, "latest": 180.0},
+    }
+
+
+def test_high_volume_20_symbols_with_dte_and_full_policy_keys_stays_within_budget(tmp_path: Path) -> None:
+    """[F1] 60 scans x 20 symbols x 2 modes x 25 contracts with full DTE and all 6 policy_* keys stays <= 88/96 KiB."""
+    symbols_list = [
+        "AAPL", "AMD", "AMZN", "AVGO", "COST",
+        "CRM", "GOOGL", "INTC", "JPM", "KO",
+        "LLY", "META", "MSFT", "NFLX", "NVDA",
+        "ORCL", "PLTR", "QCOM", "TSLA", "TSM",
+    ]
+    symbol_rows = [
+        _symbol_row(
+            symbol=sym,
+            market="US",
+            price=210.0 + idx * 5.0,
+            put_min=180.0 + idx * 5.0,
+            put_max=200.0 + idx * 5.0,
+            call_min=220.0 + idx * 5.0,
+            call_max=240.0 + idx * 5.0,
+        )
+        for idx, sym in enumerate(symbols_list)
+    ]
+
+    snapshots: list[dict[str, Any]] = []
+    expected_direction_counts = {
+        "put_strike_below_min": 0,
+        "put_strike_above_max": 0,
+        "call_strike_below_min": 0,
+        "call_strike_above_max": 0,
+    }
+    expected_scope_reasons: dict[tuple[str, str], dict[str, int]] = {}
+    expected_directional_total = 0
+    expected_strike_only_total = 0
+
+    base_seal = datetime(2026, 11, 9, 1, 0, 0, tzinfo=timezone.utc)
+    scan_count = 60
+    contracts_per_scope = 25
+
+    for scan_idx in range(scan_count):
+        sealed_iso = (base_seal + timedelta(hours=scan_idx)).isoformat().replace("+00:00", "Z")
+        own_decisions: list[dict[str, Any]] = []
+        scope_keys: list[list[str]] = []
+
+        for s_idx, sym in enumerate(symbols_list):
+            p_min, p_max = 180.0 + s_idx * 5.0, 200.0 + s_idx * 5.0
+            c_min, c_max = 220.0 + s_idx * 5.0, 240.0 + s_idx * 5.0
+            full_policy = {
+                "policy_min_strike": p_min,
+                "policy_max_strike": p_max,
+                "policy_put_min_strike": p_min,
+                "policy_put_max_strike": p_max,
+                "policy_call_min_strike": c_min,
+                "policy_call_max_strike": c_max,
+            }
+            for mode in ("put", "call"):
+                scope_keys.append([sym, mode])
+                rc = expected_scope_reasons.setdefault((sym, mode), {})
+                for c_idx in range(contracts_per_scope):
+                    opt_letter = "P" if mode == "put" else "C"
+                    strike_int = int((p_min if mode == "put" else c_min) + c_idx)
+                    contract_sym = f"US.{sym}261120{opt_letter}{strike_int:06d}"
+                    bucket = c_idx % 5
+                    if bucket == 0:
+                        accepted = True
+                        rejects: list[dict[str, Any]] = []
+                    elif bucket in (1, 3):
+                        accepted = False
+                        dir_reason = "put_strike_above_max" if mode == "put" else "call_strike_below_min"
+                        thr = p_max if mode == "put" else c_min
+                        rejects = [{"reason": dir_reason, "stage": "stage1_hard_constraints", "threshold": thr}]
+                        rc[dir_reason] = rc.get(dir_reason, 0) + 1
+                        expected_direction_counts[dir_reason] += 1
+                        expected_directional_total += 1
+                        expected_strike_only_total += 1
+                    elif bucket == 2:
+                        accepted = False
+                        dir_reason = "put_strike_below_min" if mode == "put" else "call_strike_above_max"
+                        thr = p_min if mode == "put" else c_max
+                        rejects = [
+                            {"reason": dir_reason, "stage": "stage1_hard_constraints", "threshold": thr},
+                            {"reason": "spread_too_wide", "stage": "stage1_hard_constraints", "threshold": 0.25},
+                        ]
+                        rc[dir_reason] = rc.get(dir_reason, 0) + 1
+                        rc["other"] = rc.get("other", 0) + 1
+                        expected_direction_counts[dir_reason] += 1
+                        expected_directional_total += 1
+                    else:
+                        accepted = False
+                        rejects = [{"reason": "min_open_interest", "stage": "stage1_hard_constraints", "threshold": 50}]
+                        rc["other"] = rc.get("other", 0) + 1
+
+                    own_decisions.append(
+                        _decision(
+                            candidate_id=f"hv20_{scan_idx:02d}_{sym}_{mode}_{c_idx:02d}",
+                            symbol=sym,
+                            strategy_mode=mode,
+                            contract_symbol=contract_sym,
+                            accepted=accepted,
+                            rejects=rejects,
+                            policy=full_policy,
+                        )
+                    )
+
+        snapshots.append(
+            _snapshot(
+                run_id=f"run_hv20_{scan_idx:03d}",
+                account="lx_hv20_secret",
+                market="US",
+                sealed_at_utc=sealed_iso,
+                decisions=own_decisions,
+                scope_keys=scope_keys,
+            )
+        )
+
+    run_dir = _write_source_run(tmp_path, symbols=symbol_rows, snapshots=snapshots)
+    raw_evidence_bytes = (run_dir / "candidate_evidence.json").stat().st_size
+    assert raw_evidence_bytes >= 20 * 1024 * 1024
+
+    exported = export_weekly_analysis_snapshot(
+        runtime_root=tmp_path,
+        source_run_id="20261112T040000Z-config-review",
+        market="US",
+        account_alias="account_a",
+        real_account="lx_hv20_secret",
+    )
+    exported_repeat = export_weekly_analysis_snapshot(
+        runtime_root=tmp_path,
+        source_run_id="20261112T040000Z-config-review",
+        market="US",
+        account_alias="account_a",
+        real_account="lx_hv20_secret",
+    )
+
+    outbound_bytes = canonical_json_bytes(exported.outbound_package)
+    assert len(outbound_bytes) <= DEFAULT_MAX_OUTBOUND_BYTES
+    task_req = build_weekly_analysis_request(
+        exported=exported,
+        run_id="0123456789abcdef0123456789abcdef",
+        real_account_labels=("lx_hv20_secret",),
+    )
+    adapter_input_bytes = canonical_json_bytes(task_req.input_payload)
+    assert len(adapter_input_bytes) <= MAX_ADAPTER_INPUT_TARGET_BYTES
+
+    # Determinism & snapshot_sha256 consistency with final compacted facts
+    assert exported.snapshot_sha256 == exported_repeat.snapshot_sha256
+    assert outbound_bytes == canonical_json_bytes(exported_repeat.outbound_package)
+    assert exported.facts == exported.outbound_package["facts"]
+    assert exported.snapshot_sha256 == canonical_json_sha256(
+        {"snapshot": exported.snapshot, "facts": exported.facts}
+    )
+
+    # High-pressure compaction metadata & compact scope/facts semantics
+    comp = exported.snapshot["candidate_summary"]["compaction"]
+    assert comp["compacted"] is True
+    assert comp["level"] >= 7
+    assert comp["scope_detail_mode"] == "compact"
+    assert comp["facts_mode"] == "compact"
+
+    # Exact reconciliation across all 20 symbols x 2 modes = 40 scopes & 60,000 decisions
+    rstats = exported.snapshot["rejection_stats"]
+    assert rstats["coverage"] == "complete"
+    assert rstats["snapshot_count"] == scan_count
+    assert rstats["decision_count"] == scan_count * len(symbols_list) * 2 * contracts_per_scope == 60_000
+    assert rstats["count"] == expected_directional_total
+    assert rstats["strike_only_count"] == expected_strike_only_total
+    assert rstats["direction_counts"] == expected_direction_counts
+
+    actual_scope_reasons = {}
+    for scope_item in exported.snapshot["candidate_summary"]["scope_summaries"]:
+        actual_scope_reasons[(scope_item["symbol"], scope_item["strategy_mode"])] = scope_item["reason_counts"]
+        assert "policy_boundaries" not in scope_item
+        assert "stage_counts" not in scope_item
+        assert "representative_samples" not in scope_item
+        assert "other" not in scope_item.get("reject_thresholds", {})
+    assert actual_scope_reasons == expected_scope_reasons
+
+    # Compact facts preserve downstream required keys, lineage, and all spot/boundary/distance/rejection facts
+    assert all(f["semantic_kind"] != "config_dte" for f in exported.facts)
+    fact_ids = {f["fact_id"] for f in exported.facts}
+    dist_facts = [f for f in exported.facts if f["semantic_kind"] == "distance_pct"]
+    assert len(dist_facts) == len(symbols_list) * len(ALLOWED_BOUNDARY_PATHS)
+    for fact in exported.facts:
+        for req_key in ("fact_id", "field", "value", "unit", "precision", "semantic_kind"):
+            assert req_key in fact
+    for df in dist_facts:
+        assert df["symbol"] in symbols_list
+        assert df["boundary_path"] in ALLOWED_BOUNDARY_PATHS
+        assert df["depends_on"] and set(df["depends_on"]).issubset(fact_ids)
+
+    # Zero leakage
+    reject_forbidden_literals(exported.outbound_package, ["lx_hv20_secret"])
+    serialized = outbound_bytes.decode("utf-8")
+    for forbidden in ("lx_hv20_secret", "run_hv20_", "hv20_00_AAPL", "US.AAPL261120P", "/private/cache"):
+        assert forbidden not in serialized
