@@ -40,7 +40,7 @@ ALLOWED_LINUX_ARCHES = frozenset({"x86_64", "aarch64"})
 ALLOWED_RESULT_KINDS = frozenset({"weekly", "instant"})
 
 
-PRODUCTION_ENTRY_ENABLED_DEFAULT = False
+PRODUCTION_ENTRY_ENABLED_DEFAULT = True
 
 PINNED_CODEX_CLI_NAME = "codex"
 PINNED_CODEX_VERSION = "0.128.0"
@@ -941,6 +941,7 @@ def render_production_mode_b_service_unit(config: ProductionModeBUnitConfig) -> 
         "Slice=omanalysis.slice",
         f"User={config.uid}",
         f"Group={config.gid}",
+        "UMask=0007",
         *root_lines,
         "WorkingDirectory=/out",
         "MountAPIVFS=yes",
@@ -1013,6 +1014,7 @@ def _parse_service_section(unit_text: str) -> dict[str, list[str]]:
 _REQUIRED_PRODUCTION_SERVICE_EXACT: dict[str, str] = {
     "Type": "exec",
     "Slice": "omanalysis.slice",
+    "UMask": "0007",
     "WorkingDirectory": "/out",
     "MountAPIVFS": "yes",
     "PrivateDevices": "yes",

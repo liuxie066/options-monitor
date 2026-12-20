@@ -36,7 +36,12 @@ from src.application.channels.reply_decision import (
     permission_denied_message as _permission_denied_message,
     permission_denied_should_stay_silent as _permission_denied_should_stay_silent,
 )
-from src.application.analysis_routing import ANALYSIS_REPLY_ROUTE, DETERMINISTIC_REPLY_ROUTE
+from src.application.analysis_routing import (
+    ANALYSIS_REPLY_ROUTE,
+    DETERMINISTIC_REPLY_ROUTE,
+    analysis_control_replacement,
+    parse_strict_prompt,
+)
 from src.application.bot.host_schema import (
     effective_reply_payload_expiry,
     verify_reply_payload_integrity,
@@ -49,7 +54,11 @@ from src.application.bot.host_store import (
 )
 from src.application.inbound_audit_paths import resolve_audit_db_path
 from src.infrastructure.private_storage import private_path
-from src.application.inbound.feishu import prepare_feishu_ack_target, prepare_feishu_analysis_control
+from src.application.inbound.feishu import (
+    feishu_payload_to_inbound_request,
+    prepare_feishu_ack_target,
+    prepare_feishu_analysis_control,
+)
 from src.application.secret_resolver import (
     DEFAULT_FEISHU_BOT_APP_ID_ENV,
     resolve_feishu_bot_config,
@@ -306,6 +315,9 @@ def handle_feishu_ws_event(
     reaction_fn: ReactionFn = add_message_reaction,
     channel_service: ChannelService | None = None,
     execute_tool_fn: ExecuteToolFn | None = None,
+    analysis_runner: Any | None = None,
+    stop_event: threading.Event | None = None,
+    retry_outbox: bool = True,
     react_in_handler: bool = True,
     received_monotonic: float | None = None,
 ) -> dict[str, Any]:
@@ -319,8 +331,12 @@ def handle_feishu_ws_event(
     expired = handler_started >= received_monotonic + 180
 
     stage_started = time.monotonic()
-    outbox_retry = ({"attempted": False, "reason": "budget_exhausted"} if expired else
-                    _retry_pending_feishu_reply(settings=settings, reply_fn=reply_fn))
+    if not retry_outbox:
+        outbox_retry = {"attempted": False, "reason": "worker_outbox_disabled"}
+    elif expired:
+        outbox_retry = {"attempted": False, "reason": "budget_exhausted"}
+    else:
+        outbox_retry = _retry_pending_feishu_reply(settings=settings, reply_fn=reply_fn)
     outbox_retry_ms = _duration_ms(stage_started, time.monotonic())
 
     inbound_kwargs: dict[str, Any] = {"allowed_senders": settings.current_allowed_senders(),
@@ -330,6 +346,10 @@ def handle_feishu_ws_event(
         'reply_sender_identity': settings.app_id}
     if execute_tool_fn is not None:
         inbound_kwargs["execute_tool_fn"] = execute_tool_fn
+    if analysis_runner is not None:
+        inbound_kwargs["analysis_runner"] = analysis_runner
+    if stop_event is not None:
+        inbound_kwargs["stop_event"] = stop_event
     service = channel_service or build_feishu_inbound_channel_service()
 
     stage_started = time.monotonic()
@@ -409,12 +429,35 @@ class _FeishuAckJob:
     event_ref: str
 
 
+def _is_feishu_prompt_event(payload: dict[str, Any]) -> bool:
+    """Pure in-memory classifier to route slow private /prompt jobs onto the dedicated analysis worker."""
+    try:
+        req = feishu_payload_to_inbound_request(payload)
+    except Exception:
+        return False
+    if (
+        req.chat_kind != "private"
+        or req.origin != "direct_text"
+        or not isinstance(req.native_text, str)
+        or not req.native_text
+        or not isinstance(req.native_message_id, str)
+        or not req.native_message_id
+    ):
+        return False
+    replacement = analysis_control_replacement(req.native_text)
+    candidate = replacement if replacement is not None else req.native_text
+    if not candidate:
+        return False
+    return parse_strict_prompt(candidate).kind == "prompt_question"
+
+
 def serve_feishu_ws(
     settings: FeishuWsSettings,
     *,
     reply_fn: ReplyFn = reply_message,
     reaction_fn: ReactionFn = add_message_reaction,
     execute_tool_fn: ExecuteToolFn | None = None,
+    analysis_runner: Any | None = None,
     start_client_fn: StartClientFn = start_feishu_ws_client,
     lock_path: str | os.PathLike[str] | None = None,
 ) -> None:
@@ -427,6 +470,19 @@ def serve_feishu_ws(
             reply_fn=reply_fn,
             reaction_fn=reaction_fn,
             execute_tool_fn=execute_tool_fn,
+            analysis_runner=analysis_runner,
+            worker_name="om-feishu-ws-worker",
+            poll_outbox=True,
+        )
+        analysis_worker = _FeishuWsWorker(
+            settings=settings,
+            reply_fn=reply_fn,
+            reaction_fn=reaction_fn,
+            execute_tool_fn=execute_tool_fn,
+            analysis_runner=analysis_runner,
+            worker_name="om-feishu-ws-analysis-worker",
+            poll_outbox=False,
+            stop_join_timeout=15.0,
         )
         emoji_type = _normalize_ack_reaction(settings.ack_reaction)
         ack_worker = (
@@ -438,6 +494,7 @@ def serve_feishu_ws(
         coordinator_accepting = True
 
         business_worker.start()
+        analysis_worker.start()
         if ack_worker is not None:
             ack_worker.start()
 
@@ -488,10 +545,14 @@ def serve_feishu_ws(
                     analysis_control_failed = True
                     LOG.warning("Feishu analysis control unavailable event_ref=%s error_type=%s",
                         event_ref, type(exc).__name__)
-                # Cancellation dedup binds the target, not completion of the queued
-                # request. Inbound/outbox dedup also handles redelivery after queue loss.
-                business_status = ("control_unavailable" if analysis_control_failed else
-                    business_worker.submit(payload, received_monotonic=received_monotonic))
+                # Route slow /prompt tasks to the dedicated analysis worker so deterministic
+                # commands (/status, /positions, /help, cancel) are never blocked.
+                target_worker = analysis_worker if _is_feishu_prompt_event(payload) else business_worker
+                business_status = (
+                    "control_unavailable"
+                    if analysis_control_failed
+                    else target_worker.submit(payload, received_monotonic=received_monotonic)
+                )
                 ack_status = "disabled" if ack_worker is None else "not_ready"
                 if (
                     business_status == "accepted"
@@ -538,6 +599,7 @@ def serve_feishu_ws(
                 coordinator_accepting = False
             if ack_worker is not None:
                 ack_worker.stop()
+            analysis_worker.stop()
             business_worker.stop()
 
 
@@ -549,18 +611,26 @@ class _FeishuWsWorker:
         reply_fn: ReplyFn,
         reaction_fn: ReactionFn,
         execute_tool_fn: ExecuteToolFn | None,
+        analysis_runner: Any | None = None,
+        worker_name: str = "om-feishu-ws-worker",
+        poll_outbox: bool = True,
+        stop_join_timeout: float = 5.0,
     ) -> None:
         self._settings = settings
         self._reply_fn = reply_fn
         self._reaction_fn = reaction_fn
         self._execute_tool_fn = execute_tool_fn
+        self._analysis_runner = analysis_runner
+        self._worker_name = worker_name
+        self._poll_outbox = bool(poll_outbox)
+        self._stop_join_timeout = float(stop_join_timeout)
         self._queue: queue.Queue[_FeishuBusinessJob | None] = queue.Queue(
             maxsize=max(1, int(settings.queue_size))
         )
         self._lifecycle_lock = threading.Lock()
         self._accepting = True
         self._stop_requested = threading.Event()
-        self._thread = threading.Thread(target=self._run, name="om-feishu-ws-worker", daemon=True)
+        self._thread = threading.Thread(target=self._run, name=worker_name, daemon=True)
 
     def start(self) -> None:
         self._thread.start()
@@ -580,9 +650,13 @@ class _FeishuWsWorker:
                 self._queue.put_nowait(None)
             except queue.Full:
                 pass
-        self._thread.join(timeout=5)
+        self._thread.join(timeout=self._stop_join_timeout)
         if self._thread.is_alive():
-            LOG.warning("Feishu business worker did not stop within 5 seconds")
+            LOG.warning(
+                "Feishu worker %s did not stop within %.1f seconds",
+                self._worker_name,
+                self._stop_join_timeout,
+            )
 
     def submit(
         self,
@@ -608,7 +682,7 @@ class _FeishuWsWorker:
     def _run(self) -> None:
         next_outbox_retry = 0.0
         while not self._stop_requested.is_set():
-            if time.monotonic() >= next_outbox_retry:
+            if self._poll_outbox and time.monotonic() >= next_outbox_retry:
                 try:
                     _retry_pending_feishu_reply(
                         settings=self._settings,
@@ -641,6 +715,9 @@ class _FeishuWsWorker:
                     reply_fn=self._reply_fn,
                     reaction_fn=self._reaction_fn,
                     execute_tool_fn=self._execute_tool_fn,
+                    analysis_runner=self._analysis_runner,
+                    stop_event=self._stop_requested,
+                    retry_outbox=self._poll_outbox,
                     react_in_handler=False,
                     received_monotonic=received_monotonic,
                 )

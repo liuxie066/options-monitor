@@ -151,7 +151,9 @@ def is_sensitive_audit_row(*, raw_text: Any = None, decision: Any = None) -> boo
     dec = str(decision or "").strip()
     return dec in {
         "analysis_prompt",
+        "analysis_prompt_failed",
         "analysis_prompt_not_open",
+        "analysis_cancelled",
         "analysis_control",
         "analysis_help",
         "analysis_denied",

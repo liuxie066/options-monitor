@@ -17,6 +17,7 @@ _CLI_SYMBOL_MODULES = {
         "handle_account_command",
         "remove_account",
     ),
+    "src.interfaces.cli.analysis_ops": ("add_analysis_commands", "handle_analysis_command"),
     "src.interfaces.cli.bot_control_ops": ('check_bot_llm', 'handle_bot_control_command', 'handle_bot_turn',),
     "src.interfaces.cli.channel_ops": ('add_channel_commands', 'handle_channel_command',),
     "src.interfaces.cli.feature_ops": ('add_holdings_commands', 'run_feature_configure',),
@@ -252,6 +253,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
     add_group("add_daily_brief_commands", 'daily-brief')
     add_group("add_report_commands", 'report')
+    add_group("add_analysis_commands", 'analysis')
     add_group("add_decision_history_commands", 'decision-history')
     add_group("add_quality_commands", 'quality')
 
@@ -429,6 +431,8 @@ def _main(argv: list[str] | None = None, *, parsed_args: argparse.Namespace | No
             return _lazy_cli_symbol("handle_daily_brief_command")(args, repo_base_fn=repo_base)
         if args.command == "report":
             return _lazy_cli_symbol("handle_report_command")(args, repo_base_fn=repo_base)
+        if args.command == "analysis":
+            return _lazy_cli_symbol("handle_analysis_command")(args, repo_base_fn=repo_base)
 
         if args.command == "quality":
             result = _lazy_cli_symbol("handle_quality_command")(args)

@@ -104,6 +104,8 @@ def handle_feishu_payload(
     bot_config_path: str | None = None,
     bot_reply_options: dict[str, Any] | None = None,
     received_monotonic: float | None = None,
+    analysis_runner: Any | None = None,
+    stop_event: Any | None = None,
 ) -> dict[str, Any]:
     try:
         require_inbound_channel("feishu", bot_config_path)
@@ -135,6 +137,10 @@ def handle_feishu_payload(
     kwargs: dict[str, Any] = {"allowed_senders": allowed_senders}
     if execute_tool_fn is not None:
         kwargs["execute_tool_fn"] = execute_tool_fn
+    if analysis_runner is not None:
+        kwargs["analysis_runner"] = analysis_runner
+    if stop_event is not None:
+        kwargs["stop_event"] = stop_event
     settings = bot_settings or _bot_settings(
         config_key=config_key,
         config_path=config_path,

@@ -9,6 +9,7 @@ from typing import Any, Callable, Iterable
 import json
 
 from src.application.agent_tool_contracts import AgentToolError
+from src.application.analysis.live_runtime import is_analysis_enabled, run_weekly_analysis
 from src.application.reports.config_review import build_config_review
 from src.application.reports.delivery import deliver_report
 from src.application.reports.registry import ReportDefinition
@@ -72,6 +73,8 @@ def execute_report(
     trigger: str = "manual",
     dry_run: bool = False,
     deliver: bool = True,
+    run_analysis: bool | None = None,
+    weekly_analysis_fn: Callable[..., dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     if not definition.migrated:
         raise AgentToolError(
@@ -149,7 +152,7 @@ def execute_report(
                 "error": f"{type(exc).__name__}: {exc}",
             },
         ) from exc
-    return {
+    result: dict[str, Any] = {
         "ok": True,
         "dry_run": False,
         "report_id": definition.report_id,
@@ -163,6 +166,49 @@ def execute_report(
         "summary": manifest["summary"],
         "delivery": manifest.get("delivery"),
     }
+    if definition.report_id == "config_review":
+        result["analysis"] = _run_weekly_analysis_safely(
+            runtime_root=context.runtime_root,
+            source_run_id=handle.run_id,
+            enabled=run_analysis,
+            weekly_analysis_fn=weekly_analysis_fn,
+        )
+    return result
+
+
+def _run_weekly_analysis_safely(
+    *,
+    runtime_root: Path,
+    source_run_id: str,
+    enabled: bool | None,
+    weekly_analysis_fn: Callable[..., dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Run optional post-report AI analysis without ever failing or mutating primary report artifacts."""
+    if not is_analysis_enabled(explicit=enabled):
+        return {
+            "ok": True,
+            "status": "skipped",
+            "reason_code": "PRODUCTION_ENTRY_DISABLED",
+            "message": "已关闭周报 AI 分析，跳过。",
+            "source_run_id": source_run_id,
+            "items": [],
+        }
+    runner = weekly_analysis_fn or run_weekly_analysis
+    try:
+        return runner(
+            runtime_root=runtime_root,
+            source_run_id=source_run_id,
+            enabled=True,
+        )
+    except Exception as exc:  # pragma: no cover - defensive isolation for primary report
+        return {
+            "ok": False,
+            "status": "failed",
+            "reason_code": "WEEKLY_ANALYSIS_EXCEPTION",
+            "message": f"周报 AI 分析失败（{type(exc).__name__}），主周报产物未受影响。",
+            "source_run_id": source_run_id,
+            "items": [],
+        }
 
 
 def _deliver(

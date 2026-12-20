@@ -59,6 +59,12 @@ from src.interfaces.cli import bot_ops
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
+
+@pytest.fixture(autouse=True)
+def _disable_live_analysis_for_pr0b_cutoff_suite(monkeypatch: pytest.MonkeyPatch) -> None:
+    """PR-0b suite verifies the explicit analysis-disabled transition boundary and redaction invariants."""
+    monkeypatch.setenv("OM_ANALYSIS_ENABLED", "0")
+
 LEGACY_MODEL_MODULES = (
     "src.application.bot.runtime",
     "src.application.bot.model_config",
