@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+## 4.6.105 - 2026-12-20
+
+### New Features
+- 新增离线周报与私聊分析隔离管线（Phase 1a/1b/1c/2）：支持单账户周报脱敏导出、外发护栏（egress guard）与声明校验，提供 Mode B 沙箱离线试跑/预算/草案验收、私聊离线提示词执行路径以及默认关闭的 Phase 1b-1 UDS 认证代理与 Mode B 单任务生产适配器（#1504、#1505、#1506、#1509）。
+
+### Improvements
+- 完成 OM 去自研 Harness 主线收口（Phase 0a/0b/3a/3b）：退役旧版自研 LLM Harness 模块，解耦确定性诊断、读权限与发件箱架构，强制可信渠道来源与关闭隐式模型回退，并将群查询 Bot/API 与自动恢复解耦（#1503、#1507）。
+- 将 Phase 1b-1 UDS 代理 shim 精简为纯 OpenAI Responses API 与 DeepSeek Chat Completions 双向协议转换及 API Key 注入，移除冗余安检与洗工具拦截，保持标准 function/tool_calls 兼容（#1511）。
+
+### Bug Fixes
+- 修复 Phase 1b-1 ECS 与 Codex 0.128.0 沙箱兼容性问题，并清零本轮全量深度审查中锁定范围内的全部 18 项严重与高危缺陷，覆盖 Mode B 适配器与 DeepSeek shim 协议边界、现役 Bot 与漂移检测热路径、周报导出时间精度、egress guard 正则线性时间/校验及私聊离线执行边界（#1505、#1510、#1511）。
+
 ## 4.6.104 - 2026-12-19
 
 ### Bug Fixes
