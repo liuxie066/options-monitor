@@ -1,6 +1,12 @@
 # Phase 1b-0 实机验收基线与 Phase 1b-1 生产接线契约
 
-本文固化阿里云实机已完成验收的 Phase 1b-0 沙箱基线、宿主机 UDS 协议转换与凭据注入代理契约（OpenAI `/v1/responses` ↔ DeepSeek `/v1/chat/completions`），以及 Phase 1b-1 模式 B 生产适配器的默认关闭边界。
+本文固化阿里云实机已完成验收的 Phase 1b-0 沙箱基线、宿主机 UDS 协议转换与凭据注入代理契约（OpenAI `/v1/responses` ↔ DeepSeek `/v1/chat/completions`），以及瘦身后 `src/application/analysis/` 五模块精简核心（安全边界以 `dayu-research` 为上限，已移除 `trial_1b0/` 试验件、离线模拟层、`egress_guard` 与 `scope_manifest` 官僚层）：
+
+- `src/application/analysis/contracts.py`：严格 JSON 解码、UTC 规范化与轻量实名账户字面量防泄露检查（`reject_forbidden_literals`）。
+- `src/application/analysis/weekly_export.py`：单账户周报数据导出与事实表构建（直接校验 `run.json`/`report.json`/`candidate_evidence.json` 并按账户/市场隔离快照）。
+- `src/application/analysis/production_baseline.py`：Mode B systemd 模板渲染与静态校验、Codex `0.128.0` 参数校验及 `om.analysis.result.v1` 输出校验。
+- `src/application/analysis/uds_auth_proxy.py`：宿主机 UDS 协议转换（OpenAI Responses ↔ DeepSeek Chat Completions）与 API Key 注入。
+- `src/application/analysis/production_adapter.py`：Mode B 单任务宿主机执行器（默认关闭，暂未接通线上业务入口）。
 
 ## 1. 1b-0 阿里云实机验收基线（已解除阻断）
 
@@ -13,12 +19,12 @@
   - 身份与权限：`User=999`、`Group=988`、`NoNewPrivileges=yes`（对应内核 `NoNewPrivs=1`）、`CapabilityBoundingSet=`、`AmbientCapabilities=`、`RestrictNamespaces=yes`、`RestrictSUIDSGID=yes`。
   - 网络隔离：`PrivateNetwork=yes`、`RestrictAddressFamilies=AF_UNIX AF_INET`、`IPAddressDeny=any`、`IPAddressAllow=localhost`，仅通过沙箱内环回适配器桥接至宿主机 UDS `/proxy/model.sock`。
   - 系统调用过滤：`SystemCallArchitectures=native`，先声明 `SystemCallFilter=~@network-io @mount @reboot @swap @raw-io @debug io_uring_setup io_uring_enter io_uring_register`（Ubuntu 24.04 systemd 255.4 会静默忽略通配符 `io_uring_*`，静态校验显式拒绝 `io_uring_*` 防回退），再仅追加 `SystemCallFilter=socket socketpair bind listen accept accept4 connect getsockname getpeername getsockopt setsockopt sendto recvfrom sendmsg recvmsg shutdown`（两行顺序与清单均严格校验）。
-  - 文件系统与进程隔离：默认使用只读 squashfs 镜像 `RootImage=/var/lib/om-analysis/worker.squashfs` + `RootImageOptions=root:ro`（同时保留可选 `RootDirectory` 兼容路径，二选一互斥）；`ProtectSystem=strict`、`ProtectHome=yes`；`jobs_host_root` 默认 `/var/lib/om-analysis/jobs`（同时支持 `/run/...`）；只读绑定 `BindReadOnlyPaths=<jobs_root>/%i/input:/input`，可写绑定 `BindPaths=<jobs_root>/%i/out:/out`，以及目录级 UDS 代理绑定 `BindPaths=<jobs_root>/%i/proxy:/proxy:norbind`（宿主机 `proxy/` 目录权限 `0o550`、`model.sock` 权限 `0o660`，避免 Linux VFS 下单文件只读绑定导致 `connect(AF_UNIX)` 报 `EROFS`，同时保持沙箱对 `/proxy` 目录无写权限）；为 `/out/tmp` 配置 `TemporaryFileSystem=/out/tmp:rw,nosuid,nodev,noexec,size=...`；`/proc` 启用 `ProtectProc=invisible` 与 `ProcSubset=pid`（即 `hidepid=invisible,subset=pid`）。
+  - 文件系统与进程隔离：默认使用只读 squashfs 镜像 `RootImage=/var/lib/om-analysis/worker.squashfs` + `RootImageOptions=root:ro`（同时保留可选 `RootDirectory` 兼容路径，二选一互斥）；`ProtectSystem=strict`、`ProtectHome=yes`；`jobs_host_root` 默认 `/var/lib/om-analysis/jobs`（同时支持 `/run/...`）；只读绑定 `BindReadOnlyPaths=<jobs_root>/%i/input:/input`，可写绑定 `BindPaths=<jobs_root>/%i/out:/out`，以及目录级 UDS 代理绑定 `BindPaths=<jobs_root>/%i/proxy:/proxy:norbind`（宿主机 `proxy/` 目录权限 `0o550`、`model.sock` 权限 `0o660`，避免 Linux VFS 下单文件只读绑定导致 `connect(AF_UNIX)` 报 `EROFS`，同时保持沙箱对 `/proxy` 目录无写权限）；为 `/out/tmp` 配置 `TemporaryFileSystem=/out/tmp:rw,nosuid,nodev,noexec,mode=0700,uid=999,gid=988,size=...`（按沙箱 UID/GID 显式指定挂载属主与权限）；`/proc` 启用 `ProtectProc=invisible` 与 `ProcSubset=pid`（即 `hidepid=invisible,subset=pid`）。
   - 入口与生命周期：`ExecStart` 默认对齐只读镜像内入口脚本 `/entry.sh`（支持配置只读根内受限绝对路径，禁止指向 `/out`、`/tmp` 等可写路径），可选带标准 Mode B 参数指向 `--socket /proxy/model.sock` 或直接执行受限入口脚本；`RuntimeMaxSec=175s`、`TimeoutStopSec=5s`、`KillMode=control-group`、`KillSignal=SIGTERM`、`SendSIGKILL=yes`、`FinalKillSignal=SIGKILL`、`Restart=no`。
 
 ## 2. 宿主机 UDS 协议代理与 API Key 注入边界
 
-对应实现 `src/application/analysis/uds_auth_proxy.py`（仅保留协议转换 + 凭据注入，不内置 `SO_PEERCRED`/cgroup 校验、客户端 Header 白名单、入参顶层键白名单、`egress_guard` 扫描、强制 `instructions` 替换或安全导向洗工具）：
+对应实现 `src/application/analysis/uds_auth_proxy.py`（仅保留协议转换 + 凭据注入，不内置 `SO_PEERCRED`/cgroup 校验、客户端 Header 白名单、入参顶层键白名单、重型正则出域扫描、强制 `instructions` 替换或安全导向洗工具）：
 
 - **连接与鉴权边界**：
   - 宿主机监听单任务 UDS（默认权限 `0o660`）；沙箱仅持有单任务一次性 `dummy` token（常时间比对，可选关闭）；真实上游凭据仅在转发前由宿主机 `credential_provider` 回调按次注入请求头，绝不进入沙箱、日志、错误响应或审计记录。

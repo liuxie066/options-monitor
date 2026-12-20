@@ -61,12 +61,13 @@ from src.application.analysis.production_baseline import (
     validate_production_mode_b_service_unit,
     verify_pinned_codex_binary_file,
 )
-from src.application.analysis.trial_1b0.fake_proxy import (
+from tests.analysis_test_helpers import (
     FakeModelUpstreamServer,
+    LoopbackToUdsBridge,
+    _UnixHTTPConnection,
     build_fake_responses_json,
     build_fake_responses_sse,
 )
-from src.application.analysis.trial_1b0.loopback_adapter import LoopbackToUdsBridge, _UnixHTTPConnection
 from src.application.analysis.uds_auth_proxy import (
     ProductionProxyRunAuth,
     UdsAuthProxyServer,
@@ -342,7 +343,11 @@ def test_render_and_validate_production_mode_b_unit() -> None:
     assert "io_uring_*" not in unit_text
     assert "io_uring_setup io_uring_enter io_uring_register" in svc["SystemCallFilter"][0]
     assert len(PRODUCTION_ALLOWED_NETWORK_SYSCALLS) == 16
-    assert svc["TemporaryFileSystem"] == ["/out/tmp:rw,nosuid,nodev,noexec,size=16M"]
+    assert svc["TemporaryFileSystem"] == ["/out/tmp:rw,nosuid,nodev,noexec,mode=0700,uid=999,gid=988,size=16M"]
+    with pytest.raises(ProductionAnalysisError, match="UNIT_TMPFS_MISMATCH"):
+        validate_production_mode_b_service_unit(
+            unit_text.replace("mode=0700,uid=999,gid=988,", "")
+        )
     assert svc["BindReadOnlyPaths"] == ["/var/lib/om-analysis/jobs/%i/input:/input"]
     assert svc["BindPaths"] == [
         "/var/lib/om-analysis/jobs/%i/out:/out",
@@ -2349,7 +2354,7 @@ def test_findings_02_03_12_13_runtime_handoff_permissions_proxy_path_egress_and_
                 }
                 assert not (tmp_root / "proxy" / RUN_ID).exists()
 
-                # #13a: AnalysisExportError from egress_guard on /out/result.json is caught fail-closed
+                # #13a: AnalysisExportError from real-account literal leak on /out/result.json is caught fail-closed
                 cleanup_calls: list[str] = []
                 adapter_egress = ProductionModeBAdapter(
                     cfg,
@@ -2359,7 +2364,7 @@ def test_findings_02_03_12_13_runtime_handoff_permissions_proxy_path_egress_and_
                 )
                 out2 = adapter_egress.run_single_task(req)
                 assert out2.ok is False
-                assert out2.reason_code == "EGRESS_SENSITIVE_LITERAL_BLOCKED"
+                assert out2.reason_code == "EGRESS_FORBIDDEN_LITERAL"
                 assert out2.audit.cleanup_ok is True
                 assert cleanup_calls == [UNIT_NAME]
                 assert not (tmp_root / "jobs" / RUN_ID).exists()

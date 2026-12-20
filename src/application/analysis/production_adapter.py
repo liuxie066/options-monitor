@@ -28,9 +28,10 @@ from src.application.analysis.contracts import (
     canonical_json_bytes,
     format_utc_iso,
     is_sha256_hex,
+    reject_forbidden_literals,
 )
-from src.application.analysis.egress_guard import validate_egress_payload
 from src.application.analysis.production_baseline import (
+    ALLOWED_RESULT_KINDS,
     ANALYSIS_RESULT_V1_SCHEMA,
     PRODUCTION_ENTRY_ENABLED_DEFAULT,
     PRODUCTION_RUNTIME_MAX_SEC,
@@ -39,14 +40,10 @@ from src.application.analysis.production_baseline import (
     ProductionModeBUnitConfig,
     build_production_codex_argv,
     format_mode_b_unit_name,
+    parse_and_validate_result_v1_bytes,
     render_production_mode_b_service_unit,
     validate_mode_b_unit_template,
     validate_production_codex_argv,
-)
-from src.application.analysis.trial_1b0.sandbox_spec import (
-    ALLOWED_RESULT_KINDS,
-    Trial1b0Error,
-    parse_and_validate_result_v1_bytes,
     validate_trial_run_id,
 )
 from src.application.analysis.uds_auth_proxy import (
@@ -247,10 +244,7 @@ def build_systemctl_start_argv(
         except ProductionAnalysisError as exc:
             raise ProductionAnalysisError("INVALID_UNIT_NAME", f"Unexpected unit name: {unit_name!r}") from exc
         run_id = rest[: -len(".service")]
-    try:
-        validate_trial_run_id(run_id)
-    except Trial1b0Error as exc:
-        raise ProductionAnalysisError(exc.code, exc.message) from exc
+    validate_trial_run_id(run_id)
     return ("systemctl", "start", "--wait", unit_name)
 
 
@@ -490,10 +484,10 @@ class ProductionModeBAdapter:
         if not self.config.enabled:
             return _make_outcome(ok=False, reason_code="PRODUCTION_ENTRY_DISABLED")
 
-        # Validate task request, Codex 0.128.0 argv, Mode B unit template, and egress safety before touching disk.
+        # Validate task request, Codex 0.128.0 argv, Mode B unit template, and literal safety before touching disk.
         try:
             validate_trial_run_id(request.run_id)
-        except Trial1b0Error as exc:
+        except ProductionAnalysisError as exc:
             return _make_outcome(ok=False, reason_code=exc.code)
         if request.kind not in ALLOWED_RESULT_KINDS:
             return _make_outcome(ok=False, reason_code="ADAPTER_INVALID_TASK_KIND")
@@ -517,12 +511,10 @@ class ProductionModeBAdapter:
                 expected_output_path=self.config.output_path,
                 real_account_labels=request.real_account_labels,
             )
-            validate_egress_payload(
+            reject_forbidden_literals(
                 dict(request.input_payload),
-                context="question",
-                forbidden_literals=request.real_account_labels,
-                max_text_length=max(4096, self.config.max_input_bytes),
-                allow_newlines=True,
+                request.real_account_labels,
+                context="input_payload",
             )
             input_bytes = canonical_json_bytes(request.input_payload)
             schema_bytes = canonical_json_bytes(ANALYSIS_RESULT_V1_SCHEMA)
@@ -690,7 +682,7 @@ class ProductionModeBAdapter:
                             expected_snapshot_sha256=request.snapshot_sha256,
                             real_account_labels=request.real_account_labels,
                         )
-                    except (Trial1b0Error, AnalysisExportError) as exc:
+                    except (ProductionAnalysisError, AnalysisExportError) as exc:
                         failure_code = exc.code
                     else:
                         allowed_events = [ev for ev in proxy.audit_events if ev.outcome == "allowed"]

@@ -12,8 +12,8 @@ Limitations: this captures Python import edges only. It does not see dynamic imp
 
 ## Summary
 
-- Python files scanned: 1679 (`src`: 678, `domain`: 115, `scripts`: 37, `tests`: 849)
-- Internal import edges: 15013 total, 4956 production/script edges excluding tests
+- Python files scanned: 1662 (`src`: 664, `domain`: 115, `scripts`: 37, `tests`: 846)
+- Internal import edges: 14918 total, 4896 production/script edges excluding tests
 - Parse errors: 0
 - Boundary guard status: **PASS**
 - Production module cycles: 0
@@ -31,7 +31,7 @@ flowchart LR
   domain_services["domain.services"]
   domain["domain.domain"]
   storage["domain.storage"]
-  application -->|916| domain
+  application -->|915| domain
   application -->|4| domain_services
   application -->|242| infrastructure
   application -->|67| storage
@@ -49,8 +49,8 @@ flowchart LR
   scripts -->|2| tests
   src -->|1| application
   storage -->|1| domain
-  tests -->|7409| application
-  tests -->|994| domain
+  tests -->|7374| application
+  tests -->|993| domain
   tests -->|2| domain_services
   tests -->|537| infrastructure
   tests -->|572| interfaces
@@ -62,7 +62,7 @@ flowchart LR
 
 | from | to | imports |
 |---|---|---|
-| application | domain | 916 |
+| application | domain | 915 |
 | interfaces | application | 247 |
 | application | infrastructure | 242 |
 | scripts | application | 99 |
@@ -85,8 +85,8 @@ flowchart LR
 
 | from | to | imports |
 |---|---|---|
-| tests | application | 7409 |
-| tests | domain | 994 |
+| tests | application | 7374 |
+| tests | domain | 993 |
 | tests | interfaces | 572 |
 | tests | infrastructure | 537 |
 | tests | scripts | 105 |
@@ -99,7 +99,7 @@ The full compressed Mermaid graph is in [`docs/dependency_graph.mmd`](dependency
 
 | from | to | imports |
 |---|---|---|
-| src.application | domain.domain | 465 |
+| src.application | domain.domain | 464 |
 | src.interfaces | src.application | 200 |
 | src.application.ledger | domain.domain | 198 |
 | src.application | src.infrastructure | 179 |
@@ -186,13 +186,13 @@ Package-level cycles are expected to be noisier because many flat `src.applicati
 | module | incoming imports |
 |---|---|
 | src.application.agent_tool_contracts | 150 |
-| domain.domain.symbol_identity | 111 |
+| domain.domain.symbol_identity | 110 |
 | src.application.ledger.api | 107 |
 | src.application.payload_helpers | 97 |
 | domain.domain.trade_contract_identity | 88 |
 | src.application.account_config | 81 |
 | domain.domain.option_position_identity | 79 |
-| src.application.agent_tool_config | 75 |
+| src.application.agent_tool_config | 74 |
 | domain.domain.decision_state_fingerprint | 61 |
 | src.infrastructure.io_utils | 60 |
 | src.application.runtime_paths | 57 |

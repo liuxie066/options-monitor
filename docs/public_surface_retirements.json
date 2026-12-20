@@ -1680,6 +1680,141 @@
       "module": "src/application/bot/tools.py",
       "name": "*",
       "reason": "Retired legacy Bot harness read-tool wrapper layer; active deterministic commands and agent_tools invoke src/application/tool_execution.py directly."
+    },
+    {
+      "module": "src/application/analysis/__init__.py",
+      "name": "GenerationChainRecord",
+      "reason": "Retired over-engineered HMAC scope_manifest trust store and generation-chain bureaucracy under the dayu-research security boundary."
+    },
+    {
+      "module": "src/application/analysis/__init__.py",
+      "name": "SCOPE_MANIFEST_SCHEMA_VERSION",
+      "reason": "Retired over-engineered HMAC scope_manifest schema version under the dayu-research security boundary."
+    },
+    {
+      "module": "src/application/analysis/__init__.py",
+      "name": "ScopeManifestTrustStore",
+      "reason": "Retired over-engineered HMAC scope_manifest trust store under the dayu-research security boundary."
+    },
+    {
+      "module": "src/application/analysis/__init__.py",
+      "name": "SymbolAuthorization",
+      "reason": "Retired scope_manifest symbol authorization record in favor of direct WeeklyExportScope arguments on export_weekly_analysis_snapshot."
+    },
+    {
+      "module": "src/application/analysis/__init__.py",
+      "name": "VerifiedScopeAuthorization",
+      "reason": "Replaced by lightweight WeeklyExportScope after retiring scope_manifest.py."
+    },
+    {
+      "module": "src/application/analysis/__init__.py",
+      "name": "compute_run_binding_sha256",
+      "reason": "Retired scope_manifest HMAC run-binding digest helper with scope_manifest.py."
+    },
+    {
+      "module": "src/application/analysis/__init__.py",
+      "name": "compute_symbol_authorizations_sha256",
+      "reason": "Retired scope_manifest symbol authorization digest helper with scope_manifest.py."
+    },
+    {
+      "module": "src/application/analysis/__init__.py",
+      "name": "issue_scope_manifest",
+      "reason": "Retired scope_manifest issuer helper with scope_manifest.py."
+    },
+    {
+      "module": "src/application/analysis/__init__.py",
+      "name": "sign_scope_manifest_payload",
+      "reason": "Retired scope_manifest HMAC signing helper with scope_manifest.py."
+    },
+    {
+      "module": "src/application/analysis/__init__.py",
+      "name": "validate_egress_payload",
+      "reason": "Retired heavy regex egress_guard layer under the dayu-research boundary; lightweight literal checking lives in contracts.reject_forbidden_literals."
+    },
+    {
+      "module": "src/application/analysis/__init__.py",
+      "name": "validate_egress_text",
+      "reason": "Retired heavy regex egress_guard text scanner under the dayu-research boundary."
+    },
+    {
+      "module": "src/application/analysis/__init__.py",
+      "name": "verify_scope_manifest",
+      "reason": "Retired scope_manifest verifier with scope_manifest.py."
+    },
+    {
+      "module": "src/application/analysis/contracts.py",
+      "name": "SCOPE_MANIFEST_SCHEMA_VERSION",
+      "reason": "Retired scope_manifest schema constant with scope_manifest.py."
+    },
+    {
+      "module": "src/application/analysis/egress_guard.py",
+      "name": "*",
+      "reason": "Retired over-strict 817-line egress_guard regex scanner under the dayu-research security ceiling; replaced by lightweight reject_forbidden_literals in contracts.py."
+    },
+    {
+      "module": "src/application/analysis/offline_budget.py",
+      "name": "*",
+      "reason": "Retired Mac offline analysis simulation budget layer; real execution uses the lean Mode B production baseline."
+    },
+    {
+      "module": "src/application/analysis/offline_drafts.py",
+      "name": "*",
+      "reason": "Retired Mac offline analysis simulation drafts layer."
+    },
+    {
+      "module": "src/application/analysis/offline_instant.py",
+      "name": "*",
+      "reason": "Retired Mac offline instant analysis simulation layer."
+    },
+    {
+      "module": "src/application/analysis/offline_prompt.py",
+      "name": "*",
+      "reason": "Retired Phase 2 private-chat offline prompt simulation layer."
+    },
+    {
+      "module": "src/application/analysis/offline_prompt_runner.py",
+      "name": "*",
+      "reason": "Retired Phase 2 private-chat offline prompt runner simulation layer."
+    },
+    {
+      "module": "src/application/analysis/offline_runner.py",
+      "name": "*",
+      "reason": "Retired Mac offline analysis runner simulation layer."
+    },
+    {
+      "module": "src/application/analysis/offline_validation.py",
+      "name": "*",
+      "reason": "Retired Mac offline analysis draft validation simulation layer."
+    },
+    {
+      "module": "src/application/analysis/scope_manifest.py",
+      "name": "*",
+      "reason": "Retired over-engineered HMAC scope_manifest trust store under the dayu-research security ceiling."
+    },
+    {
+      "module": "src/application/analysis/trial_1b0/__init__.py",
+      "name": "*",
+      "reason": "Retired Stage 1b-0 trial package; minimal shared Mode B constants and result.v1 validator were consolidated into src/application/analysis/production_baseline.py."
+    },
+    {
+      "module": "src/application/analysis/trial_1b0/evidence_gate.py",
+      "name": "*",
+      "reason": "Retired one-off Stage 1b-0 ECS acceptance evidence gate after 1b-0 acceptance completed."
+    },
+    {
+      "module": "src/application/analysis/trial_1b0/fake_proxy.py",
+      "name": "*",
+      "reason": "Retired Stage 1b-0 fake trial proxy from src/; minimal offline mock server helpers for tests live in tests/analysis_test_helpers.py."
+    },
+    {
+      "module": "src/application/analysis/trial_1b0/loopback_adapter.py",
+      "name": "*",
+      "reason": "Retired Stage 1b-0 loopback trial adapter from src/; minimal test bridge lives in tests/analysis_test_helpers.py."
+    },
+    {
+      "module": "src/application/analysis/trial_1b0/sandbox_spec.py",
+      "name": "*",
+      "reason": "Retired Stage 1b-0 trial sandbox spec; minimal shared Mode B resource limits, slice helpers, and result.v1 validator were consolidated into src/application/analysis/production_baseline.py."
     }
   ]
 }

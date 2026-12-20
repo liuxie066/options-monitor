@@ -2,31 +2,42 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from decimal import Decimal, InvalidOperation
 import hashlib
+import math
 import os
 from pathlib import Path
+import re
 import stat
 from typing import Any
 
-from src.application.analysis.egress_guard import validate_egress_payload
-from src.application.analysis.trial_1b0.sandbox_spec import (
-    ALLOWED_LINUX_ARCHES,
-    ANALYSIS_RESULT_SCHEMA_VERSION,
-    ANALYSIS_RESULT_V1_SCHEMA,
-    DUMMY_API_KEY_PLACEHOLDER,
-    SAFE_MODEL_ID_RE,
-    UNRESOLVED_PLACEHOLDER_RE,
-    SandboxResourceLimits,
-    SliceResourceLimits,
-    Trial1b0Error,
-    parse_cpu_quota_pct,
-    parse_systemd_bytes,
-    render_om_analysis_slice_unit,
-    validate_rendered_slice_unit,
-    validate_trial_run_id,
+from src.application.analysis.contracts import (
+    ALLOWED_ACCOUNT_ALIASES,
+    ALLOWED_MARKETS,
+    SNAPSHOT_SCHEMA_VERSION,
+    format_utc_iso,
+    is_sha256_hex,
+    load_strict_json_bytes,
+    parse_utc_timestamp,
+    reject_forbidden_literals,
 )
+
+
+ANALYSIS_RESULT_SCHEMA_VERSION = "om.analysis.result.v1"
+DUMMY_API_KEY_PLACEHOLDER = "dummy"
+
+RUN_ID_32HEX_RE = re.compile(r"^[0-9a-f]{32}$")
+SAFE_MODEL_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{1,127}$")
+SYSTEMD_SIZE_RE = re.compile(r"^[1-9][0-9]*(?:[KMG])?$")
+SYSTEMD_CPU_QUOTA_RE = re.compile(r"^[1-9][0-9]*%$")
+UNRESOLVED_PLACEHOLDER_RE = re.compile(r"@[A-Z0-9_]+@")
+FACT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
+UNIT_RE = re.compile(r"^[A-Za-z0-9_%./-]{1,32}$")
+
+ALLOWED_LINUX_ARCHES = frozenset({"x86_64", "aarch64"})
+ALLOWED_RESULT_KINDS = frozenset({"weekly", "instant"})
 
 
 PRODUCTION_ENTRY_ENABLED_DEFAULT = False
@@ -154,6 +165,466 @@ class ProductionAnalysisError(ValueError):
         self.details = dict(details or {})
 
 
+def validate_trial_run_id(run_id: Any) -> str:
+    """Validate 32-char lowercase hex run_id."""
+    if not isinstance(run_id, str) or not RUN_ID_32HEX_RE.fullmatch(run_id):
+        raise ProductionAnalysisError(
+            "INVALID_TRIAL_RUN_ID",
+            "run_id must be exactly 32 lowercase hexadecimal characters",
+        )
+    return run_id
+
+
+def parse_systemd_bytes(spec: str) -> int:
+    """Parse a positive systemd byte size (integer with optional K/M/G suffix) into bytes."""
+    if not isinstance(spec, str) or not SYSTEMD_SIZE_RE.fullmatch(spec):
+        raise ProductionAnalysisError("INVALID_RESOURCE_LIMIT", f"Invalid systemd byte size: {spec!r}")
+    multipliers = {"K": 1024, "M": 1024**2, "G": 1024**3}
+    if spec[-1] in multipliers:
+        return int(spec[:-1]) * multipliers[spec[-1]]
+    return int(spec)
+
+
+def parse_cpu_quota_pct(spec: str) -> int:
+    if not isinstance(spec, str) or not SYSTEMD_CPU_QUOTA_RE.fullmatch(spec):
+        raise ProductionAnalysisError("INVALID_RESOURCE_LIMIT", f"Invalid systemd CPUQuota: {spec!r}")
+    return int(spec[:-1])
+
+
+@dataclass(frozen=True)
+class SandboxResourceLimits:
+    """Explicit worker resource bounds."""
+
+    file_max: str
+    memory_high: str
+    memory_max: str
+    cpu_quota: str
+    tasks_max: int
+    runtime_max_sec: int = 175
+    timeout_stop_sec: int = 5
+
+    def validate(self) -> None:
+        file_bytes = parse_systemd_bytes(self.file_max)
+        mem_high_bytes = parse_systemd_bytes(self.memory_high)
+        mem_max_bytes = parse_systemd_bytes(self.memory_max)
+        cpu_pct = parse_cpu_quota_pct(self.cpu_quota)
+        if file_bytes < 65536:
+            raise ProductionAnalysisError("INVALID_RESOURCE_LIMIT", "file_max must be at least 65536 bytes")
+        if mem_high_bytes >= mem_max_bytes:
+            raise ProductionAnalysisError(
+                "INVALID_RESOURCE_LIMIT",
+                f"MemoryHigh ({self.memory_high}) must be strictly less than MemoryMax ({self.memory_max})",
+            )
+        if cpu_pct <= 0:
+            raise ProductionAnalysisError("INVALID_RESOURCE_LIMIT", "CPUQuota must be positive")
+        if not isinstance(self.tasks_max, int) or isinstance(self.tasks_max, bool) or self.tasks_max < 4:
+            raise ProductionAnalysisError("INVALID_RESOURCE_LIMIT", "TasksMax must be an integer >= 4")
+        if self.runtime_max_sec != 175:
+            raise ProductionAnalysisError("INVALID_TIMEOUT_LIMIT", "RuntimeMaxSec must be fixed at 175s")
+        if self.timeout_stop_sec != 5:
+            raise ProductionAnalysisError("INVALID_TIMEOUT_LIMIT", "TimeoutStopSec must be fixed at 5s")
+
+
+@dataclass(frozen=True)
+class SliceResourceLimits:
+    """Top-level omanalysis.slice resource ceiling."""
+
+    memory_high: str
+    memory_max: str
+    cpu_quota: str
+    tasks_max: int
+
+    def validate(self, worker: SandboxResourceLimits | None = None) -> None:
+        slice_high = parse_systemd_bytes(self.memory_high)
+        slice_max = parse_systemd_bytes(self.memory_max)
+        slice_cpu = parse_cpu_quota_pct(self.cpu_quota)
+        if slice_high >= slice_max:
+            raise ProductionAnalysisError(
+                "INVALID_SLICE_LIMIT",
+                f"Slice MemoryHigh ({self.memory_high}) must be strictly less than MemoryMax ({self.memory_max})",
+            )
+        if not isinstance(self.tasks_max, int) or isinstance(self.tasks_max, bool) or self.tasks_max < 8:
+            raise ProductionAnalysisError("INVALID_SLICE_LIMIT", "Slice TasksMax must be an integer >= 8")
+        if worker is not None:
+            worker.validate()
+            if parse_systemd_bytes(worker.memory_max) > slice_max:
+                raise ProductionAnalysisError("WORKER_EXCEEDS_SLICE", "Worker MemoryMax exceeds slice MemoryMax")
+            if parse_systemd_bytes(worker.memory_high) > slice_high:
+                raise ProductionAnalysisError("WORKER_EXCEEDS_SLICE", "Worker MemoryHigh exceeds slice MemoryHigh")
+            if parse_cpu_quota_pct(worker.cpu_quota) > slice_cpu:
+                raise ProductionAnalysisError("WORKER_EXCEEDS_SLICE", "Worker CPUQuota exceeds slice CPUQuota")
+            if worker.tasks_max > self.tasks_max:
+                raise ProductionAnalysisError("WORKER_EXCEEDS_SLICE", "Worker TasksMax exceeds slice TasksMax")
+
+
+def render_om_analysis_slice_unit(limits: SliceResourceLimits) -> str:
+    """Render standalone omanalysis.slice unit."""
+    limits.validate()
+    return (
+        "[Unit]\n"
+        "Description=Options Monitor isolated analysis sandbox slice\n"
+        "\n"
+        "[Slice]\n"
+        "MemoryAccounting=yes\n"
+        "CPUAccounting=yes\n"
+        "TasksAccounting=yes\n"
+        f"MemoryHigh={limits.memory_high}\n"
+        f"MemoryMax={limits.memory_max}\n"
+        "MemorySwapMax=0\n"
+        f"CPUQuota={limits.cpu_quota}\n"
+        f"TasksMax={limits.tasks_max}\n"
+    )
+
+
+def _parse_unit_section(unit_text: str, section_name: str) -> dict[str, list[str]]:
+    if not isinstance(unit_text, str) or not unit_text.strip():
+        raise ProductionAnalysisError("EMPTY_UNIT_TEXT", "Systemd unit text is empty")
+    if UNRESOLVED_PLACEHOLDER_RE.search(unit_text):
+        raise ProductionAnalysisError(
+            "UNRESOLVED_TEMPLATE_PLACEHOLDER",
+            "Systemd unit still contains unresolved @...@ placeholder(s)",
+        )
+    current: str | None = None
+    entries: dict[str, list[str]] = {}
+    for raw_line in unit_text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or line.startswith(";"):
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            current = line[1:-1].strip()
+            continue
+        if current == section_name:
+            if "=" not in line:
+                raise ProductionAnalysisError("MALFORMED_UNIT_LINE", f"Malformed systemd directive: {line!r}")
+            key, val = line.split("=", 1)
+            entries.setdefault(key.strip(), []).append(val.strip())
+    if not entries:
+        raise ProductionAnalysisError("MISSING_UNIT_SECTION", f"Missing or empty [{section_name}] section")
+    return entries
+
+
+def validate_rendered_slice_unit(
+    slice_text: str,
+    *,
+    worker_limits: SandboxResourceLimits | None = None,
+) -> dict[str, list[str]]:
+    """Fail-closed static validation of omanalysis.slice."""
+    sl = _parse_unit_section(slice_text, "Slice")
+    for key in ("MemoryAccounting", "CPUAccounting", "TasksAccounting"):
+        if sl.get(key) != ["yes"]:
+            raise ProductionAnalysisError("SLICE_ACCOUNTING_MISSING", f"Slice requires {key}=yes")
+    if sl.get("MemorySwapMax") != ["0"]:
+        raise ProductionAnalysisError("SLICE_SWAP_ENABLED", "Slice requires MemorySwapMax=0")
+    for req_key in ("MemoryHigh", "MemoryMax", "CPUQuota", "TasksMax"):
+        if len(sl.get(req_key, [])) != 1:
+            raise ProductionAnalysisError("MISSING_SLICE_LIMIT", f"Slice requires single {req_key}")
+    limits = SliceResourceLimits(
+        memory_high=sl["MemoryHigh"][0],
+        memory_max=sl["MemoryMax"][0],
+        cpu_quota=sl["CPUQuota"][0],
+        tasks_max=int(sl["TasksMax"][0]),
+    )
+    limits.validate(worker=worker_limits)
+    return sl
+
+
+ANALYSIS_RESULT_V1_SCHEMA: dict[str, Any] = {
+    "title": ANALYSIS_RESULT_SCHEMA_VERSION,
+    "type": "object",
+    "additionalProperties": False,
+    "required": [
+        "schema_version",
+        "run_id",
+        "kind",
+        "scope",
+        "snapshot_sha256",
+        "summary",
+        "evidence_refs",
+        "findings",
+        "risks",
+        "limitations",
+    ],
+    "properties": {
+        "schema_version": {"const": ANALYSIS_RESULT_SCHEMA_VERSION},
+        "run_id": {"type": "string", "pattern": "^[0-9a-f]{32}$"},
+        "kind": {"type": "string", "enum": ["weekly", "instant"]},
+        "scope": {
+            "type": "object",
+            "additionalProperties": False,
+            "required": ["account_alias", "market", "as_of", "schema_version"],
+            "properties": {
+                "account_alias": {"type": "string", "enum": ["account_a", "account_b"]},
+                "market": {"type": "string", "enum": ["HK", "US"]},
+                "as_of": {"type": "string", "minLength": 20, "maxLength": 40},
+                "schema_version": {"const": SNAPSHOT_SCHEMA_VERSION},
+            },
+        },
+        "snapshot_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+        "summary": {"type": "string", "minLength": 1, "maxLength": 600},
+        "evidence_refs": {
+            "type": "array",
+            "minItems": 0,
+            "maxItems": 12,
+            "items": {"$ref": "#/$defs/evidence"},
+        },
+        "findings": {
+            "type": "array",
+            "minItems": 0,
+            "maxItems": 12,
+            "items": {"$ref": "#/$defs/finding"},
+        },
+        "risks": {
+            "type": "array",
+            "minItems": 0,
+            "maxItems": 12,
+            "items": {"$ref": "#/$defs/note"},
+        },
+        "limitations": {
+            "type": "array",
+            "minItems": 0,
+            "maxItems": 12,
+            "items": {"$ref": "#/$defs/note"},
+        },
+    },
+    "$defs": {
+        "evidence": {
+            "type": "object",
+            "additionalProperties": False,
+            "required": ["fact_id", "value", "unit"],
+            "properties": {
+                "fact_id": {"type": "string", "minLength": 1, "maxLength": 128},
+                "value": {"type": "number"},
+                "unit": {"type": "string", "minLength": 1, "maxLength": 32},
+            },
+        },
+        "finding": {
+            "type": "object",
+            "additionalProperties": False,
+            "required": ["topic", "interpretation", "evidence_refs"],
+            "properties": {
+                "topic": {"type": "string", "minLength": 1, "maxLength": 80},
+                "interpretation": {"type": "string", "minLength": 1, "maxLength": 400},
+                "evidence_refs": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 10,
+                    "items": {"$ref": "#/$defs/evidence"},
+                },
+            },
+        },
+        "note": {
+            "type": "object",
+            "additionalProperties": False,
+            "required": ["text", "evidence_refs"],
+            "properties": {
+                "text": {"type": "string", "minLength": 1, "maxLength": 300},
+                "evidence_refs": {
+                    "type": "array",
+                    "minItems": 0,
+                    "maxItems": 10,
+                    "items": {"$ref": "#/$defs/evidence"},
+                },
+            },
+        },
+    },
+}
+
+
+def _check_exact_keys(obj: Any, required: set[str], *, path: str) -> Mapping[str, Any]:
+    if not isinstance(obj, Mapping):
+        raise ProductionAnalysisError("RESULT_SCHEMA_INVALID", f"{path} must be an object")
+    keys = set(obj.keys())
+    extra = sorted(keys - required)
+    missing = sorted(required - keys)
+    if extra:
+        raise ProductionAnalysisError("RESULT_SCHEMA_EXTRA_KEYS", f"{path} has extra keys: {extra}")
+    if missing:
+        raise ProductionAnalysisError("RESULT_SCHEMA_MISSING_KEYS", f"{path} is missing keys: {missing}")
+    return obj
+
+
+def _check_bounded_text(value: Any, *, min_len: int, max_len: int, path: str) -> str:
+    if not isinstance(value, str):
+        raise ProductionAnalysisError("RESULT_SCHEMA_INVALID", f"{path} must be a string")
+    if len(value.strip()) < min_len or len(value) > max_len:
+        raise ProductionAnalysisError(
+            "RESULT_SCHEMA_LENGTH_INVALID",
+            f"{path} length must be within {min_len}..{max_len}",
+        )
+    return value
+
+
+def _check_evidence_item(item: Any, *, path: str) -> None:
+    obj = _check_exact_keys(item, {"fact_id", "value", "unit"}, path=path)
+    fact_id = obj["fact_id"]
+    if not isinstance(fact_id, str) or not FACT_ID_RE.fullmatch(fact_id):
+        raise ProductionAnalysisError("RESULT_SCHEMA_INVALID", f"{path}.fact_id is invalid")
+    val = obj["value"]
+    if isinstance(val, bool) or not isinstance(val, (int, float, Decimal)):
+        raise ProductionAnalysisError("RESULT_SCHEMA_INVALID", f"{path}.value must be a finite number")
+    if isinstance(val, float) and not math.isfinite(val):
+        raise ProductionAnalysisError("RESULT_SCHEMA_INVALID", f"{path}.value must be finite")
+    try:
+        dec = Decimal(str(val))
+    except InvalidOperation as exc:
+        raise ProductionAnalysisError("RESULT_SCHEMA_INVALID", f"{path}.value is not a valid decimal") from exc
+    if not dec.is_finite():
+        raise ProductionAnalysisError("RESULT_SCHEMA_INVALID", f"{path}.value must be finite")
+    unit = obj["unit"]
+    if not isinstance(unit, str) or not UNIT_RE.fullmatch(unit):
+        raise ProductionAnalysisError("RESULT_SCHEMA_INVALID", f"{path}.unit is invalid")
+
+
+def validate_result_v1_payload(
+    payload: Any,
+    *,
+    expected_run_id: str | None = None,
+    expected_kind: str | None = None,
+    expected_scope: Mapping[str, Any] | None = None,
+    expected_snapshot_sha256: str | None = None,
+    real_account_labels: Sequence[str] = (),
+) -> dict[str, Any]:
+    """Validate an om.analysis.result.v1 JSON object."""
+    root = _check_exact_keys(
+        payload,
+        {
+            "schema_version",
+            "run_id",
+            "kind",
+            "scope",
+            "snapshot_sha256",
+            "summary",
+            "evidence_refs",
+            "findings",
+            "risks",
+            "limitations",
+        },
+        path="result",
+    )
+    if root["schema_version"] != ANALYSIS_RESULT_SCHEMA_VERSION:
+        raise ProductionAnalysisError("RESULT_SCHEMA_VERSION_MISMATCH", "schema_version must be om.analysis.result.v1")
+    run_id = validate_trial_run_id(root["run_id"])
+    if expected_run_id is not None and run_id != expected_run_id:
+        raise ProductionAnalysisError("RESULT_RUN_ID_MISMATCH", f"run_id mismatch: {run_id!r} != {expected_run_id!r}")
+
+    kind = root["kind"]
+    if kind not in ALLOWED_RESULT_KINDS:
+        raise ProductionAnalysisError("RESULT_KIND_INVALID", f"Invalid kind: {kind!r}")
+    if expected_kind is not None and kind != expected_kind:
+        raise ProductionAnalysisError("RESULT_KIND_MISMATCH", f"kind mismatch: {kind!r} != {expected_kind!r}")
+
+    scope = _check_exact_keys(
+        root["scope"],
+        {"account_alias", "market", "as_of", "schema_version"},
+        path="result.scope",
+    )
+    if scope["account_alias"] not in ALLOWED_ACCOUNT_ALIASES:
+        raise ProductionAnalysisError("RESULT_SCOPE_INVALID", "Invalid scope.account_alias")
+    if scope["market"] not in ALLOWED_MARKETS:
+        raise ProductionAnalysisError("RESULT_SCOPE_INVALID", "Invalid scope.market")
+    if scope["schema_version"] != SNAPSHOT_SCHEMA_VERSION:
+        raise ProductionAnalysisError("RESULT_SCOPE_INVALID", "Invalid scope.schema_version")
+    try:
+        normalized_as_of = format_utc_iso(parse_utc_timestamp(scope["as_of"], field_name="result.scope.as_of"))
+    except Exception as exc:
+        raise ProductionAnalysisError("RESULT_SCOPE_INVALID", f"Invalid scope.as_of: {exc}") from exc
+    if scope["as_of"] != normalized_as_of:
+        raise ProductionAnalysisError("RESULT_SCOPE_INVALID", "scope.as_of must be normalized UTC ISO-8601")
+
+    if expected_scope is not None and dict(scope) != dict(expected_scope):
+        raise ProductionAnalysisError("RESULT_SCOPE_MISMATCH", "result.scope does not match expected task scope")
+
+    snap_sha = root["snapshot_sha256"]
+    if not is_sha256_hex(snap_sha):
+        raise ProductionAnalysisError("RESULT_SNAPSHOT_SHA_INVALID", "snapshot_sha256 must be 64 lowercase hex chars")
+    if expected_snapshot_sha256 is not None and snap_sha != expected_snapshot_sha256:
+        raise ProductionAnalysisError("RESULT_SNAPSHOT_SHA_MISMATCH", "snapshot_sha256 does not match task snapshot")
+
+    _check_bounded_text(root["summary"], min_len=1, max_len=600, path="result.summary")
+
+    ev_refs = root["evidence_refs"]
+    if not isinstance(ev_refs, list) or len(ev_refs) > 12:
+        raise ProductionAnalysisError("RESULT_SCHEMA_INVALID", "result.evidence_refs must be a list of 0..12 items")
+    for idx, item in enumerate(ev_refs):
+        _check_evidence_item(item, path=f"result.evidence_refs[{idx}]")
+
+    findings = root["findings"]
+    if not isinstance(findings, list) or len(findings) > 12:
+        raise ProductionAnalysisError("RESULT_SCHEMA_INVALID", "result.findings must be a list of 0..12 items")
+    for idx, f_item in enumerate(findings):
+        f_obj = _check_exact_keys(f_item, {"topic", "interpretation", "evidence_refs"}, path=f"result.findings[{idx}]")
+        _check_bounded_text(f_obj["topic"], min_len=1, max_len=80, path=f"result.findings[{idx}].topic")
+        _check_bounded_text(
+            f_obj["interpretation"],
+            min_len=1,
+            max_len=400,
+            path=f"result.findings[{idx}].interpretation",
+        )
+        f_refs = f_obj["evidence_refs"]
+        if not isinstance(f_refs, list) or not (1 <= len(f_refs) <= 10):
+            raise ProductionAnalysisError(
+                "RESULT_SCHEMA_INVALID",
+                f"result.findings[{idx}].evidence_refs must have 1..10 items",
+            )
+        for r_idx, r_item in enumerate(f_refs):
+            _check_evidence_item(r_item, path=f"result.findings[{idx}].evidence_refs[{r_idx}]")
+
+    for section_name in ("risks", "limitations"):
+        notes = root[section_name]
+        if not isinstance(notes, list) or len(notes) > 12:
+            raise ProductionAnalysisError("RESULT_SCHEMA_INVALID", f"result.{section_name} must be a list of 0..12 items")
+        for idx, n_item in enumerate(notes):
+            n_obj = _check_exact_keys(n_item, {"text", "evidence_refs"}, path=f"result.{section_name}[{idx}]")
+            _check_bounded_text(n_obj["text"], min_len=1, max_len=300, path=f"result.{section_name}[{idx}].text")
+            n_refs = n_obj["evidence_refs"]
+            if not isinstance(n_refs, list) or len(n_refs) > 10:
+                raise ProductionAnalysisError(
+                    "RESULT_SCHEMA_INVALID",
+                    f"result.{section_name}[{idx}].evidence_refs must have 0..10 items",
+                )
+            for r_idx, r_item in enumerate(n_refs):
+                _check_evidence_item(r_item, path=f"result.{section_name}[{idx}].evidence_refs[{r_idx}]")
+
+    if len(findings) == 0 and len(root["limitations"]) == 0:
+        raise ProductionAnalysisError(
+            "EMPTY_FINDINGS_REQUIRES_LIMITATION",
+            "When findings is empty, limitations must include at least one explanation entry",
+        )
+
+    reject_forbidden_literals(dict(root), real_account_labels, context="response")
+    return dict(root)
+
+
+def parse_and_validate_result_v1_bytes(
+    raw_bytes: bytes,
+    *,
+    max_bytes: int = 65536,
+    expected_run_id: str | None = None,
+    expected_kind: str | None = None,
+    expected_scope: Mapping[str, Any] | None = None,
+    expected_snapshot_sha256: str | None = None,
+    real_account_labels: Sequence[str] = (),
+) -> dict[str, Any]:
+    """Parse strict UTF-8 JSON bytes (1..65536 bytes, no dup keys/NaN) and validate result.v1."""
+    if not isinstance(raw_bytes, (bytes, bytearray)) or not (1 <= len(raw_bytes) <= max_bytes):
+        raise ProductionAnalysisError(
+            "RESULT_BYTES_OUT_OF_RANGE",
+            f"Result file must be 1..{max_bytes} bytes, got {len(raw_bytes) if isinstance(raw_bytes, (bytes, bytearray)) else 'non-bytes'}",
+        )
+    try:
+        parsed = load_strict_json_bytes(bytes(raw_bytes), label="result.json")
+    except Exception as exc:
+        raise ProductionAnalysisError("RESULT_JSON_INVALID", f"Strict JSON parsing failed: {exc}") from exc
+    return validate_result_v1_payload(
+        parsed,
+        expected_run_id=expected_run_id,
+        expected_kind=expected_kind,
+        expected_scope=expected_scope,
+        expected_snapshot_sha256=expected_snapshot_sha256,
+        real_account_labels=real_account_labels,
+    )
+
+
 def _validate_clean_abs_path(value: str, *, label: str) -> str:
     if (
         not isinstance(value, str)
@@ -207,10 +678,7 @@ def validate_mode_b_unit_template(template_name: str) -> str:
 def format_mode_b_unit_name(template_name: str, run_id: str) -> str:
     """Instantiate a validated Mode B systemd unit name for a single run_id."""
     clean_tpl = validate_mode_b_unit_template(template_name)
-    try:
-        validate_trial_run_id(run_id)
-    except Trial1b0Error as exc:
-        raise ProductionAnalysisError(exc.code, exc.message) from exc
+    validate_trial_run_id(run_id)
     return clean_tpl.replace("%i", run_id, 1)
 
 
@@ -341,11 +809,7 @@ def validate_production_codex_argv(
         model_id = argv[len(expected_prefix) + 1]
         if not SAFE_MODEL_ID_RE.fullmatch(model_id) or "latest" in model_id.lower():
             raise ProductionAnalysisError("INVALID_MODEL_ID", f"model_id must be fixed and safe: {model_id!r}")
-        validate_egress_payload(
-            {"model": model_id},
-            context="cli_metadata",
-            forbidden_literals=real_account_labels,
-        )
+        reject_forbidden_literals({"model": model_id}, real_account_labels, context="cli_metadata")
 
 
 @dataclass(frozen=True)
@@ -367,10 +831,7 @@ class ProductionModeBUnitConfig:
     unit_template: str = PRODUCTION_MODE_B_UNIT_TEMPLATE_DEFAULT
 
     def validate(self) -> None:
-        try:
-            self.limits.validate()
-        except Trial1b0Error as exc:
-            raise ProductionAnalysisError(exc.code, exc.message, details=exc.details) from exc
+        self.limits.validate()
         if self.limits.runtime_max_sec != PRODUCTION_RUNTIME_MAX_SEC:
             raise ProductionAnalysisError(
                 "INVALID_TIMEOUT_LIMIT",
@@ -424,7 +885,7 @@ class ProductionModeBUnitConfig:
                 )
         try:
             tmpfs_bytes = parse_systemd_bytes(self.out_tmpfs_size)
-        except Trial1b0Error as exc:
+        except ProductionAnalysisError as exc:
             raise ProductionAnalysisError("INVALID_OUT_TMPFS_SIZE", exc.message) from exc
         if tmpfs_bytes < 1024 * 1024 or tmpfs_bytes > 256 * 1024 * 1024:
             raise ProductionAnalysisError(
@@ -507,7 +968,7 @@ def render_production_mode_b_service_unit(config: ProductionModeBUnitConfig) -> 
         f"BindReadOnlyPaths={jobs_root}/%i/input:/input",
         f"BindPaths={jobs_root}/%i/out:/out",
         f"BindPaths={proxy_bind_src}:{PRODUCTION_SANDBOX_PROXY_DIR}:norbind",
-        f"TemporaryFileSystem=/out/tmp:rw,nosuid,nodev,noexec,size={config.out_tmpfs_size}",
+        f"TemporaryFileSystem=/out/tmp:rw,nosuid,nodev,noexec,mode=0700,uid={config.uid},gid={config.gid},size={config.out_tmpfs_size}",
         "ReadWritePaths=/out",
         "Environment=HOME=/out/home TMPDIR=/out/tmp",
         f"ExecStart={exec_start}",
@@ -546,30 +1007,7 @@ def render_production_mode_b_service_unit(config: ProductionModeBUnitConfig) -> 
 
 
 def _parse_service_section(unit_text: str) -> dict[str, list[str]]:
-    if not isinstance(unit_text, str) or not unit_text.strip():
-        raise ProductionAnalysisError("EMPTY_UNIT_TEXT", "Systemd unit text is empty")
-    if UNRESOLVED_PLACEHOLDER_RE.search(unit_text):
-        raise ProductionAnalysisError(
-            "UNRESOLVED_TEMPLATE_PLACEHOLDER",
-            "Systemd unit still contains unresolved @...@ placeholder(s)",
-        )
-    current: str | None = None
-    entries: dict[str, list[str]] = {}
-    for raw_line in unit_text.splitlines():
-        line = raw_line.strip()
-        if not line or line.startswith("#") or line.startswith(";"):
-            continue
-        if line.startswith("[") and line.endswith("]"):
-            current = line[1:-1].strip()
-            continue
-        if current == "Service":
-            if "=" not in line:
-                raise ProductionAnalysisError("MALFORMED_UNIT_LINE", f"Malformed systemd directive: {line!r}")
-            key, val = line.split("=", 1)
-            entries.setdefault(key.strip(), []).append(val.strip())
-    if not entries:
-        raise ProductionAnalysisError("MISSING_UNIT_SECTION", "Missing or empty [Service] section")
-    return entries
+    return _parse_unit_section(unit_text, "Service")
 
 
 _REQUIRED_PRODUCTION_SERVICE_EXACT: dict[str, str] = {
@@ -735,15 +1173,18 @@ def validate_production_mode_b_service_unit(
             f"BindPaths mismatch: {svc.get('BindPaths')!r}",
         )
     tmpfs_entries = svc.get("TemporaryFileSystem", [])
-    if len(tmpfs_entries) != 1 or not tmpfs_entries[0].startswith("/out/tmp:rw,nosuid,nodev,noexec,size="):
+    expected_tmpfs_prefix = (
+        f"/out/tmp:rw,nosuid,nodev,noexec,mode=0700,uid={expected_uid},gid={expected_gid},size="
+    )
+    if len(tmpfs_entries) != 1 or not tmpfs_entries[0].startswith(expected_tmpfs_prefix):
         raise ProductionAnalysisError(
             "UNIT_TMPFS_MISMATCH",
-            f"TemporaryFileSystem must mount /out/tmp with rw,nosuid,nodev,noexec,size=<N>: {tmpfs_entries!r}",
+            f"TemporaryFileSystem must mount /out/tmp with {expected_tmpfs_prefix}<N>: {tmpfs_entries!r}",
         )
     tmpfs_size_str = tmpfs_entries[0].split("size=", 1)[1]
     try:
         tmpfs_bytes = parse_systemd_bytes(tmpfs_size_str)
-    except Trial1b0Error as exc:
+    except ProductionAnalysisError as exc:
         raise ProductionAnalysisError("UNIT_TMPFS_MISMATCH", exc.message) from exc
     if tmpfs_bytes < 1024 * 1024 or tmpfs_bytes > 256 * 1024 * 1024:
         raise ProductionAnalysisError("UNIT_TMPFS_MISMATCH", "TemporaryFileSystem size out of bounds (1M..256M)")
@@ -752,13 +1193,10 @@ def validate_production_mode_b_service_unit(
     for req_key in ("LimitFSIZE", "MemoryHigh", "MemoryMax", "CPUQuota", "TasksMax"):
         if len(svc.get(req_key, [])) != 1:
             raise ProductionAnalysisError("MISSING_RESOURCE_LIMIT", f"Expected single {req_key} directive")
-    try:
-        mem_high = parse_systemd_bytes(svc["MemoryHigh"][0])
-        mem_max = parse_systemd_bytes(svc["MemoryMax"][0])
-        parse_systemd_bytes(svc["LimitFSIZE"][0])
-        parse_cpu_quota_pct(svc["CPUQuota"][0])
-    except Trial1b0Error as exc:
-        raise ProductionAnalysisError("INVALID_RESOURCE_LIMIT", exc.message) from exc
+    mem_high = parse_systemd_bytes(svc["MemoryHigh"][0])
+    mem_max = parse_systemd_bytes(svc["MemoryMax"][0])
+    parse_systemd_bytes(svc["LimitFSIZE"][0])
+    parse_cpu_quota_pct(svc["CPUQuota"][0])
     if mem_high >= mem_max:
         raise ProductionAnalysisError("INVALID_RESOURCE_LIMIT", "MemoryHigh must be strictly less than MemoryMax")
     try:
@@ -820,6 +1258,8 @@ def validate_production_mode_b_service_unit(
 
 
 __all__ = [
+    "ALLOWED_LINUX_ARCHES",
+    "ALLOWED_RESULT_KINDS",
     "ANALYSIS_RESULT_SCHEMA_VERSION",
     "ANALYSIS_RESULT_V1_SCHEMA",
     "DUMMY_API_KEY_PLACEHOLDER",
@@ -850,16 +1290,21 @@ __all__ = [
     "PRODUCTION_TIMEOUT_STOP_SEC",
     "ProductionAnalysisError",
     "ProductionModeBUnitConfig",
+    "SAFE_MODEL_ID_RE",
     "SandboxResourceLimits",
     "SliceResourceLimits",
     "build_production_codex_argv",
     "format_mode_b_unit_name",
+    "parse_and_validate_result_v1_bytes",
+    "parse_cpu_quota_pct",
+    "parse_systemd_bytes",
     "render_om_analysis_slice_unit",
     "render_production_mode_b_service_unit",
     "validate_mode_b_unit_template",
     "validate_production_codex_argv",
     "validate_production_mode_b_service_unit",
     "validate_rendered_slice_unit",
+    "validate_result_v1_payload",
     "validate_trial_run_id",
     "verify_pinned_codex_binary_file",
 ]

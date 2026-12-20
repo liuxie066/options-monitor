@@ -1,7 +1,8 @@
-"""Shared contracts, strict JSON parsing, and UTC normalization for Stage 1a analysis export."""
+"""Shared contracts, strict JSON parsing, and UTC normalization for analysis export."""
 
 from __future__ import annotations
 
+from collections.abc import Iterable, Mapping
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 import hashlib
@@ -15,7 +16,6 @@ from typing import Any
 
 
 SNAPSHOT_SCHEMA_VERSION = "om.analysis.snapshot.v1"
-SCOPE_MANIFEST_SCHEMA_VERSION = "om.analysis.scope_manifest.v1"
 FACT_TABLE_SCHEMA_VERSION = "om.analysis.fact_table.v1"
 EXPORT_BUNDLE_SCHEMA_VERSION = "om.analysis.export_bundle.v1"
 EXPORTER_RULE_VERSION = "om.analysis.weekly_exporter.v1"
@@ -282,6 +282,41 @@ def require_exact_keys(
     return obj
 
 
+def reject_forbidden_literals(
+    payload: Any,
+    forbidden_literals: Iterable[str] = (),
+    *,
+    context: str = "payload",
+) -> None:
+    """Reject exact real-account or forbidden literal substrings in string values."""
+    cleaned = [item.strip() for item in forbidden_literals if isinstance(item, str) and item.strip()]
+    if not cleaned:
+        return
+    patterns = [
+        (lit, re.compile(rf"(?<![A-Za-z0-9_]){re.escape(lit)}(?![A-Za-z0-9_])", re.IGNORECASE))
+        for lit in cleaned
+    ]
+
+    def _walk(obj: Any) -> None:
+        if isinstance(obj, str):
+            for lit, pat in patterns:
+                if pat.search(obj):
+                    raise AnalysisExportError(
+                        "EGRESS_FORBIDDEN_LITERAL",
+                        f"forbidden literal detected in {context}",
+                        details={"context": context, "literal_length": len(lit)},
+                    )
+        elif isinstance(obj, Mapping):
+            for k, v in obj.items():
+                _walk(k)
+                _walk(v)
+        elif isinstance(obj, (list, tuple)):
+            for item in obj:
+                _walk(item)
+
+    _walk(payload)
+
+
 __all__ = [
     "ACCOUNT_LABEL_RE",
     "ALLOWED_ACCOUNT_ALIASES",
@@ -297,7 +332,6 @@ __all__ = [
     "GAP_CODES",
     "MARKET_CURRENCY",
     "RUN_ID_RE",
-    "SCOPE_MANIFEST_SCHEMA_VERSION",
     "SHA256_HEX_RE",
     "SNAPSHOT_SCHEMA_VERSION",
     "canonical_json_bytes",
@@ -312,6 +346,7 @@ __all__ = [
     "load_strict_json_bytes",
     "parse_utc_timestamp",
     "read_regular_file_bytes_nofollow",
+    "reject_forbidden_literals",
     "require_exact_keys",
     "sha256_bytes",
 ]

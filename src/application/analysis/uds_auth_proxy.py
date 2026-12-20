@@ -39,10 +39,7 @@ from src.application.analysis.contracts import (
 from src.application.analysis.production_baseline import (
     PRODUCTION_RUNTIME_MAX_SEC,
     ProductionAnalysisError,
-)
-from src.application.analysis.trial_1b0.sandbox_spec import (
     SAFE_MODEL_ID_RE,
-    Trial1b0Error,
     validate_trial_run_id,
 )
 
@@ -237,10 +234,7 @@ class ProductionProxyRunAuth:
     upstream_forwarded_count: int = 0
 
     def __post_init__(self) -> None:
-        try:
-            validate_trial_run_id(self.run_id)
-        except Trial1b0Error as exc:
-            raise ProductionAnalysisError(exc.code, exc.message) from exc
+        validate_trial_run_id(self.run_id)
         if not isinstance(self.epoch, int) or isinstance(self.epoch, bool) or self.epoch < 1:
             raise ProductionAnalysisError("INVALID_EPOCH", "epoch must be a positive integer")
         if not self.allowed_models:
