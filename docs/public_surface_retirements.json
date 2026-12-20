@@ -1815,6 +1815,16 @@
       "module": "src/application/analysis/trial_1b0/sandbox_spec.py",
       "name": "*",
       "reason": "Retired Stage 1b-0 trial sandbox spec; minimal shared Mode B resource limits, slice helpers, and result.v1 validator were consolidated into src/application/analysis/production_baseline.py."
+    },
+    {
+      "module": "src/application/reports/strike_metrics.py",
+      "name": "assess_boundary",
+      "reason": "Retired deterministic config_review conclusions; raw configuration, prices and candidate evidence remain available to weekly AI analysis."
+    },
+    {
+      "module": "src/application/reports/strike_metrics.py",
+      "name": "report_conclusion",
+      "reason": "Retired deterministic config_review conclusions; raw configuration, prices and candidate evidence remain available to weekly AI analysis."
     }
   ]
 }

@@ -86,11 +86,12 @@ def test_weekly_entry_persists_real_report_and_never_reuses_old_files(tmp_path, 
     reports = list((tmp_path / "reports/config_review").glob("*/report.json"))
     assert len(reports) == 1
     report = json.loads(reports[0].read_text())
-    assert report["conclusion"]["state"] == "观察"
+    assert "conclusion" not in report
     assert report["strike_rejections"]["count"] is None
-    text = reports[0].with_name("detail.md").read_text()
+    text = reports[0].read_text()
+    assert not reports[0].with_name("detail.md").exists()
     assert "999999" not in text
-    assert ("115.00" in text) == (failure is None)
+    assert ("115" in text) == (failure is None)
     run_receipt = json.loads(reports[0].with_name("run.json").read_text())
     assert run_receipt["delivery"]["status"] == "skipped"
     assert str(old) not in prefetch["report"]["command"]

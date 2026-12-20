@@ -51,8 +51,6 @@ def _build_config_review(context: ReportRunContext) -> ReportBuild:
     payload = json.dumps(result.payload, ensure_ascii=False, indent=2) + "\n"
     return ReportBuild(
         artifacts=(
-            ReportArtifact(name="report.md", content=result.markdown),
-            ReportArtifact(name="detail.md", content=result.detail_markdown),
             ReportArtifact(name="report.json", content=payload),
             ReportArtifact(name="candidate_evidence.json", content=json.dumps(result.evidence, ensure_ascii=False, indent=2) + "\n"),
         ),

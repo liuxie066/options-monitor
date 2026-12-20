@@ -54,7 +54,7 @@ def test_report_cli_records_explicit_candidate_evidence(tmp_path: Path, capsys) 
     stored = json.loads((Path(result["run_dir"]) / "candidate_evidence.json").read_text())
     assert stored["errors"] == [{"reason": "fixture_remote_unavailable"}]
     assert result["delivery"]["status"] == "skipped"
-    assert result["summary"]["conclusion"] == "观察"
+    assert "conclusion" not in result["summary"]
     receipt = json.loads((Path(result["run_dir"]) / "run.json").read_text())
     assert "--candidate-evidence-file" in receipt["command"]
 
@@ -110,7 +110,7 @@ def test_report_cli_run_history_show_list_and_schedule(tmp_path: Path, capsys: p
     assert run_payload["summary"]["price_available"] == 2
     run_dir = Path(run_payload["run_dir"])
     assert (run_dir / "run.json").is_file()
-    assert (run_dir / "report.md").is_file()
+    assert not (run_dir / "report.md").exists()
     assert (run_dir / "report.json").is_file()
     assert (run_dir / "candidate_evidence.json").is_file()
     assert json.loads((run_dir / "candidate_evidence.json").read_text())["schema_version"] == "config_review_candidate_evidence.v1"
@@ -123,10 +123,9 @@ def test_report_cli_run_history_show_list_and_schedule(tmp_path: Path, capsys: p
 
     assert main(["report", "show", "config_review", run_id, "--runtime-root", str(runtime)]) == 0
     shown = capsys.readouterr().out
-    assert "# 周度配置清单报告" in shown
-    assert shown.strip() == (run_dir / "report.md").read_text().strip()
-    assert main(["report", "show", "config_review", run_id, "--runtime-root", str(runtime), "--artifact", "detail.md"]) == 0
-    assert "403.20" in capsys.readouterr().out
+    assert shown.strip() == (run_dir / "report.json").read_text().strip()
+    assert main(["report", "show", "config_review", run_id, "--runtime-root", str(runtime), "--artifact", "report.json"]) == 0
+    assert "403.2" in capsys.readouterr().out
 
     assert main(
         ["report", "list", "--runtime-root", str(runtime), "--configs-root", str(configs), "--json"]
@@ -172,7 +171,7 @@ def test_report_cli_dry_run_does_not_create_history(tmp_path: Path, capsys: pyte
         ]
     ) == 0
     output = capsys.readouterr().out
-    assert output.startswith("# 周度配置清单报告")
+    assert json.loads(output)["schema_version"] == "config_review.v2"
     assert not (runtime / "reports" / "config_review").exists()
 
 

@@ -1012,6 +1012,10 @@ def test_f3_f7_weekly_analysis_end_to_end_default_word_allowed_and_multi_account
         assert "default thresholds" in analysis["items"][0]["summary_text"]
 
         run_dir = Path(result["run_dir"])
+        assert {p.name for p in run_dir.iterdir() if p.is_file()} == {"report.json", "candidate_evidence.json", "run.json"}
+        raw = json.loads((run_dir / "report.json").read_text())
+        assert "conclusion" not in raw and "boundary_assessments" not in raw
+        assert result["delivery"]["channel"] == "none"
         assert (run_dir / "analysis" / "weekly_analysis.json").is_file()
         assert (run_dir / "analysis" / "weekly_analysis.md").is_file()
         assert TEST_UPSTREAM_SECRET not in (run_dir / "analysis" / "weekly_analysis.json").read_text(encoding="utf-8")
