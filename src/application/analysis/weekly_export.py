@@ -562,6 +562,18 @@ def _load_and_verify_source_run(
     return run_manifest, report_payload, report_sha, evidence_payload, evidence_sha
 
 
+def _within_second_truncation_ceiling(ts: datetime, *, ceiling: datetime) -> bool:
+    """Return True if ``ts <= ceiling`` or ``ts`` falls within the same UTC second as a second-truncated ``ceiling``.
+
+    ``config_review._iso`` truncates ``generated_at_utc`` to whole seconds while ``strike_metrics._iso``
+    preserves microseconds, so real reports routinely have ``ceiling.microsecond == 0`` and
+    ``0 < (ts - ceiling) < 1s`` within the exact same UTC second.
+    """
+    if ts <= ceiling:
+        return True
+    return ceiling.microsecond == 0 and ts.replace(microsecond=0) == ceiling
+
+
 def _validate_period_block(
     period: Any,
     *,
@@ -574,9 +586,10 @@ def _validate_period_block(
         raise AnalysisExportError("PERIOD_INVALID", f"{label}.timezone must be Asia/Shanghai")
     start_dt = parse_utc_timestamp(period.get("start_utc"), field_name=f"{label}.start_utc")
     end_dt = parse_utc_timestamp(period.get("end_utc"), field_name=f"{label}.end_utc")
-    if not (start_dt < end_dt <= generated_at_dt):
+    if not (start_dt < end_dt and _within_second_truncation_ceiling(end_dt, ceiling=generated_at_dt)):
         raise AnalysisExportError("PERIOD_BOUNDS_INVALID", f"{label} violates start < end <= generated_at")
-    expected_from_gen = review_window(generated_at_dt)
+    effective_gen_dt = max(generated_at_dt, end_dt)
+    expected_from_gen = review_window(effective_gen_dt)
     expected_from_end = review_window(end_dt)
     if format_utc_iso(start_dt) != expected_from_gen["start_utc"] or format_utc_iso(start_dt) != expected_from_end["start_utc"]:
         raise AnalysisExportError("PERIOD_WINDOW_MISMATCH", f"{label}.start_utc does not match Shanghai review window")
@@ -729,7 +742,7 @@ def _validate_evidence_payload(
         evidence.get("exported_at_utc"),
         field_name="candidate_evidence.exported_at_utc",
     )
-    if not (end_dt <= exported_dt <= generated_at_dt):
+    if not (end_dt <= exported_dt and _within_second_truncation_ceiling(exported_dt, ceiling=generated_at_dt)):
         raise AnalysisExportError(
             "EVIDENCE_EXPORT_TIME_INVALID",
             "candidate_evidence.exported_at_utc violates end <= exported_at <= generated_at",

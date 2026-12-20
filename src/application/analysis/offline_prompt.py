@@ -1,7 +1,7 @@
 """Mac-only synthetic consumer. No channel registration, background service or real send."""
 
 from dataclasses import dataclass, replace
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import json
 import math
 from pathlib import Path
@@ -88,6 +88,8 @@ class OfflinePrompts:
 
     def __init__(self, root, grants, latest, *, clock=time.monotonic, utc=lambda: datetime.now(timezone.utc), **limits):
         self.clock, self.utc, self.grants, self.latest = clock, utc, grants, latest
+        self._clock_anchor = clock()
+        self._store_utc_anchor = max(datetime.now(timezone.utc), utc())
         self.handles = {}
         self.outgoing = {}
         self.sent = []
@@ -148,6 +150,10 @@ class OfflinePrompts:
                 continue
             with transaction(runner.db):
                 runner._move(key, ("interrupted",), target, actor="recovery")
+
+    def _store_now_iso(self) -> str:
+        elapsed = self.clock() - self._clock_anchor
+        return (self._store_utc_anchor + timedelta(seconds=elapsed)).isoformat()
 
     def close(self):
         self.handles.clear()
@@ -396,6 +402,7 @@ class OfflinePrompts:
 
     def _prepare_control(self, record, session, control_scope):
         channel = record["channel"] + ":analysis_control"
+        prior_target = None
         with transaction(self.im):
             prior = self.im.execute(
                 "SELECT * FROM inbound_command_audit WHERE channel=? AND message_id=?", (channel, record["message_id"])
@@ -407,31 +414,33 @@ class OfflinePrompts:
                     or frozen["authority"] != record["replay_authorization"]["authority"]
                 ):
                     raise Refused("control conflict")
-                return frozen["target"]
-            active = self.im.execute(
-                "SELECT * FROM private_handoff WHERE session=? AND state='pending'", (session,)
-            ).fetchone()
-            if active and active["control_scope"] != control_scope:
-                raise Refused("cancel scope")
-            cid = active["cid"] if active else None
-            _insert_record(
-                self.im,
-                {
-                    **record,
-                    "channel": channel,
-                    "command_id": record["command_id"] + ":analysis_control",
-                    "decision": "analysis_control",
-                    "replay_authorization": {**record["replay_authorization"], "target": cid},
-                },
-            )
-            if active:
-                self.im.execute(
-                    "UPDATE private_handoff SET state='cancelled' WHERE cid=? AND epoch=? AND state='pending'",
-                    (cid, active["epoch"]),
+                prior_target = frozen["target"]
+            else:
+                active = self.im.execute(
+                    "SELECT * FROM private_handoff WHERE session=? AND state='pending'", (session,)
+                ).fetchone()
+                if active and active["control_scope"] != control_scope:
+                    raise Refused("cancel scope")
+                cid = active["cid"] if active else None
+                _insert_record(
+                    self.im,
+                    {
+                        **record,
+                        "channel": channel,
+                        "command_id": record["command_id"] + ":analysis_control",
+                        "decision": "analysis_control",
+                        "replay_authorization": {**record["replay_authorization"], "target": cid},
+                    },
                 )
-        if cid:
-            self._stop(cid)
-        return cid
+                if active:
+                    self.im.execute(
+                        "UPDATE private_handoff SET state='cancelled' WHERE cid=? AND epoch=? AND state='pending'",
+                        (cid, active["epoch"]),
+                    )
+        target = prior_target if prior else cid
+        if target:
+            self._stop(target)
+        return target
 
     def _stop(self, cid):
         row = self.row(cid)
@@ -455,7 +464,7 @@ class OfflinePrompts:
         grant, _, _, ref = self._gate(req)
         if ref != row["authority"]:
             raise Refused("changed")
-        return instant_input(grant.scope, self.latest(grant.scope), question, at)
+        return instant_input(grant.scope, self.latest(grant.scope), question, at, fresh_at=self.utc())
 
     def _current(self, run):
         row = self.im.execute(
@@ -472,14 +481,17 @@ class OfflinePrompts:
         expected = "cancelled" if state == "cancelled" else "pending"
         if row["state"] != expected or row["delivery"]:
             return row["state"]
+        ttl = 0
         try:
             grant, auth, target, ref = self._gate(req)
-            allowed = ref == row["authority"]
+            ttl = min(3600, math.floor(grant.expires - self.clock()))
+            allowed = ref == row["authority"] and ttl > 0
         except Exception:
             allowed = False
         if not allowed and state in ("reply_committed", "failed"):
             state = "auth_revoked"
         delivery = f"{req.channel}:{cid}" if allowed else None
+        now_iso = self._store_now_iso()
         with transaction(self.im):
             if state == "reply_committed":
                 self._pending(cid)
@@ -493,9 +505,6 @@ class OfflinePrompts:
                 raise Refused("lost handoff")
             if delivery:
                 payload = envelope(target, body)
-                ttl = min(3600, math.floor(grant.expires - self.clock()))
-                if ttl <= 0:
-                    raise Refused("expired")
                 queued = self.store._enqueue_reply(
                     self.im,
                     delivery_key=delivery,
@@ -504,6 +513,7 @@ class OfflinePrompts:
                     authorization=auth,
                     reply_route="analysis",
                     payload_ttl_seconds=ttl,
+                    now=now_iso,
                 )
                 if not queued["enqueued_new"]:
                     raise Refused("already committed")
@@ -547,9 +557,6 @@ class OfflinePrompts:
             body = self.runner.render(key, raw)
             self.runner.current(key, "validating")
             state = self._commit(cid, "reply_committed", body)
-            with transaction(self.runner.db):
-                self.runner._move(key, ("validating",), "completed" if state == "reply_committed" else "failed")
-            return Status(state, cid)
         except Exception:
             if key:
                 if self.clock() >= row["deadline"] - 5:
@@ -564,6 +571,14 @@ class OfflinePrompts:
             except Exception:
                 self._forget(cid, state)
                 return Status("unavailable", cid)
+
+        target_runner_state = "completed" if state == "reply_committed" else "failed"
+        try:
+            with transaction(self.runner.db):
+                self.runner._move(key, ("validating",), target_runner_state)
+        except sqlite3.OperationalError:
+            self.runner.defer_terminal(key, target_runner_state)
+        return Status(state, cid)
 
     def _forget(self, cid, state):
         self.handles.pop(cid, None)
@@ -590,7 +605,7 @@ class OfflinePrompts:
                 self.outgoing.pop(cid, None)
         if not self.unresolved:
             try:
-                self.store.purge_expired_replies()
+                self.store.purge_expired_replies(now=self._store_now_iso())
             except sqlite3.OperationalError:
                 # Monotonic expiry already removed the only plaintext copy.
                 return
@@ -609,7 +624,8 @@ class OfflinePrompts:
                 and self._valid(req, row["authority"], record)
             )
 
-        record = self.store.claim_reply(delivery_key=delivery, authorize=allowed)
+        now_iso = self._store_now_iso()
+        record = self.store.claim_reply(delivery_key=delivery, before=now_iso, authorize=allowed)
         self.outgoing.pop(cid, None)
         if not record or record.get("authorization_blocked"):
             return False
@@ -617,10 +633,11 @@ class OfflinePrompts:
         if before_send:
             before_send()
         try:
+            check_now_iso = self._store_now_iso()
             ready = (
                 allowed(record)
                 and json.loads(record["payload_json"]) == envelope(target_for(req), body)
-                and self.store.verify_reply_claim_ready(delivery, attempt_count=attempt)[0]
+                and self.store.verify_reply_claim_ready(delivery, attempt_count=attempt, now=check_now_iso)[0]
             )
         except Exception:
             ready = False

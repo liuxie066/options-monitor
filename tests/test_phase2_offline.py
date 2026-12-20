@@ -2,6 +2,8 @@
 
 from dataclasses import replace
 from datetime import timedelta
+import json
+import sqlite3
 import pytest
 
 from src.application.analysis.contracts import canonical_json_sha256 as digest, format_utc_iso
@@ -637,3 +639,128 @@ def test_stale_epoch_no_activation(app):
         app.runner.launch((key[0], 2))
     assert app.runner.budget.get(key) is None and not app.runner.live
     app.runner.cancel(key)
+
+
+def test_finding_17_post_commit_runner_db_lock_defers_completed_not_failed(app):
+    cid = app.receive(app.request()).command
+    orig_commit = app._commit
+    lock_conn = sqlite3.connect(app.runner.root / "analysis_runner.sqlite3", isolation_level=None)
+    lock_conn.execute("PRAGMA busy_timeout=0")
+    try:
+        def _commit_then_lock(*args, **kwargs):
+            state = orig_commit(*args, **kwargs)
+            lock_conn.execute("BEGIN IMMEDIATE")
+            return state
+
+        app._commit = _commit_then_lock
+        res = app.consume(cid, answer)
+        assert res.code == "reply_committed"
+        row = app.row(cid)
+        key = (row["run_id"], row["epoch"])
+        assert key in app.runner.deferred
+        assert app.runner.deferred[key][1] == "completed"
+        assert app.send_fixture(cid)
+    finally:
+        if lock_conn.in_transaction:
+            lock_conn.execute("ROLLBACK")
+        lock_conn.close()
+
+    app.tick()
+    assert app.runner.row(row["run_id"])["state"] == "completed"
+
+
+def test_finding_18_freshness_evaluates_against_live_clock_accepts_fresher_and_rejects_stale(app):
+    # 1. Fresher snapshot arriving after enqueue (t=10s) is accepted, NOT refused as 'future source'
+    cid1 = app.receive(app.request(mid="fresh_1")).command
+    app.now[0] = 10.0
+    newer_ts = format_utc_iso(NOW + timedelta(seconds=10))
+    p = json.loads(json.dumps(app.run.portfolio))
+    for k in p["observed"]:
+        p["observed"][k] = newer_ts
+    c = json.loads(json.dumps(app.run.candidates))
+    c["sealed_at_utc"] = newer_ts
+    fresher_run = FixtureRun(
+        2, p, c, app.run.references, seal(p, c, app.run.references), dict(app.run.max_age)
+    )
+    app.latest = lambda _scope: [fresher_run]
+    assert app.consume(cid1, answer).code == "reply_committed"
+    assert app.send_fixture(cid1)
+
+    # 2. Snapshot 50s old at enqueue (max_age=60s) becomes stale after waiting until t=100s
+    app.now[0] = 0.0
+    old_ts = format_utc_iso(NOW - timedelta(seconds=50))
+    p_old = json.loads(json.dumps(app.run.portfolio))
+    for k in p_old["observed"]:
+        p_old["observed"][k] = old_ts
+    c_old = json.loads(json.dumps(app.run.candidates))
+    c_old["sealed_at_utc"] = old_ts
+    old_run = FixtureRun(
+        3, p_old, c_old, app.run.references, seal(p_old, c_old, app.run.references), dict(app.run.max_age)
+    )
+    app.latest = lambda _scope: [old_run]
+    cid2 = app.receive(app.request(mid="stale_2")).command
+    app.now[0] = 100.0
+    assert app.consume(cid2, answer).code == "failed"
+
+
+def test_finding_19_control_retry_calls_stop_expiry_boundary_and_virtual_clock_outbox_purge(app):
+    # 1. Control retry still invokes _stop(target) idempotently if first _stop failed after DB write
+    cid1 = app.receive(app.request(mid="f19_run1")).command
+    orig_stop = app._stop
+    calls = {"n": 0}
+
+    def _flaky_stop(target_cid):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise sqlite3.OperationalError("transient runner lock")
+        return orig_stop(target_cid)
+
+    app._stop = _flaky_stop
+    cancel_req = app.request("取消分析", mid="f19_cancel1")
+    first_try = app.receive(cancel_req)
+    assert first_try.code == "unavailable"
+    assert calls["n"] == 1
+    assert cid1 in app.handles
+    assert app.receive(cancel_req).code == "cancelled"
+    assert calls["n"] == 2
+    assert cid1 not in app.handles
+
+    # 2. Grant expiring in (0, 1)s window cleanly returns auth_revoked (not unavailable/unresolved)
+    app._stop = orig_stop
+    req2 = app.request(mid="f19_exp")
+    app.grants[identity(req2)][0] = replace(app.grants[identity(req2)][0], expires=app.clock() + 0.5)
+    cid2 = app.receive(req2).command
+    assert app.consume(cid2, answer).code == "auth_revoked"
+    assert cid2 not in app.unresolved
+
+    # 3. Advancing virtual clock +3601s and calling tick() scrubs DB outbox payload_json
+    req3 = app.request(mid="f19_ttl")
+    app.grants[identity(req3)][0] = replace(app.grants[identity(req3)][0], expires=app.clock() + 7200)
+    cid3 = app.receive(req3).command
+    assert app.consume(cid3, answer).code == "reply_committed"
+    app.now[0] += 3601.0
+    app.tick()
+    outbox_row = app.im.execute(
+        "SELECT payload_json, status FROM bot_reply_outbox WHERE delivery_key=?",
+        (f"feishu:{cid3}",),
+    ).fetchone()
+    assert outbox_row["payload_json"] == "{}"
+
+
+def test_finding_20_short_domain_questions_allowed_and_escaped_punctuation_echo_blocked(app):
+    # 1. Legitimate short symbol/domain questions succeed without false echo refusal
+    for idx, q in enumerate(("AAPL", "put", "strike", "USD", "iv", "2026")):
+        cid = app.receive(app.request(f"/prompt {q}", mid=f"f20_ok_{idx}")).command
+        assert app.consume(cid, answer).code == "reply_committed", q
+        assert app.send_fixture(cid)
+
+    # 2. Model echoing a punctuated question (sell-put?) is caught BEFORE markdown escaping turns '-' into '\-'
+    cid_bad = app.receive(app.request("/prompt explain sell-put?", mid="f20_echo")).command
+
+    def _echo_answer(rid, ex):
+        obj = answer(rid, ex)
+        obj["summary"] = "No findings for explain sell-put? today."
+        return obj
+
+    assert app.consume(cid_bad, _echo_answer).code == "failed"
+

@@ -3923,3 +3923,213 @@ def test_r4_01_single_char_business_units_pass_while_standalone_explicit_and_mix
             real_account="a",
             other_account="beta",
         )
+
+
+def test_finding_01_weekly_export_accepts_real_config_review_with_nonzero_microseconds(
+    tmp_path: Path,
+) -> None:
+    """Real `execute_report(config_review)` with microsecond > 0 (including Monday 00:00:00.xxx CST) exports cleanly."""
+    sym_auths = [
+        {
+            "canonical_symbol": "NVDA",
+            "source": "explicit",
+            "accounts": ["acct_alpha"],
+            "accounts_key_absent_verified": False,
+        }
+    ]
+
+    def _export_for_run(runtime_root: Path, run_dir: Path, run_id: str, manifest_path: Path) -> Any:
+        report_sha = hashlib.sha256((run_dir / "report.json").read_bytes()).hexdigest()
+        evidence_sha = hashlib.sha256((run_dir / "candidate_evidence.json").read_bytes()).hexdigest()
+        report_doc = json.loads((run_dir / "report.json").read_text(encoding="utf-8"))
+        gen_id = f"gen-f01-{run_id}"
+        manifest_doc = issue_scope_manifest(
+            issuer=TEST_ISSUER,
+            key_id=TEST_KEY_ID,
+            signing_key=TEST_SIGNING_KEY,
+            source_run_id=run_id,
+            report_sha256=report_sha,
+            evidence_sha256=evidence_sha,
+            generated_at_utc=report_doc["generated_at_utc"],
+            config_source=report_doc["config_source"],
+            generation_id=gen_id,
+            config_sha256=TEST_CONFIG_SHA,
+            archive_record_id=f"rel-f01-{run_id}",
+            market="US",
+            market_accounts=["acct_alpha"],
+            symbol_authorizations=sym_auths,
+        )
+        manifest_path.parent.mkdir(parents=True, exist_ok=True)
+        manifest_path.write_text(json.dumps(manifest_doc), encoding="utf-8")
+        trust = ScopeManifestTrustStore(
+            trusted_issuers=frozenset({TEST_ISSUER}),
+            issuer_keys={TEST_ISSUER: {TEST_KEY_ID: TEST_SIGNING_KEY}},
+            generation_records={
+                gen_id: GenerationChainRecord(
+                    generation_id=gen_id,
+                    issuer=TEST_ISSUER,
+                    market="US",
+                    config_source=report_doc["config_source"],
+                    config_sha256=TEST_CONFIG_SHA,
+                    archive_record_id=f"rel-f01-{run_id}",
+                    source_run_id=run_id,
+                    generated_at_utc=report_doc["generated_at_utc"],
+                )
+            },
+        )
+        return export_weekly_analysis_snapshot(
+            runtime_root=runtime_root,
+            source_run_id=run_id,
+            market="US",
+            account_alias="account_a",
+            scope_manifest_path=manifest_path,
+            trust_store=trust,
+            account_alias_map={"account_a": "acct_alpha"},
+            operator_authorized_accounts=["acct_alpha"],
+        )
+
+    first_runtime: Path | None = None
+    first_run_dir: Path | None = None
+    first_run_id: str | None = None
+    for idx, now_with_us in enumerate(
+        (
+            datetime(2026, 11, 12, 4, 0, 0, 654321, tzinfo=timezone.utc),
+            # Monday 00:00:00.654321 Asia/Shanghai == Sunday 16:00:00.654321 UTC
+            datetime(2026, 11, 8, 16, 0, 0, 654321, tzinfo=timezone.utc),
+        )
+    ):
+        case_dir = tmp_path / f"case_{idx}"
+        configs_root = case_dir / "configs"
+        configs_root.mkdir(parents=True)
+        (configs_root / "system.json").write_text("{}", encoding="utf-8")
+        (configs_root / "user.hk.json").write_text('{"symbols":[]}', encoding="utf-8")
+        (configs_root / "user.us.json").write_text(
+            json.dumps(
+                {
+                    "symbols": [
+                        {"symbol": "NVDA", "sell_put": {"enabled": True, "min_strike": 90, "max_strike": 100}},
+                    ]
+                }
+            ),
+            encoding="utf-8",
+        )
+        prices_file = case_dir / "prices.json"
+        prices_file.write_text(
+            json.dumps(
+                {
+                    "prices": {
+                        "US.NVDA": {
+                            "price": 105.0,
+                            "currency": "USD",
+                            "as_of_utc": (now_with_us - timedelta(hours=1)).isoformat().replace("+00:00", "Z"),
+                            "source": "futu",
+                        }
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        runtime_root = case_dir / "runtime"
+        receipt = execute_report(
+            report_definition("config_review"),
+            ReportRunContext(
+                runtime_root=runtime_root,
+                configs_root=configs_root,
+                prices_file=prices_file,
+                now=now_with_us,
+            ),
+            command=["om", "report", "run", "config_review", "--no-deliver"],
+            deliver=False,
+        )
+        run_dir = Path(receipt["run_dir"])
+        report_obj = json.loads((run_dir / "report.json").read_text(encoding="utf-8"))
+        evidence_obj = json.loads((run_dir / "candidate_evidence.json").read_text(encoding="utf-8"))
+        # Confirm real producer emitted second-truncated generated_at_utc < microsecond end_utc/exported_at_utc
+        assert report_obj["generated_at_utc"].endswith("Z") and "." not in report_obj["generated_at_utc"]
+        assert "." in evidence_obj["exported_at_utc"]
+
+        res = _export_for_run(runtime_root, run_dir, receipt["run_id"], case_dir / "manifest.json")
+        assert res.snapshot["scope"]["account_alias"] == "account_a"
+        assert [row["canonical_symbol"] for row in res.snapshot["symbols"]] == ["NVDA"]
+        if idx == 0:
+            first_runtime = runtime_root
+            first_run_dir = run_dir
+            first_run_id = receipt["run_id"]
+
+    # True >= 1s future end_utc must still fail closed with PERIOD_BOUNDS_INVALID
+    assert first_runtime is not None and first_run_dir is not None and first_run_id is not None
+    bad_runtime = tmp_path / "case_bad_runtime"
+    shutil.copytree(first_runtime, bad_runtime)
+    bad_dir = bad_runtime / first_run_dir.relative_to(first_runtime)
+    rep = json.loads((bad_dir / "report.json").read_text(encoding="utf-8"))
+    rep["period"]["end_utc"] = "2026-11-12T04:00:02.000000Z"
+    rep_bytes = json.dumps(rep).encode("utf-8")
+    (bad_dir / "report.json").write_bytes(rep_bytes)
+    run_meta = json.loads((bad_dir / "run.json").read_text(encoding="utf-8"))
+    for art in run_meta["artifacts"]:
+        if art["name"] == "report.json":
+            art["sha256"] = hashlib.sha256(rep_bytes).hexdigest()
+            if "bytes" in art:
+                art["bytes"] = len(rep_bytes)
+            if "size_bytes" in art:
+                art["size_bytes"] = len(rep_bytes)
+    (bad_dir / "run.json").write_text(json.dumps(run_meta), encoding="utf-8")
+    with pytest.raises(AnalysisExportError) as exc_info:
+        _export_for_run(bad_runtime, bad_dir, first_run_id, tmp_path / "bad_manifest.json")
+    assert exc_info.value.code == "PERIOD_BOUNDS_INVALID"
+
+
+def test_finding_10_egress_guard_wechat_id_regex_linear_time_no_redos() -> None:
+    import time
+
+    started = time.monotonic()
+    validate_egress_text(".a" * 32768, field_name="body", max_length=70000)
+    elapsed = time.monotonic() - started
+    assert elapsed < 0.5, f"wechat_id regex regressed to superlinear time: {elapsed:.3f}s"
+
+    for sample in ("contact wxid_abcd1234", "group 123456@chatroom"):
+        with pytest.raises(AnalysisExportError) as exc_info:
+            validate_egress_text(sample, field_name="body")
+        assert exc_info.value.code == "EGRESS_IDENTITY_BLOCKED"
+
+
+def test_finding_11_egress_guard_blocks_unicode_cf_mn_smuggling_and_numeric_pair_leaks() -> None:
+    # 1. Unicode Cf / invisible Mn smuggling characters are rejected
+    for smuggled in (
+        "sk-\u2063live-1234567890abcdef",
+        "my_real\u034f_acct",
+        "alice\ufe0f@example.com",
+        "/etc\U000e0041/passwd",
+        "api_key\u2061=supersecretvalue",
+    ):
+        with pytest.raises(AnalysisExportError) as exc_info:
+            validate_egress_text(smuggled, field_name="text", forbidden_literals=("my_real_acct",))
+        assert exc_info.value.code == "EGRESS_CONTROL_CHAR_FORBIDDEN", smuggled
+
+    # 2. Numeric JSON int node matching >=4-digit forbidden account literal is blocked
+    with pytest.raises(AnalysisExportError) as exc_info:
+        validate_egress_payload(
+            {"account": 88881234},
+            context="question",
+            forbidden_literals=("88881234",),
+        )
+    assert exc_info.value.code == "EGRESS_SENSITIVE_LITERAL_BLOCKED"
+
+    # 3. Freeform key=value split leaks (holder=5, holder=5%) are blocked
+    for leaked_obj in ({"holder": 5}, {"holder": "5%"}):
+        with pytest.raises(AnalysisExportError) as exc_info:
+            validate_egress_payload(
+                leaked_obj,
+                context="question",
+                forbidden_literals=("5",),
+            )
+        assert exc_info.value.code == "EGRESS_SENSITIVE_LITERAL_BLOCKED", leaked_obj
+
+    # 4. Closed allowlisted numeric metric keys are NOT false-positived
+    validate_egress_payload(
+        {"strike": 5, "count": 5},
+        context="snapshot",
+        forbidden_literals=("5",),
+        allowed_keys=frozenset({"strike", "count"}),
+    )
+
