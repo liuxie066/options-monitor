@@ -93,6 +93,8 @@ class _CompactionLevel:
     snapshots_mode: str
     include_sample_policy: bool
     include_scope_rates: bool
+    facts_mode: str = "full"
+    scope_detail_mode: str = "full"
 
 
 _COMPACTION_LADDER: tuple[_CompactionLevel, ...] = (
@@ -144,6 +146,24 @@ _COMPACTION_LADDER: tuple[_CompactionLevel, ...] = (
         snapshots_mode="summary_only",
         include_sample_policy=False,
         include_scope_rates=False,
+    ),
+    _CompactionLevel(
+        level=7,
+        max_samples_per_scope=0,
+        snapshots_mode="summary_only",
+        include_sample_policy=False,
+        include_scope_rates=False,
+        facts_mode="full",
+        scope_detail_mode="compact",
+    ),
+    _CompactionLevel(
+        level=8,
+        max_samples_per_scope=0,
+        snapshots_mode="summary_only",
+        include_sample_policy=False,
+        include_scope_rates=False,
+        facts_mode="compact",
+        scope_detail_mode="compact",
     ),
 )
 
@@ -1148,12 +1168,18 @@ def _build_fact_table(
     scope: dict[str, Any],
     symbols: list[dict[str, Any]],
     rejection_stats: dict[str, Any],
+    facts_mode: str = "full",
 ) -> list[dict[str, Any]]:
     """Build deterministic compact model-visible fact table with exact lineage & null exclusion.
 
     All rows inherit ``snapshot.scope`` (including ``as_of``), avoiding per-row scope duplication
     while preserving every unique semantic fact and ``depends_on`` lineage reference.
+    When ``facts_mode == "compact"`` (high-pressure budget tier only), omits ``config_dte`` rows
+    (already present in ``symbols[].strategies``) and per-row metadata derivable from top-level
+    snapshot/lineage (``source_version``, ``side`` when ``boundary_path`` is set, and
+    ``observed_at_utc`` on ``distance_pct`` rows linked to ``spot_price`` via ``depends_on``).
     """
+    compact_facts = facts_mode == "compact"
     currency = MARKET_CURRENCY[scope["market"]]
     facts: list[dict[str, Any]] = []
 
@@ -1174,20 +1200,21 @@ def _build_fact_table(
         fact_id = f"fact_{len(facts) + 1:04d}"
         entry: dict[str, Any] = {
             "fact_id": fact_id,
-            "source_version": source_version,
             "field": field,
             "value": value,
             "unit": unit,
             "precision": precision,
             "semantic_kind": semantic_kind,
         }
+        if not compact_facts:
+            entry["source_version"] = source_version
         if symbol is not None:
             entry["symbol"] = symbol
-        if side is not None:
+        if side is not None and (not compact_facts or boundary_path is None):
             entry["side"] = side
         if boundary_path is not None:
             entry["boundary_path"] = boundary_path
-        if observed_at_utc is not None:
+        if observed_at_utc is not None and (not compact_facts or semantic_kind != "distance_pct"):
             entry["observed_at_utc"] = observed_at_utc
         if depends_on:
             entry["depends_on"] = list(depends_on)
@@ -1233,21 +1260,22 @@ def _build_fact_table(
                         semantic_kind="config_boundary",
                     )
                     boundary_fact_ids[f"{side_name}.{key}"] = fid
-            for key in ("min_dte", "max_dte"):
-                val = side_obj[key]
-                if val is not None:
-                    _add_fact(
-                        source_version=CONFIG_REVIEW_SCHEMA_VERSION,
-                        field=f"symbols[{s_idx}].strategies.{side_name}.{key}",
-                        symbol=sym,
-                        side=side_name,
-                        boundary_path=None,
-                        observed_at_utc=None,
-                        value=val,
-                        unit="days",
-                        precision=0,
-                        semantic_kind="config_dte",
-                    )
+            if not compact_facts:
+                for key in ("min_dte", "max_dte"):
+                    val = side_obj[key]
+                    if val is not None:
+                        _add_fact(
+                            source_version=CONFIG_REVIEW_SCHEMA_VERSION,
+                            field=f"symbols[{s_idx}].strategies.{side_name}.{key}",
+                            symbol=sym,
+                            side=side_name,
+                            boundary_path=None,
+                            observed_at_utc=None,
+                            value=val,
+                            unit="days",
+                            precision=0,
+                            semantic_kind="config_dte",
+                        )
 
         for d_idx, dist in enumerate(sym_row["distances"]):
             b_path = dist["path"]
@@ -1611,7 +1639,7 @@ def _aggregate_retained_snapshots(
                 projected_reason_set.add(proj_reason)
                 projected_stage_set.add(proj_stage if proj_stage is not None else "unspecified")
                 reject_sig_items.append((proj_reason, proj_stage, projected_threshold))
-                if projected_threshold is not None:
+                if projected_threshold is not None and (proj_reason in DIRECTIONS or proj_reason == "hard_strike"):
                     _update_numeric_range(acc["reject_thresholds"], proj_reason, projected_threshold)
 
             accepted = bool(row["opening_decision"]["accepted"])
@@ -1727,6 +1755,7 @@ def _render_candidate_summary(
         )
         total_samples_kept += len(samples)
 
+        compact_scope = rung.scope_detail_mode == "compact"
         scope_entry: dict[str, Any] = {
             "symbol": acc["symbol"],
             "strategy_mode": acc["strategy_mode"],
@@ -1741,11 +1770,17 @@ def _render_candidate_summary(
             "directional_rejected_count": int(acc["directional_rejected_count"]),
             "strike_only_rejected_count": int(acc["strike_only_rejected_count"]),
             "reason_counts": sorted_reasons,
-            "stage_counts": sorted_stages,
-            "policy_boundaries": sorted_policy,
-            "reject_thresholds": sorted_thresholds,
-            "representative_samples": samples,
         }
+        if not compact_scope:
+            scope_entry["stage_counts"] = sorted_stages
+            scope_entry["policy_boundaries"] = sorted_policy
+            scope_entry["reject_thresholds"] = sorted_thresholds
+            scope_entry["representative_samples"] = samples
+        else:
+            if sorted_thresholds:
+                scope_entry["reject_thresholds"] = sorted_thresholds
+            if samples:
+                scope_entry["representative_samples"] = samples
         if rung.include_scope_rates:
             scope_entry["reason_rates_pct"] = {k: _rate_pct(v, dec_count) for k, v in sorted_reasons.items()}
             scope_entry["stage_rates_pct"] = {k: _rate_pct(v, dec_count) for k, v in sorted_stages.items()}
@@ -1764,6 +1799,8 @@ def _render_candidate_summary(
             "snapshots_omitted_count": max(0, total_snapshots_full - selected_snapshots_count),
             "include_sample_policy": rung.include_sample_policy,
             "include_scope_rates": rung.include_scope_rates,
+            "facts_mode": rung.facts_mode,
+            "scope_detail_mode": rung.scope_detail_mode,
             "total_candidate_decisions_summarized": total_decisions_summarized,
             "total_unique_sample_patterns": total_unique_patterns,
             "total_samples_kept": total_samples_kept,
@@ -2000,16 +2037,22 @@ def export_weekly_analysis_snapshot(
     if not set(sorted_gaps).issubset(GAP_CODES):
         raise AnalysisExportError("INVALID_GAP_CODE", "unexpected gap code emitted")
 
-    facts = _build_fact_table(
-        scope=scope,
-        symbols=projected_symbols,
-        rejection_stats=rejection_stats,
-    )
+    facts_by_mode: dict[str, list[dict[str, Any]]] = {}
 
     weekly_snapshot: dict[str, Any] | None = None
     outbound_package: dict[str, Any] | None = None
+    final_facts: list[dict[str, Any]] | None = None
     final_outbound_bytes = 0
     for rung in _COMPACTION_LADDER:
+        rung_facts = facts_by_mode.get(rung.facts_mode)
+        if rung_facts is None:
+            rung_facts = _build_fact_table(
+                scope=scope,
+                symbols=projected_symbols,
+                rejection_stats=rejection_stats,
+                facts_mode=rung.facts_mode,
+            )
+            facts_by_mode[rung.facts_mode] = rung_facts
         selected_snapshots = _select_snapshots_for_mode(
             compact_snapshots_full,
             snapshots_mode=rung.snapshots_mode,
@@ -2041,15 +2084,16 @@ def export_weekly_analysis_snapshot(
             "schema_version": EXPORT_BUNDLE_SCHEMA_VERSION,
             "fact_table_version": FACT_TABLE_SCHEMA_VERSION,
             "snapshot": candidate_snapshot,
-            "facts": facts,
+            "facts": rung_facts,
         }
         final_outbound_bytes = len(canonical_json_bytes(candidate_outbound))
         if final_outbound_bytes <= max_outbound_bytes:
             weekly_snapshot = candidate_snapshot
             outbound_package = candidate_outbound
+            final_facts = rung_facts
             break
 
-    if weekly_snapshot is None or outbound_package is None:
+    if weekly_snapshot is None or outbound_package is None or final_facts is None:
         raise AnalysisExportError(
             "OUTBOUND_PACKAGE_TOO_LARGE",
             f"compacted outbound_package ({final_outbound_bytes} bytes) exceeds budget ({max_outbound_bytes} bytes)",
@@ -2060,7 +2104,7 @@ def export_weekly_analysis_snapshot(
             },
         )
 
-    snapshot_sha256 = canonical_json_sha256({"snapshot": weekly_snapshot, "facts": facts})
+    snapshot_sha256 = canonical_json_sha256({"snapshot": weekly_snapshot, "facts": final_facts})
 
     # Trusted local-only version record (never leaves trusted domain).
     trusted_versions = {
@@ -2079,7 +2123,7 @@ def export_weekly_analysis_snapshot(
     return WeeklyAnalysisExport(
         outbound_package=outbound_package,
         snapshot=weekly_snapshot,
-        facts=facts,
+        facts=final_facts,
         snapshot_sha256=snapshot_sha256,
         trusted_versions=trusted_versions,
         trusted_versions_sha256=trusted_versions_sha256,
