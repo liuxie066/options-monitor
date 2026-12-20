@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+## 4.6.108 - 2026-12-20
+
+### Bug Fixes
+- 修复生产周报 AI 分析因 `weekly_export` 原样内联全部逐合约 `candidate_decisions` 导致单账户输入达 `16.6–22.8 MiB` 并触发 `ADAPTER_INPUT_TOO_LARGE` 的问题：在 `src/application/analysis/weekly_export.py` 与 `src/application/analysis/live_runtime.py` 改造为宿主侧全量校验后的按 `(symbol, strategy_mode)` 聚合分布 + 有界代表样本、精简扫描时间线与 9 级确定性硬预算压缩梯队（含 14–20+ 标的高压降级档与非 strike 阈值去混聚），将真实生产规模最终入沙箱 `/input/request.json` 稳定压至 `<= 96 KiB`（远低于 `128 KiB` 适配器上限），同时保持全量统计精确、血缘完整与零私密泄露（#1530）。
+
 ## 4.6.107 - 2026-12-20
 
 ### Bug Fixes
