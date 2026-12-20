@@ -13,6 +13,7 @@ import json
 from pathlib import Path
 import socket
 import stat
+import sys
 import tempfile
 import time
 from typing import Any
@@ -1864,7 +1865,8 @@ def test_production_adapter_default_job_proxy_dir_permissions_and_custom_templat
             )
             assert outcome.ok is True
             assert outcome.audit.cleanup_ok is True
-            assert observed_modes == {"proxy_dir": 0o550, "socket_file": 0o660}
+            expected_dir_bit = stat.S_ISGID if sys.platform == "linux" else 0
+            assert observed_modes == {"proxy_dir": 0o550 | expected_dir_bit, "socket_file": 0o660}
             assert "x-custom-codex-trace" not in upstream.captured_requests[0].headers
             assert "originator" not in upstream.captured_requests[0].headers
             assert not (tmp_root / "jobs" / RUN_ID).exists()
@@ -2354,13 +2356,14 @@ def test_findings_02_03_12_13_runtime_handoff_permissions_proxy_path_egress_and_
                 )
                 out1 = adapter.run_single_task(req)
                 assert out1.ok is True
+                expected_dir_bit = stat.S_ISGID if sys.platform == "linux" else 0
                 assert observed == {
                     "runtime_mode": 0o440,
-                    "job_dir": 0o750,
-                    "input_dir": 0o750,
-                    "out_dir": 0o770,
-                    "out_home": 0o770,
-                    "out_tmp": 0o770,
+                    "job_dir": 0o750 | expected_dir_bit,
+                    "input_dir": 0o750 | expected_dir_bit,
+                    "out_dir": 0o770 | expected_dir_bit,
+                    "out_home": 0o770 | expected_dir_bit,
+                    "out_tmp": 0o770 | expected_dir_bit,
                 }
                 assert not (tmp_root / "proxy" / RUN_ID).exists()
 

@@ -419,36 +419,37 @@ def test_f1_host_deepseek_credential_resolution_non_root_skips_encrypted_store(
         calls.append(list(argv))
         return subprocess.CompletedProcess(argv, 0, stdout="host-cred-from-decrypt\n", stderr="")
 
-    monkeypatch.setattr("src.application.analysis.live_runtime.sys.platform", "linux")
-    with pytest.raises(ProductionAnalysisError) as non_root_exc:
-        read_host_deepseek_api_key(
+    with monkeypatch.context() as mp:
+        mp.setattr("src.application.analysis.live_runtime.sys.platform", "linux")
+        with pytest.raises(ProductionAnalysisError) as non_root_exc:
+            read_host_deepseek_api_key(
+                environ={},
+                encrypted_store=enc_store,
+                run_command=_fake_run,
+                allow_systemd_creds_decrypt=True,
+                geteuid=lambda: 1000,
+            )
+        assert non_root_exc.value.code == "ANALYSIS_CREDENTIAL_MISSING"
+        assert calls == []
+
+        # 3. Linux root (geteuid == 0) is allowed to invoke controlled systemd-creds decrypt.
+        decrypted = read_host_deepseek_api_key(
             environ={},
             encrypted_store=enc_store,
             run_command=_fake_run,
             allow_systemd_creds_decrypt=True,
-            geteuid=lambda: 1000,
+            geteuid=lambda: 0,
         )
-    assert non_root_exc.value.code == "ANALYSIS_CREDENTIAL_MISSING"
-    assert calls == []
-
-    # 3. Linux root (geteuid == 0) is allowed to invoke controlled systemd-creds decrypt.
-    decrypted = read_host_deepseek_api_key(
-        environ={},
-        encrypted_store=enc_store,
-        run_command=_fake_run,
-        allow_systemd_creds_decrypt=True,
-        geteuid=lambda: 0,
-    )
-    assert decrypted == "host-cred-from-decrypt"
-    assert calls == [
-        [
-            "/usr/bin/systemd-creds",
-            "decrypt",
-            "--name=om-llm-deepseek-api-key",
-            str(enc_file),
-            "-",
+        assert decrypted == "host-cred-from-decrypt"
+        assert calls == [
+            [
+                "/usr/bin/systemd-creds",
+                "decrypt",
+                "--name=om-llm-deepseek-api-key",
+                str(enc_file),
+                "-",
+            ]
         ]
-    ]
 
     # 4. Fallback to explicit environment variable.
     assert (
@@ -494,39 +495,41 @@ def test_f2_mode_b_unit_enforces_umask_0007_and_adapter_permissions(
         ("/usr/bin/sudo", "-n", "/usr/bin/systemctl", "reset-failed", unit),
     )
 
-    monkeypatch.setattr("src.application.analysis.production_adapter.sys.platform", "linux")
-    monkeypatch.setattr("src.application.analysis.production_adapter.os.geteuid", lambda: 1000)
-    monkeypatch.delenv("OM_ANALYSIS_NO_SUDO", raising=False)
-    assert _should_use_sudo_for_systemctl() is True
-    assert _dir_mode(0o750) == (0o750 | stat.S_ISGID)
-    assert _dir_mode(0o770) == (0o770 | stat.S_ISGID)
-    monkeypatch.setenv("OM_ANALYSIS_NO_SUDO", "1")
-    assert _should_use_sudo_for_systemctl() is False
-    monkeypatch.delenv("OM_ANALYSIS_NO_SUDO", raising=False)
+    # Scope os.chown/os.lstat/os.open patches tightly so pytest tmp_path teardown on Linux never hits mocked os functions.
+    with monkeypatch.context() as mp:
+        mp.setattr("src.application.analysis.production_adapter.sys.platform", "linux")
+        mp.setattr("src.application.analysis.production_adapter.os.geteuid", lambda: 1000)
+        mp.delenv("OM_ANALYSIS_NO_SUDO", raising=False)
+        assert _should_use_sudo_for_systemctl() is True
+        assert _dir_mode(0o750) == (0o750 | stat.S_ISGID)
+        assert _dir_mode(0o770) == (0o770 | stat.S_ISGID)
+        mp.setenv("OM_ANALYSIS_NO_SUDO", "1")
+        assert _should_use_sudo_for_systemctl() is False
+        mp.delenv("OM_ANALYSIS_NO_SUDO", raising=False)
 
-    # _apply_sandbox_ownership falls back to chgrp(-1, gid), then fails closed if st_gid still mismatches.
-    chown_calls: list[tuple[str, int, int]] = []
+        # _apply_sandbox_ownership falls back to chgrp(-1, gid), then fails closed if st_gid still mismatches.
+        chown_calls: list[tuple[str, int, int]] = []
 
-    def _fake_chown_ok(path: str, uid: int, gid: int) -> None:
-        chown_calls.append((path, uid, gid))
-        if uid >= 0:
-            raise PermissionError("non-root cannot chown uid")
+        def _fake_chown_ok(path: str, uid: int, gid: int) -> None:
+            chown_calls.append((path, uid, gid))
+            if uid >= 0:
+                raise PermissionError("non-root cannot chown uid")
 
-    monkeypatch.setattr("src.application.analysis.production_adapter.os.chown", _fake_chown_ok)
-    monkeypatch.setattr(
-        "src.application.analysis.production_adapter.os.lstat",
-        lambda _p: type("_St", (), {"st_gid": 988})(),
-    )
-    _apply_sandbox_ownership(tmp_path, uid=999, gid=988, require_gid=True)
-    assert chown_calls == [(str(tmp_path), 999, 988), (str(tmp_path), -1, 988)]
-
-    monkeypatch.setattr(
-        "src.application.analysis.production_adapter.os.lstat",
-        lambda _p: type("_St", (), {"st_gid": 1000})(),
-    )
-    with pytest.raises(ProductionAnalysisError) as gid_err:
+        mp.setattr("src.application.analysis.production_adapter.os.chown", _fake_chown_ok)
+        mp.setattr(
+            "src.application.analysis.production_adapter.os.lstat",
+            lambda _p, *_a, **_kw: type("_St", (), {"st_gid": 988})(),
+        )
         _apply_sandbox_ownership(tmp_path, uid=999, gid=988, require_gid=True)
-    assert gid_err.value.code == "ADAPTER_SANDBOX_GID_MISMATCH"
+        assert chown_calls == [(str(tmp_path), 999, 988), (str(tmp_path), -1, 988)]
+
+        mp.setattr(
+            "src.application.analysis.production_adapter.os.lstat",
+            lambda _p, *_a, **_kw: type("_St", (), {"st_gid": 1000})(),
+        )
+        with pytest.raises(ProductionAnalysisError) as gid_err:
+            _apply_sandbox_ownership(tmp_path, uid=999, gid=988, require_gid=True)
+        assert gid_err.value.code == "ADAPTER_SANDBOX_GID_MISMATCH"
 
     # PermissionError reading /out/result.json maps to ADAPTER_RESULT_PERMISSION_DENIED (not MISSING).
     result_file = tmp_path / "result.json"
@@ -535,10 +538,11 @@ def test_f2_mode_b_unit_enforces_umask_0007_and_adapter_permissions(
     def _deny_open(*_args: Any, **_kwargs: Any) -> int:
         raise PermissionError("EACCES")
 
-    monkeypatch.setattr("src.application.analysis.production_adapter.os.open", _deny_open)
-    with pytest.raises(ProductionAnalysisError) as perm_err:
-        _read_regular_result_file(result_file, max_bytes=65536)
-    assert perm_err.value.code == "ADAPTER_RESULT_PERMISSION_DENIED"
+    with monkeypatch.context() as mp:
+        mp.setattr("src.application.analysis.production_adapter.os.open", _deny_open)
+        with pytest.raises(ProductionAnalysisError) as perm_err:
+            _read_regular_result_file(result_file, max_bytes=65536)
+        assert perm_err.value.code == "ADAPTER_RESULT_PERMISSION_DENIED"
 
 
 # ---------------------------------------------------------------------------
