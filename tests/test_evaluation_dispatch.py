@@ -46,7 +46,10 @@ def bound(tmp_path, monkeypatch, *, market="us", **kwargs):
 
 
 def call_bot(payload):
-    response = execute_tool(TOOL, payload)
+    request = {"config_key": "us", **payload}
+    if request.get("basis") == "evaluation" and not request.get("period") and not request.get("window_kind"):
+        request["period"] = "ytd"
+    response = execute_tool(TOOL, request)
     assert response["ok"], response.get("error")
     return response["data"], response["data"]
 
