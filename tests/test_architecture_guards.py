@@ -339,38 +339,24 @@ def test_bot_cli_entry_wires_service_to_host_without_agent_internals() -> None:
     assert 'default="分析 2026-06 的期权操作有没有不合理，需要优化的地方"' not in cli_text
 
 
-def test_bot_local_harness_is_phase1_composition_only() -> None:
-    harness_path = ROOT / "src" / "application" / "bot" / "local_harness.py"
-    harness_text = harness_path.read_text(encoding="utf-8")
-    imports = set(_imported_modules(harness_path))
-
-    assert "src.application.bot.service" not in imports
-    assert "src.application.bot.host" not in imports
-    assert "src.application.bot.model_config" not in imports
-    assert "src.application.bot.model_client" not in imports
-    assert "src.application.bot.conversation_memory" not in imports
-    assert "src.application.bot.model_decider" not in imports
-    assert "src.application.bot.scene" not in imports
-    assert "src.application.bot.tools" not in imports
-    assert "src.application.bot.engine" not in imports
-    assert "src.application.agent_tool_registry" not in imports
-    assert "src.application.tool_execution" not in imports
-    assert "LEGACY_MODEL_PATH_DISABLED" in harness_text
-    assert "monthly_option_review" not in harness_text
-    assert "operations_diagnostics" not in harness_text
-    assert "candidate_filter_diagnostics" not in harness_text
-    assert "analysis_query" not in harness_text
-    assert "ModelSettings" not in harness_text
-    assert "def _resolve_model(" not in harness_text
-
-
 def test_bot_has_no_retired_python_agent_runtime() -> None:
     bot_root = ROOT / "src" / "application" / "bot"
     retired_modules = {
         "src.application.bot.agent",
         "src.application.bot.conversation_memory",
         "src.application.bot.engine",
+        "src.application.bot.event_store",
+        "src.application.bot.host",
+        "src.application.bot.local_harness",
+        "src.application.bot.memory",
+        "src.application.bot.memory_worker",
+        "src.application.bot.migration",
         "src.application.bot.model_client",
+        "src.application.bot.result_admission",
+        "src.application.bot.scene",
+        "src.application.bot.service",
+        "src.application.bot.session",
+        "src.application.bot.tools",
     }
     assert not any((bot_root / f"{name.rsplit('.', 1)[-1]}.py").exists() for name in retired_modules)
 

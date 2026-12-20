@@ -211,7 +211,7 @@ def test_extracted_product_runs_public_launchers_and_upgrade_metadata_check(extr
         [sys.executable, "-I", str(root / "scripts/release_check.py"),
          "--tag", f"v{(root / 'VERSION').read_text().strip()}"],
         [sys.executable, "-I", "-c", "import sys; sys.path.insert(0, sys.argv[1]); "
-         "import src.application.bot.host; import src.application.bot.runtime", str(root)],
+         "import src.application.bot.host_store; import src.application.bot.runtime", str(root)],
     ]
     for command in commands:
         result = subprocess.run(command, cwd=tmp_path, env=env, capture_output=True, text=True, timeout=90)

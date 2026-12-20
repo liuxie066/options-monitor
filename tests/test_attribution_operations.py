@@ -242,29 +242,8 @@ def test_bot_attribute_rejects_retired_combo_action() -> None:
         parse_bot_control_command("/attribute lx exec-1 combo grp-1")
 
 
-def test_real_bot_scene_reads_then_hands_off_preview_without_confirmation(attribution_context, monkeypatch, example_config_path):
-    from src.application.bot.contracts import BotRequest, BotScope
-    from src.application.bot.service import prepare_contract
-    from src.application.bot import tools as bot_tools
-    from src.application.bot.control.capability_catalog import preview_operation_capabilities
-    from tests.test_bot_python_runtime import MODEL, run_contract, call, answer, script
+def test_explicit_attribution_preview_does_not_write_ledger(attribution_context):
     repo, store, request, preview, _ = attribution_context
-    seen = []
-    def read(name, payload, **kwargs):
-        seen.append(name)
-        return {"ok": True, "data": {"rows": [{"execution_key": preview.arguments["execution_key"], "status": "pending"}]}}
-    monkeypatch.setattr(bot_tools, "call_read_tool", read)
-    contract = prepare_contract(BotRequest(request_id="bot-attribution", source_entry="test", user_message="将这笔成交确认为普通单腿",
-        explicit_scope=BotScope(config_path=str(example_config_path))))
-    captured = []
-    # Stage 0b: legacy host model loop and control_requested handoff are permanently disabled.
-    result = run_contract(contract, model_settings=MODEL, control_preview_specs=preview_operation_capabilities(), model_request=script([
-        call("trade_attribution_read", {"account": "lx"}),
-        call("request_control_preview", {"intent_name": "attribution_preview", "arguments": preview.arguments}, id="preview"),
-        answer("生成预览")], captured))
-    assert not result.ok and result.control_request is None
-    assert (result.error or {}).get("code") == "LEGACY_MODEL_PATH_DISABLED"
-    assert seen == [] and captured == []
     assert len(repo.list_trade_events()) == 1
     # Explicit deterministic control preview still works without writing to the ledger.
     response = execute_explicit_control(preview, request=request, command_id="bot-preview", operation_store=store)
@@ -295,24 +274,10 @@ def test_public_attribution_facade_preserves_original_conversation(attribution_c
         assert store.get(result["data"]["command_id"]) is None
 
 
-@pytest.mark.parametrize("failure", ["cancel", "persistence"])
-def test_bot_handoff_is_discarded_after_terminal_failure(attribution_context, monkeypatch, example_config_path, tmp_path, failure):
-    from src.application.bot.contracts import BotRequest, BotScope
-    from src.application.bot.service import prepare_contract
-    from src.application.bot.host_store import BotHostStore
-    from src.application.bot.control.capability_catalog import preview_operation_capabilities
+def test_free_form_text_never_creates_pending_attribution_operation(attribution_context):
     from src.application.bot.control import inbound_service
     from src.application.bot.control.audit import InboundAuditStore
-    from tests.test_bot_python_runtime import MODEL, run_contract, call, answer, script
-    repo, store, request, preview, _ = attribution_context
-    host = BotHostStore(tmp_path / "host.sqlite3")
-    contract = prepare_contract(BotRequest(request_id="bot-failure", source_entry="test", user_message="确认这笔成交为普通单腿",
-        explicit_scope=BotScope(config_path=str(example_config_path))))
-    result = run_contract(contract, model_settings=MODEL, host_store=host,
-        control_preview_specs=preview_operation_capabilities(), model_request=script([
-            call("request_control_preview", {"intent_name": "attribution_preview", "arguments": preview.arguments}), answer("生成预览")], []))
-    assert not result.ok and result.control_request is None
-    assert (result.error or {}).get("code") == "LEGACY_MODEL_PATH_DISABLED"
+    repo, store, request, _preview, _ = attribution_context
     assert not hasattr(inbound_service, "_run_bot")
     # Stage 0b: free-form text never invokes a model or creates a pending operation.
     response = inbound_service.handle_bot_request(replace(request, text="归属这笔订单", message_id="failed-bot"),

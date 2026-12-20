@@ -11,7 +11,8 @@ from types import SimpleNamespace
 import pytest
 
 from src.application.agent_tools import project_reader
-from src.application.bot import tools
+from src.application.bot.runtime import token_estimate
+from src.application.read_execution import RunStopped, bounded_call
 from src.application.tool_execution import execute_tool
 
 
@@ -74,18 +75,15 @@ def diagnostic_scope(tmp_path, example_config_path, monkeypatch):
     fixture = build_runtime_diagnostic_fixture(tmp_path / "diagnostic")
     monkeypatch.setenv("OM_RUNTIME_ROOT", str(fixture["root"]))
     monkeypatch.setattr(query_cursor, "_key", lambda: "isolated-diagnostic-cursor-key")
-    payload, error = tools.build_tool_payload("runtime_logs", {"account": "lx", "run_id": fixture["run_id"]},
-        fixed_input={"config_path": str(example_config_path)})
-    assert error is None
+    payload = {"action": "scoped", "account": "lx", "run_id": fixture["run_id"], "config_path": str(example_config_path)}
     return fixture, payload
 
 
 def _read(payload, **kwargs):
-    response = tools.call_read_tool("runtime_logs", payload, allowed_tools=("runtime_logs",), **kwargs)
+    response = bounded_call(lambda: execute_tool("runtime_logs", payload), **kwargs) if kwargs else execute_tool("runtime_logs", payload)
     assert response["ok"], response
-    observation = tools.model_observation("runtime_logs", response)
-    assert tools.conservative_json_tokens(observation) <= 8000
-    return response["data"], observation
+    assert token_estimate(response) <= 8000
+    return response["data"], response
 
 
 @pytest.mark.parametrize("typed", [True, False])
@@ -93,9 +91,7 @@ def test_real_writer_diagnostic_reason_and_stage_only_public_projection(tmp_path
     fixture = build_runtime_diagnostic_fixture(tmp_path / "writer", typed_error=typed,
         run_id="synthetic-writer-failure")
     monkeypatch.setenv("OM_RUNTIME_ROOT", str(fixture["root"]))
-    payload, error = tools.build_tool_payload("runtime_logs", {"account": "lx", "run_id": fixture["run_id"]},
-        fixed_input={"config_path": str(example_config_path)})
-    assert error is None
+    payload = {"action": "scoped", "account": "lx", "run_id": fixture["run_id"], "config_path": str(example_config_path)}
     data, observation = _read(payload)
     assert payload["action"] == "scoped" and "kind" not in payload and "lines" not in payload
     data_for_model = observation["data"]
@@ -119,9 +115,6 @@ def test_real_writer_diagnostic_reason_and_stage_only_public_projection(tmp_path
     assert data["pagination"]["matched_count"] == 2
     assert hashlib.sha256(fixture["metrics"].read_bytes()).hexdigest() == fixture["hashes"]["metrics"]
     assert hashlib.sha256(fixture["audit"].read_bytes()).hexdigest() == fixture["hashes"]["audit"]
-    definition = tools.tool_descriptions(("runtime_logs",))[0]
-    assert definition["default_input"]["action"] == "scoped"
-    assert definition["output_contract"]["schema_version"] == "runtime_logs.scoped.v1"
 
 
 def test_diagnostic_pages_bind_query_and_all_source_bytes(diagnostic_scope):
@@ -213,10 +206,13 @@ def test_oversize_unavailable_signer_and_budget_recovery(diagnostic_scope, monke
     data, _ = _read({**payload, "limit": 1})
     assert data["next_cursor"] is None and data["continuation_status"] == "continuation_unavailable"
     assert data["coverage"]["status"] == "partial"
-    for kwargs, code in (({"cancelled": lambda: True}, "CANCELLED"),
-                         ({"deadline_monotonic": time.monotonic() - 1}, "BUDGET_EXHAUSTED")):
-        failed = tools.call_read_tool("runtime_logs", payload, allowed_tools=("runtime_logs",), **kwargs)
-        assert not failed["ok"] and failed["error"]["code"] == code
+    for kwargs, code in (
+        ({"deadline": time.monotonic() + 60, "cancelled": lambda: True}, "CANCELLED"),
+        ({"deadline": time.monotonic() - 1, "cancelled": lambda: False}, "BUDGET_EXHAUSTED"),
+    ):
+        with pytest.raises(RunStopped) as exc:
+            bounded_call(lambda: execute_tool("runtime_logs", payload), **kwargs)
+        assert exc.value.code == code
         recovered, _ = _read(payload)
         assert recovered["read_status"] == "ok"
     fixture["audit"].write_bytes(b"x" * (1024 * 1024 + 1))
@@ -232,9 +228,6 @@ def test_scoped_diagnostics_reject_arbitrary_roots_and_other_account(diagnostic_
                   {"kind": "service"}, {"account": "not-authorized"}, {"run_id": "../../outside"}):
         response = execute_tool("runtime_logs", {**payload, **patch})
         assert response["ok"] is False
-    _, error = tools.build_tool_payload("runtime_logs", {"log_file": "/private/path"},
-        fixed_input={"config_path": payload["config_path"]})
-    assert error is not None
 
 
 def test_metrics_source_drift_and_corrupt_sources_recover(diagnostic_scope):

@@ -93,7 +93,6 @@ def test_pr0a_static_import_boundaries() -> None:
         "src/application/bot/config_scope.py",
         "src/application/bot/control/config_loader.py",
         "src/application/bot/host_store.py",
-        "src/application/bot/memory.py",
     ):
         imports = _imported_modules(REPO_ROOT / rel)
         assert "src.application.bot.model_config" not in imports, (rel, sorted(imports))
@@ -762,40 +761,19 @@ def test_pr0a_legacy_bot_memory_initializes_lazily_without_model_config(tmp_path
 import sqlite3
 from contextlib import closing
 from pathlib import Path
-from src.application.bot.contracts import ExecutionContract
 from src.application.bot.control.config_loader import load_bot_read_scope
 from src.application.bot.host_store import BotHostStore
-from src.application.bot.memory import BotMemoryStore, scope_from_contract
 
 host = BotHostStore(Path({str(db_path)!r}))
 host._ensure_schema()
 with closing(sqlite3.connect(host.path)) as conn:
     before_tables = sorted(r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'"))
 
-memory = BotMemoryStore(host)
-with closing(sqlite3.connect(host.path)) as conn:
-    after_tables = sorted(r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'"))
-
 markets, gen = load_bot_read_scope(config_path=Path({str(bot_cfg)!r}), primary_market="us")
-contract = ExecutionContract(
-    "c1", "q1", "om_chat", "channel",
-    {{
-        "authenticated_channel": "feishu",
-        "authenticated_sender_id": "ou_1",
-        "authenticated_conversation_id": "conv_1",
-        "config_key": "us",
-        "bot_config_path": {str(bot_cfg)!r},
-        "read_markets": sorted(markets),
-        "read_generation": gen,
-    }},
-    {{}}, {{}},
-)
-scope = scope_from_contract(contract)
-recalled = memory.recall(scope)
 print(json.dumps({{
     "before_has_memory": "bot_memory" in before_tables,
-    "after_has_memory": "bot_memory" in after_tables and "bot_memory_jobs" in after_tables,
-    "recalled_items": recalled["items"],
+    "markets": sorted(markets),
+    "has_gen": bool(gen),
     "model_config_loaded": "src.application.bot.model_config" in sys.modules,
 }}))
 """,
@@ -803,8 +781,8 @@ print(json.dumps({{
     )
 
     assert result["before_has_memory"] is False
-    assert result["after_has_memory"] is True
-    assert result["recalled_items"] == []
+    assert result["markets"] == ["us"]
+    assert result["has_gen"] is True
     assert result["model_config_loaded"] is False
 
 
@@ -1851,58 +1829,6 @@ def test_pr0a_check_bot_control_status_distinguishes_empty_object_from_missing_f
         )
     assert exc.value.code == "CONFIG_ERROR"
     assert "Bot config not found" in exc.value.message
-
-
-def test_pr0a_bot_memory_store_closes_init_connections_immediately_without_gc(monkeypatch, tmp_path: Path) -> None:
-    import gc
-
-    from src.application.bot import memory as bot_memory
-    from src.application.bot.host_store import BotHostStore
-
-    db_path = tmp_path / "memory_conn_close.sqlite3"
-    host = BotHostStore(db_path)
-    host._ensure_schema()
-
-    opened: list[sqlite3.Connection] = []
-    real_connect = host._connect
-
-    def _tracking_connect(*args, **kwargs):
-        conn = real_connect(*args, **kwargs)
-        opened.append(conn)
-        return conn
-
-    monkeypatch.setattr(host, "_connect", _tracking_connect)
-
-    was_enabled = gc.isenabled()
-    gc.disable()
-    try:
-        for _ in range(10):
-            bot_memory.BotMemoryStore(host)
-
-        assert len(opened) >= 10
-        open_before_gc = 0
-        for conn in opened:
-            try:
-                conn.execute("SELECT 1")
-                open_before_gc += 1
-            except sqlite3.ProgrammingError:
-                pass
-        assert open_before_gc == 0
-
-        # Error path during ensure_schema must also close the connection immediately.
-        prev_count = len(opened)
-        monkeypatch.setattr(bot_memory, "ensure_schema", lambda _conn: (_ for _ in ()).throw(RuntimeError("boom")))
-        with pytest.raises(RuntimeError, match="boom"):
-            bot_memory.BotMemoryStore(host)
-
-        assert len(opened) > prev_count
-        for conn in opened[prev_count:]:
-            with pytest.raises(sqlite3.ProgrammingError):
-                conn.execute("SELECT 1")
-    finally:
-        if was_enabled:
-            gc.enable()
-        gc.collect()
 
 
 @pytest.mark.parametrize(

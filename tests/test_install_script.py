@@ -108,7 +108,7 @@ chmod +x "$dest/om" "$dest/om-agent"
 if [[ "${FAKE_MISSING_OM_AGENT:-0}" == "1" ]]; then
   rm -f "$dest/om-agent"
 fi
-printf '# Isolated Python host fixture\n' > "$dest/src/application/bot/host.py"
+printf '# Isolated Python host store fixture\n' > "$dest/src/application/bot/host_store.py"
 if [[ "${FAKE_RUNTIME_MISSING:-0}" != "1" ]]; then
   printf '# Isolated Python runtime fixture\n' > "$dest/src/application/bot/runtime.py"
 fi

@@ -2,14 +2,16 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import stat
+import threading
 import time
-from contextlib import closing
+from contextlib import closing, contextmanager
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from functools import lru_cache
 from math import isfinite
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, NamedTuple
 
 from src.application.bot.contracts import (
     AppEvent,
@@ -32,18 +34,111 @@ from src.application.bot.host_schema import (
     scrub_terminal_replies as _scrub_terminal_replies,
     verify_reply_payload_integrity,
 )
-from src.application.bot.migration import (
-    _ReadinessState,
-    _bot_readiness,
-    _connect_bot_probe,
-    _readiness_state,
-    assert_bot_ready,
-)
 from src.infrastructure.private_storage import (
+    PRIVATE_DIRECTORY_MODE,
+    PRIVATE_FILE_MODE,
     connect_private_sqlite,
     private_path,
     validate_private_sqlite_target,
 )
+
+
+_LEGACY_TABLES = (
+    "copilot_sessions",
+    "copilot_session_runs",
+    "copilot_runs",
+    "copilot_reply_outbox",
+    "copilot_lane_leases",
+)
+_readiness_cache = threading.local()
+_FileState = tuple[int, int, int, int, int, int]
+
+
+class _ReadinessState(NamedTuple):
+    database: _FileState | None
+    journal: _FileState | None
+    wal: _FileState | None
+    shm: _FileState | None
+    directory: _FileState | None
+
+    @property
+    def cacheable(self) -> bool:
+        return self.journal is None and self.wal is None
+
+
+def _file_state(path: Path) -> _FileState | None:
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return None
+    return (info.st_dev, info.st_ino, info.st_mode, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+
+def _readiness_state(path: Path) -> _ReadinessState:
+    return _ReadinessState(
+        _file_state(path),
+        _file_state(Path(f"{path}-journal")),
+        _file_state(Path(f"{path}-wal")),
+        _file_state(Path(f"{path}-shm")),
+        _file_state(path.parent),
+    )
+
+
+def _connect_bot_probe(
+    path: Path, state: _ReadinessState, connect: Callable[[], sqlite3.Connection], *, timeout: float = 1,
+) -> sqlite3.Connection:
+    database, journal, wal, shm, directory = state
+    if (
+        directory is not None
+        and directory[2] == (stat.S_IFDIR | PRIVATE_DIRECTORY_MODE)
+        and database is not None
+        and all(
+            entry is None or entry[2] == (stat.S_IFREG | PRIVATE_FILE_MODE)
+            for entry in (database, journal, wal, shm)
+        )
+    ):
+        return sqlite3.connect(path.as_uri() + "?mode=rw", uri=True, timeout=timeout)
+    return connect()
+
+
+@contextmanager
+def _read_db(path: Path):
+    if path.is_symlink() or not path.is_file():
+        raise ValueError("Bot database must be an existing regular file")
+    conn = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=1)
+    try:
+        yield conn
+    finally:
+        conn.close()
+
+
+def _tables(conn: sqlite3.Connection) -> set[str]:
+    return {str(row[0]) for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+
+
+def _bot_readiness(
+    target: Path, state: _ReadinessState, *, connect: Callable[[], sqlite3.Connection] | None,
+) -> tuple[int, bool] | None:
+    cached = getattr(_readiness_cache, "last", None)
+    key = (target, state, connect is not None)
+    if cached is not None and cached[0] == key:
+        return cached[1]
+    if state.database is None:
+        return None
+    with (closing(connect()) if connect is not None else _read_db(target)) as conn:
+        conn.execute("PRAGMA query_only=ON")
+        names = _tables(conn)
+        if names.intersection(_LEGACY_TABLES):
+            raise ValueError("Legacy Copilot tables found in Bot database")
+        result = (conn.execute("PRAGMA schema_version").fetchone()[0], "bot_runs" in names)
+    if state.cacheable and _readiness_state(target) == state:
+        _readiness_cache.last = (key, result)
+    return result
+
+
+def assert_bot_ready(path: str | Path, *, connect: Callable[[], sqlite3.Connection] | None = None) -> None:
+    target = private_path(path)
+    _bot_readiness(target, _readiness_state(target), connect=connect)
 
 
 REPLY_DELIVERY_LEASE_SECONDS = 300

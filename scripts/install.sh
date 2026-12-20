@@ -129,7 +129,7 @@ run_bot_smoke() {
     (cd "$release_dir" && PYTHONDONTWRITEBYTECODE=1 "$PYTHON_BIN" -c 'import sys; from pathlib import Path; from src.application.runtime_bundle import load_manifest, current_platform, validate_runtime; load_manifest(Path.cwd(), expected_tag=sys.argv[1], expected_platform=current_platform(), verify_files=True); validate_runtime(Path.cwd())' "$TAG")
   else
     [ "$SOURCE_INSTALL" -eq 1 ] || die "runtime manifest missing; source mode must be explicit"
-    (cd "$release_dir" && "$release_dir/.venv/bin/python" -c 'import src.application.bot.host; import src.application.bot.runtime')
+    (cd "$release_dir" && "$release_dir/.venv/bin/python" -c 'import src.application.bot.host_store; import src.application.bot.runtime')
     validate_feishu="$WITH_FEISHU"
     validate_wechat="$WITH_WECHAT"
     if [ "$WITH_DEV" -eq 1 ]; then

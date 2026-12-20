@@ -9,7 +9,6 @@ from types import SimpleNamespace
 import pytest
 
 from src.application.agent_tools import operations_impl, positions
-from src.application.bot.tools import build_tool_payload
 from src.application.quality.gate import assert_quality_allows
 from src.application.tool_execution import execute_tool
 
@@ -220,53 +219,6 @@ def test_event_query_field_rejection_still_precedes_io(position_scope, selection
     assert result["error"]["code"] == "INPUT_ERROR"
     assert "unsupported fields for action=events: query" in result["error"]["message"]
     assert all(calls == [] for calls in position_scope.calls.values())
-
-
-@pytest.mark.parametrize(
-    "explicit,fixed,expected_error",
-    [
-        pytest.param(
-            {"account": "beta", "query": {"account": "alpha"}},
-            {"config_key": "us"},
-            "query.account is outside or conflicts",
-            id="top-nested-conflict",
-        ),
-        pytest.param(
-            {"query": {"account": "alpha"}},
-            {"config_key": "us", "account": "beta"},
-            "query.account is outside or conflicts",
-            id="nested-fixed-conflict",
-        ),
-        pytest.param(
-            {"account": "alpha", "query": {"account": "alpha"}},
-            {"config_key": "us", "account": "beta"},
-            "tool input conflicts with trusted scope: account",
-            id="top-fixed-conflict",
-        ),
-        pytest.param(
-            {"account": "alpha", "query": {"account": "alpha"}},
-            {"config_key": "us", "account": "alpha"},
-            None,
-            id="matching-scope",
-        ),
-    ],
-)
-def test_bot_account_conflict_checks_preserve_original_fields(
-    position_scope, explicit, fixed, expected_error,
-):
-    original = deepcopy(explicit)
-    payload, error = build_tool_payload(
-        "option_positions_read", {"action": "list", **explicit}, fixed_input=fixed,
-    )
-    if expected_error:
-        assert payload is None
-        assert expected_error in error
-    else:
-        assert error is None
-        assert payload["account"] == payload["query"]["account"] == "alpha"
-    assert explicit == original
-    assert position_scope.calls["quality"] == []
-    assert all(position_scope.calls[name] == [] for name in ("data_config", "repo", "list"))
 
 
 @pytest.mark.parametrize("payload", [{"config_key": "us"}, {"config_path": "/isolated/config.us.json"}])

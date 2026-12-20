@@ -67,30 +67,31 @@ def _contract(
     read_generation=None,
     bot_config_path=None,
 ):
-    from src.application.bot.service import prepare_contract
+    from src.application.bot.contracts import ExecutionContract, new_id
 
     key, path, authority = channel_facade.resolve_trusted_config_scope(config_key=None, config_path=settings.config_path)
-    scope = BotScope(config_key=key, config_path=path)
-    request = BotRequest(
-        request_id="original",
-        source_entry="channel:feishu",
-        user_message="调查运行状态",
-        explicit_scope=scope,
-    )
-    contract = prepare_contract(request)
+    contract_input = {
+        "user_message": "调查运行状态",
+        "config_key": key,
+        "config_path": path,
+        "authenticated_channel": "feishu",
+        "authenticated_sender_id": sender,
+        "authenticated_conversation_id": conversation,
+        "authority_scope": authority,
+    }
     if read_markets:
-        contract.input["read_markets"] = sorted(read_markets)
-    contract.input.update(
-        {
-            "authenticated_channel": "feishu",
-            "authenticated_sender_id": sender,
-            "authenticated_conversation_id": conversation,
-            "authority_scope": authority,
-            "config_path": path,
-        }
-    )
+        contract_input["read_markets"] = sorted(read_markets)
     if bot_config_path:
-        contract.input["bot_config_path"] = str(bot_config_path)
+        contract_input["bot_config_path"] = str(bot_config_path)
+    contract = ExecutionContract(
+        contract_id=new_id("contract"),
+        request_id="original",
+        scene_name="om_chat",
+        execution_environment="channel",
+        input=contract_input,
+        policy={"read_only": True},
+        decision_trace={},
+    )
     session_authority = f"{authority}:{read_generation}" if read_generation else authority
     session = channel_facade._channel_session_key(
         channel="feishu",
@@ -110,10 +111,37 @@ def _open_run(tmp_path, config_path, run_id="active", **settings_kwargs):
     return settings, contract, session, store
 
 
+def _scope(tmp_path, monkeypatch, markets, *, source=None):
+    from pathlib import Path
+    from src.application.bot.control.config_loader import load_bot_read_scope
+    from src.application.config_yaml import build_yaml_runtime_config_file
+
+    root = Path(__file__).resolve().parents[1]
+    monkeypatch.setenv("OM_RUNTIME_ROOT", str(tmp_path))
+    configs = {}
+    for market in ("us", "hk"):
+        path = tmp_path / f"config.{market}.json"
+        build_yaml_runtime_config_file(
+            repo_root=root,
+            market=market,
+            config_path=source or root / "configs/examples/config.yaml.example",
+            output_config_path=path,
+        )
+        configs[market] = (path, json.loads(path.read_text()))
+    assistant = tmp_path / "config.bot.json"
+    assistant.write_text(json.dumps({"bot": {"enabled": True, "read_markets": markets}}))
+    allowed, generation = load_bot_read_scope(config_path=assistant, primary_market="us")
+    return configs, {
+        "config_key": "us",
+        "config_path": str(configs["us"][0]),
+        "read_markets": sorted(allowed),
+        "read_generation": generation,
+        "bot_config_path": str(assistant),
+    }
+
+
 @pytest.mark.parametrize("bot_state", ["same", "changed", "disabled", "unavailable"])
 def test_cancel_targets_active_read_generation_after_bot_change(tmp_path, monkeypatch, bot_state):
-    from tests.test_bot_cross_market_read import _scope
-
     configs, fixed = _scope(tmp_path, monkeypatch, ["us", "hk"])
     settings = _settings(tmp_path, configs["us"][0], bot_config_path=fixed["bot_config_path"])
     contract, session = _contract(

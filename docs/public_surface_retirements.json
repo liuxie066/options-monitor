@@ -1620,6 +1620,66 @@
       "module": "src/application/analysis/uds_auth_proxy.py",
       "name": "validate_extra_client_headers",
       "reason": "Simplified the UDS proxy shim to protocol translation and API key injection; extra client HTTP headers are now ignored rather than validated against an explicit allowlist."
+    },
+    {
+      "module": "scripts/bot_p1_eval.py",
+      "name": "*",
+      "reason": "Retired obsolete legacy Bot harness P1 evaluation script after closing and removing the old in-process LLM harness."
+    },
+    {
+      "module": "src/application/bot/event_store.py",
+      "name": "*",
+      "reason": "Retired unused legacy Bot harness event log module with zero active callers."
+    },
+    {
+      "module": "src/application/bot/host.py",
+      "name": "*",
+      "reason": "Retired legacy Bot host stub (run_contract and unused lane/session slot wrappers); durable outbox and run persistence remain in src/application/bot/host_store.py."
+    },
+    {
+      "module": "src/application/bot/local_harness.py",
+      "name": "*",
+      "reason": "Retired legacy local Bot harness compatibility stub after Stage 0b closed the legacy model execution path."
+    },
+    {
+      "module": "src/application/bot/memory.py",
+      "name": "*",
+      "reason": "Retired legacy Bot long-term memory store with zero active production callers."
+    },
+    {
+      "module": "src/application/bot/memory_worker.py",
+      "name": "*",
+      "reason": "Retired legacy Bot memory extraction worker with zero active production callers."
+    },
+    {
+      "module": "src/application/bot/migration.py",
+      "name": "*",
+      "reason": "Retired one-time legacy Copilot-to-Bot SQLite/config migration module; minimal SQLite readiness probe caching was inlined into src/application/bot/host_store.py."
+    },
+    {
+      "module": "src/application/bot/result_admission.py",
+      "name": "*",
+      "reason": "Retired legacy Bot harness result admission and output-contract validator after removing the old in-process LLM harness."
+    },
+    {
+      "module": "src/application/bot/scene.py",
+      "name": "*",
+      "reason": "Retired legacy Bot harness scene manifest loader (om_chat.scene.json and prompts) with zero active callers."
+    },
+    {
+      "module": "src/application/bot/service.py",
+      "name": "*",
+      "reason": "Retired legacy Bot harness contract builder (prepare_contract) with zero active callers."
+    },
+    {
+      "module": "src/application/bot/session.py",
+      "name": "*",
+      "reason": "Retired legacy Bot harness session key helper with zero active callers."
+    },
+    {
+      "module": "src/application/bot/tools.py",
+      "name": "*",
+      "reason": "Retired legacy Bot harness read-tool wrapper layer; active deterministic commands and agent_tools invoke src/application/tool_execution.py directly."
     }
   ]
 }

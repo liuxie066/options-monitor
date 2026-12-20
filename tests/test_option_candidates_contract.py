@@ -18,7 +18,7 @@ from domain.domain.engine.candidate_engine import (
 )
 from src.application import option_candidates as app
 from src.application.agent_tool_contracts import AgentToolError, build_response
-from src.application.bot.tools import conservative_json_tokens
+from src.application.bot.runtime import token_estimate as conservative_json_tokens
 from src.application.covered_call_strategy_risk import resolve_covered_call_underwriting_config
 from src.application.opening_quote_evidence import normalize_underlier_observation
 from src.application.sell_put_strategy_risk import resolve_sell_put_underwriting_config

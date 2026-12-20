@@ -18,18 +18,11 @@ def test_bot_configure_changes_one_switch(enabled):
     assert "assistant" not in changed
 
 
-@pytest.mark.parametrize("entry", ["local", "channel"])
-def test_real_model_entry_stops_before_credentials_or_provider(tmp_path, monkeypatch, entry):
-    from src.application.bot import local_harness, model_config
-    from tests.test_bot_phase1 import _request
+def test_disabled_bot_config_returns_no_llm_config(tmp_path):
+    from src.application.bot import model_config
     path = tmp_path / "config.bot.json"
     path.write_text(json.dumps({"bot": {'enabled': False, 'llm': {'provider': 'ollama', 'model': 'fixture', 'base_url': 'http://127.0.0.1:11434/v1', 'context_window_tokens': 24000, 'max_output_tokens': 2048}}}))
-    assert not hasattr(local_harness, "_resolve_model")
-    assert not hasattr(local_harness, "_resolve_model_api_key")
     assert model_config.load_bot_llm_config(config_path=path, require_config=True) == (None, None)
-    result = local_harness.run_local_request(_request("inspect", environment=entry), reference_year=2026, bot_config_path=str(path))
-    assert result.status == "not_ready" and not result.ok
-    assert result.error["code"] == "LEGACY_MODEL_PATH_DISABLED"
 
 
 def test_bot_master_disabled_stops_deterministic_entry_before_audit(tmp_path, monkeypatch):
@@ -191,12 +184,7 @@ def test_service_credentials_follow_notification_opt_in(enabled):
     assert (FEISHU_BOT_APP_SECRET in bindings.get("options-monitor-tick-us.service", ())) is (enabled is True)
 
 
-def test_inline_model_override_cannot_bypass_missing_bot_config(tmp_path, monkeypatch):
-    from src.application.bot import local_harness, model_config
-    from tests.test_bot_phase1 import _request
+def test_missing_bot_config_reports_not_found(tmp_path, monkeypatch):
+    from src.application.bot import model_config
     monkeypatch.setattr(model_config, "_bot_config_path", lambda **kwargs: tmp_path / "missing.json")
-    assert not hasattr(local_harness, "_resolve_model")
     assert model_config.load_bot_llm_config(config_path=tmp_path / "missing.json", require_config=True) == (None, "bot_config_not_found")
-    result = local_harness.run_local_request(_request("inspect"), reference_year=2026,
-        model_config_json=json.dumps({"provider": "ollama", "model": "fixture"}))
-    assert not result.ok and result.error["code"] == "LEGACY_MODEL_PATH_DISABLED"
