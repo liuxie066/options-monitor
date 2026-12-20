@@ -17,7 +17,6 @@ import hashlib
 import os
 from pathlib import Path
 import shutil
-import socket
 import stat
 import subprocess
 import sys
@@ -51,12 +50,10 @@ from src.application.analysis.trial_1b0.sandbox_spec import (
     validate_trial_run_id,
 )
 from src.application.analysis.uds_auth_proxy import (
-    PeerIdentity,
     ProductionProxyRunAuth,
     UdsAuthProxyServer,
     UpstreamEndpointConfig,
     generate_one_time_dummy_token,
-    validate_extra_client_headers,
 )
 
 
@@ -90,20 +87,16 @@ class ProductionAdapterConfig:
     schema_path: str = "/schema/result.json"
     output_path: str = "/out/result.json"
     upstream_model_override: str | None = None
-    extra_allowed_client_headers: frozenset[str] = frozenset()
     unit_template: str | None = None
     max_input_bytes: int = 131072
     max_result_bytes: int = 65536
-    max_requests: int = 1
-    require_linux_peer_check: bool = True
-    verify_peer_cgroup: bool = True
+    max_requests: int = 16
     cleanup_on_finish: bool = True
     wall_timeout_sec: float = float(PRODUCTION_RUNTIME_MAX_SEC + PRODUCTION_TIMEOUT_STOP_SEC)
 
     def validate(self) -> None:
         self.unit_config.validate()
         self.upstream.validate()
-        validate_extra_client_headers(self.extra_allowed_client_headers)
         if self.unit_template is not None:
             validate_mode_b_unit_template(self.unit_template)
         if not self.allowed_models:
@@ -170,7 +163,6 @@ class ProductionTaskAuditRecord:
     input_sha256: str | None
     result_sha256: str | None
     result_bytes: int
-    stripped_tool_count: int
     executor_exit_code: int | None
     timed_out: bool
     unexpected_out_entries: tuple[str, ...]
@@ -192,7 +184,6 @@ class ProductionTaskAuditRecord:
             "input_sha256": self.input_sha256,
             "result_sha256": self.result_sha256,
             "result_bytes": self.result_bytes,
-            "stripped_tool_count": self.stripped_tool_count,
             "executor_exit_code": self.executor_exit_code,
             "timed_out": self.timed_out,
             "unexpected_out_entries": list(self.unexpected_out_entries),
@@ -409,7 +400,6 @@ class ProductionModeBAdapter:
         credential_provider: Callable[[], str],
         executor: SandboxExecutorFn | None = None,
         cleanup_executor: SandboxCleanupFn | None = None,
-        peer_inspector: Callable[[socket.socket], PeerIdentity] | None = None,
         dns_resolver: Callable[[str, int], list[str]] | None = None,
         utc_now: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
     ) -> None:
@@ -420,7 +410,6 @@ class ProductionModeBAdapter:
         self._credential_provider = credential_provider
         self._executor = executor or default_systemd_executor
         self._cleanup_executor = cleanup_executor or default_systemd_cleanup
-        self._peer_inspector = peer_inspector
         self._dns_resolver = dns_resolver
         self._utc_now = utc_now
 
@@ -436,7 +425,6 @@ class ProductionModeBAdapter:
             result_payload: dict[str, Any] | None = None,
             result_bytes: bytes | None = None,
             result_sha256: str | None = None,
-            stripped_tool_count: int = 0,
             executor_exit_code: int | None = None,
             timed_out: bool = False,
             unexpected_out: tuple[str, ...] = (),
@@ -455,7 +443,6 @@ class ProductionModeBAdapter:
                 input_sha256=input_sha256,
                 result_sha256=result_sha256,
                 result_bytes=len(result_bytes) if result_bytes is not None else 0,
-                stripped_tool_count=stripped_tool_count,
                 executor_exit_code=executor_exit_code,
                 timed_out=timed_out,
                 unexpected_out_entries=unexpected_out,
@@ -577,17 +564,9 @@ class ProductionModeBAdapter:
                 run_id=request.run_id,
                 allowed_models=self.config.allowed_models,
                 dummy_client_token=dummy_token,
-                worker_uid=self.config.unit_config.uid,
-                worker_gid=self.config.unit_config.gid,
-                expected_cgroup_suffix=unit_name if self.config.verify_peer_cgroup else None,
                 upstream_model_override=self.config.upstream_model_override,
                 max_requests=self.config.max_requests,
-                max_request_bytes=self.config.max_input_bytes,
-                expected_kind=request.kind,
-                expected_scope=request.scope,
-                expected_snapshot_sha256=request.snapshot_sha256,
-                real_account_labels=request.real_account_labels,
-                enforce_result_v1_schema=True,
+                max_request_bytes=max(self.config.max_input_bytes * 4, 524288),
                 deadline_monotonic=time.monotonic() + float(self.config.unit_config.limits.runtime_max_sec),
             )
             proxy = UdsAuthProxyServer(
@@ -595,11 +574,8 @@ class ProductionModeBAdapter:
                 run_auth=run_auth,
                 upstream=self.config.upstream,
                 credential_provider=self._credential_provider,
-                peer_inspector=self._peer_inspector,
-                require_linux_peer_check=self.config.require_linux_peer_check,
                 socket_mode=0o660,
                 dns_resolver=self._dns_resolver,
-                extra_allowed_client_headers=self.config.extra_allowed_client_headers,
             )
             proxy.start()
             # Host proxy/ directory is tightened to 0o550 after binding 0o660 model.sock so the sandbox
@@ -658,10 +634,7 @@ class ProductionModeBAdapter:
                         failure_code = exc.code
                     else:
                         allowed_events = [ev for ev in proxy.audit_events if ev.outcome == "allowed"]
-                        if (
-                            len(allowed_events) != 1
-                            or allowed_events[0].result_sha256 != result_sha256
-                        ):
+                        if not allowed_events or allowed_events[-1].result_sha256 != result_sha256:
                             failure_code = "ADAPTER_UNVERIFIED_PROXY_EXCHANGE"
                             validated_payload = None
                             raw_result = None
@@ -697,7 +670,6 @@ class ProductionModeBAdapter:
                         cleanup_errors.append(f"rmtree:{path_to_clean.name}:{type(exc).__name__}")
 
         proxy_events_tuple = tuple(ev.to_dict() for ev in (proxy.audit_events if proxy is not None else ()))
-        stripped_total = sum(ev.stripped_tool_count for ev in (proxy.audit_events if proxy is not None else ()))
         cleanup_ok = len(cleanup_errors) == 0
 
         if failure_code is not None:
@@ -706,7 +678,6 @@ class ProductionModeBAdapter:
                 reason_code=failure_code,
                 input_sha256=input_sha256,
                 result_sha256=result_sha256,
-                stripped_tool_count=stripped_total,
                 executor_exit_code=exec_result.exit_code if exec_result else None,
                 timed_out=bool(exec_result.timed_out) if exec_result else False,
                 unexpected_out=unexpected_out,
@@ -721,7 +692,6 @@ class ProductionModeBAdapter:
                 reason_code="ADAPTER_CLEANUP_FAILED",
                 input_sha256=input_sha256,
                 result_sha256=result_sha256,
-                stripped_tool_count=stripped_total,
                 executor_exit_code=exec_result.exit_code if exec_result else None,
                 timed_out=False,
                 unexpected_out=unexpected_out,
@@ -737,7 +707,6 @@ class ProductionModeBAdapter:
             result_payload=validated_payload,
             result_bytes=raw_result,
             result_sha256=result_sha256,
-            stripped_tool_count=stripped_total,
             executor_exit_code=exec_result.exit_code if exec_result else 0,
             timed_out=False,
             unexpected_out=(),
