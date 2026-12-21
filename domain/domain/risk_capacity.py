@@ -381,6 +381,143 @@ def compute_short_call_locked_shares(
         return None
 
 
+def _share_coverage_contract_value(
+    fields: Mapping[str, Any],
+    contract_key: Mapping[str, Any],
+    nested_key: str,
+    *flat_keys: str,
+) -> Any:
+    """Prefer nested contract identity, falling back only for None or empty strings."""
+    nested = contract_key.get(nested_key)
+    if nested not in (None, ""):
+        return nested
+    for flat_key in flat_keys:
+        flat = fields.get(flat_key)
+        if flat not in (None, ""):
+            return flat
+    return None
+
+
+def _current_short_call_locked_shares(
+    position_lots: list[Mapping[str, Any]],
+    *,
+    account: str,
+    symbol: str,
+) -> int | None:
+    """Sum matching open Short Call locks, stopping at the first missing basis."""
+    locked = 0
+    for raw in position_lots:
+        fields = raw.get("fields") if isinstance(raw.get("fields"), Mapping) else raw
+        contract_key = fields.get("contract_key")
+        contract_key = contract_key if isinstance(contract_key, Mapping) else {}
+
+        if (
+            str(
+                _share_coverage_contract_value(fields, contract_key, "account", "account") or ""
+            ).strip().lower()
+            != account
+            or str(
+                _share_coverage_contract_value(fields, contract_key, "underlying_symbol", "symbol") or ""
+            ).strip().upper()
+            != symbol
+            or str(
+                _share_coverage_contract_value(fields, contract_key, "option_type", "option_type") or ""
+            ).strip().lower()
+            != "call"
+            or str(
+                fields.get("position_side")
+                or fields.get("side")
+                or ""
+            ).strip().lower()
+            != "short"
+            or str(fields.get("status") or "").strip().lower() == "close"
+        ):
+            continue
+        shares = compute_short_call_locked_shares(
+            contracts_open=fields.get("contracts_open", fields.get("contracts_opened")),
+            contracts_total=fields.get("contracts_opened") or fields.get("contracts"),
+            multiplier=fields.get("multiplier"),
+            underlying_share_locked=fields.get("underlying_share_locked"),
+        )
+        if shares is None:
+            return None
+        locked += shares
+    return locked
+
+
+def _current_wheel_reserved_shares(
+    wheel_batches: list[Mapping[str, Any]],
+    *,
+    account: str,
+    symbol: str,
+) -> int:
+    """Sum reservations from active batches in the normalized account/symbol scope."""
+    return sum(
+        contract_share_quantity(batch.get("active_intent_reserved_shares", 0), 1)
+        for batch in wheel_batches
+        if str(batch.get("account") or "").strip().lower() == account
+        and str(batch.get("symbol") or "").strip().upper() == symbol
+        and str(batch.get("lifecycle_status") or "") == "active"
+    )
+
+
+def _prior_share_coverage_basis(fact: Mapping[str, Any]) -> tuple[int, int, int]:
+    """Read prior usage before eligible shares, reconstructing legacy facts when absent."""
+    prior_locked = int(fact.get("shares_locked") or 0)
+    prior_reserved = int(fact.get("shares_reserved") or 0)
+    eligible = int(
+        fact.get("shares_eligible")
+        if fact.get("shares_eligible") is not None
+        else int(fact.get("shares_available_for_cover"))
+        + prior_locked
+        + prior_reserved
+    )
+    return prior_locked, prior_reserved, eligible
+
+
+def _refreshed_share_coverage_fact(
+    fact: Mapping[str, Any],
+    *,
+    account: str,
+    symbol: str,
+    locked: int,
+    reserved: int,
+) -> dict[str, Any]:
+    """Apply current usage to the prior fact and update identity only when usage changes."""
+    try:
+        prior_locked, prior_reserved, eligible = _prior_share_coverage_basis(fact)
+    except (TypeError, ValueError):
+        return {**fact, "status": "unavailable", "reason": "shares_eligible_invalid"}
+    status = "available" if min(eligible, locked, reserved) >= 0 else "unavailable"
+    if locked + reserved > eligible:
+        status = "unavailable"
+    reason = None if status == "available" else "share_capacity_oversubscribed"
+    identity = str(fact.get("capacity_identity_hash") or "").strip()
+    if (
+        prior_locked != locked
+        or prior_reserved != reserved
+    ):
+        identity = canonical_sha256(
+            {
+                "prior_capacity_identity_hash": identity,
+                "account": account,
+                "symbol": symbol,
+                "shares_eligible": eligible,
+                "shares_locked": locked,
+                "shares_reserved": reserved,
+            }
+        )
+    return {
+        **fact,
+        "status": status,
+        "reason": reason,
+        "shares_locked": locked,
+        "shares_reserved": reserved,
+        "shares_available_for_cover": max(0, eligible - locked - reserved),
+        "capacity_identity_hash": identity,
+    }
+
+
 def revalidate_opening_share_coverage(
     coverage_fact: Mapping[str, Any],
     position_lots: list[Mapping[str, Any]],
@@ -400,101 +537,24 @@ def revalidate_opening_share_coverage(
         or str(fact.get("status") or "").strip().lower() != "available"
     ):
         return {**fact, "status": "unavailable", "reason": "coverage_fact_invalid"}
-    locked = 0
-    for raw in position_lots:
-        fields = raw.get("fields") if isinstance(raw.get("fields"), Mapping) else raw
-        contract_key = fields.get("contract_key")
-        contract_key = contract_key if isinstance(contract_key, Mapping) else {}
-
-        def contract_value(nested_key: str, *flat_keys: str, _fields=fields, _key=contract_key) -> Any:
-            nested = _key.get(nested_key)
-            if nested not in (None, ""):
-                return nested
-            for flat_key in flat_keys:
-                flat = _fields.get(flat_key)
-                if flat not in (None, ""):
-                    return flat
-            return None
-
-        if (
-            str(contract_value("account", "account") or "").strip().lower()
-            != account_value
-            or str(contract_value("underlying_symbol", "symbol") or "").strip().upper()
-            != symbol_value
-            or str(contract_value("option_type", "option_type") or "").strip().lower()
-            != "call"
-            or str(
-                fields.get("position_side")
-                or fields.get("side")
-                or ""
-            ).strip().lower()
-            != "short"
-            or str(fields.get("status") or "").strip().lower() == "close"
-        ):
-            continue
-        shares = compute_short_call_locked_shares(
-            contracts_open=fields.get("contracts_open", fields.get("contracts_opened")),
-            contracts_total=fields.get("contracts_opened") or fields.get("contracts"),
-            multiplier=fields.get("multiplier"),
-            underlying_share_locked=fields.get("underlying_share_locked"),
-        )
-        if shares is None:
-            return {
-                **fact,
-                "status": "unavailable",
-                "reason": "short_call_locked_shares_basis_missing",
-            }
-        locked += shares
+    locked = _current_short_call_locked_shares(
+        position_lots, account=account_value, symbol=symbol_value,
+    )
+    if locked is None:
+        return {
+            **fact,
+            "status": "unavailable",
+            "reason": "short_call_locked_shares_basis_missing",
+        }
     try:
-        reserved = sum(
-            contract_share_quantity(batch.get("active_intent_reserved_shares", 0), 1)
-            for batch in wheel_batches
-            if str(batch.get("account") or "").strip().lower() == account_value
-            and str(batch.get("symbol") or "").strip().upper() == symbol_value
-            and str(batch.get("lifecycle_status") or "") == "active"
+        reserved = _current_wheel_reserved_shares(
+            wheel_batches, account=account_value, symbol=symbol_value,
         )
     except ValueError:
         return {**fact, "status": "unavailable", "reason": "wheel_intent_reserved_shares_invalid"}
-    try:
-        prior_locked = int(fact.get("shares_locked") or 0)
-        prior_reserved = int(fact.get("shares_reserved") or 0)
-        eligible = int(
-            fact.get("shares_eligible")
-            if fact.get("shares_eligible") is not None
-            else int(fact.get("shares_available_for_cover"))
-            + prior_locked
-            + prior_reserved
-        )
-    except (TypeError, ValueError):
-        return {**fact, "status": "unavailable", "reason": "shares_eligible_invalid"}
-    status = "available" if min(eligible, locked, reserved) >= 0 else "unavailable"
-    if locked + reserved > eligible:
-        status = "unavailable"
-    reason = None if status == "available" else "share_capacity_oversubscribed"
-    identity = str(fact.get("capacity_identity_hash") or "").strip()
-    if (
-        prior_locked != locked
-        or prior_reserved != reserved
-    ):
-        identity = canonical_sha256(
-            {
-                "prior_capacity_identity_hash": identity,
-                "account": account_value,
-                "symbol": symbol_value,
-                "shares_eligible": eligible,
-                "shares_locked": locked,
-                "shares_reserved": reserved,
-            }
-        )
-    return {
-        **fact,
-        "status": status,
-        "reason": reason,
-        "shares_locked": locked,
-        "shares_reserved": reserved,
-        "shares_available_for_cover": max(0, eligible - locked - reserved),
-        "capacity_identity_hash": identity,
-    }
+    return _refreshed_share_coverage_fact(
+        fact, account=account_value, symbol=symbol_value, locked=locked, reserved=reserved,
+    )
 
 
 def compute_short_put_cash_secured(
