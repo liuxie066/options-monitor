@@ -5,7 +5,7 @@
     "tag": "v4.6.108",
     "commit": "2224863305a8befd77f4df6432842dee652f19f2"
   },
-  "reviewed_head": "d787e718793d22c208d5717c46a8451f240151e2",
+  "reviewed_head": "c89f136f50085d2be089f917351014465b04922c",
   "commits": [
     {
       "sha": "d8f29249ef68fbe41ae05f8c09b26e4da9a8f06a",
@@ -38,6 +38,14 @@
     {
       "sha": "d787e718793d22c208d5717c46a8451f240151e2",
       "subject": "Merge pull request #1535 from liuxie066/cindy/clever-feynman"
+    },
+    {
+      "sha": "f623efc4dab3a2ac8fb025cf436a04ff8447d28f",
+      "subject": "chore(release): prepare v4.6.109"
+    },
+    {
+      "sha": "c89f136f50085d2be089f917351014465b04922c",
+      "subject": "Merge pull request #1540 from liuxie066/cindy/thoughtful-torvalds"
     }
   ],
   "release_notes": [
@@ -68,7 +76,16 @@
       ]
     }
   ],
-  "no_release_note": [],
+  "no_release_note": [
+    {
+      "commit": "f623efc4dab3a2ac8fb025cf436a04ff8447d28f",
+      "reason": "Release metadata preparation and its protected-main merge in PR #1540; no additional product behavior. Native publication stopped before tag/Release because the metadata commit subject was not canonical; covered here for an auditable same-version metadata recovery."
+    },
+    {
+      "commit": "c89f136f50085d2be089f917351014465b04922c",
+      "reason": "Release metadata preparation and its protected-main merge in PR #1540; no additional product behavior. Native publication stopped before tag/Release because the metadata commit subject was not canonical; covered here for an auditable same-version metadata recovery."
+    }
+  ],
   "design_evidence": [
     {
       "commit": "d8f29249ef68fbe41ae05f8c09b26e4da9a8f06a",
@@ -116,6 +133,18 @@
       "commit": "d787e718793d22c208d5717c46a8451f240151e2",
       "references": [
         "https://github.com/liuxie066/options-monitor/pull/1535"
+      ]
+    },
+    {
+      "commit": "f623efc4dab3a2ac8fb025cf436a04ff8447d28f",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1540"
+      ]
+    },
+    {
+      "commit": "c89f136f50085d2be089f917351014465b04922c",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1540"
       ]
     }
   ]
