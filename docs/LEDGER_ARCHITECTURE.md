@@ -966,6 +966,13 @@ Wheel、Combo 和归属读回共用该验证，分别保留自己的关系规则
 决定时，旧无效记录只保留审计。未来事件不影响过去；相关证明被 void 或当前关系改变后，
 解除重新失效。
 
+`domain/domain/wheel/projection.py` 的 `_conflict_resolution_has_proof` 与模块内私有 helper
+依次核验活动事件 ID 一致性、单条证明及唯一同账户开仓、跨证明清单一致性与清单和解除记录的
+绑定，再检查执行集合精确覆盖，最后重放完整决定。每条证明的清单一致性检查先于其绑定检查；
+重放仍要求清单全部 proof 被接受，并逐字段比较全部成员的 `after` 与当前
+元数据。活动事件准备仍在入口异常捕获之外，后续校验仅捕获原有的 `TypeError`、
+`ValueError`、`KeyError`、`AttributeError`；短路校验顺序保持不变。
+
 Combo 成员 owner 仍是 `src/application/ledger/combo_membership.py`。完整裁决可保留原合法
 配对，或释放为 `released`（当前成员零、历史成员二）；不可改写已有 group identity，也不可
 留下单腿。当前决策读取完整账户证明历史，已释放组不再因历史 inference 占用当前成员。
