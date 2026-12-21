@@ -1,0 +1,44 @@
+{
+  "schema_version": "release_delta_coverage.v2",
+  "target_version": "4.6.111",
+  "base": {
+    "tag": "v4.6.110",
+    "commit": "2e54ac6a705535b06ce6aa1b057208c56c3cfcd7"
+  },
+  "reviewed_head": "d19ce5538178f97bb146eaaa258de31c0d02995a",
+  "commits": [
+    {
+      "sha": "5810cb9ef0856eac9324d5af49a4582dc9e12002",
+      "subject": "fix(analysis): align evidence schema, prompt contract and zero-leak result diagnostics"
+    },
+    {
+      "sha": "d19ce5538178f97bb146eaaa258de31c0d02995a",
+      "subject": "Merge pull request #1544 from liuxie066/cindy/swift-hamilton"
+    }
+  ],
+  "release_notes": [
+    {
+      "category": "Bug Fixes",
+      "text": "对齐分析结果 Schema 与校验器的 ASCII 证据格式，补齐 worker 的 scope 与空数值输入提示约束；失败审计保留真实字节数及零正文泄露的结构诊断，并分离顶层与嵌套对象的缺键统计（#1544）。",
+      "commits": [
+        "5810cb9ef0856eac9324d5af49a4582dc9e12002",
+        "d19ce5538178f97bb146eaaa258de31c0d02995a"
+      ]
+    }
+  ],
+  "no_release_note": [],
+  "design_evidence": [
+    {
+      "commit": "5810cb9ef0856eac9324d5af49a4582dc9e12002",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1544"
+      ]
+    },
+    {
+      "commit": "d19ce5538178f97bb146eaaa258de31c0d02995a",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1544"
+      ]
+    }
+  ]
+}
