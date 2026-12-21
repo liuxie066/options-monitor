@@ -45,6 +45,7 @@ from src.application.analysis.production_baseline import (
     render_production_mode_b_service_unit,
     resolve_host_codex_binary,
     _validate_restricted_entrypoint_path,
+    _sanitize_result_diag,
     validate_mode_b_unit_template,
     validate_production_codex_argv,
     validate_trial_run_id,
@@ -191,6 +192,7 @@ class ProductionTaskAuditRecord:
     finished_at_utc: str
     elapsed_sec: float
     worker_diag: dict[str, Any] | None = None
+    result_diag: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -213,6 +215,7 @@ class ProductionTaskAuditRecord:
             "finished_at_utc": self.finished_at_utc,
             "elapsed_sec": self.elapsed_sec,
             "worker_diag": self.worker_diag,
+            "result_diag": self.result_diag,
         }
 
 
@@ -562,6 +565,8 @@ class ProductionModeBAdapter:
         started_dt = self._utc_now()
         started_mono = time.monotonic()
         worker_diag = None
+        result_diag = None
+        raw_result_len = 0
 
         def _make_outcome(
             *,
@@ -588,7 +593,7 @@ class ProductionModeBAdapter:
                 model_id=str(request.model_id),
                 input_sha256=input_sha256,
                 result_sha256=result_sha256,
-                result_bytes=len(result_bytes) if result_bytes is not None else 0,
+                result_bytes=raw_result_len,
                 executor_exit_code=executor_exit_code,
                 timed_out=timed_out,
                 unexpected_out_entries=unexpected_out,
@@ -599,6 +604,7 @@ class ProductionModeBAdapter:
                 finished_at_utc=format_utc_iso(finished_dt),
                 elapsed_sec=max(0.0, time.monotonic() - started_mono),
                 worker_diag=worker_diag,
+                result_diag=None if ok else _sanitize_result_diag(result_diag),
             )
             return ProductionModeBOutcome(
                 ok=ok,
@@ -811,6 +817,7 @@ class ProductionModeBAdapter:
                     failure_code = "ADAPTER_UNEXPECTED_OUT_FILES"
                 else:
                     raw_result = _read_regular_result_file(out_dir / "result.json", max_bytes=self.config.max_result_bytes)
+                    raw_result_len = len(raw_result)
                     result_sha256 = hashlib.sha256(raw_result).hexdigest()
                     try:
                         validated_payload = parse_and_validate_result_v1_bytes(
@@ -824,10 +831,17 @@ class ProductionModeBAdapter:
                         )
                     except (ProductionAnalysisError, AnalysisExportError) as exc:
                         failure_code = exc.code
+                        result_diag = _sanitize_result_diag(exc.details.get("result_diag"))
                     else:
                         allowed_events = [ev for ev in proxy.audit_events if ev.outcome == "allowed"]
                         if not allowed_events or allowed_events[-1].result_sha256 != result_sha256:
                             failure_code = "ADAPTER_UNVERIFIED_PROXY_EXCHANGE"
+                            result_diag = _sanitize_result_diag({
+                                "raw_result_bytes": raw_result_len, "parse_stage": "proxy_hash",
+                                "error_code": failure_code, "sub_code": "PROXY_HASH_MISMATCH",
+                                "error_path": "result", "has_markdown_fence": b"```" in raw_result[:256],
+                                "root_json_type": "object",
+                            })
                             validated_payload = None
                             raw_result = None
         except ProductionAnalysisError as exc:

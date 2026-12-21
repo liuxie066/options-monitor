@@ -34,6 +34,11 @@ from src.application.analysis.production_adapter import (
 from src.application.analysis.production_baseline import (
     ANALYSIS_RESULT_SCHEMA_VERSION,
     ANALYSIS_RESULT_V1_SCHEMA,
+    FACT_ID_RE,
+    UNIT_RE,
+    _sanitize_result_diag,
+    parse_and_validate_result_v1_bytes,
+    validate_result_v1_payload,
     PRODUCTION_DEFAULT_JOBS_HOST_ROOT,
     PRODUCTION_MODE_B_UNIT_TEMPLATE_DEFAULT,
     PRODUCTION_RUNTIME_MAX_SEC,
@@ -1435,6 +1440,7 @@ def test_production_adapter_mode_b_end_to_end_multiturn_deepseek_shim_and_cleanu
             )
             assert outcome.ok is True
             assert outcome.reason_code == "OK"
+            assert outcome.audit.result_diag is None
             assert outcome.result_payload == result_obj
             assert outcome.audit.cleanup_ok is True
             assert len(outcome.audit.proxy_audit_events) == 2
@@ -2248,3 +2254,252 @@ def test_findings_02_03_12_13_runtime_handoff_permissions_proxy_path_egress_and_
                 _os.umask(old_umask)
     finally:
         upstream.stop()
+
+
+# D1/D3: exercise the real adapter boundary with invalid, intentionally sensitive result bytes.
+_RESULT_DIAG_CASES = [
+    ("markdown", "RESULT_JSON_INVALID", "JSON_DECODE_ERROR", "result", None, None),
+    ("utf8", "RESULT_JSON_INVALID", "INVALID_UTF8", "result", None, None),
+    ("duplicate", "RESULT_JSON_INVALID", "JSON_DUPLICATE_KEY", "result", None, None),
+    ("nan", "RESULT_JSON_INVALID", "JSON_NON_FINITE", "result", None, None),
+    ("missing", "RESULT_SCHEMA_MISSING_KEYS", "MISSING_KEYS", "result", None, None),
+    ("extra", "RESULT_SCHEMA_EXTRA_KEYS", "EXTRA_KEYS", "result", None, None),
+    ("root", "RESULT_SCHEMA_INVALID", "NOT_OBJECT", "result", None, None),
+    ("risks", "RESULT_SCHEMA_INVALID", "NOT_OBJECT", "result.risks[]", 0, None),
+    ("limitations", "RESULT_SCHEMA_INVALID", "NOT_OBJECT", "result.limitations[]", 0, None),
+    ("empty_refs", "RESULT_SCHEMA_INVALID", "FINDING_EVIDENCE_EMPTY", "result.findings[].evidence_refs", 0, None),
+    ("value", "RESULT_SCHEMA_INVALID", "EVIDENCE_VALUE_NOT_NUMBER", "result.findings[].evidence_refs[].value", 0, 0),
+    ("unit", "RESULT_SCHEMA_INVALID", "EVIDENCE_UNIT_PATTERN_INVALID", "result.findings[].evidence_refs[].unit", 0, 0),
+    ("fact_id", "RESULT_SCHEMA_INVALID", "EVIDENCE_FACT_ID_PATTERN_INVALID", "result.findings[].evidence_refs[].fact_id", 0, 0),
+    ("fact_type", "RESULT_SCHEMA_INVALID", "EVIDENCE_FACT_ID_NOT_STRING", "result.findings[].evidence_refs[].fact_id", 0, 0),
+    ("unit_type", "RESULT_SCHEMA_INVALID", "EVIDENCE_UNIT_NOT_STRING", "result.findings[].evidence_refs[].unit", 0, 0),
+    ("text_type", "RESULT_SCHEMA_INVALID", "NOT_STRING", "result.summary", None, None),
+    ("text_length", "RESULT_SCHEMA_LENGTH_INVALID", "LENGTH_OUT_OF_RANGE", "result.summary", None, None),
+    ("list_type", "RESULT_SCHEMA_INVALID", "NOT_LIST", "result.evidence_refs", None, None),
+    ("list_long", "RESULT_SCHEMA_INVALID", "LIST_TOO_LONG", "result.findings", None, None),
+    ("note_refs", "RESULT_SCHEMA_INVALID", "NOT_LIST", "result.risks[].evidence_refs", 0, None),
+    ("run_id", "RESULT_RUN_ID_MISMATCH", "RUN_ID_MISMATCH", "result.run_id", None, None),
+    ("scope", "RESULT_SCOPE_INVALID", "SCOPE_FIELD_INVALID", "result.scope.market", None, None),
+    ("empty_findings", "EMPTY_FINDINGS_REQUIRES_LIMITATION", "EMPTY_FINDINGS_WITHOUT_LIMITATION", "result.limitations", None, None),
+    ("forbidden", "EGRESS_FORBIDDEN_LITERAL", "FORBIDDEN_LITERAL", "result", None, None),
+    ("proxy", "ADAPTER_UNVERIFIED_PROXY_EXCHANGE", "PROXY_HASH_MISMATCH", "result", None, None),
+]
+
+
+# Exercise each nested object shape, including keys shared with the root object.
+_NESTED_KEY_DIAG_CASES = {}
+for _location, _required, _error_path, _item, _ref in (
+    (("scope",), ("account_alias", "market", "as_of", "schema_version"), "result.scope", None, None),
+    (("evidence_refs", 0), ("fact_id", "value", "unit"), "result.evidence_refs[]", 0, None),
+    (("findings", 0), ("topic", "interpretation", "evidence_refs"), "result.findings[]", 0, None),
+    (("findings", 0, "evidence_refs", 0), ("fact_id", "value", "unit"),
+     "result.findings[].evidence_refs[]", 0, 0),
+    (("risks", 0), ("text", "evidence_refs"), "result.risks[]", 0, None),
+    (("limitations", 0), ("text", "evidence_refs"), "result.limitations[]", 0, None),
+    (("risks", 0, "evidence_refs", 0), ("fact_id", "value", "unit"),
+     "result.risks[].evidence_refs[]", 0, 0),
+    (("limitations", 0, "evidence_refs", 0), ("fact_id", "value", "unit"),
+     "result.limitations[].evidence_refs[]", 0, 0),
+):
+    for _missing_key in (*_required, None):
+        _case = "nested_" + str(len(_NESTED_KEY_DIAG_CASES))
+        _NESTED_KEY_DIAG_CASES[_case] = (_location, _missing_key)
+        _RESULT_DIAG_CASES.append((_case,
+            "RESULT_SCHEMA_MISSING_KEYS" if _missing_key else "RESULT_SCHEMA_EXTRA_KEYS",
+            "MISSING_KEYS" if _missing_key else "EXTRA_KEYS", _error_path, _item, _ref))
+
+
+def _invalid_diag_bytes(case):
+    payload = _valid_result_v1(summary="private-model-body sk-diag-sensitive lx_private_account")
+    if case == "markdown":
+        return b'```json\n{"private-model-body":"sk-diag-sensitive"}\n```'
+    if case == "utf8":
+        return b'\xffprivate-model-body'
+    if case == "duplicate":
+        return b'{"private-model-body":1,"private-model-body":2}'
+    if case == "nan":
+        return b'{"private-model-body":NaN}'
+    if case == "missing":
+        del payload["summary"]
+    elif case == "extra":
+        payload.update({"unknown-private-key": "sk-diag-sensitive", "unknown-private-key-2": "lx_private_account"})
+    elif case == "root":
+        payload = ["private-model-body"]
+    elif case in ("risks", "limitations"):
+        payload[case] = ["private-model-body"]
+    elif case == "empty_refs":
+        payload["findings"][0]["evidence_refs"] = []
+    elif case in ("value", "unit", "fact_id", "fact_type", "unit_type"):
+        key = {"fact_type": "fact_id", "unit_type": "unit"}.get(case, case)
+        payload["findings"][0]["evidence_refs"][0][key] = (
+            {"value": "sk-diag-sensitive", "unit": "美元", "fact_id": "中文", "fact_type": None, "unit_type": False}[case])
+    elif case == "text_type":
+        payload["summary"] = {"unknown-private-key": "private-model-body"}
+    elif case == "text_length":
+        payload["summary"] = "private-model-body" * 100
+    elif case == "list_type":
+        payload["evidence_refs"] = "private-model-body"
+    elif case == "list_long":
+        payload["findings"] *= 13
+    elif case == "note_refs":
+        payload["risks"] = [{"text": "private-model-body", "evidence_refs": "sk-diag-sensitive"}]
+    elif case == "run_id":
+        payload["run_id"] = "f" * 32
+    elif case == "scope":
+        payload["scope"]["market"] = ["private-model-body"]
+    elif case == "empty_findings":
+        payload["findings"] = []
+    elif case in _NESTED_KEY_DIAG_CASES:
+        for section in ("risks", "limitations"):
+            payload[section] = [{"text": "private-model-body", "evidence_refs": [
+                {"fact_id": "f1", "value": 1, "unit": "count"}]}]
+        location, missing_key = _NESTED_KEY_DIAG_CASES[case]
+        obj = payload
+        for key in location:
+            obj = obj[key]
+        if missing_key:
+            del obj[missing_key]
+        else:
+            obj.update({"unknown-private-key": "sk-diag-sensitive", "unknown-private-key-2": "lx_private_account"})
+    return json.dumps(payload, ensure_ascii=False).encode()
+
+
+@pytest.mark.parametrize("case,code,sub,path,item,ref", _RESULT_DIAG_CASES)
+def test_result_failure_audit_structure_and_zero_leakage(case, code, sub, path, item, ref):
+    raw = _invalid_diag_bytes(case)
+    with _short_uds_dir() as tmp:
+        def executor(ctx):
+            ctx.result_file.write_bytes(raw)
+            return SandboxExecutionResult(exit_code=0)
+        config = ProductionAdapterConfig(
+            unit_config=_sample_unit_config(), jobs_dir=Path(tmp) / "jobs", proxy_socket_dir=Path(tmp) / "proxy",
+            upstream=UpstreamEndpointConfig(provider_protocol="deepseek_chat_completions", scheme="http",
+                host="127.0.0.1", port=9, path="/v1/chat/completions",
+                allowed_hosts=frozenset({"127.0.0.1"}), allow_insecure_loopback_http=True),
+            allowed_models=frozenset({"deepseek-chat"}),
+        )
+        request = ProductionTaskRequest(
+            run_id=RUN_ID, kind="weekly", scope=SCOPE_US_A, snapshot_sha256=SNAPSHOT_SHA,
+            input_payload=SNAPSHOT_OBJ, model_id="deepseek-chat",
+            real_account_labels=("lx_private_account",) if case == "forbidden" else (),
+        )
+        outcome = ProductionModeBAdapter(config, credential_provider=lambda: TEST_UPSTREAM_SECRET,
+                                         executor=executor).run_single_task(request)
+        assert not outcome.ok and outcome.reason_code == code
+        assert outcome.result_bytes is None
+        assert outcome.audit.result_bytes == len(raw)
+        diag = outcome.audit.result_diag
+        assert diag["raw_result_bytes"] == len(raw)
+        assert (diag["error_code"], diag["sub_code"], diag["error_path"]) == (code, sub, path)
+        assert diag.get("item_index") == item and diag.get("ref_index") == ref
+        assert diag["has_markdown_fence"] is (case == "markdown")
+        assert outcome.audit.to_dict()["result_diag"] == diag
+        if case == "extra":
+            assert diag["extra_key_count"] == 2
+        if case == "missing":
+            assert diag["missing_required_keys"] == ["summary"]
+        if case in _NESTED_KEY_DIAG_CASES:
+            _, missing_key = _NESTED_KEY_DIAG_CASES[case]
+            assert diag["top_level_known_keys"] == sorted(ANALYSIS_RESULT_V1_SCHEMA["required"])
+            assert diag["missing_required_keys"] == []
+            assert diag["extra_key_count"] == 0
+            if missing_key:
+                assert diag["object_missing_required_keys"] == [missing_key]
+                assert "object_extra_key_count" not in diag
+            else:
+                assert diag["object_extra_key_count"] == 2
+                assert "object_missing_required_keys" not in diag
+        else:
+            assert "object_missing_required_keys" not in diag
+            assert "object_extra_key_count" not in diag
+        rendered = json.dumps(outcome.audit.to_dict())
+        for secret in ("private-model-body", "sk-diag-sensitive", "lx_private_account", "unknown-private-key",
+                       TEST_UPSTREAM_SECRET):
+            assert secret not in rendered
+        assert outcome.audit.cleanup_ok
+        if case != "proxy":
+            with pytest.raises(ProductionAnalysisError) as caught:
+                parse_and_validate_result_v1_bytes(raw, expected_run_id=RUN_ID,
+                    real_account_labels=request.real_account_labels)
+            assert caught.value.details["result_diag"] == diag
+
+
+def test_result_schema_patterns_share_validator_source():
+    from jsonschema import Draft202012Validator
+    props = ANALYSIS_RESULT_V1_SCHEMA["$defs"]["evidence"]["properties"]
+    assert props["fact_id"]["pattern"] == FACT_ID_RE.pattern
+    assert props["unit"]["pattern"] == UNIT_RE.pattern
+    validator = Draft202012Validator(ANALYSIS_RESULT_V1_SCHEMA)
+    assert not list(validator.iter_errors(_valid_result_v1()))
+    for field, value in (("unit", "美元"), ("fact_id", "中文")):
+        payload = _valid_result_v1()
+        payload["evidence_refs"][0][field] = value
+        assert list(validator.iter_errors(payload))
+
+
+def test_result_diag_sanitizer_rejects_arbitrary_values():
+    hostile = {key: "sk-sensitive" for key in (
+        "error_code", "sub_code", "parse_stage", "error_path", "actual_type", "root_json_type")}
+    hostile.update(raw_result_bytes=True, item_index=-1, ref_index="0", actual_len=False,
+                   has_markdown_fence="true", section_counts={"unknown-secret": 7, "risks": True, "findings": 2},
+                   top_level_known_keys=["summary", "unknown-secret", {}],
+                   missing_required_keys=["findings", "sk-sensitive"], unknown="private")
+    assert _sanitize_result_diag(hostile) == {
+        "section_counts": {"findings": 2}, "top_level_known_keys": ["summary"], "missing_required_keys": ["findings"]}
+    assert _sanitize_result_diag(None) is None
+    assert _sanitize_result_diag({"error_code": []}) is None
+
+
+@pytest.mark.parametrize("raw,sub,stage", [
+    (b"", "BYTES_OUT_OF_RANGE", "bytes_range"),
+    (b"x" * 65537, "BYTES_OUT_OF_RANGE", "bytes_range"),
+    (b" \n", "EMPTY_TEXT", "json_decode"),
+])
+def test_result_diag_byte_and_parse_boundaries(raw, sub, stage):
+    with pytest.raises(ProductionAnalysisError) as caught:
+        parse_and_validate_result_v1_bytes(raw)
+    diag = caught.value.details["result_diag"]
+    assert diag["raw_result_bytes"] == len(raw)
+    assert diag["sub_code"] == sub and diag["parse_stage"] == stage
+    assert diag["error_code"] == caught.value.code
+    assert diag["root_json_type"] == "unparsed"
+
+
+@pytest.mark.parametrize("value", [float("inf"), float("nan")])
+def test_result_diag_direct_nonfinite_evidence(value):
+    payload = _valid_result_v1()
+    payload["evidence_refs"][0]["value"] = value
+    # Direct payload validation also rejects numbers that strict JSON cannot represent.
+    with pytest.raises(ProductionAnalysisError) as caught:
+        # The public parser delegates to this same validator after strict decoding.
+        validate_result_v1_payload(payload)
+    assert caught.value.details["result_diag"]["sub_code"] == "EVIDENCE_VALUE_NON_FINITE"
+
+
+def test_result_diag_nonzero_nested_indices():
+    payload = _valid_result_v1()
+    payload["risks"] = [{"text": "safe", "evidence_refs": []}, {"text": "safe", "evidence_refs": [
+        {"fact_id": "f1", "unit": "count", "value": 1},
+        {"fact_id": "f2", "unit": "count", "value": 2},
+        {"fact_id": "f3", "unit": "private-sensitive-unit", "value": "private-sensitive-value"}]}]
+    with pytest.raises(ProductionAnalysisError) as caught:
+        parse_and_validate_result_v1_bytes(json.dumps(payload).encode())
+    diag = caught.value.details["result_diag"]
+    assert (diag["error_path"], diag["item_index"], diag["ref_index"]) == (
+        "result.risks[].evidence_refs[].value", 1, 2)
+    assert "private-sensitive" not in json.dumps(diag)
+
+
+
+def test_result_diag_nested_key_whitelist_and_counts():
+    all_schema_keys = set(ANALYSIS_RESULT_V1_SCHEMA["required"]) | {
+        "account_alias", "market", "as_of", "fact_id", "value", "unit", "topic", "interpretation", "text"}
+    assert len(all_schema_keys) == 19
+    raw = {"object_missing_required_keys": [*all_schema_keys, "unknown-private-key", {}, "sk-secret"],
+           "missing_required_keys": ["unit", "summary", "unknown-private-key"],
+           "object_extra_key_count": 2, "extra_key_count": 0}
+    assert _sanitize_result_diag(raw) == {
+        "object_missing_required_keys": sorted(all_schema_keys), "missing_required_keys": ["summary"],
+        "object_extra_key_count": 2, "extra_key_count": 0}
+    for invalid in (True, -1, "2", None):
+        assert _sanitize_result_diag({"object_extra_key_count": invalid}) is None

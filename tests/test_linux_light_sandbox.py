@@ -297,7 +297,7 @@ def _stage_worker(directory, code):
     (input_dir / "request.json").write_text('{}')
     (input_dir / "result.schema.json").write_text('{}')
     (input_dir / "runtime.json").write_text(json.dumps({
-        "dummy_client_token": "dummy-test", "run_id": RUN_ID, "kind": "weekly", "snapshot_sha256": SNAPSHOT_SHA,
+        "scope": SCOPE_US_A, "dummy_client_token": "dummy-test", "run_id": RUN_ID, "kind": "weekly", "snapshot_sha256": SNAPSHOT_SHA,
         "codex_argv": [sys.executable, str(directory / "fake_codex.py"), "exec", "--output-schema", "schema", "--output-last-message", "result"],
     }))
     (directory / "fake_codex.py").write_text(code)
@@ -656,6 +656,11 @@ def test_prompt_exact_schema_request_and_permissions(tmp_path):
     path = args['scratch_dir'] / 'prompt.txt'
     data = path.read_bytes()
     assert path.stat().st_mode & 0o777 == 0o600
+    header = data.split(b'into the result:\n')[1].split(b'\n---')[0]
+    assert json.loads(header)['scope'] == SCOPE_US_A
+    for rule in (b'no numerical facts', b'"findings": []', b'"evidence_refs": []', b'ASCII patterns',
+                 b'at least one limitations', b'never a string array'):
+        assert rule in data
     for value in (RUN_ID, 'weekly', SNAPSHOT_SHA):
         assert value.encode() in data
     assert data.endswith(b'--- REQUIRED JSON SCHEMA (om.analysis.result.v1) ---\n' + schema +
@@ -912,3 +917,15 @@ def test_real_codex_loopback_provider_smoke(tmp_path, capsys):
         with capsys.disabled():
             version = subprocess.run([binary, '--version'], capture_output=True, text=True, check=True).stdout.strip()
             print(f'REAL_CODEX_SMOKE: {version}; POST /v1/responses in {seen[0][2]:.3f}s; Upgrade=None; OS denies all non-loopback outbound')
+
+
+@pytest.mark.parametrize("scope", [None, [], {}, {**SCOPE_US_A, "market": []},
+                                   {**SCOPE_US_A, "as_of": "private\nvalue"},
+                                   {**SCOPE_US_A, "extra-private-key": "private"}])
+def test_prompt_rejects_invalid_scope_before_writing(tmp_path, scope):
+    args = _stage_worker(tmp_path, "")
+    runtime = json.loads((args['input_dir'] / 'runtime.json').read_bytes())
+    runtime['scope'] = scope
+    with pytest.raises(ValueError, match='runtime prompt metadata'):
+        worker_entry._write_prompt(args['input_dir'], args['scratch_dir'], runtime)
+    assert not (args['scratch_dir'] / 'prompt.txt').exists()
