@@ -47,12 +47,33 @@ PRODUCTION_ENTRY_ENABLED_DEFAULT = True
 PINNED_CODEX_CLI_NAME = "codex"
 
 PINNED_CODEX_BASELINE_FLAGS: tuple[str, ...] = (
-    "--ephemeral",
-    "--ignore-user-config",
-    "-c",
+    '--ephemeral',
+    '--ignore-user-config',
+    '--json',
+    '-c',
+    'analytics.enabled=false',
+    '-c',
+    'check_for_update_on_startup=false',
+    '-c',
     'history.persistence="none"',
-    "-c",
-    "skills.bundled.enabled=false",
+    '-c',
+    'skills.bundled.enabled=false',
+    '-c',
+    'web_search="disabled"',
+    '-c',
+    'tools.web_search=false',
+    '-c',
+    'features.shell_tool=false',
+    '-c',
+    'features.shell_snapshot=false',
+    '-c',
+    'features.unified_exec=false',
+    '-c',
+    'features.multi_agent=false',
+    '-c',
+    'features.memories=false',
+    '-c',
+    'approval_policy="never"',
 )
 
 PRODUCTION_SANDBOX_UID = 999

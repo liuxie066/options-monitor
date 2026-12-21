@@ -13,6 +13,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import hashlib
+import json
 import os
 from pathlib import Path
 import shutil
@@ -189,6 +190,7 @@ class ProductionTaskAuditRecord:
     started_at_utc: str
     finished_at_utc: str
     elapsed_sec: float
+    worker_diag: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -210,6 +212,7 @@ class ProductionTaskAuditRecord:
             "started_at_utc": self.started_at_utc,
             "finished_at_utc": self.finished_at_utc,
             "elapsed_sec": self.elapsed_sec,
+            "worker_diag": self.worker_diag,
         }
 
 
@@ -415,10 +418,12 @@ def _write_readonly_regular_file(path: Path, data: bytes) -> None:
         os.close(fd)
 
 
-def _read_regular_result_file(path: Path, *, max_bytes: int) -> bytes:
+def _read_regular_result_file(path: Path, *, max_bytes: int, nonblocking: bool = False) -> bytes:
     if path.is_symlink():
         raise ProductionAnalysisError("ADAPTER_RESULT_SYMLINK_REJECTED", "Result file must not be a symlink")
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    if nonblocking:
+        flags |= os.O_NONBLOCK
     try:
         fd = os.open(str(path), flags)
     except PermissionError as exc:
@@ -450,6 +455,32 @@ def _read_regular_result_file(path: Path, *, max_bytes: int) -> bytes:
         return b"".join(chunks)
     finally:
         os.close(fd)
+
+
+def _read_worker_diagnostic(out_dir: Path) -> dict[str, Any] | None:
+    """Treat the sandbox diagnostic as untrusted, including its claimed summary."""
+    try:
+        path = out_dir / ".worker_diag.json"
+        if not stat.S_ISREG(path.lstat().st_mode):
+            return None
+        value = json.loads(_read_regular_result_file(path, max_bytes=4096, nonblocking=True))
+        numeric = ("bridge_accepted_conns", "bridge_uds_errors", "bridge_forwarded_bytes")
+        if not isinstance(value, dict) or set(value) != {*numeric, "child_returncode", "terminated", "error_summary"}:
+            return None
+        if any(type(value[key]) is not int or not 0 <= value[key] <= 2**63 - 1 for key in numeric):
+            return None
+        rc = value["child_returncode"]
+        if rc is not None and (type(rc) is not int or not -255 <= rc <= 255):
+            return None
+        if type(value["terminated"]) is not bool:
+            return None
+        summary = value["error_summary"]
+        allowed = {"authentication_failed", "connection_refused", "upstream_timeout", "child_error", "turn_failed"}
+        if not isinstance(summary, str) or len(summary.encode()) > 512 or (summary and not set(summary.split(",")) <= allowed):
+            return None
+        return value
+    except (ProductionAnalysisError, OSError, ValueError, TypeError, RecursionError):
+        return None
 
 
 def _inspect_out_directory(out_dir: Path) -> tuple[str, ...]:
@@ -530,6 +561,7 @@ class ProductionModeBAdapter:
     ) -> ProductionModeBOutcome:
         started_dt = self._utc_now()
         started_mono = time.monotonic()
+        worker_diag = None
 
         def _make_outcome(
             *,
@@ -566,6 +598,7 @@ class ProductionModeBAdapter:
                 started_at_utc=format_utc_iso(started_dt),
                 finished_at_utc=format_utc_iso(finished_dt),
                 elapsed_sec=max(0.0, time.monotonic() - started_mono),
+                worker_diag=worker_diag,
             )
             return ProductionModeBOutcome(
                 ok=ok,
@@ -822,6 +855,10 @@ class ProductionModeBAdapter:
                     self._cleanup_executor(ctx)
                 except Exception as exc:
                     cleanup_errors.append(f"executor_cleanup:{type(exc).__name__}")
+            if staged and exec_result is not None and (
+                exec_result.timed_out or exec_result.error_code or exec_result.exit_code != 0
+            ):
+                worker_diag = _read_worker_diagnostic(out_dir)
             if staged and self.config.cleanup_on_finish:
                 paths_to_clean = (socket_run_dir, job_dir) if socket_run_dir is not None else (job_dir,)
                 for path_to_clean in paths_to_clean:
