@@ -124,8 +124,20 @@ def extract_messages(payload: dict[str, Any]) -> list[dict[str, Any]]:
     return messages
 
 
+def _top_level_first_string(message: dict[str, Any], keys: tuple[str, ...]) -> str:
+    """Read current-message metadata without borrowing fields from nested content."""
+    for key in keys:
+        value = message.get(key)
+        if value is None or isinstance(value, (bool, dict, list, tuple, set)):
+            continue
+        text = str(value).strip()
+        if text:
+            return text
+    return ""
+
+
 def message_context_token(message: dict[str, Any]) -> str:
-    return extract_first_string(message, ("context_token", "contextToken", "reply_context_token"))
+    return _top_level_first_string(message, ("context_token", "contextToken", "reply_context_token"))
 
 
 def message_user_id(message: dict[str, Any]) -> str:
@@ -140,19 +152,19 @@ def message_user_id(message: dict[str, Any]) -> str:
 
 
 def message_group_id(message: dict[str, Any]) -> str:
-    return extract_first_string(message, ("group_id", "groupId", "room_id", "roomId"))
+    return _top_level_first_string(message, ("group_id", "groupId", "room_id", "roomId"))
 
 
 def message_chat_key(message: dict[str, Any]) -> str:
     return (
-        extract_first_string(message, ("chat_key", "chatKey", "conversation_id", "conversationId"))
+        _top_level_first_string(message, ("chat_key", "chatKey", "conversation_id", "conversationId"))
         or message_group_id(message)
         or message_user_id(message)
     )
 
 
 def message_id(message: dict[str, Any]) -> str:
-    return extract_first_string(message, ("message_id", "messageId", "msg_id", "msgId", "id"))
+    return _top_level_first_string(message, ("message_id", "messageId", "msg_id", "msgId", "id"))
 
 
 def message_text(message: dict[str, Any]) -> str:
