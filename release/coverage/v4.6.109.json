@@ -1,0 +1,122 @@
+{
+  "schema_version": "release_delta_coverage.v2",
+  "target_version": "4.6.109",
+  "base": {
+    "tag": "v4.6.108",
+    "commit": "2224863305a8befd77f4df6432842dee652f19f2"
+  },
+  "reviewed_head": "d787e718793d22c208d5717c46a8451f240151e2",
+  "commits": [
+    {
+      "sha": "d8f29249ef68fbe41ae05f8c09b26e4da9a8f06a",
+      "subject": "refactor(reports): retire deterministic config_review report text and Feishu delivery"
+    },
+    {
+      "sha": "b1baf448753d591be67790ba4e5095814748dbf4",
+      "subject": "Merge branch 'main' into cindy/steady-lamarr"
+    },
+    {
+      "sha": "cf7b698a348973be22d7fe47924a0f14e0cfc756",
+      "subject": "Merge pull request #1533 from liuxie066/cindy/steady-lamarr"
+    },
+    {
+      "sha": "be253a4c0ad2155d4f91e12cb5ca580aa6f5c7f5",
+      "subject": "docs(analysis): document Mode B platform boundary and dual-platform light sandbox target"
+    },
+    {
+      "sha": "aa5ae14c46a84b4ad8b61014adec72d8d577c61c",
+      "subject": "Merge pull request #1534 from liuxie066/cindy/bold-dijkstra"
+    },
+    {
+      "sha": "5c3cbcbb8e0c299374f8d679fe61f40bcfaa9711",
+      "subject": "refactor(analysis): replace Linux root image with a light sandbox"
+    },
+    {
+      "sha": "7e75b042a4536b8569b3321d60ee712fd88dcff4",
+      "subject": "Merge branch 'main' into cindy/clever-feynman"
+    },
+    {
+      "sha": "d787e718793d22c208d5717c46a8451f240151e2",
+      "subject": "Merge pull request #1535 from liuxie066/cindy/clever-feynman"
+    }
+  ],
+  "release_notes": [
+    {
+      "category": "Improvements",
+      "text": "退役确定性 `config_review` 周报文本及其飞书推送，保留原始数据产物与后置 AI 分析（#1533）。",
+      "commits": [
+        "d8f29249ef68fbe41ae05f8c09b26e4da9a8f06a",
+        "b1baf448753d591be67790ba4e5095814748dbf4",
+        "cf7b698a348973be22d7fe47924a0f14e0cfc756"
+      ]
+    },
+    {
+      "category": "Improvements",
+      "text": "记录 Mode B 平台边界与 Linux、macOS 双端轻沙箱目标架构；macOS Seatbelt 留待阶段二实施（#1534）。",
+      "commits": [
+        "be253a4c0ad2155d4f91e12cb5ca580aa6f5c7f5",
+        "aa5ae14c46a84b4ad8b61014adec72d8d577c61c"
+      ]
+    },
+    {
+      "category": "Improvements",
+      "text": "阶段一 Linux 分析改用轻沙箱：移除 `squashfs` 根镜像依赖，接入宿主机 Codex 兼容探针、纯标准库 `worker_entry.py`、`systemd` 薄沙箱及限定 `uid 999` 的 `nftables` 静态出站控制（#1535）。",
+      "commits": [
+        "5c3cbcbb8e0c299374f8d679fe61f40bcfaa9711",
+        "7e75b042a4536b8569b3321d60ee712fd88dcff4",
+        "d787e718793d22c208d5717c46a8451f240151e2"
+      ]
+    }
+  ],
+  "no_release_note": [],
+  "design_evidence": [
+    {
+      "commit": "d8f29249ef68fbe41ae05f8c09b26e4da9a8f06a",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1533"
+      ]
+    },
+    {
+      "commit": "b1baf448753d591be67790ba4e5095814748dbf4",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1533"
+      ]
+    },
+    {
+      "commit": "cf7b698a348973be22d7fe47924a0f14e0cfc756",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1533"
+      ]
+    },
+    {
+      "commit": "be253a4c0ad2155d4f91e12cb5ca580aa6f5c7f5",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1534"
+      ]
+    },
+    {
+      "commit": "aa5ae14c46a84b4ad8b61014adec72d8d577c61c",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1534"
+      ]
+    },
+    {
+      "commit": "5c3cbcbb8e0c299374f8d679fe61f40bcfaa9711",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1535"
+      ]
+    },
+    {
+      "commit": "7e75b042a4536b8569b3321d60ee712fd88dcff4",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1535"
+      ]
+    },
+    {
+      "commit": "d787e718793d22c208d5717c46a8451f240151e2",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1535"
+      ]
+    }
+  ]
+}
