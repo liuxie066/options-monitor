@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## 4.6.109 - 2026-12-21
+
+### Improvements
+- 退役确定性 `config_review` 周报文本及其飞书推送，保留原始数据产物与后置 AI 分析（#1533）。
+- 记录 Mode B 平台边界与 Linux、macOS 双端轻沙箱目标架构；macOS Seatbelt 留待阶段二实施（#1534）。
+- 阶段一 Linux 分析改用轻沙箱：移除 `squashfs` 根镜像依赖，接入宿主机 Codex 兼容探针、纯标准库 `worker_entry.py`、`systemd` 薄沙箱及限定 `uid 999` 的 `nftables` 静态出站控制（#1535）。
+
 ## 4.6.108 - 2026-12-20
 
 ### Bug Fixes
