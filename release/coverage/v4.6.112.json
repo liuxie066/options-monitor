@@ -1,0 +1,200 @@
+{
+  "schema_version": "release_delta_coverage.v2",
+  "target_version": "4.6.112",
+  "base": {
+    "tag": "v4.6.111",
+    "commit": "baf5ec8ed477dce03b0254d1b71dc3dd515c3955"
+  },
+  "reviewed_head": "eb8fa55615992160d6408536aa0f2675dd27e168",
+  "commits": [
+    {
+      "sha": "7707e388050ce8ce6a96f728f49d18b57055b54c",
+      "subject": "fix(code-health): repair ca37c97fc51b5a50"
+    },
+    {
+      "sha": "2ca567cd37a321c52e56bf2ae458200548b4336b",
+      "subject": "refactor(code-health): repair d60a2faaaea9c407"
+    },
+    {
+      "sha": "0c1a27c48d5f5d6c0b4fb11c73a0e2ae5e8d8c9e",
+      "subject": "refactor(code-health): repair e053904584d3deff"
+    },
+    {
+      "sha": "c2701c1d8d1878baa9785a79d6a1676a9281f924",
+      "subject": "fix(code-health): repair e5bf4d3b5772df18"
+    },
+    {
+      "sha": "a0a45902526d923ede7d5e43dafb7a10cb14277d",
+      "subject": "Merge remote-tracking branch 'origin/main' into HEAD"
+    },
+    {
+      "sha": "bab83a06fc4e80570b1ae08c1bb167962adba994",
+      "subject": "Merge pull request #1474 from liuxie066/codex/health-fix-d60a2faaaea9c407"
+    },
+    {
+      "sha": "404ba43656065204afacc3d470560c7224064b96",
+      "subject": "Merge remote-tracking branch 'origin/main' into HEAD"
+    },
+    {
+      "sha": "ebfe1e9a03d0d36d4ef245564bc2e5dcdf40e1c8",
+      "subject": "Merge pull request #1484 from liuxie066/codex/health-fix-ca37c97fc51b5a50"
+    },
+    {
+      "sha": "5d997f799007b1e8ae50056a2f5541a91504b154",
+      "subject": "Merge remote-tracking branch 'origin/main' into HEAD"
+    },
+    {
+      "sha": "9ae1943a555472760b11ded561332c0fbb24b6b3",
+      "subject": "Merge pull request #1471 from liuxie066/codex/health-fix-e053904584d3deff"
+    },
+    {
+      "sha": "931c07a46de5ba57a7d2710465972ec0b16edbee",
+      "subject": "Merge remote-tracking branch 'origin/main' into HEAD"
+    },
+    {
+      "sha": "00c91d28acee7c550f97be3c5944b0545cca921c",
+      "subject": "Merge pull request #1496 from liuxie066/codex/health-fix-e5bf4d3b5772df18"
+    },
+    {
+      "sha": "61773ad1261ce02fa027801bca7c2a11503ed476",
+      "subject": "feat(wheel): support independent per-symbol Call and Put policy overrides (#1548)"
+    },
+    {
+      "sha": "eb8fa55615992160d6408536aa0f2675dd27e168",
+      "subject": "Merge pull request #1550 from liuxie066/cindy/sincere-mendeleev"
+    }
+  ],
+  "release_notes": [
+    {
+      "category": "New Features",
+      "text": "港股和美股 Wheel 支持按标的分别覆盖 CSP 与 CC 筛选参数。未设置的字段继承市场配置，可查询生效值与来源，并从同轮快照查看候选筛选依据（#1550）。",
+      "commits": [
+        "61773ad1261ce02fa027801bca7c2a11503ed476",
+        "eb8fa55615992160d6408536aa0f2675dd27e168"
+      ]
+    },
+    {
+      "category": "Improvements",
+      "text": "拆分期权绩效现金分配中的完整性检查、现金分类与合约加权计算，保留原有分配口径（#1474）。",
+      "commits": [
+        "2ca567cd37a321c52e56bf2ae458200548b4336b",
+        "a0a45902526d923ede7d5e43dafb7a10cb14277d",
+        "bab83a06fc4e80570b1ae08c1bb167962adba994"
+      ]
+    },
+    {
+      "category": "Improvements",
+      "text": "分离同标的净交割收益排序的上下文校验与阈值解析，保留原有排序规则（#1471）。",
+      "commits": [
+        "0c1a27c48d5f5d6c0b4fb11c73a0e2ae5e8d8c9e",
+        "5d997f799007b1e8ae50056a2f5541a91504b154",
+        "9ae1943a555472760b11ded561332c0fbb24b6b3"
+      ]
+    },
+    {
+      "category": "Bug Fixes",
+      "text": "修复代码健康检查在修复代理无输出后仍启动后续交付的问题，保留已完成批次的回执（#1484）。",
+      "commits": [
+        "7707e388050ce8ce6a96f728f49d18b57055b54c",
+        "404ba43656065204afacc3d470560c7224064b96",
+        "ebfe1e9a03d0d36d4ef245564bc2e5dcdf40e1c8"
+      ]
+    },
+    {
+      "category": "Bug Fixes",
+      "text": "滚仓评估改用刷新后的正股价格判断原仓是否适用及新 Put 是否价外，排除正股价格不一致的报价（#1496）。",
+      "commits": [
+        "c2701c1d8d1878baa9785a79d6a1676a9281f924",
+        "931c07a46de5ba57a7d2710465972ec0b16edbee",
+        "00c91d28acee7c550f97be3c5944b0545cca921c"
+      ]
+    }
+  ],
+  "no_release_note": [],
+  "design_evidence": [
+    {
+      "commit": "7707e388050ce8ce6a96f728f49d18b57055b54c",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1484"
+      ]
+    },
+    {
+      "commit": "2ca567cd37a321c52e56bf2ae458200548b4336b",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1474"
+      ]
+    },
+    {
+      "commit": "0c1a27c48d5f5d6c0b4fb11c73a0e2ae5e8d8c9e",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1471"
+      ]
+    },
+    {
+      "commit": "c2701c1d8d1878baa9785a79d6a1676a9281f924",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1496"
+      ]
+    },
+    {
+      "commit": "a0a45902526d923ede7d5e43dafb7a10cb14277d",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1474"
+      ]
+    },
+    {
+      "commit": "bab83a06fc4e80570b1ae08c1bb167962adba994",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1474"
+      ]
+    },
+    {
+      "commit": "404ba43656065204afacc3d470560c7224064b96",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1484"
+      ]
+    },
+    {
+      "commit": "ebfe1e9a03d0d36d4ef245564bc2e5dcdf40e1c8",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1484"
+      ]
+    },
+    {
+      "commit": "5d997f799007b1e8ae50056a2f5541a91504b154",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1471"
+      ]
+    },
+    {
+      "commit": "9ae1943a555472760b11ded561332c0fbb24b6b3",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1471"
+      ]
+    },
+    {
+      "commit": "931c07a46de5ba57a7d2710465972ec0b16edbee",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1496"
+      ]
+    },
+    {
+      "commit": "00c91d28acee7c550f97be3c5944b0545cca921c",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1496"
+      ]
+    },
+    {
+      "commit": "61773ad1261ce02fa027801bca7c2a11503ed476",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1550"
+      ]
+    },
+    {
+      "commit": "eb8fa55615992160d6408536aa0f2675dd27e168",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1550"
+      ]
+    }
+  ]
+}
