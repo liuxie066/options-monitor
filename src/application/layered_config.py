@@ -277,7 +277,7 @@ def build_layered_runtime_config_from_user_config(
     _derive_trade_intake(cfg, accounts=accounts)
 
     try:
-        validate_config(deepcopy(cfg))
+        validate_config(deepcopy(cfg), market=normalized_market)
     except SystemExit as exc:
         raise AgentToolError(code="CONFIG_ERROR", message=str(exc)) from exc
 

@@ -1,4 +1,5 @@
 from __future__ import annotations
+from domain.domain.symbol_identity import canonical_symbol
 
 from concurrent.futures import CancelledError
 from copy import deepcopy
@@ -601,8 +602,8 @@ def finalize_wheel_capacity(
                 price = Decimal(0)
             if (
                 str(stock.get("account") or "").strip().lower() == account
-                and str(stock.get("symbol") or "").strip().upper()
-                == str(batch.get("symbol") or "").strip().upper()
+                and (canonical_symbol(stock.get("symbol")) or str(stock.get("symbol") or "").strip().upper())
+                == (canonical_symbol(batch.get("symbol")) or str(batch.get("symbol") or "").strip().upper())
                 and str(stock.get("broker") or "").strip()
                 and str(stock.get("currency") or "").strip()
                 and price.is_finite() and price > 0
@@ -631,7 +632,7 @@ def finalize_wheel_capacity(
         snapshot_batches.append(
             {
                 "account": account,
-                "symbol": str(batch.get("symbol") or "").upper(),
+                "symbol": (canonical_symbol(batch.get("symbol")) or str(batch.get("symbol") or "").strip().upper()),
                 "stock_lot_id": lot_id,
                 "wheel_branch_id": branch_id,
                 "direction": "call",
@@ -648,6 +649,7 @@ def finalize_wheel_capacity(
                 "reason_codes": sorted(set(batch.get("reason_codes") or []) | (
                     {"option_close_settlement_pending"} if pending_settlement else set()
                 )),
+                **{key: source_scope[key] for key in ("effective_policy", "policy_rejections") if key in source_scope},
                 **({"candidate_diagnostics": source_scope["candidate_diagnostics"]}
                    if "candidate_diagnostics" in source_scope else {}),
                 **({"required_data_coverage": source_scope["required_data_coverage"]}
@@ -662,12 +664,12 @@ def finalize_wheel_capacity(
             }
         )
     scopes: list[dict[str, Any]] = []
-    for symbol in sorted({str(row.get("symbol") or "").upper() for row in snapshot_batches}):
+    for symbol in sorted({(canonical_symbol(row.get("symbol")) or str(row.get("symbol") or "").strip().upper()) for row in snapshot_batches}):
         symbol_batches = [row for row in snapshot_batches if row["symbol"] == symbol]
         source_scopes = [
             row
             for row in wheel_scan.get("scope_results") or []
-            if isinstance(row, Mapping) and str(row.get("symbol") or "").upper() == symbol
+            if isinstance(row, Mapping) and (canonical_symbol(row.get("symbol")) or str(row.get("symbol") or "").strip().upper()) == symbol
         ]
         raw_count = sum(len(row.get("raw_candidates") or []) for row in symbol_batches
                         if row.get("candidate_status") == "completed")
@@ -882,7 +884,7 @@ def finalize_wheel_put_capacity(
         snapshot_batches.append(
             {
                 "account": account_value,
-                "symbol": str(branch.get("symbol") or "").upper(),
+                "symbol": (canonical_symbol(branch.get("symbol")) or str(branch.get("symbol") or "").strip().upper()),
                 "wheel_branch_id": branch_id,
                 "direction": "put",
                 "batch_generation_hash": branch.get("batch_generation_hash"),
@@ -894,6 +896,7 @@ def finalize_wheel_put_capacity(
                 "principal_anchor": branch.get("principal_anchor"),
                 "currency": branch.get("currency"),
                 "reason_codes": list(branch.get("reason_codes") or []),
+                **{key: scope[key] for key in ("effective_policy", "policy_rejections") if key in scope},
                 **({"candidate_diagnostics": scope["candidate_diagnostics"]}
                    if "candidate_diagnostics" in scope else {}),
                 **({"required_data_coverage": scope["required_data_coverage"]}
@@ -917,13 +920,13 @@ def finalize_wheel_put_capacity(
         )
     scope_results: list[dict[str, Any]] = []
     symbols = sorted(
-        {str(row.get("symbol") or "").strip().upper() for row in branch_scopes}
+        {(canonical_symbol(row.get("symbol")) or str(row.get("symbol") or "").strip().upper()) for row in branch_scopes}
     )
     for symbol in symbols:
         rows = [
             row
             for row in branch_scopes
-            if str(row.get("symbol") or "").strip().upper() == symbol
+            if (canonical_symbol(row.get("symbol")) or str(row.get("symbol") or "").strip().upper()) == symbol
         ]
         active_rows = [row for row in rows if not wheel_scope_is_normal_skip(row)]
         statuses = {str(row.get("status") or "") for row in (active_rows or rows)}
