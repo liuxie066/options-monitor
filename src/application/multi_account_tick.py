@@ -1179,7 +1179,8 @@ def _prepare_tick_notification_sources(
         ).resolve()
         portfolio = dict(request.base_cfg.get("portfolio") or {})
         portfolio["data_config"] = str(data_path)
-        briefs = _lazy("prepare_tick_briefs")(
+        prepare_tick_briefs = _lazy("prepare_tick_briefs")
+        briefs = prepare_tick_briefs(
             base=request.base, run_id=request.run_id, config={**request.base_cfg, "portfolio": portfolio},
             markets=request.markets_to_run or request.scheduler_markets,
             results=request.results, ran_pipeline_accounts=request.ran_pipeline_accounts,
@@ -1265,7 +1266,8 @@ def _run_notification_with_post_delivery_fallback_scoped(
             briefs = _prepare_tick_notification_sources(request, prepared_outcomes)
             _lazy("merge_scan_outcomes")(request.tick_metrics, briefs.scan_outcomes_by_account)
             stage = "prepare_notification"
-            preparation = _lazy("_prepare_daily_brief_notification")(request, brief_preparation=briefs)
+            _prepare_daily_brief_notification = _lazy("_prepare_daily_brief_notification")
+            preparation = _prepare_daily_brief_notification(request, brief_preparation=briefs)
             prepare_outcome = "ok"
             request.runlog.safe_event("daily_brief_prepare", "ok")
         except BaseException as exc:

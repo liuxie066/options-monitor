@@ -215,18 +215,26 @@ class _VerifiedProjection(NamedTuple):
     compressed_csv: bytes
     compressed_raw: bytes
     size: int
+    csv_compressed: bool = True
+    raw_compressed: bool = True
 
     @classmethod
     def pack(cls, csv: bytes, raw: bytes) -> _VerifiedProjection:
         # Account batches own their CSV while scanning. Keep only compact
         # projections between accounts, charging at least the full decoded size.
-        compressed_csv = zlib.compress(csv, level=1)
-        compressed_raw = zlib.compress(raw, level=1)
-        size = max(len(csv), len(compressed_csv)) + max(len(raw), len(compressed_raw))
-        return cls(compressed_csv, compressed_raw, size)
+        z_csv = zlib.compress(csv, level=1)
+        z_raw = zlib.compress(raw, level=1)
+        csv_compressed = len(z_csv) < len(csv)
+        raw_compressed = len(z_raw) < len(raw)
+        stored_csv = z_csv if csv_compressed else csv
+        stored_raw = z_raw if raw_compressed else raw
+        size = len(csv) + len(raw)
+        return cls(stored_csv, stored_raw, size, csv_compressed, raw_compressed)
 
     def unpack(self) -> tuple[bytes, bytes]:
-        return zlib.decompress(self.compressed_csv), zlib.decompress(self.compressed_raw)
+        csv = zlib.decompress(self.compressed_csv) if self.csv_compressed else self.compressed_csv
+        raw = zlib.decompress(self.compressed_raw) if self.raw_compressed else self.compressed_raw
+        return csv, raw
 
 
 class _VerifiedProjectionCache:
@@ -235,12 +243,16 @@ class _VerifiedProjectionCache:
         self._size = 0
         self._lock = Lock()
 
-    def get(self, digest: str) -> _VerifiedProjection | None:
+    def get_entry(self, digest: str) -> _VerifiedProjection | None:
         with self._lock:
             entry = self._entries.get(digest)
             if entry is not None:
                 self._entries.move_to_end(digest)
             return entry
+
+    def get(self, digest: str) -> tuple[bytes, bytes] | None:
+        entry = self.get_entry(digest)
+        return entry.unpack() if entry is not None else None
 
     def store(self, digest: str, csv_bytes: bytes, raw_bytes: bytes) -> None:
         if len(csv_bytes) + len(raw_bytes) > _MAX_VERIFIED_PROJECTION_BYTES:
@@ -269,7 +281,7 @@ _VERIFIED_PROJECTIONS: ContextVar[_VerifiedProjectionCache | None] = ContextVar(
 
 def _cached_projection(digest: str) -> _VerifiedProjection | None:
     scope = _VERIFIED_PROJECTIONS.get()
-    return scope.get(digest) if scope is not None else None
+    return scope.get_entry(digest) if scope is not None else None
 
 
 @contextmanager

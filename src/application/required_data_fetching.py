@@ -111,9 +111,13 @@ def execute_required_data_opend(*, base: Path, request: RequiredDataFetchRequest
     )
 
 
-def fetch_required_data_opend(*, base: Path, request: RequiredDataFetchRequest) -> tuple[Path, Path]:
-    from src.application.opend_symbol_outputs import save_outputs
+def save_outputs(*args, **kwargs):
+    from src.application.opend_symbol_outputs import save_outputs as write_outputs
 
+    return write_outputs(*args, **kwargs)
+
+
+def fetch_required_data_opend(*, base: Path, request: RequiredDataFetchRequest) -> tuple[Path, Path]:
     payload = execute_required_data_opend(base=base, request=request)
     return save_outputs(
         Path(base),

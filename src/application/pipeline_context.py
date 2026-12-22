@@ -77,9 +77,12 @@ def build_shared_option_positions_context(*args, **kwargs):
     return build_shared_context(*args, **kwargs)
 
 
-def _load_option_position_records(data_config: str) -> tuple[object, list[dict]]:
-    from src.application.ledger.api import list_position_lot_snapshots
+def list_position_lot_snapshots(repo):
+    from src.application.ledger.api import list_position_lot_snapshots as list_snapshots
+    return list_snapshots(repo)
 
+
+def _load_option_position_records(data_config: str) -> tuple[object, list[dict]]:
     repo = open_position_ledger(Path(data_config))
     return repo, list(list_position_lot_snapshots(repo))
 

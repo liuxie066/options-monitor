@@ -356,5 +356,7 @@ def test_packed_projection_eviction_counts_full_decoded_size(monkeypatch):
     cache.store("oversized", b"csv", b"d" * 2000)
     assert cache.get("oversized") is None
     assert cache.get("b") is None
-    assert cache.get("a").unpack() == (b"csv", b"a" * 900)
-    assert cache.get("c").unpack() == (b"csv", b"c" * 900)
+    assert cache.get_entry("a").unpack() == (b"csv", b"a" * 900)
+    assert cache.get_entry("c").unpack() == (b"csv", b"c" * 900)
+    assert cache.get("a") == (b"csv", b"a" * 900)
+    assert cache.get("c") == (b"csv", b"c" * 900)
