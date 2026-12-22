@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import subprocess
 import sys
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -102,3 +103,92 @@ def test_supervisor_terminates_child_on_keyboard_interrupt(monkeypatch) -> None:
     assert events[0][1]["args"] == (["--config", "config.us.json"],)
     assert "terminate" in events
     assert "kill" not in events
+
+
+def test_subprocess_supervisor_runs_without_resource_tracker_and_propagates_exit_code() -> None:
+    script = """
+import os, subprocess
+from src.application.trades import process_supervisor
+
+rc = process_supervisor.run_trade_intake_process(["--help"])
+assert rc == 0, rc
+out = subprocess.check_output(["ps", "-eo", "pid=,ppid=,args="], text=True)
+me = os.getpid()
+children = [
+    (int(parts[0]), parts[2])
+    for line in out.splitlines()
+    for parts in [line.strip().split(None, 2)]
+    if len(parts) == 3 and int(parts[1]) == me and "ps -eo" not in parts[2]
+]
+assert not children, children
+"""
+    completed = subprocess.run(
+        [sys.executable, "-B", "-c", script],
+        check=False,
+        timeout=15,
+    )
+    assert completed.returncode == 0, completed
+
+
+def test_subprocess_supervisor_forwards_sigterm_to_child(tmp_path) -> None:
+    pid_file = tmp_path / "child.pid"
+    script = f"""
+import signal, sys, time
+from pathlib import Path
+from src.application.trades import process_supervisor
+
+child_code = '''
+import os, signal, time
+from pathlib import Path
+Path({str(pid_file)!r}).write_text(str(os.getpid()))
+signal.signal(signal.SIGTERM, lambda *_: os._exit(0))
+time.sleep(30)
+'''
+process_supervisor._child_command = lambda _argv: [sys.executable, "-B", "-c", child_code]
+raise SystemExit(process_supervisor.run_trade_intake_process([]))
+"""
+    proc = subprocess.Popen([sys.executable, "-B", "-c", script])
+    try:
+        deadline = time.monotonic() + 5
+        while not pid_file.exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert pid_file.exists()
+        proc.terminate()
+        assert proc.wait(timeout=5) == 0
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+
+
+def test_subprocess_supervisor_escalates_sigkill_when_child_ignores_sigterm(tmp_path) -> None:
+    pid_file = tmp_path / "stubborn_child.pid"
+    script = f"""
+import signal, sys, time
+from pathlib import Path
+from src.application.trades import process_supervisor
+
+child_code = '''
+import os, signal, time
+from pathlib import Path
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+Path({str(pid_file)!r}).write_text(str(os.getpid()))
+time.sleep(30)
+'''
+process_supervisor._child_command = lambda _argv: [sys.executable, "-B", "-c", child_code]
+raise SystemExit(process_supervisor.run_trade_intake_process([]))
+"""
+    proc = subprocess.Popen([sys.executable, "-B", "-c", script])
+    try:
+        deadline = time.monotonic() + 5
+        while not pid_file.exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert pid_file.exists()
+        proc.terminate()
+        # 5s grace + kill should finish well within 10s
+        rc = proc.wait(timeout=10)
+        assert rc == 137  # 128 + SIGKILL(9)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()

@@ -461,6 +461,7 @@ def retire_required_data_snapshot_shadows(
             else:
                 summary["removed_files"] += 1
                 summary["removed_bytes"] += len(expected_bytes)
+        del loaded, expected_bytes
     return summary
 
 
@@ -1568,7 +1569,10 @@ def _load_bundle_scan_data(
             )
         ):
             raise SourceReceiptError("required-data legacy shadow mismatch")
-    return loaded["payload"]["provider_payload"], csv_bytes, "canonical_blob", validated_ref
+    # Cache hits contain only the exact JSON and CSV verified by the blob reader.
+    provider = (loaded["payload"]["provider_payload"] if "payload" in loaded
+                else json.loads(raw_bytes.decode("utf-8")))
+    return provider, csv_bytes, "canonical_blob", validated_ref
 
 
 def _validate_bundle_authority(

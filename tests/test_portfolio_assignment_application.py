@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import urllib.request
 from datetime import datetime, timezone
 from types import SimpleNamespace
 from urllib.parse import urlsplit
@@ -161,7 +162,7 @@ def test_valuation_evidence_client_posts_to_fixed_loopback_endpoint(monkeypatch)
         return _Response(_valuation_response(accounts=["lx", "sy"]))
 
     monkeypatch.delenv(application.SERVICE_URL_ENV, raising=False)
-    monkeypatch.setattr(application.urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
 
     result = application.read_portfolio_valuation_evidence(
         accounts=["lx", "sy"],
@@ -201,7 +202,7 @@ def test_valuation_evidence_client_rejects_non_loopback_url(monkeypatch):
 def test_valuation_evidence_disabled_never_opens_transport(monkeypatch):
     calls = []
     monkeypatch.setattr(
-        application.urllib.request,
+        urllib.request,
         "urlopen",
         lambda *_args, **_kwargs: calls.append(True),
     )

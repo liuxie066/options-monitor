@@ -1,21 +1,25 @@
 from __future__ import annotations
 
-import pandas as pd
-
 
 def pct(v, digits: int = 2) -> str:
+    import pandas as pd
+
     if pd.isna(v):
         return "-"
     return f"{float(v) * 100:.{digits}f}%"
 
 
 def num(v, digits: int = 2) -> str:
+    import pandas as pd
+
     if pd.isna(v):
         return "-"
     return f"{float(v):,.{digits}f}"
 
 
 def strike_text(v) -> str:
+    import pandas as pd
+
     if pd.isna(v):
         return "-"
     fv = float(v)
@@ -44,6 +48,7 @@ def attribution_pending_text(row) -> str:
 
 def native_option_currency(value=None, *, symbol=None, market=None) -> str:
     """Keep supplied native currency, otherwise use canonical symbol identity."""
+    import pandas as pd
     from domain.domain.option_position_identity import normalize_currency
     from domain.domain.symbol_identity import symbol_currency
     if not pd.isna(value) and str(value or "").strip().lower() not in {"", "nan", "none", "null"}:

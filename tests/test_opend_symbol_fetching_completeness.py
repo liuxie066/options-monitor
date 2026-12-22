@@ -730,3 +730,46 @@ def test_opening_mid_requires_a_valid_two_sided_quote() -> None:
     assert mod.calc_mid(1.0, 1.2, 9.9) == 1.1
     assert mod.calc_mid(None, None, 9.9) is None
     assert mod.calc_mid(1.2, 1.0, 1.1) is None
+
+
+@pytest.mark.parametrize("copies", [1, 2])
+def test_symbol_releases_raw_data_between_fetch_stages(monkeypatch, tmp_path, copies):
+    import weakref
+    import src.application.opend_symbol_fetching as mod
+
+    code = "US.NVDA260619P00100000"
+    _install_symbol_dependencies(monkeypatch, chain_bundle=_chain_bundle(rows=[], source_outcome="success_empty"))
+    references = {}
+    normalize = mod.normalize_option_observation
+
+    def fetch_chain(**kwargs):
+        bundle = _chain_bundle(rows=[_chain_row(code) for _ in range(copies)], source_outcome="success_rows")
+        references["chain"] = weakref.ref(bundle)
+        references["frame"] = bundle.frame
+        references["original"] = bundle.frame.copy()
+        return bundle
+
+    def fetch_snapshots(**kwargs):
+        assert references["chain"]() is None
+        assert kwargs["capture_provider_responses"] is False
+        result = MarketSnapshotFetchResult(
+            snap_map={code: {"code": code}}, errors=[],
+            requested_codes=frozenset([code]), returned_codes=frozenset([code]),
+            missing_codes=frozenset(), unexpected_codes=frozenset(), complete=True,
+            provider_responses=({"rows": [{"code": code, "extra": 42}]},),
+        )
+        references["snapshot"] = weakref.ref(result)
+        return result
+
+    def normalize_row(**kwargs):
+        assert references["snapshot"]() is None
+        assert kwargs["snapshot_row"]["code"] == code
+        return normalize(**kwargs)
+
+    monkeypatch.setattr(mod, "fetch_symbol_option_chain", fetch_chain)
+    monkeypatch.setattr(mod, "fetch_option_snapshots", fetch_snapshots)
+    monkeypatch.setattr(mod, "normalize_option_observation", normalize_row)
+    result = _fetch_symbol_request(tmp_path, option_types="put")
+    assert [row["contract_symbol"] for row in result["rows"]] == [code] * copies
+    assert result["meta"]["snapshot_complete"]
+    pd.testing.assert_frame_equal(references["frame"], references["original"])

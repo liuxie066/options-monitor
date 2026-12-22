@@ -47,6 +47,7 @@ from src.application.wheel.config import resolve_wheel_config
 from src.application.trades.backfill import payload_deal_id, run_history_backfill
 from src.application.trades.order_fee_sync import (
     fee_target_from_trusted_payload,
+    preload_fee_selection,
     recover_order_fee_targets,
     sync_order_fees,
 )
@@ -144,10 +145,11 @@ from src.application.trades.intake import (
 )
 from src.application.write_contract import attach_write_contract, write_control
 from src.infrastructure.io_utils import atomic_write_json, utc_now
-from src.infrastructure.futu_gateway import build_futu_gateway
+from src.infrastructure.futu_gateway import FutuGateway, build_futu_gateway
 
 
 TRADE_INTAKE_AUTH_REQUIRED_EXIT_CODE = 78
+_QUERY_IDLE_SECONDS = 60
 
 
 def _append_evidence_ref(value: Any, evidence_ref: str) -> Any:
@@ -1012,12 +1014,14 @@ def _coordinate_listener_sources(
         for thread in threads:
             thread.start()
         while completed < len(threads):
-            wait_timeout = 0.2
+            # Results wake the coordinator directly. Keep a finite wait on
+            # Windows so Ctrl+C can interrupt an otherwise idle queue.
+            wait_timeout = 0.2 if os.name == "nt" else None
             if shutdown_deadline is not None:
                 remaining = shutdown_deadline - time.monotonic()
                 if remaining <= 0:
                     break
-                wait_timeout = min(wait_timeout, remaining)
+                wait_timeout = remaining if wait_timeout is None else min(wait_timeout, remaining)
             try:
                 source_code = results.get(timeout=wait_timeout)
             except queue.Empty:
@@ -1552,6 +1556,11 @@ def main(argv: list[str] | None = None) -> int:
         )
         if lifecycle_receipt_dispatcher is not None:
             lifecycle_receipt_dispatcher.start()
+        lifecycle_dispatcher_wakeup_fn = (
+            getattr(lifecycle_receipt_dispatcher, "wakeup", None)
+            if lifecycle_receipt_dispatcher is not None
+            else None
+        )
         if len(sources) == 1:
             return _run_listener_source_loop(
                 source=sources[0],
@@ -1566,6 +1575,9 @@ def main(argv: list[str] | None = None) -> int:
                 process_lock=process_lock,
                 lifecycle_dispatcher_status_fn=(
                     lifecycle_dispatcher_status_fn
+                ),
+                lifecycle_dispatcher_wakeup_fn=(
+                    lifecycle_dispatcher_wakeup_fn
                 ),
             )
 
@@ -1585,6 +1597,9 @@ def main(argv: list[str] | None = None) -> int:
                 stop_event=stop_event,
                 lifecycle_dispatcher_status_fn=(
                     lifecycle_dispatcher_status_fn
+                ),
+                lifecycle_dispatcher_wakeup_fn=(
+                    lifecycle_dispatcher_wakeup_fn
                 ),
             ),
         )
@@ -2259,6 +2274,7 @@ def _run_listener_source_loop(
     lifecycle_dispatcher_status_fn: (
         Callable[[], dict[str, Any]] | None
     ) = None,
+    lifecycle_dispatcher_wakeup_fn: Callable[[], None] | None = None,
 ) -> int:
     state_path = source["state_path"]
     audit_path = source["audit_path"]
@@ -2493,6 +2509,8 @@ def _run_listener_source_loop(
                 source=intake_source,
             )
         if apply_changes:
+            if lifecycle_dispatcher_wakeup_fn is not None:
+                lifecycle_dispatcher_wakeup_fn()
             fee_target = _durable_fee_target(
                 payload=payload,
                 result=result,
@@ -2671,6 +2689,7 @@ def _run_listener_source_loop(
         raise
     restart_count = 0
     last_backfill_monotonic: float | None = None
+    last_history_activity: float | None = None
     last_heartbeat_monotonic: float | None = None
     last_inbox_retry_monotonic: float | None = None
     portfolio_refresh_cursor: str | None = None
@@ -2758,10 +2777,12 @@ def _run_listener_source_loop(
                                       or now_mono - last_fee_recovery_monotonic >= 60):
                     cursors = status_state.setdefault("fee_recovery_cursors", {})
                     try:
-                        for recovery_account in sorted(set(account_mapping.values())):
+                        recovery_accounts = sorted(set(account_mapping.values()))
+                        history = preload_fee_selection(repo) if len(recovery_accounts) > 1 else {}
+                        for recovery_account in recovery_accounts:
                             recovery = recover_order_fee_targets(
                                 repo, account=recovery_account, allowed_futu_account_ids=futu_account_ids,
-                                selection_after=cursors.get(recovery_account), max_orders=20,
+                                selection_after=cursors.get(recovery_account), max_orders=20, **history,
                             )
                             fee_targets = sorted(set(fee_targets) | set(recovery["targets"]))
                             cursors[recovery_account] = recovery["selection_cursor"]["after"]
@@ -2769,6 +2790,8 @@ def _run_listener_source_loop(
                                 key: recovery[key] for key in ("candidate_count", "issues")}
                     except Exception as exc:
                         status_state["last_fee_recovery_error"] = f"{type(exc).__name__}: {exc}"
+                    finally:
+                        history = {}
                     last_fee_recovery_monotonic = now_mono
                 if fee_targets:
                     fee_status, fee_receipts = _run_fee_sync_cycle(
@@ -2779,6 +2802,7 @@ def _run_listener_source_loop(
                         observed_at_ms=int(time.time() * 1000),
                         enqueued_times=fee_queue_times,
                     )
+                    last_history_activity = time.monotonic()
                     status_state["last_fee_sync"] = fee_status
                     for fee_receipt in fee_receipts:
                         append_trade_intake_audit(
@@ -2915,6 +2939,20 @@ def _run_listener_source_loop(
                         status_state[
                             "last_lifecycle_due_reconciliation"
                         ] = due_result
+                        local_reconciliation = due_result.get(
+                            "local_reconciliation"
+                        )
+                        if lifecycle_dispatcher_wakeup_fn is not None and (
+                            (
+                                isinstance(local_reconciliation, dict)
+                                and int(
+                                    local_reconciliation.get("case_count") or 0
+                                )
+                                > 0
+                            )
+                            or bool(due_result.get("provider_results"))
+                        ):
+                            lifecycle_dispatcher_wakeup_fn()
                         append_settlement_observation_failures(
                             audit_path,
                             source_id=str(source.get("id") or ""),
@@ -3044,6 +3082,7 @@ def _run_listener_source_loop(
                                 },
                             )
                         last_backfill_monotonic = time.monotonic()
+                        last_history_activity = last_backfill_monotonic
                         if result.get("ok"):
                             with order_hints_lock:
                                 for physical in successful_order_probes:
@@ -3052,8 +3091,22 @@ def _run_listener_source_loop(
                                         order_hints[physical].pop(order_id)
                                     if not order_hints.get(physical):
                                         order_hints.pop(physical, None)
+                        if (
+                            apply_changes
+                            and lifecycle_dispatcher_wakeup_fn is not None
+                            and int(result.get("applied_count") or 0) > 0
+                        ):
+                            lifecycle_dispatcher_wakeup_fn()
                         status_state.update(_update_status_from_backfill(status_state, result))
                         _write_listener_status(status_path, status_state, status="listening", stage="backfill_check", restart_count=restart_count)
+                # The history query worker is independent of the push listener.
+                # Keep it through a fee recovery interval, then release it on idle.
+                if last_history_activity is not None and now_mono - last_history_activity >= _QUERY_IDLE_SECONDS:
+                    history_client.close()
+                    last_history_activity = None
+                for gateway in (settlement_broker_gateway, settlement_quote_gateway):
+                    if isinstance(gateway, FutuGateway):
+                        gateway.release_idle_queries(idle_before=now_mono - _QUERY_IDLE_SECONDS)
                 if last_heartbeat_monotonic is None or now_mono - last_heartbeat_monotonic >= 60:
                     _refresh_lifecycle_delivery_status(
                         status_state,
@@ -3856,18 +3909,10 @@ def _run_fee_sync_cycle(
     unique_targets = sorted(set(targets))
     preloaded_kwargs: dict[str, Any] = {}
     if sync_fn is sync_order_fees and len(unique_targets) > 1:
-        candidate_repo = getattr(repo, "primary_repo", repo)
-        if (
-            callable(getattr(candidate_repo, "list_trade_events", None))
-            and callable(getattr(candidate_repo, "list_assigned_stock_events", None))
-        ):
-            try:
-                preloaded_kwargs = {
-                    "preloaded_trade_rows": list(candidate_repo.list_trade_events()),
-                    "preloaded_stock_rows": list(candidate_repo.list_assigned_stock_events()),
-                }
-            except Exception:
-                preloaded_kwargs = {}
+        try:
+            preloaded_kwargs = preload_fee_selection(repo)
+        except Exception:
+            preloaded_kwargs = {}
     for target in unique_targets:
         queued = (enqueued_times or {}).get(target)
         timing: dict[str, Any] = {

@@ -4,7 +4,15 @@ from domain.domain.symbol_identity import canonical_symbol
 from concurrent.futures import CancelledError
 from copy import deepcopy
 from decimal import Decimal
+import multiprocessing
+import multiprocessing.connection as _mp_connection
+import os
 from pathlib import Path
+import pickle
+import socket
+import subprocess
+import sys
+import tempfile
 from typing import Any, Mapping
 
 from domain.domain.trade_contract_identity import contract_share_quantity
@@ -104,19 +112,86 @@ def _attribution_capacity_worker(connection: Any, config: dict[str, Any], accoun
         connection.close()
 
 
+_ORIGINAL_ATTRIBUTION_WORKER = _attribution_capacity_worker
+_ORIGINAL_MP_GET_CONTEXT = multiprocessing.get_context
+_REPO_ROOT = str(Path(__file__).resolve().parents[3])
+
+
+def _attribution_worker_subprocess_env() -> dict[str, str]:
+    from src.infrastructure.fetch_control import SUPERVISED_SUBPROCESS_PARENT_ENV
+
+    env = dict(os.environ)
+    env[SUPERVISED_SUBPROCESS_PARENT_ENV] = str(os.getpid())
+    existing = env.get("PYTHONPATH") or ""
+    entries = [part for part in existing.split(os.pathsep) if part]
+    if _REPO_ROOT not in entries:
+        env["PYTHONPATH"] = os.pathsep.join([_REPO_ROOT, *entries]) if entries else _REPO_ROOT
+    return env
+
+
+def _run_subprocess_attribution_worker(conn_fd: int, request_fd: int) -> None:
+    import time
+
+    conn = _mp_connection.Connection(conn_fd)
+    try:
+        with os.fdopen(request_fd, "rb") as request_file:
+            request_file.seek(0)
+            config, account, runtime_root, ordinary_history_start_ms, remaining_sec = pickle.load(request_file)
+        deadline = time.monotonic() + max(0.0, float(remaining_sec))
+        _attribution_capacity_worker(
+            conn, config, account, Path(runtime_root), ordinary_history_start_ms, deadline,
+        )
+    except EOFError:
+        conn.close()
+
+
+class _SubprocessAttributionProcess:
+    def __init__(self, popen: subprocess.Popen[bytes]) -> None:
+        self._popen = popen
+        self.pid = popen.pid
+
+    def is_alive(self) -> bool:
+        return self._popen.poll() is None
+
+    def terminate(self) -> None:
+        try:
+            self._popen.terminate()
+        except ProcessLookupError:
+            pass
+
+    def kill(self) -> None:
+        try:
+            self._popen.kill()
+        except ProcessLookupError:
+            pass
+
+    def join(self, timeout: float | None = None) -> None:
+        try:
+            self._popen.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            pass
+
+    def close(self) -> None:
+        pass
+
+
 def observe_trade_attribution_capacity(*, config: dict[str, Any], account: str, runtime_root: Path,
                                        stop_event: Any = None, ordinary_history_start_ms: int | None = None) -> dict[str, Any]:
     """One physical-account observation, with a cancellable ten-second I/O budget."""
-    import multiprocessing
     import time
 
     if stop_event is not None and stop_event.is_set():
         return {"error": "cancelled"}
-    context = multiprocessing.get_context("spawn")
-    receiver, sender = context.Pipe(duplex=False)
     deadline = time.monotonic() + 10
-    args = (sender, config, account, Path(runtime_root).resolve(), ordinary_history_start_ms, deadline)
-    process = context.Process(target=_attribution_capacity_worker, args=args, daemon=True)
+    use_subprocess = (
+        _attribution_capacity_worker is _ORIGINAL_ATTRIBUTION_WORKER
+        and multiprocessing.get_context is _ORIGINAL_MP_GET_CONTEXT
+        and os.name == "posix"
+    )
+    resolved_root = Path(runtime_root).resolve()
+    sender: Any = None
+    receiver: Any = None
+    process: Any = None
     base_result = None
 
     def finish(result: dict[str, Any]) -> dict[str, Any]:
@@ -129,8 +204,58 @@ def observe_trade_attribution_capacity(*, config: dict[str, Any], account: str, 
                       if base_result is not None else {"error": error})
 
     try:
-        process.start()
-        sender.close()
+        if use_subprocess:
+            request_file = tempfile.TemporaryFile()
+            parent_sock: socket.socket | None = None
+            child_sock: socket.socket | None = None
+            try:
+                pickle.dump(
+                    (
+                        config,
+                        account,
+                        str(resolved_root),
+                        ordinary_history_start_ms,
+                        max(0.0, deadline - time.monotonic()),
+                    ),
+                    request_file,
+                )
+                request_file.flush()
+                request_file.seek(0)
+                request_fd = request_file.fileno()
+                parent_sock, child_sock = socket.socketpair()
+                child_fd = child_sock.fileno()
+                flags = ["-BS"] if sys.flags.no_site else ["-B"]
+                popen = subprocess.Popen(
+                    [
+                        sys.executable,
+                        *flags,
+                        "-m",
+                        "src.application.wheel.capacity",
+                        "--attribution-worker",
+                        str(child_fd),
+                        str(request_fd),
+                    ],
+                    pass_fds=(child_fd, request_fd),
+                    env=_attribution_worker_subprocess_env(),
+                )
+            except BaseException:
+                if parent_sock is not None:
+                    parent_sock.close()
+                if child_sock is not None:
+                    child_sock.close()
+                request_file.close()
+                raise
+            child_sock.close()
+            request_file.close()
+            receiver = _mp_connection.Connection(parent_sock.detach())
+            process = _SubprocessAttributionProcess(popen)
+        else:
+            context = multiprocessing.get_context("spawn")
+            receiver, sender = context.Pipe(duplex=False)
+            args = (sender, config, account, resolved_root, ordinary_history_start_ms, deadline)
+            process = context.Process(target=_attribution_capacity_worker, args=args, daemon=True)
+            process.start()
+            sender.close()
         while time.monotonic() < deadline:
             if stop_event is not None and stop_event.is_set():
                 return {"error": "cancelled"}
@@ -159,18 +284,21 @@ def observe_trade_attribution_capacity(*, config: dict[str, Any], account: str, 
     except (EOFError, OSError):
         return unavailable("provider_unavailable")
     finally:
-        sender.close()
-        receiver.close()
-        if process.pid is not None:
-            if process.is_alive():
-                process.terminate()
-            process.join(timeout=0.5)
-            if process.is_alive():
-                process.kill()
+        if sender is not None:
+            sender.close()
+        if receiver is not None:
+            receiver.close()
+        if process is not None:
+            if process.pid is not None:
+                if process.is_alive():
+                    process.terminate()
                 process.join(timeout=0.5)
-            if process.is_alive():
-                raise RuntimeError("attribution worker cleanup failed")
-        process.close()
+                if process.is_alive():
+                    process.kill()
+                    process.join(timeout=0.5)
+                if process.is_alive():
+                    raise RuntimeError("attribution worker cleanup failed")
+            process.close()
 
 
 def _load_frozen_wheel_capacity_context(
@@ -1072,3 +1200,10 @@ def __getattr__(name: str):
 
 def __dir__() -> list[str]:
     return sorted(set(globals()).union(("trade_attribution_capacity_check",)))
+
+
+if __name__ == "__main__":
+    if sys.argv[1:2] == ["--attribution-worker"] and len(sys.argv) == 4:
+        _run_subprocess_attribution_worker(int(sys.argv[2]), int(sys.argv[3]))
+        raise SystemExit(0)
+    raise SystemExit("usage: capacity --attribution-worker <conn_fd> <request_fd>")

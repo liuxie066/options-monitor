@@ -25,7 +25,6 @@ from pathlib import Path
 import sys
 from time import monotonic, sleep
 from typing import Any, Callable, Mapping
-from urllib import request as urllib_request
 from zoneinfo import ZoneInfo
 
 from domain.domain.fx_quote_policy import CALENDAR_EVIDENCE, quote_quality, quote_session_start
@@ -114,6 +113,8 @@ def _warn(log: Callable[[str], None] | None, message: str) -> None:
 
 
 def _http_get(url: str, *, headers: dict[str, str] | None = None, timeout_sec: float = 8.0) -> str:
+    from urllib import request as urllib_request
+
     merged = {
         "User-Agent": "Mozilla/5.0 (compatible; options-monitor/1.0)",
         **(headers or {}),

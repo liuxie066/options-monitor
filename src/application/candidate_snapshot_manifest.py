@@ -35,7 +35,7 @@ from src.application.opening_candidate_snapshot import (
     OPENING_CANDIDATE_SNAPSHOT_FILE,
     OPENING_CANDIDATE_SNAPSHOT_SCHEMA,
     OpeningCandidateSnapshotError,
-    load_opening_candidate_snapshot,
+    load_opening_candidate_snapshot_with_digest,
     validate_opening_candidate_snapshot,
 )
 from src.application.wheel.candidate_snapshot import (
@@ -47,6 +47,7 @@ from src.application.wheel.candidate_snapshot import (
     load_wheel_candidate_snapshot,
     validate_wheel_candidate_snapshot,
 )
+from src.application.config_primitives import file_sha256
 from src.application.source_receipts import sha256_bytes
 from src.application.futu_quote_routing import runtime_config_market
 from src.application.strategy_scan_status import (
@@ -173,6 +174,7 @@ def _snapshot_strategy_scopes(
     owner: str,
     index_items: list[Mapping[str, Any]],
     require_wheel_direction: bool = False,
+    opening_selection: list[dict[str, Any]] | None = None,
 ) -> list[dict[str, str]]:
     expected_items = [
         dict(row)
@@ -224,7 +226,8 @@ def _snapshot_strategy_scopes(
         key: 0 for key in expected_by_key
     }
     if owner == "opening":
-        selected_rows = ranked_opening_candidates(snapshot, copy_facts=False)
+        selected_rows = (opening_selection if opening_selection is not None
+                         else ranked_opening_candidates(snapshot, copy_facts=False))
     elif owner == "wheel":
         selected_rows = [
             {
@@ -328,21 +331,23 @@ def _load_owner_snapshot(
     run_id: str,
     account: str,
     owner: str,
-) -> dict[str, Any]:
+    for_manifest: bool = False,
+) -> tuple[dict[str, Any], str | None]:
     try:
         if owner == "opening":
-            return load_opening_candidate_snapshot(
+            return load_opening_candidate_snapshot_with_digest(
                 base=base,
                 run_id=run_id,
                 account=account,
                 require_current_contract=True,
+                for_manifest=for_manifest,
             )
         if owner == "sp_lc":
-            return load_combo_yield_candidate_snapshot(base=base, run_id=run_id, account=account)
+            return load_combo_yield_candidate_snapshot(base=base, run_id=run_id, account=account), None
         if owner == "cc_lp":
-            return load_cc_lp_candidate_snapshot(base=base, run_id=run_id, account=account)
+            return load_cc_lp_candidate_snapshot(base=base, run_id=run_id, account=account), None
         if owner == "wheel":
-            return load_wheel_candidate_snapshot(base=base, run_id=run_id, account=account)
+            return load_wheel_candidate_snapshot(base=base, run_id=run_id, account=account), None
     except (
         OpeningCandidateSnapshotError,
         ComboYieldCandidateSnapshotError,
@@ -449,11 +454,12 @@ def publish_candidate_snapshot_manifest(
     )
     owner_entries: list[dict[str, Any]] = []
     for owner in expected_owners:
-        snapshot = _load_owner_snapshot(
+        snapshot, file_digest = _load_owner_snapshot(
             base=Path(base),
             run_id=run_id_norm,
             account=account_norm,
             owner=owner,
+            for_manifest=True,
         )
         if not is_current_candidate_owner_schema(owner, snapshot.get("schema_version")):
             raise CandidateSnapshotManifestError(
@@ -480,6 +486,7 @@ def publish_candidate_snapshot_manifest(
             owner=owner,
             index_items=list(index.get("items") or []),
             require_wheel_direction=True,
+            opening_selection=snapshot["selected_scopes"] if owner == "opening" else None,
         )
         relpath = f"state/{_OWNER_FILES_CURRENT[owner]}"
         snapshot_path = account_dir / relpath
@@ -492,13 +499,14 @@ def publish_candidate_snapshot_manifest(
                 "candidate_owner": owner,
                 "schema_version": snapshot["schema_version"],
                 "relpath": relpath,
-                "sha256": sha256_bytes(snapshot_path.read_bytes()),
+                "sha256": file_digest or file_sha256(snapshot_path),
                 "content_sha256": snapshot["content_sha256"],
                 "opening_status": snapshot["opening_status"],
                 "covered_scopes": covered_scopes,
                 **mode_fields,
             }
         )
+        del snapshot
     payload: dict[str, Any] = {
         "schema_version": CANDIDATE_SNAPSHOT_MANIFEST_V4_SCHEMA,
         "run_id": run_id_norm,
@@ -680,9 +688,9 @@ def _validate_source_status_bytes(row: Mapping[str, Any], encoded: bytes) -> Non
         )
 
 def _validate_owner_binding(snapshot: Mapping[str, Any], entry: Mapping[str, Any],
-                            manifest: Mapping[str, Any], index: Mapping[str, Any], encoded: bytes) -> None:
+                            manifest: Mapping[str, Any], index: Mapping[str, Any], file_digest: str) -> None:
     owner = str(entry["candidate_owner"])
-    if sha256_bytes(encoded) != entry["sha256"]:
+    if file_digest != entry["sha256"]:
         raise CandidateSnapshotManifestError(f"candidate owner snapshot hash mismatch: {owner}")
     if snapshot.get("schema_version") != entry.get("schema_version"):
         if owner == "wheel":
@@ -830,7 +838,7 @@ def validate_candidate_snapshot_bundle_bytes(
             name = dependency.get("relpath")
             if name and (name not in dependencies or sha256_bytes(dependencies[name]) != dependency["sha256"]):
                 raise CandidateSnapshotManifestError("candidate dependency binding mismatch")
-        _validate_owner_binding(snapshot, entry, manifest, index, files[entry["relpath"]])
+        _validate_owner_binding(snapshot, entry, manifest, index, sha256_bytes(files[entry["relpath"]]))
         owners[owner] = snapshot
     check()
     # Keep original JSON identity; legacy adaptation is for typed business reads.
@@ -920,14 +928,13 @@ def load_candidate_snapshot_bundle(
             raise CandidateSnapshotManifestError(
                 f"candidate owner snapshot is unavailable: {owner}"
             )
-        snapshot_encoded = snapshot_path.read_bytes()
-        snapshot = _load_owner_snapshot(
+        snapshot, file_digest = _load_owner_snapshot(
             base=Path(base),
             run_id=run_id_norm,
             account=account_norm,
             owner=owner,
         )
-        _validate_owner_binding(snapshot, entry, manifest, index, snapshot_encoded)
+        _validate_owner_binding(snapshot, entry, manifest, index, file_digest or file_sha256(snapshot_path))
         owners[owner] = snapshot
     if sorted(owners) != manifest["expected_owners"]:
         raise CandidateSnapshotManifestError("candidate owner bundle is incomplete")

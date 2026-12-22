@@ -15,10 +15,10 @@ import time
 import uuid
 from pathlib import Path
 from datetime import datetime, timezone
-from typing import Any, Callable
+from typing import TYPE_CHECKING, Any, Callable
 
-import pandas as pd
-from pandas.errors import EmptyDataError
+if TYPE_CHECKING:
+    import pandas as pd
 
 
 def ensure_dir(path: str | Path) -> Path:
@@ -120,6 +120,9 @@ def safe_read_csv(path: Path) -> pd.DataFrame:
 
     Treat header-only / empty / invalid CSV as empty DataFrame.
     """
+    import pandas as pd
+    from pandas.errors import EmptyDataError
+
     try:
         if not path.exists() or path.stat().st_size <= 0:
             return pd.DataFrame()

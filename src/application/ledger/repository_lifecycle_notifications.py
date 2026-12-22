@@ -639,6 +639,34 @@ class LifecycleNotificationRepositoryMixin:
             ).fetchall()
         return [_notification_outbox_row(row) for row in rows]
 
+    def has_actionable_trade_lifecycle_notification_work(
+        self,
+        *,
+        conn: sqlite3.Connection | None = None,
+    ) -> bool:
+        """Return True if any non-terminal batch or unbound intent could become due."""
+        with self._optional_conn(conn) as active_conn:
+            row = active_conn.execute(
+                """
+                SELECT 1
+                FROM trade_lifecycle_notification_delivery_batches
+                WHERE status IN ('pending', 'claimed', 'send_started', 'explicit_failed', 'partial')
+                LIMIT 1
+                """
+            ).fetchone()
+            if row is not None:
+                return True
+            row = active_conn.execute(
+                """
+                SELECT 1
+                FROM trade_lifecycle_notification_outbox
+                WHERE (delivery_batch_id IS NULL OR TRIM(delivery_batch_id) = '')
+                  AND status IN ('pending', 'explicit_failed')
+                LIMIT 1
+                """
+            ).fetchone()
+            return row is not None
+
     def compare_and_set_trade_lifecycle_notification_batch(
         self,
         *,

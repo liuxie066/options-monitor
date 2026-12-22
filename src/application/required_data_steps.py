@@ -269,7 +269,6 @@ def ensure_required_data(
                 base=base,
                 request=requests[0],
             )
-            payloads = [merged_payload]
         else:
             payloads = []
             for request in requests:
@@ -285,6 +284,7 @@ def ensure_required_data(
                         )
                     )
                 payloads.append(payload)
+                del payload
             if fetch_plan is not None and len(payloads) > 1:
                 if len(payloads) != len(fetch_plan.merged_specs):
                     raise RuntimeError(
@@ -319,6 +319,7 @@ def ensure_required_data(
                     merged_payload=merged_payload,
                     payloads=payloads,
                 )
+            del payloads
         _write_fetch_plan_debug(
             symbol=sym,
             required_data_dir=required_data_dir,

@@ -43,9 +43,8 @@ from src.application.config_sections import (
     resolve_templates_config,
     resolve_watchlist_config,
 )
-from src.application.ledger.api import position_lot_risk_view
 from src.application.position_advice_inputs import advice_position_key, position_economics_sha256
-from src.application.pipeline_watchlist import (
+from src.application.watchlist_runtime_config import (
     resolve_watchlist_item_runtime_config,
 )
 from src.infrastructure.io_utils import atomic_write_json
@@ -62,6 +61,13 @@ from functools import partial
 
 
 _required_text = partial(required_text, error=lambda m: CloseAdviceRequiredDataPlanError(m))
+
+
+def position_lot_risk_view(record: dict[str, Any], *, as_of_date: date | None = None):
+    # Opening prefetch also imports this planner, without reading position lots.
+    from src.application.ledger.api import position_lot_risk_view as project_lot
+
+    return project_lot(record, as_of_date=as_of_date)
 
 
 CLOSE_ADVICE_REQUIRED_DATA_PLAN_SCHEMA = "close_advice_required_data_plan.v2"

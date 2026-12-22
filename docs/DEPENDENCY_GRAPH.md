@@ -12,8 +12,8 @@ Limitations: this captures Python import edges only. It does not see dynamic imp
 
 ## Summary
 
-- Python files scanned: 1668 (`src`: 667, `domain`: 115, `scripts`: 37, `tests`: 849)
-- Internal import edges: 15041 total, 4929 production/script edges excluding tests
+- Python files scanned: 1675 (`src`: 669, `domain`: 116, `scripts`: 40, `tests`: 850)
+- Internal import edges: 15138 total, 4976 production/script edges excluding tests
 - Parse errors: 0
 - Boundary guard status: **PASS**
 - Production module cycles: 0
@@ -31,9 +31,9 @@ flowchart LR
   domain_services["domain.services"]
   domain["domain.domain"]
   storage["domain.storage"]
-  application -->|927| domain
-  application -->|4| domain_services
-  application -->|244| infrastructure
+  application -->|930| domain
+  application -->|3| domain_services
+  application -->|249| infrastructure
   application -->|67| storage
   domain_services -->|6| domain
   domain_services -->|2| storage
@@ -42,19 +42,20 @@ flowchart LR
   interfaces -->|250| application
   interfaces -->|5| domain
   interfaces -->|6| infrastructure
-  scripts -->|99| application
+  scripts -->|129| application
   scripts -->|5| domain
-  scripts -->|11| infrastructure
-  scripts -->|2| interfaces
+  scripts -->|13| infrastructure
+  scripts -->|4| interfaces
+  scripts -->|2| storage
   scripts -->|2| tests
   src -->|1| application
   storage -->|1| domain
-  tests -->|7455| application
-  tests -->|1001| domain
+  tests -->|7498| application
+  tests -->|1004| domain
   tests -->|2| domain_services
-  tests -->|537| infrastructure
+  tests -->|538| infrastructure
   tests -->|569| interfaces
-  tests -->|105| scripts
+  tests -->|108| scripts
   tests -->|79| storage
 ```
 
@@ -62,22 +63,23 @@ flowchart LR
 
 | from | to | imports |
 |---|---|---|
-| application | domain | 927 |
+| application | domain | 930 |
 | interfaces | application | 250 |
-| application | infrastructure | 244 |
-| scripts | application | 99 |
+| application | infrastructure | 249 |
+| scripts | application | 129 |
 | application | storage | 67 |
 | infrastructure | application | 48 |
-| scripts | infrastructure | 11 |
+| scripts | infrastructure | 13 |
 | infrastructure | domain | 9 |
 | interfaces | infrastructure | 6 |
 | domain_services | domain | 6 |
 | interfaces | domain | 5 |
 | scripts | domain | 5 |
-| application | domain_services | 4 |
+| scripts | interfaces | 4 |
+| application | domain_services | 3 |
 | domain_services | storage | 2 |
-| scripts | interfaces | 2 |
 | scripts | tests | 2 |
+| scripts | storage | 2 |
 | src | application | 1 |
 | storage | domain | 1 |
 
@@ -85,11 +87,11 @@ flowchart LR
 
 | from | to | imports |
 |---|---|---|
-| tests | application | 7455 |
-| tests | domain | 1001 |
+| tests | application | 7498 |
+| tests | domain | 1004 |
 | tests | interfaces | 569 |
-| tests | infrastructure | 537 |
-| tests | scripts | 105 |
+| tests | infrastructure | 538 |
+| tests | scripts | 108 |
 | tests | storage | 79 |
 | tests | domain_services | 2 |
 
@@ -99,41 +101,42 @@ The full compressed Mermaid graph is in [`docs/dependency_graph.mmd`](dependency
 
 | from | to | imports |
 |---|---|---|
-| src.application | domain.domain | 476 |
+| src.application | domain.domain | 478 |
 | src.interfaces | src.application | 203 |
-| src.application.ledger | domain.domain | 198 |
-| src.application | src.infrastructure | 181 |
+| src.application.ledger | domain.domain | 199 |
+| src.application | src.infrastructure | 186 |
+| scripts | src.application | 102 |
 | src.application.ledger | domain.domain.ledger | 82 |
-| scripts | src.application | 80 |
 | src.application.trades | domain.domain | 73 |
+| src.application | src.application.ledger | 58 |
 | src.application.trades | src.application | 56 |
-| src.application | src.application.ledger | 55 |
 | src.application | domain.storage | 52 |
 | src.infrastructure | src.application | 47 |
 | src.application | domain.domain.ledger | 39 |
 | src.application.research | src.application | 37 |
 | src.application.inbound | src.application | 34 |
-| domain.domain | domain.domain.ledger | 33 |
+| domain.domain | domain.domain.ledger | 34 |
+| src.application.multi_tick | src.application | 32 |
+| src.application.positions | src.application | 32 |
 | src.application.trades | src.application.ledger | 32 |
 | src.application.ledger | src.application | 31 |
-| src.application.positions | src.application | 31 |
-| src.application.multi_tick | src.application | 28 |
 | domain.domain.ledger | domain.domain | 27 |
 | src.application | domain.domain.engine | 24 |
 | src.application | src.application.settings | 22 |
 | src.application | src.application.trades | 21 |
 | src.application.ledger | src.infrastructure | 20 |
-| src.application | src.application.multi_tick | 17 |
 | src.application.trades | src.infrastructure | 17 |
 | src.interfaces | src.application.trades | 17 |
+| src.application | src.application.multi_tick | 16 |
 | src.application.setup | src.application | 16 |
 | src.application | src.application.positions | 13 |
 | src.application.multi_tick | src.infrastructure | 13 |
+| scripts | src.infrastructure | 13 |
 | src.application.positions | domain.domain | 12 |
 | src.interfaces | src.application.research | 12 |
-| scripts | src.infrastructure | 11 |
 | src.application.positions | domain.storage | 10 |
 | scripts | src.application.ledger | 10 |
+| scripts | src.application.trades | 10 |
 | src.infrastructure | domain.domain | 9 |
 | src.application.positions | domain.domain.ledger | 8 |
 | src.application.trades | domain.domain.ledger | 8 |
@@ -146,19 +149,18 @@ The full compressed Mermaid graph is in [`docs/dependency_graph.mmd`](dependency
 | src.interfaces | src.infrastructure | 6 |
 | src.interfaces | src.application.ledger | 6 |
 | domain.services | domain.domain | 6 |
-| scripts | src.application.trades | 6 |
+| scripts | src.application.multi_tick | 6 |
 | src.application | src.application.research | 5 |
 | src.application.inbound | src.infrastructure | 4 |
 | src.application.ledger | src.application.trades | 4 |
 | src.application.settings | src.application | 4 |
 | src.interfaces | domain.domain | 4 |
+| scripts | src.interfaces | 4 |
 | src.application | domain.services | 3 |
 | src.application.research | src.application.ledger | 3 |
 | src.application.trades | src.application.positions | 3 |
 | src.interfaces | src.application.positions | 3 |
 | scripts | domain.domain | 3 |
-| src.application.ledger | src.application.settings | 2 |
-| src.application.multi_tick | domain.storage | 2 |
 
 ## Boundary Checks
 
@@ -187,19 +189,19 @@ Package-level cycles are expected to be noisier because many flat `src.applicati
 |---|---|
 | src.application.agent_tool_contracts | 151 |
 | domain.domain.symbol_identity | 117 |
-| src.application.ledger.api | 107 |
+| src.application.ledger.api | 110 |
 | src.application.payload_helpers | 97 |
 | domain.domain.trade_contract_identity | 88 |
-| src.application.account_config | 82 |
+| src.application.account_config | 85 |
 | domain.domain.option_position_identity | 79 |
 | src.application.agent_tool_config | 74 |
 | src.infrastructure.io_utils | 61 |
 | domain.domain.decision_state_fingerprint | 61 |
 | src.application.runtime_paths | 58 |
-| domain.domain.ledger.position_fields | 55 |
+| domain.domain.ledger.position_fields | 56 |
 | src.application.plugin_runtime | 54 |
 | domain.domain.trade_execution | 51 |
-| src.infrastructure.futu_gateway | 43 |
+| src.infrastructure.futu_gateway | 44 |
 
 ### Highest Fan-Out Production Modules
 
@@ -207,17 +209,17 @@ Package-level cycles are expected to be noisier because many flat `src.applicati
 |---|---|
 | src.application.ledger.api | 58 |
 | src.application.trades.auto_intake | 49 |
-| src.application.multi_tick.required_data_prefetch | 42 |
+| src.application.multi_tick.required_data_prefetch | 43 |
 | src.application.ledger.trade_attribution | 41 |
-| src.application.multi_account_tick | 40 |
 | src.application.agent_tools.runtime_status_impl | 38 |
 | src.infrastructure.futu_gateway | 37 |
 | src.application.daily_decision_brief_service | 36 |
+| scripts.benchmark_opening_chain_warmup | 35 |
 | src.application.channels.wechat_clawbot.inbound | 34 |
 | src.application.ledger.queries | 33 |
-| src.application.pipeline_watchlist | 33 |
 | src.application.performance.evaluation_service | 32 |
 | src.application.short_put_roll | 32 |
+| src.application.multi_account_tick | 31 |
 | src.application.tick_notification_flow | 31 |
 | src.interfaces.cli.option_positions | 31 |
 

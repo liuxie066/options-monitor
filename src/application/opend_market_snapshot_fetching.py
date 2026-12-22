@@ -7,8 +7,6 @@ from pathlib import Path
 import time
 from typing import Any, Callable, Mapping
 
-from domain.domain.performance.strategy_evaluation import trading_calendar_dates
-
 from src.application.opening_quote_evidence import (
     OpeningUnderlierObservation,
     normalize_underlier_observation,
@@ -150,6 +148,13 @@ class MarketSnapshotFetchResult:
         return len(self.unexpected_codes)
 
 
+def trading_calendar_dates(receipt: Any, *, start: date, end: date, allow_empty: bool = False) -> list[str]:
+    # Live option quotes don't need the closed-market performance module.
+    from domain.domain.performance.strategy_evaluation import trading_calendar_dates as resolve_dates
+
+    return resolve_dates(receipt, start=start, end=end, allow_empty=allow_empty)
+
+
 def _capture_snapshot_provider_response(result, receipts, provider_responses):
     response = {"batch_receipt_index": len(receipts) - 1, "rows": None, "capture_error": None}
     provider_responses.append(response)
@@ -190,7 +195,8 @@ def _record_snapshot_call(
             result = gateway.get_snapshot(codes, **controls)
         receipt["received_at_utc"] = datetime.now(timezone.utc).isoformat()
         receipt["status"] = "empty" if result is None or result.empty else "received"
-        _capture_snapshot_provider_response(result, receipts, provider_responses)
+        if provider_responses is not None:
+            _capture_snapshot_provider_response(result, receipts, provider_responses)
         return result
     except BaseException as exc:
         receipt["error_code"] = type(exc).__name__
@@ -791,8 +797,9 @@ def fetch_option_snapshots(
     cancelled: Callable[[], bool] | None = None,
     snapshot_cache: dict[str, Any] | None = None,
     diagnostics: dict[str, Any] | None = None,
+    capture_provider_responses: bool = True,
 ) -> MarketSnapshotFetchResult:
-    """Keep batch receipts, including partial_result on propagated failures or cancellation."""
+    """Always keep batch receipts, even when the caller skips raw provider rows."""
     check_fetch_control(deadline, cancelled)
     controls = {"deadline": deadline, "cancelled": cancelled} if deadline is not None or cancelled is not None else {}
     snap_map: dict[str, dict[str, Any]] = {}
@@ -822,7 +829,7 @@ def fetch_option_snapshots(
     batch_size = max(1, batch_size)
     keep_columns = list(SNAPSHOT_KEEP_COLUMNS)
     batch_receipts: list[dict[str, Any]] = []
-    provider_responses: list[dict[str, Any]] = []
+    provider_responses: list[dict[str, Any]] | None = [] if capture_provider_responses else None
 
     fallback_filled = fallback_failed = 0
 
@@ -836,7 +843,7 @@ def fetch_option_snapshots(
             received_times = [r["received_at_utc"] for r in batch_receipts if r["received_at_utc"]]
             requested_times.extend(r[0] for r in code_receipts.values() if r[0])
             received_times.extend(r[1] for r in code_receipts.values() if r[1])
-        returned_code_set = frozenset(returned_codes)
+        returned_code_set = requested_codes if returned_codes == requested_codes else frozenset(returned_codes)
         missing_codes = frozenset(requested_codes.difference(snap_map))
         unexpected_codes = frozenset(returned_code_set.difference(requested_codes))
         if unexpected_codes:
@@ -885,7 +892,7 @@ def fetch_option_snapshots(
             received_at_utc=max(received_times, default=None),
             code_receipts=code_receipts,
             batch_receipts=tuple(batch_receipts),
-            provider_responses=tuple(provider_responses),
+            provider_responses=tuple(provider_responses or ()),
             attempt_errors=tuple(
                 [error for _batch, error in failed_requests]
                 + [error for error in snapshot_errors if error.get("stage") == "market_snapshot_fallback"]
@@ -1111,7 +1118,7 @@ def _fallback_fetch_missing_snapshots(
     duplicate_codes: set[str],
     code_receipts: dict[str, tuple[str | None, str | None]],
     batch_receipts: list[dict[str, Any]],
-    provider_responses: list[dict[str, Any]],
+    provider_responses: list[dict[str, Any]] | None,
     deadline: float | None = None,
     cancelled: Callable[[], bool] | None = None,
     diagnostics: dict[str, Any] | None = None,

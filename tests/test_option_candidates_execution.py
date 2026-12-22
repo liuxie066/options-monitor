@@ -4,6 +4,7 @@ from dataclasses import replace
 from datetime import date, datetime, timedelta, timezone
 import json
 import threading
+import urllib.request
 from types import SimpleNamespace
 
 import pytest
@@ -11,7 +12,6 @@ import pytest
 from src.application import earnings_calendar, option_candidates as app, read_execution
 from src.application.opening_quote_evidence import normalize_underlier_observation
 from src.application.tool_execution import execute_tool
-from src.infrastructure import exchange_rates
 from test_candidate_engine_phase2_contract import _opening_row
 
 
@@ -44,7 +44,7 @@ def execution(monkeypatch, tmp_path):
         pytest.fail("execution test reached an unmocked external I/O boundary")
 
     monkeypatch.setattr(app, "load_runtime_config", unexpected)
-    monkeypatch.setattr(exchange_rates.urllib_request, "urlopen", unexpected)
+    monkeypatch.setattr(urllib.request, "urlopen", unexpected)
 
     def prepare(query, context, now):
         state.prepares.append(dict(query))

@@ -609,8 +609,7 @@ def _run_wheel_scan_failure_capture(
     monkeypatch.setattr(mod, "run_wheel_call_scan", _failed_scan)
     if coverage_facts_fail:
         monkeypatch.setattr(
-            mod,
-            "build_shared_coverage_facts",
+            "src.application.wheel.capacity.build_shared_coverage_facts",
             lambda **_kwargs: (_ for _ in ()).throw(
                 RuntimeError("coverage facts unavailable for R16 test")
             ),
@@ -980,6 +979,83 @@ def _run_full_symbol_capture(
         },
     )
     return observed
+
+
+@pytest.mark.parametrize("claims", [
+    {"allocated_contracts": 4, "currency": "USD", "max_new_contracts": 3, "candidate_id": "primary"},
+    {"contracts": 5, "cash_native_currency": "USD", "covered_contracts_available": 2, "code": "fallback"},
+    {"contract_count": 6, "currency": "HKD"},
+])
+def test_standard_capture_preserves_seal_bindings_and_wheel_claims(monkeypatch, claims):
+    from src.application.pipeline_watchlist import _capture_opening_candidate
+    from src.application.wheel import capacity
+
+    bindings = {
+        "symbol": "NVDA", "expiration": "2026-10-16", "contract_symbol": "NVDA_CALL",
+        "strategy_core": {"template": "fixture"}, "decision_now_utc": "2026-09-08T14:00:00Z",
+        "same_symbol_ranking_context": {"currency": "USD"},
+    }
+    original = {**bindings, **claims, "strike": 110, "multiplier": 100, "bid": 2.9}
+    captured = _capture_opening_candidate(original, experience=False)
+    assert "bid" not in captured
+    assert all(captured[key] == value for key, value in bindings.items())
+    assert _capture_opening_candidate(original, experience=True) == original
+    assert capacity._ordinary_put_cash_claims([captured], account="lx") == (
+        capacity._ordinary_put_cash_claims([original], account="lx")
+    )
+    calls = []
+    monkeypatch.setattr(capacity, "allocate_opening_share_capacity", lambda facts, rows: calls.append(rows) or [])
+    for row in (original, captured):
+        capacity.finalize_wheel_capacity(account="lx", wheel_read_model={}, wheel_scan={},
+                                         opening_call_candidates=[row], coverage_facts=[])
+    assert calls[0] and calls[0] == calls[1]
+
+
+def test_standard_capture_reuses_only_matching_private_bindings():
+    from src.application.pipeline_watchlist import _capture_opening_candidates
+
+    rows = [
+        {"strategy_core": {"scope": {"account": account}},
+         "same_symbol_ranking_context": {"currency": currency}, "contracts": i}
+        for i, (account, currency) in enumerate([("a", "USD"), ("a", "USD"), ("b", "USD"), ("b", "HKD")])
+    ]
+    captured = list(_capture_opening_candidates(rows, experience=False))
+    assert captured == rows
+    assert captured[0]["strategy_core"] is captured[1]["strategy_core"]
+    assert captured[1]["same_symbol_ranking_context"] is captured[2]["same_symbol_ranking_context"]
+    experience = list(_capture_opening_candidates(rows, experience=True))
+    assert experience[0]["strategy_core"] is not experience[1]["strategy_core"]
+    rows[0]["strategy_core"]["scope"]["account"] = "changed"
+    assert captured[0]["strategy_core"]["scope"]["account"] == "a"
+
+
+def test_completed_scan_releases_quote_batch_before_sealing(monkeypatch, tmp_path):
+    import weakref
+    from src.application import pipeline_watchlist
+
+    run = pipeline_watchlist.run_watchlist_pipeline
+    seal = pipeline_watchlist.seal_opening_candidate_snapshot
+    batch_ref = None
+    checked = False
+
+    def observe_batch(**kwargs):
+        nonlocal batch_ref
+        batch_ref = weakref.ref(kwargs["required_data_snapshot_batch"])
+        return run(**kwargs)
+
+    def seal_after_scan(**kwargs):
+        nonlocal checked
+        assert batch_ref is not None and batch_ref() is None
+        checked = True
+        return seal(**kwargs)
+
+    monkeypatch.setattr(pipeline_watchlist, "run_watchlist_pipeline", observe_batch)
+    monkeypatch.setattr(pipeline_watchlist, "seal_opening_candidate_snapshot", seal_after_scan)
+    _run_full_symbol_capture(
+        monkeypatch, tmp_path, market="US", symbol="NVDA", variant="sp_lc",
+        opening_mode="put", scenario="enabled", combo_enabled=False,
+    )
+    assert checked
 
 
 def test_full_capture_preserves_unheld_covered_call_scope(

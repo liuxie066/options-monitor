@@ -7,8 +7,6 @@ from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterator, Literal
 
-import pandas as pd
-
 from src.application.expiration_normalization import normalize_expiration_ymd
 from src.application.opend_call_coordinator import rate_limited_opend_call
 from src.application.opend_fetch_config import OpenDEndpointRateLimit, OpenDFetchLimits
@@ -160,7 +158,7 @@ def list_option_expirations(
             expiration_window_sec=expiration_window_sec,
             expiration_max_calls=expiration_max_calls,
         ).option_expiration
-        return list_option_expirations_with_gateway(
+        result = list_option_expirations_with_gateway(
             gateway,
             underlier_code=underlier.code,
             base_dir=effective_base_dir,
@@ -170,6 +168,15 @@ def list_option_expirations(
             rate_limited_call=rate_limited_opend_call,
             **controls,
         )
+        mark_success = getattr(pooled_opener, "mark_success", None)
+        if callable(mark_success):
+            mark_success()
+        return result
+    except Exception as exc:
+        mark_failure = getattr(pooled_opener, "mark_failure", None)
+        if callable(mark_failure):
+            mark_failure(exc)
+        raise
     finally:
         if pooled_opener is None:
             try:
@@ -350,6 +357,8 @@ def list_option_expirations_with_gateway(
         **controls,
     )
     check_fetch_control(deadline, cancelled)
+    import pandas as pd
+
     if not isinstance(df_e, pd.DataFrame):
         raise OptionExpirationParseError(
             "option expiration response must be a DataFrame"

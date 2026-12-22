@@ -4,6 +4,9 @@ import time
 from typing import Callable
 
 
+SUPERVISED_SUBPROCESS_PARENT_ENV = "OM_SUPERVISED_WARMUP_PARENT_PID"
+
+
 class _FetchControlTimeout(TimeoutError):
     """Keep parent cancellation/deadline separate from provider timeout errors."""
 

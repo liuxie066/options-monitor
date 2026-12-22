@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Mapping
 
 from domain.domain.decision_state_fingerprint import canonical_sha256
 from domain.domain.performance.cash_conversion import RunFXError, decode_run_fx_snapshot as _decode
@@ -18,6 +18,26 @@ from src.infrastructure.fetch_control import check_fetch_control
 
 
 RUN_FX_NAME = "current_exchange_rates.v1.json"
+
+
+def positive_fx_rate(value: Any) -> float | None:
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return parsed if parsed > 0 else None
+
+
+def exchange_rate_scalars_from_option_context(
+    context: Mapping[str, Any],
+) -> tuple[float | None, float | None]:
+    raw_rates = context.get("exchange_rates")
+    rates = raw_rates if isinstance(raw_rates, Mapping) else {}
+    nested = rates.get("rates")
+    rates_map = nested if isinstance(nested, Mapping) else rates
+    usdcny = positive_fx_rate(rates_map.get("USDCNY"))
+    hkd_cny = positive_fx_rate(rates_map.get("HKDCNY"))
+    return ((1.0 / usdcny) if usdcny else None, hkd_cny)
 
 
 def encode_run_fx_snapshot(snapshot: dict[str, Any], *, run_id: str) -> bytes:

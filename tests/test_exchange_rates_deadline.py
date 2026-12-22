@@ -1,4 +1,5 @@
 import json
+import urllib.request
 
 import pytest
 
@@ -17,7 +18,7 @@ def offline(monkeypatch):
     def unexpected(*args, **kwargs):
         pytest.fail("unexpected real HTTP request")
 
-    monkeypatch.setattr(fx.urllib_request, "urlopen", unexpected)
+    monkeypatch.setattr(urllib.request, "urlopen", unexpected)
 
 
 @pytest.mark.parametrize("deadline,expected", [(None, 8.0), (40.0, 8.0), (12.5, 2.5)])

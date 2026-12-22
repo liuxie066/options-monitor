@@ -6,9 +6,7 @@ from datetime import date, datetime, timezone
 import json
 from pathlib import Path
 
-from src.application.opend_symbol_fetching import FetchSymbolRequest
 from src.application.market_data_provider import fetch_symbol_request
-from src.application.opend_symbol_outputs import save_outputs
 from src.application.opend_fetch_config import filter_opend_fetch_kwargs
 from src.application.expiration_normalization import normalize_expiration_ymd
 from src.application.required_data_planning import RequiredDataFetchSpec
@@ -59,6 +57,8 @@ class RequiredDataFetchRequest:
 
 
 def execute_required_data_opend(*, base: Path, request: RequiredDataFetchRequest) -> dict[str, object]:
+    from src.application.opend_symbol_fetching import FetchSymbolRequest
+
     explicit_expirations = sorted({
         exp
         for exp in (normalize_expiration_ymd(x) for x in (request.explicit_expirations or []))
@@ -109,6 +109,12 @@ def execute_required_data_opend(*, base: Path, request: RequiredDataFetchRequest
             cancelled=request.cancelled,
         )
     )
+
+
+def save_outputs(*args, **kwargs):
+    from src.application.opend_symbol_outputs import save_outputs as write_outputs
+
+    return write_outputs(*args, **kwargs)
 
 
 def fetch_required_data_opend(*, base: Path, request: RequiredDataFetchRequest) -> tuple[Path, Path]:
@@ -191,7 +197,7 @@ def build_fetch_request_from_spec(
 
 def merge_required_data_payloads(*, symbol: str, payloads: list[dict[str, object]]) -> dict[str, object]:
     rows: list[dict[str, object]] = []
-    seen_rows: dict[str, str] = {}
+    seen_rows: dict[str, dict[str, object]] = {}
     reconciled_overlaps: set[str] = set()
     meta_items: list[dict[str, object]] = []
     expirations: set[str] = set()
@@ -241,15 +247,17 @@ def merge_required_data_payloads(*, symbol: str, payloads: list[dict[str, object
             canonical_row = _canonical_required_data_row(row)
             existing_row = seen_rows.get(contract_identity)
             if existing_row is not None:
-                if existing_row != canonical_row:
+                # Only overlapping contracts need the first row encoded again.
+                if _canonical_required_data_row(existing_row) != canonical_row:
                     raise RuntimeError(
                         "required-data child requests contain conflicting "
                         f"contract overlap: {contract_identity}"
                     )
                 reconciled_overlaps.add(contract_identity)
                 continue
-            seen_rows[contract_identity] = canonical_row
-            rows.append(dict(row))
+            copied = dict(row)
+            seen_rows[contract_identity] = copied
+            rows.append(copied)
     return {
         "symbol": symbol,
         "underlier_code": underlier_code,

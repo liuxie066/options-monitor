@@ -343,8 +343,8 @@ def reconcile_trade_intake_state(
     state = load_state_fn(state_file)
     requested = _normalize_deal_ids(deal_ids)
     candidates = _pending_deal_ids(state, requested=requested)
+    audit_by_deal = None
     if candidates:
-        audit_by_deal = _audit_events_by_deal(audit_file)
         ledger = (_read_ledger_evidence or _read_reconciliation_ledger_evidence)(repo)
         ledger_by_deal = ledger.ledger_by_deal
         assigned_stock_by_deal = ledger.assigned_stock_by_deal
@@ -471,7 +471,19 @@ def reconcile_trade_intake_state(
             )
             continue
 
-        if _is_ignored_non_option(item, _audit_candidates(audit_by_deal, deal_id, item), state_key=deal_id):
+        ignored = str(item.get("reason") or "").strip() == "not_option_deal"
+        if not ignored:
+            if audit_by_deal is None:
+                keys = {
+                    key for pending in candidates
+                    for key in _audit_keys(pending, _state_entry(state, pending)[1]) if key
+                }
+                audit_by_deal = _audit_events_by_deal(audit_file, keys)
+            ignored = any(
+                _audit_skip_matches_state(event, deal_id, item)
+                for event in _audit_candidates(audit_by_deal, deal_id, item)
+            )
+        if ignored:
             payload = _processed_payload_for_ignored_non_option(deal_id=deal_id, from_bucket=bucket, state_item=item)
             actions.append(
                 {
@@ -906,21 +918,28 @@ def _deal_ids_from_source_key(source_key: str) -> list[str]:
     return _normalize_deal_ids([source_key, parts[3]])
 
 
-def _audit_events_by_deal(path: Path | None) -> dict[str, list[dict[str, Any]]]:
+def _audit_events_by_deal(path: Path | None, keys: set[str]) -> dict[str, list[dict[str, Any]]]:
+    """Keep only potential skip evidence for this reconciliation pass."""
     if path is None or not path.exists() or not path.is_file():
         return {}
     out: dict[str, list[dict[str, Any]]] = {}
-    for line in path.read_text(encoding="utf-8").splitlines():
-        if not line.strip():
-            continue
-        try:
-            event = json.loads(line)
-        except Exception:
-            continue
-        if not isinstance(event, dict):
-            continue
-        for deal_id in _deal_ids_from_audit_event(event):
-            out.setdefault(deal_id, []).append(event)
+    with path.open(encoding="utf-8") as stream:
+        for line in stream:
+            if not line.strip():
+                continue
+            try:
+                event = json.loads(line)
+            except Exception:
+                continue
+            if not isinstance(event, dict):
+                continue
+            result = event.get("result") if isinstance(event.get("result"), dict) else {}
+            if (str(event.get("reason") or "").strip() != "not_option_deal"
+                    and str(result.get("reason") or "").strip() != "not_option_deal"):
+                continue
+            for deal_id in _deal_ids_from_audit_event(event):
+                if deal_id in keys:
+                    out.setdefault(deal_id, []).append(event)
     return out
 
 
@@ -943,16 +962,20 @@ def _deal_ids_from_audit_event(event: dict[str, Any]) -> list[str]:
     return _normalize_deal_ids(values)
 
 
-def _audit_candidates(
-    indexed: dict[str, list[dict[str, Any]]], state_key: str, state_item: dict[str, Any],
-) -> list[dict[str, Any]]:
+def _audit_keys(state_key: str, state_item: dict[str, Any]) -> list[str]:
     keys = [state_key, str(state_item.get("source_deal_id") or "").strip()]
     parts = state_key.split(":", 3)
     if len(parts) == 4 and parts[0] == "futu" and all(parts[1:]):
         keys.append(parts[3])
+    return keys
+
+
+def _audit_candidates(
+    indexed: dict[str, list[dict[str, Any]]], state_key: str, state_item: dict[str, Any],
+) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
     seen: set[int] = set()
-    for key in keys:
+    for key in _audit_keys(state_key, state_item):
         for row in indexed.get(key, []):
             if id(row) not in seen:
                 seen.add(id(row))
@@ -1098,20 +1121,6 @@ def _audit_skip_matches_state(event: dict[str, Any], state_key: str, state_item:
         return True
     except (TypeError, ValueError, KeyError, AttributeError):
         return False
-
-
-def _is_ignored_non_option(
-    state_item: dict[str, Any], audit_events: list[dict[str, Any]], *, state_key: str,
-) -> bool:
-    if str(state_item.get("reason") or "").strip() == "not_option_deal":
-        return True
-    for event in audit_events:
-        reason = str(event.get("reason") or "").strip()
-        result = event.get("result") if isinstance(event.get("result"), dict) else {}
-        result_reason = str(result.get("reason") or "").strip()
-        if (reason == "not_option_deal" or result_reason == "not_option_deal") and _audit_skip_matches_state(event, state_key, state_item):
-            return True
-    return False
 
 
 def _processed_payload_from_ledger(

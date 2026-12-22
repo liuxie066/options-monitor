@@ -1,14 +1,15 @@
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, field
-from hashlib import sha256
+from hashlib import file_digest, sha256
 import json
 import os
 from pathlib import Path
 import stat
-from typing import Any
+from typing import Any, overload
 from uuid import uuid4
+import zlib
 
 from domain.storage.no_follow import atomic_replace_bytes, open_directory_chain
 from domain.storage.repositories import run_repo, state_repo
@@ -242,20 +243,42 @@ def write_account_run_state_json_safely(
     )
 
 
+@dataclass(frozen=True)
+class PackedStateBytes:
+    """Replay the same immutable bytes for staging, conflict checks and readback."""
+
+    blocks: tuple[bytes, ...]
+
+    def chunks(self) -> Iterator[bytes]:
+        for block in self.blocks:
+            # Snapshot blocks typically expand to 128–250 KiB. This initial
+            # allocation avoids repeated growth and still allows larger blocks.
+            yield zlib.decompress(block, bufsize=256 * 1024)
+
+
+def _state_chunks(payload: bytes | PackedStateBytes) -> Iterator[bytes | memoryview]:
+    if isinstance(payload, PackedStateBytes):
+        yield from payload.chunks()
+    else:
+        view = memoryview(payload)
+        for start in range(0, len(view), 256 * 1024):
+            yield view[start:start + 256 * 1024]
+
+
 def write_account_run_state_bytes_once_safely(
     *,
     base: Path,
     run_id: str,
     account: str,
     name: str,
-    payload: bytes,
+    payload: bytes | PackedStateBytes,
 ) -> Path:
     """Publish or adopt immutable run/account state bytes via a no-follow chain."""
 
     run_id_norm = _identity_component(run_id, "run_id")
     account_norm = _account_identity_component(account)
     name_norm = _identity_component(name, "state file name")
-    if not isinstance(payload, bytes):
+    if not isinstance(payload, (bytes, PackedStateBytes)):
         raise AccountRunConfigError(
             "ACCOUNT_RUN_STATE_PAYLOAD_INVALID",
             "run-account state payload must be bytes",
@@ -285,14 +308,31 @@ def write_account_run_state_bytes_once_safely(
     )
 
 
+class AccountRunStateMismatch(AccountRunConfigError):
+    """The stored file differs from the expected bytes."""
+
+
+@overload
+def read_account_run_state_bytes_safely(
+    *, base: Path, run_id: str, account: str, name: str, expected_bytes: bytes | None = None,
+) -> bytes: ...
+
+
+@overload
+def read_account_run_state_bytes_safely(
+    *, base: Path, run_id: str, account: str, name: str, expected_bytes: PackedStateBytes,
+) -> PackedStateBytes: ...
+
+
 def read_account_run_state_bytes_safely(
     *,
     base: Path,
     run_id: str,
     account: str,
     name: str,
-) -> bytes:
-    """Read immutable run/account state bytes through a no-follow chain."""
+    expected_bytes: bytes | PackedStateBytes | None = None,
+) -> bytes | PackedStateBytes:
+    """Read through a no-follow chain, reusing expected bytes only after exact comparison."""
 
     run_id_norm = _identity_component(run_id, "run_id")
     account_norm = _account_identity_component(account)
@@ -308,7 +348,24 @@ def read_account_run_state_bytes_safely(
         ),
         name=name_norm,
         code="ACCOUNT_RUN_STATE_UNAVAILABLE",
+        expected_bytes=expected_bytes,
     )
+
+
+def account_run_state_sha256_safely(
+    *, base: Path, run_id: str, account: str, name: str,
+) -> bytes:
+    """Hash through the same no-follow chain without retaining the file."""
+    digest = _read_regular_file_at_chain(
+        base=base,
+        components=("output_runs", _identity_component(run_id, "run_id"), "accounts",
+                    _account_identity_component(account), "state"),
+        name=_identity_component(name, "state file name"),
+        code="ACCOUNT_RUN_STATE_UNAVAILABLE",
+        digest_only=True,
+    )
+    assert isinstance(digest, bytes)
+    return digest
 
 
 def ensure_run_state_directory_safely(*, base: Path, run_id: str) -> Path:
@@ -343,6 +400,16 @@ def write_run_state_bytes_once_safely(
         write_code="ACCOUNT_RUN_STATE_WRITE_FAILED",
     )
     return Path(base).resolve() / "output_runs" / run_id_norm / "state" / name_norm
+
+
+def read_account_run_report_bytes_safely(*, base: Path, run_id: str, account: str, name: str) -> bytes:
+    return _read_regular_file_at_chain(
+        base=base,
+        components=("output_runs", _identity_component(run_id, "run_id"), "accounts",
+                    _account_identity_component(account)),
+        name=_identity_component(name, "report file name"),
+        code="ACCOUNT_RUN_REPORT_UNAVAILABLE",
+    )
 
 
 def read_run_state_bytes_safely(*, base: Path, run_id: str, name: str) -> bytes:
@@ -415,7 +482,7 @@ def _write_once_or_adopt_at(
     base: Path,
     components: tuple[str, ...],
     name: str,
-    payload: bytes,
+    payload: bytes | PackedStateBytes,
     conflict_code: str,
     write_code: str,
 ) -> None:
@@ -445,13 +512,14 @@ def _write_once_or_adopt_at(
             ) from exc
 
         try:
-            view = memoryview(payload)
-            written = 0
-            while written < len(view):
-                count = os.write(descriptor, view[written:])
-                if count <= 0:
-                    raise OSError("account config staging write made no progress")
-                written += count
+            for chunk in _state_chunks(payload):
+                view = memoryview(chunk)
+                written = 0
+                while written < len(view):
+                    count = os.write(descriptor, view[written:])
+                    if count <= 0:
+                        raise OSError("account config staging write made no progress")
+                    written += count
             os.fsync(descriptor)
         except OSError as exc:
             raise AccountRunConfigError(
@@ -471,16 +539,9 @@ def _write_once_or_adopt_at(
                 follow_symlinks=False,
             )
         except FileExistsError:
-            existing = _read_regular_file_at(
-                parent_descriptor,
-                name,
-                code=conflict_code,
+            _read_regular_file_at(
+                parent_descriptor, name, code=conflict_code, expected_bytes=payload,
             )
-            if existing != payload:
-                raise AccountRunConfigError(
-                    conflict_code,
-                    f"existing account config artifact conflicts at {name}",
-                )
         except OSError as exc:
             raise AccountRunConfigError(
                 write_code,
@@ -490,16 +551,10 @@ def _write_once_or_adopt_at(
             os.fsync(parent_descriptor)
         except OSError:
             pass
-        published = _read_regular_file_at(
-            parent_descriptor,
-            name,
-            code=write_code,
+        _read_regular_file_at(
+            parent_descriptor, name, code=write_code, expected_bytes=payload,
+            conflict_code=conflict_code,
         )
-        if published != payload:
-            raise AccountRunConfigError(
-                conflict_code,
-                f"published account config artifact changed at {name}",
-            )
     finally:
         if descriptor is not None:
             os.close(descriptor)
@@ -539,13 +594,31 @@ def _atomic_replace_at(
         ) from exc
 
 
+def last_run_id_hint(base: Path) -> str | None:
+    """Read the scheduler pointer without following links or searching older runs."""
+    root = Path(base).resolve()
+    try:
+        raw = _read_regular_file_at_chain(
+            base=root, components=("output_shared", "state"),
+            name="last_run_dir.txt", code="ACCOUNT_RUN_POINTER_UNAVAILABLE",
+        )
+        target = root / raw.decode("utf-8").strip()
+        if target.parent == root / "output_runs":
+            return _identity_component(target.name, "run_id")
+    except (AccountRunConfigError, OSError, UnicodeError):
+        pass
+    return None
+
+
 def _read_regular_file_at_chain(
     *,
     base: Path,
     components: tuple[str, ...],
     name: str,
     code: str,
-) -> bytes:
+    expected_bytes: bytes | PackedStateBytes | None = None,
+    digest_only: bool = False,
+) -> bytes | PackedStateBytes:
     descriptor = _open_directory_chain(
         base=base,
         components=components,
@@ -553,12 +626,18 @@ def _read_regular_file_at_chain(
         code=code,
     )
     try:
-        return _read_regular_file_at(descriptor, name, code=code)
+        return _read_regular_file_at(
+            descriptor, name, code=code, expected_bytes=expected_bytes, digest_only=digest_only,
+        )
     finally:
         os.close(descriptor)
 
 
-def _read_regular_file_at(parent_descriptor: int, name: str, *, code: str) -> bytes:
+def _read_regular_file_at(
+    parent_descriptor: int, name: str, *, code: str,
+    expected_bytes: bytes | PackedStateBytes | None = None, conflict_code: str | None = None,
+    digest_only: bool = False,
+) -> bytes | PackedStateBytes:
     descriptor: int | None = None
     try:
         descriptor = os.open(
@@ -571,12 +650,22 @@ def _read_regular_file_at(parent_descriptor: int, name: str, *, code: str) -> by
                 code,
                 f"account config artifact is not a regular file: {name}",
             )
-        chunks: list[bytes] = []
-        while True:
-            chunk = os.read(descriptor, 64 * 1024)
-            if not chunk:
-                return b"".join(chunks)
-            chunks.append(chunk)
+        # FileIO reads regular files straight into the result buffer.
+        buffering = 0 if expected_bytes is None else -1
+        with os.fdopen(descriptor, "rb", buffering=buffering, closefd=False) as stream:
+            if digest_only:
+                return file_digest(stream, "sha256").digest()
+            if expected_bytes is None:
+                return stream.read()
+            for block in _state_chunks(expected_bytes):
+                if stream.read(len(block)) != block:
+                    break
+            else:
+                if not stream.read(1):
+                    return expected_bytes
+            raise AccountRunStateMismatch(
+                conflict_code or code, f"account state artifact differs at {name}",
+            )
     except AccountRunConfigError:
         raise
     except OSError as exc:

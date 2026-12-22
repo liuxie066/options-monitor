@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import urllib.request
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
@@ -29,10 +28,6 @@ from src.application.portfolio_management import (
     PORTFOLIO_MANAGEMENT_DISABLED,
     portfolio_management_failure_code,
     resolve_portfolio_management_client,
-)
-from src.application.ledger.api import (
-    list_open_short_assignment_rows,
-    read_position_query_ledger,
 )
 from src.infrastructure.portfolio_management_client import (
     SERVICE_URL_ENV,
@@ -104,6 +99,8 @@ def read_portfolio_valuation_evidence(
     runtime_config: dict[str, Any] | None = None,
     holdings_scope: str | None = None,
 ) -> dict[str, Any]:
+    import urllib.request
+
     try:
         if client is None and runtime_config is None:
             _config_path, runtime_config = load_runtime_config(config_key="us")
@@ -150,6 +147,11 @@ def non_futu_broker_inventory(evidence: Mapping[str, Any], accounts: Sequence[st
 def _load_runtime_and_positions(
     accounts: Sequence[str],
 ) -> tuple[list[dict[str, Any]], str, dict[str, Any]]:
+    from src.application.ledger.api import (
+        list_open_short_assignment_rows,
+        read_position_query_ledger,
+    )
+
     config_path, cfg = load_runtime_config(config_key="us")
     configured_accounts = {
         str(item or "").strip().lower() for item in (cfg.get("accounts") or []) if str(item or "").strip()
