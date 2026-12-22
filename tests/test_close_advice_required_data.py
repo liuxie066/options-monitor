@@ -1246,7 +1246,8 @@ def test_sealed_runner_rejects_invalid_manual_context_before_evaluating(tmp_path
     from src.application.close_advice_runner import run_close_advice
 
     started = datetime.now(timezone.utc) - timedelta(seconds=10)
-    holding = _manual_position(as_of=started - timedelta(seconds=5))
+    expiration = (close_advice_market_date(started, "US") + timedelta(days=14)).isoformat()
+    holding = {**_manual_position(as_of=started - timedelta(seconds=5)), "expiration": expiration}
     frozen = _frozen_workspace(tmp_path, run_started_at_utc=started,
                                quote_expiration=holding["expiration"], manual_positions=[holding])
     positions = [dict(holding)]

@@ -59,7 +59,8 @@ def safe_root_path(path, kind):
     return metadata
 
 def allowed_name(name):
-    return isinstance(name, str) and UNIT.fullmatch(name) and "opend-" not in name
+    return (isinstance(name, str) and UNIT.fullmatch(name) and "opend-" not in name
+            and not name.startswith(("options-monitor-group-query-bot-", "options-monitor-group-query-api-")))
 
 def unit_path(relative):
     path = Path(relative)
@@ -80,6 +81,12 @@ def release_path(version):
 def deployment_profile():
     content = PROFILE.read_bytes()
     profile = json.loads(content)
+    # Standalone privileged helper must not import code from the deployment.
+    metadata = {key: profile.get(key) for key in ("services", "restart", "restart_services", "sudoers", "restart_command")}
+    metadata["bindings"] = (profile.get("secret_credentials") or {}).get("service_credentials")
+    require(profile.get("group_query_bot_instances") in (None, [])
+            and not re.search(r"options-monitor-group-query-(bot|api)-|group_query_bot[.]", json.dumps(metadata)),
+            "group_query_manual_review_required")
     require(profile.get("deploy_user") == ACCOUNT and profile.get("service_provider") == "systemd",
             "unsupported deployment profile")
     require(set(profile.get("external_opend_units", [])) == OPEN_D, "both OpenD services must be external")
@@ -216,7 +223,8 @@ def handle(args, content, files, restarts):
     elif args == ["-n", "systemctl", "daemon-reload"] and files:
         subprocess.run([SYSTEMCTL, "daemon-reload"], check=True, timeout=60)
     else:
-        require(len(args) == 4 and args[:3] == ["-n", "systemctl", "restart"] and args[3] in restarts,
+        require(len(args) == 4 and args[:3] == ["-n", "systemctl", "restart"]
+                and allowed_name(args[3]) and args[3] in restarts,
                 "command outside plan")
         subprocess.run([SYSTEMCTL, "restart", args[3]], check=True, timeout=60)
 

@@ -51,6 +51,7 @@ _SPECS = (
         (
             "options-monitor-feishu-ws.service",
             "options-monitor-wechat-clawbot.service",
+            "options-monitor-report-config-review.service",
         ),
     ),
     CredentialSpec(

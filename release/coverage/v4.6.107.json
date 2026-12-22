@@ -1,0 +1,44 @@
+{
+  "schema_version": "release_delta_coverage.v2",
+  "target_version": "4.6.107",
+  "base": {
+    "tag": "v4.6.106",
+    "commit": "32d2ff751c888f0783067f98793ce1bce08f028b"
+  },
+  "reviewed_head": "789c44ca311fdfafab9041e7b20a207ac0e437ce",
+  "commits": [
+    {
+      "sha": "1dd0f4a3a11cc7e01648388af7a6ab6fd9e8511e",
+      "subject": "fix(analysis): raise candidate_evidence.json size limit to 256 MiB in weekly_export"
+    },
+    {
+      "sha": "789c44ca311fdfafab9041e7b20a207ac0e437ce",
+      "subject": "Merge pull request #1528 from liuxie066/fix/om-weekly-export-evidence-limit-256m"
+    }
+  ],
+  "release_notes": [
+    {
+      "category": "Bug Fixes",
+      "text": "修复生产周报 AI 分析在 `candidate_evidence.json` 体积超过 `64 MiB` 时触发 `FILE_TOO_LARGE` 降级的问题：在 `src/application/analysis/weekly_export.py` 新增并导出 `MAX_EVIDENCE_ARTIFACT_BYTES`（`256 MiB`）专用于 `candidate_evidence.json` 读取校验，同时保持 `MAX_ARTIFACT_BYTES`（`64 MiB`）对 `run.json` 与 `report.json` 的原有体积限制不变（#1528）。",
+      "commits": [
+        "1dd0f4a3a11cc7e01648388af7a6ab6fd9e8511e",
+        "789c44ca311fdfafab9041e7b20a207ac0e437ce"
+      ]
+    }
+  ],
+  "no_release_note": [],
+  "design_evidence": [
+    {
+      "commit": "1dd0f4a3a11cc7e01648388af7a6ab6fd9e8511e",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1528"
+      ]
+    },
+    {
+      "commit": "789c44ca311fdfafab9041e7b20a207ac0e437ce",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1528"
+      ]
+    }
+  ]
+}

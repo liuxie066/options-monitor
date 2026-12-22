@@ -279,8 +279,8 @@ REPORT_REGISTRY: tuple[ReportDefinition, ...] = (
     ),
     ReportDefinition(
         report_id="config_review",
-        display_name="周度配置清单报告",
-        description="每周读取用户配置中的行权价边界，结合最新现价观察输出中文清单。",
+        display_name="周度配置原始数据",
+        description="每周采集配置、现价与候选拒绝证据，落盘供后置周报 AI 分析。",
         schedules=(
             ReportSchedule(
                 frequency="weekly",
@@ -289,20 +289,20 @@ REPORT_REGISTRY: tuple[ReportDefinition, ...] = (
                 hour=20,
                 minute=0,
                 command=("om", "report", "run", "config_review", "--trigger", "schedule"),
-                note="远端 options-monitor-report-config-review.timer；确认投递后才撤本机旧 launchd。",
+                note="options-monitor-report-config-review.timer 每周采集原始数据并衔接 AI 分析。",
             ),
         ),
         run_entry="src/application/reports/config_review.py::build_config_review",
-        render_entries=("src/application/reports/config_review.py",),
+        render_entries=(),
         state_dir="<runtime_root>/reports/config_review",
         config_keys=(),
         migrated=True,
-        delivery=DELIVERY_FEISHU_APP,
+        delivery=DELIVERY_NONE,
         retention=RetentionPolicy(
             keep_count=None,
-            note="远端周报追加保存全部运行与投递回执，不自动删除；清理需另行安排。",
+            note="追加保存原始数据与运行回执，不自动删除；清理需另行安排。",
         ),
-        notes="默认读取 runtime config 与 output_runs 冻结行情；--configs-root 仅显式本地使用，缺失/过期行情明确标注。",
+        notes="保留 report.json、candidate_evidence.json 与 run.json；不生成确定性正文或结论，不投递飞书；继续触发后置周报 AI 分析。",
     ),
 )
 

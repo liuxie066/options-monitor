@@ -59,10 +59,30 @@ def deep_merge_config(base: Any, override: Any) -> Any:
     return deepcopy(override)
 
 
-def config_key_parts(key: str) -> list[str]:
+def config_key_parts(key: str, *, literal_symbols: Any = ()) -> list[str]:
     parts = [part.strip() for part in str(key or "").split(".")]
     if not parts or any(not part for part in parts):
         raise AgentToolError(code="INPUT_ERROR", message="config key must be a non-empty dot path")
+    if parts[:2] == ["wheel", "overrides"] and len(parts) > 2:
+        from domain.domain.symbol_identity import canonical_symbol
+        literal = canonical_symbol(".".join(parts[2:]))
+        if literal is not None and literal in literal_symbols:
+            return parts[:2] + [literal]
+        start = 4 if parts[2].upper() in {"US", "HK"} and len(parts) > 3 else 3
+        end = next((i for i in range(start, len(parts)) if parts[i] in {"call", "put"}), len(parts))
+        # Reserved direction spellings are query syntax, not an invented ticker grammar.
+        # Keep other dotted tickers accepted by canonical_symbol (including multi-letter suffixes).
+        if end == len(parts) and len(parts) > 3:
+            tail = parts[-1]
+            prefix = ".".join(parts[2:-1])
+            if (prefix.upper() not in {"US", "HK"}
+                    and (tail.lower() in {"call", "put"} or tail in {"cc", "csp"}
+                         or (len(tail) > 1 and tail.islower() and canonical_symbol(prefix) == prefix.upper()))):
+                end -= 1
+        symbol = canonical_symbol(".".join(parts[2:end]))
+        if not symbol:
+            raise AgentToolError(code="INPUT_ERROR", message="invalid Wheel override symbol")
+        parts = parts[:2] + [symbol] + parts[end:]
     return parts
 
 

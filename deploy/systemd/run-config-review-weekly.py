@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run the public report command once; require a confirmed scheduled delivery."""
+"""Run the public report command once; require a successful raw-data collection."""
 
 from __future__ import annotations
 
@@ -33,15 +33,13 @@ def main(argv: list[str] | None = None) -> int:
         return result.returncode
     try:
         outcome = json.loads(result.stdout)
-        delivery = outcome.get("delivery") or {}
         confirmed = (
             outcome.get("ok") is True and outcome.get("status") == "succeeded"
-            and delivery.get("status") == "delivered" and bool(delivery.get("message_id"))
         )
     except (ValueError, AttributeError, TypeError):
         confirmed = False
     if not confirmed:
-        sys.stderr.write("Weekly config review did not confirm delivery; inspect the persisted run.json receipt.\n")
+        sys.stderr.write("Weekly config review did not confirm successful collection; inspect the persisted run.json receipt.\n")
         return 1
     return 0
 

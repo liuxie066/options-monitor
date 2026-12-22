@@ -36,6 +36,21 @@ def boundary(period):
     return getattr(period, "balance_boundary", "before_events")
 
 
+def baseline_deliverable_shares(book, calls, allocations):
+    """Only an evidenced lock basis lets a sale balance enter CC coverage."""
+    require(has_evidence_refs(book) and not book.get("withdrawn") and not book.get("revoked")
+            and book.get("environment", "REAL") == "REAL", "pool_source_unverified")
+    deliverable = number(book.get("can_sell_qty"))
+    require(type(book.get("can_sell_excludes_locked")) is bool and deliverable >= 0,
+            "pool_deliverable_basis_unverified")
+    if book["can_sell_excludes_locked"] and calls:
+        restored = sum(number(r["shares"]) for r in allocations)
+        require(book.get("locked_deliverable_verified") is True and number(book["locked_deliverable"]) == restored,
+                "pool_dedicated_lock_unverified")
+        deliverable += restored
+    return deliverable
+
+
 def _matches(row, period):
     return (row.get("start_at_ms") == period.effective_start_at_ms
             and row.get("end_at_ms") == period.effective_end_exclusive_at_ms

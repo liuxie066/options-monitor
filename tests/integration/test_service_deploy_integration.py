@@ -41,6 +41,14 @@ from tests.service_deploy_test_support import (
     _credential_migration_runner,
 )
 
+_DETERMINISTIC_BOT_SMOKE_IMPORT = (
+    "import src.application.bot.control.inbound_service; "
+    "import src.application.bot.control.audit; "
+    "import src.application.bot.control.runtime; "
+    "import src.application.bot.host_store; "
+    "import src.application.bot.host_schema"
+)
+
 
 @pytest.fixture(autouse=True)
 def _offline_published_release_metadata(
@@ -2622,7 +2630,7 @@ def test_service_upgrade_bot_prepare_failure_keeps_current_and_precedes_config(m
         if command[:3] == [CURRENT_PYTHON, "-m", "venv"]:
             _create_fake_venv_python_at(Path(command[-1]))
             return subprocess.CompletedProcess(command, 0, stdout="venv\n", stderr="")
-        if command[1:] == ["-c", "import src.application.bot.host; import src.application.bot.runtime"]:
+        if command[1:] == ["-c", _DETERMINISTIC_BOT_SMOKE_IMPORT]:
             return subprocess.CompletedProcess(command, 1, stdout="", stderr="Bot import failed\n")
         _fake_dependency_wheel(command)
         return subprocess.CompletedProcess(command, 0, stdout="ok\n", stderr="")
@@ -2640,11 +2648,14 @@ def test_service_upgrade_bot_prepare_failure_keeps_current_and_precedes_config(m
     assert out["symlink_switched"] is False
     assert current.resolve() == previous.resolve()
     assert config_prepare_called is False
-    assert "import src.application.bot.host" in out["error"]
+    assert "import src.application.bot.control.inbound_service" in out["error"]
     assert out["operations"][-1]["returncode"] == 1
     assert out["operations"][-1]["stderr"] == "Bot import failed\n"
-    assert out["operations"][-1]["command"] == [str(target / ".venv/bin/python"), "-c",
-                                                "import src.application.bot.host; import src.application.bot.runtime"]
+    assert out["operations"][-1]["command"] == [
+        str(target / ".venv/bin/python"),
+        "-c",
+        _DETERMINISTIC_BOT_SMOKE_IMPORT,
+    ]
     assert out["operations"][-1]["ok"] is False
     assert out["runtime_prepare"]["duration_seconds"] >= 0
 
@@ -5322,7 +5333,7 @@ def transition_case(monkeypatch, tmp_path):
                 return result()
             if command[1:2] == ["scripts/release_check.py"] or command == ["./om-agent", "spec"]:
                 return result()
-            if command[1:] == ["-c", "import src.application.bot.host; import src.application.bot.runtime"]:
+            if command[1:] == ["-c", _DETERMINISTIC_BOT_SMOKE_IMPORT]:
                 return result()
             if command[:3] in (["./om", "config", "build"], ["./om", "config", "build-bot"]):
                 emit("build", command=command)
@@ -6415,6 +6426,7 @@ def test_upgrade_verify_reports_unsupported_runtime(monkeypatch, tmp_path: Path)
 
     current, previous, _target, runtime = _upgrade_fixture(tmp_path)
     (previous / "src/application/bot/runtime.py").unlink()
+    (previous / "src/application/bot/control/inbound_service.py").unlink()
     (runtime / "config.us.json").write_text("{}\n", encoding="utf-8")
     monkeypatch.setattr(module, "_load_service_profile", lambda _runtime: {})
     monkeypatch.setattr(module, "_runtime_config_verify_summary", lambda **_kwargs: {"ok": True})
@@ -6478,6 +6490,7 @@ def test_rollback_rejects_legacy_runtime_before_config_switch_or_restart(monkeyp
     current.unlink()
     current.symlink_to(new, target_is_directory=True)
     (old / "src/application/bot/runtime.py").unlink()
+    (old / "src/application/bot/control/inbound_service.py").unlink()
     monkeypatch.setattr(module, "_prepare_runtime_configs_for_release", _fail_lambda("legacy rollback prepared config"))
     monkeypatch.setattr(module, "_switch_current_symlink", _fail_lambda("rollback switched current"))
     monkeypatch.setattr(module, "_restart_services_from_loaded_profile", _fail_lambda("rollback restarted service"))
@@ -6591,6 +6604,7 @@ def test_cleanup_retains_legacy_release_without_parsing_receipts(monkeypatch, tm
     releases, created, current = _cleanup_fixture(tmp_path, ["3.5.3", "3.5.2", "3.5.1", "3.5.0"])
     _active, _previous, legacy, stale = created
     (legacy / "src/application/bot/runtime.py").unlink()
+    (legacy / "src/application/bot/control/inbound_service.py").unlink()
     historical = legacy / "output_shared/state/pi_sessions.sqlite3.migration.json"
     historical.parent.mkdir(parents=True)
     historical.write_bytes(b"invalid historical receipt; never parsed")

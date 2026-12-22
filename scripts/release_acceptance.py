@@ -294,6 +294,41 @@ def _collect_services(evidence, recorder, repo, services, proc_cwd):
         _check(evidence, "service_properties", "missing_data", str(exc))
 
 
+def _is_group_query_unit(name: object) -> bool:
+    unit = str(name or "").strip().removeprefix("com.options-monitor.")
+    return unit.startswith(("options-monitor-group-query-bot-", "options-monitor-group-query-api-"))
+
+
+def _has_group_query_deployment(owners, profile: object) -> bool:
+    detector = getattr(owners.deploy, "has_group_query_deployment", None)
+    if callable(detector):
+        return bool(detector(profile))
+    if not isinstance(profile, dict):
+        return False
+    if profile.get("group_query_bot_instances") not in (None, []):
+        return True
+    restart = profile.get("restart")
+    restart = restart if isinstance(restart, dict) else {}
+    credentials = profile.get("secret_credentials")
+    bindings = credentials.get("service_credentials") if isinstance(credentials, dict) else None
+    if isinstance(bindings, dict):
+        for name, keys in bindings.items():
+            if _is_group_query_unit(name) or (
+                isinstance(keys, list) and any(str(key).startswith("group_query_bot.") for key in keys)
+            ):
+                return True
+    for section in (profile, restart):
+        for field in ("services", "restart_services", "sudoers", "restart_command", "command_prefix"):
+            entries = section.get(field) or []
+            for item in entries if isinstance(entries, (list, tuple)) else [entries]:
+                if isinstance(item, dict):
+                    if any(_is_group_query_unit(item.get(key, "")) for key in ("name", "label")):
+                        return True
+                elif any(_is_group_query_unit(token.split("/")[-1]) for token in str(item).split()):
+                    return True
+    return False
+
+
 def _collect(repo_root, runtime_root, *, post, expected_version=None, runner=subprocess.run,
              owners=None, proc_cwd=None, evidence=None):
     evidence = evidence if evidence is not None else {}
@@ -315,6 +350,8 @@ def _collect(repo_root, runtime_root, *, post, expected_version=None, runner=sub
         evidence["upgrade"] = _upgrade_snapshot(
             owners.upgrade.load_upgrade_status(runtime_root=runtime), owners.upgrade.upgrade_status_path(runtime))
         profile = owners.deploy.load_service_profile(runtime / "service.profile.json")
+        if _has_group_query_deployment(owners, profile):
+            raise ValueError("group_query_manual_review_required")
         services = owners.upgrade._restart_service_names(profile)
         evidence["profile"] = {"service_provider": profile.get("service_provider"),
                                "runtime_root": profile.get("runtime_root"), "restart_services": services}

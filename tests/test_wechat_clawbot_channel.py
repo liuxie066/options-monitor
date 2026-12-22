@@ -37,6 +37,12 @@ from src.application.channels.wechat_clawbot.inbound import (
     wechat_clawbot_message_to_bot_request,
 )
 from src.application.channels.wechat_clawbot.message import (
+    extract_first_string,
+    extract_messages,
+    message_chat_key,
+    message_context_token,
+    message_group_id,
+    message_id,
     response_code,
     response_message_id,
     response_success,
@@ -68,6 +74,128 @@ def test_wechat_clawbot_response_parsers_preserve_precedence_and_traversal() -> 
     assert response_message_id({"data": {"client_msg_id": 42}}) == "42"
     assert response_message_id({"result": {"message_id": "result-id"}}) == "result-id"
     assert response_message_id({"data": {}, "result": {"message_id": "result-id"}}) is None
+
+
+@pytest.mark.parametrize("branch", ["quote", "ref_msg", "forward", "history", "item_list"])
+@pytest.mark.parametrize("empty_top_level", [False, True], ids=["missing", "empty"])
+def test_wechat_clawbot_adapter_does_not_promote_nested_metadata(
+    tmp_path: Path, branch: str, empty_top_level: bool,
+) -> None:
+    historical = {
+        "message_id": "historical-message",
+        "context_token": "historical-context",
+        "group_id": "historical-group",
+        "chat_key": "historical-chat",
+    }
+    message: dict[str, Any] = {
+        "from_user_id": "user_1",
+        "text_item": {"text": "状态"},
+        branch: [historical] if branch in {"history", "item_list"} else historical,
+    }
+    if empty_top_level:
+        message.update({key: "" for key in historical})
+
+    messages = extract_messages({"data": {"message_list": [message]}})
+    assert len(messages) == 1
+    assert messages[0] is message
+    request = wechat_clawbot_message_to_bot_request(
+        messages[0], base=tmp_path, state_dir=str(tmp_path / "wechat-state"),
+        binding_snapshot=(True, None),
+    )
+
+    assert request.text == "状态"
+    assert (
+        request.message_id,
+        request.native_message_id,
+        request.reply_context.get("context_token"),
+        request.reply_context.get("group_id"),
+        request.reply_context.get("chat_key"),
+        request.conversation_id,
+    ) == (None, None, None, None, "user_1", "wechat:user_1")
+
+
+def test_wechat_clawbot_adapter_does_not_use_text_item_id_as_message_id(tmp_path: Path) -> None:
+    messages = extract_messages({"msgs": [
+        {
+            "from_user_id": "user_1",
+            "context_token": "current-context",
+            "item_list": [{"id": "1", "type": 1, "text_item": {"text": text}}],
+        }
+        for text in ("状态", "帮助")
+    ]})
+    requests = [
+        wechat_clawbot_message_to_bot_request(
+            message, base=tmp_path, state_dir=str(tmp_path / "wechat-state"),
+            binding_snapshot=(True, None),
+        )
+        for message in messages
+    ]
+
+    assert [request.text for request in requests] == ["状态", "帮助"]
+    assert [request.native_message_id for request in requests] == [None, None]
+    assert [request.message_id for request in requests] == [None, None]
+
+
+@pytest.mark.parametrize("empty_top_level", [False, True], ids=["missing", "empty"])
+def test_wechat_clawbot_binding_refresh_does_not_use_quoted_context(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, empty_top_level: bool,
+) -> None:
+    writes: list[dict[str, Any]] = []
+
+    def record_mutation(self, mutator, *, create_if_missing=True):
+        assert self.state_dir == tmp_path / "wechat-state"
+        assert create_if_missing is False
+        next_payload, result = mutator({"bindings": {"ops": {
+            "to_user_id": "user_1",
+            "context_token": "bound-context",
+            "chat_key": "user_1",
+            "group_id": None,
+        }}})
+        if next_payload is not None:
+            writes.append(next_payload)
+        return result
+
+    monkeypatch.setattr(WechatClawbotStateStore, "mutate_bindings", record_mutation)
+    message = {
+        "from_user_id": "user_1",
+        "message_id": "current-message",
+        "text_item": {"text": "状态"},
+        "quote": {"context_token": "historical-context"},
+    }
+    if empty_top_level:
+        message["context_token"] = ""
+
+    result = refresh_wechat_clawbot_bindings_from_message(
+        base=tmp_path, label="ops", state_dir=str(tmp_path / "wechat-state"), message=message,
+    )
+
+    assert (result, [payload["bindings"]["ops"]["context_token"] for payload in writes]) == (
+        {"attempted": False, "updated_count": 0, "reason": "missing_context"}, [],
+    )
+
+
+@pytest.mark.parametrize("extractor,aliases", [
+    (message_id, ("message_id", "messageId", "msg_id", "msgId", "id")),
+    (message_context_token, ("context_token", "contextToken", "reply_context_token")),
+    (message_group_id, ("group_id", "groupId", "room_id", "roomId")),
+    (message_chat_key, ("chat_key", "chatKey", "conversation_id", "conversationId")),
+], ids=["message-id", "context-token", "group-id", "chat-key"])
+def test_wechat_clawbot_metadata_keeps_top_level_scalar_aliases(extractor, aliases) -> None:
+    for alias in aliases:
+        for value, expected in ((" current ", "current"), (0, "0"), (17, "17")):
+            assert extractor({alias: value, "quote": {alias: "historical"}}) == expected
+
+
+def test_wechat_clawbot_chat_key_falls_back_to_current_group_before_user() -> None:
+    assert message_chat_key({
+        "from_user_id": "user_1", "group_id": "current-group",
+        "quote": {"chat_key": "historical-chat"},
+    }) == "current-group"
+
+
+def test_wechat_clawbot_shared_string_parser_keeps_nested_response_support() -> None:
+    assert extract_first_string({"data": {"qrcode": "qr_1"}}, ("qrcode",)) == "qr_1"
+    assert extract_first_string({"result": {"bot_token": "bot_1"}}, ("bot_token",)) == "bot_1"
 
 
 def _write_minimal_bot_config(tmp_path: Path) -> Path:
@@ -479,7 +607,12 @@ def test_wechat_clawbot_message_adapter_builds_bot_request(tmp_path: Path) -> No
             "to_user_id": "user_1",
             "context_token": "ctx_1",
             "group_id": "group_1",
+            "chat_key": "group_1",
         },
+        chat_kind="group",
+        native_text="状态",
+        native_message_id="msg_1",
+        origin="direct_text",
     )
 
 
@@ -1986,7 +2119,6 @@ def test_expired_wechat_batch_terminal_reply_uses_existing_outbox(tmp_path, monk
     def forbidden(*args, **kwargs):
         raise AssertionError('expired message must not parse, prepare, execute or invoke a model')
     monkeypatch.setattr('src.application.bot.control.inbound_service._parse_command', forbidden)
-    monkeypatch.setattr('src.application.bot.control.inbound_service._run_bot', forbidden)
     replies = []
     class Client:
         def __init__(self, **kwargs):

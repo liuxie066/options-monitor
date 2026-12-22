@@ -63,14 +63,6 @@ _LOCAL_BINDINGS: tuple[BotToolBinding, ...] = (
         examples=("待确认", "/pending"),
         summary="list pending preview operations",
     ),
-    BotToolBinding(
-        intent_name="model_list",
-        tool_name="inbound.model",
-        commands=("/model",),
-        display_name="模型",
-        examples=("/model", "/model list"),
-        summary="list configured Bot model profiles",
-    ),
 )
 
 _SYSTEM_ARGUMENTS = frozenset(

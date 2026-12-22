@@ -9,7 +9,6 @@ import pytest
 
 from src.application.agent_tools import receipts
 from src.application.agent_tool_contracts import AgentToolError
-from src.application.bot.tools import build_tool_payload
 from src.application.receipt_query import receipt_event, receipt_matches
 from src.application.tool_execution import execute_tool
 from src.application.trades.inbox import query_trade_receipts
@@ -89,34 +88,11 @@ def test_receipt_facade_preserves_omitted_and_valid_filters(scoped_receipt_query
     assert data["coverage"]["scope"]["query"] == {**filters, "market": "HK"}
 
 
-@pytest.mark.parametrize("model_input", [{}, {"account": ""}])
-def test_receipt_payload_assembly_preserves_fixed_account_before_execution(scoped_receipt_query, model_input):
-    payload, error = build_tool_payload("receipt_read", model_input, fixed_input={"account": "sy"})
-
-    assert error is None
-    assert payload is not None
-    assert payload["account"] == "sy"
-    result = execute_tool("receipt_read", payload)
-    assert result["ok"] is True, result
-    assert {row["event_ref"]["source_event_id"] for row in result["data"]["rows"]} == {"1"}
-    assert result["data"]["coverage"]["scope"]["accounts"] == ["sy"]
-
-
-def test_receipt_payload_assembly_rejects_conflicting_fixed_account(scoped_receipt_query):
-    payload, error = build_tool_payload("receipt_read", {"account": "lx"}, fixed_input={"account": "sy"})
-
-    assert payload is None
-    assert error == "tool input conflicts with trusted scope: account"
-
-
 def test_closed_schema_and_config_scope(monkeypatch, tmp_path):
     _setup(monkeypatch, tmp_path, [])
     for payload in ({"account": "lx"}, {"market": "US"}, {"start_time": "2026-09-09T12:00:00"}, {"path": "/tmp/no"}, {"limit": 51}):
         with pytest.raises(AgentToolError):
             receipts.RECEIPT_READ_TOOL.call(payload)
-    for field in ("config_path", "authenticated_sender_id", "authority_scope"):
-        payload, error = build_tool_payload("receipt_read", {field: "forged"})
-        assert payload is None and error
     monkeypatch.setattr(receipts, "load_runtime_config", lambda **kw: (tmp_path / "config.hk.json", {}))
     with pytest.raises(AgentToolError, match="configured accounts"):
         receipts.RECEIPT_READ_TOOL.call({})

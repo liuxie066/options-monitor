@@ -19,7 +19,10 @@ def test_legacy_reports_declare_implementation_and_probe() -> None:
 
     for definition in REPORT_REGISTRY:
         assert definition.run_entry
-        assert definition.render_entries
+        if definition.report_id == "config_review":
+            assert definition.render_entries == ()
+        else:
+            assert definition.render_entries
         assert definition.state_dir
         if not definition.migrated:
             assert definition.legacy_probe is not None

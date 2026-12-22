@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 from copy import deepcopy
+from difflib import get_close_matches
+import math
 from typing import Any, Mapping
 
 from domain.domain.decision_state_fingerprint import canonical_sha256
-from domain.domain.symbol_identity import symbol_market
+from domain.domain.symbol_identity import canonical_symbol, symbol_market
 
 
 WHEEL_POLICY_SCHEMA = "wheel_policy.v2"
@@ -107,7 +109,7 @@ def _wheel_raw(config: Mapping[str, Any]) -> Mapping[str, Any]:
     raw = config.get("wheel")
     if raw is None and any(
         key in config
-        for key in {"call", "put", "activation_by_account", *WHEEL_LEGACY_POLICY_FIELDS}
+        for key in {"call", "put", "overrides", "activation_by_account", *WHEEL_LEGACY_POLICY_FIELDS}
     ):
         raw = config
     if raw is None:
@@ -145,6 +147,95 @@ def resolve_wheel_policy(raw: Mapping[str, Any] | None) -> dict[str, dict[str, A
             **dict(raw_put or {}),
         },
     }
+
+
+def validate_wheel_policy_side(raw: Mapping[str, Any], path: str) -> None:
+    """Validate a resolved direction with the existing configuration error semantics."""
+    if not isinstance(raw, Mapping):
+        raise ValueError(f"{path} must be an object")
+    unknown = sorted(str(key) for key in raw if key not in WHEEL_POLICY_FIELDS)
+    if unknown:
+        suggestions = []
+        for key in unknown:
+            match = get_close_matches(key, sorted(WHEEL_POLICY_FIELDS), n=1, cutoff=0.6)
+            if match:
+                suggestions.append(f"{key}->{match[0]}")
+        hint = f"; did you mean: {', '.join(suggestions)}" if suggestions else ""
+        raise ValueError(f"{path} contains unsupported keys: {', '.join(unknown)}{hint}")
+
+    def number(key: str, expected: str = "a number") -> float:
+        value = raw.get(key)
+        try:
+            if isinstance(value, bool):
+                raise ValueError
+            numeric = float(value)
+        except Exception:
+            raise ValueError(f"{path}.{key} must be {expected}") from None
+        if not math.isfinite(numeric):
+            raise ValueError(f"{path}.{key} must be a finite number")
+        return numeric
+
+    for key in ("min_dte", "max_dte"):
+        numeric = number(key, "an integer")
+        if not numeric.is_integer():
+            raise ValueError(f"{path}.{key} must be an integer")
+        if int(numeric) <= 0:
+            raise ValueError(f"{path}.{key} must be > 0")
+    if int(raw["min_dte"]) > int(raw["max_dte"]):
+        raise ValueError(f"{path}.min_dte must be <= {path}.max_dte")
+    for key in ("min_abs_delta", "max_abs_delta", "min_annualized_net_premium_return", "max_spread_ratio"):
+        value = number(key)
+        if value <= 0 or value > 1:
+            raise ValueError(f"{path}.{key} must be within (0, 1]")
+    if float(raw["min_abs_delta"]) > float(raw["max_abs_delta"]):
+        raise ValueError(f"{path}.min_abs_delta must be <= {path}.max_abs_delta")
+    if number("min_net_premium_cny") <= 0:
+        raise ValueError(f"{path}.min_net_premium_cny must be > 0")
+    for key in ("min_open_interest", "min_volume", "min_iv_rv_ratio", "min_iv_minus_rv"):
+        if number(key) < 0:
+            raise ValueError(f"{path}.{key} must be >= 0")
+
+
+def normalize_wheel_overrides(raw: Any, *, market: str | None = None) -> dict[str, Any]:
+    """Normalize sparse overlays without consulting runtime aliases or ordinary pools."""
+    if not isinstance(raw, Mapping):
+        raise ValueError("wheel.overrides must be an object")
+    expected = _normalized_market(market) if market is not None else None
+    out = {}
+    seen = set()
+    for key, block in raw.items():
+        if not isinstance(key, str):
+            raise ValueError("wheel.overrides symbol keys must be strings")
+        symbol = canonical_symbol(key)
+        actual = str(symbol_market(symbol) or "").lower()
+        if not symbol or actual not in {"us", "hk"} or (expected and actual != expected):
+            raise ValueError("wheel.overrides symbol market mismatch")
+        expected = actual
+        if symbol in seen:
+            raise ValueError("wheel.overrides duplicate canonical symbol")
+        seen.add(symbol)
+        if not isinstance(block, Mapping) or set(block) - {"call", "put"}:
+            raise ValueError("wheel.overrides symbol must contain only call/put objects")
+        sides = {}
+        for side, fields in block.items():
+            if not isinstance(fields, Mapping) or set(fields) - WHEEL_POLICY_FIELDS:
+                raise ValueError("wheel.overrides direction contains unsupported fields")
+            if any(value is None or isinstance(value, bool) for value in fields.values()):
+                raise ValueError("wheel.overrides values cannot be null or boolean")
+            if fields:
+                sides[side] = dict(fields)
+        if sides:
+            out[symbol] = sides
+    return out
+
+
+def resolve_wheel_symbol_policy(config: Mapping[str, Any], *, symbol: str, direction: str) -> dict[str, Any]:
+    if direction not in {"call", "put"}:
+        raise ValueError("Wheel direction must be call or put")
+    raw = _wheel_raw(config)
+    overlays = normalize_wheel_overrides(raw.get("overrides", {}))
+    return {**resolve_wheel_policy(raw)[direction],
+            **overlays.get(canonical_symbol(symbol), {}).get(direction, {})}
 
 
 def normalize_wheel_activation_descriptor(raw: Mapping[str, Any]) -> dict[str, int | None]:
@@ -209,7 +300,7 @@ def materialize_wheel_config(raw: Mapping[str, Any] | None) -> dict[str, Any]:
         raise ValueError("wheel must be an object")
     policy = resolve_wheel_policy(source)
     accounts = normalize_wheel_accounts(source.get("accounts", []))
-    return {
+    out = {
         **dict(source),
         "accounts": accounts,
         "call": policy["call"],
@@ -218,6 +309,12 @@ def materialize_wheel_config(raw: Mapping[str, Any] | None) -> dict[str, Any]:
             source.get("activation_by_account")
         ),
     }
+    overlays = normalize_wheel_overrides(source.get("overrides", {}))
+    out.pop("overrides", None)
+    if overlays:
+        out["overrides"] = overlays
+    return out
+
 
 
 def build_wheel_policy_payload(
@@ -227,13 +324,17 @@ def build_wheel_policy_payload(
     account: str,
 ) -> dict[str, Any]:
     policy = resolve_wheel_policy(_wheel_raw(config))
-    return {
+    out = {
         "schema_version": WHEEL_POLICY_SCHEMA,
         "market": _normalized_market(market),
         "account": _normalized_account(account),
         "call": policy["call"],
         "put": policy["put"],
     }
+    overlays = normalize_wheel_overrides(_wheel_raw(config).get("overrides", {}), market=market)
+    if overlays:
+        out["overrides"] = overlays
+    return out
 
 
 def build_wheel_policy_hash(
@@ -507,6 +608,9 @@ __all__ = [
     "resolve_wheel_activation_descriptor",
     "resolve_wheel_config",
     "resolve_wheel_policy",
+    "normalize_wheel_overrides",
+    "validate_wheel_policy_side",
+    "resolve_wheel_symbol_policy",
     "wheel_policy_sha256",
 ]
 

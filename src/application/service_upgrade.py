@@ -31,6 +31,7 @@ from src.application.runtime_config_freshness import (
     check_runtime_config_freshness,
     check_runtime_config_identity,
 )
+from src.application.service_deploy import GROUP_QUERY_REVIEW, has_group_query_deployment, is_group_query_unit
 from src.application.service_drift import (
     SERVICE_ACTIVATION_POLICY_ENSURE_ACTIVE,
     SERVICE_ACTIVATION_POLICY_PRESERVE_EXISTING,
@@ -588,7 +589,7 @@ def _restart_service_names(profile: dict[str, Any]) -> list[str]:
         names = [str(item.get("name") if isinstance(item, dict) else item or "").strip() for item in services]
     out: list[str] = []
     for name in names:
-        if not name.endswith(".service"):
+        if not name.endswith(".service") or is_group_query_unit(name):
             continue
         if (
             not explicit
@@ -873,6 +874,8 @@ def _restart_services_from_loaded_profile(
     if provider != "systemd":
         raise ServiceTransitionError("unsupported service provider", status="unsupported_service_provider", remediation=[])
     command_prefix, command_source = _restart_command_policy(profile)
+    if has_group_query_deployment({"command_prefix": command_prefix}):
+        raise ServiceTransitionError(GROUP_QUERY_REVIEW, status=GROUP_QUERY_REVIEW)
     failed: list[str] = []
     command_by_service: dict[str, list[str]] = {}
     for name in _restart_service_names(profile):
@@ -906,6 +909,9 @@ def _post_upgrade_service_health(
 ) -> dict[str, Any]:
     if not profile:
         return {"ok": True, "status": "skipped", "reason": "service_profile_missing", "checks": [], "failed_checks": []}
+    if has_group_query_deployment(profile):
+        return {"ok": False, "status": GROUP_QUERY_REVIEW, "reason": GROUP_QUERY_REVIEW,
+                "checks": [], "failed_checks": []}
     provider = str(profile.get("service_provider") or "").strip().lower()
     if provider not in {"systemd", "launchd"}:
         return {"ok": False, "status": "unsupported", "reason": f"unsupported_provider:{provider or 'missing'}", "checks": [], "failed_checks": []}
@@ -1300,6 +1306,8 @@ def _reconcile_services_from_current_release(
     Forward upgrade, explicit rollback and failure compensation must use the
     release now current. A standalone controller need not be that release.
     """
+    if has_group_query_deployment(_load_service_profile(runtime)):
+        raise ServiceTransitionError(GROUP_QUERY_REVIEW, status=GROUP_QUERY_REVIEW)
     command = [
         str(target_dir / "om"),
         "service",
@@ -2211,15 +2219,32 @@ def _venv_python(venv_dir: Path) -> Path:
     return venv_dir / "bin" / "python"
 
 
+_DETERMINISTIC_BOT_SMOKE_IMPORT = (
+    "import src.application.bot.control.inbound_service; "
+    "import src.application.bot.control.audit; "
+    "import src.application.bot.control.runtime; "
+    "import src.application.bot.host_store; "
+    "import src.application.bot.host_schema"
+)
+
+
 def _ensure_bot_runtime(
     target_dir: Path,
     run_cmd: Callable[..., Any],
     operations: list[dict[str, Any]],
 ) -> dict[str, Any]:
     readiness = _runtime_readiness(release_dir=target_dir)
-    _run_required([str(_release_python(target_dir)), "-c",
-                   "import src.application.bot.host; import src.application.bot.runtime"],
-                  cwd=target_dir, run_cmd=run_cmd, operations=operations, timeout=30)
+    _run_required(
+        [
+            str(_release_python(target_dir)),
+            "-c",
+            _DETERMINISTIC_BOT_SMOKE_IMPORT,
+        ],
+        cwd=target_dir,
+        run_cmd=run_cmd,
+        operations=operations,
+        timeout=30,
+    )
     return readiness
 
 
@@ -3371,6 +3396,9 @@ def _config_error_codes(*results: dict[str, Any], version_ok: bool) -> list[str]
 
 
 def _compact_service_health(raw: Any, *, profile: dict[str, Any]) -> dict[str, Any]:
+    if has_group_query_deployment(profile):
+        return {"ok": False, "status": GROUP_QUERY_REVIEW, "source": "service_profile",
+                "provider": profile.get("service_provider"), "services": {}}
     if not isinstance(raw, dict):
         provider = str(profile.get("service_provider") or "").strip().lower() if profile else ""
         return {"ok": True, "status": "unknown", "source": "upgrade_status", "provider": provider, "services": {}}
@@ -3461,7 +3489,12 @@ def _switch_current_symlink(*, current_link: Path, target_dir: Path) -> None:
 
 
 def _runtime_readiness(*, release_dir: Path) -> dict[str, Any]:
-    if not (release_dir / "src/application/bot/runtime.py").is_file():
+    has_deterministic = (
+        (release_dir / "src/application/bot/control/inbound_service.py").is_file()
+        and (release_dir / "src/application/bot/host_store.py").is_file()
+    )
+    has_legacy_python = (release_dir / "src/application/bot/runtime.py").is_file()
+    if not (has_deterministic or has_legacy_python):
         raise ServiceTransitionError(
             f"Unsupported Bot runtime in release: {release_dir}; a Python Bot release is required",
             status="unsupported_runtime",
@@ -3540,6 +3573,9 @@ def _restore_services_from_release(
     activation_policy: str, preserved_activation_states: dict[str, dict[str, str]],
     run_cmd: Callable[..., Any], operations: list[dict[str, Any]],
 ) -> dict[str, Any]:
+    if (has_group_query_deployment(previous_profile)
+            or has_group_query_deployment(_load_service_profile(runtime_root))):
+        raise ServiceTransitionError(GROUP_QUERY_REVIEW, status=GROUP_QUERY_REVIEW)
     request = {
         "profile": previous_profile, "repo_root": str(repo_link),
         "runtime_root": str(runtime_root), "restart_services": restart_services,
@@ -3750,6 +3786,9 @@ def service_upgrade(
     now_fn: Callable[[], datetime] | None = None,
 ) -> dict[str, Any]:
     runtime = Path(runtime_root).expanduser().resolve()
+    if has_group_query_deployment(_load_service_profile(runtime)):
+        return {"ok": False, "status": GROUP_QUERY_REVIEW, "operation": "upgrade",
+                "confirmed": bool(confirm), "changed": False, "operations": []}
     if error := _deployment_user_error(runtime):
         return {**error, "operation": "upgrade", "confirmed": bool(confirm)}
     with ExitStack() as transition_stack:
@@ -3884,6 +3923,9 @@ def service_upgrade(
         previous_dir = repo
         asset_dir = Path(plugin_asset_dir).expanduser().resolve() if plugin_asset_dir is not None else None
         pre_upgrade_profile = _load_service_profile(runtime)
+        if has_group_query_deployment(pre_upgrade_profile):
+            return {"ok": False, "status": GROUP_QUERY_REVIEW, "operation": "upgrade",
+                    "confirmed": bool(confirm), "changed": False, "operations": []}
         preserved_activation_states: dict[str, dict[str, str]] = {}
         warnings = [] if repo_root_is_symlink else ["confirmed upgrade requires repo_root to be a current symlink"]
         bundled = _is_runtime_bundle(repo)
@@ -4439,6 +4481,9 @@ def service_rollback(
     now_fn: Callable[[], datetime] | None = None,
 ) -> dict[str, Any]:
     runtime = Path(runtime_root).expanduser().resolve()
+    if has_group_query_deployment(_load_service_profile(runtime)):
+        return {"ok": False, "status": GROUP_QUERY_REVIEW, "operation": "rollback",
+                "confirmed": bool(confirm), "changed": False, "operations": []}
     if error := _deployment_user_error(runtime):
         return {**error, "operation": "rollback", "confirmed": bool(confirm)}
     with ExitStack() as transition_stack:
@@ -4530,6 +4575,9 @@ def service_rollback(
             except runtime_bundle.RuntimeBundleError as exc:
                 return {**status_base, "ok": False, "status": "invalid_runtime_bundle", "error": str(exc), "changed": False, "operations": operations}
         previous_profile = _load_service_profile(runtime)
+        if has_group_query_deployment(previous_profile):
+            return {"ok": False, "status": GROUP_QUERY_REVIEW, "operation": "rollback",
+                    "confirmed": bool(confirm), "changed": False, "operations": []}
         preserved_activation_states: dict[str, dict[str, str]] = {}
         if not confirm:
             try:

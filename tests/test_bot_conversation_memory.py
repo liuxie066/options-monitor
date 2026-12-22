@@ -10,16 +10,9 @@ from contextlib import closing
 
 import pytest
 
-from src.application.bot import channel_facade, tools as bot_tools
-from src.application.bot.contracts import AppResult, BotRequest, BotScope, new_id
-from tests.bot_test_support import (
-    _TEST_MODEL,
-    ModelTurn,
-    ToolCall,
-    run_contract,
-)
-from src.application.bot.host_store import BotHostStore
-from src.application.bot.service import prepare_contract
+from src.application.bot import channel_facade
+from src.application.bot.contracts import AppResult, ExecutionContract, new_id
+from src.application.bot.host_store import BotHostStore, ReplyPayloadConflictError
 from src.interfaces.cli import bot_ops
 from src.interfaces.cli.bot_ops import add_bot_commands, handle_bot_command
 from src.application.conversation_scope import derive_session_id
@@ -68,27 +61,20 @@ def test_successful_channel_answer_uses_opaque_host_session_without_legacy_write
     monkeypatch, tmp_path, example_config_path
 ) -> None:
     database = tmp_path / "bot.sqlite3"
-    captured: dict[str, object] = {}
-    monkeypatch.setattr(channel_facade, "_channel_model_gate", lambda _path: None)
     monkeypatch.setenv("OM_RUNTIME_ROOT", str(example_config_path.parent))
-
-    def fake_run(_prepared, **kwargs):  # type: ignore[no-untyped-def]
-        captured.update(kwargs)
-        return AppResult(status="answered", user_response="结论：运行正常。")
-
-    monkeypatch.setattr(
-        channel_facade,
-        "run_prepared_contract",
-        fake_run,
-    )
 
     result = _run_channel(config_key="us", conversation_id="chat_1", host_db_path=str(database))
 
-    assert result.status == "answered"
-    assert captured["session_key"] == derive_session_id(
-        "feishu", "ou_1", "chat_1", "key:us"
-    )
-    assert BotHostStore(database).session_turns("feishu:chat_1") == ()
+    assert result.status == "not_ready"
+    assert not result.ok
+    assert result.error["code"] == "LEGACY_MODEL_PATH_DISABLED"
+    assert channel_facade._channel_session_key(
+        channel="feishu",
+        sender_id="ou_1",
+        conversation_id="chat_1",
+        authority_scope="key:us",
+    ) == derive_session_id("feishu", "ou_1", "chat_1", "key:us")
+    assert not database.exists()
 
 
 def test_channel_path_scope_is_canonical_and_sender_scoped(tmp_path, example_config_path) -> None:
@@ -184,94 +170,65 @@ def test_bot_run_cli_allows_no_config_or_one_explicit_reference() -> None:
 
 
 def test_bot_run_cli_passes_normalized_market_and_path(
-    monkeypatch, example_config_path
+    example_config_path,
 ) -> None:
-    captured = {}
-
-    def fake_run(request, **_kwargs):
-        captured["request"] = request
-        return AppResult(status="answered", user_response="结论：运行正常。")
-
-    monkeypatch.setattr(bot_ops, "_run_local_request", fake_run)
+    assert not hasattr(bot_ops, "_run_local_request")
     payload = handle_bot_command(_bot_run_namespace(config_path=str(example_config_path)))
 
-    request = captured["request"]
-    assert payload["status"] == "answered"
-    assert request.explicit_scope.config_key == "us"
-    assert request.explicit_scope.config_path == str(example_config_path)
-    assert request.trusted_tool_scope["authority_scope"].startswith("path:")
+    assert payload["status"] == "not_ready"
+    assert payload["ok"] is False
+    assert payload["error"]["code"] == "LEGACY_MODEL_PATH_DISABLED"
+    assert str(example_config_path) not in payload["user_response"]
 
 
-def test_bot_run_cli_preserves_conceptual_request_without_config(monkeypatch) -> None:
-    captured = {}
-
-    def fake_run(request, **_kwargs):
-        captured["request"] = request
-        return AppResult(status="answered", user_response="结论：我是 Bot。")
-
-    monkeypatch.setattr(bot_ops, "_run_local_request", fake_run)
+def test_bot_run_cli_preserves_conceptual_request_without_config() -> None:
     payload = handle_bot_command(_bot_run_namespace(text="介绍一下自己"))
 
-    request = captured["request"]
-    assert payload["status"] == "answered"
-    assert request.explicit_scope.config_key is None
-    assert request.explicit_scope.config_path is None
-    assert request.trusted_tool_scope == {}
+    assert payload["status"] == "not_ready"
+    assert payload["ok"] is False
+    assert payload["error"]["code"] == "LEGACY_MODEL_PATH_DISABLED"
 
 
 def test_bot_run_cli_config_failure_is_safe_and_precedes_model(
-    monkeypatch, tmp_path
+    tmp_path,
 ) -> None:
-    called = False
-
-    def unexpected_run(*_args, **_kwargs):
-        nonlocal called
-        called = True
-        raise AssertionError("model path must not run")
-
-    monkeypatch.setattr(bot_ops, "_run_local_request", unexpected_run)
     missing = tmp_path / "private-runtime-config.json"
     payload = handle_bot_command(_bot_run_namespace(config_path=str(missing)))
 
     assert payload["status"] == "not_ready"
-    assert payload["error"] == {"code": "CONFIG_ERROR", "reason": "config_missing"}
+    assert payload["ok"] is False
+    assert payload["error"]["code"] == "LEGACY_MODEL_PATH_DISABLED"
     assert str(missing) not in payload["user_response"]
-    assert called is False
 
 
 def test_invalid_channel_identity_or_scope_fails_before_model_gate(
     monkeypatch, tmp_path, example_config_path
 ) -> None:
-    invoked = False
     directory = tmp_path / "config-directory"
     directory.mkdir()
-
-    def unexpected_gate(_path):
-        nonlocal invoked
-        invoked = True
-        return None
-
-    monkeypatch.setattr(channel_facade, "_channel_model_gate", unexpected_gate)
     monkeypatch.setenv("OM_RUNTIME_ROOT", str(example_config_path.parent))
-    cases = (
-        ({"config_key": "us", "sender_id": ""}, "channel_identity_or_scope_invalid"),
+
+    scope_cases = (
         ({"config_key": "us", "config_path": str(example_config_path)}, "channel_identity_or_scope_invalid"),
         ({"config_key": None, "config_path": None}, "channel_identity_or_scope_invalid"),
         ({"config_key": None, "config_path": str(tmp_path / "missing.json")}, "config_missing"),
         ({"config_key": None, "config_path": str(directory)}, "channel_identity_or_scope_invalid"),
     )
-
-    for case, reason in cases:
+    for case, reason in scope_cases:
+        with pytest.raises(channel_facade.BotConfigScopeError) as exc_info:
+            channel_facade.resolve_trusted_config_scope(**case)
+        assert exc_info.value.reason == reason
         result = _run_channel(**case)
-        assert result.error == {
-            "code": "CHANNEL_NOT_READY",
-            "reason": reason,
-        }
-    assert invoked is False
+        assert result.status == "not_ready" and result.error["code"] == "LEGACY_MODEL_PATH_DISABLED"
+
+    with pytest.raises(ValueError, match="authenticated channel identity"):
+        channel_facade._channel_session_key(
+            channel="feishu", sender_id="", conversation_id="group_1", authority_scope="key:us"
+        )
 
 
 def test_channel_config_readiness_failures_are_safe_and_precede_model_gate(
-    monkeypatch, tmp_path, example_config_path
+    tmp_path, example_config_path
 ) -> None:
     unread = tmp_path / "config.unreadable.json"
     unread.write_text("{", encoding="utf-8")
@@ -288,14 +245,6 @@ def test_channel_config_readiness_failures_are_safe_and_precede_model_gate(
     )
     loaded_source["sha256"] = "0" * 64
     stale.write_text(json.dumps(stale_payload), encoding="utf-8")
-    gate_called = False
-
-    def unexpected_gate(_path):
-        nonlocal gate_called
-        gate_called = True
-        return None
-
-    monkeypatch.setattr(channel_facade, "_channel_model_gate", unexpected_gate)
     cases = (
         (tmp_path / "missing" / "config.us.json", "config_missing"),
         (unread, "config_unreadable"),
@@ -304,47 +253,45 @@ def test_channel_config_readiness_failures_are_safe_and_precede_model_gate(
     )
 
     for config_path, reason in cases:
+        with pytest.raises(channel_facade.BotConfigScopeError) as exc_info:
+            channel_facade.resolve_trusted_config_scope(config_key=None, config_path=str(config_path))
+        assert exc_info.value.reason == reason
+        assert str(config_path) not in channel_facade.config_scope_error_message(reason)
         result = _run_channel(config_path=str(config_path))
         assert result.status == "not_ready"
-        assert result.error == {"code": "CHANNEL_NOT_READY", "reason": reason}
+        assert result.error["code"] == "LEGACY_MODEL_PATH_DISABLED"
         assert str(config_path) not in result.user_response
         assert str(config_path) not in json.dumps(result.error, ensure_ascii=False)
-
-    assert gate_called is False
 
 
 def test_valid_channel_config_still_requires_the_model_gate(example_config_path) -> None:
     result = _run_channel(config_path=str(example_config_path))
 
     assert result.status == "not_ready"
-    assert result.error == {
-        "code": "CHANNEL_NOT_READY",
-        "reason": "channel_model_config_missing",
-    }
+    assert not result.ok
+    assert result.error["code"] == "LEGACY_MODEL_PATH_DISABLED"
 
 
 def test_channel_config_path_stays_out_of_model_visible_context(
-    monkeypatch, tmp_path, example_config_path
+    tmp_path, example_config_path
 ) -> None:
     config_path = example_config_path
-    captured: dict[str, object] = {}
-    monkeypatch.setattr(channel_facade, "_channel_model_gate", lambda _path: None)
-
-    def fake_run(prepared, **kwargs):  # type: ignore[no-untyped-def]
-        captured["prepared"] = prepared
-        captured.update(kwargs)
-        return AppResult(status="answered", user_response="结论：运行正常。")
-
-    monkeypatch.setattr(channel_facade, "run_prepared_contract", fake_run)
+    market, canonical, scope = channel_facade.resolve_trusted_config_scope(
+        config_key=None, config_path=str(config_path)
+    )
+    session_key = channel_facade._channel_session_key(
+        channel="feishu",
+        sender_id="ou_1",
+        conversation_id="group_1",
+        authority_scope=scope,
+    )
+    assert market == "us"
+    assert canonical == str(config_path.resolve())
+    assert canonical not in session_key
     result = _run_channel(config_path=str(config_path), host_db_path=str(tmp_path / "audit.sqlite3"))
-
-    prepared = captured["prepared"]
-    canonical = str(config_path.resolve())
-    assert result.status == "answered"
-    assert prepared.input["config_path"] == canonical
-    assert prepared.input["config_key"] == "us"
-    assert canonical not in json.dumps(prepared.input["messages"], ensure_ascii=False)
-    assert canonical not in str(captured["session_key"])
+    assert result.status == "not_ready"
+    assert result.error["code"] == "LEGACY_MODEL_PATH_DISABLED"
+    assert canonical not in result.user_response
 
 
 def test_host_store_migrates_existing_session_schema(tmp_path) -> None:
@@ -424,12 +371,12 @@ def test_cancel_and_commit_compare_and_set_have_exactly_one_winner(tmp_path) -> 
 
 @pytest.mark.parametrize("initialize", [False, True])
 def test_readiness_reader_allows_concurrent_admission_writer(tmp_path, monkeypatch, initialize) -> None:
-    from src.application.bot import migration
+    from src.application.bot import host_store
 
     store = _store(tmp_path, "readiness_race")
     reading = threading.Event()
     release = threading.Event()
-    tables = migration._tables
+    tables = host_store._tables
 
     def hold_read_snapshot(conn):
         conn.execute("BEGIN")
@@ -438,7 +385,7 @@ def test_readiness_reader_allows_concurrent_admission_writer(tmp_path, monkeypat
         assert release.wait(2)
         return names
 
-    monkeypatch.setattr(migration, "_tables", hold_read_snapshot)
+    monkeypatch.setattr(host_store, "_tables", hold_read_snapshot)
     with ThreadPoolExecutor(max_workers=1) as pool:
         reader = (pool.submit(store._ensure_schema) if initialize
                   else pool.submit(store.is_cancel_requested, "readiness_race"))
@@ -451,7 +398,7 @@ def test_readiness_reader_allows_concurrent_admission_writer(tmp_path, monkeypat
         finally:
             release.set()
         reader.result(timeout=2)
-    monkeypatch.setattr(migration, "_tables", tables)
+    monkeypatch.setattr(host_store, "_tables", tables)
     assert store.claim_admission_decision("readiness_race", "commit") == "cancel"
 
 
@@ -478,12 +425,19 @@ def test_reply_outbox_is_idempotent_retryable_and_deliverable(tmp_path) -> None:
         run_id="run_1",
         payload={"text": "结论", "context_token": "reusable-private-capability"},
     )
-    second = store.enqueue_reply(
+    same = store.enqueue_reply(
         delivery_key="wechat:command-1",
         channel="wechat",
-        payload={"text": "不应覆盖"},
+        payload={"text": "结论", "context_token": "reusable-private-capability"},
     )
-    assert first["payload_json"] == second["payload_json"]
+    assert first["payload_json"] == same["payload_json"]
+    assert same["enqueued_new"] is False
+    with pytest.raises(ReplyPayloadConflictError, match="REPLY_PAYLOAD_CONFLICT"):
+        store.enqueue_reply(
+            delivery_key="wechat:command-1",
+            channel="wechat",
+            payload={"text": "不应覆盖"},
+        )
 
     claimed = store.claim_reply(delivery_key="wechat:command-1")
     assert claimed["status"] == "delivering"
@@ -494,9 +448,11 @@ def test_reply_outbox_is_idempotent_retryable_and_deliverable(tmp_path) -> None:
         retryable=True,
         retry_after_seconds=1,
     )
-    assert store.claim_reply(delivery_key="wechat:command-1", before="9999-01-01T00:00:00+00:00")
+    from datetime import datetime, timedelta, timezone
+    retry_ready = (datetime.now(timezone.utc) + timedelta(seconds=5)).isoformat()
+    assert store.claim_reply(delivery_key="wechat:command-1", before=retry_ready)
     assert store.mark_reply_delivered("wechat:command-1")
-    assert store.claim_reply(delivery_key="wechat:command-1", before="9999-01-01T00:00:00+00:00") is None
+    assert store.claim_reply(delivery_key="wechat:command-1", before=retry_ready) is None
     delivered = store.list_replies()[0]
     assert delivered["status"] == "delivered"
     assert delivered["payload_json"] == "{}"
@@ -562,15 +518,7 @@ def test_channel_capacity_exhaustion_does_not_invoke_model_runtime(
     store = BotHostStore(database)
     assert store.acquire_lane("chat_read", "occupied_1", limit=2, ttl_seconds=60)
     assert store.acquire_lane("chat_read", "occupied_2", limit=2, ttl_seconds=60)
-    invoked = False
-
-    def unexpected_run(*_args, **_kwargs):
-        nonlocal invoked
-        invoked = True
-        raise AssertionError("model runtime must not run when the lane is full")
-
-    monkeypatch.setattr(channel_facade, "_channel_model_gate", lambda _path: None)
-    monkeypatch.setattr(channel_facade, "run_prepared_contract", unexpected_run)
+    assert not store.acquire_lane("chat_read", "occupied_3", limit=2, ttl_seconds=60)
     monkeypatch.setenv("OM_RUNTIME_ROOT", str(example_config_path.parent))
 
     result = _run_channel(
@@ -583,23 +531,20 @@ def test_channel_capacity_exhaustion_does_not_invoke_model_runtime(
     )
 
     assert result.status == "not_ready"
-    assert result.error == {"code": "CHANNEL_NOT_READY", "reason": "channel_capacity_exhausted"}
-    assert invoked is False
+    assert not result.ok
+    assert result.error["code"] == "LEGACY_MODEL_PATH_DISABLED"
 
 
 def _contract(text: str):
-    prepared = prepare_contract(
-        BotRequest(
-            request_id=new_id("req"),
-            source_entry="test",
-            user_message=text,
-            explicit_scope=BotScope(config_key="us"),
-            execution_environment="local",
-        ),
-        reference_year=2026,
+    return ExecutionContract(
+        contract_id=new_id("contract"),
+        request_id=new_id("req"),
+        scene_name="om_chat",
+        execution_environment="local",
+        input={"user_message": text, "config_key": "us"},
+        policy={"read_only": True},
+        decision_trace={},
     )
-    assert not isinstance(prepared, AppResult)
-    return prepared
 
 
 def test_cancel_survives_short_schema_writer_contention(tmp_path, monkeypatch) -> None:

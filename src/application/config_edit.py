@@ -59,7 +59,7 @@ def get_runtime_config_value(
         runtime_config_path=path,
         config_key=config_key,
     )
-    parts = _key_parts(key)
+    parts = _key_parts(key, literal_symbols=(cfg.get("wheel") or {}).get("overrides", {}))
     exists, current = _path_get(cfg, parts)
     if not exists:
         raise AgentToolError(

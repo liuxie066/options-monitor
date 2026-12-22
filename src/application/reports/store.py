@@ -3,7 +3,7 @@
 Layout::
 
     <runtime_root>/reports/<report_id>/<run_id>/run.json
-    <runtime_root>/reports/<report_id>/<run_id>/report.md
+    <runtime_root>/reports/<report_id>/<run_id>/candidate_evidence.json (config_review)
     <runtime_root>/reports/<report_id>/<run_id>/report.json
 
 ``run_id`` starts with a UTC timestamp so lexical ordering is chronological.

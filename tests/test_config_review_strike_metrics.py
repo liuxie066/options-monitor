@@ -8,8 +8,8 @@ from pathlib import Path
 import pytest
 
 from src.application.reports.strike_metrics import (
-    DIRECTIONS, EVIDENCE_SCHEMA, assess_boundary, load_candidate_evidence,
-    previous_week, review_window, report_conclusion, summarize_rejections, unavailable_evidence,
+    DIRECTIONS, EVIDENCE_SCHEMA, load_candidate_evidence,
+    previous_week, review_window, summarize_rejections, unavailable_evidence,
 )
 
 NOW = datetime(2026, 11, 12, 4, tzinfo=timezone.utc)
@@ -38,12 +38,6 @@ def _evidence(*, n=30, rejected=30, legacy=False, marked=True, mode="put", reaso
             "source": {"fixture": True}, "snapshots": snapshots, "errors": [], "excluded_runs": 0}
 
 
-def _assess(evidence, *, spot=115, path="sell_put.max_strike", enabled=True, timestamp=None):
-    return assess_boundary(market="US", symbol="NVDA", path=path, value=100,
-                           enabled=enabled, price={"value": spot, "source": "fixture", "observed_at_utc": timestamp or NOW.isoformat()},
-                           evidence=evidence, now=NOW)
-
-
 def _load(tmp_path, evidence):
     path = tmp_path / "evidence.json"
     path.write_text(json.dumps(evidence))
@@ -55,7 +49,7 @@ def _load(tmp_path, evidence):
                                                                      (0, False, 105, "观察", 100),
                                                                      (30, True, 105, "观察", None),
                                                                      (30, True, 105, "观察", "unavailable")])
-def test_real_report_cli_persists_each_conclusion(tmp_path, monkeypatch, capsys, rejected, marked, spot, expected, threshold):
+def test_real_report_cli_persists_raw_evidence(tmp_path, monkeypatch, capsys, rejected, marked, spot, expected, threshold):
     from src.interfaces.cli import report_ops
     from src.interfaces.cli.main import parse_args
 
@@ -81,22 +75,17 @@ def test_real_report_cli_persists_each_conclusion(tmp_path, monkeypatch, capsys,
     receipt = json.loads(capsys.readouterr().out)
     run_dir = Path(receipt["run_dir"])
     payload = json.loads((run_dir / "report.json").read_text())
-    markdown = (run_dir / "report.md").read_text()
-    assert payload["conclusion"]["state"] == receipt["summary"]["conclusion"] == expected
-    assert f"**结论：{expected}**" in markdown
-    assert "## 行权价边界筛选" in (run_dir / "detail.md").read_text()
+    assert "conclusion" not in payload and "conclusion" not in receipt["summary"]
+    assert "boundary_assessments" not in payload
+    assert not (run_dir / "report.md").exists()
+    assert not (run_dir / "detail.md").exists()
     assert (run_dir / "candidate_evidence.json").is_file()
     assert payload["period"] == receipt["summary"]["period"]
     if marked and isinstance(threshold, (int, float)):
         assert payload["period"] == fixture["period"]
-        assert "11/12 11:55" in markdown
-        assert fixture["period"]["label"] in (run_dir / "detail.md").read_text()
-    if expected == "无需调整":
-        assert payload["strike_rejections"]["count"] == 0
-    if not marked or threshold is None or threshold == "unavailable":
+        assert payload["strike_rejections"]["count"] == rejected
+    else:
         assert payload["strike_rejections"]["count"] is None
-        coverage_text = "历史记录缺失" if payload["strike_rejections"]["coverage"] == "unavailable" else "部分历史记录不完整"
-        assert coverage_text in markdown
 
 
 def test_week_uses_shanghai_complete_calendar_week():
@@ -119,15 +108,11 @@ def test_old_and_unmarked_history_are_unknown_not_zero(tmp_path):
     assert metric["legacy_hard_strike_count"] == 30
 
 
-def test_marked_complete_zero_is_real_zero_and_can_need_no_adjustment(tmp_path):
+def test_marked_complete_zero_is_real_zero(tmp_path):
     evidence = _load(tmp_path, _evidence(rejected=0))
     metric = summarize_rejections(evidence)
     assert metric["coverage"] == "complete" and metric["count"] == 0
     assert metric["direction_counts"] == dict.fromkeys(DIRECTIONS, 0)
-    assessment = _assess(evidence, spot=105)
-    assert assessment["conclusion"] == "无需调整"
-    assert assessment["N"] == 30 and assessment["R"] == 0
-    assert report_conclusion([assessment], [])["state"] == "无需调整"
 
 
 def test_positive_unmarked_and_mixed_history_are_partial(tmp_path):
@@ -137,7 +122,6 @@ def test_positive_unmarked_and_mixed_history_are_partial(tmp_path):
     metric = summarize_rejections(loaded)
     assert metric["coverage"] == "partial" and metric["count"] is None
     assert metric["observed_count"] == 30
-    assert _assess(loaded)["conclusion"] == "观察"
 
 
 def test_directions_union_repeated_reason_and_distinct_contracts(tmp_path):
@@ -171,73 +155,10 @@ def test_all_direction_reason_codes_are_counted(tmp_path, reason):
     assert metric["direction_counts"][reason] == 30
 
 
-def test_recommendation_counts_only_strike_and_current_same_value(tmp_path):
-    evidence = _load(tmp_path, _evidence(extra=10))
-    row = _assess(evidence)
-    assert (row["N"], row["R"], row["C"], row["unique_contracts"], row["rejection_dates"]) == (30, 30, 20, 6, 3)
-    assert row["conclusion"] == "建议调整"
-    assert row["distance_pct"] == 15
-    assert _assess(evidence, spot=114.999999)["conclusion"] == "观察"
-    # A dynamic bound may reject, but cannot be attributed to the current config.
-    for snapshot in evidence["snapshots"]:
-        for candidate in snapshot["candidate_decisions"]:
-            candidate["normalized_input"]["policy_max_strike"] = 110
-    assert _assess(evidence)["N"] == 0
-    assert _assess(evidence)["conclusion"] == "观察"
-    assert summarize_rejections(evidence)["count"] == 30
-
-
-@pytest.mark.parametrize("n,rejected,extra,expected", [(29, 29, 0, "观察"), (30, 19, 0, "观察"),
-                                                       (100, 29, 0, "观察"), (100, 30, 0, "建议调整"),
-                                                       (30, 30, 11, "观察")])
-def test_recommendation_sample_count_and_rate_edges(tmp_path, n, rejected, extra, expected):
-    assert _assess(_load(tmp_path, _evidence(n=n, rejected=rejected, extra=extra)))["conclusion"] == expected
-
-
-@pytest.mark.parametrize("rejected,expected", [(2, "无需调整"), (3, "观察")])
-def test_no_change_rejection_rate_is_strictly_below_ten_percent(tmp_path, rejected, expected):
-    assert _assess(_load(tmp_path, _evidence(rejected=rejected)), spot=105)["conclusion"] == expected
-    assert _assess(_load(tmp_path, _evidence(rejected=0)), spot=105.00001)["conclusion"] == "观察"
-
-
-def test_sample_breadth_and_rejection_dates_are_required(tmp_path):
-    evidence = _evidence()
-    for snapshot in evidence["snapshots"]:
-        for row in snapshot["candidate_decisions"]:
-            row["contract_symbol"] = "ONE_CONTRACT"
-    assert _assess(_load(tmp_path, evidence))["conclusion"] == "观察"
-    evidence = _evidence()
-    for snapshot in evidence["snapshots"]:
-        snapshot["sealed_at_utc"] = "2026-11-09T04:00:00Z"
-    assert _assess(_load(tmp_path, evidence))["conclusion"] == "观察"
-
-
-def test_min_boundary_reverses_pressure_and_disabled_row_does_not_drive_report(tmp_path):
-    evidence = _load(tmp_path, _evidence(mode="call", reason="call_strike_below_min"))
-    row = _assess(evidence, spot=85, path="sell_call.min_strike")
-    assert row["distance_pct"] == -15 and row["pressure_pct"] == 15
-    assert row["conclusion"] == "建议调整"
-    inactive = _assess(evidence, spot=85, path="sell_call.min_strike", enabled=False)
-    assert inactive["conclusion"] == "观察"
-    assert report_conclusion([inactive], [])["state"] == "观察"
-
-
-@pytest.mark.parametrize("stamp", ["2026-11-07T00:00:00Z", "2026-11-12T05:00:00Z", "2026-11-12T04:00:00", "bad"])
-def test_stale_future_naive_or_invalid_price_time_is_observe(tmp_path, stamp):
-    assert _assess(_load(tmp_path, _evidence()), timestamp=stamp)["conclusion"] == "观察"
-
-
-def test_96_hour_price_age_boundary(tmp_path):
-    evidence = _load(tmp_path, _evidence())
-    assert _assess(evidence, timestamp=(NOW - timedelta(hours=96)).isoformat())["conclusion"] == "建议调整"
-    assert _assess(evidence, timestamp=(NOW - timedelta(hours=96, seconds=1)).isoformat())["conclusion"] == "观察"
-
-
 @pytest.mark.parametrize("threshold", [None, "unavailable", float("nan"), float("inf"), True])
 def test_directional_rejection_requires_a_finite_threshold(tmp_path, threshold):
     evidence = _load(tmp_path, _evidence(threshold=threshold))
     assert evidence["errors"] and evidence["snapshots"] == []
-    assert _assess(evidence, spot=105)["conclusion"] == "观察"
     assert summarize_rejections(evidence)["count"] is None
 
 
@@ -251,7 +172,6 @@ def test_missing_threshold_empty_reason_and_unknown_symbol_are_gaps(tmp_path):
         mutate(evidence["snapshots"][0]["candidate_decisions"][0])
         loaded = _load(tmp_path, evidence)
         assert loaded["errors"] and loaded["snapshots"] == []
-        assert _assess(loaded, spot=105)["conclusion"] == "观察"
         assert summarize_rejections(loaded)["count"] is None
 
 
@@ -269,17 +189,6 @@ def test_missing_or_invalid_inputs_do_not_fall_back(tmp_path):
         mutate(evidence)
         loaded = _load(tmp_path, evidence)
         assert not loaded["snapshots"] and loaded["errors"]
-
-
-def test_relevant_scan_failure_and_export_error_block_recommendation(tmp_path):
-    evidence = _evidence()
-    evidence["snapshots"][0]["universe"] = {"status": "partial", "affected_scopes": [{"symbol": "NVDA", "strategy_mode": "put"}]}
-    assert _assess(_load(tmp_path, evidence))["conclusion"] == "观察"
-    evidence = _evidence()
-    evidence["errors"].append({"reason": "snapshot_validation_failed"})
-    assert _assess(_load(tmp_path, evidence))["conclusion"] == "观察"
-    assert report_conclusion([], ["missing market"])["state"] == "观察"
-    assert summarize_rejections(unavailable_evidence(NOW, "fetch_failed"))["count"] is None
 
 
 def test_out_of_week_snapshot_does_not_decode_large_candidate_body(tmp_path, monkeypatch):
@@ -412,52 +321,3 @@ def test_external_evidence_rejected_across_monday(cutoff):
     evidence = unavailable_evidence(end, "fixture")
     with pytest.raises(ValueError, match="period mismatch"):
         _validate_evidence(evidence, datetime(2026, 12, 6, 16, 0, 5, tzinfo=timezone.utc))
-
-
-def test_fact_counts_keep_same_value_reject_sets_separate():
-    evidence = _evidence(n=30, rejected=20, extra=10)
-    # One dynamic threshold refusal belongs to scope, never to same-value R/N.
-    dynamic = deepcopy(evidence["snapshots"][0]["candidate_decisions"][0])
-    dynamic["normalized_input"]["policy_max_strike"] = 110.000000001
-    dynamic["opening_decision"]["rejects"].append({"reason": "dynamic_only", "threshold": None})
-    evidence["snapshots"][0]["candidate_decisions"].append(dynamic)
-    row = _assess(evidence)
-    assert (row["N"], row["R"], row["C"]) == (30, 20, 10)
-    assert row["scope_observation_count"] == 31
-    assert row["accepted_observation_count"] == 10
-    assert row["observed_policy_values"] == [100, 110]
-    assert row["top_co_reject_reasons"] == [{"reason": "return_annualized", "count": 10}]
-    assert row["top_scope_non_strike_reject_reasons"] == row["top_co_reject_reasons"]
-    assert row["zero_comparable_reason"] is None
-
-
-@pytest.mark.parametrize("case,expected", [
-    ("unavailable", "evidence_unavailable"), ("partial", "scope_coverage_partial"),
-    ("empty", "no_scope_observations"), ("pre", "pre_policy_ineligible_only"),
-    ("different", "effective_policy_differs_from_config"), ("missing", "policy_input_missing"),
-])
-def test_zero_comparable_reason_priority(case, expected):
-    evidence = _evidence()
-    for snapshot in evidence["snapshots"]:
-        if case in {"unavailable", "partial", "empty"}:
-            snapshot["candidate_decisions"] = []
-        if case == "unavailable":
-            snapshot["strike_boundary_reason_codes_version"] = None
-        if case == "partial":
-            snapshot["universe"] = {"status": "partial", "affected_scopes": [{"symbol": "NVDA", "strategy_mode": "put"}]}
-        for row in snapshot["candidate_decisions"]:
-            row["normalized_input"]["policy_max_strike"] = 120 if case == "different" else None
-            row["opening_decision"] = {"accepted": False, "rejects": [{"reason": "contract_ineligible" if case == "pre" else "other"}]}
-    assert _assess(evidence)["zero_comparable_reason"] == expected
-
-
-def test_scope_non_strike_reasons_without_same_value_strike_refusals():
-    evidence = _evidence(rejected=0)
-    for snapshot in evidence["snapshots"]:
-        for row in snapshot["candidate_decisions"]:
-            row["opening_decision"] = {"accepted": False, "rejects": [{"reason": "hard_capacity_put"}]}
-    assessment = _assess(evidence)
-    assert assessment["N"] == 30 and assessment["R"] == 0
-    assert assessment["accepted_observation_count"] == 0
-    assert assessment["top_co_reject_reasons"] == []
-    assert assessment["top_scope_non_strike_reject_reasons"] == [{"reason": "hard_capacity_put", "count": 30}]

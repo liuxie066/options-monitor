@@ -14,8 +14,8 @@ from src.application import query_cursor
 from src.application.agent_tool_contracts import AgentToolError
 from src.application.agent_tools import positions, materialization_impl
 from src.application.read_content import redacted_text
-from src.application.bot import tools as bot_tools
 from src.application.performance import query, query_http
+from src.application.tool_execution import execute_tool
 from src.application.performance.query_contracts import PerformanceQueryError
 from src.application.ledger.api import encode_evidence_cursor
 from test_option_performance_agent_tool import _patch_dependencies, _report
@@ -120,11 +120,9 @@ def test_http_full_rows_and_summary_survive_tool_and_bot(service, monkeypatch):
     assert rows == full["rows"]
     full_summary = _remote(service[0], {**QUERY, "view": "summary"})[0]
     assert _bytes(full_summary) > 6000
-    response = bot_tools.call_read_tool("option_performance_report", payload, allowed_tools=("option_performance_report",))
+    response = execute_tool("option_performance_report", payload)
     assert response["ok"] and response["data"]["next_cursor"]
     assert response["data"]["text"] == pages[0]["text"]
-    observation = bot_tools.model_observation("option_performance_report", response)
-    assert observation["data"]["next_cursor"] == response["data"]["next_cursor"]
     summary = positions.OPTION_PERFORMANCE_REPORT_TOOL.call({**QUERY, "view": "summary"})[0]
     assert _bytes(summary) <= 6000 and summary["quality"] == full_summary["quality"]
 
@@ -282,14 +280,14 @@ def test_model_summary_preserves_period_missing_reasons_and_semantics(monkeypatc
                 for name in ("total", "gross", "fees")},
     }
     _patch_dependencies(monkeypatch, report=report)
-    response = bot_tools.call_read_tool(
-        "option_performance_report", {**QUERY, "view": "summary", "basis": "cashflow"},
-        allowed_tools=("option_performance_report",), now_ms=_ms("2026-10-01T12:00:00"),
-    )
-    observation = bot_tools.model_observation("option_performance_report", response)
-    assert observation["ok"], observation
+    with query.option_performance_report_now_ms(_ms("2026-10-01T12:00:00")):
+        response = execute_tool(
+            "option_performance_report",
+            {**QUERY, "view": "summary", "basis": "cashflow"},
+        )
+    assert response["ok"], response
     for key in ("schema_version", "metric_semantics", "period_option_net_cashflow"):
-        assert observation["data"][key] == report[key]
+        assert response["data"][key] == report[key]
 
 
 def test_canonical_query_and_transport_do_not_import_tool_contracts():

@@ -1375,10 +1375,9 @@ def test_quote_recovery_preserves_non_futu_holdings_and_closed_market_quotes(siz
     assert evidence == before
 
 
-@pytest.mark.parametrize("entry", ["query", "agent_bot"])
+@pytest.mark.parametrize("entry", ["query", "agent_tool"])
 def test_ledger_read_failure_keeps_account_cash_unknown_through_public_consumers(monkeypatch, entry):
     import sqlite3
-    from src.application.bot.tools import model_observation
     from src.application.tool_execution import execute_tool
 
     def failed_ledger(_accounts):
@@ -1396,9 +1395,7 @@ def test_ledger_read_failure_keeps_account_cash_unknown_through_public_consumers
     else:
         response = execute_tool("portfolio_assignment_scenario", {"accounts": ["lx", "sy"]})
         assert response["ok"] is True  # Transport success is not business availability.
-        observation = model_observation("portfolio_assignment_scenario", response)
-        assert observation["ok"] is True
-        result = observation["data"]
+        result = response["data"]
     assert result["status"] == "unavailable"
     assert result["cash_coverage"]["ending_cash_net_estimated_cny"] is None
     assert [row["account"] for row in result["account_breakdown"]] == ["lx", "sy"]

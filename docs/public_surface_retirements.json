@@ -1480,6 +1480,396 @@
       "module": "src/application/wheel/read_model.py",
       "name": "build_assigned_stock_projection_from_rows",
       "reason": "Wheel re-exported the retired ledger adapter. Its consumer now calls src.application.ledger.assigned_stock_projection.project_assigned_stock_lifecycle_from_rows directly and retains the inventory assertions."
+    },
+    {
+      "module": "src/application/bot/control_handoff.py",
+      "name": "CONTROL_PREVIEW_TOOL",
+      "reason": "Phase 3 batch 1 retired the legacy in-process LLM harness model-to-control preview handoff after Phase 0b closed implicit model execution; explicit deterministic control commands remain."
+    },
+    {
+      "module": "src/application/bot/control_handoff.py",
+      "name": "build_control_preview_request",
+      "reason": "Phase 3 batch 1 retired the legacy in-process LLM harness model-to-control preview handoff after Phase 0b closed implicit model execution; explicit deterministic control commands remain."
+    },
+    {
+      "module": "src/application/bot/control_handoff.py",
+      "name": "control_preview_tool_description",
+      "reason": "Phase 3 batch 1 retired the legacy in-process LLM harness model-to-control preview handoff after Phase 0b closed implicit model execution; explicit deterministic control commands remain."
+    },
+    {
+      "module": "src/application/bot/eval_fixtures.py",
+      "name": "MODEL_SYNTHESIS_REQUIRED_FIXTURES",
+      "reason": "Phase 3 batch 1 retired the legacy in-process LLM harness evaluation fixtures after closing implicit model execution; deterministic business assertions were migrated to supported tool/control paths."
+    },
+    {
+      "module": "src/application/bot/eval_fixtures.py",
+      "name": "fixture_observations",
+      "reason": "Phase 3 batch 1 retired the legacy in-process LLM harness evaluation fixtures after closing implicit model execution; deterministic business assertions were migrated to supported tool/control paths."
+    },
+    {
+      "module": "src/application/bot/eval_fixtures.py",
+      "name": "fixture_requires_model_synthesis",
+      "reason": "Phase 3 batch 1 retired the legacy in-process LLM harness evaluation fixtures after closing implicit model execution; deterministic business assertions were migrated to supported tool/control paths."
+    },
+    {
+      "module": "src/application/bot/memory.py",
+      "name": "bounded_memory_context",
+      "reason": "Phase 3 batch 1 retired the unused legacy LLM prompt memory context helper; historical memory ownership validation and storage remain intact."
+    },
+    {
+      "module": "src/application/bot/memory.py",
+      "name": "memory_tool_description",
+      "reason": "Phase 3 batch 1 retired the unused legacy LLM memory tool schema helper; historical memory ownership validation and storage remain intact."
+    },
+    {
+      "module": "src/application/bot/runtime.py",
+      "name": "compact_messages",
+      "reason": "Phase 3 batch 1 retired the legacy in-process LLM agent loop and message compactor while preserving shared model transport, token estimation, and read-execution compatibility exports."
+    },
+    {
+      "module": "src/application/bot/runtime.py",
+      "name": "run_agent",
+      "reason": "Phase 3 batch 1 retired the legacy in-process LLM agent loop after Phase 0b closed implicit model execution; shared transport helpers and deterministic control paths remain."
+    },
+    {
+      "module": "src/application/bot/scene.py",
+      "name": "scene_phase_readiness",
+      "reason": "Phase 3 batch 1 retired unused legacy scene phase readiness helpers that had no remaining callers after closing the old LLM harness; scene catalog and scope contracts remain."
+    },
+    {
+      "module": "src/application/bot/scene.py",
+      "name": "scene_policy_rejection_reason",
+      "reason": "Phase 3 batch 1 retired unused legacy scene policy rejection helpers that had no remaining callers after closing the old LLM harness; scene catalog and scope contracts remain."
+    },
+    {
+      "module": "src/application/bot/tool_discovery.py",
+      "name": "DISCOVERY_NAMES",
+      "reason": "Phase 3 batch 1 retired the legacy dynamic LLM tool discovery module after closing implicit model execution; explicit deterministic read tools remain under src.application.bot.tools."
+    },
+    {
+      "module": "src/application/bot/tool_discovery.py",
+      "name": "MAX_MATCHES",
+      "reason": "Phase 3 batch 1 retired the legacy dynamic LLM tool discovery module after closing implicit model execution; explicit deterministic read tools remain under src.application.bot.tools."
+    },
+    {
+      "module": "src/application/bot/tool_discovery.py",
+      "name": "ToolDiscovery",
+      "reason": "Phase 3 batch 1 retired the legacy dynamic LLM tool discovery module after closing implicit model execution; explicit deterministic read tools remain under src.application.bot.tools."
+    },
+    {
+      "module": "src/application/bot/tool_discovery.py",
+      "name": "discovery_mode",
+      "reason": "Phase 3 batch 1 retired the legacy dynamic LLM tool discovery module after closing implicit model execution; explicit deterministic read tools remain under src.application.bot.tools."
+    },
+    {
+      "module": "src/application/analysis/uds_auth_proxy.py",
+      "name": "ALLOWED_CLIENT_HEADERS",
+      "reason": "Simplified the UDS proxy shim to protocol translation and API key injection; extra client HTTP headers are now ignored when assembling clean upstream headers rather than rejected by a strict header allowlist."
+    },
+    {
+      "module": "src/application/analysis/uds_auth_proxy.py",
+      "name": "ALLOWED_INCOMING_RESPONSES_KEYS",
+      "reason": "Simplified the UDS proxy shim to protocol translation and API key injection; unknown Responses API top-level JSON fields are now quietly ignored during translation rather than rejected by a strict key allowlist."
+    },
+    {
+      "module": "src/application/analysis/uds_auth_proxy.py",
+      "name": "CODEX_STRIPPED_CLIENT_HEADERS",
+      "reason": "Simplified the UDS proxy shim to protocol translation and API key injection; client header allowlist/stripping constants are retired because upstream headers are built cleanly from scratch."
+    },
+    {
+      "module": "src/application/analysis/uds_auth_proxy.py",
+      "name": "CODEX_STRIPPED_RESPONSES_KEYS",
+      "reason": "Simplified the UDS proxy shim to protocol translation and API key injection; Responses top-level key allowlist/stripping constants are retired because translation reads only protocol fields and ignores unknown keys."
+    },
+    {
+      "module": "src/application/analysis/uds_auth_proxy.py",
+      "name": "CONTROLLED_ANALYSIS_SYSTEM_INSTRUCTIONS",
+      "reason": "Simplified the UDS proxy shim to protocol translation and API key injection; incoming instructions are now passed through directly as system messages instead of being forcibly replaced."
+    },
+    {
+      "module": "src/application/analysis/uds_auth_proxy.py",
+      "name": "FORBIDDEN_CLIENT_RESPONSES_KEYS",
+      "reason": "Simplified the UDS proxy shim to protocol translation and API key injection; incoming Responses top-level key denylist checks were removed in favor of direct protocol field extraction."
+    },
+    {
+      "module": "src/application/analysis/uds_auth_proxy.py",
+      "name": "OPTION_A_STRIPPED_CLIENT_KEYS",
+      "reason": "Simplified the UDS proxy shim to protocol translation and API key injection; Option A tool washing and forced tool_choice=none were retired in favor of bidirectional function tool translation."
+    },
+    {
+      "module": "src/application/analysis/uds_auth_proxy.py",
+      "name": "PeerIdentity",
+      "reason": "Simplified the UDS proxy shim to protocol translation and API key injection; SO_PEERCRED and Linux cgroup peer verification were removed from the production UDS proxy (retained in trial_1b0.fake_proxy for 1b-0 tests)."
+    },
+    {
+      "module": "src/application/analysis/uds_auth_proxy.py",
+      "name": "read_linux_uds_peer_identity",
+      "reason": "Simplified the UDS proxy shim to protocol translation and API key injection; SO_PEERCRED and Linux cgroup peer verification were removed from the production UDS proxy (retained in trial_1b0.fake_proxy for 1b-0 tests)."
+    },
+    {
+      "module": "src/application/analysis/uds_auth_proxy.py",
+      "name": "sanitize_responses_request_option_a",
+      "reason": "Simplified the UDS proxy shim to protocol translation and API key injection; Option A request sanitization, egress scanning inside the shim, and tool stripping were retired in favor of direct protocol translation."
+    },
+    {
+      "module": "src/application/analysis/uds_auth_proxy.py",
+      "name": "validate_deepseek_chat_response_bytes",
+      "reason": "Replaced by translate_deepseek_chat_response_bytes, which translates both assistant text messages and tool_calls into Responses output items without blocking function calls or enforcing result schema inside the shim."
+    },
+    {
+      "module": "src/application/analysis/uds_auth_proxy.py",
+      "name": "validate_extra_client_headers",
+      "reason": "Simplified the UDS proxy shim to protocol translation and API key injection; extra client HTTP headers are now ignored rather than validated against an explicit allowlist."
+    },
+    {
+      "module": "scripts/bot_p1_eval.py",
+      "name": "*",
+      "reason": "Retired obsolete legacy Bot harness P1 evaluation script after closing and removing the old in-process LLM harness."
+    },
+    {
+      "module": "src/application/bot/event_store.py",
+      "name": "*",
+      "reason": "Retired unused legacy Bot harness event log module with zero active callers."
+    },
+    {
+      "module": "src/application/bot/host.py",
+      "name": "*",
+      "reason": "Retired legacy Bot host stub (run_contract and unused lane/session slot wrappers); durable outbox and run persistence remain in src/application/bot/host_store.py."
+    },
+    {
+      "module": "src/application/bot/local_harness.py",
+      "name": "*",
+      "reason": "Retired legacy local Bot harness compatibility stub after Stage 0b closed the legacy model execution path."
+    },
+    {
+      "module": "src/application/bot/memory.py",
+      "name": "*",
+      "reason": "Retired legacy Bot long-term memory store with zero active production callers."
+    },
+    {
+      "module": "src/application/bot/memory_worker.py",
+      "name": "*",
+      "reason": "Retired legacy Bot memory extraction worker with zero active production callers."
+    },
+    {
+      "module": "src/application/bot/migration.py",
+      "name": "*",
+      "reason": "Retired one-time legacy Copilot-to-Bot SQLite/config migration module; minimal SQLite readiness probe caching was inlined into src/application/bot/host_store.py."
+    },
+    {
+      "module": "src/application/bot/result_admission.py",
+      "name": "*",
+      "reason": "Retired legacy Bot harness result admission and output-contract validator after removing the old in-process LLM harness."
+    },
+    {
+      "module": "src/application/bot/scene.py",
+      "name": "*",
+      "reason": "Retired legacy Bot harness scene manifest loader (om_chat.scene.json and prompts) with zero active callers."
+    },
+    {
+      "module": "src/application/bot/service.py",
+      "name": "*",
+      "reason": "Retired legacy Bot harness contract builder (prepare_contract) with zero active callers."
+    },
+    {
+      "module": "src/application/bot/session.py",
+      "name": "*",
+      "reason": "Retired legacy Bot harness session key helper with zero active callers."
+    },
+    {
+      "module": "src/application/bot/tools.py",
+      "name": "*",
+      "reason": "Retired legacy Bot harness read-tool wrapper layer; active deterministic commands and agent_tools invoke src/application/tool_execution.py directly."
+    },
+    {
+      "module": "src/application/analysis/__init__.py",
+      "name": "GenerationChainRecord",
+      "reason": "Retired over-engineered HMAC scope_manifest trust store and generation-chain bureaucracy under the dayu-research security boundary."
+    },
+    {
+      "module": "src/application/analysis/__init__.py",
+      "name": "SCOPE_MANIFEST_SCHEMA_VERSION",
+      "reason": "Retired over-engineered HMAC scope_manifest schema version under the dayu-research security boundary."
+    },
+    {
+      "module": "src/application/analysis/__init__.py",
+      "name": "ScopeManifestTrustStore",
+      "reason": "Retired over-engineered HMAC scope_manifest trust store under the dayu-research security boundary."
+    },
+    {
+      "module": "src/application/analysis/__init__.py",
+      "name": "SymbolAuthorization",
+      "reason": "Retired scope_manifest symbol authorization record in favor of direct WeeklyExportScope arguments on export_weekly_analysis_snapshot."
+    },
+    {
+      "module": "src/application/analysis/__init__.py",
+      "name": "VerifiedScopeAuthorization",
+      "reason": "Replaced by lightweight WeeklyExportScope after retiring scope_manifest.py."
+    },
+    {
+      "module": "src/application/analysis/__init__.py",
+      "name": "compute_run_binding_sha256",
+      "reason": "Retired scope_manifest HMAC run-binding digest helper with scope_manifest.py."
+    },
+    {
+      "module": "src/application/analysis/__init__.py",
+      "name": "compute_symbol_authorizations_sha256",
+      "reason": "Retired scope_manifest symbol authorization digest helper with scope_manifest.py."
+    },
+    {
+      "module": "src/application/analysis/__init__.py",
+      "name": "issue_scope_manifest",
+      "reason": "Retired scope_manifest issuer helper with scope_manifest.py."
+    },
+    {
+      "module": "src/application/analysis/__init__.py",
+      "name": "sign_scope_manifest_payload",
+      "reason": "Retired scope_manifest HMAC signing helper with scope_manifest.py."
+    },
+    {
+      "module": "src/application/analysis/__init__.py",
+      "name": "validate_egress_payload",
+      "reason": "Retired heavy regex egress_guard layer under the dayu-research boundary; lightweight literal checking lives in contracts.reject_forbidden_literals."
+    },
+    {
+      "module": "src/application/analysis/__init__.py",
+      "name": "validate_egress_text",
+      "reason": "Retired heavy regex egress_guard text scanner under the dayu-research boundary."
+    },
+    {
+      "module": "src/application/analysis/__init__.py",
+      "name": "verify_scope_manifest",
+      "reason": "Retired scope_manifest verifier with scope_manifest.py."
+    },
+    {
+      "module": "src/application/analysis/contracts.py",
+      "name": "SCOPE_MANIFEST_SCHEMA_VERSION",
+      "reason": "Retired scope_manifest schema constant with scope_manifest.py."
+    },
+    {
+      "module": "src/application/analysis/egress_guard.py",
+      "name": "*",
+      "reason": "Retired over-strict 817-line egress_guard regex scanner under the dayu-research security ceiling; replaced by lightweight reject_forbidden_literals in contracts.py."
+    },
+    {
+      "module": "src/application/analysis/offline_budget.py",
+      "name": "*",
+      "reason": "Retired Mac offline analysis simulation budget layer; real execution uses the lean Mode B production baseline."
+    },
+    {
+      "module": "src/application/analysis/offline_drafts.py",
+      "name": "*",
+      "reason": "Retired Mac offline analysis simulation drafts layer."
+    },
+    {
+      "module": "src/application/analysis/offline_instant.py",
+      "name": "*",
+      "reason": "Retired Mac offline instant analysis simulation layer."
+    },
+    {
+      "module": "src/application/analysis/offline_prompt.py",
+      "name": "*",
+      "reason": "Retired Phase 2 private-chat offline prompt simulation layer."
+    },
+    {
+      "module": "src/application/analysis/offline_prompt_runner.py",
+      "name": "*",
+      "reason": "Retired Phase 2 private-chat offline prompt runner simulation layer."
+    },
+    {
+      "module": "src/application/analysis/offline_runner.py",
+      "name": "*",
+      "reason": "Retired Mac offline analysis runner simulation layer."
+    },
+    {
+      "module": "src/application/analysis/offline_validation.py",
+      "name": "*",
+      "reason": "Retired Mac offline analysis draft validation simulation layer."
+    },
+    {
+      "module": "src/application/analysis/scope_manifest.py",
+      "name": "*",
+      "reason": "Retired over-engineered HMAC scope_manifest trust store under the dayu-research security ceiling."
+    },
+    {
+      "module": "src/application/analysis/trial_1b0/__init__.py",
+      "name": "*",
+      "reason": "Retired Stage 1b-0 trial package; minimal shared Mode B constants and result.v1 validator were consolidated into src/application/analysis/production_baseline.py."
+    },
+    {
+      "module": "src/application/analysis/trial_1b0/evidence_gate.py",
+      "name": "*",
+      "reason": "Retired one-off Stage 1b-0 ECS acceptance evidence gate after 1b-0 acceptance completed."
+    },
+    {
+      "module": "src/application/analysis/trial_1b0/fake_proxy.py",
+      "name": "*",
+      "reason": "Retired Stage 1b-0 fake trial proxy from src/; minimal offline mock server helpers for tests live in tests/analysis_test_helpers.py."
+    },
+    {
+      "module": "src/application/analysis/trial_1b0/loopback_adapter.py",
+      "name": "*",
+      "reason": "Retired Stage 1b-0 loopback trial adapter from src/; minimal test bridge lives in tests/analysis_test_helpers.py."
+    },
+    {
+      "module": "src/application/analysis/trial_1b0/sandbox_spec.py",
+      "name": "*",
+      "reason": "Retired Stage 1b-0 trial sandbox spec; minimal shared Mode B resource limits, slice helpers, and result.v1 validator were consolidated into src/application/analysis/production_baseline.py."
+    },
+    {
+      "module": "src/application/reports/strike_metrics.py",
+      "name": "assess_boundary",
+      "reason": "Retired deterministic config_review conclusions; raw configuration, prices and candidate evidence remain available to weekly AI analysis."
+    },
+    {
+      "module": "src/application/reports/strike_metrics.py",
+      "name": "report_conclusion",
+      "reason": "Retired deterministic config_review conclusions; raw configuration, prices and candidate evidence remain available to weekly AI analysis."
+    },
+    {
+      "module": "src/application/analysis/production_baseline.py",
+      "name": "ALLOWED_LINUX_ARCHES",
+      "reason": "Linux light sandbox uses host Codex compatibility probes and standard-library worker entry instead of an immutable pinned root image."
+    },
+    {
+      "module": "src/application/analysis/production_baseline.py",
+      "name": "PINNED_CODEX_ARCH",
+      "reason": "Linux light sandbox uses host Codex compatibility probes and standard-library worker entry instead of an immutable pinned root image."
+    },
+    {
+      "module": "src/application/analysis/production_baseline.py",
+      "name": "PINNED_CODEX_BINARY_SHA256",
+      "reason": "Linux light sandbox uses host Codex compatibility probes and standard-library worker entry instead of an immutable pinned root image."
+    },
+    {
+      "module": "src/application/analysis/production_baseline.py",
+      "name": "PINNED_CODEX_LIBC",
+      "reason": "Linux light sandbox uses host Codex compatibility probes and standard-library worker entry instead of an immutable pinned root image."
+    },
+    {
+      "module": "src/application/analysis/production_baseline.py",
+      "name": "PINNED_CODEX_VERSION",
+      "reason": "Linux light sandbox uses host Codex compatibility probes and standard-library worker entry instead of an immutable pinned root image."
+    },
+    {
+      "module": "src/application/analysis/production_baseline.py",
+      "name": "PRODUCTION_DEFAULT_ENTRYPOINT",
+      "reason": "Linux light sandbox uses host Codex compatibility probes and standard-library worker entry instead of an immutable pinned root image."
+    },
+    {
+      "module": "src/application/analysis/production_baseline.py",
+      "name": "PRODUCTION_DEFAULT_ROOT_IMAGE",
+      "reason": "Linux light sandbox uses host Codex compatibility probes and standard-library worker entry instead of an immutable pinned root image."
+    },
+    {
+      "module": "src/application/analysis/production_baseline.py",
+      "name": "PRODUCTION_DEFAULT_ROOT_IMAGE_OPTIONS",
+      "reason": "Linux light sandbox uses host Codex compatibility probes and standard-library worker entry instead of an immutable pinned root image."
+    },
+    {
+      "module": "src/application/analysis/production_baseline.py",
+      "name": "verify_pinned_codex_binary_file",
+      "reason": "Linux light sandbox uses host Codex compatibility probes and standard-library worker entry instead of an immutable pinned root image."
     }
   ]
 }

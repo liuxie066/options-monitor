@@ -326,22 +326,18 @@ def activation_runtime(tmp_path: Path, monkeypatch, request):
     return config_path, sqlite_path, policy_hash, state
 
 
-def test_bot_answers_wheel_activation_through_gateway_and_admission(activation_runtime, monkeypatch):
-    from tests.test_bot_python_runtime import MODEL, answer, call, run_contract, script
-    from src.application.bot.contracts import BotRequest, BotScope
-    from src.application.bot.service import prepare_contract
+def test_runtime_status_wheel_activation_is_read_only(activation_runtime):
+    from src.application.tool_execution import execute_tool
+
     config_path, sqlite_path, _policy_hash, _state = activation_runtime
     before = sqlite_path.read_bytes()
-    contract = prepare_contract(BotRequest(request_id="wheel", source_entry="test", user_message="Wheel 有没有正常激活？",
-        explicit_scope=BotScope(config_path=str(config_path))))
-    seen = []
-    result = run_contract(contract, model_settings=MODEL, model_request=script([
-        call("runtime_status", {"accounts":["user1"], "view":"wheel_activation"}),
-        answer("Wheel 已正常激活，激活不代表已经扫描或成交。")], seen))
-    observation = json.loads(seen[-1]["messages"][-1]["content"])
-    assert observation["ok"], observation
-    assert observation["data"]["wheel_activation_readiness"]["monitoring_gate"] == "enabled"
-    assert result.ok and sqlite_path.read_bytes() == before
+    result = execute_tool(
+        "runtime_status",
+        {"accounts": ["user1"], "view": "wheel_activation", "config_path": str(config_path)},
+    )
+    assert result["ok"], result
+    assert result["data"]["wheel_activation_readiness"]["monitoring_gate"] == "enabled"
+    assert sqlite_path.read_bytes() == before
 
 
 def test_policy_drift_and_remediation_survive_the_status_sanitizer(

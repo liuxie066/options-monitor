@@ -1,0 +1,44 @@
+{
+  "schema_version": "release_delta_coverage.v2",
+  "target_version": "4.6.104",
+  "base": {
+    "tag": "v4.6.103",
+    "commit": "5656fb0278c9f7355ab5f8427aa8c1374114f9ea"
+  },
+  "reviewed_head": "66390e4b57c845935e44558977d7416eaa6d77d8",
+  "commits": [
+    {
+      "sha": "604528a80bde873122f30f6bcefbc29678fc7e50",
+      "subject": "fix(brief): consolidate expiry and assignment alerts per contract and batch"
+    },
+    {
+      "sha": "66390e4b57c845935e44558977d7416eaa6d77d8",
+      "subject": "Merge pull request #1501 from liuxie066/fix/position-risk-batch"
+    }
+  ],
+  "release_notes": [
+    {
+      "category": "Bug Fixes",
+      "text": "修复决策简报中到期处置和提前指派重复展示的问题。文本和卡片按账户、合约和通知批次合并提醒，显示距行权价的价内外幅度，保留独立风险和原有通知节奏。",
+      "commits": [
+        "604528a80bde873122f30f6bcefbc29678fc7e50",
+        "66390e4b57c845935e44558977d7416eaa6d77d8"
+      ]
+    }
+  ],
+  "no_release_note": [],
+  "design_evidence": [
+    {
+      "commit": "604528a80bde873122f30f6bcefbc29678fc7e50",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1501"
+      ]
+    },
+    {
+      "commit": "66390e4b57c845935e44558977d7416eaa6d77d8",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1501"
+      ]
+    }
+  ]
+}

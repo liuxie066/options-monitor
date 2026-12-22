@@ -9,7 +9,7 @@ from typing import Any, Callable, Mapping
 
 from domain.domain.multi_tick import FEISHU_APP_NOTIFICATION_PROVIDER, WECHAT_CLAWBOT_NOTIFICATION_PROVIDER
 from src.application.agent_tool_contracts import build_response, mask_path as default_mask_path
-from src.application.bot.control.audit import default_audit_db_path
+from src.application.inbound_audit_paths import default_audit_db_path
 from src.application.bot.control.config_loader import default_bot_config_path
 from src.application.channels.plugins import channel_activity_enabled, channel_plugin_installed
 from src.application.runtime_paths import runtime_root_scope
@@ -20,7 +20,7 @@ from src.application.secret_resolver import (
     DEFAULT_FEISHU_BOT_USER_OPEN_ID_ENV,
 )
 from src.application.secret_store import FEISHU_BOT_APP_SECRET, SecretError, resolve_secret_status
-from src.application.service_deploy import service_status_from_profile
+from src.application.service_deploy import GROUP_QUERY_REVIEW, has_group_query_deployment, service_status_from_profile
 from src.application.payload_helpers import as_dict as _dict
 from src.application.payload_helpers import first_text
 from functools import partial
@@ -482,7 +482,11 @@ def _merge_service_profile_payload(
     ):
         if key not in merged and key in profile:
             merged[key] = profile[key]
-    return merged, {"loaded": True, "path": str(profile_path), "service_provider": profile.get("service_provider") or profile.get("provider")}
+    meta = {"loaded": True, "path": str(profile_path),
+            "service_provider": profile.get("service_provider") or profile.get("provider")}
+    if has_group_query_deployment(profile):
+        meta["manual_review_required"] = GROUP_QUERY_REVIEW
+    return merged, meta
 
 
 def _profile_path(payload: dict[str, Any], *, base: Path, runtime_root: Path) -> Path | None:

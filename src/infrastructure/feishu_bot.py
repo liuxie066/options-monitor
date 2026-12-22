@@ -48,17 +48,37 @@ def reply_message(
     reply_in_thread: bool | None = None,
     http_json_fn: HttpJsonFn = http_json,
 ) -> dict[str, Any]:
+    post_attempted = False
+
+    def _tracked_http_json(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        nonlocal post_attempted
+        post_attempted = True
+        return http_json_fn(*args, **kwargs)
+
+    def _guarded_before_send() -> None:
+        if before_send is None:
+            return
+        try:
+            before_send()
+        except Exception as exc:
+            if post_attempted and hasattr(exc, "provider_attempted"):
+                try:
+                    exc.provider_attempted = True
+                except Exception:
+                    pass
+            raise
+
     return load_channel_plugin("feishu", module="bot").reply_message(
         app_id=app_id,
         app_secret=app_secret,
-        before_send=before_send,
+        before_send=_guarded_before_send if before_send is not None else None,
         message_id=message_id,
         msg_type=msg_type,
         content=content,
         text=text,
         uuid=uuid,
         reply_in_thread=reply_in_thread,
-        http_json_fn=http_json_fn,
+        http_json_fn=_tracked_http_json if before_send is not None else http_json_fn,
         token_retry_fn=with_tenant_token_retry,
     )
 

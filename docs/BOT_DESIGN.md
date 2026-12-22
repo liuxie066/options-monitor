@@ -1,5 +1,7 @@
 # Bot / Python runtime / Scene v7
 
+> 历史设计。通用 Bot 模型入口已关闭，旧自研 Harness 兼容壳/工具/场景/记忆/迁移模块已移除；群聊插件仍依赖共享模型传输。模式 B 分析沙箱基线见 [Phase 1b 生产基线](OM_PHASE1B_PRODUCTION_BASELINE.md)。
+
 Bot 支持解释 OM 策略、分析已记录的报错、说明历史过滤原因和查询当前卖出开仓候选，并提供连续对话、个人记忆和只读工具调用。本文描述开发中的源码合同；是否已发布、是否部署以及真实模型的效果需要分别验证。
 
 ## 调用链
@@ -142,6 +144,8 @@ worker 显式复制 ContextVar；应用在自身预算内保留已完成结果�
 
 ## 原消息重放与待发回复权限
 
+Wechat 当前入站消息的 `message_id`、`context_token`、`group_id` 和显式 `chat_key` 仅从当前消息顶层及既有别名按原优先级读取；保留标量转字符串、去除首尾空白和数值 `0` 的兼容行为，跳过空值、布尔值和容器。不从 `quote`、`ref_msg`、`forward`、`history` 或 `item_list` 等嵌套内容补取这些字段，文本条目 ID 也不作为当前消息 ID。缺少 ID、token 或群组时保留既有空值；会话键仍按顶层显式键 → 当前群组 → 当前用户回退。绑定刷新缺少当前 token 时返回 `missing_context`，不使用历史引用 token 更新绑定。二维码、登录等响应字段保留共享解析器原有的递归行为，响应状态码和响应消息 ID 的解析保持不变。回归见 `tests/test_wechat_clawbot_channel.py` 的嵌套元数据、文本条目 ID、引用 token 刷新、顶层别名与共享响应解析用例。
+
 普通入站缓存由 `bot.config_scope` 和 inbound audit owner 绑定可信渠道、用户、会话、有效运行配置内容（包含账户集合）、规范配置路径与 Bot 读取代际；双市场还包含获准的另一市场配置。规范路径别名保持同一身份，运行配置内容或 Bot 配置代际改变则不能沿用旧结果。重放先核验当前 sender，再核验 scope，之后才能解析原回答；作用域缺失、不可读取或不匹配时返回 `CHANNEL_NOT_READY`，保留原成功响应并要求发送新消息，不重新执行原业务。旧无绑定记录保留但不猜测补绑。合法请求的审计查找失败明确报错，runtime 注释只以原响应 CAS 更新已录入结果，不覆盖原成功缓存；新合法失败仍正常保存。
 
 Feishu 和 Wechat reply outbox 冻结上述权限、原接收上下文与发送配置路由。每次 claim 前和实际发送前重新核验当前权限与 scope；拒绝或缺证据返回 `authorization_blocked`，不当作空队列或 provider 成功。claim 前只延后现有下次尝试时间，不增加 attempt、延长 provider 窗口或改写冻结正文；claim 后本地阻塞保留已有 attempt fence、UUID、窗口及 UNKNOWN，不把未调用 provider 说成未知送达。已拒绝的队首延期，使其他合法回复可以继续。Feishu 的 no-reply 门禁保持；Wechat public poll 在禁回复时于待发重试的审计与队列初始化前返回 `reply_disabled`，不 claim 或改写已有待发记录；重新启用后沿用原发送标识和当前权限校验重试。stop、过期、取消及可靠 fallback 沿原 owner 处理。
@@ -156,6 +160,6 @@ Feishu 绑定配置 app_id；Wechat 绑定规范连接 profile 目录。目录�
 
 ## 验证
 
-`tests/test_bot_python_runtime.py` 覆盖模型工具循环、两个 HTTP 协议、当前轮压缩、上下文事务、个人记忆隔离、取消、真实源码读取、真实过滤快照和报错写入记录。`tests/test_bot_tool_discovery.py` 覆盖检索激活、同批拒绝、两次未命中恢复、持久化审计、两个适配器的动态 schema、常驻工具和容量边界；`tests/test_bot_discovery_scope.py` 与 `tests/test_bot_discovery_scope_boundaries.py` 覆盖新增读取的账户/市场限制、真实组合客户端参数绑定、账户级绩效、质量最终结果与配置别名路由。`tests/bot_eval/test_tool_discovery.py` 用现有夹具比较两种模式的业务结果、请求数与输入 token 代理。渠道 HTTP、取消、业务工具与安装升级测试分别验证相邻边界。脚本化模型结果不等同于真实模型语义验收；真实模型必须回答同一组问题后再评估效果。
+`tests/test_bot_python_runtime.py` 覆盖共享模型传输协议（供 `plugins/group-query-bot` 使用）与 `BotHostStore` 原子提交/取消边界；`tests/test_bot_conversation_memory.py`、`tests/test_inbound_control.py`、`tests/test_inbound_feishu_ws.py`、`tests/test_pr0a_deharness_decoupling.py` 与 `tests/test_pr0b_deharness_cutoff.py` 覆盖现役确定性控制、权限审计、回复 outbox 与旧自研 Harness 退役边界。渠道 HTTP、取消、业务工具与安装升级测试分别验证相邻边界。
 
 同一 `deepseek-flash` 下进行两轮成对复验：完整证据直答与 Bot 工具路径都覆盖策略主要边界；报错回答都保留两条独立记录的证据边界，没有再把它们拼成因果链。结果保存在本次运行的临时目录中。复验时可用 `mktemp -d "${TMPDIR:-/tmp}/om-python-paired-XXXXXX"` 创建独立目录。这是本轮目标题的回归证据，不代表生产状态或长期可靠性统计。

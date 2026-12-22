@@ -11,7 +11,6 @@ from src.application.bot.control.capability_catalog import spec_by_intent
 from src.application.bot.control.contracts import BotInboundRequest, BotSafetyClass, ControlCommand
 from src.application.bot.control.attribution_operations import handle_attribution_operation
 from src.application.bot.control.manual_trade_operations import handle_manual_trade_operation
-from src.application.bot.control.model_operations import handle_model_operation
 from src.application.bot.control.monitor_run_operations import handle_monitor_run_operation
 from src.application.bot.control.operation_store import InboundOperationStore
 from src.application.bot.control.policy import enforce_tool_allowed
@@ -32,7 +31,6 @@ _OPERATION_TOOLS = frozenset(
         "inbound.attribution",
         "inbound.symbols",
         "inbound.upgrade",
-        "inbound.model",
         "inbound.monitor_run",
     }
 )
@@ -416,7 +414,12 @@ def _handle_operation(
     if tool_name == "inbound.upgrade":
         return handle_upgrade_operation(command, request, command_id=command_id, store=store)
     if tool_name == "inbound.model":
-        return handle_model_operation(command, request, command_id=command_id, store=store)
+        raise AgentToolError(
+            code="UNSUPPORTED_OPERATION",
+            message="/model 及模型切换确认入口已退役，历史预览只读，禁止写入模型配置。",
+            hint="使用 /help 查看支持的命令。",
+            details={"intent_name": command.intent_name, "retired": True},
+        )
     if tool_name == "inbound.monitor_run":
         return handle_monitor_run_operation(command, request, command_id=command_id, store=store)
     return {
@@ -425,6 +428,18 @@ def _handle_operation(
         "error": build_error_payload(AgentToolError(code="INPUT_ERROR", message=f"unsupported operation tool: {tool_name}")),
         "data": {"response_text": "不支持的操作类型。"},
     }
+
+
+def _handle_model_operation(
+    command: ControlCommand,
+    request: BotInboundRequest,
+    *,
+    command_id: str,
+    store: InboundOperationStore,
+) -> dict[str, Any]:
+    from src.application.bot.control.model_operations import handle_model_operation
+
+    return handle_model_operation(command, request, command_id=command_id, store=store)
 
 
 __all__ = ["ControlExecution", "ExecuteToolFn", "execute_explicit_control"]

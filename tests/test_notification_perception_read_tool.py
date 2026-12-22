@@ -919,7 +919,6 @@ def test_window_tool_stops_only_unusable_signed_continuation(guarded_window_tool
 
 
 def test_window_tool_limit_uses_actual_unicode_shrunken_page(guarded_window_tool) -> None:
-    from src.application.bot.tools import model_observation
     from src.application.ledger.api import decode_evidence_cursor
 
     root, query = guarded_window_tool
@@ -947,12 +946,10 @@ def test_window_tool_limit_uses_actual_unicode_shrunken_page(guarded_window_tool
     assert [event["run_id"] for event in terminal["data"]["events"]] == ["r0003"]
     assert terminal["data"]["summary"]["returned_count"] == 1
     assert len(json.dumps(terminal["data"]["events"], ensure_ascii=False).encode()) <= 6500
-    observation = model_observation("notification_perception_read", terminal)
-    assert observation["ok"] is True
-    assert observation["data"]["coverage"]["status"] == "partial"
-    assert observation["data"]["continuation_status"] == "pagination_limit"
-    assert observation["data"]["next_cursor"] is None
-    assert observation["warnings"] == terminal["warnings"]
+    assert terminal["ok"] is True
+    assert terminal["data"]["coverage"]["status"] == "partial"
+    assert terminal["data"]["continuation_status"] == "pagination_limit"
+    assert terminal["data"]["next_cursor"] is None
 
 
 @pytest.mark.parametrize(

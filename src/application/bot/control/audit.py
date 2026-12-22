@@ -13,6 +13,20 @@ from uuid import uuid4
 
 from src.application.agent_tool_contracts import AgentToolError, mask_path
 from src.application.agent_tool_config import repo_base
+from src.application.analysis_routing import (
+    REDACTED_ANALYSIS_CONTROL,
+    REDACTED_PLACEHOLDERS,
+    is_sensitive_audit_row,
+    is_valid_sha256_hex,
+    sanitize_sensitive_audit_response,
+    sanitize_sensitive_control_payload,
+    sanitize_sensitive_reply_receipt,
+    sha256_utf8,
+)
+from src.application.inbound_audit_paths import (
+    default_audit_db_path as _default_audit_db_path,
+    inbound_sqlite_error,
+)
 from src.application.settings import build_effective_env
 from src.infrastructure.private_storage import (
     connect_private_sqlite,
@@ -57,13 +71,9 @@ def _audit_schema_header_token(path: Path) -> tuple[int, int, int, int] | None:
 def default_audit_db_path(
     *, repo_root: str | Path | None = None, environ: Mapping[str, str] | None = None,
 ) -> Path:
-    root = Path(repo_root).expanduser() if repo_root is not None else repo_base()
-    values = environ if environ is not None else build_effective_env(repo_root=repo_root).values
-    raw = str(values.get("OM_INBOUND_AUDIT_DB") or "").strip()
-    if raw:
-        path = Path(raw).expanduser()
-        return private_path(path if path.is_absolute() else root / path)
-    return private_path(root / "output_shared" / "state" / "inbound_control.sqlite3")
+    effective_root = repo_root if repo_root is not None else repo_base()
+    effective_env = environ if environ is not None else build_effective_env(repo_root=repo_root).values
+    return _default_audit_db_path(repo_root=effective_root, environ=effective_env)
 
 
 def build_command_id(*, channel: str, sender_id: str, message_id: str | None, text: str) -> str:
@@ -214,6 +224,7 @@ class InboundAuditStore:
                                    (record["command_id"],)).fetchone()
             if row is not None:
                 return {"claimed": False, "existing": _row_to_dict(row)}
+            _assert_no_analysis_control_conflict(conn, record)
             token = uuid4().hex
             _insert_record(conn, record, execution_state="processing", execution_token=token)
             return {"claimed": True, "token": token}
@@ -221,8 +232,10 @@ class InboundAuditStore:
     def complete_message(self, record: dict[str, Any], token: str) -> bool:
         self._ensure_schema()
         values = _record_values(record)
+        _validate_sensitive_record_values(values)
         command_id = values.pop("command_id")
-        with self._transaction() as conn:
+        # Reserve a minimum lock-wait floor so terminal persistence never drops on timeout=0.0 SQLITE_BUSY.
+        with self._transaction(min_timeout=2.0) as conn:
             updated = conn.execute(
                 "UPDATE inbound_command_audit SET " + ", ".join(f"{key}=?" for key in values)
                 + ", execution_state='completed' WHERE command_id=? AND execution_token=? AND execution_state='processing'",
@@ -232,19 +245,28 @@ class InboundAuditStore:
 
     def interrupt_message(self, *, command_id: str, token: str, response: dict[str, Any]) -> bool:
         self._ensure_schema()
-        with self._transaction() as conn:
+        with self._transaction(min_timeout=2.0) as conn:
+            row = conn.execute(
+                "SELECT raw_text, decision FROM inbound_command_audit WHERE command_id = ?",
+                (command_id,),
+            ).fetchone()
+            stored_response = (
+                sanitize_sensitive_audit_response(response)
+                if (row is not None and is_sensitive_audit_row(raw_text=row["raw_text"], decision=row["decision"]))
+                else response
+            )
             updated = conn.execute(
                 "UPDATE inbound_command_audit SET execution_state='incomplete', result_ok=0, "
                 "decision='incomplete', error_code='INBOUND_INCOMPLETE', response_json=?, finished_at=? "
                 "WHERE command_id=? AND execution_token=? AND execution_state='processing'",
-                (_json(response), utc_now_iso(), command_id, token),
+                (_json(stored_response), utc_now_iso(), command_id, token),
             )
             return updated.rowcount == 1
 
     @contextmanager
-    def _transaction(self):
+    def _transaction(self, *, min_timeout: float = 0.0):
         try:
-            with self._connect() as conn:
+            with self._connect(min_timeout=min_timeout) as conn:
                 conn.execute("BEGIN IMMEDIATE")
                 yield conn
         except (OSError, sqlite3.Error) as exc:
@@ -256,21 +278,42 @@ class InboundAuditStore:
         resolve: Callable[[sqlite3.Connection], dict[str, Any]],
         claim_command_id: str | None = None, claim_token: str | None = None,
         claim_authorization: dict[str, Any] | None = None,
+        raw_text_sha256: str | None = None,
     ) -> dict[str, Any]:
-        """Bind one provider message to its cancellation target and CAS outcome."""
+        """Bind one provider message to its cancellation target and CAS outcome without retaining raw text."""
+        if raw_text_sha256 is not None:
+            if not is_valid_sha256_hex(raw_text_sha256):
+                raise AgentToolError(code="INPUT_ERROR", message="analysis control requires a valid sha256 digest")
+            digest = raw_text_sha256
+        elif isinstance(text, str) and text and text not in REDACTED_PLACEHOLDERS:
+            digest = sha256_utf8(text)
+        else:
+            raise AgentToolError(code="INPUT_ERROR", message="analysis control requires trusted raw text")
+
         self._ensure_schema()
         control_channel = f"{channel}:analysis_control"
         command_id = build_command_id(channel=control_channel, sender_id=sender_id,
-            message_id=message_id, text=text)
+            message_id=message_id, text=digest)
         with self._transaction() as conn:
             if self.deadline_monotonic is not None and time.monotonic() >= self.deadline_monotonic:
                 raise AgentToolError(code="BUDGET_EXHAUSTED", message="analysis control deadline exceeded")
-            row = conn.execute("SELECT sender_id, conversation_id, response_json FROM inbound_command_audit "
-                "WHERE channel = ? AND message_id = ?", (control_channel, message_id)).fetchone()
+            row = conn.execute(
+                "SELECT sender_id, conversation_id, raw_text, raw_text_sha256, response_json "
+                "FROM inbound_command_audit WHERE channel = ? AND message_id = ?",
+                (control_channel, message_id),
+            ).fetchone()
             if row is not None:
                 result = json.loads(row["response_json"])
                 if row["sender_id"] != sender_id or row["conversation_id"] != conversation_id or result.get("scope") != scope:
                     raise AgentToolError(code="PERMISSION_DENIED", message="analysis control identity conflict")
+                existing_digest = row["raw_text_sha256"]
+                if existing_digest:
+                    if not (is_valid_sha256_hex(existing_digest) and existing_digest == digest):
+                        raise AgentToolError(code="PERMISSION_DENIED", message="analysis control payload conflict")
+                else:
+                    legacy_raw = str(row["raw_text"] or "")
+                    if not legacy_raw or legacy_raw in REDACTED_PLACEHOLDERS or sha256_utf8(legacy_raw) != digest:
+                        raise AgentToolError(code="PERMISSION_DENIED", message="analysis control payload conflict")
                 return {**result, "duplicate": True}
             original = conn.execute("SELECT * FROM inbound_command_audit WHERE channel=? AND message_id=?",
                 (channel, message_id)).fetchone()
@@ -281,21 +324,27 @@ class InboundAuditStore:
                 if original["execution_state"] != "processing" or not has_proof:
                     return {"status": "already_processed", "target_run_id": None, "scope": scope, "duplicate": True}
                 frozen = json.loads(original["replay_authorization_json"] or "null")
+                original_digest = original["raw_text_sha256"]
+                if original_digest:
+                    text_matches = is_valid_sha256_hex(original_digest) and original_digest == digest
+                else:
+                    legacy_raw = str(original["raw_text"] or "")
+                    text_matches = bool(legacy_raw) and legacy_raw not in REDACTED_PLACEHOLDERS and sha256_utf8(legacy_raw) == digest
                 if not (claim_token and claim_command_id and original["execution_token"] == claim_token
                         and original["command_id"] == claim_command_id
                         and original["conversation_id"] == (conversation_id or f"{channel}:{sender_id}")
-                        and original["raw_text"] == text and frozen == claim_authorization):
+                        and text_matches and frozen == claim_authorization):
                     raise AgentToolError(code="PERMISSION_DENIED", message="analysis control claim conflict")
             elif has_proof:
                 raise AgentToolError(code="PERMISSION_DENIED", message="analysis control claim missing")
             result = {**resolve(conn), "scope": scope}
             now = utc_now_iso()
             conn.execute("""INSERT INTO inbound_command_audit
-                (command_id, channel, sender_id, conversation_id, message_id, raw_text,
+                (command_id, channel, sender_id, conversation_id, message_id, raw_text, raw_text_sha256,
                  decision, result_ok, response_json, created_at, finished_at)
-                VALUES (?, ?, ?, ?, ?, ?, 'analysis_control', 1, ?, ?, ?)""",
-                (command_id, control_channel, sender_id, conversation_id, message_id, text,
-                 _json(result), now, now))
+                VALUES (?, ?, ?, ?, ?, ?, ?, 'analysis_control', 1, ?, ?, ?)""",
+                (command_id, control_channel, sender_id, conversation_id, message_id,
+                 REDACTED_ANALYSIS_CONTROL, digest, _json(result), now, now))
             if self.deadline_monotonic is not None and time.monotonic() >= self.deadline_monotonic:
                 raise AgentToolError(code="BUDGET_EXHAUSTED", message="analysis control deadline exceeded")
             return {**result, "duplicate": False}
@@ -305,7 +354,14 @@ class InboundAuditStore:
         if not normalized_command_id:
             return
         self._ensure_schema()
-        with self._connect() as conn:
+        with self._connect(min_timeout=2.0) as conn:
+            row = conn.execute(
+                "SELECT raw_text, decision FROM inbound_command_audit WHERE command_id = ?",
+                (normalized_command_id,),
+            ).fetchone()
+            if row is not None and is_sensitive_audit_row(raw_text=row["raw_text"], decision=row["decision"]):
+                response = sanitize_sensitive_audit_response(response)
+                expected_response = sanitize_sensitive_audit_response(expected_response)
             conn.execute(
                 """
                 UPDATE inbound_command_audit
@@ -351,7 +407,7 @@ class InboundAuditStore:
         """Merge completed audit data inside the caller's write transaction."""
         row = conn.execute(
             """
-            SELECT response_json
+            SELECT raw_text, decision, response_json
             FROM inbound_command_audit
             WHERE command_id = ? AND execution_state = 'completed'
             LIMIT 1
@@ -360,11 +416,20 @@ class InboundAuditStore:
         ).fetchone()
         if row is None:
             return False
+        sensitive = is_sensitive_audit_row(raw_text=row["raw_text"], decision=row["decision"])
         response = _loads_object(row["response_json"])
         response_data_raw = response.get("data")
         response_data: dict[str, Any] = dict(response_data_raw) if isinstance(response_data_raw, dict) else {}
-        response_data.update(data)
-        response["data"] = response_data
+        if sensitive:
+            safe_merge: dict[str, Any] = {}
+            if isinstance(data.get("reply"), dict):
+                safe_merge["reply"] = sanitize_sensitive_reply_receipt(data["reply"])
+            response_data.update(safe_merge)
+            response["data"] = response_data
+            response = sanitize_sensitive_audit_response(response)
+        else:
+            response_data.update(data)
+            response["data"] = response_data
         conn.execute(
             """
             UPDATE inbound_command_audit
@@ -390,8 +455,12 @@ class InboundAuditStore:
                 (utc_now_iso(), _optional_str(sender_id), str(decision or "idempotent_replay"), str(command_id)),
             )
 
-    def _connect(self) -> sqlite3.Connection:
-        conn = connect_inbound_sqlite(self.path, deadline_monotonic=self.deadline_monotonic)
+    def _connect(self, *, min_timeout: float = 0.0) -> sqlite3.Connection:
+        conn = connect_inbound_sqlite(
+            self.path,
+            deadline_monotonic=self.deadline_monotonic,
+            min_timeout=min_timeout,
+        )
         conn.row_factory = sqlite3.Row
         return conn
 
@@ -418,6 +487,7 @@ class InboundAuditStore:
                         conversation_id TEXT,
                         message_id TEXT,
                         raw_text TEXT NOT NULL,
+                        raw_text_sha256 TEXT,
                         parser TEXT,
                         intent_name TEXT,
                         tool_name TEXT,
@@ -451,6 +521,7 @@ class InboundAuditStore:
                 _ensure_column(conn, "execution_state", "TEXT NOT NULL DEFAULT 'completed'")
                 _ensure_column(conn, "execution_token", "TEXT")
                 _ensure_column(conn, "execution_expires_at_utc", "TEXT")
+                _ensure_column(conn, "raw_text_sha256", "TEXT")
             token = _audit_schema_header_token(self.path)
             if token is not None:
                 _initialized_schemas[self.path] = token
@@ -461,32 +532,114 @@ class InboundAuditStore:
 
 
 def _record_values(record: dict[str, Any]) -> dict[str, Any]:
+    raw_text = str(record.get("raw_text") or "")
+    decision = str(record.get("decision") or "")
+    sensitive = is_sensitive_audit_row(raw_text=raw_text, decision=decision)
+    tool_payload = None if sensitive else record.get("tool_payload")
+    control = (
+        sanitize_sensitive_control_payload(record.get("control"))
+        if sensitive
+        else record.get("control")
+    )
+    response = (
+        sanitize_sensitive_audit_response(record.get("response"))
+        if sensitive
+        else record.get("response")
+    )
     return {
         "command_id": str(record.get("command_id") or ""),
         "channel": str(record.get("channel") or ""),
         "sender_id": str(record.get("sender_id") or ""),
         "conversation_id": _optional_str(record.get("conversation_id")),
         "message_id": _optional_str(record.get("message_id")),
-        "raw_text": str(record.get("raw_text") or ""),
+        "raw_text": raw_text,
+        "raw_text_sha256": _optional_str(record.get("raw_text_sha256")),
         "parser": _optional_str(record.get("parser")),
         "intent_name": _optional_str(record.get("intent_name")),
         "tool_name": _optional_str(record.get("tool_name")),
-        "tool_payload_json": _json(record.get("tool_payload")),
-        "control_json": _json(record.get("control")),
-        "decision": str(record.get("decision") or ""),
+        "tool_payload_json": _json(tool_payload),
+        "control_json": _json(control),
+        "decision": decision,
         "result_ok": 1 if bool(record.get("result_ok")) else 0,
         "error_code": _optional_str(record.get("error_code")),
-        "response_json": _json(record.get("response")),
+        "response_json": _json(response),
         "created_at": str(record.get("created_at") or utc_now_iso()),
         "finished_at": str(record.get("finished_at") or utc_now_iso()),
         "replay_authorization_json": _json(record["replay_authorization"]) if record.get("replay_authorization") else None,
     }
 
 
+def _assert_no_analysis_control_conflict(conn: sqlite3.Connection, record: dict[str, Any]) -> None:
+    channel = str(record.get("channel") or "").strip().lower()
+    message_id = _optional_str(record.get("message_id"))
+    if not channel or not message_id or channel.endswith(":analysis_control"):
+        return
+    control_channel = f"{channel}:analysis_control"
+    ctrl = conn.execute(
+        "SELECT sender_id, conversation_id, raw_text, raw_text_sha256, response_json "
+        "FROM inbound_command_audit WHERE channel = ? AND message_id = ? LIMIT 1",
+        (control_channel, message_id),
+    ).fetchone()
+    if ctrl is None:
+        return
+    sender_id = str(record.get("sender_id") or "")
+    conversation_id = _optional_str(record.get("conversation_id"))
+    if ctrl["sender_id"] != sender_id or _optional_str(ctrl["conversation_id"]) != conversation_id:
+        raise AgentToolError(
+            code="PERMISSION_DENIED",
+            message="analysis control identity conflict",
+        )
+    incoming_digest = _optional_str(record.get("raw_text_sha256"))
+    if not is_valid_sha256_hex(incoming_digest):
+        candidate_digest = _optional_str(record.get("_claim_text_sha256"))
+        if is_valid_sha256_hex(candidate_digest):
+            incoming_digest = candidate_digest
+        else:
+            raw_text = str(record.get("raw_text") or "")
+            incoming_digest = (
+                sha256_utf8(raw_text)
+                if raw_text and raw_text not in REDACTED_PLACEHOLDERS
+                else None
+            )
+    ctrl_digest = _optional_str(ctrl["raw_text_sha256"])
+    if ctrl_digest:
+        digest_ok = is_valid_sha256_hex(ctrl_digest) and incoming_digest is not None and ctrl_digest == incoming_digest
+    else:
+        legacy_raw = str(ctrl["raw_text"] or "")
+        digest_ok = (
+            bool(legacy_raw)
+            and legacy_raw not in REDACTED_PLACEHOLDERS
+            and incoming_digest is not None
+            and sha256_utf8(legacy_raw) == incoming_digest
+        )
+    if not digest_ok:
+        raise AgentToolError(
+            code="PERMISSION_DENIED",
+            message="analysis control payload conflict",
+        )
+    auth = record.get("replay_authorization")
+    if not isinstance(auth, dict) or not auth.get("scope"):
+        raise AgentToolError(
+            code="PERMISSION_DENIED",
+            message="analysis control scope unavailable",
+        )
+
+
+def _validate_sensitive_record_values(values: dict[str, Any]) -> None:
+    if is_sensitive_audit_row(raw_text=values.get("raw_text"), decision=values.get("decision")):
+        if not is_valid_sha256_hex(values.get("raw_text_sha256")):
+            raise AgentToolError(
+                code="INPUT_ERROR",
+                message="sensitive inbound audit row requires a valid 64-hex raw_text_sha256",
+            )
+
+
 def _insert_record(conn: sqlite3.Connection, record: dict[str, Any], *,
                    execution_state: str = "completed", execution_token: str | None = None,
                    conflict_noop: bool = False) -> None:
+    _assert_no_analysis_control_conflict(conn, record)
     values = _record_values(record)
+    _validate_sensitive_record_values(values)
     values.update(execution_state=execution_state, execution_token=execution_token,
                   execution_expires_at_utc=record.get("execution_expires_at_utc"))
     conflict = (" ON CONFLICT(channel, message_id) WHERE message_id IS NOT NULL AND message_id != '' DO NOTHING"
@@ -501,24 +654,18 @@ def _insert_record(conn: sqlite3.Connection, record: dict[str, Any], *,
                       record.get("channel"), record.get("message_id")))
 
 
-def connect_inbound_sqlite(path: Path, *, deadline_monotonic: float | None = None) -> sqlite3.Connection:
+def connect_inbound_sqlite(
+    path: Path,
+    *,
+    deadline_monotonic: float | None = None,
+    min_timeout: float = 0.0,
+) -> sqlite3.Connection:
     try:
-        timeout = 5.0 if deadline_monotonic is None else max(0.0, min(5.0, deadline_monotonic - time.monotonic()))
+        floor = max(0.0, min(5.0, float(min_timeout)))
+        timeout = 5.0 if deadline_monotonic is None else max(floor, min(5.0, deadline_monotonic - time.monotonic()))
         return connect_private_sqlite(path, timeout=timeout)
     except (OSError, sqlite3.Error) as exc:
         raise inbound_sqlite_error(path, exc) from exc
-
-
-def inbound_sqlite_error(path: Path, exc: BaseException) -> AgentToolError:
-    return AgentToolError(
-        code="CONFIG_ERROR",
-        message="failed to open inbound audit SQLite database",
-        hint="Set OM_INBOUND_AUDIT_DB to a writable SQLite path, or pass --audit-db for local one-shot testing.",
-        details={
-            "audit_db": mask_path(path),
-            "error_type": type(exc).__name__,
-        },
-    )
 
 
 def _json(value: Any) -> str:

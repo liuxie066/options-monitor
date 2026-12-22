@@ -16,12 +16,17 @@ def coverage_snapshot(*, total_shares, deliverable_shares, lots, calls, allocati
     unknown = total - sum(known.values(), Decimal(0))
     if total < 0 or unknown < 0:
         missing.append("stock_inventory_quantity_conflict")
+    # A missing delivery basis does not change how much of the inventory
+    # can already be traced to a stock lot.
+    unattributed = None if missing else str(unknown)
     if deliverable_shares is None:
         missing.append("deliverable_quantity_missing")
         deliverable = None
     else:
         deliverable = number(deliverable_shares)
-        if not 0 <= deliverable <= total:
+        # Holdings can include fractions. Never round a sale balance to
+        # manufacture the number of whole shares available for delivery.
+        if not 0 <= deliverable <= total or deliverable != deliverable.to_integral_value():
             missing.append("deliverable_quantity_conflict")
     known["unattributed_inventory"] = max(unknown, Decimal(0))
     call_by_id = {r["open_event_id"]: r for r in calls}
@@ -46,12 +51,13 @@ def coverage_snapshot(*, total_shares, deliverable_shares, lots, calls, allocati
             missing.append("actual_delivery_terms_missing")
             continue
         per_contract = number(call["delivery_shares_per_contract"])
-        if per_contract <= 0 or by_call[identity] != per_contract * number(call["contracts"]):
+        if (per_contract <= 0 or per_contract != per_contract.to_integral_value()
+                or by_call[identity] != per_contract * number(call["contracts"])):
             missing.append("cc_coverage_quantity_mismatch")
     locked = sum(by_call.values(), Decimal(0))
     if deliverable is not None and locked > deliverable:
         missing.append("cc_coverage_exceeds_deliverable")
-    return {"held_shares": str(total) if total >= 0 else None, "unattributed_shares": str(max(unknown, Decimal(0))) if not missing else None,
+    return {"held_shares": str(total) if total >= 0 else None, "unattributed_shares": unattributed,
             "locked_shares": metric(locked, missing=missing),
             "unlocked_deliverable_shares": metric(deliverable - locked if deliverable is not None else None,
                                                   missing=missing),

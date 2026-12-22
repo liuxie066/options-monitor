@@ -173,6 +173,25 @@ def _batches(
             seen.add(identity)
             if str(row.get("account") or account).strip().lower() != account:
                 raise CandidateSnapshotContractError("Wheel candidate batch account mismatch")
+            if "effective_policy" in row:
+                from domain.domain.wheel.config import validate_wheel_policy_side
+                if not isinstance(row["effective_policy"], dict):
+                    raise CandidateSnapshotContractError("Wheel effective policy must be an object")
+                try:
+                    validate_wheel_policy_side(row["effective_policy"], "effective_policy")
+                except (TypeError, ValueError) as exc:
+                    raise CandidateSnapshotContractError("Wheel effective policy is invalid") from exc
+            if "policy_rejections" in row:
+                evidence = row["policy_rejections"]
+                if not isinstance(evidence, list) or any(
+                    not isinstance(item, dict) or type(item.get("stage")) is not int or item["stage"] not in (1, 2)
+                    or not isinstance(item.get("rule"), str) or not item["rule"]
+                    or "threshold" not in item or not isinstance(item.get("sample"), dict)
+                    or not isinstance(item["sample"].get("contract_symbol"), str)
+                    or type(item.get("contract_count")) is not int or item["contract_count"] <= 0
+                    for item in evidence
+                ):
+                    raise CandidateSnapshotContractError("Wheel policy rejection evidence is invalid")
             if "candidate_diagnostics" in row:
                 diagnostics = row["candidate_diagnostics"]
                 if not isinstance(diagnostics, list) or any(

@@ -76,11 +76,11 @@ def _run_args(tmp_path: Path, *extra: str, json_output: bool = True) -> list[str
     ]
 
 
-def test_registry_declares_feishu_delivery_only_for_config_review() -> None:
+def test_registry_declares_no_config_review_delivery() -> None:
     from src.application.reports.registry import REPORT_REGISTRY
 
     deliveries = {item.report_id: item.delivery for item in REPORT_REGISTRY}
-    assert deliveries["config_review"] == "feishu_app"
+    assert deliveries["config_review"] == "none"
     assert all(value == "none" for report_id, value in deliveries.items() if report_id != "config_review")
 
 
@@ -212,8 +212,9 @@ def test_feishu_delivery_send_failure_is_recorded(monkeypatch: pytest.MonkeyPatc
     assert result["error_code"]
 
 
-def test_report_run_no_deliver_writes_report_without_sending(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+@pytest.mark.parametrize("extra", [(), ("--no-deliver",)])
+def test_report_run_writes_only_raw_data_without_sending(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str], extra
 ) -> None:
     from src.application.reports import delivery
     from src.interfaces.cli.main import main
@@ -221,80 +222,20 @@ def test_report_run_no_deliver_writes_report_without_sending(
     monkeypatch.setattr(
         delivery,
         "send_feishu_app_message",
-        lambda **kwargs: pytest.fail("--no-deliver must not send"),
+        lambda **kwargs: pytest.fail("config_review must not send"),
     )
-    args = _run_args(tmp_path, "--no-deliver")
+    args = _run_args(tmp_path, *extra)
 
     assert main(args) == 0
     payload = json.loads(capsys.readouterr().out)
     assert payload["status"] == "succeeded"
     assert payload["delivery"]["status"] == "skipped"
-    assert payload["delivery"]["reason"] == "delivery_disabled"
+    assert payload["delivery"]["reason"] == "no_channel"
     run_dir = Path(payload["run_dir"])
-    assert (run_dir / "report.md").is_file()
+    assert {p.name for p in run_dir.iterdir() if p.is_file()} == {"report.json", "candidate_evidence.json", "run.json"}
+    assert payload["delivery"]["channel"] == "none"
     manifest = json.loads((run_dir / "run.json").read_text(encoding="utf-8"))
-    assert manifest["delivery"]["reason"] == "delivery_disabled"
-
-
-def test_report_run_delivers_and_records_manifest(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
-    from src.application.reports import delivery
-    from src.interfaces.cli.main import main
-
-    monkeypatch.setattr(delivery, "channel_plugin_installed", lambda channel: True)
-    monkeypatch.setattr(delivery, "resolve_feishu_bot_config", lambda: _bot())
-    messages = []
-    def send(**kwargs):
-        messages.append(kwargs["message"])
-        return _feishu_success(**kwargs)
-    monkeypatch.setattr(delivery, "send_feishu_app_message", send)
-
-    assert main(_run_args(tmp_path)) == 0
-    payload = json.loads(capsys.readouterr().out)
-    assert len(messages) == 1
-    assert messages[0] == (Path(payload["run_dir"]) / "report.md").read_text()
-    assert "## 行权价边界筛选" not in messages[0]
-    assert (Path(payload["run_dir"]) / "detail.md").is_file()
-    assert payload["delivery"]["status"] == "delivered"
-    assert payload["delivery"]["message_id"] == "om_message_1"
-    run_dir = Path(payload["run_dir"])
-    assert (run_dir / "report.md").is_file()
-    manifest = json.loads((run_dir / "run.json").read_text(encoding="utf-8"))
-    assert manifest["status"] == "succeeded"
-    assert manifest["delivery"]["status"] == "delivered"
-
-
-def test_report_run_delivery_failure_json_mode_keeps_report_and_exits_nonzero(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
-    from src.application.reports import delivery
-    from src.interfaces.cli.main import main
-
-    monkeypatch.setattr(delivery, "channel_plugin_installed", lambda channel: True)
-    monkeypatch.setattr(delivery, "resolve_feishu_bot_config", lambda: _bot())
-    monkeypatch.setattr(
-        delivery,
-        "send_feishu_app_message",
-        lambda **kwargs: {
-            "ok": False,
-            "http_status": 500,
-            "feishu_code": 19001,
-            "request_path": "/open-apis/im/v1/messages",
-            "idempotency_key": kwargs.get("idempotency_key"),
-            "http_attempts": [],
-            "response_json": {"code": 19001, "msg": "server error"},
-        },
-    )
-
-    assert main(_run_args(tmp_path)) == 1
-    captured = capsys.readouterr()
-    payload = json.loads(captured.out)
-    assert payload["ok"] is True
-    assert payload["status"] == "succeeded"
-    assert payload["delivery"]["status"] == "failed"
-    assert (Path(payload["run_dir"]) / "report.md").is_file()
-    assert "投递失败" in captured.err
+    assert manifest["delivery"]["reason"] == "no_channel"
 
 
 def test_report_dry_run_never_delivers(
@@ -314,65 +255,3 @@ def test_report_dry_run_never_delivers(
     assert main(_run_args(tmp_path, "--dry-run")) == 0
     capsys.readouterr()
     assert not (tmp_path / "runtime" / "reports").exists()
-
-
-def test_report_run_delivery_failure_text_mode_keeps_report_and_exits_nonzero(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
-    from src.application.reports import delivery
-    from src.interfaces.cli.main import main
-
-    monkeypatch.setattr(delivery, "channel_plugin_installed", lambda channel: True)
-    monkeypatch.setattr(delivery, "resolve_feishu_bot_config", lambda: _bot())
-    monkeypatch.setattr(
-        delivery,
-        "send_feishu_app_message",
-        lambda **kwargs: {
-            "ok": False,
-            "http_status": 500,
-            "feishu_code": 19001,
-            "request_path": "/open-apis/im/v1/messages",
-            "idempotency_key": kwargs.get("idempotency_key"),
-            "http_attempts": [],
-            "response_json": {"code": 19001, "msg": "server error"},
-        },
-    )
-
-    assert main(_run_args(tmp_path, json_output=False)) == 1
-    captured = capsys.readouterr()
-    assert "投递失败" in captured.err
-    reports = list((tmp_path / "runtime" / "reports" / "config_review").glob("*/report.md"))
-    assert len(reports) == 1
-    assert "运行成功" in captured.out
-    assert "feishu_app 投递失败" in captured.out
-
-
-
-def test_sample_delivery_sends_only_readable_short_body(tmp_path, monkeypatch, capsys):
-    import runpy
-    from src.interfaces.cli.main import main
-
-    # Reuse the small offline sample without any broker or network collection.
-    helpers = runpy.run_path(str(Path(__file__).with_name("test_config_review_report.py")))
-    sample_root = tmp_path / "sample"
-    sample_root.mkdir()
-    sample = helpers["_sanitized_weekly_sample"](sample_root, monkeypatch)
-    monkeypatch.setattr("src.application.reports.runner.build_config_review", lambda **kwargs: sample)
-    monkeypatch.setattr("src.application.reports.delivery.channel_plugin_installed", lambda channel: True)
-    monkeypatch.setattr("src.application.reports.delivery.resolve_feishu_bot_config", lambda: _bot())
-    messages = []
-
-    def send(**kwargs):
-        messages.append(kwargs["message"])
-        return _feishu_success(**kwargs)
-
-    monkeypatch.setattr("src.application.reports.delivery.send_feishu_app_message", send)
-    assert main(_run_args(tmp_path)) == 0
-    receipt = json.loads(capsys.readouterr().out)
-    run_dir = Path(receipt["run_dir"])
-    assert messages == [sample.markdown] == [(run_dir / "report.md").read_text()]
-    helpers["assert_short_language"](messages[0])
-    assert helpers["visible_chars"](messages[0]) <= 500
-    assert (run_dir / "detail.md").read_text() == sample.detail_markdown
-    for phrase in ["20/30", "186.46", "含重复扫描，非独立交易机会/订单"]:
-        assert phrase in sample.detail_markdown and phrase not in messages[0]

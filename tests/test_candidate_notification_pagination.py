@@ -197,30 +197,25 @@ def test_candidate_pages_report_unavailable_signer(tool, monkeypatch, tmp_path):
 
 
 @pytest.mark.parametrize("tool", ["candidate_filter_explain", "candidate_rank_explain"])
-def test_candidate_bot_payload_reads_actual_trusted_config(tool, example_config_path, tmp_path):
-    from src.application.bot import tools
+def test_candidate_tool_reads_actual_trusted_config(tool, example_config_path, tmp_path):
     account = json.loads(example_config_path.read_text())["accounts"][0]
     seal_opening_candidate_fixture(tmp_path, run_id="run", account=account, rejected_rows=[
         {"symbol": "NVDA", "rule": "risk_spread"}])
-    arguments = {"account": account, "run_id": "run"}
+    arguments = {"account": account, "run_id": "run", "config_path": str(example_config_path), "runtime_root": str(tmp_path)}
     if tool == "candidate_filter_explain":
         arguments["symbol"] = "NVDA"
-    payload, error = tools.build_tool_payload(tool, arguments,
-        fixed_input={"config_path": str(example_config_path)})
-    assert error is None
-    payload["runtime_root"] = str(tmp_path)
-    response = tools.call_read_tool(tool, payload, allowed_tools=(tool,))
+    response = execute_tool(tool, arguments)
     assert response["ok"], response
     assert response["data"]["scope"]["market"] == "US"
 
 
 @pytest.mark.parametrize("stop", ["deadline", "cancelled", "cancel_during_read"])
-def test_notification_host_budget_stops_real_file_read_and_context_recovers(tmp_path, monkeypatch, stop):
+def test_notification_read_budget_stops_real_file_read_and_context_recovers(tmp_path, monkeypatch, stop):
     import os
     import threading
     import time
 
-    from src.application.bot.tools import call_read_tool
+    from src.application.read_execution import RunStopped, bounded_call
 
     path = tmp_path / "output_shared/state/audit_events.jsonl"
     path.parent.mkdir(parents=True)
@@ -229,9 +224,9 @@ def test_notification_host_budget_stops_real_file_read_and_context_recovers(tmp_
     tool = "notification_perception_read"
     cancelled = threading.Event()
     expected_code = "CANCELLED"
-    kwargs = {"cancelled": cancelled.is_set}
+    kwargs = {"deadline": time.monotonic() + 60, "cancelled": cancelled.is_set}
     if stop == "deadline":
-        kwargs = {"deadline_monotonic": time.monotonic() - 1}
+        kwargs = {"deadline": time.monotonic() - 1, "cancelled": lambda: False}
         expected_code = "BUDGET_EXHAUSTED"
     elif stop == "cancelled":
         cancelled.set()
@@ -244,11 +239,10 @@ def test_notification_host_budget_stops_real_file_read_and_context_recovers(tmp_
             return result
 
         monkeypatch.setattr(os, "read", cancel_after_read)
-    failed = call_read_tool(tool, payload, allowed_tools=(tool,), **kwargs)
-    assert failed["ok"] is False, failed
-    assert failed["error"]["code"] == expected_code
-    # The next Host call must not inherit the previous request's context.
-    recovered = call_read_tool(tool, payload, allowed_tools=(tool,))
+    with pytest.raises(RunStopped) as exc:
+        bounded_call(lambda: execute_tool(tool, payload), **kwargs)
+    assert exc.value.code == expected_code
+    recovered = execute_tool(tool, payload)
     assert recovered["ok"], recovered
     assert [event["run_id"] for event in recovered["data"]["events"]] == ["visible-run"]
 

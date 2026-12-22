@@ -91,6 +91,14 @@ def custody_observations(facts, bindings, period, *, use_archive=False):
     return selected
 
 
+def _stock_quantity(row, item):
+    """Fractional balances are observations of stock, never delivery terms."""
+    shares = number(item["total_shares"])
+    if shares <= 0 or (not row.get("_native_futu") and shares != shares.to_integral_value()):
+        raise ValueError("invalid stock quantity")
+    return shares
+
+
 def _holdings(row):
     """The book can prove a position without proving its price. An empty book is explicit."""
     if row.get("_revision_conflict") or len(row["by_symbol"]) != len(row["positions"]):
@@ -100,12 +108,9 @@ def _holdings(row):
         if not symbol or not item:
             return None
         try:
-            shares = number(item["total_shares"])
-            if shares <= 0 or shares != shares.to_integral_value():
-                return None
+            quantities[symbol] = _stock_quantity(row, item)
         except (KeyError, ValueError, TypeError, DecimalException):
             return None
-        quantities[symbol] = shares
     return quantities
 
 
@@ -155,6 +160,12 @@ class StockBookMark:
         return self.nominal * self.shares - self.total
 
     @property
+    def needs_allocation(self):
+        # Even with an exact quote, a fractional balance cannot be rounded
+        # up to cover a mix of active holdings and assigned shares.
+        return bool(self.difference) or self.shares != self.shares.to_integral_value()
+
+    @property
     def unit_price(self):
         return self.total / self.shares if self.difference else self.nominal
 
@@ -170,7 +181,7 @@ class StockBookMark:
 
     def portion(self, offset, shares):
         """Round cumulative money, never a unit price. The tail keeps the residual."""
-        if not self.difference:
+        if not self.needs_allocation:
             return shares * self.nominal
         return (quantize_money(self.total * (offset + shares) / self.shares)
                 - quantize_money(self.total * offset / self.shares))
@@ -193,10 +204,10 @@ def book_mark_candidates(observations, scope, symbol, required, *, at, boundary)
             item = row["by_symbol"].get(symbol)
             if not item:
                 raise ValueError("unverified position")
-            mark = StockBookMark(number(item["total_shares"]), number(item["nominal_price"]),
+            mark = StockBookMark(_stock_quantity(row, item), number(item["nominal_price"]),
                                  number(item["market_value"]))
-            if (mark.shares < required or mark.shares <= 0 or mark.shares != mark.shares.to_integral_value()
-                    or mark.nominal <= 0 or mark.total <= 0 or not mark.reconciles(row.get("_native_futu"))):
+            if (mark.shares < required or mark.nominal <= 0 or mark.total <= 0
+                    or not mark.reconciles(row.get("_native_futu"))):
                 raise ValueError("inconsistent custody valuation")
             values.add(mark)
         except (KeyError, ValueError, TypeError, DecimalException):
@@ -212,7 +223,7 @@ def assigned_book_marks(observations, quantities, *, at, boundary, active):
             values, complete = book_mark_candidates(observations, scope, symbol, required, at=at, boundary=boundary)
             if complete and len(values) == 1:
                 mark = values.pop()
-                if not mark.difference or mark.shares >= required + active.get((scope, symbol), 0):
+                if not mark.needs_allocation or mark.shares >= required + active.get((scope, symbol), 0):
                     prices[scope, symbol] = mark
     return prices
 

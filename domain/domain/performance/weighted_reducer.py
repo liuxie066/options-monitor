@@ -1295,102 +1295,9 @@ def _cash_distribution(
 
     for currency in currencies:
         ccy_facts = [fact for fact in selected if fact.currency == currency]
-        excluded_open = sum(fact.contracts for fact in ccy_facts if fact.state != "terminated")
-        terminated = [fact for fact in ccy_facts if fact.state == "terminated"]
-        ccy_missing: set[str] = set()
-        lots: dict[str, list[WeightedOptionFact]] = {}
-        for fact in terminated:
-            lots.setdefault(fact.open_lot_id, []).append(fact)
-            if fact.cash_missing:
-                ccy_missing.update(fact.cash_missing)
-            elif fact.option_net_cashflow is None:
-                ccy_missing.add("option_net_cashflow_missing")
-
-        win_lots = 0
-        loss_lots = 0
-        be_lots = 0
-        win_contracts = 0
-        loss_contracts = 0
-        be_contracts = 0
-        win_cash = Decimal("0")
-        loss_cash = Decimal("0")  # stored as negative sum
-        total_cash = Decimal("0")
-        max_single_loss: Decimal | None = None
-        complete_lot_count = 0
-
-        for _lot_id, slices in sorted(lots.items()):
-            if any(s.cash_missing or s.option_net_cashflow is None for s in slices):
-                continue
-            complete_lot_count += 1
-            lot_cash = sum((s.option_net_cashflow for s in slices if s.option_net_cashflow is not None), Decimal("0"))
-            lot_contracts = sum(s.contracts for s in slices)
-            total_cash += lot_cash
-            if lot_cash > 0:
-                win_lots += 1
-                win_contracts += lot_contracts
-                win_cash += lot_cash
-            elif lot_cash < 0:
-                loss_lots += 1
-                loss_contracts += lot_contracts
-                loss_cash += lot_cash
-                if max_single_loss is None or lot_cash < max_single_loss:
-                    max_single_loss = lot_cash
-            else:
-                be_lots += 1
-                be_contracts += lot_contracts
-
-        total_contracts = win_contracts + loss_contracts + be_contracts
-        avg_win = (
-            quantize_money(win_cash / Decimal(win_contracts))
-            if win_contracts > 0
-            else None
-        )
-        avg_loss = (
-            quantize_money((-loss_cash) / Decimal(loss_contracts))
-            if loss_contracts > 0
-            else None
-        )
-        payoff_ratio = (
-            (avg_win / avg_loss).quantize(_RATE_QUANTUM)
-            if avg_win is not None and avg_loss is not None and avg_loss > 0
-            else None
-        )
-        expectancy = (
-            quantize_money(total_cash / Decimal(total_contracts))
-            if total_contracts > 0
-            else None
-        )
-
-        all_missing.update(ccy_missing)
-        if ccy_missing:
-            status = MetricStatus.PARTIAL
-            zero_losses_confirmed = False
-        elif complete_lot_count == 0:
-            status = MetricStatus.NOT_APPLICABLE
-            zero_losses_confirmed = False
-        else:
-            status = MetricStatus.OBSERVED
-            zero_losses_confirmed = loss_lots == 0
-
-        by_currency[currency] = {
-            "lot_count": complete_lot_count,
-            "winning_lots": win_lots,
-            "losing_lots": loss_lots,
-            "breakeven_lots": be_lots,
-            "winning_contracts": win_contracts,
-            "losing_contracts": loss_contracts,
-            "breakeven_contracts": be_contracts,
-            "excluded_open_contracts": excluded_open,
-            "avg_win_per_contract": avg_win,
-            "avg_loss_per_contract": avg_loss,
-            "payoff_ratio": payoff_ratio,
-            "expectancy_per_contract": expectancy,
-            "max_single_loss": quantize_money(max_single_loss) if max_single_loss is not None else None,
-            "zero_losses_confirmed": zero_losses_confirmed,
-            "disclaimer": _CASH_DISTRIBUTION_DISCLAIMER,
-            "status": status,
-            "missing": tuple(sorted(ccy_missing)),
-        }
+        distribution = _cash_distribution_for_currency(ccy_facts)
+        all_missing.update(distribution["missing"])
+        by_currency[currency] = distribution
 
     if all_missing:
         overall_status = MetricStatus.PARTIAL
@@ -1404,6 +1311,135 @@ def _cash_distribution(
         "disclaimer": _CASH_DISTRIBUTION_DISCLAIMER,
         "status": overall_status,
         "missing": tuple(sorted(all_missing)),
+    }
+
+
+def _cash_distribution_for_currency(facts: Sequence[WeightedOptionFact]) -> dict[str, Any]:
+    """Classify complete terminated lots and propagate this currency's cash evidence."""
+    excluded_open = sum(fact.contracts for fact in facts if fact.state != "terminated")
+    terminated = [fact for fact in facts if fact.state == "terminated"]
+    ccy_missing: set[str] = set()
+    lots: dict[str, list[WeightedOptionFact]] = {}
+    for fact in terminated:
+        lots.setdefault(fact.open_lot_id, []).append(fact)
+        if fact.cash_missing:
+            ccy_missing.update(fact.cash_missing)
+        elif fact.option_net_cashflow is None:
+            ccy_missing.add("option_net_cashflow_missing")
+
+    win_lots = 0
+    loss_lots = 0
+    be_lots = 0
+    win_contracts = 0
+    loss_contracts = 0
+    be_contracts = 0
+    win_cash = Decimal("0")
+    loss_cash = Decimal("0")  # stored as negative sum
+    total_cash = Decimal("0")
+    max_single_loss: Decimal | None = None
+    complete_lot_count = 0
+
+    for lot_cash, lot_contracts in _complete_cash_lot_totals(lots):
+        complete_lot_count += 1
+        total_cash += lot_cash
+        if lot_cash > 0:
+            win_lots += 1
+            win_contracts += lot_contracts
+            win_cash += lot_cash
+        elif lot_cash < 0:
+            loss_lots += 1
+            loss_contracts += lot_contracts
+            loss_cash += lot_cash
+            if max_single_loss is None or lot_cash < max_single_loss:
+                max_single_loss = lot_cash
+        else:
+            be_lots += 1
+            be_contracts += lot_contracts
+
+    contract_metrics = _cash_contract_metrics(
+        win_cash=win_cash,
+        loss_cash=loss_cash,
+        total_cash=total_cash,
+        win_contracts=win_contracts,
+        loss_contracts=loss_contracts,
+        be_contracts=be_contracts,
+    )
+    if ccy_missing:
+        status = MetricStatus.PARTIAL
+        zero_losses_confirmed = False
+    elif complete_lot_count == 0:
+        status = MetricStatus.NOT_APPLICABLE
+        zero_losses_confirmed = False
+    else:
+        status = MetricStatus.OBSERVED
+        zero_losses_confirmed = loss_lots == 0
+
+    return {
+        "lot_count": complete_lot_count,
+        "winning_lots": win_lots,
+        "losing_lots": loss_lots,
+        "breakeven_lots": be_lots,
+        "winning_contracts": win_contracts,
+        "losing_contracts": loss_contracts,
+        "breakeven_contracts": be_contracts,
+        "excluded_open_contracts": excluded_open,
+        **contract_metrics,
+        "max_single_loss": quantize_money(max_single_loss) if max_single_loss is not None else None,
+        "zero_losses_confirmed": zero_losses_confirmed,
+        "disclaimer": _CASH_DISTRIBUTION_DISCLAIMER,
+        "status": status,
+        "missing": tuple(sorted(ccy_missing)),
+    }
+
+
+def _complete_cash_lot_totals(
+    lots: Mapping[str, Sequence[WeightedOptionFact]],
+) -> Iterable[tuple[Decimal, int]]:
+    """Yield whole-lot cash and contracts in lot order, excluding any incomplete lot."""
+    for _lot_id, slices in sorted(lots.items()):
+        if any(s.cash_missing or s.option_net_cashflow is None for s in slices):
+            continue
+        lot_cash = sum((s.option_net_cashflow for s in slices if s.option_net_cashflow is not None), Decimal("0"))
+        lot_contracts = sum(s.contracts for s in slices)
+        yield lot_cash, lot_contracts
+
+
+def _cash_contract_metrics(
+    *,
+    win_cash: Decimal,
+    loss_cash: Decimal,
+    total_cash: Decimal,
+    win_contracts: int,
+    loss_contracts: int,
+    be_contracts: int,
+) -> dict[str, Any]:
+    """Use contract denominators and round cash means before calculating the payoff ratio."""
+    total_contracts = win_contracts + loss_contracts + be_contracts
+    avg_win = (
+        quantize_money(win_cash / Decimal(win_contracts))
+        if win_contracts > 0
+        else None
+    )
+    avg_loss = (
+        quantize_money((-loss_cash) / Decimal(loss_contracts))
+        if loss_contracts > 0
+        else None
+    )
+    payoff_ratio = (
+        (avg_win / avg_loss).quantize(_RATE_QUANTUM)
+        if avg_win is not None and avg_loss is not None and avg_loss > 0
+        else None
+    )
+    expectancy = (
+        quantize_money(total_cash / Decimal(total_contracts))
+        if total_contracts > 0
+        else None
+    )
+    return {
+        "avg_win_per_contract": avg_win,
+        "avg_loss_per_contract": avg_loss,
+        "payoff_ratio": payoff_ratio,
+        "expectancy_per_contract": expectancy,
     }
 
 
