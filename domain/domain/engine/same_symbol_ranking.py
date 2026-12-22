@@ -221,6 +221,41 @@ def _net_price(value: Any) -> Decimal | None:
         return None
 
 
+def _validate_net_delivery_scope(
+    rows: list[dict[str, Any]], context: dict[str, Any], *, mode: str,
+) -> None:
+    """Check each row's scope before inspecting position availability."""
+    for row in rows:
+        scope = row.get("strategy_core", {}).get("scope", {})
+        for key, expected in (("symbol", row.get("symbol")), ("mode", mode),
+                              ("account", scope.get("account")), ("market", scope.get("market")),
+                              ("currency", row.get("currency"))):
+            if expected is not None and context.get(key) != expected:
+                raise ValueError(f"net delivery context {key} conflicts with candidate")
+
+
+def _resolve_position_net_delivery_threshold(
+    context: dict[str, Any], *, mode: str, step: float, result: dict[str, Any],
+) -> Decimal | None:
+    """Record position diagnostics and prices, returning the Decimal comparison threshold."""
+    threshold = None
+    if context.get("status") == "not_applicable":
+        result["reason"] = "not_applicable"
+    elif context.get("status") == "available":
+        prices = context.get("prices")
+        if isinstance(prices, list):
+            values = [_net_price(item.get("net_price")) if isinstance(item, dict) else None for item in prices]
+            if not values:
+                result["reason"] = "no_positions"
+            elif any(value is None for value in values):
+                result["reason"] = "position_net_price_missing"
+            else:
+                baseline = min(values) if mode == "put" else max(values)
+                threshold = baseline * (Decimal(1) + (Decimal(-1) if mode == "put" else Decimal(1)) * Decimal(str(step)))
+                result.update(baseline_net_price=float(baseline), threshold_net_price=float(threshold))
+    return threshold
+
+
 def evaluate_net_delivery_group(
     rows: list[dict[str, Any]], *, mode: str, complete: bool = True,
 ) -> dict[str, Any]:
@@ -236,33 +271,14 @@ def evaluate_net_delivery_group(
         "threshold_net_price": None, "currency": None, "applied": False,
         "reason": "not_applicable", "reason_detail": None, "candidates": {},
     }
-    baseline = threshold = None
+    threshold = None
     if step is not None:
         result["reason"] = "positions_unavailable"
         if isinstance(context, dict):
             result["currency"] = context.get("currency")
             result["reason_detail"] = context.get("reason")
-            for row in rows:
-                scope = row.get("strategy_core", {}).get("scope", {})
-                for key, expected in (("symbol", row.get("symbol")), ("mode", mode),
-                                      ("account", scope.get("account")), ("market", scope.get("market")),
-                                      ("currency", row.get("currency"))):
-                    if expected is not None and context.get(key) != expected:
-                        raise ValueError(f"net delivery context {key} conflicts with candidate")
-            if context.get("status") == "not_applicable":
-                result["reason"] = "not_applicable"
-            elif context.get("status") == "available":
-                prices = context.get("prices")
-                if isinstance(prices, list):
-                    values = [_net_price(item.get("net_price")) if isinstance(item, dict) else None for item in prices]
-                    if not values:
-                        result["reason"] = "no_positions"
-                    elif any(value is None for value in values):
-                        result["reason"] = "position_net_price_missing"
-                    else:
-                        baseline = min(values) if mode == "put" else max(values)
-                        threshold = baseline * (Decimal(1) + (Decimal(-1) if mode == "put" else Decimal(1)) * Decimal(str(step)))
-                        result.update(baseline_net_price=float(baseline), threshold_net_price=float(threshold))
+            _validate_net_delivery_scope(rows, context, mode=mode)
+            threshold = _resolve_position_net_delivery_threshold(context, mode=mode, step=step, result=result)
     qualifications = {}
     prices_complete = True
     for row in rows:
