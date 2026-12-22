@@ -3,11 +3,9 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any
 
-from src.application.option_chain_fetching import (
-    DEFAULT_OPTION_CHAIN_MAX_CALLS,
-    DEFAULT_OPTION_CHAIN_MAX_WAIT_SEC,
-    DEFAULT_OPTION_CHAIN_WINDOW_SEC,
-)
+DEFAULT_OPTION_CHAIN_WINDOW_SEC = 30.0
+DEFAULT_OPTION_CHAIN_MAX_CALLS = 10
+DEFAULT_OPTION_CHAIN_MAX_WAIT_SEC = 90.0
 
 _SNAPSHOT_DEFAULT_MAX_CALLS = 60
 _SNAPSHOT_DEFAULT_WINDOW_SEC = 30.0

@@ -55,7 +55,7 @@ def test_sqlite_factory_closes_connection_when_initial_hardening_fails(tmp_path:
             self.closed = True
 
     connection = Connection()
-    monkeypatch.setattr(private_storage.sqlite3, "connect", lambda *_args, **_kwargs: connection)
+    monkeypatch.setattr(sqlite3, "connect", lambda *_args, **_kwargs: connection)
     monkeypatch.setattr(private_storage, "secure_sqlite_artifacts",
         lambda _path: (_ for _ in ()).throw(RuntimeError("hardening failed")),)
 

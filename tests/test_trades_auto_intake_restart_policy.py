@@ -467,9 +467,11 @@ def test_multi_source_joins_share_one_deadline(monkeypatch) -> None:
     clock = [0.0]
     pending = deque([0, 0, 0])
     joins = []
+    waits = []
 
     class Results:
         def get(self, *, timeout):
+            waits.append(timeout)
             return pending.popleft()
 
     class Worker:
@@ -494,6 +496,7 @@ def test_multi_source_joins_share_one_deadline(monkeypatch) -> None:
         shutdown_timeout_sec=0.5,
     ) == 0
     assert joins == [0.5, 0, 0] and clock == [0.5]
+    assert waits == ([0.2] * 3 if auto_intake.os.name == "nt" else [None, 0.5, 0.5])
 
 
 def test_multi_source_keyboard_interrupt_preserves_clean_cancellation(monkeypatch) -> None:
@@ -840,3 +843,151 @@ def test_boot_and_ready_transitions_preserve_generation_on_reconnect(tmp_path, m
     assert disconnected["restart_count"] == 1
     assert disconnected["status"] == disconnected["listener_connection_state"] == "reconnecting"
     assert writes[-1]["status"] == writes[-1]["listener_connection_state"] == "stopped"
+
+
+def test_idle_history_worker_released_without_restarting_push(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from src.infrastructure import futu_history_deals as history
+
+    clock = [0]
+    events = []
+    stop = threading.Event()
+    wakeup = threading.Event()
+    times = iter([30, 60, 89, 90, 300])
+
+    def advance(_timeout):
+        instant = next(times, None)
+        if instant is None:
+            stop.set()
+        else:
+            clock[0] = instant
+
+    wakeup.wait = advance
+    monkeypatch.setattr(auto_intake, "threading", SimpleNamespace(Event=lambda: wakeup, Lock=threading.Lock))
+    monkeypatch.setattr(auto_intake.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(auto_intake, "trade_inbox_summary", lambda *a, **kw: {})
+    monkeypatch.setattr(auto_intake, "list_retryable_trade_payloads", lambda *a, **kw: [])
+    monkeypatch.setattr(auto_intake, "_refresh_lifecycle_delivery_status", lambda *a, **kw: None)
+    monkeypatch.setattr(auto_intake, "_write_listener_status", lambda *a, **kw: None)
+
+    def gateway(**kwargs):
+        events.append(("query_open", clock[0]))
+        return SimpleNamespace(close=lambda: events.append(("query_close", clock[0])))
+
+    monkeypatch.setattr(history, "build_futu_gateway", gateway)
+    monkeypatch.setattr(history, "_query_history_deals", lambda **kw: ([], {}))
+    monkeypatch.setattr(auto_intake, "OpenDTradePushListener", lambda **kw: SimpleNamespace(
+        start=lambda **kw: events.append(("push_start", clock[0])),
+        check_health=lambda: None, close=lambda: events.append(("push_stop", clock[0])),
+    ))
+
+    def backfill(**kwargs):
+        kwargs["history_deals_fn"](futu_account_ids=["123"], lookback_hours=1)
+        return {"ok": True}
+
+    def fees(**kwargs):
+        kwargs["provider"].fetch(futu_account_ids=["123"], lookback_hours=1)
+        return {}, []
+
+    monkeypatch.setattr(auto_intake, "run_history_backfill", backfill)
+    monkeypatch.setattr(auto_intake, "_run_fee_sync_cycle", fees)
+    monkeypatch.setattr(auto_intake, "_drain_fee_target_queue",
+                        lambda queue: {("富途", "lx", "123", "first"): None} if clock[0] == 30 else {})
+    source = {**_source(tmp_path), "backfill": {"enabled": True, "interval_sec": 300}}
+    assert auto_intake._run_listener_source_loop(
+        source=source, repo=object(), cfg={}, cfg_path=tmp_path / "config.json",
+        runtime_root=tmp_path, runtime_root_source="test", apply_changes=False,
+        intake_cfg={"mode": "dry-run", "enabled": True, "account_mapping": {}},
+        receipt_callback=lambda _: {}, process_lock=threading.RLock(), stop_event=stop,
+    ) == 0
+    assert events == [
+        ("push_start", 0), ("query_open", 0), ("query_close", 90),
+        ("query_open", 300), ("push_stop", 300), ("query_close", 300),
+    ]
+
+
+def test_idle_settlement_gateways_release_between_heartbeats(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from src.infrastructure.futu_gateway import FutuGateway
+
+    clock = [0.0]
+    release_cutoffs: list[float] = []
+    stop = threading.Event()
+    wakeup = threading.Event()
+    times = iter([10.0, 61.0])
+
+    def advance(_timeout):
+        instant = next(times, None)
+        if instant is None:
+            stop.set()
+        else:
+            clock[0] = instant
+
+    wakeup.wait = advance
+    monkeypatch.setattr(auto_intake, "threading", SimpleNamespace(Event=lambda: wakeup, Lock=threading.Lock))
+    monkeypatch.setattr(auto_intake.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(auto_intake, "trade_inbox_summary", lambda *a, **kw: {})
+    monkeypatch.setattr(auto_intake, "list_retryable_trade_payloads", lambda *a, **kw: [])
+    monkeypatch.setattr(auto_intake, "_refresh_lifecycle_delivery_status", lambda *a, **kw: None)
+    monkeypatch.setattr(auto_intake, "_write_listener_status", lambda *a, **kw: None)
+    monkeypatch.setattr(auto_intake, "resolve_execution_inbox_path", lambda _repo, path: path)
+    monkeypatch.setattr(auto_intake, "_reconcile_source_completion", lambda **_kw: {})
+    monkeypatch.setattr(auto_intake, "recover_trade_intake_receipts", lambda **_kw: {})
+    monkeypatch.setattr(auto_intake, "append_lifecycle_attempt_checkpoint_seal", lambda *a, **kw: None)
+    monkeypatch.setattr(auto_intake, "recover_order_fee_targets", lambda *a, **kw: {"targets": [], "selection_cursor": {"after": None}, "candidate_count": 0, "issues": []})
+    monkeypatch.setattr(auto_intake, "is_portfolio_management_enabled", lambda _cfg: False)
+    monkeypatch.setattr(
+        auto_intake,
+        "reconcile_due_lifecycle_cases_for_source",
+        lambda *a, **kw: {
+            "schema_version": "settlement_due_runtime.v1",
+            "local_reconciliation": {"case_count": 1, "results": []},
+            "provider_results": [],
+        },
+    )
+    monkeypatch.setattr(auto_intake, "resolve_wheel_config", lambda *a, **kw: {})
+    monkeypatch.setattr("src.application.bot.control.attribution_operations.recover_attribution_operations", lambda **_kw: {"next_cursor": ""})
+    monkeypatch.setattr("src.application.trades.attribution.reconcile_trade_attribution_source", lambda *a, **kw: {})
+
+    class FakeGateway(FutuGateway):
+        def release_idle_queries(self, *, idle_before: float) -> None:
+            release_cutoffs.append(idle_before)
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(
+        auto_intake,
+        "build_futu_gateway",
+        lambda **kw: FakeGateway(client=None, backend=SimpleNamespace(), host=kw["host"], port=kw["port"]),
+    )
+    monkeypatch.setattr(
+        auto_intake,
+        "OpenDTradePushListener",
+        lambda **kw: SimpleNamespace(start=lambda **kw: None, check_health=lambda: None, close=lambda: None),
+    )
+    monkeypatch.setattr(
+        auto_intake,
+        "OpenDHistoryDealClient",
+        lambda **kw: SimpleNamespace(close=lambda: None),
+    )
+    wakeups = []
+    source = {**_source(tmp_path), "settlement_observation": {"enabled": True}}
+    rc = auto_intake._run_listener_source_loop(
+        source=source,
+        repo=object(),
+        cfg={},
+        cfg_path=tmp_path / "config.json",
+        runtime_root=tmp_path,
+        runtime_root_source="test",
+        apply_changes=True,
+        intake_cfg={"mode": "apply", "enabled": True, "account_mapping": {}},
+        receipt_callback=lambda _: {},
+        process_lock=threading.RLock(),
+        stop_event=stop,
+        lifecycle_dispatcher_wakeup_fn=lambda: wakeups.append(clock[0]),
+    )
+    assert rc == 0
+    # release_idle_queries ran on tick t=10.0 as well (not deferred until next 60s heartbeat).
+    assert any(cutoff == pytest.approx(-50.0) for cutoff in release_cutoffs), release_cutoffs
+    assert wakeups == [0.0, 61.0]

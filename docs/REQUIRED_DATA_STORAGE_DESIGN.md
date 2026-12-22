@@ -542,16 +542,40 @@ planning reason or failed shard keeps the summary `degraded`; later successful
 symbols must not overwrite an earlier failure with `ready`.
 
 No new summary field, state, retry, thread, process, or persistent artifact is
-needed. Warmup still derives its symbols and expiration targets from the existing
-account/config union and executable merged specs. It has no prepared holdings
-context, so it does not independently add covered-call-only targets. Each planned
-expiration warms the broad `put,call` day shard without strike filtering. The
+needed. Warmup derives its symbols and expiration targets from the account/config
+union and executable merged specs. The worker can use the run named by
+`output_shared/state/last_run_dir.txt` to plan covered-call cache targets. It
+checks the prepared portfolio manifest, account, current account configuration
+digest, payload digest and stock snapshot scope. The existing 300-second stock
+freshness check runs against the warmup clock. For accounts without usable
+holdings, the same run's validated standard scan status index can identify
+previously requested covered calls. A completed scope must have a quote binding
+and match the account, config digest and market. Empty-source scopes are
+excluded. Only currently enabled call-only items are appended after regular
+warmup items. The current planner supplies expirations and strike windows.
+An existing run pointer with missing or invalid evidence leaves the regular
+warmup plan intact.
+
+On a first run with no scheduler pointer, single-market OpenD warmup also
+counts enabled call-only routes absent from the regular plan. After merging
+accounts by physical route, it appends only the overflow beyond the configured
+option-chain call limit per window, capped at that same number of routes.
+For example, 12 routes with a limit of 10 add two pre-opening targets. This
+estimate assumes one range call per route. Split expiration ranges may use
+more requests, all subject to the existing rate gates and worker deadline.
+If the account holds no shares, those extra cache entries may go unused.
+
+The worker does not search earlier runs or request new positions. Formal
+prefetch independently applies current holdings and capacity checks. A change in
+holdings can leave unused warmed chains or require additional formal requests.
+
+Each planned expiration warms the broad `put,call` day shard without strike filtering. The
 cache owner permits formal single-side requests to reuse this broad shard, and
 formal execution applies its own side/strike filters after reading it. This
 avoids a duplicate chain request when formal holdings add a call side to a warmed
-put target. It adds no symbols, expiration targets, contract snapshots, or chain
-calls to the warmup plan, but broad responses and cache files can contain more
-rows than a single-side response. Trading-date cache boundaries remain intact.
+put target. Recent holdings can move additional symbols and expirations into
+warmup, increasing pre-opening work under the same deadline and rate gates.
+Contract snapshots remain formal-only. Trading-date cache boundaries remain intact.
 
 The child sends its final summary after gateway cleanup and release of the
 prefetch lock. The supervisor distinguishes this final result from process exit:
@@ -575,6 +599,40 @@ provider trace must contain zero forbidden network attempts, including attempts
 whose raised error is caught by application code. Regression coverage lives in
 `tests/test_opening_chain_warmup.py`, including formal output equality, side/strike
 filtering, date rollover, final/EOF handling, and lingering-thread cleanup.
+
+For a longer offline replay, run `python -B -m scripts.benchmark_market_scan HK warm`
+and repeat with `US` in a fresh process. Run each market at least three times
+and compare median `peak_mb` in decimal MB. Record Python, pandas, NumPy and
+PyArrow availability alongside the results. The default workload uses 36
+symbols, two synthetic accounts for planning, one for strategy evaluation,
+and 10,000 prior metrics rows. Use `--history-rows 0` to isolate the effect of
+history size. The phase argument controls chain prewarming independently of
+metrics history. Choose `cold` for no prewarming, `warm` for first-run prewarming
+or `history` for prewarming with prior covered-call demand.
+
+Compare decision counts, accepted counts and both snapshot and manifest
+digests across phases. The replay checks the appended shared history against
+a streaming digest and checks the run history separately. `modeled_formal_total_s`
+includes simulated transport and limiter waits plus local fetching, strategy
+evaluation, publication and metrics writes. `virtual_preopen_s` is separate.
+Peak RSS covers the replay process through metrics publication, excluding
+child processes. These measurements cannot establish live scheduled Tick
+latency or the memory footprint of the whole process tree.
+
+To sample the replay tree, use `python -B -m scripts.benchmark_scan_tree HK warm`
+with psutil in the sampling environment. The sampler launches the same replay
+and sums RSS for the parent and its descendants in each observation. Compare
+`warmup_tree`, `formal_tree` and `replay_tree` independently. Only the overall
+figure includes samples spanning the phase transition. Shared pages can be
+counted more than once and short peaks can fall between samples. Use the
+unsampled command for timing because enumerating processes adds overhead.
+Market and tree replays default to the scheduled worker’s `spawn` method.
+The child reinstalls the offline transport and network trap and shares the
+virtual clock. Tree sampling requires the gateway worker PID to appear during
+warmup and includes the Python resource tracker while it remains alive.
+The standalone chain comparison still uses `fork` for inherited fixtures.
+Use `--method fork` for historical comparisons on platforms supporting fork.
+Neither mode includes a live SDK or a complete scheduled Tick.
 
 #### 2. Batch run-scoped underlier observations by physical binding
 

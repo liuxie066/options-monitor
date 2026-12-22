@@ -247,3 +247,46 @@ def test_prepare_workspace_rejects_unsafe_default_account_before_writes(
 
     assert raised.value.code == "ACCOUNT_CONFIG_IDENTITY_INVALID"
     assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.parametrize("packed", [False, True])
+@pytest.mark.parametrize("change", ["same", "short", "long", "middle", "empty"])
+def test_state_readback_compares_complete_file_in_chunks(tmp_path, change, packed):
+    import hashlib
+    import zlib
+
+    from src.application.tick_run_workspace import (
+        AccountRunStateMismatch,
+        PackedStateBytes,
+        account_run_state_sha256_safely,
+        read_account_run_state_bytes_safely,
+        write_account_run_state_bytes_once_safely,
+    )
+
+    target = dict(base=tmp_path, run_id="run1", account="lx", name="sample")
+    expected = b"" if change == "empty" else b"a" * (512 * 1024 + 7)
+    stored = expected
+    if change == "short":
+        stored = expected[:-1]
+    elif change == "long":
+        stored = expected + b"b"
+    elif change == "middle":
+        stored = expected[:262144] + b"b" + expected[262145:]
+    write_account_run_state_bytes_once_safely(**target, payload=stored)
+    assert read_account_run_state_bytes_safely(**target) == stored
+    assert account_run_state_sha256_safely(**target) == hashlib.sha256(stored).digest()
+    payload = expected
+    if packed:
+        payload = PackedStateBytes(tuple(
+            zlib.compress(expected[i:i + 262144]) for i in range(0, len(expected), 262144)
+        ))
+    if stored == expected:
+        write_account_run_state_bytes_once_safely(**target, payload=payload)
+        assert read_account_run_state_bytes_safely(**target, expected_bytes=payload) is payload
+    else:
+        with pytest.raises(AccountRunStateMismatch):
+            read_account_run_state_bytes_safely(**target, expected_bytes=payload)
+        with pytest.raises(AccountRunConfigError) as conflict:
+            write_account_run_state_bytes_once_safely(**target, payload=payload)
+        assert conflict.value.code == "ACCOUNT_RUN_STATE_CONFLICT"
+    assert read_account_run_state_bytes_safely(**target) == stored

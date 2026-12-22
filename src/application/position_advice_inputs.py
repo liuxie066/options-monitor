@@ -3,7 +3,6 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 from pathlib import Path
-import sqlite3
 from typing import Any, Mapping
 
 from domain.domain.close_advice import safe_float, safe_int
@@ -25,6 +24,8 @@ MAX_ADVICE_POSITIONS = 100
 
 def read_advice_holdings(*, config: dict[str, Any], config_path: Path, base_dir: Path,
                          runtime_root: Path, account: str) -> list[dict[str, Any]]:
+    import sqlite3
+
     from src.application.ledger.api import read_position_query_ledger, attach_event_strategy_metadata
     from src.application.agent_tool_contracts import AgentToolError
 

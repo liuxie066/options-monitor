@@ -862,3 +862,69 @@ def test_dispatcher_wakeup_triggers_immediate_poll(tmp_path: Path) -> None:
         assert time.monotonic() - started < 5.0
     finally:
         dispatcher.close(timeout_sec=2.0)
+
+
+def test_dispatcher_idle_fast_path_skips_db_transactions_and_detects_new_outbox_rows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import os
+    from src.application.trades import lifecycle_batch_dispatcher as lbd
+
+    repo = _repo(tmp_path)
+    calls = 0
+    original_connect = repo._connect
+
+    def counting_connect():
+        nonlocal calls
+        calls += 1
+        return original_connect()
+
+    monkeypatch.setattr(repo, "_connect", counting_connect)
+    # Age db files past the 1s mtime settle window so the idle fast-path engages deterministically.
+    past = time.time() - 5.0
+    for suffix in ("", "-wal", "-shm"):
+        target = Path(f"{repo.db_path}{suffix}")
+        if target.exists():
+            os.utime(target, (past, past))
+
+    sent: list[dict] = []
+    dispatcher = lbd.LifecycleReceiptBatchDispatcher(
+        repo=repo,
+        route=_route(),
+        allowed_accounts=["lx"],
+        send_fn=lambda payload: sent.append(payload) or _confirmed_send("msg-after-idle"),
+        poll_interval_sec=1.0,
+    )
+    assert dispatcher.run_once()["status"] == "idle"
+    first_calls = calls
+    assert first_calls > 0
+
+    for _ in range(10):
+        res = dispatcher.run_once()
+        assert res["status"] == "idle"
+        assert res["reason"] == "no_eligible_unbound_intents"
+        assert res["recovery"] == {
+            "reclaimed_claimed_count": 0,
+            "frozen_unknown_count": 0,
+        }
+    assert calls == first_calls  # Zero additional SQLite connections while untouched & empty.
+
+    # A new intent inserted directly into SQLite (including cross-process) invalidates the stamp immediately.
+    row = _enqueue(repo, suffix="after-idle")
+    dispatcher._now_ms_fn = lambda: _quiet_now([row])
+    res = dispatcher.run_once()
+    assert res["status"] == "confirmed"
+    assert len(sent) == 1
+    assert calls > first_calls
+
+    # Freshly modified DB (mtime within settle window) must NOT record an idle stamp prematurely.
+    fresh_repo = _repo(tmp_path / "fresh")
+    fresh_dispatcher = lbd.LifecycleReceiptBatchDispatcher(
+        repo=fresh_repo,
+        route=_route(),
+        allowed_accounts=["lx"],
+        send_fn=lambda payload: _confirmed_send("unused"),
+        poll_interval_sec=1.0,
+    )
+    assert fresh_dispatcher.run_once()["status"] == "idle"
+    assert fresh_dispatcher._idle_stamp is None

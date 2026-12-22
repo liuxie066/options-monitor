@@ -39,6 +39,35 @@ def test_records_keep_duplicate_index_rows():
     assert futu_dataframe_records(frame) == [{"deal_id": "1"}, {"deal_id": "2"}]
 
 
+def test_records_preserve_order_and_nullable_values_across_batches():
+    frame = pd.DataFrame({
+        "id": range(999000000000000001, 999000000000002050),
+        "qty": pd.array([7] * 1023 + [None, None] + [3] * 1024, dtype="Int64"),
+    }, index=[0] * 2049)
+    assert futu_dataframe_records(frame) == frame.to_dict("records")
+
+
+def test_records_share_repeated_text_across_batches_without_coercing_objects():
+    class Label(str):
+        pass
+
+    symbol = "US.NVDA"
+    labels = [symbol.encode().decode() for _ in range(1025)]
+    labels.extend([Label(symbol), "US.MSFT", None])
+    frame = pd.DataFrame({"symbol": labels}, dtype=object)
+    rows = futu_dataframe_records(frame)
+    assert rows == frame.to_dict("records")
+    assert rows[0]["symbol"] is rows[1024]["symbol"]
+    assert type(rows[1025]["symbol"]) is Label
+
+
+def test_records_share_equal_float_quotes_without_losing_signed_zero():
+    frame = pd.DataFrame({"tick": [0.01] * 1025 + [0.0, -0.0, -0.0, 0.0, np.nan, 0.02]})
+    rows = futu_dataframe_records(frame)
+    assert rows[0]["tick"] is rows[1024]["tick"]
+    assert [row["tick"].hex() for row in rows] == [x.hex() for x in frame["tick"]]
+
+
 def test_records_keep_dataframe_compatible_transport():
     class Frame:
         def to_dict(self, *, orient):

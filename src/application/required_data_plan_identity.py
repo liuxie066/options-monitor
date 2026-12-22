@@ -15,6 +15,9 @@ from src.application.opening_quote_evidence import OpeningUnderlierObservation
 REQUIRED_DATA_EXPECTED_FETCH_CONTRACT_SCHEMA = (
     "required_data_expected_fetch_contract.v1"
 )
+SUCCESS_EMPTY_REASON_CODES = frozenset(
+    {"no_expirations", "no_contract_rows", "no_feasible_strikes"}
+)
 
 
 def required_data_expiration_dtes(

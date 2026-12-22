@@ -1,17 +1,26 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import ExitStack
 from copy import deepcopy
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from functools import partial
+import importlib
 import json
 import os
 import sys
 from pathlib import Path
 from time import monotonic
-from typing import Any, Callable
+from typing import TYPE_CHECKING, Any, Callable
 from zoneinfo import ZoneInfo
+
+if TYPE_CHECKING:
+    from src.application.tick_brief_preparation import TickBriefPreparation
+    from src.application.tick_notification_flow import (
+        TickNotificationOutcome,
+        TickNotificationRequest,
+    )
 
 from src.infrastructure.io_utils import (
     read_json,
@@ -21,26 +30,15 @@ from src.infrastructure.run_log import RunLogger
 from src.application.account_config import build_account_portfolio_source_plan, resolve_configured_accounts
 from src.application.config_sections import resolve_watchlist_config
 from src.application.symbol_mutations import split_symbol_whitelist
-from src.application.config_validator import (
-    validate_config,
-    validate_retired_symbol_worker_config,
-)
 from domain.domain.fetch_source import resolve_symbol_fetch_source
 
-from src.application.multi_tick.opend_guard import (
-    clear_opend_phone_verify_pending,
-    is_opend_phone_verify_pending,
-    mark_opend_phone_verify_pending,
-    send_opend_alert,
-    send_opend_recovery_notice,
-)
 from src.application.multi_tick.project_guard import (
     admit_project_run,
     apply_project_load_shed,
     record_project_failure,
     record_project_success,
 )
-from src.application.multi_tick.required_data_prefetch import (
+from src.application.multi_tick.opening_chain_warmup import (
     warm_required_data_chain_cache,
 )
 from src.application.multi_tick.misc import (
@@ -58,34 +56,7 @@ from domain.domain.engine import (
     build_failure_audit_fields,
 )
 from src.application.multi_tick_audit import MultiTickAuditHelper
-from src.application.tick_guard_flow import TickGuardRequest, run_tick_guard_flow
-from src.application.tick_account_execution import (
-    TickAccountExecutionRequest,
-    publish_runtime_portfolio_snapshot_shadows,
-    resolve_account_run_max_workers as _resolve_account_run_max_workers,
-    resolve_default_account as _resolve_default_account,
-    run_tick_account_execution,
-)
-from src.application.tick_notification_flow import (
-    TickNotificationRequest,
-    TickNotificationOutcome,
-    _daily_brief_recovery_intent_for_preparation,
-    _prepare_daily_brief_notification,
-    has_daily_brief_recovery_to_resume,
-    run_tick_notification_flow,
-)
-from src.application.tick_brief_preparation import TickBriefPreparation, prepare_tick_briefs
-from src.application.daily_decision_brief_repository import daily_brief_delivery_validation_scope
-from src.application.opening_candidate_snapshot import opening_snapshot_read_scope
-from src.application.required_data_blobs import scan_blob_read_scope
 from src.infrastructure.decision_history_sqlite import history_hash_read_scope
-from src.application.multi_tick_finalization import (
-    _record_finalize_degraded,
-    failed_scan_accounts,
-    finalize_multi_tick_run,
-    finalize_no_account_notification,
-    merge_scan_outcomes,
-)
 from src.application.multi_tick_audit import record_tick_latency
 from src.application.tick_run_context import (
     build_tick_idempotency_context,
@@ -110,7 +81,6 @@ from src.application.tick_scheduler_context import (
 from src.application.experience_mode import validate_experience_request
 from src.application.futu_quote_routing import resolve_futu_quote_route
 from src.application.market_data_provider import require_market_data_provider
-from src.application.opend_market_snapshot_fetching import trading_calendar_dates
 from src.infrastructure.futu_gateway import check_fetch_control
 from src.infrastructure.external_services import (
     run_opend_watchdog,
@@ -119,6 +89,56 @@ from src.infrastructure.external_services import (
 )
 
 from domain.storage.repositories import state_repo
+
+
+_LAZY_IMPORTS: dict[str, tuple[str, str]] = {
+    "validate_config": ("src.application.config_validator", "validate_config"),
+    "validate_retired_symbol_worker_config": ("src.application.config_validator", "validate_retired_symbol_worker_config"),
+    "clear_opend_phone_verify_pending": ("src.application.multi_tick.opend_guard", "clear_opend_phone_verify_pending"),
+    "is_opend_phone_verify_pending": ("src.application.multi_tick.opend_guard", "is_opend_phone_verify_pending"),
+    "mark_opend_phone_verify_pending": ("src.application.multi_tick.opend_guard", "mark_opend_phone_verify_pending"),
+    "send_opend_alert": ("src.application.multi_tick.opend_guard", "send_opend_alert"),
+    "send_opend_recovery_notice": ("src.application.multi_tick.opend_guard", "send_opend_recovery_notice"),
+    "TickGuardRequest": ("src.application.tick_guard_flow", "TickGuardRequest"),
+    "run_tick_guard_flow": ("src.application.tick_guard_flow", "run_tick_guard_flow"),
+    "TickAccountExecutionRequest": ("src.application.tick_account_execution", "TickAccountExecutionRequest"),
+    "publish_runtime_portfolio_snapshot_shadows": ("src.application.tick_account_execution", "publish_runtime_portfolio_snapshot_shadows"),
+    "_resolve_account_run_max_workers": ("src.application.tick_account_execution", "resolve_account_run_max_workers"),
+    "_resolve_default_account": ("src.application.tick_account_execution", "resolve_default_account"),
+    "run_tick_account_execution": ("src.application.tick_account_execution", "run_tick_account_execution"),
+    "TickNotificationRequest": ("src.application.tick_notification_flow", "TickNotificationRequest"),
+    "TickNotificationOutcome": ("src.application.tick_notification_flow", "TickNotificationOutcome"),
+    "_daily_brief_recovery_intent_for_preparation": ("src.application.tick_notification_flow", "_daily_brief_recovery_intent_for_preparation"),
+    "_prepare_daily_brief_notification": ("src.application.tick_notification_flow", "_prepare_daily_brief_notification"),
+    "has_daily_brief_recovery_to_resume": ("src.application.tick_notification_flow", "has_daily_brief_recovery_to_resume"),
+    "run_tick_notification_flow": ("src.application.tick_notification_flow", "run_tick_notification_flow"),
+    "TickBriefPreparation": ("src.application.tick_brief_preparation", "TickBriefPreparation"),
+    "prepare_tick_briefs": ("src.application.tick_brief_preparation", "prepare_tick_briefs"),
+    "daily_brief_delivery_validation_scope": ("src.application.daily_decision_brief_repository", "daily_brief_delivery_validation_scope"),
+    "opening_snapshot_read_scope": ("src.application.opening_candidate_snapshot", "opening_snapshot_read_scope"),
+    "scan_blob_read_scope": ("src.application.required_data_blobs", "scan_blob_read_scope"),
+    "_record_finalize_degraded": ("src.application.multi_tick_finalization", "_record_finalize_degraded"),
+    "failed_scan_accounts": ("src.application.multi_tick_finalization", "failed_scan_accounts"),
+    "finalize_multi_tick_run": ("src.application.multi_tick_finalization", "finalize_multi_tick_run"),
+    "finalize_no_account_notification": ("src.application.multi_tick_finalization", "finalize_no_account_notification"),
+    "merge_scan_outcomes": ("src.application.multi_tick_finalization", "merge_scan_outcomes"),
+    "trading_calendar_dates": ("src.application.opend_market_snapshot_fetching", "trading_calendar_dates"),
+}
+
+
+def _lazy(name: str) -> Any:
+    if name in globals():
+        return globals()[name]
+    module_name, attr = _LAZY_IMPORTS[name]
+    value = getattr(importlib.import_module(module_name), attr)
+    globals()[name] = value
+    return value
+
+
+def __getattr__(name: str) -> Any:
+    if name in _LAZY_IMPORTS:
+        return _lazy(name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 _CURRENT_RUN_ID: str | None = None
@@ -201,7 +221,7 @@ def _is_trading_day_guard_for_market(
             response = provider.get_trading_days_with_receipt(
                 gateway, market=market_used, start=day.isoformat(), end=day.isoformat(), **controls)
             check_fetch_control(deadline, cancelled)
-            return day.isoformat() in trading_calendar_dates(response, start=day, end=day, allow_empty=True), market_used
+            return day.isoformat() in _lazy("trading_calendar_dates")(response, start=day, end=day, allow_empty=True), market_used
         except Exception:
             check_fetch_control(deadline, cancelled)
             return None, market_used
@@ -293,7 +313,6 @@ def _opening_chain_warmup_context(
     }
 
 
-@scan_blob_read_scope()
 @history_hash_read_scope()
 def main(
     argv: list[str] | None = None,
@@ -389,9 +408,9 @@ def main(
     if allow_stale_config:
         # The emergency override skips source-freshness comparison only. It must
         # never revive schema fields removed by the currently running release.
-        validate_config(deepcopy(base_cfg))
+        _lazy("validate_config")(deepcopy(base_cfg))
     else:
-        validate_retired_symbol_worker_config(base_cfg)
+        _lazy("validate_retired_symbol_worker_config")(base_cfg)
     execution = replace(
         execution,
         market=str(schedule_contract_info.get('market') or base_cfg.get('_generated', {}).get('market') or '').upper() or None,
@@ -407,7 +426,7 @@ def main(
         args.accounts = resolve_configured_accounts(base_cfg, args.accounts)
     except ValueError as exc:
         raise SystemExit(f"[CONFIG_ERROR] invalid account scope: {exc}") from exc
-    args.default_account = _resolve_default_account(args.default_account, args.accounts)
+    args.default_account = _lazy("_resolve_default_account")(args.default_account, args.accounts)
     execution = replace(execution, accounts=tuple(args.accounts))
     if _on_execution is not None:
         _on_execution(execution)
@@ -616,8 +635,8 @@ def main(
         return 0
     audit_helper.audit('idempotency', 'claim_tick_execution', extra={'bucket': execution_bucket})
 
-    guard_outcome = run_tick_guard_flow(
-        TickGuardRequest(
+    guard_outcome = _lazy("run_tick_guard_flow")(
+        _lazy("TickGuardRequest")(
             base=base,
             base_cfg=base_cfg,
             accounts=[str(a).strip() for a in (args.accounts or []) if str(a).strip()],
@@ -631,12 +650,12 @@ def main(
             complete_tick_idempotency_fn=complete_tick_idempotency,
             admit_project_run_fn=admit_project_run,
             apply_project_load_shed_fn=apply_project_load_shed,
-            clear_opend_phone_verify_pending_fn=clear_opend_phone_verify_pending,
-            is_opend_phone_verify_pending_fn=is_opend_phone_verify_pending,
+            clear_opend_phone_verify_pending_fn=_lazy("clear_opend_phone_verify_pending"),
+            is_opend_phone_verify_pending_fn=_lazy("is_opend_phone_verify_pending"),
             run_opend_watchdog_fn=partial(run_opend_watchdog, deadline=deadline, cancelled=cancelled),
-            mark_opend_phone_verify_pending_fn=mark_opend_phone_verify_pending,
-            send_opend_alert_fn=send_opend_alert,
-            send_opend_recovery_notice_fn=send_opend_recovery_notice,
+            mark_opend_phone_verify_pending_fn=_lazy("mark_opend_phone_verify_pending"),
+            send_opend_alert_fn=_lazy("send_opend_alert"),
+            send_opend_recovery_notice_fn=_lazy("send_opend_recovery_notice"),
             allow_operational_side_effects=(not experience),
         )
     )
@@ -719,7 +738,7 @@ def main(
             trigger_kind == "scheduled"
             and len(scheduler_markets) == 1
             and (any(item.get("in_run_window") is True for item in scheduler_decisions_by_account.values())
-                 or (not no_send and any(has_daily_brief_recovery_to_resume(
+                 or (not no_send and any(_lazy("has_daily_brief_recovery_to_resume")(
                      base=base, config=base_cfg, account=account, market=scheduler_markets[0],
                      scheduler=scheduler_decisions_by_account.get(account, scheduler_decision),
                  ) for account in account_ids)))
@@ -754,7 +773,7 @@ def main(
         )
         tick_metrics["delivery_only"] = True
         notification_rc = _run_notification_with_post_delivery_fallback(
-            notification_request=TickNotificationRequest(
+            notification_request=_lazy("TickNotificationRequest")(
                 base=base,
                 repo_root=repo_root,
                 cfg_path=cfg_path,
@@ -862,8 +881,8 @@ def main(
     }
 
     account_count = len(account_ids)
-    account_workers = _resolve_account_run_max_workers(base_cfg, account_count)
-    account_execution_request = TickAccountExecutionRequest(
+    account_workers = _lazy("_resolve_account_run_max_workers")(base_cfg, account_count)
+    account_execution_request = _lazy("TickAccountExecutionRequest")(
         account_ids=account_ids,
         account_workers=account_workers,
         base=base,
@@ -895,7 +914,8 @@ def main(
         deadline=deadline,
         cancelled=cancelled,
     )
-    account_execution = run_tick_account_execution(account_execution_request)
+    with _lazy("scan_blob_read_scope")():
+        account_execution = _lazy("run_tick_account_execution")(account_execution_request)
     tick_metrics['accounts'].extend(account_execution.account_metrics)
     tick_metrics["scan_outcomes"] = dict(account_execution.scan_outcomes)
     tick_metrics["required_data_prefetch_invocation_count"] = (
@@ -983,12 +1003,12 @@ def main(
         if post_delivery_sidecars_finished:
             return
         post_delivery_sidecars_finished = True
-        publish_runtime_portfolio_snapshot_shadows(
+        _lazy("publish_runtime_portfolio_snapshot_shadows")(
             request=account_execution_request,
             tasks=account_execution.runtime_portfolio_snapshot_shadow_tasks,
         )
 
-    notification_request = TickNotificationRequest(
+    notification_request = _lazy("TickNotificationRequest")(
         base=base,
         repo_root=repo_root,
         cfg_path=cfg_path,
@@ -1071,7 +1091,7 @@ def _finish_skipped_tick_notification(
     common: dict[str, Any], *, error_code: str | None,
 ) -> int:
     reason = outcome.skip_reason or str(error_code)
-    return finalize_no_account_notification(
+    return _lazy("finalize_no_account_notification")(
         **{**common, "no_send": request.no_send or reason == "notifications_disabled"},
         reason=reason, run_end_outcome="error" if error_code else "ok" if reason == "no_daily_brief_delivery" else "skip",
         error_code=error_code, return_code=2 if error_code else 0,
@@ -1112,7 +1132,7 @@ def _finish_tick_notification(
     """The Tick owner alone combines scan qualification with delivery facts."""
     sent_accounts = list(outcome.sent_accounts)
     failures = list(outcome.notify_failures)
-    scan_failures = failed_scan_accounts(request.tick_metrics)
+    scan_failures = _lazy("failed_scan_accounts")(request.tick_metrics)
     request.tick_metrics["scan_failure_notified_accounts"] = [
         account for account in outcome.failure_source_confirmed_accounts if account in scan_failures
     ]
@@ -1131,7 +1151,7 @@ def _finish_tick_notification(
     elif outcome.skip_reason or (error_code and not outcome.notify_summary):
         rc = _finish_skipped_tick_notification(request, outcome, common, error_code=error_code)
     else:
-        rc = finalize_multi_tick_run(
+        rc = _lazy("finalize_multi_tick_run")(
             **common, sent_accounts=sent_accounts, notify_failures=failures,
             notify_summary=outcome.notify_summary, channel=outcome.channel, target=outcome.target,
             read_json_fn=read_json, shared_state_dir_getter=state_repo.shared_state_dir,
@@ -1149,7 +1169,7 @@ def _prepare_tick_notification_sources(
     if request.delivery_only:
         markets = tuple(dict.fromkeys(str(value).strip().upper() for value in
             (request.markets_to_run or request.scheduler_markets) if str(value).strip()))
-        briefs = TickBriefPreparation(markets=markets)
+        briefs = _lazy("TickBriefPreparation")(markets=markets)
     else:
         from src.application.ledger.api import resolve_position_data_config_path
 
@@ -1159,14 +1179,14 @@ def _prepare_tick_notification_sources(
         ).resolve()
         portfolio = dict(request.base_cfg.get("portfolio") or {})
         portfolio["data_config"] = str(data_path)
-        briefs = prepare_tick_briefs(
+        briefs = _lazy("prepare_tick_briefs")(
             base=request.base, run_id=request.run_id, config={**request.base_cfg, "portfolio": portfolio},
             markets=request.markets_to_run or request.scheduler_markets,
             results=request.results, ran_pipeline_accounts=request.ran_pipeline_accounts,
             scheduled_scan_targets_by_account=request.scheduled_scan_targets_by_account,
             scheduler_decisions_by_account=request.scheduler_decisions_by_account,
             scheduler_decision=request.scheduler_decision, runlog=request.runlog,
-            recovery_intent_factory=partial(_daily_brief_recovery_intent_for_preparation, request),
+            recovery_intent_factory=partial(_lazy("_daily_brief_recovery_intent_for_preparation"), request),
             deadline=request.deadline, cancelled=request.cancelled,
             on_account_prepared=prepared_outcomes.__setitem__,
         )
@@ -1209,9 +1229,24 @@ def _commit_prepared_tick_scan_targets(
             )
 
 
-@opening_snapshot_read_scope()
-@daily_brief_delivery_validation_scope()
 def _run_notification_with_post_delivery_fallback(
+    *, notification_request: TickNotificationRequest,
+    complete_tick_idempotency_fn: Callable[..., None],
+    commit_scan_targets_fn: Callable[[dict[str, str | None]], None] | None = None,
+    post_delivery_sidecars_fn: Callable[[], None] | None = None,
+) -> int:
+    with ExitStack() as scopes:
+        scopes.enter_context(_lazy("opening_snapshot_read_scope")())
+        scopes.enter_context(_lazy("daily_brief_delivery_validation_scope")())
+        return _run_notification_with_post_delivery_fallback_scoped(
+            notification_request=notification_request,
+            complete_tick_idempotency_fn=complete_tick_idempotency_fn,
+            commit_scan_targets_fn=commit_scan_targets_fn,
+            post_delivery_sidecars_fn=post_delivery_sidecars_fn,
+        )
+
+
+def _run_notification_with_post_delivery_fallback_scoped(
     *, notification_request: TickNotificationRequest,
     complete_tick_idempotency_fn: Callable[..., None],
     commit_scan_targets_fn: Callable[[dict[str, str | None]], None] | None = None,
@@ -1228,9 +1263,9 @@ def _run_notification_with_post_delivery_fallback(
         prepare_outcome = "error"
         try:
             briefs = _prepare_tick_notification_sources(request, prepared_outcomes)
-            merge_scan_outcomes(request.tick_metrics, briefs.scan_outcomes_by_account)
+            _lazy("merge_scan_outcomes")(request.tick_metrics, briefs.scan_outcomes_by_account)
             stage = "prepare_notification"
-            preparation = _prepare_daily_brief_notification(request, brief_preparation=briefs)
+            preparation = _lazy("_prepare_daily_brief_notification")(request, brief_preparation=briefs)
             prepare_outcome = "ok"
             request.runlog.safe_event("daily_brief_prepare", "ok")
         except BaseException as exc:
@@ -1246,7 +1281,7 @@ def _run_notification_with_post_delivery_fallback(
         stage = "commit_scan_targets"
         _commit_prepared_tick_scan_targets(request, briefs, commit_scan_targets_fn)
         stage = "notify"
-        outcome = run_tick_notification_flow(replace(request, preparation=preparation))
+        outcome = _lazy("run_tick_notification_flow")(replace(request, preparation=preparation))
     except BaseException as exc:
         codes = {
             "validate_scan_targets": "SCHEDULED_SCAN_TARGET_MISSING",
@@ -1257,7 +1292,7 @@ def _run_notification_with_post_delivery_fallback(
         }
         code = codes[stage]
         if stage == "prepare_daily_brief":
-            merge_scan_outcomes(request.tick_metrics, {
+            _lazy("merge_scan_outcomes")(request.tick_metrics, {
                 account: prepared_outcomes.get(account, False)
                 for account in request.ran_pipeline_accounts
             })
@@ -1265,7 +1300,7 @@ def _run_notification_with_post_delivery_fallback(
         # budget. Preserve the original exception even if evidence writing fails.
         try:
             request.audit_helper.guard_mark_failure(code, stage)
-            finalize_no_account_notification(
+            _lazy("finalize_no_account_notification")(
                 base=request.base, run_id=request.run_id, runlog=request.runlog,
                 results=request.results, tick_metrics=request.tick_metrics,
                 no_send=request.no_send, state_repo=state_repo, utc_now_fn=utc_now,

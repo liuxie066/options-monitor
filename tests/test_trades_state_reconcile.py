@@ -2288,3 +2288,29 @@ def test_audit_skip_conditional_update_failure_and_retry(tmp_path, failure):
     if failure == "same_key_changed": assert state["unresolved_deal_ids"]["audit-D"]["reason"] == "concurrent correction"
     assert reconcile_trade_intake_state(state_path=path, repo=FakeRepo([]), audit_path=audit, apply_changes=True)["applied_count"] == 1
     assert reconcile_trade_intake_state(state_path=path, repo=FakeRepo([]), audit_path=audit, apply_changes=True)["applied_count"] == 0
+
+
+def test_audit_stream_indexes_only_pending_skip_evidence(tmp_path, monkeypatch):
+    from src.application.trades import state_reconcile
+
+    path = tmp_path / "audit.jsonl"
+    evidence = _stock_skip_audit()
+    rows = [
+        {"deal_id": "unrelated", "reason": "not_option_deal"},
+        {"deal_id": "audit-D", "reason": "processed"},
+        evidence,
+    ]
+    path.write_text("bad json\n" + "\n".join(json.dumps(row) for row in rows))
+    monkeypatch.setattr(Path, "read_text", lambda *a, **kw: pytest.fail("read entire audit file"))
+    assert state_reconcile._audit_events_by_deal(path, {"audit-D"}) == {"audit-D": [evidence]}
+
+
+def test_audit_not_loaded_when_pending_item_has_own_skip_reason(tmp_path, monkeypatch):
+    from src.application.trades import state_reconcile
+
+    monkeypatch.setattr(state_reconcile, "_audit_events_by_deal", lambda *a: pytest.fail("unneeded audit"))
+    result = reconcile_trade_intake_state(
+        state_path=tmp_path / "state.json", audit_path=tmp_path / "audit.jsonl", repo=FakeRepo([]),
+        load_state_fn=lambda _: {"unresolved_deal_ids": {"x": {"reason": "not_option_deal"}}},
+    )
+    assert result["actions"][0]["reason"] == "not_option_deal"

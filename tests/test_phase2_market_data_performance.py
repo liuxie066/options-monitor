@@ -1,6 +1,8 @@
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timezone
 from pathlib import Path
+import subprocess
+import sys
 from threading import Event, current_thread
 
 import pandas as pd
@@ -21,6 +23,31 @@ from tests import test_required_data_prefetch_inprocess as prefetch_fixtures
 from tests import test_required_data_snapshot as snapshot_fixtures
 from tests import test_short_vol_metrics as rv_fixtures
 from tests.test_required_data_snapshot import _publish_quote, _seal, _summary, _workspace
+
+
+def test_watchlist_import_does_not_load_position_queries_or_wheel_capacity(tmp_path):
+    script = """
+import sys
+sys.path.insert(0, sys.argv[1])
+from src.application import pipeline_watchlist
+for name in ("src.application.ledger.api", "src.application.wheel.capacity",
+             "src.application.prepared_option_positions_context"):
+    assert name not in sys.modules, name
+from src.application import pipeline_runtime, pipeline_context, prepared_option_positions_context
+from src.application import opend_symbol_fetching
+assert "domain.domain.performance.strategy_evaluation" not in sys.modules
+prepared_option_positions_context.validate_option_positions_context_account(
+    {"filters": {"account": "lx", "broker": "futu"}, "open_positions_min": []},
+    account="lx", broker="futu",
+)
+for name in ("src.application.ledger.api", "src.application.positions.context_builder",
+             "src.application.wheel.read_model", "src.application.positions.maintenance_receipt"):
+    assert name not in sys.modules, name
+"""
+    subprocess.run(
+        [sys.executable, "-I", "-B", "-c", script, str(Path(__file__).resolve().parents[1])],
+        cwd=tmp_path, check=True, timeout=45,
+    )
 
 
 def test_prefetch_rv_calendars_share_route_and_market_but_history_is_symbol_local():
@@ -120,6 +147,25 @@ def test_native_option_chain_batches_verified_windows_or_falls_back(tmp_path, mo
     assert calls == expected
 
 
+def test_range_records_match_frames_with_interleaved_and_unrequested_expirations(tmp_path, monkeypatch):
+    dates = ["2026-08-07", "2026-08-21"]
+    frame = pd.DataFrame([
+        {"code": f"put-{i}", "strike_time": expiry, "option_type": "PUT", "strike_price": 100 + i}
+        for i, expiry in enumerate([dates[1], dates[0], "2026-08-14", dates[1], dates[0]])
+    ], index=[2, 2, 1, 0, 0])
+    monkeypatch.setattr(FutuGateway, "get_option_chain", lambda self, **kwargs: frame)
+    result = fetch_option_chains(
+        gateway=object.__new__(FutuGateway),
+        request=OptionChainFetchRequest(
+            symbol="NVDA", underlier_code="US.NVDA", expirations=dates,
+            base_dir=tmp_path, asof_date="2026-08-06",
+        ),
+        retry_call=lambda name, fn, **kwargs: fn(),
+    )
+    assert result.opend_call_count == 1
+    assert result.rows == result.frame.to_dict("records") == frame.iloc[[1, 4, 0, 3]].to_dict("records")
+
+
 @pytest.fixture
 def current_quote_time(monkeypatch):
     monkeypatch.setattr(snapshot_fixtures, "_OBSERVED_AT", datetime.now(timezone.utc).isoformat())
@@ -158,7 +204,10 @@ def test_seal_blob_fast_path_rejects_rewritten_gzip(tmp_path):
     path = tmp_path / ref["blob_relpath"]
     args = {"runtime_root": tmp_path, "blob_ref": ref, "load": outputs.load_required_data_scan_blob}
     with outputs._seal_blob_read_scope():
-        outputs._load_seal_scan_blob(**args)
+        first = outputs._load_seal_scan_blob(**args)
+        cached = outputs._load_seal_scan_blob(**args)
+        assert set(cached) == {"raw_json_bytes", "required_data_csv_bytes"}
+        assert all(cached[key] == first[key] for key in cached)
         original = path.read_bytes()
         path.write_bytes(original[:-8] + bytes([original[-8] ^ 1]) + original[-7:])
         with pytest.raises(outputs.RequiredDataBlobError, match="unreadable"):
@@ -272,3 +321,40 @@ def test_concurrent_prefetch_cleanup_leaves_peer_gateway_open(tmp_path, monkeypa
             released.set()
         assert peer.result(timeout=5)["fetched_ok"] == 1
     assert gateways[second].close_calls == 1
+
+
+@pytest.mark.usefixtures("current_quote_time")
+def test_seal_and_tick_share_one_packed_projection(tmp_path):
+    from src.application import required_data_blobs as blobs
+
+    root, manifest_path = _workspace(tmp_path)
+    _publish_quote(root, run_id="run-1", canonical_blob=True)
+    ref = _seal(root, manifest_path, _summary("3690.HK"))["symbols"]["3690.HK"]["scan_blob_ref"]
+    args = dict(runtime_root=tmp_path, blob_ref=ref, load=outputs.load_required_data_scan_blob)
+    with blobs.scan_blob_read_scope():
+        with outputs._seal_blob_read_scope():
+            loaded = outputs._load_seal_scan_blob(**args)
+            entry = blobs._cached_projection(ref["blob_sha256"])
+            assert entry is not None
+            assert list(outputs._SEAL_BLOB_READS.get().entries.values())[0] is entry
+            assert len(entry.compressed_raw) < len(loaded["raw_json_bytes"])
+            assert len(entry.compressed_csv) < len(loaded["required_data_csv_bytes"])
+            assert entry.unpack() == (loaded["required_data_csv_bytes"], loaded["raw_json_bytes"])
+        assert blobs._cached_projection(ref["blob_sha256"]) is entry
+    assert blobs._cached_projection(ref["blob_sha256"]) is None
+
+
+def test_packed_projection_eviction_counts_full_decoded_size(monkeypatch):
+    from src.application import required_data_blobs as blobs
+
+    monkeypatch.setattr(blobs, "_MAX_VERIFIED_PROJECTION_BYTES", 2000)
+    cache = blobs._VerifiedProjectionCache()
+    cache.store("a", b"csv", b"a" * 900)
+    cache.store("b", b"csv", b"b" * 900)
+    assert cache.get("a") is not None
+    cache.store("c", b"csv", b"c" * 900)
+    cache.store("oversized", b"csv", b"d" * 2000)
+    assert cache.get("oversized") is None
+    assert cache.get("b") is None
+    assert cache.get("a").unpack() == (b"csv", b"a" * 900)
+    assert cache.get("c").unpack() == (b"csv", b"c" * 900)

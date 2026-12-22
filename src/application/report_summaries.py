@@ -12,6 +12,7 @@ from typing import Any
 import pandas as pd
 
 from domain.domain.strategy_core import rank_candidates, explain_ranked_candidates
+from src.infrastructure.futu_dataframe import futu_dataframe_records
 from src.application.report_formatting import native_option_currency
 from src.application.numeric_helpers import safe_float as _safe_float
 
@@ -239,7 +240,7 @@ def _sell_put_extras(df: pd.DataFrame, top: pd.Series) -> dict[str, Any]:
 
 
 def _top_candidate(records: list[dict[str, Any]], *, mode: str) -> pd.Series | None:
-    ranked = rank_candidates(records, mode=mode)
+    ranked = rank_candidates(records, mode=mode, only_top=True)
     if not ranked:
         return None
     top = pd.Series(ranked[0])
@@ -266,7 +267,7 @@ def summarize_sell_put(
     if df.empty:
         return row
 
-    records = df.to_dict("records") if candidate_records is None else candidate_records
+    records = futu_dataframe_records(df) if candidate_records is None else candidate_records
     top = _top_candidate(records, mode="put")
     if top is None:
         row['candidate_count'] = len(df)
@@ -293,7 +294,7 @@ def summarize_sell_call(
     if df.empty:
         return row
 
-    records = df.to_dict("records") if candidate_records is None else candidate_records
+    records = futu_dataframe_records(df) if candidate_records is None else candidate_records
     top = _top_candidate(records, mode="call")
     if top is None:
         row['candidate_count'] = len(df)

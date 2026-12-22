@@ -11,6 +11,7 @@ from zoneinfo import ZoneInfo
 from domain.domain.multi_tick import resolve_notification_route_from_config
 from domain.storage.json_io import atomic_write_json, read_json
 from domain.storage.repositories import state_repo
+from src.application.config_sections import resolve_auto_close_receipt_config
 from src.application.notification_delivery_adapter import (
     normalize_notification_delivery_result,
     select_notification_delivery_adapter,
@@ -23,23 +24,6 @@ from src.infrastructure.io_utils import utc_now as _utc_now
 
 _AUTO_CLOSE_RECEIPT_STATE_NAME = "auto_close_receipts.json"
 _AUTO_CLOSE_RECEIPT_STATE_MAX_ITEMS = 200
-
-
-def resolve_auto_close_receipt_config(value: Any) -> dict[str, bool]:
-    if value is None:
-        src: dict[str, Any] = {}
-    elif isinstance(value, dict):
-        src = value
-    else:
-        raise ValueError("option_positions.auto_close.receipt must be an object")
-    return {
-        "enabled": _bool_from_config(src, "enabled", default=True),
-        "notify_applied": _bool_from_config(src, "notify_applied", default=True),
-        "notify_failed": _bool_from_config(src, "notify_failed", default=True),
-        "notify_noop": _bool_from_config(src, "notify_noop", default=False),
-        "notify_dry_run": _bool_from_config(src, "notify_dry_run", default=False),
-        "retry_unconfirmed": _bool_from_config(src, "retry_unconfirmed", default=True),
-    }
 
 
 def resolve_auto_close_receipt_config_from_runtime_config(config: dict[str, Any] | None) -> dict[str, bool]:
@@ -612,13 +596,6 @@ def _attach_receipt_identity(
         out["receipt_key"] = key
     if isinstance(receipt_key_fields, dict):
         out["receipt_key_fields"] = dict(receipt_key_fields)
-
-
-def _bool_from_config(src: dict[str, Any], key: str, *, default: bool) -> bool:
-    value = src.get(key, default)
-    if not isinstance(value, bool):
-        raise ValueError(f"option_positions.auto_close.receipt.{key} must be a boolean")
-    return bool(value)
 
 
 def _int_value(value: Any) -> int:

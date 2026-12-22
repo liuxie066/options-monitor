@@ -19,6 +19,7 @@ from domain.domain.candidate_defaults import (
     resolve_candidate_window,
 )
 from src.infrastructure.exchange_rates import CurrencyConverter
+from src.infrastructure.futu_dataframe import futu_dataframe_records
 from src.application.report_labels import label_sell_put_candidates
 from src.application.report_summaries import summarize_sell_put
 from src.application.scan_sell_put import run_sell_put_scan
@@ -143,7 +144,7 @@ def run_sell_put_scan_and_summarize(
 
     candidate_records = None
     if final_candidates_sink_fn is not None:
-        candidate_records = df_sp_lab.to_dict("records")
+        candidate_records = futu_dataframe_records(df_sp_lab)
         final_candidates_sink_fn(
             "put",
             [dict(item) for item in candidate_records],

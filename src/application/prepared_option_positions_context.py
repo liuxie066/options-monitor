@@ -7,8 +7,10 @@ import os
 from pathlib import Path
 from typing import Any, Callable, Mapping
 
-from domain.domain.decision_state_fingerprint import canonical_sha256
+from domain.domain.decision_state_fingerprint import CURRENT_DECISION_READ_SCHEMA, canonical_sha256
 from domain.domain.ledger.position_fields import normalize_account, normalize_broker
+from domain.domain.option_positions_context_validation import validate_option_positions_context_account
+from domain.domain.performance.cash_conversion import cash_fx_observation_facts
 from domain.domain.performance.models import (
     EvidenceEnvelope,
     FXRateFact,
@@ -21,17 +23,14 @@ from src.infrastructure.exchange_rates import (
     get_exchange_rates_or_fetch_latest,
     project_exchange_rate_snapshot,
 )
-from src.application.current_fx_run import load_run_fx_snapshot
+from src.application.current_fx_run import (
+    exchange_rate_scalars_from_option_context,
+    load_run_fx_snapshot,
+    positive_fx_rate,
+)
 from src.application.multi_tick_audit import prepared_context_phase
-from src.application.ledger import api as ledger_api
 from src.application.source_receipts import sha256_bytes
 from src.application.runtime_config_freshness import infer_runtime_config_market
-from src.application.cash_conversion import cash_fx_observation_facts
-from src.application.positions.context_builder import (
-    build_shared_context,
-    slice_shared_context_for_account,
-    validate_option_positions_context_account,
-)
 from src.application.tick_run_workspace import (
     AccountRunConfigAuthority,
     AccountRunConfigError,
@@ -45,7 +44,6 @@ from src.application.wheel.config import (
     evaluate_wheel_activation_readiness,
     resolve_wheel_config,
 )
-from src.application.wheel.read_model import build_wheel_read_model_from_rows
 from functools import partial
 from src.application.payload_helpers import canonical_json_bytes_lines as _json_bytes
 
@@ -78,6 +76,27 @@ class PreparedOptionPositionsBatch:
     fx_evidence_inserted_count: int = 0
     fx_evidence_idempotent_count: int = 0
     fx_evidence_error_count: int = 0
+
+
+def __getattr__(name: str):
+    # Preserve the module's ledger_api export for callers that inject a repository.
+    if name == "ledger_api":
+        from src.application.ledger import api
+        globals()["ledger_api"] = api
+        return api
+    raise AttributeError(name)
+
+
+def _ledger_api():
+    existing = globals().get("ledger_api")
+    if existing is not None:
+        return existing
+    return __getattr__("ledger_api")
+
+
+def build_wheel_read_model_from_rows(*args, **kwargs):
+    from src.application.wheel.read_model import build_wheel_read_model_from_rows as build
+    return build(*args, **kwargs)
 
 
 def _fx_evidence_envelope(
@@ -150,6 +169,8 @@ def _persist_fx_evidence(
         if log is not None:
             log(f"[WARN] option performance FX evidence invalid: {type(exc).__name__}")
         return {"status": "error", "error_count": 1}
+
+    ledger_api = _ledger_api()
 
     inserted = 0
     idempotent = 0
@@ -452,6 +473,9 @@ def prepare_option_positions_contexts(
     fx_snapshot_sha256: str | None = None,
 ) -> PreparedOptionPositionsBatch:
     """Publish exact account option contexts from coherent ledger/FX facts."""
+
+    ledger_api = _ledger_api()
+    from src.application.positions.context_builder import build_shared_context, slice_shared_context_for_account
 
     base_path = Path(base).resolve()
     run_id_norm = _required_text(run_id, "run_id")
@@ -1109,7 +1133,7 @@ def _load_prepared_option_positions_context_artifacts(
                 "prepared option current decision read is invalid"
             )
     elif (
-        current_read.get("schema_version") != ledger_api.CURRENT_DECISION_READ_SCHEMA
+        current_read.get("schema_version") != CURRENT_DECISION_READ_SCHEMA
         or normalize_account(current_read.get("account")) != account
         or not isinstance(current_read.get("position_lots"), list)
         or (
@@ -1205,18 +1229,6 @@ def load_prepared_option_positions_context(
     )["payload"]
 
 
-def exchange_rate_scalars_from_option_context(
-    context: Mapping[str, Any],
-) -> tuple[float | None, float | None]:
-    raw_rates = context.get("exchange_rates")
-    rates = raw_rates if isinstance(raw_rates, Mapping) else {}
-    nested = rates.get("rates")
-    rates_map = nested if isinstance(nested, Mapping) else rates
-    usdcny = _positive_float(rates_map.get("USDCNY"))
-    hkd_cny = _positive_float(rates_map.get("HKDCNY"))
-    return ((1.0 / usdcny) if usdcny else None, hkd_cny)
-
-
 def cny_per_currency_rates_from_option_context(
     context: Mapping[str, Any],
 ) -> dict[str, float]:
@@ -1239,8 +1251,8 @@ def cny_per_currency_rates_from_option_context(
         rates_map = nested if isinstance(nested, Mapping) else rates
     else:
         return out
-    usdcny = _positive_float(rates_map.get("USDCNY"))
-    hkd_cny = _positive_float(rates_map.get("HKDCNY"))
+    usdcny = positive_fx_rate(rates_map.get("USDCNY"))
+    hkd_cny = positive_fx_rate(rates_map.get("HKDCNY"))
     if usdcny is not None:
         out["USD"] = usdcny
     if hkd_cny is not None:
@@ -1435,14 +1447,6 @@ def _utc_application_receipt(value: Any) -> str:
             "application_received_at_utc must be UTC"
         )
     return text
-
-
-def _positive_float(value: Any) -> float | None:
-    try:
-        parsed = float(value)
-    except (TypeError, ValueError, OverflowError):
-        return None
-    return parsed if parsed > 0 else None
 
 
 __all__ = [

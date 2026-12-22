@@ -1,15 +1,4 @@
 from src.application.wheel.config import resolve_wheel_config
-from src.application.wheel.read_model import (
-    build_wheel_read_model,
-    build_wheel_read_model_from_rows,
-)
-from src.application.wheel.scanning import run_wheel_call_scan, run_wheel_put_scan
-from src.application.wheel.capacity import (
-    build_shared_cash_capacity_fact,
-    build_shared_coverage_facts,
-    finalize_wheel_capacity,
-    finalize_wheel_put_capacity,
-)
 
 __all__ = [
     "build_wheel_read_model",
@@ -54,15 +43,34 @@ _WORKFLOW_EXPORTS = {
 }
 
 
-def __getattr__(name: str):
-    if name not in _WORKFLOW_EXPORTS:
-        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
-    from src.application.wheel import workflows
+_SCAN_EXPORTS = {"run_wheel_call_scan", "run_wheel_put_scan"}
 
-    value = getattr(workflows, name)
+
+_READ_MODEL_EXPORTS = {"build_wheel_read_model", "build_wheel_read_model_from_rows"}
+_CAPACITY_EXPORTS = {
+    "build_shared_cash_capacity_fact",
+    "build_shared_coverage_facts",
+    "finalize_wheel_capacity",
+    "finalize_wheel_put_capacity",
+}
+
+
+def __getattr__(name: str):
+    if name in _SCAN_EXPORTS:
+        from src.application.wheel import scanning as owner
+    elif name in _WORKFLOW_EXPORTS:
+        from src.application.wheel import workflows as owner
+    elif name in _READ_MODEL_EXPORTS:
+        from src.application.wheel import read_model as owner
+    elif name in _CAPACITY_EXPORTS:
+        from src.application.wheel import capacity as owner
+    else:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+    value = getattr(owner, name)
     globals()[name] = value
     return value
 
 
 def __dir__() -> list[str]:
-    return sorted(set(globals()).union(_WORKFLOW_EXPORTS))
+    return sorted(set(globals()).union(__all__))

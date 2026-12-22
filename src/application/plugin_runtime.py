@@ -5,17 +5,10 @@ imports no plugin. Install selection belongs to the code release, not an account
 """
 from __future__ import annotations
 
-from copy import deepcopy
 from functools import lru_cache
-import hashlib
 import importlib
-import importlib.abc
-import importlib.util
-import json
 import os
 from pathlib import Path
-import re
-import stat
 import sys
 
 PLUGINS = {
@@ -38,6 +31,8 @@ def code_root() -> Path:
 
 
 def plugin_store(repo_root: Path) -> Path:
+    import hashlib
+
     root = Path(repo_root).resolve()
     identity = hashlib.sha256(str(root).encode()).hexdigest()[:24]
     return root.parent / ".om-plugins" / identity
@@ -77,6 +72,8 @@ def plugin_installed(plugin_id: str) -> bool:
             cached = sys.modules.get(item["module"])
             selected = source_plugin_store(root) / plugin_id / "site" / item["module"] / "__init__.py"
             return cached is None or getattr(cached, "__file__", None) == str(selected)
+        import importlib.util
+
         return _environment_version_matches(plugin_id) and importlib.util.find_spec(item["module"]) is not None
     except (OSError, ValueError, ImportError, KeyError):
         return False
@@ -97,6 +94,8 @@ def require_plugin(plugin_id: str):
 
 
 def _validate_inventory(site: Path, files: dict, *, dependency_tree: bool = False) -> None:
+    import re
+
     if site.is_symlink() or not site.is_dir() or not isinstance(files, dict) or not files:
         raise ValueError("plugin package directory or inventory missing")
     for name, digest in files.items():
@@ -107,16 +106,13 @@ def _validate_inventory(site: Path, files: dict, *, dependency_tree: bool = Fals
     _validate_inventory_files(site, files)
 
 
-_ATOMIC_BYTECODE_TEMP_SUFFIX_RE = re.compile(r"\.[0-9]+")
-
-
 def _listed_source_bytecode_temp(path: Path, files: dict) -> bool:
     """Match CPython's atomic bytecode write temp file (__pycache__/<stem>.*.pyc.<id>)."""
     if path.parent.name != "__pycache__":
         return False
     suffixes = path.suffixes
     if (len(suffixes) < 2 or suffixes[-2] != ".pyc"
-            or not _ATOMIC_BYTECODE_TEMP_SUFFIX_RE.fullmatch(suffixes[-1])):
+            or not (len(suffixes[-1]) > 1 and suffixes[-1][0] == "." and suffixes[-1][1:].isascii() and suffixes[-1][1:].isdigit())):
         return False
     stem = path.name.split(".", 1)[0]
     if not stem:
@@ -157,6 +153,9 @@ def _walk_error(error: OSError) -> None:
 
 
 def _validate_inventory_files(site: Path, files: dict) -> None:
+    import hashlib
+    import stat
+
     cache = _inventory_cache(site)
     previous = cache.get("verified", {})
     verified = {}
@@ -202,6 +201,8 @@ def _validate_inventory_files(site: Path, files: dict) -> None:
 
 @lru_cache(maxsize=32)
 def _read_receipt(path: Path, identity: tuple[int, ...]) -> dict:
+    import json
+
     with path.open() as stream:
         receipt = json.load(stream)
         if _file_identity(os.fstat(stream.fileno())) != identity:
@@ -212,6 +213,7 @@ def _read_receipt(path: Path, identity: tuple[int, ...]) -> dict:
 def validate_feishu_sdk() -> None:
     """Check the SDK's actual consumer APIs and effective dependencies, without connecting."""
     from importlib.metadata import distribution
+    import re
 
     import lark_oapi as lark
     from lark_oapi.core.enum import LogLevel
@@ -280,6 +282,9 @@ def read_managed_plugin(repo_root: Path, plugin_id: str) -> dict | None:
     target = store / plugin_id
     if not target.exists() and not target.is_symlink():
         return None
+    from copy import deepcopy
+    import json
+    import re
     try:
         if store.parent.is_symlink() or store.is_symlink() or target.is_symlink() or not target.is_dir():
             raise ValueError("plugin directory must not be a symlink")
@@ -313,11 +318,13 @@ def read_managed_plugin(repo_root: Path, plugin_id: str) -> dict | None:
         raise ValueError("invalid managed plugin installation") from exc
 
 
-class _OfficialPluginFinder(importlib.abc.MetaPathFinder):
+class _OfficialPluginFinder:
     def find_spec(self, fullname, path=None, target=None):
         match = next((key for key, item in PLUGINS.items() if item["module"] == fullname), None)
         if match is None:
             return None
+        import importlib.util
+
         root = code_root()
         try:
             receipt = read_managed_plugin(root, match)
@@ -362,6 +369,9 @@ def read_source_plugin(repo_root: Path, plugin_id: str) -> dict | None:
     target = source_plugin_store(repo_root) / plugin_id
     if not target.exists():
         return None
+    from copy import deepcopy
+    import re
+
     receipt_path = target / "receipt.json"
     receipt = _read_receipt(receipt_path, _file_identity(receipt_path.stat()))
     item = PLUGINS[plugin_id]

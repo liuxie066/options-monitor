@@ -20,6 +20,7 @@ from domain.domain.candidate_defaults import (
     resolve_candidate_window,
 )
 from src.infrastructure.exchange_rates import CurrencyConverter
+from src.infrastructure.futu_dataframe import futu_dataframe_records
 from domain.domain.symbol_identity import canonical_symbol
 from src.application.covered_call_strategy_risk import (
     enrich_and_filter_covered_call_underwriting,
@@ -272,7 +273,7 @@ def run_sell_call_scan_and_summarize(
         )
     candidate_records = None
     if final_candidates_sink_fn is not None:
-        candidate_records = df_cc.to_dict("records")
+        candidate_records = futu_dataframe_records(df_cc)
         final_candidates_sink_fn(
             "call",
             [dict(item) for item in candidate_records],

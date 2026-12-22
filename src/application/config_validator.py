@@ -25,13 +25,17 @@ from src.application.account_config import (
     parse_lossless_integer,
     normalize_longbridge_account_settings,
 )
-from src.application.config_sections import resolve_templates_config, resolve_watchlist_config, set_watchlist_config
+from src.application.config_sections import (
+    resolve_auto_close_receipt_config,
+    resolve_templates_config,
+    resolve_watchlist_config,
+    set_watchlist_config,
+)
 from src.application.llm_provider_registry import resolve_output_reservation, supported_llm_providers
 from src.application.trades.account_mapping import resolve_trade_intake_config
 from src.application.portfolio_management import (
     normalize_portfolio_management_config,
 )
-from src.application.positions.maintenance_receipt import resolve_auto_close_receipt_config
 from src.application.opend_fetch_config import OPEND_RATE_LIMIT_ENDPOINT_KEYS
 from src.application.wheel.config import (
     WHEEL_ACTIVATION_DESCRIPTOR_FIELDS,

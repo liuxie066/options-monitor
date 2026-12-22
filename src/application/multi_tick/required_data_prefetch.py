@@ -6,6 +6,7 @@ from contextlib import ExitStack
 from contextvars import ContextVar
 from dataclasses import replace
 from datetime import date, datetime, timezone
+import importlib
 import json
 import logging
 import multiprocessing
@@ -14,11 +15,6 @@ import time
 from typing import Any, Callable
 
 from domain.domain.tool_boundary import SCHEMA_VERSION_V1, normalize_tool_execution_payload
-from domain.services import (
-    ToolExecutionIntent,
-    ToolExecutionService,
-    adapt_opend_tool_payload,
-)
 from domain.domain.fetch_source import is_futu_fetch_source, resolve_symbol_fetch_source
 from domain.domain.symbol_identity import resolve_symbol_identity
 from domain.storage.repositories import state_repo
@@ -27,18 +23,16 @@ from src.application.config_sections import (
     resolve_watchlist_config,
 )
 from src.application.config_profiles import apply_profiles
-from src.application.multi_tick_audit import prepared_context_phase
 from src.application.market_data_provider import (
     resolve_market_data_provider, require_market_data_provider, provider_by_name, market_data_source,
     get_underlier_observations as get_underlier_observations_opend,
-    fetch_option_chains, prefetch_market_earnings_calendars,
+    fetch_option_chains,
 )
-from src.application.account_run import build_account_runtime_config
-from src.application.earnings_calendar import (
-    earnings_calendar_scan_date,
+from src.application.account_config import build_account_runtime_config
+from src.application.multi_tick.opening_chain_warmup import (
+    _opening_chain_warmup_summary,
+    warm_required_data_chain_cache,
 )
-from src.application.multi_tick.prefetch_coordinator import PrefetchCoordinator
-from src.application.multi_tick.prefetch_coordinator import PrefetchCoordinatorResult
 from src.application.opend_fetch_config import resolve_opend_batch_config, resolve_opend_fetch_config
 from src.application.opend_fetch_config import OpenDEndpointRateLimit
 from src.application import opend_utils
@@ -49,16 +43,6 @@ from src.application.option_chain_fetching import classify_option_chain_error
 from src.application.opening_quote_evidence import normalize_underlier_observation
 from src.application.market_data_provider import fetch_symbol
 from src.application.opend_symbol_chain_fetching import _use_pooled_expiration_gateway
-from src.application.opend_symbol_fetching import _PREFETCH_RV_FACTS, _PrefetchRVFacts
-from src.application.opend_symbol_outputs import (
-    finalize_required_data_quote_candidate,
-    find_fresh_required_data_quote_receipts,
-    validate_required_data_payload_candidate,
-)
-from src.application.required_data_observability import (
-    summarize_prefetch_fetch_metrics,
-    summarize_required_data_prefetch_run,
-)
 from src.application.required_data_fetching import (
     RequiredDataFetchRequest,
     bind_merged_payload_evidence,
@@ -75,8 +59,6 @@ from src.application.required_data_planning import (
     freeze_required_data_planning_identity,
 )
 from src.infrastructure.futu_gateway import check_fetch_control, wait_fetch_control
-from src.infrastructure.external_services import run_command
-from src.application.runtime_trigger_context import tick_subprocess_env
 from src.application.required_data_plan_identity import (
     build_required_data_fetch_binding,
     validate_required_data_failed_planning_scopes,
@@ -93,6 +75,7 @@ from src.application.required_data_prefetch_planning import (
 )
 from src.application.option_chain_fetching import (
     OptionChainFetchRequest,
+    within_option_chain_window,
 )
 from src.infrastructure.futu_gateway_pool import ThreadLocalFutuGatewayPool
 from src.infrastructure import futu_gateway
@@ -100,6 +83,42 @@ from src.infrastructure.futu_gateway import retry_futu_gateway_call
 from src.infrastructure.io_utils import has_shared_required_data as _has_shared_required_data
 from src.infrastructure.opend_retcodes import classify_opend_error
 from src.infrastructure.private_storage import exclusive_private_file_lock
+
+
+_LAZY_IMPORTS: dict[str, tuple[str, str]] = {
+    "ToolExecutionIntent": ("domain.services", "ToolExecutionIntent"),
+    "ToolExecutionService": ("domain.services", "ToolExecutionService"),
+    "adapt_opend_tool_payload": ("domain.services", "adapt_opend_tool_payload"),
+    "prepared_context_phase": ("src.application.multi_tick_audit", "prepared_context_phase"),
+    "prefetch_market_earnings_calendars": ("src.application.market_data_provider", "prefetch_market_earnings_calendars"),
+    "earnings_calendar_scan_date": ("src.application.earnings_calendar", "earnings_calendar_scan_date"),
+    "PrefetchCoordinator": ("src.application.multi_tick.prefetch_coordinator", "PrefetchCoordinator"),
+    "PrefetchCoordinatorResult": ("src.application.multi_tick.prefetch_coordinator", "PrefetchCoordinatorResult"),
+    "_PREFETCH_RV_FACTS": ("src.application.opend_symbol_fetching", "_PREFETCH_RV_FACTS"),
+    "_PrefetchRVFacts": ("src.application.opend_symbol_fetching", "_PrefetchRVFacts"),
+    "finalize_required_data_quote_candidate": ("src.application.opend_symbol_outputs", "finalize_required_data_quote_candidate"),
+    "find_fresh_required_data_quote_receipts": ("src.application.opend_symbol_outputs", "find_fresh_required_data_quote_receipts"),
+    "validate_required_data_payload_candidate": ("src.application.opend_symbol_outputs", "validate_required_data_payload_candidate"),
+    "summarize_prefetch_fetch_metrics": ("src.application.required_data_observability", "summarize_prefetch_fetch_metrics"),
+    "summarize_required_data_prefetch_run": ("src.application.required_data_observability", "summarize_required_data_prefetch_run"),
+    "run_command": ("src.infrastructure.external_services", "run_command"),
+    "tick_subprocess_env": ("src.application.runtime_trigger_context", "tick_subprocess_env"),
+}
+
+
+def _lazy(name: str) -> Any:
+    if name in globals():
+        return globals()[name]
+    module_name, attr = _LAZY_IMPORTS[name]
+    value = getattr(importlib.import_module(module_name), attr)
+    globals()[name] = value
+    return value
+
+
+def __getattr__(name: str) -> Any:
+    if name in _LAZY_IMPORTS:
+        return _lazy(name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 _PREFETCH_GATEWAYS: ContextVar[ThreadLocalFutuGatewayPool | None] = ContextVar(
@@ -228,6 +247,7 @@ def _prefill_spot_observation_cache(
     snapshot_batch_size: int,
     spot_observation_cache: dict[tuple[Any, ...], Any],
     stop_monotonic: float | None = None,
+    pooled_opener: Callable[..., Any] | None = None,
     market_data_provider: str = "opend",
     deadline: float | None = None,
     cancelled: Callable[[], bool] | None = None,
@@ -318,12 +338,15 @@ def _prefill_spot_observation_cache(
             break
         started = time.monotonic()
         try:
-            gateway = provider_by_name(market_data_provider).open_quote_gateway(
-                host=host,
-                port=port,
-                is_option_chain_cache_enabled=False,
-                **controls,
-            )
+            if pooled_opener is not None:
+                gateway = pooled_opener(host=host, port=port, chain_cache=False, **controls)
+            else:
+                gateway = provider_by_name(market_data_provider).open_quote_gateway(
+                    host=host,
+                    port=port,
+                    is_option_chain_cache_enabled=False,
+                    **controls,
+                )
         except Exception as exc:
             check_fetch_control(deadline, cancelled)
             for identity in binding_identities:
@@ -363,7 +386,13 @@ def _prefill_spot_observation_cache(
                         **controls,
                     )
                     check_fetch_control(deadline, cancelled)
+                    mark_success = getattr(pooled_opener, "mark_success", None)
+                    if callable(mark_success):
+                        mark_success()
                 except Exception as exc:
+                    mark_failure = getattr(pooled_opener, "mark_failure", None)
+                    if callable(mark_failure):
+                        mark_failure(exc)
                     check_fetch_control(deadline, cancelled)
                     diagnostics.append({
                         "endpoint": "get_underlier_observations_opend",
@@ -383,10 +412,11 @@ def _prefill_spot_observation_cache(
                     if observation is not None:
                         spot_observation_cache[identity.cache_key] = observation
         finally:
-            try:
-                gateway.close()
-            except Exception:
-                pass
+            if pooled_opener is None:
+                try:
+                    gateway.close()
+                except Exception:
+                    pass
     # Cache skipped demand as unavailable so planning cannot start an unbounded fetch.
     for identity in identities.values():
         if identity.cache_key not in spot_observation_cache:
@@ -401,6 +431,21 @@ def _prefill_spot_observation_cache(
                 "stop_reason": "stop_monotonic" if stopped else "missing_observation",
             }])
     return identities, identity_failed_symbols
+
+
+def _planning_gateway_opener(resources: ExitStack, market_data_provider: str) -> Callable[..., Any] | None:
+    if market_data_provider != "opend":
+        return None
+    pool = ThreadLocalFutuGatewayPool()
+    resources.callback(pool.close_registered)
+
+    def open_gateway(**kwargs: Any) -> Any:
+        return provider_by_name(market_data_provider).get_pooled_quote_gateway(pool, **kwargs)
+
+    open_gateway.mark_success = pool.mark_success  # type: ignore[attr-defined]
+    open_gateway.mark_failure = pool.mark_failure  # type: ignore[attr-defined]
+    resources.enter_context(_use_pooled_expiration_gateway(open_gateway))
+    return open_gateway
 
 
 def _build_prefetch_fetch_plan(
@@ -815,7 +860,7 @@ def _earnings_calendar_market_requests(
                 "earnings calendar underlier identity is unavailable for "
                 f"{symbol_cfg.get('symbol')}"
             )
-        scan_date = earnings_calendar_scan_date(identity.market, scan_at_utc)
+        scan_date = _lazy("earnings_calendar_scan_date")(identity.market, scan_at_utc)
         fetch_cfg = _as_dict(symbol_cfg.get("fetch"))
         endpoint = (
             str(fetch_cfg.get("host") or "127.0.0.1"),
@@ -1148,7 +1193,7 @@ def _publish_planned_success_empty(
             "trading_date": discovery.request_identity.get("trading_date"),
         },
     }
-    finalized = finalize_required_data_quote_candidate(
+    finalized = _lazy("finalize_required_data_quote_candidate")(
         base=base,
         producer_root=shared_required,
         producer_run_id=producer_run_id,
@@ -1187,7 +1232,7 @@ def _publish_planned_success_empty(
     payload["payload"] = payload0
     if quote_receipt_relpath is not None:
         payload["quote_source_receipt"] = quote_receipt_relpath
-    source_snapshot = adapt_opend_tool_payload(payload, **(
+    source_snapshot = _lazy("adapt_opend_tool_payload")(payload, **(
         {"market_data_provider": source} if source != "opend" else {}))
     payload["source_snapshot"] = source_snapshot
     try:
@@ -1233,7 +1278,7 @@ def _fetch_one_inprocess(
             message='empty_symbol',
             returncode=None,
         )
-        source_snapshot = adapt_opend_tool_payload(payload, **(
+        source_snapshot = _lazy("adapt_opend_tool_payload")(payload, **(
             {"market_data_provider": market_data_provider} if market_data_provider != "opend" else {}))
         payload["source_snapshot"] = source_snapshot
         try:
@@ -1402,6 +1447,7 @@ def _fetch_one_inprocess(
                         request_index=request_index,
                     )
                 child_payloads.append(child_payload)
+                del child_payload
             if len(child_payloads) == 1:
                 payload0 = child_payloads[0]
             else:
@@ -1413,6 +1459,7 @@ def _fetch_one_inprocess(
                     merged_payload=payload0,
                     payloads=child_payloads,
                 )
+            del child_payloads
         provider_payload = payload0 if isinstance(payload0, dict) else None
         raw_meta = payload0.get('meta')
         meta = raw_meta if isinstance(raw_meta, dict) else {}
@@ -1430,7 +1477,7 @@ def _fetch_one_inprocess(
             if fetch_plan is None:
                 raise RuntimeError("required-data expected fetch contract is missing")
             contract = _expected_fetch_contract(symbol_cfg, fetch_plan, market_data_provider)
-        validate_required_data_payload_candidate(
+        _lazy("validate_required_data_payload_candidate")(
             payload=payload0,
             expected_fetch_contract=contract,
             require_fresh=True,
@@ -1438,7 +1485,7 @@ def _fetch_one_inprocess(
         provider_succeeded = True
         _gateway_pool.mark_success()
         message = str(meta.get('error') or meta.get('status') or 'fetched')
-        finalized = finalize_required_data_quote_candidate(
+        finalized = _lazy("finalize_required_data_quote_candidate")(
             base=base,
             producer_root=shared_required,
             producer_run_id=producer_run_id,
@@ -1517,7 +1564,7 @@ def _fetch_one_inprocess(
             payload["payload"] = provider_payload
         if classify_opend_error({"message": message}).is_rate_limit:
             payload['error_code'] = 'RATE_LIMIT'
-    source_snapshot = adapt_opend_tool_payload(payload, **(
+    source_snapshot = _lazy("adapt_opend_tool_payload")(payload, **(
         {"market_data_provider": market_data_provider} if market_data_provider != "opend" else {}))
     payload["source_snapshot"] = source_snapshot
     try:
@@ -1535,12 +1582,12 @@ def _fetch_one_inprocess(
 
 
 def _merge_coordinator_results(
-    results: list[PrefetchCoordinatorResult],
+    results: list[Any],
     *,
     fail_budget_consecutive: int,
     fail_budget_total: int,
-) -> PrefetchCoordinatorResult:
-    merged = PrefetchCoordinatorResult(
+) -> Any:
+    merged = _lazy("PrefetchCoordinatorResult")(
         fail_budget_consecutive=fail_budget_consecutive,
         fail_budget_total=fail_budget_total,
     )
@@ -1572,31 +1619,120 @@ def _has_option_chain_rate_limit(items: list[dict[str, Any]]) -> bool:
     return False
 
 
-def _opening_chain_warmup_summary(
-    *,
-    next_formal_target_utc: str,
-    worker_stop_at_utc: str,
-    lock_release_by_utc: str,
-) -> dict[str, Any]:
+def _previous_call_demand(
+    base: Path, run_id: str, account: str, config_hash: str, market: str,
+) -> set[str]:
+    """Use only completed, quote-bound scopes as evidence of previous market demand."""
+    from src.application.strategy_scan_status import (
+        STRATEGY_SCAN_STATUS_INDEX_V5_FILE, StrategyScanStatusError, validate_strategy_scan_status_index,
+    )
+    from src.application.tick_run_workspace import AccountRunConfigError, read_account_run_report_bytes_safely
+
+    try:
+        index = json.loads(read_account_run_report_bytes_safely(
+            base=base, run_id=run_id, account=account, name=STRATEGY_SCAN_STATUS_INDEX_V5_FILE,
+        ))
+        if not isinstance(index, dict) or index.get("scan_mode") != "standard":
+            return set()
+        validate_strategy_scan_status_index(
+            index, expected_run_id=run_id, expected_account=account,
+            expected_account_config_sha256=config_hash,
+        )
+    except (AccountRunConfigError, StrategyScanStatusError, OSError, ValueError, TypeError):
+        return set()
     return {
-        "status": "not_applicable",
-        "next_formal_target_utc": next_formal_target_utc,
-        "worker_stop_at_utc": worker_stop_at_utc,
-        "lock_release_by_utc": lock_release_by_utc,
-        "planned_shards": 0,
-        "cache_hit_shards": 0,
-        "fetched_shards": 0,
-        "failed_shards": 0,
-        "deadline_skipped_shards": 0,
-        "planned_symbols": 0,
-        "completed_symbols": 0,
-        "option_chain_opend_calls": 0,
-        "option_chain_rate_gate_wait_ms": 0,
-        "option_contract_snapshot_requested_codes": 0,
-        "child_terminated": False,
-        "duration_ms": 0,
-        "reason_codes": [],
+        str(item["symbol"]).upper() for item in index["items"]
+        if item.get("strategy_family") == "covered_call" and item.get("status") == "completed"
+        and str(item.get("market")).upper() == market.upper()
+        and item.get("snapshot_id") and item.get("receipt_relpath") and not item.get("source_outcome")
     }
+
+
+def _first_run_call_overflow(
+    items: list[dict[str, Any]], *, planned: set[str], window: int, config: dict[str, Any] | None = None,
+) -> list[dict[str, Any]]:
+    """Limit speculative first-run targets to one window's worth of routes."""
+    from src.application.symbol_mutations import normalize_symbol_read
+
+    candidates = []
+    for item in items:
+        symbol = normalize_symbol_read(item.get("symbol"), config=config)
+        if not symbol or symbol in planned:
+            continue
+        source, _ = resolve_symbol_fetch_source(item.get("fetch"))
+        if is_futu_fetch_source(source):
+            candidates.append(item)
+    if len(candidates) <= window:
+        return []
+    # Count physical routes after merging accounts. A native range needs at
+    # least one request per route. Leave one window for formal discovery.
+    routes = build_prefetch_symbol_plan(candidates).symbol_cfgs
+    return routes[:min(window, max(0, len(routes) - window))]
+
+
+def _warmup_hints(
+    base: Path, account_configs: dict[str, dict[str, Any]], markets: list[str],
+) -> tuple[dict[str, dict[str, Any]], list[dict[str, Any]]]:
+    """Recent holdings and previous demand only select cache targets for warmup."""
+    from src.application.tick_run_workspace import (
+        AccountRunConfigError, canonical_account_run_config_bytes, last_run_id_hint,
+    )
+
+    run_id = last_run_id_hint(base)
+    if not run_id or len(markets) != 1:
+        return {}, []
+
+    from src.application.portfolio_context_service import portfolio_position_snapshot_errors
+    from src.application.prepared_portfolio_context import (
+        PreparedPortfolioContextError, load_prepared_portfolio_context,
+    )
+    from src.application.source_receipts import sha256_bytes
+    from src.application.watchlist_runtime_config import resolve_watchlist_item_runtime_config
+
+    hints = {}
+    additional = []
+    for account, config in account_configs.items():
+        try:
+            config_hash = sha256_bytes(canonical_account_run_config_bytes(config))
+        except AccountRunConfigError:
+            continue
+        try:
+            context = load_prepared_portfolio_context(
+                manifest_path=(base.resolve() / "output_runs" / run_id / "accounts" / account
+                               / "state" / "prepared_portfolio_context.v1.json"),
+                expected_base=base, expected_run_id=run_id, expected_account=account,
+                expected_account_config_sha256=config_hash,
+            )
+            # Frozen receipts may carry an earlier cash evaluation clock. Check
+            # the stock snapshot against the actual warmup time instead.
+            if context and not portfolio_position_snapshot_errors(
+                context, account=account, market=markets[0], now_utc=datetime.now(timezone.utc),
+            ):
+                hints[account] = context
+                continue
+        except (AccountRunConfigError, PreparedPortfolioContextError, OSError, ValueError, TypeError):
+            pass
+
+        # No historical holding or strike becomes a formal input. Only append
+        # currently configured call-only symbols after the normal warmup plan.
+        demand = _previous_call_demand(base, run_id, account, config_hash, markets[0])
+        if not demand:
+            continue
+        profiles = resolve_templates_config(config)
+        from src.application.symbol_mutations import normalize_symbol_read
+
+        for raw in resolve_watchlist_config(config):
+            if (
+                not isinstance(raw, dict)
+                or normalize_symbol_read(raw.get("symbol"), config=config) not in demand
+            ):
+                continue
+            item = resolve_watchlist_item_runtime_config(
+                item=raw, profiles=profiles, apply_profiles_fn=apply_profiles,
+            )
+            if item["sell_call"].get("enabled") and not _has_any_market_demand({**item, "sell_call": {}}):
+                additional.append(item)
+    return hints, additional
 
 
 def _warm_required_data_chain_cache_inprocess(
@@ -1659,6 +1795,7 @@ def _warm_required_data_chain_cache_inprocess(
         publish_progress()
         return summary
 
+    planning_resources = ExitStack()
     try:
         account_configs = {
             account: build_account_runtime_config(
@@ -1670,28 +1807,42 @@ def _warm_required_data_chain_cache_inprocess(
             )
             for account in account_ids
         }
+        holdings, additional = _warmup_hints(base, account_configs, markets_to_run)
+        call_only = []
         union_cfg = build_cross_account_prefetch_config(
             base_config=base_cfg,
             account_configs=account_configs,
-            prepared_portfolio_contexts={},
+            prepared_portfolio_contexts=holdings, warmup_call_only=call_only,
         )
         market_data_provider = resolve_market_data_provider(union_cfg).name
         profiles = resolve_templates_config(union_cfg)
-        symbol_plan = build_prefetch_symbol_plan(
+        warmup_symbols = build_prefetch_symbol_plan(
             [
                 apply_profiles(item, profiles)
                 for item in resolve_watchlist_config(union_cfg)
                 if isinstance(item, dict) and item.get("symbol")
-            ]
-        )
+            ] + additional
+        ).symbol_cfgs
         opend_fetch_cfg = _resolve_opend_fetch_cfg(union_cfg)
         flat_opend_cfg = _flat_opend_fetch_config(opend_fetch_cfg)
+        if (call_only and market_data_provider == "opend" and len(markets_to_run) == 1
+                and not holdings and not additional
+                and not (base / "output_shared/state/last_run_dir.txt").exists(follow_symlinks=False)):
+            from src.application.symbol_mutations import normalize_symbol_read
+
+            warmup_symbols += _first_run_call_overflow(
+                call_only,
+                planned={normalize_symbol_read(item["symbol"], config=union_cfg) for item in warmup_symbols},
+                window=int(flat_opend_cfg["option_chain_max_calls"]),
+                config=union_cfg,
+            )
         expiration_discovery_cache: dict[tuple[Any, ...], Any] = {}
         spot_observation_cache: dict[tuple[Any, ...], Any] = {}
         shared_required = Path(base) / "output_shared" / "required_data"
         planning_identities, identity_failed = _prefill_spot_observation_cache(
+            pooled_opener=_planning_gateway_opener(planning_resources, market_data_provider),
             market_data_provider=market_data_provider,
-            symbol_cfgs=symbol_plan.symbol_cfgs,
+            symbol_cfgs=warmup_symbols,
             base=base,
             opend_fetch_cfg=opend_fetch_cfg,
             snapshot_batch_size=resolve_opend_batch_config(
@@ -1711,7 +1862,7 @@ def _warm_required_data_chain_cache_inprocess(
             publish_progress()
             return summary
         tasks: list[tuple[str, Any, Any, str]] = []
-        for symbol_cfg in symbol_plan.symbol_cfgs:
+        for symbol_cfg in warmup_symbols:
             if time.monotonic() >= stop_monotonic:
                 summary["status"] = "deadline_reached"
                 add_reason("worker_deadline_reached")
@@ -1776,6 +1927,8 @@ def _warm_required_data_chain_cache_inprocess(
         summary["status"] = "degraded"
         publish_progress()
         return summary
+    finally:
+        planning_resources.close()
 
     planned_symbols = {symbol for symbol, _request, _identity, _expiration in tasks}
     remaining_by_symbol = Counter(task[0] for task in tasks)
@@ -1788,7 +1941,10 @@ def _warm_required_data_chain_cache_inprocess(
 
     gateway_pool = ThreadLocalFutuGatewayPool()
     try:
-        for index, (symbol, request, identity, expiration) in enumerate(tasks):
+        index = 0
+        while index < len(tasks):
+            symbol, request, identity, expiration = tasks[index]
+            expirations = [expiration]
             remaining = stop_monotonic - time.monotonic()
             if remaining <= 0:
                 summary["deadline_skipped_shards"] = len(tasks) - index
@@ -1805,13 +1961,20 @@ def _warm_required_data_chain_cache_inprocess(
                     deadline=stop_monotonic,
                     cancelled=cancelled,
                 )
+                # Publish progress after each native date window, before the next deadline check.
+                if isinstance(gateway, futu_gateway.FutuGateway):
+                    end = index + 1
+                    while (end < len(tasks) and tasks[end][1] is request
+                           and within_option_chain_window(expiration, tasks[end][3])):
+                        expirations.append(tasks[end][3])
+                        end += 1
                 result = fetch_option_chains(
                     market_data_provider=market_data_provider,
                     gateway=gateway,
                     request=OptionChainFetchRequest(
                         symbol=request.symbol,
                         underlier_code=identity.futu_code,
-                        expirations=[expiration],
+                        expirations=expirations,
                         host=request.host,
                         port=request.port,
                         # The broad day shard is reusable by both merged and
@@ -1837,30 +2000,33 @@ def _warm_required_data_chain_cache_inprocess(
                     0,
                     int(float(result.rate_gate_wait_sec) * 1000),
                 )
-                shard_status = str(result.expiration_statuses.get(expiration) or "")
-                if shard_status == "cache":
-                    summary["cache_hit_shards"] += 1
-                elif shard_status == "fetched":
-                    summary["fetched_shards"] += 1
-                else:
-                    summary["failed_shards"] += 1
-                    add_reason(
-                        "chain_stale_cache"
-                        if shard_status == "stale_cache"
-                        else "chain_empty"
-                        if shard_status == "empty"
-                        else f"chain_{str(result.error_code or 'failed').strip().lower()}"
-                    )
+                for expiration in expirations:
+                    shard_status = str(result.expiration_statuses.get(expiration) or "")
+                    if shard_status == "cache":
+                        summary["cache_hit_shards"] += 1
+                    elif shard_status == "fetched":
+                        summary["fetched_shards"] += 1
+                    else:
+                        summary["failed_shards"] += 1
+                        add_reason(
+                            "chain_stale_cache"
+                            if shard_status == "stale_cache"
+                            else "chain_empty"
+                            if shard_status == "empty"
+                            else f"chain_{str(result.error_code or 'failed').strip().lower()}"
+                        )
                 if result.opend_call_count:
                     if result.source_outcome in {"success_rows", "success_empty"}:
                         gateway_pool.mark_success()
                     elif result.errors:
                         gateway_pool.mark_failure(result.to_meta())
+                del result  # Release this chain before fetching the next symbol.
             except Exception as exc:
-                summary["failed_shards"] += 1
+                summary["failed_shards"] += len(expirations)
                 add_reason("chain_fetch_failed")
                 gateway_pool.mark_failure(exc)
-            remaining_by_symbol[symbol] -= 1
+            index += len(expirations)
+            remaining_by_symbol[symbol] -= len(expirations)
             if remaining_by_symbol[symbol] == 0:
                 completed_symbols.add(symbol)
                 summary["completed_symbols"] = len(completed_symbols)
@@ -1918,155 +2084,52 @@ def _warm_required_data_chain_cache_child(
             pass
 
 
-def warm_required_data_chain_cache(
-    *,
-    base: Path,
-    base_cfg: dict[str, Any],
-    cfg_path: Path,
-    accounts: list[str],
-    markets_to_run: list[str],
-    symbols_arg: str | None,
-    next_formal_target_utc: str,
-    worker_stop_at_utc: str,
-    lock_release_by_utc: str,
-    deadline: float | None = None,
+_ORIGINAL_WARM_INPROCESS = _warm_required_data_chain_cache_inprocess
+_ORIGINAL_WARM_CHILD = _warm_required_data_chain_cache_child
+
+
+def _build_prefetch_fetch_plans(
+    fetch_syms: list[dict[str, Any]], *, market_data_provider: str,
+    base: Path, shared_required: Path, opend_fetch_cfg: dict[str, Any],
+    snapshot_batch_size: int, deadline: float | None = None,
     cancelled: Callable[[], bool] | None = None,
-) -> dict[str, Any]:
-    check_fetch_control(deadline, cancelled)
-    started = time.monotonic()
-    summary = _opening_chain_warmup_summary(
-        next_formal_target_utc=next_formal_target_utc,
-        worker_stop_at_utc=worker_stop_at_utc,
-        lock_release_by_utc=lock_release_by_utc,
-    )
-    try:
-        stop_at = datetime.fromisoformat(worker_stop_at_utc.replace("Z", "+00:00"))
-    except (TypeError, ValueError):
-        stop_at = None
-    if stop_at is None or stop_at.tzinfo is None:
-        summary["status"] = "degraded"
-        summary["reason_codes"] = ["invalid_worker_deadline"]
-        return summary
-    wait_sec = max(0.0, (stop_at - datetime.now(timezone.utc)).total_seconds())
-    if deadline is not None:
-        wait_sec = min(wait_sec, max(0.0, deadline - started))
-    if wait_sec <= 0:
-        summary["status"] = "deadline_reached"
-        summary["reason_codes"] = ["worker_deadline_reached"]
-        return summary
-
-    ctx = multiprocessing.get_context("spawn")
-    recv_conn, send_conn = ctx.Pipe(duplex=False)
-    cancel_event = ctx.Event() if cancelled is not None else None
-    child_controls = {"deadline": min(started + wait_sec, deadline) if deadline is not None else started + wait_sec}
-    if cancel_event is not None:
-        child_controls["cancelled"] = cancel_event.is_set
-    process = ctx.Process(
-        target=_warm_required_data_chain_cache_child,
-        args=(
-            send_conn,
-            {
-                "base": Path(base),
-                "base_cfg": dict(base_cfg),
-                "cfg_path": Path(cfg_path),
-                "accounts": list(accounts),
-                "markets_to_run": list(markets_to_run),
-                "symbols_arg": symbols_arg,
-                "next_formal_target_utc": next_formal_target_utc,
-                "worker_stop_at_utc": worker_stop_at_utc,
-                "lock_release_by_utc": lock_release_by_utc,
-                **child_controls,
-            },
-        ),
-        daemon=True,
-    )
-    stop_monotonic = started + wait_sec
-    try:
-        process.start()
-    except Exception as exc:
-        recv_conn.close()
-        send_conn.close()
-        summary["status"] = "degraded"
-        summary["reason_codes"] = [f"child_start_{type(exc).__name__.lower()}"]
-        summary["duration_ms"] = max(0, int((time.monotonic() - started) * 1000))
-        return summary
-    send_conn.close()
-    final_received = False
-
-    def unfinished_shard_count() -> int:
-        return max(
-            0,
-            int(summary.get("planned_shards") or 0)
-            - int(summary.get("cache_hit_shards") or 0)
-            - int(summary.get("fetched_shards") or 0)
-            - int(summary.get("failed_shards") or 0)
-            - int(summary.get("deadline_skipped_shards") or 0),
+) -> dict[int, RequiredDataFetchPlanBundle]:
+    """Reuse the same planning connection for spot and expiration requests."""
+    expiration_discovery_cache: dict[tuple[Any, ...], Any] = {}
+    spot_observation_cache: dict[tuple[Any, ...], Any] = {}
+    with ExitStack() as planning_resources:
+        pooled_opener = _planning_gateway_opener(planning_resources, market_data_provider)
+        planning_identities, _identity_failed = _prefill_spot_observation_cache(
+            market_data_provider=market_data_provider,
+            symbol_cfgs=fetch_syms,
+            base=base,
+            opend_fetch_cfg=opend_fetch_cfg,
+            snapshot_batch_size=snapshot_batch_size,
+            pooled_opener=pooled_opener,
+            spot_observation_cache=spot_observation_cache,
+            deadline=deadline,
+            cancelled=cancelled,
         )
-
-    child_survived_kill = False
-    pipe_closed = False
-
-    def receive_summary() -> None:
-        nonlocal summary, final_received, pipe_closed
-        try:
-            envelope = recv_conn.recv()
-        except (EOFError, OSError):
-            pipe_closed = True
-            return
-        if isinstance(envelope, dict) and isinstance(envelope.get("summary"), dict):
-            summary = dict(envelope["summary"])
-            final_received = bool(envelope.get("final"))
-
-    was_cancelled = False
-    try:
-        while process.is_alive() and not final_received and not pipe_closed:
-            if cancelled is not None and cancelled():
-                was_cancelled = True
-                assert cancel_event is not None
-                cancel_event.set()
-                break
-            remaining = stop_monotonic - time.monotonic()
-            if remaining <= 0:
-                break
-            if recv_conn.poll(min(0.2, remaining)):
-                receive_summary()
-        while not final_received and not pipe_closed and recv_conn.poll():
-            receive_summary()
-    except OSError:
-        pipe_closed = True
-    finally:
-        # Final is sent after gateway cleanup and release of the prefetch lock.
-        # EOF can precede process exit; neither it nor lingering SDK threads is
-        # evidence that the worker exceeded its fetch deadline.
-        deadline_reached = (
-            not final_received
-            and not pipe_closed
-            and (was_cancelled or time.monotonic() >= stop_monotonic)
-        )
-        if final_received or pipe_closed or not process.is_alive():
-            process.join(timeout=0.2)
-        if process.is_alive():
-            process.terminate()
-            process.join(timeout=2.0)
-            if process.is_alive():
-                process.kill()
-                process.join(timeout=2.0)
-                child_survived_kill = process.is_alive()
-            summary["child_terminated"] = True
-        if not final_received:
-            summary["status"] = "deadline_reached" if deadline_reached else "degraded"
-            count_key = "deadline_skipped_shards" if deadline_reached else "failed_shards"
-            summary[count_key] += unfinished_shard_count()
-            reason = "worker_cancelled" if was_cancelled else ("worker_deadline_reached" if deadline_reached else "child_failed")
-            reasons = list(summary.get("reason_codes") or [])
-            if reason not in reasons:
-                reasons.append(reason)
-            summary["reason_codes"] = reasons[:8]
-        recv_conn.close()
-    if child_survived_kill:
-        raise RuntimeError("opening chain warm-up child survived kill")
-    summary["duration_ms"] = max(0, int((time.monotonic() - started) * 1000))
-    return summary
+        if _identity_failed:
+            raise RuntimeError(
+                "global required-data planning identity incomplete for: "
+                + ", ".join(sorted(_identity_failed))
+            )
+        return {
+            id(symbol_cfg): _build_prefetch_fetch_plan(
+                symbol_cfg,
+                market_data_provider=market_data_provider,
+                base=base,
+                shared_required=shared_required,
+                opend_fetch_cfg=opend_fetch_cfg,
+                expiration_discovery_cache=expiration_discovery_cache,
+                spot_observation_cache=spot_observation_cache,
+                planning_identities=planning_identities,
+                deadline=deadline,
+                cancelled=cancelled,
+            )
+            for symbol_cfg in fetch_syms
+        }
 
 
 def prefetch_required_data(
@@ -2087,11 +2150,11 @@ def prefetch_required_data(
     require_market_data_provider(cfg)
     with ExitStack() as lock_scope:
         # Acquisition includes private-file preparation; release is outside held work.
-        with prepared_context_phase("required_data_lock_wait", runlog=runlog):
+        with _lazy("prepared_context_phase")("required_data_lock_wait", runlog=runlog):
             lock_scope.enter_context(exclusive_private_file_lock(
                 Path(base) / "output_shared" / "state" / "required_data_prefetch.lock"
             ))
-        with prepared_context_phase("required_data_lock_held", runlog=runlog):
+        with _lazy("prepared_context_phase")("required_data_lock_held", runlog=runlog):
             return _prefetch_required_data_unlocked(
                 vpy=vpy,
                 base=base,
@@ -2135,13 +2198,13 @@ def _prefetch_required_data_unlocked(
     process_root = (repo_root or base).resolve()
     if deadline is not None or cancelled is not None:
         def controlled_runner(cmd, *, cwd, timeout=None, capture_output=False, text=False):
-            return run_command(
+            return _lazy("run_command")(
                 cmd, cwd=Path(cwd), timeout_sec=timeout, capture_output=capture_output, text=text,
-                deadline=deadline, cancelled=cancelled, env=tick_subprocess_env(deadline=deadline),
+                deadline=deadline, cancelled=cancelled, env=_lazy("tick_subprocess_env")(deadline=deadline),
             )
-        exec_service = ToolExecutionService(base=base, runner=controlled_runner)
+        exec_service = _lazy("ToolExecutionService")(base=base, runner=controlled_runner)
     else:
-        exec_service = ToolExecutionService(base=base)
+        exec_service = _lazy("ToolExecutionService")(base=base)
     opend_fetch_cfg = _resolve_opend_fetch_cfg(cfg)
     batch_cfg = resolve_opend_batch_config(cfg)
     execution_mode = _resolve_execution_mode(cfg)
@@ -2150,47 +2213,11 @@ def _prefetch_required_data_unlocked(
     option_chain_fetch_cfg = opend_fetch_cfg["option_chain"]
     snapshot_fetch_cfg = opend_fetch_cfg["market_snapshot"]
     expiration_fetch_cfg = opend_fetch_cfg["option_expiration"]
-    expiration_discovery_cache: dict[tuple[Any, ...], Any] = {}
-    spot_observation_cache: dict[tuple[Any, ...], Any] = {}
-    planning_identities, _identity_failed = _prefill_spot_observation_cache(
-        market_data_provider=market_data_provider,
-        symbol_cfgs=fetch_syms,
-        base=base,
-        opend_fetch_cfg=opend_fetch_cfg,
-        snapshot_batch_size=batch_cfg.market_snapshot,
-        spot_observation_cache=spot_observation_cache,
-        deadline=deadline,
-        cancelled=cancelled,
+    fetch_plan_cache = _build_prefetch_fetch_plans(
+        fetch_syms, market_data_provider=market_data_provider, base=base,
+        shared_required=shared_required, opend_fetch_cfg=opend_fetch_cfg,
+        snapshot_batch_size=batch_cfg.market_snapshot, deadline=deadline, cancelled=cancelled,
     )
-    if _identity_failed:
-        raise RuntimeError(
-            "global required-data planning identity incomplete for: "
-            + ", ".join(sorted(_identity_failed))
-        )
-    with ExitStack() as planning_resources:
-        if market_data_provider == "opend":
-            expiration_pool = ThreadLocalFutuGatewayPool()
-            planning_resources.callback(expiration_pool.close_registered)
-
-            def open_expiration_gateway(**kwargs: Any) -> Any:
-                return provider_by_name(market_data_provider).get_pooled_quote_gateway(expiration_pool, **kwargs)
-
-            planning_resources.enter_context(_use_pooled_expiration_gateway(open_expiration_gateway))
-        fetch_plan_cache: dict[int, RequiredDataFetchPlanBundle] = {
-            id(symbol_cfg): _build_prefetch_fetch_plan(
-                symbol_cfg,
-                market_data_provider=market_data_provider,
-                base=base,
-                shared_required=shared_required,
-                opend_fetch_cfg=opend_fetch_cfg,
-                expiration_discovery_cache=expiration_discovery_cache,
-                spot_observation_cache=spot_observation_cache,
-                planning_identities=planning_identities,
-                deadline=deadline,
-                cancelled=cancelled,
-            )
-            for symbol_cfg in fetch_syms
-        }
     invalid_plan_symbols = [
         str(symbol_cfg.get("symbol") or "").strip()
         for symbol_cfg in fetch_syms
@@ -2222,7 +2249,7 @@ def _prefetch_required_data_unlocked(
     )
 
     earnings_scan_at_utc = scan_at_utc or datetime.now(timezone.utc)
-    earnings_calendar = prefetch_market_earnings_calendars(
+    earnings_calendar = _lazy("prefetch_market_earnings_calendars")(
         market_data_provider=market_data_provider,
         market_requests=_earnings_calendar_market_requests(
             symbol_cfgs=fetch_syms,
@@ -2359,7 +2386,7 @@ def _prefetch_required_data_unlocked(
             cmd.extend(['--trading-date', trading_date])
 
         payload = exec_service.execute(
-            ToolExecutionIntent(
+            _lazy("ToolExecutionIntent")(
                 tool_name='required_data_prefetch',
                 symbol=symbol,
                 source=src,
@@ -2373,7 +2400,7 @@ def _prefetch_required_data_unlocked(
             )
         )
         if bool(payload.get("ok")):
-            finalized = finalize_required_data_quote_candidate(
+            finalized = _lazy("finalize_required_data_quote_candidate")(
                 base=base,
                 producer_root=shared_required,
                 producer_run_id=producer_run_id,
@@ -2398,7 +2425,7 @@ def _prefetch_required_data_unlocked(
                     .as_posix()
                 )
         # Canonical adapter validation before entering next layer.
-        source_snapshot = adapt_opend_tool_payload(payload)
+        source_snapshot = _lazy("adapt_opend_tool_payload")(payload)
         payload["source_snapshot"] = source_snapshot
         try:
             state_repo.append_source_snapshot_event(base, source_snapshot)
@@ -2425,7 +2452,7 @@ def _prefetch_required_data_unlocked(
 
     configured_max_workers = _resolve_prefetch_max_workers(cfg)
     fail_budget_consecutive, fail_budget_total = _resolve_failure_budget(cfg)
-    rv_facts = _PrefetchRVFacts()
+    rv_facts = _lazy("_PrefetchRVFacts")()
     invocation_pool = ThreadLocalFutuGatewayPool() if execution_mode == "inprocess" else None
 
     def _dispatch(symbol_cfg: dict[str, Any]) -> dict[str, Any]:
@@ -2444,7 +2471,8 @@ def _prefetch_required_data_unlocked(
         if execution_mode == 'subprocess':
             return _fetch_one(symbol_cfg)
         pool_token = _PREFETCH_GATEWAYS.set(invocation_pool)
-        token = _PREFETCH_RV_FACTS.set(rv_facts)
+        rv_var = _lazy("_PREFETCH_RV_FACTS")
+        token = rv_var.set(rv_facts)
         try:
             return _fetch_one_inprocess(
                 symbol_cfg,
@@ -2460,10 +2488,10 @@ def _prefetch_required_data_unlocked(
                 cancelled=cancelled,
             )
         finally:
-            _PREFETCH_RV_FACTS.reset(token)
+            rv_var.reset(token)
             _PREFETCH_GATEWAYS.reset(pool_token)
 
-    wave_results: list[PrefetchCoordinatorResult] = []
+    wave_results: list[Any] = []
     rate_limit_cooldowns: list[dict[str, Any]] = []
     effective_max_workers = 0
     with ExitStack() as wave_resources:
@@ -2474,7 +2502,7 @@ def _prefetch_required_data_unlocked(
             check_fetch_control(deadline, cancelled)
             wave_workers = max(1, min(configured_max_workers, len(wave.symbol_cfgs)))
             effective_max_workers = max(effective_max_workers, wave_workers)
-            coordinator = PrefetchCoordinator(
+            coordinator = _lazy("PrefetchCoordinator")(
                 symbol_cfgs=wave.symbol_cfgs,
                 max_workers=wave_workers,
                 execution_mode=execution_mode,
@@ -2504,8 +2532,8 @@ def _prefetch_required_data_unlocked(
         fail_budget_consecutive=fail_budget_consecutive,
         fail_budget_total=fail_budget_total,
     )
-    fetch_metrics = summarize_prefetch_fetch_metrics(coordinator_result.audit_items)
-    run_fetch_summary = summarize_required_data_prefetch_run(
+    fetch_metrics = _lazy("summarize_prefetch_fetch_metrics")(coordinator_result.audit_items)
+    run_fetch_summary = _lazy("summarize_required_data_prefetch_run")(
         symbols_total=len(symbols),
         unique_symbols_total=len(fetch_syms),
         to_fetch=len(fetch_syms),
@@ -2552,7 +2580,7 @@ def _prefetch_required_data_unlocked(
         'results': coordinator_result.results,
         'symbols': coordinator_result.symbol_items,
         'audit': coordinator_result.audit_items,
-        'quote_receipts': find_fresh_required_data_quote_receipts(
+        'quote_receipts': _lazy("find_fresh_required_data_quote_receipts")(
             producer_root=shared_required,
             symbols=symbols,
             expected_source=market_data_provider,

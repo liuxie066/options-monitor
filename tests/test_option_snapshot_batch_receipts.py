@@ -96,6 +96,22 @@ def _fetch(tmp_path, gateway, codes=("A", "B"), **kwargs):
     )
 
 
+def test_scan_skips_raw_rows_but_preserves_primary_and_fallback_evidence(tmp_path, clock, monkeypatch):
+    responses = [(1, [{**_rows("A")[0], "extra": 42}]), (2, _rows("B"))]
+    full = _fetch(tmp_path, Gateway(clock, responses), batch=2, fallback=1)
+    assert full.provider_responses[0]["rows"][0]["extra"] == 42
+    assert len(full.provider_responses) == 2
+    clock.seconds = 0
+    monkeypatch.setattr(snapshots, "_capture_snapshot_provider_response",
+                        lambda *args: pytest.fail("unnecessary raw row conversion"))
+    compact = _fetch(tmp_path, Gateway(clock, responses), batch=2, fallback=1,
+                     capture_provider_responses=False)
+    assert compact.provider_responses == ()
+    assert compact.snap_map == full.snap_map
+    assert compact.batch_receipts == full.batch_receipts
+    assert compact.complete and compact.fallback_filled == 1
+
+
 @pytest.mark.parametrize("batch", [1, 2, 3])
 def test_batch_receipts_are_shared_only_by_returned_batch(monkeypatch, tmp_path, clock, batch):
     codes = ["A", "B", "C"]

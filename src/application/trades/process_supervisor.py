@@ -2,8 +2,15 @@ from __future__ import annotations
 
 import multiprocessing
 import os
+from pathlib import Path
+import signal
+import subprocess
 import sys
 from collections.abc import Sequence
+
+
+_REPO_ROOT = str(Path(__file__).resolve().parents[3])
+_ORIGINAL_MP_GET_CONTEXT = multiprocessing.get_context
 
 
 def _coerce_exit_code(value: object) -> int:
@@ -42,6 +49,9 @@ def _trade_intake_child(argv: Sequence[str]) -> None:
     hard_exit(code)
 
 
+_ORIGINAL_CHILD = _trade_intake_child
+
+
 def _parent_exit_code(child_exit_code: int | None) -> int:
     if child_exit_code is None:
         return 1
@@ -50,8 +60,85 @@ def _parent_exit_code(child_exit_code: int | None) -> int:
     return _coerce_exit_code(child_exit_code)
 
 
+def _child_command(argv: Sequence[str]) -> list[str]:
+    flags = ["-BS"] if sys.flags.no_site else ["-B"]
+    return [
+        sys.executable,
+        *flags,
+        "-m",
+        "src.application.trades.process_supervisor",
+        "--child",
+        *list(argv),
+    ]
+
+
+def _subprocess_env() -> dict[str, str]:
+    env = dict(os.environ)
+    existing = env.get("PYTHONPATH") or ""
+    entries = [part for part in existing.split(os.pathsep) if part]
+    if _REPO_ROOT not in entries:
+        env["PYTHONPATH"] = os.pathsep.join([_REPO_ROOT, *entries]) if entries else _REPO_ROOT
+    return env
+
+
+class _SupervisorSignalStop(BaseException):
+    """Raised from SIGTERM handler to trigger bounded child shutdown."""
+
+
+def _run_subprocess_trade_intake(argv: Sequence[str]) -> int:
+    child: subprocess.Popen[bytes] | None = None
+    previous_sigterm = None
+    installed_sigterm = False
+
+    def _stop_child() -> None:
+        if child is not None and child.poll() is None:
+            child.terminate()
+            try:
+                child.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                child.kill()
+                child.wait()
+
+    def _handle_sigterm(_signum: int, _frame: object) -> None:
+        raise _SupervisorSignalStop()
+
+    try:
+        previous_sigterm = signal.signal(signal.SIGTERM, _handle_sigterm)
+        installed_sigterm = True
+    except ValueError:
+        # Not on the main thread.
+        pass
+
+    try:
+        child = subprocess.Popen(_child_command(argv), env=_subprocess_env())
+        while True:
+            try:
+                child.wait()
+                break
+            except KeyboardInterrupt:
+                _stop_child()
+                return 0
+            except _SupervisorSignalStop:
+                _stop_child()
+                break
+    except _SupervisorSignalStop:
+        _stop_child()
+        return _parent_exit_code(-signal.SIGTERM)
+    finally:
+        if installed_sigterm:
+            signal.signal(signal.SIGTERM, previous_sigterm)
+        if child is not None and child.poll() is None:
+            _stop_child()
+    return _parent_exit_code(child.returncode if child is not None else None)
+
+
 def run_trade_intake_process(argv: Sequence[str]) -> int:
     """Run trade intake in a disposable child and propagate its exit status."""
+    if (
+        multiprocessing.get_context is _ORIGINAL_MP_GET_CONTEXT
+        and _trade_intake_child is _ORIGINAL_CHILD
+    ):
+        return _run_subprocess_trade_intake(argv)
     context = multiprocessing.get_context("spawn")
     child = context.Process(
         target=_trade_intake_child,
@@ -70,3 +157,9 @@ def run_trade_intake_process(argv: Sequence[str]) -> int:
             child.join()
         return 0
     return _parent_exit_code(child.exitcode)
+
+
+if __name__ == "__main__":
+    if sys.argv[1:2] == ["--child"]:
+        _trade_intake_child(sys.argv[2:])
+    raise SystemExit("usage: process_supervisor --child [argv...]")

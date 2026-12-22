@@ -19,21 +19,9 @@ from typing import Mapping
 from src.application.runtime_paths import resolve_runtime_root
 from src.application.account_config import accounts_from_config, build_account_portfolio_source_plan, resolve_account_broker
 from src.application.config_loader import resolve_data_config_path
-from src.application.positions.context_builder import (
-    STRATEGY_FAMILY_SOURCE,
-    build_context as build_option_positions_context,
-    build_shared_context as build_shared_option_positions_context,
-    validate_option_positions_context_account,
-)
 from src.application.futu_portfolio_context import fetch_futu_portfolio_context
 from src.application.portfolio_assignment_scenario import prepare_position_sizing_evidence
 from src.infrastructure.io_utils import atomic_write_json, is_fresh, load_cached_json
-from src.application.ledger.api import (
-    decision_state_snapshot,
-    list_position_lot_snapshots,
-    position_lot_risk_view,
-    open_position_ledger,
-)
 from domain.domain.portfolio_scope import portfolio_scope_id
 from domain.domain.decision_state_fingerprint import canonical_sha256
 from src.application.portfolio_context_service import (
@@ -57,7 +45,6 @@ from src.infrastructure.exchange_rates import (
     project_exchange_rate_snapshot,
 )
 from domain.services import adapt_holdings_context, adapt_option_positions_context
-from src.application.positions.context_builder import slice_shared_context_for_account as slice_shared_option_context_for_account
 from domain.storage.repositories import state_repo
 
 
@@ -68,7 +55,31 @@ def _persist_source_snapshot(base: Path, snapshot: dict) -> None:
         pass
 
 
+# Direct context reads need the query and projection stack. Prepared scans
+# only validate already bound inputs and never enter these adapters.
+def open_position_ledger(path):
+    from src.application.ledger.api import open_position_ledger as open_ledger
+    return open_ledger(path)
+
+
+def decision_state_snapshot(*args, **kwargs):
+    from src.application.ledger.api import decision_state_snapshot as snapshot
+    return snapshot(*args, **kwargs)
+
+
+def build_option_positions_context(*args, **kwargs):
+    from src.application.positions.context_builder import build_context
+    return build_context(*args, **kwargs)
+
+
+def build_shared_option_positions_context(*args, **kwargs):
+    from src.application.positions.context_builder import build_shared_context
+    return build_shared_context(*args, **kwargs)
+
+
 def _load_option_position_records(data_config: str) -> tuple[object, list[dict]]:
+    from src.application.ledger.api import list_position_lot_snapshots
+
     repo = open_position_ledger(Path(data_config))
     return repo, list(list_position_lot_snapshots(repo))
 
@@ -79,6 +90,8 @@ def _decision_snapshots_for_records(
     *,
     accounts: tuple[str, ...] = (),
 ) -> dict[str, dict]:
+    from src.application.ledger.api import position_lot_risk_view
+
     accounts = sorted(
         {str(account).strip().lower() for account in accounts if str(account).strip()} | {
             account
@@ -173,6 +186,12 @@ def load_option_positions_context(
 
     Returns (context, refreshed).
     """
+    from src.application.positions.context_builder import (
+        STRATEGY_FAMILY_SOURCE,
+        slice_shared_context_for_account as slice_shared_option_context_for_account,
+        validate_option_positions_context_account,
+    )
+
     try:
         requested_accounts = (account,) if account else tuple(accounts_from_config(runtime_config, fallback=()))
         if not requested_accounts:

@@ -8,7 +8,6 @@ from src.application.agent_tool_contracts import AgentToolError, build_response
 from src.application.bot.control.contracts import BotInboundRequest, ControlCommand
 from src.application.bot.control.operation_lifecycle import build_previewed_operation_response
 from src.application.bot.control.operation_policy import enforce_trade_write_allowed
-from src.application.bot.control.renderer import render_attribution_preview
 from src.application.bot.control.operation_signature import hash_operation_payload, verify_operation_signature
 from src.application.bot.control.operation_store import InboundOperationStore, operation_is_expired
 from src.application.ledger.api import (ledger_resource_identity, open_wheel_activation_repository,
@@ -21,7 +20,6 @@ from src.application.config_defaults import cash_snapshot_ttl_sec
 from src.application.wheel.config import resolve_wheel_config
 from src.application.wheel.capacity import observe_trade_attribution_capacity
 from domain.domain.decision_state_fingerprint import canonical_sha256
-from src.application.bot.control.command_parser import validate_attribution_batch
 from domain.domain.wheel_call_allocation import parse_wheel_call_allocations
 
 
@@ -46,6 +44,8 @@ def _response(operation_id: str, status: str, result: dict[str, Any]) -> dict[st
 
 def _render_complete_preview(operation: dict[str, Any], *, request: BotInboundRequest,
                              store: InboundOperationStore) -> str:
+    from src.application.bot.control.renderer import render_attribution_preview
+
     text = render_attribution_preview(operation)
     limit = int((request.reply_context or {}).get("max_reply_chars") or 0)
     if limit > 0 and len(text) > limit:
@@ -132,6 +132,9 @@ def handle_attribution_operation(intent: ControlCommand, request: BotInboundRequ
         batch = "members" in args or "conflict_event_ids" in args
         try:
             if batch:
+                # Listener recovery never parses commands or loads the bot capability catalog.
+                from src.application.bot.control.command_parser import validate_attribution_batch
+
                 validate_attribution_batch({key: value for key, value in args.items() if key != "account"})
                 members = args["members"]
             else:

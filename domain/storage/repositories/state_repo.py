@@ -6,14 +6,14 @@ import stat
 from datetime import datetime, timezone
 from hashlib import sha256
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator, TextIO
 
 from domain.storage import paths
 from domain.storage.no_follow import atomic_replace_bytes, safe_component
 from domain.storage.json_io import append_private_text
 from domain.storage.json_io import private_json_file_lock, rotating_private_jsonl_lock
 from domain.storage.json_io import atomic_write_private_json as write_json
-from domain.storage.json_io import atomic_write_private_text
+from domain.storage.json_io import atomic_write_private_text, atomic_write_private_text_chunks
 from domain.storage.json_io import read_json
 from domain.storage.repositories import run_repo
 from domain.domain.intermediate_objects import SnapshotDTO
@@ -62,6 +62,40 @@ def write_tick_metrics(base: Path, run_id: str, payload: dict[str, Any]) -> dict
     return {"shared": p_shared, "run": p_run}
 
 
+_HISTORY_CHUNK = 128 * 1024
+
+
+def _extended_history(handle: TextIO, payload: dict[str, Any]) -> Iterator[str]:
+    """Validate and copy batches of existing rows before appending one new row."""
+    # The private JSON writer uses indent=2. Treat the separator only as a
+    # hint: a batch must itself decode as a complete array before we emit it.
+    # Unusually formatted files or large rows can require a larger read.
+    pending = ""
+    prefix = ""
+    while chunk := handle.read(max(_HISTORY_CHUNK, len(pending))):
+        pending += chunk
+        split = max(pending.rfind(",\n  {"), pending.rfind(",{"))
+        if split < 0:
+            continue
+        try:
+            rows = json.loads(prefix + pending[:split] + "]")
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(rows, list) or not rows:
+            raise OSError("corrupt history")
+        del rows
+        yield pending[:split + 1]
+        pending = pending[split + 1:]
+        prefix = "["
+    rows = json.loads(prefix + pending)
+    if not isinstance(rows, list):
+        raise OSError("history root is not a list")
+    yield pending.rstrip(" \t\n\r")[:-1].rstrip(" \t\n\r")
+    if rows:
+        yield ","
+    yield json.dumps([payload], ensure_ascii=False, indent=2)[1:] + "\n"
+
+
 def append_tick_metrics_history(base: Path, run_id: str, payload: dict[str, Any]) -> dict[str, Path]:
     def _append(path: Path) -> None:
         with private_json_file_lock(path):
@@ -78,6 +112,9 @@ def append_tick_metrics_history(base: Path, run_id: str, payload: dict[str, Any]
                     if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
                         raise OSError("history is not a private regular file")
                     try:
+                        if info.st_size > _HISTORY_CHUNK:
+                            atomic_write_private_text_chunks(path, _extended_history(handle, payload))
+                            return
                         current = json.load(handle)
                     except (UnicodeError, json.JSONDecodeError):
                         raise OSError("corrupt history") from None

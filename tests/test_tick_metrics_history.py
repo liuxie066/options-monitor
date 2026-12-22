@@ -49,10 +49,52 @@ def test_missing_duplicate_and_private_modes(tmp_path):
         assert Path(f"{path}.lock").stat().st_mode & 0o777 == 0o600
 
 
+@pytest.mark.parametrize("indent", [None, 2])
+def test_large_history_streams_nested_rows_and_preserves_order(tmp_path, monkeypatch, indent):
+    path = _path(tmp_path)
+    rows = [{"number": i, "values": [{"text": "行情,{"}, {"empty": []}]} for i in range(60)]
+    rows[29]["long"] = "港股" * 500
+    content = json.dumps(rows, indent=indent, ensure_ascii=False, separators=(",", ": ")).encode()
+    _seed(path, content)
+    monkeypatch.setattr(state_repo, "_HISTORY_CHUNK", 256)
+    original = state_repo.atomic_write_private_text_chunks
+    chunks = []
+
+    def write(target, parts):
+        def observe():
+            for part in parts:
+                chunks.append(len(part))
+                yield part
+        original(target, observe())
+
+    monkeypatch.setattr(state_repo, "atomic_write_private_text_chunks", write)
+    new = {"number": 60, "note": "换行\n"}
+    state_repo.append_tick_metrics_history(tmp_path, "run", new)
+    assert len(chunks) > 4
+    assert json.loads(path.read_text()) == [*rows, new]
+    if indent == 2:
+        assert path.read_text() == json.dumps([*rows, new], indent=2, ensure_ascii=False) + "\n"
+    assert path.stat().st_mode & 0o777 == 0o600
+
+
+@pytest.mark.parametrize("tail", [b",]", b"\xff]", b',{"broken":}]', b"][]", b""])
+def test_late_corruption_does_not_publish_partial_history(tmp_path, monkeypatch, tail):
+    path = _path(tmp_path)
+    content = json.dumps([{"n": i} for i in range(200)], indent=2).encode()[:-1] + tail
+    _seed(path, content)
+    monkeypatch.setattr(state_repo, "_HISTORY_CHUNK", 128)
+    with pytest.raises(OSError, match="shared: corrupt history"):
+        state_repo.append_tick_metrics_history(tmp_path, "run", {"new": True})
+    assert path.read_bytes() == content
+    assert not list(path.parent.glob(".*.tmp"))
+    assert json.loads(_path(tmp_path, "run").read_text()) == [{"new": True}]
+
+
 @pytest.mark.parametrize("processes", [False, True], ids=["threads", "spawned-processes"])
 def test_overlapping_writers_wait_for_stable_lock_and_preserve_all_rows(tmp_path, processes):
     shared = _path(tmp_path)
-    _seed(shared)
+    seed = [{"seed": i, "text": "x" * 256} for i in range(1000)]
+    _seed(shared, json.dumps(seed, indent=2).encode())
     context = multiprocessing.get_context("spawn")
     ready = [context.Event() if processes else threading.Event() for _ in range(2)]
     workers = []
@@ -76,7 +118,7 @@ def test_overlapping_writers_wait_for_stable_lock_and_preserve_all_rows(tmp_path
                 workers = [pool.submit(state_repo.append_tick_metrics_history, tmp_path, run, {"run": run})
                            for run in ("us", "hk")]
             assert all(event.wait(15) for event in ready)
-            assert json.loads(shared.read_text()) == [{"seed": True}]
+            assert json.loads(shared.read_text()) == seed
         for worker in workers:
             if processes:
                 worker.join(15)
@@ -84,8 +126,8 @@ def test_overlapping_writers_wait_for_stable_lock_and_preserve_all_rows(tmp_path
             else:
                 worker.result(timeout=15)
         rows = json.loads(shared.read_text())
-        assert rows[0] == {"seed": True}
-        assert sorted(row["run"] for row in rows[1:]) == ["hk", "us"]
+        assert rows[:len(seed)] == seed
+        assert sorted(row["run"] for row in rows[len(seed):]) == ["hk", "us"]
         for run in ("us", "hk"):
             assert json.loads(_path(tmp_path, "run", run).read_text()) == [{"run": run}]
     finally:
