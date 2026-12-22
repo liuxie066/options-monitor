@@ -736,8 +736,16 @@ def run_repair_phase(root, config, run, source, target, issue_plan, issue_status
                                    min(deadline, time.monotonic() + min(120, max(0, deadline - time.monotonic()) / 4)),
                                    **first_kwargs)
     result = repair.run_repairs(root, repair_config, run, deadline, invoke_agent, revalidate_issue=revalidate_issue)
-    last = repair.deliver_repairs(root, repair_config, run, deadline, authorized=authorized,
-                                  merge_approvals=approvals, exclude=list(dict.fromkeys([*early_exclude, *first["processed"]])))
+    if result.get("agent_unavailable"):
+        # Preserve the first batch and saved receipts without starting another delivery.
+        last = {name: [] for name in ("processed", "results", "prs", "merged", "closed", "manual_todo")}
+        result.setdefault("deferred", []).extend(
+            {"id": task, "reason": "agent_no_output in repair stage; post-repair delivery not attempted this run"}
+            for task in result.get("inventory", {}).get("ready", [])
+            if task not in {*early_exclude, *first["processed"]})
+    else:
+        last = repair.deliver_repairs(root, repair_config, run, deadline, authorized=authorized,
+                                      merge_approvals=approvals, exclude=list(dict.fromkeys([*early_exclude, *first["processed"]])))
     delivered = first["processed"] + last["processed"]
     result["delivery"] = first["results"] + last["results"]
     for name in ("prs", "merged", "closed"):
