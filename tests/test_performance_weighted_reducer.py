@@ -1364,3 +1364,336 @@ def test_scope_precedence_global_combo_counts_and_exception_ordering() -> None:
         reduce_option_performance(
             replace(closed_proj, allocations=[unknown_alloc]), period=period, basis="opening_cohort",
         )
+
+
+# Frozen public-entry characterization of the independent cash distribution.
+# These expected values are deliberately independent of reducer helpers.
+_CASH_PNL_DISCLAIMER = "以上为期权现金盈亏分布，不含指派后正股持有损益"
+_EMPTY_CASH_PNL_CURRENCY = {
+    "lot_count": 0,
+    "winning_lots": 0,
+    "losing_lots": 0,
+    "breakeven_lots": 0,
+    "winning_contracts": 0,
+    "losing_contracts": 0,
+    "breakeven_contracts": 0,
+    "excluded_open_contracts": 0,
+    "avg_win_per_contract": None,
+    "avg_loss_per_contract": None,
+    "payoff_ratio": None,
+    "expectancy_per_contract": None,
+    "max_single_loss": None,
+    "zero_losses_confirmed": False,
+    "disclaimer": _CASH_PNL_DISCLAIMER,
+    "status": MetricStatus.NOT_APPLICABLE,
+    "missing": (),
+}
+
+
+def _expected_cash_pnl(by_currency, *, status, missing=()):
+    return {
+        "by_currency": by_currency,
+        "disclaimer": _CASH_PNL_DISCLAIMER,
+        "status": status,
+        "missing": missing,
+    }
+
+
+@pytest.mark.parametrize("basis", [None, "opening_cohort", "terminated"])
+def test_cash_distribution_characterization_empty(basis):
+    result = reduce_option_performance(project_trade_events([]), period=_period(), basis=basis)
+    for side in ("sell", "buy"):
+        assert result.bundle[f"{side}_option_cash_distribution"] == _expected_cash_pnl(
+            {}, status=MetricStatus.NOT_APPLICABLE,
+        )
+
+
+@pytest.mark.parametrize("basis", [None, "opening_cohort", "terminated"])
+@pytest.mark.parametrize("position_side,metric_side", [("short", "sell"), ("long", "buy")])
+def test_cash_distribution_characterization_split_lots_contracts_and_order(basis, position_side, metric_side):
+    leg = _key(side=position_side)
+    close_type = "buy_to_close" if position_side == "short" else "sell_to_close"
+    # Cash by lot: +5 across 3 ended contracts, -8 across 3, -6 across 2,
+    # and 0 across 4. Both the winner and breakeven lot contain losing slices.
+    # The winning lot also has two residual contracts, which cannot enter means.
+    closes = (
+        ("z-win", 5, ((1, 8), (2, 1)), 0),
+        # Put the largest loss before/after the other loss in sorted lot order.
+        ("a-loss" if position_side == "short" else "z-loss", 3, ((1, 9), (2, 7)), 0),
+        ("m-loss", 2, ((2, 7),), 1),
+        ("b-even", 4, ((1, 8), (3, 4)), 0),
+    )
+    events = []
+    for lot_id, contracts, slices, fee in closes:
+        events.append(_event(
+            f"{lot_id}-open", "open", "2026-09-01T10:00:00", key=leg,
+            lot_id=lot_id, contracts=contracts, price=5, fee=fee, multiplier=1,
+        ))
+        for index, (quantity, short_price) in enumerate(slices):
+            price = short_price if position_side == "short" else 10 - short_price
+            events.append(_event(
+                f"{lot_id}-close-{index}", "close", f"2026-09-02T{9 + index:02}:00:00",
+                key=leg, target_lot_id=lot_id, contracts=quantity, price=price,
+                fee=fee, multiplier=1, close_type=close_type,
+            ))
+    events.extend([
+        _event("open-only", "open", "2026-09-01T10:00:00", key=leg,
+               lot_id="open-only", contracts=5, multiplier=1),
+        _event("hkd-open", "open", "2026-09-01T10:00:00", key=leg,
+               lot_id="hkd", contracts=2, currency="HKD", multiplier=1),
+        _event("hkd-close", "close", "2026-09-02T10:00:00", key=leg,
+               target_lot_id="hkd", contracts=2, currency="HKD", multiplier=1,
+               close_type=close_type),
+        _event("cny-open", "open", "2026-09-01T10:00:00", key=leg,
+               lot_id="cny", contracts=4, currency="CNY", multiplier=1),
+        _event("other-open", "open", "2026-09-01T10:00:00",
+               key=_key(side="long" if position_side == "short" else "short"),
+               lot_id="other", currency="USD", fee_basis=None),
+        _event("other-close", "close", "2026-09-02T10:00:00",
+               key=_key(side="long" if position_side == "short" else "short"),
+               target_lot_id="other", close_type="sell_to_close" if position_side == "short" else "buy_to_close"),
+    ])
+    projection = project_trade_events(events)
+    assert projection.diagnostics == []
+    result = reduce_option_performance(projection, period=_period(), basis=basis)
+    expected_currencies = {}
+    if basis != "terminated":
+        expected_currencies["CNY"] = {**_EMPTY_CASH_PNL_CURRENCY, "excluded_open_contracts": 4}
+    expected_currencies["HKD"] = {
+        **_EMPTY_CASH_PNL_CURRENCY,
+        "lot_count": 1, "breakeven_lots": 1, "breakeven_contracts": 2,
+        "expectancy_per_contract": Decimal("0.000000"),
+        "zero_losses_confirmed": True, "status": MetricStatus.OBSERVED,
+    }
+    expected_currencies["USD"] = {
+        **_EMPTY_CASH_PNL_CURRENCY,
+        "lot_count": 4, "winning_lots": 1, "losing_lots": 2, "breakeven_lots": 1,
+        "winning_contracts": 3, "losing_contracts": 5, "breakeven_contracts": 4,
+        "excluded_open_contracts": 0 if basis == "terminated" else 7,
+        "avg_win_per_contract": Decimal("1.666667"),
+        "avg_loss_per_contract": Decimal("2.800000"),
+        "payoff_ratio": Decimal("0.595238214286"),
+        "expectancy_per_contract": Decimal("-0.750000"),
+        "max_single_loss": Decimal("-8.000000"),
+        "status": MetricStatus.OBSERVED,
+    }
+    distribution = result.bundle[f"{metric_side}_option_cash_distribution"]
+    assert distribution == _expected_cash_pnl(expected_currencies, status=MetricStatus.OBSERVED)
+    assert list(distribution["by_currency"]) == list(expected_currencies)
+    other_side = "buy" if metric_side == "sell" else "sell"
+    assert result.bundle[f"{other_side}_option_cash_distribution"] == _expected_cash_pnl(
+        {"USD": {**_EMPTY_CASH_PNL_CURRENCY, "status": MetricStatus.PARTIAL, "missing": ("fee_missing",)}},
+        status=MetricStatus.PARTIAL, missing=("fee_missing",),
+    )
+    # Exercise actual projection/reduction ordering, including grouped consumers.
+    reordered = reduce_option_performance(
+        project_trade_events(list(reversed(events))), period=_period(), basis=basis,
+    )
+    assert reordered == result
+    currency_rows = {row["key"]: row for row in result.breakdowns["currencies"]}
+    for currency, expected in expected_currencies.items():
+        assert currency_rows[currency][f"{metric_side}_option_cash_distribution"] == _expected_cash_pnl(
+            {currency: expected}, status=expected["status"],
+        )
+
+
+@pytest.mark.parametrize("basis", ["opening_cohort", "terminated"])
+@pytest.mark.parametrize("include_complete_lot", [False, True], ids=["all-incomplete", "complete-sibling"])
+def test_cash_distribution_characterization_missing_evidence_excludes_whole_lot(basis, include_complete_lot):
+    leg = _key(side="long")
+    events = [
+        _event("split-open", "open", "2026-09-01T10:00:00", key=leg,
+               lot_id="split", contracts=2, price=1),
+        _event("split-good", "close", "2026-09-02T09:00:00", key=leg,
+               target_lot_id="split", price=4, close_type="sell_to_close"),
+        _event("split-missing", "close", "2026-09-02T10:00:00", key=leg,
+               target_lot_id="split", price=3, close_type="sell_to_close", fee_basis=None),
+        _event("estimated-open", "open", "2026-09-01T10:00:00", key=leg,
+               lot_id="estimated", fee=1, fee_basis="estimated"),
+        _event("estimated-close", "close", "2026-09-02T10:00:00", key=leg,
+               target_lot_id="estimated", price=2, close_type="sell_to_close", fee_basis="estimated"),
+        _event("exercise-open", "open", "2026-09-01T10:00:00", key=leg,
+               lot_id="exercise", currency="HKD"),
+        _event("exercise-close", "exercise", "2026-09-02T10:00:00", key=leg,
+               target_lot_id="exercise", price=0, currency="HKD", close_type="exercise", fee_basis=None),
+        # An unrelated open fee gap is excluded, and cannot poison the distribution.
+        _event("cny-open", "open", "2026-09-01T10:00:00", key=leg,
+               lot_id="cny", currency="CNY", contracts=3, fee_basis=None),
+    ]
+    if include_complete_lot:
+        events.extend([
+            _event("good-open", "open", "2026-09-01T10:00:00", key=leg, lot_id="good", contracts=2),
+            _event("good-close", "close", "2026-09-02T10:00:00", key=leg,
+                   target_lot_id="good", contracts=2, price=2, close_type="sell_to_close"),
+        ])
+    result = reduce_option_performance(project_trade_events(events), period=_period(), basis=basis)
+    assert [(fact.terminal_event_id, fact.option_net_cashflow, fact.cash_missing)
+            for fact in result.facts if fact.open_lot_id == "split"] == [
+        ("split-good", Decimal("300.000000"), ()),
+        ("split-missing", None, ("fee_missing",)),
+    ]
+    expected_currencies = {}
+    if basis == "opening_cohort":
+        expected_currencies["CNY"] = {**_EMPTY_CASH_PNL_CURRENCY, "excluded_open_contracts": 3}
+    expected_currencies.update({
+        "HKD": {**_EMPTY_CASH_PNL_CURRENCY, "status": MetricStatus.PARTIAL,
+                "missing": ("exercise_fee_missing",)},
+        "USD": {**_EMPTY_CASH_PNL_CURRENCY, "status": MetricStatus.PARTIAL,
+                "missing": ("fee_estimated", "fee_missing")},
+    })
+    if include_complete_lot:
+        expected_currencies["USD"].update({
+            "lot_count": 1, "winning_lots": 1, "winning_contracts": 2,
+            "avg_win_per_contract": Decimal("100.000000"),
+            "expectancy_per_contract": Decimal("100.000000"),
+        })
+    distribution = result.bundle["buy_option_cash_distribution"]
+    assert distribution == _expected_cash_pnl(
+        expected_currencies, status=MetricStatus.PARTIAL,
+        missing=("exercise_fee_missing", "fee_estimated", "fee_missing"),
+    )
+    assert list(distribution["by_currency"]) == list(expected_currencies)
+    assert result.bundle["sell_option_cash_distribution"] == _expected_cash_pnl(
+        {}, status=MetricStatus.NOT_APPLICABLE,
+    )
+
+
+@pytest.mark.parametrize("loss_contracts,avg_loss,payoff,expectancy", [
+    pytest.param(2, "0.000001", "2.000000000000", "0.000001", id="round-means-before-ratio"),
+    pytest.param(3, "0.000000", None, "0.000000", id="loss-mean-rounds-to-zero"),
+])
+def test_cash_distribution_characterization_decimal_rounding(loss_contracts, avg_loss, payoff, expectancy):
+    events = [
+        _event("win-open", "open", "2026-09-01T10:00:00", lot_id="win",
+               contracts=2, price=1, multiplier=1, fee=Decimal("0.000001")),
+        _event("win-close", "close", "2026-09-02T10:00:00", target_lot_id="win",
+               contracts=2, price=Decimal("0.999998"), multiplier=1, close_type="buy_to_close"),
+        _event("loss-open", "open", "2026-09-01T10:00:00", lot_id="loss",
+               contracts=loss_contracts, price=1, multiplier=1),
+        _event("loss-close", "close", "2026-09-02T10:00:00", target_lot_id="loss",
+               contracts=loss_contracts, price=1, multiplier=1, fee=Decimal("0.000001"),
+               close_type="buy_to_close"),
+    ]
+    result = reduce_option_performance(project_trade_events(events), period=_period(), basis="terminated")
+    assert result.bundle["sell_option_cash_distribution"] == _expected_cash_pnl({
+        "USD": {
+            **_EMPTY_CASH_PNL_CURRENCY,
+            "lot_count": 2, "winning_lots": 1, "losing_lots": 1,
+            "winning_contracts": 2, "losing_contracts": loss_contracts,
+            "avg_win_per_contract": Decimal("0.000002"),
+            "avg_loss_per_contract": Decimal(avg_loss),
+            "payoff_ratio": Decimal(payoff) if payoff is not None else None,
+            "expectancy_per_contract": Decimal(expectancy),
+            "max_single_loss": Decimal("-0.000001"),
+            "status": MetricStatus.OBSERVED,
+        },
+    }, status=MetricStatus.OBSERVED)
+
+
+@pytest.mark.parametrize("event_type,close_type,side,close_price,expected_cash,win", [
+    pytest.param("assignment", "assignment", "short", 0, "100.000000", False, id="assigned-short"),
+    pytest.param("expire_close", "expire_auto_close", "long", 0, "-100.000000", False, id="expired-long"),
+    pytest.param("exercise", "exercise", "long", 0, "-100.000000", None, id="exercised-long"),
+    pytest.param("close", "cause_pending", "short", 0, "100.000000", None, id="zero-pending"),
+])
+def test_cash_distribution_characterization_cash_sign_is_independent_of_win(
+    event_type, close_type, side, close_price, expected_cash, win,
+):
+    leg = _key(side=side)
+    result = reduce_option_performance(project_trade_events([
+        _event("open", "open", "2026-09-01T10:00:00", key=leg, lot_id="lot"),
+        _event("end", event_type, "2026-09-02T10:00:00", key=leg,
+               target_lot_id="lot", price=close_price, close_type=close_type),
+    ]), period=_period(), basis="terminated")
+    fact, = result.facts
+    assert fact.win is win
+    assert fact.option_net_cashflow == Decimal(expected_cash)
+    metric_side = "sell" if side == "short" else "buy"
+    expected = {**_EMPTY_CASH_PNL_CURRENCY, "lot_count": 1, "status": MetricStatus.OBSERVED}
+    if side == "short":
+        expected.update({
+            "winning_lots": 1, "winning_contracts": 1,
+            "avg_win_per_contract": Decimal("100.000000"),
+            "expectancy_per_contract": Decimal("100.000000"), "zero_losses_confirmed": True,
+        })
+    else:
+        expected.update({
+            "losing_lots": 1, "losing_contracts": 1,
+            "avg_loss_per_contract": Decimal("100.000000"),
+            "expectancy_per_contract": Decimal("-100.000000"),
+            "max_single_loss": Decimal("-100.000000"),
+        })
+    assert result.bundle[f"{metric_side}_option_cash_distribution"] == _expected_cash_pnl(
+        {"USD": expected}, status=MetricStatus.OBSERVED,
+    )
+
+
+def test_cash_distribution_characterization_nonterminated_evidence_is_excluded():
+    projection = project_trade_events([
+        _event("expired", "open", "2026-09-01T10:00:00", lot_id="expired",
+               key=_key(expiration="2026-09-01"), contracts=2, fee_basis=None),
+        _event("failed", "open", "2026-09-01T10:00:00", lot_id="failed", contracts=3),
+    ])
+    diagnostic = LedgerDiagnostic(
+        event_id="bad", severity="warning", code="economic_adjust_invalid", message="fixture",
+        account="lx", broker="futu", details={"target_lot_id": "failed"},
+    )
+    result = reduce_option_performance(
+        replace(projection, diagnostics=[diagnostic]), period=_period(), basis="terminated",
+    )
+    assert [(fact.state, fact.contracts) for fact in result.facts] == [
+        ("unresolved_after_expiry", 2), ("failed", 3),
+    ]
+    assert result.bundle["status"] == MetricStatus.PARTIAL
+    assert result.bundle["sell_option_cash_distribution"] == _expected_cash_pnl({
+        "USD": {**_EMPTY_CASH_PNL_CURRENCY, "excluded_open_contracts": 5},
+    }, status=MetricStatus.NOT_APPLICABLE)
+
+
+@pytest.mark.parametrize("basis", [None, "opening_cohort", "terminated"])
+def test_cash_distribution_characterization_only_selected_terminal_slices_enter_lot(basis):
+    projection = project_trade_events([
+        _event("carry", "open", "2026-08-20T10:00:00", lot_id="carry", contracts=3, price=2),
+        _event("aug", "close", "2026-08-31T10:00:00", target_lot_id="carry",
+               price=5, fee_basis=None, close_type="buy_to_close"),
+        _event("sep", "close", "2026-09-02T10:00:00", target_lot_id="carry",
+               price=1, close_type="buy_to_close"),
+    ])
+    result = reduce_option_performance(projection, period=_period(), basis=basis)
+    expected_currencies = {}
+    if basis == "terminated":
+        assert [(fact.terminal_event_id, fact.contracts) for fact in result.facts] == [("sep", 1)]
+        expected_currencies["USD"] = {
+            **_EMPTY_CASH_PNL_CURRENCY,
+            "lot_count": 1, "winning_lots": 1, "winning_contracts": 1,
+            "avg_win_per_contract": Decimal("100.000000"),
+            "expectancy_per_contract": Decimal("100.000000"),
+            "zero_losses_confirmed": True, "status": MetricStatus.OBSERVED,
+        }
+    else:
+        assert result.facts == ()
+    assert result.bundle["sell_option_cash_distribution"] == _expected_cash_pnl(
+        expected_currencies,
+        status=MetricStatus.OBSERVED if basis == "terminated" else MetricStatus.NOT_APPLICABLE,
+    )
+
+
+@pytest.mark.parametrize("overflow,message", [
+    (True, "allocation contracts exceed the opening lot"),
+    (False, "opening fee allocations do not conserve"),
+])
+def test_cash_distribution_characterization_invalid_allocations_fail_before_statistics(overflow, message):
+    projection = project_trade_events([
+        _event("open", "open", "2026-09-01T10:00:00", lot_id="lot", contracts=3, fee=1),
+        _event("end", "close", "2026-09-02T10:00:00", target_lot_id="lot", close_type="buy_to_close"),
+    ])
+    allocation, = projection.allocations
+    # Both errors are present in the overflow case; quantity validation wins.
+    invalid = replace(
+        allocation, contracts=4 if overflow else 1,
+        allocated_open_fee=replace(allocation.allocated_open_fee, amount=Decimal("2")),
+    )
+    with pytest.raises(PerformanceScopeError) as exc:
+        reduce_option_performance(replace(projection, allocations=[invalid]), period=_period(), basis="opening_cohort")
+    assert type(exc.value) is PerformanceScopeError
+    assert str(exc.value) == message
