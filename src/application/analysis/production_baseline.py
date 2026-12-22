@@ -19,6 +19,7 @@ from typing import Any
 from src.application.analysis.contracts import (
     ALLOWED_ACCOUNT_ALIASES,
     ALLOWED_MARKETS,
+    AnalysisExportError,
     SNAPSHOT_SCHEMA_VERSION,
     format_utc_iso,
     is_sha256_hex,
@@ -47,12 +48,33 @@ PRODUCTION_ENTRY_ENABLED_DEFAULT = True
 PINNED_CODEX_CLI_NAME = "codex"
 
 PINNED_CODEX_BASELINE_FLAGS: tuple[str, ...] = (
-    "--ephemeral",
-    "--ignore-user-config",
-    "-c",
+    '--ephemeral',
+    '--ignore-user-config',
+    '--json',
+    '-c',
+    'analytics.enabled=false',
+    '-c',
+    'check_for_update_on_startup=false',
+    '-c',
     'history.persistence="none"',
-    "-c",
-    "skills.bundled.enabled=false",
+    '-c',
+    'skills.bundled.enabled=false',
+    '-c',
+    'web_search="disabled"',
+    '-c',
+    'tools.web_search=false',
+    '-c',
+    'features.shell_tool=false',
+    '-c',
+    'features.shell_snapshot=false',
+    '-c',
+    'features.unified_exec=false',
+    '-c',
+    'features.multi_agent=false',
+    '-c',
+    'features.memories=false',
+    '-c',
+    'approval_policy="never"',
 )
 
 PRODUCTION_SANDBOX_UID = 999
@@ -386,9 +408,9 @@ ANALYSIS_RESULT_V1_SCHEMA: dict[str, Any] = {
             "additionalProperties": False,
             "required": ["fact_id", "value", "unit"],
             "properties": {
-                "fact_id": {"type": "string", "minLength": 1, "maxLength": 128},
+                "fact_id": {"type": "string", "minLength": 1, "maxLength": 128, "pattern": FACT_ID_RE.pattern},
                 "value": {"type": "number"},
-                "unit": {"type": "string", "minLength": 1, "maxLength": 32},
+                "unit": {"type": "string", "minLength": 1, "maxLength": 32, "pattern": UNIT_RE.pattern},
             },
         },
         "finding": {
@@ -424,27 +446,143 @@ ANALYSIS_RESULT_V1_SCHEMA: dict[str, Any] = {
 }
 
 
+_RESULT_ROOT_KEYS = frozenset(ANALYSIS_RESULT_V1_SCHEMA["required"])
+_RESULT_SCHEMA_KEYS = _RESULT_ROOT_KEYS | frozenset({
+    "account_alias", "market", "as_of", "fact_id", "value", "unit", "topic", "interpretation", "text",
+})
+_RESULT_SECTIONS = ("evidence_refs", "findings", "risks", "limitations")
+_RESULT_DIAG_STAGES = frozenset({
+    "bytes_range", "utf8", "json_decode", "schema_validation", "identity_check", "policy_check", "proxy_hash",
+})
+_RESULT_DIAG_SUB_CODES = frozenset({
+    "BYTES_OUT_OF_RANGE", "INVALID_UTF8", "EMPTY_TEXT", "JSON_DECODE_ERROR", "JSON_DUPLICATE_KEY",
+    "JSON_NON_FINITE", "NOT_OBJECT", "MISSING_KEYS", "EXTRA_KEYS", "NOT_STRING", "LENGTH_OUT_OF_RANGE",
+    "NOT_LIST", "LIST_TOO_LONG", "FINDING_EVIDENCE_EMPTY", "EVIDENCE_FACT_ID_NOT_STRING",
+    "EVIDENCE_FACT_ID_PATTERN_INVALID", "EVIDENCE_VALUE_NOT_NUMBER", "EVIDENCE_VALUE_NON_FINITE",
+    "EVIDENCE_UNIT_NOT_STRING", "EVIDENCE_UNIT_PATTERN_INVALID", "SCHEMA_VERSION_MISMATCH",
+    "RUN_ID_INVALID", "RUN_ID_MISMATCH", "KIND_INVALID", "KIND_MISMATCH", "SCOPE_FIELD_INVALID",
+    "SCOPE_AS_OF_INVALID", "SCOPE_AS_OF_NOT_NORMALIZED", "SCOPE_MISMATCH", "SNAPSHOT_SHA_INVALID",
+    "SNAPSHOT_SHA_MISMATCH", "EMPTY_FINDINGS_WITHOUT_LIMITATION", "FORBIDDEN_LITERAL", "PROXY_HASH_MISMATCH",
+})
+_RESULT_DIAG_CODES = frozenset({
+    "RESULT_BYTES_OUT_OF_RANGE", "RESULT_JSON_INVALID", "RESULT_SCHEMA_INVALID", "RESULT_SCHEMA_EXTRA_KEYS",
+    "RESULT_SCHEMA_MISSING_KEYS", "RESULT_SCHEMA_LENGTH_INVALID", "RESULT_SCHEMA_VERSION_MISMATCH",
+    "INVALID_TRIAL_RUN_ID", "RESULT_RUN_ID_MISMATCH", "RESULT_KIND_INVALID", "RESULT_KIND_MISMATCH",
+    "RESULT_SCOPE_INVALID", "RESULT_SCOPE_MISMATCH", "RESULT_SNAPSHOT_SHA_INVALID", "RESULT_SNAPSHOT_SHA_MISMATCH",
+    "EMPTY_FINDINGS_REQUIRES_LIMITATION", "EGRESS_FORBIDDEN_LITERAL", "ADAPTER_UNVERIFIED_PROXY_EXCHANGE",
+})
+_RESULT_DIAG_PATHS = frozenset(
+    {"result"} | {"result." + key for key in _RESULT_ROOT_KEYS}
+    | {"result.scope." + key for key in ("account_alias", "market", "as_of", "schema_version")}
+    | {"result.evidence_refs[]" + suffix for suffix in ("", ".fact_id", ".value", ".unit")}
+    | {"result." + section + "[]" + suffix
+       for section in ("findings", "risks", "limitations")
+       for suffix in (("", ".topic", ".interpretation", ".evidence_refs") if section == "findings"
+                      else ("", ".text", ".evidence_refs"))}
+    | {"result." + section + "[].evidence_refs[]" + suffix
+       for section in ("findings", "risks", "limitations") for suffix in ("", ".fact_id", ".value", ".unit")}
+)
+_RESULT_JSON_TYPES = frozenset({"object", "array", "string", "number", "bool", "null", "unparsed"})
+
+
+def _result_json_type(value: Any) -> str:
+    if value is None:
+        return "null"
+    if isinstance(value, bool):
+        return "bool"
+    if isinstance(value, Mapping):
+        return "object"
+    if isinstance(value, list):
+        return "array"
+    if isinstance(value, str):
+        return "string"
+    if isinstance(value, (int, float, Decimal)):
+        return "number"
+    return "unparsed"
+
+
+def _sanitize_result_diag(raw_diag: Any) -> dict[str, Any] | None:
+    """Copy only enumerated structure and nonnegative integer counts; never model text."""
+    if not isinstance(raw_diag, dict):
+        return None
+    safe: dict[str, Any] = {}
+    enums = {"parse_stage": _RESULT_DIAG_STAGES, "error_code": _RESULT_DIAG_CODES,
+             "sub_code": _RESULT_DIAG_SUB_CODES, "error_path": _RESULT_DIAG_PATHS,
+             "root_json_type": _RESULT_JSON_TYPES, "actual_type": _RESULT_JSON_TYPES}
+    for key, allowed in enums.items():
+        value = raw_diag.get(key)
+        if isinstance(value, str) and value in allowed:
+            safe[key] = value
+    for key in ("raw_result_bytes", "item_index", "ref_index", "extra_key_count", "object_extra_key_count", "actual_len"):
+        value = raw_diag.get(key)
+        if type(value) is int and value >= 0:
+            safe[key] = value
+    if type(raw_diag.get("has_markdown_fence")) is bool:
+        safe["has_markdown_fence"] = raw_diag["has_markdown_fence"]
+    for key, allowed in (("top_level_known_keys", _RESULT_ROOT_KEYS), ("missing_required_keys", _RESULT_ROOT_KEYS),
+                         ("object_missing_required_keys", _RESULT_SCHEMA_KEYS)):
+        value = raw_diag.get(key)
+        if isinstance(value, list):
+            safe[key] = sorted({v for v in value if isinstance(v, str) and v in allowed})
+    counts = raw_diag.get("section_counts")
+    if isinstance(counts, dict):
+        safe["section_counts"] = {key: counts[key] for key in _RESULT_SECTIONS
+                                  if type(counts.get(key)) is int and counts[key] >= 0}
+    return safe or None
+
+
+def _result_structure(payload: Any) -> dict[str, Any]:
+    diag: dict[str, Any] = {"root_json_type": _result_json_type(payload)}
+    if isinstance(payload, Mapping):
+        keys = set(payload)
+        diag.update(top_level_known_keys=sorted(keys & _RESULT_ROOT_KEYS),
+                    missing_required_keys=sorted(_RESULT_ROOT_KEYS - keys),
+                    extra_key_count=len(keys - _RESULT_ROOT_KEYS),
+                    section_counts={key: len(payload[key]) for key in _RESULT_SECTIONS
+                                    if isinstance(payload.get(key), list)})
+    return diag
+
+
+_RESULT_VALUE_UNSET = object()
+
+
+def _result_error(code: str, sub_code: str, path: str, value: Any = _RESULT_VALUE_UNSET,
+                  *, stage: str = "schema_validation", **counts: Any) -> ProductionAnalysisError:
+    indices = [int(index) for index in re.findall(r"\[(\d+)\]", path)]
+    diag = dict(parse_stage=stage, error_code=code, sub_code=sub_code,
+                error_path=re.sub(r"\[\d+\]", "[]", path), **counts)
+    if value is not _RESULT_VALUE_UNSET:
+        diag["actual_type"] = _result_json_type(value)
+    if isinstance(value, (str, list, Mapping)):
+        diag["actual_len"] = len(value)
+    if indices:
+        diag["item_index"] = indices[0]
+    if len(indices) > 1:
+        diag["ref_index"] = indices[1]
+    return ProductionAnalysisError(code, sub_code, details={"result_diag": _sanitize_result_diag(diag)})
+
+
 def _check_exact_keys(obj: Any, required: set[str], *, path: str) -> Mapping[str, Any]:
     if not isinstance(obj, Mapping):
-        raise ProductionAnalysisError("RESULT_SCHEMA_INVALID", f"{path} must be an object")
+        raise _result_error("RESULT_SCHEMA_INVALID", "NOT_OBJECT", path, obj)
     keys = set(obj.keys())
-    extra = sorted(keys - required)
-    missing = sorted(required - keys)
+    extra = keys - required
+    missing = required - keys
     if extra:
-        raise ProductionAnalysisError("RESULT_SCHEMA_EXTRA_KEYS", f"{path} has extra keys: {extra}")
+        # Root snapshot counts and nested object counts have distinct audit fields.
+        field = "extra_key_count" if path == "result" else "object_extra_key_count"
+        raise _result_error("RESULT_SCHEMA_EXTRA_KEYS", "EXTRA_KEYS", path, obj, **{field: len(extra)})
     if missing:
-        raise ProductionAnalysisError("RESULT_SCHEMA_MISSING_KEYS", f"{path} is missing keys: {missing}")
+        field = "missing_required_keys" if path == "result" else "object_missing_required_keys"
+        raise _result_error("RESULT_SCHEMA_MISSING_KEYS", "MISSING_KEYS", path, obj, **{field: sorted(missing)})
     return obj
 
 
 def _check_bounded_text(value: Any, *, min_len: int, max_len: int, path: str) -> str:
     if not isinstance(value, str):
-        raise ProductionAnalysisError("RESULT_SCHEMA_INVALID", f"{path} must be a string")
+        raise _result_error("RESULT_SCHEMA_INVALID", "NOT_STRING", path, value)
     if len(value.strip()) < min_len or len(value) > max_len:
-        raise ProductionAnalysisError(
-            "RESULT_SCHEMA_LENGTH_INVALID",
-            f"{path} length must be within {min_len}..{max_len}",
-        )
+        raise _result_error("RESULT_SCHEMA_LENGTH_INVALID", "LENGTH_OUT_OF_RANGE", path, value)
     return value
 
 
@@ -452,24 +590,26 @@ def _check_evidence_item(item: Any, *, path: str) -> None:
     obj = _check_exact_keys(item, {"fact_id", "value", "unit"}, path=path)
     fact_id = obj["fact_id"]
     if not isinstance(fact_id, str) or not FACT_ID_RE.fullmatch(fact_id):
-        raise ProductionAnalysisError("RESULT_SCHEMA_INVALID", f"{path}.fact_id is invalid")
+        raise _result_error("RESULT_SCHEMA_INVALID", "EVIDENCE_FACT_ID_PATTERN_INVALID"
+                            if isinstance(fact_id, str) else "EVIDENCE_FACT_ID_NOT_STRING", path + ".fact_id", fact_id)
     val = obj["value"]
     if isinstance(val, bool) or not isinstance(val, (int, float, Decimal)):
-        raise ProductionAnalysisError("RESULT_SCHEMA_INVALID", f"{path}.value must be a finite number")
+        raise _result_error("RESULT_SCHEMA_INVALID", "EVIDENCE_VALUE_NOT_NUMBER", path + ".value", val)
     if isinstance(val, float) and not math.isfinite(val):
-        raise ProductionAnalysisError("RESULT_SCHEMA_INVALID", f"{path}.value must be finite")
+        raise _result_error("RESULT_SCHEMA_INVALID", "EVIDENCE_VALUE_NON_FINITE", path + ".value", val)
     try:
         dec = Decimal(str(val))
     except InvalidOperation as exc:
-        raise ProductionAnalysisError("RESULT_SCHEMA_INVALID", f"{path}.value is not a valid decimal") from exc
+        raise _result_error("RESULT_SCHEMA_INVALID", "EVIDENCE_VALUE_NON_FINITE", path + ".value", val) from exc
     if not dec.is_finite():
-        raise ProductionAnalysisError("RESULT_SCHEMA_INVALID", f"{path}.value must be finite")
+        raise _result_error("RESULT_SCHEMA_INVALID", "EVIDENCE_VALUE_NON_FINITE", path + ".value", val)
     unit = obj["unit"]
     if not isinstance(unit, str) or not UNIT_RE.fullmatch(unit):
-        raise ProductionAnalysisError("RESULT_SCHEMA_INVALID", f"{path}.unit is invalid")
+        raise _result_error("RESULT_SCHEMA_INVALID", "EVIDENCE_UNIT_PATTERN_INVALID"
+                            if isinstance(unit, str) else "EVIDENCE_UNIT_NOT_STRING", path + ".unit", unit)
 
 
-def validate_result_v1_payload(
+def _validate_result_v1_payload(
     payload: Any,
     *,
     expected_run_id: str | None = None,
@@ -496,55 +636,59 @@ def validate_result_v1_payload(
         path="result",
     )
     if root["schema_version"] != ANALYSIS_RESULT_SCHEMA_VERSION:
-        raise ProductionAnalysisError("RESULT_SCHEMA_VERSION_MISMATCH", "schema_version must be om.analysis.result.v1")
-    run_id = validate_trial_run_id(root["run_id"])
+        raise _result_error("RESULT_SCHEMA_VERSION_MISMATCH", "SCHEMA_VERSION_MISMATCH", "result.schema_version", root["schema_version"], stage="identity_check")
+    run_id = root["run_id"]
+    if not isinstance(run_id, str) or not RUN_ID_32HEX_RE.fullmatch(run_id):
+        raise _result_error("INVALID_TRIAL_RUN_ID", "RUN_ID_INVALID", "result.run_id", run_id, stage="identity_check")
     if expected_run_id is not None and run_id != expected_run_id:
-        raise ProductionAnalysisError("RESULT_RUN_ID_MISMATCH", f"run_id mismatch: {run_id!r} != {expected_run_id!r}")
+        raise _result_error("RESULT_RUN_ID_MISMATCH", "RUN_ID_MISMATCH", "result.run_id", run_id, stage="identity_check")
 
     kind = root["kind"]
-    if kind not in ALLOWED_RESULT_KINDS:
-        raise ProductionAnalysisError("RESULT_KIND_INVALID", f"Invalid kind: {kind!r}")
+    if not isinstance(kind, str) or kind not in ALLOWED_RESULT_KINDS:
+        raise _result_error("RESULT_KIND_INVALID", "KIND_INVALID", "result.kind", kind, stage="identity_check")
     if expected_kind is not None and kind != expected_kind:
-        raise ProductionAnalysisError("RESULT_KIND_MISMATCH", f"kind mismatch: {kind!r} != {expected_kind!r}")
+        raise _result_error("RESULT_KIND_MISMATCH", "KIND_MISMATCH", "result.kind", kind, stage="identity_check")
 
     scope = _check_exact_keys(
         root["scope"],
         {"account_alias", "market", "as_of", "schema_version"},
         path="result.scope",
     )
-    if scope["account_alias"] not in ALLOWED_ACCOUNT_ALIASES:
-        raise ProductionAnalysisError("RESULT_SCOPE_INVALID", "Invalid scope.account_alias")
-    if scope["market"] not in ALLOWED_MARKETS:
-        raise ProductionAnalysisError("RESULT_SCOPE_INVALID", "Invalid scope.market")
+    if not isinstance(scope["account_alias"], str) or scope["account_alias"] not in ALLOWED_ACCOUNT_ALIASES:
+        raise _result_error("RESULT_SCOPE_INVALID", "SCOPE_FIELD_INVALID", "result.scope.account_alias", scope["account_alias"], stage="identity_check")
+    if not isinstance(scope["market"], str) or scope["market"] not in ALLOWED_MARKETS:
+        raise _result_error("RESULT_SCOPE_INVALID", "SCOPE_FIELD_INVALID", "result.scope.market", scope["market"], stage="identity_check")
     if scope["schema_version"] != SNAPSHOT_SCHEMA_VERSION:
-        raise ProductionAnalysisError("RESULT_SCOPE_INVALID", "Invalid scope.schema_version")
+        raise _result_error("RESULT_SCOPE_INVALID", "SCOPE_FIELD_INVALID", "result.scope.schema_version", scope["schema_version"], stage="identity_check")
     try:
         normalized_as_of = format_utc_iso(parse_utc_timestamp(scope["as_of"], field_name="result.scope.as_of"))
     except Exception as exc:
-        raise ProductionAnalysisError("RESULT_SCOPE_INVALID", f"Invalid scope.as_of: {exc}") from exc
+        raise _result_error("RESULT_SCOPE_INVALID", "SCOPE_AS_OF_INVALID", "result.scope.as_of", scope["as_of"], stage="identity_check") from exc
     if scope["as_of"] != normalized_as_of:
-        raise ProductionAnalysisError("RESULT_SCOPE_INVALID", "scope.as_of must be normalized UTC ISO-8601")
+        raise _result_error("RESULT_SCOPE_INVALID", "SCOPE_AS_OF_NOT_NORMALIZED", "result.scope.as_of", scope["as_of"], stage="identity_check")
 
     if expected_scope is not None and dict(scope) != dict(expected_scope):
-        raise ProductionAnalysisError("RESULT_SCOPE_MISMATCH", "result.scope does not match expected task scope")
+        raise _result_error("RESULT_SCOPE_MISMATCH", "SCOPE_MISMATCH", "result.scope", scope, stage="identity_check")
 
     snap_sha = root["snapshot_sha256"]
     if not is_sha256_hex(snap_sha):
-        raise ProductionAnalysisError("RESULT_SNAPSHOT_SHA_INVALID", "snapshot_sha256 must be 64 lowercase hex chars")
+        raise _result_error("RESULT_SNAPSHOT_SHA_INVALID", "SNAPSHOT_SHA_INVALID", "result.snapshot_sha256", snap_sha, stage="identity_check")
     if expected_snapshot_sha256 is not None and snap_sha != expected_snapshot_sha256:
-        raise ProductionAnalysisError("RESULT_SNAPSHOT_SHA_MISMATCH", "snapshot_sha256 does not match task snapshot")
+        raise _result_error("RESULT_SNAPSHOT_SHA_MISMATCH", "SNAPSHOT_SHA_MISMATCH", "result.snapshot_sha256", snap_sha, stage="identity_check")
 
     _check_bounded_text(root["summary"], min_len=1, max_len=600, path="result.summary")
 
     ev_refs = root["evidence_refs"]
     if not isinstance(ev_refs, list) or len(ev_refs) > 12:
-        raise ProductionAnalysisError("RESULT_SCHEMA_INVALID", "result.evidence_refs must be a list of 0..12 items")
+        raise _result_error("RESULT_SCHEMA_INVALID", "NOT_LIST" if not isinstance(ev_refs, list)
+                                else "LIST_TOO_LONG", "result.evidence_refs", ev_refs)
     for idx, item in enumerate(ev_refs):
         _check_evidence_item(item, path=f"result.evidence_refs[{idx}]")
 
     findings = root["findings"]
     if not isinstance(findings, list) or len(findings) > 12:
-        raise ProductionAnalysisError("RESULT_SCHEMA_INVALID", "result.findings must be a list of 0..12 items")
+        raise _result_error("RESULT_SCHEMA_INVALID", "NOT_LIST" if not isinstance(findings, list)
+                                else "LIST_TOO_LONG", "result.findings", findings)
     for idx, f_item in enumerate(findings):
         f_obj = _check_exact_keys(f_item, {"topic", "interpretation", "evidence_refs"}, path=f"result.findings[{idx}]")
         _check_bounded_text(f_obj["topic"], min_len=1, max_len=80, path=f"result.findings[{idx}].topic")
@@ -556,37 +700,59 @@ def validate_result_v1_payload(
         )
         f_refs = f_obj["evidence_refs"]
         if not isinstance(f_refs, list) or not (1 <= len(f_refs) <= 10):
-            raise ProductionAnalysisError(
-                "RESULT_SCHEMA_INVALID",
-                f"result.findings[{idx}].evidence_refs must have 1..10 items",
-            )
+            raise _result_error("RESULT_SCHEMA_INVALID", "NOT_LIST" if not isinstance(f_refs, list)
+                                else "FINDING_EVIDENCE_EMPTY" if not f_refs else "LIST_TOO_LONG",
+                                f"result.findings[{idx}].evidence_refs", f_refs)
         for r_idx, r_item in enumerate(f_refs):
             _check_evidence_item(r_item, path=f"result.findings[{idx}].evidence_refs[{r_idx}]")
 
     for section_name in ("risks", "limitations"):
         notes = root[section_name]
         if not isinstance(notes, list) or len(notes) > 12:
-            raise ProductionAnalysisError("RESULT_SCHEMA_INVALID", f"result.{section_name} must be a list of 0..12 items")
+            raise _result_error("RESULT_SCHEMA_INVALID", "NOT_LIST" if not isinstance(notes, list)
+                                else "LIST_TOO_LONG", f"result.{section_name}", notes)
         for idx, n_item in enumerate(notes):
             n_obj = _check_exact_keys(n_item, {"text", "evidence_refs"}, path=f"result.{section_name}[{idx}]")
             _check_bounded_text(n_obj["text"], min_len=1, max_len=300, path=f"result.{section_name}[{idx}].text")
             n_refs = n_obj["evidence_refs"]
             if not isinstance(n_refs, list) or len(n_refs) > 10:
-                raise ProductionAnalysisError(
-                    "RESULT_SCHEMA_INVALID",
-                    f"result.{section_name}[{idx}].evidence_refs must have 0..10 items",
-                )
+                raise _result_error("RESULT_SCHEMA_INVALID", "NOT_LIST" if not isinstance(n_refs, list)
+                                    else "LIST_TOO_LONG", f"result.{section_name}[{idx}].evidence_refs", n_refs)
             for r_idx, r_item in enumerate(n_refs):
                 _check_evidence_item(r_item, path=f"result.{section_name}[{idx}].evidence_refs[{r_idx}]")
 
     if len(findings) == 0 and len(root["limitations"]) == 0:
-        raise ProductionAnalysisError(
-            "EMPTY_FINDINGS_REQUIRES_LIMITATION",
-            "When findings is empty, limitations must include at least one explanation entry",
-        )
+        raise _result_error("EMPTY_FINDINGS_REQUIRES_LIMITATION", "EMPTY_FINDINGS_WITHOUT_LIMITATION",
+                            "result.limitations", stage="policy_check")
 
-    reject_forbidden_literals(dict(root), real_account_labels, context="response")
+    try:
+        reject_forbidden_literals(dict(root), real_account_labels, context="response")
+    except AnalysisExportError as exc:
+        raise _result_error("EGRESS_FORBIDDEN_LITERAL", "FORBIDDEN_LITERAL", "result", stage="policy_check") from exc
     return dict(root)
+
+
+def validate_result_v1_payload(
+    payload: Any,
+    *,
+    expected_run_id: str | None = None,
+    expected_kind: str | None = None,
+    expected_scope: Mapping[str, Any] | None = None,
+    expected_snapshot_sha256: str | None = None,
+    real_account_labels: Sequence[str] = (),
+) -> dict[str, Any]:
+    """Validate and attach only safe structural context to every result failure."""
+    try:
+        return _validate_result_v1_payload(
+            payload, expected_run_id=expected_run_id, expected_kind=expected_kind,
+            expected_scope=expected_scope, expected_snapshot_sha256=expected_snapshot_sha256,
+            real_account_labels=real_account_labels,
+        )
+    except ProductionAnalysisError as exc:
+        diag = {"raw_result_bytes": 0, "has_markdown_fence": False, **_result_structure(payload),
+                **exc.details["result_diag"]}
+        exc.details = {"result_diag": _sanitize_result_diag(diag)}
+        raise
 
 
 def parse_and_validate_result_v1_bytes(
@@ -599,24 +765,33 @@ def parse_and_validate_result_v1_bytes(
     expected_snapshot_sha256: str | None = None,
     real_account_labels: Sequence[str] = (),
 ) -> dict[str, Any]:
-    """Parse strict UTF-8 JSON bytes (1..65536 bytes, no dup keys/NaN) and validate result.v1."""
-    if not isinstance(raw_bytes, (bytes, bytearray)) or not (1 <= len(raw_bytes) <= max_bytes):
-        raise ProductionAnalysisError(
-            "RESULT_BYTES_OUT_OF_RANGE",
-            f"Result file must be 1..{max_bytes} bytes, got {len(raw_bytes) if isinstance(raw_bytes, (bytes, bytearray)) else 'non-bytes'}",
-        )
+    """Parse strict UTF-8 JSON and retain only enumerated failure diagnostics."""
+    is_bytes = isinstance(raw_bytes, (bytes, bytearray))
+    context = {"raw_result_bytes": len(raw_bytes) if is_bytes else 0,
+               "has_markdown_fence": is_bytes and b"```" in raw_bytes[:256], "root_json_type": "unparsed"}
     try:
-        parsed = load_strict_json_bytes(bytes(raw_bytes), label="result.json")
-    except Exception as exc:
-        raise ProductionAnalysisError("RESULT_JSON_INVALID", f"Strict JSON parsing failed: {exc}") from exc
-    return validate_result_v1_payload(
-        parsed,
-        expected_run_id=expected_run_id,
-        expected_kind=expected_kind,
-        expected_scope=expected_scope,
-        expected_snapshot_sha256=expected_snapshot_sha256,
-        real_account_labels=real_account_labels,
-    )
+        if not is_bytes or not (1 <= len(raw_bytes) <= max_bytes):
+            raise _result_error("RESULT_BYTES_OUT_OF_RANGE", "BYTES_OUT_OF_RANGE", "result", stage="bytes_range")
+        try:
+            parsed = load_strict_json_bytes(bytes(raw_bytes), label="result.json")
+        except Exception as exc:
+            sub = {"INVALID_UTF8": "INVALID_UTF8", "DUPLICATE_JSON_KEY": "JSON_DUPLICATE_KEY",
+                   "NON_FINITE_JSON_NUMBER": "JSON_NON_FINITE"}.get(getattr(exc, "code", None), "JSON_DECODE_ERROR")
+            if not raw_bytes.strip():
+                sub = "EMPTY_TEXT"
+            raise _result_error("RESULT_JSON_INVALID", sub, "result",
+                                stage="utf8" if sub == "INVALID_UTF8" else "json_decode") from exc
+        context.update(_result_structure(parsed))
+        return validate_result_v1_payload(
+            parsed, expected_run_id=expected_run_id, expected_kind=expected_kind,
+            expected_scope=expected_scope, expected_snapshot_sha256=expected_snapshot_sha256,
+            real_account_labels=real_account_labels,
+        )
+    except ProductionAnalysisError as exc:
+        exc.details = {"result_diag": _sanitize_result_diag({**context, **exc.details["result_diag"],
+                                                          "raw_result_bytes": context["raw_result_bytes"],
+                                                          "has_markdown_fence": context["has_markdown_fence"]})}
+        raise
 
 
 def _validate_clean_abs_path(value: str, *, label: str) -> str:
