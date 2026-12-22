@@ -249,12 +249,16 @@ def candidate_filter_explain_tool(
         or raw_symbol.upper()
     )
     function_filter = str(payload.get("function") or "").strip().lower()
-    if function_filter and function_filter not in _FUNCTION_MODE:
+    if function_filter and function_filter not in {*_FUNCTION_MODE, "wheel_call", "wheel_put"}:
         raise AgentToolError(
             code="INPUT_ERROR",
             message=f"unsupported opening function: {function_filter}",
             hint="Supported functions: sell_put, sell_call.",
         )
+    if function_filter in {"wheel_call", "wheel_put"}:
+        symbol = canonical_symbol(raw_symbol)
+        if not symbol:
+            raise AgentToolError(code="INPUT_ERROR", message="invalid Wheel symbol")
     base = resolve_runtime_root(
         repo_root=repo_base(),
         runtime_root=payload.get("runtime_root"),
@@ -372,12 +376,13 @@ def candidate_filter_explain_tool(
                 "selector": "latest",
                 "resolved_run_id": None,
             }
-        snapshot = (bundle.get("owners") or {}).get("opening")
+        owner = "wheel" if function_filter in {"wheel_call", "wheel_put"} else "opening"
+        snapshot = (bundle.get("owners") or {}).get(owner)
         if not isinstance(snapshot, dict):
             raise CandidateSnapshotManifestError(
-                "manifest-bound opening candidate snapshot is unavailable"
+                f"manifest-bound {owner} candidate snapshot is unavailable"
             )
-        if run_selector == "latest_notification" and snapshot.get("market") != resolved.get("market"):
+        if run_selector == "latest_notification" and str(snapshot.get("market") or "").upper() != str(resolved.get("market") or "").upper():
             raise CandidateSnapshotManifestError("notification source market does not match candidate snapshot")
     except AgentToolError:
         raise
@@ -401,6 +406,10 @@ def candidate_filter_explain_tool(
     markets = set(manifest.get("markets") or [])
     if requested_market and (not markets or markets - {requested_market}):
         raise AgentToolError(code="PERMISSION_DENIED", message="candidate source market is outside the configured scope")
+    if function_filter in {"wheel_call", "wheel_put"}:
+        return _explain_wheel(snapshot=snapshot, bundle=bundle, payload=payload, symbol=symbol,
+                              raw_symbol=raw_symbol, account=account, function=function_filter,
+                              base=base, run_resolution=run_resolution, mask_path=mask_path)
     requested_mode = _FUNCTION_MODE.get(function_filter)
     scoped = [
         dict(item)
@@ -505,6 +514,107 @@ def candidate_filter_explain_tool(
         ([] if scoped else ["no_matching_snapshot_scope"]),
         {"source_files": [source]},
     )
+
+
+def _explain_wheel(*, snapshot, bundle, payload, symbol, raw_symbol, account, function, base,
+                   run_resolution, mask_path):
+    direction = function.removeprefix("wheel_")
+    batches = [row for row in snapshot.get("batches", [])
+               if canonical_symbol(row.get("symbol")) == symbol and row.get("direction", "call") == direction]
+    events = []
+    status_rows = []
+    for row in batches:
+        branch = row.get("wheel_branch_id") or row.get("stock_lot_id")
+        final = row.get("final_candidate")
+        accepted = isinstance(final, Mapping)
+        status = "accepted" if accepted else str(row.get("candidate_status") or "not_observed")
+        reason = "candidate_accepted" if accepted else row.get("reason_code") or row.get("candidate_evidence_reason")
+        status_rows.append({"scope": "contract" if accepted else "strategy", "status": status})
+        common = {"wheel_branch_id": branch, "run_id": snapshot.get("run_id"), "account": account}
+
+        def event(rule, *, status, metric=None, threshold=None, is_rejection=False, **extra):
+            return {**common, "status": status, "rule": rule, "rule_label": candidate_rule_label(rule),
+                    "is_rejection": is_rejection, "metric_value": metric, "threshold": threshold,
+                    "message": rule, **extra}
+
+        # The batch terminal state remains distinct from contract rejection evidence.
+        if reason or row.get("candidate_status"):
+            events.append(event(str(reason or status), status=status,
+                metric={"candidate_count": len(row.get("raw_candidates") or []),
+                        "has_final_candidate": accepted, "granted_contracts": row.get("granted_contracts", 0)},
+                candidate_status=row.get("candidate_status"), reason_code=reason,
+                **({"effective_policy": row["effective_policy"]} if "effective_policy" in row else {})))
+        for rejection in row.get("policy_rejections", []):
+            events.append(event(rejection["rule"], status="rejected", is_rejection=True,
+                metric=rejection["sample"].get("actual"), threshold=rejection["threshold"], **{
+                    key: rejection[key] for key in ("stage", "contract_count", "sample")}))
+        for diagnostic in row.get("candidate_diagnostics", []):
+            events.append(event(diagnostic["reason_code"], status=diagnostic["outcome"],
+                metric=diagnostic["contract_count"], diagnostic=dict(diagnostic)))
+    rule = str(payload.get("rule") or "").strip()
+    matched = [event for event in events if not rule or event["rule"] == rule]
+    market = str(snapshot.get("market") or "").strip().upper()
+    page, pagination = _candidate_page(matched, {**payload, "runtime_root": str(base), "symbol": symbol,
+                                                "account": account}, tool="candidate_filter_explain",
+        source={"snapshot": snapshot.get("content_sha256"),
+                "manifest": (bundle.get("manifest") or {}).get("content_sha256"),
+                "run_id": snapshot.get("run_id"), "market": market})
+    pagination["pagination"]["total_count"] = len(events)
+    pagination["source_run_id"] = snapshot.get("run_id")
+    scope = {**pagination["scope"], "symbol": symbol, "function": function,
+             "account_semantics": "wheel_candidate_snapshot"}
+    pagination["scope"] = scope
+    pagination["coverage"]["scope"] = dict(scope)
+    reason_counts = Counter()
+    rejection_counts = Counter()
+    for item in events:
+        count = item.get("contract_count", 1)
+        reason_counts[item["rule"]] += count
+        if item["is_rejection"]:
+            rejection_counts[item["rule"]] += count
+    status = _function_status(sorted(status_rows, key=lambda row: {"failed": 0, "unavailable": 1, "completed": 2}.get(row["status"], 3)))
+    reasons = [{"rule": rule, "label": candidate_rule_label(rule), "count": count}
+               for rule, count in rejection_counts.most_common(8)]
+    group = {"function": function, "status": status, "reason_counts": dict(reason_counts),
+             "reason_labels": {rule: candidate_rule_label(rule) for rule in reason_counts},
+             "rejection_reason_counts": dict(rejection_counts), "rejection_reasons": reasons, "events": page}
+    # The model summary is bounded aggregate metadata; the full event page occurs once.
+    summary = {"function": function, "status": status, "rules": reasons,
+               "batch_status_counts": dict(Counter(row["status"] for row in status_rows)),
+               "accepted_count": sum(row["status"] == "accepted" for row in status_rows),
+               "examples": [{key: item[key] for key in ("rule", "status", "metric_value", "threshold")}
+                            for item in page[:3]]}
+    scanned = [row for row in batches if row.get("candidate_status") == "completed"]
+    policy_available = bool(scanned) and all("effective_policy" in row and "policy_rejections" in row for row in scanned)
+    # A terminal zero alone does not explain an old filtered batch. Recorded accepted,
+    # diagnostic and early-exit facts remain usable independently of policy evidence.
+    available = bool(batches) and all(
+        isinstance(row.get("final_candidate"), Mapping) or row.get("candidate_diagnostics")
+        or ("effective_policy" in row and "policy_rejections" in row)
+        or (row.get("candidate_status") and row["candidate_status"] != "completed"
+            and (row.get("reason_code") or row.get("candidate_evidence_reason")))
+        for row in batches
+    )
+    owner_entry = next((entry for entry in (bundle.get("manifest") or {}).get("owner_snapshots", [])
+                        if entry.get("candidate_owner") == "wheel"), {})
+    schema = snapshot.get("schema_version")
+    fallback_path = "state/" + {"wheel_candidate_snapshot.v1": "wheel_candidate_snapshot.json",
+                               "wheel_candidate_snapshot.v2": "wheel_candidate_snapshot.v2.json"}.get(
+                                   schema, "wheel_candidate_snapshot.v3.json")
+    return ({**pagination, "summary": [summary], "symbol": symbol, "raw_symbol": raw_symbol,
+             "canonical_symbol": symbol, "account": account,
+             "source": {"run_id": snapshot.get("run_id"), "account": account, **run_resolution,
+                        "authority": "terminal_manifest_bound_wheel_candidate_snapshot"},
+             "evidence_status": "available" if available else "unavailable",
+             "candidate_evidence_available": policy_available,
+             "conclusion_status": "supported" if available else "indeterminate",
+             "trace_count": len(batches), "summary_count": 1,
+             "status_counts": dict(Counter(row["status"] for row in status_rows)),
+             "function_counts": {function: len(batches)}, "functions": [group],
+             "freshness": {"status": "historical", "as_of": snapshot.get("sealed_at_utc")}},
+            [] if batches else ["no_matching_snapshot_scope"],
+            {"source_files": [{"path": mask_path(owner_entry.get("relpath") or fallback_path),
+                "content_sha256": snapshot.get("content_sha256"), "rows": len(batches)}]})
 
 
 def _summarize_function(

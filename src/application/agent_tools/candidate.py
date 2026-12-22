@@ -82,6 +82,13 @@ _CANDIDATE_FILTER_OUTPUT_CONTRACT: dict[str, Any] = {
         "functions[].events[].metric_value",
         "functions[].events[].threshold",
         "functions[].events[].message",
+        "functions[].events[].wheel_branch_id",
+        "functions[].events[].stage",
+        "functions[].events[].contract_count",
+        "functions[].events[].sample",
+        "functions[].events[].effective_policy",
+        "functions[].events[].candidate_status",
+        "functions[].events[].diagnostic",
     ],
     "missing_data_fields": [
         "evidence_status",
@@ -237,7 +244,7 @@ CANDIDATE_FILTER_EXPLAIN_TOOL = build_agent_tool(
         "cursor": {"type": "string", "maxLength": 8192},
         "rule": {"type": "string", "maxLength": 100, "description": "Optional exact recorded rejection rule filter; risk_delta exceeds cap, risk_delta_unavailable is unverifiable source/unit/receipt evidence"},
         "function": (
-            "optional "
+            "optional wheel_call, wheel_put, "
             + strategy_key_help(
                 (
                     STRATEGY_SELL_PUT,

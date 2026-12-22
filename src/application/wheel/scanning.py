@@ -1,4 +1,6 @@
 from __future__ import annotations
+from domain.domain.symbol_identity import canonical_symbol
+from domain.domain.wheel.config import resolve_wheel_symbol_policy, WHEEL_POLICY_FIELDS, WHEEL_CALL_DEFAULTS, WHEEL_PUT_DEFAULTS
 
 import logging
 from datetime import datetime, timezone
@@ -29,6 +31,8 @@ from domain.domain.wheel import (
 from src.application.candidate_models import CandidateBaseValues, CandidateContractInput
 from src.application.candidate_scanning import (
     candidate_diagnostics_from_decisions,
+    _EVIDENCE_UNAVAILABLE_REASONS,
+    REJECT_CONTRACT_INELIGIBLE,
     CandidateScanConfig,
     CandidateScanDependencies,
     evidence_summary_from_decisions,
@@ -119,7 +123,7 @@ def _frames_from_snapshot(
     supplied = snapshot.get("frames") if isinstance(snapshot, Mapping) else None
     supplied = supplied if isinstance(supplied, Mapping) else snapshot
     frames = {
-        str(symbol).strip().upper(): frame.copy()
+        (canonical_symbol(symbol) or str(symbol or "").strip().upper()): frame.copy()
         for symbol, frame in supplied.items()
         if isinstance(frame, pd.DataFrame)
     }
@@ -248,18 +252,20 @@ def _scan_symbols(
     calculation_decisions = []
     failed_symbols = set()
     for symbol in symbols:
+        symbol_policy = _direction_policy(policy, direction, symbol)
         if symbol in unavailable_symbols:
             continue
         try:
             universe, decisions = _candidate_universe(
                 direction=direction, symbols=[symbol], frames=frames,
                 input_root=Path("."), exchange_rate_converter=converter,
-                decision_time_ms=int(decision_time_ms), policy=policy,
+                decision_time_ms=int(decision_time_ms), policy=symbol_policy,
             )
             accepted = []
             policy_decisions = []
             for candidate in universe.to_dict("records"):
-                decision = _common_policy_decision(candidate, direction=direction, policy=policy)
+                decision = _common_policy_decision(candidate, direction=direction, policy=symbol_policy)
+                decision["_wheel_policy_stage"] = 1
                 policy_decisions.append(decision)
                 if decision["accepted"]:
                     accepted.append(candidate)
@@ -346,11 +352,58 @@ def _assignment_fee_fact(
     }
 
 
-def _direction_policy(wheel_config: Mapping[str, Any], direction: str) -> dict[str, Any]:
-    nested = wheel_config.get(direction)
-    if isinstance(nested, Mapping):
-        return dict(nested)
-    return dict(wheel_config)
+def _direction_policy(wheel_config: Mapping[str, Any], direction: str, symbol: str) -> dict[str, Any]:
+    if any(key in wheel_config for key in ("wheel", "call", "put", "overrides", "accounts", "activation_by_account")):
+        return resolve_wheel_symbol_policy(wheel_config, symbol=symbol, direction=direction)
+    defaults = WHEEL_CALL_DEFAULTS if direction == "call" else WHEEL_PUT_DEFAULTS
+    return {**defaults, **{key: wheel_config[key] for key in WHEEL_POLICY_FIELDS if key in wheel_config}}
+
+
+def _policy_rejections(decisions, *, stage, policy):
+    groups = {}
+    for decision in decisions:
+        if stage == 1:
+            if decision.get("accepted") is not False or not decision.get("_wheel_policy_stage"):
+                continue
+            details = decision.get("rejects") or decision.get("reasons") or []
+        else:
+            if decision.get("wheel_candidate_status") != "rejected":
+                continue
+            details = [{"rule": rule} for rule in decision.get("reason_codes", [])]
+        for detail in details:
+            if not isinstance(detail, Mapping):
+                detail = {"rule": str(detail)}
+            rule = detail.get("rule") or detail.get("reason") or detail.get("reason_code")
+            if not rule or (stage == 1 and (rule in _EVIDENCE_UNAVAILABLE_REASONS or rule == REJECT_CONTRACT_INELIGIBLE)):
+                continue
+            threshold = detail.get("threshold")
+            actual = detail.get("metric_value")
+            if stage == 2:
+                if str(rule).endswith("abs_delta_below_min"):
+                    threshold = policy["min_abs_delta"]
+                    actual = abs(float(decision["delta"]))
+                elif str(rule).endswith("abs_delta_above_max"):
+                    threshold = policy["max_abs_delta"]
+                    actual = abs(float(decision["delta"]))
+                elif rule == "wheel_call_strike_below_cost_floor":
+                    threshold = decision.get("allocated_remaining_stock_cost_basis")
+                    actual = decision.get("projected_remaining_stock_sale_net_pnl_at_strike")
+                    if actual is not None and threshold is not None:
+                        actual += threshold
+                elif rule == "wheel_put_principal_anchor_exceeded":
+                    threshold = decision.get("allocated_prior_stock_sale_net_proceeds")
+                    actual = decision.get("projected_assignment_total")
+                elif rule in {"wheel_call_strike_below_spot", "wheel_put_strike_above_spot"}:
+                    threshold, actual = decision.get("spot"), decision.get("strike")
+            key = (str(rule), canonical_sha256(threshold))
+            group = groups.setdefault(key, {"stage": stage, "rule": str(rule), "threshold": threshold,
+                                           "_contracts": set(), "sample": {}})
+            contract = str(decision.get("contract_symbol") or decision.get("candidate_id") or "")
+            group["_contracts"].add(contract)
+            if not group["sample"]:
+                group["sample"] = {"contract_symbol": contract, "actual": actual}
+    return [{**{k: v for k, v in group.items() if k != "_contracts"},
+             "contract_count": len(group["_contracts"])} for _, group in sorted(groups.items())]
 
 
 def _branch_capacity_reason(branch: Mapping[str, Any]) -> str | None:
@@ -419,11 +472,11 @@ def run_wheel_call_scan(
     ]
     if not batches:
         return {"account": account, "scope_results": [], "raw_candidates": {}, "capacity_claims": []}
-    policy = _direction_policy(wheel_config, "call")
+
     stocks = _stock_rows(wheel_read_model)
 
     def account_capacity(branch: Mapping[str, Any]) -> Mapping[str, Any]:
-        symbol = str(branch.get("symbol") or "").strip().upper()
+        symbol = (canonical_symbol(branch.get("symbol")) or str(branch.get("symbol") or "").strip().upper())
         fact = coverage_fact.get(symbol)
         return fact if isinstance(fact, Mapping) and fact.get("account") == account and fact.get("symbol") == symbol else {}
 
@@ -445,13 +498,13 @@ def run_wheel_call_scan(
         and _branch_gate_reason(row) is None
         and _branch_evidence_reason(row) is None
     ]
-    symbols = sorted({str(row.get("symbol") or "").strip().upper() for row in scan_batches})
+    symbols = sorted({(canonical_symbol(row.get("symbol")) or str(row.get("symbol") or "").strip().upper()) for row in scan_batches})
     frames, unavailable_symbols = _frames_from_snapshot(required_data_snapshot, symbols)
     converter = fee_context.get("exchange_rate_converter") if isinstance(fee_context, Mapping) else fee_context
     common_candidates_by_symbol, decisions_by_symbol, calculation_decisions, failed_symbols = _scan_symbols(
         direction="call", symbols=symbols, frames=frames,
         unavailable_symbols=unavailable_symbols, converter=converter,
-        decision_time_ms=decision_time_ms, policy=policy,
+        decision_time_ms=decision_time_ms, policy=wheel_config,
     )
     scopes: list[dict[str, Any]] = []
     raw_by_batch: dict[str, list[dict[str, Any]]] = {}
@@ -459,7 +512,8 @@ def run_wheel_call_scan(
     for raw_batch in batches:
         lot_id = str(raw_batch.get("stock_lot_id") or "")
         wheel_branch_id = str(raw_batch.get("wheel_branch_id") or lot_id)
-        symbol = str(raw_batch.get("symbol") or "").strip().upper()
+        symbol = (canonical_symbol(raw_batch.get("symbol")) or str(raw_batch.get("symbol") or "").strip().upper())
+        policy = _direction_policy(wheel_config, "call", symbol)
         base_scope = {
             "scope": "strategy",
             "account": account,
@@ -514,7 +568,10 @@ def run_wheel_call_scan(
             if stock is None:
                 scopes.append({**base_scope, "status": "unavailable", "reason_code": "assigned_stock_lot_unavailable"})
                 continue
+            base_scope.update(effective_policy=dict(policy),
+                              policy_rejections=_policy_rejections(decisions_by_symbol.get(symbol, []), stage=1, policy=policy))
             batch = _batch_economics(raw_batch, stock)
+            stage_two_decisions = []
             evaluated: list[tuple[dict[str, Any], dict[str, Any], int, int, dict[str, Any]]] = []
 
             def evaluate_grant(candidate, multiplier, grant):
@@ -542,6 +599,7 @@ def run_wheel_call_scan(
                     continue
                 full_evaluation = evaluate_grant(candidate, multiplier, contracts)
                 item = dict(full_evaluation)
+                stage_two_decisions.append(item)
                 if item.get("wheel_candidate_status") == "data_unavailable":
                     data_unavailable = True
                     unavailable_candidates.append(item)
@@ -570,6 +628,7 @@ def run_wheel_call_scan(
                     for grant in range(1, requested)
                 }
                 top["_grant_evaluations"][str(requested)] = full_evaluation
+            base_scope["policy_rejections"].extend(_policy_rejections(stage_two_decisions, stage=2, policy=policy))
             raw_by_batch[lot_id] = ranked
             evidence = evidence_summary_from_decisions(
                 decisions=decisions_by_symbol.get(symbol, []),
@@ -661,7 +720,7 @@ def run_wheel_put_scan(
             "raw_candidates": {},
             "capacity_claims": [],
         }
-    policy = _direction_policy(wheel_config, "put")
+
     scan_branches = [
         row
         for row in branches
@@ -672,7 +731,7 @@ def run_wheel_put_scan(
         and _branch_evidence_reason(row) is None
     ]
     symbols = sorted(
-        {str(row.get("symbol") or "").strip().upper() for row in scan_branches}
+        {(canonical_symbol(row.get("symbol")) or str(row.get("symbol") or "").strip().upper()) for row in scan_branches}
     )
     frames, unavailable_symbols = _frames_from_snapshot(
         required_data_snapshot,
@@ -686,14 +745,15 @@ def run_wheel_put_scan(
     common_candidates_by_symbol, decisions_by_symbol, calculation_decisions, failed_symbols = _scan_symbols(
         direction="put", symbols=symbols, frames=frames,
         unavailable_symbols=unavailable_symbols, converter=converter,
-        decision_time_ms=decision_time_ms, policy=policy,
+        decision_time_ms=decision_time_ms, policy=wheel_config,
     )
     scopes: list[dict[str, Any]] = []
     raw_by_branch: dict[str, list[dict[str, Any]]] = {}
     claims: list[dict[str, Any]] = []
     for branch in branches:
         branch_id = str(branch.get("wheel_branch_id") or "").strip()
-        symbol = str(branch.get("symbol") or "").strip().upper()
+        symbol = (canonical_symbol(branch.get("symbol")) or str(branch.get("symbol") or "").strip().upper())
+        policy = _direction_policy(wheel_config, "put", symbol)
         base_scope = {
             "scope": "strategy",
             "account": account,
@@ -771,10 +831,13 @@ def run_wheel_put_scan(
             continue
         claim_start = len(claims)
         try:
+            base_scope.update(effective_policy=dict(policy),
+                              policy_rejections=_policy_rejections(decisions_by_symbol.get(symbol, []), stage=1, policy=policy))
             try:
                 requested_contracts = int(branch.get("remaining_contracts") or 0)
             except (TypeError, ValueError):
                 requested_contracts = 0
+            stage_two_decisions = []
             evaluated: list[tuple[dict[str, Any], dict[str, Any], int, int, dict[str, Any]]] = []
 
             def evaluate_grant(candidate, multiplier, grant):
@@ -798,6 +861,7 @@ def run_wheel_put_scan(
                     continue
                 full_evaluation = evaluate_grant(candidate, multiplier, requested_contracts)
                 item = dict(full_evaluation)
+                stage_two_decisions.append(item)
                 if item.get("wheel_candidate_status") == "data_unavailable":
                     data_unavailable = True
                     unavailable_candidates.append(item)
@@ -831,6 +895,7 @@ def run_wheel_put_scan(
                     for grant in range(1, requested)
                 }
                 top["_grant_evaluations"][str(requested)] = full_evaluation
+            base_scope["policy_rejections"].extend(_policy_rejections(stage_two_decisions, stage=2, policy=policy))
             raw_by_branch[branch_id] = ranked
             evidence = evidence_summary_from_decisions(
                 decisions=decisions_by_symbol.get(symbol, []),

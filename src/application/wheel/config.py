@@ -19,6 +19,9 @@ from domain.domain.wheel.config import (
     resolve_wheel_activation_descriptor,
     resolve_wheel_config,
     resolve_wheel_policy,
+    normalize_wheel_overrides,
+    validate_wheel_policy_side,
+    resolve_wheel_symbol_policy,
     wheel_policy_sha256,
 )
 
@@ -42,5 +45,8 @@ __all__ = [
     "resolve_wheel_activation_descriptor",
     "resolve_wheel_config",
     "resolve_wheel_policy",
+    "normalize_wheel_overrides",
+    "validate_wheel_policy_side",
+    "resolve_wheel_symbol_policy",
     "wheel_policy_sha256",
 ]

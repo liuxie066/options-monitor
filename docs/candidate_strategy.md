@@ -856,3 +856,51 @@ Wheel 扫描包装候选时必须复制选中的手数评估字典，再附加�
 | **保守数据准入政策** | 防护上游异常行情穿透 | 实时扫描期权/正股互同步差 `<= 120s`（休市参考显式豁免）、开仓路径 IV 保守准入区间 `[3%, 300%]`（越界记 `iv_evidence_anomalous` 走 `data_unavailable`）、开盘后首 30 分钟（09:30–10:00 当地时间）仅打诊断标 `opening_session_first_30m` | 显式区分于数学不变量；旧快照回放支持 `legacy_v1` 模式保真 |
 | **经验策略参数** | 结合个人风控偏好与经验设定的可调阈值 | `min_iv_rv_ratio = 1.10`、`min_iv_minus_rv = 0.05`、`max_abs_delta = 0.35`、`max_spread_ratio = 0.40`、`min_annualized_return = 0.10`、`min_net_premium_cny = 50`、`period_net_return` 主排序 | 不神圣化；后续调参须基于历史封存快照与真实账本核验 |
 | **D 级（永久禁入黑名单）** | 已被实证证伪或扣成本后为负 | 公开 PCR 反向指标、高特质波动率裸卖、非流动性溢价、**将 `1 - |Delta|` 或 `|Delta|` 表述为“胜率”或“真实被指派概率”** | 禁止引入代码或文案；由 `guardrails_check.py` 守卫 |
+
+## 15. Wheel 按标的方向覆盖
+
+`markets.<us|hk>.features.wheel.overrides.<symbol>.<call|put>` 是独立于普通
+`symbols` 池的稀疏覆盖。键使用内置 `canonical_symbol`；不读取运行时 intake 别名。
+仅接受现有 Wheel 方向字段和 YAML `dte: [min, max]` 简写。逐字段继承市场方向策略，
+删键恢复继承，合法零值保留；null、布尔值、非字符串标的键、未知字段、跨市场、
+规范化重复标的以及同块混用 `dte` 与显式边界均拒绝。合并后仍使用原方向校验范围。
+legacy 顶层策略只影响 Call；扁平有效策略直调兼容仅留在扫描边界。
+
+`config get wheel.overrides.<symbol>...` 稀疏直读；
+`config explain wheel.overrides.<symbol>.<call|put>[.<实际字段>]` 返回最终值和
+`field_sources` 逐字段来源（市场 `dte` 来源展开到实际字段）。带点号标的可直接查询；
+省略方向走稀疏读，`.dte` 不是有效运行时字段。覆盖为空时不输出 `overrides`，
+维持既有配置和策略哈希；非空覆盖进入原策略漂移绑定，不改变激活窗口边界。
+
+预取 DTE、公共筛选和方向评估使用相同的逐标的方向策略。HK Delta 下限继续仅参与
+校验与策略哈希，US 继续双边约束；OI/Volume 保持既有透传语义。
+`wheel_candidate_snapshot.v3` 批次可选保存 `effective_policy` 和 `policy_rejections`：
+后者按 `(stage, rule, threshold)` 聚合同批次去重合约数 `contract_count` 及单个
+`sample`，Stage 1 为公共策略拒绝，Stage 2 只含主评估拒绝，不含减张重试。
+不保存整条期权链，多批次保持独立证据口径。
+
+`candidate_filter_explain` 显式 `function=wheel_call|wheel_put` 读取封存 Wheel owner，
+无需普通 opening owner；默认仍查询普通策略。规则、阈值、计数和样例按既有 4000B
+事件分页预算输出。旧快照缺少覆盖证据时标为不可用，不从当前配置回推；简报继续
+消费同轮封存候选结果，不重新计算策略。
+
+批次未通过生命周期、信任、启用、容量或输入证据守卫时，不挂载其他批次的合约扫描
+证据。策略拒绝只保留正常阈值拒绝；输入缺失、不合格等沿用 `candidate_diagnostics`。
+快照 `stage` 严格为整数 1/2，样例须带 `contract_symbol`；完整策略校验复用 Domain
+纯校验，配置入口仍保留原有错误文本与退出语义。
+
+Wheel 解释沿用结构化 `functions[].status`、规则计数和事件字段，分别输出批次结局、
+接受事实、策略拒绝与诊断。完整事件只在 `functions[].events` 分页一次，`summary`
+保存有界汇总。`total_count` 是全部事件数，`matched_count` 是规则筛选后的事件数；
+`scope` 与 `coverage.scope` 共享页区间和来源指纹，并返回 `source_run_id`。
+无匹配范围沿用 `no_matching_snapshot_scope`；缺 Wheel owner（含 status-only 轮次）
+沿用 `DEPENDENCY_MISSING`，明确标识 Wheel，不伪造扫描证据。
+
+Bot 仅在显式 `wheel_call`/`wheel_put` 且实际来源 authority 为封存 Wheel 快照时，
+末行显示 `数据来源：OM Wheel 候选快照`；普通查询的文案和默认行为保持原样。
+池外覆盖不扩大既有预取路由发现职责：实际预取仍需已有账户/市场 symbols 路由事实，
+仅存在于 Wheel 覆盖中的标的不会凭空获得行情路由。
+
+点号查询继续复用内置标的语法，不限定为单字母类别股后缀；已有稀疏覆盖中的完整
+标的键优先于有歧义的方向切分（例如合法的 `ABC.PR` 或方向同名 ticker）。没有对应
+完整标的键时，对明显的方向拼写/别名错误显式报错；不增加方向别名。

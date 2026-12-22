@@ -254,7 +254,12 @@ def _render_candidate_filter_explain(data: dict[str, Any]) -> str:
     if count > 0 and not observed:
         lines.append("已读取开仓候选快照，但没有观察到匹配的策略记录。")
 
-    lines.append("数据来源：OM sealed opening candidate snapshot")
+    source = data.get("source") if isinstance(data.get("source"), dict) else {}
+    if (scope.get("function") in {"wheel_call", "wheel_put"}
+            and source.get("authority") == "terminal_manifest_bound_wheel_candidate_snapshot"):
+        lines.append("数据来源：OM Wheel 候选快照")
+    else:
+        lines.append("数据来源：OM sealed opening candidate snapshot")
     return "\n".join(lines)
 
 
