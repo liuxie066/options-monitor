@@ -116,6 +116,102 @@ def test_ready_delivery_gets_bounded_turn_without_starving_local_repairs(tmp_pat
     assert result["manual_todo"] == [{"id": "blocked", "reason": "retained failure"}]
 
 
+@pytest.mark.parametrize("failure_kind", ["agent_no_output", "unit_timeout"])
+def test_repair_timeout_gates_post_repair_delivery(tmp_path, monkeypatch, failure_kind):
+    """Keep both queue selectors real; replace local work and the remote delivery boundary."""
+    root = tmp_path / "state"
+    run = root / "runs" / "daily"
+    (run / "work").mkdir(parents=True)
+    (run / "work" / "probe.log").write_text("recorded local reproduction evidence\n")
+    for owner in ("code_health_review", "code_health_issues", "code_health_repair"):
+        finding = {"key": f"{owner}:delivery-timeout", "title": "local regression fixture",
+                   "commit": A, "owner_path": f"scripts/{owner}.py",
+                   "failure_scenario": "local repair timeout with ready delivery work",
+                   "expected": "gate delivery on agent availability", "actual": "delivery continues",
+                   "evidence_log": "probe.log",
+                   "fix_scope": [f"scripts/{owner}.py", f"tests/test_{owner}.py"]}
+        review.repair.persist_findings(root, run, {"confirmed_findings": [finding]}, A)
+    records = sorted((root / "repairs").glob("*/task.json"))
+    ready_ids = []
+    for record in records[:2]:
+        task = json.loads(record.read_text())
+        task["status"] = "awaiting_delivery_authorization"
+        review.repair.save(record, task)
+        ready_ids.append(task["id"])
+    pending_id = records[2].parent.name
+    # An unfinished prior delivery has evidence that must survive a skipped refresh.
+    retained_task = json.loads(records[1].read_text())
+    retained_task["delivery"] = {"head": B, "last_result": {
+        "id": ready_ids[1], "status": "pending", "reason": "previous delivery timed out"}}
+    review.repair.save(records[1], retained_task)
+    retained_bytes = records[1].read_bytes()
+    clock, events, delivery_results = [0], [], []
+    diagnostics = {"failure_kind": failure_kind,
+                   "model_output_events": 0 if failure_kind == "agent_no_output" else 3}
+    monkeypatch.setattr(review.time, "monotonic", lambda: clock[0])
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("this regression must not launch commands or agents")
+
+    monkeypatch.setattr(review, "command", forbidden)
+    monkeypatch.setattr(review, "invoke_agent", forbidden)
+    monkeypatch.setattr(review.repair, "run", forbidden)
+
+    def deliver_one(root, config, run_dir, deadline, record, task, approved_head):
+        assert approved_head is None
+        events.append(("delivery", task["id"], deadline))
+        # The first ready task uses the entire bounded pre-repair delivery slice.
+        clock[0] = deadline if len(delivery_results) == 0 else clock[0] + 1
+        pr = {"id": task["id"], "number": 80 + len(delivery_results),
+              "url": f"https://github.com/fixture/repo/pull/{80 + len(delivery_results)}",
+              "head": B, "created": True}
+        result = {"id": task["id"], "status": "awaiting_merge_authorization", "pr": pr,
+                  "merge_approval_required": True, "merged": False, "closed": []}
+        task["delivery"] = {"head": B, "pr_url": pr["url"], "pr_number": pr["number"],
+                            "last_result": result}
+        review.repair.save(record, task)
+        delivery_results.append(result)
+        return result
+
+    def local_timeout(root, config, run_dir, deadline, invoke, *, revalidate_issue, _task_id):
+        assert _task_id == pending_id
+        events.append(("local", _task_id, deadline))
+        clock[0] += 60
+        raise review.repair.AgentTimeout("local repair timed out", diagnostics=diagnostics)
+
+    monkeypatch.setattr(review.repair, "_deliver_one", deliver_one)
+    monkeypatch.setattr(review.repair, "repair_one", local_timeout)
+    result = review.run_repair_phase(
+        root, {"repair_delivery_enabled": True, "repair_unit_timeout_seconds": 60},
+        run, run / "work", A, {}, "complete", 1800)
+
+    assert events[:2] == [("delivery", ready_ids[0], 120), ("local", pending_id, 180)]
+    assert clock[0] < 1800  # Skipping must depend on availability, not exhausted budget.
+    assert result["results"][0]["diagnostics"] == diagnostics
+    assert result["merged"] == result["closed"] == []
+    assert result["inventory"]["pending"] == [pending_id]
+    if failure_kind == "unit_timeout":
+        assert result["agent_unavailable"] is None
+        assert events[2:] == [("delivery", ready_ids[1], 1800)]
+        assert result["delivery"] == delivery_results
+        assert result["prs_created"] == [item["pr"] for item in delivery_results]
+        assert result["inventory"]["ready"] == []
+        return
+
+    assert result["agent_unavailable"]["diagnostics"] == diagnostics
+    assert events[2:] == [], "agent_no_output must stop post-repair delivery of remaining ready work"
+    assert result["delivery"] == delivery_results[:1]
+    assert result["prs_created"] == [delivery_results[0]["pr"]]
+    assert result["inventory"]["ready"] == [ready_ids[1]]
+    assert records[1].read_bytes() == retained_bytes
+    retained = result["delivery_not_refreshed"]
+    assert len(retained) == 1 and retained[0]["id"] == ready_ids[1]
+    assert retained[0]["status"] == "pending" and retained[0]["refreshed_this_run"] is False
+    assert retained[0]["reason"] == "previous delivery timed out"
+    reasons = result.get("deferred", []) + result["manual_todo"]
+    assert any(item["id"] == ready_ids[1] and "agent_no_output" in item["reason"] for item in reasons)
+
+
 def test_repair_revalidation_surfaces_nested_issue_no_output(tmp_path, monkeypatch):
     empty = {"processed": [], "results": [], "prs": [], "merged": [], "closed": [], "manual_todo": []}
     monkeypatch.setattr(review.repair, "deliver_repairs", lambda *args, **kwargs: dict(empty))
