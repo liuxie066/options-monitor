@@ -458,15 +458,13 @@ operate on normalized trade deals, OpenD deal intake, idempotency state,
 receipts, and event review/replay flows. Both route writes through
 `src.application.ledger` instead of owning projection or matching rules locally.
 
-For a first-seen Futu stock or ETF deal, trade intake may emit a post-settlement
-account refresh hint to the separately installed portfolio-management service.
-The hint contains no position delta: PM owns the full Futu holdings reread,
-persistence, scheduling, concurrency, and retry policy. OM durably binds new
-handoffs to a stable account/request identity in the existing trade Inbox and
-retries unacknowledged handoffs on listener recovery. The dedicated durable
-receiver endpoint deduplicates admission; legacy attempted-only records remain
-untouched. Durable acceptance is not synchronization evidence. The root `portfolio_management.enabled` switch gates this hint and all
-other production PM callers.
+Trade intake owns OM execution receipt, idempotency, retries, fees and native
+option/lifecycle accounting. It no longer constructs, dispatches or recovers PM
+holdings refresh requests. PM/Mino updates its holdings independently. Historical
+Inbox refresh metadata remains unchanged and is never treated as a new delivery.
+`portfolio_management.enabled` now gates only cash-flow reads for withdrawal
+reserve/correction and non-Futu valuation evidence; the plugin exposes exactly
+these two read operations. See [the boundary and rollout checklist](FUTU_TRADE_HOLDINGS_SYNC.md).
 
 ## Close Advice Flow
 

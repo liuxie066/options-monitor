@@ -33,6 +33,7 @@ from src.infrastructure.portfolio_management_client import (
     SERVICE_URL_ENV,
     PortfolioManagementClient,
     PortfolioManagementError,
+    PortfolioManagementConfigError,
     PortfolioManagementHTTPError,
 )
 from src.application.payload_helpers import parse_utc as _iso_datetime
@@ -97,11 +98,13 @@ def read_portfolio_valuation_evidence(
     price_timeout: int = 30,
     client: PortfolioManagementClient | None = None,
     runtime_config: dict[str, Any] | None = None,
-    holdings_scope: str | None = None,
+    holdings_scope: str = "non_futu",
 ) -> dict[str, Any]:
     import urllib.request
 
     try:
+        if holdings_scope != "non_futu":
+            raise PortfolioManagementConfigError("holdings_scope must be non_futu")
         if client is None and runtime_config is None:
             _config_path, runtime_config = load_runtime_config(config_key="us")
         resolved_client = resolve_portfolio_management_client(
@@ -114,16 +117,13 @@ def read_portfolio_valuation_evidence(
                 "portfolio-management integration is disabled",
                 code=PORTFOLIO_MANAGEMENT_DISABLED,
             )
-        kwargs = {"holdings_scope": holdings_scope} if holdings_scope is not None else {}
         return resolved_client.read_valuation_evidence(
             accounts=list(accounts),
             supplemental_codes=list(supplemental_codes),
             price_timeout=int(price_timeout),
-            **kwargs,
+            holdings_scope="non_futu",
         )
     except PortfolioManagementHTTPError as exc:
-        if exc.error_code == "INPUT_ERROR" and holdings_scope != "non_futu":
-            raise AssignmentScenarioInputError(str(exc)) from exc
         raise PortfolioEvidenceReadError(
             str(exc),
             code=portfolio_management_failure_code(exc),

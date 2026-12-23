@@ -81,10 +81,12 @@ completions whose ledger evidence was checked again.
 model conversations. Non-Control messages enter the model path only when enabled.
 Authenticated cancellation of an already admitted Feishu analysis remains available
 so disabling Bot does not strand active work; replacement work still requires Bot enabled.
-The Bot scene projects a fixed list of canonical read tools; it currently excludes
-the portfolio tools. `portfolio_management.enabled` does not add tools to the
-Scene. See the [capability boundary](OM_AGENT_CAPABILITY_MAP.md#surfaces) for the
-separate Tool Gateway PM contract.
+The canonical registry and read-only Control retain `portfolio_assignment_scenario`
+and `portfolio_greeks_stress`. `portfolio_query`, `portfolio_pnl_bridge` and
+`portfolio_cash_bridge` are retired and rejected. `portfolio_management.enabled`
+only gates the two remaining PM reads; it does not enable a historical model
+Scene or trade-triggered refresh writes. See the
+[capability boundary](OM_AGENT_CAPABILITY_MAP.md#surfaces).
 Bot reads the channel market by default. A validated
 `bot.read_markets: [us, hk]` grant can add the other market for
 authenticated senders. The Host resolves each requested market to a fresh

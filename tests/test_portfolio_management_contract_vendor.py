@@ -36,6 +36,7 @@ def test_vendored_pm_openapi_matches_manifest_and_client_operations() -> None:
         if method.lower() in {"get", "post", "put", "patch", "delete"}
     }
     assert set(CONTRACT_OPERATIONS) <= operations
+    assert CONTRACT_OPERATIONS == {("GET", "/api/v1/cash-flows"): 200, ("POST", "/api/v1/analysis/valuation-evidence"): 200}
     assert ("GET", "/api/v1/analysis/cash-facts") not in CONTRACT_OPERATIONS
 
 

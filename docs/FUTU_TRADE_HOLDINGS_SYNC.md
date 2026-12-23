@@ -1,14 +1,27 @@
-# Futu 成交、PM 持仓同步与期权生命周期
+# Futu 成交、独立持仓更新边界与期权生命周期
 
 ## 边界
 
-Futu OpenD deal push 是实时成交入口。OM 标准化成交后维护期权和生命周期
-账本。对已校验的股票、ETF 和期权成交，OM 向本机 portfolio-management 服务
-发送账户刷新提示。PM 自行读取富途账户快照并核验写入结果。PM 的定时核对覆盖
-漏收推送或刷新时券商快照仍未更新的情况。
+Futu OpenD deal push 是实时成交入口。OM 独立维护成交接收、期权与既有生命周期
+账本、正常重试/补录、手续费、缓存、回执和 Wheel。Mino 独立更新持仓；OM 不再
+产生、发送、认领、重试或补发 PM holdings refresh，也不新增刷新审计或状态。
 
-同步意图不携带推算持仓、成交数量或成本。OM 不直接写 PM/Feishu，PM
-也不写 OM ledger 或 Feishu `transactions`。
+PM 集成只保留 cash-flows GET（出金预留与核对）和 valuation-evidence 只读 POST
+（非富途资产补充）。后者省略范围也显式发送 `holdings_scope=non_futu`；None、all、
+futu 等范围在调用前拒绝。响应仍强验账户、范围、来源库存、数量与质量，失败沿原风险
+边界降级，不拿 PM 富途副本覆盖直接券商事实。OM 与 Mino 不互写对方账本。
+
+### 历史兼容与上线前核对
+
+`trade_inbox` 的 `portfolio_refresh_intent_json`、`portfolio_refresh_attempted_at_ms`、
+`portfolio_refresh_handoff_request_id`、`portfolio_refresh_accepted_at_ms` 四列及缺列升级
+保留。历史 JSON/NULL、旧审计与回执不清空、不迁移状态、不认领、不重发、不标为成功；
+它们不阻断正常业务状态推进。旧键仅保留读取配置兼容，不重新启用刷新。
+
+上线前须另行确认对应实例的 Mino active、停止旧 OM 产生刷新请求，盘点未认领、仅尝试、
+已交接未确认及已受理请求，按原流程排空或明确人工核对方案；不能盲发或伪造成功。
+回退旧版可能重新拾取这些积压，须先核对成交源、受理事实和队列，避免重复刷新。
+本地开发与离线测试不执行上述生产操作，部署/排空/回退需要独立授权。
 
 ## 成交时间契约
 
@@ -40,48 +53,23 @@ portfolio_management:
   enabled: true
 ```
 
-该全局开关默认关闭，同时控制 PM 只读工具、指派场景证据和成交后的刷新提示。
-只有 `trade-intake` 处于 `apply`、成交首次出现且来源是 Futu push 或 history
-backfill 时才会产生提示。旧 `trade_intake.holdings_sync.enabled` 只保留一个版本的
-迁移读取；旧队列、重试和状态目录参数会被忽略并输出迁移诊断。
+该全局开关默认关闭，仅控制上述两类 PM 读取。`portfolio.holdings.enabled` 另外
+控制非富途资产补充。旧 `trade_intake.holdings_sync.enabled` 保留兼容读取和原互斥校验，
+输出 `TRADE_INTAKE_HOLDINGS_SYNC_DEPRECATED` 提示；旧队列、重试和状态目录参数
+仍按原兼容规则忽略。旧 enabled 不再启用任何刷新写请求。
 目标服务地址沿用 `PORTFOLIO_SERVICE_URL`，默认
 `http://127.0.0.1:8765`，并强制为 loopback origin。
 
 ## 运行语义
 
-- 期权成交返回 `option_deal`，不会调用 PM。
-- 股票、ETF 和期权使用 canonical broker deal key 去重；提示只含 `account` 和该 key
-  的 SHA-256 `request_id`，不传成交增量或券商身份。
-- 正股/ETF 的 `execution_input.instrument_ref.currency`、`execution_input.currency` 与
-  `NormalizedTradeDeal.currency` 必须非空且一致，由 canonical symbol identity
-  （`domain/domain/symbol_identity.py` 的 `symbol_market`/`symbol_currency`：US→USD、
-  HK→HKD）解析；`domain/domain/trade_execution.py` 与 `src/application/trades/normalizer.py`
-  两个解析点复用同一来源，不新增第二份市场→币种映射。任一字段缺失或校验报错都会让该
-  成交不产生刷新提示；币种与 `instrument_ref.market` 同源，symbol 无法解析时保持 null，
-  不新增独立映射、不用快照或在线查询补推。载荷显式给出 currency 时仍以载荷为准，本契约
-  不新增显式值与推导值的改写。
-- Push 在该成交 Inbox 结算且账户锁释放后认领提示；结算失败时，同一 Inbox
-  可在后续重复 push 或 backfill 结算后认领该意图。history backfill 完整处理本批成交后，
-  每账户合并为一个逻辑交接，在同一事务内固定成员和首个 request ID；同组失败整体回滚，
-  每账户提交后立即派发，再处理下一账户。
-- OM 不新增独立刷新队列或工作线程；成交 Inbox 同事务保存认领时间及
-  `portfolio_refresh_handoff_request_id`。仅带此新交接标识且未获接收确认的记录，
-  在现有 listener 恢复周期重试相同账户和 request ID；每周期最多恢复 100 个旧交接，
-  通过接收顺序游标翻页后循环回绕，避免持续失败的前页阻塞后续请求。
-  新增成交不会改写已冻结的批次身份。
-  请求固定超时 2 秒，成功后持久保存 `portfolio_refresh_accepted_at_ms`，确认后不再发送。
-  接收或本地确认前的中断、超时和落库失败保留待交接状态；审计失败不撤销已保存的确认。
-- 客户端仅调用 PM 新端点 `/api/v1/futu/holdings/durable-refresh-requests`，
-  不回退旧端点。PM 以 `(account, request_id)` 唯一持久接收后返回 `202 Accepted`，
-  重复提交不会重复入队，已完成请求也不会重新入队；PM 自己负责重启后恢复处理和同步失败重试。
-  accepted 只证明持久接收，不证明持仓同步完成，也不承诺跨 SQLite／飞书恰好一次写入。
-  同步中断后由现有 owner 重新读取最新券商及飞书事实收敛，不重放历史数量增量，不发送用户回执。
-- 部署需先升级 PM 接收端再启用新版 OM（部署另行授权）。旧 PM 返回 404 或返回错误身份时，
-  OM 记录失败并保留新交接待恢复，不尝试旧版非持久接口。禁用 PM 或 dry-run 不认领或重发。
-- 历史只有 `portfolio_refresh_attempted_at_ms`、没有新交接标识的记录，仍属结果不明；
-  不自动清空、不补发。历史恢复必须另有证据和操作授权，不能从时间戳猜测是否实际发出请求。
-- PM 调用失败不会回滚或改写 OM 已记录的成交、期权或生命周期事实；PM 的既有
-  早晚全量同步仍是最终对账兜底。
+- 股票、ETF 和期权仍以 canonical broker deal key 去重。期权与既有生命周期按原 owner
+  入账；普通股票保留 Inbox 结果，不新建通用股票买卖/成本/收益账本。
+- HK/US 原始成交的币种仍由 canonical symbol identity 与既有 normalizer 校验，非法或
+  缺失字段保留原拒绝/待核验边界；不通过在线查询猜测。PM 刷新删除不影响币种、数量、
+  来源身份和经济哈希的入账校验。
+- push、监听恢复、history backfill、手工 `--inbox-id` 和 skipped 恢复均不读取旧刷新
+  待办来发送或确认请求。旧四列逐行保持原值，正常入账、重试和补录照常推进。
+- PM 读取禁用/失败不改变成交接收及已提交的 OM 账本事实。
 - 成交写入时冻结公式费用；持久化成功后按该成交的 canonical
   `(broker, account, futu_account_id, order_id)` 精确查询终态订单和实际费用。
   当次尚未取得 actual 时，recent history backfill 只重试本次窗口内成交携带的同一订单。
@@ -117,7 +105,7 @@ identity 幂等入账；它不会按裸 deal ID、合约或端口绑定原隔离
 `invalid:source_execution_identity`；已有 Inbox 重试进入既有 `conflict` 状态，原因是
 `broker_source_identity_conflict`。旧结果和回执证据保留，后续正常重试不能覆盖已发现
 的冲突。不同来源 namespace 的 ID 不要求相等，但完整拆分仍须证明组内身份和经济守恒。
-回执恢复与 PM 刷新在筛选和最终领取工作时同样核对完整历史凭证，缺证据或身份冲突
+回执恢复在筛选和最终领取工作时仍核对完整历史凭证，缺证据或身份冲突
 不能触发新的外部操作。已经领取并产生的发送结果仍可保存，保留真实回执事实。
 
 ## 开平方向与持仓对照
@@ -535,7 +523,7 @@ claim/payload CAS 写入结果、重试决定和回执意图，最后进行外�
 Inbox 不可写时不发送无法持久化防重的通知；记录现有日志/status，存储恢复后继续协调。
 
 成功回执的内容截止于收敛时已知的 ledger 及 before-receipt 结果（如 combo）；不等待后续
-lifecycle timing、费用或 PM 刷新完成。这些后续结果继续由各自现有 status/audit 呈现，
+lifecycle timing 或费用完成。PM 刷新已退役。这些后续结果继续由各自现有 status/audit 呈现，
 不会追改冻结消息或新增辅助工作流通知。发送完成只更新投递记录与兼容投影。
 
 | 业务事实 | 用户回执 | 后续动作 |
@@ -670,13 +658,12 @@ Inbox 归属，避免先预览后并发发送。已有 send_started/unknown 视�
    和取消可达；子开关抑制沿原类别生效。
    断言唯一事件/lot，
    冻结内容、发送次数及持久化确认；不以函数返回成功替代投递事实。
-4. **正股成交币种与 PM 刷新提示**：以真实富途 push 行形状（`code=US.VOO`、`trd_market=US`，
-   行内既无 `currency` 也无 `market` 键）经 `normalize_trade_deal` 与
-   `_build_portfolio_refresh_intent`，断言 `execution_input["errors"] == []`、
-   `instrument_ref.currency`、`execution_input["currency"]` 与 `deal.currency` 同为 `USD`，
-   且意图非空、`request_id` 仍为 `stock-refresh:<sha256(deal_key)>`；同时断言 HK 正股为
-   `HKD`、期权币种仍只来自合约代码、symbol 无法解析时不产生意图，以及同一 raw payload
-   重复入 Inbox 不产生 `broker_economic_payload_conflict`。
+4. **原始 HK/US 股票与期权的独立录入**：按真实 push 行形状验证币种与经济输入；
+   覆盖 push/backfill、已开启 PM 读取和旧配置别名，以及写前暂时失败后的业务重试。
+   用 SQL 重建 NULL、未认领、仅尝试、未确认交接和历史已受理元数据，逐行验证四列
+   原 JSON/NULL 不变。期权正常入账、普通股票沿原边界处理、归属重试只生成一次事件；
+   监听重启、状态对账、关联补全、回执读回和 skipped 恢复不产生刷新请求/审计/重试。
+
 
 验证以现有 `test_trades_push_listener.py`、`test_private_storage.py`、
 `test_trade_receipt_recovery.py`、`test_trade_receipt_claim_fence.py`、
@@ -698,9 +685,9 @@ claim/settle 才推进业务重试到期时间，核对已确认缺失不会继�
 
 ## 审计
 
-trade-intake audit 只记录 `portfolio_refresh_hint_accepted` 或
-`portfolio_refresh_hint_failed`。前者证明 PM 接受了提示，不能作为持仓已刷新、
-已落库或已对账的证据。OM 不再保存 PM 刷新状态文件。
+trade-intake 继续记录原生成交、手续费、回执及生命周期审计，不新增刷新审计。
+历史 `portfolio_refresh_hint_accepted` / `portfolio_refresh_hint_failed` 记录只保留为
+历史证据；accepted 从来不证明持仓已经同步，不能改写它来表示迁移成功。
 
 ## 期权平仓两阶段状态
 
@@ -936,9 +923,7 @@ Inbox 经济 hash、原 state 条目、账户 ledger 证据行数和外部副作
 预览 hash 绑定原 Inbox 行、state 文件及账户内 lot、交易、case、evidence、
 source claim、allocation、通知 Outbox 的读回快照。富途 source 可是
 `futu:<account>:<physical>:<deal>` 或 `execution:v1:<hash>`；后一种仍须由
-保存的可信 source 与当前账户映射共同证明 account 和物理账户。已有回执
-或尚未尝试的 PM 刷新意图时拒绝自动恢复；已尝试的历史 PM 意图保留，
-本次不重新请求。
+保存的可信 source 与当前账户映射共同证明 account 和物理账户。已有回执时仍拒绝自动恢复；历史 PM 刷新元数据无论是否尝试均原值保留，不阻断此预览，也不重新请求。
 `--mode apply` 必须显式确认、操作人和预览 hash，且只在交易 intake writer
 停止、同一 writer lock 下按原 source 重领。重领前在锁内重算预览并 CAS
 核对原 Inbox 为 skipped、经济 hash、state 原版本、候选及 Outbox 摘要均未
@@ -948,14 +933,13 @@ duplicate。重处理由原 resolver/writer 执行，成功后更新原 state/In
 读回。跨 Inbox/state 提交崩溃或不确定写入先
 按 source claim 和 terminal event 读回，禁止盲目重放或直接删除 skipped
 标记。历史恢复在终态写入事务内把新 lifecycle Outbox 意图持久化为
-`suppressed`，重启前读回确保无 pending 意图；普通即时回执和新增 PM 刷新
-提示也默认抑制。重领到 pending 的 Inbox 行保存 `skipped_stock` 恢复标记，
+`suppressed`，重启前读回确保无 pending 意图；普通即时回执仍默认抑制；PM 刷新生成与发送已退役。重领到 pending 的 Inbox 行保存 `skipped_stock` 恢复标记，
 普通自动重试和回执恢复扫描跳过它；共享 Inbox claim 与普通 resume 也拒绝
 领取该标记，仅显式 `--recover-skipped` 可继续，中断后仍须通过同一预览/操作入口继续。
-恢复交易与真实通知/PM 外部请求分别授权。
+恢复交易与真实通知分别授权，PM 刷新入口不再提供。
 80P 现存 `handled/unresolved/ambiguous_lifecycle_case_match` 行也经由上述
 受控预览、哈希和 writer lock 恢复。原 state 与 Inbox 必须一致，且旧行无
-已发回执；新终态通知、即时回执与 PM 刷新同样抑制。
+已发回执；新终态通知与即时回执同样抑制，历史 PM 元数据保持原值。
 
 拒绝方案：价内作为指派证明（可能漏掉主动提前行权）、股票先到立即记指派
 （普通股票成交误归属）、为候选池新建表和状态机（已有 Inbox/证据 owner）、

@@ -17,41 +17,26 @@ and Bot design are defined in [ARCHITECTURE.md](ARCHITECTURE.md) and
 autonomous Agent. Internal Bot projects a pure-read subset from the same
 canonical registry.
 
-The Tool Gateway exposes the canonical pure-read portfolio tools defined in
-[`portfolio.TOOLS`](../src/application/agent_tools/portfolio.py).
-`portfolio_query` reads portfolio-management `health`, `accounts`, `overview`,
-`holdings`, `cash`, `nav`, `distribution`, and `full_report` views over a GET-only
-loopback HTTP boundary, subject to `portfolio_management.enabled`.
-`portfolio_pnl_bridge` reads portfolio capital facts while option PnL remains
-explicitly unavailable. `portfolio_cash_bridge` is unavailable until authoritative
-portfolio cash facts and combined option/assignment lifecycle cash are available.
-The four option-performance metrics do not supply these missing authorities;
-option net cash flow excludes the assignment/stock cash needed for a combined
-cash equation. These tools expose no portfolio writes or endpoint arguments.
+The canonical registry currently contains 45 tools, including 30 pure-read tools.
+`portfolio.TOOLS` retains only `portfolio_assignment_scenario` and
+`portfolio_greeks_stress`; native `query_cash_headroom`, `get_portfolio_context`
+and option analysis remain. `portfolio_query`, `portfolio_pnl_bridge` and
+`portfolio_cash_bridge` are retired and rejected by Tool Gateway, Agent CLI and
+Bot Control. Diagnostics omit them as well.
 
-Internal `om_chat` projects 29 business read tools from
-[`om_chat.scene.json`](../src/application/bot/om_chat.scene.json), including
-`portfolio_query`, `portfolio_pnl_bridge`, and `portfolio_assignment_scenario`.
-Portfolio reads retain `portfolio_management.enabled` and the canonical GET-only
-client; Bot also binds the selected US config and authorized `accounts`. Global
-portfolio account discovery and unscoped aggregate reads are rejected; use
-`project_context` for authorized account discovery. `portfolio_cash_bridge` stays
-retired, and `position_advice_read` is outside this Scene. Positions retain their
-existing events-only projection. Quality reads require an authorized account and selected market;
-the quality owner narrows dataset, runtime-check, incident and summary facts together.
-Account-wide option performance requires both US/HK read grants and authorization
-for the selected accounts in both trusted configurations. Its `config_key` remains
-a config selector. Symbol-config aliases are calibrated before authorization and
-the verified canonical symbol is bound to the selected configuration.
+PM integration now serves only GET `/api/v1/cash-flows` for withdrawal reserves
+and corrections, and read-only POST `/api/v1/analysis/valuation-evidence` for
+non-Futu asset supplementation. Both are gated by `portfolio_management.enabled`;
+valuation defaults to explicit `holdings_scope=non_futu` and rejects other scopes
+before calling PM. Holdings inclusion retains its separate configuration and
+risk-quality requirements. OM never sends trade-triggered holdings refreshes.
 
-`OM_BOT_TOOL_DISCOVERY=full|index` changes model visibility within this same
-allowlist. The default `index` supplies a short name/purpose index plus private
-`find_tools` and `get_tool_schema`; a hit activates its full Bot definition on the
-next model request. Explicit `full` supplies all 29 definitions. Existing memory and Control
-preview tools remain resident under their original conditions. Discovery does
-not change read or write authority; Tool Gateway availability and internal Bot
-projection remain separate boundaries. See [Bot design](BOT_DESIGN.md#工具发现模式)
-for recovery, audit, budget, and context limits.
+For separate account/holding/cash queries, the upper-level Agent uses the installed
+Mino in the corresponding instance: inspect `mino account list`,
+`mino holding --help`, `mino cash balance --help` and the relevant `--schema`,
+then use `--json`. OM does not forward these requests or promise equivalent old
+view evidence or PnL/cash bridges. The `om_chat` Scene sections below describe the
+retired historical Bot design, not current model-tool availability.
 
 ## Deterministic Control
 

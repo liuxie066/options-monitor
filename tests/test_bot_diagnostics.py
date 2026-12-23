@@ -73,7 +73,10 @@ def test_llm_check_allows_disabled_bot_without_api_key(tmp_path: Path) -> None:
     assert "bot_bot_portfolio_enabled" not in out["summary"]
     assert out["llm"]["enabled"] is False
     assert "runtime_status" in out["capabilities"]["pure_read_tools"]
-    assert "portfolio_query" in out["capabilities"]["pure_read_tools"]
+    assert len(out["capabilities"]["pure_read_tools"]) == 30
+    assert not {"portfolio_query", "portfolio_pnl_bridge", "portfolio_cash_bridge"} & set(out["capabilities"]["pure_read_tools"])
+    assert "portfolio_greeks_stress" in out["capabilities"]["pure_read_tools"]
+    assert "portfolio_assignment_scenario" in out["capabilities"]["pure_read_tools"]
     assert "manual_trade_open" not in out["capabilities"]["pure_read_tools"]
     assert out["llm"]["api_key_configured"] is False
     checks = {item["name"]: item for item in out["checks"]}

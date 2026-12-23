@@ -239,8 +239,6 @@ def test_process_payload_appends_ledger_persist_audit_on_applied(monkeypatch, tm
     assert any(event.get("phase") == "ledger_persisted" for event in events)
 
 
-
-
 def test_process_payload_close_invalidates_context_and_attaches_projection_diagnostics(tmp_path: Path) -> None:
     runtime_root = tmp_path / "runtime"
     account_ctx = runtime_root / "output_accounts" / "lx" / "state" / "option_positions_context.json"
@@ -935,7 +933,6 @@ def test_process_payload_records_non_option_deal_once_without_receipt(tmp_path: 
                 else None
             ),
             source=source,
-            portfolio_management_enabled=True,
         )
 
     out = _process("push", observe_receipt=True)
@@ -944,7 +941,7 @@ def test_process_payload_records_non_option_deal_once_without_receipt(tmp_path: 
 
     assert out["status"] == "skipped"
     assert out["reason"] == "not_option_deal"
-    assert out["portfolio_refresh_intent"]["account"] == "lx"
+    assert "portfolio_refresh_intent" not in out
     assert "portfolio_refresh_intent" not in replayed_backfill
     assert "portfolio_refresh_intent" not in replayed_push
     assert "receipt" not in out
@@ -1114,3 +1111,7 @@ def test_process_payload_preserves_confirmed_receipt_on_duplicate_skip(tmp_path:
     assert receipt["message_id"] == "msg-confirmed"
     assert receipt["attempt_count"] == 1
     assert any(event.get("phase") == "receipt_skipped" and event.get("deal_id") == "deal-duplicate-1" for event in events)
+
+
+from tests.pm_legacy_fixture import no_pm_refresh
+pytestmark = pytest.mark.usefixtures("no_pm_refresh")

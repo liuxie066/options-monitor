@@ -104,16 +104,11 @@ from src.application.trades.inbox import (
     resume_skipped_trade_payload,
     save_trade_payload_result,
     trade_payload_commit_scope,
-    claim_trade_payload_refresh_intent,
-    claim_trade_payload_refresh_intents,
-    list_pending_trade_payload_refresh_handoffs,
-    accept_trade_payload_refresh_handoff,
     enqueue_trade_payload,
     list_retryable_trade_payloads,
     list_trade_receipt_recovery_rows,
     prepare_trade_receipt_result,
     TradePayloadClaimLost,
-    list_unclaimed_trade_payload_refresh_intents,
     mark_trade_payload_retryable,
     mark_trade_payload_review,
     settle_trade_payload_result,
@@ -132,12 +127,7 @@ from src.application.ledger.api import (
     resolve_position_ledger_sqlite_path,
 )
 from src.application.runtime_paths import resolve_runtime_root
-from src.application.portfolio_management import (
-    PORTFOLIO_MANAGEMENT_DISABLED,
-    portfolio_management_enabled as is_portfolio_management_enabled,
-    portfolio_management_failure_code,
-    resolve_portfolio_management_client,
-)
+
 from src.application.trades.intake import (
     TRADE_INTAKE_SOURCE_CONTEXT_KEY,
     TRADE_INTAKE_SOURCE_CONTEXT_SCHEMA,
@@ -262,9 +252,8 @@ def _skipped_recovery_snapshot(
     economic_hash = str(saved.get("economic_payload_hash") or "")
     if not economic_hash:
         raise ValueError("saved economic payload hash is missing")
-    if saved.get("receipt") or (saved.get("portfolio_refresh_intent_json")
-                                and not saved.get("portfolio_refresh_attempted_at_ms")):
-        raise ValueError("existing receipt or pending PM refresh intent requires separate reconciliation")
+    if saved.get("receipt"):
+        raise ValueError("existing receipt requires separate reconciliation")
     state_bytes = state_path.read_bytes() if state_path.is_file() else b""
     state = load_trade_intake_state(state_path)
     entries = {identity: {
@@ -294,8 +283,7 @@ def _skipped_recovery_snapshot(
         "inbox_id": inbox_id, "broker_deal_key": key, "account": account,
         "economic_payload_hash": economic_hash, "state_entries": entries,
         **ledger_snapshot,
-        "receipt_suppressed": True, "portfolio_refresh_suppressed": True,
-        "prior_portfolio_refresh_attempted": bool(saved.get("portfolio_refresh_attempted_at_ms")),
+        "receipt_suppressed": True,
         "lifecycle_outbox_status": "suppressed", "dry_run": True,
     }
 
@@ -305,66 +293,6 @@ def _log(message: str) -> None:
     print(level + message, flush=True)
 
 
-def _dispatch_portfolio_refresh_intent(
-    intent: dict[str, str] | None,
-    *,
-    config: dict[str, Any],
-    audit_path: Path,
-    inbox_path: Path | None = None,
-    client: Any | None = None,
-    append_audit_fn: Callable[[Path, dict[str, Any]], Any] = append_trade_intake_audit,
-    log_fn: Callable[[str], Any] = _log,
-) -> None:
-    if not isinstance(intent, dict):
-        return
-    account = str(intent.get("account") or "").strip().lower()
-    request_id = str(intent.get("request_id") or "").strip()
-    event: dict[str, Any]
-    try:
-        resolved_client = resolve_portfolio_management_client(
-            config,
-            client=client,
-        )
-        if resolved_client == PORTFOLIO_MANAGEMENT_DISABLED:
-            event = {
-                "phase": "portfolio_refresh_hint_failed",
-                "account": account,
-                "request_id": request_id,
-                "failure_code": PORTFOLIO_MANAGEMENT_DISABLED,
-            }
-        else:
-            resolved_client.request_holdings_refresh(
-                account=account,
-                request_id=request_id,
-                timeout=2.0,
-            )
-            if inbox_path is not None:
-                accept_trade_payload_refresh_handoff(inbox_path, account=account, request_id=request_id)
-            event = {
-                "phase": "portfolio_refresh_hint_accepted",
-                "account": account,
-                "request_id": request_id,
-            }
-    except Exception as exc:
-        event = {
-            "phase": "portfolio_refresh_hint_failed",
-            "account": account,
-            "request_id": request_id,
-            "failure_code": (
-                "CONFIG_ERROR"
-                if isinstance(exc, ValueError)
-                else portfolio_management_failure_code(exc)
-            ),
-            "error_type": type(exc).__name__,
-        }
-    event["observed_at_utc"] = utc_now()
-    try:
-        append_audit_fn(audit_path, event)
-    except Exception as exc:
-        log_fn(
-            "[WARN] portfolio refresh hint audit failed "
-            f"phase={event['phase']} error_type={type(exc).__name__}"
-        )
 
 
 def _receipt_deal_snapshot(deal: Any) -> dict[str, Any]:
@@ -873,13 +801,6 @@ def _process_payload(
         resolve_trade_deal_fn=_resolve_with_wheel_intent,
         before_receipt_fn=_before_receipt,
         on_result_fn=_receipt,
-        portfolio_management_enabled=(
-            not recover_skipped
-            and
-            is_portfolio_management_enabled(config)
-            and (claim is None or (claim["delivery_purpose"] == "live"
-                                   and not claim.get("association_enrichment")))
-        ),
         retry_failed_deal=retry_failed_deal,
         source=source,
     )
@@ -1290,7 +1211,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     if apply_changes and control["confirmation_required"]:
         print(
-            "trade-intake apply mode writes trade_events, may request a PM holdings refresh, "
+            "trade-intake apply mode writes trade_events, "
             "and may send receipts; use --confirm or --yes"
         )
         return 2
@@ -1483,14 +1404,6 @@ def main(argv: list[str] | None = None) -> int:
                 source=str(saved_inbox["source"]) if saved_inbox else "manual",
                 allow_external_lookup=bool(apply_changes and not args.inbox_id),
             )
-            if (apply_changes and saved_inbox and not args.recover_skipped and saved_inbox["delivery_purpose"] == "live"
-                    and is_portfolio_management_enabled(cfg)):
-                _dispatch_portfolio_refresh_intent(
-                    claim_trade_payload_refresh_intent(saved_inbox_path, inbox_id=args.inbox_id),
-                    config=cfg,
-                    audit_path=manual_audit_path,
-                    inbox_path=saved_inbox_path,
-                )
         if saved_inbox and not apply_changes:
             result.update(inbox_id=saved_inbox["inbox_id"], delivery_purpose=saved_inbox["delivery_purpose"])
         if apply_changes:
@@ -2521,16 +2434,6 @@ def _run_listener_source_loop(
             )
             if fee_target is not None:
                 _enqueue_fee_target(fee_target)
-            if is_portfolio_management_enabled(cfg):
-                _dispatch_portfolio_refresh_intent(
-                    claim_trade_payload_refresh_intent(
-                        inbox_path,
-                        inbox_id=inbox_id,
-                    ),
-                    config=cfg,
-                    audit_path=audit_path,
-                    inbox_path=inbox_path,
-                )
         return result
 
     def _on_deal(payload: dict[str, Any]) -> None:
@@ -2692,7 +2595,6 @@ def _run_listener_source_loop(
     last_history_activity: float | None = None
     last_heartbeat_monotonic: float | None = None
     last_inbox_retry_monotonic: float | None = None
-    portfolio_refresh_cursor: str | None = None
     last_lifecycle_due_monotonic: float | None = None
     backfill_cfg = dict(source.get("backfill") or intake_cfg.get("backfill") or {})
     reconnect_floor_sec = max(1, int(source.get("reconnect_sec") or intake_cfg.get("reconnect_sec") or 5))
@@ -2850,38 +2752,6 @@ def _run_listener_source_loop(
                             )
                             _log(f"[WARN] inbox retry failed source={source.get('id')} error={type(exc).__name__}")
                             break
-                    if apply_changes and is_portfolio_management_enabled(cfg):
-                        try:
-                            refresh_mapping = {
-                                physical: label for physical, label in account_mapping.items()
-                                if physical in futu_account_ids
-                            }
-                            pending_handoffs = list_pending_trade_payload_refresh_handoffs(
-                                inbox_path, account_mapping=refresh_mapping,
-                                after_inbox_id=portfolio_refresh_cursor,
-                            )
-                            portfolio_refresh_cursor = (
-                                pending_handoffs[-1]["inbox_id"] if len(pending_handoffs) == 100 else None
-                            )
-                            for pending in pending_handoffs:
-                                _dispatch_portfolio_refresh_intent(
-                                    pending, config=cfg, audit_path=audit_path, inbox_path=inbox_path,
-                                )
-                            refresh_inbox_ids: dict[str, list[str]] = {}
-                            for candidate in list_unclaimed_trade_payload_refresh_intents(
-                                inbox_path, account_mapping=refresh_mapping,
-                            ):
-                                refresh_inbox_ids.setdefault(candidate["account"], []).append(candidate["inbox_id"])
-                            for account, inbox_ids in refresh_inbox_ids.items():
-                                intent = claim_trade_payload_refresh_intents(
-                                    inbox_path, inbox_ids=inbox_ids, account=account,
-                                )
-                                _dispatch_portfolio_refresh_intent(
-                                    intent, config=cfg, audit_path=audit_path, inbox_path=inbox_path,
-                                )
-                            status_state.pop("last_portfolio_refresh_recovery_error", None)
-                        except Exception as exc:
-                            status_state["last_portfolio_refresh_recovery_error"] = f"{type(exc).__name__}: {exc}"
                     last_inbox_retry_monotonic = now_mono
                     status_state["inbox"] = current_inbox_summary()
                     if (
@@ -3046,14 +2916,6 @@ def _run_listener_source_loop(
                                 on_result_fn=receipt_callback,
                                 process_payload_fn=(
                                     _process_payload_with_lifecycle_runtime
-                                ),
-                                dispatch_portfolio_refresh_fn=lambda intent: (
-                                    _dispatch_portfolio_refresh_intent(
-                                        intent,
-                                        config=cfg,
-                                        audit_path=audit_path,
-                                        inbox_path=inbox_path,
-                                    )
                                 ),
                                 process_lock=process_lock,
                                 inbox_path=inbox_path,

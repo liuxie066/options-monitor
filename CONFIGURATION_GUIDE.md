@@ -150,7 +150,7 @@ apply 重读并验证 PM scoped 来源质量。查询遇来源清单缺失、不
 保留已核验的直接券商基线并标 partial。不把 PM 补充现金计入直接券商的期权资金覆盖，
 也不把 Holdings 写入券商资金、持仓或 OM 期权账本。长桥现金估值、费用及身份限制见
 [情景设计](docs/PORTFOLIO_ASSIGNMENT_SCENARIO_DESIGN.md#券商与-pm-可选能力扩展2026-11-01)。
-`portfolio_management.enabled` 控制全局 PM 集成，
+`portfolio_management.enabled` 仅控制全局 PM 现金流及非富途估值读取，不发送成交刷新请求；旧 `trade_intake.holdings_sync.enabled` 保留带弃用提示的读取兼容，不能与新键同时设置。
 `portfolio.holdings.enabled` 只控制此情景补充。PM 尚未开启时，用 `--enable-pm` 将两个设置
 纳入同一次预览、确认和配置发布；预检失败或取消不会先留下已开启的 PM。关闭 Holdings 保留 PM 集成。
 PM 不可用时仍可预览开启目标，但 apply 会拒绝；关闭无需 PM 预检。

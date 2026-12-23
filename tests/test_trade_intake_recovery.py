@@ -1,4 +1,5 @@
 from __future__ import annotations
+from tests.pm_legacy_fixture import seed_legacy_refresh, refresh_rows
 
 import multiprocessing
 import json
@@ -15,21 +16,7 @@ import pytest
 from src.application.ledger.repository import SQLiteOptionPositionsRepository
 from src.application.trades.auto_intake import _process_payload
 from src.application.trades.deal_identity import broker_deal_key_from_payload
-from src.application.trades.inbox import (
-    TradePayloadClaimLost,
-    claim_trade_payload,
-    claim_trade_payload_refresh_intent,
-    enqueue_trade_payload,
-    list_retryable_trade_payloads,
-    mark_trade_payload_retryable,
-    mark_trade_payload_review,
-    read_trade_payload,
-    resume_trade_payload,
-    save_trade_payload_result,
-    trade_payload_commit_scope,
-    trade_payload_evidence_ref,
-    read_trade_source_evidence,
-)
+from src.application.trades.inbox import (TradePayloadClaimLost, claim_trade_payload, enqueue_trade_payload, list_retryable_trade_payloads, mark_trade_payload_retryable, mark_trade_payload_review, read_trade_payload, resume_trade_payload, save_trade_payload_result, trade_payload_commit_scope, trade_payload_evidence_ref, read_trade_source_evidence)
 from src.application.trades.inbox_authority import resolve_execution_inbox_path
 
 
@@ -187,17 +174,14 @@ def test_later_identity_conflict_keeps_existing_receipt_outcome(tmp_path, monkey
     assert read_trade_payload(inbox, inbox_id=inbox_id, read_only=True) == row
 
 
+@pytest.mark.parametrize("legacy_metadata", [(None, None, None), (11, None, None), (12, "legacy-handoff", None), (13, "accepted-handoff", 14)])
 @pytest.mark.parametrize("field", ["source_deal_id", "deal_id", "futu_deal_id"])
 @pytest.mark.parametrize("receipt_status", ["pending", "failed", "sent", "unknown"])
-def test_historical_identity_conflict_blocks_receipt_and_refresh_claims(
+def test_historical_identity_conflict_blocks_receipt_and_refresh_claims(legacy_metadata,
     tmp_path, monkeypatch, field, receipt_status,
 ):
     from src.application.trades.auto_intake import _reconcile_source_completion, recover_trade_intake_receipts
-    from src.application.trades.inbox import (
-        begin_trade_receipt_attempt, list_trade_receipt_recovery_rows,
-        list_unclaimed_trade_payload_refresh_intents, prepare_trade_receipt_result,
-        record_trade_payload_refresh_intent,
-    )
+    from src.application.trades.inbox import (begin_trade_receipt_attempt, list_trade_receipt_recovery_rows, prepare_trade_receipt_result)
 
     repo = SQLiteOptionPositionsRepository(tmp_path / "ledger.sqlite3")
     payload, inbox_id, key, source = _recorded_source_pending(repo, tmp_path)
@@ -211,7 +195,8 @@ def test_historical_identity_conflict_blocks_receipt_and_refresh_claims(
     with sqlite3.connect(inbox) as conn:
         conn.create_function("trade_inbox_writer_version", 0, lambda: 2)
         conn.execute("UPDATE trade_inbox SET receipt_json=? WHERE inbox_id=?", (json.dumps(envelope), inbox_id))
-    record_trade_payload_refresh_intent(inbox, inbox_id=inbox_id, intent={"account": "lx", "request_id": "old-intent"})
+    seed_legacy_refresh(inbox, inbox_id=inbox_id, intent={"account": "lx", "request_id": "old-intent"}, attempted=legacy_metadata[0], handoff=legacy_metadata[1], accepted=legacy_metadata[2])
+    legacy_refresh_before = refresh_rows(inbox)
     _enqueue_legacy_source_conflict(monkeypatch, inbox, payload={**payload, field: "other-fill"}, key=key, repo=repo)
     before = read_trade_payload(inbox, inbox_id=inbox_id, read_only=True)
     assert before["status"] == "handled"
@@ -220,7 +205,7 @@ def test_historical_identity_conflict_blocks_receipt_and_refresh_claims(
     assert reconciled["deferred"] == [{"deal_id": key, "reason": "inbox_source_identity_conflict"}]
     assert source["state_path"].read_bytes() == state_bytes
     assert list_trade_receipt_recovery_rows(inbox, account_ids=["123"]) == []
-    assert list_unclaimed_trade_payload_refresh_intents(inbox, account_mapping={"123": "lx"}) == []
+    assert refresh_rows(inbox) == legacy_refresh_before
     recovered = recover_trade_intake_receipts(repo=repo, source=source,
         receipt_callback=lambda _: pytest.fail("historical conflict must not reach delivery"), stop_event=threading.Event())
     assert recovered == {"checked": 0, "sent": 0, "errors": []}
@@ -230,17 +215,15 @@ def test_historical_identity_conflict_blocks_receipt_and_refresh_claims(
     assert begin_trade_receipt_attempt(inbox, inbox_id=inbox_id, route={"target": "test"}, message="old") == {
         "claimed": False, "status": "suppressed", "reason": "inbox_source_identity_conflict",
     }
-    assert claim_trade_payload_refresh_intent(inbox, inbox_id=inbox_id) is None
+    assert refresh_rows(inbox) == legacy_refresh_before
     assert read_trade_payload(inbox, inbox_id=inbox_id, read_only=True) == before
 
 
+@pytest.mark.parametrize("legacy_metadata", [(None, None, None), (11, None, None), (12, "legacy-handoff", None), (13, "accepted-handoff", 14)])
 @pytest.mark.parametrize("stage", ["prepare", "send", "refresh"])
-def test_historical_evidence_only_race_blocks_external_claim(tmp_path, monkeypatch, stage):
+def test_historical_evidence_only_race_blocks_external_claim(legacy_metadata, tmp_path, monkeypatch, stage):
     from src.application.trades import auto_intake
-    from src.application.trades.inbox import (
-        begin_trade_receipt_attempt, list_unclaimed_trade_payload_refresh_intents,
-        record_trade_payload_refresh_intent,
-    )
+    from src.application.trades.inbox import begin_trade_receipt_attempt
 
     repo = SQLiteOptionPositionsRepository(tmp_path / "ledger.sqlite3")
     payload, inbox_id, key, source = _recorded_source_pending(repo, tmp_path)
@@ -254,10 +237,11 @@ def test_historical_evidence_only_race_blocks_external_claim(tmp_path, monkeypat
         assert read_trade_payload(inbox, inbox_id=inbox_id, read_only=True) == before
         before_claim.append(before)
     if stage == "refresh":
-        record_trade_payload_refresh_intent(inbox, inbox_id=inbox_id, intent={"account": "lx", "request_id": "old-intent"})
-        assert len(list_unclaimed_trade_payload_refresh_intents(inbox, account_mapping={"123": "lx"})) == 1
+        seed_legacy_refresh(inbox, inbox_id=inbox_id, intent={"account": "lx", "request_id": "old-intent"}, attempted=legacy_metadata[0], handoff=legacy_metadata[1], accepted=legacy_metadata[2])
+        legacy_refresh_before = refresh_rows(inbox)
+        assert refresh_rows(inbox) == legacy_refresh_before
         append_conflict()
-        assert claim_trade_payload_refresh_intent(inbox, inbox_id=inbox_id) is None
+        assert refresh_rows(inbox) == legacy_refresh_before
     else:
         if stage == "prepare":
             prepare = auto_intake.prepare_trade_receipt_result
@@ -439,17 +423,14 @@ def test_canonical_completion_retries_inbox_before_source_without_economic_repla
     assert read_trade_payload(inbox, inbox_id=recorded["inbox_id"], read_only=True) == settled_row
 
 
+@pytest.mark.parametrize("legacy_metadata", [(None, None, None), (11, None, None), (12, "legacy-handoff", None), (13, "accepted-handoff", 14)])
 @pytest.mark.parametrize("legacy_key", [False, True])
 @pytest.mark.parametrize("prepare_receipt_again", [False, True])
-def test_order_enrichment_preserves_interrupted_reconciliation_proof(
+def test_order_enrichment_preserves_interrupted_reconciliation_proof(legacy_metadata,
     tmp_path, monkeypatch, legacy_key, prepare_receipt_again,
 ):
     from src.application.trades import auto_intake, state_reconcile
-    from src.application.trades.inbox import (
-        begin_trade_receipt_attempt, list_trade_receipt_recovery_rows,
-        list_unclaimed_trade_payload_refresh_intents, prepare_trade_receipt_result,
-        record_trade_payload_refresh_intent,
-    )
+    from src.application.trades.inbox import (begin_trade_receipt_attempt, list_trade_receipt_recovery_rows, prepare_trade_receipt_result)
     from src.application.trades.state import load_trade_intake_state, write_trade_intake_state
 
     repo = SQLiteOptionPositionsRepository(tmp_path / "ledger.sqlite3")
@@ -468,7 +449,8 @@ def test_order_enrichment_preserves_interrupted_reconciliation_proof(
     with sqlite3.connect(inbox) as conn:
         conn.create_function("trade_inbox_writer_version", 0, lambda: 2)
         conn.execute("UPDATE trade_inbox SET receipt_json=? WHERE inbox_id=?", (json.dumps(envelope), inbox_id))
-    record_trade_payload_refresh_intent(inbox, inbox_id=inbox_id, intent={"account": "lx", "request_id": "old-intent"})
+    seed_legacy_refresh(inbox, inbox_id=inbox_id, intent={"account": "lx", "request_id": "old-intent"}, attempted=legacy_metadata[0], handoff=legacy_metadata[1], accepted=legacy_metadata[2])
+    legacy_refresh_before = refresh_rows(inbox)
     previous = read_trade_payload(inbox, inbox_id=inbox_id, read_only=True)
     path = tmp_path / "push" / "state.json"
     state = load_trade_intake_state(path)
@@ -510,10 +492,9 @@ def test_order_enrichment_preserves_interrupted_reconciliation_proof(
     assert diagnostics["previous_receipt_envelope"] == previous["receipt_envelope"]
     assert after["receipt_envelope"] == previous["receipt_envelope"]
     assert after["portfolio_refresh_intent_json"] == previous["portfolio_refresh_intent_json"]
-    assert after["portfolio_refresh_attempted_at_ms"] is None
+    assert after['portfolio_refresh_attempted_at_ms'] == legacy_metadata[0]
     assert list_trade_receipt_recovery_rows(inbox, account_ids=["123"]) == []
-    assert list_unclaimed_trade_payload_refresh_intents(inbox, account_mapping={"123": "lx"}) == []
-    assert claim_trade_payload_refresh_intent(inbox, inbox_id=inbox_id) is None
+    assert refresh_rows(inbox) == legacy_refresh_before
     assert not begin_trade_receipt_attempt(inbox, inbox_id=inbox_id, route={}, message="old")["claimed"]
     events, lots = repo.list_trade_events(), repo.list_position_lots()
     assert len(events) == len(lots) == 1
@@ -868,7 +849,7 @@ def test_listener_local_recovery_retries_while_opend_unavailable(tmp_path, monke
     def unexpected(*args, **kwargs):
         pytest.fail("offline recovery must not collect or deliver")
     monkeypatch.setattr(auto_intake, "reconcile_due_lifecycle_cases_for_source", unexpected)
-    monkeypatch.setattr(auto_intake, "_dispatch_portfolio_refresh_intent", unexpected)
+    monkeypatch.setattr(auto_intake, "_dispatch_portfolio_refresh_intent", unexpected, raising=False)
     before = repo.list_trade_events(), repo.list_position_lots()
     assert auto_intake._run_listener_source_loop(
         source=source, repo=repo, cfg={}, cfg_path=tmp_path / "config.json", runtime_root=tmp_path,
@@ -1271,7 +1252,7 @@ def test_file_review_cannot_revoke_claim_during_economic_commit(tmp_path: Path, 
             pytest.fail("review completed before this second commit")
 
 
-def test_saved_result_keeps_pm_intent_atomic_and_claimable_once(tmp_path: Path) -> None:
+def test_saved_result_does_not_create_or_modify_legacy_refresh_metadata(tmp_path: Path) -> None:
     repo = SQLiteOptionPositionsRepository(tmp_path / "ledger.sqlite3")
     inbox = resolve_execution_inbox_path(repo, tmp_path / "unused.sqlite3")
     payload = _execution()
@@ -1286,18 +1267,15 @@ def test_saved_result_keeps_pm_intent_atomic_and_claimable_once(tmp_path: Path) 
     current = read_trade_payload(inbox, inbox_id=inbox_id, read_only=True)
     assert current["result"] == enriched_result
     assert enriched_result["portfolio_refresh_intent"] == result["portfolio_refresh_intent"]
-    assert json.loads(current["portfolio_refresh_intent_json"]) == intent
+    assert current["portfolio_refresh_intent_json"] is None
     assert current["portfolio_refresh_attempted_at_ms"] is None
 
-    with pytest.raises(ValueError, match="portfolio refresh intent conflict"):
-        save_trade_payload_result(inbox, claim=claim, result={
-            "status": "changed", "portfolio_refresh_intent": {**intent, "request_id": "different"},
-        })
-    assert read_trade_payload(inbox, inbox_id=inbox_id, read_only=True) == current
-    # A recovery result may omit the already-saved intent; it must remain available.
+    save_trade_payload_result(inbox, claim=claim, result={
+        "status": "changed", "portfolio_refresh_intent": {**intent, "request_id": "different"},
+    })
+    assert read_trade_payload(inbox, inbox_id=inbox_id)["portfolio_refresh_intent_json"] is None
     save_trade_payload_result(inbox, claim=claim, result={"status": "skipped"})
-    assert claim_trade_payload_refresh_intent(inbox, inbox_id=inbox_id) == intent
-    assert claim_trade_payload_refresh_intent(inbox, inbox_id=inbox_id) is None
+    assert read_trade_payload(inbox, inbox_id=inbox_id)["portfolio_refresh_intent_json"] is None
 
 
 def test_new_known_associations_fence_old_claim_and_survive_original_payload_retry(tmp_path: Path, monkeypatch) -> None:
@@ -2038,7 +2016,7 @@ def test_stock_fallback_scope_through_real_inbox(tmp_path, monkeypatch, lot_acco
                "side": "buy", "position_effect": None, "quantity": "100"}
     def no_external(*args, **kwargs):
         pytest.fail("isolated stock intake must not contact an external service")
-    monkeypatch.setattr("src.application.trades.auto_intake._dispatch_portfolio_refresh_intent", no_external)
+    monkeypatch.setattr("src.application.trades.auto_intake._dispatch_portfolio_refresh_intent", no_external, raising=False)
     before = repo.list_trade_events(), repo.list_position_lots()
     config = {"portfolio_management": {"enabled": True}}
     result = _process(repo, tmp_path, "scope", payload, config=config)
@@ -2058,14 +2036,11 @@ def test_stock_fallback_scope_through_real_inbox(tmp_path, monkeypatch, lot_acco
     assert all(item["raw_payload"]["external_execution_id"] == "scope-stock" for item in source)
     if not accepted:
         assert row["status"] == "handled"
-        assert result["portfolio_refresh_intent"]["account"] == "lx"
-        assert claim_trade_payload_refresh_intent(inbox, inbox_id=result["inbox_id"]) == result["portfolio_refresh_intent"]
+        assert "portfolio_refresh_intent" not in result
         replay = _process(repo, tmp_path, "scope", payload, config=config)
-        assert replay["portfolio_refresh_intent"] == result["portfolio_refresh_intent"]
-        assert claim_trade_payload_refresh_intent(inbox, inbox_id=result["inbox_id"]) is None
+        assert "portfolio_refresh_intent" not in replay
         assert len(repo.list_trade_lifecycle_evidence()) == 0
         assert (repo.list_trade_events(), repo.list_position_lots()) == before
-
 
 
 def _stock_context_fixture(tmp_path):
@@ -2268,7 +2243,6 @@ def test_lifecycle_context_recovery_changed_observation_keeps_claim_and_sends_no
     assert row["result"]["retry_policy"]["attempt_count"] == 1
 
 
-
 @pytest.mark.parametrize("changes", [
     {"receipt_kind": "recorded"}, {"receipt_kind": "verification_pending"},
     {"status": "applied"}, {"diagnostics": {"exception_stage": "resolve", "write_outcome": "not_started", "retryable": True}},
@@ -2306,3 +2280,7 @@ def test_lifecycle_context_marker_in_raw_payload_is_not_trusted(tmp_path):
     assert recovered["receipt_kind"] == "verification_pending"
     assert recovered["diagnostics"]["retryable"] is False
     assert len(repo.list_trade_lifecycle_evidence()) == 1
+
+
+from tests.pm_legacy_fixture import no_pm_refresh
+pytestmark = pytest.mark.usefixtures("no_pm_refresh")
