@@ -4,6 +4,7 @@ import argparse
 from datetime import date, datetime, time, timedelta, timezone
 import json
 import sqlite3
+import sys
 from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -43,6 +44,7 @@ from src.interfaces.cli.cli_runtime import (
     emit_error_json,
     emit_json,
     is_json_mode,
+    parse_cli_invocation,
 )
 from src.interfaces.cli.ledger_write_safety import add_write_flags as _add_write_flags
 from src.interfaces.cli.ledger_write_safety import guard_ledger_write as _guard_write
@@ -174,7 +176,8 @@ def main(argv: list[str] | None = None) -> int:
     _add_write_flags(p_allocate, high_risk=True)
 
     attach_global_flags_to_parser(parser)
-    json_flag = is_json_mode() or bool(argv and "--json" in argv)
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    json_flag = is_json_mode() or parse_cli_invocation(raw_argv).json_mode
     if json_flag:
         with capture_argparse_stderr() as err_buf:
             try:
@@ -286,7 +289,7 @@ def main(argv: list[str] | None = None) -> int:
         try:
             payload = show_trade_event_review(repo, event_id=args.event_id)
         except ValueError as exc:
-            if args.format == "json" or is_json_mode():
+            if json_flag:
                 return emit_error_json(
                     AgentToolError(code="INPUT_ERROR", message=str(exc)),
                     tool_name="trade-events.show",
@@ -334,7 +337,7 @@ def main(argv: list[str] | None = None) -> int:
                 else preview_void_trade_event(repo, event_id=args.event_id, reason=args.reason)
             )
         except ValueError as exc:
-            if args.format == "json" or is_json_mode():
+            if json_flag:
                 return emit_error_json(
                     AgentToolError(code="INPUT_ERROR", message=str(exc)),
                     tool_name="trade-events.void",
@@ -377,7 +380,7 @@ def main(argv: list[str] | None = None) -> int:
                 else preview_repair_trade_event(repo, event_id=args.event_id, overrides=overrides, reason=args.reason)
             )
         except (ValueError, RuntimeError, OSError) as exc:
-            if args.format == "json" or is_json_mode():
+            if json_flag:
                 return emit_error_json(
                     AgentToolError(code="INPUT_ERROR", message=str(exc)),
                     tool_name="trade-events.repair",

@@ -324,6 +324,12 @@ def attach_global_flags_to_parser(parser: argparse.ArgumentParser) -> None:
 
 
 def apply_json_mode_to_namespace(args: argparse.Namespace) -> argparse.Namespace:
+    if is_no_local_env_file() and hasattr(args, "no_local_env_file"):
+        args.no_local_env_file = True
+    if explicit_env_file() is not None and hasattr(args, "env_file") and not getattr(args, "env_file", None):
+        args.env_file = explicit_env_file()
+    if explicit_runtime_root() is not None and hasattr(args, "runtime_root") and not getattr(args, "runtime_root", None):
+        args.runtime_root = explicit_runtime_root()
     if not is_json_mode():
         return args
     if hasattr(args, "json"):

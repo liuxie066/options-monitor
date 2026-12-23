@@ -656,13 +656,13 @@ def handle_run_command(
 ) -> int:
     if args.run_command == "tick":
         if run_tick_fn is not run_tick:
+            if not is_json_mode():
+                return int(run_tick_fn(_tick_argv(args)))
             rc = int(run_tick_fn(_tick_argv(args)))
-            if is_json_mode():
-                result = TickExecutionResult(rc=rc, run_created=False, no_send=bool(args.no_send))
-                payload, final_rc = _build_tick_json_response(result, smoke=bool(args.smoke))
-                emit_json(payload)
-                return final_rc
-            return rc
+            result = TickExecutionResult(rc=rc, run_created=False, no_send=bool(args.no_send))
+            payload, final_rc = _build_tick_json_response(result, smoke=bool(args.smoke))
+            emit_json(payload)
+            return final_rc
         result = execute_tick(_tick_argv(args))
         if is_json_mode():
             payload, final_rc = _build_tick_json_response(result, smoke=bool(args.smoke))

@@ -790,8 +790,10 @@ def test_finding07_single_json_on_all_failure_chains_with_open_stdin(tmp_path: P
         ["scheduler", "--config", str(bad_json_sched), "--json"],
         # (e) bare `om --json` with no subcommand
         ["--json"],
-        # (f) trade-events show missing event (ValueError path)
+        # (f) trade-events show missing event (argparse + ValueError paths)
         ["trade-events", "show", "--event-id", "nonexistent-evt-999", "--runtime-root", str(root), "--json"],
+        ["trade-events", "show", "nonexistent-evt-999", "--runtime-root", str(root), "--json"],
+        ["trade-events", "void", "nonexistent-evt-999", "--dry-run", "--runtime-root", str(root), "--json"],
         # (g) wheel end apply+confirm with ledger guard failure (must emit ONLY ONE JSON, never two!)
         [
             "wheel", "end",
@@ -816,3 +818,90 @@ def test_finding07_single_json_on_all_failure_chains_with_open_stdin(tmp_path: P
         assert isinstance(parsed, dict), f"expected JSON dict for {argv}"
         assert parsed.get("ok") is False, f"expected ok=False for {argv}: {parsed}"
         assert isinstance(parsed.get("error"), dict) and parsed["error"].get("code")
+
+
+def test_leading_vs_trailing_no_local_env_file_setup_check_and_settings_isolation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Leading --no-local-env-file must propagate past main.py stripping so setup check / settings never read repo/.env/options-monitor.env; legacy trailing setup check --no-local-env-file (no --json) keeps user_record while still ignoring repo/.env/options-monitor.env."""
+    from src.application.config_yaml_init import create_starter_config
+
+    work = tmp_path.resolve()
+    fake_repo = work / "fake_repo"
+    fake_repo.mkdir()
+    (fake_repo / "om").write_text("#!/bin/sh\n", encoding="utf-8")
+    (fake_repo / "src").mkdir()
+    (fake_repo / "VERSION").write_text((REPO / "VERSION").read_text(encoding="utf-8"), encoding="utf-8")
+
+    poison_env_rt = work / "poison_from_repo_env"
+    poison_env_rt.mkdir()
+    (fake_repo / ".env").mkdir()
+    repo_env_file = fake_repo / ".env" / "options-monitor.env"
+    repo_env_file.write_text(f"OM_RUNTIME_ROOT={poison_env_rt}\n", encoding="utf-8")
+    os.chmod(repo_env_file, 0o600)
+
+    fake_home = work / "fake_home"
+    starter_rt = work / "starter_rt"
+    record = fake_home / ".config" / "options-monitor" / "runtime-root"
+    create_starter_config(
+        account_label="lx",
+        repo_root=REPO,
+        output_config_yaml_path=starter_rt / "config.yaml",
+        runtime_output_dir=starter_rt,
+        bot_output_config_path=starter_rt / "resolved" / "config.bot.json",
+        markets=["us"],
+        us_symbols=["AAPL"],
+        record_path=record,
+    )
+
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.delenv("OM_RUNTIME_ROOT", raising=False)
+    monkeypatch.delenv("OM_ENV_FILE", raising=False)
+    monkeypatch.setattr(cli_main, "repo_base", lambda: fake_repo)
+
+    # 1. Legacy trailing `setup check ... --no-local-env-file` (no --json): reads user_record, ignores repo/.env/options-monitor.env.
+    rc_legacy = cli_main.main(["setup", "check", "--market", "us", "--no-local-env-file"], discover_local=True)
+    assert rc_legacy == 2
+    legacy_checks = {c["name"]: c for c in json.loads(capsys.readouterr().out)["data"]["checks"]}
+    assert legacy_checks["runtime_root"]["value"]["source"] == "user_record"
+    assert Path(legacy_checks["runtime_root"]["value"]["runtime_root"]).resolve() == starter_rt.resolve()
+    assert legacy_checks["config.us"]["value"]["config_path"] == str(starter_rt / "config.us.json")
+
+    # 2. Leading or machine-mode `--no-local-env-file` blocks BOTH repo/.env/options-monitor.env AND user_record.
+    for argv in (
+        ["setup", "check", "--market", "us", "--no-local-env-file", "--json"],
+        ["--json", "setup", "check", "--market", "us", "--no-local-env-file"],
+        ["--no-local-env-file", "setup", "check", "--market", "us"],
+        ["--no-local-env-file", "--json", "setup", "check", "--market", "us"],
+        ["--json", "--no-local-env-file", "setup", "check", "--market", "us"],
+    ):
+        rc = cli_main.main(argv, discover_local=True)
+        assert rc == 2, f"unexpected rc={rc} for {argv}"
+        checks = {c["name"]: c for c in json.loads(capsys.readouterr().out)["data"]["checks"]}
+        rt_val = checks["runtime_root"]["value"]
+        assert rt_val["source"] == "repo_default", f"expected repo_default for {argv}, got {rt_val}"
+        assert Path(rt_val["runtime_root"]).resolve() == fake_repo.resolve(), f"leaked runtime_root for {argv}: {rt_val}"
+
+    # 3. Leading `--no-local-env-file` also propagates to `settings inspect` so repo/.env/options-monitor.env is never loaded.
+    rc_settings = cli_main.main(["--no-local-env-file", "settings", "inspect", "--json"], discover_local=True)
+    assert rc_settings == 0
+    settings_data = json.loads(capsys.readouterr().out)["data"]
+    assert settings_data.get("env_file_loaded") is False
+    assert settings_data.get("env_file") is None
+
+    # 4. Leading `--env-file <explicit> --no-local-env-file` propagates explicit env-file while still blocking repo/.env/options-monitor.env and user_record.
+    explicit_rt = work / "explicit_env_rt"
+    explicit_rt.mkdir()
+    explicit_env = work / "explicit.env"
+    explicit_env.write_text(f"OM_RUNTIME_ROOT={explicit_rt}\n", encoding="utf-8")
+    os.chmod(explicit_env, 0o600)
+    rc_explicit = cli_main.main(
+        ["--env-file", str(explicit_env), "--no-local-env-file", "setup", "check", "--market", "us"],
+        discover_local=True,
+    )
+    assert rc_explicit == 2
+    explicit_checks = {c["name"]: c for c in json.loads(capsys.readouterr().out)["data"]["checks"]}
+    assert explicit_checks["runtime_root"]["value"]["source"] == "env:OM_RUNTIME_ROOT"
+    assert Path(explicit_checks["runtime_root"]["value"]["runtime_root"]).resolve() == explicit_rt.resolve()

@@ -20,9 +20,11 @@ from src.application.settings import (
     snapshot_bootstrapped_env_file_sources,
 )
 from src.interfaces.cli.cli_runtime import (
+    is_json_mode,
     is_schema_invocation,
     is_stage2_new_machine_command,
     is_top_level_version_invocation,
+    parse_cli_invocation,
 )
 
 
@@ -57,7 +59,13 @@ def command_environment(
         return
     before = dict(os.environ)
     before_sources = snapshot_bootstrapped_env_file_sources()
-    no_local_env = "--no-local-env-file" in argv
+    invocation = parse_cli_invocation(argv)
+    no_local_env = invocation.no_local_env_file
+    legacy_setup_check = (
+        argv[:2] == ["setup", "check"]
+        and not is_json_mode()
+        and not invocation.json_mode
+    )
     env_file = _option(argv, "--env-file") or before.get("OM_ENV_FILE")
     root = _option(argv, "--runtime-root", "--rebuild-runtime-root")
     source = "argument"
@@ -106,7 +114,7 @@ def command_environment(
         finally:
             # Bootstrap can fail after setting some keys; those also belong to us.
             changed = {key for key in before.keys() | os.environ.keys() if before.get(key) != os.environ.get(key)}
-        with user_record_discovery_scope(allow=not no_local_env):
+        with user_record_discovery_scope(allow=(not no_local_env) or legacy_setup_check):
             with command_env_file_scope(resolved_env_file, raw_env_file=env_file):
                 with runtime_root_scope(root, source=source):
                     yield
