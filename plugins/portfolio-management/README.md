@@ -19,8 +19,11 @@ The existing infrastructure import is a compatibility constructor plus contract
 exports. HTTP transport now lives in `om_pm_plugin.client`; exceptions, endpoint
 constants and evidence validators have one core owner. Existing HTTP behavior,
 loopback restrictions, scope/provenance validation and no-retry semantics remain.
-The existing durable refresh endpoint is retained, not extended with new trade
-synchronization or trading behavior.
+Only GET `/api/v1/cash-flows` (withdrawal reserves/corrections) and read-only POST
+`/api/v1/analysis/valuation-evidence` (non-Futu holdings) remain. Valuation defaults
+to explicit `holdings_scope=non_futu`; other scopes are rejected before transport.
+View/capital-fact reads and holdings refresh writes are retired. OM does not
+send or retry trade-triggered refresh requests.
 
 Service upgrades preserve the current instance's installed package independently
 of its enabled setting. A release with plugin support respects explicit uninstall;

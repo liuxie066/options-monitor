@@ -108,12 +108,10 @@
 - `symbol_config_read`
 - `manage_symbols`
 
-### 收益与桥接
+### 收益
 
 - `option_performance_report`
 - `trade_attribution_read`
-- `portfolio_pnl_bridge`
-- `portfolio_cash_bridge`
 
 `option_performance_report` 默认 `period=mtd, basis=terminated`，查询“本月已终结期权净收益”。
 按期间内实际平仓、到期、指派或行权的份额选取，包含以前开仓的期权及部分平仓；
@@ -144,33 +142,13 @@ CLI 对应 `./om option-performance report --basis cashflow|opening_cohort`。
 - `option_positions_read`
 - `query_cash_headroom`
 - `get_portfolio_context`
-- `portfolio_query`
 - `portfolio_assignment_scenario`
 - `portfolio_greeks_stress`（只读账户级组合 Greeks 1σ 归一化与 2D 压力网格；支持 `live_read` 与 `frozen_run`，对应 CLI `./om portfolio risk-grid`）
-- `portfolio_pnl_bridge`
 
 账户事实必须通过对应工具取得，保留账户、来源、币种和数据时间；不能用记忆、旧回答或自行推算补齐。
-`portfolio_query` 返回 PM 的记录，不等同于券商实时资金。其 `scope` 是实际 HTTP 查询范围；
-PM v1 部分响应不回传账户，因此 `assessment.scope_binding=request` 不声称独立验证了响应账户。
-响应中出现与请求矛盾的账户时，适配器返回错误，不把其他账户的数据重新标成请求账户。
+`portfolio_query`、`portfolio_pnl_bridge`、`portfolio_cash_bridge` 已退役，旧名调用返回未知工具。组合账户、持仓和现金的快捷查询由上层 Agent 在对应实例使用已安装的 Mino 分别读取：先查 `mino account list`，按 `mino holding --help`、`mino cash balance --help` 和对应 `--schema` 选择参数，再用 `--json` 取得结构化结果。OM 不转发调用，不保证旧证据字段或收益桥等价。
 
-`portfolio_pnl_bridge.combined.account_coverage` 声明资金事实的账户覆盖：`included_accounts`
-列出资金事实有效的纳入账户，`missing_accounts` 列出资金事实不可用的请求账户；`status`
-分别为 `complete`、`partial` 或 `unavailable`。汇总金额仅覆盖纳入账户，不能把部分账户小计
-当成全部请求账户合计。账户覆盖齐全不代表期权 PnL 分解可用；各账户结束日期不一致时，
-`combined` 仍返回 `account_end_date_mismatch` 且不返回汇总金额。逐账户失败原因和文本披露保留。
-
-普通 PM 查询新增 `coverage` 与 `assessment`。`assessment.status=reported_facts_only`
-只支持引用 `supported_claims` 中的数据源报告事实；`unable` 表示当前账户结论无法判断。
-外层 `ok=true` 只表示调用成功。缺少完整记录数、局部失败、缺少有效时间或来源标记过期时，
-原始记录仍保留用于诊断，但不能当成完整、当前账户事实。`freshness.observed_at_utc` 是来源时间，
-`retrieved_at_utc` 是读取时间，不能刷新旧事实；时效政策由 PM 数据集负责，不混用券商现金 TTL。
-`full_report` 的完整性只针对报告摘要，不代表完整持仓清单；分布和历史查询也只覆盖所请求的视图。
-
-`portfolio_query(view=cash)` 包含 cash 与 MMF，`amount` / `by_currency` 保留 PM 原始持仓数量和
-声明币种，不证明货基赎回价值、可提现余额或可交易资金。未返回券商、币种等字段就标注未观测；
-不能按港股持仓猜测现金为 HKD，也不能因加总相等而断言不存在重复资产。资产占比优先读取
-`distribution` / `overview`，不从历史答案或不完整明细拼凑总额。
+PM 插件仅保留出金预留/核对的 cash-flows GET，以及非富途估值的 valuation-evidence 只读 POST。后者省略范围也显式发送 `non_futu`，强验响应账户、范围、来源库存、数量与质量；非法范围在调用前拒绝。`portfolio_management.enabled` 默认关闭，`portfolio.holdings.enabled` 另外控制资产补充。
 
 CSP 现金担保与余量使用 `query_cash_headroom`。其 `assessment.supported_claims`
 复用现有现金快照、占用完整性与汇率资格；原币可用不代表 CNY 合计可用。

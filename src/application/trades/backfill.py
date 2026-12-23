@@ -10,7 +10,6 @@ from zoneinfo import ZoneInfo
 
 from domain.domain.trade_account_identity import extract_primary_account_id
 from src.application.ledger.api import assigned_stock_event_log
-from src.application.portfolio_management import portfolio_management_enabled
 from src.application.trades.deal_identity import (
     broker_deal_key_from_payload,
     completed_ledger_deal_keys,
@@ -22,7 +21,6 @@ from src.application.trades.lifecycle_reconciliation import discover_lifecycle_c
 from src.application.trades.inbox_authority import resolve_execution_inbox_path
 from src.application.trades.inbox import (
     TRADE_INTAKE_ADAPTER_VERSIONS,
-    claim_trade_payload_refresh_intents,
     enqueue_trade_payload,
     mark_trade_payload_handled,
     read_trade_payload,
@@ -141,7 +139,6 @@ def run_history_backfill(
     backfill_config: dict[str, Any],
     on_result_fn: Callable[[dict[str, Any]], dict[str, Any] | None] | None,
     process_payload_fn: Callable[..., dict[str, Any]],
-    dispatch_portfolio_refresh_fn: Callable[[dict[str, str]], Any] | None = None,
     process_lock: Any | None = None,
     inbox_path: Path | None = None,
     checkpoint_path: Path | None = None,
@@ -154,8 +151,6 @@ def run_history_backfill(
     Source-scoped recheck cursors record attempted batches, including provider
     failures, separately from successful-window coverage. Preview advances neither.
     """
-    refresh_enabled = bool(apply_changes and dispatch_portfolio_refresh_fn is not None
-                           and portfolio_management_enabled(config))
     if apply_changes:
         inbox_path = resolve_execution_inbox_path(
             repo, inbox_path or state_path.with_name("trade_intake_inbox.sqlite3")
@@ -272,7 +267,6 @@ def run_history_backfill(
     last_result: dict[str, Any] | None = None
     durable_queue_complete = True
     durable_accounts = dict.fromkeys(scopes, True)
-    portfolio_refresh_inbox_ids: list[str] = []
     fee_targets: set[tuple[str, str, str, str]] = set()
     try:
         lifecycle_accounts = _lifecycle_discovery_accounts(
@@ -447,8 +441,6 @@ def run_history_backfill(
                         inbox_id=inbox_id,
                         result=last_result,
                     )
-                    if refresh_enabled:
-                        portfolio_refresh_inbox_ids.append(inbox_id)
                 continue
 
             try:
@@ -490,8 +482,6 @@ def run_history_backfill(
                     },
                 )
                 continue
-            if inbox_id and refresh_enabled:
-                portfolio_refresh_inbox_ids.append(inbox_id)
         last_result = dict(result)
         status = str(result.get("status") or "").strip().lower()
         if fee_target is not None and (
@@ -532,24 +522,6 @@ def run_history_backfill(
         elif status == "failed":
             failed_count += 1
 
-    if refresh_enabled and dispatch_portfolio_refresh_fn is not None:
-        refresh_accounts = dict.fromkeys(
-            str(account_mapping.get(physical) or "").strip().lower()
-            for physical in futu_account_ids
-        )
-        for account in refresh_accounts:
-            if not account:
-                continue
-            intent = claim_trade_payload_refresh_intents(
-                inbox_path or state_path.with_name("trade_intake_inbox.sqlite3"),
-                inbox_ids=portfolio_refresh_inbox_ids, account=account,
-            )
-            if intent is None:
-                continue
-            try:
-                dispatch_portfolio_refresh_fn(intent)
-            except Exception:
-                pass
 
     fee_target_enqueue_count = 0
     fee_target_enqueue_failed_count = 0

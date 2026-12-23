@@ -72,7 +72,6 @@ def test_agent_spec_uses_symbols_public_name() -> None:
     assert "runtime_logs" in tool_names
     assert "notification_perception_read" in tool_names
     assert "operation_timeline" in tool_names
-    assert "portfolio_query" in tool_names
     assert "portfolio_assignment_scenario" in tool_names
     assert "portfolio_capital_bridge" not in tool_names
     assert "bot_trace" not in tool_names
@@ -119,13 +118,6 @@ def test_agent_spec_uses_symbols_public_name() -> None:
     assert "run_id" in notification_perception["input_schema"]
     assert "conversation_id" in notification_perception["input_schema"]
     assert "audit_path" not in notification_perception["input_schema"]
-    portfolio_query = _tool(spec, "portfolio_query")
-    assert portfolio_query["risk_level"] == "read_only"
-    assert portfolio_query["requires_confirm"] is False
-    assert portfolio_query["side_effects"] == []
-    assert portfolio_query["safe_default_input"] == {"view": "health"}
-    assert "view" in portfolio_query["input_schema"]
-    assert "url" not in portfolio_query["input_schema"]
     assignment_scenario = _tool(spec, "portfolio_assignment_scenario")
     assert assignment_scenario["risk_level"] == "read_only"
     assert assignment_scenario["requires_confirm"] is False
@@ -322,13 +314,6 @@ def test_agent_tool_output_contracts_advertise_model_visible_data_shape() -> Non
     assert "strategies" in tools["symbol_config_read"]["output_contract"]["model_preview_fields"]
     assert tools["query_cash_headroom"]["risk_level"] == "read_only"
     assert tools["query_cash_headroom"]["side_effects"] == []
-    assert tools["portfolio_query"]["output_contract"]["freshness_fields"] == [
-        "freshness.status",
-        "freshness.trust_status",
-        "freshness.observed_at_utc",
-        "freshness.dataset_ids",
-        "freshness.reason_codes",
-    ]
     assert set(tools["preview_notification"]["input_schema"]) == {
         "account",
         "market",
@@ -505,7 +490,6 @@ def test_pure_read_allowlist_is_derived_from_registry_metadata() -> None:
     assert "query_cash_headroom" in PURE_READ_TOOLS
     assert "candidate_filter_explain" in PURE_READ_TOOLS
     assert "operation_timeline" in PURE_READ_TOOLS
-    assert "portfolio_query" in PURE_READ_TOOLS
     assert "portfolio_assignment_scenario" in PURE_READ_TOOLS
     assert "portfolio_capital_bridge" not in PURE_READ_TOOLS
     assert "bot_trace" not in PURE_READ_TOOLS
@@ -782,3 +766,26 @@ def test_version_update_auto_contract_is_discoverable() -> None:
     assert tool.output_contract["payload_dependent"] is True
     assert tool.resolve_output_contract({"bump": "patch"})["schema_version"] == "version_update.output.v1"
     assert tool.resolve_output_contract({"bump": "auto"})["schema_version"] == "release_version_recommendation.v1"
+
+
+def test_retired_tools_are_removed_from_runtime_cli_and_agent_inventory(capsys):
+    from src.application.agent_tool_registry import pure_read_tool_names
+    from src.application.bot.control.policy import enforce_tool_allowed
+    from src.application.agent_tool_contracts import AgentToolError
+    from src.interfaces.agent.cli import main as agent_main
+    from src.interfaces.cli.main import main as cli_main
+    retired = {"portfolio_query", "portfolio_pnl_bridge", "portfolio_cash_bridge"}
+    spec = build_spec()
+    names = {tool["name"] for tool in spec["tools"]}
+    assert len(names) == 45
+    assert len(pure_read_tool_names()) == 30
+    assert not retired & names
+    assert not retired & pure_read_tool_names()
+    assert {"portfolio_assignment_scenario", "portfolio_greeks_stress", "query_cash_headroom", "get_portfolio_context"} <= names
+    for name in retired:
+        with pytest.raises(AgentToolError, match="unknown inbound tool"):
+            enforce_tool_allowed(name)
+    for entry, args in [(agent_main, ["spec"]), (cli_main, ["tools", "spec"])]:
+        assert entry(args) == 0
+        output = json.loads(capsys.readouterr().out)
+        assert {tool["name"] for tool in output["tools"]} == names

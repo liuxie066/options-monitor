@@ -34,7 +34,7 @@ def _process(tmp_path, payload, *, normalizer=normalize_trade_deal, source="push
         load_trade_intake_state_fn=load_trade_intake_state, write_trade_intake_state_fn=write_trade_intake_state,
         upsert_deal_state_fn=upsert_deal_state, append_trade_intake_audit_fn=append_trade_intake_audit,
         enrich_trade_payload_fn=None, normalize_trade_deal_fn=partial(normalizer, allow_opend_refresh=False),
-        resolve_trade_deal_fn=resolve_trade_deal, portfolio_management_enabled=True, source=source,
+        resolve_trade_deal_fn=resolve_trade_deal, source=source,
     )
     assert len(repo.list_trade_events()) == expected_events
     return result
@@ -57,11 +57,11 @@ def test_invalid_stock_quantity_never_refreshes_pm(tmp_path, quantity):
     assert "portfolio_refresh_intent" not in result
 
 
-def test_valid_fractional_stock_refresh_keeps_once_semantics(tmp_path):
+def test_valid_fractional_stock_keeps_once_semantics_without_refresh(tmp_path):
     first = _process(tmp_path, _stock())
     replay = _process(tmp_path, _stock(), source="backfill")
     assert first["reason"] == "not_option_deal"
-    assert first["portfolio_refresh_intent"]["account"] == "lx"
+    assert "portfolio_refresh_intent" not in first
     assert "portfolio_refresh_intent" not in replay
     assert replay["reason"] == "duplicate_deal_id"
 
@@ -91,12 +91,12 @@ def _futu_option() -> dict:
     return {"acc_id": "123", "broker_account_id": "futu:REAL:123", "environment": "REAL", "internal_account": "lx", "external_id_namespace": "futu.deal", "deal_id": "option-1", "code": "US.NVDA260918P100000", "qty": "1", "price": "2", "trd_side": "SELL_SHORT", "create_time": "2026-09-07 10:30:00"}
 
 
-def test_valid_futu_option_refresh_keeps_once_semantics(tmp_path):
+def test_valid_futu_option_keeps_once_semantics_without_refresh(tmp_path):
     payload = {**_futu_option(), "multiplier": "100"}
     first = _process(tmp_path, payload, expected_events=1)
     replay = _process(tmp_path, payload, source="backfill", expected_events=1)
-    assert first["portfolio_refresh_intent"]["account"] == "lx"
-    assert first["portfolio_refresh_intent"]["request_id"].startswith("option-refresh:")
+    assert "portfolio_refresh_intent" not in first
+    assert "portfolio_refresh_intent" not in first
     assert "portfolio_refresh_intent" not in replay
 
 

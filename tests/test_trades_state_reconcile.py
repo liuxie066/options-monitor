@@ -1,4 +1,5 @@
 from __future__ import annotations
+from tests.pm_legacy_fixture import seed_legacy_refresh, refresh_rows
 
 from tests.ledger_sqlite_test_support import connect_ledger_fixture
 
@@ -1718,20 +1719,16 @@ def test_reconciled_assigned_stock_sale_matches_recorded_economics(change):
     assert reconciled_source_matches_deal(action, deal) is (change is None)
 
 
+@pytest.mark.parametrize("legacy_metadata", [(None, None, None), (11, None, None), (12, "legacy-handoff", None), (13, "accepted-handoff", 14)])
 @pytest.mark.parametrize("asset", ["stock", "option"])
 @pytest.mark.parametrize("changed_economics", [None, "quantity", "price"])
-def test_source_completion_callback_validates_lifecycle_inbox_without_optional_currency(
+def test_source_completion_callback_validates_lifecycle_inbox_without_optional_currency(legacy_metadata,
     tmp_path, asset, changed_economics,
 ):
     from copy import deepcopy
     from src.application.trades.auto_intake import _reconcile_source_completion
     from src.application.trades.deal_identity import broker_deal_key
-    from src.application.trades.inbox import (
-        begin_trade_receipt_attempt, claim_trade_payload_refresh_intent,
-        enqueue_trade_payload, list_trade_receipt_recovery_rows,
-        list_unclaimed_trade_payload_refresh_intents, read_trade_payload,
-        record_trade_payload_refresh_intent,
-    )
+    from src.application.trades.inbox import (begin_trade_receipt_attempt, enqueue_trade_payload, list_trade_receipt_recovery_rows, read_trade_payload)
     from src.application.trades.normalizer import normalize_trade_deal
 
     deal = _normalized_completion_deal(asset=asset)
@@ -1752,7 +1749,8 @@ def test_source_completion_callback_validates_lifecycle_inbox_without_optional_c
         assert "missing:instrument_ref.currency" in observed_deal.execution_input["errors"]
     inbox = tmp_path / "inbox.sqlite3"
     inbox_id = enqueue_trade_payload(inbox, payload=payload, source="push", broker_deal_key=broker_deal_key(observed_deal), repo=repo)
-    record_trade_payload_refresh_intent(inbox, inbox_id=inbox_id, intent={"account": "lx", "request_id": "prior-intent"})
+    seed_legacy_refresh(inbox, inbox_id=inbox_id, intent={"account": "lx", "request_id": "prior-intent"}, attempted=legacy_metadata[0], handoff=legacy_metadata[1], accepted=legacy_metadata[2])
+    legacy_refresh_before = refresh_rows(inbox)
     path = tmp_path / "state.json"
     state["receipt"] = {"status": "skipped", "reason": "lifecycle_outbox_not_created"}
     write_trade_intake_state(path, {"unresolved_deal_ids": {key: state}})
@@ -1780,29 +1778,26 @@ def test_source_completion_callback_validates_lifecycle_inbox_without_optional_c
     assert closed["status"] == "handled"
     assert closed["receipt_envelope"] == row_before["receipt_envelope"]
     assert closed["portfolio_refresh_intent_json"] == row_before["portfolio_refresh_intent_json"]
-    assert closed["portfolio_refresh_attempted_at_ms"] is None
+    assert closed['portfolio_refresh_attempted_at_ms'] == legacy_metadata[0]
     assert load_trade_intake_state(path)["processed_deal_ids"][key]["receipt"] == state["receipt"]
     assert list_trade_receipt_recovery_rows(inbox, account_ids=["1001"]) == []
-    assert list_unclaimed_trade_payload_refresh_intents(inbox, account_mapping={"1001": "lx"}) == []
-    assert claim_trade_payload_refresh_intent(inbox, inbox_id=inbox_id) is None
+    assert refresh_rows(inbox) == legacy_refresh_before
     assert not begin_trade_receipt_attempt(inbox, inbox_id=inbox_id, route={"route": "test"}, message="ignored")["claimed"]
     assert read_trade_payload(inbox, inbox_id=inbox_id, read_only=True) == closed
     repeated = _reconcile_source_completion(source=source, repo=repo, apply_changes=True)
     assert repeated["applied_count"] == repeated["inbox_updated_count"] == 0
 
 
+@pytest.mark.parametrize("legacy_metadata", [(None, None, None), (11, None, None), (12, "legacy-handoff", None), (13, "accepted-handoff", 14)])
 @pytest.mark.parametrize("completion", ["option", "stock", "assigned_stock_sale"])
 @pytest.mark.parametrize("explicit_namespace", [False, True])
-def test_historical_pending_source_identity_conflict_cannot_be_reconciled(
+def test_historical_pending_source_identity_conflict_cannot_be_reconciled(legacy_metadata,
     tmp_path, completion, explicit_namespace,
 ):
     from copy import deepcopy
     from src.application.trades.auto_intake import _reconcile_source_completion
     from src.application.trades.deal_identity import broker_deal_key
-    from src.application.trades.inbox import (
-        _connect, enqueue_trade_payload, read_trade_payload,
-        record_trade_payload_refresh_intent,
-    )
+    from src.application.trades.inbox import (_connect, enqueue_trade_payload, read_trade_payload)
     from src.application.trades.normalizer import normalize_trade_deal
 
     asset = "option" if completion == "option" else "stock"
@@ -1840,7 +1835,8 @@ def test_historical_pending_source_identity_conflict_cannot_be_reconciled(
                WHERE inbox_id=?""",
             (json.dumps(previous_result), json.dumps(receipt), inbox_id),
         )
-    record_trade_payload_refresh_intent(inbox, inbox_id=inbox_id, intent={"account": "lx", "request_id": "prior-intent"})
+    seed_legacy_refresh(inbox, inbox_id=inbox_id, intent={"account": "lx", "request_id": "prior-intent"}, attempted=legacy_metadata[0], handoff=legacy_metadata[1], accepted=legacy_metadata[2])
+    legacy_refresh_before = refresh_rows(inbox)
     state["receipt"] = dict(receipt)
     path = tmp_path / "state.json"
     write_trade_intake_state(path, {"unresolved_deal_ids": {key: state}})
@@ -2314,3 +2310,7 @@ def test_audit_not_loaded_when_pending_item_has_own_skip_reason(tmp_path, monkey
         load_state_fn=lambda _: {"unresolved_deal_ids": {"x": {"reason": "not_option_deal"}}},
     )
     assert result["actions"][0]["reason"] == "not_option_deal"
+
+
+from tests.pm_legacy_fixture import no_pm_refresh
+pytestmark = pytest.mark.usefixtures("no_pm_refresh")

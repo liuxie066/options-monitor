@@ -21,30 +21,11 @@ _FRESHNESS_STATUSES = frozenset(
 _TRUST_STATUSES = frozenset(
     {"trusted", "partial", "untrusted", "unavailable"}
 )
-_VIEW_PATHS = {
-    "health": "/health",
-    "accounts": "/api/v1/accounts",
-    "overview": "/api/v1/accounts/overview",
-    "holdings": "/api/v1/holdings",
-    "cash": "/api/v1/cash",
-    "nav": "/api/v1/nav",
-    "distribution": "/api/v1/distribution",
-    "full_report": "/api/v1/report/full",
-}
-CAPITAL_FACTS_PATH = "/api/v1/analysis/capital-facts"
 VALUATION_EVIDENCE_PATH = "/api/v1/analysis/valuation-evidence"
-HOLDINGS_REFRESH_PATH = "/api/v1/futu/holdings/durable-refresh-requests"
 CASH_FLOWS_PATH = "/api/v1/cash-flows"
 CONTRACT_OPERATIONS = {
-    **{
-        ("GET", path): 200
-        for path in _VIEW_PATHS.values()
-        if path.startswith("/api/v1/")
-    },
-    ("GET", CAPITAL_FACTS_PATH): 200,
     ("GET", CASH_FLOWS_PATH): 200,
     ("POST", VALUATION_EVIDENCE_PATH): 200,
-    ("POST", HOLDINGS_REFRESH_PATH): 202,
 }
 
 
@@ -121,48 +102,6 @@ def resolve_portfolio_service_origin(value: str | None = None) -> str:
     return urllib.parse.urlunsplit((parsed.scheme, authority, "", "", ""))
 
 
-def _validate_view_account_scope(response: Mapping[str, Any], query: Mapping[str, Any]) -> None:
-    """Reject contradictory account evidence; absent echoes do not prove identity.
-
-    PM v1 cash/holdings responses need not echo their account. Their scope remains
-    bound to the HTTP request, not an independently verified response identity.
-    """
-    requested = {
-        label.strip().lower()
-        for label in str(query.get("accounts") or query.get("account") or "").split(",")
-        if label.strip()
-    }
-    if not requested:
-        return
-    mismatch_message = (
-        "portfolio view account scope mismatch: PM 返回的账户证据与请求范围不一致或格式无效，结果已拒绝。"
-        "原因未知；这不证明请求账户不存在、用户账户名写错或余额为零。"
-    )
-
-    def check(value: Any) -> None:
-        if isinstance(value, Mapping):
-            if "account" in value:
-                account = value["account"]
-                if not isinstance(account, str) or account.strip().lower() not in requested:
-                    raise PortfolioManagementProtocolError(mismatch_message)
-            if "accounts" in value:
-                accounts = value["accounts"]
-                # Asset distribution uses {account: quantity}; other views use
-                # a list of account labels. Both must stay inside the request.
-                if not isinstance(accounts, (list, Mapping)) or any(
-                    not isinstance(account, str) or account.strip().lower() not in requested
-                    for account in accounts
-                ):
-                    raise PortfolioManagementProtocolError(mismatch_message)
-            for item in value.values():
-                check(item)
-        elif isinstance(value, list):
-            for item in value:
-                check(item)
-
-    check(response)
-
-
 def _response_header(response: Any, name: str) -> str:
     headers = getattr(response, "headers", None)
     if headers is not None and hasattr(headers, "get"):
@@ -193,14 +132,6 @@ def _decode_object(body: bytes) -> dict[str, Any]:
     return value
 
 
-def _decode_optional_object(body: bytes) -> dict[str, Any]:
-    try:
-        value = json.loads(body.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError):
-        return {}
-    return value if isinstance(value, dict) else {}
-
-
 def _decode_public_error(body: bytes) -> dict[str, Any]:
     item = _decode_object(body)
     required = {"success", "error_code", "message", "request_id", "details"}
@@ -226,12 +157,16 @@ def _decode_public_error(body: bytes) -> dict[str, Any]:
     return item
 
 
+def _normalize_account(value: Any) -> str:
+    return str(value or "").strip().lower()
+
+
 def _normalized_accounts(accounts: list[str]) -> list[str]:
     normalized = list(
         dict.fromkeys(
-            str(account or "").strip().lower()
+            _normalize_account(account)
             for account in accounts
-            if str(account or "").strip()
+            if _normalize_account(account)
         )
     )
     if not normalized:
@@ -245,7 +180,7 @@ def _validate_valuation_evidence_response(
     result: Mapping[str, Any],
     *,
     requested_accounts: list[str],
-    holdings_scope: str | None = None,
+    holdings_scope: str = "non_futu",
 ) -> dict[str, Any]:
     item = dict(result)
     required = {
@@ -299,9 +234,8 @@ def _validate_valuation_evidence_response(
         raise PortfolioManagementProtocolError(
             "portfolio valuation account scope mismatch"
         )
-    if holdings_scope is not None:
-        if scope.get("holdings_scope") != holdings_scope:
-            raise PortfolioManagementProtocolError("portfolio valuation holdings scope mismatch")
+    if scope.get("holdings_scope") != "non_futu":
+        raise PortfolioManagementProtocolError("portfolio valuation holdings scope mismatch")
     if not isinstance(snapshot, Mapping):
         raise PortfolioManagementProtocolError(
             "portfolio valuation snapshot must be an object"
@@ -344,7 +278,7 @@ def _validate_valuation_evidence_response(
             raise PortfolioManagementProtocolError(
                 f"portfolio valuation holding[{index}] must be an object"
             )
-        account = str(holding.get("account") or "").strip().lower()
+        account = _normalize_account(holding.get("account"))
         if account not in requested:
             raise PortfolioManagementProtocolError(
                 f"portfolio valuation holding[{index}] account mismatch"
@@ -355,7 +289,7 @@ def _validate_valuation_evidence_response(
             raise PortfolioManagementProtocolError(
                 f"portfolio valuation account_status[{index}] must be an object"
             )
-        account = str(account_item.get("account") or "").strip().lower()
+        account = _normalize_account(account_item.get("account"))
         if account not in requested or account in status_accounts:
             raise PortfolioManagementProtocolError(
                 "portfolio valuation account status scope mismatch"
@@ -373,16 +307,15 @@ def _validate_valuation_evidence_response(
         raise PortfolioManagementProtocolError(
             "portfolio valuation warnings must be strings"
         )
-    if holdings_scope == "non_futu":
-        try:
-            _validate_non_futu_inventory(item, requested_accounts)
-        except PortfolioManagementProtocolError as exc:
-            # PM source failures can leave no inventory; retain their cause after scope validation.
-            if warnings:
-                raise PortfolioManagementProtocolError(
-                    f"{exc}; PM valuation warnings: {'; '.join(warnings)}"
-                ) from exc
-            raise
+    try:
+        _validate_non_futu_inventory(item, requested_accounts)
+    except PortfolioManagementProtocolError as exc:
+        # PM source failures can leave no inventory; retain their cause after scope validation.
+        if warnings:
+            raise PortfolioManagementProtocolError(
+                f"{exc}; PM valuation warnings: {'; '.join(warnings)}"
+            ) from exc
+        raise
     return item
 
 
@@ -407,10 +340,18 @@ def _validate_non_futu_inventory(item: Mapping[str, Any], accounts: list[str]) -
         raise PortfolioManagementProtocolError("PM non_futu broker inventory is missing")
     if set(inventory) != set(accounts) or set(counts) != set(accounts):
         raise PortfolioManagementProtocolError("PM non_futu broker inventory account mismatch")
+    matched_holdings_total = 0
     for account in accounts:
         source = inventory[account]
         count = counts[account]
-        status = next((row for row in statuses if isinstance(row, Mapping) and row.get("account") == account), None)
+        status = next(
+            (
+                row
+                for row in statuses
+                if isinstance(row, Mapping) and _normalize_account(row.get("account")) == account
+            ),
+            None,
+        )
         if not isinstance(source, Mapping) or not isinstance(count, Mapping) or not isinstance(status, Mapping):
             raise PortfolioManagementProtocolError("PM non_futu broker inventory is incomplete")
         brokers = source.get("brokers")
@@ -445,7 +386,12 @@ def _validate_non_futu_inventory(item: Mapping[str, Any], accounts: list[str]) -
             raise PortfolioManagementProtocolError("PM non_futu holding counts are invalid")
         if count["source_rows"] != len(rows) or count["excluded_futu"] != sum(n for (broker, kind), n in grouped.items() if kind == "futu") or count["excluded_unknown_broker"] != sum(n for (broker, kind), n in grouped.items() if kind == "unknown") or count["source_rows"] != count["included"] + count["zero_quantity"] + count["excluded_futu"] + count["excluded_unknown_broker"]:
             raise PortfolioManagementProtocolError("PM non_futu holding counts mismatch")
-        account_holdings = [row for row in holdings if isinstance(row, Mapping) and row.get("account") == account]
+        account_holdings = [
+            row
+            for row in holdings
+            if isinstance(row, Mapping) and _normalize_account(row.get("account")) == account
+        ]
+        matched_holdings_total += len(account_holdings)
         if len(account_holdings) != count["included"] or count["unsupported"] > count["included"]:
             raise PortfolioManagementProtocolError("PM non_futu included holdings count mismatch")
         if any(_broker_scope(str(row.get("broker"))) != "non_futu" for row in account_holdings):
@@ -464,6 +410,8 @@ def _validate_non_futu_inventory(item: Mapping[str, Any], accounts: list[str]) -
             ):
                 raise PortfolioManagementProtocolError("PM non_futu holding record provenance mismatch")
             included_ids.add(record_id)
+    if matched_holdings_total != len(holdings):
+        raise PortfolioManagementProtocolError("PM non_futu included holdings count mismatch")
 
 
 def _validate_freshness(value: Any) -> dict[str, Any]:
@@ -488,41 +436,6 @@ def _validate_freshness(value: Any) -> dict[str, Any]:
     ):
         raise PortfolioManagementProtocolError(
             "portfolio freshness evidence is invalid"
-        )
-    return item
-
-
-def validate_holdings_refresh_response(
-    result: Mapping[str, Any],
-    *,
-    requested_account: str,
-    requested_request_id: str,
-) -> dict[str, Any]:
-    item = dict(result)
-    account = str(requested_account or "").strip().lower()
-    request_id = str(requested_request_id or "").strip()
-    required = {"success", "status", "account", "request_id"}
-    missing = sorted(required - set(item))
-    if missing:
-        raise PortfolioManagementProtocolError(
-            "portfolio holdings refresh response missing required fields: "
-            + ",".join(missing)
-        )
-    if item.get("success") is not True:
-        raise PortfolioManagementProtocolError(
-            "portfolio holdings refresh did not confirm success=true"
-        )
-    if item.get("status") != "accepted":
-        raise PortfolioManagementProtocolError(
-            "portfolio holdings refresh was not accepted"
-        )
-    if str(item.get("account") or "").strip().lower() != account:
-        raise PortfolioManagementProtocolError(
-            "portfolio holdings refresh account mismatch"
-        )
-    if str(item.get("request_id") or "").strip() != request_id:
-        raise PortfolioManagementProtocolError(
-            "portfolio holdings refresh request id mismatch"
         )
     return item
 

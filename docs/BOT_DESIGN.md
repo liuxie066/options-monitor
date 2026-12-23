@@ -2,6 +2,9 @@
 
 > 历史设计。通用 Bot 模型入口已关闭，旧自研 Harness 兼容壳/工具/场景/记忆/迁移模块已移除；群聊插件仍依赖共享模型传输。模式 B 分析沙箱基线见 [Phase 1b 生产基线](OM_PHASE1B_PRODUCTION_BASELINE.md)。
 
+当前组合入口：Tool Gateway 共 45 个工具、30 个纯读工具；组合工具仅保留 `portfolio_assignment_scenario` 和 `portfolio_greeks_stress`。`portfolio_query`、`portfolio_pnl_bridge`、`portfolio_cash_bridge` 已正式退役，Bot Control 与诊断清单同样不暴露这些入口。下文 29 工具 Scene 与模型发现机制是历史设计，不代表当前可用能力。
+
+
 Bot 支持解释 OM 策略、分析已记录的报错、说明历史过滤原因和查询当前卖出开仓候选，并提供连续对话、个人记忆和只读工具调用。本文描述开发中的源码合同；是否已发布、是否部署以及真实模型的效果需要分别验证。
 
 ## 调用链

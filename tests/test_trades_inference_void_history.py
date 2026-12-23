@@ -92,7 +92,7 @@ def _intake(tmp_path, repo, payload, *, apply=True):
         append_trade_intake_audit_fn=intake_state.append_trade_intake_audit,
         enrich_trade_payload_fn=None, normalize_trade_deal_fn=normalize,
         resolve_trade_deal_fn=resolve_trade_deal, on_result_fn=None,
-        portfolio_management_enabled=False, source="file",
+        source="file",
     )
     audit = [json.loads(line) for line in (folder / "audit.jsonl").read_text().splitlines()]
     normalized = [row["deal"] for row in audit if row["phase"] == "normalized"]
@@ -274,3 +274,7 @@ def test_inference_cannot_repair_stored_lot_projection_mismatch(tmp_path):
     assert result["status"] == "unresolved"
     assert result["reason"] == "ledger_position_projection_mismatch"
     assert _tables(repo) == before
+
+
+from tests.pm_legacy_fixture import no_pm_refresh
+pytestmark = pytest.mark.usefixtures("no_pm_refresh")

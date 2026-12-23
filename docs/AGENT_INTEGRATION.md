@@ -184,23 +184,12 @@ Use the launcher as a local command tool. Typical pattern:
 ./om tools run --tool option_performance_report --input-json '{"config_key":"us","account":"lx","period":"mtd"}'
 ./om tools run --tool option_positions_read --input-json '{"config_key":"us","action":"list","account":"lx","status":"open"}'
 ./om tools run --tool close_advice_read --input-json '{"config_key":"us","query":{"option_type":"put","side":"short"}}'
-PORTFOLIO_SERVICE_URL=http://127.0.0.1:8765 ./om tools run --tool portfolio_query --input-json '{"view":"overview","accounts":["lx","sy"]}'
-PORTFOLIO_SERVICE_URL=http://127.0.0.1:8765 ./om tools run --tool portfolio_pnl_bridge --input-json '{"period":"mtd","as_of_month":"2026-07","accounts":["lx","sy"]}'
-PORTFOLIO_SERVICE_URL=http://127.0.0.1:8765 ./om tools run --tool portfolio_cash_bridge --input-json '{"period":"mtd","as_of_month":"2026-07","accounts":["lx","sy"]}'
 PORTFOLIO_SERVICE_URL=http://127.0.0.1:8765 ./om tools run --tool portfolio_assignment_scenario --input-json '{"accounts":["lx","sy"]}'
 ```
 
-`portfolio_query` 是同机 portfolio-management 的纯读适配器。它只发送 GET，
-默认连接 `http://127.0.0.1:8765`，并拒绝非 loopback 的
-`PORTFOLIO_SERVICE_URL`。模型 payload 不能提供 URL/endpoint；支持的 view 为
-`health|accounts|overview|holdings|cash|nav|distribution|full_report`。服务返回的
-业务字段保留在结果顶层，并补充 `source`、`scope`、`freshness`。portfolio-management
-返回 `success=false`、HTTP 错误、无效 JSON 或超时时，工具返回标准失败 envelope。
+`portfolio_query`、`portfolio_pnl_bridge`、`portfolio_cash_bridge` 已退役，旧名调用返回未知工具。组合账户、持仓和现金的快捷查询由上层 Agent 在对应实例使用已安装的 Mino 分别读取：先查 `mino account list`，按 `mino holding --help`、`mino cash balance --help` 和对应 `--schema` 选择参数，再用 `--json` 取得结构化结果。OM 不转发调用，不保证旧证据字段或收益桥等价。
 
-`portfolio_pnl_bridge` 和 `portfolio_cash_bridge` 的路由仍保留，但期权收益模块不再
-提供 PnL 或包含指派正股现金的组合现金事实。因此两者分别返回
-`authoritative_option_pnl_source_unavailable` 和
-`combined_option_assignment_cash_source_required`，不会从期权净现金流推导替代值。
+PM 插件仅保留出金预留/核对的 cash-flows GET，以及非富途估值的只读 valuation-evidence POST；目标仍限 loopback origin。非法范围在客户端或应用层调用前拒绝；应用层映射为 `PortfolioEvidenceReadError(code=CONFIG_ERROR)`。
 
 `portfolio_assignment_scenario` 必填 `accounts`，可选 `scenario`：`short_put` 仅指派全部未平 short Put，
 `short_call` 仅指派全部未平 short Call，`all_short`（默认）指派全部未平 short Put/Call。它按账户所选券商取得股票、现金

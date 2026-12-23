@@ -1870,6 +1870,76 @@
       "module": "src/application/analysis/production_baseline.py",
       "name": "verify_pinned_codex_binary_file",
       "reason": "Linux light sandbox uses host Codex compatibility probes and standard-library worker entry instead of an immutable pinned root image."
+    },
+    {
+      "module": "src/application/agent_tools/portfolio.py",
+      "name": "PORTFOLIO_CASH_BRIDGE_TOOL",
+      "reason": "M4 PM decoupling: OM no longer sends holdings refresh requests or exposes portfolio_query, portfolio_pnl_bridge or portfolio_cash_bridge; retained PM reads serve withdrawal reserves and non-Futu valuation only."
+    },
+    {
+      "module": "src/application/agent_tools/portfolio.py",
+      "name": "PORTFOLIO_PNL_BRIDGE_TOOL",
+      "reason": "M4 PM decoupling: OM no longer sends holdings refresh requests or exposes portfolio_query, portfolio_pnl_bridge or portfolio_cash_bridge; retained PM reads serve withdrawal reserves and non-Futu valuation only."
+    },
+    {
+      "module": "src/application/agent_tools/portfolio.py",
+      "name": "PORTFOLIO_QUERY_TOOL",
+      "reason": "M4 PM decoupling: OM no longer sends holdings refresh requests or exposes portfolio_query, portfolio_pnl_bridge or portfolio_cash_bridge; retained PM reads serve withdrawal reserves and non-Futu valuation only."
+    },
+    {
+      "module": "src/application/agent_tools/portfolio_query_evidence.py",
+      "name": "*",
+      "reason": "M4 PM decoupling: OM no longer sends holdings refresh requests or exposes portfolio_query, portfolio_pnl_bridge or portfolio_cash_bridge; retained PM reads serve withdrawal reserves and non-Futu valuation only."
+    },
+    {
+      "module": "src/application/portfolio_cash_bridge.py",
+      "name": "*",
+      "reason": "M4 PM decoupling: OM no longer sends holdings refresh requests or exposes portfolio_query, portfolio_pnl_bridge or portfolio_cash_bridge; retained PM reads serve withdrawal reserves and non-Futu valuation only."
+    },
+    {
+      "module": "src/application/portfolio_pnl_bridge.py",
+      "name": "*",
+      "reason": "M4 PM decoupling: OM no longer sends holdings refresh requests or exposes portfolio_query, portfolio_pnl_bridge or portfolio_cash_bridge; retained PM reads serve withdrawal reserves and non-Futu valuation only."
+    },
+    {
+      "module": "src/application/portfolio_management_contract.py",
+      "name": "CAPITAL_FACTS_PATH",
+      "reason": "M4 PM decoupling: OM no longer sends holdings refresh requests or exposes portfolio_query, portfolio_pnl_bridge or portfolio_cash_bridge; retained PM reads serve withdrawal reserves and non-Futu valuation only."
+    },
+    {
+      "module": "src/application/portfolio_management_contract.py",
+      "name": "HOLDINGS_REFRESH_PATH",
+      "reason": "M4 PM decoupling: OM no longer sends holdings refresh requests or exposes portfolio_query, portfolio_pnl_bridge or portfolio_cash_bridge; retained PM reads serve withdrawal reserves and non-Futu valuation only."
+    },
+    {
+      "module": "src/application/portfolio_management_contract.py",
+      "name": "validate_holdings_refresh_response",
+      "reason": "M4 PM decoupling: OM no longer sends holdings refresh requests or exposes portfolio_query, portfolio_pnl_bridge or portfolio_cash_bridge; retained PM reads serve withdrawal reserves and non-Futu valuation only."
+    },
+    {
+      "module": "src/application/trades/inbox.py",
+      "name": "accept_trade_payload_refresh_handoff",
+      "reason": "M4 PM decoupling: OM no longer sends holdings refresh requests or exposes portfolio_query, portfolio_pnl_bridge or portfolio_cash_bridge; retained PM reads serve withdrawal reserves and non-Futu valuation only."
+    },
+    {
+      "module": "src/application/trades/inbox.py",
+      "name": "claim_trade_payload_refresh_intent",
+      "reason": "M4 PM decoupling: OM no longer sends holdings refresh requests or exposes portfolio_query, portfolio_pnl_bridge or portfolio_cash_bridge; retained PM reads serve withdrawal reserves and non-Futu valuation only."
+    },
+    {
+      "module": "src/application/trades/inbox.py",
+      "name": "claim_trade_payload_refresh_intents",
+      "reason": "M4 PM decoupling: OM no longer sends holdings refresh requests or exposes portfolio_query, portfolio_pnl_bridge or portfolio_cash_bridge; retained PM reads serve withdrawal reserves and non-Futu valuation only."
+    },
+    {
+      "module": "src/application/trades/inbox.py",
+      "name": "list_pending_trade_payload_refresh_handoffs",
+      "reason": "M4 PM decoupling: OM no longer sends holdings refresh requests or exposes portfolio_query, portfolio_pnl_bridge or portfolio_cash_bridge; retained PM reads serve withdrawal reserves and non-Futu valuation only."
+    },
+    {
+      "module": "src/application/trades/inbox.py",
+      "name": "record_trade_payload_refresh_intent",
+      "reason": "M4 PM decoupling: OM no longer sends holdings refresh requests or exposes portfolio_query, portfolio_pnl_bridge or portfolio_cash_bridge; retained PM reads serve withdrawal reserves and non-Futu valuation only."
     }
   ]
 }

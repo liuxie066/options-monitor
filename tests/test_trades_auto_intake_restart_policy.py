@@ -935,7 +935,6 @@ def test_idle_settlement_gateways_release_between_heartbeats(tmp_path, monkeypat
     monkeypatch.setattr(auto_intake, "recover_trade_intake_receipts", lambda **_kw: {})
     monkeypatch.setattr(auto_intake, "append_lifecycle_attempt_checkpoint_seal", lambda *a, **kw: None)
     monkeypatch.setattr(auto_intake, "recover_order_fee_targets", lambda *a, **kw: {"targets": [], "selection_cursor": {"after": None}, "candidate_count": 0, "issues": []})
-    monkeypatch.setattr(auto_intake, "is_portfolio_management_enabled", lambda _cfg: False)
     monkeypatch.setattr(
         auto_intake,
         "reconcile_due_lifecycle_cases_for_source",

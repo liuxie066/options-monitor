@@ -1087,12 +1087,10 @@ deleted PnL or stock cash, or derive a CNY amount other than the canonical root 
   canonical fields without recalculation. Terminal income is the default; reconciliation cash and
   opening-cohort analysis require explicit basis selection. The service client rejects mismatched
   schema/basis rather than interpreting old cash as income.
-- `portfolio_pnl_bridge` cannot use this report after `pnl.period_total_net` is removed. Its public
-  route may remain, but option PnL must be explicitly unavailable until a separate authoritative PnL
-  source is designed.
-- `portfolio_cash_bridge` currently requires combined option/assignment lifecycle cash in CNY. Native
-  option net cash flow is not an equivalent replacement. Its public route may remain, but this report
-  must not satisfy that evidence slot.
+- `portfolio_pnl_bridge` and `portfolio_cash_bridge` are retired. Their routes and
+  dedicated implementations are removed; option net cash flow is not a substitute
+  for total portfolio PnL or combined assignment/stock cash. Upper-level Agents
+  read OM native reports and Mino facts separately, without claiming an equivalent bridge.
 - Existing evidence-import and cash-conversion maintenance commands are outside the new report
   calculation. Their public invocation may remain for ledger audit needs, but the report must not
   read their evidence repositories. Performance-only code proven unused after the cutover is deleted.

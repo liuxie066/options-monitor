@@ -1199,9 +1199,6 @@ def save_trade_payload_result(path: str | Path, *, claim: Mapping[str, Any],
                 or row["economic_payload_hash"] != claim["economic_payload_hash"]):
             raise TradePayloadClaimLost("trade result claim lost")
         enriched = _prepare_trade_receipt_result(conn, row, result)
-        intent = result.get("portfolio_refresh_intent")
-        if isinstance(intent, Mapping):
-            _record_trade_payload_refresh_intent(conn, inbox_id=claim["inbox_id"], intent=intent)
         return enriched
 
 
@@ -1548,231 +1545,6 @@ def settle_trade_payload_result(path: str | Path, *, inbox_id: str, result: dict
     diagnostics = (result or {}).get("diagnostics") or {}
     _settle_trade_payload(path, inbox_id=inbox_id, result=result, claim=claim,
                           retry=bool(diagnostics.get("retryable")))
-
-
-def record_trade_payload_refresh_intent(
-    path: str | Path,
-    *,
-    inbox_id: str,
-    intent: Mapping[str, Any],
-) -> None:
-    with closing(_connect(Path(path))) as conn, conn:
-        _ensure_schema(conn)
-        _record_trade_payload_refresh_intent(conn, inbox_id=inbox_id, intent=intent)
-
-
-def _record_trade_payload_refresh_intent(
-    conn: sqlite3.Connection, *, inbox_id: str, intent: Mapping[str, Any],
-) -> None:
-    normalized = _normalize_portfolio_refresh_intent(intent)
-    intent_json = json.dumps(normalized, ensure_ascii=False, sort_keys=True)
-    cursor = conn.execute(
-        """UPDATE trade_inbox
-           SET portfolio_refresh_intent_json = COALESCE(portfolio_refresh_intent_json, ?)
-           WHERE inbox_id = ?""",
-        (intent_json, str(inbox_id)),
-    )
-    if cursor.rowcount != 1:
-        raise ValueError("trade inbox row not found")
-    row = conn.execute(
-        "SELECT portfolio_refresh_intent_json FROM trade_inbox WHERE inbox_id = ?",
-        (str(inbox_id),),
-    ).fetchone()
-    stored = json.loads(str(row["portfolio_refresh_intent_json"]))
-    if _normalize_portfolio_refresh_intent(stored) != normalized:
-        raise ValueError("trade inbox portfolio refresh intent conflict")
-
-
-def list_unclaimed_trade_payload_refresh_intents(
-    path: str | Path,
-    *,
-    account_mapping: Mapping[str, str],
-    limit: int = 100,
-) -> list[dict[str, str]]:
-    """Read completed live stock hints that have never entered the PM call boundary."""
-    return _list_trade_payload_refresh_intents(path, account_mapping=account_mapping, limit=limit)
-
-
-def list_pending_trade_payload_refresh_handoffs(
-    path: str | Path, *, account_mapping: Mapping[str, str], limit: int = 100,
-    after_inbox_id: str | None = None,
-) -> list[dict[str, str]]:
-    """Replay only new durable handoffs, never legacy attempted-only records."""
-    return _list_trade_payload_refresh_intents(
-        path, account_mapping=account_mapping, limit=limit, pending_handoff=True,
-        after_inbox_id=after_inbox_id,
-    )
-
-
-def _list_trade_payload_refresh_intents(
-    path: str | Path, *, account_mapping: Mapping[str, str], limit: int,
-    pending_handoff: bool = False, after_inbox_id: str | None = None,
-) -> list[dict[str, str]]:
-    inbox_path = Path(path)
-    allowed = {str(key).strip(): str(value).strip().lower()
-               for key, value in account_mapping.items() if str(key).strip() and str(value).strip()}
-    if not inbox_path.exists() or not allowed:
-        return []
-    out: list[dict[str, str]] = []
-    with closing(sqlite3.connect(f"{inbox_path.resolve().as_uri()}?mode=ro", uri=True)) as conn:
-        conn.row_factory = sqlite3.Row
-        if pending_handoff and "portfolio_refresh_handoff_request_id" not in {
-            row["name"] for row in conn.execute("PRAGMA table_info(trade_inbox)")
-        }:
-            return []
-        eligibility = (
-            "portfolio_refresh_handoff_request_id IS NOT NULL "
-            "AND portfolio_refresh_accepted_at_ms IS NULL"
-            if pending_handoff else "portfolio_refresh_attempted_at_ms IS NULL"
-        )
-        after = (
-            "AND (received_at_ms, inbox_id) > "
-            "(SELECT received_at_ms, inbox_id FROM trade_inbox WHERE inbox_id = ?)"
-            if after_inbox_id is not None else ""
-        )
-        seen: set[tuple[str, str]] = set()
-        rows = conn.execute(
-            f"""SELECT * FROM trade_inbox WHERE status = 'handled' AND delivery_purpose = 'live'
-                 AND source IN ('push', 'backfill')
-                 AND COALESCE(json_extract(result_json, '$.receipt_suppression_reason'), '') != 'reconciled_from_ledger'
-                 AND portfolio_refresh_intent_json IS NOT NULL
-                 AND {eligibility} {after}
-               ORDER BY received_at_ms, inbox_id""",
-            (after_inbox_id,) if after_inbox_id is not None else (),
-        )
-        for row in rows:
-            payload = json.loads(row["payload_json"])
-            execution = payload.get("execution_input") or payload
-            ref = execution.get("broker_account_ref") or {}
-            physical = str(ref.get("external_account_id") or extract_primary_account_id(payload) or "").strip()
-            intent = _normalize_portfolio_refresh_intent(json.loads(row["portfolio_refresh_intent_json"]))
-            if allowed.get(physical) != intent["account"]:
-                continue
-            if _trade_source_evidence_observation(conn, row)[1]:
-                continue
-            if pending_handoff:
-                intent["request_id"] = str(row["portfolio_refresh_handoff_request_id"])
-                identity = (intent["account"], intent["request_id"])
-                if identity in seen:
-                    continue
-                seen.add(identity)
-            out.append({"inbox_id": str(row["inbox_id"]), **intent})
-            if len(out) >= max(1, int(limit)):
-                break
-    return out
-
-
-def claim_trade_payload_refresh_intent(
-    path: str | Path,
-    *,
-    inbox_id: str,
-) -> dict[str, str] | None:
-    inbox_path = Path(path)
-    with closing(_connect(inbox_path)) as conn:
-        with conn:
-            _ensure_schema(conn)
-            intent = _claim_trade_payload_refresh_intent(conn, inbox_id=inbox_id)
-            if intent is not None:
-                _bind_portfolio_refresh_handoff(conn, inbox_ids=(inbox_id,), intent=intent)
-            return intent
-
-
-def claim_trade_payload_refresh_intents(
-    path: str | Path,
-    *,
-    inbox_ids: Iterable[str],
-    account: str,
-) -> dict[str, str] | None:
-    """Claim one account's captured hints together, immediately before dispatch."""
-    if not isinstance(account, str) or not account or account != account.strip().lower():
-        raise ValueError("portfolio refresh account must be a normalized non-empty label")
-    identifiers = tuple(dict.fromkeys(inbox_ids))
-    if not identifiers:
-        return None
-    first_intent = None
-    claimed_ids = []
-    with closing(_connect(Path(path))) as conn, conn:
-        _ensure_schema(conn)
-        for inbox_id in identifiers:
-            intent = _claim_trade_payload_refresh_intent(conn, inbox_id=inbox_id, account=account)
-            if intent is not None:
-                claimed_ids.append(inbox_id)
-                if first_intent is None:
-                    first_intent = intent
-        if first_intent is not None:
-            _bind_portfolio_refresh_handoff(conn, inbox_ids=claimed_ids, intent=first_intent)
-    return first_intent
-
-
-def _bind_portfolio_refresh_handoff(
-    conn: sqlite3.Connection, *, inbox_ids: Iterable[str], intent: Mapping[str, str],
-) -> None:
-    conn.executemany(
-        "UPDATE trade_inbox SET portfolio_refresh_handoff_request_id = ? WHERE inbox_id = ?",
-        [(intent["request_id"], str(inbox_id)) for inbox_id in inbox_ids],
-    )
-
-
-def accept_trade_payload_refresh_handoff(
-    path: str | Path, *, account: str, request_id: str,
-) -> None:
-    """Absorb a validated durable acceptance; an attempted timestamp alone is insufficient."""
-    with closing(_connect(Path(path))) as conn, conn:
-        _ensure_schema(conn)
-        conn.execute(
-            """UPDATE trade_inbox SET portfolio_refresh_accepted_at_ms = ?
-               WHERE portfolio_refresh_handoff_request_id = ?
-                 AND json_extract(portfolio_refresh_intent_json, '$.account') = ?
-                 AND portfolio_refresh_accepted_at_ms IS NULL""",
-            (int(time.time() * 1000), request_id, account),
-        )
-
-
-def _claim_trade_payload_refresh_intent(
-    conn: sqlite3.Connection, *, inbox_id: str, account: str | None = None,
-) -> dict[str, str] | None:
-    row = conn.execute("SELECT * FROM trade_inbox WHERE inbox_id=?", (str(inbox_id),)).fetchone()
-    if row is None or _trade_source_evidence_observation(conn, row)[1]:
-        return None
-    eligible = """
-        inbox_id = ? AND status != 'conflict'
-        AND COALESCE(json_extract(result_json, '$.receipt_suppression_reason'), '') != 'reconciled_from_ledger'
-        AND portfolio_refresh_intent_json IS NOT NULL
-        AND portfolio_refresh_attempted_at_ms IS NULL
-    """
-    if account is not None:
-        row = conn.execute(
-            f"SELECT portfolio_refresh_intent_json FROM trade_inbox WHERE {eligible}",
-            (str(inbox_id),),
-        ).fetchone()
-        if row is None:
-            return None
-        intent = _normalize_portfolio_refresh_intent(json.loads(str(row["portfolio_refresh_intent_json"])))
-        if intent["account"] != account:
-            return None
-    cursor = conn.execute(
-        f"UPDATE trade_inbox SET portfolio_refresh_attempted_at_ms = ? WHERE {eligible}",
-        (int(time.time() * 1000), str(inbox_id)),
-    )
-    if cursor.rowcount != 1:
-        return None
-    row = conn.execute(
-        "SELECT portfolio_refresh_intent_json FROM trade_inbox WHERE inbox_id = ?",
-        (str(inbox_id),),
-    ).fetchone()
-    if row is None:
-        raise RuntimeError("trade inbox row disappeared after claim")
-    return _normalize_portfolio_refresh_intent(json.loads(str(row["portfolio_refresh_intent_json"])))
-
-
-def _normalize_portfolio_refresh_intent(
-    intent: Mapping[str, Any],
-) -> dict[str, str]:
-    account = str(intent.get("account") or "").strip().lower()
-    request_id = str(intent.get("request_id") or "").strip()
-    if not account or not request_id:
-        raise ValueError("portfolio refresh intent is incomplete")
-    return {"account": account, "request_id": request_id}
 
 
 def trade_inbox_summary(path: str | Path) -> dict[str, Any]:
@@ -4283,10 +4055,6 @@ __all__ = [
     "SETTLEMENT_ATTEMPT_MIN_LEASE_MS",
     "TRADE_EVIDENCE_SET_REF_PREFIX",
     "SettlementAttemptClaimOwnershipLost",
-    "claim_trade_payload_refresh_intent",
-    "claim_trade_payload_refresh_intents",
-    "list_pending_trade_payload_refresh_handoffs",
-    "accept_trade_payload_refresh_handoff",
     "enqueue_trade_payload",
     "claim_settlement_provider_batch",
     "complete_settlement_attempt",
@@ -4302,7 +4070,6 @@ __all__ = [
     "reconcile_settlement_attempt_invocation",
     "read_trade_source_evidence",
     "read_stock_sell_observations",
-    "record_trade_payload_refresh_intent",
     "replace_finished_settlement_attempt_provider_invocation",
     "release_settlement_provider_batch_claim",
     "reserve_settlement_attempt_invocation",

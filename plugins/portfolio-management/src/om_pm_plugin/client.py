@@ -13,24 +13,18 @@ from src.application.portfolio_management_contract import (
     API_VERSION,
     DEFAULT_MAX_RESPONSE_BYTES,
     VALUATION_MAX_RESPONSE_BYTES,
-    _VIEW_PATHS,
-    CAPITAL_FACTS_PATH,
     VALUATION_EVIDENCE_PATH,
-    HOLDINGS_REFRESH_PATH,
     PortfolioManagementConfigError,
     PortfolioManagementTransportError,
     PortfolioManagementProtocolError,
     PortfolioManagementHTTPError,
     resolve_portfolio_service_origin,
-    _validate_view_account_scope,
     _response_header,
     _response_status,
     _decode_public_error,
-    _decode_optional_object,
     _decode_object,
     _normalized_accounts,
     _validate_valuation_evidence_response,
-    validate_holdings_refresh_response,
 )
 
 
@@ -46,39 +40,10 @@ class PortfolioManagementClient:
         self.origin = resolve_portfolio_service_origin(service_url)
         self._urlopen = urlopen_fn or urllib.request.urlopen
 
-    def read_view(
-        self,
-        view: str,
-        *,
-        query: Mapping[str, Any] | None = None,
-        timeout: float,
-    ) -> dict[str, Any]:
-        try:
-            path = _VIEW_PATHS[view]
-        except KeyError as exc:
-            raise PortfolioManagementConfigError(f"unsupported portfolio view: {view}") from exc
-        response = self._request("GET", path, query=query, timeout=timeout)
-        _validate_view_account_scope(response, query or {})
-        return response
-
     def read_cash_flows(self, *, account: str, timeout: float = 15) -> dict[str, Any]:
         from src.application.portfolio_management_contract import CASH_FLOWS_PATH
 
         return self._request("GET", CASH_FLOWS_PATH, query={"account": account}, timeout=timeout)
-
-    def read_capital_facts(
-        self,
-        *,
-        account: str,
-        period: str,
-        as_of_month: str,
-    ) -> dict[str, Any]:
-        return self._request(
-            "GET",
-            CAPITAL_FACTS_PATH,
-            query={"account": account, "period": period, "as_of_month": as_of_month},
-            timeout=30.0,
-        )
 
     def read_valuation_evidence(
         self,
@@ -86,16 +51,17 @@ class PortfolioManagementClient:
         accounts: list[str],
         supplemental_codes: list[str],
         price_timeout: int,
-        holdings_scope: str | None = None,
+        holdings_scope: str = "non_futu",
     ) -> dict[str, Any]:
+        if holdings_scope != "non_futu":
+            raise PortfolioManagementConfigError("holdings_scope must be non_futu")
         normalized_accounts = _normalized_accounts(accounts)
         payload = {
             "accounts": normalized_accounts,
             "supplemental_codes": supplemental_codes,
             "price_timeout": int(price_timeout),
         }
-        if holdings_scope is not None:
-            payload["holdings_scope"] = holdings_scope
+        payload["holdings_scope"] = "non_futu"
         result = self._request(
             "POST",
             VALUATION_EVIDENCE_PATH,
@@ -109,26 +75,6 @@ class PortfolioManagementClient:
             holdings_scope=holdings_scope,
         )
 
-    def request_holdings_refresh(
-        self,
-        *,
-        account: str,
-        request_id: str,
-        timeout: float,
-    ) -> dict[str, Any]:
-        result = self._request(
-            "POST",
-            HOLDINGS_REFRESH_PATH,
-            payload={"account": account, "request_id": request_id},
-            timeout=timeout,
-            expected_status=202,
-        )
-        return validate_holdings_refresh_response(
-            result,
-            requested_account=account,
-            requested_request_id=request_id,
-        )
-
     def _request(
         self,
         method: str,
@@ -138,7 +84,6 @@ class PortfolioManagementClient:
         payload: Mapping[str, Any] | None = None,
         timeout: float,
         max_response_bytes: int = DEFAULT_MAX_RESPONSE_BYTES,
-        expected_status: int = 200,
     ) -> dict[str, Any]:
         query_string = urllib.parse.urlencode(
             {key: value for key, value in (query or {}).items() if value is not None}
@@ -167,15 +112,12 @@ class PortfolioManagementClient:
                 raise PortfolioManagementProtocolError(
                     f"portfolio-management response exceeds {max_response_bytes // (1024 * 1024)} MiB"
                 ) from exc
-            if path.startswith("/api/v1/"):
-                version = _response_header(exc, "X-PM-API-Version")
-                if version != API_VERSION:
-                    raise PortfolioManagementProtocolError(
-                        f"portfolio-management API version mismatch: {version or 'missing'}"
-                    ) from exc
-                decoded = _decode_public_error(error_body)
-            else:
-                decoded = _decode_optional_object(error_body)
+            version = _response_header(exc, "X-PM-API-Version")
+            if version != API_VERSION:
+                raise PortfolioManagementProtocolError(
+                    f"portfolio-management API version mismatch: {version or 'missing'}"
+                ) from exc
+            decoded = _decode_public_error(error_body)
             raise PortfolioManagementHTTPError(
                 str(
                     decoded.get("message")
@@ -195,25 +137,18 @@ class PortfolioManagementClient:
             raise PortfolioManagementProtocolError(
                 f"portfolio-management response exceeds {max_response_bytes // (1024 * 1024)} MiB"
             )
-        if response_status != int(expected_status):
+        if response_status != 200:
             raise PortfolioManagementProtocolError(
                 "portfolio-management success status mismatch: "
-                f"expected {expected_status}, got {response_status}"
+                f"expected 200, got {response_status}"
             )
-        if path.startswith("/api/v1/") and version != API_VERSION:
+        if version != API_VERSION:
             raise PortfolioManagementProtocolError(
                 f"portfolio-management API version mismatch: {version or 'missing'}"
             )
         decoded = _decode_object(response_body)
-        if path.startswith("/api/v1/") and decoded.get("success") is not True:
+        if decoded.get("success") is not True:
             raise PortfolioManagementProtocolError(
                 "portfolio-management success response did not confirm success=true"
-            )
-        if decoded.get("success") is False:
-            raise PortfolioManagementHTTPError(
-                str(decoded.get("message") or decoded.get("error") or "portfolio-management request failed"),
-                status=503,
-                error_code=decoded.get("error_code"),
-                details=decoded.get("details") if isinstance(decoded.get("details"), dict) else None,
             )
         return decoded

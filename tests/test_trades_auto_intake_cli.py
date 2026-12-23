@@ -1,4 +1,5 @@
 from __future__ import annotations
+from tests.pm_legacy_fixture import seed_legacy_refresh, refresh_rows
 
 import json
 import os
@@ -284,7 +285,7 @@ def test_state_corruption_reaches_real_main_and_child_error_boundary(tmp_path, m
     def enrich(payload, **_kwargs):
         assert late_corruption
         return payload
-    monkeypatch.setattr(auto_intake, "load_config", lambda **_: {})
+    monkeypatch.setattr(auto_intake, "load_config", lambda **_: {"portfolio_management": {"enabled": True}})
     monkeypatch.setattr(auto_intake, "resolve_trade_intake_config", lambda *_, **__: cfg)
     monkeypatch.setattr(auto_intake, "open_position_ledger_from_runtime_config", lambda **_: (None, object()))
     monkeypatch.setattr(auto_intake, "_build_receipt_callback", lambda **_: unexpected)
@@ -294,7 +295,7 @@ def test_state_corruption_reaches_real_main_and_child_error_boundary(tmp_path, m
     monkeypatch.setattr(auto_intake, "broker_deal_key_from_payload", lambda *_, **__: claim["broker_deal_key"])
     monkeypatch.setattr(intake, "broker_deal_key_from_payload", lambda *_, **__: claim["broker_deal_key"])
     monkeypatch.setattr(auto_intake, "opend_fetch_kwargs", lambda *_: None)
-    monkeypatch.setattr(auto_intake, "is_portfolio_management_enabled", lambda *_: False)
+    monkeypatch.setattr(auto_intake, "is_portfolio_management_enabled", lambda *_: False, raising=False)
     monkeypatch.setattr(auto_intake, "normalize_trade_deal", normalize)
     monkeypatch.setattr(auto_intake, "enrich_trade_push_payload_with_account_id", enrich)
     monkeypatch.setattr(auto_intake, "resolve_trade_deal", unexpected)
@@ -321,12 +322,11 @@ def test_state_corruption_reaches_real_main_and_child_error_boundary(tmp_path, m
     assert bool(audits) is late_corruption
 
 
-def test_skipped_stock_recovery_requires_exact_snapshot_and_does_not_send(
+@pytest.mark.parametrize("legacy_metadata", [(None, None, None), (11, None, None), (12, "legacy-handoff", None), (13, "accepted-handoff", 14)])
+def test_skipped_stock_recovery_requires_exact_snapshot_and_does_not_send(legacy_metadata,
     tmp_path: Path, monkeypatch, capsys,
 ) -> None:
-    from src.application.trades.inbox import (read_trade_payload, resume_skipped_trade_payload,
-                                              record_trade_payload_refresh_intent,
-                                              claim_trade_payload_refresh_intent)
+    from src.application.trades.inbox import (read_trade_payload, resume_skipped_trade_payload)
     from src.application.trades.inbox_authority import resolve_execution_inbox_path
     from src.application.ledger.repository import SQLiteOptionPositionsRepository
 
@@ -348,23 +348,18 @@ def test_skipped_stock_recovery_requires_exact_snapshot_and_does_not_send(
     )
     assert (result["status"], result["reason"]) == ("skipped", "not_option_deal")
     inbox = resolve_execution_inbox_path(repo, tmp_path / "unused.sqlite3")
-    record_trade_payload_refresh_intent(
+    seed_legacy_refresh(
         inbox, inbox_id=result["inbox_id"],
         intent={"request_id": "previous-pm-refresh", "account": "lx"},
-    )
-    with pytest.raises(ValueError, match="pending PM refresh intent"):
-        auto_intake._skipped_recovery_snapshot(
-            inbox_path=inbox, inbox_id=result["inbox_id"], state_path=state_path,
-            ledger_path=repo.db_path,
-        )
-    assert claim_trade_payload_refresh_intent(inbox, inbox_id=result["inbox_id"])
+        attempted=legacy_metadata[0], handoff=legacy_metadata[1], accepted=legacy_metadata[2])
+    legacy_refresh_before = refresh_rows(inbox)
     preview = auto_intake._skipped_recovery_snapshot(
         inbox_path=inbox, inbox_id=result["inbox_id"], state_path=state_path,
         ledger_path=repo.db_path,
     )
     assert len(preview["recovery_hash"]) == 64
-    assert preview["receipt_suppressed"] and preview["portfolio_refresh_suppressed"]
-    assert preview["prior_portfolio_refresh_attempted"] is True
+    assert preview["receipt_suppressed"]
+    assert "portfolio_refresh_suppressed" not in preview
     source = _listener_source(tmp_path, "lx", 11111)
     source["state_path"] = state_path
     source["audit_path"] = tmp_path / "audit.jsonl"
@@ -373,7 +368,7 @@ def test_skipped_stock_recovery_requires_exact_snapshot_and_does_not_send(
            "receipt": {"enabled": False}, "backfill": {"enabled": False},
            "account_mapping": {"REAL_LX": "lx"}, "futu_account_ids": ["REAL_LX"],
            "sources": [source]}
-    monkeypatch.setattr(auto_intake, "load_config", lambda **_: {})
+    monkeypatch.setattr(auto_intake, "load_config", lambda **_: {"portfolio_management": {"enabled": True}})
     monkeypatch.setattr(auto_intake, "resolve_trade_intake_config",
                         lambda *_, **kwargs: {**cfg, "mode": kwargs.get("mode_override") or "apply"})
     monkeypatch.setattr(auto_intake, "resolve_position_ledger_sqlite_path", lambda **_: repo.db_path)
@@ -428,6 +423,7 @@ def test_skipped_stock_recovery_requires_exact_snapshot_and_does_not_send(
         inbox_path=inbox, inbox_id=result["inbox_id"], state_path=state_path,
         ledger_path=repo.db_path,
     )["recovery_hash"]
+    assert refresh_rows(inbox) == legacy_refresh_before
 
 
 def _write_runtime_config(tmp_path: Path) -> Path:
@@ -1055,12 +1051,12 @@ def test_disabled_settlement_observation_retries_seal_without_gateways(
         auto_intake,
         "claim_trade_payload_refresh_intent",
         lambda *_args, **_kwargs: None,
-    )
+    raising=False)
     monkeypatch.setattr(
         auto_intake,
         "_dispatch_portfolio_refresh_intent",
         lambda *_args, **_kwargs: None,
-    )
+    raising=False)
     monkeypatch.setattr(
         auto_intake,
         "reconcile_due_lifecycle_cases_for_source",
@@ -1611,12 +1607,12 @@ def test_listener_retry_preserves_source_without_dry_run_refresh_side_effects(
         "claim_trade_payload_refresh_intent",
         lambda *_args, **_kwargs: order.append("claim")
         or {"account": "lx", "request_id": "stock-refresh:abc"},
-    )
+    raising=False)
     monkeypatch.setattr(
         auto_intake,
         "_dispatch_portfolio_refresh_intent",
         lambda *_args, **_kwargs: order.append("dispatch"),
-    )
+    raising=False)
     monkeypatch.setattr(auto_intake, "trade_inbox_summary", lambda *_args, **_kwargs: {})
 
     source = _listener_source(tmp_path, "lx", 11111)
@@ -1687,7 +1683,9 @@ def test_auto_trade_intake_open_dry_run_accepts_futu_option_code_with_lookup_fie
 
 
 @pytest.mark.parametrize("wrong_label", [False, True])
-def test_execution_file_cli_preview_apply_and_saved_inbox_view(tmp_path, monkeypatch, capsys, wrong_label):
+def test_execution_file_cli_preview_apply_and_saved_inbox_view(
+    tmp_path, monkeypatch, capsys, no_pm_refresh, wrong_label
+):
     from src.application.ledger.repository import SQLiteOptionPositionsRepository
     from src.interfaces.cli.main import main as public_main
     monkeypatch.setattr("src.application.trades.process_supervisor.run_trade_intake_process", auto_intake.main)
@@ -1701,7 +1699,7 @@ def test_execution_file_cli_preview_apply_and_saved_inbox_view(tmp_path, monkeyp
            "receipt": {"enabled": False}, "backfill": {"enabled": False},
            "account_mapping": {"REAL_LX": "lx", "REAL_SY": "sy"},
            "futu_account_ids": ["REAL_LX", "REAL_SY"], "sources": sources}
-    monkeypatch.setattr(auto_intake, "load_config", lambda **_: {})
+    monkeypatch.setattr(auto_intake, "load_config", lambda **_: {"portfolio_management": {"enabled": True}})
     monkeypatch.setattr(auto_intake, "resolve_trade_intake_config",
                         lambda *_, **kwargs: {**cfg, "mode": kwargs.get("mode_override") or "apply"})
     ledger_path = tmp_path / "ledger.sqlite3"
@@ -1766,60 +1764,97 @@ def test_execution_file_cli_preview_apply_and_saved_inbox_view(tmp_path, monkeyp
     assert len(repo.list_trade_events()) == 1
     from src.application.trades.inbox import list_retryable_trade_payloads, read_trade_payload
     from src.application.trades.inbox_authority import resolve_execution_inbox_path
+
     class Crash(BaseException):
         pass
-    dispatched = []
-    monkeypatch.setattr(auto_intake, "is_portfolio_management_enabled", lambda _: True)
-    class PMClient:
-        def request_holdings_refresh(self, **kwargs):
-            dispatched.append(kwargs)
-            raise TimeoutError("ambiguous test PM outcome")
-    monkeypatch.setattr(auto_intake, "resolve_portfolio_management_client", lambda *_, **__: PMClient())
+
     stock = {**row, "external_execution_id": "stock-live-recovery", "side": "buy", "quantity": "100",
              "instrument_ref": {"asset_type": "stock", "market": "US", "symbol": "NVDA", "currency": "USD"}}
     original_write = auto_intake.update_trade_intake_state_entries
+
     def crash_after_state(path, state, **kwargs):
         original_write(path, state, **kwargs)
         raise Crash()
-    monkeypatch.setattr(auto_intake, "update_trade_intake_state_entries", crash_after_state)
-    with pytest.raises(Crash):
-        auto_intake._process_payload(
-            stock, repo=repo, state_path=tmp_path / "state/lx.json", audit_path=tmp_path / "audit/lx.jsonl",
-            account_mapping={"REAL_LX": "lx"}, futu_account_ids=["REAL_LX"], apply_changes=True,
-            host="127.0.0.1", port=11111, source="push", allow_external_lookup=False,
-        )
-    monkeypatch.setattr(auto_intake, "update_trade_intake_state_entries", original_write)
+
     inbox = resolve_execution_inbox_path(repo, tmp_path / "unused.sqlite3")
+    legacy_variants = [
+        ("null_control", None, None, None, None),
+        ("unclaimed", '{ "account": "lx", "request_id": "cli-unclaimed" }', None, None, None),
+        ("attempted_only", '{ "account": "lx", "request_id": "cli-attempted" }', 11, None, None),
+        ("handoff_unconfirmed", '{ "account": "lx", "request_id": "cli-handoff" }', 12, "handoff-old", None),
+        ("accepted", '{ "account": "lx", "request_id": "cli-accepted" }', 13, "accepted-old", 14),
+    ]
+    seeded_cases: list[tuple[str, str, int | None]] = []
+    monkeypatch.setattr(auto_intake, "update_trade_intake_state_entries", crash_after_state)
+    for label, intent_raw, attempted, handoff, accepted in legacy_variants:
+        deal_payload = {**stock, "external_execution_id": f"stock-live-recovery-{label}"}
+        with pytest.raises(Crash):
+            auto_intake._process_payload(
+                deal_payload, repo=repo, state_path=tmp_path / "state/lx.json", audit_path=tmp_path / "audit/lx.jsonl",
+                account_mapping={"REAL_LX": "lx"}, futu_account_ids=["REAL_LX"], apply_changes=True,
+                host="127.0.0.1", port=11111, source="push", allow_external_lookup=False,
+            )
+    monkeypatch.setattr(auto_intake, "update_trade_intake_state_entries", original_write)
     after_lease = auto_intake.time.time() + 121
     monkeypatch.setattr(auto_intake.time, "time", lambda: after_lease)
-    pending = list_retryable_trade_payloads(inbox, retry_delay_sec=0)[0]
-    saved_args = [*common, "--inbox-id", pending["inbox_id"]]
-    assert run(saved_args) == 0
-    assert json.loads(capsys.readouterr().out)["portfolio_refresh_attempted_at_ms"] is None
-    assert run([*saved_args, "--mode", "apply"]) == 2
-    capsys.readouterr()
-    assert dispatched == []
-    monkeypatch.setattr(auto_intake, "is_portfolio_management_enabled", lambda _: False)
-    assert run([*saved_args, "--mode", "apply", "--confirm"]) == 0
-    capsys.readouterr()
-    saved = read_trade_payload(inbox, inbox_id=pending["inbox_id"])
-    assert saved["status"] == "handled" and saved["portfolio_refresh_attempted_at_ms"] is None
-    assert dispatched == []
-    monkeypatch.setattr(auto_intake, "is_portfolio_management_enabled", lambda _: True)
-    for _ in range(2):
+    pending_by_deal = {
+        (entry["payload"].get("external_execution_id") or ""): entry["inbox_id"]
+        for entry in list_retryable_trade_payloads(inbox, retry_delay_sec=0)
+    }
+    for label, intent_raw, attempted, handoff, accepted in legacy_variants:
+        inbox_id = pending_by_deal[f"stock-live-recovery-{label}"]
+        if intent_raw is not None:
+            seed_legacy_refresh(
+                inbox, inbox_id=inbox_id,
+                intent=intent_raw, attempted=attempted, handoff=handoff, accepted=accepted,
+            )
+        seeded_cases.append((label, inbox_id, attempted))
+
+    before_refresh = refresh_rows(inbox)
+    assert before_refresh[seeded_cases[0][1]] == (None, None, None, None)
+
+    for _label, inbox_id, expected_attempted in seeded_cases:
+        assert read_trade_payload(inbox, inbox_id=inbox_id)["status"] == "pending"
+        saved_args = [*common, "--inbox-id", inbox_id]
+        assert run(saved_args) == 0
+        assert json.loads(capsys.readouterr().out)["portfolio_refresh_attempted_at_ms"] == expected_attempted
+        assert refresh_rows(inbox) == before_refresh
+
+        assert run([*saved_args, "--mode", "apply"]) == 2
+        capsys.readouterr()
+        assert read_trade_payload(inbox, inbox_id=inbox_id)["status"] == "pending"
+        assert refresh_rows(inbox) == before_refresh
+
         assert run([*saved_args, "--mode", "apply", "--confirm"]) == 0
         capsys.readouterr()
-    assert len(dispatched) == 1
-    saved = read_trade_payload(inbox, inbox_id=pending["inbox_id"])
-    assert saved["status"] == "handled"
-    assert saved["portfolio_refresh_attempted_at_ms"] is not None
+        saved = read_trade_payload(inbox, inbox_id=inbox_id)
+        assert saved["status"] == "handled"
+        assert saved["portfolio_refresh_attempted_at_ms"] == expected_attempted
+        assert refresh_rows(inbox) == before_refresh
+
+        for _ in range(2):
+            assert run([*saved_args, "--mode", "apply", "--confirm"]) == 0
+            capsys.readouterr()
+        saved = read_trade_payload(inbox, inbox_id=inbox_id)
+        assert saved["status"] == "handled"
+        assert saved["portfolio_refresh_attempted_at_ms"] == expected_attempted
+        assert refresh_rows(inbox) == before_refresh
+
     historical = {**stock, "external_execution_id": "stock-file-no-pm"}
     path.write_text(json.dumps(historical) + "\n")
     assert run([*common, "--execution-file", str(path), "--mode", "apply", "--confirm"]) == 0
     historical_result = json.loads(capsys.readouterr().out)["results"][0]
     assert run([*common, "--inbox-id", historical_result["inbox_id"], "--mode", "apply", "--confirm"]) == 0
     capsys.readouterr()
-    assert len(dispatched) == 1
+    after_refresh = refresh_rows(inbox)
+    for inbox_id, row_values in before_refresh.items():
+        assert after_refresh[inbox_id] == row_values
+    assert after_refresh[historical_result["inbox_id"]] == (None, None, None, None)
+    assert no_pm_refresh == []
+    audit_files = list(tmp_path.rglob("*.jsonl"))
+    assert audit_files
+    for audit_file in audit_files:
+        assert "portfolio_refresh" not in audit_file.read_text(encoding="utf-8")
 
 
 @pytest.mark.parametrize("entry", ["execution-file", "inbox-id"])
@@ -1973,7 +2008,7 @@ def _run_failure_case_listener(tmp_path, monkeypatch, *, on_start=None, rows=())
         "targets": [], "selection_cursor": {"after": None}, "candidate_count": 0, "issues": []})
     monkeypatch.setattr(auto_intake, "reconcile_due_lifecycle_cases_for_source", lambda *_, **__: {})
     monkeypatch.setattr(auto_intake, "_refresh_lifecycle_delivery_status", lambda *_, **__: None)
-    monkeypatch.setattr(auto_intake, "is_portfolio_management_enabled", lambda _: False)
+    monkeypatch.setattr(auto_intake, "is_portfolio_management_enabled", lambda _: False, raising=False)
     monkeypatch.setattr(auto_intake, "list_retryable_trade_payloads", lambda *_, **__: list(rows))
     monkeypatch.setattr(auto_intake, "resolve_futu_quote_route", lambda _: SimpleNamespace(
         ok=False, errors=("offline test",), status="unavailable"))
@@ -2136,7 +2171,7 @@ def _manual_failure_config(tmp_path, monkeypatch):
            "receipt": {"enabled": False}, "backfill": {"enabled": False},
            "account_mapping": {"REAL_LX": "lx", "REAL_SY": "sy", "OTHER_LX": "lx"},
            "futu_account_ids": ["REAL_LX", "REAL_SY", "OTHER_LX"], "sources": sources}
-    monkeypatch.setattr(auto_intake, "load_config", lambda **_: {})
+    monkeypatch.setattr(auto_intake, "load_config", lambda **_: {"portfolio_management": {"enabled": True}})
     monkeypatch.setattr(auto_intake, "resolve_trade_intake_config",
                         lambda *_, **kwargs: {**cfg, "mode": kwargs.get("mode_override") or "apply"})
     from src.application.ledger.repository import SQLiteOptionPositionsRepository
@@ -2466,3 +2501,7 @@ def test_shared_host_reconcile_audit_requires_same_recorded_source(
     assert path.read_bytes() == after and audit.read_bytes() == audit_before
     assert repo.list_trade_events() == [] and repo.list_position_lots() == []
     assert not list(tmp_path.rglob("*receipt*")) and not list(tmp_path.rglob("*pm*dispatch*"))
+
+
+from tests.pm_legacy_fixture import no_pm_refresh
+pytestmark = pytest.mark.usefixtures("no_pm_refresh")

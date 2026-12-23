@@ -79,7 +79,11 @@ def _valuation_response(*, accounts=None):
         "retrieved_at_utc": "2026-07-24T01:00:01Z",
         "scope": {
             "accounts": resolved_accounts,
-            "reporting_currency": "CNY",
+            "reporting_currency": "CNY", "holdings_scope": "non_futu",
+            "broker_inventory": {a: {"source": "feishu", "source_rows": 0,
+                "read_at_utc": "2026-07-24T01:00:00Z", "brokers": []} for a in resolved_accounts},
+            "holding_counts": {a: {"source_rows": 0, "included": 0, "zero_quantity": 0,
+                "excluded_futu": 0, "excluded_unknown_broker": 0, "unsupported": 0} for a in resolved_accounts},
         },
         "snapshot": {
             "snapshot_id": "valuation-1",
@@ -87,7 +91,9 @@ def _valuation_response(*, accounts=None):
         },
         "holdings": [],
         "quotes": [],
-        "account_status": [{"account": account, "status": "complete"} for account in resolved_accounts],
+        "account_status": [{"account": account, "status": "complete", "source_rows": [],
+            "holding_counts": {"source_rows": 0, "included": 0, "zero_quantity": 0,
+                "excluded_futu": 0, "excluded_unknown_broker": 0, "unsupported": 0}} for account in resolved_accounts],
         "warnings": [],
     }
 
@@ -180,6 +186,7 @@ def test_valuation_evidence_client_posts_to_fixed_loopback_endpoint(monkeypatch)
         "accounts": ["lx", "sy"],
         "supplemental_codes": ["NVDA"],
         "price_timeout": 7,
+        "holdings_scope": "non_futu",
     }
     assert seen["timeout"] == 17
     assert result["status"] == "complete"
@@ -567,6 +574,31 @@ def test_query_preserves_futu_baseline_when_portfolio_source_is_down(monkeypatch
 
     assert result["status"] == "partial"
     assert "service down" in result["warnings"]
+
+
+def test_case_variant_extra_pm_holding_is_rejected_and_degrades_scenario(monkeypatch):
+    from src.application.portfolio_management import PORTFOLIO_MANAGEMENT_INCOMPATIBLE
+    from src.infrastructure.portfolio_management_client import PortfolioManagementClient
+    from tests.test_portfolio_management_client import _non_futu_receipt
+
+    receipt = _non_futu_receipt()
+    receipt["holdings"].append({**receipt["holdings"][0], "account": "LX"})
+    client = PortfolioManagementClient(urlopen_fn=lambda *_args, **_kwargs: _Response(receipt))
+
+    with pytest.raises(application.PortfolioEvidenceReadError, match="included holdings count mismatch") as exc:
+        application.read_portfolio_valuation_evidence(
+            accounts=["lx"],
+            supplemental_codes=[],
+            client=client,
+            runtime_config={"portfolio_management": {"enabled": True}},
+        )
+    assert exc.value.code == PORTFOLIO_MANAGEMENT_INCOMPATIBLE
+
+    _patch_positions(monkeypatch, [], holdings_enabled=True)
+    monkeypatch.setattr(application, "resolve_portfolio_management_client", lambda *_args, **_kwargs: client)
+    result = application.query_portfolio_assignment_scenario(["lx"])
+    assert result["status"] == "partial"
+    assert any("included holdings count mismatch" in warning for warning in result["warnings"])
 
 
 def test_pm_read_failure_survives_client_preparation_and_position_sizing(monkeypatch, tmp_path):
@@ -1863,3 +1895,35 @@ def test_recovery_keeps_live_mid_source_subject_to_300_second_recheck(sizing_rec
     else:
         assert updated is context
         assert updated["position_sizing_evidence"]["status"] == "partial"
+
+
+@pytest.mark.parametrize("scope", [None, "all", "futu", "", 1, False])
+def test_application_rejects_invalid_scope_before_injected_client(scope):
+    calls = []
+    client = SimpleNamespace(read_valuation_evidence=lambda **kwargs: calls.append(kwargs))
+    with pytest.raises(application.PortfolioEvidenceReadError) as exc:
+        application.read_portfolio_valuation_evidence(accounts=["lx"], supplemental_codes=[], client=client, holdings_scope=scope)
+    assert exc.value.code == "CONFIG_ERROR"
+    assert calls == []
+
+
+def test_application_default_passes_explicit_scope_to_injected_client():
+    calls = []
+    def read(**kwargs):
+        calls.append(kwargs)
+        return _valuation_response()
+    result = application.read_portfolio_valuation_evidence(accounts=["lx"], supplemental_codes=[],
+        client=SimpleNamespace(read_valuation_evidence=read))
+    assert result["scope"]["holdings_scope"] == "non_futu"
+    assert calls == [{"accounts": ["lx"], "supplemental_codes": [], "price_timeout": 30, "holdings_scope": "non_futu"}]
+
+
+def test_default_scope_http_input_error_uses_evidence_error_mapping():
+    from src.infrastructure.portfolio_management_client import PortfolioManagementHTTPError
+    def fail(**kwargs):
+        assert kwargs["holdings_scope"] == "non_futu"
+        raise PortfolioManagementHTTPError("synthetic v1 input rejection", status=422, error_code="INPUT_ERROR")
+    with pytest.raises(application.PortfolioEvidenceReadError) as exc:
+        application.read_portfolio_valuation_evidence(accounts=["lx"], supplemental_codes=[],
+            client=SimpleNamespace(read_valuation_evidence=fail))
+    assert exc.value.code == "PORTFOLIO_MANAGEMENT_INCOMPATIBLE"

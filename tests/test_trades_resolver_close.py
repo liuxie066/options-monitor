@@ -2883,7 +2883,8 @@ def test_manual_required_stock_ambiguity_uses_guarded_recovery_without_delivery(
         inbox_path=inbox, inbox_id=original["inbox_id"], state_path=state_path,
         ledger_path=repo.db_path, account_mapping={"REAL_1": "lx"},
     )
-    assert preview["receipt_suppressed"] and preview["portfolio_refresh_suppressed"]
+    assert preview["receipt_suppressed"]
+    assert "portfolio_refresh_suppressed" not in preview
     before_outbox = {row["outbox_id"] for row in repo.list_trade_lifecycle_notifications()}
     assert resume_skipped_trade_payload(
         inbox, inbox_id=original["inbox_id"], operator="operator",
@@ -3228,3 +3229,56 @@ def test_lifecycle_context_preserves_claim_loss_and_empty_lots(tmp_path, monkeyp
         resolve_trade_deal(stock, repo=repo, state={}, apply_changes=True)
     assert raised.value is lost
     assert repo.list_trade_lifecycle_evidence() == []
+
+
+from tests.pm_legacy_fixture import no_pm_refresh
+pytestmark = pytest.mark.usefixtures("no_pm_refresh")
+
+
+@pytest.mark.parametrize("market,symbol,code,currency,strike,multiplier", [
+    ("US", "TIGR", "US.TIGR", "USD", 6, 100),
+    ("HK", "3690.HK", "HK.03690", "HKD", 80, 500),
+])
+@pytest.mark.parametrize("legacy_metadata", [(None, None, None), (11, None, None),
+    (12, "old-handoff", None), (13, "accepted-handoff", 14)])
+def test_raw_stock_waiting_then_assignment_retry_keeps_old_pm_metadata(
+    tmp_path, market, symbol, code, currency, strike, multiplier, legacy_metadata,
+):
+    from src.application.trades.auto_intake import _process_payload
+    from src.application.trades.deal_identity import broker_deal_key_from_payload
+    from src.application.trades.inbox import enqueue_trade_payload, read_trade_payload
+    from src.application.trades.inbox_authority import resolve_execution_inbox_path
+    from tests.pm_legacy_fixture import seed_legacy_refresh, refresh_rows
+    expiry = "2026-09-29" if market == "HK" else "2026-05-22"
+    start = expiration_observation_start_ms(expiry, market)
+    repo = _open_lot(tmp_path, symbol=symbol, contracts=1, strike=strike,
+        expiration_ymd=expiry, currency=currency, multiplier=multiplier,
+        opened_at_ms=start - 86400000 * 10)
+    raw = {"deal_id": "stock-waiting", "code": code, "futu_account_id": "REAL_1",
+        "trd_side": "BUY", "qty": multiplier, "price": strike, "trade_time_ms": start + 2000,
+        "external_id_namespace": "futu.deal", "environment": "REAL", "status": "OK",
+        "_trade_intake_source": {"account": "lx", "futu_account_id": "REAL_1"}}
+    path = resolve_execution_inbox_path(repo, tmp_path / "unused.sqlite3")
+    inbox_id = enqueue_trade_payload(path, payload=raw, source="push", repo=repo,
+        broker_deal_key=broker_deal_key_from_payload(raw, account_mapping={"REAL_1": "lx"}))
+    seed_legacy_refresh(path, inbox_id=inbox_id, intent='{ "account":"lx", "request_id":"legacy-stock" }',
+        attempted=legacy_metadata[0], handoff=legacy_metadata[1], accepted=legacy_metadata[2])
+    before = refresh_rows(path)
+    kwargs = dict(repo=repo, state_path=tmp_path / "state.json", audit_path=tmp_path / "audit.jsonl",
+        account_mapping={"REAL_1": "lx"}, futu_account_ids=["REAL_1"],
+        apply_changes=True, host="127.0.0.1", port=11111, source="push", allow_external_lookup=False,
+        config={"portfolio_management": {"enabled": True}})
+    waiting = _process_payload(raw, **kwargs)
+    assert (waiting["status"], waiting["reason"]) == ("unresolved", "stock_settlement_waiting_option_leg")
+    assert read_trade_payload(path, inbox_id=inbox_id)["status"] == "pending"
+    option = _deal(deal_id="option-after-stock", symbol=symbol, contracts=1, price=0,
+        strike=strike, multiplier=multiplier, expiration_ymd=expiry, currency=currency,
+        trade_time_ms=start + 1000, raw_payload={"deal_id": "option-after-stock", "code": code})
+    assert resolve_trade_deal(option, repo=repo, state={}, apply_changes=True).status == "applied"
+    retried = _process_payload(raw, retry_failed_deal=True, **kwargs)
+    assert retried["status"] in {"applied", "skipped"}, retried
+    assert read_trade_payload(path, inbox_id=inbox_id)["status"] == "handled"
+    assert len([row for row in repo.list_trade_events() if row["event_type"] == "assignment"]) == 1
+    assert refresh_rows(path) == before
+    assert "portfolio_refresh_intent" not in retried
+    assert "portfolio_refresh" not in (tmp_path / "audit.jsonl").read_text()

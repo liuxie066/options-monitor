@@ -22,7 +22,7 @@ _TOOL_NAMES_BY_MODULE = {
     "materialization": ("scan_opportunities", "query_cash_headroom", "get_portfolio_context"),
     "candidate": ("option_candidates", "candidate_rank_explain", "candidate_filter_explain"),
     "positions": ("trade_attribution_read", "option_performance_report", "option_positions_read", "wheel_end", "wheel_call_intent", "wheel_call_linkage", "wheel_intent", "wheel_linkage", "wheel_branch_decision", "wheel_activation"),
-    "portfolio": ("portfolio_query", "portfolio_pnl_bridge", "portfolio_cash_bridge", "portfolio_assignment_scenario", "portfolio_greeks_stress"),
+    "portfolio": ("portfolio_assignment_scenario", "portfolio_greeks_stress"),
     "quality": ("quality_status",),
     "project": ("project_context", "project_files"),
     "close_advice": ("close_advice_read", "position_advice_read", "position_advice_evaluate", "short_put_roll_candidates", "covered_call_roll_candidates"),

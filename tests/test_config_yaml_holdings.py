@@ -272,3 +272,21 @@ def test_holdings_cli_preview_and_apply_off_in_isolated_runtime(tmp_path: Path) 
     assert applied["write_applied"] is True
     assert applied["effect_scope"] == "assignment_scenario"
     assert (tmp_path / "config.us.json").is_file()
+
+
+def test_holdings_risk_probe_uses_retained_non_futu_valuation_post(monkeypatch):
+    import json
+    import urllib.request
+    from src.application import config_yaml_holdings as inclusion
+    from tests.test_portfolio_management_client import _Response, _non_futu_receipt
+    calls = []
+    def respond(request, **kwargs):
+        calls.append((request.method, request.full_url, json.loads(request.data)))
+        return _Response(_non_futu_receipt())
+    monkeypatch.setattr(urllib.request, "urlopen", respond)
+    result = inclusion._probe_holdings({"accounts": ["lx"], "portfolio_management": {"enabled": True}})
+    assert result["scope"] == "non_futu"
+    assert len(calls) == 1
+    method, url, body = calls[0]
+    assert method == "POST" and url.endswith("/api/v1/analysis/valuation-evidence")
+    assert body == {"accounts": ["lx"], "supplemental_codes": [], "price_timeout": 10, "holdings_scope": "non_futu"}
