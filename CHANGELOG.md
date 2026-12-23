@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+## 4.6.113 - 2026-12-24
+
+### Breaking Changes
+- OM 在成交、重放、恢复和补录时不再请求或重试 PM 持仓刷新。切换前请核验 Mino 独立监听和旧队列。OM 保留成交入账与重试，PM 插件仅读取出金预留所需的现金流及非富途资产。退役 `portfolio_query`、`portfolio_pnl_bridge` 和 `portfolio_cash_bridge`，组合查询请分别调用 OM 和 Mino（#1556）。
+- 通用 Agent 请按根目录 `SKILL.md` 迁移到原生 CLI。退役对外的 `om tools` 和 `om-agent`，发布资产 `om-schema.json` 取代 `om-agent-spec.json`。保留斜杠 Bot 和本机可选的 `/prompt`（#1558）。
+- 首次从 Stage 3 之前的版本升级时，旧控制器和自动升级定时器无法直接完成迁移。请在独立目录使用已核验的新版控制器，针对现有 `current` 符号链接和运行目录先预览 `om update apply`，核对后再加 `--confirm`。确认无需回滚后再手动清理旧的 `~/.local/bin/om-agent`（#1558）。
+
+### New Features
+- 原生 CLI 支持离线 `om --version`、命令索引与动作级 `--schema`，脚本可在无终端环境下使用 `--json`。配置与标的写入会校验预演时的源哈希，避免覆盖后续修改（#1557）。
+
+### Improvements
+- 开盘前预热期权链，缩短扫描等待。通过延迟加载和分块处理候选快照降低扫描峰值内存，同时减少常驻成交摄入进程的资源占用（#1553）。
+
 ## 4.6.112 - 2026-12-22
 
 ### New Features
