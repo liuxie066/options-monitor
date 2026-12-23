@@ -157,10 +157,11 @@ jobs:
         run: |
           ./.venv/bin/python tests/run_smoke.py
 
-      - name: Launcher spec smoke
+      - name: Launcher CLI smoke
         run: |
-          chmod +x ./om-agent
-          ./om-agent spec > /tmp/om-agent-spec.json
+          chmod +x ./om
+          ./om --version --json > /tmp/om-version.json
+          ./om --schema > /tmp/om-schema.json
 
   regression:
     needs: plan

@@ -514,7 +514,8 @@ def test_no_providers_help_spec_and_local_history_are_readable(sandbox):
     sandbox.run('''
         from src.interfaces.cli.main import main
         assert main(["help"]) == 0
-        assert main(["tools", "spec"]) == 0
+        assert main(["--version", "--json"]) == 0
+        assert main(["--schema"]) == 0
         # Seed a real sealed historical report; absence of history is a separate
         # DEPENDENCY_MISSING outcome, not an empty successful report.
         sys.path.insert(0, str(Path(__import__("src").__file__).resolve().parents[1] / "tests"))

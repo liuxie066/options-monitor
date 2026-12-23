@@ -233,7 +233,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         if argv[:2] == ["config", "build-assistant"]:
             argv[1] = "build-bot"
         argv = ["--bot-config" if arg == "--assistant-config" else arg for arg in argv]
-    parser = argparse.ArgumentParser(prog="om", description="options-monitor CLI; use `om help` for tasks, `om tools spec` for structured tools; agent/assistant alias bot")
+    parser = argparse.ArgumentParser(prog="om", description="options-monitor CLI; use `om help` for tasks, `om --schema` for structured discovery; agent/assistant alias bot")
     sub = parser.add_subparsers(dest="command", required=True)
     raw_argv = sys.argv[1:] if argv is None else argv
     effective_argv = strip_leading_global_flags(list(raw_argv))
@@ -248,11 +248,6 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                 sub.add_parser(command)
 
     add_group("add_diagnostic_commands", 'healthcheck', 'doctor', 'support')
-    tools_parser = sub.add_parser("tools", help="结构化 Tool Gateway（om-agent 兼容入口）")
-    if full_help or selected == "tools":
-        from src.interfaces.agent.cli import add_gateway_commands
-
-        add_gateway_commands(tools_parser, command_dest="tools_command")
 
     add_group("add_bot_commands", 'bot')
 
@@ -688,13 +683,25 @@ def _handle_version_update_command(args: argparse.Namespace) -> int:
     return _print(build_response(tool_name="version.update", ok=True, data=contracted, warnings=warnings, meta=meta))
 
 
+def _handle_retired_tools_command(ctx: Any) -> int:
+    err = AgentToolError(
+        code="COMMAND_RETIRED",
+        message="`om tools` and `om-agent` have been retired.",
+        details={"retired_command": "tools", "replacement": "om --schema"},
+        hint="Use native `./om --schema`, `./om <resource> <action> --json`, and root `SKILL.md` instead.",
+    )
+    if ctx.json_mode or str(ctx.explicit_format or "").strip().lower() == "json":
+        return emit_error_json(err, tool_name="om", exit_code=2)
+    sys.stderr.write(
+        "om: `om tools` and `om-agent` have been retired. "
+        "Use `./om --schema`, `./om <resource> <action> --json`, and `SKILL.md` instead.\n"
+    )
+    sys.stderr.flush()
+    return 2
+
+
 def main(argv: list[str] | None = None, *, discover_local: bool = False) -> int:
     actual_argv = list(sys.argv[1:] if argv is None else argv)
-    if actual_argv[:1] == ["tools"]:
-        from src.interfaces.agent.cli import main as gateway_main
-
-        # The gateway owns its existing env policy, independent of operator discovery.
-        return gateway_main(actual_argv[1:], discover_local=argv is None or discover_local, prog="om tools")
     ctx = parse_cli_invocation(actual_argv)
     try:
         validate_output_format_flags(ctx)
@@ -707,6 +714,8 @@ def main(argv: list[str] | None = None, *, discover_local: bool = False) -> int:
 
         return handle_schema_request(actual_argv, repo_root=repo_base())
     stripped_argv = strip_leading_global_flags(actual_argv)
+    if stripped_argv[:1] == ["tools"]:
+        return _handle_retired_tools_command(ctx)
     if stripped_argv[:1] == ["group-query-bot"]:
         # This plugin uses only its explicit config; never discover OM account/env files.
         with cli_invocation_scope(ctx):

@@ -15,7 +15,7 @@ from src.application.quality.paths import default_quality_artifact_path
 from src.application.quality.service import OMQualityService
 from src.infrastructure.quality.artifact_repository import QualityArtifactRepository
 from src.infrastructure.quality.control_state_repository import QualityControlStateRepository
-from src.interfaces.agent.cli import main as agent_main
+from src.application.tool_execution import execute_tool
 from src.interfaces.cli.main import main as human_main
 
 
@@ -64,10 +64,8 @@ def _read_public(capsys, *, integrity=False, filtered=False):
     query = {"account": "qa", "market": "us"} if filtered else {}
     if integrity:
         query["dataset_id"] = "om.lifecycle_history"
-    agent_exit = agent_main([
-        "run", "--tool", "quality_status", "--no-local-env-file", "--input-json", json.dumps(query),
-    ])
-    agent = json.loads(capsys.readouterr().out)
+    agent = execute_tool("quality_status", query)
+    agent_exit = 0 if agent.get("ok") else 2
     return exit_code, human, agent_exit, agent
 
 
@@ -235,7 +233,7 @@ def test_each_canonical_read_validates_once(quality_runtime, monkeypatch, capsys
     actions = [
         service.read_published,
         lambda: human_main(["quality", "status", "--json"]),
-        lambda: agent_main(["run", "--tool", "quality_status", "--no-local-env-file"]),
+        lambda: execute_tool("quality_status", {}),
         lambda: assert_quality_allows("close_advice", account="qa", market="us"),
         lambda: assert_quality_allows("close_advice", account="qa", market="us", service=service),
     ]

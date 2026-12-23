@@ -10,7 +10,8 @@ python -m pip uninstall om-pm-plugin
 OM supplies `src.application.portfolio_management_contract`; this package is an
 OM extension, not a standalone PM service or client SDK. It has no automatic
 installation hook or default runtime source-path injection. Core imports,
-configuration validation, `om help`, and `om-agent spec` work without it.
+configuration validation, `om help`, `om --version --json`, and `om --schema`
+work without it.
 `portfolio_management.enabled` still defaults to false; disabled resolution does
 not import the plugin. Enabling without the package raises the shared
 `PortfolioManagementUnavailableError`, mapped to `PORTFOLIO_MANAGEMENT_UNAVAILABLE`.

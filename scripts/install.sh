@@ -42,7 +42,7 @@ Options:
   --repo-url URL       Git repository URL.
   --source             Explicit legacy source installation; requires Git and Python >=3.12.
   --python PATH        Python executable for venv creation. Default: python3.12, then compatible python3.
-  --install-cli        Create user-level om and om-agent wrappers. Default.
+  --install-cli        Create user-level om wrapper. Default.
   --no-install-cli     Do not create user-level CLI wrappers.
   --bin-dir PATH       Wrapper directory. Default: $HOME/.local/bin.
   --force-cli-wrapper  Overwrite existing non-options-monitor wrapper files.
@@ -319,7 +319,7 @@ for root in roots:
     except (OSError, ValueError, KeyError, TypeError):
         raise SystemExit(f'install.sh: cannot bind service profile: {profile}; preserving current')
     if owner == current or owner.is_relative_to(prefix / 'releases') or owner == prefix / 'current':
-        raise SystemExit(f'install.sh: managed instance detected: {profile}; use om service upgrade')
+        raise SystemExit(f'install.sh: managed instance detected: {profile}; use om update apply')
 PYGUARD
 }
 
@@ -437,8 +437,8 @@ cleanup_install_transaction() {
         cleanup_failed=1
       fi
     done
-    if ! rm -f "$staged_om_wrapper" "$staged_agent_wrapper"; then
-      printf 'install.sh: failed to remove staged CLI wrappers: %s, %s\n' "$staged_om_wrapper" "$staged_agent_wrapper" >&2
+    if ! rm -f "$staged_om_wrapper"; then
+      printf 'install.sh: failed to remove staged CLI wrapper: %s\n' "$staged_om_wrapper" >&2
       cleanup_failed=1
     fi
   fi
@@ -474,10 +474,22 @@ check_cli_wrapper_path() {
   fi
 }
 
+is_managed_om_agent_for_prefix() {
+  wrapper_path="${BIN_DIR}/om-agent"
+  if [ -d "$wrapper_path" ] || { [ ! -e "$wrapper_path" ] && [ ! -L "$wrapper_path" ]; }; then
+    return 1
+  fi
+  grep -Fx "# options-monitor managed wrapper" "$wrapper_path" >/dev/null 2>&1 || return 1
+  if grep -Fx "# target-prefix: ${PREFIX}" "$wrapper_path" >/dev/null 2>&1; then
+    return 0
+  fi
+  expected_exec="exec $(quote "${CURRENT_LINK}/om-agent") \"\$@\""
+  grep -Fx "$expected_exec" "$wrapper_path" >/dev/null 2>&1
+}
+
 preflight_cli_wrappers() {
   mkdir -p "$BIN_DIR"
   check_cli_wrapper_path "om"
-  check_cli_wrapper_path "om-agent"
 }
 
 bin_dir_in_path() {
@@ -495,7 +507,7 @@ print_next_steps() {
   else
     printf '%s\n' "$(quote "${CURRENT_LINK}/om")"
   fi
-  printf '任务帮助：om help；结构化工具：om tools spec；自然语言助手：om bot --help。om-agent 保留兼容。\n'
+  printf '任务帮助：om help；机器自描述：om --schema（详见 SKILL.md）；内置 Bot：om bot --help。\n'
 }
 
 bundle_platform() {
@@ -767,13 +779,13 @@ else
   fi
   tmp_dir="${RELEASES_DIR}/.${TAG}.tmp.$$"
   staged_om_wrapper="${BIN_DIR}/.om.tmp.$$"
-  staged_agent_wrapper="${BIN_DIR}/.om-agent.tmp.$$"
   backup_om_wrapper="${BIN_DIR}/.om.backup.$$"
   backup_agent_wrapper="${BIN_DIR}/.om-agent.backup.$$"
   om_wrapper_existed=0
   agent_wrapper_existed=0
   om_rollback_armed=0
   agent_rollback_armed=0
+  retire_managed_om_agent=0
   trap cleanup_install_transaction EXIT
   trap 'exit 130' INT
   trap 'exit 143' TERM
@@ -808,15 +820,17 @@ else
 
   if [ "$INSTALL_CLI" -eq 1 ]; then
     stage_cli_wrapper "om" "${CURRENT_LINK}/om" "$tmp_dir/om" "$staged_om_wrapper"
-    stage_cli_wrapper "om-agent" "${CURRENT_LINK}/om-agent" "$tmp_dir/om-agent" "$staged_agent_wrapper"
     if backup_cli_wrapper "${BIN_DIR}/om" "$backup_om_wrapper"; then
       om_wrapper_existed=1
     fi
     om_rollback_armed=1
-    if backup_cli_wrapper "${BIN_DIR}/om-agent" "$backup_agent_wrapper"; then
-      agent_wrapper_existed=1
+    if [ ! -e "$tmp_dir/om-agent" ] && is_managed_om_agent_for_prefix; then
+      retire_managed_om_agent=1
+      if backup_cli_wrapper "${BIN_DIR}/om-agent" "$backup_agent_wrapper"; then
+        agent_wrapper_existed=1
+      fi
+      agent_rollback_armed=1
     fi
-    agent_rollback_armed=1
   fi
 
   if [ "$REPLACE_INACTIVE_TARGET" -eq 1 ]; then
@@ -830,8 +844,8 @@ else
     if ! mv -f "$staged_om_wrapper" "${BIN_DIR}/om"; then
       die "failed to publish CLI wrapper: ${BIN_DIR}/om"
     fi
-    if ! mv -f "$staged_agent_wrapper" "${BIN_DIR}/om-agent"; then
-      die "failed to publish CLI wrapper: ${BIN_DIR}/om-agent"
+    if [ "$retire_managed_om_agent" -eq 1 ]; then
+      rm -f "${BIN_DIR}/om-agent" || die "failed to remove retired CLI wrapper: ${BIN_DIR}/om-agent"
     fi
   fi
 
@@ -842,7 +856,9 @@ fi
 
 if [ "$INSTALL_CLI" -eq 1 ] && [ "$ALREADY_INSTALLED" -eq 1 ]; then
   write_cli_wrapper "om" "${CURRENT_LINK}/om"
-  write_cli_wrapper "om-agent" "${CURRENT_LINK}/om-agent"
+  if [ ! -e "$TARGET_DIR/om-agent" ] && is_managed_om_agent_for_prefix; then
+    rm -f "${BIN_DIR}/om-agent" || die "failed to remove retired CLI wrapper: ${BIN_DIR}/om-agent"
+  fi
 fi
 
 print_next_steps

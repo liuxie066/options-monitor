@@ -169,7 +169,7 @@ def _mock_published_releases(monkeypatch, *, tags=("v1.0.0", "v1.0.1", "v2.0.0")
         }
         responses[f"{base}/releases/{release_id}/assets?per_page=100&page=1"] = [
             {"name": name, "state": "uploaded", "size": 1}
-            for name in ("VERSION", "om-agent-spec.json", f"options-monitor-{tag}.tar.gz")
+            for name in ("VERSION", "om-schema.json", f"options-monitor-{tag}.tar.gz")
         ]
 
     def get(url, *, timeout):

@@ -18,9 +18,9 @@ def release(tag="v1.0.1"):
     return {"id": 7, "tag_name": tag, "draft": False, "published_at": "2026-10-25T00:00:00Z"}
 
 
-def assets(tag="v1.0.1"):
+def assets(tag="v1.0.1", *, metadata_asset="om-schema.json"):
     return [{"name": n, "state": "uploaded", "size": 1} for n in
-            ("VERSION", "om-agent-spec.json", f"options-monitor-{tag}.tar.gz")]
+            ("VERSION", metadata_asset, f"options-monitor-{tag}.tar.gz")]
 
 
 @pytest.fixture(autouse=True)
@@ -56,15 +56,23 @@ def resolve(tmp_path, monkeypatch, *, metadata=None, uploaded=None, explicit="1.
     return out, calls, git_calls
 
 
+@pytest.mark.parametrize("metadata_asset", ["om-schema.json", "om-agent-spec.json"])
 @pytest.mark.parametrize("explicit", ["1.0.1", "v1.0.1", None])
-def test_eligible_target(tmp_path, monkeypatch, explicit):
-    out, calls, git = resolve(tmp_path, monkeypatch, explicit=explicit)
+def test_eligible_target(tmp_path, monkeypatch, metadata_asset, explicit):
+    out, calls, git = resolve(tmp_path, monkeypatch, uploaded=assets(metadata_asset=metadata_asset), explicit=explicit)
     assert out["ok"] is True
     assert out["release_tag"] == out["selected_tag"] == "v1.0.1"
     assert out["latest_version"] == "1.0.1" and out["update_available"] is True
     assert out["target_source"] == ("explicit" if explicit else "latest_from_cache")
     assert len(calls) == 2
     assert (not git) if explicit else any("for-each-ref" in c for c in git)
+
+
+def test_release_without_either_metadata_asset_is_ineligible(tmp_path, monkeypatch):
+    core_only = [{"name": n, "state": "uploaded", "size": 1} for n in ("VERSION", "options-monitor-v1.0.1.tar.gz")]
+    out, _, _ = resolve(tmp_path, monkeypatch, uploaded=core_only, explicit="1.0.1")
+    assert_failed(out)
+    assert "release_not_eligible" in str(out.get("error") or "")
 
 
 @pytest.mark.parametrize("change", [

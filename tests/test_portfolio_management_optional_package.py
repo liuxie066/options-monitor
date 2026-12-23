@@ -31,7 +31,8 @@ def _run(code: str) -> None:
 
 @pytest.mark.parametrize("entry,args", [
     ("src.interfaces.cli.main", ["help"]),
-    ("src.interfaces.agent.cli", ["spec"]),
+    ("src.interfaces.cli.main", ["--version", "--json"]),
+    ("src.interfaces.cli.main", ["--schema"]),
 ])
 def test_core_public_startup_without_plugin(entry, args):
     _run(ABSENT_PLUGIN + f'''

@@ -101,6 +101,8 @@ def test_top_level_and_resource_schemas_are_offline_and_well_typed(tmp_path: Pat
     assert root["cli"] == "om"
     assert root["version"] == LOCAL_VERSION
     assert root["approval_model"] == "external"
+    assert root["legacy_compat_entries"] == []
+    assert "tools" not in root["resources"]
     assert "project_context" not in root["resources"]
     assert "project_files" not in root["resources"]
     assert set(root["excluded_internal_tools"]) == {"project_context", "project_files"}

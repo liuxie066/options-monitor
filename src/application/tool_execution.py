@@ -1,3 +1,8 @@
+"""Internal Bot-private tool execution adapter for options-monitor.
+
+External agents should use native `./om --schema` and `./om <cmd> --json`
+as documented in repository root `SKILL.md`.
+"""
 from __future__ import annotations
 
 from typing import Any
@@ -21,7 +26,7 @@ def execute_tool(tool_name: str, payload: dict[str, Any] | None = None) -> dict[
         err = AgentToolError(
             code="INPUT_ERROR",
             message=f"unknown tool: {tool_name}",
-            hint="Call `om tools spec` to inspect supported tools (`om-agent spec` remains compatible).",
+            hint="External callers should use `om --schema` and native `om` commands; internal Bot callers must use a registered internal tool name.",
         )
         return build_response(tool_name=str(tool_name or ""), ok=False, error=build_error_payload(err))
 

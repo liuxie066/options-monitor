@@ -8,7 +8,7 @@ domain rules, external adapters, and local state repositories.
 
 | Layer | Path | Owns |
 |---|---|---|
-| Interfaces | `src/interfaces/` | Human CLI, Tool Gateway, and Inbound Bot request/response adaptation |
+| Interfaces | `src/interfaces/` | Native CLI (`./om`) and Inbound Bot request/response adaptation |
 | Application | `src/application/` | Use-case orchestration, config assembly, pipeline execution, notification flow |
 | Domain | `domain/domain/` | Deterministic strategy, scheduler, notification, position, and schema decisions |
 | Infrastructure | `src/infrastructure/` | OpenD/Futu, Feishu, WeChat ClawBot, exchange-rate and subprocess adapters |
@@ -20,8 +20,8 @@ Rules:
 - `src/application` must not import `scripts`.
 - `scripts/` is reserved for operational wrappers, release helpers, diagnostics,
   and one-off tools that delegate into `src` or `domain`.
-- Public behavior should enter through `./om` (including `./om tools`; compatible `./om-agent`), or
-  documented `python -m src.application...` entry points.
+- Public behavior should enter through native `./om` (`--version`, `--schema`, `--json`, documented in root `SKILL.md`), or
+  documented `python -m src.application...` entry points. External `./om tools` and `./om-agent` have been retired.
 
 ## Optional capabilities and providers
 
@@ -151,31 +151,32 @@ against its canonical owner by object identity. Validate the contract with:
 
 ## Main Entry Points
 
-`./om` is the recommended public CLI. Business commands forward to
-`src.interfaces.cli.main`; `./om tools` delegates directly to the existing gateway.
+`./om` is the single public CLI for both human operators and external agents
+(offline `./om --version`, `./om --schema`, `./om <cmd> --schema`, and `--json`,
+documented in root `SKILL.md`). All commands forward through `src.interfaces.cli.main`.
 
-`./om tools` is the structured Tool Gateway CLI (`./om-agent` remains compatible,
-including account mutation commands). Both forward to
-`src.interfaces.agent.cli`, where tool execution is routed through:
+The external CLI Tool Gateway (`./om tools`, `./om-agent`, and the retired `src.interfaces.agent` package)
+has been retired. `src.application.tool_execution`, `src.application.agent_tool_registry`,
+and `src/application/agent_tools/<domain>.py` remain as OM internal Bot-private modules
+and internal application adapters:
 
 ```text
-src.interfaces.agent.cli
+Built-in Bot Host / internal adapters
 -> src.application.tool_execution
 -> src.application.agent_tool_registry
 -> src.application.agent_tools.<domain>.TOOLS
 ```
 
-`src.application.agent_tool_registry` is a collector/manifest adapter. New Tool
-Gateway tools should live in `src/application/agent_tools/` domain modules and
-export `TOOLS`. All Tool Gateway tools execute through `AgentTool.call(payload)`.
-Root-level `src/application/agent_tool_*.py` modules are reserved
-for compatibility re-exports and shared helpers such as config/contracts; they
-must not own tool implementations. The legacy
-`src.application.agent_tool_handlers` switchboard has been removed.
+`src.application.agent_tool_registry` is an internal collector/metadata adapter for
+the built-in Bot. Internal Bot tools live in `src/application/agent_tools/` domain
+modules and export `TOOLS`. Root-level `src/application/agent_tool_*.py` modules
+are reserved for shared helpers such as config/contracts; they must not own tool
+implementations. The legacy `src.application.agent_tool_handlers` switchboard has
+been removed.
 
 `./om bot ...` (compatible aliases `om agent` / `om assistant`) is the local/eval entry for the read-only Bot. Channel
 Bot is read-first and may request deterministic Control previews. Both are part
-of the human CLI surface, not the Tool Gateway manifest:
+of the `./om` CLI surface:
 
 ```text
 ./om bot run|eval
@@ -196,7 +197,7 @@ sanitized summary in the inbound audit record.
 ## Research
 
 Research is an independent offline evidence module, not part of the Inbound
-Bot core, the Tool Gateway manifest, or a remote chat surface.
+Bot core or a remote chat surface.
 
 ```text
 ./om research collect ...
@@ -528,13 +529,13 @@ When adding code:
 - Put pure business decisions in `domain/domain`.
 - Put use-case orchestration in `src/application`.
 - Put external system adapters in `src/infrastructure`.
-- Put CLI, Tool Gateway, and Inbound Bot argument/response adaptation in `src/interfaces`.
+- Put native CLI and Inbound Bot argument/response adaptation in `src/interfaces`.
 - Prefer a small facade-preserving move over changing public command behavior.
 - Add or update boundary tests when moving ownership between layers.
 
 ## 可显式启用的期权绩效查询边界
 
-CLI / Tool Gateway / Bot 经 `agent_tools.materialization_impl.option_performance_report_tool`
+原生 `./om` CLI 与内置 Bot 经 `agent_tools.materialization_impl.option_performance_report_tool`
 路由：未设置服务 URL 时使用 `performance.query`；显式服务模式经唯一 HTTP 客户端到 loopback
 `performance.query_http`，服务端仍调用 `performance.query`。查询只经 ledger API 的严格只读
 事件快照进入现有 projection / reducer，不触发 bootstrap 或修复。账户与配置由操作员在服务

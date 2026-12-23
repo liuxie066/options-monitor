@@ -22,7 +22,7 @@ def test_bundle_source_excludes_developer_instructions(tmp_path):
     subprocess.run(['git', 'init', '-q', str(source)], check=True)
     private = ['AGENTS.md', 'CLAUDE.md', '.agents/skills/private/SKILL.md',
                'src/nested/AGENTS.md', 'docs/CLAUDE.md', 'src/.agents/private/SKILL.md']
-    product = ['om', 'om-agent', 'VERSION', 'src/application/bot/runtime.py', 'docs/INSTALL.md']
+    product = ['om', 'SKILL.md', 'VERSION', 'src/application/bot/runtime.py', 'docs/INSTALL.md']
     for name in private + product:
         path = source / name
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -32,13 +32,14 @@ def test_bundle_source_excludes_developer_instructions(tmp_path):
     assert sorted(p.relative_to(target).as_posix() for p in target.rglob('*') if p.is_file()) == sorted(product)
 
 
-def miniature(root, platform_name="macos-arm64"):
+def miniature(root, platform_name="macos-arm64", *, legacy: bool = False):
     root.mkdir(parents=True)
-    for name, content in [(bundle.PYTHON, "#!/bin/sh\nexit 0\n"), ("om", "#!/bin/sh\n"), ("om-agent", "#!/bin/sh\n"), ("VERSION", "1.2.3\n")]:
+    extra = ("om-agent", "#!/bin/sh\n") if legacy else ("SKILL.md", "# OM Skill\n")
+    for name, content in [(bundle.PYTHON, "#!/bin/sh\nexit 0\n"), ("om", "#!/bin/sh\n"), extra, ("VERSION", "1.2.3\n")]:
         path = root / name
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(content)
-        path.chmod(0o755)
+        path.chmod(0o755 if name != "SKILL.md" else 0o644)
     lock = json.loads((ROOT / "scripts/runtime_bundle.lock.json").read_text())
     python = lock["platforms"][platform_name]["python"]
     manifest = dict(schema_version=1, kind="options-monitor-runtime", version="1.2.3", tag=TAG,
@@ -60,14 +61,62 @@ def test_core_bundle_selfcheck_does_not_require_message_sdk(tmp_path, monkeypatc
         assert "lark_oapi" not in " ".join(command)
         assert "om_feishu_channel" not in " ".join(command)
         assert "om_wechat_channel" not in " ".join(command)
-        return subprocess.CompletedProcess(command, 0, "{}" if command[-1] == "spec" else "", "")
+        if "--version" in command:
+            stdout = json.dumps({"ok": True, "data": {"version": "1.2.3", "network_checked": False}})
+        elif "--schema" in command:
+            stdout = json.dumps({"cli": "om", "resources": {"healthcheck": {}}, "legacy_compat_entries": []})
+        else:
+            stdout = ""
+        return subprocess.CompletedProcess(command, 0, stdout, "")
 
     monkeypatch.setattr(bundle.subprocess, "run", offline_runner)
     result = bundle.validate_runtime(root)
     assert result["ok"]
-    assert len(commands) == 3
+    assert result["checks"] == ["native/core/server/Bot imports", "subprocess", "om help", "om --version --json", "om --schema"]
+    assert len(commands) == 4
     assert "import pandas,numpy,yaml,futu,jsonschema" in commands[0][2]
-    assert commands[1:] == [[str(root / "om"), "help"], [str(root / "om-agent"), "spec"]]
+    assert commands[1:] == [
+        [str(root / "om"), "help"],
+        [str(root / "om"), "--version", "--json"],
+        [str(root / "om"), "--schema"],
+    ]
+
+
+def test_manifest_strict_vs_legacy_entrypoint_boundaries(tmp_path):
+    legacy_root = tmp_path / "legacy-bundle"
+    legacy_manifest = miniature(legacy_root, legacy=True)
+    # Strict admission rejects fake legacy layout for new targets.
+    with pytest.raises(bundle.RuntimeBundleError, match="entrypoint"):
+        bundle.load_manifest(legacy_root, expected_tag=TAG, expected_platform="macos-arm64", verify_files=True)
+    # Historical read / rollback accepts verified legacy layout.
+    loaded = bundle.load_manifest(
+        legacy_root, expected_tag=TAG, expected_platform="macos-arm64", verify_files=True, allow_legacy_bundle=True,
+    )
+    assert loaded["tag"] == TAG
+    # Tampered legacy bundle is still rejected even when allow_legacy_bundle=True.
+    (legacy_root / "om-agent").write_text("#!/bin/sh\necho tampered\n")
+    with pytest.raises(bundle.RuntimeBundleError, match="checksum"):
+        bundle.load_manifest(legacy_root, verify_files=True, allow_legacy_bundle=True)
+    # Mixed layout (both SKILL.md and om-agent) is rejected in both modes.
+    mixed_root = tmp_path / "mixed-bundle"
+    mixed_manifest = miniature(mixed_root, legacy=False)
+    extra_agent = mixed_root / "om-agent"
+    extra_agent.write_text("#!/bin/sh\n")
+    mixed_manifest["files"]["om-agent"] = bundle.sha256(extra_agent)
+    (mixed_root / bundle.MANIFEST).write_text(json.dumps(mixed_manifest))
+    for allow_legacy in (False, True):
+        with pytest.raises(bundle.RuntimeBundleError, match="entrypoint"):
+            bundle.load_manifest(mixed_root, verify_files=True, allow_legacy_bundle=allow_legacy)
+    # Missing both SKILL.md and om-agent is rejected in both modes.
+    bare_root = tmp_path / "bare-bundle"
+    bare_manifest = miniature(bare_root, legacy=False)
+    (bare_root / "SKILL.md").unlink()
+    del bare_manifest["files"]["SKILL.md"]
+    (bare_root / bundle.MANIFEST).write_text(json.dumps(bare_manifest))
+    for allow_legacy in (False, True):
+        with pytest.raises(bundle.RuntimeBundleError, match="entrypoint"):
+            bundle.load_manifest(bare_root, verify_files=True, allow_legacy_bundle=allow_legacy)
+    assert legacy_manifest["tag"] == TAG
 
 
 def archive_root(root, archive):
@@ -196,6 +245,20 @@ def test_publication_binds_clean_source_receipt_and_archive(tmp_path):
     (out / (name + ".qualification.json")).unlink()
     with pytest.raises(bundle.RuntimeBundleError, match="set mismatch"):
         bundle.validate_publication_set(ROOT, out, tag=TAG, commit=SHA)
+    # Publication archive carrying legacy om-agent (without SKILL.md) is strictly rejected.
+    legacy_root = tmp_path / "legacy-pub"
+    legacy_manifest = miniature(legacy_root, legacy=True)
+    legacy_out = tmp_path / "legacy-out"
+    legacy_out.mkdir()
+    archive_root(legacy_root, legacy_out / name)
+    legacy_digest = bundle.sha256(legacy_out / name)
+    (legacy_out / (name + ".manifest.json")).write_text(json.dumps(legacy_manifest))
+    (legacy_out / (name + ".sha256")).write_text(f"{legacy_digest}  {name}\n")
+    legacy_receipt = dict(ok=True, sha256=legacy_digest, commit=SHA, version="1.2.3", platform="macos-arm64", source_dirty=False,
+                          original_staging_removed=True, relocated_path_contains_chinese_and_spaces=True)
+    (legacy_out / (name + ".qualification.json")).write_text(json.dumps(legacy_receipt))
+    with pytest.raises(bundle.RuntimeBundleError, match="identity"):
+        bundle.validate_publication_set(ROOT, legacy_out, tag=TAG, commit=SHA)
 
 
 @pytest.mark.parametrize('name', ['src/unlisted.py', 'src/unlisted.pyc', 'src/__pycache__/unlisted.cpython-312.pyc', 'config.yaml'])

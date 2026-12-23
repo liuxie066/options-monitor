@@ -14,7 +14,7 @@ from src.application import opening_quote_evidence as quotes, opend_market_snaps
 from src.application.agent_tool_contracts import AgentToolError
 from src.application.option_chain_fetching import FileRateLimiter
 from src.application.short_vol_metrics import RealizedVolatilitySnapshot, TermMatchedRVObservation
-from src.interfaces.agent import cli
+from src.interfaces.cli import main as cli_main
 
 
 @pytest.fixture
@@ -266,7 +266,7 @@ def test_reference_fields_survive_output_budget_without_evidence(closed_query):
 def test_tool_gateway_json_schema_and_output_show_delta_and_reference(closed_query, capsys):
     payload = {"queries": [{"symbol": "0700.HK", "strategy": "short_put", "max_abs_delta": .25}]}
     with app.option_candidates_context(runtime_root=closed_query["root"]):
-        exit_code = cli.main(["run", "--tool", "option_candidates", "--input-json", json.dumps(payload), "--no-local-env-file"])
+        exit_code = cli_main.main(["--no-local-env-file", "--json", "candidates", "query", "--queries-json", json.dumps(payload["queries"])])
     assert exit_code == 0
     envelope = json.loads(capsys.readouterr().out)
     assert envelope["ok"] is True

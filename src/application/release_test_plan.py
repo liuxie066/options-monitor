@@ -47,16 +47,19 @@ TEST_RULES: tuple[TestRule, ...] = (
     TestRule(
         name="agent_cli",
         patterns=(
+            "SKILL.md",
             "src/interfaces/cli/**",
-            "src/interfaces/agent/**",
             "src/application/agent_tool_*.py",
+            "tests/test_agent_public_guide.py",
+            "tests/test_cli_version_and_schema.py",
+            "tests/test_cli_tools.py",
             "tests/test_agent_plugin_contract.py",
             "tests/test_agent_plugin_smoke.py",
             "tests/test_cli_operator_commands.py",
         ),
         reason="CLI or agent tool surface changed",
         commands=(
-            "./.venv/bin/python -m pytest tests/test_agent_plugin_contract.py tests/test_agent_plugin_smoke.py tests/test_cli_operator_commands.py",
+            "./.venv/bin/python -m pytest tests/test_agent_public_guide.py tests/test_cli_version_and_schema.py tests/test_cli_tools.py tests/test_agent_plugin_contract.py tests/test_agent_plugin_smoke.py tests/test_cli_operator_commands.py",
         ),
     ),
     TestRule(

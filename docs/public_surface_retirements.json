@@ -1940,6 +1940,16 @@
       "module": "src/application/trades/inbox.py",
       "name": "record_trade_payload_refresh_intent",
       "reason": "M4 PM decoupling: OM no longer sends holdings refresh requests or exposes portfolio_query, portfolio_pnl_bridge or portfolio_cash_bridge; retained PM reads serve withdrawal reserves and non-Futu valuation only."
+    },
+    {
+      "module": "src/interfaces/agent/__init__.py",
+      "name": "*",
+      "reason": "OM #1551 stage 3 retired the external CLI Tool Gateway (./om tools and ./om-agent); external agents now use native ./om --version, ./om --schema, ./om <cmd> --json and root SKILL.md while agent_tool_registry/execute_tool/agent_tools remain internal Bot-private modules."
+    },
+    {
+      "module": "src/interfaces/agent/cli.py",
+      "name": "*",
+      "reason": "OM #1551 stage 3 retired the external CLI Tool Gateway (./om tools and ./om-agent); external agents now use native ./om --version, ./om --schema, ./om <cmd> --json and root SKILL.md while agent_tool_registry/execute_tool/agent_tools remain internal Bot-private modules."
     }
   ]
 }

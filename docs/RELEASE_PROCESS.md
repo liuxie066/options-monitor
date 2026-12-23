@@ -42,10 +42,10 @@
 `git archive`，因此应用同一组 `export-ignore` 规则；新增仓库顶层目录不会自动进入产品包。
 运行包构建器在原有解释器、依赖和源码白名单之外，也遵守这组导出规则。
 
-保留业务源码、八个官方插件的源码项目、运行及服务端依赖清单、约束、配置示例、服务和部署
+保留业务源码、根目录 `SKILL.md`、八个官方插件的源码项目、运行及服务端依赖清单、约束、配置示例、服务和部署
 资源、许可、版本记录及用户文档。`docs/architecture/` 下供程序读取的资源一并保留。
-源码包的 `scripts/` 只保留 `install.sh`、`install_agent_plugin.sh`、`python_runtime.sh`、
-`auto_close_schedule.sh` 和 `release_check.py`；最后一项是源码自动升级切换前的实际校验依赖。
+源码包的 `scripts/` 只保留 `install.sh`、`python_runtime.sh`、
+`auto_close_schedule.sh` 和 `release_check.py`（已移除 `install_agent_plugin.sh` 与根 `om-agent`）；最后一项是源码自动升级切换前的实际校验依赖。
 运行包继续依赖自身的 manifest 和资格校验，不包含该脚本，
 插件仍通过独立 wheel 提供。
 
@@ -54,7 +54,7 @@
 独立升级验收按本文流程从已审查源码暂存 collector，再使用目标 release 的解释器运行。
 这组规则只控制分发，完整仓库仍供开发和 CI 使用。
 
-发布前必须从实际源码归档解包，运行 `om --help`、`om-agent spec`、目标 tag 的版本元数据
+发布前必须从实际源码归档解包，运行 `om --help`、`om --version --json`、`om --schema`、校验根目录存在 `SKILL.md` 且不存在 `om-agent`、目标 tag 的版本元数据
 校验及 Bot 导入检查。回归测试另用真实本地 Git 镜像和归档覆盖自动升级取包，检查依赖清单
 引用、插件项目和程序读取资源齐全；运行包测试验证导出规则与原有包清单边界共同生效。
 源码包和运行包均保留决策历史的用户指南与产品合同，逐份检查所有随包 Markdown 的本地文档
@@ -108,22 +108,20 @@
 先只读预览：
 
 ```bash
-./om-agent run --tool version_update --input-json '{"bump":"auto","apply":false,"remote_name":"origin"}'
+./om --json version update --bump auto --remote-name origin
 ```
 
 工具会基于指定 remote 的最高稳定 tag、当前 Git 工作区和 `Unreleased` 返回建议版本与
 `recommendation_digest`。确认建议后，原样带回 preview 的 base、target 和 digest：
 
 ```bash
-OM_AGENT_ENABLE_WRITE_TOOLS=true ./om-agent run --tool version_update --input-json '{
-  "bump":"auto",
-  "apply":true,
-  "confirm":true,
-  "remote_name":"origin",
-  "recommendation_digest":"sha256:<preview digest>",
-  "expected_base_version":"1.3.0",
-  "expected_target_version":"1.4.0"
-}'
+./om --json version update \
+  --bump auto \
+  --apply --confirm \
+  --remote-name origin \
+  --recommendation-digest "sha256:<preview digest>" \
+  --expected-base-version "1.3.0" \
+  --expected-target-version "1.4.0"
 ```
 
 apply 会重新计算证据；发生变化时返回 `stale` 且不写入。成功时只更新 `VERSION`，不会修改
@@ -299,7 +297,8 @@ VERSION="$(cat VERSION)"
 ./om config validate --source yaml --market hk --config-yaml configs/examples/config.yaml.example
 ./om config build --source yaml --market us --config-yaml configs/examples/config.yaml.example --dry-run
 ./om config build --source yaml --market hk --config-yaml configs/examples/config.yaml.example --dry-run
-./om-agent spec
+./om --version --json
+./om --schema
 ```
 
 同时确认：
@@ -308,7 +307,7 @@ VERSION="$(cat VERSION)"
 - `CHANGELOG.md` 中存在对应版本段落
 - `release/coverage/v<version>.json` 完整覆盖上一稳定 tag 以来的所有 commit 和目标版本所有
   Changelog 条目，并为每个 commit 附有有效 design evidence
-- README 与 Agent / Tool Gateway 文档没有明显过期命令
+- README、`SKILL.md` 与原生 CLI / Agent 文档没有明显过期命令
 - 源码安装的通用版本检查读取远端 `origin` 的 Git tags；声明运行包的安装从清单绑定仓库查询已发布稳定 Release，不依赖宿主 Git。两者均比较本地版本，升级还须满足对应发布资产资格
 
 ---
@@ -347,7 +346,7 @@ Linux/systemd 的源码安装可使用 `scripts/release_acceptance.py` 固定采
 - 使用完整 Git 历史验证 commit-to-release-note coverage，不接受漏项、无理由排除或审阅后夹带代码
 - 渲染只包含目标版本的 Release Notes
 - 重新校验 release metadata / coverage，并验证最终 source archive 中的 Python Bot runtime
-- 先发布对应 GitHub Release：源码 tar.gz、`VERSION`、`om-agent-spec.json`、八个官方插件 wheels 和 `om-plugins.json/md` 可先下载，正文标明运行包 `building`
+- 先发布对应 GitHub Release：源码 tar.gz、`VERSION`、`om-schema.json`、八个官方插件 wheels 和 `om-plugins.json/md` 可先下载，正文标明运行包 `building`
 - 运行包补挂等待主门禁、源码发布调用和构建结束；完整资格与 tag/SHA 目标校验通过后追加到同一个 Release，再回读资产并更新运行包状态
 
 运行包构建失败不会阻止已通过原有门禁的源码发布；补挂步骤会跳过运行包上传并尝试标记运行包失败。源码发布尝试出现含糊失败时，保留既有目标核验和读回处理。构建只用同 run、同 SHA 的资格产物，不复用其他 revision 的回归证据。实际构建重叠与节省时长需在下一次获授权的发布中观测。
@@ -394,7 +393,7 @@ PR qualification 构建并校验上述资产；release reusable workflow 构建�
 
 发布构建要求干净且对应目标 commit 的源码。构建端可使用 Git/构建依赖；终端用户运行包无需系统 Python、Git、pip 或 Homebrew。源码复制边界排除所有层级的 `AGENTS.md`、`CLAUDE.md` 和 `.agents/` 开发指令。归档不含链接或特殊文件；校验版本元数据、清单、全部文件摘要与真实解包内容一致。保留第三方许可，不把开发 venv 复制成运行包。
 
-资格必须使用真实包：移除原解释器/源码 staging 后，搬迁至含中文和空格的新路径，执行 help、Tool Gateway spec、核心/原生/服务端/Bot 依赖导入及私有解释器子进程。自检不得连接 OpenD、模型或通知，不启动服务或写业务数据。只有实际执行回执才能证明该宿主和平台通过；锁文件中的最低 OS 兼容声明、mock 归档、某一平台的通过，均不能替代其他目标的执行。
+资格必须使用真实包：移除原解释器/源码 staging 后，搬迁至含中文和空格的新路径，执行 `om help`、`om --version --json`、`om --schema`、核心/原生/服务端/Bot 依赖导入及私有解释器子进程，并严格校验清单含 `SKILL.md` 且不含已退役 `om-agent`。自检不得连接 OpenD、模型或通知，不启动服务或写业务数据。只有实际执行回执才能证明该宿主和平台通过；锁文件中的最低 OS 兼容声明、mock 归档、某一平台的通过，均不能替代其他目标的执行。
 
 v4.6.9 的正式 `macos-arm64` 产物在 macOS 15.8.2 arm64 完成上述搬迁与自检，回执随 Release 发布。`macos-x86_64`、`linux-x86_64` 未随该版本发布正式运行包；CI 资格任务不能代替正式资产或最低 OS 实机验收。`scripts/runtime_bundle.lock.json` 的 `release_platforms` 当前只列 `macos-arm64`，发布仍需逐次核对实际回执与资产集合。
 
@@ -451,10 +450,12 @@ git branch -d <exact-local-branch>
 ## 远端自动升级
 
 远端升级只消费已经发布成功的 GitHub Release tag，不追 `main`，不因用户要求升级而补做发布。源码安装的自动和显式目标都要求精确
-`tag_name`、非 draft、有效的发布时间，以及三个精确命名的上传资产：`VERSION`、
-`om-agent-spec.json`、`options-monitor-<release_tag>.tar.gz`（例如 `options-monitor-v1.2.3.tar.gz`）。
-三个资产必须均为 `state=uploaded` 且 `size>0`；GitHub 自动生成的源码下载链接不算上传资产。
+`tag_name`、非 draft、有效的发布时间，以及上传资产：`VERSION`、
+`options-monitor-<release_tag>.tar.gz`（例如 `options-monitor-v1.2.3.tar.gz`）和元数据资产 `om-schema.json`（兼容读取历史已发布版本的 `om-agent-spec.json`）。
+所要求的资产必须均为 `state=uploaded` 且 `size>0`；GitHub 自动生成的源码下载链接不算上传资产。
 这是发布资格 metadata 检查，不验证资产内容、digest 或其与现有 Git archive 的对应关系；源码物化仍走原有镜像归档流程。
+
+**首次从 Stage 3 之前版本跨入 Stage 3+ 版本的迁移说明**：已发布的旧控制器内部仍硬编码校验 `om-agent` 与 `om-agent-spec.json`，无法直接由旧实例自身的 `om update apply` 或旧自动升级 timer 原地跨界。首次跨界必须复用下文“新升级控制器首次迁移”约定：将已核验的新版放入独立目录，以新控制器执行 `./om update apply --repo-root <current-symlink> --runtime-root <runtime-root> --target-version <version>`（先预览再 `--confirm`）。受管实例跨界后，待确认无需回滚到旧版本再由操作者手动清理 `$HOME/.local/bin/om-agent`。
 
 源码安装的自动检查仍选择最高 SemVer Git tag；最高 tag 只有标签、为 draft 或资产未上传完整时，检查失败，
 不会自动回退到旧版本。可显式指定另一个合格版本；确认执行时在锁内重新验证，即使目标目录已存在也不能绕过。
@@ -824,9 +825,9 @@ git push origin "v${VERSION}"
 
 ## 发布后关注点
 
-- `./om-agent spec` 输出是否正常
+- `./om --version --json` 与 `./om --schema` 输出是否正常
 - 示例配置是否仍能通过 `./om config validate`
-- Tool Gateway/tool 合同测试是否通过
+- 原生 CLI schema / 指南 / 内部 Bot 工具合同测试是否通过
 
 ## 同提交发布检查契约
 

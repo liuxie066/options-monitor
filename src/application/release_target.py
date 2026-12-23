@@ -375,7 +375,9 @@ def _require_published_release(remote_url: str, tag: str) -> None:
     except ValueError:
         raise ValueError("release_metadata_unavailable: invalid publication time") from None
 
-    required = {"VERSION", "om-agent-spec.json", f"options-monitor-{tag}.tar.gz"}
+    required_core = {"VERSION", f"options-monitor-{tag}.tar.gz"}
+    metadata_choices = {"om-schema.json", "om-agent-spec.json"}
+    tracked = required_core | metadata_choices
     found: set[str] = set()
     eligible: set[str] = set()
     page = 1
@@ -387,7 +389,7 @@ def _require_published_release(remote_url: str, tag: str) -> None:
             if not isinstance(asset, dict) or not isinstance(asset.get("name"), str):
                 raise ValueError("release_metadata_unavailable: invalid asset metadata")
             name = asset["name"]
-            if name not in required:
+            if name not in tracked:
                 continue
             if (name in found or not isinstance(asset.get("state"), str)
                     or type(asset.get("size")) is not int):
@@ -398,7 +400,7 @@ def _require_published_release(remote_url: str, tag: str) -> None:
         if len(uploaded) < 100:
             break
         page += 1
-    if eligible != required:
+    if not required_core.issubset(eligible) or not (eligible & metadata_choices):
         raise ValueError("release_not_eligible: required uploaded nonempty assets missing")
 
 def _parse_prerelease(value: str) -> tuple[tuple[int, Any], ...]:

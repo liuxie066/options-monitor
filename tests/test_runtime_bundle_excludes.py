@@ -16,7 +16,6 @@ ROOT = Path(__file__).resolve().parents[1]
 RUNTIME_SCRIPTS = {
     "scripts/auto_close_schedule.sh",
     "scripts/install.sh",
-    "scripts/install_agent_plugin.sh",
     "scripts/python_runtime.sh",
 }
 INTERNAL_DOCS = {
@@ -42,7 +41,7 @@ PRIVATE_FILES = INTERNAL_DOCS | {
     "docs/reviews/internal.md", "docs/reviews/nested/internal.md",
 }
 PRODUCT_FILES = RUNTIME_SCRIPTS | {
-    "om", "om-agent", "VERSION", "README.md", "LICENSE",
+    "om", "SKILL.md", "VERSION", "README.md", "LICENSE",
     "src/application/example.py", "domain/example.py",
     "docs/INSTALL.md", "docs/STRATEGY_ARCHITECTURE.md",
     "docs/TOOL_REFERENCE.md", "docs/WHEEL_STRATEGY_PRD.md",
@@ -127,7 +126,8 @@ def test_runtime_bundle_source_keeps_readme_user_docs(tmp_path):
     user_docs = readme_docs - INTERNAL_DOCS
 
     assert user_docs
-    assert user_docs | RUNTIME_SCRIPTS | {"README.md", "om", "om-agent"} <= files
+    assert user_docs | RUNTIME_SCRIPTS | {"README.md", "SKILL.md", "om"} <= files
+    assert "om-agent" not in files
     assert files.isdisjoint(INTERNAL_DOCS)
     assert {name for name in files if name.startswith("scripts/")} == RUNTIME_SCRIPTS
 

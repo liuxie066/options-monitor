@@ -275,7 +275,7 @@ om plugins uninstall position-advice         # 预览移除；加 --confirm 才�
 
 `symbols list` 在只配置一个市场时不需要市场参数；配置多个市场后，加 `--market us` 或 `--market hk`。
 
-文档中的短命令 `om`、`om-agent` 分别对应 `"$HOME/.local/bin/om"`、`"$HOME/.local/bin/om-agent"`。如果终端已经能识别短命令，可以省去完整路径；否则继续使用上面的写法即可。
+文档中的短命令 `om` 对应 `"$HOME/.local/bin/om"`。如果终端已经能识别短命令，可以省去完整路径；否则继续使用上面的写法即可。外部 Agent 的接入说明见根目录 [`SKILL.md`](SKILL.md)。
 
 ### 扫描中的持仓移仓建议
 
@@ -386,26 +386,27 @@ om plugins uninstall position-advice         # 预览移除；加 --confirm 才�
 
 ### 开发者与脚本集成
 
-统一使用 `om`：业务操作用任务命令，结构化集成用 `om tools`，自然语言助手用 `om bot`。`om-agent` 保留全部旧命令与参数；`om agent`、`om assistant` 继续作为 Bot 兼容别名。
+统一使用原生 `./om` CLI：业务操作、外部 Agent 与脚本统一通过 `./om --version`、`./om --schema` 和 `./om <resource> <action> --json` 接入（操作约定见根目录 [`SKILL.md`](SKILL.md)）；内置斜杠命令与自然语言助手使用 `./om bot`（`om agent`、`om assistant` 保留 Bot 兼容别名）。旧外部 Tool Gateway（`./om tools` 与 `./om-agent`）已对外退役。
 
 ```bash
-om tools spec
-om tools run --tool position_advice_evaluate --input-file request.json
-om position-advice evaluate --request-file request.json
-om position-advice evaluate --request-file request.json --format json
-om bot run --text "评价一下我的持仓"
+./om --version --json
+./om --schema
+./om position-advice evaluate --request-file request.json
+./om position-advice evaluate --request-file request.json --json
+./om bot run --text "评价一下我的持仓"
 ```
 
-持仓建议默认人工展示，脚本追加 `--format json` 取得原业务 JSON。其他业务命令保留各自原有格式，网关始终输出 JSON manifest/envelope；详见[参数、环境与输出兼容规则](docs/TOOL_REFERENCE.md#参数环境与输出兼容)。上述持仓请求须先准备自己的配置、账户与持仓 JSON，不自动选择实例。自然语言 Bot 的工具范围由其 Scene 决定，不等同于网关主动评估。
+持仓建议默认人工展示，脚本追加 `--json`（或 `--format json`）取得结构化 JSON。全局隔离参数（`--no-local-env-file`、`--runtime-root`、`--config-yaml`）、退出码与输出纪律见根目录 [`SKILL.md`](SKILL.md) 与 [Tool Reference](docs/TOOL_REFERENCE.md)。上述持仓请求须先准备自己的配置、账户与持仓 JSON，不自动选择实例。内置 Bot 的只读工具范围由其 Scene 决定，不等同于外部主动评估。
 
-调用前检查工具声明的输入参数、风险级别、副作用与确认要求。`read_only=true` 表示不修改产品事实或配置，不一定表示不会生成本地报告或缓存。
+调用前按需运行 `./om <resource> <action> --schema` 核对输入参数、副作用（`side_effects`）、乐观锁与回读命令。`side_effects.mutating=false` 且 `mode=local_write` 或物化类命令可能写本地报告/缓存，不代表零文件写入。
 
-查询账户时，保留工具返回的账户、来源、数据时间与完整性。Portfolio Management 现金记录不等同于券商购买力；现金余量和合约筛选结果也不能单独证明账户能加仓。证据缺失、过期或账户冲突时，应明确说明无法判断，不能猜测币种或可卖张数。具体边界见[账户工具说明](docs/TOOL_REFERENCE.md#持仓现金与组合)。
+查询账户时，保留命令返回的账户、来源、数据时间与完整性。独立投资组合总览、持仓与现金明细由上层 Agent 在对应实例直接调用 Mino CLI 办理；现金余量和合约筛选结果也不能单独证明账户能加仓。证据缺失、过期或账户冲突时，应明确说明无法判断，不能猜测币种或可卖张数。具体边界见[账户与组合能力说明](docs/TOOL_REFERENCE.md#持仓现金与组合)。
 
 | 想了解什么 | 文档 |
 |---|---|
-| 工具分类、输入输出与风险声明 | [工具参考](docs/TOOL_REFERENCE.md) |
-| Agent 和脚本的结构化接入约定 | [集成指南](https://github.com/liuxie066/options-monitor/blob/main/docs/AGENT_INTEGRATION.md) |
+| 通用 Agent 操作入口与确认边界 | [`SKILL.md`](SKILL.md) |
+| 原生 CLI 命令说明、排障与边界 | [工具与 CLI 参考](docs/TOOL_REFERENCE.md) |
+| 外部 Agent 与内置 Bot 的接入约定 | [集成指南](https://github.com/liuxie066/options-monitor/blob/main/docs/AGENT_INTEGRATION.md) |
 | 产品范围、模块职责与调用链 | [产品架构](docs/PRODUCT_ARCHITECTURE.md)、[系统架构](docs/ARCHITECTURE.md) |
 | 共享入口与事实归属 | [共享 API 索引](docs/API_INDEX.md) |
 | 候选策略核心与规则 | [候选策略契约](docs/candidate_strategy.md)；设计目标不应直接当作已发布能力 |

@@ -30,7 +30,7 @@ Workflow: `.github/workflows/guardrails.yml`
 - Lint: run `python -m ruff check .`
 - Dependency graph: run `scripts/generate_dependency_graph.py --check` in the unconditional fast checks job; `make lint` also runs it locally
 - Standalone smoke: run `tests/run_smoke.py`
-- Launcher spec smoke: render `./om-agent spec` through the public wrapper
+- Launcher CLI smoke: verify `./om --version --json` and `./om --schema` through the public `./om` launcher
 - Full regression: run automatic pytest discovery for pull requests and VERSION-changing pushes; ordinary pushes to `main` reuse the required pull-request result. The complete collection is partitioned by test file across eight CI runners, each using four local worker processes. A worker crash fails the gate instead of restarting tests silently; the required `guardrails` check verifies that the shard union executed every collected test exactly once.
 
 Trigger: `push` and `pull_request` to `main`. The merge policy requires pull requests and a passing, up-to-date `guardrails` result; the effective GitHub ruleset must be checked when verifying remote protection.

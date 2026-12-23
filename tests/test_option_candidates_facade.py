@@ -9,7 +9,7 @@ import pytest
 from src.application import option_candidates as app, opend_symbol_fetching as fetch
 from src.application import opend_market_snapshot_fetching as snapshots, opening_quote_evidence as quotes
 from src.application.short_vol_metrics import RealizedVolatilitySnapshot, TermMatchedRVObservation
-from src.interfaces.agent import cli
+from src.interfaces.cli import main as cli_main
 
 
 @pytest.fixture(autouse=True)
@@ -163,7 +163,7 @@ def test_cli_facade_reaches_real_fetch_policy_and_bounded_envelope(configured, m
     monkeypatch.setenv('OM_RUNTIME_ROOT', str(tmp_path))
     payload = {'queries': [{'symbol': symbol, 'strategy': 'short_put', 'strike': 100}]}
     with app.option_candidates_context(runtime_root=tmp_path):
-        assert cli.main(['run', '--tool', 'option_candidates', '--input-json', json.dumps(payload), '--no-local-env-file']) == 0
+        assert cli_main.main(['--no-local-env-file', '--json', 'candidates', 'query', '--queries-json', json.dumps(payload['queries'])]) == 0
     response = json.loads(capsys.readouterr().out)
     assert response['ok'], response
     result = response['data']['results'][0]

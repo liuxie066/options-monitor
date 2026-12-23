@@ -85,7 +85,7 @@ class OfflineRuntime:
         elif "-c" in command:
             if "load_portfolio_management_client_class" in command[command.index("-c") + 1]:
                 status = int(self.pm_validation_fails or self.lb_validation_fails)
-        elif command == ["./om-agent", "spec"] or command[1:2] == ["scripts/release_check.py"]:
+        elif command in (["./om", "--version", "--json"], ["./om", "--schema"]) or command[1:2] == ["scripts/release_check.py"]:
             pass
         else:
             pytest.fail(f"Unexpected external command: {command}")
@@ -131,8 +131,8 @@ def _bundled_runtime(release: Path) -> None:
     python.parent.mkdir(parents=True)
     python.write_text("#!/bin/sh\nexit 0\n")
     python.chmod(0o755)
-    for name in ("om", "om-agent"):
-        (release / name).write_text("#!/bin/sh\nexit 0\n")
+    (release / "om").write_text("#!/bin/sh\nexit 0\n")
+    (release / "SKILL.md").write_text("# OM Skill\n")
     version = (release / "VERSION").read_text().strip()
     platform_name = runtime_bundle.current_platform()
     manifest = {

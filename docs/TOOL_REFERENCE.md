@@ -1,119 +1,99 @@
-# Tool Reference
+# Tool & Native CLI Reference
 
-本文说明如何发现和安全调用 `om tools` Tool Gateway。它不手工复制每个工具的完整 schema。`om-agent` 保留为兼容入口，复用同一解析和执行实现。
+本文说明如何通过原生 `./om` CLI 发现和安全调用 OM 的结构化能力。通用 Agent 的单一权威操作指南见仓库根目录 [`SKILL.md`](../SKILL.md)。旧外部 Tool Gateway（`./om tools` 与 `./om-agent`）已对外正式退役。
 
-运行时权威：
+离线运行时权威：
 
 ```bash
-./om tools spec
+./om --version --json
+./om --schema
+./om <resource> --schema
+./om <resource> <action> --schema
 ```
 
 源码权威：
 
-- `src/application/agent_tool_registry.py`
-- `src/application/agent_tools/*`
-- `src/application/tool_execution.py`
+- `src/interfaces/cli/main.py`、`src/interfaces/cli/cli_runtime.py`、`src/interfaces/cli/schema_registry.py`（原生 CLI 分派与离线自描述）
+- `src/application/agent_tool_registry.py`、`src/application/agent_tools/*`、`src/application/tool_execution.py`（OM 内置 Bot 私有内部模块，不再对外暴露为 CLI Tool Gateway）
 
 ## 统一入口 `om`
 
 | 入口 | 受众 | 作用 |
 |---|---|---|
-| `./om` | 人工操作者 | 配置、扫描、账本、研究、服务和运维 workflow |
-| `./om tools`（兼容 `./om-agent`） | 外部 agent、脚本、结构化集成 | JSON manifest、单工具 JSON envelope、账户配置命令 |
-| `./om bot`（兼容 `agent`、`assistant`） | 消息入口与自然语言助手 | Control / Bot，不属于 Tool Gateway |
+| `./om`（配合 `--version` / `--schema` / `--json`） | 人工操作者、外部 Agent、脚本 | 统一原生 CLI：配置、扫描、账本、候选解释、持仓建议、研究、服务与受控升级 |
+| `./om bot`（兼容 `agent`、`assistant`） | 消息入口与内置助手 | 飞书确定性斜杠命令（Control）、只读 `om_chat` Bot 与本机可选 `/prompt`（无本机 `codex` 即关闭） |
 
-人工命令可用 `om help` 按场景查找，完整参数用 `om <命令> --help`。例如 `om symbols add YOUR_SYMBOL --strategy csp --csp-max-strike YOUR_MAX_STRIKE` 默认预览并从标的识别市场，追加 `--apply` 后通过 YAML 配置事务重建快照；应先把占位符换成自己的标的和行权价上限。`om tools run --tool manage_symbols` 是同一配置源的结构化 Agent 入口。两者均不应直接编辑生成的 JSON。
+人工任务可先运行 `./om help` 按场景查找，完整参数用 `./om <命令> --help`；外部 Agent 与脚本优先使用 `./om --schema`、`./om <resource> <action> --schema` 与 `--json`。例如 `./om symbols add YOUR_SYMBOL --strategy csp --csp-max-strike YOUR_MAX_STRIKE --json` 默认预演并返回 `source_revision.before_sha256`，确认后追加 `--apply --expected-source-sha256 <before_sha256>` 通过 YAML 配置事务重建快照。绝不应直接手工编辑生成的 `config.us.json` / `config.hk.json`。
 
-`om tools` 不维护对话状态，不负责多步规划，也不是自动交易 Agent。`om agent` 是 Bot 兼容别名，不能用来调用 Tool Gateway。
+旧 `./om tools` 与 `./om-agent` 入口已对外退役：调用 `./om tools ...` 会在任何环境发现之前离线返回退出码 `2`（`--schema` 返回 `UNKNOWN_COMMAND` JSON，`--json` / `--format json` 返回 `COMMAND_RETIRED` JSON，非 JSON 写 stderr）。`om agent` 与 `om assistant` 继续作为内置 `om bot` 的兼容别名。
 
-### 参数、环境与输出兼容
+### 参数、环境与输出契约
 
-`om tools` 完整承接 `om-agent` 的 `spec`、`run`、`add-account`、`edit-account`、`remove-account`，原子命令参数不变，可用 `om tools <子命令> --help` 查询。`run --input-file` 覆盖 `--input-json`；输入须为 JSON 对象，坏 JSON、不可读文件或非对象返回 `INPUT_ERROR` envelope 和退出码 2。参数错误由 argparse 报到 stderr、退出码 2；工具成功为 0、失败为 2，stdout 只输出原 manifest/envelope。
+- **离线发现与隔离**：`./om --version`、`./om --version --json`、`./om --schema`、`./om <cmd> --schema` 严格离线运行，不联网、不读取 `.env` 或用户运行记录。
+- **全局隔离参数**：`--json` 强制单份 JSON stdout 输出（与 `--format text` 冲突时报 `INPUT_ERROR` 退出码 `2`）；`--no-local-env-file` 跳过自动引导 `.env/options-monitor.env`（不会清除进程已有环境变量或显式 `--env-file`）；`--runtime-root` 显式绑定运行目录；`--config-yaml` / `--config-path` / `--config` 指定配置路径。
+- **单用户受信代理边界**：二次确认责任交给外部 Agent，OM 只输出客观的 `side_effects` 元数据、预演影响与乐观锁（配置写用 `--expected-source-sha256`，非配置写以各命令 `--schema` 声明为准）。
+- **退出码与证据判据**：命令成功为 `0`、输入或执行错误为 `2`。`om position-advice evaluate|roll-down|roll-up` 默认人工展示，追加 `--json` 或 `--format json` 输出结构化 JSON。成功、部分结果、合法空结果、范围外未搜索、插件未启用/不可用均可能退出 `0`，证据缺口保留原因；不能只凭退出码判断业务结论完整。
 
-网关直接进入 `src/interfaces/agent/cli.py`，不经过人工命令的 `command_environment`。进程调用保留原网关环境引导：`run --env-file` 显式加载；未传该参数且未传 `--no-local-env-file` 时按原规则加载 `OM_ENV_FILE` 或代码根目录的 `.env/options-monitor.env`。`--no-local-env-file` 跳过自动引导，显式 `--env-file` 仍加载；它不会清除已存在的进程设置或 `OM_ENV_FILE`。密钥是否可从 env 文件读取仍由原 secret backend 决定。
+### 授权 SSH、Wheel CC 排障与自选预演/回读
 
-实例选择由原 `resolve_runtime_root` 负责（显式作用域、有效 `OM_RUNTIME_ROOT`、用户记录、代码目录）；配置请求中的 `config_path` 优先于 `config_key` 默认路径，相对配置及输入文件相对调用 cwd，env 文件相对代码根目录。账户和市场仍由工具 schema、配置身份与既有业务 owner 校验；`om tools` 不另选账户、市场或实例。账户增改删保留 `--config-yaml/--config-path`、`--rebuild-runtime-root` 和原配置发布/审计流程；默认写操作仍需 `OM_AGENT_ENABLE_WRITE_TOOLS=true` 与 `--confirm`，`--dry-run` 只预览。
+授权 SSH 执行范式（含 255 传输失败、输出污染拒收与断线只读回读）、Wheel CC 为什么没有候选的原生 `candidates filter-explain` / `notify perception` 排障流程，以及自选标的 `--expected-source-sha256` 预演/提交/回读完整闭环，统一维护在仓库根目录 [`SKILL.md`](../SKILL.md)。
 
-人工命令使用各领域原有格式与退出码；新增双格式的命令使用局部 `--format text|json`，不添加全局格式开关。`om position-advice evaluate` 默认人工展示；`--format json` 返回原 `position_advice.output.v1` 业务对象，`om tools run --tool position_advice_evaluate` 返回含该对象的原 envelope。`om position-advice roll-down` 同样默认人工展示，JSON 格式返回原 `short_put_roll.output.v1` 业务对象；Tool `short_put_roll_candidates` 保留 envelope。成功、部分结果、合法空结果、范围外未搜索、插件未启用/不可用均完成请求并退出 0，证据缺口保留原因；输入或执行失败为 2，不能只凭退出码判断查询结果是否可用。
+## 离线 Schema 发现
 
-## Manifest
-
-查看完整 manifest：
-
-```bash
-./om tools spec
-```
-
-只列工具名：
+查看根 schema（全部 29 个资源）：
 
 ```bash
-./om tools spec | jq -r '.tools[].name'
+./om --schema
 ```
 
-查看一个工具的 schema、示例和风险：
+只列资源名：
 
 ```bash
-./om tools spec |
-  jq '.tools[] | select(.name == "runtime_status")'
+./om --schema | jq -r '.resources | keys[]'
 ```
 
-每个工具至少声明：
+查看单个资源或动作的精确参数、副作用与乐观锁：
 
-| 字段 | 含义 |
-|---|---|
-| `name` | 稳定工具名 |
-| `input_json_schema` | 实际输入约束 |
-| `read_only` | 是否修改产品事实或配置 |
-| `risk_level` | 当前执行风险分类 |
-| `side_effects` | 可能物化的本地或外部结果 |
-| `requires_confirm` | 是否需要确认语义 |
-| `requires_env` | 依赖的环境 gate |
-| `safe_default_input` | manifest 声明的安全默认值 |
-| `output_contract` | 结果中可见事实、freshness 和证据形态 |
+```bash
+./om status --schema
+./om symbols add --schema
+```
 
-注意：
+每个动作 schema 声明 `side_effects`（含 `mode`、`mutating`、`default_write_behavior`、`affects`、`linkages`、`preview_supported`、`apply_flags`、`optimistic_lock`、`readback_commands` 与 `write_contract_fields`）及 `approval_model: "external"`。注意：
 
-- `read_only=true` 不等于“绝不写任何本地文件”。部分工具不修改产品状态，但会物化 report/cache。
-- `defaults.write_tools_enabled` 反映当前环境是否允许写工具；工具自身 metadata 不会因开关而消失。
-- 不要假设所有写命令都有同一套 `--apply` / `--confirm` 参数；以单个 manifest 为准。
+- `mutating=false` 或 `mode=local_write` 的物化类命令（如 `scan`、`position-advice evaluate`）不修改业务配置或账本，但可能写本地报告或缓存。
+- `legacy_compat_entries` 为空数组 `[]`；`excluded_internal_tools` 明确列出仅限内置 Bot 私有的 `project_context` 与 `project_files`。
+- 不要假设所有写命令都有同一套写入参数；以目标命令的 `--schema` 为准。
 
-## 当前工具分类
+## 当前原生能力分类
 
-以下分类基于当前 registry，完整 schema 仍以 `spec` 为准。
+以下分类对应 `./om --schema` 注册的 29 个原生资源，完整参数仍以 `--schema` 为准。
 
-### 诊断与运行
+### 诊断、状态与运行
 
-- `healthcheck`
-- `config_validate`
-- `runtime_status`
-- `scheduled_tasks_read`
-- `runtime_runs`
-- `runtime_logs`
-- `scheduler_status`
-- `operation_timeline`
-- `quality_status`
-- `version_check`
-- `version_update`
-- `project_context`
-- `project_files`
-- `receipt_read`
+- `./om healthcheck` / `./om doctor`
+- `./om config validate|build|build-bot|init|explain|get|symbol set|holdings set|migrate-switches`
+- `./om status`
+- `./om scheduler status|tasks`
+- `./om runs` / `./om logs`
+- `./om bot timeline`
+- `./om quality status`
+- `./om version` / `./om version update`
+- `./om receipts read`
+- 内置 Bot 私有（不对外暴露）：`project_context`、`project_files`
 
-### 候选与 symbol
+### 候选与自选标的
 
-- `scan_opportunities`
-- `option_candidates`
-- `candidate_rank_explain`
-- `candidate_filter_explain`
-- `symbol_resolve`
-- `symbol_config_read`
-- `manage_symbols`
+- `./om scan`
+- `./om candidates query|rank-explain|filter-explain`
+- `./om symbols list|resolve|show|add|edit|rm`
 
 ### 收益
 
-- `option_performance_report`
-- `trade_attribution_read`
+- `./om option-performance report`
+- `./om option-positions attribution`
 
-`option_performance_report` 默认 `period=mtd, basis=terminated`，查询“本月已终结期权净收益”。
+`./om option-performance report` 默认 `period=mtd, basis=terminated`，查询“本月已终结期权净收益”。
 按期间内实际平仓、到期、指派或行权的份额选取，包含以前开仓的期权及部分平仓；
 计入对应开仓收支、终结收支和实际期权费用，排除股票交割本金、股票费用及后续股票盈亏。
 `terminated_option_net_income`、rows/breakdowns、胜率和收益率采用同一终结时点口径。
@@ -182,20 +162,19 @@ CSP 现金担保与余量使用 `query_cash_headroom`。其 `assessment.supporte
 - `notification_perception_read`
 - `daily_decision_brief_read`：默认读取最近成功简报，并列返回同账户、同市场的 `latest_attempt`；较新的扫描失败在正文中明确提示，聚合查询在各 `sections` 保留该事实。指定日期或 revision 时只读对应历史；不扫描、不发送、不推进发送状态
 
-历史 `monthly_income_report` 和 `portfolio_capital_bridge` 已移除。Research 的 collect 与 archive inventory/pull/verify 使用 `./om research` 人工 CLI，不注册成通用 Tool Gateway 工具。
+历史 `monthly_income_report` 和 `portfolio_capital_bridge` 已移除。Research 的 collect 与 archive inventory/pull/verify 使用 `./om research` 离线研究 CLI。
 
-## 常用调用
+## 常用原生调用
 
 ### 健康检查
 
 ```bash
-./om tools run --tool healthcheck \
-  --input-json '{"config_key":"us"}'
+./om healthcheck --config-key us --json
 ```
 
 `healthcheck` 对 Ledger 只做 SQLite read-only inspection：数据库不存在时会报告
-warning，但不会创建数据库、迁移 schema 或重建 projection。Tool Gateway envelope
-的 `ok` 表示工具执行成功；readiness 结论以 `data.summary.ok` 为准。对应的人类
+warning，但不会创建数据库、迁移 schema 或重建 projection。JSON envelope
+的 `ok` 表示命令执行成功；readiness 结论以 `data.summary.ok` 为准。对应的人类
 `om healthcheck` / `om doctor` 命令会在 readiness 为 false 时返回非零退出码。
 
 `healthcheck` 传给 Futu doctor 的 `timeout_sec` 形成一次单调时钟截止时间，覆盖 OpenD 探测、重试等待及逐标的字段查询；后续阶段只使用剩余预算。超时后停止新诊断工作并关闭已创建的 SDK 资源；资源清理和其他 healthcheck 步骤不承诺在该预算内结束。
@@ -205,15 +184,13 @@ warning，但不会创建数据库、迁移 schema 或重建 projection。Tool G
 本地 checkout：
 
 ```bash
-./om tools run --tool runtime_status \
-  --input-json '{"config_key":"us"}'
+./om status --config-key us --json
 ```
 
 生产 release：
 
 ```bash
-./om tools run --tool runtime_status \
-  --input-json '{"config_path":"/var/lib/options-monitor/config.us.json"}'
+./om status --config-path /var/lib/options-monitor/config.us.json --json
 ```
 
 指定 `run_id` 时，该 run 自身的 tick metrics 是通知计数权威；只有字段缺失且
@@ -224,11 +201,10 @@ shared `last_run.json.run_id` 与所选 run 相同时才会回退 shared 计数�
 ### 通知感知证据
 
 ```bash
-./om tools run --tool notification_perception_read \
-  --input-json '{"runtime_root":"/var/lib/options-monitor","limit":10}'
+./om --runtime-root /var/lib/options-monitor notify perception --limit 10 --json
 ```
 
-root 解析顺序是显式 `runtime_root`、`OM_RUNTIME_ROOT`、repo fallback；结果会报告
+root 解析顺序是显式 `--runtime-root`、`OM_RUNTIME_ROOT`、repo fallback；结果会报告
 root 来源及每个 JSONL 文件的 `ok`、`missing`、`valid_empty`、`tail_only`、
 `partially_corrupt` 或 `unreadable` 状态。共享审计文件超过 1 MiB 时只读最近尾部，
 `tail_truncated=true`、`summary.status=partial`；历史匹配总数未知，不能解释为“没有通知事件”。
@@ -236,11 +212,10 @@ root 来源及每个 JSONL 文件的 `ok`、`missing`、`valid_empty`、`tail_on
 ### 指派后资产分布
 
 ```bash
-./om tools run --tool portfolio_assignment_scenario \
-  --input-json '{"accounts":["lx","sy"]}'
+./om portfolio assignment-scenario --accounts lx sy --json
 ```
 
-该工具必填 `accounts`，可选 `scenario=short_put|short_call|all_short`（默认 `all_short`），
+该命令必填 `--accounts`，可选 `--scenario short_put|short_call|all_short`（默认 `all_short`），
 分别假设仅全部未平 short Put、仅全部未平 short Call、全部未平 short Put/Call 被指派。按账户所选券商的股票和现金作为底仓（富途经 OpenD，含 MMF；长桥走独立适配器）；
 `portfolio.holdings.enabled=true` 时只补充 PM Holdings 中明确为非富途来源的资产，
 PM 的富途副本及同账户已直接读取的长桥镜像不计入。OM SQLite 的 open short put/call lot 提供指派输入，
@@ -250,7 +225,7 @@ PM 的富途副本及同账户已直接读取的长桥镜像不计入。OM SQLit
 PM 补充现金不增加直接券商期权资金覆盖；缺少同账户、同券商完整基线时，起始/终局股数、净资产及依赖权重未知。
 长桥现金估值、费用及身份限制见[情景设计](PORTFOLIO_ASSIGNMENT_SCENARIO_DESIGN.md#券商与-pm-可选能力扩展2026-11-01)。
 输出 `portfolio.assignment_scenario.v1`，主资金口径为 CNY，
-Long Option 完全排除。工具是纯读；业务 `status=partial|unavailable` 仍可处于成功的 Tool Gateway envelope 中，调用方必须同时检查 envelope `ok` 和业务 `data.status`。
+Long Option 完全排除。命令是纯读；业务 `status=partial|unavailable` 仍可处于成功的 JSON envelope 中，调用方必须同时检查 envelope `ok` 和业务 `data.status`。
 
 结果新增 `position_sizing`：统一以指派费用前的非期权净资产计算 `net_assets_cny` 与
 `weight_of_net_assets_by_symbol`，与 CSP / CC 候选使用同一股数和现金变换。
@@ -262,26 +237,22 @@ CLI 使用 `./om portfolio assignment-scenario --accounts lx --scenario short_pu
 ### 查询运行历史
 
 ```bash
-./om tools run --tool runtime_runs \
-  --input-json '{"limit":10}'
-
-./om tools run --tool runtime_logs \
-  --input-json '{"run_id":"<run-id>","kind":"tool","lines":50}'
+./om runs --limit 10 --json
+./om logs --run-id <run-id> --kind tool --lines 50 --json
 ```
 
-未显式传路径时，这两个工具按 `OM_RUNTIME_ROOT` 定位 `output_runs` 和 `logs`，
+未显式传路径时，这两个命令按 `OM_RUNTIME_ROOT` 定位 `output_runs` 和 `logs`，
 未配置时才回退到 repo root。
 
 ### 指定标的卖出开仓候选
 
-`option_candidates` 查询当前合约条件，入口为 Tool Gateway 和 Bot；历史过滤原因仍用
-`candidate_filter_explain`。输入只有 `queries`，1–5 项，每项必填 `symbol` 和
+`./om candidates query`（及内置 Bot 的 `option_candidates`）查询当前合约条件；历史过滤原因仍用
+`./om candidates filter-explain`。查询支持 1–5 项，每项必填 `symbol` 和
 `strategy`（仅 `short_put` / `short_call`）。标的接受代码别名，例如 `00700`、
 `HK.00700`、`0700.HK`、`US.NVDA`；中文名称由对话层先唯一校准，不作为结构化输入。
 
 ```bash
-./om tools run --tool option_candidates \
-  --input-json '{"queries":[{"symbol":"NVDA","strategy":"short_put","max_abs_delta":0.25,"dte":[7,60]},{"symbol":"NVDA","strategy":"short_call","max_abs_delta":0.25,"dte":[7,60]}]}'
+./om candidates query --queries-json '[{"symbol":"NVDA","strategy":"short_put","max_abs_delta":0.25,"dte":[7,60]},{"symbol":"NVDA","strategy":"short_call","max_abs_delta":0.25,"dte":[7,60]}]' --json
 ```
 
 可选 `strike` 为有限正数，`dte=[min,max]` 为整数闭区间，`1≤min≤max≤365`；
@@ -341,46 +312,37 @@ bid/ask、Delta、IV 没有独立源时间，不能宣称为精确收盘价或�
 `candidate_rank_explain` 的逐行结果及 `ranked_summary` 可包含封存的 `net_delivery_tier`：基准、门槛、币种、单候选 `qualifies`、本组 `applied`、实际 `priority` 与回退原因。不能将单独达标等同于已采用档位优先；缺失组证据保持未知。`top_n` 只裁剪显示，不重算组评价。历史记录没有该字段时不按新默认补造解释。
 
 ```bash
-./om tools run --tool candidate_rank_explain \
-  --input-json '{"run_id":"<run-id>","account":"lx","mode":"put","top_n":5}'
-
-./om tools run --tool candidate_filter_explain \
-  --input-json '{"run_id":"<run-id>","account":"lx","symbol":"NVDA"}'
+./om candidates rank-explain --run-id <run-id> --account lx --mode put --top-n 5 --json
+./om candidates filter-explain --run-id <run-id> --account lx --symbol NVDA --json
 ```
 
 普通 CSP/CC 的新策略记录区分 `risk_delta`（超过上限）和 `risk_delta_unavailable`（来源、时间、数值等不可验证），保留具体原因。delta 是硬门槛，不是 rank driver；历史记录不得凭新默认补造阈值或来源。
 
-两者读取已有 artifact，不重跑扫描；运行根路径按显式 `runtime_root`、
+两者读取已有 artifact，不重跑扫描；运行根路径按显式 `--runtime-root`、
 `OM_RUNTIME_ROOT`、repo fallback 的顺序解析。
 
-`candidate_filter_explain` 还支持从通知投递证据定位轮次：`run_selector=latest_notification`
-解析该账户在 `notification_date`（ISO 日期，默认按运行时主机本地时区的今天）实际送达的
+`./om candidates filter-explain` 还支持从通知投递证据定位轮次：`--run-selector latest_notification`
+解析该账户在 `--notification-date`（ISO 日期，默认按运行时主机本地时区的今天）实际送达的
 最近一次通知对应的 run；历史事件和查询日边界按各自日期的主机时区规则换算（包括夏令时），不套用今天的固定 UTC 偏移。找不到匹配通知时 fail-closed 返回 `DEPENDENCY_MISSING`
 （`details.reason=no_notification_run`），不会静默回退到其他轮次。
 
 ### 扫描
 
 ```bash
-./om tools run --tool scan_opportunities \
-  --input-json '{"config_key":"us","symbols":["NVDA"],"top_n":5}'
+./om scan --config-key us --symbols NVDA --top-n 5 --json
 ```
 
-`scan_opportunities` 会读取外部数据并物化本地报告。它不发送通知，但不是 no-write 诊断。
+`./om scan` 会读取外部数据并物化本地报告。它不发送通知，但不是 no-write 诊断。
 
 ### 现金与持仓
 
 ```bash
-./om tools run --tool query_cash_headroom \
-  --input-json '{"config_key":"us","account":"lx"}'
-
-./om tools run --tool option_positions_read \
-  --input-json '{"config_key":"us","action":"list","account":"lx","status":"open"}'
-
-./om tools run --tool option_positions_read \
-  --input-json '{"config_key":"us","action":"events","account":"lx","position_effect":"close","limit":5}'
+./om sell-put-cash --config-key us --account lx --json
+./om option-positions list --config-key us --account lx --status open --json
+./om option-positions events --config-key us --account lx --position-effect close --limit 5 --paged --json
 ```
 
-`query_cash_headroom` 是 pure-read，并以 `write_cache=false` 查询，不持久化本次 cash query。
+原生 `./om sell-put-cash` 在 `--schema` 中的 `side_effects.mode` 为 `read_with_local_cache`（默认 `write_cache=True`）：可能访问 OpenD、创建 `out_dir` 并刷新 `output_shared/state/exchange_rates_cache.json` 等本地汇率/现金缓存，不修改期权账本；若用户要求严格无落盘诊断不得当作零写入入口（仅内部 Bot 私有 `query_cash_headroom` 适配器显式传 `write_cache=False`）。
 
 现金读取与扫描、Wheel、指派情景共用 `portfolio_context_service`：只按独立现金源时间和有效配置 `runtime.portfolio_context_ttl_sec`（缺省 900 秒，必须为正整数）决定缓存复用；`get_portfolio_context` 不再接受单独的 `ttl_sec`。
 
@@ -388,7 +350,7 @@ bid/ask、Delta、IV 没有独立源时间，不能宣称为精确收盘价或�
 
 `option_positions_read` 不写账本，但当前时点查询可能从 OpenD 读取报价。
 
-`action=list` 支持结构化 `query`；非空白的 `query.account` 优先于顶层 `account`，省略、null 或空白时回退到顶层账户。质量门禁与账本查询使用同一个有效账户，并保留配置账户范围校验。此优先级适用于直接 Tool Gateway；Bot 仍拒绝顶层、嵌套或可信固定账户之间的冲突。
+`action=list` 支持结构化 `query`；非空白的 `query.account` 优先于顶层 `account`，省略、null 或空白时回退到顶层账户。质量门禁与账本查询使用同一个有效账户，并保留配置账户范围校验。此优先级适用于内部应用适配器直接调用；内置 Bot 仍拒绝顶层、嵌套或可信固定账户之间的冲突。
 
 `option_positions_read action=events` 读取 canonical SQLite `trade_events`，不会读取报价：
 
@@ -415,15 +377,13 @@ bid/ask、Delta、IV 没有独立源时间，不能宣称为精确收盘价或�
 继续读取示例：
 
 ```bash
-./om tools run --tool option_positions_read \
-  --input-json '{"config_key":"us","cursor":"<next_cursor>","limit":5}'
+./om option-positions events --config-key us --cursor <next_cursor> --limit 5 --paged --json
 ```
 
 ### Option Performance
 
 ```bash
-./om tools run --tool option_performance_report \
-  --input-json '{"config_key":"us","account":"lx","period":"mtd"}'
+./om option-performance report --config-key us --account lx --period mtd --json
 ```
 
 ### Close Advice
@@ -431,42 +391,37 @@ bid/ask、Delta、IV 没有独立源时间，不能宣称为精确收盘价或�
 读取由计划 Tick 生成的 sealed 报告：
 
 ```bash
-./om tools run --tool close_advice_read \
-  --input-json '{"config_key":"us","query":{"option_type":"put","side":"short"}}'
+./om close-advice read --config-key us --option-type put --side short --json
 ```
 
-`close_advice_read` 不刷新持仓或行情，也不生成新建议。调度与主动评估均使用同一 sealed required-data 路径；显式历史路径中的非 sealed 行会投影为 `not_evaluable`。
+`./om close-advice read` 不刷新持仓或行情，也不生成新建议。调度与主动评估均使用同一 sealed required-data 路径；显式历史路径中的非 sealed 行会投影为 `not_evaluable`。
 平仓政策只支持 short put/call，并返回 `close`、`hold` 或 `not_evaluable`。Tick 报告另以 `roll_advice` 保存同轮封存行情计算的滚仓结果，平仓状态与滚仓结论独立。
 
 统一读取最近 Tick 的持仓建议：
 
 ```bash
-./om tools run --tool position_advice_read \
-  --input-json '{"account":"sample","market":"US"}'
-./om tools run --tool position_advice_read \
-  --input-json '{"account":"sample","market":"US","action":"roll_up"}'
+./om position-advice read --account sample --market US --json
+./om position-advice read --account sample --market US --action roll_up --json
 ```
 
-`action` 可选 `close`、`roll_up`、`roll_down`。工具读取经过验证的最新 Daily Brief，不重新扫描或重算经济指标；过期结果保留数据新鲜度，并停止标为当前可操作。Tick 通知在“持仓”内展示每笔旧仓的首选目标、平仓 ask、开仓 bid、strike 调整、扣费净收入和净现金收益率。
+`--action` 可选 `close`、`roll_up`、`roll_down`。命令读取经过验证的最新 Daily Brief，不重新扫描或重算经济指标；过期结果保留数据新鲜度，并停止标为当前可操作。Tick 通知在“持仓”内展示每笔旧仓的首选目标、平仓 ask、开仓 bid、strike 调整、扣费净收入和净现金收益率。
 
 主动评估（需安装持仓建议可选包并启用）：
 
 ```bash
-./om tools run --tool position_advice_evaluate \
-  --input-json '{"config_key":"us","account":"sample","symbols":["NVDA","AAPL"]}'
 ./om position-advice evaluate --config-key us --request-file /path/to/request.json
+./om position-advice evaluate --config-key us --request-file /path/to/request.json --json
 ```
 
-手工请求示例：`{"account":"sample","positions":[{"input_id":"manual-1","input_as_of_utc":"2026-10-30T15:00:00Z","symbol":"NVDA","option_type":"put","expiration":"2026-12-18","strike":100,"contracts_open":1,"multiplier":100,"currency":"USD","premium":2}]}`。请填写自己的持仓事实与时间；此示例不是有效行情。休市参考保留原始 DTE/价格；没有兼容封存记录时不可用。该工具显式声明行情读取与本地报告写入，属于本地物化能力，不是 pure-read；业务账本与通知无写入。
+手工请求示例：`{"account":"sample","positions":[{"input_id":"manual-1","input_as_of_utc":"2026-10-30T15:00:00Z","symbol":"NVDA","option_type":"put","expiration":"2026-12-18","strike":100,"contracts_open":1,"multiplier":100,"currency":"USD","premium":2}]}`。请填写自己的持仓事实与时间；此示例不是有效行情。休市参考保留原始 DTE/价格；没有兼容封存记录时不可用。该命令显式声明行情读取与本地报告写入，属于本地物化能力，不是 pure-read；业务账本与通知无写入。
 
 ### Short Put 向下移仓
 
-`short_put_roll_candidates` 是 Position Advice 的同级主动查询，复用同一可选插件及启用边界；原 Close Advice 止盈政策仍不产生 roll 建议。
+`./om position-advice roll-down` 是 Position Advice 的同级主动查询，复用同一可选插件及启用边界；原 Close Advice 止盈政策仍不产生 roll 建议。
 
 ```bash
 ./om position-advice roll-down --config-key us --request-file /path/to/roll-request.json
-./om position-advice roll-down --request-file /path/to/roll-request.json --format json
-./om tools run --tool short_put_roll_candidates --input-file /path/to/roll-request.json
+./om position-advice roll-down --request-file /path/to/roll-request.json --json
 ```
 
 请求文件为 JSON 对象：`{"account":"sample","lot_id":"<existing-lot-id>","max_new_expiration":"YYYY-MM-DD","min_new_strike":90,"limit":10}`。请替换账户、真实 lot 与日期；`account`、`lot_id`、`max_new_expiration` 必填，最大到期日没有默认值。`min_new_strike` 可省略，提供时必须为正数且低于旧 strike；进入移仓范围后还必须严格低于有效现价，否则为输入错误且不请求期权链。`limit` 为 1..50 的整数，默认 10，只限制排序后的展示。可在文件中选择 `config_key`；CLI 的 `--config-key us|hk` 覆盖文件值，账户/市场必须与旧 lot 相符。
@@ -477,12 +432,11 @@ JSON 业务输出为 `short_put_roll.output.v1`，含旧仓快照、评估时间
 
 ### Covered Call 上滚
 
-`covered_call_roll_candidates` 与 Short Put 滚仓共用 Position Advice 安装/启用边界，人工入口为：
+`./om position-advice roll-up` 与 Short Put 滚仓共用 Position Advice 安装/启用边界：
 
 ```bash
 ./om position-advice roll-up --config-key us --request-file /path/to/cc-roll-request.json
-./om position-advice roll-up --request-file /path/to/cc-roll-request.json --format json
-./om tools run --tool covered_call_roll_candidates --input-file /path/to/cc-roll-request.json
+./om position-advice roll-up --request-file /path/to/cc-roll-request.json --json
 ```
 
 JSON 请求必填 `account`、已有 short call 的 `lot_id`、`max_new_expiration`（YYYY-MM-DD，不早于旧到期日，无默认值）；可选 `max_new_strike > old_strike`、整数 `limit`（1..50，默认 10，仅限制展示）。旧仓价内/平值/价外不超过 5%，先以合格账户股票快照核实全部未关闭 Call 的覆盖；新合约须更高 strike，到期不早于旧仓，允许同到期日，可仍价内。
@@ -492,32 +446,30 @@ JSON 请求必填 `account`、已有 short call 的 `lot_id`、`max_new_expirati
 ### Daily Brief
 
 ```bash
-./om tools run --tool daily_decision_brief_read \
-  --input-json '{"account":"lx","market":"US"}'
+./om daily-brief latest --account lx --market US --json
 ```
 
-该工具读取最近一次可靠成功快照，不扫描、不发送、不确认 delivery。
+该命令读取最近一次可靠成功快照，不扫描、不发送、不确认 delivery。
 
 ### Symbol 写入
 
 只读 list：
 
 ```bash
-./om tools run --tool manage_symbols \
-  --input-json '{"config_key":"us","action":"list"}'
+./om symbols list --market us --json
 ```
 
-编辑请求先看 manifest 中的 schema、write predicate、env gate 与 confirm 要求。不要把 `OM_AGENT_ENABLE_WRITE_TOOLS=true` 当成自动授权；它只打开执行门，仍需精确目标和工具级确认语义。
+编辑请求先运行 `./om symbols add --schema` 查看参数与乐观锁要求，再按根目录 [`SKILL.md`](../SKILL.md) 执行“预演 → 展示影响并获用户确认 → 带 `--apply --expected-source-sha256` 提交 → 同配置 `symbols list` / `symbols show` 回读”。
 
-## JSON envelope
+## JSON 输出契约
 
-调用：
+在任意原生命令上追加 `--json`：
 
 ```bash
-./om tools run --tool <tool-name> --input-json '<json>'
+./om <resource> [action] [flags] --json
 ```
 
-成功或失败都返回结构化 envelope，常见字段包括：
+成功或失败都返回单一 JSON 对象，常见字段包括：
 
 ```json
 {
@@ -533,32 +485,32 @@ JSON 请求必填 `account`、已有 short call 的 `lot_id`、`max_new_expirati
 
 集成方应：
 
-1. 先判断 `ok`；
+1. 先判断退出码与 `ok`；
 2. 保留 `warnings`、freshness 和 evidence；
 3. 读取 `error.code` / `error.details`，不要解析 traceback 文本；
 4. 不把 missing / partial / stale 转成零或成功；
-5. 不根据自然语言 description 猜 schema。
+5. 不根据自然语言 description 猜参数，按需调用 `--schema`。
 
-完整 envelope 与 launcher 合同见 [Agent Integration](https://github.com/liuxie066/options-monitor/blob/main/docs/AGENT_INTEGRATION.md)。
+完整集成约定见根目录 [`SKILL.md`](../SKILL.md) 与 [Agent Integration](https://github.com/liuxie066/options-monitor/blob/main/docs/AGENT_INTEGRATION.md)。
 
 ## 权限与副作用
 
-Tool Gateway 的写门禁针对“实际请求产品/配置写入”的非只读工具。以下两类需要区分：
+所有写命令的副作用元数据均由 `./om <resource> [action] --schema` 客观声明，二次确认由外部 Agent 承担：
 
-1. 产品或配置写入：例如 symbol edit、VERSION apply，需要匹配工具的 env gate、dry-run/confirm 和精确目标。
-2. 本地物化：例如 scan、portfolio input preparation、Close Advice report，可能写 report/cache，但不会因为 `read_only=true` 自动经过统一 write-tool env gate。
+1. 产品或配置写入：例如 `symbols add|edit|rm`、`accounts add|edit|remove`、`version update`，默认预演，实际落盘需携带对应的乐观锁或确认参数（如 `--apply --expected-source-sha256`）。
+2. 本地物化：例如 `scan`、`position-advice evaluate|roll-down|roll-up`，可能写本地报告或缓存，但不修改业务配置或账本。
 
-自动化调用前应检查 manifest 的 `side_effects`，并为允许的输出目录设置明确 runtime root。未知工具名会返回结构化错误，不要 fallback 到任意 shell 或内部 Python 模块。
+自动化调用前应检查 `--schema` 中的 `side_effects`，并为允许的输出目录设置明确 `--runtime-root`。未知命令或已退役的 `./om tools` 会返回结构化错误，不要 fallback 到任意 shell 或内部 Python 模块。
 
 ## 与 Bot / Control 的关系
 
-Tool Gateway 与消息入口是不同能力面：
+原生 CLI 与内置消息入口是不同能力面：
 
-- Tool Gateway：外部调用方选择一个公开工具；
-- Bot：Host 投影允许的只读工具，回答自由问题；
-- Control：显式命令、pending operation、人工确认和审计。
+- 原生 `./om` CLI（配合 `SKILL.md`）：面向人工与外部 Agent；
+- 内置 Bot（`om_chat`）：私有消费 `agent_tool_registry` 投影的纯读子集回答自由问题；私聊 `/prompt` 与周报后置 AI 分析为仅本机可选能力（无本机 `codex` 即关闭）；
+- Control：飞书确定性斜杠命令（`/positions`、`/status`、`/attribute`、`/confirm` 等）、pending operation、人工确认和审计。
 
-Bot 不能因为 Tool Gateway 注册了某个写工具就直接写入。详细边界见：
+详细边界见：
 
 - [OM Capability Surfaces](OM_AGENT_CAPABILITY_MAP.md)
 - [Inbound Control](INBOUND_CONTROL.md)
@@ -592,4 +544,4 @@ Bot 不能因为 Tool Gateway 注册了某个写工具就直接写入。详细�
 
 ## 出金人工订正
 
-`withdrawal_correct` 默认预览，按 PM 记录选择平账、恢复预扣或取消；确认需预览指纹和幂等操作 ID，并沿用写工具门禁。参数与状态处理见 [出金预扣与手动订正](WITHDRAWAL_RESERVES.md)。
+`./om withdrawals correct` 默认预演，按 PM 记录选择平账、恢复预扣或取消；提交需预览指纹和幂等操作 ID（`--apply --confirm --expected-hash <hash> --operation-id <id>`，见 `./om withdrawals correct --schema`）。参数与状态处理见 [出金预扣与手动订正](WITHDRAWAL_RESERVES.md)。

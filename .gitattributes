@@ -4,7 +4,7 @@
 /* export-ignore
 
 /om -export-ignore
-/om-agent -export-ignore
+/SKILL.md -export-ignore
 /VERSION -export-ignore
 /LICENSE -export-ignore
 /README.md -export-ignore
@@ -34,7 +34,6 @@
 /scripts -export-ignore
 /scripts/* export-ignore
 /scripts/install.sh -export-ignore
-/scripts/install_agent_plugin.sh -export-ignore
 /scripts/python_runtime.sh -export-ignore
 /scripts/auto_close_schedule.sh -export-ignore
 /scripts/release_check.py -export-ignore

@@ -353,7 +353,11 @@ def test_bundled_version_checks_published_release_without_git(tmp_path, monkeypa
     from src.application import runtime_bundle
     (tmp_path / 'VERSION').write_text('1.2.3\n')
     (tmp_path / 'om.runtime.json').write_text('{}')
-    monkeypatch.setattr(runtime_bundle, 'load_manifest', lambda base: {'repository': runtime_bundle.REPOSITORY})
+    manifest_calls = []
+    def fake_load_manifest(base, **kwargs):
+        manifest_calls.append((base, kwargs))
+        return {'repository': runtime_bundle.REPOSITORY}
+    monkeypatch.setattr(runtime_bundle, 'load_manifest', fake_load_manifest)
     calls = []
     def published(tag, *, repository):
         calls.append((tag, repository))
@@ -362,6 +366,7 @@ def test_bundled_version_checks_published_release_without_git(tmp_path, monkeypa
                                   run_cmd=lambda *a, **k: pytest.fail('Git called by bundled install'))
     assert result['ok'] and result['update_available'] and result['release_tag'] == 'v1.2.4'
     assert calls == [('latest', runtime_bundle.REPOSITORY)]
+    assert manifest_calls == [(tmp_path.resolve(), {'allow_legacy_bundle': True})]
 
 
 def test_broken_declared_manifest_is_version_failure_without_git(tmp_path):

@@ -171,7 +171,7 @@ def test_local_rehearsal_core_downloads_then_qualified_assets_on_same_release(tm
     catalog = publication(plugins)
     for name in ["om-plugins.json", "om-plugins.md"] + [p["asset"] for p in catalog["plugins"]]:
         api.upload(name, (plugins / name).read_bytes())
-    for name in (f"options-monitor-{TAG}.tar.gz", "om-agent-spec.json", "VERSION"):
+    for name in (f"options-monitor-{TAG}.tar.gz", "om-schema.json", "VERSION"):
         api.upload(name, b"core product fixture")
 
     # At this point no runtime has been built and the core assets already pass readback.

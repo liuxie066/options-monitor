@@ -114,7 +114,7 @@ def _catalog(root: Path, temporary: Path, asset_dir: Path | None) -> tuple[dict,
     # ignore the rest instead of blocking the upgrade.
     catalog = validate_catalog(json.loads(path.read_text()), om_version=version, allow_additional=True)
     if (root / "om.runtime.json").exists():
-        manifest = runtime_bundle.load_manifest(root)
+        manifest = runtime_bundle.load_manifest(root, allow_legacy_bundle=True)
         if manifest["commit"] != catalog["commit"]:
             raise ValueError("plugin catalog commit differs from installed runtime bundle")
     return catalog, release

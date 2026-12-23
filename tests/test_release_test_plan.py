@@ -333,7 +333,9 @@ def test_required_pr_and_release_guardrail_verifies_complete_distributed_suite()
     assert not (root / ".github" / "workflows" / "agent-plugin.yml").exists()
     assert "actions/setup-node" not in text
     assert "npm ci" not in text
-    assert "./om-agent spec > /tmp/om-agent-spec.json" in text
+    assert "./om --version --json > /tmp/om-version.json" in text
+    assert "./om --schema > /tmp/om-schema.json" in text
+    assert "./om-agent" not in text
     assert "github.event_name == 'pull_request' || needs.plan.outputs.release_tag != ''" in text
     assert (
         text.index("--check-sensitive-artifacts")
@@ -356,7 +358,7 @@ def test_required_pr_and_release_guardrail_verifies_complete_distributed_suite()
     assert "tests/test_" not in text
     assert "pytest-xdist" in requirements
     assert "pytest-xdist==3.8.0" in constraints
-    assert text.index("tests/run_smoke.py") < text.index("./om-agent spec")
+    assert text.index("tests/run_smoke.py") < text.index("./om --schema > /tmp/om-schema.json")
     assert "shard: [0, 1, 2, 3, 4, 5, 6, 7]" in text
     assert "fail-fast: false" in text
     assert '-p pytest_shard --ci-shard "$CI_SHARD" --ci-shard-count 8' in text
@@ -416,7 +418,11 @@ def test_release_workflow_verifies_extracted_archive_before_publish() -> None:
     assert 'cd "${ARCHIVE_ROOT}"' in verify
     assert 'export OM_PYTHON="${CHECKOUT_PYTHON}"' in verify
     assert './om --help >/dev/null' in verify
-    assert './om-agent spec >/dev/null' in verify
+    assert './om --version --json >/dev/null' in verify
+    assert './om --schema >/dev/null' in verify
+    assert 'test -f SKILL.md' in verify
+    assert 'test ! -e om-agent' in verify
+    assert 'om-agent' not in verify.replace('test ! -e om-agent', '')
     assert '"${CHECKOUT_PYTHON}" scripts/release_check.py --tag "${{ inputs.tag }}"' in verify
     assert '"${CHECKOUT_PYTHON}" -c' in verify
     assert "import src.application.bot.runtime" in verify

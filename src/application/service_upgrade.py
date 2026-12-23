@@ -150,6 +150,7 @@ def _publish_early_upgrade_preview_status(
     profile_witness: tuple | None,
     payload: dict[str, Any],
     missing_target_dir: Path | None = None,
+    missing_target_dirs: tuple[Path, ...] | list[Path] | None = None,
 ) -> None:
     """Preserve an early preview receipt only while its original inputs hold."""
     if status_witness is None or profile_witness is None:
@@ -178,7 +179,9 @@ def _publish_early_upgrade_preview_status(
             observed = (repo_link, repo, resolution, _read_version(repo), repo_link.is_symlink())
             if observed != baseline:
                 return
-            if missing_target_dir is not None and missing_target_dir.exists():
+            if missing_target_dir is not None and (missing_target_dir.exists() or missing_target_dir.is_symlink()):
+                return
+            if missing_target_dirs and any(p.exists() or p.is_symlink() for p in missing_target_dirs):
                 return
         except (OSError, UnicodeError, RuntimeError):
             return
@@ -689,7 +692,9 @@ def _version_check_for_upgrade(
         }
     if _is_runtime_bundle(repo_root):
         try:
-            manifest = runtime_bundle.load_manifest(repo_root, expected_platform=runtime_bundle.current_platform())
+            manifest = runtime_bundle.load_manifest(
+                repo_root, expected_platform=runtime_bundle.current_platform(), allow_legacy_bundle=True,
+            )
             if target_version:
                 release = runtime_bundle.resolve_release(_tag_text(target_version), repository=manifest["repository"])
                 tag = release["tag_name"]
@@ -821,9 +826,14 @@ def _materialize_release_from_git_cache(
 
 
 def _materialize_runtime_bundle(*, current_dir: Path, tag: str, target_dir: Path) -> dict[str, Any]:
-    manifest = runtime_bundle.load_manifest(current_dir, expected_platform=runtime_bundle.current_platform())
+    manifest = runtime_bundle.load_manifest(
+        current_dir, expected_platform=runtime_bundle.current_platform(), allow_legacy_bundle=True,
+    )
     if target_dir.exists():
-        runtime_bundle.load_manifest(target_dir, expected_tag=tag, expected_platform=manifest["platform"], verify_files=True)
+        runtime_bundle.load_manifest(
+            target_dir, expected_tag=tag, expected_platform=manifest["platform"],
+            verify_files=True, allow_legacy_bundle=False,
+        )
         return {"method": "reuse_existing_runtime_bundle", "target_dir": str(target_dir), "tag": tag}
     release = runtime_bundle.resolve_release(tag, repository=manifest["repository"])
     target_dir.parent.mkdir(parents=True, exist_ok=True)
@@ -2208,9 +2218,9 @@ def _is_runtime_bundle(root: Path) -> bool:
     return (root / "om.runtime.json").exists() or (root / "runtime").exists()
 
 
-def _release_python(target_dir: Path) -> Path:
+def _release_python(target_dir: Path, *, allow_legacy_bundle: bool = True) -> Path:
     if _is_runtime_bundle(target_dir):
-        manifest = runtime_bundle.load_manifest(target_dir)
+        manifest = runtime_bundle.load_manifest(target_dir, allow_legacy_bundle=allow_legacy_bundle)
         return target_dir / manifest["python"]["executable"]
     return target_dir / ".venv" / "bin" / "python"
 
@@ -2961,7 +2971,7 @@ def _ensure_release_runtime(
 ) -> dict[str, Any]:
     _runtime_readiness(release_dir=target_dir)
     if _is_runtime_bundle(target_dir):
-        runtime_bundle.load_manifest(target_dir, verify_files=True)
+        runtime_bundle.load_manifest(target_dir, verify_files=True, allow_legacy_bundle=False)
         selected = [name for name, enabled in (
             ("om-pm-plugin", include_pm), ("longbridge", include_longbridge),
             ("om-position-advice-plugin", include_position_advice),
@@ -2980,7 +2990,7 @@ def _ensure_release_runtime(
         result = runtime_bundle.validate_runtime(target_dir)
         if result.get("ok") is not True:
             raise RuntimePrepareError("bundled runtime validation failed", runtime_prepare=result)
-        return {**result, "installer": "runtime_bundle", "python": str(_release_python(target_dir))}
+        return {**result, "installer": "runtime_bundle", "python": str(_release_python(target_dir, allow_legacy_bundle=False))}
     cache = cache_root or default_upgrade_cache_root(target_dir)
     release_venv = target_dir / ".venv"
     release_python = _release_python(target_dir)
@@ -4157,7 +4167,14 @@ def service_upgrade(
                     timeout=120,
                 )
             _run_required(
-                ["./om-agent", "spec"],
+                ["./om", "--version", "--json"],
+                cwd=target_dir,
+                run_cmd=run_cmd,
+                operations=operations,
+                timeout=120,
+            )
+            _run_required(
+                ["./om", "--schema"],
                 cwd=target_dir,
                 run_cmd=run_cmd,
                 operations=operations,
@@ -4444,17 +4461,31 @@ def _validate_rollback_target(*, target: str, releases_root: Path) -> Path:
             remediation=["Select MAJOR.MINOR.PATCH with an optional canonical prerelease; do not supply a path."],
         )
     try:
-        target_dir = (releases_root / target).resolve()
-        if target_dir == releases_root or not target_dir.is_relative_to(releases_root):
-            raise ValueError("resolved rollback target must remain strictly inside releases_root")
-        if not target_dir.exists():
+        candidates = (releases_root / target, releases_root / _tag_text(target))
+        present = [candidate for candidate in candidates if candidate.exists() or candidate.is_symlink()]
+        if not present:
             raise ServiceTransitionError(
-                f"rollback release directory is missing: {target_dir}",
+                f"rollback release directory is missing: {candidates[0]} (or {candidates[1]})",
                 status="rollback_target_missing",
                 remediation=["Select an existing released version inside releases_root."],
             )
-        if not target_dir.is_dir():
-            raise ValueError("rollback target is not a directory")
+        resolved_candidates: list[Path] = []
+        for candidate in present:
+            resolved = candidate.resolve()
+            if resolved == releases_root or not resolved.is_relative_to(releases_root):
+                raise ValueError("resolved rollback target must remain strictly inside releases_root")
+            if not resolved.exists():
+                raise ValueError(f"rollback target path does not resolve to an existing directory: {candidate}")
+            if not resolved.is_dir():
+                raise ValueError("rollback target is not a directory")
+            resolved_candidates.append(resolved)
+        unique_resolved = list(dict.fromkeys(resolved_candidates))
+        if len(unique_resolved) > 1:
+            raise ValueError(
+                f"ambiguous rollback release directories for {target!r}: "
+                + ", ".join(str(p) for p in present)
+            )
+        target_dir = unique_resolved[0]
         if _read_version(target_dir) != target:
             raise ValueError("rollback target VERSION does not exactly match the selected version")
     except ServiceTransitionError:
@@ -4561,7 +4592,7 @@ def service_rollback(
                     _publish_early_upgrade_preview_status(
                         runtime_root=runtime, repo_root=repo_root, baseline=preview_baseline,
                         status_witness=status_witness, profile_witness=profile_witness, payload=out,
-                        missing_target_dir=releases / target,
+                        missing_target_dirs=(releases / target, releases / _tag_text(target)),
                     )
                 return out
         else:
@@ -4571,7 +4602,7 @@ def service_rollback(
         if _is_runtime_bundle(repo):
             try:
                 runtime_bundle.load_manifest(target_dir, expected_tag=_tag_text(target),
-                    expected_platform=runtime_bundle.current_platform(), verify_files=True)
+                    expected_platform=runtime_bundle.current_platform(), verify_files=True, allow_legacy_bundle=True)
             except runtime_bundle.RuntimeBundleError as exc:
                 return {**status_base, "ok": False, "status": "invalid_runtime_bundle", "error": str(exc), "changed": False, "operations": operations}
         previous_profile = _load_service_profile(runtime)
