@@ -42,14 +42,21 @@ def write_contract_payload(
     audit_id: str | None = None,
     rollback_hint: str | None = None,
     generate_audit_id: bool = True,
+    before_summary: dict[str, Any] | None = None,
+    after_summary: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    return {
+    out: dict[str, Any] = {
         "dry_run": bool(dry_run),
         "write_applied": bool(write_applied),
         "backup_path": str(backup_path) if backup_path else None,
         "audit_id": audit_id or (make_audit_id() if generate_audit_id else None),
         "rollback_hint": rollback_hint,
     }
+    if before_summary is not None:
+        out["before_summary"] = before_summary
+    if after_summary is not None:
+        out["after_summary"] = after_summary
+    return out
 
 
 def attach_write_contract(
@@ -61,6 +68,8 @@ def attach_write_contract(
     audit_id: str | None = None,
     rollback_hint: str | None = None,
     generate_audit_id: bool = True,
+    before_summary: dict[str, Any] | None = None,
+    after_summary: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     out = dict(payload)
     out.update(
@@ -71,6 +80,8 @@ def attach_write_contract(
             audit_id=audit_id,
             rollback_hint=rollback_hint,
             generate_audit_id=generate_audit_id,
+            before_summary=before_summary,
+            after_summary=after_summary,
         )
     )
     return out

@@ -5,7 +5,7 @@ import json
 import sys
 
 from domain.domain.portfolio_assignment_scenario import ASSIGNMENT_SCENARIOS
-from src.application.agent_tool_contracts import AgentToolError
+from src.application.agent_tool_contracts import AgentToolError, build_response
 from src.application.portfolio_assignment_scenario import (
     AssignmentScenarioInputError,
     query_portfolio_assignment_scenario,
@@ -17,6 +17,7 @@ from src.application.portfolio_greeks_stress import (
     query_portfolio_greeks_stress,
     render_portfolio_greeks_stress_text,
 )
+from src.interfaces.cli.cli_runtime import emit_json, is_json_mode
 
 
 def add_portfolio_commands(subparsers) -> None:
@@ -25,6 +26,17 @@ def add_portfolio_commands(subparsers) -> None:
         help="read-only cross-product portfolio analysis",
     )
     commands = parser.add_subparsers(dest="portfolio_command", required=True)
+    ctx = commands.add_parser(
+        "context",
+        help="load account portfolio context (cash, holdings, collateral) with local cache update",
+    )
+    ctx.add_argument("--account", required=True)
+    ctx.add_argument("--config-key", choices=("us", "hk"), default=None)
+    ctx.add_argument("--config-path", "--config", dest="config_path", default=None)
+    ctx.add_argument("--data-config", default=None)
+    ctx.add_argument("--broker", default=None)
+    ctx.add_argument("--timeout-sec", type=int, default=None)
+    ctx.add_argument("--format", choices=("text", "json"), default="json")
     scenario = commands.add_parser(
         "assignment-scenario",
         help="project selected open short options as assigned",
@@ -72,15 +84,38 @@ def add_portfolio_commands(subparsers) -> None:
 
 
 def handle_portfolio_command(args: argparse.Namespace) -> int:
+    if args.portfolio_command == "context":
+        from src.application.agent_tools.materialization import (
+            _get_portfolio_context_tool,
+            _validate_explicit_account,
+        )
+
+        payload: dict[str, object] = {"account": args.account}
+        for key in ("config_key", "config_path", "data_config", "broker", "timeout_sec"):
+            val = getattr(args, key, None)
+            if val is not None:
+                payload[key] = val
+        _validate_explicit_account(payload)
+        data, warnings, meta = _get_portfolio_context_tool(payload)
+        envelope = build_response(
+            tool_name="portfolio.context",
+            ok=True,
+            data=data,
+            warnings=warnings,
+            meta=meta,
+        )
+        if args.format == "json" or is_json_mode():
+            return emit_json(envelope)
+        sys.stdout.write(json.dumps(data, ensure_ascii=False, indent=2) + "\n")
+        return 0
     if args.portfolio_command == "assignment-scenario":
         try:
             result = query_portfolio_assignment_scenario(args.accounts, scenario=args.scenario)
         except AssignmentScenarioInputError as exc:
             raise AgentToolError(code="INPUT_ERROR", message=str(exc)) from exc
-        if args.format == "json":
-            sys.stdout.write(json.dumps(result, ensure_ascii=False, indent=2) + "\n")
-        else:
-            sys.stdout.write(render_assignment_scenario_text(result))
+        if args.format == "json" or is_json_mode():
+            return emit_json(result)
+        sys.stdout.write(render_assignment_scenario_text(result))
         return 0
     if args.portfolio_command == "risk-grid":
         try:
@@ -93,10 +128,9 @@ def handle_portfolio_command(args: argparse.Namespace) -> int:
             )
         except PortfolioGreeksStressInputError as exc:
             raise AgentToolError(code="INPUT_ERROR", message=str(exc)) from exc
-        if args.format == "json":
-            sys.stdout.write(json.dumps(result, ensure_ascii=False, indent=2) + "\n")
-        else:
-            sys.stdout.write(render_portfolio_greeks_stress_text(result))
+        if args.format == "json" or is_json_mode():
+            return emit_json(result)
+        sys.stdout.write(render_portfolio_greeks_stress_text(result))
         return 0
     raise AgentToolError(
         code="INPUT_ERROR",

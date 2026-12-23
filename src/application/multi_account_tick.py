@@ -159,6 +159,13 @@ class TickExecutionResult:
     experience_completed: bool = False
     scheduler_skipped_accounts: tuple[str, ...] = ()
     error: str | None = None
+    no_send: bool = False
+    delivery_only: bool = False
+    notification_skip_reason: str | None = None
+    sent_accounts: tuple[str, ...] = ()
+    notify_failures: tuple[dict[str, Any], ...] = ()
+    ambiguous_accounts: tuple[str, ...] = ()
+    failure_alert_sent_accounts: tuple[str, ...] = ()
 
 
 def current_run_id() -> str | None:
@@ -361,6 +368,7 @@ def main(
         cfg_path = (repo_root / cfg_path).resolve()
     execution = TickExecutionResult(
         runtime_root=base.resolve(), config_path=cfg_path.resolve(), experience=experience,
+        no_send=no_send,
     )
     if _on_execution is not None:
         _on_execution(execution)
@@ -452,8 +460,9 @@ def main(
     global _CURRENT_RUN_ID
     _CURRENT_RUN_ID = runlog.run_id  # pyright: ignore[reportConstantRedefinition]
     run_id = runlog.run_id
+    execution = replace(execution, run_created=True, run_id=run_id)
     if _on_execution is not None:
-        _on_execution(replace(execution, run_created=True, run_id=run_id))
+        _on_execution(execution)
 
     syms0 = resolve_watchlist_config(base_cfg)
     src_counts: dict[str, int] = {}
@@ -523,11 +532,49 @@ def main(
     tick_metrics: dict[str, Any] = {}
 
     def publish_scheduler_skips(accounts: tuple[str, ...]) -> None:
+        nonlocal execution
         if _on_execution is not None and not experience:
-            _on_execution(replace(
+            execution = replace(
                 execution, run_created=True, run_id=run_id,
                 scheduler_skipped_accounts=accounts,
-            ))
+            )
+            _on_execution(execution)
+
+    def publish_notification_outcome(outcome: TickNotificationOutcome, *, delivery_only_mode: bool = False) -> None:
+        nonlocal execution
+        if _on_execution is None:
+            return
+        failure_alerts = tuple(sorted(set(outcome.failure_source_confirmed_accounts)))
+        failure_alert_set = set(failure_alerts)
+        normal_sent = tuple(sorted(
+            acct for acct in outcome.sent_accounts if acct not in failure_alert_set
+        ))
+        failures = tuple(
+            dict(item) if isinstance(item, dict) else {"detail": str(item)}
+            for item in outcome.notify_failures
+        )
+        ambiguous = tuple(sorted({
+            str(item.get("account") or "").strip()
+            for item in failures
+            if (
+                str(item.get("status") or "").strip().lower() in {"unknown", "ambiguous"}
+                or item.get("ambiguous_send") is True
+            )
+            and str(item.get("account") or "").strip()
+        }))
+        execution = replace(
+            execution,
+            run_created=True,
+            run_id=run_id,
+            no_send=no_send,
+            delivery_only=bool(delivery_only_mode),
+            notification_skip_reason=outcome.skip_reason,
+            sent_accounts=normal_sent,
+            notify_failures=failures,
+            ambiguous_accounts=ambiguous,
+            failure_alert_sent_accounts=failure_alerts,
+        )
+        _on_execution(execution)
 
     def publish_completion(account_outcomes, rc, *, inner_run_id, accounts):
         wrapper_run_id = str(os.environ.get("OM_TICK_CRON_RUN_ID") or "").strip()
@@ -799,6 +846,7 @@ def main(
                 trigger_kind=trigger_kind,
             ),
             complete_tick_idempotency_fn=complete_tick_idempotency,
+            on_notification_outcome=lambda outcome: publish_notification_outcome(outcome, delivery_only_mode=True),
         )
         if notification_rc == 0:
             publish_scheduler_skips(tuple(
@@ -993,7 +1041,8 @@ def main(
         if experience_ok:
             audit_helper.guard_mark_success()
         if _on_execution is not None:
-            _on_execution(replace(execution, run_created=True, run_id=run_id, experience_completed=experience_ok))
+            execution = replace(execution, run_created=True, run_id=run_id, experience_completed=experience_ok)
+            _on_execution(execution)
         return 0 if experience_ok else 2
 
     post_delivery_sidecars_finished = False
@@ -1039,6 +1088,7 @@ def main(
         complete_tick_idempotency_fn=complete_tick_idempotency,
         commit_scan_targets_fn=commit_scan_targets,
         post_delivery_sidecars_fn=publish_post_delivery_sidecars_once,
+        on_notification_outcome=lambda outcome: publish_notification_outcome(outcome, delivery_only_mode=False),
     )
     try:
         publish_completion(tick_account_outcomes(tick_metrics), rc, inner_run_id=run_id, accounts=account_ids)
@@ -1235,6 +1285,7 @@ def _run_notification_with_post_delivery_fallback(
     complete_tick_idempotency_fn: Callable[..., None],
     commit_scan_targets_fn: Callable[[dict[str, str | None]], None] | None = None,
     post_delivery_sidecars_fn: Callable[[], None] | None = None,
+    on_notification_outcome: Callable[[TickNotificationOutcome], None] | None = None,
 ) -> int:
     with ExitStack() as scopes:
         scopes.enter_context(_lazy("opening_snapshot_read_scope")())
@@ -1244,6 +1295,7 @@ def _run_notification_with_post_delivery_fallback(
             complete_tick_idempotency_fn=complete_tick_idempotency_fn,
             commit_scan_targets_fn=commit_scan_targets_fn,
             post_delivery_sidecars_fn=post_delivery_sidecars_fn,
+            on_notification_outcome=on_notification_outcome,
         )
 
 
@@ -1252,6 +1304,7 @@ def _run_notification_with_post_delivery_fallback_scoped(
     complete_tick_idempotency_fn: Callable[..., None],
     commit_scan_targets_fn: Callable[[dict[str, str | None]], None] | None = None,
     post_delivery_sidecars_fn: Callable[[], None] | None = None,
+    on_notification_outcome: Callable[[TickNotificationOutcome], None] | None = None,
 ) -> int:
     request = notification_request
     prepared_outcomes: dict[str, bool] = {}
@@ -1330,6 +1383,8 @@ def _run_notification_with_post_delivery_fallback_scoped(
                     )
                 except Exception:
                     pass
+    if on_notification_outcome is not None:
+        on_notification_outcome(outcome)
     return _finish_tick_notification(request, outcome, complete_tick_idempotency_fn)
 
 

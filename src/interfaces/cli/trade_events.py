@@ -4,6 +4,7 @@ import argparse
 from datetime import date, datetime, time, timedelta, timezone
 import json
 import sqlite3
+import sys
 from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -35,6 +36,16 @@ from src.application.trades.review import (
 )
 from src.application.trade_time_format import format_trade_time_beijing
 from src.application.write_contract import attach_write_contract
+from src.application.agent_tool_contracts import AgentToolError
+from src.interfaces.cli.cli_runtime import (
+    apply_json_mode_to_namespace,
+    attach_global_flags_to_parser,
+    capture_argparse_stderr,
+    emit_error_json,
+    emit_json,
+    is_json_mode,
+    parse_cli_invocation,
+)
 from src.interfaces.cli.ledger_write_safety import add_write_flags as _add_write_flags
 from src.interfaces.cli.ledger_write_safety import guard_ledger_write as _guard_write
 from src.interfaces.cli.ledger_write_safety import resolve_cli_write_control as _resolve_write_control
@@ -42,7 +53,7 @@ from src.interfaces.cli.ledger_write_safety import runtime_root_arg as _runtime_
 
 
 def _print_json(payload: Any) -> None:
-    print(json.dumps(payload, ensure_ascii=False, indent=2))
+    emit_json(payload)
 
 
 def _repair_overrides(args: argparse.Namespace) -> dict[str, Any]:
@@ -164,7 +175,27 @@ def main(argv: list[str] | None = None) -> int:
     p_allocate.add_argument("--format", choices=["json"], default="json")
     _add_write_flags(p_allocate, high_risk=True)
 
-    args = parser.parse_args(argv)
+    attach_global_flags_to_parser(parser)
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    json_flag = is_json_mode() or parse_cli_invocation(raw_argv).json_mode
+    if json_flag:
+        with capture_argparse_stderr() as err_buf:
+            try:
+                args = parser.parse_args(argv)
+            except SystemExit as exc:
+                code = exc.code if isinstance(exc.code, int) else 2
+                if code == 0:
+                    return 0
+                return emit_error_json(
+                    AgentToolError(code="INPUT_ERROR", message=err_buf.getvalue().strip() or "invalid trade-events arguments"),
+                    tool_name="trade-events",
+                    exit_code=2,
+                )
+        args = apply_json_mode_to_namespace(args)
+        if hasattr(args, "format"):
+            args.format = "json"
+    else:
+        args = apply_json_mode_to_namespace(parser.parse_args(argv))
     write_controls: dict[str, dict[str, bool]] = {}
     if args.cmd == "replay":
         write_controls[args.cmd] = _resolve_write_control(args, command_name="trade-events replay", high_risk=False)
@@ -258,6 +289,12 @@ def main(argv: list[str] | None = None) -> int:
         try:
             payload = show_trade_event_review(repo, event_id=args.event_id)
         except ValueError as exc:
+            if json_flag:
+                return emit_error_json(
+                    AgentToolError(code="INPUT_ERROR", message=str(exc)),
+                    tool_name="trade-events.show",
+                    exit_code=2,
+                )
             print(str(exc))
             return 2
         payload["ledger_store"] = ledger_store
@@ -300,6 +337,12 @@ def main(argv: list[str] | None = None) -> int:
                 else preview_void_trade_event(repo, event_id=args.event_id, reason=args.reason)
             )
         except ValueError as exc:
+            if json_flag:
+                return emit_error_json(
+                    AgentToolError(code="INPUT_ERROR", message=str(exc)),
+                    tool_name="trade-events.void",
+                    exit_code=2,
+                )
             print(str(exc))
             return 2
         payload["ledger_store"] = ledger_store
@@ -337,6 +380,12 @@ def main(argv: list[str] | None = None) -> int:
                 else preview_repair_trade_event(repo, event_id=args.event_id, overrides=overrides, reason=args.reason)
             )
         except (ValueError, RuntimeError, OSError) as exc:
+            if json_flag:
+                return emit_error_json(
+                    AgentToolError(code="INPUT_ERROR", message=str(exc)),
+                    tool_name="trade-events.repair",
+                    exit_code=2,
+                )
             print(str(exc))
             return 2
         identity_binding = payload.get("operation") == "futu_order_identity_binding"

@@ -791,9 +791,17 @@ def run_scheduler(
     if config_path.suffix.lower() != '.json':
         raise SystemExit('[CONFIG_ERROR] scheduler config must be a .json file')
     cfg = json.loads(config_path.read_text(encoding='utf-8'))
+    if not isinstance(cfg, dict):
+        raise SystemExit('[CONFIG_ERROR] scheduler config root must be a JSON object')
 
     schedule_key_val = str(schedule_key or 'schedule')
-    schedule_cfg = cfg.get(schedule_key_val, {}) or {}
+    raw_schedule_cfg = cfg.get(schedule_key_val)
+    if raw_schedule_cfg is None:
+        schedule_cfg = {}
+    elif isinstance(raw_schedule_cfg, dict):
+        schedule_cfg = raw_schedule_cfg
+    else:
+        raise SystemExit(f'[CONFIG_ERROR] scheduler config field {schedule_key_val!r} must be a JSON object')
     schedule_enabled = bool(schedule_cfg.get('enabled', True))
 
     now_utc = datetime.now(timezone.utc)

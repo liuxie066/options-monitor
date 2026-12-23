@@ -16,6 +16,7 @@ from src.application.inbound import (
     serve_feishu_ws,
 )
 from src.application.settings import resolve_command_env_file
+from src.interfaces.cli.cli_runtime import emit_json
 
 
 def _dumps(payload: dict[str, Any]) -> str:
@@ -23,8 +24,7 @@ def _dumps(payload: dict[str, Any]) -> str:
 
 
 def _print(payload: dict[str, Any]) -> int:
-    sys.stdout.write(_dumps(payload))
-    return 0 if payload.get("ok", True) else 2
+    return emit_json(payload)
 
 
 def add_inbound_commands(subparsers: Any) -> None:

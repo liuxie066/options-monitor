@@ -19,6 +19,7 @@ _CLI_SYMBOL_MODULES = {
     ),
     "src.interfaces.cli.analysis_ops": ("add_analysis_commands", "handle_analysis_command"),
     "src.interfaces.cli.bot_control_ops": ('check_bot_llm', 'handle_bot_control_command', 'handle_bot_turn',),
+    "src.interfaces.cli.candidate_ops": ('add_candidate_commands', 'handle_candidate_command',),
     "src.interfaces.cli.channel_ops": ('add_channel_commands', 'handle_channel_command',),
     "src.interfaces.cli.feature_ops": ('add_holdings_commands', 'run_feature_configure',),
     "src.interfaces.cli.home": (
@@ -55,6 +56,7 @@ _CLI_SYMBOL_MODULES = {
     "src.interfaces.cli.option_performance": ('add_option_performance_commands', 'handle_option_performance_command',),
     "src.interfaces.cli.portfolio_ops": ('add_portfolio_commands', 'handle_portfolio_command',),
     "src.interfaces.cli.plugin_ops": ('add_plugin_commands', 'handle_plugin_command',),
+    "src.interfaces.cli.receipt_ops": ('add_receipt_commands', 'handle_receipt_command',),
     "src.interfaces.cli.report_ops": ('add_report_commands', 'handle_report_command',),
     "src.interfaces.cli.group_query_bot_ops": ('add_group_query_bot_commands', 'handle_group_query_bot_command',),
     "src.interfaces.quality.cli": ('add_quality_commands', 'handle_quality_command',),
@@ -107,6 +109,7 @@ _CLI_SYMBOL_MODULES = {
         "inspect_effective_settings",
     ),
     "src.interfaces.cli.setup_ops": ('add_setup_commands', 'handle_setup_command', 'run_setup_check', 'run_setup_init',),
+    "src.interfaces.cli.withdrawal_ops": ('add_withdrawal_commands', 'handle_withdrawal_command',),
 }
 _CLI_SYMBOL_OWNERS = {name: module for module, names in _CLI_SYMBOL_MODULES.items() for name in names}
 _CLI_SYMBOL_ALIASES = {'run_scan_pipeline': 'main'}
@@ -146,6 +149,21 @@ if __name__ == "__main__" and sys.argv[1:3] == ["run", "trade-intake"]:
 from src.application.agent_tool_contracts import AgentToolError, build_error_payload, build_response
 
 from src.application.runtime_paths import repo_base
+from src.interfaces.cli.cli_runtime import (
+    apply_json_mode_to_namespace,
+    attach_global_flags_to_parser,
+    capture_argparse_stderr,
+    cli_invocation_scope,
+    emit_error_json,
+    emit_json,
+    handle_local_version,
+    is_json_mode,
+    json_already_emitted,
+    json_output_scope,
+    parse_cli_invocation,
+    strip_leading_global_flags,
+    validate_output_format_flags,
+)
 from src.interfaces.cli.command_environment import command_environment
 
 
@@ -154,13 +172,18 @@ def _dumps(payload: dict[str, Any]) -> str:
 
 
 def _print(payload: dict[str, Any]) -> int:
-    sys.stdout.write(_dumps(payload))
-    return 0 if payload.get("ok", True) else 2
+    return emit_json(payload)
 
 
 def _print_error(err: AgentToolError, args: argparse.Namespace | None = None) -> int:
     payload = build_response(tool_name="om", ok=False, error=build_error_payload(err))
-    if args is not None and args.command == "position-advice" and args.format == "text":
+    if (
+        not is_json_mode()
+        and args is not None
+        and args.command == "position-advice"
+        and getattr(args, "position_advice_command", None) in {"evaluate", "roll-down", "roll-up"}
+        and args.format == "text"
+    ):
         from src.interfaces.cli.position_advice import render_covered_call_roll, render_position_advice, render_short_put_roll
 
         render = {"roll-down": render_short_put_roll, "roll-up": render_covered_call_roll}.get(args.position_advice_command, render_position_advice)
@@ -178,8 +201,21 @@ def _dispatch_with_environment(
             return dispatch()
     except AgentToolError as err:
         return _print_error(err, args)
-    except ValueError as exc:
-        return _print_error(AgentToolError(code="CONFIG_ERROR", message=str(exc)), args)
+    except (ValueError, OSError, json.JSONDecodeError) as exc:
+        if isinstance(exc, ValueError) or is_json_mode():
+            return _print_error(AgentToolError(code="CONFIG_ERROR", message=str(exc)), args)
+        raise
+    except SystemExit as exc:
+        if not is_json_mode():
+            raise
+        if exc.code in (None, 0):
+            return 0
+        if json_already_emitted():
+            return int(exc.code) if isinstance(exc.code, int) else 2
+        message = str(exc.code).strip() if isinstance(exc.code, str) and str(exc.code).strip() else f"command exited with code {exc.code}"
+        code = "CONFIRMATION_REQUIRED" if "requires" in message.lower() else "CONFIG_ERROR"
+        exit_code = int(exc.code) if isinstance(exc.code, int) and exc.code > 0 else 2
+        return emit_error_json(AgentToolError(code=code, message=message), tool_name="om", exit_code=exit_code)
 
 
 # Account workers invoke this command in a fresh interpreter for each account.
@@ -200,7 +236,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(prog="om", description="options-monitor CLI; use `om help` for tasks, `om tools spec` for structured tools; agent/assistant alias bot")
     sub = parser.add_subparsers(dest="command", required=True)
     raw_argv = sys.argv[1:] if argv is None else argv
-    selected = raw_argv[0] if raw_argv else None
+    effective_argv = strip_leading_global_flags(list(raw_argv))
+    selected = effective_argv[0] if effective_argv else None
     full_help = bool(selected and selected.startswith("-"))
 
     def add_group(builder: str, *commands: str) -> None:
@@ -237,9 +274,35 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
     add_group("add_secret_commands", 'secrets')
 
-    sub.add_parser("version", help="check latest released version from git tags")
+    version_parser = sub.add_parser("version", help="check latest released version from git tags or update local VERSION")
+    if effective_argv[:2] == ["version", "update"]:
+        version_sub = version_parser.add_subparsers(dest="version_command", required=True)
+        ver_update = version_sub.add_parser("update", help="preview or update local VERSION")
+        ver_update.add_argument("--target-version", default=None)
+        ver_update.add_argument("--bump", choices=("major", "minor", "patch", "auto"), default=None)
+        ver_update.add_argument("--remote-name", default="origin")
+        ver_update.add_argument("--recommendation-digest", default=None)
+        ver_update.add_argument("--expected-base-version", default=None)
+        ver_update.add_argument("--expected-target-version", default=None)
+        ver_update.add_argument("--allow-downgrade", action="store_true")
+        ver_update.add_argument("--apply", action="store_true")
+        ver_update.add_argument("--confirm", action="store_true")
+        ver_update.add_argument("--format", choices=("text", "json"), default="json")
+    else:
+        version_parser.add_argument("--remote-name", default="origin")
 
-    add_group("add_scheduler_commands", 'scheduler', 'sell-put-cash')
+    if full_help or selected in {"scheduler", "sell-put-cash"}:
+        _lazy_cli_symbol("add_scheduler_commands")(
+            sub,
+            scheduler_subcommand_mode=(effective_argv[:2] in (["scheduler", "status"], ["scheduler", "tasks"])),
+        )
+    else:
+        sub.add_parser("scheduler")
+        sub.add_parser("sell-put-cash")
+
+    add_group("add_candidate_commands", "candidates")
+    add_group("add_receipt_commands", "receipts")
+    add_group("add_withdrawal_commands", "withdrawals")
 
     add_group("add_service_update_commands", 'service', 'update')
 
@@ -264,12 +327,39 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
     add_group("add_run_commands", 'run')
 
-    return parser.parse_args(argv)
+    attach_global_flags_to_parser(parser)
+    parsed = parser.parse_args(argv)
+    return apply_json_mode_to_namespace(parsed)
+
+
+def _parse_args_handling_json_errors(argv: list[str]) -> argparse.Namespace:
+    if not is_json_mode():
+        return parse_args(argv)
+    with capture_argparse_stderr() as err_buf:
+        try:
+            return parse_args(argv)
+        except SystemExit as exc:
+            code = exc.code if isinstance(exc.code, int) else 2
+            if code == 0:
+                raise
+            message = err_buf.getvalue().strip() or "invalid command arguments"
+            raise AgentToolError(code="INPUT_ERROR", message=message) from exc
 
 
 def _main(argv: list[str] | None = None, *, parsed_args: argparse.Namespace | None = None) -> int:
-    actual_argv = list(sys.argv[1:] if argv is None else argv)
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    actual_argv = strip_leading_global_flags(raw_argv)
     if not actual_argv:
+        if is_json_mode():
+            return emit_error_json(
+                AgentToolError(
+                    code="INPUT_ERROR",
+                    message="no command specified",
+                    hint="Run `om --schema` to discover available commands.",
+                ),
+                tool_name="om",
+                exit_code=2,
+            )
         if sys.stdin.isatty() and sys.stdout.isatty():
             return _lazy_cli_symbol("interactive_home")(lambda command: main(command, discover_local=True))
         sys.stdout.write(_lazy_cli_symbol("command_guide")())
@@ -304,7 +394,7 @@ def _main(argv: list[str] | None = None, *, parsed_args: argparse.Namespace | No
         return int(run_symbols_cli(actual_argv[1:]))
     if actual_argv and actual_argv[0] == "assistant":
         actual_argv[0] = "bot"
-    args = parsed_args if parsed_args is not None else parse_args(actual_argv)
+    args = parsed_args if parsed_args is not None else _parse_args_handling_json_errors(actual_argv)
     try:
         if args.command == "plugins":
             return _lazy_cli_symbol("handle_plugin_command")(args)
@@ -359,7 +449,12 @@ def _main(argv: list[str] | None = None, *, parsed_args: argparse.Namespace | No
                 run_scan_fn=_lazy_cli_symbol("run_scan"),
                 preview_notification_fn=_lazy_cli_symbol("preview_notification"),
             )
-            if args.command == "position-advice" and args.format == "text":
+            if (
+                not is_json_mode()
+                and args.command == "position-advice"
+                and getattr(args, "position_advice_command", None) in {"evaluate", "roll-down", "roll-up"}
+                and args.format == "text"
+            ):
                 from src.interfaces.cli.position_advice import render_covered_call_roll, render_position_advice, render_short_put_roll
 
                 render = {"roll-down": render_short_put_roll, "roll-up": render_covered_call_roll}.get(args.position_advice_command, render_position_advice)
@@ -416,8 +511,24 @@ def _main(argv: list[str] | None = None, *, parsed_args: argparse.Namespace | No
             return _print(_lazy_cli_symbol("run_store_command")(args))
 
         if args.command == "version":
-            sys.stdout.write(_dumps(_lazy_cli_symbol("check_version_update")()))
+            if getattr(args, "version_command", None) == "update":
+                return _handle_version_update_command(args)
+            remote_name = getattr(args, "remote_name", "origin")
+            check_fn = _lazy_cli_symbol("check_version_update")
+            payload = check_fn(remote_name=remote_name) if remote_name != "origin" else check_fn()
+            if is_json_mode():
+                return emit_json(payload)
+            sys.stdout.write(_dumps(payload))
             return 0
+
+        if args.command == "candidates":
+            return _lazy_cli_symbol("handle_candidate_command")(args)
+
+        if args.command == "receipts":
+            return _lazy_cli_symbol("handle_receipt_command")(args)
+
+        if args.command == "withdrawals":
+            return _lazy_cli_symbol("handle_withdrawal_command")(args)
 
         if args.command == "option-performance":
             return _print(_lazy_cli_symbol("handle_option_performance_command")(args))
@@ -470,7 +581,13 @@ def _main(argv: list[str] | None = None, *, parsed_args: argparse.Namespace | No
                     from src.interfaces.cli.journeys import first_install
                     return first_install(args, lambda command: main(command, discover_local=True),
                                          base_init=_lazy_cli_symbol("run_setup_init"), repo_base_fn=repo_base)
-                output, _applied = _lazy_cli_symbol("run_setup_init")(args, repo_base_fn=repo_base)
+                output, applied = _lazy_cli_symbol("run_setup_init")(args, repo_base_fn=repo_base)
+                if is_json_mode():
+                    return _print(build_response(
+                        tool_name="setup.init",
+                        ok=True,
+                        data={"dry_run": not bool(applied), "write_applied": bool(applied), "text": output},
+                    ))
                 sys.stdout.write(output)
                 return 0
             result = _lazy_cli_symbol("handle_setup_command")(
@@ -496,6 +613,81 @@ def _main(argv: list[str] | None = None, *, parsed_args: argparse.Namespace | No
     raise SystemExit(f"unsupported command: {args.command}")
 
 
+def _handle_version_update_command(args: argparse.Namespace) -> int:
+    from src.application.agent_tool_contracts import mask_path
+    from src.application.agent_tools.operations_impl import version_update_tool
+    from src.application.agent_tools.runtime import _validate_version_update_input
+    from src.application.version_check import update_local_version
+    from src.application.write_contract import attach_write_contract
+
+    apply_flag = bool(getattr(args, "apply", False))
+    confirm_flag = bool(getattr(args, "confirm", False))
+    if apply_flag and not confirm_flag:
+        raise AgentToolError(
+            code="CONFIRMATION_REQUIRED",
+            message="version update --apply requires --confirm",
+            hint="Run without --apply to preview, then retry with --apply --confirm.",
+        )
+    if confirm_flag and not apply_flag:
+        raise AgentToolError(
+            code="CONFIRMATION_REQUIRED",
+            message="version update requires --apply together with --confirm",
+        )
+    payload: dict[str, Any] = {
+        "apply": apply_flag,
+        "confirm": confirm_flag,
+        "allow_downgrade": bool(getattr(args, "allow_downgrade", False)),
+        "remote_name": getattr(args, "remote_name", "origin") or "origin",
+    }
+    for key in ("target_version", "bump", "recommendation_digest", "expected_base_version", "expected_target_version"):
+        val = getattr(args, key, None)
+        if val is not None:
+            payload[key] = val
+    _validate_version_update_input(payload)
+    data, warnings, meta = version_update_tool(
+        payload,
+        update_local_version=update_local_version,
+        repo_base=repo_base,
+        mask_path=lambda value: mask_path(value) or "...",
+    )
+    if isinstance(data, dict) and data.get("status") == "stale":
+        return emit_error_json(
+            AgentToolError(
+                code="STALE_PREVIEW",
+                message=str(data.get("message") or "release version recommendation is stale"),
+                details=data,
+            ),
+            tool_name="version.update",
+            exit_code=2,
+            extra_data=data,
+        )
+    write_info = data.get("write") if isinstance(data, dict) and isinstance(data.get("write"), dict) else {}
+    write_applied = bool(data.get("changed")) if "changed" in data else bool(write_info.get("changed"))
+    before_ver = (
+        data.get("current_version")
+        or (data.get("base") or {}).get("version")
+        if isinstance(data, dict)
+        else None
+    )
+    after_ver = (
+        data.get("target_version")
+        or (data.get("recommendation") or {}).get("target_version")
+        if isinstance(data, dict)
+        else None
+    )
+    contracted = attach_write_contract(
+        dict(data) if isinstance(data, dict) else {"result": data},
+        dry_run=not apply_flag,
+        write_applied=write_applied,
+        audit_id=None,
+        generate_audit_id=bool(apply_flag and write_applied),
+        rollback_hint="restore previous VERSION value if needed",
+        before_summary={"version": before_ver},
+        after_summary={"version": after_ver},
+    )
+    return _print(build_response(tool_name="version.update", ok=True, data=contracted, warnings=warnings, meta=meta))
+
+
 def main(argv: list[str] | None = None, *, discover_local: bool = False) -> int:
     actual_argv = list(sys.argv[1:] if argv is None else argv)
     if actual_argv[:1] == ["tools"]:
@@ -503,15 +695,36 @@ def main(argv: list[str] | None = None, *, discover_local: bool = False) -> int:
 
         # The gateway owns its existing env policy, independent of operator discovery.
         return gateway_main(actual_argv[1:], discover_local=argv is None or discover_local, prog="om tools")
-    if actual_argv[:1] == ["group-query-bot"]:
+    ctx = parse_cli_invocation(actual_argv)
+    try:
+        validate_output_format_flags(ctx)
+    except AgentToolError as err:
+        return emit_error_json(err, tool_name="om", exit_code=2)
+    if ctx.version_flag:
+        return handle_local_version(as_json=ctx.json_mode, repo_root=repo_base())
+    if ctx.schema_mode:
+        from src.interfaces.cli.schema_registry import handle_schema_request
+
+        return handle_schema_request(actual_argv, repo_root=repo_base())
+    stripped_argv = strip_leading_global_flags(actual_argv)
+    if stripped_argv[:1] == ["group-query-bot"]:
         # This plugin uses only its explicit config; never discover OM account/env files.
-        return _main(actual_argv)
-    # Validate the advice output contract before runtime discovery can fail.
-    args = parse_args(actual_argv) if actual_argv[:1] == ["position-advice"] else None
-    return _dispatch_with_environment(
-        actual_argv, lambda: _main(argv, parsed_args=args),
-        discover_local=argv is None or discover_local, args=args,
-    )
+        with cli_invocation_scope(ctx):
+            with json_output_scope(enabled=ctx.json_mode):
+                return _main(actual_argv)
+    with cli_invocation_scope(ctx):
+        with json_output_scope(enabled=ctx.json_mode):
+            # Validate the advice output contract before runtime discovery can fail.
+            args = None
+            if stripped_argv[:1] == ["position-advice"]:
+                try:
+                    args = _parse_args_handling_json_errors(stripped_argv)
+                except AgentToolError as err:
+                    return _print_error(err)
+            return _dispatch_with_environment(
+                actual_argv, lambda: _main(actual_argv, parsed_args=args),
+                discover_local=argv is None or discover_local, args=args,
+            )
 
 
 if __name__ == "__main__":

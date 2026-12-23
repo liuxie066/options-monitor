@@ -7,10 +7,11 @@ from typing import cast
 
 from src.application.ledger.api import ledger_store_write_guard
 from src.application.write_contract import write_control
+from src.interfaces.cli.cli_runtime import emit_json, explicit_runtime_root
 
 
 def runtime_root_arg(args: argparse.Namespace) -> str | None:
-    return str(getattr(args, "runtime_root", "") or "").strip() or None
+    return str(getattr(args, "runtime_root", "") or "").strip() or explicit_runtime_root()
 
 
 def add_write_flags(parser: argparse.ArgumentParser, *, high_risk: bool) -> None:
@@ -51,7 +52,7 @@ def guard_ledger_write(*, data_config: Path, args: argparse.Namespace, as_json: 
 def print_ledger_guard_failure(guard: dict[str, object], *, as_json: bool) -> None:
     payload = {"ok": False, "error": "ledger_store_guard_failed", "ledger_store_guard": guard}
     if as_json:
-        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        emit_json(payload)
         return
     raw_errors = guard.get("errors")
     errors = raw_errors if isinstance(raw_errors, list) else []

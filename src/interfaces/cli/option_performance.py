@@ -88,6 +88,11 @@ def add_option_performance_commands(subparsers: argparse._SubParsersAction) -> N
     report.add_argument("--window-kind", choices=["observation", "statement"], default=None)
     report.add_argument("--start-at-ms", type=int, default=None)
     report.add_argument("--end-at-ms", type=int, default=None)
+    report.add_argument("--view", default=None)
+    report.add_argument("--group-by", default=None)
+    report.add_argument("--symbol", default=None)
+    report.add_argument("--limit", type=int, default=None)
+    report.add_argument("--cursor", default=None)
 
     serve = sub.add_parser("serve", help="serve the canonical read-only query on authenticated loopback HTTP")
     _add_config_args(serve)
@@ -357,17 +362,42 @@ def handle_option_performance_command(args: argparse.Namespace) -> dict[str, Any
         return {"status": "stopped"}
 
     if args.option_performance_command == "report":
+        presentation_keys = ("view", "group_by", "symbol", "limit", "cursor")
+        presentation_args = {
+            key: getattr(args, key)
+            for key in presentation_keys
+            if getattr(args, key, None) is not None
+        }
         try:
-            data, _warnings, _meta = option_performance_report_tool(
-                _report_payload(args),
-                load_runtime_config=load_runtime_config,
-                resolve_public_data_config_path=resolve_public_data_config_path,
-                normalize_broker=normalize_broker,
-                resolve_option_positions_repo=open_performance_query_ledger_from_data_config,
-                build_option_period_performance=build_option_period_performance,
-                repo_base=repo_base,
-                mask_path=mask_path,
-            )
+            if presentation_args:
+                from src.application.agent_tools.performance_presentation import present_option_performance
+
+                req_payload = {**_report_payload(args), **presentation_args}
+                data, _warnings, _meta = present_option_performance(
+                    req_payload,
+                    query=lambda request, now_ms=None: option_performance_report_tool(
+                        request,
+                        now_ms=now_ms,
+                        load_runtime_config=load_runtime_config,
+                        resolve_public_data_config_path=resolve_public_data_config_path,
+                        normalize_broker=normalize_broker,
+                        resolve_option_positions_repo=open_performance_query_ledger_from_data_config,
+                        build_option_period_performance=build_option_period_performance,
+                        repo_base=repo_base,
+                        mask_path=mask_path,
+                    ),
+                )
+            else:
+                data, _warnings, _meta = option_performance_report_tool(
+                    _report_payload(args),
+                    load_runtime_config=load_runtime_config,
+                    resolve_public_data_config_path=resolve_public_data_config_path,
+                    normalize_broker=normalize_broker,
+                    resolve_option_positions_repo=open_performance_query_ledger_from_data_config,
+                    build_option_period_performance=build_option_period_performance,
+                    repo_base=repo_base,
+                    mask_path=mask_path,
+                )
         except PerformanceQueryError as exc:
             raise AgentToolError(exc.code, exc.message, hint=exc.hint, details=exc.details) from exc
         return data

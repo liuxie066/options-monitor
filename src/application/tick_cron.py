@@ -8,6 +8,7 @@ import os
 import signal
 import subprocess
 import sys
+import threading
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -282,9 +283,11 @@ def _completed_receipt(base: Path, run_id: str, plan: TickCronPlan, *, rc: int =
         for row in outcomes:
             if any(type(row.get(key)) is not bool for key in ("scan_ok", "notify_failed", "failure_notification_confirmed")):
                 return None
-            if row["failure_notification_confirmed"] and (row["scan_ok"] or row["notify_failed"]):
+            if "notify_ambiguous" in row and type(row.get("notify_ambiguous")) is not bool:
                 return None
-        has_failure = any(not row["scan_ok"] or row["notify_failed"] for row in outcomes)
+            if row["failure_notification_confirmed"] and (row["scan_ok"] or row["notify_failed"] or row.get("notify_ambiguous") is True):
+                return None
+        has_failure = any(not row["scan_ok"] or row["notify_failed"] or row.get("notify_ambiguous") is True for row in outcomes)
         if has_failure != (rc != 0):
             return None
         return receipt
@@ -400,6 +403,58 @@ def _observe_tick_cron():
         _save_cron_observation(timings)
 
 
+def _child_tick_command(
+    plan: TickCronPlan,
+    *,
+    base: Path,
+    propagate_runtime_root_arg: bool,
+    inherit_no_local_env_file: bool,
+) -> list[str]:
+    command = list(plan.tick_argv)
+    extra: list[str] = []
+    if propagate_runtime_root_arg and "--runtime-root" not in command:
+        extra.extend(["--runtime-root", str(base)])
+    if inherit_no_local_env_file and "--no-local-env-file" not in command:
+        extra.append("--no-local-env-file")
+    if not extra:
+        return command
+    # Insert right after ["./om", "run", "tick"] so trailing flags (such as --allow-stale-config) keep their position.
+    insert_at = 3 if command[:3] == ["./om", "run", "tick"] else len(command)
+    return [*command[:insert_at], *extra, *command[insert_at:]]
+
+
+def _tick_cron_structured_result(
+    *,
+    plan: TickCronPlan,
+    rc: int,
+    status: str,
+    wrapper_run_id: str | None = None,
+    runtime_root: Path | None = None,
+    receipt: dict[str, Any] | None = None,
+    error_code: str | None = None,
+    error_message: str | None = None,
+    child_command: list[str] | None = None,
+) -> dict[str, Any]:
+    return {
+        "rc": int(rc),
+        "status": status,
+        "market": plan.market,
+        "config_path": plan.config_path,
+        "accounts": list(plan.accounts),
+        "symbols": list(plan.symbols),
+        "no_send": "--no-send" in plan.tick_argv,
+        "timeout_seconds": plan.timeout_seconds,
+        "lock_path": plan.lock_path,
+        "trigger_env": dict(plan.trigger_env),
+        "command": list(child_command if child_command is not None else plan.tick_argv),
+        "wrapper_run_id": wrapper_run_id,
+        "runtime_root": str(runtime_root) if runtime_root is not None else None,
+        "receipt": receipt,
+        "error_code": error_code,
+        "error_message": error_message,
+    }
+
+
 def run_tick_cron(
     *,
     market: str,
@@ -423,6 +478,10 @@ def run_tick_cron(
     stderr: Any = None,
     environ: dict[str, str] | None = None,
     runtime_root: str | Path | None = None,
+    return_result: bool = False,
+    redirect_child_stdout_to_stderr: bool = False,
+    propagate_runtime_root_arg: bool = False,
+    inherit_no_local_env_file: bool = False,
 ) -> int | dict[str, Any]:
     with _observe_tick_cron() as observation:
         plan = build_tick_cron_plan(
@@ -441,7 +500,7 @@ def run_tick_cron(
             allow_stale_config=allow_stale_config,
         )
         if dry_run_command:
-            return {
+            plan_payload = {
                 "market": plan.market,
                 "config_path": plan.config_path,
                 "accounts": plan.accounts,
@@ -451,6 +510,14 @@ def run_tick_cron(
                 "trigger_env": dict(plan.trigger_env),
                 "command": list(plan.tick_argv),
             }
+            if return_result:
+                return _tick_cron_structured_result(
+                    plan=plan,
+                    rc=0,
+                    status="dry_run_plan",
+                    child_command=list(plan.tick_argv),
+                )
+            return plan_payload
         if stdout is None:
             stdout = sys.stdout
         if stderr is None:
@@ -462,8 +529,15 @@ def run_tick_cron(
             try:
                 fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
-                _write_line(stdout, "SKIP_LOCKED")
-                return 0
+                if not return_result:
+                    _write_line(stdout, "SKIP_LOCKED")
+                    return 0
+                _write_line(stderr, "SKIP_LOCKED")
+                return _tick_cron_structured_result(
+                    plan=plan,
+                    rc=0,
+                    status="skipped_locked",
+                )
 
             env = dict(environ if environ is not None else os.environ)
             base = resolve_runtime_root(
@@ -478,6 +552,7 @@ def run_tick_cron(
                 wrapper_run_id=run_id, market=plan.market, accounts=list(plan.accounts),
             )
             env.update(plan.trigger_env)
+            env["OM_RUNTIME_ROOT"] = str(base)
             deadline = resolve_tick_deadline(timeout_seconds=plan.timeout_seconds, environ=env)
             observation["_deadline"] = deadline
             budget_at = _observation_clock()
@@ -486,6 +561,12 @@ def run_tick_cron(
             env["OM_TICK_CRON_RUN_ID"] = run_id
             trace_path = base / "output_runs" / run_id / "state" / "tick_hang_traceback.txt"
             env["OM_TICK_HANG_TRACEBACK_PATH"] = str(trace_path)
+            child_command = _child_tick_command(
+                plan,
+                base=base,
+                propagate_runtime_root_arg=bool(propagate_runtime_root_arg or run_cmd is None),
+                inherit_no_local_env_file=bool(inherit_no_local_env_file),
+            )
 
             if preflight_config_fn is not None:
                 try:
@@ -501,6 +582,17 @@ def run_tick_cron(
                                     code="TICK_PREFLIGHT_FAILED", stage="preflight", rc=1,
                                     message=f"{type(exc).__name__}: {exc}", stderr=stderr, cwd=cwd)
                     _write_line(stderr, "<3>EXEC_PREFLIGHT_FAILED_RC_1")
+                    if return_result:
+                        return _tick_cron_structured_result(
+                            plan=plan,
+                            rc=1,
+                            status="preflight_failed",
+                            wrapper_run_id=run_id,
+                            runtime_root=base,
+                            error_code="TICK_PREFLIGHT_FAILED",
+                            error_message=f"{type(exc).__name__}: {exc}",
+                            child_command=child_command,
+                        )
                     return 1
                 except SystemExit as exc:
                     observation.update(terminal_status="preflight_failed", return_code=1)
@@ -508,6 +600,17 @@ def run_tick_cron(
                                     code="TICK_PREFLIGHT_FAILED", stage="preflight", rc=1,
                                     message=str(exc), stderr=stderr, cwd=cwd)
                     _write_line(stderr, "<3>" + str(exc))
+                    if return_result:
+                        return _tick_cron_structured_result(
+                            plan=plan,
+                            rc=1,
+                            status="preflight_failed",
+                            wrapper_run_id=run_id,
+                            runtime_root=base,
+                            error_code="TICK_PREFLIGHT_FAILED",
+                            error_message=str(exc),
+                            child_command=child_command,
+                        )
                     return 1
 
             process_timings = observation
@@ -515,29 +618,53 @@ def run_tick_cron(
                 with _observe_cron_phase(observation, "child_elapsed_seconds"):
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
-                        raise subprocess.TimeoutExpired(list(plan.tick_argv), plan.timeout_seconds)
+                        raise subprocess.TimeoutExpired(child_command, plan.timeout_seconds)
                     if run_cmd is None:
                         proc = _run_tick_process_group(
-                            command=list(plan.tick_argv),
+                            command=child_command,
                             cwd=cwd,
                             env=env,
                             timeout_seconds=plan.timeout_seconds,
                             timings=process_timings,
+                            redirect_stdout_to_stderr=bool(redirect_child_stdout_to_stderr),
+                            stderr_stream=stderr,
                         )
                     else:
                         proc = run_cmd(
-                            list(plan.tick_argv),
+                            child_command,
                             cwd=str(cwd) if cwd is not None else None,
                             env=env,
                             timeout=remaining,
                             check=False,
                         )
+                        if redirect_child_stdout_to_stderr:
+                            captured_out = getattr(proc, "stdout", None)
+                            if captured_out:
+                                text = (
+                                    captured_out.decode("utf-8", errors="replace")
+                                    if isinstance(captured_out, (bytes, bytearray))
+                                    else str(captured_out)
+                                )
+                                if text:
+                                    stderr.write(text)
+                                    stderr.flush()
             except subprocess.TimeoutExpired:
                 observation.update(terminal_status="timeout", return_code=124)
                 _record_failure(base=base, run_id=run_id, plan=plan,
                                 code="TICK_TIMEOUT", stage="timeout", rc=124,
                                 message="tick child timed out", stderr=stderr, cwd=cwd)
                 _write_line(stderr, "<3>EXEC_TIMEOUT_RC_124")
+                if return_result:
+                    return _tick_cron_structured_result(
+                        plan=plan,
+                        rc=124,
+                        status="timeout",
+                        wrapper_run_id=run_id,
+                        runtime_root=base,
+                        error_code="TICK_TIMEOUT",
+                        error_message="tick child timed out",
+                        child_command=child_command,
+                    )
                 return 124
             except Exception as exc:
                 observation.update(terminal_status="start_failed", return_code=1)
@@ -545,14 +672,25 @@ def run_tick_cron(
                                 code="TICK_START_FAILED", stage="start", rc=1,
                                 message=f"{type(exc).__name__}: {exc}", stderr=stderr, cwd=cwd)
                 _write_line(stderr, "<3>EXEC_START_FAILED_RC_1")
+                if return_result:
+                    return _tick_cron_structured_result(
+                        plan=plan,
+                        rc=1,
+                        status="start_failed",
+                        wrapper_run_id=run_id,
+                        runtime_root=base,
+                        error_code="TICK_START_FAILED",
+                        error_message=f"{type(exc).__name__}: {exc}",
+                        child_command=child_command,
+                    )
                 return 1
             finally:
                 # Keep a partial checkpoint if wrapper post-processing never finishes.
                 _save_cron_observation(observation)
             with _observe_cron_phase(observation, "postprocess_seconds"):
                 rc = int(getattr(proc, "returncode", 1))
+                receipt = _completed_receipt(base, run_id, plan, rc=rc)
                 if rc != 0:
-                    receipt = _completed_receipt(base, run_id, plan, rc=rc)
                     outcomes = receipt.get("account_outcomes") if receipt else None
                     failed_accounts = [row["account"] for row in outcomes if not row["scan_ok"] or row["notify_failed"]] if outcomes else None
                     notified_accounts = [row["account"] for row in outcomes if row["failure_notification_confirmed"]] if outcomes else None
@@ -561,7 +699,7 @@ def run_tick_cron(
                                     message=f"tick child exited with rc={rc}", stderr=stderr, cwd=cwd,
                                     failed_accounts=failed_accounts, notified_accounts=notified_accounts)
                     _write_line(stderr, f"<3>EXEC_FAILED_RC_{rc}")
-                elif _full_account_scope(plan, cwd=cwd) and not plan.symbols and not no_send and _completed_receipt(base, run_id, plan):
+                elif _full_account_scope(plan, cwd=cwd) and not plan.symbols and not no_send and receipt is not None:
                     config = read_json(_resolve_config_for_preflight(plan, cwd=cwd), {})
                     if isinstance(config, dict):
                         for account in plan.accounts or ["-"]:
@@ -585,8 +723,32 @@ def run_tick_cron(
                     except Exception:
                         _write_line(stderr, "<3>FAILURE_RECORD_WRITE_FAILED stages=latest_success")
                         observation.update(terminal_status="finalization_failed", return_code=1)
+                        if return_result:
+                            return _tick_cron_structured_result(
+                                plan=plan,
+                                rc=1,
+                                status="finalization_failed",
+                                wrapper_run_id=run_id,
+                                runtime_root=base,
+                                receipt=receipt,
+                                error_code="FAILURE_RECORD_WRITE_FAILED",
+                                error_message="failed to persist latest success record",
+                                child_command=child_command,
+                            )
                         return 1
                 observation.update(terminal_status="returned", return_code=rc)
+                if return_result:
+                    return _tick_cron_structured_result(
+                        plan=plan,
+                        rc=rc,
+                        status="returned",
+                        wrapper_run_id=run_id,
+                        runtime_root=base,
+                        receipt=receipt,
+                        error_code=("TICK_EXEC_FAILED" if rc != 0 else None),
+                        error_message=(f"tick child exited with rc={rc}" if rc != 0 else None),
+                        child_command=child_command,
+                    )
                 return rc
 
 
@@ -626,6 +788,27 @@ def _diagnose_tick_process_timeout(
                 pass
 
 
+def _drain_stream_to_stderr(pipe: Any, target: Any) -> None:
+    try:
+        while True:
+            chunk = pipe.read(4096)
+            if not chunk:
+                break
+            text = chunk.decode("utf-8", errors="replace") if isinstance(chunk, (bytes, bytearray)) else str(chunk)
+            try:
+                target.write(text)
+                target.flush()
+            except Exception:
+                pass
+    except Exception:
+        pass
+    finally:
+        try:
+            pipe.close()
+        except Exception:
+            pass
+
+
 def _run_tick_process_group(
     *,
     command: list[str],
@@ -634,18 +817,38 @@ def _run_tick_process_group(
     timeout_seconds: int,
     terminate_grace_seconds: float = 5.0,
     timings: dict[str, float] | None = None,
+    redirect_stdout_to_stderr: bool = False,
+    stderr_stream: Any = None,
 ) -> subprocess.CompletedProcess[Any]:
     phases = timings if timings is not None else {}
     started = time.monotonic()
     deadline = resolve_tick_deadline(timeout_seconds=timeout_seconds, environ=env)
     if deadline is not None and time.monotonic() >= deadline:
         raise subprocess.TimeoutExpired(command, timeout_seconds)
-    proc = subprocess.Popen(
-        command,
-        cwd=str(cwd) if cwd is not None else None,
-        env=env,
-        start_new_session=True,
-    )
+    popen_kwargs: dict[str, Any] = {
+        "cwd": str(cwd) if cwd is not None else None,
+        "env": env,
+        "start_new_session": True,
+    }
+    drain_thread: threading.Thread | None = None
+    if redirect_stdout_to_stderr:
+        target = stderr_stream if stderr_stream is not None else sys.stderr
+        use_direct_fd = False
+        if target is sys.__stderr__:
+            try:
+                target.fileno()
+                use_direct_fd = True
+            except Exception:
+                use_direct_fd = False
+        if use_direct_fd:
+            popen_kwargs["stdout"] = target
+        else:
+            popen_kwargs["stdout"] = subprocess.PIPE
+    proc = subprocess.Popen(command, **popen_kwargs)
+    if redirect_stdout_to_stderr and popen_kwargs.get("stdout") == subprocess.PIPE and proc.stdout is not None:
+        target = stderr_stream if stderr_stream is not None else sys.stderr
+        drain_thread = threading.Thread(target=_drain_stream_to_stderr, args=(proc.stdout, target), daemon=True)
+        drain_thread.start()
     try:
         returncode = proc.wait(timeout=max(0.0, deadline - time.monotonic()))
     except BaseException as exc:
@@ -659,6 +862,8 @@ def _run_tick_process_group(
             try:
                 _stop_tick_process_group(proc, terminate_grace_seconds)
             finally:
+                if drain_thread is not None:
+                    drain_thread.join(timeout=1.0)
                 phases["cleanup_seconds"] = time.monotonic() - cleanup_started
         raise
     phases.update(business_wait_seconds=time.monotonic() - started, diagnostic_seconds=0.0, cleanup_seconds=0.0)
@@ -669,6 +874,8 @@ def _run_tick_process_group(
             _stop_tick_process_group(proc, terminate_grace_seconds)
         finally:
             phases["cleanup_seconds"] = time.monotonic() - cleanup_started
+    if drain_thread is not None:
+        drain_thread.join(timeout=1.0)
     return subprocess.CompletedProcess(command, int(returncode))
 
 

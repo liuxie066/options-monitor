@@ -112,12 +112,34 @@ def complete_tick_idempotency(
 
 
 def tick_account_outcomes(tick_metrics: dict[str, Any]) -> list[dict[str, Any]]:
-    notify_failed = {item.get("account") for item in tick_metrics.get("notify_failures") or []}
-    return [{
-        "account": account, "scan_ok": reliable,
-        "notify_failed": account in notify_failed,
-        "failure_notification_confirmed": account in (tick_metrics.get("scan_failure_notified_accounts") or []),
-    } for account, reliable in sorted((tick_metrics.get("scan_outcomes") or {}).items())]
+    raw_failures = tick_metrics.get("notify_failures") or []
+    notify_failed = {
+        str(item.get("account") or "").strip()
+        for item in raw_failures
+        if isinstance(item, dict) and str(item.get("account") or "").strip()
+    }
+    notify_ambiguous = {
+        str(item.get("account") or "").strip()
+        for item in raw_failures
+        if isinstance(item, dict)
+        and (
+            item.get("ambiguous_send") is True
+            or str(item.get("status") or "").strip().lower() in {"unknown", "ambiguous"}
+        )
+        and str(item.get("account") or "").strip()
+    }
+    outcomes: list[dict[str, Any]] = []
+    for account, reliable in sorted((tick_metrics.get("scan_outcomes") or {}).items()):
+        row: dict[str, Any] = {
+            "account": account,
+            "scan_ok": reliable,
+            "notify_failed": account in notify_failed,
+            "failure_notification_confirmed": account in (tick_metrics.get("scan_failure_notified_accounts") or []),
+        }
+        if account in notify_ambiguous:
+            row["notify_ambiguous"] = True
+        outcomes.append(row)
+    return outcomes
 
 
 def write_child_tick_completion(*, base: Path, wrapper_run_id: str, inner_run_id: str,

@@ -10,11 +10,13 @@ from src.application.runtime_cli_format import yes_no as _yes_no
 
 
 PAYLOAD_KEYS = (
+    "view",
     "config_key",
     "config_path",
     "accounts",
     "profile_path",
     "env_file",
+    "include_service_status",
     "run_id",
     "run_dir",
     "report_dir",
@@ -29,7 +31,10 @@ PAYLOAD_KEYS = (
 
 def runtime_status_payload_from_args(args: Any) -> dict[str, Any]:
     payload = {key: getattr(args, key) for key in PAYLOAD_KEYS if hasattr(args, key)}
-    return {key: value for key, value in payload.items() if value not in (None, [])}
+    out = {key: value for key, value in payload.items() if value not in (None, [])}
+    if out.get("include_service_status") is False:
+        out.pop("include_service_status", None)
+    return out
 
 
 def format_runtime_status_summary(envelope: dict[str, Any]) -> str:
