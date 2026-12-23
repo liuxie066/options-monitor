@@ -29,6 +29,12 @@ from src.application.notification_delivery_route import notifications_enabled
 from src.application.portfolio_management import portfolio_management_enabled
 from src.application.settings import build_effective_env
 from src.infrastructure.portfolio_management_client import DEFAULT_SERVICE_URL
+from src.interfaces.cli.cli_runtime import (
+    ensure_write_contract_fields,
+    explicit_env_file,
+    explicit_runtime_root,
+    is_json_mode,
+)
 from src.interfaces.cli.secret_ops import run_store_command
 
 
@@ -96,7 +102,8 @@ def run_feature_configure(args: argparse.Namespace, *, repo_base_fn: Callable[[]
     """Complete a scoped form, reporting completed steps even after cancellation."""
     feature = args.feature
     source = resolve_yaml_config_path(getattr(args, "config_yaml", None), repo_root=repo_base_fn())
-    root = Path(args.runtime_root).expanduser().resolve() if getattr(args, "runtime_root", None) else source.parent
+    root_override = getattr(args, "runtime_root", None) or explicit_runtime_root()
+    root = Path(root_override).expanduser().resolve() if root_override else source.parent
     revision = config_source_sha256(source)
     doc = load_yaml_config_file(source)
     channel_flags = {key: getattr(args, key) for key in ("receive_enabled", "notify_enabled")
@@ -113,7 +120,7 @@ def run_feature_configure(args: argparse.Namespace, *, repo_base_fn: Callable[[]
     if getattr(args, "expected_source_sha256", None) and args.expected_source_sha256 != revision:
         raise AgentToolError(code="STALE_PREVIEW", message="config.yaml changed after preview")
     completed: list[dict] = []
-    explicit_env = getattr(args, "env_file", None)
+    explicit_env = getattr(args, "env_file", None) or explicit_env_file()
     inherited_env = str(os.environ.get("OM_ENV_FILE") or "").strip()
     env_path = feature_env_path(root, explicit_env)
     env_revision = env_source_sha256(env_path)
@@ -451,9 +458,24 @@ def run_feature_configure(args: argparse.Namespace, *, repo_base_fn: Callable[[]
                 result = preview
         else:
             result = publish(after, title=f"保存 {feature} {'启用' if enabled else '关闭'}设置？")
-        return {"ok": True, "feature": feature, "status": "configured" if result.get("write_applied") else ("cancelled" if interactive else "preview"),
+        out = {"ok": True, "feature": feature, "status": "configured" if result.get("write_applied") else ("cancelled" if interactive else "preview"),
                 "enabled": enabled, "result": result, "credential": credential, "completed_steps": completed,
                 "external_check": "not_performed", "service_restarted": False, **extras}
+        if is_json_mode():
+            out = ensure_write_contract_fields(
+                out,
+                before_summary={"source_sha256": (result.get("source_revision") or {}).get("before_sha256")} if isinstance(result, dict) else None,
+                after_summary={"feature": feature, "enabled": enabled},
+            )
+            out["dry_run"] = not bool(result.get("write_applied")) if isinstance(result, dict) else True
+            out["write_applied"] = bool(result.get("write_applied")) if isinstance(result, dict) else False
+            if isinstance(result, dict):
+                out["audit_id"] = result.get("audit_id")
+                out["backup_path"] = result.get("backup_path")
+                out["rollback_hint"] = result.get("rollback_hint")
+                if "source_revision" in result and "source_revision" not in out:
+                    out["source_revision"] = result["source_revision"]
+        return out
     except (EOFError, KeyboardInterrupt):
         return {"ok": True, "feature": feature, "status": "cancelled", "completed_steps": completed}
     except AgentToolError as exc:

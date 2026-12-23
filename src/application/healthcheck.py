@@ -18,7 +18,9 @@ def run_healthcheck(
     *,
     config_key: str | None = None,
     config_path: str | None = None,
+    data_config: str | None = None,
     accounts: list[str] | None = None,
+    timeout_sec: int | None = None,
     opend_telnet_host: str | None = None,
     opend_telnet_port: int | None = None,
     audit_db: str | None = None,
@@ -33,8 +35,12 @@ def run_healthcheck(
         payload["config_key"] = str(config_key)
     if config_path:
         payload["config_path"] = str(config_path)
+    if data_config:
+        payload["data_config"] = str(data_config)
     if accounts:
         payload["accounts"] = list(accounts)
+    if timeout_sec is not None:
+        payload["timeout_sec"] = int(timeout_sec)
     if opend_telnet_host:
         payload["opend_telnet_host"] = str(opend_telnet_host)
     if opend_telnet_port:

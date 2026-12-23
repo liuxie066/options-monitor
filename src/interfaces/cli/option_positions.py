@@ -119,7 +119,16 @@ from src.infrastructure.futu_gateway import (
     build_ready_futu_quote_gateway,
 )
 from src.application.trades.review import replay_trade_events
+from src.application.agent_tool_contracts import AgentToolError, build_response
 from src.application.write_contract import attach_write_contract
+from src.interfaces.cli.cli_runtime import (
+    apply_json_mode_to_namespace,
+    attach_global_flags_to_parser,
+    capture_argparse_stderr,
+    emit_error_json,
+    emit_json,
+    is_json_mode,
+)
 from src.interfaces.cli.ledger_write_safety import add_write_flags as _add_local_write_flags
 from src.interfaces.cli.ledger_write_safety import guard_ledger_write as _guard_write
 from src.interfaces.cli.ledger_write_safety import resolve_cli_write_control as _resolve_write_control
@@ -297,9 +306,20 @@ def resolve_option_positions_repo(*, read_only: bool = False, **kwargs: Any) -> 
 def _register_basic_ledger_parsers(sub: Any) -> None:
     p_list = sub.add_parser('list', help='list records')
     _add_runtime_root_arg(p_list)
+    p_list.add_argument('--config-key', choices=['us', 'hk'], default=None)
+    p_list.add_argument('--config-path', '--config', dest='config_path', default=None)
     p_list.add_argument('--broker', default='富途')
     p_list.add_argument('--account', default=None)
     p_list.add_argument('--status', default='open', choices=['open', 'close', 'all'])
+    p_list.add_argument('--query', default=None)
+    p_list.add_argument('--symbol', default=None)
+    p_list.add_argument('--option-type', choices=['put', 'call'], default=None)
+    p_list.add_argument('--side', choices=['short', 'long', 'buy', 'sell'], default=None)
+    p_list.add_argument('--strike', type=float, default=None)
+    p_list.add_argument('--exp', default=None)
+    p_list.add_argument('--expiration-month', default=None)
+    p_list.add_argument('--expiration-start', default=None)
+    p_list.add_argument('--expiration-end', default=None)
     p_list.add_argument('--format', default='text', choices=['text', 'json'])
     p_list.add_argument('--limit', type=int, default=50)
     p_list.add_argument('--exp-within-days', type=int, default=None, help='only include rows expiring within N days from today')
@@ -411,15 +431,59 @@ def _register_basic_ledger_parsers(sub: Any) -> None:
 
     p_events = sub.add_parser('events', help='list canonical trade events')
     _add_runtime_root_arg(p_events)
+    p_events.add_argument('--paged', action='store_true', help='enable quality-gated cursor-paged envelope mode (limit 1..20)')
+    p_events.add_argument('--config-key', choices=['us', 'hk'], default=None)
+    p_events.add_argument('--config-path', '--config', dest='config_path', default=None)
     p_events.add_argument('--broker', default=None)
     p_events.add_argument('--account', default=None)
+    p_events.add_argument('--symbol', default=None)
+    p_events.add_argument('--option-type', choices=['put', 'call'], default=None)
+    p_events.add_argument('--strike', type=float, default=None)
+    p_events.add_argument('--exp', default=None)
+    p_events.add_argument('--position-effect', choices=['close'], default=None)
+    p_events.add_argument('--include-total', action='store_true')
+    p_events.add_argument('--cursor', default=None)
     p_events.add_argument('--format', default='text', choices=['text', 'json'])
-    p_events.add_argument('--limit', type=int, default=50)
+    p_events.add_argument('--limit', type=int, default=None)
 
     p_history = sub.add_parser('history', help='show related trade events for a position lot')
     _add_runtime_root_arg(p_history)
+    p_history.add_argument('--config-key', choices=['us', 'hk'], default=None)
+    p_history.add_argument('--config-path', '--config', dest='config_path', default=None)
+    p_history.add_argument('--account', default=None)
     p_history.add_argument('--record-id', required=True)
     p_history.add_argument('--format', default='text', choices=['text', 'json'])
+
+    p_assigned_stock = sub.add_parser('assigned-stock', help='list assigned stock lots with quality admission')
+    _add_runtime_root_arg(p_assigned_stock)
+    p_assigned_stock.add_argument('--config-key', choices=['us', 'hk'], default=None)
+    p_assigned_stock.add_argument('--config-path', '--config', dest='config_path', default=None)
+    p_assigned_stock.add_argument('--broker', default=None)
+    p_assigned_stock.add_argument('--account', default=None)
+    p_assigned_stock.add_argument('--symbol', default=None)
+    p_assigned_stock.add_argument('--stock-lot-id', default=None)
+    p_assigned_stock.add_argument('--assignment-year', type=int, default=None)
+    p_assigned_stock.add_argument('--assignment-month', default=None)
+    p_assigned_stock.add_argument('--assignment-start-date', default=None)
+    p_assigned_stock.add_argument('--assignment-end-date', default=None)
+    p_assigned_stock.add_argument('--refresh-quotes', action='store_true')
+    p_assigned_stock.add_argument('--opend-host', default=None)
+    p_assigned_stock.add_argument('--opend-port', type=int, default=None)
+    p_assigned_stock.add_argument('--as-of-ms', type=int, default=None)
+    p_assigned_stock.add_argument('--format', default='json', choices=['text', 'json'])
+
+    p_attribution = sub.add_parser('attribution', help='read trade attribution status and optional confirmation snapshot')
+    _add_runtime_root_arg(p_attribution)
+    p_attribution.add_argument('--account', required=True)
+    p_attribution.add_argument('--config-key', choices=['us', 'hk'], default=None)
+    p_attribution.add_argument('--config-path', '--config', dest='config_path', default=None)
+    p_attribution.add_argument('--prepare-confirmation', action='store_true')
+    p_attribution.add_argument('--execution-key', default=None)
+    p_attribution.add_argument('--symbol', default=None)
+    p_attribution.add_argument('--status', default=None)
+    p_attribution.add_argument('--cursor', default=None)
+    p_attribution.add_argument('--limit', type=int, default=None)
+    p_attribution.add_argument('--format', default='json', choices=['text', 'json'])
 
 
 def _register_projection_parsers(sub: Any) -> None:
@@ -523,6 +587,8 @@ def _register_projection_parsers(sub: Any) -> None:
 
     p_inspect = sub.add_parser('inspect', help='inspect projected lot state and related trade events')
     _add_runtime_root_arg(p_inspect)
+    p_inspect.add_argument('--config-key', choices=['us', 'hk'], default=None)
+    p_inspect.add_argument('--config-path', '--config', dest='config_path', default=None)
     p_inspect.add_argument('--record-id', default=None)
     p_inspect.add_argument('--account', default=None)
     p_inspect.add_argument('--symbol', default=None)
@@ -861,7 +927,26 @@ def main(argv: list[str] | None = None) -> int:
     _register_combo_parsers(sub)
     _register_auto_close_parser(sub)
 
-    args = ap.parse_args(argv)
+    attach_global_flags_to_parser(ap)
+    json_flag = is_json_mode() or bool(argv and "--json" in argv)
+    if json_flag:
+        with capture_argparse_stderr() as err_buf:
+            try:
+                args = ap.parse_args(argv)
+            except SystemExit as exc:
+                code = exc.code if isinstance(exc.code, int) else 2
+                if code == 0:
+                    return 0
+                return emit_error_json(
+                    AgentToolError(code="INPUT_ERROR", message=err_buf.getvalue().strip() or "invalid option-positions arguments"),
+                    tool_name="option-positions",
+                    exit_code=2,
+                )
+        args = apply_json_mode_to_namespace(args)
+        if hasattr(args, "format"):
+            args.format = "json"
+    else:
+        args = apply_json_mode_to_namespace(ap.parse_args(argv))
 
     base = Path(__file__).resolve().parents[3]
     if args.cmd == 'store':
@@ -871,10 +956,236 @@ def main(argv: list[str] | None = None) -> int:
             runtime_root=getattr(args, "runtime_root", None),
             config_path=config_path,
         )
-        if args.format == "json":
-            print(json.dumps(payload, ensure_ascii=False, indent=2))
-        else:
-            _print_store_inspect_text(payload)
+        if args.format == "json" or json_flag:
+            return emit_json(payload)
+        _print_store_inspect_text(payload)
+        return 0
+
+    if args.cmd == 'assigned-stock':
+        from src.application.agent_tools.positions import _option_positions_read_tool
+
+        payload: dict[str, Any] = {"action": "assigned-stock"}
+        for key in (
+            "config_key",
+            "config_path",
+            "data_config",
+            "broker",
+            "account",
+            "symbol",
+            "stock_lot_id",
+            "assignment_year",
+            "assignment_month",
+            "assignment_start_date",
+            "assignment_end_date",
+            "opend_host",
+            "opend_port",
+            "as_of_ms",
+        ):
+            val = getattr(args, key, None)
+            if val is not None:
+                payload[key] = val
+        if getattr(args, "refresh_quotes", False):
+            payload["refresh_quotes"] = True
+        try:
+            data, warnings, meta = _option_positions_read_tool(payload)
+        except AgentToolError as err:
+            if json_flag or args.format == "json":
+                return emit_error_json(err, tool_name="option-positions.assigned-stock", exit_code=2)
+            raise SystemExit(f"{err.code}: {err.message}") from err
+        envelope = build_response(tool_name="option-positions.assigned-stock", ok=True, data=data, warnings=warnings, meta=meta)
+        if args.format == "json" or json_flag:
+            return emit_json(envelope)
+        print(json.dumps(data, ensure_ascii=False, indent=2))
+        return 0
+
+    if args.cmd == 'attribution':
+        from src.application.trades.attribution import trade_attribution_read
+
+        payload = {"account": args.account}
+        for key in ("config_key", "config_path", "execution_key", "symbol", "status", "cursor", "limit"):
+            val = getattr(args, key, None)
+            if val is not None:
+                payload[key] = val
+        if getattr(args, "prepare_confirmation", False):
+            payload["prepare_confirmation"] = True
+        try:
+            data, warnings, meta = trade_attribution_read(payload)
+        except AgentToolError as err:
+            if json_flag or args.format == "json":
+                return emit_error_json(err, tool_name="option-positions.attribution", exit_code=2)
+            raise SystemExit(f"{err.code}: {err.message}") from err
+        envelope = build_response(tool_name="option-positions.attribution", ok=True, data=data, warnings=warnings, meta=meta)
+        if args.format == "json" or json_flag:
+            return emit_json(envelope)
+        print(json.dumps(data, ensure_ascii=False, indent=2))
+        return 0
+
+    if args.cmd == 'events' and getattr(args, 'paged', False):
+        from src.application.agent_tools.positions import _option_positions_read_tool
+
+        payload = {"action": "events"}
+        for key in (
+            "config_key",
+            "config_path",
+            "data_config",
+            "broker",
+            "account",
+            "symbol",
+            "option_type",
+            "strike",
+            "exp",
+            "position_effect",
+            "cursor",
+        ):
+            val = getattr(args, key, None)
+            if val is not None:
+                payload[key] = val
+        if getattr(args, "include_total", False):
+            payload["include_total"] = True
+        if args.limit is not None:
+            payload["limit"] = int(args.limit)
+        try:
+            data, warnings, meta = _option_positions_read_tool(payload)
+        except AgentToolError as err:
+            if json_flag or args.format == "json":
+                return emit_error_json(err, tool_name="option-positions.events", exit_code=2)
+            raise SystemExit(f"{err.code}: {err.message}") from err
+        envelope = build_response(tool_name="option-positions.events", ok=True, data=data, warnings=warnings, meta=meta)
+        if args.format == "json" or json_flag:
+            return emit_json(envelope)
+        print(json.dumps(data, ensure_ascii=False, indent=2))
+        return 0
+
+    if args.cmd == 'events' and not getattr(args, 'paged', False):
+        paged_only = [
+            flag
+            for flag, present in (
+                ("--config-key", getattr(args, "config_key", None) is not None),
+                ("--config-path/--config", getattr(args, "config_path", None) is not None),
+                ("--symbol", getattr(args, "symbol", None) is not None),
+                ("--option-type", getattr(args, "option_type", None) is not None),
+                ("--strike", getattr(args, "strike", None) is not None),
+                ("--exp", getattr(args, "exp", None) is not None),
+                ("--cursor", getattr(args, "cursor", None) is not None),
+                ("--include-total", bool(getattr(args, "include_total", False))),
+                ("--position-effect", getattr(args, "position_effect", None) is not None),
+            )
+            if present
+        ]
+        if paged_only:
+            err = AgentToolError(
+                code="INPUT_ERROR",
+                message=f"events requires --paged when using: {', '.join(paged_only)}",
+                hint="Add --paged to enter config-scoped cursor-paged envelope mode.",
+            )
+            if json_flag or args.format == "json":
+                return emit_error_json(err, tool_name="option-positions.events", exit_code=2)
+            raise SystemExit(f"{err.code}: {err.message}")
+
+    if args.cmd == 'history' and any(getattr(args, key, None) is not None for key in ("config_key", "config_path")):
+        from src.application.agent_tools.positions import _option_positions_read_tool
+
+        payload = {"action": "history", "record_id": args.record_id}
+        for key in ("config_key", "config_path", "data_config", "account"):
+            val = getattr(args, key, None)
+            if val is not None:
+                payload[key] = val
+        try:
+            data, warnings, meta = _option_positions_read_tool(payload)
+        except AgentToolError as err:
+            if json_flag or args.format == "json":
+                return emit_error_json(err, tool_name="option-positions.history", exit_code=2)
+            raise SystemExit(f"{err.code}: {err.message}") from err
+        envelope = build_response(tool_name="option-positions.history", ok=True, data=data, warnings=warnings, meta=meta)
+        if args.format == "json" or json_flag:
+            return emit_json(envelope)
+        print(json.dumps(data, ensure_ascii=False, indent=2))
+        return 0
+
+    if args.cmd == 'inspect' and any(getattr(args, key, None) is not None for key in ("config_key", "config_path")):
+        from src.application.agent_tools.positions import _option_positions_read_tool
+
+        payload = {"action": "inspect"}
+        for key in ("config_key", "config_path", "data_config", "record_id", "account", "symbol", "option_type", "strike", "exp"):
+            val = getattr(args, key, None)
+            if val is not None:
+                payload[key] = val
+        try:
+            data, warnings, meta = _option_positions_read_tool(payload)
+        except AgentToolError as err:
+            if json_flag or args.format == "json":
+                return emit_error_json(err, tool_name="option-positions.inspect", exit_code=2)
+            raise SystemExit(f"{err.code}: {err.message}") from err
+        envelope = build_response(tool_name="option-positions.inspect", ok=True, data=data, warnings=warnings, meta=meta)
+        return emit_json(envelope)
+
+    if args.cmd == 'list' and any(
+        getattr(args, key, None) is not None
+        for key in (
+            "config_key",
+            "config_path",
+            "query",
+            "symbol",
+            "option_type",
+            "side",
+            "strike",
+            "exp",
+            "expiration_month",
+            "expiration_start",
+            "expiration_end",
+        )
+    ):
+        from src.application.agent_tools.positions import _option_positions_read_tool
+
+        payload: dict[str, Any] = {"action": "list", "status": args.status, "limit": args.limit}
+        raw_query = getattr(args, "query", None)
+        if raw_query is not None:
+            try:
+                parsed_query = json.loads(str(raw_query))
+            except json.JSONDecodeError as exc:
+                err = AgentToolError(code="INPUT_ERROR", message=f"--query must be a valid JSON object: {exc}")
+                if json_flag or args.format == "json":
+                    return emit_error_json(err, tool_name="option-positions.list", exit_code=2)
+                raise SystemExit(f"{err.code}: {err.message}") from exc
+            if not isinstance(parsed_query, dict):
+                err = AgentToolError(code="INPUT_ERROR", message="--query must be a JSON object")
+                if json_flag or args.format == "json":
+                    return emit_error_json(err, tool_name="option-positions.list", exit_code=2)
+                raise SystemExit(f"{err.code}: {err.message}")
+            payload["query"] = parsed_query
+        for key in (
+            "config_key",
+            "config_path",
+            "data_config",
+            "broker",
+            "account",
+            "symbol",
+            "option_type",
+            "side",
+            "strike",
+            "expiration_month",
+        ):
+            val = getattr(args, key, None)
+            if val is not None:
+                payload[key] = val
+        if getattr(args, "exp", None) is not None:
+            payload["expiration_exact"] = args.exp
+        if getattr(args, "expiration_start", None) is not None:
+            payload["expiration_after"] = args.expiration_start
+        if getattr(args, "expiration_end", None) is not None:
+            payload["expiration_before"] = args.expiration_end
+        if getattr(args, "exp_within_days", None) is not None:
+            payload["expiration_within_days"] = int(args.exp_within_days)
+        try:
+            data, warnings, meta = _option_positions_read_tool(payload)
+        except AgentToolError as err:
+            if json_flag or args.format == "json":
+                return emit_error_json(err, tool_name="option-positions.list", exit_code=2)
+            raise SystemExit(f"{err.code}: {err.message}") from err
+        envelope = build_response(tool_name="option-positions.list", ok=True, data=data, warnings=warnings, meta=meta)
+        if args.format == "json" or json_flag:
+            return emit_json(envelope)
+        print(json.dumps(data, ensure_ascii=False, indent=2))
         return 0
 
     if args.cmd == 'auto-close-expired':
@@ -1181,9 +1492,8 @@ def main(argv: list[str] | None = None) -> int:
             limit=args.limit,
             expiration_within_days=args.exp_within_days,
         )
-        if args.format == 'json':
-            print(json.dumps(rows, ensure_ascii=False, indent=2))
-            return 0
+        if args.format == 'json' or json_flag:
+            return emit_json(rows)
 
         if not rows:
             print('(no records)')
@@ -1233,8 +1543,7 @@ def main(argv: list[str] | None = None) -> int:
             rollback_hint="void the created open trade event with option-positions void-event --confirm",
         )
         if _json_or_text_format(args) == "json":
-            print(json.dumps(payload, ensure_ascii=False, indent=2, default=str))
-            return 0
+            return emit_json(payload)
 
         fields = out["fields"]
         if dry_run:
@@ -1282,8 +1591,7 @@ def main(argv: list[str] | None = None) -> int:
             rollback_hint="void the created close trade event with option-positions void-event --confirm",
         )
         if _json_or_text_format(args) == "json":
-            print(json.dumps(payload, ensure_ascii=False, indent=2, default=str))
-            return 0
+            return emit_json(payload)
         if match.get("rule") == "strict_contract_unique":
             print(f"[MATCH] rule={match.get('rule')} record_id={match.get('record_id')}")
         patch = out["patch"]
@@ -1332,8 +1640,7 @@ def main(argv: list[str] | None = None) -> int:
             rollback_hint="void the created assignment trade event(s) with option-positions void-event --confirm",
         )
         if _json_or_text_format(args) == "json":
-            print(json.dumps(payload, ensure_ascii=False, indent=2, default=str))
-            return 0
+            return emit_json(payload)
         if dry_run:
             print("[DRY_RUN] assignment target:")
             print(json.dumps(out.get("close_target_resolution") or {}, ensure_ascii=False, indent=2))
@@ -1379,8 +1686,7 @@ def main(argv: list[str] | None = None) -> int:
             rollback_hint="void the created exercise trade event(s) with option-positions void-event --confirm",
         )
         if _json_or_text_format(args) == "json":
-            print(json.dumps(payload, ensure_ascii=False, indent=2, default=str))
-            return 0
+            return emit_json(payload)
         if dry_run:
             print("[DRY_RUN] exercise target:")
             print(json.dumps(out.get("close_target_resolution") or {}, ensure_ascii=False, indent=2))
@@ -1422,8 +1728,7 @@ def main(argv: list[str] | None = None) -> int:
             rollback_hint="record a future assigned stock repair/void event; do not edit assigned_stock_lots directly",
         )
         if _json_or_text_format(args) == "json":
-            print(json.dumps(payload, ensure_ascii=False, indent=2, default=str))
-            return 0
+            return emit_json(payload)
         if dry_run:
             print("[DRY_RUN] assigned stock sale:")
             print(json.dumps(out.get("sale_event") or {}, ensure_ascii=False, indent=2))
@@ -1467,11 +1772,10 @@ def main(argv: list[str] | None = None) -> int:
                     'currency': event.get('currency'),
                 })
             )
-            if len(rows) >= max(args.limit, 1):
+            if len(rows) >= max(args.limit if args.limit is not None else 50, 1):
                 break
-        if args.format == 'json':
-            print(json.dumps(rows, ensure_ascii=False, indent=2))
-            return 0
+        if args.format == 'json' or json_flag:
+            return emit_json(rows)
         if not rows:
             print('(no events)')
             return 0
@@ -1490,9 +1794,20 @@ def main(argv: list[str] | None = None) -> int:
             history = build_lot_event_history(repo, base=state_base, lot_id=args.record_id)
         except ValueError as e:
             raise SystemExit(str(e))
-        if args.format == 'json':
-            print(json.dumps(history, ensure_ascii=False, indent=2))
-            return 0
+        requested_account = str(getattr(args, "account", None) or "").strip().lower()
+        if requested_account and any(
+            str(row.get("account") or "").strip().lower() != requested_account
+            for row in history
+        ):
+            err = AgentToolError(
+                code="PERMISSION_DENIED",
+                message="Lot history is outside the requested account scope",
+            )
+            if args.format == 'json' or json_flag:
+                return emit_error_json(err, tool_name="option-positions.history", exit_code=2)
+            raise SystemExit(f"{err.code}: {err.message}")
+        if args.format == 'json' or json_flag:
+            return emit_json(history)
         if not history:
             print('(no related events)')
             return 0
@@ -1532,9 +1847,8 @@ def main(argv: list[str] | None = None) -> int:
             write_applied=should_apply,
             rollback_hint="rerun option-positions rebuild from canonical trade_events",
         )
-        if args.format == 'json':
-            print(json.dumps(result, ensure_ascii=False, indent=2))
-            return 0
+        if args.format == 'json' or json_flag:
+            return emit_json(result)
         prefix = "[DONE]" if should_apply else "[DRY_RUN]"
         verb = "rebuilt" if should_apply else "would rebuild"
         print(
@@ -1552,6 +1866,12 @@ def main(argv: list[str] | None = None) -> int:
             value is not None and str(value).strip()
             for value in (args.record_id, args.account, args.symbol, args.option_type, args.exp)
         ) and args.strike is None:
+            if json_flag:
+                return emit_error_json(
+                    AgentToolError(code="INPUT_ERROR", message="inspect requires at least one selector"),
+                    tool_name="option-positions.inspect",
+                    exit_code=2,
+                )
             raise SystemExit("inspect requires at least one selector")
         payload = inspect_projection_state(
             repo,
@@ -1564,8 +1884,7 @@ def main(argv: list[str] | None = None) -> int:
             expiration_ymd=((args.exp or '').strip() or None),
         )
         payload["ledger_store"] = ledger_store
-        print(json.dumps(payload, ensure_ascii=False, indent=2))
-        return 0
+        return emit_json(payload)
 
     if args.cmd == 'lifecycle':
         if args.lifecycle_cmd == 'list':
@@ -1580,9 +1899,8 @@ def main(argv: list[str] | None = None) -> int:
                     case_id = str(row.get("case_id") or "").strip()
                     row["evidence"] = list_trade_lifecycle_evidence(repo, case_id=case_id) if case_id else []
             payload = {"cases": rows, "count": len(rows), "ledger_store": ledger_store}
-            if args.format == 'json':
-                print(json.dumps(payload, ensure_ascii=False, indent=2, default=str))
-                return 0
+            if args.format == 'json' or json_flag:
+                return emit_json(payload)
             if not rows:
                 print("(no lifecycle cases)")
                 return 0
@@ -1603,9 +1921,8 @@ def main(argv: list[str] | None = None) -> int:
             row = dict(rows[0])
             row["evidence"] = list_trade_lifecycle_evidence(repo, case_id=case_id)
             payload = {"case": row, "ledger_store": ledger_store}
-            if args.format == 'json':
-                print(json.dumps(payload, ensure_ascii=False, indent=2, default=str))
-                return 0
+            if args.format == 'json' or json_flag:
+                return emit_json(payload)
             print("# trade_lifecycle_case")
             print(
                 f"{row.get('case_id')} | {row.get('account')} | {row.get('symbol')} | "
@@ -2395,9 +2712,9 @@ def main(argv: list[str] | None = None) -> int:
         else:
             report["lot_parity_probe"] = lot_parity_probe_summary(probe)
         probe_red = not report.get("lot_parity_probe", {}).get("green", True)
-        if args.format == 'json':
+        if args.format == 'json' or json_flag:
             # Printed before the non-zero exit so the report still reaches stdout.
-            print(json.dumps(report, ensure_ascii=False, indent=2))
+            emit_json(report)
             if probe_error is not None:
                 return 2
             return 1 if not report.get("ok") or probe_red else 0
@@ -2473,8 +2790,7 @@ def main(argv: list[str] | None = None) -> int:
             rollback_hint="void-event appends an immutable correction; restore from backup if this was accidental",
         )
         if _json_or_text_format(args) == "json":
-            print(json.dumps(result, ensure_ascii=False, indent=2))
-            return 0
+            return emit_json(result)
         if not should_apply:
             print(f"[DRY_RUN] would void event_id={args.event_id} reason={args.void_reason}")
             return 0
@@ -2513,8 +2829,7 @@ def main(argv: list[str] | None = None) -> int:
             rollback_hint="void the created adjust trade event with option-positions void-event --confirm",
         )
         if _json_or_text_format(args) == "json":
-            print(json.dumps(payload, ensure_ascii=False, indent=2, default=str))
-            return 0
+            return emit_json(payload)
         patch = out["patch"]
         if dry_run:
             print('[DRY_RUN] adjust fields:')
@@ -2537,7 +2852,7 @@ def main(argv: list[str] | None = None) -> int:
             "ledger_store": ledger_store,
         }
         if _json_or_text_format(args) == "json":
-            print(json.dumps(payload, ensure_ascii=False, indent=2, default=str))
+            emit_json(payload)
         else:
             for item in rows:
                 print(

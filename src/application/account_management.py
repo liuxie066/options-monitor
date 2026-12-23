@@ -26,6 +26,7 @@ def add_account(
     apply: bool = False,
     dry_run: bool | None = None,
     expected_source_sha256: str | None = None,
+    require_expected_source_sha256: bool = False,
 ) -> dict[str, Any]:
     write_apply = bool(apply) if dry_run is None else not bool(dry_run)
     return mutate_yaml_account_config(
@@ -47,6 +48,7 @@ def add_account(
         rebuild_runtime_root=rebuild_runtime_root,
         apply=write_apply,
         expected_source_sha256=expected_source_sha256,
+        require_expected_source_sha256=require_expected_source_sha256,
     )
 
 
@@ -67,6 +69,7 @@ def edit_account(
     apply: bool = False,
     dry_run: bool | None = None,
     expected_source_sha256: str | None = None,
+    require_expected_source_sha256: bool = False,
 ) -> dict[str, Any]:
     write_apply = bool(apply) if dry_run is None else not bool(dry_run)
     return mutate_yaml_account_config(
@@ -86,6 +89,7 @@ def edit_account(
         rebuild_runtime_root=rebuild_runtime_root,
         apply=write_apply,
         expected_source_sha256=expected_source_sha256,
+        require_expected_source_sha256=require_expected_source_sha256,
     )
 
 
@@ -98,6 +102,7 @@ def remove_account(
     apply: bool = False,
     dry_run: bool | None = None,
     expected_source_sha256: str | None = None,
+    require_expected_source_sha256: bool = False,
 ) -> dict[str, Any]:
     write_apply = bool(apply) if dry_run is None else not bool(dry_run)
     return mutate_yaml_account_config(
@@ -109,6 +114,7 @@ def remove_account(
         rebuild_runtime_root=rebuild_runtime_root,
         apply=write_apply,
         expected_source_sha256=expected_source_sha256,
+        require_expected_source_sha256=require_expected_source_sha256,
     )
 
 

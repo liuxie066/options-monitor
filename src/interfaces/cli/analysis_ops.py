@@ -14,6 +14,7 @@ from src.application.analysis.live_runtime import (
     run_weekly_analysis,
 )
 from src.application.runtime_paths import resolve_runtime_root
+from src.interfaces.cli.cli_runtime import emit_json, is_json_mode
 
 
 def add_analysis_commands(subparsers: argparse._SubParsersAction) -> None:
@@ -59,8 +60,8 @@ def handle_analysis_command(
         model_id=getattr(args, "model", None),
         save_artifacts=not bool(getattr(args, "no_save", False)),
     )
-    if getattr(args, "json", False):
-        sys.stdout.write(json.dumps(result, ensure_ascii=False, indent=2) + "\n")
+    if getattr(args, "json", False) or is_json_mode():
+        emit_json(result)
     else:
         sys.stdout.write(render_weekly_analysis_markdown(result))
     return 0 if result.get("ok", False) or result.get("status") == "skipped" else 2

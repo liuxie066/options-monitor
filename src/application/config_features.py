@@ -17,16 +17,31 @@ from src.application.write_contract import attach_write_contract
 def write_model_config_update(
     *, config_path: str | Path, before_doc: dict[str, Any], after_doc: dict[str, Any],
     apply: bool, action: str, payload: dict[str, Any], repo_root: Path | None = None,
+    runtime_root: str | Path | None = None,
     expected_source_sha256: str | None = None,
+    require_expected_source_sha256: bool = False,
 ) -> dict[str, Any]:
     """Publish model changes above the pure profile resolver used by generation."""
     path = Path(config_path).expanduser().resolve()
+    if apply and require_expected_source_sha256 and not str(expected_source_sha256 or "").strip():
+        raise AgentToolError(
+            code="CONFIRMATION_REQUIRED",
+            message=f"bot model {action} --apply requires --expected-source-sha256 from preview in --json mode",
+            details={"config_yaml_path": str(path)},
+            hint="Run without --apply to preview, then pass --apply --expected-source-sha256 <before_sha256>.",
+        )
     source_sha = config_source_sha256(path)
     if load_yaml_config_file(path) != before_doc:
         raise AgentToolError(code="STALE_PREVIEW", message="model authoring source changed before publication")
+    resolved_runtime_root = (
+        Path(runtime_root).expanduser().resolve()
+        if runtime_root is not None and str(runtime_root).strip()
+        else None
+    )
     transaction = publish_feature_document(
         repo_root=repo_root or Path(__file__).resolve().parents[2], config_path=path,
-        config_doc=after_doc, apply=apply, expected_source_sha256=expected_source_sha256 or source_sha,
+        config_doc=after_doc, runtime_root=resolved_runtime_root, apply=apply,
+        expected_source_sha256=expected_source_sha256 or source_sha,
     )
     return attach_write_contract(
         {"ok": True, "action": action, "config_yaml_path": str(path),

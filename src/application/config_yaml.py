@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import shlex
 from copy import deepcopy
 from datetime import datetime, timezone
@@ -996,6 +997,54 @@ def resolve_yaml_runtime_config(
     return cfg, meta
 
 
+def _check_expected_yaml_source_sha256(
+    *,
+    yaml_path: Path,
+    observed_sha256: str,
+    expected_source_sha256: str | None,
+    require_expected_source_sha256: bool,
+    dry_run: bool,
+    action_label: str,
+) -> None:
+    expected = str(expected_source_sha256 or "").strip()
+    if not dry_run and require_expected_source_sha256 and not expected:
+        raise AgentToolError(
+            code="CONFIRMATION_REQUIRED",
+            message=f"{action_label} requires --expected-source-sha256 from preview in --json mode",
+            details={"config_yaml_path": str(yaml_path)},
+            hint="Run with --dry-run --json first, then pass --expected-source-sha256 with the observed config_yaml_sha256.",
+        )
+    if expected and expected != observed_sha256:
+        raise AgentToolError(
+            code="STALE_PREVIEW",
+            message="config.yaml changed after preview; refusing to write a stale snapshot",
+            details={
+                "config_yaml_path": str(yaml_path),
+                "expected_source_sha256": expected,
+                "actual_source_sha256": observed_sha256,
+            },
+            hint="Re-run with --dry-run --json to read the current config_yaml_sha256 before writing.",
+        )
+
+
+def _ensure_snapshot_output_not_source(*, yaml_path: Path, output_path: Path, action_label: str) -> None:
+    resolved_src = yaml_path.resolve()
+    resolved_out = output_path.resolve()
+    same = resolved_out == resolved_src
+    if not same and resolved_src.exists() and resolved_out.exists():
+        try:
+            same = os.path.samefile(resolved_src, resolved_out)
+        except OSError:
+            same = False
+    if same:
+        raise AgentToolError(
+            code="INPUT_ERROR",
+            message=f"{action_label} output path must not overwrite the authoritative config.yaml source",
+            details={"config_yaml_path": str(resolved_src), "output_config_path": str(resolved_out)},
+            hint="Choose a separate generated JSON snapshot path (e.g. config.<market>.json or resolved/config.bot.json).",
+        )
+
+
 def build_yaml_runtime_config_file(
     *,
     repo_root: Path,
@@ -1005,6 +1054,8 @@ def build_yaml_runtime_config_file(
     output_config_path: str | Path | None = None,
     runtime_root: str | Path | None = None,
     dry_run: bool = False,
+    expected_source_sha256: str | None = None,
+    require_expected_source_sha256: bool = False,
 ) -> dict[str, Any]:
     normalized_market = _normalize_market(market)
     cfg, meta = resolve_yaml_runtime_config(
@@ -1012,6 +1063,15 @@ def build_yaml_runtime_config_file(
         market=normalized_market,
         config_path=config_path,
         system_config_path=system_config_path,
+    )
+    yaml_path = Path(meta["config_yaml_path"])
+    _check_expected_yaml_source_sha256(
+        yaml_path=yaml_path,
+        observed_sha256=str(meta["config_yaml_sha256"]),
+        expected_source_sha256=expected_source_sha256,
+        require_expected_source_sha256=require_expected_source_sha256,
+        dry_run=bool(dry_run),
+        action_label="config build",
     )
     output_path = _resolve_path(
         output_config_path,
@@ -1021,8 +1081,9 @@ def build_yaml_runtime_config_file(
             runtime_root=runtime_root,
         ),
     )
+    _ensure_snapshot_output_not_source(yaml_path=yaml_path, output_path=output_path, action_label="config build")
     cfg[GENERATED_KEY]["rebuild_command"] = _yaml_rebuild_command(
-        config_path=Path(meta["config_yaml_path"]),
+        config_path=yaml_path,
         market=normalized_market,
         system_path=Path(meta["system_config_path"]) if meta["system_config_ref"] != DEFAULT_CONFIG_REF else None,
         output_path=output_path,
@@ -1035,6 +1096,15 @@ def build_yaml_runtime_config_file(
     )
 
     if not dry_run:
+        if expected_source_sha256:
+            _check_expected_yaml_source_sha256(
+                yaml_path=yaml_path,
+                observed_sha256=_file_sha256(yaml_path),
+                expected_source_sha256=expected_source_sha256,
+                require_expected_source_sha256=require_expected_source_sha256,
+                dry_run=False,
+                action_label="config build",
+            )
         output_path.parent.mkdir(parents=True, exist_ok=True)
         write_json_atomic(output_path, cfg)
 
@@ -1193,16 +1263,28 @@ def build_yaml_bot_config_file(
     output_config_path: str | Path | None = None,
     runtime_root: str | Path | None = None,
     dry_run: bool = False,
+    expected_source_sha256: str | None = None,
+    require_expected_source_sha256: bool = False,
 ) -> dict[str, Any]:
     cfg, meta = resolve_yaml_bot_config(
         repo_root=repo_root,
         config_path=config_path,
         system_config_path=system_config_path,
     )
+    yaml_path = Path(meta["config_yaml_path"])
+    _check_expected_yaml_source_sha256(
+        yaml_path=yaml_path,
+        observed_sha256=str(meta["config_yaml_sha256"]),
+        expected_source_sha256=expected_source_sha256,
+        require_expected_source_sha256=require_expected_source_sha256,
+        dry_run=bool(dry_run),
+        action_label="config build-bot",
+    )
     output_path = _resolve_path(
         output_config_path,
         default=default_yaml_bot_config_path(repo_root=repo_root, runtime_root=runtime_root),
     )
+    _ensure_snapshot_output_not_source(yaml_path=yaml_path, output_path=output_path, action_label="config build-bot")
     rebuild_parts = [
         "./om",
         "config",
@@ -1210,7 +1292,7 @@ def build_yaml_bot_config_file(
         "--source",
         "yaml",
         "--config-yaml",
-        str(Path(meta["config_yaml_path"])),
+        str(yaml_path),
     ]
     if str(meta.get("system_config_ref") or "") != DEFAULT_CONFIG_REF:
         rebuild_parts.extend(["--system-config", str(Path(meta["system_config_path"]))])
@@ -1218,6 +1300,15 @@ def build_yaml_bot_config_file(
     cfg[GENERATED_KEY]["rebuild_command"] = " ".join(shlex.quote(part) for part in rebuild_parts)
 
     if not dry_run:
+        if expected_source_sha256:
+            _check_expected_yaml_source_sha256(
+                yaml_path=yaml_path,
+                observed_sha256=_file_sha256(yaml_path),
+                expected_source_sha256=expected_source_sha256,
+                require_expected_source_sha256=require_expected_source_sha256,
+                dry_run=False,
+                action_label="config build-bot",
+            )
         output_path.parent.mkdir(parents=True, exist_ok=True)
         write_json_atomic(output_path, cfg)
 

@@ -38,6 +38,17 @@ from src.application.wheel.workflows import (
     create_wheel_intent,
     reject_wheel_linkage,
 )
+from src.interfaces.cli.cli_runtime import (
+    apply_json_mode_to_namespace,
+    attach_global_flags_to_parser,
+    capture_argparse_stderr,
+    emit_error_json,
+    emit_json,
+    ensure_write_contract_fields,
+    explicit_runtime_root,
+    is_json_mode,
+    json_already_emitted,
+)
 from src.interfaces.cli.ledger_write_safety import (
     add_write_flags,
     guard_ledger_write,
@@ -206,7 +217,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         if action == "reject":
             command.add_argument("--reason", required=True)
         _add_common(command)
-    return parser.parse_args(argv)
+    attach_global_flags_to_parser(parser)
+    return apply_json_mode_to_namespace(parser.parse_args(argv))
 
 
 def _open_runtime(args: argparse.Namespace, *, apply_changes: bool) -> tuple[Path, dict[str, Any], Any]:
@@ -237,7 +249,7 @@ def _open_runtime(args: argparse.Namespace, *, apply_changes: bool) -> tuple[Pat
         cfg=cfg,
         data_config=data_config,
         config_path=config_path,
-        runtime_root=args.runtime_root,
+        runtime_root=_effective_wheel_runtime_root(args),
     )
     return config_path, cfg, repo
 
@@ -331,6 +343,65 @@ def _cash_capacity(
     )
 
 
+def _effective_wheel_runtime_root(args: argparse.Namespace) -> str | None:
+    return getattr(args, "runtime_root", None) or explicit_runtime_root()
+
+
+def _wheel_json_write_contract(command: str, result: dict[str, Any]) -> dict[str, Any]:
+    if not is_json_mode() or not isinstance(result, dict):
+        return result
+    if command == "end":
+        return ensure_write_contract_fields(
+            result,
+            before_summary={
+                "stock_lot_id": result.get("stock_lot_id"),
+                "lifecycle_status": result.get("lifecycle_status_before"),
+            },
+            after_summary={
+                "lifecycle_status": result.get("lifecycle_status_after"),
+                "idempotent": result.get("idempotent"),
+            },
+        )
+    if command == "branch":
+        return ensure_write_contract_fields(
+            result,
+            before_summary={
+                "wheel_branch_id": result.get("wheel_branch_id"),
+                "expected_batch_generation_hash": result.get("expected_batch_generation_hash"),
+            },
+            after_summary={
+                "decision": result.get("decision"),
+                "status": result.get("status"),
+                "lifecycle_status_after": result.get("lifecycle_status_after"),
+            },
+        )
+    if command == "intent":
+        return ensure_write_contract_fields(
+            result,
+            before_summary={
+                "stock_lot_id": result.get("stock_lot_id"),
+                "intent_id": result.get("intent_id"),
+            },
+            after_summary={
+                "status": result.get("status"),
+                "event_id": result.get("event_id"),
+            },
+        )
+    if command == "linkage":
+        return ensure_write_contract_fields(
+            result,
+            before_summary={
+                "stock_lot_id": result.get("stock_lot_id"),
+                "option_lot_id": result.get("option_lot_id"),
+            },
+            after_summary={
+                "status": result.get("status"),
+                "event_id": result.get("event_id"),
+            },
+        )
+    return result
+
+
 def execute(args: argparse.Namespace) -> dict[str, Any]:
     if args.wheel_command == "recover":
         apply_changes = _write_requested(args)
@@ -389,10 +460,15 @@ def execute(args: argparse.Namespace) -> dict[str, Any]:
                 apply_changes=apply_changes,
             )
         if apply_changes and not str(args.expected_source_sha256 or "").strip():
+            if is_json_mode():
+                raise AgentToolError(
+                    code="CONFIRMATION_REQUIRED",
+                    message="Wheel activation apply requires --expected-source-sha256 from preview",
+                )
             raise SystemExit(
                 "Wheel activation apply requires --expected-source-sha256 from preview"
             )
-        return wheel_application.change_wheel_activation(
+        result = wheel_application.change_wheel_activation(
             repo_root=Path(__file__).resolve().parents[3],
             action=args.activation_action,
             market=args.market,
@@ -400,7 +476,7 @@ def execute(args: argparse.Namespace) -> dict[str, Any]:
             config_path=args.config_path,
             config_key=args.market,
             data_config=args.data_config,
-            runtime_root=args.runtime_root,
+            runtime_root=_effective_wheel_runtime_root(args),
             expected_current_generation=getattr(
                 args, "expected_current_generation", None
             ),
@@ -409,6 +485,23 @@ def execute(args: argparse.Namespace) -> dict[str, Any]:
             expected_source_sha256=getattr(args, "expected_source_sha256", None),
             apply_changes=apply_changes,
         )
+        if is_json_mode() and isinstance(result, dict):
+            src_sha = (result.get("source_revision") or {}).get("before_sha256") or result.get("expected_source_sha256")
+            result = ensure_write_contract_fields(
+                result,
+                before_summary={
+                    "account": args.account,
+                    "market": args.market,
+                    "current_generation": result.get("expected_current_generation"),
+                    "source_sha256": src_sha,
+                },
+                after_summary={
+                    "action": args.activation_action,
+                    "status": result.get("status"),
+                    "source_sha256": (result.get("source_revision") or {}).get("after_sha256"),
+                },
+            )
+        return result
 
     apply_changes = _write_requested(args)
     config_path, cfg, repo = _open_runtime(args, apply_changes=apply_changes)
@@ -450,10 +543,10 @@ def execute(args: argparse.Namespace) -> dict[str, Any]:
                 account_configured=resolved["account_configured"],
                 policy_sha256=resolved.get("policy_sha256"),
             )
-        return wheel_application.decide_wheel_branch(repo, **branch_args)
+        return _wheel_json_write_contract("branch", wheel_application.decide_wheel_branch(repo, **branch_args))
 
     if args.wheel_command == "end":
-        return end_wheel_lifecycle(
+        return _wheel_json_write_contract("end", end_wheel_lifecycle(
             repo,
             account=args.account,
             lot_id=args.stock_lot_id,
@@ -463,7 +556,7 @@ def execute(args: argparse.Namespace) -> dict[str, Any]:
             market=market,
             apply_changes=apply_changes,
             as_of_ms=instant,
-        )
+        ))
     if args.stock_lot_id and args.direction != "call":
         raise ValueError("stock_lot_id is a legacy Call-only alias")
     model = build_wheel_read_model(
@@ -491,7 +584,7 @@ def execute(args: argparse.Namespace) -> dict[str, Any]:
         "as_of_ms": instant,
     }
     if args.wheel_command == "intent" and args.intent_action == "cancel":
-        return cancel_wheel_intent(
+        return _wheel_json_write_contract("intent", cancel_wheel_intent(
             repo,
             **common,
             intent_id=args.intent_id,
@@ -501,7 +594,7 @@ def execute(args: argparse.Namespace) -> dict[str, Any]:
                 _cash_capacity(
                     repo,
                     cfg,
-                    runtime_root=Path(args.runtime_root or config_path.parent).resolve(),
+                    runtime_root=Path(_effective_wheel_runtime_root(args) or config_path.parent).resolve(),
                     account=args.account,
                     branch=branch,
                     as_of_ms=instant,
@@ -509,10 +602,10 @@ def execute(args: argparse.Namespace) -> dict[str, Any]:
                 if args.direction == "put"
                 else None
             ),
-        )
+        ))
     if args.wheel_command == "intent":
         snapshot = load_wheel_candidate_snapshot(
-            base=Path(args.runtime_root or config_path.parent).resolve(),
+            base=Path(_effective_wheel_runtime_root(args) or config_path.parent).resolve(),
             run_id=args.run_id,
             account=args.account,
         )
@@ -520,7 +613,7 @@ def execute(args: argparse.Namespace) -> dict[str, Any]:
             _coverage(
                 repo,
                 cfg,
-                runtime_root=Path(args.runtime_root or config_path.parent).resolve(),
+                runtime_root=Path(_effective_wheel_runtime_root(args) or config_path.parent).resolve(),
                 account=args.account,
                 batch=branch,
                 as_of_ms=instant,
@@ -528,7 +621,7 @@ def execute(args: argparse.Namespace) -> dict[str, Any]:
             )
             if args.direction == "call"
             else load_wheel_candidate_cash_fact(
-                base=Path(args.runtime_root or config_path.parent).resolve(), snapshot=snapshot,
+                base=Path(_effective_wheel_runtime_root(args) or config_path.parent).resolve(), snapshot=snapshot,
             )
         )
         resolved = resolve_wheel_config(
@@ -536,12 +629,12 @@ def execute(args: argparse.Namespace) -> dict[str, Any]:
             args.account,
             market=market,
         )
-        return create_wheel_intent(
+        return _wheel_json_write_contract("intent", create_wheel_intent(
             repo,
             **common,
             candidate_snapshot=snapshot,
             current_strategy_policy_sha256=current_wheel_candidate_policy_hash(
-                base=Path(args.runtime_root or config_path.parent).resolve(), run_id=args.run_id, account=args.account,
+                base=Path(_effective_wheel_runtime_root(args) or config_path.parent).resolve(), run_id=args.run_id, account=args.account,
                 config_path=config_path, config=cfg, snapshot=snapshot,
             ),
             final_candidate_id=args.final_candidate_id,
@@ -554,29 +647,29 @@ def execute(args: argparse.Namespace) -> dict[str, Any]:
             account_configured=resolved["account_configured"],
             activation_descriptor=resolved.get("activation_descriptor"),
             policy_sha256=str(resolved.get("policy_sha256") or ""),
-        )
+        ))
     if args.linkage_action == "confirm":
-        return confirm_wheel_linkage(
+        return _wheel_json_write_contract("linkage", confirm_wheel_linkage(
             repo,
             **{key: value for key, value in common.items() if key not in {"market", "as_of_ms"}},
             option_lot_id=args.option_record_id,
             linkage_candidate_id=args.linkage_candidate_id,
             expected_input_hash=args.expected_input_hash,
             config=cfg, runtime_root=repo.ledger_store.runtime_root,
-        )
-    return reject_wheel_linkage(
+        ))
+    return _wheel_json_write_contract("linkage", reject_wheel_linkage(
         repo,
         **common,
         option_lot_id=args.option_record_id,
         linkage_candidate_id=args.linkage_candidate_id,
         expected_input_hash=args.expected_input_hash,
         reason=args.reason,
-    )
+    ))
 
 
 def _print_result(result: dict[str, Any], *, output_format: str) -> None:
-    if output_format == "json":
-        print(json.dumps(result, ensure_ascii=False, indent=2))
+    if output_format == "json" or is_json_mode():
+        emit_json(result)
         return
     for key, value in result.items():
         rendered = json.dumps(value, ensure_ascii=False) if isinstance(value, (dict, list)) else value
@@ -584,7 +677,23 @@ def _print_result(result: dict[str, Any], *, output_format: str) -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = parse_args(argv)
+    json_flag = is_json_mode() or bool(argv and "--json" in argv)
+    if json_flag:
+        with capture_argparse_stderr() as err_buf:
+            try:
+                args = parse_args(argv)
+            except SystemExit as exc:
+                code = exc.code if isinstance(exc.code, int) else 2
+                if code == 0:
+                    return 0
+                return emit_error_json(
+                    AgentToolError(code="INPUT_ERROR", message=err_buf.getvalue().strip() or "invalid wheel arguments"),
+                    tool_name="wheel",
+                    exit_code=2,
+                )
+        args.format = "json"
+    else:
+        args = parse_args(argv)
     try:
         result = execute(args)
     except (AgentToolError, ValueError) as exc:
@@ -602,6 +711,17 @@ def main(argv: list[str] | None = None) -> int:
             output_format=args.format,
         )
         return 2
+    except SystemExit as exc:
+        if json_flag and exc.code not in (None, 0):
+            if json_already_emitted():
+                return int(exc.code) if isinstance(exc.code, int) else 2
+            message = str(exc.code) if isinstance(exc.code, str) else "wheel command rejected"
+            return emit_error_json(
+                AgentToolError(code="CONFIRMATION_REQUIRED" if "requires" in message else "INPUT_ERROR", message=message),
+                tool_name="wheel",
+                exit_code=2,
+            )
+        raise
     _print_result(result, output_format=args.format)
     return 0
 

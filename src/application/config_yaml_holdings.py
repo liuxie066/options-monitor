@@ -153,10 +153,15 @@ def set_yaml_holdings_inclusion(
             raise AgentToolError(code="INPUT_ERROR", message=str(exc)) from exc
     source = resolve_config_path(config_path, default=default_yaml_config_path(repo_root=repo_root))
     before_sha = config_source_sha256(source)
-    if apply and (not confirm or expected_source_sha256 != before_sha):
+    if apply and (not confirm or not expected_source_sha256):
         raise AgentToolError(
             code="CONFIRMATION_REQUIRED",
             message="apply requires --confirm and the before_sha256 from a current preview",
+        )
+    if expected_source_sha256 is not None and expected_source_sha256 != before_sha:
+        raise AgentToolError(
+            code="STALE_PREVIEW",
+            message="authoring source changed after preview; rerun preview to obtain current before_sha256",
         )
     doc = deepcopy(load_yaml_config_file(source))
     current_enabled = holdings_included(doc)

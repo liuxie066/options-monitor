@@ -9,6 +9,8 @@ def run_scan(
     *,
     config_key: str | None = None,
     config_path: str | None = None,
+    data_config: str | None = None,
+    output_dir: str | None = None,
     symbols: list[str] | None = None,
     top_n: int | None = None,
     no_context: bool = False,
@@ -18,6 +20,10 @@ def run_scan(
         payload["config_key"] = str(config_key)
     if config_path:
         payload["config_path"] = str(config_path)
+    if data_config:
+        payload["data_config"] = str(data_config)
+    if output_dir:
+        payload["output_dir"] = str(output_dir)
     if symbols:
         payload["symbols"] = list(symbols)
     if top_n is not None:

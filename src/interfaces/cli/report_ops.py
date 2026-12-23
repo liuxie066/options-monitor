@@ -20,6 +20,7 @@ from src.application.reports.registry import (
 from src.application.reports.runner import ReportRunContext, execute_report
 from src.application.reports.store import get_run, list_runs, read_run_artifact
 from src.application.runtime_paths import resolve_runtime_root
+from src.interfaces.cli.cli_runtime import emit_json, is_json_mode
 
 
 _RUN_STATUS_TEXT = {"succeeded": "成功", "failed": "失败", "running": "运行中"}
@@ -275,9 +276,8 @@ def _handle_show(args: argparse.Namespace, *, runtime_root: Path) -> int:
 
 def _handle_schedule(args: argparse.Namespace) -> int:
     payload = schedule_payload()
-    if args.format == "json":
-        sys.stdout.write(json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
-        return 0
+    if args.format == "json" or is_json_mode():
+        return emit_json(payload)
     lines = [
         f"报告调度描述（时区：{payload['timezone']}；{payload['weekday_convention']}）",
         "",
@@ -489,8 +489,7 @@ def _human_bytes(value: int) -> str:
 
 
 def _print(payload: dict[str, Any]) -> int:
-    sys.stdout.write(json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
-    return 0 if payload.get("ok", True) else 2
+    return emit_json(payload)
 
 
 __all__ = ["add_report_commands", "handle_report_command"]

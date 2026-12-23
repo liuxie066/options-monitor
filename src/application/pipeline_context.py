@@ -128,6 +128,7 @@ def load_portfolio_context(
     runtime_config: dict | None = None,
     portfolio_source: str | None = None,
     exchange_rate_observation: Mapping | None | object = _PORTFOLIO_FX_NOT_PROVIDED,
+    deadline: float | None = None,
 ) -> dict | None:
     """Best-effort load portfolio context to dict."""
     try:
@@ -142,6 +143,7 @@ def load_portfolio_context(
             required_position_asset_types=("stock",),
             exchange_rate_cache_path=(shared_state_dir / "rate_cache.json" if shared_state_dir else shared_exchange_rate_cache_path(resolve_runtime_root(repo_root=base).runtime_root)),
             **({"exchange_rate_observation": exchange_rate_observation} if exchange_rate_observation is not _PORTFOLIO_FX_NOT_PROVIDED else {}),
+            **({"deadline": deadline} if deadline is not None else {}),
             load_json_fn=load_cached_json,
         )
         if isinstance(ctx.get("cash_by_currency"), dict) and isinstance(ctx.get("stocks_by_symbol"), dict):

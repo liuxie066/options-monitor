@@ -7,8 +7,9 @@ from pathlib import Path
 from typing import Callable
 
 from src.application.agent_tool_contracts import AgentToolError
-from src.application.agent_tools.daily_brief import read_daily_brief_view
+from src.application.agent_tools.daily_brief import query_daily_brief_tool_view, read_daily_brief_view
 from src.application.runtime_paths import resolve_runtime_root
+from src.interfaces.cli.cli_runtime import emit_json, is_json_mode
 
 
 def add_daily_brief_commands(subparsers: argparse._SubParsersAction) -> None:
@@ -30,12 +31,16 @@ def add_daily_brief_commands(subparsers: argparse._SubParsersAction) -> None:
 def _add_latest_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--account", help="optional account label; omitted reads all enabled accounts")
     parser.add_argument("--market", choices=("US", "HK", "us", "hk"), help="optional market; omitted reads all")
+    parser.add_argument("--section", default=None, help="optional bounded report section")
+    parser.add_argument("--cursor", default=None, help="optional pagination cursor")
     parser.add_argument("--json", action="store_true", help="print structured JSON instead of Markdown")
 
 
 def _add_day_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--account", required=True, help="account label such as lx")
     parser.add_argument("--market", choices=("US", "HK", "us", "hk"), required=True, help="explicit market for historical queries")
+    parser.add_argument("--section", default=None, help="optional bounded report section")
+    parser.add_argument("--cursor", default=None, help="optional pagination cursor")
     parser.add_argument("--json", action="store_true", help="print structured JSON instead of Markdown")
 
 
@@ -49,6 +54,8 @@ def handle_daily_brief_command(
     runtime_root = resolve_runtime_root(repo_root=repo_root).runtime_root
     revision = getattr(args, "revision", None)
     market_trading_date = getattr(args, "market_trading_date", None)
+    section = getattr(args, "section", None)
+    cursor = getattr(args, "cursor", None)
     if command == "latest":
         revision = None
         market_trading_date = None
@@ -56,6 +63,27 @@ def handle_daily_brief_command(
         raise AgentToolError(code="INPUT_ERROR", message=f"unsupported daily-brief command: {command}")
     if revision is not None and revision < 0:
         raise AgentToolError(code="INPUT_ERROR", message="revision must be non-negative")
+
+    if section is not None or cursor is not None:
+        tool_payload: dict[str, object] = {}
+        if getattr(args, "account", None):
+            tool_payload["account"] = args.account
+        if getattr(args, "market", None):
+            tool_payload["market"] = args.market
+        if market_trading_date is not None:
+            tool_payload["date"] = market_trading_date
+        if revision is not None:
+            tool_payload["revision"] = revision
+        if section is not None:
+            tool_payload["section"] = section
+        if cursor is not None:
+            tool_payload["cursor"] = cursor
+        data, _warnings, _meta = query_daily_brief_tool_view(tool_payload)
+        if args.json or is_json_mode():
+            return emit_json(data)
+        text = str(data.get("text") or data.get("rendered_markdown") or "").rstrip()
+        sys.stdout.write(text + "\n")
+        return 0
 
     try:
         data = read_daily_brief_view(
@@ -67,10 +95,9 @@ def handle_daily_brief_command(
         )
     except ValueError as exc:
         raise AgentToolError(code="INPUT_ERROR", message=str(exc)) from exc
-    if args.json:
-        sys.stdout.write(json.dumps(data, ensure_ascii=False, indent=2) + "\n")
-    else:
-        sys.stdout.write(str(data["rendered_markdown"]).rstrip() + "\n")
+    if args.json or is_json_mode():
+        return emit_json(data)
+    sys.stdout.write(str(data["rendered_markdown"]).rstrip() + "\n")
     return 0
 
 

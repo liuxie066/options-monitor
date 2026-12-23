@@ -33,6 +33,12 @@ from src.application.bot.control.settings import BotSettings
 from src.application.bot.control.upgrade_operations import run_confirmed_upgrade_operation
 from src.application.config_yaml import default_yaml_config_path, load_yaml_config_file
 from src.application.config_features import write_model_config_update
+from src.interfaces.cli.cli_runtime import (
+    emit_json,
+    ensure_write_contract_fields,
+    explicit_runtime_root,
+    is_json_mode,
+)
 
 
 def _dumps(payload: dict[str, Any]) -> str:
@@ -40,8 +46,7 @@ def _dumps(payload: dict[str, Any]) -> str:
 
 
 def _print(payload: dict[str, Any]) -> int:
-    sys.stdout.write(_dumps(payload))
-    return 0 if payload.get("ok", True) else 2
+    return emit_json(payload)
 
 
 def _bot_settings_for_cli(
@@ -176,6 +181,19 @@ def register_bot_control_subcommands(bot_sub: Any) -> None:
     bot_upgrade_worker.add_argument("--no-local-env-file", action="store_true")
     bot_upgrade_worker.add_argument("--no-final-receipt", action="store_true")
     bot_upgrade_worker.add_argument("--format", choices=("json", "text"), default="json")
+
+    bot_timeline = bot_sub.add_parser("timeline", help="inspect scoped Bot operation timelines")
+    bot_timeline.add_argument("--channel", default=None)
+    bot_timeline.add_argument("--sender-id", default=None)
+    bot_timeline.add_argument("--conversation-id", default=None)
+    bot_timeline.add_argument("--operation-id", default=None)
+    bot_timeline.add_argument("--operation-type", action="append", dest="operation_types", default=None)
+    bot_timeline.add_argument("--status", action="append", dest="statuses", default=None)
+    bot_timeline.add_argument("--limit", type=int, default=10)
+    bot_timeline.add_argument("--audit-scan-limit", type=int, default=None)
+    bot_timeline.add_argument("--audit-db", default=None)
+    bot_timeline.add_argument("--format", choices=("json", "text"), default="json")
+
     bot_handle.set_defaults(bot_control_command="handle")
     bot_control_commands.set_defaults(bot_control_command="commands")
     bot_capabilities.set_defaults(bot_control_command="capabilities")
@@ -184,6 +202,7 @@ def register_bot_control_subcommands(bot_sub: Any) -> None:
     bot_pending.set_defaults(bot_control_command="pending")
     bot_audit.set_defaults(bot_control_command="audit")
     bot_upgrade_worker.set_defaults(bot_control_command="upgrade-worker")
+    bot_timeline.set_defaults(bot_control_command="timeline")
 
 
 def _model_config_yaml_path(raw: str | None, *, repo_base_fn: Callable[[], Path] = repo_base) -> Path:
@@ -384,7 +403,9 @@ def handle_bot_control_command(
                 apply=bool(args.apply),
                 action="add",
                 repo_root=repo_base_fn(),
+                runtime_root=explicit_runtime_root(),
                 expected_source_sha256=getattr(args, "expected_source_sha256", None),
+                require_expected_source_sha256=is_json_mode(),
                 payload={
                     "profile": profile.public_payload(active=bool(args.activate)),
                     "active_model": (
@@ -394,6 +415,13 @@ def handle_bot_control_command(
                     ),
                 },
             )
+            if is_json_mode():
+                before_active = (config_doc.get("bot") or {}).get("active_model") if isinstance(config_doc.get("bot"), dict) else None
+                data = ensure_write_contract_fields(
+                    data,
+                    before_summary={"active_model": before_active},
+                    after_summary={"active_model": data.get("active_model"), "profile": data.get("profile")},
+                )
             return _print(build_response(tool_name="bot.model.add", ok=True, data=data))
 
         if args.bot_model_command == "use":
@@ -406,13 +434,22 @@ def handle_bot_control_command(
                 apply=bool(args.apply),
                 action="use",
                 repo_root=repo_base_fn(),
+                runtime_root=explicit_runtime_root(),
                 expected_source_sha256=getattr(args, "expected_source_sha256", None),
+                require_expected_source_sha256=is_json_mode(),
                 payload={
                     "profile": profile.public_payload(active=True),
                     "active_model": profile.name,
                     "rebuild_hint": "apply publishes and verifies runtime snapshots; reload running Bot services separately",
                 },
             )
+            if is_json_mode():
+                before_active = (config_doc.get("bot") or {}).get("active_model") if isinstance(config_doc.get("bot"), dict) else None
+                data = ensure_write_contract_fields(
+                    data,
+                    before_summary={"active_model": before_active},
+                    after_summary={"active_model": profile.name},
+                )
             return _print(build_response(tool_name="bot.model.use", ok=True, data=data))
 
         if args.bot_model_command == "check":
@@ -507,6 +544,28 @@ def handle_bot_control_command(
         )
         out = build_response(tool_name="assistant.audit.recent", ok=True, data=data)
         if args.format == "text":
+            sys.stdout.write(str(data.get("response_text") or "").strip() + "\n")
+            return 0
+        return _print(out)
+
+    if args.bot_control_command == "timeline":
+        from src.application.agent_tools.diagnostics import _operation_timeline_tool
+
+        payload: dict[str, Any] = {
+            "channel": args.channel,
+            "sender_id": args.sender_id,
+            "conversation_id": args.conversation_id,
+            "operation_id": args.operation_id,
+            "operation_types": args.operation_types,
+            "statuses": args.statuses,
+            "limit": int(args.limit),
+            "audit_scan_limit": args.audit_scan_limit,
+            "audit_db": args.audit_db,
+        }
+        payload = {k: v for k, v in payload.items() if v is not None}
+        data, warnings, meta = _operation_timeline_tool(payload)
+        out = build_response(tool_name="bot.timeline", ok=True, data=data, warnings=warnings, meta=meta)
+        if args.format == "text" and not is_json_mode():
             sys.stdout.write(str(data.get("response_text") or "").strip() + "\n")
             return 0
         return _print(out)

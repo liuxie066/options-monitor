@@ -129,6 +129,7 @@ def set_yaml_symbol_config(
     apply: bool = False,
     backup: bool = True,
     expected_source_sha256: str | None = None,
+    require_expected_source_sha256: bool = False,
 ) -> dict[str, Any]:
     if (
         covered_call_enabled is None
@@ -143,6 +144,13 @@ def set_yaml_symbol_config(
     )
     config_yaml_path = resolve_yaml_config_path(config_path, repo_root=repo_root)
     market_key = normalize_config_market(market)
+    if apply and require_expected_source_sha256 and not str(expected_source_sha256 or "").strip():
+        raise AgentToolError(
+            code="CONFIRMATION_REQUIRED",
+            message="config symbol set --apply requires --expected-source-sha256 from preview in --json mode",
+            details={"config_yaml_path": str(config_yaml_path)},
+            hint="Run without --apply to preview, then pass --apply --expected-source-sha256 <before_sha256>.",
+        )
     loaded_source_sha = config_source_sha256(config_yaml_path)
     before_doc = load_yaml_config_file(config_yaml_path)
     after_doc = deepcopy(before_doc)
@@ -206,6 +214,7 @@ def mutate_yaml_symbol_config(
     apply: bool = False,
     backup: bool = True,
     expected_source_sha256: str | None = None,
+    require_expected_source_sha256: bool = False,
     project_symbols: Callable[[dict[str, Any]], list[dict[str, Any]]] | None = None,
 ) -> dict[str, Any]:
     action = str(payload.get("action") or "").strip().lower()
@@ -213,6 +222,13 @@ def mutate_yaml_symbol_config(
         raise AgentToolError(code="INPUT_ERROR", message=f"unsupported manage_symbols action: {action}")
     market_key = normalize_config_market(market)
     config_yaml_path = resolve_yaml_config_path(config_path, repo_root=repo_root)
+    if apply and require_expected_source_sha256 and not str(expected_source_sha256 or "").strip():
+        raise AgentToolError(
+            code="CONFIRMATION_REQUIRED",
+            message=f"symbols {action} --apply requires --expected-source-sha256 from preview in --json mode",
+            details={"config_yaml_path": str(config_yaml_path)},
+            hint="Run without --apply to preview, then pass --apply --expected-source-sha256 <before_sha256>.",
+        )
     loaded_source_sha = config_source_sha256(config_yaml_path)
     before_doc = load_yaml_config_file(config_yaml_path)
     after_doc = deepcopy(before_doc)
@@ -329,8 +345,18 @@ def _mutate_generic_symbol_config(
         symbols.append(symbol)
         symbol_added = True
     sets = payload.get("set")
-    if not isinstance(sets, dict) or not sets:
-        raise AgentToolError(code="INPUT_ERROR", message="edit requires non-empty set object")
+    has_scope_or_fetch = any(
+        payload.get(key) is not None
+        for key in ("limit_expirations", "use", "accounts", "broker")
+    )
+    ensure_use = payload.get("ensure_use")
+    if ensure_use is not None and not isinstance(ensure_use, list):
+        raise AgentToolError(code="INPUT_ERROR", message="ensure_use must be a list of template names")
+    has_ensure_use = bool(ensure_use)
+    if sets is not None and not isinstance(sets, dict):
+        raise AgentToolError(code="INPUT_ERROR", message="edit set must be an object")
+    if not (isinstance(sets, dict) and sets) and not has_scope_or_fetch and not has_ensure_use:
+        raise AgentToolError(code="INPUT_ERROR", message="edit requires non-empty set object or symbol scope/fetch fields")
     override = overrides.get(override_key)
     if override is None:
         override = {}
@@ -340,7 +366,7 @@ def _mutate_generic_symbol_config(
     changed_paths: list[str] = []
     if symbol_added:
         changed_paths.append(f"markets.{market}.symbols[]")
-    for raw_path, value in sets.items():
+    for raw_path, value in (sets or {}).items():
         authoring_path = _authoring_edit_path(override, str(raw_path))
         try:
             set_path(
@@ -352,10 +378,18 @@ def _mutate_generic_symbol_config(
         except AgentToolError:
             raise
         changed_paths.append(f"markets.{market}.overrides.{override_key}.{authoring_path}")
+    changed_paths.extend(
+        _apply_symbol_scope_and_fetch_fields(
+            config_doc,
+            market=market,
+            override=override,
+            override_key=override_key,
+            payload=payload,
+        )
+    )
     if symbol_added and _enables_call_without_put(override):
         override.setdefault("sell_put", {})["enabled"] = False
         changed_paths.append(f"markets.{market}.overrides.{override_key}.sell_put.enabled")
-    ensure_use = payload.get("ensure_use")
     if isinstance(ensure_use, list):
         current_use = _use_templates(override.get("use"))
         for raw_template in ensure_use:
@@ -426,6 +460,68 @@ def _enables_call_without_put(override: dict[str, Any]) -> bool:
     return isinstance(call, dict) and call.get("enabled") is True and not isinstance(override.get("sell_put"), dict)
 
 
+def _apply_symbol_scope_and_fetch_fields(
+    config_doc: dict[str, Any],
+    *,
+    market: str,
+    override: dict[str, Any],
+    override_key: str,
+    payload: dict[str, Any],
+) -> list[str]:
+    changed_paths: list[str] = []
+    broker = str(payload.get("broker") or "").strip().upper()
+    if broker and broker != market.upper():
+        raise AgentToolError(
+            code="INPUT_ERROR",
+            message=f"broker {broker} conflicts with market {market}",
+        )
+    if payload.get("limit_expirations") is not None:
+        raw_limit = payload.get("limit_expirations")
+        try:
+            limit_val = int(raw_limit)
+        except (TypeError, ValueError) as exc:
+            raise AgentToolError(code="INPUT_ERROR", message="limit_expirations must be a positive integer") from exc
+        if isinstance(raw_limit, bool) or limit_val <= 0:
+            raise AgentToolError(code="INPUT_ERROR", message="limit_expirations must be a positive integer")
+        fetch_cfg = override.get("fetch")
+        if fetch_cfg is None:
+            fetch_cfg = {}
+            override["fetch"] = fetch_cfg
+        if not isinstance(fetch_cfg, dict):
+            raise AgentToolError(code="CONFIG_ERROR", message=f"markets.{market}.overrides.{override_key}.fetch must be an object")
+        fetch_cfg["limit_expirations"] = limit_val
+        changed_paths.append(f"markets.{market}.overrides.{override_key}.fetch.limit_expirations")
+    if payload.get("use") is not None:
+        use_val = payload.get("use")
+        if isinstance(use_val, str):
+            templates = [use_val.strip()] if use_val.strip() else []
+            if not templates:
+                raise AgentToolError(code="INPUT_ERROR", message="use template name must not be empty")
+            override["use"] = templates[0]
+        elif isinstance(use_val, list):
+            templates = [str(item or "").strip() for item in use_val if str(item or "").strip()]
+            if not templates or len(templates) != len(use_val):
+                raise AgentToolError(code="INPUT_ERROR", message="use must contain non-empty template names")
+            override["use"] = templates if len(templates) > 1 else templates[0]
+        else:
+            raise AgentToolError(code="INPUT_ERROR", message="use must be a template name or list of template names")
+        changed_paths.append(f"markets.{market}.overrides.{override_key}.use")
+    if payload.get("accounts") is not None:
+        scoped_accounts = normalize_accounts(payload.get("accounts"), fallback=())
+        if not scoped_accounts:
+            raise AgentToolError(code="INPUT_ERROR", message="accounts must contain at least one account")
+        market_accounts = set(_market_accounts(config_doc, market=market))
+        unknown = [account for account in scoped_accounts if account not in market_accounts]
+        if unknown:
+            raise AgentToolError(
+                code="INPUT_ERROR",
+                message=f"symbol accounts are not enabled for market {market}: {', '.join(unknown)}",
+            )
+        override["accounts"] = scoped_accounts
+        changed_paths.append(f"markets.{market}.overrides.{override_key}.accounts")
+    return changed_paths
+
+
 def _build_generic_add_override(
     config_doc: dict[str, Any],
     *,
@@ -434,18 +530,24 @@ def _build_generic_add_override(
 ) -> dict[str, Any]:
     if payload.get("inherit_defaults") is True:
         sets = payload.get("set")
-        if sets is None:
-            return {}
-        if not isinstance(sets, dict) or not sets:
-            raise AgentToolError(code="INPUT_ERROR", message="add set must be a non-empty object")
         override: dict[str, Any] = {}
-        for raw_path, value in sets.items():
-            set_path(
-                override,
-                _authoring_edit_path(override, str(raw_path)),
-                value,
-                error_factory=lambda message: AgentToolError(code="INPUT_ERROR", message=message),
-            )
+        if sets is not None:
+            if not isinstance(sets, dict) or not sets:
+                raise AgentToolError(code="INPUT_ERROR", message="add set must be a non-empty object")
+            for raw_path, value in sets.items():
+                set_path(
+                    override,
+                    _authoring_edit_path(override, str(raw_path)),
+                    value,
+                    error_factory=lambda message: AgentToolError(code="INPUT_ERROR", message=message),
+                )
+        _apply_symbol_scope_and_fetch_fields(
+            config_doc,
+            market=market,
+            override=override,
+            override_key=str(payload.get("symbol") or ""),
+            payload=payload,
+        )
         return override
     sell_put_enabled = bool(payload.get("sell_put_enabled", False))
     sell_call_enabled = bool(payload.get("sell_call_enabled", False))
