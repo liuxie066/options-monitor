@@ -159,15 +159,13 @@ CNY 为 null/partial；禁止用当前汇率补历史缺口。
   --period ytd \
   --include-rows
 
-./om-agent run --tool option_performance_report \
-  --input-json '{"config_key":"us","account":"lx","period":"mtd","include_rows":true}'
+./om option-performance report --config-key us --account lx --period mtd --include-rows --json
 ```
 
-assigned-stock lot 查询：
+assigned-stock lot 查询（默认不刷新报价；如需刷新报价再显式加 `--refresh-quotes`）：
 
 ```bash
-./om-agent run --tool option_positions_read \
-  --input-json '{"config_key":"us","action":"assigned-stock","account":"lx","refresh_quotes":false}'
+./om option-positions assigned-stock --config-key us --account lx --json
 ```
 
 人工 sale 先 dry-run：
@@ -217,7 +215,7 @@ Broker stock sell intake 仅在 deal 能唯一匹配开放 assigned-stock lot �
 | assigned-stock read view | `src/application/positions/assigned_stock_view.py` |
 | manual sale workflow | `src/application/positions/workflows.py` |
 | canonical ledger boundary | `src/application/ledger/api.py` |
-| public Tool Gateway | `src/application/agent_tools/positions.py` |
+| internal Bot tool adapter | `src/application/agent_tools/positions.py` |
 
 Bot 只能基于 registry 投影的 pure-read tool observations 表达事实，不能自行
 合成 spot、sale、费用、金额或股数。显式命令和待确认写操作仍走 deterministic
@@ -248,8 +246,7 @@ Asia/Shanghai。期间明细的 `assigned_date` 也从 `assigned_at_ms` 按同�
 示例（读取会请求合格现价与汇率，不写账本或估值缓存）：
 
 ```bash
-./om tools run --tool option_positions_read --input-json \
-  '{"config_key":"us","action":"assigned-stock","assignment_year":2026}'
+./om option-positions assigned-stock --config-key us --assignment-year 2026 --json
 ```
 
 消息命令支持 `/assigned-stock month=2026-11`、`year=2026`、

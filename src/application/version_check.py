@@ -256,7 +256,7 @@ def check_version_update(
     try:
         if bundled:
             from src.application.runtime_bundle import load_manifest, resolve_release
-            manifest = load_manifest(base)
+            manifest = load_manifest(base, allow_legacy_bundle=True)
             release = (release_resolver or resolve_release)("latest", repository=manifest["repository"])
             tag = release["tag_name"]
             if (not tag.startswith("v") or not VERSION_RE.fullmatch(tag[1:])

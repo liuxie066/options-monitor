@@ -15,7 +15,7 @@ from src.application import service_upgrade
 
 ROOT = Path(__file__).resolve().parents[1]
 PRODUCT_FILES = {
-    "om", "om-agent", "VERSION", "LICENSE", "README.md", "CHANGELOG.md",
+    "om", "SKILL.md", "VERSION", "LICENSE", "README.md", "CHANGELOG.md",
     "CONFIGS.md", "CONFIGURATION_GUIDE.md", "DEPLOY.md", "RUNBOOK.md", "SECURITY.md",
     "pyproject.toml", "requirements.txt", "constraints.txt",
     "src/application/example.py", "domain/domain/example.py",
@@ -29,7 +29,7 @@ PRODUCT_FILES = {
     "docs/INSTALL.md", "docs/TOOL_REFERENCE.md", "docs/future_user_guide.md",
     "docs/DECISION_HISTORY.md", "docs/DECISION_HISTORY_PRD.md",
     "docs/architecture/data-storage-runtime-source-inventory.v1.json",
-    "scripts/install.sh", "scripts/install_agent_plugin.sh", "scripts/python_runtime.sh",
+    "scripts/install.sh", "scripts/python_runtime.sh",
     "scripts/auto_close_schedule.sh", "scripts/release_check.py",
     "scripts/om_root_upgrade.py",
 }
@@ -207,12 +207,15 @@ def test_extracted_product_runs_public_launchers_and_upgrade_metadata_check(extr
     env.update(OM_PYTHON=sys.executable, HOME=str(tmp_path), PYTHONDONTWRITEBYTECODE="1")
     commands = [
         [str(root / "om"), "--help"],
-        [str(root / "om-agent"), "spec"],
+        [str(root / "om"), "--version", "--json"],
+        [str(root / "om"), "--schema"],
         [sys.executable, "-I", str(root / "scripts/release_check.py"),
          "--tag", f"v{(root / 'VERSION').read_text().strip()}"],
         [sys.executable, "-I", "-c", "import sys; sys.path.insert(0, sys.argv[1]); "
          "import src.application.bot.host_store; import src.application.bot.runtime", str(root)],
     ]
+    assert (root / "SKILL.md").is_file()
+    assert not (root / "om-agent").exists()
     for command in commands:
         result = subprocess.run(command, cwd=tmp_path, env=env, capture_output=True, text=True, timeout=90)
         assert result.returncode == 0, (command, result.stdout, result.stderr)

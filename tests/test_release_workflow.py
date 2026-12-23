@@ -156,7 +156,7 @@ def test_publication_readback_requires_all_assets_and_exact_tag(tmp_path):
     class API:
         def __init__(self):
             self.assets = [dict(id=i, name=n, state="uploaded", size=10, digest="sha256:" + "a"*64) for i, n in enumerate(
-                [f"options-monitor-{TAG}.tar.gz", "om-agent-spec.json", "VERSION"] +
+                [f"options-monitor-{TAG}.tar.gz", "om-schema.json", "VERSION"] +
                 [f"options-monitor-{TAG}-macos-arm64.tar.gz{suffix}" for suffix in ("", ".sha256", ".manifest.json", ".qualification.json")], 1)]
             for name in ["om-plugins.json", "om-plugins.md"] + [e["asset"] for e in catalog["plugins"]]:
                 data = (tmp_path / name).read_bytes()
@@ -182,7 +182,7 @@ def test_plugin_readback_requires_published_bytes_for_every_new_asset(tmp_path, 
     names = ["om-plugins.json", "om-plugins.md"] + [e["asset"] for e in catalog["plugins"]]
     assert len(names) == 2 + len(release.OFFICIAL_PLUGINS)
     assets = [dict(id=i, name=n, state="uploaded", size=10, digest="sha256:" + "a" * 64) for i, n in enumerate(
-        [f"options-monitor-{TAG}.tar.gz", "om-agent-spec.json", "VERSION"] +
+        [f"options-monitor-{TAG}.tar.gz", "om-schema.json", "VERSION"] +
         [f"options-monitor-{TAG}-macos-arm64.tar.gz{suffix}" for suffix in ("", ".sha256", ".manifest.json", ".qualification.json")], 1)]
     for name in names:
         data = (tmp_path / name).read_bytes()
@@ -387,6 +387,7 @@ def test_core_publication_is_independent_and_explicitly_defers_runtime_bundles()
     assert 'runtime_release.py prepare-notes' in metadata['run']
     publish = next(s for s in steps if s.get('id') == 'publish')
     files = publish['with']['files']
-    assert all(name in files for name in ('options-monitor-', 'om-agent-spec.json', 'VERSION', 'plugin-wheels/*'))
+    assert all(name in files for name in ('options-monitor-', 'om-schema.json', 'VERSION', 'plugin-wheels/*'))
+    assert 'om-agent-spec.json' not in files
     assert 'runtime-bundles/*' not in files
     assert '--defer-runtime-bundles' in steps[-1]['run']

@@ -621,7 +621,7 @@ def test_separated_runtime_root_and_config_yaml_and_tools_independence(
     assert seen_pc_state_dirs and str(seen_pc_state_dirs[0]).startswith(str(rt_dir.resolve()))
     assert not (cfg_dir / "output_shared").exists()
 
-    # 4. `./om tools spec` keeps its independent gateway entry without triggering Stage 2 --schema hijack.
+    # 4. Retired `./om tools spec` fails cleanly offline (exit 2), while `./om --schema` reports empty legacy compat entries.
     env = _base_env(tmp_path)
     proc = subprocess.run(
         [str(REPO / "om"), "tools", "spec"],
@@ -631,9 +631,22 @@ def test_separated_runtime_root_and_config_yaml_and_tools_independence(
         text=True,
         timeout=10,
     )
-    assert proc.returncode == 0
-    tools_payload = json.loads(proc.stdout)
-    assert "tools" in tools_payload or "tools" in (tools_payload.get("data") or {})
+    assert proc.returncode == 2
+    assert proc.stdout == ""
+    assert "om --schema" in proc.stderr
+
+    proc_schema = subprocess.run(
+        [str(REPO / "om"), "--schema"],
+        cwd=str(REPO),
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert proc_schema.returncode == 0
+    schema_payload = json.loads(proc_schema.stdout)
+    assert schema_payload["cli"] == "om"
+    assert schema_payload["legacy_compat_entries"] == []
 
 
 def test_finding02_leading_and_trailing_runtime_root_and_env_file_isolation(
@@ -675,7 +688,7 @@ def test_finding02_leading_and_trailing_runtime_root_and_env_file_isolation(
         prev_data = prev.get("data", prev)
         sha = prev_data["source_revision"]["before_sha256"]
         prev_sha = prev_data["preview_sha256"]
-        planned_paths = json.dumps(prev_data)
+        planned_paths = json.dumps(prev_data, ensure_ascii=False)
         assert str(target_rt.resolve()) in planned_paths
         rc_a = cli_main.main([*argv, "--apply", "--confirm", "--expected-source-sha256", sha, "--expected-preview-sha256", prev_sha])
         assert rc_a == 0

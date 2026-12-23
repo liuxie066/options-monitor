@@ -697,10 +697,10 @@ class Blocked(MetaPathFinder):
             raise ModuleNotFoundError(fullname, name=fullname)
 sys.meta_path.insert(0, Blocked())
 from src.interfaces.cli.main import main
-from src.interfaces.agent.cli import main as agent
 with contextlib.redirect_stdout(io.StringIO()):
     assert main(["help"]) == 0
-    assert agent(["spec"]) == 0
+    assert main(["--version", "--json"]) == 0
+    assert main(["--schema"]) == 0
 assert not any(m in sys.modules for m in packages)
 from src.application.channels.plugins import channel_plugin_installed
 assert [channel_plugin_installed(c) for c in ("feishu", "wechat_clawbot")] == [i in selected for i in (0,1)]

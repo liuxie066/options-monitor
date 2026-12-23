@@ -85,10 +85,9 @@ def test_portfolio_toolset_keeps_only_native_analyses():
 
 
 @pytest.mark.parametrize("name", ["portfolio_query", "portfolio_pnl_bridge", "portfolio_cash_bridge"])
-def test_retired_portfolio_tools_are_absent_and_rejected_at_gateways(name, capsys):
+def test_retired_portfolio_tools_are_absent_and_rejected(name, capsys):
     from src.application.tool_execution import execute_tool
     from src.application.bot.control.policy import enforce_tool_allowed
-    from src.interfaces.agent.cli import main as agent_main
     from src.interfaces.cli.main import main as cli_main
     from src.application.tool_execution import build_tool_manifest as build_spec
     with pytest.raises(AgentToolError, match="unknown inbound tool"):
@@ -99,7 +98,6 @@ def test_retired_portfolio_tools_are_absent_and_rejected_at_gateways(name, capsy
     assert result["ok"] is False
     assert result["error"]["code"] == "INPUT_ERROR"
     assert "unknown tool" in result["error"]["message"]
-    assert agent_main(["run", "--tool", name, "--input-json", "{}"]) != 0
-    assert name in capsys.readouterr().out
-    assert cli_main(["tools", "run", "--tool", name, "--input-json", "{}"]) != 0
-    assert name in capsys.readouterr().out
+    assert cli_main(["tools", "run", "--tool", name, "--input-json", "{}"]) == 2
+    err = capsys.readouterr().err
+    assert "om tools" in err and "SKILL.md" in err

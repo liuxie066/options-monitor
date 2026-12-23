@@ -5331,7 +5331,7 @@ def transition_case(monkeypatch, tmp_path):
                 return result()
             if command[1:2] == ["-c"] and "import src.application.multi_account_tick" in command[2]:
                 return result()
-            if command[1:2] == ["scripts/release_check.py"] or command == ["./om-agent", "spec"]:
+            if command[1:2] == ["scripts/release_check.py"] or command in (["./om", "--version", "--json"], ["./om", "--schema"]):
                 return result()
             if command[1:] == ["-c", _DETERMINISTIC_BOT_SMOKE_IMPORT]:
                 return result()

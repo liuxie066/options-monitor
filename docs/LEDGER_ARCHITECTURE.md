@@ -1432,11 +1432,10 @@ CNY 金额继续通过读取校验。上述订单证据路径修正后必须独�
   --config-key us --account lx \
   --start-date 2026-08-01 --end-date 2026-08-23
 
-./om-agent run --tool option_positions_read \
-  --input-json '{"config_key":"us","action":"list","account":"lx","status":"open"}'
+./om option-positions list --config-key us --account lx --status open --json
 ```
 
-具体子命令以 `./om option-positions --help`、`./om trade-events --help` 和 `./om-agent spec` 为准。
+具体子命令以 `./om option-positions --help`、`./om trade-events --help` 和 `./om --schema` 为准。
 
 ### 稳定事件分页
 

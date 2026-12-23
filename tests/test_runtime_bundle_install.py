@@ -78,8 +78,7 @@ def test_published_release_without_runtime_asset_refuses_install_and_preserves_c
     old.mkdir(parents=True)
     (prefix / 'current').symlink_to(old)
     bin_dir.mkdir()
-    for name in ('om', 'om-agent'):
-        (bin_dir / name).write_text('# options-monitor managed wrapper\nexisting wrapper\n')
+    (bin_dir / 'om').write_text('# options-monitor managed wrapper\nexisting wrapper\n')
     command = ['/bin/bash', env['TEST_INSTALLER'], '--prefix', str(prefix), '--bin-dir', str(bin_dir)]
     if not latest:
         command += ['--version', tag]
@@ -95,7 +94,7 @@ def test_published_release_without_runtime_asset_refuses_install_and_preserves_c
     assert (prefix / 'current').resolve() == old.resolve()
     assert not (prefix / f'releases/{tag}').exists()
     assert not list((prefix / 'releases').glob(f'.{tag}.tmp.*'))
-    assert all((bin_dir / name).read_text() == '# options-monitor managed wrapper\nexisting wrapper\n' for name in ('om', 'om-agent'))
+    assert (bin_dir / 'om').read_text() == '# options-monitor managed wrapper\nexisting wrapper\n'
 
 
 @pytest.mark.parametrize('bad_kind', ['traversal', 'symlink', 'hardlink', 'fifo', 'duplicate'])
@@ -218,11 +217,13 @@ def test_actual_runtime_bundle_installs_and_runs_without_git_python_pip_or_homeb
     requests = [json.loads(row) for row in (sandbox / 'requests.jsonl').read_text().splitlines()]
     assert len(requests) == 3 and requests[-1].endswith('.whl')
     assert '/om_market_opend_plugin-' in requests[-1]
-    for entry, command in [('om', 'help'), ('om-agent', 'spec')]:
-        proc = subprocess.run([str(tmp_path / '中文 命令' / entry), command], env=env,
+    for argv in (['help'], ['--version', '--json'], ['--schema']):
+        proc = subprocess.run([str(tmp_path / '中文 命令' / 'om'), *argv], env=env,
                               capture_output=True, text=True, timeout=180)
         assert proc.returncode == 0, proc.stdout + proc.stderr
-        if command == 'spec': json.loads(proc.stdout)
+        if '--schema' in argv or '--json' in argv:
+            json.loads(proc.stdout)
+    assert not (tmp_path / '中文 命令' / 'om-agent').exists()
     child = subprocess.run([str(prefix / 'current/runtime/python/bin/python3'), '-c',
                             'import sys,subprocess; subprocess.run([sys.executable,"-c","import ssl,sqlite3,pandas,numpy; print(42)"],check=True)'],
                            cwd=prefix / 'current', env=env, capture_output=True, text=True, timeout=180)

@@ -2,7 +2,7 @@
 
 这份文档只回答一个问题：怎么把 `options-monitor` 安装到机器上。
 
-安装不会创建 runtime config，不会写 env secrets，不会启动 systemd/launchd，也不会连接 OpenD、Feishu 或修改 SQLite 状态。默认会创建用户级 `om` / `om-agent` wrapper，方便从任意目录启动。
+安装不会创建 runtime config，不会写 env secrets，不会启动 systemd/launchd，也不会连接 OpenD、Feishu 或修改 SQLite 状态。默认会创建用户级 `om` wrapper，方便从任意目录启动（旧 `om-agent` 入口已退役）。
 
 OM 使用 **Python 3.12 或更高版本**。完整运行包携带私有解释器和运行依赖，不要求用户安装系统 Python、Git 或 Homebrew；源码安装另有前置条件。富途 OpenD 是独立程序，仍需用户按官方说明安装、登录，运行包不包含它。
 
@@ -12,7 +12,7 @@ v4.6.9 已正式发布 `macos-arm64` 运行包。以下按[该版本实际 Relea
 
 | 构建目标 | 实际运行包资格 |
 |---|---|
-| `macos-arm64` | v4.6.9 已发布；正式产物在 macOS 15.8.2 arm64 完成解包搬迁、依赖导入、help 与 Tool Gateway spec 自检 |
+| `macos-arm64` | v4.6.9 已发布；Stage 3+ 运行包纳入 `SKILL.md` 并执行解包搬迁、依赖导入、`om help`、`om --version --json` 与 `om --schema` 自检（历史 v4.6.9 产物以当时回执为准） |
 | `macos-x86_64` | v4.6.9 未提供正式运行包；使用显式源码安装 |
 | `linux-x86_64` | v4.6.9 未提供正式运行包；使用显式源码安装 |
 
@@ -51,7 +51,7 @@ curl -fsSL https://raw.githubusercontent.com/liuxie066/options-monitor/main/scri
 并验证顶层 `VERSION` 与请求版本相同；tag 缺失或版本身份不符即失败，保留既有 current 和 CLI。
 轻量 tag 与注解 tag 均可安装。
 
-产品运行包的 `scripts/` 仅包含 `install.sh`、`install_agent_plugin.sh`、`python_runtime.sh` 和到期维护服务入口 `auto_close_schedule.sh`；构建脚本、锁定清单及其他维护脚本不随包分发。`tests/`、`release/`、`memory/`、`codex/` 和 `.devflow/` 也不纳入运行包。面向用户的功能说明文档保留；`docs/` 中明确排除 `CODE_HEALTH_REVIEW.md`、`DECISION_HISTORY.md`、`DECISION_HISTORY_PRD.md`、`AGENT_GETTING_STARTED.md`、`AGENT_INTEGRATION.md`、`AGENT_WIKI.md` 和整个 `reviews/` 目录。
+产品运行包纳入仓库根目录 `SKILL.md`（供外部 Agent 发现原生 `./om` 用法），不包含已退役的 `om-agent` 与旧 `install_agent_plugin.sh`。`scripts/` 仅包含 `install.sh`、`python_runtime.sh` 和到期维护服务入口 `auto_close_schedule.sh`；构建脚本、锁定清单及其他维护脚本不随包分发。`tests/`、`release/`、`memory/`、`codex/` 和 `.devflow/` 也不纳入运行包。面向用户的功能说明文档保留；`docs/` 中明确排除 `CODE_HEALTH_REVIEW.md`、`DECISION_HISTORY.md`、`DECISION_HISTORY_PRD.md`、`AGENT_GETTING_STARTED.md`、`AGENT_INTEGRATION.md`、`AGENT_WIKI.md` 和整个 `reviews/` 目录。
 
 安装输出会明确打印解析到的 release tag，例如：
 
@@ -82,7 +82,7 @@ export PATH="$HOME/.local/bin:$PATH"
 
 安装完成后只打印实际入口的 shell 引用命令：有 wrapper 时使用实际 `--bin-dir` 下的 `om`，否则使用 `current/om`，兼容中文与空格路径。它进入统一首页，不强制追加 `setup init`，也不自动启动向导或连接券商。
 
-如果需要换 wrapper 目录，用 `--bin-dir PATH`。如果目标目录里已有未知来源的 `om` / `om-agent`，installer 会拒绝覆盖；确认要接管时才使用 `--force-cli-wrapper`。
+如果需要换 wrapper 目录，用 `--bin-dir PATH`。如果目标目录里已有未知来源的 `om`，installer 会拒绝覆盖；确认要接管时才使用 `--force-cli-wrapper`。非受管实例从旧版升级到 Stage 3+ 且开启 `--install-cli` 时，安装器会自动安全清理指向同一 `--prefix` 的旧受管 `om-agent` wrapper（绝不触碰非受管脚本或其他前缀的 wrapper）。
 
 运行包包含基础运行依赖，关闭的可选功能不要求配置凭证。源码安装服务端依赖可加
 `--with-server`；飞书收发另加 `--with-feishu`，微信收发另加 `--with-wechat`。
@@ -147,7 +147,7 @@ PM 普通安装见[官方可选插件](#官方可选插件)。以下 pip 开发�
 ```
 
 PM 默认关闭，仅保留出金预留/核对现金流与非富途估值两类读取，不发送或补发成交刷新请求。安装后设置全局 `portfolio_management.enabled: true`；卸载前关闭 PM
-及 `portfolio.holdings.enabled`。未安装时 `om help`、`om tools spec` 与非 PM 功能可正常
+及 `portfolio.holdings.enabled`。未安装时 `om help`、`om --schema` 与非 PM 功能可正常
 加载；启用但缺包的 PM 请求返回 `PORTFOLIO_MANAGEMENT_UNAVAILABLE`。详情见
 [配置契约](../CONFIGS.md#可选能力与长桥账户)。
 
@@ -382,17 +382,16 @@ $HOME/apps/options-monitor/
       om.runtime.json
       runtime/python/bin/python3
       om
-      om-agent
+      SKILL.md
 
 $HOME/.local/bin/
   om        -> wrapper execs $HOME/apps/options-monitor/current/om
-  om-agent  -> wrapper execs $HOME/apps/options-monitor/current/om-agent
 ```
 
 运行包与源码安装共用该目录及 wrapper 布局；两种解释器目录不是同时必需。解释器选择先检查显式 `OM_PYTHON`，再检查已声明运行包，然后是已有 `.venv` 和系统候选。声明运行包但解释器或清单损坏时明确失败，不偷用系统 Python。
 
-初装不接管活动实例；检测到活动部署时使用[受控升级](https://github.com/liuxie066/options-monitor/blob/main/docs/RELEASE_PROCESS.md#远端自动升级)，不要用安装命令代替服务升级。升级在自身事务内物化新版本并切换 `current`，源码保持原路径，运行包使用已校验资产，不隐含转换安装类型。长期运行服务应使用 `current` 作为 repo root。
-用户级 wrapper 指向 `current`，所以升级后 `om` / `om-agent` 会自动跟随新的 release。
+初装不接管活动实例；检测到活动部署时使用[受控升级](https://github.com/liuxie066/options-monitor/blob/main/docs/RELEASE_PROCESS.md#远端自动升级)（`om update apply`），不要用安装命令代替服务升级。升级在自身事务内物化新版本并切换 `current`，源码保持原路径，运行包使用已校验资产，不隐含转换安装类型。长期运行服务应使用 `current` 作为 repo root。
+用户级 `om` wrapper 指向 `current`，所以升级后 `om` 会自动跟随新的 release。受管服务实例经 `om update apply` 从旧版本首次跨入 Stage 3+ 后，升级器不修改 `$HOME/.local/bin`；待确认不再回滚旧版本后，可由操作者手动移除已失效的 `$HOME/.local/bin/om-agent`。首次跨入 Stage 3+ 的新控制器迁移流程见[发布与升级流程](https://github.com/liuxie066/options-monitor/blob/main/docs/RELEASE_PROCESS.md#远端自动升级)。
 
 在 `current` 实际切换前发生可恢复失败或收到 INT/TERM，安装器会恢复原有 wrapper，原本没有入口则移除本次新建入口；切换完成后保留新入口。恢复或清理失败会非零退出，并报告尚存备份的路径。已发布的失败 release 保留，普通重试仍拒绝已有 inactive target；确认后可沿用 `--force` 重建，活动 release 仍拒绝 `--force`。
 
@@ -405,12 +404,12 @@ installer 允许做：
 - 下载并校验目标稳定 Release 的运行包，在独占 staging 解包、自检并发布 release 目录
 - 显式 `--source` 时 clone/checkout 目标 Release、创建 `.venv`、安装 requirements
 - 更新 `current` symlink
-- 创建或更新带 marker 的用户级 `om` / `om-agent` wrapper（除非传 `--no-install-cli`）
+- 创建或更新带 marker 的用户级 `om` wrapper，并在升级到不含 `om-agent` 的版本时清理指向同一 `--prefix` 的旧受管 `om-agent` wrapper（除非传 `--no-install-cli`）
 - 输出下一步命令
 
 installer 禁止做：
 
-- 覆盖未知来源的同名 `om` / `om-agent` 命令（除非显式传 `--force-cli-wrapper`）
+- 覆盖未知来源的同名 `om` 命令（除非显式传 `--force-cli-wrapper`），或删除非受管/其他前缀的 `om-agent`
 - 写 `config.yaml`、`config.us.json` 或 `config.hk.json`
 - 写真实 env-file 或 secrets
 - 创建或启用 systemd/launchd timer

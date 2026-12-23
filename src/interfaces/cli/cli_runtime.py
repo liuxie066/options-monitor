@@ -201,14 +201,9 @@ def is_top_level_version_invocation(argv: list[str]) -> bool:
 
 
 def is_schema_invocation(argv: list[str]) -> bool:
-    """True when `--schema` is requested for a non-tools command."""
+    """True when `--schema` is requested before `--`."""
     tokens = _iter_before_double_dash(argv)
-    if "--schema" not in tokens:
-        return False
-    pos = extract_command_tokens(argv)
-    if pos and pos[0] == "tools":
-        return False
-    return True
+    return "--schema" in tokens
 
 
 def parse_cli_invocation(argv: list[str]) -> CliInvocationContext:

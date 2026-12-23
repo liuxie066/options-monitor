@@ -513,17 +513,20 @@ def prepare_release(root, config, folder, deadline, invoke, command, sources):
         validate_release_plan(plan, commits, config["repository"])
         original = (tree / "CHANGELOG.md").read_text()
         (tree / "CHANGELOG.md").write_text(release_changelog(original, plan["release_notes"]))
-        agent = ["env", "OM_PYTHON=" + python, *pythonpath_env, str(tree / "om-agent"), "run", "--tool", "version_update", "--input-json"]
-        preview = json.loads(call(*agent, json.dumps({"bump": "auto", "apply": False, "remote_name": "origin"}), cwd=tree))
+        om_version = ["env", "OM_PYTHON=" + python, *pythonpath_env, str(tree / "om"), "--json", "version", "update"]
+        preview = json.loads(call(*om_version, "--bump", "auto", "--remote-name", "origin", cwd=tree))
         data = preview.get("data", {})
         if (preview.get("ok") is not True or data.get("status") != "recommended"
                 or data.get("recommendation", {}).get("bump") != "patch"
                 or data["recommendation"]["target_version"] != version or data.get("review_flags")):
             raise ValueError("canonical version recommendation requires human review")
-        applied = json.loads(call("env", "OM_AGENT_ENABLE_WRITE_TOOLS=true", *agent[1:], json.dumps({
-            "bump": "auto", "apply": True, "confirm": True, "remote_name": "origin",
-            "recommendation_digest": data["recommendation_digest"], "expected_base_version": current,
-            "expected_target_version": version}), cwd=tree))
+        applied = json.loads(call(
+            *om_version, "--bump", "auto", "--apply", "--confirm", "--remote-name", "origin",
+            "--recommendation-digest", str(data["recommendation_digest"]),
+            "--expected-base-version", str(current),
+            "--expected-target-version", str(version),
+            cwd=tree,
+        ))
         if applied.get("ok") is not True or (tree / "VERSION").read_text().strip() != version:
             raise ValueError("VERSION apply failed or became stale")
         (tree / "CHANGELOG.md").write_text(release_changelog(original, plan["release_notes"], version))
@@ -625,7 +628,7 @@ def observe_release(root, config, folder, deadline, command, task):
     assets = gh("api", "--paginate", "--slurp", f"repos/{config['repository']}/releases/{release['id']}/assets?per_page=100")
     assets = [row for page in assets for row in page]
     names = [row["name"] for row in assets if row.get("state") == "uploaded" and row.get("size", 0) > 0]
-    required = {f"options-monitor-{tag}.tar.gz", "om-agent-spec.json", "VERSION", "om-plugins.json", "om-plugins.md"}
+    required = {f"options-monitor-{tag}.tar.gz", "om-schema.json", "VERSION", "om-plugins.json", "om-plugins.md"}
     lock = json.loads((Path(task["worktree"]) / "scripts/runtime_bundle.lock.json").read_text())
     for platform in lock["release_platforms"]:
         stem = f"options-monitor-{tag}-{platform}.tar.gz"

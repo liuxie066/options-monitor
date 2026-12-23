@@ -18,7 +18,7 @@
 | `notify_symbols.py`、legacy renderer、`alert_engine.py` 用户正文投影 | 修手工兼容入口的渲染崩溃、错字、漏字段和 alert 误报；不增加新正文能力 | scheduled 与 preview 用户正文进入 Daily Brief service / repository / renderer | 普通 tick 已不再写 `symbols_notification.txt` / `symbols_alerts.txt`；待 `--stage-only alert|notify` 和 direct module caller 清零后删除 legacy 实现 |
 | lifecycle / position projection / current decision / cash conversion / order fee migration 与 `ledger.api` migration re-export | 修 inventory、verify、apply、幂等、replay、readback 和旧事实对账 | 日常能力进入 `ledger.commands`、`ledger.queries`、projection；cash / fee 新语义在写入时形成 canonical provenance | 生产 inventory / pending 为零，CLI 已直连 migration owner，`ledger.api` 不再有 caller 后移除 re-export |
 | ignored OI / volume flags、`OM_SECRET_BACKEND=env`、旧 credential env、`--config-path` alias、service credential migration | 保持旧调用可解析；修显式兼容路径 | 策略参数进入 Candidate Engine + YAML；secret 进入 Keychain / systemd credentials；参数使用现行 canonical 名称 | 运行诊断、CI、生产 unit、文档和 caller 均不再使用后删除；不得借兼容入口增加新 secret 或参数 |
-| `python -m src.application.*` 旧入口、option-position repository wrapper、Futu combined client | 修现有参数解析或旧 backend 崩溃；wrapper 只转调 | 人工入口使用 `./om`，结构化入口使用 `./om-agent`；能力进入现有 application facade 或 capability client | caller 和测试完成迁移后删除 wrapper / `__main__`；已退休 candidate CSV 参数只保持拒绝，不得复活写出 |
+| `python -m src.application.*` 旧入口、option-position repository wrapper、Futu combined client | 修现有参数解析或旧 backend 崩溃；wrapper 只转调 | 人工与结构化入口统一使用 `./om`（`--schema` / `--json`）；能力进入现有 application facade 或 capability client | caller 和测试完成迁移后删除 wrapper / `__main__`；已退休 candidate CSV 参数只保持拒绝，不得复活写出 |
 | `compatibility_amount`、旧 fees / fee、旧 market 列、非 Futu `fetch_source` 名字 | 只读旧事实并保持审计可解释；冲突继续 fail closed | 新费用进入 fee provenance，新持仓字段进入当前 portfolio schema；实际行情读取保持 Futu / OpenD owner | 历史事实和兼容 reader 无引用后，按独立数据迁移与 readback 证据删除 |
 
 手工告警入口 `run_alert_engine` 和 `python -m src.application.alert_engine` 的当前摘要是必需输入：
@@ -83,3 +83,13 @@ account 子进程配置权威只绑定
 ## OptionBench 采集与打包解耦退役（2026-12-03）
 
 经用户批准，OM 与 OptionBench 完成全面解耦：移除生产热路径 `research_prescreen` 写入、9 个纯 OB 研究采集模块及 15 个 CLI 子命令、`om_strategy_core` wheel 打包壳、`strategy_sample_verify` 离线核对模块、以及 `domain/domain/performance/strategy_evaluation.py` 中的离线组合估值模拟器与 `cash_conversion.py` 的 2 个纯 OB FX 投影函数。`domain/domain/strategy_core.py`（含 `runtime_identity()`）、休市正股收盘估值与原生日历资格（`eligible_stock_marks`、`completed_daily_close_market`、`completed_stock_close_reference`、`trading_calendar_dates`、`intraday_trading_age_from_calendar`）、以及 OM 自身运维研究工具（`collect`/`handoff`、`storage_baseline`/`storage_gc`、`historical_cleanup`、`archive_*`）全部保留。退役记录见 `docs/public_surface_retirements.json`。
+
+## 外部 CLI Tool Gateway（`./om tools` / `./om-agent`）退役（OM #1551 阶段 3）
+
+经用户批准，外部 CLI Tool Gateway 对外正式退役：
+
+- 物理移除根目录 `om-agent`、旧网关包 `src.interfaces.agent`（含 `__init__` 与 `cli`）、旧安装脚本 `install_agent_plugin.sh` 与发布附件 `om-agent-spec.json`，并在 `docs/public_surface_retirements.json` 完成公开面退役登记。
+- 外部 Agent、人工与脚本统一通过原生 `./om` CLI（离线 `./om --version` / `./om --schema` / `./om <cmd> --schema` / `--json`）及仓库根目录 `SKILL.md` 交互；发布附件切换为 `om-schema.json`。
+- 调用已退役的 `./om tools ...` 在运行环境发现之前离线返回退出码 `2`：`--schema` 统一走 `handle_schema_request` 返回单一 `UNKNOWN_COMMAND` JSON；普通 `tools` 命令在 `--json` / `--format json` 下返回单一 `COMMAND_RETIRED` JSON，非 JSON 模式写 stderr。
+- 飞书确定性斜杠命令（`src/application/bot/control/`）与本机可选 `/prompt`（`src/application/analysis/`，无本机 `codex` 即关闭）完整保留；`agent_tool_registry` / `execute_tool` / `agent_tools/`（含 `project_context`、`project_files`）明确定位并收口为 OM 内置 Bot 私有内部模块，不对外作为 CLI Tool Gateway 暴露。
+- 跨版本升级迁移边界：已发布的旧控制器内部仍依赖 `om-agent` / `om-agent-spec.json`，无法直接由旧实例原地跨入阶段 3+；首次跨界须按 `docs/RELEASE_PROCESS.md` 约定由独立目录中的新控制器执行 `./om update apply`，受管实例确认无需回滚后再由操作者手动清理 `~/.local/bin/om-agent`。

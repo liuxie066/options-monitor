@@ -43,7 +43,7 @@ YAML 编写层与运行时 JSON 校验层均已收紧为阶段 2 硬报错 `CONF
 
 同实例根目录已有兼容 `config.bot.json` 时，YAML 配置事务把它与 `resolved/config.bot.json` 一并列入预览、发布和失败补偿；配置入口成功后逐一回读。保留原默认路径优先级及显式路径消费者，避免发布新快照后仍消费旧开关；没有旧文件时不新建兼容副本。
 
-人工维护监控清单使用 `om symbols list|add|rm|edit --market us|hk`；写命令默认预览，`--apply` 经既有配置事务发布 YAML、已配置市场和 Bot 的快照。无显式 `--config-yaml` 时，YAML 默认位置跟随当前运行目录（`OM_RUNTIME_ROOT`、用户记录、repo 回退）；显式 `--config-yaml` 可选择另一实例。外部 Agent 使用 `om-agent run --tool manage_symbols`，其输入和写入门禁由 `om-agent spec` 定义。两类入口不直接写生成的 JSON。
+人工维护监控清单使用 `om symbols list|add|rm|edit --market us|hk`；写命令默认预览，`--apply` 经既有配置事务发布 YAML、已配置市场和 Bot 的快照。无显式 `--config-yaml` 时，YAML 默认位置跟随当前运行目录（`OM_RUNTIME_ROOT`、用户记录、repo 回退）；显式 `--config-yaml` 可选择另一实例。外部 Agent 同样使用原生 `om symbols ... --json`（写操作须带预演返回的 `--expected-source-sha256`，详见根目录 `SKILL.md`）。两类入口不直接写生成的 JSON。
 
 ## 升级共享 venv 保留数
 
@@ -485,7 +485,7 @@ git diff --check
 
 ## Secrets 与本机设置
 
-env-file 默认保存非秘密本机设置、external holdings 表引用和 Tool Gateway 写入开关。
+env-file 默认保存非秘密本机设置和外部配置引用（旧外部 Tool Gateway 已退役，`OM_AGENT_ENABLE_WRITE_TOOLS` 仅保留给内部兼容模块）。
 固定注册表中的 LLM API key、Feishu App Secret 和入站操作密钥使用 Keychain / systemd credentials，
 见 [Secret Storage](docs/SECRET_STORAGE.md)；`OM_SECRET_BACKEND=env` 仅用于显式兼容。
 长桥按[有效环境凭据合同](#可选能力与长桥账户)读取专属前缀的凭据，不属于固定逻辑名注册表。

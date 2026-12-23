@@ -85,24 +85,34 @@ def test_scanners_require_multiplier() -> None:
     assert call_metrics(call_row, avg_cost=80.0) is None
 
 
-def test_agent_launcher_spec_contract() -> None:
+def test_native_cli_version_and_schema_contract() -> None:
     base = _ensure_repo_on_path()
-    om_agent = (base / "om-agent").resolve()
-    p = subprocess.run(
-        [str(om_agent), "spec"],
+    om = (base / "om").resolve()
+    v_proc = subprocess.run(
+        [str(om), "--version", "--json"],
         cwd=str(base),
         capture_output=True,
         text=True,
         check=True,
     )
-    payload = json.loads(p.stdout)
-    assert payload["schema_version"] == "1.0"
-    assert any(str(x.get("name")) == "manage_symbols" for x in payload.get("tools", []))
-    assert any(str(x.get("name")) == "close_advice_read" for x in payload.get("tools", []))
-    assert not any(
-        str(x.get("name")) in {"prepare_close_advice_inputs", "close_advice", "get_close_advice"}
-        for x in payload.get("tools", [])
+    v_payload = json.loads(v_proc.stdout)
+    assert v_payload["ok"] is True
+    assert v_payload["data"]["network_checked"] is False
+
+    s_proc = subprocess.run(
+        [str(om), "--schema"],
+        cwd=str(base),
+        capture_output=True,
+        text=True,
+        check=True,
     )
+    payload = json.loads(s_proc.stdout)
+    assert payload["cli"] == "om"
+    assert payload["legacy_compat_entries"] == []
+    assert "symbols" in payload["resources"]
+    assert "close-advice" in payload["resources"]
+    assert "tools" not in payload["resources"]
+    assert not (base / "om-agent").exists()
 
 
 def test_installed_global_wrappers_work_outside_release_cwd() -> None:
@@ -122,7 +132,6 @@ def test_installed_global_wrappers_work_outside_release_cwd() -> None:
         release_root.symlink_to(base, target_is_directory=True)
         current.symlink_to(release_root, target_is_directory=True)
         _write_managed_wrapper(bin_dir / "om", current / "om")
-        _write_managed_wrapper(bin_dir / "om-agent", current / "om-agent")
         env_file = outside / "settings.env"
         env_file.write_text("", encoding="utf-8")
 
@@ -134,9 +143,7 @@ def test_installed_global_wrappers_work_outside_release_cwd() -> None:
         env["OM_SECRET_BACKEND"] = "env"
 
         om_wrapper = (bin_dir / "om").read_text(encoding="utf-8")
-        om_agent_wrapper = (bin_dir / "om-agent").read_text(encoding="utf-8")
         assert f'exec "{current / "om"}" "$@"' in om_wrapper
-        assert f'exec "{current / "om-agent"}" "$@"' in om_agent_wrapper
 
         help_proc = subprocess.run(
             ["om", "--help"],
@@ -280,16 +287,17 @@ def test_installed_global_wrappers_work_outside_release_cwd() -> None:
         assert (outside / "support" / support_payload["data"]["bundle_name"]).exists()
         assert "bundle_path" not in support_payload["data"]
 
-        spec_proc = subprocess.run(
-            ["om-agent", "spec"],
+        schema_proc = subprocess.run(
+            ["om", "--schema"],
             cwd=str(outside),
             capture_output=True,
             text=True,
             check=True,
             env=env,
         )
-        spec_payload = json.loads(spec_proc.stdout)
-        assert spec_payload["name"] == "options-monitor-local-tools"
+        schema_payload = json.loads(schema_proc.stdout)
+        assert schema_payload["cli"] == "om"
+        assert schema_payload["legacy_compat_entries"] == []
 
 
 def test_support_bundle_cli_writes_redacted_bundle() -> None:
@@ -379,41 +387,47 @@ def test_agent_yaml_init_builds_markets_from_shared_authoring() -> None:
             assert cfg["symbols"][0]["broker"] == market.upper()
 
 
-def test_agent_launcher_add_futu_account() -> None:
+def test_cli_add_futu_account() -> None:
     base = _ensure_repo_on_path()
-    om_agent = (base / "om-agent").resolve()
+    om = (base / "om").resolve()
     with tempfile.TemporaryDirectory() as td:
         output_dir = Path(td)
         config_yaml_path, runtime_path = _init_yaml_authoring_config(output_dir=output_dir)
-        write_env = {**os.environ, "OM_AGENT_ENABLE_WRITE_TOOLS": "true"}
+
+        preview_p = subprocess.run(
+            [
+                str(om), "--no-local-env-file", "--json", "accounts", "add",
+                "--market", "us",
+                "--config-yaml", str(config_yaml_path),
+                "--rebuild-runtime-root", str(output_dir),
+                "--account-label", "sy",
+                "--account-type", "futu",
+                "--futu-acc-id", "381756479859383816",
+                "--futu-host", "127.0.0.1",
+                "--futu-port", "11112",
+                "--trd-env", "SIMULATE",
+            ],
+            cwd=str(base), capture_output=True, text=True, check=True,
+        )
+        preview = json.loads(preview_p.stdout)
+        sha = preview["data"]["source_revision"]["before_sha256"]
 
         add_p = subprocess.run(
             [
-                str(om_agent),
-                "add-account",
-                "--market",
-                "us",
-                "--config-yaml",
-                str(config_yaml_path),
-                "--rebuild-runtime-root",
-                str(output_dir),
-                "--account-label",
-                "sy",
-                "--account-type",
-                "futu",
-                "--futu-acc-id",
-                "381756479859383816",
-                "--futu-host",
-                "127.0.0.1",
-                "--futu-port",
-                "11112",
-                "--confirm",
+                str(om), "--no-local-env-file", "--json", "accounts", "add",
+                "--market", "us",
+                "--config-yaml", str(config_yaml_path),
+                "--rebuild-runtime-root", str(output_dir),
+                "--account-label", "sy",
+                "--account-type", "futu",
+                "--futu-acc-id", "381756479859383816",
+                "--futu-host", "127.0.0.1",
+                "--futu-port", "11112",
+                "--trd-env", "SIMULATE",
+                "--apply", "--confirm",
+                "--expected-source-sha256", sha,
             ],
-            cwd=str(base),
-            capture_output=True,
-            text=True,
-            check=True,
-            env=write_env,
+            cwd=str(base), capture_output=True, text=True, check=True,
         )
         payload = json.loads(add_p.stdout)
         source = yaml.safe_load(config_yaml_path.read_text(encoding="utf-8"))
@@ -427,9 +441,9 @@ def test_agent_launcher_add_futu_account() -> None:
         assert "source_by_account" not in current["portfolio"]
 
 
-def test_agent_launcher_account_write_gate_and_dry_run() -> None:
+def test_cli_account_write_gate_and_preview() -> None:
     base = _ensure_repo_on_path()
-    om_agent = (base / "om-agent").resolve()
+    om = (base / "om").resolve()
     with tempfile.TemporaryDirectory() as td:
         output_dir = Path(td)
         config_yaml_path, _runtime_path = _init_yaml_authoring_config(output_dir=output_dir)
@@ -437,56 +451,38 @@ def test_agent_launcher_account_write_gate_and_dry_run() -> None:
 
         blocked = subprocess.run(
             [
-                str(om_agent),
-                "add-account",
-                "--market",
-                "us",
-                "--config-yaml",
-                str(config_yaml_path),
-                "--rebuild-runtime-root",
-                str(output_dir),
-                "--account-label",
-                "ext1",
-                "--account-type",
-                "futu",
+                str(om), "--no-local-env-file", "--json", "accounts", "add",
+                "--market", "us",
+                "--config-yaml", str(config_yaml_path),
+                "--rebuild-runtime-root", str(output_dir),
+                "--account-label", "ext1",
+                "--account-type", "futu",
+                "--futu-acc-id", "381756479859383816",
+                "--futu-host", "127.0.0.1",
+                "--futu-port", "11112",
+                "--trd-env", "SIMULATE",
+                "--apply",
             ],
-            cwd=str(base),
-            capture_output=True,
-            text=True,
-            check=False,
-            env={**os.environ, "OM_AGENT_ENABLE_WRITE_TOOLS": ""},
+            cwd=str(base), capture_output=True, text=True, check=False,
         )
         assert blocked.returncode == 2
         blocked_payload = json.loads(blocked.stdout)
-        assert blocked_payload["error"]["code"] == "PERMISSION_DENIED"
+        assert blocked_payload["error"]["code"] == "CONFIRMATION_REQUIRED"
 
         dry_run = subprocess.run(
             [
-                str(om_agent),
-                "add-account",
-                "--market",
-                "us",
-                "--config-yaml",
-                str(config_yaml_path),
-                "--rebuild-runtime-root",
-                str(output_dir),
-                "--account-label",
-                "ext1",
-                "--account-type",
-                "futu",
-                "--futu-acc-id",
-                "381756479859383816",
-                "--futu-host",
-                "127.0.0.1",
-                "--futu-port",
-                "11112",
-                "--dry-run",
+                str(om), "--no-local-env-file", "--json", "accounts", "add",
+                "--market", "us",
+                "--config-yaml", str(config_yaml_path),
+                "--rebuild-runtime-root", str(output_dir),
+                "--account-label", "ext1",
+                "--account-type", "futu",
+                "--futu-acc-id", "381756479859383816",
+                "--futu-host", "127.0.0.1",
+                "--futu-port", "11112",
+                "--trd-env", "SIMULATE",
             ],
-            cwd=str(base),
-            capture_output=True,
-            text=True,
-            check=True,
-            env={**os.environ},
+            cwd=str(base), capture_output=True, text=True, check=True,
         )
         payload = json.loads(dry_run.stdout)
         source = yaml.safe_load(config_yaml_path.read_text(encoding="utf-8"))
@@ -497,33 +493,23 @@ def test_agent_launcher_account_write_gate_and_dry_run() -> None:
         assert "ext1" not in source["accounts"]
 
 
-def test_agent_launcher_rejects_retired_account_options() -> None:
+def test_cli_rejects_retired_account_options() -> None:
     base = _ensure_repo_on_path()
-    om_agent = (base / "om-agent").resolve()
+    om = (base / "om").resolve()
     with tempfile.TemporaryDirectory() as td:
         output_dir = Path(td)
         config_yaml_path, runtime_path = _init_yaml_authoring_config(output_dir=output_dir)
         add_p = subprocess.run(
             [
-                str(om_agent),
-                "add-account",
-                "--market",
-                "us",
-                "--config-yaml",
-                str(config_yaml_path),
-                "--rebuild-runtime-root",
-                str(output_dir),
-                "--account-label",
-                "sy",
-                "--account-type",
-                "futu",
-                "--holdings-account",
-                "sy",
+                str(om), "--no-local-env-file", "accounts", "add",
+                "--market", "us",
+                "--config-yaml", str(config_yaml_path),
+                "--rebuild-runtime-root", str(output_dir),
+                "--account-label", "sy",
+                "--account-type", "futu",
+                "--holdings-account", "sy",
             ],
-            cwd=str(base),
-            capture_output=True,
-            text=True,
-            check=False,
+            cwd=str(base), capture_output=True, text=True, check=False,
         )
         assert add_p.returncode != 0
         assert "unrecognized arguments" in add_p.stderr
@@ -533,16 +519,15 @@ def test_agent_launcher_rejects_retired_account_options() -> None:
         assert "sy" not in current["account_settings"]
 
 
-def test_agent_launcher_edit_futu_account() -> None:
+def test_cli_edit_futu_account() -> None:
     base = _ensure_repo_on_path()
-    om_agent = (base / "om-agent").resolve()
+    om = (base / "om").resolve()
     with tempfile.TemporaryDirectory() as td:
         output_dir = Path(td)
         config_yaml_path, runtime_path = _init_yaml_authoring_config(output_dir=output_dir)
-        write_env = {**os.environ, "OM_AGENT_ENABLE_WRITE_TOOLS": "true"}
-        subprocess.run(
+        add_prev = json.loads(subprocess.run(
             [
-                str(om_agent), "add-account",
+                str(om), "--no-local-env-file", "--json", "accounts", "add",
                 "--market", "us",
                 "--config-yaml", str(config_yaml_path),
                 "--rebuild-runtime-root", str(output_dir),
@@ -551,14 +536,31 @@ def test_agent_launcher_edit_futu_account() -> None:
                 "--futu-acc-id", "381756479859383815",
                 "--futu-host", "127.0.0.1",
                 "--futu-port", "11112",
-                "--confirm",
+                "--trd-env", "SIMULATE",
             ],
-            cwd=str(base), capture_output=True, text=True, check=True, env=write_env,
+            cwd=str(base), capture_output=True, text=True, check=True,
+        ).stdout)
+        subprocess.run(
+            [
+                str(om), "--no-local-env-file", "--json", "accounts", "add",
+                "--market", "us",
+                "--config-yaml", str(config_yaml_path),
+                "--rebuild-runtime-root", str(output_dir),
+                "--account-label", "sy",
+                "--account-type", "futu",
+                "--futu-acc-id", "381756479859383815",
+                "--futu-host", "127.0.0.1",
+                "--futu-port", "11112",
+                "--trd-env", "SIMULATE",
+                "--apply", "--confirm",
+                "--expected-source-sha256", add_prev["data"]["source_revision"]["before_sha256"],
+            ],
+            cwd=str(base), capture_output=True, text=True, check=True,
         )
 
-        edit_p = subprocess.run(
+        edit_prev = json.loads(subprocess.run(
             [
-                str(om_agent), "edit-account",
+                str(om), "--no-local-env-file", "--json", "accounts", "edit",
                 "--market", "us",
                 "--config-yaml", str(config_yaml_path),
                 "--rebuild-runtime-root", str(output_dir),
@@ -567,9 +569,24 @@ def test_agent_launcher_edit_futu_account() -> None:
                 "--futu-acc-id", "381756479859383816",
                 "--futu-host", "127.0.0.1",
                 "--futu-port", "11112",
-                "--confirm",
             ],
-            cwd=str(base), capture_output=True, text=True, check=True, env=write_env,
+            cwd=str(base), capture_output=True, text=True, check=True,
+        ).stdout)
+        edit_p = subprocess.run(
+            [
+                str(om), "--no-local-env-file", "--json", "accounts", "edit",
+                "--market", "us",
+                "--config-yaml", str(config_yaml_path),
+                "--rebuild-runtime-root", str(output_dir),
+                "--account-label", "sy",
+                "--account-type", "futu",
+                "--futu-acc-id", "381756479859383816",
+                "--futu-host", "127.0.0.1",
+                "--futu-port", "11112",
+                "--apply", "--confirm",
+                "--expected-source-sha256", edit_prev["data"]["source_revision"]["before_sha256"],
+            ],
+            cwd=str(base), capture_output=True, text=True, check=True,
         )
         payload = json.loads(edit_p.stdout)
         source = yaml.safe_load(config_yaml_path.read_text(encoding="utf-8"))
@@ -586,16 +603,15 @@ def test_agent_launcher_edit_futu_account() -> None:
         assert "source_by_account" not in current["portfolio"]
 
 
-def test_agent_launcher_remove_account_updates_runtime_config() -> None:
+def test_cli_remove_account_updates_runtime_config() -> None:
     base = _ensure_repo_on_path()
-    om_agent = (base / "om-agent").resolve()
+    om = (base / "om").resolve()
     with tempfile.TemporaryDirectory() as td:
         output_dir = Path(td)
         config_yaml_path, runtime_path = _init_yaml_authoring_config(output_dir=output_dir)
-        write_env = {**os.environ, "OM_AGENT_ENABLE_WRITE_TOOLS": "true"}
-        subprocess.run(
+        add_prev = json.loads(subprocess.run(
             [
-                str(om_agent), "add-account",
+                str(om), "--no-local-env-file", "--json", "accounts", "add",
                 "--market", "us",
                 "--config-yaml", str(config_yaml_path),
                 "--rebuild-runtime-root", str(output_dir),
@@ -604,21 +620,49 @@ def test_agent_launcher_remove_account_updates_runtime_config() -> None:
                 "--futu-acc-id", "381756479859383816",
                 "--futu-host", "127.0.0.1",
                 "--futu-port", "11112",
-                "--confirm",
+                "--trd-env", "SIMULATE",
             ],
-            cwd=str(base), capture_output=True, text=True, check=True, env=write_env,
+            cwd=str(base), capture_output=True, text=True, check=True,
+        ).stdout)
+        subprocess.run(
+            [
+                str(om), "--no-local-env-file", "--json", "accounts", "add",
+                "--market", "us",
+                "--config-yaml", str(config_yaml_path),
+                "--rebuild-runtime-root", str(output_dir),
+                "--account-label", "sy",
+                "--account-type", "futu",
+                "--futu-acc-id", "381756479859383816",
+                "--futu-host", "127.0.0.1",
+                "--futu-port", "11112",
+                "--trd-env", "SIMULATE",
+                "--apply", "--confirm",
+                "--expected-source-sha256", add_prev["data"]["source_revision"]["before_sha256"],
+            ],
+            cwd=str(base), capture_output=True, text=True, check=True,
         )
 
-        remove_p = subprocess.run(
+        rm_prev = json.loads(subprocess.run(
             [
-                str(om_agent), "remove-account",
+                str(om), "--no-local-env-file", "--json", "accounts", "remove",
                 "--market", "us",
                 "--config-yaml", str(config_yaml_path),
                 "--rebuild-runtime-root", str(output_dir),
                 "--account-label", "user1",
-                "--confirm",
             ],
-            cwd=str(base), capture_output=True, text=True, check=True, env=write_env,
+            cwd=str(base), capture_output=True, text=True, check=True,
+        ).stdout)
+        remove_p = subprocess.run(
+            [
+                str(om), "--no-local-env-file", "--json", "accounts", "remove",
+                "--market", "us",
+                "--config-yaml", str(config_yaml_path),
+                "--rebuild-runtime-root", str(output_dir),
+                "--account-label", "user1",
+                "--apply", "--confirm",
+                "--expected-source-sha256", rm_prev["data"]["source_revision"]["before_sha256"],
+            ],
+            cwd=str(base), capture_output=True, text=True, check=True,
         )
         payload = json.loads(remove_p.stdout)
         source = yaml.safe_load(config_yaml_path.read_text(encoding="utf-8"))
@@ -633,17 +677,12 @@ def test_agent_launcher_remove_account_updates_runtime_config() -> None:
         assert "user1" not in current["trade_intake"]["account_mapping"]["futu"].values()
 
 
-def test_agent_launcher_spec_prefers_broker_field() -> None:
-    base = _ensure_repo_on_path()
-    om_agent = (base / "om-agent").resolve()
-    p = subprocess.run(
-        [str(om_agent), "spec"],
-        cwd=str(base),
-        capture_output=True,
-        text=True,
-        check=True,
-    )
-    payload = json.loads(p.stdout)
+def test_internal_tool_manifest_prefers_broker_field() -> None:
+    _ensure_repo_on_path()
+    from src.application.tool_execution import build_tool_manifest
+
+    payload = build_tool_manifest()
+    assert payload["scope"] == "internal_bot_only"
     tool = next(item for item in payload["tools"] if item["name"] == "query_cash_headroom")
     assert "broker" in tool["input_schema"]
     assert "data_config" in tool["input_schema"]
@@ -651,17 +690,17 @@ def test_agent_launcher_spec_prefers_broker_field() -> None:
 
 def main() -> None:
     test_scanners_require_multiplier()
-    test_agent_launcher_spec_contract()
+    test_native_cli_version_and_schema_contract()
     test_installed_global_wrappers_work_outside_release_cwd()
     test_support_bundle_cli_writes_redacted_bundle()
-    test_agent_launcher_spec_prefers_broker_field()
+    test_internal_tool_manifest_prefers_broker_field()
     test_agent_yaml_init_minimal_config()
     test_agent_yaml_init_builds_markets_from_shared_authoring()
-    test_agent_launcher_add_futu_account()
-    test_agent_launcher_account_write_gate_and_dry_run()
-    test_agent_launcher_rejects_retired_account_options()
-    test_agent_launcher_edit_futu_account()
-    test_agent_launcher_remove_account_updates_runtime_config()
+    test_cli_add_futu_account()
+    test_cli_account_write_gate_and_preview()
+    test_cli_rejects_retired_account_options()
+    test_cli_edit_futu_account()
+    test_cli_remove_account_updates_runtime_config()
     print('OK (smoke)')
 
 

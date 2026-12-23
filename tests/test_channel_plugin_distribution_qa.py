@@ -218,7 +218,7 @@ def qa(tmp_path, qa_python):
     shutil.copy2(ROOT/'VERSION', root/'VERSION')
     (root/'requirements').mkdir()
     shutil.copy2(ROOT/'requirements/longbridge.txt', root/'requirements/longbridge.txt')
-    for name in ('om', 'om-agent'):
+    for name in ('om', 'SKILL.md'):
         shutil.copy2(ROOT/name, root/name)
     for item in plugin_runtime.PLUGINS.values():
         target = root/'plugins'/item['source']/'pyproject.toml'

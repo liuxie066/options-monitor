@@ -12,8 +12,8 @@ Limitations: this captures Python import edges only. It does not see dynamic imp
 
 ## Summary
 
-- Python files scanned: 1681 (`src`: 671, `domain`: 116, `scripts`: 40, `tests`: 854)
-- Internal import edges: 15347 total, 5043 production/script edges excluding tests
+- Python files scanned: 1680 (`src`: 669, `domain`: 116, `scripts`: 40, `tests`: 855)
+- Internal import edges: 15380 total, 5038 production/script edges excluding tests
 - Parse errors: 0
 - Boundary guard status: **PASS**
 - Production module cycles: 0
@@ -39,7 +39,7 @@ flowchart LR
   domain_services -->|2| storage
   infrastructure -->|48| application
   infrastructure -->|9| domain
-  interfaces -->|299| application
+  interfaces -->|296| application
   interfaces -->|5| domain
   interfaces -->|6| infrastructure
   scripts -->|129| application
@@ -50,11 +50,11 @@ flowchart LR
   scripts -->|2| tests
   src -->|1| application
   storage -->|1| domain
-  tests -->|7570| application
+  tests -->|7599| application
   tests -->|1007| domain
   tests -->|2| domain_services
   tests -->|545| infrastructure
-  tests -->|604| interfaces
+  tests -->|613| interfaces
   tests -->|108| scripts
   tests -->|79| storage
 ```
@@ -64,7 +64,7 @@ flowchart LR
 | from | to | imports |
 |---|---|---|
 | application | domain | 929 |
-| interfaces | application | 299 |
+| interfaces | application | 296 |
 | application | infrastructure | 248 |
 | scripts | application | 129 |
 | application | storage | 67 |
@@ -87,9 +87,9 @@ flowchart LR
 
 | from | to | imports |
 |---|---|---|
-| tests | application | 7570 |
+| tests | application | 7599 |
 | tests | domain | 1007 |
-| tests | interfaces | 604 |
+| tests | interfaces | 613 |
 | tests | infrastructure | 545 |
 | tests | scripts | 108 |
 | tests | storage | 79 |
@@ -102,7 +102,7 @@ The full compressed Mermaid graph is in [`docs/dependency_graph.mmd`](dependency
 | from | to | imports |
 |---|---|---|
 | src.application | domain.domain | 478 |
-| src.interfaces | src.application | 251 |
+| src.interfaces | src.application | 249 |
 | src.application.ledger | domain.domain | 199 |
 | src.application | src.infrastructure | 185 |
 | scripts | src.application | 102 |
@@ -143,9 +143,9 @@ The full compressed Mermaid graph is in [`docs/dependency_graph.mmd`](dependency
 | domain.domain.engine | domain.domain | 8 |
 | src.application.positions | src.application.ledger | 7 |
 | src.application.positions | src.infrastructure | 7 |
-| src.interfaces | src.application.settings | 7 |
 | domain.domain | domain.domain.engine | 7 |
 | src.application.multi_tick | domain.domain | 6 |
+| src.interfaces | src.application.settings | 6 |
 | src.interfaces | src.infrastructure | 6 |
 | src.interfaces | src.application.ledger | 6 |
 | domain.services | domain.domain | 6 |
@@ -187,14 +187,14 @@ Package-level cycles are expected to be noisier because many flat `src.applicati
 
 | module | incoming imports |
 |---|---|
-| src.application.agent_tool_contracts | 159 |
+| src.application.agent_tool_contracts | 158 |
 | domain.domain.symbol_identity | 117 |
 | src.application.ledger.api | 110 |
 | src.application.payload_helpers | 97 |
 | domain.domain.trade_contract_identity | 88 |
 | src.application.account_config | 85 |
 | domain.domain.option_position_identity | 79 |
-| src.application.agent_tool_config | 74 |
+| src.application.agent_tool_config | 73 |
 | src.infrastructure.io_utils | 61 |
 | src.application.runtime_paths | 61 |
 | domain.domain.decision_state_fingerprint | 61 |
@@ -226,7 +226,7 @@ Package-level cycles are expected to be noisier because many flat `src.applicati
 ## Reading
 
 - `src.interfaces` is a thin facade by intent. Keep `src.interfaces.cli.main` as the public `om` dispatcher, and keep command-specific application imports in focused `src.interfaces.cli.*_ops` owners.
-- `src.application.agent_tools` owns Tool Gateway tool metadata and execution; keep each domain `TOOLS` module aligned with registry discovery and permission tests.
+- `src.application.agent_tools` owns internal Bot-private tool metadata and execution; keep each domain `TOOLS` module aligned with internal Bot registry discovery and permission tests.
 - The strongest production dependency remains `src.application -> domain.domain`, which is the intended direction: application orchestration calls deterministic domain policy.
 - `src.application -> src.infrastructure` is also expected, but new external-system access should stay in infrastructure adapters rather than leaking directly into domain code.
 - Keep shared constants and pure config-section helpers in neutral modules rather than importing them across feature owners.

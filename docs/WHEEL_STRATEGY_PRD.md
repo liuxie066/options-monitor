@@ -620,11 +620,10 @@ Wheel 不新增独立 `wheel_read` 工具。批次、生命周期、启动或终
 候选、未消费 intent 和待确认关联从现有读取面返回：
 
 ```bash
-./om-agent run --tool option_positions_read \
-  --input-json '{"config_key":"us","action":"assigned-stock","account":"lx"}'
+./om option-positions assigned-stock --config-key us --account lx --json
 ```
 
-手动结束通过 Agent 工具 `wheel_end` 提供：
+手动结束通过 `./om wheel end` 提供（详见 `./om wheel end --schema`）：
 
 - 默认 dry-run，返回精确 `stock_lot_id`、当前状态和预计变化；
 - 非 dry-run 必须启用 Agent 写工具并传入 `apply=true` 和 `confirm=true`；

@@ -127,7 +127,7 @@ om daily-brief latest
 - `om wheel`：沿用账户层激活和策略确认。
 - Combo：沿用 `symbols edit` 的 yield_enhancement 高级配置，无第二套总开关。
 
-账本、交易审核、研究、诊断包和升级等高级入口仍在 `om help all`。统一推荐 `om`：结构化工具见 `om tools spec`，自然语言助手用 `om bot`；`om-agent` 以及 Bot 的 `om agent` / `om assistant` 别名保留兼容。
+账本、交易审核、研究、诊断包和升级等高级入口仍在 `om help all`。对外统一使用原生 `om`：外部 Agent / 脚本使用 `om --version`、`om --schema`、`--json`（详见根目录 `SKILL.md`），内置自然语言与斜杠助手用 `om bot`（`om agent` / `om assistant` 保留 Bot 兼容别名）；旧 `om tools` 与 `om-agent` 已对外退役。
 
 ## 5. 可选：Feishu long-connection
 

@@ -16,7 +16,6 @@ position lots、生命周期 case 或 OpenD 数据。
 ./om quality integrity-status --json
 ./om quality cutover --evidence <cutover-evidence.json>
 ./om quality cutover --evidence <cutover-evidence.json> --apply
-./om-agent run --tool quality_status --input-json '{}'
 ```
 
 首次 baseline 或人工强制权威对账使用默认 `refresh`；15 分钟常规定时器使用
@@ -42,7 +41,7 @@ unexplained/legacy read、静态 consumer inventory 与 deployment-access 证据
 市场交易日列表和本地 `position_lots` 控制状态哈希，不保存账户 ID、完整持仓或
 OpenD 原始响应。
 
-读取结果使用 `./om quality status --json` 或 `quality_status` Tool Gateway 工具。
+读取结果使用 `./om quality status --json`（内置 Bot 通过内部私有 `quality_status` 适配器复用同一只读检查）。
 HTTP 服务和外部 Hub 接入已退役；本地检查、artifact 和业务门禁继续保留。
 静态 consumer inventory 已移除 HTTP reader；旧 inventory 的 cutover 证据或激活回执
 不再匹配当前程序，须按现有 cutover 流程重新验证，不能自动改写旧回执。

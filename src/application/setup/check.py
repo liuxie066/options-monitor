@@ -87,7 +87,7 @@ def run_setup_check(
     if bundle_declared:
         try:
             manifest = runtime_bundle.load_manifest(
-                root, expected_platform=runtime_bundle.current_platform(), verify_files=True,
+                root, expected_platform=runtime_bundle.current_platform(), verify_files=True, allow_legacy_bundle=True,
             )
         except runtime_bundle.RuntimeBundleError as exc:
             add("install.runtime_bundle", "error", str(exc), hint=bundle_repair)

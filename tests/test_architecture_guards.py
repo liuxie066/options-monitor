@@ -251,11 +251,25 @@ def test_bot_runtime_does_not_import_old_bot_or_shell_tool_gateway() -> None:
     assert shell_offenders == []
 
 
-def test_public_tool_gateway_does_not_import_or_expose_bot_runtime() -> None:
+def test_internal_bot_tool_modules_stay_isolated_and_external_gateway_is_retired() -> None:
     import json
 
+    assert not (ROOT / "om-agent").exists()
+    assert not (ROOT / "src" / "interfaces" / "agent").exists()
+    assert not (ROOT / "scripts" / "install_agent_plugin.sh").exists()
+    assert (ROOT / "SKILL.md").is_file()
+
+    # No production module under src/ or domain/ may import the retired src.interfaces.agent package.
+    gateway_importers = [
+        f"{path.relative_to(ROOT)}:{module}"
+        for root_dir in (ROOT / "src", ROOT / "domain")
+        for path in sorted(root_dir.rglob("*.py"))
+        for module in _imported_modules(path)
+        if module == "src.interfaces.agent" or module.startswith("src.interfaces.agent.")
+    ]
+    assert gateway_importers == []
+
     checked_python_files = [
-        ROOT / "src" / "interfaces" / "agent" / "cli.py",
         ROOT / "src" / "application" / "agent_tool_registry.py",
         ROOT / "src" / "application" / "tool_execution.py",
     ]
@@ -271,8 +285,6 @@ def test_public_tool_gateway_does_not_import_or_expose_bot_runtime() -> None:
         if "src.application.bot" in text or "BotRequest" in text or "ExecutionContract" in text:
             reference_offenders.append(str(path.relative_to(ROOT)))
 
-    om_agent_text = (ROOT / "om-agent").read_text(encoding="utf-8")
-    assert "bot" not in om_agent_text.lower()
     assert import_offenders == []
     assert reference_offenders == []
 
@@ -293,14 +305,8 @@ def test_public_tool_gateway_does_not_import_or_expose_bot_runtime() -> None:
         "answer_guard",
     ):
         assert forbidden not in manifest_text
-    assert manifest["launcher"]["command"] == [
-        "./om-agent",
-        "run",
-        "--tool",
-        "<tool-name>",
-        "--input-json",
-        "<json>",
-    ]
+    assert manifest["scope"] == "internal_bot_only"
+    assert "launcher" not in manifest
 
 
 def test_bot_cli_entry_wires_service_to_host_without_agent_internals() -> None:

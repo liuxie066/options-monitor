@@ -188,7 +188,7 @@ tick
 
 ### 4. 配置与控制面
 
-定义：负责用户意图、系统默认值、runtime 快照、账户/标的管理，以及 CLI / Tool Gateway / Inbound Bot 入口。
+定义：负责用户意图、系统默认值、runtime 快照、账户/标的管理，以及原生 CLI / 内置 Bot / Inbound 入口。
 
 包含模块：
 
@@ -196,7 +196,7 @@ tick
 - generated runtime config
 - account / symbol management
 - CLI
-- Tool Gateway tools
+- 私有内部应用工具适配器（供原生 CLI 与内置 Bot 复用，不对外暴露 CLI Tool Gateway）
 - Inbound
 - settings / setup / service operations
 
@@ -213,27 +213,22 @@ system defaults
 入口链路：
 
 ```text
-./om
+./om (Human & External Agents; --version / --schema / --json)
   -> src.interfaces.cli.main
-  -> application use cases
-
-./om tools (compatible: ./om-agent)
-  -> src.interfaces.agent.cli
-  -> tool_execution
   -> application use cases
 
 Feishu / WeChat / Inbound
   -> channel adapter
   -> explicit command or permission response -> deterministic Control
   -> all other text -> Bot Service -> Host -> Agent
-  -> canonical application tools and use cases
+  -> private internal agent_tool_registry / application use cases
 ```
 
 边界：
 
-- CLI / Tool Gateway / Inbound Bot 是入口和控制面，不拥有业务规则。
-- 推荐入口统一为 `om`：业务命令、`om tools` 结构化调用、`om bot` 自然语言助手；`om agent` / `om assistant` 保留 Bot 兼容语义。网关复用原解析、环境与权限，不经过人工实例自动发现。持仓评估默认人工展示，`--format json` 保留原业务 JSON；其他命令保留原有格式，详见 [Tool Reference](TOOL_REFERENCE.md#参数环境与输出兼容)。
-- Tool Gateway 工具默认应优先读现有证据；写路径必须受 preview / confirm / env gate 控制。
+- 原生 CLI 与 Inbound Bot 是入口和控制面，不拥有业务规则。
+- 对外入口统一为 `./om`：人工、外部 Agent 与脚本共用原生命令（`--version` / `--schema` / `--json`，见根目录 `SKILL.md`），内置消息助手用 `./om bot`（`om agent` / `om assistant` 保留 Bot 兼容别名）。旧外部 Tool Gateway（`./om tools` 与 `./om-agent`）已对外退役。
+- 写路径默认预演，结合乐观锁与明确提交参数控制；二次确认由外部 Agent 承担，OM 只输出客观元数据与预演影响。
 - 配置默认值应集中在配置层，不应散落到策略实现里形成第二套控制面。
 
 主要实现位置：
@@ -242,8 +237,7 @@ Feishu / WeChat / Inbound
 - `src/application/config_yaml.py`
 - `src/application/config_validator.py`
 - `src/interfaces/cli/`
-- `src/interfaces/agent/`
-- `src/application/agent_tool_registry.py`
+- `src/application/agent_tool_registry.py`（内置 Bot 私有）
 - `src/application/bot/control/`
 - `src/application/inbound/`
 
@@ -284,7 +278,7 @@ output_runs / required_data / sealed candidate snapshot / candidate trace
 | 行情与 required data | 期权链、quote、DTE、IV、delta、multiplier 等开仓/平仓输入 | 开仓机会监控、Close Advice、Research |
 | Event Risk | 财报、除权等事件快照和状态 | 开仓机会监控、Research |
 | Portfolio / Ledger Context | 现金、正股、锁定股数、position lots、risk view | 开仓机会监控、持仓管理 |
-| Candidate Trace / Run Evidence | 开仓候选拒绝原因、排序证据、运行状态、审计事件 | Tool Gateway 工具、Research、排障 |
+| Candidate Trace / Run Evidence | 开仓候选拒绝原因、排序证据、运行状态、审计事件 | 原生 `./om` 查询、内置 Bot、Research、排障 |
 | Close Report Evidence | 严格持仓决策、封存输入绑定、report manifest 和运行审计 | Daily Brief、Close Replay、人工查询 |
 | Storage | SQLite、`output_runs`、`output_shared`、reports、state | 全部产品域 |
 | External Adapters | OpenD/Futu、Feishu、exchange rate、subprocess | 运行与通知、数据采集、Inbound |

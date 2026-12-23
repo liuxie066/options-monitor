@@ -125,16 +125,16 @@ def test_repo_selector_preserves_venv_python_symlink_entrypoint(tmp_path: Path) 
     assert result.stdout.strip() == str(repo_python)
 
 
-def test_missing_repo_venv_prefers_python312_and_forwards_agent_argv(tmp_path: Path) -> None:
-    repo = _copy_launcher_repo(tmp_path, launcher="om-agent")
+def test_missing_repo_venv_prefers_python312_and_forwards_om_argv(tmp_path: Path) -> None:
+    repo = _copy_launcher_repo(tmp_path, launcher="om")
     log = tmp_path / "python312.log"
     python312 = _write_fake_python(tmp_path / "fake-bin" / "python3.12", version="3.12.2", log=log)
     env = _runtime_env(python312.parent)
 
-    result = _run(["bash", str(repo / "om-agent"), "spec"], env=env)
+    result = _run(["bash", str(repo / "om"), "--schema"], env=env)
 
     assert result.returncode == 0, result.stderr
-    assert "-m src.interfaces.agent.cli spec" in log.read_text(encoding="utf-8")
+    assert "-m src.interfaces.cli.main --schema" in log.read_text(encoding="utf-8")
 
 
 def test_old_python3_is_only_a_diagnostic_final_candidate(tmp_path: Path) -> None:

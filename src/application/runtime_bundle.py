@@ -61,7 +61,8 @@ def _relative(name: str) -> bool:
 
 
 def load_manifest(root: Path, *, expected_tag: str | None = None,
-                  expected_platform: str | None = None, verify_files: bool = False) -> dict:
+                  expected_platform: str | None = None, verify_files: bool = False,
+                  allow_legacy_bundle: bool = False) -> dict:
     root = Path(root).resolve()
     try:
         data = json.loads((root / MANIFEST).read_text(encoding="utf-8"))
@@ -89,8 +90,16 @@ def load_manifest(root: Path, *, expected_tag: str | None = None,
         if not isinstance(data["dependencies"], dict) or not data["dependencies"]:
             raise RuntimeBundleError("missing pinned dependency inventory")
         files = data["files"]
-        if not isinstance(files, dict) or not {PYTHON, "VERSION", "om", "om-agent"}.issubset(files):
+        if not isinstance(files, dict) or not {PYTHON, "VERSION", "om"}.issubset(files):
             raise RuntimeBundleError("incomplete bundle file inventory")
+        has_skill = "SKILL.md" in files
+        has_legacy_agent = "om-agent" in files
+        if allow_legacy_bundle:
+            if has_skill == has_legacy_agent:
+                raise RuntimeBundleError("incomplete or mixed bundle entrypoint inventory")
+        else:
+            if not has_skill or has_legacy_agent:
+                raise RuntimeBundleError("incomplete or legacy bundle entrypoint inventory")
         for name, digest in files.items():
             if not _relative(name) or not isinstance(digest, str) or not SHA_RE.fullmatch(digest):
                 raise RuntimeBundleError("invalid bundle file inventory")
@@ -218,7 +227,7 @@ def materialize_bundle(archive: Path, destination: Path, *, expected_tag: str,
 def validate_runtime(root: Path) -> dict:
     """Offline qualification only; run native/Bot imports and public entrypoints."""
     root = Path(root).resolve()
-    manifest = load_manifest(root, expected_platform=current_platform(), verify_files=True)
+    manifest = load_manifest(root, expected_platform=current_platform(), verify_files=True, allow_legacy_bundle=False)
     with tempfile.TemporaryDirectory(prefix="om-bundle-check-") as temporary:
         env = {"PATH": "/usr/bin:/bin", "HOME": temporary, "OM_RUNTIME_ROOT": temporary + "/instance",
                "PYTHONDONTWRITEBYTECODE": "1", "PYTHONNOUSERSITE": "1", "PYTHONUTF8": "1"}
@@ -236,16 +245,30 @@ def validate_runtime(root: Path) -> dict:
              "assert int(pandas.Series([1,2]).sum())==3; "
              "assert sqlite3.connect(':memory:').execute('select 1').fetchone()==(1,); "
              "subprocess.run([sys.executable,'-c','import ssl,sqlite3,pandas,futu'],check=True)"],
-            [str(root / "om"), "help"], [str(root / "om-agent"), "spec"],
+            [str(root / "om"), "help"],
+            [str(root / "om"), "--version", "--json"],
+            [str(root / "om"), "--schema"],
         ]
         for command in commands:
             proc = subprocess.run(command, cwd=root, env=env, text=True, capture_output=True, timeout=180)
             if proc.returncode:
                 raise RuntimeBundleError(f"runtime self-check failed ({Path(command[0]).name}): {proc.stderr[-4000:]}")
-            if command[-1] == "spec":
-                json.loads(proc.stdout)
+            if "--version" in command:
+                try:
+                    payload = json.loads(proc.stdout)
+                except json.JSONDecodeError as exc:
+                    raise RuntimeBundleError(f"invalid --version --json output: {exc}") from exc
+                if not isinstance(payload, dict) or payload.get("ok") is not True or (payload.get("data") or {}).get("version") != manifest["version"]:
+                    raise RuntimeBundleError("runtime --version --json mismatch")
+            elif "--schema" in command:
+                try:
+                    payload = json.loads(proc.stdout)
+                except json.JSONDecodeError as exc:
+                    raise RuntimeBundleError(f"invalid --schema output: {exc}") from exc
+                if not isinstance(payload, dict) or payload.get("cli") != "om" or not payload.get("resources"):
+                    raise RuntimeBundleError("runtime --schema payload invalid")
     return {"ok": True, "platform": manifest["platform"], "version": manifest["version"],
-            "python": manifest["python"]["version"], "checks": ["native/core/server/Bot imports", "subprocess", "om help", "om-agent spec"]}
+            "python": manifest["python"]["version"], "checks": ["native/core/server/Bot imports", "subprocess", "om help", "om --version --json", "om --schema"]}
 
 
 
@@ -282,8 +305,13 @@ def validate_publication_set(base: Path, directory: Path, *, tag: str, commit: s
             if len(members) != 1 or not members[0].isfile():
                 raise RuntimeBundleError("missing/duplicate archive manifest")
             archived = json.load(tar.extractfile(members[0]))
+        archived_files = archived.get("files") if isinstance(archived, dict) else None
         if (archived != manifest or manifest.get("commit") != commit or manifest.get("tag") != tag
                 or manifest.get("platform") != platform_name or manifest.get("source_dirty") is not False
+                or not isinstance(archived_files, dict)
+                or not {PYTHON, "VERSION", "om", "SKILL.md"}.issubset(archived_files)
+                or "om-agent" in archived_files
+                or "scripts/install_agent_plugin.sh" in archived_files
                 or receipt.get("ok") is not True or receipt.get("sha256") != digest
                 or receipt.get("commit") != commit or receipt.get("version") != tag[1:]
                 or receipt.get("platform") != platform_name or receipt.get("source_dirty") is not False

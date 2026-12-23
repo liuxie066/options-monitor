@@ -32,8 +32,8 @@ OM 通过 PM `/api/v1/cash-flows` 完整读取账户事实；不直读飞书、�
 
 ## 手动订正
 
-通过现有 `./om tools` 的 `withdrawal_correct` 工具，默认预览；确认受现有写工具门禁保护。
-输入账户、PM record_id、action、reason、actor 及需要的 flow_ids；确认另需 expected_hash、operation_id、confirm=true。
+通过原生 `./om withdrawals correct` 命令（`--schema` 查看完整参数），默认预演；提交需携带预览指纹和幂等操作 ID（`--apply --confirm --expected-hash <hash> --operation-id <id>`）。
+输入账户、PM record_id、action、reason、actor 及需要的 flow_ids；确认另需 `--expected-hash`、`--operation-id` 与 `--apply --confirm`。
 
 - `settle`：指定真实 OUT，一笔或多笔合计等于含费金额；不能占用其他有效平账的流水。
 - `restore`：撤销错误平账或取消，恢复当前版本全额预扣，转为人工待核对，不自动重新匹配。

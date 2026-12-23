@@ -2264,7 +2264,7 @@ def build_root_schema(*, repo_root: Path | None = None) -> dict[str, Any]:
         "approval_note": APPROVAL_NOTE,
         "global_flags": deepcopy(GLOBAL_FLAGS),
         "resources": resources,
-        "legacy_compat_entries": ["tools"],
+        "legacy_compat_entries": [],
         "excluded_internal_tools": ["project_context", "project_files"],
     }
 

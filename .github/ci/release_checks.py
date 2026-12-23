@@ -261,7 +261,7 @@ def readback(api, tag, sha, *, plugin_dir=Path("plugin-wheels"), runtime_pending
     base = Path(__file__).resolve().parents[2]
     runtime_assets = set() if runtime_pending else publication_assets(base, tag)
     plugin_assets = {CATALOG, NOTES} | {e["asset"] for e in catalog["plugins"]}
-    required = {f"options-monitor-{tag}.tar.gz", "om-agent-spec.json", "VERSION"} | runtime_assets | plugin_assets
+    required = {f"options-monitor-{tag}.tar.gz", "om-schema.json", "VERSION"} | runtime_assets | plugin_assets
     local_files = {name: plugin_dir / name for name in plugin_assets}
     local_files.update({name: Path("runtime-bundles") / name for name in runtime_assets
                         if (Path("runtime-bundles") / name).is_file()})

@@ -76,7 +76,8 @@ def test_advice_install_failure_preserves_current_release_and_wrappers(tmp_path)
     current = tmp_path / "apps/options-monitor/current"
     before = current.resolve()
     wrappers = tmp_path / "home/.local/bin"
-    originals = {name: (wrappers / name).read_bytes() for name in ("om", "om-agent")}
+    originals = {"om": (wrappers / "om").read_bytes()}
+    assert not (wrappers / "om-agent").exists()
     env["FAKE_RELEASE_PATCH"] = "10"
     env["FAKE_ADVICE_INSTALL_FAIL"] = "1"
     result = _run_installer(tmp_path, "--version", "v9.9.10", "--with-position-advice", env=env)
