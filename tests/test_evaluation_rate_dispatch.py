@@ -138,7 +138,8 @@ def test_many_partial_fills_are_one_branch_across_typed_pages(tmp_path, monkeypa
                                              price="1"), "private-exit"))
     request = {**YTD, "account": "lx", "eval_view": "cycle", "eval_symbol": "MULTI"}
     seen, amounts, screens = [], [], []
-    for _ in range(12):
+    first_sample_id = None
+    for page_idx in range(12):
         data, model = call_bot(request)
         params = {k: v for k, v in request.items() if k in ("eval_symbol", "cursor")}
         screens.append(control("us", command="/income lx 评价 周期", **params))
@@ -147,6 +148,13 @@ def test_many_partial_fills_are_one_branch_across_typed_pages(tmp_path, monkeypa
         assert "private-" not in json.dumps([data, model])
         assert model["detail"]["count"] == 1 and model["row_page"]["field"] == "allocation_ids"
         row, = model["rows"]
+        assert row["open_event_id"] == "batch"
+        assert row["sample_id"]
+        if page_idx == 0:
+            first_sample_id = row["sample_id"]
+        else:
+            assert row["sample_id"] == first_sample_id
+            assert "closed_cycle_pnl" not in row and "current_cycle_pnl" not in row
         seen.extend(row["allocation_ids"])
         if "closed_cycle_pnl" in row:
             amounts.append(val(row, "closed_cycle_pnl"))

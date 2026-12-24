@@ -905,3 +905,120 @@ def test_model_keeps_consistent_batch_links_without_revealing_event_aliases(tmp_
     assert stock["open_event_id"] == cycle["open_event_id"]
     assert stock["source_assignment_event_id"] == cycle["terminal_event_id"]
     assert stock["sales"][0]["shares"] == 100 and stock["sales"][0]["stock_event_id"] == sale
+
+
+def test_local_control_income_supports_hk_and_us_config_paths_and_rejects_mismatch(tmp_path, monkeypatch):
+    from src.application.config_yaml import build_yaml_runtime_config_file
+    from src.application.ledger.repository import SQLiteOptionPositionsRepository
+
+    root = Path(__file__).resolve().parents[1]
+    src_yaml = root / "configs" / "examples" / "config.yaml.example"
+    hk_cfg = tmp_path / "config.hk.json"
+    us_cfg = tmp_path / "config.us.json"
+    build_yaml_runtime_config_file(repo_root=root, market="hk", config_path=src_yaml, output_config_path=hk_cfg)
+    build_yaml_runtime_config_file(repo_root=root, market="us", config_path=src_yaml, output_config_path=us_cfg)
+    custom_hk = tmp_path / "custom_hk_runtime.json"
+    custom_hk.write_text(hk_cfg.read_text(encoding="utf-8"), encoding="utf-8")
+    db = tmp_path / "output_shared" / "state" / "option_positions.sqlite3"
+    db.parent.mkdir(parents=True, exist_ok=True)
+    SQLiteOptionPositionsRepository(db)
+
+    monkeypatch.setenv("OM_RUNTIME_ROOT", str(tmp_path))
+    monkeypatch.delenv("OM_PERFORMANCE_SERVICE_URL", raising=False)
+    monkeypatch.delenv("OM_PERFORMANCE_EVIDENCE_FILE", raising=False)
+
+    for cmd_text in ("/income", "/income 评价"):
+        cmd = parse_bot_control_command(cmd_text)
+        for cfg_path, cfg_key, expected_market in (
+            (str(hk_cfg), None, "hk"),
+            (str(hk_cfg), "hk", "hk"),
+            (str(hk_cfg), " HK ", "hk"),
+            (str(custom_hk), None, "hk"),
+            (str(us_cfg), None, "us"),
+        ):
+            req = BotInboundRequest(text=cmd_text, sender_id="synthetic", config_path=cfg_path, config_key=cfg_key)
+            res = execute_explicit_control(cmd, request=req, command_id="local-scope", operation_store=None)
+            assert res.ok, (cmd_text, cfg_path, cfg_key, res.error)
+            assert res.result["data"]["scope"]["config_key"] == expected_market
+
+    # Direct tool calls: HK config_path without config_key works; omitting both still defaults to US.
+    direct_hk = execute_tool(TOOL, {"config_path": str(hk_cfg), "period": "mtd"})
+    assert direct_hk["ok"] and direct_hk["data"]["scope"]["config_key"] == "hk"
+    direct_default = execute_tool(TOOL, {"period": "mtd"})
+    assert direct_default["ok"] and direct_default["data"]["scope"]["config_key"] == "us"
+
+    # Negative: explicit config_key conflicting with standard filename fails closed with SCOPE_ERROR (zero tool call).
+    for cfg_path, bad_key in ((str(hk_cfg), "us"), (str(us_cfg), "hk")):
+        req = BotInboundRequest(text="/income", sender_id="synthetic", config_path=cfg_path, config_key=bad_key)
+        with pytest.raises(AgentToolError) as caught:
+            execute_explicit_control(
+                parse_bot_control_command("/income"),
+                request=req,
+                command_id="scope-mismatch",
+                operation_store=None,
+                execute_tool_fn=lambda *a, **kw: pytest.fail("conflicting scope must not execute tool"),
+            )
+        assert caught.value.code == "SCOPE_ERROR"
+
+    # Negative: custom filename with conflicting explicit config_key fails closed via load_runtime_config.
+    bad_custom = execute_explicit_control(
+        parse_bot_control_command("/income"),
+        request=BotInboundRequest(text="/income", sender_id="synthetic", config_path=str(custom_hk), config_key="us"),
+        command_id="custom-mismatch",
+        operation_store=None,
+    )
+    assert not bad_custom.ok and bad_custom.error["code"] == "READ_ERROR"
+
+    # Input defense: non-string or blank config_path in normalize_option_performance_request.
+    for raw_path in (123, "   ", None):
+        norm, _ = query.normalize_option_performance_request(
+            {"config_path": raw_path, "period": "mtd"}, normalize_broker=positions.normalize_broker
+        )
+        assert norm["config_key"] == "us"
+    with pytest.raises(PerformanceQueryError):
+        query.normalize_option_performance_request(
+            {"config_key": "jp", "config_path": str(hk_cfg)}, normalize_broker=positions.normalize_broker
+        )
+
+
+def test_income_evaluation_parser_maps_account_unattributed_other_and_rejects_duplicates(tmp_path, monkeypatch):
+    _, _, evidence = bound(tmp_path, monkeypatch)
+    monkeypatch.setenv("OM_PERFORMANCE_EVIDENCE_FILE", str(evidence))
+
+    for text, expected in (
+        ("/income 评价 账户", {"period": "ytd", "basis": "evaluation", "eval_view": "account"}),
+        ("/income 评价 account", {"period": "ytd", "basis": "evaluation", "eval_view": "account"}),
+        ("/income 评价 交易 unattributed", {"period": "ytd", "basis": "evaluation", "eval_view": "trade", "eval_strategy": "unattributed"}),
+        ("/income 评价 交易 other", {"period": "ytd", "basis": "evaluation", "eval_view": "trade", "eval_strategy": "other"}),
+        ("/income 评价 交易 未归属", {"period": "ytd", "basis": "evaluation", "eval_view": "trade", "eval_strategy": "unattributed"}),
+        ("/income 评价 交易 其他", {"period": "ytd", "basis": "evaluation", "eval_view": "trade", "eval_strategy": "other"}),
+    ):
+        assert parse_bot_control_command(text).arguments == expected
+
+    # Configured account name takes precedence over view/strategy keywords.
+    acct_priority = parse_bot_control_command("/income 评价 account", accounts=("account", "lx"))
+    assert acct_priority.arguments == {"period": "ytd", "basis": "evaluation", "account": "account"}
+
+    # End-to-end rendering for eval_view=account through Bot Control.
+    acct_cmd = parse_bot_control_command("/income 评价 账户")
+    acct_res = execute_explicit_control(
+        ControlCommand(TOOL, {**acct_cmd.arguments, "as_of_date": YTD["as_of_date"]}),
+        request=BotInboundRequest(text="/income 评价 账户", sender_id="synthetic", config_key="us"),
+        command_id="eval-account-view",
+        operation_store=None,
+    )
+    assert acct_res.ok and "account ·" in acct_res.response_text
+
+    # Negative: duplicate view / strategy / symbol must raise NEEDS_CLARIFICATION instead of silently overwriting.
+    for text, expected_hint in (
+        ("/income 评价 策略 交易", "只能选择一个评价视图。"),
+        ("/income 评价 交易 明细", "只能选择一个评价视图。"),
+        ("/income 评价 账户 account", "只能选择一个评价视图。"),
+        ("/income 评价 交易 csp cc", "只能选择一个评价策略。"),
+        ("/income 评价 交易 unattributed 未归属", "只能选择一个评价策略。"),
+        ("/income 评价 symbol=NVDA symbol=AAPL", "只能指定一个标的。"),
+    ):
+        with pytest.raises(AgentToolError) as caught:
+            parse_bot_control_command(text)
+        assert caught.value.code == "NEEDS_CLARIFICATION"
+        assert caught.value.hint == expected_hint

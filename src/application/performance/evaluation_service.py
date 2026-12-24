@@ -152,7 +152,8 @@ def build_evaluation_report(repo, *, period, accounts, broker, config_key, evide
     bounds, observations, resource_sources, resource_refs = resource_evidence(
         native, period, physical_refs, operator_bound=archive["status"] == "operator_bound")
     digest = evaluation_input_digest(snapshot, evidence, context={"period": [period.effective_start_at_ms,
-        period.effective_end_exclusive_at_ms, getattr(period, "balance_boundary", "before_events")], "accounts": list(accounts),
+        period.effective_end_exclusive_at_ms, getattr(period, "balance_boundary", "before_events"),
+        period.reporting_timezone], "accounts": list(accounts),
         "broker": broker, "config_key": config_key, "decisions": decision_versions,
         **({"resource_sources": resource_sources} if resource_sources else {})})
     # A disputed execution can look identical to disputed intent after the

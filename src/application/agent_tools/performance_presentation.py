@@ -51,8 +51,9 @@ def _evaluation_row_parts(row, offset):
     if not arrays:
         raise AgentToolError("READ_ERROR", "scope_too_broad")
     if offset and "indicator" not in row:
-        summary = {k: row[k] for k in ("fact_id", "symbol", "account", "broker", "behavior", "opening_group",
-                                       "currency", "strategy", "source_kind", "group_strategy", "leg") if k in row}
+        summary = {k: row[k] for k in ("fact_id", "open_event_id", "sample_id", "symbol", "account", "broker",
+                                       "behavior", "opening_group", "currency", "strategy", "source_kind",
+                                       "group_strategy", "leg") if k in row}
     for field, records in arrays.items():
         count = len(records)
         if offset >= count:
@@ -472,10 +473,10 @@ def _present_evaluation(payload, query):
                 if type(replay_at) is not int or replay_at <= 0:
                     raise ValueError
             elif frozen and frozen["freshness_status"] == "current":
-                for key in ("period", "month", "year", "as_of_date"):
-                    request.pop(key, None)
-                request.update(window_kind="statement", start_at_ms=frozen["effective_start_at_ms"],
-                               end_at_ms=frozen["effective_end_exclusive_at_ms"])
+                end_exclusive = frozen["effective_end_exclusive_at_ms"]
+                if type(end_exclusive) is not int or end_exclusive <= 1:
+                    raise ValueError
+                replay_at = end_exclusive - 1
         except (TypeError, ValueError, KeyError) as exc:
             raise AgentToolError("INPUT_ERROR", "cursor_invalidated") from exc
     data, warnings, meta = query(request, now_ms=replay_at) if replay_at is not None else query(request)
@@ -522,9 +523,11 @@ def _present_evaluation(payload, query):
     period = data["period"]
     if "snapshot_status" in period:
         anchor = {"requested_at": period["requested_end_at_ms"], "digest": digest([period, quality["input_digest"]])}
+    elif period["freshness_status"] == "current":
+        anchor = {"requested_at": period["effective_end_exclusive_at_ms"] - 1,
+                  "digest": digest([period, quality["input_digest"]])}
     else:
-        frozen = [period[key] for key in _CURRENT_PERIOD_FIELDS] if period["freshness_status"] == "current" else None
-        anchor = {"period": frozen, "digest": quality["input_digest"]}
+        anchor = {"period": None, "digest": quality["input_digest"]}
     replay = json.dumps(anchor, separators=(",", ":"))
     result.update(view=detail["view"], rows=rows, coverage={}, source={"content_hash": quality["input_digest"]},
                   pagination={"offset": 0, "matched_count": len(rows), "has_more": False, "page_cursor": replay})

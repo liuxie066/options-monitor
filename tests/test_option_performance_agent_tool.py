@@ -286,3 +286,9 @@ def test_option_performance_tool_schema_exposes_only_the_frozen_inputs() -> None
         "eval_view", "eval_strategy", "eval_symbol", "window_kind", "start_at_ms", "end_at_ms",
     }
     assert "include_rows" not in tool.bot_input_fields
+
+
+def test_evaluation_output_contract_declares_row_page() -> None:
+    contract = positions.OPTION_PERFORMANCE_REPORT_TOOL.resolve_output_contract({"basis": "evaluation"})
+    assert "row_page" in contract["model_value_fields"]
+    assert "row_page" in contract["model_preview_fields"]

@@ -350,6 +350,13 @@ def test_migrated_docs_examples_sell_put_cash_schema_and_active_links() -> None:
     prod_arch = (ROOT / "docs" / "PRODUCT_ARCHITECTURE.md").read_text(encoding="utf-8")
     assert "CLI / Tool Gateway / Inbound" not in prod_arch
     assert "\n- Tool Gateway tools\n" not in prod_arch
+    bot_design_line5 = (ROOT / "docs" / "BOT_DESIGN.md").read_text(encoding="utf-8").splitlines()[4]
+    from src.application.agent_tool_registry import pure_read_tool_names, tool_names
+
+    assert "Tool Gateway 共" not in bot_design_line5
+    assert "外部 CLI Tool Gateway" in bot_design_line5 and "已退役" in bot_design_line5
+    assert "src/application/agent_tool_registry.py" in bot_design_line5
+    assert f"共 {len(tool_names())} 个内部工具、{len(pure_read_tool_names())} 个纯读工具" in bot_design_line5
 
 
 @pytest.mark.parametrize("mode", ["success", "missing_config", "transport", "pollution"])
