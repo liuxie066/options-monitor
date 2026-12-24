@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from src.application.tool_execution import execute_tool
+import src.application.tool_execution as tool_execution
 
 
 def preview_notification(
@@ -19,4 +19,4 @@ def preview_notification(
         payload["date"] = str(date)
     if revision is not None:
         payload["revision"] = int(revision)
-    return execute_tool("preview_notification", payload)
+    return tool_execution.execute_tool("preview_notification", payload)

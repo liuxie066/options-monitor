@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from src.application.tool_execution import execute_tool
+import src.application.tool_execution as tool_execution
 
 
 def run_scan(
@@ -30,4 +30,4 @@ def run_scan(
         payload["top_n"] = int(top_n)
     if no_context:
         payload["no_context"] = True
-    return execute_tool("scan_opportunities", payload)
+    return tool_execution.execute_tool("scan_opportunities", payload)
