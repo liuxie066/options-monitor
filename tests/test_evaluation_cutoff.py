@@ -357,3 +357,119 @@ def test_withdrawn_or_revoked_custody_cannot_trigger_automatic_cutoff(tmp_path, 
     matched = current(writer, facts, period=ROLLING)
     assert matched["period"]["snapshot_status"] == "matched"
     assert matched["period"]["valuation_end_at_ms"] == TICK
+
+
+def test_explicit_current_window_pagination_preserves_cst_timezone_sharpe_and_gaps(tmp_path, monkeypatch):
+    from zoneinfo import ZoneInfo
+    from src.application import query_cursor
+    from test_evaluation_strategy_sharpe import daily_facts
+
+    cst = ZoneInfo("Asia/Shanghai")
+    start_ms = int(datetime(2026, 1, 1, 0, 0, 0, tzinfo=cst).timestamp() * 1000)
+    day58_ms = int(datetime(2026, 3, 8, 23, 0, 0, tzinfo=cst).timestamp() * 1000)  # 2026-03-08T15:00:00Z
+    day59_ms = int(datetime(2026, 3, 9, 1, 0, 0, tzinfo=cst).timestamp() * 1000)  # 2026-03-08T17:00:00Z (same UTC date!)
+    day60_ms = int(datetime(2026, 3, 10, 23, 59, 55, tzinfo=cst).timestamp() * 1000)
+    anchor_now_ms = day60_ms - 1  # 2026-03-10T23:59:54.999+08:00
+    cutoffs = [start_ms, *[day58_ms - (57 - i) * DAY for i in range(58)], day59_ms, day60_ms]
+
+    writer, config, evidence = bound(tmp_path, monkeypatch, market="us", mixed=True, capital=False)
+    for i in range(12):
+        writer.upsert_trade_event(
+            option(f"hk-open-{i}", "open", 4, currency="HKD", symbol=f"HK.0070{i % 5}",
+                   price="1", side="short", option_type="put", strategy=None)
+        )
+    facts = json.loads(evidence.read_text())
+    series_usd, rates_usd = daily_facts(cutoffs, account="lx", currency="USD")
+    series_usd.pop("calendar_timezone", None)
+    facts["physical_account_bindings"] = [b for b in facts["physical_account_bindings"] if b["account"] == "lx"]
+    facts["strategy_daily_returns"] = [series_usd]
+    facts["risk_free_rate_series"] = rates_usd
+    evidence.write_text(json.dumps(facts))
+    monkeypatch.setenv("OM_PERFORMANCE_EVIDENCE_FILE", str(evidence))
+
+    class Clock(datetime):
+        tick = anchor_now_ms
+
+        @classmethod
+        def now(cls, tz=None):
+            return cls.fromtimestamp(cls.tick / 1000, tz)
+
+    monkeypatch.setattr(query, "datetime", Clock)
+    monkeypatch.setattr(signed_cursor, "time", SimpleNamespace(time=lambda: Clock.tick / 1000))
+
+    # Negative: identical ms bounds with Asia/Shanghai vs UTC must produce different input_digest.
+    cst_period = normalize_performance_period({"period": "ytd", "as_of_date": "2026-03-10"}, report_now_ms=anchor_now_ms)
+    utc_period = EvaluationWindow("statement", cst_period.effective_start_at_ms, cst_period.effective_end_exclusive_at_ms)
+    cst_full = report(writer, facts, account="lx", period=cst_period)
+    utc_full = report(writer, facts, account="lx", period=utc_period)
+    assert cst_full["quality"]["input_digest"] != utc_full["quality"]["input_digest"]
+    expected_sharpe = next(h for h in cst_full["homepage"] if h["currency"] == "USD")["risk"]["sharpe"]
+    assert expected_sharpe["value"] is not None
+    assert next(h for h in utc_full["homepage"] if h["currency"] == "USD")["risk"]["sharpe"]["value"] is None
+
+    def verify_explicit_request(base_request):
+        Clock.tick = anchor_now_ms
+        p1, _ = call_bot(base_request)
+        assert p1["period"]["reporting_timezone"] == "Asia/Shanghai"
+        assert p1["period"]["freshness_status"] == "current" and "snapshot_status" not in p1["period"]
+        assert p1["next_cursor"] and p1["homepage"][0]["currency"] == "HKD"
+
+        # Advance wall clock past Beijing midnight (+10s, within cursor TTL) before fetching Page 2.
+        Clock.tick = anchor_now_ms + 10_000
+        p2, _ = call_bot({**base_request, "cursor": p1["next_cursor"]})
+        assert not p2["next_cursor"] and p2["homepage"][0]["currency"] == "USD"
+        assert p2["period"] == p1["period"]
+        assert p2["quality"]["input_digest"] == p1["quality"]["input_digest"]
+        usd_sharpe = p2["homepage"][0]["risk"]["sharpe"]
+        assert usd_sharpe["value"] == f"{float(expected_sharpe['value']):.9f}" and not usd_sharpe["missing_reasons"]
+
+        # Gaps view must keep identical matched_count and metric_gap_count across pages.
+        Clock.tick = anchor_now_ms
+        gaps_req = {**base_request, "eval_view": "gaps"}
+        g1, _ = call_bot(gaps_req)
+        assert g1["next_cursor"]
+        Clock.tick = anchor_now_ms + 10_000
+        g2, _ = call_bot({**gaps_req, "cursor": g1["next_cursor"]})
+        assert g2["period"] == g1["period"] and g2["quality"]["input_digest"] == g1["quality"]["input_digest"]
+        assert g2["pagination"]["matched_count"] == g1["pagination"]["matched_count"]
+        assert g2["detail"].get("metric_gap_count") == g1["detail"].get("metric_gap_count")
+        assert all(
+            not (row.get("currency") == "USD" and row.get("indicator") == "strategy_sharpe")
+            for row in g1["detail"].get("metric_gaps", []) + g2["detail"].get("metric_gaps", [])
+        )
+        return p1["next_cursor"]
+
+    for req in (
+        {"config_key": "us", "account": "lx", "basis": "evaluation", "period": "ytd", "as_of_date": "2026-03-10"},
+        {"config_key": "us", "account": "lx", "basis": "evaluation", "period": "year", "year": 2026},
+    ):
+        verify_explicit_request(req)
+
+    # Also verify HTTP service mode with X-OM-Evaluation-Replay-Ms across midnight.
+    server = query_http.create_performance_query_server(
+        config_key="us", config_path=config, token=TOKEN, port=0, evidence_file=evidence
+    )
+    with _running(server) as url:
+        monkeypatch.setenv("OM_PERFORMANCE_SERVICE_URL", url)
+        monkeypatch.setenv("OM_PERFORMANCE_SERVICE_TOKEN", TOKEN)
+        monkeypatch.setenv("OM_PERFORMANCE_EVIDENCE_FILE", str(tmp_path / "must-not-open"))
+        cursor = verify_explicit_request(
+            {"config_key": "us", "account": "lx", "basis": "evaluation", "period": "ytd", "as_of_date": "2026-03-10"}
+        )
+
+    # Negative: tampered legacy-format cursor with bool or non-positive effective_end_exclusive_at_ms is rejected.
+    monkeypatch.delenv("OM_PERFORMANCE_SERVICE_URL")
+    monkeypatch.setenv("OM_PERFORMANCE_EVIDENCE_FILE", str(evidence))
+    Clock.tick = anchor_now_ms
+    decoded = query_cursor.decode_evidence_cursor(cursor, query_cursor._key())
+    for bad_end in (True, 1, 0):
+        tampered = {**decoded, "page_cursor": json.dumps({
+            "period": {**cst_full["period"], "effective_end_exclusive_at_ms": bad_end},
+            "digest": cst_full["quality"]["input_digest"],
+        })}
+        bad_cursor = query_cursor.encode_cursor(tampered)
+        with pytest.raises(AgentToolError, match="cursor_invalidated"):
+            positions.OPTION_PERFORMANCE_REPORT_TOOL.call({
+                "config_key": "us", "account": "lx", "basis": "evaluation",
+                "period": "ytd", "as_of_date": "2026-03-10", "cursor": bad_cursor,
+            })

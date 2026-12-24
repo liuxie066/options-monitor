@@ -370,9 +370,14 @@ def handle_option_performance_command(args: argparse.Namespace) -> dict[str, Any
         }
         try:
             if presentation_args:
+                if args.basis == "evaluation":
+                    raise AgentToolError("INPUT_ERROR", "Evaluation does not use legacy row pagination.")
                 from src.application.agent_tools.performance_presentation import present_option_performance
 
-                req_payload = {**_report_payload(args), **presentation_args}
+                base_payload = {k: v for k, v in _report_payload(args).items() if v is not None}
+                if not args.include_rows:
+                    base_payload.pop("include_rows", None)
+                req_payload = {**base_payload, **presentation_args}
                 data, _warnings, _meta = present_option_performance(
                     req_payload,
                     query=lambda request, now_ms=None: option_performance_report_tool(

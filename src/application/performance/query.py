@@ -5,6 +5,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from copy import deepcopy
 from datetime import datetime, timezone
+from pathlib import Path
 from threading import Lock
 from typing import Any
 
@@ -14,6 +15,7 @@ from src.application.performance.query_contracts import (
 )
 from domain.domain.trade_contract_identity import canonical_contract_symbol
 from src.application.query_cursor import CursorError, decode_cursor, digest, encode_cursor
+from src.application.runtime_config_freshness import infer_runtime_config_market, market_from_runtime_config_path
 from domain.domain.ledger.position_fields import normalize_account
 from domain.domain.performance.period import PeriodRequest, PeriodWindow, normalize_performance_period
 from domain.domain.performance.evaluation_window import EvaluationWindow, evaluation_calendar_window
@@ -59,9 +61,17 @@ def normalize_option_performance_request(
             "INPUT_ERROR",
             f"option_performance_report does not accept: {', '.join(extras)}",
         )
-    config_key = str(payload.get("config_key") or "us").strip().lower()
-    if config_key not in {"us", "hk"}:
-        raise PerformanceQueryError("INPUT_ERROR", "config_key must be us or hk")
+    raw_config_key = payload.get("config_key")
+    raw_config_path = payload.get("config_path")
+    has_config_path = isinstance(raw_config_path, (str, Path)) and bool(str(raw_config_path).strip())
+    if raw_config_key not in (None, ""):
+        config_key: str | None = str(raw_config_key).strip().lower()
+        if config_key not in {"us", "hk"}:
+            raise PerformanceQueryError("INPUT_ERROR", "config_key must be us or hk")
+    elif has_config_path:
+        config_key = market_from_runtime_config_path(raw_config_path)
+    else:
+        config_key = "us"
     basis = payload.get("basis", "terminated")
     if basis not in ("terminated", "opening_cohort", "cashflow", "evaluation"):
         raise PerformanceQueryError("INPUT_ERROR", "basis must be terminated, opening_cohort, cashflow, or evaluation")
@@ -355,9 +365,14 @@ def option_performance_report_tool(
             details={"reason_codes": ["ledger_read_failed"]},
         ) from exc
     try:
+        resolved_config_key = (
+            request["config_key"]
+            or infer_runtime_config_market(config_path=config_path, config=cfg)
+            or "us"
+        )
         arguments = {
             "period": window,
-            "config_key": request["config_key"],
+            "config_key": resolved_config_key,
             "configured_accounts": accounts_from_config(cfg, fallback=()),
             "account": request.get("account"),
             "broker": request.get("broker"),

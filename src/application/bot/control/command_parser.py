@@ -11,6 +11,7 @@ from src.application.agent_tool_contracts import AgentToolError
 from src.application.bot.control.capability_catalog import commands_by_intent, operation_target_intents
 from src.application.bot.control.contracts import ControlCommand
 from src.application.bot.control.position_query import parse_position_query_text, position_query_intent_arguments
+from src.application.performance.query_contracts import EVALUATION_STRATEGIES
 from domain.domain.wheel_call_allocation import parse_wheel_call_allocations
 
 
@@ -494,7 +495,8 @@ def _parse_income(
     period = "ytd" if evaluation else "mtd"
     detail = {}
     views = {"策略": "strategy", "标的": "symbol", "周期": "cycle", "交易": "trade", "明细": "trade", "待核": "gaps",
-             "行为": "behavior", "担保": "collateral", "资金": "capital"}
+             "行为": "behavior", "担保": "collateral", "资金": "capital", "账户": "account", "account": "account"}
+    strategies = {**{name: name for name in EVALUATION_STRATEGIES}, "未归属": "unattributed", "其他": "other"}
     periods = {"今日": "day", "本周": "week", "本季": "quarter", "近30天": "rolling30",
                "近90天": "rolling90", "近1年": "rolling1y", "成立以来": "inception"}
     selector: dict[str, object] = {}
@@ -514,10 +516,16 @@ def _parse_income(
         elif evaluation and normalized in periods:
             period, selector = periods[normalized], {}
         elif evaluation and normalized in views:
+            if "eval_view" in detail:
+                raise _bad_arg(command, arg, "只能选择一个评价视图。")
             detail["eval_view"] = views[normalized]
-        elif evaluation and normalized in {"csp", "cc", "long_call", "long_put", "csp_lc", "cc_lp"}:
-            detail["eval_strategy"] = normalized
+        elif evaluation and normalized in strategies:
+            if "eval_strategy" in detail:
+                raise _bad_arg(command, arg, "只能选择一个评价策略。")
+            detail["eval_strategy"] = strategies[normalized]
         elif evaluation and normalized.startswith("symbol=") and len(normalized) > 7:
+            if "eval_symbol" in detail:
+                raise _bad_arg(command, arg, "只能指定一个标的。")
             detail["eval_symbol"] = normalized[7:].upper()
         elif normalized in {"对账", "cashflow", "opening_cohort", "开仓批次"}:
             selected_basis = "cashflow" if normalized in {"对账", "cashflow"} else "opening_cohort"

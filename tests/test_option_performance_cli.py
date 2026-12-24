@@ -315,3 +315,84 @@ def test_cash_conversion_correction_confirmed_apply_uses_guard_and_returns_audit
     assert result["dry_run"] is False
     assert result["corrected_conversion_count"] == 2
     assert result["audit_id"] == "cashfxcorr_test"
+
+
+@pytest.mark.parametrize(
+    "flag",
+    [
+        ["--cursor", "opaque-cursor"],
+        ["--view", "rows"],
+        ["--group-by", "symbols"],
+        ["--symbol", "NVDA"],
+        ["--limit", "5"],
+    ],
+)
+def test_report_cli_rejects_evaluation_pagination_flags_without_io(
+    monkeypatch: pytest.MonkeyPatch,
+    flag: list[str],
+) -> None:
+    monkeypatch.setattr(
+        option_performance,
+        "option_performance_report_tool",
+        lambda *_a, **_kw: pytest.fail("evaluation pagination rejection must happen before I/O"),
+    )
+    args = _args("option-performance", "report", "--basis", "evaluation", *flag)
+    with pytest.raises(AgentToolError) as caught:
+        option_performance.handle_option_performance_command(args)
+    assert caught.value.code == "INPUT_ERROR"
+    assert caught.value.message == "Evaluation does not use legacy row pagination."
+
+
+def test_report_cli_non_evaluation_presentation_strips_none_and_accepts_tool_cursor(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from src.application import query_cursor
+    from src.application.agent_tools import positions
+    from test_option_performance_agent_tool import _patch_dependencies
+
+    report = _canonical_report(include_rows=True)
+    report["rows"] = [
+        {"fact_id": f"fact-{i}", "symbol": "NVDA", "note": "x" * 120} for i in range(4)
+    ]
+    _patch_dependencies(monkeypatch, report=report)
+    monkeypatch.setattr(query_cursor, "_key", lambda: "cli-cursor-test-key")
+    for attr in (
+        "load_runtime_config",
+        "resolve_public_data_config_path",
+        "open_performance_query_ledger_from_data_config",
+        "build_option_period_performance",
+        "repo_base",
+        "mask_path",
+    ):
+        monkeypatch.setattr(option_performance, attr, getattr(positions, attr))
+
+    # Issue a cursor via internal tool (no None keys, no include_rows=False), then continue via CLI.
+    tool_p1, _, _ = positions.OPTION_PERFORMANCE_REPORT_TOOL.call(
+        {"config_key": "us", "period": "mtd", "basis": "terminated", "view": "rows", "limit": 2}
+    )
+    assert tool_p1["next_cursor"] and [r["fact_id"] for r in tool_p1["rows"]] == ["fact-0", "fact-1"]
+
+    cli_p2 = option_performance.handle_option_performance_command(
+        _args(
+            "option-performance", "report", "--config-key", "us", "--period", "mtd",
+            "--basis", "terminated", "--view", "rows", "--limit", "2", "--cursor", tool_p1["next_cursor"],
+        )
+    )
+    assert [r["fact_id"] for r in cli_p2["rows"]] == ["fact-2", "fact-3"]
+    assert cli_p2["next_cursor"] is None
+
+    # CLI self-pagination page 1 -> page 2 also works cleanly.
+    cli_p1 = option_performance.handle_option_performance_command(
+        _args(
+            "option-performance", "report", "--config-key", "us", "--period", "mtd",
+            "--basis", "terminated", "--view", "rows", "--limit", "2",
+        )
+    )
+    assert cli_p1["next_cursor"]
+    cli_p2_self = option_performance.handle_option_performance_command(
+        _args(
+            "option-performance", "report", "--config-key", "us", "--period", "mtd",
+            "--basis", "terminated", "--view", "rows", "--limit", "2", "--cursor", cli_p1["next_cursor"],
+        )
+    )
+    assert [r["fact_id"] for r in cli_p2_self["rows"]] == ["fact-2", "fact-3"]
