@@ -918,3 +918,35 @@ def test_leading_vs_trailing_no_local_env_file_setup_check_and_settings_isolatio
     explicit_checks = {c["name"]: c for c in json.loads(capsys.readouterr().out)["data"]["checks"]}
     assert explicit_checks["runtime_root"]["value"]["source"] == "env:OM_RUNTIME_ROOT"
     assert Path(explicit_checks["runtime_root"]["value"]["runtime_root"]).resolve() == explicit_rt.resolve()
+
+
+def test_lazy_operator_ops_import_under_execute_tool_patch_does_not_pin_pipelines(tmp_path: Path) -> None:
+    """Importing operator_ops while tool_execution.execute_tool is patched must not pin stale closures in scan_pipeline or notification_pipeline."""
+    script = """
+from unittest.mock import patch
+from src.application import tool_execution
+
+with patch.object(tool_execution, "execute_tool", side_effect=lambda name, payload: {"ok": True, "stub": "old", "tool": name}) as old_mock:
+    import src.interfaces.cli.operator_ops as operator_ops
+
+with patch.object(tool_execution, "execute_tool", side_effect=lambda name, payload: {"ok": True, "stub": "new", "tool": name, "payload": payload}) as new_mock:
+    scan_res = operator_ops.run_scan(config_key="us", no_context=True)
+    notify_res = operator_ops.preview_notification(account="lx", market="us")
+
+assert old_mock.call_count == 0, old_mock.call_args_list
+assert scan_res == {"ok": True, "stub": "new", "tool": "scan_opportunities", "payload": {"config_key": "us", "no_context": True}}, scan_res
+assert notify_res == {"ok": True, "stub": "new", "tool": "preview_notification", "payload": {"account": "lx", "market": "us"}}, notify_res
+assert [c.args for c in new_mock.call_args_list] == [
+    ("scan_opportunities", {"config_key": "us", "no_context": True}),
+    ("preview_notification", {"account": "lx", "market": "us"}),
+], new_mock.call_args_list
+"""
+    proc = subprocess.run(
+        [sys.executable, "-c", script],
+        cwd=str(REPO),
+        env=_base_env(tmp_path),
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert proc.returncode == 0, f"stdout={proc.stdout!r}\nstderr={proc.stderr!r}"
