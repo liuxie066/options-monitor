@@ -15,30 +15,57 @@ def _branch_lot(lot, paired_legs):
     return {**lot, "strategy": leg, "leg": leg, "original_strategy": family}
 
 
+def _resolve_roll_links(links, by_close, by_open):
+    close_targets, open_sources, compatible_edges = defaultdict(set), defaultdict(set), {}
+    for close_id, open_id, compatible in set(links):
+        close_targets[close_id].add(open_id)
+        open_sources[open_id].add(close_id)
+        pair = (close_id, open_id)
+        compatible_edges[pair] = compatible_edges.get(pair, True) and bool(compatible)
+    successors, predecessors, ambiguous, disputed_closes = {}, {}, set(), set()
+    for (close_id, open_id), compatible in compatible_edges.items():
+        if len(close_targets[close_id]) != 1 or len(open_sources[open_id]) != 1 or len(by_close[close_id]) != 1:
+            ambiguous.add(open_id)
+            disputed_closes.add(close_id)
+            continue
+        predecessor, _ = by_close[close_id][0]
+        successor = by_open.get(open_id)
+        if (successor is None or successor.get("terminal_allocations") is None
+                or (not successor["terminal_allocations"] and successor.get("contracts_open", 0) <= 0)
+                or predecessor.get("strategy") != successor.get("strategy")
+                or any(lot.get("attribution", "verified") != "verified" for lot in (predecessor, successor))):
+            ambiguous.add(open_id)
+            disputed_closes.add(close_id)
+            continue
+        successors[close_id], predecessors[open_id] = open_id, close_id
+        if not compatible:
+            ambiguous.add(open_id)
+    cycle_opens = set()
+    for start_open in list(predecessors):
+        seen, cur = {}, start_open
+        while cur in predecessors and cur not in seen:
+            seen[cur] = len(seen)
+            cur = by_close[predecessors[cur]][0][0]["open_event_id"]
+        if cur in seen:
+            cycle_opens.update(node for node, idx in seen.items() if idx >= seen[cur])
+    for open_id in cycle_opens:
+        close_id = predecessors.pop(open_id)
+        successors.pop(close_id, None)
+        ambiguous.add(open_id)
+        disputed_closes.add(close_id)
+    return successors, predecessors, ambiguous, disputed_closes
+
+
 def cycle_branches(lots, links, *, paired_legs=None):
     """Allocate the earlier roll result only to its explicitly linked successor."""
     if paired_legs:
         lots = [_branch_lot(lot, paired_legs) for lot in lots]
     by_close = defaultdict(list)
     for lot in lots:
-        for terminal in lot.get("terminal_allocations", []):
+        for terminal in lot.get("terminal_allocations") or []:
             by_close[terminal["event_id"]].append((lot, terminal))
-    successors, predecessors, ambiguous = {}, {}, set()
-    by_open = {lot.get("open_event_id"): lot for lot in lots}
-    for close_id, open_id, compatible in set(links):
-        if close_id in successors and successors[close_id] != open_id:
-            ambiguous.update((successors[close_id], open_id))
-        if open_id in predecessors and predecessors[open_id] != close_id:
-            ambiguous.add(open_id)
-        successors[close_id], predecessors[open_id] = open_id, close_id
-        if not compatible or len(by_close[close_id]) != 1:
-            ambiguous.add(open_id)
-            continue
-        predecessor, _ = by_close[close_id][0]
-        successor = by_open.get(open_id)
-        if (successor is None or predecessor.get("strategy") != successor.get("strategy")
-                or any(lot.get("attribution", "verified") != "verified" for lot in (predecessor, successor))):
-            ambiguous.add(open_id)
+    by_open = {lot["open_event_id"]: lot for lot in lots if lot.get("open_event_id") is not None}
+    successors, predecessors, ambiguous, disputed_closes = _resolve_roll_links(links, by_close, by_open)
 
     def carry_share(lot, terminal, total):
         remaining_qty, remaining = Decimal(lot["contracts_opened"]), total
@@ -97,7 +124,12 @@ def cycle_branches(lots, links, *, paired_legs=None):
             if terminal["event_id"] in successors:
                 continue
             own = terminal["option_pnl"]
-            value = (number(own["value"]) + carry_share(lot, terminal, number(carried["value"]))) if own["value"] is not None and carried["value"] is not None else None
+            disputed = terminal["event_id"] in disputed_closes
+            value = (None if disputed else
+                     number(own["value"]) + carry_share(lot, terminal, number(carried["value"]))
+                     if own["value"] is not None and carried["value"] is not None else None)
+            extra_missing = (["roll_branch_allocation_unverified"] if disputed
+                             else [] if value is not None else ["roll_chain_fee_or_allocation_missing"])
             result.append({**common, "option_closed": True, "assigned": terminal["kind"] in {"assignment", "exercise"},
                            "allocation_disputed": bool(terminal.get("execution_gap")),
                            "sample_id": terminal["allocation_id"], "sample_contracts": terminal["contracts"],
@@ -105,7 +137,7 @@ def cycle_branches(lots, links, *, paired_legs=None):
                            "receipt_verified": terminal.get("receipt_verified", False),
                            "closed_at_ms": terminal["closed_at_ms"], "terminal_close_event_id": terminal["event_id"],
                            "cycle_option_pnl": metric(value, missing=own["missing_reasons"] + carried["missing_reasons"]
-                                                      + ([] if value is not None else ["roll_chain_fee_or_allocation_missing"]))})
+                                                      + extra_missing)})
         if lot["contracts_open"] > 0:
             own = lot["remaining_option_pnl"]
             value = None
@@ -307,8 +339,9 @@ def cycle_quality(option_lots, stock_lots, *, start, end, include_end=False, rol
         wins, losses = [v for v in values if v > 0], [v for v in values if v < 0]
         count = len(values)
         held = [v for v in opened[key] if v is not None]
-        status = "partial_warning" if pending[key] or historical[key] else "observed"
-        unavailable = metric(missing=("complete_cycle_evidence_missing",)) if pending[key] else metric(status="not_applicable")
+        incomplete = bool(pending[key] or historical[key])
+        status = "partial_warning" if incomplete else "observed"
+        unavailable = metric(missing=("complete_cycle_evidence_missing",)) if incomplete else metric(status="not_applicable")
         result.append({"strategy": key[0], "currency": key[1], "sample_n": count, "wins": len(wins),
                        "sample_unit": "economic_branch", "evaluation_object": "strategy_cycle" if key[0] in {"csp", "cc"} else "option_trade",
                        "losses": len(losses), "breakeven_n": count - len(wins) - len(losses),
@@ -318,7 +351,7 @@ def cycle_quality(option_lots, stock_lots, *, start, end, include_end=False, rol
                        "open_breakeven_n": held.count(0), "open_pending_n": len(opened[key]) - len(held),
                        "win_rate": metric(Decimal(len(wins)) / count, status=status) if count else unavailable,
                        "payoff_ratio": metric((sum(wins) / len(wins)) / (-sum(losses) / len(losses)), status=status)
-                                         if wins and losses else metric(status="not_applicable"),
+                                         if wins and losses else unavailable,
                        "expectancy": metric(sum(values) / count, status=status) if count else unavailable})
     if sample_groups is not None:
         sample_groups.extend(details.values())

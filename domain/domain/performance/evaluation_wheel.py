@@ -71,16 +71,20 @@ def project_evaluation_wheel(actions, *, control_history=(), at_ms, include_cuto
             current, branch_id = positions[opening_id]
             state = branch(current, branch_id)
             quantity = number(action["quantity"])
-            if quantity < 0:
+            if quantity <= 0:
                 conflicts.append("wheel_quantity_invalid")
                 continue
             if kind in {"put_close", "put_assign"}:
+                shares = number(action["shares"]) if kind == "put_assign" else None
+                if shares is not None and shares <= 0:
+                    conflicts.append("wheel_quantity_invalid")
+                    continue
                 if quantity > state["put_contracts"]:
                     conflicts.append("wheel_put_quantity_conflict")
                     continue
                 state["put_contracts"] -= quantity
                 if kind == "put_assign":
-                    state["pending_receive"] += number(action["shares"])
+                    state["pending_receive"] += shares
             elif kind in {"call_close", "call_assign"}:
                 if quantity > state["call_shares"]:
                     conflicts.append("wheel_call_quantity_conflict")
@@ -135,9 +139,11 @@ def project_evaluation_wheel(actions, *, control_history=(), at_ms, include_cuto
         control = "STOPPING" if any(outstanding(r) for r in rounds) else "STOPPED"
     for row in rounds:
         for state in row["branches"].values():
+            idle_shares = state["stock_shares"] - state["call_shares"]
             state["states"] = (["SETTLEMENT_PENDING"] if state["pending_receive"] or state["pending_deliver"] else
-                               [label for field, label in (("put_contracts", "PUT_OPEN"), ("stock_shares", "STOCK_IDLE"),
-                                                          ("call_shares", "CC_OPEN")) if state[field] > 0] or ["CASH_IDLE"])
+                               [label for active, label in ((state["put_contracts"] > 0, "PUT_OPEN"),
+                                                            (idle_shares > 0, "STOCK_IDLE"),
+                                                            (state["call_shares"] > 0, "CC_OPEN")) if active] or ["CASH_IDLE"])
             for key in tuple(state):
                 if isinstance(state[key], Decimal):
                     state[key] = str(state[key])
