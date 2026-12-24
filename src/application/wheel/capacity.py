@@ -82,7 +82,14 @@ def _attribution_capacity_worker(connection: Any, config: dict[str, Any], accoun
             own_futu_sdk_in_current_worker(deadline=deadline)
         cache_path = runtime_root / "output_shared" / "state" / "rate_cache.json"
         try:
-            fx = project_exchange_rate_snapshot(current_exchange_rate_snapshot(cache_path=cache_path, write_cache=False), purpose="capacity")
+            fx_kwargs: dict[str, Any] = {
+                "cache_path": cache_path,
+                "write_cache": False,
+                "reuse_fresh_cache": True,
+            }
+            if deadline is not None:
+                fx_kwargs["deadline"] = deadline
+            fx = project_exchange_rate_snapshot(current_exchange_rate_snapshot(**fx_kwargs), purpose="capacity")
         except (TimeoutError, CancelledError):
             raise
         except Exception:

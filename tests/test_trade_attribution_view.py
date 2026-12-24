@@ -245,7 +245,7 @@ def _call_capacity_observation(contracts=1, now_ms=4000):
         "futu_account_id": "1001", "trd_env": "REAL", "market": "us"}, "position_snapshot_input": snapshot}}
 
 
-@pytest.mark.parametrize("change", ["refresh", "cash", "authority", "cash_ttl"])
+@pytest.mark.parametrize("change", ["refresh", "cash", "authority", "cash_ttl", "fx_rates"])
 def test_public_confirmation_read_hash_confirms_and_default_read_stays_local(tmp_path, monkeypatch, change):
     from src.application.trades import attribution
     from src.application.agent_tools.positions import TRADE_ATTRIBUTION_READ_TOOL
@@ -260,7 +260,9 @@ def test_public_confirmation_read_hash_confirms_and_default_read_stays_local(tmp
         observation = _call_capacity_observation(now_ms=observed_at)
         observation["portfolio"] = cash_portfolio({**observation["portfolio"],
             "cash_source_observed_at": datetime.fromtimestamp(observed_at / 1000, timezone.utc).isoformat(),
-            "cash_by_currency": {"USD": 10000}}, account_id="1001")
+            "cash_by_currency": {"USD": 10000},
+            "exchange_rates": {"rates": {"USDCNY": 7.2001, "HKDCNY": 0.9201}},
+            "exchange_rate_status": "ready"}, account_id="1001")
         if len(observations) > 1:
             if change == "cash":
                 observation["portfolio"]["cash_by_currency"]["USD"] = 9999
@@ -268,6 +270,8 @@ def test_public_confirmation_read_hash_confirms_and_default_read_stays_local(tmp
                 observation["portfolio"]["capacity_authority"]["futu_account_id"] = "other"
             elif change == "cash_ttl":
                 observation["portfolio"]["cash_snapshot"]["max_age_sec"] = 1
+            elif change == "fx_rates":
+                observation["portfolio"]["exchange_rates"]["rates"] = {"USDCNY": 7.2005, "HKDCNY": 0.9205}
         return observation
     monkeypatch.setattr("src.application.wheel.capacity.observe_trade_attribution_capacity", observe)
     local, _, _ = TRADE_ATTRIBUTION_READ_TOOL.call({"account": "lx"})
@@ -287,7 +291,7 @@ def test_public_confirmation_read_hash_confirms_and_default_read_stays_local(tmp
         linkage_candidate_id=linkage["linkage_candidate_id"],
         expected_batch_generation_hash=linkage["batch_generation_hash"])
     before = repo.list_trade_events()
-    if change != "refresh":
+    if change == "authority":
         with pytest.raises(ValueError, match="attribution evidence changed"):
             attribution.apply_referenced_trade_attribution(repo, **args, apply_changes=True)
         assert repo.list_trade_events() == before
@@ -1002,8 +1006,9 @@ def test_capacity_worker_uses_shared_cash_reader_without_writes(tmp_path, monkey
         assert kw["exchange_rate_cache_path"] == tmp_path / "output_shared/state/rate_cache.json"
         assert kw["exchange_rate_observation"] is None
         return portfolio
+    fx_calls = []
     def fx(**kw):
-        assert kw == {"cache_path": tmp_path / "output_shared/state/rate_cache.json", "write_cache": False}
+        fx_calls.append(kw)
         raise RuntimeError("FX unavailable")
     # This test covers the shared reader and no-write contract, with a fake
     # broker provider; plugin availability has its own contract tests.
@@ -1019,6 +1024,8 @@ def test_capacity_worker_uses_shared_cash_reader_without_writes(tmp_path, monkey
     connection = Connection()
     capacity._attribution_capacity_worker(connection, cash_config(), "lx", tmp_path)
     assert connection.closed
+    assert fx_calls == [{"cache_path": tmp_path / "output_shared/state/rate_cache.json",
+                         "write_cache": False, "reuse_fresh_cache": True}]
     assert connection.result["portfolio"]["cash_snapshot"]["status"] == "fresh", connection.result["portfolio"]
     assert connection.result["portfolio"]["exchange_rates"] is None
     assert len(calls) == 1  # Current PM withdrawals must be checked even with cached cash.

@@ -11,12 +11,14 @@ from src.application.bot.control.operation_policy import enforce_trade_write_all
 from src.application.bot.control.operation_signature import hash_operation_payload, verify_operation_signature
 from src.application.bot.control.operation_store import InboundOperationStore, operation_is_expired
 from src.application.ledger.api import (ledger_resource_identity, open_wheel_activation_repository,
-    read_trade_attribution_facts, read_trade_attribution_decision, with_sqlite_repo_writer_lock)
+    read_trade_attribution_facts, read_trade_attribution_decision, trade_attribution_facts_from_events,
+    with_sqlite_repo_writer_lock)
 from src.application.trades.attribution import (attribution_runtime, build_trade_attribution_view,
     apply_trade_attribution, read_trade_attribution_snapshot)
 from src.application.futu_quote_routing import runtime_config_market, resolve_futu_quote_route
 from src.application.futu_portfolio_context import infer_futu_portfolio_settings, resolve_futu_account_ids
 from src.application.config_defaults import cash_snapshot_ttl_sec
+from src.application.wheel.candidate_snapshot import load_wheel_scan_recommendation_evidence
 from src.application.wheel.config import resolve_wheel_config
 from src.application.wheel.capacity import observe_trade_attribution_capacity
 from domain.domain.decision_state_fingerprint import canonical_sha256
@@ -74,12 +76,19 @@ def _admission_config_hash(config: dict[str, Any], *, account: str) -> str:
 def _strategy_context(repo: Any, *, config: dict[str, Any], authority: dict[str, Any], account: str,
                       open_event_id: str | None) -> dict[str, Any]:
     # Provider I/O is outside both the audit claim and the ledger writer lock.
-    observation = observe_trade_attribution_capacity(config=config, account=account, runtime_root=Path(authority["runtime_root"]))
+    runtime_root = Path(authority["runtime_root"])
+    observation = observe_trade_attribution_capacity(config=config, account=account, runtime_root=runtime_root)
     market = runtime_config_market(config).lower()
     rows = read_trade_attribution_snapshot(repo, account=account, market=market)
+    account_facts = trade_attribution_facts_from_events(rows["trade_events"], account=account)
+    wheel_scan_evidence = load_wheel_scan_recommendation_evidence(
+        runtime_root=runtime_root, account=account, market=market, facts=account_facts,
+    )
     view = build_trade_attribution_view(rows, config=config, account=account, market=market, now_ms=int(time.time() * 1000),
-        capacity_observation=observation, revalidate_expired=True)
-    return {"config": config, "market": market, "capacity_observation": observation, "view": view}
+        capacity_observation=observation, wheel_scan_evidence=wheel_scan_evidence,
+        revalidate_expired=True, _account_facts=account_facts)
+    return {"config": config, "market": market, "capacity_observation": observation,
+            "wheel_scan_evidence": wheel_scan_evidence, "view": view}
 
 
 def _member_decision(member: dict[str, Any], *, contracts: int) -> dict[str, Any]:

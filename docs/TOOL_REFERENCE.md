@@ -527,7 +527,8 @@ JSON 请求必填 `account`、已有 short call 的 `lot_id`、`max_new_expirati
 已确认组合在正常单腿全平或部分平仓后，沿用仍有效的原归属，包括经现有精确证明校验的旧式受控确认。原确认覆盖的同一推荐证据不会仅因开放两腿不完整而成为新的归属竞争；新成交成员及其他推荐证据仍参与正常仲裁，新成交投影缺失或数量不一致也不会被当作已证明不存在竞争。
 原确认、精确成员身份和当前数量均通过校验时，相关 `rows` 还返回 `combo_members`：每个成员包含 `lot_id`、`open_event_id`、`leg_role`、`contract_key`、`position_side`、原开仓数量 `contracts` 和当前剩余数量 `contracts_open`，包含已无剩余数量的原成员。
 该字段缺省表示未提供已核验的原组合成员证据，不表示成员数量为零；零剩余数量本身也不说明具体终结原因。读取不重写原确认、不重新归组，也不补发历史配对回执。
-`prepare_confirmation=true` 会观察当前持仓容量并生成确认所需的 `input_hash`。
+`prepare_confirmation=true` 会观察当前持仓容量并生成确认所需的 `input_hash`；其中纯股数校验的 Covered Call 归属 `input_hash` 仅绑定账户权威与持仓快照，不绑定现金或瞬时汇率浮点；Sell Put 归属在保留 FX 有效性与现金容量风控门禁的前提下复用新鲜缓存且不因瞬时汇率微幅抖动阻断确认。
+Wheel Call 候选同时附带基于账本剩余成本与退出费用计算的成本底线证据（`meets_cost_floor`、`cost_per_share`）及同交易日内成交前最近有效 Wheel 扫描推荐命中信息（`scan_recommendation_matched`、`scan_recommendation`），按命中推荐与成本底线优先确定性排序，且保留全部低于成本底线的分支供人工选择。
 已标为 `proposal_expired` 的组合可在此预览中重新匹配当前完整开放两腿和历史已送达候选；
 只有唯一的精确匹配可供人工确认。默认本地读取仍阻断过期提案，并显示 `combo_proposal_expired`。
 预览不更新提案；确认事务重新核对当前证据和哈希，同时写入两腿及组合身份。旧预览须重新生成，
