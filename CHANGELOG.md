@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+## 4.6.115 - 2026-12-24
+
+### New Features
+- 新增原生只读故障事件接口 `./om incidents list --since <cursor> --json`，支持增量游标拉取、严格脱敏与零写盘，并同步更新根目录 `SKILL.md` 与 `--schema`（#1583）。
+
+### Bug Fixes
+- 修复纯股数 Covered Call 归属受汇率波动阻断的问题，成交回执补充候选分支摘要，唯一匹配时自动归属并保留手动覆盖能力（#1574）。
+- 修复 A 股持仓在港美股留存流程中被丢弃的问题，增强 SQLite 坏 JSON 隔离、schema 门禁校验与只读 URI 中 `#`/`?` 字符转义（#1575）。
+- 加固持仓托管校验，拦截 `withdrawn`/`revoked` 异常状态、估值冲突 fail-closed 处理及 `SIMULATE` 与跨实户越界（#1577）。
+- 收窄港股和美股 2026–2027 年半日市与全天休市调度窗口，并在全部标的处于 `market_closed` 时优雅跳过扫描，避免误报数据异常（#1578）。
+- 修复港股本地 `/income` 查询，统一显式截止当日窗口翻页时区与 `input_digest`，补齐 `cycle` 续页与 `row_page` 契约、CLI `--basis evaluation` 分页校验及 `/income 评价` 视图策略（#1579）。
+- 修复 `cycle_branches` 跨策略吞亏损与成环、`_recovery` 回撤平盘日误报、`csp_lc` 接股冲突漏控及 3 项期权绩效归约边界问题（#1581）。
+
 ## 4.6.114 - 2026-12-24
 
 ### Breaking Changes
