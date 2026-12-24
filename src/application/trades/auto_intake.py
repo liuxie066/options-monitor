@@ -454,10 +454,11 @@ def _trade_attribution_diagnosis(
     try:
         from domain.domain.symbol_identity import symbol_market
         from domain.domain.trade_execution import execution_identity_from_input
-        from src.application.ledger.api import read_trade_attribution_snapshot
+        from src.application.ledger.api import read_trade_attribution_snapshot, trade_attribution_facts_from_events
         from src.application.trades.attribution import (
             attribution_result_payload, bind_attribution_market_config,
             build_trade_attribution_view)
+        from src.application.wheel.candidate_snapshot import load_wheel_scan_recommendation_evidence
 
         market = str(symbol_market(symbol) or "").lower()
         bound = bind_attribution_market_config(config=config, repo=repo, account=account, market=market,
@@ -465,7 +466,13 @@ def _trade_attribution_diagnosis(
         rows = read_trade_attribution_snapshot(repo, account=account, market=market)
         instant = int(time.time() * 1000)
         execution_key = execution_identity_from_input(execution)
-        view = build_trade_attribution_view(rows, config=bound, account=account, market=market, now_ms=instant)
+        account_facts = trade_attribution_facts_from_events(rows["trade_events"], account=account)
+        target_facts = [row for row in account_facts if row["execution_key"] == execution_key]
+        wheel_scan_evidence = load_wheel_scan_recommendation_evidence(
+            runtime_root=runtime_root, account=account, market=market, facts=target_facts,
+        )
+        view = build_trade_attribution_view(rows, config=bound, account=account, market=market, now_ms=instant,
+            wheel_scan_evidence=wheel_scan_evidence, _account_facts=account_facts)
         matched = [row for row in view["rows"] if row["execution_key"] == execution_key]
         if len(matched) != 1:
             return {}

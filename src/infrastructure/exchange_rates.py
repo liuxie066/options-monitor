@@ -301,6 +301,7 @@ def current_exchange_rate_snapshot(
     cache_path: Path,
     now: datetime | None = None,
     write_cache: bool = True,
+    reuse_fresh_cache: bool = False,
     deadline: float | None = None,
     cancelled: Callable[[], bool] | None = None,
     request_get: Callable[..., str] | None = None,
@@ -311,18 +312,32 @@ def current_exchange_rate_snapshot(
     _check_fx_budget(deadline, cancelled)
     cached = _read_cache(path)
     _check_fx_budget(deadline, cancelled)
-    fetched = (
-        fetch_market_exchange_rates()
-        if deadline is None and cancelled is None and request_get is None
-        else fetch_market_exchange_rates(
-            deadline=deadline, cancelled=cancelled, **({"request_get": request_get} if request_get is not None else {})
+    selected: dict[str, dict[str, Any]] | None = None
+    evaluated: datetime | None = None
+    if reuse_fresh_cache:
+        cache_evaluated = (now or _utc_now()).astimezone(timezone.utc)
+        cached_selected = _verified_pairs(cached, now=cache_evaluated)
+        if all(
+            pair in cached_selected
+            and _pair_quality(cached_selected[pair], now=cache_evaluated)[0] in {"fresh", "holiday_carried"}
+            for pair in _REQUIRED_RATES
+        ):
+            evaluated = cache_evaluated
+            selected = cached_selected
+    if selected is None:
+        fetched = (
+            fetch_market_exchange_rates()
+            if deadline is None and cancelled is None and request_get is None
+            else fetch_market_exchange_rates(
+                deadline=deadline, cancelled=cancelled, **({"request_get": request_get} if request_get is not None else {})
+            )
         )
-    )
-    _check_fx_budget(deadline, cancelled)
-    evaluated = (now or _utc_now()).astimezone(timezone.utc)
-    selected = _verified_pairs(cached, now=evaluated)
-    for pair, row in _verified_pairs(fetched, now=evaluated).items():
-        selected[pair] = _newer_pair(selected.get(pair), row)
+        _check_fx_budget(deadline, cancelled)
+        evaluated = (now or _utc_now()).astimezone(timezone.utc)
+        selected = _verified_pairs(cached, now=evaluated)
+        for pair, row in _verified_pairs(fetched, now=evaluated).items():
+            selected[pair] = _newer_pair(selected.get(pair), row)
+    assert evaluated is not None
     _check_fx_budget(deadline, cancelled)
     if write_cache and selected:
         path.parent.mkdir(parents=True, exist_ok=True)

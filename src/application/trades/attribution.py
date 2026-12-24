@@ -33,6 +33,7 @@ from src.infrastructure.signed_cursor import (
 from src.application.futu_quote_routing import runtime_config_market
 from src.application.write_contract import write_control
 from domain.domain.symbol_identity import resolve_symbol_identity, symbol_market
+from src.application.wheel.candidate_snapshot import load_wheel_scan_recommendation_evidence
 from src.application.wheel.read_model import build_wheel_read_model_from_rows
 from src.application.portfolio_context_service import (
     portfolio_position_snapshot_errors, cash_snapshot_is_usable, evaluate_account_cash_snapshot,
@@ -75,6 +76,48 @@ def _attribution_observation_status(observation: Mapping[str, Any], *, account: 
                               *reasons, now=now, ordinary_requested=ordinary_requested)
 
 
+def _attribution_candidate_summaries(fact: Mapping[str, Any]) -> list[dict[str, Any]]:
+    if fact.get("status") not in {"pending", "conflict"}:
+        return []
+    raw_candidates = fact.get("candidates")
+    if not isinstance(raw_candidates, Sequence):
+        return []
+    direction = str(fact.get("direction") or (fact.get("contract_key") or {}).get("option_type") or "").strip().lower()
+    try:
+        multiplier = int(fact["multiplier"]) if fact.get("multiplier") else None
+        if multiplier is not None and multiplier <= 0:
+            multiplier = None
+    except (TypeError, ValueError):
+        multiplier = None
+    summaries: list[dict[str, Any]] = []
+    for candidate in raw_candidates:
+        if not isinstance(candidate, Mapping) or candidate.get("strategy") != "wheel":
+            continue
+        branch_id = str(candidate.get("wheel_branch_id") or "").strip()
+        if not branch_id:
+            continue
+        raw_available = candidate.get("available_shares")
+        available_shares = int(raw_available) if direction == "call" and raw_available is not None else None
+        available_contracts = (
+            int(raw_available) // multiplier
+            if direction == "put" and raw_available is not None and multiplier
+            else None
+        )
+        summaries.append({
+            "wheel_branch_id": branch_id,
+            "stock_lot_id": candidate.get("stock_lot_id"),
+            "strategy": "wheel",
+            "direction": direction or None,
+            "currency": candidate.get("currency") or fact.get("currency"),
+            "cost_per_share": candidate.get("cost_per_share") if direction == "call" else None,
+            "available_shares": available_shares,
+            "available_contracts": available_contracts,
+            "meets_cost_floor": candidate.get("meets_cost_floor") if direction == "call" else None,
+            "scan_recommendation_matched": bool(candidate.get("scan_recommendation_matched")),
+        })
+    return summaries
+
+
 def attribution_result_payload(fact: Mapping[str, Any]) -> dict[str, Any]:
     payload = {key: fact.get(key) for key in ("schema_version", "execution_key", "open_event_id", "lot_id", "account",
         "status", "strategy", "wheel_branch_id", "strategy_group_id", "origin", "reason_codes", "candidate_ids",
@@ -82,6 +125,11 @@ def attribution_result_payload(fact: Mapping[str, Any]) -> dict[str, Any]:
         "rules_enabled", "evidence_complete", "selected_candidate_id")}
     if fact.get("wheel_call_allocations"):
         payload["wheel_call_allocations"] = fact["wheel_call_allocations"]
+    if fact.get("narrowing_basis"):
+        payload["narrowing_basis"] = fact["narrowing_basis"]
+    summaries = _attribution_candidate_summaries(fact)
+    if summaries:
+        payload["candidate_summaries"] = summaries
     return payload
 
 
@@ -135,9 +183,13 @@ def apply_referenced_trade_attribution(repo: Any, *, account: str, config: Mappi
         raise ValueError("attribution source execution identity is unavailable")
     if not any((row.get("raw_payload") or {}).get("attribution_request_id") == request_id for row in rows["trade_events"]):
         context = read_trade_attribution_context(repo, config=config, account=account, runtime_root=runtime_root)
+    wheel_scan_evidence = load_wheel_scan_recommendation_evidence(
+        runtime_root=runtime_root, account=account, market=context["market"], facts=facts,
+    )
     result = apply_trade_attribution(repo, account=account, execution_key=facts[0]["execution_key"],
         candidate_id=candidate_id, expected_input_hash=expected_input_hash, request_id=request_id,
-        actor=actor, apply_changes=apply_changes, manual=True, reference=reference, **context)
+        actor=actor, apply_changes=apply_changes, manual=True, reference=reference,
+        wheel_scan_evidence=wheel_scan_evidence, **context)
     return {**result, "attribution_status": result["status"], "dry_run": not apply_changes,
         "request_id": request_id, "option_record_id": option_lot_id,
         "event_id": result["proof_event_ids"][0],
@@ -204,6 +256,27 @@ def _reconcile_trade_attribution_batch(
         return result
     result["observation"] = _attribution_observation_status(
         observation, account=account, market=market, config=config, ordinary_requested=bool(history_starts))
+    def _open_short_call_keys_from_events(events: Sequence[Mapping[str, Any]]) -> set[tuple[str, int]]:
+        keys: set[tuple[str, int]] = set()
+        for event in events:
+            if event.get("event_type") != "open":
+                continue
+            contract = event.get("contract_key") or {}
+            raw = event.get("raw_payload") or {}
+            side = str(event.get("position_side") or ("short" if raw.get("side") == "sell" else "")).lower()
+            if (
+                contract.get("account") == account
+                and side == "short"
+                and str(contract.get("option_type") or "").strip().lower() == "call"
+                and str(symbol_market(contract.get("underlying_symbol")) or "").lower() == market
+            ):
+                keys.add((str(contract.get("underlying_symbol") or "").upper(), int(event.get("event_time_ms") or 0)))
+        return keys
+
+    wheel_scan_evidence = load_wheel_scan_recommendation_evidence(
+        runtime_root=runtime_root, account=account, market=market, facts=selected,
+    )
+    loaded_call_keys = _open_short_call_keys_from_events(rows["trade_events"])
     view = None
     force_refresh = False
     account_facts: list[dict[str, Any]] | None = facts
@@ -223,10 +296,18 @@ def _reconcile_trade_attribution_batch(
         if stop_event is not None and stop_event.is_set():
             break
         if view is None:
+            if account_facts is None:
+                current_call_keys = _open_short_call_keys_from_events(rows["trade_events"])
+                if not current_call_keys <= loaded_call_keys:
+                    refreshed_facts = trade_attribution_facts_from_events(rows["trade_events"], account=account)
+                    wheel_scan_evidence = load_wheel_scan_recommendation_evidence(
+                        runtime_root=runtime_root, account=account, market=market, facts=refreshed_facts,
+                    )
+                    loaded_call_keys = current_call_keys
             view = build_trade_attribution_view(rows, config=config, account=account, market=market,
                 now_ms=int(time.time() * 1000),
-                capacity_observation=observation, _account_facts=account_facts,
-                _reuse_ordinary_events=True)
+                capacity_observation=observation, wheel_scan_evidence=wheel_scan_evidence,
+                _account_facts=account_facts, _reuse_ordinary_events=True)
         current = next((row for row in view["rows"] if row["execution_key"] == selected_fact["execution_key"]), None)
         if current is None:
             continue
@@ -242,11 +323,11 @@ def _reconcile_trade_attribution_batch(
                 applied = apply_trade_attribution(repo, account=account, market=market, config=config,
                     execution_key=current["execution_key"], candidate_id=current["selected_candidate_id"],
                     expected_input_hash=current["input_hash"], request_id=request_id, actor="trade_intake:attribution_rule",
-                    capacity_observation=observation, stop_event=stop_event)
+                    capacity_observation=observation, wheel_scan_evidence=wheel_scan_evidence, stop_event=stop_event)
                 committed = read_trade_attribution_snapshot(repo, account=account, market=market)
                 after_view = build_trade_attribution_view(committed, config=config, account=account, market=market,
                     now_ms=int(time.time() * 1000), capacity_observation=observation,
-                    _reuse_ordinary_events=True)
+                    wheel_scan_evidence=wheel_scan_evidence, _reuse_ordinary_events=True)
                 current = next(row for row in after_view["rows"] if row["execution_key"] == current["execution_key"])
                 result["ordinary" if current["status"] == "ordinary" else "linked"] += int(applied["write_applied"])
             elif (current["status"] == "conflict" and current["rules_enabled"]
@@ -255,7 +336,8 @@ def _reconcile_trade_attribution_batch(
                 events = record_trade_attribution_conflicts(
                     repo, account=account, market=market, config=config,
                     execution_key=current["execution_key"], expected_input_hash=current["input_hash"],
-                    capacity_observation=observation, stop_event=stop_event,
+                    capacity_observation=observation, wheel_scan_evidence=wheel_scan_evidence,
+                    stop_event=stop_event,
                 )
                 current["ledger_event_ids"] = sorted(set(current["ledger_event_ids"]) | set(events))
                 result["conflicts"] += 1
@@ -442,13 +524,18 @@ def trade_attribution_read(payload: dict[str, Any]) -> tuple[dict[str, Any], lis
         except SignedCursorError as exc:
             raise AgentToolError(code="INPUT_ERROR", message=f"归属分页 cursor 无效或已过期，请重新查询：{exc}") from exc
     snapshot = read_trade_attribution_snapshot(repo, account=account, market=market)
+    snapshot_facts = trade_attribution_facts_from_events(snapshot["trade_events"], account=account)
+    wheel_scan_evidence = load_wheel_scan_recommendation_evidence(
+        runtime_root=Path(authority["runtime_root"]), account=account, market=market, facts=snapshot_facts,
+    )
     context = (read_trade_attribution_context(repo, config=config, account=account,
         runtime_root=Path(authority["runtime_root"]), execution_key=filters["execution_key"], snapshot=snapshot)
         if prepare_confirmation else None)
     now = int(time.time() * 1000)
     view = build_trade_attribution_view(snapshot, config=config, account=account, market=market, now_ms=now,
         capacity_observation=context["capacity_observation"] if context else None,
-        revalidate_expired=prepare_confirmation)
+        wheel_scan_evidence=wheel_scan_evidence,
+        revalidate_expired=prepare_confirmation, _account_facts=snapshot_facts)
     rows = view["rows"]
     rows = [row for row in rows if (not filters["execution_key"] or row["execution_key"] == filters["execution_key"])
             and (not filters["symbol"] or row["contract_key"]["underlying_symbol"] == filters["symbol"])

@@ -92,15 +92,21 @@ def _pending_attribution_for_brief(*, base: Path, config: Mapping[str, Any],
     """Re-evaluate ledger fills using the same read-only arbiter as Control."""
     try:
         from src.application.trades.attribution import build_trade_attribution_view
-        from src.application.ledger.api import read_trade_attribution_snapshot
+        from src.application.ledger.api import read_trade_attribution_snapshot, trade_attribution_facts_from_events
+        from src.application.wheel.candidate_snapshot import load_wheel_scan_recommendation_evidence
 
         ledger_path = resolve_position_ledger_sqlite_path(base=base, cfg=dict(config))
         if not ledger_path.exists():
             return [], "ledger_missing"
         repo = open_trade_reconciliation_evidence_repo(ledger_path)
         snapshot = read_trade_attribution_snapshot(repo, account=account, market=market.lower())
+        account_facts = trade_attribution_facts_from_events(snapshot["trade_events"], account=account)
+        wheel_scan_evidence = load_wheel_scan_recommendation_evidence(
+            runtime_root=base, account=account, market=market.lower(), facts=account_facts,
+        )
         view = build_trade_attribution_view(snapshot, config=config, account=account, market=market.lower(),
-            now_ms=now_ms, capacity_observation=capacity_observation)
+            now_ms=now_ms, capacity_observation=capacity_observation,
+            wheel_scan_evidence=wheel_scan_evidence, _account_facts=account_facts)
         pending = [row for row in view["rows"] if row["status"] in {"pending", "conflict"}
                    and row["contracts_open"] > 0]
         pending.sort(key=lambda row: (row["event_time_ms"], row["open_event_id"]))

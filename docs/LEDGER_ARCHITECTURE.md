@@ -988,8 +988,9 @@ Wheel linkage confirm CLI/Tool 通过 `trades/attribution.py` 的引用适配入
 调用同一个裁决（旧 `confirm-combo` 及新增 Combo 归属写入入口已退役）。确认的 `expected_input_hash` 使用 `trade_attribution_read` 显式设置
 `prepare_confirmation=true` 返回的完整
 `input_hash`，旧 linkage 局部 hash 不能确认；
-默认查询只读本地事实，不观察外部容量，不能提供确认凭据。准备确认复用现有容量取证，
-确认时重新取证并严格校验完整 hash；容量不可用、过期或证据变化仍拒绝。
+默认查询只读本地事实，不观察外部容量，不能提供确认凭据。准备确认复用现有容量取证（只读汇率优先复用已通过 CFETS 时段质量门禁的新鲜 `rate_cache.json`，冷缓存回退实时拉取且不写盘），
+确认时重新取证并严格校验完整 hash：纯股数校验的 Covered Call 仅绑定账户权威与持仓快照，不绑定现金或瞬时汇率；Sell Put 保留现金证据、`fx_status` 与提交前实时精确 FX 容量复核，容量不可用、过期或证据变化仍拒绝。
+多分支 Wheel Call 归属在保留全部手动覆盖候选（不硬剔除低于成本底线分支）的基础上，结合统一成本底线与同交易日成交前最近有效完整 Wheel 扫描推荐（覆盖全部竞争分支且推荐张数不小于成交张数）进行确定性排序与唯一命中自动收窄；自动收窄落账记录 `attribution_narrowing_basis` 与已确认候选集以保障删快照重放确定性，并允许后续通过 Bot `/attribute` 与 `apply_trade_attribution(..., manual=True, reference=None)` 人工改绑（`wheel linkage confirm` 保持面向未关联批次的既有契约）。
 分页 cursor 绑定准备确认模式，翻页须保持相同模式。所有确认入口透传已解析账本的 runtime root。
 同请求完整证明的幂等读回先于新写入准入检查，历史已提交结果的恢复不受策略退役影响。
 reject/supersede 继续使用各自对象的原 hash。这些入口需要当前运行配置与容量证据，缺少来源

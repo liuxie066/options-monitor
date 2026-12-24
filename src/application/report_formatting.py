@@ -35,9 +35,19 @@ def attribution_pending_text(row) -> str:
         return "组合提案已过期，需重新核验确认"
     if reasons == {"combo_confirmation_required"}:
         return "归属待确认，OM Bot 查看"
-    if reasons == {"awaiting_ledger_commit"}:
+    if "awaiting_ledger_commit" in reasons and reasons <= {
+        "awaiting_ledger_commit",
+        "wheel_call_narrowed_by_cost_floor_and_scan",
+    }:
         if row.get("rules_enabled") and row.get("selected_candidate_id"):
             return "系统归属处理中"
+        return "归属待确认，OM Bot 查看"
+    if reasons == {
+        "capacity_authority_unavailable",
+        "wheel_call_narrowed_by_cost_floor_and_scan",
+    }:
+        if row.get("rules_enabled"):
+            return "归属待核对"
         return "归属待确认，OM Bot 查看"
     if reasons == {"multiple_strategy_candidates"}:
         return "归属待确认，OM Bot 查看"

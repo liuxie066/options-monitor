@@ -1,11 +1,16 @@
 from __future__ import annotations
 
 import json
-from datetime import datetime, timezone
+import os
+import re
+from datetime import date, datetime, timedelta, timezone
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
-from typing import Any, Iterable, Mapping
+from typing import Any, Iterable, Mapping, Sequence
+from zoneinfo import ZoneInfo
 
 from domain.domain.decision_state_fingerprint import canonical_sha256
+from domain.domain.symbol_identity import canonical_symbol, symbol_market
 from src.application.candidate_snapshot_contract import (
     CANDIDATE_CAPTURE_STATUSES,
     CandidateSnapshotContractError,
@@ -38,6 +43,275 @@ WHEEL_CANDIDATE_SNAPSHOT_FILE_V3 = "wheel_candidate_snapshot.v3.json"
 WHEEL_CANDIDATE_SNAPSHOT_FILE = WHEEL_CANDIDATE_SNAPSHOT_FILE_V3
 
 WHEEL_STATUS_POLICY = "normal_skips.v1"
+WHEEL_SCAN_RECOMMENDATION_EVIDENCE_SCHEMA = "wheel_scan_recommendation_evidence.v1"
+_MARKET_TIMEZONES = {"hk": "Asia/Hong_Kong", "us": "America/New_York"}
+_RUN_DATE_PREFIX_RE = re.compile(r"^(\d{8})(?:$|[T_\-])")
+
+
+def _market_local_date(timestamp_ms: int, market: str) -> str:
+    tz_name = _MARKET_TIMEZONES.get(market.lower())
+    if not tz_name:
+        raise ValueError(f"unsupported wheel scan market: {market}")
+    return datetime.fromtimestamp(timestamp_ms / 1000, tz=ZoneInfo(tz_name)).date().isoformat()
+
+
+def _parse_utc_timestamp_ms(value: Any) -> int | None:
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.utcoffset() is None:
+        return None
+    return int(parsed.astimezone(timezone.utc).timestamp() * 1000)
+
+
+def _extract_call_scan_snapshot_summary(
+    snapshot: Mapping[str, Any],
+    *,
+    account: str,
+    market: str,
+) -> dict[str, Any] | None:
+    sealed_ms = _parse_utc_timestamp_ms(snapshot.get("sealed_at_utc"))
+    if sealed_ms is None:
+        return None
+    scopes: dict[str, dict[str, Any]] = {}
+    for row in snapshot.get("scope_results") or []:
+        if not isinstance(row, Mapping):
+            continue
+        if str(row.get("direction") or "").strip().lower() != "call":
+            continue
+        sym = canonical_symbol(row.get("symbol")) or str(row.get("symbol") or "").strip().upper()
+        if not sym:
+            continue
+        scopes[sym] = {
+            "status": str(row.get("status") or "").strip().lower(),
+            "reason_code": str(row.get("reason_code") or "").strip() or None,
+        }
+    scanned_branches: dict[str, dict[str, Any]] = {}
+    recommendations: list[dict[str, Any]] = []
+    for batch in snapshot.get("batches") or []:
+        if not isinstance(batch, Mapping):
+            continue
+        if str(batch.get("direction") or "call").strip().lower() != "call":
+            continue
+        branch_id = str(batch.get("wheel_branch_id") or "").strip()
+        if not branch_id:
+            continue
+        sym = canonical_symbol(batch.get("symbol")) or str(batch.get("symbol") or "").strip().upper()
+        scanned_branches[branch_id] = {
+            "symbol": sym,
+            "candidate_status": str(batch.get("candidate_status") or "").strip().lower() or None,
+            "reason_code": str(batch.get("reason_code") or "").strip() or None,
+            "candidate_evidence_reason": str(batch.get("candidate_evidence_reason") or "").strip() or None,
+        }
+        final = batch.get("final_candidate")
+        if not isinstance(final, Mapping):
+            continue
+        expiration_ymd = str(final.get("expiration_ymd") or final.get("expiration") or "").strip()
+        try:
+            if len(expiration_ymd) != 10:
+                continue
+            date.fromisoformat(expiration_ymd)
+            strike_dec = Decimal(str(final.get("strike")))
+            if not strike_dec.is_finite() or strike_dec <= 0:
+                continue
+            mult_raw = final.get("multiplier")
+            mult_float = float(mult_raw)
+            mult_int = int(mult_float)
+            if mult_int <= 0 or mult_float != mult_int:
+                continue
+            batch_granted = int(batch.get("granted_contracts") or 0)
+            raw_final_granted = final.get("granted_contracts")
+            final_granted = int(batch_granted if raw_final_granted is None else raw_final_granted)
+            if batch_granted <= 0 or final_granted != batch_granted:
+                continue
+        except (TypeError, ValueError, InvalidOperation):
+            continue
+        cand_id = str(final.get("final_candidate_id") or final.get("candidate_id") or "").strip()
+        final_sym = canonical_symbol(final.get("symbol") or sym) or sym
+        if not cand_id or not final_sym:
+            continue
+        recommendations.append({
+            "wheel_branch_id": branch_id,
+            "stock_lot_id": str(batch.get("stock_lot_id") or final.get("stock_lot_id") or "").strip() or None,
+            "symbol": final_sym,
+            "expiration_ymd": expiration_ymd,
+            "strike": str(strike_dec),
+            "multiplier": mult_int,
+            "candidate_id": cand_id,
+            "granted_contracts": final_granted,
+        })
+    return {
+        "run_id": str(snapshot.get("run_id") or "").strip(),
+        "snapshot_hash": str(snapshot.get("snapshot_hash") or "").strip(),
+        "sealed_at_utc": str(snapshot.get("sealed_at_utc") or "").strip(),
+        "sealed_at_ms": sealed_ms,
+        "sealed_local_date": _market_local_date(sealed_ms, market),
+        "market": market,
+        "account": account,
+        "scopes": scopes,
+        "scanned_branches": scanned_branches,
+        "recommendations": recommendations,
+    }
+
+
+def load_wheel_scan_recommendation_evidence(
+    *,
+    runtime_root: Path,
+    account: str,
+    market: str,
+    facts: Sequence[Mapping[str, Any]],
+) -> dict[str, Any]:
+    """Read-only discovery of same-trading-day latest valid Wheel Call scan snapshots."""
+    acct = str(account or "").strip().lower()
+    mkt = str(market or "").strip().lower()
+    empty = {
+        "schema_version": WHEEL_SCAN_RECOMMENDATION_EVIDENCE_SCHEMA,
+        "account": acct,
+        "market": mkt,
+        "snapshots": [],
+    }
+    if not acct or mkt not in _MARKET_TIMEZONES:
+        return empty
+    queries: set[tuple[str, str, int]] = set()
+    fill_times_ms: list[int] = []
+    for fact in facts:
+        if (
+            fact.get("position_side") != "short"
+            or int(fact.get("contracts_open") or 0) <= 0
+        ):
+            continue
+        contract = fact.get("contract_key") or {}
+        if str(contract.get("option_type") or "").strip().lower() != "call":
+            continue
+        sym = canonical_symbol(contract.get("underlying_symbol")) or str(contract.get("underlying_symbol") or "").strip().upper()
+        if not sym or str(symbol_market(sym) or "").lower() != mkt:
+            continue
+        try:
+            fill_ms = int(fact["event_time_ms"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if fill_ms <= 0:
+            continue
+        queries.add((sym, _market_local_date(fill_ms, mkt), fill_ms))
+        fill_times_ms.append(fill_ms)
+    if not queries:
+        return empty
+    root = Path(runtime_root).resolve()
+    runs_root = root / "output_runs"
+    if runs_root.is_symlink() or not runs_root.is_dir():
+        return empty
+    target_dates = {item[1] for item in queries}
+    target_symbols = {item[0] for item in queries}
+    max_fill_ms = max(fill_times_ms)
+    min_utc_date = datetime.fromtimestamp(min(fill_times_ms) / 1000, tz=timezone.utc).date() - timedelta(days=1)
+    max_utc_date = datetime.fromtimestamp(max_fill_ms / 1000, tz=timezone.utc).date() + timedelta(days=1)
+
+    candidates: list[tuple[int, str]] = []
+    try:
+        entries = list(os.scandir(runs_root))
+    except OSError:
+        return empty
+    for entry in entries:
+        try:
+            if entry.is_symlink() or not entry.is_dir(follow_symlinks=False):
+                continue
+        except OSError:
+            continue
+        run_id = entry.name
+        prefix_match = _RUN_DATE_PREFIX_RE.match(run_id)
+        if prefix_match is not None:
+            try:
+                run_date = datetime.strptime(prefix_match.group(1), "%Y%m%d").date()
+                if run_date < min_utc_date or run_date > max_utc_date:
+                    continue
+            except ValueError:
+                pass
+        run_path = Path(entry.path)
+        accounts_dir = run_path / "accounts"
+        acct_dir = accounts_dir / acct
+        state_dir = acct_dir / "state"
+        snap_path = state_dir / WHEEL_CANDIDATE_SNAPSHOT_FILE
+        if any(p.is_symlink() for p in (accounts_dir, acct_dir, state_dir, snap_path)):
+            continue
+        if not snap_path.is_file():
+            continue
+        try:
+            header = json.loads(snap_path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            continue
+        if not isinstance(header, Mapping):
+            continue
+        if (
+            header.get("schema_version") != WHEEL_CANDIDATE_SNAPSHOT_SCHEMA
+            or header.get("scan_mode") != "standard"
+            or str(header.get("account") or "").strip().lower() != acct
+            or str(header.get("market") or "").strip().lower() != mkt
+        ):
+            continue
+        sealed_ms = _parse_utc_timestamp_ms(header.get("sealed_at_utc"))
+        if sealed_ms is None or sealed_ms > max_fill_ms:
+            continue
+        sealed_local_date = _market_local_date(sealed_ms, mkt)
+        if sealed_local_date not in target_dates:
+            continue
+        has_relevant_scope = any(
+            isinstance(row, Mapping)
+            and str(row.get("direction") or "").strip().lower() == "call"
+            and (canonical_symbol(row.get("symbol")) or str(row.get("symbol") or "").strip().upper()) in target_symbols
+            and str(row.get("status") or "").strip().lower() in {"completed", "not_applicable"}
+            for row in header.get("scope_results") or []
+        )
+        if not has_relevant_scope:
+            continue
+        candidates.append((sealed_ms, run_id))
+
+    candidates.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    unresolved = set(queries)
+    snapshots: list[dict[str, Any]] = []
+    for pre_sealed_ms, run_id in candidates:
+        if not unresolved:
+            break
+        # Pre-check against remaining unresolved fill timestamps before heavy SHA-256 verification.
+        if not any(pre_sealed_ms <= q[2] for q in unresolved):
+            continue
+        try:
+            validated = load_wheel_candidate_snapshot(base=root, run_id=run_id, account=acct)
+        except (WheelCandidateSnapshotError, OSError, ValueError):
+            continue
+        if (
+            str(validated.get("market") or "").strip().lower() != mkt
+            or str(validated.get("account") or "").strip().lower() != acct
+            or validated.get("scan_mode") != "standard"
+        ):
+            continue
+        summary = _extract_call_scan_snapshot_summary(validated, account=acct, market=mkt)
+        if summary is None:
+            continue
+        # Note-2: compute coverable strictly from the validated snapshot to eliminate TOCTOU.
+        valid_symbols = {
+            sym for sym, scope in summary["scopes"].items()
+            if scope.get("status") in {"completed", "not_applicable"}
+        }
+        coverable = {
+            q for q in unresolved
+            if q[0] in valid_symbols
+            and q[1] == summary["sealed_local_date"]
+            and summary["sealed_at_ms"] <= q[2]
+        }
+        if not coverable:
+            continue
+        snapshots.append(summary)
+        unresolved -= coverable
+    snapshots.sort(key=lambda row: (row["sealed_at_ms"], row["run_id"]), reverse=True)
+    return {
+        "schema_version": WHEEL_SCAN_RECOMMENDATION_EVIDENCE_SCHEMA,
+        "account": acct,
+        "market": mkt,
+        "snapshots": snapshots,
+    }
 
 
 def wheel_scope_is_normal_skip(row: Mapping[str, Any]) -> bool:
@@ -615,10 +889,12 @@ __all__ = [
     "WHEEL_CANDIDATE_SNAPSHOT_SCHEMA_V1",
     "WHEEL_CANDIDATE_SNAPSHOT_SCHEMA_V2",
     "WHEEL_CANDIDATE_SNAPSHOT_SCHEMA_V3",
+    "WHEEL_SCAN_RECOMMENDATION_EVIDENCE_SCHEMA",
     "WheelCandidateSnapshotError",
     "current_wheel_candidate_policy_hash",
     "load_wheel_candidate_snapshot",
     "load_wheel_candidate_cash_fact",
+    "load_wheel_scan_recommendation_evidence",
     "seal_wheel_candidate_snapshot",
     "validate_wheel_candidate_snapshot",
 ]

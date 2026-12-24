@@ -11,6 +11,61 @@ from ._common import _finite_float, _wheel_abs_delta_bounds
 from .events import _positive_int
 
 
+def evaluate_wheel_call_cost_floor(
+    *,
+    strike: Any,
+    covered_shares: Any,
+    shares_remaining: Any,
+    remaining_stock_cost_basis: Any,
+    stock_exit_fee_amount: Any,
+    stock_exit_fee_basis: Any,
+) -> dict[str, Any]:
+    """Evaluate Covered Call strike against proportional remaining stock cost floor."""
+
+    strike_val = _finite_float(strike)
+    shares_val = _finite_float(shares_remaining)
+    remaining_basis = _finite_float(remaining_stock_cost_basis)
+    fee_amount = _finite_float(stock_exit_fee_amount)
+    fee_basis = str(stock_exit_fee_basis or "").strip().lower()
+    try:
+        covered_int = _positive_int(covered_shares, "covered_shares")
+    except ValueError:
+        covered_int = 0
+
+    def _unavailable(reason: str) -> dict[str, Any]:
+        return {
+            "meets_cost_floor": None,
+            "reason_code": reason,
+            "cost_per_share": None,
+            "allocated_remaining_stock_cost_basis": None,
+            "sale_net_at_strike": None,
+            "estimated_stock_exit_fees": None,
+        }
+
+    if strike_val is None or strike_val <= 0:
+        return _unavailable("strike_unavailable")
+    if covered_int <= 0:
+        return _unavailable("covered_shares_unavailable")
+    if shares_val is None or shares_val <= 0:
+        return _unavailable("shares_remaining_unavailable")
+    if remaining_basis is None or remaining_basis < 0:
+        return _unavailable("remaining_stock_cost_basis_unavailable")
+    if fee_amount is None or fee_amount < 0 or fee_basis not in {"actual", "estimated"}:
+        return _unavailable("stock_exit_fee_unavailable")
+
+    allocated_basis = remaining_basis * covered_int / shares_val
+    sale_net = strike_val * covered_int - fee_amount
+    meets = sale_net >= allocated_basis
+    return {
+        "meets_cost_floor": meets,
+        "reason_code": None if meets else "wheel_call_strike_below_cost_floor",
+        "cost_per_share": round(remaining_basis / shares_val, 6),
+        "allocated_remaining_stock_cost_basis": round(allocated_basis, 6),
+        "sale_net_at_strike": round(sale_net, 6),
+        "estimated_stock_exit_fees": round(fee_amount, 6),
+    }
+
+
 def evaluate_wheel_call_candidate(
     batch: Mapping[str, Any],
     normalized_candidate: Mapping[str, Any],
@@ -115,9 +170,17 @@ def evaluate_wheel_call_candidate(
             "reason_codes": sorted(set(unavailable)),
         }
 
+    cost_floor = evaluate_wheel_call_cost_floor(
+        strike=strike,
+        covered_shares=covered_shares,
+        shares_remaining=shares_remaining,
+        remaining_stock_cost_basis=remaining_basis,
+        stock_exit_fee_amount=fee_amount,
+        stock_exit_fee_basis=fee_basis,
+    )
     allocated_basis = remaining_basis * covered_shares / shares_remaining
     sale_net = strike * covered_shares - fee_amount
-    if sale_net < allocated_basis:
+    if cost_floor["meets_cost_floor"] is False:
         reasons.append("wheel_call_strike_below_cost_floor")
     candidate_premium = net_premium_per_contract * contract_count
     projected_stock_pnl = sale_net - allocated_basis
