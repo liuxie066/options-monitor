@@ -1,0 +1,226 @@
+{
+  "schema_version": "release_delta_coverage.v2",
+  "target_version": "4.6.114",
+  "base": {
+    "tag": "v4.6.112",
+    "commit": "2d65cf342cefeb1f3d040b0e5526eda1fb348637"
+  },
+  "reviewed_head": "31684f7cde0d45b69b8faa44f55163611fb86964",
+  "commits": [
+    {
+      "sha": "7621065c057ad83f12561fdfa987d6e761cf8b2c",
+      "subject": "perf: reduce scan latency, peak RSS, and resident trade-intake resource footprint"
+    },
+    {
+      "sha": "aa2eea5c1551e2d03dc5a390de7056497aa93f21",
+      "subject": "Merge remote-tracking branch 'origin/main' into cindy/thoughtful-fermi"
+    },
+    {
+      "sha": "6aa41f1583c91495b8566109e855991c6523c20e",
+      "subject": "fix: preserve lazy module hooks, projection cache contract, and tick guardrails"
+    },
+    {
+      "sha": "7199a94bf7363a1d5bb28bd265d16c4a675de749",
+      "subject": "Merge pull request #1553 from liuxie066/cindy/thoughtful-fermi"
+    },
+    {
+      "sha": "6d6cfc0c548ff5ccc996e843e54034e1195ba5a3",
+      "subject": "refactor: decouple trade intake from PM refresh and retire three portfolio tools"
+    },
+    {
+      "sha": "a56e3c7b00df6ca94adefa6fe813007d4e5fe059",
+      "subject": "Merge pull request #1556 from liuxie066/cindy/eager-leakey"
+    },
+    {
+      "sha": "631944ceedb1fb4065a2cdda77c9cfd5fcca9b29",
+      "subject": "feat(cli): align native commands with Agent workflows (OM #1551 stage 2)"
+    },
+    {
+      "sha": "2ce9d5d78abab4f6667069e49db8b6aa39fc2db7",
+      "subject": "fix(cli): preserve setup isolation and legacy error contracts"
+    },
+    {
+      "sha": "30e487cb1d93253b72439af3446086c31398471e",
+      "subject": "Merge pull request #1557 from liuxie066/cindy/amazing-mirzakhani"
+    },
+    {
+      "sha": "d60da59e0e880f49ce97398680e78d85d9f4daf3",
+      "subject": "feat(cli): 统一 Agent 原生 CLI 入口并退役外部工具网关"
+    },
+    {
+      "sha": "e503d80ab9d062cfc10b13f165ee404a7e28c726",
+      "subject": "Merge pull request #1558 from liuxie066/cindy/sweet-cohen"
+    },
+    {
+      "sha": "f10cc9ef1846f509fe33a55e69116f74b0197da0",
+      "subject": "chore: release 4.6.113"
+    },
+    {
+      "sha": "b06c10a1099d67d3a3d2664ca40a3e0ee4c12433",
+      "subject": "Merge pull request #1559 from liuxie066/cindy/optimistic-lamarr"
+    },
+    {
+      "sha": "48616f27a0fbb4718bceea87daaaf957396c4729",
+      "subject": "Resolve the current tool executor for scan and notification preview"
+    },
+    {
+      "sha": "31684f7cde0d45b69b8faa44f55163611fb86964",
+      "subject": "Merge pull request #1562 from liuxie066/cindy/noble-lamarr"
+    }
+  ],
+  "release_notes": [
+    {
+      "category": "Breaking Changes",
+      "text": "OM 在成交、重放、恢复和补录时不再请求或重试 PM 持仓刷新。切换前请核验 Mino 独立监听和旧队列。OM 保留成交入账与重试，PM 插件仅读取出金预留所需的现金流及非富途资产。退役 `portfolio_query`、`portfolio_pnl_bridge` 和 `portfolio_cash_bridge`，组合查询请分别调用 OM 和 Mino（#1556）。",
+      "commits": [
+        "6d6cfc0c548ff5ccc996e843e54034e1195ba5a3",
+        "a56e3c7b00df6ca94adefa6fe813007d4e5fe059"
+      ]
+    },
+    {
+      "category": "Breaking Changes",
+      "text": "通用 Agent 请按根目录 `SKILL.md` 迁移到原生 CLI。退役对外的 `om tools` 和 `om-agent`，发布资产 `om-schema.json` 取代 `om-agent-spec.json`。保留斜杠 Bot 和本机可选的 `/prompt`（#1558）。",
+      "commits": [
+        "d60da59e0e880f49ce97398680e78d85d9f4daf3",
+        "e503d80ab9d062cfc10b13f165ee404a7e28c726"
+      ]
+    },
+    {
+      "category": "Breaking Changes",
+      "text": "首次从 Stage 3 之前的版本升级时，旧控制器和自动升级定时器无法直接完成迁移。请在独立目录使用已核验的新版控制器，针对现有 `current` 符号链接和运行目录先预览 `om update apply`，核对后再加 `--confirm`。确认无需回滚后再手动清理旧的 `~/.local/bin/om-agent`（#1558）。",
+      "commits": [
+        "d60da59e0e880f49ce97398680e78d85d9f4daf3",
+        "e503d80ab9d062cfc10b13f165ee404a7e28c726"
+      ]
+    },
+    {
+      "category": "New Features",
+      "text": "原生 CLI 支持离线 `om --version`、命令索引与动作级 `--schema`，脚本可在无终端环境下使用 `--json`。配置与标的写入会校验预演时的源哈希，避免覆盖后续修改（#1557）。",
+      "commits": [
+        "631944ceedb1fb4065a2cdda77c9cfd5fcca9b29",
+        "2ce9d5d78abab4f6667069e49db8b6aa39fc2db7",
+        "30e487cb1d93253b72439af3446086c31398471e"
+      ]
+    },
+    {
+      "category": "Improvements",
+      "text": "开盘前预热期权链，缩短扫描等待。通过延迟加载和分块处理候选快照降低扫描峰值内存，同时减少常驻成交摄入进程的资源占用（#1553）。",
+      "commits": [
+        "7621065c057ad83f12561fdfa987d6e761cf8b2c",
+        "aa2eea5c1551e2d03dc5a390de7056497aa93f21",
+        "6aa41f1583c91495b8566109e855991c6523c20e",
+        "7199a94bf7363a1d5bb28bd265d16c4a675de749"
+      ]
+    },
+    {
+      "category": "Bug Fixes",
+      "text": "修复扫描和通知预览在切换工具执行器后仍调用旧执行器的问题，避免不同调用之间相互干扰（#1562）。",
+      "commits": [
+        "48616f27a0fbb4718bceea87daaaf957396c4729",
+        "31684f7cde0d45b69b8faa44f55163611fb86964"
+      ]
+    }
+  ],
+  "no_release_note": [
+    {
+      "commit": "f10cc9ef1846f509fe33a55e69116f74b0197da0",
+      "reason": "仅准备或合入未发布的 4.6.113 版本元数据（#1559），相关功能与迁移说明已逐项纳入 4.6.114。"
+    },
+    {
+      "commit": "b06c10a1099d67d3a3d2664ca40a3e0ee4c12433",
+      "reason": "仅准备或合入未发布的 4.6.113 版本元数据（#1559），相关功能与迁移说明已逐项纳入 4.6.114。"
+    }
+  ],
+  "design_evidence": [
+    {
+      "commit": "7621065c057ad83f12561fdfa987d6e761cf8b2c",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1553"
+      ]
+    },
+    {
+      "commit": "aa2eea5c1551e2d03dc5a390de7056497aa93f21",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1553"
+      ]
+    },
+    {
+      "commit": "6aa41f1583c91495b8566109e855991c6523c20e",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1553"
+      ]
+    },
+    {
+      "commit": "7199a94bf7363a1d5bb28bd265d16c4a675de749",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1553"
+      ]
+    },
+    {
+      "commit": "6d6cfc0c548ff5ccc996e843e54034e1195ba5a3",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1556"
+      ]
+    },
+    {
+      "commit": "a56e3c7b00df6ca94adefa6fe813007d4e5fe059",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1556"
+      ]
+    },
+    {
+      "commit": "631944ceedb1fb4065a2cdda77c9cfd5fcca9b29",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1557"
+      ]
+    },
+    {
+      "commit": "2ce9d5d78abab4f6667069e49db8b6aa39fc2db7",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1557"
+      ]
+    },
+    {
+      "commit": "30e487cb1d93253b72439af3446086c31398471e",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1557"
+      ]
+    },
+    {
+      "commit": "d60da59e0e880f49ce97398680e78d85d9f4daf3",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1558"
+      ]
+    },
+    {
+      "commit": "e503d80ab9d062cfc10b13f165ee404a7e28c726",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1558"
+      ]
+    },
+    {
+      "commit": "f10cc9ef1846f509fe33a55e69116f74b0197da0",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1559"
+      ]
+    },
+    {
+      "commit": "b06c10a1099d67d3a3d2664ca40a3e0ee4c12433",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1559"
+      ]
+    },
+    {
+      "commit": "48616f27a0fbb4718bceea87daaaf957396c4729",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1562"
+      ]
+    },
+    {
+      "commit": "31684f7cde0d45b69b8faa44f55163611fb86964",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1562"
+      ]
+    }
+  ]
+}
