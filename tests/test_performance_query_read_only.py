@@ -107,3 +107,62 @@ def test_public_opener_resolves_custom_local_path_without_bootstrap(tmp_path, mo
     assert resolved == data_config
     assert reader.db_path == path
     assert _build_report(reader, include_rows=True)["rows"] == []
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "v2",
+        "v0",
+        "v1_5",
+        "text_v2",
+        "missing_fx_table",
+        "half_init_no_schema_table",
+        "half_init_no_component_row",
+    ],
+)
+def test_read_evaluation_inputs_enforces_evidence_schema_version_gate(tmp_path, case):
+    from domain.domain.performance.models import EvidenceEnvelope, FXRateFact
+    from src.application.performance.service import build_option_period_performance
+    from src.infrastructure.performance_evidence_sqlite import PerformanceEvidenceSQLiteRepository
+    from test_evaluation_phase1 import WINDOW
+
+    path = tmp_path / "ledger.sqlite3"
+    SQLiteOptionPositionsRepository(path)
+    reader = open_performance_query_repo(path)
+    # Uninitialized evidence tables remain readable as uncollected.
+    initial = reader.read_evaluation_inputs(accounts=("lx",))
+    assert initial["source_status"]["performance_valuation_marks"] == "uncollected"
+    assert initial["source_status"]["performance_fx_rate_facts"] == "uncollected"
+
+    rate = FXRateFact("fx1", "USD", "CNY", "7.2", "spot", 1_768_000_000_000, 1_768_000_000_000, "official_close", "s1")
+    PerformanceEvidenceSQLiteRepository(path).import_envelope(
+        EvidenceEnvelope(fx_rates=(rate,)), apply=True, migrated_at_ms=1_768_000_000_000,
+    )
+    valid = reader.read_evaluation_inputs(accounts=("lx",))
+    assert valid["source_status"]["performance_valuation_marks"] == "received"
+    assert valid["source_status"]["performance_fx_rate_facts"] == "received"
+
+    with sqlite3.connect(path) as conn:
+        if case == "v2":
+            conn.execute("UPDATE performance_evidence_schema SET schema_version = 2")
+        elif case == "v0":
+            conn.execute("UPDATE performance_evidence_schema SET schema_version = 0")
+        elif case == "v1_5":
+            conn.execute("UPDATE performance_evidence_schema SET schema_version = 1.5")
+        elif case == "text_v2":
+            conn.execute("UPDATE performance_evidence_schema SET schema_version = 'v2'")
+        elif case == "missing_fx_table":
+            conn.execute("DROP TABLE performance_fx_rate_facts")
+        elif case == "half_init_no_schema_table":
+            conn.execute("DROP TABLE performance_evidence_schema")
+        elif case == "half_init_no_component_row":
+            conn.execute("DELETE FROM performance_evidence_schema")
+
+    with pytest.raises(sqlite3.DatabaseError):
+        reader.read_evaluation_inputs(accounts=("lx",))
+    with pytest.raises(OptionPerformanceReadError) as exc:
+        build_option_period_performance(
+            reader, period=WINDOW, config_key="us", configured_accounts=("lx",), basis="evaluation",
+        )
+    assert exc.value.reason_codes == ("evaluation_input_invalid",)

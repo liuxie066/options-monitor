@@ -566,11 +566,14 @@ class _ReadOnlyTradeReconciliationEvidenceRepository:
         rows = conn.execute(query, params).fetchall()
         out: list[dict[str, Any]] = []
         for row in rows:
+            raw = row[column]
             try:
-                payload = json.loads(str(row[column]) or "{}")
-            except (TypeError, ValueError):
+                if strict and not isinstance(raw, str):
+                    raise ValueError("stored ledger JSON value must be a string")
+                payload = json.loads(raw if strict else str(raw) or "{}")
+            except (TypeError, ValueError) as exc:
                 if strict:
-                    raise
+                    raise ValueError("stored ledger JSON value is invalid") from exc
                 continue
             if not isinstance(payload, dict):
                 if strict:
@@ -758,7 +761,7 @@ class _ReadOnlyPerformanceQueryRepository(_ReadOnlyTradeReconciliationEvidenceRe
     def read_evaluation_inputs(self, *, accounts: tuple[str, ...] = (), broker: str | None = None) -> dict[str, Any]:
         """Freeze the required sources in one scoped transaction, including carry-in and late voids."""
         from domain.domain.option_position_identity import normalize_broker
-        from src.infrastructure.performance_evidence_sqlite import read_evaluation_facts
+        from src.infrastructure.performance_evidence_sqlite import _evidence_schema_state, read_evaluation_facts
 
         broker = normalize_broker(broker) if broker else None
         with closing(self._connect()) as conn:
@@ -780,16 +783,26 @@ class _ReadOnlyPerformanceQueryRepository(_ReadOnlyTradeReconciliationEvidenceRe
             # Position lots are projected from the selected events. No need to
             # materialize the store-wide cache or unrelated lifecycle tables.
             owners = " WHERE account IN (" + ",".join("?" for _ in accounts) + ")" if accounts else ""
-            for table in ("wheel_events", "strategy_group_identities", "performance_valuation_marks", "performance_fx_rate_facts"):
+            for table in ("wheel_events", "strategy_group_identities"):
                 present = self._table_exists(conn, table)
                 result["source_status"][table] = "received" if present else "uncollected"
-                if not present:
-                    result[table] = []
-                elif table.startswith("performance_"):
+                result[table] = [dict(row) for row in conn.execute(
+                    f"SELECT * FROM {table}{owners} ORDER BY rowid", accounts)] if present else []
+            evidence_tables = ("performance_valuation_marks", "performance_fx_rate_facts")
+            evidence_present = [
+                table for table in ("performance_evidence_schema", *evidence_tables)
+                if self._table_exists(conn, table)
+            ]
+            evidence_state = _evidence_schema_state(conn) if evidence_present else "not_initialized"
+            if evidence_present and evidence_state != "initialized_v1":
+                raise sqlite3.DatabaseError(f"unsupported performance evidence schema: {evidence_state}")
+            for table in evidence_tables:
+                if evidence_state == "initialized_v1":
+                    result["source_status"][table] = "received"
                     result[table] = read_evaluation_facts(conn, table, accounts=accounts, broker=broker)
                 else:
-                    result[table] = [dict(row) for row in conn.execute(
-                        f"SELECT * FROM {table}{owners} ORDER BY rowid", accounts)]
+                    result["source_status"][table] = "uncollected"
+                    result[table] = []
             return result
 
     def list_trade_events(self) -> list[dict[str, Any]]:

@@ -42,7 +42,7 @@ def test_snapshot_keeps_both_sources_before_intervening_commit(tmp_path, monkeyp
         assert json.loads(conn.execute('SELECT event_json FROM assigned_stock_events').fetchone()[0])['stock_event_id'] == 'new-sale'
 
 
-@pytest.mark.parametrize('bad', ['{', '[]'])
+@pytest.mark.parametrize('bad', ['', '   ', None, 123, b'{}', '{', '[]'])
 def test_invalid_stock_source_is_not_empty(tmp_path, bad):
     path = tmp_path / 'ledger.sqlite3'
     _ledger(path)

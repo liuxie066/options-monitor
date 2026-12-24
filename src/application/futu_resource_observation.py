@@ -145,7 +145,9 @@ def project_resources(payload, book, external, config_digest, source_time):
         return {}
     market = scope["market"]
     receipt = payload["evaluation_position_receipt"]
-    output = {_CURRENCY[m.lower()]: {} for m in book["scope"]["markets"]}
+    output = {_CURRENCY[m.lower()]: {} for m in book["scope"]["markets"] if m.lower() in _CURRENCY}
+    if market not in _CURRENCY or _CURRENCY[market] not in output:
+        return {}
     try:
         cash_at = instant(receipt["balance"]["observed_at"])
         if type(cash_at) is int and cash_at > 0:
@@ -158,7 +160,7 @@ def project_resources(payload, book, external, config_digest, source_time):
         pass
     for row in book["rows"]:
         ref = row["instrument_ref"]
-        if ref["asset_type"] != "stock":
+        if ref["asset_type"] != "stock" or ref["market"].lower() not in _CURRENCY:
             continue
         symbol = canonical_contract_symbol(ref["symbol"])
         raw = row["source_row"]

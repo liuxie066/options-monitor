@@ -473,3 +473,128 @@ def test_bulk_import_graph_pass_count_does_not_grow_with_batch_size(tmp_path, ki
         assert {fact.fact_id for fact in getattr(repo.read_all(), kind)} == {f"fact-{i}" for i in range(size)}
     assert counts[0] > 0
     assert counts[0] == counts[1]
+
+
+def test_readonly_uri_escapes_special_path_characters_and_enforces_query_only(tmp_path: Path) -> None:
+    special_dir = tmp_path / "dir#1?x%20 name"
+    special_dir.mkdir()
+    path = special_dir / "ev#1?a=b%25.sqlite3"
+    repo = PerformanceEvidenceSQLiteRepository(path)
+    repo.import_envelope(_envelope(marks=[_mark()], rates=[_rate()]), apply=True, migrated_at_ms=NOW_MS)
+    before = path.read_bytes()
+
+    assert repo.schema_state() == "initialized_v1"
+    full = repo.read_all()
+    fx = repo.read_fx_rates()
+    assert full.schema_state == fx.schema_state == "initialized_v1"
+    assert len(full.valuation_marks) == 1 and len(fx.fx_rates) == 1
+    assert not (tmp_path / "dir").exists()
+    assert path.read_bytes() == before
+
+    conn = repo._connect_readonly()
+    try:
+        assert conn.execute("PRAGMA query_only").fetchone()[0] == 1
+        with pytest.raises(sqlite3.OperationalError):
+            conn.execute("DELETE FROM performance_fx_rate_facts")
+    finally:
+        conn.close()
+
+
+def test_readonly_methods_do_not_leak_fds_and_use_single_atomic_connection(tmp_path: Path, monkeypatch) -> None:
+    import gc
+    import os
+    from src.infrastructure import performance_evidence_sqlite as module
+
+    path = tmp_path / "evidence.sqlite3"
+    repo = PerformanceEvidenceSQLiteRepository(path)
+    repo.import_envelope(_envelope(marks=[_mark()], rates=[_rate()]), apply=True, migrated_at_ms=NOW_MS)
+
+    connects = []
+    statements = []
+    original = module.PerformanceEvidenceSQLiteRepository._connect_readonly
+
+    def traced(self):
+        conn = original(self)
+        connects.append(conn)
+        conn.set_trace_callback(statements.append)
+        return conn
+
+    monkeypatch.setattr(module.PerformanceEvidenceSQLiteRepository, "_connect_readonly", traced)
+    assert repo.read_all().schema_state == "initialized_v1"
+    assert len(connects) == 1
+    assert any(sql.strip().upper() == "BEGIN" for sql in statements)
+    connects.clear()
+    statements.clear()
+    assert repo.read_fx_rates().schema_state == "initialized_v1"
+    assert len(connects) == 1
+    assert any(sql.strip().upper() == "BEGIN" for sql in statements)
+    monkeypatch.undo()
+
+    gc.collect()
+    gc.disable()
+    try:
+        before_fd = len(os.listdir("/dev/fd"))
+        for _ in range(25):
+            assert repo.schema_state() == "initialized_v1"
+            assert repo.read_all().schema_state == "initialized_v1"
+            assert repo.read_fx_rates().schema_state == "initialized_v1"
+        after_fd = len(os.listdir("/dev/fd"))
+        assert after_fd - before_fd == 0
+    finally:
+        gc.enable()
+        gc.collect()
+
+    # Also verify error path closes FD cleanly.
+    with sqlite3.connect(path) as conn:
+        conn.execute("UPDATE performance_fx_rate_facts SET rate_text='99'")
+    gc.collect()
+    gc.disable()
+    try:
+        before_err_fd = len(os.listdir("/dev/fd"))
+        for _ in range(10):
+            assert repo.read_all().schema_state == "unsupported_schema"
+            assert repo.read_fx_rates().schema_state == "unsupported_schema"
+        after_err_fd = len(os.listdir("/dev/fd"))
+        assert after_err_fd - before_err_fd == 0
+    finally:
+        gc.enable()
+        gc.collect()
+
+
+@pytest.mark.parametrize("bad_version", [1.5, 2, 0, "v2", b"\x01"])
+def test_evidence_schema_state_rejects_float_and_non_v1_versions(tmp_path: Path, bad_version) -> None:
+    from src.infrastructure.performance_evidence_sqlite import _evidence_schema_state
+
+    path = tmp_path / "evidence.sqlite3"
+    repo = PerformanceEvidenceSQLiteRepository(path)
+    repo.import_envelope(_envelope(rates=[_rate()]), apply=True, migrated_at_ms=NOW_MS)
+    with sqlite3.connect(path) as conn:
+        conn.execute("UPDATE performance_evidence_schema SET schema_version = ?", (bad_version,))
+    assert repo.schema_state() == "unsupported_schema"
+    assert repo.read_all().schema_state == "unsupported_schema"
+    assert repo.read_fx_rates().schema_state == "unsupported_schema"
+
+    candidate = parse_evidence_envelope(
+        _envelope(rates=[_rate(source_id="fx-new", effective_at_ms=NOW_MS + 1000)])
+    ).fx_rates[0]
+    with pytest.raises(ValueError, match="unsupported evidence schema version"):
+        repo.persist_cash_fx_observations((candidate,), migrated_at_ms=NOW_MS + 1000)
+    with sqlite3.connect(path) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM performance_fx_rate_facts").fetchone()[0] == 1
+
+    class _BoolRowConn:
+        def execute(self, sql, params=()):
+            class _Cur:
+                def __iter__(self):
+                    return iter([
+                        ("performance_evidence_schema",),
+                        ("performance_valuation_marks",),
+                        ("performance_fx_rate_facts",),
+                    ])
+
+                def fetchone(self):
+                    return (True,)
+
+            return _Cur()
+
+    assert _evidence_schema_state(_BoolRowConn()) == "unsupported_schema"
