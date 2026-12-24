@@ -332,3 +332,28 @@ def test_default_cutoff_through_cli_http_agent_bot_and_cursor(tmp_path, monkeypa
             positions.OPTION_PERFORMANCE_REPORT_TOOL.call({**payload, "cursor": cursor})
     with writer._connect() as conn:
         assert list(conn.iterdump()) == before
+
+
+@pytest.mark.parametrize("flag", ["withdrawn", "revoked"])
+def test_withdrawn_or_revoked_custody_cannot_trigger_automatic_cutoff(tmp_path, flag):
+    writer, facts = two_batches(tmp_path)
+    facts["custody_observations"] = [book(TICK, **{flag: True})]
+    assert current(writer, facts, period=ROLLING)["period"]["snapshot_status"] == "unavailable"
+
+    # Higher-revision tombstone shields earlier revision.
+    facts["custody_observations"] = [book(TICK, revision=1), book(TICK, revision=2, **{flag: True})]
+    assert current(writer, facts, period=ROLLING)["period"]["snapshot_status"] == "unavailable"
+
+    # Same-revision valid + minimal withdrawal blocks overlapping book at TICK.
+    minimal = {"account": "lx", "broker": "futu", "currency": "USD", "kind": "stock",
+               "snapshot_id": f"stock-{TICK}", "revision": 2, flag: True}
+    facts["custody_observations"] = [
+        book(TICK, revision=2), minimal, book(TICK, snapshot_id="sibling"),
+    ]
+    assert current(writer, facts, period=ROLLING)["period"]["snapshot_status"] == "unavailable"
+
+    # Positive: rev=1 withdrawn superseded by rev=2 valid matches TICK.
+    facts["custody_observations"] = [book(TICK, revision=1, **{flag: True}), book(TICK, revision=2)]
+    matched = current(writer, facts, period=ROLLING)
+    assert matched["period"]["snapshot_status"] == "matched"
+    assert matched["period"]["valuation_end_at_ms"] == TICK

@@ -67,10 +67,10 @@ class ExecutionEnvironmentConflict(ValueError):
     """An explicit environment cannot be reconciled with a real account."""
 
 
-def event_physical_ref(event, execution):
+def event_physical_ref(event, execution, *, include_receipt=True):
     """Cross-check physical identities. A logical account alone is not a REAL binding."""
     raw, key = event.raw_payload, event.contract_key
-    receipt = raw.get("stock_settlement") if event.event_type in ("exercise", "assignment") else None
+    receipt = raw.get("stock_settlement") if include_receipt and event.event_type in ("exercise", "assignment") else None
     return source_physical_ref(raw, key.account, key.broker, execution=execution, receipt=receipt)
 
 
@@ -81,7 +81,7 @@ def source_physical_ref(raw, account, venue, *, execution=None, receipt=None):
     if isinstance(execution, dict):
         sources.append(execution.get("broker_account_ref"))
     if isinstance(receipt, dict):
-        sources.extend((receipt, receipt.get("broker_account_ref")))
+        sources.extend((receipt, receipt.get("broker_account_ref"), receipt.get("_trade_intake_source")))
         stock_execution = receipt.get("execution_input")
         if isinstance(stock_execution, dict):
             sources.append(stock_execution.get("broker_account_ref"))
@@ -95,8 +95,11 @@ def source_physical_ref(raw, account, venue, *, execution=None, receipt=None):
                 or row.get("account_label") and normalize_account(row["account_label"]) != account
                 or row.get("futu_account_id") and broker != "futu"):
             raise ValueError("event account mismatch")
-        if row.get("physical_account_ref"):
-            refs.add(row["physical_account_ref"])
+        if row.get("physical_account_ref") not in (None, ""):
+            ref = row["physical_account_ref"]
+            if not isinstance(ref, str) or not ref.strip():
+                raise ValueError("physical account conflict")
+            refs.add(ref.strip())
         for field in ("external_account_id", "futu_account_id", "trd_acc_id", "acc_id"):
             if row.get(field) not in (None, ""):
                 refs.add(evidence_digest([broker, "REAL", str(row[field]).strip()]))

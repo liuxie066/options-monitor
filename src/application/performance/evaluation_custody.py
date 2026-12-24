@@ -42,16 +42,17 @@ def custody_observations(facts, bindings, period, *, use_archive=False):
         if any(type(r.get("revision")) is not int or r["revision"] < 1 for r in rows):
             continue
         revision = max(r["revision"] for r in rows)
+        latest = [r for r in rows if r["revision"] == revision]
         # Resolve the whole snapshot first. A foreign correction must neither
         # resurrect an earlier revision nor mark this owner's other books disputed.
-        current = [r for r in rows if r["revision"] == revision and r.get("physical_account_ref") == refs[scope]
+        current = [r for r in latest if r.get("physical_account_ref") == refs[scope]
                    and r.get("environment") == "REAL" and r.get("source") == "broker_book"]
         if not current:
             continue
         row = current[0]
-        if any(r != row for r in current):
-            # Keep the disputed instants in the sweep. Dropping both versions
-            # would turn a second, overlapping observation into proof.
+        if any(r != row for r in latest):
+            # Keep only this owner's disputed instants in the sweep. Dropping both
+            # versions would turn a second, overlapping observation into proof.
             for disputed in current:
                 at = disputed.get("observed_at_ms")
                 if (type(at) is not int or not 0 < at <= period.effective_end_exclusive_at_ms
@@ -65,7 +66,8 @@ def custody_observations(facts, bindings, period, *, use_archive=False):
                                               "_revision_conflict": True})
             continue
         at = row.get("observed_at_ms")
-        if (row.get("complete") is not True or not has_evidence_refs(row)
+        if (row.get("withdrawn") or row.get("revoked")
+                or row.get("complete") is not True or not has_evidence_refs(row)
                 or type(at) is not int or not 0 < at <= period.effective_end_exclusive_at_ms
                 or row.get("balance_boundary") not in ("before_events", "after_events")):
             continue
@@ -79,7 +81,8 @@ def custody_observations(facts, bindings, period, *, use_archive=False):
                     continue
                 symbol = canonical_contract_symbol(item["symbol"])
                 if (symbol in by_symbol or item.get("currency", scope[2]) != scope[2]
-                        or item.get("position_side") != "long"):
+                        or item.get("position_side") != "long"
+                        or item.get("withdrawn") or item.get("revoked")):
                     by_symbol[symbol] = None
                 else:
                     by_symbol[symbol] = item
@@ -87,8 +90,30 @@ def custody_observations(facts, bindings, period, *, use_archive=False):
             # cannot opt into a broker-specific rule by copying its field names.
             row = {**row, "by_symbol": by_symbol, "_native_futu": use_archive
                    and scope[1] == normalize_broker("futu") and scope[2] in ("HKD", "USD")}
+            if _positions_malformed(row):
+                row["_positions_malformed"] = True
+            if _holdings(row) is None:
+                row["_positions_invalid"] = True
         selected[scope, kind].append(row)
     return selected
+
+
+def _positions_malformed(row):
+    """Structural check for collateral stock books; allows 0, fractional or lower-bound-only rows."""
+    if len(row["by_symbol"]) != len(row["positions"]):
+        return True
+    for symbol, item in row["by_symbol"].items():
+        if not symbol or not item:
+            return True
+        if "total_shares" in item and item["total_shares"] is not None:
+            try:
+                if number(item["total_shares"]) < 0:
+                    return True
+            except (ValueError, TypeError, DecimalException):
+                return True
+        elif not (item.get("resource_verified") is True and item.get("total_verified") is not True):
+            return True
+    return False
 
 
 def _stock_quantity(row, item):
@@ -193,12 +218,24 @@ class StockBookMark:
                 "quote_unit": str(_QUOTE_UNIT), "market_value_unit": str(_VALUE_UNIT)}
 
 
+@dataclass(frozen=True)
+class CustodyValuation:
+    """Explicit custody valuation state for one (scope, symbol) endpoint."""
+    mark: StockBookMark | None = None
+    candidates: tuple[StockBookMark, ...] = ()
+    complete: bool = True
+    conflict: bool = False
+
+
 def book_mark_candidates(observations, scope, symbol, required, *, at, boundary):
     """Preserve contradictory valid prices even when a separate book lacks a price."""
     complete, values = True, set()
     for row in observations.get((scope, "stock"), ()):
         if (row["observed_at_ms"] != at or row["balance_boundary"] != boundary
                 or (row.get("_revision_conflict") and symbol not in row["by_symbol"])):
+            continue
+        if row.get("_positions_invalid"):
+            complete = False
             continue
         try:
             item = row["by_symbol"].get(symbol)
@@ -219,12 +256,32 @@ def assigned_book_marks(observations, quantities, *, at, boundary, active):
     """Only value assigned shares. A mixed holding must cover all outstanding lots together."""
     prices = {}
     for (scope, symbol), required in quantities.items():
-        if required > 0:
-            values, complete = book_mark_candidates(observations, scope, symbol, required, at=at, boundary=boundary)
-            if complete and len(values) == 1:
-                mark = values.pop()
-                if not mark.needs_allocation or mark.shares >= required + active.get((scope, symbol), 0):
-                    prices[scope, symbol] = mark
+        if required <= 0:
+            continue
+        values, complete = book_mark_candidates(observations, scope, symbol, required, at=at, boundary=boundary)
+        books = observations.get((scope, "stock"), ())
+        revision_conflict = any(
+            row.get("_revision_conflict") and row["observed_at_ms"] == at
+            and row["balance_boundary"] == boundary and symbol in row["by_symbol"]
+            for row in books
+        )
+        invalid_book = any(
+            row.get("_positions_invalid") and row["observed_at_ms"] == at
+            and row["balance_boundary"] == boundary
+            for row in books
+        )
+        eligible = {
+            mark for mark in values
+            if not mark.needs_allocation or mark.shares >= required + active.get((scope, symbol), 0)
+        }
+        conflict = revision_conflict or invalid_book or len(values) > 1
+        all_complete = complete and not conflict and len(eligible) == len(values)
+        mark = next(iter(eligible)) if all_complete and len(eligible) == 1 else None
+        candidates = tuple(sorted(eligible, key=lambda m: (m.unit_price, m.shares, m.nominal, m.total)))
+        if conflict or mark is not None or candidates:
+            prices[scope, symbol] = CustodyValuation(
+                mark=mark, candidates=candidates, complete=all_complete, conflict=conflict,
+            )
     return prices
 
 

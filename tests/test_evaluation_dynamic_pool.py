@@ -403,8 +403,14 @@ def test_two_conflicting_live_books_do_not_turn_into_an_absent_book(tmp_path, at
     books = facts["custody_observations"] = [obs("first", value+1), obs("second", value+2)]
     for _ in range(2):
         result = read(writer, facts)
-        assert capital(result)["allocated_return"]["missing_reasons"] == ["pool_stock_price_conflict"]
-        assert val(result["homepage"][0]["earnings"], "net_pnl") == 154
+        if at == END:
+            assert capital(result)["allocated_return"]["value"] is None
+            assert result["homepage"][0]["earnings"]["net_pnl"]["value"] is None
+            assert "valuation_fact_conflict" in result["homepage"][0]["earnings"]["net_pnl"]["missing_reasons"]
+            assert val(result["homepage"][0]["earnings"], "verified_subtotal") == 254
+        else:
+            assert capital(result)["allocated_return"]["missing_reasons"] == ["pool_stock_price_conflict"]
+            assert val(result["homepage"][0]["earnings"], "net_pnl") == 154
         books.reverse()
     books.extend([obs("first", value, 2), obs("second", value, 2)])
     assert val(capital(read(writer, facts)), "allocated_return") == Decimal(154) / 10740
@@ -561,3 +567,34 @@ def test_closed_monitor_prior_outside_lot_cannot_supply_inside_shares(tmp_path, 
             retained = read(writer, facts, period)
             assert val(capital(retained), "allocated_return") == Decimal(100) / 12100
             assert Decimal(details(retained, "allocation")[0]["net_flow"]) == 0
+
+
+@pytest.mark.parametrize("bad_kind", ["malformed", "revision_conflict"])
+def test_monitor_switch_rejects_invalid_or_disputed_custody_even_with_supplemental(tmp_path, bad_kind):
+    from test_evaluation_behavior import position, snapshot
+
+    writer, facts = mixed(tmp_path)
+    history, = facts["strategy_pool_history"]
+    at = START + DAY * 23
+    history["events"] = [{**PROOF, "kind": "monitor", "source_id": "disable", "symbol": "SYNTH",
+                          "enabled": False, "at_ms": at, "exits": [{"stock_lot_id": "active", "shares": 4}]}]
+    history["balances"].insert(1, point(at, 10000 + 197 + 89 - 9500, ("active", "SYNTH", 10, 10)))
+    history["balances"][-1]["active_positions"][0]["pool_shares"] = 6
+    issued = option("cc", "open", 21, option_type="call", strike=100, price=".90")
+    contract = OptionInstrumentKey.from_contract_key(issued.contract_key, currency="USD", multiplier=100)
+    facts["supplemental_valuation_marks"] += [
+        price(StockInstrumentKey("SYNTH", "USD"), at, 92),
+        price(contract, at, ".75"),
+    ]
+    assert val(capital(read(writer, facts)), "allocated_return") is not None
+    if bad_kind == "malformed":
+        facts["custody_observations"] = [
+            snapshot(**bind(), observed_at_ms=at, snapshot_id="sw-bad", positions=[position(110, 92), {}]),
+        ]
+    else:
+        facts["custody_observations"] = [
+            snapshot(**bind(), observed_at_ms=at, snapshot_id="sw-rev", positions=[position(110, 92)]),
+            snapshot(**bind(), observed_at_ms=at, snapshot_id="sw-rev", positions=[position(110, 93)]),
+        ]
+    blocked = read(writer, facts)
+    assert capital(blocked)["allocated_return"]["missing_reasons"] == ["pool_stock_price_conflict"]

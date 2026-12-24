@@ -299,3 +299,42 @@ def test_can_sell_without_a_delivery_basis_is_not_an_offer_even_without_an_open_
     row, = data["analysis"]["capital"]["cc_coverage"]
     assert row["held_shares"] == row["unattributed_shares"] == "105.5"
     assert row["unlocked_deliverable_shares"]["value"] is None
+
+
+@pytest.mark.parametrize("delta", [
+    {"withdrawn": True},
+    {"revoked": True},
+    {"environment": "SIMULATE"},
+    {"trd_env": "SIMULATE"},
+    {"trade_env": "SIMULATE"},
+    {"broker_account_ref": {"environment": "SIMULATE"}},
+    {"broker_account_ref": "bad"},
+    {"_trade_intake_source": {"trade_env": "SIMULATE"}},
+    {"execution_input": {"broker_account_ref": {"environment": "SIMULATE"}}},
+    {"lots": [{"stock_lot_id": "a", "shares": 100, "withdrawn": True}]},
+    {"cc_allocations": [{"open_event_id": "c", "stock_lot_id": "a", "shares": 100, "environment": "SIMULATE"}]},
+    {"contract_terms": [{"open_event_id": "c", "delivery_shares_per_contract": 100, "broker_account_ref": {"trd_env": "SIMULATE"}}]},
+])
+def test_cc_coverage_rejects_withdrawn_revoked_or_simulated_baseline_without_leaking_held_shares(tmp_path, delta):
+    writer = _db(tmp_path)
+    writer.upsert_trade_event(option("c", "open", 1, option_type="call"))
+    base = {
+        "account": "lx", "broker": "futu", "symbol": "SYNTH", "at_ms": WINDOW.effective_end_exclusive_at_ms,
+        "total_shares": 100, "can_sell_qty": 100, "can_sell_excludes_locked": False, "evidence_refs": ["proof"],
+        "lots": [{"stock_lot_id": "a", "shares": 100}],
+        "contract_terms": [{"open_event_id": "c", "delivery_shares_per_contract": 100}],
+        "cc_allocations": [{"open_event_id": "c", "stock_lot_id": "a", "shares": 100}],
+    }
+    data = report(writer, {"schema_version": "performance_evaluation_evidence.v1",
+                           "stock_inventory_baselines": [{**base, **delta}]}, account="lx")
+    row, = data["analysis"]["capital"]["cc_coverage"]
+    assert "held_shares" not in row and "unattributed_shares" not in row
+    assert row["locked_shares"]["missing_reasons"] == ["stock_inventory_evidence_invalid"]
+    assert row["unlocked_deliverable_shares"]["missing_reasons"] == ["stock_inventory_evidence_invalid"]
+
+    # Valid + withdrawn/simulated conflict also must not leak held_shares.
+    conflict = report(writer, {"schema_version": "performance_evaluation_evidence.v1",
+                               "stock_inventory_baselines": [base, {**base, **delta}]}, account="lx")
+    crow, = conflict["analysis"]["capital"]["cc_coverage"]
+    assert "held_shares" not in crow and "unattributed_shares" not in crow
+    assert crow["locked_shares"]["missing_reasons"] == ["stock_inventory_baseline_conflict"]
