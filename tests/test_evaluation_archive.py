@@ -617,3 +617,172 @@ def test_conflicting_terms_cannot_turn_a_distinct_code_into_a_duplicate_book(tmp
             assert val(row, "value") == (300 if leg == "put" else 200)
         else:
             assert row["value"]["value"] is None and row["missing_price_at"] == ["closing"]
+
+
+@pytest.mark.parametrize("cn_currency", ["CNY", "CNH", None])
+def test_archive_accepts_cn_alongside_hk_us_and_records_excluded_markets(tmp_path, monkeypatch, cn_currency):
+    runtime(tmp_path, monkeypatch)
+    writer, _ = example(tmp_path, mixed=True)
+    us_stock = {"code": "US.SYNTH", "currency": "USD", "acc_id": EXTERNAL, "qty": 110,
+                "nominal_price": 94, "market_val": 10340, "sec_type": "STOCK"}
+    cn_stock = {"code": "SH.600519", "acc_id": EXTERNAL, "qty": 100,
+                "nominal_price": 1500, "market_val": 150000, "sec_type": "STOCK"}
+    if cn_currency is not None:
+        cn_stock["currency"] = cn_currency
+    archive(tmp_path, "mixed-cn", markets=("CN", "HK", "US"), raw_rows=[us_stock, cn_stock])
+    result = evaluate(writer)
+    assert result["quality"]["archive"]["status"] == "received"
+    assert result["quality"]["archive"]["excluded_markets"] == ["CN"]
+    assert result["period"]["valuation_end_at_ms"] == TICK
+    assert val(behavior(result), "known_subtotal") == 154
+
+
+@pytest.mark.parametrize("bad_case", [
+    "cn-only", "unknown-market", "empty-markets", "spoofed-us-as-cn",
+    "cn-usd-currency", "cn-symbol-mismatch", "cn-simulate-env",
+])
+def test_archive_rejects_invalid_markets_and_spoofed_cn_rows(tmp_path, monkeypatch, bad_case):
+    runtime(tmp_path, monkeypatch)
+    writer, _ = example(tmp_path, mixed=True)
+    us_stock = {"code": "US.SYNTH", "currency": "USD", "acc_id": EXTERNAL, "qty": 110,
+                "nominal_price": 94, "market_val": 10340, "sec_type": "STOCK"}
+    cn_stock = {"code": "SH.600519", "currency": "CNY", "acc_id": EXTERNAL, "qty": 100,
+                "nominal_price": 1500, "market_val": 150000, "sec_type": "STOCK"}
+    if bad_case == "cn-only":
+        archive(tmp_path, markets=("CN",), raw_rows=[cn_stock])
+    elif bad_case == "unknown-market":
+        archive(tmp_path, markets=("HK", "US"), raw_rows=[us_stock],
+                mutate=lambda _ctx, book: book["scope"].update(markets=["HK", "JP", "US"]))
+    elif bad_case == "empty-markets":
+        archive(tmp_path, markets=("HK", "US"), raw_rows=[us_stock],
+                mutate=lambda _ctx, book: book["scope"].update(markets=[]))
+    elif bad_case == "spoofed-us-as-cn":
+        def spoof(_ctx, book):
+            book["rows"][0]["instrument_ref"]["market"] = "CN"
+        archive(tmp_path, markets=("CN", "HK", "US"), raw_rows=[us_stock], mutate=spoof)
+    elif bad_case == "cn-usd-currency":
+        archive(tmp_path, markets=("CN", "HK", "US"),
+                raw_rows=[us_stock, {**cn_stock, "currency": "USD"}])
+    elif bad_case == "cn-symbol-mismatch":
+        def bad_sym(_ctx, book):
+            book["rows"][1]["instrument_ref"]["symbol"] = "SZ.000001"
+        archive(tmp_path, markets=("CN", "HK", "US"), raw_rows=[us_stock, cn_stock], mutate=bad_sym)
+    elif bad_case == "cn-simulate-env":
+        def bad_env(_ctx, book):
+            book["rows"][1]["source_row"]["tradeEnv"] = "SIMULATE"
+        archive(tmp_path, markets=("CN", "HK", "US"), raw_rows=[us_stock, cn_stock], mutate=bad_env)
+    result = evaluate(writer)
+    assert result["period"]["snapshot_status"] == "unavailable"
+    assert result["quality"]["archive"]["status"] == "archive_unverified"
+
+
+@pytest.mark.parametrize("corrupt_raw", ["{not-json", "", "[]", b"\x80\xff"])
+def test_corrupted_valuation_mark_isolates_unrelated_instrument_and_fails_closed_for_target(
+    tmp_path, monkeypatch, corrupt_raw,
+):
+    from dataclasses import replace
+    from domain.domain.performance.models import EvidenceEnvelope, OptionInstrumentKey, ValuationMarkFact
+    from src.application.ledger.repository import SQLiteOptionPositionsRepository
+    from src.infrastructure.performance_evidence_sqlite import PerformanceEvidenceSQLiteRepository
+
+    runtime(tmp_path, monkeypatch)
+    writer = SQLiteOptionPositionsRepository(tmp_path / "output_shared/state/option_positions.sqlite3")
+    event = option("open", "open", 4, price="5", strategy=None)
+    writer.upsert_trade_event(event)
+    archive(tmp_path)
+    target_key = OptionInstrumentKey.from_contract_key(event.contract_key, currency="USD", multiplier=100)
+    other_key = OptionInstrumentKey("OTHER", "put", "50", "2026-10-30", "USD", "100")
+    proof = {"account": "lx", "broker": "futu", "price_basis": "broker_book", "balance_boundary": "after_events"}
+    good = ValuationMarkFact(
+        fact_id="good-lx", instrument=target_key, price="1", mark_kind="broker_book",
+        effective_at_ms=TICK, observed_at_ms=TICK, source="broker_snapshot", source_id="lx-1", raw=proof,
+    )
+    unrelated = ValuationMarkFact(
+        fact_id="bad-other", instrument=other_key, price="2", mark_kind="broker_book",
+        effective_at_ms=TICK, observed_at_ms=TICK, source="broker_snapshot", source_id="sy-other",
+        raw={**proof, "account": "sy"},
+    )
+    sy_same = replace(good, fact_id="sy-same", source_id="sy-same", raw={**proof, "account": "sy"})
+    evidence = PerformanceEvidenceSQLiteRepository(writer.db_path)
+    evidence.import_envelope(EvidenceEnvelope(valuation_marks=(good, unrelated, sy_same)), apply=True, migrated_at_ms=END)
+    with sqlite3.connect(writer.db_path) as conn:
+        # Unrelated instrument has malformed/BLOB JSON; sy's same-instrument row has valid JSON but corrupted price.
+        conn.execute("UPDATE performance_valuation_marks SET raw_json = ? WHERE fact_id = 'bad-other'", (corrupt_raw,))
+        conn.execute("UPDATE performance_valuation_marks SET price_text = '999' WHERE fact_id = 'sy-same'")
+    scoped = open_performance_query_repo(writer.db_path).read_evaluation_inputs(accounts=("lx",), broker="futu")
+    assert {r["fact_id"] for r in scoped["performance_valuation_marks"]} == {"good-lx", "bad-other"}
+    assert next(r for r in scoped["performance_valuation_marks"] if r["fact_id"] == "bad-other")["_invalid_fact"] is True
+    result = evaluate(writer, broker="futu")
+    assert val(behavior(result), "net_pnl") == 400
+    assert result["quality"]["input_digest"]
+
+    # Now corrupt a rev-2 mark on lx's own target instrument: must fail closed, never silently fall back to rev-1.
+    target_rev2 = replace(good, fact_id="bad-target", source_id="lx-2", revision=2, supersedes_fact_id="good-lx")
+    with sqlite3.connect(writer.db_path) as conn:
+        conn.execute("DELETE FROM performance_valuation_marks WHERE fact_id IN ('bad-other', 'sy-same')")
+    evidence.import_envelope(EvidenceEnvelope(valuation_marks=(target_rev2,)), apply=True, migrated_at_ms=END)
+    with sqlite3.connect(writer.db_path) as conn:
+        conn.execute("UPDATE performance_valuation_marks SET raw_json = ? WHERE fact_id = 'bad-target'", (corrupt_raw,))
+    degraded = evaluate(writer, broker="futu")
+    assert behavior(degraded)["net_pnl"]["value"] is None
+    assert behavior(degraded)["gap_counts"]["valuation_fact_conflict"] == 1
+
+
+@pytest.mark.parametrize("corrupt_raw", ["{not-json", b"\x80\xff"])
+def test_corrupted_fx_rate_row_isolates_other_currency_and_flags_affected_currency(tmp_path, monkeypatch, corrupt_raw):
+    from domain.domain.performance.models import EvidenceEnvelope, FXRateFact
+    from src.application.ledger.repository import SQLiteOptionPositionsRepository
+    from src.infrastructure.performance_evidence_sqlite import PerformanceEvidenceSQLiteRepository
+
+    runtime(tmp_path, monkeypatch)
+    writer = SQLiteOptionPositionsRepository(tmp_path / "output_shared/state/option_positions.sqlite3")
+    writer.upsert_trade_event(option("open", "open", 4, price="5"))
+    writer.upsert_trade_event(option("close", "close", 6, price="1", target="open"))
+    archive(tmp_path, raw_rows=[])
+    usd = FXRateFact("fx-usd", "USD", "CNY", "7.2", "spot", START + 4 * 86400000, TICK, "official_close", "u1")
+    usd2 = FXRateFact("fx-usd-2", "USD", "CNY", "7.2", "spot", START + 6 * 86400000, TICK, "official_close", "u2")
+    hkd = FXRateFact("fx-hkd", "HKD", "CNY", "0.92", "spot", START + 4 * 86400000, TICK, "official_close", "h1")
+    PerformanceEvidenceSQLiteRepository(writer.db_path).import_envelope(
+        EvidenceEnvelope(fx_rates=(usd, usd2, hkd)), apply=True, migrated_at_ms=END,
+    )
+    with sqlite3.connect(writer.db_path) as conn:
+        conn.execute("UPDATE performance_fx_rate_facts SET raw_json = ? WHERE fact_id = 'fx-hkd'", (corrupt_raw,))
+    res = evaluate(writer, broker="futu", eval_view="trade")
+    assert val(behavior(res), "net_pnl") == 400
+    assert val(res["detail"]["rows"][0], "cny") == 2880
+
+    with sqlite3.connect(writer.db_path) as conn:
+        conn.execute("UPDATE performance_fx_rate_facts SET raw_json = ? WHERE fact_id = 'fx-usd'", (corrupt_raw,))
+    res_usd_bad = evaluate(writer, broker="futu", eval_view="trade")
+    assert val(behavior(res_usd_bad), "net_pnl") == 400
+    assert res_usd_bad["detail"]["rows"][0]["cny"]["value"] is None
+    assert "historical_fx_conflict" in res_usd_bad["detail"]["rows"][0]["cny"]["missing_reasons"]
+
+
+def test_read_evaluation_inputs_rejects_empty_event_json_in_strict_mode(tmp_path):
+    writer, _ = example(tmp_path)
+    path = tmp_path / "empty_json.sqlite3"
+    with writer._connect() as src, sqlite3.connect(path) as db:
+        for name in ("trade_events", "assigned_stock_events"):
+            db.execute(src.execute("SELECT sql FROM sqlite_master WHERE name=?", (name,)).fetchone()[0])
+        db.execute(
+            "INSERT INTO assigned_stock_events(stock_event_id, account, event_json, trade_time_ms, created_at_ms, updated_at_ms) "
+            "VALUES ('bad-empty', 'lx', '', 1, 1, 1)"
+        )
+    reader = open_performance_query_repo(path)
+    with pytest.raises(ValueError):
+        reader.read_evaluation_inputs(accounts=())
+    with pytest.raises((ValueError, sqlite3.OperationalError)):
+        reader.read_evaluation_inputs(accounts=("lx",))
+
+
+def test_malformed_observed_at_in_one_run_does_not_abort_valid_runs(tmp_path, monkeypatch):
+    runtime(tmp_path, monkeypatch)
+    writer, _ = example(tmp_path, mixed=True)
+    archive(tmp_path, "good-run")
+    archive(tmp_path, "bad-ts-run", mutate=lambda _ctx, book: book.update(observed_at_utc="not-a-timestamp"))
+    result = evaluate(writer)
+    assert result["quality"]["archive"]["status"] == "received"
+    assert result["quality"]["archive"]["rejected"]["archive_receipt_unverified"] == 1
+    assert result["period"]["valuation_end_at_ms"] == TICK
+    assert val(behavior(result), "known_subtotal") == 154

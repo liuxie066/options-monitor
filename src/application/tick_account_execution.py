@@ -816,6 +816,7 @@ def run_tick_account_execution(request: TickAccountExecutionRequest) -> TickAcco
                         manifest_sha256
                     )
                 if not request.smoke and "evaluation_position_receipt" in prepared_contexts.get(account, {}):
+                    error_type: str | None = None
                     try:
                         from src.application.performance.evaluation_archive import retain_prepared_book
 
@@ -826,11 +827,17 @@ def run_tick_account_execution(request: TickAccountExecutionRequest) -> TickAcco
                             portfolio_digest=prepared_manifest_sha256_by_account[account],
                             option_digest=manifest_sha256,
                         )
-                    except Exception:
+                    except Exception as exc:
                         # Evidence storage is best effort and cannot interrupt portfolio decisions.
                         stored = False
+                        error_type = type(exc).__name__
+                    event_data: dict[str, Any] = {"account": account}
+                    if error_type is not None:
+                        event_data["error_type"] = error_type
                     request.runlog.safe_event(
-                        "option_performance_position_evidence", "ok" if stored else "degraded",
+                        "option_performance_position_evidence",
+                        "ok" if stored else "degraded",
+                        data=event_data,
                     )
 
             request.runlog.safe_event(

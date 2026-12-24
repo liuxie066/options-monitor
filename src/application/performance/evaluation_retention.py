@@ -22,14 +22,20 @@ def _cash_time(rows):
     if not times:
         return None
     stamp, = times
-    if type(stamp) is not int or stamp < 1:
+    if type(stamp) is not int or not 1 <= stamp < 10**16:
         raise ValueError("balance_time")
     return stamp
 
 
 def retain_generation(root, account, physical, identity, at, revision, observations):
     """No external IDs, raw balance responses, order rows or trade history."""
-    if type(revision) is not int or revision < 1:
+    if not isinstance(account, str) or not account.strip() or not isinstance(physical, str) or not physical.strip():
+        raise ValueError("book_scope")
+    if not isinstance(identity, str) or not identity.strip():
+        raise ValueError("snapshot_identity")
+    if type(at) is not int or not 0 < at < 10**16:
+        raise ValueError("observed_at_ms")
+    if type(revision) is not int or not 1 <= revision < 10**16:
         revision, observations = 0, None
     key = evidence_digest(identity)
     envelope = {"schema_version": _SCHEMA, "account": account, "physical_account_ref": physical,
@@ -39,6 +45,8 @@ def retain_generation(root, account, physical, identity, at, revision, observati
     cash_at = _cash_time(observations)
     index = f"-c{cash_at}" if cash_at is not None else ""
     name = f"{at}-{key}-{revision}-{sha256(data).hexdigest()}{index}.json"
+    if not _NAME.fullmatch(name):
+        raise ValueError("book_filename")
     atomic_replace_bytes(base=root, components=_folder(account, physical), name=name, payload=data,
                          file_mode=0o600, final_dir_mode=0o700)
 
