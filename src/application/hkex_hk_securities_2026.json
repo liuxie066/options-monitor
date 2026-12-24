@@ -1,0 +1,45 @@
+{
+  "market": "HK",
+  "venue": "HKEX_SEHK_SECURITIES",
+  "timezone": "Asia/Hong_Kong",
+  "coverage_start": "2026-01-01",
+  "coverage_end": "2026-12-31",
+  "schedule_basis": "HKEX official 2026 securities market holiday schedule closes the market on Saturdays, Sundays and the 14 listed weekday public holidays; three listed half-days close at 12:00 Asia/Hong_Kong with no afternoon session.",
+  "weekend_closed": [
+    5,
+    6
+  ],
+  "closed_dates": [
+    "2026-01-01",
+    "2026-02-17",
+    "2026-02-18",
+    "2026-02-19",
+    "2026-04-03",
+    "2026-04-06",
+    "2026-04-07",
+    "2026-05-01",
+    "2026-05-25",
+    "2026-06-19",
+    "2026-07-01",
+    "2026-10-01",
+    "2026-10-19",
+    "2026-12-25"
+  ],
+  "half_days": [
+    "2026-02-16",
+    "2026-12-24",
+    "2026-12-31"
+  ],
+  "limits": [
+    "Scheduled securities-market sessions; does not predict ad-hoc typhoon/extreme-weather suspensions or unscheduled closures.",
+    "Day following Mid-Autumn Festival (2026-09-26) and first weekday after Christmas (2026-12-26) fall on Saturdays and are covered by weekend_closed.",
+    "Half-day morning-only sessions close at 12:00 Asia/Hong_Kong."
+  ],
+  "schema_version": "hkex_hk_securities_calendar.v1",
+  "dataset_version": "HKEX_2026_SCHEDULED_v1",
+  "source": {
+    "publisher": "The Stock Exchange of Hong Kong Limited / HKEX",
+    "title": "Hong Kong Securities Market Holiday Schedule for Year 2026",
+    "url": "https://www.hkex.com.hk/News/HKEX-Calendar?sc_lang=en"
+  }
+}
