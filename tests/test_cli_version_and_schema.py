@@ -262,7 +262,7 @@ def test_finding09_schema_matches_real_parsers_write_guards_and_offline_readback
         sub = p.add_subparsers(dest="command", required=True)
         for fn_name in (
             "add_diagnostic_commands", "add_bot_commands", "add_inbound_commands",
-            "add_runtime_observability_commands", "add_research_commands",
+            "add_runtime_observability_commands", "add_incident_commands", "add_research_commands",
             "add_operator_commands", "add_channel_commands", "add_holdings_commands",
             "add_account_commands", "add_config_commands", "add_settings_commands",
             "add_secret_commands", "add_candidate_commands", "add_receipt_commands",

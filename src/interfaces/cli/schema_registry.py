@@ -2151,12 +2151,51 @@ def _build_registry() -> dict[str, dict[str, Any]]:
         ),
     }
 
+    incidents_actions = {
+        "list": _detail(
+            command="om incidents list",
+            description="List deduplicated, redacted background runtime and reconciliation fault incidents with incremental v1 cursor pagination.",
+            parameters=[
+                _p("since", ["--since"], description="Opaque v1 incremental cursor from previous response data.next_cursor."),
+                _p("limit", ["--limit"], "integer", default=100, description="Maximum incidents returned per page (1..500)."),
+                _p("instance", ["--instance"], description="Optional explicit safe instance label override."),
+                _p("config_key", ["--config-key"], enum=["us", "hk"], description="Optional market filter (us or hk)."),
+                _p("config_path", ["--config-path", "--config"], description="Optional runtime config file path."),
+                _p("db", ["--db"], description="Optional explicit option_positions.sqlite3 path."),
+                _p("profile_path", ["--profile-path"], description="Optional service profile JSON path."),
+                _p("runtime_root", ["--runtime-root"], description="Explicit runtime root directory."),
+                _p("format", ["--format"], enum=["text", "json"], default="json"),
+            ],
+            output_format=_output(
+                supported=["text", "json"],
+                default="json",
+                envelope_kind="om_envelope",
+                exit_codes={
+                    "0": "success",
+                    "2": "invalid_cursor_input_or_config_error",
+                },
+            ),
+            side_effects=_side_effects(
+                mode="read_only",
+                mutating=False,
+                network_dependencies=[],
+                linkages=["Strictly zero-write local inspection of persisted runtime, quality, and SQLite state."],
+            ),
+            examples=["om incidents list --json", "om incidents list --limit 50 --json"],
+        ),
+    }
+
     return {
         "healthcheck": {"kind": "single_command", "detail": healthcheck_detail},
         "doctor": {"kind": "single_command", "detail": doctor_detail},
         "status": {"kind": "single_command", "detail": status_detail},
         "runs": {"kind": "single_command", "detail": runs_detail},
         "logs": {"kind": "single_command", "detail": logs_detail},
+        "incidents": {
+            "kind": "resource_group",
+            "description": "Read deduplicated, redacted runtime fault incidents with incremental cursor pagination.",
+            "actions": incidents_actions,
+        },
         "scan": {"kind": "single_command", "detail": scan_detail},
         "sell-put-cash": {"kind": "single_command", "detail": sell_put_cash_detail},
         "version": {

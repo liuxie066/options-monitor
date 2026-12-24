@@ -37,6 +37,10 @@ _CLI_SYMBOL_MODULES = {
         "handle_inbound_command",
         "serve_feishu_ws",
     ),
+    "src.interfaces.cli.incident_ops": (
+        "add_incident_commands",
+        "handle_incident_command",
+    ),
     "src.interfaces.cli.config_ops": (
         "_validate_runtime_config",
         "add_config_commands",
@@ -253,6 +257,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
     add_group("add_inbound_commands", 'inbound')
     add_group("add_runtime_observability_commands", 'status', 'runs', 'logs')
+    add_group("add_incident_commands", 'incidents')
 
     add_group("add_research_commands", 'research')
 
@@ -522,6 +527,9 @@ def _main(argv: list[str] | None = None, *, parsed_args: argparse.Namespace | No
         if args.command == "receipts":
             return _lazy_cli_symbol("handle_receipt_command")(args)
 
+        if args.command == "incidents":
+            return _lazy_cli_symbol("handle_incident_command")(args, repo_base_fn=repo_base)
+
         if args.command == "withdrawals":
             return _lazy_cli_symbol("handle_withdrawal_command")(args)
 
@@ -730,9 +738,25 @@ def main(argv: list[str] | None = None, *, discover_local: bool = False) -> int:
                     args = _parse_args_handling_json_errors(stripped_argv)
                 except AgentToolError as err:
                     return _print_error(err)
+            before_dd = actual_argv[: actual_argv.index("--")] if "--" in actual_argv else actual_argv
+            has_profile_path = any(
+                arg == "--profile-path" or arg.startswith("--profile-path=")
+                for arg in before_dd
+            )
+            incidents_with_profile = (
+                stripped_argv[:1] == ["incidents"]
+                and has_profile_path
+                and ctx.explicit_runtime_root is None
+            )
+            env_argv = (
+                ["--no-local-env-file", *actual_argv]
+                if incidents_with_profile and not ctx.no_local_env_file
+                else actual_argv
+            )
+            effective_discover_local = False if incidents_with_profile else (argv is None or discover_local)
             return _dispatch_with_environment(
-                actual_argv, lambda: _main(actual_argv, parsed_args=args),
-                discover_local=argv is None or discover_local, args=args,
+                env_argv, lambda: _main(actual_argv, parsed_args=args),
+                discover_local=effective_discover_local, args=args,
             )
 
 

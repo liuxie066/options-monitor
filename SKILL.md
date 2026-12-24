@@ -61,6 +61,7 @@ printf '%s\n' "$ssh_rc" > response.exit
 | --- | --- | --- |
 | `healthcheck` / `doctor` | 单命令 | 检查配置、环境与依赖就绪度；可能触达券商/OpenD，须先明确诊断范围 |
 | `status` / `runs` / `logs` | 单命令 | 查看运行状态、历史运行列表与有界尾部日志 |
+| `incidents` | `list` | 严格零写盘只读拉取去重脱敏的后台运行时与对账故障事件（支持 `--since` 增量游标与 `--limit` 分页） |
 | `scan` | 单命令 | 执行机会扫描并物化本地报告（非纯只读，不自动发通知） |
 | `sell-put-cash` | 单命令 | 查询账户 CSP 现金担保与余量（`side_effects=read_with_local_cache`：可能访问 OpenD 并创建输出目录/刷新本地汇率与现金缓存，不改期权账本；Agent 应按目标显式传 `--account`） |
 | `version` | 直接调用 / `update` | 直接调用联网查最新标签；`update` 预演/更新本地 `VERSION` |
