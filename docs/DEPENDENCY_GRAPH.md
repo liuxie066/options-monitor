@@ -12,8 +12,8 @@ Limitations: this captures Python import edges only. It does not see dynamic imp
 
 ## Summary
 
-- Python files scanned: 1684 (`src`: 670, `domain`: 116, `scripts`: 40, `tests`: 858)
-- Internal import edges: 15491 total, 5049 production/script edges excluding tests
+- Python files scanned: 1689 (`src`: 672, `domain`: 117, `scripts`: 40, `tests`: 860)
+- Internal import edges: 15513 total, 5058 production/script edges excluding tests
 - Parse errors: 0
 - Boundary guard status: **PASS**
 - Production module cycles: 0
@@ -31,7 +31,7 @@ flowchart LR
   domain_services["domain.services"]
   domain["domain.domain"]
   storage["domain.storage"]
-  application -->|931| domain
+  application -->|932| domain
   application -->|3| domain_services
   application -->|248| infrastructure
   application -->|67| storage
@@ -39,8 +39,8 @@ flowchart LR
   domain_services -->|2| storage
   infrastructure -->|48| application
   infrastructure -->|9| domain
-  interfaces -->|296| application
-  interfaces -->|5| domain
+  interfaces -->|299| application
+  interfaces -->|6| domain
   interfaces -->|6| infrastructure
   scripts -->|129| application
   scripts -->|5| domain
@@ -50,11 +50,11 @@ flowchart LR
   scripts -->|2| tests
   src -->|1| application
   storage -->|1| domain
-  tests -->|7662| application
-  tests -->|1029| domain
+  tests -->|7670| application
+  tests -->|1032| domain
   tests -->|2| domain_services
   tests -->|557| infrastructure
-  tests -->|615| interfaces
+  tests -->|617| interfaces
   tests -->|108| scripts
   tests -->|79| storage
 ```
@@ -63,8 +63,8 @@ flowchart LR
 
 | from | to | imports |
 |---|---|---|
-| application | domain | 931 |
-| interfaces | application | 296 |
+| application | domain | 932 |
+| interfaces | application | 299 |
 | application | infrastructure | 248 |
 | scripts | application | 129 |
 | application | storage | 67 |
@@ -72,8 +72,8 @@ flowchart LR
 | scripts | infrastructure | 13 |
 | infrastructure | domain | 9 |
 | interfaces | infrastructure | 6 |
+| interfaces | domain | 6 |
 | domain_services | domain | 6 |
-| interfaces | domain | 5 |
 | scripts | domain | 5 |
 | scripts | interfaces | 4 |
 | application | domain_services | 3 |
@@ -87,9 +87,9 @@ flowchart LR
 
 | from | to | imports |
 |---|---|---|
-| tests | application | 7662 |
-| tests | domain | 1029 |
-| tests | interfaces | 615 |
+| tests | application | 7670 |
+| tests | domain | 1032 |
+| tests | interfaces | 617 |
 | tests | infrastructure | 557 |
 | tests | scripts | 108 |
 | tests | storage | 79 |
@@ -101,8 +101,8 @@ The full compressed Mermaid graph is in [`docs/dependency_graph.mmd`](dependency
 
 | from | to | imports |
 |---|---|---|
-| src.application | domain.domain | 479 |
-| src.interfaces | src.application | 249 |
+| src.application | domain.domain | 480 |
+| src.interfaces | src.application | 252 |
 | src.application.ledger | domain.domain | 200 |
 | src.application | src.infrastructure | 185 |
 | scripts | src.application | 102 |
@@ -151,10 +151,10 @@ The full compressed Mermaid graph is in [`docs/dependency_graph.mmd`](dependency
 | domain.services | domain.domain | 6 |
 | scripts | src.application.multi_tick | 6 |
 | src.application | src.application.research | 5 |
+| src.interfaces | domain.domain | 5 |
 | src.application.inbound | src.infrastructure | 4 |
 | src.application.ledger | src.application.trades | 4 |
 | src.application.settings | src.application | 4 |
-| src.interfaces | domain.domain | 4 |
 | scripts | src.interfaces | 4 |
 | src.application | domain.services | 3 |
 | src.application.research | src.application.ledger | 3 |
@@ -187,7 +187,7 @@ Package-level cycles are expected to be noisier because many flat `src.applicati
 
 | module | incoming imports |
 |---|---|
-| src.application.agent_tool_contracts | 158 |
+| src.application.agent_tool_contracts | 160 |
 | domain.domain.symbol_identity | 118 |
 | src.application.ledger.api | 110 |
 | src.application.payload_helpers | 97 |
@@ -195,8 +195,8 @@ Package-level cycles are expected to be noisier because many flat `src.applicati
 | src.application.account_config | 85 |
 | domain.domain.option_position_identity | 79 |
 | src.application.agent_tool_config | 73 |
+| src.application.runtime_paths | 63 |
 | src.infrastructure.io_utils | 61 |
-| src.application.runtime_paths | 61 |
 | domain.domain.decision_state_fingerprint | 61 |
 | domain.domain.ledger.position_fields | 56 |
 | src.application.plugin_runtime | 54 |

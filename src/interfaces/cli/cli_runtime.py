@@ -41,7 +41,7 @@ _GLOBAL_BOOL_FLAGS = frozenset({"--json", "--no-local-env-file", "--schema"})
 
 # Stage 2 newly added native machine resources / subcommands where explicit --config*
 # derives the instance root ahead of inherited OM_RUNTIME_ROOT (when --runtime-root is omitted).
-_STAGE2_NEW_ROOT_RESOURCES = frozenset({"candidates", "receipts", "withdrawals"})
+_STAGE2_NEW_ROOT_RESOURCES = frozenset({"candidates", "incidents", "receipts", "withdrawals"})
 _STAGE2_NEW_SUBCOMMANDS: dict[str, frozenset[str]] = {
     "notify": frozenset({"perception"}),
     "bot": frozenset({"timeline"}),
