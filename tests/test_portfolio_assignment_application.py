@@ -80,7 +80,7 @@ def _valuation_response(*, accounts=None):
         "scope": {
             "accounts": resolved_accounts,
             "reporting_currency": "CNY", "holdings_scope": "non_futu",
-            "broker_inventory": {a: {"source": "feishu", "source_rows": 0,
+            "broker_inventory": {a: {"source": "sqlite", "source_rows": 0,
                 "read_at_utc": "2026-07-24T01:00:00Z", "brokers": []} for a in resolved_accounts},
             "holding_counts": {a: {"source_rows": 0, "included": 0, "zero_quantity": 0,
                 "excluded_futu": 0, "excluded_unknown_broker": 0, "unsupported": 0} for a in resolved_accounts},
@@ -1927,3 +1927,42 @@ def test_default_scope_http_input_error_uses_evidence_error_mapping():
         application.read_portfolio_valuation_evidence(accounts=["lx"], supplemental_codes=[],
             client=SimpleNamespace(read_valuation_evidence=fail))
     assert exc.value.code == "PORTFOLIO_MANAGEMENT_INCOMPATIBLE"
+
+
+def test_pm_non_futu_source_sqlite_accepted_and_feishu_rejected_end_to_end(monkeypatch):
+    from src.application.portfolio_management import PORTFOLIO_MANAGEMENT_INCOMPATIBLE
+    from src.infrastructure.portfolio_management_client import PortfolioManagementClient
+    from tests.test_portfolio_management_client import _non_futu_receipt
+
+    sqlite_receipt = _non_futu_receipt()
+    sqlite_client = PortfolioManagementClient(urlopen_fn=lambda *_args, **_kwargs: _Response(sqlite_receipt))
+    evidence = application.read_portfolio_valuation_evidence(
+        accounts=["lx"],
+        supplemental_codes=[],
+        client=sqlite_client,
+        runtime_config={"portfolio_management": {"enabled": True}},
+    )
+    assert evidence["scope"]["broker_inventory"]["lx"]["source"] == "sqlite"
+
+    feishu_receipt = _non_futu_receipt()
+    feishu_receipt["scope"]["broker_inventory"]["lx"]["source"] = "feishu"
+    feishu_client = PortfolioManagementClient(urlopen_fn=lambda *_args, **_kwargs: _Response(feishu_receipt))
+    with pytest.raises(application.PortfolioEvidenceReadError, match="PM non_futu source inventory is invalid") as exc:
+        application.read_portfolio_valuation_evidence(
+            accounts=["lx"],
+            supplemental_codes=[],
+            client=feishu_client,
+            runtime_config={"portfolio_management": {"enabled": True}},
+        )
+    assert exc.value.code == PORTFOLIO_MANAGEMENT_INCOMPATIBLE
+
+    _patch_positions(monkeypatch, [], holdings_enabled=True)
+    monkeypatch.setattr(application, "resolve_portfolio_management_client", lambda *_args, **_kwargs: sqlite_client)
+    ok_result = application.query_portfolio_assignment_scenario(["lx"])
+    assert ok_result["status"] == "complete"
+    assert not any("source inventory is invalid" in warning for warning in ok_result["warnings"])
+
+    monkeypatch.setattr(application, "resolve_portfolio_management_client", lambda *_args, **_kwargs: feishu_client)
+    degraded = application.query_portfolio_assignment_scenario(["lx"])
+    assert degraded["status"] == "partial"
+    assert any("PM non_futu source inventory is invalid" in warning for warning in degraded["warnings"])

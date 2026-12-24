@@ -415,3 +415,329 @@ def test_rule_settled_ordinary_call_not_reopened_when_unrelated_wheel_branch_lat
     wheel_restored = build_wheel_read_model(repo, "lx", void_ms + 1, market="hk")
     freed_restored = next(b for b in wheel_restored["wheel_branches"] if b["wheel_branch_id"] == branches[-1])
     assert freed_restored["phase"] == "linkage_unresolved", freed_restored
+
+
+def _setup_sequential_rule_calls_repo(tmp_path, monkeypatch, *, market: str):
+    from cash_evidence_helpers import cash_portfolio
+    from domain.domain.ledger import ContractKey, TradeEvent
+    from src.application.ledger.repository import SQLiteOptionPositionsRepository
+    from src.application.ledger.writer import persist_trade_event_objects_atomically
+    from src.application.wheel import capacity
+    from src.application.wheel.config import resolve_wheel_activation_descriptor
+
+    symbol = "FUTU" if market == "us" else "0700.HK"
+    stock_code = "US.FUTU" if market == "us" else "HK.00700"
+    currency = "USD" if market == "us" else "HKD"
+    ledger = tmp_path / "output_shared" / "state" / "option_positions.sqlite3"
+    ledger.parent.mkdir(parents=True, exist_ok=True)
+    repo = SQLiteOptionPositionsRepository(ledger)
+    t0 = _ms("2026-11-01T00:00:00Z")
+    config = {
+        "market": market,
+        "_resolved": {"market": market},
+        "accounts": ["lx"],
+        "portfolio": {"source": "futu", "base_currency": "CNY"},
+        "account_settings": {"lx": {"futu": {"account_id": "1001", "trd_env": "REAL"}}},
+        "wheel": {
+            "accounts": ["lx"],
+            "min_dte": 7,
+            "call": {"min_dte": 7},
+            "put": {"min_dte": 7},
+            "activation_by_account": {
+                "lx": {"generation": 1, "activated_at_ms": t0, "deactivated_at_ms": None},
+            },
+        },
+    }
+    desc = resolve_wheel_activation_descriptor(config, market=market, account="lx")
+    monkeypatch.setattr("src.application.ledger.repository_assigned_stock.now_ms", lambda: t0)
+    with repo._writer_connection(begin_immediate=True) as conn:
+        repo.open_wheel_activation_window(
+            market=market, account="lx", expected_current_generation=0,
+            policy_hash=desc["policy_hash"], request_id=f"{market}-win-dte7",
+            request_hash="b" * 64, conn=conn,
+        )
+        conn.execute(
+            """INSERT INTO trade_attribution_policy_enablings
+            (broker, physical_account_id, environment, account, market, policy_version,
+             effective_from_ms, created_at_ms, actor, request_id, request_hash)
+            VALUES ('futu', '1001', 'REAL', 'lx', ?, 'trade_attribution.v2', ?, ?, 'fixture', ?, ?)""",
+            (market, t0, t0, f"{market}-v2", "a" * 64),
+        )
+
+    def make_obs(now_ms: int, stock_qty: int) -> dict:
+        ref = {"broker_id": "futu", "external_account_id": "1001", "environment": "REAL"}
+        observed_iso = datetime.fromtimestamp(now_ms / 1000, timezone.utc).isoformat()
+        positions = [{"code": stock_code, "sec_type": "STOCK", "qty": stock_qty, "can_sell_qty": stock_qty}]
+        for fact in read_trade_attribution_facts(repo, account="lx"):
+            if fact["contracts_open"] <= 0:
+                continue
+            c = fact["contract_key"]
+            expiry = c["expiration_ymd"]
+            strike = float(c["strike"])
+            positions.append({
+                "code": f"{stock_code}{expiry.replace('-', '')[2:]}C{int(round(strike * 1000)):08d}",
+                "stock_owner": stock_code,
+                "sec_type": "OPTION",
+                "qty": -fact["contracts_open"],
+                "option_type": "CALL",
+                "option_strike_price": strike,
+                "strike_time": expiry,
+                "multiplier": int(fact["multiplier"]),
+            })
+        snapshot = build_futu_position_snapshot(
+            rows=positions,
+            broker_account_ref={**ref, "account_label": "lx", "broker_account_id": "futu:REAL:1001"},
+            markets=[market.upper()],
+            asset_types=["stock", "option"],
+            completeness="complete",
+            observed_at_utc=observed_iso,
+        )
+        portfolio = cash_portfolio({
+            "cash_source_observed_at": observed_iso,
+            "capacity_authority": {
+                "status": "available", "logical_account": "lx",
+                "futu_account_id": "1001", "trd_env": "REAL", "market": market,
+            },
+            "position_snapshot_input": snapshot,
+            "cash_by_currency": {currency: 100_000.0},
+            "exchange_rates": {
+                "rates": {"USDCNY": 7.2, "HKDCNY": 0.92},
+                "pairs": {
+                    "USDCNY": {"rate": 7.2, "source": "tencent_quote", "quote_at_utc": observed_iso, "observed_at_utc": observed_iso},
+                    "HKDCNY": {"rate": 0.92, "source": "tencent_quote", "quote_at_utc": observed_iso, "observed_at_utc": observed_iso},
+                },
+            },
+            "exchange_rate_status": "ready",
+        }, account_id="1001")
+        portfolio["cash_snapshot"]["max_age_sec"] = 300
+        return {"portfolio": portfolio}
+
+    ref = {"broker_id": "futu", "external_account_id": "1001", "environment": "REAL"}
+    stages = [
+        ("105C", 105.0, "2026-11-05T15:00:00Z", "2026-11-20T21:00:00Z", 105.0, "2027-02-19", "2026-11-24T15:00:00Z", "2026-11-24T16:00:00Z", 100),
+        ("100.5C", 100.5, "2026-11-06T15:00:00Z", "2026-11-24T21:00:00Z", 100.5, "2027-01-15", "2026-11-25T15:00:00Z", "2026-11-25T16:00:00Z", 200),
+        ("97.45C", 97.45, "2026-12-01T15:00:00Z", "2026-12-18T21:00:00Z", 97.45, "2027-01-15", "2026-12-22T15:00:00Z", "2026-12-23T03:01:00Z", 300),
+    ]
+    exec_by_label: dict[str, str] = {}
+    for idx, (label, p_strike, p_open, a_iso, c_strike, c_exp, c_open, rec_iso, qty) in enumerate(stages):
+        put_id = f"{market}-put-{idx}"
+        put_contract = ContractKey.from_values(
+            broker="富途", account="lx", underlying_symbol=symbol,
+            option_type="put", strike=p_strike, expiration_ymd=a_iso[:10],
+        )
+        put_exec = {"external_id_namespace": "futu.deal", "external_execution_id": put_id, "broker_account_ref": ref}
+        persist_trade_event_objects_atomically(repo, [TradeEvent(
+            event_id=put_id, event_type="open", event_time_ms=_ms(p_open),
+            contract_key=put_contract, contracts=1, price=2.0, multiplier=100, currency=currency,
+            source="test", lot_id=f"lot-{put_id}",
+            raw_payload={"side": "sell", "source_type": "broker_trade_event", "source_deal_id": put_id,
+                         "external_event_key": f"futu:{put_id}", "execution_input": put_exec,
+                         "execution_id": execution_identity_from_input(put_exec), "multiplier_source": "payload"},
+        )])
+        persist_trade_event_objects_atomically(repo, [TradeEvent(
+            event_id=f"{market}-assign-{idx}", event_type="assignment", event_time_ms=_ms(a_iso),
+            contract_key=put_contract, contracts=1, price=0, multiplier=100, currency=currency,
+            source="test", target_lot_id=f"lot-{put_id}",
+            raw_payload={"side": "buy", "target_lot_id": f"lot-{put_id}",
+                         "stock_settlement": {"side": "buy", "shares": 100, "price": p_strike, "fees": 0,
+                                              "currency": currency, "fee_provenance": {"basis": "actual", "source": "test"}}},
+        )], wheel_start_enabled=True)
+        call_id = f"{market}-call-{idx}"
+        call_exec = {"external_id_namespace": "futu.deal", "external_execution_id": call_id, "broker_account_ref": ref}
+        call_ek = execution_identity_from_input(call_exec)
+        exec_by_label[label] = call_ek
+        persist_trade_event_objects_atomically(repo, [TradeEvent(
+            event_id=call_id, event_type="open", event_time_ms=_ms(c_open),
+            contract_key=ContractKey.from_values(
+                broker="富途", account="lx", underlying_symbol=symbol,
+                option_type="call", strike=c_strike, expiration_ymd=c_exp,
+            ),
+            contracts=1, price=5.0, multiplier=100, currency=currency,
+            source="test", lot_id=f"lot-{call_id}",
+            raw_payload={"side": "sell", "source_type": "broker_trade_event", "source_deal_id": call_id,
+                         "external_event_key": f"futu:{call_id}", "execution_input": call_exec,
+                         "execution_id": call_ek, "multiplier_source": "payload"},
+        )])
+        rec_ms = _ms(rec_iso)
+        obs = make_obs(rec_ms, qty)
+        monkeypatch.setattr(capacity, "observe_trade_attribution_capacity", lambda _o=obs, **_: _o)
+        monkeypatch.setattr(attribution.time, "time", lambda _ms_val=rec_ms: _ms_val / 1000)
+        monkeypatch.setattr(ledger_attribution.time, "time", lambda _ms_val=rec_ms: _ms_val / 1000)
+        res = attribution.reconcile_trade_attribution_account(
+            repo, config=config, account="lx", market=market,
+            runtime_root=tmp_path, inbox_path=tmp_path / "inbox.sqlite3",
+        )
+        assert res["linked"] == 1 and res["conflicts"] == 0 and res["errors"] == [], (label, res)
+
+    facts = {f["execution_key"]: f for f in read_trade_attribution_facts(repo, account="lx")}
+    for label, ek in exec_by_label.items():
+        assert facts[ek]["status"] == "linked", label
+        assert facts[ek]["origin"] == "rule", label
+        assert "narrowing_basis" not in facts[ek], label
+    return repo, config, desc, exec_by_label, make_obs
+
+
+@pytest.mark.parametrize("market", ["us", "hk"])
+def test_1586_three_rule_wheel_calls_stay_linked_across_policy_drift_accept_and_reconciles(
+    tmp_path, monkeypatch, market,
+):
+    from src.application.ledger.repository_wheel_policy import WINDOW_FIELDS
+    from src.application.wheel import capacity
+    from src.application.wheel.config import resolve_wheel_activation_descriptor
+
+    repo, config_dte7, desc7, exec_by_label, make_obs = _setup_sequential_rule_calls_repo(
+        tmp_path, monkeypatch, market=market,
+    )
+    config_dte14 = deepcopy(config_dte7)
+    config_dte14["wheel"]["min_dte"] = 14
+    config_dte14["wheel"]["call"]["min_dte"] = 14
+    config_dte14["wheel"]["put"]["min_dte"] = 14
+    desc14 = resolve_wheel_activation_descriptor(config_dte14, market=market, account="lx")
+    assert desc14["policy_hash"] != desc7["policy_hash"]
+
+    drift_ms = _ms("2026-12-24T01:00:00Z")
+    obs_drift = make_obs(drift_ms, 300)
+    monkeypatch.setattr(capacity, "observe_trade_attribution_capacity", lambda **_: obs_drift)
+    monkeypatch.setattr(attribution.time, "time", lambda: drift_ms / 1000)
+    monkeypatch.setattr(ledger_attribution.time, "time", lambda: drift_ms / 1000)
+
+    # During policy drift (readiness.ready == False -> wheel_branch_not_ready),
+    # 97.45C sees full branches alongside its own branch, yet stays linked (not late_competing_evidence).
+    snap_drift = read_trade_attribution_snapshot(repo, account="lx", market=market)
+    view_drift = ledger_attribution.build_trade_attribution_view(
+        snap_drift, config=config_dte14, account="lx", market=market,
+        now_ms=drift_ms, capacity_observation=obs_drift,
+    )
+    rows_drift = {r["execution_key"]: r for r in view_drift["rows"]}
+    assert len(rows_drift[exec_by_label["97.45C"]]["candidates"]) == 3
+    for label, ek in exec_by_label.items():
+        assert rows_drift[ek]["status"] == "linked", (market, label, rows_drift[ek])
+        assert rows_drift[ek]["reason_codes"] == ["existing_attribution_preserved"]
+
+    # Repeated reconciles during policy drift must write 0 conflicts
+    for _ in range(2):
+        rec = attribution.reconcile_trade_attribution_account(
+            repo, config=config_dte14, account="lx", market=market,
+            runtime_root=tmp_path, inbox_path=tmp_path / "inbox.sqlite3",
+        )
+        assert rec["conflicts"] == 0 and rec["errors"] == [], rec
+    assert [e for e in repo.list_wheel_events(account="lx") if e["event_type"] == "wheel_attribution_conflict"] == []
+
+    # Simulate accept-policy (bind DTE=14 policy_hash -> readiness.ready == True again)
+    accept_ms = _ms("2026-12-24T01:05:00Z")
+    monkeypatch.setattr("src.application.ledger.repository_assigned_stock.now_ms", lambda: accept_ms)
+    raw_window = repo.list_wheel_activation_windows(market=market, account="lx")[-1]
+    ledger_path = repo.db_path.resolve()
+    st = ledger_path.stat()
+    bind_req = {
+        "schema_version": "wheel_policy_rebind_request.v1",
+        "market": market,
+        "account": "lx",
+        "expected_revision": 0,
+        "effective_policy_hash": desc7["policy_hash"],
+        "target_policy_hash": desc14["policy_hash"],
+        "request_id": f"accept-{market}-dte14",
+        "actor": "test",
+        "window": {k: raw_window[k] for k in WINDOW_FIELDS},
+        "source": {"path": str(tmp_path / "config.yaml"), "device": st.st_dev, "inode": st.st_ino, "sha256": "c" * 64},
+        "runtime": {"path": str(tmp_path / f"config.{market}.json"), "device": st.st_dev, "inode": st.st_ino, "sha256": "d" * 64},
+        "ledger": {"path": str(ledger_path), "device": st.st_dev, "inode": st.st_ino},
+    }
+    with repo._writer_connection(begin_immediate=True) as conn:
+        repo.append_wheel_policy_binding(
+            request=bind_req, request_hash=canonical_sha256(bind_req), conn=conn,
+        )
+
+    obs_after = make_obs(accept_ms, 300)
+    monkeypatch.setattr(capacity, "observe_trade_attribution_capacity", lambda **_: obs_after)
+    monkeypatch.setattr(attribution.time, "time", lambda: accept_ms / 1000)
+    monkeypatch.setattr(ledger_attribution.time, "time", lambda: accept_ms / 1000)
+    rec_after = attribution.reconcile_trade_attribution_account(
+        repo, config=config_dte14, account="lx", market=market,
+        runtime_root=tmp_path, inbox_path=tmp_path / "inbox.sqlite3",
+    )
+    assert rec_after["conflicts"] == 0 and rec_after["errors"] == [], rec_after
+    snap_after = read_trade_attribution_snapshot(repo, account="lx", market=market)
+    view_after = ledger_attribution.build_trade_attribution_view(
+        snap_after, config=config_dte14, account="lx", market=market,
+        now_ms=accept_ms, capacity_observation=obs_after,
+    )
+    for br in view_after["wheel_model"]["wheel_branches"]:
+        assert br["integrity_status"] == "trusted", br
+        assert "strategy_attribution_conflict" not in (br.get("reason_codes") or [])
+    rows_after = {r["execution_key"]: r for r in view_after["rows"]}
+    for label, ek in exec_by_label.items():
+        assert rows_after[ek]["status"] == "linked", (market, label, rows_after[ek])
+        assert rows_after[ek]["reason_codes"] == ["existing_attribution_preserved"]
+
+
+def test_1586_unclaimed_free_branch_still_flags_late_competing_evidence_and_pending_keeps_candidates(
+    tmp_path, monkeypatch,
+):
+    from domain.domain.ledger import ContractKey, TradeEvent
+    from src.application.ledger.writer import persist_trade_event_objects_atomically
+
+    repo, config_dte7, _desc7, exec_by_label, make_obs = _setup_sequential_rule_calls_repo(
+        tmp_path, monkeypatch, market="us",
+    )
+    # Introduce a 4th active branch assigned BEFORE 97.45C opened (free 100 shares, NOT exhausted!)
+    ref = {"broker_id": "futu", "external_account_id": "1001", "environment": "REAL"}
+    put_contract = ContractKey.from_values(
+        broker="富途", account="lx", underlying_symbol="FUTU",
+        option_type="put", strike=95.0, expiration_ymd="2026-12-18",
+    )
+    put_exec = {"external_id_namespace": "futu.deal", "external_execution_id": "us-put-free", "broker_account_ref": ref}
+    persist_trade_event_objects_atomically(repo, [TradeEvent(
+        event_id="us-put-free", event_type="open", event_time_ms=_ms("2026-12-02T15:00:00Z"),
+        contract_key=put_contract, contracts=1, price=2.0, multiplier=100, currency="USD",
+        source="test", lot_id="lot-us-put-free",
+        raw_payload={"side": "sell", "source_type": "broker_trade_event", "source_deal_id": "us-put-free",
+                     "external_event_key": "futu:us-put-free", "execution_input": put_exec,
+                     "execution_id": execution_identity_from_input(put_exec), "multiplier_source": "payload"},
+    )])
+    persist_trade_event_objects_atomically(repo, [TradeEvent(
+        event_id="us-assign-free", event_type="assignment", event_time_ms=_ms("2026-12-19T21:00:00Z"),
+        contract_key=put_contract, contracts=1, price=0, multiplier=100, currency="USD",
+        source="test", target_lot_id="lot-us-put-free",
+        raw_payload={"side": "buy", "target_lot_id": "lot-us-put-free",
+                     "stock_settlement": {"side": "buy", "shares": 100, "price": 95.0, "fees": 0,
+                                          "currency": "USD", "fee_provenance": {"basis": "actual", "source": "test"}}},
+    )], wheel_start_enabled=True)
+
+    check_ms = _ms("2026-12-24T01:10:00Z")
+    obs = make_obs(check_ms, 400)
+    snap = read_trade_attribution_snapshot(repo, account="lx", market="us")
+    view = ledger_attribution.build_trade_attribution_view(
+        snap, config=config_dte7, account="lx", market="us", now_ms=check_ms, capacity_observation=obs,
+    )
+    row_97 = next(r for r in view["rows"] if r["execution_key"] == exec_by_label["97.45C"])
+    assert row_97["status"] == "conflict"
+    assert "late_competing_evidence" in row_97["reason_codes"]
+
+    # Also verify a brand-new pending Call during policy drift still sees full branches in proposals (proposal layer untouched)
+    config_dte14 = deepcopy(config_dte7)
+    config_dte14["wheel"]["min_dte"] = 14
+    config_dte14["wheel"]["call"]["min_dte"] = 14
+    new_exec = {"external_id_namespace": "futu.deal", "external_execution_id": "us-call-pending", "broker_account_ref": ref}
+    new_ek = execution_identity_from_input(new_exec)
+    persist_trade_event_objects_atomically(repo, [TradeEvent(
+        event_id="us-call-pending", event_type="open", event_time_ms=check_ms,
+        contract_key=ContractKey.from_values(
+            broker="富途", account="lx", underlying_symbol="FUTU",
+            option_type="call", strike=96.0, expiration_ymd="2027-01-15",
+        ),
+        contracts=1, price=5.0, multiplier=100, currency="USD",
+        source="test", lot_id="lot-us-call-pending",
+        raw_payload={"side": "sell", "source_type": "broker_trade_event", "source_deal_id": "us-call-pending",
+                     "external_event_key": "futu:us-call-pending", "execution_input": new_exec,
+                     "execution_id": new_ek, "multiplier_source": "payload"},
+    )])
+    obs_new = make_obs(check_ms + 1000, 400)
+    snap_new = read_trade_attribution_snapshot(repo, account="lx", market="us")
+    view_new = ledger_attribution.build_trade_attribution_view(
+        snap_new, config=config_dte14, account="lx", market="us", now_ms=check_ms + 1000, capacity_observation=obs_new,
+    )
+    pending_row = next(r for r in view_new["rows"] if r["execution_key"] == new_ek)
+    assert pending_row["status"] == "pending"
+    assert len(pending_row["candidates"]) == 4
+    assert sum("wheel_branch_capacity_exceeded" in c["reason_codes"] for c in pending_row["candidates"]) == 3

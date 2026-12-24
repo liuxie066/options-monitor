@@ -295,6 +295,21 @@ def resolve_trade_attribution(
                 "multiple_or_invalid_wheel_intents",
                 "wheel_intent_fill_mismatch_or_consumed",
             }
+            def _is_exhausted_wheel_competitor(candidate: Mapping[str, Any]) -> bool:
+                raw_reasons = candidate.get("reason_codes")
+                if not isinstance(raw_reasons, (list, tuple, set, frozenset)) or not all(
+                    isinstance(code, str) for code in raw_reasons
+                ):
+                    return False
+                return (
+                    candidate.get("strategy") == "wheel"
+                    and candidate.get("intent_id") in (None, "")
+                    and not intent_conflict_reasons.intersection(raw_reasons)
+                    and candidate.get("eligible") is False
+                    and "wheel_branch_capacity_exceeded" in raw_reasons
+                    and "wheel_branch_capacity_unavailable" not in raw_reasons
+                )
+
             conflicts = [key for key in ids if key != target
                 and not (
                     key in acknowledged
@@ -310,7 +325,9 @@ def resolve_trade_attribution(
                 )
                 and not (existing.get("origin") == "manual" and existing.get("strategy") == "wheel"
                     and by_id[key].get("strategy") == "wheel" and not by_id[key].get("intent_id")
-                    and not intent_conflict_reasons.intersection(by_id[key].get("reason_codes") or []))]
+                    and not intent_conflict_reasons.intersection(by_id[key].get("reason_codes") or []))
+                and not (existing.get("origin") == "rule" and existing.get("strategy") == "wheel"
+                    and _is_exhausted_wheel_competitor(by_id[key]))]
             if conflicts:
                 return TradeAttributionResolution("conflict", ids, reason_codes=("late_competing_evidence",))
             capacity_conflicts = {"competing_fills_exceed_capacity", "competing_fills_exceed_intent_remainder",
