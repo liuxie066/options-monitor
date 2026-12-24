@@ -631,3 +631,42 @@ def test_stock_exit_limits_other_income_even_with_a_missing_receipt_fee(tmp_path
             assert rates(after, pair, pair, "0.00")["pending_n"] == 0
             lone, = after["detail"]["rows"]
             assert val(lone, "closed_cycle_pnl") == 10
+
+
+def test_invalid_cross_strategy_and_cyclic_roll_links_never_swallow_losses(tmp_path):
+    writer = SQLiteOptionPositionsRepository(tmp_path / "cross-roll.sqlite3")
+    for event in (
+        option("win", "open", 1, price="2", symbol="WIN"),
+        option("win-x", "close", 4, target="win", price="1", symbol="WIN"),
+        option("loss", "open", 1, price="2", symbol="LOSS"),
+        option("loss-x", "close", 4, target="loss", price="7", symbol="LOSS"),
+        option("other", "open", 4, price="3", symbol="LOSS", strategy="other"),
+        option("other-x", "close", 8, target="other", price="1", symbol="LOSS"),
+    ):
+        writer.upsert_trade_event(event)
+    data = read(writer, {**V1, "roll_step_links": [link("loss-x", "other")]})
+    q = quality(data)
+    assert q["closed_n"] == 1 and q["pending_n"] == 1 and q["sample_only"] is True
+    assert q["completed_win_rate"]["status"] == "partial_warning"
+    by_id = {row["open_event_id"]: row for row in data["detail"]["rows"]}
+    assert set(by_id) == {"win", "loss"}
+    assert by_id["win"]["status"] == "completed" and val(by_id["win"], "closed_cycle_pnl") == 100
+    assert by_id["loss"]["status"] == "pending"
+    assert by_id["loss"]["closed_cycle_pnl"]["missing_reasons"] == ["roll_branch_allocation_unverified"]
+    extremes = data["analysis"]["account_risk"]["accounts"][0]["metrics"]["single_trade_extremes"]["populations"][0]
+    assert extremes["max_loss_amount"]["status"] == "paused_missing_evidence"
+    assert "complete_cycle_population_unverified" in extremes["max_loss_amount"]["missing_reasons"]
+
+    cyc = SQLiteOptionPositionsRepository(tmp_path / "cycle-roll.sqlite3")
+    for event in (
+        option("a", "open", 2, price="2", symbol="CYC"),
+        option("xa", "close", 2, target="a", price="1", symbol="CYC"),
+        option("b", "open", 2, price="2", symbol="CYC", strike="90"),
+        option("xb", "close", 2, target="b", price="7", symbol="CYC", strike="90"),
+    ):
+        cyc.upsert_trade_event(event)
+    looped = read(cyc, {**V1, "roll_step_links": [link("xa", "b"), link("xb", "a")]})
+    assert quality(looped)["closed_n"] == 0 and quality(looped)["pending_n"] == 2
+    assert len(looped["detail"]["rows"]) == 2
+    assert all(r["status"] == "pending" and "roll_branch_allocation_unverified" in r["closed_cycle_pnl"]["missing_reasons"]
+               for r in looped["detail"]["rows"])

@@ -181,6 +181,21 @@ def test_inception_requires_every_selected_scope(tmp_path, monkeypatch):
     data, _ = call_bot(request)
     assert data["period"]["effective_start_at_ms"] == START
     assert val(data["homepage"][0]["earnings"], "net_pnl") == 154
+    # Identical duplicate binding is idempotent.
+    raw["physical_account_bindings"].append(dict(raw["physical_account_bindings"][0]))
+    evidence.write_text(json.dumps(raw))
+    assert call_bot(request)[0]["period"]["effective_start_at_ms"] == START
+    # Conflicting binding on the same (account, broker, currency) fails closed.
+    raw["physical_account_bindings"][-1]["strategy_inception_at_ms"] = START + 86_400_000
+    evidence.write_text(json.dumps(raw))
+    with pytest.raises(AgentToolError, match="inception"):
+        positions.OPTION_PERFORMANCE_REPORT_TOOL.call(request)
+    # Blank inception evidence refs fail closed.
+    raw["physical_account_bindings"].pop()
+    raw["physical_account_bindings"][0]["strategy_inception_evidence_refs"] = ["   "]
+    evidence.write_text(json.dumps(raw))
+    with pytest.raises(AgentToolError, match="inception"):
+        positions.OPTION_PERFORMANCE_REPORT_TOOL.call(request)
 
 
 def test_bot_signed_trade_continuation_is_bounded_and_invalidates_on_evidence_change(tmp_path, monkeypatch):

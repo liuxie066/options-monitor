@@ -2,7 +2,7 @@
 from collections import defaultdict
 from decimal import Decimal
 
-from domain.domain.performance.evaluation import metric, number
+from domain.domain.performance.evaluation import has_evidence_refs, metric, number
 
 
 def trade_extremes(groups, proofs, *, account, broker, currency, projection_conflict=False, assigned_conflict=False):
@@ -13,7 +13,7 @@ def trade_extremes(groups, proofs, *, account, broker, currency, projection_conf
         coverage_missing.append("assigned_stock_projection_unverified")
     for group in scoped:
         missing = ["effective_trade_projection_conflict"] if projection_conflict else []
-        if assigned_conflict and group["strategy"] == "csp":
+        if assigned_conflict and group["strategy"] in {"csp", "csp_lc"}:
             missing.append("assigned_stock_projection_unverified")
         if group["pending_n"] or group["historical_unresolved_n"]:
             missing.append("complete_cycle_population_unverified")
@@ -38,7 +38,7 @@ def trade_extremes(groups, proofs, *, account, broker, currency, projection_conf
                 if not found:
                     raise ValueError("opening occupation missing")
                 for row in found:
-                    if (row.get("actual_verified") is not True or not row.get("evidence_refs")
+                    if (row.get("actual_verified") is not True or not has_evidence_refs(row)
                             or row.get("source_open_event_id") != sample["source_open_event_id"]
                             or type(row.get("opening_at_ms")) is not int or row["opening_at_ms"] != sample["opening_at_ms"]
                             or number(row.get("contracts")) != number(sample["contracts"])):

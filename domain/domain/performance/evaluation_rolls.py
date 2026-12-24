@@ -6,11 +6,11 @@ from collections import Counter
 from domain.domain.money import quantize_money
 
 from domain.domain.ledger.fees import FeeBasis, fee_fact_for_event
-from domain.domain.performance.evaluation import metric
+from domain.domain.performance.evaluation import has_evidence_refs, metric
 
 
 def verified_roll_link(close, opened, link):
-    if close is None or opened is None or not link.get("evidence_refs"):
+    if close is None or opened is None or not has_evidence_refs(link):
         return False
     scope = lambda e: (e.contract_key.account, e.contract_key.broker, e.contract_key.underlying_symbol,
                        e.contract_key.option_type, e.currency)

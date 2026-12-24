@@ -71,7 +71,7 @@ def _account_evaluation(facts, *, account, broker, currency, start, end, balance
     endpoints = []
     for at in (start, end):
         rows = [r for r in observations if r.get("at_ms") == at and r.get("net_equity_verified") is True
-                and r.get("balance_boundary") == balance_boundary and r.get("evidence_refs")]
+                and r.get("balance_boundary") == balance_boundary and has_evidence_refs(r)]
         if not rows or len({number(r["net_equity"]) for r in rows}) != 1:
             endpoints.append(None)
             missing.append("equity_endpoint_missing_or_conflicting")
@@ -79,7 +79,7 @@ def _account_evaluation(facts, *, account, broker, currency, start, end, balance
             endpoints.append(number(rows[0]["net_equity"]))
     proofs = [r for r in scoped("cash_flow_completeness_proofs")
               if window_matches(r, start=start, end=end, balance_boundary=balance_boundary)
-              and r.get("status") == "completeness_proven" and r.get("evidence_refs")]
+              and r.get("status") == "completeness_proven" and has_evidence_refs(r)]
     if not proofs:
         missing.append("external_flow_completeness_unproven")
     if not proofs or any(r.get("external_security_transfers") not in ("none", "present") for r in proofs):
@@ -101,7 +101,7 @@ def _account_evaluation(facts, *, account, broker, currency, start, end, balance
     unique = {}
     for flow in flows:
         identity = flow.get("fact_id")
-        if not identity or not flow.get("evidence_refs") or flow.get("boundary_verified") is not True:
+        if not identity or not has_evidence_refs(flow) or flow.get("boundary_verified") is not True:
             missing.append("external_flow_boundary_unverified")
         if identity in unique and unique[identity] != flow:
             missing.append("external_flow_conflict")

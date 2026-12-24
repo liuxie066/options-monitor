@@ -119,3 +119,43 @@ def test_future_native_scope_does_not_enter_historical_risk(tmp_path):
     writer.upsert_trade_event(replace(future, currency="HKD", contract_key=ContractKey.from_values(
         **{**future.contract_key.to_dict(), "broker": "ibkr"})))
     assert report()["analysis"]["account_risk"] == original
+
+
+def test_assigned_conflict_gates_csp_lc_and_blank_capital_evidence_refs_fail_closed():
+    from domain.domain.performance.evaluation_trade_extremes import trade_extremes
+
+    def make_group(strategy):
+        return {
+            "account": "lx", "broker": "futu", "currency": "USD", "strategy": strategy,
+            "evaluation_object": "strategy_cycle" if strategy in {"csp", "cc"} else "option_trade",
+            "samples": [{"sample_id": "s1", "contracts": 1, "source_open_event_id": "o1",
+                         "opening_at_ms": 1000, "completed_at_ms": 2000, "net_pnl": "-100"}],
+            "pending_n": 0, "historical_unresolved_n": 0,
+        }
+
+    for strategy in ("csp", "csp_lc"):
+        blocked = trade_extremes([make_group(strategy)], [], account="lx", broker="futu",
+                                 currency="USD", assigned_conflict=True)["populations"][0]
+        for key in ("max_loss_amount", "max_loss_rate", "longest_losing_count", "longest_run_loss_amount"):
+            assert blocked[key]["status"] == "paused_missing_evidence"
+            assert "assigned_stock_projection_unverified" in blocked[key]["missing_reasons"]
+        clear = trade_extremes([make_group(strategy)], [], account="lx", broker="futu",
+                               currency="USD", assigned_conflict=False)["populations"][0]
+        assert clear["max_loss_amount"]["status"] == "observed" and clear["max_loss_amount"]["value"] == "100"
+
+    for strategy in ("cc", "cc_lp", "long_call", "long_put"):
+        unaffected = trade_extremes([make_group(strategy)], [], account="lx", broker="futu",
+                                    currency="USD", assigned_conflict=True)["populations"][0]
+        assert unaffected["max_loss_amount"]["status"] == "observed" and unaffected["max_loss_amount"]["value"] == "100"
+
+    base_proof = {"kind": "opening_occupied_capital", "account": "lx", "broker": "futu", "currency": "USD",
+                  "sample_id": "s1", "contracts": 1, "source_open_event_id": "o1", "opening_at_ms": 1000,
+                  "occupied_capital": "1000", "actual_verified": True}
+    for bad_refs in (["   "], ["ok", "  "], "actual-opening", [None], []):
+        failed = trade_extremes([make_group("csp")], [{**base_proof, "evidence_refs": bad_refs}],
+                                account="lx", broker="futu", currency="USD")["populations"][0]
+        assert failed["max_loss_rate"]["status"] == "paused_missing_evidence"
+        assert failed["max_loss_rate"]["missing_reasons"] == ["actual_opening_occupation_missing_or_conflicting"]
+    ok = trade_extremes([make_group("csp")], [{**base_proof, "evidence_refs": ["actual-opening"]}],
+                        account="lx", broker="futu", currency="USD")["populations"][0]
+    assert ok["max_loss_rate"]["status"] == "observed" and Decimal(ok["max_loss_rate"]["value"]) == Decimal("0.1")

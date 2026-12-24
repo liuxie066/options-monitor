@@ -686,3 +686,296 @@ def test_daily_recovery_and_extreme_losses_keep_open_drawdown_and_ties():
         clear = [{"twr": r, "evidence_refs": ["test"], "end_at_ms": (i + 1) * day} for i, r in enumerate(rates)]
         recovery = evaluate_daily_risk(clear, complete=True, start=0, end=len(rates) * day, calendar_timezone="UTC")[0]["recovery"]
         assert recovery["status"] == "observed"
+
+
+def test_cycle_branches_validates_target_and_breaks_cycles_fail_closed():
+    from domain.domain.performance.evaluation import metric
+    from domain.domain.performance.evaluation_quality import cycle_branches, cycle_quality
+
+    def lot(oid, *, strategy="csp", attribution="verified", terminals=(), contracts_open=0):
+        return {
+            "lot_id": oid, "open_event_id": oid, "account": "lx", "broker": "futu", "currency": "USD",
+            "strategy": strategy, "attribution": attribution, "option_type": "put", "position_side": "short",
+            "opened_at_ms": 1000, "contracts_opened": max(1, contracts_open + sum(t["contracts"] for t in terminals)),
+            "contracts_open": contracts_open, "remaining_option_pnl": metric(Decimal(0)),
+            "terminal_allocations": list(terminals),
+        }
+
+    def term(cid, pnl, *, contracts=1, closed_at=2000):
+        return {"allocation_id": cid, "event_id": cid, "kind": "close", "contracts": contracts,
+                "closed_at_ms": closed_at, "option_pnl": metric(Decimal(pnl))}
+
+    # Cross-strategy (both verified): neither side swallows the other; no extraneous missing reason.
+    cross = cycle_branches(
+        [lot("p1", strategy="csp", terminals=[term("x1", -500)]),
+         lot("p2", strategy="cc", terminals=[term("x2", 100)])],
+        [("x1", "p2", True)],
+    )
+    assert len(cross) == 2
+    by_open = {b["open_event_id"]: b for b in cross}
+    assert by_open["p1"]["cycle_option_pnl"]["missing_reasons"] == ["roll_branch_allocation_unverified"]
+    assert "roll_branch_allocation_unverified" in by_open["p2"]["cycle_option_pnl"]["missing_reasons"]
+
+    # Unverified successor and broken link both retain predecessor as pending.
+    for target_lots, target_id in (
+        ([lot("p1", terminals=[term("x1", -500)]), lot("p2", attribution="pending", terminals=[term("x2", 10)])], "p2"),
+        ([lot("p1", terminals=[term("x1", -500)])], "nonexistent"),
+    ):
+        branches = [b for b in cycle_branches(target_lots, [("x1", target_id, True)]) if b["attribution"] == "verified"]
+        assert len(branches) == 1 and branches[0]["open_event_id"] == "p1"
+        assert branches[0]["cycle_option_pnl"]["missing_reasons"] == ["roll_branch_allocation_unverified"]
+
+    # Self-loop (including open remainder), 2-node cycle, 3-node cycle, and cycle with downstream tail.
+    self_loop = cycle_branches([lot("a", terminals=[term("xa", -100)], contracts_open=1)], [("xa", "a", True)])
+    assert len(self_loop) == 2
+    assert all("roll_branch_allocation_unverified" in b["cycle_option_pnl"]["missing_reasons"] for b in self_loop)
+
+    two = cycle_branches(
+        [lot("a", terminals=[term("xa", 100)]), lot("b", terminals=[term("xb", -500)])],
+        [("xa", "b", True), ("xb", "a", True)],
+    )
+    assert len(two) == 2 and all(b["cycle_option_pnl"]["value"] is None for b in two)
+
+    three = cycle_branches(
+        [lot(k, terminals=[term("x" + k, -10)]) for k in ("a", "b", "c")],
+        [("xa", "b", True), ("xb", "c", True), ("xc", "a", True)],
+    )
+    assert len(three) == 3 and all(b["cycle_option_pnl"]["value"] is None for b in three)
+
+    tailed = cycle_branches(
+        [lot("a", terminals=[term("xa", 10)]),
+         lot("b", terminals=[term("xb1", -20), term("xb2", -30)]),
+         lot("c", terminals=[term("xc", 50)])],
+        [("xa", "b", True), ("xb1", "a", True), ("xb2", "c", True)],
+    )
+    assert {b["open_event_id"] for b in tailed} == {"a", "b", "c"}
+    assert all(b["cycle_option_pnl"]["value"] is None for b in tailed)
+
+    # Fan-out and fan-in conflicts are order-independent and never swallow predecessors.
+    fan_out_lots = [lot("p1", terminals=[term("x1", -500)]), lot("p2", terminals=[term("x2", 10)]),
+                    lot("p3", terminals=[term("x3", 20)])]
+    fo1 = cycle_branches(fan_out_lots, [("x1", "p2", True), ("x1", "p3", True)])
+    fo2 = cycle_branches(fan_out_lots, [("x1", "p3", True), ("x1", "p2", True)])
+    assert fo1 == fo2 and len(fo1) == 3 and all(b["cycle_option_pnl"]["value"] is None for b in fo1)
+
+    fan_in_lots = [lot("p1", terminals=[term("x1", -500)]), lot("p2", terminals=[term("x2", -100)]),
+                   lot("p3", terminals=[term("x3", 20)])]
+    fi1 = cycle_branches(fan_in_lots, [("x1", "p3", True), ("x2", "p3", True)])
+    fi2 = cycle_branches(fan_in_lots, [("x2", "p3", True), ("x1", "p3", True)])
+    assert fi1 == fi2 and len(fi1) == 3 and all(b["cycle_option_pnl"]["value"] is None for b in fi1)
+
+    # Multi-hop valid chain whose tail links to strategy="other" terminates at p2 as pending.
+    chain_lots = [lot("p1", terminals=[term("x1", 100)]), lot("p2", terminals=[term("x2", -500)]),
+                  lot("p3", strategy="other", attribution="excluded", terminals=[term("x3", 0)])]
+    chain_br = [b for b in cycle_branches(chain_lots, [("x1", "p2", True), ("x2", "p3", True)]) if b["attribution"] == "verified"]
+    assert len(chain_br) == 1 and chain_br[0]["open_event_id"] == "p2"
+    assert chain_br[0]["cycle_option_pnl"]["missing_reasons"] == ["roll_branch_allocation_unverified"]
+    assert cycle_quality(chain_lots, [], start=0, end=5000, branches=chain_br)[0]["pending_n"] == 1
+
+    # Direct-call defensive handling when terminal_allocations is None or open_event_id is omitted.
+    raw = {"lot_id": "raw", "strategy": "csp", "currency": "USD", "option_type": "put",
+           "position_side": "short", "assigned": False, "option_closed": True, "closed_at_ms": 2000,
+           "cycle_option_pnl": metric(Decimal(10))}
+    assert cycle_branches([raw], []) == [raw]
+
+
+def test_recovery_local_trough_tie_resets_on_new_low_and_preserves_real_ties():
+    from domain.domain.performance.evaluation_risk import evaluate_daily_risk
+
+    day = 86400000
+
+    def run(rates):
+        rows = [{"twr": r, "start_at_ms": i * day, "end_at_ms": (i + 1) * day, "evidence_refs": ["test"]}
+                for i, r in enumerate(rates)]
+        return evaluate_daily_risk(rows, complete=True, start=0, end=len(rates) * day, calendar_timezone="UTC")[0]["recovery"]
+
+    # Flat day mid-drawdown cleared by a strictly lower trough (closed and open).
+    closed = run(["-0.1", "0", "-0.1", "0.5"])
+    assert closed["status"] == "observed" and len(closed["value"]) == 1
+    assert closed["value"][0]["decline_days"] == 3 and closed["value"][0]["recovery_days"] == 1
+    assert closed["value"][0]["underwater_days"] == 4
+
+    still_open = run(["-0.1", "0", "-0.1"])
+    assert still_open["status"] == "observed" and len(still_open["value"]) == 1
+    assert still_open["value"][0]["recovered_at_ms"] is None and still_open["value"][0]["decline_days"] == 3
+
+    # Two independent equal-drawdown episodes with unique peaks and troughs are unambiguous.
+    two_eps = run(["-0.1", "0.2", "-0.1", "0.2"])
+    assert two_eps["status"] == "observed" and len(two_eps["value"]) == 2
+
+    # Recovery to exact peak followed by a strict new peak before dropping is unambiguous.
+    assert run(["-0.2", "0.25", "0.1", "-0.1", "0.2"])["status"] == "observed"
+
+    # Real ties remain fail-closed: adjacent flat bottom (closed/open), W double bottom,
+    # earlier episode flat bottom followed by clean episode, and peak ties.
+    for tied_rates in (
+        ["-0.1", "0", "0.3"],
+        ["-0.1", "0"],
+        ["-0.5", "0.6", "-0.375", "1.0"],
+        ["-0.1", "0", "0.3", "-0.1", "0.2"],
+        ["0", "-0.1", "0.2"],
+        ["-0.2", "0.25", "-0.1", "0.2"],
+    ):
+        result = run(tied_rates)
+        assert result["status"] == "paused_missing_evidence", tied_rates
+        assert result["missing_reasons"] == ["recovery_tie_convention_unconfirmed"], tied_rates
+
+
+def test_cycle_quality_status_machine_matches_branch_rates():
+    from domain.domain.performance.evaluation import metric
+    from domain.domain.performance.evaluation_quality import branch_rates, cycle_quality
+
+    def closed_lot(identity, pnl, *, closed_at=4000, assigned=False):
+        return {"lot_id": identity, "strategy": "csp", "currency": "USD", "option_type": "put",
+                "position_side": "short", "assigned": assigned, "option_closed": True,
+                "closed_at_ms": closed_at, "cycle_option_pnl": metric(Decimal(pnl))}
+
+    # Historical unresolved only: matches branch_rates (paused_missing_evidence, not not_applicable).
+    hist_only = cycle_quality([closed_lot("h", 10, closed_at=2000, assigned=True)], [], start=3000, end=5000)
+    assert branch_rates(hist_only)["completed_win_rate"]["status"] == "paused_missing_evidence"
+    for key in ("win_rate", "payoff_ratio", "expectancy"):
+        assert hist_only[0][key]["status"] == "paused_missing_evidence"
+        assert hist_only[0][key]["missing_reasons"] == ["complete_cycle_evidence_missing"]
+
+    # Missing-side payoff_ratio with pending or historical_unresolved is paused_missing_evidence.
+    for extra in (closed_lot("p", 10, closed_at=4000, assigned=True), closed_lot("h", 10, closed_at=2000, assigned=True)):
+        for single in (closed_lot("w", 10), closed_lot("l", -10)):
+            row = cycle_quality([single, extra], [], start=3000, end=5000)[0]
+            assert row["win_rate"]["status"] == "partial_warning"
+            assert row["expectancy"]["status"] == "partial_warning"
+            assert row["payoff_ratio"]["status"] == "paused_missing_evidence"
+            assert row["payoff_ratio"]["missing_reasons"] == ["complete_cycle_evidence_missing"]
+
+    # Complete population missing one side remains not_applicable for payoff_ratio.
+    for complete_lots in ([closed_lot("w", 10)], [closed_lot("l", -10)], [closed_lot("b", 0)]):
+        row = cycle_quality(complete_lots, [], start=3000, end=5000)[0]
+        assert row["win_rate"]["status"] == "observed"
+        assert row["payoff_ratio"]["status"] == "not_applicable"
+
+    # Both sides present with pending/historical_unresolved -> all three partial_warning.
+    both = cycle_quality([closed_lot("w", 20), closed_lot("l", -10), closed_lot("p", 5, assigned=True)],
+                         [], start=3000, end=5000)[0]
+    assert all(both[k]["status"] == "partial_warning" for k in ("win_rate", "payoff_ratio", "expectancy"))
+    assert Decimal(both["payoff_ratio"]["value"]) == Decimal(2)
+
+
+def test_wheel_coverage_states_and_invalid_shares_or_zero_quantities():
+    from domain.domain.performance.evaluation_wheel import project_evaluation_wheel
+
+    def act(identity, kind, opened, quantity, at, **extra):
+        return {"fact_id": identity, "kind": kind, "open_event_id": opened, "branch_id": "B1",
+                "quantity": str(quantity), "at_ms": at, "sequence": 0, "fraction": "1", **extra}
+
+    # 100% CC coverage -> CC_OPEN only; partial CC coverage -> STOCK_IDLE + CC_OPEN; 0% -> STOCK_IDLE.
+    base_stock = [act("p1", "put_open", "p1", 2, 1), act("a1", "put_assign", "p1", 2, 2, shares="200"),
+                  act("s1", "stock_receive", "p1", 200, 3, stock_lot_id="S1")]
+    assert project_evaluation_wheel(base_stock, at_ms=10)["rounds"][0]["branches"]["B1"]["states"] == ["STOCK_IDLE"]
+    partial = project_evaluation_wheel(
+        [*base_stock, act("c1", "call_open", "c1", 100, 4, source_round_open_event_id="p1")], at_ms=10)
+    assert partial["rounds"][0]["branches"]["B1"]["states"] == ["STOCK_IDLE", "CC_OPEN"]
+    full = project_evaluation_wheel(
+        [*base_stock, act("c1", "call_open", "c1", 200, 4, source_round_open_event_id="p1")], at_ms=10)
+    assert full["rounds"][0]["branches"]["B1"]["states"] == ["CC_OPEN"]
+    with_put = project_evaluation_wheel(
+        [*base_stock, act("c1", "call_open", "c1", 200, 4, source_round_open_event_id="p1"),
+         act("p2", "put_open", "p2", 1, 5)], at_ms=10)
+    assert with_put["rounds"][0]["branches"]["B1"]["states"] == ["PUT_OPEN", "CC_OPEN"]
+
+    # put_assign rejects negative or zero shares before mutating put_contracts.
+    for bad_shares in ("-100", "0"):
+        bad = project_evaluation_wheel(
+            [act("p1", "put_open", "p1", 1, 1), act("a1", "put_assign", "p1", 1, 2, shares=bad_shares)], at_ms=10)
+        assert "wheel_quantity_invalid" in bad["coverage"]["missing_reasons"]
+        branch = bad["rounds"][0]["branches"]["B1"]
+        assert branch["put_contracts"] == "1" and branch["pending_receive"] == "0"
+
+    # Zero-quantity non-opening actions are all rejected without mutating round flags.
+    for kind, prefix, extra in (
+        ("put_close", [act("p1", "put_open", "p1", 1, 1)], {}),
+        ("put_assign", [act("p1", "put_open", "p1", 1, 1)], {"shares": "100"}),
+        ("stock_receive", [act("p1", "put_open", "p1", 1, 1)], {"stock_lot_id": "S1"}),
+        ("call_close", [*base_stock, act("c1", "call_open", "c1", 100, 4, source_round_open_event_id="p1")], {}),
+        ("call_assign", [*base_stock, act("c1", "call_open", "c1", 100, 4, source_round_open_event_id="p1")], {}),
+        ("stock_deliver", [*base_stock, act("c1", "call_open", "c1", 100, 4, source_round_open_event_id="p1"),
+                           act("ca", "call_assign", "c1", 100, 5)], {"stock_lot_id": "S1"}),
+        ("stock_sale", base_stock, {"stock_lot_id": "S1"}),
+    ):
+        opened = "c1" if kind in {"call_close", "call_assign"} else "p1"
+        res = project_evaluation_wheel([*prefix, act("zero", kind, opened, 0, 9, **extra)], at_ms=10)
+        assert "wheel_quantity_invalid" in res["coverage"]["missing_reasons"], kind
+        if kind == "stock_receive":
+            assert res["rounds"][0]["ever_stock"] is False and res["rounds"][0]["closed"] is False
+        if kind in {"stock_deliver", "stock_sale"}:
+            assert res["rounds"][0]["exit_kind"] is None and res["rounds"][0]["partial_release"] is False
+
+
+def test_inception_window_conflict_and_domain_evidence_refs_reject_blank_entries():
+    from types import SimpleNamespace
+    from domain.domain.performance.evaluation_risk import evaluate_daily_risk
+    from domain.domain.performance.evaluation_rolls import verified_roll_link
+    from domain.domain.performance.evaluation_window import evaluation_calendar_window, inception_window
+
+    base_period = evaluation_calendar_window(
+        "inception", normalize_performance_period(PeriodRequest(period="ytd", as_of_date="2026-09-30")))
+    valid_binding = {"account": "lx", "broker": "futu", "currency": "USD", "strategy_inception_at_ms": 2000,
+                     "strategy_history_complete_verified": True, "strategy_inception_evidence_refs": ["proof"]}
+
+    # Identical duplicate is idempotent; multi-currency same account takes earliest; unrelated conflict ignored.
+    assert inception_window(base_period, {"physical_account_bindings": [valid_binding, dict(valid_binding)]},
+                            ["lx"], "futu").effective_start_at_ms == 2000
+    hkd_binding = {**valid_binding, "currency": "HKD", "strategy_inception_at_ms": 1500}
+    other_a = {**valid_binding, "account": "sy", "strategy_inception_at_ms": 1000}
+    other_b = {**valid_binding, "account": "sy", "strategy_inception_at_ms": 2500}
+    assert inception_window(base_period, {"physical_account_bindings": [valid_binding, hkd_binding, other_a, other_b]},
+                            ["lx"], "futu").effective_start_at_ms == 1500
+
+    # Conflicting bindings, blank/non-list refs, missing identity, non-list/non-dict bindings all fail closed.
+    bad_inception_cases = [
+        {"physical_account_bindings": [valid_binding, {**valid_binding, "strategy_inception_at_ms": 3000}]},
+        {"physical_account_bindings": [valid_binding, {**valid_binding, "physical_account_ref": "other"}]},
+        {"physical_account_bindings": [{**valid_binding, "strategy_inception_evidence_refs": ["   "]}]},
+        {"physical_account_bindings": [{**valid_binding, "strategy_inception_evidence_refs": ["ok", " "]}]},
+        {"physical_account_bindings": [{**valid_binding, "strategy_inception_evidence_refs": "proof"}]},
+        {"physical_account_bindings": [{**valid_binding, "strategy_inception_evidence_refs": [None]}]},
+        {"physical_account_bindings": [{**valid_binding, "currency": "   "}]},
+        {"physical_account_bindings": [{**valid_binding, "_binding_conflict": True}]},
+        {"physical_account_bindings": "not-a-list"},
+        {"physical_account_bindings": [valid_binding, "not-a-dict"]},
+    ]
+    for facts in bad_inception_cases:
+        with pytest.raises(ValueError, match="strategy_inception_unverified"):
+            inception_window(base_period, facts, ["lx"], "futu")
+
+    # account_evaluation rejects blank / non-list evidence_refs on equity, completeness proof, and external flow.
+    for bad_refs in (["   "], ["ok", "  "], "synthetic"):
+        for section in ("account_equity_observations", "cash_flow_completeness_proofs", "external_cash_flows"):
+            facts = account_facts()
+            facts[section][0]["evidence_refs"] = bad_refs
+            assert calculate(facts)["net_pnl"]["status"] == "paused_missing_evidence", (section, bad_refs)
+
+    # evaluate_daily_risk rejects blank / non-list evidence_refs and rf_evidence_refs.
+    day = 86400000
+    for bad_refs in (["   "], ["ok", " "], "daily"):
+        rows = [{"twr": "0.01" if n % 2 == 0 else "-0.005", "evidence_refs": bad_refs,
+                 "risk_free_daily_return": "0", "rf_evidence_refs": ["rf"],
+                 "start_at_ms": n * day, "end_at_ms": (n + 1) * day} for n in range(60)]
+        risk, ratio = evaluate_daily_risk(rows, complete=True, start=0, end=60 * day, calendar_timezone="UTC")
+        assert risk["max_drawdown"]["status"] == "paused_missing_evidence"
+        assert "daily_twr_missing" in risk["max_drawdown"]["missing_reasons"]
+        assert ratio["status"] == "paused_missing_evidence"
+
+        rf_rows = [{"twr": "0.01" if n % 2 == 0 else "-0.005", "evidence_refs": ["daily"],
+                    "risk_free_daily_return": "0", "rf_evidence_refs": bad_refs,
+                    "start_at_ms": n * day, "end_at_ms": (n + 1) * day} for n in range(60)]
+        risk2, ratio2 = evaluate_daily_risk(rf_rows, complete=True, start=0, end=60 * day, calendar_timezone="UTC")
+        assert risk2["max_drawdown"]["status"] == "observed"
+        assert ratio2["status"] == "paused_missing_evidence"
+        assert "daily_risk_free_rate_missing" in ratio2["missing_reasons"]
+
+    # verified_roll_link rejects blank / non-list evidence_refs.
+    ck = SimpleNamespace(account="lx", broker="futu", underlying_symbol="NVDA", option_type="put")
+    c_ev = SimpleNamespace(asset_type="option", event_type="close", position_side="short", contract_key=ck, currency="USD", event_time_ms=1000)
+    o_ev = SimpleNamespace(asset_type="option", event_type="open", position_side="short", contract_key=ck, currency="USD", event_time_ms=1000)
+    for bad_refs in (["   "], ["ok", " "], "roll", [None], []):
+        assert verified_roll_link(c_ev, o_ev, {"evidence_refs": bad_refs}) is False
+    assert verified_roll_link(c_ev, o_ev, {"evidence_refs": ["roll"]}) is True
