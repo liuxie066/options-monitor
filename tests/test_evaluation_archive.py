@@ -786,3 +786,61 @@ def test_malformed_observed_at_in_one_run_does_not_abort_valid_runs(tmp_path, mo
     assert result["quality"]["archive"]["rejected"]["archive_receipt_unverified"] == 1
     assert result["period"]["valuation_end_at_ms"] == TICK
     assert val(behavior(result), "known_subtotal") == 154
+
+
+@pytest.mark.parametrize("bad_kind", ["malformed_stock", "revision_conflict"])
+def test_archived_option_marks_blocked_by_overlapping_invalid_or_disputed_stock_book(
+    tmp_path, monkeypatch, bad_kind,
+):
+    from src.application.futu_position_book import evidence_digest
+    from src.application.ledger.repository import SQLiteOptionPositionsRepository
+
+    runtime(tmp_path, monkeypatch)
+    writer = SQLiteOptionPositionsRepository(tmp_path / "output_shared/state/option_positions.sqlite3")
+    writer.upsert_trade_event(option("open-1", "open", 4, price="5"))
+    archive(tmp_path, "opt-book", at=TICK, raw_rows=[contract(1)])
+    exact = EvaluationWindow("observation", START, TICK)
+    baseline = report(writer, None, accounts=("lx",), account="lx", period=exact)
+    assert baseline["period"]["valuation_end_at_ms"] == TICK
+    assert val(behavior(baseline), "net_pnl") == 400
+
+    base_obs = {
+        "account": "lx",
+        "broker": "futu",
+        "currency": "USD",
+        "kind": "stock",
+        "snapshot_id": "overlap-stock",
+        "revision": 1,
+        "physical_account_ref": evidence_digest(["futu", "REAL", EXTERNAL]),
+        "environment": "REAL",
+        "source": "broker_book",
+        "complete": True,
+        "evidence_refs": ["obs:overlap"],
+        "observed_at_ms": TICK,
+        "balance_boundary": "after_events",
+        "positions": [
+            {"symbol": "SYNTH", "currency": "USD", "position_side": "long", "total_shares": "100", "price": "95"},
+        ],
+    }
+    if bad_kind == "malformed_stock":
+        extra = [{
+            **base_obs,
+            "positions": [
+                {"symbol": "SYNTH", "currency": "USD", "position_side": "long", "total_shares": "bad-qty", "price": "95"},
+            ],
+        }]
+    else:
+        extra = [
+            base_obs,
+            {
+                **base_obs,
+                "positions": [
+                    {"symbol": "SYNTH", "currency": "USD", "position_side": "long", "total_shares": "100", "price": "99"},
+                ],
+            },
+        ]
+    facts = {"schema_version": "performance_evaluation_evidence.v1", "custody_observations": extra}
+    blocked = report(writer, facts, accounts=("lx",), account="lx", period=exact)
+    assert blocked["period"]["valuation_end_at_ms"] == TICK
+    assert behavior(blocked)["net_pnl"]["value"] is None
+    assert "book_mark_at_cutoff_missing" in behavior(blocked)["net_pnl"]["missing_reasons"]

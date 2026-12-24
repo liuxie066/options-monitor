@@ -128,6 +128,25 @@ def branch_orders(events, physical_refs, allocations):
     return orders, physical, disputed
 
 
+def option_execution_conflict(event, physical_refs, opening_physicals=()):
+    """Return the conflict reason if the option event itself violates REAL or physical account scope."""
+    raw = event.raw_payload
+    try:
+        owner = event_physical_ref(event, raw.get("execution_input"), include_receipt=False)
+    except ExecutionEnvironmentConflict:
+        return "execution_environment_conflict"
+    except (ValueError, TypeError):
+        return "execution_physical_account_conflict"
+    if owner:
+        key = event.contract_key
+        scope = key.account, key.broker, event.currency
+        if scope in physical_refs and owner != physical_refs[scope]:
+            return "execution_physical_account_conflict"
+        if any(opening and owner != opening for opening in opening_physicals):
+            return "execution_physical_account_conflict"
+    return None
+
+
 def bind_branch_orders(branches, evidence):
     orders, physical, disputed = evidence
     for branch in branches:

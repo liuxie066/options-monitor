@@ -114,6 +114,9 @@ def _evidence(custody, pool, limit, native):
             continue
         end = row.get("valid_until_ms")
         continuous = row.get("continuous_verified") is True and type(end) is int and end > at
+        if symbol is not None and row.get("_positions_malformed"):
+            yield at, min(limit, end if continuous else at + 1), None, continuous
+            continue
         item = row if symbol is None else row["by_symbol"].get(symbol)
         if symbol is not None and symbol not in row["by_symbol"]:
             continue  # A missing symbol is not an observation of zero shares.

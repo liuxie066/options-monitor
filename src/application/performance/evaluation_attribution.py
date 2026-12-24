@@ -270,19 +270,51 @@ def _require_complete_pairs(option_lots, pairs, invalid_deliveries, deferred):
 
 
 def _conflicts(snapshot, end, trade_rows):
-    rows = []
-    for record in snapshot.get("wheel_events", []):
+    raw_events = snapshot.get("wheel_events", [])
+    if not isinstance(raw_events, (list, tuple)):
+        return set(), {}, {None}
+    rows, corrupted_accounts = [], set()
+    for record in raw_events:
+        if not isinstance(record, dict):
+            corrupted_accounts.add(None)
+            continue
+        raw_account = record.get("account")
+        account = raw_account.strip().lower() if isinstance(raw_account, str) and raw_account.strip() else None
         row = dict(record)
         try:
-            row["stock_lot_id"] = row.pop("lot_id")
-            row["payload"] = json.loads(row.pop("payload_json"))
+            lot_id = row.pop("lot_id")
+            if lot_id is not None and not isinstance(lot_id, str):
+                raise ValueError("invalid wheel event lot_id")
+            branch_raw = row.get("wheel_branch_id")
+            if branch_raw is not None and not isinstance(branch_raw, str):
+                raise ValueError("invalid wheel event wheel_branch_id")
+            payload_raw = row.pop("payload_json")
+            if not isinstance(payload_raw, str):
+                raise ValueError("invalid wheel event payload_json")
+            payload = json.loads(payload_raw)
+            if not isinstance(payload, dict):
+                raise ValueError("invalid wheel event payload")
+            row["stock_lot_id"] = lot_id
+            row["payload"] = payload
         except (KeyError, ValueError, TypeError):
+            corrupted_accounts.add(account)
+            continue
+        if account is None:
+            corrupted_accounts.add(None)
+            continue
+        branch = (branch_raw or lot_id or "").strip()
+        if not branch:
+            corrupted_accounts.add(account)
             continue
         rows.append(row)
     statuses = {}
     _, errors = effective_wheel_events(rows, as_of_ms=end, trade_events=trade_rows,
         known_trade_event_ids={r["event_id"] for r in trade_rows}, conflict_statuses=statuses)
-    return {key for row in statuses.values() if not row["resolved"] for key in row["execution_keys"]}, errors
+    for (acc, _), codes in errors.items():
+        if {"invalid_wheel_event", "wheel_event_id_conflict"} & codes:
+            corrupted_accounts.add(acc or None)
+    return ({key for row in statuses.values() if not row["resolved"] for key in row["execution_keys"]},
+            errors, corrupted_accounts)
 
 
 def _ownership(opened, original, payload, ordinary, groups, claims, blocked):
@@ -406,7 +438,7 @@ def attribute_lots(snapshot, facts, *, projected, period, db_path, physical_refs
     decisions = [r for r in facts.get("strategy_attribution_links", []) if r.get("kind") != "user_history"]
     claims, versions = decision_claims(db_path, decisions, opens, executions)
     end = period.effective_end_exclusive_at_ms - (getattr(period, "balance_boundary", "before_events") != "after_events")
-    conflicts, branch_errors = _conflicts(snapshot, end, trade_rows)
+    conflicts, branch_errors, corrupted_accounts = _conflicts(snapshot, end, trade_rows)
     results = {}
     for identity, opened in opens.items():
         lot = lot_ids[identity]
@@ -415,6 +447,7 @@ def attribute_lots(snapshot, facts, *, projected, period, db_path, physical_refs
         physical = opened.contract_key.account, opened.contract_key.broker
         branch = payload.get("source_wheel_branch_id")
         blocked = (physical in invalid or key in conflicts or (key and len(aliases[key]) > 1)
+                   or physical[0] in corrupted_accounts or None in corrupted_accounts
                    or (branch and (physical[0], branch) in branch_errors))
         results[identity] = _ownership(opened, original[identity], payload, lot in ordinary,
                                        groups[identity], claims[identity], blocked)

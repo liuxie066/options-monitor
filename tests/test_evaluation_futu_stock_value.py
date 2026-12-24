@@ -461,3 +461,32 @@ def test_active_monitor_switch_uses_only_the_increment_even_with_a_recurring_fra
     summary, = (r for r in details(result, "allocation") if r["currency"] == "USD")
     assert Decimal(summary["net_flow"]) == Decimal("2700.01")
     assert Decimal(summary["excluded_active_pnl"]) == Decimal(summary["strategy_pnl"]) == 0
+
+
+def test_incomplete_allocation_book_does_not_bypass_portion_via_matching_supplemental_unit_price(tmp_path, monkeypatch):
+    from src.application.performance.evaluation_custody import CustodyValuation, StockBookMark
+    from src.application.performance.evaluation_inventory import assigned_stock_period_sources
+    from src.application.ledger.read_only_evidence import open_performance_query_repo
+
+    runtime(tmp_path, monkeypatch)
+    writer = assigned(tmp_path, count=1)
+    period = EvaluationWindow("observation", START - 1, TICK)
+    snap = open_performance_query_repo(writer.db_path).read_evaluation_inputs(accounts=("lx",), broker="futu")
+    mark = StockBookMark(Decimal("100"), Decimal("94"), Decimal("9400.02"))
+    assert mark.needs_allocation and mark.unit_price == Decimal("94.0002")
+    facts = {
+        "schema_version": "performance_evaluation_evidence.v1",
+        "supplemental_valuation_marks": [price(StockInstrumentKey("SYNTH", "USD"), TICK, "94.0002", period=period)],
+    }
+    monkeypatch.setattr(
+        "src.application.performance.evaluation_inventory.endpoint_prices",
+        lambda *_a, at, **_kw: {
+            (("lx", "富途", "USD"), "SYNTH"): CustodyValuation(
+                mark=None, candidates=(mark,), complete=False, conflict=False,
+            )
+        } if at == TICK else {},
+    )
+    inv = assigned_stock_period_sources(snap, facts, period=period, accounts=("lx",), broker="富途")
+    lot, = inv["lots"]
+    assert lot["closing_signed_value"]["value"] is None
+    assert "book_mark_at_cutoff_missing" in lot["closing_signed_value"]["missing_reasons"]

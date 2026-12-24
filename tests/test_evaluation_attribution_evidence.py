@@ -498,8 +498,11 @@ def test_exercise_requires_the_pair_before_delivery_and_the_bound_owner(
         "instrument_key": StockInstrumentKey("NVDA", "USD").instrument_key}]}
     result = report(writer, facts, period=PAIR_WINDOW, accounts=("lx",))
     home, = result["homepage"]
-    assert val(home["behavior"], "known_subtotal") == 400
-    assert val(home["earnings"], "verified_subtotal") == 400 and bool(home["by_group"]) == verified
+    receipt_valid = receipt_account == "1001" and execution_env in (None, "REAL")
+    expected_subtotal = 400 if receipt_valid else -100
+    assert val(home["behavior"], "known_subtotal") == expected_subtotal
+    assert val(home["earnings"], "verified_subtotal") == expected_subtotal and bool(home["by_group"]) == verified
     rows = result["accounting"]["contributions"]
+    assert bool(rows["assigned_stock"]["lots"]) == receipt_valid
     assert {r["intent"]["attribution"] for r in [*rows["option_lots"], *rows["assigned_stock"]["lots"]]} == {
         "verified" if verified else "pending"}

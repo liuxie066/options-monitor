@@ -21,9 +21,16 @@ def evaluation_snapshot(snapshot, period, accounts, broker):
     identities = {r["event_id"] for r in candidates if inside(r.get("event_time_ms"))}
     # The canonical ledger restates voided facts, including late voids.
     trades = [r for r in candidates if r.get("event_id") in identities or valid_void_target_event_id(r) in identities]
+    raw_wheel = snapshot.get("wheel_events", [])
+    wheel_events = (
+        [r for r in raw_wheel if not isinstance(r, dict)
+         or not isinstance(r.get("account"), str) or not r["account"].strip()
+         or (selected(r) and inside(r.get("occurred_at_ms")))]
+        if isinstance(raw_wheel, (list, tuple)) else raw_wheel
+    )
     return {**snapshot, "trade_events": trades,
             "assigned_stock_events": [r for r in snapshot["assigned_stock_events"] if selected(r)],
-            "wheel_events": [r for r in snapshot.get("wheel_events", []) if selected(r) and inside(r.get("occurred_at_ms"))],
+            "wheel_events": wheel_events,
             "strategy_group_identities": [r for r in snapshot.get("strategy_group_identities", []) if selected(r) and inside(r.get("created_at_ms"))]}
 
 

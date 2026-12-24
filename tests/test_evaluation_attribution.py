@@ -170,3 +170,85 @@ def test_decision_chain_needs_a_real_source_reference(tmp_path, refs):
     home, = query(writer, facts)["homepage"]
     assert val(home["earnings"], "net_pnl") == 30
     assert not home["behavior"]["documented_contracts"]
+
+
+@pytest.mark.parametrize("bad_events,blocks_other", [
+    ([{"account": "lx", "lot_id": "B1", "payload_json": "{not-json", "occurred_at_ms": AT}], False),
+    ([{"account": "lx", "lot_id": "B1", "payload_json": "[]", "occurred_at_ms": AT}], False),
+    ([{"account": "lx", "lot_id": "B1", "payload_json": None, "occurred_at_ms": AT}], False),
+    ([{"account": "lx", "payload_json": "{}", "occurred_at_ms": AT}], False),
+    ([{"account": "lx", "lot_id": 123, "payload_json": "{}", "occurred_at_ms": AT}], False),
+    ([{"account": "lx", "lot_id": None, "wheel_branch_id": "", "payload_json": "{}", "occurred_at_ms": AT}], False),
+    ([{"account": 123, "lot_id": "B1", "payload_json": "{not-json", "occurred_at_ms": AT}], True),
+    ([{"account": "", "lot_id": "B1", "payload_json": "{}", "occurred_at_ms": AT}], True),
+    (["not-a-dict"], True),
+    ({}, True),
+    (None, True),
+    ("", True),
+])
+def test_corrupted_wheel_events_fail_closed_with_account_isolation(tmp_path, monkeypatch, bad_events, blocks_other):
+    from src.application.ledger.read_only_evidence import open_performance_query_repo
+    from test_evaluation_phase1 import DAY, END, START
+
+    writer = SQLiteOptionPositionsRepository(tmp_path / "wheel_corrupt.sqlite3")
+    for acct in ("lx", "sy"):
+        writer.upsert_trade_event(option(f"p-{acct}", "open", 1, account=acct, price="2", strategy="csp"))
+        writer.upsert_trade_event(option(f"x-{acct}", "close", 5, account=acct, target=f"p-{acct}", price="1"))
+    repo = open_performance_query_repo(writer.db_path)
+    frozen = repo.read_evaluation_inputs(accounts=("lx", "sy"), broker="futu")
+    if isinstance(bad_events, list):
+        bad_events = [
+            {**row, "occurred_at_ms": START + DAY} if isinstance(row, dict) else row
+            for row in bad_events
+        ]
+    frozen["wheel_events"] = bad_events
+    monkeypatch.setattr(type(repo), "read_evaluation_inputs", lambda self, **kw: frozen)
+    result = report(writer, accounts=("lx", "sy"), eval_view="trade")
+    by_acct = {row["account"]: row["intent"] for row in result["detail"]["rows"]}
+    assert by_acct["lx"]["attribution"] == "pending"
+    assert "strategy_attribution_conflict" in by_acct["lx"]["attribution_reasons"]
+    if blocks_other:
+        assert by_acct["sy"]["attribution"] == "pending"
+        assert "strategy_attribution_conflict" in by_acct["sy"]["attribution_reasons"]
+    else:
+        assert by_acct["sy"]["attribution"] == "verified"
+
+
+def test_wheel_event_id_conflict_blocks_ordinary_lot_and_valid_v2_null_lot_id_passes(tmp_path, monkeypatch):
+    from domain.domain.wheel.events import build_wheel_event
+    from src.application.ledger.read_only_evidence import open_performance_query_repo
+    from test_evaluation_phase1 import DAY, START
+
+    writer = SQLiteOptionPositionsRepository(tmp_path / "wheel_v2.sqlite3")
+    writer.upsert_trade_event(option("p", "open", 1, price="2", strategy="csp"))
+    writer.upsert_trade_event(option("x", "close", 5, target="p", price="1"))
+    valid_v2 = build_wheel_event(
+        event_id="we-1", account="lx", wheel_branch_id="B1", lot_id=None,
+        event_type="wheel_branch_created", occurred_at_ms=START + DAY, recorded_at_ms=START + DAY,
+        payload={"symbol": "SYNTH", "direction": "put", "origin": "put_open", "policy_version": "v1"},
+    )
+    row_v2 = {**valid_v2, "lot_id": valid_v2["stock_lot_id"], "payload_json": json.dumps(valid_v2["payload"])}
+    row_v2.pop("stock_lot_id")
+    row_v2.pop("payload")
+
+    repo = open_performance_query_repo(writer.db_path)
+    frozen = repo.read_evaluation_inputs(accounts=("lx",), broker="futu")
+    frozen["wheel_events"] = [row_v2]
+    monkeypatch.setattr(type(repo), "read_evaluation_inputs", lambda self, **kw: frozen)
+    ok = report(writer, accounts=("lx",), eval_view="trade")
+    assert ok["detail"]["rows"][0]["intent"]["attribution"] == "verified"
+
+    # Conflicting event_id with different payload_hash triggers wheel_event_id_conflict -> blocks ordinary lot.
+    dup_v2 = build_wheel_event(
+        event_id="we-1", account="lx", wheel_branch_id="B1", lot_id=None,
+        event_type="wheel_branch_created", occurred_at_ms=START + DAY, recorded_at_ms=START + DAY + 1,
+        payload={"symbol": "OTHER", "direction": "put", "origin": "put_open", "policy_version": "v1"},
+    )
+    row_dup = {**dup_v2, "lot_id": dup_v2["stock_lot_id"], "payload_json": json.dumps(dup_v2["payload"])}
+    row_dup.pop("stock_lot_id")
+    row_dup.pop("payload")
+    frozen["wheel_events"] = [row_v2, row_dup]
+    blocked = report(writer, accounts=("lx",), eval_view="trade")
+    intent = blocked["detail"]["rows"][0]["intent"]
+    assert intent["attribution"] == "pending"
+    assert "strategy_attribution_conflict" in intent["attribution_reasons"]

@@ -370,9 +370,12 @@ def test_stock_source_must_cover_exactly_its_effective_children(tmp_path, case):
         writer.upsert_trade_event(replace(event, raw_payload=payload))
     if case == "revoked":
         writer.upsert_trade_event(void(event))
-    facts = {"schema_version": "performance_evaluation_evidence.v1", "physical_account_bindings": [BOOK],
-             "custody_observations": [snapshot(positions=[position(2 * size + 50, 96)]),
-                 snapshot(kind="cash", snapshot_id="first", observed_at_ms=START + DAY,
+    from src.application.futu_position_book import evidence_digest
+
+    bound = {**BOOK, "physical_account_ref": evidence_digest(["futu", "REAL", "fixture"])}
+    facts = {"schema_version": "performance_evaluation_evidence.v1", "physical_account_bindings": [bound],
+             "custody_observations": [snapshot(**bound, positions=[position(2 * size + 50, 96)]),
+                 snapshot(**bound, kind="cash", snapshot_id="first", observed_at_ms=START + DAY,
                           balance_boundary="after_events", resource_verified=True, free_excludes_reserved=True, free_cash="15000")],
              "settlement_confirmations": [{**SCOPE, "kind": "contract_terms", "source_trade_event_id": name,
                                            "delivery_shares_per_contract": size} for name in lots],
@@ -385,7 +388,7 @@ def test_stock_source_must_cover_exactly_its_effective_children(tmp_path, case):
     behavior, earnings = home["behavior"], home["earnings"]
     assert behavior["unverified_execution_lots"] == 0
     writer.upsert_trade_event(option("later", "open", 5, price="1", symbol="OTHER"))
-    facts["custody_observations"].append(snapshot(kind="cash", snapshot_id="later", observed_at_ms=START + 5 * DAY,
+    facts["custody_observations"].append(snapshot(**bound, kind="cash", snapshot_id="later", observed_at_ms=START + 5 * DAY,
         balance_boundary="after_events", resource_verified=True, free_excludes_reserved=True, free_cash="9500"))
     later, = report(writer, facts, eval_view="collateral", eval_symbol="OTHER")["detail"]["rows"]
     if case in {"valid", "adjusted", "legacy", "legacy_fee"}:
@@ -482,3 +485,128 @@ def test_effective_fifo_targets_without_broker_keys_require_all_allocations(tmp_
     assert view["unverified_execution_lots"] == 1 and view["net_pnl"]["value"] is None
     assert val(view, "known_subtotal") == 50
     assert "execution_allocation_unverified" in result["detail"]["rows"][0]["reasons"]
+
+
+@pytest.mark.parametrize("flag", ["withdrawn", "revoked"])
+def test_custody_withdrawn_or_revoked_acts_as_tombstone_and_blocks_same_revision_conflict(tmp_path, flag):
+    writer, facts = two_batches(tmp_path)
+    facts["custody_observations"] = [snapshot(positions=[position(250, 96)], **{flag: True})]
+    assert val(report(writer, facts)["homepage"][0]["behavior"], "known_subtotal") == 400
+
+    # Higher-revision withdrawal/revocation shields earlier revision.
+    facts["custody_observations"] = [
+        snapshot(revision=1, positions=[position(250, 96)]),
+        snapshot(revision=2, positions=[position(250, 96)], **{flag: True}),
+    ]
+    assert val(report(writer, facts)["homepage"][0]["behavior"], "known_subtotal") == 400
+
+    # Higher-revision minimal tombstone (omitting optional fields) shields earlier revision.
+    minimal = {"account": "lx", "broker": "futu", "currency": "USD", "kind": "stock",
+               "snapshot_id": "custody", "revision": 2, flag: True}
+    facts["custody_observations"] = [snapshot(revision=1, positions=[position(250, 96)]), minimal]
+    assert val(report(writer, facts)["homepage"][0]["behavior"], "known_subtotal") == 400
+
+    # Same-revision valid + full or minimal withdrawal marks instant disputed and blocks sibling snapshot.
+    for tombstone in (snapshot(revision=2, positions=[position(250, 96)], **{flag: True}), minimal):
+        rows = [snapshot(revision=2, positions=[position(250, 96)]), tombstone,
+                snapshot(snapshot_id="sibling", positions=[position(250, 96)])]
+        for _ in range(2):
+            facts["custody_observations"] = list(rows)
+            assert val(report(writer, facts)["homepage"][0]["behavior"], "known_subtotal") == 400
+            rows.reverse()
+
+    # Sub-item withdrawal/revocation invalidates the stock book.
+    facts["custody_observations"] = [snapshot(positions=[{**position(250, 96), flag: True}])]
+    assert val(report(writer, facts)["homepage"][0]["behavior"], "known_subtotal") == 400
+
+    # Positive: rev=1 withdrawn superseded by rev=2 valid is accepted.
+    facts["custody_observations"] = [
+        snapshot(revision=1, positions=[position(250, 96)], **{flag: True}),
+        snapshot(revision=2, positions=[position(250, 96)]),
+    ]
+    assert val(report(writer, facts)["homepage"][0]["behavior"], "known_subtotal") == 600
+
+
+@pytest.mark.parametrize("extra_case", [
+    "second_price", "no_price", "rev_conflict", "malformed_empty", "malformed_dup", "same_supp_with_malformed",
+])
+def test_stock_valuation_conflict_stays_monotonic_under_additional_custody_books(tmp_path, extra_case):
+    writer, facts = two_batches(tmp_path)
+    supp_price = "97" if extra_case == "same_supp_with_malformed" else "96"
+    facts["supplemental_valuation_marks"] = [{
+        **SCOPE, "fact_id": "supp-end", "effective_at_ms": END,
+        "instrument_key": StockInstrumentKey("SYNTH", "USD").instrument_key,
+        "price_basis": "broker_book", "price": supp_price,
+    }]
+    c1 = snapshot(snapshot_id="c1", positions=[position(250, 97)])
+    if extra_case == "second_price":
+        rows = [c1, snapshot(snapshot_id="c2", positions=[position(250, 98)])]
+    elif extra_case == "no_price":
+        rows = [c1, snapshot(snapshot_id="c2", positions=[{"symbol": "SYNTH", "position_side": "long", "total_shares": 250}])]
+    elif extra_case == "rev_conflict":
+        rows = [c1, snapshot(snapshot_id="c2", positions=[position(250, 97)]),
+                snapshot(snapshot_id="c2", positions=[position(250, 98)])]
+    elif extra_case == "malformed_empty":
+        rows = [snapshot(snapshot_id="c1", positions=[position(250, 97), {}])]
+    elif extra_case == "malformed_dup":
+        rows = [snapshot(snapshot_id="c1", positions=[position(250, 97), position(250, 98)])]
+    else:
+        rows = [c1, snapshot(snapshot_id="c2", positions=[position(250, 98), {}])]
+    for _ in range(2):
+        facts["custody_observations"] = list(rows)
+        view = report(writer, facts)["homepage"][0]["behavior"]
+        assert val(view, "known_subtotal") == 400
+        assert view["gap_counts"]["valuation_fact_conflict"] == 2
+        rows.reverse()
+
+    # Positive: pure valid holdings-only book without price still allows independent supplemental mark.
+    facts["custody_observations"] = [snapshot(snapshot_id="only-holdings",
+                                              positions=[{"symbol": "SYNTH", "position_side": "long", "total_shares": 250}])]
+    assert val(report(writer, facts)["homepage"][0]["behavior"], "known_subtotal") == (
+        800 if supp_price == "97" else 600)
+
+
+def test_two_conflicting_custody_prices_report_conflict_with_matching_or_absent_supplemental(tmp_path):
+    writer, facts = two_batches(tmp_path)
+    facts["custody_observations"] = [
+        snapshot(snapshot_id="c1", positions=[position(250, 97)]),
+        snapshot(snapshot_id="c2", positions=[position(250, 98)]),
+    ]
+    no_supp = report(writer, facts)["homepage"][0]["behavior"]
+    assert val(no_supp, "known_subtotal") == 400 and no_supp["gap_counts"]["valuation_fact_conflict"] == 2
+    facts["supplemental_valuation_marks"] = [{
+        **SCOPE, "fact_id": "supp-97", "effective_at_ms": END,
+        "instrument_key": StockInstrumentKey("SYNTH", "USD").instrument_key,
+        "price_basis": "broker_book", "price": "97",
+    }]
+    with_supp = report(writer, facts)["homepage"][0]["behavior"]
+    assert val(with_supp, "known_subtotal") == 400 and with_supp["gap_counts"]["valuation_fact_conflict"] == 2
+    # Custody(97) + custody(no-price) without supplemental remains unpriced.
+    facts.pop("supplemental_valuation_marks")
+    facts["custody_observations"][1] = snapshot(
+        snapshot_id="c2", positions=[{"symbol": "SYNTH", "position_side": "long", "total_shares": 250}])
+    assert val(report(writer, facts)["homepage"][0]["behavior"], "known_subtotal") == 400
+
+
+@pytest.mark.parametrize("bad_sibling", [
+    {}, "not-a-dict", {"symbol": "  "},
+    {"symbol": "OTHER", "position_side": "short", "total_shares": 10},
+    {"symbol": "OTHER", "position_side": "long", "total_shares": -1},
+    {"symbol": "OTHER", "currency": "HKD", "position_side": "long", "total_shares": 10},
+])
+def test_malformed_stock_position_subitem_rejects_whole_book_and_blocks_sibling_valuation(tmp_path, bad_sibling):
+    writer, facts = two_batches(tmp_path)
+    bad = snapshot(snapshot_id="malformed", positions=[position(250, 96), bad_sibling])
+    facts["custody_observations"] = [bad]
+    assert val(report(writer, facts)["homepage"][0]["behavior"], "known_subtotal") == 400
+    facts["custody_observations"] = [snapshot(snapshot_id="valid", positions=[position(250, 96)]), bad]
+    assert val(report(writer, facts)["homepage"][0]["behavior"], "known_subtotal") == 400
+
+
+def test_valid_unpriced_other_symbol_still_allows_valid_target_symbol_valuation(tmp_path):
+    writer, facts = two_batches(tmp_path)
+    facts["custody_observations"] = [snapshot(positions=[
+        position(250, 96),
+        {"symbol": "OTHER", "position_side": "long", "total_shares": 10},
+    ])]
+    assert val(report(writer, facts)["homepage"][0]["behavior"], "known_subtotal") == 600
