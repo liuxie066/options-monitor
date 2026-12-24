@@ -1042,7 +1042,7 @@ def run_watchlist_pipeline_default(
                             else {}
                         ),
                     )
-                    if cash_capacity_fact.get("status") != "available":
+                    if cash_capacity_fact.get("status") not in {"available", "partial"}:
                         raise ValueError("Wheel Put cash capacity is unavailable")
                 except Exception:
                     put_capture = _unavailable_wheel_capture(

@@ -327,6 +327,7 @@ class PutCapacityInputs:
     fx_status: str | None = None
     unavailable_reason: str | None = None
     cross_currency_fx_haircut_pct: float = 0.0
+    blocked_currencies: tuple[str, ...] = ()
     prepare_headroom: bool = field(default=False, kw_only=True)
 
 
@@ -362,6 +363,7 @@ def calculate_capacity(
             cash_required_native=None if capacity_inputs.prepare_headroom and required > 0 else required,
             fx_status=capacity_inputs.fx_status,
             cross_currency_fx_haircut_pct=capacity_inputs.cross_currency_fx_haircut_pct,
+            blocked_currencies=capacity_inputs.blocked_currencies,
             convert_currency=lambda amount, source, target: exchange_rate_converter.convert(
                 amount, from_ccy=source, to_ccy=target,
             ),
@@ -372,8 +374,16 @@ def calculate_capacity(
             out["headroom"] = headroom
         available = headroom.available and free is not None and not capacity_inputs.unavailable_reason
         free = free if available else None
+        basis_prefix = (
+            "same_currency_isolated"
+            if capacity_inputs.blocked_currencies
+            else "same_currency_then_fx"
+        )
         capacity = compute_sell_put_cash_capacity(
-            cash_required_native=required, cash_free_effective_native=free, cash_native_currency=native,
+            cash_required_native=required,
+            cash_free_effective_native=free,
+            cash_native_currency=native,
+            native_basis_prefix=basis_prefix,
         )
         out.update({
             "put_cash_required": required, "put_cash_free": free,

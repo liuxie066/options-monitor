@@ -274,14 +274,22 @@ def test_d1_a14_cash_candidate_and_brief_dependency_evidence(tmp_path, monkeypat
     fact = build_shared_cash_capacity_fact(account=account, portfolio_context=portfolio,
         option_context=option, wheel_read_model=model, fx_snapshot={})
     healthy = arm in {"known", "other_account"}
-    assert fact["status"] == ("available" if healthy else "unavailable")
+    isolated = arm == "known_currency_gap"
+    if healthy:
+        assert fact["status"] == "available"
+    elif isolated:
+        assert fact["status"] == "partial"
+        assert fact["blocked_currencies"] == ["USD"]
+        assert fact["reason"] == "option_cash_secured_partial_unavailable"
+    else:
+        assert fact["status"] == "unavailable"
     assert fact["wheel_intent_reservations"] == [reservation]
     assert fact["cash_secured_by_currency"] == option["cash_secured_total_by_ccy"]
     if arm == "shared_bad":
         assert fact["reason"] == "option_decision_snapshot_unavailable"
-    if arm in {"known_currency_gap", "unknown_currency"}:
+    if arm == "unknown_currency":
         assert fact["reason"] == "option_cash_secured_unavailable"
-        assert "cash_secured_unavailable_by_ccy" not in fact
+        assert "blocked_currencies" not in fact
 
     row = phase2_opening_row(wheel._call_row(symbol=symbol, option_type="put", currency="HKD",
         contract_symbol="HK.00700-PUT-99", strike=99, delta=-0.3))
@@ -300,8 +308,9 @@ def test_d1_a14_cash_candidate_and_brief_dependency_evidence(tmp_path, monkeypat
             opening_put_candidates=[], cash_capacity_fact=cash_fact, exchange_rate_converter=converter)
     captured = finalize(fact)
     allocation = captured["allocations"][0]
-    assert allocation["granted_contracts"] == (1 if healthy else 0)
-    if healthy:
+    hk_allowed = healthy or isolated
+    assert allocation["granted_contracts"] == (1 if hk_allowed else 0)
+    if hk_allowed:
         unreserved_model = {"account": account, "wheel_branches": [{**branch, "active_intent_reservations": []}]}
         unreserved = build_shared_cash_capacity_fact(account=account, portfolio_context=portfolio,
             option_context=option, wheel_read_model=unreserved_model, fx_snapshot={})
@@ -319,8 +328,48 @@ def test_d1_a14_cash_candidate_and_brief_dependency_evidence(tmp_path, monkeypat
                    "observed_at_utc": quoted.isoformat()}
             for name, rate in (("USDCNY", 7.2), ("HKDCNY", 0.92))
         }}, purpose="capacity", now=quoted)
-        # A currency label cannot bound the unknown liability. Both completions
-        # are accepted by the existing owner; the larger USD deficit consumes HKD.
+        # Strict single-currency isolation counter-examples under USD contamination:
+        # 1) HKD alone insufficient (even with large USD balance) -> must NOT borrow USD.
+        low_hkd_portfolio = cash_portfolio(
+            {"cash_by_currency": {"USD": 40_000, "HKD": 8_000}, "source_observed_at": now.isoformat()},
+            account=account, evaluated_at=now,
+        )
+        low_hkd_fact = build_shared_cash_capacity_fact(account=account, portfolio_context=low_hkd_portfolio,
+            option_context=option, wheel_read_model=model, fx_snapshot=fx)
+        low_hkd_alloc = finalize(low_hkd_fact)["allocations"][0]
+        assert low_hkd_alloc["granted_contracts"] == 0
+        assert low_hkd_alloc["allocation_reason"] == "cross_currency_cash_blocked_by_unavailable_currency:USD"
+        # 2) Uncontaminated third-currency (CNY) deficit deducted via FX (and fail-closed without FX).
+        cny_deficit_portfolio = cash_portfolio(
+            {"cash_by_currency": {"USD": 4_000, "HKD": 22_000, "CNY": -15_000}, "source_observed_at": now.isoformat()},
+            account=account, evaluated_at=now,
+        )
+        cny_deficit_fx_fact = build_shared_cash_capacity_fact(account=account, portfolio_context=cny_deficit_portfolio,
+            option_context=option, wheel_read_model=model, fx_snapshot=fx)
+        assert finalize(cny_deficit_fx_fact)["allocations"][0]["granted_contracts"] == 0
+        cny_deficit_nofx_fact = build_shared_cash_capacity_fact(account=account, portfolio_context=cny_deficit_portfolio,
+            option_context=option, wheel_read_model=model, fx_snapshot={})
+        cny_nofx_finalized = finalize(cny_deficit_nofx_fact)
+        cny_nofx_alloc = cny_nofx_finalized["allocations"][0]
+        assert cny_nofx_alloc["granted_contracts"] == 0
+        assert cny_nofx_alloc["allocation_reason"].startswith("cross_currency_secured_cash_fx_unavailable:CNY->HKD")
+        assert cny_nofx_finalized["batches"][0]["candidate_status"] == "unavailable"
+        assert cny_nofx_finalized["batches"][0]["reason_code"] == "wheel_cash_capacity_unavailable"
+        assert cny_nofx_finalized["batches"][0]["raw_candidates"] == []
+        assert cny_nofx_finalized["scope_results"][0]["status"] == "unavailable"
+        assert cny_nofx_finalized["scope_results"][0]["reason_code"] == "wheel_cash_capacity_unavailable"
+        # 3) Contaminated currency (USD) itself has a known deficit -> fail-closed immediately.
+        usd_deficit_portfolio = cash_portfolio(
+            {"cash_by_currency": {"USD": -5_000, "HKD": 22_000}, "source_observed_at": now.isoformat()},
+            account=account, evaluated_at=now,
+        )
+        usd_deficit_fact = build_shared_cash_capacity_fact(account=account, portfolio_context=usd_deficit_portfolio,
+            option_context=option, wheel_read_model=model, fx_snapshot=fx)
+        usd_deficit_alloc = finalize(usd_deficit_fact)["allocations"][0]
+        assert usd_deficit_alloc["granted_contracts"] == 0
+        assert usd_deficit_alloc["allocation_reason"] == "cross_currency_deficit_in_unavailable_currency:USD"
+
+        # When USD metadata is completed, normal cross-currency deficit check still governs.
         for multiplier, expected_grant in ((100, 1), (500, 0)):
             completed = deepcopy(raw)
             completed["fields"]["multiplier"] = multiplier
@@ -329,6 +378,7 @@ def test_d1_a14_cash_candidate_and_brief_dependency_evidence(tmp_path, monkeypat
             completed_fact = build_shared_cash_capacity_fact(account=account, portfolio_context=portfolio,
                 option_context=completed_option, wheel_read_model=model, fx_snapshot=fx)
             assert completed_fact["status"] == "available"
+            assert "blocked_currencies" not in completed_fact
             completed_allocation = finalize(completed_fact)["allocations"][0]
             assert completed_allocation["granted_contracts"] == expected_grant
             if not expected_grant:
@@ -360,8 +410,8 @@ def test_d1_a14_cash_candidate_and_brief_dependency_evidence(tmp_path, monkeypat
         pipeline_succeeded=True, config={"schedule": {"timezone": "Asia/Hong_Kong",
             "run_window": {"start": "00:00", "end": "23:59", "breaks": []}}}, now_utc=now)
     candidates = brief["candidates"]["wheel"]
-    assert len(candidates) == (1 if healthy else 0)
-    if healthy:
+    assert len(candidates) == (1 if hk_allowed else 0)
+    if hk_allowed:
         assert candidates[0]["symbol"] == symbol and candidates[0]["option_type"] == "put"
         assert candidates[0]["capacity"]["contracts_available"] == 1
     else:

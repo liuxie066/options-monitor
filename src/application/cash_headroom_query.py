@@ -6,16 +6,20 @@ from __future__ import annotations
 from src.application.runtime_paths import resolve_runtime_root
 from src.infrastructure.exchange_rates import shared_exchange_rate_cache_path
 
+from datetime import datetime, timezone
+from zoneinfo import ZoneInfo
 import json
 import sqlite3
 from pathlib import Path
 from typing import Any, Mapping
 
+from domain.domain.cash_occupancy import project_cash_occupancy
 from domain.domain.cash_secured_utils import (
     cash_secured_unavailable_for_cash_snapshot,
     normalize_cash_secured_by_symbol_by_ccy,
     normalize_cash_secured_total_by_ccy,
 )
+from src.application.scheduled_market_calendar import scheduled_market_day_status
 from src.application.cash_totals import sum_by_currency_to_cny as _sum_by_currency_to_cny
 from src.application.config_loader import resolve_data_config_path
 from src.application.config_sections import normalize_portfolio_broker_config
@@ -111,6 +115,50 @@ def _cash_secured_unavailable_reason(
     if not normalized:
         return {}, "option_cash_secured_context_invalid"
     return normalized, ";".join(f"{sym}:{reason}" for sym, reason in sorted(normalized.items()))
+
+
+_PENDING_REASON_LABELS = {
+    "close_reason_pending": "平仓待结算确认",
+    "awaiting_settlement_evidence": "平仓待结算确认",
+    "option_close_settlement_pending": "平仓待结算确认",
+    "settlement_evidence_deadline_elapsed": "已过复核门槛，待确认",
+    "lifecycle_timing_policy_unavailable": "已过复核门槛，待确认",
+    "terminal_evidence_partial": "部分交割证据待补齐",
+}
+
+
+def _parse_iso_utc(value: Any) -> datetime | None:
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        dt = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)
+
+
+def _format_cli_next_check(item: Mapping[str, Any]) -> str:
+    local_raw = item.get("next_check_at_local")
+    utc_raw = item.get("next_check_at_utc")
+    tz_name = str(item.get("origin_market_timezone") or "").strip()
+    if isinstance(local_raw, str) and local_raw.strip():
+        try:
+            dt_local = datetime.fromisoformat(local_raw.strip())
+            if tz_name:
+                try:
+                    dt_local = dt_local.astimezone(ZoneInfo(tz_name))
+                except Exception:
+                    pass
+            tz_abbr = dt_local.tzname() or tz_name
+            base_text = f"{dt_local.strftime('%Y-%m-%d %H:%M')} {tz_abbr}".strip()
+            if isinstance(utc_raw, str) and utc_raw.strip():
+                return f"{base_text} ({utc_raw.strip()})"
+            return base_text
+        except ValueError:
+            pass
+    if isinstance(utc_raw, str) and utc_raw.strip():
+        return utc_raw.strip()
+    return "待原市场交收确认"
 
 
 def _required_cny_rates(*balances: Mapping[str, Any]) -> set[str]:
@@ -219,16 +267,67 @@ def query_sell_put_cash(
     except Exception:
         cash_avail_usd = None
 
+    snapshot = portfolio["cash_snapshot"]
+    observed_at = snapshot["evaluated_at"]
+    observed_at_dt = _parse_iso_utc(observed_at)
+    cash_snapshot_ok = cash_snapshot_is_usable(portfolio)
+    withdrawal_ok = withdrawal_reserve_is_usable(portfolio)
+    cash_usable = cash_snapshot_ok and withdrawal_ok
+
     norm_by_ccy = normalize_cash_secured_by_symbol_by_ccy(opt)
     total_by_ccy_norm = normalize_cash_secured_total_by_ccy(opt, by_symbol_by_ccy=norm_by_ccy)
     cash_secured_unavailable_by_symbol, cash_secured_unavailable_reason = _cash_secured_unavailable_reason(opt, portfolio)
     cash_secured_unavailable_reason = ledger_error or cash_secured_unavailable_reason
-    cash_secured_reliable = cash_secured_unavailable_reason is None
+    occupancy = project_cash_occupancy(
+        account=account,
+        cash_by_currency=cash_by_ccy if cash_usable else None,
+        option_ctx=opt,
+        cash_usable=cash_snapshot_ok,
+        withdrawal_usable=withdrawal_ok,
+        ledger_error=ledger_error,
+        now_utc=observed_at_dt,
+        market_day_status_fn=scheduled_market_day_status,
+    )
+    occupancy_dict = occupancy.to_dict()
+    _cash_only_global_reasons = frozenset(
+        {
+            "portfolio_cash_unavailable",
+            "withdrawal_reserve_unavailable",
+            "cash_by_currency_invalid",
+        }
+    )
+    if cash_secured_unavailable_reason is None:
+        if (
+            occupancy.global_unavailable_reason
+            and occupancy.global_unavailable_reason not in _cash_only_global_reasons
+        ):
+            cash_secured_unavailable_reason = occupancy.global_unavailable_reason
+        elif occupancy.blocked_currencies:
+            # e.g. pending_exceeds_total or invalid secured amount caught by unified projection
+            cash_secured_unavailable_reason = ";".join(
+                f"{ccy}:{occupancy.by_currency[ccy].get('unavailable_reason') or 'cash_secured_amount_invalid'}"
+                for ccy in occupancy.blocked_currencies
+                if ccy in occupancy.by_currency
+            ) or "option_cash_secured_unavailable"
+    cash_secured_reliable = (
+        cash_secured_unavailable_reason is None
+        and occupancy.global_unavailable_reason != "cash_by_currency_invalid"
+    )
 
-    cash_secured_total_usd = total_by_ccy_norm.get('USD') if cash_secured_reliable else None
-    cash_free_usd = None
-    if cash_avail_usd is not None and cash_secured_total_usd is not None:
-        cash_free_usd = cash_avail_usd - cash_secured_total_usd
+    if cash_secured_reliable:
+        cash_secured_total_usd = total_by_ccy_norm.get('USD')
+        cash_free_usd = (
+            cash_avail_usd - cash_secured_total_usd
+            if cash_avail_usd is not None and cash_secured_total_usd is not None
+            else None
+        )
+    elif occupancy.scope_status == "partial" and occupancy.by_currency.get("USD", {}).get("status") == "available":
+        usd_occ = occupancy.by_currency["USD"]
+        cash_secured_total_usd = usd_occ["total_secured"]
+        cash_free_usd = usd_occ["conservative_available"] if (cash_usable and cash_avail_usd is not None) else None
+    else:
+        cash_secured_total_usd = None
+        cash_free_usd = None
 
     usdcny_exchange_rate = None
     cny_per_hkd_exchange_rate = None
@@ -291,18 +390,20 @@ def query_sell_put_cash(
         if value is not None
     }
     missing_cny_rates = sorted(required_cny_rates - available_cny_rates)
-    snapshot = portfolio["cash_snapshot"]
-    observed_at = snapshot["evaluated_at"]
     freshness = {
         "status": snapshot["status"], "as_of": snapshot["source_observed_at"],
         "kind": "source_snapshot" if snapshot["source_observed_at"] else "source_unknown",
         "reason_codes": snapshot["reason_codes"],
     }
-    cash_usable = cash_snapshot_is_usable(portfolio) and withdrawal_reserve_is_usable(portfolio)
     if not cash_usable:
         cash_by_ccy = {}
         cash_avail_usd = cash_avail_cny = cash_avail_total_cny = None
         cash_free_usd = cash_free_cny = cash_free_total_cny = None
+    assessment_status = (
+        'cash_headroom_only'
+        if cash_usable and cash_secured_reliable
+        else ('cash_headroom_partial' if cash_usable and occupancy.scope_status == 'partial' else 'unable')
+    )
     payload = {
         'as_of_utc': observed_at,
         'freshness': freshness,
@@ -336,17 +437,22 @@ def query_sell_put_cash(
         'cash_secured_known_total_by_ccy': total_by_ccy_norm,
         'cash_secured_by_symbol_by_ccy': norm_by_ccy,
         'cash_secured_unavailable_by_symbol': cash_secured_unavailable_by_symbol,
+        'cash_secured_unavailable_by_ccy': occupancy_dict['unavailable_by_ccy'],
         'cash_secured_unavailable_reason': cash_secured_unavailable_reason,
         'cash_secured_usage_reliable': cash_secured_reliable,
+        'cash_occupancy_scope_status': occupancy.scope_status,
+        'cash_occupancy_by_currency': occupancy_dict['by_currency'],
+        'pending_reservations': occupancy_dict['pending_reservations'],
         'assessment': {
-            'status': 'cash_headroom_only' if cash_usable and cash_secured_reliable else 'unable',
+            'status': assessment_status,
             'reason_codes': list(snapshot['reason_codes'])
-            + ([] if withdrawal_reserve_is_usable(portfolio) else ['withdrawal_reserve_unavailable'])
+            + ([] if withdrawal_ok else ['withdrawal_reserve_unavailable'])
             + ([cash_secured_unavailable_reason] if cash_secured_unavailable_reason else [])
             + (['CNY_CONVERSION_INCOMPLETE'] if missing_cny_rates else []),
             'supported_claims': (
                 (['cash_available_by_currency'] if cash_usable else [])
                 + (['cash_secured_total_by_ccy'] if cash_secured_reliable else [])
+                + (['cash_occupancy_by_currency'] if cash_usable and occupancy.scope_status in {'available', 'partial'} else [])
                 + (['cash_free_total_cny'] if cash_usable and cash_secured_reliable and not missing_cny_rates
                    and cash_free_total_cny is not None else [])
             ),
@@ -354,6 +460,7 @@ def query_sell_put_cash(
             'guidance': (
                 '只引用 supported_claims 中的已验证指标，保留账户、原币和 cash_snapshot.source_observed_at。'
                 '缺失或过期时无法判断，不以 PM 余额、历史答案或自行估算补齐。'
+                '当 assessment.status 为 cash_headroom_partial 时，仅引用 cash_occupancy_by_currency 中 status=="available" 的单币种三数，不得引用受污染币种或推算跨币种借用。'
                 '现金余量不等于完整开仓能力；未评估候选合约、共享预留、股票覆盖及集中度，不能据此承诺可卖张数。'
             ),
         },
@@ -369,7 +476,12 @@ def query_sell_put_cash(
     lines.append(f"market: {market} | account: {account or '-'}")
     lines.append(f"portfolio_source: {portfolio_source_name}")
     if cash_secured_unavailable_reason:
-        lines.append(f"warning: short put 担保现金依据缺失，剩余现金不可计算: {cash_secured_unavailable_reason}")
+        if occupancy.scope_status == "partial":
+            lines.append(
+                f"warning: 部分币种担保现金依据缺失，全账户 CNY 汇总不可计算（未受影响币种见下方分币种保守可用下限）: {cash_secured_unavailable_reason}"
+            )
+        else:
+            lines.append(f"warning: short put 担保现金依据缺失，剩余现金不可计算: {cash_secured_unavailable_reason}")
     lines.append('')
 
     lines.append(f"- base(CNY) 现金（账户口径）: {money(cash_avail_cny, 'CNY')}")
@@ -388,6 +500,36 @@ def query_sell_put_cash(
         if cny_per_hkd_exchange_rate:
             parts.append(f'HKDCNY={cny_per_hkd_exchange_rate:.4f}')
         lines.append('- 汇率: ' + ', '.join(parts))
+
+    if occupancy_dict['by_currency']:
+        lines.append('')
+        lines.append('## 分币种资金占用与保守可用下限')
+        for ccy, entry in sorted(occupancy_dict['by_currency'].items()):
+            if entry.get('status') == 'available':
+                lines.append(
+                    f"- {ccy}: 账户现金 {money(entry.get('cash_available'), ccy)}"
+                    f" | 已确定占用 {money(entry.get('confirmed'), ccy)}"
+                    f" | 待交收预留上限 {money(entry.get('pending_reserved_cap'), ccy)}"
+                    f" | 保守可用下限 {money(entry.get('conservative_available'), ccy)}"
+                )
+            else:
+                reason_text = entry.get('unavailable_reason') or 'unknown'
+                lines.append(f"- {ccy}: 不可评估（{reason_text}）")
+
+    if occupancy_dict['pending_reservations']:
+        lines.append('')
+        lines.append('## 待交收预留明细')
+        for item in occupancy_dict['pending_reservations']:
+            ccy = str(item.get('currency') or '')
+            origin = str(item.get('origin_market') or 'UNKNOWN')
+            sym = str(item.get('symbol') or '')
+            reason_cn = _PENDING_REASON_LABELS.get(str(item.get('reason') or ''), '交割归属待核实')
+            check_text = _format_cli_next_check(item)
+            elapsed_suffix = '（已过复核门槛，仍保守保留至确认）' if item.get('deadline_elapsed') else ''
+            lines.append(
+                f"- [{origin}] {sym} ({ccy}): 预留上限 {money(item.get('reserved_cap'), ccy)}"
+                f" | 原因: {reason_cn} | 下次核查: {check_text}{elapsed_suffix}"
+            )
 
     lines.append('')
     lines.append('## USD 视角（仅当账户口径里有 USD 现金时可靠）')

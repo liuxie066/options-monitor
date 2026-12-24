@@ -3380,6 +3380,27 @@ def _fund_views(brief: Mapping[str, Any]) -> list[str]:
                 f"{_symbol_scope(symbols)} 归属未定，已保守扣留担保："
                 f"{_currency_money(currency, total)}（未计入可用资金）"
             )
+    occupancy_scope = _lower(funds.get("cash_occupancy_scope_status"))
+    occupancy_by_ccy = funds.get("cash_occupancy_by_currency")
+    pending_reservations = funds.get("pending_reservations")
+    has_pending_res = isinstance(pending_reservations, list) and bool(pending_reservations)
+    if isinstance(occupancy_by_ccy, Mapping) and (has_pending_res or occupancy_scope == "partial"):
+        for ccy, entry in sorted(occupancy_by_ccy.items()):
+            if not isinstance(entry, Mapping) or _lower(entry.get("status")) != "available":
+                continue
+            confirmed_v = _number(entry.get("confirmed"))
+            pending_v = _number(entry.get("pending_reserved_cap"))
+            conservative_v = _number(entry.get("conservative_available"))
+            if confirmed_v is None or pending_v is None or conservative_v is None:
+                continue
+            if occupancy_scope == "partial" or pending_v > 0:
+                out.append(
+                    f"{_upper(ccy)} 资金占用｜已确定 {_currency_money(_upper(ccy), confirmed_v)}"
+                    f" · 待交收上限 {_currency_money(_upper(ccy), pending_v)}"
+                    f" · 保守可用 {_currency_money(_upper(ccy), conservative_v)}"
+                )
+    if has_pending_res:
+        out.extend(_pending_reservation_views(pending_reservations))
     fund_notices = []
     unavailable = funds.get("cash_secured_unavailable_by_symbol")
     if opening_cny is None and isinstance(unavailable, Mapping):
@@ -3403,6 +3424,83 @@ def _fund_views(brief: Mapping[str, Any]) -> list[str]:
             fund_notices.append((symbol, f"可开仓资金待核实{scope}：{detail}"))
     out.extend(_group_symbol_notices(fund_notices))
     return out
+
+
+_BRIEF_PENDING_REASON_LABELS = {
+    "close_reason_pending": "平仓待结算确认",
+    "awaiting_settlement_evidence": "平仓待结算确认",
+    "option_close_settlement_pending": "平仓待结算确认",
+    "settlement_evidence_deadline_elapsed": "已过复核门槛，待确认",
+    "lifecycle_timing_policy_unavailable": "已过复核门槛，待确认",
+    "terminal_evidence_partial": "部分交割证据待补齐",
+}
+_BRIEF_TZ_LABELS = {
+    "America/New_York": "美东",
+    "Asia/Hong_Kong": "香港",
+    "Asia/Shanghai": "北京",
+}
+
+
+def _brief_format_next_check_label(item: Mapping[str, Any]) -> str:
+    local_raw = item.get("next_check_at_local")
+    if isinstance(local_raw, str) and local_raw.strip():
+        try:
+            dt_local = datetime.fromisoformat(local_raw.strip())
+            tz_label = _BRIEF_TZ_LABELS.get(str(item.get("origin_market_timezone") or "").strip(), "")
+            return f"{tz_label} {dt_local.strftime('%m-%d %H:%M')}".strip()
+        except ValueError:
+            pass
+    return ""
+
+
+def _pending_reservation_views(items: list[Any]) -> list[str]:
+    groups: dict[tuple[str, str, str, bool, str], tuple[list[str], float]] = {}
+    for raw in items:
+        if not isinstance(raw, Mapping):
+            continue
+        ccy = _upper(raw.get("currency"))
+        cap = _number(raw.get("reserved_cap"))
+        if not ccy or cap is None or cap <= 0:
+            continue
+        sym = _upper(raw.get("symbol")) or "相关标的"
+        origin = _upper(raw.get("origin_market")) or "UNKNOWN"
+        elapsed = bool(raw.get("deadline_elapsed", False))
+        check_label = "" if elapsed else _brief_format_next_check_label(raw)
+        reason_cn = _BRIEF_PENDING_REASON_LABELS.get(
+            _lower(raw.get("reason")),
+            "交割归属待核实",
+        )
+        key = (origin, ccy, check_label, elapsed, reason_cn)
+        if key not in groups:
+            groups[key] = ([], 0.0)
+        syms, total = groups[key]
+        if sym not in syms:
+            syms.append(sym)
+        groups[key] = (syms, total + cap)
+
+    rendered: list[str] = []
+    sorted_keys = sorted(groups)
+    for key in sorted_keys[:3]:
+        origin, ccy, check_label, elapsed, reason_cn = key
+        syms, total = groups[key]
+        scope = _symbol_scope(syms)
+        market_label = _MARKET_LABELS.get(origin, "原市场")
+        amount = _currency_money(ccy, total)
+        if elapsed:
+            rendered.append(
+                f"{scope}（{market_label}/{ccy}）待交收上限 {amount}｜已过复核门槛，仍保守保留至确认"
+            )
+        elif check_label:
+            rendered.append(
+                f"{scope}（{market_label}/{ccy}）待交收上限 {amount}｜{reason_cn} · 下次核查 {check_label}"
+            )
+        else:
+            rendered.append(
+                f"{scope}（{market_label}/{ccy}）待交收上限 {amount}｜{reason_cn} · 待原市场交收确认"
+            )
+    if len(sorted_keys) > 3:
+        rendered.append(f"另有 {len(sorted_keys) - 3} 组待交收预留，请查资金明细")
+    return rendered
 
 
 def _currency_amounts(value: Any) -> dict[str, float]:

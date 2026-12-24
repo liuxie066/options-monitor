@@ -893,6 +893,147 @@ def _normalize_daily_brief_funds(value: Any) -> dict[str, Any]:
                     key: str(row.get(key) or "").strip()
                     for key in ("source", "quote_at_utc", "quality", "reason")
                 }
+    if "cash_occupancy_scope_status" in funds:
+        raw_scope = funds["cash_occupancy_scope_status"]
+        if not isinstance(raw_scope, str):
+            raise ValueError("funds.cash_occupancy_scope_status must be a string")
+        scope_norm = raw_scope.strip().lower()
+        if scope_norm not in {"available", "partial", "unavailable"}:
+            raise ValueError("funds.cash_occupancy_scope_status is invalid")
+        out["cash_occupancy_scope_status"] = scope_norm
+    if "cash_occupancy_by_currency" in funds:
+        out["cash_occupancy_by_currency"] = _normalize_cash_occupancy_by_currency(
+            funds["cash_occupancy_by_currency"]
+        )
+    if "pending_reservations" in funds:
+        out["pending_reservations"] = _normalize_pending_reservations(
+            funds["pending_reservations"]
+        )
+    return out
+
+
+def _normalize_optional_finite_number(value: Any, *, field: str) -> float | None:
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        raise ValueError(f"{field} must be a finite number")
+    try:
+        amount = float(value)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError(f"{field} must be a finite number") from exc
+    if not math.isfinite(amount):
+        raise ValueError(f"{field} must be a finite number")
+    return amount
+
+
+def _normalize_cash_occupancy_by_currency(value: Any) -> dict[str, dict[str, Any]]:
+    if value is None:
+        return {}
+    mapping = _mapping(value, field="funds.cash_occupancy_by_currency")
+    out: dict[str, dict[str, Any]] = {}
+    for raw_ccy, raw_entry in mapping.items():
+        ccy = _upper(raw_ccy)
+        if ccy == "RMB":
+            ccy = "CNY"
+        if not ccy:
+            raise ValueError("funds.cash_occupancy_by_currency contains an invalid currency")
+        entry = _mapping(raw_entry, field=f"funds.cash_occupancy_by_currency.{ccy}")
+        status = str(entry.get("status") or "").strip().lower()
+        if status not in {"available", "unavailable"}:
+            raise ValueError(f"funds.cash_occupancy_by_currency.{ccy}.status is invalid")
+        raw_reason = entry.get("unavailable_reason")
+        if raw_reason is not None and not isinstance(raw_reason, str):
+            raise ValueError(f"funds.cash_occupancy_by_currency.{ccy}.unavailable_reason must be a string")
+        raw_symbols = entry.get("unavailable_symbols")
+        unavail_symbols: dict[str, str] = {}
+        if raw_symbols is not None:
+            sym_map = _mapping(
+                raw_symbols, field=f"funds.cash_occupancy_by_currency.{ccy}.unavailable_symbols"
+            )
+            unavail_symbols = {str(sym): str(r or "").strip() for sym, r in sym_map.items()}
+        out[ccy] = {
+            "currency": ccy,
+            "status": status,
+            "cash_available": _normalize_optional_finite_number(
+                entry.get("cash_available"),
+                field=f"funds.cash_occupancy_by_currency.{ccy}.cash_available",
+            ),
+            "confirmed": _normalize_optional_finite_number(
+                entry.get("confirmed"),
+                field=f"funds.cash_occupancy_by_currency.{ccy}.confirmed",
+            ),
+            "pending_reserved_cap": _normalize_optional_finite_number(
+                entry.get("pending_reserved_cap"),
+                field=f"funds.cash_occupancy_by_currency.{ccy}.pending_reserved_cap",
+            ),
+            "total_secured": _normalize_optional_finite_number(
+                entry.get("total_secured"),
+                field=f"funds.cash_occupancy_by_currency.{ccy}.total_secured",
+            ),
+            "conservative_available": _normalize_optional_finite_number(
+                entry.get("conservative_available"),
+                field=f"funds.cash_occupancy_by_currency.{ccy}.conservative_available",
+            ),
+            "unavailable_reason": raw_reason.strip() if isinstance(raw_reason, str) else None,
+            "unavailable_symbols": unavail_symbols,
+        }
+    return {ccy: out[ccy] for ccy in sorted(out)}
+
+
+def _normalize_pending_reservations(value: Any) -> list[dict[str, Any]]:
+    if value is None:
+        return []
+    if not isinstance(value, list):
+        raise ValueError("funds.pending_reservations must be a list")
+    out: list[dict[str, Any]] = []
+    for index, raw_item in enumerate(value):
+        field_prefix = f"funds.pending_reservations[{index}]"
+        item = _mapping(raw_item, field=field_prefix)
+        currency = _upper(item.get("currency"))
+        if currency == "RMB":
+            currency = "CNY"
+        reserved_cap = _normalize_optional_finite_number(
+            item.get("reserved_cap"), field=f"{field_prefix}.reserved_cap"
+        )
+        if reserved_cap is None or reserved_cap < 0:
+            raise ValueError(f"{field_prefix}.reserved_cap must be nonnegative and finite")
+        raw_contracts = item.get("pending_contracts", 0)
+        if isinstance(raw_contracts, bool) or not isinstance(raw_contracts, int) or raw_contracts < 0:
+            raise ValueError(f"{field_prefix}.pending_contracts must be a nonnegative integer")
+        str_lists: dict[str, list[str]] = {}
+        for list_key in ("expiration_ymds", "lifecycle_states", "reason_codes"):
+            raw_list = item.get(list_key, [])
+            if not isinstance(raw_list, list):
+                raise ValueError(f"{field_prefix}.{list_key} must be a list")
+            str_lists[list_key] = [str(elem).strip() for elem in raw_list if str(elem or "").strip()]
+        opt_texts: dict[str, str | None] = {}
+        for text_key in (
+            "next_check_at_utc",
+            "next_check_at_local",
+            "origin_market_timezone",
+            "next_check_source",
+        ):
+            raw_text = item.get(text_key)
+            if raw_text is not None and not isinstance(raw_text, str):
+                raise ValueError(f"{field_prefix}.{text_key} must be a string")
+            opt_texts[text_key] = raw_text.strip() if isinstance(raw_text, str) and raw_text.strip() else None
+        raw_elapsed = item.get("deadline_elapsed", False)
+        if not isinstance(raw_elapsed, bool):
+            raise ValueError(f"{field_prefix}.deadline_elapsed must be a boolean")
+        out.append(
+            {
+                "account": str(item.get("account") or "").strip().lower(),
+                "symbol": str(item.get("symbol") or "").strip(),
+                "currency": currency,
+                "origin_market": _upper(item.get("origin_market")) or "UNKNOWN",
+                "reserved_cap": reserved_cap,
+                "pending_contracts": raw_contracts,
+                **str_lists,
+                "reason": str(item.get("reason") or "option_close_settlement_pending").strip(),
+                **opt_texts,
+                "deadline_elapsed": raw_elapsed,
+            }
+        )
     return out
 
 

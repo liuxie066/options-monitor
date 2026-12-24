@@ -12,6 +12,7 @@ from typing import Any
 
 import pandas as pd
 
+from domain.domain.cash_occupancy import classify_cash_secured_availability
 from domain.domain.cash_secured_utils import (
     cash_secured_unavailable_for_cash_snapshot,
     cash_secured_symbol_by_ccy,
@@ -71,6 +72,35 @@ def sell_put_cash_context_unavailable_reason(
     return ""
 
 
+_GLOBAL_CASH_CONTEXT_REASONS = frozenset(
+    {
+        "broker_cash_snapshot_unavailable",
+        "withdrawal_reserve_unavailable",
+        "option_positions_cash_secured_context_unavailable",
+    }
+)
+
+
+def _partial_isolation_for_cash_context(
+    unavailable_reason: str,
+    option_ctx: dict[str, Any] | None,
+    portfolio_ctx: dict[str, Any] | None,
+) -> tuple[str, tuple[str, ...], dict[str, dict[str, str]]]:
+    if not unavailable_reason or unavailable_reason in _GLOBAL_CASH_CONTEXT_REASONS:
+        return unavailable_reason, (), {}
+    if not isinstance(option_ctx, dict) or not isinstance(
+        option_ctx.get("cash_secured_by_symbol_by_ccy"), dict
+    ):
+        return unavailable_reason, (), {}
+    availability = classify_cash_secured_availability(
+        option_ctx,
+        portfolio_ctx=portfolio_ctx,
+    )
+    if availability.scope_status == "partial" and availability.blocked_currencies:
+        return "", availability.blocked_currencies, availability.blocked_symbols_by_ccy
+    return unavailable_reason, (), {}
+
+
 def sell_put_opening_capacity_inputs(
     *, symbol: str, strike: Any, multiplier: Any, currency: Any,
     portfolio_ctx: dict[str, Any] | None, exchange_rate_converter: CurrencyConverter,
@@ -109,8 +139,15 @@ def sell_put_opening_capacity(
         }
 
     option_ctx = portfolio_ctx.get("option_ctx")
-    cash_secured_unavailable_reason = sell_put_cash_context_unavailable_reason(
+    raw_unavailable_reason = sell_put_cash_context_unavailable_reason(
         option_ctx if isinstance(option_ctx, dict) else None, portfolio_ctx
+    )
+    cash_secured_unavailable_reason, blocked_currencies, blocked_symbols_by_ccy = (
+        _partial_isolation_for_cash_context(
+            raw_unavailable_reason,
+            option_ctx if isinstance(option_ctx, dict) else None,
+            portfolio_ctx,
+        )
     )
     if cash_secured_unavailable_reason:
         return {
@@ -133,6 +170,18 @@ def sell_put_opening_capacity(
                 "put_cash_capacity_reason": "cash_by_currency_missing",
             }
         native_currency = normalize_scan_currency(currency)
+        if native_currency in blocked_currencies:
+            sym_map = blocked_symbols_by_ccy.get(native_currency) or {}
+            scoped_reason = (
+                ";".join(f"{sym}:{r}" for sym, r in sorted(sym_map.items()))
+                or f"cash_secured_currency_unavailable:{native_currency}"
+            )
+            return {
+                "put_cash_required": strike_value * multiplier_value,
+                "put_cash_free": None,
+                "put_cash_capacity_available": False,
+                "put_cash_capacity_reason": scoped_reason,
+            }
         haircut_pct = normalize_cross_currency_fx_haircut_pct(
             portfolio_ctx.get("cross_currency_fx_haircut_pct")
         )
@@ -144,6 +193,7 @@ def sell_put_opening_capacity(
                 tuple(total_by_ccy.items()),
                 portfolio_ctx.get("_sell_put_fx_status"),
                 cross_currency_fx_haircut_pct=haircut_pct,
+                blocked_currencies=blocked_currencies,
             ),
         )
     except (TypeError, ValueError):
@@ -230,9 +280,18 @@ def enrich_sell_put_candidates_with_cash(
     used_total_usd = 0.0
     used_total_cny = None
     used_symbol_cny = None
-    cash_secured_unavailable_reason = sell_put_cash_context_unavailable_reason(
+    raw_unavailable_reason = sell_put_cash_context_unavailable_reason(
         option_ctx, portfolio_ctx
     )
+    cash_secured_unavailable_reason, blocked_currencies, blocked_symbols_by_ccy = (
+        _partial_isolation_for_cash_context(
+            raw_unavailable_reason,
+            option_ctx,
+            portfolio_ctx,
+        )
+    )
+    partial_isolated = bool(blocked_currencies)
+    usd_blocked = "USD" in blocked_currencies
     total_by_ccy_norm: dict[str, float] = {}
     collateral_error: Exception | None = None
     cny_rates = {
@@ -253,10 +312,12 @@ def enrich_sell_put_candidates_with_cash(
             collateral_ready = True
             sym_used_by_ccy = cash_secured_symbol_by_ccy(option_ctx, symbol, by_symbol_by_ccy=norm_by_ccy)
 
-            used_symbol_usd = float((sym_used_by_ccy or {}).get('USD') or 0.0)
-            used_total_usd = float(total_by_ccy_norm.get('USD') or 0.0)
-            used_total_cny = sum_by_currency_to_cny(total_by_ccy_norm, **cny_rates)
-            used_symbol_cny = sum_by_currency_to_cny(sym_used_by_ccy, **cny_rates)
+            if not usd_blocked:
+                used_symbol_usd = float((sym_used_by_ccy or {}).get('USD') or 0.0)
+                used_total_usd = float(total_by_ccy_norm.get('USD') or 0.0)
+            if not partial_isolated:
+                used_total_cny = sum_by_currency_to_cny(total_by_ccy_norm, **cny_rates)
+                used_symbol_cny = sum_by_currency_to_cny(sym_used_by_ccy, **cny_rates)
         except Exception as e:
             if not collateral_ready:
                 collateral_error = e
@@ -279,13 +340,13 @@ def enrich_sell_put_candidates_with_cash(
 
         cny = cash_by_ccy.get('CNY')
         cash_avail_cny = float(cny) if cny is not None else None
-        if cash_usable:
+        if cash_usable and not partial_isolated:
             cash_avail_total_cny = sum_by_currency_to_cny(cash_by_ccy, **cny_rates)
 
-        if cash_avail_cny is not None:
+        if cash_avail_cny is not None and not partial_isolated:
             cash_free_cny = (cash_avail_cny - used_total_cny) if used_total_cny is not None else None
 
-        if cash_avail_total_cny is not None and used_total_cny is not None:
+        if cash_avail_total_cny is not None and used_total_cny is not None and not partial_isolated:
             cash_free_total_cny = cash_avail_total_cny - used_total_cny
     except Exception as e:
         log.warning("sell_put_cash: cash_available calc failed: %s", e)
@@ -293,15 +354,15 @@ def enrich_sell_put_candidates_with_cash(
         cash_avail_total_cny = None
         cash_free_total_cny = None
 
-    df_sp_lab['cash_secured_used_usd_total'] = used_total_usd
-    df_sp_lab['cash_secured_used_usd_symbol'] = used_symbol_usd
-    df_sp_lab['cash_secured_used_usd'] = used_total_usd
+    df_sp_lab['cash_secured_used_usd_total'] = pd.NA if usd_blocked else used_total_usd
+    df_sp_lab['cash_secured_used_usd_symbol'] = pd.NA if usd_blocked else used_symbol_usd
+    df_sp_lab['cash_secured_used_usd'] = pd.NA if usd_blocked else used_total_usd
 
-    if used_total_cny is not None:
+    if used_total_cny is not None and not partial_isolated:
         df_sp_lab['cash_secured_used_cny_total'] = float(used_total_cny)
     else:
         df_sp_lab['cash_secured_used_cny_total'] = pd.NA
-    if used_symbol_cny is not None:
+    if used_symbol_cny is not None and not partial_isolated:
         df_sp_lab['cash_secured_used_cny_symbol'] = float(used_symbol_cny)
     else:
         df_sp_lab['cash_secured_used_cny_symbol'] = pd.NA
@@ -310,7 +371,7 @@ def enrich_sell_put_candidates_with_cash(
     if cash_avail is not None:
         df_sp_lab['cash_available_usd'] = cash_avail
         df_sp_lab['cash_available_usd_est'] = pd.NA
-        df_sp_lab['cash_free_usd'] = cash_avail - used_total_usd
+        df_sp_lab['cash_free_usd'] = pd.NA if usd_blocked else (cash_avail - used_total_usd)
         df_sp_lab['cash_free_usd_est'] = pd.NA
     else:
         df_sp_lab['cash_available_usd'] = pd.NA
@@ -447,6 +508,7 @@ def enrich_sell_put_candidates_with_cash(
     columns = {
         key: df_sp_lab[key].tolist() for key in (
             "cash_native_currency", "cash_required_native", "cash_fx_status",
+            "cash_secured_unavailable_reason",
             "cash_requirement_unavailable_reason", "cash_free_effective_native",
             "max_new_contracts", "cash_available_effective_native", "cash_capacity_basis",
             "cash_free_usd", "cash_free_total_cny", "cash_available_total_cny",
@@ -479,6 +541,15 @@ def enrich_sell_put_candidates_with_cash(
         if cash_secured_unavailable_reason:
             columns["cash_fx_status"][idx] = cash_secured_unavailable_reason
             continue
+        if native in blocked_currencies:
+            sym_map = blocked_symbols_by_ccy.get(native) or {}
+            scoped_reason = (
+                ";".join(f"{sym}:{r}" for sym, r in sorted(sym_map.items()))
+                or f"cash_secured_currency_unavailable:{native}"
+            )
+            columns["cash_secured_unavailable_reason"][idx] = scoped_reason
+            columns["cash_fx_status"][idx] = scoped_reason
+            continue
 
         if native not in headroom_by_currency:
             capacity_row = {"strike": strike_value, "multiplier": multiplier_value, "currency": native}
@@ -486,6 +557,7 @@ def enrich_sell_put_candidates_with_cash(
                 "cash_by_currency": tuple((cash_by_ccy or {}).items()),
                 "fx_status": fx_status,
                 "cross_currency_fx_haircut_pct": haircut_pct,
+                "blocked_currencies": blocked_currencies,
                 "prepare_headroom": True,
             }
             gross_result = strategy_core.calculate_capacity(
@@ -527,20 +599,22 @@ def enrich_sell_put_candidates_with_cash(
         columns["max_new_contracts"][idx] = max_contracts
         if gross_cash is not None:
             columns["cash_available_effective_native"][idx] = gross_cash
-        columns["cash_capacity_basis"][idx] = f"same_currency_then_fx:{native}"
+        basis_prefix = "same_currency_isolated" if partial_isolated else "same_currency_then_fx"
+        columns["cash_capacity_basis"][idx] = f"{basis_prefix}:{native}"
 
-        if native == "USD":
+        if native == "USD" and not usd_blocked:
             columns["cash_free_usd"][idx] = free_cash
-        if native not in cny_headroom_by_currency:
-            cny_headroom_by_currency[native] = (
-                convert(free_cash, native, "CNY"),
-                convert(gross.cash_free, native, "CNY") if gross.cash_free is not None else None,
-            )
-        free_cny, available_cny = cny_headroom_by_currency[native]
-        if free_cny is not None:
-            columns["cash_free_total_cny"][idx] = free_cny
-        if gross_cash is not None and available_cny is not None:
-            columns["cash_available_total_cny"][idx] = available_cny
+        if not partial_isolated:
+            if native not in cny_headroom_by_currency:
+                cny_headroom_by_currency[native] = (
+                    convert(free_cash, native, "CNY"),
+                    convert(gross.cash_free, native, "CNY") if gross.cash_free is not None else None,
+                )
+            free_cny, available_cny = cny_headroom_by_currency[native]
+            if free_cny is not None:
+                columns["cash_free_total_cny"][idx] = free_cny
+            if gross_cash is not None and available_cny is not None:
+                columns["cash_available_total_cny"][idx] = available_cny
 
     for key, values in columns.items():
         df_sp_lab[key] = pd.Series(values, index=df_sp_lab.index, dtype=df_sp_lab[key].dtype)

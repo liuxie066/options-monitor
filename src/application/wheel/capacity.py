@@ -1011,9 +1011,26 @@ def finalize_wheel_put_capacity(
             internal_candidates=internal_candidates,
             allocation=allocation,
         )
+        allocation_reason = str((allocation or {}).get("allocation_reason") or "").strip()
+        cash_unavailable_branch = granted <= 0 and (
+            allocation_reason in {"cash_capacity_fact_unavailable", "cash_secured_currency_unknown"}
+            or allocation_reason.startswith(
+                (
+                    "cash_secured_currency_unavailable:",
+                    "cross_currency_deficit_in_unavailable_currency:",
+                    "cross_currency_cash_blocked_by_unavailable_currency:",
+                    "cross_currency_secured_cash_fx_unavailable:",
+                    "cross_currency_secured_cash_fx_stale:",
+                )
+            )
+        )
+        candidate_status = scope.get("status")
         reason = scope.get("reason_code")
-        if raw_candidates and granted <= 0:
-            reason = (allocation or {}).get("allocation_reason")
+        if cash_unavailable_branch:
+            candidate_status = "unavailable"
+            reason = "wheel_cash_capacity_unavailable"
+        elif raw_candidates and granted <= 0:
+            reason = allocation_reason
         elif raw_candidates and final is None:
             reason = "wheel_capacity_grant_candidate_rejected"
         snapshot_batches.append(
@@ -1036,10 +1053,10 @@ def finalize_wheel_put_capacity(
                    if "candidate_diagnostics" in scope else {}),
                 **({"required_data_coverage": scope["required_data_coverage"]}
                    if "required_data_coverage" in scope else {}),
-                "candidate_status": scope.get("status"),
+                "candidate_status": candidate_status,
                 "candidate_evidence_reason": scope.get("reason_code"),
                 "reason_code": reason,
-                "raw_candidates": raw_candidates,
+                "raw_candidates": [] if cash_unavailable_branch else raw_candidates,
                 "allocation": allocation,
                 "granted_contracts": granted,
                 "final_candidate": final,
@@ -1048,8 +1065,9 @@ def finalize_wheel_put_capacity(
         branch_scopes.append(
             {
                 **scope,
+                "status": candidate_status,
                 "direction": "put",
-                "candidate_count": len(raw_candidates),
+                "candidate_count": 0 if cash_unavailable_branch else len(raw_candidates),
                 "reason_code": reason,
             }
         )
@@ -1096,6 +1114,9 @@ def finalize_wheel_put_capacity(
             )
         else:
             status, reason = "unavailable", "wheel_candidate_data_unavailable"
+            unavailable_reasons = {str(row.get("reason_code") or "").strip() for row in rows if str(row.get("reason_code") or "").strip()}
+            if unavailable_reasons == {"wheel_cash_capacity_unavailable"}:
+                reason = "wheel_cash_capacity_unavailable"
         scope_results.append(
             {
                 "scope": "strategy",

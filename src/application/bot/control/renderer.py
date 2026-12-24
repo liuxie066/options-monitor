@@ -320,9 +320,116 @@ def _float_or_none(value: Any) -> float | None:
         return None
 
 
+_BOT_COLLATERAL_UNAVAILABLE_LABELS = {
+    "short_put_cash_secured_basis_missing": "担保计算依据缺失",
+    "short_put_cash_secured_currency_missing": "担保币种缺失",
+    "option_close_settlement_pending": "期权平仓待结算确认",
+    "cash_secured_pending_exceeds_total": "待交收预留数据待核实",
+    "duplicate_pending_lot_conflict": "待交收记录冲突",
+}
+_BOT_PENDING_REASON_LABELS = {
+    "close_reason_pending": "平仓待结算确认",
+    "awaiting_settlement_evidence": "平仓待结算确认",
+    "option_close_settlement_pending": "平仓待结算确认",
+    "settlement_evidence_deadline_elapsed": "已过复核门槛，待确认",
+    "lifecycle_timing_policy_unavailable": "已过复核门槛，待确认",
+    "terminal_evidence_partial": "部分交割证据待补齐",
+}
+_BOT_ORIGIN_MARKET_LABELS = {"US": "美股", "HK": "港股", "CN": "A股"}
+_BOT_TIMEZONE_LABELS = {"America/New_York": "美东", "Asia/Hong_Kong": "香港", "Asia/Shanghai": "北京"}
+
+
+def _bot_collateral_reason_cn(reason: Any) -> str:
+    code = str(reason or "").strip().lower()
+    if code.startswith("short_put_cash_secured_currency_unsupported:"):
+        return "担保币种暂不支持"
+    return _BOT_COLLATERAL_UNAVAILABLE_LABELS.get(code, "担保依据待核实")
+
+
+def _bot_format_next_check(item: dict[str, Any]) -> str:
+    if item.get("deadline_elapsed"):
+        return "已过复核门槛，仍保守保留至确认"
+    local_raw = item.get("next_check_at_local")
+    if isinstance(local_raw, str) and local_raw.strip():
+        try:
+            dt_local = datetime.fromisoformat(local_raw.strip())
+            tz_label = _BOT_TIMEZONE_LABELS.get(str(item.get("origin_market_timezone") or "").strip(), "")
+            prefix = f"{tz_label} " if tz_label else ""
+            return f"下次核查 {prefix}{dt_local.strftime('%m-%d %H:%M')}"
+        except ValueError:
+            pass
+    return "待原市场交收确认"
+
+
+def _bot_occupancy_lines(
+    occupancy_by_ccy: dict[str, Any],
+    pending_reservations: list[Any],
+    *,
+    include_unavailable: bool = True,
+) -> list[str]:
+    lines: list[str] = []
+    for ccy, entry in sorted(occupancy_by_ccy.items()):
+        if not isinstance(entry, dict):
+            continue
+        if entry.get("status") == "available":
+            cash_v = _float_or_none(entry.get("cash_available"))
+            confirmed_v = _float_or_none(entry.get("confirmed"))
+            pending_v = _float_or_none(entry.get("pending_reserved_cap"))
+            conservative_v = _float_or_none(entry.get("conservative_available"))
+            lines.append(
+                f"- {ccy}：现金 {_money(cash_v, ccy)}｜已确定占用 {_money(confirmed_v, ccy)}"
+                f"｜待交收预留上限 {_money(pending_v, ccy)}｜保守可用下限 {_money(conservative_v, ccy)}"
+            )
+        elif include_unavailable:
+            unavail_syms = entry.get("unavailable_symbols")
+            if isinstance(unavail_syms, dict) and unavail_syms:
+                detail = "、".join(
+                    f"{sym}（{_bot_collateral_reason_cn(reason)}）"
+                    for sym, reason in sorted(unavail_syms.items())
+                )
+            else:
+                detail = _bot_collateral_reason_cn(entry.get("unavailable_reason"))
+            lines.append(f"- {ccy}：暂不可评估（{detail}）")
+    for raw in pending_reservations:
+        if not isinstance(raw, dict):
+            continue
+        ccy = str(raw.get("currency") or "")
+        sym = str(raw.get("symbol") or "相关标的")
+        market_label = _BOT_ORIGIN_MARKET_LABELS.get(str(raw.get("origin_market") or "").upper(), "原市场")
+        cap = _float_or_none(raw.get("reserved_cap"))
+        if raw.get("deadline_elapsed"):
+            lines.append(
+                f"- 待交收预留：{sym}（{market_label}/{ccy}）上限 {_money(cap, ccy)}｜已过复核门槛，仍保守保留至确认"
+            )
+        else:
+            reason_cn = _BOT_PENDING_REASON_LABELS.get(
+                str(raw.get("reason") or "").strip().lower(), "交割归属待核实"
+            )
+            check_text = _bot_format_next_check(raw)
+            lines.append(
+                f"- 待交收预留：{sym}（{market_label}/{ccy}）上限 {_money(cap, ccy)}｜{reason_cn} · {check_text}"
+            )
+    return lines
+
+
 def _render_cash_headroom(data: dict[str, Any], _tool_result: dict[str, Any]) -> str:
     account = _value(data.get("account"))
     account_prefix = "" if account == "-" else f"{account} 账户 "
+    scope_status = str(data.get("cash_occupancy_scope_status") or "").strip().lower()
+    occupancy_by_ccy = data.get("cash_occupancy_by_currency")
+    occupancy_map = occupancy_by_ccy if isinstance(occupancy_by_ccy, dict) else {}
+    pending_raw = data.get("pending_reservations")
+    pending_list = pending_raw if isinstance(pending_raw, list) else []
+
+    if scope_status == "partial" and occupancy_map:
+        lines = [f"{account_prefix}部分币种资金占用与保守可用可核对，受影响币种暂不可评估。".strip()]
+        lines.extend(_bot_occupancy_lines(occupancy_map, pending_list, include_unavailable=True))
+        source = str(data.get("cash_source") or "").strip()
+        if source:
+            lines.append(f"- 现金口径：{source}")
+        lines.append("按 OM 资金记录计算。")
+        return "\n".join(lines)
+
     unavailable_reason = str(data.get("cash_secured_unavailable_reason") or "").strip()
     if data.get("cash_secured_usage_reliable") is False:
         reason = f"：{unavailable_reason}" if unavailable_reason else "。"
@@ -331,6 +438,18 @@ def _render_cash_headroom(data: dict[str, Any], _tool_result: dict[str, Any]) ->
     used = _float_or_none(data.get("cash_secured_used_cny"))
     available = _float_or_none(data.get("cash_available_total_cny"))
     if used is None or available is None:
+        has_available_ccy = any(
+            isinstance(entry, dict) and entry.get("status") == "available"
+            for entry in occupancy_map.values()
+        )
+        if scope_status == "available" and has_available_ccy:
+            lines = [f"{account_prefix}CNY 全币种折算暂不可用，以下按原币展示资金占用与保守可用下限。".strip()]
+            lines.extend(_bot_occupancy_lines(occupancy_map, pending_list, include_unavailable=False))
+            source = str(data.get("cash_source") or "").strip()
+            if source:
+                lines.append(f"- 现金口径：{source}")
+            lines.append("按 OM 资金记录计算。")
+            return "\n".join(lines)
         return (
             f"{account_prefix}CSP 担保金是否超过现金加货基暂时不能确认：缺少 CNY 折算后的担保金或现金类资产。\n"
             "按 OM 资金记录计算。"
@@ -350,6 +469,8 @@ def _render_cash_headroom(data: dict[str, Any], _tool_result: dict[str, Any]) ->
     by_ccy = data.get("cash_secured_total_by_ccy")
     if isinstance(by_ccy, dict) and by_ccy:
         lines.append(f"- 担保金原币合计：{_format_ccy_amounts(by_ccy)}")
+    if pending_list and occupancy_map:
+        lines.extend(_bot_occupancy_lines(occupancy_map, pending_list, include_unavailable=False))
     source = str(data.get("cash_source") or "").strip()
     if source:
         lines.append(f"- 现金口径：{source}")
