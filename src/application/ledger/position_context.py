@@ -4,6 +4,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from typing import Any, Iterable, Mapping
 
+from domain.domain.cash_occupancy import build_pending_cash_reservations
 from domain.domain.expiration_dates import expiration_market_date
 from domain.domain.combo_yield_lifecycle import build_option_group_inventory
 from domain.domain.lifecycle_allocation import resolve_allocations
@@ -29,6 +30,7 @@ from src.application.ledger.queries import (
 from src.application.ledger.lifecycle_overlay import (
     lifecycle_evidence_facts, validate_account_lifecycle_resolution,
 )
+from src.application.scheduled_market_calendar import scheduled_market_day_status
 
 JsonDict = dict[str, Any]
 
@@ -57,6 +59,9 @@ def _empty_context(
         "cash_secured_by_symbol_by_ccy": {},
         "cash_secured_total_by_ccy": {},
         "cash_secured_unavailable_by_symbol": {},
+        "cash_secured_unavailable_by_ccy": {},
+        "cash_secured_pending_by_symbol_by_ccy": {},
+        "cash_secured_pending_reservations": [],
         "cash_secured_total_cny": 0.0,
         "exchange_rates": (rates or {}),
         "raw_selected_count": raw_selected_count,
@@ -221,6 +226,7 @@ def build_position_risk_context(
     cash_secured_unavailable_by_symbol: dict[str, str] = {}
     cash_secured_unavailable_by_ccy: dict[str, list[str]] = {}
     cash_secured_pending_by_symbol_by_ccy: dict[str, dict[str, float]] = {}
+    raw_pending_reservation_items: list[JsonDict] = []
 
     cash_secured_total_cny: float | None = 0.0
 
@@ -359,6 +365,22 @@ def build_position_risk_context(
                 pending_amount = float(cash_secured) * min(pending_put_contracts, effective_contracts_open) / effective_contracts_open
                 pending_by_ccy = cash_secured_pending_by_symbol_by_ccy.setdefault(symbol, {})
                 pending_by_ccy[currency] = pending_by_ccy.get(currency, 0.0) + pending_amount
+                raw_pending_reservation_items.append(
+                    {
+                        "lot_id": it.lot_id,
+                        "account": it.account or account_norm or "",
+                        "symbol": symbol,
+                        "currency": currency,
+                        "origin_market": symbol_market(symbol) or "UNKNOWN",
+                        "reserved_cap": pending_amount,
+                        "pending_contracts": min(pending_put_contracts, effective_contracts_open),
+                        "expiration_ymd": it.expiration_ymd,
+                        "lifecycle_state": (lifecycle or {}).get("lifecycle_state"),
+                        "reason_codes": list((lifecycle or {}).get("lifecycle_reason_codes") or ()),
+                        "pending_until_ms": (lifecycle or {}).get("pending_until_ms"),
+                        "timing_policy_hash": (lifecycle or {}).get("timing_policy_hash"),
+                    }
+                )
 
             # bucket per symbol per currency
             m = cash_secured_by_symbol_by_ccy.get(symbol) or {}
@@ -384,6 +406,20 @@ def build_position_risk_context(
                 else:
                     cash_secured_total_cny = None
 
+    pending_reservations, pending_conflicts_by_ccy = build_pending_cash_reservations(
+        raw_pending_reservation_items,
+        now_utc=observed_at_dt,
+        market_day_status_fn=scheduled_market_day_status,
+    )
+    if pending_conflicts_by_ccy:
+        for conflict_ccy, conflict_symbols in pending_conflicts_by_ccy.items():
+            for conflict_sym in conflict_symbols:
+                cash_secured_unavailable_by_symbol.setdefault(
+                    conflict_sym, "duplicate_pending_lot_conflict"
+                )
+                cash_secured_unavailable_by_ccy.setdefault(conflict_ccy, []).append(conflict_sym)
+        cash_secured_total_cny = None
+
     out = {
         "context_status": "available",
         "as_of_utc": observed_at_utc,
@@ -399,6 +435,7 @@ def build_position_risk_context(
             currency: sorted(set(symbols)) for currency, symbols in cash_secured_unavailable_by_ccy.items()
         },
         "cash_secured_pending_by_symbol_by_ccy": cash_secured_pending_by_symbol_by_ccy,
+        "cash_secured_pending_reservations": pending_reservations,
         "cash_secured_total_cny": cash_secured_total_cny,
         "exchange_rates": (rates or {}),
         "raw_selected_count": len(selected_items),

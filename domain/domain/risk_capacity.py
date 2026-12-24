@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from datetime import datetime
 import math
 import re
-from typing import Any, Callable, Mapping, Sequence
+from typing import Any, Callable, Iterable, Mapping, Sequence
 
 from domain.domain.trade_contract_identity import contract_share_quantity, require_option_multiplier
 from domain.domain.decision_state_fingerprint import canonical_sha256
@@ -108,6 +108,7 @@ def compute_sell_put_effective_cash(
     cash_required_native: Any = None,
     fx_status: str | None = None,
     cross_currency_fx_haircut_pct: Any = 0.0,
+    blocked_currencies: Iterable[str] = (),
 ) -> SellPutEffectiveCash:
     """Compute assignment capacity in the option's native currency.
 
@@ -116,6 +117,12 @@ def compute_sell_put_effective_cash(
     other currencies is used at 100% only when a usable FX observation exists.
     Missing/stale foreign-currency funds are excluded. They block the candidate
     only when the remaining known pool cannot cover one gross assignment.
+
+    When ``blocked_currencies`` is non-empty, strict single-currency isolation
+    applies while preserving monotonicity: positive balances in non-native
+    currencies are never borrowed, known deficits in blocked currencies fail
+    closed immediately, and known deficits in uncontaminated third currencies
+    are still deducted via FX (failing closed if FX is unavailable).
     """
 
     native = str(native_currency or "").strip().upper()
@@ -123,6 +130,26 @@ def compute_sell_put_effective_cash(
         native = "CNY"
     if not native:
         return SellPutEffectiveCash(False, "", None, "native_currency_missing")
+
+    blocked_items: list[str] = []
+    for raw_blocked in blocked_currencies or ():
+        code = str(raw_blocked or "").strip().upper()
+        if code == "RMB":
+            code = "CNY"
+        if not code:
+            continue
+        if code not in SUPPORTED_CASH_CURRENCIES:
+            return SellPutEffectiveCash(False, native, None, "cash_secured_currency_unknown")
+        blocked_items.append(code)
+    blocked = frozenset(blocked_items)
+    if native in blocked:
+        return SellPutEffectiveCash(
+            False,
+            native,
+            None,
+            f"cash_secured_currency_unavailable:{native}",
+        )
+
     cash = _normalized_currency_amounts(cash_by_currency)
     secured = _normalized_currency_amounts(cash_secured_by_currency or {})
     if cash is None or secured is None:
@@ -146,6 +173,51 @@ def compute_sell_put_effective_cash(
         if str(fx_status or "").strip().lower() in {"stale", "unavailable_stale"}
         else "fx_unavailable"
     )
+    if blocked:
+        blocked_tuple = tuple(sorted(blocked))
+        blocked_csv = ",".join(blocked_tuple)
+        for currency in sorted((set(cash) | set(secured) | set(blocked)) - {native}):
+            net_amount = cash.get(currency, 0.0) - secured.get(currency, 0.0)
+            if currency in blocked:
+                if net_amount < 0:
+                    return SellPutEffectiveCash(
+                        False,
+                        native,
+                        None,
+                        f"cross_currency_deficit_in_unavailable_currency:{currency}",
+                        blocked_tuple,
+                    )
+                continue
+            if net_amount >= 0:
+                continue
+            converted = convert_currency(net_amount, currency, native)
+            converted_value = _to_float(converted)
+            if converted_value is None or converted_value >= 0:
+                return SellPutEffectiveCash(
+                    False,
+                    native,
+                    None,
+                    f"cross_currency_secured_cash_{fx_unavailable_label}:"
+                    f"{currency}->{native}",
+                    blocked_tuple,
+                )
+            total_native += converted_value
+        if usable_component_count == 0 or (required is not None and total_native < required):
+            return SellPutEffectiveCash(
+                False,
+                native,
+                None,
+                f"cross_currency_cash_blocked_by_unavailable_currency:{blocked_csv}",
+                blocked_tuple,
+            )
+        return SellPutEffectiveCash(
+            True,
+            native,
+            max(0.0, total_native),
+            f"known_cash_only_cross_currency_blocked_by_unavailable_currency:{blocked_csv}",
+            blocked_tuple,
+        )
+
     for currency in sorted(set(cash) | set(secured)):
         net_amount = cash.get(currency, 0.0) - secured.get(currency, 0.0)
         if currency == native:
@@ -221,6 +293,7 @@ def compute_sell_put_cash_capacity(
     cash_free_total_cny: Any = None,
     cash_required_usd: Any = None,
     cash_free_usd: Any = None,
+    native_basis_prefix: str = "same_currency_then_fx",
 ) -> SellPutCashCapacity:
     """Decide whether a sell-put candidate has enough known cash headroom."""
 
@@ -231,7 +304,7 @@ def compute_sell_put_cash_capacity(
         accepted = req_native <= free_native
         return SellPutCashCapacity(
             accepted=accepted,
-            basis=f"same_currency_then_fx:{native_currency}",
+            basis=f"{native_basis_prefix}:{native_currency}",
             reason=("cash_supported" if accepted else "effective_native_cash_insufficient"),
             cash_required=req_native,
             cash_free=free_native,
@@ -822,6 +895,8 @@ class _WheelPutCashFacts:
     existing_secured: dict[str, float] | None
     fx_snapshot: Any
     available: bool
+    status: str = "unavailable"
+    blocked_currencies: frozenset[str] = frozenset()
 
 
 def _normalize_wheel_put_cash_facts(fact: Mapping[str, Any]) -> _WheelPutCashFacts:
@@ -834,9 +909,35 @@ def _normalize_wheel_put_cash_facts(fact: Mapping[str, Any]) -> _WheelPutCashFac
         fact.get("cash_secured_by_currency") or {}
     )
     fx_snapshot = fact.get("fx_snapshot")
+    raw_status = str(fact.get("status") or "").strip().lower()
+    raw_blocked = fact.get("blocked_currencies")
+    blocked_valid = True
+    blocked_set: set[str] = set()
+    if raw_blocked is None:
+        pass
+    elif isinstance(raw_blocked, (list, tuple, set, frozenset)):
+        for raw_item in raw_blocked:
+            if not isinstance(raw_item, str):
+                blocked_valid = False
+                break
+            ccy = raw_item.strip().upper()
+            if ccy == "RMB":
+                ccy = "CNY"
+            if not ccy or ccy not in SUPPORTED_CASH_CURRENCIES:
+                blocked_valid = False
+                break
+            blocked_set.add(ccy)
+    else:
+        blocked_valid = False
+    blocked_currencies = frozenset(blocked_set)
+    status_ok = (
+        (raw_status == "available" and not blocked_currencies)
+        or (raw_status == "partial" and bool(blocked_currencies) and blocked_valid)
+    )
     fact_available = (
         bool(account)
-        and str(fact.get("status") or "").strip().lower() == "available"
+        and status_ok
+        and blocked_valid
         and str(authority.get("status") or "").strip().lower() == "available"
         and bool(str(fact.get("cash_authority_hash") or "").strip())
         and cash is not None
@@ -852,6 +953,8 @@ def _normalize_wheel_put_cash_facts(fact: Mapping[str, Any]) -> _WheelPutCashFac
         existing_secured=existing_secured,
         fx_snapshot=fx_snapshot,
         available=fact_available,
+        status=raw_status if fact_available else "unavailable",
+        blocked_currencies=blocked_currencies if fact_available else frozenset(),
     )
 
 
@@ -865,20 +968,21 @@ def _wheel_put_cash_identity_hashes(
     ordinary_identity_rows = sorted(ordinary_rows, key=canonical_sha256)
     intent_identity_rows = sorted(intent_rows, key=canonical_sha256)
     wheel_identity_rows = sorted(wheel_rows, key=canonical_sha256)
-    capacity_identity_hash = canonical_sha256(
-        {
-            "schema_version": "wheel_put_cash_capacity.v1",
-            "account": facts.account,
-            "cash_authority": facts.authority,
-            "cash_authority_hash": facts.raw.get("cash_authority_hash"),
-            "cash_capacity_fact_identity_hash": facts.raw.get("capacity_identity_hash"),
-            "cash_by_currency": facts.cash,
-            "cash_secured_by_currency": facts.existing_secured,
-            "ordinary_put_claims": ordinary_identity_rows,
-            "active_wheel_put_intents": intent_identity_rows,
-            "fx_snapshot": dict(facts.fx_snapshot) if isinstance(facts.fx_snapshot, Mapping) else None,
-        }
-    )
+    capacity_identity_payload: dict[str, Any] = {
+        "schema_version": "wheel_put_cash_capacity.v1",
+        "account": facts.account,
+        "cash_authority": facts.authority,
+        "cash_authority_hash": facts.raw.get("cash_authority_hash"),
+        "cash_capacity_fact_identity_hash": facts.raw.get("capacity_identity_hash"),
+        "cash_by_currency": facts.cash,
+        "cash_secured_by_currency": facts.existing_secured,
+        "ordinary_put_claims": ordinary_identity_rows,
+        "active_wheel_put_intents": intent_identity_rows,
+        "fx_snapshot": dict(facts.fx_snapshot) if isinstance(facts.fx_snapshot, Mapping) else None,
+    }
+    if facts.blocked_currencies:
+        capacity_identity_payload["blocked_currencies"] = sorted(facts.blocked_currencies)
+    capacity_identity_hash = canonical_sha256(capacity_identity_payload)
     allocation_input_hash = canonical_sha256(
         {
             "capacity_identity_hash": capacity_identity_hash,
@@ -945,6 +1049,7 @@ def _grant_wheel_put_cash_claim(
         cash_required_native=unit_required,
         fx_status=str(facts.raw.get("fx_status") or ""),
         cross_currency_fx_haircut_pct=facts.raw.get("cross_currency_fx_haircut_pct", 0.0),
+        blocked_currencies=facts.blocked_currencies,
     )
     if not effective.available or effective.cash_free is None:
         result["allocation_reason"] = effective.reason
@@ -1084,7 +1189,11 @@ def allocate_wheel_put_cash_capacity(
     allocations = [allocations_by_index[index] for index in range(len(wheel_rows))]
     return {
         "account": facts.account,
-        "status": "available" if facts.available and not prior_invalid else "unavailable",
+        "status": (
+            "partial"
+            if facts.available and not prior_invalid and facts.blocked_currencies
+            else ("available" if facts.available and not prior_invalid else "unavailable")
+        ),
         "capacity_identity_hash": capacity_identity_hash,
         "allocation_input_hash": allocation_input_hash,
         "allocations": allocations,

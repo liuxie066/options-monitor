@@ -32,6 +32,7 @@ from domain.domain.engine import (
     EARNINGS_NEAR_EXPIRY_WINDOW_DAYS,
 )
 from domain.domain.risk_capacity import compute_sell_call_share_capacity, compute_sell_put_cash_capacity
+from domain.domain.cash_occupancy import project_cash_occupancy
 from domain.domain.cash_secured_utils import (
     cash_secured_unavailable_for_cash_snapshot,
 )
@@ -39,6 +40,7 @@ from domain.domain.symbol_identity import canonical_symbol, symbol_market
 from domain.storage import paths
 from src.application.multi_tick_audit import daily_brief_checkpoint, daily_brief_phase
 from src.application.scan_scheduler import next_daily_brief_fixed_report
+from src.application.scheduled_market_calendar import scheduled_market_day_status
 from src.application.portfolio_context_service import cash_snapshot_is_usable
 from src.application.cash_totals import sum_by_currency_to_cny
 from src.infrastructure.exchange_rates import project_exchange_rate_snapshot
@@ -1528,27 +1530,44 @@ def _build_funds(
         isinstance(ledger, Mapping) and not bool(ledger.get("fail_closed"))
     )
     secured_source_reliable = secured is not None and option_as_of is not None and ledger_reliable
-    secured_reliable = secured_source_reliable and unavailable_reliable
     unavailable_by_ccy = option_positions_context.get("cash_secured_unavailable_by_ccy")
-    blocked_currencies: set[str] = set()
-    scoped_unavailable = False
-    if isinstance(unavailable, Mapping) and isinstance(unavailable_by_ccy, Mapping):
-        mapped_symbols: set[str] = set()
-        for currency, symbols in unavailable_by_ccy.items():
-            if currency not in {"CNY", "HKD", "USD"} or not isinstance(symbols, list):
-                break
-            blocked_currencies.add(currency)
-            mapped_symbols.update(str(symbol) for symbol in symbols)
-        else:
-            scoped_unavailable = set(unavailable) <= mapped_symbols
+    as_of_values = [item for item in (portfolio_as_of, option_as_of) if item is not None]
+    occupancy_ledger_error = (
+        None
+        if secured_source_reliable
+        else (
+            "option_positions_as_of_missing"
+            if option_as_of is None
+            else ("option_position_ledger_unavailable" if not ledger_reliable else "option_cash_secured_unavailable")
+        )
+    )
+    account_label = (
+        str((option_positions_context.get("filters") or {}).get("account") or "").strip().lower()
+        if isinstance(option_positions_context.get("filters"), Mapping)
+        else ""
+    ) or None
+    occupancy = project_cash_occupancy(
+        account=account_label,
+        cash_by_currency=effective_cash if (cash_total_reliable and withdrawal_usable) else None,
+        option_ctx=option_positions_context,
+        cash_usable=cash_total_reliable,
+        withdrawal_usable=withdrawal_usable,
+        ledger_error=occupancy_ledger_error,
+        now_utc=max(as_of_values) if as_of_values else None,
+        market_day_status_fn=scheduled_market_day_status,
+    )
+    occupancy_dict = occupancy.to_dict()
+    secured_reliable = (
+        secured_source_reliable
+        and unavailable_reliable
+        and not occupancy.blocked_currencies
+    )
     reason = "ok"
-    opening: dict[str, float] = {}
-    if cash_total_reliable and withdrawal_usable and secured_source_reliable and (unavailable_reliable or scoped_unavailable):
-        opening = {
-            currency: float((effective_cash or {}).get(currency, 0.0)) - float((secured or {}).get(currency, 0.0))
-            for currency in sorted(set(effective_cash or {}) | set(secured or {}))
-            if currency not in blocked_currencies
-        }
+    opening: dict[str, float] = (
+        dict(occupancy.conservative_available_by_currency)
+        if cash_total_reliable and withdrawal_usable and secured_source_reliable
+        else {}
+    )
     if not secured_reliable:
         if reason == "ok":
             reason = "option_cash_secured_unavailable"
@@ -1614,7 +1633,6 @@ def _build_funds(
         ) if missing_pairs else "暂不支持所需币种折算"
     )
 
-    as_of_values = [item for item in (portfolio_as_of, option_as_of) if item is not None]
     return (
         {
             "as_of_utc": max(as_of_values).astimezone(timezone.utc).isoformat() if as_of_values else "",
@@ -1626,6 +1644,9 @@ def _build_funds(
                if isinstance(unavailable, Mapping) and unavailable else {}),
             "cash_secured_unavailable_by_ccy": dict(unavailable_by_ccy) if isinstance(unavailable_by_ccy, Mapping) else {},
             "cash_secured_pending_by_symbol_by_ccy": option_positions_context.get("cash_secured_pending_by_symbol_by_ccy") or {},
+            "cash_occupancy_scope_status": occupancy.scope_status,
+            "cash_occupancy_by_currency": occupancy_dict["by_currency"],
+            "pending_reservations": occupancy_dict["pending_reservations"],
             "option_opening_available_by_currency": opening,
             "cash_total_cny": cash_total_cny,
             "cash_secured_total_cny": secured_total_cny,

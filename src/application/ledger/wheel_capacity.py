@@ -2,6 +2,7 @@
 from __future__ import annotations
 from datetime import datetime, timezone
 from typing import Any, Mapping, Sequence
+from domain.domain.cash_occupancy import classify_cash_secured_availability
 from domain.domain.cash_secured_utils import normalize_cash_secured_total_by_ccy
 from domain.domain.decision_state_fingerprint import canonical_sha256
 from domain.domain.risk_capacity import allocate_wheel_put_cash_capacity
@@ -97,6 +98,10 @@ def build_shared_cash_capacity_fact(
         cash_secured = normalize_cash_secured_total_by_ccy(dict(option_context))
     except (TypeError, ValueError):
         cash_secured = None
+    availability = classify_cash_secured_availability(
+        option_context,
+        portfolio_ctx=portfolio_context,
+    )
     unavailable = option_context.get("cash_secured_unavailable_by_symbol")
     unavailable_valid = unavailable is None or isinstance(unavailable, Mapping)
     reservations: list[dict[str, Any]] = []
@@ -121,6 +126,7 @@ def build_shared_cash_capacity_fact(
     ).strip().lower()
     status = "available"
     reason = None
+    blocked_currencies: list[str] = []
     for condition, unavailable_reason in (
         (not withdrawal_reserve_is_usable(portfolio_context), "withdrawal_reserve_unavailable"),
         (not account_value or authority_account != account_value, "cash_authority_account_mismatch"),
@@ -130,13 +136,19 @@ def build_shared_cash_capacity_fact(
         (cash_secured is None, "cash_secured_positions_unavailable"),
         (option_context.get("context_status") not in (None, "available") or
          option_context.get("decision_snapshot_status") != "trusted", "option_decision_snapshot_unavailable"),
-        (not unavailable_valid or bool(unavailable), "option_cash_secured_unavailable"),
+        (not unavailable_valid, "option_cash_secured_unavailable"),
         (reservations_invalid, "wheel_put_intent_reservations_unavailable"),
         (not isinstance(fx_snapshot, Mapping), "fx_snapshot_unavailable"),
     ):
         if condition:
             status, reason = "unavailable", unavailable_reason
             break
+    if status == "available" and availability.scope_status == "unavailable":
+        status, reason = "unavailable", "option_cash_secured_unavailable"
+    elif status == "available" and availability.scope_status == "partial":
+        status = "partial"
+        reason = "option_cash_secured_partial_unavailable"
+        blocked_currencies = list(availability.blocked_currencies)
     cash_authority_hash = str(
         portfolio_context.get("capacity_identity_hash") or ""
     ).strip() or canonical_sha256(authority)
@@ -158,6 +170,7 @@ def build_shared_cash_capacity_fact(
         "decision_state_fingerprint": option_context.get("decision_state_fingerprint"),
         "wheel_intent_reservations": reservations,
         "fx_snapshot": normalized_fx,
+        **({"blocked_currencies": blocked_currencies} if blocked_currencies else {}),
         **({"cross_currency_fx_haircut_pct": haircut_pct} if haircut_pct > 0.0 else {}),
         "status": status,
         "reason": reason,

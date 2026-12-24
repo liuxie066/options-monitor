@@ -96,6 +96,9 @@ _CASH_HEADROOM_OUTPUT_CONTRACT = {
         "cash_secured_total_by_ccy",
         "cash_secured_usage_reliable",
         "cash_available_by_currency",
+        "cash_occupancy_scope_status",
+        "cash_occupancy_by_currency",
+        "pending_reservations",
         "cash_snapshot",
         "cash_source_observed_at",
         "cash_source_observation_status",
@@ -113,6 +116,9 @@ _CASH_HEADROOM_OUTPUT_CONTRACT = {
         "cash_secured_total_by_ccy",
         "cash_secured_usage_reliable",
         "cash_available_by_currency",
+        "cash_occupancy_scope_status",
+        "cash_occupancy_by_currency",
+        "pending_reservations",
         "cash_snapshot",
         "cash_source_observed_at",
         "cash_source_observation_status",
@@ -122,10 +128,12 @@ _CASH_HEADROOM_OUTPUT_CONTRACT = {
         "cny_conversion_complete",
         "cny_conversion_missing_rates",
         "cash_secured_unavailable_by_symbol",
+        "cash_secured_unavailable_by_ccy",
         "cash_secured_unavailable_reason",
     ],
     "missing_data_fields": [
         "cash_secured_unavailable_by_symbol",
+        "cash_secured_unavailable_by_ccy",
         "cash_secured_unavailable_reason",
         "cash_snapshot",
         "cash_source_observed_at",
@@ -164,8 +172,9 @@ QUERY_CASH_HEADROOM_TOOL = build_agent_tool(
         "Return sell-put cash usage and available/free cash summary from the canonical broker cash and OM ledger owners. "
         "账户现金担保问题必须查询本工具，不能用 PM cash/货基、旧回答或自行推算代替。"
         "account and market scope must match the user's request; clarify missing scope. "
-        "Check assessment.supported_claims, cash_snapshot, cash_secured_usage_reliable and cny_conversion_complete. "
+        "Check assessment.supported_claims, cash_snapshot, cash_secured_usage_reliable, cash_occupancy_scope_status and cny_conversion_complete. "
         "Quote only supported non-null metrics at cash_snapshot.source_observed_at; as_of_utc is evaluation time. "
+        "When assessment.status is cash_headroom_partial, quote only status=='available' currencies in cash_occupancy_by_currency without inferring contaminated currencies or cross-currency borrowing. "
         "Unavailable/stale evidence means 无法判断, not zero. Missing FX leaves CNY totals unknown, even if native currency is available. "
         "This is cash headroom, not full account capacity: no candidate-specific maximum contracts, stock cover, "
         "shared reservations or concentration approval. 合约符合条件不代表账户能卖。"
