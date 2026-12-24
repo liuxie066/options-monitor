@@ -57,7 +57,7 @@ def _valuation_receipt(accounts=None) -> dict:
         },
         "retrieved_at_utc": "2026-07-24T01:00:01Z",
         "scope": {"accounts": resolved, "holdings_scope": "non_futu",
-            "broker_inventory": {a: {"source": "feishu", "source_rows": 0,
+            "broker_inventory": {a: {"source": "sqlite", "source_rows": 0,
                 "read_at_utc": "2026-07-24T01:00:00Z", "brokers": []} for a in resolved},
             "holding_counts": {a: {"source_rows": 0, "included": 0, "zero_quantity": 0,
                 "excluded_futu": 0, "excluded_unknown_broker": 0, "unsupported": 0} for a in resolved}},
@@ -84,7 +84,7 @@ def _non_futu_receipt() -> dict:
     read_at = "2026-07-24T01:00:00Z"
     receipt["scope"].update({
         "holdings_scope": "non_futu", "holding_counts": {"lx": counts},
-        "broker_inventory": {"lx": {"source": "feishu", "source_rows": 2, "read_at_utc": read_at,
+        "broker_inventory": {"lx": {"source": "sqlite", "source_rows": 2, "read_at_utc": read_at,
                                     "brokers": [{"broker": "Futu", "classification": "futu", "row_count": 1},
                                                 {"broker": "银行", "classification": "non_futu", "row_count": 1}]}},
     })
@@ -518,3 +518,47 @@ def test_non_futu_inventory_accepts_consistent_valid_holdings(call_kwargs, holdi
     result = client.read_valuation_evidence(accounts=["lx"], supplemental_codes=[], price_timeout=10, **call_kwargs)
     assert len(result["holdings"]) == 1
     assert result["holdings"][0]["record_id"] == "r2"
+
+
+@pytest.mark.parametrize(
+    "source_mutation",
+    [
+        lambda inv: inv.update(source="feishu"),
+        lambda inv: inv.update(source=""),
+        lambda inv: inv.update(source=None),
+        lambda inv: inv.update(source="SQLITE"),
+        lambda inv: inv.update(source=" sqlite "),
+        lambda inv: inv.update(source="unknown"),
+        lambda inv: inv.update(source=123),
+        lambda inv: inv.update(source=True),
+        lambda inv: inv.pop("source"),
+    ],
+    ids=[
+        "feishu",
+        "empty",
+        "none",
+        "upper_sqlite",
+        "spaced_sqlite",
+        "unknown",
+        "int",
+        "bool",
+        "missing_key",
+    ],
+)
+def test_non_futu_inventory_rejects_non_sqlite_source(source_mutation) -> None:
+    receipt = _non_futu_receipt()
+    source_mutation(receipt["scope"]["broker_inventory"]["lx"])
+    client = PortfolioManagementClient(urlopen_fn=lambda *_args, **_kwargs: _Response(receipt))
+    with pytest.raises(PortfolioManagementProtocolError, match="PM non_futu source inventory is invalid"):
+        client.read_valuation_evidence(accounts=["lx"], supplemental_codes=[], price_timeout=10,
+                                       holdings_scope="non_futu")
+
+
+def test_non_futu_inventory_accepts_sqlite_source() -> None:
+    receipt = _non_futu_receipt()
+    assert receipt["scope"]["broker_inventory"]["lx"]["source"] == "sqlite"
+    client = PortfolioManagementClient(urlopen_fn=lambda *_args, **_kwargs: _Response(receipt))
+    result = client.read_valuation_evidence(accounts=["lx"], supplemental_codes=[], price_timeout=10,
+                                            holdings_scope="non_futu")
+    assert result["scope"]["broker_inventory"]["lx"]["source"] == "sqlite"
+    assert result["scope"]["holding_counts"]["lx"]["included"] == 1

@@ -356,7 +356,7 @@ def _validate_non_futu_inventory(item: Mapping[str, Any], accounts: list[str]) -
             raise PortfolioManagementProtocolError("PM non_futu broker inventory is incomplete")
         brokers = source.get("brokers")
         rows = status.get("source_rows")
-        if source.get("source") != "feishu" or not isinstance(brokers, list) or not isinstance(rows, list) or status.get("holding_counts") != count:
+        if source.get("source") != "sqlite" or not isinstance(brokers, list) or not isinstance(rows, list) or status.get("holding_counts") != count:
             raise PortfolioManagementProtocolError("PM non_futu source inventory is invalid")
         _require_timestamp(source.get("read_at_utc"), "PM non_futu source read_at_utc")
         grouped: dict[tuple[str, str], int] = {}
