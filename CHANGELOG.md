@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+## 4.6.116 - 2026-12-25
+
+### Breaking Changes
+- PM `non_futu` 持仓估值证据契约对齐 Mino SQLite，改为仅接受 `source == "sqlite"`（不再接受旧版 `"feishu"` 数据源），修复 `sy`/`lx` Position Sizing 持续失效问题，飞书 Bot 零影响（#1589）。
+
+### New Features
+- 新增港美股期权到期待交收期间的跨市场资金占用统一投影（`confirmed`、`pending_reserved_cap`、`conservative_available` 与下次核查时间）及严格单币种隔离，对齐资金查询、每日决策简报与港美股开仓判断（#1587）。
+
+### Bug Fixes
+- 修复领域层策略重评对已落账 `origin="rule"` Wheel Call 的误判问题：精准豁免无意图且已满容量（`eligible is False` 且 `wheel_branch_capacity_exceeded`）的旧分支，避免误触发 `late_competing_evidence` 与联锁冲突，同时保留全部真实竞争与既有 `conflict` fail-closed（#1589）。
+
 ## 4.6.115 - 2026-12-24
 
 ### New Features
