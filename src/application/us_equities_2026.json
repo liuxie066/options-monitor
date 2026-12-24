@@ -1,0 +1,40 @@
+{
+  "schema_version": "us_equities_scheduled_calendar.v1",
+  "dataset_version": "NYSE_NASDAQ_2026_SCHEDULED_v1",
+  "market": "US",
+  "venue": "NYSE_NASDAQ_EQUITIES",
+  "timezone": "America/New_York",
+  "coverage_start": "2026-01-01",
+  "coverage_end": "2026-12-31",
+  "schedule_basis": "NYSE and Nasdaq official 2026 equity holiday and 13:00 America/New_York early-close schedule.",
+  "weekend_closed": [
+    5,
+    6
+  ],
+  "closed_dates": [
+    "2026-01-01",
+    "2026-01-19",
+    "2026-02-16",
+    "2026-04-03",
+    "2026-05-25",
+    "2026-06-19",
+    "2026-07-03",
+    "2026-09-07",
+    "2026-11-26",
+    "2026-12-25"
+  ],
+  "half_days": [
+    "2026-11-27",
+    "2026-12-24"
+  ],
+  "limits": [
+    "Scheduled regular underlying-equity sessions; does not predict unscheduled emergency closures.",
+    "July 4, 2026 falls on a Saturday, so Friday, July 3, 2026 is a full-day observed Independence Day closure rather than an early close.",
+    "Half-day equity early closes end regular trading at 13:00 America/New_York."
+  ],
+  "source": {
+    "publisher": "New York Stock Exchange / Nasdaq",
+    "title": "Holidays & Trading Hours (2026)",
+    "url": "https://www.nyse.com/trade/hours-calendars"
+  }
+}

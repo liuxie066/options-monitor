@@ -582,6 +582,7 @@ def main(
             or trigger_kind != "scheduled" or no_send or symbols_arg or not accounts
             or not isinstance(account_outcomes, list)
             or any(not isinstance(row, dict) for row in account_outcomes)
+            or any(type(row.get("scan_ok")) is not bool for row in account_outcomes)
             or sorted(row.get("account", "") for row in account_outcomes) != sorted(accounts)):
             return
         write_child_tick_completion(base=base, wrapper_run_id=wrapper_run_id, inner_run_id=inner_run_id,
@@ -1100,7 +1101,7 @@ def main(
         publish_scheduler_skips(tuple(
             row["account"] for row in account_execution.account_metrics
             if row.get("account") in account_ids
-            and row.get("scan_outcome") == "scheduler_skipped"
+            and row.get("scan_outcome") in {"scheduler_skipped", "market_closed_skipped"}
             and row.get("ran_scan") is False and row.get("ran_pipeline") is False
         ))
     return rc

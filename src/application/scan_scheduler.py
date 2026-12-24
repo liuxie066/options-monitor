@@ -9,6 +9,11 @@ from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from src.application.agent_tool_contracts import AgentToolError
+from src.application.scheduled_market_calendar import (
+    half_day_close_time,
+    market_code_for_timezone,
+    scheduled_market_day_status,
+)
 
 
 @dataclass
@@ -248,15 +253,56 @@ def _resolve_run_window(schedule_cfg: dict) -> tuple[time, time, list[tuple[time
     return start, end, _parse_breaks(run_window.get('breaks'))
 
 
-def is_run_window_open(now_market: datetime, run_start: time, run_end: time, breaks: list[tuple[time, time]] | None = None) -> bool:
+def _resolve_day_window(
+    day: date,
+    *,
+    market: str | None,
+    run_start: time,
+    run_end: time,
+    breaks: list[tuple[time, time]] | None,
+) -> tuple[bool, time, time, list[tuple[time, time]], bool]:
+    """Resolve effective session bounds for one market-local date.
+
+    Returns (is_trading_day, effective_start, effective_end, effective_breaks, is_early_close).
+    """
+    day_breaks = list(breaks or [])
+    status = scheduled_market_day_status(market, day)
+    if status == "closed":
+        return False, run_start, run_end, day_breaks, False
+    if status == "half_day":
+        early_close = half_day_close_time(market)
+        if early_close is not None and early_close < run_end:
+            narrowed_breaks = [(bs, be) for bs, be in day_breaks if bs < early_close]
+            return True, run_start, early_close, narrowed_breaks, True
+    return True, run_start, run_end, day_breaks, False
+
+
+def is_run_window_open(
+    now_market: datetime,
+    run_start: time,
+    run_end: time,
+    breaks: list[tuple[time, time]] | None = None,
+    *,
+    market: str | None = None,
+) -> bool:
     """Return whether the business run window is open."""
-    if now_market.weekday() >= 5:
+    is_trading_day, effective_start, effective_end, effective_breaks, is_early_close = _resolve_day_window(
+        now_market.date(),
+        market=market,
+        run_start=run_start,
+        run_end=run_end,
+        breaks=breaks,
+    )
+    if not is_trading_day:
         return False
     current = now_market.time()
-    if not (run_start <= current <= run_end):
+    if is_early_close:
+        if not (effective_start <= current < effective_end):
+            return False
+    elif not (effective_start <= current <= effective_end):
         return False
 
-    for break_start, break_end in breaks or []:
+    for break_start, break_end in effective_breaks:
         if _time_in_range(current, break_start, break_end) and current != break_end:
             return False
     return True
@@ -283,9 +329,9 @@ def _market_session_dt(now_market: datetime, market_tz: ZoneInfo, session_time: 
     return datetime.combine(now_market.date(), session_time, tzinfo=market_tz)
 
 
-def _next_trading_day(day):
+def _next_trading_day(day: date, *, market: str | None = None) -> date:
     next_day = day + timedelta(days=1)
-    while next_day.weekday() >= 5:
+    while scheduled_market_day_status(market, next_day) == "closed":
         next_day += timedelta(days=1)
     return next_day
 
@@ -330,9 +376,19 @@ def _scheduled_report_targets(
     breaks: list[tuple[time, time]],
     run_points: dict,
     gates: object,
+    market: str | None = None,
 ) -> list[datetime]:
-    start_dt = _market_session_dt(now_market, market_tz, run_start)
-    end_dt = _market_session_dt(now_market, market_tz, run_end)
+    is_trading_day, eff_start, eff_end, eff_breaks, _is_early_close = _resolve_day_window(
+        now_market.date(),
+        market=market,
+        run_start=run_start,
+        run_end=run_end,
+        breaks=breaks,
+    )
+    if not is_trading_day:
+        return []
+    start_dt = _market_session_dt(now_market, market_tz, eff_start)
+    end_dt = _market_session_dt(now_market, market_tz, eff_end)
     targets: list[datetime] = []
     if 'start_plus_min' in run_points:
         targets.append(start_dt + timedelta(minutes=max(int(run_points.get('start_plus_min') or 0), 0)))
@@ -353,7 +409,7 @@ def _scheduled_report_targets(
     return [
         target
         for target in targets
-        if is_run_window_open(target, run_start, run_end, breaks)
+        if is_run_window_open(target, run_start, run_end, eff_breaks, market=market)
         and _target_allowed_by_gates(target=target, window_start_dt=start_dt, gates=gates)
     ]
 
@@ -362,7 +418,9 @@ def next_daily_brief_fixed_report(*, schedule_cfg: dict, now_utc: datetime) -> s
     """Return the next configured fixed report, excluding candidate checks and send cutoffs."""
     if not schedule_cfg or not schedule_cfg.get('enabled', True):
         return None
-    market_tz = ZoneInfo(str(schedule_cfg.get('timezone') or 'America/New_York'))
+    tz_name = str(schedule_cfg.get('timezone') or 'America/New_York')
+    market_tz = ZoneInfo(tz_name)
+    market = market_code_for_timezone(tz_name)
     now_market = now_utc.astimezone(market_tz)
     run_start, run_end, breaks = _resolve_run_window(schedule_cfg)
     run_points = schedule_cfg.get('run_points')
@@ -370,15 +428,16 @@ def next_daily_brief_fixed_report(*, schedule_cfg: dict, now_utc: datetime) -> s
         run_points = {'start_plus_min': 10, 'hourly_minute': 0, 'end_minus_min': 10}
     gates = schedule_cfg.get('gates') if isinstance(schedule_cfg.get('gates'), list) else []
     day_cursor = now_market
-    for _ in range(8):
+    for _ in range(15):
         reports = _scheduled_report_targets(
             now_market=day_cursor, market_tz=market_tz, run_start=run_start,
             run_end=run_end, breaks=breaks, run_points=run_points, gates=gates,
+            market=market,
         )
         following = [target for target in reports if target > now_market]
         if following:
             return to_iso(min(following))
-        day_cursor = datetime.combine(_next_trading_day(day_cursor.date()), time(0), tzinfo=market_tz)
+        day_cursor = datetime.combine(_next_trading_day(day_cursor.date(), market=market), time(0), tzinfo=market_tz)
     return None
 
 
@@ -387,9 +446,18 @@ def daily_brief_recovery_cutoff(*, schedule_cfg: dict, scheduled_target_market: 
     target = datetime.fromisoformat(scheduled_target_market)
     if target.tzinfo is None:
         raise ValueError("scheduled report target must include a timezone")
-    market_tz = ZoneInfo(str(schedule_cfg.get('timezone') or 'America/New_York'))
+    tz_name = str(schedule_cfg.get('timezone') or 'America/New_York')
+    market_tz = ZoneInfo(tz_name)
+    market = market_code_for_timezone(tz_name)
     target = target.astimezone(market_tz)
     run_start, run_end, breaks = _resolve_run_window(schedule_cfg)
+    _is_open, eff_start, eff_end, _eff_breaks, _is_early = _resolve_day_window(
+        target.date(),
+        market=market,
+        run_start=run_start,
+        run_end=run_end,
+        breaks=breaks,
+    )
     run_points = schedule_cfg.get('run_points')
     if not isinstance(run_points, dict) or not run_points:
         run_points = {'start_plus_min': 10, 'hourly_minute': 0, 'end_minus_min': 10}
@@ -397,9 +465,10 @@ def daily_brief_recovery_cutoff(*, schedule_cfg: dict, scheduled_target_market: 
     reports = _scheduled_report_targets(
         now_market=target, market_tz=market_tz, run_start=run_start,
         run_end=run_end, breaks=breaks, run_points=run_points, gates=gates,
+        market=market,
     )
-    start = _market_session_dt(target, market_tz, run_start)
-    boundaries = [_market_session_dt(target, market_tz, run_end)]
+    start = _market_session_dt(target, market_tz, eff_start)
+    boundaries = [_market_session_dt(target, market_tz, eff_end)]
     boundaries.extend(report for report in reports if report > target)
     boundaries.extend(
         cutoff for gate in gates if isinstance(gate, dict)
@@ -416,9 +485,19 @@ def _scheduled_candidate_check_targets(
     run_end: time,
     breaks: list[tuple[time, time]],
     gates: object,
+    market: str | None = None,
 ) -> list[datetime]:
-    start_dt = _market_session_dt(now_market, market_tz, run_start)
-    end_dt = _market_session_dt(now_market, market_tz, run_end)
+    is_trading_day, eff_start, eff_end, eff_breaks, _is_early_close = _resolve_day_window(
+        now_market.date(),
+        market=market,
+        run_start=run_start,
+        run_end=run_end,
+        breaks=breaks,
+    )
+    if not is_trading_day:
+        return []
+    start_dt = _market_session_dt(now_market, market_tz, eff_start)
+    end_dt = _market_session_dt(now_market, market_tz, eff_end)
     cursor = start_dt.replace(minute=30, second=0, microsecond=0)
     if cursor < start_dt:
         cursor += timedelta(hours=1)
@@ -430,7 +509,7 @@ def _scheduled_candidate_check_targets(
     return [
         target
         for target in targets
-        if is_run_window_open(target, run_start, run_end, breaks)
+        if is_run_window_open(target, run_start, run_end, eff_breaks, market=market)
         and _target_allowed_by_gates(target=target, window_start_dt=start_dt, gates=gates)
     ]
 
@@ -444,6 +523,7 @@ def _scheduled_scan_targets(
     breaks: list[tuple[time, time]],
     run_points: dict,
     gates: object,
+    market: str | None = None,
 ) -> tuple[list[datetime], set[datetime]]:
     report_targets = _scheduled_report_targets(
         now_market=now_market,
@@ -453,6 +533,7 @@ def _scheduled_scan_targets(
         breaks=breaks,
         run_points=run_points,
         gates=gates,
+        market=market,
     )
     candidate_targets = _scheduled_candidate_check_targets(
         now_market=now_market,
@@ -461,6 +542,7 @@ def _scheduled_scan_targets(
         run_end=run_end,
         breaks=breaks,
         gates=gates,
+        market=market,
     )
     return sorted(set(report_targets) | set(candidate_targets)), set(report_targets)
 
@@ -551,9 +633,10 @@ def _next_target_after(
     breaks: list[tuple[time, time]],
     run_points: dict,
     gates: object,
+    market: str | None = None,
 ) -> datetime:
     day_cursor = now_market
-    for _ in range(8):
+    for _ in range(15):
         targets, _report_targets = _scheduled_scan_targets(
             now_market=day_cursor,
             market_tz=market_tz,
@@ -562,12 +645,13 @@ def _next_target_after(
             breaks=breaks,
             run_points=run_points,
             gates=gates,
+            market=market,
         )
         for target in targets:
             if target > now_market:
                 return target.astimezone(timezone.utc)
 
-        next_day = _next_trading_day(day_cursor.date())
+        next_day = _next_trading_day(day_cursor.date(), market=market)
         day_cursor = datetime.combine(next_day, time(0, 0), tzinfo=market_tz)
 
     return now_market.astimezone(timezone.utc) + timedelta(days=1)
@@ -608,16 +692,25 @@ def decide(
     force: bool = False,
 ) -> SchedulerDecision:
     schedule_enabled = bool(schedule_cfg.get('enabled', True))
-    market_tz = ZoneInfo(str(schedule_cfg.get('timezone') or 'America/New_York'))
+    tz_name = str(schedule_cfg.get('timezone') or 'America/New_York')
+    market_tz = ZoneInfo(tz_name)
+    market = market_code_for_timezone(tz_name)
     now_market = now_utc.astimezone(market_tz)
 
     bj_tz = ZoneInfo(str(schedule_cfg.get('beijing_timezone') or 'Asia/Shanghai'))
     now_bj = now_utc.astimezone(bj_tz)
 
     run_start, run_end, breaks = _resolve_run_window(schedule_cfg)
+    _is_trading_day, eff_start, eff_end, _eff_breaks, _is_early_close = _resolve_day_window(
+        now_market.date(),
+        market=market,
+        run_start=run_start,
+        run_end=run_end,
+        breaks=breaks,
+    )
     in_run_window = bool(
         schedule_enabled
-        and is_run_window_open(now_market, run_start, run_end, breaks)
+        and is_run_window_open(now_market, run_start, run_end, breaks, market=market)
     )
     run_points = schedule_cfg.get('run_points') if isinstance(schedule_cfg.get('run_points'), dict) else {}
     if not run_points:
@@ -639,6 +732,7 @@ def decide(
         breaks=breaks,
         run_points=run_points,
         gates=gates,
+        market=market,
     )
     due_targets = [
         target for target in targets
@@ -667,6 +761,7 @@ def decide(
             breaks=breaks,
             run_points=run_points,
             gates=gates,
+            market=market,
         )
     elif not in_run_window:
         should_run_scan = False
@@ -680,6 +775,7 @@ def decide(
             breaks=breaks,
             run_points=run_points,
             gates=gates,
+            market=market,
         )
     elif due_target is None:
         should_run_scan = False
@@ -696,6 +792,7 @@ def decide(
                 breaks=breaks,
                 run_points=run_points,
                 gates=gates,
+                market=market,
             )
         )
     else:
@@ -718,6 +815,7 @@ def decide(
                     breaks=breaks,
                     run_points=run_points,
                     gates=gates,
+                    market=market,
                 )
             else:
                 next_run = next_target.astimezone(timezone.utc)
@@ -729,8 +827,8 @@ def decide(
             )
             next_run = now_utc
 
-    start_dt_market = datetime.combine(now_market.date(), run_start, tzinfo=market_tz)
-    end_dt_market = datetime.combine(now_market.date(), run_end, tzinfo=market_tz)
+    start_dt_market = datetime.combine(now_market.date(), eff_start, tzinfo=market_tz)
+    end_dt_market = datetime.combine(now_market.date(), eff_end, tzinfo=market_tz)
 
     return SchedulerDecision(
         now_utc=to_iso(now_utc),
