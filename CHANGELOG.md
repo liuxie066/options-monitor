@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+## 4.6.118 - 2026-12-25
+
+### New Features
+- 开仓候选新增只读「波动率状态标签」（基于 RV 斜率与零新增 OpenD 调用的轻量本地 ATM IV 每日观测、jump-robust 跳空污染识别、跨财报精确日期补显与极简最多 1 行渲染，不改变任何开仓硬拒规则）（#1606）。
+
+### Improvements
+- 修复 `archive_bounded` 主机名比对改用 `socket.gethostname()` 并补充诊断信息，同时清理标准发布测试计划中对已删除 `tests/test_layered_config.py` 的残留引用（#1605）。
+
+### Bug Fixes
+- 在 `domain/domain/trade_execution.py` 拒绝空或纯空白 `evidence_refs` 字符串并同步 `projector_implementation` 语义指纹（#1603）。
+- 修复 `option-positions attribution` 直调未透传 `--runtime-root`、`BotHostStore`/`connect_inbound_sqlite` 未显式开启 `PRAGMA secure_delete = ON`、`config_review` 时间戳截断至秒级、`feishu_bot` 未排除 `bool`/HTTP `408` 导致重复回退及 `research/facade` `_healthcheck_tool` 缺少 3 项必需参数（#1605）。
+
 ## 4.6.117 - 2026-12-25
 
 ### New Features
