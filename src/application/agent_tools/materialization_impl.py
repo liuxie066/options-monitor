@@ -35,6 +35,7 @@ from src.application.performance.query import (
     option_performance_report_now_ms as option_performance_report_now_ms,
     option_performance_report_tool as query_local_option_performance,
 )
+from src.application.runtime_config_freshness import infer_runtime_config_market
 
 
 def scan_summary_rows(summary_rows: list[dict[str, Any]], *, as_float: Callable[[Any], float | None]) -> dict[str, Any]:
@@ -163,7 +164,7 @@ def capture_option_performance_evidence(
     evidence_collector=collect_current_performance_evidence,
 ) -> tuple[dict[str, Any], list[str], dict[str, Any]]:
     report_payload = {
-        "config_key": payload.get("config_key") or "us",
+        "config_key": payload.get("config_key"),
         "config_path": payload.get("config_path"),
         "data_config": payload.get("data_config"),
         "account": payload.get("account"),
@@ -221,8 +222,13 @@ def capture_option_performance_evidence(
     data["schema_version"] = "option_performance_evidence_capture.output.v1"
     data["dry_run"] = not bool(apply)
     data["collection"] = collection.to_dict()
+    resolved_config_key = (
+        request["config_key"]
+        or infer_runtime_config_market(config_path=config_path, config=cfg)
+        or "us"
+    )
     data["scope"] = {
-        "config_key": request["config_key"],
+        "config_key": resolved_config_key,
         "account": request.get("account"),
         "broker": request.get("broker"),
     }

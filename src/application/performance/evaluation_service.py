@@ -6,7 +6,7 @@ from collections import defaultdict
 from domain.domain.performance.evaluation_window import precedes_cutoff, inception_window
 from src.application.performance.query_contracts import PerformanceQueryError
 
-from domain.domain.performance.evaluation import account_evaluation, metric
+from domain.domain.performance.evaluation import account_evaluation, has_evidence_refs, metric
 from domain.domain.performance.evaluation_rolls import evaluate_roll_steps, quality_roll_links
 from domain.domain.performance.evaluation_risk import evaluate_daily_risk
 from domain.domain.performance.evaluation_quality import cycle_quality, cycle_branches
@@ -251,7 +251,7 @@ def build_evaluation_report(repo, *, period, accounts, broker, config_key, evide
     for binding in bindings:
         daily = []
         cutoffs = binding.get("daily_cutoffs_ms", [])
-        valid_calendar = (not binding.get("_binding_conflict") and bool(binding.get("calendar_evidence_refs")) and len(cutoffs) >= 2
+        valid_calendar = (not binding.get("_binding_conflict") and has_evidence_refs(binding, "calendar_evidence_refs") and len(cutoffs) >= 2
                           and cutoffs == sorted(set(cutoffs)) and cutoffs[0] == period.effective_start_at_ms
                           and cutoffs[-1] == period.effective_end_exclusive_at_ms)
         if valid_calendar:

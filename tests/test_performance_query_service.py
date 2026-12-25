@@ -902,3 +902,71 @@ def test_income_basis_survives_control_service_tool_and_model(service, monkeypat
     assert response["data"]["basis"] == basis and metric in response["data"]
     assert not (({"terminated_option_net_income", "period_option_net_cashflow", "option_net_cashflow"} - {metric})
                 & response["data"].keys())
+
+
+def test_query_server_infers_hk_from_custom_config_path_and_enforces_scope(tmp_path, monkeypatch):
+    monkeypatch.setenv("OM_RUNTIME_ROOT", str(tmp_path))
+    monkeypatch.delenv("OM_PERFORMANCE_SERVICE_URL", raising=False)
+    path = tmp_path / "output_shared/state/option_positions.sqlite3"
+    writer = SQLiteOptionPositionsRepository(path)
+    event = _event("open-hk", "open", "2026-09-01T10:00:00")
+    writer.upsert_trade_event(replace(event, lot_id="lot-hk"))
+    close = _event("close-hk", "close", "2026-09-02T10:00:00", target_lot_id="lot-hk")
+    writer.upsert_trade_event(close)
+
+    custom_hk = tmp_path / "custom.json"
+    custom_hk.write_text(
+        json.dumps(
+            {
+                "_generated": {
+                    "schema_version": "runtime_config.generated.v1",
+                    "source_format": "yaml",
+                    "market": "hk",
+                },
+                "accounts": ["lx"],
+                "portfolio": {
+                    "account": "lx",
+                    "accounts": {"lx": {"type": "futu"}},
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # Blank or missing config_path with config_key=None fails closed with INPUT_ERROR.
+    for bad_path in (None, "", "   "):
+        with pytest.raises(PerformanceQueryError) as caught:
+            query_http.create_performance_query_server(
+                config_key=None, config_path=bad_path, token=TOKEN, port=0
+            )
+        assert caught.value.code == "INPUT_ERROR"
+
+    # Uninferable market after load_runtime_config fails closed with INPUT_ERROR (never defaults to "us").
+    monkeypatch.setattr(
+        query_http,
+        "load_runtime_config",
+        lambda **_kw: (tmp_path / "opaque.json", {"accounts": ["lx"], "portfolio": {}}),
+    )
+    with pytest.raises(PerformanceQueryError) as uninferable:
+        query_http.create_performance_query_server(
+            config_key=None, config_path=tmp_path / "opaque.json", token=TOKEN, port=0
+        )
+    assert uninferable.value.code == "INPUT_ERROR"
+    monkeypatch.undo()
+    monkeypatch.setenv("OM_RUNTIME_ROOT", str(tmp_path))
+    monkeypatch.delenv("OM_PERFORMANCE_SERVICE_URL", raising=False)
+
+    # Non-standard filename HK config binds hk scope cleanly.
+    server = query_http.create_performance_query_server(
+        config_key=None, config_path=custom_hk, token=TOKEN, port=0
+    )
+    with _running(server) as url:
+        status_hk, body_hk = _request(url, {"period": "month", "month": "2026-09", "config_key": "hk"})
+        assert status_hk == 200 and body_hk["ok"] is True
+        assert body_hk["data"]["scope"]["config_key"] == "hk"
+
+        status_us, body_us = _request(url, {"period": "month", "month": "2026-09", "config_key": "us"})
+        assert status_us == 403 and body_us["error"]["code"] == "SCOPE_ERROR"
+
+        status_omitted, body_omitted = _request(url, {"period": "month", "month": "2026-09"})
+        assert status_omitted == 403 and body_omitted["error"]["code"] == "SCOPE_ERROR"

@@ -2004,3 +2004,59 @@ def test_frozen_missing_symbol_never_reads_live_csv(tmp_path):
     path.write_text("symbol,option_type\nNVDA,call\n")
     with pytest.raises(FrozenRequiredDataUnavailable, match="symbol_entry_missing"):
         _load_required_data_rows(input_root=tmp_path, symbol="NVDA", mode="call", frames={})
+
+
+def test_wheel_capacity_has_no_duplicate_dict_keys_and_preserves_batch_generation_hash():
+    import ast
+    from pathlib import Path
+    from src.application.wheel.capacity import finalize_wheel_capacity
+
+    source = Path("src/application/wheel/capacity.py").read_text(encoding="utf-8")
+    tree = ast.parse(source)
+    duplicates: list[tuple[str, int, int]] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Dict):
+            seen: dict[str, int] = {}
+            for key in node.keys:
+                if isinstance(key, ast.Constant) and isinstance(key.value, str):
+                    if key.value in seen:
+                        duplicates.append((key.value, seen[key.value], key.lineno))
+                    seen[key.value] = key.lineno
+    assert duplicates == []
+
+    expected_hash = "b" * 64
+    result = finalize_wheel_capacity(
+        account="lx",
+        wheel_read_model={
+            "wheel_branches": [
+                {
+                    "symbol": "NVDA",
+                    "stock_lot_id": "lot-1",
+                    "wheel_branch_id": "branch-1",
+                    "direction": "call",
+                    "batch_generation_hash": expected_hash,
+                    "projection_hash": "c" * 64,
+                    "shares_remaining": 100,
+                    "phase": "covered_call_ready",
+                    "reason_codes": [],
+                }
+            ],
+            "assigned_stock_projection": {"_all_assigned_stock_lots": []},
+        },
+        wheel_scan={
+            "scope_results": [
+                {
+                    "stock_lot_id": "lot-1",
+                    "symbol": "NVDA",
+                    "status": "completed",
+                    "reason_code": None,
+                }
+            ],
+            "raw_candidates": {},
+            "capacity_claims": [],
+        },
+        opening_call_candidates=[],
+        coverage_facts=[],
+    )
+    assert len(result["batches"]) == 1
+    assert result["batches"][0]["batch_generation_hash"] == expected_hash

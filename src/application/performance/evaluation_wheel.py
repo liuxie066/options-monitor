@@ -6,7 +6,7 @@ from decimal import Decimal
 from domain.domain.assigned_stock import assigned_stock_lot_id_for_event, parse_event_at_ms
 from domain.domain.ledger.events import persisted_stock_settlement
 from domain.domain.ledger.events import lot_id_for_open_event
-from domain.domain.performance.evaluation import metric, number
+from domain.domain.performance.evaluation import has_evidence_refs, metric, number
 from domain.domain.performance.evaluation_wheel import project_evaluation_wheel
 
 
@@ -76,7 +76,7 @@ def _wheel_perspectives(metadata, *, projection, option_lots, stock_lots, accoun
             if (key.account != instance["account"] or key.broker != instance.get("broker")
                     or key.underlying_symbol != instance.get("symbol") or opened.currency != instance.get("currency")
                     or opened.position_side != "short" or key.option_type not in {"put", "call"}
-                    or not binding.get("evidence_refs") or not binding.get("branch_id")):
+                    or not has_evidence_refs(binding) or not binding.get("branch_id")):
                 missing.append("wheel_binding_unverified")
                 continue
             try:
@@ -129,6 +129,8 @@ def _wheel_perspectives(metadata, *, projection, option_lots, stock_lots, accoun
                 if fraction != 1 and key.option_type == "put" and allocation.close_event_id not in binding.get("terminal_contracts", {}):
                     missing.append("wheel_partial_put_terminal_unverified")
                     continue
+                if allocated == 0:
+                    continue
                 quantity = allocated if key.option_type == "put" else allocated * delivery
                 assigned = allocation.close_type in {"assignment", "exercise"}
                 if allocation.close_type in {"cause_pending", "unknown"}:
@@ -168,7 +170,7 @@ def _wheel_perspectives(metadata, *, projection, option_lots, stock_lots, accoun
                 continue
             sale = stock_by_event.get(sale_binding.get("stock_event_id"))
             if (sale is None or sale.get("account") != instance["account"] or sale.get("broker") != instance["broker"]
-                    or sale.get("stock_lot_id") != sale_binding.get("stock_lot_id") or not sale_binding.get("evidence_refs")):
+                    or sale.get("stock_lot_id") != sale_binding.get("stock_lot_id") or not has_evidence_refs(sale_binding)):
                 missing.append("wheel_stock_sale_binding_unverified")
                 continue
             shares = number(sale_binding["shares"])

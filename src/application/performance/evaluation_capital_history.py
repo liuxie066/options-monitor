@@ -155,7 +155,7 @@ def portfolio_concentration(snapshot, facts, *, period, accounts, broker, projec
         try:
             seen_brokers = set()
             for row in rows:
-                if row["broker"] in seen_brokers or row.get("non_option_assets_complete_verified") is not True or not row.get("evidence_refs"):
+                if row["broker"] in seen_brokers or row.get("non_option_assets_complete_verified") is not True or not has_evidence_refs(row):
                     raise ValueError("non option snapshot conflict or incomplete")
                 declared = row.get("declared_brokers")
                 if (not isinstance(declared, list) or not all(isinstance(v, str) for v in declared)
@@ -167,7 +167,7 @@ def portfolio_concentration(snapshot, facts, *, period, accounts, broker, projec
                     raise ValueError("non option assets missing")
                 for asset in row["assets"]:
                     identity = asset.get("asset_id")
-                    if not isinstance(identity, str) or not identity or identity in ids or not asset.get("evidence_refs"):
+                    if not isinstance(identity, str) or not identity or identity in ids or not has_evidence_refs(asset):
                         raise ValueError("duplicate non option asset")
                     ids.add(identity)
                     kind = asset.get("asset_type")
@@ -176,7 +176,7 @@ def portfolio_concentration(snapshot, facts, *, period, accounts, broker, projec
                     if asset.get("currency") == currency:
                         value = number(asset["value"])
                     elif (asset.get("reporting_value_verified") is True and asset.get("conversion_at_ms") == at
-                          and asset.get("conversion_evidence_refs")):
+                          and has_evidence_refs(asset, "conversion_evidence_refs")):
                         value = number(asset["reporting_value"])
                     else:
                         raise ValueError("same cutoff conversion unverified")
@@ -249,7 +249,7 @@ def portfolio_concentration(snapshot, facts, *, period, accounts, broker, projec
                         if len(candidates) != 1 or price is None:
                             raise ValueError("candidate identity conflict")
                         c = candidates[0]
-                        if (c.get("candidate_verified") is not True or not c.get("evidence_refs") or c["broker"] not in expected
+                        if (c.get("candidate_verified") is not True or not has_evidence_refs(c) or c["broker"] not in expected
                                 or type(c.get("contracts", 1)) is not int or c.get("contracts", 1) != 1):
                             raise ValueError("candidate unverified")
                         size, strike, premium = number(c["delivery_shares_per_contract"]), number(c["strike"]), number(c["net_premium"])
@@ -263,7 +263,7 @@ def portfolio_concentration(snapshot, facts, *, period, accounts, broker, projec
                             and r.get("account") == account and r.get("broker") == c["broker"] and r.get("currency") == currency
                             and r.get("at_ms") == at and r.get("balance_boundary", "before_events") == phase]
                         cash_source = _unique(cash_source)
-                        if len(cash_source) != 1 or cash_source[0].get("cash_verified") is not True or not cash_source[0].get("evidence_refs"):
+                        if len(cash_source) != 1 or cash_source[0].get("cash_verified") is not True or not has_evidence_refs(cash_source[0]):
                             raise ValueError("candidate execution cash unverified")
                         e = cash_source[0]
                         if type(e.get("available_cash_excludes_frozen")) is not bool:

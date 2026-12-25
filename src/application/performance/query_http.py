@@ -18,6 +18,7 @@ from src.application.ledger.api import open_performance_query_ledger_from_data_c
 from src.application.performance.query import normalize_option_performance_request, option_performance_report_tool
 from src.application.performance.service import build_option_period_performance
 from src.application.performance.evaluation_evidence import EvaluationEvidenceError
+from src.application.runtime_config_freshness import infer_runtime_config_market
 from src.infrastructure.option_performance_client import (
     API_VERSION,
     QUERY_PATH,
@@ -33,16 +34,25 @@ CONNECTION_TIMEOUT_SECONDS = 5
 
 
 def create_performance_query_server(
-    *, config_key: str, config_path: str | Path, token: str, data_config: str | Path | None = None, port: int = 8766,
+    *, config_key: str | None, config_path: str | Path | None, token: str, data_config: str | Path | None = None, port: int = 8766,
     evidence_file: str | Path | None = None,
 ) -> HTTPServer:
     validate_service_token(token)
     if evidence_file is not None:
         from src.application.performance.evaluation_evidence import load_evaluation_evidence
         load_evaluation_evidence(evidence_file)
-    if config_key not in {"us", "hk"} or type(port) is not int or not 0 <= port <= 65535:
+    has_config_path = isinstance(config_path, (str, Path)) and bool(str(config_path).strip())
+    if (
+        type(port) is not int
+        or not 0 <= port <= 65535
+        or (config_key is not None and config_key not in {"us", "hk"})
+        or (config_key is None and not has_config_path)
+    ):
         raise PerformanceQueryError("INPUT_ERROR", "Choose config_key=us|hk and a valid port.")
     bound_path, cfg = load_runtime_config(config_key=config_key, config_path=config_path)
+    bound_config_key = config_key or infer_runtime_config_market(config_path=bound_path, config=cfg)
+    if bound_config_key not in {"us", "hk"}:
+        raise PerformanceQueryError("INPUT_ERROR", "Choose config_key=us|hk and a valid port.")
     accounts = accounts_from_config(cfg, fallback=())
     if not accounts:
         raise PerformanceQueryError("SCOPE_ERROR", "Performance service requires a configured account scope.")
@@ -145,7 +155,7 @@ def create_performance_query_server(
                         raise PerformanceQueryError("INPUT_ERROR", "Invalid evaluation replay time.")
                     now_ms = int(replay[0])
                 request, _window = normalize_option_performance_request(payload, normalize_broker=normalize_broker, now_ms=now_ms)
-                if request["config_key"] != config_key or (request["account"] and request["account"] not in accounts):
+                if request["config_key"] != bound_config_key or (request["account"] and request["account"] not in accounts):
                     raise PerformanceQueryError("SCOPE_ERROR", "Performance query is outside the bound service scope.")
                 try:
                     data, warnings, meta = option_performance_report_tool(

@@ -1255,9 +1255,11 @@ class OMQualityService:
                 runtime_checks.append(deepcopy(item))
 
     def _ledger_revision(self) -> str | None:
+        if not self.ledger_probe_path:
+            return None
         try:
             connection = sqlite3.connect(
-                f"file:{self.ledger_probe_path}?mode=ro",
+                f"{Path(self.ledger_probe_path).resolve().as_uri()}?mode=ro",
                 uri=True,
                 timeout=1,
             )

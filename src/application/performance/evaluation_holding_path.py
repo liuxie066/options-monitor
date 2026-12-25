@@ -3,7 +3,7 @@ from datetime import datetime
 from decimal import Decimal
 from zoneinfo import ZoneInfo
 
-from domain.domain.performance.evaluation import metric, number
+from domain.domain.performance.evaluation import has_evidence_refs, metric, number
 from domain.domain.performance.evaluation_window import EvaluationWindow
 from domain.domain.performance.models import StockInstrumentKey
 from domain.domain.trade_contract_identity import canonical_contract_symbol
@@ -32,7 +32,7 @@ def holding_paths(snapshot, facts, *, stocks, branches, period):
             proof = proofs[0]
             cutoffs = proof["cutoffs_ms"]
             if (proof.get("start_at_ms") != start or proof.get("end_at_ms") != end or proof.get("calendar_complete_verified") is not True
-                    or not proof.get("evidence_refs") or not proof.get("calendar_evidence_refs")
+                    or not has_evidence_refs(proof) or not has_evidence_refs(proof, "calendar_evidence_refs")
                     or proof.get("observation_resolution") != "daily_cutoff" or not isinstance(cutoffs, list)
                     or not cutoffs or any(type(at) is not int for at in cutoffs) or cutoffs != sorted(set(cutoffs))
                     or cutoffs[0] != start or cutoffs[-1] != end):

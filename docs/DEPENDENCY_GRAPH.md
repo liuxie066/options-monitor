@@ -12,8 +12,8 @@ Limitations: this captures Python import edges only. It does not see dynamic imp
 
 ## Summary
 
-- Python files scanned: 1691 (`src`: 672, `domain`: 118, `scripts`: 40, `tests`: 861)
-- Internal import edges: 15575 total, 5071 production/script edges excluding tests
+- Python files scanned: 1692 (`src`: 672, `domain`: 118, `scripts`: 40, `tests`: 862)
+- Internal import edges: 15604 total, 5075 production/script edges excluding tests
 - Parse errors: 0
 - Boundary guard status: **PASS**
 - Production module cycles: 0
@@ -31,7 +31,7 @@ flowchart LR
   domain_services["domain.services"]
   domain["domain.domain"]
   storage["domain.storage"]
-  application -->|937| domain
+  application -->|938| domain
   application -->|3| domain_services
   application -->|248| infrastructure
   application -->|67| storage
@@ -39,7 +39,7 @@ flowchart LR
   domain_services -->|2| storage
   infrastructure -->|48| application
   infrastructure -->|9| domain
-  interfaces -->|299| application
+  interfaces -->|300| application
   interfaces -->|6| domain
   interfaces -->|6| infrastructure
   scripts -->|129| application
@@ -50,7 +50,7 @@ flowchart LR
   scripts -->|2| tests
   src -->|1| application
   storage -->|1| domain
-  tests -->|7704| application
+  tests -->|7729| application
   tests -->|1041| domain
   tests -->|2| domain_services
   tests -->|559| infrastructure
@@ -63,8 +63,8 @@ flowchart LR
 
 | from | to | imports |
 |---|---|---|
-| application | domain | 937 |
-| interfaces | application | 299 |
+| application | domain | 938 |
+| interfaces | application | 300 |
 | application | infrastructure | 248 |
 | scripts | application | 129 |
 | application | storage | 67 |
@@ -87,7 +87,7 @@ flowchart LR
 
 | from | to | imports |
 |---|---|---|
-| tests | application | 7704 |
+| tests | application | 7729 |
 | tests | domain | 1041 |
 | tests | interfaces | 617 |
 | tests | infrastructure | 559 |
@@ -101,8 +101,8 @@ The full compressed Mermaid graph is in [`docs/dependency_graph.mmd`](dependency
 
 | from | to | imports |
 |---|---|---|
-| src.application | domain.domain | 483 |
-| src.interfaces | src.application | 252 |
+| src.application | domain.domain | 484 |
+| src.interfaces | src.application | 253 |
 | src.application.ledger | domain.domain | 202 |
 | src.application | src.infrastructure | 185 |
 | scripts | src.application | 102 |

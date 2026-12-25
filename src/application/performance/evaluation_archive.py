@@ -6,7 +6,7 @@ import json
 from pathlib import Path
 
 from domain.domain.option_position_identity import normalize_broker, normalize_currency
-from domain.domain.performance.evaluation import number
+from domain.domain.performance.evaluation import has_evidence_refs, number
 from domain.domain.performance.models import OptionInstrumentKey
 from domain.domain.position_snapshot import normalize_position_snapshot_input, position_snapshot_scope_errors
 from domain.domain.trade_contract_identity import canonical_contract_symbol
@@ -197,7 +197,7 @@ def _observations(payload, digest, account, external, at, revision, config_diges
             or authority["trd_env"] != "REAL" or authority["status"] != "available"
             or payload["capacity_identity_hash"] != _digest(authority)
             or owner["broker_account_id"] != f"futu:REAL:{external}" or book["source_id"] != "futu-opend.positions"
-            or not book["evidence_refs"] or not book["source_evidence"]):
+            or not has_evidence_refs(book) or not book["source_evidence"]):
         raise ValueError("archive_identity")
     for proof in book["source_evidence"]:
         if (proof["account"] != account or proof["source_id"] != book["source_id"]

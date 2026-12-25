@@ -771,10 +771,7 @@ def finalize_wheel_capacity(
                 "stock_lot_id": lot_id,
                 "wheel_branch_id": branch_id,
                 "direction": "call",
-                "batch_generation_hash": batch.get("batch_generation_hash")
-                or batch.get("batch_generation_hash"),
-                "batch_generation_hash": batch.get("batch_generation_hash")
-                or batch.get("batch_generation_hash"),
+                "batch_generation_hash": batch.get("batch_generation_hash"),
                 "projection_hash": batch.get("projection_hash"),
                 "shares_remaining": batch.get("shares_remaining"),
                 **assignment_facts,
