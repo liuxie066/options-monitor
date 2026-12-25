@@ -338,7 +338,8 @@ Linux/systemd 的源码安装可使用 `scripts/release_acceptance.py` 固定采
 ## 自动发布
 
 合并到 `main` 的版本提交如果修改了顶层 `VERSION`，`Guardrails` workflow 会在 release plan
-确定后，为同一 SHA 启动只读运行包构建与实际迁移资格验证，并与完整回归重叠。源码发布继续等待原有
+阶段解析目标 `v<version>` tag 与 `scripts/runtime_bundle.lock.json` 中的 `release_platforms`（输出 `has_release_bundles`）：
+默认 `release_platforms` 为空（`[]`）时，自动跳过 `bundles` 任务（不触发或等待 `macos-15` runner）；仅当 `release_platforms` 非空时，才为同一 SHA 启动只读运行包构建与实际迁移资格验证，并与完整回归重叠。源码发布始终等待原有
 完整回归门禁；门禁成功后，下游 release job 会自动：
 
 - 读取 `VERSION` 生成 `v<version>` tag
@@ -346,10 +347,10 @@ Linux/systemd 的源码安装可使用 `scripts/release_acceptance.py` 固定采
 - 使用完整 Git 历史验证 commit-to-release-note coverage，不接受漏项、无理由排除或审阅后夹带代码
 - 渲染只包含目标版本的 Release Notes
 - 重新校验 release metadata / coverage，并验证最终 source archive 中的 Python Bot runtime
-- 先发布对应 GitHub Release：源码 tar.gz、`VERSION`、`om-schema.json`、八个官方插件 wheels 和 `om-plugins.json/md` 可先下载，正文标明运行包 `building`
-- 运行包补挂等待主门禁、源码发布调用和构建结束；完整资格与 tag/SHA 目标校验通过后追加到同一个 Release，再回读资产并更新运行包状态
+- 先发布对应 GitHub Release：源码 tar.gz、`VERSION`、`om-schema.json`、八个官方插件 wheels 和 `om-plugins.json/md` 共 13 项核心资产可先下载，正文先标明 `building` 并执行核心回读
+- 下游 `publish-bundles` 收尾任务等待 `guardrails`、`release` 和 `bundles`：当 `release_platforms` 为空（`bundles` 跳过）且核心发布成功时，直接对全部 13 项核心资产执行远端回读并更新正文为 `Status: **ready**`；当 `release_platforms` 非空且构建与核心发布都成功时，下载同次产物、完成完整资格校验并追加到同一个 Release，再回读资产并更新正文为 `Status: **ready**`
 
-运行包构建失败不会阻止已通过原有门禁的源码发布；补挂步骤会跳过运行包上传并尝试标记运行包失败。源码发布尝试出现含糊失败时，保留既有目标核验和读回处理。构建只用同 run、同 SHA 的资格产物，不复用其他 revision 的回归证据。实际构建重叠与节省时长需在下一次获授权的发布中观测。
+启用 `release_platforms` 时，运行包构建失败不会阻止已通过原有门禁的源码发布；收尾任务会跳过运行包上传、将 Release 正文标记为 `Status: **failed**` 并以非零退出阻断假绿。源码发布尝试出现含糊失败或收尾校验失败时，同样保留既有目标核验、更新 `Status: **failed**` 并非零退出。构建只用同 run、同 SHA 的资格产物，不复用其他 revision 的回归证据。
 
 源码归档使用仓库 `.gitattributes` 的 `export-ignore`，排除 `AGENTS.md`、`CLAUDE.md` 和 `.agents/` 等开发指令。升级的 Git cache archive 使用同一规则；只有包含该规则的 tag 才会在归档时排除这些文件，历史 tag 不会被追溯修改。显式 `--source` 安装对新安装目录另行执行排除，覆盖旧 tag，详见 [Install](INSTALL.md)。
 
@@ -395,9 +396,9 @@ PR qualification 构建并校验上述资产；release reusable workflow 构建�
 
 资格必须使用真实包：移除原解释器/源码 staging 后，搬迁至含中文和空格的新路径，执行 `om help`、`om --version --json`、`om --schema`、核心/原生/服务端/Bot 依赖导入及私有解释器子进程，并严格校验清单含 `SKILL.md` 且不含已退役 `om-agent`。自检不得连接 OpenD、模型或通知，不启动服务或写业务数据。只有实际执行回执才能证明该宿主和平台通过；锁文件中的最低 OS 兼容声明、mock 归档、某一平台的通过，均不能替代其他目标的执行。
 
-v4.6.9 的正式 `macos-arm64` 产物在 macOS 15.8.2 arm64 完成上述搬迁与自检，回执随 Release 发布。`macos-x86_64`、`linux-x86_64` 未随该版本发布正式运行包；CI 资格任务不能代替正式资产或最低 OS 实机验收。`scripts/runtime_bundle.lock.json` 的 `release_platforms` 当前只列 `macos-arm64`，发布仍需逐次核对实际回执与资产集合。
+v4.6.9 的正式 `macos-arm64` 产物在 macOS 15.8.2 arm64 完成上述搬迁与自检，回执随 Release 发布。`macos-x86_64`、`linux-x86_64` 未随该版本发布正式运行包；CI 资格任务不能代替正式资产或最低 OS 实机验收。自阶段 1 解耦起，`scripts/runtime_bundle.lock.json` 的默认 `release_platforms` 为空（`[]`），默认发版不再强绑定 `macos-15` / `macos-arm64` 运行包；若后续重新纳入平台，发布仍需逐次核对实际回执与资产集合。
 
-`.github/workflows/runtime-bundle.yml` 负责不发布的原生构建/搬迁及无用户 Git/Python 的安装验证。`.github/workflows/guardrails.yml` 在 `plan` 后以 `release-platforms-only: true` 调用 `bundles`，让同次 run、同 SHA 的资格构建与回归并行；源码 `release` 仍只等待原有 `guardrails`，并由 `_release-reusable.yml` 发布和回读核心产物。父工作流的 `publish-bundles` 等待 `guardrails`、`release`、`bundles`；源码发布（含核心产物回读）和资格构建都成功后，才下载同次产物、完整校验并通过 `gh release upload` 追加到已有 Release，再回读并标记 `ready`。失败仍进入收尾。补挂只查找原 tag 对应的 Release，不创建第二个 Release、不重打 tag，也不改变锁文件中的 `release_platforms`（当前仍只有 `macos-arm64`）。
+`.github/workflows/runtime-bundle.yml` 负责不发布的原生构建/搬迁及无用户 Git/Python 的安装验证，并继续保留手动按需 `workflow_dispatch` 与 `pull_request` 触发能力；其 `plan` 任务输出 `has_targets`，`build` 任务以 `if: ${{ needs.plan.outputs.has_targets == 'true' }}` 避免空 `release_platforms` 触发空矩阵错误。`.github/workflows/guardrails.yml` 在 `plan` 阶段读取 `release_platforms` 并输出 `has_release_bundles`（并由 `guardrails` 门禁强校验其为 `true` 或 `false`）：当 `has_release_bundles == 'false'`（当前默认）时，直接跳过 `bundles`，不启动 `macos-15`，源码 `release` 发布并回读 13 项核心资产后，`publish-bundles` 对 13 项核心资产再次远端回读并直接标记 `ready`；当 `has_release_bundles == 'true'` 时，才以 `release-platforms-only: true` 并行调用 `bundles`，并在 `publish-bundles` 下载同次产物、完整校验、`gh release upload` 追加到已有 Release 后回读并标记 `ready`。任何失败/取消均进入末尾失败收尾，更新 `failed` 并以非零退出码结束，防止假绿。收尾只查找原 tag 对应的 Release，不创建第二个 Release、不重打 tag。
 
 #### 观察运行包状态与重试
 
@@ -405,20 +406,20 @@ Release 正文的 **Runtime bundles** 区段由 `.github/ci/runtime_release.py` 
 
 | 状态 | 含义与可见资产 |
 |---|---|
-| `building` | 核心产物已发布；运行包仍在排队、构建、资格校验或补挂，尚未确认就绪。此时缺包不表示该版本取消提供运行包，也不能据此宣称运行包校验通过。 |
-| `ready` | 源码发布和核心产物回读成功；全部拟发布平台的归档、`.sha256`、`.manifest.json`、`.qualification.json` 已通过完整本地校验，远端逐文件大小和 SHA-256 回读一致；正文提供相应下载链接。 |
-| `failed` | 构建、资格校验、上传或回读失败（包括资格任务取消）；核心产物仍保留，但本次未确认运行包就绪。可能有部分资产，不能仅凭归档文件存在就判断成功。 |
+| `building` | 核心产物正在发布/回读；当 `release_platforms` 非空时，也表示运行包仍在排队、构建、资格校验或补挂，尚未确认就绪。此时不能宣称 Release 已完成终态核验。 |
+| `ready` | 源码发布和核心产物回读成功。当 `release_platforms` 为空（当前默认）时，13 项核心资产已完成远端回读核对且正文标明 `Release platforms: none (core release only).`；当 `release_platforms` 非空时，全部拟发布平台的归档、`.sha256`、`.manifest.json`、`.qualification.json` 已通过完整本地校验且远端逐文件大小和 SHA-256 回读一致，正文提供相应下载链接。 |
+| `failed` | 核心发布、运行包构建、资格校验、上传、回读或状态收尾失败（含取消）；本次未确认 Release 就绪，`publish-bundles` 落盘 `failed` 后以非零退出阻断假绿。可能有部分资产，不能仅凭单个文件存在就判断成功。 |
 
-`publish-bundles` 在资格任务失败或取消后仍尝试更新 `failed`；上传或回读失败也不能写成 `ready`。核心发布 action 已尝试但上传失败时，收尾同样查找绑定原 tag / commit 的公开 Release 并更新 `failed`，避免重发已有 Release 后留下假构建状态；不存在或仍为 draft 的 Release 不会被收尾任务创建或公开。如果整次 workflow 被强制终止，或 GitHub 不可用导致状态更新本身失败，正文可能仍停在 `building`；应查看所链 Actions 的实际终态，不把它当成已就绪。核心发布成功与整条发布 workflow 成功是两个阶段，后者还要求运行包补挂完成。
+`publish-bundles` 在核心发布失败、资格任务失败或取消、或状态不一致跳过 `ready` 后，仍尝试更新 `failed` 并显式非零退出；上传或回读失败绝不能写成 `ready`。核心发布 action 已尝试但上传失败时，收尾同样查找绑定原 tag / commit 的公开 Release 并更新 `failed`，避免重发已有 Release 后留下假构建状态；不存在或仍为 draft 的 Release 不会被收尾任务创建或公开。如果整次 workflow 被强制终止，或 GitHub 不可用导致状态更新本身失败，正文可能仍停在 `building`；应查看所链 Actions 的实际终态，不把它当成已就绪。核心发布成功与整条发布 workflow 成功是两个阶段，后者还要求 `publish-bundles` 完成远端回读并落盘 `ready`。
 
-补挂失败时，修复原因后在**原发布 run 选择 Re-run all jobs**。核心阶段重新发布正文后，运行包阶段会显示 `building`；在这之前的排队和前置门禁期间，正文可能仍保留旧 `failed`，应查看原 run 日志。相同 tag 的资产可重传，完成后仍须回读。不要仅选 `Re-run failed jobs`：成功的核心 job 不会重跑，只读构建 job 不修改 Release 正文，因此重试构建期间会保留上次的 `failed`，不能用正文确认本次构建已启动；最终成功回读后仍会更新 `ready`。整次重试避免这个状态窗口，且不需要给构建 job 增加写权限。单独手动运行 `Runtime bundle qualification (no publication)` 只产生 Actions artifacts，不会补挂 Release；不要为补包修改 `VERSION` 或打新 tag，也不要把跟随新 `main` 的 `Release from VERSION` 当成旧 run 的重试。
+补挂失败时，修复原因后在**原发布 run 选择 Re-run all jobs**。核心阶段重新发布正文后，状态会重置为 `building`；在这之前的排队和前置门禁期间，正文可能仍保留旧 `failed`，应查看原 run 日志。相同 tag 的资产可重传，完成后仍须回读。不要仅选 `Re-run failed jobs`：成功的核心 job 不会重跑，只读构建 job 不修改 Release 正文，因此重试期间会保留上次的 `failed`，不能用正文确认本次重跑已启动；最终成功回读后仍会更新 `ready`。整次重试避免这个状态窗口，且不需要给构建 job 增加写权限。单独手动运行 `Runtime bundle qualification (no publication)` 只产生 Actions artifacts，不会补挂 Release；不要为补包修改 `VERSION` 或打新 tag，也不要把跟随新 `main` 的 `Release from VERSION` 当成旧 run 的重试。
 
 #### 两种发布校验模式
 
-- 核心阶段：`scripts/release_check.py --tag <tag> --defer-runtime-bundles` 继续校验 VERSION、Changelog 和调用方要求的 taxonomy / delta coverage；成功返回 0 只授权核心阶段，输出 `[RELEASE_CORE_OK] ... runtime_bundles=pending (not validated)`。核心发布回读同样使用 `release_checks.py readback --defer-runtime-bundles`，仍要求核心资产与完整插件集合，不宣称运行包校验通过。
-- 完整运行包阶段：`scripts/release_check.py --tag <tag> --bundle-dir <artifact-dir>` 使用原完整校验，拒绝缺失/多余资产、坏摘要、来源不符及无效资格回执；通过才输出 `[RELEASE_OK] ... runtime_bundles=ready (fully validated)`。两个参数互斥，不能通过 pending 模式掩盖不合格运行包。未指定这两个参数时仅检查 metadata，输出 `runtime_bundles=not_checked`。
+- 核心阶段：`scripts/release_check.py --tag <tag> --defer-runtime-bundles` 继续校验 VERSION、Changelog 和调用方要求的 taxonomy / delta coverage；成功返回 0 只授权核心阶段，输出 `[RELEASE_CORE_OK] ... runtime_bundles=pending (not validated)`。核心发布回读同样使用 `release_checks.py readback --defer-runtime-bundles`，仍要求全部 13 项核心资产（源码包、`VERSION`、`om-schema.json` 及完整官方插件集合），不宣称运行包校验通过。
+- 完整运行包阶段：`scripts/release_check.py --tag <tag> --bundle-dir <artifact-dir>` 使用原完整校验：当 `release_platforms` 非空时拒绝缺失/多余资产、非普通文件/符号链接、坏摘要、来源不符及无效资格回执，通过输出 `[RELEASE_OK] ... runtime_bundles=ready (fully validated)`；当 `release_platforms` 为空时仅接受干净空目录，拒绝任何多余文件或非法项，通过输出 `[RELEASE_OK] ... runtime_bundles=none (no release platforms configured)`。两个参数互斥，不能通过 pending 模式掩盖不合格运行包。未指定这两个参数时仅检查 metadata，输出 `runtime_bundles=not_checked`。
 
-`src/application/runtime_bundle.py::validate_publication_set` 仍绑定 tag、commit、平台、归档摘要、清单与实际资格回执，拒绝 dirty 构建和多余/缺失资产。补挂前还核对已有 tag / Release 身份，补挂后用 `.github/ci/release_checks.py::readback_runtime` 逐文件比对远端大小及 SHA-256，最后更新正文并回读正文。源码接线和本地合成归档测试不能代替实际 macOS 构建、资格执行或 GitHub 上传证据。
+`src/application/runtime_bundle.py::validate_publication_set` 仍绑定 tag、commit、平台、归档摘要、清单与实际资格回执，拒绝 dirty 构建、非普通文件/符号链接和多余/缺失资产。当 `release_platforms` 非空时，补挂前核对已有 tag / Release 身份，补挂后用 `.github/ci/release_checks.py::readback_runtime` 逐文件比对远端大小及 SHA-256（空平台调用 `readback_runtime` 会直接拒绝，防止零资产空校验）；当 `release_platforms` 为空时，由 `.github/ci/release_checks.py::readback_core` 远端回读全部 13 项核心资产与 tag/SHA 身份，最后更新正文并回读正文。源码接线和本地合成归档测试不能代替实际平台构建、资格执行或 GitHub 上传证据。
 
 真实新手走查 U12 仍待参与者：须由未熟悉项目的人完成安装、账户选择和首份结果阅读，记录卡点及实际终态。Agent 的输入驱动 QA、mock SDK 或包自检只能证明各自技术边界，不能替代该验收。
 

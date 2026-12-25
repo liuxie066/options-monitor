@@ -27,6 +27,7 @@ jobs:
   plan:
     runs-on: ubuntu-24.04
     outputs:
+      has_targets: ${{ steps.matrix.outputs.has_targets }}
       matrix: ${{ steps.matrix.outputs.matrix }}
     steps:
       - uses: actions/checkout@v5
@@ -39,12 +40,19 @@ jobs:
           python3 - <<'PY' >> "$GITHUB_OUTPUT"
           import json, os
           lock = json.load(open('scripts/runtime_bundle.lock.json'))
-          names = lock['release_platforms'] if os.environ.get('RELEASE_ONLY') == 'true' else list(lock['platforms'])
-          assert names and len(set(names)) == len(names)
+          assert isinstance(lock, dict) and isinstance(lock.get('platforms'), dict)
+          release_only = os.environ.get('RELEASE_ONLY') == 'true'
+          names = lock['release_platforms'] if release_only else list(lock['platforms'])
+          assert isinstance(names, list) and all(isinstance(n, str) and n in lock['platforms'] for n in names)
+          assert len(set(names)) == len(names)
+          if not release_only:
+              assert names
+          print(f"has_targets={'true' if names else 'false'}")
           print('matrix=' + json.dumps({'include': [{'platform': n, 'runner': lock['platforms'][n]['runner']} for n in names]}))
           PY
   build:
     needs: plan
+    if: ${{ needs.plan.outputs.has_targets == 'true' }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
     strategy:
