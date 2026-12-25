@@ -2646,3 +2646,18 @@ def test_diff_characterization_exception_and_validation_order(previous, current,
     assert str(caught.value) == message
     assert previous == original_previous
     assert current == original_current
+
+
+def test_diff_missing_p2_evidence_unavailable_action_stays_silent() -> None:
+    p2_unavailable_candidate = {
+        **_action(priority="P2", state="observe"),
+        "evidence_state": "unavailable",
+        "evidence_reason": "option_chain_unavailable",
+    }
+    previous = _brief(revision=0, actions=[p2_unavailable_candidate])
+    current = _brief(revision=1, actions=[])
+
+    diff = diff_daily_decision_briefs(previous, current)
+
+    assert diff["material"] is False
+    assert diff["changes"] == []

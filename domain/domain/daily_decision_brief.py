@@ -20,6 +20,7 @@ DAILY_DECISION_BRIEF_DIFF_SCHEMA_VERSION = "daily_decision_brief_diff.v1"
 
 ACTIONABILITIES = frozenset({"live_actionable", "planning_only", "blocked"})
 ACTION_PRIORITIES = ("P0", "P1", "P2")
+_ACTION_PRIORITY_RANK = {"P0": 0, "P1": 1, "P2": 2}
 ACTION_STATES = frozenset({"active", "invalidated", "blocked", "observe"})
 _CANDIDATE_STRATEGY_FAMILIES = frozenset(
     {"sell_put", "covered_call", "combo_yield", "wheel"}
@@ -1388,6 +1389,14 @@ def _diff_actionability(
     return changes
 
 
+def _is_active_high_priority_action(action: Mapping[str, Any]) -> bool:
+    return action["priority"] in {"P0", "P1"} and action["state"] == "active"
+
+
+def _is_evidence_unavailable_action(action: Mapping[str, Any]) -> bool:
+    return action["state"] == "observe" and _lower(action.get("evidence_state")) == "unavailable"
+
+
 def _diff_current_actions(
     prev_actions: Mapping[str, Mapping[str, Any]],
     cur_actions: Mapping[str, Mapping[str, Any]],
@@ -1404,7 +1413,7 @@ def _diff_current_actions(
         action_id_transition = _action_id_transition(prior, action)
         opening_candidate = _is_opening_candidate_action(action)
         if prior is None:
-            if action["priority"] in {"P0", "P1"} and action["state"] == "active":
+            if _is_active_high_priority_action(action):
                 changes.append(
                     _change(
                         "candidate_added"
@@ -1432,6 +1441,160 @@ def _diff_current_actions(
     return changes
 
 
+def _diff_candidate_evidence_change(
+    prior: Mapping[str, Any],
+    action: Mapping[str, Any],
+    *,
+    prior_active: bool,
+    current_active: bool,
+    action_id_transition: Mapping[str, str],
+) -> tuple[bool, dict[str, Any] | None]:
+    """Handle candidate evidence-unavailable transitions before active lifecycle checks."""
+    prior_unavailable = _is_evidence_unavailable_action(prior)
+    current_unavailable = _is_evidence_unavailable_action(action)
+    if prior_unavailable and current_active:
+        return True, _change(
+            "candidate_evidence_recovered",
+            priority=action["priority"],
+            material=True,
+            action=_action_change_view(action),
+            **action_id_transition,
+        )
+    if prior_active and current_unavailable:
+        return True, _change(
+            "candidate_evidence_unavailable",
+            priority=prior["priority"],
+            material=True,
+            action=_action_change_view(action),
+            **action_id_transition,
+        )
+    if prior_unavailable and current_unavailable:
+        return True, None
+    return False, None
+
+
+def _diff_active_candidate_change(
+    prior: Mapping[str, Any],
+    action: Mapping[str, Any],
+    *,
+    action_id_transition: Mapping[str, str],
+) -> dict[str, Any] | None:
+    """Compare two active high-priority candidates for priority or capacity shifts."""
+    if prior["priority"] != "P0" and action["priority"] == "P0":
+        return _change(
+            "candidate_priority_upgraded_to_p0",
+            priority="P0",
+            material=True,
+            before=prior["priority"],
+            after=action["priority"],
+            action=_action_change_view(action),
+            **action_id_transition,
+        )
+    if _ACTION_PRIORITY_RANK[action["priority"]] > _ACTION_PRIORITY_RANK[prior["priority"]]:
+        return _change(
+            "candidate_priority_downgraded",
+            priority=prior["priority"],
+            material=True,
+            before=prior["priority"],
+            after=action["priority"],
+            action=_action_change_view(action),
+            **action_id_transition,
+        )
+    before_capacity = _candidate_capacity_contracts(prior)
+    after_capacity = _candidate_capacity_contracts(action)
+    if (
+        before_capacity is not None
+        and after_capacity is not None
+        and before_capacity != after_capacity
+    ):
+        return _change(
+            "candidate_capacity_changed",
+            priority=action["priority"],
+            material=True,
+            before=before_capacity,
+            after=after_capacity,
+            action=_action_change_view(action),
+            **action_id_transition,
+        )
+    return None
+
+
+def _diff_candidate_lifecycle_change(
+    prior: Mapping[str, Any],
+    action: Mapping[str, Any],
+    *,
+    prior_active: bool,
+    current_active: bool,
+    action_id_transition: Mapping[str, str],
+) -> dict[str, Any] | None:
+    """Select the single primary lifecycle transition for an opening candidate."""
+    if current_active and not prior_active:
+        return _change(
+            "candidate_added",
+            priority=action["priority"],
+            material=True,
+            action=_action_change_view(action),
+            **action_id_transition,
+        )
+    if prior_active and not current_active:
+        if action["state"] == "active":
+            return _change(
+                "candidate_priority_downgraded",
+                priority=prior["priority"],
+                material=True,
+                before=prior["priority"],
+                after=action["priority"],
+                action=_action_change_view(action),
+                **action_id_transition,
+            )
+        return _change(
+            "candidate_invalidated",
+            priority=prior["priority"],
+            material=True,
+            before=prior["state"],
+            after=action["state"],
+            action=_action_change_view(action),
+            **action_id_transition,
+        )
+    if prior_active and current_active:
+        return _diff_active_candidate_change(
+            prior,
+            action,
+            action_id_transition=action_id_transition,
+        )
+    return None
+
+
+def _diff_candidate_event_risk_changes(
+    prior: Mapping[str, Any],
+    action: Mapping[str, Any],
+    *,
+    current_active: bool,
+    market_trading_date: str,
+    action_id_transition: Mapping[str, str],
+) -> list[dict[str, Any]]:
+    """Map candidate-bound event-risk transitions into daily-brief diff entries."""
+    priority = action["priority"] if current_active else prior["priority"]
+    changes: list[dict[str, Any]] = []
+    for transition in candidate_event_risk_transitions(
+        prior.get("event_risk"),
+        action.get("event_risk"),
+        market_trading_date=market_trading_date,
+    ):
+        changes.append(
+            _change(
+                str(transition["change_type"]),
+                priority=priority,
+                material=True,
+                action=_action_change_view(action),
+                before_event_risk=transition["before_event_risk"],
+                after_event_risk=transition["after_event_risk"],
+                **action_id_transition,
+            )
+        )
+    return changes
+
+
 def _diff_candidate_action(
     prior: Mapping[str, Any],
     action: Mapping[str, Any],
@@ -1440,141 +1603,36 @@ def _diff_candidate_action(
     action_id_transition: Mapping[str, str],
 ) -> list[dict[str, Any]]:
     """Select one candidate transition, then append eligible event changes."""
+    prior_active = _is_active_high_priority_action(prior)
+    current_active = _is_active_high_priority_action(action)
     changes: list[dict[str, Any]] = []
-    prior_was_active_high_priority = (
-        prior["priority"] in {"P0", "P1"} and prior["state"] == "active"
+    handled, primary = _diff_candidate_evidence_change(
+        prior,
+        action,
+        prior_active=prior_active,
+        current_active=current_active,
+        action_id_transition=action_id_transition,
     )
-    current_is_active_high_priority = (
-        action["priority"] in {"P0", "P1"} and action["state"] == "active"
-    )
-    priority_rank = {"P0": 0, "P1": 1, "P2": 2}
-
-    prior_evidence_unavailable = (
-        prior["state"] == "observe"
-        and _lower(prior.get("evidence_state")) == "unavailable"
-    )
-    current_evidence_unavailable = (
-        action["state"] == "observe"
-        and _lower(action.get("evidence_state")) == "unavailable"
-    )
-    if prior_evidence_unavailable and current_is_active_high_priority:
-        changes.append(
-            _change(
-                "candidate_evidence_recovered",
-                priority=action["priority"],
-                material=True,
-                action=_action_change_view(action),
-                **action_id_transition,
+    if not handled:
+        primary = _diff_candidate_lifecycle_change(
+            prior,
+            action,
+            prior_active=prior_active,
+            current_active=current_active,
+            action_id_transition=action_id_transition,
+        )
+    if primary is not None:
+        changes.append(primary)
+    if prior_active or current_active:
+        changes.extend(
+            _diff_candidate_event_risk_changes(
+                prior,
+                action,
+                current_active=current_active,
+                market_trading_date=market_trading_date,
+                action_id_transition=action_id_transition,
             )
         )
-    elif prior_was_active_high_priority and current_evidence_unavailable:
-        changes.append(
-            _change(
-                "candidate_evidence_unavailable",
-                priority=prior["priority"],
-                material=True,
-                action=_action_change_view(action),
-                **action_id_transition,
-            )
-        )
-    elif prior_evidence_unavailable and current_evidence_unavailable:
-        return changes
-    elif current_is_active_high_priority and not prior_was_active_high_priority:
-        changes.append(
-            _change(
-                "candidate_added",
-                priority=action["priority"],
-                material=True,
-                action=_action_change_view(action),
-                **action_id_transition,
-            )
-        )
-    elif prior_was_active_high_priority and not current_is_active_high_priority:
-        if action["state"] == "active":
-            changes.append(
-                _change(
-                    "candidate_priority_downgraded",
-                    priority=prior["priority"],
-                    material=True,
-                    before=prior["priority"],
-                    after=action["priority"],
-                    action=_action_change_view(action),
-                    **action_id_transition,
-                )
-            )
-        else:
-            changes.append(
-                _change(
-                    "candidate_invalidated",
-                    priority=prior["priority"],
-                    material=True,
-                    before=prior["state"],
-                    after=action["state"],
-                    action=_action_change_view(action),
-                    **action_id_transition,
-                )
-            )
-    elif prior_was_active_high_priority and current_is_active_high_priority:
-        if prior["priority"] != "P0" and action["priority"] == "P0":
-            changes.append(
-                _change(
-                    "candidate_priority_upgraded_to_p0",
-                    priority="P0",
-                    material=True,
-                    before=prior["priority"],
-                    after=action["priority"],
-                    action=_action_change_view(action),
-                    **action_id_transition,
-                )
-            )
-        elif priority_rank[action["priority"]] > priority_rank[prior["priority"]]:
-            changes.append(
-                _change(
-                    "candidate_priority_downgraded",
-                    priority=prior["priority"],
-                    material=True,
-                    before=prior["priority"],
-                    after=action["priority"],
-                    action=_action_change_view(action),
-                    **action_id_transition,
-                )
-            )
-        else:
-            before_capacity = _candidate_capacity_contracts(prior)
-            after_capacity = _candidate_capacity_contracts(action)
-            if (
-                before_capacity is not None
-                and after_capacity is not None
-                and before_capacity != after_capacity
-            ):
-                changes.append(
-                    _change(
-                        "candidate_capacity_changed",
-                        priority=action["priority"],
-                        material=True,
-                        before=before_capacity,
-                        after=after_capacity,
-                        action=_action_change_view(action),
-                        **action_id_transition,
-                    )
-                )
-    if prior_was_active_high_priority or current_is_active_high_priority:
-        for transition in candidate_event_risk_transitions(
-            prior.get("event_risk"),
-            action.get("event_risk"),
-            market_trading_date=market_trading_date,
-        ):
-            changes.append(
-                _change(
-                    str(transition["change_type"]),
-                    priority=action["priority"] if current_is_active_high_priority else prior["priority"],
-                    material=True,
-                    action=_action_change_view(action),
-                    before_event_risk=transition["before_event_risk"],
-                    after_event_risk=transition["after_event_risk"],
-                    **action_id_transition,
-                )
-            )
     return changes
 
 
@@ -1584,16 +1642,10 @@ def _diff_ordinary_action(
 ) -> list[dict[str, Any]]:
     """Ordinary actions can emit priority and state changes together."""
     changes: list[dict[str, Any]] = []
-    prior_was_active_high_priority = (
-        prior["priority"] in {"P0", "P1"} and prior["state"] == "active"
-    )
-    current_is_active_high_priority = (
-        action["priority"] in {"P0", "P1"} and action["state"] == "active"
-    )
-    priority_rank = {"P0": 0, "P1": 1, "P2": 2}
+    prior_active = _is_active_high_priority_action(prior)
+    current_active = _is_active_high_priority_action(action)
 
-    upgraded_to_p0 = prior["priority"] != "P0" and action["priority"] == "P0"
-    if upgraded_to_p0:
+    if prior["priority"] != "P0" and action["priority"] == "P0":
         changes.append(
             _change(
                 "priority_upgraded_to_p0",
@@ -1604,11 +1656,7 @@ def _diff_ordinary_action(
                 action=_action_change_view(action),
             )
         )
-    if (
-        current_is_active_high_priority
-        and not prior_was_active_high_priority
-        and not upgraded_to_p0
-    ):
+    elif current_active and not prior_active:
         changes.append(
             _change(
                 "action_added",
@@ -1619,7 +1667,7 @@ def _diff_ordinary_action(
         )
     if (
         prior["priority"] in {"P0", "P1"}
-        and priority_rank[action["priority"]] > priority_rank[prior["priority"]]
+        and _ACTION_PRIORITY_RANK[action["priority"]] > _ACTION_PRIORITY_RANK[prior["priority"]]
     ):
         changes.append(
             _change(
@@ -1631,11 +1679,7 @@ def _diff_ordinary_action(
                 action=_action_change_view(action),
             )
         )
-    if (
-        prior["state"] == "active"
-        and action["state"] != "active"
-        and prior["priority"] in {"P0", "P1"}
-    ):
+    if prior_active and action["state"] != "active":
         changes.append(
             _change(
                 "action_invalidated",
@@ -1659,27 +1703,23 @@ def _diff_missing_actions(
     for action_id, action in sorted(prev_actions.items()):
         if action_id in cur_actions or action_id in aligned_previous_ids:
             continue
-        evidence_hold = (
-            action["priority"] in {"P0", "P1"}
-            and action["state"] == "observe"
-            and _lower(action.get("evidence_state")) == "unavailable"
-        )
-        if (
-            action["priority"] in {"P0", "P1"}
-            and action["state"] == "active"
-        ) or evidence_hold:
-            changes.append(
-                _change(
-                    "candidate_invalidated"
-                    if _is_opening_candidate_action(action)
-                    else "action_invalidated",
-                    priority=action["priority"],
-                    material=True,
-                    before=("evidence_unavailable" if evidence_hold else "active"),
-                    after="missing",
-                    action=_action_change_view(action),
-                )
+        if action["priority"] not in {"P0", "P1"}:
+            continue
+        evidence_hold = _is_evidence_unavailable_action(action)
+        if action["state"] != "active" and not evidence_hold:
+            continue
+        changes.append(
+            _change(
+                "candidate_invalidated"
+                if _is_opening_candidate_action(action)
+                else "action_invalidated",
+                priority=action["priority"],
+                material=True,
+                before=("evidence_unavailable" if evidence_hold else "active"),
+                after="missing",
+                action=_action_change_view(action),
             )
+        )
     return changes
 
 
@@ -1843,7 +1883,7 @@ def _canonical_change(change: Mapping[str, Any]) -> dict[str, Any]:
 
 def _change_sort_key(change: Mapping[str, Any]) -> tuple[int, str, str]:
     priority = str(change.get("priority") or "P2")
-    priority_rank = {"P0": 0, "P1": 1, "P2": 2}.get(priority, 3)
+    priority_rank = _ACTION_PRIORITY_RANK.get(priority, 3)
     action = change.get("action") if isinstance(change.get("action"), Mapping) else {}
     return priority_rank, str(change.get("change_type") or ""), str(action.get("action_id") or "")
 

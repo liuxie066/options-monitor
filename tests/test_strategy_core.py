@@ -319,3 +319,130 @@ def test_public_cc_evaluation_requires_prepared_constraints(floor):
     assert not decision["accepted"]
     assert any(reject["reason"] == "call_strike_below_min" and reject["threshold"] == 132.6
                for reject in decision["opening_decision"]["rejects"])
+
+
+def test_rank_candidates_builtin_modes_empty_guards_and_custom_template_contracts(monkeypatch):
+    import sys
+
+    core = sys.modules[resolve_strategy.__module__]
+
+    put_strategy = resolve_strategy(mode="put", config=InsuranceUnderwritingConfig())
+    call_strategy = resolve_strategy(mode="call", config=InsuranceUnderwritingConfig())
+
+    # Empty list still enforces strategy mode conflict and template lookup before returning [].
+    with pytest.raises(ValueError, match="ranking strategy conflicts with candidate identity"):
+        core.rank_candidates([], mode="put", strategy=call_strategy)
+
+    removed_strategy = resolve_strategy(mode="put", config=InsuranceUnderwritingConfig())
+    monkeypatch.setattr(core, "_TEMPLATES", {})
+    with pytest.raises(ValueError, match="unavailable strategy template"):
+        core.rank_candidates([], mode="put", strategy=removed_strategy)
+    monkeypatch.undo()
+
+    # Build two valid put rows carrying identical strategy identity.
+    base_rows = [
+        {
+            "symbol": "NVDA",
+            "contract_symbol": "NVDA-P-100",
+            "strike": 100.0,
+            "expiration": "2027-01-15",
+            "dte": 21,
+            "mid": 2.5,
+            "net_credit_cny": 1700.0,
+            "annualized_return": 0.25,
+            "abs_delta": 0.20,
+            "net_delivery_price": 97.5,
+            "nested": {"tag": "a"},
+            "strategy_identity": put_strategy.identity,
+            "strategy_runtime_identity": runtime_identity(),
+        },
+        {
+            "symbol": "NVDA",
+            "contract_symbol": "NVDA-P-95",
+            "strike": 95.0,
+            "expiration": "2027-01-15",
+            "dte": 21,
+            "mid": 2.0,
+            "net_credit_cny": 1350.0,
+            "annualized_return": 0.22,
+            "abs_delta": 0.15,
+            "net_delivery_price": 93.0,
+            "nested": {"tag": "b"},
+            "strategy_identity": put_strategy.identity,
+            "strategy_runtime_identity": runtime_identity(),
+        },
+    ]
+
+    # Duplicate / missing contract identity rejected.
+    with pytest.raises(ValueError, match="duplicate or missing ranking contract identity"):
+        core.rank_candidates([base_rows[0], deepcopy(base_rows[0])], mode="put", strategy=put_strategy)
+    missing_id = {**deepcopy(base_rows[0]), "contract_symbol": ""}
+    with pytest.raises(ValueError, match="duplicate or missing ranking contract identity"):
+        core.rank_candidates([missing_id], mode="put", strategy=put_strategy)
+
+    # Builtin consumer modes: read_only borrows originals, only_top (& read_only+only_top) detaches winner.
+    borrowed = core.rank_candidates(base_rows, mode="put", strategy=put_strategy, read_only=True)
+    assert any(item is base_rows[0] for item in borrowed)
+    top_only = core.rank_candidates(base_rows, mode="put", strategy=put_strategy, only_top=True)
+    assert len(top_only) == 1 and top_only[0] is not base_rows[0] and top_only[0] is not base_rows[1]
+    top_and_ro = core.rank_candidates(
+        base_rows, mode="put", strategy=put_strategy, only_top=True, read_only=True
+    )
+    assert len(top_and_ro) == 1 and top_and_ro[0] is not base_rows[0] and top_and_ro[0] is not base_rows[1]
+    detached = core.rank_candidates(base_rows, mode="put", strategy=put_strategy)
+    assert all(item is not orig for item in detached for orig in base_rows)
+
+    # JSON deduplication distinguishes bool True vs int 1 when restoring identities.
+    restored_seen: list[dict] = []
+
+    def fake_validate(row, *, mode, account=None, market=None):
+        return row["fake_id"]
+
+    def fake_restore(identity):
+        restored_seen.append(identity)
+        return put_strategy
+
+    monkeypatch.setattr(core, "_validated_strategy_identity", fake_validate)
+    monkeypatch.setattr(core, "ranking_profile_from_identities", lambda _ids: None)
+    monkeypatch.setattr(core, "_restore_strategy", fake_restore)
+    core.rank_candidates(
+        [
+            {**deepcopy(base_rows[0]), "fake_id": {"flag": True}},
+            {**deepcopy(base_rows[1]), "fake_id": {"flag": 1}},
+        ],
+        mode="put",
+        strategy=put_strategy,
+        read_only=True,
+    )
+    assert restored_seen == [{"flag": True}, {"flag": 1}]
+    monkeypatch.undo()
+
+    # Custom template: equivalent copies pass, in-place mutation fails, and only_top validates full set.
+    def _install_custom_rank(rank_fn):
+        tpl = core.StrategyTemplate(
+            "csp_custom_test", "0.2.1", "put",
+            core._no_constraints, core._baseline_evaluate, rank_fn, core._baseline_explain,
+        )
+        monkeypatch.setitem(core._TEMPLATES, ("csp_custom_test", "0.2.1"), tpl)
+        return resolve_strategy(
+            mode="put", config=InsuranceUnderwritingConfig(), template_id="csp_custom_test",
+        )
+
+    custom_rows = [{k: v for k, v in row.items() if k not in ("strategy_identity", "strategy_runtime_identity")}
+                   for row in base_rows]
+    equiv_strategy = _install_custom_rank(lambda rows, *, mode, ranking_profile: [deepcopy(rows[1]), deepcopy(rows[0])])
+    equiv_top = core.rank_candidates(custom_rows, mode="put", strategy=equiv_strategy, only_top=True)
+    assert [row["contract_symbol"] for row in equiv_top] == ["NVDA-P-95"]
+
+    def mutate_rank(rows, *, mode, ranking_profile):
+        rows[0]["nested"]["tag"] = "mutated"
+        return rows
+
+    mutate_strategy = _install_custom_rank(mutate_rank)
+    with pytest.raises(ValueError, match="template mutated frozen facts or configuration"):
+        core.rank_candidates(custom_rows, mode="put", strategy=mutate_strategy)
+
+    # only_top=True must still validate the full returned permutation (e.g. dropped second member fails).
+    drop_strategy = _install_custom_rank(lambda rows, *, mode, ranking_profile: [rows[0]])
+    with pytest.raises(ValueError, match="template ranking changed candidate membership or facts"):
+        core.rank_candidates(custom_rows, mode="put", strategy=drop_strategy, only_top=True)
