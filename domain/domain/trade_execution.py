@@ -385,7 +385,9 @@ def normalize_execution_input(
     if currency and instrument["currency"] and currency != instrument["currency"]:
         errors.append("invalid:currency:instrument_mismatch")
     evidence_refs = payload.get("evidence_refs") or []
-    if not isinstance(evidence_refs, list) or any(not isinstance(ref, str) for ref in evidence_refs):
+    if not isinstance(evidence_refs, list) or any(
+        not isinstance(ref, str) or not ref.strip() for ref in evidence_refs
+    ):
         errors.append("invalid:evidence_refs")
         evidence_refs = []
     result = {

@@ -274,3 +274,57 @@ def test_lookup_raw_alias_errors_survive_standard_evidence_revalidation(nested, 
     assert 'invalid:quantity:untrusted_stored_error' not in errors
     assert ('invalid:quantity:source_field:quantity' in errors) is has_lookup_row
     assert not any('source_alias_conflict' in error for error in errors)
+
+
+@pytest.mark.parametrize(
+    ("evidence_refs", "expect_invalid"),
+    [
+        (None, False),
+        ([], False),
+        (["ev-1", "ev-2"], False),
+        ([""], True),
+        (["   "], True),
+        (["\t\n"], True),
+        (["valid-ref", "  "], True),
+        ([123], True),
+        ("   ", True),
+    ],
+)
+def test_trade_execution_rejects_blank_evidence_refs(evidence_refs, expect_invalid: bool) -> None:
+    payload = execution_input()
+    if evidence_refs is not None:
+        payload["evidence_refs"] = deepcopy(evidence_refs)
+    else:
+        payload.pop("evidence_refs", None)
+    original_refs = deepcopy(payload.get("evidence_refs"))
+
+    normalized = normalize_execution_input(payload)
+    persisted = normalize_persisted_execution_input(payload)
+    canonical = canonical_trade_execution_content(payload)
+
+    futu_raw = _futu_stock_row()
+    if evidence_refs is not None:
+        futu_raw["evidence_refs"] = deepcopy(evidence_refs)
+    futu_canonical = canonical_trade_execution_content(futu_raw)
+    futu_deal = normalize_trade_deal(futu_raw, allow_opend_refresh=False)
+
+    assert payload.get("evidence_refs") == original_refs
+    if expect_invalid:
+        assert "invalid:evidence_refs" in normalized["errors"]
+        assert normalized["evidence_refs"] == []
+        assert "invalid:evidence_refs" in persisted["errors"]
+        assert persisted["evidence_refs"] == []
+        assert "invalid:evidence_refs" in canonical["errors"]
+        assert "invalid:evidence_refs" in futu_canonical["errors"]
+        assert "invalid:evidence_refs" in futu_deal.execution_input["errors"]
+        assert futu_deal.execution_input["evidence_refs"] == []
+    else:
+        expected_refs = evidence_refs or []
+        assert "invalid:evidence_refs" not in normalized["errors"]
+        assert normalized["evidence_refs"] == expected_refs
+        assert "invalid:evidence_refs" not in persisted["errors"]
+        assert persisted["evidence_refs"] == expected_refs
+        assert "invalid:evidence_refs" not in canonical["errors"]
+        assert "invalid:evidence_refs" not in futu_canonical["errors"]
+        assert "invalid:evidence_refs" not in futu_deal.execution_input["errors"]
+        assert futu_deal.execution_input["evidence_refs"] == expected_refs

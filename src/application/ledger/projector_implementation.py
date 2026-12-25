@@ -140,7 +140,7 @@ _SEMANTIC_IMPORT_GRAPH: dict[str, tuple[str, ...]] = {
 
 # Generated from the manifest and exact raw source bytes by
 # compute_projector_implementation_fingerprint().
-EXPECTED_PROJECTOR_IMPLEMENTATION_FINGERPRINT = "e384d609707bcec2683aadba020b1c2094884eb83240cdbcf65e331fefecd350"
+EXPECTED_PROJECTOR_IMPLEMENTATION_FINGERPRINT = "10d05fc832fbcfe3fa456813e0f20364cac8b34599818cb1dc03d438d4e19cdc"
 
 
 class ProjectorImplementationUnavailable(RuntimeError):
