@@ -1392,3 +1392,146 @@ def test_wheel_put_characterization_golden_hashes_ignore_all_three_input_orders(
     assert result["capacity_identity_hash"] == "89db978d60a13396ef50b31bf041a848d2645d4c7ca52d07a20e82b784f59445"
     assert result["allocation_input_hash"] == "d47cf62d8a8c32a608b2b7e00b51bc1cc8cf3450018fd24fb56f400d5a599453"
     assert (ordinary, intents, claims) == original
+
+
+def test_sell_put_effective_cash_fx_call_order_early_stop_and_rmb_haircut_boundaries() -> None:
+    calls: list[tuple[float, str, str]] = []
+
+    def fail_on_cny(amount: float, source: str, target: str) -> float | None:
+        calls.append((amount, source, target))
+        return None
+
+    # Sorted currencies: CNY then HKD; negative CNY deficit stops before HKD is converted.
+    blocked_deficit = compute_sell_put_effective_cash(
+        cash_by_currency={"USD": 10_000, "RMB": 1_000, "HKD": 50_000},
+        cash_secured_by_currency={"CNY": 2_000},
+        native_currency="usd",
+        convert_currency=fail_on_cny,
+        fx_status="stale",
+    )
+    assert blocked_deficit.available is False
+    assert blocked_deficit.reason == "cross_currency_secured_cash_fx_stale:CNY->USD"
+    assert calls == [(-1_000.0, "CNY", "USD")]
+
+    # Positive foreign cash is discounted while negative foreign deficit is never discounted.
+    fx_calls: list[tuple[float, str, str]] = []
+
+    def linear_fx(amount: float, source: str, target: str) -> float | None:
+        fx_calls.append((amount, source, target))
+        rates = {("CNY", "USD"): 0.14, ("HKD", "USD"): 0.128}
+        return amount * rates[(source, target)]
+
+    discounted = compute_sell_put_effective_cash(
+        cash_by_currency={"USD": 10_000, "RMB": 1_000, "HKD": 10_000},
+        cash_secured_by_currency={"CNY": 2_000},
+        native_currency="USD",
+        convert_currency=linear_fx,
+        cash_required_native=10_000,
+        cross_currency_fx_haircut_pct=0.25,
+    )
+    assert fx_calls == [(-1_000.0, "CNY", "USD"), (10_000.0, "HKD", "USD")]
+    assert discounted.available is True
+    assert discounted.reason == "cash_supported_by_same_currency_then_fx"
+    assert discounted.cash_free == pytest.approx(10_000.0 - 140.0 + 1_280.0 * 0.75)
+
+    # Falsy cash_secured_by_currency=[] falls back to empty mapping; truthy list is rejected.
+    falsy_secured = compute_sell_put_effective_cash(
+        cash_by_currency={"USD": 5_000},
+        cash_secured_by_currency=[],  # type: ignore[arg-type]
+        native_currency="USD",
+        convert_currency=_no_fx,
+    )
+    assert falsy_secured.available is True
+    assert falsy_secured.cash_free == 5_000.0
+
+    truthy_secured = compute_sell_put_effective_cash(
+        cash_by_currency={"USD": 5_000},
+        cash_secured_by_currency=["USD"],  # type: ignore[arg-type]
+        native_currency="USD",
+        convert_currency=_no_fx,
+    )
+    assert truthy_secured.available is False
+    assert truthy_secured.reason == "cash_by_currency_invalid"
+
+
+def test_sell_put_effective_cash_blocked_isolation_does_not_increment_usable_components() -> None:
+    calls: list[tuple[float, str, str]] = []
+
+    def fx(amount: float, source: str, target: str) -> float | None:
+        calls.append((amount, source, target))
+        return amount * 0.14
+
+    # Native USD absent; HKD is blocked, CNY has a third-currency deficit.
+    # Deducting the CNY deficit must not mark USD as having a usable component.
+    result = compute_sell_put_effective_cash(
+        cash_by_currency={"CNY": 1_000, "HKD": 50_000},
+        cash_secured_by_currency={"CNY": 2_000},
+        native_currency="USD",
+        convert_currency=fx,
+        blocked_currencies=("HKD",),
+    )
+    assert calls == [(-1_000.0, "CNY", "USD")]
+    assert result.available is False
+    assert result.cash_free is None
+    assert result.reason == "cross_currency_cash_blocked_by_unavailable_currency:HKD"
+    assert result.skipped_positive_currencies == ("HKD",)
+
+
+def test_opening_share_capacity_oversubscribed_invalid_fact_status_and_duplicates() -> None:
+    # Oversubscribed pool: first claim (Wheel priority) emits oversubscribed + risk_level=high
+    # and initializes remaining=0; second claim sees remaining=0 -> insufficient without risk_level.
+    oversub = allocate_opening_share_capacity(
+        [_pool(100, 150, 0)],
+        [
+            _claim("cc-1", "covered_call", 1),
+            _wheel_lot_claim("wheel-1", "lot-1", 10),
+        ],
+    )
+    assert [row["claim_id"] for row in oversub] == ["cc-1", "wheel-1"]
+    assert oversub[1]["allocation_reason"] == "share_capacity_oversubscribed"
+    assert oversub[1]["risk_level"] == "high"
+    assert oversub[1]["capacity_before"] is None
+    assert oversub[1]["capacity_after"] is None
+    assert oversub[0]["allocation_reason"] == "share_capacity_insufficient"
+    assert "risk_level" not in oversub[0]
+    assert oversub[0]["capacity_before"] == 0
+    assert oversub[0]["capacity_after"] == 0
+
+    # Invalid integer fields never initialize remaining, so every claim in that pool gets fact_invalid.
+    bad_fact = {
+        "account": "lx",
+        "symbol": "NVDA",
+        "status": "available",
+        "shares_eligible": "not-an-int",
+        "shares_locked": 0,
+        "shares_reserved": 0,
+    }
+    invalid_facts = allocate_opening_share_capacity(
+        [bad_fact],
+        [_claim("cc-1", "covered_call", 1), _wheel_lot_claim("wheel-1", "lot-1", 10)],
+    )
+    assert [row["allocation_reason"] for row in invalid_facts] == [
+        "share_capacity_fact_invalid",
+        "share_capacity_fact_invalid",
+    ]
+
+    # Non-stripping status check: padded " available " stays unavailable.
+    padded_status = {**_pool(200, 0, 0), "status": " available "}
+    assert (
+        allocate_opening_share_capacity([padded_status], [_claim("cc-1", "covered_call", 1)])[0][
+            "allocation_reason"
+        ]
+        == "share_capacity_fact_unavailable"
+    )
+
+    # Duplicate facts for the same (account, symbol) degrade to unavailable while isolated pools succeed.
+    dup_and_other = allocate_opening_share_capacity(
+        [_pool(200, 0, 0), _pool(300, 0, 0), {**_pool(200, 0, 0), "symbol": "AAPL"}],
+        [
+            _claim("nvda-1", "covered_call", 1),
+            {**_claim("aapl-1", "covered_call", 1), "symbol": "AAPL"},
+        ],
+    )
+    assert dup_and_other[0]["allocation_reason"] == "share_capacity_fact_unavailable"
+    assert dup_and_other[1]["allocation_status"] == "allocated"
+    assert dup_and_other[1]["granted_contracts"] == 1
