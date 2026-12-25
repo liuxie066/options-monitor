@@ -10,7 +10,10 @@ from typing import Any, Callable, Iterable
 
 import pandas as pd
 
-from domain.domain.vol_estimators import evaluate_vol_regime_diagnostics
+from domain.domain.vol_estimators import (
+    evaluate_rv_jump_contamination,
+    evaluate_vol_regime_diagnostics,
+)
 from src.application.opend_call_coordinator import rate_limited_opend_call
 from src.infrastructure.io_utils import atomic_write_json
 from src.infrastructure.futu_gateway import check_fetch_control
@@ -59,6 +62,12 @@ class TermMatchedRVObservation:
     missing_sessions: tuple[str, ...] = ()
     legacy_weighted_rv: float | None = None
     shadow_difference: float | None = None
+    rv_jump_contaminated: bool = False
+    rv_jump_max_var_share: float | None = None
+    rv_jump_cleaned_rv: float | None = None
+    rv_jump_inflation_ratio: float | None = None
+    rv_jump_peak_date: str | None = None
+    rv_jump_peak_return: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
         payload = asdict(self)
@@ -117,6 +126,12 @@ class RealizedVolatilitySnapshot:
                 "rv_percentile_observed",
                 "rv_percentile_252d",
                 "low_vol_cone_alert",
+                "rv_direction_status",
+                "rv_direction_reason",
+                "rv_20_60_ratio",
+                "rv_20_5d_delta",
+                "rv_20_5d_rel_change",
+                "rv_20_5d_slope",
             ):
                 if key in self.vol_regime_diagnostics:
                     fields[key] = self.vol_regime_diagnostics[key]
@@ -137,6 +152,12 @@ class RealizedVolatilitySnapshot:
                     "term_matched_rv_input_hash": term.input_hash,
                     "term_matched_rv_legacy_shadow": term.legacy_weighted_rv,
                     "term_matched_rv_shadow_difference": term.shadow_difference,
+                    "rv_jump_contaminated": term.rv_jump_contaminated,
+                    "rv_jump_max_var_share": term.rv_jump_max_var_share,
+                    "rv_jump_cleaned_rv": term.rv_jump_cleaned_rv,
+                    "rv_jump_inflation_ratio": term.rv_jump_inflation_ratio,
+                    "rv_jump_peak_date": term.rv_jump_peak_date,
+                    "rv_jump_peak_return": term.rv_jump_peak_return,
                 }
             )
         return fields
@@ -1098,6 +1119,10 @@ def _compute_term_matched_observations(
             )
             continue
         rounded_rv = _round_optional(rv)
+        jump_diag = evaluate_rv_jump_contamination(
+            returns,
+            return_dates=[str(item["date"]) for item in input_rows[1:]],
+        )
         observations[expiration] = TermMatchedRVObservation(
             schema_version=TERM_MATCHED_RV_SCHEMA,
             expiration=expiration,
@@ -1117,6 +1142,12 @@ def _compute_term_matched_observations(
                 if rounded_rv is not None and legacy is not None
                 else None
             ),
+            rv_jump_contaminated=bool(jump_diag["rv_jump_contaminated"]),
+            rv_jump_max_var_share=jump_diag["rv_jump_max_var_share"],
+            rv_jump_cleaned_rv=jump_diag["rv_jump_cleaned_rv"],
+            rv_jump_inflation_ratio=jump_diag["rv_jump_inflation_ratio"],
+            rv_jump_peak_date=jump_diag["rv_jump_peak_date"],
+            rv_jump_peak_return=jump_diag["rv_jump_peak_return"],
         )
     return observations
 

@@ -357,6 +357,59 @@ def load_required_data_scan_blob(
     }
 
 
+def load_required_data_scan_blob_provider_meta(
+    *,
+    runtime_root: Path,
+    blob_ref: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Read and hash-verify one canonical blob and return only provider_payload.meta.
+
+    Avoids full pandas CSV materialization for lightweight read-only consumers.
+    """
+
+    root = _runtime_root(runtime_root)
+    ref = validate_required_data_scan_blob_ref(blob_ref)
+    descriptor = _open_blob_for_read(runtime_root=root, ref=ref)
+    try:
+        compressed_size = os.fstat(descriptor).st_size
+        if compressed_size != ref["compressed_size_bytes"]:
+            raise RequiredDataBlobError("required-data blob compressed size mismatch")
+        with os.fdopen(descriptor, "rb", closefd=False) as compressed_file:
+            with gzip.GzipFile(fileobj=compressed_file, mode="rb") as handle:
+                buffer = io.BytesIO()
+                while True:
+                    chunk = handle.read(_BLOB_CHUNK_BYTES)
+                    if not chunk:
+                        break
+                    if buffer.tell() + len(chunk) > ref["uncompressed_size_bytes"]:
+                        raise RequiredDataBlobError("required-data blob exceeds declared uncompressed size")
+                    buffer.write(chunk)
+                canonical = buffer.getvalue()
+    except (OSError, EOFError, gzip.BadGzipFile) as exc:
+        raise RequiredDataBlobError("required-data blob is unreadable") from exc
+    finally:
+        os.close(descriptor)
+    if len(canonical) != ref["uncompressed_size_bytes"]:
+        raise RequiredDataBlobError("required-data blob uncompressed size mismatch")
+    if hashlib.sha256(canonical).hexdigest() != ref["blob_sha256"]:
+        raise RequiredDataBlobError("required-data blob content hash mismatch")
+    try:
+        payload = json.loads(
+            canonical.decode("utf-8"),
+            parse_float=_parse_json_float,
+            parse_constant=_reject_nonfinite_json_number,
+        )
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise RequiredDataBlobError("required-data blob JSON is unreadable") from exc
+    if not isinstance(payload, Mapping) or payload.get("schema_version") != REQUIRED_DATA_SCAN_BLOB_SCHEMA:
+        raise RequiredDataBlobError("required-data blob schema mismatch")
+    provider_payload = payload.get("provider_payload")
+    meta = provider_payload.get("meta") if isinstance(provider_payload, Mapping) else None
+    if not isinstance(meta, Mapping):
+        raise RequiredDataBlobError("required-data blob lacks provider_payload.meta")
+    return dict(meta)
+
+
 def validate_required_data_scan_blob_ref(
     blob_ref: Mapping[str, Any],
 ) -> dict[str, Any]:
@@ -1176,6 +1229,7 @@ __all__ = [
     "canonical_scan_blob_bytes",
     "fsync_required_data_bound_file",
     "load_required_data_scan_blob",
+    "load_required_data_scan_blob_provider_meta",
     "publish_required_data_scan_blob",
     "required_data_scan_blob_ref_identity",
     "required_data_shadow_base64_matches",

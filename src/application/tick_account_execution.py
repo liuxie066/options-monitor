@@ -982,6 +982,7 @@ def run_tick_account_execution(request: TickAccountExecutionRequest) -> TickAcco
                     scan_at_utc=run_started_at_utc,
                     deadline=request.deadline,
                     cancelled=request.cancelled,
+                    allow_atm_iv_history_write=(not request.experience and not request.smoke),
                 )
             if close_advice_required_data_plan_path is not None:
                 with prepared_context_phase(

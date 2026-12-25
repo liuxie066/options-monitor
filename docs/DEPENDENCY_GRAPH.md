@@ -12,8 +12,8 @@ Limitations: this captures Python import edges only. It does not see dynamic imp
 
 ## Summary
 
-- Python files scanned: 1694 (`src`: 672, `domain`: 118, `scripts`: 40, `tests`: 864)
-- Internal import edges: 15647 total, 5076 production/script edges excluding tests
+- Python files scanned: 1696 (`src`: 673, `domain`: 118, `scripts`: 40, `tests`: 865)
+- Internal import edges: 15667 total, 5084 production/script edges excluding tests
 - Parse errors: 0
 - Boundary guard status: **PASS**
 - Production module cycles: 0
@@ -31,10 +31,10 @@ flowchart LR
   domain_services["domain.services"]
   domain["domain.domain"]
   storage["domain.storage"]
-  application -->|937| domain
+  application -->|940| domain
   application -->|3| domain_services
-  application -->|249| infrastructure
-  application -->|67| storage
+  application -->|250| infrastructure
+  application -->|68| storage
   domain_services -->|6| domain
   domain_services -->|2| storage
   infrastructure -->|48| application
@@ -50,8 +50,8 @@ flowchart LR
   scripts -->|2| tests
   src -->|1| application
   storage -->|1| domain
-  tests -->|7758| application
-  tests -->|1045| domain
+  tests -->|7768| application
+  tests -->|1047| domain
   tests -->|2| domain_services
   tests -->|561| infrastructure
   tests -->|623| interfaces
@@ -63,11 +63,11 @@ flowchart LR
 
 | from | to | imports |
 |---|---|---|
-| application | domain | 937 |
+| application | domain | 940 |
 | interfaces | application | 301 |
-| application | infrastructure | 249 |
+| application | infrastructure | 250 |
 | scripts | application | 129 |
-| application | storage | 67 |
+| application | storage | 68 |
 | infrastructure | application | 48 |
 | scripts | infrastructure | 13 |
 | infrastructure | domain | 9 |
@@ -87,8 +87,8 @@ flowchart LR
 
 | from | to | imports |
 |---|---|---|
-| tests | application | 7758 |
-| tests | domain | 1045 |
+| tests | application | 7768 |
+| tests | domain | 1047 |
 | tests | interfaces | 623 |
 | tests | infrastructure | 561 |
 | tests | scripts | 108 |
@@ -101,16 +101,16 @@ The full compressed Mermaid graph is in [`docs/dependency_graph.mmd`](dependency
 
 | from | to | imports |
 |---|---|---|
-| src.application | domain.domain | 482 |
+| src.application | domain.domain | 485 |
 | src.interfaces | src.application | 253 |
 | src.application.ledger | domain.domain | 202 |
-| src.application | src.infrastructure | 185 |
+| src.application | src.infrastructure | 186 |
 | scripts | src.application | 102 |
 | src.application.ledger | domain.domain.ledger | 82 |
 | src.application.trades | domain.domain | 73 |
 | src.application | src.application.ledger | 58 |
 | src.application.trades | src.application | 57 |
-| src.application | domain.storage | 52 |
+| src.application | domain.storage | 53 |
 | src.infrastructure | src.application | 47 |
 | src.application | domain.domain.ledger | 39 |
 | src.application.research | src.application | 37 |
@@ -188,7 +188,7 @@ Package-level cycles are expected to be noisier because many flat `src.applicati
 | module | incoming imports |
 |---|---|
 | src.application.agent_tool_contracts | 160 |
-| domain.domain.symbol_identity | 119 |
+| domain.domain.symbol_identity | 120 |
 | src.application.ledger.api | 110 |
 | src.application.payload_helpers | 97 |
 | domain.domain.trade_contract_identity | 88 |
@@ -210,9 +210,9 @@ Package-level cycles are expected to be noisier because many flat `src.applicati
 | src.application.ledger.api | 58 |
 | src.application.trades.auto_intake | 49 |
 | src.application.multi_tick.required_data_prefetch | 43 |
+| src.application.daily_decision_brief_service | 42 |
 | src.application.ledger.trade_attribution | 42 |
 | src.interfaces.cli.option_positions | 40 |
-| src.application.daily_decision_brief_service | 39 |
 | src.application.agent_tools.runtime_status_impl | 38 |
 | src.infrastructure.futu_gateway | 37 |
 | scripts.benchmark_opening_chain_warmup | 35 |

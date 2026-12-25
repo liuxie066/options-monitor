@@ -101,6 +101,7 @@ _LAZY_IMPORTS: dict[str, tuple[str, str]] = {
     "validate_required_data_payload_candidate": ("src.application.opend_symbol_outputs", "validate_required_data_payload_candidate"),
     "summarize_prefetch_fetch_metrics": ("src.application.required_data_observability", "summarize_prefetch_fetch_metrics"),
     "summarize_required_data_prefetch_run": ("src.application.required_data_observability", "summarize_required_data_prefetch_run"),
+    "record_atm_iv_from_payload": ("src.application.atm_iv_history", "record_atm_iv_from_payload"),
     "run_command": ("src.infrastructure.external_services", "run_command"),
     "tick_subprocess_env": ("src.application.runtime_trigger_context", "tick_subprocess_env"),
 }
@@ -1262,6 +1263,7 @@ def _fetch_one_inprocess(
     market_data_provider: str = "opend",
     deadline: float | None = None,
     cancelled: Callable[[], bool] | None = None,
+    allow_atm_iv_history_write: bool = True,
 ) -> dict[str, Any]:
     check_fetch_control(deadline, cancelled)
     controls = {"deadline": deadline, "cancelled": cancelled} if deadline is not None or cancelled is not None else {}
@@ -1522,6 +1524,12 @@ def _fetch_one_inprocess(
             mode="fresh",
             payload=payload0,
         )
+        if allow_atm_iv_history_write:
+            _lazy("record_atm_iv_from_payload")(
+                base_dir=base,
+                payload=payload0,
+                allow_write=True,
+            )
         quote_receipt_path = finalized.get("quote_receipt_path")
         quote_receipt_relpath = (
             Path(quote_receipt_path).resolve()
@@ -2145,6 +2153,7 @@ def prefetch_required_data(
     deadline: float | None = None,
     cancelled: Callable[[], bool] | None = None,
     runlog: Any = None,
+    allow_atm_iv_history_write: bool = True,
 ) -> dict[str, Any]:
     check_fetch_control(deadline, cancelled)
     require_market_data_provider(cfg)
@@ -2166,6 +2175,7 @@ def prefetch_required_data(
                 scan_at_utc=scan_at_utc,
                 deadline=deadline,
                 cancelled=cancelled,
+                allow_atm_iv_history_write=allow_atm_iv_history_write,
             )
 
 
@@ -2181,6 +2191,7 @@ def _prefetch_required_data_unlocked(
     scan_at_utc: datetime | None = None,
     deadline: float | None = None,
     cancelled: Callable[[], bool] | None = None,
+    allow_atm_iv_history_write: bool = True,
 ) -> dict[str, Any]:
     check_fetch_control(deadline, cancelled)
     market_data_provider = resolve_market_data_provider(cfg).name
@@ -2417,6 +2428,18 @@ def _prefetch_required_data_unlocked(
                 },
                 mode="subprocess",
             )
+            if allow_atm_iv_history_write:
+                try:
+                    raw_path = raw_dir / f"{symbol}_required_data.json"
+                    if raw_path.is_file() and not raw_path.is_symlink():
+                        sub_payload = json.loads(raw_path.read_text(encoding="utf-8"))
+                        _lazy("record_atm_iv_from_payload")(
+                            base_dir=base,
+                            payload=sub_payload,
+                            allow_write=True,
+                        )
+                except Exception:
+                    pass
             quote_receipt_path = finalized.get("quote_receipt_path")
             if quote_receipt_path is not None:
                 payload["quote_source_receipt"] = (
@@ -2486,6 +2509,7 @@ def _prefetch_required_data_unlocked(
                 producer_run_id=producer_run_id,
                 deadline=deadline,
                 cancelled=cancelled,
+                allow_atm_iv_history_write=allow_atm_iv_history_write,
             )
         finally:
             rv_var.reset(token)
