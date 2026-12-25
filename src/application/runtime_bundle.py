@@ -274,13 +274,21 @@ def validate_runtime(root: Path) -> dict:
 
 def release_platforms(base: Path) -> list[str]:
     lock = json.loads((Path(base) / "scripts/runtime_bundle.lock.json").read_text())
-    names = lock["release_platforms"]
-    if not names or len(set(names)) != len(names) or any(n not in PLATFORMS for n in names):
+    if not isinstance(lock, dict):
         raise RuntimeBundleError("invalid qualified release platform policy")
-    return names
+    names = lock.get("release_platforms")
+    if (
+        not isinstance(names, list)
+        or any(not isinstance(n, str) or n not in PLATFORMS for n in names)
+        or len(set(names)) != len(names)
+    ):
+        raise RuntimeBundleError("invalid qualified release platform policy")
+    return list(names)
 
 
 def publication_assets(base: Path, tag: str) -> set[str]:
+    if not isinstance(tag, str) or not TAG_RE.fullmatch(tag):
+        raise RuntimeBundleError("invalid bundle tag/platform")
     return {asset_name(tag, platform_name) + suffix
             for platform_name in release_platforms(base)
             for suffix in ("", ".sha256", ".manifest.json", ".qualification.json")}
@@ -288,8 +296,15 @@ def publication_assets(base: Path, tag: str) -> set[str]:
 
 def validate_publication_set(base: Path, directory: Path, *, tag: str, commit: str) -> None:
     """Bind each native execution receipt and manifest to the exact archive and source."""
+    if not isinstance(commit, str) or not re.fullmatch(r"[0-9a-f]{40}", commit):
+        raise RuntimeBundleError("runtime qualification/source/archive identity mismatch")
     expected = publication_assets(base, tag)
-    actual = {p.name for p in directory.iterdir() if p.is_file()}
+    if not directory.is_dir():
+        raise RuntimeBundleError("runtime publication directory missing")
+    entries = list(directory.iterdir())
+    if any(p.is_symlink() or not p.is_file() for p in entries):
+        raise RuntimeBundleError("runtime publication set mismatch; unexpected non-regular entry")
+    actual = {p.name for p in entries}
     if actual != expected:
         raise RuntimeBundleError(f"runtime publication set mismatch; missing={sorted(expected-actual)}, extra={sorted(actual-expected)}")
     for platform_name in release_platforms(base):

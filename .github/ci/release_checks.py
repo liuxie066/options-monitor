@@ -14,12 +14,15 @@ from urllib.error import HTTPError
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-from src.application.plugin_release import CATALOG, NOTES, verify_publication
+from src.application.plugin_release import CATALOG, NOTES, OFFICIAL_PLUGINS, _asset, _package_version, verify_publication
 
 REPOSITORY = "liuxie066/options-monitor"
 WORKFLOW_ID = 273127082
 WORKFLOW_PATH = "dynamic/github-code-scanning/codeql"
 LANGUAGE_JOBS = {"Analyze (actions)", "Analyze (python)"}
+TAG_RE = re.compile(
+    r"v(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)(?:-[0-9A-Za-z]+(?:[.-][0-9A-Za-z]+)*)?"
+)
 
 
 class EvidenceError(Exception):
@@ -196,7 +199,7 @@ def tag_commit(api, tag, *, allow_missing):
 
 def source_identity(*, repo, sha, head, version, tag):
     if (repo != REPOSITORY or not re.fullmatch(r"[0-9a-f]{40}", sha) or head != sha
-            or not re.fullmatch(r"v(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)(?:-[0-9A-Za-z]+(?:[.-][0-9A-Za-z]+)*)?", tag)
+            or not isinstance(tag, str) or not TAG_RE.fullmatch(tag)
             or tag[1:] != version):
         raise EvidenceError("release source identity mismatch")
 
@@ -252,14 +255,26 @@ def readback_assets(api, tag, sha, *, required, hashed_assets, local_files):
     return release
 
 
-def readback(api, tag, sha, *, plugin_dir=Path("plugin-wheels"), runtime_pending=False):
+def core_publication_assets(tag: str) -> tuple[set[str], set[str]]:
+    if not isinstance(tag, str) or not TAG_RE.fullmatch(tag):
+        raise EvidenceError("invalid release tag")
+    try:
+        package_version = _package_version(tag[1:])
+    except ValueError:
+        raise EvidenceError("invalid release tag") from None
+    plugin_assets = {CATALOG, NOTES} | {_asset(distribution, package_version) for _, distribution, _, _ in OFFICIAL_PLUGINS}
+    core_assets = {f"options-monitor-{tag}.tar.gz", "om-schema.json", "VERSION"} | plugin_assets
+    return core_assets, plugin_assets
+
+
+def readback(api, tag, sha, *, plugin_dir=Path("plugin-wheels"), runtime_pending=False, base=None):
     try:
         catalog = verify_publication(plugin_dir, tag=tag, commit=sha)
     except ValueError:
         raise EvidenceError("local plugin publication set invalid or missing") from None
     from src.application.runtime_bundle import publication_assets
-    base = Path(__file__).resolve().parents[2]
-    runtime_assets = set() if runtime_pending else publication_assets(base, tag)
+    repo_base = Path(base) if base is not None else Path(__file__).resolve().parents[2]
+    runtime_assets = set() if runtime_pending else publication_assets(repo_base, tag)
     plugin_assets = {CATALOG, NOTES} | {e["asset"] for e in catalog["plugins"]}
     required = {f"options-monitor-{tag}.tar.gz", "om-schema.json", "VERSION"} | runtime_assets | plugin_assets
     local_files = {name: plugin_dir / name for name in plugin_assets}
@@ -269,11 +284,18 @@ def readback(api, tag, sha, *, plugin_dir=Path("plugin-wheels"), runtime_pending
                            local_files=local_files)
 
 
-def readback_runtime(api, tag, sha, *, bundle_dir):
+def readback_core(api, tag, sha):
+    required, hashed = core_publication_assets(tag)
+    return readback_assets(api, tag, sha, required=required, hashed_assets=hashed, local_files={})
+
+
+def readback_runtime(api, tag, sha, *, bundle_dir, base=None):
     from src.application.runtime_bundle import publication_assets, validate_publication_set
-    base = Path(__file__).resolve().parents[2]
-    validate_publication_set(base, bundle_dir, tag=tag, commit=sha)
-    names = publication_assets(base, tag)
+    repo_base = Path(base) if base is not None else Path(__file__).resolve().parents[2]
+    names = publication_assets(repo_base, tag)
+    if not names:
+        raise EvidenceError("no release platforms configured for runtime readback")
+    validate_publication_set(repo_base, bundle_dir, tag=tag, commit=sha)
     return readback_assets(api, tag, sha, required=names, hashed_assets=names,
                            local_files={name: bundle_dir / name for name in names})
 

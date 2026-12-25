@@ -16,13 +16,13 @@ v4.6.9 已正式发布 `macos-arm64` 运行包。以下按[该版本实际 Relea
 | `macos-x86_64` | v4.6.9 未提供正式运行包；使用显式源码安装 |
 | `linux-x86_64` | v4.6.9 未提供正式运行包；使用显式源码安装 |
 
-当前锁文件的 `release_platforms` 仅含 `macos-arm64`。其他两项的 CI 构建或资格任务不等于正式运行包已发布；最低 OS 兼容声明也不等于该最低版本实机通过，不承诺所有 macOS/Linux 版本。
+当前锁文件 `scripts/runtime_bundle.lock.json` 的默认 `release_platforms` 为空（`[]`）：默认自动发版仅发布核心源码归档、`VERSION`、`om-schema.json` 及官方可选插件资产并标记 `ready`，不再默认构建或附带 `macos-arm64` 预构建运行包。三项平台的 CI 资格任务（含手动 `workflow_dispatch`）不等于正式运行包已发布；最低 OS 兼容声明也不等于该最低版本实机通过，不承诺所有 macOS/Linux 版本。
 
-默认安装要求目标稳定 Release 有精确匹配的 `options-monitor-<tag>-<platform>.tar.gz` 及可信 SHA-256。安装端需要 shell、HTTPS 下载工具 `curl`、`tar`、`awk`、`sed` 和 `sha256sum` 或 `shasum`，会先检查缺失工具。没有合格资产、摘要不符或平台不匹配会失败，不会自动安装编译器、Homebrew 或切换源码路径。发布证据要求见[运行包发布资格](https://github.com/liuxie066/options-monitor/blob/main/docs/RELEASE_PROCESS.md#完整运行包的发布资格)。
+默认安装（不加 `--source`）要求目标稳定 Release 有精确匹配的 `options-monitor-<tag>-<platform>.tar.gz` 及可信 SHA-256。安装端需要 shell、HTTPS 下载工具 `curl`、`tar`、`awk`、`sed` 和 `sha256sum` 或 `shasum`，会先检查缺失工具。没有合格资产（含当前默认核心发版）、摘要不符或平台不匹配会明确失败，不会自动安装编译器、Homebrew 或切换源码路径。发布证据要求见[运行包发布资格](https://github.com/liuxie066/options-monitor/blob/main/docs/RELEASE_PROCESS.md#完整运行包的发布资格)。
 
-新 Release 会先提供核心产物，运行包随后异步构建并补挂。Release 刚发布的几分钟内，正文 **Runtime bundles** 可能显示 `building`：这表示包尚未就绪，不表示该版本不提供运行包；实际等待时间取决于 Actions 排队与构建。`ready` 才表示资格回执与 SHA-256 已齐全并完成回读；`failed` 表示构建或补挂失败，请查看正文中的 Actions 日志并等待维护者重试。
+新 Release 发布后，正文 **Runtime bundles** 区段在核心产物回读完成前可能短暂显示 `building`；默认发版（`release_platforms` 为空）在 13 项核心资产完成远端回读后直接标为 `ready`（并标明 `Release platforms: none (core release only).`，不附带运行包）。仅当按需启用 `release_platforms` 时，运行包才会在核心产物发布后异步构建并补挂，此时 `building` 表示运行包尚未就绪、`ready` 表示资格回执与 SHA-256 已齐全并完成回读；`failed` 表示核心发布、运行包构建或补挂失败，请查看正文中的 Actions 日志并等待维护者重试。
 
-默认安装会选择最新稳定 Release，版本提示也可能先发现新版本；它们不会等待运行包补齐。需要下载时，缺当前 tag 的包或必需摘要就明确失败；不会自动改用旧版本包或回退源码。请等该 Release 标为 `ready` 后重试，或自行显式选择另一个已有合格包的 `--version <release-tag>`。已有同 tag 合格本地安装的验证复用不需要重新下载。
+默认安装会选择最新稳定 Release，版本提示也可能先发现新版本；它们不会等待运行包补齐。需要下载运行包时，缺当前 tag 的包或必需摘要就明确失败；不会自动改用旧版本包或回退源码。请显式使用下方 `--source` 源码安装（或既有源码部署的 `om update apply`），或自行显式选择另一个已有合格运行包的 `--version <release-tag>`。已有同 tag 合格本地安装的验证复用不需要重新下载。
 
 尚无合格资产时，若选择源码安装，须自己准备 **Git、Python 3.12+ 和 venv 支持**，并显式指定：
 

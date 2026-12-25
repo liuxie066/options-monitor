@@ -106,11 +106,13 @@ def main() -> int:
         except ReleaseDeltaCoverageError as exc:
             raise SystemExit(f"[RELEASE_ERROR] {exc.reason_code}: {exc.message}") from exc
 
+    bundle_platforms: list[str] | None = None
     if args.bundle_dir:
         import subprocess
-        from src.application.runtime_bundle import validate_publication_set
+        from src.application.runtime_bundle import release_platforms, validate_publication_set
         commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=base, text=True).strip()
         validate_publication_set(base, args.bundle_dir, tag=f"v{version}", commit=commit)
+        bundle_platforms = release_platforms(base)
 
     if args.render_notes_out:
         out_path = Path(args.render_notes_out).expanduser().resolve()
@@ -128,7 +130,10 @@ def main() -> int:
     if args.defer_runtime_bundles:
         print(f"[RELEASE_CORE_OK] release metadata valid for {version}; runtime_bundles=pending (not validated)")
     elif args.bundle_dir:
-        print(f"[RELEASE_OK] release metadata valid for {version}; runtime_bundles=ready (fully validated)")
+        if bundle_platforms:
+            print(f"[RELEASE_OK] release metadata valid for {version}; runtime_bundles=ready (fully validated)")
+        else:
+            print(f"[RELEASE_OK] release metadata valid for {version}; runtime_bundles=none (no release platforms configured)")
     else:
         print(f"[OK] release metadata valid for {version}; runtime_bundles=not_checked")
     return 0

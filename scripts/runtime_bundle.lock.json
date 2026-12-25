@@ -801,8 +801,6 @@
   ],
   "python_source": "astral-sh/python-build-standalone",
   "python_source_commit": "fa506e0858ac9f2cc5b289c137b888a2aa24d1ee",
-  "release_platforms": [
-    "macos-arm64"
-  ],
+  "release_platforms": [],
   "schema_version": 1
 }

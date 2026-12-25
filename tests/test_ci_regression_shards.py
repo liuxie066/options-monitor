@@ -145,6 +145,26 @@ def test_actual_required_gate_shell_rejects_failed_or_cancelled_dependencies(
     assert (result.returncode == 0) is success
 
 
+@pytest.mark.parametrize("has_release_bundles,success", [
+    ("false", True),
+    ("true", True),
+    ("", False),
+    ("invalid", False),
+])
+def test_actual_required_gate_shell_requires_valid_has_release_bundles_when_releasing(has_release_bundles, success):
+    import yaml
+
+    workflow = yaml.safe_load((CI.parent / "workflows" / "guardrails.yml").read_text())
+    command = workflow["jobs"]["guardrails"]["steps"][0]["run"]
+    result = subprocess.run(["bash", "-e", "-o", "pipefail", "-c", command], env={
+        **os.environ, "EVENT_NAME": "push", "PLAN_RESULT": "success",
+        "CHECKS_RESULT": "success", "REGRESSION_RESULT": "success",
+        "REGRESSION_REQUIRED": "true", "RELEASE_TAG": "v1.2.3",
+        "HAS_RELEASE_BUNDLES": has_release_bundles,
+    }, capture_output=True, text=True, timeout=5)
+    assert (result.returncode == 0) is success
+
+
 def _plugin():
     # Plugin imports its existing manifest owner by module name.
     sys.modules.setdefault("regression_manifest", manifest)
