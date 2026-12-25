@@ -1,0 +1,147 @@
+{
+  "schema_version": "release_delta_coverage.v2",
+  "target_version": "4.6.117",
+  "base": {
+    "tag": "v4.6.116",
+    "commit": "e1635086f6f0df530fdfaa0f6a892be97a1438a5"
+  },
+  "reviewed_head": "da07837ad84d04de2b9242c5bf5d7fee5e9f627c",
+  "commits": [
+    {
+      "sha": "2ea72483e99e3a55af03ffa00e051b4b628bd0dc",
+      "subject": "fix(ci,tests): stabilize guardrails rerun manifests, cursor clock, and sdk cancel test"
+    },
+    {
+      "sha": "af826f2f38624134adff5a4f22e8857c135e5d86",
+      "subject": "Merge pull request #1594 from liuxie066/cindy/serene-babbage"
+    },
+    {
+      "sha": "7b7af924f405be06599e675c39815615de31ebee",
+      "subject": "fix(performance,sqlite,wheel): resolve OM cleanup pack A (#1580, #1582, #1576, #1588)"
+    },
+    {
+      "sha": "e3004df7eb22571c9eb1e00d590d0f934ceecf1d",
+      "subject": "Merge pull request #1595 from liuxie066/cindy/stoic-mendeleev"
+    },
+    {
+      "sha": "da84e66b12c6d8cae955f9f6e4b9a87916095bdb",
+      "subject": "feat(cli,trades): add option-positions attribution-batch and clean up scanning/snapshot validation"
+    },
+    {
+      "sha": "85ad20dcfe56e7b89feff39518b949b02a4350c6",
+      "subject": "fix(trades,ledger): keep ledger writer lock inside apply_trade_attribution transaction"
+    },
+    {
+      "sha": "6bff7a452b8e6eced1c2cd87b6c32da7b2f36b6c",
+      "subject": "Merge pull request #1596 from liuxie066/feat/om-1591-attribution-batch"
+    },
+    {
+      "sha": "2f9ac817f61e4f78fa103533ba3522a285f48a66",
+      "subject": "fix(fx): add 2027 CFETS holiday calendar and cross-year carry"
+    },
+    {
+      "sha": "da07837ad84d04de2b9242c5bf5d7fee5e9f627c",
+      "subject": "Merge pull request #1600 from liuxie066/fix/om-1599-fx-calendar-2027"
+    }
+  ],
+  "release_notes": [
+    {
+      "category": "New Features",
+      "text": "新增原生 CLI 命令 `./om option-positions attribution-batch`，支持批量归属冲突解除与预览确认（对齐飞书 Bot `/attribute batch` 能力并在事务内持账本写锁），同步更新根目录 `SKILL.md` 与 `--schema`（#1596）。",
+      "commits": [
+        "da84e66b12c6d8cae955f9f6e4b9a87916095bdb",
+        "85ad20dcfe56e7b89feff39518b949b02a4350c6",
+        "6bff7a452b8e6eced1c2cd87b6c32da7b2f36b6c"
+      ]
+    },
+    {
+      "category": "Improvements",
+      "text": "增强 Guardrails 分片重跑产物清单校验、查询游标测试时钟注入与 SDK 取消测试原子落盘，提升 CI 与回归测试稳定性（#1594）。",
+      "commits": [
+        "2ea72483e99e3a55af03ffa00e051b4b628bd0dc",
+        "af826f2f38624134adff5a4f22e8857c135e5d86"
+      ]
+    },
+    {
+      "category": "Bug Fixes",
+      "text": "修复绩效取证与 CLI/HTTP 查询在仅传 HK 配置路径时错误注入 `config_key=us` 的身份错配，补齐应用层 `*_evidence_refs` 校验、零数量终态动作过滤与 `fact_id` 规范化，转义剩余只读 SQLite URI 中的 `#`/`?`，并清理 `wheel/capacity.py` 重复字典键（#1595）。",
+      "commits": [
+        "7b7af924f405be06599e675c39815615de31ebee",
+        "e3004df7eb22571c9eb1e00d590d0f934ceecf1d"
+      ]
+    },
+    {
+      "category": "Bug Fixes",
+      "text": "清理 `wheel/scanning.py` 重复字典键 `batch_generation_hash`，并在 `normalize_position_snapshot_input` 中拦截空或纯空白 `evidence_refs` 字符串（#1596）。",
+      "commits": [
+        "da84e66b12c6d8cae955f9f6e4b9a87916095bdb",
+        "6bff7a452b8e6eced1c2cd87b6c32da7b2f36b6c"
+      ]
+    },
+    {
+      "category": "Bug Fixes",
+      "text": "扩展 `domain/domain/fx_quote_policy.py` 补齐 2027 年 CFETS 节假日日历与跨年汇率回溯，保留调休周末休市与 2026 历史换汇记录兼容，并保持 2025- 与 2028+ fail-closed（#1600）。",
+      "commits": [
+        "2f9ac817f61e4f78fa103533ba3522a285f48a66",
+        "da07837ad84d04de2b9242c5bf5d7fee5e9f627c"
+      ]
+    }
+  ],
+  "no_release_note": [],
+  "design_evidence": [
+    {
+      "commit": "2ea72483e99e3a55af03ffa00e051b4b628bd0dc",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1594"
+      ]
+    },
+    {
+      "commit": "af826f2f38624134adff5a4f22e8857c135e5d86",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1594"
+      ]
+    },
+    {
+      "commit": "7b7af924f405be06599e675c39815615de31ebee",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1595"
+      ]
+    },
+    {
+      "commit": "e3004df7eb22571c9eb1e00d590d0f934ceecf1d",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1595"
+      ]
+    },
+    {
+      "commit": "da84e66b12c6d8cae955f9f6e4b9a87916095bdb",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1596"
+      ]
+    },
+    {
+      "commit": "85ad20dcfe56e7b89feff39518b949b02a4350c6",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1596"
+      ]
+    },
+    {
+      "commit": "6bff7a452b8e6eced1c2cd87b6c32da7b2f36b6c",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1596"
+      ]
+    },
+    {
+      "commit": "2f9ac817f61e4f78fa103533ba3522a285f48a66",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1600"
+      ]
+    },
+    {
+      "commit": "da07837ad84d04de2b9242c5bf5d7fee5e9f627c",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1600"
+      ]
+    }
+  ]
+}
