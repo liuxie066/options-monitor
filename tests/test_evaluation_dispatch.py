@@ -1,9 +1,11 @@
 """Bound fixture evidence and the original local/remote dispatch contracts."""
 import json
 from pathlib import Path
+import time
 
 import pytest
 
+from src.application import query_cursor
 from src.application.agent_tools import positions
 from src.application.agent_tool_contracts import AgentToolError
 from src.application.bot.control.command_parser import parse_bot_control_command
@@ -28,7 +30,6 @@ def bound(tmp_path, monkeypatch, *, market="us", **kwargs):
     monkeypatch.setenv("OM_RUNTIME_ROOT", str(tmp_path))
     monkeypatch.delenv("OM_PERFORMANCE_SERVICE_URL", raising=False)
     monkeypatch.delenv("OM_PERFORMANCE_EVIDENCE_FILE", raising=False)
-    from src.application import query_cursor
     monkeypatch.setattr(query_cursor, "_key", lambda: "synthetic-cursor-key")
     writer, facts = example(tmp_path, **kwargs)
     cfg = {"accounts": ["lx", "sy"], "portfolio": {}}
@@ -395,6 +396,7 @@ def test_current_multicurrency_page_delivers_all_directions_and_gaps_once(tmp_pa
 
 @pytest.mark.parametrize("missing_days", [0, 3, 30])
 @query.option_performance_report_now_ms(END - 1)
+@query_cursor.query_cursor_now((END - 1) // 1000)
 def test_current_lx_home_with_all_four_directions_missing_fees_and_stock_is_replayable(tmp_path, monkeypatch, missing_days):
     from dataclasses import replace
     from domain.domain.assigned_stock import assigned_stock_lot_id_for_event
@@ -467,7 +469,10 @@ def test_current_lx_home_with_all_four_directions_missing_fees_and_stock_is_repl
         assert {"actual_open_fee_missing", "actual_close_fee_missing"} <= reasons
     assert model["next_cursor"] == first["next_cursor"] and first["next_cursor"]
     cursor = first["next_cursor"]
-    with query.option_performance_report_now_ms(END + 10000):
+    with (
+        query.option_performance_report_now_ms(END + 10000),
+        query_cursor.query_cursor_now((END + 10000) // 1000),
+    ):
         second, follow = call_bot({**request, "cursor": cursor})
     assert not second["next_cursor"] and first["period"] == second["period"]
     assert first["quality"] == second["quality"]
@@ -1037,3 +1042,27 @@ def test_income_evaluation_parser_maps_account_unattributed_other_and_rejects_du
             parse_bot_control_command(text)
         assert caught.value.code == "NEEDS_CLARIFICATION"
         assert caught.value.hint == expected_hint
+
+
+@query.option_performance_report_now_ms(END - 1)
+@query_cursor.query_cursor_now((END - 1) // 1000)
+def test_evaluation_replayable_cursor_survives_real_wall_clock_second_boundary(tmp_path, monkeypatch):
+    writer, _, evidence = bound(tmp_path, monkeypatch, mixed=True)
+    hk = dict(currency="HKD", expiration="2027-01-29")
+    for name, side, kind, symbol in [("sp", "short", "put", "00700"), ("sc", "short", "call", "00941"),
+                                     ("lp", "long", "put", "00005"), ("lc", "long", "call", "09988")]:
+        writer.upsert_trade_event(option(name, "open", 4, symbol=symbol, side=side, option_type=kind, price="1", **hk))
+    writer.upsert_trade_event(option("usd", "open", 2, symbol="AAPL", price="1", strategy=None, expiration="2027-01-29"))
+    monkeypatch.setenv("OM_PERFORMANCE_EVIDENCE_FILE", str(evidence))
+    request = {"basis": "evaluation", "account": "lx", "config_key": "us"}
+
+    t0 = int(time.time())
+    first, _ = call_bot(request)
+    assert first["next_cursor"]
+    while int(time.time()) == t0:
+        time.sleep(0.02)
+    second = positions.OPTION_PERFORMANCE_REPORT_TOOL.call(request)[0]
+    assert first == second
+    assert query_cursor.decode_evidence_cursor(
+        first["next_cursor"], query_cursor._key(), now=(END - 1) // 1000,
+    )["iat"] == (END - 1) // 1000

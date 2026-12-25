@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import multiprocessing.connection
+import os
 from pathlib import Path
 import threading
 import time
@@ -12,6 +13,32 @@ import pytest
 
 from src.application import plugin_runtime
 from src.infrastructure import futu_gateway as gateway
+
+
+def _write_json_atomic(path: Path, payload: dict[str, object]) -> None:
+    tmp_path = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    try:
+        with tmp_path.open("w", encoding="utf-8") as fh:
+            fh.write(json.dumps(payload))
+            fh.flush()
+        os.replace(tmp_path, path)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def _cancel_after_proof(
+    proof: Path,
+    stop: threading.Event,
+    done: threading.Event,
+    fallback_sec: float = 0.8,
+) -> None:
+    deadline = time.monotonic() + fallback_sec
+    while not done.is_set():
+        if proof.exists() or time.monotonic() >= deadline:
+            stop.set()
+            return
+        done.wait(0.005)
 
 
 class _BlockedSDK:
@@ -26,8 +53,8 @@ class _BlockedSDK:
 
     def _block(self, operation, params):
         assert "deadline" not in params and "cancelled" not in params
-        Path(self.proof).write_text(json.dumps({"operation": operation, "params": params}))
         with self.lock:
+            _write_json_atomic(Path(self.proof), {"operation": operation, "params": params})
             threading.Event().wait()
 
     def get_option_expiration_date(self, code):
@@ -67,6 +94,16 @@ class _BlockedSDK:
 
 def _blocked_sdk_factory(_kind, kwargs):
     return _BlockedSDK(kwargs["proof"])
+
+
+class _DelayedBlockedSDK(_BlockedSDK):
+    def _block(self, operation, params):
+        time.sleep(0.25)
+        return super()._block(operation, params)
+
+
+def _delayed_blocked_sdk_factory(_kind, kwargs):
+    return _DelayedBlockedSDK(kwargs["proof"])
 
 
 def _blocked_handshake_factory(_kind, _kwargs):
@@ -111,9 +148,19 @@ def test_gateway_controls_stop_real_blocked_sdk_query(monkeypatch, tmp_path, met
     client = gateway._FutuAPIClient(backend, is_option_chain_cache_enabled=False)
     facade = gateway.FutuGateway(client=client, backend=backend, host="offline.invalid", port=1)
     stop = threading.Event()
-    timer = threading.Timer(.15, stop.set) if cancel else None
-    if timer:
-        timer.start()
+    done = threading.Event()
+    cancel_thread = (
+        threading.Thread(
+            target=_cancel_after_proof,
+            args=(proof, stop, done),
+            name="sdk-cancel-after-proof",
+            daemon=True,
+        )
+        if cancel
+        else None
+    )
+    if cancel_thread:
+        cancel_thread.start()
     started = time.monotonic()
     # Reach the ready SDK under CI scheduling delays; keep the two-second bound.
     controls = {"cancelled": stop.is_set} if cancel else {"deadline": started + 1.0}
@@ -143,9 +190,9 @@ def test_gateway_controls_stop_real_blocked_sdk_query(monkeypatch, tmp_path, met
     finally:
         if token is not None:
             gateway._FETCH_CONTROL.reset(token)
-        if timer:
-            timer.cancel()
-            timer.join(timeout=1)
+        done.set()
+        if cancel_thread:
+            cancel_thread.join(timeout=1)
         proxy.close()
         remote.abort()
         assert multiprocessing.connection.wait([remote._process.sentinel], timeout=3), "abandoned SDK worker remained alive"
@@ -190,3 +237,49 @@ def test_native_client_initialization_consumes_the_same_deadline(monkeypatch, ki
         for remote in remotes:
             remote.abort()
             assert multiprocessing.connection.wait([remote._process.sentinel], timeout=3)
+
+
+def test_write_json_atomic_publishes_complete_json_without_temp_residue(tmp_path):
+    proof = tmp_path / "sdk-call.json"
+    _write_json_atomic(proof, {"operation": "snapshot", "params": {"codes": ["US.TEST"]}})
+    assert json.loads(proof.read_text(encoding="utf-8")) == {
+        "operation": "snapshot",
+        "params": {"codes": ["US.TEST"]},
+    }
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["sdk-call.json"]
+
+
+def test_cancel_waits_for_delayed_worker_atomic_proof_without_race(monkeypatch, tmp_path):
+    monkeypatch.setattr(plugin_runtime, "require_plugin", lambda _name: SimpleNamespace())
+    monkeypatch.setattr(gateway, "FUTU_QUERY_TIMEOUT_SEC", 10)
+    proof = tmp_path / "sdk-call.json"
+    remote = gateway._FutuContextProcess("quote", {"proof": str(proof)}, factory=_delayed_blocked_sdk_factory)
+    proxy = gateway._FutuQueryContext(remote, deadline=None, cancelled=None)
+    proxy._call("connect", remote.wait_ready)
+    backend = gateway._FutuAPIBackend(host="offline.invalid", port=1)
+    backend._quote_client = proxy
+    client = gateway._FutuAPIClient(backend, is_option_chain_cache_enabled=False)
+    facade = gateway.FutuGateway(client=client, backend=backend, host="offline.invalid", port=1)
+    stop = threading.Event()
+    done = threading.Event()
+    cancel_thread = threading.Thread(
+        target=_cancel_after_proof,
+        args=(proof, stop, done),
+        name="sdk-cancel-after-proof-delayed",
+        daemon=True,
+    )
+    cancel_thread.start()
+    started = time.monotonic()
+    try:
+        with pytest.raises(TimeoutError, match="cancelled"):
+            facade.get_snapshot(codes=["US.TEST"], cancelled=stop.is_set)
+        assert time.monotonic() - started < 2
+        recorded = json.loads(proof.read_text(encoding="utf-8"))
+        assert recorded == {"operation": "snapshot", "params": {"code_list": ["US.TEST"]}}
+        assert sorted(p.name for p in tmp_path.iterdir()) == ["sdk-call.json"]
+    finally:
+        done.set()
+        cancel_thread.join(timeout=1)
+        proxy.close()
+        remote.abort()
+        assert multiprocessing.connection.wait([remote._process.sentinel], timeout=3)
