@@ -1,6 +1,8 @@
 """Signed query continuation primitives shared by capability and display adapters."""
 from __future__ import annotations
 
+from contextlib import contextmanager
+from contextvars import ContextVar
 import hashlib
 import hmac
 import json
@@ -12,11 +14,35 @@ from src.infrastructure.signed_cursor import (
 )
 from src.application.secret_store import INBOUND_OPERATION_HMAC_KEY, SecretError, resolve_secret
 
+_CURSOR_NOW_SECONDS: ContextVar[int | None] = ContextVar(
+    "query_cursor_now_seconds",
+    default=None,
+)
+
 
 class CursorError(ValueError):
     def __init__(self, code: str):
         self.code = code
         super().__init__(code)
+
+
+def _resolve_now(now: int | None) -> int | None:
+    if now is None:
+        return _CURSOR_NOW_SECONDS.get()
+    if isinstance(now, bool) or not isinstance(now, int):
+        raise TypeError("cursor now must be an int epoch second")
+    return now
+
+
+@contextmanager
+def query_cursor_now(now: int):
+    if isinstance(now, bool) or not isinstance(now, int):
+        raise TypeError("cursor now must be an int epoch second")
+    token = _CURSOR_NOW_SECONDS.set(now)
+    try:
+        yield
+    finally:
+        _CURSOR_NOW_SECONDS.reset(token)
 
 
 def digest(value: Any) -> str:
@@ -33,13 +59,19 @@ def _key() -> str:
     return hmac.new(secret.encode(), b"options-monitor/project-files/v1", hashlib.sha256).hexdigest()
 
 
-def decode_cursor(cursor: str | None, binding: str) -> dict[str, Any] | None:
+def decode_cursor(
+    cursor: str | None,
+    binding: str,
+    *,
+    now: int | None = None,
+) -> dict[str, Any] | None:
+    resolved_now = _resolve_now(now)
     if not cursor:
         return None
     if not isinstance(cursor, str) or len(cursor) > 8192:
         raise CursorError("cursor_invalidated")
     try:
-        state = decode_evidence_cursor(cursor, _key())
+        state = decode_evidence_cursor(cursor, _key(), now=resolved_now)
     except CursorError:
         raise
     except ValueError:
@@ -49,8 +81,12 @@ def decode_cursor(cursor: str | None, binding: str) -> dict[str, Any] | None:
     return state
 
 
-def encode_cursor(state: dict[str, Any]) -> str:
-    cursor = encode_evidence_cursor(state, _key())
+def encode_cursor(
+    state: dict[str, Any],
+    *,
+    now: int | None = None,
+) -> str:
+    cursor = encode_evidence_cursor(state, _key(), now=_resolve_now(now))
     if len(cursor) > 8192:
         raise CursorError("scope_too_broad")
     return cursor

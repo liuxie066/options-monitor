@@ -303,13 +303,14 @@ jobs:
         if: ${{ github.event_name == 'pull_request' || needs.plan.outputs.release_tag != '' }}
         uses: actions/download-artifact@v7
         with:
-          pattern: full-regression-${{ github.run_id }}-${{ github.run_attempt }}-*
+          pattern: full-regression-${{ github.run_id }}-*-*
           path: ${{ runner.temp }}/regression-receipts
       - name: Verify complete regression coverage
         if: ${{ github.event_name == 'pull_request' || needs.plan.outputs.release_tag != '' }}
         run: |
           python .github/ci/regression_manifest.py "$RUNNER_TEMP/regression-receipts" \
-            --count 8 --revision "$GITHUB_SHA"
+            --count 8 --revision "$GITHUB_SHA" \
+            --run-id "${{ github.run_id }}" --max-attempt "${{ github.run_attempt }}"
 
   bundles:
     needs: plan
