@@ -71,9 +71,10 @@ def _count_table(conn: sqlite3.Connection, table: str) -> int | None:
 
 
 def _sqlite_counts(path: Path) -> tuple[int | None, int | None]:
-    if not path.exists():
+    resolved = Path(path).resolve()
+    if not resolved.exists():
         return None, None
-    uri = f"file:{path}?mode=ro"
+    uri = f"{resolved.as_uri()}?mode=ro"
     try:
         conn = sqlite3.connect(uri, uri=True)
         conn.row_factory = sqlite3.Row

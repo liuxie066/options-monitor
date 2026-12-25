@@ -48,7 +48,7 @@ def current_capital(facts, *, projection, accounts, broker, at_ms, projection_co
         try:
             if rows:
                 row = rows[0]
-                if (not row.get("evidence_refs") or row.get("cash_verified") is not True
+                if (not has_evidence_refs(row) or row.get("cash_verified") is not True
                         or type(row.get("available_cash_excludes_frozen")) is not bool):
                     missing.append("execution_cash_semantics_unverified")
                 else:

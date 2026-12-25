@@ -5,7 +5,7 @@ from decimal import Decimal
 from zoneinfo import ZoneInfo
 
 from domain.domain.ledger.cash_facts import cash_facts_for_trade_event
-from domain.domain.performance.evaluation import metric, number
+from domain.domain.performance.evaluation import has_evidence_refs, metric, number
 from domain.domain.performance.evaluation_quality import cycle_branches
 from domain.domain.performance.evaluation_window import precedes_cutoff
 from domain.domain.performance.models import StockInstrumentKey
@@ -98,8 +98,8 @@ def option_specialties(snapshot, facts, *, projection, option_lots, stocks, peri
             zone = ZoneInfo("Asia/Hong_Kong" if market == "HK" else "America/New_York")
             if (type(at) is not int or not precedes_cutoff(period, at, period.effective_end_exclusive_at_ms)
                     or datetime.fromtimestamp(at / 1000, zone).date().isoformat() != key.expiration_ymd
-                    or source.get("expiry_cutoff_verified") is not True or not source.get("calendar_evidence_refs")
-                    or source.get("income_paths_verified") is not True or not source.get("evidence_refs")):
+                    or source.get("expiry_cutoff_verified") is not True or not has_evidence_refs(source, "calendar_evidence_refs")
+                    or source.get("income_paths_verified") is not True or not has_evidence_refs(source)):
                 raise ValueError("original expiry or income paths unverified")
             price = strict_price(marks, instrument_key=StockInstrumentKey(key.underlying_symbol, allocation.currency).instrument_key,
                                  at_ms=at, account=key.account, broker=key.broker, balance_boundary="after_events")

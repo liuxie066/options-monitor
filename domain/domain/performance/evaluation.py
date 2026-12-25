@@ -100,13 +100,16 @@ def _account_evaluation(facts, *, account, broker, currency, start, end, balance
     flows = window_rows("external_cash_flows")
     unique = {}
     for flow in flows:
-        identity = flow.get("fact_id")
+        raw_identity = flow.get("fact_id")
+        identity = raw_identity.strip() if isinstance(raw_identity, str) else ""
         if not identity or not has_evidence_refs(flow) or flow.get("boundary_verified") is not True:
             missing.append("external_flow_boundary_unverified")
+            if not identity:
+                continue
         if identity in unique and unique[identity] != flow:
             missing.append("external_flow_conflict")
         unique[identity] = flow
-    flows = sorted(unique.values(), key=lambda r: (r["at_ms"], str(r.get("fact_id"))))
+    flows = sorted(unique.values(), key=lambda r: (r["at_ms"], str(r.get("fact_id") or "").strip()))
     if transferred:
         result = metric(status="out_of_scope", missing=("external_security_transfer",))
         return {"net_pnl": result, "twr": result, "annualized_twr": result}

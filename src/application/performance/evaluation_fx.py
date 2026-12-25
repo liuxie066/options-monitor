@@ -6,7 +6,7 @@ from decimal import Decimal
 
 from domain.domain.ledger.cash_facts import cash_facts_for_trade_event
 from domain.domain.performance.cash_conversion import validate_observed_cash_conversion
-from domain.domain.performance.evaluation import metric, number
+from domain.domain.performance.evaluation import has_evidence_refs, metric, number
 from domain.domain.performance.evaluation_income import verified_dividend_rights
 from domain.domain.performance.models import FXRateFact, select_fx_rate, validate_evidence_facts
 
@@ -21,7 +21,7 @@ def _rates(snapshot, facts):
     for row in facts.get("supplemental_fx_rates", []):
         if row.get("quote_currency") != "CNY" or not isinstance(row.get("base_currency"), str):
             continue
-        if (not row.get("evidence_refs") or not isinstance(row.get("fact_id"), str)
+        if (not has_evidence_refs(row) or not isinstance(row.get("fact_id"), str)
                 or row.get("fact_id") in native_ids or not isinstance(row.get("supersedes_fact_id"), (str, type(None)))
                 or row.get("supersedes_fact_id") in native_ids):
             grouped[row["base_currency"]].append({})
