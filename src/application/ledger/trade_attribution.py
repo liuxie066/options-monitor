@@ -1279,6 +1279,7 @@ def apply_trade_attribution(
     stop_event: Any = None, manual: bool = False, apply_changes: bool = True,
     wheel_branch_ids: tuple[str, ...] = (), conflict_event_ids: tuple[str, ...] = (),
     member_decisions: tuple[Mapping[str, Any], ...] = (),
+    before_read: Any = None,
     before_commit: Any = None,
     reference: Mapping[str, Any] | None = None,
     confirmation_receipt_route: Mapping[str, Any] | None = None,
@@ -1320,6 +1321,8 @@ def apply_trade_attribution(
         request_content["reference"] = dict(reference)
 
     def run(active: Any, conn: Any) -> dict[str, Any]:
+        if before_read is not None:
+            before_read(active)
         rows = read_trade_attribution_snapshot(active, account=account, market=market, conn=conn)
         facts = trade_attribution_facts_from_events(rows["trade_events"], account=account)
         by_key = {row["execution_key"]: row for row in facts if row["execution_key"]}

@@ -12,6 +12,7 @@ from typing import Any
 import pytest
 
 from domain.domain.decision_state_fingerprint import canonical_sha256
+from src.application.agent_tool_contracts import AgentToolError
 from src.application.bot.control import attribution_operations as bot_ops
 from src.application.bot.control import command_parser as bot_parser
 from src.application.config_yaml import build_yaml_runtime_config_file
@@ -618,3 +619,80 @@ def test_attribution_batch_supports_mixed_ordinary_and_wheel_decisions(
     assert facts[mixed["members"][0]["execution_key"]]["status"] == "linked"
     assert facts[mixed["members"][1]["execution_key"]]["status"] == "linked"
     assert _statuses(repo)[env["conflict_id"]]["resolved"] is True
+
+
+def test_apply_batch_trade_attribution_rejects_mismatched_ledger_identity_inside_transaction(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    env = _seed_three_member_conflict_instance(tmp_path, monkeypatch)
+    inst, cfg_path, repo = env["inst"], env["cfg_path"], env["repo"]
+    before = _repo_state(repo)
+    _, config, authority, mapping = trades_attribution.attribution_runtime(
+        config_key=None,
+        config_path=str(cfg_path),
+        account="lx",
+        runtime_root=inst,
+    )
+
+    preview = trades_attribution.apply_batch_trade_attribution(
+        repo,
+        account="lx",
+        config=config,
+        runtime_root=Path(authority["runtime_root"]),
+        mapping=mapping,
+        batch=env["batch_payload"],
+        expected_input_hash=None,
+        request_id=None,
+        actor=None,
+        apply_changes=False,
+    )
+    assert preview["status"] == "planned"
+    assert _repo_state(repo) == before
+
+    tx_entered = 0
+    in_tx_snapshot_reads = 0
+    orig_tx = ledger_attr.with_sqlite_repo_transaction
+    orig_read = ledger_attr.read_trade_attribution_snapshot
+
+    def _spy_tx(tx_repo: Any, fn: Any, **kwargs: Any) -> Any:
+        nonlocal tx_entered
+        tx_entered += 1
+
+        def _wrapped(active: Any, conn: Any) -> Any:
+            assert conn is not None and conn.in_transaction
+            return fn(active, conn)
+
+        return orig_tx(tx_repo, _wrapped, **kwargs)
+
+    def _spy_read(read_repo: Any, *, account: str, market: str, conn: Any = None) -> dict[str, Any]:
+        nonlocal in_tx_snapshot_reads
+        if conn is not None:
+            in_tx_snapshot_reads += 1
+        return orig_read(read_repo, account=account, market=market, conn=conn)
+
+    monkeypatch.setattr(ledger_attr, "with_sqlite_repo_transaction", _spy_tx)
+    monkeypatch.setattr(ledger_attr, "read_trade_attribution_snapshot", _spy_read)
+
+    mismatched_identity = {**authority["ledger"], "identity_sha256": "0" * 64}
+    with pytest.raises(AgentToolError) as exc_info:
+        trades_attribution.apply_batch_trade_attribution(
+            repo,
+            account="lx",
+            config=config,
+            runtime_root=Path(authority["runtime_root"]),
+            mapping=mapping,
+            batch=env["batch_payload"],
+            expected_input_hash=preview["expected_input_hash"],
+            request_id="req-mismatched-identity",
+            actor="operator:cli",
+            apply_changes=True,
+            expected_ledger_identity=mismatched_identity,
+        )
+
+    assert exc_info.value.code == "PERMISSION_DENIED"
+    assert "账本文件已变化" in exc_info.value.message
+    assert tx_entered == 1
+    assert in_tx_snapshot_reads == 0
+    assert _repo_state(repo) == before
+    assert _statuses(repo)[env["conflict_id"]]["resolved"] is False

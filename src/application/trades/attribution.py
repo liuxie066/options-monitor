@@ -28,7 +28,6 @@ from src.application.ledger.api import (
     read_trade_attribution_snapshot, open_trade_attribution_snapshot_reader, trade_attribution_facts_from_events,
     ATTRIBUTION_POLICY_VERSION,
     record_trade_attribution_conflicts, ordinary_attribution_window, ordinary_attribution_observation_complete,
-    with_sqlite_repo_writer_lock,
 )
 from src.infrastructure.signed_cursor import (
     SignedCursorError,
@@ -733,7 +732,6 @@ def execute_manual_trade_attribution(
     apply_changes: bool = False,
     expected_ledger_identity: Mapping[str, Any] | None = None,
     before_commit: Callable[[], None] | None = None,
-    hold_writer_lock: bool = True,
 ) -> dict[str, Any]:
     """Shared preview/commit execution primitive for manual attribution across Bot and CLI."""
     active = open_wheel_activation_repository(repo.db_path)
@@ -755,12 +753,13 @@ def execute_manual_trade_attribution(
         "wheel_scan_evidence": wheel_scan_evidence,
         "before_commit": before_commit,
     }
-    if not apply_changes or not hold_writer_lock:
-        return apply_trade_attribution(active, **call_kwargs)
-    with with_sqlite_repo_writer_lock(active):
-        if expected_ledger_identity is not None and ledger_resource_identity(active) != expected_ledger_identity:
-            raise AgentToolError(code="PERMISSION_DENIED", message="账本文件已变化，请重新预览。")
-        return apply_trade_attribution(active, **call_kwargs)
+    if apply_changes and expected_ledger_identity is not None:
+        def _verify_ledger_identity(locked_repo: Any) -> None:
+            if ledger_resource_identity(locked_repo) != expected_ledger_identity:
+                raise AgentToolError(code="PERMISSION_DENIED", message="账本文件已变化，请重新预览。")
+
+        call_kwargs["before_read"] = _verify_ledger_identity
+    return apply_trade_attribution(active, **call_kwargs)
 
 
 def plan_manual_trade_attribution(
@@ -1028,7 +1027,6 @@ def apply_batch_trade_attribution(
             apply_changes=True,
             expected_ledger_identity=expected_ledger_identity,
             before_commit=before_commit,
-            hold_writer_lock=True,
         )
 
     write_applied = bool(result.get("write_applied"))

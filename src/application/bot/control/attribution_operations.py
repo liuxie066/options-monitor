@@ -272,7 +272,6 @@ def _finish_attribution_operation(repo: Any, *, store: InboundOperationStore,
                 wheel_scan_evidence=context.get("wheel_scan_evidence"),
                 apply_changes=True,
                 before_commit=context.get("before_commit"),
-                hold_writer_lock=False,
             )
             result = _read_decision(active, payload)
             if result is None:
