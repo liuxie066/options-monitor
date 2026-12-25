@@ -14,6 +14,7 @@ from domain.domain.fetch_source import normalize_fetch_source
 from typing import Any, Callable
 
 from src.application import pipeline_fetch_models
+from src.application.atm_iv_history import record_atm_iv_from_payload
 from src.application.opend_symbol_outputs import (
     finalize_required_data_quote_candidate,
     finalize_unplanned_required_data_candidate,
@@ -370,6 +371,14 @@ def ensure_required_data(
                     )
                 ) from exc
             raise
+        record_atm_iv_from_payload(
+            base_dir=base,
+            payload=merged_payload,
+            allow_write=True,
+            allow_closed_market_reference=any(
+                bool(req.allow_closed_market_reference) for req in requests
+            ),
+        )
         if (not is_scheduled) and (state_dir is not None):
             pipeline_fetch_models.record_fetch_snapshot(
                 state_dir=state_dir,

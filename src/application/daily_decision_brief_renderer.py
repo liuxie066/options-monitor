@@ -16,9 +16,10 @@ from src.application.close_advice_display import v4_close_lines
 from domain.domain.macro_event_risk import candidate_match_key
 
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from collections import Counter
+import json
 import re
 from typing import Any, Callable, Iterable, Mapping
 
@@ -1287,6 +1288,8 @@ def _render_user_view_blocks(
                 lines.append("Position Sizing：" + sizing[0])
                 lines.extend(sizing[1:])
             lines.extend(item.get("required_data_details") or [])
+            if fields.get("vol_status"):
+                lines.append(str(fields["vol_status"]))
             lines.extend(item.get("macro_notes") or [])
             identity = (view.get("notification_identities") or {}).get((item["symbol"], family))
             blocks.append("\n".join(lines), "info" if item.get("selection_tier") == "C" else "candidate",
@@ -2490,7 +2493,121 @@ def _candidate_metric_fields(
             value = _number(values.get(key))
             sizing.append(f"{label} {_percent(value) if value is not None else '暂不可用'}")
         fields["sizing"] = sizing
+        vol_status = _candidate_vol_status_line(values)
+        if vol_status:
+            fields["vol_status"] = vol_status
     return fields
+
+
+def _has_nonempty_event_list(value: Any) -> bool:
+    if isinstance(value, str):
+        stripped = value.strip()
+        if not stripped:
+            return False
+        try:
+            decoded = json.loads(stripped)
+        except Exception:
+            return False
+        return isinstance(decoded, list) and bool(decoded)
+    return isinstance(value, (list, tuple)) and bool(value)
+
+
+def _valid_iso_date_token(value: Any) -> str | None:
+    raw = str(value or "").strip()[:10]
+    if len(raw) != 10:
+        return None
+    try:
+        return date.fromisoformat(raw).isoformat()
+    except ValueError:
+        return None
+
+
+def _nonblocking_earnings_dates(ev_risk: Mapping[str, Any]) -> list[str]:
+    dates: set[str] = set()
+    for field in ("earnings_nonblocking_event_dates", "nonblocking_event_dates"):
+        raw = ev_risk.get(field)
+        if isinstance(raw, str):
+            for token in raw.split(","):
+                parsed = _valid_iso_date_token(token)
+                if parsed:
+                    dates.add(parsed)
+        elif isinstance(raw, (list, tuple)):
+            for token in raw:
+                parsed = _valid_iso_date_token(token)
+                if parsed:
+                    dates.add(parsed)
+    for field in ("nonblocking_events", "earnings_nonblocking_events"):
+        raw_events = ev_risk.get(field)
+        if isinstance(raw_events, str):
+            try:
+                decoded = json.loads(raw_events)
+            except Exception:
+                decoded = []
+            raw_events = decoded if isinstance(decoded, list) else []
+        if isinstance(raw_events, (list, tuple)):
+            for item in raw_events:
+                if not isinstance(item, Mapping):
+                    continue
+                parsed = _valid_iso_date_token(item.get("earnings_date") or item.get("event_date"))
+                if parsed:
+                    dates.add(parsed)
+    if (
+        not dates
+        and _lower(ev_risk.get("user_state")) == "confirmed_event"
+        and ev_risk.get("in_attention_window") is False
+    ):
+        fallback_items = ev_risk.get("events") or (
+            [ev_risk.get("nearest_event")] if isinstance(ev_risk.get("nearest_event"), Mapping) else []
+        )
+        for item in fallback_items:
+            if not isinstance(item, Mapping):
+                continue
+            ev_type = _lower(item.get("event_type"))
+            if ev_type and ev_type != "earnings":
+                continue
+            parsed = _valid_iso_date_token(item.get("event_date") or item.get("earnings_date"))
+            if parsed:
+                dates.add(parsed)
+    return sorted(dates)
+
+
+def _candidate_vol_status_line(metrics: Mapping[str, Any]) -> str | None:
+    """Build at most one concise read-only volatility status line; quiet when stable and clean."""
+
+    parts: list[str] = []
+    direction = _lower(metrics.get("vol_direction_status"))
+    basis = _lower(metrics.get("vol_direction_basis"))
+    rv_direction = _lower(metrics.get("rv_direction_status"))
+    iv_sessions = _number(metrics.get("iv_history_sessions"))
+
+    if direction == "expanding":
+        if basis == "rv_only_iv_cold_start":
+            parts.append("波动率扩张（RV走高，谨防接飞刀）")
+        else:
+            parts.append("波动率扩张（谨防接飞刀）")
+    elif direction == "falling_from_high":
+        if basis == "rv_only_iv_cold_start":
+            parts.append("高位拐头回落（RV回落）")
+        else:
+            parts.append("高位拐头回落")
+    elif direction == "insufficient_history":
+        if rv_direction == "insufficient_history":
+            parts.append("方向样本不足（历史数据不足）")
+        elif iv_sessions is not None and 1 <= int(iv_sessions) < 3:
+            parts.append(f"方向样本不足（IV仅{int(iv_sessions)}日）")
+        else:
+            parts.append("方向样本不足（IV<3日）")
+
+    if metrics.get("rv_jump_contaminated") is True:
+        cleaned = _number(metrics.get("rv_jump_cleaned_rv"))
+        if cleaned is not None and cleaned > 0:
+            parts.append(f"RV含单日跳空污染（去跳空≈{_percent(cleaned)}）")
+        else:
+            parts.append("RV含单日跳空污染")
+
+    if not parts:
+        return None
+    return "📊 波动率状态：" + " · ".join(parts)
 
 
 def _candidate_metric_details(
@@ -2516,15 +2633,21 @@ def _candidate_metric_details(
                 f"⚠️ 盘口偏宽（价差 {_percent(spread_ratio)}{cost_note}）：请耐心挂限价单，切勿市价追单"
             )
         ev_risk = candidate.get("event_risk") if isinstance(candidate.get("event_risk"), Mapping) else {}
+        nonblocking_dates = _nonblocking_earnings_dates(ev_risk)
         crosses_nonblocking = bool(
-            ev_risk.get("nonblocking_events")
-            or ev_risk.get("earnings_nonblocking_events")
+            nonblocking_dates
+            or _has_nonempty_event_list(ev_risk.get("nonblocking_events"))
+            or _has_nonempty_event_list(ev_risk.get("earnings_nonblocking_events"))
             or str(ev_risk.get("earnings_nonblocking_event_dates") or ev_risk.get("nonblocking_event_dates") or "").strip()
             or str(ev_risk.get("classification") or ev_risk.get("earnings_classification") or "").strip().lower() == "nonblocking"
         )
         alt = candidate.get("non_earnings_alternative") if isinstance(candidate.get("non_earnings_alternative"), Mapping) else None
         if crosses_nonblocking or alt is not None:
-            details.append("📅 跨财报事件溢价提示：本合约跨过财报日，IV 可能包含事件溢价")
+            if nonblocking_dates:
+                date_text = "、".join(nonblocking_dates)
+                details.append(f"📅 跨财报事件溢价提示（{date_text}）：本合约跨过财报日，IV 可能包含事件溢价")
+            else:
+                details.append("📅 跨财报事件溢价提示：本合约跨过财报日，IV 可能包含事件溢价")
         if alt is not None:
             alt_contract = str(alt.get("contract_symbol") or "").strip()
             alt_dte = _number(alt.get("dte"))
@@ -2550,6 +2673,9 @@ def _candidate_metric_details(
                     details.append(
                         f"📉 低波环境提示：当前 20d RV 处于近 {int(sample_n)} 个交易日样本分位（不足 1 年，{_percent(pct_val)} 分位），权利金偏薄"
                     )
+        vol_status_line = _candidate_vol_status_line(metrics)
+        if vol_status_line:
+            details.append(vol_status_line)
     if fields.get("max_loss"):
         details.append(fields["max_loss"])
     if fields.get("sizing"):

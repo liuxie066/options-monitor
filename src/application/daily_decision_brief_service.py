@@ -2,8 +2,9 @@ from __future__ import annotations
 
 import math
 import json
+import os
 import re
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from datetime import date, datetime, time, timedelta, timezone
 from io import BytesIO
 from pathlib import Path
@@ -37,7 +38,16 @@ from domain.domain.cash_secured_utils import (
     cash_secured_unavailable_for_cash_snapshot,
 )
 from domain.domain.symbol_identity import canonical_symbol, symbol_market
+from domain.domain.vol_estimators import (
+    evaluate_atm_iv_direction,
+    synthesize_vol_regime_state,
+)
 from domain.storage import paths
+from src.application.atm_iv_history import load_atm_iv_observations
+from src.application.required_data_blobs import (
+    RequiredDataBlobError,
+    load_required_data_scan_blob_provider_meta,
+)
 from src.application.multi_tick_audit import daily_brief_checkpoint, daily_brief_phase
 from src.application.scan_scheduler import next_daily_brief_fixed_report
 from src.application.scheduled_market_calendar import scheduled_market_day_status
@@ -364,6 +374,15 @@ def assemble_daily_decision_brief(
     put_rows = _dedupe_rows(put_rows, family="sell_put")
     call_rows = _dedupe_rows(call_rows, family="covered_call")
     wheel_rows = _dedupe_rows(wheel_rows, family="wheel")
+    put_rows, call_rows, wheel_rows = _enrich_candidate_families_vol_status_readonly(
+        base_path=base_path,
+        run_id=run_id_norm,
+        market=market_norm,
+        market_date=market_date,
+        put_rows=put_rows,
+        call_rows=call_rows,
+        wheel_rows=wheel_rows,
+    )
     close_rows = _dedupe_close_rows(close_rows)
     actionable_close_rows = select_close_advice_notification_rows(
         close_rows,
@@ -1947,6 +1966,28 @@ def _candidate_view(
         "rv_percentile_observed",
         "rv_percentile_252d",
         "low_vol_cone_alert",
+        "rv_direction_status",
+        "rv_direction_reason",
+        "rv_20_60_ratio",
+        "rv_20_5d_delta",
+        "rv_20_5d_rel_change",
+        "rv_20_5d_slope",
+        "iv_direction_status",
+        "iv_direction_reason",
+        "iv_history_sessions",
+        "atm_iv_latest",
+        "atm_iv_change_abs",
+        "atm_iv_change_rel",
+        "atm_iv_drawdown_from_peak_abs",
+        "atm_iv_drawdown_from_peak_rel",
+        "vol_direction_status",
+        "vol_direction_basis",
+        "rv_jump_contaminated",
+        "rv_jump_max_var_share",
+        "rv_jump_cleaned_rv",
+        "rv_jump_inflation_ratio",
+        "rv_jump_peak_date",
+        "rv_jump_peak_return",
     ):
         if row.get(vol_key) not in (None, ""):
             metrics_map[vol_key] = _json_safe(row.get(vol_key))
@@ -1975,11 +2016,26 @@ def _candidate_view(
     }
 
 
+def _has_nonempty_event_list(value: Any) -> bool:
+    if isinstance(value, str):
+        stripped = value.strip()
+        if not stripped:
+            return False
+        try:
+            decoded = json.loads(stripped)
+        except json.JSONDecodeError:
+            return False
+        return isinstance(decoded, list) and bool(decoded)
+    return isinstance(value, (list, tuple)) and bool(value)
+
+
 def _candidate_has_nonblocking_earnings(item: Mapping[str, Any]) -> bool:
     ev = item.get("event_risk")
     if not isinstance(ev, Mapping):
         return False
-    if ev.get("nonblocking_events") or ev.get("earnings_nonblocking_events"):
+    if _has_nonempty_event_list(ev.get("nonblocking_events")) or _has_nonempty_event_list(
+        ev.get("earnings_nonblocking_events")
+    ):
         return True
     dates = str(ev.get("earnings_nonblocking_event_dates") or ev.get("nonblocking_event_dates") or "").strip()
     if dates:
@@ -2630,6 +2686,21 @@ def _candidate_event_risk(
             ),
         }
     blocking = blocking_has_event
+    nonblocking_events = _extract_row_nonblocking_earnings_events(
+        row,
+        normalized_events=normalized_events,
+        blocking=blocking,
+    )
+    nonblocking_dates = _extract_row_nonblocking_earnings_dates(
+        row,
+        nonblocking_events=nonblocking_events,
+    )
+    nonblocking_fields: dict[str, Any] = {}
+    if nonblocking_events or nonblocking_dates:
+        nonblocking_fields["nonblocking_events"] = nonblocking_events
+        nonblocking_fields["earnings_nonblocking_event_dates"] = ",".join(
+            nonblocking_dates
+        )
     return {
         "user_state": "confirmed_event",
         "reason_code": (
@@ -2660,7 +2731,327 @@ def _candidate_event_risk(
         ),
         "expiration_relations": relations,
         "in_attention_window": blocking,
+        **nonblocking_fields,
     }
+
+
+def _valid_iso_ymd(value: Any) -> str | None:
+    raw = _text(value)[:10]
+    if len(raw) != 10:
+        return None
+    try:
+        return date.fromisoformat(raw).isoformat()
+    except ValueError:
+        return None
+
+
+def _extract_row_nonblocking_earnings_events(
+    row: Mapping[str, Any],
+    *,
+    normalized_events: list[dict[str, Any]],
+    blocking: bool,
+) -> list[dict[str, Any]]:
+    raw = row.get("earnings_nonblocking_events")
+    if isinstance(raw, str):
+        try:
+            decoded = json.loads(raw)
+        except json.JSONDecodeError:
+            decoded = []
+        raw = decoded if isinstance(decoded, list) else []
+    parsed: list[dict[str, Any]] = []
+    if isinstance(raw, list):
+        for item in raw:
+            if not isinstance(item, Mapping):
+                continue
+            ev_date = _valid_iso_ymd(item.get("earnings_date") or item.get("event_date"))
+            if ev_date is None:
+                continue
+            parsed.append({**dict(item), "earnings_date": ev_date, "event_date": ev_date})
+    if parsed:
+        parsed.sort(key=lambda item: str(item.get("event_date") or ""))
+        return parsed
+    if not blocking:
+        fallback = [
+            dict(ev)
+            for ev in normalized_events
+            if ev.get("blocking") is not True
+            and _valid_iso_ymd(ev.get("event_date") or ev.get("earnings_date")) is not None
+        ]
+        fallback.sort(key=lambda item: str(item.get("event_date") or ""))
+        return fallback
+    return []
+
+
+def _extract_row_nonblocking_earnings_dates(
+    row: Mapping[str, Any],
+    *,
+    nonblocking_events: list[dict[str, Any]],
+) -> list[str]:
+    found: set[str] = set()
+    for item in nonblocking_events:
+        ev_date = _valid_iso_ymd(item.get("earnings_date") or item.get("event_date"))
+        if ev_date is not None:
+            found.add(ev_date)
+    raw_dates = _text(row.get("earnings_nonblocking_event_dates"))
+    if raw_dates:
+        for token in raw_dates.split(","):
+            ev_date = _valid_iso_ymd(token)
+            if ev_date is not None:
+                found.add(ev_date)
+    return sorted(found)
+
+
+def _read_json_file_nofollow(path: Path, *, root: Path) -> dict[str, Any] | None:
+    try:
+        resolved_root = root.resolve()
+        candidate_abs = Path(os.path.abspath(os.fspath(path)))
+        rel = candidate_abs.relative_to(resolved_root)
+    except Exception:
+        return None
+    cursor = resolved_root
+    if cursor.is_symlink():
+        return None
+    for part in rel.parts:
+        cursor = cursor / part
+        if cursor.is_symlink():
+            return None
+    if not cursor.is_file():
+        return None
+    flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(cursor, flags)
+    except OSError:
+        return None
+    try:
+        with os.fdopen(fd, "r", encoding="utf-8") as handle:
+            data = json.load(handle)
+    except Exception:
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _load_readonly_symbol_rv_meta(
+    *,
+    base_path: Path,
+    run_id: str,
+    market_date: str,
+    symbols: Iterable[str],
+) -> dict[str, dict[str, Any]]:
+    wanted = {
+        canonical_symbol(sym) or _text(sym).upper()
+        for sym in symbols
+        if _text(sym)
+    }
+    if not wanted:
+        return {}
+
+    manifest_path = paths.run_state_dir(base_path, run_id) / "required_data_snapshot_manifest.json"
+    result: dict[str, dict[str, Any]] = {}
+
+    if manifest_path.exists() or manifest_path.is_symlink():
+        # Authoritative run manifest exists: never fall back to mutable shared raw files.
+        manifest = _read_json_file_nofollow(manifest_path, root=base_path)
+        if not isinstance(manifest, Mapping):
+            return {}
+        raw_symbols = manifest.get("symbols")
+        if not isinstance(raw_symbols, Mapping):
+            return {}
+        req_root_rel = _text(manifest.get("required_data_root_relpath"))
+        req_root = (
+            (manifest_path.parent / req_root_rel).resolve()
+            if req_root_rel
+            else None
+        )
+        entries_by_canonical: dict[str, Mapping[str, Any]] = {}
+        for key, entry in raw_symbols.items():
+            if not isinstance(entry, Mapping):
+                continue
+            canon = canonical_symbol(key) or _text(key).upper()
+            if canon and canon not in entries_by_canonical:
+                entries_by_canonical[canon] = entry
+        for sym in sorted(wanted):
+            entry = entries_by_canonical.get(sym)
+            if not isinstance(entry, Mapping):
+                continue
+            if _text(entry.get("status")).lower() != "ready":
+                continue
+            rv_meta: Mapping[str, Any] | None = None
+            blob_ref = entry.get("scan_blob_ref")
+            if isinstance(blob_ref, Mapping):
+                try:
+                    provider_meta = load_required_data_scan_blob_provider_meta(
+                        runtime_root=base_path,
+                        blob_ref=blob_ref,
+                    )
+                    candidate_rv = provider_meta.get("realized_volatility")
+                    if isinstance(candidate_rv, Mapping):
+                        rv_meta = candidate_rv
+                except (RequiredDataBlobError, OSError, ValueError):
+                    rv_meta = None
+            if rv_meta is None and req_root is not None:
+                raw_rel = _text(entry.get("raw_json_relpath"))
+                if raw_rel:
+                    raw_payload = _read_json_file_nofollow(
+                        req_root / raw_rel,
+                        root=base_path,
+                    )
+                    meta_obj = (
+                        raw_payload.get("meta")
+                        if isinstance(raw_payload, Mapping)
+                        else None
+                    )
+                    candidate_rv = (
+                        meta_obj.get("realized_volatility")
+                        if isinstance(meta_obj, Mapping)
+                        else None
+                    )
+                    if isinstance(candidate_rv, Mapping):
+                        rv_meta = candidate_rv
+            if isinstance(rv_meta, Mapping):
+                result[sym] = dict(rv_meta)
+        return result
+
+    # Legacy single-symbol fallback when no run manifest exists: enforce exact market_date.
+    raw_dir = base_path / "output_shared" / "required_data" / "raw"
+    if not raw_dir.is_dir() or raw_dir.is_symlink():
+        return {}
+    try:
+        raw_files = sorted(raw_dir.glob("*_required_data.json"))
+    except OSError:
+        return {}
+    for file_path in raw_files:
+        stem = file_path.name.removesuffix("_required_data.json")
+        canon = canonical_symbol(stem) or _text(stem).upper()
+        if canon not in wanted or canon in result:
+            continue
+        raw_payload = _read_json_file_nofollow(file_path, root=base_path)
+        if not isinstance(raw_payload, Mapping):
+            continue
+        meta_obj = raw_payload.get("meta")
+        if not isinstance(meta_obj, Mapping):
+            continue
+        payload_day = _valid_iso_ymd(meta_obj.get("trading_date"))
+        if payload_day != _valid_iso_ymd(market_date):
+            continue
+        candidate_rv = meta_obj.get("realized_volatility")
+        if isinstance(candidate_rv, Mapping):
+            result[canon] = dict(candidate_rv)
+    return result
+
+
+_VOL_REGIME_PASSTHROUGH_KEYS = (
+    "ohlc_rv_parkinson",
+    "ohlc_rv_yang_zhang",
+    "intraday_vol_ratio",
+    "intraday_vol_underestimation_alert",
+    "rv_cone_status",
+    "cone_sample_count",
+    "cone_start_date",
+    "cone_end_date",
+    "rv_percentile_observed",
+    "rv_percentile_252d",
+    "low_vol_cone_alert",
+    "rv_direction_status",
+    "rv_direction_reason",
+    "rv_20_60_ratio",
+    "rv_20_5d_delta",
+    "rv_20_5d_rel_change",
+    "rv_20_5d_slope",
+)
+_RV_JUMP_PASSTHROUGH_KEYS = (
+    "rv_jump_contaminated",
+    "rv_jump_max_var_share",
+    "rv_jump_cleaned_rv",
+    "rv_jump_inflation_ratio",
+    "rv_jump_peak_date",
+    "rv_jump_peak_return",
+)
+
+
+def _enrich_candidate_families_vol_status_readonly(
+    *,
+    base_path: Path,
+    run_id: str,
+    market: str,
+    market_date: str,
+    put_rows: list[dict[str, Any]],
+    call_rows: list[dict[str, Any]],
+    wheel_rows: list[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
+    all_rows = [*put_rows, *call_rows, *wheel_rows]
+    if not all_rows:
+        return put_rows, call_rows, wheel_rows
+
+    symbols = [
+        canonical_symbol(row.get("symbol")) or _text(row.get("symbol")).upper()
+        for row in all_rows
+        if _text(row.get("symbol"))
+    ]
+    rv_meta_by_symbol = _load_readonly_symbol_rv_meta(
+        base_path=base_path,
+        run_id=run_id,
+        market_date=market_date,
+        symbols=symbols,
+    )
+    symbol_context_cache: dict[str, tuple[dict[str, Any], dict[str, Any]]] = {}
+
+    def _context_for(symbol_canon: str) -> tuple[dict[str, Any], dict[str, Any]]:
+        cached = symbol_context_cache.get(symbol_canon)
+        if cached is not None:
+            return cached
+        rv_meta = rv_meta_by_symbol.get(symbol_canon) or {}
+        atm_obs = load_atm_iv_observations(
+            base_dir=base_path,
+            symbol=symbol_canon,
+            market=market,
+            as_of_date=market_date,
+        )
+        base_fields: dict[str, Any] = {}
+        if rv_meta or atm_obs:
+            for key in _VOL_REGIME_PASSTHROUGH_KEYS:
+                if key in rv_meta and rv_meta.get(key) is not None:
+                    base_fields[key] = rv_meta.get(key)
+            rv_dir = {
+                "rv_direction_status": rv_meta.get("rv_direction_status") or "insufficient_history",
+                "rv_20_60_ratio": rv_meta.get("rv_20_60_ratio"),
+            }
+            iv_dir = evaluate_atm_iv_direction(
+                atm_obs,
+                as_of_date=market_date,
+                rv_60=rv_meta.get("realized_volatility_60"),
+                rv_20_60_ratio=rv_meta.get("rv_20_60_ratio"),
+            )
+            vol_state = synthesize_vol_regime_state(
+                rv_direction=rv_dir,
+                iv_direction=iv_dir,
+            )
+            base_fields.update(iv_dir)
+            base_fields.update(vol_state)
+        terms = rv_meta.get("term_matched") if isinstance(rv_meta.get("term_matched"), Mapping) else {}
+        pair = (base_fields, dict(terms))
+        symbol_context_cache[symbol_canon] = pair
+        return pair
+
+    def _enrich_list(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        for row in rows:
+            copied = dict(row)
+            canon = canonical_symbol(copied.get("symbol")) or _text(copied.get("symbol")).upper()
+            if canon:
+                base_fields, terms = _context_for(canon)
+                for key, value in base_fields.items():
+                    if copied.get(key) in (None, "") and value not in (None, ""):
+                        copied[key] = value
+                exp = _text(copied.get("expiration") or copied.get("expiration_ymd"))[:10]
+                term_obs = terms.get(exp) if exp else None
+                if isinstance(term_obs, Mapping):
+                    for key in _RV_JUMP_PASSTHROUGH_KEYS:
+                        if copied.get(key) in (None, "") and term_obs.get(key) not in (None, ""):
+                            copied[key] = term_obs.get(key)
+            out.append(copied)
+        return out
+
+    return _enrich_list(put_rows), _enrich_list(call_rows), _enrich_list(wheel_rows)
 
 
 def _candidate_events(actions: list[Mapping[str, Any]]) -> list[dict[str, Any]]:
