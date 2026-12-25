@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## 4.6.119 - 2026-12-26
+
+### Improvements
+- 默认发布门禁与 `macos-arm64` 运行包构建解耦（`release_platforms` 清空为 `[]`），自动发布在 13 项核心源码与官方插件资产回读通过后即可标记 `ready`，不再受外部 `macos-15` runner 容量波动阻塞（#1613）。
+- 拆分 `domain/domain/wheel/projection.py` 中 5 处高复杂度投影热点函数，保持原有行为与契约不变并补充等价性测试（#1610）。
+- 拆分 `domain/domain/risk_capacity.py`、`domain/domain/strategy_core.py` 与 `domain/domain/daily_decision_brief.py` 中 5 处高复杂度领域热点函数，保持公开契约、边界口径与语义指纹不变（#1611）。
+
 ## 4.6.118 - 2026-12-25
 
 ### New Features
