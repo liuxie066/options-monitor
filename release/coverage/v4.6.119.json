@@ -1,0 +1,100 @@
+{
+  "schema_version": "release_delta_coverage.v2",
+  "target_version": "4.6.119",
+  "base": {
+    "tag": "v4.6.118",
+    "commit": "8414d93ac2d1c799483719ed62da363df65090d4"
+  },
+  "reviewed_head": "ddaa840bae4edd8e2ca1e8e734aa2e0a85e91d1a",
+  "commits": [
+    {
+      "sha": "26f18a3109156d0cb80980a25a21e3b2319ec82b",
+      "subject": "refactor(wheel): decompose 5 complexity hotspots in projection.py"
+    },
+    {
+      "sha": "60a72c20a7694109eeb0c7164cffd6fee5f410d8",
+      "subject": "Merge pull request #1610 from liuxie066/cindy/epic-leakey"
+    },
+    {
+      "sha": "7d0f7af496a4e5f5554f6d0936b33fc0b9dc4b14",
+      "subject": "refactor(domain): reduce hotspot complexity in risk capacity, strategy ranking, and brief diff"
+    },
+    {
+      "sha": "5b6e34762de28e06df60f81c0ce0633143229b63",
+      "subject": "Merge pull request #1611 from liuxie066/cindy/fierce-thompson"
+    },
+    {
+      "sha": "c2d7f98e9b4cc5373607afa126b8fc9ebc530fd7",
+      "subject": "ci(release): decouple macos-arm64 runtime bundle from default ready gate (Refs #1608)"
+    },
+    {
+      "sha": "ddaa840bae4edd8e2ca1e8e734aa2e0a85e91d1a",
+      "subject": "Merge pull request #1613 from liuxie066/cindy/witty-liskov"
+    }
+  ],
+  "release_notes": [
+    {
+      "category": "Improvements",
+      "text": "默认发布门禁与 `macos-arm64` 运行包构建解耦（`release_platforms` 清空为 `[]`），自动发布在 13 项核心源码与官方插件资产回读通过后即可标记 `ready`，不再受外部 `macos-15` runner 容量波动阻塞（#1613）。",
+      "commits": [
+        "c2d7f98e9b4cc5373607afa126b8fc9ebc530fd7",
+        "ddaa840bae4edd8e2ca1e8e734aa2e0a85e91d1a"
+      ]
+    },
+    {
+      "category": "Improvements",
+      "text": "拆分 `domain/domain/wheel/projection.py` 中 5 处高复杂度投影热点函数，保持原有行为与契约不变并补充等价性测试（#1610）。",
+      "commits": [
+        "26f18a3109156d0cb80980a25a21e3b2319ec82b",
+        "60a72c20a7694109eeb0c7164cffd6fee5f410d8"
+      ]
+    },
+    {
+      "category": "Improvements",
+      "text": "拆分 `domain/domain/risk_capacity.py`、`domain/domain/strategy_core.py` 与 `domain/domain/daily_decision_brief.py` 中 5 处高复杂度领域热点函数，保持公开契约、边界口径与语义指纹不变（#1611）。",
+      "commits": [
+        "7d0f7af496a4e5f5554f6d0936b33fc0b9dc4b14",
+        "5b6e34762de28e06df60f81c0ce0633143229b63"
+      ]
+    }
+  ],
+  "no_release_note": [],
+  "design_evidence": [
+    {
+      "commit": "26f18a3109156d0cb80980a25a21e3b2319ec82b",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1610"
+      ]
+    },
+    {
+      "commit": "60a72c20a7694109eeb0c7164cffd6fee5f410d8",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1610"
+      ]
+    },
+    {
+      "commit": "7d0f7af496a4e5f5554f6d0936b33fc0b9dc4b14",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1611"
+      ]
+    },
+    {
+      "commit": "5b6e34762de28e06df60f81c0ce0633143229b63",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1611"
+      ]
+    },
+    {
+      "commit": "c2d7f98e9b4cc5373607afa126b8fc9ebc530fd7",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1613"
+      ]
+    },
+    {
+      "commit": "ddaa840bae4edd8e2ca1e8e734aa2e0a85e91d1a",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1613"
+      ]
+    }
+  ]
+}
