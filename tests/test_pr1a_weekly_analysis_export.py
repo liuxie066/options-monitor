@@ -1466,3 +1466,63 @@ def test_high_volume_20_symbols_with_dte_and_full_policy_keys_stays_within_budge
     serialized = outbound_bytes.decode("utf-8")
     for forbidden in ("lx_hv20_secret", "run_hv20_", "hv20_00_AAPL", "US.AAPL261120P", "/private/cache"):
         assert forbidden not in serialized
+
+
+def test_weekly_export_accepts_build_config_review_monday_microsecond_boundary(tmp_path: Path) -> None:
+    from zoneinfo import ZoneInfo
+    from src.application.reports.config_review import build_config_review
+    from src.application.reports.store import ReportArtifact, create_run, finalize_run, write_artifacts
+
+    runtime = tmp_path / "runtime"
+    configs = tmp_path / "configs"
+    runtime.mkdir()
+    configs.mkdir()
+    (configs / "user.us.json").write_text(
+        json.dumps({"symbols": [{"symbol": "AAPL", "sell_put": {"enabled": True, "max_strike": 220.0}}]}),
+        encoding="utf-8",
+    )
+    prices = tmp_path / "prices.json"
+    prices.write_text(
+        json.dumps({"generated_at_utc": "2026-11-15T15:00:00Z", "prices": {"AAPL": 225.0}}),
+        encoding="utf-8",
+    )
+
+    now_monday = datetime(2026, 11, 16, 0, 0, 0, 654321, tzinfo=ZoneInfo("Asia/Shanghai"))
+    built = build_config_review(
+        runtime_root=runtime,
+        configs_root=configs,
+        prices_file=prices,
+        now=now_monday,
+    )
+    handle = create_run(
+        runtime_root=runtime,
+        report_id="config_review",
+        now=now_monday,
+        command=["om", "report", "run", "config_review"],
+    )
+    artifacts = write_artifacts(
+        handle,
+        [
+            ReportArtifact(name="report.json", content=json.dumps(built.payload, ensure_ascii=False)),
+            ReportArtifact(name="candidate_evidence.json", content=json.dumps(built.evidence, ensure_ascii=False)),
+        ],
+    )
+    finalize_run(
+        handle,
+        status="succeeded",
+        artifacts=artifacts,
+        summary=built.summary,
+        finished_at=now_monday,
+    )
+
+    exported = export_weekly_analysis_snapshot(
+        runtime_root=runtime,
+        source_run_id=handle.run_id,
+        market="US",
+        account_alias="account_a",
+        real_account="lx",
+    )
+    assert exported.snapshot["generated_at_utc"] == "2026-11-15T16:00:00.654321Z"
+    assert exported.snapshot["period"]["end_utc"] == "2026-11-15T16:00:00.654321Z"
+    assert exported.snapshot["period"]["complete_week"] is False
+    assert exported.snapshot["period"]["window_kind"] == "week_to_as_of"

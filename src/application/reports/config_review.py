@@ -19,7 +19,7 @@ from src.application.reports.prices import (
 
 
 from src.application.reports.strike_metrics import (
-    RULES, collect_candidate_evidence, load_candidate_evidence, summarize_rejections,
+    RULES, _iso, collect_candidate_evidence, load_candidate_evidence, summarize_rejections,
 )
 
 
@@ -516,10 +516,6 @@ def _use_list(value: Any, path: str, errors: list[str]) -> list[str]:
         return [str(item) for item in value if str(item or "").strip()]
     errors.append(f"{path} must be a string or an array")
     return []
-
-
-def _iso(value: datetime) -> str:
-    return value.astimezone(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
 
 
 __all__ = ["CONFIG_REVIEW_SCHEMA_VERSION", "ConfigReviewResult", "build_config_review"]

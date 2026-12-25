@@ -1408,7 +1408,13 @@ class BotHostStore:
     def _connect(self, *, deadline_monotonic: float | None = None) -> sqlite3.Connection:
         # Allow short competing commits without resetting the interaction deadline.
         timeout = 1.0 if deadline_monotonic is None else max(0, min(1.0, deadline_monotonic - time.monotonic()))
-        return connect_private_sqlite(self.path, timeout=timeout)
+        conn = connect_private_sqlite(self.path, timeout=timeout)
+        try:
+            conn.execute("PRAGMA secure_delete = ON")
+        except BaseException:
+            conn.close()
+            raise
+        return conn
 
     def _ensure_schema(self, *, deadline_monotonic: float | None = None) -> None:
         state = _readiness_state(self.path)

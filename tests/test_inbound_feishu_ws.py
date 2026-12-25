@@ -381,6 +381,39 @@ def test_feishu_ws_ambiguous_card_response_retries_original_without_fallback(tmp
     assert record["attempt_count"] == 1
 
 
+def test_feishu_ws_http_408_card_timeout_skips_fallback_and_marks_unknown(tmp_path: Path) -> None:
+    from src.application.bot.host_store import BotHostStore
+
+    calls: list[dict[str, Any]] = []
+    markdown = "| 项目 | CNY |\n|---|---:|\n| 权利金 | ¥1,000 |"
+
+    def _reply(**kwargs: Any) -> dict[str, Any]:
+        calls.append(dict(kwargs))
+        raise feishu_ws.FeishuPermanentError(
+            "request timeout",
+            response={"http_status": 408},
+        )
+
+    database = tmp_path / "audit.sqlite3"
+    out = handle_feishu_ws_event(
+        _message_payload(message_id="msg_408"),
+        settings=_settings(audit_db=str(database)),
+        reply_fn=_reply,
+        channel_service=_bot_channel_service(
+            message_id="msg_408", command_id="cmd_408", markdown=markdown
+        ),  # type: ignore[arg-type]
+    )
+
+    assert out["ok"] is False
+    assert len(calls) == 1
+    assert calls[0]["msg_type"] == "interactive"
+    assert calls[0]["uuid"] == "feishu:cmd_408"
+    record = BotHostStore(database).list_replies()[0]
+    assert record["last_error"] == "delivery_outcome_unknown"
+    assert record["status"] in {"retryable_failed", "delivery_unknown"}
+    assert json.loads(record["payload_json"]).get("fallback_selected") is not True
+
+
 @pytest.mark.parametrize("explicit_db", [True, False])
 def test_pending_feishu_reply_retries_stored_card_and_legacy_text(tmp_path: Path, explicit_db: bool, monkeypatch, example_config_path) -> None:
     from src.application.channels.feishu_reply_renderer import render_feishu_conversation_reply

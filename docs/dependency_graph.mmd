@@ -77,6 +77,7 @@ flowchart LR
   src_application_inbound["src.application.inbound"] -->|1| src_application_settings["src.application.settings"]
   src_application_research["src.application.research"] -->|1| domain_storage["domain.storage"]
   src_application_research["src.application.research"] -->|1| src_application_settings["src.application.settings"]
+  src_application_research["src.application.research"] -->|1| src_infrastructure["src.infrastructure"]
   src_application_setup["src.application.setup"] -->|1| src_application_settings["src.application.settings"]
   src_infrastructure["src.infrastructure"] -->|1| src_application_settings["src.application.settings"]
   src_interfaces["src.interfaces"] -->|1| domain_domain_ledger["domain.domain.ledger"]

@@ -1964,3 +1964,74 @@ def test_research_historical_attribution_disables_current_ranker_on_mismatch() -
     assert ranking["reports"][0]["top_rows"][0]["rank_explanation"] == {
         "sealed_rank": 1
     }
+
+
+def test_research_collect_include_healthcheck_wires_all_required_dependencies(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from src.application.research.facade import run_research_collect
+
+    env_path = tmp_path / ".env"
+    env_path.write_text("", encoding="utf-8")
+    monkeypatch.setenv("OM_RUNTIME_ROOT", str(tmp_path))
+    monkeypatch.setenv("OM_ENV_FILE", str(env_path))
+    monkeypatch.setenv("OM_DATA_CONFIG", str(tmp_path / "portfolio.runtime.json"))
+    monkeypatch.setenv("OM_INBOUND_AUDIT_DB", str(tmp_path / "inbound.sqlite3"))
+
+    cfg: dict[str, Any] = {
+        "_generated": {"market": "us", "source_format": "yaml"},
+        "accounts": ["lx"],
+        "symbols": [],
+    }
+    cfg_path = tmp_path / "config.us.json"
+    cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
+    shared_state_dir = tmp_path / "output_shared" / "state"
+    report_dir = tmp_path / "output_shared" / "reports"
+    accounts_root = tmp_path / "output_accounts"
+    runs_root = tmp_path / "output_runs"
+    run_dir = runs_root / "run-1"
+    for path in (
+        shared_state_dir,
+        report_dir,
+        accounts_root / "lx" / "state",
+        accounts_root / "lx" / "reports",
+        run_dir / "state",
+        run_dir / "accounts" / "lx" / "state",
+    ):
+        path.mkdir(parents=True, exist_ok=True)
+    last_run = {"status": "ok", "run_id": "run-1", "ran_scan": False}
+    for path in (
+        shared_state_dir / "last_run.json",
+        run_dir / "state" / "last_run.json",
+        accounts_root / "lx" / "state" / "last_run.json",
+        run_dir / "accounts" / "lx" / "state" / "last_run.json",
+    ):
+        path.write_text(json.dumps(last_run), encoding="utf-8")
+    (shared_state_dir / "last_run_dir.txt").write_text(str(run_dir), encoding="utf-8")
+    (run_dir / "state" / "tick_metrics.json").write_text(
+        json.dumps({"ran_scan": False, "reason": "outside_scan_window", "accounts": []}),
+        encoding="utf-8",
+    )
+
+    out = run_research_collect(
+        {
+            "scope": "quality",
+            "config_key": "us",
+            "config_path": str(cfg_path),
+            "report_dir": str(report_dir),
+            "state_dir": str(shared_state_dir),
+            "shared_state_dir": str(shared_state_dir),
+            "accounts_root": str(accounts_root),
+            "runs_root": str(runs_root),
+            "include_healthcheck": True,
+            "include_service_status": False,
+        },
+        repo_base_fn=lambda: tmp_path,
+    )
+
+    assert out["ok"] is True, out
+    healthcheck = out["data"]["bundle"]["healthcheck_snapshot"]
+    assert healthcheck["included"] is True
+    assert isinstance(healthcheck["summary"], dict)
+    assert isinstance(healthcheck["checks"], list) and healthcheck["checks"]

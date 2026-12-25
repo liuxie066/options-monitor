@@ -1114,7 +1114,11 @@ def trade_attribution_read(payload: dict[str, Any]) -> tuple[dict[str, Any], lis
     if not isinstance(prepare_confirmation, bool):
         raise AgentToolError(code="INPUT_ERROR", message="prepare_confirmation 必须为布尔值。")
     repo, config, authority, _mapping = attribution_runtime(
-        config_key=payload.get("config_key"), config_path=payload.get("config_path"), account=payload.get("account"))
+        config_key=payload.get("config_key"),
+        config_path=payload.get("config_path"),
+        account=payload.get("account"),
+        runtime_root=payload.get("runtime_root"),
+    )
     account = str(payload["account"]).strip().lower()
     market = runtime_config_market(config).lower()
     cursor_key = canonical_sha256({"tool": "trade_attribution_read", "account": account, "market": market,

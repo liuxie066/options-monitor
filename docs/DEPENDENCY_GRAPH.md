@@ -13,7 +13,7 @@ Limitations: this captures Python import edges only. It does not see dynamic imp
 ## Summary
 
 - Python files scanned: 1694 (`src`: 672, `domain`: 118, `scripts`: 40, `tests`: 864)
-- Internal import edges: 15628 total, 5075 production/script edges excluding tests
+- Internal import edges: 15647 total, 5076 production/script edges excluding tests
 - Parse errors: 0
 - Boundary guard status: **PASS**
 - Production module cycles: 0
@@ -33,7 +33,7 @@ flowchart LR
   storage["domain.storage"]
   application -->|937| domain
   application -->|3| domain_services
-  application -->|248| infrastructure
+  application -->|249| infrastructure
   application -->|67| storage
   domain_services -->|6| domain
   domain_services -->|2| storage
@@ -50,11 +50,11 @@ flowchart LR
   scripts -->|2| tests
   src -->|1| application
   storage -->|1| domain
-  tests -->|7745| application
+  tests -->|7758| application
   tests -->|1045| domain
   tests -->|2| domain_services
-  tests -->|559| infrastructure
-  tests -->|621| interfaces
+  tests -->|561| infrastructure
+  tests -->|623| interfaces
   tests -->|108| scripts
   tests -->|79| storage
 ```
@@ -65,7 +65,7 @@ flowchart LR
 |---|---|---|
 | application | domain | 937 |
 | interfaces | application | 301 |
-| application | infrastructure | 248 |
+| application | infrastructure | 249 |
 | scripts | application | 129 |
 | application | storage | 67 |
 | infrastructure | application | 48 |
@@ -87,10 +87,10 @@ flowchart LR
 
 | from | to | imports |
 |---|---|---|
-| tests | application | 7745 |
+| tests | application | 7758 |
 | tests | domain | 1045 |
-| tests | interfaces | 621 |
-| tests | infrastructure | 559 |
+| tests | interfaces | 623 |
+| tests | infrastructure | 561 |
 | tests | scripts | 108 |
 | tests | storage | 79 |
 | tests | domain_services | 2 |
@@ -201,7 +201,7 @@ Package-level cycles are expected to be noisier because many flat `src.applicati
 | domain.domain.ledger.position_fields | 56 |
 | src.application.plugin_runtime | 54 |
 | domain.domain.trade_execution | 50 |
-| src.infrastructure.futu_gateway | 44 |
+| src.infrastructure.futu_gateway | 45 |
 
 ### Highest Fan-Out Production Modules
 
