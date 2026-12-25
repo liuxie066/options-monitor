@@ -130,7 +130,9 @@ def normalize_position_snapshot_input(payload: Mapping[str, Any]) -> dict[str, A
                 errors.append(f"missing:{prefix}.sellable_quantity_source")
         rows.append(row)
     raw_evidence_refs = payload.get("evidence_refs") or []
-    if not isinstance(raw_evidence_refs, list) or any(not isinstance(ref, str) for ref in raw_evidence_refs):
+    if not isinstance(raw_evidence_refs, list) or any(
+        not isinstance(ref, str) or not ref.strip() for ref in raw_evidence_refs
+    ):
         errors.append("invalid:evidence_refs")
         raw_evidence_refs = []
     raw_source_evidence = payload.get("source_evidence") or []

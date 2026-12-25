@@ -247,3 +247,33 @@ def test_futu_available_contracts_preserve_direction_and_quantity_validation(
     if valid:
         assert snapshot['rows'][0]['sellable_quantity'] == str(abs(sellable))
         assert _scope_errors(snapshot) == []
+
+
+@pytest.mark.parametrize(
+    ("evidence_refs", "expect_invalid"),
+    [
+        (None, False),
+        ([], False),
+        (["ev-1", "ev-2"], False),
+        ([""], True),
+        (["   "], True),
+        (["\t\n"], True),
+        (["valid-ref", "  "], True),
+        ([123], True),
+    ],
+)
+def test_position_snapshot_rejects_blank_evidence_refs(evidence_refs, expect_invalid: bool) -> None:
+    payload = _snapshot()
+    if evidence_refs is not None:
+        payload["evidence_refs"] = evidence_refs
+    else:
+        payload.pop("evidence_refs", None)
+    normalized = normalize_position_snapshot_input(payload)
+    if expect_invalid:
+        assert "invalid:evidence_refs" in normalized["errors"]
+        assert normalized["evidence_refs"] == []
+        assert "invalid:evidence_refs" in _scope_errors(payload)
+    else:
+        assert "invalid:evidence_refs" not in normalized["errors"]
+        assert normalized["evidence_refs"] == (evidence_refs or [])
+        assert _scope_errors(payload) == []

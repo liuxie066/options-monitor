@@ -2060,3 +2060,28 @@ def test_wheel_capacity_has_no_duplicate_dict_keys_and_preserves_batch_generatio
     )
     assert len(result["batches"]) == 1
     assert result["batches"][0]["batch_generation_hash"] == expected_hash
+
+
+def test_wheel_scanning_has_no_duplicate_dict_keys_and_preserves_batch_generation_hash():
+    import ast
+    from pathlib import Path
+
+    source = Path("src/application/wheel/scanning.py").read_text(encoding="utf-8")
+    tree = ast.parse(source)
+    duplicates: list[tuple[str, int, int]] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Dict):
+            seen: dict[str, int] = {}
+            for key in node.keys:
+                if isinstance(key, ast.Constant) and isinstance(key.value, str):
+                    if key.value in seen:
+                        duplicates.append((key.value, seen[key.value], key.lineno))
+                    seen[key.value] = key.lineno
+    assert duplicates == []
+
+    expected_hash = "d" * 64
+    model = _eligibility_model("call", phase="covered_call_ready", reason_codes=["wheel_branch_evidence_missing"])
+    model["wheel_branches"][0]["batch_generation_hash"] = expected_hash
+    result = _scan_eligibility_model(model, "call")
+    assert len(result["scope_results"]) == 1
+    assert result["scope_results"][0]["batch_generation_hash"] == expected_hash

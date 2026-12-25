@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import json
 import re
 import shlex
 from datetime import date
@@ -12,7 +11,10 @@ from src.application.bot.control.capability_catalog import commands_by_intent, o
 from src.application.bot.control.contracts import ControlCommand
 from src.application.bot.control.position_query import parse_position_query_text, position_query_intent_arguments
 from src.application.performance.query_contracts import EVALUATION_STRATEGIES
-from domain.domain.wheel_call_allocation import parse_wheel_call_allocations
+from src.application.trades.attribution import (
+    parse_attribution_batch_json,
+    validate_attribution_batch as validate_attribution_batch,
+)
 
 
 _MONTH_RE = re.compile(r"^(20\d{2})[-/.](0[1-9]|1[0-2])$")
@@ -22,7 +24,6 @@ _MONTH_CN_RE = re.compile(r"^(1[0-2]|0?[1-9])月$")
 _OPERATION_ID_RE = re.compile(r"^in_[A-Za-z0-9_.:-]+$")
 _VERSION_RE = re.compile(r"^v?(\d+\.\d+\.\d+(?:[-+][A-Za-z0-9_.-]+)?)$")
 _DEFAULT_COMMAND_ACCOUNTS = ("lx", "sy")
-_ATTRIBUTION_BATCH_MAX_BYTES = 16_384
 _COMMANDS = commands_by_intent()
 _KNOWN_SLASH_COMMANDS = frozenset(
     cmd.lower()
@@ -144,10 +145,7 @@ def parse_bot_control_command(
     if command in _COMMANDS["attribution_preview"]:
         if len(args) == 3 and args[0] in account_set and args[1] == "batch":
             try:
-                if len(args[2].encode("utf-8")) > _ATTRIBUTION_BATCH_MAX_BYTES:
-                    raise ValueError("批量 JSON 超过 16 KiB，请缩小请求；不会截断或分次提交")
-                batch = json.loads(args[2], object_pairs_hook=_unique_json_object)
-                validate_attribution_batch(batch)
+                batch = parse_attribution_batch_json(args[2])
             except (ValueError, TypeError, RecursionError) as exc:
                 raise AgentToolError(code="INPUT_ERROR", message=f"批量归属输入无效：{exc}") from exc
             return _intent("attribution_preview", {"account": args[0], **batch})
@@ -199,45 +197,6 @@ def parse_bot_control_command(
 
 
 parse_agent_command = parse_bot_control_command
-
-
-def _unique_json_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
-    result = dict(pairs)
-    if len(result) != len(pairs):
-        raise ValueError("JSON 字段重复")
-    return result
-
-
-def validate_attribution_batch(batch: object) -> None:
-    """Validate the same untrusted shape from command text and Bot Control requests."""
-    def identity(value: object) -> bool:
-        return isinstance(value, str) and bool(value) and value.strip() == value
-
-    if not isinstance(batch, dict) or set(batch) != {"conflict_event_ids", "members"}:
-        raise ValueError("只允许 conflict_event_ids 和 members")
-    if len(json.dumps(batch, ensure_ascii=False, separators=(",", ":")).encode("utf-8")) > _ATTRIBUTION_BATCH_MAX_BYTES:
-        raise ValueError("批量 JSON 超过 16 KiB，请缩小请求；不会截断或分次提交")
-    conflicts, members = batch["conflict_event_ids"], batch["members"]
-    if (not isinstance(conflicts, list) or not conflicts or not all(map(identity, conflicts))
-            or len(set(conflicts)) != len(conflicts) or not isinstance(members, list) or not members):
-        raise ValueError("冲突与成员必须非空，冲突 ID 不得重复")
-    executions = set()
-    for member in members:
-        if (not isinstance(member, dict) or set(member) - {"execution_key", "action", "target_id", "wheel_call_allocations"}
-                or not identity(member.get("execution_key")) or member["execution_key"] in executions):
-            raise ValueError("成员身份无效或重复")
-        executions.add(member["execution_key"])
-        action = member.get("action")
-        targets = set(member) & {"target_id", "wheel_call_allocations"}
-        if action == "ordinary" and not targets:
-            continue
-        if action != "wheel" or len(targets) != 1:
-            raise ValueError("ordinary 不带目标；wheel 必须提供唯一目标")
-        if "target_id" in targets:
-            if not identity(member["target_id"]) or "," in member["target_id"]:
-                raise ValueError("target_id 必须是单个非空身份")
-        else:
-            parse_wheel_call_allocations(member["wheel_call_allocations"])
 
 
 def _intent(name: str, arguments: dict[str, object] | None = None) -> ControlCommand:

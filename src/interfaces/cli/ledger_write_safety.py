@@ -41,8 +41,20 @@ def resolve_cli_write_control(args: argparse.Namespace, *, command_name: str, hi
     return control
 
 
-def guard_ledger_write(*, data_config: Path, args: argparse.Namespace, as_json: bool) -> dict[str, object] | None:
-    guard = ledger_store_write_guard(data_config, runtime_root=runtime_root_arg(args))
+def guard_ledger_write(
+    *,
+    data_config: Path,
+    args: argparse.Namespace,
+    as_json: bool,
+    config_path: Path | None = None,
+    runtime_root: str | Path | None = None,
+) -> dict[str, object] | None:
+    effective_runtime_root = runtime_root if runtime_root is not None else runtime_root_arg(args)
+    guard = ledger_store_write_guard(
+        data_config,
+        runtime_root=effective_runtime_root,
+        config_path=config_path,
+    )
     if bool(guard.get("ok")):
         return guard
     print_ledger_guard_failure(guard, as_json=as_json)

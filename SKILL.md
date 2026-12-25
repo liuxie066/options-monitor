@@ -76,7 +76,7 @@ printf '%s\n' "$ssh_rc" > response.exit
 | `notify` | `preview` `perception` | 只读预览简报正文，或读取通知感知审计证据 |
 | `close-advice` | `read` `configure` | 读取封存平仓建议，或配置开关 |
 | `position-advice` | `read` `evaluate` `roll-down` `roll-up` | 读取最近建议、主动评估、CSP 下移与 CC 上滚查询 |
-| `option-positions` | `list` `events` `history` `inspect` `assigned-stock` `attribution` | 读取期权账本持仓、事件分页、指派正股与策略归属 |
+| `option-positions` | `list` `events` `history` `inspect` `assigned-stock` `attribution` `attribution-batch` | 读取期权账本持仓、事件分页、指派正股与策略归属，或预演并确认联锁冲突批量归属（默认零写盘预演，提交须 `--apply --confirm/--yes` 与乐观锁哈希） |
 | `option-performance` | `report` | 查询期权已终结收益、期间现金流对账或开仓批次报告 |
 | `wheel` | `end` `branch` `intent` `linkage` `activation` | 管理 Wheel 生命周期与分支激活状态 |
 | `accounts` | `list` `add` `edit` `remove` | 查看或维护账户映射（写操作须预演与确认） |

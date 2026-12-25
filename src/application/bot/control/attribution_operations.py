@@ -11,18 +11,22 @@ from src.application.bot.control.operation_policy import enforce_trade_write_all
 from src.application.bot.control.operation_signature import hash_operation_payload, verify_operation_signature
 from src.application.bot.control.operation_store import InboundOperationStore, operation_is_expired
 from src.application.ledger.api import (ledger_resource_identity, open_wheel_activation_repository,
-    read_trade_attribution_facts, read_trade_attribution_decision, trade_attribution_facts_from_events,
-    with_sqlite_repo_writer_lock)
-from src.application.trades.attribution import (attribution_runtime, build_trade_attribution_view,
-    apply_trade_attribution, read_trade_attribution_snapshot)
+    read_trade_attribution_facts, read_trade_attribution_decision, with_sqlite_repo_writer_lock)
+from src.application.trades.attribution import (
+    attribution_runtime,
+    build_attribution_member_decision,
+    execute_manual_trade_attribution,
+    plan_manual_trade_attribution,
+    prepare_trade_attribution_context,
+    read_trade_attribution_snapshot,
+    validate_attribution_batch,
+)
 from src.application.futu_quote_routing import runtime_config_market, resolve_futu_quote_route
 from src.application.futu_portfolio_context import infer_futu_portfolio_settings, resolve_futu_account_ids
 from src.application.config_defaults import cash_snapshot_ttl_sec
-from src.application.wheel.candidate_snapshot import load_wheel_scan_recommendation_evidence
 from src.application.wheel.config import resolve_wheel_config
 from src.application.wheel.capacity import observe_trade_attribution_capacity
 from domain.domain.decision_state_fingerprint import canonical_sha256
-from domain.domain.wheel_call_allocation import parse_wheel_call_allocations
 
 
 def _fact(repo: Any, *, account: str, execution_key: str) -> dict[str, Any]:
@@ -76,48 +80,23 @@ def _admission_config_hash(config: dict[str, Any], *, account: str) -> str:
 def _strategy_context(repo: Any, *, config: dict[str, Any], authority: dict[str, Any], account: str,
                       open_event_id: str | None) -> dict[str, Any]:
     # Provider I/O is outside both the audit claim and the ledger writer lock.
-    runtime_root = Path(authority["runtime_root"])
-    observation = observe_trade_attribution_capacity(config=config, account=account, runtime_root=runtime_root)
-    market = runtime_config_market(config).lower()
-    rows = read_trade_attribution_snapshot(repo, account=account, market=market)
-    account_facts = trade_attribution_facts_from_events(rows["trade_events"], account=account)
-    wheel_scan_evidence = load_wheel_scan_recommendation_evidence(
-        runtime_root=runtime_root, account=account, market=market, facts=account_facts,
+    prepared = prepare_trade_attribution_context(
+        repo,
+        config=config,
+        runtime_root=Path(authority["runtime_root"]),
+        account=account,
+        observe_capacity=observe_trade_attribution_capacity,
     )
-    view = build_trade_attribution_view(rows, config=config, account=account, market=market, now_ms=int(time.time() * 1000),
-        capacity_observation=observation, wheel_scan_evidence=wheel_scan_evidence,
-        revalidate_expired=True, _account_facts=account_facts)
-    return {"config": config, "market": market, "capacity_observation": observation,
-            "wheel_scan_evidence": wheel_scan_evidence, "view": view}
+    return {
+        "config": prepared["config"],
+        "market": prepared["market"],
+        "capacity_observation": prepared["capacity_observation"],
+        "wheel_scan_evidence": prepared["wheel_scan_evidence"],
+        "view": prepared["view"],
+    }
 
 
-def _member_decision(member: dict[str, Any], *, contracts: int) -> dict[str, Any]:
-    action = member.get("action")
-    target = str(member.get("target_id") or "")
-    allocations = member.get("wheel_call_allocations")
-    branches = []
-    if allocations is not None:
-        parsed = parse_wheel_call_allocations(allocations)
-        if sum(count for _stock, _branch, count in parsed) != contracts:
-            raise ValueError("分配张数与原成交不一致")
-        branches = [branch for _stock, branch, count in parsed for _ in range(count)]
-    elif action == "wheel" and "," in target:
-        branches = [value.removeprefix("wheel:") for value in target.split(",")]
-        if any(not value or value.strip() != value for value in branches):
-            raise ValueError("多分支 ID 无效")
-    if action == "ordinary":
-        if target or allocations is not None:
-            raise ValueError("普通单腿不接受目标")
-        candidate = "ordinary"
-    elif action == "wheel" and (target or branches):
-        candidate = ("wheel-multi:" + canonical_sha256(sorted(branches))[:24] if branches else
-                     target if target.startswith("wheel:") else "wheel:" + target)
-    elif action == "combo":
-        raise ValueError("combo 归属写入已退役，仅支持 ordinary 或 wheel")
-    else:
-        raise ValueError("请提供有效归属及目标 ID")
-    return {"execution_key": member["execution_key"], "candidate_id": candidate, "wheel_branch_ids": branches,
-            **({"wheel_call_allocations": allocations} if allocations is not None else {})}
+_member_decision = build_attribution_member_decision
 
 
 def _target_label(plan: dict[str, Any]) -> str:
@@ -141,9 +120,6 @@ def handle_attribution_operation(intent: ControlCommand, request: BotInboundRequ
         batch = "members" in args or "conflict_event_ids" in args
         try:
             if batch:
-                # Listener recovery never parses commands or loads the bot capability catalog.
-                from src.application.bot.control.command_parser import validate_attribution_batch
-
                 validate_attribution_batch({key: value for key, value in args.items() if key != "account"})
                 members = args["members"]
             else:
@@ -153,48 +129,39 @@ def handle_attribution_operation(intent: ControlCommand, request: BotInboundRequ
         except (ValueError, KeyError, TypeError) as exc:
             raise AgentToolError(code="INPUT_ERROR", message=str(exc)) from exc
         repo, config, authority, mapping = attribution_runtime(config_key=request.config_key, config_path=request.config_path, account=account)
-        context = _strategy_context(repo, config=config, authority=authority, account=account, open_event_id=None)
-        view = context.pop("view")
         try:
-            by_key = {row["execution_key"]: row for row in view["rows"]}
-            decisions = [_member_decision(member, contracts=by_key[member["execution_key"]]["contracts"])
-                         for member in members]
-        except (ValueError, KeyError, TypeError) as exc:
-            raise AgentToolError(code="INPUT_ERROR", message=f"成交身份或分配无效：{exc}") from exc
-        primary = decisions[0]
-        matches = [row for row in view["rows"] if row["execution_key"] == primary["execution_key"]]
-        if len(matches) != 1:
-            raise AgentToolError(code="INPUT_ERROR", message="成交身份无法唯一定位。")
-        fact = matches[0]
-        conflicts = (args["conflict_event_ids"] if batch else [key for key, value in view["conflict_statuses"].items()
-            if not value["resolved"] and fact["execution_key"] in value["execution_keys"]])
-        apply_args = {"account": account, "execution_key": fact["execution_key"], "candidate_id": primary["candidate_id"],
-            "expected_input_hash": fact["input_hash"], "request_id": f"control:{command_id}",
-            "actor": f"{request.channel}:{request.sender_id}", "manual": True,
-            "wheel_branch_ids": tuple(primary["wheel_branch_ids"]), "conflict_event_ids": tuple(conflicts),
-            "member_decisions": tuple(decisions) if batch else ()}
-        try:
-            planned = apply_trade_attribution(open_wheel_activation_repository(repo.db_path),
-                apply_changes=False, **apply_args, **context)
+            bundle = plan_manual_trade_attribution(
+                repo,
+                account=account,
+                config=config,
+                runtime_root=Path(authority["runtime_root"]),
+                mapping=mapping,
+                members=members,
+                request_id=f"control:{command_id}",
+                actor=f"{request.channel}:{request.sender_id}",
+                batch=batch,
+                conflict_event_ids=args["conflict_event_ids"] if batch else None,
+                observe_capacity=observe_trade_attribution_capacity,
+            )
         except ValueError as exc:
             raise AgentToolError(code="NEEDS_CLARIFICATION", message=f"归属预览未通过：{exc}。多成员冲突请使用 /attribute <账户> batch '<JSON>'。") from exc
+        planned = bundle["planned"]
         if not planned.get("members"):
             raise AgentToolError(code="NEEDS_CLARIFICATION", message="该成交已有归属，无待执行的决定。")
+        view = bundle["view"]
+        fact = bundle["primary_fact"]
+        conflicts = bundle["conflicts"]
+        remaining = bundle["remaining_conflict_event_ids"]
+        apply_args = bundle["apply_args"]
         plans = planned["members"]
-        for plan in plans:
-            ref = plan["fact"]["broker_account_ref"]
-            if (ref["broker_id"] != "futu" or mapping["physical_account_ids"] != [ref["external_account_id"]]
-                    or mapping["environment"] != ref["environment"]):
-                raise AgentToolError(code="PERMISSION_DENIED", message="成交账户身份与当前配置不符。")
         payload = {"operation_type": "trade_attribution", "account": account, "action": "batch" if batch else args["action"],
-            **apply_args, "authority_scope": authority, "market": context["market"],
+            **apply_args, "authority_scope": authority, "market": bundle["market"],
             "input_hash": fact["input_hash"], "policy_version": fact["policy_version"],
             "open_event_id": fact["open_event_id"], "broker_account_ref": fact["broker_account_ref"],
             "member_ids": [plan["fact"]["lot_id"] for plan in plans], "members": plans,
             "request_content": planned["request_content"], "branch_generations": planned["branch_generations"]}
         if planned.get("wheel_call_allocations"):
             payload["wheel_call_allocations"] = planned["wheel_call_allocations"]
-        remaining = [key for key, value in view["conflict_statuses"].items() if not value["resolved"] and key not in conflicts]
         return build_previewed_operation_response(tool_name="inbound.attribution", operation_id=command_id,
             request=request, store=store, payload=payload,
             preview={"current": fact, "members": [{**plan["fact"], "reason_codes": next(row["reason_codes"] for row in view["rows"] if row["lot_id"] == plan["fact"]["lot_id"])} for plan in plans],
@@ -288,9 +255,25 @@ def _finish_attribution_operation(repo: Any, *, store: InboundOperationStore,
         try:
             if context is None:
                 raise ValueError("claimed operation has no fresh confirmation evidence")
-            apply_trade_attribution(active, **{key: payload[key] for key in (
-                "account", "execution_key", "candidate_id", "expected_input_hash", "request_id", "actor", "manual",
-                "wheel_branch_ids", "conflict_event_ids", "member_decisions")}, **context)
+            execute_manual_trade_attribution(
+                active,
+                account=payload["account"],
+                market=context["market"],
+                config=context["config"],
+                execution_key=payload["execution_key"],
+                candidate_id=payload["candidate_id"],
+                expected_input_hash=payload["expected_input_hash"],
+                request_id=payload["request_id"],
+                actor=payload["actor"],
+                wheel_branch_ids=payload["wheel_branch_ids"],
+                conflict_event_ids=payload["conflict_event_ids"],
+                member_decisions=payload["member_decisions"],
+                capacity_observation=context.get("capacity_observation"),
+                wheel_scan_evidence=context.get("wheel_scan_evidence"),
+                apply_changes=True,
+                before_commit=context.get("before_commit"),
+                hold_writer_lock=False,
+            )
             result = _read_decision(active, payload)
             if result is None:
                 raise ValueError("manual attribution proof was not persisted")

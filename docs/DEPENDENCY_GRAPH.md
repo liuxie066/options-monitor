@@ -12,8 +12,8 @@ Limitations: this captures Python import edges only. It does not see dynamic imp
 
 ## Summary
 
-- Python files scanned: 1692 (`src`: 672, `domain`: 118, `scripts`: 40, `tests`: 862)
-- Internal import edges: 15604 total, 5075 production/script edges excluding tests
+- Python files scanned: 1693 (`src`: 672, `domain`: 118, `scripts`: 40, `tests`: 863)
+- Internal import edges: 15623 total, 5075 production/script edges excluding tests
 - Parse errors: 0
 - Boundary guard status: **PASS**
 - Production module cycles: 0
@@ -31,7 +31,7 @@ flowchart LR
   domain_services["domain.services"]
   domain["domain.domain"]
   storage["domain.storage"]
-  application -->|938| domain
+  application -->|937| domain
   application -->|3| domain_services
   application -->|248| infrastructure
   application -->|67| storage
@@ -39,7 +39,7 @@ flowchart LR
   domain_services -->|2| storage
   infrastructure -->|48| application
   infrastructure -->|9| domain
-  interfaces -->|300| application
+  interfaces -->|301| application
   interfaces -->|6| domain
   interfaces -->|6| infrastructure
   scripts -->|129| application
@@ -50,11 +50,11 @@ flowchart LR
   scripts -->|2| tests
   src -->|1| application
   storage -->|1| domain
-  tests -->|7729| application
-  tests -->|1041| domain
+  tests -->|7743| application
+  tests -->|1042| domain
   tests -->|2| domain_services
   tests -->|559| infrastructure
-  tests -->|617| interfaces
+  tests -->|621| interfaces
   tests -->|108| scripts
   tests -->|79| storage
 ```
@@ -63,8 +63,8 @@ flowchart LR
 
 | from | to | imports |
 |---|---|---|
-| application | domain | 938 |
-| interfaces | application | 300 |
+| application | domain | 937 |
+| interfaces | application | 301 |
 | application | infrastructure | 248 |
 | scripts | application | 129 |
 | application | storage | 67 |
@@ -87,9 +87,9 @@ flowchart LR
 
 | from | to | imports |
 |---|---|---|
-| tests | application | 7729 |
-| tests | domain | 1041 |
-| tests | interfaces | 617 |
+| tests | application | 7743 |
+| tests | domain | 1042 |
+| tests | interfaces | 621 |
 | tests | infrastructure | 559 |
 | tests | scripts | 108 |
 | tests | storage | 79 |
@@ -101,15 +101,15 @@ The full compressed Mermaid graph is in [`docs/dependency_graph.mmd`](dependency
 
 | from | to | imports |
 |---|---|---|
-| src.application | domain.domain | 484 |
+| src.application | domain.domain | 482 |
 | src.interfaces | src.application | 253 |
 | src.application.ledger | domain.domain | 202 |
 | src.application | src.infrastructure | 185 |
 | scripts | src.application | 102 |
 | src.application.ledger | domain.domain.ledger | 82 |
-| src.application.trades | domain.domain | 72 |
+| src.application.trades | domain.domain | 73 |
 | src.application | src.application.ledger | 58 |
-| src.application.trades | src.application | 56 |
+| src.application.trades | src.application | 57 |
 | src.application | domain.storage | 52 |
 | src.infrastructure | src.application | 47 |
 | src.application | domain.domain.ledger | 39 |
@@ -123,9 +123,9 @@ The full compressed Mermaid graph is in [`docs/dependency_graph.mmd`](dependency
 | domain.domain.ledger | domain.domain | 27 |
 | src.application | domain.domain.engine | 24 |
 | src.application | src.application.settings | 22 |
-| src.application | src.application.trades | 21 |
+| src.application | src.application.trades | 22 |
 | src.application.ledger | src.infrastructure | 20 |
-| src.interfaces | src.application.trades | 18 |
+| src.interfaces | src.application.trades | 19 |
 | src.application.trades | src.infrastructure | 17 |
 | src.application | src.application.multi_tick | 16 |
 | src.application.setup | src.application | 16 |
@@ -211,8 +211,8 @@ Package-level cycles are expected to be noisier because many flat `src.applicati
 | src.application.trades.auto_intake | 49 |
 | src.application.multi_tick.required_data_prefetch | 43 |
 | src.application.ledger.trade_attribution | 42 |
+| src.interfaces.cli.option_positions | 40 |
 | src.application.daily_decision_brief_service | 39 |
-| src.interfaces.cli.option_positions | 39 |
 | src.application.agent_tools.runtime_status_impl | 38 |
 | src.infrastructure.futu_gateway | 37 |
 | scripts.benchmark_opening_chain_warmup | 35 |

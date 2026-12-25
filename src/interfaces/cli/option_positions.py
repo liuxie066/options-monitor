@@ -34,6 +34,7 @@ from src.application.ledger.api import (
     format_position_money,
     inspect_ledger_stores,
     ledger_store_payload,
+    ledger_store_write_guard,
     lot_parity_probe_summary,
     run_lot_parity_probe,
     list_trade_lifecycle_cases,
@@ -120,7 +121,7 @@ from src.infrastructure.futu_gateway import (
 )
 from src.application.trades.review import replay_trade_events
 from src.application.agent_tool_contracts import AgentToolError, build_response
-from src.application.write_contract import attach_write_contract
+from src.application.write_contract import attach_write_contract, write_control
 from src.interfaces.cli.cli_runtime import (
     apply_json_mode_to_namespace,
     attach_global_flags_to_parser,
@@ -484,6 +485,24 @@ def _register_basic_ledger_parsers(sub: Any) -> None:
     p_attribution.add_argument('--cursor', default=None)
     p_attribution.add_argument('--limit', type=int, default=None)
     p_attribution.add_argument('--format', default='json', choices=['text', 'json'])
+
+    p_attr_batch = sub.add_parser(
+        'attribution-batch',
+        help='preview or apply manual batch trade attribution conflict resolution',
+    )
+    _add_runtime_root_arg(p_attr_batch)
+    p_attr_batch.add_argument('--account', required=True)
+    attr_batch_cfg = p_attr_batch.add_mutually_exclusive_group(required=True)
+    attr_batch_cfg.add_argument('--config-key', choices=['us', 'hk'], default=None)
+    attr_batch_cfg.add_argument('--config-path', '--config', dest='config_path', default=None)
+    attr_batch_payload = p_attr_batch.add_mutually_exclusive_group(required=True)
+    attr_batch_payload.add_argument('--batch-json', default=None, help='JSON object with conflict_event_ids and members (max 16 KiB)')
+    attr_batch_payload.add_argument('--batch-file', default=None, help='path to batch JSON file, or - for stdin (max 16 KiB)')
+    p_attr_batch.add_argument('--expected-input-hash', default=None, help='primary member input_hash from option-positions attribution --prepare-confirmation or preview')
+    p_attr_batch.add_argument('--request-id', default=None, help='stable idempotency key required with --apply')
+    p_attr_batch.add_argument('--actor', default=None, help='operator identity required with --apply')
+    p_attr_batch.add_argument('--format', default='json', choices=['text', 'json'])
+    _add_local_write_flags(p_attr_batch, high_risk=True)
 
 
 def _register_projection_parsers(sub: Any) -> None:
@@ -1018,6 +1037,169 @@ def main(argv: list[str] | None = None) -> int:
         if args.format == "json" or json_flag:
             return emit_json(envelope)
         print(json.dumps(data, ensure_ascii=False, indent=2))
+        return 0
+
+    if args.cmd == 'attribution-batch':
+        from src.application.trades.attribution import (
+            apply_batch_trade_attribution,
+            attribution_runtime,
+            load_attribution_batch_payload,
+        )
+
+        as_json = bool(json_flag or args.format == "json")
+
+        def _fail_batch(err: AgentToolError) -> int:
+            if as_json:
+                return emit_error_json(err, tool_name="option-positions.attribution-batch", exit_code=2)
+            sys.stderr.write(f"{err.code}: {err.message}\n")
+            return 2
+
+        has_write_flag = bool(args.apply or args.confirm or args.yes)
+        if args.dry_run and has_write_flag:
+            return _fail_batch(
+                AgentToolError(
+                    code="INPUT_ERROR",
+                    message="--dry-run cannot be combined with --apply, --confirm, or --yes",
+                )
+            )
+        if (args.confirm or args.yes) and not args.apply:
+            return _fail_batch(
+                AgentToolError(
+                    code="CONFIRMATION_REQUIRED",
+                    message="option-positions attribution-batch requires --apply together with --confirm or --yes",
+                )
+            )
+        control = write_control(
+            apply=bool(args.apply),
+            confirm=bool(args.confirm),
+            yes=bool(args.yes),
+            high_risk=True,
+        )
+        if control["confirmation_required"]:
+            return _fail_batch(
+                AgentToolError(
+                    code="CONFIRMATION_REQUIRED",
+                    message="option-positions attribution-batch writes local ledger state; use --confirm or --yes to apply",
+                )
+            )
+        should_apply = bool(control["write_requested"])
+        expected_input_hash = str(args.expected_input_hash or "").strip() or None
+        request_id = str(args.request_id or "").strip() or None
+        actor = str(args.actor or "").strip() or None
+        if should_apply and not (expected_input_hash and request_id and actor):
+            return _fail_batch(
+                AgentToolError(
+                    code="CONFIRMATION_REQUIRED",
+                    message="option-positions attribution-batch apply requires --expected-input-hash, --request-id, and --actor",
+                )
+            )
+        try:
+            batch_payload = load_attribution_batch_payload(
+                batch_json=args.batch_json,
+                batch_file=args.batch_file,
+            )
+        except (ValueError, TypeError, RecursionError, OSError) as exc:
+            return _fail_batch(AgentToolError(code="INPUT_ERROR", message=f"批量归属输入无效：{exc}"))
+
+        try:
+            repo, config, authority, mapping = attribution_runtime(
+                config_key=args.config_key,
+                config_path=args.config_path,
+                account=args.account,
+                runtime_root=_runtime_root_arg(args),
+                data_config=args.data_config,
+            )
+        except AgentToolError as err:
+            return _fail_batch(err)
+        except (ValueError, OSError) as exc:
+            return _fail_batch(AgentToolError(code="INPUT_ERROR", message=str(exc)))
+
+        if should_apply:
+            bound_config_path = Path(authority["config_path"])
+            bound_data_config = resolve_position_data_config_path(
+                base=base,
+                cfg=config,
+                data_config=args.data_config,
+                config_path=bound_config_path,
+            )
+            guard = ledger_store_write_guard(
+                bound_data_config,
+                config_path=bound_config_path,
+                runtime_root=authority["runtime_root"],
+            )
+            if not bool(guard.get("ok")):
+                raw_errors = guard.get("errors")
+                err_items = [str(item) for item in raw_errors] if isinstance(raw_errors, list) else []
+                err_msg = "ledger store write guard failed" + (": " + "; ".join(err_items) if err_items else "")
+                if as_json:
+                    return _fail_batch(
+                        AgentToolError(
+                            code="CONFIG_ERROR",
+                            message=err_msg,
+                            details={"ledger_store_guard": guard},
+                        )
+                    )
+                for item in err_items:
+                    sys.stderr.write(f"[LEDGER_FAIL] {item}\n")
+                active = guard.get("active") if isinstance(guard.get("active"), dict) else {}
+                sys.stderr.write(
+                    f"[LEDGER] sqlite={active.get('sqlite_path') or '-'} "
+                    f"runtime_root={active.get('runtime_root') or '-'} "
+                    f"source={active.get('runtime_root_source') or '-'}\n"
+                )
+                remediation = guard.get("remediation") if isinstance(guard.get("remediation"), list) else []
+                for item in remediation:
+                    sys.stderr.write(f"[REMEDIATION] {item}\n")
+                return 2
+
+        try:
+            result = apply_batch_trade_attribution(
+                repo,
+                account=args.account,
+                config=config,
+                runtime_root=Path(authority["runtime_root"]),
+                mapping=mapping,
+                batch=batch_payload,
+                expected_input_hash=expected_input_hash,
+                request_id=request_id,
+                actor=actor,
+                apply_changes=should_apply,
+                expected_ledger_identity=authority["ledger"],
+            )
+        except AgentToolError as err:
+            return _fail_batch(err)
+        except ValueError as exc:
+            msg = str(exc)
+            code = "STALE_PREVIEW" if "attribution evidence changed" in msg else "INPUT_ERROR"
+            return _fail_batch(AgentToolError(code=code, message=msg))
+        except OSError as exc:
+            return _fail_batch(AgentToolError(code="INPUT_ERROR", message=str(exc)))
+
+        data = attach_write_contract(
+            result,
+            dry_run=bool(result["dry_run"]),
+            write_applied=bool(result["write_applied"]),
+            audit_id=request_id or result.get("request_id"),
+            before_summary=result.get("before_summary"),
+            after_summary=result.get("after_summary"),
+            rollback_hint="attribution-batch appends immutable adjust and conflict-resolution events; verify with option-positions attribution and restore from backup if accidental",
+        )
+        envelope = build_response(
+            tool_name="option-positions.attribution-batch",
+            ok=True,
+            data=data,
+            warnings=[],
+            meta={"read_only": not should_apply},
+        )
+        if as_json:
+            return emit_json(envelope)
+        mode_tag = "DRY_RUN" if data["dry_run"] else ("DONE" if data["write_applied"] else "IDEMPOTENT")
+        print(
+            f"[{mode_tag}] account={data['account']} market={data['market']} "
+            f"status={data['status']} members={data['member_count']} "
+            f"conflicts={len(data['conflict_event_ids'])} remaining_conflicts={len(data['remaining_conflict_event_ids'])} "
+            f"expected_input_hash={data['expected_input_hash']}"
+        )
         return 0
 
     if args.cmd == 'events' and getattr(args, 'paged', False):

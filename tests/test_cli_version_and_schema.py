@@ -478,6 +478,12 @@ def test_finding09_schema_matches_real_parsers_write_guards_and_offline_readback
         "<end_date>": "2026-07-31",
     }
 
+    op_batch = sr.resolve_schema(["option-positions", "attribution-batch"])
+    assert op_batch["side_effects"]["mutating"] is True
+    assert op_batch["side_effects"]["optimistic_lock"] == "attribution_input_hash"
+    assert op_batch.get("required_one_of") == [["--config-key", "--config-path"], ["--batch-json", "--batch-file"]]
+    assert root["resources"]["option-positions"]["has_mutating_actions"] is True
+
     schema_cmds_to_execute = [
         *dh_read["examples"],
         *dh_import["side_effects"]["readback_commands"],
@@ -486,6 +492,7 @@ def test_finding09_schema_matches_real_parsers_write_guards_and_offline_readback
         *sr.resolve_schema(["wheel", "activation", "enable"])["side_effects"]["readback_commands"],
         *sr.resolve_schema(["wheel", "end"])["side_effects"]["readback_commands"],
         *sr.resolve_schema(["wheel", "linkage", "confirm"])["side_effects"]["readback_commands"],
+        *op_batch["side_effects"]["readback_commands"],
     ]
     for template in schema_cmds_to_execute:
         cmd_text = template

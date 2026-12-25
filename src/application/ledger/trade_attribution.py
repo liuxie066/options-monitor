@@ -415,11 +415,26 @@ def read_trade_attribution_decision(rows: Mapping[str, Any], *, account: str, re
         if any(current.get(event["target_lot_id"], {}).get(key) != patch.get(key) for key in POSITION_LOT_STRATEGY_PATCH_FIELDS):
             raise ValueError("attribution durable decision is no longer effective")
     statuses: dict[str, Any] = {}
-    effective_wheel_events(rows["account_wheel_events"], as_of_ms=now_ms, trade_events=valid,
-        known_trade_event_ids=valid_ids, conflict_statuses=statuses)
+    effective_wheel, _ = effective_wheel_events(
+        rows["account_wheel_events"], as_of_ms=now_ms, trade_events=valid,
+        known_trade_event_ids=valid_ids, conflict_statuses=statuses,
+    )
     if any(not statuses.get(key, {}).get("resolved") for key in request_content["conflict_event_ids"]):
         raise ValueError("attribution conflict decision is no longer effective")
-    return {"decision": decision, "proof_event_ids": sorted(event["event_id"] for event in prior)}
+    selected_conflicts = set(request_content["conflict_event_ids"])
+    resolution_event_ids = sorted(
+        ev["event_id"]
+        for ev in effective_wheel
+        if ev["event_type"] == "wheel_attribution_conflict_resolved"
+        and (ev.get("payload") or {}).get("request_id") == request_id
+        and (conflict_id := (ev.get("payload") or {}).get("conflict_event_id")) in selected_conflicts
+        and ev["event_id"] not in set((statuses.get(conflict_id) or {}).get("invalid_resolution_event_ids") or ())
+    )
+    return {
+        "decision": decision,
+        "proof_event_ids": sorted(event["event_id"] for event in prior),
+        "resolution_event_ids": resolution_event_ids,
+    }
 
 
 def write_trade_attribution_decision(
