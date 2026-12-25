@@ -4,12 +4,15 @@ from contextlib import ExitStack
 from copy import deepcopy
 from datetime import datetime, timezone
 import json
+import sys
 import time
 from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping, MutableMapping, Sequence
+from uuid import uuid4
 
 from domain.domain.decision_state_fingerprint import canonical_sha256
 from domain.domain.strategy_membership import trade_attribution_conflict_execution_keys as _conflict_execution_keys
+from domain.domain.wheel_call_allocation import parse_wheel_call_allocations
 from src.application.agent_tool_config import DEFAULT_CONFIGS, load_runtime_config, repo_base
 from src.application.runtime_config_freshness import RUNTIME_MARKETS, ensure_runtime_config_freshness
 from src.application.agent_tool_contracts import AgentToolError
@@ -18,6 +21,7 @@ from src.application.ledger.api import (
     apply_trade_attribution as apply_trade_attribution,
     build_trade_attribution_view as build_trade_attribution_view,
     ledger_resource_identity, open_trade_reconciliation_evidence_repo,
+    open_wheel_activation_repository,
     resolve_ledger_store, resolve_position_data_config_path,
     ledger_store_write_guard,
     preview_trade_attribution_migration, apply_trade_attribution_migration,
@@ -468,15 +472,634 @@ def reconcile_trade_attribution_source(
     return recovery
 
 
-def attribution_runtime(*, config_key: str | None, config_path: str | None, account: str):
+ATTRIBUTION_BATCH_MAX_BYTES = 16_384
+
+
+def _unique_json_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("JSON 字段重复")
+    return result
+
+
+def validate_attribution_batch(batch: object) -> None:
+    """Validate the same untrusted shape from command text, CLI, and Bot Control requests."""
+    def identity(value: object) -> bool:
+        return isinstance(value, str) and bool(value) and value.strip() == value
+
+    if not isinstance(batch, dict) or set(batch) != {"conflict_event_ids", "members"}:
+        raise ValueError("只允许 conflict_event_ids 和 members")
+    if len(json.dumps(batch, ensure_ascii=False, separators=(",", ":")).encode("utf-8")) > ATTRIBUTION_BATCH_MAX_BYTES:
+        raise ValueError("批量 JSON 超过 16 KiB，请缩小请求；不会截断或分次提交")
+    conflicts, members = batch["conflict_event_ids"], batch["members"]
+    if (not isinstance(conflicts, list) or not conflicts or not all(map(identity, conflicts))
+            or len(set(conflicts)) != len(conflicts) or not isinstance(members, list) or not members):
+        raise ValueError("冲突与成员必须非空，冲突 ID 不得重复")
+    executions = set()
+    for member in members:
+        if (not isinstance(member, dict) or set(member) - {"execution_key", "action", "target_id", "wheel_call_allocations"}
+                or not identity(member.get("execution_key")) or member["execution_key"] in executions):
+            raise ValueError("成员身份无效或重复")
+        executions.add(member["execution_key"])
+        action = member.get("action")
+        targets = set(member) & {"target_id", "wheel_call_allocations"}
+        if action == "ordinary" and not targets:
+            continue
+        if action != "wheel" or len(targets) != 1:
+            raise ValueError("ordinary 不带目标；wheel 必须提供唯一目标")
+        if "target_id" in targets:
+            if not identity(member["target_id"]) or "," in member["target_id"]:
+                raise ValueError("target_id 必须是单个非空身份")
+        else:
+            parse_wheel_call_allocations(member["wheel_call_allocations"])
+
+
+def parse_attribution_batch_json(raw_text: str) -> dict[str, Any]:
+    """Parse and validate a bounded UTF-8 JSON batch payload with unique keys."""
+    if not isinstance(raw_text, str):
+        raise ValueError("批量 JSON 必须是字符串")
+    if len(raw_text.encode("utf-8")) > ATTRIBUTION_BATCH_MAX_BYTES:
+        raise ValueError("批量 JSON 超过 16 KiB，请缩小请求；不会截断或分次提交")
+    batch = json.loads(raw_text, object_pairs_hook=_unique_json_object)
+    validate_attribution_batch(batch)
+    return batch
+
+
+def _read_bounded_stream_bytes(stream: Any, *, max_bytes: int) -> bytes:
+    buf = getattr(stream, "buffer", None)
+    if buf is not None:
+        return bytes(buf.read(max_bytes + 1))
+    chunks: list[bytes] = []
+    total = 0
+    while total <= max_bytes:
+        piece = stream.read(min(4096, max_bytes - total + 1))
+        if not piece:
+            break
+        encoded = piece.encode("utf-8") if isinstance(piece, str) else bytes(piece)
+        chunks.append(encoded)
+        total += len(encoded)
+    return b"".join(chunks)
+
+
+def load_attribution_batch_payload(
+    *,
+    batch_json: str | None = None,
+    batch_file: str | None = None,
+    stdin: Any = None,
+) -> dict[str, Any]:
+    """Load, bound-check, parse, and validate a batch attribution payload from JSON text, file, or stdin."""
+    if (batch_json is None) == (batch_file is None):
+        raise ValueError("必须且只能提供 --batch-json 或 --batch-file 之一")
+    if batch_json is not None:
+        return parse_attribution_batch_json(batch_json)
+    assert batch_file is not None
+    if batch_file == "-":
+        raw_bytes = _read_bounded_stream_bytes(
+            sys.stdin if stdin is None else stdin,
+            max_bytes=ATTRIBUTION_BATCH_MAX_BYTES,
+        )
+    else:
+        path = Path(batch_file).expanduser()
+        with open(path, "rb") as handle:
+            raw_bytes = handle.read(ATTRIBUTION_BATCH_MAX_BYTES + 1)
+    if len(raw_bytes) > ATTRIBUTION_BATCH_MAX_BYTES:
+        raise ValueError("批量 JSON 超过 16 KiB，请缩小请求；不会截断或分次提交")
+    try:
+        raw_text = raw_bytes.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ValueError("批量文件不是有效 UTF-8 编码") from exc
+    return parse_attribution_batch_json(raw_text)
+
+
+def build_attribution_member_decision(member: Mapping[str, Any], *, contracts: int) -> dict[str, Any]:
+    """Normalize one manual attribution member choice into the ledger decision contract."""
+    action = member.get("action")
+    target = str(member.get("target_id") or "")
+    allocations = member.get("wheel_call_allocations")
+    branches: list[str] = []
+    if allocations is not None:
+        parsed = parse_wheel_call_allocations(allocations)
+        if sum(count for _stock, _branch, count in parsed) != contracts:
+            raise ValueError("分配张数与原成交不一致")
+        branches = [branch for _stock, branch, count in parsed for _ in range(count)]
+    elif action == "wheel" and "," in target:
+        branches = [value.removeprefix("wheel:") for value in target.split(",")]
+        if any(not value or value.strip() != value for value in branches):
+            raise ValueError("多分支 ID 无效")
+    if action == "ordinary":
+        if target or allocations is not None:
+            raise ValueError("普通单腿不接受目标")
+        candidate = "ordinary"
+    elif action == "wheel" and (target or branches):
+        candidate = ("wheel-multi:" + canonical_sha256(sorted(branches))[:24] if branches else
+                     target if target.startswith("wheel:") else "wheel:" + target)
+    elif action == "combo":
+        raise ValueError("combo 归属写入已退役，仅支持 ordinary 或 wheel")
+    else:
+        raise ValueError("请提供有效归属及目标 ID")
+    return {"execution_key": member["execution_key"], "candidate_id": candidate, "wheel_branch_ids": branches,
+            **({"wheel_call_allocations": allocations} if allocations is not None else {})}
+
+
+def build_batch_attribution_member_decisions(
+    members: Sequence[Mapping[str, Any]],
+    *,
+    rows: Sequence[Mapping[str, Any]],
+) -> list[dict[str, Any]]:
+    """Resolve every member uniquely against view rows and construct normalized decisions."""
+    rows_by_key: dict[str, list[Mapping[str, Any]]] = {}
+    for row in rows:
+        key = row.get("execution_key")
+        if key:
+            rows_by_key.setdefault(str(key), []).append(row)
+    decisions: list[dict[str, Any]] = []
+    for member in members:
+        key = member["execution_key"]
+        matches = rows_by_key.get(key) or []
+        if len(matches) != 1:
+            raise ValueError("成交身份无法唯一定位" if len(matches) > 1 else f"成交身份不存在：{key}")
+        decisions.append(build_attribution_member_decision(member, contracts=matches[0]["contracts"]))
+    return decisions
+
+
+def verify_attribution_member_account_scope(
+    facts: Sequence[Mapping[str, Any]],
+    *,
+    mapping: Mapping[str, Any],
+) -> None:
+    """Ensure every target fill belongs to the configured physical account and environment."""
+    for fact in facts:
+        ref = fact["broker_account_ref"]
+        if (ref["broker_id"] != "futu" or mapping["physical_account_ids"] != [ref["external_account_id"]]
+                or mapping["environment"] != ref["environment"]):
+            raise AgentToolError(code="PERMISSION_DENIED", message="成交账户身份与当前配置不符。")
+
+
+def canonical_attribution_request_content(
+    *,
+    account: str,
+    market: str,
+    actor: str,
+    manual: bool,
+    member_decisions: Sequence[Mapping[str, Any]],
+    conflict_event_ids: Sequence[str],
+    expected_input_hash: str,
+) -> dict[str, Any]:
+    """Build the canonical attribution request content matching the ledger writer."""
+    normalized = [
+        {
+            "execution_key": item["execution_key"],
+            "candidate_id": item["candidate_id"],
+            "wheel_branch_ids": sorted(item.get("wheel_branch_ids") or []),
+            **(
+                {
+                    "wheel_call_allocations": [
+                        {"stock_lot_id": stock, "wheel_branch_id": branch, "contracts": count}
+                        for stock, branch, count in parse_wheel_call_allocations(item["wheel_call_allocations"])
+                    ]
+                }
+                if "wheel_call_allocations" in item
+                else {}
+            ),
+        }
+        for item in member_decisions
+    ]
+    return {
+        "account": account,
+        "market": market,
+        "actor": actor,
+        "manual": manual,
+        "members": sorted(normalized, key=lambda item: item["execution_key"]),
+        "conflict_event_ids": sorted(conflict_event_ids),
+        "input_hash": expected_input_hash,
+    }
+
+
+def prepare_trade_attribution_context(
+    repo: Any,
+    *,
+    config: Mapping[str, Any],
+    runtime_root: Path,
+    account: str,
+    observe_capacity: Callable[..., dict[str, Any]] | None = None,
+    skip_capacity_observation: bool = False,
+) -> dict[str, Any]:
+    """Prepare attribution observation and view outside the ledger writer lock."""
+    if skip_capacity_observation:
+        observation: dict[str, Any] = {}
+    else:
+        if observe_capacity is None:
+            from src.application.wheel.capacity import observe_trade_attribution_capacity
+            observe_capacity = observe_trade_attribution_capacity
+        observation = observe_capacity(config=dict(config), account=account, runtime_root=runtime_root)
+    market = runtime_config_market(config).lower()
+    snapshot = read_trade_attribution_snapshot(repo, account=account, market=market)
+    account_facts = trade_attribution_facts_from_events(snapshot["trade_events"], account=account)
+    wheel_scan_evidence = load_wheel_scan_recommendation_evidence(
+        runtime_root=runtime_root, account=account, market=market, facts=account_facts,
+    )
+    view = build_trade_attribution_view(
+        snapshot, config=config, account=account, market=market, now_ms=int(time.time() * 1000),
+        capacity_observation=observation, wheel_scan_evidence=wheel_scan_evidence,
+        revalidate_expired=True, _account_facts=account_facts,
+    )
+    return {
+        "config": config,
+        "market": market,
+        "capacity_observation": observation,
+        "wheel_scan_evidence": wheel_scan_evidence,
+        "snapshot": snapshot,
+        "view": view,
+    }
+
+
+def execute_manual_trade_attribution(
+    repo: Any,
+    *,
+    account: str,
+    market: str,
+    config: Mapping[str, Any],
+    execution_key: str,
+    candidate_id: str,
+    expected_input_hash: str,
+    request_id: str,
+    actor: str,
+    wheel_branch_ids: Sequence[str] = (),
+    conflict_event_ids: Sequence[str] = (),
+    member_decisions: Sequence[Mapping[str, Any]] = (),
+    capacity_observation: Mapping[str, Any] | None = None,
+    wheel_scan_evidence: Mapping[str, Any] | None = None,
+    apply_changes: bool = False,
+    expected_ledger_identity: Mapping[str, Any] | None = None,
+    before_commit: Callable[[], None] | None = None,
+) -> dict[str, Any]:
+    """Shared preview/commit execution primitive for manual attribution across Bot and CLI."""
+    active = open_wheel_activation_repository(repo.db_path)
+    call_kwargs: dict[str, Any] = {
+        "account": account,
+        "market": market,
+        "config": config,
+        "execution_key": execution_key,
+        "candidate_id": candidate_id,
+        "expected_input_hash": expected_input_hash,
+        "request_id": request_id,
+        "actor": actor,
+        "manual": True,
+        "apply_changes": apply_changes,
+        "wheel_branch_ids": tuple(wheel_branch_ids),
+        "conflict_event_ids": tuple(conflict_event_ids),
+        "member_decisions": tuple(member_decisions),
+        "capacity_observation": capacity_observation,
+        "wheel_scan_evidence": wheel_scan_evidence,
+        "before_commit": before_commit,
+    }
+    if apply_changes and expected_ledger_identity is not None:
+        def _verify_ledger_identity(locked_repo: Any) -> None:
+            if ledger_resource_identity(locked_repo) != expected_ledger_identity:
+                raise AgentToolError(code="PERMISSION_DENIED", message="账本文件已变化，请重新预览。")
+
+        call_kwargs["before_read"] = _verify_ledger_identity
+    return apply_trade_attribution(active, **call_kwargs)
+
+
+def plan_manual_trade_attribution(
+    repo: Any,
+    *,
+    account: str,
+    config: Mapping[str, Any],
+    runtime_root: Path,
+    mapping: Mapping[str, Any],
+    members: Sequence[Mapping[str, Any]],
+    request_id: str,
+    actor: str,
+    batch: bool = False,
+    conflict_event_ids: Sequence[str] | None = None,
+    expected_input_hash: str | None = None,
+    observe_capacity: Callable[..., dict[str, Any]] | None = None,
+    skip_capacity_observation: bool = False,
+) -> dict[str, Any]:
+    """Shared manual attribution dry-run planner used by both Bot Control and CLI."""
+    if batch:
+        validate_attribution_batch({"conflict_event_ids": list(conflict_event_ids or []), "members": list(members)})
+    prepared = prepare_trade_attribution_context(
+        repo, config=config, runtime_root=runtime_root, account=account,
+        observe_capacity=observe_capacity, skip_capacity_observation=skip_capacity_observation,
+    )
+    view = prepared["view"]
+    try:
+        decisions = build_batch_attribution_member_decisions(members, rows=view["rows"])
+    except (ValueError, KeyError, TypeError) as exc:
+        raise AgentToolError(code="INPUT_ERROR", message=f"成交身份或分配无效：{exc}") from exc
+    primary = decisions[0]
+    matches = [row for row in view["rows"] if row["execution_key"] == primary["execution_key"]]
+    if len(matches) != 1:
+        raise AgentToolError(code="INPUT_ERROR", message="成交身份无法唯一定位。")
+    primary_fact = matches[0]
+    conflicts = (
+        list(conflict_event_ids or [])
+        if batch
+        else [
+            key
+            for key, value in view["conflict_statuses"].items()
+            if not value.get("resolved") and primary_fact["execution_key"] in value.get("execution_keys", [])
+        ]
+    )
+    target_input_hash = str(expected_input_hash or "").strip() or primary_fact["input_hash"]
+    apply_args: dict[str, Any] = {
+        "account": account,
+        "execution_key": primary_fact["execution_key"],
+        "candidate_id": primary["candidate_id"],
+        "expected_input_hash": target_input_hash,
+        "request_id": request_id,
+        "actor": actor,
+        "manual": True,
+        "wheel_branch_ids": tuple(primary["wheel_branch_ids"]),
+        "conflict_event_ids": tuple(conflicts),
+        "member_decisions": tuple(decisions) if batch else (),
+    }
+    planned = execute_manual_trade_attribution(
+        repo,
+        account=account,
+        market=prepared["market"],
+        config=config,
+        execution_key=apply_args["execution_key"],
+        candidate_id=apply_args["candidate_id"],
+        expected_input_hash=apply_args["expected_input_hash"],
+        request_id=apply_args["request_id"],
+        actor=apply_args["actor"],
+        wheel_branch_ids=apply_args["wheel_branch_ids"],
+        conflict_event_ids=apply_args["conflict_event_ids"],
+        member_decisions=apply_args["member_decisions"],
+        capacity_observation=prepared["capacity_observation"],
+        wheel_scan_evidence=prepared["wheel_scan_evidence"],
+        apply_changes=False,
+    )
+    plans = planned.get("members") or []
+    if plans:
+        verify_attribution_member_account_scope([plan["fact"] for plan in plans], mapping=mapping)
+    remaining = sorted(
+        key
+        for key, value in view["conflict_statuses"].items()
+        if not value.get("resolved") and key not in set(conflicts)
+    )
+    request_content = canonical_attribution_request_content(
+        account=account,
+        market=prepared["market"],
+        actor=actor,
+        manual=True,
+        member_decisions=decisions,
+        conflict_event_ids=conflicts,
+        expected_input_hash=target_input_hash,
+    )
+    return {
+        "apply_args": apply_args,
+        "planned": planned,
+        "primary_fact": primary_fact,
+        "decisions": decisions,
+        "conflicts": conflicts,
+        "remaining_conflict_event_ids": remaining,
+        "market": prepared["market"],
+        "view": view,
+        "context": {
+            "config": config,
+            "market": prepared["market"],
+            "capacity_observation": prepared["capacity_observation"],
+            "wheel_scan_evidence": prepared["wheel_scan_evidence"],
+        },
+        "request_content": request_content,
+    }
+
+
+def _batch_member_summary_from_plan(plan: Mapping[str, Any]) -> dict[str, Any]:
+    fact = plan["fact"]
+    patch = plan["patch"]
+    summary: dict[str, Any] = {
+        "execution_key": fact["execution_key"],
+        "lot_id": fact["lot_id"],
+        "action": plan["action"],
+        "candidate_id": plan["candidate_id"],
+        "wheel_branch_id": patch.get("source_wheel_branch_id"),
+        "status_before": fact["status"],
+    }
+    if patch.get("wheel_call_allocations"):
+        summary["wheel_call_allocations"] = patch["wheel_call_allocations"]
+    return summary
+
+
+def _batch_member_summary_from_decision(
+    decision_members: Sequence[Mapping[str, Any]],
+    *,
+    decisions: Sequence[Mapping[str, Any]],
+    facts_by_key: Mapping[str, Mapping[str, Any]],
+) -> list[dict[str, Any]]:
+    by_exec = {item["execution_key"]: item for item in decision_members}
+    summaries: list[dict[str, Any]] = []
+    for item in decisions:
+        key = item["execution_key"]
+        record = by_exec.get(key) or {}
+        after = record.get("after") or {}
+        fact = facts_by_key.get(key) or {}
+        candidate_id = item["candidate_id"]
+        summary: dict[str, Any] = {
+            "execution_key": key,
+            "lot_id": record.get("lot_id") or fact.get("lot_id"),
+            "action": "ordinary" if candidate_id == "ordinary" else "wheel",
+            "candidate_id": candidate_id,
+            "wheel_branch_id": after.get("source_wheel_branch_id"),
+            "status_before": fact.get("status"),
+            "proof_event_id": record.get("proof_event_id"),
+        }
+        if after.get("wheel_call_allocations"):
+            summary["wheel_call_allocations"] = after["wheel_call_allocations"]
+        summaries.append(summary)
+    return summaries
+
+
+def apply_batch_trade_attribution(
+    repo: Any,
+    *,
+    account: str,
+    config: Mapping[str, Any],
+    runtime_root: Path,
+    mapping: Mapping[str, Any],
+    batch: Mapping[str, Any],
+    expected_input_hash: str | None,
+    request_id: str | None,
+    actor: str | None,
+    apply_changes: bool = False,
+    expected_ledger_identity: Mapping[str, Any] | None = None,
+    before_commit: Callable[[], None] | None = None,
+    observe_capacity: Callable[..., dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Shared batch conflict attribution orchestrator for preview, apply, and idempotent retry."""
+    validate_attribution_batch(batch)
+    logical_account = str(account or "").strip().lower()
+    market = runtime_config_market(config).lower()
+    expected_hash = str(expected_input_hash or "").strip()
+    raw_request_id = str(request_id or "").strip()
+    raw_actor = str(actor or "").strip()
+    if apply_changes and not all((expected_hash, raw_request_id, raw_actor)):
+        raise ValueError("batch attribution apply requires expected_input_hash, request_id, and actor")
+    effective_request_id = raw_request_id or f"dry-run-preview:{uuid4().hex[:12]}"
+    effective_actor = raw_actor or "cli:dry-run"
+
+    local_snapshot = read_trade_attribution_snapshot(repo, account=logical_account, market=market)
+    has_prior_request = any(
+        (row.get("raw_payload") or {}).get("attribution_request_id") == effective_request_id
+        for row in local_snapshot["trade_events"]
+    )
+
+    if not apply_changes:
+        planned_bundle = plan_manual_trade_attribution(
+            repo,
+            account=logical_account,
+            config=config,
+            runtime_root=runtime_root,
+            mapping=mapping,
+            members=batch["members"],
+            request_id=effective_request_id,
+            actor=effective_actor,
+            batch=True,
+            conflict_event_ids=batch["conflict_event_ids"],
+            expected_input_hash=expected_hash or None,
+            observe_capacity=observe_capacity,
+            skip_capacity_observation=has_prior_request,
+        )
+        result = planned_bundle["planned"]
+        decisions = planned_bundle["decisions"]
+        view = planned_bundle["view"]
+        conflicts = planned_bundle["conflicts"]
+        remaining = planned_bundle["remaining_conflict_event_ids"]
+        target_input_hash = planned_bundle["apply_args"]["expected_input_hash"]
+        request_content = planned_bundle["request_content"]
+        facts_by_key = {row["execution_key"]: row for row in view["rows"] if row.get("execution_key")}
+        matched_facts = [facts_by_key[item["execution_key"]] for item in decisions]
+        verify_attribution_member_account_scope(matched_facts, mapping=mapping)
+    else:
+        prepared = prepare_trade_attribution_context(
+            repo,
+            config=config,
+            runtime_root=runtime_root,
+            account=logical_account,
+            observe_capacity=observe_capacity,
+            skip_capacity_observation=has_prior_request,
+        )
+        view = prepared["view"]
+        try:
+            decisions = build_batch_attribution_member_decisions(batch["members"], rows=view["rows"])
+        except (ValueError, KeyError, TypeError) as exc:
+            raise AgentToolError(code="INPUT_ERROR", message=f"成交身份或分配无效：{exc}") from exc
+        facts_by_key = {row["execution_key"]: row for row in view["rows"] if row.get("execution_key")}
+        matched_facts = [facts_by_key[item["execution_key"]] for item in decisions]
+        verify_attribution_member_account_scope(matched_facts, mapping=mapping)
+        primary = decisions[0]
+        conflicts = list(batch["conflict_event_ids"])
+        target_input_hash = expected_hash
+        request_content = canonical_attribution_request_content(
+            account=logical_account,
+            market=market,
+            actor=effective_actor,
+            manual=True,
+            member_decisions=decisions,
+            conflict_event_ids=conflicts,
+            expected_input_hash=target_input_hash,
+        )
+        remaining = sorted(
+            cid
+            for cid, info in view["conflict_statuses"].items()
+            if not info.get("resolved") and cid not in set(conflicts)
+        )
+        result = execute_manual_trade_attribution(
+            repo,
+            account=logical_account,
+            market=market,
+            config=config,
+            execution_key=primary["execution_key"],
+            candidate_id=primary["candidate_id"],
+            expected_input_hash=target_input_hash,
+            request_id=effective_request_id,
+            actor=effective_actor,
+            wheel_branch_ids=tuple(primary["wheel_branch_ids"]),
+            conflict_event_ids=tuple(conflicts),
+            member_decisions=tuple(decisions),
+            capacity_observation=prepared["capacity_observation"],
+            wheel_scan_evidence=prepared["wheel_scan_evidence"],
+            apply_changes=True,
+            expected_ledger_identity=expected_ledger_identity,
+            before_commit=before_commit,
+        )
+
+    write_applied = bool(result.get("write_applied"))
+    if write_applied:
+        status = "applied"
+    elif not apply_changes and "members" in result:
+        status = "planned"
+    else:
+        status = "idempotent"
+
+    if status == "planned":
+        member_summaries = [_batch_member_summary_from_plan(plan) for plan in result["members"]]
+    else:
+        decision_members = (result.get("decision") or {}).get("members") or []
+        member_summaries = _batch_member_summary_from_decision(
+            decision_members, decisions=decisions, facts_by_key=facts_by_key,
+        )
+
+    proof_event_ids = sorted(result.get("proof_event_ids") or [])
+    resolution_event_ids = sorted(result.get("resolution_event_ids") or [])
+    return {
+        "account": logical_account,
+        "market": market,
+        "dry_run": not apply_changes,
+        "write_applied": write_applied,
+        "status": status,
+        "attribution_status": result.get("status"),
+        "request_id": effective_request_id,
+        "actor": effective_actor,
+        "primary_execution_key": decisions[0]["execution_key"],
+        "expected_input_hash": target_input_hash,
+        "conflict_event_ids": list(conflicts),
+        "remaining_conflict_event_ids": remaining,
+        "member_count": len(member_summaries),
+        "members": member_summaries,
+        "proof_event_ids": proof_event_ids,
+        "resolution_event_ids": resolution_event_ids,
+        "request_content": request_content,
+        "before_summary": {
+            "account": logical_account,
+            "market": market,
+            "primary_execution_key": decisions[0]["execution_key"],
+            "conflict_event_ids": list(conflicts),
+            "member_statuses": {fact["execution_key"]: fact["status"] for fact in matched_facts},
+        },
+        "after_summary": {
+            "status": status,
+            "attribution_status": result.get("status"),
+            "proof_event_ids": proof_event_ids,
+            "resolution_event_ids": resolution_event_ids,
+            "remaining_conflict_event_ids": remaining,
+        },
+    }
+
+
+def attribution_runtime(
+    *,
+    config_key: str | None,
+    config_path: str | None,
+    account: str,
+    runtime_root: str | Path | None = None,
+    data_config: str | Path | None = None,
+):
     if not config_key and not config_path:
         raise AgentToolError(code="NEEDS_CLARIFICATION", message="请先指定交易市场。")
     path, config = load_runtime_config(config_key=config_key, config_path=config_path)
     account = str(account or "").strip().lower()
     if not account or account not in config.get("accounts", []):
         raise AgentToolError(code="PERMISSION_DENIED", message="账户不在当前配置范围内。")
-    data_config = resolve_position_data_config_path(base=repo_base(), cfg=config, config_path=path)
-    store = resolve_ledger_store(data_config, config_path=path)
+    resolved_data_config = resolve_position_data_config_path(
+        base=repo_base(), cfg=config, config_path=path, data_config=data_config,
+    )
+    store = resolve_ledger_store(resolved_data_config, config_path=path, runtime_root=runtime_root)
     repo = open_trade_reconciliation_evidence_repo(store.sqlite_path)
     settings = infer_futu_portfolio_settings(config, account=account)
     mapping = {"account": account, "physical_account_ids": sorted(resolve_futu_account_ids(config, account=account)),
@@ -536,16 +1159,45 @@ def trade_attribution_read(payload: dict[str, Any]) -> tuple[dict[str, Any], lis
         capacity_observation=context["capacity_observation"] if context else None,
         wheel_scan_evidence=wheel_scan_evidence,
         revalidate_expired=prepare_confirmation, _account_facts=snapshot_facts)
-    rows = view["rows"]
-    rows = [row for row in rows if (not filters["execution_key"] or row["execution_key"] == filters["execution_key"])
+    view_rows = view["rows"]
+    market_execution_keys = {row["execution_key"] for row in view_rows if row.get("execution_key")}
+    rows = [row for row in view_rows if (not filters["execution_key"] or row["execution_key"] == filters["execution_key"])
             and (not filters["symbol"] or row["contract_key"]["underlying_symbol"] == filters["symbol"])
             and (not filters["status"] or row["status"] == filters["status"]) and row["open_event_id"] > cursor]
     rows.sort(key=lambda row: row["open_event_id"])
+    has_active_filter = any(filters.values())
+    scoped_keys = {row["execution_key"] for row in rows if row.get("execution_key")}
+    conflicts_by_execution: dict[str, list[str]] = {}
+    unresolved_conflicts: list[dict[str, Any]] = []
+    for conflict_id, info in sorted((view.get("conflict_statuses") or {}).items()):
+        if info.get("resolved"):
+            continue
+        exec_keys = sorted(str(key) for key in (info.get("execution_keys") or []) if key)
+        exec_key_set = set(exec_keys)
+        if not (exec_key_set & market_execution_keys):
+            continue
+        if has_active_filter and not (exec_key_set & scoped_keys):
+            continue
+        unresolved_conflicts.append({
+            "conflict_event_id": conflict_id,
+            "execution_keys": exec_keys,
+            "invalid_resolution_event_ids": list(info.get("invalid_resolution_event_ids") or []),
+        })
+        for key in exec_keys:
+            conflicts_by_execution.setdefault(key, []).append(conflict_id)
     limit = max(1, min(int(payload.get("limit") or 50), 100))
-    page = rows[:limit]
+    page = [
+        (
+            {**row, "conflict_event_ids": sorted(conflicts_by_execution[row["execution_key"]])}
+            if row.get("execution_key") in conflicts_by_execution
+            else row
+        )
+        for row in rows[:limit]
+    ]
     return {"account": account, "market": market, "rows": page, "returned_count": len(page),
             "next_cursor": encode_evidence_cursor({"tool": "trade_attribution_read", "filters": filters,
                 "last_open_event_id": page[-1]["open_event_id"]}, cursor_key) if len(rows) > limit else None,
+            "unresolved_conflicts": unresolved_conflicts,
             "evidence_scope": "canonical_ledger_and_local_candidates", "evidence_complete": all(row["evidence_complete"] for row in page),
             "capacity_observed": bool(context and context["capacity_observation"].get("portfolio")),
             "prepare_confirmation": prepare_confirmation}, [], {}

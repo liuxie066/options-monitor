@@ -53,7 +53,7 @@ _STAGE2_NEW_SUBCOMMANDS: dict[str, frozenset[str]] = {
     "symbols": frozenset({"resolve", "show"}),
     "close-advice": frozenset({"read"}),
     "position-advice": frozenset({"read"}),
-    "option-positions": frozenset({"assigned-stock", "attribution"}),
+    "option-positions": frozenset({"assigned-stock", "attribution", "attribution-batch"}),
     "version": frozenset({"update"}),
 }
 

@@ -525,8 +525,6 @@ def run_wheel_call_scan(
             "strategy_mode": "wheel",
             "candidate_owner": "wheel",
             "batch_generation_hash": raw_batch.get("batch_generation_hash"),
-            "batch_generation_hash": raw_batch.get("batch_generation_hash")
-            or raw_batch.get("batch_generation_hash"),
             "projection_hash": raw_batch.get("projection_hash"),
             "candidate_count": 0,
         }
