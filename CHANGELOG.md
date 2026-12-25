@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+## 4.6.117 - 2026-12-25
+
+### New Features
+- 新增原生 CLI 命令 `./om option-positions attribution-batch`，支持批量归属冲突解除与预览确认（对齐飞书 Bot `/attribute batch` 能力并在事务内持账本写锁），同步更新根目录 `SKILL.md` 与 `--schema`（#1596）。
+
+### Improvements
+- 增强 Guardrails 分片重跑产物清单校验、查询游标测试时钟注入与 SDK 取消测试原子落盘，提升 CI 与回归测试稳定性（#1594）。
+
+### Bug Fixes
+- 修复绩效取证与 CLI/HTTP 查询在仅传 HK 配置路径时错误注入 `config_key=us` 的身份错配，补齐应用层 `*_evidence_refs` 校验、零数量终态动作过滤与 `fact_id` 规范化，转义剩余只读 SQLite URI 中的 `#`/`?`，并清理 `wheel/capacity.py` 重复字典键（#1595）。
+- 清理 `wheel/scanning.py` 重复字典键 `batch_generation_hash`，并在 `normalize_position_snapshot_input` 中拦截空或纯空白 `evidence_refs` 字符串（#1596）。
+- 扩展 `domain/domain/fx_quote_policy.py` 补齐 2027 年 CFETS 节假日日历与跨年汇率回溯，保留调休周末休市与 2026 历史换汇记录兼容，并保持 2025- 与 2028+ fail-closed（#1600）。
+
 ## 4.6.116 - 2026-12-25
 
 ### Breaking Changes
