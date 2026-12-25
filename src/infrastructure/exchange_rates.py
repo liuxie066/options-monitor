@@ -27,7 +27,12 @@ from time import monotonic, sleep
 from typing import Any, Callable, Mapping
 from zoneinfo import ZoneInfo
 
-from domain.domain.fx_quote_policy import CALENDAR_EVIDENCE, quote_quality, quote_session_start
+from domain.domain.fx_quote_policy import (
+    CALENDAR_EVIDENCE as CALENDAR_EVIDENCE,
+    calendar_evidence,
+    quote_quality,
+    quote_session_start,
+)
 
 from src.infrastructure.io_utils import atomic_write_json
 
@@ -383,7 +388,7 @@ def current_exchange_rate_snapshot(
     return {
         "schema_version": 2,
         "evaluated_at_utc": evaluated.isoformat(),
-        "calendar": dict(CALENDAR_EVIDENCE),
+        "calendar": calendar_evidence(),
         "pairs": pairs,
         "rates": {pair: row["rate"] for pair, row in pairs.items() if row["display_eligible"]},
     }
