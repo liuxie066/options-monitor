@@ -413,3 +413,55 @@ def test_sample_retains_raw_evidence(tmp_path, monkeypatch):
     assert "NFLX" not in result.summary["put_config_bound"]
     nflx = next(row for market in result.payload["markets"] for row in market["symbols"] if row["symbol"] == "NFLX")
     assert all(item["binding"] is None for item in nflx["distances"])
+
+
+def test_config_review_preserves_microsecond_precision_and_monday_boundary(tmp_path: Path) -> None:
+    from datetime import datetime, timezone
+    from zoneinfo import ZoneInfo
+    from src.application.reports import config_review
+    from src.application.reports.strike_metrics import review_window
+
+    configs = tmp_path / "configs"
+    configs.mkdir()
+    (configs / "user.us.json").write_text(
+        json.dumps({"symbols": [{"symbol": "NVDA", "sell_put": {"enabled": True, "max_strike": 120}}]}),
+        encoding="utf-8",
+    )
+    prices = tmp_path / "prices.json"
+    prices.write_text(
+        json.dumps({"generated_at_utc": "2026-11-12T03:00:00Z", "prices": {"NVDA": 115.0}}),
+        encoding="utf-8",
+    )
+
+    now_midweek = datetime(2026, 11, 12, 4, 0, 0, 654321, tzinfo=timezone.utc)
+    midweek = config_review.build_config_review(
+        runtime_root=tmp_path,
+        configs_root=configs,
+        prices_file=prices,
+        now=now_midweek,
+    )
+    assert midweek.payload["generated_at_utc"] == "2026-11-12T04:00:00.654321Z"
+    gen_dt = datetime.fromisoformat(midweek.payload["generated_at_utc"].replace("Z", "+00:00"))
+    end_dt = datetime.fromisoformat(midweek.payload["period"]["end_utc"].replace("Z", "+00:00"))
+    exp_dt = datetime.fromisoformat(midweek.evidence["exported_at_utc"].replace("Z", "+00:00"))
+    assert end_dt <= gen_dt
+    assert exp_dt <= gen_dt
+
+    now_monday_subsecond = datetime(2026, 11, 16, 0, 0, 0, 654321, tzinfo=ZoneInfo("Asia/Shanghai"))
+    monday = config_review.build_config_review(
+        runtime_root=tmp_path,
+        configs_root=configs,
+        prices_file=prices,
+        now=now_monday_subsecond,
+    )
+    assert monday.payload["generated_at_utc"] == "2026-11-15T16:00:00.654321Z"
+    assert monday.payload["period"]["end_utc"] == "2026-11-15T16:00:00.654321Z"
+    assert monday.evidence["exported_at_utc"] == "2026-11-15T16:00:00.654321Z"
+    monday_gen = datetime.fromisoformat(monday.payload["generated_at_utc"].replace("Z", "+00:00"))
+    monday_end = datetime.fromisoformat(monday.payload["period"]["end_utc"].replace("Z", "+00:00"))
+    monday_exp = datetime.fromisoformat(monday.evidence["exported_at_utc"].replace("Z", "+00:00"))
+    assert monday_end <= monday_gen
+    assert monday_exp <= monday_gen
+    assert review_window(monday_gen) == review_window(monday_end)
+    assert monday.payload["period"]["complete_week"] is False
+    assert monday.payload["period"]["window_kind"] == "week_to_as_of"

@@ -663,7 +663,13 @@ def connect_inbound_sqlite(
     try:
         floor = max(0.0, min(5.0, float(min_timeout)))
         timeout = 5.0 if deadline_monotonic is None else max(floor, min(5.0, deadline_monotonic - time.monotonic()))
-        return connect_private_sqlite(path, timeout=timeout)
+        conn = connect_private_sqlite(path, timeout=timeout)
+        try:
+            conn.execute("PRAGMA secure_delete = ON")
+        except BaseException:
+            conn.close()
+            raise
+        return conn
     except (OSError, sqlite3.Error) as exc:
         raise inbound_sqlite_error(path, exc) from exc
 

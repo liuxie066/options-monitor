@@ -1724,3 +1724,79 @@ def test_weekly_analysis_high_volume_20_symbols_with_dte_end_to_end_within_96kib
         TEST_UPSTREAM_SECRET,
     ):
         assert forbidden not in raw_req_text
+
+
+def test_bot_host_store_and_inbound_sqlite_enforce_secure_delete_on_zero_free_page_plaintext(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from src.application.bot import host_store as host_store_mod
+    from src.application.bot.control import audit as audit_mod
+    from src.infrastructure import private_storage
+
+    # Control proof: under SQLite PRAGMA secure_delete = OFF, overwriting a >4KB overflow
+    # payload leaves plaintext bytes behind in the raw database file (guards against false-pass).
+    control_marker = "CONTROL_FREE_PAGE_SECRET_MARKER_1539"
+    control_db = tmp_path / "control_off.sqlite3"
+    control_conn = sqlite3.connect(str(control_db))
+    try:
+        control_conn.execute("PRAGMA secure_delete = OFF")
+        control_conn.execute("CREATE TABLE t (id TEXT PRIMARY KEY, payload TEXT NOT NULL)")
+        control_conn.execute(
+            "INSERT INTO t (id, payload) VALUES (?, ?)",
+            ("row1", json.dumps({"text": f"{control_marker}:{'A' * 6000}"})),
+        )
+        control_conn.execute("INSERT INTO t (id, payload) VALUES (?, ?)", ("row2", "keep-page-live"))
+        control_conn.commit()
+        control_conn.execute("UPDATE t SET payload = '{}' WHERE id = 'row1'")
+        control_conn.commit()
+    finally:
+        control_conn.close()
+    assert control_marker.encode("utf-8") in control_db.read_bytes()
+
+    # Simulate an environment whose SQLite default is PRAGMA secure_delete = 0 (OFF).
+    real_connect = private_storage.connect_private_sqlite
+
+    def _connect_default_off(path: str | Path, **kwargs: Any) -> sqlite3.Connection:
+        conn = real_connect(path, **kwargs)
+        conn.execute("PRAGMA secure_delete = OFF")
+        return conn
+
+    monkeypatch.setattr(host_store_mod, "connect_private_sqlite", _connect_default_off)
+    monkeypatch.setattr(audit_mod, "connect_private_sqlite", _connect_default_off)
+
+    audit_db = tmp_path / "bot_audit_secure_delete.sqlite3"
+    store = host_store_mod.BotHostStore(audit_db)
+    with store._connect() as host_conn:
+        assert host_conn.execute("PRAGMA secure_delete").fetchone()[0] == 1
+    with audit_mod.connect_inbound_sqlite(audit_db) as inbound_conn:
+        assert inbound_conn.execute("PRAGMA secure_delete").fetchone()[0] == 1
+
+    marker_delivered = "DELIVERED_SECRET_REPLY_MARKER_1539"
+    marker_expired = "EXPIRED_SECRET_REPLY_MARKER_1539"
+    store.enqueue_reply(
+        delivery_key="feishu:cmd_delivered_1539",
+        channel="feishu",
+        payload={"text": f"{marker_delivered}:{'B' * 6000}"},
+        reply_route="analysis",
+    )
+    store.enqueue_reply(
+        delivery_key="feishu:cmd_expired_1539",
+        channel="feishu",
+        payload={"text": f"{marker_expired}:{'C' * 6000}"},
+        reply_route="analysis",
+    )
+
+    claimed = store.claim_reply(delivery_key="feishu:cmd_delivered_1539", channel="feishu")
+    assert claimed is not None
+    assert store.mark_reply_delivered(
+        "feishu:cmd_delivered_1539",
+        attempt_count=int(claimed["attempt_count"]),
+        receipt={"message_id": "om_msg_1539"},
+    )
+    purged = store.purge_expired_replies(now="2099-01-01T00:00:00+00:00")
+    assert purged >= 1
+
+    db_bytes = audit_db.read_bytes()
+    assert marker_delivered.encode("utf-8") not in db_bytes
+    assert marker_expired.encode("utf-8") not in db_bytes

@@ -33,11 +33,10 @@ TEST_RULES: tuple[TestRule, ...] = (
             "config*.json",
             "configs/examples/**",
             "tests/test_config_yaml.py",
-            "tests/test_layered_config.py",
         ),
         reason="config generation or validation files changed",
         commands=(
-            "./.venv/bin/python -m pytest tests/test_config_yaml.py tests/test_layered_config.py tests/test_validate_config_notifications.py",
+            "./.venv/bin/python -m pytest tests/test_config_yaml.py tests/test_validate_config_notifications.py",
             "./om config validate --source yaml --market us --config-yaml configs/examples/config.yaml.example",
             "./om config validate --source yaml --market hk --config-yaml configs/examples/config.yaml.example",
             "./om config build --source yaml --market us --config-yaml configs/examples/config.yaml.example --dry-run",

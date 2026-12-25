@@ -24,14 +24,18 @@ def permanent_failure_allows_fallback(exc: FeishuPermanentError, *, too_large_co
     ``too_large_code`` is the ``local_error_code`` the calling operation raises when
     its payload exceeded the request budget (``FEISHU_REPLY_TOO_LARGE`` for replies,
     ``FEISHU_SEND_TOO_LARGE`` for sends); any other permanent failure counts only
-    when it carries an explicit API code or a 4xx HTTP status.
+    when it carries an explicit API code or a non-408 4xx HTTP status (excluding
+    booleans and HTTP 408 Request Timeout, whose delivery outcome is unknown).
     """
     response = exc.response if isinstance(exc.response, dict) else {}
     if str(response.get("local_error_code") or "") == too_large_code:
         return True
     http_status = response.get("http_status")
     return exc.code is not None or (
-        isinstance(http_status, int) and 400 <= http_status <= 499
+        isinstance(http_status, int)
+        and not isinstance(http_status, bool)
+        and 400 <= http_status <= 499
+        and http_status != 408
     )
 
 

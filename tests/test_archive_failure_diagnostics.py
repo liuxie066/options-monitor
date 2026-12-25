@@ -116,6 +116,10 @@ def test_actual_worker_reports_distinct_pre_copy_blockers(tmp_path, case, stage,
     assert result['error_stage'] == stage and result['error_code'] == code
     if case == 'missing': assert result['source_exit_code'] != 0
     else: assert 'source_exit_code' not in result
+    if case == 'host':
+        import socket
+        assert result['expected_host'] == 'deliberately-wrong-host'
+        assert result['actual_host'] == socket.gethostname()
     assert not target.exists() and not Path(result['staging']).exists()
     assert result['source_deleted'] is False
     assert {str(p.relative_to(source)):p.read_bytes() for p in source.rglob('*') if p.is_file()} == before
@@ -193,3 +197,106 @@ def test_worker_never_claims_known_stop_when_cleanup_is_unknown(tmp_path, monkey
         assert result['error_code'] == 'source_changed' and result['source_exit_code'] == 1
         assert result['source_cleanup'] == 'unknown'
     else: assert result['error_code'] == 'process_cleanup_unknown'
+
+
+def test_bounded_pull_ignores_getfqdn_jitter_in_parent_and_subprocesses(tmp_path, monkeypatch):
+    import os
+    import socket
+    from tests.test_archive_bounded import limits_file
+
+    source = tmp_path / 'source'
+    run = source / 'output_runs/old/state'
+    run.mkdir(parents=True)
+    (run / 'last_run.json').write_text('{"ran_scan":false}')
+    os.utime(run.parent, (1, 1))
+    for i in range(200):
+        (source / 'output_runs' / f'new-{i}').mkdir()
+
+    # Disable socket.getfqdn in both parent process and all spawned Python subprocesses.
+    site_dir = tmp_path / 'site_override'
+    site_dir.mkdir()
+    (site_dir / 'sitecustomize.py').write_text(
+        "import socket\n"
+        "def _forbid_getfqdn(*args, **kwargs):\n"
+        "    raise AssertionError('getfqdn must not be called')\n"
+        "socket.getfqdn = _forbid_getfqdn\n",
+        encoding='utf-8',
+    )
+    existing_pythonpath = os.environ.get('PYTHONPATH', '')
+    monkeypatch.setenv(
+        'PYTHONPATH',
+        f"{site_dir}{os.pathsep}{existing_pythonpath}" if existing_pythonpath else str(site_dir),
+    )
+    monkeypatch.setattr(
+        socket, 'getfqdn', lambda *_args, **_kwargs: (_ for _ in ()).throw(AssertionError('getfqdn must not be called'))
+    )
+
+    target = tmp_path / 'batch'
+    result = owner.bounded_pull(
+        repo_root=Path.cwd(),
+        archive_root=target,
+        source_root=source,
+        run_ids=['old'],
+        include_logs=False,
+        write=True,
+        limits_file=limits_file(tmp_path),
+        include_fixed_shared=False,
+    )
+    assert result['ok'] is True, result
+    receipt = json.loads((target / 'bounded-receipt.json').read_bytes())
+    assert receipt['source_identity']['host'] == socket.gethostname()
+
+
+@pytest.mark.parametrize(
+    'raw_expected,raw_actual,want_expected,want_actual',
+    [
+        ('"' * 300, '\\' * 300, '<invalid>', '<invalid>'),
+        ('中' * 300, 'PRIVATE /home/secret\nbody', '<invalid>', '<invalid>'),
+        ('a' * 300, 'b' * 300, 'a' * 250 + '...', 'b' * 250 + '...'),
+        (None, {'bad': 1}, '<invalid>', '<invalid>'),
+    ],
+)
+def test_host_mismatch_sanitizes_malformed_hosts_within_1024_byte_budget(
+    tmp_path, monkeypatch, raw_expected, raw_actual, want_expected, want_actual
+):
+    def fail(request):
+        raise owner._ArchiveFailure(
+            'source_host_mismatch',
+            stage='source_identity',
+            expected_host=owner._diagnostic_host(raw_expected),
+            actual_host=owner._diagnostic_host(raw_actual),
+        )
+
+    monkeypatch.setattr(owner, '_execute', fail)
+    request = {
+        'target': str(tmp_path / 'batch'),
+        'staging': 'x' * 900,
+        'result': str(tmp_path / 'receipt'),
+    }
+    owner._worker(request)
+    raw = Path(request['result']).read_bytes()
+    assert len(raw) <= 1024
+    assert b'PRIVATE' not in raw and b'/home/secret' not in raw
+    value = json.loads(raw)
+    assert value['error_stage'] == 'source_identity'
+    assert value['error_code'] == 'source_host_mismatch'
+    assert value['expected_host'] == want_expected
+    assert value['actual_host'] == want_actual
+    assert all(32 <= ord(ch) < 127 for ch in value['expected_host'] + value['actual_host'])
+
+
+@pytest.mark.parametrize('raw_host_json', [
+    '{"runtime_root":"/synthetic","files":[],"directories":[],"run_metadata":[],"pointer":null}',
+    '{"host":123,"runtime_root":"/synthetic","files":[],"directories":[],"run_metadata":[],"pointer":null}',
+    '{"host":"","runtime_root":"/synthetic","files":[],"directories":[],"run_metadata":[],"pointer":null}',
+])
+def test_snapshot_rejects_missing_or_non_string_host(tmp_path, monkeypatch, raw_host_json):
+    import time
+
+    command = [sys.executable, '-c', 'import sys;sys.stdout.write(sys.argv[1])', raw_host_json]
+    monkeypatch.setattr(owner, '_source_command', lambda *args: command)
+    limits = dict(max_bytes=1000, max_entries=10, max_file_bytes=1000, _evidence_remaining=4096, grace_seconds=0.1)
+    with pytest.raises(owner._ArchiveFailure) as caught:
+        owner._snapshot({'kind': 'local', 'runtime_root': '/synthetic'}, [], limits, time.monotonic() + 3, tmp_path)
+    assert caught.value.code == 'source_protocol_invalid'
+    assert caught.value.stage == 'source_snapshot'

@@ -1025,6 +1025,9 @@ def main(argv: list[str] | None = None) -> int:
             val = getattr(args, key, None)
             if val is not None:
                 payload[key] = val
+        runtime_root = _runtime_root_arg(args)
+        if runtime_root is not None:
+            payload["runtime_root"] = runtime_root
         if getattr(args, "prepare_confirmation", False):
             payload["prepare_confirmation"] = True
         try:

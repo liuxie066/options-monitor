@@ -696,3 +696,55 @@ def test_apply_batch_trade_attribution_rejects_mismatched_ledger_identity_inside
     assert in_tx_snapshot_reads == 0
     assert _repo_state(repo) == before
     assert _statuses(repo)[env["conflict_id"]]["resolved"] is False
+
+
+@pytest.mark.parametrize("runtime_root_before_cmd", [False, True])
+def test_option_positions_attribution_direct_call_forwards_runtime_root(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    runtime_root_before_cmd: bool,
+) -> None:
+    from src.application.agent_tools.positions import TRADE_ATTRIBUTION_READ_TOOL
+    from src.interfaces.cli import option_positions as option_positions_cli
+
+    env = _seed_three_member_conflict_instance(tmp_path, monkeypatch)
+    inst, cfg_path = env["inst"], env["cfg_path"]
+    conflict_id = env["conflict_id"]
+    batch_payload = env["batch_payload"]
+    monkeypatch.delenv("OM_RUNTIME_ROOT", raising=False)
+
+    if runtime_root_before_cmd:
+        argv = [
+            "--runtime-root", str(inst),
+            "attribution",
+            "--account", "lx", "--config-path", str(cfg_path),
+            "--prepare-confirmation", "--json",
+        ]
+    else:
+        argv = [
+            "attribution",
+            "--runtime-root", str(inst),
+            "--account", "lx", "--config-path", str(cfg_path),
+            "--prepare-confirmation", "--json",
+        ]
+
+    rc = option_positions_cli.main(argv)
+    assert rc == 0
+    envelope = json.loads(capsys.readouterr().out)
+    assert envelope["ok"] is True
+    assert envelope["tool_name"] == "option-positions.attribution"
+    assert envelope["data"]["unresolved_conflicts"] == [{
+        "conflict_event_id": conflict_id,
+        "execution_keys": sorted(m["execution_key"] for m in batch_payload["members"]),
+        "invalid_resolution_event_ids": [],
+    }]
+
+    # External agent-tool schema remains closed to runtime_root injection.
+    with pytest.raises(AgentToolError) as err_info:
+        TRADE_ATTRIBUTION_READ_TOOL.call({
+            "account": "lx",
+            "config_path": str(cfg_path),
+            "runtime_root": str(inst),
+        })
+    assert err_info.value.code == "INPUT_ERROR"

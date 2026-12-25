@@ -230,9 +230,10 @@ def test_release_test_plan_maps_config_validator_changes_to_config_gate() -> Non
 
     assert {rule["name"] for rule in plan["matched_rules"]} >= {"config", "dependency_graph"}
     assert (
-        "./.venv/bin/python -m pytest tests/test_config_yaml.py tests/test_layered_config.py "
+        "./.venv/bin/python -m pytest tests/test_config_yaml.py "
         "tests/test_validate_config_notifications.py"
     ) in plan["commands"]
+    assert not any("test_layered_config.py" in command for command in plan["commands"])
 
 
 def test_release_test_plan_full_mode_always_adds_full_pytest() -> None:
@@ -1013,3 +1014,58 @@ def test_git_discovery_regression_absent_base_is_failure(tmp_path: Path) -> None
         assert isinstance(plan, dict) and plan.get("ok") is False, (
             "An incomplete discovery must not emit a successful JSON plan: " + summary
         )
+
+
+def test_release_test_plan_all_test_targets_exist_parse_and_config_collects(tmp_path: Path) -> None:
+    import ast
+    import sys
+    from src.application.release_test_plan import TEST_RULES
+
+    root = Path(__file__).resolve().parents[1]
+    deduped_files: set[Path] = set()
+    config_targets: list[str] = []
+
+    for rule in TEST_RULES:
+        for pattern in rule.patterns:
+            assert pattern != "tests/test_layered_config.py"
+            if pattern.startswith("tests/"):
+                matched = sorted(path for path in root.glob(pattern) if path.is_file() and path.suffix == ".py")
+                assert matched, f"rule {rule.name!r} pattern matched no test files: {pattern}"
+                deduped_files.update(matched)
+        for command in rule.commands:
+            assert "test_layered_config.py" not in command
+            if " -m pytest " not in command:
+                continue
+            for token in command.split(" -m pytest ", 1)[1].split():
+                if not token.startswith("tests/"):
+                    continue
+                matched = sorted(path for path in root.glob(token) if path.is_file() and path.suffix == ".py")
+                assert matched, f"rule {rule.name!r} command target matched no test files: {token}"
+                deduped_files.update(matched)
+                if rule.name == "config":
+                    config_targets.append(token)
+
+    assert deduped_files
+    for test_file in sorted(deduped_files):
+        ast.parse(test_file.read_text(encoding="utf-8"), filename=str(test_file))
+
+    assert config_targets
+    env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1"}
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "pytest",
+            "--collect-only",
+            "-q",
+            "-o",
+            f"cache_dir={tmp_path / 'pytest_cache'}",
+            *config_targets,
+        ],
+        cwd=str(root),
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert proc.returncode == 0, proc.stdout + "\n" + proc.stderr

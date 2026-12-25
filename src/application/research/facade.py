@@ -41,24 +41,30 @@ def _run_research_collect(
     *,
     repo_base_fn: Callable[[], Path],
 ) -> tuple[dict[str, Any], list[str], dict[str, Any]]:
-    from src.application.account_config import accounts_from_config, list_account_config_views, normalize_accounts
+    from src.application.account_config import (
+        accounts_from_config,
+        list_account_config_views,
+        normalize_accounts,
+        resolve_account_broker_binding_sets,
+    )
     from src.application.agent_tool_config import load_runtime_config, write_tools_enabled
     from src.application.agent_tools.healthcheck_impl import run_healthcheck_tool
     from src.application.agent_tools.runtime_helpers import (
-        healthcheck_symbols_for_futu,
         mask_account_id,
         read_json_object_or_empty as _read_json_object_or_empty,
         resolve_data_config_ref,
-        resolve_public_data_config_path,
         run_futu_doctor,
         validate_runtime_config,
     )
     from src.application.agent_tools.runtime_status_impl import private_runtime_status_tool
-    from src.application.config_sections import resolve_watchlist_config
-    from src.application.config_validator import validate_config
     from src.application.futu_portfolio_context import infer_futu_portfolio_settings
+    from src.application.futu_quote_routing import resolve_futu_quote_route
     from src.application.ledger.api import open_position_ledger
     from src.application.research.service import research_tool
+    from src.application.runtime_config_paths import (
+        resolve_public_data_config_path as _resolve_public_data_config_path,
+    )
+    from src.infrastructure.futu_gateway import build_ready_futu_broker_gateway
 
     def _runtime_status_tool(payload: dict[str, Any]) -> tuple[dict[str, Any], list[str], dict[str, Any]]:
         return private_runtime_status_tool(
@@ -76,16 +82,11 @@ def _run_research_collect(
         return run_healthcheck_tool(
             payload,
             load_runtime_config=load_runtime_config,
-            validate_runtime_config=lambda cfg, allow_empty_symbols=False: validate_runtime_config(
-                cfg,
-                allow_empty_symbols=allow_empty_symbols,
-                resolve_watchlist_config=resolve_watchlist_config,
-                validate_config=validate_config,
-            ),
+            validate_runtime_config=validate_runtime_config,
             normalize_accounts=normalize_accounts,
             accounts_from_config=accounts_from_config,
             resolve_data_config_ref=resolve_data_config_ref,
-            resolve_public_data_config_path=lambda payload, portfolio_cfg: resolve_public_data_config_path(
+            resolve_public_data_config_path=lambda payload, portfolio_cfg: _resolve_public_data_config_path(
                 payload,
                 portfolio_cfg,
                 repo_base=repo_base_fn,
@@ -96,12 +97,11 @@ def _run_research_collect(
             mask_account_id=mask_account_id,
             infer_futu_portfolio_settings=infer_futu_portfolio_settings,
             load_option_positions_repo=open_position_ledger,
-            run_futu_doctor=lambda **kwargs: run_futu_doctor(**kwargs, repo_base=repo_base_fn),
-            healthcheck_symbols_for_futu=lambda cfg: healthcheck_symbols_for_futu(
-                cfg,
-                resolve_watchlist_config=resolve_watchlist_config,
-            ),
+            run_futu_doctor=run_futu_doctor,
             write_tools_enabled=write_tools_enabled,
+            resolve_account_broker_binding_sets=resolve_account_broker_binding_sets,
+            resolve_futu_quote_route=resolve_futu_quote_route,
+            build_ready_futu_broker_gateway=build_ready_futu_broker_gateway,
         )
 
     return research_tool(

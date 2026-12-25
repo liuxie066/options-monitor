@@ -709,3 +709,31 @@ def test_real_notification_renderers_preserve_content_and_visible_blank_paragrap
         spacer_paragraphs = [paragraph for paragraph in paragraphs if paragraph == [{"tag": "text", "text": "\u00a0"}]]
         assert len(spacer_paragraphs) == expected_blank_lines
         assert "title" not in content["zh_cn"]
+
+
+def test_permanent_failure_allows_fallback_excludes_http_408_and_bool() -> None:
+    for status in (408, True, False, 500, 200):
+        exc = feishu_bot.FeishuPermanentError("ambiguous or non-4xx", response={"http_status": status})
+        assert feishu_bot.permanent_failure_allows_fallback(
+            exc, too_large_code=feishu_bot.FEISHU_REPLY_TOO_LARGE
+        ) is False
+
+    for status in (400, 422, 499):
+        exc = feishu_bot.FeishuPermanentError("explicit client error", response={"http_status": status})
+        assert feishu_bot.permanent_failure_allows_fallback(
+            exc, too_large_code=feishu_bot.FEISHU_REPLY_TOO_LARGE
+        ) is True
+
+    explicit_code = feishu_bot.FeishuPermanentError(
+        "explicit api code", code=230001, response={"http_status": 408}
+    )
+    assert feishu_bot.permanent_failure_allows_fallback(
+        explicit_code, too_large_code=feishu_bot.FEISHU_REPLY_TOO_LARGE
+    ) is True
+
+    too_large = feishu_bot.FeishuPermanentError(
+        "payload too large", response={"local_error_code": feishu_bot.FEISHU_SEND_TOO_LARGE}
+    )
+    assert feishu_bot.permanent_failure_allows_fallback(
+        too_large, too_large_code=feishu_bot.FEISHU_SEND_TOO_LARGE
+    ) is True
