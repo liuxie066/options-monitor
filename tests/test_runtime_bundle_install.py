@@ -177,6 +177,7 @@ def offline(request,**kwargs):
     return Response(url,Path(routes[url]).read_bytes())
 def forbidden(*args,**kwargs): raise AssertionError('real network forbidden during bundle qualification')
 urllib.request.urlopen=offline
+urllib.request.build_opener=lambda *handlers: type('_O',(),{'open':staticmethod(offline)})()
 socket.socket.connect=socket.socket.connect_ex=forbidden
 """)
     return sandbox

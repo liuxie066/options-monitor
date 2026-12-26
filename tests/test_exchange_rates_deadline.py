@@ -18,6 +18,8 @@ def offline(monkeypatch):
         pytest.fail("unexpected real HTTP request")
 
     monkeypatch.setattr(fx.urllib_request, "urlopen", unexpected)
+    monkeypatch.setattr(fx.urllib_request, "build_opener", unexpected)
+    monkeypatch.setattr(fx, "open_checked_http_request", unexpected)
 
 
 @pytest.mark.parametrize("deadline,expected", [(None, 8.0), (40.0, 8.0), (12.5, 2.5)])

@@ -129,10 +129,13 @@ class _HttpsOnlyRedirectHandler(HTTPRedirectHandler):
     def _validate_target(self, req: Request, fp, raw_target: str) -> None:
         try:
             resolved = urljoin(req.full_url, str(raw_target or "").strip())
-            scheme = urlsplit(resolved).scheme.lower()
+            parts = urlsplit(resolved)
+            scheme = parts.scheme.lower()
+            host = parts.hostname
+            _ = parts.port
         except ValueError:
             self._reject(fp)
-        if scheme != "https":
+        if scheme != "https" or not host:
             self._reject(fp)
 
     def http_error_302(self, req, fp, code, msg, headers):

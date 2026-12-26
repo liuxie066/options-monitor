@@ -45,6 +45,8 @@ def execution(monkeypatch, tmp_path):
 
     monkeypatch.setattr(app, "load_runtime_config", unexpected)
     monkeypatch.setattr(exchange_rates.urllib_request, "urlopen", unexpected)
+    monkeypatch.setattr(exchange_rates.urllib_request, "build_opener", unexpected)
+    monkeypatch.setattr(exchange_rates, "open_checked_http_request", unexpected)
 
     def prepare(query, context, now):
         state.prepares.append(dict(query))
