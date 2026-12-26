@@ -732,6 +732,47 @@ def test_default_uv_with_server_and_glob_prefix_preserves_venv_files(tmp_path: P
     assert not forbidden.exists()
 
 
+def test_online_default_uv_install_omits_asset_dir_kwarg_for_legacy_four_arg_install_plugin(
+    tmp_path: Path,
+) -> None:
+    archive, sha, _ = _build_release_archive(
+        tmp_path / f"options-monitor-{TAG}.tar.gz",
+        extra_members=[
+            (
+                "src/application/plugin_runtime.py",
+                b"PLUGINS = {'market-opend': {'distribution': 'om-market-opend-plugin', 'module': 'om_market_opend'}}\n"
+                b"def plugin_installed(name): return False\n"
+                b"def require_plugin(name): pass\n"
+                b"def validate_plugin_import(name): pass\n",
+                0o644,
+            ),
+            (
+                "src/application/plugin_distribution.py",
+                b"from pathlib import Path\n"
+                b"def install_plugin(plugin_id, *, repo_root, confirm, python_executable):\n"
+                b"    assert plugin_id == 'market-opend' and confirm is True\n"
+                b"    Path(repo_root, 'legacy-4arg-ok.txt').write_text(\n"
+                b"        f'{Path(repo_root).resolve()}\\n{Path(python_executable)}', encoding='utf-8'\n"
+                b"    )\n",
+                0o644,
+            ),
+        ],
+    )
+    env, forbidden, _, _ = _mock_uv_env(
+        tmp_path, archive, archive_sha=sha, fake_uname_s="Linux", fake_uname_m="x86_64",
+    )
+    prefix = tmp_path / "legacy-4arg-prefix"
+    res = subprocess.run(
+        ["/bin/bash", str(INSTALL_SH), "--version", TAG, "--prefix", str(prefix), "--no-install-cli"],
+        env=env, capture_output=True, text=True, timeout=60,
+    )
+    assert res.returncode == 0, res.stdout + res.stderr
+    target = prefix / "releases" / TAG
+    recorded = (target / "legacy-4arg-ok.txt").read_text(encoding="utf-8").splitlines()
+    assert recorded == [str(target.resolve()), str(Path(sys.executable))]
+    assert not forbidden.exists()
+
+
 def test_online_asset_dir_anchors_local_archive_via_release_metadata_and_passes_local_plugin_dir(
     tmp_path: Path,
 ) -> None:
@@ -751,8 +792,9 @@ def test_online_asset_dir_anchors_local_archive_via_release_metadata_and_passes_
             (
                 "src/application/plugin_distribution.py",
                 b"from pathlib import Path\n"
-                b"def install_plugin(plugin_id, *, repo_root, confirm, python_executable, asset_dir=None):\n"
-                b"    Path(repo_root, 'seen-asset-dir.txt').write_text(str(asset_dir or ''), encoding='utf-8')\n",
+                b"def install_plugin(plugin_id, *, repo_root, confirm, python_executable, **kwargs):\n"
+                b"    assert 'asset_dir' in kwargs and isinstance(kwargs['asset_dir'], Path)\n"
+                b"    Path(repo_root, 'seen-asset-dir.txt').write_text(str(kwargs['asset_dir']), encoding='utf-8')\n",
                 0o644,
             ),
         ],
