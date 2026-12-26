@@ -384,7 +384,8 @@ def normalize_execution_input(
     currency = currency.upper() if currency else None
     if currency and instrument["currency"] and currency != instrument["currency"]:
         errors.append("invalid:currency:instrument_mismatch")
-    evidence_refs = payload.get("evidence_refs") or []
+    raw_evidence_refs = payload.get("evidence_refs")
+    evidence_refs = [] if raw_evidence_refs is None else raw_evidence_refs
     if not isinstance(evidence_refs, list) or any(
         not isinstance(ref, str) or not ref.strip() for ref in evidence_refs
     ):
@@ -678,7 +679,7 @@ def _futu_execution_input(src: dict[str, Any]) -> dict[str, Any]:
         "occurred_at_utc": time_input["occurred_at_utc"],
         "source_time": time_input["source_time"],
         "source_timezone": time_input["source_timezone"],
-        "evidence_refs": src.get("evidence_refs") or [],
+        "evidence_refs": src.get("evidence_refs"),
     }, source_payload=src)
     execution["errors"].extend(error for error in time_input["errors"] if error not in execution["errors"])
     execution["errors"].extend(_source_economic_alias_errors(src))

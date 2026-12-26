@@ -13,6 +13,7 @@ from src.application.trades.inbox import (
     read_trade_payload,
     read_trade_source_evidence,
     trade_inbox_summary,
+    trade_payload_evidence_ref,
 )
 from src.application.trades.normalizer import normalize_trade_deal
 
@@ -183,3 +184,68 @@ def test_historical_file_close_never_creates_or_changes_live_notification_intent
     assert repo.list_trade_lifecycle_notifications() == before
     assert callbacks == []
     assert len(repo.list_trade_events()) == 2
+
+
+@pytest.mark.parametrize("bad_refs", ["", {}, 0, False])
+@pytest.mark.parametrize("shape", ["standard", "futu", "nested"])
+def test_auto_intake_rejects_falsy_non_list_evidence_refs_without_losing_inbox_evidence(tmp_path, bad_refs, shape):
+    repo = SQLiteOptionPositionsRepository(tmp_path / "ledger.sqlite3")
+    core = _core(tmp_path, repo)
+    if shape == "standard":
+        payload = {**_execution("bad-refs-std"), "evidence_refs": deepcopy(bad_refs)}
+    elif shape == "futu":
+        payload = {
+            "acc_id": "123",
+            "broker_account_id": "futu:REAL:123",
+            "environment": "REAL",
+            "status": "OK",
+            "external_id_namespace": "futu.deal",
+            "external_order_namespace": "futu.order",
+            "deal_id": "bad-refs-futu",
+            "order_id": "order-bad-refs-futu",
+            "code": "US.NVDA260918P00100000",
+            "qty": "1",
+            "price": "2.50",
+            "multiplier": "100",
+            "trd_side": "SELL_SHORT",
+            "create_time": "2026-09-07 10:30:00",
+            "evidence_refs": deepcopy(bad_refs),
+        }
+    else:
+        payload = {
+            "execution_input": {**_execution("bad-refs-nested"), "evidence_refs": deepcopy(bad_refs)},
+            "status": "OK",
+        }
+
+    result = core(payload, source="push", apply_changes=True, allow_external_lookup=False)
+    assert result["status"] == "unresolved"
+    assert result["reason"] == "execution_admission_failed"
+    assert repo.list_trade_events() == []
+    assert "invalid:evidence_refs" in result["diagnostics"]["errors"]
+    stored = read_trade_payload(tmp_path / "ledger.sqlite3.trade_intake_inbox.sqlite3", inbox_id=result["inbox_id"])
+    assert stored is not None
+    assert stored["result_status"] == "unresolved"
+    assert stored["result_reason"] == "execution_admission_failed"
+    assert "invalid:evidence_refs" in stored["result"]["diagnostics"]["errors"]
+    evidence = read_trade_source_evidence(
+        tmp_path / "ledger.sqlite3.trade_intake_inbox.sqlite3",
+        evidence_ref=trade_payload_evidence_ref(result["inbox_id"]),
+        read_only=True,
+    )
+    assert len(evidence) == 1
+    raw_stored = evidence[0]["raw_payload"]
+    observed_refs = raw_stored["execution_input"]["evidence_refs"] if shape == "nested" else raw_stored["evidence_refs"]
+    assert observed_refs == bad_refs
+    assert type(observed_refs) is type(bad_refs)
+
+
+def test_auto_intake_attaches_inbox_evidence_ref_when_evidence_refs_is_none(tmp_path):
+    repo = SQLiteOptionPositionsRepository(tmp_path / "ledger.sqlite3")
+    core = _core(tmp_path, repo)
+    payload = {**_execution("none-refs"), "evidence_refs": None}
+    result = core(payload, source="push", apply_changes=True, allow_external_lookup=False)
+    assert result["status"] == "applied"
+    events = repo.list_trade_events()
+    assert len(events) == 1
+    refs = events[0]["raw_payload"]["execution_input"]["evidence_refs"]
+    assert refs == [trade_payload_evidence_ref(result["inbox_id"])]

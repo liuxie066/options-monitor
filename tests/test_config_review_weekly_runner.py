@@ -88,10 +88,20 @@ def test_weekly_entry_persists_real_report_and_never_reuses_old_files(tmp_path, 
     report = json.loads(reports[0].read_text())
     assert "conclusion" not in report
     assert report["strike_rejections"]["count"] is None
-    text = reports[0].read_text()
     assert not reports[0].with_name("detail.md").exists()
-    assert "999999" not in text
-    assert ("115" in text) == (failure is None)
+    us_market = next(item for item in report["markets"] if item["market"] == "US")
+    nvda = next(item for item in us_market["symbols"] if item["symbol"] == "NVDA")
+    if failure is None:
+        assert nvda["price"]["value"] == 115
+        assert Path(nvda["price"]["source_path"]).resolve() == Path(prefetch["prices"]["path"]).resolve()
+        assert Path(nvda["price"]["source_path"]).resolve() != old.resolve()
+        assert report["summary"]["price_available"] == 1
+        assert report["summary"]["price_missing"] == 0
+    else:
+        assert nvda["price"] is None
+        assert report["summary"]["price_available"] == 0
+        assert report["summary"]["price_missing"] == 1
+        assert all(sym["price"] is None for market in report["markets"] for sym in market["symbols"])
     run_receipt = json.loads(reports[0].with_name("run.json").read_text())
     assert run_receipt["delivery"]["status"] == "skipped"
     assert str(old) not in prefetch["report"]["command"]
