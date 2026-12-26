@@ -352,13 +352,14 @@ else:
 if not already_installed:
     if offline_mode:
         raise SystemExit("install.sh: offline installation requires market-opend to be staged before publication")
-    install_plugin(
-        "market-opend",
-        repo_root=Path.cwd(),
-        confirm=True,
-        python_executable=Path(sys.executable),
-        asset_dir=asset_dir,
-    )
+    install_kwargs = {
+        "repo_root": Path.cwd(),
+        "confirm": True,
+        "python_executable": Path(sys.executable),
+    }
+    if asset_dir is not None:
+        install_kwargs["asset_dir"] = asset_dir
+    install_plugin("market-opend", **install_kwargs)
 pr.require_plugin("market-opend")
 pr.validate_plugin_import("market-opend")
 for selected, plugin in ((sys.argv[1], "broker-futu"), (sys.argv[2], "broker-longbridge")):
