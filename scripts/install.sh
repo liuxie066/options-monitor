@@ -318,6 +318,48 @@ install_optional_requirements() {
   )
 }
 
+check_default_market_asset_dir_support() {
+  release_dir="$1"
+  [ "$OFFLINE_INSTALL" -eq 0 ] || return 0
+  [ -n "$ASSET_DIR" ] && [ -f "$ASSET_DIR/om-plugins.json" ] || return 0
+  [ -f "$release_dir/src/application/plugin_runtime.py" ] || return 0
+  if [ -f "$release_dir/om.runtime.json" ]; then
+    market_python="$release_dir/runtime/python/bin/python3"
+  else
+    market_python="$release_dir/.venv/bin/python"
+  fi
+  (cd "$release_dir" && PYTHONDONTWRITEBYTECODE=1 "$market_python" -c '
+import importlib.metadata as m
+import inspect
+import sys
+from src.application import plugin_runtime as pr
+if "market-opend" not in pr.PLUGINS:
+    sys.exit(0)
+if hasattr(pr, "plugin_installed"):
+    already_installed = pr.plugin_installed("market-opend")
+else:
+    try:
+        m.distribution(pr.PLUGINS["market-opend"]["distribution"])
+        already_installed = True
+    except m.PackageNotFoundError:
+        already_installed = False
+if already_installed:
+    sys.exit(0)
+from src.application.plugin_distribution import install_plugin
+sig = inspect.signature(install_plugin)
+accepts_asset_dir = (
+    "asset_dir" in sig.parameters
+    or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+)
+if not accepts_asset_dir:
+    raise SystemExit(
+        f"install.sh: release {sys.argv[1]} does not support local plugin assets (--asset-dir with om-plugins.json); "
+        "remove om-plugins.json from --asset-dir to let the release download market-opend online, "
+        "or provide a full --offline asset bundle"
+    )
+' "$TAG")
+}
+
 install_default_market() {
   release_dir="$1"
   # Historical releases have no provider packages; their builtin contract stays intact.
@@ -333,6 +375,7 @@ install_default_market() {
   fi
   (cd "$release_dir" && PYTHONDONTWRITEBYTECODE=1 "$market_python" -c '
 import importlib.metadata as m
+import inspect
 from pathlib import Path
 import sys
 from src.application import plugin_runtime as pr
@@ -358,6 +401,17 @@ if not already_installed:
         "python_executable": Path(sys.executable),
     }
     if asset_dir is not None:
+        sig = inspect.signature(install_plugin)
+        accepts_asset_dir = (
+            "asset_dir" in sig.parameters
+            or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+        )
+        if not accepts_asset_dir:
+            raise SystemExit(
+                f"install.sh: release {sys.argv[5]} does not support local plugin assets (--asset-dir with om-plugins.json); "
+                "remove om-plugins.json from --asset-dir to let the release download market-opend online, "
+                "or provide a full --offline asset bundle"
+            )
         install_kwargs["asset_dir"] = asset_dir
     install_plugin("market-opend", **install_kwargs)
 pr.require_plugin("market-opend")
@@ -365,7 +419,7 @@ pr.validate_plugin_import("market-opend")
 for selected, plugin in ((sys.argv[1], "broker-futu"), (sys.argv[2], "broker-longbridge")):
     if selected == "1":
         pr.validate_plugin_import(plugin)
-' "$WITH_BROKER_FUTU" "$WITH_BROKER_LONGBRIDGE" "$market_asset_dir" "$OFFLINE_INSTALL")
+' "$WITH_BROKER_FUTU" "$WITH_BROKER_LONGBRIDGE" "$market_asset_dir" "$OFFLINE_INSTALL" "$TAG")
 }
 
 
@@ -1108,7 +1162,7 @@ while [ "$#" -gt 0 ]; do
       shift 2
       ;;
     --uv)
-      [ "$#" -ge 2 ] || die "--uv requires a value"
+      [ "$#" -ge 2 ] && [ -n "$2" ] || die "--uv requires a non-empty value"
       UV_BIN="$2"
       UV_EXPLICIT=1
       UV_FLAG_SET=1
@@ -1119,12 +1173,12 @@ while [ "$#" -gt 0 ]; do
       shift
       ;;
     --asset-dir)
-      [ "$#" -ge 2 ] || die "--asset-dir requires a value"
+      [ "$#" -ge 2 ] && [ -n "$2" ] || die "--asset-dir requires a non-empty value"
       ASSET_DIR="$2"
       shift 2
       ;;
     --sha256)
-      [ "$#" -ge 2 ] || die "--sha256 requires a value"
+      [ "$#" -ge 2 ] && [ -n "$2" ] || die "--sha256 requires a non-empty value"
       EXPECTED_ARCHIVE_SHA256="$2"
       shift 2
       ;;
@@ -1332,6 +1386,7 @@ else
 
   run_bot_smoke "$tmp_dir"
   guard_managed_instance
+  check_default_market_asset_dir_support "$tmp_dir"
 
   if [ "$INSTALL_CLI" -eq 1 ]; then
     stage_cli_wrapper "om" "${CURRENT_LINK}/om" "$tmp_dir/om" "$staged_om_wrapper"

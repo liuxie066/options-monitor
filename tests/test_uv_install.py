@@ -884,3 +884,149 @@ def test_uv_bootstrap_happy_path_verifies_sha256_and_installs_private_uv_binary(
                for line in requests.read_text(encoding="utf-8").splitlines())
     assert any("venv" in line for line in uv_log.read_text(encoding="utf-8").splitlines())
     assert not forbidden.exists()
+
+
+def test_legacy_four_arg_install_plugin_with_local_plugin_manifest_fails_before_moving_target_dir(
+    tmp_path: Path,
+) -> None:
+    asset_dir = tmp_path / "legacy-assets"
+    asset_dir.mkdir()
+    archive, sha, _ = _build_release_archive(
+        asset_dir / f"options-monitor-{TAG}.tar.gz",
+        extra_members=[
+            (
+                "src/application/plugin_runtime.py",
+                b"PLUGINS = {'market-opend': {'distribution': 'om-market-opend-plugin', 'module': 'om_market_opend'}}\n"
+                b"def plugin_installed(name): return False\n"
+                b"def require_plugin(name): pass\n"
+                b"def validate_plugin_import(name): pass\n",
+                0o644,
+            ),
+            (
+                "src/application/plugin_distribution.py",
+                b"def install_plugin(plugin_id, *, repo_root, confirm, python_executable):\n"
+                b"    raise AssertionError('must fail before invoking incompatible 4-arg install_plugin')\n",
+                0o644,
+            ),
+        ],
+    )
+    (asset_dir / f"options-monitor-{TAG}.tar.gz.sha256").write_text(
+        f"{sha}  options-monitor-{TAG}.tar.gz\n", encoding="utf-8"
+    )
+    (asset_dir / "om-plugins.json").write_text('{"schema_version": 1}\n', encoding="utf-8")
+
+    env, forbidden, requests, _ = _mock_uv_env(
+        tmp_path, archive, archive_sha=sha, missing_archive=True, fake_uname_s="Linux", fake_uname_m="x86_64",
+    )
+    prefix = tmp_path / "legacy-manifest-prefix"
+    previous = prefix / "releases" / "v4.6.117"
+    previous.mkdir(parents=True)
+    (prefix / "current").symlink_to(previous)
+    bin_dir = tmp_path / "legacy-bin"
+    bin_dir.mkdir()
+    wrapper = bin_dir / "om"
+    wrapper.write_text("# options-monitor managed wrapper\nold-wrapper\n", encoding="utf-8")
+    wrapper.chmod(0o755)
+
+    res = subprocess.run(
+        [
+            "/bin/bash", str(INSTALL_SH),
+            "--version", TAG,
+            "--asset-dir", str(asset_dir),
+            "--prefix", str(prefix),
+            "--bin-dir", str(bin_dir),
+        ],
+        env=env, capture_output=True, text=True, timeout=60,
+    )
+    assert res.returncode != 0
+    assert "does not support local plugin assets" in res.stderr
+    assert not (prefix / "releases" / TAG).exists()
+    assert (prefix / "current").resolve() == previous.resolve()
+    assert wrapper.read_text(encoding="utf-8") == "# options-monitor managed wrapper\nold-wrapper\n"
+    assert not requests.exists() or requests.read_text(encoding="utf-8").strip() == ""
+    assert not forbidden.exists()
+
+
+def test_legacy_four_arg_install_plugin_with_local_plugin_manifest_succeeds_when_market_already_installed(
+    tmp_path: Path,
+) -> None:
+    asset_dir = tmp_path / "legacy-already-installed-assets"
+    asset_dir.mkdir()
+    archive, sha, _ = _build_release_archive(
+        asset_dir / f"options-monitor-{TAG}.tar.gz",
+        extra_members=[
+            (
+                "src/application/plugin_runtime.py",
+                b"PLUGINS = {'market-opend': {'distribution': 'om-market-opend-plugin', 'module': 'om_market_opend'}}\n"
+                b"def plugin_installed(name): return True\n"
+                b"def require_plugin(name): pass\n"
+                b"def validate_plugin_import(name): pass\n",
+                0o644,
+            ),
+            (
+                "src/application/plugin_distribution.py",
+                b"def install_plugin(plugin_id, *, repo_root, confirm, python_executable):\n"
+                b"    raise AssertionError('must not invoke install_plugin when already installed')\n",
+                0o644,
+            ),
+        ],
+    )
+    (asset_dir / f"options-monitor-{TAG}.tar.gz.sha256").write_text(
+        f"{sha}  options-monitor-{TAG}.tar.gz\n", encoding="utf-8"
+    )
+    (asset_dir / "om-plugins.json").write_text('{"schema_version": 1}\n', encoding="utf-8")
+
+    env, forbidden, _, _ = _mock_uv_env(
+        tmp_path, archive, archive_sha=sha, missing_archive=True, fake_uname_s="Linux", fake_uname_m="x86_64",
+    )
+    prefix = tmp_path / "legacy-already-installed-prefix"
+    res = subprocess.run(
+        [
+            "/bin/bash", str(INSTALL_SH),
+            "--version", TAG,
+            "--asset-dir", str(asset_dir),
+            "--prefix", str(prefix),
+            "--no-install-cli",
+        ],
+        env=env, capture_output=True, text=True, timeout=60,
+    )
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert (prefix / "current").resolve() == (prefix / "releases" / TAG).resolve()
+    assert not forbidden.exists()
+
+
+@pytest.mark.parametrize(
+    ("case_args", "expected_msg"),
+    [
+        (["--asset-dir", ""], "--asset-dir requires a non-empty value"),
+        (["--asset-dir", "{asset_dir}", "--sha256", ""], "--sha256 requires a non-empty value"),
+        (["--source", "--asset-dir", ""], "--asset-dir requires a non-empty value"),
+        (["--source", "--sha256", ""], "--sha256 requires a non-empty value"),
+        (["--asset-dir", "{asset_dir}", "--asset-dir", ""], "--asset-dir requires a non-empty value"),
+        (["--uv", ""], "--uv requires a non-empty value"),
+    ],
+)
+def test_explicit_empty_local_asset_and_uv_values_fail_closed_before_network_or_staging(
+    tmp_path: Path, case_args: list[str], expected_msg: str
+) -> None:
+    asset_dir = tmp_path / "valid-assets"
+    asset_dir.mkdir()
+    archive, sha, _ = _build_release_archive(asset_dir / f"options-monitor-{TAG}.tar.gz")
+    (asset_dir / f"options-monitor-{TAG}.tar.gz.sha256").write_text(
+        f"{sha}  options-monitor-{TAG}.tar.gz\n", encoding="utf-8"
+    )
+    env, forbidden, requests, uv_log = _mock_uv_env(
+        tmp_path, archive, archive_sha=sha, fake_uname_s="Linux", fake_uname_m="x86_64",
+    )
+    prefix = tmp_path / "empty-opt-prefix"
+    resolved_args = [arg.format(asset_dir=str(asset_dir)) for arg in case_args]
+    res = subprocess.run(
+        ["/bin/bash", str(INSTALL_SH), "--version", TAG, "--prefix", str(prefix), "--no-install-cli", *resolved_args],
+        env=env, capture_output=True, text=True, timeout=60,
+    )
+    assert res.returncode != 0
+    assert expected_msg in res.stderr
+    assert not prefix.exists()
+    assert not requests.exists() or requests.read_text(encoding="utf-8").strip() == ""
+    assert not uv_log.exists() or uv_log.read_text(encoding="utf-8").strip() == ""
+    assert not forbidden.exists()
