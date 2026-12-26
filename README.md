@@ -43,9 +43,9 @@ OM 面向自己做交易决策的期权投资者，支持富途账户及长桥�
 
 #### 选择安装方式
 
-完整运行包自带私有 Python 和依赖，用户不需要预装 Python、Git 或 Homebrew。它要求目标已发布版本有本机平台的合格资产。v4.6.9 已提供 Apple Silicon Mac（`macos-arm64`）运行包；Intel Mac 和 Linux 请显式选择源码安装，不能从源码或 mock 测试推断运行包资格。安装方式和验收状态以[安装指南](docs/INSTALL.md#运行包资格与源码安装)为准。
+默认安装通过 `uv` 与锁定 Python 3.12 直接消费通用 Release 源码归档与官方插件 wheel，支持 Apple Silicon Mac（`macos-arm64`）、Intel Mac（`macos-x86_64`）与 Linux（`linux-x86_64`），无需预装系统 Python、Git 或 Homebrew。安装细节、离线 `--asset-dir` / `--offline` 与受管服务边界以[安装指南](docs/INSTALL.md#默认安装uv与源码安装)为准。
 
-尚无合格运行包时，可以显式选择源码安装，另行准备 **Python 3.12+ 和 Git**。Homebrew 只是 Mac 上准备源码依赖的一种可选方式，不是 OM 的必装组件；安装器不会自动从运行包退回源码安装。
+需要部署受管长期服务（使用 `om update apply` 自动升级）或开发安装时，可显式选择源码安装（`--source`），另行准备 **Python 3.12+ 和 Git**。Homebrew 只是 Mac 上准备源码依赖或手动安装 `uv` 的可选方式，不是 OM 的必装组件；默认安装失败不会自动退回源码安装。
 
 不熟悉终端时，可以按 `⌘ Space`，输入“终端”并打开。下文代码块中的命令在终端运行，不需要输入代码块的边框。
 
@@ -68,13 +68,13 @@ OpenD 是 OM 连接富途行情和账户数据所需的网关程序。先从[富
 
 ### 2. 安装 OM
 
-目标版本已发布本机平台的合格运行包后，运行：
+在终端运行：
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/liuxie066/options-monitor/main/scripts/install.sh | bash
 ```
 
-安装器默认下载最新稳定 Release 的对应运行包，校验摘要并自检；资产缺失或平台不匹配时明确失败，不安装 `main` 的未发布代码。没有合格资产时，请按[显式源码安装](docs/INSTALL.md#运行包资格与源码安装)执行。安装不会创建账户配置、保存密钥、连接券商、安装服务或启动定时扫描。
+安装器默认解析最新稳定 GitHub Release，校验通用源码归档的 SHA-256 摘要，使用 `uv` + 锁定 Python 3.12 创建隔离虚拟环境并安装基础依赖与默认行情插件；不安装 `main` 的未发布代码。受管长期服务部署请按[显式源码安装](docs/INSTALL.md#默认安装uv与源码安装)执行。安装不会创建账户配置、保存密钥、连接券商、安装服务或启动定时扫描。
 
 以下命令使用安装器创建的完整路径，不需要先配置 `PATH`。需要指定版本或安装目录时，见[安装指南](docs/INSTALL.md)。
 

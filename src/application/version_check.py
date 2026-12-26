@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import json
 import subprocess
 from typing import Any
 
@@ -253,11 +254,31 @@ def check_version_update(
 
     run_cmd = run_cmd or subprocess.run
     bundled = any(p.exists() or p.is_symlink() for p in (base / "om.runtime.json", base / "runtime"))
+    install_marker = base / "om.install.json"
+    uv_release_installed = install_marker.exists() or install_marker.is_symlink()
     try:
         if bundled:
             from src.application.runtime_bundle import load_manifest, resolve_release
             manifest = load_manifest(base, allow_legacy_bundle=True)
             release = (release_resolver or resolve_release)("latest", repository=manifest["repository"])
+            tag = release["tag_name"]
+            if (not tag.startswith("v") or not VERSION_RE.fullmatch(tag[1:])
+                    or release.get("draft") is not False or release.get("prerelease") is not False):
+                raise ValueError("expected a published stable release")
+            tags = [(tag[1:], tag)]
+        elif uv_release_installed:
+            from src.application.runtime_bundle import REPOSITORY, resolve_release
+            if install_marker.is_symlink() or not install_marker.is_file():
+                raise ValueError("invalid install provenance marker: om.install.json must be a regular file")
+            meta = json.loads(install_marker.read_text(encoding="utf-8"))
+            if (
+                not isinstance(meta, dict)
+                or meta.get("schema_version") != 1
+                or meta.get("installer") != "uv-release"
+                or meta.get("repository") != REPOSITORY
+            ):
+                raise ValueError("invalid install provenance metadata in om.install.json")
+            release = (release_resolver or resolve_release)("latest", repository=meta["repository"])
             tag = release["tag_name"]
             if (not tag.startswith("v") or not VERSION_RE.fullmatch(tag[1:])
                     or release.get("draft") is not False or release.get("prerelease") is not False):

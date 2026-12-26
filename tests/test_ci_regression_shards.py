@@ -145,24 +145,19 @@ def test_actual_required_gate_shell_rejects_failed_or_cancelled_dependencies(
     assert (result.returncode == 0) is success
 
 
-@pytest.mark.parametrize("has_release_bundles,success", [
-    ("false", True),
-    ("true", True),
-    ("", False),
-    ("invalid", False),
-])
-def test_actual_required_gate_shell_requires_valid_has_release_bundles_when_releasing(has_release_bundles, success):
+def test_actual_required_gate_shell_succeeds_for_release_without_retired_bundle_output():
     import yaml
 
     workflow = yaml.safe_load((CI.parent / "workflows" / "guardrails.yml").read_text())
-    command = workflow["jobs"]["guardrails"]["steps"][0]["run"]
-    result = subprocess.run(["bash", "-e", "-o", "pipefail", "-c", command], env={
+    step = workflow["jobs"]["guardrails"]["steps"][0]
+    assert "HAS_RELEASE_BUNDLES" not in step.get("env", {})
+    assert "HAS_RELEASE_BUNDLES" not in step["run"]
+    result = subprocess.run(["bash", "-e", "-o", "pipefail", "-c", step["run"]], env={
         **os.environ, "EVENT_NAME": "push", "PLAN_RESULT": "success",
         "CHECKS_RESULT": "success", "REGRESSION_RESULT": "success",
-        "REGRESSION_REQUIRED": "true", "RELEASE_TAG": "v1.2.3",
-        "HAS_RELEASE_BUNDLES": has_release_bundles,
+        "REGRESSION_REQUIRED": "true",
     }, capture_output=True, text=True, timeout=5)
-    assert (result.returncode == 0) is success
+    assert result.returncode == 0, result.stderr
 
 
 def _plugin():

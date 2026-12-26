@@ -60,7 +60,7 @@ jobs:
       - name: Validate release metadata
         run: |
           chmod +x ./om
-          ./.venv/bin/python scripts/release_check.py --tag "$RELEASE_TAG" --require-current-taxonomy --require-delta-coverage --defer-runtime-bundles --render-notes-out /tmp/release-notes.md
+          ./.venv/bin/python scripts/release_check.py --tag "$RELEASE_TAG" --require-current-taxonomy --require-delta-coverage --render-notes-out /tmp/release-notes.md
           ./.venv/bin/python .github/ci/runtime_release.py prepare-notes --notes /tmp/release-notes.md
           ./.venv/bin/python scripts/generate_dependency_graph.py --check
           ./om --schema > /tmp/om-schema.json
@@ -105,5 +105,17 @@ jobs:
             plugin-wheels/*
 
       - name: Read back publication outcome
+        id: readback
         if: ${{ always() && (steps.publish.outcome == 'success' || steps.publish.outcome == 'failure') }}
-        run: ./.venv/bin/python .github/ci/release_checks.py readback --defer-runtime-bundles
+        run: ./.venv/bin/python .github/ci/release_checks.py readback --archive "options-monitor-${RELEASE_TAG}.tar.gz" --schema-file /tmp/om-schema.json --version-file VERSION
+
+      - name: Mark release ready
+        id: ready
+        if: ${{ steps.publish.outcome == 'success' && steps.readback.outcome == 'success' }}
+        run: ./.venv/bin/python .github/ci/runtime_release.py update --state ready
+
+      - name: Mark release publication failure
+        if: ${{ always() && (steps.publish.outcome == 'success' || steps.publish.outcome == 'failure' || steps.publish.outcome == 'cancelled') && steps.ready.outcome != 'success' }}
+        run: |
+          ./.venv/bin/python .github/ci/runtime_release.py update --state failed
+          exit 1

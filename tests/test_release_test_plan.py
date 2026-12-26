@@ -36,7 +36,7 @@ def test_release_test_plan_maps_service_changes_without_retired_event_suite() ->
 
 
 @pytest.mark.parametrize("path", [
-    ".gitattributes", "scripts/build_runtime_bundle.py", "tests/test_source_distribution.py",
+    ".gitattributes", "tests/test_uv_install.py", "tests/test_source_distribution.py",
     ".github/workflows/_release-reusable.yml",
 ])
 def test_release_test_plan_covers_product_distribution_changes(path: str) -> None:
@@ -45,7 +45,7 @@ def test_release_test_plan_covers_product_distribution_changes(path: str) -> Non
     plan = build_release_test_plan(changed_files=[path], mode="standard")
 
     assert "service_release" in {rule["name"] for rule in plan["matched_rules"]}
-    assert any("tests/test_source_distribution.py tests/test_runtime_bundle_excludes.py" in command
+    assert any("tests/test_source_distribution.py tests/test_uv_install.py" in command
                and "tests/test_release_workflow.py" in command for command in plan["commands"])
 
 

@@ -53,7 +53,7 @@ def current_platform_profile(*, system: str | None = None, home: str | Path | No
             default_env_file=Path("/etc/options-monitor/options-monitor.env"),
             local_env_file=local_env_file,
             prerequisite_hints=(
-                "Qualified runtime bundles include Python and dependencies; Git, system Python and Homebrew are not prerequisites.",
+                "Default scripts/install.sh uses uv with Python 3.12 and universal release assets; Git, system Python and Homebrew are not prerequisites.",
                 "Only scripts/install.sh --source needs Git, Python 3.12+ and venv support; add --with-server for Feishu long-connection source installs.",
             ),
             service_notes=(
@@ -73,7 +73,7 @@ def current_platform_profile(*, system: str | None = None, home: str | Path | No
             default_env_file=runtime_root / "options-monitor.env",
             local_env_file=local_env_file,
             prerequisite_hints=(
-                "Qualified runtime bundles include Python and dependencies; Git, system Python and Homebrew are not prerequisites.",
+                "Default scripts/install.sh uses uv with Python 3.12 and universal release assets; Git, system Python and Homebrew are not prerequisites.",
                 "Only scripts/install.sh --source needs Git, Python 3.12+ and venv support; Homebrew is one optional source of these tools. Add --with-server for Feishu long-connection source installs.",
             ),
             service_notes=(

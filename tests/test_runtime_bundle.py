@@ -12,24 +12,10 @@ from src.application import runtime_bundle as bundle
 ROOT = Path(__file__).resolve().parents[1]
 TAG = "v1.2.3"
 SHA = "a" * 40
-
-
-def test_bundle_source_excludes_developer_instructions(tmp_path):
-    from scripts.build_runtime_bundle import copy_source
-
-    source = tmp_path / 'source'
-    source.mkdir()
-    subprocess.run(['git', 'init', '-q', str(source)], check=True)
-    private = ['AGENTS.md', 'CLAUDE.md', '.agents/skills/private/SKILL.md',
-               'src/nested/AGENTS.md', 'docs/CLAUDE.md', 'src/.agents/private/SKILL.md']
-    product = ['om', 'SKILL.md', 'VERSION', 'src/application/bot/runtime.py', 'docs/INSTALL.md']
-    for name in private + product:
-        path = source / name
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text('fixture\n')
-    target = tmp_path / 'product'
-    copy_source(source, target)
-    assert sorted(p.relative_to(target).as_posix() for p in target.rglob('*') if p.is_file()) == sorted(product)
+_FIXTURE_PYTHON_URL = (
+    "https://github.com/astral-sh/python-build-standalone/releases/download/"
+    "20260101/cpython-3.12.12+20260101-aarch64-apple-darwin-install_only.tar.gz"
+)
 
 
 def miniature(root, platform_name="macos-arm64", *, legacy: bool = False):
@@ -40,11 +26,9 @@ def miniature(root, platform_name="macos-arm64", *, legacy: bool = False):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(content)
         path.chmod(0o755 if name != "SKILL.md" else 0o644)
-    lock = json.loads((ROOT / "scripts/runtime_bundle.lock.json").read_text())
-    python = lock["platforms"][platform_name]["python"]
     manifest = dict(schema_version=1, kind="options-monitor-runtime", version="1.2.3", tag=TAG,
                     repository=bundle.REPOSITORY, commit=SHA, platform=platform_name, source_dirty=False,
-                    python=dict(version=python["version"], executable=bundle.PYTHON, source_url=python["url"], sha256=python["sha256"]),
+                    python=dict(version="3.12.12", executable=bundle.PYTHON, source_url=_FIXTURE_PYTHON_URL, sha256="a" * 64),
                     minimum_system=bundle.MINIMUM_SYSTEMS[platform_name], dependencies={"pandas": "3.0.2"},
                     files={p.relative_to(root).as_posix(): bundle.sha256(p) for p in root.rglob("*") if p.is_file()})
     (root / bundle.MANIFEST).write_text(json.dumps(manifest))
@@ -207,123 +191,6 @@ def test_bundle_download_binds_asset_and_digest(monkeypatch, tmp_path):
     assert calls[0][2] == "a"*64
     release["assets"][0]["browser_download_url"] = "https://wrong.invalid/bundle"
     with pytest.raises(bundle.RuntimeBundleError): bundle.download_bundle(release, tmp_path / "other", platform_name="macos-arm64")
-
-
-def test_real_lock_is_complete_pinned_and_has_no_qualification_fiction():
-    lock = json.loads((ROOT / "scripts/runtime_bundle.lock.json").read_text())
-    assert lock["release_platforms"] == []
-    assert bundle.release_platforms(ROOT) == []
-    assert bundle.publication_assets(ROOT, TAG) == set()
-    for value in lock["dependencies"].values():
-        assert value["version"] and value["license"]
-        for platform_name in bundle.PLATFORMS:
-            artifact = value["artifacts"][platform_name]
-            assert artifact["url"].startswith("https://files.pythonhosted.org/")
-            assert bundle.SHA_RE.fullmatch(artifact["sha256"])
-    for platform_name in bundle.PLATFORMS:
-        assert bundle.SHA_RE.fullmatch(lock["platforms"][platform_name]["python"]["sha256"])
-        assert lock["platforms"][platform_name]["minimum_system"] == bundle.MINIMUM_SYSTEMS[platform_name]
-    assert len(lock["python_licenses"]) >= 20
-
-
-def _lock_base(tmp_path: Path, release_platforms_value) -> Path:
-    base = tmp_path / "lock-base"
-    (base / "scripts").mkdir(parents=True, exist_ok=True)
-    lock = json.loads((ROOT / "scripts/runtime_bundle.lock.json").read_text())
-    if isinstance(release_platforms_value, dict) and "__raw_lock__" in release_platforms_value:
-        payload = release_platforms_value["__raw_lock__"]
-    else:
-        lock["release_platforms"] = release_platforms_value
-        payload = lock
-    (base / "scripts/runtime_bundle.lock.json").write_text(json.dumps(payload))
-    return base
-
-
-def test_release_platforms_policy_validation_handles_empty_and_rejects_malformed(tmp_path):
-    assert bundle.release_platforms(_lock_base(tmp_path / "empty", [])) == []
-    assert bundle.release_platforms(_lock_base(tmp_path / "mac", ["macos-arm64"])) == ["macos-arm64"]
-    for bad in (
-        None,
-        "macos-arm64",
-        {},
-        [{}],
-        [123],
-        ["unknown-platform"],
-        ["macos-arm64", "macos-arm64"],
-        {"__raw_lock__": ["not-a-dict"]},
-    ):
-        with pytest.raises(bundle.RuntimeBundleError, match="release platform policy"):
-            bundle.release_platforms(_lock_base(tmp_path / f"bad-{abs(hash(str(bad)))}", bad))
-    with pytest.raises(bundle.RuntimeBundleError, match="invalid bundle tag/platform"):
-        bundle.publication_assets(ROOT, "bad-tag")
-
-
-def test_validate_publication_set_with_empty_release_platforms_enforces_clean_empty_dir(tmp_path):
-    empty = tmp_path / "empty"
-    empty.mkdir()
-    bundle.validate_publication_set(ROOT, empty, tag=TAG, commit=SHA)
-
-    with pytest.raises(bundle.RuntimeBundleError, match="identity"):
-        bundle.validate_publication_set(ROOT, empty, tag=TAG, commit="not-a-sha")
-    with pytest.raises(bundle.RuntimeBundleError, match="invalid bundle tag/platform"):
-        bundle.validate_publication_set(ROOT, empty, tag="1.2.3", commit=SHA)
-    with pytest.raises(bundle.RuntimeBundleError, match="directory missing"):
-        bundle.validate_publication_set(ROOT, tmp_path / "missing", tag=TAG, commit=SHA)
-
-    stray_file = empty / "stray.tar.gz"
-    stray_file.write_text("stray")
-    with pytest.raises(bundle.RuntimeBundleError, match="set mismatch"):
-        bundle.validate_publication_set(ROOT, empty, tag=TAG, commit=SHA)
-    stray_file.unlink()
-
-    nested_dir = empty / "nested"
-    nested_dir.mkdir()
-    with pytest.raises(bundle.RuntimeBundleError, match="non-regular entry"):
-        bundle.validate_publication_set(ROOT, empty, tag=TAG, commit=SHA)
-    nested_dir.rmdir()
-
-    dangling_link = empty / "dangling"
-    dangling_link.symlink_to(tmp_path / "nonexistent")
-    with pytest.raises(bundle.RuntimeBundleError, match="non-regular entry"):
-        bundle.validate_publication_set(ROOT, empty, tag=TAG, commit=SHA)
-
-
-def test_publication_binds_clean_source_receipt_and_archive(tmp_path):
-    lock_base = _lock_base(tmp_path / "macos-policy", ["macos-arm64"])
-    root = tmp_path / "root"
-    manifest = miniature(root)
-    out = tmp_path / "out"
-    out.mkdir()
-    name = bundle.asset_name(TAG, "macos-arm64")
-    archive_root(root, out / name)
-    digest = bundle.sha256(out / name)
-    (out / (name + ".manifest.json")).write_text(json.dumps(manifest))
-    (out / (name + ".sha256")).write_text(f"{digest}  {name}\n")
-    receipt = dict(ok=True, sha256=digest, commit=SHA, version="1.2.3", platform="macos-arm64", source_dirty=False,
-                   original_staging_removed=True, relocated_path_contains_chinese_and_spaces=True)
-    (out / (name + ".qualification.json")).write_text(json.dumps(receipt))
-    bundle.validate_publication_set(lock_base, out, tag=TAG, commit=SHA)
-    receipt["commit"] = "b"*40
-    (out / (name + ".qualification.json")).write_text(json.dumps(receipt))
-    with pytest.raises(bundle.RuntimeBundleError, match="identity"):
-        bundle.validate_publication_set(lock_base, out, tag=TAG, commit=SHA)
-    (out / (name + ".qualification.json")).unlink()
-    with pytest.raises(bundle.RuntimeBundleError, match="set mismatch"):
-        bundle.validate_publication_set(lock_base, out, tag=TAG, commit=SHA)
-    # Publication archive carrying legacy om-agent (without SKILL.md) is strictly rejected.
-    legacy_root = tmp_path / "legacy-pub"
-    legacy_manifest = miniature(legacy_root, legacy=True)
-    legacy_out = tmp_path / "legacy-out"
-    legacy_out.mkdir()
-    archive_root(legacy_root, legacy_out / name)
-    legacy_digest = bundle.sha256(legacy_out / name)
-    (legacy_out / (name + ".manifest.json")).write_text(json.dumps(legacy_manifest))
-    (legacy_out / (name + ".sha256")).write_text(f"{legacy_digest}  {name}\n")
-    legacy_receipt = dict(ok=True, sha256=legacy_digest, commit=SHA, version="1.2.3", platform="macos-arm64", source_dirty=False,
-                          original_staging_removed=True, relocated_path_contains_chinese_and_spaces=True)
-    (legacy_out / (name + ".qualification.json")).write_text(json.dumps(legacy_receipt))
-    with pytest.raises(bundle.RuntimeBundleError, match="identity"):
-        bundle.validate_publication_set(lock_base, legacy_out, tag=TAG, commit=SHA)
 
 
 @pytest.mark.parametrize('name', ['src/unlisted.py', 'src/unlisted.pyc', 'src/__pycache__/unlisted.cpython-312.pyc', 'config.yaml'])

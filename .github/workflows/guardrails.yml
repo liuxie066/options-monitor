@@ -22,7 +22,6 @@ jobs:
       contents: read
     outputs:
       release_tag: ${{ steps.release.outputs.tag }}
-      has_release_bundles: ${{ steps.release.outputs.has_release_bundles }}
     steps:
       - name: Checkout
         uses: actions/checkout@v5
@@ -58,9 +57,7 @@ jobs:
             VERSION="$(tr -d '\n' < VERSION)"
             TAG="v${VERSION}"
           fi
-          HAS_RELEASE_BUNDLES="$(python3 -c 'from pathlib import Path; from src.application.runtime_bundle import release_platforms; print("true" if release_platforms(Path(".")) else "false")')"
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
-          echo "has_release_bundles=${HAS_RELEASE_BUNDLES}" >> "$GITHUB_OUTPUT"
 
   checks:
     runs-on: ubuntu-latest
@@ -278,7 +275,6 @@ jobs:
       contents: read
     outputs:
       release_tag: ${{ needs.plan.outputs.release_tag }}
-      has_release_bundles: ${{ needs.plan.outputs.has_release_bundles }}
     steps:
       - name: Require successful checks and regression
         env:
@@ -287,8 +283,6 @@ jobs:
           CHECKS_RESULT: ${{ needs.checks.result }}
           REGRESSION_RESULT: ${{ needs.regression.result }}
           REGRESSION_REQUIRED: ${{ github.event_name == 'pull_request' || needs.plan.outputs.release_tag != '' }}
-          RELEASE_TAG: ${{ needs.plan.outputs.release_tag }}
-          HAS_RELEASE_BUNDLES: ${{ needs.plan.outputs.has_release_bundles }}
         run: |
           if [ "$EVENT_NAME" = pull_request ]; then
             test "$PLAN_RESULT" = skipped
@@ -300,9 +294,6 @@ jobs:
             test "$REGRESSION_RESULT" = success
           else
             test "$REGRESSION_RESULT" = skipped
-          fi
-          if [ -n "${RELEASE_TAG:-}" ]; then
-            test "${HAS_RELEASE_BUNDLES:-}" = true || test "${HAS_RELEASE_BUNDLES:-}" = false
           fi
       - name: Checkout
         if: ${{ github.event_name == 'pull_request' || needs.plan.outputs.release_tag != '' }}
@@ -322,15 +313,6 @@ jobs:
             --count 8 --revision "$GITHUB_SHA" \
             --run-id "${{ github.run_id }}" --max-attempt "${{ github.run_attempt }}"
 
-  bundles:
-    needs: plan
-    if: github.event_name != 'pull_request' && needs.plan.outputs.release_tag != '' && needs.plan.outputs.has_release_bundles == 'true'
-    uses: ./.github/workflows/runtime-bundle.yml
-    with:
-      release-platforms-only: true
-    permissions:
-      contents: read
-
   release:
     needs: guardrails
     if: github.event_name != 'pull_request' && needs.guardrails.outputs.release_tag != ''
@@ -340,68 +322,3 @@ jobs:
     uses: ./.github/workflows/_release-reusable.yml
     with:
       tag: ${{ needs.guardrails.outputs.release_tag }}
-
-  publish-bundles:
-    needs: [guardrails, release, bundles]
-    if: ${{ always() && (needs.release.outputs.published == 'success' || needs.release.outputs.published == 'failure') }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    concurrency:
-      group: release-${{ github.repository }}-${{ needs.guardrails.outputs.release_tag }}
-      cancel-in-progress: false
-    env:
-      GH_TOKEN: ${{ github.token }}
-      RELEASE_TAG: ${{ needs.guardrails.outputs.release_tag }}
-    permissions:
-      contents: write
-      actions: read
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v5
-        with:
-          ref: ${{ github.sha }}
-          fetch-depth: 0
-
-      - name: Set up Python
-        uses: actions/setup-python@v6
-        with:
-          python-version: "3.12"
-
-      - name: Download qualified runtime artifacts
-        if: ${{ needs.release.result == 'success' && needs.guardrails.outputs.has_release_bundles == 'true' && needs.bundles.result == 'success' }}
-        uses: actions/download-artifact@v7
-        with:
-          pattern: runtime-bundle-*
-          path: runtime-bundles
-          merge-multiple: true
-
-      - name: Verify complete runtime publication set
-        if: ${{ needs.release.result == 'success' && needs.guardrails.outputs.has_release_bundles == 'true' && needs.bundles.result == 'success' }}
-        run: python scripts/release_check.py --tag "$RELEASE_TAG" --bundle-dir runtime-bundles
-
-      - name: Append runtime assets to existing release
-        if: ${{ needs.release.result == 'success' && needs.guardrails.outputs.has_release_bundles == 'true' && needs.bundles.result == 'success' }}
-        run: |
-          python .github/ci/release_checks.py runtime-target
-          gh release upload "$RELEASE_TAG" runtime-bundles/* --repo "$GITHUB_REPOSITORY" --clobber
-
-      - name: Read back release assets and mark ready
-        id: ready
-        if: ${{ needs.release.result == 'success' && ((needs.guardrails.outputs.has_release_bundles == 'true' && needs.bundles.result == 'success') || (needs.guardrails.outputs.has_release_bundles == 'false' && needs.bundles.result == 'skipped')) }}
-        env:
-          HAS_RELEASE_BUNDLES: ${{ needs.guardrails.outputs.has_release_bundles }}
-        run: |
-          if [ "$HAS_RELEASE_BUNDLES" = "true" ]; then
-            python .github/ci/runtime_release.py update --state ready --bundle-dir runtime-bundles
-          elif [ "$HAS_RELEASE_BUNDLES" = "false" ]; then
-            python .github/ci/runtime_release.py update --state ready
-          else
-            echo "::error::Invalid HAS_RELEASE_BUNDLES value" >&2
-            exit 1
-          fi
-
-      - name: Mark runtime build or publication failure
-        if: ${{ always() && steps.ready.outcome != 'success' }}
-        run: |
-          python .github/ci/runtime_release.py update --state failed
-          exit 1

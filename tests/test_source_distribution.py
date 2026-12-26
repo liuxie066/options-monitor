@@ -10,7 +10,6 @@ from pathlib import Path
 
 import pytest
 
-from scripts import build_runtime_bundle
 from src.application import service_upgrade
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -75,17 +74,6 @@ def test_source_archive_exports_only_product_files(tmp_path):
     payload = subprocess.check_output(["git", "-C", str(source), "archive", "--format=tar", tree])
     with tarfile.open(fileobj=io.BytesIO(payload)) as archive:
         assert {member.name for member in archive if member.isfile()} == PRODUCT_FILES
-
-
-def test_runtime_source_copy_respects_product_export_policy(tmp_path):
-    source, _ = source_fixture(tmp_path)
-    target = tmp_path / "runtime"
-    build_runtime_bundle.copy_source(source, target)
-    # Plugins ship separately as wheels; these upgrade helpers are for source installs.
-    expected = {name for name in PRODUCT_FILES
-                if not name.startswith("plugins/")
-                and name not in {"scripts/release_check.py", "scripts/om_root_upgrade.py"}}
-    assert file_inventory(target) == expected
 
 
 def test_git_cache_upgrade_materializes_only_product_files(tmp_path):
@@ -190,15 +178,34 @@ def local_document_link_issues(root):
 
 
 def test_extracted_product_document_entrypoints_keep_local_links_resolvable(extracted_product):
+    assert (extracted_product / "docs/DECISION_HISTORY.md").is_file()
+    assert (extracted_product / "docs/DECISION_HISTORY_PRD.md").is_file()
     assert local_document_link_issues(extracted_product) == []
 
 
-def test_runtime_product_keeps_user_guides_and_local_links(tmp_path):
-    target = tmp_path / "runtime"
-    build_runtime_bundle.copy_source(ROOT, target)
-    assert (target / "docs/DECISION_HISTORY.md").is_file()
-    assert (target / "docs/DECISION_HISTORY_PRD.md").is_file()
-    assert local_document_link_issues(target) == []
+DEV_ONLY_ANALYSIS_TOOLS = {"coverage", "radon", "vulture"}
+
+
+def test_dev_only_entropy_tools_stay_out_of_runtime_inputs():
+    runtime_inputs = ["requirements.txt", "constraints.txt"]
+    runtime_inputs += [
+        path.relative_to(ROOT).as_posix()
+        for directory in ("requirements", "constraints")
+        for path in sorted((ROOT / directory).glob("*.txt"))
+        if path.name != "dev.txt"
+    ]
+    for relative in runtime_inputs:
+        text = (ROOT / relative).read_text().lower()
+        assert not any(tool in text for tool in DEV_ONLY_ANALYSIS_TOOLS), relative
+    dev_lines = {line.strip().split("==")[0] for line in (ROOT / "requirements/dev.txt").read_text().splitlines()}
+    assert DEV_ONLY_ANALYSIS_TOOLS <= dev_lines
+
+
+def test_entropy_launchd_templates_are_not_in_the_install_flow():
+    installer = (ROOT / "scripts/install.sh").read_text()
+    assert "code-entropy" not in installer and "code_entropy" not in installer
+    assert (ROOT / "scripts/launchd/com.options-monitor.code-entropy.daily.plist").is_file()
+    assert (ROOT / "scripts/launchd/com.options-monitor.code-entropy.weekly.plist").is_file()
 
 
 def test_extracted_product_runs_public_launchers_and_upgrade_metadata_check(extracted_product, tmp_path):

@@ -1950,6 +1950,26 @@
       "module": "src/interfaces/agent/cli.py",
       "name": "*",
       "reason": "OM #1551 stage 3 retired the external CLI Tool Gateway (./om tools and ./om-agent); external agents now use native ./om --version, ./om --schema, ./om <cmd> --json and root SKILL.md while agent_tool_registry/execute_tool/agent_tools remain internal Bot-private modules."
+    },
+    {
+      "module": "scripts/build_runtime_bundle.py",
+      "name": "*",
+      "reason": "OM #1609 stage 2 retired the platform runtime-bundle builder and lockfile in favor of uv + locked Python 3.12 consuming the universal ubuntu-latest source archive and 8 official plugin wheels."
+    },
+    {
+      "module": "src/application/runtime_bundle.py",
+      "name": "publication_assets",
+      "reason": "OM #1609 stage 2 retired CI runtime-bundle publication and scripts/runtime_bundle.lock.json; release readback now verifies the 13 universal core assets directly."
+    },
+    {
+      "module": "src/application/runtime_bundle.py",
+      "name": "release_platforms",
+      "reason": "OM #1609 stage 2 retired scripts/runtime_bundle.lock.json and per-platform runtime-bundle release matrices; all supported platforms consume the universal core release assets via uv."
+    },
+    {
+      "module": "src/application/runtime_bundle.py",
+      "name": "validate_publication_set",
+      "reason": "OM #1609 stage 2 retired CI runtime-bundle publication sets and qualification receipts; release verification now checks all 13 universal core release assets directly."
     }
   ]
 }

@@ -272,68 +272,6 @@ def validate_runtime(root: Path) -> dict:
 
 
 
-def release_platforms(base: Path) -> list[str]:
-    lock = json.loads((Path(base) / "scripts/runtime_bundle.lock.json").read_text())
-    if not isinstance(lock, dict):
-        raise RuntimeBundleError("invalid qualified release platform policy")
-    names = lock.get("release_platforms")
-    if (
-        not isinstance(names, list)
-        or any(not isinstance(n, str) or n not in PLATFORMS for n in names)
-        or len(set(names)) != len(names)
-    ):
-        raise RuntimeBundleError("invalid qualified release platform policy")
-    return list(names)
-
-
-def publication_assets(base: Path, tag: str) -> set[str]:
-    if not isinstance(tag, str) or not TAG_RE.fullmatch(tag):
-        raise RuntimeBundleError("invalid bundle tag/platform")
-    return {asset_name(tag, platform_name) + suffix
-            for platform_name in release_platforms(base)
-            for suffix in ("", ".sha256", ".manifest.json", ".qualification.json")}
-
-
-def validate_publication_set(base: Path, directory: Path, *, tag: str, commit: str) -> None:
-    """Bind each native execution receipt and manifest to the exact archive and source."""
-    if not isinstance(commit, str) or not re.fullmatch(r"[0-9a-f]{40}", commit):
-        raise RuntimeBundleError("runtime qualification/source/archive identity mismatch")
-    expected = publication_assets(base, tag)
-    if not directory.is_dir():
-        raise RuntimeBundleError("runtime publication directory missing")
-    entries = list(directory.iterdir())
-    if any(p.is_symlink() or not p.is_file() for p in entries):
-        raise RuntimeBundleError("runtime publication set mismatch; unexpected non-regular entry")
-    actual = {p.name for p in entries}
-    if actual != expected:
-        raise RuntimeBundleError(f"runtime publication set mismatch; missing={sorted(expected-actual)}, extra={sorted(actual-expected)}")
-    for platform_name in release_platforms(base):
-        name = asset_name(tag, platform_name)
-        archive = directory / name
-        digest = sha256(archive)
-        if (directory / (name + ".sha256")).read_text().strip() != f"{digest}  {name}":
-            raise RuntimeBundleError("runtime publication checksum mismatch")
-        manifest = json.loads((directory / (name + ".manifest.json")).read_text())
-        receipt = json.loads((directory / (name + ".qualification.json")).read_text())
-        with tarfile.open(archive, "r:gz") as tar:
-            members = [m for m in tar.getmembers() if m.name == MANIFEST]
-            if len(members) != 1 or not members[0].isfile():
-                raise RuntimeBundleError("missing/duplicate archive manifest")
-            archived = json.load(tar.extractfile(members[0]))
-        archived_files = archived.get("files") if isinstance(archived, dict) else None
-        if (archived != manifest or manifest.get("commit") != commit or manifest.get("tag") != tag
-                or manifest.get("platform") != platform_name or manifest.get("source_dirty") is not False
-                or not isinstance(archived_files, dict)
-                or not {PYTHON, "VERSION", "om", "SKILL.md"}.issubset(archived_files)
-                or "om-agent" in archived_files
-                or "scripts/install_agent_plugin.sh" in archived_files
-                or receipt.get("ok") is not True or receipt.get("sha256") != digest
-                or receipt.get("commit") != commit or receipt.get("version") != tag[1:]
-                or receipt.get("platform") != platform_name or receipt.get("source_dirty") is not False
-                or receipt.get("original_staging_removed") is not True
-                or receipt.get("relocated_path_contains_chinese_and_spaces") is not True):
-            raise RuntimeBundleError("runtime qualification/source/archive identity mismatch")
-
 if __name__ == "__main__":
     import argparse
     parser = argparse.ArgumentParser(description=__doc__)
