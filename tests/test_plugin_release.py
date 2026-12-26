@@ -428,4 +428,5 @@ def test_release_and_pr_qualification_preserve_existing_gates():
     assert any("build_plugin_wheels.py --output plugin-wheels" in s.get("run", "") for s in steps[:publish])
     assert any("--verify-only" in s.get("run", "") for s in steps[:publish])
     assert "plugin-wheels/*" in steps[publish]["with"]["files"]
-    assert "readback" in steps[-1]["run"]
+    readback = next(s for s in steps[publish + 1:] if s.get("id") == "readback")
+    assert "readback" in readback["run"]

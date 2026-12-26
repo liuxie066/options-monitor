@@ -4,38 +4,52 @@
 
 安装不会创建 runtime config，不会写 env secrets，不会启动 systemd/launchd，也不会连接 OpenD、Feishu 或修改 SQLite 状态。默认会创建用户级 `om` wrapper，方便从任意目录启动（旧 `om-agent` 入口已退役）。
 
-OM 使用 **Python 3.12 或更高版本**。完整运行包携带私有解释器和运行依赖，不要求用户安装系统 Python、Git 或 Homebrew；源码安装另有前置条件。富途 OpenD 是独立程序，仍需用户按官方说明安装、登录，运行包不包含它。
+OM 使用 **Python 3.12 或更高版本**。默认安装器通过 `uv` + 锁定 Python 3.12 消费通用 Release 源码归档与官方插件 wheel，不要求用户预装系统 Python、Git 或 Homebrew；显式 `--source` 安装另有前置条件。富途 OpenD 是独立程序，仍需用户按官方说明安装、登录。
 
-## 运行包资格与源码安装
+## 默认安装（uv）与源码安装
 
-v4.6.9 已正式发布 `macos-arm64` 运行包。以下按[该版本实际 Release 资产](https://github.com/liuxie066/options-monitor/releases/tag/v4.6.9)及其 `.qualification.json` 回执列示；后续版本须核对各自资产，不能只看源码中的平台名或 VERSION。运行包自检不证明券商连接、服务运行或通知投递可用。
+默认安装（不加 `--source`）使用 `uv` + 锁定 Python 3.12 消费 `ubuntu-latest` 产出的同一套 13 项通用核心 Release 资产（`options-monitor-<tag>.tar.gz`、`VERSION`、`om-schema.json`、`om-plugins.json`、`om-plugins.md` 与 8 个纯 Python 官方插件 `.whl`），由以下三个平台共用：
 
-| 构建目标 | 实际运行包资格 |
-|---|---|
-| `macos-arm64` | v4.6.9 已发布；Stage 3+ 运行包纳入 `SKILL.md` 并执行解包搬迁、依赖导入、`om help`、`om --version --json` 与 `om --schema` 自检（历史 v4.6.9 产物以当时回执为准） |
-| `macos-x86_64` | v4.6.9 未提供正式运行包；使用显式源码安装 |
-| `linux-x86_64` | v4.6.9 未提供正式运行包；使用显式源码安装 |
+| 平台 | 默认安装路径（`uv` + 通用核心资产） | 源码 / 受控服务路径 |
+|---|---|---|
+| `macos-arm64` | 支持（共用 13 项核心 Release 资产） | 支持 `install.sh --source` |
+| `macos-x86_64` | 支持（共用 13 项核心 Release 资产） | 支持 `install.sh --source` |
+| `linux-x86_64` | 支持（共用 13 项核心 Release 资产） | 支持 `install.sh --source` 及 systemd 受控升级 `om update apply` |
 
-当前锁文件 `scripts/runtime_bundle.lock.json` 的默认 `release_platforms` 为空（`[]`）：默认自动发版仅发布核心源码归档、`VERSION`、`om-schema.json` 及官方可选插件资产并标记 `ready`，不再默认构建或附带 `macos-arm64` 预构建运行包。三项平台的 CI 资格任务（含手动 `workflow_dispatch`）不等于正式运行包已发布；最低 OS 兼容声明也不等于该最低版本实机通过，不承诺所有 macOS/Linux 版本。
+原平台预构建 `runtime-bundle` 大包构建与锁文件体系已退役（历史已发布的 `v4.6.9` `macos-arm64` 资产仍保留于历史 Release，但后续版本不再构建或附带平台大包）。最低系统/运行环境自检不证明券商连接、服务运行或通知投递可用。
 
-默认安装（不加 `--source`）要求目标稳定 Release 有精确匹配的 `options-monitor-<tag>-<platform>.tar.gz` 及可信 SHA-256。安装端需要 shell、HTTPS 下载工具 `curl`、`tar`、`awk`、`sed` 和 `sha256sum` 或 `shasum`，会先检查缺失工具。没有合格资产（含当前默认核心发版）、摘要不符或平台不匹配会明确失败，不会自动安装编译器、Homebrew 或切换源码路径。发布证据要求见[运行包发布资格](https://github.com/liuxie066/options-monitor/blob/main/docs/RELEASE_PROCESS.md#完整运行包的发布资格)。
+默认安装流程：
+1. 安装端仅需基础 shell、`tar`、`awk`、`sed`、`sha256sum` 或 `shasum`，联网安装还需 `curl`。
+2. 优先复用本机已安装的 `uv`（按 `--uv` / `UV_BIN`、`PATH`、`$PREFIX/tools/uv/uv`、`$HOME/.local/bin/uv`、`$HOME/.cargo/bin/uv` 顺序查找）；若未安装且允许联网自举，则按固定版本 `0.14.0` 与内置平台 SHA-256 校验下载官方 `uv` 归档，私密安装到 `$PREFIX/tools/uv/uv`，不修改 `~/.bashrc` / `~/.zshrc` 等 shell 配置。若禁止自动下载（`--no-bootstrap-uv` / `--offline` / `--asset-dir`）或校验失败，会明确报错并给出手动安装指引，不会静默回退源码安装。
+3. 通过 GitHub Release API 校验目标稳定 Release 的 `tag_name`、`draft=false`、`prerelease=false` 与 `options-monitor-<tag>.tar.gz` 的上传状态、大小和 SHA-256 摘要，校验通过后再以安全 `tarfile` 检查（拒绝越界路径、重复项与链接/特殊文件）解包。
+4. 通过 `uv --no-config venv --no-project --relocatable --seed --python 3.12`（离线模式省略 `--seed` 并加 `--no-python-downloads`）创建可搬迁虚拟环境，用 `uv pip install` 安装 `requirements.txt`（受 `constraints.txt` 约束；可选 `--with-server` 安装 `requirements/server.txt`），写入只读安装来源清单 `om.install.json`，并自动安装默认官方行情插件 `market-opend`。
 
-新 Release 发布后，正文 **Runtime bundles** 区段在核心产物回读完成前可能短暂显示 `building`；默认发版（`release_platforms` 为空）在 13 项核心资产完成远端回读后直接标为 `ready`（并标明 `Release platforms: none (core release only).`，不附带运行包）。仅当按需启用 `release_platforms` 时，运行包才会在核心产物发布后异步构建并补挂，此时 `building` 表示运行包尚未就绪、`ready` 表示资格回执与 SHA-256 已齐全并完成回读；`failed` 表示核心发布、运行包构建或补挂失败，请查看正文中的 Actions 日志并等待维护者重试。
+本地/离线资产安装（`--asset-dir` / `--offline`）：
+- 将目标版本的 `options-monitor-<tag>.tar.gz`（以及可选的 `options-monitor-<tag>.tar.gz.sha256`、`om-plugins.json` 与官方 `.whl`、预构建依赖目录 `wheels/`）放入本地目录后，可执行：
+  ```bash
+  bash /tmp/options-monitor-install.sh \
+    --version "<release-tag>" \
+    --asset-dir "/path/to/release-assets" \
+    --sha256 "<64-hex-sha256>"
+  ```
+- 完全无公网环境可追加 `--offline`（隐含 `--no-bootstrap-uv`，要求显式 `--version`、本地已装 `uv` 或 `--uv PATH`、本机可用 Python 3.12、可验证的归档 SHA-256，以及预构建 `wheels/` 目录）。由于 `futu-api` 在 PyPI 以 sdist 分发，准备离线 `wheels/` 时请使用 `pip wheel -r requirements.txt -c constraints.txt -w wheels/` 预先编译生成完整 `.whl` 集合；`--offline` 下会直接从已通过 SHA-256 校验的归档内 `plugins/market-opend` 无网安装默认行情插件，无需联网访问 PyPI 或 GitHub API。
 
-默认安装会选择最新稳定 Release，版本提示也可能先发现新版本；它们不会等待运行包补齐。需要下载运行包时，缺当前 tag 的包或必需摘要就明确失败；不会自动改用旧版本包或回退源码。请显式使用下方 `--source` 源码安装（或既有源码部署的 `om update apply`），或自行显式选择另一个已有合格运行包的 `--version <release-tag>`。已有同 tag 合格本地安装的验证复用不需要重新下载。
+新 Release 发布后，正文状态区段在 13 项核心资产完成远端回读前可能短暂显示 `building`，全部 13 项资产的大小与 SHA-256 回读一致后标为 `ready`；若发布、回读或状态收尾失败，正文会标为 `failed`，请查看 Actions 日志并等待维护者重试。发布校验规则见[发布流程](https://github.com/liuxie066/options-monitor/blob/main/docs/RELEASE_PROCESS.md#自动发布)。
 
-尚无合格资产时，若选择源码安装，须自己准备 **Git、Python 3.12+ 和 venv 支持**，并显式指定：
+默认安装解析最新稳定 Release，缺少目标版本资产、摘要不符或平台不受支持时会明确失败，不会自动改用旧版本或回退源码。已有同 tag 有效本地安装的重复执行走幂等校验快路径，无需重新下载。
+
+如果部署受管长期运行服务（使用 `om update apply` 自动升级，如阿里云 Linux systemd 生产环境）或需要开发/源码可选安装参数（`--with-dev`、`--with-feishu`、`--with-wechat`、`--with-position-advice`、`--with-broker-futu`、`--with-broker-longbridge`），请准备 **Git、Python 3.12+ 和 venv 支持** 并显式指定 `--source`：
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/liuxie066/options-monitor/main/scripts/install.sh -o /tmp/options-monitor-install.sh
 bash /tmp/options-monitor-install.sh --source
 ```
 
-这仍只安装已发布版本，不包含 `main` 上尚未发布的改动。固定版本追加 `--version <release-tag>`；开发 checkout 见 [Manual Install](#manual-install)。Homebrew 只是准备源码依赖的可选途径，运行包用户不需要它。
+这仍只安装已发布版本，不包含 `main` 上尚未发布的改动。固定版本追加 `--version <release-tag>`；开发 checkout 见 [Manual Install](#manual-install)。Homebrew 只是准备源码依赖或手动安装 `uv` 的可选途径，默认安装不需要它。
 
 ## Quick Install
 
-确认目标版本已有本机平台合格运行包后，默认解析并安装最新稳定 GitHub Release，不安装浮动 `main`：
+在 macOS（Apple Silicon / Intel）或 Linux x86_64 上，默认解析并安装最新稳定 GitHub Release（不安装浮动 `main`）：
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/liuxie066/options-monitor/main/scripts/install.sh | bash
@@ -45,13 +59,13 @@ curl -fsSL https://raw.githubusercontent.com/liuxie066/options-monitor/main/scri
 
 安装器始终安装已发布版本，不安装 `main` 上尚未发布的改动；新 CLI 参数以所安装版本的 `om setup init --help` 为准。
 
-产品运行包在构建时排除仓库开发指令 `AGENTS.md`、`CLAUDE.md` 和 `.agents/`（含嵌套目录），避免安装产品时将维护者的私人称呼和开发约定加载到用户 Agent。显式 `--source` 安装在 clone 后执行相同排除，也覆盖旧 tag；仅源码安装保留 Git 元数据供版本检查与升级使用。重复安装的已安装快路径不清理已有文件，开发者直接 clone 的工作区也不受影响。
+通用源码归档由仓库 `.gitattributes` 的 `export-ignore` 生成，排除开发指令 `AGENTS.md`、`CLAUDE.md` 和 `.agents/`（含嵌套目录），避免安装产品时将维护者的私人称呼和开发约定加载到用户 Agent；默认 `uv` 安装与显式 `--source` 安装在解包/clone 后均执行相同防御性排除，也覆盖旧 tag。仅 `--source` 安装保留 Git 元数据供 Git 升级缓存使用；默认 `uv` 安装写入 `om.install.json` 供 `om version check` 无 Git 检查新版本。重复安装的已安装快路径不清理已有文件，开发者直接 clone 的工作区也不受影响。
 
 源码新发布路径在创建 venv、安装依赖和加载该版本 Python 模块前，核对请求 tag 的提交与检出 HEAD 一致，
 并验证顶层 `VERSION` 与请求版本相同；tag 缺失或版本身份不符即失败，保留既有 current 和 CLI。
 轻量 tag 与注解 tag 均可安装。
 
-产品运行包纳入仓库根目录 `SKILL.md`（供外部 Agent 发现原生 `./om` 用法），不包含已退役的 `om-agent` 与旧 `install_agent_plugin.sh`。`scripts/` 仅包含 `install.sh`、`python_runtime.sh` 和到期维护服务入口 `auto_close_schedule.sh`；构建脚本、锁定清单及其他维护脚本不随包分发。`tests/`、`release/`、`memory/`、`codex/` 和 `.devflow/` 也不纳入运行包。面向用户的功能说明文档保留；`docs/` 中明确排除 `CODE_HEALTH_REVIEW.md`、`DECISION_HISTORY.md`、`DECISION_HISTORY_PRD.md`、`AGENT_GETTING_STARTED.md`、`AGENT_INTEGRATION.md`、`AGENT_WIKI.md` 和整个 `reviews/` 目录。
+产品归档纳入仓库根目录 `SKILL.md`（供外部 Agent 发现原生 `./om` 用法），不包含已退役的 `om-agent`。`scripts/` 仅保留产品运行与受控升级必需脚本（`install.sh`、`python_runtime.sh`、`auto_close_schedule.sh`、`release_check.py`、`om_root_upgrade.py`）；构建、巡检与纯维护脚本不随产品归档分发。`tests/`、`release/`、`memory/`、`codex/` 和 `.devflow/` 也不纳入归档。
 
 安装输出会明确打印解析到的 release tag，例如：
 
@@ -63,10 +77,8 @@ curl -fsSL https://raw.githubusercontent.com/liuxie066/options-monitor/main/scri
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/liuxie066/options-monitor/main/scripts/install.sh -o /tmp/options-monitor-install.sh
-bash /tmp/options-monitor-install.sh --version "<qualified-release-tag>" --prefix "$HOME/apps/options-monitor"
+bash /tmp/options-monitor-install.sh --version "<release-tag>" --prefix "$HOME/apps/options-monitor"
 ```
-
-将占位 tag 换成已确认有本机平台合格运行包的已发布版本，不代表任一历史版本已补发运行包。
 
 安装脚本默认把 wrapper 写到 `$HOME/.local/bin`。如果该目录不在 `PATH`，安装输出会提示：
 
@@ -84,9 +96,7 @@ export PATH="$HOME/.local/bin:$PATH"
 
 如果需要换 wrapper 目录，用 `--bin-dir PATH`。如果目标目录里已有未知来源的 `om`，installer 会拒绝覆盖；确认要接管时才使用 `--force-cli-wrapper`。非受管实例从旧版升级到 Stage 3+ 且开启 `--install-cli` 时，安装器会自动安全清理指向同一 `--prefix` 的旧受管 `om-agent` wrapper（绝不触碰非受管脚本或其他前缀的 wrapper）。
 
-运行包包含基础运行依赖，关闭的可选功能不要求配置凭证。源码安装服务端依赖可加
-`--with-server`；飞书收发另加 `--with-feishu`，微信收发另加 `--with-wechat`。
-例如安装含飞书消息能力的源码实例：
+默认 `uv` 安装与 `--source` 均包含基础运行依赖，关闭的可选功能不要求配置凭证；如需服务端依赖可加 `--with-server`。官方插件统一通过 `om plugins install <id> --confirm` 管理；源码安装开发/打包参数（`--with-feishu`、`--with-wechat`、`--with-position-advice`、`--with-broker-futu`、`--with-broker-longbridge`、`--with-dev`）须配合 `--source`。例如安装含飞书消息能力的源码实例：
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/liuxie066/options-monitor/main/scripts/install.sh | bash -s -- --source --with-server --with-feishu
@@ -205,9 +215,9 @@ PM 默认关闭，仅保留出金预留/核对现金流与非富途估值两类�
 
 ## macOS
 
-macOS 提供本地手动运行和 LaunchAgent 入口；运行包资格按上表和实际宿主回执确认，不由入口存在推断。
+macOS 提供本地手动运行和 LaunchAgent 入口；Apple Silicon（`macos-arm64`）与 Intel（`macos-x86_64`）默认均通过 `uv` + 锁定 Python 3.12 消费通用核心 Release 资产。
 
-以下前置条件仅用于显式源码安装，运行包不需要这些步骤：
+以下前置条件仅用于显式源码安装，默认 `uv` 安装不需要这些步骤：
 
 ```bash
 xcode-select --install
@@ -216,7 +226,7 @@ python3.12 --version
 
 Python 需要 3.12 或更高版本。
 
-已有 Homebrew 时可用下列方式准备源码依赖；也可使用其他受信来源，无需为 OM 运行包安装 Homebrew：
+已有 Homebrew 时可用下列方式准备源码依赖或手动安装 `uv`；也可使用其他受信来源，默认安装不强制要求 Homebrew：
 
 ```bash
 brew install python@3.12 git
@@ -271,9 +281,9 @@ om service render \
 
 ## Linux
 
-Linux 提供 systemd 部署入口；运行包只按精确平台和版本验收，不把构建目标当作全部发行版支持承诺。
+Linux（`linux-x86_64`）提供默认 `uv` 安装与 systemd 受控部署入口；受管长期运行服务请使用显式 `--source` 安装并配合 `om update apply`。
 
-仅源码安装的前置依赖以 Debian/Ubuntu 为例；运行包无需安装系统 Python/Git：
+仅源码安装的前置依赖以 Debian/Ubuntu 为例；默认 `uv` 安装无需预装系统 Python/Git：
 
 ```bash
 sudo apt-get update
@@ -370,17 +380,17 @@ OM_PYTHON=/absolute/path/to/python3.12 ./om --help
 
 ## Layout
 
-`scripts/install.sh` 使用 release 目录布局：
+`scripts/install.sh` 使用统一的 release 目录布局：
 
 ```text
 $HOME/apps/options-monitor/
   current -> releases/<resolved-release-tag>
+  tools/
+    uv/uv     # 仅当本机无 uv 且由安装器按固定 SHA-256 自动自举时创建
   releases/
     <resolved-release-tag>/
       .venv/
-      # 源码安装使用 .venv；运行包改为：
-      om.runtime.json
-      runtime/python/bin/python3
+      om.install.json  # 仅默认 uv 安装写入（只读来源清单，供无 Git 版本检查使用）
       om
       SKILL.md
 
@@ -388,9 +398,9 @@ $HOME/.local/bin/
   om        -> wrapper execs $HOME/apps/options-monitor/current/om
 ```
 
-运行包与源码安装共用该目录及 wrapper 布局；两种解释器目录不是同时必需。解释器选择先检查显式 `OM_PYTHON`，再检查已声明运行包，然后是已有 `.venv` 和系统候选。声明运行包但解释器或清单损坏时明确失败，不偷用系统 Python。
+默认 `uv` 安装与 `--source` 安装共用 `.venv/` 及 wrapper 布局（历史已安装的遗留 `om.runtime.json` 运行包仍由解释器选择逻辑兼容识别）。解释器选择先检查显式 `OM_PYTHON`，再检查遗留声明运行包，然后是已有 `.venv` 和系统候选。
 
-初装不接管活动实例；检测到活动部署时使用[受控升级](https://github.com/liuxie066/options-monitor/blob/main/docs/RELEASE_PROCESS.md#远端自动升级)（`om update apply`），不要用安装命令代替服务升级。升级在自身事务内物化新版本并切换 `current`，源码保持原路径，运行包使用已校验资产，不隐含转换安装类型。长期运行服务应使用 `current` 作为 repo root。
+初装不接管活动受管服务实例：检测到活动服务 profile 时，请使用[受控升级](https://github.com/liuxie066/options-monitor/blob/main/docs/RELEASE_PROCESS.md#远端自动升级)（`om update apply`），不要用安装命令代替服务升级。需要长期运行服务与 `om update apply` 受控升级的部署（如阿里云 Linux systemd 生产环境）请使用 `--source` 安装（或已初始化 Git 升级缓存）；非受管个人本机 `uv` 安装直接重新运行 `scripts/install.sh` 即可升级到新版本。长期运行服务应使用 `current` 作为 repo root。
 用户级 `om` wrapper 指向 `current`，所以升级后 `om` 会自动跟随新的 release。受管服务实例经 `om update apply` 从旧版本首次跨入 Stage 3+ 后，升级器不修改 `$HOME/.local/bin`；待确认不再回滚旧版本后，可由操作者手动移除已失效的 `$HOME/.local/bin/om-agent`。首次跨入 Stage 3+ 的新控制器迁移流程见[发布与升级流程](https://github.com/liuxie066/options-monitor/blob/main/docs/RELEASE_PROCESS.md#远端自动升级)。
 
 在 `current` 实际切换前发生可恢复失败或收到 INT/TERM，安装器会恢复原有 wrapper，原本没有入口则移除本次新建入口；切换完成后保留新入口。恢复或清理失败会非零退出，并报告尚存备份的路径。已发布的失败 release 保留，普通重试仍拒绝已有 inactive target；确认后可沿用 `--force` 重建，活动 release 仍拒绝 `--force`。
@@ -401,7 +411,7 @@ $HOME/.local/bin/
 
 installer 允许做：
 
-- 下载并校验目标稳定 Release 的运行包，在独占 staging 解包、自检并发布 release 目录
+- 在默认 `uv` 模式下复用本机 `uv`（或按固定版本与 SHA-256 自举私密 `uv` 至 `<prefix>/tools/uv/uv`）、下载/读取并校验目标稳定 Release 通用源码归档、在独占 staging 创建可搬迁 Python 3.12 `.venv`、安装运行依赖、安装默认 `market-opend` 官方插件并自检发布
 - 显式 `--source` 时 clone/checkout 目标 Release、创建 `.venv`、安装 requirements
 - 更新 `current` symlink
 - 创建或更新带 marker 的用户级 `om` wrapper，并在升级到不含 `om-agent` 的版本时清理指向同一 `--prefix` 的旧受管 `om-agent` wrapper（除非传 `--no-install-cli`）

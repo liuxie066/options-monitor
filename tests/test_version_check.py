@@ -381,3 +381,51 @@ def test_dangling_bundle_marker_is_not_source_install(tmp_path):
     (tmp_path / 'om.runtime.json').symlink_to(tmp_path / 'missing')
     result = check_version_update(base_dir=tmp_path, run_cmd=lambda *a, **k: pytest.fail('Git fallback'))
     assert result['ok'] is False
+
+
+def test_uv_release_install_checks_published_release_without_git(tmp_path):
+    import json
+    from src.application import runtime_bundle
+
+    (tmp_path / 'VERSION').write_text('1.2.3\n')
+    (tmp_path / 'om.install.json').write_text(json.dumps({
+        'schema_version': 1,
+        'installer': 'uv-release',
+        'repository': runtime_bundle.REPOSITORY,
+        'tag': 'v1.2.3',
+        'version': '1.2.3',
+    }))
+    calls = []
+
+    def published(tag, *, repository):
+        calls.append((tag, repository))
+        return dict(tag_name='v1.2.5', draft=False, prerelease=False)
+
+    result = check_version_update(
+        base_dir=tmp_path,
+        release_resolver=published,
+        run_cmd=lambda *a, **k: pytest.fail('Git called by uv-release install'),
+    )
+    assert result['ok'] is True and result['update_available'] is True and result['release_tag'] == 'v1.2.5'
+    assert calls == [('latest', runtime_bundle.REPOSITORY)]
+
+
+@pytest.mark.parametrize('case', ['symlink', 'dangling_symlink', 'malformed_json', 'wrong_repo'])
+def test_invalid_uv_install_provenance_fails_closed_without_git(tmp_path, case):
+    import json
+
+    (tmp_path / 'VERSION').write_text('1.2.3\n')
+    marker = tmp_path / 'om.install.json'
+    if case == 'symlink':
+        target = tmp_path / 'real.json'
+        target.write_text(json.dumps({'schema_version': 1, 'installer': 'uv-release', 'repository': 'liuxie066/options-monitor'}))
+        marker.symlink_to(target)
+    elif case == 'dangling_symlink':
+        marker.symlink_to(tmp_path / 'missing.json')
+    elif case == 'malformed_json':
+        marker.write_text('{broken')
+    else:
+        marker.write_text(json.dumps({'schema_version': 1, 'installer': 'uv-release', 'repository': 'other/repo'}))
+
+    result = check_version_update(base_dir=tmp_path, run_cmd=lambda *a, **k: pytest.fail('Git fallback'))
+    assert result['ok'] is False and result['latest_version'] is None

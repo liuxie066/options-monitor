@@ -154,47 +154,54 @@ def test_tag_movement_or_missing_blocks_tag_entrance():
         checks.check_tag(API(), TAG, SHA, allow_missing=False)
 
 
-def _lock_base_with_platforms(tmp_path: Path, platforms: list[str]) -> Path:
-    base = tmp_path / "lock-policy"
-    (base / "scripts").mkdir(parents=True, exist_ok=True)
-    lock = json.loads((ROOT / "scripts/runtime_bundle.lock.json").read_text())
-    lock["release_platforms"] = list(platforms)
-    (base / "scripts/runtime_bundle.lock.json").write_text(json.dumps(lock))
-    return base
-
-
 def test_publication_readback_requires_all_assets_and_exact_tag(tmp_path):
     catalog = publication(tmp_path)
+    archive_path = tmp_path / f"options-monitor-{TAG}.tar.gz"
+    schema_path = tmp_path / "om-schema.json"
+    version_path = tmp_path / "VERSION"
+    archive_path.write_bytes(b"source-archive-fixture")
+    schema_path.write_bytes(b'{"cli":"om"}\n')
+    version_path.write_bytes(b"1.2.3\n")
+
     class API:
-        def __init__(self, extra_assets=()):
-            self.assets = [dict(id=i, name=n, state="uploaded", size=10, digest="sha256:" + "a"*64) for i, n in enumerate(
-                [f"options-monitor-{TAG}.tar.gz", "om-schema.json", "VERSION", *extra_assets], 1)]
+        def __init__(self):
+            self.assets = []
+            for name, path in (
+                (f"options-monitor-{TAG}.tar.gz", archive_path),
+                ("om-schema.json", schema_path),
+                ("VERSION", version_path),
+            ):
+                data = path.read_bytes()
+                self.assets.append(dict(id=len(self.assets) + 1, name=name, state="uploaded", size=len(data),
+                                        digest="sha256:" + hashlib.sha256(data).hexdigest()))
             for name in ["om-plugins.json", "om-plugins.md"] + [e["asset"] for e in catalog["plugins"]]:
                 data = (tmp_path / name).read_bytes()
                 self.assets.append(dict(id=len(self.assets) + 1, name=name, state="uploaded", size=len(data),
                                         digest="sha256:" + hashlib.sha256(data).hexdigest()))
+
         def get(self, path, **kwargs):
             if "/assets?" in path:
                 return self.assets
             if "/releases/tags/" in path:
                 return dict(id=1, tag_name=TAG, draft=False)
             return {"ref": f"refs/tags/{TAG}", "object": {"type": "commit", "sha": SHA}}
-    # Default release_platforms=[] requires exactly the 13 core assets and no macOS runtime bundle.
+
     api = API()
     assert len(api.assets) == 13
-    checks.readback(api, TAG, SHA, plugin_dir=tmp_path)
+    checks.readback(
+        api, TAG, SHA, plugin_dir=tmp_path,
+        archive_path=archive_path, schema_path=schema_path, version_path=version_path,
+    )
+    # Tampering with remote archive digest blocks readback.
+    api.assets[0]["digest"] = "sha256:" + "0" * 64
+    with pytest.raises(checks.EvidenceError, match="digest mismatch"):
+        checks.readback(
+            api, TAG, SHA, plugin_dir=tmp_path,
+            archive_path=archive_path, schema_path=schema_path, version_path=version_path,
+        )
     api.assets.pop()
     with pytest.raises(checks.EvidenceError):
         checks.readback(api, TAG, SHA, plugin_dir=tmp_path)
-
-    # Configured release_platforms=["macos-arm64"] still requires all 4 macos-arm64 bundle assets.
-    mac_base = _lock_base_with_platforms(tmp_path, ["macos-arm64"])
-    mac_assets = [f"options-monitor-{TAG}-macos-arm64.tar.gz{suffix}" for suffix in ("", ".sha256", ".manifest.json", ".qualification.json")]
-    mac_api = API(extra_assets=mac_assets)
-    checks.readback(mac_api, TAG, SHA, plugin_dir=tmp_path, base=mac_base)
-    mac_api.assets = [a for a in mac_api.assets if a["name"] != mac_assets[-1]]
-    with pytest.raises(checks.EvidenceError):
-        checks.readback(mac_api, TAG, SHA, plugin_dir=tmp_path, base=mac_base)
 
 
 @pytest.mark.parametrize("asset_index", range(2 + len(release.OFFICIAL_PLUGINS)))
@@ -265,8 +272,7 @@ def test_all_entrances_share_native_gate_and_only_publisher_has_actions_read():
         assert 'actions' not in workflow.get('permissions', {})
         for job_name, job in workflow['jobs'].items():
             if 'runs-on' in job:
-                publishes = (filename, job_name) in {
-                    ('_release-reusable.yml', 'release'), ('guardrails.yml', 'publish-bundles')}
+                publishes = (filename, job_name) == ('_release-reusable.yml', 'release')
                 expected = {'contents': 'write', 'actions': 'read'} if publishes else {'contents': 'read'}
                 assert job['permissions'] == expected
             for step in job.get('steps', []):
@@ -277,10 +283,14 @@ def test_all_entrances_share_native_gate_and_only_publisher_has_actions_read():
     assert publisher['concurrency']['cancel-in-progress'] == 'false'
     steps = publisher['steps']
     action = next(s for s in steps if s.get('id') == 'publish')
+    readback_step = next(s for s in steps if s.get('id') == 'readback')
+    ready_step = next(s for s in steps if s.get('id') == 'ready')
     assert action['uses'] == 'softprops/action-gh-release@v3'
     assert action['with']['target_commitish'] == '${{ github.sha }}'
     assert steps[steps.index(action) - 1]['run'].endswith('before-publish')
-    assert "steps.publish.outcome == 'failure'" in steps[-1]['if']
+    assert "steps.publish.outcome == 'failure'" in readback_step['if']
+    assert "steps.publish.outcome == 'success' && steps.readback.outcome == 'success'" in ready_step['if']
+    assert "always()" in steps[-1]['if'] and "steps.ready.outcome != 'success'" in steps[-1]['if']
     assert 'run_regression_gates' not in str(files)
 
 
@@ -316,109 +326,16 @@ def test_request_completion_after_deadline_cannot_pass():
         api.get('/actions/runs/10')
 
 
-def test_runtime_candidate_workflow_never_publishes_and_release_waits_for_qualified_set():
-    workflow = yaml.load((ROOT / '.github/workflows/runtime-bundle.yml').read_text(), Loader=yaml.BaseLoader)
-    assert workflow['permissions'] == {'contents': 'read'}
-    assert set(workflow['on']) == {'workflow_call', 'workflow_dispatch', 'pull_request'}
-    assert '.gitattributes' in workflow['on']['pull_request']['paths']
-    assert workflow['jobs']['plan']['outputs']['has_targets'] == '${{ steps.matrix.outputs.has_targets }}'
-    assert workflow['jobs']['build']['if'] == "${{ needs.plan.outputs.has_targets == 'true' }}"
-    upload = next(s for s in workflow['jobs']['build']['steps']
-                  if s.get('uses', '').startswith('actions/upload-artifact@'))
-    assert upload['uses'] == 'actions/upload-artifact@v7'
-    assert upload['with'] == {
-        'name': 'runtime-bundle-${{ matrix.platform }}',
-        'path': '${{ runner.temp }}/bundles/*',
-        'if-no-files-found': 'error',
-    }
-    text = str(workflow)
-    assert 'softprops/action-gh-release' not in text and 'gh release' not in text
-    assert 'release_platforms' in text and 'runtime_bundle.lock.json' in text
-    assert '--require-clean' in text and 'OM_TEST_RUNTIME_BUNDLE' in text
-    release = workflows()['guardrails.yml']['jobs']
-    assert release['plan']['outputs']['has_release_bundles'] == '${{ steps.release.outputs.has_release_bundles }}'
-    assert release['guardrails']['outputs']['has_release_bundles'] == '${{ needs.plan.outputs.has_release_bundles }}'
-    assert release['bundles']['needs'] == 'plan'
-    assert "needs.plan.outputs.has_release_bundles == 'true'" in release['bundles']['if']
-    assert release['bundles']['with']['release-platforms-only'] == 'true'
-    assert release['bundles']['permissions'] == {'contents': 'read'}
-    append = release['publish-bundles']
-    assert append['needs'] == ['guardrails', 'release', 'bundles']
-    assert "always()" in append['if'] and "outputs.published == 'success'" in append['if']
-    assert "outputs.published == 'failure'" in append['if']
-    steps = append['steps']
-    verify = next(i for i, s in enumerate(steps) if '--bundle-dir runtime-bundles' in s.get('run', '') and 'release_check.py' in s.get('run', ''))
-    upload = next(i for i, s in enumerate(steps) if 'gh release upload' in s.get('run', ''))
-    ready = next(i for i, s in enumerate(steps) if s.get('id') == 'ready')
-    assert verify < upload < ready
-    assert 'runtime-target' in steps[upload]['run']
-    assert steps[ready]['env'] == {'HAS_RELEASE_BUNDLES': '${{ needs.guardrails.outputs.has_release_bundles }}'}
-    assert '${{' not in steps[ready]['run']
-    assert '--state ready --bundle-dir runtime-bundles' in steps[ready]['run']
-    assert 'python .github/ci/runtime_release.py update --state ready\n' in steps[ready]['run']
-    assert 'elif [ "$HAS_RELEASE_BUNDLES" = "false" ]; then' in steps[ready]['run']
-    assert 'exit 1' in steps[ready]['run']
-    failure = steps[-1]
-    assert "always() && steps.ready.outcome != 'success'" in failure['if']
-    assert '--state failed' in failure['run']
-    assert 'exit 1' in failure['run']
-    assert 'gh release create' not in str(append) and 'git tag' not in str(append)
-
-
-def test_runtime_build_overlaps_native_gate_without_gating_source_publication():
-    files = workflows()
-    jobs = files['guardrails.yml']['jobs']
-    def ancestors(name, visiting=()):
-        assert name not in visiting, f'cyclic workflow dependency: {visiting + (name,)}'
-        needs = jobs[name].get('needs', [])
-        needs = [needs] if isinstance(needs, str) else needs
-        return set(needs).union(*(ancestors(parent, visiting + (name,)) for parent in needs))
-    assert ancestors('bundles') == {'plan'}
-    assert 'bundles' not in ancestors('release')
-    assert {'guardrails', 'release', 'bundles'} <= ancestors('publish-bundles')
-    builder = jobs['bundles']
-    assert "github.event_name != 'pull_request'" in builder['if']
-    assert "needs.plan.outputs.release_tag != ''" in builder['if']
-    assert "needs.plan.outputs.has_release_bundles == 'true'" in builder['if']
-    assert builder['uses'] == './.github/workflows/runtime-bundle.yml'
-    assert sum(job.get('uses') == './.github/workflows/runtime-bundle.yml'
-               for workflow in files.values() for job in workflow['jobs'].values()) == 1
-    assert set(files['_release-reusable.yml']['jobs']) == {'release'}
-    output = files['_release-reusable.yml']['on']['workflow_call']['outputs']['published']
-    assert output['value'] == '${{ jobs.release.outputs.published }}'
-    assert files['_release-reusable.yml']['jobs']['release']['outputs']['published'] == '${{ steps.publish.outcome }}'
-
-
-def test_runtime_appender_handles_build_failure_without_upload_and_preserves_tag_identity():
-    jobs = workflows()['guardrails.yml']['jobs']
-    append = jobs['publish-bundles']
-    assert 'needs.bundles.result' not in append['if']  # failure still updates existing release status
-    assert append['env']['RELEASE_TAG'] == '${{ needs.guardrails.outputs.release_tag }}'
-    assert append['concurrency'] == {'group': 'release-${{ github.repository }}-${{ needs.guardrails.outputs.release_tag }}',
-                                     'cancel-in-progress': 'false'}
-    assert append['permissions'] == {'contents': 'write', 'actions': 'read'}
-    steps = append['steps']
-    bundle_only_steps = [
-        step for step in steps
-        if step.get('uses') == 'actions/download-artifact@v7'
-        or 'scripts/release_check.py' in step.get('run', '')
-        or 'gh release upload' in step.get('run', '')
-    ]
-    assert len(bundle_only_steps) == 3
-    assert all(
-        step['if'] == "${{ needs.release.result == 'success' && needs.guardrails.outputs.has_release_bundles == 'true' && needs.bundles.result == 'success' }}"
-        for step in bundle_only_steps
-    )
-    ready = next(step for step in steps if step.get('id') == 'ready')
-    assert ready['if'] == (
-        "${{ needs.release.result == 'success' && "
-        "((needs.guardrails.outputs.has_release_bundles == 'true' && needs.bundles.result == 'success') "
-        "|| (needs.guardrails.outputs.has_release_bundles == 'false' && needs.bundles.result == 'skipped')) }}"
-    )
-    assert "always() && steps.ready.outcome != 'success'" in steps[-1]['if']
-    assert '--state failed' in steps[-1]['run']
-    assert 'exit 1' in steps[-1]['run']
-    assert 'inputs.tag' not in str(append)
+def test_runtime_bundle_workflow_and_guardrails_bundle_jobs_are_retired():
+    assert not (ROOT / '.github/workflows/runtime-bundle.yml').exists()
+    assert not (ROOT / 'scripts/build_runtime_bundle.py').exists()
+    assert not (ROOT / 'scripts/runtime_bundle.lock.json').exists()
+    guard = workflows()['guardrails.yml']
+    jobs = guard['jobs']
+    assert set(jobs) == {'plan', 'checks', 'regression', 'guardrails', 'release'}
+    assert 'has_release_bundles' not in str(guard)
+    assert 'runtime-bundle.yml' not in str(guard)
+    assert jobs['release']['needs'] == 'guardrails'
     assert jobs['release']['with']['tag'] == '${{ needs.guardrails.outputs.release_tag }}'
 
 
@@ -435,40 +352,7 @@ def _python3_shim_env(tmp_path: Path, extra: dict[str, str]) -> dict[str, str]:
     return env
 
 
-def test_runtime_bundle_plan_script_handles_empty_release_platforms_and_manual_dispatch(tmp_path):
-    workflow = yaml.load((ROOT / '.github/workflows/runtime-bundle.yml').read_text(), Loader=yaml.BaseLoader)
-    script = next(step['run'] for step in workflow['jobs']['plan']['steps'] if step.get('id') == 'matrix')
-
-    # Default lockfile with RELEASE_ONLY=true produces has_targets=false and empty matrix (build skipped).
-    out_release = tmp_path / "out-release.txt"
-    proc = subprocess.run(
-        ["bash", "-euo", "pipefail", "-c", script],
-        cwd=ROOT,
-        env=_python3_shim_env(tmp_path, {"RELEASE_ONLY": "true", "GITHUB_OUTPUT": str(out_release)}),
-        capture_output=True, text=True, timeout=15,
-    )
-    assert proc.returncode == 0, proc.stdout + proc.stderr
-    parsed = dict(line.split("=", 1) for line in out_release.read_text().splitlines())
-    assert parsed["has_targets"] == "false"
-    assert json.loads(parsed["matrix"]) == {"include": []}
-
-    # Manual workflow_dispatch (RELEASE_ONLY="") retains full platform matrix including macos-arm64.
-    out_dispatch = tmp_path / "out-dispatch.txt"
-    proc_dispatch = subprocess.run(
-        ["bash", "-euo", "pipefail", "-c", script],
-        cwd=ROOT,
-        env=_python3_shim_env(tmp_path, {"RELEASE_ONLY": "", "GITHUB_OUTPUT": str(out_dispatch)}),
-        capture_output=True, text=True, timeout=15,
-    )
-    assert proc_dispatch.returncode == 0, proc_dispatch.stdout + proc_dispatch.stderr
-    parsed_dispatch = dict(line.split("=", 1) for line in out_dispatch.read_text().splitlines())
-    assert parsed_dispatch["has_targets"] == "true"
-    entries = json.loads(parsed_dispatch["matrix"])["include"]
-    assert {entry["platform"] for entry in entries} == {"linux-x86_64", "macos-arm64", "macos-x86_64"}
-    assert any(entry == {"platform": "macos-arm64", "runner": "macos-15"} for entry in entries)
-
-
-def test_guardrails_plan_script_emits_has_release_bundles_for_workflow_call_tag(tmp_path):
+def test_guardrails_plan_script_emits_tag_only_for_workflow_call(tmp_path):
     workflow = workflows()['guardrails.yml']
     script = next(step['run'] for step in workflow['jobs']['plan']['steps'] if step.get('id') == 'release')
     out_file = tmp_path / "plan-output.txt"
@@ -484,21 +368,35 @@ def test_guardrails_plan_script_emits_has_release_bundles_for_workflow_call_tag(
     )
     assert proc.returncode == 0, proc.stdout + proc.stderr
     parsed = dict(line.split("=", 1) for line in out_file.read_text().splitlines())
-    assert parsed == {"tag": TAG, "has_release_bundles": "false"}
+    assert parsed == {"tag": TAG}
 
 
-def test_core_publication_is_independent_and_explicitly_defers_runtime_bundles():
+def test_core_publication_verifies_all_13_assets_and_finalizes_ready_or_failed():
     jobs = workflows()['_release-reusable.yml']['jobs']
     core = jobs['release']
     assert 'needs' not in core
     steps = core['steps']
     assert not any(s.get('uses', '').startswith('actions/download-artifact@') for s in steps)
     metadata = next(s for s in steps if s.get('name') == 'Validate release metadata')
-    assert '--defer-runtime-bundles' in metadata['run']
+    assert '--defer-runtime-bundles' not in metadata['run']
     assert 'runtime_release.py prepare-notes' in metadata['run']
     publish = next(s for s in steps if s.get('id') == 'publish')
     files = publish['with']['files']
     assert all(name in files for name in ('options-monitor-', 'om-schema.json', 'VERSION', 'plugin-wheels/*'))
     assert 'om-agent-spec.json' not in files
     assert 'runtime-bundles/*' not in files
-    assert '--defer-runtime-bundles' in steps[-1]['run']
+    readback_step = next(s for s in steps if s.get('id') == 'readback')
+    assert '--defer-runtime-bundles' not in readback_step['run']
+    assert '--archive "options-monitor-${RELEASE_TAG}.tar.gz"' in readback_step['run']
+    assert '--schema-file /tmp/om-schema.json' in readback_step['run']
+    assert '--version-file VERSION' in readback_step['run']
+    ready_step = next(s for s in steps if s.get('id') == 'ready')
+    assert 'runtime_release.py update --state ready' in ready_step['run']
+    failure_step = steps[-1]
+    assert (
+        "always() && (steps.publish.outcome == 'success' || steps.publish.outcome == 'failure' "
+        "|| steps.publish.outcome == 'cancelled') && steps.ready.outcome != 'success'"
+    ) in failure_step['if']
+    assert "steps.publish.outcome == 'skipped'" not in failure_step['if']
+    assert 'runtime_release.py update --state failed' in failure_step['run']
+    assert 'exit 1' in failure_step['run']

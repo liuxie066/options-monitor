@@ -42,11 +42,16 @@ def _restart_command_recorder(calls):
 @pytest.mark.parametrize("target", ["systemd", "launchd"])
 @pytest.mark.parametrize("market", ["us", "hk"])
 def test_packaged_auto_close_service_entrypoint_runs_help(tmp_path: Path, target: str, market: str) -> None:
-    from scripts import build_runtime_bundle as builder
+    import tarfile
 
+    source_root = Path(__file__).resolve().parents[2]
     repo = tmp_path / "运行包 with spaces"
+    repo.mkdir()
     runtime = tmp_path / "instance"
-    builder.copy_source(Path(__file__).resolve().parents[2], repo)
+    archive = tmp_path / "product.tar"
+    subprocess.run(["git", "-C", str(source_root), "archive", "--format=tar", "-o", str(archive), "HEAD"], check=True)
+    with tarfile.open(archive) as tar:
+        tar.extractall(repo, filter="data")
     bundle = _render_bundle(repo, runtime, target=target, accounts=["lx"], markets=[market])
     files = {item["relative_path"]: item["content"] for item in bundle["files"]}
     if target == "systemd":

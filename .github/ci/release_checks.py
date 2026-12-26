@@ -264,24 +264,45 @@ def core_publication_assets(tag: str) -> tuple[set[str], set[str]]:
         raise EvidenceError("invalid release tag") from None
     plugin_assets = {CATALOG, NOTES} | {_asset(distribution, package_version) for _, distribution, _, _ in OFFICIAL_PLUGINS}
     core_assets = {f"options-monitor-{tag}.tar.gz", "om-schema.json", "VERSION"} | plugin_assets
-    return core_assets, plugin_assets
+    return core_assets, core_assets
 
 
-def readback(api, tag, sha, *, plugin_dir=Path("plugin-wheels"), runtime_pending=False, base=None):
+def readback(
+    api,
+    tag,
+    sha,
+    *,
+    plugin_dir=Path("plugin-wheels"),
+    archive_path=None,
+    schema_path=None,
+    version_path=None,
+):
     try:
         catalog = verify_publication(plugin_dir, tag=tag, commit=sha)
     except ValueError:
         raise EvidenceError("local plugin publication set invalid or missing") from None
-    from src.application.runtime_bundle import publication_assets
-    repo_base = Path(base) if base is not None else Path(__file__).resolve().parents[2]
-    runtime_assets = set() if runtime_pending else publication_assets(repo_base, tag)
     plugin_assets = {CATALOG, NOTES} | {e["asset"] for e in catalog["plugins"]}
-    required = {f"options-monitor-{tag}.tar.gz", "om-schema.json", "VERSION"} | runtime_assets | plugin_assets
+    archive_name = f"options-monitor-{tag}.tar.gz"
+    required = {archive_name, "om-schema.json", "VERSION"} | plugin_assets
     local_files = {name: plugin_dir / name for name in plugin_assets}
-    local_files.update({name: Path("runtime-bundles") / name for name in runtime_assets
-                        if (Path("runtime-bundles") / name).is_file()})
-    return readback_assets(api, tag, sha, required=required, hashed_assets=runtime_assets | plugin_assets,
-                           local_files=local_files)
+    for name, candidate in (
+        (archive_name, archive_path),
+        ("om-schema.json", schema_path),
+        ("VERSION", version_path),
+    ):
+        if candidate is not None:
+            path = Path(candidate)
+            if not path.is_file():
+                raise EvidenceError(f"local core release artifact missing: {name}")
+            local_files[name] = path
+    return readback_assets(
+        api,
+        tag,
+        sha,
+        required=required,
+        hashed_assets=required,
+        local_files=local_files,
+    )
 
 
 def readback_core(api, tag, sha):
@@ -289,25 +310,16 @@ def readback_core(api, tag, sha):
     return readback_assets(api, tag, sha, required=required, hashed_assets=hashed, local_files={})
 
 
-def readback_runtime(api, tag, sha, *, bundle_dir, base=None):
-    from src.application.runtime_bundle import publication_assets, validate_publication_set
-    repo_base = Path(base) if base is not None else Path(__file__).resolve().parents[2]
-    names = publication_assets(repo_base, tag)
-    if not names:
-        raise EvidenceError("no release platforms configured for runtime readback")
-    validate_publication_set(repo_base, bundle_dir, tag=tag, commit=sha)
-    return readback_assets(api, tag, sha, required=names, hashed_assets=names,
-                           local_files={name: bundle_dir / name for name in names})
-
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=("identity", "before-publish", "readback", "runtime-target"))
-    parser.add_argument("--defer-runtime-bundles", action="store_true")
+    parser.add_argument("mode", choices=("identity", "before-publish", "readback"))
+    parser.add_argument("--archive", type=Path, default=None)
+    parser.add_argument("--schema-file", type=Path, default=None)
+    parser.add_argument("--version-file", type=Path, default=None)
     args = parser.parse_args()
     mode = args.mode
-    if args.defer_runtime_bundles and mode != "readback":
-        parser.error("--defer-runtime-bundles requires readback")
+    if mode != "readback" and any(v is not None for v in (args.archive, args.schema_file, args.version_file)):
+        parser.error("--archive/--schema-file/--version-file require readback")
     try:
         repo, sha, tag = (os.environ.get(k, "") for k in ("GITHUB_REPOSITORY", "GITHUB_SHA", "RELEASE_TAG"))
         head = subprocess.run(["git", "rev-parse", "HEAD"], check=True, capture_output=True,
@@ -316,18 +328,20 @@ def main():
         api = GitHubReads(os.environ.get("GH_TOKEN", ""))
         allow_missing = os.environ.get("GITHUB_REF_TYPE") != "tag"
         if mode == "readback":
-            readback(api, tag, sha, runtime_pending=args.defer_runtime_bundles)
-        elif mode == "runtime-target":
-            existing_release(api, tag, sha)
+            readback(
+                api,
+                tag,
+                sha,
+                archive_path=args.archive,
+                schema_path=args.schema_file,
+                version_path=args.version_file,
+            )
         else:
             if mode == "before-publish":
                 verify_publication(Path("plugin-wheels"), tag=tag, commit=sha)
                 wait_codeql(api, sha)
             check_tag(api, tag, sha, allow_missing=allow_missing)
-        if args.defer_runtime_bundles:
-            print("core publication verified; runtime_bundles=pending (not validated)")
-        else:
-            print("publication verified" if mode == "readback" else "release evidence verified")
+        print("publication verified" if mode == "readback" else "release evidence verified")
         return 0
     except EvidenceError as exc:
         print("publication outcome unknown or incomplete" if mode == "readback" else str(exc), file=sys.stderr)

@@ -83,7 +83,7 @@ def run_setup_check(
     )
 
     bundle_declared = any(path.exists() or path.is_symlink() for path in (root / runtime_bundle.MANIFEST, root / "runtime"))
-    bundle_repair = "Reinstall a verified complete runtime bundle with scripts/install.sh."
+    bundle_repair = "Reinstall options-monitor with scripts/install.sh."
     if bundle_declared:
         try:
             manifest = runtime_bundle.load_manifest(

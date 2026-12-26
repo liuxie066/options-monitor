@@ -59,13 +59,6 @@ def parse_args() -> argparse.Namespace:
         default=None,
         help="optional release delta manifest path; requires --require-delta-coverage",
     )
-    runtime = parser.add_mutually_exclusive_group()
-    runtime.add_argument("--bundle-dir", type=Path, help="verify complete qualified runtime publication artifacts")
-    runtime.add_argument(
-        "--defer-runtime-bundles",
-        action="store_true",
-        help="validate core release metadata while explicitly leaving runtime bundles pending",
-    )
     return parser.parse_args()
 
 
@@ -106,14 +99,6 @@ def main() -> int:
         except ReleaseDeltaCoverageError as exc:
             raise SystemExit(f"[RELEASE_ERROR] {exc.reason_code}: {exc.message}") from exc
 
-    bundle_platforms: list[str] | None = None
-    if args.bundle_dir:
-        import subprocess
-        from src.application.runtime_bundle import release_platforms, validate_publication_set
-        commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=base, text=True).strip()
-        validate_publication_set(base, args.bundle_dir, tag=f"v{version}", commit=commit)
-        bundle_platforms = release_platforms(base)
-
     if args.render_notes_out:
         out_path = Path(args.render_notes_out).expanduser().resolve()
         out_path.write_text(render_release_notes(version=version, evidence=parsed["evidence"]), encoding="utf-8")
@@ -127,15 +112,7 @@ def main() -> int:
             f"{coverage_summary['no_release_note_count']} no-note dispositions, "
             f"{coverage_summary['design_evidence_count']} design dispositions",
         )
-    if args.defer_runtime_bundles:
-        print(f"[RELEASE_CORE_OK] release metadata valid for {version}; runtime_bundles=pending (not validated)")
-    elif args.bundle_dir:
-        if bundle_platforms:
-            print(f"[RELEASE_OK] release metadata valid for {version}; runtime_bundles=ready (fully validated)")
-        else:
-            print(f"[RELEASE_OK] release metadata valid for {version}; runtime_bundles=none (no release platforms configured)")
-    else:
-        print(f"[OK] release metadata valid for {version}; runtime_bundles=not_checked")
+    print(f"[OK] release metadata valid for {version}")
     return 0
 
 

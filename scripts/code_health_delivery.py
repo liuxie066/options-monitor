@@ -629,10 +629,6 @@ def observe_release(root, config, folder, deadline, command, task):
     assets = [row for page in assets for row in page]
     names = [row["name"] for row in assets if row.get("state") == "uploaded" and row.get("size", 0) > 0]
     required = {f"options-monitor-{tag}.tar.gz", "om-schema.json", "VERSION", "om-plugins.json", "om-plugins.md"}
-    lock = json.loads((Path(task["worktree"]) / "scripts/runtime_bundle.lock.json").read_text())
-    for platform in lock["release_platforms"]:
-        stem = f"options-monitor-{tag}-{platform}.tar.gz"
-        required.update({stem, stem + ".sha256", stem + ".manifest.json", stem + ".qualification.json"})
     if not required.issubset(names) or any(names.count(name) != 1 for name in required) or len([n for n in names if n.endswith(".whl")]) != 7:
         raise ValueError("release assets are incomplete or duplicated")
     result = {**task, "status": "released", "merge_commit": sha, "release_url": release["html_url"],
