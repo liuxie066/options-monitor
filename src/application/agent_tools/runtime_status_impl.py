@@ -43,7 +43,6 @@ from src.application.trades.state_reconcile import (
     trade_intake_preview_read_scope,
 )
 from src.application.payload_helpers import as_dict as _dict
-from src.application.payload_helpers import first_text as _first_text
 from src.application.payload_helpers import nested as _nested
 from src.application.payload_helpers import parse_utc as _parse_utc
 

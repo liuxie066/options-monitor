@@ -246,6 +246,289 @@ def enrich_close_advice_required_data_plan_bounded(
     return None
 
 
+def _collect_account_advice_positions(
+    *,
+    account: str,
+    expected_broker: str | None,
+    market_dates: Mapping[str, date],
+    position_records: list[dict[str, Any]],
+    manual_positions: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    if manual_positions and position_records:
+        raise CloseAdviceRequiredDataPlanError("manual and ledger position modes are exclusive per account")
+    positions: list[dict[str, Any]] = []
+    for record in position_records:
+        try:
+            view = position_lot_risk_view(record)
+            market_hint = str(symbol_market(view.canonical_underlying_symbol) or "").upper()
+            if market_hint not in market_dates:
+                continue
+            as_of_date = market_dates[market_hint]
+            view = position_lot_risk_view(record, as_of_date=as_of_date)
+            if not view.fields or not view.is_open or int(view.contracts_open or 0) <= 0:
+                continue
+            if normalize_account(view.account) != account:
+                continue
+            if expected_broker and normalize_broker(view.broker) != expected_broker:
+                continue
+            positions.append(view.as_open_position_min(as_of_date=as_of_date))
+        except Exception:
+            continue
+    for position in manual_positions:
+        if (position.get("input_source") != "user_provided"
+            or not str(position.get("input_id") or "").strip()
+            or position.get("lot_id") or position.get("record_id")
+            or normalize_account(position.get("account")) != account
+            or (expected_broker and normalize_broker(position.get("broker")) != expected_broker)):
+            raise CloseAdviceRequiredDataPlanError("manual position identity/account/broker mismatch")
+        positions.append(dict(position))
+    return positions
+
+
+def _build_position_advice_requirement(
+    *,
+    account: str,
+    position: Mapping[str, Any],
+    position_key: str,
+    config: Mapping[str, Any],
+    base_config: Mapping[str, Any],
+    market_dates: Mapping[str, date],
+    market_allow: set[str],
+    blocked_markets: Mapping[str, Mapping[str, str]],
+    effective_stop_profit: bool,
+    include_roll_candidates: bool,
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+    if str(position.get("side") or "").strip().lower() != "short":
+        return None, None
+    symbol = canonical_symbol(position.get("symbol")) or str(
+        position.get("symbol") or ""
+    ).strip().upper()
+    market = str(symbol_market(symbol) or "").strip().upper()
+    if market not in market_dates or (market_allow and market not in market_allow):
+        return None, None
+    as_of_date = market_dates[market]
+    expiration = normalize_contract_expiration(
+        position.get("expiration_ymd")
+        or position.get("expiration"),
+        fallback_raw=False,
+    )
+    option_type = normalize_contract_option_type(
+        position.get("option_type"),
+        fallback_raw=False,
+    )
+    strike = _canonical_strike(position.get("strike"))
+    lot_id = str(position.get("lot_id") or position.get("record_id") or "").strip()
+    try:
+        expiration_date = datetime.strptime(
+            str(expiration or ""),
+            "%Y-%m-%d",
+        ).date()
+    except ValueError:
+        expiration_date = None
+    if expiration_date is None or expiration_date < as_of_date:
+        return None, None
+    is_expiry_day = expiration_date == as_of_date
+    core_risk_only = is_expiry_day or (not effective_stop_profit)
+    allow_roll_here = include_roll_candidates and effective_stop_profit and not is_expiry_day
+    if not (position_key and symbol and option_type in {"put", "call"} and strike):
+        return None, {
+            "reason": "required_data_position_identity_invalid",
+            "position_lot_id": lot_id or None,
+            "input_source": position.get("input_source") or "ledger",
+            "input_id": position.get("input_id"),
+            "quote_key": None,
+        }
+    binding, binding_error = resolve_position_fetch_binding(
+        symbol=symbol,
+        account_config=config,
+        base_config=base_config,
+        roll_option_type=option_type if allow_roll_here else None,
+    )
+    quote_key = "|".join(
+        contract_key(
+            symbol,
+            option_type,
+            expiration,
+            strike,
+            option_type_fallback_raw=False,
+            expiration_fallback_raw=False,
+        )
+    )
+    blocked_reason = blocked_markets.get(account, {}).get(market)
+    if blocked_reason:
+        return None, {
+            "reason": blocked_reason,
+            "position_lot_id": lot_id,
+            "input_source": position.get("input_source") or "ledger",
+            "input_id": position.get("input_id"),
+            "quote_key": quote_key,
+        }
+    requirement: dict[str, Any] = {
+        "position_lot_id": lot_id or None,
+        "input_source": position.get("input_source") or "ledger",
+        "input_id": position.get("input_id"),
+        "input_as_of_utc": _utc_iso(position["input_as_of_utc"]) if isinstance(position.get("input_as_of_utc"), datetime) else position.get("input_as_of_utc"),
+        "position_economics_sha256": position_economics_sha256(position),
+        "market": market,
+        "symbol": symbol,
+        "option_type": option_type,
+        "expiration": expiration,
+        "strike": strike,
+        "requires_realized_volatility": False,
+        "quote_key": quote_key,
+        "planning_status": (
+            "ready" if binding_error is None else "unavailable"
+        ),
+    }
+    if core_risk_only:
+        requirement["requirement_purpose"] = "core_risk_only"
+    if binding is not None:
+        if allow_roll_here:
+            max_dte = binding.pop("roll_max_dte")
+            requirement["roll_scope"] = {
+                "max_dte": max_dte,
+                "max_new_expiration": (as_of_date + timedelta(days=max_dte)).isoformat(),
+                "direction": "up" if option_type == "call" else "down",
+            }
+        requirement["fetch_binding"] = binding
+    if binding_error is not None:
+        requirement["planning_reason"] = binding_error
+    requirement["requirement_id"] = _requirement_id(
+        account=account,
+        requirement=requirement,
+    )
+    error_entry = (
+        {
+            "reason": binding_error,
+            "position_lot_id": lot_id,
+            "input_source": position.get("input_source") or "ledger",
+            "input_id": position.get("input_id"),
+            "quote_key": quote_key,
+            "requirement_id": requirement["requirement_id"],
+        }
+        if binding_error is not None
+        else None
+    )
+    return requirement, error_entry
+
+
+def _build_account_close_advice_plan(
+    *,
+    account: str,
+    config: dict[str, Any],
+    base_config: Mapping[str, Any],
+    market_dates: Mapping[str, date],
+    market_allow: set[str],
+    unavailable: Mapping[str, str],
+    blocked_markets: Mapping[str, Mapping[str, str]],
+    position_records: list[dict[str, Any]],
+    manual_positions: list[dict[str, Any]],
+    include_roll_candidates: bool,
+) -> dict[str, Any]:
+    close_cfg = (
+        config.get("close_advice")
+        if isinstance(config.get("close_advice"), Mapping)
+        else {}
+    )
+    enabled = bool(close_cfg.get("enabled", False))
+    core_risk_allowed = bool(close_cfg.get("core_risk_enabled", True))
+    plugin_state = position_advice_plugin_status(config) if enabled else "disabled"
+    effective_stop_profit = enabled and plugin_state == "available"
+    if not enabled and not core_risk_allowed:
+        return {
+            "close_advice_enabled": False,
+            "status": "not_applicable",
+            "requirements": [],
+            "planning_errors": [],
+        }
+    if enabled and not effective_stop_profit and not core_risk_allowed:
+        return {
+            "close_advice_enabled": True, "status": "unavailable", "requirements": [],
+            "planning_errors": [{"reason": "position_advice_plugin_unavailable",
+                                 "position_lot_id": None, "quote_key": None}],
+        }
+    if account in unavailable:
+        if not enabled:
+            return {
+                "close_advice_enabled": False,
+                "status": "not_applicable",
+                "requirements": [],
+                "planning_errors": [],
+            }
+        return {
+            "close_advice_enabled": True,
+            "status": "unavailable",
+            "requirements": [],
+            "planning_errors": [
+                {
+                    "reason": unavailable[account],
+                    "position_lot_id": None,
+                    "quote_key": None,
+                }
+            ],
+        }
+
+    portfolio_cfg = (
+        config.get("portfolio")
+        if isinstance(config.get("portfolio"), Mapping)
+        else {}
+    )
+    expected_broker = normalize_broker(portfolio_cfg.get("broker"))
+    positions = _collect_account_advice_positions(
+        account=account,
+        expected_broker=expected_broker,
+        market_dates=market_dates,
+        position_records=position_records,
+        manual_positions=manual_positions,
+    )
+    if not enabled and not any(
+        str(pos.get("side") or "").strip().lower() == "short" for pos in positions
+    ):
+        return {
+            "close_advice_enabled": False,
+            "status": "not_applicable",
+            "requirements": [],
+            "planning_errors": [],
+        }
+    requirements: list[dict[str, Any]] = []
+    errors: list[dict[str, Any]] = []
+    seen_positions: set[str] = set()
+    for position in positions:
+        position_key = advice_position_key(position)
+        if position_key in seen_positions:
+            raise CloseAdviceRequiredDataPlanError("duplicate advice position identity")
+        if position_key:
+            seen_positions.add(position_key)
+        requirement, error_entry = _build_position_advice_requirement(
+            account=account,
+            position=position,
+            position_key=position_key,
+            config=config,
+            base_config=base_config,
+            market_dates=market_dates,
+            market_allow=market_allow,
+            blocked_markets=blocked_markets,
+            effective_stop_profit=effective_stop_profit,
+            include_roll_candidates=include_roll_candidates,
+        )
+        if requirement is not None:
+            requirements.append(requirement)
+        if error_entry is not None:
+            errors.append(error_entry)
+    account_entry: dict[str, Any] = {
+        "close_advice_enabled": enabled,
+        "status": "ready",
+        "requirements": requirements,
+        "planning_errors": errors,
+    }
+    if not effective_stop_profit:
+        account_entry["stop_profit_enabled"] = False
+        account_entry["core_risk_enabled"] = True
+        if enabled and plugin_state != "available":
+            account_entry["stop_profit_plugin_status"] = plugin_state
+    return account_entry
+
+
 def build_close_advice_required_data_plan(
     *,
     run_id: str,
@@ -289,236 +572,18 @@ def build_close_advice_required_data_plan(
         account = normalize_account(raw_account)
         if not account:
             continue
-        config = dict(account_configs[raw_account])
-        close_cfg = (
-            config.get("close_advice")
-            if isinstance(config.get("close_advice"), Mapping)
-            else {}
+        accounts[account] = _build_account_close_advice_plan(
+            account=account,
+            config=dict(account_configs[raw_account]),
+            base_config=base_config,
+            market_dates=market_dates,
+            market_allow=market_allow,
+            unavailable=unavailable,
+            blocked_markets=blocked_markets,
+            position_records=list(position_records_by_account.get(account, [])),
+            manual_positions=list((manual_positions_by_account or {}).get(account, [])),
+            include_roll_candidates=include_roll_candidates,
         )
-        enabled = bool(close_cfg.get("enabled", False))
-        core_risk_allowed = bool(close_cfg.get("core_risk_enabled", True))
-        plugin_state = position_advice_plugin_status(config) if enabled else "disabled"
-        effective_stop_profit = enabled and plugin_state == "available"
-        if not enabled and not core_risk_allowed:
-            accounts[account] = {
-                "close_advice_enabled": False,
-                "status": "not_applicable",
-                "requirements": [],
-                "planning_errors": [],
-            }
-            continue
-        if enabled and not effective_stop_profit and not core_risk_allowed:
-            accounts[account] = {
-                "close_advice_enabled": True, "status": "unavailable", "requirements": [],
-                "planning_errors": [{"reason": "position_advice_plugin_unavailable",
-                                     "position_lot_id": None, "quote_key": None}],
-            }
-            continue
-        if account in unavailable:
-            if not enabled:
-                accounts[account] = {
-                    "close_advice_enabled": False,
-                    "status": "not_applicable",
-                    "requirements": [],
-                    "planning_errors": [],
-                }
-                continue
-            accounts[account] = {
-                "close_advice_enabled": True,
-                "status": "unavailable",
-                "requirements": [],
-                "planning_errors": [
-                    {
-                        "reason": unavailable[account],
-                        "position_lot_id": None,
-                        "quote_key": None,
-                    }
-                ],
-            }
-            continue
-
-        requirements: list[dict[str, Any]] = []
-        errors: list[dict[str, Any]] = []
-        portfolio_cfg = (
-            config.get("portfolio")
-            if isinstance(config.get("portfolio"), Mapping)
-            else {}
-        )
-        expected_broker = normalize_broker(portfolio_cfg.get("broker"))
-        if (manual_positions_by_account or {}).get(account) and position_records_by_account.get(account):
-            raise CloseAdviceRequiredDataPlanError("manual and ledger position modes are exclusive per account")
-        positions: list[dict[str, Any]] = []
-        for record in position_records_by_account.get(account, []):
-            try:
-                view = position_lot_risk_view(record)
-                market_hint = str(symbol_market(view.canonical_underlying_symbol) or "").upper()
-                if market_hint not in market_dates:
-                    continue
-                as_of_date = market_dates[market_hint]
-                view = position_lot_risk_view(record, as_of_date=as_of_date)
-                if not view.fields or not view.is_open or int(view.contracts_open or 0) <= 0:
-                    continue
-                if normalize_account(view.account) != account:
-                    continue
-                if expected_broker and normalize_broker(view.broker) != expected_broker:
-                    continue
-                positions.append(view.as_open_position_min(as_of_date=as_of_date))
-            except Exception:
-                continue
-        for position in (manual_positions_by_account or {}).get(account, []):
-            if (position.get("input_source") != "user_provided"
-                or not str(position.get("input_id") or "").strip()
-                or position.get("lot_id") or position.get("record_id")
-                or normalize_account(position.get("account")) != account
-                or (expected_broker and normalize_broker(position.get("broker")) != expected_broker)):
-                raise CloseAdviceRequiredDataPlanError("manual position identity/account/broker mismatch")
-            positions.append(dict(position))
-        if not enabled and not any(
-            str(pos.get("side") or "").strip().lower() == "short" for pos in positions
-        ):
-            accounts[account] = {
-                "close_advice_enabled": False,
-                "status": "not_applicable",
-                "requirements": [],
-                "planning_errors": [],
-            }
-            continue
-        seen_positions: set[str] = set()
-        for position in positions:
-            position_key = advice_position_key(position)
-            if position_key in seen_positions:
-                raise CloseAdviceRequiredDataPlanError("duplicate advice position identity")
-            if position_key:
-                seen_positions.add(position_key)
-            if str(position.get("side") or "").strip().lower() != "short":
-                continue
-            symbol = canonical_symbol(position.get("symbol")) or str(
-                position.get("symbol") or ""
-            ).strip().upper()
-            market = str(symbol_market(symbol) or "").strip().upper()
-            if market not in market_dates or (market_allow and market not in market_allow):
-                continue
-            as_of_date = market_dates[market]
-            expiration = normalize_contract_expiration(
-                position.get("expiration_ymd")
-                or position.get("expiration"),
-                fallback_raw=False,
-            )
-            option_type = normalize_contract_option_type(
-                position.get("option_type"),
-                fallback_raw=False,
-            )
-            strike = _canonical_strike(position.get("strike"))
-            lot_id = str(position.get("lot_id") or position.get("record_id") or "").strip()
-            try:
-                expiration_date = datetime.strptime(
-                    str(expiration or ""),
-                    "%Y-%m-%d",
-                ).date()
-            except ValueError:
-                expiration_date = None
-            if expiration_date is None or expiration_date < as_of_date:
-                continue
-            is_expiry_day = expiration_date == as_of_date
-            core_risk_only = is_expiry_day or (not effective_stop_profit)
-            allow_roll_here = include_roll_candidates and effective_stop_profit and not is_expiry_day
-            if not (position_key and symbol and option_type in {"put", "call"} and strike):
-                errors.append(
-                    {
-                        "reason": "required_data_position_identity_invalid",
-                        "position_lot_id": lot_id or None,
-                        "input_source": position.get("input_source") or "ledger",
-                        "input_id": position.get("input_id"),
-                        "quote_key": None,
-                    }
-                )
-                continue
-            binding, binding_error = resolve_position_fetch_binding(
-                symbol=symbol,
-                account_config=config,
-                base_config=base_config,
-                roll_option_type=option_type if allow_roll_here else None,
-            )
-            quote_key = "|".join(
-                contract_key(
-                    symbol,
-                    option_type,
-                    expiration,
-                    strike,
-                    option_type_fallback_raw=False,
-                    expiration_fallback_raw=False,
-                )
-            )
-            blocked_reason = blocked_markets.get(account, {}).get(market)
-            if blocked_reason:
-                errors.append(
-                    {
-                        "reason": blocked_reason,
-                        "position_lot_id": lot_id,
-                        "input_source": position.get("input_source") or "ledger",
-                        "input_id": position.get("input_id"),
-                        "quote_key": quote_key,
-                    }
-                )
-                continue
-            requirement: dict[str, Any] = {
-                "position_lot_id": lot_id or None,
-                "input_source": position.get("input_source") or "ledger",
-                "input_id": position.get("input_id"),
-                "input_as_of_utc": _utc_iso(position["input_as_of_utc"]) if isinstance(position.get("input_as_of_utc"), datetime) else position.get("input_as_of_utc"),
-                "position_economics_sha256": position_economics_sha256(position),
-                "market": market,
-                "symbol": symbol,
-                "option_type": option_type,
-                "expiration": expiration,
-                "strike": strike,
-                "requires_realized_volatility": False,
-                "quote_key": quote_key,
-                "planning_status": (
-                    "ready" if binding_error is None else "unavailable"
-                ),
-            }
-            if core_risk_only:
-                requirement["requirement_purpose"] = "core_risk_only"
-            if binding is not None:
-                if allow_roll_here:
-                    max_dte = binding.pop("roll_max_dte")
-                    requirement["roll_scope"] = {
-                        "max_dte": max_dte,
-                        "max_new_expiration": (as_of_date + timedelta(days=max_dte)).isoformat(),
-                        "direction": "up" if option_type == "call" else "down",
-                    }
-                requirement["fetch_binding"] = binding
-            if binding_error is not None:
-                requirement["planning_reason"] = binding_error
-            requirement["requirement_id"] = _requirement_id(
-                account=account,
-                requirement=requirement,
-            )
-            requirements.append(requirement)
-            if binding_error is not None:
-                errors.append(
-                    {
-                        "reason": binding_error,
-                        "position_lot_id": lot_id,
-                        "input_source": position.get("input_source") or "ledger",
-                        "input_id": position.get("input_id"),
-                        "quote_key": quote_key,
-                        "requirement_id": requirement["requirement_id"],
-                    }
-                )
-        account_entry: dict[str, Any] = {
-            "close_advice_enabled": enabled,
-            "status": "ready",
-            "requirements": requirements,
-            "planning_errors": errors,
-        }
-        if not effective_stop_profit:
-            account_entry["stop_profit_enabled"] = False
-            account_entry["core_risk_enabled"] = True
-            if enabled and plugin_state != "available":
-                account_entry["stop_profit_plugin_status"] = plugin_state
-        accounts[account] = account_entry
 
     payload = {
         "schema_version": CLOSE_ADVICE_REQUIRED_DATA_PLAN_SCHEMA,
@@ -1258,7 +1323,7 @@ def validate_user_provided_scenario_plan(plan: Mapping[str, Any]) -> dict[str, A
     if input_as_of.tzinfo is None:
         raise _scenario_error("scenario plan input time must carry an offset")
     try:
-        as_of_date = date.fromisoformat(str(plan.get("as_of_market_date")))
+        date.fromisoformat(str(plan.get("as_of_market_date")))
     except ValueError as exc:
         raise _scenario_error("scenario plan market date is invalid") from exc
     limit = plan.get("limit")

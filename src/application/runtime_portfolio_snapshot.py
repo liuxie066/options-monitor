@@ -260,9 +260,10 @@ def project_ledger_projection_facts(
     full_keys = {*CURRENT_DECISION_READ_KEYS, "schema_version", "position_lots"}
     if keys == full_keys:
         current_decision = _project_required(read, CURRENT_DECISION_READ_KEYS)
-    elif keys == {"schema_version", "status", "account", "reason", "payload", "position_lots"}:
-        current_decision = {key: read.get(key) for key in CURRENT_DECISION_READ_KEYS}
-    elif keys == {"status", "reason"}:
+    elif keys in (
+        {"schema_version", "status", "account", "reason", "payload", "position_lots"},
+        {"status", "reason"},
+    ):
         current_decision = {key: read.get(key) for key in CURRENT_DECISION_READ_KEYS}
     else:
         _fail("FIELD_INVALID", "current decision read fields do not match a known shape")

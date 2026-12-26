@@ -141,9 +141,7 @@ def collect_storage_runtime_baseline(
         str(research_storage.get("status")),
     }
     overall_status = "complete"
-    if "data_unavailable" in source_statuses or "partial_data" in source_statuses:
-        overall_status = "partial_data"
-    elif "missing" in source_statuses:
+    if "data_unavailable" in source_statuses or "partial_data" in source_statuses or "missing" in source_statuses:
         overall_status = "partial_data"
 
     result: dict[str, Any] = {

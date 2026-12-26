@@ -766,7 +766,7 @@ def test_qa_historical_four_package_rollback_never_downloads_or_installs(
             raise AssertionError("rollback must not " + name)
         return reject
 
-    monkeypatch.setattr(runtime_bundle, "urlopen", deny("download"))
+    monkeypatch.setattr(runtime_bundle, "build_opener", lambda *handlers: type("_O", (), {"open": staticmethod(deny("download"))})())
     monkeypatch.setattr(runtime_bundle, "download_verified", deny("download_verified"))
     monkeypatch.setattr(distribution, "install_plugin", deny("install_plugin"))
     monkeypatch.setattr(upgrade, "_ensure_release_runtime", deny("prepare_or_install_runtime"))
@@ -1046,7 +1046,7 @@ def test_qa_pip_installed_source_rollback_missing_sdk_rejected_before_switch(
         return reject
 
     monkeypatch.setattr(distribution, "install_plugin", deny("rollback installation"))
-    monkeypatch.setattr(runtime_bundle, "urlopen", deny("rollback download"))
+    monkeypatch.setattr(runtime_bundle, "build_opener", lambda *handlers: type("_O", (), {"open": staticmethod(deny("rollback download"))})())
     monkeypatch.setattr(upgrade, "_ensure_release_runtime", deny("rollback runtime preparation"))
     monkeypatch.setattr(upgrade, "_provider_upgrade_selection", deny("rollback migration"))
 
@@ -1111,7 +1111,7 @@ def offline(request, **kwargs):
     if url not in routes: forbidden("unmapped installer transport: " + url)()
     with Path(ASSETS, "requests.jsonl").open("a") as stream: stream.write(json.dumps(url) + "\\n")
     return Response(url)
-runtime_bundle.urlopen = offline
+runtime_bundle.build_opener = lambda *handlers: type("_O", (), {"open": staticmethod(offline)})()
 original_run = subprocess.run
 def validation(command, **kwargs):
     global _qa_validation_spawn

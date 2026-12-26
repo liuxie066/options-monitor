@@ -413,6 +413,521 @@ def _mkdir(path: Path, *, uid: int, gid: int, mode: int = 0o700) -> None:
         _permission_error(path, exc)
 
 
+def _resolve_service_lifecycle_context(
+    action: str,
+    *,
+    repo_root: str | Path,
+    runtime_root: str | Path,
+    config_yaml: str | Path | None,
+    env_file: str | Path | None,
+    profile_path: str | Path | None,
+    target: str | None,
+    deploy_user: str | None,
+    group_query_bot_instances: list[dict[str, Any]] | None,
+    run_cmd: Callable[..., Any],
+    system: str | None,
+    unit_root: str | Path | None,
+    euid: int | None,
+) -> dict[str, Any]:
+    if action not in {"install", "start", "stop"}:
+        _error("INPUT_ERROR", "service action must be install, start or stop")
+    detected = {"Darwin": "launchd", "Linux": "systemd"}.get(system or platform.system())
+    provider = target or detected
+    if not provider or provider != detected:
+        _error("SERVICE_PLATFORM_UNSUPPORTED", "service target must match this macOS/Linux host")
+    if (system is not None or euid is not None or unit_root is not None) and run_cmd is subprocess.run:
+        _error("SERVICE_TEST_CONTEXT_REQUIRED", "platform/path overrides require an isolated command runner")
+    if (system is not None or euid is not None) and unit_root is None:
+        _error("SERVICE_TEST_CONTEXT_REQUIRED", "platform/identity overrides also require an isolated unit root")
+    effective_uid = os.geteuid() if euid is None else euid
+    repo = Path(os.path.abspath(Path(repo_root).expanduser()))
+    runtime = Path(runtime_root).expanduser().absolute()
+    _no_links(runtime)
+    profile_file = Path(profile_path).expanduser().absolute() if profile_path else runtime / "service.profile.json"
+    if profile_file != runtime / "service.profile.json":
+        _error("SERVICE_PATH_UNSAFE", "profile must belong to the selected runtime root")
+    existing = load_service_profile(profile_file) if _file_fact(profile_file)["exists"] else None
+    if group_query_bot_instances not in (None, []) or has_group_query_deployment(existing or {}):
+        _error("SERVICE_REMOVAL_REQUIRES_REVIEW", GROUP_QUERY_REVIEW)
+    if existing:
+        _same_scope(existing, runtime=runtime, repo=repo, target=provider)
+        if action != "install":
+            deploy_user = deploy_user or existing.get("deploy_user")
+    user = _identity(provider, deploy_user, effective_uid)
+    source = Path(
+        config_yaml
+        or ((existing or {}).get("config_authoring") or {}).get("config_yaml")
+        or runtime / "config.yaml"
+    ).expanduser().resolve()
+    selected_env = Path(
+        env_file or (existing or {}).get("env_file") or runtime / "options-monitor.env"
+    ).expanduser().resolve()
+    if action != "install" and existing:
+        recorded_source = (existing.get("config_authoring") or {}).get("config_yaml")
+        recorded_env = existing.get("env_file")
+        if recorded_source and source != Path(recorded_source).expanduser().resolve():
+            _error("SERVICE_INSTANCE_CONFLICT", "activation cannot override the installed authoring source")
+        if recorded_env and selected_env != Path(recorded_env).expanduser().resolve():
+            _error("SERVICE_INSTANCE_CONFLICT", "activation cannot override the installed ordinary env file")
+        if provider == "systemd" and existing.get("deploy_user") and user.pw_name != existing["deploy_user"]:
+            _error("SERVICE_INSTANCE_CONFLICT", "activation cannot override the installed deployment user")
+    _owned_instance(runtime, source, user, selected_env, source_required=action != "stop")
+    root = (
+        Path(unit_root).expanduser().absolute()
+        if unit_root
+        else (Path("/etc/systemd/system") if provider == "systemd" else Path(user.pw_dir) / "Library" / "LaunchAgents")
+    )
+    _no_links(root)
+    expected_unit_uid = 0 if provider == "systemd" and unit_root is None else user.pw_uid
+    if root.exists() and (root.stat().st_uid != expected_unit_uid or root.stat().st_mode & 0o022):
+        _error("SERVICE_IDENTITY_MISMATCH", "service directory must be controlled by its deployment owner", path=str(root))
+    return {
+        "provider": provider,
+        "effective_uid": effective_uid,
+        "repo": repo,
+        "runtime": runtime,
+        "profile_file": profile_file,
+        "existing": existing,
+        "user": user,
+        "source": source,
+        "selected_env": selected_env,
+        "root": root,
+        "expected_unit_uid": expected_unit_uid,
+    }
+
+
+def _resolve_service_lifecycle_bundle(
+    action: str,
+    *,
+    ctx: dict[str, Any],
+    accounts: list[str] | None,
+    markets: list[str] | None,
+    include_opend: bool,
+    opend_upgrade_units: list[str] | None,
+    opend_upgrade_send_receipt: bool | None,
+    include_feishu_ws: bool,
+    include_wechat_clawbot: bool,
+    group_query_bot_instances: list[dict[str, Any]] | None,
+    channel_market: str | None,
+    credential_store_root: str | Path,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    provider = ctx["provider"]
+    repo = ctx["repo"]
+    runtime = ctx["runtime"]
+    existing = ctx["existing"]
+    user = ctx["user"]
+    source = ctx["source"]
+    selected_env = ctx["selected_env"]
+    root = ctx["root"]
+    if action == "install":
+        doc = load_yaml_config_file(source)
+        selected_markets = markets or configured_markets(doc)
+        opend_upgrade = (existing or {}).get("opend_upgrade") or {}
+        bundle = render_service_bundle(
+            target=provider, repo_root=repo, runtime_root=runtime, config_yaml=source,
+            config_paths={market: runtime / f"config.{market}.json" for market in selected_markets},
+            accounts=accounts, markets=selected_markets,
+            env_file=selected_env,
+            deploy_user=user.pw_name if provider == "systemd" else None, deploy_home=user.pw_dir,
+            use_default_deploy_user=False, include_opend=include_opend,
+            opend_upgrade_units=opend_upgrade_units if opend_upgrade_units is not None else opend_upgrade.get("units"),
+            opend_upgrade_send_receipt=opend_upgrade_send_receipt if opend_upgrade_send_receipt is not None else bool(opend_upgrade.get("send_receipt")),
+            include_feishu_ws=include_feishu_ws, feishu_ws_config_key=channel_market,
+            include_wechat_clawbot=include_wechat_clawbot, wechat_clawbot_config_key=channel_market,
+            include_secret_credentials=provider == "systemd", feature_aware_credentials=True,
+            secret_credential_store_root=credential_store_root,
+        )
+        profile = json.loads(next(item["content"] for item in bundle["files"] if item["kind"] == "service_profile"))
+        if existing and {item["name"] for item in existing.get("services", [])} - {item["name"] for item in profile["services"]}:
+            _error("SERVICE_REMOVAL_REQUIRES_REVIEW", "install would remove previously managed services; stop and review the advanced service drift first")
+        return profile, bundle
+    if existing is None:
+        _error("SERVICE_NOT_INSTALLED", "install the selected runtime's service definitions first")
+    profile = existing
+    if action == "stop":
+        installed = []
+        for service in profile.get("services", []):
+            name = str(service.get("name") or "")
+            pattern = _SERVICE_NAME if provider == "systemd" else _LAUNCH_LABEL
+            if not pattern.fullmatch(name):
+                _error("SERVICE_PATH_UNSAFE", "invalid service name in profile", name=name)
+            filename = name if provider == "systemd" else name + ".plist"
+            path = root / filename
+            _file_fact(path)
+            if not path.exists():
+                _error("SERVICE_DEFINITION_MISSING", "cannot verify the scope of a missing definition", path=str(path))
+            kind = "launchd_plist" if provider == "launchd" else ("systemd_timer" if name.endswith(".timer") else "systemd_service")
+            installed.append({"relative_path": provider + "/" + filename, "kind": kind, "content": path.read_text()})
+        return profile, {"files": installed}
+    return profile, _expected_bundle_from_profile(profile, provider=provider, repo_root=repo, runtime_root=runtime)
+
+
+def _prepare_managed_service_files(
+    action: str,
+    *,
+    bundle: dict[str, Any],
+    profile: dict[str, Any],
+    ctx: dict[str, Any],
+) -> list[dict[str, Any]]:
+    provider = ctx["provider"]
+    root = ctx["root"]
+    runtime = ctx["runtime"]
+    repo = ctx["repo"]
+    existing = ctx["existing"]
+    user = ctx["user"]
+    selected_env = ctx["selected_env"]
+    expected_unit_uid = ctx["expected_unit_uid"]
+    files = _managed_files(
+        bundle,
+        target=provider,
+        unit_root=root,
+        runtime=runtime,
+        repo=repo,
+        reject_masked=provider == "systemd" and action == "start",
+    )
+    if action == "install" and not selected_env.exists():
+        if selected_env.parent != runtime:
+            _error("SERVICE_PATH_UNSAFE", "new ordinary env file must be inside the selected runtime")
+        files.insert(0, {
+            "path": str(selected_env),
+            "kind": "service_env",
+            "content": "",
+            "sha256": _sha(b""),
+            "before": _file_fact(selected_env),
+            "purpose": "普通配置环境文件；空文件不包含任何密钥",
+        })
+    if action == "start" and profile.get("env_file") and not selected_env.is_file():
+        _error("SERVICE_CONFIG_MISSING", "service ordinary env file is missing; preview install first", path=str(selected_env))
+    # A feature turned off must not leave its former mandatory LoadCredential
+    # drop-in behind. Only retire this owner's exact recorded credential file.
+    if action == "install" and existing and provider == "systemd":
+        desired_paths = {item["path"] for item in files}
+        old_credentials = existing.get("secret_credentials") or {}
+        for name in old_credentials.get("service_credentials", {}):
+            if not _SERVICE_NAME.fullmatch(name) or not name.endswith(".service"):
+                _error("SERVICE_PATH_UNSAFE", "invalid credential consumer in profile")
+            path = root / (name + ".d") / "zzzz-secret-credentials.conf"
+            fact = _file_fact(path)
+            if str(path) not in desired_paths and fact["exists"]:
+                files.insert(0, {
+                    "path": str(path),
+                    "kind": "systemd_secret_dropin",
+                    "content": None,
+                    "sha256": None,
+                    "before": fact,
+                    "remove": True,
+                })
+    for item in files:
+        expected_uid = user.pw_uid if item["kind"] in {"service_profile", "service_env"} else expected_unit_uid
+        if item["before"]["exists"] and (item["before"]["uid"] != expected_uid or item["before"]["mode"] & 0o022):
+            _error("SERVICE_IDENTITY_MISMATCH", "managed file must be controlled by its deployment owner", path=item["path"])
+    if action != "install":
+        # Stop uses actual installed definitions even when authoring changed.
+        for item in files:
+            if item["kind"] == "service_profile":
+                continue
+            if not item["before"]["exists"]:
+                _error("SERVICE_DEFINITION_MISSING", "repair missing service definitions with install before activation", path=item["path"])
+            if action == "start" and item["before"]["sha256"] != item["sha256"]:
+                _error("SERVICE_DEFINITION_STALE", "service definitions changed; preview service install first", path=item["path"])
+            if action == "stop":
+                item["content"] = Path(item["path"]).read_text()
+    return files
+
+
+def _collect_and_validate_runtime_inputs(
+    action: str,
+    *,
+    profile: dict[str, Any],
+    ctx: dict[str, Any],
+) -> list[dict[str, Any]]:
+    source = ctx["source"]
+    selected_env = ctx["selected_env"]
+    profile_file = ctx["profile_file"]
+    repo = ctx["repo"]
+    inputs = [_file_fact(source), _file_fact(selected_env), _file_fact(profile_file)]
+    for market, raw in profile.get("config_paths", {}).items():
+        path = Path(raw)
+        fact = _file_fact(path)
+        inputs.append(fact)
+        if action != "stop":
+            if not fact["exists"]:
+                _error("SERVICE_CONFIG_MISSING", "build runtime snapshots before installing or starting services", path=str(path))
+            config = json.loads(path.read_text())
+            identity = check_runtime_config_identity(config, explicit_market=market, runtime_config_path=path)
+            freshness = check_runtime_config_freshness(config, repo_root=repo, market=market, runtime_config_path=path)
+            if not identity["ok"] or not freshness["ok"]:
+                _error(
+                    "SERVICE_CONFIG_STALE",
+                    "rebuild runtime configuration before installing or starting services",
+                    path=str(path),
+                    identity=identity,
+                    freshness=freshness,
+                )
+    bot_path = profile.get("bot_config_path")
+    if bot_path and any((profile.get(channel) or {}).get("enabled") for channel in ("feishu_ws", "wechat_clawbot")):
+        path = Path(bot_path)
+        fact = _file_fact(path)
+        inputs.append(fact)
+        if action != "stop":
+            if not fact["exists"]:
+                _error("SERVICE_CONFIG_MISSING", "build the Bot runtime snapshot before installing its inbound service", path=str(path))
+            actual = json.loads(path.read_text())
+            expected, _ = resolve_yaml_bot_config(repo_root=repo, config_path=source)
+            if any(actual.get(key) != expected.get(key) for key in ("bot", "inbound", "_resolved")):
+                _error("SERVICE_CONFIG_STALE", "rebuild the Bot runtime snapshot before installing or starting its inbound service", path=str(path))
+    return inputs
+
+
+def _query_and_validate_units_before(
+    action: str,
+    *,
+    units: list[dict[str, Any]],
+    ctx: dict[str, Any],
+    run_cmd: Callable[..., Any],
+) -> dict[str, dict[str, Any]]:
+    provider = ctx["provider"]
+    user = ctx["user"]
+    runtime = ctx["runtime"]
+    before = {
+        unit["name"]: _query(unit["name"], target=provider, uid=user.pw_uid, content=unit["content"], run_cmd=run_cmd)
+        for unit in units
+    }
+    for unit in units:
+        state = before[unit["name"]]
+        if provider == "systemd" and state["probe"]["ok"]:
+            if action in {"install", "start"} and (state.get("load_state") == "masked" or state["enabled"] in {"masked", "masked-runtime"}):
+                _error("SERVICE_MASKED", "service is explicitly masked; review it in advanced service management",
+                       service=unit["name"], load_state=state["load_state"])
+            if state.get("load_state") in {"bad-setting", "error"}:
+                _error("SERVICE_LOAD_FAILED", "systemd could not load the service definition; review it in advanced service management",
+                       service=unit["name"], load_state=state["load_state"])
+        if state["state"] == "unknown":
+            details = {"load_state": state["load_state"]} if provider == "systemd" else {}
+            message = (
+                "cannot establish service ownership from the reported systemd state"
+                if provider == "systemd" and state["probe"]["ok"]
+                else "cannot establish service ownership while the manager is unavailable"
+            )
+            _error("SERVICE_STATE_UNKNOWN", message, service=unit["name"], **details)
+        if state["state"] == "absent":
+            continue
+        if state["definition_path"] and state["definition_path"] != unit["path"]:
+            _error("SERVICE_INSTANCE_CONFLICT", "service manager loaded another instance's definition", service=unit["name"],
+                   loaded_path=state["definition_path"], requested_path=unit["path"])
+        if state["runtime_root"] and state["runtime_root"] != str(runtime):
+            _error("SERVICE_INSTANCE_CONFLICT", "service manager still holds another runtime's environment", service=unit["name"])
+        if not Path(unit["path"]).exists() or not state["definition_path"] or (not unit["name"].endswith(".timer") and not state["runtime_root"]):
+            _error("SERVICE_INSTANCE_UNVERIFIED", "cannot establish the loaded service's ownership", service=unit["name"])
+    return before
+
+
+def _build_public_file_previews(
+    action: str,
+    *,
+    files: list[dict[str, Any]],
+    inputs: list[dict[str, Any]],
+    ctx: dict[str, Any],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    user = ctx["user"]
+    root = ctx["root"]
+    expected_unit_uid = ctx["expected_unit_uid"]
+    changed_files = [item for item in files if item["before"].get("sha256") != item["sha256"]]
+    if action == "install":
+        for item in changed_files:
+            if item["before"]["exists"]:
+                owner_uid = user.pw_uid if item["kind"] in {"service_profile", "service_env"} else expected_unit_uid
+                backup = _backup_path(item, unit_root=root, owner_uid=owner_uid)
+                fact = _file_fact(backup)
+                if fact["exists"] and (fact["uid"] != owner_uid or fact["mode"] & 0o077):
+                    _error("SERVICE_IDENTITY_MISMATCH", "service backup must be private and controlled by its deployment owner", path=str(backup))
+                item["backup_path"] = str(backup)
+                inputs.append(fact)
+    public_files = []
+    for item in files:
+        public = {key: value for key, value in item.items() if key != "content"}
+        if item in changed_files:
+            # Installed definitions may contain operator-added credential values.
+            # Preserve systemd line delimiters and redact both sides before the diff.
+            public["diff"] = "".join(difflib.unified_diff(
+                _definition_preview(Path(item["path"]).read_bytes().decode(), item["kind"]).splitlines(keepends=True) if item["before"]["exists"] else [],
+                _definition_preview(item["content"] or "", item["kind"]).splitlines(keepends=True), fromfile="installed", tofile="requested"))
+        public_files.append(public)
+    return changed_files, public_files
+
+
+def _check_required_credentials(
+    profile: dict[str, Any],
+    *,
+    credential_store_root: str | Path,
+) -> tuple[list[str], list[str], list[str]]:
+    required = sorted({
+        name
+        for values in (profile.get("secret_credentials") or {}).get("service_credentials", {}).values()
+        for name in values
+    })
+    missing: list[str] = []
+    inaccessible: list[str] = []
+    for name in required:
+        spec = credential_spec(name)
+        store = Path((profile.get("secret_credentials") or {}).get("store_root") or credential_store_root)
+        candidate = store / spec.systemd_credential_id
+        try:
+            good = stat.S_ISREG(candidate.lstat().st_mode) and candidate.stat().st_size > 0
+        except FileNotFoundError:
+            good = False
+        except OSError:
+            inaccessible.append(name)
+            continue
+        if not good:
+            missing.append(name)
+    return required, missing, inaccessible
+
+
+def _apply_service_install(
+    out: dict[str, Any],
+    *,
+    changed_files: list[dict[str, Any]],
+    units: list[dict[str, Any]],
+    ctx: dict[str, Any],
+    unit_root: str | Path | None,
+    run_cmd: Callable[..., Any],
+    cancelled: Callable[[], bool] | None,
+) -> None:
+    provider = ctx["provider"]
+    user = ctx["user"]
+    runtime = ctx["runtime"]
+    root = ctx["root"]
+    for name in ("logs", "locks", "output_accounts", "output_shared", "output_runs"):
+        _mkdir(runtime / name, uid=user.pw_uid, gid=user.pw_gid)
+    for item in changed_files:
+        if cancelled and cancelled():
+            out.update(ok=False, status="cancelled")
+            break
+        path = Path(item["path"])
+        owner_uid = 0 if provider == "systemd" and item["kind"] not in {"service_profile", "service_env"} and unit_root is None else user.pw_uid
+        owner_gid = 0 if owner_uid == 0 else user.pw_gid
+        public_systemd_path = provider == "systemd" and item["kind"] not in {"service_profile", "service_env"}
+        _mkdir(path.parent, uid=owner_uid, gid=owner_gid, mode=0o755 if public_systemd_path else 0o700)
+        backup = None
+        if item["before"]["exists"]:
+            backup = _backup_path(item, unit_root=root, owner_uid=owner_uid)
+            _mkdir(backup.parent, uid=owner_uid, gid=owner_gid)
+            _no_links(backup)
+            if backup.exists() and backup.read_bytes() != path.read_bytes():
+                raise OSError(
+                    f"existing service backup content does not match: backup={backup}; managed={path}. "
+                    "Preserve both files and compare their contents; obtain approval before resolving the conflict, "
+                    "then generate a fresh preview before retrying."
+                )
+            if not backup.exists():
+                _atomic_file(backup, path.read_bytes(), mode=0o600, uid=owner_uid, gid=owner_gid)
+        operation = {
+            "operation": "remove" if item.get("remove") else "write",
+            "path": str(path),
+            "backup_path": str(backup) if backup else None,
+            "readback": "unverified",
+        }
+        out["operations"].append(operation)
+        out["changed"] = True
+        out["files_changed"] = True
+        if item.get("remove"):
+            path.unlink()
+            if path.exists():
+                raise OSError("credential drop-in removal readback mismatch")
+        else:
+            _atomic_file(
+                path,
+                item["content"].encode(),
+                mode=0o600 if item["kind"] in {"service_profile", "service_env"} else 0o644,
+                uid=owner_uid,
+                gid=owner_gid,
+            )
+        operation["readback"] = "matched"
+    else:
+        out["status"] = "installed"
+        if provider == "systemd":
+            result = _run(["systemctl", "daemon-reload"], run_cmd, mutation=True)
+            out["operations"].append(result)
+            out["changed"] = True
+            if not result["ok"]:
+                out.update(ok=False, status="unknown" if result.get("outcome") == "unknown" else "failed")
+    out["after"] = {
+        unit["name"]: _query(unit["name"], target=provider, uid=user.pw_uid, content=unit["content"], run_cmd=run_cmd)
+        for unit in units
+    }
+    loaded_states = (
+        {"running", "loaded-idle", "loaded-not-running"}
+        if provider == "launchd"
+        else {"running", "loaded-idle", "activating", "failed", "deactivating"}
+    )
+    if out["ok"] and not all(
+        (provider == "launchd" and row["state"] == "absent") or (
+            row["state"] in loaded_states
+            and row["definition_path"] == unit["path"]
+            and (unit["name"].endswith(".timer") or row["runtime_root"] == str(runtime))
+        )
+        for unit in units
+        for row in (out["after"][unit["name"]],)
+    ):
+        out.update(ok=False, status="unverified")
+
+
+def _apply_service_activation(
+    action: str,
+    out: dict[str, Any],
+    *,
+    commands: list[list[str]],
+    units: list[dict[str, Any]],
+    ctx: dict[str, Any],
+    run_cmd: Callable[..., Any],
+    cancelled: Callable[[], bool] | None,
+) -> None:
+    provider = ctx["provider"]
+    user = ctx["user"]
+    runtime = ctx["runtime"]
+    for command in commands:
+        if cancelled and cancelled():
+            out.update(ok=False, status="cancelled")
+            break
+        result = _run(command, run_cmd, mutation=True)
+        out["operations"].append(result)
+        out["changed"] = True
+        if not result["ok"]:
+            out.update(ok=False, status="unknown" if result.get("outcome") == "unknown" else "failed")
+            break
+    else:
+        out["status"] = "started" if action == "start" else "stopped"
+    after = {
+        unit["name"]: _query(unit["name"], target=provider, uid=user.pw_uid, content=unit["content"], run_cmd=run_cmd)
+        for unit in units
+    }
+    out["after"] = after
+    desired = [unit for unit in units if unit["startup"] or action == "stop"]
+    scope_readback = all(
+        row["state"] == "absent" or (
+            row["definition_path"] == unit["path"]
+            and (unit["name"].endswith(".timer") or row["runtime_root"] == str(runtime))
+        )
+        for unit in units
+        for row in (after[unit["name"]],)
+    )
+    ready = scope_readback and all(
+        (
+            after[unit["name"]]["state"] in ({"running", "loaded-idle"} if provider == "launchd" else {"running"})
+            and after[unit["name"]]["enabled"] in ({True} if provider == "launchd" else {"enabled", "enabled-runtime"})
+        )
+        if action == "start"
+        else (
+            after[unit["name"]]["state"] in {"absent", "loaded-idle"}
+            and (not unit["startup"] or after[unit["name"]]["enabled"] in {False, "disabled", "masked", "masked-runtime"})
+        )
+        for unit in desired
+    )
+    if out["ok"] and not ready:
+        out.update(ok=False, status="unverified")
+
+
 def service_lifecycle(
     action: str,
     *,
@@ -449,223 +964,70 @@ def service_lifecycle(
     system/unit_root/euid/run_cmd are dependency-injection points for fixtures.
     Nonstandard roots require an injected runner and cannot call the host manager.
     """
-    if action not in {"install", "start", "stop"}:
-        _error("INPUT_ERROR", "service action must be install, start or stop")
-    detected = {"Darwin": "launchd", "Linux": "systemd"}.get(system or platform.system())
-    provider = target or detected
-    if not provider or provider != detected:
-        _error("SERVICE_PLATFORM_UNSUPPORTED", "service target must match this macOS/Linux host")
-    if (system is not None or euid is not None or unit_root is not None) and run_cmd is subprocess.run:
-        _error("SERVICE_TEST_CONTEXT_REQUIRED", "platform/path overrides require an isolated command runner")
-    if (system is not None or euid is not None) and unit_root is None:
-        _error("SERVICE_TEST_CONTEXT_REQUIRED", "platform/identity overrides also require an isolated unit root")
-    effective_uid = os.geteuid() if euid is None else euid
-    repo = Path(os.path.abspath(Path(repo_root).expanduser()))
-    runtime = Path(runtime_root).expanduser().absolute()
-    _no_links(runtime)
-    profile_file = Path(profile_path).expanduser().absolute() if profile_path else runtime / "service.profile.json"
-    if profile_file != runtime / "service.profile.json":
-        _error("SERVICE_PATH_UNSAFE", "profile must belong to the selected runtime root")
-    existing = load_service_profile(profile_file) if _file_fact(profile_file)["exists"] else None
-    if group_query_bot_instances not in (None, []) or has_group_query_deployment(existing or {}):
-        _error("SERVICE_REMOVAL_REQUIRES_REVIEW", GROUP_QUERY_REVIEW)
-    if existing:
-        _same_scope(existing, runtime=runtime, repo=repo, target=provider)
-        if action != "install":
-            deploy_user = deploy_user or existing.get("deploy_user")
-    user = _identity(provider, deploy_user, effective_uid)
-    source = Path(config_yaml or ((existing or {}).get("config_authoring") or {}).get("config_yaml") or runtime / "config.yaml").expanduser().resolve()
-    selected_env = Path(env_file or (existing or {}).get("env_file") or runtime / "options-monitor.env").expanduser().resolve()
-    if action != "install" and existing:
-        recorded_source = ((existing.get("config_authoring") or {}).get("config_yaml"))
-        recorded_env = existing.get("env_file")
-        if recorded_source and source != Path(recorded_source).expanduser().resolve():
-            _error("SERVICE_INSTANCE_CONFLICT", "activation cannot override the installed authoring source")
-        if recorded_env and selected_env != Path(recorded_env).expanduser().resolve():
-            _error("SERVICE_INSTANCE_CONFLICT", "activation cannot override the installed ordinary env file")
-        if provider == "systemd" and existing.get("deploy_user") and user.pw_name != existing["deploy_user"]:
-            _error("SERVICE_INSTANCE_CONFLICT", "activation cannot override the installed deployment user")
-    _owned_instance(runtime, source, user, selected_env, source_required=action != "stop")
-    root = Path(unit_root).expanduser().absolute() if unit_root else (
-        Path("/etc/systemd/system") if provider == "systemd" else Path(user.pw_dir) / "Library" / "LaunchAgents"
+    ctx = _resolve_service_lifecycle_context(
+        action,
+        repo_root=repo_root,
+        runtime_root=runtime_root,
+        config_yaml=config_yaml,
+        env_file=env_file,
+        profile_path=profile_path,
+        target=target,
+        deploy_user=deploy_user,
+        group_query_bot_instances=group_query_bot_instances,
+        run_cmd=run_cmd,
+        system=system,
+        unit_root=unit_root,
+        euid=euid,
     )
-    _no_links(root)
-    expected_unit_uid = 0 if provider == "systemd" and unit_root is None else user.pw_uid
-    if root.exists() and (root.stat().st_uid != expected_unit_uid or root.stat().st_mode & 0o022):
-        _error("SERVICE_IDENTITY_MISMATCH", "service directory must be controlled by its deployment owner", path=str(root))
-    if action == "install":
-        doc = load_yaml_config_file(source)
-        selected_markets = markets or configured_markets(doc)
-        opend_upgrade = (existing or {}).get("opend_upgrade") or {}
-        bundle = render_service_bundle(
-            target=provider, repo_root=repo, runtime_root=runtime, config_yaml=source,
-            config_paths={market: runtime / f"config.{market}.json" for market in selected_markets},
-            accounts=accounts, markets=selected_markets,
-            env_file=selected_env,
-            deploy_user=user.pw_name if provider == "systemd" else None, deploy_home=user.pw_dir,
-            use_default_deploy_user=False, include_opend=include_opend,
-            opend_upgrade_units=opend_upgrade_units if opend_upgrade_units is not None else opend_upgrade.get("units"),
-            opend_upgrade_send_receipt=opend_upgrade_send_receipt if opend_upgrade_send_receipt is not None else bool(opend_upgrade.get("send_receipt")),
-            include_feishu_ws=include_feishu_ws, feishu_ws_config_key=channel_market,
-            include_wechat_clawbot=include_wechat_clawbot, wechat_clawbot_config_key=channel_market,
-            include_secret_credentials=provider == "systemd", feature_aware_credentials=True,
-            secret_credential_store_root=credential_store_root,
-        )
-        profile = json.loads(next(item["content"] for item in bundle["files"] if item["kind"] == "service_profile"))
-        if existing and {item["name"] for item in existing.get("services", [])} - {item["name"] for item in profile["services"]}:
-            _error("SERVICE_REMOVAL_REQUIRES_REVIEW", "install would remove previously managed services; stop and review the advanced service drift first")
-    else:
-        if existing is None:
-            _error("SERVICE_NOT_INSTALLED", "install the selected runtime's service definitions first")
-        profile = existing
-        if action == "stop":
-            installed = []
-            for service in profile.get("services", []):
-                name = str(service.get("name") or "")
-                pattern = _SERVICE_NAME if provider == "systemd" else _LAUNCH_LABEL
-                if not pattern.fullmatch(name):
-                    _error("SERVICE_PATH_UNSAFE", "invalid service name in profile", name=name)
-                filename = name if provider == "systemd" else name + ".plist"
-                path = root / filename
-                _file_fact(path)
-                if not path.exists():
-                    _error("SERVICE_DEFINITION_MISSING", "cannot verify the scope of a missing definition", path=str(path))
-                kind = "launchd_plist" if provider == "launchd" else ("systemd_timer" if name.endswith(".timer") else "systemd_service")
-                installed.append({"relative_path": provider + "/" + filename, "kind": kind, "content": path.read_text()})
-            bundle = {"files": installed}
-        else:
-            bundle = _expected_bundle_from_profile(profile, provider=provider, repo_root=repo, runtime_root=runtime)
-    files = _managed_files(bundle, target=provider, unit_root=root, runtime=runtime, repo=repo,
-                           reject_masked=provider == "systemd" and action == "start")
-    if action == "install" and not selected_env.exists():
-        if selected_env.parent != runtime:
-            _error("SERVICE_PATH_UNSAFE", "new ordinary env file must be inside the selected runtime")
-        files.insert(0, {"path": str(selected_env), "kind": "service_env", "content": "", "sha256": _sha(b""),
-                         "before": _file_fact(selected_env), "purpose": "普通配置环境文件；空文件不包含任何密钥"})
-    if action == "start" and profile.get("env_file") and not selected_env.is_file():
-        _error("SERVICE_CONFIG_MISSING", "service ordinary env file is missing; preview install first", path=str(selected_env))
-    # A feature turned off must not leave its former mandatory LoadCredential
-    # drop-in behind. Only retire this owner's exact recorded credential file.
-    if action == "install" and existing and provider == "systemd":
-        desired_paths = {item["path"] for item in files}
-        old_credentials = existing.get("secret_credentials") or {}
-        for name in old_credentials.get("service_credentials", {}):
-            if not _SERVICE_NAME.fullmatch(name) or not name.endswith(".service"):
-                _error("SERVICE_PATH_UNSAFE", "invalid credential consumer in profile")
-            path = root / (name + ".d") / "zzzz-secret-credentials.conf"
-            fact = _file_fact(path)
-            if str(path) not in desired_paths and fact["exists"]:
-                files.insert(0, {"path": str(path), "kind": "systemd_secret_dropin", "content": None,
-                                 "sha256": None, "before": fact, "remove": True})
-    for item in files:
-        expected_uid = user.pw_uid if item["kind"] in {"service_profile", "service_env"} else expected_unit_uid
-        if item["before"]["exists"] and (item["before"]["uid"] != expected_uid or item["before"]["mode"] & 0o022):
-            _error("SERVICE_IDENTITY_MISMATCH", "managed file must be controlled by its deployment owner", path=item["path"])
-    if action != "install":
-        # Stop uses actual installed definitions even when authoring changed.
-        for item in files:
-            if item["kind"] == "service_profile":
-                continue
-            if not item["before"]["exists"]:
-                _error("SERVICE_DEFINITION_MISSING", "repair missing service definitions with install before activation", path=item["path"])
-            if action == "start" and item["before"]["sha256"] != item["sha256"]:
-                _error("SERVICE_DEFINITION_STALE", "service definitions changed; preview service install first", path=item["path"])
-            if action == "stop":
-                item["content"] = Path(item["path"]).read_text()
-    inputs = [_file_fact(source), _file_fact(selected_env), _file_fact(profile_file)]
-    for market, raw in profile.get("config_paths", {}).items():
-        path = Path(raw)
-        fact = _file_fact(path)
-        inputs.append(fact)
-        if action != "stop":
-            if not fact["exists"]:
-                _error("SERVICE_CONFIG_MISSING", "build runtime snapshots before installing or starting services", path=str(path))
-            config = json.loads(path.read_text())
-            identity = check_runtime_config_identity(config, explicit_market=market, runtime_config_path=path)
-            freshness = check_runtime_config_freshness(config, repo_root=repo, market=market, runtime_config_path=path)
-            if not identity["ok"] or not freshness["ok"]:
-                _error("SERVICE_CONFIG_STALE", "rebuild runtime configuration before installing or starting services", path=str(path), identity=identity, freshness=freshness)
-    bot_path = profile.get("bot_config_path")
-    if bot_path and any((profile.get(channel) or {}).get("enabled") for channel in ("feishu_ws", "wechat_clawbot")):
-        path = Path(bot_path)
-        fact = _file_fact(path)
-        inputs.append(fact)
-        if action != "stop":
-            if not fact["exists"]:
-                _error("SERVICE_CONFIG_MISSING", "build the Bot runtime snapshot before installing its inbound service", path=str(path))
-            actual = json.loads(path.read_text())
-            expected, _ = resolve_yaml_bot_config(repo_root=repo, config_path=source)
-            if any(actual.get(key) != expected.get(key) for key in ("bot", "inbound", "_resolved")):
-                _error("SERVICE_CONFIG_STALE", "rebuild the Bot runtime snapshot before installing or starting its inbound service", path=str(path))
+    provider = ctx["provider"]
+    effective_uid = ctx["effective_uid"]
+    repo = ctx["repo"]
+    runtime = ctx["runtime"]
+    profile_file = ctx["profile_file"]
+    user = ctx["user"]
+    source = ctx["source"]
+    selected_env = ctx["selected_env"]
+    root = ctx["root"]
+    expected_unit_uid = ctx["expected_unit_uid"]
+    profile, bundle = _resolve_service_lifecycle_bundle(
+        action,
+        ctx=ctx,
+        accounts=accounts,
+        markets=markets,
+        include_opend=include_opend,
+        opend_upgrade_units=opend_upgrade_units,
+        opend_upgrade_send_receipt=opend_upgrade_send_receipt,
+        include_feishu_ws=include_feishu_ws,
+        include_wechat_clawbot=include_wechat_clawbot,
+        group_query_bot_instances=group_query_bot_instances,
+        channel_market=channel_market,
+        credential_store_root=credential_store_root,
+    )
+    files = _prepare_managed_service_files(action, bundle=bundle, profile=profile, ctx=ctx)
+    inputs = _collect_and_validate_runtime_inputs(action, profile=profile, ctx=ctx)
     units = _units(files, provider)
-    before = {unit["name"]: _query(unit["name"], target=provider, uid=user.pw_uid, content=unit["content"], run_cmd=run_cmd)
-              for unit in units}
-    for unit in units:
-        state = before[unit["name"]]
-        if provider == "systemd" and state["probe"]["ok"]:
-            if action in {"install", "start"} and (state.get("load_state") == "masked" or state["enabled"] in {"masked", "masked-runtime"}):
-                _error("SERVICE_MASKED", "service is explicitly masked; review it in advanced service management",
-                       service=unit["name"], load_state=state["load_state"])
-            if state.get("load_state") in {"bad-setting", "error"}:
-                _error("SERVICE_LOAD_FAILED", "systemd could not load the service definition; review it in advanced service management",
-                       service=unit["name"], load_state=state["load_state"])
-        if state["state"] == "unknown":
-            details = {"load_state": state["load_state"]} if provider == "systemd" else {}
-            message = ("cannot establish service ownership from the reported systemd state"
-                       if provider == "systemd" and state["probe"]["ok"]
-                       else "cannot establish service ownership while the manager is unavailable")
-            _error("SERVICE_STATE_UNKNOWN", message, service=unit["name"], **details)
-        if state["state"] == "absent":
-            continue
-        if state["definition_path"] and state["definition_path"] != unit["path"]:
-            _error("SERVICE_INSTANCE_CONFLICT", "service manager loaded another instance's definition", service=unit["name"],
-                   loaded_path=state["definition_path"], requested_path=unit["path"])
-        if state["runtime_root"] and state["runtime_root"] != str(runtime):
-            _error("SERVICE_INSTANCE_CONFLICT", "service manager still holds another runtime's environment", service=unit["name"])
-        if not Path(unit["path"]).exists() or not state["definition_path"] or (not unit["name"].endswith(".timer") and not state["runtime_root"]):
-            _error("SERVICE_INSTANCE_UNVERIFIED", "cannot establish the loaded service's ownership", service=unit["name"])
+    before = _query_and_validate_units_before(action, units=units, ctx=ctx, run_cmd=run_cmd)
     commands = _activation_commands(action, units, before, target=provider, uid=user.pw_uid) if action != "install" else []
-    changed_files = [item for item in files if item["before"].get("sha256") != item["sha256"]]
-    if action == "install":
-        for item in changed_files:
-            if item["before"]["exists"]:
-                owner_uid = user.pw_uid if item["kind"] in {"service_profile", "service_env"} else expected_unit_uid
-                backup = _backup_path(item, unit_root=root, owner_uid=owner_uid)
-                fact = _file_fact(backup)
-                if fact["exists"] and (fact["uid"] != owner_uid or fact["mode"] & 0o077):
-                    _error("SERVICE_IDENTITY_MISMATCH", "service backup must be private and controlled by its deployment owner", path=str(backup))
-                item["backup_path"] = str(backup)
-                inputs.append(fact)
-    public_files = []
-    for item in files:
-        public = {key: value for key, value in item.items() if key != "content"}
-        if item in changed_files:
-            # Installed definitions may contain operator-added credential values.
-            # Preserve systemd line delimiters and redact both sides before the diff.
-            public["diff"] = "".join(difflib.unified_diff(
-                _definition_preview(Path(item["path"]).read_bytes().decode(), item["kind"]).splitlines(keepends=True) if item["before"]["exists"] else [],
-                _definition_preview(item["content"] or "", item["kind"]).splitlines(keepends=True), fromfile="installed", tofile="requested"))
-        public_files.append(public)
-    scope = {"provider": provider, "repo_root": str(repo), "runtime_root": str(runtime), "config_yaml": str(source),
-             "env_file": str(selected_env), "profile_path": str(profile_file), "unit_root": str(root),
-             "deploy_user": user.pw_name, "deploy_uid": user.pw_uid,
-             "runtime_owner": {"uid": runtime.stat().st_uid, "gid": runtime.stat().st_gid, "mode": stat.S_IMODE(runtime.stat().st_mode)}, "accounts": profile.get("accounts"), "markets": profile.get("markets")}
-    required = sorted({name for values in (profile.get("secret_credentials") or {}).get("service_credentials", {}).values() for name in values})
-    missing = []
-    inaccessible = []
-    for name in required:
-        spec = credential_spec(name)
-        store = Path((profile.get("secret_credentials") or {}).get("store_root") or credential_store_root)
-        candidate = store / spec.systemd_credential_id
-        try:
-            good = stat.S_ISREG(candidate.lstat().st_mode) and candidate.stat().st_size > 0
-        except FileNotFoundError:
-            good = False
-        except OSError:
-            inaccessible.append(name)
-            continue
-        if not good:
-            missing.append(name)
+    changed_files, public_files = _build_public_file_previews(action, files=files, inputs=inputs, ctx=ctx)
+    scope = {
+        "provider": provider,
+        "repo_root": str(repo),
+        "runtime_root": str(runtime),
+        "config_yaml": str(source),
+        "env_file": str(selected_env),
+        "profile_path": str(profile_file),
+        "unit_root": str(root),
+        "deploy_user": user.pw_name,
+        "deploy_uid": user.pw_uid,
+        "runtime_owner": {
+            "uid": runtime.stat().st_uid,
+            "gid": runtime.stat().st_gid,
+            "mode": stat.S_IMODE(runtime.stat().st_mode),
+        },
+        "accounts": profile.get("accounts"),
+        "markets": profile.get("markets"),
+    }
+    required, missing, inaccessible = _check_required_credentials(profile, credential_store_root=credential_store_root)
     state_fields = ("state", "enabled", "definition_path", "runtime_root")
     state_facts = {name: {key: row[key] for key in state_fields} for name, row in before.items()}
     token = _sha({"action": action, "scope": scope, "inputs": inputs, "files": public_files,
@@ -715,93 +1077,25 @@ def service_lifecycle(
         if {name: {key: row[key] for key in state_fields} for name, row in locked_states.items()} != state_facts:
             _error("STALE_PREVIEW", "service manager state changed while awaiting the operation lock")
         if action == "install":
-            for name in ("logs", "locks", "output_accounts", "output_shared", "output_runs"):
-                _mkdir(runtime / name, uid=user.pw_uid, gid=user.pw_gid)
-            for item in changed_files:
-                if cancelled and cancelled():
-                    out.update(ok=False, status="cancelled")
-                    break
-                path = Path(item["path"])
-                owner_uid = 0 if provider == "systemd" and item["kind"] not in {"service_profile", "service_env"} and unit_root is None else user.pw_uid
-                owner_gid = 0 if owner_uid == 0 else user.pw_gid
-                public_systemd_path = provider == "systemd" and item["kind"] not in {"service_profile", "service_env"}
-                _mkdir(path.parent, uid=owner_uid, gid=owner_gid, mode=0o755 if public_systemd_path else 0o700)
-                backup = None
-                if item["before"]["exists"]:
-                    backup = _backup_path(item, unit_root=root, owner_uid=owner_uid)
-                    _mkdir(backup.parent, uid=owner_uid, gid=owner_gid)
-                    _no_links(backup)
-                    if backup.exists() and backup.read_bytes() != path.read_bytes():
-                        raise OSError(
-                            f"existing service backup content does not match: backup={backup}; managed={path}. "
-                            "Preserve both files and compare their contents; obtain approval before resolving the conflict, "
-                            "then generate a fresh preview before retrying."
-                        )
-                    if not backup.exists():
-                        _atomic_file(backup, path.read_bytes(), mode=0o600, uid=owner_uid, gid=owner_gid)
-                operation = {"operation": "remove" if item.get("remove") else "write", "path": str(path), "backup_path": str(backup) if backup else None, "readback": "unverified"}
-                out["operations"].append(operation)
-                out["changed"] = True
-                out["files_changed"] = True
-                if item.get("remove"):
-                    path.unlink()
-                    if path.exists():
-                        raise OSError("credential drop-in removal readback mismatch")
-                else:
-                    _atomic_file(path, item["content"].encode(), mode=0o600 if item["kind"] in {"service_profile", "service_env"} else 0o644, uid=owner_uid, gid=owner_gid)
-                operation["readback"] = "matched"
-            else:
-                out["status"] = "installed"
-                if provider == "systemd":
-                    result = _run(["systemctl", "daemon-reload"], run_cmd, mutation=True)
-                    out["operations"].append(result)
-                    out["changed"] = True
-                    if not result["ok"]:
-                        out.update(ok=False, status="unknown" if result.get("outcome") == "unknown" else "failed")
-            out["after"] = {unit["name"]: _query(unit["name"], target=provider, uid=user.pw_uid, content=unit["content"], run_cmd=run_cmd) for unit in units}
-            loaded_states = {"running", "loaded-idle", "loaded-not-running"} if provider == "launchd" else {"running", "loaded-idle", "activating", "failed", "deactivating"}
-            if out["ok"] and not all(
-                (provider == "launchd" and row["state"] == "absent") or (
-                    row["state"] in loaded_states and
-                    row["definition_path"] == unit["path"] and
-                    (unit["name"].endswith(".timer") or row["runtime_root"] == str(runtime))
-                )
-                for unit in units for row in (out["after"][unit["name"]],)
-            ):
-                out.update(ok=False, status="unverified")
+            _apply_service_install(
+                out,
+                changed_files=changed_files,
+                units=units,
+                ctx=ctx,
+                unit_root=unit_root,
+                run_cmd=run_cmd,
+                cancelled=cancelled,
+            )
         else:
-            for command in commands:
-                if cancelled and cancelled():
-                    out.update(ok=False, status="cancelled")
-                    break
-                result = _run(command, run_cmd, mutation=True)
-                out["operations"].append(result)
-                out["changed"] = True
-                if not result["ok"]:
-                    out.update(ok=False, status="unknown" if result.get("outcome") == "unknown" else "failed")
-                    break
-            else:
-                out["status"] = "started" if action == "start" else "stopped"
-            after = {unit["name"]: _query(unit["name"], target=provider, uid=user.pw_uid, content=unit["content"], run_cmd=run_cmd) for unit in units}
-            out["after"] = after
-            desired = [unit for unit in units if unit["startup"] or action == "stop"]
-            scope_readback = all(
-                row["state"] == "absent" or (
-                    row["definition_path"] == unit["path"] and
-                    (unit["name"].endswith(".timer") or row["runtime_root"] == str(runtime))
-                )
-                for unit in units for row in (after[unit["name"]],)
+            _apply_service_activation(
+                action,
+                out,
+                commands=commands,
+                units=units,
+                ctx=ctx,
+                run_cmd=run_cmd,
+                cancelled=cancelled,
             )
-            ready = scope_readback and all(
-                (after[unit["name"]]["state"] in ({"running", "loaded-idle"} if provider == "launchd" else {"running"})
-                 and after[unit["name"]]["enabled"] in ({True} if provider == "launchd" else {"enabled", "enabled-runtime"}))
-                if action == "start" else
-                (after[unit["name"]]["state"] in {"absent", "loaded-idle"}
-                 and (not unit["startup"] or after[unit["name"]]["enabled"] in {False, "disabled", "masked", "masked-runtime"}))
-                for unit in desired
-            )
-            if out["ok"] and not ready:
-                out.update(ok=False, status="unverified")
     except (OSError, KeyboardInterrupt, AgentToolError) as exc:
         if isinstance(exc, AgentToolError) and not out["operations"]:
             raise

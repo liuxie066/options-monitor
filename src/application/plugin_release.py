@@ -219,7 +219,7 @@ def build(*, source: Path, output: Path) -> dict:
     """Build in disposable source copies with pip's default build isolation."""
     om_version = (source / "VERSION").read_text().strip()
     version = _package_version(om_version)
-    commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=source, text=True).strip()
+    commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=source, text=True, timeout=30).strip()
     catalog = {"schema_version": 1, "repository": REPOSITORY, "om_version": om_version,
                "tag": f"v{om_version}", "commit": commit, "plugins": []}
     if output.exists() and any(output.iterdir()):

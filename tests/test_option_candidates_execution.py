@@ -45,6 +45,7 @@ def execution(monkeypatch, tmp_path):
 
     monkeypatch.setattr(app, "load_runtime_config", unexpected)
     monkeypatch.setattr(urllib.request, "urlopen", unexpected)
+    monkeypatch.setattr(urllib.request, "build_opener", unexpected)
 
     def prepare(query, context, now):
         state.prepares.append(dict(query))

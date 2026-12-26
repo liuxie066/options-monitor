@@ -205,43 +205,21 @@ def send_trade_intake_receipt(
         normalized = normalize_notification_delivery_result(send_result, normalize_fn=resolved_normalize_fn)
     except TradePayloadClaimLost:
         raise
-    except subprocess.TimeoutExpired as exc:
-        normalized = {
-            "ok": False,
-            "command_ok": False,
-            "delivery_confirmed": False,
-            "returncode": 124,
-            "message": f"TimeoutExpired: {exc}",
-            "error_code": "SEND_TIMEOUT",
-        }
     except Exception as exc:
-        normalized = {
-            "ok": False,
-            "command_ok": False,
-            "delivery_confirmed": False,
-            "returncode": 1,
-            "message": f"{type(exc).__name__}: {exc}",
-            "error_code": "SEND_EXCEPTION",
-        }
+        from src.application.notification_delivery_adapter import delivery_exception_result
 
-    message_id = _optional_str(normalized.get("message_id"))
-    command_ok = bool(normalized.get("command_ok") or normalized.get("ok"))
-    delivery_confirmed = bool(normalized.get("delivery_confirmed") or (normalized.get("ok") and message_id))
-    status = "sent" if delivery_confirmed else ("unconfirmed" if command_ok else "failed")
+        normalized = delivery_exception_result(exc)
+
+    from src.application.notification_delivery_adapter import delivery_outcome_fields
+
     receipt = {
-        "enabled": True,
-        "status": status,
-        "reason": decision["reason"],
-        "provider": provider,
-        "channel": channel,
-        "target_set": True,
-        "delivery_confirmed": delivery_confirmed,
-        "message_id": message_id,
-        "command_ok": command_ok,
-        "returncode": int(normalized.get("returncode") or (0 if command_ok else 1)),
-        "error_code": normalized.get("error_code"),
-        "message_len": len(message),
-        "send_message": _optional_str(normalized.get("message")),
+        **delivery_outcome_fields(
+            normalized,
+            reason=decision["reason"],
+            provider=provider,
+            channel=channel,
+            message_len=len(message),
+        ),
         "transport_idempotency_key": transport_key,
     }
     if attempt is not None and attempt.get("claimed"):
@@ -255,8 +233,16 @@ def send_trade_intake_receipt(
         )
         finish_trade_receipt_attempt(inbox_path, inbox_id=inbox_id,
                                      attempt_id=attempt["attempt_id"], result=receipt)
-    _record_receipt_meta(base=base, config=config, deal=deal, payload=payload, result=result,
-                         inbox_id=inbox_id, degraded=not delivery_confirmed, reason=status)
+    _record_receipt_meta(
+        base=base,
+        config=config,
+        deal=deal,
+        payload=payload,
+        result=result,
+        inbox_id=inbox_id,
+        degraded=not receipt["delivery_confirmed"],
+        reason=receipt["status"],
+    )
     return receipt
 
 

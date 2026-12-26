@@ -13,9 +13,6 @@ from src.application.agent_tool_contracts import AgentToolError
 from src.application.symbol_mutations import split_symbol_whitelist
 from src.application.performance.query_contracts import PerformanceQueryError
 from domain.domain.ledger.position_fields import normalize_account
-from domain.domain.performance.period import (
-    normalize_performance_period,
-)
 from domain.domain.strategy_vocab import (
     STRATEGY_COMBO_YIELD,
     STRATEGY_COVERED_CALL,

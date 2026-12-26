@@ -5,12 +5,30 @@ import math
 from numbers import Real
 
 from dataclasses import dataclass
-from typing import Any
+import sys
+from typing import TYPE_CHECKING, Any
 
-import pandas as pd
+if TYPE_CHECKING:
+    import pandas as pd
 
 from domain.domain.option_position_identity import normalize_currency
 from domain.domain.trade_contract_identity import require_option_multiplier
+
+
+def _is_missing_scalar(value: Any) -> bool:
+    if value is None:
+        return True
+    if type(value) is float:
+        return math.isnan(value)
+    if isinstance(value, (int, str, bool)):
+        return False
+    pd_mod = sys.modules.get("pandas")
+    if pd_mod is not None:
+        try:
+            return bool(pd_mod.isna(value))
+        except Exception:
+            return False
+    return False
 
 
 def _opening_reason_codes(value: Any) -> list[str] | str:
@@ -35,6 +53,8 @@ def _as_float(value: Any) -> float | None:
         return None if math.isnan(value) else value
     if type(value) is int and value.bit_length() <= 63:
         return float(value)
+    import pandas as pd
+
     try:
         coerced = pd.to_numeric(value, errors="coerce")
     except Exception:
@@ -120,7 +140,7 @@ class CandidateContractInput:
                 multipliers[field] = None
         def delta_text(field: str) -> str | None:
             value = row.get(field)
-            if value is None or pd.isna(value):
+            if _is_missing_scalar(value):
                 return None
             return str(value).strip() or None
 
@@ -183,7 +203,7 @@ class CandidateContractInput:
             stock_owner=str(row.get("stock_owner") or "").strip(),
             stock_type=str(row.get("stock_type") or "").strip(),
             option_sec_status=str(row.get("option_sec_status") or "").strip(),
-            option_suspension=(None if pd.isna(row.get("option_suspension")) else bool(row.get("option_suspension"))),
+            option_suspension=(None if _is_missing_scalar(row.get("option_suspension")) else bool(row.get("option_suspension"))),
             chain_multiplier=multipliers["chain_multiplier"],
             snapshot_multiplier=multipliers["snapshot_multiplier"],
             multiplier=multipliers["multiplier"],

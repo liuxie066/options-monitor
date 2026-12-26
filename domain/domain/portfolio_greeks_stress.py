@@ -11,10 +11,10 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import math
-from numbers import Real
 from typing import Any, Iterable, Mapping
 
 from domain.domain.bsm_lite import BSM_MODEL_NAME, _price_grid, bsm_greeks
+from domain.domain.numeric import finite_float as _finite_float
 from domain.domain.time_conventions import CALENDAR_DAYS_PER_YEAR, TRADING_DAYS_PER_YEAR
 
 PORTFOLIO_GREEKS_STRESS_SCHEMA_VERSION = "portfolio.greeks_stress.v1"
@@ -89,21 +89,6 @@ class _OptionLegContribution:
     gamma_1sigma_pnl: float
     rv_unavailable_record: dict[str, Any] | None
     stress_grid_deltas: dict[tuple[float, float], float]
-
-
-def _finite_float(value: Any) -> float | None:
-    if isinstance(value, bool):
-        return None
-    if isinstance(value, Real):
-        num = float(value)
-        return num if math.isfinite(num) else None
-    if isinstance(value, str) and value.strip():
-        try:
-            num = float(value.strip())
-        except ValueError:
-            return None
-        return num if math.isfinite(num) else None
-    return None
 
 
 def _intrinsic(option_type: str, *, spot: float, strike: float) -> float:

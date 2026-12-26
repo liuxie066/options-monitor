@@ -5,7 +5,6 @@ from __future__ import annotations
 from math import copysign
 from typing import Any, Iterator
 
-
 def _object_rows(frame: Any) -> Iterator[list[Any]]:
     # Bound temporary boxed arrays and row lists while building the records.
     batch_size = 1024
@@ -20,7 +19,6 @@ def futu_dataframe_records(frame: Any) -> list[dict[str, Any]]:
     import numpy as np
     import pandas as pd
     from pandas.api.types import is_extension_array_dtype
-
     if not isinstance(frame, pd.DataFrame) or not len(frame.columns) or not frame.columns.is_unique:
         return frame.to_dict(orient="records")
     dtypes = frame.dtypes

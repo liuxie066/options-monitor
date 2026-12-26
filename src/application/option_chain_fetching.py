@@ -845,7 +845,6 @@ def _fetch_one_chain(
 
 def _chain_value_to_frame(value: Any) -> pd.DataFrame:
     import pandas as pd
-
     if value is None:
         raise TypeError("option chain response is None")
     if isinstance(value, pd.DataFrame):

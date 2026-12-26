@@ -7,6 +7,7 @@ from datetime import datetime, timezone
 from typing import Any, Callable, Iterable
 
 from src.application.ledger.repository import with_sqlite_repo_transaction
+from src.application.ledger.repository_common import batch_member_envelope as _batch_member_envelope
 
 
 NOTIFICATION_INTENT_SCHEMA = "trade_lifecycle_notification_intent.v2"
@@ -579,22 +580,6 @@ def _batch_combo_scope_matches(
             and _combo_receipt_route_matches(member["payload"], route))
         for member in batch["payload"]["members"]
     )
-
-
-
-def _batch_member_envelope(row: dict[str, Any]) -> dict[str, Any]:
-    return {
-        "outbox_id": str(row["outbox_id"]),
-        "case_id": str(row["case_id"]),
-        "transition_type": str(row["transition_type"]),
-        "resolution_revision": int(row["resolution_revision"]),
-        "delivery_revision": int(row.get("delivery_revision") or 0),
-        "transition_key": str(row["transition_key"]),
-        "state_fingerprint": str(row["state_fingerprint"]),
-        "payload_hash": str(row["payload_hash"]),
-        "created_at_ms": int(row["created_at_ms"]),
-        "payload": dict(row.get("payload") or {}),
-    }
 
 
 

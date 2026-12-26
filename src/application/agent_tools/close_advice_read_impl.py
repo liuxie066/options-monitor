@@ -429,9 +429,10 @@ def _agent_tool_report_sources(
         runtime_root = _runtime_root(base=base, config_path=config_path)
         roots.append((runtime_root / "output_shared" / "agent_tools").resolve())
         default_output_root = resolve_output_root(None).resolve()
-        if not _is_repo_default_agent_output(default_output_root, base=base, runtime_root=runtime_root):
-            roots.append(default_output_root)
-        elif runtime_root.resolve() == base.resolve():
+        if (
+            not _is_repo_default_agent_output(default_output_root, base=base, runtime_root=runtime_root)
+            or runtime_root.resolve() == base.resolve()
+        ):
             roots.append(default_output_root)
         if desired_market is None:
             roots.append((base / "output_shared" / "agent_tools").resolve())

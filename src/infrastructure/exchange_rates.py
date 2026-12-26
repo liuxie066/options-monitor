@@ -118,14 +118,23 @@ def _warn(log: Callable[[str], None] | None, message: str) -> None:
 
 
 def _http_get(url: str, *, headers: dict[str, str] | None = None, timeout_sec: float = 8.0) -> str:
-    from urllib import request as urllib_request
+    from urllib import parse as urllib_parse, request as urllib_request
+    from src.infrastructure.http_json import open_checked_http_request
 
+    scheme = urllib_parse.urlsplit(str(url or "")).scheme.lower()
+    if scheme not in {"http", "https"}:
+        raise ValueError(f"unsupported URL scheme: {scheme or '<empty>'}")
     merged = {
         "User-Agent": "Mozilla/5.0 (compatible; options-monitor/1.0)",
         **(headers or {}),
     }
     req = urllib_request.Request(url, headers=merged)
-    with urllib_request.urlopen(req, timeout=timeout_sec) as resp:
+    with open_checked_http_request(
+        req,
+        timeout=timeout_sec,
+        forbid_cross_origin=False,
+        forbid_cross_origin_auth=True,
+    ) as resp:
         return resp.read().decode("utf-8", errors="replace")
 
 

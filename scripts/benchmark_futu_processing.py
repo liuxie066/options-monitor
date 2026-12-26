@@ -8,6 +8,7 @@ network latency, downstream ledger application and notification delivery.
 from __future__ import annotations
 
 import argparse
+from contextlib import closing
 import hashlib
 import json
 import os
@@ -142,7 +143,7 @@ def run(root: Path) -> dict:
                                   repo=repo, adapter_version=TRADE_INTAKE_ADAPTER_VERSIONS["push"])
         listener.on_deal = durable
         result["scenarios"]["deal_durable_replay"] = measure(deal, iterations=20)
-        with sqlite3.connect(f"{inbox.as_uri()}?mode=ro", uri=True) as conn:
+        with closing(sqlite3.connect(f"{inbox.as_uri()}?mode=ro", uri=True)) as conn:
             assert conn.execute("SELECT count(*) FROM trade_inbox").fetchone()[0] == 1
             assert conn.execute("SELECT count(*) FROM trade_inbox_evidence").fetchone()[0] == 1
             rows = conn.execute("""SELECT payload_json, economic_payload_hash, status,
@@ -157,7 +158,7 @@ def run(root: Path) -> dict:
             response.s2c.orderFill.fillIDEx = str(next_id)
             deal()
         result["scenarios"]["deal_durable_new"] = measure(new_deal, iterations=20)
-        with sqlite3.connect(f"{inbox.as_uri()}?mode=ro", uri=True) as conn:
+        with closing(sqlite3.connect(f"{inbox.as_uri()}?mode=ro", uri=True)) as conn:
             assert conn.execute("SELECT count(*) FROM trade_inbox").fetchone()[0] == 222
             assert conn.execute("SELECT count(*) FROM trade_inbox_evidence").fetchone()[0] == 222
             rows = conn.execute("""SELECT payload_json, economic_payload_hash, status,

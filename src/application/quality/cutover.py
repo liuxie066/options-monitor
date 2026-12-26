@@ -91,29 +91,14 @@ def quality_current_consumer_inventory_sha256() -> str:
     )
 
 
+from src.application.payload_helpers import strict_json_object
+
 def _strict_object(raw: bytes) -> dict[str, Any]:
-    def reject_constant(value: str) -> None:
-        raise ValueError(f"non-finite JSON number is not allowed: {value}")
-
-    def pairs(items: list[tuple[str, Any]]) -> dict[str, Any]:
-        out: dict[str, Any] = {}
-        for key, value in items:
-            if key in out:
-                raise ValueError(f"duplicate JSON key: {key}")
-            out[key] = value
-        return out
-
-    try:
-        value = json.loads(
-            raw.decode("utf-8"),
-            object_pairs_hook=pairs,
-            parse_constant=reject_constant,
-        )
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise ValueError("quality cutover evidence is not strict UTF-8 JSON") from exc
-    if not isinstance(value, dict):
-        raise ValueError("quality cutover evidence must be an object")
-    return value
+    return strict_json_object(
+        raw,
+        invalid_utf8_message="quality cutover evidence is not strict UTF-8 JSON",
+        not_object_message="quality cutover evidence must be an object",
+    )
 
 
 def validate_quality_hot_path_cutover_evidence(payload: dict[str, Any]) -> dict[str, Any]:

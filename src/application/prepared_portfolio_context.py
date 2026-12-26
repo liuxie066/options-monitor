@@ -710,9 +710,7 @@ def run_worker(request_path: Path) -> int:
     run_id = _required_text(request.get("run_id"), "run_id")
     base = Path(_required_text(request.get("base"), "base")).resolve()
     state_dir = Path(_required_text(request.get("state_dir"), "state_dir")).resolve()
-    shared_state_dir = Path(
-        _required_text(request.get("shared_state_dir"), "shared_state_dir")
-    ).resolve()
+    _required_text(request.get("shared_state_dir"), "shared_state_dir")
     logs: list[str] = []
     context: dict[str, Any] | None = None
     deadline = resolve_tick_deadline()

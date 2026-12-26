@@ -1149,46 +1149,6 @@ def resolve_lifecycle_expired_unassigned(
     )
 
 
-def _case_from_option_deal(deal: NormalizedTradeDeal) -> dict[str, Any]:
-    broker = normalize_broker(deal.broker or "富途")
-    account = normalize_account(deal.internal_account)
-    symbol = canonical_contract_symbol(deal.symbol)
-    option_type = normalize_option_type(deal.option_type)
-    position_side = _close_position_side(deal)
-    expiration = normalize_contract_expiration(deal.expiration_ymd)
-    strike = float(deal.strike) if deal.strike is not None else None
-    contracts = int(deal.contracts or 0)
-    multiplier = require_option_multiplier(deal.multiplier)
-    case_key = _case_key(
-        broker=broker,
-        account=account,
-        symbol=symbol,
-        option_type=option_type,
-        position_side=position_side,
-        strike=strike,
-        expiration_ymd=expiration,
-    )
-    return {
-        "case_id": _stable_id("lc", case_key),
-        "case_key": case_key,
-        "broker": broker,
-        "account": account,
-        "symbol": symbol,
-        "option_type": option_type,
-        "position_side": position_side,
-        "strike": strike,
-        "expiration_ymd": expiration,
-        "contracts": contracts,
-        "multiplier": multiplier,
-        "status": "pending",
-        "decision_type": None,
-        "target_lot_ids": [],
-        "pending_until_ms": None,
-        "event_time_ms": int(deal.trade_time_ms or 0),
-        "raw": {"option_deal": deal.to_dict()},
-    }
-
-
 def _futu_source_key(deal: NormalizedTradeDeal) -> str:
     return futu_compatibility_source_key(
         account=deal.internal_account,

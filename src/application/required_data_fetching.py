@@ -210,8 +210,8 @@ def merge_required_data_payloads(*, symbol: str, payloads: list[dict[str, object
         if spot is None:
             try:
                 spot = float(payload.get("spot")) if payload.get("spot") is not None else None
-            except Exception:
-                spot = spot
+            except (TypeError, ValueError, OverflowError):
+                pass
         if underlier_code is None and payload.get("underlier_code"):
             underlier_code = str(payload.get("underlier_code"))
         for exp in payload.get("expirations") or []:

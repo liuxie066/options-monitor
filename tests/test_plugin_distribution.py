@@ -276,7 +276,7 @@ def official(tmp_path, monkeypatch, plugin_python):
         prefix = f"https://github.com/liuxie066/options-monitor/releases/download/v{VERSION}/"
         assert url.startswith(prefix), f"unexpected network request: {url}"
         return Response((assets / url[len(prefix):]).read_bytes(), url)
-    monkeypatch.setattr(distribution.runtime_bundle, "urlopen", fetch)
+    monkeypatch.setattr(distribution.runtime_bundle, "build_opener", lambda *handlers: type("_O", (), {"open": staticmethod(fetch)})())
     monkeypatch.setattr(distribution, "code_root", lambda: root)
     monkeypatch.setattr(runtime, "code_root", lambda: root)
     monkeypatch.setattr(distribution, "_environment_version", lambda _: None)

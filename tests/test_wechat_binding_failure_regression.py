@@ -64,7 +64,7 @@ def case(tmp_path, monkeypatch):
         requests.append(json.loads(request.data))
         return io.BytesIO(json.dumps(responses.pop(0)).encode())
 
-    monkeypatch.setattr(urllib.request, "urlopen", urlopen)
+    monkeypatch.setattr(urllib.request, "build_opener", lambda *handlers: SimpleNamespace(open=urlopen))
 
     def invoke():
         return binding.bind_wechat_clawbot_target(base=tmp_path, name="ops", match_text="bind ops",
@@ -134,7 +134,7 @@ def test_cli_connect_stops_on_explicit_failure_without_publication(starter, monk
             response = {"ret": -2, "msgs": [MESSAGE], "get_updates_buf": PRIVATE_VALUES[2]}
         return io.BytesIO(json.dumps(response).encode())
 
-    monkeypatch.setattr(urllib.request, "urlopen", urlopen)
+    monkeypatch.setattr(urllib.request, "build_opener", lambda *handlers: SimpleNamespace(open=urlopen))
     before = starter.read_bytes()
     answers = iter(["wechat_clawbot", "true", "true", "false", "y"])
     result = run(command(starter, "--interactive"), input_is_tty=lambda: True,
@@ -167,7 +167,7 @@ def _failing_urlopen(kind):
 @pytest.mark.parametrize("kind,diagnostic", [("http", "HTTP error 503"), ("invalid_json", "invalid JSON"),
                                            ("network", "network error: URLError")])
 def test_transport_errors_are_safe_including_exception_chain(transport, monkeypatch, kind, diagnostic):
-    monkeypatch.setattr(urllib.request, "urlopen", _failing_urlopen(kind))
+    monkeypatch.setattr(urllib.request, "build_opener", lambda *handlers: SimpleNamespace(open=_failing_urlopen(kind)))
     with pytest.raises(WechatClawbotError) as caught:
         transport.http_json("GET", "https://fixture.invalid/login")
     assert diagnostic in str(caught.value)
@@ -194,7 +194,7 @@ def test_cli_real_transport_error_never_exposes_credentials(starter, transport, 
                     {"status": "confirmed", "bot_token": PRIVATE_VALUES[0], "get_updates_buf": "original-cursor"})
         return io.BytesIO(json.dumps(response).encode())
 
-    monkeypatch.setattr(urllib.request, "urlopen", urlopen)
+    monkeypatch.setattr(urllib.request, "build_opener", lambda *handlers: SimpleNamespace(open=urlopen))
     before = starter.read_bytes()
     answers = iter(["wechat_clawbot", "true", "true", "false", "y"])
     with pytest.raises(AgentToolError) as caught:

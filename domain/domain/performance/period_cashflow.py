@@ -1,7 +1,7 @@
 """Event-time option cash only; cohort returns remain owned by weighted_reducer."""
 from __future__ import annotations
 
-from collections import Counter, defaultdict
+from collections import defaultdict
 from decimal import Decimal
 from typing import Any, Iterable, Mapping
 

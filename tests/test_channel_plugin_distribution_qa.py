@@ -96,7 +96,7 @@ def fetch(request, **kwargs):
     if url.startswith(base) and '/' not in url[len(base):]:
         return Response((assets/url[len(base):]).read_bytes(), url)
     return forbidden('unexpected HTTPS '+url)()
-distribution.runtime_bundle.urlopen = fetch
+distribution.runtime_bundle.build_opener = lambda *handlers: type("_O", (), {"open": staticmethod(fetch)})()
 actual_run = subprocess.run
 def offline_run(command, **kwargs):
     command = list(command)

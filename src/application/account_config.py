@@ -526,7 +526,6 @@ def account_decision_scope(config: dict[str, Any] | None, *, account: str) -> di
 def resolve_portfolio_source(config: dict[str, Any] | None, *, account: str | None) -> str:
     cfg = config if isinstance(config, dict) else {}
     portfolio_cfg = cfg.get("portfolio") if isinstance(cfg.get("portfolio"), dict) else {}
-    account_key = str(account or "").strip().lower()
 
     if "source_by_account" in portfolio_cfg:
         raise ValueError("portfolio.source_by_account is retired")

@@ -29,7 +29,6 @@ _METRICS = ('stock_unrealized_pnl', 'stock_realized_pnl')
 
 
 def assignment_period(payload: dict[str, Any], request_at_ms: int) -> dict[str, Any]:
-    now = datetime.fromtimestamp(request_at_ms / 1000, _SHANGHAI)
     year, month = payload.get('assignment_year'), payload.get('assignment_month')
     start, end = payload.get('assignment_start_date'), payload.get('assignment_end_date')
     try:

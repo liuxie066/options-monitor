@@ -804,7 +804,7 @@ def _wheel_call_linkage_tool(payload: dict[str, Any]) -> tuple[dict[str, Any], l
             instant,
             market=str(payload.get("config_key") or ""),
         )
-        batch = _wheel_batch(model, payload.get("stock_lot_id"))
+        _wheel_batch(model, payload.get("stock_lot_id"))
         if payload["action"] == "reject":
             result = reject_wheel_call_linkage(
                 repo,

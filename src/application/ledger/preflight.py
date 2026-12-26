@@ -1307,34 +1307,10 @@ def _optional_trade_events(repo: Any) -> list[dict[str, Any]]:
     return [item for item in rows if isinstance(item, dict)] if isinstance(rows, list) else []
 
 
-def lot_contract_key(fields: dict[str, Any]) -> dict[str, Any]:
-    """The payload's nested ``contract_key``, or ``{}`` when it is not an object.
-
-    The converged payload (``PositionLot.to_dict()``) carries the option
-    contract under ``contract_key`` instead of as flat ``broker`` / ``symbol`` /
-    ``option_type`` / ``strike`` / ``expiration_ymd`` siblings. ``{}`` is the
-    answer for a row that predates the shape switch, which is what keeps its
-    retired flat spellings readable.
-    """
-    contract_key = fields.get("contract_key")
-    return contract_key if isinstance(contract_key, dict) else {}
-
-
-def lot_contract_value(
-    fields: dict[str, Any],
-    contract_key: dict[str, Any],
-    nested_key: str,
-    *flat_keys: str,
-) -> Any:
-    """One contract identity value: the nested key first, the flat siblings after."""
-    value = contract_key.get(nested_key)
-    if value not in (None, ""):
-        return value
-    for flat_key in flat_keys:
-        value = fields.get(flat_key)
-        if value not in (None, ""):
-            return value
-    return None
+from src.application.ledger.lot_resolver import (
+    contract_key_from_lot_fields as lot_contract_key,
+    lot_contract_value,
+)
 
 
 def _position_side(fields: dict[str, Any]) -> Any:

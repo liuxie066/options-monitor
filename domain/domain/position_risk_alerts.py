@@ -14,8 +14,9 @@ from dataclasses import asdict, dataclass, field
 from datetime import date
 import json
 import math
-from numbers import Real
 from typing import Any, Iterable, Mapping
+
+from domain.domain.numeric import finite_float as _finite_float
 
 POSITION_RISK_ALERTS_SCHEMA_VERSION = "position_risk_alerts.v1"
 
@@ -79,21 +80,6 @@ class _NormalizedRiskEvidence:
 
 def _clean_text(value: Any, *, default: str = "") -> str:
     return str(value or default).strip()
-
-
-def _finite_float(value: Any) -> float | None:
-    if isinstance(value, bool):
-        return None
-    if isinstance(value, Real):
-        num = float(value)
-        return num if math.isfinite(num) else None
-    if isinstance(value, str) and value.strip():
-        try:
-            num = float(value.strip())
-        except ValueError:
-            return None
-        return num if math.isfinite(num) else None
-    return None
 
 
 def _finite_int(value: Any) -> int | None:

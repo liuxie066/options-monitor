@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from .repository_common import batch_member_envelope
 from .repository_schema import (
     Any,
     Sequence,
@@ -489,24 +490,7 @@ class LifecycleNotificationRepositoryMixin:
                     raise ValueError(
                         "notification delivery batch member is not bindable"
                     )
-                expected_envelope = {
-                    "outbox_id": str(row["outbox_id"]),
-                    "case_id": str(row["case_id"]),
-                    "transition_type": str(row["transition_type"]),
-                    "resolution_revision": int(
-                        row["resolution_revision"]
-                    ),
-                    "delivery_revision": int(
-                        row.get("delivery_revision") or 0
-                    ),
-                    "transition_key": str(row["transition_key"]),
-                    "state_fingerprint": str(
-                        row["state_fingerprint"]
-                    ),
-                    "payload_hash": str(row["payload_hash"]),
-                    "created_at_ms": int(row["created_at_ms"]),
-                    "payload": dict(row.get("payload") or {}),
-                }
+                expected_envelope = batch_member_envelope(row)
                 if envelope != expected_envelope:
                     raise ValueError(
                         "notification delivery batch member payload mismatch"

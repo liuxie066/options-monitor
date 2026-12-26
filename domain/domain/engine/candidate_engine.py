@@ -19,8 +19,6 @@ from domain.domain.engine.same_symbol_ranking import (
     _candidate_period_return,
     _known_low_sort,
     _known_high_sort,
-    _sell_put_within_symbol_tie_key,
-    _covered_call_within_symbol_tie_key,
     _rank_return_bands,
  )
 from domain.domain.fee_calc import estimate_futu_option_sell_fee

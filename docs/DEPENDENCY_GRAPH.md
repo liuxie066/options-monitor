@@ -12,8 +12,8 @@ Limitations: this captures Python import edges only. It does not see dynamic imp
 
 ## Summary
 
-- Python files scanned: 1694 (`src`: 673, `domain`: 118, `scripts`: 39, `tests`: 864)
-- Internal import edges: 15654 total, 5083 production/script edges excluding tests
+- Python files scanned: 1696 (`src`: 673, `domain`: 119, `scripts`: 39, `tests`: 865)
+- Internal import edges: 15703 total, 5088 production/script edges excluding tests
 - Parse errors: 0
 - Boundary guard status: **PASS**
 - Production module cycles: 0
@@ -31,7 +31,7 @@ flowchart LR
   domain_services["domain.services"]
   domain["domain.domain"]
   storage["domain.storage"]
-  application -->|940| domain
+  application -->|939| domain
   application -->|3| domain_services
   application -->|250| infrastructure
   application -->|68| storage
@@ -50,10 +50,10 @@ flowchart LR
   scripts -->|2| tests
   src -->|1| application
   storage -->|1| domain
-  tests -->|7764| application
+  tests -->|7787| application
   tests -->|1047| domain
   tests -->|2| domain_services
-  tests -->|561| infrastructure
+  tests -->|582| infrastructure
   tests -->|623| interfaces
   tests -->|101| scripts
   tests -->|79| storage
@@ -63,7 +63,7 @@ flowchart LR
 
 | from | to | imports |
 |---|---|---|
-| application | domain | 940 |
+| application | domain | 939 |
 | interfaces | application | 301 |
 | application | infrastructure | 250 |
 | scripts | application | 127 |
@@ -87,10 +87,10 @@ flowchart LR
 
 | from | to | imports |
 |---|---|---|
-| tests | application | 7764 |
+| tests | application | 7787 |
 | tests | domain | 1047 |
 | tests | interfaces | 623 |
-| tests | infrastructure | 561 |
+| tests | infrastructure | 582 |
 | tests | scripts | 101 |
 | tests | storage | 79 |
 | tests | domain_services | 2 |
@@ -101,24 +101,24 @@ The full compressed Mermaid graph is in [`docs/dependency_graph.mmd`](dependency
 
 | from | to | imports |
 |---|---|---|
-| src.application | domain.domain | 485 |
+| src.application | domain.domain | 484 |
 | src.interfaces | src.application | 253 |
 | src.application.ledger | domain.domain | 202 |
 | src.application | src.infrastructure | 186 |
 | scripts | src.application | 100 |
 | src.application.ledger | domain.domain.ledger | 82 |
 | src.application.trades | domain.domain | 73 |
+| src.application.trades | src.application | 59 |
 | src.application | src.application.ledger | 58 |
-| src.application.trades | src.application | 57 |
 | src.application | domain.storage | 53 |
 | src.infrastructure | src.application | 47 |
 | src.application | domain.domain.ledger | 39 |
-| src.application.research | src.application | 37 |
+| src.application.research | src.application | 38 |
 | src.application.inbound | src.application | 34 |
+| src.application.positions | src.application | 34 |
 | domain.domain | domain.domain.ledger | 34 |
 | src.application.ledger | src.application | 32 |
 | src.application.multi_tick | src.application | 32 |
-| src.application.positions | src.application | 32 |
 | src.application.trades | src.application.ledger | 32 |
 | domain.domain.ledger | domain.domain | 27 |
 | src.application | domain.domain.engine | 24 |
@@ -190,7 +190,7 @@ Package-level cycles are expected to be noisier because many flat `src.applicati
 | src.application.agent_tool_contracts | 160 |
 | domain.domain.symbol_identity | 120 |
 | src.application.ledger.api | 110 |
-| src.application.payload_helpers | 97 |
+| src.application.payload_helpers | 98 |
 | domain.domain.trade_contract_identity | 88 |
 | src.application.account_config | 85 |
 | domain.domain.option_position_identity | 80 |
@@ -213,7 +213,7 @@ Package-level cycles are expected to be noisier because many flat `src.applicati
 | src.application.daily_decision_brief_service | 42 |
 | src.application.ledger.trade_attribution | 42 |
 | src.interfaces.cli.option_positions | 40 |
-| src.application.agent_tools.runtime_status_impl | 38 |
+| src.application.agent_tools.runtime_status_impl | 37 |
 | src.infrastructure.futu_gateway | 37 |
 | scripts.benchmark_opening_chain_warmup | 35 |
 | src.application.channels.wechat_clawbot.inbound | 34 |

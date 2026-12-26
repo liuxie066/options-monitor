@@ -508,6 +508,21 @@ def _combo_pair_inference_sql_values(
         raw_json,
     )
 
+def batch_member_envelope(row: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "outbox_id": str(row["outbox_id"]),
+        "case_id": str(row["case_id"]),
+        "transition_type": str(row["transition_type"]),
+        "resolution_revision": int(row["resolution_revision"]),
+        "delivery_revision": int(row.get("delivery_revision") or 0),
+        "transition_key": str(row["transition_key"]),
+        "state_fingerprint": str(row["state_fingerprint"]),
+        "payload_hash": str(row["payload_hash"]),
+        "created_at_ms": int(row["created_at_ms"]),
+        "payload": dict(row.get("payload") or {}),
+    }
+
+
 def _notification_outbox_row(row: sqlite3.Row) -> dict[str, Any]:
     provider_receipt = (
         _json_object(row["provider_receipt_json"])
