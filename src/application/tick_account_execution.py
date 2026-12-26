@@ -400,24 +400,15 @@ def _retire_required_data_shadows_after_manifest(
     return summary
 
 
-def run_tick_account_execution(request: TickAccountExecutionRequest) -> TickAccountExecutionOutcome:
-    check_fetch_control(request.deadline, request.cancelled)
-    pre_account_execution_started = monotonic()
-    try:
-        account_ids = [normalize_account_label(item) for item in request.account_ids]
-    except ValueError as exc:
-        raise AccountRunConfigError(
-            "ACCOUNT_CONFIG_IDENTITY_INVALID",
-            "tick account scope contains an invalid account label",
-        ) from exc
-    if len(account_ids) != len(set(account_ids)):
-        raise AccountRunConfigError(
-            "ACCOUNT_CONFIG_IDENTITY_DUPLICATE",
-            "tick account scope contains duplicate canonical account labels",
-        )
-    account_count = len(account_ids)
-    shared_event_prefetch_state: dict[str, object] = {}
-    shared_event_prefetch_lock = Lock() if account_count > 1 else None
+def _prepare_frozen_account_configs(
+    request: TickAccountExecutionRequest,
+    account_ids: list[str],
+) -> tuple[
+    dict[str, dict[str, Any]],
+    dict[str, AccountRunConfigAuthority],
+    dict[str, AccountRunConfigError],
+    list[str],
+]:
     account_configs: dict[str, dict[str, Any]] = {}
     account_config_authorities: dict[str, AccountRunConfigAuthority] = {}
     account_config_errors: dict[str, AccountRunConfigError] = {}
@@ -491,15 +482,553 @@ def run_tick_account_execution(request: TickAccountExecutionRequest) -> TickAcco
         for account in scanning_accounts
         if account not in account_config_errors
     ]
+    return account_configs, account_config_authorities, account_config_errors, scanning_accounts
+
+
+def _resolve_experience_account_display_names(
+    request: TickAccountExecutionRequest,
+    scanning_accounts: list[str],
+    account_configs: dict[str, dict[str, Any]],
+) -> dict[str, str]:
+    account_display_names: dict[str, str] = {}
+    if not request.experience:
+        return account_display_names
+    for account in scanning_accounts:
+        try:
+            account_display_names[account] = (
+                resolve_experience_account_display_name(
+                    config=account_configs[account],
+                    account=account,
+                )
+            )
+            request.audit_helper.audit(
+                "read",
+                "account_metadata",
+                run_id=request.run_id,
+                account=account,
+                status="ok",
+            )
+        except Exception as exc:
+            account_display_names[account] = "模拟账户名称不可用"
+            request.audit_helper.audit(
+                "read",
+                "account_metadata_unavailable",
+                run_id=request.run_id,
+                account=account,
+                status="degraded",
+                extra={"error_type": type(exc).__name__},
+            )
+    return account_display_names
+
+
+def _validate_prepared_portfolio_manifests(
+    *,
+    request: TickAccountExecutionRequest,
+    prepared: Mapping[str, Mapping[str, Any]],
+    scanning_configs: dict[str, dict[str, Any]],
+    scanning_config_authorities: Mapping[str, AccountRunConfigAuthority],
+    account_configs: dict[str, dict[str, Any]],
+    account_config_errors: dict[str, AccountRunConfigError],
+    fx_snapshot_sha256: str | None,
+    prepared_context_metrics: list[dict[str, Any]],
+    prepared_contexts: dict[str, dict[str, Any]],
+    prepared_manifest_paths: dict[str, Path],
+    prepared_manifest_sha256_by_account: dict[str, str],
+) -> set[str]:
+    invalid_prepared_accounts: set[str] = set()
+    for account, manifest in prepared.items():
+        with prepared_context_phase("portfolio_authority", account=account):
+            prepared_context_metrics.append(
+                {
+                    key: manifest.get(key)
+                    for key in (
+                        "account",
+                        "status",
+                        "reason",
+                        "deadline_seconds",
+                        "preparation_started_at_utc",
+                        "deadline_at_utc",
+                        "child_finished_at_utc",
+                        "promoted_at_utc",
+                        "worker_returncode",
+                        "account_config_sha256",
+                        "error_code",
+                    )
+                    if manifest.get(key) is not None
+                }
+            )
+            manifest_path = Path(str(manifest["manifest_path"])).resolve()
+            try:
+                with prepared_context_phase("portfolio_config", account=account):
+                    account_configs[account] = load_account_run_config(
+                        authority=scanning_config_authorities[account],
+                        base=request.base,
+                        run_id=request.run_id,
+                        account=account,
+                    )
+                    scanning_configs[account] = account_configs[account]
+            except AccountRunConfigError as exc:
+                account_config_errors[account] = exc
+                invalid_prepared_accounts.add(account)
+                continue
+            error_code = str(manifest.get("error_code") or "").strip().upper()
+            if error_code.startswith("ACCOUNT_CONFIG_"):
+                account_config_errors[account] = AccountRunConfigError(
+                    error_code,
+                    str(manifest.get("reason") or "prepared account config invalid"),
+                )
+                invalid_prepared_accounts.add(account)
+                continue
+            try:
+                with prepared_context_phase("portfolio_context", account=account):
+                    prepared_context = load_prepared_portfolio_context(
+                        manifest_path=manifest_path,
+                        expected_base=request.base,
+                        expected_run_id=request.run_id,
+                        expected_account=account,
+                        expected_account_config_sha256=(
+                            scanning_config_authorities[
+                                account
+                            ].account_config_sha256
+                        ),
+                        expected_manifest_sha256=str(
+                            manifest.get("manifest_sha256") or ""
+                        ),
+                        expected_runtime_config=scanning_configs[account],
+                    )
+            except PreparedPortfolioContextError as exc:
+                account_config_errors[account] = AccountRunConfigError(
+                    "ACCOUNT_CONFIG_PREPARED_CONTEXT_INVALID",
+                    str(exc),
+                )
+                invalid_prepared_accounts.add(account)
+                continue
+            if not isinstance(prepared_context, dict):
+                account_config_errors[account] = AccountRunConfigError(
+                    "ACCOUNT_CONFIG_PREPARED_CONTEXT_INVALID",
+                    str(
+                        manifest.get("reason")
+                        or "prepared portfolio context is unavailable"
+                    ),
+                )
+                invalid_prepared_accounts.add(account)
+                continue
+            if fx_snapshot_sha256 is not None and prepared_context.get("fx_snapshot_sha256") != fx_snapshot_sha256:
+                account_config_errors[account] = AccountRunConfigError(
+                    "ACCOUNT_CONFIG_PREPARED_CONTEXT_INVALID",
+                    "prepared portfolio FX snapshot mismatch",
+                )
+                invalid_prepared_accounts.add(account)
+                continue
+            prepared_contexts[account] = prepared_context
+            prepared_manifest_paths[account] = manifest_path
+            prepared_manifest_sha256_by_account[account] = str(
+                manifest.get("manifest_sha256") or ""
+            )
+    return invalid_prepared_accounts
+
+
+def _validate_prepared_option_manifests(
+    *,
+    request: TickAccountExecutionRequest,
+    prepared_options: PreparedOptionPositionsBatch,
+    scanning_configs: Mapping[str, dict[str, Any]],
+    scanning_config_authorities: Mapping[str, AccountRunConfigAuthority],
+    prepared_contexts: Mapping[str, dict[str, Any]],
+    prepared_manifest_sha256_by_account: Mapping[str, str],
+    prepared_option_unavailable_by_account: Mapping[str, str],
+    account_config_errors: dict[str, AccountRunConfigError],
+    fx_snapshot_sha256: str | None,
+    prepared_option_manifest_paths: dict[str, Path],
+    prepared_option_manifest_sha256_by_account: dict[str, str],
+) -> set[str]:
+    invalid_prepared_option_accounts: set[str] = set()
+    for account in sorted(scanning_configs):
+        if request.experience:
+            continue
+        with prepared_context_phase("prepared_option_authority", account=account):
+            manifest = prepared_options.manifests.get(account)
+            if (
+                not isinstance(manifest, Mapping)
+                or str(manifest.get("status") or "").strip().lower()
+                != "ready"
+            ):
+                reason = (
+                    str((manifest or {}).get("reason") or "").strip()
+                    if isinstance(manifest, Mapping)
+                    else ""
+                )
+                if not reason:
+                    reason = prepared_option_unavailable_by_account.get(
+                        account,
+                        "prepared option context unavailable",
+                    )
+                account_config_errors[account] = AccountRunConfigError(
+                    "ACCOUNT_CONFIG_PREPARED_OPTION_CONTEXT_INVALID",
+                    reason,
+                )
+                invalid_prepared_option_accounts.add(account)
+                continue
+            manifest_path = Path(str(manifest.get("manifest_path") or ""))
+            manifest_sha256 = str(
+                manifest.get("manifest_sha256") or ""
+            ).strip().lower()
+            if (
+                not manifest_path.is_file()
+                or len(manifest_sha256) != 64
+                or (fx_snapshot_sha256 is not None and manifest.get("run_fx_snapshot_sha256") != fx_snapshot_sha256)
+                or any(
+                    character not in "0123456789abcdef"
+                    for character in manifest_sha256
+                )
+            ):
+                account_config_errors[account] = AccountRunConfigError(
+                    "ACCOUNT_CONFIG_PREPARED_OPTION_CONTEXT_INVALID",
+                    "prepared option context authority is incomplete",
+                )
+                invalid_prepared_option_accounts.add(account)
+                continue
+            prepared_option_manifest_paths[account] = manifest_path.resolve()
+            prepared_option_manifest_sha256_by_account[account] = (
+                manifest_sha256
+            )
+        if not request.smoke and "evaluation_position_receipt" in prepared_contexts.get(account, {}):
+            try:
+                from src.application.performance.evaluation_archive import retain_prepared_book
+
+                stored = retain_prepared_book(
+                    root=request.base, run_id=request.run_id, account=account,
+                    config=scanning_configs[account],
+                    config_digest=scanning_config_authorities[account].account_config_sha256,
+                    portfolio_digest=prepared_manifest_sha256_by_account[account],
+                    option_digest=manifest_sha256,
+                )
+            except Exception:
+                # Evidence storage is best effort and cannot interrupt portfolio decisions.
+                stored = False
+            request.runlog.safe_event(
+                "option_performance_position_evidence", "ok" if stored else "degraded",
+            )
+    return invalid_prepared_option_accounts
+
+
+def _prefetch_and_seal_required_data_barrier(
+    *,
+    request: TickAccountExecutionRequest,
+    scanning_configs: Mapping[str, dict[str, Any]],
+    union_cfg: dict[str, Any],
+    run_state_dir: Path,
+    run_started_at_utc: datetime,
+    prepared_option_records_by_account: Mapping[str, list[dict[str, Any]]],
+    prepared_option_unavailable_by_account: Mapping[str, str],
+) -> tuple[Path | None, str | None, str | None, str | None, bool, int, Path | None]:
+    close_advice_required_data_plan_path: Path | None = None
+    try:
+        if scanning_configs and not request.experience:
+            (
+                union_cfg,
+                close_advice_required_data_plan_path,
+            ) = _build_close_advice_barrier_plan(
+                request=request,
+                scanning_configs=scanning_configs,
+                candidate_config=union_cfg,
+                run_state_dir=run_state_dir,
+                run_started_at_utc=run_started_at_utc,
+                position_records_by_account=prepared_option_records_by_account,
+                unavailable_by_account=prepared_option_unavailable_by_account,
+            )
+    except Exception as exc:
+        request.audit_helper.audit(
+            "plan",
+            "close_advice_required_data_plan",
+            run_id=request.run_id,
+            status="error",
+            message=str(exc),
+            extra={"error_type": type(exc).__name__},
+        )
+        request.runlog.safe_event(
+            "close_advice_required_data_plan",
+            "degraded",
+            message=str(exc),
+            data={"error_type": type(exc).__name__},
+        )
+    request.runlog.safe_event(
+        "fetch_chain_cache",
+        "start",
+        data={"accounts": sorted(scanning_configs)},
+    )
+    required_data_prefetch_started = monotonic()
+    prefetch_invocation_count = 0
+    snapshot_manifest_path: Path | None = None
+    snapshot_manifest_sha256: str | None = None
+    snapshot_status: str | None = None
+    barrier_reason: str | None = None
+    prefetch_done = False
+    try:
+        if not scanning_configs:
+            raise PreparedPortfolioContextError(
+                "no account with valid config authority remains"
+            )
+        prefetch_invocation_count += 1
+        with prepared_context_phase(
+            "required_data_fetch", runlog=None if request.experience else request.runlog, measure_cpu=True,
+        ):
+            prefetch_summary = prefetch_required_data(
+                runlog=None if request.experience else request.runlog,
+                vpy=request.vpy,
+                base=request.base,
+                repo_root=(request.repo_root or request.base),
+                cfg=union_cfg,
+                shared_required=request.shared_required,
+                force_refresh=bool(request.force_mode),
+                producer_run_id=request.run_id,
+                scan_at_utc=run_started_at_utc,
+                deadline=request.deadline,
+                cancelled=request.cancelled,
+            )
+        if close_advice_required_data_plan_path is not None:
+            with prepared_context_phase(
+                "required_data_calendar", runlog=None if request.experience else request.runlog, measure_cpu=True,
+            ):
+                calendar_error = enrich_close_advice_required_data_plan_bounded(
+                    plan_path=close_advice_required_data_plan_path,
+                    expected_run_id=request.run_id,
+                    python=request.vpy,
+                    repo_root=request.repo_root or request.base,
+                    deadline=request.deadline,
+                    cancelled=request.cancelled,
+                )
+            if calendar_error:
+                request.runlog.safe_event(
+                    "close_advice_calendar", "degraded", message=calendar_error,
+                )
+        with prepared_context_phase(
+            "required_data_seal", runlog=None if request.experience else request.runlog, measure_cpu=True,
+        ):
+            snapshot_manifest_path = (
+                run_state_dir / "required_data_snapshot_manifest.json"
+            ).resolve()
+            manifest = seal_required_data_snapshot(
+                manifest_path=snapshot_manifest_path,
+                required_data_root=request.shared_required,
+                run_id=request.run_id,
+                prefetch_summary=prefetch_summary,
+                close_advice_required_data_plan_path=(
+                    close_advice_required_data_plan_path
+                ),
+            )
+            manifest_bytes = snapshot_manifest_path.read_bytes()
+            manifest_hash = sha256_bytes(manifest_bytes)
+            snapshot_manifest_sha256 = manifest_hash
+            prefetch_summary = dict(prefetch_summary)
+            prefetch_summary.update(
+                {
+                    "snapshot_manifest_relpath": snapshot_manifest_path.relative_to(
+                        request.run_dir
+                    ).as_posix(),
+                    "snapshot_manifest_sha256": manifest_hash,
+                    "snapshot_status": manifest["status"],
+                }
+            )
+        with prepared_context_phase(
+            "required_data_publish_cleanup", runlog=None if request.experience else request.runlog, measure_cpu=True,
+        ):
+            _publish_prefetch_summary_to_accounts(
+                request=request,
+                accounts=list(scanning_configs),
+                payload=prefetch_summary,
+            )
+            snapshot_status = str(manifest["status"])
+            prefetch_done = True
+            _retire_required_data_shadows_after_manifest(
+                request=request,
+                manifest_path=snapshot_manifest_path,
+                manifest=manifest,
+                manifest_bytes=manifest_bytes,
+                trigger="new_seal",
+            )
+            request.audit_helper.audit(
+                "tool_call",
+                "required_data_prefetch",
+                run_id=request.run_id,
+                status=(
+                    "ok" if snapshot_status in {"complete", "partial"} else "error"
+                ),
+                tool_name="required_data_prefetch",
+                extra={
+                    "snapshot_status": snapshot_status,
+                    "manifest_sha256": manifest_hash,
+                },
+            )
+        request.runlog.safe_event(
+            "fetch_chain_cache",
+            "ok" if snapshot_status in {"complete", "partial"} else "error",
+            duration_ms=int(
+                (monotonic() - required_data_prefetch_started) * 1000
+            ),
+            data={
+                "snapshot_status": snapshot_status,
+                "manifest_sha256": manifest_hash,
+            },
+        )
+        if snapshot_status == "failed":
+            barrier_reason = "required_data_snapshot_failed"
+    except Exception as exc:
+        snapshot_manifest_path = None
+        snapshot_status = "unavailable"
+        barrier_reason = "required_data_snapshot_manifest_unavailable"
+        prefetch_done = False
+        request.audit_helper.audit(
+            "tool_call",
+            "required_data_prefetch",
+            run_id=request.run_id,
+            status="error",
+            tool_name="required_data_prefetch",
+            extra={
+                "snapshot_status": snapshot_status,
+                "error_type": type(exc).__name__,
+                "message": str(exc),
+            },
+        )
+        request.runlog.safe_event(
+            "fetch_chain_cache",
+            "error",
+            duration_ms=int(
+                (monotonic() - required_data_prefetch_started) * 1000
+            ),
+            message=str(exc),
+            data={"snapshot_status": snapshot_status},
+        )
+    return (
+        snapshot_manifest_path,
+        snapshot_manifest_sha256,
+        snapshot_status,
+        barrier_reason,
+        prefetch_done,
+        prefetch_invocation_count,
+        close_advice_required_data_plan_path,
+    )
+
+
+def _account_execution_exception_outcome(
+    *,
+    request: TickAccountExecutionRequest,
+    acct: str,
+    exc: Exception,
+    prefetch_done: bool,
+) -> AccountRunOutcome:
+    reason = f"account_execution_exception:{type(exc).__name__}"
+    metrics = {
+        "run_id": request.run_id,
+        "account": acct,
+        "scheduler_ms": request.scheduler_ms,
+        "pipeline_ms": None,
+        "ran_scan": False,
+        "ran_pipeline": False,
+        "should_notify": False,
+        "meaningful": False,
+        "reason": reason,
+        "typed_reason": reason,
+        "error_code": "ACCOUNT_EXECUTION_EXCEPTION",
+        "error": str(exc),
+    }
+    try:
+        previous = json.loads(
+            read_account_run_state_bytes_safely(
+                base=request.base,
+                run_id=request.run_id,
+                account=acct,
+                name="account_metrics.json",
+            )
+        )
+        if (
+            isinstance(previous, dict)
+            and previous.get("run_id") == request.run_id
+            and previous.get("account") == acct
+        ):
+            metrics = {**previous, **metrics}
+    except Exception:
+        pass
+    safe_run_path = True
+    try:
+        write_account_run_state_json_safely(
+            base=request.base,
+            run_id=request.run_id,
+            account=acct,
+            name="account_metrics.json",
+            payload=metrics,
+        )
+    except Exception:
+        safe_run_path = False
+    if safe_run_path:
+        try:
+            request.audit_helper.audit(
+                "account_run",
+                "account_execution_exception",
+                run_id=request.run_id,
+                account=acct,
+                status="error",
+                message=str(exc),
+                extra={"exception_type": type(exc).__name__, "isolated": True},
+            )
+        except Exception:
+            pass
+    try:
+        request.runlog.safe_event(
+            "account_run",
+            "error",
+            error_code="ACCOUNT_EXECUTION_EXCEPTION",
+            message=str(exc),
+            data={"account": acct, "exception_type": type(exc).__name__},
+        )
+    except Exception:
+        pass
+    return AccountRunOutcome(
+        result=AccountResult(
+            account=acct,
+            ran_scan=False,
+            should_notify=False,
+            decision_reason=reason,
+            notification_text="",
+        ),
+        acct_metrics=metrics,
+        prefetch_done=prefetch_done,
+        ran_pipeline=False,
+        scan_succeeded=False,
+    )
+
+
+def run_tick_account_execution(request: TickAccountExecutionRequest) -> TickAccountExecutionOutcome:
+    check_fetch_control(request.deadline, request.cancelled)
+    pre_account_execution_started = monotonic()
+    try:
+        account_ids = [normalize_account_label(item) for item in request.account_ids]
+    except ValueError as exc:
+        raise AccountRunConfigError(
+            "ACCOUNT_CONFIG_IDENTITY_INVALID",
+            "tick account scope contains an invalid account label",
+        ) from exc
+    if len(account_ids) != len(set(account_ids)):
+        raise AccountRunConfigError(
+            "ACCOUNT_CONFIG_IDENTITY_DUPLICATE",
+            "tick account scope contains duplicate canonical account labels",
+        )
+    account_count = len(account_ids)
+    shared_event_prefetch_state: dict[str, object] = {}
+    shared_event_prefetch_lock = Lock() if account_count > 1 else None
+    (
+        account_configs,
+        account_config_authorities,
+        account_config_errors,
+        scanning_accounts,
+    ) = _prepare_frozen_account_configs(request, account_ids)
     scheduled_scan_targets_by_account = _scheduled_targets(request)
     snapshot_manifest_path: Path | None = None
     prepared_manifest_paths: dict[str, Path] = {}
     prepared_manifest_sha256_by_account: dict[str, str] = {}
     prepared_option_manifest_paths: dict[str, Path] = {}
     prepared_option_manifest_sha256_by_account: dict[str, str] = {}
-    prepared_option_records_by_account: dict[
-        str, list[dict[str, Any]]
-    ] = {}
+    prepared_option_records_by_account: dict[str, list[dict[str, Any]]] = {}
     prepared_option_unavailable_by_account: dict[str, str] = {}
     prepared_contexts: dict[str, dict[str, Any]] = {}
     snapshot_status: str | None = None
@@ -512,34 +1041,9 @@ def run_tick_account_execution(request: TickAccountExecutionRequest) -> TickAcco
     wheel_scope_by_account: dict[str, bool] = {
         account: False for account in account_ids
     }
-    account_display_names: dict[str, str] = {}
-
-    if request.experience:
-        for account in scanning_accounts:
-            try:
-                account_display_names[account] = (
-                    resolve_experience_account_display_name(
-                        config=account_configs[account],
-                        account=account,
-                    )
-                )
-                request.audit_helper.audit(
-                    "read",
-                    "account_metadata",
-                    run_id=request.run_id,
-                    account=account,
-                    status="ok",
-                )
-            except Exception as exc:
-                account_display_names[account] = "模拟账户名称不可用"
-                request.audit_helper.audit(
-                    "read",
-                    "account_metadata_unavailable",
-                    run_id=request.run_id,
-                    account=account,
-                    status="degraded",
-                    extra={"error_type": type(exc).__name__},
-                )
+    account_display_names = _resolve_experience_account_display_names(
+        request, scanning_accounts, account_configs
+    )
 
     if scanning_accounts:
         run_started_at_utc = datetime.now(timezone.utc)
@@ -607,97 +1111,19 @@ def run_tick_account_execution(request: TickAccountExecutionRequest) -> TickAcco
                 error_type=type(exc).__name__,
             )
         with prepared_context_timing_scope(runlog=None if request.experience else request.runlog):
-            invalid_prepared_accounts: set[str] = set()
-            for account, manifest in prepared.items():
-                with prepared_context_phase("portfolio_authority", account=account):
-                    prepared_context_metrics.append(
-                        {
-                            key: manifest.get(key)
-                            for key in (
-                                "account",
-                                "status",
-                                "reason",
-                                "deadline_seconds",
-                                "preparation_started_at_utc",
-                                "deadline_at_utc",
-                                "child_finished_at_utc",
-                                "promoted_at_utc",
-                                "worker_returncode",
-                                "account_config_sha256",
-                                "error_code",
-                            )
-                            if manifest.get(key) is not None
-                        }
-                    )
-                    manifest_path = Path(str(manifest["manifest_path"])).resolve()
-                    try:
-                        with prepared_context_phase("portfolio_config", account=account):
-                            account_configs[account] = load_account_run_config(
-                                authority=scanning_config_authorities[account],
-                                base=request.base,
-                                run_id=request.run_id,
-                                account=account,
-                            )
-                            scanning_configs[account] = account_configs[account]
-                    except AccountRunConfigError as exc:
-                        account_config_errors[account] = exc
-                        invalid_prepared_accounts.add(account)
-                        continue
-                    error_code = str(manifest.get("error_code") or "").strip().upper()
-                    if error_code.startswith("ACCOUNT_CONFIG_"):
-                        account_config_errors[account] = AccountRunConfigError(
-                            error_code,
-                            str(manifest.get("reason") or "prepared account config invalid"),
-                        )
-                        invalid_prepared_accounts.add(account)
-                        continue
-                    try:
-                        with prepared_context_phase("portfolio_context", account=account):
-                            prepared_context = load_prepared_portfolio_context(
-                                manifest_path=manifest_path,
-                                expected_base=request.base,
-                                expected_run_id=request.run_id,
-                                expected_account=account,
-                                expected_account_config_sha256=(
-                                    scanning_config_authorities[
-                                        account
-                                    ].account_config_sha256
-                                ),
-                                expected_manifest_sha256=str(
-                                    manifest.get("manifest_sha256") or ""
-                                ),
-                                expected_runtime_config=scanning_configs[account],
-                            )
-                    except PreparedPortfolioContextError as exc:
-                        account_config_errors[account] = AccountRunConfigError(
-                            "ACCOUNT_CONFIG_PREPARED_CONTEXT_INVALID",
-                            str(exc),
-                        )
-                        invalid_prepared_accounts.add(account)
-                        continue
-                    if not isinstance(prepared_context, dict):
-                        account_config_errors[account] = AccountRunConfigError(
-                            "ACCOUNT_CONFIG_PREPARED_CONTEXT_INVALID",
-                            str(
-                                manifest.get("reason")
-                                or "prepared portfolio context is unavailable"
-                            ),
-                        )
-                        invalid_prepared_accounts.add(account)
-                        continue
-                    if fx_snapshot_sha256 is not None and prepared_context.get("fx_snapshot_sha256") != fx_snapshot_sha256:
-                        account_config_errors[account] = AccountRunConfigError(
-                            "ACCOUNT_CONFIG_PREPARED_CONTEXT_INVALID",
-                            "prepared portfolio FX snapshot mismatch",
-                        )
-                        invalid_prepared_accounts.add(account)
-                        continue
-                    prepared_contexts[account] = prepared_context
-                    prepared_manifest_paths[account] = manifest_path
-                    prepared_manifest_sha256_by_account[account] = str(
-                        manifest.get("manifest_sha256") or ""
-                    )
-
+            invalid_prepared_accounts = _validate_prepared_portfolio_manifests(
+                request=request,
+                prepared=prepared,
+                scanning_configs=scanning_configs,
+                scanning_config_authorities=scanning_config_authorities,
+                account_configs=account_configs,
+                account_config_errors=account_config_errors,
+                fx_snapshot_sha256=fx_snapshot_sha256,
+                prepared_context_metrics=prepared_context_metrics,
+                prepared_contexts=prepared_contexts,
+                prepared_manifest_paths=prepared_manifest_paths,
+                prepared_manifest_sha256_by_account=prepared_manifest_sha256_by_account,
+            )
             if invalid_prepared_accounts:
                 scanning_accounts = [
                     account
@@ -724,22 +1150,22 @@ def run_tick_account_execution(request: TickAccountExecutionRequest) -> TickAcco
                         )
                         if request.experience
                         else prepare_option_positions_contexts(
-                        base=request.base,
-                        run_id=request.run_id,
-                        config_path=request.cfg_path,
-                        account_configs=scanning_configs,
-                        account_config_authorities={
-                            account: scanning_config_authorities[account]
-                            for account in scanning_configs
-                        },
-                        run_state_dir=run_state_dir,
-                        log=lambda message: request.runlog.safe_event(
-                            "prepared_option_positions_context",
-                            "degraded" if str(message).startswith("[WARN]") else "info",
-                            message=str(message),
-                        ),
-                        persist_fx_evidence=not request.smoke,
-                        fx_snapshot_sha256=fx_snapshot_sha256,
+                            base=request.base,
+                            run_id=request.run_id,
+                            config_path=request.cfg_path,
+                            account_configs=scanning_configs,
+                            account_config_authorities={
+                                account: scanning_config_authorities[account]
+                                for account in scanning_configs
+                            },
+                            run_state_dir=run_state_dir,
+                            log=lambda message: request.runlog.safe_event(
+                                "prepared_option_positions_context",
+                                "degraded" if str(message).startswith("[WARN]") else "info",
+                                message=str(message),
+                            ),
+                            persist_fx_evidence=not request.smoke,
+                            fx_snapshot_sha256=fx_snapshot_sha256,
                         )
                     )
             except Exception as exc:
@@ -765,73 +1191,19 @@ def run_tick_account_execution(request: TickAccountExecutionRequest) -> TickAcco
             prepared_option_unavailable_by_account = dict(
                 prepared_options.unavailable_by_account
             )
-            invalid_prepared_option_accounts: set[str] = set()
-            for account in sorted(scanning_configs):
-                if request.experience:
-                    continue
-                with prepared_context_phase("prepared_option_authority", account=account):
-                    manifest = prepared_options.manifests.get(account)
-                    if (
-                        not isinstance(manifest, Mapping)
-                        or str(manifest.get("status") or "").strip().lower()
-                        != "ready"
-                    ):
-                        reason = (
-                            str((manifest or {}).get("reason") or "").strip()
-                            if isinstance(manifest, Mapping)
-                            else ""
-                        )
-                        if not reason:
-                            reason = prepared_option_unavailable_by_account.get(
-                                account,
-                                "prepared option context unavailable",
-                            )
-                        account_config_errors[account] = AccountRunConfigError(
-                            "ACCOUNT_CONFIG_PREPARED_OPTION_CONTEXT_INVALID",
-                            reason,
-                        )
-                        invalid_prepared_option_accounts.add(account)
-                        continue
-                    manifest_path = Path(str(manifest.get("manifest_path") or ""))
-                    manifest_sha256 = str(
-                        manifest.get("manifest_sha256") or ""
-                    ).strip().lower()
-                    if (
-                        not manifest_path.is_file()
-                        or len(manifest_sha256) != 64
-                        or (fx_snapshot_sha256 is not None and manifest.get("run_fx_snapshot_sha256") != fx_snapshot_sha256)
-                        or any(
-                            character not in "0123456789abcdef"
-                            for character in manifest_sha256
-                        )
-                    ):
-                        account_config_errors[account] = AccountRunConfigError(
-                            "ACCOUNT_CONFIG_PREPARED_OPTION_CONTEXT_INVALID",
-                            "prepared option context authority is incomplete",
-                        )
-                        invalid_prepared_option_accounts.add(account)
-                        continue
-                    prepared_option_manifest_paths[account] = manifest_path.resolve()
-                    prepared_option_manifest_sha256_by_account[account] = (
-                        manifest_sha256
-                    )
-                if not request.smoke and "evaluation_position_receipt" in prepared_contexts.get(account, {}):
-                    try:
-                        from src.application.performance.evaluation_archive import retain_prepared_book
-
-                        stored = retain_prepared_book(
-                            root=request.base, run_id=request.run_id, account=account,
-                            config=scanning_configs[account],
-                            config_digest=scanning_config_authorities[account].account_config_sha256,
-                            portfolio_digest=prepared_manifest_sha256_by_account[account],
-                            option_digest=manifest_sha256,
-                        )
-                    except Exception:
-                        # Evidence storage is best effort and cannot interrupt portfolio decisions.
-                        stored = False
-                    request.runlog.safe_event(
-                        "option_performance_position_evidence", "ok" if stored else "degraded",
-                    )
+            invalid_prepared_option_accounts = _validate_prepared_option_manifests(
+                request=request,
+                prepared_options=prepared_options,
+                scanning_configs=scanning_configs,
+                scanning_config_authorities=scanning_config_authorities,
+                prepared_contexts=prepared_contexts,
+                prepared_manifest_sha256_by_account=prepared_manifest_sha256_by_account,
+                prepared_option_unavailable_by_account=prepared_option_unavailable_by_account,
+                account_config_errors=account_config_errors,
+                fx_snapshot_sha256=fx_snapshot_sha256,
+                prepared_option_manifest_paths=prepared_option_manifest_paths,
+                prepared_option_manifest_sha256_by_account=prepared_option_manifest_sha256_by_account,
+            )
 
             request.runlog.safe_event(
                 "prepared_option_positions_context",
@@ -914,180 +1286,23 @@ def run_tick_account_execution(request: TickAccountExecutionRequest) -> TickAcco
                     else None
                 ),
             )
-        try:
-            if scanning_configs and not request.experience:
-                (
-                    union_cfg,
-                    close_advice_required_data_plan_path,
-                ) = _build_close_advice_barrier_plan(
-                    request=request,
-                    scanning_configs=scanning_configs,
-                    candidate_config=union_cfg,
-                    run_state_dir=run_state_dir,
-                    run_started_at_utc=run_started_at_utc,
-                    position_records_by_account=(
-                        prepared_option_records_by_account
-                    ),
-                    unavailable_by_account=(
-                        prepared_option_unavailable_by_account
-                    ),
-                )
-        except Exception as exc:
-            request.audit_helper.audit(
-                "plan",
-                "close_advice_required_data_plan",
-                run_id=request.run_id,
-                status="error",
-                message=str(exc),
-                extra={"error_type": type(exc).__name__},
-            )
-            request.runlog.safe_event(
-                "close_advice_required_data_plan",
-                "degraded",
-                message=str(exc),
-                data={"error_type": type(exc).__name__},
-            )
-        request.runlog.safe_event(
-            "fetch_chain_cache",
-            "start",
-            data={"accounts": sorted(scanning_configs)},
+        (
+            snapshot_manifest_path,
+            snapshot_manifest_sha256,
+            snapshot_status,
+            barrier_reason,
+            prefetch_done,
+            prefetch_invocation_count,
+            close_advice_required_data_plan_path,
+        ) = _prefetch_and_seal_required_data_barrier(
+            request=request,
+            scanning_configs=scanning_configs,
+            union_cfg=union_cfg,
+            run_state_dir=run_state_dir,
+            run_started_at_utc=run_started_at_utc,
+            prepared_option_records_by_account=prepared_option_records_by_account,
+            prepared_option_unavailable_by_account=prepared_option_unavailable_by_account,
         )
-        required_data_prefetch_started = monotonic()
-        try:
-            if not scanning_configs:
-                raise PreparedPortfolioContextError(
-                    "no account with valid config authority remains"
-                )
-            prefetch_invocation_count += 1
-            with prepared_context_phase(
-                "required_data_fetch", runlog=None if request.experience else request.runlog, measure_cpu=True,
-            ):
-                prefetch_summary = prefetch_required_data(
-                    runlog=None if request.experience else request.runlog,
-                    vpy=request.vpy,
-                    base=request.base,
-                    repo_root=(request.repo_root or request.base),
-                    cfg=union_cfg,
-                    shared_required=request.shared_required,
-                    force_refresh=bool(request.force_mode),
-                    producer_run_id=request.run_id,
-                    scan_at_utc=run_started_at_utc,
-                    deadline=request.deadline,
-                    cancelled=request.cancelled,
-                )
-            if close_advice_required_data_plan_path is not None:
-                with prepared_context_phase(
-                    "required_data_calendar", runlog=None if request.experience else request.runlog, measure_cpu=True,
-                ):
-                    calendar_error = enrich_close_advice_required_data_plan_bounded(
-                        plan_path=close_advice_required_data_plan_path,
-                        expected_run_id=request.run_id,
-                        python=request.vpy,
-                        repo_root=request.repo_root or request.base,
-                        deadline=request.deadline,
-                        cancelled=request.cancelled,
-                    )
-                if calendar_error:
-                    request.runlog.safe_event(
-                        "close_advice_calendar", "degraded", message=calendar_error,
-                    )
-            with prepared_context_phase(
-                "required_data_seal", runlog=None if request.experience else request.runlog, measure_cpu=True,
-            ):
-                snapshot_manifest_path = (
-                    run_state_dir / "required_data_snapshot_manifest.json"
-                ).resolve()
-                manifest = seal_required_data_snapshot(
-                    manifest_path=snapshot_manifest_path,
-                    required_data_root=request.shared_required,
-                    run_id=request.run_id,
-                    prefetch_summary=prefetch_summary,
-                    close_advice_required_data_plan_path=(
-                        close_advice_required_data_plan_path
-                    ),
-                )
-                manifest_bytes = snapshot_manifest_path.read_bytes()
-                manifest_hash = sha256_bytes(manifest_bytes)
-                snapshot_manifest_sha256 = manifest_hash
-                prefetch_summary = dict(prefetch_summary)
-                prefetch_summary.update(
-                    {
-                        "snapshot_manifest_relpath": snapshot_manifest_path.relative_to(
-                            request.run_dir
-                        ).as_posix(),
-                        "snapshot_manifest_sha256": manifest_hash,
-                        "snapshot_status": manifest["status"],
-                    }
-                )
-            with prepared_context_phase(
-                "required_data_publish_cleanup", runlog=None if request.experience else request.runlog, measure_cpu=True,
-            ):
-                _publish_prefetch_summary_to_accounts(
-                    request=request,
-                    accounts=list(scanning_configs),
-                    payload=prefetch_summary,
-                )
-                snapshot_status = str(manifest["status"])
-                prefetch_done = True
-                _retire_required_data_shadows_after_manifest(
-                    request=request,
-                    manifest_path=snapshot_manifest_path,
-                    manifest=manifest,
-                    manifest_bytes=manifest_bytes,
-                    trigger="new_seal",
-                )
-                request.audit_helper.audit(
-                    "tool_call",
-                    "required_data_prefetch",
-                    run_id=request.run_id,
-                    status=(
-                        "ok" if snapshot_status in {"complete", "partial"} else "error"
-                    ),
-                    tool_name="required_data_prefetch",
-                    extra={
-                        "snapshot_status": snapshot_status,
-                        "manifest_sha256": manifest_hash,
-                    },
-                )
-            request.runlog.safe_event(
-                "fetch_chain_cache",
-                "ok" if snapshot_status in {"complete", "partial"} else "error",
-                duration_ms=int(
-                    (monotonic() - required_data_prefetch_started) * 1000
-                ),
-                data={
-                    "snapshot_status": snapshot_status,
-                    "manifest_sha256": manifest_hash,
-                },
-            )
-            if snapshot_status == "failed":
-                barrier_reason = "required_data_snapshot_failed"
-        except Exception as exc:
-            snapshot_manifest_path = None
-            snapshot_status = "unavailable"
-            barrier_reason = "required_data_snapshot_manifest_unavailable"
-            prefetch_done = False
-            request.audit_helper.audit(
-                "tool_call",
-                "required_data_prefetch",
-                run_id=request.run_id,
-                status="error",
-                tool_name="required_data_prefetch",
-                extra={
-                    "snapshot_status": snapshot_status,
-                    "error_type": type(exc).__name__,
-                    "message": str(exc),
-                },
-            )
-            request.runlog.safe_event(
-                "fetch_chain_cache",
-                "error",
-                duration_ms=int(
-                    (monotonic() - required_data_prefetch_started) * 1000
-                ),
-                message=str(exc),
-                data={"snapshot_status": snapshot_status},
-            )
 
     def _run_account(acct: str) -> AccountRunOutcome:
         acct = str(acct).strip().lower()
@@ -1169,84 +1384,11 @@ def run_tick_account_execution(request: TickAccountExecutionRequest) -> TickAcco
                 prefetch_done=prefetch_done,
             )
         except Exception as exc:
-            reason = f"account_execution_exception:{type(exc).__name__}"
-            metrics = {
-                "run_id": request.run_id,
-                "account": acct,
-                "scheduler_ms": request.scheduler_ms,
-                "pipeline_ms": None,
-                "ran_scan": False,
-                "ran_pipeline": False,
-                "should_notify": False,
-                "meaningful": False,
-                "reason": reason,
-                "typed_reason": reason,
-                "error_code": "ACCOUNT_EXECUTION_EXCEPTION",
-                "error": str(exc),
-            }
-            try:
-                previous = json.loads(
-                    read_account_run_state_bytes_safely(
-                        base=request.base,
-                        run_id=request.run_id,
-                        account=acct,
-                        name="account_metrics.json",
-                    )
-                )
-                if (
-                    isinstance(previous, dict)
-                    and previous.get("run_id") == request.run_id
-                    and previous.get("account") == acct
-                ):
-                    metrics = {**previous, **metrics}
-            except Exception:
-                pass
-            safe_run_path = True
-            try:
-                write_account_run_state_json_safely(
-                    base=request.base,
-                    run_id=request.run_id,
-                    account=acct,
-                    name="account_metrics.json",
-                    payload=metrics,
-                )
-            except Exception:
-                safe_run_path = False
-            if safe_run_path:
-                try:
-                    request.audit_helper.audit(
-                        "account_run",
-                        "account_execution_exception",
-                        run_id=request.run_id,
-                        account=acct,
-                        status="error",
-                        message=str(exc),
-                        extra={"exception_type": type(exc).__name__, "isolated": True},
-                    )
-                except Exception:
-                    pass
-            try:
-                request.runlog.safe_event(
-                    "account_run",
-                    "error",
-                    error_code="ACCOUNT_EXECUTION_EXCEPTION",
-                    message=str(exc),
-                    data={"account": acct, "exception_type": type(exc).__name__},
-                )
-            except Exception:
-                pass
-            return AccountRunOutcome(
-                result=AccountResult(
-                    account=acct,
-                    ran_scan=False,
-                    should_notify=False,
-                    decision_reason=reason,
-                    notification_text="",
-                ),
-                acct_metrics=metrics,
+            return _account_execution_exception_outcome(
+                request=request,
+                acct=acct,
+                exc=exc,
                 prefetch_done=prefetch_done,
-                ran_pipeline=False,
-                scan_succeeded=False,
             )
 
     ran_any_pipeline = False

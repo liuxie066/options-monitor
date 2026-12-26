@@ -281,6 +281,252 @@ class OpeningOptionObservation:
         return payload
 
 
+def _classify_last_price_activity(
+    last_price_observed: datetime | None,
+    last_price_age_seconds: float | None,
+    max_age_seconds: int,
+) -> str:
+    # Latest-price activity is diagnostic only; it never gates candidate
+    # readiness. OpenD ``update_time`` is the latest-price update time and does
+    # not prove when bid/ask last changed.
+    if last_price_observed is None:
+        return "unknown"
+    if last_price_age_seconds is not None and last_price_age_seconds < 0:
+        return "anomalous"
+    if last_price_age_seconds is not None and last_price_age_seconds <= int(max_age_seconds):
+        return "recent"
+    return "quiet"
+
+
+def _evaluate_option_delta_evidence(
+    snapshot: Mapping[str, Any],
+    chain: Mapping[str, Any],
+    *,
+    contract_symbol: str,
+    snapshot_code: str,
+    stock_owner: str | None,
+    expected_owner: str,
+) -> tuple[float | None, str | None, str | None, str | None]:
+    # Only the canonical provider field certifies provenance. An alias remains
+    # display-compatible, but cannot establish evidence for the ordinary gate.
+    raw_delta = snapshot.get("option_delta", snapshot.get("delta"))
+    delta = (
+        _finite_float(raw_delta)
+        if not isinstance(raw_delta, bool) and (
+            "option_delta" not in snapshot or isinstance(raw_delta, Real)
+        )
+        else None
+    )
+    if "option_delta" not in snapshot or not (
+        contract_symbol and snapshot_code == contract_symbol
+        and stock_owner == _text(expected_owner).upper()
+    ):
+        return delta, None, None, "delta_source_unverified"
+    delta_source = "opend_market_snapshot.option_delta"
+    delta_unit = "fraction"
+    delta_reason_code = None
+    if raw_delta is None:
+        delta_reason_code = "delta_missing"
+    elif isinstance(raw_delta, bool) or not isinstance(raw_delta, Real):
+        delta_reason_code = "delta_invalid_type"
+    elif delta is None:
+        delta_reason_code = "delta_non_finite"
+    elif abs(delta) > 1:
+        delta_reason_code = "delta_out_of_range"
+    elif (_enum(chain.get("option_type")) == "PUT" and delta > 0) or (
+        _enum(chain.get("option_type")) == "CALL" and delta < 0
+    ):
+        delta_reason_code = "delta_sign_invalid"
+    return delta, delta_source, delta_unit, delta_reason_code
+
+
+def _resolve_option_multipliers(
+    chain: Mapping[str, Any],
+    snapshot: Mapping[str, Any],
+) -> tuple[int | None, set[int], int | None, int | None]:
+    chain_multiplier = _positive_int(chain.get("lot_size"))
+    snapshot_multiplier_values = {
+        value
+        for value in (
+            _positive_int(snapshot.get("option_contract_size")),
+            _positive_int(snapshot.get("option_contract_multiplier")),
+        )
+        if value is not None
+    }
+    snapshot_multiplier = (
+        next(iter(snapshot_multiplier_values))
+        if len(snapshot_multiplier_values) == 1
+        and all(
+            # The SDK emits N/A for an absent index-only contractMultiplier;
+            # a valid contractSizeFloat still supplies the stock-option size.
+            value is None or (isinstance(value, str) and value.strip().upper() in {"", "N/A"})
+            or _positive_int(value) is not None
+            for value in (snapshot.get("option_contract_size"), snapshot.get("option_contract_multiplier"))
+        )
+        else None
+    )
+    multiplier = (
+        chain_multiplier
+        if chain_multiplier is not None and chain_multiplier == snapshot_multiplier
+        else None
+    )
+    return chain_multiplier, snapshot_multiplier_values, snapshot_multiplier, multiplier
+
+
+def _is_valid_closed_market_reference(
+    underlier_observation: OpeningUnderlierObservation,
+    closed_market_reference: Mapping[str, Any] | None,
+    decision_at: datetime,
+) -> bool:
+    if closed_market_reference is None:
+        return False
+    from domain.domain.opening_quote_policy import resolve_closed_market_reference
+    try:
+        reference = resolve_closed_market_reference(
+            observation=underlier_observation.to_dict(),
+            calendar=closed_market_reference["calendar"], now_utc=decision_at,
+        )
+        return reference == {key: closed_market_reference.get(key) for key in reference}
+    except (KeyError, TypeError, ValueError):
+        return False
+
+
+def _evaluate_option_readiness_gates(
+    *,
+    expected_owner: str,
+    market: str,
+    chain: Mapping[str, Any],
+    snapshot: Mapping[str, Any],
+    underlier_observation: OpeningUnderlierObservation,
+    contract_symbol: str,
+    snapshot_code: str,
+    standard_type: str | None,
+    stock_owner: str | None,
+    stock_type: str | None,
+    suspension: bool | None,
+    sec_status: str | None,
+    chain_multiplier: int | None,
+    snapshot_multiplier_values: set[int],
+    snapshot_multiplier: int | None,
+    price_tick: float | None,
+    bid: float | None,
+    ask: float | None,
+    implied_volatility: float | None,
+    snapshot_received: datetime | None,
+    snapshot_age_seconds: float | None,
+    max_age_seconds: int,
+    decision_at: datetime,
+    closed_market_reference: Mapping[str, Any] | None,
+) -> tuple[str, tuple[str, ...], tuple[str, ...], float | None]:
+    reference_valid = _is_valid_closed_market_reference(
+        underlier_observation, closed_market_reference, decision_at
+    )
+    if underlier_observation.status == "market_closed" and closed_market_reference is None:
+        return "market_closed", ("market_closed",), (), None
+
+    unavailable: list[str] = []
+    ineligible: list[str] = []
+    expected_owner_upper = _text(expected_owner).upper()
+    if underlier_observation.status != "ready" and not reference_valid:
+        unavailable.append("underlier_observation_unavailable")
+    if not contract_symbol or snapshot_code != contract_symbol:
+        unavailable.append("option_snapshot_identity_mismatch")
+    snapshot_owner = _text(snapshot.get("stock_owner")).upper()
+    if snapshot_owner and snapshot_owner != expected_owner_upper:
+        unavailable.append("option_snapshot_owner_mismatch")
+    if standard_type in _MISSING_ENUM_VALUES or standard_type is None:
+        unavailable.append("option_standard_type_missing")
+    elif standard_type != "STANDARD":
+        ineligible.append("option_non_standard")
+    if stock_owner is None:
+        unavailable.append("option_stock_owner_missing")
+    elif stock_owner != expected_owner_upper:
+        ineligible.append("option_stock_owner_mismatch")
+    if stock_type in _MISSING_ENUM_VALUES or stock_type is None:
+        unavailable.append("option_stock_type_missing")
+    elif stock_type != _OPEND_OPTION_SECURITY_TYPE:
+        ineligible.append("option_stock_type_mismatch")
+    if suspension is None:
+        unavailable.append("option_suspension_status_missing")
+    elif suspension:
+        ineligible.append("option_suspended")
+    if sec_status in _MISSING_ENUM_VALUES or sec_status is None:
+        unavailable.append("option_sec_status_missing")
+    elif sec_status != "NORMAL":
+        ineligible.append("option_security_not_normal")
+    if chain_multiplier is None:
+        unavailable.append("option_chain_multiplier_missing")
+    if len(snapshot_multiplier_values) > 1:
+        unavailable.append("option_snapshot_multiplier_conflict")
+    elif snapshot_multiplier is None:
+        unavailable.append("option_snapshot_multiplier_missing")
+    elif chain_multiplier is not None and chain_multiplier != snapshot_multiplier:
+        unavailable.append("option_multiplier_conflict")
+    if price_tick is None or price_tick <= 0:
+        unavailable.append("option_price_tick_missing_or_invalid")
+    if bid is None or bid < 0:
+        unavailable.append("option_bid_missing_or_invalid")
+    elif bid == 0:
+        # A closed snapshot cannot prove whether the buy side was withdrawn
+        # after the session. Preserve that gap instead of ruling it out.
+        if closed_market_reference is not None:
+            unavailable.append("closed_market_bid_unavailable")
+        else:
+            ineligible.append("option_no_current_bid")
+    if ask is None or ask <= 0 or (bid is not None and ask < bid):
+        unavailable.append("option_ask_missing_or_invalid")
+    if snapshot_received is None:
+        unavailable.append("option_snapshot_receipt_missing")
+    elif snapshot_age_seconds is not None and snapshot_age_seconds < 0:
+        unavailable.append("option_snapshot_receipt_in_future")
+    elif (
+        snapshot_age_seconds is not None
+        and snapshot_age_seconds > int(max_age_seconds)
+    ):
+        unavailable.append("option_snapshot_stale")
+    strike_val = _finite_float(
+        chain.get("strike_price", chain.get("strike", snapshot.get("option_strike_price")))
+    )
+    integrity = evaluate_option_quote_integrity(
+        option_type=_enum(chain.get("option_type")).lower() or None,
+        bid=bid,
+        ask=ask,
+        strike=strike_val,
+        spot=getattr(underlier_observation, "last_price", None),
+        price_tick=price_tick,
+        implied_volatility=implied_volatility,
+        market=_enum(market),
+        spot_observed_at_utc=getattr(underlier_observation, "observed_at_utc", None),
+        snapshot_received_at_utc=snapshot_received,
+        is_closed_market_reference=(closed_market_reference is not None),
+        check_iv=False,
+    )
+    unavailable.extend(integrity.unavailable_reasons)
+    # A fresh, identity-verified live double-zero quote already proves that
+    # this contract cannot be sold. Retain the ask diagnostic for buy-side
+    # consumers; no other missing evidence may use this exception.
+    no_live_market = (
+        closed_market_reference is None
+        and underlier_observation.status == "ready"
+        and bid == 0 and ask == 0
+        and unavailable == ["option_ask_missing_or_invalid"]
+        and ineligible == ["option_no_current_bid"]
+    )
+    if no_live_market:
+        status = "ineligible"
+        reason_codes = tuple(ineligible + unavailable)
+    elif unavailable:
+        status = "data_unavailable"
+        reason_codes = tuple(dict.fromkeys(unavailable + ineligible))
+    elif ineligible:
+        status = "ineligible"
+        reason_codes = tuple(dict.fromkeys(ineligible))
+    else:
+        status = "ready"
+        reason_codes = ()
+    return status, reason_codes, integrity.diagnostic_flags, integrity.sync_drift_seconds
+
+
 def normalize_option_observation(
     *,
     expected_owner: str,
@@ -325,20 +571,9 @@ def normalize_option_observation(
         if last_price_observed is not None
         else None
     )
-
-    # Latest-price activity is diagnostic only; it never gates candidate
-    # readiness. OpenD ``update_time`` is the latest-price update time and does
-    # not prove when bid/ask last changed.
-    if last_price_observed is None:
-        last_price_activity_status = "unknown"
-    elif last_price_age_seconds is not None and last_price_age_seconds < 0:
-        last_price_activity_status = "anomalous"
-    elif last_price_age_seconds is not None and last_price_age_seconds <= int(
-        max_age_seconds
-    ):
-        last_price_activity_status = "recent"
-    else:
-        last_price_activity_status = "quiet"
+    last_price_activity_status = _classify_last_price_activity(
+        last_price_observed, last_price_age_seconds, max_age_seconds
+    )
 
     snapshot_requested = _parse_receipt_time(snapshot_requested_at_utc)
     snapshot_received = _parse_receipt_time(snapshot_received_at_utc)
@@ -352,39 +587,14 @@ def normalize_option_observation(
         snapshot.get("option_implied_volatility", snapshot.get("implied_volatility"))
     )
     implied_volatility = normalize_iv(raw_iv)
-    # Only the canonical provider field certifies provenance. An alias remains
-    # display-compatible, but cannot establish evidence for the ordinary gate.
-    raw_delta = snapshot.get("option_delta", snapshot.get("delta"))
-    delta = (
-        _finite_float(raw_delta)
-        if not isinstance(raw_delta, bool) and (
-            "option_delta" not in snapshot or isinstance(raw_delta, Real)
-        )
-        else None
+    delta, delta_source, delta_unit, delta_reason_code = _evaluate_option_delta_evidence(
+        snapshot,
+        chain,
+        contract_symbol=contract_symbol,
+        snapshot_code=snapshot_code,
+        stock_owner=stock_owner,
+        expected_owner=expected_owner,
     )
-    delta_source = None
-    delta_unit = None
-    delta_reason_code = None
-    if "option_delta" not in snapshot or not (
-        contract_symbol and snapshot_code == contract_symbol
-        and stock_owner == _text(expected_owner).upper()
-    ):
-        delta_reason_code = "delta_source_unverified"
-    else:
-        delta_source = "opend_market_snapshot.option_delta"
-        delta_unit = "fraction"
-        if raw_delta is None:
-            delta_reason_code = "delta_missing"
-        elif isinstance(raw_delta, bool) or not isinstance(raw_delta, Real):
-            delta_reason_code = "delta_invalid_type"
-        elif delta is None:
-            delta_reason_code = "delta_non_finite"
-        elif abs(delta) > 1:
-            delta_reason_code = "delta_out_of_range"
-        elif (_enum(chain.get("option_type")) == "PUT" and delta > 0) or (
-            _enum(chain.get("option_type")) == "CALL" and delta < 0
-        ):
-            delta_reason_code = "delta_sign_invalid"
     gamma = _finite_float(snapshot.get("option_gamma", snapshot.get("gamma")))
     theta = _finite_float(snapshot.get("option_theta", snapshot.get("theta")))
     vega = _finite_float(snapshot.get("option_vega", snapshot.get("vega")))
@@ -393,153 +603,37 @@ def normalize_option_observation(
         snapshot.get("option_open_interest", snapshot.get("open_interest"))
     )
     volume = _finite_float(snapshot.get("volume"))
-    chain_multiplier = _positive_int(chain.get("lot_size"))
-    snapshot_multiplier_values = {
-        value
-        for value in (
-            _positive_int(snapshot.get("option_contract_size")),
-            _positive_int(snapshot.get("option_contract_multiplier")),
-        )
-        if value is not None
-    }
-    snapshot_multiplier = (
-        next(iter(snapshot_multiplier_values))
-        if len(snapshot_multiplier_values) == 1
-        and all(
-            # The SDK emits N/A for an absent index-only contractMultiplier;
-            # a valid contractSizeFloat still supplies the stock-option size.
-            value is None or (isinstance(value, str) and value.strip().upper() in {"", "N/A"})
-            or _positive_int(value) is not None
-            for value in (snapshot.get("option_contract_size"), snapshot.get("option_contract_multiplier"))
-        )
-        else None
+    chain_multiplier, snapshot_multiplier_values, snapshot_multiplier, multiplier = (
+        _resolve_option_multipliers(chain, snapshot)
     )
-    multiplier = (
-        chain_multiplier
-        if chain_multiplier is not None and chain_multiplier == snapshot_multiplier
-        else None
-    )
-
-    unavailable: list[str] = []
-    ineligible: list[str] = []
-    diagnostic_flags: tuple[str, ...] = ()
-    sync_drift_seconds: float | None = None
-    reference_valid = False
-    if closed_market_reference is not None:
-        from domain.domain.opening_quote_policy import resolve_closed_market_reference
-        try:
-            reference = resolve_closed_market_reference(
-                observation=underlier_observation.to_dict(),
-                calendar=closed_market_reference["calendar"], now_utc=decision_at,
-            )
-            reference_valid = reference == {key: closed_market_reference.get(key) for key in reference}
-        except (KeyError, TypeError, ValueError):
-            pass
-    if underlier_observation.status == "market_closed" and closed_market_reference is None:
-        status = "market_closed"
-        reason_codes = ("market_closed",)
-    else:
-        if underlier_observation.status != "ready" and not reference_valid:
-            unavailable.append("underlier_observation_unavailable")
-        if not contract_symbol or snapshot_code != contract_symbol:
-            unavailable.append("option_snapshot_identity_mismatch")
-        snapshot_owner = _text(snapshot.get("stock_owner")).upper()
-        if snapshot_owner and snapshot_owner != _text(expected_owner).upper():
-            unavailable.append("option_snapshot_owner_mismatch")
-        if standard_type in _MISSING_ENUM_VALUES or standard_type is None:
-            unavailable.append("option_standard_type_missing")
-        elif standard_type != "STANDARD":
-            ineligible.append("option_non_standard")
-        if stock_owner is None:
-            unavailable.append("option_stock_owner_missing")
-        elif stock_owner != _text(expected_owner).upper():
-            ineligible.append("option_stock_owner_mismatch")
-        if stock_type in _MISSING_ENUM_VALUES or stock_type is None:
-            unavailable.append("option_stock_type_missing")
-        elif stock_type != _OPEND_OPTION_SECURITY_TYPE:
-            ineligible.append("option_stock_type_mismatch")
-        if suspension is None:
-            unavailable.append("option_suspension_status_missing")
-        elif suspension:
-            ineligible.append("option_suspended")
-        if sec_status in _MISSING_ENUM_VALUES or sec_status is None:
-            unavailable.append("option_sec_status_missing")
-        elif sec_status != "NORMAL":
-            ineligible.append("option_security_not_normal")
-        if chain_multiplier is None:
-            unavailable.append("option_chain_multiplier_missing")
-        if len(snapshot_multiplier_values) > 1:
-            unavailable.append("option_snapshot_multiplier_conflict")
-        elif snapshot_multiplier is None:
-            unavailable.append("option_snapshot_multiplier_missing")
-        elif chain_multiplier is not None and chain_multiplier != snapshot_multiplier:
-            unavailable.append("option_multiplier_conflict")
-        if price_tick is None or price_tick <= 0:
-            unavailable.append("option_price_tick_missing_or_invalid")
-        if bid is None:
-            unavailable.append("option_bid_missing_or_invalid")
-        elif bid < 0:
-            unavailable.append("option_bid_missing_or_invalid")
-        elif bid == 0:
-            # A closed snapshot cannot prove whether the buy side was withdrawn
-            # after the session. Preserve that gap instead of ruling it out.
-            if closed_market_reference is not None:
-                unavailable.append("closed_market_bid_unavailable")
-            else:
-                ineligible.append("option_no_current_bid")
-        if ask is None or ask <= 0 or (bid is not None and ask < bid):
-            unavailable.append("option_ask_missing_or_invalid")
-        if snapshot_received is None:
-            unavailable.append("option_snapshot_receipt_missing")
-        elif snapshot_age_seconds is not None and snapshot_age_seconds < 0:
-            unavailable.append("option_snapshot_receipt_in_future")
-        elif (
-            snapshot_age_seconds is not None
-            and snapshot_age_seconds > int(max_age_seconds)
-        ):
-            unavailable.append("option_snapshot_stale")
-        strike_val = _finite_float(
-            chain.get("strike_price", chain.get("strike", snapshot.get("option_strike_price")))
-        )
-        integrity = evaluate_option_quote_integrity(
-            option_type=_enum(chain.get("option_type")).lower() or None,
+    status, reason_codes, diagnostic_flags, sync_drift_seconds = (
+        _evaluate_option_readiness_gates(
+            expected_owner=expected_owner,
+            market=market,
+            chain=chain,
+            snapshot=snapshot,
+            underlier_observation=underlier_observation,
+            contract_symbol=contract_symbol,
+            snapshot_code=snapshot_code,
+            standard_type=standard_type,
+            stock_owner=stock_owner,
+            stock_type=stock_type,
+            suspension=suspension,
+            sec_status=sec_status,
+            chain_multiplier=chain_multiplier,
+            snapshot_multiplier_values=snapshot_multiplier_values,
+            snapshot_multiplier=snapshot_multiplier,
+            price_tick=price_tick,
             bid=bid,
             ask=ask,
-            strike=strike_val,
-            spot=getattr(underlier_observation, "last_price", None),
-            price_tick=price_tick,
             implied_volatility=implied_volatility,
-            market=_enum(market),
-            spot_observed_at_utc=getattr(underlier_observation, "observed_at_utc", None),
-            snapshot_received_at_utc=snapshot_received,
-            is_closed_market_reference=(closed_market_reference is not None),
-            check_iv=False,
+            snapshot_received=snapshot_received,
+            snapshot_age_seconds=snapshot_age_seconds,
+            max_age_seconds=max_age_seconds,
+            decision_at=decision_at,
+            closed_market_reference=closed_market_reference,
         )
-        diagnostic_flags = integrity.diagnostic_flags
-        sync_drift_seconds = integrity.sync_drift_seconds
-        unavailable.extend(integrity.unavailable_reasons)
-        # A fresh, identity-verified live double-zero quote already proves that
-        # this contract cannot be sold. Retain the ask diagnostic for buy-side
-        # consumers; no other missing evidence may use this exception.
-        no_live_market = (
-            closed_market_reference is None
-            and underlier_observation.status == "ready"
-            and bid == 0 and ask == 0
-            and unavailable == ["option_ask_missing_or_invalid"]
-            and ineligible == ["option_no_current_bid"]
-        )
-        if no_live_market:
-            status = "ineligible"
-            reason_codes = tuple(ineligible + unavailable)
-        elif unavailable:
-            status = "data_unavailable"
-            reason_codes = tuple(dict.fromkeys(unavailable + ineligible))
-        elif ineligible:
-            status = "ineligible"
-            reason_codes = tuple(dict.fromkeys(ineligible))
-        else:
-            status = "ready"
-            reason_codes = ()
+    )
 
     return OpeningOptionObservation(
         schema_version=OPENING_OPTION_OBSERVATION_SCHEMA,
