@@ -576,9 +576,23 @@ class _AuthoringLock:
         try:
             fcntl.flock(self.handle.fileno(), fcntl.LOCK_EX)
             pending_targets = _pending_transaction_target_paths(state_root=self.path.parent)
-            if self.preflight is not None:
-                self.preflight(pending_targets)
-            validate_config_target_access_identity(pending_targets)
+            try:
+                if self.preflight is not None:
+                    self.preflight(pending_targets)
+                validate_config_target_access_identity(pending_targets)
+            except subprocess.TimeoutExpired as exc:
+                unresolved = _unresolved_pending_transaction_audits(state_root=self.path.parent)
+                raise AgentToolError(
+                    code="CONFIG_TRANSACTION_RECOVERY_REQUIRED" if unresolved else "CONFIG_WRITE_FAILED",
+                    message="timed out while validating pending config transaction targets before recovery",
+                    details={
+                        "stage": "target_preflight",
+                        "error": f"{type(exc).__name__}: {exc}",
+                        "recovered_transactions": unresolved,
+                        "write_applied": False,
+                    },
+                    hint="Retry once filesystem/ACL metadata responds; no recovery or publish write was applied.",
+                ) from exc
             self.recovered_transactions.extend(_recover_incomplete_transactions(state_root=self.path.parent))
         except BaseException:
             self.__exit__(None, None, None)
@@ -637,6 +651,22 @@ def _with_recovery_details(
         ]
     )
     return AgentToolError(code=exc.code, message=exc.message, hint=exc.hint, details=details)
+
+
+def _unresolved_pending_transaction_audits(*, state_root: Path) -> list[dict[str, Any]]:
+    transaction_root = state_root / "config_authoring_transactions"
+    if not transaction_root.exists():
+        return []
+    audits: list[dict[str, Any]] = []
+    for manifest_path in sorted(transaction_root.glob("*/manifest.json")):
+        try:
+            manifest = _read_manifest(manifest_path)
+            audit = _recovery_audit(manifest=manifest, mode="unresolved")
+        except Exception:
+            audit = _recovery_audit(manifest={"audit_id": manifest_path.parent.name}, mode="unresolved")
+        audit["write_applied"] = False
+        audits.append(audit)
+    return audits
 
 
 def _pending_transaction_target_paths(*, state_root: Path) -> list[Path]:

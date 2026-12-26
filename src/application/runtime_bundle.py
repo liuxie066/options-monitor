@@ -14,19 +14,10 @@ import subprocess
 import tarfile
 import tempfile
 from pathlib import Path
-from urllib import request as urllib_request
 from urllib.parse import urljoin, urlsplit
-from urllib.request import HTTPRedirectHandler, Request, build_opener, urlopen
+from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 from src.application.plugin_runtime import is_listed_source_bytecode
-
-
-def _is_stdlib_urlopen(fn) -> bool:
-    return (
-        callable(fn)
-        and getattr(fn, "__module__", None) == "urllib.request"
-        and getattr(fn, "__qualname__", None) == "urlopen"
-    )
 
 REPOSITORY = "liuxie066/options-monitor"
 MANIFEST = "om.runtime.json"
@@ -127,15 +118,22 @@ class _HttpsOnlyRedirectHandler(HTTPRedirectHandler):
     def __init__(self, error_message: str) -> None:
         self._error_message = error_message
 
+    def _reject(self, fp) -> None:
+        if fp is not None:
+            try:
+                fp.close()
+            except Exception:
+                pass
+        raise RuntimeBundleError(self._error_message)
+
     def _validate_target(self, req: Request, fp, raw_target: str) -> None:
-        resolved = urljoin(req.full_url, str(raw_target or "").strip())
-        if urlsplit(resolved).scheme.lower() != "https":
-            if fp is not None:
-                try:
-                    fp.close()
-                except Exception:
-                    pass
-            raise RuntimeBundleError(self._error_message)
+        try:
+            resolved = urljoin(req.full_url, str(raw_target or "").strip())
+            scheme = urlsplit(resolved).scheme.lower()
+        except ValueError:
+            self._reject(fp)
+        if scheme != "https":
+            self._reject(fp)
 
     def http_error_302(self, req, fp, code, msg, headers):
         if "location" in headers:
@@ -158,10 +156,6 @@ def _open_https(request: str | Request, *, timeout: float, redirect_error_messag
     url = request.full_url if isinstance(request, Request) else str(request or "")
     if not url.startswith("https://"):
         raise RuntimeBundleError("HTTPS URL is required")
-    if not _is_stdlib_urlopen(urlopen):
-        return urlopen(request, timeout=timeout)
-    if not _is_stdlib_urlopen(urllib_request.urlopen):
-        return urllib_request.urlopen(request, timeout=timeout)
     return build_opener(_HttpsOnlyRedirectHandler(redirect_error_message)).open(request, timeout=timeout)
 
 

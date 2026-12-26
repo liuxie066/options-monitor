@@ -98,7 +98,7 @@ def test_http_json_retries_on_429_then_succeeds() -> None:
             raise fake_429
         return _FakeResp(ok_body)
 
-    with patch("urllib.request.urlopen", side_effect=side_effect), patch("time.sleep") as sleep_mock:
+    with patch("urllib.request.build_opener", return_value=type("_O", (), {"open": staticmethod(side_effect)})()), patch("time.sleep") as sleep_mock:
         res = fb.http_json("GET", "https://example.com", retry_max_attempts=3)
         assert res["code"] == 0
         assert calls["n"] == 2
@@ -111,7 +111,7 @@ def test_http_json_does_not_retry_on_permission() -> None:
     err_body = json.dumps({"code": 99991401, "msg": "no permission"})
     fake_403 = _make_http_error(403, err_body)
 
-    with patch("urllib.request.urlopen", side_effect=fake_403), patch("time.sleep") as sleep_mock:
+    with patch("urllib.request.build_opener", return_value=type("_O", (), {"open": staticmethod(lambda *a, **k: (_ for _ in ()).throw(fake_403))})()), patch("time.sleep") as sleep_mock:
         try:
             fb.http_json("GET", "https://example.com", retry_max_attempts=3)
             assert False, "should raise"
@@ -136,7 +136,7 @@ def test_get_tenant_access_token_cache_and_force_refresh() -> None:
         calls["n"] += 1
         return _FakeResp(body1 if calls["n"] == 1 else body2)
 
-    with patch("urllib.request.urlopen", side_effect=side_effect):
+    with patch("urllib.request.build_opener", return_value=type("_O", (), {"open": staticmethod(side_effect)})()):
         t = fb.get_tenant_access_token("a", "s")
         assert t == "t1"
         # cached
@@ -159,7 +159,10 @@ def test_get_tenant_access_token_isolated_by_app_credentials() -> None:
         app_id = body["app_id"]
         return _FakeResp(_token_body(f"token-{app_id}"))
 
-    with patch("urllib.request.urlopen", side_effect=side_effect) as urlopen_mock:
+    from unittest.mock import MagicMock
+
+    urlopen_mock = MagicMock(side_effect=side_effect)
+    with patch("urllib.request.build_opener", return_value=type("_O", (), {"open": urlopen_mock})()):
         assert fb.get_tenant_access_token("app_a", "secret_a") == "token-app_a"
         assert fb.get_tenant_access_token("app_b", "secret_b") == "token-app_b"
         assert fb.get_tenant_access_token("app_a", "secret_a") == "token-app_a"
@@ -177,7 +180,10 @@ def test_get_tenant_access_token_reuses_cache_under_concurrency() -> None:
     def _worker() -> None:
         results.append(fb.get_tenant_access_token("app_a", "secret_a"))
 
-    with patch("urllib.request.urlopen", return_value=_FakeResp()) as urlopen_mock:
+    from unittest.mock import MagicMock
+
+    urlopen_mock = MagicMock(return_value=_FakeResp())
+    with patch("urllib.request.build_opener", return_value=type("_O", (), {"open": urlopen_mock})()):
         threads = [threading.Thread(target=_worker) for _ in range(4)]
         for thread in threads:
             thread.start()
@@ -252,7 +258,7 @@ def test_http_json_logs_warn_retries_when_rate_limited() -> None:
             raise fake_429
         return _FakeResp(ok_body)
 
-    with patch("urllib.request.urlopen", side_effect=side_effect), patch("time.sleep"):
+    with patch("urllib.request.build_opener", return_value=type("_O", (), {"open": staticmethod(side_effect)})()), patch("time.sleep"):
         res = fb.http_json("GET", "https://example.com/path?a=b", retry_max_attempts=3, log_fn=logger)
         assert res["code"] == 0
 
@@ -281,7 +287,7 @@ def test_http_json_logs_error_when_all_retries_fail() -> None:
         calls["n"] += 1
         raise fake_500
 
-    with patch("urllib.request.urlopen", side_effect=side_effect), patch("time.sleep"):
+    with patch("urllib.request.build_opener", return_value=type("_O", (), {"open": staticmethod(side_effect)})()), patch("time.sleep"):
         try:
             fb.http_json("GET", "https://example.com/other", retry_max_attempts=2, log_fn=logger)
             assert False, "should raise"

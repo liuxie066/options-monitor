@@ -128,7 +128,6 @@ def _http_get(url: str, *, headers: dict[str, str] | None = None, timeout_sec: f
         timeout=timeout_sec,
         forbid_cross_origin=False,
         forbid_cross_origin_auth=True,
-        urlopen_fn=urllib_request.urlopen,
     ) as resp:
         return resp.read().decode("utf-8", errors="replace")
 

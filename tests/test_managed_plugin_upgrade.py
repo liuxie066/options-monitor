@@ -195,7 +195,7 @@ def managed_transition(monkeypatch, transition, request, managed_python):
         assert url in downloads, f"unexpected network request: {url}"
         return Response(url, downloads[url])
 
-    monkeypatch.setattr(runtime_bundle, "urlopen", urlopen)
+    monkeypatch.setattr(runtime_bundle, "build_opener", lambda *handlers: SimpleNamespace(open=urlopen))
     monkeypatch.setattr(distribution, "_environment_version", lambda _: None)
     run_state = {"upgrading": False}
     staged_commands = []
@@ -1142,7 +1142,7 @@ def test_pip_provider_rollback_qualifies_actual_target_before_switch(transition,
         "different-current-account": {"type": "longbridge"}}}))
     # A rollback validates target ownership, never borrows the current release's selections/config.
     monkeypatch.setattr(distribution, "install_plugin", lambda *a, **kw: pytest.fail("rollback installed a package"))
-    monkeypatch.setattr(runtime_bundle, "urlopen", lambda *a, **kw: pytest.fail("rollback downloaded an asset"))
+    monkeypatch.setattr(runtime_bundle, "build_opener", lambda *handlers: SimpleNamespace(open=lambda *a, **kw: pytest.fail("rollback downloaded an asset")))
     monkeypatch.setattr(upgrade, "_provider_upgrade_selection", lambda **kw: pytest.fail("rollback migrated selections"))
     before = _inventory(previous), _inventory(active), config.read_bytes(), _inventory(environment)
     commands = []

@@ -16,23 +16,15 @@ from src.application.channels.wechat_clawbot.ilink_client import (
 )
 
 
-def _is_stdlib_urlopen(fn: Any) -> bool:
-    return (
-        callable(fn)
-        and getattr(fn, "__module__", None) == "urllib.request"
-        and getattr(fn, "__qualname__", None) == "urlopen"
-    )
-
-
 def _origin_key(url: str) -> tuple[str, str, int] | None:
-    parts = urllib.parse.urlsplit(str(url or ""))
-    scheme = parts.scheme.lower()
-    if scheme not in {"http", "https"}:
-        return None
-    host = (parts.hostname or "").lower()
-    if not host:
-        return None
     try:
+        parts = urllib.parse.urlsplit(str(url or ""))
+        scheme = parts.scheme.lower()
+        if scheme not in {"http", "https"}:
+            return None
+        host = (parts.hostname or "").lower()
+        if not host:
+            return None
         port = parts.port
     except ValueError:
         return None
@@ -40,11 +32,22 @@ def _origin_key(url: str) -> tuple[str, str, int] | None:
 
 
 class _IlinkSafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def _reject(self, fp: Any) -> None:
+        if fp is not None:
+            try:
+                fp.close()
+            except Exception:
+                pass
+        raise urllib.error.URLError("iLink redirect blocked by origin/scheme policy")
+
     def _validate_target(self, req: urllib.request.Request, fp: Any, raw_target: str) -> None:
         source_url = req.full_url
-        resolved = urllib.parse.urljoin(source_url, str(raw_target or "").strip())
-        target_scheme = urllib.parse.urlsplit(resolved).scheme.lower()
-        source_scheme = urllib.parse.urlsplit(source_url).scheme.lower()
+        try:
+            resolved = urllib.parse.urljoin(source_url, str(raw_target or "").strip())
+            target_scheme = urllib.parse.urlsplit(resolved).scheme.lower()
+            source_scheme = urllib.parse.urlsplit(source_url).scheme.lower()
+        except ValueError:
+            self._reject(fp)
         target_origin = _origin_key(resolved)
         source_origin = _origin_key(source_url)
         invalid = (
@@ -55,12 +58,7 @@ class _IlinkSafeRedirectHandler(urllib.request.HTTPRedirectHandler):
             or target_origin != source_origin
         )
         if invalid:
-            if fp is not None:
-                try:
-                    fp.close()
-                except Exception:
-                    pass
-            raise urllib.error.URLError("iLink redirect blocked by origin/scheme policy")
+            self._reject(fp)
 
     def http_error_302(self, req, fp, code, msg, headers):
         if "location" in headers:
@@ -80,8 +78,6 @@ class _IlinkSafeRedirectHandler(urllib.request.HTTPRedirectHandler):
 
 
 def _open_ilink_request(req: urllib.request.Request, *, timeout: int):
-    if not _is_stdlib_urlopen(urllib.request.urlopen):
-        return urllib.request.urlopen(req, timeout=timeout)
     return urllib.request.build_opener(_IlinkSafeRedirectHandler()).open(req, timeout=timeout)
 
 

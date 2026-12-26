@@ -134,7 +134,7 @@ class Response(io.BytesIO):
 def test_download_mismatch_preserves_destination_and_cleans_partial(tmp_path, monkeypatch):
     dest = tmp_path / "archive"
     dest.write_bytes(b"previous")
-    monkeypatch.setattr(bundle, "urlopen", lambda *a, **k: Response(b"bad"))
+    monkeypatch.setattr(bundle, "build_opener", lambda *handlers: type("_O", (), {"open": staticmethod(lambda *a, **k: Response(b"bad"))})())
     with pytest.raises(bundle.RuntimeBundleError, match="SHA256"):
         bundle.download_verified("https://github.com/public/download", dest, "0" * 64)
     assert dest.read_bytes() == b"previous" and not dest.with_name("archive.part").exists()

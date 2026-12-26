@@ -30,23 +30,15 @@ import urllib.request
 from typing import Any, Callable
 
 
-def _is_stdlib_urlopen(fn: Any) -> bool:
-    return (
-        callable(fn)
-        and getattr(fn, "__module__", None) == "urllib.request"
-        and getattr(fn, "__qualname__", None) == "urlopen"
-    )
-
-
 def _origin_key(url: str) -> tuple[str, str, int] | None:
-    parts = urllib.parse.urlsplit(str(url or ""))
-    scheme = parts.scheme.lower()
-    if scheme not in {"http", "https"}:
-        return None
-    host = (parts.hostname or "").lower()
-    if not host:
-        return None
     try:
+        parts = urllib.parse.urlsplit(str(url or ""))
+        scheme = parts.scheme.lower()
+        if scheme not in {"http", "https"}:
+            return None
+        host = (parts.hostname or "").lower()
+        if not host:
+            return None
         port = parts.port
     except ValueError:
         return None
@@ -88,10 +80,13 @@ class SafeHttpRedirectHandler(urllib.request.HTTPRedirectHandler):
 
     def _validate_target(self, req: urllib.request.Request, fp: Any, raw_target: str) -> str:
         source_url = req.full_url
-        resolved = urllib.parse.urljoin(source_url, str(raw_target or "").strip())
-        target_parts = urllib.parse.urlsplit(resolved)
-        target_scheme = target_parts.scheme.lower()
-        source_scheme = urllib.parse.urlsplit(source_url).scheme.lower()
+        try:
+            resolved = urllib.parse.urljoin(source_url, str(raw_target or "").strip())
+            target_parts = urllib.parse.urlsplit(resolved)
+            target_scheme = target_parts.scheme.lower()
+            source_scheme = urllib.parse.urlsplit(source_url).scheme.lower()
+        except ValueError:
+            self._reject(fp, "invalid redirect URL")
 
         if self._require_https:
             if target_scheme != "https":
@@ -136,16 +131,8 @@ def open_checked_http_request(
     forbid_cross_origin: bool = False,
     forbid_cross_origin_auth: bool = True,
     redirect_error_factory: Callable[[str], Exception] | None = None,
-    urlopen_fn: Callable[..., Any] | None = None,
 ):
-    """Open an HTTP(S) Request with per-hop redirect validation.
-
-    When ``urllib.request.urlopen`` is monkeypatched in tests, delegates to the
-    patched callable so offline test doubles remain effective.
-    """
-    current_urlopen = urllib.request.urlopen if urlopen_fn is None else urlopen_fn
-    if not _is_stdlib_urlopen(current_urlopen):
-        return current_urlopen(req, timeout=timeout)
+    """Open an HTTP(S) Request through a policy-enforcing redirect opener."""
     opener = urllib.request.build_opener(
         SafeHttpRedirectHandler(
             require_https=require_https,

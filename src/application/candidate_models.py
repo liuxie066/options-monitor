@@ -55,8 +55,14 @@ def _as_float(value: Any) -> float | None:
         return float(value)
     import pandas as pd
 
-    coerced = pd.to_numeric(value, errors="coerce")
-    return None if pd.isna(coerced) else float(coerced)
+    try:
+        coerced = pd.to_numeric(value, errors="coerce")
+    except Exception:
+        return None
+    try:
+        return None if pd.isna(coerced) else float(coerced)
+    except Exception:
+        return None
 
 
 def _as_int(value: Any) -> int | None:

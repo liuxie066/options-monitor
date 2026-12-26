@@ -213,7 +213,7 @@ def test_d2_feishu_cancel_preserves_external_outcome_semantics(
             provider_posts.append(request.full_url)
         return Response(auth=auth)
 
-    monkeypatch.setattr(urllib.request, "urlopen", urlopen)
+    monkeypatch.setattr(urllib.request, "build_opener", lambda *handlers: type("_O", (), {"open": staticmethod(urlopen)})())
 
     if cancellation_stage == "completed_response":
         for name in ("send_message", "send_post_message"):
@@ -360,7 +360,7 @@ def test_wechat_completed_response_survives_cancel_and_fallback_does_not_start(
         posts.append(request)
         return Response()
 
-    monkeypatch.setattr(urllib.request, "urlopen", urlopen)
+    monkeypatch.setattr(urllib.request, "build_opener", lambda *handlers: type("_O", (), {"open": staticmethod(urlopen)})())
     adapter = adapters.select_notification_delivery_adapter("wechat_clawbot")
     arguments = dict(
         base=tmp_path,
@@ -419,7 +419,7 @@ def test_wechat_cancel_preserves_durable_unknown(
         posts.append(request)
         return Response()
 
-    monkeypatch.setattr(urllib.request, "urlopen", urlopen)
+    monkeypatch.setattr(urllib.request, "build_opener", lambda *handlers: type("_O", (), {"open": staticmethod(urlopen)})())
     actual_adapter = adapters.select_notification_delivery_adapter("wechat_clawbot")
     send_calls = []
 
@@ -505,7 +505,7 @@ def test_health_meta_expired_deadline_keeps_local_transition_without_io(
         requests.append(request.full_url)
         raise AssertionError("expired health delivery must not reach native I/O")
 
-    monkeypatch.setattr(urllib.request, "urlopen", forbidden_urlopen)
+    monkeypatch.setattr(urllib.request, "build_opener", lambda *handlers: type("_O", (), {"open": staticmethod(forbidden_urlopen)})())
     config = shared._feishu_config() if route_kind == "legacy" else fanout_config()
     fields = dict(
         base=tmp_path,
@@ -572,7 +572,7 @@ def test_health_fanout_cancel_keeps_first_confirmation_and_does_not_start_next_c
             message_posts.append(request.full_url)
         return Response(auth)
 
-    monkeypatch.setattr(urllib.request, "urlopen", urlopen)
+    monkeypatch.setattr(urllib.request, "build_opener", lambda *handlers: type("_O", (), {"open": staticmethod(urlopen)})())
     assert system_alerts.report_system_meta_signal(
         base=tmp_path,
         config=fanout_config(),

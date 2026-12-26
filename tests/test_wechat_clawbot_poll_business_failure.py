@@ -49,7 +49,7 @@ def _case(tmp_path: Path, monkeypatch, responses, *, blocked_requests=()):
             raise response
         return io.BytesIO(response if isinstance(response, bytes) else json.dumps(response).encode())
 
-    monkeypatch.setattr(urllib.request, "urlopen", urlopen)
+    monkeypatch.setattr(urllib.request, "build_opener", lambda *handlers: SimpleNamespace(open=urlopen))
     original_retry = inbound._retry_pending_wechat_reply
 
     def retry(**kwargs):

@@ -119,7 +119,7 @@ def test_real_socket_read_uses_remaining_timeout_and_is_not_instantly_cancelled(
         attempts.append((request, timeout))
         return BlockingResponse(timeout)
 
-    monkeypatch.setattr(urllib.request, "urlopen", blocked_urlopen)
+    monkeypatch.setattr(urllib.request, "build_opener", lambda *handlers: type("_O", (), {"open": staticmethod(blocked_urlopen)})())
     deadline = monotonic() + 0.12
     http = feishu_http.http_json if provider == "feishu_app" else ilink_client.http_json
     started = monotonic()
@@ -151,7 +151,7 @@ def test_adapter_controls_do_not_change_frozen_payload_or_delivery_identity(tmp_
         requests.append((request, timeout))
         return JsonResponse(auth_response() if is_auth(request) else provider_success(provider))
 
-    monkeypatch.setattr(urllib.request, "urlopen", urlopen)
+    monkeypatch.setattr(urllib.request, "build_opener", lambda *handlers: type("_O", (), {"open": staticmethod(urlopen)})())
     adapter = adapters.select_notification_delivery_adapter(provider)
     old = adapter.send_fn(**kwargs)
     baseline = [request.data for request, _ in requests if not is_auth(request)]
@@ -181,7 +181,7 @@ def test_fallback_keeps_the_same_deadline_and_frozen_inputs(tmp_path, monkeypatc
             return JsonResponse(rejected, lambda: threading.Event().wait(0.02))
         return JsonResponse(provider_success(provider))
 
-    monkeypatch.setattr(urllib.request, "urlopen", urlopen)
+    monkeypatch.setattr(urllib.request, "build_opener", lambda *handlers: type("_O", (), {"open": staticmethod(urlopen)})())
     result = adapters.select_notification_delivery_adapter(provider).send_fn(
         **kwargs, deadline=monotonic() + 0.5, cancelled=lambda: False,
     )
@@ -210,7 +210,7 @@ def test_cancellation_after_http_response_does_not_start_fallback(tmp_path, monk
         rejected = {"code": 230001, "msg": "invalid card"} if provider == "feishu_app" else {"ret": -2}
         return JsonResponse(rejected, cancelled.set)
 
-    monkeypatch.setattr(urllib.request, "urlopen", urlopen)
+    monkeypatch.setattr(urllib.request, "build_opener", lambda *handlers: type("_O", (), {"open": staticmethod(urlopen)})())
     with pytest.raises(TimeoutError):
         adapters.select_notification_delivery_adapter(provider).send_fn(
             **kwargs, deadline=monotonic() + 0.5, cancelled=cancelled.is_set,
@@ -220,7 +220,7 @@ def test_cancellation_after_http_response_does_not_start_fallback(tmp_path, monk
 
 @pytest.mark.parametrize("provider", ["feishu_app", "wechat_clawbot"])
 def test_cancelled_adapter_does_not_start_provider_io(tmp_path, monkeypatch, provider):
-    monkeypatch.setattr(urllib.request, "urlopen", lambda *_a, **_k: pytest.fail("cancelled send opened HTTP"))
+    monkeypatch.setattr(urllib.request, "build_opener", lambda *handlers: type("_O", (), {"open": staticmethod(lambda *_a, **_k: pytest.fail("cancelled send opened HTTP"))})())
     with pytest.raises(TimeoutError):
         adapters.select_notification_delivery_adapter(provider).send_fn(
             base=tmp_path, channel=provider, target="unused", message="frozen body",
@@ -234,7 +234,7 @@ def test_tenant_lock_wait_consumes_parent_budget_and_remains_owned(monkeypatch, 
     lock.acquire()
     cancelled = threading.Event()
     timer = threading.Timer(0.02, cancelled.set) if stop == "cancelled" else None
-    monkeypatch.setattr(urllib.request, "urlopen", lambda *_a, **_k: pytest.fail("busy token lock reached HTTP"))
+    monkeypatch.setattr(urllib.request, "build_opener", lambda *handlers: type("_O", (), {"open": staticmethod(lambda *_a, **_k: pytest.fail("busy token lock reached HTTP"))})())
     if timer is not None:
         timer.start()
     started = monotonic()
@@ -271,7 +271,7 @@ def test_auth_refresh_does_not_reset_delivery_deadline(tmp_path, monkeypatch):
             return JsonResponse({"code": 99991663, "msg": "token expired"})
         return JsonResponse(provider_success("feishu_app"))
 
-    monkeypatch.setattr(urllib.request, "urlopen", urlopen)
+    monkeypatch.setattr(urllib.request, "build_opener", lambda *handlers: type("_O", (), {"open": staticmethod(urlopen)})())
     kwargs = sender_arguments(tmp_path, "feishu_app")
     result = adapters.select_notification_delivery_adapter("feishu_app").send_fn(
         **kwargs, deadline=monotonic() + 0.5, cancelled=lambda: False,
@@ -292,7 +292,7 @@ def test_http_backoff_stops_without_another_provider_attempt(monkeypatch, stop, 
         attempts.append(request)
         raise urllib.error.URLError("offline transient failure")
 
-    monkeypatch.setattr(urllib.request, "urlopen", urlopen)
+    monkeypatch.setattr(urllib.request, "build_opener", lambda *handlers: type("_O", (), {"open": staticmethod(urlopen)})())
     timer = threading.Timer(0.02, cancelled.set) if stop == "cancelled" else None
     if timer is not None:
         timer.start()
