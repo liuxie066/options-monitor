@@ -16,6 +16,75 @@ from src.application.channels.wechat_clawbot.ilink_client import (
 )
 
 
+def _is_stdlib_urlopen(fn: Any) -> bool:
+    return (
+        callable(fn)
+        and getattr(fn, "__module__", None) == "urllib.request"
+        and getattr(fn, "__qualname__", None) == "urlopen"
+    )
+
+
+def _origin_key(url: str) -> tuple[str, str, int] | None:
+    parts = urllib.parse.urlsplit(str(url or ""))
+    scheme = parts.scheme.lower()
+    if scheme not in {"http", "https"}:
+        return None
+    host = (parts.hostname or "").lower()
+    if not host:
+        return None
+    try:
+        port = parts.port
+    except ValueError:
+        return None
+    return (scheme, host, port if port is not None else (443 if scheme == "https" else 80))
+
+
+class _IlinkSafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def _validate_target(self, req: urllib.request.Request, fp: Any, raw_target: str) -> None:
+        source_url = req.full_url
+        resolved = urllib.parse.urljoin(source_url, str(raw_target or "").strip())
+        target_scheme = urllib.parse.urlsplit(resolved).scheme.lower()
+        source_scheme = urllib.parse.urlsplit(source_url).scheme.lower()
+        target_origin = _origin_key(resolved)
+        source_origin = _origin_key(source_url)
+        invalid = (
+            target_scheme not in {"http", "https"}
+            or (source_scheme == "https" and target_scheme != "https")
+            or target_origin is None
+            or source_origin is None
+            or target_origin != source_origin
+        )
+        if invalid:
+            if fp is not None:
+                try:
+                    fp.close()
+                except Exception:
+                    pass
+            raise urllib.error.URLError("iLink redirect blocked by origin/scheme policy")
+
+    def http_error_302(self, req, fp, code, msg, headers):
+        if "location" in headers:
+            newurl = headers["location"]
+        elif "uri" in headers:
+            newurl = headers["uri"]
+        else:
+            return None
+        self._validate_target(req, fp, newurl)
+        return super().http_error_302(req, fp, code, msg, headers)
+
+    http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        self._validate_target(req, fp, newurl)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _open_ilink_request(req: urllib.request.Request, *, timeout: int):
+    if not _is_stdlib_urlopen(urllib.request.urlopen):
+        return urllib.request.urlopen(req, timeout=timeout)
+    return urllib.request.build_opener(_IlinkSafeRedirectHandler()).open(req, timeout=timeout)
+
+
 def http_json(
     method: str,
     url: str,
@@ -31,7 +100,7 @@ def http_json(
     req = urllib.request.Request(url, data=data, method=str(method or "GET").upper(), headers=headers or {})
     error = None
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with _open_ilink_request(req, timeout=timeout) as resp:
             body = resp.read().decode("utf-8", errors="replace")
     except urllib.error.HTTPError as exc:
         error = f"iLink HTTP error {exc.code}"

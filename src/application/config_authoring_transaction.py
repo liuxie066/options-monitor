@@ -240,7 +240,7 @@ def _publish_yaml_config_generation(
     ]
     try:
         validate_config_target_access_identity([Path(item["path"]) for item in targets])
-    except (OSError, subprocess.CalledProcessError) as exc:
+    except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
         raise AgentToolError(
             code="CONFIG_WRITE_FAILED",
             message="failed to validate config target access before publication",

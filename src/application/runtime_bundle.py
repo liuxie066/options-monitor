@@ -14,9 +14,19 @@ import subprocess
 import tarfile
 import tempfile
 from pathlib import Path
-from urllib.request import Request, urlopen
+from urllib import request as urllib_request
+from urllib.parse import urljoin, urlsplit
+from urllib.request import HTTPRedirectHandler, Request, build_opener, urlopen
 
 from src.application.plugin_runtime import is_listed_source_bytecode
+
+
+def _is_stdlib_urlopen(fn) -> bool:
+    return (
+        callable(fn)
+        and getattr(fn, "__module__", None) == "urllib.request"
+        and getattr(fn, "__qualname__", None) == "urlopen"
+    )
 
 REPOSITORY = "liuxie066/options-monitor"
 MANIFEST = "om.runtime.json"
@@ -113,10 +123,56 @@ def load_manifest(root: Path, *, expected_tag: str | None = None,
     return data
 
 
+class _HttpsOnlyRedirectHandler(HTTPRedirectHandler):
+    def __init__(self, error_message: str) -> None:
+        self._error_message = error_message
+
+    def _validate_target(self, req: Request, fp, raw_target: str) -> None:
+        resolved = urljoin(req.full_url, str(raw_target or "").strip())
+        if urlsplit(resolved).scheme.lower() != "https":
+            if fp is not None:
+                try:
+                    fp.close()
+                except Exception:
+                    pass
+            raise RuntimeBundleError(self._error_message)
+
+    def http_error_302(self, req, fp, code, msg, headers):
+        if "location" in headers:
+            newurl = headers["location"]
+        elif "uri" in headers:
+            newurl = headers["uri"]
+        else:
+            return None
+        self._validate_target(req, fp, newurl)
+        return super().http_error_302(req, fp, code, msg, headers)
+
+    http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        self._validate_target(req, fp, newurl)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _open_https(request: str | Request, *, timeout: float, redirect_error_message: str):
+    url = request.full_url if isinstance(request, Request) else str(request or "")
+    if not url.startswith("https://"):
+        raise RuntimeBundleError("HTTPS URL is required")
+    if not _is_stdlib_urlopen(urlopen):
+        return urlopen(request, timeout=timeout)
+    if not _is_stdlib_urlopen(urllib_request.urlopen):
+        return urllib_request.urlopen(request, timeout=timeout)
+    return build_opener(_HttpsOnlyRedirectHandler(redirect_error_message)).open(request, timeout=timeout)
+
+
 def _read_json(url: str) -> dict:
     if not str(url or "").startswith("https://"):
         raise RuntimeBundleError("HTTPS URL is required")
-    with urlopen(Request(url, headers={"Accept": "application/vnd.github+json", "User-Agent": "options-monitor"}), timeout=30) as response:
+    with _open_https(
+        Request(url, headers={"Accept": "application/vnd.github+json", "User-Agent": "options-monitor"}),
+        timeout=30,
+        redirect_error_message="release metadata redirected outside HTTPS",
+    ) as response:
         if not response.geturl().startswith("https://"):
             raise RuntimeBundleError("release metadata redirected outside HTTPS")
         raw = response.read(8 * 1024 * 1024 + 1)
@@ -151,7 +207,11 @@ def download_verified(url: str, destination: Path, digest: str) -> Path:
     os.close(fd)
     temporary = Path(temporary_name)
     try:
-        with urlopen(Request(url, headers={"User-Agent": "options-monitor"}), timeout=60) as response, temporary.open("wb") as out:
+        with _open_https(
+            Request(url, headers={"User-Agent": "options-monitor"}),
+            timeout=60,
+            redirect_error_message="artifact redirected outside HTTPS",
+        ) as response, temporary.open("wb") as out:
             if not response.geturl().startswith("https://"):
                 raise RuntimeBundleError("artifact redirected outside HTTPS")
             shutil.copyfileobj(response, out)
@@ -182,7 +242,11 @@ def download_bundle(release: dict, destination: Path, *, platform_name: str | No
         digest = digest[7:]
     else:
         sidecar = asset(name + ".sha256")
-        with urlopen(sidecar["browser_download_url"], timeout=30) as response:
+        with _open_https(
+            sidecar["browser_download_url"],
+            timeout=30,
+            redirect_error_message="checksum redirected outside HTTPS",
+        ) as response:
             if not response.geturl().startswith("https://"):
                 raise RuntimeBundleError("checksum redirected outside HTTPS")
             checksum = response.read(1024).decode("ascii").strip().split()

@@ -30,6 +30,7 @@ from zoneinfo import ZoneInfo
 
 from domain.domain.fx_quote_policy import CALENDAR_EVIDENCE, quote_quality
 
+from src.infrastructure.http_json import open_checked_http_request
 from src.infrastructure.io_utils import atomic_write_json
 
 
@@ -122,7 +123,13 @@ def _http_get(url: str, *, headers: dict[str, str] | None = None, timeout_sec: f
         **(headers or {}),
     }
     req = urllib_request.Request(url, headers=merged)
-    with urllib_request.urlopen(req, timeout=timeout_sec) as resp:
+    with open_checked_http_request(
+        req,
+        timeout=timeout_sec,
+        forbid_cross_origin=False,
+        forbid_cross_origin_auth=True,
+        urlopen_fn=urllib_request.urlopen,
+    ) as resp:
         return resp.read().decode("utf-8", errors="replace")
 
 

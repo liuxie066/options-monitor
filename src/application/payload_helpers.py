@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 from collections.abc import Callable, Mapping
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
@@ -216,6 +217,12 @@ def strict_json_object(
     def reject_constant(value: str) -> None:
         raise ValueError(f"non-finite JSON number is not allowed: {value}")
 
+    def parse_finite_float(raw_number: str) -> float:
+        parsed = float(raw_number)
+        if not math.isfinite(parsed):
+            raise ValueError(f"non-finite JSON number is not allowed: {raw_number}")
+        return parsed
+
     def pairs(items: list[tuple[str, Any]]) -> dict[str, Any]:
         out: dict[str, Any] = {}
         for key, value in items:
@@ -229,6 +236,7 @@ def strict_json_object(
             raw.decode("utf-8"),
             object_pairs_hook=pairs,
             parse_constant=reject_constant,
+            parse_float=parse_finite_float,
         )
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         if invalid_utf8_message is not None:

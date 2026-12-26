@@ -51,6 +51,7 @@ def copy_channel_core(source, target):
     for name in (
         "src/infrastructure/__init__.py",
         "src/infrastructure/fetch_control.py",
+        "src/infrastructure/http_json.py",
         "src/infrastructure/feishu_bot.py",
         "src/infrastructure/feishu_bitable.py",
         "src/infrastructure/feishu_ws_client.py",

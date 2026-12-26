@@ -26,6 +26,7 @@ from typing import Any, Callable
 from urllib.parse import urlsplit
 
 from src.infrastructure.fetch_control import _FetchControlTimeout, check_fetch_control, wait_fetch_control
+from src.infrastructure.http_json import open_checked_http_request
 
 
 # -----------------
@@ -262,7 +263,17 @@ def http_json(
         request_timeout = timeout if deadline is None else min(timeout, max(0.0, deadline - time.monotonic()))
         req = urllib.request.Request(url, data=data, method=method, headers=req_headers)
         try:
-            with urllib.request.urlopen(req, timeout=request_timeout) as resp:
+            with open_checked_http_request(
+                req,
+                timeout=request_timeout,
+                forbid_cross_origin=True,
+                forbid_cross_origin_auth=True,
+                redirect_error_factory=lambda msg: FeishuPermanentError(
+                    msg,
+                    code=None,
+                    response={"http_status": None, "body": "", "url": url},
+                ),
+            ) as resp:
                 # Preserve this request's result before honoring control for new I/O.
                 body_text = _decode_body(resp.read())
                 parsed = _try_parse_json(body_text)

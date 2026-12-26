@@ -53,19 +53,10 @@ def _as_float(value: Any) -> float | None:
         return None if math.isnan(value) else value
     if type(value) is int and value.bit_length() <= 63:
         return float(value)
-    try:
-        parsed = float(value)
-        return None if math.isnan(parsed) else parsed
-    except Exception:
-        pass
-    pd_mod = sys.modules.get("pandas")
-    if pd_mod is None:
-        return None
-    try:
-        coerced = pd_mod.to_numeric(value, errors="coerce")
-        return None if pd_mod.isna(coerced) else float(coerced)
-    except Exception:
-        return None
+    import pandas as pd
+
+    coerced = pd.to_numeric(value, errors="coerce")
+    return None if pd.isna(coerced) else float(coerced)
 
 
 def _as_int(value: Any) -> int | None:

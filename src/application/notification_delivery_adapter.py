@@ -104,6 +104,13 @@ def delivery_exception_result(exc: Exception) -> dict[str, Any]:
     }
 
 
+def _optional_str(value: Any) -> str | None:
+    if value is None:
+        return None
+    text = str(value).strip()
+    return text or None
+
+
 def delivery_outcome_fields(
     normalized: dict[str, Any],
     *,
@@ -113,8 +120,8 @@ def delivery_outcome_fields(
     message_len: int,
 ) -> dict[str, Any]:
     """Project common delivery receipt fields from a normalized adapter result."""
-    raw_message_id = str(normalized.get("message_id") or "").strip() or None
-    raw_send_message = str(normalized.get("message") or "").strip() or None
+    raw_message_id = _optional_str(normalized.get("message_id"))
+    raw_send_message = _optional_str(normalized.get("message"))
     command_ok = bool(normalized.get("command_ok") or normalized.get("ok"))
     delivery_confirmed = bool(
         normalized.get("delivery_confirmed") or (normalized.get("ok") and raw_message_id)
