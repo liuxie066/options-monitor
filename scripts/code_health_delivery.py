@@ -6,6 +6,7 @@ import hashlib
 import json
 from pathlib import Path
 import re
+import sys
 import time
 
 if __package__:
@@ -581,6 +582,72 @@ def prepare_release(root, config, folder, deadline, invoke, command, sources):
     return task
 
 
+def _expected_release_assets(config, folder, deadline, command, task):
+    version = task.get("version")
+    if not isinstance(version, str) or not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version):
+        raise ValueError("only stable patch releases are supported")
+    head = task.get("head")
+    if not isinstance(head, str) or not re.fullmatch(r"[0-9a-f]{40}", head):
+        raise ValueError("release head commit missing")
+    worktree = str(task.get("worktree") or "").strip()
+    tree = Path(worktree) if worktree else None
+    if (
+        tree is None
+        or not (tree / "src/application/plugin_release.py").is_file()
+        or not (tree / "VERSION").is_file()
+    ):
+        raise ValueError("release worktree plugin release contract missing")
+    actual_head = execute(config, folder, deadline, command, [config["git"], "-C", str(tree), "rev-parse", "HEAD"])
+    if actual_head != head:
+        raise ValueError("release worktree HEAD does not match reviewed release commit")
+    if execute(config, folder, deadline, command, [config["git"], "-C", str(tree), "status", "--porcelain"]):
+        raise ValueError("release worktree is dirty")
+    if (tree / "VERSION").read_text(encoding="utf-8").strip() != version:
+        raise ValueError("release worktree VERSION does not match task version")
+    python = config.get("verification_python") or sys.executable
+    script = (
+        "import json, sys; "
+        "sys.path.insert(0, sys.argv[1]); "
+        "from src.application import plugin_release as pr; "
+        "v = pr._package_version(sys.argv[2]); "
+        "print(json.dumps({"
+        "'catalog': pr.CATALOG, "
+        "'notes': pr.NOTES, "
+        "'wheels': sorted(pr._asset(d, v) for _, d, _, _ in pr.OFFICIAL_PLUGINS)"
+        "}))"
+    )
+    raw = execute(
+        config, folder, deadline, command,
+        [python, "-I", "-S", "-B", "-c", script, str(tree), version],
+        cwd=tree,
+    )
+    try:
+        payload = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise ValueError("release plugin contract payload is invalid") from exc
+    if (
+        not isinstance(payload, dict)
+        or not isinstance(payload.get("catalog"), str) or not payload["catalog"]
+        or not isinstance(payload.get("notes"), str) or not payload["notes"]
+        or not isinstance(payload.get("wheels"), list)
+        or not payload["wheels"]
+        or any(not isinstance(item, str) or not item.endswith(".whl") for item in payload["wheels"])
+    ):
+        raise ValueError("release plugin contract payload is invalid")
+    expected_wheels = set(payload["wheels"])
+    if len(expected_wheels) != len(payload["wheels"]):
+        raise ValueError("release plugin contract payload contains duplicate wheels")
+    tag = "v" + version
+    required = {
+        f"options-monitor-{tag}.tar.gz",
+        "om-schema.json",
+        "VERSION",
+        payload["catalog"],
+        payload["notes"],
+    } | expected_wheels
+    return tag, required
+
+
 def observe_release(root, config, folder, deadline, command, task):
     def gh(*args):
         return json.loads(execute(config, folder, deadline, command, [config["gh"], *args]))
@@ -588,6 +655,7 @@ def observe_release(root, config, folder, deadline, command, task):
     pr = gh("pr", "view", str(task["pr_number"]), "--repo", config["repository"], "--json", fields)
     if pr.get("headRefOid") != task["head"] or pr.get("baseRefName") != "main":
         raise ValueError("release PR identity changed")
+    tag, required = _expected_release_assets(config, folder, deadline, command, task)
     if pr.get("state") == "OPEN":
         if not config.get("pull_request_merge_enabled", True):
             return {**task, "status": "awaiting_release_merge", "reason": "automatic PR merging is disabled; human merge required"}
@@ -613,7 +681,6 @@ def observe_release(root, config, folder, deadline, command, task):
     if not runs or runs[0].get("status") != "completed" or runs[0].get("conclusion") != "success":
         return {**task, "status": "merged_unreleased", "merge_commit": sha,
                 "reason": "exact release-SHA publication and runtime bundle workflow has not succeeded"}
-    tag = "v" + task["version"]
     ref = gh("api", f"repos/{config['repository']}/git/ref/tags/{tag}")["object"]
     while ref.get("type") == "tag":
         ref = gh("api", f"repos/{config['repository']}/git/tags/{ref['sha']}")["object"]
@@ -625,12 +692,18 @@ def observe_release(root, config, folder, deadline, command, task):
     block = re.search(r"<!-- om-runtime-bundles:start -->(.*?)<!-- om-runtime-bundles:end -->", release.get("body", ""), re.S)
     if not block or "Status: **ready**" not in block[1] or f"Commit: `{sha}`" not in block[1]:
         raise ValueError("runtime bundles are not confirmed ready for this release commit")
-    assets = gh("api", "--paginate", "--slurp", f"repos/{config['repository']}/releases/{release['id']}/assets?per_page=100")
-    assets = [row for page in assets for row in page]
-    names = [row["name"] for row in assets if row.get("state") == "uploaded" and row.get("size", 0) > 0]
-    required = {f"options-monitor-{tag}.tar.gz", "om-schema.json", "VERSION", "om-plugins.json", "om-plugins.md"}
-    if not required.issubset(names) or any(names.count(name) != 1 for name in required) or len([n for n in names if n.endswith(".whl")]) != 7:
+    pages = gh("api", "--paginate", "--slurp", f"repos/{config['repository']}/releases/{release['id']}/assets?per_page=100")
+    if not isinstance(pages, list) or any(not isinstance(page, list) for page in pages):
+        raise ValueError("release assets pagination payload is invalid")
+    assets = [row for page in pages for row in page]
+    if any(not isinstance(row, dict) or not isinstance(row.get("name"), str) or not row["name"] for row in assets):
         raise ValueError("release assets are incomplete or duplicated")
+    all_names = [row["name"] for row in assets]
+    if len(all_names) != len(required) or set(all_names) != required:
+        raise ValueError("release assets are incomplete or duplicated")
+    if any(row.get("state") != "uploaded" or type(row.get("size")) is not int or row["size"] <= 0 for row in assets):
+        raise ValueError("release assets are incomplete or duplicated")
+    names = all_names
     result = {**task, "status": "released", "merge_commit": sha, "release_url": release["html_url"],
               "workflow_run": runs[0]["databaseId"], "verified_assets": names, "reason": "exact-SHA publication/runtime workflow succeeded"}
     save_json(folder / "task.json", result)

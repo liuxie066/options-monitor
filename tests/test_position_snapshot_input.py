@@ -260,6 +260,11 @@ def test_futu_available_contracts_preserve_direction_and_quantity_validation(
         (["\t\n"], True),
         (["valid-ref", "  "], True),
         ([123], True),
+        ("", True),
+        ({}, True),
+        (0, True),
+        (False, True),
+        ((), True),
     ],
 )
 def test_position_snapshot_rejects_blank_evidence_refs(evidence_refs, expect_invalid: bool) -> None:
@@ -277,3 +282,12 @@ def test_position_snapshot_rejects_blank_evidence_refs(evidence_refs, expect_inv
         assert "invalid:evidence_refs" not in normalized["errors"]
         assert normalized["evidence_refs"] == (evidence_refs or [])
         assert _scope_errors(payload) == []
+
+
+def test_position_snapshot_accepts_explicit_none_evidence_refs() -> None:
+    payload = _snapshot()
+    payload["evidence_refs"] = None
+    normalized = normalize_position_snapshot_input(payload)
+    assert "invalid:evidence_refs" not in normalized["errors"]
+    assert normalized["evidence_refs"] == []
+    assert _scope_errors(payload) == []

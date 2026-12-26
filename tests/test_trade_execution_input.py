@@ -288,6 +288,11 @@ def test_lookup_raw_alias_errors_survive_standard_evidence_revalidation(nested, 
         (["valid-ref", "  "], True),
         ([123], True),
         ("   ", True),
+        ("", True),
+        ({}, True),
+        (0, True),
+        (False, True),
+        ((), True),
     ],
 )
 def test_trade_execution_rejects_blank_evidence_refs(evidence_refs, expect_invalid: bool) -> None:
@@ -328,3 +333,25 @@ def test_trade_execution_rejects_blank_evidence_refs(evidence_refs, expect_inval
         assert "invalid:evidence_refs" not in futu_canonical["errors"]
         assert "invalid:evidence_refs" not in futu_deal.execution_input["errors"]
         assert futu_deal.execution_input["evidence_refs"] == expected_refs
+
+
+def test_trade_execution_accepts_explicit_none_evidence_refs() -> None:
+    payload = execution_input()
+    payload["evidence_refs"] = None
+    futu_raw = _futu_stock_row()
+    futu_raw["evidence_refs"] = None
+
+    normalized = normalize_execution_input(payload)
+    persisted = normalize_persisted_execution_input(payload)
+    canonical = canonical_trade_execution_content(payload)
+    futu_canonical = canonical_trade_execution_content(futu_raw)
+    futu_deal = normalize_trade_deal(futu_raw, allow_opend_refresh=False)
+
+    assert "invalid:evidence_refs" not in normalized["errors"]
+    assert normalized["evidence_refs"] == []
+    assert "invalid:evidence_refs" not in persisted["errors"]
+    assert persisted["evidence_refs"] == []
+    assert "invalid:evidence_refs" not in canonical["errors"]
+    assert "invalid:evidence_refs" not in futu_canonical["errors"]
+    assert "invalid:evidence_refs" not in futu_deal.execution_input["errors"]
+    assert futu_deal.execution_input["evidence_refs"] == []
