@@ -630,12 +630,6 @@ def build_pipeline_context(
         usd_per_cny_exchange_rate, cny_per_hkd_exchange_rate = (
             exchange_rate_scalars_from_option_context(option_ctx or {})
         )
-        prepared_authority = (
-            option_ctx.get("prepared_authority")
-            if isinstance(option_ctx, dict)
-            and isinstance(option_ctx.get("prepared_authority"), dict)
-            else {}
-        )
         fx_status = exchange_rate_observation_status(
             option_ctx.get("exchange_rates") if isinstance(option_ctx, dict) else None,
             **({"now": evaluated_at} if capacity_fx_evidence is not None else {}),

@@ -9,13 +9,11 @@ from __future__ import annotations
 
 from pathlib import Path
 
-import pandas as pd
-
-
 
 def apply_multiplier_cache_to_required_data_csv(*, base: Path, required_data_dir: Path, symbol: str) -> None:
     """Best-effort: fill missing multiplier in required_data.csv based on local cache."""
     try:
+        import pandas as pd
         from src.application import multiplier_cache
 
         m = multiplier_cache.resolve_multiplier(

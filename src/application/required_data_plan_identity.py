@@ -111,7 +111,6 @@ def build_required_data_expected_fetch_contract(
         port=port,
     )
     plan_payload = dict(fetch_plan or {})
-    merged_requests = plan_payload.get("merged_requests")
     require_rv = plan_payload.get("require_realized_volatility")
     if not isinstance(require_rv, bool):
         raise ValueError(

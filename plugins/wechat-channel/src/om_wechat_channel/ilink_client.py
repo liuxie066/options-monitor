@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import base64
 import json
-import random
+import secrets
 import socket
 import urllib.error
 import urllib.parse
@@ -24,6 +24,9 @@ def http_json(
     headers: dict[str, str] | None = None,
     timeout: int = 20,
 ) -> dict[str, Any]:
+    scheme = urllib.parse.urlsplit(str(url or "")).scheme.lower()
+    if scheme not in {"http", "https"}:
+        raise WechatClawbotError("iLink unsupported URL scheme", request_attempted=False)
     data = None if payload is None else json.dumps(payload, ensure_ascii=False).encode("utf-8")
     req = urllib.request.Request(url, data=data, method=str(method or "GET").upper(), headers=headers or {})
     error = None
@@ -51,7 +54,7 @@ def http_json(
 
 
 def _random_wechat_uin() -> str:
-    raw = str(random.randint(1, 2**32 - 1)).encode("ascii")
+    raw = str(secrets.randbelow(2**32 - 1) + 1).encode("ascii")
     return base64.b64encode(raw).decode("ascii")
 
 

@@ -81,11 +81,6 @@ def feishu_event_model_to_payload(event: Any) -> dict[str, Any]:
     }
 
 
-def _sdk_log_level(value: str, log_level_type: Any) -> Any:
-    raw = str(value or "").strip().upper()
-    return getattr(log_level_type, raw, getattr(log_level_type, "INFO"))
-
-
 def _getattr(value: Any, name: str) -> Any:
     return getattr(value, name, None) if value is not None else None
 

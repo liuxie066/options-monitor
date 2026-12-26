@@ -61,6 +61,7 @@ def validate_config_target_access_identity(paths: list[Path]) -> None:
                         capture_output=True,
                         text=True,
                         check=True,
+                        timeout=10,
                     )
                     if len(acl.stdout.splitlines()) != 1:
                         raise ValueError("custom config ACL requires deployment owner handling")

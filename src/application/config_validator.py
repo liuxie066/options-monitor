@@ -6,6 +6,7 @@ from domain.domain.candidate_defaults import validate_max_abs_delta
 from difflib import get_close_matches
 import math
 import sys
+from typing import Any
 from zoneinfo import ZoneInfo
 
 from domain.domain import (
@@ -1012,7 +1013,7 @@ def _validate_macro_events_config(raw) -> None:
         die('macro_events.critical_expiry_days must be <= near_expiry_days')
 
 
-def validate_config(cfg: dict):
+def _validate_top_level_and_accounts(cfg: dict) -> None:
     _validate_macro_events_config(cfg.get('macro_events'))
     try:
         normalize_portfolio_management_config(cfg)
@@ -1062,16 +1063,8 @@ def validate_config(cfg: dict):
         if len(normalized_accounts) != raw_account_count:
             die('accounts contains duplicate labels after trim + lowercase normalization')
 
-    wheel = cfg.get('wheel')
-    if wheel is not None:
-        _validate_wheel_config(wheel, 'wheel', accounts_from_config(cfg))
 
-    _validate_no_inline_secrets_or_retired_callback_cfg(cfg)
-    _validate_watchdog_config(cfg.get('watchdog'))
-
-    validate_schedule_cfg(cfg.get('schedule'), 'schedule')
-    validate_schedule_cfg(cfg.get('schedule_hk'), 'schedule_hk')
-
+def _validate_portfolio_and_intake(cfg: dict) -> None:
     portfolio_cfg = cfg.get('portfolio') or {}
     if portfolio_cfg and not isinstance(portfolio_cfg, dict):
         die('portfolio must be an object')
@@ -1108,198 +1101,199 @@ def validate_config(cfg: dict):
                     'payload, output_shared/state/multiplier_cache.json, or OpenD refresh'
                 )
 
-    syms = resolve_watchlist_config(cfg)
-    if not syms:
-        die('symbols[] is required and cannot be empty')
 
-    set_watchlist_config(cfg, syms)
-
-    try:
-        cash_snapshot_ttl_sec(cfg)
-        upgrade_keep_venvs(cfg)
-    except ValueError as exc:
-        die(str(exc))
+def _validate_runtime_config(cfg: dict) -> None:
     runtime = cfg.get('runtime') or {}
     if runtime and not isinstance(runtime, dict):
         die('runtime must be an object')
-    if isinstance(runtime, dict):
-        validate_retired_symbol_worker_config(cfg)
-        validate_account_worker_config(runtime)
-        st = runtime.get('symbol_timeout_sec', 120)
-        pt = runtime.get('portfolio_timeout_sec', 60)
-        try:
-            if st is not None and int(st) <= 0:
-                die('runtime.symbol_timeout_sec must be > 0')
-        except Exception:
-            die('runtime.symbol_timeout_sec must be an integer')
-        try:
-            if pt is not None and int(pt) <= 0:
-                die('runtime.portfolio_timeout_sec must be > 0')
-        except Exception:
-            die('runtime.portfolio_timeout_sec must be an integer')
-        chain_fetch = runtime.get('option_chain_fetch')
-        if chain_fetch is not None:
-            if not isinstance(chain_fetch, dict):
-                die('runtime.option_chain_fetch must be an object')
-            validate_rate_limit_object(chain_fetch, 'runtime.option_chain_fetch')
-        opend_rate_limits = runtime.get('opend_rate_limits')
-        if opend_rate_limits is not None:
-            if not isinstance(opend_rate_limits, dict):
-                die('runtime.opend_rate_limits must be an object')
-            for endpoint, raw in opend_rate_limits.items():
-                if str(endpoint) not in OPEND_RATE_LIMIT_ENDPOINT_KEYS:
-                    allowed = ', '.join(sorted(OPEND_RATE_LIMIT_ENDPOINT_KEYS))
-                    die(f'runtime.opend_rate_limits.{endpoint} is not supported; use one of: {allowed}')
-                if not isinstance(raw, dict):
-                    die(f'runtime.opend_rate_limits.{endpoint} must be an object')
-                validate_rate_limit_object(raw, f'runtime.opend_rate_limits.{endpoint}')
+    if not isinstance(runtime, dict):
+        return
+    validate_retired_symbol_worker_config(cfg)
+    validate_account_worker_config(runtime)
+    st = runtime.get('symbol_timeout_sec', 120)
+    pt = runtime.get('portfolio_timeout_sec', 60)
+    try:
+        if st is not None and int(st) <= 0:
+            die('runtime.symbol_timeout_sec must be > 0')
+    except Exception:
+        die('runtime.symbol_timeout_sec must be an integer')
+    try:
+        if pt is not None and int(pt) <= 0:
+            die('runtime.portfolio_timeout_sec must be > 0')
+    except Exception:
+        die('runtime.portfolio_timeout_sec must be an integer')
+    chain_fetch = runtime.get('option_chain_fetch')
+    if chain_fetch is not None:
+        if not isinstance(chain_fetch, dict):
+            die('runtime.option_chain_fetch must be an object')
+        validate_rate_limit_object(chain_fetch, 'runtime.option_chain_fetch')
+    opend_rate_limits = runtime.get('opend_rate_limits')
+    if opend_rate_limits is not None:
+        if not isinstance(opend_rate_limits, dict):
+            die('runtime.opend_rate_limits must be an object')
+        for endpoint, raw in opend_rate_limits.items():
+            if str(endpoint) not in OPEND_RATE_LIMIT_ENDPOINT_KEYS:
+                allowed = ', '.join(sorted(OPEND_RATE_LIMIT_ENDPOINT_KEYS))
+                die(f'runtime.opend_rate_limits.{endpoint} is not supported; use one of: {allowed}')
+            if not isinstance(raw, dict):
+                die(f'runtime.opend_rate_limits.{endpoint} must be an object')
+            validate_rate_limit_object(raw, f'runtime.opend_rate_limits.{endpoint}')
 
-    _validate_inbound_config(cfg)
-    _validate_channels_config(cfg)
-    _validate_bot_config(cfg)
 
+def _validate_daily_brief_notifications_config(daily_brief: Any) -> None:
+    if daily_brief is None:
+        return
+    if not isinstance(daily_brief, dict):
+        die('notifications.daily_brief must be an object')
+    if 'enabled' in daily_brief:
+        die('notifications.daily_brief.enabled is retired; run om config migrate-switches')
+    unknown_daily_brief_keys = sorted(
+        str(key)
+        for key in daily_brief
+        if str(key) not in NOTIFICATION_DAILY_BRIEF_KEYS
+    )
+    if unknown_daily_brief_keys:
+        die(
+            'notifications.daily_brief contains unsupported keys: '
+            + ', '.join(unknown_daily_brief_keys)
+        )
+    if 'csp_max_loss_nav_warning_threshold' in daily_brief:
+        validate_positive_number(
+            daily_brief['csp_max_loss_nav_warning_threshold'],
+            'notifications.daily_brief.csp_max_loss_nav_warning_threshold',
+        )
+    for key, minimum, maximum in (
+        ('max_total_items', 1, 40),
+        ('max_close_items', 0, 20),
+        ('max_roll_up_items', 0, 20),
+        ('max_roll_down_items', 0, 20),
+        ('max_items_per_account', 0, 20),
+        ('max_actions_per_priority', 1, 20),
+        ('max_candidates_per_strategy', 1, 20),
+        ('max_rejection_reasons', 1, 20),
+    ):
+        if key not in daily_brief:
+            continue
+        value = daily_brief[key]
+        if isinstance(value, bool) or not isinstance(value, int):
+            die(f'notifications.daily_brief.{key} must be an integer')
+        if value < minimum or value > maximum:
+            die(f'notifications.daily_brief.{key} must be between {minimum} and {maximum}')
+    for key in ('max_items_per_account', 'max_actions_per_priority'):
+        if key in daily_brief:
+            warn(
+                f'notifications.daily_brief.{key} is deprecated and ignored; '
+                'use notifications.daily_brief.max_close_items, '
+                'notifications.daily_brief.max_roll_up_items and '
+                'notifications.daily_brief.max_roll_down_items '
+                '(default 5 close, 3 roll-up and 3 roll-down per account and market; '
+                '0 removes only that section quota), '
+                'plus notifications.daily_brief.max_total_items (default 40, range 1..40). '
+                'Legacy values are not copied to the new keys; '
+                'run om config migrate-switches to remove them explicitly. '
+                'close_advice.max_items_per_account remains valid for standalone Close Advice only. '
+                'See docs/NOTIFICATION_BRIEF_SELECTION.md'
+            )
+
+
+def _validate_notifications_routing_config(notifications: dict) -> None:
+    if not any(notifications.get(k) for k in ('provider', 'channel', 'transport_channel', 'target')):
+        return
+    raw_provider = str(notifications.get('provider') or '').strip().lower()
+    raw_channel = str(notifications.get('channel') or '').strip().lower()
+    raw_transport_channel = str(notifications.get('transport_channel') or '').strip().lower()
+    removed_openclaw_values = {OPENCLAW_NOTIFICATION_PROVIDER, OPENCLAW_WEIXIN_TRANSPORT_CHANNEL}
+    if (
+        raw_provider in removed_openclaw_values
+        or raw_channel in removed_openclaw_values
+        or raw_transport_channel in removed_openclaw_values
+    ):
+        die('OpenClaw notification routing has been removed; use provider=wechat_clawbot, channel=wechat_clawbot')
+
+    provider = normalize_notification_provider(notifications.get('provider') or notifications.get('channel'))
+    if provider not in SUPPORTED_NOTIFICATION_PROVIDERS:
+        allowed = ', '.join(SUPPORTED_NOTIFICATION_PROVIDERS)
+        die(f'notifications.provider must be one of: {allowed}')
+
+    target = notifications.get('target')
+    if provider == FEISHU_APP_NOTIFICATION_PROVIDER and isinstance(target, str) and str(target).strip():
+        die('notifications.target is not used for feishu_app; set OM_FEISHU_BOT_USER_OPEN_ID')
+    if target is not None and not isinstance(target, str):
+        die('notifications.target must be a string when configured')
+    if not isinstance(target, str) or not str(target).strip():
+        if provider == WECHAT_CLAWBOT_NOTIFICATION_PROVIDER:
+            die('notifications.target must be a non-empty wechat_clawbot binding string')
+        if provider != FEISHU_APP_NOTIFICATION_PROVIDER:
+            die('notifications.target must be a non-empty open_id string')
+
+    for key in ('wechat_clawbot_label', 'wechat_clawbot_state_dir'):
+        if key in notifications and notifications.get(key) is not None and not isinstance(notifications.get(key), str):
+            die(f'notifications.{key} must be a string when configured')
+
+
+def _validate_notifications_config(cfg: dict) -> None:
     notifications = cfg.get('notifications') or {}
     if notifications and not isinstance(notifications, dict):
         die('notifications must be an object')
-    if isinstance(notifications, dict) and notifications:
-        validate_notification_routes_config(cfg, notifications)
-        unknown_notification_keys = sorted(
-            str(key)
-            for key in notifications
-            if str(key) not in NOTIFICATION_CONFIG_KEYS
+    if not (isinstance(notifications, dict) and notifications):
+        return
+    validate_notification_routes_config(cfg, notifications)
+    unknown_notification_keys = sorted(
+        str(key)
+        for key in notifications
+        if str(key) not in NOTIFICATION_CONFIG_KEYS
+    )
+    if unknown_notification_keys:
+        die(
+            'notifications contains unsupported keys: '
+            + ', '.join(unknown_notification_keys)
         )
-        if unknown_notification_keys:
-            die(
-                'notifications contains unsupported keys: '
-                + ', '.join(unknown_notification_keys)
-            )
-        daily_brief = notifications.get('daily_brief')
-        if daily_brief is not None:
-            if not isinstance(daily_brief, dict):
-                die('notifications.daily_brief must be an object')
-            if 'enabled' in daily_brief:
-                die('notifications.daily_brief.enabled is retired; run om config migrate-switches')
-            unknown_daily_brief_keys = sorted(
-                str(key)
-                for key in daily_brief
-                if str(key) not in NOTIFICATION_DAILY_BRIEF_KEYS
-            )
-            if unknown_daily_brief_keys:
-                die(
-                    'notifications.daily_brief contains unsupported keys: '
-                    + ', '.join(unknown_daily_brief_keys)
-                )
-            if 'csp_max_loss_nav_warning_threshold' in daily_brief:
-                validate_positive_number(
-                    daily_brief['csp_max_loss_nav_warning_threshold'],
-                    'notifications.daily_brief.csp_max_loss_nav_warning_threshold',
-                )
-            for key, minimum, maximum in (
-                ('max_total_items', 1, 40),
-                ('max_close_items', 0, 20),
-                ('max_roll_up_items', 0, 20),
-                ('max_roll_down_items', 0, 20),
-                ('max_items_per_account', 0, 20),
-                ('max_actions_per_priority', 1, 20),
-                ('max_candidates_per_strategy', 1, 20),
-                ('max_rejection_reasons', 1, 20),
-            ):
-                if key not in daily_brief:
-                    continue
-                value = daily_brief[key]
-                if isinstance(value, bool) or not isinstance(value, int):
-                    die(f'notifications.daily_brief.{key} must be an integer')
-                if value < minimum or value > maximum:
-                    die(f'notifications.daily_brief.{key} must be between {minimum} and {maximum}')
-            for key in ('max_items_per_account', 'max_actions_per_priority'):
-                if key in daily_brief:
-                    warn(
-                        f'notifications.daily_brief.{key} is deprecated and ignored; '
-                        'use notifications.daily_brief.max_close_items, '
-                        'notifications.daily_brief.max_roll_up_items and '
-                        'notifications.daily_brief.max_roll_down_items '
-                        '(default 5 close, 3 roll-up and 3 roll-down per account and market; '
-                        '0 removes only that section quota), '
-                        'plus notifications.daily_brief.max_total_items (default 40, range 1..40). '
-                        'Legacy values are not copied to the new keys; '
-                        'run om config migrate-switches to remove them explicitly. '
-                        'close_advice.max_items_per_account remains valid for standalone Close Advice only. '
-                        'See docs/NOTIFICATION_BRIEF_SELECTION.md'
-                    )
+    _validate_daily_brief_notifications_config(notifications.get('daily_brief'))
 
-        if 'render_style' in notifications:
-            render_style = notifications.get('render_style')
-            if not isinstance(render_style, str):
-                die('notifications.render_style must be one of: compact, legacy')
-            normalized_render_style = render_style.strip().lower()
-            if normalized_render_style not in {'compact', 'legacy'}:
-                die('notifications.render_style must be one of: compact, legacy')
-            warn(
-                'NOTIFICATIONS_RENDER_STYLE_DEPRECATED: '
-                f'notifications.render_style={normalized_render_style} is deprecated and ignored; '
-                'scheduled ordinary notifications always use daily_brief'
-            )
+    if 'render_style' in notifications:
+        render_style = notifications.get('render_style')
+        if not isinstance(render_style, str):
+            die('notifications.render_style must be one of: compact, legacy')
+        normalized_render_style = render_style.strip().lower()
+        if normalized_render_style not in {'compact', 'legacy'}:
+            die('notifications.render_style must be one of: compact, legacy')
+        warn(
+            'NOTIFICATIONS_RENDER_STYLE_DEPRECATED: '
+            f'notifications.render_style={normalized_render_style} is deprecated and ignored; '
+            'scheduled ordinary notifications always use daily_brief'
+        )
 
-        has_routing = any(notifications.get(k) for k in ('provider', 'channel', 'transport_channel', 'target'))
-        if has_routing:
-            raw_provider = str(notifications.get('provider') or '').strip().lower()
-            raw_channel = str(notifications.get('channel') or '').strip().lower()
-            raw_transport_channel = str(notifications.get('transport_channel') or '').strip().lower()
-            removed_openclaw_values = {OPENCLAW_NOTIFICATION_PROVIDER, OPENCLAW_WEIXIN_TRANSPORT_CHANNEL}
-            if (
-                raw_provider in removed_openclaw_values
-                or raw_channel in removed_openclaw_values
-                or raw_transport_channel in removed_openclaw_values
-            ):
-                die('OpenClaw notification routing has been removed; use provider=wechat_clawbot, channel=wechat_clawbot')
-
-            provider = normalize_notification_provider(notifications.get('provider') or notifications.get('channel'))
-            if provider not in SUPPORTED_NOTIFICATION_PROVIDERS:
-                allowed = ', '.join(SUPPORTED_NOTIFICATION_PROVIDERS)
-                die(f'notifications.provider must be one of: {allowed}')
-
-            target = notifications.get('target')
-            if provider == FEISHU_APP_NOTIFICATION_PROVIDER and isinstance(target, str) and str(target).strip():
-                die('notifications.target is not used for feishu_app; set OM_FEISHU_BOT_USER_OPEN_ID')
-            if target is not None and not isinstance(target, str):
-                die('notifications.target must be a string when configured')
-            if not isinstance(target, str) or not str(target).strip():
-                if provider == WECHAT_CLAWBOT_NOTIFICATION_PROVIDER:
-                    die('notifications.target must be a non-empty wechat_clawbot binding string')
-                if provider != FEISHU_APP_NOTIFICATION_PROVIDER:
-                    die('notifications.target must be a non-empty open_id string')
-
-            for key in ('wechat_clawbot_label', 'wechat_clawbot_state_dir'):
-                if key in notifications and notifications.get(key) is not None and not isinstance(notifications.get(key), str):
-                    die(f'notifications.{key} must be a string when configured')
-        if 'enabled' in notifications and not isinstance(notifications.get('enabled'), bool):
-            die('notifications.enabled must be a boolean')
-        cash_footer_accounts = notifications.get('cash_footer_accounts')
-        if cash_footer_accounts is not None:
-            if not isinstance(cash_footer_accounts, list) or any(
-                not isinstance(item, str) or not item.strip()
-                for item in cash_footer_accounts
-            ):
-                die('notifications.cash_footer_accounts must be a list of non-empty strings')
-        for key in (
-            'opend_alert_cooldown_sec',
-            'opend_alert_burst_window_sec',
-            'opend_alert_burst_max',
-            'opend_alert_after_consecutive_failures',
+    _validate_notifications_routing_config(notifications)
+    if 'enabled' in notifications and not isinstance(notifications.get('enabled'), bool):
+        die('notifications.enabled must be a boolean')
+    cash_footer_accounts = notifications.get('cash_footer_accounts')
+    if cash_footer_accounts is not None:
+        if not isinstance(cash_footer_accounts, list) or any(
+            not isinstance(item, str) or not item.strip()
+            for item in cash_footer_accounts
         ):
-            if key not in notifications:
-                continue
-            value = notifications.get(key)
-            if isinstance(value, bool) or not isinstance(value, int):
-                die(f'notifications.{key} must be an integer')
-            if value < 1:
-                die(f'notifications.{key} must be >= 1')
-        if (
-            'opend_alert_send_recovery_notice' in notifications
-            and not isinstance(notifications.get('opend_alert_send_recovery_notice'), bool)
-        ):
-            die('notifications.opend_alert_send_recovery_notice must be a boolean')
+            die('notifications.cash_footer_accounts must be a list of non-empty strings')
+    for key in (
+        'opend_alert_cooldown_sec',
+        'opend_alert_burst_window_sec',
+        'opend_alert_burst_max',
+        'opend_alert_after_consecutive_failures',
+    ):
+        if key not in notifications:
+            continue
+        value = notifications.get(key)
+        if isinstance(value, bool) or not isinstance(value, int):
+            die(f'notifications.{key} must be an integer')
+        if value < 1:
+            die(f'notifications.{key} must be >= 1')
+    if (
+        'opend_alert_send_recovery_notice' in notifications
+        and not isinstance(notifications.get('opend_alert_send_recovery_notice'), bool)
+    ):
+        die('notifications.opend_alert_send_recovery_notice must be a boolean')
 
+
+def _validate_close_advice_and_alert_policy(cfg: dict) -> None:
     close_advice = cfg.get('close_advice') or {}
     if close_advice and not isinstance(close_advice, dict):
         die('close_advice must be an object')
@@ -1368,75 +1362,80 @@ def validate_config(cfg: dict):
                 if _finite_number(v, f'alert_policy.{sub_key}.{k}') < 0:
                     die(f'alert_policy.{sub_key}.{k} must be >= 0')
 
+
+def _validate_account_settings_config(cfg: dict) -> None:
     account_settings = cfg.get('account_settings') or {}
     if account_settings and not isinstance(account_settings, dict):
         die('account_settings must be an object')
-    if isinstance(account_settings, dict):
-        normalized_setting_labels = [
-            str(item or '').strip().lower()
-            for item in account_settings
-            if str(item or '').strip()
-        ]
-        if len(normalized_setting_labels) != len(
-            set(normalized_setting_labels)
-        ):
-            die(
-                'account_settings contains duplicate labels after '
-                'trim + lowercase normalization'
+    if not isinstance(account_settings, dict):
+        return
+    normalized_setting_labels = [
+        str(item or '').strip().lower()
+        for item in account_settings
+        if str(item or '').strip()
+    ]
+    if len(normalized_setting_labels) != len(
+        set(normalized_setting_labels)
+    ):
+        die(
+            'account_settings contains duplicate labels after '
+            'trim + lowercase normalization'
+        )
+    known_accounts = set(accounts_from_config(cfg))
+    futu_account_settings = []
+    for raw_key, raw_value in account_settings.items():
+        account = str(raw_key or '').strip().lower()
+        if not account:
+            die('account_settings contains empty account key')
+        if account not in known_accounts:
+            die(f'account_settings.{account} must also appear in top-level accounts')
+        if not isinstance(raw_value, dict):
+            die(f'account_settings.{account} must be an object')
+        acct_type = str(raw_value.get('type') or '').strip().lower()
+        if acct_type not in ACCOUNT_TYPES:
+            die(f'account_settings.{account}.type must be one of: {", ".join(ACCOUNT_TYPES)}')
+        if 'trade_intake_enabled' in raw_value and not isinstance(raw_value.get('trade_intake_enabled'), bool):
+            die(f'account_settings.{account}.trade_intake_enabled must be a boolean')
+        if 'holdings_account' in raw_value:
+            die(f'account_settings.{account}.holdings_account is retired')
+        if acct_type == 'longbridge':
+            if raw_value.get('trade_intake_enabled') is True:
+                die(f'account_settings.{account}.trade_intake_enabled is unsupported for longbridge')
+            if 'futu' in raw_value:
+                die(f'account_settings.{account}.futu is invalid for longbridge')
+            try:
+                normalize_longbridge_account_settings(raw_value.get('longbridge'))
+            except ValueError as exc:
+                die(f'account_settings.{account}: {exc}')
+        if acct_type == 'futu':
+            futu_cfg = raw_value.get('futu')
+            if not isinstance(futu_cfg, dict):
+                die(f'account_settings.{account}.futu must be an object')
+            if not str(futu_cfg.get('account_id') or '').strip():
+                die(f'account_settings.{account}.futu.account_id must be a non-empty string')
+            _validate_futu_trd_env(
+                futu_cfg.get('trd_env'),
+                f'account_settings.{account}.futu.trd_env',
             )
-        known_accounts = set(accounts_from_config(cfg))
-        futu_account_settings = []
-        for raw_key, raw_value in account_settings.items():
-            account = str(raw_key or '').strip().lower()
-            if not account:
-                die('account_settings contains empty account key')
-            if account not in known_accounts:
-                die(f'account_settings.{account} must also appear in top-level accounts')
-            if not isinstance(raw_value, dict):
-                die(f'account_settings.{account} must be an object')
-            acct_type = str(raw_value.get('type') or '').strip().lower()
-            if acct_type not in ACCOUNT_TYPES:
-                die(f'account_settings.{account}.type must be one of: {", ".join(ACCOUNT_TYPES)}')
-            if 'trade_intake_enabled' in raw_value and not isinstance(raw_value.get('trade_intake_enabled'), bool):
-                die(f'account_settings.{account}.trade_intake_enabled must be a boolean')
-            if 'holdings_account' in raw_value:
-                die(f'account_settings.{account}.holdings_account is retired')
-            if acct_type == 'longbridge':
-                if raw_value.get('trade_intake_enabled') is True:
-                    die(f'account_settings.{account}.trade_intake_enabled is unsupported for longbridge')
-                if 'futu' in raw_value:
-                    die(f'account_settings.{account}.futu is invalid for longbridge')
-                try:
-                    normalize_longbridge_account_settings(raw_value.get('longbridge'))
-                except ValueError as exc:
-                    die(f'account_settings.{account}: {exc}')
-            if acct_type == 'futu':
-                futu_cfg = raw_value.get('futu')
-                if not isinstance(futu_cfg, dict):
-                    die(f'account_settings.{account}.futu must be an object')
-                if not str(futu_cfg.get('account_id') or '').strip():
-                    die(f'account_settings.{account}.futu.account_id must be a non-empty string')
-                _validate_futu_trd_env(
-                    futu_cfg.get('trd_env'),
-                    f'account_settings.{account}.futu.trd_env',
-                )
-                for key in ('port', 'telnet_port'):
-                    if key not in futu_cfg or futu_cfg.get(key) in (None, ''):
-                        continue
-                    value = futu_cfg.get(key)
-                    parsed_port = parse_lossless_integer(value)
-                    if parsed_port is None:
-                        die(f'account_settings.{account}.futu.{key} must be an integer')
-                    if parsed_port < 1 or parsed_port > 65535:
-                        die(f'account_settings.{account}.futu.{key} must be between 1 and 65535')
-                futu_account_settings.append((account, futu_cfg))
-        if len(futu_account_settings) > 1:
-            for account, futu_cfg in futu_account_settings:
-                if not str(futu_cfg.get('host') or '').strip():
-                    die(f'account_settings.{account}.futu.host must be set when multiple futu accounts are configured')
-                if futu_cfg.get('port') in (None, ''):
-                    die(f'account_settings.{account}.futu.port must be set when multiple futu accounts are configured')
+            for key in ('port', 'telnet_port'):
+                if key not in futu_cfg or futu_cfg.get(key) in (None, ''):
+                    continue
+                value = futu_cfg.get(key)
+                parsed_port = parse_lossless_integer(value)
+                if parsed_port is None:
+                    die(f'account_settings.{account}.futu.{key} must be an integer')
+                if parsed_port < 1 or parsed_port > 65535:
+                    die(f'account_settings.{account}.futu.{key} must be between 1 and 65535')
+            futu_account_settings.append((account, futu_cfg))
+    if len(futu_account_settings) > 1:
+        for account, futu_cfg in futu_account_settings:
+            if not str(futu_cfg.get('host') or '').strip():
+                die(f'account_settings.{account}.futu.host must be set when multiple futu accounts are configured')
+            if futu_cfg.get('port') in (None, ''):
+                die(f'account_settings.{account}.futu.port must be set when multiple futu accounts are configured')
 
+
+def _validate_trade_intake_and_option_positions(cfg: dict) -> None:
     trade_intake = cfg.get('trade_intake') or {}
     if trade_intake and not isinstance(trade_intake, dict):
         die('trade_intake must be an object')
@@ -1486,6 +1485,8 @@ def validate_config(cfg: dict):
             except ValueError as exc:
                 die(str(exc))
 
+
+def _validate_templates_config(cfg: dict) -> Any:
     raw_symbol_defaults = cfg.get('symbol_defaults')
     if isinstance(raw_symbol_defaults, dict) and 'combo_yield' in raw_symbol_defaults:
         _reject_retired_combo_yield('symbol_defaults.combo_yield')
@@ -1544,132 +1545,184 @@ def validate_config(cfg: dict):
                 die(f"templates.{profile_name}.yield_enhancement has been retired")
             if 'rebound_combo' in profile and profile.get('rebound_combo') is not None:
                 die(f"templates.{profile_name}.rebound_combo has been retired")
+    return templates
 
-    seen = set()
-    for i, item in enumerate(cfg['symbols']):
-        if not isinstance(item, dict):
-            die(f"symbols[{i}] must be an object")
-        sym_label = (
-            item.get('symbol')
-            if isinstance(item.get('symbol'), str) and item.get('symbol')
-            else f"symbols[{i}]"
+
+def _validate_symbol_sell_put_config(sym: str, item: dict, *, templates: Any) -> None:
+    sp = item.get('sell_put') or {}
+    if sp and not isinstance(sp, dict):
+        die(f"{sym}.sell_put must be an object")
+    _validate_opening_strategy_config(sp, f'{sym}.sell_put')
+    unsupported_put_otm_keys = [k for k in LEGACY_SELL_PUT_OTM_FIELDS if k in sp]
+    if unsupported_put_otm_keys:
+        die(
+            f"{sym}.sell_put has removed OTM fields: "
+            f"{', '.join(unsupported_put_otm_keys)}; use min_strike/max_strike only"
         )
-        if 'combo_yield' in item:
-            _reject_retired_combo_yield(f'{sym_label}.combo_yield')
-        _reject_unknown_keys(item, SYMBOL_RUNTIME_FIELDS, f'symbols[{i}]')
-        sym = item.get('symbol')
-        if not sym or not isinstance(sym, str):
-            die(f"symbols[{i}].symbol is required")
-        if sym in seen:
-            die(f"duplicate symbol: {sym}")
-        seen.add(sym)
-        _validate_template_use(item, templates=templates, symbol=sym)
+    bad_keys = [k for k in SYMBOL_LEVEL_FORBIDDEN_STRATEGY_FIELDS if k in sp]
+    if bad_keys:
+        die(f"{sym}.sell_put has forbidden symbol-level strategy filter keys: {', '.join(bad_keys)}")
+    nested_combo_yield_keys = [key for key in ("combo_yield", "yield_enhancement") if key in sp]
+    if nested_combo_yield_keys:
+        die(f"{sym}.sell_put.{nested_combo_yield_keys[0]} has been retired")
+    if 'yield_enhancement' in item and item.get('yield_enhancement') is not None:
+        die(f"{sym}.yield_enhancement has been retired")
+    if not sp.get('enabled'):
+        return
+    _validate_enabled_side_template_strategy(
+        sym=sym,
+        side='sell_put',
+        side_cfg=sp,
+        item=item,
+        templates=templates,
+    )
+    for k in ('min_dte', 'max_dte'):
+        if k not in sp or sp[k] is None:
+            die(f"{sym}.sell_put enabled but missing {k}")
+    if ('min_strike' in sp) and (sp['min_strike'] is not None) and (_finite_number(sp['min_strike'], f'{sym}.sell_put.min_strike') <= 0):
+        die(f"{sym}.sell_put min_strike must be > 0; use null or omit it instead of 0")
+    if ('max_strike' in sp) and (sp['max_strike'] is not None) and (_finite_number(sp['max_strike'], f'{sym}.sell_put.max_strike') <= 0):
+        die(f"{sym}.sell_put max_strike must be > 0")
+    if (
+        ('min_strike' in sp) and (sp['min_strike'] is not None)
+        and ('max_strike' in sp) and (sp['max_strike'] is not None)
+        and (_finite_number(sp['min_strike'], f'{sym}.sell_put.min_strike') > _finite_number(sp['max_strike'], f'{sym}.sell_put.max_strike'))
+    ):
+        die(f"{sym}.sell_put min_strike > max_strike")
+    if ('min_strike' in sp) and (sp.get('max_strike') is None):
+        warn(f"{sym}.sell_put only sets min_strike; near-bound max_strike is recommended")
 
-        fetch = item.get('fetch') or {}
-        if fetch and not isinstance(fetch, dict):
-            die(f"{sym}.fetch must be an object")
-        if isinstance(fetch, dict):
-            src_raw = fetch.get('source', 'futu')
-            src = normalize_fetch_source(src_raw)
-            if src != 'opend':
-                die(f"{sym}.fetch.source unsupported: {src_raw}; use futu")
-            if str(src_raw or '').strip().lower() == 'opend':
-                warn(f"{sym}.fetch.source=opend is legacy; prefer futu")
-            _validate_futu_trd_env(
-                fetch.get('trd_env'),
-                f'{sym}.fetch.trd_env',
-            )
-            if fetch.get('limit_expirations') is not None:
-                warn(
-                    f"{sym}.fetch.limit_expirations is ignored by strategy required-data "
-                    "planning; it remains a generic compatibility-fetch limit only"
-                )
 
-        # sell_put basic checks if enabled
-        sp = item.get('sell_put') or {}
-        if sp and not isinstance(sp, dict):
-            die(f"{sym}.sell_put must be an object")
-        _validate_opening_strategy_config(sp, f'{sym}.sell_put')
-        unsupported_put_otm_keys = [k for k in LEGACY_SELL_PUT_OTM_FIELDS if k in sp]
-        if unsupported_put_otm_keys:
-            die(
-                f"{sym}.sell_put has removed OTM fields: "
-                f"{', '.join(unsupported_put_otm_keys)}; use min_strike/max_strike only"
-            )
-        bad_keys = [k for k in SYMBOL_LEVEL_FORBIDDEN_STRATEGY_FIELDS if k in sp]
-        if bad_keys:
-            die(f"{sym}.sell_put has forbidden symbol-level strategy filter keys: {', '.join(bad_keys)}")
-        nested_combo_yield_keys = [key for key in ("combo_yield", "yield_enhancement") if key in sp]
-        if nested_combo_yield_keys:
-            die(f"{sym}.sell_put.{nested_combo_yield_keys[0]} has been retired")
-        if 'yield_enhancement' in item and item.get('yield_enhancement') is not None:
-            die(f"{sym}.yield_enhancement has been retired")
-        if sp.get('enabled'):
-            _validate_enabled_side_template_strategy(
-                sym=sym,
-                side='sell_put',
-                side_cfg=sp,
-                item=item,
-                templates=templates,
-            )
-            for k in ('min_dte', 'max_dte'):
-                if k not in sp or sp[k] is None:
-                    die(f"{sym}.sell_put enabled but missing {k}")
-            if ('min_strike' in sp) and (sp['min_strike'] is not None) and (_finite_number(sp['min_strike'], f'{sym}.sell_put.min_strike') <= 0):
-                die(f"{sym}.sell_put min_strike must be > 0; use null or omit it instead of 0")
-            if ('max_strike' in sp) and (sp['max_strike'] is not None) and (_finite_number(sp['max_strike'], f'{sym}.sell_put.max_strike') <= 0):
-                die(f"{sym}.sell_put max_strike must be > 0")
-            if (
-                ('min_strike' in sp) and (sp['min_strike'] is not None)
-                and ('max_strike' in sp) and (sp['max_strike'] is not None)
-                and (_finite_number(sp['min_strike'], f'{sym}.sell_put.min_strike') > _finite_number(sp['max_strike'], f'{sym}.sell_put.max_strike'))
-            ):
-                die(f"{sym}.sell_put min_strike > max_strike")
-            if ('min_strike' in sp) and (sp.get('max_strike') is None):
-                warn(f"{sym}.sell_put only sets min_strike; near-bound max_strike is recommended")
-        sc = item.get('sell_call') or {}
-        if sc and not isinstance(sc, dict):
-            die(f"{sym}.sell_call must be an object")
-        _validate_opening_strategy_config(sc, f'{sym}.sell_call')
-        bad_keys = [k for k in SYMBOL_LEVEL_FORBIDDEN_STRATEGY_FIELDS if k in sc]
-        if bad_keys:
-            die(f"{sym}.sell_call has forbidden symbol-level strategy filter keys: {', '.join(bad_keys)}")
-        unsupported_fetch_keys = [k for k in LEGACY_SELL_CALL_FETCH_FIELDS if k in sc]
-        if unsupported_fetch_keys:
-            die(
-                f"{sym}.sell_call has removed legacy fetch planning keys: {', '.join(unsupported_fetch_keys)}; "
-                "use min_strike/max_strike only"
-            )
-        _validate_optional_positive_number(sc, 'min_strike_cost_multiplier', f'{sym}.sell_call')
-        if sc.get('enabled'):
-            _validate_enabled_side_template_strategy(
-                sym=sym,
-                side='sell_call',
-                side_cfg=sc,
-                item=item,
-                templates=templates,
-            )
-            # NOTE:
-            # - sell_call cost basis/shares come from account portfolio_context at runtime.
-            # - portfolio_context may be backed by OpenD or holdings depending on account/runtime settings.
-            # - Therefore, do not require them in config validation.
-            # - If portfolio_context is unavailable for an account, pipeline will skip sell_call for that account.
-            for k in ('min_dte', 'max_dte'):
-                if k not in sc or sc[k] is None:
-                    die(f"{sym}.sell_call enabled but missing {k}")
+def _validate_symbol_sell_call_config(sym: str, item: dict, *, templates: Any) -> None:
+    sc = item.get('sell_call') or {}
+    if sc and not isinstance(sc, dict):
+        die(f"{sym}.sell_call must be an object")
+    _validate_opening_strategy_config(sc, f'{sym}.sell_call')
+    bad_keys = [k for k in SYMBOL_LEVEL_FORBIDDEN_STRATEGY_FIELDS if k in sc]
+    if bad_keys:
+        die(f"{sym}.sell_call has forbidden symbol-level strategy filter keys: {', '.join(bad_keys)}")
+    unsupported_fetch_keys = [k for k in LEGACY_SELL_CALL_FETCH_FIELDS if k in sc]
+    if unsupported_fetch_keys:
+        die(
+            f"{sym}.sell_call has removed legacy fetch planning keys: {', '.join(unsupported_fetch_keys)}; "
+            "use min_strike/max_strike only"
+        )
+    _validate_optional_positive_number(sc, 'min_strike_cost_multiplier', f'{sym}.sell_call')
+    if not sc.get('enabled'):
+        return
+    _validate_enabled_side_template_strategy(
+        sym=sym,
+        side='sell_call',
+        side_cfg=sc,
+        item=item,
+        templates=templates,
+    )
+    # NOTE:
+    # - sell_call cost basis/shares come from account portfolio_context at runtime.
+    # - portfolio_context may be backed by OpenD or holdings depending on account/runtime settings.
+    # - Therefore, do not require them in config validation.
+    # - If portfolio_context is unavailable for an account, pipeline will skip sell_call for that account.
+    for k in ('min_dte', 'max_dte'):
+        if k not in sc or sc[k] is None:
+            die(f"{sym}.sell_call enabled but missing {k}")
 
-            if ('min_strike' in sc) and (sc['min_strike'] is not None) and (_finite_number(sc['min_strike'], f'{sym}.sell_call.min_strike') <= 0):
-                die(f"{sym}.sell_call min_strike must be > 0")
-            if ('max_strike' in sc) and (sc['max_strike'] is not None) and (_finite_number(sc['max_strike'], f'{sym}.sell_call.max_strike') <= 0):
-                die(f"{sym}.sell_call max_strike must be > 0 when set")
-            if (
-                ('min_strike' in sc) and (sc['min_strike'] is not None)
-                and ('max_strike' in sc) and (sc['max_strike'] is not None)
-                and (_finite_number(sc['min_strike'], f'{sym}.sell_call.min_strike') > _finite_number(sc['max_strike'], f'{sym}.sell_call.max_strike'))
-            ):
-                die(f"{sym}.sell_call min_strike > max_strike")
-            if ('max_strike' in sc) and (sc.get('min_strike') is None):
-                warn(f"{sym}.sell_call only sets max_strike; near-bound min_strike is recommended")
+    if ('min_strike' in sc) and (sc['min_strike'] is not None) and (_finite_number(sc['min_strike'], f'{sym}.sell_call.min_strike') <= 0):
+        die(f"{sym}.sell_call min_strike must be > 0")
+    if ('max_strike' in sc) and (sc['max_strike'] is not None) and (_finite_number(sc['max_strike'], f'{sym}.sell_call.max_strike') <= 0):
+        die(f"{sym}.sell_call max_strike must be > 0 when set")
+    if (
+        ('min_strike' in sc) and (sc['min_strike'] is not None)
+        and ('max_strike' in sc) and (sc['max_strike'] is not None)
+        and (_finite_number(sc['min_strike'], f'{sym}.sell_call.min_strike') > _finite_number(sc['max_strike'], f'{sym}.sell_call.max_strike'))
+    ):
+        die(f"{sym}.sell_call min_strike > max_strike")
+    if ('max_strike' in sc) and (sc.get('min_strike') is None):
+        warn(f"{sym}.sell_call only sets max_strike; near-bound min_strike is recommended")
 
-        if 'rebound_combo' in item and item.get('rebound_combo') is not None:
-            die(f"{sym}.rebound_combo has been retired")
+
+def _validate_symbol_entry(index: int, item: Any, *, seen: set[str], templates: Any) -> None:
+    if not isinstance(item, dict):
+        die(f"symbols[{index}] must be an object")
+    sym_label = (
+        item.get('symbol')
+        if isinstance(item.get('symbol'), str) and item.get('symbol')
+        else f"symbols[{index}]"
+    )
+    if 'combo_yield' in item:
+        _reject_retired_combo_yield(f'{sym_label}.combo_yield')
+    _reject_unknown_keys(item, SYMBOL_RUNTIME_FIELDS, f'symbols[{index}]')
+    sym = item.get('symbol')
+    if not sym or not isinstance(sym, str):
+        die(f"symbols[{index}].symbol is required")
+    if sym in seen:
+        die(f"duplicate symbol: {sym}")
+    seen.add(sym)
+    _validate_template_use(item, templates=templates, symbol=sym)
+
+    fetch = item.get('fetch') or {}
+    if fetch and not isinstance(fetch, dict):
+        die(f"{sym}.fetch must be an object")
+    if isinstance(fetch, dict):
+        src_raw = fetch.get('source', 'futu')
+        src = normalize_fetch_source(src_raw)
+        if src != 'opend':
+            die(f"{sym}.fetch.source unsupported: {src_raw}; use futu")
+        if str(src_raw or '').strip().lower() == 'opend':
+            warn(f"{sym}.fetch.source=opend is legacy; prefer futu")
+        _validate_futu_trd_env(
+            fetch.get('trd_env'),
+            f'{sym}.fetch.trd_env',
+        )
+        if fetch.get('limit_expirations') is not None:
+            warn(
+                f"{sym}.fetch.limit_expirations is ignored by strategy required-data "
+                "planning; it remains a generic compatibility-fetch limit only"
+            )
+
+    _validate_symbol_sell_put_config(sym, item, templates=templates)
+    _validate_symbol_sell_call_config(sym, item, templates=templates)
+
+    if 'rebound_combo' in item and item.get('rebound_combo') is not None:
+        die(f"{sym}.rebound_combo has been retired")
+
+
+def validate_config(cfg: dict):
+    _validate_top_level_and_accounts(cfg)
+
+    wheel = cfg.get('wheel')
+    if wheel is not None:
+        _validate_wheel_config(wheel, 'wheel', accounts_from_config(cfg))
+
+    _validate_no_inline_secrets_or_retired_callback_cfg(cfg)
+    _validate_watchdog_config(cfg.get('watchdog'))
+
+    validate_schedule_cfg(cfg.get('schedule'), 'schedule')
+    validate_schedule_cfg(cfg.get('schedule_hk'), 'schedule_hk')
+
+    _validate_portfolio_and_intake(cfg)
+
+    syms = resolve_watchlist_config(cfg)
+    if not syms:
+        die('symbols[] is required and cannot be empty')
+
+    set_watchlist_config(cfg, syms)
+
+    try:
+        cash_snapshot_ttl_sec(cfg)
+        upgrade_keep_venvs(cfg)
+    except ValueError as exc:
+        die(str(exc))
+
+    _validate_runtime_config(cfg)
+    _validate_inbound_config(cfg)
+    _validate_channels_config(cfg)
+    _validate_bot_config(cfg)
+    _validate_notifications_config(cfg)
+    _validate_close_advice_and_alert_policy(cfg)
+    _validate_account_settings_config(cfg)
+    _validate_trade_intake_and_option_positions(cfg)
+    templates = _validate_templates_config(cfg)
+
+    seen: set[str] = set()
+    for i, item in enumerate(cfg['symbols']):
+        _validate_symbol_entry(i, item, seen=seen, templates=templates)

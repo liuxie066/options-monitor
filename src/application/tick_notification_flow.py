@@ -1685,7 +1685,7 @@ def _prepare_daily_brief_notification(
                                 context=render_context,
                             )
                             assert failure_source is not None
-                            prepared = prepare_daily_decision_brief_delivery(
+                            prepare_daily_decision_brief_delivery(
                                 base=request.base,
                                 account=account,
                                 market=market,

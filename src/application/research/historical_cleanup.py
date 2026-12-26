@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections import Counter
+from contextlib import closing
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -11,6 +12,7 @@ import stat
 from typing import Any, Callable, Mapping, Sequence
 
 from src.application.agent_tool_contracts import AgentToolError
+from src.application.payload_helpers import strict_json_object
 from src.application.ledger.api import (
     apply_lifecycle_migration_manifest,
     current_decision_projection_migration_status,
@@ -117,7 +119,7 @@ def build_historical_cleanup_preview(
 
     try:
         live_logical_sha256 = _sqlite_logical_sha256(ledger)
-    except (OSError, sqlite3.Error, TypeError, ValueError) as exc:
+    except (OSError, sqlite3.Error, TypeError, ValueError):
         live_logical_sha256 = None
         blockers.append({"gate": "ledger_snapshot", "reason": "ledger_logical_hash_unavailable"})
     expected_backup_bindings = {
@@ -319,7 +321,7 @@ def _lifecycle_gate(path: str | Path, *, ledger: Path) -> dict[str, Any]:
             raise ValueError("lifecycle inventory case identity is invalid")
         observed_cases.sort()
         uri = f"{ledger.as_uri()}?mode=ro"
-        with sqlite3.connect(uri, uri=True) as conn:
+        with closing(sqlite3.connect(uri, uri=True)) as conn:
             conn.execute("PRAGMA query_only=ON")
             expected_cases = sorted(
                 (str(case_id), str(account or "").strip().lower())
@@ -530,21 +532,10 @@ def _read_regular(value: str | Path, *, limit: int) -> bytes:
 
 
 def _strict_json_object(raw: bytes) -> dict[str, Any]:
-    def reject_constant(value: str) -> None:
-        raise ValueError(f"non-finite JSON number is not allowed: {value}")
-
-    def pairs(items: list[tuple[str, Any]]) -> dict[str, Any]:
-        out: dict[str, Any] = {}
-        for key, value in items:
-            if key in out:
-                raise ValueError(f"duplicate JSON key: {key}")
-            out[key] = value
-        return out
-
-    value = json.loads(raw.decode("utf-8"), object_pairs_hook=pairs, parse_constant=reject_constant)
-    if not isinstance(value, dict):
-        raise ValueError("cleanup preview JSON input must be an object")
-    return value
+    return strict_json_object(
+        raw,
+        not_object_message="cleanup preview JSON input must be an object",
+    )
 
 
 def _file_sha256(path: Path) -> tuple[int, str]:

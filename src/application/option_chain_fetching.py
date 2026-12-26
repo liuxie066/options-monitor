@@ -4,14 +4,31 @@ from dataclasses import dataclass, field
 from datetime import date, datetime, timezone
 import importlib
 from pathlib import Path
-from typing import Any, Callable, Literal
+from typing import TYPE_CHECKING, Any, Callable, Literal
 import json
 import threading
 import time
 
-import pandas as pd
+if TYPE_CHECKING:
+    import pandas as pd
+
+_PANDAS_MOD: Any | None = None
+
+
+def _pd() -> Any:
+    global _PANDAS_MOD
+    if _PANDAS_MOD is None:
+        import pandas as pd
+
+        _PANDAS_MOD = pd
+    return _PANDAS_MOD
 
 from .expiration_normalization import normalize_expiration_ymd
+from src.application.opend_fetch_config import (
+    DEFAULT_OPTION_CHAIN_MAX_CALLS,
+    DEFAULT_OPTION_CHAIN_MAX_WAIT_SEC,
+    DEFAULT_OPTION_CHAIN_WINDOW_SEC,
+)
 from src.application.opend_normalize import normalize_opend_option_type
 from src.infrastructure.io_utils import atomic_write_json
 from src.infrastructure.futu_gateway import FutuGateway, check_fetch_control
@@ -26,9 +43,6 @@ OptionChainSourceOutcome = Literal[
     "not_attempted",
 ]
 
-DEFAULT_OPTION_CHAIN_WINDOW_SEC = 30.0
-DEFAULT_OPTION_CHAIN_MAX_CALLS = 10
-DEFAULT_OPTION_CHAIN_MAX_WAIT_SEC = 90.0
 DEFAULT_STALE_OPTION_CHAIN_CACHE_MAX_AGE_DAYS = 7
 
 _RATE_GATE_CACHE_LOCK = threading.Lock()
@@ -826,6 +840,7 @@ def _fetch_one_chain(
 
 
 def _chain_value_to_frame(value: Any) -> pd.DataFrame | None:
+    pd = _pd()
     if value is None:
         raise TypeError("option chain response is None")
     if isinstance(value, pd.DataFrame):
@@ -862,6 +877,7 @@ def _records_to_frame(rows: list[dict[str, Any]]) -> pd.DataFrame | None:
     try:
         if not rows:
             return None
+        pd = _pd()
         frame = pd.DataFrame([dict(row) for row in rows if isinstance(row, dict)])
         return frame if not frame.empty else None
     except Exception:
@@ -875,7 +891,7 @@ def _concat_frames(frames: list[pd.DataFrame]) -> pd.DataFrame | None:
     try:
         if len(usable) == 1:
             return usable[0]
-        return pd.concat(usable, ignore_index=True)
+        return _pd().concat(usable, ignore_index=True)
     except Exception:
         return None
 

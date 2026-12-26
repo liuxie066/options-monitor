@@ -37,7 +37,6 @@ from domain.domain.performance.models import (
     FeeComponent,
     OptionInstrumentKey,
     ValuationMarkFact,
-    quantize_money,
     select_valuation_mark,
 )
 

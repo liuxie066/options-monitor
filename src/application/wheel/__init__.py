@@ -1,15 +1,6 @@
-from src.application.wheel.config import resolve_wheel_config
-from src.application.wheel.read_model import (
-    build_wheel_read_model,
-    build_wheel_read_model_from_rows,
-)
-from src.application.wheel.scanning import run_wheel_call_scan, run_wheel_put_scan
-from src.application.wheel.capacity import (
-    build_shared_cash_capacity_fact,
-    build_shared_coverage_facts,
-    finalize_wheel_capacity,
-    finalize_wheel_put_capacity,
-)
+from __future__ import annotations
+
+from importlib import import_module
 
 __all__ = [
     "build_wheel_read_model",
@@ -34,35 +25,53 @@ __all__ = [
     "seal_wheel_candidate_snapshot",
     "validate_wheel_candidate_snapshot",
 ]
-from src.application.wheel.candidate_snapshot import (
-    load_wheel_candidate_snapshot,
-    seal_wheel_candidate_snapshot,
-    validate_wheel_candidate_snapshot,
-)
 
-
-_WORKFLOW_EXPORTS = {
-    "cancel_wheel_intent",
-    "cancel_wheel_call_intent",
-    "change_wheel_activation",
-    "create_wheel_intent",
-    "create_wheel_call_intent",
-    "decide_wheel_branch",
-    "end_wheel_lifecycle",
-    "reject_wheel_linkage",
-    "reject_wheel_call_linkage",
+_LAZY_EXPORT_MODULES = {
+    "src.application.wheel.config": ("resolve_wheel_config",),
+    "src.application.wheel.read_model": (
+        "build_wheel_read_model",
+        "build_wheel_read_model_from_rows",
+    ),
+    "src.application.wheel.scanning": (
+        "run_wheel_call_scan",
+        "run_wheel_put_scan",
+    ),
+    "src.application.wheel.capacity": (
+        "build_shared_cash_capacity_fact",
+        "build_shared_coverage_facts",
+        "finalize_wheel_capacity",
+        "finalize_wheel_put_capacity",
+    ),
+    "src.application.wheel.candidate_snapshot": (
+        "load_wheel_candidate_snapshot",
+        "seal_wheel_candidate_snapshot",
+        "validate_wheel_candidate_snapshot",
+    ),
+    "src.application.wheel.workflows": (
+        "cancel_wheel_intent",
+        "cancel_wheel_call_intent",
+        "change_wheel_activation",
+        "create_wheel_intent",
+        "create_wheel_call_intent",
+        "decide_wheel_branch",
+        "end_wheel_lifecycle",
+        "reject_wheel_linkage",
+        "reject_wheel_call_linkage",
+    ),
+}
+_LAZY_EXPORTS = {
+    name: module for module, names in _LAZY_EXPORT_MODULES.items() for name in names
 }
 
 
 def __getattr__(name: str):
-    if name not in _WORKFLOW_EXPORTS:
+    module = _LAZY_EXPORTS.get(name)
+    if module is None:
         raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
-    from src.application.wheel import workflows
-
-    value = getattr(workflows, name)
+    value = getattr(import_module(module), name)
     globals()[name] = value
     return value
 
 
 def __dir__() -> list[str]:
-    return sorted(set(globals()).union(_WORKFLOW_EXPORTS))
+    return sorted(set(globals()).union(_LAZY_EXPORTS))

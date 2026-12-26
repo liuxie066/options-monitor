@@ -2359,13 +2359,9 @@ def _requirement_refs(path: Path, text: str) -> list[Path]:
                 refs.append((path.parent / tokens[i + 1]).resolve())
                 i += 2
                 continue
-            if token.startswith("-r") and len(token) > 2:
+            if (token.startswith("-r") or token.startswith("-c")) and len(token) > 2:
                 refs.append((path.parent / token[2:]).resolve())
-            elif token.startswith("-c") and len(token) > 2:
-                refs.append((path.parent / token[2:]).resolve())
-            elif token.startswith("--requirement="):
-                refs.append((path.parent / token.split("=", 1)[1]).resolve())
-            elif token.startswith("--constraint="):
+            elif token.startswith(("--requirement=", "--constraint=")):
                 refs.append((path.parent / token.split("=", 1)[1]).resolve())
             i += 1
     return refs

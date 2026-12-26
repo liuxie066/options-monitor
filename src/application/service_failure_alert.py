@@ -126,7 +126,6 @@ def check_trade_intake_heartbeat(
             except (OSError, ValueError):
                 status = {}
             status = status if isinstance(status, dict) else {}
-            account = str(source.get("account") or "").strip().lower()
             results.append(check_source(base=base, config=config, unit=unit, market=market, source=source,
                                         status=status, active=active, now=checked_at,
                                         service_started_at=service_started_at, status_missing=missing))

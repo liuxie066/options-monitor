@@ -749,7 +749,7 @@ def _supervise_observed(process, request, limits, target, staging, result_path):
             stop_group(process, limits["grace_seconds"])
             raise
         groups = set()
-        for (pid, started), row in tracked.items():
+        for pid, started in tracked:
             if pid in rows and rows[pid]["started"] == started:
                 group = rows[pid]["group"]
                 if group != process.pid:

@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter, defaultdict
-from contextlib import ExitStack, contextmanager, redirect_stdout, redirect_stderr
+from contextlib import ExitStack, closing, contextmanager, redirect_stdout, redirect_stderr
 from dataclasses import asdict
 from datetime import datetime, timezone
 import functools
@@ -65,7 +65,7 @@ def digest(value):
 
 def trade_event_facts(base):
     path = base / "output_shared/state/option_positions.sqlite3"
-    with sqlite3.connect(path.as_uri() + "?mode=ro", uri=True) as connection:
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as connection:
         rows = connection.execute("SELECT * FROM trade_events ORDER BY event_id").fetchall()
     return {"count": len(rows), "sha256": digest(rows)}
 

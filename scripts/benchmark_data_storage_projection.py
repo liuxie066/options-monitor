@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import argparse
 import cProfile
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import hashlib
@@ -1111,7 +1111,7 @@ def _phase_3a_lot_fingerprint(db_path: Path) -> dict[str, Any]:
     digest = hashlib.sha256()
     rows = 0
     payload_bytes = 0
-    with sqlite3.connect(db_path) as conn:
+    with closing(sqlite3.connect(db_path)) as conn:
         cursor = conn.execute(
             "SELECT lot_id,fields_json FROM position_lots ORDER BY lot_id"
         )
@@ -1423,7 +1423,7 @@ def _phase_3a_fingerprint_only(
             "fingerprint": str(result.fingerprint),
         },
     )
-    with sqlite3.connect(base["db_path"]) as conn:
+    with closing(sqlite3.connect(base["db_path"])) as conn:
         row = conn.execute(
             "SELECT count(*),coalesce(sum(length(fields_json)),0) "
             "FROM position_lots WHERE account='bench00'"

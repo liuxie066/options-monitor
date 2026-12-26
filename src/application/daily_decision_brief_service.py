@@ -20,7 +20,6 @@ from domain.domain.daily_decision_brief import (
 )
 from domain.domain.decision_state_fingerprint import canonical_sha256
 from domain.domain.close_advice import (
-    safe_int,
     select_close_advice_notification_rows,
 )
 from domain.domain.position_risk_alerts import (
@@ -1982,7 +1981,7 @@ def _attach_non_earnings_alternatives(candidates: list[dict[str, Any]]) -> None:
         sym = _text(item.get("symbol")).upper()
         if sym:
             by_symbol.setdefault(sym, []).append(item)
-    for _sym, sym_items in by_symbol.items():
+    for sym_items in by_symbol.values():
         if not sym_items:
             continue
         top1 = sym_items[0]

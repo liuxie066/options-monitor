@@ -5,7 +5,6 @@ from datetime import date
 from typing import Any
 
 from domain.domain.strategy_vocab import (
-    STRATEGY_CLOSE_ADVICE,
     STRATEGY_COVERED_CALL,
     STRATEGY_SELL_PUT,
     strategy_key_help,

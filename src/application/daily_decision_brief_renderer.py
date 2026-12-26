@@ -1149,14 +1149,6 @@ def _render_user_view(
     return _bounded_markdown(lines)
 
 
-def _render_user_view_card(
-    view: Mapping[str, Any],
-    *,
-    projection: str,
-) -> str:
-    return "\n\n".join(_render_user_view_blocks(view, projection=projection))
-
-
 def _render_user_view_blocks(
     view: Mapping[str, Any],
     *,
@@ -3427,119 +3419,6 @@ def _capacity_contracts(candidate: Mapping[str, Any]) -> int | None:
         return None
     value = _number(capacity.get("contracts_available"))
     return max(0, int(value)) if value is not None else None
-
-
-def _changed_candidate_keys(diff: Mapping[str, Any]) -> set[tuple[str, ...]]:
-    out: set[tuple[str, ...]] = set()
-    for change in diff.get("changes") or []:
-        if not isinstance(change, Mapping):
-            continue
-        action = change.get("action") if isinstance(change.get("action"), Mapping) else {}
-        if _lower(action.get("action_type")) != "open_candidate":
-            continue
-        out.update(_candidate_action_keys(action))
-    return out
-
-
-def _candidate_action_keys(action: Mapping[str, Any]) -> set[tuple[str, ...]]:
-    family = _lower(action.get("strategy_family"))
-    option_type = _lower(action.get("option_type"))
-    return _contract_identity_keys(
-        family=family,
-        symbol=action.get("symbol"),
-        expiration=action.get("expiration"),
-        strike=action.get("strike"),
-        option_type=option_type,
-        contract_symbol=action.get("contract_symbol"),
-    )
-
-
-def _candidate_row_keys(family: str, row: Mapping[str, Any]) -> set[tuple[str, ...]]:
-    return _contract_identity_keys(
-        family=family,
-        symbol=row.get("symbol"),
-        expiration=row.get("expiration"),
-        strike=row.get("strike"),
-        option_type=row.get("option_type"),
-        contract_symbol=row.get("contract_symbol"),
-    )
-
-
-def _changed_position_keys(diff: Mapping[str, Any]) -> set[tuple[str, ...]]:
-    out: set[tuple[str, ...]] = set()
-    for change in diff.get("changes") or []:
-        if not isinstance(change, Mapping):
-            continue
-        action = change.get("action") if isinstance(change.get("action"), Mapping) else {}
-        if _lower(action.get("action_type")) != "close_position":
-            continue
-        out.update(_position_action_keys(action))
-    return out
-
-
-def _position_action_keys(action: Mapping[str, Any]) -> set[tuple[str, ...]]:
-    lot_id = str(action.get("position_lot_id") or "").strip()
-    if lot_id:
-        return {("lot", lot_id)}
-    return _contract_identity_keys(
-        family=_lower(action.get("strategy_family")),
-        symbol=action.get("symbol"),
-        expiration=action.get("expiration"),
-        strike=action.get("strike"),
-        option_type=action.get("option_type"),
-        contract_symbol=action.get("contract_symbol"),
-    )
-
-
-def _position_row_keys(row: Mapping[str, Any]) -> set[tuple[str, ...]]:
-    keys = _contract_identity_keys(
-        family=_lower(row.get("strategy_family")),
-        symbol=row.get("symbol"),
-        expiration=row.get("expiration"),
-        strike=row.get("strike"),
-        option_type=row.get("option_type"),
-        contract_symbol=row.get("contract_symbol"),
-    )
-    lot_id = str(row.get("position_lot_id") or "").strip()
-    if lot_id:
-        keys.add(("lot", lot_id))
-    return keys
-
-
-def _contract_identity_keys(
-    *,
-    family: str,
-    symbol: Any,
-    expiration: Any,
-    strike: Any,
-    option_type: Any,
-    contract_symbol: Any,
-) -> set[tuple[str, ...]]:
-    keys: set[tuple[str, ...]] = set()
-    normalized_symbol = _upper(symbol)
-    normalized_expiration = str(expiration or "").strip()[:10]
-    normalized_strike = _canonical_decimal_text(strike)
-    normalized_option = _lower(option_type)
-    if family and normalized_symbol and normalized_expiration and normalized_strike and normalized_option:
-        keys.add(
-            (
-                "structured",
-                family,
-                normalized_symbol,
-                normalized_expiration,
-                normalized_strike,
-                normalized_option,
-            )
-        )
-    normalized_contract = _upper(contract_symbol)
-    if family and normalized_contract:
-        keys.add(("contract", family, normalized_contract))
-    return keys
-
-
-def _canonical_decimal_text(value: Any) -> str:
-    number = _decimal(value)
-    return _decimal_text(number) if number is not None else ""
 
 
 def _candidate_change_group(change_type: str, *, candidate_action: bool) -> str | None:

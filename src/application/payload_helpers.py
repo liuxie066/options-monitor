@@ -207,6 +207,38 @@ def readable_json_bytes(payload: Mapping[str, Any]) -> bytes:
     ).encode("utf-8")
 
 
+def strict_json_object(
+    raw: bytes,
+    *,
+    invalid_utf8_message: str | None = None,
+    not_object_message: str = "JSON input must be an object",
+) -> dict[str, Any]:
+    def reject_constant(value: str) -> None:
+        raise ValueError(f"non-finite JSON number is not allowed: {value}")
+
+    def pairs(items: list[tuple[str, Any]]) -> dict[str, Any]:
+        out: dict[str, Any] = {}
+        for key, value in items:
+            if key in out:
+                raise ValueError(f"duplicate JSON key: {key}")
+            out[key] = value
+        return out
+
+    try:
+        value = json.loads(
+            raw.decode("utf-8"),
+            object_pairs_hook=pairs,
+            parse_constant=reject_constant,
+        )
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        if invalid_utf8_message is not None:
+            raise ValueError(invalid_utf8_message) from exc
+        raise
+    if not isinstance(value, dict):
+        raise ValueError(not_object_message)
+    return value
+
+
 __all__ = [
     "as_dict",
     "as_float_or_none",
@@ -225,6 +257,7 @@ __all__ = [
     "positive_integer",
     "readable_json_bytes",
     "required_text",
+    "strict_json_object",
     "text",
     "text_sha256",
 ]

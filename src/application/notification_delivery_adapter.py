@@ -81,6 +81,62 @@ def normalize_notification_delivery_result(
         )
 
 
+def delivery_exception_result(exc: Exception) -> dict[str, Any]:
+    """Build the normalized delivery result dict for a send timeout or exception."""
+    import subprocess
+
+    if isinstance(exc, subprocess.TimeoutExpired):
+        return {
+            "ok": False,
+            "command_ok": False,
+            "delivery_confirmed": False,
+            "returncode": 124,
+            "message": f"TimeoutExpired: {exc}",
+            "error_code": "SEND_TIMEOUT",
+        }
+    return {
+        "ok": False,
+        "command_ok": False,
+        "delivery_confirmed": False,
+        "returncode": 1,
+        "message": f"{type(exc).__name__}: {exc}",
+        "error_code": "SEND_EXCEPTION",
+    }
+
+
+def delivery_outcome_fields(
+    normalized: dict[str, Any],
+    *,
+    reason: Any,
+    provider: Any,
+    channel: Any,
+    message_len: int,
+) -> dict[str, Any]:
+    """Project common delivery receipt fields from a normalized adapter result."""
+    raw_message_id = str(normalized.get("message_id") or "").strip() or None
+    raw_send_message = str(normalized.get("message") or "").strip() or None
+    command_ok = bool(normalized.get("command_ok") or normalized.get("ok"))
+    delivery_confirmed = bool(
+        normalized.get("delivery_confirmed") or (normalized.get("ok") and raw_message_id)
+    )
+    status = "sent" if delivery_confirmed else ("unconfirmed" if command_ok else "failed")
+    return {
+        "enabled": True,
+        "status": status,
+        "reason": reason,
+        "provider": provider,
+        "channel": channel,
+        "target_set": True,
+        "delivery_confirmed": delivery_confirmed,
+        "message_id": raw_message_id,
+        "command_ok": command_ok,
+        "returncode": int(normalized.get("returncode") or (0 if command_ok else 1)),
+        "error_code": normalized.get("error_code"),
+        "message_len": message_len,
+        "send_message": raw_send_message,
+    }
+
+
 def build_notification_channel_registry() -> ChannelRegistry:
     return ChannelRegistry(
         (

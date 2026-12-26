@@ -236,6 +236,13 @@ def http_json(
     """
 
     check_fetch_control(deadline, cancelled)
+    scheme = urlsplit(str(url or "")).scheme.lower()
+    if scheme not in {"http", "https"}:
+        raise FeishuPermanentError(
+            f"unsupported url scheme: {scheme or '<empty>'}",
+            code=None,
+            response={"http_status": None, "body": "", "url": url},
+        )
     req_headers = {"Content-Type": "application/json"}
     if headers:
         req_headers.update(headers)
@@ -294,6 +301,11 @@ def http_json(
                 body_text = _decode_body(e.read())
             except Exception:
                 body_text = ""
+            finally:
+                try:
+                    e.close()
+                except Exception:
+                    pass
             parsed = _try_parse_json(body_text)
             err = _classify_error(http_status=getattr(e, "code", None), body_text=body_text, parsed=parsed, url=url)
             last_err = err

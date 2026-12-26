@@ -140,12 +140,16 @@ def _symlink_references(paths: list[Path], roots: tuple[Path, ...]) -> dict[Path
 
 
 def preview_incident_cleanup(*, runtime_root: Path, tmp_root: Path = Path("/tmp"),
-                             apps_root: Path = Path.home() / "apps",
+                             apps_root: Path | None = None,
                              unit_root: Path = Path("/etc/systemd/system"),
-                             opend_log_root: Path = Path.home() / ".com.futunn.FutuOpenD" / "Log",
+                             opend_log_root: Path | None = None,
                              proc_root: Path = Path("/proc"),
                              now: datetime | None = None) -> dict[str, Any]:
     """No deletion path exists. Unknown reference checks always protect a candidate."""
+    if apps_root is None:
+        apps_root = Path.home() / "apps"
+    if opend_log_root is None:
+        opend_log_root = Path.home() / ".com.futunn.FutuOpenD" / "Log"
     runtime = Path(runtime_root).absolute()
     state = runtime / "output_shared" / "state"
     candidates: list[tuple[str, Path]] = [("repair_snapshot", state / name) for name in SNAPSHOTS]

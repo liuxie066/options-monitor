@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from contextlib import closing
 import importlib
 import sqlite3
 from pathlib import Path
@@ -1180,7 +1181,9 @@ def _audit_db_path(payload: dict[str, Any], *, environ: dict[str, str]) -> Path:
 
 def _read_recent_feishu_audit(path: Path, *, limit: int) -> dict[str, Any]:
     try:
-        with sqlite3.connect(f"file:{path}?mode=ro", uri=True) as conn:
+        uri = f"{Path(path).absolute().as_uri()}?mode=ro"
+        with closing(sqlite3.connect(uri, uri=True)) as conn:
+            conn.execute("PRAGMA query_only=ON")
             conn.row_factory = sqlite3.Row
             table = conn.execute(
                 "SELECT name FROM sqlite_master WHERE type='table' AND name='inbound_command_audit'"
@@ -1210,7 +1213,9 @@ def _read_recent_feishu_audit(path: Path, *, limit: int) -> dict[str, Any]:
 
 def _read_pending_store_status(path: Path) -> dict[str, Any]:
     try:
-        with sqlite3.connect(f"file:{path}?mode=ro", uri=True) as conn:
+        uri = f"{Path(path).absolute().as_uri()}?mode=ro"
+        with closing(sqlite3.connect(uri, uri=True)) as conn:
+            conn.execute("PRAGMA query_only=ON")
             table = conn.execute(
                 "SELECT name FROM sqlite_master WHERE type='table' AND name='inbound_pending_operations'"
             ).fetchone()

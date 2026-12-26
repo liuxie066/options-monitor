@@ -1003,9 +1003,7 @@ def _coordinate_listener_sources(
     def _record_result(source_code: int) -> None:
         nonlocal completed, exit_code
         completed += 1
-        if source_code == TRADE_INTAKE_AUTH_REQUIRED_EXIT_CODE:
-            exit_code = source_code
-        elif source_code != 0 and exit_code == 0:
+        if source_code == TRADE_INTAKE_AUTH_REQUIRED_EXIT_CODE or (source_code != 0 and exit_code == 0):
             exit_code = source_code
 
     try:

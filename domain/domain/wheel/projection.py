@@ -2259,9 +2259,7 @@ def project_wheel_branches(
             multiplier_evidence_hash = canonical_sha256(
                 assignment_multiplier_evidence
             )
-        if not multiplier_source or not multiplier_evidence_hash:
-            reasons.add("multiplier_unproven")
-        elif multiplier_source == "unproven":
+        if not multiplier_source or not multiplier_evidence_hash or multiplier_source == "unproven":
             reasons.add("multiplier_unproven")
         elif multiplier_source == "conflict":
             reasons.add("multiplier_conflict")

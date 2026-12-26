@@ -3557,7 +3557,6 @@ def query_daily_brief_receipts(*, base: Path, account: str, market: str, query: 
     fanout_rows, fanout_plan = _query_daily_brief_fanout_receipts(base=base, account=account, market=market, query=query)
     if fanout_plan or (query.get("run_id") and fanout_rows):
         return fanout_rows
-    path = _delivery_path(Path(base).resolve(), _normalize_account(account), _normalize_market(market))
     result = read_daily_decision_brief_delivery_state(base=base, account=account, market=market, bounded=True)
     if not result.get("available"):
         if result.get("reason") == "not_found" and fanout_rows:

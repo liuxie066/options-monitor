@@ -114,7 +114,11 @@ def load_manifest(root: Path, *, expected_tag: str | None = None,
 
 
 def _read_json(url: str) -> dict:
+    if not str(url or "").startswith("https://"):
+        raise RuntimeBundleError("HTTPS URL is required")
     with urlopen(Request(url, headers={"Accept": "application/vnd.github+json", "User-Agent": "options-monitor"}), timeout=30) as response:
+        if not response.geturl().startswith("https://"):
+            raise RuntimeBundleError("release metadata redirected outside HTTPS")
         raw = response.read(8 * 1024 * 1024 + 1)
     if len(raw) > 8 * 1024 * 1024:
         raise RuntimeBundleError("release metadata too large")
@@ -179,6 +183,8 @@ def download_bundle(release: dict, destination: Path, *, platform_name: str | No
     else:
         sidecar = asset(name + ".sha256")
         with urlopen(sidecar["browser_download_url"], timeout=30) as response:
+            if not response.geturl().startswith("https://"):
+                raise RuntimeBundleError("checksum redirected outside HTTPS")
             checksum = response.read(1024).decode("ascii").strip().split()
         if len(checksum) != 2 or checksum[1].lstrip("*") != name or not SHA_RE.fullmatch(checksum[0]):
             raise RuntimeBundleError("invalid runtime asset checksum")

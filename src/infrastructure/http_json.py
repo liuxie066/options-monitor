@@ -25,6 +25,7 @@ from __future__ import annotations
 import json
 import socket
 import urllib.error
+import urllib.parse
 import urllib.request
 from typing import Any, Callable
 
@@ -39,6 +40,13 @@ def post_json(
     error_label: str,
     invalid_response_message: str,
 ) -> dict[str, Any]:
+    scheme = urllib.parse.urlsplit(str(url or "")).scheme.lower()
+    if scheme not in {"http", "https"}:
+        raise error_cls(
+            f"{error_label} unsupported URL scheme: {scheme or '<empty>'}",
+            http_status=None,
+            response={"error_type": "ValueError", "error": f"unsupported URL scheme: {scheme or '<empty>'}"},
+        )
     data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
     req = urllib.request.Request(
         url,
@@ -63,6 +71,11 @@ def post_json(
             body_text = _decode_body(exc.read())
         except Exception:
             body_text = ""
+        finally:
+            try:
+                exc.close()
+            except Exception:
+                pass
         parsed = _try_parse_json(body_text)
         response = parsed if isinstance(parsed, dict) else {"body": body_text}
         message = _error_message(response) or f"{error_label} HTTP error {getattr(exc, 'code', None)}"

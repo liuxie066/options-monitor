@@ -205,22 +205,6 @@ def load_projection_verify_state(*, base: Path) -> dict[str, Any]:
     }
 
 
-def _repo_events(repo: Any) -> list[dict[str, Any]]:
-    list_trade_events = getattr(repo, "list_trade_events", None)
-    if not callable(list_trade_events):
-        raise TypeError("option_positions repo does not expose list_trade_events")
-    rows = list_trade_events()
-    return rows if isinstance(rows, list) else []
-
-
-def _repo_lots(repo: Any) -> list[dict[str, Any]]:
-    list_position_lots = getattr(repo, "list_position_lots", None)
-    if not callable(list_position_lots):
-        raise TypeError("option_positions repo does not expose list_position_lots")
-    rows = list_position_lots()
-    return _canonical_lots(rows if isinstance(rows, list) else [])
-
-
 def _latest_event_info(events: list[dict[str, Any]]) -> dict[str, Any]:
     if not events:
         return {"last_event_id": None, "last_event_time_ms": None}
