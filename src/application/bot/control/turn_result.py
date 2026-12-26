@@ -3,7 +3,10 @@ from __future__ import annotations
 from typing import Any
 
 from src.application.bot.control.contracts import BotTurnResult
-from src.application.payload_helpers import optional_text as _text
+from src.application.operation_timeline import (
+    bot_events_from_response_data,
+    bot_trace_from_response_data,
+)
 
 
 def with_bot_turn_result(response: dict[str, Any], *, route: str) -> dict[str, Any]:
@@ -53,48 +56,6 @@ def bot_turn_result_from_response(
     )
 
 
-def bot_trace_from_response_data(data: dict[str, Any]) -> dict[str, Any]:
-    result_data = _control_result_data(data)
-    bot = result_data.get("bot") if isinstance(result_data.get("bot"), dict) else {}
-    if not bot:
-        return {}
-    decision_trace = bot.get("decision_trace") if isinstance(bot.get("decision_trace"), dict) else {}
-    trace = {
-        "status": _text(bot.get("status")),
-        "scene": _text(decision_trace.get("selected_scene")),
-        "run_id": _text(bot.get("run_id")),
-        "contract_id": _text(bot.get("contract_id")),
-        "channel_gate": _text(decision_trace.get("channel_gate")),
-    }
-    return {key: value for key, value in trace.items() if value}
-
-
-def bot_events_from_response_data(data: dict[str, Any]) -> dict[str, Any]:
-    result_data = _control_result_data(data)
-    summary = result_data.get("bot_events") if isinstance(result_data.get("bot_events"), dict) else {}
-    if not summary:
-        return {}
-    event_count = _int(summary.get("event_count"))
-    timeline = summary.get("timeline") if isinstance(summary.get("timeline"), list) else []
-    out = {
-        "event_count": event_count,
-        "event_types": _text_list(summary.get("event_types")),
-        "final_status": _text(summary.get("final_status")),
-        "observation_refs": _text_list(summary.get("observation_refs")),
-        "tool_names": _text_list(summary.get("tool_names")),
-        "failure_reasons": _text_list(summary.get("failure_reasons")),
-        "timeline_count": len(timeline),
-    }
-    return {key: value for key, value in out.items() if value not in (None, "", [], 0)}
-
-
-def _control_result_data(data: dict[str, Any]) -> dict[str, Any]:
-    control = data.get("control") if isinstance(data.get("control"), dict) else {}
-    result = control.get("result") if isinstance(control.get("result"), dict) else {}
-    result_data = result.get("data") if isinstance(result.get("data"), dict) else {}
-    return dict(result_data)
-
-
 def _turn_render_route(*, response: dict[str, Any], route: str, data: dict[str, Any]) -> str:
     if not bool(response.get("ok", False)):
         return "error"
@@ -112,21 +73,3 @@ def _turn_identifier(data: dict[str, Any], *keys: str) -> str | None:
         if value:
             return value
     return None
-
-
-def _text_list(value: Any) -> list[str]:
-    if not isinstance(value, list):
-        return []
-    out: list[str] = []
-    for item in value:
-        text = _text(item)
-        if text and text not in out:
-            out.append(text)
-    return out
-
-
-def _int(value: Any) -> int:
-    try:
-        return int(value)
-    except (TypeError, ValueError):
-        return 0

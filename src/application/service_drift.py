@@ -10,6 +10,9 @@ from pathlib import Path
 from typing import Any, Callable
 
 from src.application.service_deploy import (
+    GROUP_QUERY_REVIEW,
+    has_group_query_deployment,
+    is_group_query_unit,
     _systemd_properties,
     DEFAULT_FEISHU_AGENT_CREDENTIAL_ENV_FILE,
     DEFAULT_FEISHU_AGENT_CREDENTIAL_HELPER,
@@ -31,17 +34,6 @@ from src.application.service_deploy import (
 )
 from src.application.secret_store import credential_spec
 from domain.storage.json_io import atomic_write_private_json
-
-
-def _group_query_bot_instance_ids(profile: dict[str, Any]) -> list[str]:
-    raw = profile.get("group_query_bot_instances")
-    if not isinstance(raw, list):
-        return []
-    return [
-        str(item.get("instance_id")).strip()
-        for item in raw
-        if isinstance(item, dict) and str(item.get("instance_id") or "").strip()
-    ]
 
 
 SYSTEMD_REQUIRED_MAINTENANCE_UNITS = (
@@ -255,6 +247,11 @@ def migrate_service_credentials(
     initial["run_cmd"] = command_runner
     initial["run_cmd_injected"] = run_cmd is not None
     original_profile = copy.deepcopy(initial["profile"])
+    if any(has_group_query_deployment(initial.get(key) or {}) for key in ("profile", "profile_on_disk")):
+        return _credential_migration_result(
+            initial, delivery=delivery, confirm=confirm, ok=False, supported=False,
+            status=GROUP_QUERY_REVIEW, reason=GROUP_QUERY_REVIEW,
+        )
     provider = str(initial.get("provider") or "").strip().lower()
     if provider != "systemd":
         return _credential_migration_result(
@@ -1154,7 +1151,7 @@ def _effective_profile_with_legacy_feishu_credential(
         for path in dropin_root.glob(
             f"options-monitor-*.service.d/{FEISHU_AGENT_CREDENTIAL_DROPIN}"
         )
-        if path.is_file()
+        if path.is_file() and not is_group_query_unit(path.parent.name)
     ) if dropin_root.exists() else []
     inferred_from_legacy = unit_path.is_file() and bool(legacy_dropins)
     if not inferred_from_profile and not inferred_from_legacy:
@@ -1228,6 +1225,12 @@ def _build_drift(ctx: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(persisted_profile, dict):
         persisted_profile = profile
     provider = str(ctx["provider"] or "").strip().lower()
+    if has_group_query_deployment(profile) or has_group_query_deployment(persisted_profile):
+        return {
+            "checked": True, "supported": False, "reason": GROUP_QUERY_REVIEW,
+            "provider": provider, "profile_path": str(ctx["profile_path"]),
+            "summary": {"ok": False, "status": GROUP_QUERY_REVIEW, "error_count": 1, "warning_count": 0},
+        }
     if provider not in {"systemd", "launchd"}:
         return {
             "checked": False,
@@ -1353,7 +1356,6 @@ def _build_drift(ctx: dict[str, Any]) -> dict[str, Any]:
     extra_managed_units = (
         sorted(set(extra_installed_units) & managed_systemd_unit_names(
             accounts=accounts if isinstance(accounts, list) else [],
-            group_query_bot_instance_ids=_group_query_bot_instance_ids(profile),
         ))
         if provider == "systemd" else extra_installed_units
     )
@@ -1564,7 +1566,7 @@ def _installed_managed_files(
             SECRET_BACKEND_COMPAT_DROPIN,
         ):
             for path in root.glob(f"options-monitor-*.service.d/{dropin_name}"):
-                if not path.is_file():
+                if is_group_query_unit(path.parent.name) or not path.is_file():
                     continue
                 relative = path.relative_to(root)
                 installed.add(str(Path("/etc/systemd/system") / relative))
@@ -1583,7 +1585,7 @@ def _installed_units(*, provider: str, expected_files: dict[str, dict[str, Any]]
         root = Path(ctx["systemd_unit_root"])
         names = {
             path.name for path in root.glob("options-monitor*")
-            if path.suffix in {".service", ".timer"} and path.is_file()
+            if path.suffix in {".service", ".timer"} and path.is_file() and not is_group_query_unit(path.name)
         } if root.exists() else set()
         for name, item in expected_files.items():
             if _install_path(item, provider=provider, ctx=ctx).exists():

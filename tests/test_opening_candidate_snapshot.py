@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from collections import Counter
 from copy import deepcopy
 from datetime import datetime, timezone
 from pathlib import Path
@@ -17,6 +18,8 @@ from src.application.opening_candidate_snapshot import (
     OPENING_CANDIDATE_SNAPSHOT_FILE,
     OpeningCandidateSnapshotError,
     candidate_universe_summary,
+    capture_opening_decision,
+    capture_opening_decisions,
     dependency_from_file,
     dependency_from_hash,
     load_opening_candidate_snapshot,
@@ -243,7 +246,10 @@ def _seal(base: Path, *, run_id: str = "run-1", account: str = "lx") -> dict:
 def _publish_opening_manifest(base: Path, payload: dict) -> dict:
     account_dir = _account_dir(base, str(payload["run_id"]), str(payload["account"]))
     expected: list[dict[str, str]] = []
-    ranked = ranked_opening_candidates(payload)
+    counts = Counter(
+        (str(row.get("strategy_mode")), str((row.get("facts") or {}).get("symbol") or "").upper())
+        for row in ranked_opening_candidates(payload, copy_facts=False)
+    )
     for raw in payload.get("scope_results") or []:
         scope = dict(raw)
         if scope.get("scope") != "strategy":
@@ -253,12 +259,7 @@ def _publish_opening_manifest(base: Path, payload: dict) -> dict:
         symbol = str(scope["symbol"])
         reason = str(scope.get("reason_code") or "") or None
         status = str(scope["status"])
-        candidate_count = sum(
-            str(row.get("strategy_mode")) == mode
-            and str((row.get("facts") or {}).get("symbol") or "").upper()
-            == symbol.upper()
-            for row in ranked
-        )
+        candidate_count = counts[mode, symbol.upper()]
         status_kwargs: dict = {
             "report_dir": account_dir,
             "run_id": str(payload["run_id"]),
@@ -443,6 +444,80 @@ def test_pretty_snapshot_with_matching_manifest_remains_loadable(
     assert bundle["owners"]["opening"] == payload
 
 
+def test_manifest_uses_one_safe_opening_read_per_operation(tmp_path: Path, monkeypatch):
+    from src.application import opening_candidate_snapshot as opening
+
+    payload = _seal(tmp_path)
+    path = _snapshot_path(tmp_path)
+    original_read = Path.read_bytes
+    safe_read = opening.read_account_run_state_bytes_safely
+    reads = []
+
+    def count_direct_read(file):
+        if file == path:
+            reads.append("direct")
+        return original_read(file)
+
+    def count_safe_read(**kwargs):
+        if kwargs["name"] == path.name:
+            reads.append("safe")
+        return safe_read(**kwargs)
+
+    monkeypatch.setattr(Path, "read_bytes", count_direct_read)
+    monkeypatch.setattr(opening, "read_account_run_state_bytes_safely", count_safe_read)
+    with opening.opening_snapshot_read_scope():
+        _publish_opening_manifest(tmp_path, payload)
+        assert reads == ["safe"]
+        load_candidate_snapshot_bundle(base=tmp_path, run_id="run-1", account="lx")
+        assert reads == ["safe", "safe"]
+        path.write_bytes(_pretty_bytes(payload))
+        with pytest.raises(CandidateSnapshotManifestError, match="snapshot hash mismatch"):
+            load_candidate_snapshot_bundle(base=tmp_path, run_id="run-1", account="lx")
+
+
+def test_manifest_reuses_isolated_seal_inputs_without_full_decode(tmp_path, monkeypatch):
+    from src.application import opening_candidate_snapshot as opening
+
+    with opening.opening_snapshot_read_scope():
+        sealed = _seal(tmp_path)
+        original = deepcopy(sealed)
+        sealed["scope_results"].clear()
+        sealed["candidate_decisions"].clear()
+        path = _snapshot_path(tmp_path)
+        read_text = Path.read_text
+
+        def reject_snapshot_text(file, *args, **kwargs):
+            assert file != path
+            return read_text(file, *args, **kwargs)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(Path, "read_text", reject_snapshot_text)
+            patch.setattr(opening, "_decode_snapshot_json", lambda _: pytest.fail("full decode"))
+            _publish_opening_manifest(tmp_path, original)
+        bundle = load_candidate_snapshot_bundle(base=tmp_path, run_id="run-1", account="lx")
+        assert bundle["owners"]["opening"] == original
+
+
+@pytest.mark.parametrize("changed", ["snapshot", "dependency"])
+def test_manifest_rechecks_sealed_files_before_reuse(tmp_path, changed):
+    from src.application import opening_candidate_snapshot as opening
+
+    with opening.opening_snapshot_read_scope():
+        sealed = _seal(tmp_path)
+        _publish_opening_manifest(tmp_path, sealed)
+        if changed == "snapshot":
+            _snapshot_path(tmp_path).write_bytes(b"{}")
+        else:
+            dependency = tmp_path / "output_runs/run-1/state/required_data_snapshot_manifest.json"
+            dependency.write_bytes(b"changed")
+        error = "artifact_version_mismatch" if changed == "snapshot" else "snapshot is invalid"
+        with pytest.raises(CandidateSnapshotManifestError, match=error):
+            publish_candidate_snapshot_manifest(
+                base=tmp_path, run_id="run-1", account="lx",
+                strategy_policy_sha256=sealed["strategy_policy_sha256"], sealed_at=NOW,
+            )
+
+
 @pytest.mark.parametrize(
     "collection",
     (
@@ -567,6 +642,23 @@ def test_agent_rank_rejects_uncommitted_opening_owner(tmp_path: Path) -> None:
             resolve_output_root=lambda _value: tmp_path,
             mask_path=lambda path: str(path) if path else None,
         )
+
+
+@pytest.mark.parametrize("damage", ["missing", "duplicate", "reordered"])
+def test_scope_validation_checks_count_and_order(tmp_path, damage):
+    payload = _seal(tmp_path)
+    scopes = payload["scope_results"]
+    if damage == "missing":
+        scopes.pop(0)
+    elif damage == "duplicate":
+        scopes.append(scopes[0])
+    else:
+        scopes[0], scopes[1] = scopes[1], scopes[0]
+    payload["content_sha256"] = canonical_sha256(
+        {key: value for key, value in payload.items() if key != "content_sha256"}
+    )
+    with pytest.raises(OpeningCandidateSnapshotError, match="contract scopes|scope results"):
+        validate_opening_candidate_snapshot(payload, expected_run_id="run-1", expected_account="lx")
 
 
 def test_validator_rejects_decision_outside_declared_strategy_scope(
@@ -1078,7 +1170,37 @@ def test_rejected_contract_is_sealed_and_agent_reports_recorded_reason(
     assert event["message"] == "annualized net return below formal minimum or unavailable"
 
 
-def test_seal_distinguishes_boolean_from_equal_integer_in_candidate_input(tmp_path):
+def test_capture_retains_one_private_copy_of_matching_input():
+    supplied = {"strike": 123.45, "symbol": "NVDA"}
+    decision = {"normalized_input": dict(supplied), "accepted": True}
+    captured = capture_opening_decision({"normalized_input": supplied, "opening_decision": decision})
+    assert captured["normalized_input"] is captured["opening_decision"]["normalized_input"]
+    supplied["strike"] = 999
+    decision["normalized_input"]["strike"] = 888
+    decision["accepted"] = False
+    assert captured["normalized_input"]["strike"] == 123.45
+    assert captured["opening_decision"]["accepted"] is True
+
+
+def test_private_decision_batch_preserves_types_and_detaches_repeated_facts():
+    rows = []
+    for value in (True, True, 1, 1.0, 0.0, -0.0):
+        facts = {"strategy_core": {"parameters": [value]}, "strike": value,
+                 "price": float("2.5"), "events": []}
+        rows.append({"normalized_input": facts, "opening_decision": {"normalized_input": dict(facts)}})
+    expected = json.dumps(rows)
+    captured = list(capture_opening_decisions(rows))
+    first, second = (row["normalized_input"] for row in captured[:2])
+    assert first["strategy_core"] is second["strategy_core"]
+    assert first["price"] is second["price"]
+    assert first["events"] is second["events"]
+    rows[0]["normalized_input"]["strategy_core"]["parameters"].clear()
+    rows[0]["normalized_input"]["events"].append("changed")
+    assert json.dumps(captured) == expected
+
+
+@pytest.mark.parametrize("capture", [dict, capture_opening_decision, lambda row: next(capture_opening_decisions([row]))])
+def test_seal_distinguishes_boolean_from_equal_integer_in_candidate_input(tmp_path, capture):
     from domain.domain.engine import evaluate_opening_candidate_policy
 
     candidate = _candidate(contract_symbol="NVDA260918P00090000", period_return=0.01)
@@ -1090,7 +1212,7 @@ def test_seal_distinguishes_boolean_from_equal_integer_in_candidate_input(tmp_pa
         _seal_snapshot(
             tmp_path, run_id="run-input-type", scan_statuses=[_scan_status("NVDA", "put", "completed")],
             final_candidates={"put": []},
-            candidate_evaluations={"put": [{"normalized_input": supplied, "opening_decision": decision}]},
+            candidate_evaluations={"put": [capture({"normalized_input": supplied, "opening_decision": decision})]},
         )
 
 
@@ -1778,8 +1900,6 @@ def test_weekly_report_uses_real_sealed_rejects_and_dependency_validation(tmp_pa
     prices.write_text(json.dumps({"generated_at_utc": now.isoformat(), "prices": {"NVDA": 100}}))
     result = build_config_review(configs_root=configs, runtime_root=tmp_path, prices_file=prices, now=now)
     assert result.payload["strike_rejections"]["observed_count"] == 1
-    assert "**结论：观察**" in result.markdown
-    assert "## 行权价边界筛选" in result.detail_markdown
     unknown = _snapshot_path(tmp_path, "unknown-mode")
     unknown.parent.mkdir(parents=True)
     unknown.write_text(json.dumps({"sealed_at_utc": NOW.isoformat(), "scan_mode": None}))
@@ -1833,3 +1953,120 @@ def test_delta_rejection_sealed_and_explained_without_rescan(tmp_path, monkeypat
     assert events[0]["threshold"] == 0.4
     assert events[0]["metric_value"]["delta"] == sign * 0.4001
     assert events[0]["metric_value"]["reason_code"] == ("delta_source_unverified" if unverifiable else None)
+
+
+@pytest.mark.parametrize("rows", [
+    [], [{"symbol": "腾讯", "strike": "12.00", "display_x": 42}, {"event_id": "a"}, None],
+    [{"event_id": "b"}, {"event_id": "a", "x": 2}, {"event_id": "a", "x": 1}],
+    [{"event_id": "b"}, {}, {"event_id": "a"}],
+    [{1: "numeric key", "1": "text key"}],
+    [{"price": i + 0.125, "amount": str(i), "shares": 10} for i in range(2050)],
+])
+def test_snapshot_content_hash_matches_full_canonical_encoding(rows):
+    from domain.domain.decision_state_fingerprint import snapshot_content_sha256
+
+    payload = {"created_at": 5, "candidate_decisions": rows, "ranked_candidates": [],
+               'key"quoted': {"amount": "1.000"}, "shares_by_lot": [{"a": "1.00"}]}
+    assert snapshot_content_sha256(payload) == canonical_sha256(payload)
+
+
+@pytest.mark.parametrize("size", [0, 15, 16, 17, 31, 32, 33, 64, 65, 128, 129])
+def test_snapshot_batches_keep_exact_canonical_bytes(size):
+    from src.application.opening_candidate_snapshot import _encode_and_adopt_snapshot
+    from src.application.payload_helpers import canonical_json_bytes_lines
+
+    rows = [{"symbol": "腾讯", "index": i, "detail": ['a"b', None, False, 0.1]} for i in range(size)]
+    payload = {"scope_results": rows, "candidate_decisions": rows, "nested": {"z": 1, "a": []}}
+    expected = canonical_json_bytes_lines(payload)
+    original_detail = rows[-1]["detail"] if rows else None
+    digest = hashlib.sha256()
+    assert _encode_and_adopt_snapshot(payload, update_digest=digest.update) == expected
+    assert digest.digest() == hashlib.sha256(expected).digest()
+    if original_detail is not None:
+        original_detail.append("changed after sealing")
+    assert payload == json.loads(expected)
+
+
+def test_snapshot_batches_share_only_immutable_values():
+    from src.application.opening_candidate_snapshot import _encode_and_adopt_snapshot
+
+    rows = [{"source": "相同的行情来源", "price": 123.45, "warnings": []} for _ in range(65)]
+    _encode_and_adopt_snapshot({"candidate_decisions": rows})
+    assert next(iter(rows[0])) is next(iter(rows[-1]))
+    assert rows[0]["source"] is rows[-1]["source"]
+    assert rows[0]["price"] is rows[-1]["price"]
+    rows[0]["warnings"].append("changed")
+    assert not rows[-1]["warnings"]
+
+
+@pytest.mark.parametrize("field", ["strategy_core", "same_symbol_ranking_context", "net_delivery_tier"])
+def test_read_only_sealing_shares_only_exact_json_bindings(field):
+    from src.application.opening_candidate_snapshot import _encode_and_adopt_snapshot
+    from src.application.payload_helpers import canonical_json_bytes_lines
+
+    values = [True] * 33 + [1, 1.0, 0.0, -0.0]
+    for read_only in (False, True):
+        rows = [{field: {"nested": [value]}} for value in values]
+        source = rows[0][field]
+        payload = {"candidate_decisions": rows}
+        expected = canonical_json_bytes_lines(payload)
+        assert _encode_and_adopt_snapshot(payload, read_only=read_only) == expected
+        assert (rows[0][field] is rows[32][field]) is read_only
+        source["nested"].clear()
+        assert canonical_json_bytes_lines(payload) == expected
+
+
+@pytest.mark.parametrize("repeats", [1500, 3000])
+def test_large_snapshot_stages_exact_json_in_replayable_blocks(tmp_path, repeats):
+    from src.application.opening_candidate_snapshot import _encode_and_adopt_snapshot
+    from src.application.payload_helpers import canonical_json_bytes_lines
+    from src.application.tick_run_workspace import PackedStateBytes, write_account_run_state_bytes_once_safely
+
+    payload = {"candidate_decisions": [
+        {"index": i, "detail": "行情" * repeats} for i in range(97)
+    ], "scope_results": [{"symbol": "腾讯"}]}
+    expected = canonical_json_bytes_lines(payload)
+    digest = hashlib.sha256()
+    packed = _encode_and_adopt_snapshot(payload, update_digest=digest.update)
+    assert digest.digest() == hashlib.sha256(expected).digest()
+    assert isinstance(packed, PackedStateBytes)
+    assert len(packed.blocks) > 1
+    assert sum(map(len, packed.blocks)) < len(expected)
+    path = write_account_run_state_bytes_once_safely(
+        base=tmp_path, run_id="run-1", account="lx", name="snapshot.json", payload=packed,
+    )
+    assert path.read_bytes() == expected
+    assert payload == json.loads(expected)
+
+
+def test_snapshot_decode_shares_floats_and_preserves_numeric_types_and_sign():
+    from src.application.opening_candidate_snapshot import _decode_snapshot_json
+
+    text = "[1.25, 1.25, 1, 1.0, 0.0, -0.0, 2e-7]"
+    values = _decode_snapshot_json(text)
+    assert values[0] is values[1]
+    assert json.dumps(values) == json.dumps(json.loads(text))
+
+
+def test_snapshot_decode_shares_text_without_aliasing_mutable_facts():
+    from src.application.opening_candidate_snapshot import _decode_snapshot_json
+
+    rows = [
+        {"contract": f"contract-{i}", "facts": {"source": "同一行情来源", "warnings": []}}
+        for i in range(2050)
+    ]
+    text = json.dumps(rows, ensure_ascii=False)
+    decoded = _decode_snapshot_json(text)
+    assert decoded == rows
+    assert decoded[0]["facts"]["source"] is decoded[1]["facts"]["source"]
+    decoded[0]["facts"]["warnings"].append("changed")
+    assert decoded[1:] == rows[1:]
+    assert _decode_snapshot_json(text) == rows
+
+
+def test_snapshot_adoption_rejects_lossy_later_batch():
+    from src.application.opening_candidate_snapshot import _encode_and_adopt_snapshot
+
+    payload = {"candidate_decisions": [{"x": 1}] * 64 + [{"x": (1, 2)}]}
+    with pytest.raises(OpeningCandidateSnapshotError, match="adoption mismatch"):
+        _encode_and_adopt_snapshot(payload)

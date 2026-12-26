@@ -43,7 +43,7 @@ YAML 编写层与运行时 JSON 校验层均已收紧为阶段 2 硬报错 `CONF
 
 同实例根目录已有兼容 `config.bot.json` 时，YAML 配置事务把它与 `resolved/config.bot.json` 一并列入预览、发布和失败补偿；配置入口成功后逐一回读。保留原默认路径优先级及显式路径消费者，避免发布新快照后仍消费旧开关；没有旧文件时不新建兼容副本。
 
-人工维护监控清单使用 `om symbols list|add|rm|edit --market us|hk`；写命令默认预览，`--apply` 经既有配置事务发布 YAML、已配置市场和 Bot 的快照。无显式 `--config-yaml` 时，YAML 默认位置跟随当前运行目录（`OM_RUNTIME_ROOT`、用户记录、repo 回退）；显式 `--config-yaml` 可选择另一实例。外部 Agent 使用 `om-agent run --tool manage_symbols`，其输入和写入门禁由 `om-agent spec` 定义。两类入口不直接写生成的 JSON。
+人工维护监控清单使用 `om symbols list|add|rm|edit --market us|hk`；写命令默认预览，`--apply` 经既有配置事务发布 YAML、已配置市场和 Bot 的快照。无显式 `--config-yaml` 时，YAML 默认位置跟随当前运行目录（`OM_RUNTIME_ROOT`、用户记录、repo 回退）；显式 `--config-yaml` 可选择另一实例。外部 Agent 同样使用原生 `om symbols ... --json`（写操作须带预演返回的 `--expected-source-sha256`，详见根目录 `SKILL.md`）。两类入口不直接写生成的 JSON。
 
 ## 升级共享 venv 保留数
 
@@ -80,13 +80,13 @@ runtime:
 - YAML 中使用 `covered_call`，生成的内部 runtime / CSV / trace key 仍可能是 `sell_call`；
 - 普通 `sell_put` / `covered_call` 的 `max_abs_delta` 省略默认均为 `0.35`；symbol 显式配置优先，显式 `null` 关闭该门槛，有限 `[0,1]` 数字覆盖。旧配置省略字段也按方向启用默认，详见 [配置指南](CONFIGURATION_GUIDE.md#市场与-symbol-override)。
 - `combo_yield`（及旧别名 `yield_enhancement`）已退役，不再用于新开仓或新组合配对；仅保留只读历史台账重放与在途持仓结案兼容；
-- `portfolio_management.enabled` 是全局、默认关闭的 PM 集成开关，控制 PM 只读工具、
-  Holdings 开启时的补充来源和成交后的持仓刷新提示；不要放在 `markets.*` 下；
+- `portfolio_management.enabled` 是全局、默认关闭的 PM 集成开关，仅控制出金预留现金流读取及
+  Holdings 开启时的非富途估值补充，不发送成交后持仓刷新请求；不要放在 `markets.*` 下；
 - `portfolio.holdings.enabled` 控制指派后分布是否补充 PM Holdings 中明确为非富途来源的资产，
   默认关闭；账户资产取自配置的券商 provider，富途股票、现金/MMF 取自 OpenD。PM 的富途副本及同账户已直接读取的长桥镜像不重复计入。
   开启预览展示 PM 原始来源清单；开启后按账户自动纳入明确为非富途的资产，不保存券商批准名单；
-- 旧 `trade_intake.holdings_sync.enabled` 只保留一个版本的迁移读取，旧队列、重试、
-  超时和状态目录参数不再生效；
+- 旧 `trade_intake.holdings_sync.enabled` 保留兼容读取，仅启用上述读取；输出
+  `TRADE_INTAKE_HOLDINGS_SYNC_DEPRECATED` 提示，与新键同时配置仍拒绝；旧队列、重试、超时和状态目录参数不再生效；
 - account label 在 trim + lowercase 后必须唯一；账户隔离、ledger scope 和报告归属都依赖该标识；
 - 安装持仓建议插件并启用 `close_advice.enabled` 后，CSP 和 CC 每次只运行一个止盈版本。
   新旧配置省略 `policy_version` 时均使用 `v4`。YAML 写在 `features.close_advice.policy_version`，
@@ -162,7 +162,7 @@ notifications:
 
 apply 仍需 `--confirm`、预览的源 SHA 与预览摘要，经现有配置事务生成 YAML、所有已配置市场快照和 Bot 快照、备份并读回。PM 失败、旧版响应、未知来源或估值质量不完整时禁止开启；关闭不依赖 PM。旧配置中的 `portfolio.holdings.approved_non_futu_brokers` 已退役，加载时忽略，重新配置 Holdings 时移除。配置只允许全局设置，不允许市场覆盖。
 
-`portfolio_management.enabled` 仍控制更广的 PM 集成，不能代替此开关。配置切换不执行交易、指派、账本、PM Holdings 或 Feishu 写入；生产配置发布与部署另行授权。
+`portfolio_management.enabled` 还控制出金现金流读取，不能代替此开关。配置切换不执行交易、指派、账本、PM Holdings 或 Feishu 写入；生产配置发布与部署另行授权。
 
 ## 普通 CSP/CC 净价档位
 
@@ -485,7 +485,7 @@ git diff --check
 
 ## Secrets 与本机设置
 
-env-file 默认保存非秘密本机设置、external holdings 表引用和 Tool Gateway 写入开关。
+env-file 默认保存非秘密本机设置和外部配置引用（旧外部 Tool Gateway 已退役，`OM_AGENT_ENABLE_WRITE_TOOLS` 仅保留给内部兼容模块）。
 固定注册表中的 LLM API key、Feishu App Secret 和入站操作密钥使用 Keychain / systemd credentials，
 见 [Secret Storage](docs/SECRET_STORAGE.md)；`OM_SECRET_BACKEND=env` 仅用于显式兼容。
 长桥按[有效环境凭据合同](#可选能力与长桥账户)读取专属前缀的凭据，不属于固定逻辑名注册表。

@@ -16,16 +16,16 @@ lint:
 	$(PYTHON) -m ruff check .
 	$(PYTHON) scripts/generate_dependency_graph.py --check
 
-agent-spec:
-	chmod +x ./om-agent
-	./om-agent spec
+cli-schema:
+	chmod +x ./om
+	./om --schema
 
-agent-smoke:
-	chmod +x ./om-agent
-	$(PYTHON) -m pytest tests/test_agent_plugin_contract.py tests/test_agent_plugin_smoke.py
+cli-smoke:
+	chmod +x ./om
+	$(PYTHON) -m pytest tests/test_cli_version_and_schema.py tests/test_cli_tools.py tests/test_agent_public_guide.py
 
 release-check:
-	chmod +x ./om-agent
+	chmod +x ./om
 	$(PYTHON) scripts/release_check.py --require-current-taxonomy --require-delta-coverage
 
 release-preflight:

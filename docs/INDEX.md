@@ -19,6 +19,7 @@
 ## 开始使用
 
 - [README](../README.md)：产品定位、Mac 首次扫描、常用入口和安全边界。
+- [SKILL.md](../SKILL.md)：外部 Agent 操作原生 `./om` CLI 的单一权威入口（实例选择、离线 `--version`/`--schema`、授权 SSH、确认边界与排障）。
 - [Install](INSTALL.md)：Python 要求、安装器、release 目录和 wrapper。
 - [Getting Started](GETTING_STARTED.md)：安装后的首次配置、检查和首跑。
 - [Deploy](../DEPLOY.md)：部署入口和目录契约。
@@ -37,7 +38,7 @@
 ```bash
 ./om config explain --source yaml --market us --key <dot.path>
 ./om config validate --source yaml --market us
-./om-agent run --tool config_validate --input-json '{"config_key":"us"}'
+./om config validate --config-key us --json
 ```
 
 ## 产品与策略
@@ -59,7 +60,7 @@
 
 - [Business Fetch Baseline](BUSINESS_FETCH_BASELINE.md)：指定源码的业务入口取数复用审计与离线耗时；生产测量选择和未覆盖边界。
 
-- [Shared API Index](API_INDEX.md)：按业务能力查共享数据、计算和工作流入口、事实归属、契约、测试及兼容/退役状态；Tool schema 使用 `./om-agent spec`。
+- [Shared API Index](API_INDEX.md)：按业务能力查共享数据、计算和工作流入口、事实归属、契约、测试及兼容/退役状态；CLI 机器契约使用 `./om --schema`。
 - [Architecture](ARCHITECTURE.md)：技术分层、入口和真实调用链。
 - [Compatibility Freeze](COMPATIBILITY_FREEZE.md)：只修不增的兼容入口、canonical owner 和退出证据。
 - [Required Data Storage Design](REQUIRED_DATA_STORAGE_DESIGN.md)：required-data 预热、规划、投影验证、canonical blob、封存边界和兼容读取合同。
@@ -70,7 +71,7 @@
 - [Ledger Architecture](LEDGER_ARCHITECTURE.md)：`trade_events -> position_lots`、lot identity 和恢复流程。
 - [Order Domain Model PRD](ORDER_DOMAIN_MODEL_PRD.md)：订单/成交/持仓统一领域模型的需求真源：目标、现状证据、成功信号与验收映射。
 - [Order Domain Model Design](ORDER_DOMAIN_MODEL_DESIGN.md)：上述需求的技术实现参考（字段表、现状映射、迁移路径）；非需求真源，决策与验收以 PRD 为准。
-- [Futu Trade And Holdings Sync](FUTU_TRADE_HOLDINGS_SYNC.md)：broker 成交摄取、持仓对账、生命周期同步和 fail-closed 边界。
+- [Futu 成交与独立持仓更新边界](FUTU_TRADE_HOLDINGS_SYNC.md)：OM 独立录入、旧刷新元数据保留、上线前排空与回退核对，以及生命周期和 fail-closed 边界。
 - [Option Close Realtime Design](OPTION_CLOSE_REALTIME_DESIGN.md)：零价期权即时平仓与原因迟到补齐的设计及实现边界；部署状态以运行环境为准。
 - [External Holdings Account Retirement Design](EXTERNAL_HOLDINGS_ACCOUNT_RETIREMENT_DESIGN.md)：账户退役、全局扫描风险分支退役与旧配置切换边界；前半部分保留历史设计依据。
 - [Close Advice Contract](CLOSE_ADVICE_CONTRACT.md)：严格止盈平仓、报价证据、状态机与通知边界。
@@ -83,14 +84,16 @@
 - [Runtime Status History Query PRD](RUNTIME_STATUS_HISTORY_QUERY_PRD.md)：历史查询请求内去重与按需装配的已确认需求和开发分支验证；不代表已经部署。
 - [Runtime Failure Evidence and Retention Design](RUNTIME_FAILURE_EVIDENCE_DESIGN.md)：Tick/OpenD 故障终态、取证可读性与保留预览的当前合同。
 - [Runtime Failure Operations](RUNTIME_FAILURE_OPERATIONS.md)：Tick 故障取证、审计时间窗、drift 导出与只读回收预览。
+- [Mode B 当前生产实现](OM_PHASE1B_PRODUCTION_BASELINE.md#当前生产实现mode-b-平台支持边界)：私聊 `/prompt` 与周报 AI 当前仅支持 Linux + systemd，含实机基线及与 dayu-research 的对照。另见[双端统一轻沙箱目标架构（待实施）](OM_PHASE1B_PRODUCTION_BASELINE.md#目标架构双端统一轻沙箱待实施)。
 - [Dependency Graph](https://github.com/liuxie066/options-monitor/blob/main/docs/DEPENDENCY_GRAPH.md)：由生成脚本维护的 Python import graph。
 
-## Tool Gateway、Bot 与消息入口
+## 原生 CLI、Agent 接入、Bot 与消息入口
 
-- [Agent Getting Started](https://github.com/liuxie066/options-monitor/blob/main/docs/AGENT_GETTING_STARTED.md)：最短 Tool Gateway 接入。
-- [Agent Integration](https://github.com/liuxie066/options-monitor/blob/main/docs/AGENT_INTEGRATION.md)：JSON envelope、manifest 和权限合同。
-- [Tool Reference](TOOL_REFERENCE.md)：公开工具分类、风险 metadata 和常用示例。
-- [OM Capability Surfaces](OM_AGENT_CAPABILITY_MAP.md)：Tool Gateway、Control、Bot 的能力边界。
+- [SKILL.md](../SKILL.md)：外部 Agent 操作 OM 的单一权威入口（离线 `--version` / `--schema`、`--json`、授权 SSH、预演/提交/回读与确认分工）。
+- [Agent Getting Started](https://github.com/liuxie066/options-monitor/blob/main/docs/AGENT_GETTING_STARTED.md)：最短原生 `./om` Agent 接入步骤。
+- [Agent Integration](https://github.com/liuxie066/options-monitor/blob/main/docs/AGENT_INTEGRATION.md)：原生 `./om --schema` / `--json` 契约、内置 Bot 与内部私有工具边界。
+- [Tool Reference](TOOL_REFERENCE.md)：原生 `./om` 机器能力参考、常见排障与边界说明。
+- [OM Capability Surfaces](OM_AGENT_CAPABILITY_MAP.md)：原生 `./om` CLI、Control、Bot 与本机可选 `/prompt` 的能力边界。
 - [Inbound Control](INBOUND_CONTROL.md)：确定性 Control、pending operation 和 channel 安全。
 - [Bot PRD](BOT_PRD.md)：Bot产品合同及项目内通用只读助理需求。
 - [Bot / Python runtime / Scene v7](BOT_DESIGN.md)：策略、报错与过滤原因问答，个人记忆、上下文和只读工具合同；历史 Bot 数据保留与 Host schema 迁移边界。
@@ -98,7 +101,7 @@
 - [维护入口](https://github.com/liuxie066/options-monitor/blob/main/docs/AGENT_WIKI.md)：规范、源码、检查与运行手册的按需导航。
 - [Session Summary](SESSION_SUMMARY.md)：仅在显式 handoff 时使用的模板。
 
-`./om tools spec`（兼容 `./om-agent spec`）是公开工具清单的运行时权威。Tool Reference 不复制每个工具的完整 schema。
+`./om --schema` 与 `./om <resource> [action] --schema` 是外部机器契约的离线运行时权威（旧 `./om tools` 与 `./om-agent` 已对外退役）。Tool Reference 不复制每个命令的完整 schema。
 
 ## 运维、修复与发布
 

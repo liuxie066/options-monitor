@@ -227,10 +227,11 @@ def test_expired_capability_never_sends_even_after_lease_recovery(recovery, stat
     finally:
         worker.stop()
     assert calls == []
+    row = store.list_replies()[0]
+    assert row["payload_json"] == "{}"
     if status == "delivering":
-        assert store.list_replies()[0]["payload_json"] != "{}"
-    else:
-        assert store.list_replies()[0]["payload_json"] == "{}"
+        assert row["last_error"] == "delivery_outcome_unknown"
+        assert row["payload_sha256"]
 
 
 @pytest.mark.parametrize("overrides,reason", [
@@ -263,13 +264,15 @@ def test_disabled_recovery_never_claims_or_changes_payload(recovery, monkeypatch
     {"code": 230001, "data": {"message_id": "synthetic"}},
 ])
 @pytest.mark.parametrize("initial", [True, False])
-def test_unconfirmed_response_retains_envelope_for_identical_replay(recovery, response, initial):
+def test_unconfirmed_response_retains_envelope_for_identical_replay(recovery, monkeypatch, response, initial):
     settings, store, envelope = recovery
     calls = []
     def reply(**kwargs):
         calls.append(kwargs)
         return response if len(calls) == 1 else {"code": 0, "data": {"message_id": "confirmed"}}
     if initial:
+        stored_auth = json.loads(store.list_replies()[0]["authorization_json"])
+        monkeypatch.setattr(feishu_ws.InboundAuditStore, "replay_authorization", lambda self, cid: stored_auth)
         inbound = {"data": {"kind": "message", "request": {"message_id": "synthetic-inbound"},
                    "response_text": "合成恢复回复", "inbound_result": {"ok": True,
                    "command_id": "synthetic", "response_text": "合成恢复回复", "render_route": "bot"}},

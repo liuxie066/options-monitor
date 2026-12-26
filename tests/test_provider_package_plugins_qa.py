@@ -514,7 +514,8 @@ def test_no_providers_help_spec_and_local_history_are_readable(sandbox):
     sandbox.run('''
         from src.interfaces.cli.main import main
         assert main(["help"]) == 0
-        assert main(["tools", "spec"]) == 0
+        assert main(["--version", "--json"]) == 0
+        assert main(["--schema"]) == 0
         # Seed a real sealed historical report; absence of history is a separate
         # DEPENDENCY_MISSING outcome, not an empty successful report.
         sys.path.insert(0, str(Path(__import__("src").__file__).resolve().parents[1] / "tests"))
@@ -1066,11 +1067,11 @@ def test_qa_pip_installed_source_rollback_missing_sdk_rejected_before_switch(
 
 
 def test_qa_default_installer_really_installs_market_without_brokers(managed_transition, tmp_path):
-    """Real shell/managed installer; bootstrap dependencies/native runtime are fixtures."""
+    """Real shell/managed installer; bootstrap dependencies/uv runtime are fixtures."""
+    import hashlib
     from src.application import runtime_bundle
     from src.application.plugin_runtime import plugin_store, read_managed_plugin
     from tests.test_install_script import _installer_env, _write_executable
-    from tests.test_runtime_bundle_install import installer_env
 
     ctx = managed_transition
     template = tmp_path / "installer-template"
@@ -1111,9 +1112,6 @@ def offline(request, **kwargs):
     with Path(ASSETS, "requests.jsonl").open("a") as stream: stream.write(json.dumps(url) + "\\n")
     return Response(url)
 runtime_bundle.build_opener = lambda *handlers: type("_O", (), {"open": staticmethod(offline)})()
-# Native interpreter/dependency qualification belongs to the bundle fixture;
-# this test exercises the shell's default provider installation transaction.
-runtime_bundle.validate_runtime = lambda root: {"ok": True}
 original_run = subprocess.run
 def validation(command, **kwargs):
     global _qa_validation_spawn
@@ -1133,15 +1131,92 @@ exec(compile(code, "<real installer Python entry>", "exec"))
         f"\nASSETS = {str(assets)!r}\nCHILD_GUARD = {guard!r}\n" + textwrap.dedent(body))
     prefix = tmp_path / "fresh-install"
     if ctx.bundled:
-        _write_executable(template / runtime_bundle.PYTHON, f"#!/bin/sh\nexec {shlex.quote(str(driver))} \"$@\"\n")
-        manifest = json.loads((template / runtime_bundle.MANIFEST).read_text())
-        manifest["files"] = {p: runtime_bundle.sha256(template / p) for p in inventory(template) if p != runtime_bundle.MANIFEST}
-        (template / runtime_bundle.MANIFEST).write_text(json.dumps(manifest, indent=2))
-        archive = tmp_path / "installer-runtime.tar.gz"
+        # Exercise the default uv release-archive install path without Git/system Python/Homebrew.
+        for marker in (template / "om.runtime.json", template / "runtime", template / ".venv"):
+            if marker.is_dir() and not marker.is_symlink():
+                shutil.rmtree(marker)
+            elif marker.exists() or marker.is_symlink():
+                marker.unlink()
+        (template / "requirements.txt").write_text("\n", encoding="utf-8")
+        (template / "constraints.txt").write_text("\n", encoding="utf-8")
+        (template / "om").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        (template / "om").chmod(0o755)
+        archive = tmp_path / "options-monitor-v1.0.0.tar.gz"
         with tarfile.open(archive, "w:gz") as tar:
             for path in sorted(template.rglob("*")):
-                if path.is_file(): tar.add(path, arcname=path.relative_to(template).as_posix(), recursive=False)
-        env, forbidden_tools = installer_env(tmp_path, archive, tag="v1.0.0")
+                if path.is_file():
+                    tar.add(path, arcname=path.relative_to(template).as_posix(), recursive=False)
+        archive_bytes = archive.read_bytes()
+        archive_sha = hashlib.sha256(archive_bytes).hexdigest()
+        release_meta = {
+            "tag_name": "v1.0.0",
+            "draft": False,
+            "prerelease": False,
+            "assets": [{
+                "name": "options-monitor-v1.0.0.tar.gz",
+                "state": "uploaded",
+                "size": len(archive_bytes),
+                "digest": f"sha256:{archive_sha}",
+                "browser_download_url": f"https://github.com/{runtime_bundle.REPOSITORY}/releases/download/v1.0.0/options-monitor-v1.0.0.tar.gz",
+            }],
+        }
+        release_meta_path = tmp_path / "uv-release-meta.json"
+        release_meta_path.write_text(json.dumps(release_meta), encoding="utf-8")
+        tools = tmp_path / "uv-tools"
+        tools.mkdir()
+        forbidden_tools = tmp_path / "forbidden-tools.log"
+        for name in ("git", "python", "python3", "python3.12", "pip", "pip3", "brew"):
+            _write_executable(tools / name, f"#!/bin/sh\necho {name} >> {shlex.quote(str(forbidden_tools))}\nexit 98\n")
+        _write_executable(tools / "curl", (
+            "#!/bin/bash\nset -eu\nurl=''\nout=''\n"
+            'while [ "$#" -gt 0 ]; do\n'
+            '  case "$1" in\n'
+            '    -o) out="$2"; shift 2 ;;\n'
+            '    https://*) url="$1"; shift ;;\n'
+            '    *) shift ;;\n'
+            '  esac\n'
+            'done\n'
+            'case "$url" in\n'
+            '  */releases/tags/v1.0.0) /bin/cp ' + shlex.quote(str(release_meta_path)) + ' "$out" ;;\n'
+            '  */releases/download/v1.0.0/options-monitor-v1.0.0.tar.gz) /bin/cp ' + shlex.quote(str(archive)) + ' "$out" ;;\n'
+            '  *) exit 97 ;;\n'
+            'esac\n'
+        ))
+        venv_python_shim = (
+            "#!/bin/bash\nset -eu\n"
+            'if [ "${1:-}" = "-" ]; then\n'
+            f'  exec {shlex.quote(sys.executable)} "$@"\n'
+            'fi\n'
+            'if [ "${1:-}" = "-c" ] && [[ "${2:-}" == *"sys.version_info"* ]]; then\n'
+            '  printf "3.12.12\\n"\n'
+            '  exit 0\n'
+            'fi\n'
+            'if [ "${1:-}" = "-c" ] && [[ "${2:-}" == *"os.replace"* ]]; then\n'
+            f'  exec {shlex.quote(sys.executable)} "$@"\n'
+            'fi\n'
+            f'exec {shlex.quote(str(driver))} "$@"\n'
+        )
+        shim_src = tmp_path / "venv-python-shim"
+        _write_executable(shim_src, venv_python_shim)
+        _write_executable(tools / "uv", (
+            "#!/bin/bash\nset -eu\n"
+            'if [ "${1:-}" = "--no-config" ]; then shift; fi\n'
+            'if [ "${1:-}" = "venv" ]; then\n'
+            '  dest="${!#}"\n'
+            '  mkdir -p "$dest/bin"\n'
+            f'  /bin/cp {shlex.quote(str(shim_src))} "$dest/bin/python"\n'
+            '  chmod +x "$dest/bin/python"\n'
+            '  exit 0\n'
+            'fi\n'
+            'if [ "${1:-}" = "pip" ] && [ "${2:-}" = "install" ]; then\n'
+            '  exit 0\n'
+            'fi\n'
+            'exit 96\n'
+        ))
+        home = tmp_path / "uv-home"
+        home.mkdir()
+        env = {k: v for k, v in os.environ.items() if not k.startswith(("OM_", "PYTHON", "VIRTUAL_ENV", "UV_"))}
+        env.update(HOME=str(home), PATH=f"{tools}:/usr/bin:/bin")
         args = []
     else:
         env = _installer_env(tmp_path)

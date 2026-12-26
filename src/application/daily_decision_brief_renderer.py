@@ -7,15 +7,19 @@ from domain.domain.daily_decision_brief import (
     daily_brief_position_roll, daily_brief_position_roll_identity, daily_brief_position_roll_is_current,
     daily_brief_roll_notification_identities,
 )
+from domain.domain.position_risk_alerts import (
+    ALERT_DEEP_ITM_PARITY, ALERT_PIN_RISK, ALERT_SAME_DAY_EXPIRY,
+)
 from domain.domain.short_vol_assessment import CANDIDATE_POSITION_SIZING_BASIS
 from domain.domain.close_advice import V4_CLOSE_POLICY_VERSION, has_complete_close_metrics
 from src.application.close_advice_display import v4_close_lines
 from domain.domain.macro_event_risk import candidate_match_key
 
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from collections import Counter
+import json
 import re
 from typing import Any, Callable, Iterable, Mapping
 
@@ -1276,6 +1280,8 @@ def _render_user_view_blocks(
                 lines.append("Position Sizing：" + sizing[0])
                 lines.extend(sizing[1:])
             lines.extend(item.get("required_data_details") or [])
+            if fields.get("vol_status"):
+                lines.append(str(fields["vol_status"]))
             lines.extend(item.get("macro_notes") or [])
             identity = (view.get("notification_identities") or {}).get((item["symbol"], family))
             blocks.append("\n".join(lines), "info" if item.get("selection_tier") == "C" else "candidate",
@@ -2479,7 +2485,121 @@ def _candidate_metric_fields(
             value = _number(values.get(key))
             sizing.append(f"{label} {_percent(value) if value is not None else '暂不可用'}")
         fields["sizing"] = sizing
+        vol_status = _candidate_vol_status_line(values)
+        if vol_status:
+            fields["vol_status"] = vol_status
     return fields
+
+
+def _has_nonempty_event_list(value: Any) -> bool:
+    if isinstance(value, str):
+        stripped = value.strip()
+        if not stripped:
+            return False
+        try:
+            decoded = json.loads(stripped)
+        except Exception:
+            return False
+        return isinstance(decoded, list) and bool(decoded)
+    return isinstance(value, (list, tuple)) and bool(value)
+
+
+def _valid_iso_date_token(value: Any) -> str | None:
+    raw = str(value or "").strip()[:10]
+    if len(raw) != 10:
+        return None
+    try:
+        return date.fromisoformat(raw).isoformat()
+    except ValueError:
+        return None
+
+
+def _nonblocking_earnings_dates(ev_risk: Mapping[str, Any]) -> list[str]:
+    dates: set[str] = set()
+    for field in ("earnings_nonblocking_event_dates", "nonblocking_event_dates"):
+        raw = ev_risk.get(field)
+        if isinstance(raw, str):
+            for token in raw.split(","):
+                parsed = _valid_iso_date_token(token)
+                if parsed:
+                    dates.add(parsed)
+        elif isinstance(raw, (list, tuple)):
+            for token in raw:
+                parsed = _valid_iso_date_token(token)
+                if parsed:
+                    dates.add(parsed)
+    for field in ("nonblocking_events", "earnings_nonblocking_events"):
+        raw_events = ev_risk.get(field)
+        if isinstance(raw_events, str):
+            try:
+                decoded = json.loads(raw_events)
+            except Exception:
+                decoded = []
+            raw_events = decoded if isinstance(decoded, list) else []
+        if isinstance(raw_events, (list, tuple)):
+            for item in raw_events:
+                if not isinstance(item, Mapping):
+                    continue
+                parsed = _valid_iso_date_token(item.get("earnings_date") or item.get("event_date"))
+                if parsed:
+                    dates.add(parsed)
+    if (
+        not dates
+        and _lower(ev_risk.get("user_state")) == "confirmed_event"
+        and ev_risk.get("in_attention_window") is False
+    ):
+        fallback_items = ev_risk.get("events") or (
+            [ev_risk.get("nearest_event")] if isinstance(ev_risk.get("nearest_event"), Mapping) else []
+        )
+        for item in fallback_items:
+            if not isinstance(item, Mapping):
+                continue
+            ev_type = _lower(item.get("event_type"))
+            if ev_type and ev_type != "earnings":
+                continue
+            parsed = _valid_iso_date_token(item.get("event_date") or item.get("earnings_date"))
+            if parsed:
+                dates.add(parsed)
+    return sorted(dates)
+
+
+def _candidate_vol_status_line(metrics: Mapping[str, Any]) -> str | None:
+    """Build at most one concise read-only volatility status line; quiet when stable and clean."""
+
+    parts: list[str] = []
+    direction = _lower(metrics.get("vol_direction_status"))
+    basis = _lower(metrics.get("vol_direction_basis"))
+    rv_direction = _lower(metrics.get("rv_direction_status"))
+    iv_sessions = _number(metrics.get("iv_history_sessions"))
+
+    if direction == "expanding":
+        if basis == "rv_only_iv_cold_start":
+            parts.append("波动率扩张（RV走高，谨防接飞刀）")
+        else:
+            parts.append("波动率扩张（谨防接飞刀）")
+    elif direction == "falling_from_high":
+        if basis == "rv_only_iv_cold_start":
+            parts.append("高位拐头回落（RV回落）")
+        else:
+            parts.append("高位拐头回落")
+    elif direction == "insufficient_history":
+        if rv_direction == "insufficient_history":
+            parts.append("方向样本不足（历史数据不足）")
+        elif iv_sessions is not None and 1 <= int(iv_sessions) < 3:
+            parts.append(f"方向样本不足（IV仅{int(iv_sessions)}日）")
+        else:
+            parts.append("方向样本不足（IV<3日）")
+
+    if metrics.get("rv_jump_contaminated") is True:
+        cleaned = _number(metrics.get("rv_jump_cleaned_rv"))
+        if cleaned is not None and cleaned > 0:
+            parts.append(f"RV含单日跳空污染（去跳空≈{_percent(cleaned)}）")
+        else:
+            parts.append("RV含单日跳空污染")
+
+    if not parts:
+        return None
+    return "📊 波动率状态：" + " · ".join(parts)
 
 
 def _candidate_metric_details(
@@ -2505,15 +2625,21 @@ def _candidate_metric_details(
                 f"⚠️ 盘口偏宽（价差 {_percent(spread_ratio)}{cost_note}）：请耐心挂限价单，切勿市价追单"
             )
         ev_risk = candidate.get("event_risk") if isinstance(candidate.get("event_risk"), Mapping) else {}
+        nonblocking_dates = _nonblocking_earnings_dates(ev_risk)
         crosses_nonblocking = bool(
-            ev_risk.get("nonblocking_events")
-            or ev_risk.get("earnings_nonblocking_events")
+            nonblocking_dates
+            or _has_nonempty_event_list(ev_risk.get("nonblocking_events"))
+            or _has_nonempty_event_list(ev_risk.get("earnings_nonblocking_events"))
             or str(ev_risk.get("earnings_nonblocking_event_dates") or ev_risk.get("nonblocking_event_dates") or "").strip()
             or str(ev_risk.get("classification") or ev_risk.get("earnings_classification") or "").strip().lower() == "nonblocking"
         )
         alt = candidate.get("non_earnings_alternative") if isinstance(candidate.get("non_earnings_alternative"), Mapping) else None
         if crosses_nonblocking or alt is not None:
-            details.append("📅 跨财报事件溢价提示：本合约跨过财报日，IV 可能包含事件溢价")
+            if nonblocking_dates:
+                date_text = "、".join(nonblocking_dates)
+                details.append(f"📅 跨财报事件溢价提示（{date_text}）：本合约跨过财报日，IV 可能包含事件溢价")
+            else:
+                details.append("📅 跨财报事件溢价提示：本合约跨过财报日，IV 可能包含事件溢价")
         if alt is not None:
             alt_contract = str(alt.get("contract_symbol") or "").strip()
             alt_dte = _number(alt.get("dte"))
@@ -2539,6 +2665,9 @@ def _candidate_metric_details(
                     details.append(
                         f"📉 低波环境提示：当前 20d RV 处于近 {int(sample_n)} 个交易日样本分位（不足 1 年，{_percent(pct_val)} 分位），权利金偏薄"
                     )
+        vol_status_line = _candidate_vol_status_line(metrics)
+        if vol_status_line:
+            details.append(vol_status_line)
     if fields.get("max_loss"):
         details.append(fields["max_loss"])
     if fields.get("sizing"):
@@ -3369,6 +3498,27 @@ def _fund_views(brief: Mapping[str, Any]) -> list[str]:
                 f"{_symbol_scope(symbols)} 归属未定，已保守扣留担保："
                 f"{_currency_money(currency, total)}（未计入可用资金）"
             )
+    occupancy_scope = _lower(funds.get("cash_occupancy_scope_status"))
+    occupancy_by_ccy = funds.get("cash_occupancy_by_currency")
+    pending_reservations = funds.get("pending_reservations")
+    has_pending_res = isinstance(pending_reservations, list) and bool(pending_reservations)
+    if isinstance(occupancy_by_ccy, Mapping) and (has_pending_res or occupancy_scope == "partial"):
+        for ccy, entry in sorted(occupancy_by_ccy.items()):
+            if not isinstance(entry, Mapping) or _lower(entry.get("status")) != "available":
+                continue
+            confirmed_v = _number(entry.get("confirmed"))
+            pending_v = _number(entry.get("pending_reserved_cap"))
+            conservative_v = _number(entry.get("conservative_available"))
+            if confirmed_v is None or pending_v is None or conservative_v is None:
+                continue
+            if occupancy_scope == "partial" or pending_v > 0:
+                out.append(
+                    f"{_upper(ccy)} 资金占用｜已确定 {_currency_money(_upper(ccy), confirmed_v)}"
+                    f" · 待交收上限 {_currency_money(_upper(ccy), pending_v)}"
+                    f" · 保守可用 {_currency_money(_upper(ccy), conservative_v)}"
+                )
+    if has_pending_res:
+        out.extend(_pending_reservation_views(pending_reservations))
     fund_notices = []
     unavailable = funds.get("cash_secured_unavailable_by_symbol")
     if opening_cny is None and isinstance(unavailable, Mapping):
@@ -3392,6 +3542,83 @@ def _fund_views(brief: Mapping[str, Any]) -> list[str]:
             fund_notices.append((symbol, f"可开仓资金待核实{scope}：{detail}"))
     out.extend(_group_symbol_notices(fund_notices))
     return out
+
+
+_BRIEF_PENDING_REASON_LABELS = {
+    "close_reason_pending": "平仓待结算确认",
+    "awaiting_settlement_evidence": "平仓待结算确认",
+    "option_close_settlement_pending": "平仓待结算确认",
+    "settlement_evidence_deadline_elapsed": "已过复核门槛，待确认",
+    "lifecycle_timing_policy_unavailable": "已过复核门槛，待确认",
+    "terminal_evidence_partial": "部分交割证据待补齐",
+}
+_BRIEF_TZ_LABELS = {
+    "America/New_York": "美东",
+    "Asia/Hong_Kong": "香港",
+    "Asia/Shanghai": "北京",
+}
+
+
+def _brief_format_next_check_label(item: Mapping[str, Any]) -> str:
+    local_raw = item.get("next_check_at_local")
+    if isinstance(local_raw, str) and local_raw.strip():
+        try:
+            dt_local = datetime.fromisoformat(local_raw.strip())
+            tz_label = _BRIEF_TZ_LABELS.get(str(item.get("origin_market_timezone") or "").strip(), "")
+            return f"{tz_label} {dt_local.strftime('%m-%d %H:%M')}".strip()
+        except ValueError:
+            pass
+    return ""
+
+
+def _pending_reservation_views(items: list[Any]) -> list[str]:
+    groups: dict[tuple[str, str, str, bool, str], tuple[list[str], float]] = {}
+    for raw in items:
+        if not isinstance(raw, Mapping):
+            continue
+        ccy = _upper(raw.get("currency"))
+        cap = _number(raw.get("reserved_cap"))
+        if not ccy or cap is None or cap <= 0:
+            continue
+        sym = _upper(raw.get("symbol")) or "相关标的"
+        origin = _upper(raw.get("origin_market")) or "UNKNOWN"
+        elapsed = bool(raw.get("deadline_elapsed", False))
+        check_label = "" if elapsed else _brief_format_next_check_label(raw)
+        reason_cn = _BRIEF_PENDING_REASON_LABELS.get(
+            _lower(raw.get("reason")),
+            "交割归属待核实",
+        )
+        key = (origin, ccy, check_label, elapsed, reason_cn)
+        if key not in groups:
+            groups[key] = ([], 0.0)
+        syms, total = groups[key]
+        if sym not in syms:
+            syms.append(sym)
+        groups[key] = (syms, total + cap)
+
+    rendered: list[str] = []
+    sorted_keys = sorted(groups)
+    for key in sorted_keys[:3]:
+        origin, ccy, check_label, elapsed, reason_cn = key
+        syms, total = groups[key]
+        scope = _symbol_scope(syms)
+        market_label = _MARKET_LABELS.get(origin, "原市场")
+        amount = _currency_money(ccy, total)
+        if elapsed:
+            rendered.append(
+                f"{scope}（{market_label}/{ccy}）待交收上限 {amount}｜已过复核门槛，仍保守保留至确认"
+            )
+        elif check_label:
+            rendered.append(
+                f"{scope}（{market_label}/{ccy}）待交收上限 {amount}｜{reason_cn} · 下次核查 {check_label}"
+            )
+        else:
+            rendered.append(
+                f"{scope}（{market_label}/{ccy}）待交收上限 {amount}｜{reason_cn} · 待原市场交收确认"
+            )
+    if len(sorted_keys) > 3:
+        rendered.append(f"另有 {len(sorted_keys) - 3} 组待交收预留，请查资金明细")
+    return rendered
 
 
 def _currency_amounts(value: Any) -> dict[str, float]:
@@ -3735,6 +3962,59 @@ def _data_as_of_label(brief: Mapping[str, Any], *, context: Mapping[str, Any]) -
     return f"数据截至：{market_label} {market_text} / {user_label} {user_text}"
 
 
+_EXPIRY_RISKS = {ALERT_SAME_DAY_EXPIRY, ALERT_DEEP_ITM_PARITY, ALERT_PIN_RISK,
+                 "near_expiry", "in_the_money"}
+
+
+def _risk_price_line(spot: Decimal | None, strike: Decimal | None, option: str) -> str:
+    if spot is None or spot <= 0:
+        return "当前行情不可用，请核验标的最新价与价内外状态。"
+    price = _decimal_text(spot)
+    if len(price.partition(".")[2]) < 2:
+        price = f"{spot:.2f}"
+    if strike is None or strike <= 0 or option not in {"PUT", "CALL"}:
+        return f"现价 {price}"
+    if spot == strike:
+        return f"现价 {price} · 平值"
+    itm = (spot < strike) if option == "PUT" else (spot > strike)
+    distance = (abs(spot - strike) * 100 / strike).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    return f"现价 {price} · {'价内' if itm else '价外'} {distance}%"
+
+
+def _expiry_risk_lines(items: list[Mapping[str, Any]], *, markdown: bool, distinguish: bool) -> list[str]:
+    first = items[0]
+    codes = {item["alert_code"] for item in items}
+    dte = next((item["dte"] for item in items if item["dte"] is not None), None)
+    today = ALERT_SAME_DAY_EXPIRY in codes or dte == 0
+    term = "今日到期" if today else (
+        f"剩余 {dte} 天" if dte is not None else first["expiry_label"]
+    )
+    badge = "🔴" if first["severity"] == "red" else "🟡"
+    label = first["label"]
+    if distinguish:
+        label += " · " + first["contract_ref"]
+    title = f"{badge} {label} · {term}"
+    lines = [f"**{title}**" if markdown else title]
+    option = first["option"]
+    spots = dict.fromkeys(_decimal(item["spot"]) for item in items if item["spot"] is not None)
+    lines.extend(_risk_price_line(spot, _decimal(first["strike"]), option) for spot in spots or [None])
+    if today and codes.intersection({ALERT_SAME_DAY_EXPIRY, ALERT_DEEP_ITM_PARITY, "in_the_money"}):
+        action = {"PUT": "接货", "CALL": "交割股票"}.get(option, "交割")
+        lines.append(f"请确认平仓、展期或{action}安排。")
+    elif ALERT_DEEP_ITM_PARITY in codes:
+        preparation = {"PUT": "接货资金", "CALL": "交割股票"}.get(option, "交割安排")
+        lines.append(f"存在提前指派风险，请确认{preparation}。")
+    if ALERT_PIN_RISK in codes:
+        lines.append("存在临到期双向指派与盘后跳空风险，建议提前评估平仓或展期。")
+    for item in items:
+        if item["alert_code"] not in _EXPIRY_RISKS:
+            for line in (item["title"], item["message"]):
+                line = line.replace("⚠️", "").strip()
+                if line and line not in lines:
+                    lines.append(line)
+    return lines
+
+
 def _render_position_risk_blocks(
     view: Mapping[str, Any], *, markdown: bool = True, heading_level: int = 2,
 ) -> list[_Block]:
@@ -3753,11 +4033,21 @@ def _render_position_risk_blocks(
     heading = f"{'#' * heading_level} 持仓风险提醒" if markdown else "【持仓风险提醒】"
     blocks = [_Block(heading, "gap")]
     for symbol, contracts in symbols.items():
-        first = next(iter(contracts.values()))[0]
-        badge = "🔴" if first["severity"] == "red" else "🟡"
-        lines = [emphasis(f"{badge} {symbol}")]
+        labels = Counter(items[0]["label"] for items in contracts.values())
+        lines: list[str] = []
         identities: list[str] = []
         for items in contracts.values():
+            if any(item["alert_code"] in _EXPIRY_RISKS for item in items):
+                risk_lines = _expiry_risk_lines(
+                    items, markdown=markdown, distinguish=labels[items[0]["label"]] > 1,
+                )
+                blocks.append(_Block("\n".join(risk_lines), "gap", identities=dict.fromkeys(
+                    item["identity"] for item in items if item.get("identity")
+                )))
+                continue
+            if not lines:
+                badge = "🔴" if items[0]["severity"] == "red" else "🟡"
+                lines.append(emphasis(f"{badge} {symbol}"))
             lines.extend(["", emphasis(items[0]["contract"])])
             alerts: dict[tuple[str, str], list[Mapping[str, Any]]] = {}
             for item in items:
@@ -3772,7 +4062,8 @@ def _render_position_risk_blocks(
                 # to stand in for a different explanation on another lot.
                 lines.extend(dict.fromkeys(item["message"] for item in members if item["message"]))
         # Confirm all member identities only when this entire symbol block fits.
-        blocks.append(_Block("\n".join(lines), "gap", identities=dict.fromkeys(identities)))
+        if lines:
+            blocks.append(_Block("\n".join(lines), "gap", identities=dict.fromkeys(identities)))
     return blocks
 
 
@@ -3780,7 +4071,7 @@ def _collect_position_risk_alert_views(brief: Mapping[str, Any]) -> list[dict[st
     items: list[dict[str, Any]] = []
     account = brief.get("account")
     market = brief.get("market")
-    for row in brief.get("positions") or []:
+    for index, row in enumerate(brief.get("positions") or []):
         if not isinstance(row, Mapping):
             continue
         alerts = row.get("risk_alerts")
@@ -3794,6 +4085,20 @@ def _collect_position_risk_alert_views(brief: Mapping[str, Any]) -> list[dict[st
         strike_value = _decimal(strike)
         strike_text = _decimal_text(strike_value) if strike_value is not None else "行权价未知"
         contract = f"{opt_type or '类型未知'} {strike_text}｜{exp + ' 到期' if exp else '到期日未知'}"
+        owner = str(row.get("account") or account or "").strip()
+        side = _lower(row.get("position_side") or row.get("side"))
+        label = f"{symbol or '未知标的'} {opt_type or '类型未知'} {strike_text}"
+        if owner and owner != account:
+            label = f"{owner} · {label}"
+            contract = f"{owner} · {contract}"
+        metrics = row.get("metrics") if isinstance(row.get("metrics"), Mapping) else {}
+        contract_ref = _upper(row.get("contract_symbol")) or exp or "到期日未知"
+        if side:
+            contract_ref += f" {side.upper()}"
+        complete = owner and symbol and exp and opt_type in {"PUT", "CALL"} and strike_value and strike_value > 0
+        key = (owner, _upper(row.get("market") or market), symbol, opt_type, exp, strike_text,
+               side, _upper(row.get("currency")), _upper(row.get("contract_symbol")),
+               None if complete else index)
         for alert in alerts:
             if not isinstance(alert, Mapping):
                 continue
@@ -3803,6 +4108,12 @@ def _collect_position_risk_alert_views(brief: Mapping[str, Any]) -> list[dict[st
             identity = daily_brief_position_risk_alert_identity(
                 row, account=account, market=market, alert=alert
             )
+            details = alert.get("details") if isinstance(alert.get("details"), Mapping) else {}
+            days = _decimal(row.get("dte", metrics.get("dte", details.get("dte"))))
+            dte = int(days) if days is not None and days >= 0 and days == int(days) else None
+            if dte is None and exp and exp == brief.get("market_trading_date"):
+                dte = 0
+            spot = _decimal(row.get("spot", metrics.get("spot", details.get("spot"))))
             items.append(
                 {
                     "identity": identity,
@@ -3813,10 +4124,14 @@ def _collect_position_risk_alert_views(brief: Mapping[str, Any]) -> list[dict[st
                     "holding": holding,
                     "symbol": symbol or "未知标的",
                     "contract": contract,
-                    "contract_key": tuple(
-                        _decimal_text(value) if isinstance(value, Decimal) else value
-                        for value in (*_holding_contract_key(row), _upper(row.get("contract_symbol")))
-                    ),
+                    "contract_key": key,
+                    "label": label,
+                    "contract_ref": contract_ref,
+                    "expiry_label": f"{exp} 到期" if exp else "到期日未知",
+                    "option": opt_type,
+                    "strike": strike_text,
+                    "spot": _decimal_text(spot) if spot is not None else None,
+                    "dte": dte,
                     "position_lot_id": row.get("position_lot_id"),
                 }
             )

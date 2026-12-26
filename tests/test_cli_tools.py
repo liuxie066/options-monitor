@@ -1,8 +1,8 @@
-"""Public launchers share gateway contracts without operator instance discovery."""
+"""Native CLI retirement contract for ./om tools & ./om-agent, plus preserved CLI commands."""
 from __future__ import annotations
 
+import importlib
 import json
-from datetime import datetime, timezone
 import os
 from pathlib import Path
 import subprocess
@@ -10,7 +10,6 @@ import sys
 
 import pytest
 
-from src.interfaces.agent import cli as gateway
 from src.interfaces.cli import main as cli
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -30,152 +29,158 @@ def launch(tmp_path):
     return run
 
 
-@pytest.mark.parametrize("args", [
-    ["spec"],
-    ["run", "--tool", "not_a_tool"],
-    ["run", "--tool", "symbol_resolve", "--input-json", '{"symbol":"NVDA"}'],
-    ["run", "--tool", "position_advice_evaluate", "--input-json", "{}"],
-    ["run", "--tool", "manage_symbols", "--input-json", '{"confirm":true}'],
-    ["run", "--tool", "not_a_tool", "--input-json", "{"],
-    ["run", "--tool", "not_a_tool", "--input-json", "[]"],
-    ["run", "--tool", "not_a_tool", "--input-file", "missing.json"],
-    ["run"],
-    ["run", "--tool", "not_a_tool", "--invalid"],
-    *[[command, "--market", "us", "--account-label", "sample",
-       *(["--account-type", "futu"] if command == "add-account" else [])]
-      for command in ("add-account", "edit-account", "remove-account")],
+def test_retired_gateway_files_and_package_are_removed() -> None:
+    assert not (ROOT / "om-agent").exists()
+    assert not (ROOT / "src" / "interfaces" / "agent").exists()
+    assert not (ROOT / "scripts" / "install_agent_plugin.sh").exists()
+    with pytest.raises(ModuleNotFoundError):
+        importlib.import_module("src.interfaces.agent.cli")
+
+
+@pytest.mark.parametrize("argv", [
+    ["tools", "--schema"],
+    ["--schema", "tools"],
+    ["--no-local-env-file", "tools", "--schema"],
+    ["--json", "tools", "--schema"],
+    ["tools", "spec", "--schema"],
+    ["--no-local-env-file", "--json", "tools", "run", "--schema"],
 ])
-def test_real_gateway_launchers_are_equivalent(launch, args):
-    old = launch("om-agent", *args)
-    new = launch("om", "tools", *args)
-    assert new.returncode == old.returncode
-    if old.stdout:
-        assert json.loads(new.stdout) == json.loads(old.stdout)
-        assert new.stderr == old.stderr == ""
-    else:
-        assert old.returncode == new.returncode == 2
-        assert "error:" in old.stderr and "error:" in new.stderr
-    if ("--input-json" in args and args[-1] in {"{", "[]"}) or "--input-file" in args:
-        assert json.loads(new.stdout)["error"]["code"] == "INPUT_ERROR"
-    if args == ["run", "--tool", "not_a_tool"]:
-        assert "om tools spec" in json.loads(new.stdout)["error"]["hint"]
-
-
-def test_help_and_manifest_are_offline_without_instance_discovery(monkeypatch, capsys):
+def test_tools_schema_routes_to_unknown_command_offline(monkeypatch, capsys, launch, argv) -> None:
     def forbidden(*args, **kwargs):
-        pytest.fail("help/spec attempted runtime or secret bootstrap")
+        pytest.fail("tools --schema attempted runtime or env bootstrap")
+
     monkeypatch.setattr(cli, "command_environment", forbidden)
-    monkeypatch.setattr(gateway, "bootstrap_process_env", forbidden)
-    assert cli.main(["tools", "spec"]) == 0
-    assert json.loads(capsys.readouterr().out)["tools"]
-    with pytest.raises(SystemExit) as exc:
-        cli.main(["tools", "--help"])
-    assert exc.value.code == 0
-    output = capsys.readouterr().out
-    for command in ("spec", "run", "add-account", "edit-account", "remove-account"):
-        assert command in output
+    assert cli.main(argv) == 2
+    out = capsys.readouterr()
+    assert out.err == ""
+    payload = json.loads(out.out)
+    assert payload["ok"] is False
+    assert payload["error"]["code"] == "UNKNOWN_COMMAND"
+    assert "tools" not in payload["error"]["details"]["available_resources"]
+
+    proc = launch("om", *argv)
+    assert proc.returncode == 2
+    assert proc.stderr == ""
+    sub_payload = json.loads(proc.stdout)
+    assert sub_payload["ok"] is False
+    assert sub_payload["error"]["code"] == "UNKNOWN_COMMAND"
 
 
-@pytest.mark.parametrize("command", ["add-account", "edit-account", "remove-account"])
-def test_account_gateway_preserves_preview_and_confirmation(tmp_path, monkeypatch, capsys, command):
-    env_file = tmp_path / "write.env"
-    env_file.write_text("OM_AGENT_ENABLE_WRITE_TOOLS=false\n")
-    monkeypatch.setenv("OM_ENV_FILE", str(env_file))
-    calls = []
-    monkeypatch.setattr(gateway, command.replace("-", "_"), lambda **kwargs: calls.append(kwargs) or {"dry_run": kwargs["dry_run"]})
-    argv = [command, "--market", "us", "--account-label", "sample", "--config-path", str(tmp_path / "config.yaml")]
-    if command == "add-account":
-        argv += ["--account-type", "futu"]
-    monkeypatch.setenv("OM_AGENT_ENABLE_WRITE_TOOLS", "false")
-    assert cli.main(["tools", *argv]) == 2
-    assert json.loads(capsys.readouterr().out)["error"]["code"] == "PERMISSION_DENIED"
-    assert not calls
-    assert cli.main(["tools", *argv, "--dry-run"]) == 0
-    assert json.loads(capsys.readouterr().out)["data"]["dry_run"] is True
-    monkeypatch.setenv("OM_AGENT_ENABLE_WRITE_TOOLS", "true")
-    env_file.write_text("OM_AGENT_ENABLE_WRITE_TOOLS=true\n")
-    assert cli.main(["tools", *argv]) == 2
-    assert json.loads(capsys.readouterr().out)["error"]["code"] == "CONFIRMATION_REQUIRED"
-    assert len(calls) == 1
-    assert cli.main(["tools", *argv, "--confirm"]) == 0
-    assert json.loads(capsys.readouterr().out)["data"]["dry_run"] is False
+@pytest.mark.parametrize("argv", [
+    ["tools"],
+    ["tools", "spec"],
+    ["tools", "run", "--tool", "healthcheck"],
+    ["tools", "--help"],
+    ["--no-local-env-file", "tools", "run", "--tool", "healthcheck"],
+])
+def test_tools_text_invocation_returns_retired_error_offline(monkeypatch, capsys, launch, argv) -> None:
+    def forbidden(*args, **kwargs):
+        pytest.fail("retired tools command attempted runtime or env bootstrap")
+
+    monkeypatch.setattr(cli, "command_environment", forbidden)
+    assert cli.main(argv) == 2
+    out = capsys.readouterr()
+    assert out.out == ""
+    for token in ("om tools", "om-agent", "om --schema", "SKILL.md"):
+        assert token in out.err
+
+    proc = launch("om", *argv)
+    assert proc.returncode == 2
+    assert proc.stdout == ""
+    assert "om tools" in proc.stderr
+    assert "SKILL.md" in proc.stderr
 
 
-@pytest.mark.parametrize("entry", [gateway.main, lambda args: cli.main(["tools", *args])])
-def test_explicit_env_and_payload_scope_are_not_rebound(entry, tmp_path, monkeypatch, capsys):
-    selected = tmp_path / "selected"
-    other = tmp_path / "other"
-    env_file = tmp_path / "fixture.env"
-    env_file.write_text(f"OM_RUNTIME_ROOT={selected}\nOM_SECRET_BACKEND=auto\nOM_BOT_LLM_API_KEY=ignored-fixture\n")
-    monkeypatch.setenv("OM_ENV_FILE", str(env_file))
-    monkeypatch.delenv("OM_BOT_LLM_API_KEY", raising=False)
-    # Register restoration even when the key was initially absent: bootstrap writes it.
-    monkeypatch.setenv("OM_RUNTIME_ROOT", "")
-    payload = {"config_path": str(other / "config.hk.json"), "account": "sample", "config_key": "hk"}
-    request = tmp_path / "input.json"
-    request.write_text(json.dumps(payload))
-    calls = []
-    def execute(name, body):
-        calls.append((name, body, os.environ.get("OM_RUNTIME_ROOT")))
-        assert "OM_BOT_LLM_API_KEY" not in os.environ
-        return {"ok": True, "data": body}
-    monkeypatch.setattr(gateway, "execute_tool", execute)
-    assert entry(["run", "--tool", "fixture", "--input-file", str(request), "--input-json", "{",
-                  "--env-file", str(env_file), "--no-local-env-file"]) == 0
-    assert json.loads(capsys.readouterr().out)["data"] == payload
-    assert calls == [("fixture", payload, str(selected))]
+@pytest.mark.parametrize("argv", [
+    ["tools", "spec", "--json"],
+    ["--json", "tools", "spec"],
+    ["--json", "tools", "run", "--tool", "healthcheck"],
+    ["tools", "spec", "--format", "json"],
+    ["--no-local-env-file", "--json", "tools", "run", "--tool", "healthcheck"],
+])
+def test_tools_json_invocation_returns_command_retired_offline(monkeypatch, capsys, launch, argv) -> None:
+    def forbidden(*args, **kwargs):
+        pytest.fail("retired tools --json command attempted runtime or env bootstrap")
+
+    monkeypatch.setattr(cli, "command_environment", forbidden)
+    assert cli.main(argv) == 2
+    out = capsys.readouterr()
+    assert out.err == ""
+    payload = json.loads(out.out)
+    assert payload["ok"] is False
+    assert payload["error"]["code"] == "COMMAND_RETIRED"
+    assert payload["error"]["details"] == {"retired_command": "tools", "replacement": "om --schema"}
+    assert "SKILL.md" in payload["error"]["hint"]
+
+    proc = launch("om", *argv)
+    assert proc.returncode == 2
+    assert proc.stderr == ""
+    sub_payload = json.loads(proc.stdout)
+    assert sub_payload["ok"] is False
+    assert sub_payload["error"]["code"] == "COMMAND_RETIRED"
 
 
-def test_task_help_identifies_gateway_and_bot(launch):
+def test_task_help_identifies_native_cli_and_bot(launch) -> None:
     out = launch("om", "help")
     assert out.returncode == 0
-    for text in ("om tools", "om bot", "om scan", "position-advice", "om agent", "om assistant"):
+    for text in ("om --version", "om --schema", "SKILL.md", "om bot", "om scan", "position-advice", "om agent", "om assistant"):
         assert text in out.stdout
-    assert "tools" in launch("om", "help", "all").stdout
+    assert "om tools" not in out.stdout
+    assert "om-agent" not in out.stdout
+    full = launch("om", "help", "all")
+    assert full.returncode == 0
+    assert ",tools," not in full.stdout
 
 
-@pytest.mark.parametrize("args", [
-    ["run", "--tool", "fixture", "--input-json", "{}", "--input-file", "request.json",
-     "--env-file", "settings.env", "--no-local-env-file"],
-    *[[command, "--market", "hk", "--account-label", "sample", "--config-yaml", "instance/config.yaml",
-       "--rebuild-runtime-root", "instance", "--dry-run", "--confirm",
-       *(["--account-type", "futu", "--futu-acc-id", "123456", "--futu-host", "offline.invalid", "--futu-port", "11111"]
-         if command != "remove-account" else [])]
-      for command in ("add-account", "edit-account", "remove-account")],
-])
-def test_all_gateway_options_share_the_same_parser(args):
-    old = vars(gateway.parse_args(args))
-    new = vars(cli.parse_args(["tools", *args]))
-    assert new.pop("command") == "tools"
-    assert new.pop("tools_command") == old.pop("command")
-    assert new == old
-
-
-def test_real_gateway_config_selection_stays_in_explicit_instances(launch, tmp_path):
+def test_real_native_symbols_show_stays_in_explicit_instances(launch, tmp_path) -> None:
+    from datetime import datetime, timezone
     from test_agent_plugin_smoke import _minimal_cfg
 
+    # Seed a separate ambient default instance with a distinct strike to prove explicit --config-path binding.
+    default_root = tmp_path / "default"
+    default_root.mkdir()
+    default_cfg = _minimal_cfg()
+    default_cfg["symbols"][0]["sell_put"]["max_strike"] = 999
+    (default_root / "config.us.json").write_text(json.dumps(default_cfg), encoding="utf-8")
+    default_before = {p: p.read_bytes() for p in default_root.iterdir()}
+
+    instances: list[tuple[Path, Path, int]] = []
     for label, strike in (("one", 111), ("two", 222)):
         root = tmp_path / label
         root.mkdir()
         cfg = _minimal_cfg()
         cfg["symbols"][0]["sell_put"]["max_strike"] = strike
         path = root / "config.us.json"
-        path.write_text(json.dumps(cfg))
-        request = root / "request.json"
-        request.write_text(json.dumps({"config_path": str(path), "symbol": "NVDA", "strategy": "csp", "field": "max_strike"}))
+        path.write_text(json.dumps(cfg), encoding="utf-8")
+        instances.append((root, path, strike))
+
+    for root, path, strike in instances:
         before = {p: p.read_bytes() for p in root.iterdir()}
         started = datetime.now(timezone.utc)
-        old = launch("om-agent", "run", "--tool", "symbol_config_read", "--input-file", str(request))
-        new = launch("om", "tools", "run", "--tool", "symbol_config_read", "--input-file", str(request))
-        assert old.returncode == new.returncode == 0, (old.stdout, new.stdout)
-        old_data, new_data = json.loads(old.stdout), json.loads(new.stdout)
-        # Each real invocation owns its read timestamp; all other facts must match.
-        for response in (old_data, new_data):
-            observed = datetime.fromisoformat(response["data"]["freshness"].pop("as_of"))
-            assert started <= observed <= datetime.now(timezone.utc)
-        assert old_data == new_data
-        assert new_data["data"]["value"] == strike
+        proc = launch(
+            "om",
+            "--no-local-env-file",
+            "symbols",
+            "show",
+            "NVDA",
+            "--config-path",
+            str(path),
+            "--strategy",
+            "csp",
+            "--field",
+            "max_strike",
+            "--json",
+        )
+        assert proc.returncode == 0 and proc.stderr == "", (proc.stdout, proc.stderr)
+        response = json.loads(proc.stdout)
+        assert response["ok"] is True
+        assert response["data"]["found"] is True
+        assert response["data"]["value"] == strike
+        observed = datetime.fromisoformat(response["data"]["freshness"]["as_of"])
+        assert started <= observed <= datetime.now(timezone.utc)
         assert before == {p: p.read_bytes() for p in root.iterdir()}
+
+    assert default_before == {p: p.read_bytes() for p in default_root.iterdir()}
 
 
 @pytest.mark.parametrize("mode", ["text", "json"])

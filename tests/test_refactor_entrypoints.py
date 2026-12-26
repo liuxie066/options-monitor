@@ -57,9 +57,15 @@ def test_shell_entrypoints_work_outside_repo_cwd(tmp_path: Path) -> None:
     full = _run([str((ROOT / "om").resolve()), "help", "all"], cwd=tmp_path, check=True)
     assert full.stdout.startswith("usage: om ") and "trade-events" in full.stdout
 
-    agent_proc = _run([str((ROOT / "om-agent").resolve()), "spec"], cwd=tmp_path, check=True)
-    payload = json.loads(agent_proc.stdout)
-    assert payload["name"] == "options-monitor-local-tools"
+    version_proc = _run([str((ROOT / "om").resolve()), "--version", "--json"], cwd=tmp_path, check=True)
+    version_payload = json.loads(version_proc.stdout)
+    assert version_payload["ok"] is True and version_payload["data"]["network_checked"] is False
+
+    schema_proc = _run([str((ROOT / "om").resolve()), "--schema"], cwd=tmp_path, check=True)
+    schema_payload = json.loads(schema_proc.stdout)
+    assert schema_payload["cli"] == "om"
+    assert schema_payload["legacy_compat_entries"] == []
+    assert not (ROOT / "om-agent").exists()
 
 
 def test_unified_tick_help_works() -> None:
@@ -74,11 +80,15 @@ def test_unified_cli_validate_command_works_with_example_config(example_config_p
     assert payload["ok"] is True
 
 
-def test_agent_interface_spec_outputs_manifest() -> None:
-    proc = _run([sys.executable, "-m", "src.interfaces.agent.cli", "spec"], check=True)
+def test_cli_schema_outputs_native_resources_and_retired_agent_cli_is_gone() -> None:
+    proc = _cli("--schema")
     payload = json.loads(proc.stdout)
-    assert payload["name"] == "options-monitor-local-tools"
-    assert any(str(item.get("name")) == "healthcheck" for item in payload.get("tools", []))
+    assert payload["cli"] == "om"
+    assert "healthcheck" in payload["resources"]
+    assert payload["legacy_compat_entries"] == []
+
+    retired = _run([sys.executable, "-m", "src.interfaces.agent.cli", "spec"], check=False)
+    assert retired.returncode != 0
 
 
 def test_unified_cli_scan_pipeline_command_exposes_canonical_flags() -> None:

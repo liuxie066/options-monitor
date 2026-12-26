@@ -20,7 +20,7 @@ from src.application.notification_delivery_adapter import (
     select_notification_delivery_adapter,
 )
 from src.application.notification_shells import render_receipt
-from src.application.report_formatting import attribution_pending_text
+from src.application.report_formatting import attribution_pending_text, native_option_amount
 from src.application.trades.deal_identity import broker_deal_key
 from src.application.trades.inbox import TradePayloadClaimLost
 from src.application.ledger.api import (
@@ -32,6 +32,7 @@ from src.application.system_alerts import report_system_meta_signal
 
 
 MAX_LIFECYCLE_BATCH_DISPLAY_ITEMS = 12
+MAX_ATTRIBUTION_RECEIPT_CANDIDATES = 4
 
 
 def trade_receipt_delivery_is_current(
@@ -992,21 +993,51 @@ def build_trade_intake_receipt_message(
                        or (check.get("observed") or {}).get("observed_mismatch_count", 0) > 0 for check in checks)
         fields.append(("持仓核对", "OM 与 OpenD 持仓存在差异，需核对" if mismatch else "OpenD 对照尚未完成，成交已记录"))
     attribution = result.get("attribution_result") or {}
+    pending_candidate_rows: list[str] = []
     if attribution.get("status"):
         status = attribution["status"]
         candidates = list(attribution.get("candidate_ids") or [])
+        reasons = set(attribution.get("reason_codes") or ())
+        auto_committing = bool(
+            attribution.get("rules_enabled")
+            and attribution.get("selected_candidate_id")
+            and "awaiting_ledger_commit" in reasons
+        )
+        auto_narrowed_pending_capacity = bool(
+            attribution.get("rules_enabled")
+            and reasons == {"capacity_authority_unavailable", "wheel_call_narrowed_by_cost_floor_and_scan"}
+        )
+        observation_only_missing = bool(
+            "capacity_authority_unavailable" in reasons
+            and all(
+                code in {"capacity_authority_unavailable", "position_snapshot_unavailable"}
+                or code.startswith(("missing:", "invalid:", "snapshot_"))
+                for code in reasons
+            )
+        )
+        single_pending_capacity = bool(
+            attribution.get("rules_enabled")
+            and len(candidates) == 1
+            and observation_only_missing
+        )
         origin = {"rule": "按规则", "intent": "按已登记意图", "manual": "经人工确认", "inherited": "沿用已记录关系"}.get(attribution.get("origin"), "已记录")
         text = {"linked": f"{origin}关联 {str(attribution.get('strategy') or '策略').title()}",
                 "ordinary": "普通单腿" + ("（经人工确认）" if attribution.get("origin") == "manual" else "；当前没有策略匹配"),
                 "pending": "成交已入账，" + attribution_pending_text(attribution),
                 "conflict": "成交已入账，" + attribution_pending_text(attribution) + "；暂停相关 Wheel 新增建议", "not_applicable": "本次无需新增策略归属"}.get(status, "尚未评估")
-        if status in {"pending", "conflict"} and len(candidates) > 1:
+        if status in {"pending", "conflict"} and len(candidates) > 1 and not (
+            auto_committing or auto_narrowed_pending_capacity
+        ):
             text += f"（{len(candidates)} 个候选）"
         fields.append(("策略", text))
         if status in {"pending", "conflict"}:
             if not attribution.get("rules_enabled"):
                 fields.append(("自动归属", "该成交发生时尚未完成当前规则切换；需人工核对。"))
             fields.append(("查询入口", "OM Bot：查看成交归属"))
+            if status == "pending" and not (
+                auto_committing or auto_narrowed_pending_capacity or single_pending_capacity
+            ):
+                pending_candidate_rows = _pending_attribution_candidate_rows(attribution)
         coverage = attribution.get("coverage") or {}
         if coverage:
             put = attribution.get("direction") == "put"
@@ -1065,6 +1096,8 @@ def build_trade_intake_receipt_message(
             sections.append(("可选批次", rows))
     if not sections:
         fields.append(("编号", f"`{deal_id}`"))
+    if pending_candidate_rows:
+        sections.append(("待归属候选", pending_candidate_rows))
     return render_receipt(
         account=account,
         receipt_type="成交",
@@ -1226,6 +1259,97 @@ def _assigned_stock_candidate_lines(diagnostics: dict[str, Any]) -> list[str]:
             parts.append(f"不符合：{', '.join(reject_reasons)}")
         lines.append("；".join(parts))
     return lines
+
+
+def _strip_branch_prefix(branch_id: str) -> str:
+    text = str(branch_id or "").strip()
+    for prefix in ("wheel:", "wheel-branch:", "assigned-stock-"):
+        if text.startswith(prefix) and len(text) > len(prefix):
+            text = text[len(prefix):]
+    return text
+
+
+def _format_short_branch_labels(items: list[dict[str, Any]]) -> list[str]:
+    cores = [_strip_branch_prefix(str(item.get("wheel_branch_id") or "")) for item in items]
+    labels = [core if len(core) <= 12 else f"…{core[-6:]}" for core in cores]
+    if len(set(labels)) == len(labels):
+        return labels
+    counts: dict[str, int] = {}
+    for label in labels:
+        counts[label] = counts.get(label, 0) + 1
+    resolved = list(labels)
+    for idx, core in enumerate(cores):
+        if counts.get(resolved[idx], 0) <= 1 or len(core) <= 12:
+            continue
+        resolved[idx] = f"{core[:4]}…{core[-6:]}"
+    if len(set(resolved)) == len(resolved):
+        return resolved
+    # Extreme fallback when long IDs share both prefix and suffix: find minimal differing middle window.
+    prev_resolved = list(resolved)
+    counts.clear()
+    for label in prev_resolved:
+        counts[label] = counts.get(label, 0) + 1
+    for idx, core in enumerate(cores):
+        if counts.get(prev_resolved[idx], 0) <= 1:
+            continue
+        others = [cores[j] for j in range(len(cores)) if j != idx and prev_resolved[j] == prev_resolved[idx]]
+        diff_pos = next(
+            (pos for pos in range(len(core)) if any(pos >= len(other) or other[pos] != core[pos] for other in others)),
+            0,
+        )
+        start = max(0, diff_pos - 2)
+        snippet = core[start:start + 8]
+        resolved[idx] = f"…{snippet}…" if start > 0 and start + 8 < len(core) else f"…{snippet}"
+    return resolved
+
+
+def _pending_attribution_candidate_rows(attribution: dict[str, Any]) -> list[str]:
+    raw_summaries = attribution.get("candidate_summaries")
+    if not isinstance(raw_summaries, list):
+        return []
+    summaries = [
+        item for item in raw_summaries
+        if isinstance(item, dict) and str(item.get("wheel_branch_id") or "").strip()
+    ]
+    if not summaries:
+        return []
+    shown = summaries[:MAX_ATTRIBUTION_RECEIPT_CANDIDATES]
+    labels = _format_short_branch_labels(shown)
+    default_direction = str(attribution.get("direction") or "").strip().lower()
+    rows: list[str] = []
+    for idx, (item, label) in enumerate(zip(shown, labels), start=1):
+        direction = str(item.get("direction") or default_direction or "").strip().lower()
+        parts: list[str] = [f"分支 {label}"]
+        if direction != "put":
+            cost_val = item.get("cost_per_share")
+            ccy = _optional_str(item.get("currency"))
+            if cost_val is not None and ccy:
+                formatted_cost = native_option_amount(cost_val, ccy, quote=True)
+                if formatted_cost != "—":
+                    parts.append(f"成本 {formatted_cost}/股")
+            available_shares = item.get("available_shares")
+            if available_shares is not None:
+                parts.append(f"空闲 {int(available_shares)} 股")
+            scan_hit = item.get("scan_recommendation_matched") is True
+            meets_floor = item.get("meets_cost_floor")
+            if scan_hit and meets_floor is False:
+                parts.append("命中今日推荐 · 低于成本底线")
+            elif scan_hit:
+                parts.append("命中今日推荐")
+            elif meets_floor is True:
+                parts.append("符合成本底线")
+            elif meets_floor is False:
+                parts.append("低于成本底线")
+        else:
+            available_contracts = item.get("available_contracts")
+            if available_contracts is not None:
+                parts.append(f"空闲 {int(available_contracts)} 张")
+        rows.append(f"{idx}｜" + " · ".join(parts))
+    candidate_ids = attribution.get("candidate_ids")
+    total = max(len(summaries), len(candidate_ids) if isinstance(candidate_ids, list) else 0)
+    if total > len(shown):
+        rows.append(f"余量｜另有 {total - len(shown)} 个候选，请在 OM Bot 查看全部并确认")
+    return rows
 
 
 def _optional_str(value: Any) -> str | None:

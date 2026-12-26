@@ -28,8 +28,11 @@ def strict_price(marks, *, instrument_key, at_ms, account, broker, balance_bound
         try:
             raw = row.get("raw")
             if raw is None:
-                raw = json.loads(row.get("raw_json") or "{}")
-                raw = raw.get("raw", raw) if isinstance(raw, dict) else raw
+                if "raw_json" in row:
+                    raw = json.loads(row["raw_json"])
+                    raw = raw.get("raw", raw) if isinstance(raw, dict) else raw
+                else:
+                    raw = {}
             if not isinstance(raw, dict):
                 raise ValueError("invalid mark metadata")
             owner = raw.get("account", row.get("account"))

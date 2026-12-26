@@ -40,16 +40,16 @@ def quote():
     ("2026-10-08T09:29:00", "holiday_carried"),
     ("2026-10-08T09:30:00", None),
     ("2026-10-09T10:00:00", None),
-    ("2027-01-01T10:00:00", None),
+    ("2028-01-01T10:00:00", None),
     ("2026-09-30T13:59:00", None),
 ])
 def test_current_and_historical_consumers_share_quote_eligibility(instant, quality):
-    facts = cash_fx_observation_facts(quote(), observed_at_ms=ms("2027-01-02T10:00:00"))
+    facts = cash_fx_observation_facts(quote(), observed_at_ms=ms("2028-01-02T10:00:00"))
     current = fx.rates_for_purpose(quote(), purpose="capacity", now=at(instant))
     conversion = build_cash_conversion(
         cash_fact_id="gross:1", amount="100", currency="HKD",
         fx_payload={"fx_rate_facts": facts}, effective_at_ms=ms(instant),
-        observed_at_ms=ms("2027-01-02T10:00:00"),
+        observed_at_ms=ms("2028-01-02T10:00:00"),
     )
     assert bool(current) == bool(quality)
     assert conversion["status"] == ("observed" if quality else "pending")
@@ -60,10 +60,117 @@ def test_current_and_historical_consumers_share_quote_eligibility(instant, quali
         assert validate_observed_cash_conversion(
             conversion, cash_fact_id="gross:1", native_amount="100", native_currency="HKD", effective_at_ms=ms(instant),
         ) == (Decimal("92"), None)
-        tampered = {**conversion, "rate_observed_at_ms": ms("2027-01-03T10:00:00")}
+        tampered = {**conversion, "rate_observed_at_ms": ms("2028-01-03T10:00:00")}
         assert validate_observed_cash_conversion(
             tampered, cash_fact_id="gross:1", native_amount="100", native_currency="HKD", effective_at_ms=ms(instant),
         )[1] == "fx_provenance_invalid"
+
+
+@pytest.mark.parametrize(
+    "quoted_text,instant,quality",
+    [
+        ("2026-12-31T15:00:00", "2027-01-01T10:00:00", "holiday_carried"),
+        ("2026-12-31T15:00:00", "2027-01-04T09:29:00", "holiday_carried"),
+        ("2026-12-31T15:00:00", "2027-01-04T09:30:00", None),
+        ("2027-01-04T09:45:00", "2027-01-04T10:00:00", "fresh"),
+        ("2027-12-31T15:00:00", "2028-01-01T10:00:00", None),
+    ],
+)
+def test_cross_year_2026_to_2027_and_2028_unknown_calendar_consumers_share_eligibility(quoted_text, instant, quality):
+    payload = {"pairs": {pair: {
+        "rate": rate, "source": "tencent_quote",
+        "quote_at_utc": at(quoted_text).isoformat(),
+        "observed_at_utc": at(quoted_text).isoformat(),
+    } for pair, rate in (("USDCNY", 7.2), ("HKDCNY", 0.92))}}
+    captured = ms("2028-01-02T10:00:00")
+    facts = cash_fx_observation_facts(payload, observed_at_ms=captured)
+    current = fx.rates_for_purpose(payload, purpose="capacity", now=at(instant))
+    conversion = build_cash_conversion(
+        cash_fact_id="gross:cross-year", amount="100", currency="HKD",
+        fx_payload={"fx_rate_facts": facts}, effective_at_ms=ms(instant),
+        observed_at_ms=captured,
+    )
+    assert bool(current) == bool(quality)
+    assert conversion["status"] == ("observed" if quality else "pending")
+    if quality:
+        assert conversion["rate_quote_quality"] == quality
+        roundtripped = json.loads(json.dumps(conversion))
+        assert validate_observed_cash_conversion(
+            roundtripped,
+            cash_fact_id="gross:cross-year",
+            native_amount="100",
+            native_currency="HKD",
+            effective_at_ms=ms(instant),
+        ) == (Decimal("92"), None)
+
+
+def test_legacy_2026_calendar_evidence_remains_valid_for_2026_and_rejected_for_2027():
+    from domain.domain.fx_quote_policy import HOLIDAY_SOURCE_2026, MARKET_HOURS_SOURCE
+    from src.application.ledger.order_fee_migration import _conversion_for_amount
+
+    legacy_2026_calendar = {
+        "year": 2026,
+        "market_hours_source": MARKET_HOURS_SOURCE,
+        "holiday_source": HOLIDAY_SOURCE_2026,
+    }
+    instant_2026 = ms("2026-10-07T12:00:00")
+    persisted_2026 = build_cash_conversion(
+        cash_fact_id="option_fee_cash:legacy-2026", amount="-1", currency="USD",
+        fx_payload={"fx_rate_facts": cash_fx_observation_facts(quote(), observed_at_ms=instant_2026)},
+        effective_at_ms=instant_2026, observed_at_ms=instant_2026,
+    )
+    persisted_2026["fx_calendar"] = dict(legacy_2026_calendar)
+    persisted_2026 = json.loads(json.dumps(persisted_2026))
+    assert validate_observed_cash_conversion(
+        persisted_2026,
+        cash_fact_id="option_fee_cash:legacy-2026",
+        native_amount="-1",
+        native_currency="USD",
+        effective_at_ms=instant_2026,
+    ) == (Decimal("-7.2"), None)
+
+    revised = _conversion_for_amount(
+        fact_id="option_fee_cash:legacy-2026",
+        amount=Decimal("-2"),
+        currency="USD",
+        effective_at_ms=instant_2026,
+        previous=persisted_2026,
+        previous_amount=Decimal("-1"),
+        applied_at_ms=ms("2027-01-05T12:00:00"),
+    )
+    assert revised["fx_calendar"] == legacy_2026_calendar
+    assert validate_observed_cash_conversion(
+        revised,
+        cash_fact_id="option_fee_cash:legacy-2026",
+        native_amount="-2",
+        native_currency="USD",
+        effective_at_ms=instant_2026,
+    ) == (Decimal("-14.4"), None)
+
+    # A 2027 or cross-year conversion must not accept legacy 2026-only calendar evidence.
+    for quoted_text, event_text in (
+        ("2026-12-31T15:00:00", "2027-01-01T10:00:00"),
+        ("2027-01-04T09:45:00", "2027-01-04T10:00:00"),
+    ):
+        payload = {"pairs": {pair: {
+            "rate": rate, "source": "tencent_quote",
+            "quote_at_utc": at(quoted_text).isoformat(),
+            "observed_at_utc": at(quoted_text).isoformat(),
+        } for pair, rate in (("USDCNY", 7.2), ("HKDCNY", 0.92))}}
+        event_ms = ms(event_text)
+        conversion = build_cash_conversion(
+            cash_fact_id="gross:2027-legacy-reject", amount="100", currency="HKD",
+            fx_payload={"fx_rate_facts": cash_fx_observation_facts(payload, observed_at_ms=event_ms)},
+            effective_at_ms=event_ms, observed_at_ms=event_ms,
+        )
+        conversion["fx_calendar"] = dict(legacy_2026_calendar)
+        assert validate_observed_cash_conversion(
+            conversion,
+            cash_fact_id="gross:2027-legacy-reject",
+            native_amount="100",
+            native_currency="HKD",
+            effective_at_ms=event_ms,
+        ) == (None, "fx_provenance_invalid")
 
 
 def test_read_only_compatibility_loader_uses_calendar_instead_of_age_cutoff(tmp_path, monkeypatch):
@@ -345,7 +452,7 @@ class TestMarketCashConversionCharacterization:
         [
             "2026-10-08T09:30:00",
             "2026-10-09T10:00:00",
-            "2027-01-01T10:00:00",
+            "2028-01-01T10:00:00",
             "2026-09-30T13:59:59.999",
         ],
         ids=["reopening", "session-gap", "unknown-calendar", "future-quote"],

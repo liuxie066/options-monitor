@@ -327,6 +327,7 @@ class PutCapacityInputs:
     fx_status: str | None = None
     unavailable_reason: str | None = None
     cross_currency_fx_haircut_pct: float = 0.0
+    blocked_currencies: tuple[str, ...] = ()
     prepare_headroom: bool = field(default=False, kw_only=True)
 
 
@@ -362,6 +363,7 @@ def calculate_capacity(
             cash_required_native=None if capacity_inputs.prepare_headroom and required > 0 else required,
             fx_status=capacity_inputs.fx_status,
             cross_currency_fx_haircut_pct=capacity_inputs.cross_currency_fx_haircut_pct,
+            blocked_currencies=capacity_inputs.blocked_currencies,
             convert_currency=lambda amount, source, target: exchange_rate_converter.convert(
                 amount, from_ccy=source, to_ccy=target,
             ),
@@ -372,8 +374,16 @@ def calculate_capacity(
             out["headroom"] = headroom
         available = headroom.available and free is not None and not capacity_inputs.unavailable_reason
         free = free if available else None
+        basis_prefix = (
+            "same_currency_isolated"
+            if capacity_inputs.blocked_currencies
+            else "same_currency_then_fx"
+        )
         capacity = compute_sell_put_cash_capacity(
-            cash_required_native=required, cash_free_effective_native=free, cash_native_currency=native,
+            cash_required_native=required,
+            cash_free_effective_native=free,
+            cash_native_currency=native,
+            native_basis_prefix=basis_prefix,
         )
         out.update({
             "put_cash_required": required, "put_cash_free": free,
@@ -611,15 +621,34 @@ def _contract_id(row):
     return str(row.get("contract_symbol") or row.get("option_symbol") or "").strip()
 
 
-def rank_candidates(rows: list[dict[str, Any]], *, mode: str,
-                    strategy: ResolvedStrategy | None = None) -> list[dict[str, Any]]:
-    """Dispatch evaluated rows without screening again or changing baseline tail order."""
+def _strategy_conflicts_with_bound(
+    strategy: ResolvedStrategy,
+    bound: list[ResolvedStrategy],
+    *,
+    mode: str,
+) -> bool:
+    if strategy.mode != mode:
+        return True
+    expected = (strategy.descriptor, strategy.ranking_profile, strategy.account, strategy.market)
+    for item in bound:
+        actual = (item.descriptor, item.ranking_profile, item.account, item.market)
+        if actual != expected:
+            return True
+    return False
+
+
+def _resolve_ranking_strategy(
+    rows: list[dict[str, Any]],
+    *,
+    mode: str,
+    strategy: ResolvedStrategy | None,
+) -> ResolvedStrategy | None:
     identities = [_validated_strategy_identity(row, mode=mode) for row in rows]
     ranking_profile_from_identities(identities)
     # Row-specific market/account checks ran above. Restore each distinct transported
     # policy once; JSON retains distinctions such as a boolean versus a number.
-    seen = set()
-    bound = []
+    seen: set[str] = set()
+    bound: list[ResolvedStrategy] = []
     for identity in identities:
         if identity is None:
             continue
@@ -627,52 +656,123 @@ def rank_candidates(rows: list[dict[str, Any]], *, mode: str,
         if encoded not in seen:
             bound.append(_restore_strategy(identity))
             seen.add(encoded)
-    if strategy is not None:
-        if strategy.mode != mode or any(
-            item.descriptor != strategy.descriptor or item.ranking_profile != strategy.ranking_profile
-            or (item.account, item.market) != (strategy.account, strategy.market) for item in bound
-        ):
-            raise ValueError("ranking strategy conflicts with candidate identity")
-    elif bound:
-        strategy = bound[0]
     if strategy is None:
-        return rank_candidate_rows(rows, mode=mode)
-    descriptor = _execution_template(strategy)
-    if not rows:
-        return []
-    if descriptor.rank is _baseline_rank:
-        for row in rows:
-            _validate_builtin_facts(row)
-        originals = dict.fromkeys(_contract_id(row) for row in rows)
-    else:
-        originals = {_contract_id(row): _stable(row) for row in rows}
+        return bound[0] if bound else None
+    if _strategy_conflicts_with_bound(strategy, bound, mode=mode):
+        raise ValueError("ranking strategy conflicts with candidate identity")
+    return strategy
+
+
+def _copy_ranking_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    if type(rows) is list:
+        supplied: list[dict[str, Any]] = []
+        memo: dict[int, Any] = {id(rows): supplied}
+        supplied.extend(_copy_candidate_facts(row, memo) for row in rows)
+        return supplied
+    return deepcopy(rows)
+
+
+def _rank_builtin_candidates(
+    rows: list[dict[str, Any]],
+    *,
+    descriptor: StrategyTemplate,
+    mode: str,
+    ranking_profile: str,
+    only_top: bool,
+    read_only: bool,
+) -> list[dict[str, Any]]:
+    for row in rows:
+        _validate_builtin_facts(row)
+    originals = dict.fromkeys(_contract_id(row) for row in rows)
     if len(originals) != len(rows) or "" in originals:
         raise ValueError("duplicate or missing ranking contract identity")
-    if type(rows) is list:
-        supplied = []
-        memo = {id(rows): supplied}
-        supplied.extend(_copy_candidate_facts(row, memo) for row in rows)
-    else:
-        supplied = deepcopy(rows)
-    ranked = descriptor.rank(supplied, mode=mode, ranking_profile=strategy.ranking_profile)
-    if descriptor.rank is _baseline_rank:
-        return ranked
-    if len(supplied) != len(originals) or any(
-        _stable(row) != expected for row, expected in zip(supplied, originals.values())
-    ):
+    if only_top or read_only:
+        # Only the built-in can safely rank shared facts. Snapshot sealing
+        # projects identifiers immediately, while summaries keep a detached winner.
+        ranked = descriptor.rank(rows, mode=mode, ranking_profile=ranking_profile)
+        return [_copy_candidate_facts(ranked[0])] if only_top else ranked
+    supplied = _copy_ranking_rows(rows)
+    return descriptor.rank(supplied, mode=mode, ranking_profile=ranking_profile)
+
+
+def _ensure_ranking_inputs_unmutated(
+    supplied: list[dict[str, Any]],
+    originals: dict[str, Any],
+) -> None:
+    if len(supplied) != len(originals):
         raise ValueError("template mutated frozen facts or configuration")
-    if not isinstance(ranked, list) or any(not isinstance(row, dict) for row in ranked):
-        raise ValueError("template ranking must be a permutation")
+    for row, expected in zip(supplied, originals.values()):
+        if _stable(row) != expected:
+            raise ValueError("template mutated frozen facts or configuration")
+
+
+def _ensure_ranked_permutation(
+    ranked: list[dict[str, Any]],
+    *,
+    supplied: list[dict[str, Any]],
+    originals: dict[str, Any],
+) -> None:
     # Most rankers reorder the verified rows. Only independently returned copies
     # require another comparison of every nested fact.
     verified = dict(zip(originals, supplied))
     returned = {_contract_id(row): row for row in ranked}
-    if len(ranked) != len(rows) or returned.keys() != originals.keys() or any(
-        row is not verified[key] and _stable(row) != originals[key]
-        for key, row in returned.items()
-    ):
+    if len(ranked) != len(originals) or returned.keys() != originals.keys():
         raise ValueError("template ranking changed candidate membership or facts")
-    return ranked
+    for key, row in returned.items():
+        if row is not verified[key] and _stable(row) != originals[key]:
+            raise ValueError("template ranking changed candidate membership or facts")
+
+
+def _rank_custom_template_candidates(
+    rows: list[dict[str, Any]],
+    *,
+    descriptor: StrategyTemplate,
+    mode: str,
+    ranking_profile: str,
+    only_top: bool,
+) -> list[dict[str, Any]]:
+    originals = {_contract_id(row): _stable(row) for row in rows}
+    if len(originals) != len(rows) or "" in originals:
+        raise ValueError("duplicate or missing ranking contract identity")
+    supplied = _copy_ranking_rows(rows)
+    ranked = descriptor.rank(supplied, mode=mode, ranking_profile=ranking_profile)
+    _ensure_ranking_inputs_unmutated(supplied, originals)
+    if not isinstance(ranked, list):
+        raise ValueError("template ranking must be a permutation")
+    for row in ranked:
+        if not isinstance(row, dict):
+            raise ValueError("template ranking must be a permutation")
+    _ensure_ranked_permutation(ranked, supplied=supplied, originals=originals)
+    return ranked[:1] if only_top else ranked
+
+
+def rank_candidates(rows: list[dict[str, Any]], *, mode: str,
+                    strategy: ResolvedStrategy | None = None,
+                    only_top: bool = False, read_only: bool = False) -> list[dict[str, Any]]:
+    """Rank the complete group. Read-only consumers may receive original rows."""
+    strategy = _resolve_ranking_strategy(rows, mode=mode, strategy=strategy)
+    if strategy is None:
+        ranked = rank_candidate_rows(rows, mode=mode)
+        return ranked[:1] if only_top else ranked
+    descriptor = _execution_template(strategy)
+    if not rows:
+        return []
+    if descriptor.rank is _baseline_rank:
+        return _rank_builtin_candidates(
+            rows,
+            descriptor=descriptor,
+            mode=mode,
+            ranking_profile=strategy.ranking_profile,
+            only_top=only_top,
+            read_only=read_only,
+        )
+    return _rank_custom_template_candidates(
+        rows,
+        descriptor=descriptor,
+        mode=mode,
+        ranking_profile=strategy.ranking_profile,
+        only_top=only_top,
+    )
 
 
 def explain_rank(row: dict[str, Any], *, mode: str) -> dict[str, Any]:
@@ -682,6 +782,7 @@ def explain_rank(row: dict[str, Any], *, mode: str) -> dict[str, Any]:
 
 def explain_ranked_candidates(
     rows: list[dict[str, Any]], *, mode: str, only_contract: str | None = None,
+    read_only: bool = False,
 ) -> dict[str, dict[str, Any]]:
     """Internal batch path: callers supply the complete, pre-truncation accepted set."""
     ranking_profile_from_identities([_validated_strategy_identity(row, mode=mode) for row in rows])
@@ -700,17 +801,26 @@ def explain_ranked_candidates(
                 continue
             # Do not deepcopy the complete group's candidate map once per explanation.
             row_evaluation = {**evaluation, "candidates": {contract: evaluation["candidates"][contract]}}
-            explanations[contract] = _explain_rank(row, mode=mode, group_evaluation=row_evaluation)
+            explanations[contract] = _explain_rank(
+                row, mode=mode, group_evaluation=row_evaluation, read_only=read_only,
+            )
     return explanations
 
 
-def _explain_rank(row: dict[str, Any], *, mode: str, group_evaluation=None) -> dict[str, Any]:
+def _explain_rank(row: dict[str, Any], *, mode: str, group_evaluation=None,
+                  read_only: bool = False) -> dict[str, Any]:
     strategy = validate_strategy_identity(row, mode=mode)
     if strategy is None:
         return explain_candidate_rank(row, mode=mode)
     operation = _execution_template(strategy).explain
-    extra = {"group_evaluation": group_evaluation} if operation is _baseline_explain else {}
-    result = _invoke(operation, row, mode=mode, cfg=strategy.config, **extra)
+    if operation is _baseline_explain:
+        # The sealer only reads this explanation before its JSON round trip.
+        _validate_builtin_facts(row)
+        result = operation(row, mode=mode, cfg=strategy.config, group_evaluation=group_evaluation)
+        if not read_only:
+            result = deepcopy(result)
+    else:
+        result = _invoke(operation, row, mode=mode, cfg=strategy.config)
     if (not isinstance(result, dict) or not isinstance(result.get("primary_drivers"), list)
             or not all(isinstance(item, str) for item in result["primary_drivers"])
             or not isinstance(result.get("rank_reason"), str)):

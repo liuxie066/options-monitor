@@ -11,7 +11,6 @@ from src.application.bot.control.capability_catalog import spec_by_intent
 from src.application.bot.control.contracts import BotInboundRequest, BotSafetyClass, ControlCommand
 from src.application.bot.control.attribution_operations import handle_attribution_operation
 from src.application.bot.control.manual_trade_operations import handle_manual_trade_operation
-from src.application.bot.control.model_operations import handle_model_operation
 from src.application.bot.control.monitor_run_operations import handle_monitor_run_operation
 from src.application.bot.control.operation_store import InboundOperationStore
 from src.application.bot.control.policy import enforce_tool_allowed
@@ -20,6 +19,7 @@ from src.application.bot.control.renderer import HELP_TEXT, render_inbound_text,
 from src.application.bot.control.symbol_operations import handle_symbol_operation
 from src.application.bot.control.tool_bindings import binding_for_intent, config_required_intent_names
 from src.application.bot.control.upgrade_operations import handle_upgrade_operation
+from src.application.runtime_config_freshness import market_from_runtime_config_path
 from src.application.tool_execution import execute_tool
 
 
@@ -32,7 +32,6 @@ _OPERATION_TOOLS = frozenset(
         "inbound.attribution",
         "inbound.symbols",
         "inbound.upgrade",
-        "inbound.model",
         "inbound.monitor_run",
     }
 )
@@ -293,9 +292,19 @@ def _tool_payload(
                 config_key, _path, _authority = resolve_trusted_config_scope(config_key=None, config_path=request.config_path)
             except (BotConfigScopeError, OSError, RuntimeError) as exc:
                 raise AgentToolError("SCOPE_ERROR", "Performance query runtime scope is unavailable.") from exc
-            if request.config_key and request.config_key != config_key:
+            normalized_request_key = str(request.config_key or "").strip().lower()
+            if normalized_request_key and normalized_request_key != config_key:
                 raise AgentToolError("SCOPE_ERROR", "Performance query runtime scope is inconsistent.")
             base = {"config_key": config_key}
+        elif request.config_path:
+            inferred = market_from_runtime_config_path(request.config_path)
+            normalized_request_key = str(request.config_key or "").strip().lower()
+            if normalized_request_key and inferred and normalized_request_key != inferred:
+                raise AgentToolError("SCOPE_ERROR", "Performance query runtime scope is inconsistent.")
+            if normalized_request_key:
+                base["config_key"] = normalized_request_key
+            elif inferred:
+                base["config_key"] = inferred
         payload = dict(base)
         if arguments.get("period") or "window_kind" not in arguments:
             payload["period"] = str(arguments.get("period") or ("ytd" if arguments.get("basis") == "evaluation" else "mtd"))
@@ -375,11 +384,12 @@ def _require_config_scope(*, command: ControlCommand, request: BotInboundRequest
 
 
 def _base_payload(request: BotInboundRequest) -> dict[str, Any]:
+    payload: dict[str, Any] = {}
     if request.config_path:
-        return {"config_path": request.config_path}
+        payload["config_path"] = request.config_path
     if request.config_key:
-        return {"config_key": request.config_key}
-    return {}
+        payload["config_key"] = request.config_key
+    return payload
 
 
 def _base_payload_for_symbol_config(request: BotInboundRequest, *, symbol: str) -> dict[str, Any]:
@@ -416,7 +426,12 @@ def _handle_operation(
     if tool_name == "inbound.upgrade":
         return handle_upgrade_operation(command, request, command_id=command_id, store=store)
     if tool_name == "inbound.model":
-        return handle_model_operation(command, request, command_id=command_id, store=store)
+        raise AgentToolError(
+            code="UNSUPPORTED_OPERATION",
+            message="/model 及模型切换确认入口已退役，历史预览只读，禁止写入模型配置。",
+            hint="使用 /help 查看支持的命令。",
+            details={"intent_name": command.intent_name, "retired": True},
+        )
     if tool_name == "inbound.monitor_run":
         return handle_monitor_run_operation(command, request, command_id=command_id, store=store)
     return {
@@ -425,6 +440,18 @@ def _handle_operation(
         "error": build_error_payload(AgentToolError(code="INPUT_ERROR", message=f"unsupported operation tool: {tool_name}")),
         "data": {"response_text": "不支持的操作类型。"},
     }
+
+
+def _handle_model_operation(
+    command: ControlCommand,
+    request: BotInboundRequest,
+    *,
+    command_id: str,
+    store: InboundOperationStore,
+) -> dict[str, Any]:
+    from src.application.bot.control.model_operations import handle_model_operation
+
+    return handle_model_operation(command, request, command_id=command_id, store=store)
 
 
 __all__ = ["ControlExecution", "ExecuteToolFn", "execute_explicit_control"]

@@ -693,6 +693,7 @@ def _validate_prepared_option_manifests(
                 manifest_sha256
             )
         if not request.smoke and "evaluation_position_receipt" in prepared_contexts.get(account, {}):
+            error_type: str | None = None
             try:
                 from src.application.performance.evaluation_archive import retain_prepared_book
 
@@ -703,11 +704,17 @@ def _validate_prepared_option_manifests(
                     portfolio_digest=prepared_manifest_sha256_by_account[account],
                     option_digest=manifest_sha256,
                 )
-            except Exception:
+            except Exception as exc:
                 # Evidence storage is best effort and cannot interrupt portfolio decisions.
                 stored = False
+                error_type = type(exc).__name__
+            event_data: dict[str, Any] = {"account": account}
+            if error_type is not None:
+                event_data["error_type"] = error_type
             request.runlog.safe_event(
-                "option_performance_position_evidence", "ok" if stored else "degraded",
+                "option_performance_position_evidence",
+                "ok" if stored else "degraded",
+                data=event_data,
             )
     return invalid_prepared_option_accounts
 
@@ -721,7 +728,7 @@ def _prefetch_and_seal_required_data_barrier(
     run_started_at_utc: datetime,
     prepared_option_records_by_account: Mapping[str, list[dict[str, Any]]],
     prepared_option_unavailable_by_account: Mapping[str, str],
-) -> tuple[Path | None, str | None, str | None, str | None, bool, int, Path | None]:
+) -> tuple[Path | None, str | None, str | None, str | None, bool, bool, int, Path | None]:
     close_advice_required_data_plan_path: Path | None = None
     try:
         if scanning_configs and not request.experience:
@@ -763,6 +770,7 @@ def _prefetch_and_seal_required_data_barrier(
     snapshot_manifest_sha256: str | None = None
     snapshot_status: str | None = None
     barrier_reason: str | None = None
+    market_closed_skip = False
     prefetch_done = False
     try:
         if not scanning_configs:
@@ -785,6 +793,7 @@ def _prefetch_and_seal_required_data_barrier(
                 scan_at_utc=run_started_at_utc,
                 deadline=request.deadline,
                 cancelled=request.cancelled,
+                allow_atm_iv_history_write=(not request.experience and not request.smoke),
             )
         if close_advice_required_data_plan_path is not None:
             with prepared_context_phase(
@@ -847,31 +856,41 @@ def _prefetch_and_seal_required_data_barrier(
                 manifest_bytes=manifest_bytes,
                 trigger="new_seal",
             )
+            all_symbols_market_closed = (
+                snapshot_status == "failed"
+                and (not request.experience)
+                and _is_all_symbols_market_closed(manifest, prefetch_summary)
+            )
+            prefetch_event_status = (
+                "ok"
+                if snapshot_status in {"complete", "partial"}
+                else "skip" if all_symbols_market_closed else "error"
+            )
+            prefetch_event_extra: dict[str, Any] = {
+                "snapshot_status": snapshot_status,
+                "manifest_sha256": manifest_hash,
+            }
+            if all_symbols_market_closed:
+                prefetch_event_extra["reason"] = "all_symbols_market_closed"
             request.audit_helper.audit(
                 "tool_call",
                 "required_data_prefetch",
                 run_id=request.run_id,
-                status=(
-                    "ok" if snapshot_status in {"complete", "partial"} else "error"
-                ),
+                status=prefetch_event_status,
                 tool_name="required_data_prefetch",
-                extra={
-                    "snapshot_status": snapshot_status,
-                    "manifest_sha256": manifest_hash,
-                },
+                extra=prefetch_event_extra,
             )
         request.runlog.safe_event(
             "fetch_chain_cache",
-            "ok" if snapshot_status in {"complete", "partial"} else "error",
+            prefetch_event_status,
             duration_ms=int(
                 (monotonic() - required_data_prefetch_started) * 1000
             ),
-            data={
-                "snapshot_status": snapshot_status,
-                "manifest_sha256": manifest_hash,
-            },
+            data=prefetch_event_extra,
         )
-        if snapshot_status == "failed":
+        if all_symbols_market_closed:
+            market_closed_skip = True
+        elif snapshot_status == "failed":
             barrier_reason = "required_data_snapshot_failed"
     except Exception as exc:
         snapshot_manifest_path = None
@@ -904,6 +923,7 @@ def _prefetch_and_seal_required_data_barrier(
         snapshot_manifest_sha256,
         snapshot_status,
         barrier_reason,
+        market_closed_skip,
         prefetch_done,
         prefetch_invocation_count,
         close_advice_required_data_plan_path,
@@ -1033,6 +1053,7 @@ def run_tick_account_execution(request: TickAccountExecutionRequest) -> TickAcco
     prepared_contexts: dict[str, dict[str, Any]] = {}
     snapshot_status: str | None = None
     barrier_reason: str | None = None
+    market_closed_skip = False
     prefetch_done = False
     prefetch_invocation_count = 0
     snapshot_manifest_sha256: str | None = None
@@ -1291,6 +1312,7 @@ def run_tick_account_execution(request: TickAccountExecutionRequest) -> TickAcco
             snapshot_manifest_sha256,
             snapshot_status,
             barrier_reason,
+            market_closed_skip,
             prefetch_done,
             prefetch_invocation_count,
             close_advice_required_data_plan_path,
@@ -1408,6 +1430,16 @@ def run_tick_account_execution(request: TickAccountExecutionRequest) -> TickAcco
             scanning_accounts={str(item).strip().lower() for item in scanning_accounts},
             barrier_reason=barrier_reason,
             snapshot_status=str(snapshot_status or "unavailable"),
+            run_account_fn=_run_account,
+        )
+    elif market_closed_skip:
+        skipped_scanning_accounts = {str(item).strip().lower() for item in scanning_accounts}
+        for skipped_account in skipped_scanning_accounts:
+            scheduled_scan_targets_by_account.pop(skipped_account, None)
+        outcomes = _market_closed_skip_outcomes(
+            request=request,
+            scanning_accounts=skipped_scanning_accounts,
+            snapshot_status=str(snapshot_status or "failed"),
             run_account_fn=_run_account,
         )
     else:
@@ -1855,6 +1887,267 @@ def _publish_prefetch_summary_to_accounts(
             "required_data_prefetch_summary.json",
             persisted_payload,
         )
+
+
+def _is_strict_zero_int(value: Any) -> bool:
+    return value is None or (type(value) is int and value == 0)
+
+
+def _is_all_symbols_market_closed(
+    manifest: Mapping[str, Any],
+    prefetch_summary: Mapping[str, Any],
+) -> bool:
+    """Return True only when every planned/sealed target symbol failed strictly due to market_closed."""
+    if not isinstance(manifest, Mapping) or not isinstance(prefetch_summary, Mapping):
+        return False
+    if str(manifest.get("status") or "").strip().lower() != "failed":
+        return False
+
+    symbols = manifest.get("symbols")
+    if not isinstance(symbols, Mapping) or not symbols:
+        return False
+    manifest_symbols_list = [str(sym or "").strip().upper() for sym in symbols]
+    if any(not sym for sym in manifest_symbols_list):
+        return False
+    manifest_symbols = set(manifest_symbols_list)
+    if len(manifest_symbols) != len(symbols):
+        return False
+
+    summary = manifest.get("summary")
+    if not isinstance(summary, Mapping):
+        return False
+    symbols_total = summary.get("symbols_total")
+    ready_count = summary.get("ready")
+    failed_count = summary.get("failed")
+    if (
+        type(symbols_total) is not int
+        or type(ready_count) is not int
+        or type(failed_count) is not int
+        or symbols_total != len(symbols)
+        or ready_count != 0
+        or failed_count != len(symbols)
+    ):
+        return False
+
+    # 2. Global plan symbol set must match manifest symbols 1:1 with zero planning gaps.
+    plan = prefetch_summary.get("global_required_data_plan")
+    if not isinstance(plan, Mapping):
+        return False
+    plan_symbols_raw = plan.get("symbols")
+    if not isinstance(plan_symbols_raw, list) or not plan_symbols_raw:
+        return False
+    planned_symbols: list[str] = []
+    for item in plan_symbols_raw:
+        if not isinstance(item, Mapping):
+            return False
+        sym = str(item.get("symbol") or "").strip().upper()
+        if not sym:
+            return False
+        fetch_plan = item.get("fetch_plan")
+        if isinstance(fetch_plan, Mapping) and fetch_plan.get("failed_planning_scopes"):
+            return False
+        planned_symbols.append(sym)
+    if len(planned_symbols) != len(set(planned_symbols)) or set(planned_symbols) != manifest_symbols:
+        return False
+    if plan.get("planning_complete") is not None and plan.get("planning_complete") is not True:
+        return False
+    if plan.get("discovery_complete") is not None and plan.get("discovery_complete") is not True:
+        return False
+
+    # 3. Every manifest entry must be failed/market_closed/RequiredDataFetchError with no contradicting detail.
+    for entry in symbols.values():
+        if not isinstance(entry, Mapping):
+            return False
+        if str(entry.get("status") or "").strip().lower() != "failed":
+            return False
+        if str(entry.get("reason") or "").strip().lower() != "market_closed":
+            return False
+        if str(entry.get("error_type") or "").strip() != "RequiredDataFetchError":
+            return False
+        if str(entry.get("detail") or "").strip():
+            return False
+
+    # 4. Prefetch summary must show zero successes, zero skips, zero budget truncation, zero rate limits.
+    if bool(prefetch_summary.get("budget_triggered")):
+        return False
+    if not _is_strict_zero_int(prefetch_summary.get("fetched_ok")):
+        return False
+    if not _is_strict_zero_int(prefetch_summary.get("skipped")):
+        return False
+    if not _is_strict_zero_int(prefetch_summary.get("skipped_count")):
+        return False
+    if prefetch_summary.get("opend_rate_limit_items"):
+        return False
+    if prefetch_summary.get("opend_rate_limit_classes"):
+        return False
+
+    # 5a. Cross-check coordinator symbol_items (prefetch_summary["symbols"]) if present.
+    summary_symbols = prefetch_summary.get("symbols")
+    if summary_symbols:
+        if not isinstance(summary_symbols, list):
+            return False
+        seen_summary_symbols: list[str] = []
+        for item in summary_symbols:
+            if not isinstance(item, Mapping):
+                return False
+            sym = str(item.get("symbol") or "").strip().upper()
+            if not sym or sym not in manifest_symbols:
+                return False
+            if str(item.get("status") or "").strip().lower() != "error":
+                return False
+            seen_summary_symbols.append(sym)
+        if len(seen_summary_symbols) != len(set(seen_summary_symbols)) or set(seen_summary_symbols) != manifest_symbols:
+            return False
+
+    # 5b. Cross-check coordinator results (dict[str, str] in production; Mapping value defensively supported).
+    summary_results = prefetch_summary.get("results")
+    if summary_results:
+        if not isinstance(summary_results, Mapping):
+            return False
+        seen_result_symbols: list[str] = []
+        for raw_sym, val in summary_results.items():
+            sym = str(raw_sym or "").strip().upper()
+            if not sym or sym not in manifest_symbols:
+                return False
+            if isinstance(val, str):
+                if val.strip().lower() != "market_closed":
+                    return False
+            elif isinstance(val, Mapping):
+                msg = str(val.get("message") or val.get("reason") or "").strip().lower()
+                err_code = str(val.get("error_code") or "").strip().lower()
+                if msg != "market_closed" or err_code not in {"", "market_closed"}:
+                    return False
+            else:
+                return False
+            seen_result_symbols.append(sym)
+        if len(seen_result_symbols) != len(set(seen_result_symbols)) or set(seen_result_symbols) != manifest_symbols:
+            return False
+
+    # 5c. Mandatory authoritative audit evidence with structured underlier_observation proof.
+    audit_items = prefetch_summary.get("audit")
+    if not isinstance(audit_items, list) or len(audit_items) != len(manifest_symbols):
+        return False
+    seen_audit_symbols: set[str] = set()
+    for item in audit_items:
+        if not isinstance(item, Mapping):
+            return False
+        raw_sym = str(item.get("symbol") or "").strip()
+        if not raw_sym or raw_sym == "*":
+            return False
+        sym = raw_sym.upper()
+        if sym not in manifest_symbols or sym in seen_audit_symbols:
+            return False
+        if item.get("ok") is not False:
+            return False
+        if str(item.get("status") or "").strip().lower() != "error":
+            return False
+        if str(item.get("message") or "").strip().lower() != "market_closed":
+            return False
+        if str(item.get("error_code") or "").strip().lower() not in {"", "market_closed"}:
+            return False
+        if str(item.get("error_type") or "").strip() not in {"", "RequiredDataFetchError"}:
+            return False
+        provider_payload = item.get("payload")
+        if not isinstance(provider_payload, Mapping):
+            return False
+        meta = provider_payload.get("meta")
+        if not isinstance(meta, Mapping):
+            return False
+        if str(meta.get("status") or "").strip().lower() != "error":
+            return False
+        if str(meta.get("source_outcome") or "").strip().lower() != "not_attempted":
+            return False
+        if str(meta.get("reason_code") or "").strip().lower() != "market_closed":
+            return False
+        if str(meta.get("error_code") or "").strip().lower() != "market_closed":
+            return False
+        underlier_obs = meta.get("underlier_observation")
+        if not isinstance(underlier_obs, Mapping):
+            return False
+        if str(underlier_obs.get("status") or "").strip().lower() != "market_closed":
+            return False
+        if str(underlier_obs.get("reason_code") or "").strip().lower() != "market_closed":
+            return False
+        seen_audit_symbols.add(sym)
+
+    return seen_audit_symbols == manifest_symbols
+
+
+def _market_closed_skip_outcomes(
+    *,
+    request: TickAccountExecutionRequest,
+    scanning_accounts: set[str],
+    snapshot_status: str,
+    run_account_fn: Callable[[str], AccountRunOutcome],
+) -> list[AccountRunOutcome]:
+    outcomes: list[AccountRunOutcome] = []
+    for raw_account in request.account_ids:
+        account = str(raw_account).strip().lower()
+        if account not in scanning_accounts:
+            outcomes.append(run_account_fn(account))
+            continue
+        metrics = {
+            "run_id": request.run_id,
+            "account": account,
+            "scheduler_ms": request.scheduler_ms,
+            "pipeline_ms": None,
+            "ran_scan": False,
+            "ran_pipeline": False,
+            "should_notify": False,
+            "meaningful": False,
+            "reason": "market_closed",
+            "typed_reason": "market_closed",
+            "scan_outcome": "market_closed_skipped",
+            "snapshot_status": snapshot_status,
+        }
+        try:
+            state_repo.write_account_run_state(
+                request.base,
+                request.run_id,
+                account,
+                "account_metrics.json",
+                metrics,
+            )
+        except Exception as exc:
+            try:
+                request.audit_helper.audit(
+                    "write",
+                    "account_metrics_write_failed",
+                    run_id=request.run_id,
+                    account=account,
+                    status="degraded",
+                    message=str(exc),
+                    extra={"error_type": type(exc).__name__},
+                    shared_only=True,
+                )
+            except Exception:
+                pass
+            try:
+                request.runlog.safe_event(
+                    "account_run",
+                    "degraded",
+                    error_code="ACCOUNT_METRICS_WRITE_FAILED",
+                    message=str(exc),
+                    data={"run_id": request.run_id, "account": account},
+                )
+            except Exception:
+                pass
+        outcomes.append(
+            AccountRunOutcome(
+                result=AccountResult(
+                    account=account,
+                    ran_scan=False,
+                    should_notify=False,
+                    decision_reason="market_closed",
+                    notification_text="",
+                ),
+                acct_metrics=metrics,
+                prefetch_done=True,
+                ran_pipeline=False,
+                scan_succeeded=None,
+            )
+        )
+    return outcomes
 
 
 def _terminal_barrier_outcomes(

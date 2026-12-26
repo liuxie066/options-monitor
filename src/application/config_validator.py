@@ -1,4 +1,5 @@
 from __future__ import annotations
+from domain.domain.wheel.config import normalize_wheel_overrides, resolve_wheel_symbol_policy, validate_wheel_policy_side
 
 from src.application.config_defaults import cash_snapshot_ttl_sec, upgrade_keep_venvs
 from domain.domain.candidate_defaults import validate_max_abs_delta
@@ -26,13 +27,17 @@ from src.application.account_config import (
     parse_lossless_integer,
     normalize_longbridge_account_settings,
 )
-from src.application.config_sections import resolve_templates_config, resolve_watchlist_config, set_watchlist_config
+from src.application.config_sections import (
+    resolve_auto_close_receipt_config,
+    resolve_templates_config,
+    resolve_watchlist_config,
+    set_watchlist_config,
+)
 from src.application.llm_provider_registry import resolve_output_reservation, supported_llm_providers
 from src.application.trades.account_mapping import resolve_trade_intake_config
 from src.application.portfolio_management import (
     normalize_portfolio_management_config,
 )
-from src.application.positions.maintenance_receipt import resolve_auto_close_receipt_config
 from src.application.opend_fetch_config import OPEND_RATE_LIMIT_ENDPOINT_KEYS
 from src.application.wheel.config import (
     WHEEL_ACTIVATION_DESCRIPTOR_FIELDS,
@@ -59,6 +64,7 @@ SYMBOL_LEVEL_FORBIDDEN_STRATEGY_FIELDS = LIQUIDITY_ALLOWED_GLOBAL_FIELDS + REMOV
 LEGACY_SELL_CALL_FETCH_FIELDS = ('target_otm_pct_min', 'target_otm_pct_max')
 LEGACY_SELL_PUT_OTM_FIELDS = ('min_otm_pct',)
 WHEEL_ALLOWED_FIELDS = {
+    'overrides',
     'accounts',
     'min_delta',
     'call',
@@ -295,26 +301,10 @@ def validate_non_negative_integer(value, path: str):
 
 
 def _validate_wheel_policy_side(raw: dict, path: str) -> None:
-    _reject_unknown_keys(raw, set(WHEEL_POLICY_FIELDS), path)
-    for key in ('min_dte', 'max_dte'):
-        validate_positive_integer(raw.get(key), f'{path}.{key}')
-    if int(raw['min_dte']) > int(raw['max_dte']):
-        die(f'{path}.min_dte must be <= {path}.max_dte')
-    for key in (
-        'min_abs_delta',
-        'max_abs_delta',
-        'min_annualized_net_premium_return',
-        'max_spread_ratio',
-    ):
-        value = _finite_number(raw.get(key), f'{path}.{key}')
-        if value <= 0 or value > 1:
-            die(f'{path}.{key} must be within (0, 1]')
-    if float(raw['min_abs_delta']) > float(raw['max_abs_delta']):
-        die(f'{path}.min_abs_delta must be <= {path}.max_abs_delta')
-    validate_positive_number(raw.get('min_net_premium_cny'), f'{path}.min_net_premium_cny')
-    for key in ('min_open_interest', 'min_volume', 'min_iv_rv_ratio', 'min_iv_minus_rv'):
-        if _finite_number(raw.get(key), f'{path}.{key}') < 0:
-            die(f'{path}.{key} must be >= 0')
+    try:
+        validate_wheel_policy_side(raw, path)
+    except ValueError as exc:
+        die(str(exc))
 
 
 def _validate_wheel_activation_by_account(
@@ -362,7 +352,7 @@ def _validate_wheel_activation_by_account(
             die(f'{descriptor_path}: {exc}')
 
 
-def _validate_wheel_config(raw, path: str, market_accounts: list[str]) -> None:
+def _validate_wheel_config(raw, path: str, market_accounts: list[str], market: str | None = None) -> None:
     if not isinstance(raw, dict):
         die(f'{path} must be an object')
     if 'enabled' in raw:
@@ -389,6 +379,16 @@ def _validate_wheel_config(raw, path: str, market_accounts: list[str]) -> None:
         if supplied is not None and not isinstance(supplied, dict):
             die(f'{path}.{side} must be an object')
         _validate_wheel_policy_side(resolved, f'{path}.{side}')
+    try:
+        overlays = normalize_wheel_overrides(raw.get('overrides', {}), market=market)
+        for symbol, sides in overlays.items():
+            for side in sides:
+                _validate_wheel_policy_side(
+                    resolve_wheel_symbol_policy(raw, symbol=symbol, direction=side),
+                    f'{path}.overrides.{symbol}.{side}',
+                )
+    except ValueError as exc:
+        die(str(exc))
     _validate_wheel_activation_by_account(
         raw.get('activation_by_account'),
         path=f'{path}.activation_by_account',
@@ -1686,12 +1686,25 @@ def _validate_symbol_entry(index: int, item: Any, *, seen: set[str], templates: 
         die(f"{sym}.rebound_combo has been retired")
 
 
-def validate_config(cfg: dict):
+def validate_config(cfg: dict, *, market: str | None = None):
     _validate_top_level_and_accounts(cfg)
 
     wheel = cfg.get('wheel')
     if wheel is not None:
-        _validate_wheel_config(wheel, 'wheel', accounts_from_config(cfg))
+        if market is None:
+            for key in ('_resolved', '_generated'):
+                metadata = cfg.get(key)
+                if isinstance(metadata, dict) and metadata.get('market'):
+                    market = metadata['market']
+                    break
+        if market is None and isinstance(cfg.get('symbols'), list):
+            from domain.domain.symbol_identity import symbol_market
+            markets = {str(symbol_market(row['symbol']) or '').lower()
+                       for row in cfg['symbols'] if isinstance(row, dict)
+                       and isinstance(row.get('symbol'), str) and row['symbol'].strip()}
+            if len(markets) == 1 and markets <= {'us', 'hk'}:
+                market = next(iter(markets))
+        _validate_wheel_config(wheel, 'wheel', accounts_from_config(cfg), market)
 
     _validate_no_inline_secrets_or_retired_callback_cfg(cfg)
     _validate_watchdog_config(cfg.get('watchdog'))

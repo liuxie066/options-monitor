@@ -306,6 +306,22 @@ To prevent high-win-rate short-option profiles from obscuring tail losses, repor
 - Excludes open shares (`excluded_open_contracts`) under `basis=opening_cohort`, returns `status="not_applicable"` (`reason="cashflow_reconciliation_basis"`) under `basis=cashflow`, and marks `status="partial"` (`zero_losses_confirmed=False`) whenever any cash/fee evidence is missing.
 - Always pairs rendered win-rate summaries with per-currency payoff ratio, average win/loss per contract, max single loss, and the explicit disclaimer: `以上为期权现金盈亏分布，不含指派后正股持有损益`. Assigned stock PnL remains owned by `domain/domain/assigned_stock.py`.
 
+Within each currency, only selected terminated slices enter lot aggregation. Any slice with missing
+cash/fee evidence excludes its whole lot from counts, cash totals and contract denominators; evidence
+gaps in excluded nonterminated slices do not make this distribution partial. Complete lots are
+processed in sorted lot-ID order, and currencies and missing-reason tuples remain sorted.
+
+Average wins and absolute average losses use their respective contract counts and money rounding
+before the payoff ratio is calculated. Expectancy includes breakeven contracts in its denominator.
+`max_single_loss` remains the negative cash total of the worst complete lot. Missing evidence makes
+the currency and overall distribution partial, even when complete sibling lots contribute values;
+zero losses are confirmed only for an observed currency with at least one complete lot and no losses.
+
+These rules remain inside `weighted_reducer.py`: `_cash_distribution` combines currency results,
+`_cash_distribution_for_currency` classifies lots and sets currency evidence status,
+`_complete_cash_lot_totals` admits and aggregates complete lots, and `_cash_contract_metrics` calculates
+the contract-weighted values in their established Decimal and rounding order.
+
 Select disjoint option shares whose actual terminal event falls in the Shanghai half-open period,
 regardless of their opening date. Include buy-to-close, sell-to-close, authoritative expiry,
 assignment and exercise. A partial close admits only its ended shares. Exclude still-open shares
@@ -1071,12 +1087,10 @@ deleted PnL or stock cash, or derive a CNY amount other than the canonical root 
   canonical fields without recalculation. Terminal income is the default; reconciliation cash and
   opening-cohort analysis require explicit basis selection. The service client rejects mismatched
   schema/basis rather than interpreting old cash as income.
-- `portfolio_pnl_bridge` cannot use this report after `pnl.period_total_net` is removed. Its public
-  route may remain, but option PnL must be explicitly unavailable until a separate authoritative PnL
-  source is designed.
-- `portfolio_cash_bridge` currently requires combined option/assignment lifecycle cash in CNY. Native
-  option net cash flow is not an equivalent replacement. Its public route may remain, but this report
-  must not satisfy that evidence slot.
+- `portfolio_pnl_bridge` and `portfolio_cash_bridge` are retired. Their routes and
+  dedicated implementations are removed; option net cash flow is not a substitute
+  for total portfolio PnL or combined assignment/stock cash. Upper-level Agents
+  read OM native reports and Mino facts separately, without claiming an equivalent bridge.
 - Existing evidence-import and cash-conversion maintenance commands are outside the new report
   calculation. Their public invocation may remain for ledger audit needs, but the report must not
   read their evidence repositories. Performance-only code proven unused after the cutover is deleted.

@@ -1,7 +1,7 @@
 # OM Runtime and Data Quality
 
 OM 自己维护运行状态、账本、成交摄取、持仓对账和生命周期质量检查。
-检查结果写入本地 artifact，CLI、Tool Gateway 和业务门禁读取同一份证据。
+检查结果写入本地 artifact，原生 CLI、内置 Bot 私有查询适配器和业务门禁读取同一份证据。
 
 - [检查实现与回归证据](om-check-implementation.md)
 - [操作契约](om-operator.md)

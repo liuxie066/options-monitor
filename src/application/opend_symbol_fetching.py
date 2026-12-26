@@ -197,7 +197,7 @@ def _filter_option_chain_for_request(
             + ",".join(sorted(missing_columns))
         )
 
-    filtered = cast(pd.DataFrame, chain.copy())
+    filtered = cast(pd.DataFrame, chain.copy(deep=False))
     filtered["_ot"] = filtered["option_type"].map(normalize_opend_option_type)
     if filtered["_ot"].isin({"put", "call"}).sum() != len(filtered):
         raise ValueError("option chain contains an invalid option type")
@@ -331,16 +331,6 @@ def _resolve_request_trading_date(
     if parsed.isoformat() != value:
         raise ValueError("required-data trading date is invalid")
     return parsed
-
-
-def _tuple_col(row: tuple[Any, ...], columns: dict[str, int], name: str) -> Any:
-    idx = columns.get(name)
-    if idx is None:
-        return None
-    try:
-        return row[idx]
-    except Exception:
-        return None
 
 
 @dataclass(frozen=True)
@@ -810,8 +800,11 @@ def fetch_symbol_request(
         # Reuse the fetched DataFrame when available to avoid records <-> DataFrame round trips.
         raw_chain = chain_bundle.frame
         chain: pd.DataFrame = raw_chain if isinstance(raw_chain, pd.DataFrame) else pd.DataFrame(chain_bundle.rows or [])
+        fetch_result_meta = chain_bundle.fetch_meta or {}
+        # Keep the frame and metadata, release the parallel row dictionaries.
+        del raw_chain, chain_bundle
         if chain.empty:
-            fetch_meta = dict(chain_bundle.fetch_meta or {})
+            fetch_meta = dict(fetch_result_meta)
             status = str(fetch_meta.get('status') or 'error')
             source_outcome = str(
                 fetch_meta.get('source_outcome') or 'provider_error'
@@ -885,8 +878,13 @@ def fetch_symbol_request(
                 },
             }
 
-        # Derive expirations (strike_time) and pick first N
-        chain = cast(pd.DataFrame, chain.copy())
+        # Carry only filter and quote-evidence inputs through the strike masks.
+        # Keep missing columns absent so existing validation still detects them.
+        chain_inputs = (
+            "code", "strike_time", "strike_price", "option_type", "lot_size",
+            "option_standard_type", "stock_owner", "stock_type", "suspension",
+        )
+        chain = chain.loc[:, chain.columns.isin(chain_inputs)].copy(deep=False)
         chain['expiration'] = chain['strike_time'].astype(str).str.slice(0, 10)
         available_expirations = {x for x in chain['expiration'] if isinstance(x, str) and len(x) >= 10}
         if explicit_expirations_norm:
@@ -910,11 +908,14 @@ def fetch_symbol_request(
         if request.query_filters is not None:
             chain = chain.loc[_query_filter_mask(chain, request.query_filters, today)].copy()
             expirations = sorted(set(chain["expiration"]))
+        # Box each string once for scope coverage, quote requests and output rows.
+        if isinstance(chain["code"].dtype, pd.StringDtype):
+            chain["code"] = chain["code"].astype(object)
         option_chain_scope_coverage = _build_option_chain_scope_coverage(
             chain=chain,
             option_types=requested_option_types,
             expirations=enumeration_meta.get("requested_expirations", expirations),
-            expiration_statuses=(chain_bundle.fetch_meta or {}).get("expiration_statuses"),
+            expiration_statuses=fetch_result_meta.get("expiration_statuses"),
         )
 
         # Fetch snapshots for option codes in batches
@@ -964,6 +965,8 @@ def fetch_symbol_request(
             cache.record_phase("history_rv", phase_started)
         phase_name, phase_started = "snapshot", time.monotonic()
         snapshot_result = fetch_option_snapshots(
+            # This path publishes selected quote fields and receipts only.
+            capture_provider_responses=False,
             **({"diagnostics": cache.diagnostics} if cache is not None else {}),
             **controls,
             **({"snapshot_cache": cache.snapshots.setdefault(identity, {})} if cache is not None else {}),
@@ -993,33 +996,53 @@ def fetch_symbol_request(
         }
         snap_map = snapshot_result.snap_map
         snapshot_errors = snapshot_result.errors
-        snapshot_fallback_filled = snapshot_result.fallback_filled
-        snapshot_fallback_failed = snapshot_result.fallback_failed
-        snapshot_opend_call_count = snapshot_result.opend_call_count
+        snapshot_meta = {
+            **_snapshot_completeness_meta(snapshot_result),
+            'snapshot_opend_call_count': int(snapshot_result.opend_call_count),
+            'snapshot_requested_at_utc': snapshot_result.requested_at_utc,
+            'snapshot_received_at_utc': snapshot_result.received_at_utc,
+            'snapshots_rows': int(len(snap_map)),
+            'snapshot_fallback_filled': int(snapshot_result.fallback_filled),
+            'snapshot_fallback_failed': int(snapshot_result.fallback_failed),
+            'snapshot_errors': snapshot_errors,
+        }
+        # Raw provider responses can be much wider than the selected quote fields.
+        del snapshot_result
 
         rows: list[dict[str, Any]] = []
 
-        chain_columns = {str(column): idx for idx, column in enumerate(chain.columns)}
+        chain_columns = tuple(map(str, chain.columns))
+        # A duplicate chain row still needs the same quote. Otherwise consume
+        # this request's private map as the normalized output grows.
+        take_snapshot = snap_map.pop if len(option_codes) == len(chain) else snap_map.get
+        # Most contracts share batch timestamps and security metadata. Bound
+        # this per-request pool even when every last trade has a distinct time.
+        quote_text: dict[str | None, str | None] = {}
+
+        def shared_text(value: str | None) -> str | None:
+            if len(quote_text) >= 1024:
+                quote_text.clear()
+            return quote_text.setdefault(value, value)
+
+        expiry_fields: dict[str, tuple[str, int | None, dict[str, Any]]] = {}
         check_fetch_control(**controls)
         for r in chain.itertuples(index=False, name=None):
             check_fetch_control(**controls)
-            chain_record = {
-                column: _tuple_col(r, chain_columns, column)
-                for column in chain_columns
-            }
-            opt_code = str(_tuple_col(r, chain_columns, 'code'))
-            exp = str(_tuple_col(r, chain_columns, 'expiration'))
-            try:
-                dte = (_as_date(exp) - today).days
-            except Exception:
-                dte = None
+            chain_record = dict(zip(chain_columns, r, strict=True))
+            opt_code = str(chain_record.get('code'))
+            exp = str(chain_record.get('expiration'))
+            if exp not in expiry_fields:
+                try:
+                    dte = (_as_date(exp) - today).days
+                except Exception:
+                    dte = None
+                expiry_fields[exp] = (exp, dte, rv_snapshot.to_row_fields(dte=dte, expiration=exp))
+            exp, dte, rv_fields = expiry_fields[exp]
 
-            strike = to_float(_tuple_col(r, chain_columns, 'strike_price'))
-            option_type = normalize_opend_option_type(
-                _tuple_col(r, chain_columns, 'option_type')
-            )
+            strike = to_float(chain_record.get('strike_price'))
+            option_type = shared_text(chain_record["_ot"])
 
-            srow = snap_map.get(opt_code)
+            srow = take_snapshot(opt_code, None)
             option_observation = normalize_option_observation(
                 expected_owner=u.code,
                 market=u.market,
@@ -1072,7 +1095,7 @@ def fetch_symbol_request(
                 'volume': vol,
                 'open_interest': oi,
                 'implied_volatility': iv,
-                **rv_snapshot.to_row_fields(dte=dte, expiration=exp),
+                **rv_fields,
                 'in_the_money': None,
                 'currency': u.currency,
                 'otm_pct': None,
@@ -1086,18 +1109,18 @@ def fetch_symbol_request(
                 'rho': rho,
                 # contract multiplier (shares per contract)
                 'multiplier': multiplier,
-                'last_price_update_time': option_observation.last_price_update_time,
-                'last_price_observed_at_utc': option_observation.last_price_observed_at_utc,
+                'last_price_update_time': shared_text(option_observation.last_price_update_time),
+                'last_price_observed_at_utc': shared_text(option_observation.last_price_observed_at_utc),
                 'last_price_age_seconds': option_observation.last_price_age_seconds,
                 'last_price_activity_status': option_observation.last_price_activity_status,
-                'snapshot_requested_at_utc': option_observation.snapshot_requested_at_utc,
-                'snapshot_received_at_utc': option_observation.snapshot_received_at_utc,
+                'snapshot_requested_at_utc': shared_text(option_observation.snapshot_requested_at_utc),
+                'snapshot_received_at_utc': shared_text(option_observation.snapshot_received_at_utc),
                 'snapshot_age_seconds': option_observation.snapshot_age_seconds,
                 'price_tick': option_observation.price_tick,
-                'option_standard_type': option_observation.option_standard_type,
-                'stock_owner': option_observation.stock_owner,
-                'stock_type': option_observation.stock_type,
-                'option_sec_status': option_observation.sec_status,
+                'option_standard_type': shared_text(option_observation.option_standard_type),
+                'stock_owner': shared_text(option_observation.stock_owner),
+                'stock_type': shared_text(option_observation.stock_type),
+                'option_sec_status': shared_text(option_observation.sec_status),
                 'option_suspension': option_observation.suspension,
                 'chain_multiplier': option_observation.chain_multiplier,
                 'snapshot_multiplier': option_observation.snapshot_multiplier,
@@ -1116,7 +1139,6 @@ def fetch_symbol_request(
                 row["reference_dte"] = (_as_date(exp) - date.fromisoformat(closed_market_reference["reference_date"])).days
             rows.append(row)
 
-        fetch_result_meta = chain_bundle.fetch_meta or {}
         raw_fetch_errors = fetch_result_meta.get('errors')
         fetch_errors = [item for item in raw_fetch_errors if isinstance(item, dict)] if isinstance(raw_fetch_errors, list) else []
         rv_error = (
@@ -1130,7 +1152,7 @@ def fetch_symbol_request(
         combined_errors = [*fetch_errors, *snapshot_errors, *([rv_error] if rv_error is not None else [])]
         status = str(fetch_result_meta.get('status') or 'ok')
         error_code = fetch_result_meta.get('error_code')
-        if not snapshot_result.complete:
+        if not snapshot_meta["snapshot_complete"]:
             status = 'error'
             error_code = SNAPSHOT_COVERAGE_INCOMPLETE
         elif rv_error is not None:
@@ -1223,14 +1245,7 @@ def fetch_symbol_request(
                 'spot_market_state_requested_codes': int(spot_fetch_meta.get('spot_market_state_requested_codes') or 0),
                 'underlier_observation': underlier_observation.to_dict(),
                 'option_codes': len(option_codes),
-                **_snapshot_completeness_meta(snapshot_result),
-                'snapshot_opend_call_count': int(snapshot_opend_call_count),
-                'snapshot_requested_at_utc': snapshot_result.requested_at_utc,
-                'snapshot_received_at_utc': snapshot_result.received_at_utc,
-                'snapshots_rows': int(len(snap_map)),
-                'snapshot_fallback_filled': int(snapshot_fallback_filled),
-                'snapshot_fallback_failed': int(snapshot_fallback_failed),
-                'snapshot_errors': snapshot_errors,
+                **snapshot_meta,
                 'spot_errors': spot_errors,
                 'realized_volatility': rv_snapshot.to_meta(),
                 'side_strike_windows': side_strike_windows or {},

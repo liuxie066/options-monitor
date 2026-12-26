@@ -12,8 +12,11 @@ from src.application.inbound import (
     build_feishu_ws_settings,
     check_feishu_ws_settings,
     handle_feishu_payload,
+    purge_existing_feishu_expired_replies,
     serve_feishu_ws,
 )
+from src.application.settings import resolve_command_env_file
+from src.interfaces.cli.cli_runtime import emit_json
 
 
 def _dumps(payload: dict[str, Any]) -> str:
@@ -21,8 +24,7 @@ def _dumps(payload: dict[str, Any]) -> str:
 
 
 def _print(payload: dict[str, Any]) -> int:
-    sys.stdout.write(_dumps(payload))
-    return 0 if payload.get("ok", True) else 2
+    return emit_json(payload)
 
 
 def add_inbound_commands(subparsers: Any) -> None:
@@ -122,6 +124,13 @@ def handle_inbound_command(
         return _print(out)
 
     if args.inbound_command == "feishu-ws":
+        resolved_env_file = resolve_command_env_file(args.env_file) or args.env_file
+        if not args.check:
+            purge_existing_feishu_expired_replies(
+                audit_db=args.audit_db,
+                environ=os.environ,
+                env_file=resolved_env_file,
+            )
         if args.credential_env_file and not args.check:
             raise AgentToolError(
                 code="INPUT_ERROR",
@@ -137,7 +146,7 @@ def handle_inbound_command(
             max_reply_chars=args.max_reply_chars,
             queue_size=args.queue_size,
             environ=os.environ,
-            env_file=args.env_file,
+            env_file=resolved_env_file,
             credential_env_file=args.credential_env_file,
             metadata_only=bool(args.check),
         )

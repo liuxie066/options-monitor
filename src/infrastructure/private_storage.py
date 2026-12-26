@@ -2,13 +2,15 @@ from __future__ import annotations
 
 import fcntl
 import os
-import sqlite3
 import stat
 import tempfile
 import threading
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Iterator, TextIO
+from typing import TYPE_CHECKING, Any, Iterator, TextIO
+
+if TYPE_CHECKING:
+    import sqlite3
 
 
 PRIVATE_DIRECTORY_MODE = 0o700
@@ -204,6 +206,8 @@ def open_private_text(path: str | Path, *, encoding: str = "utf-8") -> Iterator[
 
 
 def connect_private_sqlite(path: str | Path, **kwargs: Any) -> sqlite3.Connection:
+    import sqlite3
+
     target = private_path(path)
     target.parent.mkdir(parents=True, exist_ok=True, mode=PRIVATE_DIRECTORY_MODE)
     _secure_sqlite_directory(target.parent)

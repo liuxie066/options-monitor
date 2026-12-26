@@ -55,7 +55,7 @@ def test_sqlite_factory_closes_connection_when_initial_hardening_fails(tmp_path:
             self.closed = True
 
     connection = Connection()
-    monkeypatch.setattr(private_storage.sqlite3, "connect", lambda *_args, **_kwargs: connection)
+    monkeypatch.setattr(sqlite3, "connect", lambda *_args, **_kwargs: connection)
     monkeypatch.setattr(private_storage, "secure_sqlite_artifacts",
         lambda _path: (_ for _ in ()).throw(RuntimeError("hardening failed")),)
 
@@ -365,9 +365,9 @@ def test_option_ledger_ignores_permissive_umask(tmp_path: Path) -> None:
 
 def test_public_cli_entrypoints_set_private_umask() -> None:
     repo_root = Path(__file__).resolve().parents[1]
-    for entrypoint in (repo_root / "om", repo_root / "om-agent"):
-        lines = entrypoint.read_text(encoding="utf-8").splitlines()
-        assert "umask 077" in lines[:5]
+    lines = (repo_root / "om").read_text(encoding="utf-8").splitlines()
+    assert "umask 077" in lines[:5]
+    assert not (repo_root / "om-agent").exists()
 
 
 def test_trade_inbox_ignores_permissive_umask(tmp_path: Path) -> None:

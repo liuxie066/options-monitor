@@ -189,7 +189,8 @@ def test_missing_plugins_keep_cli_identity_and_frozen_history_readable(monkeypat
     assert market.market_data_source("opend", "futu") == "futu"
     assert market.market_data_source("opend", "opend") == "opend"
     assert main(["help"]) == 0
-    assert main(["tools", "spec"]) == 0
+    assert main(["--version", "--json"]) == 0
+    assert main(["--schema"]) == 0
     capsys.readouterr()
     result = run_close_advice(**frozen.run_kwargs(tmp_path))
     assert result["snapshot_authority"] == "valid"

@@ -36,12 +36,14 @@ def release_preparation(tmp_path, monkeypatch):
             if "log" in argv:
                 return A + "\0first fix\n" + B + "\0second fix\n"
             return ""
-        if "version_update" in argv:
-            request = json.loads(argv[-1])
-            if request["apply"]:
-                assert "OM_AGENT_ENABLE_WRITE_TOOLS=true" in argv
-                assert request["recommendation_digest"] == "sha256:preview"
-                assert request["expected_base_version"] == "1.2.3" and request["expected_target_version"] == "1.2.4"
+        if "--json" in argv and "version" in argv and "update" in argv:
+            assert "om-agent" not in " ".join(argv)
+            assert "OM_AGENT_ENABLE_WRITE_TOOLS=true" not in argv
+            if "--apply" in argv:
+                assert "--confirm" in argv
+                assert argv[argv.index("--recommendation-digest") + 1] == "sha256:preview"
+                assert argv[argv.index("--expected-base-version") + 1] == "1.2.3"
+                assert argv[argv.index("--expected-target-version") + 1] == "1.2.4"
                 (tree / "VERSION").write_text("1.2.4\n")
                 return json.dumps({"ok": True, "data": {"status": "updated"}})
             return json.dumps({"ok": True, "data": {"status": "recommended", "recommendation_digest": "sha256:preview",

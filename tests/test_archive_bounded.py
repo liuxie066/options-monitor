@@ -386,7 +386,7 @@ def test_real_batch_survives_unrelated_run_created_during_copy(tmp_path, monkeyp
             evidence_remaining=90000,
             deadline=time.monotonic() + 15,
             frozen_at=time.time(),
-            expected_host=__import__("socket").getfqdn(),
+            expected_host=__import__("socket").gethostname(),
             existing_archive_root=None,
         )
     )

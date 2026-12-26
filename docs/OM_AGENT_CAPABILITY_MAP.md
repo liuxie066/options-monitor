@@ -1,6 +1,7 @@
 # OM Capability Surfaces
 
-This document records the three public capability surfaces. Runtime ownership
+This document records the current capability surfaces. External Agent usage
+is governed by repository root [`SKILL.md`](../SKILL.md); runtime ownership
 and Bot design are defined in [ARCHITECTURE.md](ARCHITECTURE.md) and
 [BOT_DESIGN.md](BOT_DESIGN.md).
 
@@ -8,50 +9,38 @@ and Bot design are defined in [ARCHITECTURE.md](ARCHITECTURE.md) and
 
 | Surface | Entry | Authority |
 |---|---|---|
-| Tool Gateway | `./om tools`（兼容 `./om-agent`） | `src/application/agent_tool_registry.py` |
-| Deterministic Control | `./om bot handle` | explicit command parser, pending-operation store, and `inbound_control.py` |
-| Bot | free-form text through `./om bot handle` or `./om bot run` | Bot Service + Host + `om_chat` Agent; channel runs may request Control previews |
+| Native CLI (Human & External Agents) | `./om` (`--version`, `--schema`, `--json`) | `src/interfaces/cli/main.py` + `src/interfaces/cli/schema_registry.py` + root `SKILL.md` |
+| Deterministic Control | `./om bot handle` / `./om channel feishu` | explicit slash command parser, pending-operation store, and `src/application/bot/control/` |
+| Built-in Bot & Local Optional `/prompt` | free-form text / `/prompt` through `./om bot handle`, `./om bot run`, or `./om analysis` | Bot Service + Host + `om_chat` Agent (private internal `agent_tool_registry` / `agent_tools/`); `/prompt` and weekly post-analysis are local-only optional capabilities (disabled when host `codex` is absent) |
 
-`./om tools` exposes structured JSON tools to external Agents. `om agent` and
-`om assistant` are compatible aliases of `om bot`. The gateway is not OM's
-autonomous Agent. Internal Bot projects a pure-read subset from the same
-canonical registry.
+The external CLI Tool Gateway (`./om tools` and `./om-agent`) has been retired.
+`om agent` and `om assistant` remain compatible aliases of `om bot`. External
+agents operate OM through native `./om` commands, offline `--schema`, `--json`,
+and optimistic-lock preview/apply workflows; secondary confirmation is owned by
+the external Agent rather than an OM approval gateway.
 
-The Tool Gateway exposes the canonical pure-read portfolio tools defined in
-[`portfolio.TOOLS`](../src/application/agent_tools/portfolio.py).
-`portfolio_query` reads portfolio-management `health`, `accounts`, `overview`,
-`holdings`, `cash`, `nav`, `distribution`, and `full_report` views over a GET-only
-loopback HTTP boundary, subject to `portfolio_management.enabled`.
-`portfolio_pnl_bridge` reads portfolio capital facts while option PnL remains
-explicitly unavailable. `portfolio_cash_bridge` is unavailable until authoritative
-portfolio cash facts and combined option/assignment lifecycle cash are available.
-The four option-performance metrics do not supply these missing authorities;
-option net cash flow excludes the assignment/stock cash needed for a combined
-cash equation. These tools expose no portfolio writes or endpoint arguments.
+The internal Bot-private tool registry (`src/application/agent_tool_registry.py`,
+`src/application/tool_execution.py`, `src/application/agent_tools/*`, including
+`project_context` and `project_files`) remains private to the built-in Bot and
+internal application adapters. It currently contains 45 internal tools, including
+30 pure-read tools. `portfolio.TOOLS` retains only `portfolio_assignment_scenario`
+and `portfolio_greeks_stress`; native `query_cash_headroom`, `get_portfolio_context`
+and option analysis remain. `portfolio_query`, `portfolio_pnl_bridge` and
+`portfolio_cash_bridge` are retired and rejected. Diagnostics omit them as well.
 
-Internal `om_chat` projects 29 business read tools from
-[`om_chat.scene.json`](../src/application/bot/om_chat.scene.json), including
-`portfolio_query`, `portfolio_pnl_bridge`, and `portfolio_assignment_scenario`.
-Portfolio reads retain `portfolio_management.enabled` and the canonical GET-only
-client; Bot also binds the selected US config and authorized `accounts`. Global
-portfolio account discovery and unscoped aggregate reads are rejected; use
-`project_context` for authorized account discovery. `portfolio_cash_bridge` stays
-retired, and `position_advice_read` is outside this Scene. Positions retain their
-existing events-only projection. Quality reads require an authorized account and selected market;
-the quality owner narrows dataset, runtime-check, incident and summary facts together.
-Account-wide option performance requires both US/HK read grants and authorization
-for the selected accounts in both trusted configurations. Its `config_key` remains
-a config selector. Symbol-config aliases are calibrated before authorization and
-the verified canonical symbol is bound to the selected configuration.
+PM integration now serves only GET `/api/v1/cash-flows` for withdrawal reserves
+and corrections, and read-only POST `/api/v1/analysis/valuation-evidence` for
+non-Futu asset supplementation. Both are gated by `portfolio_management.enabled`;
+valuation defaults to explicit `holdings_scope=non_futu` and rejects other scopes
+before calling PM. Holdings inclusion retains its separate configuration and
+risk-quality requirements. OM never sends trade-triggered holdings refreshes.
 
-`OM_BOT_TOOL_DISCOVERY=full|index` changes model visibility within this same
-allowlist. The default `index` supplies a short name/purpose index plus private
-`find_tools` and `get_tool_schema`; a hit activates its full Bot definition on the
-next model request. Explicit `full` supplies all 29 definitions. Existing memory and Control
-preview tools remain resident under their original conditions. Discovery does
-not change read or write authority; Tool Gateway availability and internal Bot
-projection remain separate boundaries. See [Bot design](BOT_DESIGN.md#工具发现模式)
-for recovery, audit, budget, and context limits.
+For separate account/holding/cash queries, the upper-level Agent uses the installed
+Mino in the corresponding instance: inspect `mino account list`,
+`mino holding --help`, `mino cash balance --help` and the relevant `--schema`,
+then use `--json`. OM does not forward these requests or promise equivalent old
+view evidence or PnL/cash bridges. The `om_chat` Scene sections below describe the
+retired historical Bot design, not current model-tool availability.
 
 ## Deterministic Control
 
@@ -122,7 +111,8 @@ allowlists are not supported runtime controls.
 ## Verification
 
 ```bash
-./om tools spec
+./om --version --json
+./om --schema
 ./om bot commands
 ./om bot capabilities
 ./om bot llm-check

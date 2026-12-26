@@ -1,20 +1,16 @@
-# Tool Gateway Getting Started
+# Agent Getting Started
 
 这份文档只服务一种场景：
 
-> 你要把 `options-monitor` 当作本地 Tool Gateway 工具来接入和调用。
+> 你要把 `options-monitor` 当作外部 Agent / 脚本的原生 CLI（`./om`）来接入和调用。
 
-如果你只是普通使用者，请先看 [GETTING_STARTED.md](GETTING_STARTED.md)。
+外部 Agent 的单一权威操作规范位于仓库根目录 [`SKILL.md`](../SKILL.md)。如果你只是普通使用者，请先看 [GETTING_STARTED.md](GETTING_STARTED.md)。旧外部 Tool Gateway（`./om tools`、`./om-agent` 与 `scripts/install_agent_plugin.sh`）已对外退役。
 
 ---
 
-## 1. 安装 agent 插件
+## 1. 准备运行环境
 
-```bash
-bash scripts/install_agent_plugin.sh
-```
-
-如果本地还没有 Python 环境：
+推荐使用发布运行包安装（见 [INSTALL.md](INSTALL.md)），或在本地源码 checkout 准备 Python 3.12+ 虚拟环境：
 
 ```bash
 python3.12 -m venv .venv
@@ -26,13 +22,15 @@ python3.12 -m venv .venv
 
 ---
 
-## 2. 查看 Tool Gateway 工具清单
+## 2. 离线查看版本与命令 Schema
 
 ```bash
-./om tools spec
+./om --version --json
+./om --schema
+./om symbols add --schema
 ```
 
-这会输出工具 manifest（JSON）。`om-agent` 的全部公开命令和参数继续兼容；新调用推荐 `om tools`。环境、权限及输出规则见 [Tool Reference](TOOL_REFERENCE.md#参数环境与输出兼容)。
+`./om --version` 与 `./om --schema` 严格离线运行，不联网、不读取本地 `.env`。完整约定、确认边界与授权 SSH 范式见根目录 [`SKILL.md`](../SKILL.md) 与 [Tool Reference](TOOL_REFERENCE.md)。
 
 ---
 
@@ -62,16 +60,16 @@ python3.12 -m venv .venv
 
 ```bash
 ./om doctor --config-key us
-./om tools run --tool healthcheck --input-json '{"config_key":"us"}'
+./om healthcheck --config-key us --json
 ```
 
 如果你想先确认“配置本身是否合法”，优先跑：
 
 ```bash
-./om tools run --tool config_validate --input-json '{"config_key":"us"}'
+./om config validate --config-key us --json
 ```
 
-如果你配置了本地 env-file，先跑 settings 诊断确认普通设置和写入开关，再用只显示状态的 secrets 诊断确认凭据：
+如果你配置了本地 env-file，先跑 settings 诊断确认普通设置，再用只显示状态的 secrets 诊断确认凭据：
 
 ```bash
 ./om settings doctor
@@ -88,20 +86,18 @@ healthcheck 会额外给出本地 `ledger_store` 和 `option_positions_bootstrap
 如果要显式指定配置路径：
 
 ```bash
-./om tools run --tool healthcheck --input-json '{"config_path":"config.us.json"}'
+./om healthcheck --config-path config.us.json --json
 ```
 
 ---
 
-## 5. 跑一个只读工具
+## 5. 跑一个只读查询
 
 ```bash
-./om status --config-key us
-./om runs --limit 10
-./om logs --run-id <run-id> --lines 50
-./om tools run --tool runtime_runs --input-json '{"limit":10}'
-./om tools run --tool runtime_logs --input-json '{"run_id":"<run-id>","kind":"tool","lines":50}'
-./om tools run --tool manage_symbols --input-json '{"config_key":"us","action":"list"}'
+./om status --config-key us --json
+./om runs --limit 10 --json
+./om logs --run-id <run-id> --kind tool --lines 50 --json
+./om symbols list --market us --json
 ```
 
 ---
@@ -117,7 +113,7 @@ healthcheck 会额外给出本地 `ledger_store` 和 `option_positions_bootstrap
 ./om research archive verify --remote prod
 ```
 
-Research 不属于 `./om tools` manifest，也不能修改 runtime config、交易状态或通知，但它不是统一的“零写入”命令组：`collect --no-write-outputs`、archive inventory 和 archive verify 是只读；archive pull 只有显式 `--write` 才拉取并写入本地归档。执行前应查看具体子命令的 `--help` 和输出参数。线上调度系统的状态需要通过 `scheduler_evidence` 或 `--scheduler-evidence-json` 传入。
+Research 属于离线取证侧线，不能修改 runtime config、交易状态或通知，但它不是统一的“零写入”命令组：`collect --no-write-outputs`、archive inventory 和 archive verify 是只读；archive pull 只有显式 `--write` 才拉取并写入本地归档。执行前应查看具体子命令的 `--help` 和输出参数。线上调度系统的状态需要通过 `scheduler_evidence` 或 `--scheduler-evidence-json` 传入。
 
 `archive verify` 只报告当前本地结构，不刷新或覆盖 `pull --write` 保存的来源校验证据。远端清理仍需匹配该来源证据，并重新检查当前两端内容；缺少证据时，应针对预期 SSH 来源重新执行 `archive pull --write`。
 
@@ -125,18 +121,18 @@ Research 不属于 `./om tools` manifest，也不能修改 runtime config、交�
 
 ## 7. 常见环境变量
 
-- `OM_OUTPUT_DIR`：覆盖 Tool Gateway 工具输出目录
+- `OM_OUTPUT_DIR`：覆盖本地输出目录
 - `OM_RUNTIME_ROOT`：覆盖运行时状态根目录；`option_positions` SQLite 位于 `<runtime_root>/output_shared/state/option_positions.sqlite3`
-- `OM_AGENT_ENABLE_WRITE_TOOLS=true`：允许部分写操作工具
 
 ---
 
 ## 8. 下一步看哪里
 
+- 通用 Agent 操作入口：[`../SKILL.md`](../SKILL.md)
 - 维护入口导航：[`AGENT_WIKI.md`](AGENT_WIKI.md)
 - 当前架构边界：[`ARCHITECTURE.md`](ARCHITECTURE.md)
 - Inbound 控制面：[`INBOUND_CONTROL.md`](INBOUND_CONTROL.md)
-- Tool Gateway JSON 合同：[`AGENT_INTEGRATION.md`](AGENT_INTEGRATION.md)
-- 工具说明：[`TOOL_REFERENCE.md`](TOOL_REFERENCE.md)
+- 原生 CLI 与内置 Bot 集成约定：[`AGENT_INTEGRATION.md`](AGENT_INTEGRATION.md)
+- 原生 CLI 参考：[`TOOL_REFERENCE.md`](TOOL_REFERENCE.md)
 - Linux / Mac 服务化部署：[`DEPLOY_LINUX_MAC.md`](DEPLOY_LINUX_MAC.md)
 - 配置字段说明：[`../CONFIGURATION_GUIDE.md`](../CONFIGURATION_GUIDE.md)

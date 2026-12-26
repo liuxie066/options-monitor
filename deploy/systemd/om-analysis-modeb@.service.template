@@ -1,0 +1,60 @@
+[Unit]
+Description=Options Monitor light analysis sandbox (%i)
+PartOf=omanalysis.slice
+
+[Service]
+Type=exec
+Slice=omanalysis.slice
+User=999
+Group=988
+UMask=0007
+WorkingDirectory=/var/lib/om-analysis/mnt/scratch
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictNamespaces=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+PrivateTmp=yes
+PrivateDevices=yes
+PrivateIPC=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectProc=invisible
+ProcSubset=pid
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+InaccessiblePaths=-/var/lib/options-monitor -/etc/options-monitor -/etc/credstore.encrypted -/run/options-monitor -/etc/sudoers -/etc/sudoers.d /var/lib/om-analysis/jobs
+SystemCallArchitectures=native
+SystemCallFilter=~@mount @reboot @swap @raw-io @debug io_uring_setup io_uring_enter io_uring_register
+RestrictAddressFamilies=AF_UNIX AF_INET
+IPAddressDeny=10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 100.64.0.0/10 169.254.0.0/16 0.0.0.0/8 224.0.0.0/4 240.0.0.0/4 ::/0
+SocketBindDeny=any
+SocketBindAllow=ipv4:tcp:18440-18447
+TemporaryFileSystem=/var/lib/om-analysis/mnt/scratch:rw,nosuid,nodev,mode=0700,uid=999,gid=988,size=64M
+ReadWritePaths=/var/lib/om-analysis/mnt/out
+Environment=HOME=/var/lib/om-analysis/mnt/scratch/home CODEX_HOME=/var/lib/om-analysis/mnt/scratch/codex CODEX_SQLITE_HOME=/var/lib/om-analysis/mnt/scratch/codex TMPDIR=/var/lib/om-analysis/mnt/scratch/tmp PATH=/usr/local/bin:/usr/bin:/bin
+ExecStart=/usr/bin/python3 -I -B /opt/options-monitor/current/src/application/analysis/worker_entry.py --input-dir /var/lib/om-analysis/mnt/input --out-dir /var/lib/om-analysis/mnt/out --scratch-dir /var/lib/om-analysis/mnt/scratch --socket /var/lib/om-analysis/mnt/proxy/model.sock --loopback-port 18443
+StandardInput=null
+StandardOutput=null
+StandardError=null
+LimitCORE=0
+LimitFSIZE=32M
+MemoryHigh=768M
+MemoryMax=1G
+MemorySwapMax=0
+CPUQuota=100%
+TasksMax=64
+RuntimeMaxSec=175s
+TimeoutStopSec=5s
+KillMode=control-group
+KillSignal=SIGTERM
+SendSIGKILL=yes
+FinalKillSignal=SIGKILL
+Restart=no
+SocketBindAllow=ipv4:udp
+BindReadOnlyPaths=/var/lib/om-analysis/jobs/%i/input:/var/lib/om-analysis/mnt/input
+BindReadOnlyPaths=/var/lib/om-analysis/resolv.conf:/etc/resolv.conf
+BindPaths=/var/lib/om-analysis/jobs/%i/out:/var/lib/om-analysis/mnt/out
+BindPaths=/var/lib/om-analysis/jobs/%i/proxy:/var/lib/om-analysis/mnt/proxy:norbind

@@ -205,7 +205,7 @@ def _evaluate_daily_risk(daily, *, complete, start, end, calendar_timezone=None)
     missing = ["continuous_daily_twr_unproven"] if not complete else []
     rates = []
     for row in daily:
-        if row.get("twr") is None or not row.get("evidence_refs"):
+        if row.get("twr") is None or not has_evidence_refs(row):
             missing.append("daily_twr_missing")
         else:
             rate = number(row["twr"])
@@ -225,7 +225,7 @@ def _evaluate_daily_risk(daily, *, complete, start, end, calendar_timezone=None)
               "daily_extremes": metric(missing=missing or ("daily_twr_missing",)),
               "historical_stress": {key: metric(status="not_covered", missing=("event_window_and_history_uncovered",))
                                     for key in STRESS_EVENTS}}
-    rf_missing = [row for row in daily if row.get("risk_free_daily_return") is None or not row.get("rf_evidence_refs")]
+    rf_missing = [row for row in daily if row.get("risk_free_daily_return") is None or not has_evidence_refs(row, "rf_evidence_refs")]
     sharpe_missing = list(missing)
     if len(rates) < MIN_SHARPE_DAYS:
         sharpe_missing.append("sharpe_requires_60_trading_days")
@@ -296,30 +296,32 @@ def _recovery(daily, rates, start, end, calendar_timezone):
     def days(left, right):
         return (datetime.fromtimestamp(right / 1000, zone).date() - datetime.fromtimestamp(left / 1000, zone).date()).days
     value, peak, peak_at = Decimal(1), Decimal(1), start
-    trough, trough_at, underwater, tied, peak_tied = peak, start, False, False, False
+    trough, trough_at, underwater, tied, peak_tied, trough_tied = peak, start, False, False, False, False
     episodes = []
     for rate, at in zip(rates, times[1:]):
         value *= 1 + rate
         if not underwater:
             if value < peak:
-                underwater, trough, trough_at = True, value, at
-                tied = tied or peak_tied
+                underwater, trough, trough_at, trough_tied = True, value, at, False
+                tied |= peak_tied
             elif value > peak:
                 peak, peak_at = value, at
                 peak_tied = False
             else:
                 peak_tied = True
         elif value >= peak:
+            tied |= trough_tied
             episodes.append({"peak_at_ms": peak_at, "trough_at_ms": trough_at, "recovered_at_ms": at,
                              "decline_days": days(peak_at, trough_at), "recovery_days": days(trough_at, at),
                              "underwater_days": days(peak_at, at)})
             peak_tied = value == peak
-            underwater, peak, peak_at = False, value, at
+            underwater, peak, peak_at, trough_tied = False, value, at, False
         elif value < trough:
-            trough, trough_at = value, at
+            trough, trough_at, trough_tied = value, at, False
         elif value == trough:
-            tied = True
+            trough_tied = True
     if underwater:
+        tied |= trough_tied
         episodes.append({"peak_at_ms": peak_at, "trough_at_ms": trough_at, "recovered_at_ms": None,
                          "decline_days": days(peak_at, trough_at), "recovery_days": None,
                          "observed_recovery_days": days(trough_at, end), "underwater_days": days(peak_at, end)})

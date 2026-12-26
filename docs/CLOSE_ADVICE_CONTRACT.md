@@ -189,7 +189,9 @@ partial 的零候选结果也不表示完整排除了所有目标。
 
 启用 Position Advice 后，Tick 在同一批 run-scoped required-data plan 中封存旧仓报价、适用的替代期权链及搜索覆盖证据，评估期间不另拉行情。搜索最晚到期日为本次市场日期加上该标的对应方向配置的 `max_dte`：Put 使用 `sell_put`，Call 使用 `sell_call`，默认均为 60 天；这只规定调度搜索上限，主动查询仍显式传入 `max_new_expiration`。新到期日不得早于旧仓，新仓 DTE 必须大于零；上限容纳不了旧仓时没有合格搜索区间，不扩张用户配置。
 
-每个旧 lot 的移仓结果作为 `roll_advice` JSON 写入 `close_advice.csv`，保留适用性、覆盖缺口、原因和已排序候选，再投影到 Daily Brief `positions`。`actionable_until_utc` 取双腿报价及其现价有效期、股票覆盖有效期（CC）和封存来源有效期的最小值；过期或缺少此字段时，统一读取保留原结果但不标为当前可操作，不生成新滚仓提醒。封存报价年龄达到刷新阈值时，调度评估在发送前经计划自身的行情路由重取同一批已封存的 Put 合约身份，只覆盖其观测时间戳，不扩张候选集合；行情、盘态和期权权限回执均重新观测后，窗口按新回执重算。刷新结果写入 `roll_advice.quote_evidence`（`source`、`status`、`observed_at_utc`、`earliest_observation_utc`、`window_anchor`、刷新合约数与原因码）。刷新不可用、为空或自身观测仍过期时保持封存证据与 fail-closed 行为，过期丢弃在 delivery 阶段留 `roll_window_expired` 运行日志。移仓建议独立于止盈状态；旧仓为 `hold` 不阻止有充分证据的移仓建议，缺证或净支出排除也不改写止盈结论。CC 仍须核实同账户全部 Call 的股票覆盖；Put 和 CC 均要求扣费净现金严格大于零，零现金及净支出均排除。
+每个旧 lot 的移仓结果作为 `roll_advice` JSON 写入 `close_advice.csv`，保留适用性、覆盖缺口、原因和已排序候选，再投影到 Daily Brief `positions`。`actionable_until_utc` 取双腿报价及其现价有效期、股票覆盖有效期（CC）和封存来源有效期的最小值；过期或缺少此字段时，统一读取保留原结果但不标为当前可操作，不生成新滚仓提醒。封存报价年龄达到刷新阈值时，调度评估在发送前经计划自身的行情路由重取同一批已封存的 Put 合约身份，更新报价、现价及其观测时间戳，不扩张候选集合；行情、盘态和期权权限回执均重新观测后，窗口按新回执重算。刷新结果写入 `roll_advice.quote_evidence`（`source`、`status`、`observed_at_utc`、`earliest_observation_utc`、`window_anchor`、刷新合约数与原因码）。刷新不可用、为空或自身观测仍过期时保持封存证据与 fail-closed 行为，过期丢弃在 delivery 阶段留 `roll_window_expired` 运行日志。移仓建议独立于止盈状态；旧仓为 `hold` 不阻止有充分证据的移仓建议，缺证或净支出排除也不改写止盈结论。CC 仍须核实同账户全部 Call 的股票覆盖；Put 和 CC 均要求扣费净现金严格大于零，零现金及净支出均排除。
+
+同批移仓评估先校验旧腿的现价、时效、身份、盘态和权限资格，再用该报价的有效 `spot` 判断旧仓是否在移仓范围内，并用于新 Put 的严格价外判断和策略计算；进入策略计算的新腿现价须与旧腿一致，否则以 `underlier_spot_mismatch` 计入未评价，保留覆盖缺口。冻结计划的 `spot_reference` 继续作为扫描与搜索范围的证据，不替代刷新后的现价，也不在报价现价缺失、无效或过期时回退补值。例如扫描现价为 98、刷新现价为 94、旧 strike 为 100 时，新 strike 95 已价内，不能成为候选，也不能产生 Daily Brief 滚仓提醒。该边界由 `tests/test_put_roll_window_refresh.py::test_refreshed_spot_excludes_put_that_became_itm` 覆盖。
 
 简短通知按方向、标的、旧到期日、旧行权价和首选新仓合约合并同一移仓动作，显示合计手数、目标合约、旧 ask／新 bid、行权价变化和每手收益，不显示笔数或合计净收取。候选的 `per_contract` 保留按 1 手重新估算双腿费用后、由同一纯策略计算的 `net_credit`、`incremental_period_return`、`incremental_annualized_return` 及双腿费用证据；固定费用和最低佣金不能按整笔金额均摊。通知使用这些每手净现金指标，Put 分母为新仓 `strike × multiplier`，CC 为本次 `spot × multiplier`，年化仍使用新仓 DTE；CC 的条件性交股改善不替代净现金年化。原候选顶层的整笔持仓指标仍用于筛选、排序及查询。历史单手结果可直接使用原指标，历史多手结果缺少 `per_contract` 时显示每手净收取暂无法评估，不投影整笔收益率。两方向统一按净现金年化优先、方向对应的 strike 调整比例次优排序，首位只代表当前已评价集合；有部分覆盖时保留缺口。通知沿用 Daily Brief 的账户/市场隔离、发送配置、幂等和交付确认；飞书卡片与备用正文完成最终字节预算裁剪后，必须保留同一组完整移仓条目才封存确认身份，未完整显示的条目保留待提醒；主动评估、`roll-down` 和 `roll-up` 查询仅写独立请求报告，均不发送通知。所有路径均不下单、不写业务账本。
 
@@ -200,7 +202,7 @@ partial 的零候选结果也不表示完整排除了所有目标。
 - 账本选择：`symbols`、`lot_ids`、`contracts`（symbol/option_type/expiration/strike）可选，提供多类选择时取交集；全部省略则选择该账户及配置券商的 open short Put/Call，最多 100 笔。账本缺失或不可信不当作空持仓。
 - 临时输入：`positions` 列表最多 100 笔，每笔必需 input_id、input_as_of_utc、symbol、option_type、expiration、strike；可提供 contracts_open、multiplier、currency、premium、opened_at。缺少数量、成本或费用等证据仍显示已知诊断，不产生支持不足的结论。账户/券商绑定到请求配置；不接受 lot_id/record_id，不写 ledger。
 
-人工 CLI 默认展示合约、原数据时间、评估模式、净兑现比例、剩余年化或 CC 解锁成本率、资金分母、结论及原因；缺失指标显示不可用。追加 `--format json` 保留原业务 JSON 对象，`om tools run --tool position_advice_evaluate --input-file <JSON>`（兼容 `om-agent run`）保留工具 envelope。`success`、`partial`、合法空行、`disabled` 和 `unavailable` 都是完成请求，退出 0；输入或执行错误退出 2。部分与不可评估不会转换为合法空结果。历史参考单列历史结论；hold 仅说明现有策略未触发平仓条件。
+人工 CLI 默认展示合约、原数据时间、评估模式、净兑现比例、剩余年化或 CC 解锁成本率、资金分母、结论及原因；缺失指标显示不可用。追加 `--format json` 或 `--json` 输出结构化业务 JSON。`success`、`partial`、合法空行、`disabled` 和 `unavailable` 都是完成请求，退出 0；输入或执行错误退出 2。部分与不可评估不会转换为合法空结果。历史参考单列历史结论；hold 仅说明现有策略未触发平仓条件。
 
 多个标的使用已配置且唯一的行情路由；非 watchlist 标的只在可解析到唯一有效路由时评估。行情链发现可能返回额外合约，但只评估所选持仓，不运行开仓候选策略。每次主动请求使用独立目录：`output_shared/position_advice_requests/<request_id>/`，其内部保留 `output_runs/<request_id>/required_data` 与封存报告；不会覆盖调度 latest。主动入口不发送通知，不更新 Daily Brief。显式选择的 runtime root 优先；没有选择实例时，使用所加载配置的父目录，账本、质量门禁和请求报告保持同一实例范围。
 

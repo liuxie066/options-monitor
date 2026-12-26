@@ -1,3 +1,10 @@
+"""Internal Bot-private tool registry for options-monitor.
+
+The external CLI Tool Gateway (`./om tools` and `./om-agent`) has been retired.
+External agents must use native `./om --version`, `./om --schema`, `./om <cmd> --json`,
+and repository root `SKILL.md`. This module remains private to the built-in Bot
+and internal application adapters.
+"""
 from __future__ import annotations
 
 from importlib import import_module
@@ -22,7 +29,7 @@ _TOOL_NAMES_BY_MODULE = {
     "materialization": ("scan_opportunities", "query_cash_headroom", "get_portfolio_context"),
     "candidate": ("option_candidates", "candidate_rank_explain", "candidate_filter_explain"),
     "positions": ("trade_attribution_read", "option_performance_report", "option_positions_read", "wheel_end", "wheel_call_intent", "wheel_call_linkage", "wheel_intent", "wheel_linkage", "wheel_branch_decision", "wheel_activation"),
-    "portfolio": ("portfolio_query", "portfolio_pnl_bridge", "portfolio_cash_bridge", "portfolio_assignment_scenario", "portfolio_greeks_stress"),
+    "portfolio": ("portfolio_assignment_scenario", "portfolio_greeks_stress"),
     "quality": ("quality_status",),
     "project": ("project_context", "project_files"),
     "close_advice": ("close_advice_read", "position_advice_read", "position_advice_evaluate", "short_put_roll_candidates", "covered_call_roll_candidates"),
@@ -135,14 +142,9 @@ def build_agent_spec(*, write_tools_enabled: bool | None = None) -> dict[str, An
         write_tools_enabled = _write_tools_enabled_from_env()
     return {
         "schema_version": "1.0",
+        "scope": "internal_bot_only",
         "name": "options-monitor-local-tools",
-        "description": "Local Tool Gateway tools for options-monitor. Read-first by default; write tools require explicit enablement and confirmation.",
-        "launcher": {
-            "command": ["./om-agent", "run", "--tool", "<tool-name>", "--input-json", "<json>"],
-            "add_account_command": ["./om-agent", "add-account", "--market", "us|hk", "--account-label", "<label>", "--account-type", "futu", "--dry-run"],
-            "edit_account_command": ["./om-agent", "edit-account", "--market", "us|hk", "--account-label", "<label>", "--dry-run"],
-            "remove_account_command": ["./om-agent", "remove-account", "--market", "us|hk", "--account-label", "<label>", "--dry-run"],
-        },
+        "description": "Internal Bot-private tool definitions for options-monitor. External CLI Tool Gateway (`./om tools` and `./om-agent`) has been retired; external callers should use native `./om --schema` and `./om <cmd> --json`.",
         "config": {
             "output_dir_env": "OM_OUTPUT_DIR",
             "write_tools_env": "OM_AGENT_ENABLE_WRITE_TOOLS",

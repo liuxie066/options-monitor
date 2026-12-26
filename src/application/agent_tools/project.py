@@ -67,7 +67,7 @@ def _context(payload):
         "tools": {"project_files": "浅层列举、实现目录优先的字面搜索、连续分段读取；search 可指定单文件或目录，返回首个命中及相邻行；用 read 读取相关实现；resource=run发现授权运行记录。",
                   "candidate_filter_explain": "结构化候选过滤原因", "runtime_status": "当前运行状态",
                   "daily_decision_brief_read": "账户 Daily Brief", "receipt_read": "通知与成交回执"},
-        "limitations": ["源码仅说明所读版本实现，不能证明当前运行事实。", "不读取实际配置、共享日志、会话、数据库或未绑定报告正文。", "Bot 不提供 preview_notification 通知预览或 portfolio_cash_bridge 现金桥查询；Tool Gateway 接口仍保留。不能编造未查询结果或用其它财务口径替代。"],
+        "limitations": ["源码仅说明所读版本实现，不能证明当前运行事实。", "不读取实际配置、共享日志、会话、数据库或未绑定报告正文。", "Bot 不提供 preview_notification 通知预览；Tool Gateway 接口仍保留。不能编造未查询结果或用其它财务口径替代。"],
         "observed_at": datetime.now(timezone.utc).isoformat(),
         "coverage": {"status": "complete", "complete_for": "point"},
         "freshness": {"status": "not_applicable"},

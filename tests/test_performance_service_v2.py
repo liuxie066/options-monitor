@@ -15,7 +15,6 @@ from src.application.performance.service import (
     OptionPerformanceReadError,
     build_option_period_performance,
 )
-from src.application.bot import tools as bot_tools
 
 
 _TZ = ZoneInfo("Asia/Shanghai")

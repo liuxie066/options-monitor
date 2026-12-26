@@ -131,7 +131,7 @@ om symbols edit YOUR_SYMBOL --set sell_put.enabled=false
 om symbols rm YOUR_SYMBOL
 ```
 
-将 `YOUR_SYMBOL` 和 `YOUR_MAX_STRIKE` 换成自己的标的与 CSP 行权价上限。新增时必须选 `--strategy csp|cc|both`：CSP 必须给 `--csp-max-strike`，CC 必须给 `--cc-min-strike`；可选 `--csp-min-strike`、`--cc-max-strike`。`NVDA` 会识别为 US，`0700.HK` 会识别为 HK；`--market` 可省略，但显式指定时必须与标的一致。只配置一个市场时，`list` 可省略 `--market`；多个市场时需指定。新增标的只覆盖明确选择的策略开关与行权价边界，其余设置继承现有默认配置。`edit --set` 修改 `markets.<market>.overrides.<symbol>` 下的相对路径；列表值使用 JSON 写法，例如 `--set 'accounts=["lx"]'`。高级单项设置也可用 `om config symbol set --help`。删除市场最后一个标的会被配置验证拒绝。Agent 的结构化入口是 `om tools run --tool manage_symbols`，其写入门禁另见 [Tool Reference](docs/TOOL_REFERENCE.md)。
+将 `YOUR_SYMBOL` 和 `YOUR_MAX_STRIKE` 换成自己的标的与 CSP 行权价上限。新增时必须选 `--strategy csp|cc|both`：CSP 必须给 `--csp-max-strike`，CC 必须给 `--cc-min-strike`；可选 `--csp-min-strike`、`--cc-max-strike`。`NVDA` 会识别为 US，`0700.HK` 会识别为 HK；`--market` 可省略，但显式指定时必须与标的一致。只配置一个市场时，`list` 可省略 `--market`；多个市场时需指定。新增标的只覆盖明确选择的策略开关与行权价边界，其余设置继承现有默认配置。`edit --set` 修改 `markets.<market>.overrides.<symbol>` 下的相对路径；列表值使用 JSON 写法，例如 `--set 'accounts=["lx"]'`。高级单项设置也可用 `om config symbol set --help`。删除市场最后一个标的会被配置验证拒绝。外部 Agent 同样使用原生 `om symbols ... --json` 并按源哈希乐观锁预演/提交，详见根目录 `SKILL.md` 与 [Tool Reference](docs/TOOL_REFERENCE.md)。
 
 ## Portfolio Exposure 的 Holdings 来源配置
 
@@ -150,7 +150,7 @@ apply 重读并验证 PM scoped 来源质量。查询遇来源清单缺失、不
 保留已核验的直接券商基线并标 partial。不把 PM 补充现金计入直接券商的期权资金覆盖，
 也不把 Holdings 写入券商资金、持仓或 OM 期权账本。长桥现金估值、费用及身份限制见
 [情景设计](docs/PORTFOLIO_ASSIGNMENT_SCENARIO_DESIGN.md#券商与-pm-可选能力扩展2026-11-01)。
-`portfolio_management.enabled` 控制全局 PM 集成，
+`portfolio_management.enabled` 仅控制全局 PM 现金流及非富途估值读取，不发送成交刷新请求；旧 `trade_intake.holdings_sync.enabled` 保留带弃用提示的读取兼容，不能与新键同时设置。
 `portfolio.holdings.enabled` 只控制此情景补充。PM 尚未开启时，用 `--enable-pm` 将两个设置
 纳入同一次预览、确认和配置发布；预检失败或取消不会先留下已开启的 PM。关闭 Holdings 保留 PM 集成。
 PM 不可用时仍可预览开启目标，但 apply 会拒绝；关闭无需 PM 预检。
@@ -220,7 +220,7 @@ runtime snapshot：
   --output config.us.json
 ```
 
-`./om tools add-account` / `edit-account` / `remove-account` 是受控账户入口；
+`./om accounts add` / `edit` / `remove` 是受控账户入口（外部 Agent 统一追加 `--json` 并按 `--schema` 预演/提交）；
 先 `--dry-run` 检查候选改动，再通过 `OM_AGENT_ENABLE_WRITE_TOOLS=true`
 与 `--confirm` 写入精确目标。
 
@@ -336,7 +336,7 @@ $HOME/Library/Application Support/options-monitor/options-monitor.env
 - Feishu App credential 与 recipient env；
 - external holdings table env；
 - LLM provider API key；
-- Tool Gateway 写工具开关；
+- 本地非秘密运行参数（旧外部 Tool Gateway 已退役）；
 - runtime/service 机器级设置。
 
 只读检查：
@@ -393,9 +393,9 @@ service profile 应记录这些显式路径。升级时缺少 YAML authoring sou
 ```bash
 ./om config validate --source yaml --market us
 ./om config validate --config-path config.us.json --market us
-./om tools run --tool config_validate --input-json '{"config_key":"us"}'
-./om tools run --tool healthcheck --input-json '{"config_key":"us"}'
-./om tools run --tool runtime_status --input-json '{"config_key":"us"}'
+./om config validate --config-key us --json
+./om healthcheck --config-key us --json
+./om status --config-key us --json
 ```
 
 ## 独立 Feishu Holdings 上下文导出

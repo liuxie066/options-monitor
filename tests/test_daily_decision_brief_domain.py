@@ -1315,3 +1315,1349 @@ def test_recovery_report_precedes_candidates_but_fixed_point_takes_over():
     assert decide_daily_brief_notification(**arguments, fixed_due=True)['action'] == 'fixed_report'
     arguments['pipeline_reliable'] = False
     assert decide_daily_brief_notification(**arguments, fixed_due=False)['action'] == 'none'
+
+
+# Frozen public-entry observations from 8768d121; expected values never call
+# production normalization, identity, transition, sorting or digest helpers.
+_DIFF_CHARACTERIZATION_ENVELOPE = {
+    "schema_version": "daily_decision_brief_diff.v1",
+    "brief_id": "daily-brief-ec8386876fb6e20d4972d3a2",
+    "market": "US",
+    "market_trading_date": "2026-07-20",
+    "account": "lx",
+    "from_revision": 0,
+    "to_revision": 1,
+}
+
+_DIFF_CANDIDATE_VIEW = {
+    "action_id": "action-549581c47d9d4b532d021d4e",
+    "priority": "P1",
+    "state": "active",
+    "action_type": "open_candidate",
+    "strategy_family": "sell_put",
+    "symbol": "NVDA",
+    "option_type": "put",
+    "expiration": "2026-08-21",
+    "strike": "100",
+    "contract_symbol": "NVDA260821P00100000",
+    "title": "CSP candidate",
+    "reason": "passed canonical filter",
+}
+
+_DIFF_ORDINARY_VIEW = {
+    "action_id": "action-4bfc07440134226d1cf17575",
+    "priority": "P1",
+    "state": "active",
+    "action_type": "close_position",
+    "strategy_family": "sell_put",
+    "symbol": "NVDA",
+    "option_type": "put",
+    "expiration": "2026-08-21",
+    "strike": "100",
+    "contract_symbol": "NVDA260821P00100000",
+    "title": "CSP candidate",
+    "reason": "passed canonical filter",
+}
+
+_DIFF_COMBO_VIEW = {
+    "action_id": "action-1da142a86968d7eae6fcc370",
+    "priority": "P1",
+    "state": "active",
+    "action_type": "open_combo_yield",
+    "strategy_family": "combo_yield",
+    "symbol": "NVDA",
+    "expiration": "2026-08-21",
+    "strike": "100",
+    "contract_symbol": "NVDA260821P00100000",
+    "candidate_pair_id": "pair-nvda-100-110",
+    "leg_role": "pair",
+}
+
+_DIFF_EVENT_NONE = {
+    "user_state": "confirmed_none",
+    "reason_code": "confirmed_none",
+    "reliable": True,
+    "evidence_chain_id": "event-chain-futu",
+    "nearest_event": None,
+    "expiration_relations": {},
+    "in_attention_window": False,
+}
+
+_DIFF_EVENT_CONFIRMED = {
+    "user_state": "confirmed_event",
+    "reason_code": "confirmed_event",
+    "reliable": True,
+    "evidence_chain_id": "event-chain-futu",
+    "nearest_event": {
+        "event_id": "event-q2",
+        "event_series_id": "event-series-earnings",
+        "event_type": "earnings",
+        "event_date": "2026-08-05",
+        "occurrence_anchor": "2026|Q2",
+        "anchored": True,
+    },
+    "expiration_relations": {
+        "contract": {"expiration": "2026-08-21", "relation": "before_expiration", "days_before_expiration": 16}
+    },
+    "in_attention_window": True,
+}
+
+_DIFF_EVENT_OUTSIDE_EXPIRY = {
+    "user_state": "confirmed_event",
+    "reason_code": "confirmed_event",
+    "reliable": True,
+    "evidence_chain_id": "event-chain-futu",
+    "nearest_event": {
+        "event_id": "event-q2",
+        "event_series_id": "event-series-earnings",
+        "event_type": "earnings",
+        "event_date": "2026-09-05",
+        "occurrence_anchor": "2026|Q2",
+        "anchored": True,
+    },
+    "expiration_relations": {
+        "contract": {"expiration": "2026-08-21", "relation": "after_expiration", "days_before_expiration": -15}
+    },
+    "in_attention_window": False,
+}
+
+_DIFF_EVENT_UNKNOWN = {
+    "user_state": "unknown",
+    "reason_code": "unknown",
+    "reliable": False,
+    "evidence_chain_id": "event-chain-futu",
+    "nearest_event": None,
+    "expiration_relations": {},
+    "in_attention_window": False,
+}
+
+
+_DIFF_LEGACY_COMBO_ACTION = {
+    **_combo_action(pair_id=None, strategy_group_id="pair-nvda-100-110"),
+    "action_id": "action-6f70388725ffbc618358812c",
+}
+
+
+@pytest.mark.parametrize(
+    "previous,current,expected_changes,expected_digest",
+    [
+        pytest.param(
+            _brief(revision=0, actions=[]),
+            _brief(revision=1, actions=[_action(priority="P0")]),
+            [
+                {
+                    "change_type": "candidate_added",
+                    "priority": "P0",
+                    "material": True,
+                    "action": {**_DIFF_CANDIDATE_VIEW, "priority": "P0"},
+                },
+            ],
+            "1809050060e8cbadb348a6638d7038cd2163724453c862e3e881f9462a86efea",
+            id="candidate-new-p0",
+        ),
+        pytest.param(
+            _brief(revision=0, actions=[]),
+            _brief(revision=1, actions=[_action()]),
+            [
+                {
+                    "change_type": "candidate_added",
+                    "priority": "P1",
+                    "material": True,
+                    "action": _DIFF_CANDIDATE_VIEW,
+                },
+            ],
+            "da770a65446e768b405e88cd8a640bb664c1c0cdb93e0a39f3a019881f7099e4",
+            id="candidate-new-p1",
+        ),
+        pytest.param(
+            _brief(revision=0, actions=[]),
+            _brief(revision=1, actions=[_action(priority="P2")]),
+            [],
+            "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+            id="candidate-new-p2",
+        ),
+        pytest.param(
+            _brief(revision=0, actions=[]),
+            _brief(revision=1, actions=[_action(state="blocked")]),
+            [],
+            "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+            id="candidate-new-inactive",
+        ),
+        pytest.param(
+            _brief(
+                revision=0,
+                actions=[{**_action(state="observe", contracts_available=1), "evidence_state": "unavailable"}],
+            ),
+            _brief(revision=1, actions=[_action(priority="P0", contracts_available=3)]),
+            [
+                {
+                    "change_type": "candidate_evidence_recovered",
+                    "priority": "P0",
+                    "material": True,
+                    "action": {**_DIFF_CANDIDATE_VIEW, "priority": "P0"},
+                },
+            ],
+            "9f5c297fd3236c1ef71a327ee5a3084f5084a83b17c50d5020323d877263763b",
+            id="candidate-recovered-before-upgrade-and-capacity",
+        ),
+        pytest.param(
+            _brief(revision=0, actions=[_action(priority="P0", contracts_available=3)]),
+            _brief(
+                revision=1,
+                actions=[
+                    {**_action(priority="P2", state="observe", contracts_available=1), "evidence_state": "UNAVAILABLE"}
+                ],
+            ),
+            [
+                {
+                    "change_type": "candidate_evidence_unavailable",
+                    "priority": "P0",
+                    "material": True,
+                    "action": {**_DIFF_CANDIDATE_VIEW, "priority": "P2", "state": "observe"},
+                },
+            ],
+            "da77c04ee438d6511f77f5cd92bd897a5dd36a3ed88c7070a3e1dbb13b30969e",
+            id="candidate-unavailable-before-invalidation-and-priority",
+        ),
+        pytest.param(
+            _brief(revision=0, actions=[{**_action(state="observe"), "evidence_state": "unavailable"}]),
+            _brief(revision=1, actions=[{**_action(priority="P0", state="observe"), "evidence_state": "unavailable"}]),
+            [],
+            "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+            id="candidate-both-held-early-continue",
+        ),
+        pytest.param(
+            _brief(revision=0, actions=[{**_action(state="observe"), "evidence_state": "unavailable"}]),
+            _brief(revision=1, actions=[_action(priority="P2")]),
+            [],
+            "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+            id="candidate-held-to-low-priority-is-silent",
+        ),
+        pytest.param(
+            _brief(revision=0, actions=[_action(state="invalidated")]),
+            _brief(revision=1, actions=[_action()]),
+            [
+                {
+                    "change_type": "candidate_added",
+                    "priority": "P1",
+                    "material": True,
+                    "action": _DIFF_CANDIDATE_VIEW,
+                },
+            ],
+            "da770a65446e768b405e88cd8a640bb664c1c0cdb93e0a39f3a019881f7099e4",
+            id="candidate-reactivated",
+        ),
+        pytest.param(
+            _brief(revision=0, actions=[_action(priority="P2")]),
+            _brief(revision=1, actions=[_action(contracts_available=3)]),
+            [
+                {
+                    "change_type": "candidate_added",
+                    "priority": "P1",
+                    "material": True,
+                    "action": _DIFF_CANDIDATE_VIEW,
+                },
+            ],
+            "da770a65446e768b405e88cd8a640bb664c1c0cdb93e0a39f3a019881f7099e4",
+            id="candidate-p2-to-p1",
+        ),
+        pytest.param(
+            _brief(revision=0, actions=[_action()]),
+            _brief(revision=1, actions=[_action(priority="P2", contracts_available=3)]),
+            [
+                {
+                    "change_type": "candidate_priority_downgraded",
+                    "priority": "P1",
+                    "material": True,
+                    "before": "P1",
+                    "after": "P2",
+                    "action": {**_DIFF_CANDIDATE_VIEW, "priority": "P2"},
+                },
+            ],
+            "4a3bbd74d0df9661725beda356cb0bb3b0a47e46afbcacc63abe660df5543a35",
+            id="candidate-p1-to-p2",
+        ),
+        pytest.param(
+            _brief(revision=0, actions=[_action()]),
+            _brief(revision=1, actions=[_action(priority="P0", state="blocked", contracts_available=3)]),
+            [
+                {
+                    "change_type": "candidate_invalidated",
+                    "priority": "P1",
+                    "material": True,
+                    "before": "active",
+                    "after": "blocked",
+                    "action": {**_DIFF_CANDIDATE_VIEW, "priority": "P0", "state": "blocked"},
+                },
+            ],
+            "12713ae7f9f1cd00868989827cb821b81df4450b9914b7e9471f360e7d330936",
+            id="candidate-invalidated-before-upgrade-and-capacity",
+        ),
+        pytest.param(
+            _brief(revision=0, actions=[_action()]),
+            _brief(revision=1, actions=[_action(priority="P0", contracts_available=3)]),
+            [
+                {
+                    "change_type": "candidate_priority_upgraded_to_p0",
+                    "priority": "P0",
+                    "material": True,
+                    "before": "P1",
+                    "after": "P0",
+                    "action": {**_DIFF_CANDIDATE_VIEW, "priority": "P0"},
+                },
+            ],
+            "6673a58e19a0886ae0056a2dcd810181b3716204acb9845830ecd15cad6646ce",
+            id="candidate-upgraded-before-capacity",
+        ),
+        pytest.param(
+            _brief(revision=0, actions=[_action(priority="P0")]),
+            _brief(revision=1, actions=[_action(contracts_available=3)]),
+            [
+                {
+                    "change_type": "candidate_priority_downgraded",
+                    "priority": "P0",
+                    "material": True,
+                    "before": "P0",
+                    "after": "P1",
+                    "action": _DIFF_CANDIDATE_VIEW,
+                },
+            ],
+            "2d68519fb80e3730594c72681ab2883cfe8b65f83baa817e7a02a9b61d4ceaac",
+            id="candidate-downgraded-before-capacity",
+        ),
+        pytest.param(
+            _brief(revision=0, actions=[_action()]),
+            _brief(revision=1, actions=[_action(contracts_available=3)]),
+            [
+                {
+                    "change_type": "candidate_capacity_changed",
+                    "priority": "P1",
+                    "material": True,
+                    "before": 1,
+                    "after": 3,
+                    "action": _DIFF_CANDIDATE_VIEW,
+                },
+            ],
+            "3ad634b198b0c002b82ada3bf8d608d6d1897dcd8ff57dbd4ca5b1fc8085bc29",
+            id="candidate-capacity-only",
+        ),
+        pytest.param(
+            _brief(revision=0, actions=[_action(contracts_available=None)]),
+            _brief(revision=1, actions=[_action(contracts_available=3)]),
+            [],
+            "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+            id="candidate-capacity-missing-before",
+        ),
+        pytest.param(
+            _brief(revision=0, actions=[_action()]),
+            _brief(revision=1, actions=[_action(contracts_available=None)]),
+            [],
+            "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+            id="candidate-capacity-missing-after",
+        ),
+        pytest.param(
+            _brief(revision=0, actions=[_action()]),
+            _brief(revision=1, actions=[_action(contracts_available=0)]),
+            [
+                {
+                    "change_type": "candidate_capacity_changed",
+                    "priority": "P1",
+                    "material": True,
+                    "before": 1,
+                    "after": 0,
+                    "action": _DIFF_CANDIDATE_VIEW,
+                },
+            ],
+            "a31e97a4ecf151f718a63cd93af37feda3b5d50c064203bcb547fa6d79a080d3",
+            id="candidate-capacity-zero",
+        ),
+        pytest.param(
+            _brief(revision=0, actions=[_action()]),
+            _brief(revision=1, actions=[_action(contracts_available=1.9)]),
+            [],
+            "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+            id="candidate-capacity-fraction-truncates",
+        ),
+        pytest.param(
+            _brief(revision=0, actions=[_action(priority="P2")]),
+            _brief(revision=1, actions=[_action(priority="P2", contracts_available=3)]),
+            [],
+            "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+            id="candidate-low-priority-capacity-is-silent",
+        ),
+        pytest.param(
+            _brief(revision=0, actions=[_action()]),
+            _brief(revision=1, actions=[_action(rank=8, annualized_return=0.1)]),
+            [],
+            "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+            id="candidate-rank-and-return-is-silent",
+        ),
+        pytest.param(
+            _brief(revision=0, actions=[]),
+            _brief(revision=1, actions=[_action(priority="P0", action_type="close_position")]),
+            [
+                {
+                    "change_type": "p0_added",
+                    "priority": "P0",
+                    "material": True,
+                    "action": {**_DIFF_ORDINARY_VIEW, "priority": "P0"},
+                },
+            ],
+            "d18db8aae476fabdba0eec0886186f85ba7c5f5291bba5c8b268633a76ed198b",
+            id="ordinary-new-p0",
+        ),
+        pytest.param(
+            _brief(revision=0, actions=[]),
+            _brief(revision=1, actions=[_action(action_type="close_position")]),
+            [
+                {
+                    "change_type": "action_added",
+                    "priority": "P1",
+                    "material": True,
+                    "action": _DIFF_ORDINARY_VIEW,
+                },
+            ],
+            "cb5248a908f40e9863777ae6269d0e578fd04a0e925e5ae73459a54195fa0552",
+            id="ordinary-new-p1",
+        ),
+        pytest.param(
+            _brief(revision=0, actions=[]),
+            _brief(revision=1, actions=[_action(priority="P2", action_type="close_position")]),
+            [],
+            "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+            id="ordinary-new-p2",
+        ),
+        pytest.param(
+            _brief(revision=0, actions=[]),
+            _brief(revision=1, actions=[_action(state="blocked", action_type="close_position")]),
+            [],
+            "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+            id="ordinary-new-inactive",
+        ),
+        pytest.param(
+            _brief(revision=0, actions=[_action(action_type="close_position")]),
+            _brief(revision=1, actions=[_action(action_type="close_position", priority="P0", state="blocked")]),
+            [
+                {
+                    "change_type": "priority_upgraded_to_p0",
+                    "priority": "P0",
+                    "material": True,
+                    "before": "P1",
+                    "after": "P0",
+                    "action": {**_DIFF_ORDINARY_VIEW, "priority": "P0", "state": "blocked"},
+                },
+                {
+                    "change_type": "action_invalidated",
+                    "priority": "P1",
+                    "material": True,
+                    "before": "active",
+                    "after": "blocked",
+                    "action": {**_DIFF_ORDINARY_VIEW, "priority": "P0", "state": "blocked"},
+                },
+            ],
+            "a15c104798576a6b58d531544ddf88882b0685ab1a67deff5d92eb8cb6de7178",
+            id="ordinary-upgrade-and-invalidation",
+        ),
+        pytest.param(
+            _brief(revision=0, actions=[_action(action_type="close_position", priority="P0")]),
+            _brief(revision=1, actions=[_action(action_type="close_position", priority="P2", state="observe")]),
+            [
+                {
+                    "change_type": "action_invalidated",
+                    "priority": "P0",
+                    "material": True,
+                    "before": "active",
+                    "after": "observe",
+                    "action": {**_DIFF_ORDINARY_VIEW, "priority": "P2", "state": "observe"},
+                },
+                {
+                    "change_type": "priority_downgraded",
+                    "priority": "P0",
+                    "material": True,
+                    "before": "P0",
+                    "after": "P2",
+                    "action": {**_DIFF_ORDINARY_VIEW, "priority": "P2", "state": "observe"},
+                },
+            ],
+            "831d1f757c9d6026c189f75d19ac265cfcb8233af083b5d8e911ad02a60043c2",
+            id="ordinary-downgrade-and-invalidation",
+        ),
+        pytest.param(
+            _brief(revision=0, actions=[_action(action_type="close_position", state="blocked")]),
+            _brief(revision=1, actions=[_action(action_type="close_position")]),
+            [
+                {
+                    "change_type": "action_added",
+                    "priority": "P1",
+                    "material": True,
+                    "action": _DIFF_ORDINARY_VIEW,
+                },
+            ],
+            "cb5248a908f40e9863777ae6269d0e578fd04a0e925e5ae73459a54195fa0552",
+            id="ordinary-reactivated",
+        ),
+        pytest.param(
+            _brief(revision=0, actions=[_action(action_type="close_position", priority="P2", state="blocked")]),
+            _brief(revision=1, actions=[_action(action_type="close_position", priority="P0")]),
+            [
+                {
+                    "change_type": "priority_upgraded_to_p0",
+                    "priority": "P0",
+                    "material": True,
+                    "before": "P2",
+                    "after": "P0",
+                    "action": {**_DIFF_ORDINARY_VIEW, "priority": "P0"},
+                },
+            ],
+            "d6280c7ce26a1436c8f442a6af8a4493ac1b1bd5b48e1686d967ee797b362b0f",
+            id="ordinary-reactivated-upgrade-emits-no-added",
+        ),
+        pytest.param(
+            _brief(revision=0, actions=[_action(action_type="close_position", state="blocked")]),
+            _brief(revision=1, actions=[_action(action_type="close_position", priority="P0", state="blocked")]),
+            [
+                {
+                    "change_type": "priority_upgraded_to_p0",
+                    "priority": "P0",
+                    "material": True,
+                    "before": "P1",
+                    "after": "P0",
+                    "action": {**_DIFF_ORDINARY_VIEW, "priority": "P0", "state": "blocked"},
+                },
+            ],
+            "6ec0f7ff927bdaa6c20611d8104fe0d6db92117de1d04e0afc65338a9428e76f",
+            id="ordinary-inactive-upgrade-still-reported",
+        ),
+        pytest.param(
+            _brief(revision=0, actions=[_action(action_type="close_position", priority="P0", state="blocked")]),
+            _brief(revision=1, actions=[_action(action_type="close_position", priority="P1", state="blocked")]),
+            [
+                {
+                    "change_type": "priority_downgraded",
+                    "priority": "P0",
+                    "material": True,
+                    "before": "P0",
+                    "after": "P1",
+                    "action": {**_DIFF_ORDINARY_VIEW, "state": "blocked"},
+                },
+            ],
+            "a6f621a18c37903984426f58d21eeaca7edab05b9a78e99a281691dfa1d6fbd0",
+            id="ordinary-inactive-downgrade-still-reported",
+        ),
+        pytest.param(
+            _brief(
+                revision=0, actions=[_action(action_type="close_position", event_risk=_event_risk("confirmed_none"))]
+            ),
+            _brief(
+                revision=1,
+                actions=[
+                    _action(
+                        action_type="close_position",
+                        contracts_available=3,
+                        event_risk=_event_risk("confirmed_event", date="2026-08-05"),
+                    )
+                ],
+            ),
+            [],
+            "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+            id="ordinary-capacity-and-event-is-silent",
+        ),
+        pytest.param(
+            _brief(revision=0, actions=[_action(priority="P0")]),
+            _brief(revision=1, actions=[]),
+            [
+                {
+                    "change_type": "candidate_invalidated",
+                    "priority": "P0",
+                    "material": True,
+                    "before": "active",
+                    "after": "missing",
+                    "action": {**_DIFF_CANDIDATE_VIEW, "priority": "P0"},
+                },
+            ],
+            "82b7a444f5043fa241cf100e80f2595884c009271c7dc43202b8fcc548cbb14c",
+            id="missing-candidate-active",
+        ),
+        pytest.param(
+            _brief(revision=0, actions=[{**_action(state="observe"), "evidence_state": "unavailable"}]),
+            _brief(revision=1, actions=[]),
+            [
+                {
+                    "change_type": "candidate_invalidated",
+                    "priority": "P1",
+                    "material": True,
+                    "before": "evidence_unavailable",
+                    "after": "missing",
+                    "action": {**_DIFF_CANDIDATE_VIEW, "state": "observe"},
+                },
+            ],
+            "e67459e72a2a64d263008277f06b733f387065d4dfe58b81099fefaa2619c517",
+            id="missing-candidate-held",
+        ),
+        pytest.param(
+            _brief(revision=0, actions=[_action(priority="P2")]),
+            _brief(revision=1, actions=[]),
+            [],
+            "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+            id="missing-candidate-low-priority",
+        ),
+        pytest.param(
+            _brief(revision=0, actions=[_action(state="invalidated")]),
+            _brief(revision=1, actions=[]),
+            [],
+            "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+            id="missing-candidate-inactive",
+        ),
+        pytest.param(
+            _brief(revision=0, actions=[_action(action_type="close_position", priority="P0")]),
+            _brief(revision=1, actions=[]),
+            [
+                {
+                    "change_type": "action_invalidated",
+                    "priority": "P0",
+                    "material": True,
+                    "before": "active",
+                    "after": "missing",
+                    "action": {**_DIFF_ORDINARY_VIEW, "priority": "P0"},
+                },
+            ],
+            "462894b60a1b7193eea3f1779b2e5b5d75c985dcd59b23cc2addf0c01894f2e2",
+            id="missing-ordinary-active",
+        ),
+        pytest.param(
+            _brief(
+                revision=0,
+                actions=[{**_action(action_type="close_position", state="observe"), "evidence_state": "unavailable"}],
+            ),
+            _brief(revision=1, actions=[]),
+            [
+                {
+                    "change_type": "action_invalidated",
+                    "priority": "P1",
+                    "material": True,
+                    "before": "evidence_unavailable",
+                    "after": "missing",
+                    "action": {**_DIFF_ORDINARY_VIEW, "state": "observe"},
+                },
+            ],
+            "5b2d7e4ec081952f66b3287ee548438d68d7cff609e3a95bb38afcd3cb73c3d4",
+            id="missing-ordinary-held",
+        ),
+        pytest.param(
+            _brief(revision=0, actions=[_action(action_type="close_position", priority="P2")]),
+            _brief(revision=1, actions=[]),
+            [],
+            "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+            id="missing-ordinary-low-priority",
+        ),
+        pytest.param(
+            _brief(revision=0, actions=[_action(action_type="close_position", state="invalidated")]),
+            _brief(revision=1, actions=[]),
+            [],
+            "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+            id="missing-ordinary-inactive",
+        ),
+        pytest.param(
+            _brief(revision=0, actions=[_action()]),
+            _brief(revision=1, actionability="blocked"),
+            [
+                {
+                    "change_type": "blocked",
+                    "priority": "P0",
+                    "material": True,
+                    "before": "live_actionable",
+                    "after": "blocked",
+                },
+                {
+                    "change_type": "candidate_invalidated",
+                    "priority": "P1",
+                    "material": True,
+                    "before": "active",
+                    "after": "missing",
+                    "action": _DIFF_CANDIDATE_VIEW,
+                },
+            ],
+            "b5b0c4fcc66e4fb8b6d202ebab82d5555f14bc2586563a83c1cc7ef9963d0b10",
+            id="actionability-blocked",
+        ),
+        pytest.param(
+            _brief(revision=0, actionability="blocked"),
+            _brief(revision=1, actions=[_action()]),
+            [
+                {
+                    "change_type": "recovered",
+                    "priority": "P0",
+                    "material": True,
+                    "before": "blocked",
+                    "after": "live_actionable",
+                },
+                {
+                    "change_type": "candidate_added",
+                    "priority": "P1",
+                    "material": True,
+                    "action": _DIFF_CANDIDATE_VIEW,
+                },
+            ],
+            "ea00aacac0f7c116d018ce3ac445b4bd800485f82e5f93b49bcaeb74abd0a03e",
+            id="actionability-recovered",
+        ),
+        pytest.param(
+            _brief(revision=0, actions=[_action()]),
+            _brief(revision=1, actionability="planning_only"),
+            [
+                {
+                    "change_type": "actionability_changed",
+                    "priority": "P1",
+                    "material": True,
+                    "before": "live_actionable",
+                    "after": "planning_only",
+                },
+                {
+                    "change_type": "candidate_invalidated",
+                    "priority": "P1",
+                    "material": True,
+                    "before": "active",
+                    "after": "missing",
+                    "action": _DIFF_CANDIDATE_VIEW,
+                },
+            ],
+            "69b55e2b2fb3679d15037c07295ae622661d6b5f4cef19adb7e35f3461ce6a88",
+            id="actionability-planning-with-prior-important",
+        ),
+        pytest.param(
+            _brief(revision=0, actionability="planning_only"),
+            _brief(revision=1, actions=[_action()]),
+            [
+                {
+                    "change_type": "actionability_changed",
+                    "priority": "P1",
+                    "material": True,
+                    "before": "planning_only",
+                    "after": "live_actionable",
+                },
+                {
+                    "change_type": "candidate_added",
+                    "priority": "P1",
+                    "material": True,
+                    "action": _DIFF_CANDIDATE_VIEW,
+                },
+            ],
+            "9f5b32beabf378ea13de22c7810f380d3b7f57dd30023922bf475e238fe2fcab",
+            id="actionability-live-with-current-important",
+        ),
+        pytest.param(
+            _brief(revision=0),
+            _brief(revision=1, actionability="planning_only"),
+            [],
+            "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+            id="actionability-planning-with-no-important-is-silent",
+        ),
+        pytest.param(
+            _brief(revision=0, actionability="planning_only"),
+            _brief(revision=1),
+            [],
+            "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+            id="actionability-live-with-no-important-is-silent",
+        ),
+        pytest.param(
+            {**_brief(revision=0), "schema_version": "", "account": " LX ", "market": " us "},
+            {key: value for key, value in _brief(revision=1).items() if key != "schema_version"},
+            [],
+            "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+            id="actionability-persisted-normalization",
+        ),
+        pytest.param(
+            _brief(revision=0, actions=[_action(event_risk=_event_risk("confirmed_none"))]),
+            _brief(
+                revision=1,
+                actions=[_action(contracts_available=3, event_risk=_event_risk("confirmed_event", date="2026-08-05"))],
+            ),
+            [
+                {
+                    "change_type": "candidate_capacity_changed",
+                    "priority": "P1",
+                    "material": True,
+                    "before": 1,
+                    "after": 3,
+                    "action": _DIFF_CANDIDATE_VIEW,
+                },
+                {
+                    "change_type": "candidate_event_added",
+                    "priority": "P1",
+                    "material": True,
+                    "action": _DIFF_CANDIDATE_VIEW,
+                    "before_event_risk": _DIFF_EVENT_NONE,
+                    "after_event_risk": _DIFF_EVENT_CONFIRMED,
+                },
+            ],
+            "2222e4fda6cb612d833625daf22bdd61c1938ec3ba3c46cdb82d942faec679cc",
+            id="event-added-alongside-capacity",
+        ),
+        pytest.param(
+            _brief(revision=0, actions=[_action(event_risk=_event_risk("confirmed_none"))]),
+            _brief(
+                revision=1,
+                actions=[_action(priority="P2", event_risk=_event_risk("confirmed_event", date="2026-08-05"))],
+            ),
+            [
+                {
+                    "change_type": "candidate_event_added",
+                    "priority": "P1",
+                    "material": True,
+                    "action": {**_DIFF_CANDIDATE_VIEW, "priority": "P2"},
+                    "before_event_risk": _DIFF_EVENT_NONE,
+                    "after_event_risk": _DIFF_EVENT_CONFIRMED,
+                },
+                {
+                    "change_type": "candidate_priority_downgraded",
+                    "priority": "P1",
+                    "material": True,
+                    "before": "P1",
+                    "after": "P2",
+                    "action": {**_DIFF_CANDIDATE_VIEW, "priority": "P2"},
+                },
+            ],
+            "6bd15355115583a1d031792e929f8d12e11c094b8c3e2d8b0e11d716fca75c55",
+            id="event-added-after-downgrade-uses-prior-priority",
+        ),
+        pytest.param(
+            _brief(
+                revision=0,
+                actions=[
+                    {
+                        **_action(state="observe", event_risk=_event_risk("confirmed_none")),
+                        "evidence_state": "unavailable",
+                    }
+                ],
+            ),
+            _brief(revision=1, actions=[_action(event_risk=_event_risk("confirmed_event", date="2026-08-05"))]),
+            [
+                {
+                    "change_type": "candidate_event_added",
+                    "priority": "P1",
+                    "material": True,
+                    "action": _DIFF_CANDIDATE_VIEW,
+                    "before_event_risk": _DIFF_EVENT_NONE,
+                    "after_event_risk": _DIFF_EVENT_CONFIRMED,
+                },
+                {
+                    "change_type": "candidate_evidence_recovered",
+                    "priority": "P1",
+                    "material": True,
+                    "action": _DIFF_CANDIDATE_VIEW,
+                },
+            ],
+            "73ca738fa200f041eff7dbb17c7c4713e07b13be553861e2682f1260d50ba0be",
+            id="event-recovered-and-event-added",
+        ),
+        pytest.param(
+            _brief(
+                revision=0,
+                actions=[
+                    {
+                        **_action(state="observe", event_risk=_event_risk("confirmed_none")),
+                        "evidence_state": "unavailable",
+                    }
+                ],
+            ),
+            _brief(
+                revision=1,
+                actions=[
+                    {
+                        **_action(state="observe", event_risk=_event_risk("confirmed_event", date="2026-08-05")),
+                        "evidence_state": "unavailable",
+                    }
+                ],
+            ),
+            [],
+            "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+            id="event-held-early-continue-suppresses-event",
+        ),
+        pytest.param(
+            _brief(revision=0, actions=[]),
+            _brief(revision=1, actions=[_action(event_risk=_event_risk("confirmed_event", date="2026-08-05"))]),
+            [
+                {
+                    "change_type": "candidate_added",
+                    "priority": "P1",
+                    "material": True,
+                    "action": _DIFF_CANDIDATE_VIEW,
+                },
+            ],
+            "da770a65446e768b405e88cd8a640bb664c1c0cdb93e0a39f3a019881f7099e4",
+            id="event-new-candidate-does-not-append-event",
+        ),
+        pytest.param(
+            _brief(revision=0, actions=[_action(event_risk=_event_risk("confirmed_event", date="2026-08-05"))]),
+            _brief(revision=1, actions=[_action(event_risk=_event_risk("confirmed_none"))]),
+            [
+                {
+                    "change_type": "candidate_event_removed",
+                    "priority": "P1",
+                    "material": True,
+                    "action": _DIFF_CANDIDATE_VIEW,
+                    "before_event_risk": _DIFF_EVENT_CONFIRMED,
+                    "after_event_risk": _DIFF_EVENT_NONE,
+                },
+            ],
+            "29e0f0b6e433695481a4b138bf87689f3c19a4ffe91a93bc3f446cd6605cae5f",
+            id="event-removed-same-chain",
+        ),
+        pytest.param(
+            _brief(
+                revision=0,
+                actions=[
+                    _action(
+                        event_risk={
+                            **_event_risk("confirmed_event", date="2026-09-05"),
+                            "in_attention_window": False,
+                            "expiration_relations": {
+                                "contract": {
+                                    "expiration": "2026-08-21",
+                                    "relation": "after_expiration",
+                                    "days_before_expiration": -15,
+                                }
+                            },
+                        }
+                    )
+                ],
+            ),
+            _brief(
+                revision=1,
+                actions=[_action(priority="P0", event_risk=_event_risk("confirmed_event", date="2026-08-05"))],
+            ),
+            [
+                {
+                    "change_type": "candidate_event_date_changed",
+                    "priority": "P0",
+                    "material": True,
+                    "action": {**_DIFF_CANDIDATE_VIEW, "priority": "P0"},
+                    "before_event_risk": _DIFF_EVENT_OUTSIDE_EXPIRY,
+                    "after_event_risk": _DIFF_EVENT_CONFIRMED,
+                },
+                {
+                    "change_type": "candidate_event_entered_expiry_window",
+                    "priority": "P0",
+                    "material": True,
+                    "action": {**_DIFF_CANDIDATE_VIEW, "priority": "P0"},
+                    "before_event_risk": _DIFF_EVENT_OUTSIDE_EXPIRY,
+                    "after_event_risk": _DIFF_EVENT_CONFIRMED,
+                },
+                {
+                    "change_type": "candidate_priority_upgraded_to_p0",
+                    "priority": "P0",
+                    "material": True,
+                    "before": "P1",
+                    "after": "P0",
+                    "action": {**_DIFF_CANDIDATE_VIEW, "priority": "P0"},
+                },
+            ],
+            "22b46666c92c54fa73c693a2460ac62a1b0b9e724ea12da41830e8d7dced9986",
+            id="event-date-and-window-both-appended",
+        ),
+        pytest.param(
+            _brief(revision=0, actions=[_action(event_risk=_event_risk("confirmed_event", date="2026-08-05"))]),
+            _brief(revision=1, actions=[_action(event_risk=_event_risk("unknown"))]),
+            [
+                {
+                    "change_type": "candidate_event_evidence_degraded",
+                    "priority": "P1",
+                    "material": True,
+                    "action": _DIFF_CANDIDATE_VIEW,
+                    "before_event_risk": _DIFF_EVENT_CONFIRMED,
+                    "after_event_risk": _DIFF_EVENT_UNKNOWN,
+                },
+            ],
+            "289d96a27480fc02bfb1ab0e8f094f9b87b12c916b6654254af26fd7fd4b2276",
+            id="event-degraded",
+        ),
+        pytest.param(
+            _brief(revision=0, actions=[_action(event_risk=_event_risk("unknown"))]),
+            _brief(revision=1, actions=[_action(event_risk=_event_risk("confirmed_event", date="2026-08-05"))]),
+            [
+                {
+                    "change_type": "candidate_event_evidence_recovered",
+                    "priority": "P1",
+                    "material": True,
+                    "action": _DIFF_CANDIDATE_VIEW,
+                    "before_event_risk": _DIFF_EVENT_UNKNOWN,
+                    "after_event_risk": _DIFF_EVENT_CONFIRMED,
+                },
+            ],
+            "a37f5c2be25311468a8787c3e1844b8fa198bacd496f94cbf1193871ec8e3a9c",
+            id="event-recovered",
+        ),
+        pytest.param(
+            _combo_brief(revision=0, actions=[_DIFF_LEGACY_COMBO_ACTION], candidate_items=[_combo_candidate_item()]),
+            _combo_brief(revision=1, actions=[_combo_action()], candidate_items=[_combo_candidate_item()]),
+            [],
+            "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+            id="combo-aligned-unchanged",
+        ),
+        pytest.param(
+            _combo_brief(
+                revision=0,
+                actions=[{**_DIFF_LEGACY_COMBO_ACTION, "state": "observe", "evidence_state": "unavailable"}],
+                candidate_items=[_combo_candidate_item()],
+            ),
+            _combo_brief(revision=1, actions=[_combo_action()], candidate_items=[_combo_candidate_item()]),
+            [
+                {
+                    "change_type": "candidate_evidence_recovered",
+                    "priority": "P1",
+                    "material": True,
+                    "action": _DIFF_COMBO_VIEW,
+                    "before_action_id": "action-6f70388725ffbc618358812c",
+                    "after_action_id": "action-1da142a86968d7eae6fcc370",
+                },
+            ],
+            "d85db4d4edde5867205e1a1fc10a9b46d254246f6daa53055526b16ab10e4212",
+            id="combo-aligned-evidence-recovered",
+        ),
+        pytest.param(
+            _combo_brief(revision=0, actions=[_DIFF_LEGACY_COMBO_ACTION], candidate_items=[_combo_candidate_item()]),
+            _combo_brief(
+                revision=1,
+                actions=[
+                    {
+                        **_combo_action(),
+                        "metrics": {**_combo_action()["metrics"], "capacity": {"contracts_available": 3}},
+                    }
+                ],
+                candidate_items=[_combo_candidate_item()],
+            ),
+            [
+                {
+                    "change_type": "candidate_capacity_changed",
+                    "priority": "P1",
+                    "material": True,
+                    "before": 1,
+                    "after": 3,
+                    "action": _DIFF_COMBO_VIEW,
+                    "before_action_id": "action-6f70388725ffbc618358812c",
+                    "after_action_id": "action-1da142a86968d7eae6fcc370",
+                },
+            ],
+            "a05ee9e3c51f8b454dcd1ecf5a4181fc7f993732a677905b43947dcd680e9f0c",
+            id="combo-aligned-capacity",
+        ),
+        pytest.param(
+            _combo_brief(
+                revision=0,
+                actions=[{**_DIFF_LEGACY_COMBO_ACTION, "event_risk": _event_risk("confirmed_none")}],
+                candidate_items=[_combo_candidate_item()],
+            ),
+            _combo_brief(
+                revision=1,
+                actions=[
+                    {
+                        **_combo_action(),
+                        "priority": "P0",
+                        "event_risk": _event_risk("confirmed_event", date="2026-08-05"),
+                    }
+                ],
+                candidate_items=[_combo_candidate_item()],
+            ),
+            [
+                {
+                    "change_type": "candidate_event_added",
+                    "priority": "P0",
+                    "material": True,
+                    "action": {**_DIFF_COMBO_VIEW, "priority": "P0"},
+                    "before_event_risk": _DIFF_EVENT_NONE,
+                    "after_event_risk": _DIFF_EVENT_CONFIRMED,
+                    "before_action_id": "action-6f70388725ffbc618358812c",
+                    "after_action_id": "action-1da142a86968d7eae6fcc370",
+                },
+                {
+                    "change_type": "candidate_priority_upgraded_to_p0",
+                    "priority": "P0",
+                    "material": True,
+                    "before": "P1",
+                    "after": "P0",
+                    "action": {**_DIFF_COMBO_VIEW, "priority": "P0"},
+                    "before_action_id": "action-6f70388725ffbc618358812c",
+                    "after_action_id": "action-1da142a86968d7eae6fcc370",
+                },
+            ],
+            "b565c9b45a2d0e9e61368fa0bca19c2d0fad26fd2c987216031b5831a90946ce",
+            id="combo-aligned-event-and-upgrade",
+        ),
+        pytest.param(
+            _combo_brief(revision=0, actions=[_DIFF_LEGACY_COMBO_ACTION], candidate_items=[_combo_candidate_item()]),
+            _combo_brief(
+                revision=1,
+                actions=[_combo_action(pair_id="other-pair")],
+                candidate_items=[_combo_candidate_item(pair_id="other-pair")],
+            ),
+            [
+                {
+                    "change_type": "candidate_added",
+                    "priority": "P1",
+                    "material": True,
+                    "action": {
+                        **_DIFF_COMBO_VIEW,
+                        "action_id": "action-f397ba9926b04fba698d2946",
+                        "candidate_pair_id": "other-pair",
+                    },
+                },
+                {
+                    "change_type": "candidate_invalidated",
+                    "priority": "P1",
+                    "material": True,
+                    "before": "active",
+                    "after": "missing",
+                    "action": {
+                        "action_id": "action-6f70388725ffbc618358812c",
+                        "priority": "P1",
+                        "state": "active",
+                        "action_type": "open_combo_yield",
+                        "strategy_family": "combo_yield",
+                        "symbol": "NVDA",
+                        "expiration": "2026-08-21",
+                        "strike": "100",
+                        "contract_symbol": "NVDA260821P00100000",
+                        "strategy_group_id": "pair-nvda-100-110",
+                        "leg_role": "pair",
+                    },
+                },
+            ],
+            "b3e3e427f0c160700aed0de2929e6a34a20f83faf55df327b947b995d18a2cfd",
+            id="combo-conflicting-pair-does-not-align",
+        ),
+        pytest.param(
+            _combo_brief(revision=0, actions=[_combo_action()], candidate_items=[_combo_candidate_item()]),
+            _combo_brief(
+                revision=1,
+                actions=[{**_DIFF_LEGACY_COMBO_ACTION, "state": "observe", "evidence_state": "unavailable"}],
+                candidate_items=[_combo_candidate_item()],
+            ),
+            [
+                {
+                    "change_type": "candidate_evidence_unavailable",
+                    "priority": "P1",
+                    "material": True,
+                    "action": {
+                        "action_id": "action-6f70388725ffbc618358812c",
+                        "priority": "P1",
+                        "state": "observe",
+                        "action_type": "open_combo_yield",
+                        "strategy_family": "combo_yield",
+                        "symbol": "NVDA",
+                        "expiration": "2026-08-21",
+                        "strike": "100",
+                        "contract_symbol": "NVDA260821P00100000",
+                        "strategy_group_id": "pair-nvda-100-110",
+                        "leg_role": "pair",
+                    },
+                    "before_action_id": "action-1da142a86968d7eae6fcc370",
+                    "after_action_id": "action-6f70388725ffbc618358812c",
+                },
+            ],
+            "160a4a2c6d0d010721652913beca4432bddb498f85e9d2bc9c72da08fc6ceb56",
+            id="combo-reverse-alignment",
+        ),
+        pytest.param(
+            _brief(
+                revision=0,
+                actions=[
+                    _action(priority="P0", action_type="close_position"),
+                    _action(symbol="AMD", contract_symbol="AMD260821P00100000"),
+                    _action(),
+                ],
+            ),
+            _brief(
+                revision=1,
+                actionability="planning_only",
+                actions=[
+                    _action(symbol="AMD", contract_symbol="AMD260821P00100000", contracts_available=3),
+                    _action(contracts_available=3),
+                    _action(priority="P2", state="blocked", action_type="close_position"),
+                ],
+            ),
+            [
+                {
+                    "change_type": "action_invalidated",
+                    "priority": "P0",
+                    "material": True,
+                    "before": "active",
+                    "after": "blocked",
+                    "action": {**_DIFF_ORDINARY_VIEW, "priority": "P2", "state": "blocked"},
+                },
+                {
+                    "change_type": "priority_downgraded",
+                    "priority": "P0",
+                    "material": True,
+                    "before": "P0",
+                    "after": "P2",
+                    "action": {**_DIFF_ORDINARY_VIEW, "priority": "P2", "state": "blocked"},
+                },
+                {
+                    "change_type": "actionability_changed",
+                    "priority": "P1",
+                    "material": True,
+                    "before": "live_actionable",
+                    "after": "planning_only",
+                },
+                {
+                    "change_type": "candidate_capacity_changed",
+                    "priority": "P1",
+                    "material": True,
+                    "before": 1,
+                    "after": 3,
+                    "action": _DIFF_CANDIDATE_VIEW,
+                },
+                {
+                    "change_type": "candidate_capacity_changed",
+                    "priority": "P1",
+                    "material": True,
+                    "before": 1,
+                    "after": 3,
+                    "action": {
+                        **_DIFF_CANDIDATE_VIEW,
+                        "action_id": "action-dad0259c0b6e2ffdfccfeb52",
+                        "symbol": "AMD",
+                        "contract_symbol": "AMD260821P00100000",
+                    },
+                },
+            ],
+            "32a81608d93b5ee52ee8bf15a44925a9789431ad2045e61107171655da8865d0",
+            id="mixed-priority-type-and-id-order",
+        ),
+    ],
+)
+def test_diff_characterization_complete_output(previous, current, expected_changes, expected_digest):
+    """Freeze all fields, sorted changes and the exact material digest together."""
+    original_previous, original_current = deepcopy(previous), deepcopy(current)
+    expected = {
+        **_DIFF_CHARACTERIZATION_ENVELOPE,
+        "material": bool(expected_changes),
+        "changes": expected_changes,
+        "material_diff_digest": expected_digest,
+    }
+    assert diff_daily_decision_briefs(previous, current) == expected
+    assert previous == original_previous
+    assert current == original_current
+    # Producer list order must not affect the frozen change order or digest.
+    if max(len(previous["actions"]), len(current["actions"])) > 1:
+        for reverse_previous, reverse_current in [(True, False), (False, True), (True, True)]:
+            reordered_previous, reordered_current = deepcopy(previous), deepcopy(current)
+            if reverse_previous:
+                reordered_previous["actions"].reverse()
+            if reverse_current:
+                reordered_current["actions"].reverse()
+            assert diff_daily_decision_briefs(reordered_previous, reordered_current) == expected
+
+
+@pytest.mark.parametrize(
+    "previous,current,message",
+    [
+        pytest.param(
+            {**_brief(revision=0), "schema_version": "future"},
+            {**_brief(revision=-1), "schema_version": "other"},
+            "unsupported daily brief schema version: future",
+            id="previous-schema-before-current-schema-and-revision",
+        ),
+        pytest.param(
+            _brief(revision=-1),
+            {**_brief(revision=1), "schema_version": "future"},
+            "revision must be a non-negative integer",
+            id="previous-revision-before-current-schema",
+        ),
+        pytest.param(
+            {**_brief(revision=0), "actionability": "trade_now"},
+            {**_brief(revision=1), "schema_version": "future"},
+            "unsupported daily brief actionability: trade_now",
+            id="previous-actionability-before-current-schema",
+        ),
+        pytest.param(
+            _brief(revision=0, actions=[_action(priority="urgent", state="broken")]),
+            {**_brief(revision=1), "schema_version": "future"},
+            "unsupported daily brief action priority: URGENT",
+            id="previous-action-priority-before-state-and-current-schema",
+        ),
+        pytest.param(
+            _brief(revision=0, actions=[_action(state="broken")]),
+            {**_brief(revision=1), "schema_version": "future"},
+            "unsupported daily brief action state: broken",
+            id="previous-action-state-before-current-schema",
+        ),
+        pytest.param(
+            _brief(revision=0, actions=[_action(), _action(rank=2)]),
+            {**_brief(revision=1), "schema_version": "future"},
+            "duplicate daily brief action_id: action-549581c47d9d4b532d021d4e",
+            id="previous-duplicate-before-current-schema",
+        ),
+        pytest.param(
+            _brief(revision=0),
+            {**_brief(revision=-1), "schema_version": "future", "account": "other"},
+            "unsupported daily brief schema version: future",
+            id="current-schema-before-revision-and-identity",
+        ),
+        pytest.param(
+            _brief(revision=0),
+            {**_brief(revision=-1), "account": "other"},
+            "revision must be a non-negative integer",
+            id="current-revision-before-identity",
+        ),
+        pytest.param(
+            _brief(revision=0),
+            {**_brief(revision=1, actions=[_action(priority="urgent")]), "account": "other"},
+            "unsupported daily brief action priority: URGENT",
+            id="current-action-before-identity",
+        ),
+        pytest.param(
+            _brief(revision=0),
+            _brief(revision=1, actions=[{**_action(), "action_id": "forged"}]),
+            "persisted daily brief action_id mismatch: 'forged' != 'action-549581c47d9d4b532d021d4e'",
+            id="persisted-action-id-is-validated",
+        ),
+        pytest.param(
+            _brief(revision=0),
+            _combo_brief(revision=1, actions=[{**_combo_action(), "action_id": "forged"}]),
+            "persisted Combo action_id does not match a supported algorithm",
+            id="persisted-combo-id-is-validated",
+        ),
+        pytest.param(
+            _brief(revision=0),
+            {**_brief(revision=1), "market": "HK"},
+            "daily brief identity mismatch: ('US', '2026-07-20', 'lx') != ('HK', '2026-07-20', 'lx')",
+            id="market-mismatch",
+        ),
+        pytest.param(
+            _brief(revision=0),
+            {**_brief(revision=1), "account": "other"},
+            "daily brief identity mismatch: ('US', '2026-07-20', 'lx') != ('US', '2026-07-20', 'other')",
+            id="account-mismatch",
+        ),
+        pytest.param(
+            _brief(revision=0),
+            {**_brief(revision=1), "market_trading_date": "2026-07-21"},
+            "daily brief identity mismatch: ('US', '2026-07-20', 'lx') != ('US', '2026-07-21', 'lx')",
+            id="date-mismatch",
+        ),
+    ],
+)
+def test_diff_characterization_exception_and_validation_order(previous, current, message):
+    original_previous, original_current = deepcopy(previous), deepcopy(current)
+    with pytest.raises(ValueError) as caught:
+        diff_daily_decision_briefs(previous, current)
+    assert type(caught.value) is ValueError
+    assert str(caught.value) == message
+    assert previous == original_previous
+    assert current == original_current
+
+
+def test_diff_missing_p2_evidence_unavailable_action_stays_silent() -> None:
+    p2_unavailable_candidate = {
+        **_action(priority="P2", state="observe"),
+        "evidence_state": "unavailable",
+        "evidence_reason": "option_chain_unavailable",
+    }
+    previous = _brief(revision=0, actions=[p2_unavailable_candidate])
+    current = _brief(revision=1, actions=[])
+
+    diff = diff_daily_decision_briefs(previous, current)
+
+    assert diff["material"] is False
+    assert diff["changes"] == []

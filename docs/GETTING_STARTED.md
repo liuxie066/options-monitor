@@ -127,7 +127,7 @@ om daily-brief latest
 - `om wheel`：沿用账户层激活和策略确认。
 - Combo：沿用 `symbols edit` 的 yield_enhancement 高级配置，无第二套总开关。
 
-账本、交易审核、研究、诊断包和升级等高级入口仍在 `om help all`。统一推荐 `om`：结构化工具见 `om tools spec`，自然语言助手用 `om bot`；`om-agent` 以及 Bot 的 `om agent` / `om assistant` 别名保留兼容。
+账本、交易审核、研究、诊断包和升级等高级入口仍在 `om help all`。对外统一使用原生 `om`：外部 Agent / 脚本使用 `om --version`、`om --schema`、`--json`（详见根目录 `SKILL.md`），内置自然语言与斜杠助手用 `om bot`（`om agent` / `om assistant` 保留 Bot 兼容别名）；旧 `om tools` 与 `om-agent` 已对外退役。
 
 ## 5. 可选：Feishu long-connection
 
@@ -159,6 +159,6 @@ systemd 单元被 mask 时，start 返回 `SERVICE_MASKED`；安装和启动均�
 
 macOS 使用当前用户 LaunchAgents/Keychain；Linux 使用 systemd 系统服务和明确的部署用户。普通用户默认自身身份，root 必须指定 `--deploy-user`，配置与运行目录的属主必须匹配。权限不足时显示交接命令，不自动 sudo。所有可选功能关闭时，基础服务不会要求无关 Feishu/LLM 密钥。
 
-`om service render` 保留高级文件渲染能力，只生成文件和说明，不实际安装。运行包路径已随 v4.6.8 发布；launchd 升级协调的源码实现不等于实机自动升级已验收。发布资格、平台实际验收和升级边界见[发布流程](https://github.com/liuxie066/options-monitor/blob/main/docs/RELEASE_PROCESS.md#完整运行包的发布资格)。实际平台服务、OpenD、模型和消息投递需在授权目标环境验收，开发测试不代替这些事实。
+`om service render` 保留高级文件渲染能力，只生成文件和说明，不实际安装。发布校验、通用资产分发和升级边界见[发布流程](https://github.com/liuxie066/options-monitor/blob/main/docs/RELEASE_PROCESS.md#通用资产分发与运行包体系退役)。实际平台服务、OpenD、模型和消息投递需在授权目标环境验收，开发测试不代替这些事实。
 
 macOS 受控升级会保留完整定义不变、通过稳定 `current/om` 入口运行的瞬时升级任务，同时更新其他服务；升级任务定义变化、退役或入口不稳定时，会在切换前以 `SERVICE_UPGRADE_BUSY` 拒绝，须待任务空闲后重试。原生 launchd 自动升级尚待实机验收，详见[升级边界](https://github.com/liuxie066/options-monitor/blob/main/docs/RELEASE_PROCESS.md#远端自动升级)。

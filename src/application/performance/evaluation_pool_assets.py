@@ -367,6 +367,11 @@ class ActiveBook:
         n = sum(q for k, q in physical.items() if self.symbols[k] == symbol)
         assigned = sum(q for s, q in self.held(at).values() if s == symbol)
         n += assigned
+        for row in self.custody.get((scope, "stock"), ()):
+            if row["observed_at_ms"] != at or row["balance_boundary"] != side:
+                continue
+            if row.get("_positions_invalid") or (row.get("_revision_conflict") and symbol in row["by_symbol"]):
+                raise PoolGap("pool_stock_price_conflict")
         prices, complete = book_mark_candidates(self.custody, scope, symbol, n, at=at, boundary=side)
         require(len(prices) <= 1, "pool_stock_price_conflict")
         book = prices.pop() if prices else None
@@ -375,7 +380,7 @@ class ActiveBook:
             mark = number(quote["value"])
             require(book is None or mark == book.unit_price, "pool_stock_price_conflict")
             require(mark > 0, "pool_active_price_missing")
-            if book is None or not book.difference:
+            if book is None or not book.needs_allocation:
                 return shares * mark
         elif quote["missing_reasons"] != ["book_mark_at_cutoff_missing"]:
             raise PoolGap("pool_stock_price_conflict")
@@ -399,7 +404,8 @@ class ActiveBook:
                 continue
             for symbol in required.keys() | self.enabled.keys():
                 item = row["by_symbol"].get(symbol, {"total_shares": 0})
-                require(item and not row.get("_revision_conflict") and number(item["total_shares"]) == required[symbol],
+                require(item and not row.get("_revision_conflict") and not row.get("_positions_invalid")
+                        and number(item["total_shares"]) == required[symbol],
                         "pool_custody_inventory_conflict")
                 self.stmt.check_scope(item)
 

@@ -15,7 +15,6 @@ import pytest
 from src.application.agent_tool_contracts import AgentToolError
 from src.application.performance.query_contracts import PerformanceQueryError
 from src.application.agent_tools import materialization_impl, positions
-from src.application.bot import tools as bot_tools
 from src.application.ledger.repository import SQLiteOptionPositionsRepository
 from src.application.performance import query, query_http
 from src.application.tool_execution import execute_tool
@@ -161,13 +160,8 @@ def test_real_client_cli_tool_and_bot_use_the_canonical_result(service, monkeypa
         include_rows=True,
     )
     assert option_performance.handle_option_performance_command(args) == expected
-    payload, error = bot_tools.build_tool_payload(
-        "option_performance_report", QUERY, fixed_input={"config_key": "us", "config_path": "/operator/trusted.json"}
-    )
-    assert error is None and "config_path" not in payload
-    response = bot_tools.call_read_tool(
-        "option_performance_report", payload, allowed_tools=("option_performance_report",), now_ms=1
-    )
+    with query.option_performance_report_now_ms(1):
+        response = execute_tool("option_performance_report", QUERY)
     assert response["ok"] and response["data"]["terminated_option_net_income"] == expected["terminated_option_net_income"]
     from src.application.bot.control.renderer import render_canonical_tool_result
 
@@ -178,8 +172,6 @@ def test_real_client_cli_tool_and_bot_use_the_canonical_result(service, monkeypa
         assert "close_reason_pending" in rendered
     for key in ("schema_version", "metric_semantics", "basis"):
         assert response["data"][key] == expected[key]
-    rejected, error = bot_tools.build_tool_payload("option_performance_report", {"config_path": "/bad"})
-    assert rejected is None and "unsupported" in error
     with writer._connect() as conn:
         assert list(conn.iterdump()) == before
 
@@ -564,24 +556,6 @@ def test_corrupt_service_ledger_is_read_error(service):
     assert exc.value.code == "READ_ERROR"
 
 
-def test_bot_trusted_account_fence_is_preserved(service, monkeypatch):
-    from src.application import agent_tool_config
-
-    monkeypatch.setenv("OM_PERFORMANCE_SERVICE_URL", service[0])
-    monkeypatch.setattr(
-        agent_tool_config, "load_runtime_config", lambda **kw: (Path("/trusted/config.json"), service[3])
-    )
-    fixed = {"config_key": "us", "config_path": "/trusted/config.json"}
-    payload, error = bot_tools.build_tool_payload(
-        "option_performance_report", {**QUERY, "account": "lx"}, fixed_input=fixed
-    )
-    assert error is None and payload["account"] == "lx" and "config_path" not in payload
-    payload, error = bot_tools.build_tool_payload(
-        "option_performance_report", {**QUERY, "account": "unknown"}, fixed_input=fixed
-    )
-    assert payload is None and "outside" in error
-
-
 def test_public_cli_entry_routes_without_local_report_dependencies(service, monkeypatch, capsys):
     from src.interfaces.cli.main import main
 
@@ -923,10 +897,76 @@ def test_income_basis_survives_control_service_tool_and_model(service, monkeypat
     result = execute_explicit_control(command, request=BotInboundRequest(text="/income", sender_id="test", config_key="us"),
                                       command_id="income-basis-test", operation_store=None)
     assert result.ok and result.payload == payload
-    response = bot_tools.call_read_tool("option_performance_report", {**payload, "view": "summary"},
-                                       allowed_tools=("option_performance_report",))
-    observation = bot_tools.model_observation("option_performance_report", response)
-    assert observation["ok"]
-    assert observation["data"]["basis"] == basis and metric in observation["data"]
+    response = execute_tool("option_performance_report", {**payload, "view": "summary"})
+    assert response["ok"]
+    assert response["data"]["basis"] == basis and metric in response["data"]
     assert not (({"terminated_option_net_income", "period_option_net_cashflow", "option_net_cashflow"} - {metric})
-                & observation["data"].keys())
+                & response["data"].keys())
+
+
+def test_query_server_infers_hk_from_custom_config_path_and_enforces_scope(tmp_path, monkeypatch):
+    monkeypatch.setenv("OM_RUNTIME_ROOT", str(tmp_path))
+    monkeypatch.delenv("OM_PERFORMANCE_SERVICE_URL", raising=False)
+    path = tmp_path / "output_shared/state/option_positions.sqlite3"
+    writer = SQLiteOptionPositionsRepository(path)
+    event = _event("open-hk", "open", "2026-09-01T10:00:00")
+    writer.upsert_trade_event(replace(event, lot_id="lot-hk"))
+    close = _event("close-hk", "close", "2026-09-02T10:00:00", target_lot_id="lot-hk")
+    writer.upsert_trade_event(close)
+
+    custom_hk = tmp_path / "custom.json"
+    custom_hk.write_text(
+        json.dumps(
+            {
+                "_generated": {
+                    "schema_version": "runtime_config.generated.v1",
+                    "source_format": "yaml",
+                    "market": "hk",
+                },
+                "accounts": ["lx"],
+                "portfolio": {
+                    "account": "lx",
+                    "accounts": {"lx": {"type": "futu"}},
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # Blank or missing config_path with config_key=None fails closed with INPUT_ERROR.
+    for bad_path in (None, "", "   "):
+        with pytest.raises(PerformanceQueryError) as caught:
+            query_http.create_performance_query_server(
+                config_key=None, config_path=bad_path, token=TOKEN, port=0
+            )
+        assert caught.value.code == "INPUT_ERROR"
+
+    # Uninferable market after load_runtime_config fails closed with INPUT_ERROR (never defaults to "us").
+    monkeypatch.setattr(
+        query_http,
+        "load_runtime_config",
+        lambda **_kw: (tmp_path / "opaque.json", {"accounts": ["lx"], "portfolio": {}}),
+    )
+    with pytest.raises(PerformanceQueryError) as uninferable:
+        query_http.create_performance_query_server(
+            config_key=None, config_path=tmp_path / "opaque.json", token=TOKEN, port=0
+        )
+    assert uninferable.value.code == "INPUT_ERROR"
+    monkeypatch.undo()
+    monkeypatch.setenv("OM_RUNTIME_ROOT", str(tmp_path))
+    monkeypatch.delenv("OM_PERFORMANCE_SERVICE_URL", raising=False)
+
+    # Non-standard filename HK config binds hk scope cleanly.
+    server = query_http.create_performance_query_server(
+        config_key=None, config_path=custom_hk, token=TOKEN, port=0
+    )
+    with _running(server) as url:
+        status_hk, body_hk = _request(url, {"period": "month", "month": "2026-09", "config_key": "hk"})
+        assert status_hk == 200 and body_hk["ok"] is True
+        assert body_hk["data"]["scope"]["config_key"] == "hk"
+
+        status_us, body_us = _request(url, {"period": "month", "month": "2026-09", "config_key": "us"})
+        assert status_us == 403 and body_us["error"]["code"] == "SCOPE_ERROR"
+
+        status_omitted, body_omitted = _request(url, {"period": "month", "month": "2026-09"})
+        assert status_omitted == 403 and body_omitted["error"]["code"] == "SCOPE_ERROR"

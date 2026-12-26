@@ -9,7 +9,7 @@ from typing import Any, Mapping
 from dataclasses import replace
 from zoneinfo import ZoneInfo
 
-from domain.domain.fx_quote_policy import CALENDAR_EVIDENCE, quote_quality, quote_session_start
+from domain.domain.fx_quote_policy import is_valid_calendar_evidence, quote_quality, quote_session_start
 from domain.domain.decision_state_fingerprint import canonical_sha256
 
 from domain.domain.performance.models import (
@@ -532,14 +532,13 @@ def _validate_market_cash_conversion_evidence(
 ) -> str | None:
     """Evaluate quote quality before the ordered market provenance guards."""
     quoted = datetime.fromtimestamp(rate_timestamp_ms / 1000, tz=timezone.utc)
-    quality, _ = quote_quality(
-        quoted, at=datetime.fromtimestamp(conversion_effective_at_ms / 1000, tz=timezone.utc)
-    )
+    effective_at = datetime.fromtimestamp(conversion_effective_at_ms / 1000, tz=timezone.utc)
+    quality, _ = quote_quality(quoted, at=effective_at)
     if (
         rate_source not in _MARKET_FX_SOURCES
         or not str(conversion.get("rate_evidence_fact_id") or "").strip()
         or conversion.get("source_timestamp_verified") is not True
-        or conversion.get("fx_calendar") != CALENDAR_EVIDENCE
+        or not is_valid_calendar_evidence(conversion.get("fx_calendar"), quoted=quoted, at=effective_at)
         or quality not in {"fresh", "holiday_carried"}
         or conversion.get("rate_quote_quality") != quality
         or not rate_timestamp_ms <= int(conversion.get("rate_observed_at_ms") or 0) <= observed_at_ms

@@ -40,6 +40,7 @@ def mutate_yaml_account_config(
     apply: bool = False,
     backup: bool = True,
     expected_source_sha256: str | None = None,
+    require_expected_source_sha256: bool = False,
 ) -> dict[str, Any]:
     action_key = str(action or "").strip().lower()
     if action_key not in {"add", "edit", "remove"}:
@@ -47,6 +48,13 @@ def mutate_yaml_account_config(
     market_key = normalize_config_market(market)
     account = _normalize_account_label(account_label)
     config_yaml_path = resolve_yaml_config_path(config_path, repo_root=repo_root)
+    if apply and require_expected_source_sha256 and not str(expected_source_sha256 or "").strip():
+        raise AgentToolError(
+            code="CONFIRMATION_REQUIRED",
+            message=f"accounts {action_key} --apply requires --expected-source-sha256 from preview in --json mode",
+            details={"config_yaml_path": str(config_yaml_path)},
+            hint="Run without --apply to preview, then pass --apply --confirm --expected-source-sha256 <before_sha256>.",
+        )
     loaded_source_sha = config_source_sha256(config_yaml_path)
     before_doc = load_yaml_config_file(config_yaml_path)
     after_doc = deepcopy(before_doc)

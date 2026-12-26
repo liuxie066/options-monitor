@@ -10,6 +10,7 @@ Centralizes:
 """
 
 import ast
+import atexit
 import builtins
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -22,18 +23,23 @@ from importlib import util as importlib_util
 import logging
 import math
 import multiprocessing
+import multiprocessing.connection as _mp_connection
 from numbers import Integral
 import os
 from pathlib import Path
 import random
 import signal
+import socket
+import subprocess
 import sys
 import threading
 import time
 from typing import Any, Callable, Iterable, Mapping
+import weakref
 
 from domain.domain.symbol_identity import OPTION_CODE_RE
 from src.infrastructure.fetch_control import (
+    SUPERVISED_SUBPROCESS_PARENT_ENV as SUPERVISED_SUBPROCESS_PARENT_ENV,
     _FetchControlTimeout,
     check_fetch_control,
     wait_fetch_control,
@@ -296,6 +302,42 @@ def _ensure_futu_api_importable() -> None:
 
 _FETCH_CONTROL: ContextVar[tuple[Any, Any] | None] = ContextVar("futu_fetch_control", default=None)
 _SDK_WORKER_OWNER: tuple[int, float] | None = None
+_SUPERVISED_SUBPROCESS_PARENT_ENV = SUPERVISED_SUBPROCESS_PARENT_ENV
+_REPO_ROOT = str(Path(__file__).resolve().parents[2])
+_ORIGINAL_MP_GET_CONTEXT = multiprocessing.get_context
+_LIVE_SUBPROCESS_QUERY_WORKERS: weakref.WeakSet[_SubprocessQueryProcess] = weakref.WeakSet()
+_LIVE_SUBPROCESS_QUERY_WORKERS_LOCK = threading.Lock()
+
+
+def _terminate_live_subprocess_query_workers() -> None:
+    with _LIVE_SUBPROCESS_QUERY_WORKERS_LOCK:
+        workers = list(_LIVE_SUBPROCESS_QUERY_WORKERS)
+    alive: list[_SubprocessQueryProcess] = []
+    for worker in workers:
+        if worker.is_alive():
+            worker.terminate()
+            alive.append(worker)
+    deadline = time.monotonic() + 0.5
+    for worker in alive:
+        remaining = max(0.0, deadline - time.monotonic())
+        worker.join(timeout=remaining)
+        if worker.is_alive():
+            worker.kill()
+            worker.join(timeout=0.5)
+
+
+atexit.register(_terminate_live_subprocess_query_workers)
+
+
+def _is_supervised_subprocess_worker() -> bool:
+    raw = os.environ.get(_SUPERVISED_SUBPROCESS_PARENT_ENV)
+    if not raw:
+        return False
+    try:
+        parent_pid = int(raw)
+    except ValueError:
+        return False
+    return parent_pid > 1 and parent_pid == os.getppid() and parent_pid != os.getpid()
 
 
 def own_futu_sdk_in_current_worker(*, deadline: float) -> None:
@@ -306,8 +348,11 @@ def own_futu_sdk_in_current_worker(*, deadline: float) -> None:
     Process-wide ownership also covers the prefetch worker's query threads.
     """
     global _SDK_WORKER_OWNER
-    if (not multiprocessing.current_process().daemon
-            or multiprocessing.parent_process() is None
+    is_daemon_worker = (
+        multiprocessing.current_process().daemon
+        and multiprocessing.parent_process() is not None
+    )
+    if ((not is_daemon_worker and not _is_supervised_subprocess_worker())
             or threading.current_thread() is not threading.main_thread()):
         raise RuntimeError("SDK ownership requires a supervised daemon worker entry")
     if not math.isfinite(deadline):
@@ -384,13 +429,99 @@ def _futu_query_worker(connection: Any, kind: str, kwargs: dict[str, Any], facto
             trace.close()
 
 
+class _SubprocessQueryProcess:
+    """Process adapter for subprocess.Popen matching multiprocessing.Process hooks."""
+
+    def __init__(self, popen: subprocess.Popen[bytes], sentinel_r: int) -> None:
+        self._popen = popen
+        self._sentinel_r: int | None = sentinel_r
+        with _LIVE_SUBPROCESS_QUERY_WORKERS_LOCK:
+            _LIVE_SUBPROCESS_QUERY_WORKERS.add(self)
+
+    @property
+    def pid(self) -> int | None:
+        return self._popen.pid
+
+    @property
+    def sentinel(self) -> int:
+        if self._sentinel_r is None:
+            raise ValueError("process sentinel is closed")
+        return self._sentinel_r
+
+    def is_alive(self) -> bool:
+        return self._popen.poll() is None
+
+    def terminate(self) -> None:
+        try:
+            self._popen.terminate()
+        except ProcessLookupError:
+            pass
+
+    def kill(self) -> None:
+        try:
+            self._popen.kill()
+        except ProcessLookupError:
+            pass
+
+    def join(self, timeout: float | None = None) -> None:
+        try:
+            self._popen.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            pass
+
+    def close(self) -> None:
+        fd = self._sentinel_r
+        self._sentinel_r = None
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+    def __del__(self) -> None:
+        self.close()
+
+
+def _query_worker_subprocess_env() -> dict[str, str]:
+    env = dict(os.environ)
+    env.pop(_SUPERVISED_SUBPROCESS_PARENT_ENV, None)
+    existing = env.get("PYTHONPATH") or ""
+    entries = [part for part in existing.split(os.pathsep) if part]
+    if _REPO_ROOT not in entries:
+        env["PYTHONPATH"] = os.pathsep.join([_REPO_ROOT, *entries]) if entries else _REPO_ROOT
+    return env
+
+
+def _run_subprocess_query_worker(conn_fd: int, sentinel_w: int) -> None:
+    # Keep sentinel_w open until the OS tears down this process (after any
+    # non-daemon SDK threads exit), matching multiprocessing.Process.sentinel.
+    try:
+        os.set_inheritable(sentinel_w, False)
+    except OSError:
+        pass
+    conn = _mp_connection.Connection(conn_fd)
+    try:
+        kind, kwargs = conn.recv()
+        _futu_query_worker(conn, kind, kwargs, _create_futu_sdk_context)
+    except EOFError:
+        conn.close()
+
+
 class _FutuContextProcess:
     def __init__(self, kind: str, kwargs: dict[str, Any], *, factory: Any = None):
-        spawn = multiprocessing.get_context("spawn")
-        self._connection, child = spawn.Pipe()
         self._lock = threading.Lock()
         self._stopped = False
         self._methods: frozenset[str] = frozenset()
+        if (
+            factory is None
+            and _create_futu_sdk_context is _ORIGINAL_CREATE_FUTU_SDK_CONTEXT
+            and multiprocessing.get_context is _ORIGINAL_MP_GET_CONTEXT
+            and os.name == "posix"
+        ):
+            self._start_subprocess_worker(kind, kwargs)
+            return
+        spawn = multiprocessing.get_context("spawn")
+        self._connection, child = spawn.Pipe()
         self._process = spawn.Process(
             target=_futu_query_worker,
             args=(child, kind, kwargs, factory or _create_futu_sdk_context),
@@ -399,6 +530,51 @@ class _FutuContextProcess:
         )
         self._process.start()
         child.close()
+
+    def _start_subprocess_worker(self, kind: str, kwargs: dict[str, Any]) -> None:
+        parent_sock: socket.socket | None = None
+        child_sock: socket.socket | None = None
+        sentinel_r: int | None = None
+        sentinel_w: int | None = None
+        flags = ["-BS"] if sys.flags.no_site else ["-B"]
+        try:
+            parent_sock, child_sock = socket.socketpair()
+            sentinel_r, sentinel_w = os.pipe()
+            child_fd = child_sock.fileno()
+            popen = subprocess.Popen(
+                [
+                    sys.executable,
+                    *flags,
+                    "-m",
+                    "src.infrastructure.futu_gateway",
+                    "--query-worker",
+                    str(child_fd),
+                    str(sentinel_w),
+                ],
+                pass_fds=(child_fd, sentinel_w),
+                env=_query_worker_subprocess_env(),
+            )
+        except BaseException:
+            if parent_sock is not None:
+                parent_sock.close()
+            if child_sock is not None:
+                child_sock.close()
+            for fd in (sentinel_r, sentinel_w):
+                if fd is not None:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+            raise
+        child_sock.close()
+        os.close(sentinel_w)
+        self._connection = _mp_connection.Connection(parent_sock.detach())
+        self._process = _SubprocessQueryProcess(popen, sentinel_r)
+        try:
+            self._connection.send((kind, kwargs))
+        except BaseException:
+            self.abort()
+            raise
 
     def _receive(self) -> Any:
         try:
@@ -474,7 +650,7 @@ def _start_futu_query_context(
         return _FutuQueryContext(
             _create_futu_sdk_context(kind, kwargs), deadline=deadline, cancelled=cancelled,
         )
-    if multiprocessing.current_process().daemon:
+    if multiprocessing.current_process().daemon or _is_supervised_subprocess_worker():
         raise RuntimeError("SDK query requires explicit supervised worker ownership")
     remote = _FutuContextProcess(kind, kwargs)
     context = _FutuQueryContext(remote, deadline=deadline, cancelled=cancelled)
@@ -495,6 +671,7 @@ class _FutuQueryContext:
         self._cancelled = cancelled
         self._unavailable: str | None = None
         self._closed = False
+        self.last_used_monotonic = time.monotonic()
 
     def _abandon(self, reason: str) -> None:
         self._unavailable = reason
@@ -558,6 +735,8 @@ class _FutuQueryContext:
         except TimeoutError:
             self._abandon(f"OpenD query abandoned: {name}")
             raise
+        finally:
+            self.last_used_monotonic = time.monotonic()
         if errors:
             raise errors[0]
         return result[0]
@@ -669,6 +848,9 @@ def _create_futu_sdk_context(kind: str, kwargs: dict[str, Any]) -> Any:
 
     context = futu.OpenQuoteContext(**kwargs, is_async_connect=True)
     return _wait_for_futu_context(context, host=kwargs["host"], port=kwargs["port"])
+
+
+_ORIGINAL_CREATE_FUTU_SDK_CONTEXT = _create_futu_sdk_context
 
 
 def _build_futu_trade_context_local(
@@ -1177,6 +1359,18 @@ class FutuGateway:
             return bool(clients) and all(bool(c.get_sync_conn_id()) for c in clients)
         except Exception:
             return False
+
+    def release_idle_queries(self, *, idle_before: float) -> None:
+        """Called by the owning loop between queries. The backend reconnects on demand."""
+        for slot in ("_quote_client", "_trade_client"):
+            client = getattr(self.backend, slot, None)
+            if not isinstance(client, _FutuQueryContext) or client.last_used_monotonic > idle_before:
+                continue
+            setattr(self.backend, slot, None)
+            try:
+                client.close()
+            except Exception:
+                LOG.debug("Idle query context cleanup failed", exc_info=True)
 
     def close(self) -> None:
         for c in (getattr(self.backend, "_quote_client", None), getattr(self.backend, "_trade_client", None)):
@@ -2126,3 +2320,10 @@ def retry_futu_gateway_call(
             if budget > 0 and time.monotonic() - t0 >= budget:
                 raise
             delay = min(max_delay, delay * 2.0)
+
+
+if __name__ == "__main__":
+    if sys.argv[1:2] == ["--query-worker"] and len(sys.argv) == 4:
+        _run_subprocess_query_worker(int(sys.argv[2]), int(sys.argv[3]))
+        raise SystemExit(0)
+    raise SystemExit("usage: futu_gateway --query-worker <conn_fd> <sentinel_w>")

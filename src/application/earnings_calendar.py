@@ -990,11 +990,10 @@ def annotate_candidates_with_earnings_evidence(
 
     if candidates is None or not isinstance(candidates, pd.DataFrame) or candidates.empty:
         return candidates
-    rows: list[dict[str, Any]] = []
+    rows = futu_dataframe_records(candidates)
     snapshots: dict[str, tuple[Mapping[str, Any] | None, dict[str, Any] | None]] = {}
     evidence_by_candidate: dict[tuple[str, str, str], dict[str, Any]] = {}
-    for row in futu_dataframe_records(candidates):
-        payload = dict(row)
+    for payload in rows:
         market = str(payload.get("market") or "").strip().upper()
         symbol = str(payload.get("symbol") or "")
         expiration = str(payload.get("expiration") or "")
@@ -1015,7 +1014,6 @@ def annotate_candidates_with_earnings_evidence(
                 )
         # DataFrame object cells remain independently mutable for each row.
         payload.update(deepcopy(evidence_by_candidate[key]))
-        rows.append(payload)
     out = pd.DataFrame(rows)
     for field in (name for name in out.columns if name.startswith("earnings_")):
         values = [row.get(field) for row in rows]

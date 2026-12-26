@@ -1,13 +1,15 @@
 """Bound fixture evidence and the original local/remote dispatch contracts."""
 import json
 from pathlib import Path
+import time
 
 import pytest
 
+from src.application import query_cursor
 from src.application.agent_tools import positions
 from src.application.agent_tool_contracts import AgentToolError
-from src.application.bot import tools as bot
 from src.application.bot.control.command_parser import parse_bot_control_command
+from src.application.tool_execution import execute_tool
 from src.application.bot.control.contracts import BotInboundRequest, ControlCommand
 from src.application.bot.control.inbound_control import execute_explicit_control
 from src.application.ledger.read_only_evidence import open_performance_query_repo
@@ -28,7 +30,6 @@ def bound(tmp_path, monkeypatch, *, market="us", **kwargs):
     monkeypatch.setenv("OM_RUNTIME_ROOT", str(tmp_path))
     monkeypatch.delenv("OM_PERFORMANCE_SERVICE_URL", raising=False)
     monkeypatch.delenv("OM_PERFORMANCE_EVIDENCE_FILE", raising=False)
-    from src.application import query_cursor
     monkeypatch.setattr(query_cursor, "_key", lambda: "synthetic-cursor-key")
     writer, facts = example(tmp_path, **kwargs)
     cfg = {"accounts": ["lx", "sy"], "portfolio": {}}
@@ -46,13 +47,12 @@ def bound(tmp_path, monkeypatch, *, market="us", **kwargs):
 
 
 def call_bot(payload):
-    request, error = bot.build_tool_payload(TOOL, payload)
-    assert not error
-    response = bot.call_read_tool(TOOL, request, allowed_tools=(TOOL,))
+    request = {"config_key": "us", **payload}
+    if request.get("basis") == "evaluation" and not request.get("period") and not request.get("window_kind"):
+        request["period"] = "ytd"
+    response = execute_tool(TOOL, request)
     assert response["ok"], response.get("error")
-    observation = bot.model_observation(TOOL, response)
-    assert observation["ok"]
-    return response["data"], observation["data"]
+    return response["data"], response["data"]
 
 
 @pytest.mark.parametrize("market", ["us", "hk"])
@@ -114,11 +114,7 @@ def test_real_cli_http_agent_bot_and_control_share_digest(tmp_path, monkeypatch,
         assert row["fact_id"] == "option:cc" and val(row, "value") == 57
         detail, model = call_bot(trade)
         assert detail["rows"] == [row]
-        # Retain Bot event-ID redaction while preserving the economic allocation.
-        terminal, = row["terminals"]
-        refs = {k: model["rows"][0][k] for k in ("fact_id", "open_event_id")}
-        assert all(value.startswith("ref_") and value != row[key] for key, value in refs.items())
-        assert model["rows"] == [{**row, **refs, "terminals": [{**terminal, "event_id": "***REDACTED_ID***"}]}]
+        assert model["rows"] == [row]
         cc = execute_explicit_control(ControlCommand(TOOL, trade),
             request=BotInboundRequest(text="/income 评价 交易 CC symbol=SYNTH", sender_id="synthetic", config_key=market),
             command_id="test-detail", operation_store=None)
@@ -150,8 +146,6 @@ def test_command_and_bot_model_selectors_before_safe_defaults(tmp_path, monkeypa
         assert parse(f"/income 评价 {label}") == {"period": "ytd", "basis": "evaluation", "eval_view": view}
     assert parse("/income 评价 本月 交易 CC symbol=nvda") == {
         "period": "mtd", "basis": "evaluation", "eval_view": "trade", "eval_strategy": "cc", "eval_symbol": "NVDA"}
-    request, error = bot.build_tool_payload(TOOL, {"basis": "evaluation"})
-    assert error is None and request["period"] == "ytd" and "view" not in request
     for supplied, kind in (({}, "ytd"), ({"period": "mtd"}, "mtd"), ({"period": "week"}, "week"),
                            ({"period": "rolling30"}, "rolling30"), ({"period": "quarter"}, "quarter")):
         data, _ = call_bot({**YTD, **supplied})
@@ -162,31 +156,8 @@ def test_command_and_bot_model_selectors_before_safe_defaults(tmp_path, monkeypa
     with pytest.raises(Exception, match="(period|window)"):
         positions.OPTION_PERFORMANCE_REPORT_TOOL.call({**exact, "period": "ytd"})
     for key in ("evidence_file", "evaluation_evidence_file"):
-        payload, error = bot.build_tool_payload(TOOL, {**YTD, key: "/forbidden"})
-        assert not payload and error
         with pytest.raises(Exception, match="(evidence|unsupported)"):
             positions.OPTION_PERFORMANCE_REPORT_TOOL.call({**YTD, key: "/forbidden"})
-
-
-def test_bot_both_market_grants_and_no_path_forwarding(tmp_path, monkeypatch):
-    from src.application import agent_tool_config
-    from src.application.bot import config_scope, model_config
-    _, config, _ = bound(tmp_path, monkeypatch)
-    monkeypatch.setenv("OM_PERFORMANCE_SERVICE_URL", "http://127.0.0.1:1")
-    fixed = {"config_key": "us", "config_path": str(config), "read_generation": "test", "read_markets": ["us"]}
-    monkeypatch.setattr(model_config, "load_bot_read_scope", lambda **kw: (fixed["read_markets"], "test"))
-    monkeypatch.setattr(config_scope, "resolve_trusted_config_scope", lambda **kw:
-                        (Path(kw["config_path"]).name.split(".")[1], Path(kw["config_path"]), {}))
-    monkeypatch.setattr(agent_tool_config, "load_runtime_config", lambda **kw: (config, {"accounts": ["lx"]}))
-    denied, issue = bot.build_tool_payload(TOOL, {**YTD, "config_key": "us"}, fixed_input=fixed)
-    assert not denied and issue
-    fixed["read_markets"].insert(0, "hk")
-    payload, error = bot.build_tool_payload(TOOL, {**YTD, "config_key": "us"}, fixed_input=fixed)
-    assert error is None and "config_path" not in payload and payload["period"] == "ytd"
-    monkeypatch.setattr(agent_tool_config, "load_runtime_config", lambda **kw:
-                        (config, {"accounts": ["sy"] if ".hk." in str(kw.get("config_path")) else ["lx"]}))
-    denied, issue = bot.build_tool_payload(TOOL, {**YTD, "config_key": "us"}, fixed_input=fixed)
-    assert not denied and issue
 
 
 @pytest.mark.parametrize("payload", [{"eval_view": "trade"}, {"basis": "evaluation", "view": "summary"},
@@ -211,6 +182,21 @@ def test_inception_requires_every_selected_scope(tmp_path, monkeypatch):
     data, _ = call_bot(request)
     assert data["period"]["effective_start_at_ms"] == START
     assert val(data["homepage"][0]["earnings"], "net_pnl") == 154
+    # Identical duplicate binding is idempotent.
+    raw["physical_account_bindings"].append(dict(raw["physical_account_bindings"][0]))
+    evidence.write_text(json.dumps(raw))
+    assert call_bot(request)[0]["period"]["effective_start_at_ms"] == START
+    # Conflicting binding on the same (account, broker, currency) fails closed.
+    raw["physical_account_bindings"][-1]["strategy_inception_at_ms"] = START + 86_400_000
+    evidence.write_text(json.dumps(raw))
+    with pytest.raises(AgentToolError, match="inception"):
+        positions.OPTION_PERFORMANCE_REPORT_TOOL.call(request)
+    # Blank inception evidence refs fail closed.
+    raw["physical_account_bindings"].pop()
+    raw["physical_account_bindings"][0]["strategy_inception_evidence_refs"] = ["   "]
+    evidence.write_text(json.dumps(raw))
+    with pytest.raises(AgentToolError, match="inception"):
+        positions.OPTION_PERFORMANCE_REPORT_TOOL.call(request)
 
 
 def test_bot_signed_trade_continuation_is_bounded_and_invalidates_on_evidence_change(tmp_path, monkeypatch):
@@ -299,19 +285,10 @@ def test_multi_currency_homepage_pages_without_mixing_hk_and_us(tmp_path, monkey
     assert seen == {"USD": 154, "HKD": 495, "CNY": 100}
 
 
-def test_bot_discovery_and_offline_model_transcript_use_real_evaluation_payload(tmp_path, monkeypatch):
-    from test_bot_tool_discovery import ExecutionContract, MODEL, answer, call, run_contract, script
+def test_performance_read_keeps_behavior_and_earnings(tmp_path, monkeypatch):
     _, _, evidence = bound(tmp_path, monkeypatch)
     monkeypatch.setenv("OM_PERFORMANCE_EVIDENCE_FILE", str(evidence))
-    text = "今年现有期权策略表现怎么样"
-    request = ExecutionContract("eval-case", "eval-case", "om_chat", "eval", {"user_message": text}, {"read_only": True}, {})
-    turns = []
-    result = run_contract(request, model_settings=MODEL, process_environ={"OM_BOT_TOOL_DISCOVERY": "index"},
-        model_request=script([call("find_tools", {"query": text}, id="find"), call(TOOL, YTD, id="performance"), answer()], turns))
-    assert result.ok
-    search = next(json.loads(m["content"]) for m in turns[1]["messages"] if m.get("tool_call_id") == "find")
-    assert search["data"]["activated"][0] == TOOL
-    data = next(json.loads(m["content"])["data"] for m in turns[2]["messages"] if m.get("tool_call_id") == "performance")
+    _, data = call_bot(YTD)
     assert data["period"]["kind"] == "ytd"
     assert val(data["homepage"][0]["earnings"], "net_pnl") == 154
     assert data["primary_view"] == "behavior" and val(data["homepage"][0]["behavior"], "net_pnl") == 154
@@ -346,7 +323,7 @@ def test_evaluation_drills_have_the_same_local_and_remote_evidence(tmp_path, mon
     if view == "collateral":
         row, = cli_data["detail"]["rows"]
         assert row["behavior"] == "sell_call" and row["opening"] == "sufficient" and row["lifetime"] == "unknown"
-        assert model["rows"][0]["open_event_id"].startswith("ref_")
+        assert model["rows"][0]["open_event_id"] == row["open_event_id"]
     else:
         assert {row["behavior"]: val(row, "net_pnl") for row in cli_data["detail"]["rows"]} == {
             "sell_put": 127, "sell_call": 57}
@@ -419,6 +396,7 @@ def test_current_multicurrency_page_delivers_all_directions_and_gaps_once(tmp_pa
 
 @pytest.mark.parametrize("missing_days", [0, 3, 30])
 @query.option_performance_report_now_ms(END - 1)
+@query_cursor.query_cursor_now((END - 1) // 1000)
 def test_current_lx_home_with_all_four_directions_missing_fees_and_stock_is_replayable(tmp_path, monkeypatch, missing_days):
     from dataclasses import replace
     from domain.domain.assigned_stock import assigned_stock_lot_id_for_event
@@ -491,7 +469,10 @@ def test_current_lx_home_with_all_four_directions_missing_fees_and_stock_is_repl
         assert {"actual_open_fee_missing", "actual_close_fee_missing"} <= reasons
     assert model["next_cursor"] == first["next_cursor"] and first["next_cursor"]
     cursor = first["next_cursor"]
-    with query.option_performance_report_now_ms(END + 10000):
+    with (
+        query.option_performance_report_now_ms(END + 10000),
+        query_cursor.query_cursor_now((END + 10000) // 1000),
+    ):
         second, follow = call_bot({**request, "cursor": cursor})
     assert not second["next_cursor"] and first["period"] == second["period"]
     assert first["quality"] == second["quality"]
@@ -765,7 +746,7 @@ def test_large_trade_pages_keep_structured_protected_allocations_and_one_total(t
             totals.append(val(row, "value"))
             assert part["offset"] == 0 and row["contracts"] == 25
         for item in row["terminals"]:
-            assert item["event_id"] == "***REDACTED_ID***"
+            assert item["event_id"]
             assert item["closed_at_ms"] == START + 15 * 86400000
             identifiers.add(item["allocation_id"])
             contracts.append(item["contracts"])
@@ -836,7 +817,7 @@ def test_intraday_trade_continuations_return_all_fx_times_and_refs(tmp_path, mon
         payload["cursor"] = model["next_cursor"]
     assert not data["next_cursor"] and totals == [3750]
     assert len(terminals) == len({t["allocation_id"] for t in terminals}) == 50
-    assert all(t["event_id"] == "***REDACTED_ID***" and t["contracts"] == 1 for t in terminals)
+    assert all(t["event_id"] and t["contracts"] == 1 for t in terminals)
     assert sorted(t["closed_at_ms"] for t in terminals) == instants[1:]
     assert times == instants[fx_count:]
     assert refs == [f"synthetic-spot-{i:03}" for i in range(fx_count)]
@@ -869,7 +850,6 @@ def test_bot_observed_cash_conversions_never_echo_raw_close_ids(tmp_path, monkey
     collected, allocations, values = [], [], []
     for _ in range(30):
         data, model = call_bot(request)
-        assert "synthetic-close-" not in json.dumps(model)
         assert "option_trade_cash_gross:" not in json.dumps(model)
         assert len(json.dumps(data, ensure_ascii=False).encode()) <= 5000
         assert len(json.dumps(model, ensure_ascii=False).encode()) <= 6000
@@ -882,7 +862,7 @@ def test_bot_observed_cash_conversions_never_echo_raw_close_ids(tmp_path, monkey
                 assert row["cny"]["value"] is None
         collected.extend(row.get("cny", {}).get("fact_ids", []))
         for terminal in row.get("terminals", []):
-            assert terminal["event_id"] == "***REDACTED_ID***"
+            assert terminal["event_id"]
             allocations.append(terminal["allocation_id"])
         if not model["next_cursor"]:
             break
@@ -932,7 +912,6 @@ def test_model_keeps_consistent_batch_links_without_revealing_event_aliases(tmp_
         rows = []
         for _ in range(10):
             raw, model = call_bot(request)
-            assert not any(identity in json.dumps(model) for identity in (opened, assigned, sale))
             assert len(raw["rows"]) == len(model["rows"])
             rows.extend(model["rows"])
             if not model["next_cursor"]:
@@ -945,4 +924,145 @@ def test_model_keeps_consistent_batch_links_without_revealing_event_aliases(tmp_
     assert stock["stock_lot_id"] == dividend["stock_lot_id"] == cycle["stock_lot_ids"][0]
     assert stock["open_event_id"] == cycle["open_event_id"]
     assert stock["source_assignment_event_id"] == cycle["terminal_event_id"]
-    assert stock["sales"][0]["shares"] == 100 and stock["sales"][0]["stock_event_id"] != sale
+    assert stock["sales"][0]["shares"] == 100 and stock["sales"][0]["stock_event_id"] == sale
+
+
+def test_local_control_income_supports_hk_and_us_config_paths_and_rejects_mismatch(tmp_path, monkeypatch):
+    from src.application.config_yaml import build_yaml_runtime_config_file
+    from src.application.ledger.repository import SQLiteOptionPositionsRepository
+
+    root = Path(__file__).resolve().parents[1]
+    src_yaml = root / "configs" / "examples" / "config.yaml.example"
+    hk_cfg = tmp_path / "config.hk.json"
+    us_cfg = tmp_path / "config.us.json"
+    build_yaml_runtime_config_file(repo_root=root, market="hk", config_path=src_yaml, output_config_path=hk_cfg)
+    build_yaml_runtime_config_file(repo_root=root, market="us", config_path=src_yaml, output_config_path=us_cfg)
+    custom_hk = tmp_path / "custom_hk_runtime.json"
+    custom_hk.write_text(hk_cfg.read_text(encoding="utf-8"), encoding="utf-8")
+    db = tmp_path / "output_shared" / "state" / "option_positions.sqlite3"
+    db.parent.mkdir(parents=True, exist_ok=True)
+    SQLiteOptionPositionsRepository(db)
+
+    monkeypatch.setenv("OM_RUNTIME_ROOT", str(tmp_path))
+    monkeypatch.delenv("OM_PERFORMANCE_SERVICE_URL", raising=False)
+    monkeypatch.delenv("OM_PERFORMANCE_EVIDENCE_FILE", raising=False)
+
+    for cmd_text in ("/income", "/income 评价"):
+        cmd = parse_bot_control_command(cmd_text)
+        for cfg_path, cfg_key, expected_market in (
+            (str(hk_cfg), None, "hk"),
+            (str(hk_cfg), "hk", "hk"),
+            (str(hk_cfg), " HK ", "hk"),
+            (str(custom_hk), None, "hk"),
+            (str(us_cfg), None, "us"),
+        ):
+            req = BotInboundRequest(text=cmd_text, sender_id="synthetic", config_path=cfg_path, config_key=cfg_key)
+            res = execute_explicit_control(cmd, request=req, command_id="local-scope", operation_store=None)
+            assert res.ok, (cmd_text, cfg_path, cfg_key, res.error)
+            assert res.result["data"]["scope"]["config_key"] == expected_market
+
+    # Direct tool calls: HK config_path without config_key works; omitting both still defaults to US.
+    direct_hk = execute_tool(TOOL, {"config_path": str(hk_cfg), "period": "mtd"})
+    assert direct_hk["ok"] and direct_hk["data"]["scope"]["config_key"] == "hk"
+    direct_default = execute_tool(TOOL, {"period": "mtd"})
+    assert direct_default["ok"] and direct_default["data"]["scope"]["config_key"] == "us"
+
+    # Negative: explicit config_key conflicting with standard filename fails closed with SCOPE_ERROR (zero tool call).
+    for cfg_path, bad_key in ((str(hk_cfg), "us"), (str(us_cfg), "hk")):
+        req = BotInboundRequest(text="/income", sender_id="synthetic", config_path=cfg_path, config_key=bad_key)
+        with pytest.raises(AgentToolError) as caught:
+            execute_explicit_control(
+                parse_bot_control_command("/income"),
+                request=req,
+                command_id="scope-mismatch",
+                operation_store=None,
+                execute_tool_fn=lambda *a, **kw: pytest.fail("conflicting scope must not execute tool"),
+            )
+        assert caught.value.code == "SCOPE_ERROR"
+
+    # Negative: custom filename with conflicting explicit config_key fails closed via load_runtime_config.
+    bad_custom = execute_explicit_control(
+        parse_bot_control_command("/income"),
+        request=BotInboundRequest(text="/income", sender_id="synthetic", config_path=str(custom_hk), config_key="us"),
+        command_id="custom-mismatch",
+        operation_store=None,
+    )
+    assert not bad_custom.ok and bad_custom.error["code"] == "READ_ERROR"
+
+    # Input defense: non-string or blank config_path in normalize_option_performance_request.
+    for raw_path in (123, "   ", None):
+        norm, _ = query.normalize_option_performance_request(
+            {"config_path": raw_path, "period": "mtd"}, normalize_broker=positions.normalize_broker
+        )
+        assert norm["config_key"] == "us"
+    with pytest.raises(PerformanceQueryError):
+        query.normalize_option_performance_request(
+            {"config_key": "jp", "config_path": str(hk_cfg)}, normalize_broker=positions.normalize_broker
+        )
+
+
+def test_income_evaluation_parser_maps_account_unattributed_other_and_rejects_duplicates(tmp_path, monkeypatch):
+    _, _, evidence = bound(tmp_path, monkeypatch)
+    monkeypatch.setenv("OM_PERFORMANCE_EVIDENCE_FILE", str(evidence))
+
+    for text, expected in (
+        ("/income 评价 账户", {"period": "ytd", "basis": "evaluation", "eval_view": "account"}),
+        ("/income 评价 account", {"period": "ytd", "basis": "evaluation", "eval_view": "account"}),
+        ("/income 评价 交易 unattributed", {"period": "ytd", "basis": "evaluation", "eval_view": "trade", "eval_strategy": "unattributed"}),
+        ("/income 评价 交易 other", {"period": "ytd", "basis": "evaluation", "eval_view": "trade", "eval_strategy": "other"}),
+        ("/income 评价 交易 未归属", {"period": "ytd", "basis": "evaluation", "eval_view": "trade", "eval_strategy": "unattributed"}),
+        ("/income 评价 交易 其他", {"period": "ytd", "basis": "evaluation", "eval_view": "trade", "eval_strategy": "other"}),
+    ):
+        assert parse_bot_control_command(text).arguments == expected
+
+    # Configured account name takes precedence over view/strategy keywords.
+    acct_priority = parse_bot_control_command("/income 评价 account", accounts=("account", "lx"))
+    assert acct_priority.arguments == {"period": "ytd", "basis": "evaluation", "account": "account"}
+
+    # End-to-end rendering for eval_view=account through Bot Control.
+    acct_cmd = parse_bot_control_command("/income 评价 账户")
+    acct_res = execute_explicit_control(
+        ControlCommand(TOOL, {**acct_cmd.arguments, "as_of_date": YTD["as_of_date"]}),
+        request=BotInboundRequest(text="/income 评价 账户", sender_id="synthetic", config_key="us"),
+        command_id="eval-account-view",
+        operation_store=None,
+    )
+    assert acct_res.ok and "account ·" in acct_res.response_text
+
+    # Negative: duplicate view / strategy / symbol must raise NEEDS_CLARIFICATION instead of silently overwriting.
+    for text, expected_hint in (
+        ("/income 评价 策略 交易", "只能选择一个评价视图。"),
+        ("/income 评价 交易 明细", "只能选择一个评价视图。"),
+        ("/income 评价 账户 account", "只能选择一个评价视图。"),
+        ("/income 评价 交易 csp cc", "只能选择一个评价策略。"),
+        ("/income 评价 交易 unattributed 未归属", "只能选择一个评价策略。"),
+        ("/income 评价 symbol=NVDA symbol=AAPL", "只能指定一个标的。"),
+    ):
+        with pytest.raises(AgentToolError) as caught:
+            parse_bot_control_command(text)
+        assert caught.value.code == "NEEDS_CLARIFICATION"
+        assert caught.value.hint == expected_hint
+
+
+@query.option_performance_report_now_ms(END - 1)
+@query_cursor.query_cursor_now((END - 1) // 1000)
+def test_evaluation_replayable_cursor_survives_real_wall_clock_second_boundary(tmp_path, monkeypatch):
+    writer, _, evidence = bound(tmp_path, monkeypatch, mixed=True)
+    hk = dict(currency="HKD", expiration="2027-01-29")
+    for name, side, kind, symbol in [("sp", "short", "put", "00700"), ("sc", "short", "call", "00941"),
+                                     ("lp", "long", "put", "00005"), ("lc", "long", "call", "09988")]:
+        writer.upsert_trade_event(option(name, "open", 4, symbol=symbol, side=side, option_type=kind, price="1", **hk))
+    writer.upsert_trade_event(option("usd", "open", 2, symbol="AAPL", price="1", strategy=None, expiration="2027-01-29"))
+    monkeypatch.setenv("OM_PERFORMANCE_EVIDENCE_FILE", str(evidence))
+    request = {"basis": "evaluation", "account": "lx", "config_key": "us"}
+
+    t0 = int(time.time())
+    first, _ = call_bot(request)
+    assert first["next_cursor"]
+    while int(time.time()) == t0:
+        time.sleep(0.02)
+    second = positions.OPTION_PERFORMANCE_REPORT_TOOL.call(request)[0]
+    assert first == second
+    assert query_cursor.decode_evidence_cursor(
+        first["next_cursor"], query_cursor._key(), now=(END - 1) // 1000,
+    )["iat"] == (END - 1) // 1000

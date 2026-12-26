@@ -11,14 +11,15 @@ def cash_config(account="lx", account_id="123"):
             "account_settings": {account: {"futu": {"account_id": account_id, "trd_env": "REAL"}}}}
 
 
-def cash_portfolio(value, *, account="lx", account_id="123", evaluated_at=None):
+def cash_portfolio(value, *, account="lx", account_id="123", evaluated_at=None, market="us"):
     value = deepcopy(value)
     observed = value.get("cash_source_observed_at", value.get("source_observed_at", value.get("as_of_utc")))
     observed = observed or datetime.now(timezone.utc).isoformat()
     config = cash_config(account, account_id)
+    config["_resolved"]["market"] = market
     result = build_futu_portfolio_context(balance_rows=[{"cn_cash": 0}], position_rows=[],
         account=account, source_observed_at=observed, cash_source_observed_at=observed,
-        broker_account_identifiers={account_id}, futu_account_id=account_id, trd_env="REAL", capacity_market="us")
+        broker_account_identifiers={account_id}, futu_account_id=account_id, trd_env="REAL", capacity_market=market)
     result["position_snapshot_input"] = build_futu_position_snapshot(
         rows=[], broker_account_ref={"broker_id": "futu", "external_account_id": account_id, "environment": "REAL",
             "account_label": account, "broker_account_id": f"futu:REAL:{account_id}"},

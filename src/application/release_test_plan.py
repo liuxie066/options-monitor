@@ -33,11 +33,10 @@ TEST_RULES: tuple[TestRule, ...] = (
             "config*.json",
             "configs/examples/**",
             "tests/test_config_yaml.py",
-            "tests/test_layered_config.py",
         ),
         reason="config generation or validation files changed",
         commands=(
-            "./.venv/bin/python -m pytest tests/test_config_yaml.py tests/test_layered_config.py tests/test_validate_config_notifications.py",
+            "./.venv/bin/python -m pytest tests/test_config_yaml.py tests/test_validate_config_notifications.py",
             "./om config validate --source yaml --market us --config-yaml configs/examples/config.yaml.example",
             "./om config validate --source yaml --market hk --config-yaml configs/examples/config.yaml.example",
             "./om config build --source yaml --market us --config-yaml configs/examples/config.yaml.example --dry-run",
@@ -47,16 +46,19 @@ TEST_RULES: tuple[TestRule, ...] = (
     TestRule(
         name="agent_cli",
         patterns=(
+            "SKILL.md",
             "src/interfaces/cli/**",
-            "src/interfaces/agent/**",
             "src/application/agent_tool_*.py",
+            "tests/test_agent_public_guide.py",
+            "tests/test_cli_version_and_schema.py",
+            "tests/test_cli_tools.py",
             "tests/test_agent_plugin_contract.py",
             "tests/test_agent_plugin_smoke.py",
             "tests/test_cli_operator_commands.py",
         ),
         reason="CLI or agent tool surface changed",
         commands=(
-            "./.venv/bin/python -m pytest tests/test_agent_plugin_contract.py tests/test_agent_plugin_smoke.py tests/test_cli_operator_commands.py",
+            "./.venv/bin/python -m pytest tests/test_agent_public_guide.py tests/test_cli_version_and_schema.py tests/test_cli_tools.py tests/test_agent_plugin_contract.py tests/test_agent_plugin_smoke.py tests/test_cli_operator_commands.py",
         ),
     ),
     TestRule(
@@ -92,8 +94,8 @@ TEST_RULES: tuple[TestRule, ...] = (
         name="service_release",
         patterns=(
             ".gitattributes",
-            "scripts/build_runtime_bundle.py",
             "tests/test_source_distribution.py",
+            "tests/test_uv_install.py",
             ".github/workflows/**",
             "release/coverage/**",
             "scripts/install*",
@@ -129,7 +131,7 @@ TEST_RULES: tuple[TestRule, ...] = (
             "tests/test_release_version_recommendation.py tests/test_version_check.py "
             "tests/test_install_script.py tests/test_release_test_plan.py",
             "./.venv/bin/python -m pytest tests/test_pi_retirement.py",
-            "./.venv/bin/python -m pytest tests/test_source_distribution.py tests/test_runtime_bundle_excludes.py "
+            "./.venv/bin/python -m pytest tests/test_source_distribution.py tests/test_uv_install.py "
             "tests/test_release_workflow.py",
         ),
     ),
@@ -138,7 +140,6 @@ TEST_RULES: tuple[TestRule, ...] = (
         patterns=(
             ".github/workflows/_release-reusable.yml",
             ".github/workflows/guardrails.yml",
-            "scripts/bot_p1_eval.py",
             "scripts/install.sh",
             "scripts/release_preflight.sh",
             "src/application/bot/**",
@@ -147,7 +148,6 @@ TEST_RULES: tuple[TestRule, ...] = (
             "src/application/setup/check.py",
             "tests/test_architecture_guards.py",
             "tests/test_pi_retirement.py",
-            "tests/test_bot_p1_eval.py",
             "tests/test_bot_*.py",
             "tests/test_inbound_control.py",
             "tests/test_setup_check.py",
@@ -157,19 +157,17 @@ TEST_RULES: tuple[TestRule, ...] = (
             "tests/*/test_service_deploy_*.py",
             "tests/test_release_check.py",
             "tests/test_release_test_plan.py",
-            "tests/bot_eval/**",
         ),
         reason="Python Bot runtime, packaging, or public contract files changed",
         commands=(
-            "./.venv/bin/python -m pytest tests/test_bot_python_runtime.py tests/test_bot_long_term_memory.py",
+            "./.venv/bin/python -m pytest tests/test_bot_python_runtime.py",
             "./.venv/bin/python -m pytest tests/test_pi_retirement.py",
-            "./.venv/bin/python -m pytest tests/test_bot_phase1.py "
-            "tests/test_bot_conversation_memory.py tests/test_bot_p1_eval.py "
+            "./.venv/bin/python -m pytest "
+            "tests/test_bot_conversation_memory.py "
             "tests/test_inbound_control.py "
             "tests/test_setup_check.py tests/test_cli_operator_commands.py "
             "tests/test_install_script.py tests/*/test_service_deploy_*.py "
-            "tests/test_release_check.py tests/test_release_test_plan.py "
-            "tests/bot_eval/test_answer_quality.py",
+            "tests/test_release_check.py tests/test_release_test_plan.py",
         ),
     ),
     TestRule(

@@ -633,6 +633,14 @@ def _deliver_daily_brief_fanouts(request, preparation) -> TickNotificationOutcom
         _record_daily_brief_multi_market_failure(request, preparation)
         code = "daily_brief_multi_market_delivery_unsupported"
         return TickNotificationOutcome(skip_reason=code, error_code=code)
+    if not preparation.fanout_ids and not preparation.legacy_deliveries:
+        return TickNotificationOutcome(
+            skip_reason=(
+                "no_retryable_delivery"
+                if request.delivery_only
+                else "no_daily_brief_delivery"
+            )
+        )
     blocked = []
     def allowed(spec):
         check_fetch_control(request.deadline, request.cancelled)

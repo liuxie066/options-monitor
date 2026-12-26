@@ -93,14 +93,14 @@ cd "$REPO_ROOT"
 `--symbols ",,,"` 会在读取扫描配置、预取或创建报告之前报参数错误，不会退化为全量。
 合法列表继续使用 `--symbols NVDA,AMD`；`run tick` / `run tick-cron` 也支持
 `--symbols NVDA AMD`（两个参数）。有效标的旁的空片段仍被忽略，如 `NVDA,,AMD`。
-Tool Gateway 的 `scan_opportunities` 省略 `symbols` 或传入 `[]` 仍表示未筛选；
+原生 `./om scan` 省略 `--symbols` 仍表示未筛选；
 非空列表若仅含空片段则返回 `INPUT_ERROR`。
 
 服务化环境的只读巡检：
 
 ```bash
 ./om service status --profile-path /var/lib/options-monitor/service.profile.json --include-service-status
-./om-agent run --tool runtime_status --input-json '{"profile_path":"/var/lib/options-monitor/service.profile.json"}'
+./om status --profile-path /var/lib/options-monitor/service.profile.json --json
 ```
 
 ### 入站服务无法调和
@@ -120,13 +120,13 @@ systemd 与 launchd 均支持在预览后通过 `--confirm` 应用调和；该�
 
 | 命令 / 工具 | 写本地状态 | 写远端 | 发通知 | 备注 |
 |---|---:|---:|---:|---|
-| `./om-agent run --tool config_validate ...` | 否 | 否 | 否 | 只做纯配置语义校验 |
-| `./om-agent run --tool healthcheck ...` | 否 | 否 | 否 | 检查 runtime readiness |
-| `./om-agent run --tool runtime_status ...` | 否 | 否 | 否 | 只读汇总现有输出 |
+| `./om config validate --config-key us --json` | 否 | 否 | 否 | 只做纯配置语义校验 |
+| `./om healthcheck --config-key us --json` | 否 | 否 | 否 | 检查 runtime readiness |
+| `./om status --config-key us --json` | 否 | 否 | 否 | 只读汇总现有输出 |
 | `./om run tick --config ... --no-send` | 是 | 可能 | 否 | 会写本地运行产物，但禁发通知 |
 | `./om run tick --config ...` | 是 | 可能 | 否 | 人工扫描入口；普通 Tick 通知只由 cron trigger 发送 |
 | `./om run tick-cron --market ... --config ...` | 是 | 可能 | 是 | 正式定时扫描/通知入口 |
-| `./om run trade-intake --config ... --mode apply --yes` | 是 | 可能 | 是 | 会写 canonical ledger、intake 状态；`portfolio_management.enabled` 为 true 且符合成交来源、类型与去重条件时，可能向 PM 提交持久化刷新请求；接收成功不等于持仓同步完成；默认发送入账回执 |
+| `./om run trade-intake --config ... --mode apply --yes` | 是 | 可能 | 是 | 会写 canonical ledger、intake 状态；不再产生、认领或补发 PM 持仓刷新请求；默认发送入账回执 |
 | `./om run trade-intake --config ... --reconcile-state --dry-run` | 否 | 否 | 否 | 默认逐一核对所有启用账户的独立 state；可用 `--account lx` 缩小范围 |
 | `./om run trade-intake --config ... --reconcile-state --account lx --apply` | 是 | 否 | 否 | 只更新指定账户 intake state；输出对应 backup path，执行前必须先看 dry-run |
 | `./om option-positions auto-close-expired --config ... --apply --yes` | 是 | 否 | 是 | 专用过期自动平仓入口；先跑 `--dry-run`；需要静默时加 `--no-send` |
@@ -147,7 +147,7 @@ Linux / Mac 部署使用 `./om service render` 生成 systemd / launchd 服务�
 
 ```bash
 ./om service status --profile-path /var/lib/options-monitor/service.profile.json --include-service-status
-./om-agent run --tool runtime_status --input-json '{"profile_path":"/var/lib/options-monitor/service.profile.json"}'
+./om status --profile-path /var/lib/options-monitor/service.profile.json --json
 ```
 
 “过期自动平仓维护”使用 `service render` 生成的独立 timer，不借用 tick。人工预览与明确执行分别为：
@@ -181,14 +181,14 @@ Linux / Mac 部署使用 `./om service render` 生成 systemd / launchd 服务�
 Agent 优先使用只读入口：
 
 ```bash
-./om-agent run --tool healthcheck --input-json '{"config_key":"us"}'
-./om-agent run --tool runtime_status --input-json '{"config_key":"us"}'
+./om healthcheck --config-key us --json
+./om status --config-key us --json
 ```
 
 如果生产路径不想每次手填，使用 service profile：
 
 ```bash
-./om-agent run --tool runtime_status --input-json '{"profile_path":"/var/lib/options-monitor/service.profile.json"}'
+./om status --profile-path /var/lib/options-monitor/service.profile.json --json
 ```
 
 `healthcheck` 检查当前开仓扫描前置条件；休市时仍返回未就绪和非零退出码。
@@ -365,4 +365,4 @@ cd "$REPO_ROOT"
   --confirm
 ```
 
-辅助诊断优先使用 `./om-agent` 和 `./om` 的只读入口。
+辅助诊断优先使用 `./om` 的只读入口（加 `--json` 获取结构化输出，详见 `SKILL.md`）。

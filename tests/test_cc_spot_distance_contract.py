@@ -118,7 +118,7 @@ def test_real_cc_scan_preserves_spot_distance_through_snapshot(tmp_path, monkeyp
             assert stored[key] == payload
         stored[key] = payload
 
-    def read_bytes(*, base, run_id, account, name):
+    def read_bytes(*, base, run_id, account, name, expected_bytes=None):
         assert base.resolve() == tmp_path.resolve()
         return stored[(run_id, account, name)]
 

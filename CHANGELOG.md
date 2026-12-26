@@ -2,6 +2,169 @@
 
 ## Unreleased
 
+## 4.6.119 - 2026-12-26
+
+### Improvements
+- 默认发布门禁与 `macos-arm64` 运行包构建解耦（`release_platforms` 清空为 `[]`），自动发布在 13 项核心源码与官方插件资产回读通过后即可标记 `ready`，不再受外部 `macos-15` runner 容量波动阻塞（#1613）。
+- 拆分 `domain/domain/wheel/projection.py` 中 5 处高复杂度投影热点函数，保持原有行为与契约不变并补充等价性测试（#1610）。
+- 拆分 `domain/domain/risk_capacity.py`、`domain/domain/strategy_core.py` 与 `domain/domain/daily_decision_brief.py` 中 5 处高复杂度领域热点函数，保持公开契约、边界口径与语义指纹不变（#1611）。
+
+## 4.6.118 - 2026-12-25
+
+### New Features
+- 开仓候选新增只读「波动率状态标签」（基于 RV 斜率与零新增 OpenD 调用的轻量本地 ATM IV 每日观测、jump-robust 跳空污染识别、跨财报精确日期补显与极简最多 1 行渲染，不改变任何开仓硬拒规则）（#1606）。
+
+### Improvements
+- 修复 `archive_bounded` 主机名比对改用 `socket.gethostname()` 并补充诊断信息，同时清理标准发布测试计划中对已删除 `tests/test_layered_config.py` 的残留引用（#1605）。
+
+### Bug Fixes
+- 在 `domain/domain/trade_execution.py` 拒绝空或纯空白 `evidence_refs` 字符串并同步 `projector_implementation` 语义指纹（#1603）。
+- 修复 `option-positions attribution` 直调未透传 `--runtime-root`、`BotHostStore`/`connect_inbound_sqlite` 未显式开启 `PRAGMA secure_delete = ON`、`config_review` 时间戳截断至秒级、`feishu_bot` 未排除 `bool`/HTTP `408` 导致重复回退及 `research/facade` `_healthcheck_tool` 缺少 3 项必需参数（#1605）。
+
+## 4.6.117 - 2026-12-25
+
+### New Features
+- 新增原生 CLI 命令 `./om option-positions attribution-batch`，支持批量归属冲突解除与预览确认（对齐飞书 Bot `/attribute batch` 能力并在事务内持账本写锁），同步更新根目录 `SKILL.md` 与 `--schema`（#1596）。
+
+### Improvements
+- 增强 Guardrails 分片重跑产物清单校验、查询游标测试时钟注入与 SDK 取消测试原子落盘，提升 CI 与回归测试稳定性（#1594）。
+
+### Bug Fixes
+- 修复绩效取证与 CLI/HTTP 查询在仅传 HK 配置路径时错误注入 `config_key=us` 的身份错配，补齐应用层 `*_evidence_refs` 校验、零数量终态动作过滤与 `fact_id` 规范化，转义剩余只读 SQLite URI 中的 `#`/`?`，并清理 `wheel/capacity.py` 重复字典键（#1595）。
+- 清理 `wheel/scanning.py` 重复字典键 `batch_generation_hash`，并在 `normalize_position_snapshot_input` 中拦截空或纯空白 `evidence_refs` 字符串（#1596）。
+- 扩展 `domain/domain/fx_quote_policy.py` 补齐 2027 年 CFETS 节假日日历与跨年汇率回溯，保留调休周末休市与 2026 历史换汇记录兼容，并保持 2025- 与 2028+ fail-closed（#1600）。
+
+## 4.6.116 - 2026-12-25
+
+### Breaking Changes
+- PM `non_futu` 持仓估值证据契约对齐 Mino SQLite，改为仅接受 `source == "sqlite"`（不再接受旧版 `"feishu"` 数据源），修复 `sy`/`lx` Position Sizing 持续失效问题，飞书 Bot 零影响（#1589）。
+
+### New Features
+- 新增港美股期权到期待交收期间的跨市场资金占用统一投影（`confirmed`、`pending_reserved_cap`、`conservative_available` 与下次核查时间）及严格单币种隔离，对齐资金查询、每日决策简报与港美股开仓判断（#1587）。
+
+### Bug Fixes
+- 修复领域层策略重评对已落账 `origin="rule"` Wheel Call 的误判问题：精准豁免无意图且已满容量（`eligible is False` 且 `wheel_branch_capacity_exceeded`）的旧分支，避免误触发 `late_competing_evidence` 与联锁冲突，同时保留全部真实竞争与既有 `conflict` fail-closed（#1589）。
+
+## 4.6.115 - 2026-12-24
+
+### New Features
+- 新增原生只读故障事件接口 `./om incidents list --since <cursor> --json`，支持增量游标拉取、严格脱敏与零写盘，并同步更新根目录 `SKILL.md` 与 `--schema`（#1583）。
+
+### Bug Fixes
+- 修复纯股数 Covered Call 归属受汇率波动阻断的问题，成交回执补充候选分支摘要，唯一匹配时自动归属并保留手动覆盖能力（#1574）。
+- 修复 A 股持仓在港美股留存流程中被丢弃的问题，增强 SQLite 坏 JSON 隔离、schema 门禁校验与只读 URI 中 `#`/`?` 字符转义（#1575）。
+- 加固持仓托管校验，拦截 `withdrawn`/`revoked` 异常状态、估值冲突 fail-closed 处理及 `SIMULATE` 与跨实户越界（#1577）。
+- 收窄港股和美股 2026–2027 年半日市与全天休市调度窗口，并在全部标的处于 `market_closed` 时优雅跳过扫描，避免误报数据异常（#1578）。
+- 修复港股本地 `/income` 查询，统一显式截止当日窗口翻页时区与 `input_digest`，补齐 `cycle` 续页与 `row_page` 契约、CLI `--basis evaluation` 分页校验及 `/income 评价` 视图策略（#1579）。
+- 修复 `cycle_branches` 跨策略吞亏损与成环、`_recovery` 回撤平盘日误报、`csp_lc` 接股冲突漏控及 3 项期权绩效归约边界问题（#1581）。
+
+## 4.6.114 - 2026-12-24
+
+### Breaking Changes
+- OM 在成交、重放、恢复和补录时不再请求或重试 PM 持仓刷新。切换前请核验 Mino 独立监听和旧队列。OM 保留成交入账与重试，PM 插件仅读取出金预留所需的现金流及非富途资产。退役 `portfolio_query`、`portfolio_pnl_bridge` 和 `portfolio_cash_bridge`，组合查询请分别调用 OM 和 Mino（#1556）。
+- 通用 Agent 请按根目录 `SKILL.md` 迁移到原生 CLI。退役对外的 `om tools` 和 `om-agent`，发布资产 `om-schema.json` 取代 `om-agent-spec.json`。保留斜杠 Bot 和本机可选的 `/prompt`（#1558）。
+- 首次从 Stage 3 之前的版本升级时，旧控制器和自动升级定时器无法直接完成迁移。请在独立目录使用已核验的新版控制器，针对现有 `current` 符号链接和运行目录先预览 `om update apply`，核对后再加 `--confirm`。确认无需回滚后再手动清理旧的 `~/.local/bin/om-agent`（#1558）。
+
+### New Features
+- 原生 CLI 支持离线 `om --version`、命令索引与动作级 `--schema`，脚本可在无终端环境下使用 `--json`。配置与标的写入会校验预演时的源哈希，避免覆盖后续修改（#1557）。
+
+### Improvements
+- 开盘前预热期权链，缩短扫描等待。通过延迟加载和分块处理候选快照降低扫描峰值内存，同时减少常驻成交摄入进程的资源占用（#1553）。
+
+### Bug Fixes
+- 修复扫描和通知预览在切换工具执行器后仍调用旧执行器的问题，避免不同调用之间相互干扰（#1562）。
+
+## 4.6.112 - 2026-12-22
+
+### New Features
+- 港股和美股 Wheel 支持按标的分别覆盖 CSP 与 CC 筛选参数。未设置的字段继承市场配置，可查询生效值与来源，并从同轮快照查看候选筛选依据（#1550）。
+
+### Improvements
+- 拆分期权绩效现金分配中的完整性检查、现金分类与合约加权计算，保留原有分配口径（#1474）。
+- 分离同标的净交割收益排序的上下文校验与阈值解析，保留原有排序规则（#1471）。
+
+### Bug Fixes
+- 修复代码健康检查在修复代理无输出后仍启动后续交付的问题，保留已完成批次的回执（#1484）。
+- 滚仓评估改用刷新后的正股价格判断原仓是否适用及新 Put 是否价外，排除正股价格不一致的报价（#1496）。
+
+## 4.6.111 - 2026-12-21
+
+### Bug Fixes
+- 对齐分析结果 Schema 与校验器的 ASCII 证据格式，补齐 worker 的 scope 与空数值输入提示约束；失败审计保留真实字节数及零正文泄露的结构诊断，并分离顶层与嵌套对象的缺键统计（#1544）。
+
+## 4.6.110 - 2026-12-21
+
+### Improvements
+- 重构每日决策简报、Wheel lot 投影与风险容量计算，拆分职责并补齐既有行为的回归覆盖，保持现有业务契约（#1463、#1464、#1465）。
+
+### Bug Fixes
+- 修复微信入站消息元数据从引用、转发或历史嵌套内容借用 ID、上下文 token、群组和会话键的问题，仅按当前消息顶层及既有别名读取（#1538）。
+- 恢复 Linux 轻沙箱 worker 的显式 `omprod` provider、静态锁定参数、双 dummy 凭据与结果 schema/request 提示封装；保留大输入无管道死锁路径，补齐受限脱敏失败诊断、取消清场及真实 Codex 回环兼容回归（#1542）。
+
+## 4.6.109 - 2026-12-21
+
+### Improvements
+- 退役确定性 `config_review` 周报文本及其飞书推送，保留原始数据产物与后置 AI 分析（#1533）。
+- 记录 Mode B 平台边界与 Linux、macOS 双端轻沙箱目标架构；macOS Seatbelt 留待阶段二实施（#1534）。
+- 阶段一 Linux 分析改用轻沙箱：移除 `squashfs` 根镜像依赖，接入宿主机 Codex 兼容探针、纯标准库 `worker_entry.py`、`systemd` 薄沙箱及限定 `uid 999` 的 `nftables` 静态出站控制（#1535）。
+
+## 4.6.108 - 2026-12-20
+
+### Bug Fixes
+- 修复生产周报 AI 分析因 `weekly_export` 原样内联全部逐合约 `candidate_decisions` 导致单账户输入达 `16.6–22.8 MiB` 并触发 `ADAPTER_INPUT_TOO_LARGE` 的问题：在 `src/application/analysis/weekly_export.py` 与 `src/application/analysis/live_runtime.py` 改造为宿主侧全量校验后的按 `(symbol, strategy_mode)` 聚合分布 + 有界代表样本、精简扫描时间线与 9 级确定性硬预算压缩梯队（含 14–20+ 标的高压降级档与非 strike 阈值去混聚），将真实生产规模最终入沙箱 `/input/request.json` 稳定压至 `<= 96 KiB`（远低于 `128 KiB` 适配器上限），同时保持全量统计精确、血缘完整与零私密泄露（#1530）。
+
+## 4.6.107 - 2026-12-20
+
+### Bug Fixes
+- 修复生产周报 AI 分析在 `candidate_evidence.json` 体积超过 `64 MiB` 时触发 `FILE_TOO_LARGE` 降级的问题：在 `src/application/analysis/weekly_export.py` 新增并导出 `MAX_EVIDENCE_ARTIFACT_BYTES`（`256 MiB`）专用于 `candidate_evidence.json` 读取校验，同时保持 `MAX_ARTIFACT_BYTES`（`64 MiB`）对 `run.json` 与 `report.json` 的原有体积限制不变（#1528）。
+
+## 4.6.106 - 2026-12-20
+
+### New Features
+- 默认开启私聊 `/prompt` 实时分析与周报 AI 分析接线：将 `PRODUCTION_ENTRY_ENABLED_DEFAULT` 切为默认开启（支持 `OM_ANALYSIS_ENABLED=0` / `--no-analysis` 显式关闭），新增宿主机零落盘 DeepSeek 凭据读取与独立 `om analysis weekly` 入口，并在 `om report run config_review` 完成后自动衔接 `weekly_export` 与 Mode B 沙箱产出分析结果（AI 分析失败或超时绝不影响主周报产物与成功退出码）；飞书 WebSocket 服务端新增独立分析工作线程，保证慢分析不阻塞确定性命令（#1525）。
+
+### Improvements
+- 彻底瘦身旧自研 Harness 兼容壳与 `src/application/analysis/` 试验及离线模拟层：移除 `trial_1b0/`、`egress_guard`、`scope_manifest`、`offline_*` 模块及已退役旧 Bot 壳层与废弃测试（净减超 2 万行代码），仅保留支撑实机 DeepSeek 跑通的精简 Mode B 核心并补齐 `/out/tmp` 挂载属主参数（#1523）。
+
+### Bug Fixes
+- 修复 ECS 非 root 生产环境下的凭据、权限、取消与超时稳定性问题（F1–F8）：为周报定时模板同步物化 `om-llm-deepseek-api-key` 并在 `feature_aware_credentials` 下保留 `feishu-ws` 所需 DeepSeek 凭据；为 Mode B 单元补充 `UMask=0007`、保留 Linux 目录 `S_ISGID` 位并强校验沙箱属组；在 `/input/runtime.json` 与 `/input/request.json` 透传统一 `snapshot_sha256`；接入 `BotHostStore` 支持在途 `/prompt` 取消、迟到回复拦截、180 秒审计预算分离、SQLite 锁等待保底与停机可中断清场，同时消除合成 `"default"` 账户名误杀与多账户静默截断（#1525）。
+
+## 4.6.105 - 2026-12-20
+
+### New Features
+- 新增离线周报与私聊分析隔离管线（Phase 1a/1b/1c/2）：支持单账户周报脱敏导出、外发护栏（egress guard）与声明校验，提供 Mode B 沙箱离线试跑/预算/草案验收、私聊离线提示词执行路径以及默认关闭的 Phase 1b-1 UDS 认证代理与 Mode B 单任务生产适配器（#1504、#1505、#1506、#1509）。
+
+### Improvements
+- 完成 OM 去自研 Harness 主线收口（Phase 0a/0b/3a/3b）：退役旧版自研 LLM Harness 模块，解耦确定性诊断、读权限与发件箱架构，强制可信渠道来源与关闭隐式模型回退，并将群查询 Bot/API 与自动恢复解耦（#1503、#1507）。
+- 将 Phase 1b-1 UDS 代理 shim 精简为纯 OpenAI Responses API 与 DeepSeek Chat Completions 双向协议转换及 API Key 注入，移除冗余安检与洗工具拦截，保持标准 function/tool_calls 兼容（#1511）。
+
+### Bug Fixes
+- 修复 Phase 1b-1 ECS 与 Codex 0.128.0 沙箱兼容性问题，并清零本轮全量深度审查中锁定范围内的全部 18 项严重与高危缺陷，覆盖 Mode B 适配器与 DeepSeek shim 协议边界、现役 Bot 与漂移检测热路径、周报导出时间精度、egress guard 正则线性时间/校验及私聊离线执行边界（#1505、#1510、#1511）。
+
+## 4.6.104 - 2026-12-19
+
+### Bug Fixes
+- 修复决策简报中到期处置和提前指派重复展示的问题。文本和卡片按账户、合约和通知批次合并提醒，显示距行权价的价内外幅度，保留独立风险和原有通知节奏。
+
+## 4.6.103 - 2026-12-18
+
+### Improvements
+- 港股 Wheel Call 和 Put 取消绝对 Delta 下限，仍检查 Delta 有效性和上限（默认 0.35）。Call 保留扣费后的批次成本保护，Put 保留含费接货本金限制。年化净收益、流动性和 IV/RV 等约束不变，美股及普通 CC、CSP 不受影响。
+
+## 4.6.102 - 2026-12-17
+
+### Bug Fixes
+- 修复富途股票持有碎股时整份持仓观测被拒的问题。绩效评价保留股票原始数量，按已核接股份额分配市值。行级估值时间不一致时保留缺项，整股可交付数量仍需独立凭证。
+
+## 4.6.101 - 2026-12-17
+
+### Improvements
+- CSP 和 CC 的虚值盈利止盈建议默认使用 V4。按卖一价（Ask）和手续费计算净兑现，达到 80% 后结合风险判断，CSP 显示剩余年化，CC 显示解锁成本率。旧配置未指定版本时自动使用 V4，设置 `close_advice.policy_version: v3` 可切回 V3。
+- 简报和卡片统一显示可锁定收益和买回成本。满足平仓条件且相对上一交易日有效收盘快照风险恶化时，同一持仓每天最多追加一次变化提示。
+
+### Bug Fixes
+- 修复持仓完整报告使用 V1 分类分布对象时，查询结果将有效摘要误判为不完整的问题。
+
 ## 4.6.100 - 2026-12-16
 
 ### New Features

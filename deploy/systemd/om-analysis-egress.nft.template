@@ -1,0 +1,17 @@
+add table inet om_analysis_egress
+delete table inet om_analysis_egress
+table inet om_analysis_egress {
+    chain output {
+        type filter hook output priority 0; policy accept;
+        meta skuid 999 jump uid999_egress
+    }
+    chain uid999_egress {
+        meta nfproto ipv6 counter drop
+        ct state established,related accept
+        ip daddr 127.0.0.1 tcp dport 18440-18447 accept
+        ip daddr { 127.0.0.0/8, 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 100.64.0.0/10, 169.254.0.0/16, 0.0.0.0/8, 224.0.0.0/4, 240.0.0.0/4 } counter drop
+        meta l4proto { udp, tcp } th dport 53 accept
+        tcp dport { 80, 443 } accept
+        counter drop
+    }
+}

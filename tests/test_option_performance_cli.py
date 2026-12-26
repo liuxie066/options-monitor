@@ -315,3 +315,286 @@ def test_cash_conversion_correction_confirmed_apply_uses_guard_and_returns_audit
     assert result["dry_run"] is False
     assert result["corrected_conversion_count"] == 2
     assert result["audit_id"] == "cashfxcorr_test"
+
+
+@pytest.mark.parametrize(
+    "flag",
+    [
+        ["--cursor", "opaque-cursor"],
+        ["--view", "rows"],
+        ["--group-by", "symbols"],
+        ["--symbol", "NVDA"],
+        ["--limit", "5"],
+    ],
+)
+def test_report_cli_rejects_evaluation_pagination_flags_without_io(
+    monkeypatch: pytest.MonkeyPatch,
+    flag: list[str],
+) -> None:
+    monkeypatch.setattr(
+        option_performance,
+        "option_performance_report_tool",
+        lambda *_a, **_kw: pytest.fail("evaluation pagination rejection must happen before I/O"),
+    )
+    args = _args("option-performance", "report", "--basis", "evaluation", *flag)
+    with pytest.raises(AgentToolError) as caught:
+        option_performance.handle_option_performance_command(args)
+    assert caught.value.code == "INPUT_ERROR"
+    assert caught.value.message == "Evaluation does not use legacy row pagination."
+
+
+def test_report_cli_non_evaluation_presentation_strips_none_and_accepts_tool_cursor(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from src.application import query_cursor
+    from src.application.agent_tools import positions
+    from test_option_performance_agent_tool import _patch_dependencies
+
+    report = _canonical_report(include_rows=True)
+    report["rows"] = [
+        {"fact_id": f"fact-{i}", "symbol": "NVDA", "note": "x" * 120} for i in range(4)
+    ]
+    _patch_dependencies(monkeypatch, report=report)
+    monkeypatch.setattr(query_cursor, "_key", lambda: "cli-cursor-test-key")
+    for attr in (
+        "load_runtime_config",
+        "resolve_public_data_config_path",
+        "open_performance_query_ledger_from_data_config",
+        "build_option_period_performance",
+        "repo_base",
+        "mask_path",
+    ):
+        monkeypatch.setattr(option_performance, attr, getattr(positions, attr))
+
+    # Issue a cursor via internal tool (no None keys, no include_rows=False), then continue via CLI.
+    tool_p1, _, _ = positions.OPTION_PERFORMANCE_REPORT_TOOL.call(
+        {"config_key": "us", "period": "mtd", "basis": "terminated", "view": "rows", "limit": 2}
+    )
+    assert tool_p1["next_cursor"] and [r["fact_id"] for r in tool_p1["rows"]] == ["fact-0", "fact-1"]
+
+    cli_p2 = option_performance.handle_option_performance_command(
+        _args(
+            "option-performance", "report", "--config-key", "us", "--period", "mtd",
+            "--basis", "terminated", "--view", "rows", "--limit", "2", "--cursor", tool_p1["next_cursor"],
+        )
+    )
+    assert [r["fact_id"] for r in cli_p2["rows"]] == ["fact-2", "fact-3"]
+    assert cli_p2["next_cursor"] is None
+
+    # CLI self-pagination page 1 -> page 2 also works cleanly.
+    cli_p1 = option_performance.handle_option_performance_command(
+        _args(
+            "option-performance", "report", "--config-key", "us", "--period", "mtd",
+            "--basis", "terminated", "--view", "rows", "--limit", "2",
+        )
+    )
+    assert cli_p1["next_cursor"]
+    cli_p2_self = option_performance.handle_option_performance_command(
+        _args(
+            "option-performance", "report", "--config-key", "us", "--period", "mtd",
+            "--basis", "terminated", "--view", "rows", "--limit", "2", "--cursor", cli_p1["next_cursor"],
+        )
+    )
+    assert [r["fact_id"] for r in cli_p2_self["rows"]] == ["fact-2", "fact-3"]
+
+
+def _write_hk_runtime_config(path: Path) -> Path:
+    path.write_text(
+        json.dumps(
+            {
+                "_generated": {
+                    "schema_version": "runtime_config.generated.v1",
+                    "source_format": "yaml",
+                    "market": "hk",
+                },
+                "portfolio": {
+                    "account": "lx",
+                    "accounts": {"lx": {"type": "futu"}},
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    return path
+
+
+def test_hk_config_path_without_config_key_works_across_cli_and_capture(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    from argparse import Namespace
+    from types import SimpleNamespace
+    from src.application.agent_tool_config import load_runtime_config
+    from src.application.agent_tools.materialization_impl import capture_option_performance_evidence
+    from src.application.agent_tools.runtime_helpers import normalize_broker, resolve_public_data_config_path
+
+    hk_std = _write_hk_runtime_config(tmp_path / "config.hk.json")
+    hk_custom = _write_hk_runtime_config(tmp_path / "custom_runtime.json")
+
+    class _EvRepo:
+        def read_all(self):
+            return SimpleNamespace(valuation_marks=[])
+
+        def import_envelope(self, env, *, apply, migrated_at_ms):
+            return _ImportResult(apply)
+
+    class _Coll:
+        envelope = {"schema_version": "option_performance_evidence.v1", "valuation_marks": [], "fx_rates": []}
+
+        def to_dict(self):
+            return {"counts": {}}
+
+    class _Ledger:
+        def list_trade_events(self):
+            return []
+
+        def list_position_lots(self):
+            return []
+
+        def list_assigned_stock_events(self):
+            return []
+
+    # 1. capture_option_performance_evidence infers hk for standard and custom filenames.
+    for cfg_file in (hk_std, hk_custom):
+        data, _, _ = capture_option_performance_evidence(
+            {"config_path": str(cfg_file)},
+            apply=False,
+            load_runtime_config=load_runtime_config,
+            resolve_public_data_config_path=resolve_public_data_config_path,
+            normalize_broker=normalize_broker,
+            resolve_option_positions_repo=lambda **kw: (tmp_path / "portfolio.runtime.json", _Ledger()),
+            open_performance_evidence_repository=lambda _repo: _EvRepo(),
+            repo_base=lambda: tmp_path,
+            mask_path=str,
+            evidence_collector=lambda **kw: _Coll(),
+        )
+        assert data["scope"]["config_key"] == "hk"
+
+    # Explicit mismatch still fails closed.
+    with pytest.raises(AgentToolError) as mismatch:
+        capture_option_performance_evidence(
+            {"config_key": "us", "config_path": str(hk_std)},
+            apply=False,
+            load_runtime_config=load_runtime_config,
+            resolve_public_data_config_path=resolve_public_data_config_path,
+            normalize_broker=normalize_broker,
+            resolve_option_positions_repo=lambda **kw: (tmp_path / "portfolio.runtime.json", _Ledger()),
+            open_performance_evidence_repository=lambda _repo: _EvRepo(),
+            repo_base=lambda: tmp_path,
+            mask_path=str,
+            evidence_collector=lambda **kw: _Coll(),
+        )
+    assert mismatch.value.code == "CONFIG_ERROR"
+
+    # 2. CLI blank --config-path falls back to "us"; empty config_key + hk config_path resolves None.
+    for blank in ("", "   "):
+        ns = _args("option-performance", "report", "--config-path", blank)
+        assert option_performance._effective_config_key(ns) == "us"
+    ns_empty_key = Namespace(config_key="", config_path=str(hk_std))
+    assert option_performance._effective_config_key(ns_empty_key) is None
+
+    # 3. CLI report (direct and paged) does not inject "us" when only HK --config-path is passed.
+    seen_report: list[dict[str, object]] = []
+    monkeypatch.setattr(option_performance, "load_runtime_config", load_runtime_config)
+    monkeypatch.setattr(
+        option_performance,
+        "resolve_public_data_config_path",
+        resolve_public_data_config_path,
+    )
+    monkeypatch.setattr(
+        option_performance,
+        "open_performance_query_ledger_from_data_config",
+        lambda **_kwargs: (tmp_path / "portfolio.runtime.json", _Ledger()),
+    )
+    monkeypatch.setattr(
+        option_performance,
+        "open_position_ledger_from_data_config",
+        lambda **_kwargs: (tmp_path / "portfolio.runtime.json", _Ledger()),
+    )
+    monkeypatch.setattr(option_performance, "open_performance_evidence_repository", lambda _r: _EvRepo())
+    monkeypatch.setattr(option_performance, "repo_base", lambda: tmp_path)
+    monkeypatch.setattr(option_performance, "mask_path", str)
+
+    def _build_report(_repo, **kwargs):
+        seen_report.append(kwargs)
+        rep = _canonical_report(include_rows=kwargs.get("include_rows", False))
+        rep["scope"]["config_key"] = kwargs["config_key"]
+        return rep
+
+    monkeypatch.setattr(option_performance, "build_option_period_performance", _build_report)
+    direct = option_performance.handle_option_performance_command(
+        _args("option-performance", "report", "--config-path", str(hk_std))
+    )
+    assert direct["scope"]["config_key"] == "hk"
+    assert seen_report[-1]["config_key"] == "hk"
+
+    paged = option_performance.handle_option_performance_command(
+        _args("option-performance", "report", "--config-path", str(hk_std), "--view", "rows", "--limit", "1")
+    )
+    assert paged["scope"]["config_key"] == "hk"
+    assert seen_report[-1]["config_key"] == "hk"
+
+    # Explicit wrong --config-key us + HK --config-path fails closed.
+    with pytest.raises(AgentToolError) as cli_mismatch:
+        option_performance.handle_option_performance_command(
+            _args("option-performance", "report", "--config-key", "us", "--config-path", str(hk_std))
+        )
+    assert cli_mismatch.value.code == "READ_ERROR"
+
+    # 4. evidence import & cash-conversion backfill/correct resolve HK scope.
+    facts = tmp_path / "facts.json"
+    facts.write_text(json.dumps({"schema_version": "option_performance_evidence.v1", "valuation_marks": [], "fx_rates": []}))
+    imp = option_performance.handle_option_performance_command(
+        _args("option-performance", "evidence", "import", "--config-path", str(hk_custom), "--file", str(facts))
+    )
+    assert imp["scope"]["config_key"] == "hk"
+
+    class _MigResult:
+        def to_dict(self):
+            return {"applied": False, "batch_id": None, "preview_conversion_count": 0, "migrated_conversion_count": 0, "unresolved": [], "changes": []}
+
+    monkeypatch.setattr(option_performance, "backfill_cash_conversions", lambda *_a, **_kw: _MigResult())
+    monkeypatch.setattr(option_performance, "correct_superseded_cash_conversions", lambda *_a, **_kw: _MigResult())
+    bf = option_performance.handle_option_performance_command(
+        _args("option-performance", "cash-conversion", "backfill", "--config-path", str(hk_custom))
+    )
+    assert bf["scope"]["config_key"] == "hk"
+    corr = option_performance.handle_option_performance_command(
+        _args("option-performance", "cash-conversion", "correct", "--config-path", str(hk_std))
+    )
+    assert corr["scope"]["config_key"] == "hk"
+
+    # 5. evidence capture via CLI passes config_key=None for HK --config-path.
+    cap_seen: dict[str, object] = {}
+    monkeypatch.setattr(
+        option_performance,
+        "capture_option_performance_evidence",
+        lambda payload, **_kw: (cap_seen.update(payload) or {"scope": {"config_key": "hk"}}, [], {}),
+    )
+    option_performance.handle_option_performance_command(
+        _args("option-performance", "evidence", "capture", "--config-path", str(hk_std))
+    )
+    assert cap_seen["config_key"] is None
+    assert cap_seen["config_path"] == str(hk_std)
+
+    # 6. serve passes config_key=None when only HK --config-path is provided.
+    from src.application.performance import query_http
+
+    serve_seen: dict[str, object] = {}
+
+    class _Srv:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_a):
+            return None
+
+        def serve_forever(self):
+            raise KeyboardInterrupt
+
+    monkeypatch.setattr(query_http, "create_performance_query_server", lambda **kw: serve_seen.update(kw) or _Srv())
+    option_performance.handle_option_performance_command(
+        _args("option-performance", "serve", "--config-path", str(hk_std), "--port", "0")
+    )
+    assert serve_seen["config_key"] is None
+    assert serve_seen["config_path"] == str(hk_std)

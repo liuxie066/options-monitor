@@ -18,6 +18,7 @@ from domain.domain.wheel import (
     build_wheel_event,
     effective_wheel_events,
 )
+import domain.domain.wheel.projection as owner
 
 
 def _event(event_id="event", *, account="lx", branch="branch", at=2000,
@@ -444,8 +445,6 @@ def test_trade_proof_and_valid_void_are_selected_at_inclusive_as_of_boundary(ins
 
 
 def test_normalization_memo_reuses_success_and_failure_but_recomputes_time_and_group_diagnostics(monkeypatch):
-    import domain.domain.wheel.projection as owner
-
     normalize = owner.normalize_persisted_wheel_event
     calls = []
 
@@ -522,3 +521,252 @@ def test_exceptions_escape_in_input_stage_order_before_status_updates(case, erro
 def test_no_cutoff_does_not_parse_unrelated_trade_times():
     good = _event()
     assert effective_wheel_events([good], trade_events=[None, {"event_time_ms": "bad"}]) == ([good], {})
+
+
+def _intent_event(direction, kind, *, intent_id="intent-1", at=1000, event_id=None,
+                  source_trade_event_id=None, payload=None):
+    return {
+        "event_id": event_id or f"{direction}-{kind}-{intent_id}-{at}",
+        "event_type": f"wheel_{direction}_intent_{kind}",
+        "intent_id": intent_id,
+        "occurred_at_ms": at,
+        "source_trade_event_id": source_trade_event_id,
+        "payload": {} if payload is None else payload,
+    }
+
+
+@pytest.mark.parametrize("direction", ["call", "put"])
+@pytest.mark.parametrize("case,as_of,expected_active,expected_reasons,expected_statuses", [
+    ("active_at_expiry_boundary", 2000, ["i1"], [], ["active"]),
+    ("expired_after_expiry", 2001, [], [], ["expired"]),
+    ("consumed_at_creation_and_expiry_boundaries", 2500, [], [], ["consumed"]),
+    ("cancelled_outranks_consumed_and_expired", 2500, [], [], ["cancelled"]),
+    ("cancel_at_creation_allowed", 1500, [], [], ["cancelled"]),
+    ("consume_at_cancel_instant_rejected", 1500, [], ["intent_consumption_conflict"], ["conflict"]),
+    ("unknown_trade_source_rejected", 1500, [], ["intent_consumption_conflict"], ["conflict"]),
+    ("over_consumed_rejected", 1500, [], ["intent_consumption_conflict"], ["conflict"]),
+    ("duplicate_create_outranks_all", 1500, [], ["intent_creation_conflict"], ["conflict"]),
+    ("invalid_contract_outranks_cancel_conflict", 1500, [], ["intent_contract_invalid"], ["conflict"]),
+    ("duplicate_cancel_outranks_causality", 1500, [], ["intent_cancellation_conflict"], ["conflict"]),
+    ("cancel_before_create_rejected", 1500, [], ["intent_causality_conflict"], ["conflict"]),
+])
+def test_intent_state_table_driven_boundaries_and_conflict_priorities(
+    direction, case, as_of, expected_active, expected_reasons, expected_statuses,
+):
+    known = {"t1", "t2"}
+    created = _intent_event(direction, "created", intent_id="i1", at=1000,
+                            payload={"contracts": 2, "expires_at_ms": 2000})
+    events = [created]
+    if case == "consumed_at_creation_and_expiry_boundaries":
+        events.extend([
+            _intent_event(direction, "consumed", intent_id="i1", at=1000,
+                          source_trade_event_id="t1", payload={"granted_contracts": 1}),
+            _intent_event(direction, "consumed", intent_id="i1", at=2000,
+                          source_trade_event_id="t2", payload={"quantity": 1}),
+        ])
+    elif case == "cancelled_outranks_consumed_and_expired":
+        events.extend([
+            _intent_event(direction, "consumed", intent_id="i1", at=1200,
+                          source_trade_event_id="t1", payload={"contracts": 2}),
+            _intent_event(direction, "cancelled", intent_id="i1", at=1500),
+        ])
+    elif case == "cancel_at_creation_allowed":
+        events.append(_intent_event(direction, "cancelled", intent_id="i1", at=1000))
+    elif case == "consume_at_cancel_instant_rejected":
+        events.extend([
+            _intent_event(direction, "cancelled", intent_id="i1", at=1500),
+            _intent_event(direction, "consumed", intent_id="i1", at=1500,
+                          source_trade_event_id="t1", payload={"contracts": 1}),
+        ])
+    elif case == "unknown_trade_source_rejected":
+        events.append(_intent_event(direction, "consumed", intent_id="i1", at=1200,
+                                    source_trade_event_id="unknown", payload={"contracts": 1}))
+    elif case == "over_consumed_rejected":
+        events.extend([
+            _intent_event(direction, "consumed", intent_id="i1", at=1100,
+                          source_trade_event_id="t1", payload={"contracts": 2}),
+            _intent_event(direction, "consumed", intent_id="i1", at=1200,
+                          source_trade_event_id="t2", payload={"contracts": 1}),
+        ])
+    elif case == "duplicate_create_outranks_all":
+        events.extend([
+            _intent_event(direction, "created", intent_id="i1", at=1001,
+                          payload={"contracts": 0, "expires_at_ms": 500}),
+            _intent_event(direction, "cancelled", intent_id="i1", at=900),
+        ])
+    elif case == "invalid_contract_outranks_cancel_conflict":
+        events = [
+            _intent_event(direction, "created", intent_id="i1", at=1000,
+                          payload={"contracts": 1, "expires_at_ms": 1000}),
+            _intent_event(direction, "cancelled", intent_id="i1", at=1100),
+            _intent_event(direction, "cancelled", intent_id="i1", at=1200),
+        ]
+    elif case == "duplicate_cancel_outranks_causality":
+        events.extend([
+            _intent_event(direction, "cancelled", intent_id="i1", at=900),
+            _intent_event(direction, "cancelled", intent_id="i1", at=1100),
+        ])
+    elif case == "cancel_before_create_rejected":
+        events.append(_intent_event(direction, "cancelled", intent_id="i1", at=999))
+
+    active, reasons, summaries = owner._intent_state(
+        events, as_of_ms=as_of, known_trade_event_ids=known, direction=direction,
+    )
+    assert active == expected_active
+    assert reasons == expected_reasons
+    assert [row["status"] for row in summaries] == expected_statuses
+
+
+def test_intent_state_direction_validation_missing_ids_and_exception_boundaries():
+    with pytest.raises(ValueError, match="Wheel intent direction must be call or put"):
+        owner._intent_state([], as_of_ms=1000, known_trade_event_ids=set(), direction="strangle")
+
+    # Missing intent_id reasons precede sorted per-intent conflict reasons.
+    events = [
+        _intent_event("call", "created", intent_id="", at=1000, payload={"contracts": 1, "expires_at_ms": 2000}),
+        _intent_event("call", "created", intent_id="b", at=1000, payload={"contracts": 1, "expires_at_ms": 2000}),
+        _intent_event("call", "consumed", intent_id="a", at=1100, source_trade_event_id="t1", payload={"contracts": 1}),
+    ]
+    active, reasons, summaries = owner._intent_state(
+        events, as_of_ms=1500, known_trade_event_ids={"t1"}, direction="call",
+    )
+    assert active == ["b"]
+    assert reasons == ["intent_id_missing", "intent_creation_conflict"]
+    assert [row["intent_id"] for row in summaries] == ["a", "b"]
+
+    # Over-consumption check stays after loop so malformed later consumption still raises.
+    bad_tail = [
+        _intent_event("call", "created", intent_id="i1", at=1000, payload={"contracts": 1, "expires_at_ms": 2000}),
+        _intent_event("call", "consumed", intent_id="i1", at=1100, source_trade_event_id="t1", payload={"contracts": 2}),
+        {"event_id": "bad", "event_type": "wheel_call_intent_consumed", "intent_id": "i1",
+         "source_trade_event_id": "t1", "payload": {"contracts": 1}},
+    ]
+    with pytest.raises(KeyError, match="occurred_at_ms"):
+        owner._intent_state(bad_tail, as_of_ms=1500, known_trade_event_ids={"t1"}, direction="call")
+
+    # Invalid contracts short-circuits before reading creation occurred_at_ms.
+    short_circuit = [
+        {"event_id": "c1", "event_type": "wheel_call_intent_created", "intent_id": "i1",
+         "payload": {"contracts": 0, "expires_at_ms": 2000}},
+    ]
+    assert owner._intent_state(short_circuit, as_of_ms=1500, known_trade_event_ids=set(), direction="call") == (
+        [], ["intent_contract_invalid"], [{"intent_id": "i1", "status": "conflict"}],
+    )
+
+
+def test_lot_strategy_metadata_replay_edge_cases_and_partial_proof_failure(monkeypatch):
+    _, _, trades = _proof_history(member_count=2)
+    # Pre-batch snapshot fallback on open, then ordinary adjust trimming unknown keys.
+    open_snap = deepcopy(trades[0])
+    open_snap["event_id"] = "open-snap"
+    open_snap["lot_id"] = "lot-snap"
+    open_snap["raw_payload"] = {"fields": {"strategy": "covered_call", "yield_enhancement_mode": "legacy_ignored"}}
+    adj_plain = {
+        "event_id": "adj-plain", "event_type": "adjust", "event_time_ms": 1500,
+        "target_lot_id": "lot-snap",
+        "raw_payload": {"patch": {"leg_role": "wheel_call", "ignored_extra": 123}},
+    }
+    meta = owner.lot_strategy_metadata_from_trade_events([open_snap, adj_plain])
+    assert meta == {"lot-snap": {"strategy": "covered_call", "leg_role": "wheel_call"}}
+
+    # Duplicate differing open event raises duplicate_lot_id.
+    conflicting_open = {**deepcopy(trades[0]), "price": 99}
+    with pytest.raises(ValueError, match="duplicate_lot_id"):
+        owner.lot_strategy_metadata_from_trade_events([*trades, conflicting_open])
+
+    # Source identity conflict on a non-open event skips attribution_decision proofs.
+    accepted: set[str] = set()
+    conflicting_proof = {**deepcopy(trades[-1]), "price": 99}
+    meta_conflict = owner.lot_strategy_metadata_from_trade_events(
+        [*trades, conflicting_proof], accepted_proof_event_ids=accepted,
+    )
+    assert meta_conflict == {}
+    assert accepted == set()
+
+    # Partial failure during proof application preserves earlier target mutation without accepting proofs.
+    real_apply = owner.apply_strategy_metadata_patch
+    calls = []
+
+    def fail_second(current, patch, **kwargs):
+        calls.append(len(calls))
+        if len(calls) == 2:
+            raise ValueError("mid-proof failure")
+        return real_apply(current, patch, **kwargs)
+
+    monkeypatch.setattr(owner, "apply_strategy_metadata_patch", fail_second)
+    accepted_partial: set[str] = set()
+    partial = owner.lot_strategy_metadata_from_trade_events(trades, accepted_proof_event_ids=accepted_partial)
+    assert len(partial) == 1
+    assert accepted_partial == set()
+
+
+def test_project_wheel_linkage_candidates_call_put_mixed_and_unresolved_modes():
+    branches = [
+        {"direction": "call", "stock_lot_id": "stock-1", "wheel_branch_id": "branch-call-1",
+         "account": "lx", "symbol": "NVDA", "lifecycle_status": "active", "integrity_status": "trusted",
+         "shares_remaining": 200, "active_option_committed_shares": 0, "batch_generation_hash": "g-call-1"},
+        {"direction": "call", "stock_lot_id": "stock-small", "wheel_branch_id": "branch-call-small",
+         "account": "lx", "symbol": "NVDA", "lifecycle_status": "active", "integrity_status": "trusted",
+         "shares_remaining": 100, "active_option_committed_shares": 0, "batch_generation_hash": "g-call-small"},
+        {"direction": "put", "wheel_branch_id": "branch-put-1", "account": "lx", "symbol": "NVDA",
+         "lifecycle_status": "active", "integrity_status": "trusted", "remaining_contracts": 2,
+         "active_option_committed_contracts": 0, "multiplier": 100, "currency": "usd",
+         "batch_generation_hash": "g-put-1"},
+        {"direction": "put", "wheel_branch_id": "branch-put-rejected", "account": "lx", "symbol": "NVDA",
+         "lifecycle_status": "active", "integrity_status": "trusted", "remaining_contracts": 2,
+         "active_option_committed_contracts": 0, "multiplier": 100, "currency": "usd",
+         "batch_generation_hash": "g-put-rej"},
+        {"direction": "put", "wheel_branch_id": "branch-put-bad-mult", "account": "lx", "symbol": "NVDA",
+         "lifecycle_status": "active", "integrity_status": "trusted", "remaining_contracts": 2,
+         "active_option_committed_contracts": 0, "multiplier": 50, "currency": "usd",
+         "batch_generation_hash": "g-put-mult"},
+        {"direction": "put", "wheel_branch_id": "branch-put-untrusted", "account": "lx", "symbol": "NVDA",
+         "lifecycle_status": "active", "integrity_status": "untrusted", "remaining_contracts": 2,
+         "active_option_committed_contracts": 0, "multiplier": 100, "currency": "usd",
+         "batch_generation_hash": "g-put-ut"},
+    ]
+    lots = [
+        {"record_id": "call-lot-1", "fields": {
+            "lot_id": "call-lot-1", "open_event_id": "open-call-1", "position_side": "short",
+            "status": "open", "contracts_open": 2, "multiplier": 100,
+            "contract_key": {"account": "lx", "underlying_symbol": "NVDA", "option_type": "call",
+                             "strike": "120", "expiration_ymd": "2026-08-21"},
+        }},
+        {"record_id": "put-lot-1", "fields": {
+            "lot_id": "put-lot-1", "open_event_id": "open-put-1", "position_side": "short",
+            "status": "open", "contracts_open": 1, "multiplier": 100,
+            "contract_key": {"account": "lx", "underlying_symbol": "NVDA", "option_type": "put",
+                             "strike": "95.5", "expiration_ymd": "2026-08-21"},
+        }},
+        {"record_id": "owned-put", "fields": {
+            "lot_id": "owned-put", "open_event_id": "open-owned", "position_side": "short",
+            "status": "open", "contracts_open": 1, "multiplier": 100,
+            "strategy": "wheel", "leg_role": "wheel_put", "source_wheel_branch_id": "other-branch",
+            "contract_key": {"account": "lx", "underlying_symbol": "NVDA", "option_type": "put",
+                             "strike": "90", "expiration_ymd": "2026-08-21"},
+        }},
+    ]
+    rejected = [
+        build_wheel_event(
+            event_id="rej-put", account="lx", wheel_branch_id="branch-put-rejected", lot_id=None,
+            event_type="wheel_put_linkage_rejected", occurred_at_ms=2000, recorded_at_ms=2000,
+            payload={"put_open_event_id": "open-put-1"},
+        ),
+    ]
+    unresolved_only: set[str] = set()
+    assert owner.project_wheel_linkage_candidates(
+        branches, lots, rejected, _unresolved_branch_ids=unresolved_only, _include_candidates=False,
+    ) == []
+    assert unresolved_only == {"branch-call-1", "branch-call-small", "branch-put-1"}
+
+    unresolved_full: set[str] = set()
+    candidates = owner.project_wheel_linkage_candidates(
+        branches, lots, rejected, _unresolved_branch_ids=unresolved_full, _include_candidates=True,
+    )
+    assert unresolved_full == {"branch-call-1", "branch-call-small", "branch-put-1"}
+    assert [(row["direction"], row["wheel_branch_id"], row["option_record_id"]) for row in candidates] == [
+        ("call", "branch-call-1", "call-lot-1"),
+        ("put", "branch-put-1", "put-lot-1"),
+    ]
+    assert candidates[1]["cash_reservation_amount"] == 9550.0
+    assert candidates[1]["cash_reservation_currency"] == "USD"

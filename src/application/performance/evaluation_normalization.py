@@ -4,6 +4,7 @@ from copy import deepcopy
 
 from domain.domain.ledger.projection import _validated_events, _append_target_event_graph_diagnostics
 from domain.domain.ledger.fees import FeeBasis, fee_fact_for_event
+from domain.domain.performance.evaluation import has_evidence_refs
 from src.application.ledger.api import stored_trade_event_to_ledger_event
 
 
@@ -22,7 +23,7 @@ def normalize_terminal_aliases(snapshot, evidence, *, end_ms, include_end=False)
     aliases, assignments, pairs, conflicts = defaultdict(int), defaultdict(int), {}, set()
     rejected = 0
     for proof in evidence.get("settlement_confirmations", []):
-        if proof.get("kind") != "terminal_alias" or not proof.get("evidence_refs"):
+        if proof.get("kind") != "terminal_alias" or not has_evidence_refs(proof):
             continue
         zero_id, assigned_id = proof.get("zero_close_event_id"), proof.get("assignment_event_id")
         if not isinstance(zero_id, str) or not isinstance(assigned_id, str):

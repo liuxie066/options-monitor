@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+from contextvars import ContextVar
 from datetime import date, datetime, timezone
 from decimal import Decimal
 from numbers import Integral, Real
@@ -61,6 +62,13 @@ _LEGACY_CANDIDATE_STATUS_PATTERNS = (
 _CURRENT_CANDIDATE_MANIFEST_FILE = "candidate_snapshot_manifest.v4.json"
 
 
+# Keyed by file and contract strictness. The serialized manifest inputs are
+# isolated from mutable results returned to snapshot readers.
+_VALIDATED_OPENING_FILES: ContextVar[
+    dict[tuple[Path, bool], tuple[bytes, bytes | None]] | None
+] = ContextVar("validated_opening_files", default=None)
+
+
 class CandidateSnapshotContractError(ValueError):
     """Raised when shared candidate-snapshot evidence is not canonical."""
 
@@ -92,6 +100,13 @@ def assert_current_candidate_artifact_boundary(
                 continue
             if path.is_symlink() or not path.is_file():
                 raise CandidateSnapshotContractError("artifact_version_mismatch")
+            observed = _VALIDATED_OPENING_FILES.get()
+            if owner == "opening" and observed:
+                checked = observed.get((path, True))
+                if checked is not None:
+                    with path.open("rb") as stream:
+                        if hashlib.file_digest(stream, "sha256").digest() == checked[0]:
+                            continue
             try:
                 payload = json.loads(path.read_text(encoding="utf-8"))
             except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:

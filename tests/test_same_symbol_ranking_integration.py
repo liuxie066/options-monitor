@@ -117,6 +117,17 @@ def test_full_group_seal_summary_offline_and_brief_agree(tmp_path, mode, missing
     target_id = records[0][0]["contract_symbol"]
     target = next(item for item in ranked if item["facts"]["contract_symbol"] == target_id)
     tier = target["ranking"]["net_delivery_tier"]
+    assert tier == {
+        "mode": mode, "min_step_pct": .02,
+        "baseline_net_price": 100.0 if mode == "put" else 110.0,
+        "threshold_net_price": 98.0 if mode == "put" else 112.2,
+        "currency": "USD", "applied": not missing,
+        "reason": "candidate_net_price_missing" if missing else "new_tier", "reason_detail": None,
+        "candidate_net_price": 98.0 if mode == "put" else 112.2,
+        "qualifies": True, "priority": not missing,
+        "price_basis": "current_limit_estimate_opening_fees_only",
+        "message": "本组候选净价不完整，沿用原排序" if missing else "新档位优先",
+    }
     assert tier["qualifies"] is True
     assert tier["priority"] is (not missing)
     assert ranked[0]["facts"]["contract_symbol"] == records[1 if missing else 0][0]["contract_symbol"]
@@ -188,3 +199,88 @@ def test_underwriting_freezes_price_context_in_decision_and_final_rows(mode, sta
     assert frozen["status"] == ("unavailable" if state == "old_cache" else state)
     assert frozen["decision_state_fingerprint"] == "frozen-ledger"
     assert context["option_ctx"]["decision_state_fingerprint"] == "frozen-ledger"
+
+
+@pytest.mark.parametrize("mode", ["put", "call"])
+@pytest.mark.parametrize("state,reason,message,qualifications,applied,has_threshold", [
+    pytest.param("new-tier", "new_tier", None, [True, True, False], True, True, id="new-tier"),
+    pytest.param("candidate-missing", "candidate_net_price_missing", "本组候选净价不完整，沿用原排序",
+                 [True, True, None], False, True, id="candidate-missing"),
+    pytest.param("no-tier", "no_new_tier", "没有合格新档位，沿用原排序",
+                 [False, False, False], False, True, id="no-tier"),
+    pytest.param("empty", "no_positions", "无对应普通开放仓位，沿用原排序",
+                 [None, None, None], False, False, id="empty"),
+    pytest.param("unavailable", "positions_unavailable", "无法判断档位：持仓成本证据不足，沿用原排序",
+                 [None, None, None], False, False, id="unavailable"),
+    pytest.param("position-missing", "position_net_price_missing", "无法判断档位：持仓净价不完整，沿用原排序",
+                 [None, None, None], False, False, id="position-missing"),
+    pytest.param("not-applicable", "not_applicable", "未提供账户持仓上下文，沿用原排序",
+                 [None, None, None], False, False, id="not-applicable"),
+    pytest.param("old-context", "positions_unavailable", "无法判断档位：持仓成本证据不足，沿用原排序",
+                 [None, None, None], False, False, id="old-context"),
+])
+def test_net_delivery_public_consumers_preserve_full_tiers(mode, state, reason, message, qualifications,
+                                                         applied, has_threshold):
+    from domain.domain.strategy_core import explain_rank, rank_candidates
+
+    rows = _rows(mode)
+    context = rows[0]["same_symbol_ranking_context"]
+    field = "breakeven" if mode == "put" else "net_sale_price"
+    detail = None
+    if state == "candidate-missing":
+        rows[2].pop(field)
+    elif state == "no-tier":
+        for row in rows:
+            row[field] = 100 if mode == "put" else 110
+    elif state == "empty":
+        context["prices"] = []
+    elif state == "unavailable":
+        detail = "actual_opening_fee_unavailable"
+        context.update(status="unavailable", reason=detail)
+    elif state == "position-missing":
+        context["prices"].append({"net_price": None})
+    elif state == "not-applicable":
+        detail = "no_account"
+        context.update(status="not_applicable", reason=detail)
+    elif state == "old-context":
+        for row in rows:
+            row.pop("same_symbol_ranking_context")
+    # Candidate absence cannot replace a position/context diagnostic when there
+    # is no usable threshold. Test this through the consuming public facades too.
+    if not has_threshold:
+        rows[2].pop(field)
+    before = deepcopy(rows)
+    ranked = rank_candidates(rows, mode=mode)
+    order = ["A", "B", "C"] if applied else ["C", "A", "B"]
+    assert [row["contract_symbol"] for row in ranked] == order
+    assert ranked == [before["ABC".index(key)] for key in order]
+    explanations = explain_ranked_candidates(rows, mode=mode)
+    for index, key in enumerate("ABC"):
+        priority = applied and qualifications[index]
+        price = (100.0 if mode == "put" else 110.0) if state == "no-tier" else (
+            [98.0, 97.0, 99.0] if mode == "put" else [112.2, 114.4, 112.0]
+        )[index]
+        if index == 2 and (state == "candidate-missing" or not has_threshold):
+            price = None
+        expected = {
+            "mode": mode, "min_step_pct": .02,
+            "baseline_net_price": (100.0 if mode == "put" else 110.0) if has_threshold else None,
+            "threshold_net_price": (98.0 if mode == "put" else 112.2) if has_threshold else None,
+            "currency": None if state == "old-context" else "USD",
+            "applied": applied, "reason": reason, "reason_detail": detail,
+            "candidate_net_price": price, "qualifies": qualifications[index], "priority": priority,
+            "price_basis": "current_limit_estimate_opening_fees_only",
+            "message": message or ("新档位优先" if priority else "未达到新档位，排在优先组之后"),
+        }
+        assert explanations[key]["net_delivery_tier"] == expected
+        assert explanations[key]["rank_reason"].startswith(expected["message"] + "；")
+        diagnostic = explain_rank(rows[index], mode=mode)["net_delivery_tier"]
+        assert diagnostic == {
+            **expected, "applied": None, "reason": "group_not_provided", "priority": None,
+            "message": "未提供完整候选组，无法判断是否采用优先规则",
+        }
+    # Selecting one explanation must still evaluate the complete group.
+    assert explain_ranked_candidates(rows, mode=mode, only_contract="A") == {"A": explanations["A"]}
+    summarize = summarize_sell_put if mode == "put" else summarize_sell_call
+    assert summarize(pd.DataFrame(rows), "NVDA")["ranking"] == explanations[order[0]]
+    assert rows == before

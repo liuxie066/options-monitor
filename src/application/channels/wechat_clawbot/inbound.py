@@ -5,6 +5,7 @@ import hashlib
 import logging
 import os
 import shlex
+import sqlite3
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -15,7 +16,12 @@ from typing import Any, Callable, cast
 from domain.domain.multi_tick import WECHAT_CLAWBOT_NOTIFICATION_PROVIDER
 from src.application.agent_tool_config import load_runtime_config
 from src.application.agent_tool_contracts import AgentToolError, build_error_payload, build_response, mask_path
-from src.application.bot.control.audit import InboundAuditStore
+from src.application.analysis_routing import (
+    ANALYSIS_REPLY_ROUTE,
+    DETERMINISTIC_REPLY_ROUTE,
+    classify_sensitive_routing,
+)
+from src.application.bot.control.audit import InboundAuditStore, default_audit_db_path
 from src.application.bot.control.contracts import BotInboundRequest
 from src.application.bot.control.policy import (check_sender_allowed, check_reply_authorization,
                                               ReplyAuthorizationError, reply_authorization_predicate, require_inbound_channel)
@@ -31,6 +37,8 @@ from src.application.channels.wechat_clawbot.adapter import build_wechat_clawbot
 from src.application.channels.wechat_clawbot.binding import (
     refresh_wechat_clawbot_binding_from_inbound_message,
     refresh_wechat_clawbot_binding_from_reply,
+    snapshot_wechat_clawbot_binding_generation_for_message,
+    snapshot_wechat_clawbot_binding_target,
 )
 from src.application.channels.wechat_clawbot.ilink_client import DEFAULT_ILINK_BASE_URL, WechatClawbotClient
 from src.application.channels.wechat_clawbot.message import (
@@ -45,13 +53,24 @@ from src.application.channels.wechat_clawbot.message import (
     response_code,
     response_message_id,
     response_success,
+    wechat_message_provenance,
 )
 from src.application.channels.wechat_clawbot._state import _load_store_json, _state_store
 from src.application.channels.wechat_clawbot.state import DEFAULT_WECHAT_CLAWBOT_LABEL
 from src.application.channels.wechat_clawbot.state_store import WechatClawbotStateStore
 from src.application.conversation_scope import wechat_window_conversation_id
-from src.application.bot.host_store import BotHostStore
+from src.application.bot.host_schema import (
+    effective_reply_payload_expiry,
+    verify_reply_payload_integrity,
+)
+from src.application.bot.host_store import (
+    BotHostStore,
+    ReplyPayloadConflictError,
+    purge_existing_expired_replies,
+)
+from src.application.inbound_audit_paths import resolve_audit_db_path
 from src.infrastructure.io_utils import utc_now
+from src.infrastructure.private_storage import private_path
 from src.application.payload_helpers import as_dict as _dict
 from src.application.payload_helpers import first_text as _first_text
 from src.application.channels.reply_decision import public_inbound_summary as _public_inbound_summary
@@ -233,6 +252,7 @@ def handle_wechat_clawbot_message(
     bot_config_path: str | None = None,
     bot_reply_options: dict[str, Any] | None = None,
     received_monotonic: float | None = None,
+    binding_snapshot: tuple[bool, tuple[str, dict[str, Any]] | None] | None = None,
 ) -> dict[str, Any]:
     try:
         require_inbound_channel("wechat_clawbot", bot_config_path)
@@ -248,17 +268,22 @@ def handle_wechat_clawbot_message(
         )
 
     try:
+        adapter_kwargs: dict[str, Any] = {
+            "base": base,
+            "label": label,
+            "state_dir": state_dir,
+            "config_key": config_key,
+            "config_path": config_path,
+            "audit_db": audit_db,
+            "bot_config_path": bot_config_path,
+            "received_monotonic": received_monotonic,
+            "bot_reply_options": bot_reply_options,
+        }
+        if binding_snapshot is not None:
+            adapter_kwargs["binding_snapshot"] = binding_snapshot
         request = wechat_clawbot_message_to_bot_request(
             payload,
-            base=base,
-            label=label,
-            state_dir=state_dir,
-            config_key=config_key,
-            config_path=config_path,
-            audit_db=audit_db,
-            bot_config_path=bot_config_path,
-            received_monotonic=received_monotonic,
-            bot_reply_options=bot_reply_options,
+            **adapter_kwargs,
         )
     except AgentToolError as exc:
         return build_response(
@@ -303,20 +328,55 @@ def wechat_clawbot_message_to_bot_request(
     bot_config_path: str | None = None,
     bot_reply_options: dict[str, Any] | None = None,
     received_monotonic: float | None = None,
+    binding_snapshot: tuple[bool, tuple[str, dict[str, Any]] | None] | None = None,
 ) -> BotInboundRequest:
     received_monotonic = time.monotonic() if received_monotonic is None else received_monotonic
     sender_id = message_user_id(payload)
     if not sender_id:
         raise AgentToolError(code="INPUT_ERROR", message="failed to extract WeChat ClawBot sender id")
-    text = message_text(payload)
-    if not text:
-        raise AgentToolError(code="INPUT_ERROR", message="failed to extract WeChat ClawBot text message")
     chat_key = message_chat_key(payload)
     context_token = message_context_token(payload)
     group_id = message_group_id(payload) or None
     base_path = (base or Path.cwd()).expanduser()
     resolved_label = str(label or DEFAULT_WECHAT_CLAWBOT_LABEL)
     store = _state_store(base=base_path, label=resolved_label, state_dir=state_dir)
+    has_binding_snapshot = binding_snapshot is not None and binding_snapshot[0]
+    if has_binding_snapshot:
+        matched_pair = binding_snapshot[1]
+    else:
+        matched_pair = _matching_binding_for_request(
+            store,
+            sender_id=sender_id,
+            group_id=group_id,
+            chat_key=chat_key,
+        )
+    matched_binding = (
+        matched_pair[1]
+        if (
+            matched_pair is not None
+            and not group_id
+            and not str(matched_pair[1].get("group_id") or "").strip()
+        )
+        else None
+    )
+    matched_binding_generation = (
+        store.binding_generation_for_match(matched_pair[0], matched_pair[1])
+        if matched_pair is not None
+        else None
+    )
+    provenance = wechat_message_provenance(
+        payload,
+        matched_binding=matched_binding,
+        require_binding=True,
+    )
+    text = provenance.normalized_text
+    if not text:
+        raise AgentToolError(code="INPUT_ERROR", message="failed to extract WeChat ClawBot text message")
+    payload_sensitivity = classify_sensitive_routing(
+        text=text,
+        native_text=provenance.native_text,
+        raw_payload=payload,
+    )
     reply_context = {
         **(bot_reply_options or {}),
         "provider": WECHAT_CLAWBOT_NOTIFICATION_PROVIDER,
@@ -327,6 +387,9 @@ def wechat_clawbot_message_to_bot_request(
         "to_user_id": sender_id,
         "context_token": context_token,
         "group_id": group_id,
+        "chat_key": chat_key,
+        "binding_generation": matched_binding_generation,
+        "binding_snapshot_checked": has_binding_snapshot,
     }
     return BotInboundRequest(
         text=text,
@@ -344,7 +407,44 @@ def wechat_clawbot_message_to_bot_request(
         audit_db=audit_db,
         bot_config_path=bot_config_path,
         reply_context={key: value for key, value in reply_context.items() if value},
+        chat_kind=provenance.chat_kind,
+        native_text=provenance.native_text,
+        native_message_id=provenance.native_message_id,
+        origin=provenance.origin,
+        payload_sensitivity=payload_sensitivity,
     )
+
+
+def _matching_binding_for_request(
+    store: WechatClawbotStateStore,
+    *,
+    sender_id: str,
+    group_id: str | None,
+    chat_key: str,
+) -> tuple[str, dict[str, Any]] | None:
+    return store.match_binding(
+        sender_id=sender_id,
+        group_id=group_id,
+        chat_key=chat_key,
+        require_private=not bool(group_id),
+        require_group=bool(group_id),
+    )
+
+
+def _matching_private_binding(
+    store: WechatClawbotStateStore,
+    *,
+    sender_id: str,
+    group_id: str | None,
+    chat_key: str,
+) -> dict[str, Any] | None:
+    matched = store.match_binding(
+        sender_id=sender_id,
+        group_id=group_id,
+        chat_key=chat_key,
+        require_private=True,
+    )
+    return matched[1] if matched is not None else None
 
 
 def poll_wechat_clawbot_once(
@@ -366,6 +466,8 @@ def poll_wechat_clawbot_once(
     channel_service: ChannelService | None = None,
     execute_tool_fn: ExecuteToolFn | None = None,
 ) -> dict[str, Any]:
+    # Scrub expired/terminal payloads in any existing DB BEFORE channel/state/token/client checks.
+    _purge_existing_wechat_expired_replies(audit_db)
     require_inbound_channel("wechat_clawbot", bot_config_path)
     store = _state_store(base=base, label=label, state_dir=state_dir)
     state = _load_store_json(store.load_state, default={})
@@ -382,6 +484,29 @@ def poll_wechat_clawbot_once(
         bot_config_path=bot_config_path, transport_identity=sender_identity)
     allowed_senders = current_allowlist()
     require_inbound_channel("wechat_clawbot", bot_config_path)
+    # Snapshot store bindings BEFORE get_updates so a rebind during/after pull
+    # or between messages in the same batch cannot be inherited by older packets.
+    pre_poll_store_bindings = _snapshot_wechat_store_bindings(store)
+    if pre_poll_store_bindings is None:
+        return build_response(
+            tool_name="wechat_clawbot.poll_once",
+            ok=False,
+            data={
+                "label": label,
+                "update_count": 0,
+                "processed_count": 0,
+                "reply_count": 0,
+                "cursor_present": bool(cursor_before),
+                "cursor_updated": False,
+                "keepalive": {"attempted": False, "reason": "binding_snapshot_failed"},
+                "outbox_retry": _status_only(outbox_retry),
+                "results": [],
+            },
+            error={
+                "code": "BINDING_SNAPSHOT_FAILED",
+                "message": "WeChat ClawBot pre-poll binding snapshot unavailable",
+            },
+        )
     response = client.get_updates(get_updates_buf=cursor_before)
     require_inbound_channel("wechat_clawbot", bot_config_path)
     provider_code = response_code(response)
@@ -412,11 +537,42 @@ def poll_wechat_clawbot_once(
         config_key=config_key,
         config_path=config_path,
     )
+    batch_binding_snapshot = (
+        snapshot_wechat_clawbot_binding_target(
+            base=base,
+            target=str(binding_refresh_route.get("target") or ""),
+            notifications=_dict(binding_refresh_route.get("notifications")),
+            prefetched_store_dir=store.state_dir,
+            prefetched_bindings=pre_poll_store_bindings,
+        )
+        if bool(binding_refresh_route.get("ok"))
+        else None
+    )
     results: list[dict[str, Any]] = []
     processed_count = 0
     reply_count = 0
 
-    for message in messages:
+    update_count = len(messages)
+    while messages:
+        message = messages.pop(0)
+        pre_poll_match = (
+            _matching_binding_in_snapshot(store, pre_poll_store_bindings, message=message)
+            if pre_poll_store_bindings is not None
+            else None
+        )
+        pre_poll_binding_generation = (
+            store.binding_generation_for_match(pre_poll_match[0], pre_poll_match[1])
+            if pre_poll_match is not None
+            else None
+        )
+        expected_binding_generation = (
+            snapshot_wechat_clawbot_binding_generation_for_message(
+                snapshot=batch_binding_snapshot,
+                message=message,
+            )
+            if bool(binding_refresh_route.get("ok"))
+            else None
+        )
         inbound_kwargs: dict[str, Any] = {
             "base": base,
             "label": label,
@@ -428,13 +584,38 @@ def poll_wechat_clawbot_once(
             "allowed_senders": allowed_senders,
             "received_monotonic": received_monotonic,
         }
+        if pre_poll_store_bindings is not None:
+            inbound_kwargs["binding_snapshot"] = (True, pre_poll_match)
         inbound_kwargs["bot_reply_options"] = {"bot_reply_enabled": reply_enabled, "max_reply_chars": max_reply_chars}
         if execute_tool_fn is not None:
             inbound_kwargs["execute_tool_fn"] = execute_tool_fn
         expired = time.monotonic() >= received_monotonic + 180
-        typing_status = ({"attempted": False, "ok": True, "reason": "budget_exhausted"} if expired else
-                         _maybe_start_typing(message=message, client=client, allowed_senders=allowed_senders, bot_config_path=bot_config_path))
+        binding_changed_before_message = _wechat_binding_generation_mismatched(
+            binding_store=store,
+            message=message,
+            expected_binding_generation=pre_poll_binding_generation,
+            enforce_binding_snapshot=pre_poll_store_bindings is not None,
+        )
+        typing_status = (
+            {"attempted": False, "ok": True, "reason": "budget_exhausted"}
+            if expired
+            else (
+                {"attempted": False, "ok": True, "reason": "binding_generation_mismatch"}
+                if binding_changed_before_message
+                else _maybe_start_typing(
+                    message=message,
+                    client=client,
+                    allowed_senders=allowed_senders,
+                    bot_config_path=bot_config_path,
+                )
+            )
+        )
         binding_refresh: dict[str, Any] = {"attempted": False, "updated_count": 0, "reason": "not_started"}
+        inbound: dict[str, Any] = {}
+        data: dict[str, Any] = {}
+        reply_status: dict[str, Any] = {}
+        msg_ref = _opaque_reference("message", message_id(message))
+        sender_ref = _opaque_reference("sender", message_user_id(message))
         try:
             require_inbound_channel("wechat_clawbot", bot_config_path)
             inbound = service.handle_inbound(WECHAT_CLAWBOT_NOTIFICATION_PROVIDER, message, **inbound_kwargs)
@@ -445,6 +626,7 @@ def poll_wechat_clawbot_once(
                 route=binding_refresh_route,
                 message=message,
                 allowed_senders=allowed_senders,
+                expected_binding_generation=expected_binding_generation,
             )
             reply_status = _maybe_reply(
                 message=message,
@@ -455,6 +637,9 @@ def poll_wechat_clawbot_once(
                 audit_db=audit_db,
                 allowed_senders_fn=current_allowlist, config_key=config_key, config_path=config_path,
                 bot_config_path=bot_config_path, transport_identity=sender_identity,
+                binding_store=store,
+                expected_binding_generation=pre_poll_binding_generation,
+                enforce_binding_snapshot=pre_poll_store_bindings is not None,
             )
             _record_reply_receipt(inbound=inbound, audit_db=audit_db, reply_status=reply_status)
             require_inbound_channel("wechat_clawbot", bot_config_path)
@@ -465,12 +650,14 @@ def poll_wechat_clawbot_once(
                 message=message,
                 reply_status=reply_status,
                 allowed_senders=allowed_senders,
+                expected_binding_generation=expected_binding_generation,
             )
             if bool(reply_binding_refresh.get("attempted")):
                 binding_refresh = reply_binding_refresh
         finally:
             stop_status = _maybe_stop_typing(message=message, client=client, typing_status=typing_status, bot_config_path=bot_config_path)
             typing_status = {**typing_status, "stop": stop_status}
+            message = {}
         if data.get("kind") == "message":
             processed_count += 1
         if bool(reply_status.get("attempted")) and bool(reply_status.get("ok")):
@@ -478,8 +665,8 @@ def poll_wechat_clawbot_once(
         typing_public = {key: value for key, value in typing_status.items() if key != "typing_ticket"}
         results.append(
             {
-                "message_ref": _opaque_reference("message", message_id(message)),
-                "sender_ref": _opaque_reference("sender", message_user_id(message)),
+                "message_ref": msg_ref,
+                "sender_ref": sender_ref,
                 "kind": data.get("kind") or "unknown",
                 "ok": bool(inbound.get("ok", False)),
                 "inbound": _public_inbound_summary(inbound),
@@ -488,6 +675,8 @@ def poll_wechat_clawbot_once(
                 "typing": _status_only(typing_public),
             }
         )
+        inbound = {}
+        data = {}
 
     keepalive_status = _maybe_keepalive_bound_context(
         store=store,
@@ -514,7 +703,7 @@ def poll_wechat_clawbot_once(
         ok=all_ok,
         data={
             "label": label,
-            "update_count": len(messages),
+            "update_count": update_count,
             "processed_count": processed_count,
             "reply_count": reply_count,
             "cursor_present": bool(cursor_after or cursor_before),
@@ -591,6 +780,7 @@ def _refresh_bound_context_from_reply(
     message: dict[str, Any],
     reply_status: dict[str, Any],
     allowed_senders: str | None,
+    expected_binding_generation: str | None = None,
 ) -> dict[str, Any]:
     if not (bool(reply_status.get("attempted")) and bool(reply_status.get("ok"))):
         return {"attempted": False, "updated_count": 0, "reason": "reply_not_successful"}
@@ -614,6 +804,7 @@ def _refresh_bound_context_from_reply(
             message=message,
             reply_status=reply_status,
             notifications=_dict(route.get("notifications")),
+            expected_binding_generation=expected_binding_generation,
         )
     except Exception as exc:
         LOG.warning("failed to refresh WeChat ClawBot binding context from successful reply", exc_info=True)
@@ -631,6 +822,7 @@ def _refresh_bound_context_from_inbound(
     route: dict[str, Any],
     message: dict[str, Any],
     allowed_senders: str | None,
+    expected_binding_generation: str | None = None,
 ) -> dict[str, Any]:
     sender_id = message_user_id(message)
     sender_decision = check_sender_allowed(channel="wechat", sender_id=sender_id or "", allowed_senders=allowed_senders)
@@ -649,6 +841,7 @@ def _refresh_bound_context_from_inbound(
             target=str(route.get("target") or ""),
             message=message,
             notifications=_dict(route.get("notifications")),
+            expected_binding_generation=expected_binding_generation,
         )
     except Exception as exc:
         LOG.warning("failed to refresh WeChat ClawBot binding context from inbound message", exc_info=True)
@@ -668,12 +861,14 @@ def serve_wechat_clawbot(
     lock_path: str | os.PathLike[str] | None = None,
     stop_after_batches: int | None = None,
 ) -> None:
+    _purge_existing_wechat_expired_replies(settings.audit_db)
     require_inbound_channel("wechat_clawbot", settings.bot_config_path)
     settings.validate_for_serve()
     batches = 0
     with _single_instance_lock(lock_path):
         while True:
             try:
+                _purge_existing_wechat_expired_replies(settings.audit_db)
                 require_inbound_channel("wechat_clawbot", settings.bot_config_path)
                 result = poll_once_fn(
                     base=settings.base,
@@ -694,6 +889,8 @@ def serve_wechat_clawbot(
                     LOG.error("failed to process WeChat ClawBot inbound batch")
             except Exception:
                 LOG.exception("failed to process WeChat ClawBot inbound batch")
+            finally:
+                result = None
             batches += 1
             if stop_after_batches is not None and batches >= stop_after_batches:
                 return
@@ -944,11 +1141,154 @@ def _maybe_stop_typing(
     }
 
 
+class _WechatReplySendBlockedError(ValueError):
+    def __init__(
+        self,
+        reason: str,
+        *,
+        retryable: bool = False,
+        error_code: str | None = None,
+    ) -> None:
+        super().__init__(reason)
+        self.reason = reason
+        self.retryable = bool(retryable)
+        self.error_code = error_code
+
+
+def _verify_wechat_reply_send_ready(
+    *,
+    outbox: BotHostStore | None,
+    delivery_key: str | None,
+    record: dict[str, Any] | None,
+) -> None:
+    expiry_dt = (
+        effective_reply_payload_expiry(
+            created_at=record.get("created_at"),
+            payload_expires_at=record.get("payload_expires_at"),
+            status=str(record.get("status") or ""),
+            reply_route=str(record.get("reply_route") or DETERMINISTIC_REPLY_ROUTE),
+        )
+        if record is not None
+        else None
+    )
+    now_dt = datetime.now(timezone.utc)
+    deadline_monotonic = (
+        time.monotonic() + (expiry_dt - now_dt).total_seconds()
+        if expiry_dt is not None
+        else None
+    )
+
+    def _check_local_deadline() -> None:
+        if expiry_dt is not None and (
+            datetime.now(timezone.utc) >= expiry_dt
+            or (deadline_monotonic is not None and time.monotonic() >= deadline_monotonic)
+        ):
+            raise _WechatReplySendBlockedError("reply_payload_expired")
+
+    _check_local_deadline()
+    if outbox is not None and delivery_key:
+        try:
+            ready, reason = outbox.verify_reply_claim_ready(
+                delivery_key,
+                attempt_count=record.get("attempt_count") if record is not None else None,
+            )
+        except sqlite3.OperationalError as exc:
+            _check_local_deadline()
+            raise _WechatReplySendBlockedError(
+                "reply_claim_check_unavailable",
+                retryable=True,
+                error_code=type(exc).__name__,
+            ) from exc
+        if not ready:
+            raise _WechatReplySendBlockedError(reason or "reply_claim_superseded")
+    _check_local_deadline()
+
+
 def _reply_settlement_status(status: dict[str, Any], *, settled: bool) -> dict[str, Any]:
     """Preserve the client result when a superseded claim cannot settle locally."""
     if settled:
         return status
     return {**status, "send_ok": bool(status.get("ok")), "ok": False, "reason": "claim_superseded"}
+
+
+def _snapshot_wechat_store_bindings(store: WechatClawbotStateStore) -> dict[str, Any] | None:
+    try:
+        return store.load_bindings(default={"bindings": {}})
+    except Exception:
+        return None
+
+
+def _matching_binding_in_snapshot(
+    store: WechatClawbotStateStore,
+    bindings_payload: dict[str, Any],
+    *,
+    message: dict[str, Any],
+) -> tuple[str, dict[str, Any]] | None:
+    sender_id = message_user_id(message)
+    if not sender_id:
+        return None
+    group_id = message_group_id(message) or None
+    chat_key = message_chat_key(message)
+    return store.match_binding_in_payload(
+        bindings_payload,
+        sender_id=sender_id,
+        group_id=group_id,
+        chat_key=chat_key,
+        require_private=not bool(group_id),
+        require_group=bool(group_id),
+    )
+
+
+def _verify_wechat_binding_generation_unchanged(
+    *,
+    binding_store: WechatClawbotStateStore | None,
+    message: dict[str, Any],
+    expected_binding_generation: str | None,
+    enforce_binding_snapshot: bool,
+) -> None:
+    if not enforce_binding_snapshot or binding_store is None:
+        return
+    sender_id = message_user_id(message)
+    if not sender_id:
+        return
+    group_id = message_group_id(message) or None
+    chat_key = message_chat_key(message)
+    try:
+        live_generation = binding_store.resolve_binding_generation(
+            sender_id=sender_id,
+            group_id=group_id,
+            chat_key=chat_key,
+            require_private=not bool(group_id),
+            require_group=bool(group_id),
+            propagate_io_error=True,
+        )
+    except OSError as exc:
+        is_temp = not isinstance(exc, FileNotFoundError)
+        raise ReplyAuthorizationError(
+            "wechat binding state temporarily unavailable" if is_temp else "wechat binding state unavailable",
+            revoked=not is_temp,
+        ) from exc
+    if live_generation != expected_binding_generation:
+        raise ReplyAuthorizationError("wechat binding generation changed", revoked=True)
+
+
+def _wechat_binding_generation_mismatched(
+    *,
+    binding_store: WechatClawbotStateStore | None,
+    message: dict[str, Any],
+    expected_binding_generation: str | None,
+    enforce_binding_snapshot: bool,
+) -> bool:
+    try:
+        _verify_wechat_binding_generation_unchanged(
+            binding_store=binding_store,
+            message=message,
+            expected_binding_generation=expected_binding_generation,
+            enforce_binding_snapshot=enforce_binding_snapshot,
+        )
+    except ReplyAuthorizationError:
+        return True
+    return False
 
 
 def _maybe_reply(
@@ -962,6 +1302,9 @@ def _maybe_reply(
     allowed_senders_fn: Callable[[], str | None] | None = None,
     config_key: str | None = None, config_path: str | None = None,
     bot_config_path: str | None = None, transport_identity: str | None = None,
+    binding_store: WechatClawbotStateStore | None = None,
+    expected_binding_generation: str | None = None,
+    enforce_binding_snapshot: bool = False,
 ) -> dict[str, Any]:
     try:
         require_inbound_channel("wechat_clawbot", bot_config_path)
@@ -979,20 +1322,74 @@ def _maybe_reply(
     context_token = message_context_token(message)
     if not to_user_id or not context_token:
         return {"attempted": True, "ok": False, "reason": "missing_reply_context"}
+    reply_route = _wechat_inbound_reply_route(decision.inbound_result)
+    if reply_route != ANALYSIS_REPLY_ROUTE:
+        try:
+            _verify_wechat_binding_generation_unchanged(
+                binding_store=binding_store,
+                message=message,
+                expected_binding_generation=expected_binding_generation,
+                enforce_binding_snapshot=enforce_binding_snapshot,
+            )
+        except ReplyAuthorizationError as blocked:
+            if blocked.revoked:
+                return {
+                    "attempted": False,
+                    "ok": False,
+                    "reason": "authorization_blocked",
+                    **({"error_code": blocked.error_code} if blocked.error_code else {}),
+                }
+
+    def _authorize_reply(record: dict[str, Any], live: bool) -> None:
+        check_reply_authorization(
+            record,
+            channel="wechat",
+            current_allowed_senders=allowed_senders_fn or (lambda: None),
+            config_key=config_key,
+            config_path=config_path,
+            bot_config_path=bot_config_path,
+            transport_identity=transport_identity,
+            allow_unscoped=live,
+        )
+        _verify_wechat_binding_generation_unchanged(
+            binding_store=binding_store,
+            message=message,
+            expected_binding_generation=expected_binding_generation,
+            enforce_binding_snapshot=enforce_binding_snapshot,
+        )
+
     outbox, delivery_key, outbox_state, claimed = _prepare_reply_outbox(
         audit_db=audit_db,
         command_id=_inbound_command_id(decision.inbound_result),
         message=message,
         text=decision.text,
-        authorization_check=lambda record, live: check_reply_authorization(record, channel="wechat",
-            current_allowed_senders=allowed_senders_fn or (lambda: None), config_key=config_key,
-            config_path=config_path, bot_config_path=bot_config_path, transport_identity=transport_identity,
-            allow_unscoped=live),
+        reply_route=reply_route,
+        authorization_check=_authorize_reply,
     )
     if outbox_state is not None:
         return outbox_state
-    frozen = json.loads(claimed["payload_json"]) if claimed is not None else {}
+    if claimed is not None:
+        frozen = verify_reply_payload_integrity(claimed.get("payload_json"), claimed.get("payload_sha256"))
+        if frozen is None:
+            if outbox is not None and delivery_key:
+                outbox.mark_reply_failed(
+                    delivery_key,
+                    error="reply_payload_integrity_failed",
+                    retryable=False,
+                    attempt_count=claimed["attempt_count"],
+                )
+            return {
+                "attempted": False,
+                "ok": False,
+                "reason": "reply_payload_integrity_failed",
+                "delivery_key": delivery_key,
+            }
+    else:
+        frozen = {}
     attempt_count = claimed["attempt_count"] if claimed is not None else None
+    is_analysis = reply_route == ANALYSIS_REPLY_ROUTE or (
+        claimed is not None and claimed.get("reply_route") == ANALYSIS_REPLY_ROUTE
+    )
     settled = True
     try:
         if outbox is not None and delivery_key:
@@ -1001,10 +1398,17 @@ def _maybe_reply(
                 current_allowed_senders=allowed_senders_fn or (lambda: None), config_key=config_key,
                 config_path=config_path, bot_config_path=bot_config_path, transport_identity=transport_identity,
                 allow_unscoped=bool(record.get("live_unscoped")))
+        _verify_wechat_binding_generation_unchanged(
+            binding_store=binding_store,
+            message=message,
+            expected_binding_generation=expected_binding_generation,
+            enforce_binding_snapshot=enforce_binding_snapshot,
+        )
         try:
             require_inbound_channel("wechat_clawbot", bot_config_path)
         except AgentToolError as exc:
-            raise ReplyAuthorizationError("reply channel unavailable", error_code=exc.code) from exc
+            raise ReplyAuthorizationError("reply channel unavailable", error_code=exc.code, revoked=False) from exc
+        _verify_wechat_reply_send_ready(outbox=outbox, delivery_key=delivery_key, record=claimed)
         api_response = client.send_text_message(
             to_user_id=frozen.get("to_user_id", to_user_id),
             context_token=frozen.get("context_token", context_token),
@@ -1012,22 +1416,52 @@ def _maybe_reply(
             group_id=frozen.get("group_id", message_group_id(message) or None),
             client_id=_outbox_client_id(delivery_key),
         )
+    except _WechatReplySendBlockedError as blocked:
+        if outbox is not None and delivery_key:
+            settled = outbox.mark_reply_failed(
+                delivery_key,
+                error=blocked.reason,
+                retryable=blocked.retryable,
+                retry_after_seconds=0 if blocked.retryable else 30,
+                attempt_count=attempt_count,
+                delivery_unknown=False,
+            )
+        return _reply_settlement_status(
+            {
+                "attempted": False,
+                "ok": False,
+                "reason": blocked.reason,
+                "delivery_key": delivery_key,
+                **({"error_code": blocked.error_code} if blocked.error_code else {}),
+            },
+            settled=settled,
+        )
     except ReplyAuthorizationError as blocked:
         if outbox is not None and delivery_key:
-            settled = outbox.mark_reply_failed(delivery_key, error="authorization_blocked", retryable=True,
-                                                attempt_count=attempt_count)
+            revoke_now = is_analysis and blocked.revoked
+            settled = outbox.mark_reply_failed(
+                delivery_key,
+                error="authorization_revoked" if revoke_now else "authorization_blocked",
+                retryable=not revoke_now,
+                attempt_count=attempt_count,
+            )
         return _reply_settlement_status(
             {"attempted": False, "ok": False, "reason": "authorization_blocked", "delivery_key": delivery_key,
              **({"error_code": blocked.error_code} if blocked.error_code else {})}, settled=settled,
         )
     except Exception as exc:
         if outbox is not None and delivery_key:
-            settled = outbox.mark_reply_failed(delivery_key, error=type(exc).__name__, retryable=True,
-                                                attempt_count=attempt_count)
+            settled = outbox.mark_reply_failed(
+                delivery_key,
+                error=type(exc).__name__,
+                retryable=not is_analysis,
+                attempt_count=attempt_count,
+                delivery_unknown=is_analysis,
+            )
         return _reply_settlement_status({
             "attempted": True,
             "ok": False,
-            "reason": "reply_failed",
+            "reason": "reply_delivery_unknown" if is_analysis else "reply_failed",
             "error_code": type(exc).__name__,
         }, settled=settled)
     outbound_message_id = response_message_id(api_response)
@@ -1036,8 +1470,14 @@ def _maybe_reply(
         if ok:
             settled = outbox.mark_reply_delivered(delivery_key, attempt_count=attempt_count)
         else:
-            settled = outbox.mark_reply_failed(delivery_key, error="channel returned an unsuccessful response",
-                                                retryable=True, attempt_count=attempt_count)
+            unknown_outcome = is_analysis and response_code(api_response) is None
+            settled = outbox.mark_reply_failed(
+                delivery_key,
+                error="channel returned an unsuccessful response",
+                retryable=not is_analysis,
+                attempt_count=attempt_count,
+                delivery_unknown=unknown_outcome,
+            )
     return _reply_settlement_status({
         "attempted": True,
         "ok": ok,
@@ -1056,23 +1496,35 @@ def _prepare_reply_outbox(
     message: dict[str, Any],
     text: str,
     authorization_check: Callable[[dict[str, Any], bool], None],
+    reply_route: str = DETERMINISTIC_REPLY_ROUTE,
 ) -> tuple[BotHostStore | None, str | None, dict[str, Any] | None, dict[str, Any] | None]:
     key_source = str(command_id or message_id(message) or "").strip()
     if not key_source:
         return None, None, None, None
     delivery_key = f"wechat:{key_source}"
     store = BotHostStore(InboundAuditStore(audit_db).path)
-    record = store.enqueue_reply(
-        delivery_key=delivery_key,
-        channel="wechat",
-        authorization=InboundAuditStore(audit_db).replay_authorization(command_id) if command_id else None,
-        payload={
-            "to_user_id": message_user_id(message),
-            "context_token": message_context_token(message),
-            "group_id": message_group_id(message) or None,
-            "text": text,
-        },
-    )
+    try:
+        record = store.enqueue_reply(
+            delivery_key=delivery_key,
+            channel="wechat",
+            authorization=InboundAuditStore(audit_db).replay_authorization(command_id) if command_id else None,
+            payload={
+                "to_user_id": message_user_id(message),
+                "context_token": message_context_token(message),
+                "group_id": message_group_id(message) or None,
+                "chat_key": message_chat_key(message) or None,
+                "text": text,
+            },
+            reply_route=reply_route,
+        )
+    except ReplyPayloadConflictError:
+        return store, delivery_key, {
+            "attempted": False,
+            "ok": False,
+            "reason": "reply_payload_conflict",
+            "error_code": "REPLY_PAYLOAD_CONFLICT",
+            "delivery_key": delivery_key,
+        }, None
     status = str(record.get("status") or "")
     if status == "delivered":
         return store, delivery_key, {
@@ -1090,11 +1542,48 @@ def _prepare_reply_outbox(
     if claimed is None:
         return store, delivery_key, {
             "attempted": False,
-            "ok": status not in {"terminal_failed"},
-            "reason": "reply_pending" if status != "terminal_failed" else "reply_terminal_failed",
+            "ok": status not in {"terminal_failed", "delivery_unknown"},
+            "reason": (
+                "reply_delivery_unknown"
+                if status == "delivery_unknown"
+                else ("reply_pending" if status != "terminal_failed" else "reply_terminal_failed")
+            ),
             "delivery_key": delivery_key,
         }, None
     return store, delivery_key, None, {**claimed, "live_unscoped": live}
+
+
+def _wechat_inbound_reply_route(inbound_result: dict[str, Any]) -> str:
+    meta = _dict(inbound_result.get("meta"))
+    if str(meta.get("reply_route") or "").strip() == ANALYSIS_REPLY_ROUTE:
+        return ANALYSIS_REPLY_ROUTE
+    if str(meta.get("sensitivity") or "").strip() not in ("", "none"):
+        return ANALYSIS_REPLY_ROUTE
+    route = str(inbound_result.get("render_route") or "").strip()
+    if route.startswith("analysis"):
+        return ANALYSIS_REPLY_ROUTE
+    bot_cfg = _dict(meta.get("bot", meta.get("assistant")))
+    if str(bot_cfg.get("route") or "").strip().startswith("analysis"):
+        return ANALYSIS_REPLY_ROUTE
+    data = _dict(inbound_result.get("data"))
+    decision = _dict(data.get("decision"))
+    if str(decision.get("reason") or "").strip().startswith("analysis_"):
+        return ANALYSIS_REPLY_ROUTE
+    return DETERMINISTIC_REPLY_ROUTE
+
+
+def purge_existing_wechat_expired_replies(
+    audit_db: str | None = None,
+    *,
+    repo_root: str | Path | None = None,
+) -> int:
+    target = resolve_audit_db_path(audit_db, repo_root=repo_root)
+    return purge_existing_expired_replies(target)
+
+
+def _purge_existing_wechat_expired_replies(audit_db: str | None) -> None:
+    target = private_path(audit_db) if audit_db else default_audit_db_path()
+    purge_existing_expired_replies(target)
 
 
 def _retry_pending_wechat_reply(
@@ -1106,6 +1595,8 @@ def _retry_pending_wechat_reply(
     config_key: str | None = None, config_path: str | None = None,
     bot_config_path: str | None = None, transport_identity: str | None = None,
 ) -> dict[str, Any]:
+    # Decouple expired/terminal payload scrubbing from send switches and channel checks.
+    _purge_existing_wechat_expired_replies(audit_db)
     try:
         require_inbound_channel("wechat_clawbot", bot_config_path)
     except AgentToolError as exc:
@@ -1125,9 +1616,22 @@ def _retry_pending_wechat_reply(
     delivery_key = str(record.get("delivery_key") or "")
     if record.get("authorization_blocked"):
         return {"attempted": False, "ok": False, "reason": "authorization_blocked", "delivery_key": delivery_key}
+    is_analysis = record.get("reply_route") == ANALYSIS_REPLY_ROUTE
+    payload = verify_reply_payload_integrity(record.get("payload_json"), record.get("payload_sha256"))
+    if payload is None:
+        settled = store.mark_reply_failed(
+            delivery_key,
+            error="reply_payload_integrity_failed",
+            retryable=False,
+            attempt_count=record["attempt_count"],
+        )
+        return _reply_settlement_status(
+            {"attempted": False, "ok": False, "reason": "reply_payload_integrity_failed", "delivery_key": delivery_key},
+            settled=settled,
+        )
     try:
-        payload = json.loads(str(record.get("payload_json") or "{}"))
         authorize(record)
+        _verify_wechat_reply_send_ready(outbox=store, delivery_key=delivery_key, record=record)
         api_response = client.send_text_message(
             to_user_id=str(payload.get("to_user_id") or ""),
             context_token=str(payload.get("context_token") or ""),
@@ -1136,25 +1640,65 @@ def _retry_pending_wechat_reply(
             client_id=_outbox_client_id(delivery_key),
         )
         ok = response_success(api_response)
+    except _WechatReplySendBlockedError as blocked:
+        settled = store.mark_reply_failed(
+            delivery_key,
+            error=blocked.reason,
+            retryable=blocked.retryable,
+            retry_after_seconds=0 if blocked.retryable else 30,
+            attempt_count=record["attempt_count"],
+            delivery_unknown=False,
+        )
+        return _reply_settlement_status(
+            {
+                "attempted": False,
+                "ok": False,
+                "reason": blocked.reason,
+                "delivery_key": delivery_key,
+                **({"error_code": blocked.error_code} if blocked.error_code else {}),
+            },
+            settled=settled,
+        )
     except ReplyAuthorizationError as blocked:
-        settled = store.mark_reply_failed(delivery_key, error="authorization_blocked", retryable=True,
-                                          attempt_count=record["attempt_count"])
+        revoke_now = is_analysis and blocked.revoked
+        settled = store.mark_reply_failed(
+            delivery_key,
+            error="authorization_revoked" if revoke_now else "authorization_blocked",
+            retryable=not revoke_now,
+            attempt_count=record["attempt_count"],
+        )
         return _reply_settlement_status(
             {"attempted": False, "ok": False, "reason": "authorization_blocked", "delivery_key": delivery_key,
              **({"error_code": blocked.error_code} if blocked.error_code else {})}, settled=settled,
         )
     except Exception as exc:
-        settled = store.mark_reply_failed(delivery_key, error=type(exc).__name__, retryable=True,
-                                          attempt_count=record["attempt_count"])
+        settled = store.mark_reply_failed(
+            delivery_key,
+            error=type(exc).__name__,
+            retryable=not is_analysis,
+            attempt_count=record["attempt_count"],
+            delivery_unknown=is_analysis,
+        )
         return _reply_settlement_status(
-            {"attempted": True, "ok": False, "reason": "reply_failed", "delivery_key": delivery_key},
+            {
+                "attempted": True,
+                "ok": False,
+                "reason": "reply_delivery_unknown" if is_analysis else "reply_failed",
+                "delivery_key": delivery_key,
+            },
             settled=settled,
         )
     if ok:
         settled = store.mark_reply_delivered(delivery_key, attempt_count=record["attempt_count"])
     else:
-        settled = store.mark_reply_failed(delivery_key, error="channel returned an unsuccessful response",
-                                          retryable=True, attempt_count=record["attempt_count"])
+        unknown_outcome = is_analysis and response_code(api_response) is None
+        settled = store.mark_reply_failed(
+            delivery_key,
+            error="channel returned an unsuccessful response",
+            retryable=not is_analysis,
+            attempt_count=record["attempt_count"],
+            delivery_unknown=unknown_outcome,
+        )
     return _reply_settlement_status({
         "attempted": True,
         "ok": ok,

@@ -1,4 +1,4 @@
-# Complete runtime/server resolution for runtime_bundle.lock.json; update and qualify together.
+# Complete runtime/server dependency resolution used for isolated plugin SDK installation (e.g. lark-oapi).
 anyio==4.15.1
 attrs==26.1.0
 certifi==2026.10.23

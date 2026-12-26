@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import shlex
 from copy import deepcopy
 from datetime import datetime, timezone
@@ -98,6 +99,7 @@ COMBO_YIELD_AUTHORING_KEY = "combo_yield"
 COMBO_YIELD_RETIRED_AUTHORING_KEY = "yield_enhancement"
 OPENING_STRATEGY_AUTHORING_FIELDS = OPENING_STRATEGY_ALLOWED_FIELDS | {"dte", "strike"}
 WHEEL_AUTHORING_FIELDS = {
+    "overrides",
     "accounts",
     "min_delta",
     "call",
@@ -426,7 +428,7 @@ def _normalize_wheel_activation_by_account(raw: Any, *, path: str) -> dict[str, 
     return out
 
 
-def _normalize_wheel(raw: Any, *, path: str) -> dict[str, Any]:
+def _normalize_wheel(raw: Any, *, path: str, market: str | None = None) -> dict[str, Any]:
     out = _normalize_strategy(
         raw,
         path=path,
@@ -446,6 +448,26 @@ def _normalize_wheel(raw: Any, *, path: str) -> dict[str, Any]:
             out["activation_by_account"],
             path=f"{path}.activation_by_account",
         )
+    if "overrides" in out:
+        from domain.domain.wheel.config import normalize_wheel_overrides
+        blocks = out["overrides"]
+        if not isinstance(blocks, dict):
+            raise AgentToolError(code="CONFIG_ERROR", message=f"{path}.overrides must be an object")
+        blocks = deepcopy(blocks)
+        for symbol, block in blocks.items():
+            if not isinstance(symbol, str) or not isinstance(block, dict):
+                raise AgentToolError(code="CONFIG_ERROR", message="Wheel override requires string symbol and object")
+            for side, fields in block.items():
+                if not isinstance(fields, dict):
+                    raise AgentToolError(code="CONFIG_ERROR", message="Wheel override direction must be an object")
+                if "dte" in fields:
+                    if "min_dte" in fields or "max_dte" in fields:
+                        raise AgentToolError(code="CONFIG_ERROR", message="Wheel override dte conflicts with explicit bounds")
+                    _apply_range_shorthand(fields, key="dte", min_key="min_dte", max_key="max_dte", path=path)
+        try:
+            out["overrides"] = normalize_wheel_overrides(blocks, market=market)
+        except ValueError as exc:
+            raise AgentToolError(code="CONFIG_ERROR", message=str(exc)) from exc
     try:
         return materialize_wheel_config(out)
     except ValueError as exc:
@@ -545,7 +567,7 @@ def _normalize_features(raw: Any, *, path: str) -> dict[str, Any]:
                     code="CONFIG_ERROR",
                     message=f"{path}.wheel is only supported under markets.<market>.features",
                 )
-            out["wheel"] = _normalize_wheel(raw_value, path=f"{path}.wheel")
+            out["wheel"] = _normalize_wheel(raw_value, path=f"{path}.wheel", market=path.split(".")[1])
             continue
         if key == "close_advice":
             close_advice = _normalize_close_advice(raw_value, path=f"{path}.close_advice")
@@ -975,6 +997,54 @@ def resolve_yaml_runtime_config(
     return cfg, meta
 
 
+def _check_expected_yaml_source_sha256(
+    *,
+    yaml_path: Path,
+    observed_sha256: str,
+    expected_source_sha256: str | None,
+    require_expected_source_sha256: bool,
+    dry_run: bool,
+    action_label: str,
+) -> None:
+    expected = str(expected_source_sha256 or "").strip()
+    if not dry_run and require_expected_source_sha256 and not expected:
+        raise AgentToolError(
+            code="CONFIRMATION_REQUIRED",
+            message=f"{action_label} requires --expected-source-sha256 from preview in --json mode",
+            details={"config_yaml_path": str(yaml_path)},
+            hint="Run with --dry-run --json first, then pass --expected-source-sha256 with the observed config_yaml_sha256.",
+        )
+    if expected and expected != observed_sha256:
+        raise AgentToolError(
+            code="STALE_PREVIEW",
+            message="config.yaml changed after preview; refusing to write a stale snapshot",
+            details={
+                "config_yaml_path": str(yaml_path),
+                "expected_source_sha256": expected,
+                "actual_source_sha256": observed_sha256,
+            },
+            hint="Re-run with --dry-run --json to read the current config_yaml_sha256 before writing.",
+        )
+
+
+def _ensure_snapshot_output_not_source(*, yaml_path: Path, output_path: Path, action_label: str) -> None:
+    resolved_src = yaml_path.resolve()
+    resolved_out = output_path.resolve()
+    same = resolved_out == resolved_src
+    if not same and resolved_src.exists() and resolved_out.exists():
+        try:
+            same = os.path.samefile(resolved_src, resolved_out)
+        except OSError:
+            same = False
+    if same:
+        raise AgentToolError(
+            code="INPUT_ERROR",
+            message=f"{action_label} output path must not overwrite the authoritative config.yaml source",
+            details={"config_yaml_path": str(resolved_src), "output_config_path": str(resolved_out)},
+            hint="Choose a separate generated JSON snapshot path (e.g. config.<market>.json or resolved/config.bot.json).",
+        )
+
+
 def build_yaml_runtime_config_file(
     *,
     repo_root: Path,
@@ -984,6 +1054,8 @@ def build_yaml_runtime_config_file(
     output_config_path: str | Path | None = None,
     runtime_root: str | Path | None = None,
     dry_run: bool = False,
+    expected_source_sha256: str | None = None,
+    require_expected_source_sha256: bool = False,
 ) -> dict[str, Any]:
     normalized_market = _normalize_market(market)
     cfg, meta = resolve_yaml_runtime_config(
@@ -991,6 +1063,15 @@ def build_yaml_runtime_config_file(
         market=normalized_market,
         config_path=config_path,
         system_config_path=system_config_path,
+    )
+    yaml_path = Path(meta["config_yaml_path"])
+    _check_expected_yaml_source_sha256(
+        yaml_path=yaml_path,
+        observed_sha256=str(meta["config_yaml_sha256"]),
+        expected_source_sha256=expected_source_sha256,
+        require_expected_source_sha256=require_expected_source_sha256,
+        dry_run=bool(dry_run),
+        action_label="config build",
     )
     output_path = _resolve_path(
         output_config_path,
@@ -1000,8 +1081,9 @@ def build_yaml_runtime_config_file(
             runtime_root=runtime_root,
         ),
     )
+    _ensure_snapshot_output_not_source(yaml_path=yaml_path, output_path=output_path, action_label="config build")
     cfg[GENERATED_KEY]["rebuild_command"] = _yaml_rebuild_command(
-        config_path=Path(meta["config_yaml_path"]),
+        config_path=yaml_path,
         market=normalized_market,
         system_path=Path(meta["system_config_path"]) if meta["system_config_ref"] != DEFAULT_CONFIG_REF else None,
         output_path=output_path,
@@ -1014,6 +1096,15 @@ def build_yaml_runtime_config_file(
     )
 
     if not dry_run:
+        if expected_source_sha256:
+            _check_expected_yaml_source_sha256(
+                yaml_path=yaml_path,
+                observed_sha256=_file_sha256(yaml_path),
+                expected_source_sha256=expected_source_sha256,
+                require_expected_source_sha256=require_expected_source_sha256,
+                dry_run=False,
+                action_label="config build",
+            )
         output_path.parent.mkdir(parents=True, exist_ok=True)
         write_json_atomic(output_path, cfg)
 
@@ -1172,16 +1263,28 @@ def build_yaml_bot_config_file(
     output_config_path: str | Path | None = None,
     runtime_root: str | Path | None = None,
     dry_run: bool = False,
+    expected_source_sha256: str | None = None,
+    require_expected_source_sha256: bool = False,
 ) -> dict[str, Any]:
     cfg, meta = resolve_yaml_bot_config(
         repo_root=repo_root,
         config_path=config_path,
         system_config_path=system_config_path,
     )
+    yaml_path = Path(meta["config_yaml_path"])
+    _check_expected_yaml_source_sha256(
+        yaml_path=yaml_path,
+        observed_sha256=str(meta["config_yaml_sha256"]),
+        expected_source_sha256=expected_source_sha256,
+        require_expected_source_sha256=require_expected_source_sha256,
+        dry_run=bool(dry_run),
+        action_label="config build-bot",
+    )
     output_path = _resolve_path(
         output_config_path,
         default=default_yaml_bot_config_path(repo_root=repo_root, runtime_root=runtime_root),
     )
+    _ensure_snapshot_output_not_source(yaml_path=yaml_path, output_path=output_path, action_label="config build-bot")
     rebuild_parts = [
         "./om",
         "config",
@@ -1189,7 +1292,7 @@ def build_yaml_bot_config_file(
         "--source",
         "yaml",
         "--config-yaml",
-        str(Path(meta["config_yaml_path"])),
+        str(yaml_path),
     ]
     if str(meta.get("system_config_ref") or "") != DEFAULT_CONFIG_REF:
         rebuild_parts.extend(["--system-config", str(Path(meta["system_config_path"]))])
@@ -1197,6 +1300,15 @@ def build_yaml_bot_config_file(
     cfg[GENERATED_KEY]["rebuild_command"] = " ".join(shlex.quote(part) for part in rebuild_parts)
 
     if not dry_run:
+        if expected_source_sha256:
+            _check_expected_yaml_source_sha256(
+                yaml_path=yaml_path,
+                observed_sha256=_file_sha256(yaml_path),
+                expected_source_sha256=expected_source_sha256,
+                require_expected_source_sha256=require_expected_source_sha256,
+                dry_run=False,
+                action_label="config build-bot",
+            )
         output_path.parent.mkdir(parents=True, exist_ok=True)
         write_json_atomic(output_path, cfg)
 
@@ -1222,7 +1334,7 @@ def validate_yaml_runtime_config(
         config_path=config_path,
         system_config_path=system_config_path,
     )
-    validate_config(deepcopy(cfg))
+    validate_config(deepcopy(cfg), market=_normalize_market(market))
     return {"ok": True, **meta}
 
 
@@ -1243,13 +1355,47 @@ def explain_yaml_config_key(
         config_path=config_path,
         system_config_path=system_config_path,
     )
-    exists, value = _path_get(cfg, runtime_parts)
+    if runtime_parts[:2] == ["wheel", "overrides"]:
+        parts = _key_parts(key, literal_symbols=(cfg.get("wheel") or {}).get("overrides", {}))
+        runtime_parts = _runtime_key_parts_for_yaml_authoring(parts)
+    wheel_sources = None
+    if runtime_parts[:2] == ["wheel", "overrides"] and len(runtime_parts) >= 3:
+        from domain.domain.symbol_identity import symbol_market
+        if symbol_market(runtime_parts[2]) != normalized_market.upper():
+            raise AgentToolError(code="INPUT_ERROR", message="Wheel query symbol market mismatch")
+    if runtime_parts[:2] == ["wheel", "overrides"] and len(runtime_parts) >= 4:
+        from domain.domain.wheel.config import resolve_wheel_symbol_policy, WHEEL_POLICY_FIELDS, normalize_wheel_overrides
+        from domain.domain.symbol_identity import symbol_market
+        symbol, direction = runtime_parts[2:4]
+        if symbol_market(symbol) != normalized_market.upper() or direction not in {"call", "put"}:
+            raise AgentToolError(code="INPUT_ERROR", message="Wheel query direction or market is invalid")
+        if len(runtime_parts) > 5 or (len(runtime_parts) == 5 and runtime_parts[4] not in WHEEL_POLICY_FIELDS):
+            raise AgentToolError(code="INPUT_ERROR", message="Wheel query requires an actual policy field")
+        effective = resolve_wheel_symbol_policy(cfg, symbol=symbol, direction=direction)
+        authoring = load_yaml_config_file(resolve_yaml_config_path(config_path, repo_root=repo_root))
+        authored = ((authoring.get("markets", {}).get(normalized_market, {}).get("features") or {}).get("wheel") or {})
+        normalized_authored = _normalize_wheel(authored, path="wheel", market=normalized_market)
+        overlay = normalize_wheel_overrides(normalized_authored.get("overrides", {})).get(symbol, {}).get(direction, {})
+        market_side = dict(authored.get(direction) or {})
+        _apply_range_shorthand(market_side, key="dte", min_key="min_dte", max_key="max_dte", path="wheel")
+        wheel_sources = {field: (f"markets.{normalized_market}.features.wheel.overrides.{symbol}.{direction}.{field}"
+                                 if field in overlay else
+                                 f"markets.{normalized_market}.features.wheel.{direction}.{field}"
+                                 if field in market_side else
+                                 f"markets.{normalized_market}.features.wheel.{field}"
+                                 if direction == "call" and field in authored else "system_defaults")
+                         for field in effective}
+        exists, value = True, effective if len(runtime_parts) == 4 else effective[runtime_parts[4]]
+        if len(runtime_parts) == 5:
+            wheel_sources = {runtime_parts[4]: wheel_sources[runtime_parts[4]]}
+    else:
+        exists, value = _path_get(cfg, runtime_parts)
     runtime_path = ".".join(runtime_parts)
     notes = [
         "config.yaml stores user overrides only; defaults are merged before runtime validation.",
         "Write permissions are not explained here because they live in options-monitor.env.",
     ]
-    if runtime_path != str(key):
+    if "covered_call" in parts:
         notes.append("covered_call in config.yaml maps to sell_call in generated runtime config.")
     return {
         "ok": True,
@@ -1259,6 +1405,7 @@ def explain_yaml_config_key(
         "exists": bool(exists),
         "value": value if exists else None,
         "source": "resolved_yaml" if exists else None,
+        **({"field_sources": wheel_sources} if wheel_sources is not None else {}),
         "evidence_scope": "configuration",
         "runtime_observed": False,
         "runtime_path": runtime_path,

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable
@@ -37,7 +38,12 @@ def _evidence_schema_state(conn: sqlite3.Connection) -> str:
     ).fetchone()
     if row is None:
         return "not_initialized"
-    return "initialized_v1" if int(row[0]) == _SCHEMA_VERSION and _EVIDENCE_TABLES <= tables else "unsupported_schema"
+    version = row[0]
+    return (
+        "initialized_v1"
+        if type(version) is int and version == _SCHEMA_VERSION and _EVIDENCE_TABLES <= tables
+        else "unsupported_schema"
+    )
 
 
 @dataclass(frozen=True)
@@ -103,7 +109,7 @@ def migrate_evidence_schema(conn: sqlite3.Connection, *, migrated_at_ms: int) ->
         "SELECT schema_version FROM performance_evidence_schema WHERE component = ?",
         (_SCHEMA_COMPONENT,),
     ).fetchone()
-    if row is not None and int(row[0]) != _SCHEMA_VERSION:
+    if row is not None and (type(row[0]) is not int or row[0] != _SCHEMA_VERSION):
         raise ValueError(f"unsupported evidence schema version: {row[0]}")
     conn.execute(
         """
@@ -182,17 +188,21 @@ class PerformanceEvidenceSQLiteRepository:
         if not self.db_path.exists():
             return "not_initialized"
         try:
-            with self._connect_readonly() as conn:
+            with closing(self._connect_readonly()) as conn:
+                conn.execute("BEGIN")
                 return _evidence_schema_state(conn)
         except sqlite3.DatabaseError:
             return "unsupported_schema"
 
     def read_all(self) -> EvidenceReadBundle:
-        state = self.schema_state()
-        if state != "initialized_v1":
-            return EvidenceReadBundle(schema_state=state)
+        if not self.db_path.exists():
+            return EvidenceReadBundle(schema_state="not_initialized")
         try:
-            with self._connect_readonly() as conn:
+            with closing(self._connect_readonly()) as conn:
+                conn.execute("BEGIN")
+                state = _evidence_schema_state(conn)
+                if state != "initialized_v1":
+                    return EvidenceReadBundle(schema_state=state)
                 return self._read_all_conn(conn)
         except (sqlite3.DatabaseError, ValueError, json.JSONDecodeError) as exc:
             return EvidenceReadBundle(schema_state="unsupported_schema", message=str(exc))
@@ -200,11 +210,14 @@ class PerformanceEvidenceSQLiteRepository:
     def read_fx_rates(self, *, conn: sqlite3.Connection | None = None) -> EvidenceReadBundle:
         if conn is not None:
             return EvidenceReadBundle("initialized_v1", fx_rates=self._read_fx_rates_conn(conn))
-        state = self.schema_state()
-        if state != "initialized_v1":
-            return EvidenceReadBundle(schema_state=state)
+        if not self.db_path.exists():
+            return EvidenceReadBundle(schema_state="not_initialized")
         try:
-            with self._connect_readonly() as conn:
+            with closing(self._connect_readonly()) as conn:
+                conn.execute("BEGIN")
+                state = _evidence_schema_state(conn)
+                if state != "initialized_v1":
+                    return EvidenceReadBundle(schema_state=state)
                 return EvidenceReadBundle("initialized_v1", fx_rates=self._read_fx_rates_conn(conn))
         except (sqlite3.DatabaseError, ValueError, json.JSONDecodeError) as exc:
             return EvidenceReadBundle(schema_state="unsupported_schema", message=str(exc))
@@ -328,7 +341,13 @@ class PerformanceEvidenceSQLiteRepository:
         )
 
     def _connect_readonly(self) -> sqlite3.Connection:
-        return sqlite3.connect(f"file:{self.db_path}?mode=ro", uri=True)
+        conn = sqlite3.connect(f"{self.db_path.as_uri()}?mode=ro", uri=True, timeout=5)
+        try:
+            conn.execute("PRAGMA query_only=ON")
+        except BaseException:
+            conn.close()
+            raise
+        return conn
 
     def _read_all_conn(self, conn: sqlite3.Connection) -> EvidenceReadBundle:
         marks = tuple(_mark_from_row(row) for row in conn.execute(_MARK_SELECT).fetchall())
@@ -437,15 +456,18 @@ def read_evaluation_facts(conn: sqlite3.Connection, table: str, *, accounts: tup
     }[table]
     params = ()
     if accounts:
-        owner = "lower(trim(coalesce(json_extract(raw_json,'$.raw.account'),json_extract(raw_json,'$.account'))))"
-        venue = "coalesce(json_extract(raw_json,'$.raw.broker'),json_extract(raw_json,'$.broker'))"
+        valid_obj = "(CASE WHEN typeof(raw_json) = 'text' AND json_valid(raw_json) = 1 THEN json_type(raw_json) = 'object' ELSE 0 END)"
+        owner = f"CASE WHEN {valid_obj} THEN lower(trim(coalesce(json_extract(raw_json,'$.raw.account'),json_extract(raw_json,'$.account')))) END"
+        venue = f"CASE WHEN {valid_obj} THEN coalesce(json_extract(raw_json,'$.raw.broker'),json_extract(raw_json,'$.broker')) END"
         condition = f"{owner} IN ({','.join('?' for _ in accounts)})"
         params = accounts
         if broker:
             condition += f" AND om_broker({venue}) IN (?, '')"
             params = (*accounts, broker)
         if table == "performance_fx_rate_facts":
-            condition = f"{owner} IS NULL OR ({condition})"  # public rates
+            condition = f"NOT {valid_obj} OR {owner} IS NULL OR ({condition})"  # public or unreadable rates
+        else:
+            condition = f"NOT {valid_obj} OR ({condition})"  # unreadable marks stay local to their instrument
         query = query.replace("ORDER BY", f"WHERE {condition} ORDER BY")
     result = []
     for row in conn.execute(query, params):
@@ -454,8 +476,14 @@ def read_evaluation_facts(conn: sqlite3.Connection, table: str, *, accounts: tup
             payload = fact.normalized_payload()
             if isinstance(fact, ValuationMarkFact):
                 payload["instrument_key"] = fact.instrument.instrument_key
-        except (TypeError, ValueError, KeyError):
-            payload = {**dict(row), "_invalid_fact": True}
+        except (TypeError, ValueError, KeyError, ArithmeticError):
+            payload = {
+                **{
+                    k: (f"<blob:{v.hex()}>" if isinstance(v, (bytes, bytearray)) else v)
+                    for k, v in dict(row).items()
+                },
+                "_invalid_fact": True,
+            }
         result.append(payload)
     return result
 

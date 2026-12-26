@@ -57,6 +57,25 @@ def fee_target_from_trusted_payload(
     )
 
 
+def _decode_trade_rows(rows: Sequence[dict[str, Any] | TradeEvent]) -> list[TradeEvent]:
+    events = []
+    for row in rows:
+        try:
+            events.append(row if isinstance(row, TradeEvent) else TradeEvent.from_dict(row))
+        except (TypeError, ValueError):
+            continue
+    return events
+
+
+def preload_fee_selection(repo: Any) -> dict[str, Any]:
+    """Share decoded history only within one recovery or selection pass."""
+    candidate = getattr(repo, "primary_repo", repo)
+    return {
+        "preloaded_trade_rows": _decode_trade_rows(candidate.list_trade_events()),
+        "preloaded_stock_rows": list(candidate.list_assigned_stock_events()),
+    }
+
+
 def recover_order_fee_targets(
     repo: Any,
     *,
@@ -64,6 +83,8 @@ def recover_order_fee_targets(
     allowed_futu_account_ids: Sequence[str] | None = None,
     selection_after: str | None = None,
     max_orders: int | None = None,
+    preloaded_trade_rows: Sequence[TradeEvent] | None = None,
+    preloaded_stock_rows: Sequence[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Rebuild pending order targets from durable fee facts, without a lookback."""
 
@@ -75,6 +96,8 @@ def recover_order_fee_targets(
         account=account_value,
         start_ms=None,
         end_exclusive_ms=None,
+        preloaded_trade_rows=preloaded_trade_rows,
+        preloaded_stock_rows=preloaded_stock_rows,
     )
     if allowed_futu_account_ids is not None:
         allowed = {str(value or "").strip() for value in allowed_futu_account_ids}
@@ -112,7 +135,7 @@ def sync_order_fees(
     sleep_fn: Callable[[float], None] = time.sleep,
     target_identity: Sequence[str] | None = None,
     timing: dict[str, Any] | None = None,
-    preloaded_trade_rows: Sequence[dict[str, Any]] | None = None,
+    preloaded_trade_rows: Sequence[dict[str, Any] | TradeEvent] | None = None,
     preloaded_stock_rows: Sequence[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Run canonical ledger selection, normalized provider admission, and enrichment."""
@@ -360,27 +383,17 @@ def _select_candidates(
     start_ms: int | None,
     end_exclusive_ms: int | None,
     target_identity: tuple[str, str, str, str] | None = None,
-    preloaded_trade_rows: Sequence[dict[str, Any]] | None = None,
+    preloaded_trade_rows: Sequence[dict[str, Any] | TradeEvent] | None = None,
     preloaded_stock_rows: Sequence[dict[str, Any]] | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     candidate = getattr(repo, "primary_repo", repo)
-    trade_rows = (
-        list(preloaded_trade_rows)
-        if preloaded_trade_rows is not None
-        else list(candidate.list_trade_events())
+    events = _decode_trade_rows(
+        preloaded_trade_rows if preloaded_trade_rows is not None else candidate.list_trade_events()
     )
     stock_rows = (
-        list(preloaded_stock_rows)
-        if preloaded_stock_rows is not None
-        else list(candidate.list_assigned_stock_events())
+        preloaded_stock_rows if preloaded_stock_rows is not None else candidate.list_assigned_stock_events()
     )
-    events: list[TradeEvent] = []
     issues: list[dict[str, Any]] = []
-    for row in trade_rows:
-        try:
-            events.append(TradeEvent.from_dict(row))
-        except (TypeError, ValueError):
-            continue
     voided = {
         str(event.target_event_id)
         for event in events
@@ -407,7 +420,7 @@ def _select_candidates(
                     blocked_identities.add(identity)
                 if (target_identity is None or identity == target_identity) and _in_range(event.event_time_ms, start_ms, end_exclusive_ms):
                     issues.append({"event_kind": "stock_settlement", "event_id": event.event_id, "reason": problem})
-            else:
+            elif target_identity is None or identity == target_identity:
                 grouped.setdefault(identity, []).append(("stock_settlement", settlement))
         broker_close_anchor = bool((event.raw_payload or {}).get("pending_close_event_id"))
         if (zero_option_fee_lifecycle_reason(event) or settlement is not None) and not broker_close_anchor:
@@ -450,7 +463,8 @@ def _select_candidates(
                     }
                 )
             continue
-        grouped.setdefault(identity, []).append(("option_trade", event))
+        if target_identity is None or identity == target_identity:
+            grouped.setdefault(identity, []).append(("option_trade", event))
     for raw in stock_rows:
         row = dict(raw)
         if (
@@ -497,7 +511,8 @@ def _select_candidates(
                     }
                 )
             continue
-        grouped.setdefault(identity, []).append(("assigned_stock_sale", row))
+        if target_identity is None or identity == target_identity:
+            grouped.setdefault(identity, []).append(("assigned_stock_sale", row))
 
     candidates: list[dict[str, Any]] = []
     target_seen = False
@@ -506,8 +521,6 @@ def _select_candidates(
             continue
         times = [_time_ms(value) for _kind, value in typed_rows]
         if target_identity is not None:
-            if identity != target_identity:
-                continue
             target_seen = True
         elif not any(
             _in_range(value, start_ms, end_exclusive_ms)
@@ -798,4 +811,4 @@ def canonical_decimal(value: Decimal) -> str:
     return format(value.quantize(Decimal("0.000001")), "f")
 
 
-__all__ = ["fee_target_from_trusted_payload", "recover_order_fee_targets", "sync_order_fees"]
+__all__ = ["fee_target_from_trusted_payload", "preload_fee_selection", "recover_order_fee_targets", "sync_order_fees"]

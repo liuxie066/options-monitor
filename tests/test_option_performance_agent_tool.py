@@ -7,7 +7,6 @@ import pytest
 
 from src.application.agent_tool_contracts import AgentToolError
 from src.application.agent_tools import positions
-from src.application.bot import tools as bot_tools
 from src.application.performance.service import _metric_semantics, REPORT_SCHEMA_VERSION, OptionPerformanceReadError
 
 
@@ -286,9 +285,10 @@ def test_option_performance_tool_schema_exposes_only_the_frozen_inputs() -> None
         "basis", "view", "group_by", "symbol", "limit", "cursor",
         "eval_view", "eval_strategy", "eval_symbol", "window_kind", "start_at_ms", "end_at_ms",
     }
+    assert "include_rows" not in tool.bot_input_fields
 
-    payload, error = bot_tools.build_tool_payload(
-        "option_performance_report", {"period": "month", "month": "2026-08", "include_rows": True}
-    )
-    assert payload is None
-    assert "include_rows" in str(error)
+
+def test_evaluation_output_contract_declares_row_page() -> None:
+    contract = positions.OPTION_PERFORMANCE_REPORT_TOOL.resolve_output_contract({"basis": "evaluation"})
+    assert "row_page" in contract["model_value_fields"]
+    assert "row_page" in contract["model_preview_fields"]

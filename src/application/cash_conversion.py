@@ -5,7 +5,7 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any, Mapping
 
-from domain.domain.fx_quote_policy import CALENDAR_EVIDENCE
+from domain.domain.fx_quote_policy import calendar_evidence
 from domain.domain.ledger.cash_facts import cash_facts_for_trade_event
 from domain.domain.ledger.economics import fee_fact_from_persisted_evidence
 from domain.domain.ledger.events import TradeEvent
@@ -247,7 +247,7 @@ def build_cash_conversion(
     if conversion_method == MARKET_CASH_FX_METHOD and isinstance(selected_rate, FXRateFact):
         result.update(
             source_timestamp_verified=True,
-            fx_calendar=dict(CALENDAR_EVIDENCE),
+            fx_calendar=calendar_evidence(),
             rate_quote_quality=market_cash_fx_quality(selected_rate, at_ms=int(effective_at_ms)),
         )
     if isinstance(selected_rate, FXRateFact):

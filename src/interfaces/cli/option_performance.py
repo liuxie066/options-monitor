@@ -28,6 +28,7 @@ from src.application.ledger.api import (
 from src.application.performance.service import build_option_period_performance
 from src.application.performance.query_contracts import EVALUATION_FILTERS, EVALUATION_VIEWS, EVALUATION_STRATEGIES, PERFORMANCE_PERIODS
 from src.application.performance.query_contracts import PerformanceQueryError
+from src.application.runtime_config_freshness import infer_runtime_config_market
 from src.interfaces.cli.ledger_write_safety import (
     add_write_flags,
     guard_ledger_write,
@@ -39,9 +40,17 @@ _REPORT_TZ = ZoneInfo("Asia/Shanghai")
 
 
 def _add_config_args(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument("--config-key", choices=["us", "hk"], default="us")
+    parser.add_argument("--config-key", choices=["us", "hk"], default=None)
     parser.add_argument("--config-path", default=None)
     parser.add_argument("--data-config", default=None)
+
+
+def _effective_config_key(args: argparse.Namespace) -> str | None:
+    if args.config_key not in (None, ""):
+        return args.config_key
+    if isinstance(args.config_path, (str, Path)) and bool(str(args.config_path).strip()):
+        return None
+    return "us"
 
 
 def _add_config_scope_args(parser: argparse.ArgumentParser) -> None:
@@ -88,6 +97,11 @@ def add_option_performance_commands(subparsers: argparse._SubParsersAction) -> N
     report.add_argument("--window-kind", choices=["observation", "statement"], default=None)
     report.add_argument("--start-at-ms", type=int, default=None)
     report.add_argument("--end-at-ms", type=int, default=None)
+    report.add_argument("--view", default=None)
+    report.add_argument("--group-by", default=None)
+    report.add_argument("--symbol", default=None)
+    report.add_argument("--limit", type=int, default=None)
+    report.add_argument("--cursor", default=None)
 
     serve = sub.add_parser("serve", help="serve the canonical read-only query on authenticated loopback HTTP")
     _add_config_args(serve)
@@ -139,7 +153,7 @@ def add_option_performance_commands(subparsers: argparse._SubParsersAction) -> N
 
 def _scope_payload(args: argparse.Namespace) -> dict[str, Any]:
     return {
-        "config_key": args.config_key,
+        "config_key": _effective_config_key(args),
         "config_path": args.config_path,
         "data_config": args.data_config,
         "account": args.account,
@@ -170,13 +184,18 @@ def _report_payload(args: argparse.Namespace) -> dict[str, Any]:
 
 def _import_evidence(args: argparse.Namespace) -> dict[str, Any]:
     payload = {
-        "config_key": args.config_key,
+        "config_key": _effective_config_key(args),
         "config_path": args.config_path,
         "data_config": args.data_config,
     }
     config_path, cfg = load_runtime_config(
         config_key=payload["config_key"],
         config_path=payload.get("config_path"),
+    )
+    resolved_config_key = (
+        payload["config_key"]
+        or infer_runtime_config_market(config_path=config_path, config=cfg)
+        or "us"
     )
     portfolio_cfg = cfg.get("portfolio") if isinstance(cfg.get("portfolio"), dict) else {}
     data_config_path = resolve_public_data_config_path(payload, portfolio_cfg)
@@ -209,7 +228,7 @@ def _import_evidence(args: argparse.Namespace) -> dict[str, Any]:
     data["dry_run"] = not bool(args.apply)
     data["source_file"] = mask_path(file_path)
     data["scope"] = {
-        "config_key": payload["config_key"],
+        "config_key": resolved_config_key,
     }
     data["meta"] = {
         "config_path": mask_path(config_path),
@@ -247,13 +266,18 @@ def _migrate_cash_conversion(args: argparse.Namespace, *, correct: bool) -> dict
             )["write_requested"]
         )
     payload = {
-        "config_key": args.config_key,
+        "config_key": _effective_config_key(args),
         "config_path": args.config_path,
         "data_config": args.data_config,
     }
     config_path, cfg = load_runtime_config(
         config_key=payload["config_key"],
         config_path=payload.get("config_path"),
+    )
+    resolved_config_key = (
+        payload["config_key"]
+        or infer_runtime_config_market(config_path=config_path, config=cfg)
+        or "us"
     )
     portfolio_cfg = cfg.get("portfolio") if isinstance(cfg.get("portfolio"), dict) else {}
     data_config_path = resolve_public_data_config_path(payload, portfolio_cfg)
@@ -315,7 +339,7 @@ def _migrate_cash_conversion(args: argparse.Namespace, *, correct: bool) -> dict
         data["corrected_conversion_count"] = data["migrated_conversion_count"]
         data["audit_id"] = data.get("batch_id") if apply else None
     data["scope"] = {
-        "config_key": payload["config_key"],
+        "config_key": resolved_config_key,
         "account": str(args.account or "").strip().lower() or None,
         "broker": str(args.broker or "").strip() or None,
         "start_date": str(args.start_date or "").strip() or None,
@@ -342,7 +366,7 @@ def handle_option_performance_command(args: argparse.Namespace) -> dict[str, Any
 
         try:
             server = create_performance_query_server(
-                config_key=args.config_key, config_path=args.config_path,
+                config_key=_effective_config_key(args), config_path=args.config_path,
                 data_config=args.data_config, port=args.port,
                 token=os.environ.get("OM_PERFORMANCE_SERVICE_TOKEN", ""),
                 **({"evidence_file": args.evidence_file} if getattr(args, "evidence_file", None) else {}),
@@ -357,17 +381,47 @@ def handle_option_performance_command(args: argparse.Namespace) -> dict[str, Any
         return {"status": "stopped"}
 
     if args.option_performance_command == "report":
+        presentation_keys = ("view", "group_by", "symbol", "limit", "cursor")
+        presentation_args = {
+            key: getattr(args, key)
+            for key in presentation_keys
+            if getattr(args, key, None) is not None
+        }
         try:
-            data, _warnings, _meta = option_performance_report_tool(
-                _report_payload(args),
-                load_runtime_config=load_runtime_config,
-                resolve_public_data_config_path=resolve_public_data_config_path,
-                normalize_broker=normalize_broker,
-                resolve_option_positions_repo=open_performance_query_ledger_from_data_config,
-                build_option_period_performance=build_option_period_performance,
-                repo_base=repo_base,
-                mask_path=mask_path,
-            )
+            if presentation_args:
+                if args.basis == "evaluation":
+                    raise AgentToolError("INPUT_ERROR", "Evaluation does not use legacy row pagination.")
+                from src.application.agent_tools.performance_presentation import present_option_performance
+
+                base_payload = {k: v for k, v in _report_payload(args).items() if v is not None}
+                if not args.include_rows:
+                    base_payload.pop("include_rows", None)
+                req_payload = {**base_payload, **presentation_args}
+                data, _warnings, _meta = present_option_performance(
+                    req_payload,
+                    query=lambda request, now_ms=None: option_performance_report_tool(
+                        request,
+                        now_ms=now_ms,
+                        load_runtime_config=load_runtime_config,
+                        resolve_public_data_config_path=resolve_public_data_config_path,
+                        normalize_broker=normalize_broker,
+                        resolve_option_positions_repo=open_performance_query_ledger_from_data_config,
+                        build_option_period_performance=build_option_period_performance,
+                        repo_base=repo_base,
+                        mask_path=mask_path,
+                    ),
+                )
+            else:
+                data, _warnings, _meta = option_performance_report_tool(
+                    _report_payload(args),
+                    load_runtime_config=load_runtime_config,
+                    resolve_public_data_config_path=resolve_public_data_config_path,
+                    normalize_broker=normalize_broker,
+                    resolve_option_positions_repo=open_performance_query_ledger_from_data_config,
+                    build_option_period_performance=build_option_period_performance,
+                    repo_base=repo_base,
+                    mask_path=mask_path,
+                )
         except PerformanceQueryError as exc:
             raise AgentToolError(exc.code, exc.message, hint=exc.hint, details=exc.details) from exc
         return data

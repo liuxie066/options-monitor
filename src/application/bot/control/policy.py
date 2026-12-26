@@ -144,10 +144,40 @@ def _truthy_env(name: str, explicit: bool | None) -> bool:
 class ReplyAuthorizationError(ValueError):
     """A local authorization block is not an ambiguous provider outcome."""
 
-    def __init__(self, message: str, *, provider_attempted: bool = False, error_code: str | None = None):
+    def __init__(
+        self,
+        message: str,
+        *,
+        provider_attempted: bool = False,
+        error_code: str | None = None,
+        revoked: bool = True,
+    ):
         super().__init__(message)
         self.provider_attempted = provider_attempted
         self.error_code = error_code
+        self.revoked = bool(revoked)
+
+
+_TEMPORARY_CHANNEL_ERROR_CODES = frozenset(
+    {"CHANNEL_DISABLED", "CHANNEL_RECEIVE_DISABLED", "CHANNEL_PLUGIN_NOT_INSTALLED"}
+)
+
+
+def _reject_nonfinite_json(token: str) -> Any:
+    raise ValueError(f"non-finite JSON constant: {token}")
+
+
+def _is_temporary_io_error(exc: BaseException, *, scope_error_cls: type[BaseException]) -> bool:
+    seen: set[int] = set()
+    cur: BaseException | None = exc
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        if isinstance(cur, OSError) and not isinstance(cur, FileNotFoundError):
+            return True
+        if isinstance(cur, scope_error_cls) and getattr(cur, "temporary", False):
+            return True
+        cur = cur.__cause__
+    return False
 
 
 def check_reply_authorization(record: dict[str, Any], *, channel: str,
@@ -155,7 +185,8 @@ def check_reply_authorization(record: dict[str, Any], *, channel: str,
                               config_key: str | None, config_path: str | None,
                               bot_config_path: str | None, transport_identity: str | None = None,
                               allow_unscoped: bool = False) -> None:
-    from src.application.bot.config_scope import resolve_replay_authorization, reply_destination
+    from pathlib import Path
+    from src.application.bot.config_scope import BotConfigScopeError, resolve_replay_authorization, reply_destination
     from src.application.bot.control.contracts import BotInboundRequest
 
     try:
@@ -167,7 +198,7 @@ def check_reply_authorization(record: dict[str, Any], *, channel: str,
             raise ValueError("reply sender identity changed")
         enforce_sender_allowed(channel=channel, sender_id=str(frozen.get("sender_id") or ""),
                                allowed_senders=current_allowed_senders())
-        payload = json.loads(record.get("payload_json") or "null")
+        payload = json.loads(record.get("payload_json") or "null", parse_constant=_reject_nonfinite_json)
         if not isinstance(payload, dict):
             raise ValueError("reply payload unavailable")
         if frozen.get("destination") != reply_destination(channel, payload):
@@ -176,11 +207,23 @@ def check_reply_authorization(record: dict[str, Any], *, channel: str,
             raise ValueError("reply message identity changed")
         if channel == "wechat" and payload.get("to_user_id") != frozen.get("sender_id"):
             raise ValueError("reply recipient identity changed")
+        reply_ctx: dict[str, Any] = {"reply_sender_identity": transport_identity}
+        wechat_chat_key: str | None = None
+        if channel == "wechat":
+            if payload.get("group_id"):
+                reply_ctx["group_id"] = payload.get("group_id")
+            wechat_chat_key = str(payload.get("chat_key") or "").strip() or None
+            if wechat_chat_key is None:
+                conv_id = str(frozen.get("conversation_id") or "").strip()
+                if conv_id.startswith("wechat:") and len(conv_id) > len("wechat:"):
+                    wechat_chat_key = conv_id[len("wechat:"):].strip() or None
+            if wechat_chat_key:
+                reply_ctx["chat_key"] = wechat_chat_key
         request = BotInboundRequest(
             text="", channel=channel, sender_id=frozen["sender_id"],
             conversation_id=frozen.get("conversation_id"), message_id=frozen.get("message_id"),
             config_key=config_key, config_path=config_path, bot_config_path=bot_config_path,
-            reply_context={"reply_sender_identity": transport_identity})
+            reply_context=reply_ctx)
         if not (config_key or config_path):
             from src.application.bot.control.config_loader import load_bot_config
             from src.application.bot.control.settings import BotSettings, request_with_default_market_scope
@@ -189,25 +232,67 @@ def check_reply_authorization(record: dict[str, Any], *, channel: str,
             request = request_with_default_market_scope(request, BotSettings.from_runtime_config(cfg))
         if frozen.get("scope") is None and allow_unscoped:
             # This exception sends only the new live result through its original explicit route.
-            from pathlib import Path
             def same_path(a, b):
                 return (str(Path(a).expanduser().resolve()) if a else None) == (str(Path(b).expanduser().resolve()) if b else None)
             if frozen.get("config_key") != request.config_key or not same_path(frozen.get("config_path"), request.config_path) or not same_path(frozen.get("bot_config_path"), bot_config_path):
                 raise ValueError("live reply route changed")
+            if channel == "wechat":
+                is_analysis_route = str(record.get("reply_route") or "") == "analysis"
+                if frozen.get("binding_generation") is not None or is_analysis_route:
+                    state_dir_raw = str(transport_identity or "").strip()
+                    if not state_dir_raw:
+                        raise ValueError("wechat binding identity missing")
+                    from src.application.channels.wechat_clawbot.state_store import WechatClawbotStateStore
+
+                    live_bg = WechatClawbotStateStore(Path(state_dir_raw)).resolve_binding_generation(
+                        sender_id=str(frozen.get("sender_id") or ""),
+                        group_id=str(payload.get("group_id") or "").strip() or None,
+                        chat_key=wechat_chat_key,
+                        require_group=bool(payload.get("group_id")),
+                        propagate_io_error=True,
+                    )
+                    if not live_bg or live_bg != frozen.get("binding_generation"):
+                        raise ValueError("wechat binding generation changed")
             return
         current = resolve_replay_authorization(request)
+        if channel == "wechat" and str(record.get("reply_route") or "") == "analysis":
+            if not current.get("binding_generation"):
+                raise ValueError("wechat analysis reply requires active binding")
         if not frozen.get("scope") or any(frozen.get(key) != value for key, value in current.items()):
             raise ValueError("reply authority changed")
-    except (AgentToolError, OSError, RuntimeError, ValueError, KeyError, TypeError) as exc:
-        raise ReplyAuthorizationError("reply authorization unavailable",
-            error_code=exc.code if isinstance(exc, AgentToolError) else None) from exc
+    except ReplyAuthorizationError:
+        raise
+    except OSError as exc:
+        is_temp = not isinstance(exc, FileNotFoundError)
+        raise ReplyAuthorizationError(
+            "reply authorization temporarily unavailable" if is_temp else "reply authorization unavailable",
+            revoked=not is_temp,
+        ) from exc
+    except BotConfigScopeError as exc:
+        is_temp = _is_temporary_io_error(exc, scope_error_cls=BotConfigScopeError)
+        raise ReplyAuthorizationError(
+            "reply authorization temporarily unavailable" if is_temp else "reply authorization unavailable",
+            revoked=not is_temp,
+        ) from exc
+    except AgentToolError as exc:
+        is_temp = exc.code in _TEMPORARY_CHANNEL_ERROR_CODES or _is_temporary_io_error(
+            exc, scope_error_cls=BotConfigScopeError
+        )
+        raise ReplyAuthorizationError(
+            "reply authorization unavailable",
+            error_code=exc.code,
+            revoked=not is_temp,
+        ) from exc
+    except (RuntimeError, ValueError, KeyError, TypeError) as exc:
+        is_temp = _is_temporary_io_error(exc, scope_error_cls=BotConfigScopeError)
+        raise ReplyAuthorizationError("reply authorization unavailable", revoked=not is_temp) from exc
 
 
-def reply_authorization_predicate(check: Callable[[dict[str, Any]], None]) -> Callable[[dict[str, Any]], bool]:
-    def allowed(record: dict[str, Any]) -> bool:
+def reply_authorization_predicate(check: Callable[[dict[str, Any]], None]) -> Callable[[dict[str, Any]], bool | str]:
+    def allowed(record: dict[str, Any]) -> bool | str:
         try:
             check(record)
-        except ReplyAuthorizationError:
-            return False
+        except ReplyAuthorizationError as exc:
+            return False if exc.revoked else "temporary_unavailable"
         return True
     return allowed

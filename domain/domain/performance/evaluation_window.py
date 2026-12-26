@@ -99,14 +99,35 @@ def evaluation_calendar_window(kind, base):
                    valuation_open_at_ms=at - 1)
 
 
+def _has_evidence_refs(row, field="evidence_refs"):
+    refs = row.get(field)
+    return isinstance(refs, list) and bool(refs) and all(isinstance(v, str) and v.strip() for v in refs)
+
+
 def inception_window(period, facts, accounts, broker):
     from dataclasses import replace
     from zoneinfo import ZoneInfo
 
-    bindings = [r for r in facts.get("physical_account_bindings", []) if r["account"] in accounts
-                and (not broker or r["broker"] == broker)]
+    raw = facts.get("physical_account_bindings")
+    if raw is None:
+        raw = []
+    if not isinstance(raw, list) or any(not isinstance(r, dict) for r in raw):
+        raise ValueError("strategy_inception_unverified")
+    raw_bindings = [r for r in raw if r.get("account") in accounts
+                    and (not broker or r.get("broker") == broker)]
+    by_scope = {}
+    for row in raw_bindings:
+        if any(not isinstance(row.get(k), str) or not row[k].strip() for k in ("account", "broker", "currency")):
+            raise ValueError("strategy_inception_unverified")
+        identity = (row["account"], row["broker"], row["currency"])
+        if identity in by_scope and by_scope[identity] != row:
+            raise ValueError("strategy_inception_unverified")
+        by_scope[identity] = row
+    bindings = list(by_scope.values())
     if ({r["account"] for r in bindings} != set(accounts) or not bindings or any(
-            type(r.get("strategy_inception_at_ms")) is not int or not r.get("strategy_inception_evidence_refs")
+            r.get("_binding_conflict")
+            or type(r.get("strategy_inception_at_ms")) is not int
+            or not _has_evidence_refs(r, "strategy_inception_evidence_refs")
             or r.get("strategy_history_complete_verified") is not True
             or not 0 < r["strategy_inception_at_ms"] < period.effective_end_exclusive_at_ms for r in bindings)):
         raise ValueError("strategy_inception_unverified")

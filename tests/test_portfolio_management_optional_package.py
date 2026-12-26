@@ -31,7 +31,8 @@ def _run(code: str) -> None:
 
 @pytest.mark.parametrize("entry,args", [
     ("src.interfaces.cli.main", ["help"]),
-    ("src.interfaces.agent.cli", ["spec"]),
+    ("src.interfaces.cli.main", ["--version", "--json"]),
+    ("src.interfaces.cli.main", ["--schema"]),
 ])
 def test_core_public_startup_without_plugin(entry, args):
     _run(ABSENT_PLUGIN + f'''
@@ -50,12 +51,12 @@ from src.application.portfolio_management import (
 from src.infrastructure.portfolio_management_client import (
     PortfolioManagementClient, PortfolioManagementError,
     PortfolioManagementUnavailableError, PortfolioManagementProtocolError,
-    resolve_portfolio_service_origin, validate_holdings_refresh_response,
+    resolve_portfolio_service_origin, _validate_valuation_evidence_response,
 )
 assert resolve_portfolio_service_origin("http://localhost:8765") == "http://localhost:8765"
 assert resolve_portfolio_management_client({}) == PORTFOLIO_MANAGEMENT_DISABLED
 try:
-    validate_holdings_refresh_response({}, requested_account="sample", requested_request_id="r1")
+    _validate_valuation_evidence_response({}, requested_accounts=["sample"])
 except PortfolioManagementProtocolError:
     pass
 else:
@@ -110,4 +111,17 @@ def test_injected_client_still_bypasses_optional_package():
 from src.application.portfolio_management import resolve_portfolio_management_client
 client = object()
 assert resolve_portfolio_management_client({}, client=client) is client
+''')
+
+
+def test_application_maps_missing_plugin_without_exposing_retired_reads():
+    _run(ABSENT_PLUGIN + '''
+from src.application.portfolio_assignment_scenario import read_portfolio_valuation_evidence, PortfolioEvidenceReadError
+try:
+    read_portfolio_valuation_evidence(accounts=["lx"], supplemental_codes=[],
+        runtime_config={"portfolio_management": {"enabled": True}})
+except PortfolioEvidenceReadError as exc:
+    assert exc.code == "PORTFOLIO_MANAGEMENT_UNAVAILABLE"
+else:
+    raise AssertionError("missing plugin was accepted")
 ''')

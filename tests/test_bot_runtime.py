@@ -10,7 +10,6 @@ from src.application.bot.control.contracts import BotInboundRequest
 from src.application.bot.control.runtime import handle_bot_turn
 from src.application.bot.control.renderer import render_canonical_tool_result
 from src.application.bot.control.settings import BotSettings
-from src.application.bot.contracts import AppResult
 
 
 def _request(tmp_path: Path, text: str, *, message_id: str = "m_runtime") -> BotInboundRequest:
@@ -33,47 +32,22 @@ def test_bot_settings_expose_only_the_real_enabled_choice() -> None:
     ).enabled is True
 
 
-def test_freeform_turn_goes_directly_to_bot(monkeypatch, tmp_path: Path) -> None:
-    from src.application.bot.control import inbound_service
+@pytest.mark.parametrize("text", ["7月收益", "结论呢"])
+def test_unknown_source_freeform_and_replay_never_execute(monkeypatch, tmp_path, text):
+    from src.application.bot import channel_facade
 
-    captured: list[dict[str, Any]] = []
+    def forbidden(*args, **kwargs):
+        pytest.fail("unexpected model or business execution")
 
-    def fake_bot(**kwargs: Any) -> AppResult:
-        captured.append(dict(kwargs))
-        return AppResult(status="answered", user_response="7 月收益主要来自权利金。")
-
-    monkeypatch.setattr(inbound_service, "run_channel_request", fake_bot)
-    result = handle_bot_turn(
-        _request(tmp_path, "7月收益"),
-        allowed_senders="u_runtime",
-        settings=BotSettings(enabled=True),
-    )
-
-    assert result.ok is True
-    assert result.response_text == "7 月收益主要来自权利金。"
-    assert result.trace["route"] == "bot"
-    assert result.meta["bot"]["route"] == "bot"
-    assert captured[0]["conversation_id"] == "c_runtime"
-
-
-def test_followup_text_is_not_reparsed_as_a_business_intent(monkeypatch, tmp_path: Path) -> None:
-    from src.application.bot.control import inbound_service
-
-    captured: list[str] = []
-
-    def fake_bot(**kwargs: Any) -> AppResult:
-        captured.append(str(kwargs["user_message"]))
-        return AppResult(status="answered", user_response="结论是收益集中于两个标的。")
-
-    monkeypatch.setattr(inbound_service, "run_channel_request", fake_bot)
-    result = handle_bot_turn(
-        _request(tmp_path, "结论呢", message_id="m_followup"),
-        allowed_senders="u_runtime",
-        settings=BotSettings(enabled=True),
-    )
-
-    assert captured == ["结论呢"]
-    assert result.response_text == "结论是收益集中于两个标的。"
+    monkeypatch.setattr(channel_facade, "run_channel_request", forbidden)
+    for replay in (False, True):
+        result = handle_bot_turn(_request(tmp_path, text), allowed_senders="u_runtime",
+                                 settings=BotSettings(enabled=True), execute_tool_fn=forbidden)
+        assert not result.response_text
+        if replay:
+            assert not result.ok and result.error["code"] == "CHANNEL_NOT_READY"
+        else:
+            assert result.ok and result.status == "ignored"
 
 
 def test_slash_command_keeps_deterministic_control_path(tmp_path: Path) -> None:
@@ -93,29 +67,6 @@ def test_slash_command_keeps_deterministic_control_path(tmp_path: Path) -> None:
     assert result.ok is True
     assert result.trace["route"] != "bot"
     assert calls
-
-
-def test_duplicate_freeform_message_reuses_audited_response(monkeypatch, tmp_path: Path, example_config_path) -> None:
-    monkeypatch.setenv("OM_RUNTIME_ROOT", str(example_config_path.parent))
-    (tmp_path / "config.bot.json").write_text('{"bot":{"enabled":false}}')
-    from src.application.bot.control import inbound_service
-
-    calls = 0
-
-    def fake_bot(**_kwargs: Any) -> AppResult:
-        nonlocal calls
-        calls += 1
-        return AppResult(status="answered", user_response="第一次回答。")
-
-    monkeypatch.setattr(inbound_service, "run_channel_request", fake_bot)
-    request = _request(tmp_path, "最近有哪些风险？", message_id="m_duplicate")
-    settings = BotSettings(enabled=True)
-    first = handle_bot_turn(request, allowed_senders="u_runtime", settings=settings)
-    second = handle_bot_turn(request, allowed_senders="u_runtime", settings=settings)
-
-    assert calls == 1
-    assert first.response_text == second.response_text
-    assert second.meta["idempotent_replay"] is True
 
 
 @pytest.mark.parametrize("status,fee_mode", [("observed", "actual"), ("partial", "actual"), ("estimated", "simulated")])

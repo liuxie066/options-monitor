@@ -2869,12 +2869,16 @@ def test_formal_prefetch_fails_closed_on_planning_identity_error(
         )
 
 
+@pytest.mark.parametrize("native_deadline", [False, True])
 def test_opening_chain_warmup_reuses_exact_plan_and_accounts_for_each_shard(
     tmp_path: Path,
-    monkeypatch,
+    monkeypatch, native_deadline,
 ) -> None:
     expirations = ["2026-09-18", "2026-10-16", "2026-11-20"]
     requests = []
+    clock = [time.monotonic()]
+    if native_deadline:
+        monkeypatch.setattr(mod, "time", SimpleNamespace(monotonic=lambda: clock[0]))
 
     monkeypatch.setattr(mod, "build_account_runtime_config", lambda **kwargs: {"account": kwargs["account"]})
     monkeypatch.setattr(
@@ -2927,7 +2931,7 @@ def test_opening_chain_warmup_reuses_exact_plan_and_accounts_for_each_shard(
 
     class Pool:
         def get_gateway(self, **_kwargs):
-            return object()
+            return object.__new__(mod.futu_gateway.FutuGateway) if native_deadline else object()
 
         def mark_success(self):
             pass
@@ -2944,12 +2948,14 @@ def test_opening_chain_warmup_reuses_exact_plan_and_accounts_for_each_shard(
 
     def fetch_option_chains(*, request, **_kwargs):
         requests.append(request)
-        expiration = request.expirations[0]
-        status = statuses[len(requests) - 1]
+        if native_deadline:
+            clock[0] += 31
+        states = {expiry: statuses[expirations.index(expiry)] for expiry in request.expirations}
+        status = list(states.values())[-1]
         return SimpleNamespace(
             opend_call_count=0 if status == "cache" else 1,
             rate_gate_wait_sec=0.25 if status == "fetched" else 0.0,
-            expiration_statuses={expiration: status},
+            expiration_statuses=states,
             error_code="provider_error" if status == "stale_cache" else None,
             source_outcome="provider_error" if status == "stale_cache" else "success_rows",
             errors=[{"error_code": "provider_error"}] if status == "stale_cache" else [],
@@ -2971,13 +2977,17 @@ def test_opening_chain_warmup_reuses_exact_plan_and_accounts_for_each_shard(
         lock_release_by_utc=stop,
     )
 
-    assert [request.expirations for request in requests] == [[item] for item in expirations]
-    assert summary["status"] == "degraded"
+    if native_deadline:
+        assert [request.expirations for request in requests] == [expirations[:2]]
+        assert summary["status"] == "deadline_reached"
+    else:
+        assert [request.expirations for request in requests] == [[item] for item in expirations]
+        assert summary["status"] == "degraded"
     assert summary["planned_shards"] == 3
     assert summary["cache_hit_shards"] == 1
     assert summary["fetched_shards"] == 1
-    assert summary["failed_shards"] == 1
-    assert summary["deadline_skipped_shards"] == 0
+    assert summary["failed_shards"] == int(not native_deadline)
+    assert summary["deadline_skipped_shards"] == int(native_deadline)
     assert summary["option_contract_snapshot_requested_codes"] == 0
     assert sum(summary[key] for key in (
         "cache_hit_shards",
@@ -3112,21 +3122,6 @@ def test_opening_chain_warmup_discards_failed_symbol_tasks_and_continues(
         "resolve_symbol_identity",
         lambda symbol: SimpleNamespace(futu_code=f"US.{symbol}"),
     )
-
-    class Pool:
-        def get_gateway(self, **_kwargs):
-            return object()
-
-        def mark_success(self):
-            pass
-
-        def mark_failure(self, _error):
-            pass
-
-        def close_registered(self):
-            pass
-
-    monkeypatch.setattr(mod, "ThreadLocalFutuGatewayPool", Pool)
 
     def fetch_option_chains(*, request, **_kwargs):  # type: ignore[no-untyped-def]
         fetched.append(request.symbol)

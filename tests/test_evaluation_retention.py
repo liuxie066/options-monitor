@@ -22,7 +22,7 @@ from test_evaluation_dispatch import call_bot
 from test_evaluation_inventory_proof import direct_sale, settlement
 from test_evaluation_phase1 import BATCH, DAY, END, SCOPE, START, option, val
 from test_performance_query_service import TOKEN, _running
-from test_tick_account_execution_barrier import _lx_request, _outcome, _seal_stub
+from test_tick_account_execution_barrier import _outcome, _request, _seal_stub
 
 _STOCK = {"code": "US.SYNTH", "currency": "USD", "qty": 110, "nominal_price": 94,
           "market_val": 10340, "sec_type": "STOCK", "stock_name": "private-trade-description"}
@@ -52,7 +52,7 @@ def _db(root):
 
 
 def _collect(tmp_path, monkeypatch, rows, *, run="tick-1", at=TICK, smoke=False, amend=None,
-             balance=None, balance_at=None, market="us"):
+             balance=None, balance_at=None, market="us", account="lx", external=EXTERNAL, return_events=False):
     root = tmp_path.resolve()
     config = root / f"config.{market}.json"
     if not config.exists():
@@ -62,7 +62,7 @@ def _collect(tmp_path, monkeypatch, rows, *, run="tick-1", at=TICK, smoke=False,
 
     class Gateway:
         def get_account_balance(self, *, acc_id, **kwargs):
-            assert acc_id == int(EXTERNAL)
+            assert acc_id == int(external)
             if balance_at is not None:
                 Time.tick = balance_at
             if balance is not None:
@@ -71,7 +71,7 @@ def _collect(tmp_path, monkeypatch, rows, *, run="tick-1", at=TICK, smoke=False,
             return [{"currency": "CNY", "cn_cash": 220000, "acc_id": acc_id}]
 
         def get_positions(self, *, acc_id, trd_env, **kwargs):
-            assert acc_id == int(EXTERNAL) and trd_env == "REAL"
+            assert acc_id == int(external) and trd_env == "REAL"
             Time.tick = at
             calls.append(acc_id)
             if rows is None:
@@ -114,7 +114,8 @@ def _collect(tmp_path, monkeypatch, rows, *, run="tick-1", at=TICK, smoke=False,
     cfg["portfolio"]["data_config"] = str(data)
     run_dir = root / "output_runs" / run
     (run_dir / "required_data").mkdir(parents=True, exist_ok=True)
-    request = replace(_lx_request(root), base_cfg=cfg, cfg_path=config, smoke=smoke, run_id=run,
+    request = replace(_request(root, accounts=[account], workers=1, force=False),
+                      base_cfg=cfg, cfg_path=config, smoke=smoke, run_id=run,
                       markets_to_run=[market.upper()],
                       run_dir=run_dir, shared_required=run_dir / "required_data")
     monkeypatch.setattr(tick, "prepare_portfolio_contexts", prepare)
@@ -130,9 +131,10 @@ def _collect(tmp_path, monkeypatch, rows, *, run="tick-1", at=TICK, smoke=False,
     monkeypatch.setattr(tick, "_retire_required_data_shadows_after_manifest", lambda **kw: None)
     monkeypatch.setattr(tick, "run_one_account", lambda *, request, **kw: _outcome(request.acct))
     result = tick.run_tick_account_execution(request)
-    assert result.ran_pipeline_accounts == ["lx"]
+    assert result.ran_pipeline_accounts == [account]
     assert len(calls) <= 1
-    return [e["status"] for e in request.runlog.events if e["step"] == "option_performance_position_evidence"]
+    events = [e for e in request.runlog.events if e["step"] == "option_performance_position_evidence"]
+    return events if return_events else [e["status"] for e in events]
 
 
 def _state(root):
@@ -147,7 +149,7 @@ def _homes(result):
     return {h["currency"]: h["behavior"] for h in result["homepage"]}
 
 
-def _fresh_query(root, market="us"):
+def _fresh_query(root, market="us", account="lx"):
     env = {key: os.environ[key] for key in ("OM_RUNTIME_ROOT", "OM_ENV_FILE", "OM_DATA_CONFIG", "PYTHONPATH",
                                             "PATH", "LANG", "TMPDIR") if key in os.environ}
     env["HOME"] = str(root)
@@ -168,10 +170,10 @@ class Clock(datetime):
     def now(cls, tz=None):
         return cls.fromtimestamp(int(sys.argv[1])/1000, tz)
 query.datetime = Clock
-args = parse_args(["option-performance", "report", "--config-key", sys.argv[2], "--account", "lx", "--basis", "evaluation"])
+args = parse_args(["option-performance", "report", "--config-key", sys.argv[2], "--account", sys.argv[3], "--basis", "evaluation"])
 print(json.dumps(cli.handle_option_performance_command(args)))
 """
-    run = subprocess.run([sys.executable, "-B", "-c", code, str(NOW), market], capture_output=True, text=True,
+    run = subprocess.run([sys.executable, "-B", "-c", code, str(NOW), market, account], capture_output=True, text=True,
                          cwd=Path(__file__).resolve().parents[1], env=env, timeout=30)
     assert run.returncode == 0, run.stderr[-650:]
     return json.loads(run.stdout.strip().splitlines()[-1])
@@ -393,3 +395,127 @@ def test_equal_stock_book_does_not_hide_a_missing_option_in_another_response(tmp
     assert val(home["components"]["stock"], "net_pnl") == -100
     assert home["components"]["option"]["net_pnl"]["value"] is None
     assert home["gap_counts"]["closing_option_price_missing"] == 1
+
+
+@pytest.mark.parametrize("cn_currency", ["CNY", "CNH", None])
+def test_cn_a_share_holdings_preserve_hk_us_archive_and_resources_across_rotation(tmp_path, monkeypatch, cn_currency):
+    from test_evaluation_resource_observations import configure, funds, lots as collateral, resources
+
+    cfg_path, _ = runtime(tmp_path, monkeypatch, "us")
+    configure(cfg_path, "SYNTH", True)
+    writer = _db(tmp_path)
+    writer.upsert_trade_event(option("p", "open", 0, price="2"))
+    hk = replace(option("h", "open", 1, symbol="00700", currency="HKD", price="4"), multiplier=500)
+    writer.upsert_trade_event(hk)
+    cn_stock = {"code": "SH.600519", "qty": 100, "nominal_price": 1500, "market_val": 150000, "sec_type": "STOCK"}
+    if cn_currency is not None:
+        cn_stock["currency"] = cn_currency
+    hk_stock = {"code": "HK.00700", "currency": "HKD", "qty": 500, "nominal_price": 90,
+                "market_val": 45000, "can_sell_qty": 500, "sec_type": "STOCK"}
+    rows = [dict(_STOCK, can_sell_qty=100), hk_stock, cn_stock, option_row(), option_row(hk=True)]
+    events = _collect(tmp_path, monkeypatch, rows, balance=[funds()], balance_at=TICK - 1, return_events=True)
+    assert len(events) == 1
+    assert events[0]["status"] == "ok"
+    assert events[0]["data"] == {"account": "lx"}
+    book_path, = _state(tmp_path)
+    saved = json.loads(book_path.read_bytes())
+    assert len(saved["observations"]) == 2
+    assert all(obs["excluded_markets"] == ["CN"] for obs in saved["observations"])
+    assert {obs["currency"] for obs in saved["observations"]} == {"HKD", "USD"}
+    before = evaluate(writer, config_key="us")
+    assert before["quality"]["archive"]["status"] == "received"
+    assert before["quality"]["archive"]["observations"] == 2
+    assert before["quality"]["archive"]["excluded_markets"] == ["CN"]
+    assert before["period"]["valuation_end_at_ms"] == TICK
+    assert val(_homes(before)["USD"], "net_pnl") == 100
+    assert val(_homes(before)["HKD"], "net_pnl") == 1500
+    pts = resources(before)
+    assert pts["USD", None]["last_observed_at_ms"] == TICK - 1
+    assert pts["USD", "SYNTH"]["cc_enabled"] is True
+    assert pts["USD", "SYNTH"]["sellable_count"] == 1
+    assert pts["HKD", "0700.HK"]["sellable_count"] == 1
+    assert collateral(before)["p"]["lifetime"] == "insufficient_observed"
+    _rotate(tmp_path)
+    after = _fresh_query(tmp_path)
+    assert after == before
+
+
+def test_pure_hk_us_archive_omits_excluded_markets_key(tmp_path, monkeypatch):
+    writer = _db(tmp_path)
+    writer.upsert_trade_event(option("p", "open", 0, price="2"))
+    assert _collect(tmp_path, monkeypatch, [_STOCK, option_row()]) == ["ok"]
+    book_path, = _state(tmp_path)
+    saved = json.loads(book_path.read_bytes())
+    assert all("excluded_markets" not in obs for obs in saved["observations"])
+    result = evaluate(writer)
+    assert "excluded_markets" not in result["quality"]["archive"]
+
+
+@pytest.mark.parametrize("bad_cn", [
+    {"code": "SH.600519", "currency": "CNY", "qty": 100, "acc_id": "111111", "sec_type": "STOCK"},
+    {"code": "SH.600519", "currency": "CNY", "qty": 100, "trd_env": "SIMULATE", "sec_type": "STOCK"},
+    {"code": "SH.600519", "currency": "CNY", "qty": 100, "trdEnv": "SIMULATE", "sec_type": "STOCK"},
+    {"code": "SH.600519", "currency": "CNY", "qty": 100, "trade_env": "SIMULATE", "sec_type": "STOCK"},
+    {"code": "SH.600519", "currency": "CNY", "qty": 100, "tradeEnv": "SIMULATE", "sec_type": "STOCK"},
+])
+def test_cn_row_owner_or_environment_mismatch_degrades_book(tmp_path, monkeypatch, bad_cn):
+    writer = _db(tmp_path)
+    writer.upsert_trade_event(option("p", "open", 0, price="2"))
+    assert _collect(tmp_path, monkeypatch, [_STOCK, option_row(), bad_cn]) == ["degraded"]
+    assert evaluate(writer)["period"]["snapshot_status"] == "unavailable"
+
+
+@pytest.mark.parametrize("bad_at", [None, 0, -1, True, False, 10**16, "123"])
+def test_retain_generation_rejects_malformed_timestamp_without_writing_orphan(tmp_path, bad_at):
+    phys = "a" * 64
+    with pytest.raises(ValueError, match="observed_at_ms"):
+        evaluation_retention.retain_generation(tmp_path, "lx", phys, "snap-1", bad_at, 1, None)
+    assert not _state(tmp_path)
+
+
+@pytest.mark.parametrize("bad_identity", ["", "   ", None, 123])
+def test_retain_generation_rejects_invalid_identity_without_writing_orphan(tmp_path, bad_identity):
+    phys = "a" * 64
+    with pytest.raises(ValueError, match="snapshot_identity"):
+        evaluation_retention.retain_generation(tmp_path, "lx", phys, bad_identity, TICK, 1, None)
+    assert not _state(tmp_path)
+
+
+def test_tick_position_evidence_logs_account_and_sanitized_error_type_on_failure_and_malformed_ts(tmp_path, monkeypatch):
+    writer = _db(tmp_path)
+    writer.upsert_trade_event(option("p", "open", 0, price="2"))
+
+    def full(**kwargs):
+        raise OSError(f"disk full at /secret/path/{EXTERNAL}")
+
+    monkeypatch.setattr(evaluation_retention, "atomic_replace_bytes", full)
+    events = _collect(tmp_path, monkeypatch, [option_row()], run="disk-full", return_events=True)
+    assert len(events) == 1
+    assert events[0]["status"] == "degraded"
+    assert events[0]["data"] == {"account": "lx", "error_type": "OSError"}
+    assert EXTERNAL not in json.dumps(events) and "/secret/path" not in json.dumps(events)
+    assert not _state(tmp_path)
+
+    monkeypatch.undo()
+    bad_ts_events = _collect(tmp_path, monkeypatch, [option_row()], run="bad-ts",
+                             amend={"observed_at_utc": "not-a-timestamp"}, return_events=True)
+    assert len(bad_ts_events) == 1
+    assert bad_ts_events[0]["status"] == "degraded"
+    assert bad_ts_events[0]["data"] == {"account": "lx", "error_type": "ValueError"}
+    assert not _state(tmp_path)
+
+
+def test_out_of_range_revision_writes_readable_zero_tombstone_and_degrades_tick(tmp_path, monkeypatch):
+    writer = _db(tmp_path)
+    writer.upsert_trade_event(option("p", "open", 0, price="2"))
+    events = _collect(tmp_path, monkeypatch, [_STOCK, option_row()], run="big-rev",
+                      amend={"revision": 10**16}, return_events=True)
+    assert len(events) == 1
+    assert events[0]["status"] == "degraded"
+    assert events[0]["data"] == {"account": "lx"}
+    book_path, = _state(tmp_path)
+    assert evaluation_retention._NAME.fullmatch(book_path.name)
+    saved = json.loads(book_path.read_bytes())
+    assert saved["revision"] == 0 and saved["observations"] is None
+    _rotate(tmp_path)
+    assert evaluate(writer)["period"]["snapshot_status"] == "unavailable"

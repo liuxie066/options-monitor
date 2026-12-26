@@ -35,28 +35,29 @@ jobs:
           RELEASE_TAG: ${{ inputs.release_tag }}
           BEFORE_SHA: ${{ github.event.before }}
         run: |
+          TAG=""
           if [[ -n "${RELEASE_TAG}" ]]; then
-            echo "tag=${RELEASE_TAG}" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          if [[ -z "${BEFORE_SHA}" || "${BEFORE_SHA}" =~ ^0+$ ]]; then
+            TAG="${RELEASE_TAG}"
+          elif [[ -z "${BEFORE_SHA}" || "${BEFORE_SHA}" =~ ^0+$ ]]; then
             echo "::notice::Skipping automatic release for an initial push without a comparison base"
             exit 0
-          fi
-          if ! git cat-file -e "${BEFORE_SHA}^{commit}" 2>/dev/null; then
-            git fetch --no-tags --depth=1 origin "${BEFORE_SHA}"
-          fi
-          if git diff --quiet "${BEFORE_SHA}" "${GITHUB_SHA}" -- VERSION; then
-            exit 0
           else
-            DIFF_STATUS=$?
+            if ! git cat-file -e "${BEFORE_SHA}^{commit}" 2>/dev/null; then
+              git fetch --no-tags --depth=1 origin "${BEFORE_SHA}"
+            fi
+            if git diff --quiet "${BEFORE_SHA}" "${GITHUB_SHA}" -- VERSION; then
+              exit 0
+            else
+              DIFF_STATUS=$?
+            fi
+            if [[ "${DIFF_STATUS}" -ne 1 ]]; then
+              echo "::error::Unable to compare VERSION across the pushed commit range"
+              exit "${DIFF_STATUS}"
+            fi
+            VERSION="$(tr -d '\n' < VERSION)"
+            TAG="v${VERSION}"
           fi
-          if [[ "${DIFF_STATUS}" -ne 1 ]]; then
-            echo "::error::Unable to compare VERSION across the pushed commit range"
-            exit "${DIFF_STATUS}"
-          fi
-          VERSION="$(tr -d '\n' < VERSION)"
-          echo "tag=v${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
 
   checks:
     runs-on: ubuntu-latest
@@ -157,10 +158,11 @@ jobs:
         run: |
           ./.venv/bin/python tests/run_smoke.py
 
-      - name: Launcher spec smoke
+      - name: Launcher CLI smoke
         run: |
-          chmod +x ./om-agent
-          ./om-agent spec > /tmp/om-agent-spec.json
+          chmod +x ./om
+          ./om --version --json > /tmp/om-version.json
+          ./om --schema > /tmp/om-schema.json
 
   regression:
     needs: plan
@@ -302,22 +304,14 @@ jobs:
         if: ${{ github.event_name == 'pull_request' || needs.plan.outputs.release_tag != '' }}
         uses: actions/download-artifact@v7
         with:
-          pattern: full-regression-${{ github.run_id }}-${{ github.run_attempt }}-*
+          pattern: full-regression-${{ github.run_id }}-*-*
           path: ${{ runner.temp }}/regression-receipts
       - name: Verify complete regression coverage
         if: ${{ github.event_name == 'pull_request' || needs.plan.outputs.release_tag != '' }}
         run: |
           python .github/ci/regression_manifest.py "$RUNNER_TEMP/regression-receipts" \
-            --count 8 --revision "$GITHUB_SHA"
-
-  bundles:
-    needs: plan
-    if: github.event_name != 'pull_request' && needs.plan.outputs.release_tag != ''
-    uses: ./.github/workflows/runtime-bundle.yml
-    with:
-      release-platforms-only: true
-    permissions:
-      contents: read
+            --count 8 --revision "$GITHUB_SHA" \
+            --run-id "${{ github.run_id }}" --max-attempt "${{ github.run_attempt }}"
 
   release:
     needs: guardrails
@@ -328,56 +322,3 @@ jobs:
     uses: ./.github/workflows/_release-reusable.yml
     with:
       tag: ${{ needs.guardrails.outputs.release_tag }}
-
-  publish-bundles:
-    needs: [guardrails, release, bundles]
-    if: ${{ always() && (needs.release.outputs.published == 'success' || needs.release.outputs.published == 'failure') }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    concurrency:
-      group: release-${{ github.repository }}-${{ needs.guardrails.outputs.release_tag }}
-      cancel-in-progress: false
-    env:
-      GH_TOKEN: ${{ github.token }}
-      RELEASE_TAG: ${{ needs.guardrails.outputs.release_tag }}
-    permissions:
-      contents: write
-      actions: read
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v5
-        with:
-          ref: ${{ github.sha }}
-          fetch-depth: 0
-
-      - name: Set up Python
-        uses: actions/setup-python@v6
-        with:
-          python-version: "3.12"
-
-      - name: Download qualified runtime artifacts
-        if: ${{ needs.release.result == 'success' && needs.bundles.result == 'success' }}
-        uses: actions/download-artifact@v7
-        with:
-          pattern: runtime-bundle-*
-          path: runtime-bundles
-          merge-multiple: true
-
-      - name: Verify complete runtime publication set
-        if: ${{ needs.release.result == 'success' && needs.bundles.result == 'success' }}
-        run: python scripts/release_check.py --tag "$RELEASE_TAG" --bundle-dir runtime-bundles
-
-      - name: Append runtime assets to existing release
-        if: ${{ needs.release.result == 'success' && needs.bundles.result == 'success' }}
-        run: |
-          python .github/ci/release_checks.py runtime-target
-          gh release upload "$RELEASE_TAG" runtime-bundles/* --repo "$GITHUB_REPOSITORY" --clobber
-
-      - name: Read back runtime assets and mark ready
-        id: ready
-        if: ${{ needs.release.result == 'success' && needs.bundles.result == 'success' }}
-        run: python .github/ci/runtime_release.py update --state ready --bundle-dir runtime-bundles
-
-      - name: Mark runtime build or publication failure
-        if: ${{ always() && steps.ready.outcome != 'success' }}
-        run: python .github/ci/runtime_release.py update --state failed

@@ -23,6 +23,7 @@ from src.application.wheel.capacity import (
     revalidate_selected_wheel_put_candidate,
     revalidate_selected_wheel_put_candidate_from_rows,
 )
+from src.application.wheel.config import resolve_wheel_config
 from src.application.wheel.scanning import run_wheel_put_scan
 from src.application.wheel.candidate_snapshot import (
     WheelCandidateSnapshotError,
@@ -695,6 +696,35 @@ def test_wheel_call_currency_guard_reaches_final_capacity(
         assert all(scope["status"] == "unavailable" for scope in scan["scope_results"])
 
 
+@pytest.mark.parametrize(("delta", "reason"), [
+    (0.12, None), (0.12, "delta_source_unverified"), (-0.12, "delta_sign_invalid"),
+])
+def test_hk_wheel_call_scan_with_legacy_floor(delta, reason):
+    model = _read_model()
+    symbol = "0700.HK"
+    model["batches"][0].update(symbol=symbol, currency="HKD", wheel_branch_id="stock-1")
+    stock = model["assigned_stock_projection"]["_all_assigned_stock_lots"][0]
+    stock.update(symbol=symbol, currency="HKD", remaining_stock_cost_basis=10_010)
+    policy = resolve_wheel_config(
+        {"wheel": {"call": {"min_abs_delta": 0.30}}}, "lx", market="hk",
+    )
+    assert policy["call"]["min_abs_delta"] == 0.30
+    row = phase2_opening_row(_call_row(
+        symbol=symbol, currency="HKD", contract_symbol="0700.HK-CALL-110",
+        delta=delta, delta_reason_code=reason,
+    ))
+    scan = run_wheel_call_scan(
+        model, policy, {"frames": {symbol: pd.DataFrame([row])}}, {},
+        {"exchange_rate_converter": _converter()}, decision_time_ms=int(AS_OF.timestamp() * 1000),
+    )
+    if reason:
+        assert not scan["capacity_claims"]
+        assert scan["scope_results"][0]["reason_code"] == "wheel_candidate_data_unavailable"
+    else:
+        assert len(scan["capacity_claims"]) == 1
+        assert scan["raw_candidates"]["stock-1"][0]["delta"] == delta
+
+
 def test_wheel_scan_reuses_frozen_call_universe_and_builds_one_claim(tmp_path: Path) -> None:
     row = phase2_opening_row(_call_row())
     result = _scan_call_rows(_read_model(), [row])
@@ -1209,6 +1239,41 @@ def test_partial_capacity_grant_recomputes_final_candidate_economics() -> None:
     assert final["candidate_covered_shares"] == 100
     assert final["estimated_stock_exit_fees"] == 10
     assert final["candidate_call_net_premium"] * 2 == raw["candidate_call_net_premium"]
+
+
+@pytest.mark.parametrize(("delta", "reason", "anchor", "expected"), [
+    (-0.12, None, 9_910, "candidates_found"),
+    (0.0, None, 9_910, "candidates_found"),
+    (-0.25, None, 9_910, "candidates_found"),
+    (-0.35, None, 9_910, "candidates_found"),
+    (-0.3501, None, 9_910, "no_candidate"),
+    (-0.12, None, 9_909, "no_candidate"),
+    (-0.12, "delta_source_unverified", 9_910, "wheel_candidate_data_unavailable"),
+    (0.12, "delta_sign_invalid", 9_910, "wheel_candidate_data_unavailable"),
+    (None, None, 9_910, "wheel_candidate_data_unavailable"),
+    (float("inf"), None, 9_910, "wheel_candidate_data_unavailable"),
+])
+def test_hk_wheel_put_scan_keeps_delta_cap_and_assignment_cost(delta, reason, anchor, expected):
+    symbol = "0700.HK"
+    model = _eligibility_model("put", symbol=symbol, currency="HKD", principal_anchor=anchor)
+    policy = resolve_wheel_config({"wheel": {"put": {"min_abs_delta": 0.30}}}, "lx", market="hk")
+    assert policy["put"]["min_abs_delta"] == 0.30
+    row = phase2_opening_row(_call_row(
+        symbol=symbol, currency="HKD", option_type="put", contract_symbol="0700.HK-PUT-99",
+        strike=99, delta=delta, delta_reason_code=reason,
+    ))
+    scan = run_wheel_put_scan(
+        model, policy, {"frames": {symbol: pd.DataFrame([row])}},
+        {"exchange_rate_converter": _converter(),
+         "stock_assignment_fee_fact_fn": lambda *_: {"basis": "estimated", "amount": 10}},
+        decision_time_ms=int(AS_OF.timestamp() * 1000),
+    )
+    assert scan["scope_results"][0]["reason_code"] == expected
+    assert len(scan["capacity_claims"]) == int(expected == "candidates_found")
+    if expected == "candidates_found":
+        candidate = scan["raw_candidates"]["stock-1"][0]
+        assert candidate["projected_assignment_total"] == 9_910
+        assert candidate["cash_reservation_amount"] == 9_900
 
 
 def test_wheel_put_scan_and_account_cash_grant_are_direction_aware(tmp_path: Path) -> None:
@@ -1939,3 +2004,84 @@ def test_frozen_missing_symbol_never_reads_live_csv(tmp_path):
     path.write_text("symbol,option_type\nNVDA,call\n")
     with pytest.raises(FrozenRequiredDataUnavailable, match="symbol_entry_missing"):
         _load_required_data_rows(input_root=tmp_path, symbol="NVDA", mode="call", frames={})
+
+
+def test_wheel_capacity_has_no_duplicate_dict_keys_and_preserves_batch_generation_hash():
+    import ast
+    from pathlib import Path
+    from src.application.wheel.capacity import finalize_wheel_capacity
+
+    source = Path("src/application/wheel/capacity.py").read_text(encoding="utf-8")
+    tree = ast.parse(source)
+    duplicates: list[tuple[str, int, int]] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Dict):
+            seen: dict[str, int] = {}
+            for key in node.keys:
+                if isinstance(key, ast.Constant) and isinstance(key.value, str):
+                    if key.value in seen:
+                        duplicates.append((key.value, seen[key.value], key.lineno))
+                    seen[key.value] = key.lineno
+    assert duplicates == []
+
+    expected_hash = "b" * 64
+    result = finalize_wheel_capacity(
+        account="lx",
+        wheel_read_model={
+            "wheel_branches": [
+                {
+                    "symbol": "NVDA",
+                    "stock_lot_id": "lot-1",
+                    "wheel_branch_id": "branch-1",
+                    "direction": "call",
+                    "batch_generation_hash": expected_hash,
+                    "projection_hash": "c" * 64,
+                    "shares_remaining": 100,
+                    "phase": "covered_call_ready",
+                    "reason_codes": [],
+                }
+            ],
+            "assigned_stock_projection": {"_all_assigned_stock_lots": []},
+        },
+        wheel_scan={
+            "scope_results": [
+                {
+                    "stock_lot_id": "lot-1",
+                    "symbol": "NVDA",
+                    "status": "completed",
+                    "reason_code": None,
+                }
+            ],
+            "raw_candidates": {},
+            "capacity_claims": [],
+        },
+        opening_call_candidates=[],
+        coverage_facts=[],
+    )
+    assert len(result["batches"]) == 1
+    assert result["batches"][0]["batch_generation_hash"] == expected_hash
+
+
+def test_wheel_scanning_has_no_duplicate_dict_keys_and_preserves_batch_generation_hash():
+    import ast
+    from pathlib import Path
+
+    source = Path("src/application/wheel/scanning.py").read_text(encoding="utf-8")
+    tree = ast.parse(source)
+    duplicates: list[tuple[str, int, int]] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Dict):
+            seen: dict[str, int] = {}
+            for key in node.keys:
+                if isinstance(key, ast.Constant) and isinstance(key.value, str):
+                    if key.value in seen:
+                        duplicates.append((key.value, seen[key.value], key.lineno))
+                    seen[key.value] = key.lineno
+    assert duplicates == []
+
+    expected_hash = "d" * 64
+    model = _eligibility_model("call", phase="covered_call_ready", reason_codes=["wheel_branch_evidence_missing"])
+    model["wheel_branches"][0]["batch_generation_hash"] = expected_hash
+    result = _scan_eligibility_model(model, "call")
+    assert len(result["scope_results"]) == 1
+    assert result["scope_results"][0]["batch_generation_hash"] == expected_hash

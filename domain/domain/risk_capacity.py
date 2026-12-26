@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from datetime import datetime
 import math
 import re
-from typing import Any, Callable, Mapping, Sequence
+from typing import Any, Callable, Iterable, Mapping, Sequence
 
 from domain.domain.trade_contract_identity import contract_share_quantity, require_option_multiplier
 from domain.domain.decision_state_fingerprint import canonical_sha256
@@ -67,14 +67,25 @@ def _to_nonnegative_int(value: Any) -> int:
     return max(0, int(v))
 
 
+def _norm_lower(value: Any) -> str:
+    return str(value or "").strip().lower()
+
+
+def _norm_upper(value: Any) -> str:
+    return str(value or "").strip().upper()
+
+
+def _normalize_cash_currency(value: Any) -> str:
+    code = _norm_upper(value)
+    return "CNY" if code == "RMB" else code
+
+
 def _normalized_currency_amounts(values: Mapping[str, Any] | None) -> dict[str, float] | None:
     if not isinstance(values, Mapping):
         return None
     normalized: dict[str, float] = {}
     for raw_currency, raw_amount in values.items():
-        currency = str(raw_currency or "").strip().upper()
-        if currency == "RMB":
-            currency = "CNY"
+        currency = _normalize_cash_currency(raw_currency)
         if not currency:
             continue
         amount = _to_float(raw_amount)
@@ -85,6 +96,10 @@ def _normalized_currency_amounts(values: Mapping[str, Any] | None) -> dict[str, 
 
 
 MAX_CROSS_CURRENCY_FX_HAIRCUT_PCT = 0.50
+_FX_UNAVAILABLE_LABELS = {
+    "stale": "fx_stale",
+    "unavailable_stale": "fx_stale",
+}
 
 
 def normalize_cross_currency_fx_haircut_pct(value: Any) -> float:
@@ -99,30 +114,47 @@ def normalize_cross_currency_fx_haircut_pct(value: Any) -> float:
     return float(num)
 
 
-def compute_sell_put_effective_cash(
+def _parse_blocked_cash_currencies(
+    blocked_currencies: Iterable[str],
+    native: str,
+) -> tuple[frozenset[str], SellPutEffectiveCash | None]:
+    blocked_items: list[str] = []
+    for raw_blocked in blocked_currencies or ():
+        code = _normalize_cash_currency(raw_blocked)
+        if not code:
+            continue
+        if code not in SUPPORTED_CASH_CURRENCIES:
+            return frozenset(), SellPutEffectiveCash(
+                False, native, None, "cash_secured_currency_unknown"
+            )
+        blocked_items.append(code)
+    blocked = frozenset(blocked_items)
+    if native in blocked:
+        return frozenset(), SellPutEffectiveCash(
+            False,
+            native,
+            None,
+            f"cash_secured_currency_unavailable:{native}",
+        )
+    return blocked, None
+
+
+def _validate_sell_put_effective_cash_inputs(
     *,
+    native: str,
     cash_by_currency: Mapping[str, Any] | None,
     cash_secured_by_currency: Mapping[str, Any] | None,
-    native_currency: str,
-    convert_currency: Callable[[float, str, str], float | None],
-    cash_required_native: Any = None,
-    fx_status: str | None = None,
-    cross_currency_fx_haircut_pct: Any = 0.0,
-) -> SellPutEffectiveCash:
-    """Compute assignment capacity in the option's native currency.
+    cash_required_native: Any,
+    cross_currency_fx_haircut_pct: Any,
+    blocked_currencies: Iterable[str],
+) -> (
+    tuple[frozenset[str], dict[str, float], dict[str, float], float | None, float]
+    | SellPutEffectiveCash
+):
+    blocked, blocked_error = _parse_blocked_cash_currencies(blocked_currencies, native)
+    if blocked_error is not None:
+        return blocked_error
 
-    Existing short-put collateral is deducted in its own currency first. The
-    candidate's native-currency pool is used at 100%; positive free cash in
-    other currencies is used at 100% only when a usable FX observation exists.
-    Missing/stale foreign-currency funds are excluded. They block the candidate
-    only when the remaining known pool cannot cover one gross assignment.
-    """
-
-    native = str(native_currency or "").strip().upper()
-    if native == "RMB":
-        native = "CNY"
-    if not native:
-        return SellPutEffectiveCash(False, "", None, "native_currency_missing")
     cash = _normalized_currency_amounts(cash_by_currency)
     secured = _normalized_currency_amounts(cash_secured_by_currency or {})
     if cash is None or secured is None:
@@ -137,45 +169,109 @@ def compute_sell_put_effective_cash(
     try:
         haircut_pct = normalize_cross_currency_fx_haircut_pct(cross_currency_fx_haircut_pct)
     except ValueError:
-        return SellPutEffectiveCash(False, native, None, "cross_currency_fx_haircut_invalid")
-    total_native = cash.get(native, 0.0) - secured.get(native, 0.0)
-    usable_component_count = 1 if native in cash or native in secured else 0
-    skipped_positive: list[str] = []
-    fx_unavailable_label = (
-        "fx_stale"
-        if str(fx_status or "").strip().lower() in {"stale", "unavailable_stale"}
-        else "fx_unavailable"
-    )
-    for currency in sorted(set(cash) | set(secured)):
+        return SellPutEffectiveCash(
+            False, native, None, "cross_currency_fx_haircut_invalid"
+        )
+    return blocked, cash, secured, required, haircut_pct
+
+
+def _convert_foreign_cash_contribution(
+    *,
+    net_amount: float,
+    currency: str,
+    native: str,
+    convert_currency: Callable[[float, str, str], float | None],
+    haircut_pct: float,
+) -> tuple[str, float]:
+    """Convert one non-zero foreign net balance into include, skip, or block."""
+    converted_value = _to_float(convert_currency(net_amount, currency, native))
+    if net_amount > 0:
+        if converted_value is None or converted_value <= 0:
+            return "skip", 0.0
+        # Only discount non-native POSITIVE free cash; never shrink negative balances or deficits.
+        if haircut_pct > 0.0:
+            return "include", converted_value * (1.0 - haircut_pct)
+        return "include", converted_value
+    if converted_value is None or converted_value >= 0:
+        return "block", 0.0
+    return "include", converted_value
+
+
+def _compute_blocked_currency_effective_cash(
+    *,
+    native: str,
+    cash: dict[str, float],
+    secured: dict[str, float],
+    blocked: frozenset[str],
+    total_native: float,
+    native_component_count: int,
+    required: float | None,
+    fx_unavailable_label: str,
+    convert_currency: Callable[[float, str, str], float | None],
+    haircut_pct: float,
+) -> SellPutEffectiveCash:
+    """Apply strict single-currency isolation while deducting known third-currency deficits."""
+    blocked_tuple = tuple(sorted(blocked))
+    blocked_csv = ",".join(blocked_tuple)
+    for currency in sorted((set(cash) | set(secured) | set(blocked)) - {native}):
         net_amount = cash.get(currency, 0.0) - secured.get(currency, 0.0)
-        if currency == native:
-            continue
-        if net_amount == 0:
-            continue
-        converted = convert_currency(net_amount, currency, native)
-        converted_value = _to_float(converted)
-        if converted_value is None or (
-            net_amount > 0 and converted_value <= 0
-        ) or (
-            net_amount < 0 and converted_value >= 0
-        ):
+        if currency in blocked:
             if net_amount < 0:
                 return SellPutEffectiveCash(
                     False,
                     native,
                     None,
-                    f"cross_currency_secured_cash_{fx_unavailable_label}:"
-                    f"{currency}->{native}",
+                    f"cross_currency_deficit_in_unavailable_currency:{currency}",
+                    blocked_tuple,
                 )
-            skipped_positive.append(currency)
             continue
-        usable_component_count += 1
-        # Only discount non-native POSITIVE free cash; never shrink negative balances or deficits.
-        if net_amount > 0 and haircut_pct > 0.0:
-            total_native += converted_value * (1.0 - haircut_pct)
-        else:
-            total_native += converted_value
+        if net_amount >= 0:
+            continue
+        outcome, contribution = _convert_foreign_cash_contribution(
+            net_amount=net_amount,
+            currency=currency,
+            native=native,
+            convert_currency=convert_currency,
+            haircut_pct=haircut_pct,
+        )
+        if outcome != "include":
+            return SellPutEffectiveCash(
+                False,
+                native,
+                None,
+                f"cross_currency_secured_cash_{fx_unavailable_label}:"
+                f"{currency}->{native}",
+                blocked_tuple,
+            )
+        total_native += contribution
+    if native_component_count == 0 or (required is not None and total_native < required):
+        return SellPutEffectiveCash(
+            False,
+            native,
+            None,
+            f"cross_currency_cash_blocked_by_unavailable_currency:{blocked_csv}",
+            blocked_tuple,
+        )
+    return SellPutEffectiveCash(
+        True,
+        native,
+        max(0.0, total_native),
+        f"known_cash_only_cross_currency_blocked_by_unavailable_currency:{blocked_csv}",
+        blocked_tuple,
+    )
 
+
+def _finalize_unblocked_effective_cash(
+    *,
+    native: str,
+    total_native: float,
+    usable_component_count: int,
+    native_component_count: int,
+    required: float | None,
+    skipped_positive: list[str],
+    fx_unavailable_label: str,
+) -> SellPutEffectiveCash:
+    skipped_tuple = tuple(skipped_positive)
     if usable_component_count == 0:
         reason = (
             f"cross_currency_cash_{fx_unavailable_label}:"
@@ -183,7 +279,7 @@ def compute_sell_put_effective_cash(
             if skipped_positive
             else "cash_capacity_unavailable"
         )
-        return SellPutEffectiveCash(False, native, None, reason, tuple(skipped_positive))
+        return SellPutEffectiveCash(False, native, None, reason, skipped_tuple)
     if skipped_positive and required is not None and total_native < required:
         return SellPutEffectiveCash(
             False,
@@ -191,14 +287,14 @@ def compute_sell_put_effective_cash(
             None,
             f"cross_currency_cash_{fx_unavailable_label}:"
             + ",".join(skipped_positive),
-            tuple(skipped_positive),
+            skipped_tuple,
         )
     if skipped_positive:
         reason = (
             f"known_cash_only_cross_currency_{fx_unavailable_label}:"
             + ",".join(skipped_positive)
         )
-    elif usable_component_count > (1 if native in cash or native in secured else 0):
+    elif usable_component_count > native_component_count:
         reason = "cash_supported_by_same_currency_then_fx"
     else:
         reason = "cash_supported_by_same_currency"
@@ -207,7 +303,129 @@ def compute_sell_put_effective_cash(
         native,
         max(0.0, total_native),
         reason,
-        tuple(skipped_positive),
+        skipped_tuple,
+    )
+
+
+def _compute_unblocked_effective_cash(
+    *,
+    native: str,
+    cash: dict[str, float],
+    secured: dict[str, float],
+    total_native: float,
+    native_component_count: int,
+    required: float | None,
+    fx_unavailable_label: str,
+    convert_currency: Callable[[float, str, str], float | None],
+    haircut_pct: float,
+) -> SellPutEffectiveCash:
+    usable_component_count = native_component_count
+    skipped_positive: list[str] = []
+    for currency in sorted(set(cash) | set(secured)):
+        net_amount = cash.get(currency, 0.0) - secured.get(currency, 0.0)
+        if currency == native or net_amount == 0:
+            continue
+        outcome, contribution = _convert_foreign_cash_contribution(
+            net_amount=net_amount,
+            currency=currency,
+            native=native,
+            convert_currency=convert_currency,
+            haircut_pct=haircut_pct,
+        )
+        if outcome == "block":
+            return SellPutEffectiveCash(
+                False,
+                native,
+                None,
+                f"cross_currency_secured_cash_{fx_unavailable_label}:"
+                f"{currency}->{native}",
+            )
+        if outcome == "skip":
+            skipped_positive.append(currency)
+            continue
+        usable_component_count += 1
+        total_native += contribution
+    return _finalize_unblocked_effective_cash(
+        native=native,
+        total_native=total_native,
+        usable_component_count=usable_component_count,
+        native_component_count=native_component_count,
+        required=required,
+        skipped_positive=skipped_positive,
+        fx_unavailable_label=fx_unavailable_label,
+    )
+
+
+def compute_sell_put_effective_cash(
+    *,
+    cash_by_currency: Mapping[str, Any] | None,
+    cash_secured_by_currency: Mapping[str, Any] | None,
+    native_currency: str,
+    convert_currency: Callable[[float, str, str], float | None],
+    cash_required_native: Any = None,
+    fx_status: str | None = None,
+    cross_currency_fx_haircut_pct: Any = 0.0,
+    blocked_currencies: Iterable[str] = (),
+) -> SellPutEffectiveCash:
+    """Compute assignment capacity in the option's native currency.
+
+    Existing short-put collateral is deducted in its own currency first. The
+    candidate's native-currency pool is used at 100%; positive free cash in
+    other currencies is used at 100% only when a usable FX observation exists.
+    Missing/stale foreign-currency funds are excluded. They block the candidate
+    only when the remaining known pool cannot cover one gross assignment.
+
+    When ``blocked_currencies`` is non-empty, strict single-currency isolation
+    applies while preserving monotonicity: positive balances in non-native
+    currencies are never borrowed, known deficits in blocked currencies fail
+    closed immediately, and known deficits in uncontaminated third currencies
+    are still deducted via FX (failing closed if FX is unavailable).
+    """
+
+    native = _normalize_cash_currency(native_currency)
+    if not native:
+        return SellPutEffectiveCash(False, "", None, "native_currency_missing")
+
+    validated = _validate_sell_put_effective_cash_inputs(
+        native=native,
+        cash_by_currency=cash_by_currency,
+        cash_secured_by_currency=cash_secured_by_currency,
+        cash_required_native=cash_required_native,
+        cross_currency_fx_haircut_pct=cross_currency_fx_haircut_pct,
+        blocked_currencies=blocked_currencies,
+    )
+    if isinstance(validated, SellPutEffectiveCash):
+        return validated
+    blocked, cash, secured, required, haircut_pct = validated
+    total_native = cash.get(native, 0.0) - secured.get(native, 0.0)
+    native_component_count = int(native in cash or native in secured)
+    fx_unavailable_label = _FX_UNAVAILABLE_LABELS.get(
+        _norm_lower(fx_status),
+        "fx_unavailable",
+    )
+    if blocked:
+        return _compute_blocked_currency_effective_cash(
+            native=native,
+            cash=cash,
+            secured=secured,
+            blocked=blocked,
+            total_native=total_native,
+            native_component_count=native_component_count,
+            required=required,
+            fx_unavailable_label=fx_unavailable_label,
+            convert_currency=convert_currency,
+            haircut_pct=haircut_pct,
+        )
+    return _compute_unblocked_effective_cash(
+        native=native,
+        cash=cash,
+        secured=secured,
+        total_native=total_native,
+        native_component_count=native_component_count,
+        required=required,
+        fx_unavailable_label=fx_unavailable_label,
+        convert_currency=convert_currency,
+        haircut_pct=haircut_pct,
     )
 
 
@@ -221,6 +439,7 @@ def compute_sell_put_cash_capacity(
     cash_free_total_cny: Any = None,
     cash_required_usd: Any = None,
     cash_free_usd: Any = None,
+    native_basis_prefix: str = "same_currency_then_fx",
 ) -> SellPutCashCapacity:
     """Decide whether a sell-put candidate has enough known cash headroom."""
 
@@ -231,7 +450,7 @@ def compute_sell_put_cash_capacity(
         accepted = req_native <= free_native
         return SellPutCashCapacity(
             accepted=accepted,
-            basis=f"same_currency_then_fx:{native_currency}",
+            basis=f"{native_basis_prefix}:{native_currency}",
             reason=("cash_supported" if accepted else "effective_native_cash_insufficient"),
             cash_required=req_native,
             cash_free=free_native,
@@ -381,56 +600,54 @@ def compute_short_call_locked_shares(
         return None
 
 
-def revalidate_opening_share_coverage(
-    coverage_fact: Mapping[str, Any],
-    position_lots: list[Mapping[str, Any]],
-    wheel_batches: list[Mapping[str, Any]],
+def _share_coverage_contract_value(
+    fields: Mapping[str, Any],
+    contract_key: Mapping[str, Any],
+    nested_key: str,
+    *flat_keys: str,
+) -> Any:
+    """Prefer nested contract identity, falling back only for None or empty strings."""
+    nested = contract_key.get(nested_key)
+    if nested not in (None, ""):
+        return nested
+    for flat_key in flat_keys:
+        flat = fields.get(flat_key)
+        if flat not in (None, ""):
+            return flat
+    return None
+
+
+def _matches_open_short_call_lot(
+    fields: Mapping[str, Any],
     *,
     account: str,
     symbol: str,
-) -> dict[str, Any]:
-    """Refresh ledger-owned coverage inside the caller's current transaction."""
+) -> bool:
+    """Check whether one lot record is an open Short Call in the account/symbol scope."""
+    contract_key = fields.get("contract_key")
+    contract_map = contract_key if isinstance(contract_key, Mapping) else {}
+    if _norm_lower(_share_coverage_contract_value(fields, contract_map, "account", "account")) != account:
+        return False
+    if _norm_upper(_share_coverage_contract_value(fields, contract_map, "underlying_symbol", "symbol")) != symbol:
+        return False
+    if _norm_lower(_share_coverage_contract_value(fields, contract_map, "option_type", "option_type")) != "call":
+        return False
+    if _norm_lower(fields.get("position_side") or fields.get("side")) != "short":
+        return False
+    return _norm_lower(fields.get("status")) != "close"
 
-    account_value = str(account or "").strip().lower()
-    symbol_value = str(symbol or "").strip().upper()
-    fact = dict(coverage_fact or {})
-    if (
-        str(fact.get("account") or "").strip().lower() != account_value
-        or str(fact.get("symbol") or "").strip().upper() != symbol_value
-        or str(fact.get("status") or "").strip().lower() != "available"
-    ):
-        return {**fact, "status": "unavailable", "reason": "coverage_fact_invalid"}
+
+def _current_short_call_locked_shares(
+    position_lots: list[Mapping[str, Any]],
+    *,
+    account: str,
+    symbol: str,
+) -> int | None:
+    """Sum matching open Short Call locks, stopping at the first missing basis."""
     locked = 0
     for raw in position_lots:
         fields = raw.get("fields") if isinstance(raw.get("fields"), Mapping) else raw
-        contract_key = fields.get("contract_key")
-        contract_key = contract_key if isinstance(contract_key, Mapping) else {}
-
-        def contract_value(nested_key: str, *flat_keys: str, _fields=fields, _key=contract_key) -> Any:
-            nested = _key.get(nested_key)
-            if nested not in (None, ""):
-                return nested
-            for flat_key in flat_keys:
-                flat = _fields.get(flat_key)
-                if flat not in (None, ""):
-                    return flat
-            return None
-
-        if (
-            str(contract_value("account", "account") or "").strip().lower()
-            != account_value
-            or str(contract_value("underlying_symbol", "symbol") or "").strip().upper()
-            != symbol_value
-            or str(contract_value("option_type", "option_type") or "").strip().lower()
-            != "call"
-            or str(
-                fields.get("position_side")
-                or fields.get("side")
-                or ""
-            ).strip().lower()
-            != "short"
-            or str(fields.get("status") or "").strip().lower() == "close"
-        ):
+        if not _matches_open_short_call_lot(fields, account=account, symbol=symbol):
             continue
         shares = compute_short_call_locked_shares(
             contracts_open=fields.get("contracts_open", fields.get("contracts_opened")),
@@ -439,32 +656,57 @@ def revalidate_opening_share_coverage(
             underlying_share_locked=fields.get("underlying_share_locked"),
         )
         if shares is None:
-            return {
-                **fact,
-                "status": "unavailable",
-                "reason": "short_call_locked_shares_basis_missing",
-            }
+            return None
         locked += shares
-    try:
-        reserved = sum(
-            contract_share_quantity(batch.get("active_intent_reserved_shares", 0), 1)
-            for batch in wheel_batches
-            if str(batch.get("account") or "").strip().lower() == account_value
-            and str(batch.get("symbol") or "").strip().upper() == symbol_value
-            and str(batch.get("lifecycle_status") or "") == "active"
+    return locked
+
+
+def _current_wheel_reserved_shares(
+    wheel_batches: list[Mapping[str, Any]],
+    *,
+    account: str,
+    symbol: str,
+) -> int:
+    """Sum reservations from active batches in the normalized account/symbol scope."""
+    reserved = 0
+    for batch in wheel_batches:
+        if (
+            _norm_lower(batch.get("account")) != account
+            or _norm_upper(batch.get("symbol")) != symbol
+            or str(batch.get("lifecycle_status") or "") != "active"
+        ):
+            continue
+        reserved += contract_share_quantity(
+            batch.get("active_intent_reserved_shares", 0), 1
         )
-    except ValueError:
-        return {**fact, "status": "unavailable", "reason": "wheel_intent_reserved_shares_invalid"}
+    return reserved
+
+
+def _prior_share_coverage_basis(fact: Mapping[str, Any]) -> tuple[int, int, int]:
+    """Read prior usage before eligible shares, reconstructing legacy facts when absent."""
+    prior_locked = int(fact.get("shares_locked") or 0)
+    prior_reserved = int(fact.get("shares_reserved") or 0)
+    eligible = int(
+        fact.get("shares_eligible")
+        if fact.get("shares_eligible") is not None
+        else int(fact.get("shares_available_for_cover"))
+        + prior_locked
+        + prior_reserved
+    )
+    return prior_locked, prior_reserved, eligible
+
+
+def _refreshed_share_coverage_fact(
+    fact: Mapping[str, Any],
+    *,
+    account: str,
+    symbol: str,
+    locked: int,
+    reserved: int,
+) -> dict[str, Any]:
+    """Apply current usage to the prior fact and update identity only when usage changes."""
     try:
-        prior_locked = int(fact.get("shares_locked") or 0)
-        prior_reserved = int(fact.get("shares_reserved") or 0)
-        eligible = int(
-            fact.get("shares_eligible")
-            if fact.get("shares_eligible") is not None
-            else int(fact.get("shares_available_for_cover"))
-            + prior_locked
-            + prior_reserved
-        )
+        prior_locked, prior_reserved, eligible = _prior_share_coverage_basis(fact)
     except (TypeError, ValueError):
         return {**fact, "status": "unavailable", "reason": "shares_eligible_invalid"}
     status = "available" if min(eligible, locked, reserved) >= 0 else "unavailable"
@@ -479,8 +721,8 @@ def revalidate_opening_share_coverage(
         identity = canonical_sha256(
             {
                 "prior_capacity_identity_hash": identity,
-                "account": account_value,
-                "symbol": symbol_value,
+                "account": account,
+                "symbol": symbol,
                 "shares_eligible": eligible,
                 "shares_locked": locked,
                 "shares_reserved": reserved,
@@ -495,6 +737,45 @@ def revalidate_opening_share_coverage(
         "shares_available_for_cover": max(0, eligible - locked - reserved),
         "capacity_identity_hash": identity,
     }
+
+
+def revalidate_opening_share_coverage(
+    coverage_fact: Mapping[str, Any],
+    position_lots: list[Mapping[str, Any]],
+    wheel_batches: list[Mapping[str, Any]],
+    *,
+    account: str,
+    symbol: str,
+) -> dict[str, Any]:
+    """Refresh ledger-owned coverage inside the caller's current transaction."""
+
+    account_value = _norm_lower(account)
+    symbol_value = _norm_upper(symbol)
+    fact = dict(coverage_fact or {})
+    if (
+        _norm_lower(fact.get("account")) != account_value
+        or _norm_upper(fact.get("symbol")) != symbol_value
+        or _norm_lower(fact.get("status")) != "available"
+    ):
+        return {**fact, "status": "unavailable", "reason": "coverage_fact_invalid"}
+    locked = _current_short_call_locked_shares(
+        position_lots, account=account_value, symbol=symbol_value,
+    )
+    if locked is None:
+        return {
+            **fact,
+            "status": "unavailable",
+            "reason": "short_call_locked_shares_basis_missing",
+        }
+    try:
+        reserved = _current_wheel_reserved_shares(
+            wheel_batches, account=account_value, symbol=symbol_value,
+        )
+    except ValueError:
+        return {**fact, "status": "unavailable", "reason": "wheel_intent_reserved_shares_invalid"}
+    return _refreshed_share_coverage_fact(
+        fact, account=account_value, symbol=symbol_value, locked=locked, reserved=reserved,
+    )
 
 
 def compute_short_put_cash_secured(
@@ -541,53 +822,63 @@ def _opening_share_capacity_order(rows: list[dict[str, Any]]) -> list[int]:
     )
 
 
-def allocate_opening_share_capacity(
-    coverage_facts: list[dict[str, Any]],
-    claims: list[dict[str, Any]],
-) -> list[dict[str, Any]]:
-    """Allocate one shared stock pool to Wheel first, then ordinary CC."""
+def _positive_exact_int(value: Any) -> int:
+    if isinstance(value, bool):
+        return 0
+    number = _to_float(value)
+    if number is None or number <= 0 or not number.is_integer():
+        return 0
+    return int(number)
 
+
+def _index_opening_share_coverage_facts(
+    coverage_facts: list[dict[str, Any]],
+) -> dict[tuple[str, str], dict[str, Any]]:
     facts: dict[tuple[str, str], dict[str, Any]] = {}
     for raw in coverage_facts:
-        account = str(raw.get("account") or "").strip().lower()
-        symbol = str(raw.get("symbol") or "").strip().upper()
+        account = _norm_lower(raw.get("account"))
+        symbol = _norm_upper(raw.get("symbol"))
         if not account or not symbol:
             continue
         key = (account, symbol)
         facts[key] = dict(raw) if key not in facts else {"status": "unavailable"}
+    return facts
 
-    def _positive_exact_int(value: Any) -> int:
-        if isinstance(value, bool):
-            return 0
-        number = _to_float(value)
-        if number is None or number <= 0 or not number.is_integer():
-            return 0
-        return int(number)
 
+def _prepare_opening_share_claim(
+    raw: Mapping[str, Any],
+) -> tuple[dict[str, Any], str, bool]:
+    row = dict(raw)
+    account = _norm_lower(row.get("account"))
+    symbol = _norm_upper(row.get("symbol"))
+    claim_id = str(row.get("claim_id") or "").strip()
+    try:
+        multiplier = require_option_multiplier(row.get("multiplier"))
+    except (TypeError, ValueError):
+        multiplier = 0
+    requested = _positive_exact_int(row.get("requested_contracts"))
+    is_valid = all((account, symbol, claim_id, multiplier, requested))
+    prepared = {
+        "row": row,
+        "key": (account, symbol),
+        "multiplier": multiplier,
+        "requested": requested,
+    }
+    return prepared, claim_id, is_valid
+
+
+def _prepare_opening_share_claims(
+    claims: list[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], set[int], set[tuple[str, str]]]:
     prepared: list[dict[str, Any]] = []
     claim_indexes: dict[str, list[int]] = {}
     invalid_indexes: set[int] = set()
     for index, raw in enumerate(claims):
-        row = dict(raw)
-        account = str(row.get("account") or "").strip().lower()
-        symbol = str(row.get("symbol") or "").strip().upper()
-        claim_id = str(row.get("claim_id") or "").strip()
-        try:
-            multiplier = require_option_multiplier(row.get("multiplier"))
-        except (TypeError, ValueError):
-            multiplier = 0
-        requested = _positive_exact_int(row.get("requested_contracts"))
-        if not account or not symbol or not claim_id or not multiplier or not requested:
+        item, claim_id, is_valid = _prepare_opening_share_claim(raw)
+        if not is_valid:
             invalid_indexes.add(index)
         claim_indexes.setdefault(claim_id, []).append(index)
-        prepared.append(
-            {
-                "row": row,
-                "key": (account, symbol),
-                "multiplier": multiplier,
-                "requested": requested,
-            }
-        )
+        prepared.append(item)
     for claim_id, indexes in claim_indexes.items():
         if not claim_id or len(indexes) > 1:
             invalid_indexes.update(indexes)
@@ -596,29 +887,98 @@ def allocate_opening_share_capacity(
         for index in invalid_indexes
         if all(prepared[index]["key"])
     }
+    return prepared, invalid_indexes, invalid_pools
 
+
+def _initial_opening_share_allocation(
+    row: Mapping[str, Any],
+    *,
+    requested: int,
+    multiplier: int,
+) -> dict[str, Any]:
+    return {
+        **row,
+        "requested_contracts": max(0, requested),
+        "requested_shares": (
+            contract_share_quantity(requested, multiplier) if multiplier > 0 else 0
+        ),
+        "granted_contracts": 0,
+        "granted_shares": 0,
+        "capacity_before": None,
+        "capacity_after": None,
+        "allocation_status": "blocked",
+        "allocation_reason": "share_capacity_fact_unavailable",
+    }
+
+
+def _validate_opening_share_pool_fact(
+    fact: Mapping[str, Any] | None,
+) -> tuple[int, str | None]:
+    """Validate an opening-share pool fact without mutating shared remaining balances."""
+    if not isinstance(fact, Mapping):
+        return 0, "share_capacity_fact_unavailable"
+    # Preserve exact non-stripping status match for opening-share pool facts.
+    if str(fact.get("status") or "").lower() != "available":
+        return 0, "share_capacity_fact_unavailable"
+    try:
+        eligible = int(fact.get("shares_eligible"))
+        occupied = int(fact.get("shares_locked"))
+        reserved = int(fact.get("shares_reserved"))
+    except (TypeError, ValueError):
+        return 0, "share_capacity_fact_invalid"
+    if min(eligible, occupied, reserved) < 0 or occupied + reserved > eligible:
+        return 0, "share_capacity_oversubscribed"
+    return eligible - occupied - reserved, None
+
+
+def _apply_opening_share_grant(
+    result: dict[str, Any],
+    *,
+    before: int,
+    requested: int,
+    multiplier: int,
+) -> int:
+    granted = min(requested, before // multiplier)
+    granted_shares = contract_share_quantity(granted, multiplier)
+    after = before - granted_shares
+    if granted == requested:
+        reason = "share_capacity_supported"
+    elif granted:
+        reason = "share_capacity_partially_supported"
+    else:
+        reason = "share_capacity_insufficient"
+    result.update(
+        granted_contracts=granted,
+        granted_shares=granted_shares,
+        capacity_before=before,
+        capacity_after=after,
+        allocation_status=("allocated" if granted else "blocked"),
+        allocation_reason=reason,
+    )
+    return after
+
+
+def allocate_opening_share_capacity(
+    coverage_facts: list[dict[str, Any]],
+    claims: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Allocate one shared stock pool to Wheel first, then ordinary CC."""
+
+    facts = _index_opening_share_coverage_facts(coverage_facts)
+    prepared, invalid_indexes, invalid_pools = _prepare_opening_share_claims(claims)
     remaining: dict[tuple[str, str], int] = {}
     out_by_index: dict[int, dict[str, Any]] = {}
-    for index in _opening_share_capacity_order(
-        [dict(item["row"]) for item in prepared]
-    ):
+    order = _opening_share_capacity_order([dict(item["row"]) for item in prepared])
+    for index in order:
         prepared_claim = prepared[index]
-        row = dict(prepared_claim["row"])
         key = prepared_claim["key"]
-        fact = facts.get(key)
         multiplier = int(prepared_claim["multiplier"])
         requested = int(prepared_claim["requested"])
-        result = {
-            **row,
-            "requested_contracts": max(0, requested),
-            "requested_shares": contract_share_quantity(requested, multiplier) if multiplier > 0 else 0,
-            "granted_contracts": 0,
-            "granted_shares": 0,
-            "capacity_before": None,
-            "capacity_after": None,
-            "allocation_status": "blocked",
-            "allocation_reason": "share_capacity_fact_unavailable",
-        }
+        result = _initial_opening_share_allocation(
+            prepared_claim["row"],
+            requested=requested,
+            multiplier=multiplier,
+        )
         if index in invalid_indexes:
             result["allocation_reason"] = "share_capacity_claim_invalid"
             out_by_index[index] = result
@@ -627,45 +987,21 @@ def allocate_opening_share_capacity(
             result["allocation_reason"] = "share_capacity_pool_invalid"
             out_by_index[index] = result
             continue
-        if (
-            not isinstance(fact, Mapping)
-            or str(fact.get("status") or "").lower() != "available"
-        ):
-            out_by_index[index] = result
-            continue
         if key not in remaining:
-            try:
-                eligible = int(fact.get("shares_eligible"))
-                occupied = int(fact.get("shares_locked"))
-                reserved = int(fact.get("shares_reserved"))
-            except (TypeError, ValueError):
-                result["allocation_reason"] = "share_capacity_fact_invalid"
+            pool_capacity, pool_error = _validate_opening_share_pool_fact(facts.get(key))
+            if pool_error is not None:
+                result["allocation_reason"] = pool_error
+                if pool_error == "share_capacity_oversubscribed":
+                    result["risk_level"] = "high"
+                    remaining[key] = 0
                 out_by_index[index] = result
                 continue
-            if min(eligible, occupied, reserved) < 0 or occupied + reserved > eligible:
-                result["allocation_reason"] = "share_capacity_oversubscribed"
-                result["risk_level"] = "high"
-                out_by_index[index] = result
-                remaining[key] = 0
-                continue
-            remaining[key] = eligible - occupied - reserved
-        before = remaining[key]
-        granted = min(requested, before // multiplier)
-        after = before - contract_share_quantity(granted, multiplier)
-        remaining[key] = after
-        result.update(
-            granted_contracts=granted,
-            granted_shares=contract_share_quantity(granted, multiplier),
-            capacity_before=before,
-            capacity_after=after,
-            allocation_status=("allocated" if granted else "blocked"),
-            allocation_reason=(
-                "share_capacity_supported"
-                if granted == requested
-                else "share_capacity_partially_supported"
-                if granted
-                else "share_capacity_insufficient"
-            ),
+            remaining[key] = pool_capacity
+        remaining[key] = _apply_opening_share_grant(
+            result,
+            before=remaining[key],
+            requested=requested,
+            multiplier=multiplier,
         )
         out_by_index[index] = result
     return [out_by_index[index] for index in range(len(claims))]
@@ -762,6 +1098,8 @@ class _WheelPutCashFacts:
     existing_secured: dict[str, float] | None
     fx_snapshot: Any
     available: bool
+    status: str = "unavailable"
+    blocked_currencies: frozenset[str] = frozenset()
 
 
 def _normalize_wheel_put_cash_facts(fact: Mapping[str, Any]) -> _WheelPutCashFacts:
@@ -774,9 +1112,35 @@ def _normalize_wheel_put_cash_facts(fact: Mapping[str, Any]) -> _WheelPutCashFac
         fact.get("cash_secured_by_currency") or {}
     )
     fx_snapshot = fact.get("fx_snapshot")
+    raw_status = str(fact.get("status") or "").strip().lower()
+    raw_blocked = fact.get("blocked_currencies")
+    blocked_valid = True
+    blocked_set: set[str] = set()
+    if raw_blocked is None:
+        pass
+    elif isinstance(raw_blocked, (list, tuple, set, frozenset)):
+        for raw_item in raw_blocked:
+            if not isinstance(raw_item, str):
+                blocked_valid = False
+                break
+            ccy = raw_item.strip().upper()
+            if ccy == "RMB":
+                ccy = "CNY"
+            if not ccy or ccy not in SUPPORTED_CASH_CURRENCIES:
+                blocked_valid = False
+                break
+            blocked_set.add(ccy)
+    else:
+        blocked_valid = False
+    blocked_currencies = frozenset(blocked_set)
+    status_ok = (
+        (raw_status == "available" and not blocked_currencies)
+        or (raw_status == "partial" and bool(blocked_currencies) and blocked_valid)
+    )
     fact_available = (
         bool(account)
-        and str(fact.get("status") or "").strip().lower() == "available"
+        and status_ok
+        and blocked_valid
         and str(authority.get("status") or "").strip().lower() == "available"
         and bool(str(fact.get("cash_authority_hash") or "").strip())
         and cash is not None
@@ -792,6 +1156,8 @@ def _normalize_wheel_put_cash_facts(fact: Mapping[str, Any]) -> _WheelPutCashFac
         existing_secured=existing_secured,
         fx_snapshot=fx_snapshot,
         available=fact_available,
+        status=raw_status if fact_available else "unavailable",
+        blocked_currencies=blocked_currencies if fact_available else frozenset(),
     )
 
 
@@ -805,20 +1171,21 @@ def _wheel_put_cash_identity_hashes(
     ordinary_identity_rows = sorted(ordinary_rows, key=canonical_sha256)
     intent_identity_rows = sorted(intent_rows, key=canonical_sha256)
     wheel_identity_rows = sorted(wheel_rows, key=canonical_sha256)
-    capacity_identity_hash = canonical_sha256(
-        {
-            "schema_version": "wheel_put_cash_capacity.v1",
-            "account": facts.account,
-            "cash_authority": facts.authority,
-            "cash_authority_hash": facts.raw.get("cash_authority_hash"),
-            "cash_capacity_fact_identity_hash": facts.raw.get("capacity_identity_hash"),
-            "cash_by_currency": facts.cash,
-            "cash_secured_by_currency": facts.existing_secured,
-            "ordinary_put_claims": ordinary_identity_rows,
-            "active_wheel_put_intents": intent_identity_rows,
-            "fx_snapshot": dict(facts.fx_snapshot) if isinstance(facts.fx_snapshot, Mapping) else None,
-        }
-    )
+    capacity_identity_payload: dict[str, Any] = {
+        "schema_version": "wheel_put_cash_capacity.v1",
+        "account": facts.account,
+        "cash_authority": facts.authority,
+        "cash_authority_hash": facts.raw.get("cash_authority_hash"),
+        "cash_capacity_fact_identity_hash": facts.raw.get("capacity_identity_hash"),
+        "cash_by_currency": facts.cash,
+        "cash_secured_by_currency": facts.existing_secured,
+        "ordinary_put_claims": ordinary_identity_rows,
+        "active_wheel_put_intents": intent_identity_rows,
+        "fx_snapshot": dict(facts.fx_snapshot) if isinstance(facts.fx_snapshot, Mapping) else None,
+    }
+    if facts.blocked_currencies:
+        capacity_identity_payload["blocked_currencies"] = sorted(facts.blocked_currencies)
+    capacity_identity_hash = canonical_sha256(capacity_identity_payload)
     allocation_input_hash = canonical_sha256(
         {
             "capacity_identity_hash": capacity_identity_hash,
@@ -885,6 +1252,7 @@ def _grant_wheel_put_cash_claim(
         cash_required_native=unit_required,
         fx_status=str(facts.raw.get("fx_status") or ""),
         cross_currency_fx_haircut_pct=facts.raw.get("cross_currency_fx_haircut_pct", 0.0),
+        blocked_currencies=facts.blocked_currencies,
     )
     if not effective.available or effective.cash_free is None:
         result["allocation_reason"] = effective.reason
@@ -1024,7 +1392,11 @@ def allocate_wheel_put_cash_capacity(
     allocations = [allocations_by_index[index] for index in range(len(wheel_rows))]
     return {
         "account": facts.account,
-        "status": "available" if facts.available and not prior_invalid else "unavailable",
+        "status": (
+            "partial"
+            if facts.available and not prior_invalid and facts.blocked_currencies
+            else ("available" if facts.available and not prior_invalid else "unavailable")
+        ),
         "capacity_identity_hash": capacity_identity_hash,
         "allocation_input_hash": allocation_input_hash,
         "allocations": allocations,

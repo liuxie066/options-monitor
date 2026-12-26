@@ -112,10 +112,9 @@ PM 的持仓同步与通知边界仍由
 [Futu Trade And Holdings Sync](FUTU_TRADE_HOLDINGS_SYNC.md) 负责。
 
 股票与期权均属于成交证据接收范围，经济处理按资产类型分流。OM 维护期权、既有
-交割及指派股票出售、策略覆盖关系；普通股票和 ETF 成交沿现有路径触发 PM 刷新
-账户持仓，不在 OM 新建通用股票买卖、成本和收益账本。PM 从券商完整快照更新
-绝对数量与平均成本，OM 不向 PM 发送推算增量。普通股票在 OM 没有期权事件，不
-表示成交未接收或 PM 分支被跳过；其完成证据来自 Inbox 和刷新意图，而非期权事件表。
+交割及指派股票出售、策略覆盖关系；普通股票和 ETF 成交保留 Inbox 接收与原生处理结果，
+不在 OM 新建通用股票买卖、成本和收益账本，也不触发 PM 刷新。Mino 独立更新持仓；
+普通股票在 OM 没有期权事件，不表示成交未接收；其完成证据来自 Inbox，而非期权事件表或刷新意图。
 
 权威按问题区分：
 
@@ -263,7 +262,7 @@ allocation net 替代，不改变数量、事件身份或已平仓状态。缺�
 SourceEvidence 多条 -> execution_id 一条 -> 已应用经济结果及处理结果
   期权：原 trade event 集合 -> lot 分配与投影
   指派股票出售：原 assigned-stock event -> stock lot 与经济引用
-  普通股票：Inbox 处理结果与一次性 PM 刷新意图，不生成期权事件
+  普通股票：Inbox 处理结果，不发送 PM 刷新，不生成通用股票账本事件
 ```
 
 - 账户唯一绑定为 `(broker_id, external_account_id, environment)`。来源连接地址、
@@ -412,7 +411,7 @@ Ledger 的缺费用候选恢复，复用 `sync_order_fees()` 的选择及应用�
 `process_supervisor -> auto_intake -> Inbox -> intake/resolver -> ledger.api`
 核对到持久结果与交付。标准输入、历史留存、逐笔文件入口和持仓对账遵守本节前三项
 契约。CSP、CC、Combo、Wheel 共用经济事实；不修改候选筛选、排序、投资策略参数、
-PM 的持仓同步合同，不建设下单系统，也不自动变更生产账本或部署服务。
+OM 与独立持仓更新的边界，不建设下单系统，也不自动变更生产账本或部署服务。
 
 成功信号分别为：
 
@@ -429,11 +428,11 @@ PM 的持仓同步合同，不建设下单系统，也不自动变更生产账�
 | 职责 | 目标边界与既有 owner | 完成依据 |
 |---|---|---|
 | 来源接收 | adapter 与 `trades/inbox.py` 负责来源绑定、原始证据、重复和冲突隔离；SDK 回调持久接收后返回 | 处理领取绑定已保存的具体版本；冲突不能被普通处理、重复跳过或重试覆盖 |
-| 成交与批次分配 | `trades/intake.py`、`resolver.py` 及指派股票出售的 `positions/workflows.py` 经 `ledger/api.py` 应用规范化事实；必要身份、合约与数量先验证 | 一个身份只应用一次经济量；普通股票保留 PM 刷新分支；无法安全分配时保留证据与欠项，不伪造持仓或成功关系 |
+| 成交与批次分配 | `trades/intake.py`、`resolver.py` 及指派股票出售的 `positions/workflows.py` 经 `ledger/api.py` 应用规范化事实；必要身份、合约与数量先验证 | 一个身份只应用一次经济量；普通股票保留 Inbox 原生结果，不发送 PM 刷新；无法安全分配时保留证据与欠项，不伪造持仓或成功关系 |
 | 订单费用 | `trades/order_fee_sync.py` 查询并校验整单证据，`ledger/order_fee_migration.py` 持有费用更新事务；`ledger/order_fee_allocation.py` 经 `ledger/api.py` 提供显式用户确认均摊 | actual／estimate／missing 分别保留；整单数量、币种与金额守恒，重启后可从本地欠项恢复。人工两腿均摊保留操作人提交的整单实收快照和用户批准，不伪称券商逐腿实收；自动组合门禁不变，参见[修账流程](OPTION_POSITIONS_REPAIR.md#场景-h已核验组合订单实收总费用用户明确确认两腿均摊) |
 | 汇率及人民币换算 | 来源适配保留币对、来源有效时间、抓取时间及证据；`cash_conversion.py` 与 `ledger/cash_conversion_migration.py` 按统一口径冻结或补证 | 原币事实与人民币换算分别判定完整性；缺汇率保持 pending，补费用不等于补汇率完成 |
 | 策略关系及生命周期 | Combo reconciliation、Wheel intent/companion 和 lifecycle 各自拥有判断；正式采用由 Ledger 写入边界最终验证 | 关系具有明确证据及数量，采用时仍满足对应条件；普通 CSP/CC 不依赖组合匹配成功 |
-| 通知与其他交付 | 既有普通平仓和生命周期 outbox 仍由 Ledger 与其 dispatcher 持有；其余普通回执由 trades 的持久结果和发送路径负责；PM 刷新保留一次性提示合同 | 成交提交、费用补证、策略采用与通知确认分别可查询；发送失败不重做成交；历史导入不生成可投递的新意图 |
+| 通知与其他交付 | 既有普通平仓和生命周期 outbox 仍由 Ledger 与其 dispatcher 持有；其余普通回执由 trades 的持久结果和发送路径负责；PM 刷新发送与恢复已退役，历史元数据保留 | 成交提交、费用补证、策略采用与通知确认分别可查询；发送失败不重做成交；历史导入不生成可投递的新意图 |
 
 Combo 首次调和由 `ledger/combo_reconciliation.py` 在入库前用本轮 `effective_now_ms` 检查新提案的 `proposal_expires_at_ms`。严格早于本轮时钟的提案以 `expired_unresolved` 持久化供审计，`decision_reason` 为 `proposal_expired`、`decision_at_ms` 为本轮时钟；预览采用相同分类，过期提案不计入 `proposal_ready_count` 或 `ambiguous_count`。到期时刻恰好等于本轮时钟的提案仍有效。历史行沿既有过期、拒绝、替代及显式人工复验流程处理。
 
@@ -500,15 +499,10 @@ outbox 接受此验证回调，不自行重建归属计算。新 kind 仅可走�
 关闭上层 callback；抑制决定须可读回。用途不参与经济唯一身份，重导入不得改写既有
 实时成交的 pending/unknown outbox，也不得将历史抑制升级为实时发送。
 
-PM 刷新沿既有 `portfolio_management` 开关、apply、首次 Futu push/backfill 股票
-资格生成，只发送账户与稳定 request ID。处理结果与刷新意图在同一 Inbox 事务保存，
-先于 processed 状态更新；接管处理不能丢掉尚未认领的意图。监听恢复同时读取已处理
-成交中尚未认领的提示，按原来源和物理账户核对资格。新认领同事务固定交接 request ID，
-在锁外调用 PM durable 接收端；未确认的新交接由 listener 按相同账户／ID 恢复。
-PM 持久幂等接收后保存确认；历史 attempted-only 结果不明记录保持不动，不自动补发。
-普通期权成交和历史文件导入不触发 PM。accepted 只证明 PM 持久收到提示，不证明持仓
-已同步；PM 用最新事实全量重读收敛，跨系统写入不承诺恰好一次。详见
-[Futu 同步合同](FUTU_TRADE_HOLDINGS_SYNC.md)。
+PM 刷新生成、发送及专属恢复已退役，历史四列保留而不认领、补发或标为成功。
+OM 成交入账、正常重试、补录、手续费、回执、缓存及 Wheel 沿原 owner 继续工作；
+Mino 独立更新持仓。上线前排空和回退核对见
+[Futu 成交边界](FUTU_TRADE_HOLDINGS_SYNC.md)。
 
 汇率按经济事件发生时点转换后的 `Asia/Shanghai` 自然日归属，同一日期、同一币对
 使用同一汇率，与美股交易日或接收日期无关。晚接收成交和晚到实际费用仍使用原经济
@@ -551,7 +545,7 @@ writer 不能忽略这些状态继续写入，不能假定现有 guard 已覆盖
 | 顺序 | 切片与已有 owner | 完成条件 |
 |---|---|---|
 | 1 | 固定标准输入、经济内容比较、身份解析与 Inbox 领取/提交协调，复用 `trades/normalizer.py`、`ledger/external_event_key.py`、`trades/deal_identity.py`、`trades/inbox.py`、`positions/workflows.py` 与 repository | 正确的 Futu 外部行为兼容；新旧期权/指派股票别名返回原结果；账户环境与可表达合约隔离；并发冲突不能越过最终检查；普通股票保留接收结果 |
-| 2 | 分离监听编排、Futu 适配与公共入账，覆盖 `auto_intake.py`、Ledger commands/writer、lifecycle 来源校验、普通通知及 PM 提示 | 接收回调不执行重业务；核心不查询 OpenD；preview、写入与读模型身份一致；现有平仓 outbox 和 PM 一次性合同保留；通知中断不重做成交或盲目重发 |
+| 2 | 分离监听编排、Futu 适配与公共入账，覆盖 `auto_intake.py`、Ledger commands/writer、lifecycle 来源校验和普通通知；PM 提示已退役 | 接收回调不执行重业务；核心不查询 OpenD；preview、写入与读模型身份一致；现有平仓 outbox 保留，PM 旧元数据不动且不重发；通知中断不重做成交或盲目重发 |
 | 3 | 补齐查询覆盖、费用及汇率恢复，复用 backfill、Inbox、order fee sync、history adapter、cash conversion 及其 migration；查询与原币费用恢复、FX 口径激活分别验收 | 接收覆盖与本地欠项可恢复，费用整单守恒；原币费用恢复不等待 FX 决策，人民币可保持 pending；FX 只在已确认日期/来源规则与证据充分时激活 |
 | 4 | 修正策略关系采用与生命周期边界，复用 Combo adoption、Wheel intent/companion 及现有事务 | 自动 Combo 在提交时仍无歧义；Wheel 部分成交、订单绑定和相同请求重试正确；基础收益分类及经济总量稳定 |
 | 5 | 以有明确格式的券商逐笔导出文件验证第二入口，继续经 Ledger facade 接收 | API/文件共用接收、补证及关系流程；无 ID、订单汇总和冲突保持待核验；重导入无新增经济量及实时通知 |
@@ -623,7 +617,7 @@ Inbox 留存各来源版本与冲突输入；费用恢复从 Ledger 的订单欠
 | V1 已领取，V2 冲突先登记；另测提交后才登记 V2 | 前者拒绝自动采用 V1，后者保留原经济结果与冲突；多进程和人工重放不能绕过共享边界 |
 | 领取者退出或旧令牌失效后返回 | 新领取可从持久结果恢复，旧令牌不能提交或回写；Ledger 已提交时不重复应用 |
 | 合约基础字段相同，仅乘数或交割规格不同 | 公共平仓目标选择与写入不消费另一规格的 lot；不支持的形状保留证据 |
-| 普通股票首次 push、重复 push、批量 backfill，或 PM 认领后超时/崩溃 | 沿现有条件生成提示，批量每账户一个稳定交接；仅重试未确认的新交接，历史 attempted-only 不补发；不生成期权事件，accepted 不冒充同步完成 |
+| 普通股票首次/重复 push、批量 backfill、旧 PM 请求处于任一交接状态 | 正常业务继续推进，四列及历史回执原值保留；不生成、认领、发送、补发或确认 PM 请求；不生成通用股票账本事件 |
 | 历史文件首次导入普通平仓，随后重导入并重启 dispatcher | 无新的可投递意图，离线 sender 零调用；既有实时 pending/unknown 平仓的唯一 owner 与状态保留 |
 | 普通非 outbox 回执在 Ledger 提交后、发送前、发送后分别崩溃 | 原经济量不变；可证明未调用时安全恢复，结果不明时保持 unknown；旧回执缺证据不能补发 |
 | 自动重试达到上限后重启，再执行受控本地恢复 | 暂停原因可见，可从保存的版本重新处理；不依赖 provider 返回旧成交，不清冲突、不换成交键 |
@@ -775,7 +769,7 @@ Inbox 的公共接收、重放、账户/环境/命名空间隔离、多 lot、vo
 O(legacy) 成本。FX 路径不再随估值数量增长，但仍读取全部 FX 历史。实际生产分布和锁
 竞争不由合成样本证明，分别由 Ledger 和 FX owner 按运行证据评估。
 
-费用候选筛选、完整持仓投影、Combo/Wheel 扫描、CSP/CC 收益分类、PM 同步合同及来源
+费用候选筛选、完整持仓投影、Combo/Wheel 扫描、CSP/CC 收益分类、PM 独立持仓更新边界及来源
 适配不在这两项优化范围内。不要据此推断完整入账已经变为常数成本。
 
 ## 证据批量导入的纠正图校验
@@ -966,6 +960,13 @@ Wheel、Combo 和归属读回共用该验证，分别保留自己的关系规则
 决定时，旧无效记录只保留审计。未来事件不影响过去；相关证明被 void 或当前关系改变后，
 解除重新失效。
 
+`domain/domain/wheel/projection.py` 的 `_conflict_resolution_has_proof` 与模块内私有 helper
+依次核验活动事件 ID 一致性、单条证明及唯一同账户开仓、跨证明清单一致性与清单和解除记录的
+绑定，再检查执行集合精确覆盖，最后重放完整决定。每条证明的清单一致性检查先于其绑定检查；
+重放仍要求清单全部 proof 被接受，并逐字段比较全部成员的 `after` 与当前
+元数据。活动事件准备仍在入口异常捕获之外，后续校验仅捕获原有的 `TypeError`、
+`ValueError`、`KeyError`、`AttributeError`；短路校验顺序保持不变。
+
 Combo 成员 owner 仍是 `src/application/ledger/combo_membership.py`。完整裁决可保留原合法
 配对，或释放为 `released`（当前成员零、历史成员二）；不可改写已有 group identity，也不可
 留下单腿。当前决策读取完整账户证明历史，已释放组不再因历史 inference 占用当前成员。
@@ -987,8 +988,9 @@ Wheel linkage confirm CLI/Tool 通过 `trades/attribution.py` 的引用适配入
 调用同一个裁决（旧 `confirm-combo` 及新增 Combo 归属写入入口已退役）。确认的 `expected_input_hash` 使用 `trade_attribution_read` 显式设置
 `prepare_confirmation=true` 返回的完整
 `input_hash`，旧 linkage 局部 hash 不能确认；
-默认查询只读本地事实，不观察外部容量，不能提供确认凭据。准备确认复用现有容量取证，
-确认时重新取证并严格校验完整 hash；容量不可用、过期或证据变化仍拒绝。
+默认查询只读本地事实，不观察外部容量，不能提供确认凭据。准备确认复用现有容量取证（只读汇率优先复用已通过 CFETS 时段质量门禁的新鲜 `rate_cache.json`，冷缓存回退实时拉取且不写盘），
+确认时重新取证并严格校验完整 hash：纯股数校验的 Covered Call 仅绑定账户权威与持仓快照，不绑定现金或瞬时汇率；Sell Put 保留现金证据、`fx_status` 与提交前实时精确 FX 容量复核，容量不可用、过期或证据变化仍拒绝。
+多分支 Wheel Call 归属在保留全部手动覆盖候选（不硬剔除低于成本底线分支）的基础上，结合统一成本底线与同交易日成交前最近有效完整 Wheel 扫描推荐（覆盖全部竞争分支且推荐张数不小于成交张数）进行确定性排序与唯一命中自动收窄；自动收窄落账记录 `attribution_narrowing_basis` 与已确认候选集以保障删快照重放确定性，并允许后续通过 Bot `/attribute` 与 `apply_trade_attribution(..., manual=True, reference=None)` 人工改绑（`wheel linkage confirm` 保持面向未关联批次的既有契约）。
 分页 cursor 绑定准备确认模式，翻页须保持相同模式。所有确认入口透传已解析账本的 runtime root。
 同请求完整证明的幂等读回先于新写入准入检查，历史已提交结果的恢复不受策略退役影响。
 reject/supersede 继续使用各自对象的原 hash。这些入口需要当前运行配置与容量证据，缺少来源
@@ -1431,11 +1433,10 @@ CNY 金额继续通过读取校验。上述订单证据路径修正后必须独�
   --config-key us --account lx \
   --start-date 2026-08-01 --end-date 2026-08-23
 
-./om-agent run --tool option_positions_read \
-  --input-json '{"config_key":"us","action":"list","account":"lx","status":"open"}'
+./om option-positions list --config-key us --account lx --status open --json
 ```
 
-具体子命令以 `./om option-positions --help`、`./om trade-events --help` 和 `./om-agent spec` 为准。
+具体子命令以 `./om option-positions --help`、`./om trade-events --help` 和 `./om --schema` 为准。
 
 ### 稳定事件分页
 

@@ -6,6 +6,7 @@ import os
 import stat
 import tempfile
 import uuid
+from collections.abc import Iterable
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -93,25 +94,35 @@ def atomic_write_text(path: str | Path, content: str, *, encoding: str = "utf-8"
 
 
 def atomic_write_private_text(path: str | Path, content: str, *, encoding: str = "utf-8") -> None:
+    atomic_write_private_text_chunks(path, (content,), encoding=encoding)
+
+
+def atomic_write_private_text_chunks(
+    path: str | Path, chunks: Iterable[str], *, encoding: str = "utf-8",
+) -> None:
     p = Path(path).expanduser()
     _ensure_private_directory(p.parent)
     if p.is_symlink():
         raise OSError(f"sensitive file must not be a symlink: {p.name}")
     descriptor, temp_name = tempfile.mkstemp(prefix=f".{p.name}.", suffix=".tmp", dir=p.parent)
     tmp = Path(temp_name)
+    raw_fd: int | None = descriptor
     try:
         os.fchmod(descriptor, PRIVATE_FILE_MODE)
-        with os.fdopen(descriptor, "w", encoding=encoding) as handle:
-            handle.write(content)
+        handle = os.fdopen(descriptor, "w", encoding=encoding)
+        raw_fd = None
+        with handle:
+            handle.writelines(chunks)
             handle.flush()
             os.fsync(handle.fileno())
         os.replace(tmp, p)
         p.chmod(PRIVATE_FILE_MODE)
     except BaseException:
-        try:
-            os.close(descriptor)
-        except OSError:
-            pass
+        if raw_fd is not None:
+            try:
+                os.close(raw_fd)
+            except OSError:
+                pass
         try:
             tmp.unlink(missing_ok=True)
         except OSError:

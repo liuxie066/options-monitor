@@ -544,3 +544,175 @@ def test_partial_exercise_stock_sale_uses_residual_cost_for_the_same_fx_check(tm
     assert val(stock_row, "value") == Decimal("247.999999")
     assert val(stock_row, "cny") == Decimal("1735.999993")
     assert val(result["homepage"][0]["behavior"], "net_pnl") == Decimal("43.999999")
+
+
+@pytest.mark.parametrize("flag", ["withdrawn", "revoked"])
+def test_withdrawn_or_revoked_collateral_observations_are_rejected_and_tombstoned(tmp_path, flag):
+    events = [option("p", "open", 1), option("c", "open", 1, option_type="call")]
+    rows = evaluate(tmp_path / "single", events, [
+        cash(1, 9500, 9500, **{flag: True}),
+        {**stock(1, 100, 100), flag: True},
+    ])
+    assert rows["p"]["opening"] == rows["c"]["opening"] == UNKNOWN
+
+    # Higher-revision tombstone shields rev=1.
+    rows = evaluate(tmp_path / "tombstone", events, [
+        cash(1, 9500, 9500, revision=1),
+        cash(1, 9500, 9500, revision=2, **{flag: True}),
+        {**stock(1, 100, 100), "revision": 1},
+        {**stock(1, 100, 100), "revision": 2, flag: True},
+    ])
+    assert rows["p"]["opening"] == rows["c"]["opening"] == UNKNOWN
+
+    # Same-revision valid + minimal withdrawal blocks overlapping valid snapshot.
+    min_cash = {"account": "lx", "broker": "futu", "currency": "USD", "kind": "cash",
+                "snapshot_id": "cash-1", "revision": 2, flag: True}
+    rows = evaluate(tmp_path / "same-rev", [option("p", "open", 1)], [
+        cash(1, 9500, 9500, revision=2), min_cash, {**cash(1, 9500, 9500), "snapshot_id": "sibling"},
+    ])
+    assert rows["p"]["opening"] == UNKNOWN
+
+    # Positive: rev=1 withdrawn superseded by rev=2 valid is accepted.
+    rows = evaluate(tmp_path / "recovered", [option("p", "open", 1)], [
+        cash(1, 9500, 9500, revision=1, **{flag: True}),
+        cash(1, 9500, 9500, revision=2),
+    ])
+    assert rows["p"]["opening"] == SUFFICIENT
+
+
+@pytest.mark.parametrize("conflict", [
+    {"trd_env": "SIMULATE"},
+    {"environment": "SIMULATE"},
+    {"futu_account_id": "acc-foreign"},
+])
+def test_simulate_or_foreign_expire_close_cannot_release_obligation_or_mask_zero_cash(tmp_path, conflict):
+    from test_evaluation_attribution_evidence import BOUND
+
+    writer = SQLiteOptionPositionsRepository(tmp_path / "expire.sqlite3")
+    writer.upsert_trade_event(option("p", "open", 1, contracts=2, price="2"))
+    exp = option("e", "expire_close", 3, target="p", contracts=1, price="0")
+    writer.upsert_trade_event(replace(exp, raw_payload={**exp.raw_payload, **conflict}))
+    facts = {
+        "schema_version": "performance_evaluation_evidence.v1",
+        "physical_account_bindings": [BOUND],
+        "custody_observations": [
+            {**cash(1, 19000, 19000, continuous_verified=True, valid_until_ms=when(3)), **BOUND, "snapshot_id": "c1"},
+            {**cash(5, 0, 0), **BOUND, "snapshot_id": "c5"},
+        ],
+    }
+    res = report(writer, facts, eval_view="collateral")
+    beh = res["homepage"][0]["behavior"]
+    assert beh["unverified_execution_lots"] == 1
+    assert beh["known_subtotal"]["value"] is None
+    col, = res["detail"]["rows"]
+    assert col["lifetime"] == SHORT and col["insufficient_count"] == 1
+
+    # Single-contract obligation with SIMULATE/foreign expire_close must not stay SUFFICIENT after day 3.
+    w1 = SQLiteOptionPositionsRepository(tmp_path / "expire1.sqlite3")
+    w1.upsert_trade_event(option("p", "open", 1, contracts=1, price="2"))
+    e1 = option("e", "expire_close", 3, target="p", contracts=1, price="0")
+    w1.upsert_trade_event(replace(e1, raw_payload={**e1.raw_payload, **conflict}))
+    r1 = report(w1, facts, eval_view="collateral")
+    assert r1["detail"]["rows"][0]["lifetime"] == UNKNOWN
+    assert r1["homepage"][0]["behavior"]["unverified_execution_lots"] == 1
+
+
+@pytest.mark.parametrize("kind", ["assignment", "exercise"])
+@pytest.mark.parametrize("scope_mode", ["both", "receipt_only"])
+@pytest.mark.parametrize("bad_meta", [
+    {"trd_env": "SIMULATE"},
+    {"trd_env": "real"},
+    {"futu_account_id": "acc-foreign"},
+    {"_trade_intake_source": {"trd_env": "SIMULATE"}},
+])
+def test_simulate_or_foreign_delivery_cannot_release_obligation_or_create_stock_lot(tmp_path, kind, scope_mode, bad_meta):
+    from test_evaluation_attribution_evidence import BOUND
+
+    writer = SQLiteOptionPositionsRepository(tmp_path / "delivery.sqlite3")
+    params = dict(option_type="call", side="long", strike="100") if kind == "exercise" else {}
+    writer.upsert_trade_event(option("p", "open", 1, price="2", **params))
+    st = {**settlement("buy"), "price": "100" if kind == "exercise" else "95", "trade_time_ms": when(3), **bad_meta}
+    term = option("t", kind, 3, target="p", settlement=st, **params)
+    if scope_mode == "both":
+        term = replace(term, raw_payload={**term.raw_payload, **bad_meta})
+    writer.upsert_trade_event(term)
+    facts = {
+        "schema_version": "performance_evaluation_evidence.v1",
+        "physical_account_bindings": [BOUND],
+        "custody_observations": [
+            {**cash(1, 9500, 9500, continuous_verified=True, valid_until_ms=when(3)), **BOUND, "snapshot_id": "c1"},
+            {**cash(5, 0, 0), **BOUND, "snapshot_id": "c5"},
+        ],
+    }
+    res = report(writer, facts, eval_view="collateral")
+    assert not res["accounting"]["contributions"]["assigned_stock"]["lots"]
+    beh = res["homepage"][0]["behavior"]
+    assert beh["net_pnl"]["value"] is None
+    if scope_mode == "both":
+        assert beh["unverified_execution_lots"] == 1
+    else:
+        assert beh["unverified_execution_lots"] == 0
+    if kind == "assignment":
+        assert res["detail"]["rows"][0]["lifetime"] == UNKNOWN
+
+
+def test_real_bound_expire_close_and_non_string_physical_ref_fail_closed(tmp_path):
+    from test_evaluation_attribution_evidence import BOUND
+
+    # Positive: REAL matching bound account releases obligation normally.
+    w_ok = SQLiteOptionPositionsRepository(tmp_path / "ok.sqlite3")
+    w_ok.upsert_trade_event(option("p", "open", 1, price="2"))
+    exp_ok = option("e", "expire_close", 3, target="p", price="0")
+    w_ok.upsert_trade_event(replace(exp_ok, raw_payload={**exp_ok.raw_payload, "futu_account_id": "1001", "trd_env": "REAL"}))
+    facts = {
+        "schema_version": "performance_evaluation_evidence.v1",
+        "physical_account_bindings": [BOUND],
+        "custody_observations": [
+            {**cash(1, 9500, 9500, continuous_verified=True, valid_until_ms=when(3)), **BOUND, "snapshot_id": "c1"},
+            {**cash(5, 0, 0), **BOUND, "snapshot_id": "c5"},
+        ],
+    }
+    ok = report(w_ok, facts, eval_view="collateral")
+    assert ok["detail"]["rows"][0]["lifetime"] == SUFFICIENT
+    assert val(ok["homepage"][0]["behavior"], "net_pnl") == 200
+
+    # Negative (P2-2): non-string physical_account_ref fails closed without TypeError.
+    w_bad = SQLiteOptionPositionsRepository(tmp_path / "bad_ref.sqlite3")
+    w_bad.upsert_trade_event(option("p", "open", 1, price="2"))
+    asgn = option("a", "assignment", 3, target="p", settlement={**settlement("buy"), "trade_time_ms": when(3)})
+    w_bad.upsert_trade_event(replace(asgn, raw_payload={**asgn.raw_payload, "physical_account_ref": ["bad"]}))
+    bad = report(w_bad, facts, eval_view="collateral")
+    assert bad["homepage"][0]["behavior"]["unverified_execution_lots"] == 1
+    assert not bad["accounting"]["contributions"]["assigned_stock"]["lots"]
+    assert bad["detail"]["rows"][0]["lifetime"] == UNKNOWN
+
+
+@pytest.mark.parametrize("bad_sibling", [
+    {}, "bad", {"symbol": " "},
+    {"symbol": "OTHER", "position_side": "short", "total_shares": 10},
+    {"symbol": "OTHER", "position_side": "long", "total_shares": -1},
+    {"symbol": "OTHER", "position_side": "long", "total_shares": 10, "withdrawn": True},
+])
+def test_malformed_stock_book_rejects_and_blocks_overlapping_collateral(tmp_path, bad_sibling):
+    good = {**position(100, 96), "resource_verified": True, "free_excludes_reserved": True,
+            "total_verified": True, "free_shares": 100}
+    malformed = snapshot(snapshot_id="bad-1", observed_at_ms=when(1), balance_boundary="after_events",
+                         positions=[good, bad_sibling])
+    events = [option("c", "open", 1, option_type="call")]
+    assert evaluate(tmp_path / "alone", events, [malformed])["c"]["opening"] == UNKNOWN
+    assert evaluate(tmp_path / "overlap", events, [stock(1, 100, 100), malformed])["c"]["opening"] == UNKNOWN
+
+
+def test_collateral_preserves_zero_fractional_and_lower_bound_only_stock_proofs(tmp_path):
+    events = [option("c", "open", 1, option_type="call")]
+    # Zero total shares still proves SHORT.
+    assert evaluate(tmp_path / "zero", events, [stock(1, 0, 0)])["c"]["opening"] == SHORT
+    # Lower-bound-only (total_verified=False without total_shares) still proves SUFFICIENT.
+    lower_only = snapshot(
+        snapshot_id="lower-1", observed_at_ms=when(1), balance_boundary="after_events",
+        positions=[{"symbol": "SYNTH", "position_side": "long", "resource_verified": True,
+                    "free_excludes_reserved": True, "free_shares": 100}],
+    )
+    assert evaluate(tmp_path / "lower", events, [lower_only])["c"]["opening"] == SUFFICIENT
+    # Non-native fractional total_shares with whole free_shares still proves SUFFICIENT.
+    assert evaluate(tmp_path / "frac", events, [stock(1, 100, "100.5")])["c"]["opening"] == SUFFICIENT

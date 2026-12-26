@@ -11,14 +11,16 @@ from functools import partial
 import gzip
 import hashlib
 import io
+from itertools import islice, zip_longest
 import json
 import math
 import os
 from pathlib import Path, PurePosixPath
 import stat
 from threading import Lock
-from typing import Any, Iterator, Mapping, Sequence
+from typing import Any, Iterator, Mapping, NamedTuple, Sequence
 from uuid import uuid4
+import zlib
 
 import pandas as pd
 
@@ -60,9 +62,7 @@ def publish_required_data_scan_blob(
         required_data_csv_bytes=required_data_csv_bytes,
         columns=columns,
     )
-    canonical = _canonical_scan_blob_bytes_unchecked(payload)
-    digest = hashlib.sha256(canonical).hexdigest()
-    compressed = _gzip_bytes(canonical)
+    compressed, digest, uncompressed_size = _compress_scan_blob(payload)
     relpath = _blob_relpath(digest)
     target = _write_once_or_adopt_blob(
         runtime_root=root,
@@ -85,7 +85,7 @@ def publish_required_data_scan_blob(
         "codec": REQUIRED_DATA_SCAN_BLOB_CODEC,
         "codec_version": REQUIRED_DATA_SCAN_BLOB_CODEC_VERSION,
         "blob_sha256": digest,
-        "uncompressed_size_bytes": len(canonical),
+        "uncompressed_size_bytes": uncompressed_size,
         "compressed_size_bytes": len(compressed),
         "blob_relpath": relpath,
         "published_at_utc": published_at,
@@ -115,6 +115,7 @@ def build_required_data_scan_blob_payload(
         provider_payload = json.loads(
             bytes(raw_json_bytes).decode("utf-8"),
             parse_constant=_reject_nonfinite_json_number,
+            parse_float=_parse_json_float,
         )
     except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
         raise RequiredDataBlobError("required-data raw JSON is unreadable") from exc
@@ -122,7 +123,6 @@ def build_required_data_scan_blob_payload(
         raise RequiredDataBlobError("required-data raw JSON must be an object")
     if str(provider_payload.get("symbol") or "").strip().upper() != symbol_norm:
         raise RequiredDataBlobError("required-data raw JSON symbol mismatch")
-    provider_payload = _json_safe(provider_payload)
     rows = provider_payload.get("rows")
     if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
         raise RequiredDataBlobError("required-data provider rows are invalid")
@@ -158,43 +158,107 @@ def build_required_data_scan_blob_payload(
 
 
 def canonical_scan_blob_bytes(payload: Mapping[str, Any]) -> bytes:
-    validated, _csv_bytes, _raw_bytes = _validate_required_data_scan_blob_payload(payload)
-    return _canonical_scan_blob_bytes_unchecked(validated)
+    # Caller-supplied objects may contain non-JSON types. The file reader
+    # already has its own JSON tree and normalizes numbers during decoding.
+    value = dict(payload or {})
+    if isinstance(value.get("provider_payload"), dict):
+        value["provider_payload"] = _json_safe(value["provider_payload"])
+    validated = _validate_required_data_scan_blob_payload(value)[0]
+    output = io.BytesIO()
+    for chunk in _canonical_chunks(validated):
+        output.write(chunk)
+    return output.getvalue()
 
 
-def _canonical_scan_blob_bytes_unchecked(payload: Mapping[str, Any]) -> bytes:
-    return (
-        json.dumps(
-            payload,
-            ensure_ascii=False,
-            sort_keys=False,
-            separators=(",", ":"),
-            allow_nan=False,
-        )
-        + "\n"
-    ).encode("utf-8")
+def _canonical_chunks(payload: Mapping[str, Any]) -> Iterator[bytes]:
+    """Keep insertion order and encode the large provider row array in batches."""
+    encoder = json.JSONEncoder(ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+
+    def object_chunks(obj: Mapping[str, Any], *, outer: bool) -> Iterator[bytes]:
+        yield b"{"
+        for index, (key, value) in enumerate(obj.items()):
+            if index:
+                yield b","
+            yield encoder.encode(key).encode("utf-8") + b":"
+            if outer and key == "provider_payload":
+                yield from object_chunks(value, outer=False)
+            elif not outer and key == "rows":
+                yield b"["
+                for start in range(0, len(value), 256):
+                    if start:
+                        yield b","
+                    yield encoder.encode(value[start:start + 256])[1:-1].encode("utf-8")
+                yield b"]"
+            else:
+                yield encoder.encode(value).encode("utf-8")
+        yield b"}"
+
+    yield from object_chunks(payload, outer=True)
+    yield b"\n"
+
+
+def _canonical_matches(payload: Mapping[str, Any], canonical: bytes) -> bool:
+    view = memoryview(canonical)
+    offset = 0
+    for chunk in _canonical_chunks(payload):
+        if chunk != view[offset:offset + len(chunk)]:
+            return False
+        offset += len(chunk)
+    return offset == len(view)
 
 
 _MAX_VERIFIED_PROJECTION_BYTES = 64 * 1024 * 1024
 _MAX_VERIFIED_PROJECTION_ENTRIES = 128
 
 
+class _VerifiedProjection(NamedTuple):
+    compressed_csv: bytes
+    compressed_raw: bytes
+    size: int
+    csv_compressed: bool = True
+    raw_compressed: bool = True
+
+    @classmethod
+    def pack(cls, csv: bytes, raw: bytes) -> _VerifiedProjection:
+        # Account batches own their CSV while scanning. Keep only compact
+        # projections between accounts, charging at least the full decoded size.
+        z_csv = zlib.compress(csv, level=1)
+        z_raw = zlib.compress(raw, level=1)
+        csv_compressed = len(z_csv) < len(csv)
+        raw_compressed = len(z_raw) < len(raw)
+        stored_csv = z_csv if csv_compressed else csv
+        stored_raw = z_raw if raw_compressed else raw
+        size = len(csv) + len(raw)
+        return cls(stored_csv, stored_raw, size, csv_compressed, raw_compressed)
+
+    def unpack(self) -> tuple[bytes, bytes]:
+        csv = zlib.decompress(self.compressed_csv) if self.csv_compressed else self.compressed_csv
+        raw = zlib.decompress(self.compressed_raw) if self.raw_compressed else self.compressed_raw
+        return csv, raw
+
+
 class _VerifiedProjectionCache:
     def __init__(self) -> None:
-        self._entries: OrderedDict[str, tuple[bytes, bytes]] = OrderedDict()
+        self._entries: OrderedDict[str, _VerifiedProjection] = OrderedDict()
         self._size = 0
         self._lock = Lock()
 
-    def get(self, digest: str) -> tuple[bytes, bytes] | None:
+    def get_entry(self, digest: str) -> _VerifiedProjection | None:
         with self._lock:
             entry = self._entries.get(digest)
             if entry is not None:
                 self._entries.move_to_end(digest)
             return entry
 
+    def get(self, digest: str) -> tuple[bytes, bytes] | None:
+        entry = self.get_entry(digest)
+        return entry.unpack() if entry is not None else None
+
     def store(self, digest: str, csv_bytes: bytes, raw_bytes: bytes) -> None:
-        size = len(csv_bytes) + len(raw_bytes)
-        if size > _MAX_VERIFIED_PROJECTION_BYTES:
+        if len(csv_bytes) + len(raw_bytes) > _MAX_VERIFIED_PROJECTION_BYTES:
+            return
+        entry = _VerifiedProjection.pack(csv_bytes, raw_bytes)
+        if entry.size > _MAX_VERIFIED_PROJECTION_BYTES:
             return
         with self._lock:
             if digest in self._entries:
@@ -202,17 +266,22 @@ class _VerifiedProjectionCache:
                 return
             while (
                 len(self._entries) >= _MAX_VERIFIED_PROJECTION_ENTRIES
-                or self._size + size > _MAX_VERIFIED_PROJECTION_BYTES
+                or self._size + entry.size > _MAX_VERIFIED_PROJECTION_BYTES
             ):
-                _, (evicted_csv, evicted_raw) = self._entries.popitem(last=False)
-                self._size -= len(evicted_csv) + len(evicted_raw)
-            self._entries[digest] = (csv_bytes, raw_bytes)
-            self._size += size
+                _, evicted = self._entries.popitem(last=False)
+                self._size -= evicted.size
+            self._entries[digest] = entry
+            self._size += entry.size
 
 
 _VERIFIED_PROJECTIONS: ContextVar[_VerifiedProjectionCache | None] = ContextVar(
     "verified_scan_blob_projections", default=None,
 )
+
+
+def _cached_projection(digest: str) -> _VerifiedProjection | None:
+    scope = _VERIFIED_PROJECTIONS.get()
+    return scope.get_entry(digest) if scope is not None else None
 
 
 @contextmanager
@@ -241,17 +310,15 @@ def load_required_data_scan_blob(
             raise RequiredDataBlobError("required-data blob compressed size mismatch")
         with os.fdopen(descriptor, "rb", closefd=False) as compressed_file:
             with gzip.GzipFile(fileobj=compressed_file, mode="rb") as handle:
-                chunks: list[bytes] = []
-                total = 0
+                buffer = io.BytesIO()
                 while True:
                     chunk = handle.read(_BLOB_CHUNK_BYTES)
                     if not chunk:
                         break
-                    total += len(chunk)
-                    if total > ref["uncompressed_size_bytes"]:
+                    if buffer.tell() + len(chunk) > ref["uncompressed_size_bytes"]:
                         raise RequiredDataBlobError("required-data blob exceeds declared uncompressed size")
-                    chunks.append(chunk)
-                canonical = b"".join(chunks)
+                    buffer.write(chunk)
+                canonical = buffer.getvalue()
     except (OSError, EOFError, gzip.BadGzipFile) as exc:
         raise RequiredDataBlobError("required-data blob is unreadable") from exc
     finally:
@@ -261,15 +328,19 @@ def load_required_data_scan_blob(
     if hashlib.sha256(canonical).hexdigest() != ref["blob_sha256"]:
         raise RequiredDataBlobError("required-data blob content hash mismatch")
     try:
-        payload = json.loads(canonical.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        payload = json.loads(
+            canonical.decode("utf-8"), parse_float=_parse_json_float,
+            parse_constant=_reject_nonfinite_json_number,
+        )
+    except (UnicodeDecodeError, ValueError) as exc:
         raise RequiredDataBlobError("required-data blob JSON is unreadable") from exc
     projections = _VERIFIED_PROJECTIONS.get()
     digest = ref["blob_sha256"]
-    cached = projections.get(digest) if projections is not None else None
+    cached = _cached_projection(digest)
     if cached is None:
         validated, csv_bytes, raw_bytes = _validate_required_data_scan_blob_payload(payload)
-        if _canonical_scan_blob_bytes_unchecked(validated) != canonical:
+        del payload
+        if not _canonical_matches(validated, canonical):
             raise RequiredDataBlobError("required-data blob bytes are not canonical")
         if projections is not None:
             projections.store(digest, csv_bytes, raw_bytes)
@@ -277,13 +348,66 @@ def load_required_data_scan_blob(
         # These exact bytes were canonical on the first read. Each caller owns
         # its decoded payload, and reopening and hashing still detects replacement.
         validated = payload
-        csv_bytes, raw_bytes = cached
+        csv_bytes, raw_bytes = cached.unpack()
     return {
         "payload": validated,
         "canonical_bytes": canonical,
         "raw_json_bytes": raw_bytes,
         "required_data_csv_bytes": csv_bytes,
     }
+
+
+def load_required_data_scan_blob_provider_meta(
+    *,
+    runtime_root: Path,
+    blob_ref: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Read and hash-verify one canonical blob and return only provider_payload.meta.
+
+    Avoids full pandas CSV materialization for lightweight read-only consumers.
+    """
+
+    root = _runtime_root(runtime_root)
+    ref = validate_required_data_scan_blob_ref(blob_ref)
+    descriptor = _open_blob_for_read(runtime_root=root, ref=ref)
+    try:
+        compressed_size = os.fstat(descriptor).st_size
+        if compressed_size != ref["compressed_size_bytes"]:
+            raise RequiredDataBlobError("required-data blob compressed size mismatch")
+        with os.fdopen(descriptor, "rb", closefd=False) as compressed_file:
+            with gzip.GzipFile(fileobj=compressed_file, mode="rb") as handle:
+                buffer = io.BytesIO()
+                while True:
+                    chunk = handle.read(_BLOB_CHUNK_BYTES)
+                    if not chunk:
+                        break
+                    if buffer.tell() + len(chunk) > ref["uncompressed_size_bytes"]:
+                        raise RequiredDataBlobError("required-data blob exceeds declared uncompressed size")
+                    buffer.write(chunk)
+                canonical = buffer.getvalue()
+    except (OSError, EOFError, gzip.BadGzipFile) as exc:
+        raise RequiredDataBlobError("required-data blob is unreadable") from exc
+    finally:
+        os.close(descriptor)
+    if len(canonical) != ref["uncompressed_size_bytes"]:
+        raise RequiredDataBlobError("required-data blob uncompressed size mismatch")
+    if hashlib.sha256(canonical).hexdigest() != ref["blob_sha256"]:
+        raise RequiredDataBlobError("required-data blob content hash mismatch")
+    try:
+        payload = json.loads(
+            canonical.decode("utf-8"),
+            parse_float=_parse_json_float,
+            parse_constant=_reject_nonfinite_json_number,
+        )
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise RequiredDataBlobError("required-data blob JSON is unreadable") from exc
+    if not isinstance(payload, Mapping) or payload.get("schema_version") != REQUIRED_DATA_SCAN_BLOB_SCHEMA:
+        raise RequiredDataBlobError("required-data blob schema mismatch")
+    provider_payload = payload.get("provider_payload")
+    meta = provider_payload.get("meta") if isinstance(provider_payload, Mapping) else None
+    if not isinstance(meta, Mapping):
+        raise RequiredDataBlobError("required-data blob lacks provider_payload.meta")
+    return dict(meta)
 
 
 def validate_required_data_scan_blob_ref(
@@ -678,7 +802,7 @@ def _validate_required_data_scan_blob_payload(
         "schema_version": REQUIRED_DATA_SCAN_BLOB_SCHEMA,
         "symbol": symbol,
         "market": market,
-        "provider_payload": _json_safe(provider),
+        "provider_payload": provider,
         "projection": {
             "columns": columns,
             "multiplier_overrides": overrides,
@@ -701,21 +825,21 @@ def _validate_required_data_scan_blob_payload(
 
 
 def _materialize_raw_json_unchecked(payload: Mapping[str, Any]) -> bytes:
-    return (
-        json.dumps(
-            payload["provider_payload"],
-            ensure_ascii=False,
-            indent=2,
-            allow_nan=False,
-        )
-        + "\n"
-    ).encode("utf-8")
+    # Pretty JSON produces several tokens per cell. Bound the temporary
+    # string list while preserving the legacy indentation and final newline.
+    encoder = json.JSONEncoder(ensure_ascii=False, indent=2, allow_nan=False)
+    tokens = encoder.iterencode(payload["provider_payload"])
+    output = io.BytesIO()
+    while text := "".join(islice(tokens, 8192)):
+        output.write(text.encode("utf-8"))
+    output.write(b"\n")
+    return output.getvalue()
 
 
 def _materialize_csv_unchecked(payload: Mapping[str, Any]) -> bytes:
     projection = payload["projection"]
     columns = list(projection["columns"])
-    rows = list(payload["provider_payload"]["rows"])
+    rows = payload["provider_payload"]["rows"]
     initial = _render_provider_csv(rows=rows, columns=columns)
     return _apply_multiplier_overrides(initial, rows, columns, projection["multiplier_overrides"])
 
@@ -731,21 +855,26 @@ def _apply_multiplier_overrides(
     frame = pd.read_csv(io.BytesIO(initial), float_precision="round_trip", converters={field: str for field in ("multiplier", "chain_multiplier", "snapshot_multiplier")})
     if len(frame.index) != len(rows) or list(frame.columns) != columns:
         raise RequiredDataBlobError("required-data materialized frame shape mismatch")
-    for item in overrides:
-        index = int(item["row_index"])
-        if _row_identity(frame.iloc[index].to_dict()) != item["row_identity"]:
+    indexes = [int(item["row_index"]) for item in overrides]
+    fields = list(overrides[0]["row_identity"])
+    if not set(fields).issubset(frame.columns):
+        raise RequiredDataBlobError("required-data materialized row identity mismatch")
+    identities = frame.loc[indexes, fields].to_dict("records")
+    for row, item in zip(identities, overrides, strict=True):
+        if _row_identity(row) != item["row_identity"]:
             raise RequiredDataBlobError("required-data materialized row identity mismatch")
-        frame.loc[index, "multiplier"] = str(float(item["multiplier"]))
-    buffer = io.StringIO()
-    frame.to_csv(buffer, index=False)
-    return buffer.getvalue().encode("utf-8")
+    del identities
+    frame.loc[indexes, "multiplier"] = [str(float(item["multiplier"])) for item in overrides]
+    buffer = io.BytesIO()
+    frame.to_csv(buffer, index=False, encoding="utf-8", chunksize=512)
+    return buffer.getvalue()
 
 
 def _render_provider_csv(*, rows: list[dict[str, Any]], columns: list[str]) -> bytes:
     frame = pd.DataFrame.from_records(rows, columns=columns)
-    buffer = io.StringIO()
-    frame.to_csv(buffer, index=False)
-    return buffer.getvalue().encode("utf-8")
+    buffer = io.BytesIO()
+    frame.to_csv(buffer, index=False, encoding="utf-8", chunksize=512)
+    return buffer.getvalue()
 
 
 def _projection_overrides(
@@ -760,10 +889,10 @@ def _projection_overrides(
             _row_identity(row)
         return []
     final_rows = _csv_rows(final_csv_bytes, columns=columns)
-    if len(provider_rows) != len(final_rows):
-        raise RequiredDataBlobError("required-data CSV row count mismatch")
     overrides: list[dict[str, Any]] = []
-    for index, (provider, final) in enumerate(zip(provider_rows, final_rows)):
+    for index, (provider, final) in enumerate(zip_longest(provider_rows, final_rows)):
+        if provider is None or final is None:
+            raise RequiredDataBlobError("required-data CSV row count mismatch")
         provider_identity = _row_identity(provider)
         if _row_identity(final) != provider_identity:
             raise RequiredDataBlobError("required-data CSV row order or identity mismatch")
@@ -819,17 +948,18 @@ def _equivalent_csv_number(left: str, right: str) -> bool:
     return abs(left_number - right_number) <= 1e-12 * scale
 
 
-def _csv_rows(payload: bytes, *, columns: list[str]) -> list[dict[str, str]]:
+def _csv_rows(payload: bytes, *, columns: list[str]) -> Iterator[dict[str, str]]:
     try:
-        reader = csv.DictReader(io.StringIO(payload.decode("utf-8-sig"), newline=""))
-        if reader.fieldnames != columns:
-            raise RequiredDataBlobError("required-data CSV columns mismatch")
-        rows = [dict(row) for row in reader]
+        with io.TextIOWrapper(io.BytesIO(payload), encoding="utf-8-sig", newline="") as stream:
+            reader = csv.DictReader(stream)
+            if reader.fieldnames != columns:
+                raise RequiredDataBlobError("required-data CSV columns mismatch")
+            for row in reader:
+                if None in row or None in row.values():
+                    raise RequiredDataBlobError("required-data CSV row shape mismatch")
+                yield row
     except (UnicodeDecodeError, csv.Error) as exc:
         raise RequiredDataBlobError("required-data CSV is unreadable") from exc
-    if any(set(row) != set(columns) or any(value is None for value in row.values()) for row in rows):
-        raise RequiredDataBlobError("required-data CSV row shape mismatch")
-    return rows
 
 
 def _row_identity(row: Mapping[str, Any]) -> dict[str, Any]:
@@ -852,7 +982,9 @@ def _row_identity(row: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
-def _gzip_bytes(payload: bytes) -> bytes:
+def _compress_scan_blob(payload: Mapping[str, Any]) -> tuple[bytes, str, int]:
+    digest = hashlib.sha256()
+    size = 0
     buffer = io.BytesIO()
     with gzip.GzipFile(
         filename="",
@@ -861,8 +993,11 @@ def _gzip_bytes(payload: bytes) -> bytes:
         fileobj=buffer,
         mtime=0,
     ) as handle:
-        handle.write(payload)
-    return buffer.getvalue()
+        for chunk in _canonical_chunks(payload):
+            handle.write(chunk)
+            digest.update(chunk)
+            size += len(chunk)
+    return buffer.getvalue(), digest.hexdigest(), size
 
 
 def _blob_relpath(digest: str) -> str:
@@ -1046,6 +1181,12 @@ def _json_safe(value: Any) -> Any:
     raise RequiredDataBlobError(f"required-data payload contains unsupported {type(value).__name__}")
 
 
+def _parse_json_float(value: str) -> float | None:
+    # Match _json_safe for overflowing exponents without copying the JSON tree.
+    number = float(value)
+    return number if math.isfinite(number) else None
+
+
 def _reject_nonfinite_json_number(value: str) -> None:
     raise ValueError(f"non-finite JSON number: {value}")
 
@@ -1088,6 +1229,7 @@ __all__ = [
     "canonical_scan_blob_bytes",
     "fsync_required_data_bound_file",
     "load_required_data_scan_blob",
+    "load_required_data_scan_blob_provider_meta",
     "publish_required_data_scan_blob",
     "required_data_scan_blob_ref_identity",
     "required_data_shadow_base64_matches",

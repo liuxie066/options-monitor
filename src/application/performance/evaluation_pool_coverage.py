@@ -7,7 +7,9 @@ from domain.domain.performance.evaluation_coverage import coverage_snapshot
 from domain.domain.performance.evaluation_window import precedes_cutoff
 from domain.domain.trade_contract_identity import canonical_contract_symbol
 from src.application.performance.evaluation_attribution import scope_of
-from src.application.performance.evaluation_pool_contract import PoolGap, boundary, items, require
+from src.application.performance.evaluation_pool_contract import (
+    PoolGap, baseline_deliverable_shares, boundary, items, require,
+)
 from src.application.performance.evaluation_scope import affects
 
 
@@ -57,14 +59,7 @@ def _coverage(stmt, rows, holdings, calls):
             stmt.check_scope(term)
             require(known[term["open_event_id"]] == number(term["delivery_shares_per_contract"]),
                     "pool_coverage_terms_conflict")
-    deliverable = number(book["can_sell_qty"])
-    require(type(book.get("can_sell_excludes_locked")) is bool and deliverable >= 0,
-            "pool_deliverable_basis_unverified")
-    if book["can_sell_excludes_locked"] and calls:
-        restored = sum(number(r["shares"]) for r in allocations)
-        require(book.get("locked_deliverable_verified") is True and number(book["locked_deliverable"]) == restored,
-                "pool_dedicated_lock_unverified")
-        deliverable += restored
+    deliverable = baseline_deliverable_shares(book, calls, allocations)
     result = coverage_snapshot(total_shares=total, deliverable_shares=deliverable,
                                lots=lots, calls=calls, allocations=allocations)
     return result["locked_shares"], result["unlocked_deliverable_shares"]

@@ -99,15 +99,13 @@ def enrich_and_filter_covered_call_underwriting(
     ranking_context = same_symbol_ranking_context(
         symbol=symbol, strategy=strategy, portfolio_ctx=portfolio_ctx,
     ) if strategy is not None else None
-    enriched_rows: list[dict[str, Any]] = []
+    enriched_rows = futu_dataframe_records(df_labeled)
     keep_mask: list[bool] = []
     decision_records: list[dict[str, Any]] = []
 
-    for row in futu_dataframe_records(df_labeled):
-        enriched = dict(row)
-        enriched_rows.append(enriched)
+    for enriched in enriched_rows:
         row_payload = calculate_constraints(
-            row, mode="call", risk_ctx=risk_ctx,
+            enriched, mode="call", risk_ctx=risk_ctx,
             exchange_rate_converter=exchange_rate_converter,
             strategy=strategy, min_strike=cfg.min_strike,
             min_strike_cost_multiplier=(
@@ -139,23 +137,18 @@ def enrich_and_filter_covered_call_underwriting(
         decision = evaluate_candidate_decision(row_payload, strategy=strategy)
         for key, value in decision.get("fields", {}).items():
             enriched[key] = value
-        opening_decision = dict(decision.get("opening_decision") or {})
-        normalized_input = dict(
-            opening_decision.get("normalized_input") or row_payload
-        )
-        decision_records.append(
-            {
-                "normalized_input": normalized_input,
+        if decision_sink_fn is not None:
+            opening_decision = dict(decision.get("opening_decision") or {})
+            decision_records.append({
+                "normalized_input": dict(opening_decision.get("normalized_input") or row_payload),
                 "opening_decision": opening_decision,
-            }
-        )
-        if decision["accepted"]:
-            keep_mask.append(True)
-            continue
-        keep_mask.append(False)
+            })
+        keep_mask.append(bool(decision["accepted"]))
 
     out = underwriting_result_frame(df_labeled, enriched_rows)
-    filtered = out.loc[keep_mask].copy()
+    del enriched_rows
+    filtered = out.loc[keep_mask]
+    del out
     if not filtered.empty and cfg.enabled:
         filtered = pd.DataFrame(rank_candidates(futu_dataframe_records(filtered), mode="call", strategy=strategy))
     if decision_sink_fn is not None and cfg.enabled:

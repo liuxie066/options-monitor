@@ -43,8 +43,13 @@ jobs:
 
       - name: Install dependencies
         run: |
-          bash scripts/install_agent_plugin.sh
+          python -m venv .venv
+          ./.venv/bin/pip install --upgrade pip
+          ./.venv/bin/pip install -r requirements.txt -c constraints.txt
           ./.venv/bin/pip install pytest
+          chmod +x ./om
+          ./om --version --json >/dev/null
+          ./om --schema >/dev/null
 
       - name: Validate source identity
         run: ./.venv/bin/python .github/ci/release_checks.py identity
@@ -54,11 +59,11 @@ jobs:
 
       - name: Validate release metadata
         run: |
-          chmod +x ./om-agent
-          ./.venv/bin/python scripts/release_check.py --tag "$RELEASE_TAG" --require-current-taxonomy --require-delta-coverage --defer-runtime-bundles --render-notes-out /tmp/release-notes.md
+          chmod +x ./om
+          ./.venv/bin/python scripts/release_check.py --tag "$RELEASE_TAG" --require-current-taxonomy --require-delta-coverage --render-notes-out /tmp/release-notes.md
           ./.venv/bin/python .github/ci/runtime_release.py prepare-notes --notes /tmp/release-notes.md
           ./.venv/bin/python scripts/generate_dependency_graph.py --check
-          ./om-agent spec > /tmp/om-agent-spec.json
+          ./om --schema > /tmp/om-schema.json
 
       - name: Build source archive
         run: |
@@ -72,9 +77,12 @@ jobs:
           cd "${ARCHIVE_ROOT}"
           export OM_PYTHON="${CHECKOUT_PYTHON}"
           ./om --help >/dev/null
-          ./om-agent spec >/dev/null
+          ./om --version --json >/dev/null
+          ./om --schema >/dev/null
+          test -f SKILL.md
+          test ! -e om-agent
           "${CHECKOUT_PYTHON}" scripts/release_check.py --tag "${{ inputs.tag }}"
-          "${CHECKOUT_PYTHON}" -c 'import src.application.bot.host; import src.application.bot.runtime'
+          "${CHECKOUT_PYTHON}" -c 'import src.application.bot.host_store; import src.application.bot.runtime'
 
       - name: Verify official plugin publication set
         run: ./.venv/bin/python scripts/build_plugin_wheels.py --output plugin-wheels --verify-only
@@ -92,10 +100,22 @@ jobs:
           body_path: /tmp/release-notes.md
           files: |
             options-monitor-${{ inputs.tag }}.tar.gz
-            /tmp/om-agent-spec.json
+            /tmp/om-schema.json
             VERSION
             plugin-wheels/*
 
       - name: Read back publication outcome
+        id: readback
         if: ${{ always() && (steps.publish.outcome == 'success' || steps.publish.outcome == 'failure') }}
-        run: ./.venv/bin/python .github/ci/release_checks.py readback --defer-runtime-bundles
+        run: ./.venv/bin/python .github/ci/release_checks.py readback --archive "options-monitor-${RELEASE_TAG}.tar.gz" --schema-file /tmp/om-schema.json --version-file VERSION
+
+      - name: Mark release ready
+        id: ready
+        if: ${{ steps.publish.outcome == 'success' && steps.readback.outcome == 'success' }}
+        run: ./.venv/bin/python .github/ci/runtime_release.py update --state ready
+
+      - name: Mark release publication failure
+        if: ${{ always() && (steps.publish.outcome == 'success' || steps.publish.outcome == 'failure' || steps.publish.outcome == 'cancelled') && steps.ready.outcome != 'success' }}
+        run: |
+          ./.venv/bin/python .github/ci/runtime_release.py update --state failed
+          exit 1

@@ -251,47 +251,6 @@ def test_malformed_redirect_url_closes_response_and_preserves_error_classificati
     assert sent == [meta_url, valid_port_target]
 
 
-def test_runtime_bundle_install_sitecustomize_routes_build_opener_offline(tmp_path: Path) -> None:
-    import json
-    import os
-    import subprocess
-    import sys
-
-    from src.application import runtime_bundle as bundle
-
-    sandbox = tmp_path / "offline-transport"
-    sandbox.mkdir()
-    meta_path = sandbox / "release.json"
-    meta_path.write_text(
-        json.dumps({"tag_name": "v1.2.3", "draft": False, "prerelease": False, "assets": []}),
-        encoding="utf-8",
-    )
-    release_url = f"https://api.github.com/repos/{bundle.REPOSITORY}/releases/tags/v1.2.3"
-    (sandbox / "routes.json").write_text(json.dumps({release_url: str(meta_path)}), encoding="utf-8")
-
-    # Extract the exact sitecustomize template emitted by test_runtime_bundle_install.py.
-    source = (Path(__file__).resolve().parent / "test_runtime_bundle_install.py").read_text(encoding="utf-8")
-    marker = "(sandbox / 'sitecustomize.py').write_text(\"\"\""
-    start = source.index(marker) + len(marker)
-    end = source.index('""")', start)
-    (sandbox / "sitecustomize.py").write_text(source[start:end].replace("\\\\n", "\\n"), encoding="utf-8")
-
-    env = dict(os.environ)
-    env["PYTHONPATH"] = f"{sandbox}:{Path(__file__).resolve().parents[1]}"
-    out = subprocess.check_output(
-        [
-            sys.executable,
-            "-c",
-            "from src.application import runtime_bundle as b; print(b.resolve_release('v1.2.3')['tag_name'])",
-        ],
-        env=env,
-        text=True,
-    ).strip()
-    assert out == "v1.2.3"
-    logged = [json.loads(line) for line in (sandbox / "requests.jsonl").read_text(encoding="utf-8").splitlines()]
-    assert logged == [release_url]
-
-
 def test_urlopen_wrappers_cannot_bypass_per_hop_redirect_enforcement() -> None:
     import functools
     import urllib.request

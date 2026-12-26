@@ -1,4 +1,5 @@
 from __future__ import annotations
+from tests.pm_legacy_fixture import seed_legacy_refresh, refresh_rows
 
 import json
 import hashlib
@@ -16,13 +17,7 @@ from src.application.ledger.repository import SQLiteOptionPositionsRepository
 from src.application.trades.auto_intake import _process_payload
 from src.application.trades.backfill import run_history_backfill
 from src.application.trades.deal_identity import broker_deal_key_from_payload
-from src.application.trades.inbox import (
-    enqueue_trade_payload,
-    list_retryable_trade_payloads,
-    read_trade_payload,
-    record_trade_payload_refresh_intent,
-    trade_inbox_summary,
-)
+from src.application.trades.inbox import (enqueue_trade_payload, list_retryable_trade_payloads, read_trade_payload, trade_inbox_summary)
 from src.application.trades.inbox_authority import resolve_execution_inbox_path
 from src.application.trades.normalizer import normalize_trade_deal
 from src.application.trades.state import load_trade_intake_state, write_trade_intake_state
@@ -355,14 +350,13 @@ def _standard_execution(*, price: str = "2.50") -> dict[str, Any]:
     }
 
 
-def _run_standard_backfill(tmp_path: Path, repo, payload, *, on_result_fn=None, dispatch_portfolio_refresh_fn=None, config=None):
+def _run_standard_backfill(tmp_path: Path, repo, payload, *, on_result_fn=None, config=None):
     kwargs = _backfill_kwargs(tmp_path)
     kwargs.update(repo=repo, account_mapping={"123": "lx"}, futu_account_ids=["123"], on_result_fn=on_result_fn)
     if config is not None:
         kwargs["config"] = config
     return run_history_backfill(
         **kwargs,
-        dispatch_portfolio_refresh_fn=dispatch_portfolio_refresh_fn,
         history_deals_fn=lambda **_kwargs: ([payload], {
             "account_results": [_complete_account("123")],
         }),
@@ -521,7 +515,6 @@ def test_run_history_backfill_processes_missing_deal_through_pipeline(tmp_path: 
         **_backfill_kwargs(tmp_path),
         history_deals_fn=_history_deals_fn,
         process_payload_fn=_process_payload_fn,
-        dispatch_portfolio_refresh_fn=dispatched.append,
     )
 
     assert out["ok"] is True
@@ -686,17 +679,16 @@ def _standard_stock_execution(execution_id="stock-1", *, physical="123", account
     return payload
 
 
-def test_backfill_dispatches_once_per_account_after_all_inbox_settlements(tmp_path, monkeypatch):
+def test_backfill_settles_all_inbox_rows_without_refresh(tmp_path, monkeypatch):
     order = []
     repo = SQLiteOptionPositionsRepository(tmp_path / "ledger.sqlite3")
-    monkeypatch.setattr(auto_intake, "is_portfolio_management_enabled", lambda _: True)
+    monkeypatch.setattr(auto_intake, "is_portfolio_management_enabled", lambda _: True, raising=False)
     payloads = [_standard_stock_execution(value) for value in ("stock-1", "stock-2")]
-    intents = []
 
     def process(payload, **kwargs):
         result = _process_payload(payload, **kwargs, allow_external_lookup=False)
         order.append(payload["external_execution_id"])
-        intents.append(result["portfolio_refresh_intent"])
+        assert "portfolio_refresh_intent" not in result
         return result
 
     kwargs = _backfill_kwargs(tmp_path)
@@ -704,66 +696,14 @@ def test_backfill_dispatches_once_per_account_after_all_inbox_settlements(tmp_pa
                   config={"portfolio_management": {"enabled": True}})
     run_history_backfill(
         **kwargs, history_deals_fn=lambda **_: (payloads, {}), process_payload_fn=process,
-        dispatch_portfolio_refresh_fn=lambda intent: order.append(intent),
     )
-    assert order == ["stock-1", "stock-2", intents[0]]
+    assert order == ["stock-1", "stock-2"]
     inbox = resolve_execution_inbox_path(repo, tmp_path / "legacy.sqlite3")
     assert trade_inbox_summary(inbox)["handled_count"] == 2
 
 
-@pytest.mark.parametrize("second_account", ["lx", "sy"])
-def test_backfill_claim_failure_keeps_unsent_account_recoverable(tmp_path, monkeypatch, second_account):
-    from src.application.trades import inbox as owner
-
-    monkeypatch.setattr(auto_intake, "is_portfolio_management_enabled", lambda _: True)
-    repo = SQLiteOptionPositionsRepository(tmp_path / "ledger.sqlite3")
-    payloads = [_standard_stock_execution("first"), _standard_stock_execution(
-        "second", physical="123" if second_account == "lx" else "456", account=second_account,
-    )]
-    saved, calls, order = [], [], []
-
-    def process(payload, **kwargs):
-        result = _process_payload(payload, **kwargs, allow_external_lookup=False)
-        saved.append(result)
-        order.append(payload["external_execution_id"])
-        return result
-
-    original = owner._claim_trade_payload_refresh_intent
-
-    def fail_second(conn, *, inbox_id, account=None):
-        if inbox_id == saved[1]["inbox_id"] and account == second_account:
-            raise OSError("second row claim failed")
-        return original(conn, inbox_id=inbox_id, account=account)
-
-    def dispatch(intent):
-        assert order[:2] == ["first", "second"]
-        calls.append(intent)
-
-    kwargs = _backfill_kwargs(tmp_path)
-    kwargs.update(repo=repo, account_mapping={"123": "lx", "456": "sy"}, futu_account_ids=["123", "456"],
-                  config={"portfolio_management": {"enabled": True}})
-    monkeypatch.setattr(owner, "_claim_trade_payload_refresh_intent", fail_second)
-    with pytest.raises(OSError, match="second row claim failed"):
-        run_history_backfill(**kwargs, history_deals_fn=lambda **_: (payloads, {}),
-                             process_payload_fn=process, dispatch_portfolio_refresh_fn=dispatch)
-    path = resolve_execution_inbox_path(repo, tmp_path / "unused.sqlite3")
-    assert calls == ([saved[0]["portfolio_refresh_intent"]] if second_account == "sy" else [])
-    assert read_trade_payload(path, inbox_id=saved[1]["inbox_id"])["portfolio_refresh_attempted_at_ms"] is None
-    assert (read_trade_payload(path, inbox_id=saved[0]["inbox_id"])["portfolio_refresh_attempted_at_ms"] is None) == (
-        second_account == "lx"
-    )
-    expected = [saved[0]["portfolio_refresh_intent"]]
-    if second_account == "sy":
-        expected.append(saved[1]["portfolio_refresh_intent"])
-    monkeypatch.setattr(owner, "_claim_trade_payload_refresh_intent", original)
-    run_history_backfill(**kwargs, history_deals_fn=lambda **_: (payloads, {}),
-                         process_payload_fn=process, dispatch_portfolio_refresh_fn=dispatch)
-    assert calls == expected
-    assert repo.list_trade_events() == []
-
-
-def test_backfill_processing_interruption_leaves_earlier_hint_unclaimed(tmp_path, monkeypatch):
-    monkeypatch.setattr(auto_intake, "is_portfolio_management_enabled", lambda _: True)
+def test_backfill_processing_interruption_keeps_earlier_result_without_refresh(tmp_path, monkeypatch):
+    monkeypatch.setattr(auto_intake, "is_portfolio_management_enabled", lambda _: True, raising=False)
     repo = SQLiteOptionPositionsRepository(tmp_path / "ledger.sqlite3")
     saved, calls = [], []
     payloads = [_standard_stock_execution(value) for value in ("first", "second")]
@@ -783,40 +723,10 @@ def test_backfill_processing_interruption_leaves_earlier_hint_unclaimed(tmp_path
                   config={"portfolio_management": {"enabled": True}})
     with pytest.raises(Interrupted):
         run_history_backfill(**kwargs, history_deals_fn=lambda **_: (payloads, {}),
-                             process_payload_fn=process, dispatch_portfolio_refresh_fn=calls.append)
+                             process_payload_fn=process)
     path = resolve_execution_inbox_path(repo, tmp_path / "unused.sqlite3")
     assert calls == []
     assert read_trade_payload(path, inbox_id=saved[0]["inbox_id"])["portfolio_refresh_attempted_at_ms"] is None
-    from src.application.trades.inbox import list_unclaimed_trade_payload_refresh_intents
-    assert [item["inbox_id"] for item in list_unclaimed_trade_payload_refresh_intents(
-        path, account_mapping={"123": "lx"},
-    )] == [saved[0]["inbox_id"]]
-
-
-@pytest.mark.parametrize("outcome", ["accepted", "timeout", "interrupted"])
-def test_backfill_provider_outcome_never_reopens_claimed_hints(tmp_path, monkeypatch, outcome):
-    monkeypatch.setattr(auto_intake, "is_portfolio_management_enabled", lambda _: True)
-    repo = SQLiteOptionPositionsRepository(tmp_path / "ledger.sqlite3")
-    calls = []
-
-    class Interrupted(BaseException):
-        pass
-
-    def dispatch(intent):
-        calls.append(intent)
-        if outcome == "timeout":
-            raise TimeoutError("unknown provider result")
-        if outcome == "interrupted":
-            raise Interrupted()
-
-    kwargs = dict(dispatch_portfolio_refresh_fn=dispatch, config={"portfolio_management": {"enabled": True}})
-    if outcome == "interrupted":
-        with pytest.raises(Interrupted):
-            _run_standard_backfill(tmp_path, repo, _standard_stock_execution(), **kwargs)
-    else:
-        _run_standard_backfill(tmp_path, repo, _standard_stock_execution(), **kwargs)
-    _run_standard_backfill(tmp_path, repo, _standard_stock_execution(), **kwargs)
-    assert len(calls) == 1
 
 
 @pytest.mark.parametrize("intent_account", ["lx", "sy"])
@@ -831,8 +741,8 @@ def test_backfill_preserves_pending_hint_eligibility_and_scoped_accounts(tmp_pat
                         if row["payload"]["external_execution_id"] == payload["external_execution_id"])
         intent = {"account": intent_account,
                   "request_id": f"refresh:{payload['external_execution_id']}"}
-        record_trade_payload_refresh_intent(path, inbox_id=inbox_id, intent=intent)
-        captured.append((inbox_id, intent))
+        seed_legacy_refresh(path, inbox_id=inbox_id, intent=intent)
+        captured.append((inbox_id, refresh_rows(path)[inbox_id]))
         return {"status": "unresolved", "reason": "pending fixture", "account": intent["account"]}
 
     kwargs = _backfill_kwargs(tmp_path)
@@ -840,16 +750,14 @@ def test_backfill_preserves_pending_hint_eligibility_and_scoped_accounts(tmp_pat
                   config={"portfolio_management": {"enabled": True}})
     run_history_backfill(
         **kwargs, history_deals_fn=lambda **_: ([_standard_stock_execution()], {}),
-        process_payload_fn=process, dispatch_portfolio_refresh_fn=calls.append,
+        process_payload_fn=process,
     )
-    assert calls == ([captured[0][1]] if intent_account == "lx" else [])
+    assert calls == []
     assert read_trade_payload(path, inbox_id=captured[0][0])["status"] == "pending"
-    assert (read_trade_payload(path, inbox_id=captured[0][0])["portfolio_refresh_attempted_at_ms"] is not None) == (
-        intent_account == "lx"
-    )
+    assert refresh_rows(path)[captured[0][0]] == captured[0][1]
 
 
-def test_backfill_dispatches_stored_refresh_after_duplicate_recovery(
+def test_backfill_duplicate_recovery_preserves_stored_refresh_without_sending(
     tmp_path: Path,
 ) -> None:
     inbox_path = tmp_path / "trade_intake_inbox.sqlite3"
@@ -866,11 +774,12 @@ def test_backfill_dispatches_stored_refresh_after_duplicate_recovery(
         source="push",
         broker_deal_key="futu:lx:REAL_1:stock-1",
     )
-    record_trade_payload_refresh_intent(
+    seed_legacy_refresh(
         inbox_path,
         inbox_id=inbox_id,
         intent={"account": "lx", "request_id": "stock-refresh:stored"},
     )
+    legacy_refresh_before = refresh_rows(inbox_path)
     write_trade_intake_state(
         tmp_path / "state.json",
         {
@@ -893,13 +802,11 @@ def test_backfill_dispatches_stored_refresh_after_duplicate_recovery(
         process_payload_fn=lambda *_args, **_kwargs: (_ for _ in ()).throw(
             AssertionError("duplicate should not enter process pipeline")
         ),
-        dispatch_portfolio_refresh_fn=dispatched.append,
     )
 
     assert out["skipped_duplicate_count"] == 1
-    assert dispatched == [
-        {"account": "lx", "request_id": "stock-refresh:stored"}
-    ]
+    assert dispatched == []
+    assert refresh_rows(inbox_path) == legacy_refresh_before
 
 
 def test_backfill_lifecycle_discovery_is_scoped_to_single_mapped_account(
@@ -1623,12 +1530,11 @@ def _process_stock(tmp_path, repo, payload, *, source="push"):
 
 
 @pytest.mark.parametrize("crash_at", ["before_state", "after_state"])
-def test_pm_intent_survives_stock_state_crash_and_is_claimed_once(tmp_path, monkeypatch, crash_at):
-    from src.application.trades.inbox import claim_trade_payload_refresh_intent
+def test_stock_state_crash_recovers_without_creating_refresh_work(tmp_path, monkeypatch, crash_at):
     class Crash(BaseException):
         pass
     repo = SQLiteOptionPositionsRepository(tmp_path / "ledger.sqlite3")
-    monkeypatch.setattr(auto_intake, "is_portfolio_management_enabled", lambda _: True)
+    monkeypatch.setattr(auto_intake, "is_portfolio_management_enabled", lambda _: True, raising=False)
     original = auto_intake.update_trade_intake_state_entries
     def crash(path, state, **kwargs):
         if crash_at == "after_state":
@@ -1643,22 +1549,22 @@ def test_pm_intent_survives_stock_state_crash_and_is_claimed_once(tmp_path, monk
     monkeypatch.setattr(auto_intake.time, "time", lambda: after_lease)
     pending = list_retryable_trade_payloads(inbox, retry_delay_sec=0)[0]
     saved = read_trade_payload(inbox, inbox_id=pending["inbox_id"])
-    intent = saved["result"]["portfolio_refresh_intent"]
-    assert json.loads(saved["portfolio_refresh_intent_json"]) == intent
+    assert "portfolio_refresh_intent" not in saved["result"]
+    assert saved["portfolio_refresh_intent_json"] is None
     assert saved["portfolio_refresh_attempted_at_ms"] is None
     monkeypatch.setattr(auto_intake, "update_trade_intake_state_entries", original)
     monkeypatch.setattr("src.application.trades.inbox.time.time", lambda: (saved["claim_until_ms"] + 1) / 1000)
     _process_stock(tmp_path, repo, payload, source="backfill")
     assert read_trade_payload(inbox, inbox_id=saved["inbox_id"])["status"] == "handled"
-    assert claim_trade_payload_refresh_intent(inbox, inbox_id=saved["inbox_id"]) == intent
-    assert claim_trade_payload_refresh_intent(inbox, inbox_id=saved["inbox_id"]) is None
 
 
-def test_backfill_disabled_preserves_pending_refresh_for_enabled_replay(tmp_path, monkeypatch):
+@pytest.mark.parametrize("legacy_metadata", [(None, None, None), (11, None, None),
+    (12, "legacy-handoff", None), (13, "accepted-handoff", 14)])
+def test_backfill_disabled_then_enabled_replays_without_refresh(tmp_path, monkeypatch, legacy_metadata):
     from src.application.trades.inbox import resume_trade_payload
 
     repo = SQLiteOptionPositionsRepository(tmp_path / "ledger.sqlite3")
-    monkeypatch.setattr(auto_intake, "is_portfolio_management_enabled", lambda _: True)
+    monkeypatch.setattr(auto_intake, "is_portfolio_management_enabled", lambda _: True, raising=False)
     payload = _standard_stock_execution()
     class Crash(BaseException):
         pass
@@ -1674,25 +1580,28 @@ def test_backfill_disabled_preserves_pending_refresh_for_enabled_replay(tmp_path
     after_lease = auto_intake.time.time() + 121
     monkeypatch.setattr(auto_intake.time, "time", lambda: after_lease)
     pending = list_retryable_trade_payloads(path, retry_delay_sec=0)[0]
-    intent = json.loads(read_trade_payload(path, inbox_id=pending["inbox_id"])["portfolio_refresh_intent_json"])
-    resume_trade_payload(path, inbox_id=pending["inbox_id"], operator="offline-test", repo=repo)
+    assert read_trade_payload(path, inbox_id=pending["inbox_id"])["portfolio_refresh_intent_json"] is None
+    seed_legacy_refresh(path, inbox_id=pending["inbox_id"],
+        intent='{ "account":"lx", "request_id":"backfill-old" }',
+        attempted=legacy_metadata[0], handoff=legacy_metadata[1], accepted=legacy_metadata[2])
+    legacy_refresh_before = refresh_rows(path)
+    assert resume_trade_payload(path, inbox_id=pending["inbox_id"], operator="offline-test", repo=repo)
     calls = []
-    _run_standard_backfill(tmp_path, repo, payload, dispatch_portfolio_refresh_fn=calls.append,
-                           config={"portfolio_management": {"enabled": False}})
+    _run_standard_backfill(tmp_path, repo, payload,                            config={"portfolio_management": {"enabled": False}})
     saved = read_trade_payload(path, inbox_id=pending["inbox_id"])
-    assert saved["status"] == "handled" and saved["portfolio_refresh_attempted_at_ms"] is None
+    assert saved["status"] == "handled" and saved["portfolio_refresh_attempted_at_ms"] == legacy_metadata[0]
     assert calls == []
     for _ in range(2):
-        _run_standard_backfill(tmp_path, repo, payload, dispatch_portfolio_refresh_fn=calls.append,
-                               config={"portfolio_management": {"enabled": True}})
-    assert calls == [intent]
+        _run_standard_backfill(tmp_path, repo, payload,                                config={"portfolio_management": {"enabled": True}})
+    assert calls == []
+
+    assert refresh_rows(path) == legacy_refresh_before
 
 
 @pytest.mark.parametrize("replay_source", ["push", "backfill"])
 def test_historical_stock_reception_cannot_gain_live_pm_intent(tmp_path, monkeypatch, replay_source):
-    from src.application.trades.inbox import claim_trade_payload_refresh_intent
     repo = SQLiteOptionPositionsRepository(tmp_path / "ledger.sqlite3")
-    monkeypatch.setattr(auto_intake, "is_portfolio_management_enabled", lambda _: True)
+    monkeypatch.setattr(auto_intake, "is_portfolio_management_enabled", lambda _: True, raising=False)
     payload = _standard_stock_execution()
     inbox = resolve_execution_inbox_path(repo, tmp_path / "legacy.sqlite3")
     inbox_id = enqueue_trade_payload(inbox, payload=payload, source="file", repo=repo,
@@ -1702,7 +1611,6 @@ def test_historical_stock_reception_cannot_gain_live_pm_intent(tmp_path, monkeyp
     assert saved["delivery_purpose"] == "historical"
     assert "portfolio_refresh_intent" not in saved["result"]
     assert saved["portfolio_refresh_intent_json"] is None
-    assert claim_trade_payload_refresh_intent(inbox, inbox_id=inbox_id) is None
 
 
 @pytest.mark.parametrize("failure", ["unresolved", "exception"])
@@ -1750,3 +1658,7 @@ def test_checkpoint_repeated_or_older_window_does_not_regress_or_report_advance(
         assert replay["diagnostics"]["checkpoint_advanced"] is False
         assert replay["diagnostics"]["checkpoint_advanced_accounts"] == []
         assert checkpoint.read_bytes() == original
+
+
+from tests.pm_legacy_fixture import no_pm_refresh
+pytestmark = pytest.mark.usefixtures("no_pm_refresh")

@@ -1,0 +1,108 @@
+{
+  "schema_version": "release_delta_coverage.v2",
+  "target_version": "4.6.118",
+  "base": {
+    "tag": "v4.6.117",
+    "commit": "f996624a83ea4cfe937fb7d133173ce0da9368ea"
+  },
+  "reviewed_head": "0ae909c07e3bed5701633c985dbe42d44f747b36",
+  "commits": [
+    {
+      "sha": "1146b952af8c8f5264e2cf4637b8c98bd68b7baf",
+      "subject": "fix(domain): reject blank evidence_refs strings in trade_execution"
+    },
+    {
+      "sha": "438f5ff3dd2a97c9e086d0987e7ada00483b45e4",
+      "subject": "Merge pull request #1603 from liuxie066/cindy/clever-mendel"
+    },
+    {
+      "sha": "e342909c472fe5af28b5879e0c345b760cf2494d",
+      "subject": "chore(cleanup): resolve 7 micro-issues in PR-A"
+    },
+    {
+      "sha": "b7a5cbd89987ccd85daee00911c5aec598191ab7",
+      "subject": "Merge pull request #1605 from liuxie066/cindy/swift-kepler"
+    },
+    {
+      "sha": "577b01bb5624059ecd214fc2830d1af2be8c7c0d",
+      "subject": "feat(vol-status): add read-only volatility status tags and cross-earnings dates (Refs #1572)"
+    },
+    {
+      "sha": "0ae909c07e3bed5701633c985dbe42d44f747b36",
+      "subject": "Merge pull request #1606 from liuxie066/cindy/calm-leakey"
+    }
+  ],
+  "release_notes": [
+    {
+      "category": "New Features",
+      "text": "开仓候选新增只读「波动率状态标签」（基于 RV 斜率与零新增 OpenD 调用的轻量本地 ATM IV 每日观测、jump-robust 跳空污染识别、跨财报精确日期补显与极简最多 1 行渲染，不改变任何开仓硬拒规则）（#1606）。",
+      "commits": [
+        "577b01bb5624059ecd214fc2830d1af2be8c7c0d",
+        "0ae909c07e3bed5701633c985dbe42d44f747b36"
+      ]
+    },
+    {
+      "category": "Improvements",
+      "text": "修复 `archive_bounded` 主机名比对改用 `socket.gethostname()` 并补充诊断信息，同时清理标准发布测试计划中对已删除 `tests/test_layered_config.py` 的残留引用（#1605）。",
+      "commits": [
+        "e342909c472fe5af28b5879e0c345b760cf2494d",
+        "b7a5cbd89987ccd85daee00911c5aec598191ab7"
+      ]
+    },
+    {
+      "category": "Bug Fixes",
+      "text": "在 `domain/domain/trade_execution.py` 拒绝空或纯空白 `evidence_refs` 字符串并同步 `projector_implementation` 语义指纹（#1603）。",
+      "commits": [
+        "1146b952af8c8f5264e2cf4637b8c98bd68b7baf",
+        "438f5ff3dd2a97c9e086d0987e7ada00483b45e4"
+      ]
+    },
+    {
+      "category": "Bug Fixes",
+      "text": "修复 `option-positions attribution` 直调未透传 `--runtime-root`、`BotHostStore`/`connect_inbound_sqlite` 未显式开启 `PRAGMA secure_delete = ON`、`config_review` 时间戳截断至秒级、`feishu_bot` 未排除 `bool`/HTTP `408` 导致重复回退及 `research/facade` `_healthcheck_tool` 缺少 3 项必需参数（#1605）。",
+      "commits": [
+        "e342909c472fe5af28b5879e0c345b760cf2494d",
+        "b7a5cbd89987ccd85daee00911c5aec598191ab7"
+      ]
+    }
+  ],
+  "no_release_note": [],
+  "design_evidence": [
+    {
+      "commit": "1146b952af8c8f5264e2cf4637b8c98bd68b7baf",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1603"
+      ]
+    },
+    {
+      "commit": "438f5ff3dd2a97c9e086d0987e7ada00483b45e4",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1603"
+      ]
+    },
+    {
+      "commit": "e342909c472fe5af28b5879e0c345b760cf2494d",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1605"
+      ]
+    },
+    {
+      "commit": "b7a5cbd89987ccd85daee00911c5aec598191ab7",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1605"
+      ]
+    },
+    {
+      "commit": "577b01bb5624059ecd214fc2830d1af2be8c7c0d",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1606"
+      ]
+    },
+    {
+      "commit": "0ae909c07e3bed5701633c985dbe42d44f747b36",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1606"
+      ]
+    }
+  ]
+}

@@ -528,3 +528,24 @@ class TestReadOnlyReconcileCharacterization:
             assert result == {"state_fingerprint": digest, "status": "available", "reason": "ok",
                               "reserved_by_currency": {}, "statuses_by_currency": {}, "flow_complete": True}
         assert not path.exists()
+
+
+def test_reserve_and_correction_use_only_retained_pm_cash_flow_get(tmp_path):
+    from src.infrastructure.portfolio_management_client import PortfolioManagementClient
+    from tests.test_portfolio_management_client import _Response
+    calls = []
+    def respond(request, **kwargs):
+        calls.append((request.method, request.full_url, request.data))
+        return _Response({"success": True, **pm([SOURCE]).read_cash_flows()})
+    client = PortfolioManagementClient(urlopen_fn=respond)
+    path = tmp_path / "retained-http.db"
+    summary = service.observe(cfg={}, account="lx", account_id="123", environment="REAL",
+        gateway=Gateway(), client=client, path=path, now=NOW)
+    assert summary["reserved_by_currency"] == {"HKD": 10000}
+    preview = correction(cfg=CFG, account="lx", account_id="123", environment="REAL",
+        gateway=Gateway([FLOW]), record_id="pm1", action="settle", flow_ids=["flow1"],
+        reason="synthetic receipt", actor="offline-test", path=path, client=client, now=NOW)
+    assert not preview["applied"]
+    assert len(calls) == 2
+    assert all(method == "GET" and url.endswith("/api/v1/cash-flows?account=lx") and body is None
+               for method, url, body in calls)

@@ -1,4 +1,5 @@
 import json
+import urllib.request
 
 import pytest
 
@@ -17,8 +18,8 @@ def offline(monkeypatch):
     def unexpected(*args, **kwargs):
         pytest.fail("unexpected real HTTP request")
 
-    monkeypatch.setattr(fx.urllib_request, "urlopen", unexpected)
-    monkeypatch.setattr(fx.urllib_request, "build_opener", unexpected)
+    monkeypatch.setattr(urllib.request, "urlopen", unexpected)
+    monkeypatch.setattr(urllib.request, "build_opener", unexpected)
     monkeypatch.setattr(fx, "open_checked_http_request", unexpected)
 
 

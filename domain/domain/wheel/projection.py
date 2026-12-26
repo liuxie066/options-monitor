@@ -212,6 +212,167 @@ def _events_in_replay_order(
             yield row, source_identity_conflicts
 
 
+def _index_open_event_lot_ids(
+    active: Sequence[dict[str, Any]],
+) -> tuple[dict[str, str], dict[int, str], Counter[str]]:
+    openings: dict[str, str] = {}
+    lot_ids_by_row: dict[int, str] = {}
+    for row in active:
+        if row.get("event_type") == "open":
+            event_id = row["event_id"]
+            lot_id = lot_id_for_open_event(row)
+            openings[event_id] = lot_id
+            lot_ids_by_row[id(row)] = lot_id
+    return openings, lot_ids_by_row, Counter(openings.values())
+
+
+def _replay_open_strategy_metadata(
+    raw: Mapping[str, Any],
+    payload: Mapping[str, Any],
+    lot_ids_by_row: Mapping[int, str],
+    opening_by_lot: dict[str, Mapping[str, Any]],
+    by_lot_id: dict[str, dict[str, Any]],
+) -> None:
+    lot_id = lot_ids_by_row.get(id(raw)) or lot_id_for_open_event(raw)
+    if lot_id in opening_by_lot and opening_by_lot[lot_id] != raw:
+        raise ValueError("duplicate_lot_id")
+    opening_by_lot[lot_id] = raw
+    metadata = strategy_metadata_fields_from_payload(dict(payload), include_legacy=True)
+    if not metadata:
+        metadata = _pre_batch_snapshot_family(payload)
+    if metadata:
+        by_lot_id.setdefault(lot_id, {}).update(metadata)
+
+
+def _collect_attribution_decision_references(
+    decision: Mapping[str, Any],
+    opening_lot_id_counts: Mapping[str, int],
+) -> set[Any] | None:
+    members = decision["members"]
+    if not isinstance(members, list) or not all(isinstance(member, Mapping) for member in members):
+        return None
+    if any(opening_lot_id_counts.get(member.get("lot_id")) != 1 for member in members):
+        return None
+    return {
+        member.get(field)
+        for member in members
+        for field in ("open_event_id", "proof_event_id")
+    }
+
+
+def _validated_attribution_decision_proofs(
+    raw: Mapping[str, Any],
+    decision: Mapping[str, Any],
+    *,
+    seen_by_id: Mapping[str, dict[str, Any]],
+    openings: Mapping[str, str],
+    opening_lot_id_counts: Mapping[str, int],
+) -> tuple[Mapping[str, Any], ...] | None:
+    referenced_ids = _collect_attribution_decision_references(decision, opening_lot_id_counts)
+    if referenced_ids is None:
+        return None
+    return validate_attribution_decision(
+        decision,
+        events=[seen_by_id[event_id] for event_id in referenced_ids if event_id in seen_by_id],
+        opening_lot_ids={event_id: openings[event_id] for event_id in referenced_ids if event_id in openings},
+        as_of_ms=int(raw["event_time_ms"]),
+    )
+
+
+def _attribution_prior_matches(
+    members: Sequence[Mapping[str, Any]],
+    by_lot_id: Mapping[str, Mapping[str, Any]],
+) -> bool:
+    for member in members:
+        for key, value in member["before"].items():
+            if by_lot_id.get(member["lot_id"], {}).get(key) != value:
+                return False
+    return True
+
+
+def _apply_attribution_decision_proofs(
+    raw: Mapping[str, Any],
+    payload: Mapping[str, Any],
+    *,
+    source_identity_conflicts: bool,
+    by_lot_id: dict[str, dict[str, Any]],
+    seen_by_id: Mapping[str, dict[str, Any]],
+    openings: Mapping[str, str],
+    opening_lot_id_counts: Mapping[str, int],
+    handled_proofs: set[str],
+) -> None:
+    if raw["event_id"] in handled_proofs or source_identity_conflicts:
+        return
+    try:
+        decision = payload["attribution_decision"]
+        proofs = _validated_attribution_decision_proofs(
+            raw,
+            decision,
+            seen_by_id=seen_by_id,
+            openings=openings,
+            opening_lot_id_counts=opening_lot_id_counts,
+        )
+        if proofs is None or not _attribution_prior_matches(decision["members"], by_lot_id):
+            return
+        for proof in proofs:
+            target = proof["target_lot_id"]
+            by_lot_id[target] = apply_strategy_metadata_patch(
+                by_lot_id.get(target, {}),
+                proof["raw_payload"]["patch"],
+                include_legacy=True,
+            )
+        handled_proofs.update(proof["event_id"] for proof in proofs)
+    except (TypeError, ValueError, KeyError, AttributeError):
+        return
+
+
+def _apply_ordinary_strategy_metadata_patch(
+    by_lot_id: dict[str, dict[str, Any]],
+    lot_id: str,
+    patch: Mapping[str, Any],
+) -> None:
+    merged = apply_strategy_metadata_patch(
+        by_lot_id.get(lot_id, {}),
+        dict(patch),
+        include_legacy=True,
+    )
+    by_lot_id[lot_id] = {
+        key: merged[key] for key in STRATEGY_METADATA_KEYS if key in merged
+    }
+
+
+def _replay_adjust_strategy_metadata(
+    raw: Mapping[str, Any],
+    payload: Mapping[str, Any],
+    *,
+    source_identity_conflicts: bool,
+    by_lot_id: dict[str, dict[str, Any]],
+    seen_by_id: Mapping[str, dict[str, Any]],
+    openings: Mapping[str, str],
+    opening_lot_id_counts: Mapping[str, int],
+    handled_proofs: set[str],
+) -> None:
+    lot_id = str(raw.get("target_lot_id") or payload.get("target_lot_id") or "").strip()
+    patch = payload.get("patch")
+    if not lot_id or not isinstance(patch, Mapping):
+        return
+    if not any(key in patch for key in STRATEGY_METADATA_KEYS):
+        return
+    if "attribution_decision" in payload:
+        _apply_attribution_decision_proofs(
+            raw,
+            payload,
+            source_identity_conflicts=source_identity_conflicts,
+            by_lot_id=by_lot_id,
+            seen_by_id=seen_by_id,
+            openings=openings,
+            opening_lot_id_counts=opening_lot_id_counts,
+            handled_proofs=handled_proofs,
+        )
+        return
+    _apply_ordinary_strategy_metadata_patch(by_lot_id, lot_id, patch)
+
+
 def lot_strategy_metadata_from_trade_events(
     trade_events: Sequence[Mapping[str, Any]],
     *,
@@ -227,17 +388,8 @@ def lot_strategy_metadata_from_trade_events(
     """
     by_lot_id: dict[str, dict[str, Any]] = {}
     opening_by_lot: dict[str, Mapping[str, Any]] = {}
-
     active = _active_trade_events(trade_events)
-    openings: dict[str, str] = {}
-    lot_ids_by_row: dict[int, str] = {}
-    for row in active:
-        if row.get("event_type") == "open":
-            event_id = row["event_id"]
-            lot_id = lot_id_for_open_event(row)
-            openings[event_id] = lot_id
-            lot_ids_by_row[id(row)] = lot_id
-    opening_lot_id_counts = Counter(openings.values())
+    openings, lot_ids_by_row, opening_lot_id_counts = _index_open_event_lot_ids(active)
     seen_by_id: dict[str, dict[str, Any]] = {}
     handled_proofs: set[str] = set()
     for raw, source_identity_conflicts in _events_in_replay_order(active, seen_by_id):
@@ -245,64 +397,18 @@ def lot_strategy_metadata_from_trade_events(
         payload = raw.get("raw_payload")
         payload = payload if isinstance(payload, Mapping) else {}
         if event_type == "open":
-            lot_id = lot_ids_by_row.get(id(raw)) or lot_id_for_open_event(raw)
-            if lot_id in opening_by_lot and opening_by_lot[lot_id] != raw:
-                raise ValueError("duplicate_lot_id")
-            opening_by_lot[lot_id] = raw
-            metadata = strategy_metadata_fields_from_payload(
-                dict(payload),
-                include_legacy=True,
+            _replay_open_strategy_metadata(raw, payload, lot_ids_by_row, opening_by_lot, by_lot_id)
+        elif event_type == "adjust":
+            _replay_adjust_strategy_metadata(
+                raw,
+                payload,
+                source_identity_conflicts=source_identity_conflicts,
+                by_lot_id=by_lot_id,
+                seen_by_id=seen_by_id,
+                openings=openings,
+                opening_lot_id_counts=opening_lot_id_counts,
+                handled_proofs=handled_proofs,
             )
-            if not metadata:
-                metadata = _pre_batch_snapshot_family(payload)
-            if metadata:
-                by_lot_id.setdefault(lot_id, {}).update(metadata)
-            continue
-        if event_type != "adjust":
-            continue
-        lot_id = str(raw.get("target_lot_id") or payload.get("target_lot_id") or "").strip()
-        patch = payload.get("patch")
-        if not lot_id or not isinstance(patch, Mapping):
-            continue
-        if not any(key in patch for key in STRATEGY_METADATA_KEYS):
-            continue
-        if "attribution_decision" in payload:
-            if raw["event_id"] in handled_proofs or source_identity_conflicts:
-                continue
-            try:
-                decision = payload["attribution_decision"]
-                members = decision["members"]
-                if not isinstance(members, list) or not all(isinstance(member, Mapping) for member in members):
-                    continue
-                if any(opening_lot_id_counts.get(member.get("lot_id")) != 1 for member in members):
-                    continue
-                referenced_ids = {member.get(field) for member in members
-                                  for field in ("open_event_id", "proof_event_id")}
-                proofs = validate_attribution_decision(
-                    decision,
-                    events=[seen_by_id[event_id] for event_id in referenced_ids if event_id in seen_by_id],
-                    opening_lot_ids={event_id: openings[event_id] for event_id in referenced_ids if event_id in openings},
-                    as_of_ms=int(raw["event_time_ms"]),
-                )
-                if any(any(by_lot_id.get(member["lot_id"], {}).get(key) != value
-                           for key, value in member["before"].items()) for member in decision["members"]):
-                    raise ValueError("attribution prior relationship differs")
-                for proof in proofs:
-                    target = proof["target_lot_id"]
-                    by_lot_id[target] = apply_strategy_metadata_patch(by_lot_id.get(target, {}),
-                        proof["raw_payload"]["patch"], include_legacy=True)
-                handled_proofs.update(proof["event_id"] for proof in proofs)
-                continue
-            except (TypeError, ValueError, KeyError, AttributeError):
-                continue
-        merged = apply_strategy_metadata_patch(
-            by_lot_id.get(lot_id, {}),
-            dict(patch),
-            include_legacy=True,
-        )
-        by_lot_id[lot_id] = {
-            key: merged[key] for key in STRATEGY_METADATA_KEYS if key in merged
-        }
     if accepted_proof_event_ids is not None:
         accepted_proof_event_ids.update(handled_proofs)
     return by_lot_id
@@ -457,17 +563,10 @@ def _intent_contracts(payload: Mapping[str, Any]) -> int | None:
     return None
 
 
-def _intent_state(
+def _group_intent_events(
     events: Sequence[Mapping[str, Any]],
-    *,
-    as_of_ms: int,
-    known_trade_event_ids: set[str],
-    direction: str = "call",
-) -> tuple[list[str], list[str], list[dict[str, Any]]]:
-    direction_value = _required_text(direction, "direction").lower()
-    if direction_value not in {"call", "put"}:
-        raise ValueError("Wheel intent direction must be call or put")
-    prefix = f"wheel_{direction_value}_intent_"
+    prefix: str,
+) -> tuple[dict[str, list[Mapping[str, Any]]], list[str]]:
     by_intent: dict[str, list[Mapping[str, Any]]] = defaultdict(list)
     reasons: list[str] = []
     for event in events:
@@ -479,139 +578,333 @@ def _intent_state(
             reasons.append("intent_id_missing")
             continue
         by_intent[intent_id].append(event)
+    return by_intent, reasons
+
+
+def _partition_intent_events(
+    intent_events: Sequence[Mapping[str, Any]],
+    prefix: str,
+) -> tuple[list[Mapping[str, Any]], list[Mapping[str, Any]], list[Mapping[str, Any]]]:
+    created: list[Mapping[str, Any]] = []
+    cancelled: list[Mapping[str, Any]] = []
+    consumed: list[Mapping[str, Any]] = []
+    buckets = {
+        f"{prefix}created": created,
+        f"{prefix}cancelled": cancelled,
+        f"{prefix}consumed": consumed,
+    }
+    for item in intent_events:
+        bucket = buckets.get(item["event_type"])
+        if bucket is not None:
+            bucket.append(item)
+    return created, cancelled, consumed
+
+
+def _validate_intent_creation(
+    created: Sequence[Mapping[str, Any]],
+) -> tuple[tuple[Mapping[str, Any], int, int, int] | None, str | None]:
+    if len(created) != 1:
+        return None, "intent_creation_conflict"
+    creation = created[0]
+    created_contracts = _intent_contracts(creation["payload"])
+    try:
+        expires_at_ms = int(creation["payload"].get("expires_at_ms") or 0)
+    except (TypeError, ValueError):
+        expires_at_ms = 0
+    if created_contracts is None or expires_at_ms <= int(creation["occurred_at_ms"]):
+        return None, "intent_contract_invalid"
+    return (creation, created_contracts, int(creation["occurred_at_ms"]), expires_at_ms), None
+
+
+def _validate_intent_cancellation(
+    cancelled: Sequence[Mapping[str, Any]],
+    created_at_ms: int,
+) -> tuple[int | None, str | None]:
+    if len(cancelled) > 1:
+        return None, "intent_cancellation_conflict"
+    cancel_at = int(cancelled[0]["occurred_at_ms"]) if cancelled else None
+    if cancel_at is not None and cancel_at < created_at_ms:
+        return None, "intent_causality_conflict"
+    return cancel_at, None
+
+
+def _valid_intent_consumption(
+    quantity: int | None,
+    source_id: str,
+    occurred_at_ms: int,
+    *,
+    created_at_ms: int,
+    expires_at_ms: int,
+    cancel_at: int | None,
+    known_trade_event_ids: set[str],
+) -> bool:
+    if quantity is None or not source_id or source_id not in known_trade_event_ids:
+        return False
+    if occurred_at_ms < created_at_ms or occurred_at_ms > expires_at_ms:
+        return False
+    return cancel_at is None or occurred_at_ms < cancel_at
+
+
+def _intent_consumption_total(
+    consumed: Sequence[Mapping[str, Any]],
+    *,
+    created_at_ms: int,
+    expires_at_ms: int,
+    cancel_at: int | None,
+    created_contracts: int,
+    known_trade_event_ids: set[str],
+) -> int | None:
+    consumed_contracts = 0
+    for item in consumed:
+        quantity = _intent_contracts(item["payload"])
+        source_id = str(item.get("source_trade_event_id") or "").strip()
+        occurred_at_ms = int(item["occurred_at_ms"])
+        if not _valid_intent_consumption(
+            quantity,
+            source_id,
+            occurred_at_ms,
+            created_at_ms=created_at_ms,
+            expires_at_ms=expires_at_ms,
+            cancel_at=cancel_at,
+            known_trade_event_ids=known_trade_event_ids,
+        ):
+            return None
+        consumed_contracts += quantity
+    return None if consumed_contracts > created_contracts else consumed_contracts
+
+
+def _intent_terminal_status(
+    *,
+    cancel_at: int | None,
+    remaining: int,
+    as_of_ms: int,
+    expires_at_ms: int,
+) -> str:
+    if cancel_at is not None:
+        return "cancelled"
+    if remaining == 0:
+        return "consumed"
+    if as_of_ms > expires_at_ms:
+        return "expired"
+    return "active"
+
+
+def _evaluate_single_intent(
+    intent_id: str,
+    intent_events: Sequence[Mapping[str, Any]],
+    *,
+    prefix: str,
+    as_of_ms: int,
+    known_trade_event_ids: set[str],
+) -> tuple[dict[str, Any], str | None]:
+    created, cancelled, consumed = _partition_intent_events(intent_events, prefix)
+    creation_info, conflict_reason = _validate_intent_creation(created)
+    if conflict_reason is not None or creation_info is None:
+        return {"intent_id": intent_id, "status": "conflict"}, conflict_reason
+    creation, created_contracts, created_at_ms, expires_at_ms = creation_info
+    cancel_at, conflict_reason = _validate_intent_cancellation(cancelled, created_at_ms)
+    if conflict_reason is not None:
+        return {"intent_id": intent_id, "status": "conflict"}, conflict_reason
+    consumed_contracts = _intent_consumption_total(
+        consumed,
+        created_at_ms=created_at_ms,
+        expires_at_ms=expires_at_ms,
+        cancel_at=cancel_at,
+        created_contracts=created_contracts,
+        known_trade_event_ids=known_trade_event_ids,
+    )
+    if consumed_contracts is None:
+        return {"intent_id": intent_id, "status": "conflict"}, "intent_consumption_conflict"
+    remaining = created_contracts - consumed_contracts
+    status = _intent_terminal_status(
+        cancel_at=cancel_at,
+        remaining=remaining,
+        as_of_ms=as_of_ms,
+        expires_at_ms=expires_at_ms,
+    )
+    return {
+        "intent_id": intent_id,
+        "status": status,
+        "created_event_id": creation["event_id"],
+        "created_at_ms": created_at_ms,
+        "expires_at_ms": expires_at_ms,
+        "contracts": created_contracts,
+        "consumed_contracts": consumed_contracts,
+        "remaining_contracts": remaining,
+        "payload": dict(creation["payload"]),
+    }, None
+
+
+def _intent_state(
+    events: Sequence[Mapping[str, Any]],
+    *,
+    as_of_ms: int,
+    known_trade_event_ids: set[str],
+    direction: str = "call",
+) -> tuple[list[str], list[str], list[dict[str, Any]]]:
+    direction_value = _required_text(direction, "direction").lower()
+    if direction_value not in {"call", "put"}:
+        raise ValueError("Wheel intent direction must be call or put")
+    prefix = f"wheel_{direction_value}_intent_"
+    by_intent, reasons = _group_intent_events(events, prefix)
     active: list[str] = []
     summaries: list[dict[str, Any]] = []
     for intent_id in sorted(by_intent):
-        intent_events = by_intent[intent_id]
-        created = [item for item in intent_events if item["event_type"] == f"{prefix}created"]
-        cancelled = [item for item in intent_events if item["event_type"] == f"{prefix}cancelled"]
-        consumed = [item for item in intent_events if item["event_type"] == f"{prefix}consumed"]
-        if len(created) != 1:
-            reasons.append("intent_creation_conflict")
-            summaries.append({"intent_id": intent_id, "status": "conflict"})
-            continue
-        creation = created[0]
-        created_contracts = _intent_contracts(creation["payload"])
-        try:
-            expires_at_ms = int(creation["payload"].get("expires_at_ms") or 0)
-        except (TypeError, ValueError):
-            expires_at_ms = 0
-        if created_contracts is None or expires_at_ms <= int(creation["occurred_at_ms"]):
-            reasons.append("intent_contract_invalid")
-            summaries.append({"intent_id": intent_id, "status": "conflict"})
-            continue
-        if len(cancelled) > 1:
-            reasons.append("intent_cancellation_conflict")
-            summaries.append({"intent_id": intent_id, "status": "conflict"})
-            continue
-        cancel_at = int(cancelled[0]["occurred_at_ms"]) if cancelled else None
-        if cancel_at is not None and cancel_at < int(creation["occurred_at_ms"]):
-            reasons.append("intent_causality_conflict")
-            summaries.append({"intent_id": intent_id, "status": "conflict"})
-            continue
-        consumed_contracts = 0
-        intent_conflict = False
-        for item in consumed:
-            quantity = _intent_contracts(item["payload"])
-            source_id = str(item.get("source_trade_event_id") or "").strip()
-            occurred_at_ms = int(item["occurred_at_ms"])
-            if (
-                quantity is None
-                or not source_id
-                or source_id not in known_trade_event_ids
-                or occurred_at_ms < int(creation["occurred_at_ms"])
-                or occurred_at_ms > expires_at_ms
-                or (cancel_at is not None and occurred_at_ms >= cancel_at)
-            ):
-                intent_conflict = True
-                break
-            consumed_contracts += quantity
-        if intent_conflict or consumed_contracts > created_contracts:
-            reasons.append("intent_consumption_conflict")
-            summaries.append({"intent_id": intent_id, "status": "conflict"})
-            continue
-        remaining = created_contracts - consumed_contracts
-        status = (
-            "cancelled"
-            if cancel_at is not None
-            else "consumed"
-            if remaining == 0
-            else "expired"
-            if as_of_ms > expires_at_ms
-            else "active"
+        summary, conflict_reason = _evaluate_single_intent(
+            intent_id,
+            by_intent[intent_id],
+            prefix=prefix,
+            as_of_ms=as_of_ms,
+            known_trade_event_ids=known_trade_event_ids,
         )
-        if status == "active":
+        if conflict_reason is not None:
+            reasons.append(conflict_reason)
+        elif summary["status"] == "active":
             active.append(intent_id)
-        summaries.append(
-            {
-                "intent_id": intent_id,
-                "status": status,
-                "created_event_id": creation["event_id"],
-                "created_at_ms": int(creation["occurred_at_ms"]),
-                "expires_at_ms": expires_at_ms,
-                "contracts": created_contracts,
-                "consumed_contracts": consumed_contracts,
-                "remaining_contracts": remaining,
-                "payload": dict(creation["payload"]),
-            }
-        )
+        summaries.append(summary)
     return active, reasons, summaries
+
+
+def _conflict_resolution_event_index(
+    events: Sequence[Mapping[str, Any]],
+) -> dict[str, Mapping[str, Any]] | None:
+    """Coalesce identical active events; reject conflicting copies of an ID."""
+    by_id = {}
+    for event in events:
+        if event["event_id"] in by_id and by_id[event["event_id"]] != event:
+            return None
+        by_id[event["event_id"]] = event
+    return by_id
+
+
+def _conflict_resolution_proof_opening(
+    proof: Mapping[str, Any], raw: Mapping[str, Any],
+    resolution: Mapping[str, Any], conflict: Mapping[str, Any],
+    by_id: Mapping[str, Mapping[str, Any]], openings: Mapping[str, str],
+) -> Mapping[str, Any] | None:
+    """Check one proof's eligibility, then resolve its unique same-account opening."""
+    if (proof.get("event_type") != "adjust"
+            or proof.get("source") not in {"trade_attribution", "wheel_linkage", "post_trade_combo_reconciliation"}
+            or raw.get("attribution_origin") != "manual" or not raw.get("actor") or not raw.get("attribution_request_id")
+            or not conflict["occurred_at_ms"] <= int(proof.get("event_time_ms") or 0) <= resolution["occurred_at_ms"]
+            or _trade_account(proof) != conflict["account"]
+            or not set(conflict["payload"].get("candidate_ids") or []) <= set(raw.get("attribution_candidate_ids") or [])):
+        return None
+    matching = [by_id[key] for key, lot in openings.items() if lot == proof.get("target_lot_id")]
+    if len(matching) != 1 or _trade_account(matching[0]) != conflict["account"]:
+        return None
+    return matching[0]
+
+
+def _conflict_resolution_manifest_matches(
+    manifest: Mapping[str, Any], resolution: Mapping[str, Any], conflict: Mapping[str, Any],
+) -> bool:
+    """Bind a manifest to this conflict and the recorded resolution identity."""
+    if (conflict["event_id"] not in manifest["conflict_event_ids"]
+            or manifest["request_id"] != resolution["payload"]["request_id"]
+            or manifest["actor"] != resolution["payload"]["actor"]
+            or manifest["input_hash"] != resolution["payload"]["input_hash"]
+            or manifest["branch_generations"].get(conflict["wheel_branch_id"])
+            != resolution["payload"]["branch_generation_hash"]):
+        return False
+    return True
+
+
+def _conflict_resolution_decision_replays(
+    decision: Mapping[str, Any], ids: Sequence[str], covered: Sequence[str],
+    events: Sequence[Mapping[str, Any]],
+) -> bool:
+    """Require the selected proof IDs, whole-decision acceptance and current after values."""
+    expected = {member["proof_event_id"] for member in decision["members"] if member["execution_key"] in covered}
+    if set(ids) != expected:
+        return False
+    accepted: set[str] = set()
+    current = lot_strategy_metadata_from_trade_events(events, accepted_proof_event_ids=accepted)
+    if not {member["proof_event_id"] for member in decision["members"]} <= accepted:
+        return False
+    for member in decision["members"]:
+        if any(current.get(member["lot_id"], {}).get(key) != value for key, value in member["after"].items()):
+            return False
+    return True
+
+
+def _conflict_resolution_manifest_consistent(
+    manifest: Any,
+    current_decision: Mapping[str, Any] | None,
+    resolution: Mapping[str, Any],
+    conflict: Mapping[str, Any],
+) -> bool:
+    if not manifest:
+        return False
+    if current_decision is not None and current_decision != manifest:
+        return False
+    return _conflict_resolution_manifest_matches(manifest, resolution, conflict)
+
+
+def _validate_single_resolution_proof(
+    proof_id: Any,
+    resolution: Mapping[str, Any],
+    conflict: Mapping[str, Any],
+    by_id: Mapping[str, Mapping[str, Any]],
+    openings: Mapping[str, str],
+    current_decision: Mapping[str, Any] | None,
+) -> tuple[str, Mapping[str, Any]] | None:
+    proof = by_id.get(proof_id, {})
+    raw = proof.get("raw_payload") or {}
+    opening = _conflict_resolution_proof_opening(proof, raw, resolution, conflict, by_id, openings)
+    if opening is None:
+        return None
+    execution_key = execution_identity_from_input(
+        (opening.get("raw_payload") or {}).get("execution_input") or {}
+    )
+    manifest = raw.get("attribution_decision")
+    if not _conflict_resolution_manifest_consistent(manifest, current_decision, resolution, conflict):
+        return None
+    return execution_key, manifest
+
+
+def _collect_conflict_resolution_proofs(
+    resolution: Mapping[str, Any],
+    conflict: Mapping[str, Any],
+    by_id: Mapping[str, Mapping[str, Any]],
+) -> tuple[Sequence[Any], list[str], Mapping[str, Any] | None] | None:
+    openings = {
+        key: lot_id_for_open_event(row)
+        for key, row in by_id.items()
+        if row.get("event_type") == "open"
+    }
+    ids = resolution["payload"].get("resolution_evidence_event_ids") or [
+        resolution["payload"]["resolution_evidence_event_id"]
+    ]
+    covered: list[str] = []
+    decision: Mapping[str, Any] | None = None
+    for proof_id in ids:
+        validated = _validate_single_resolution_proof(
+            proof_id, resolution, conflict, by_id, openings, decision,
+        )
+        if validated is None:
+            return None
+        execution_key, decision = validated
+        covered.append(execution_key)
+    if len(set(covered)) != len(covered) or set(covered) != set(conflict["payload"]["execution_keys"]):
+        return None
+    return ids, covered, decision
 
 
 def _conflict_resolution_has_proof(resolution: Mapping[str, Any], conflict: Mapping[str, Any],
                                    trade_events: Sequence[Mapping[str, Any]]) -> bool:
     events = _active_trade_events(trade_events)
     try:
-        by_id = {}
-        for event in events:
-            if event["event_id"] in by_id and by_id[event["event_id"]] != event:
-                return False
-            by_id[event["event_id"]] = event
-        openings = {key: lot_id_for_open_event(row) for key, row in by_id.items() if row.get("event_type") == "open"}
-        ids = resolution["payload"].get("resolution_evidence_event_ids") or [resolution["payload"]["resolution_evidence_event_id"]]
-        covered = []
-        decision = None
-        for proof_id in ids:
-            proof = by_id.get(proof_id, {})
-            raw = proof.get("raw_payload") or {}
-            if (proof.get("event_type") != "adjust"
-                    or proof.get("source") not in {"trade_attribution", "wheel_linkage", "post_trade_combo_reconciliation"}
-                    or raw.get("attribution_origin") != "manual" or not raw.get("actor") or not raw.get("attribution_request_id")
-                    or not conflict["occurred_at_ms"] <= int(proof.get("event_time_ms") or 0) <= resolution["occurred_at_ms"]
-                    or _trade_account(proof) != conflict["account"]
-                    or not set(conflict["payload"].get("candidate_ids") or []) <= set(raw.get("attribution_candidate_ids") or [])):
-                return False
-            matching = [by_id[key] for key, lot in openings.items() if lot == proof.get("target_lot_id")]
-            if len(matching) != 1 or _trade_account(matching[0]) != conflict["account"]:
-                return False
-            covered.append(execution_identity_from_input((matching[0].get("raw_payload") or {}).get("execution_input") or {}))
-            manifest = raw.get("attribution_decision")
-            if not manifest or decision is not None and decision != manifest:
-                return False
-            decision = manifest
-            if (conflict["event_id"] not in manifest["conflict_event_ids"]
-                    or manifest["request_id"] != resolution["payload"]["request_id"]
-                    or manifest["actor"] != resolution["payload"]["actor"]
-                    or manifest["input_hash"] != resolution["payload"]["input_hash"]
-                    or manifest["branch_generations"].get(conflict["wheel_branch_id"])
-                    != resolution["payload"]["branch_generation_hash"]):
-                return False
-        if len(set(covered)) != len(covered) or set(covered) != set(conflict["payload"]["execution_keys"]):
+        by_id = _conflict_resolution_event_index(events)
+        if by_id is None:
             return False
-        if decision:
-            expected = {member["proof_event_id"] for member in decision["members"] if member["execution_key"] in covered}
-            if set(ids) != expected:
-                return False
-            accepted: set[str] = set()
-            current = lot_strategy_metadata_from_trade_events(events, accepted_proof_event_ids=accepted)
-            if not {member["proof_event_id"] for member in decision["members"]} <= accepted:
-                return False
-            for member in decision["members"]:
-                if any(current.get(member["lot_id"], {}).get(key) != value for key, value in member["after"].items()):
-                    return False
+        collected = _collect_conflict_resolution_proofs(resolution, conflict, by_id)
+        if collected is None:
+            return False
+        ids, covered, decision = collected
+        return not decision or _conflict_resolution_decision_replays(decision, ids, covered, events)
     except (TypeError, ValueError, KeyError, AttributeError):
         return False
-    return True
 
 
 _WheelEventNormalizationMemo = dict[int, tuple[Mapping[str, Any], dict[str, Any] | None]]
@@ -913,6 +1206,229 @@ def project_wheel_call_linkage_candidates(
     )
 
 
+def _is_unlinked_short_option(
+    fields: Mapping[str, Any],
+    contract_key: Mapping[str, Any],
+    option_type: str,
+) -> bool:
+    return (
+        str(contract_key.get("option_type") or "").strip().lower() == option_type
+        and str(fields.get("position_side") or "").strip().lower() == "short"
+        and _contracts_open(fields) > 0
+        and not strategy_metadata_has_owner(fields)
+    )
+
+
+def _stable_option_snapshot(
+    fields: Mapping[str, Any],
+    contract_key: Mapping[str, Any],
+) -> dict[str, Any]:
+    return {
+        **{
+            key: fields.get(key)
+            for key in ("lot_id", "open_event_id", "position_side", "contracts_open", "multiplier")
+        },
+        "contract_key": {
+            key: contract_key.get(key)
+            for key in ("account", "underlying_symbol", "option_type", "strike", "expiration_ymd")
+        },
+    }
+
+
+def _rejected_call_linkages(
+    effective_linkages: Sequence[Mapping[str, Any]],
+) -> set[tuple[str, str]]:
+    rejected: set[tuple[str, str]] = set()
+    for event in effective_linkages:
+        if str(event.get("event_type") or "").strip() != "wheel_call_linkage_rejected":
+            continue
+        payload = event.get("payload") or {}
+        rejected.add((
+            str(payload.get("call_open_event_id") or "").strip(),
+            str(event.get("stock_lot_id") or "").strip(),
+        ))
+    return rejected
+
+
+def _index_trusted_call_batches(
+    wheel_batches: Sequence[Mapping[str, Any]],
+) -> dict[tuple[str, str], list[tuple[str, Mapping[str, Any]]]]:
+    batches_by_scope: dict[tuple[str, str], list[tuple[str, Mapping[str, Any]]]] = defaultdict(list)
+    for batch in wheel_batches:
+        if batch.get("lifecycle_status") != "active" or batch.get("integrity_status") != "trusted":
+            continue
+        scope = (
+            str(batch.get("account") or "").strip().lower(),
+            str(batch.get("symbol") or "").strip().upper(),
+        )
+        batches_by_scope[scope].append((str(batch.get("stock_lot_id") or "").strip(), batch))
+    return batches_by_scope
+
+
+def _available_call_batch_shares(
+    batch: Mapping[str, Any],
+    available_by_batch: dict[int, int],
+) -> int:
+    batch_key = id(batch)
+    shares_remaining = available_by_batch.get(batch_key)
+    if shares_remaining is None:
+        shares_remaining = int(batch.get("shares_remaining")) - int(
+            batch.get("active_option_committed_shares") or 0
+        )
+        available_by_batch[batch_key] = shares_remaining
+    return shares_remaining
+
+
+def _resolve_call_batch_capacity(
+    fields: Mapping[str, Any],
+    batch: Mapping[str, Any],
+    call_size: tuple[int, int, int] | None,
+    available_by_batch: dict[int, int],
+) -> tuple[tuple[int, int, int] | None, int | None]:
+    try:
+        if call_size is None:
+            contracts = _contracts_open(fields)
+            multiplier = int(float(fields.get("multiplier") or 0))
+            call_size = (contracts, multiplier, contracts * multiplier)
+        shares_remaining = _available_call_batch_shares(batch, available_by_batch)
+    except (TypeError, ValueError):
+        return call_size, None
+    return call_size, shares_remaining
+
+
+def _validated_call_snapshot(
+    fields: Mapping[str, Any],
+    contract_key: Mapping[str, Any],
+    call_lot_id: str,
+    call_open_event_id: str,
+    *,
+    matched_stock_lots: set[str] | None,
+    validated_call_inputs: set[tuple[Any, ...]] | None,
+) -> dict[str, Any]:
+    stable_call = _stable_option_snapshot(fields, contract_key)
+    if matched_stock_lots is not None:
+        _validate_call_linkage_input(
+            stable_call, call_lot_id, call_open_event_id, validated_call_inputs,
+        )
+    return stable_call
+
+
+def _record_call_batch_occupancy(
+    lot_id: str,
+    generation_hash: Any,
+    *,
+    matched_stock_lots: set[str] | None,
+    include_candidates: bool,
+) -> bool:
+    if matched_stock_lots is None or type(generation_hash) is not str:
+        return False
+    generation_hash.encode("utf-8")
+    lot_id.encode("utf-8")
+    # A multi-contract Call may occupy this batch without fitting here in full.
+    matched_stock_lots.add(lot_id)
+    return not include_candidates
+
+
+def _build_call_linkage_candidate(
+    *,
+    account: str,
+    symbol: str,
+    call_lot_id: str,
+    call_open_event_id: str,
+    lot_id: str,
+    contracts: int,
+    multiplier: int,
+    required_shares: int,
+    stable_call: Mapping[str, Any],
+    generation_hash: Any,
+) -> dict[str, Any]:
+    return {
+        "linkage_candidate_id": _call_linkage_candidate_id(call_open_event_id, lot_id),
+        "input_snapshot_hash": canonical_sha256(
+            {
+                "call_record_id": call_lot_id,
+                "call": stable_call,
+                "stock_lot_id": lot_id,
+                "batch_generation_hash": generation_hash,
+            }
+        ),
+        "account": account,
+        "symbol": symbol,
+        "call_record_id": call_lot_id,
+        "call_open_event_id": call_open_event_id,
+        "stock_lot_id": lot_id,
+        "contracts": contracts,
+        "multiplier": multiplier,
+        "required_shares": required_shares,
+        "batch_generation_hash": generation_hash,
+    }
+
+
+def _match_call_lot_to_batches(
+    *,
+    account: str,
+    symbol: str,
+    call_lot_id: str,
+    call_open_event_id: str,
+    fields: Mapping[str, Any],
+    contract_key: Mapping[str, Any],
+    scoped_batches: Sequence[tuple[str, Mapping[str, Any]]],
+    rejected: set[tuple[str, str]],
+    available_by_batch: dict[int, int],
+    matched_stock_lots: set[str] | None,
+    include_candidates: bool,
+    validated_call_inputs: set[tuple[Any, ...]] | None,
+) -> list[dict[str, Any]]:
+    candidates: list[dict[str, Any]] = []
+    stable_call: dict[str, Any] | None = None
+    call_size: tuple[int, int, int] | None = None
+    for lot_id, batch in scoped_batches:
+        if (call_open_event_id, lot_id) in rejected:
+            continue
+        call_size, shares_remaining = _resolve_call_batch_capacity(
+            fields, batch, call_size, available_by_batch,
+        )
+        if shares_remaining is None:
+            continue
+        contracts, multiplier, required_shares = call_size  # type: ignore[misc]
+        if required_shares <= 0 or shares_remaining < multiplier:
+            continue
+        if stable_call is None:
+            stable_call = _validated_call_snapshot(
+                fields,
+                contract_key,
+                call_lot_id,
+                call_open_event_id,
+                matched_stock_lots=matched_stock_lots,
+                validated_call_inputs=validated_call_inputs,
+            )
+        generation_hash = batch.get("batch_generation_hash")
+        if _record_call_batch_occupancy(
+            lot_id,
+            generation_hash,
+            matched_stock_lots=matched_stock_lots,
+            include_candidates=include_candidates,
+        ):
+            continue
+        if shares_remaining < required_shares:
+            continue
+        candidates.append(
+            _build_call_linkage_candidate(
+                account=account,
+                symbol=symbol,
+                call_lot_id=call_lot_id,
+                call_open_event_id=call_open_event_id,
+                lot_id=lot_id,
+                contracts=contracts,
+                multiplier=multiplier,
+                required_shares=required_shares,
+                stable_call=stable_call,
+                generation_hash=generation_hash,
+            )
+        )
+    return candidates
+
+
 def _project_wheel_call_linkage_candidates(
     wheel_batches: Sequence[Mapping[str, Any]],
     unlinked_short_call_lots: Sequence[Mapping[str, Any]],
@@ -922,28 +1438,14 @@ def _project_wheel_call_linkage_candidates(
     _include_candidates: bool = False,
     _validated_call_inputs: set[tuple[Any, ...]] | None = None,
 ) -> list[dict[str, Any]]:
-    rejected = {
-        (
-            str((event.get("payload") or {}).get("call_open_event_id") or "").strip(),
-            str(event.get("stock_lot_id") or "").strip(),
-        )
-        for event in effective_linkages
-        if str(event.get("event_type") or "").strip()
-        == "wheel_call_linkage_rejected"
-    }
+    rejected = _rejected_call_linkages(effective_linkages)
     candidates: list[dict[str, Any]] = []
     batches_by_scope: dict[tuple[str, str], list[tuple[str, Mapping[str, Any]]]] | None = None
     available_by_batch: dict[int, int] = {}
     for row in unlinked_short_call_lots:
         fields = _lot_fields(row)
         contract_key = lot_contract_key(fields)
-        if (
-            str(contract_key.get("option_type") or "").strip().lower() != "call"
-            or str(fields.get("position_side") or "").strip().lower()
-            != "short"
-            or _contracts_open(fields) <= 0
-            or strategy_metadata_has_owner(fields)
-        ):
+        if not _is_unlinked_short_option(fields, contract_key, "call"):
             continue
         call_lot_id = _required_text(row.get("record_id"), "call_record_id")
         call_open_event_id = _required_text(
@@ -953,78 +1455,23 @@ def _project_wheel_call_linkage_candidates(
         account = str(contract_key.get("account") or "").strip().lower()
         symbol = str(contract_key.get("underlying_symbol") or "").strip().upper()
         if batches_by_scope is None:
-            batches_by_scope = defaultdict(list)
-            for batch in wheel_batches:
-                if batch.get("lifecycle_status") != "active" or batch.get("integrity_status") != "trusted":
-                    continue
-                scope = (str(batch.get("account") or "").strip().lower(),
-                         str(batch.get("symbol") or "").strip().upper())
-                batches_by_scope[scope].append((str(batch.get("stock_lot_id") or "").strip(), batch))
-        stable_call = None
-        required_shares = None
-        for lot_id, batch in batches_by_scope.get((account, symbol), ()):
-            if (call_open_event_id, lot_id) in rejected:
-                continue
-            try:
-                if required_shares is None:
-                    contracts = _contracts_open(fields)
-                    multiplier = int(float(fields.get("multiplier") or 0))
-                    required_shares = contracts * multiplier
-                batch_key = id(batch)
-                shares_remaining = available_by_batch.get(batch_key)
-                if shares_remaining is None:
-                    shares_remaining = (int(batch.get("shares_remaining"))
-                                        - int(batch.get("active_option_committed_shares") or 0))
-                    available_by_batch[batch_key] = shares_remaining
-            except (TypeError, ValueError):
-                continue
-            if required_shares <= 0 or shares_remaining < multiplier:
-                continue
-            if stable_call is None:
-                stable_call = {
-                    key: fields.get(key)
-                    for key in ("lot_id", "open_event_id", "position_side", "contracts_open", "multiplier")
-                }
-                stable_call["contract_key"] = {
-                    key: contract_key.get(key)
-                    for key in ("account", "underlying_symbol", "option_type", "strike", "expiration_ymd")
-                }
-                if _matched_stock_lots is not None:
-                    _validate_call_linkage_input(
-                        stable_call, call_lot_id, call_open_event_id, _validated_call_inputs,
-                    )
-            generation_hash = batch.get("batch_generation_hash")
-            if _matched_stock_lots is not None and type(generation_hash) is str:
-                generation_hash.encode("utf-8")
-                lot_id.encode("utf-8")
-                # A multi-contract Call may occupy this batch without fitting here in full.
-                _matched_stock_lots.add(lot_id)
-                if not _include_candidates:
-                    continue
-            if shares_remaining < required_shares:
-                continue
-            candidates.append(
-                {
-                    "linkage_candidate_id": _call_linkage_candidate_id(call_open_event_id, lot_id),
-                    "input_snapshot_hash": canonical_sha256(
-                        {
-                            "call_record_id": call_lot_id,
-                            "call": stable_call,
-                            "stock_lot_id": lot_id,
-                            "batch_generation_hash": generation_hash,
-                        }
-                    ),
-                    "account": account,
-                    "symbol": symbol,
-                    "call_record_id": call_lot_id,
-                    "call_open_event_id": call_open_event_id,
-                    "stock_lot_id": lot_id,
-                    "contracts": contracts,
-                    "multiplier": multiplier,
-                    "required_shares": required_shares,
-                    "batch_generation_hash": generation_hash,
-                }
+            batches_by_scope = _index_trusted_call_batches(wheel_batches)
+        candidates.extend(
+            _match_call_lot_to_batches(
+                account=account,
+                symbol=symbol,
+                call_lot_id=call_lot_id,
+                call_open_event_id=call_open_event_id,
+                fields=fields,
+                contract_key=contract_key,
+                scoped_batches=batches_by_scope.get((account, symbol), ()),
+                rejected=rejected,
+                available_by_batch=available_by_batch,
+                matched_stock_lots=_matched_stock_lots,
+                include_candidates=_include_candidates,
+                validated_call_inputs=_validated_call_inputs,
             )
+        )
     return sorted(
         candidates,
         key=lambda item: (
@@ -1063,6 +1510,250 @@ def _validate_call_linkage_input(
         validated.add(key)
 
 
+def _index_call_branches(
+    wheel_branches: Sequence[Mapping[str, Any]],
+) -> tuple[list[Mapping[str, Any]], dict[str, Mapping[str, Any]]]:
+    call_branches = [
+        row
+        for row in wheel_branches
+        if str(row.get("direction") or "call").strip().lower() == "call"
+    ]
+    call_branch_by_stock_lot = {
+        str(row.get("stock_lot_id") or ""): row for row in call_branches
+    }
+    return call_branches, call_branch_by_stock_lot
+
+
+def _project_call_branch_linkage_candidates(
+    call_branches: Sequence[Mapping[str, Any]],
+    call_branch_by_stock_lot: Mapping[str, Mapping[str, Any]],
+    unlinked_short_option_lots: Sequence[Mapping[str, Any]],
+    effective_linkages: Sequence[Mapping[str, Any]],
+    *,
+    matched_stock_lots: set[str] | None,
+    include_candidates: bool,
+    validated_call_inputs: set[tuple[Any, ...]] | None,
+) -> list[dict[str, Any]]:
+    raw_candidates = _project_wheel_call_linkage_candidates(
+        call_branches,
+        unlinked_short_option_lots,
+        effective_linkages,
+        _matched_stock_lots=matched_stock_lots,
+        _include_candidates=include_candidates,
+        _validated_call_inputs=validated_call_inputs,
+    )
+    return [
+        {
+            **item,
+            "direction": "call",
+            "wheel_branch_id": str(
+                call_branch_by_stock_lot[item["stock_lot_id"]].get("wheel_branch_id")
+                or item["stock_lot_id"]
+            ),
+            "option_record_id": item["call_record_id"],
+            "option_open_event_id": item["call_open_event_id"],
+            "batch_generation_hash": item.get("batch_generation_hash"),
+        }
+        for item in raw_candidates
+    ]
+
+
+def _rejected_put_linkages(
+    effective_linkages: Sequence[Mapping[str, Any]],
+) -> set[tuple[str, str]]:
+    rejected: set[tuple[str, str]] = set()
+    for event in effective_linkages:
+        if str(event.get("event_type") or "").strip() != "wheel_put_linkage_rejected":
+            continue
+        payload = event.get("payload") or {}
+        open_event_id = str(
+            payload.get("option_open_event_id")
+            or payload.get("put_open_event_id")
+            or ""
+        ).strip()
+        rejected.add((open_event_id, str(event.get("wheel_branch_id") or "").strip()))
+    return rejected
+
+
+def _index_trusted_put_branches(
+    wheel_branches: Sequence[Mapping[str, Any]],
+) -> dict[tuple[str, str], list[Mapping[str, Any]]]:
+    put_branches_by_resource: dict[tuple[str, str], list[Mapping[str, Any]]] = defaultdict(list)
+    for branch in wheel_branches:
+        if (
+            str(branch.get("direction") or "").strip().lower() != "put"
+            or branch.get("lifecycle_status") != "active"
+            or branch.get("integrity_status") != "trusted"
+        ):
+            continue
+        resource = (
+            str(branch.get("account") or "").strip().lower(),
+            str(branch.get("symbol") or "").strip().upper(),
+        )
+        put_branches_by_resource[resource].append(branch)
+    return put_branches_by_resource
+
+
+def _parse_put_linkage_capacity(
+    fields: Mapping[str, Any],
+    branch: Mapping[str, Any],
+) -> tuple[int, int, int, int] | None:
+    try:
+        contracts = _contracts_open(fields)
+        multiplier = int(float(fields.get("multiplier") or 0))
+        remaining = (
+            int(branch.get("remaining_contracts") or 0)
+            - int(branch.get("active_option_committed_contracts") or 0)
+        )
+        branch_multiplier = int(branch.get("multiplier") or 0)
+    except (TypeError, ValueError):
+        return None
+    return contracts, multiplier, remaining, branch_multiplier
+
+
+def _build_put_linkage_candidate(
+    *,
+    account: str,
+    symbol: str,
+    lot_id: str,
+    open_event_id: str,
+    branch_id: str,
+    contracts: int,
+    multiplier: int,
+    fields: Mapping[str, Any],
+    contract_key: Mapping[str, Any],
+    branch: Mapping[str, Any],
+) -> dict[str, Any]:
+    generation_hash = str(branch.get("batch_generation_hash") or "")
+    return {
+        "linkage_candidate_id": _put_linkage_candidate_id(open_event_id, branch_id),
+        "input_snapshot_hash": canonical_sha256(
+            {
+                "option_record_id": lot_id,
+                "option": _stable_option_snapshot(fields, contract_key),
+                "wheel_branch_id": branch_id,
+                "batch_generation_hash": generation_hash,
+            }
+        ),
+        "account": account,
+        "symbol": symbol,
+        "direction": "put",
+        "option_record_id": lot_id,
+        "option_open_event_id": open_event_id,
+        "wheel_branch_id": branch_id,
+        "contracts": contracts,
+        "multiplier": multiplier,
+        "cash_reservation_amount": float(contract_key.get("strike") or 0)
+        * contract_share_quantity(contracts, multiplier),
+        "cash_reservation_currency": str(
+            fields.get("currency") or branch.get("currency") or ""
+        ).strip().upper(),
+        "batch_generation_hash": generation_hash,
+    }
+
+
+def _match_put_lot_to_branches(
+    *,
+    account: str,
+    symbol: str,
+    lot_id: str,
+    open_event_id: str,
+    fields: Mapping[str, Any],
+    contract_key: Mapping[str, Any],
+    scoped_branches: Sequence[Mapping[str, Any]],
+    rejected: set[tuple[str, str]],
+) -> list[dict[str, Any]]:
+    candidates: list[dict[str, Any]] = []
+    for branch in scoped_branches:
+        branch_id = str(branch.get("wheel_branch_id") or "").strip()
+        if (open_event_id, branch_id) in rejected:
+            continue
+        parsed = _parse_put_linkage_capacity(fields, branch)
+        if parsed is None:
+            continue
+        contracts, multiplier, remaining, branch_multiplier = parsed
+        if not (0 < contracts <= remaining and multiplier > 0 and multiplier == branch_multiplier):
+            continue
+        candidates.append(
+            _build_put_linkage_candidate(
+                account=account,
+                symbol=symbol,
+                lot_id=lot_id,
+                open_event_id=open_event_id,
+                branch_id=branch_id,
+                contracts=contracts,
+                multiplier=multiplier,
+                fields=fields,
+                contract_key=contract_key,
+                branch=branch,
+            )
+        )
+    return candidates
+
+
+def _project_wheel_put_linkage_candidates(
+    wheel_branches: Sequence[Mapping[str, Any]],
+    unlinked_short_option_lots: Sequence[Mapping[str, Any]],
+    effective_linkages: Sequence[Mapping[str, Any]],
+) -> list[dict[str, Any]]:
+    rejected = _rejected_put_linkages(effective_linkages)
+    put_branches_by_resource = _index_trusted_put_branches(wheel_branches)
+    put_candidates: list[dict[str, Any]] = []
+    for row in unlinked_short_option_lots:
+        fields = _lot_fields(row)
+        contract_key = lot_contract_key(fields)
+        if not _is_unlinked_short_option(fields, contract_key, "put"):
+            continue
+        lot_id = _required_text(row.get("record_id"), "option_record_id")
+        open_event_id = _required_text(
+            fields.get("open_event_id"),
+            "option_open_event_id",
+        )
+        account = str(contract_key.get("account") or "").strip().lower()
+        symbol = str(contract_key.get("underlying_symbol") or "").strip().upper()
+        put_candidates.extend(
+            _match_put_lot_to_branches(
+                account=account,
+                symbol=symbol,
+                lot_id=lot_id,
+                open_event_id=open_event_id,
+                fields=fields,
+                contract_key=contract_key,
+                scoped_branches=put_branches_by_resource.get((account, symbol), ()),
+                rejected=rejected,
+            )
+        )
+    return put_candidates
+
+
+def _record_unresolved_linkage_branches(
+    unresolved_branch_ids: set[str],
+    *,
+    matched_stock_lots: set[str] | None,
+    call_branch_by_stock_lot: Mapping[str, Mapping[str, Any]],
+    candidates: Sequence[Mapping[str, Any]],
+) -> None:
+    if matched_stock_lots:
+        unresolved_branch_ids.update(
+            str(call_branch_by_stock_lot[lot_id].get("wheel_branch_id") or lot_id).strip()
+            for lot_id in matched_stock_lots
+        )
+    unresolved_branch_ids.update(
+        str(item["wheel_branch_id"]).strip() for item in candidates
+    )
+    unresolved_branch_ids.discard("")
+
+
+def _linkage_candidate_sort_key(item: Mapping[str, Any]) -> tuple[str, str, str, str, str]:
+    return (
+        str(item.get("account") or ""),
+        str(item.get("symbol") or ""),
+        str(item.get("direction") or ""),
+        str(item.get("option_record_id") or ""),
+        str(item.get("wheel_branch_id") or ""),
+    )
+
+
 def project_wheel_linkage_candidates(
     wheel_branches: Sequence[Mapping[str, Any]],
     unlinked_short_option_lots: Sequence[Mapping[str, Any]],
@@ -1075,171 +1766,37 @@ def project_wheel_linkage_candidates(
 ) -> list[dict[str, Any]]:
     """Return deterministic Call and Put linkage choices without guessing."""
 
-    call_branches = [
-        row
-        for row in wheel_branches
-        if str(row.get("direction") or "call").strip().lower() == "call"
-    ]
-    call_branch_by_stock_lot = {
-        str(row.get("stock_lot_id") or ""): row for row in call_branches
-    }
+    call_branches, call_branch_by_stock_lot = _index_call_branches(wheel_branches)
     matched_stock_lots: set[str] | None = set() if _unresolved_branch_ids is not None else None
-    effective_linkages, _invalid = effective_wheel_events(rejected_linkages, _normalization_memo=_normalization_memo)
-    call_candidates = [
-        {
-            **item,
-            "direction": "call",
-            "wheel_branch_id": str(
-                call_branch_by_stock_lot[item["stock_lot_id"]].get(
-                    "wheel_branch_id"
-                )
-                or item["stock_lot_id"]
-            ),
-            "option_record_id": item["call_record_id"],
-            "option_open_event_id": item["call_open_event_id"],
-            "batch_generation_hash": item.get("batch_generation_hash"),
-        }
-        for item in _project_wheel_call_linkage_candidates(
-            call_branches,
-            unlinked_short_option_lots,
-            effective_linkages,
-            _matched_stock_lots=matched_stock_lots,
-            _include_candidates=_include_candidates,
-            _validated_call_inputs=_validated_call_inputs,
-        )
-    ]
-    rejected = {
-        (
-            str(
-                (event.get("payload") or {}).get("option_open_event_id")
-                or (event.get("payload") or {}).get("put_open_event_id")
-                or ""
-            ).strip(),
-            str(event.get("wheel_branch_id") or "").strip(),
-        )
-        for event in effective_linkages
-        if str(event.get("event_type") or "").strip()
-        == "wheel_put_linkage_rejected"
-    }
-    put_branches_by_resource: dict[tuple[str, str], list[Mapping[str, Any]]] = defaultdict(list)
-    for branch in wheel_branches:
-        if (str(branch.get("direction") or "").strip().lower() == "put"
-                and branch.get("lifecycle_status") == "active"
-                and branch.get("integrity_status") == "trusted"):
-            resource = (str(branch.get("account") or "").strip().lower(),
-                        str(branch.get("symbol") or "").strip().upper())
-            put_branches_by_resource[resource].append(branch)
-    put_candidates: list[dict[str, Any]] = []
-    for row in unlinked_short_option_lots:
-        fields = _lot_fields(row)
-        contract_key = lot_contract_key(fields)
-        if (
-            str(contract_key.get("option_type") or "").strip().lower() != "put"
-            or str(fields.get("position_side") or "").strip().lower()
-            != "short"
-            or _contracts_open(fields) <= 0
-            or strategy_metadata_has_owner(fields)
-        ):
-            continue
-        lot_id = _required_text(row.get("record_id"), "option_record_id")
-        open_event_id = _required_text(
-            fields.get("open_event_id"),
-            "option_open_event_id",
-        )
-        account = str(contract_key.get("account") or "").strip().lower()
-        symbol = str(contract_key.get("underlying_symbol") or "").strip().upper()
-        for branch in put_branches_by_resource.get((account, symbol), ()):
-            branch_id = str(branch.get("wheel_branch_id") or "").strip()
-            if (open_event_id, branch_id) in rejected:
-                continue
-            try:
-                contracts = _contracts_open(fields)
-                multiplier = int(float(fields.get("multiplier") or 0))
-                remaining = (int(branch.get("remaining_contracts") or 0)
-                             - int(branch.get("active_option_committed_contracts") or 0))
-                branch_multiplier = int(branch.get("multiplier") or 0)
-            except (TypeError, ValueError):
-                continue
-            if (
-                contracts <= 0
-                or contracts > remaining
-                or multiplier <= 0
-                or multiplier != branch_multiplier
-            ):
-                continue
-            generation_hash = str(branch.get("batch_generation_hash") or "")
-            put_candidates.append(
-                {
-                    "linkage_candidate_id": _put_linkage_candidate_id(open_event_id, branch_id),
-                    "input_snapshot_hash": canonical_sha256(
-                        {
-                            "option_record_id": lot_id,
-                            "option": {
-                                **{
-                                    key: fields.get(key)
-                                    for key in (
-                                        "lot_id",
-                                        "open_event_id",
-                                        "position_side",
-                                        "contracts_open",
-                                        "multiplier",
-                                    )
-                                },
-                                "contract_key": {
-                                    key: contract_key.get(key)
-                                    for key in (
-                                        "account",
-                                        "underlying_symbol",
-                                        "option_type",
-                                        "strike",
-                                        "expiration_ymd",
-                                    )
-                                },
-                            },
-                            "wheel_branch_id": branch_id,
-                            "batch_generation_hash": generation_hash,
-                        }
-                    ),
-                    "account": account,
-                    "symbol": symbol,
-                    "direction": "put",
-                    "option_record_id": lot_id,
-                    "option_open_event_id": open_event_id,
-                    "wheel_branch_id": branch_id,
-                    "contracts": contracts,
-                    "multiplier": multiplier,
-                    "cash_reservation_amount": float(
-                        contract_key.get("strike") or 0
-                    )
-                    * contract_share_quantity(contracts, multiplier),
-                    "cash_reservation_currency": str(
-                        fields.get("currency") or branch.get("currency") or ""
-                    ).strip().upper(),
-                    "batch_generation_hash": generation_hash,
-                }
-            )
+    effective_linkages, _invalid = effective_wheel_events(
+        rejected_linkages,
+        _normalization_memo=_normalization_memo,
+    )
+    call_candidates = _project_call_branch_linkage_candidates(
+        call_branches,
+        call_branch_by_stock_lot,
+        unlinked_short_option_lots,
+        effective_linkages,
+        matched_stock_lots=matched_stock_lots,
+        include_candidates=_include_candidates,
+        validated_call_inputs=_validated_call_inputs,
+    )
+    put_candidates = _project_wheel_put_linkage_candidates(
+        wheel_branches,
+        unlinked_short_option_lots,
+        effective_linkages,
+    )
+    combined = [*call_candidates, *put_candidates]
     if _unresolved_branch_ids is not None:
-        assert matched_stock_lots is not None
-        _unresolved_branch_ids.update(
-            str(call_branch_by_stock_lot[lot_id].get("wheel_branch_id") or lot_id).strip()
-            for lot_id in matched_stock_lots
+        _record_unresolved_linkage_branches(
+            _unresolved_branch_ids,
+            matched_stock_lots=matched_stock_lots,
+            call_branch_by_stock_lot=call_branch_by_stock_lot,
+            candidates=combined,
         )
-        _unresolved_branch_ids.update(
-            str(item["wheel_branch_id"]).strip() for item in [*call_candidates, *put_candidates]
-        )
-        _unresolved_branch_ids.discard("")
         if not _include_candidates:
             return []
-    return sorted(
-        [*call_candidates, *put_candidates],
-        key=lambda item: (
-            str(item.get("account") or ""),
-            str(item.get("symbol") or ""),
-            str(item.get("direction") or ""),
-            str(item.get("option_record_id") or ""),
-            str(item.get("wheel_branch_id") or ""),
-        ),
-    )
+    return sorted(combined, key=_linkage_candidate_sort_key)
 
 
 _LEGACY_CONFLICT_REASON_CODES = frozenset(

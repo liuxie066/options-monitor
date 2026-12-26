@@ -4,11 +4,13 @@ import errno
 import hashlib
 import os
 import re
+from contextlib import contextmanager
+from contextvars import ContextVar
 from copy import deepcopy
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Iterable, Iterator, Mapping
 
 from src.application.secret_store.registry import legacy_secret_env_names
 
@@ -48,6 +50,91 @@ _PUBLIC_LITERAL_ENV_NAMES = frozenset(
     }
 )
 _PUBLIC_ENV_FILE = "<configured-env-file>"
+# Tracks keys that bootstrap_process_env explicitly imported from an env file
+# into os.environ: key -> (resolved_env_file_path, loaded_value).
+_BOOTSTRAPPED_ENV_FILE_SOURCES: dict[str, tuple[str, str]] = {}
+_COMMAND_ENV_FILE: ContextVar[tuple[str | None, Path | None] | None] = ContextVar(
+    "command_env_file",
+    default=None,
+)
+
+
+def resolve_env_file_path(
+    env_file: str | Path | None,
+    *,
+    repo_root: str | Path | None = None,
+) -> Path | None:
+    raw = str(env_file or "").strip()
+    if not raw:
+        return None
+    base = Path(repo_root).expanduser() if repo_root is not None else None
+    return _resolve_path(raw, base=base)
+
+
+@contextmanager
+def command_env_file_scope(
+    resolved_env_file: str | Path | None,
+    *,
+    raw_env_file: str | Path | None = None,
+) -> Iterator[None]:
+    """Bind nested CLI consumers to the canonical env file resolved at command startup."""
+    if resolved_env_file is None:
+        yield
+        return
+    raw_key = str(raw_env_file).strip() if raw_env_file is not None and str(raw_env_file).strip() else None
+    canonical = Path(resolved_env_file).expanduser().resolve()
+    token = _COMMAND_ENV_FILE.set((raw_key, canonical))
+    try:
+        yield
+    finally:
+        _COMMAND_ENV_FILE.reset(token)
+
+
+def resolve_command_env_file(env_file: str | Path | None) -> Path | None:
+    """Return the canonical absolute env-file path bound by the active CLI command, if matched."""
+    raw = str(env_file or "").strip()
+    if not raw:
+        return None
+    scoped = _COMMAND_ENV_FILE.get()
+    if scoped is not None:
+        scoped_raw, scoped_path = scoped
+        if scoped_path is not None and scoped_raw is not None and raw == scoped_raw:
+            return scoped_path
+    return None
+
+
+def snapshot_bootstrapped_env_file_sources() -> dict[str, tuple[str, str]]:
+    return dict(_BOOTSTRAPPED_ENV_FILE_SOURCES)
+
+
+def restore_bootstrapped_env_file_sources(snapshot: Mapping[str, tuple[str, str]]) -> None:
+    _BOOTSTRAPPED_ENV_FILE_SOURCES.clear()
+    _BOOTSTRAPPED_ENV_FILE_SOURCES.update(snapshot)
+
+
+def bootstrapped_env_file_keys_for(
+    keys: Iterable[str],
+    *,
+    env_file: Path | None,
+    environ: Mapping[str, str],
+) -> set[str]:
+    """Return subset of keys proven to have been bootstrapped into os.environ from env_file."""
+    if env_file is None:
+        return set()
+    target = str(Path(env_file).expanduser().resolve())
+    matched: set[str] = set()
+    for key in keys:
+        recorded = _BOOTSTRAPPED_ENV_FILE_SOURCES.get(key)
+        if recorded is None:
+            continue
+        recorded_path, recorded_value = recorded
+        if (
+            recorded_path == target
+            and os.environ.get(key) == recorded_value
+            and environ.get(key) == recorded_value
+        ):
+            matched.add(key)
+    return matched
 
 
 @dataclass(frozen=True)
@@ -68,6 +155,7 @@ class EffectiveEnv:
     env_file_loaded: bool = False
     warnings: tuple[str, ...] = ()
     env_file_duplicate_keys: tuple[dict[str, Any], ...] = ()
+    env_file_error_kind: str | None = None
 
     def get(self, name: str, default: str = "") -> str:
         return str(self.values.get(name, default) or "")
@@ -98,11 +186,17 @@ def bootstrap_process_env(
     )
     if effective.env_file_loaded:
         env_secret_compatibility = effective.get("OM_SECRET_BACKEND").strip().lower() == "env"
+        resolved_source_path = (
+            str(effective.env_file.expanduser().resolve()) if effective.env_file is not None else None
+        )
         for key, source in effective.sources.items():
             if source.source == "env_file":
                 if _is_secret_name(key) and not env_secret_compatibility:
                     continue
-                os.environ[key] = effective.values[key]
+                value = effective.values[key]
+                os.environ[key] = value
+                if resolved_source_path is not None:
+                    _BOOTSTRAPPED_ENV_FILE_SOURCES[key] = (resolved_source_path, value)
         if effective.env_file is not None:
             os.environ[ENV_FILE_POINTER] = str(effective.env_file)
     return effective
@@ -138,6 +232,7 @@ def build_effective_env(
     )
     loaded = False
     duplicate_keys: tuple[dict[str, Any], ...] = ()
+    env_file_error_kind: str | None = None
     if resolved_env_file is not None:
         try:
             parsed_file = _read_env_file(resolved_env_file)
@@ -145,12 +240,15 @@ def build_effective_env(
             duplicate_keys = deepcopy(parsed_file.duplicate_keys)
         except FileNotFoundError:
             warnings.append(f"env file not found: {resolved_env_file}")
+            env_file_error_kind = "not_found"
             file_values = {}
         except OSError as exc:
             warnings.append(f"failed to read env file: {resolved_env_file}: {exc}")
+            env_file_error_kind = "io_error"
             file_values = {}
         except ValueError as exc:
             warnings.append(f"failed to parse env file: {resolved_env_file}: {exc}")
+            env_file_error_kind = "parse_error"
             file_values = {}
         else:
             loaded = True
@@ -165,6 +263,7 @@ def build_effective_env(
         env_file_loaded=loaded,
         warnings=tuple(warnings),
         env_file_duplicate_keys=duplicate_keys,
+        env_file_error_kind=env_file_error_kind,
     )
 
 
@@ -639,6 +738,10 @@ def _resolve_env_file(
     if not raw:
         raw = str(environ.get(ENV_FILE_POINTER) or "").strip()
     if raw:
+        if repo_root is None:
+            scoped = resolve_command_env_file(raw)
+            if scoped is not None:
+                return scoped
         return _resolve_path(raw, base=repo_root)
     if include_local_env_file and repo_root is not None:
         candidate = (repo_root / DEFAULT_LOCAL_ENV_FILE).resolve()

@@ -19,6 +19,7 @@ from src.application.channels.wechat_clawbot.inbound import (
     build_wechat_clawbot_serve_settings,
     check_wechat_clawbot_serve_settings,
     poll_wechat_clawbot_once,
+    purge_existing_wechat_expired_replies,
     serve_wechat_clawbot,
 )
 from src.application.channels.wechat_clawbot.ilink_client import DEFAULT_ILINK_BASE_URL
@@ -228,6 +229,8 @@ def handle_channel_command(
             timeout_sec=args.timeout_sec,
         )
     if subcommand == "serve":
+        if not args.check:
+            purge_existing_wechat_expired_replies(audit_db=args.audit_db, repo_root=base)
         settings = build_serve_settings_fn(
             base=base,
             label=raw_label,

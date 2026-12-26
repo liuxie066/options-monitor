@@ -6,7 +6,7 @@ from pathlib import Path
 from typing import Any, Iterable, Mapping
 from uuid import uuid4
 
-from src.application.opend_symbol_outputs import SUCCESS_EMPTY_REASON_CODES
+from src.application.required_data_plan_identity import SUCCESS_EMPTY_REASON_CODES
 from src.application.candidate_snapshot_contract import (
     CandidateSnapshotContractError,
     assert_current_candidate_artifact_boundary,

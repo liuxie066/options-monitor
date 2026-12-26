@@ -5,8 +5,8 @@ from decimal import DecimalException
 import json
 from pathlib import Path
 
-from domain.domain.option_position_identity import normalize_broker
-from domain.domain.performance.evaluation import number
+from domain.domain.option_position_identity import normalize_broker, normalize_currency
+from domain.domain.performance.evaluation import has_evidence_refs, number
 from domain.domain.performance.models import OptionInstrumentKey
 from domain.domain.position_snapshot import normalize_position_snapshot_input, position_snapshot_scope_errors
 from domain.domain.trade_contract_identity import canonical_contract_symbol
@@ -27,6 +27,7 @@ from src.application.tick_run_workspace import AccountRunConfigError, read_accou
 
 
 _CURRENCY = {"HK": "HKD", "US": "USD"}
+_UNARCHIVED_MARKETS = frozenset({"CN"})
 _BROKER = normalize_broker("futu")
 _MANIFEST = "prepared_portfolio_context.v1.json"
 _INVALID = (ValueError, KeyError, TypeError, AttributeError, DecimalException, OverflowError)
@@ -107,10 +108,21 @@ def _book_rows(book, external, *, at, source_time, scoped_response=False):
         quantity = _source_field(raw, POSITION_QUANTITY_FIELDS, number)
         explicit = any(raw.get(k) not in (None, "") for k in POSITION_ACCOUNT_FIELDS)
         if ((explicit or not scoped_response) and _source_field(raw, POSITION_ACCOUNT_FIELDS, str) != external
-                or _CURRENCY[market] != currency
+                or code != instrument["source_code"] or shares <= 0 or quantity.copy_abs() != shares):
+            raise ValueError("position_source_mismatch")
+        if market in _UNARCHIVED_MARKETS:
+            symbol = canonical_contract_symbol(instrument["symbol"])
+            has_currency = any(raw.get(k) not in (None, "") for k in POSITION_CURRENCY_FIELDS)
+            if (instrument["asset_type"] != "stock" or not symbol or symbol != canonical_contract_symbol(code)
+                    or symbol_market(code) != market or normalize_currency(currency) != "CNY"
+                    or (has_currency and _source_field(raw, POSITION_CURRENCY_FIELDS, normalize_currency) != "CNY")
+                    or any(_source_text(raw[k]) != "REAL" for k in ("trd_env", "trdEnv", "trade_env", "tradeEnv")
+                           if raw.get(k) not in (None, ""))):
+                raise ValueError("position_identity_mismatch")
+            continue
+        if (market not in _CURRENCY or _CURRENCY[market] != currency
                 or _source_field(raw, POSITION_CURRENCY_FIELDS, _source_text) != currency
-                or code != instrument["source_code"] or shares <= 0 or shares != shares.to_integral_value()
-                or abs(quantity) != shares):
+                or (shares != shares.to_integral_value() and not (native and instrument["asset_type"] == "stock"))):
             raise ValueError("position_source_mismatch")
         if instrument["asset_type"] == "stock":
             symbol = canonical_contract_symbol(instrument["symbol"])
@@ -124,7 +136,9 @@ def _book_rows(book, external, *, at, source_time, scoped_response=False):
             # No cash or free-share certification can be inferred from a holding.
             nominal = _observed_amount(raw.get("nominal_price"))
             total = _observed_amount(raw.get("market_val"))
-            if (not same_stock_instant(book, raw, at, source_time)
+            # The share count used to apportion value must match the same
+            # holding instant as the collateral observation.
+            if (not same_stock_instant(book, raw, at, source_time, holding=True)
                     or not native and nominal and total and number(nominal) * shares != number(total)):
                 nominal = None
             stocks[currency][symbol] = {"symbol": symbol, "position_side": "long", "total_shares": str(shares),
@@ -183,7 +197,7 @@ def _observations(payload, digest, account, external, at, revision, config_diges
             or authority["trd_env"] != "REAL" or authority["status"] != "available"
             or payload["capacity_identity_hash"] != _digest(authority)
             or owner["broker_account_id"] != f"futu:REAL:{external}" or book["source_id"] != "futu-opend.positions"
-            or not book["evidence_refs"] or not book["source_evidence"]):
+            or not has_evidence_refs(book) or not book["source_evidence"]):
         raise ValueError("archive_identity")
     for proof in book["source_evidence"]:
         if (proof["account"] != account or proof["source_id"] != book["source_id"]
@@ -191,10 +205,13 @@ def _observations(payload, digest, account, external, at, revision, config_diges
                 or proof["received_at_ms"] != at):
             raise ValueError("archive_provenance")
     scope = book["scope"]
-    if (not scope["markets"] or not set(scope["markets"]) <= _CURRENCY.keys()
+    scope_markets = set(scope["markets"])
+    archived_markets = [market for market in scope["markets"] if market in _CURRENCY]
+    excluded_markets = [market for market in scope["markets"] if market in _UNARCHIVED_MARKETS]
+    if (not archived_markets or not scope_markets <= (_CURRENCY.keys() | _UNARCHIVED_MARKETS)
             or raw.get("withdrawn") or raw.get("revoked")
             or position_snapshot_scope_errors(raw, account_label=account, environment="REAL", broker_id="futu",
-                external_account_id=external, market=scope["markets"][0], asset_type="stock",
+                external_account_id=external, market=archived_markets[0], asset_type="stock",
                 now_utc=datetime.fromisoformat(book["observed_at_utc"].replace("Z", "+00:00")))):
         raise ValueError("archive_incomplete")
     selected = payload.get("evaluation_position_receipt")
@@ -215,13 +232,14 @@ def _observations(payload, digest, account, external, at, revision, config_diges
     except _INVALID:
         resources = {}  # Optional observations cannot invalidate a verified book.
     output = []
-    for market in scope["markets"]:
+    for market in archived_markets:
         currency = _CURRENCY[market]
         output.append({"account": account, "broker": _BROKER, "currency": currency, "environment": "REAL",
                        "physical_account_ref": physical, "kind": "stock",
                        "source": "broker_book", "snapshot_id": book["snapshot_id"], "revision": revision,
                        "observed_at_ms": at, "balance_boundary": "after_events", "complete": True,
                        "evidence_refs": [digest], "positions": list(stocks[currency].values()),
+                       **({"excluded_markets": excluded_markets} if excluded_markets else {}),
                        **({"resources": resources[currency]} if currency in resources else {}),
                        **({"observed_contracts": [c for c in selected["contracts"] if c["terms"][-1] == currency],
                            "response_sha256": selected["response_sha256"]} if selected else {}),
@@ -255,13 +273,15 @@ def retain_prepared_book(*, root, run_id, account, config, config_digest, portfo
     physical = _digest(["futu", "REAL", external])
     if raw["broker_account_ref"]["broker_account_id"] != f"futu:REAL:{external}":
         raise ValueError("position_owner")
+    if not isinstance(identity, str) or not identity.strip() or type(at) is not int or not 0 < at < 10**16:
+        raise ValueError("position_identity")
     try:
         rows = _observations(payload, meta["payload_sha256"], account, external, at, revision, config_digest)
     except _INVALID:
         # Keep the cancellation or invalid generation as a barrier to stale prices.
         rows = None
     retain_generation(root, account, physical, identity, at, revision, rows)
-    return bool(rows) and type(revision) is int and revision > 0
+    return bool(rows) and type(revision) is int and 1 <= revision < 10**16
 
 
 def _retained_books(root, owners, start, end, native):
@@ -282,7 +302,7 @@ def _retained_books(root, owners, start, end, native):
                 raw = payload["position_snapshot_input"]
                 at = execution_instant_milliseconds(raw["observed_at_utc"])
                 identity = raw["snapshot_id"]
-                if not isinstance(identity, str) or not identity:
+                if not isinstance(identity, str) or not identity.strip() or type(at) is not int or not 0 < at < 10**16:
                     raise ValueError("snapshot_identity")
             except (*_INVALID, OSError, AccountRunConfigError, PreparedPortfolioContextError):
                 rejected["archive_receipt_unverified"] += 1
@@ -388,5 +408,7 @@ def _attach(facts, path, config, config_key, accounts, broker, period, native, b
     if books:
         facts["physical_account_bindings"] = [{**item, "evidence_refs": [_digest(item)]} for item in scopes.values()]
         facts["custody_observations"] = books
+    excluded = sorted({market for row in books for market in row.get("excluded_markets", ())})
     return {"status": "received" if books else "archive_unverified" if rejected else "archive_absent",
-            "observations": len(books), "rejected": dict(rejected)}
+            "observations": len(books), "rejected": dict(rejected),
+            **({"excluded_markets": excluded} if excluded else {})}

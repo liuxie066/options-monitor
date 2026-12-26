@@ -1,10 +1,12 @@
 """Evaluation orchestration on the existing canonical performance read path."""
 from __future__ import annotations
 
+from collections import defaultdict
+
 from domain.domain.performance.evaluation_window import precedes_cutoff, inception_window
 from src.application.performance.query_contracts import PerformanceQueryError
 
-from domain.domain.performance.evaluation import account_evaluation, metric
+from domain.domain.performance.evaluation import account_evaluation, has_evidence_refs, metric
 from domain.domain.performance.evaluation_rolls import evaluate_roll_steps, quality_roll_links
 from domain.domain.performance.evaluation_risk import evaluate_daily_risk
 from domain.domain.performance.evaluation_quality import cycle_quality, cycle_branches
@@ -20,7 +22,9 @@ from src.application.performance.evaluation_behavior import behavior_report, cla
 from src.application.performance.evaluation_collateral import collateral_report, collateral_summary
 from src.application.performance.evaluation_attribution import apply_stock_ownership, attribute_lots
 from src.application.performance.evaluation_decisions import annotate_history
-from src.application.performance.evaluation_branch_evidence import branch_orders, bind_branch_orders, prior_charge_evidence
+from src.application.performance.evaluation_branch_evidence import (
+    branch_orders, bind_branch_orders, option_execution_conflict, prior_charge_evidence,
+)
 from src.application.performance.evaluation_scope import evaluation_snapshot, issue_scopes, scoped_inventory, affects, option_account_scopes
 from src.application.performance.evaluation_occupation import StrategyOccupation
 from src.application.performance.evaluation_pool import DynamicAllocation
@@ -137,29 +141,42 @@ def build_evaluation_report(repo, *, period, accounts, broker, config_key, evide
     projection_issues = issue_scopes(snapshot, scoped_errors)
     rolls = evaluate_roll_steps(effective_events, links)
     roll_coverage = metric(len(rolls), missing=("effective_trade_projection_conflict",) if scoped_errors else ())
-    delivery = delivery_evidence(projection, facts, period)
-    end_projection = delivery.economic_projection(projection)
     physical_refs = _binding_refs(bindings_by_scope, facts.get("physical_account_bindings", ()))
+    order_refs = {scope: None for scope, binding in bindings_by_scope.items()
+                  if binding.get("physical_account_ref") or binding.get("_binding_conflict")}
+    order_refs.update(physical_refs)
+    delivery = delivery_evidence(projection, facts, period, physical_refs=order_refs)
+    end_projection = delivery.economic_projection(projection)
     ownership, decision_versions, pairs = attribute_lots(snapshot, facts, projected=projected, period=period,
         db_path=getattr(repo, "db_path", None), physical_refs=physical_refs)
     bounds, observations, resource_sources, resource_refs = resource_evidence(
         native, period, physical_refs, operator_bound=archive["status"] == "operator_bound")
     digest = evaluation_input_digest(snapshot, evidence, context={"period": [period.effective_start_at_ms,
-        period.effective_end_exclusive_at_ms, getattr(period, "balance_boundary", "before_events")], "accounts": list(accounts),
+        period.effective_end_exclusive_at_ms, getattr(period, "balance_boundary", "before_events"),
+        period.reporting_timezone], "accounts": list(accounts),
         "broker": broker, "config_key": config_key, "decisions": decision_versions,
         **({"resource_sources": resource_sources} if resource_sources else {})})
     # A disputed execution can look identical to disputed intent after the
     # strategy projector. Recheck the same effective fills, even without orders.
-    order_refs = {scope: None for scope, binding in bindings_by_scope.items()
-                  if binding.get("physical_account_ref") or binding.get("_binding_conflict")}
-    order_refs.update(physical_refs)
     order_evidence = branch_orders(effective_events, order_refs, end_projection.allocations)
+    allocation_openings = defaultdict(set)
+    for allocation in end_projection.allocations:
+        allocation_openings[allocation.close_event_id].add(allocation.open_event_id)
     # Stock receipt defects are assessed at delivery. A contradictory option
-    # fill affects its own allocations, including when no order ID was stored.
-    disputed_events = unproven_executions(effective_events, disputed_events=(
-        key for key in order_evidence[2] if event_by_id[key].event_type in ("open", "close")))
+    # event (including expire_close / assignment / exercise) must not be dropped.
+    option_disputed = {}
+    for key, reason in order_evidence[2].items():
+        event = event_by_id[key]
+        if event.event_type in ("open", "close", "expire_close"):
+            option_disputed[key] = reason
+        else:
+            opening_refs = tuple(order_evidence[1].get(oid) for oid in allocation_openings[key])
+            option_reason = option_execution_conflict(event, order_refs, opening_refs)
+            if option_reason is not None:
+                option_disputed[key] = option_reason
+    disputed_events = unproven_executions(effective_events, disputed_events=option_disputed)
     conflicts = disputed_events & ownership.keys()
-    terminal_gaps = {key: order_evidence[2].get(key, "execution_allocation_unverified")
+    terminal_gaps = {key: option_disputed.get(key) or order_evidence[2].get(key, "execution_allocation_unverified")
                      for key in disputed_events - conflicts}
     option_lots = option_lot_contributions(snapshot, facts, projection=end_projection, period=period,
                                            accounts=accounts, broker=broker, ownership=ownership,
@@ -234,7 +251,7 @@ def build_evaluation_report(repo, *, period, accounts, broker, config_key, evide
     for binding in bindings:
         daily = []
         cutoffs = binding.get("daily_cutoffs_ms", [])
-        valid_calendar = (not binding.get("_binding_conflict") and bool(binding.get("calendar_evidence_refs")) and len(cutoffs) >= 2
+        valid_calendar = (not binding.get("_binding_conflict") and has_evidence_refs(binding, "calendar_evidence_refs") and len(cutoffs) >= 2
                           and cutoffs == sorted(set(cutoffs)) and cutoffs[0] == period.effective_start_at_ms
                           and cutoffs[-1] == period.effective_end_exclusive_at_ms)
         if valid_calendar:

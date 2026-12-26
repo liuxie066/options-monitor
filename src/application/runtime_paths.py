@@ -13,10 +13,26 @@ from src.application.settings import build_effective_env
 
 
 _command_runtime_root: ContextVar[RuntimeRootResolution | None] = ContextVar("command_runtime_root", default=None)
+_allow_user_record_discovery: ContextVar[bool] = ContextVar("allow_user_record_discovery", default=True)
 
 
 def repo_base() -> Path:
     return Path(__file__).resolve().parents[2]
+
+
+def active_runtime_root_scope() -> RuntimeRootResolution | None:
+    """Return the active CLI-bound runtime root resolution, if any."""
+    return _command_runtime_root.get()
+
+
+@contextmanager
+def user_record_discovery_scope(allow: bool) -> Iterator[None]:
+    """Control whether downstream runtime-root resolution may read user_record."""
+    token = _allow_user_record_discovery.set(bool(allow))
+    try:
+        yield
+    finally:
+        _allow_user_record_discovery.reset(token)
 
 
 @contextmanager
@@ -64,7 +80,7 @@ def resolve_runtime_root(
         return RuntimeRootResolution(Path(env_root).expanduser().resolve(), "env:OM_RUNTIME_ROOT")
 
     # Explicit test/service environments do not inherit the operator's home record.
-    if user_home is not None or environ is None:
+    if (user_home is not None or environ is None) and _allow_user_record_discovery.get():
         record = runtime_root_record_path(user_home=user_home)
         if record.exists() or record.is_symlink():
             return RuntimeRootResolution(read_runtime_root_record(record), "user_record")
@@ -104,4 +120,12 @@ def read_runtime_root_record(record: Path, *, require_config: bool = True) -> Pa
         ) from exc
 
 
-__all__ = ["RuntimeRootResolution", "resolve_runtime_root", "runtime_root_scope", "runtime_root_record_path", "read_runtime_root_record"]
+__all__ = [
+    "RuntimeRootResolution",
+    "active_runtime_root_scope",
+    "read_runtime_root_record",
+    "resolve_runtime_root",
+    "runtime_root_record_path",
+    "runtime_root_scope",
+    "user_record_discovery_scope",
+]

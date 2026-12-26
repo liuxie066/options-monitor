@@ -811,8 +811,18 @@ def test_cleanup_processes_one_blob_payload_at_a_time(
     original_load = required_data_snapshot_module.load_required_data_scan_blob
     original_retire = required_data_snapshot_module.retire_required_data_shadow_file
 
+    import weakref
+
+    class TrackedBlob(dict):
+        pass
+
+    previous = None
+
     def load_one(**kwargs):
-        loaded = original_load(**kwargs)
+        nonlocal previous
+        assert previous is None or previous() is None
+        loaded = TrackedBlob(original_load(**kwargs))
+        previous = weakref.ref(loaded)
         events.append("load")
         return loaded
 
@@ -1419,6 +1429,7 @@ def test_seal_reuses_resolver_projection_after_fresh_blob_read(tmp_path, monkeyp
     root, manifest_path = _workspace(tmp_path)
     _publish_quote(root, run_id="run-1", canonical_blob=True)
     validate_bytes = Mock(wraps=outputs.validate_required_data_quote_bytes)
+    validate_loaded = Mock(wraps=outputs.validate_required_data_quote_projection)
     validate_projection = Mock(wraps=snapshot.validate_required_data_quote_projection)
     resolve = snapshot.resolve_exact_fresh_required_data_quote_receipt
 
@@ -1431,6 +1442,7 @@ def test_seal_reuses_resolver_projection_after_fresh_blob_read(tmp_path, monkeyp
         return evidence
 
     monkeypatch.setattr(outputs, "validate_required_data_quote_bytes", validate_bytes)
+    monkeypatch.setattr(outputs, "validate_required_data_quote_projection", validate_loaded)
     monkeypatch.setattr(snapshot, "validate_required_data_quote_projection", validate_projection)
     monkeypatch.setattr(snapshot, "resolve_exact_fresh_required_data_quote_receipt", resolve_then_mutate)
     result = _seal(root, manifest_path, _summary("3690.HK"))
@@ -1439,7 +1451,8 @@ def test_seal_reuses_resolver_projection_after_fresh_blob_read(tmp_path, monkeyp
     assert entry["status"] == ("failed" if mutate_blob else "ready")
     if mutate_blob:
         assert entry["reason"] == "quote_receipt_invalid"
-    assert validate_bytes.call_count == 1
+    assert validate_bytes.call_count == 0
+    assert validate_loaded.call_count == 1
     assert validate_projection.call_count == 0
 
 

@@ -36,7 +36,7 @@ def test_release_test_plan_maps_service_changes_without_retired_event_suite() ->
 
 
 @pytest.mark.parametrize("path", [
-    ".gitattributes", "scripts/build_runtime_bundle.py", "tests/test_source_distribution.py",
+    ".gitattributes", "tests/test_uv_install.py", "tests/test_source_distribution.py",
     ".github/workflows/_release-reusable.yml",
 ])
 def test_release_test_plan_covers_product_distribution_changes(path: str) -> None:
@@ -45,7 +45,7 @@ def test_release_test_plan_covers_product_distribution_changes(path: str) -> Non
     plan = build_release_test_plan(changed_files=[path], mode="standard")
 
     assert "service_release" in {rule["name"] for rule in plan["matched_rules"]}
-    assert any("tests/test_source_distribution.py tests/test_runtime_bundle_excludes.py" in command
+    assert any("tests/test_source_distribution.py tests/test_uv_install.py" in command
                and "tests/test_release_workflow.py" in command for command in plan["commands"])
 
 
@@ -112,19 +112,16 @@ def test_release_test_plan_maps_bot_changes_to_minimal_runtime_gate() -> None:
     [
         ".github/workflows/_release-reusable.yml",
         ".github/workflows/guardrails.yml",
-        "scripts/bot_p1_eval.py",
         "scripts/install.sh",
         "scripts/release_preflight.sh",
         "src/application/bot/runtime.py",
-        "src/application/bot/host.py",
+        "src/application/bot/host_store.py",
         "src/application/release_test_plan.py",
         "src/application/service_upgrade.py",
         "src/application/setup/check.py",
         "tests/test_architecture_guards.py",
         "tests/test_bot_python_runtime.py",
         "tests/test_pi_retirement.py",
-        "tests/test_bot_p1_eval.py",
-        "tests/test_bot_phase1.py",
         "tests/test_bot_conversation_memory.py",
         "tests/test_inbound_control.py",
         "tests/test_setup_check.py",
@@ -136,7 +133,6 @@ def test_release_test_plan_maps_bot_changes_to_minimal_runtime_gate() -> None:
         "tests/e2e/test_service_deploy_e2e.py",
         "tests/test_release_check.py",
         "tests/test_release_test_plan.py",
-        "tests/bot_eval/test_answer_quality.py",
     ],
 )
 def test_release_test_plan_maps_every_python_runtime_surface(changed_file: str) -> None:
@@ -147,8 +143,7 @@ def test_release_test_plan_maps_every_python_runtime_surface(changed_file: str) 
     assert "bot_runtime" in {rule["name"] for rule in plan["matched_rules"]}
     assert not any(command.startswith("npm ") for command in plan["commands"])
     assert any("tests/test_bot_python_runtime.py" in command for command in plan["commands"])
-    assert any("tests/test_bot_p1_eval.py" in command for command in plan["commands"])
-    assert any("tests/bot_eval/test_answer_quality.py" in command for command in plan["commands"])
+    assert any("tests/test_bot_conversation_memory.py" in command for command in plan["commands"])
 
 
 
@@ -182,8 +177,7 @@ def test_release_preflight_maps_to_service_and_python_runtime_gates() -> None:
     assert {"service_release", "bot_runtime"} <= matched_rules
     assert not any(command.startswith("npm ") for command in plan["commands"])
     assert any("tests/test_bot_python_runtime.py" in command for command in plan["commands"])
-    assert any("tests/test_bot_p1_eval.py" in command for command in plan["commands"])
-    assert any("tests/bot_eval/test_answer_quality.py" in command for command in plan["commands"])
+    assert any("tests/test_bot_conversation_memory.py" in command for command in plan["commands"])
     assert any("tests/test_release_test_plan.py" in command for command in plan["commands"])
 
 
@@ -236,9 +230,10 @@ def test_release_test_plan_maps_config_validator_changes_to_config_gate() -> Non
 
     assert {rule["name"] for rule in plan["matched_rules"]} >= {"config", "dependency_graph"}
     assert (
-        "./.venv/bin/python -m pytest tests/test_config_yaml.py tests/test_layered_config.py "
+        "./.venv/bin/python -m pytest tests/test_config_yaml.py "
         "tests/test_validate_config_notifications.py"
     ) in plan["commands"]
+    assert not any("test_layered_config.py" in command for command in plan["commands"])
 
 
 def test_release_test_plan_full_mode_always_adds_full_pytest() -> None:
@@ -339,7 +334,9 @@ def test_required_pr_and_release_guardrail_verifies_complete_distributed_suite()
     assert not (root / ".github" / "workflows" / "agent-plugin.yml").exists()
     assert "actions/setup-node" not in text
     assert "npm ci" not in text
-    assert "./om-agent spec > /tmp/om-agent-spec.json" in text
+    assert "./om --version --json > /tmp/om-version.json" in text
+    assert "./om --schema > /tmp/om-schema.json" in text
+    assert "./om-agent" not in text
     assert "github.event_name == 'pull_request' || needs.plan.outputs.release_tag != ''" in text
     assert (
         text.index("--check-sensitive-artifacts")
@@ -362,7 +359,7 @@ def test_required_pr_and_release_guardrail_verifies_complete_distributed_suite()
     assert "tests/test_" not in text
     assert "pytest-xdist" in requirements
     assert "pytest-xdist==3.8.0" in constraints
-    assert text.index("tests/run_smoke.py") < text.index("./om-agent spec")
+    assert text.index("tests/run_smoke.py") < text.index("./om --schema > /tmp/om-schema.json")
     assert "shard: [0, 1, 2, 3, 4, 5, 6, 7]" in text
     assert "fail-fast: false" in text
     assert '-p pytest_shard --ci-shard "$CI_SHARD" --ci-shard-count 8' in text
@@ -387,8 +384,6 @@ def test_release_workflow_gates_python_runtime() -> None:
     workflow = root / ".github" / "workflows" / "_release-reusable.yml"
     required_suites = (
         "tests/test_bot_python_runtime.py",
-        "tests/test_bot_p1_eval.py",
-        "tests/test_bot_phase1.py",
         "tests/test_bot_conversation_memory.py",
         "tests/test_inbound_control.py",
         "tests/test_setup_check.py",
@@ -397,7 +392,6 @@ def test_release_workflow_gates_python_runtime() -> None:
         "tests/*/test_service_deploy_*.py",
         "tests/test_release_check.py",
         "tests/test_release_test_plan.py",
-        "tests/bot_eval/test_answer_quality.py",
     )
 
     text = workflow.read_text(encoding="utf-8")
@@ -425,7 +419,11 @@ def test_release_workflow_verifies_extracted_archive_before_publish() -> None:
     assert 'cd "${ARCHIVE_ROOT}"' in verify
     assert 'export OM_PYTHON="${CHECKOUT_PYTHON}"' in verify
     assert './om --help >/dev/null' in verify
-    assert './om-agent spec >/dev/null' in verify
+    assert './om --version --json >/dev/null' in verify
+    assert './om --schema >/dev/null' in verify
+    assert 'test -f SKILL.md' in verify
+    assert 'test ! -e om-agent' in verify
+    assert 'om-agent' not in verify.replace('test ! -e om-agent', '')
     assert '"${CHECKOUT_PYTHON}" scripts/release_check.py --tag "${{ inputs.tag }}"' in verify
     assert '"${CHECKOUT_PYTHON}" -c' in verify
     assert "import src.application.bot.runtime" in verify
@@ -583,14 +581,14 @@ def test_release_preflight_non_full_mode_keeps_focused_tests(tmp_path: Path) -> 
     assert pytest_commands == [
         "-m pytest tests/test_bot_python_runtime.py",
         (
-            "-m pytest tests/test_bot_phase1.py tests/test_bot_conversation_memory.py "
-            "tests/test_bot_p1_eval.py tests/test_inbound_control.py "
+            "-m pytest tests/test_bot_conversation_memory.py "
+            "tests/test_inbound_control.py "
             "tests/test_setup_check.py "
             "tests/test_cli_operator_commands.py tests/test_install_script.py "
             "tests/e2e/test_service_deploy_e2e.py "
             "tests/integration/test_service_deploy_integration.py "
             "tests/unit/test_service_deploy_unit.py tests/test_release_check.py "
-            "tests/test_release_test_plan.py tests/bot_eval/test_answer_quality.py"
+            "tests/test_release_test_plan.py"
         ),
         "-m pytest tests/test_agent_plugin_contract.py tests/test_agent_plugin_smoke.py",
         "-m pytest tests/test_research.py tests/test_research_archive.py",
@@ -1016,3 +1014,58 @@ def test_git_discovery_regression_absent_base_is_failure(tmp_path: Path) -> None
         assert isinstance(plan, dict) and plan.get("ok") is False, (
             "An incomplete discovery must not emit a successful JSON plan: " + summary
         )
+
+
+def test_release_test_plan_all_test_targets_exist_parse_and_config_collects(tmp_path: Path) -> None:
+    import ast
+    import sys
+    from src.application.release_test_plan import TEST_RULES
+
+    root = Path(__file__).resolve().parents[1]
+    deduped_files: set[Path] = set()
+    config_targets: list[str] = []
+
+    for rule in TEST_RULES:
+        for pattern in rule.patterns:
+            assert pattern != "tests/test_layered_config.py"
+            if pattern.startswith("tests/"):
+                matched = sorted(path for path in root.glob(pattern) if path.is_file() and path.suffix == ".py")
+                assert matched, f"rule {rule.name!r} pattern matched no test files: {pattern}"
+                deduped_files.update(matched)
+        for command in rule.commands:
+            assert "test_layered_config.py" not in command
+            if " -m pytest " not in command:
+                continue
+            for token in command.split(" -m pytest ", 1)[1].split():
+                if not token.startswith("tests/"):
+                    continue
+                matched = sorted(path for path in root.glob(token) if path.is_file() and path.suffix == ".py")
+                assert matched, f"rule {rule.name!r} command target matched no test files: {token}"
+                deduped_files.update(matched)
+                if rule.name == "config":
+                    config_targets.append(token)
+
+    assert deduped_files
+    for test_file in sorted(deduped_files):
+        ast.parse(test_file.read_text(encoding="utf-8"), filename=str(test_file))
+
+    assert config_targets
+    env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1"}
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "pytest",
+            "--collect-only",
+            "-q",
+            "-o",
+            f"cache_dir={tmp_path / 'pytest_cache'}",
+            *config_targets,
+        ],
+        cwd=str(root),
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert proc.returncode == 0, proc.stdout + "\n" + proc.stderr

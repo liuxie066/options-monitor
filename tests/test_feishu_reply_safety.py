@@ -61,7 +61,10 @@ def test_public_serve_respects_finite_provider_window(recovery, clock, tmp_path,
     with sqlite3.connect(provider) as conn:
         assert conn.execute("SELECT COUNT(*) FROM effects").fetchone()[0] == 1
     if age >= 3600:
-        assert json.loads(row["payload_json"]) == envelope
+        assert row["status"] == "delivery_unknown"
+        assert row["last_error"] == "delivery_outcome_unknown"
+        assert row["payload_json"] == "{}"
+        assert row["payload_sha256"] == first["payload_sha256"]
         assert store.claim_reply(channel="feishu") is None
         assert store.list_replies()[0] == row
     else:
@@ -92,7 +95,10 @@ def test_later_explicit_rejection_cannot_erase_earlier_unknown(recovery, clock):
     clock["at"] += timedelta(seconds=3570)
     assert store.claim_reply(channel="feishu") is None
     row = store.list_replies()[0]
-    assert row["status"] == "delivery_unknown" and json.loads(row["payload_json"]) == envelope
+    assert row["status"] == "delivery_unknown"
+    assert row["last_error"] == "delivery_outcome_unknown"
+    assert row["payload_json"] == "{}"
+    assert row["payload_sha256"]
 
 
 @pytest.mark.parametrize("outcome", ["failed", "delivered"])
@@ -151,7 +157,10 @@ def test_guard_rechecks_after_token_wait_and_prevents_post(recovery, clock, monk
     out = feishu_ws._retry_pending_feishu_reply(settings=settings, reply_fn=transport)
     assert not out["ok"] and posts == []
     row = store.list_replies()[0]
-    assert row["status"] == "delivery_unknown" and json.loads(row["payload_json"]) == envelope
+    assert row["status"] == "delivery_unknown"
+    assert row["last_error"] == "delivery_outcome_unknown"
+    assert row["payload_json"] == "{}"
+    assert row["payload_sha256"]
 
 
 def test_wall_clock_rollback_does_not_extend_send_guard(recovery, clock, monkeypatch):

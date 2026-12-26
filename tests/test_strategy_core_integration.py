@@ -171,20 +171,22 @@ def test_put_underwriting_ranks_accepted_contracts_once_per_symbol(frozen_scan, 
     final_frames = []
     output_conversions = []
     enrich = sell_put_steps.enrich_and_filter_sell_put_underwriting
-    to_dict = pd.DataFrame.to_dict
+    convert = sell_put_steps.futu_dataframe_records
 
     def capture_frame(**kwargs):
         frame = enrich(**kwargs)
         final_frames.append(frame)
         return frame
 
-    def count_final_conversion(frame, *args, **kwargs):
+    def count_final_conversion(frame):
         if any(frame is final for final in final_frames):
             output_conversions.append(frame)
-        return to_dict(frame, *args, **kwargs)
+        records = convert(frame)
+        pd.testing.assert_frame_equal(pd.DataFrame(records), pd.DataFrame(frame.to_dict("records")), check_exact=True)
+        return records
 
     monkeypatch.setattr(sell_put_steps, "enrich_and_filter_sell_put_underwriting", capture_frame)
-    monkeypatch.setattr(pd.DataFrame, "to_dict", count_final_conversion)
+    monkeypatch.setattr(sell_put_steps, "futu_dataframe_records", count_final_conversion)
     finals, decisions, _ = _run_puts(frozen_scan)
     assert sizes == [2, 2]
     assert len(finals) == 4 and len(decisions) == 5
@@ -228,6 +230,23 @@ def test_real_put_steps_multi_symbol_rank_complete_passes_and_reversion(frozen_s
     assert baseline[0]["strategy_core"]["identity_format"] == "strategy_identity.v2"
     assert baseline[0]["strategy_core"]["effective_policy_hash"] != baseline[2]["strategy_core"]["effective_policy_hash"]
     assert baseline[0]["strategy_core"]["strike_inputs"] != baseline[2]["strategy_core"]["strike_inputs"]
+
+
+def test_baseline_rank_explanations_detach_identity_and_validate_unreported_facts(frozen_scan):
+    from domain.domain.strategy_core import explain_ranked_candidates
+
+    rows, _, _ = _run_puts(frozen_scan)
+    original = deepcopy(rows)
+    explanations = explain_ranked_candidates(rows, mode="put")
+    borrowed = explain_ranked_candidates(rows, mode="put", read_only=True)
+    assert borrowed == explanations
+    assert borrowed[rows[0]["contract_symbol"]]["strategy_core"] is rows[0]["strategy_core"]
+    explanation = explanations[rows[0]["contract_symbol"]]
+    explanation["strategy_core"]["scope"]["account"] = "changed"
+    assert rows == original
+    rows[0]["extra_evidence"] = {"price": float("inf")}
+    with pytest.raises(ValueError, match="non-finite"):
+        explain_ranked_candidates(rows, mode="put")
 
 
 def test_cash_rejection_stays_before_return_policy(frozen_scan):
@@ -596,6 +615,33 @@ def test_matching_strategy_reused_only_after_row_validation(mode):
     row["strategy_core"]["effective_parameters"]["min_dte"] = 8
     with pytest.raises(ValueError, match="effective policy"):
         validate_strategy_identity(row, mode=mode, resolved=strategy)
+
+
+@pytest.mark.parametrize("mode", ["put", "call"])
+def test_summary_ranks_full_group_and_detaches_winner(mode):
+    from domain.domain.strategy_core import rank_candidates
+
+    strategy = _strategy(mode)
+    rows = [
+        attach_strategy_identity({"symbol": "NVDA", "contract_symbol": contract,
+                                  "period_net_return": value, "extra": {"value": value}}, strategy)
+        for contract, value in (("A", 0.01), ("B", 0.10))
+    ]
+    top = rank_candidates(rows, mode=mode, only_top=True)
+    detached = rank_candidates(rows, mode=mode)
+    borrowed = rank_candidates(rows, mode=mode, read_only=True)
+    assert borrowed == detached
+    assert borrowed[0] is rows[1] and borrowed[1] is rows[0]
+    assert top == detached[:1]
+    detached[0]["extra"]["value"] = 0
+    assert top[0]["contract_symbol"] == "B"
+    top[0]["extra"]["value"] = 0
+    assert all(row["extra"]["value"] > 0 for row in rows)
+    rows[0]["extra"]["value"] = float("inf")
+    with pytest.raises(ValueError, match="non-finite numeric value"):
+        rank_candidates(rows, mode=mode, only_top=True)
+    with pytest.raises(ValueError, match="non-finite numeric value"):
+        rank_candidates(rows, mode=mode, read_only=True)
 
 
 @pytest.mark.parametrize("mode", ["put", "call"])

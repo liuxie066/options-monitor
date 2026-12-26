@@ -27,13 +27,14 @@ from src.application.config_sections import (
     resolve_watchlist_config,
     set_watchlist_config,
 )
-from src.application.pipeline_watchlist import resolve_watchlist_item_runtime_config
+from src.application.watchlist_runtime_config import resolve_watchlist_item_runtime_config
 from src.application.prefilters import apply_prefilters
 from src.application.close_advice_required_data import (
     finalize_close_advice_required_data_plan,
     resolve_position_fetch_binding,
 )
-from src.application.wheel.config import resolve_wheel_config
+from src.application.wheel.config import resolve_wheel_config, resolve_wheel_symbol_policy
+from domain.domain.symbol_identity import canonical_symbol
 from src.application.required_data_plan_identity import required_data_plan_id
 
 
@@ -47,6 +48,7 @@ def build_cross_account_prefetch_config(
     account_configs: dict[str, dict[str, Any]],
     prepared_portfolio_contexts: dict[str, dict[str, Any] | None],
     demo_capacity: bool = False,
+    warmup_call_only: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Build an order-independent union of effective per-account market demand."""
 
@@ -127,6 +129,9 @@ def build_cross_account_prefetch_config(
             effective["sell_call"] = cc
             if _has_any_market_demand(effective):
                 source_items.append(effective)
+            elif warmup_call_only is not None and context is None and resolved["sell_call"].get("enabled"):
+                # Cache targets only. Never add a call without holdings to the formal union.
+                warmup_call_only.append(resolved)
 
     source_items.sort(key=_stable_symbol_config_key)
     out = deepcopy(base_config)
@@ -302,12 +307,12 @@ def merge_wheel_requirements_into_prefetch_config(
         if isinstance(item, dict)
     ]
     by_route = {
-        (_symbol_key(str(item.get("symbol") or "")),
+        (canonical_symbol(item.get("symbol")) or _symbol_key(str(item.get("symbol") or "")),
          _candidate_binding_tuple(item, provider=resolve_market_data_provider(base_config).name)): item
         for item in items
     }
     normalized_allow = (
-        {_symbol_key(item) for item in allowed_symbols}
+        {canonical_symbol(item) or _symbol_key(item) for item in allowed_symbols}
         if allowed_symbols is not None
         else None
     )
@@ -338,8 +343,8 @@ def merge_wheel_requirements_into_prefetch_config(
             direction = str(branch.get("direction") or "call").strip().lower()
             if direction not in {"call", "put"}:
                 continue
-            direction_policy = policy[direction]
-            symbol = _symbol_key(str(branch.get("symbol") or ""))
+            symbol = canonical_symbol(branch.get("symbol")) or _symbol_key(str(branch.get("symbol") or ""))
+            direction_policy = resolve_wheel_symbol_policy(policy, symbol=symbol, direction=direction)
             binding, error = resolve_position_fetch_binding(
                 symbol=symbol,
                 account_config=config,

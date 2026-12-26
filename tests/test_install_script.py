@@ -100,15 +100,19 @@ cat > "$dest/om" <<'SH'
 #!/usr/bin/env bash
 printf 'fake om %s\\n' "$*"
 SH
-cat > "$dest/om-agent" <<'SH'
+printf '# OM Skill\n' > "$dest/SKILL.md"
+chmod +x "$dest/om"
+if [[ "${FAKE_MISSING_OM:-0}" == "1" ]]; then
+  rm -f "$dest/om"
+fi
+if [[ "${FAKE_LEGACY_OM_AGENT:-0}" == "1" ]]; then
+  cat > "$dest/om-agent" <<'SH'
 #!/usr/bin/env bash
 printf 'fake om-agent %s\\n' "$*"
 SH
-chmod +x "$dest/om" "$dest/om-agent"
-if [[ "${FAKE_MISSING_OM_AGENT:-0}" == "1" ]]; then
-  rm -f "$dest/om-agent"
+  chmod +x "$dest/om-agent"
 fi
-printf '# Isolated Python host fixture\n' > "$dest/src/application/bot/host.py"
+printf '# Isolated Python host store fixture\n' > "$dest/src/application/bot/host_store.py"
 if [[ "${FAKE_RUNTIME_MISSING:-0}" != "1" ]]; then
   printf '# Isolated Python runtime fixture\n' > "$dest/src/application/bot/runtime.py"
 fi
@@ -264,7 +268,8 @@ def test_install_excludes_developer_instructions_from_legacy_tag(tmp_path: Path)
     assert (release / ".git/config").is_file()
     assert (release / "src/application/bot/runtime.py").is_file()
     assert (release / "om").is_file()
-    assert (release / "om-agent").is_file()
+    assert (release / "SKILL.md").is_file()
+    assert not (release / "om-agent").exists()
 
 
 @pytest.mark.parametrize("bare_archive", [False, True], ids=["release", "upgrade-cache"])
@@ -272,7 +277,7 @@ def test_source_archive_excludes_developer_instructions(tmp_path: Path, bare_arc
     repo = tmp_path / "source"
     repo.mkdir()
     for name in ("AGENTS.md", "CLAUDE.md", "src/nested/AGENTS.md", ".agents/skills/private/SKILL.md",
-                 "src/application/bot/runtime.py", "om", "om-agent", "VERSION", "docs/INSTALL.md"):
+                 "src/application/bot/runtime.py", "om", "SKILL.md", "VERSION", "docs/INSTALL.md"):
         path = repo / name
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text("fixture\n", encoding="utf-8")
@@ -288,7 +293,7 @@ def test_source_archive_excludes_developer_instructions(tmp_path: Path, bare_arc
         names = set(source.getnames())
     assert not any(Path(name).name in {"AGENTS.md", "CLAUDE.md", ".agents"} for name in names)
     assert not any(".agents/" in name for name in names)
-    assert {"src/application/bot/runtime.py", "om", "om-agent", "VERSION", "docs/INSTALL.md"} <= names
+    assert {"src/application/bot/runtime.py", "om", "SKILL.md", "VERSION", "docs/INSTALL.md"} <= names
 
 
 def _transaction_fault_tools(tmp_path: Path, env: dict[str, str]) -> None:
@@ -521,15 +526,15 @@ def test_install_script_creates_user_cli_wrappers_by_default(tmp_path: Path) -> 
     om_agent = home / ".local" / "bin" / "om-agent"
 
     assert om.exists()
-    assert om_agent.exists()
+    assert not om_agent.exists()
     assert "options-monitor managed wrapper" in om.read_text(encoding="utf-8")
     assert f"exec '{prefix}/current/om' \"$@\"" in om.read_text(encoding="utf-8")
-    assert f"exec '{prefix}/current/om-agent' \"$@\"" in om_agent.read_text(encoding="utf-8")
     assert subprocess.check_output([str(om), "doctor"], text=True).strip() == "fake om doctor"
-    assert subprocess.check_output([str(om_agent), "spec"], text=True).strip() == "fake om-agent spec"
     assert "Warning:" not in result.stdout
     assert "setup init" not in result.stdout
     assert "运行 OM（首次配置或继续使用）" in result.stdout
+    assert "om --schema" in result.stdout and "SKILL.md" in result.stdout
+    assert "om-agent" not in result.stdout and "om tools" not in result.stdout
 
 
 def test_install_script_reinstall_current_release_is_idempotent(tmp_path: Path) -> None:
@@ -611,10 +616,10 @@ def test_install_script_cli_validation_failure_preserves_current_and_wrappers(tm
     env, first = _installed_baseline(tmp_path)
     prefix = tmp_path / "apps" / "options-monitor"
     current = prefix / "current"
-    wrappers = [tmp_path / "home" / ".local" / "bin" / name for name in ("om", "om-agent")]
+    om_wrapper = tmp_path / "home" / ".local" / "bin" / "om"
     previous_target = os.readlink(current)
-    previous_wrappers = [(path.read_bytes(), path.stat().st_mode) for path in wrappers]
-    env.update({"FAKE_RELEASE_PATCH": "10", "FAKE_MISSING_OM_AGENT": "1"})
+    previous_wrapper = (om_wrapper.read_bytes(), om_wrapper.stat().st_mode)
+    env.update({"FAKE_RELEASE_PATCH": "10", "FAKE_MISSING_OM": "1"})
 
     failed = _run_installer_without_version(tmp_path, *_UPGRADE_ARGS, env=env)
 
@@ -622,7 +627,7 @@ def test_install_script_cli_validation_failure_preserves_current_and_wrappers(tm
     assert failed.returncode != 0
     assert "target is not executable" in failed.stderr
     assert os.readlink(current) == previous_target
-    assert [(path.read_bytes(), path.stat().st_mode) for path in wrappers] == previous_wrappers
+    assert (om_wrapper.read_bytes(), om_wrapper.stat().st_mode) == previous_wrapper
     assert not (prefix / "releases" / "v9.9.10").exists()
 
 
@@ -630,9 +635,15 @@ def test_install_script_current_publish_failure_restores_wrappers(tmp_path: Path
     env, first = _installed_baseline(tmp_path)
     prefix = tmp_path / "apps" / "options-monitor"
     current = prefix / "current"
-    wrappers = [tmp_path / "home" / ".local" / "bin" / name for name in ("om", "om-agent")]
+    om_wrapper = tmp_path / "home" / ".local" / "bin" / "om"
+    # Seed a legacy managed om-agent wrapper for the exact same prefix and confirm rollback restores it.
+    om_agent_wrapper = tmp_path / "home" / ".local" / "bin" / "om-agent"
+    _write_executable(
+        om_agent_wrapper,
+        f"#!/usr/bin/env bash\n# options-monitor managed wrapper\n# target-prefix: {prefix}\nexec '{prefix}/current/om-agent' \"$@\"\n",
+    )
     previous_target = os.readlink(current)
-    previous_wrappers = [(path.read_bytes(), path.stat().st_mode) for path in wrappers]
+    previous_wrappers = [(p.read_bytes(), p.stat().st_mode) for p in (om_wrapper, om_agent_wrapper)]
     env.update({"FAKE_RELEASE_PATCH": "10", "FAKE_CURRENT_REPLACE_FAIL": "1"})
 
     failed = _run_installer_without_version(tmp_path, *_UPGRADE_ARGS, env=env)
@@ -641,7 +652,7 @@ def test_install_script_current_publish_failure_restores_wrappers(tmp_path: Path
     assert failed.returncode != 0
     assert "failed to atomically switch current release" in failed.stderr
     assert os.readlink(current) == previous_target
-    assert [(path.read_bytes(), path.stat().st_mode) for path in wrappers] == previous_wrappers
+    assert [(p.read_bytes(), p.stat().st_mode) for p in (om_wrapper, om_agent_wrapper)] == previous_wrappers
     assert (prefix / "releases" / "v9.9.10").is_dir()
 
 
@@ -683,8 +694,8 @@ def test_install_script_rejects_unsupported_runtime_before_publishing(tmp_path: 
     env, first = _installed_baseline(tmp_path)
     prefix = tmp_path / "apps" / "options-monitor"
     active = (prefix / "current").resolve()
-    wrappers = [tmp_path / "home/.local/bin" / name for name in ("om", "om-agent")]
-    before = [path.read_bytes() for path in wrappers]
+    om_wrapper = tmp_path / "home/.local/bin/om"
+    before = om_wrapper.read_bytes()
     env.update({"FAKE_RELEASE_PATCH": "10", "FAKE_RUNTIME_MISSING": "1"})
     result = _run_installer_without_version(tmp_path, *_UPGRADE_ARGS, env=env)
     assert first.returncode == 0, first.stderr
@@ -692,7 +703,7 @@ def test_install_script_rejects_unsupported_runtime_before_publishing(tmp_path: 
     assert "src.application.bot.runtime" in result.stderr
     assert (prefix / "current").resolve() == active
     assert not (prefix / "releases/v9.9.10").exists()
-    assert [path.read_bytes() for path in wrappers] == before
+    assert om_wrapper.read_bytes() == before
 
 
 
@@ -812,7 +823,7 @@ def test_install_script_custom_bin_dir_uses_path_without_warning(tmp_path: Path)
 
     assert result.returncode == 0, result.stderr + result.stdout
     assert (bin_dir / "om").exists()
-    assert (bin_dir / "om-agent").exists()
+    assert not (bin_dir / "om-agent").exists()
     assert "Warning:" not in result.stdout
     assert str(bin_dir / "om") in result.stdout
     assert "setup init" not in result.stdout
@@ -851,7 +862,7 @@ def test_install_script_prefers_python312_when_no_override(tmp_path: Path) -> No
 
 
 @pytest.mark.parametrize("layout", ["absent", "managed", "unmanaged", "symlink", "upgrade"])
-@pytest.mark.parametrize("point", ["om", "om-agent", "before-current"])
+@pytest.mark.parametrize("point", ["om", "before-current"])
 @pytest.mark.parametrize("signal_name,exit_code", [("INT", 130), ("TERM", 143)])
 def test_install_transaction_signal_before_current_restores_original_entries(
     tmp_path: Path, layout: str, point: str, signal_name: str, exit_code: int,
@@ -968,20 +979,29 @@ def test_install_transaction_term_after_actual_current_replace_keeps_committed_e
     if no_cli:
         assert _wrapper_state(tmp_path) == before
     else:
-        for name in ("om", "om-agent"):
-            wrapper = tmp_path / "home/.local/bin" / name
-            assert not wrapper.is_symlink()
-            assert f'{prefix}/current/{name}' in wrapper.read_text(encoding="utf-8")
-            assert subprocess.check_output([str(wrapper), "probe"], text=True).strip() == f"fake {name} probe"
+        wrapper = tmp_path / "home/.local/bin/om"
+        assert not wrapper.is_symlink()
+        assert f'{prefix}/current/om' in wrapper.read_text(encoding="utf-8")
+        assert subprocess.check_output([str(wrapper), "probe"], text=True).strip() == "fake om probe"
+        # Managed/unmanaged om-agent for another prefix is never overwritten or deleted.
+        if layout in {"managed", "unmanaged", "symlink"}:
+            assert _wrapper_state(tmp_path)["om-agent"] == before["om-agent"]
+        else:
+            assert not (tmp_path / "home/.local/bin/om-agent").exists()
     _assert_transaction_clean(tmp_path)
 
 
-@pytest.mark.parametrize("point", ["om", "om-agent", "current"])
-def test_install_transaction_explicit_publish_failure_restores_both_wrappers(
+@pytest.mark.parametrize("point", ["om", "current"])
+def test_install_transaction_explicit_publish_failure_restores_wrappers(
     tmp_path: Path, point: str,
 ) -> None:
     env, extra = _transaction_fixture(tmp_path, "upgrade")
     prefix = tmp_path / "apps/options-monitor"
+    # Seed a same-prefix legacy managed om-agent wrapper to confirm both om and om-agent are restored.
+    _write_executable(
+        tmp_path / "home/.local/bin/om-agent",
+        f"#!/usr/bin/env bash\n# options-monitor managed wrapper\n# target-prefix: {prefix}\nexec '{prefix}/current/om-agent' \"$@\"\n",
+    )
     before_current = os.readlink(prefix / "current")
     before = _wrapper_state(tmp_path)
     env["FAKE_CURRENT_REPLACE_FAIL" if point == "current" else "FAKE_PUBLISH_FAIL"] = "1" if point == "current" else point
@@ -1004,6 +1024,12 @@ def test_install_transaction_backup_failure_never_deletes_unarmed_originals(
     tmp_path: Path, name: str,
 ) -> None:
     env, extra = _transaction_fixture(tmp_path, "managed")
+    if name == "om-agent":
+        prefix = tmp_path / "apps/options-monitor"
+        _write_executable(
+            tmp_path / "home/.local/bin/om-agent",
+            f"#!/usr/bin/env bash\n# options-monitor managed wrapper\n# target-prefix: {prefix}\nexec '{prefix}/current/om-agent' \"$@\"\n",
+        )
     before = _wrapper_state(tmp_path)
     env["FAKE_BACKUP_FAIL"] = name
 
@@ -1027,8 +1053,13 @@ def test_install_transaction_failed_first_restore_retains_only_backup_and_restor
     tmp_path: Path, layout: str,
 ) -> None:
     env, extra = _transaction_fixture(tmp_path, layout)
+    prefix = tmp_path / "apps/options-monitor"
+    _write_executable(
+        tmp_path / "home/.local/bin/om-agent",
+        f"#!/usr/bin/env bash\n# options-monitor managed wrapper\n# target-prefix: {prefix}\nexec '{prefix}/current/om-agent' \"$@\"\n",
+    )
     before = _wrapper_state(tmp_path)
-    env.update(FAKE_SIGNAL_WRAPPER="om-agent", FAKE_RESTORE_FAIL="om")
+    env.update(FAKE_SIGNAL_WRAPPER="om", FAKE_RESTORE_FAIL="om")
 
     result = _run_installer_without_version(tmp_path, *_UPGRADE_ARGS, *extra, env=env)
 
@@ -1051,7 +1082,7 @@ def test_install_transaction_failed_first_restore_retains_only_backup_and_restor
 
 def test_install_transaction_absent_wrapper_removal_failure_still_handles_second(tmp_path: Path) -> None:
     env, extra = _transaction_fixture(tmp_path, "absent")
-    env.update(FAKE_SIGNAL_WRAPPER="om-agent", FAKE_REMOVE_FAIL="om")
+    env.update(FAKE_SIGNAL_WRAPPER="om", FAKE_REMOVE_FAIL="om")
 
     result = _run_installer_without_version(tmp_path, *_UPGRADE_ARGS, *extra, env=env)
 
@@ -1076,8 +1107,8 @@ def test_install_transaction_successful_commit_cleanup_failure_is_not_success(tm
     assert len(backups) == 1 and backups[0].read_bytes() == before["om"][1]
     assert "failed to remove CLI backup" in result.stderr and str(backups[0]) in result.stderr
     assert not list(bin_dir.glob(".om-agent.backup.*"))
-    for name in ("om", "om-agent"):
-        assert f'{prefix}/current/{name}' in (bin_dir / name).read_text()
+    assert f'{prefix}/current/om' in (bin_dir / "om").read_text()
+    assert _wrapper_state(tmp_path)["om-agent"] == before["om-agent"]
 
 
 @pytest.mark.parametrize("readback", ["FAKE_CLEANUP_READLINK_FAIL", "FAKE_CLEANUP_READLINK_OTHER"])
@@ -1085,10 +1116,15 @@ def test_install_transaction_indeterminate_current_preserves_both_backups(
     tmp_path: Path, readback: str,
 ) -> None:
     env, extra = _transaction_fixture(tmp_path, "upgrade")
+    prefix = tmp_path / "apps/options-monitor"
+    _write_executable(
+        tmp_path / "home/.local/bin/om-agent",
+        f"#!/usr/bin/env bash\n# options-monitor managed wrapper\n# target-prefix: {prefix}\nexec '{prefix}/current/om-agent' \"$@\"\n",
+    )
     before = _wrapper_state(tmp_path)
-    current = tmp_path / "apps/options-monitor/current"
+    current = prefix / "current"
     before_current = os.readlink(current)
-    env.update(FAKE_SIGNAL_WRAPPER="om-agent", **{readback: "1"})
+    env.update(FAKE_SIGNAL_WRAPPER="om", **{readback: "1"})
 
     result = _run_installer_without_version(tmp_path, *_UPGRADE_ARGS, *extra, env=env)
 
@@ -1187,7 +1223,49 @@ def test_install_managed_instance_guard_binds_profile_to_current(tmp_path, locat
     command = source + '\nPREFIX="$TEST_PREFIX"; CURRENT_LINK="$PREFIX/current"; PYTHON_BIN="$TEST_PYTHON"; OS_NAME=Darwin; guard_managed_instance\n'
     proc = subprocess.run(['/bin/bash', '-c', command], env=env, capture_output=True, text=True)
     assert proc.returncode != 0 and 'managed instance detected' in proc.stderr
+    assert 'use om update apply' in proc.stderr
     assert (prefix / 'current').resolve() == old
+
+
+@pytest.mark.parametrize("case", [
+    "exact_prefix_header",
+    "exact_prefix_exec_only",
+    "prefix_substring_other",
+    "unmanaged_custom",
+    "no_install_cli",
+])
+def test_install_legacy_om_agent_cleanup_respects_exact_prefix_and_flags(tmp_path: Path, case: str) -> None:
+    env = _installer_env(tmp_path)
+    prefix = tmp_path / "apps" / "options-monitor"
+    bin_dir = tmp_path / "home" / ".local" / "bin"
+    agent_wrapper = bin_dir / "om-agent"
+    if case == "exact_prefix_header":
+        content = f"#!/usr/bin/env bash\n# options-monitor managed wrapper\n# target-prefix: {prefix}\nexec '{prefix}/current/om-agent' \"$@\"\n"
+    elif case == "exact_prefix_exec_only":
+        content = f"#!/usr/bin/env bash\n# options-monitor managed wrapper\nexec '{prefix}/current/om-agent' \"$@\"\n"
+    elif case == "prefix_substring_other":
+        other = tmp_path / "apps" / "options-monitor2"
+        content = f"#!/usr/bin/env bash\n# options-monitor managed wrapper\n# target-prefix: {other}\nexec '{other}/current/om-agent' \"$@\"\n"
+    elif case == "unmanaged_custom":
+        content = "#!/usr/bin/env bash\necho custom-om-agent\n"
+    else:
+        content = f"#!/usr/bin/env bash\n# options-monitor managed wrapper\n# target-prefix: {prefix}\nexec '{prefix}/current/om-agent' \"$@\"\n"
+    _write_executable(agent_wrapper, content)
+    extra = ("--no-install-cli",) if case == "no_install_cli" else ()
+
+    result = _run_installer(tmp_path, *extra, env=env)
+    assert result.returncode == 0, result.stderr + result.stdout
+
+    if case in {"exact_prefix_header", "exact_prefix_exec_only"}:
+        assert not agent_wrapper.exists()
+        # Re-seed and verify ALREADY_INSTALLED=1 also safely cleans up exact-prefix managed wrapper.
+        _write_executable(agent_wrapper, content)
+        repeat = _run_installer(tmp_path, env=env)
+        assert repeat.returncode == 0 and "already installed" in repeat.stdout
+        assert not agent_wrapper.exists()
+    else:
+        assert agent_wrapper.exists()
+        assert agent_wrapper.read_text(encoding="utf-8") == content
 
 
 def test_installer_quote_roundtrips_unicode_spaces_apostrophes_and_dollars(tmp_path):

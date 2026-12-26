@@ -21,6 +21,7 @@ from src.application.runtime_status_cli import (
 )
 from src.application.support_bundle import support_bundle_response
 from src.application.tool_execution import execute_tool
+from src.interfaces.cli.cli_runtime import emit_json
 
 
 def _dumps(payload: dict[str, Any]) -> str:
@@ -28,12 +29,11 @@ def _dumps(payload: dict[str, Any]) -> str:
 
 
 def _print(payload: dict[str, Any]) -> int:
-    sys.stdout.write(_dumps(payload))
-    return 0 if payload.get("ok", True) else 2
+    return emit_json(payload)
 
 
 def _print_healthcheck(payload: dict[str, Any]) -> int:
-    sys.stdout.write(_dumps(payload))
+    emit_json(payload)
     return 0 if _healthcheck_readiness_ok(payload) else 2
 
 
@@ -41,7 +41,9 @@ def add_diagnostic_commands(subparsers: Any) -> None:
     health = subparsers.add_parser("healthcheck", help="run readiness checks")
     health.add_argument("--config-key", default=None, choices=("us", "hk"))
     health.add_argument("--config-path", default=None)
+    health.add_argument("--data-config", default=None)
     health.add_argument("--accounts", nargs="*", default=None)
+    health.add_argument("--timeout-sec", type=int, default=None)
     health.add_argument("--opend-telnet-host", default=None)
     health.add_argument("--opend-telnet-port", type=int, default=None)
     health.add_argument("--audit-db", default=None)
@@ -53,7 +55,9 @@ def add_diagnostic_commands(subparsers: Any) -> None:
     doctor = subparsers.add_parser("doctor", help="diagnose runtime readiness and common operator issues")
     doctor.add_argument("--config-key", default=None, choices=("us", "hk"))
     doctor.add_argument("--config-path", default=None)
+    doctor.add_argument("--data-config", default=None)
     doctor.add_argument("--accounts", nargs="*", default=None)
+    doctor.add_argument("--timeout-sec", type=int, default=None)
     doctor.add_argument("--opend-telnet-host", default=None)
     doctor.add_argument("--opend-telnet-port", type=int, default=None)
     doctor.add_argument("--audit-db", default=None)
@@ -78,12 +82,14 @@ def add_diagnostic_commands(subparsers: Any) -> None:
 
 def add_runtime_observability_commands(subparsers: Any) -> None:
     status = subparsers.add_parser("status", help="summarize runtime status")
+    status.add_argument("--view", default=None, choices=("summary", "wheel_activation"))
     status.add_argument("--config-key", default=None, choices=("us", "hk"))
     status.add_argument("--config-path", default=None)
     status.add_argument("--accounts", nargs="*", default=None)
     status.add_argument("--profile-path", default=None)
     status.add_argument("--env-file", default=None)
     status.add_argument("--no-local-env-file", action="store_true")
+    status.add_argument("--include-service-status", action="store_true")
     status.add_argument("--run-id", default=None)
     status.add_argument("--run-dir", default=None)
     status.add_argument("--report-dir", default=None)
@@ -102,28 +108,39 @@ def add_runtime_observability_commands(subparsers: Any) -> None:
     )
 
     runs = subparsers.add_parser("runs", help="list runtime run snapshots")
+    runs.add_argument("--scoped", action="store_true", help="use authorized config-scoped run listing")
+    runs.add_argument("--config-key", default=None, choices=("us", "hk"))
+    runs.add_argument("--config-path", default=None)
+    runs.add_argument("--account", default=None)
+    runs.add_argument("--cursor", default=None)
     runs.add_argument("--runs-root", default=None)
     runs.add_argument("--profile-path", default=None)
-    runs.add_argument("--limit", type=int, default=10)
+    runs.add_argument("--limit", type=int, default=None)
     runs.add_argument("--run-id", default=None)
     runs.add_argument("--run-dir", default=None)
     runs.add_argument("--scanned-only", action="store_true")
     runs.add_argument("--json", action="store_true", help="print JSON envelope")
 
     logs = subparsers.add_parser("logs", help="tail runtime logs and run audit files")
+    logs.add_argument("--scoped", action="store_true", help="use authorized config-scoped run diagnostics")
+    logs.add_argument("--config-key", default=None, choices=("us", "hk"))
+    logs.add_argument("--config-path", default=None)
+    logs.add_argument("--account", default=None)
+    logs.add_argument("--limit", type=int, default=None)
+    logs.add_argument("--cursor", default=None)
     logs.add_argument("--runs-root", default=None)
     logs.add_argument("--logs-root", default=None)
     logs.add_argument("--profile-path", default=None)
     logs.add_argument("--run-id", default=None)
     logs.add_argument("--run-dir", default=None)
-    logs.add_argument("--kind", default="all", choices=("all", "audit", "tool", "tick", "service"))
-    logs.add_argument("--lines", type=int, default=50)
+    logs.add_argument("--kind", default=None, choices=("all", "audit", "tool", "tick", "service"))
+    logs.add_argument("--lines", type=int, default=None)
     logs.add_argument("--file", dest="log_file", default=None)
     logs.add_argument("--json", action="store_true", help="print JSON envelope")
 
 
 def _healthcheck_kwargs(args: argparse.Namespace) -> dict[str, Any]:
-    return {
+    kwargs: dict[str, Any] = {
         "config_key": args.config_key,
         "config_path": args.config_path,
         "accounts": args.accounts,
@@ -134,6 +151,11 @@ def _healthcheck_kwargs(args: argparse.Namespace) -> dict[str, Any]:
         "include_service_status": bool(args.include_service_status),
         "env_file": args.env_file,
     }
+    if getattr(args, "data_config", None) is not None:
+        kwargs["data_config"] = args.data_config
+    if getattr(args, "timeout_sec", None) is not None:
+        kwargs["timeout_sec"] = args.timeout_sec
+    return kwargs
 
 
 def handle_observability_command(
@@ -206,11 +228,39 @@ def handle_observability_command(
         return 0 if out.get("ok", True) else 2
 
     if args.command == "runs":
+        if getattr(args, "scoped", False):
+            forbidden = [
+                flag
+                for flag, attr in (("--runs-root", "runs_root"), ("--run-dir", "run_dir"), ("--profile-path", "profile_path"))
+                if getattr(args, attr, None) is not None
+            ]
+            if forbidden:
+                raise AgentToolError(
+                    code="INPUT_ERROR",
+                    message=f"runs --scoped does not accept legacy flags: {', '.join(forbidden)}",
+                )
+            from src.application.agent_tools.runtime import _scoped_runtime_runs
+
+            scoped_payload: dict[str, Any] = {"action": "scoped"}
+            for key in ("config_key", "config_path", "account", "cursor", "run_id", "limit"):
+                val = getattr(args, key, None)
+                if val is not None:
+                    scoped_payload[key] = val
+            if args.scanned_only:
+                scoped_payload["scanned_only"] = True
+            data, warnings, meta = _scoped_runtime_runs(scoped_payload)
+            envelope = build_response(tool_name="runs.scoped", ok=True, data=data, warnings=warnings, meta=meta)
+            if args.json:
+                return _print(envelope)
+            sys.stdout.write(json.dumps(data, ensure_ascii=False, indent=2) + "\n")
+            return 0
+        if getattr(args, "cursor", None) is not None:
+            raise AgentToolError(code="INPUT_ERROR", message="--cursor requires --scoped on runs")
         data = collect_runtime_runs_fn(
             repo_root=repo_base_fn(),
             runs_root=args.runs_root,
             profile_path=args.profile_path,
-            limit=int(args.limit),
+            limit=int(args.limit if args.limit is not None else 10),
             run_id=args.run_id,
             run_dir=args.run_dir,
             scanned_only=bool(args.scanned_only),
@@ -226,6 +276,36 @@ def handle_observability_command(
         return 0 if envelope.get("ok", True) else 2
 
     if args.command == "logs":
+        if getattr(args, "scoped", False):
+            from src.application.agent_tools.runtime import _scoped_runtime_logs
+
+            scoped_payload = {"action": "scoped"}
+            for key in (
+                "config_key",
+                "config_path",
+                "account",
+                "run_id",
+                "limit",
+                "cursor",
+                "runs_root",
+                "logs_root",
+                "run_dir",
+                "log_file",
+                "profile_path",
+                "kind",
+                "lines",
+            ):
+                val = getattr(args, key, None)
+                if val is not None:
+                    scoped_payload[key] = val
+            data, warnings, meta = _scoped_runtime_logs(scoped_payload)
+            envelope = build_response(tool_name="logs.scoped", ok=True, data=data, warnings=warnings, meta=meta)
+            if args.json:
+                return _print(envelope)
+            sys.stdout.write(json.dumps(data, ensure_ascii=False, indent=2) + "\n")
+            return 0
+        if getattr(args, "cursor", None) is not None:
+            raise AgentToolError(code="INPUT_ERROR", message="--cursor requires --scoped on logs")
         data = collect_runtime_logs_fn(
             repo_root=repo_base_fn(),
             runs_root=args.runs_root,
@@ -233,8 +313,8 @@ def handle_observability_command(
             profile_path=args.profile_path,
             run_id=args.run_id,
             run_dir=args.run_dir,
-            kind=args.kind,
-            lines=int(args.lines),
+            kind=str(args.kind or "all"),
+            lines=int(args.lines if args.lines is not None else 50),
             log_file=args.log_file,
             allow_explicit_file_outside_roots=True,
         )

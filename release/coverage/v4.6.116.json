@@ -1,0 +1,80 @@
+{
+  "schema_version": "release_delta_coverage.v2",
+  "target_version": "4.6.116",
+  "base": {
+    "tag": "v4.6.115",
+    "commit": "dd1ddd90305739a392d4a5652183e3c701091012"
+  },
+  "reviewed_head": "4a7dbdd2f5048b303a08e84e8d65760fe9d2bcf3",
+  "commits": [
+    {
+      "sha": "163697604d06d69a9b0350593d15cb3fd00ab668",
+      "subject": "feat(cash): unify cross-market cash occupancy projection and single-currency isolation (Refs #1547)"
+    },
+    {
+      "sha": "f3f158d9007f85b31baeba133bbe47d374cc71e8",
+      "subject": "Merge pull request #1587 from liuxie066/cindy/earnest-jepsen"
+    },
+    {
+      "sha": "5a28fd354815afaad0b6b13ccca5e133e5a38e33",
+      "subject": "fix(pm-contract,attribution): accept sqlite non_futu source and exempt exhausted rule wheel competitors (Refs #1585, Refs #1586)"
+    },
+    {
+      "sha": "4a7dbdd2f5048b303a08e84e8d65760fe9d2bcf3",
+      "subject": "Merge pull request #1589 from liuxie066/cindy/epic-stallman"
+    }
+  ],
+  "release_notes": [
+    {
+      "category": "Breaking Changes",
+      "text": "PM `non_futu` 持仓估值证据契约对齐 Mino SQLite，改为仅接受 `source == \"sqlite\"`（不再接受旧版 `\"feishu\"` 数据源），修复 `sy`/`lx` Position Sizing 持续失效问题，飞书 Bot 零影响（#1589）。",
+      "commits": [
+        "5a28fd354815afaad0b6b13ccca5e133e5a38e33",
+        "4a7dbdd2f5048b303a08e84e8d65760fe9d2bcf3"
+      ]
+    },
+    {
+      "category": "New Features",
+      "text": "新增港美股期权到期待交收期间的跨市场资金占用统一投影（`confirmed`、`pending_reserved_cap`、`conservative_available` 与下次核查时间）及严格单币种隔离，对齐资金查询、每日决策简报与港美股开仓判断（#1587）。",
+      "commits": [
+        "163697604d06d69a9b0350593d15cb3fd00ab668",
+        "f3f158d9007f85b31baeba133bbe47d374cc71e8"
+      ]
+    },
+    {
+      "category": "Bug Fixes",
+      "text": "修复领域层策略重评对已落账 `origin=\"rule\"` Wheel Call 的误判问题：精准豁免无意图且已满容量（`eligible is False` 且 `wheel_branch_capacity_exceeded`）的旧分支，避免误触发 `late_competing_evidence` 与联锁冲突，同时保留全部真实竞争与既有 `conflict` fail-closed（#1589）。",
+      "commits": [
+        "5a28fd354815afaad0b6b13ccca5e133e5a38e33",
+        "4a7dbdd2f5048b303a08e84e8d65760fe9d2bcf3"
+      ]
+    }
+  ],
+  "no_release_note": [],
+  "design_evidence": [
+    {
+      "commit": "163697604d06d69a9b0350593d15cb3fd00ab668",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1587"
+      ]
+    },
+    {
+      "commit": "f3f158d9007f85b31baeba133bbe47d374cc71e8",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1587"
+      ]
+    },
+    {
+      "commit": "5a28fd354815afaad0b6b13ccca5e133e5a38e33",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1589"
+      ]
+    },
+    {
+      "commit": "4a7dbdd2f5048b303a08e84e8d65760fe9d2bcf3",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1589"
+      ]
+    }
+  ]
+}

@@ -24,14 +24,18 @@ def permanent_failure_allows_fallback(exc: FeishuPermanentError, *, too_large_co
     ``too_large_code`` is the ``local_error_code`` the calling operation raises when
     its payload exceeded the request budget (``FEISHU_REPLY_TOO_LARGE`` for replies,
     ``FEISHU_SEND_TOO_LARGE`` for sends); any other permanent failure counts only
-    when it carries an explicit API code or a 4xx HTTP status.
+    when it carries an explicit API code or a non-408 4xx HTTP status (excluding
+    booleans and HTTP 408 Request Timeout, whose delivery outcome is unknown).
     """
     response = exc.response if isinstance(exc.response, dict) else {}
     if str(response.get("local_error_code") or "") == too_large_code:
         return True
     http_status = response.get("http_status")
     return exc.code is not None or (
-        isinstance(http_status, int) and 400 <= http_status <= 499
+        isinstance(http_status, int)
+        and not isinstance(http_status, bool)
+        and 400 <= http_status <= 499
+        and http_status != 408
     )
 
 
@@ -48,17 +52,37 @@ def reply_message(
     reply_in_thread: bool | None = None,
     http_json_fn: HttpJsonFn = http_json,
 ) -> dict[str, Any]:
+    post_attempted = False
+
+    def _tracked_http_json(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        nonlocal post_attempted
+        post_attempted = True
+        return http_json_fn(*args, **kwargs)
+
+    def _guarded_before_send() -> None:
+        if before_send is None:
+            return
+        try:
+            before_send()
+        except Exception as exc:
+            if post_attempted and hasattr(exc, "provider_attempted"):
+                try:
+                    exc.provider_attempted = True
+                except Exception:
+                    pass
+            raise
+
     return load_channel_plugin("feishu", module="bot").reply_message(
         app_id=app_id,
         app_secret=app_secret,
-        before_send=before_send,
+        before_send=_guarded_before_send if before_send is not None else None,
         message_id=message_id,
         msg_type=msg_type,
         content=content,
         text=text,
         uuid=uuid,
         reply_in_thread=reply_in_thread,
-        http_json_fn=http_json_fn,
+        http_json_fn=_tracked_http_json if before_send is not None else http_json_fn,
         token_retry_fn=with_tenant_token_retry,
     )
 

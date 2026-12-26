@@ -221,6 +221,8 @@ def init_yaml_config(
     build: bool = True,
     dry_run: bool = False,
     force: bool = False,
+    expected_source_sha256: str | None = None,
+    require_expected_source_sha256_on_overwrite: bool = False,
 ) -> dict[str, Any]:
     selected_markets = _normalize_markets(list(markets) if markets is not None else None)
     account = _normalize_account_label(account_label)
@@ -246,6 +248,11 @@ def init_yaml_config(
         default=output_dir / "config.bot.json",
     )
     all_outputs = {"bot": bot_output, **runtime_outputs}
+    existing_source_sha256: str | None = (
+        hashlib.sha256(output_path.read_bytes()).hexdigest()
+        if output_path.is_file()
+        else None
+    )
 
     if not force:
         existing = [output_path, *(all_outputs.values() if build else [])]
@@ -256,6 +263,27 @@ def init_yaml_config(
                 message="starter config target already exists",
                 details={"conflicts": conflicts},
                 hint="Pass --force to overwrite generated starter files, or choose a different --output/--runtime-output-dir.",
+            )
+    else:
+        expected_sha = str(expected_source_sha256 or "").strip()
+        if existing_source_sha256 is not None:
+            if not dry_run and require_expected_source_sha256_on_overwrite and not expected_sha:
+                raise AgentToolError(
+                    code="CONFIRMATION_REQUIRED",
+                    message="config init --force overwrite requires --expected-source-sha256 from preview in --json mode",
+                    details={"config_yaml_path": str(output_path)},
+                    hint="Run with --force --dry-run --json first to read existing_source_sha256, then pass --expected-source-sha256.",
+                )
+        if expected_sha and expected_sha != existing_source_sha256:
+            raise AgentToolError(
+                code="STALE_PREVIEW",
+                message="config.yaml changed or disappeared after preview; refusing to overwrite a stale target",
+                details={
+                    "config_yaml_path": str(output_path),
+                    "expected_source_sha256": expected_sha,
+                    "actual_source_sha256": existing_source_sha256,
+                },
+                hint="Re-run with --force --dry-run --json to read the current existing_source_sha256 before overwriting.",
             )
 
     yaml_payload = _starter_yaml_payload(
@@ -311,6 +339,18 @@ def init_yaml_config(
             for market in selected_markets
         }
     else:
+        if force and str(expected_source_sha256 or "").strip():
+            current_sha = hashlib.sha256(output_path.read_bytes()).hexdigest() if output_path.is_file() else None
+            if current_sha != str(expected_source_sha256).strip():
+                raise AgentToolError(
+                    code="STALE_PREVIEW",
+                    message="config.yaml changed or disappeared after preview; refusing to overwrite a stale target",
+                    details={
+                        "config_yaml_path": str(output_path),
+                        "expected_source_sha256": str(expected_source_sha256).strip(),
+                        "actual_source_sha256": current_sha,
+                    },
+                )
         output_path.parent.mkdir(parents=True, exist_ok=True)
         atomic_write_text(output_path, yaml_text, encoding="utf-8")
         for market in selected_markets:
@@ -335,10 +375,16 @@ def init_yaml_config(
                     dry_run=False,
                 )
 
+    after_yaml_sha256 = hashlib.sha256(yaml_text.encode("utf-8")).hexdigest()
     data = {
         "ok": True,
         "source_format": "yaml",
         "config_yaml_path": str(output_path),
+        "existing_source_sha256": existing_source_sha256,
+        "source_revision": {
+            "before_sha256": existing_source_sha256,
+            "after_sha256": after_yaml_sha256,
+        },
         "markets": selected_markets,
         "market_symbols": {market: us_symbol_values if market == "us" else hk_symbol_values for market in selected_markets},
         "symbol_policies": symbol_overrides,

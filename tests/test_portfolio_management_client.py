@@ -38,7 +38,6 @@ class _Response:
         return self._body
 
 
-
 def _valuation_receipt(accounts=None) -> dict:
     resolved = list(accounts or ["lx"])
     return {
@@ -57,7 +56,11 @@ def _valuation_receipt(accounts=None) -> dict:
             "reason_codes": [],
         },
         "retrieved_at_utc": "2026-07-24T01:00:01Z",
-        "scope": {"accounts": resolved},
+        "scope": {"accounts": resolved, "holdings_scope": "non_futu",
+            "broker_inventory": {a: {"source": "sqlite", "source_rows": 0,
+                "read_at_utc": "2026-07-24T01:00:00Z", "brokers": []} for a in resolved},
+            "holding_counts": {a: {"source_rows": 0, "included": 0, "zero_quantity": 0,
+                "excluded_futu": 0, "excluded_unknown_broker": 0, "unsupported": 0} for a in resolved}},
         "snapshot": {
             "snapshot_id": "valuation-1",
             "observed_at": "2026-07-24T01:00:00Z",
@@ -65,7 +68,9 @@ def _valuation_receipt(accounts=None) -> dict:
         "holdings": [],
         "quotes": [],
         "account_status": [
-            {"account": account, "status": "complete"}
+            {"account": account, "status": "complete", "source_rows": [],
+                "holding_counts": {"source_rows": 0, "included": 0, "zero_quantity": 0,
+                    "excluded_futu": 0, "excluded_unknown_broker": 0, "unsupported": 0}}
             for account in resolved
         ],
         "warnings": [],
@@ -79,7 +84,7 @@ def _non_futu_receipt() -> dict:
     read_at = "2026-07-24T01:00:00Z"
     receipt["scope"].update({
         "holdings_scope": "non_futu", "holding_counts": {"lx": counts},
-        "broker_inventory": {"lx": {"source": "feishu", "source_rows": 2, "read_at_utc": read_at,
+        "broker_inventory": {"lx": {"source": "sqlite", "source_rows": 2, "read_at_utc": read_at,
                                     "brokers": [{"broker": "Futu", "classification": "futu", "row_count": 1},
                                                 {"broker": "银行", "classification": "non_futu", "row_count": 1}]}},
     })
@@ -158,16 +163,6 @@ def test_non_futu_rejects_invalid_warning_envelope_before_inventory(mutation, er
     assert "unverified source warning" not in str(raised.value)
 
 
-def _accepted_receipt(**overrides) -> dict:
-    return {
-        "success": True,
-        "status": "accepted",
-        "account": "lx",
-        "request_id": "stock-refresh:abc",
-        **overrides,
-    }
-
-
 def _error_envelope(
     *,
     error_code: str = "PM_SERVICE_UNAVAILABLE",
@@ -197,14 +192,10 @@ def test_client_uses_v1_path_and_requires_version_header() -> None:
         seen.update(url=request.full_url, method=request.method, timeout=timeout)
         return _Response({"success": True, "accounts": ["lx"]})
 
-    result = PortfolioManagementClient(urlopen_fn=open_ok).read_view(
-        "accounts",
-        query={"include_default": "false"},
-        timeout=10,
-    )
+    result = PortfolioManagementClient(urlopen_fn=open_ok).read_cash_flows(account="lx", timeout=10)
     assert result["accounts"] == ["lx"]
     assert seen == {
-        "url": "http://127.0.0.1:8765/api/v1/accounts?include_default=false",
+        "url": "http://127.0.0.1:8765/api/v1/cash-flows?account=lx",
         "method": "GET",
         "timeout": 10.0,
     }
@@ -215,28 +206,7 @@ def test_client_uses_v1_path_and_requires_version_header() -> None:
                 {"success": True},
                 version="",
             )
-        ).read_view("accounts", timeout=10)
-
-
-def test_generic_distribution_view_remains_available() -> None:
-    seen = {}
-
-    def open_ok(request, *, timeout):
-        seen.update(url=request.full_url, method=request.method, timeout=timeout)
-        return _Response({"success": True, "accounts": ["lx"], "by_asset": []})
-
-    result = PortfolioManagementClient(urlopen_fn=open_ok).read_view(
-        "distribution",
-        query={"account": "lx", "by_asset": "true"},
-        timeout=12,
-    )
-
-    assert seen == {
-        "url": "http://127.0.0.1:8765/api/v1/distribution?account=lx&by_asset=true",
-        "method": "GET",
-        "timeout": 12.0,
-    }
-    assert result == {"success": True, "accounts": ["lx"], "by_asset": []}
+        ).read_cash_flows(account="lx", timeout=10)
 
 
 def test_client_maps_http_error_without_retry() -> None:
@@ -254,7 +224,7 @@ def test_client_maps_http_error_without_retry() -> None:
         )
 
     with pytest.raises(PortfolioManagementHTTPError) as raised:
-        PortfolioManagementClient(urlopen_fn=fail).read_view("holdings", timeout=10)
+        PortfolioManagementClient(urlopen_fn=fail).read_cash_flows(account="lx", timeout=10)
     assert raised.value.status == 503
     assert raised.value.error_code == "PM_SERVICE_UNAVAILABLE"
     assert calls == 1
@@ -288,11 +258,7 @@ def test_versioned_http_error_requires_version_and_public_schema(
         )
 
     with pytest.raises(PortfolioManagementProtocolError, match=error):
-        PortfolioManagementClient(urlopen_fn=fail).request_holdings_refresh(
-            account="lx",
-            request_id="stock-refresh:abc",
-            timeout=2,
-        )
+        PortfolioManagementClient(urlopen_fn=fail).read_cash_flows(account="lx", timeout=2)
 
 
 def test_versioned_success_status_rejects_public_error_envelope() -> None:
@@ -301,7 +267,7 @@ def test_versioned_success_status_rejects_public_error_envelope() -> None:
     )
 
     with pytest.raises(PortfolioManagementProtocolError, match="success=true"):
-        client.read_view("holdings", timeout=2)
+        client.read_cash_flows(account="lx", timeout=2)
 
 
 @pytest.mark.parametrize(
@@ -312,103 +278,22 @@ def test_versioned_success_status_rejects_public_error_envelope() -> None:
     ids=["missing", "null", "false", "true-string", "false-string",
          "zero", "one", "list", "object"],
 )
-@pytest.mark.parametrize(
-    "endpoint",
-    ["accounts", "overview", "holdings", "cash", "nav", "distribution",
-     "full_report", "capital_facts", "valuation", "refresh"],
-)
+@pytest.mark.parametrize("endpoint", ["cash_flows", "valuation"])
 def test_versioned_success_requires_boolean_true(endpoint, success_fields) -> None:
-    receipt = (
-        _valuation_receipt() if endpoint == "valuation"
-        else _accepted_receipt() if endpoint == "refresh"
-        else {"accounts": ["sample"], "count": 1}
-    )
+    receipt = _valuation_receipt() if endpoint == "valuation" else {"records": []}
     receipt.pop("success", None)
     receipt.update(success_fields)
     calls = []
-
     def respond(request, *, timeout):
         calls.append(request)
-        return _Response(receipt, status=202 if endpoint == "refresh" else 200)
-
+        return _Response(receipt)
     client = PortfolioManagementClient(urlopen_fn=respond)
     with pytest.raises(PortfolioManagementProtocolError, match="success=true"):
-        if endpoint == "capital_facts":
-            client.read_capital_facts(account="sample", period="monthly", as_of_month="2026-10")
-        elif endpoint == "valuation":
+        if endpoint == "valuation":
             client.read_valuation_evidence(accounts=["lx"], supplemental_codes=[], price_timeout=10)
-        elif endpoint == "refresh":
-            client.request_holdings_refresh(account="lx", request_id="stock-refresh:abc", timeout=2)
         else:
-            client.read_view(endpoint, timeout=2)
+            client.read_cash_flows(account="lx", timeout=2)
     assert len(calls) == 1
-
-
-def test_health_does_not_require_v1_success_or_version_header() -> None:
-    client = PortfolioManagementClient(
-        urlopen_fn=lambda *_args, **_kwargs: _Response({"status": "ok"}, version="")
-    )
-
-    assert client.read_view("health", timeout=2) == {"status": "ok"}
-
-
-def test_refresh_request_is_accepted_only_and_not_retried() -> None:
-    seen = {}
-
-    def open_ok(request, *, timeout):
-        seen["url"] = request.full_url
-        seen["body"] = json.loads(request.data)
-        return _Response(_accepted_receipt(), status=202)
-
-    result = PortfolioManagementClient(urlopen_fn=open_ok).request_holdings_refresh(
-        account="lx",
-        request_id="stock-refresh:abc",
-        timeout=2,
-    )
-    assert result["account"] == "lx"
-    assert result["status"] == "accepted"
-    assert seen["url"].endswith("/api/v1/futu/holdings/durable-refresh-requests")
-    assert seen["body"] == {
-        "account": "lx",
-        "request_id": "stock-refresh:abc",
-    }
-
-
-@pytest.mark.parametrize(
-    ("mutator", "error"),
-    [
-        (lambda item: item.pop("request_id"), "missing required fields"),
-        (lambda item: item.update(account="sy"), "account mismatch"),
-        (lambda item: item.update(status="written"), "not accepted"),
-        (lambda item: item.update(request_id="other"), "request id mismatch"),
-    ],
-)
-def test_refresh_request_rejects_misbound_acceptance(mutator, error) -> None:
-    receipt = _accepted_receipt()
-    mutator(receipt)
-    client = PortfolioManagementClient(
-        urlopen_fn=lambda *_args, **_kwargs: _Response(receipt, status=202)
-    )
-
-    with pytest.raises(PortfolioManagementProtocolError, match=error):
-        client.request_holdings_refresh(
-            account="lx",
-            request_id="stock-refresh:abc",
-            timeout=2,
-        )
-
-
-def test_refresh_request_rejects_200_success_status() -> None:
-    client = PortfolioManagementClient(
-        urlopen_fn=lambda *_args, **_kwargs: _Response(_accepted_receipt(), status=200)
-    )
-
-    with pytest.raises(PortfolioManagementProtocolError, match="expected 202"):
-        client.request_holdings_refresh(
-            account="lx",
-            request_id="stock-refresh:abc",
-            timeout=2,
-        )
 
 
 @pytest.mark.parametrize(
@@ -462,3 +347,218 @@ def test_cash_flows_read_uses_only_account_scoped_get():
     assert calls[0][0] == "GET"
     assert calls[0][1].endswith("/api/v1/cash-flows?account=lx")
     assert calls[0][2] is None
+
+
+@pytest.mark.parametrize("scope", [None, "all", "futu", "", 1, False])
+def test_invalid_scope_is_rejected_before_http(scope):
+    calls = []
+    client = PortfolioManagementClient(urlopen_fn=lambda *a, **k: calls.append((a, k)))
+    with pytest.raises(PortfolioManagementConfigError):
+        client.read_valuation_evidence(accounts=["lx"], supplemental_codes=[], price_timeout=10, holdings_scope=scope)
+    assert calls == []
+
+
+def test_default_scope_is_explicit_non_futu():
+    calls = []
+    def respond(request, **kwargs):
+        calls.append(json.loads(request.data))
+        return _Response(_non_futu_receipt())
+    client = PortfolioManagementClient(urlopen_fn=respond)
+    assert client.read_valuation_evidence(accounts=["lx"], supplemental_codes=[], price_timeout=10)["scope"]["holdings_scope"] == "non_futu"
+    assert calls[0]["holdings_scope"] == "non_futu"
+    for name in ("read_view", "read_capital_facts", "request_holdings_refresh"):
+        assert not hasattr(client, name)
+
+
+def _read_retained(client, endpoint):
+    if endpoint == "cash_flows":
+        return client.read_cash_flows(account="lx", timeout=2)
+    return client.read_valuation_evidence(accounts=["lx"], supplemental_codes=[], price_timeout=10)
+
+
+@pytest.mark.parametrize("endpoint", ["cash_flows", "valuation"])
+@pytest.mark.parametrize("failure", [TimeoutError("timeout"), urllib.error.URLError("offline")])
+def test_retained_reads_map_transport_failure_without_retry(endpoint, failure):
+    from src.infrastructure.portfolio_management_client import PortfolioManagementTransportError
+    calls = []
+    def fail(*args, **kwargs):
+        calls.append(1)
+        raise failure
+    with pytest.raises(PortfolioManagementTransportError):
+        _read_retained(PortfolioManagementClient(urlopen_fn=fail), endpoint)
+    assert calls == [1]
+
+
+@pytest.mark.parametrize("endpoint", ["cash_flows", "valuation"])
+@pytest.mark.parametrize("body", [b"invalid-json", b"[]", b"null", b"\xff"])
+def test_retained_reads_reject_invalid_json_object(endpoint, body):
+    response = _Response({})
+    response._body = body
+    with pytest.raises(PortfolioManagementProtocolError):
+        _read_retained(PortfolioManagementClient(urlopen_fn=lambda *a, **k: response), endpoint)
+
+
+@pytest.mark.parametrize("endpoint,limit", [("cash_flows", 8), ("valuation", 16)])
+def test_retained_reads_bound_response_size(endpoint, limit):
+    response = _Response({})
+    response._body = b" " * (limit * 1024 * 1024 + 1)
+    with pytest.raises(PortfolioManagementProtocolError, match="exceeds"):
+        _read_retained(PortfolioManagementClient(urlopen_fn=lambda *a, **k: response), endpoint)
+
+
+@pytest.mark.parametrize("endpoint", ["cash_flows", "valuation"])
+@pytest.mark.parametrize("status", [422, 503])
+def test_retained_reads_accept_public_error_and_never_retry(endpoint, status):
+    calls = []
+    def fail(request, **kwargs):
+        calls.append(1)
+        raise urllib.error.HTTPError(request.full_url, status, "synthetic error",
+            {"X-PM-API-Version": API_VERSION}, io.BytesIO(json.dumps(_error_envelope()).encode()))
+    with pytest.raises(PortfolioManagementHTTPError) as exc:
+        _read_retained(PortfolioManagementClient(urlopen_fn=fail), endpoint)
+    assert exc.value.status == status
+    assert calls == [1]
+
+
+@pytest.mark.parametrize("endpoint", ["cash_flows", "valuation"])
+@pytest.mark.parametrize("version,status", [("", 200), ("portfolio.api.v2", 200), (API_VERSION, 202)])
+def test_both_retained_reads_enforce_v1_and_200(endpoint, version, status):
+    receipt = _valuation_receipt() if endpoint == "valuation" else {"success": True, "records": []}
+    with pytest.raises(PortfolioManagementProtocolError):
+        _read_retained(PortfolioManagementClient(urlopen_fn=lambda *a, **k: _Response(receipt, version=version, status=status)), endpoint)
+
+
+@pytest.mark.parametrize("mutation", [
+    lambda r: r["scope"].update(holdings_scope="all"),
+    lambda r: r["scope"].pop("broker_inventory"),
+    lambda r: r["scope"]["holding_counts"]["lx"].update(included=True),
+    lambda r: r["scope"]["broker_inventory"]["lx"].update(source_rows=999),
+    lambda r: r["freshness"].update(trust_status="invented"),
+])
+def test_core_validator_always_requires_non_futu_inventory_and_quality(mutation):
+    from src.application.portfolio_management_contract import _validate_valuation_evidence_response
+    receipt = _non_futu_receipt()
+    mutation(receipt)
+    with pytest.raises(PortfolioManagementProtocolError):
+        _validate_valuation_evidence_response(receipt, requested_accounts=["lx"])
+
+
+def _append_case_variant_duplicate(receipt: dict, account_variant: str = "LX") -> None:
+    receipt["holdings"].append({**receipt["holdings"][0], "account": account_variant})
+
+
+def _append_case_variant_unregistered(receipt: dict, account_variant: str = "LX") -> None:
+    receipt["holdings"].append({
+        **receipt["holdings"][0],
+        "account": account_variant,
+        "broker": "Futu",
+        "code": "US.NVDA",
+        "record_id": "unregistered-extra",
+    })
+
+
+def _two_source_rows_with_case_variant_duplicate_r2(receipt: dict) -> None:
+    read_at = receipt["scope"]["broker_inventory"]["lx"]["read_at_utc"]
+    receipt["scope"]["broker_inventory"]["lx"]["source_rows"] = 3
+    receipt["scope"]["broker_inventory"]["lx"]["brokers"][1]["row_count"] = 2
+    counts = {
+        "source_rows": 3, "included": 2, "zero_quantity": 0,
+        "excluded_futu": 1, "excluded_unknown_broker": 0, "unsupported": 0,
+    }
+    receipt["scope"]["holding_counts"]["lx"] = counts
+    receipt["account_status"][0]["holding_counts"] = counts
+    receipt["account_status"][0]["source_rows"].append({
+        "record_id": "r3", "broker": "银行", "classification": "non_futu", "source_read_at_utc": read_at,
+    })
+    receipt["holdings"].append({**receipt["holdings"][0], "account": "LX"})
+
+
+def _two_source_rows_with_case_variant_unregistered(receipt: dict) -> None:
+    _two_source_rows_with_case_variant_duplicate_r2(receipt)
+    receipt["holdings"][1]["record_id"] = "unregistered-r999"
+
+
+@pytest.mark.parametrize("call_kwargs", [{}, {"holdings_scope": "non_futu"}], ids=["default_scope", "explicit_non_futu"])
+@pytest.mark.parametrize("mutator,error", [
+    (lambda r: _append_case_variant_duplicate(r, "LX"), "included holdings count mismatch"),
+    (lambda r: _append_case_variant_duplicate(r, " LX "), "included holdings count mismatch"),
+    (lambda r: _append_case_variant_unregistered(r, "LX"), "included holdings count mismatch"),
+    (_two_source_rows_with_case_variant_duplicate_r2, "record provenance mismatch"),
+    (_two_source_rows_with_case_variant_unregistered, "record provenance mismatch"),
+    (lambda r: r["holdings"][0].update(account="LX", broker="Futu"), "holding source mismatch"),
+    (lambda r: r["holdings"][0].update(account="LX", record_id="unregistered"), "record provenance mismatch"),
+], ids=[
+    "dup_r2_upper",
+    "dup_r2_spaced_upper",
+    "extra_unregistered_upper",
+    "dup_r2_matching_count_upper",
+    "unregistered_matching_count_upper",
+    "single_upper_futu_broker",
+    "single_upper_unregistered_id",
+])
+def test_non_futu_inventory_rejects_case_variant_extra_or_duplicate_holdings(call_kwargs, mutator, error) -> None:
+    receipt = _non_futu_receipt()
+    mutator(receipt)
+    client = PortfolioManagementClient(urlopen_fn=lambda *_args, **_kwargs: _Response(receipt))
+    with pytest.raises(PortfolioManagementProtocolError, match=error):
+        client.read_valuation_evidence(accounts=["lx"], supplemental_codes=[], price_timeout=10, **call_kwargs)
+
+
+@pytest.mark.parametrize("call_kwargs", [{}, {"holdings_scope": "non_futu"}], ids=["default_scope", "explicit_non_futu"])
+@pytest.mark.parametrize("holding_account,status_account", [
+    ("lx", "lx"),
+    ("LX", "lx"),
+    (" lx ", "LX"),
+], ids=["canonical", "upper_holding", "spaced_holding_and_upper_status"])
+def test_non_futu_inventory_accepts_consistent_valid_holdings(call_kwargs, holding_account, status_account) -> None:
+    receipt = _non_futu_receipt()
+    receipt["holdings"][0]["account"] = holding_account
+    receipt["account_status"][0]["account"] = status_account
+    client = PortfolioManagementClient(urlopen_fn=lambda *_args, **_kwargs: _Response(receipt))
+    result = client.read_valuation_evidence(accounts=["lx"], supplemental_codes=[], price_timeout=10, **call_kwargs)
+    assert len(result["holdings"]) == 1
+    assert result["holdings"][0]["record_id"] == "r2"
+
+
+@pytest.mark.parametrize(
+    "source_mutation",
+    [
+        lambda inv: inv.update(source="feishu"),
+        lambda inv: inv.update(source=""),
+        lambda inv: inv.update(source=None),
+        lambda inv: inv.update(source="SQLITE"),
+        lambda inv: inv.update(source=" sqlite "),
+        lambda inv: inv.update(source="unknown"),
+        lambda inv: inv.update(source=123),
+        lambda inv: inv.update(source=True),
+        lambda inv: inv.pop("source"),
+    ],
+    ids=[
+        "feishu",
+        "empty",
+        "none",
+        "upper_sqlite",
+        "spaced_sqlite",
+        "unknown",
+        "int",
+        "bool",
+        "missing_key",
+    ],
+)
+def test_non_futu_inventory_rejects_non_sqlite_source(source_mutation) -> None:
+    receipt = _non_futu_receipt()
+    source_mutation(receipt["scope"]["broker_inventory"]["lx"])
+    client = PortfolioManagementClient(urlopen_fn=lambda *_args, **_kwargs: _Response(receipt))
+    with pytest.raises(PortfolioManagementProtocolError, match="PM non_futu source inventory is invalid"):
+        client.read_valuation_evidence(accounts=["lx"], supplemental_codes=[], price_timeout=10,
+                                       holdings_scope="non_futu")
+
+
+def test_non_futu_inventory_accepts_sqlite_source() -> None:
+    receipt = _non_futu_receipt()
+    assert receipt["scope"]["broker_inventory"]["lx"]["source"] == "sqlite"
+    client = PortfolioManagementClient(urlopen_fn=lambda *_args, **_kwargs: _Response(receipt))
+    result = client.read_valuation_evidence(accounts=["lx"], supplemental_codes=[], price_timeout=10,
+                                            holdings_scope="non_futu")
+    assert result["scope"]["broker_inventory"]["lx"]["source"] == "sqlite"
+    assert result["scope"]["holding_counts"]["lx"]["included"] == 1

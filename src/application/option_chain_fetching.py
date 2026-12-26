@@ -12,17 +12,6 @@ import time
 if TYPE_CHECKING:
     import pandas as pd
 
-_PANDAS_MOD: Any | None = None
-
-
-def _pd() -> Any:
-    global _PANDAS_MOD
-    if _PANDAS_MOD is None:
-        import pandas as pd
-
-        _PANDAS_MOD = pd
-    return _PANDAS_MOD
-
 from .expiration_normalization import normalize_expiration_ymd
 from src.application.opend_fetch_config import (
     DEFAULT_OPTION_CHAIN_MAX_CALLS,
@@ -31,6 +20,7 @@ from src.application.opend_fetch_config import (
 )
 from src.application.opend_normalize import normalize_opend_option_type
 from src.infrastructure.io_utils import atomic_write_json
+from src.infrastructure.futu_dataframe import futu_dataframe_records
 from src.infrastructure.futu_gateway import FutuGateway, check_fetch_control
 
 
@@ -421,30 +411,40 @@ def _validate_query_chain_rows(rows: list[dict[str, Any]], expiration: str | Non
             raise ValueError("option chain contains an invalid strike")
 
 
+def within_option_chain_window(start: str, end: str) -> bool:
+    # OpenD's maximum is 30 calendar days, including both endpoints.
+    return 0 <= (date.fromisoformat(end) - date.fromisoformat(start)).days < 30
+
+
 def _expiration_windows(expirations: list[str]) -> list[list[str]]:
     windows: list[list[str]] = []
     for expiration in sorted(set(expirations)):
-        # OpenD's maximum is 30 calendar days, including both endpoints.
-        if windows and (date.fromisoformat(expiration) - date.fromisoformat(windows[-1][0])).days < 30:
+        if windows and within_option_chain_window(windows[-1][0], expiration):
             windows[-1].append(expiration)
         else:
             windows.append([expiration])
     return windows
 
 
-def _split_option_chain_window(chain: Any, expirations: list[str]) -> dict[str, pd.DataFrame]:
+def _split_option_chain_window(
+    chain: Any, expirations: list[str],
+) -> dict[str, tuple[pd.DataFrame, list[dict[str, Any]]]]:
     frame = _chain_value_to_frame(chain)
-    if frame is None or not {"strike_time", "code"}.issubset(frame.columns):
+    if not {"strike_time", "code"}.issubset(frame.columns):
         raise ValueError("option chain window lacks expiration identity")
     dates = frame["strike_time"].map(normalize_expiration_ymd)
-    rows = _chain_value_to_records(chain, frame=frame)
+    rows = futu_dataframe_records(frame)
     _validate_query_chain_rows(rows, None)
     if frame["code"].duplicated().any() or not dates.between(expirations[0], expirations[-1]).all():
         raise ValueError("option chain window contains conflicting rows")
-    shards = {expiry: frame[dates == expiry] for expiry in expirations}
-    if any(shard.empty for shard in shards.values()):
+    # Keep the validated records alongside their frame, in provider order.
+    by_expiry: dict[str, list[dict[str, Any]]] = {expiry: [] for expiry in expirations}
+    for expiry, row in zip(dates, rows, strict=True):
+        if expiry in by_expiry:
+            by_expiry[expiry].append(row)
+    if not all(by_expiry.values()):
         raise ValueError("option chain window is missing a requested expiration")
-    return shards
+    return {expiry: (frame[dates == expiry], records) for expiry, records in by_expiry.items()}
 
 
 def fetch_option_chains(
@@ -501,7 +501,7 @@ def fetch_option_chains(
 
     disk_shards: dict[str | None, tuple[Path, list[dict[str, Any]] | None]] = {}
     window_by_expiration: dict[str, list[str]] = {}
-    window_shards: dict[str, pd.DataFrame] = {}
+    window_shards: dict[str, tuple[pd.DataFrame, list[dict[str, Any]]]] = {}
     # Only the native OpenD adapter promises a range response. Other adapters
     # and query-budgeted work retain the established per-expiration contract.
     if isinstance(gateway, FutuGateway) and local_cache is None and len(targets) > 1:
@@ -621,12 +621,13 @@ def fetch_option_chains(
                         lambda: _call_chain(window[0], window_end=window[-1]),
                     )
                     window_shards.update(_split_option_chain_window(combined, window))
+                    del combined
                 except Exception:
                     # Incomplete or unsupported window responses cannot attest
                     # any requested shard. Retry using the original day scopes.
                     check_fetch_control(request.deadline, request.cancelled)
-            chain = window_shards.pop(exp_norm, None) if exp_norm is not None else None
-            if chain is None:
+            shard = window_shards.pop(exp_norm, None) if exp_norm is not None else None
+            if shard is None:
                 chain = _retry_chain(f"get_option_chain({exp_key})", _call_chain)
             check_fetch_control(request.deadline, request.cancelled)
         except Exception as exc:
@@ -668,8 +669,11 @@ def fetch_option_chains(
             continue
 
         try:
-            chain_frame = _chain_value_to_frame(chain)
-            chain_rows = _chain_value_to_records(chain, frame=chain_frame)
+            if shard is None:
+                chain_frame = _chain_value_to_frame(chain)
+                chain_rows = futu_dataframe_records(chain_frame)
+            else:
+                chain_frame, chain_rows = shard
             if local_cache is not None:
                 _validate_query_chain_rows(chain_rows, exp_norm)
         except (TypeError, ValueError) as exc:
@@ -839,8 +843,8 @@ def _fetch_one_chain(
         return _call_gateway(kwargs)
 
 
-def _chain_value_to_frame(value: Any) -> pd.DataFrame | None:
-    pd = _pd()
+def _chain_value_to_frame(value: Any) -> pd.DataFrame:
+    import pandas as pd
     if value is None:
         raise TypeError("option chain response is None")
     if isinstance(value, pd.DataFrame):
@@ -860,24 +864,12 @@ def _chain_value_to_frame(value: Any) -> pd.DataFrame | None:
     )
 
 
-def _chain_value_to_records(value: Any, *, frame: pd.DataFrame | None = None) -> list[dict[str, Any]]:
-    if frame is not None:
-        return [dict(row) for row in frame.to_dict(orient="records")]
-    if isinstance(value, list):
-        if any(not isinstance(row, dict) for row in value):
-            raise TypeError("option chain list contains non-object rows")
-        return [dict(row) for row in value]
-    try:
-        return [dict(row) for row in value.to_dict(orient="records")]
-    except Exception as exc:
-        raise ValueError("option chain response conversion failed") from exc
-
-
 def _records_to_frame(rows: list[dict[str, Any]]) -> pd.DataFrame | None:
     try:
         if not rows:
             return None
-        pd = _pd()
+        import pandas as pd
+
         frame = pd.DataFrame([dict(row) for row in rows if isinstance(row, dict)])
         return frame if not frame.empty else None
     except Exception:
@@ -891,7 +883,9 @@ def _concat_frames(frames: list[pd.DataFrame]) -> pd.DataFrame | None:
     try:
         if len(usable) == 1:
             return usable[0]
-        return _pd().concat(usable, ignore_index=True)
+        import pandas as pd
+
+        return pd.concat(usable, ignore_index=True)
     except Exception:
         return None
 

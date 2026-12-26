@@ -587,11 +587,8 @@ def test_release_changelog_preserves_prior_notes_and_history():
 def release_observer(tmp_path):
     tree = tmp_path / "tree"
     (tree / "scripts").mkdir(parents=True)
-    (tree / "scripts/runtime_bundle.lock.json").write_text(json.dumps({"release_platforms": ["macos-arm64"]}))
     task = {"pr_number": 9, "head": A, "target": B, "version": "1.2.4", "worktree": str(tree), "sources": []}
-    stem = "options-monitor-v1.2.4-macos-arm64.tar.gz"
-    names = {"options-monitor-v1.2.4.tar.gz", "om-agent-spec.json", "VERSION", "om-plugins.json", "om-plugins.md",
-             *(stem + suffix for suffix in ("", ".sha256", ".manifest.json", ".qualification.json")),
+    names = {"options-monitor-v1.2.4.tar.gz", "om-schema.json", "VERSION", "om-plugins.json", "om-plugins.md",
              *(f"plugin{index}.whl" for index in range(7))}
     state = {"pr": {"number": 9, "state": "MERGED", "headRefOid": A, "baseRefName": "main", "mergeCommit": {"oid": C},
                      "mergedAt": "2026-11-09", "mergeable": "MERGEABLE", "statusCheckRollup": passing_checks()},

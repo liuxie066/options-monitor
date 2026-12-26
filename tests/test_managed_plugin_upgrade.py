@@ -919,15 +919,27 @@ def test_new_controller_cli_migrates_unmodified_four_package_release(
     ctx = managed_transition
     ctx.install("pm")
     shutil.rmtree(plugin_store(ctx.previous) / "market-opend")
-    # This shared helper did not exist in 86f0582's source or bundle inventory.
-    new_control_module = "src/infrastructure/fetch_control.py"
-    (ctx.previous / new_control_module).unlink()
-    # Restore the actual baseline files, not a fake provider-era registry minus keys.
-    for path in (ctx.previous / "src").rglob("*.py"):
+    # Restore the actual 86f0582 baseline files; unlink modules added after 86f0582
+    # so source and bundle inventories accurately represent the unmodified four-package release.
+    restored_modules: set[str] = set()
+    post_baseline_modules: set[str] = set()
+    for path in list((ctx.previous / "src").rglob("*.py")):
         relative = path.relative_to(ctx.previous).as_posix()
         old = subprocess.run(["git", "show", "86f0582:" + relative], cwd=ROOT, capture_output=True)
-        assert old.returncode == 0, relative
-        path.write_bytes(old.stdout)
+        if old.returncode == 0:
+            path.write_bytes(old.stdout)
+            restored_modules.add(relative)
+        else:
+            exists_in_base = subprocess.run(
+                ["git", "cat-file", "-e", "86f0582:" + relative],
+                cwd=ROOT,
+                capture_output=True,
+            )
+            assert exists_in_base.returncode != 0, relative
+            path.unlink()
+            post_baseline_modules.add(relative)
+    assert "src/application/agent_tool_contracts.py" in restored_modules
+    assert "src/infrastructure/fetch_control.py" in post_baseline_modules
     for key in upgrade.PROVIDER_PLUGINS:
         shutil.rmtree(ctx.previous / "plugins" / key, ignore_errors=True)
     ctx.config.write_text(json.dumps({"accounts": list(brokers), "account_settings": {
@@ -937,7 +949,8 @@ def test_new_controller_cli_migrates_unmodified_four_package_release(
     if ctx.bundled:
         path = ctx.previous / runtime_bundle.MANIFEST
         manifest = json.loads(path.read_text())
-        manifest["files"].pop(new_control_module)
+        for added_module in post_baseline_modules:
+            manifest["files"].pop(added_module, None)
         manifest["files"] = {name: runtime_bundle.sha256(ctx.previous / name) for name in manifest["files"]}
         path.write_text(json.dumps(manifest))
     assert not upgrade._provider_catalog_supported(ctx.previous)

@@ -13,6 +13,7 @@ __all__ = [
     "decide_wheel_branch",
     "end_wheel_lifecycle",
     "load_wheel_candidate_snapshot",
+    "load_wheel_scan_recommendation_evidence",
     "reject_wheel_linkage",
     "reject_wheel_call_linkage",
     "resolve_wheel_config",
@@ -44,6 +45,7 @@ _LAZY_EXPORT_MODULES = {
     ),
     "src.application.wheel.candidate_snapshot": (
         "load_wheel_candidate_snapshot",
+        "load_wheel_scan_recommendation_evidence",
         "seal_wheel_candidate_snapshot",
         "validate_wheel_candidate_snapshot",
     ),
@@ -74,4 +76,4 @@ def __getattr__(name: str):
 
 
 def __dir__() -> list[str]:
-    return sorted(set(globals()).union(_LAZY_EXPORTS))
+    return sorted(set(globals()).union(__all__))

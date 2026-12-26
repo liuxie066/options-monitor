@@ -357,3 +357,83 @@ def test_allocation_cancellation_stops_profiler_and_does_not_publish_receipt(mon
 
     assert profiler_calls == ["start", "stop"]
     assert not output.exists()
+
+
+@pytest.mark.parametrize("side", ["provider", "final"])
+def test_csv_projection_rejects_unmatched_last_row(side):
+    from src.application.required_data_blobs import RequiredDataBlobError, _projection_overrides
+
+    columns = ["symbol", "option_type", "expiration", "contract_symbol", "strike", "multiplier"]
+    header = (",".join(columns) + "\n").encode()
+    row = b"NVDA,put,2026-12-18,contract,100,100\n"
+    with pytest.raises(RequiredDataBlobError, match="row count mismatch"):
+        _projection_overrides(
+            provider_csv_bytes=header + row * (2 if side == "provider" else 1),
+            final_csv_bytes=header + row * (2 if side == "final" else 1),
+            columns=columns,
+        )
+
+
+def test_blob_streams_legacy_json_and_csv_without_changing_bytes():
+    from src.application.required_data_blobs import _materialize_raw_json_unchecked, _csv_rows
+
+    provider = {"rows": [{"name": '中文,"quoted"\nline', "value": i / 10} for i in range(1025)]}
+    expected = (json.dumps(provider, ensure_ascii=False, indent=2) + "\n").encode()
+    assert _materialize_raw_json_unchecked({"provider_payload": provider}) == expected
+    csv = '\ufeffcode,detail\r\n1,"中文,\r\nline"\r\n'.encode()
+    assert list(_csv_rows(csv, columns=["code", "detail"])) == [{"code": "1", "detail": "中文,\r\nline"}]
+
+
+@pytest.mark.parametrize("row", [b"one", b"one,two,three"])
+def test_streamed_csv_rejects_malformed_trailing_row(row):
+    from src.application.required_data_blobs import RequiredDataBlobError, _csv_rows
+
+    with pytest.raises(RequiredDataBlobError, match="row shape mismatch"):
+        list(_csv_rows(b"a,b\n1,2\n" + row, columns=["a", "b"]))
+
+
+@pytest.mark.parametrize("count", [0, 1, 255, 256, 257, 513])
+def test_chunked_blob_matches_original_json_and_gzip(count):
+    import gzip
+    import io
+    from src.application import required_data_blobs as blobs
+
+    payload = {
+        "symbol": "示例",
+        "provider_payload": {
+            "meta": {"rows": ["nested"], "label": '中文,"quoted"\nline'},
+            "rows": [{"value": i / 10, "code": str(i), "flags": [None, True]} for i in range(count)],
+            "extra": 42,
+        },
+        "projection": {"columns": ["code", "value"]},
+    }
+    canonical = (json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n").encode()
+    expected = io.BytesIO()
+    with gzip.GzipFile(filename="", mode="wb", compresslevel=9, fileobj=expected, mtime=0) as handle:
+        handle.write(canonical)
+    compressed, digest, size = blobs._compress_scan_blob(payload)
+    assert compressed == expected.getvalue()
+    assert digest == hashlib.sha256(canonical).hexdigest()
+    assert size == len(canonical)
+    assert blobs._canonical_matches(payload, canonical)
+    assert not blobs._canonical_matches(payload, canonical[:-1])
+    assert not blobs._canonical_matches(payload, canonical + b" ")
+    assert not blobs._canonical_matches(payload, canonical.replace(b"42", b"43"))
+
+
+def test_multiplier_batch_rejects_second_mismatched_contract():
+    from src.application import required_data_blobs as blobs
+
+    columns = ["symbol", "option_type", "expiration", "contract_symbol", "strike", "multiplier"]
+    rows = [dict(zip(columns, ["NVDA", "put", "2026-12-18", code, strike, None]))
+            for code, strike in (("A", 100), ("B", 105), ("C", 110))]
+    initial = blobs._render_provider_csv(rows=rows, columns=columns)
+    overrides = [
+        {"row_index": index, "row_identity": blobs._row_identity(rows[index]), "multiplier": value}
+        for index, value in ((0, 100), (2, 50))
+    ]
+    result = blobs._apply_multiplier_overrides(initial, rows, columns, overrides)
+    assert [row["multiplier"] for row in blobs._csv_rows(result, columns=columns)] == ["100.0", "", "50.0"]
+    overrides[-1]["row_identity"]["contract_symbol"] = "B"
+    with pytest.raises(blobs.RequiredDataBlobError, match="identity mismatch"):
+        blobs._apply_multiplier_overrides(initial, rows, columns, overrides)

@@ -1166,20 +1166,17 @@ def test_provider_definite_failure_stays_pending_for_exact_delivery_only_retry(m
     assert reference["source_run_id"] == "send-fail"
     assert reference["account"] == "lx"
     assert reference["source_digest"] == retry_before["source_digest"]
-    # Exercise the real audit reader and Bot projection, including the wide raw event.
+    # Exercise the real audit reader, including the wide raw event.
     from src.application.tool_execution import execute_tool
-    from src.application.bot.tools import compact_observation
     audit = tmp_path / "output_shared/state/audit_events.jsonl"
     audit.parent.mkdir(parents=True, exist_ok=True)
     audit.write_text(json.dumps(event) + "\n")
     payload = {"runtime_root": str(tmp_path), "event_kind": "notification_delivery_completed", "limit": 1}
-    observation = compact_observation("notification_perception_read", execute_tool("notification_perception_read", payload), payload)
+    observation = execute_tool("notification_perception_read", payload)
     assert observation["ok"] is True
     assert observation["data"]["coverage"]["status"] == "complete"
     assert observation["data"]["freshness"]["status"] == "historical"
-    assert observation["data"]["event_summaries"][0]["report_refs"] == [
-        {key: value for key, value in reference.items() if key != "revision"}
-    ]
+    assert observation["data"]["events"][0]["report_refs"] == [reference]
 
 
 @pytest.mark.parametrize("retry_status", ("pending", "ambiguous"))

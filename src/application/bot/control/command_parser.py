@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import json
 import re
 import shlex
 from datetime import date
@@ -11,7 +10,11 @@ from src.application.agent_tool_contracts import AgentToolError
 from src.application.bot.control.capability_catalog import commands_by_intent, operation_target_intents
 from src.application.bot.control.contracts import ControlCommand
 from src.application.bot.control.position_query import parse_position_query_text, position_query_intent_arguments
-from domain.domain.wheel_call_allocation import parse_wheel_call_allocations
+from src.application.performance.query_contracts import EVALUATION_STRATEGIES
+from src.application.trades.attribution import (
+    parse_attribution_batch_json,
+    validate_attribution_batch as validate_attribution_batch,
+)
 
 
 _MONTH_RE = re.compile(r"^(20\d{2})[-/.](0[1-9]|1[0-2])$")
@@ -21,8 +24,34 @@ _MONTH_CN_RE = re.compile(r"^(1[0-2]|0?[1-9])月$")
 _OPERATION_ID_RE = re.compile(r"^in_[A-Za-z0-9_.:-]+$")
 _VERSION_RE = re.compile(r"^v?(\d+\.\d+\.\d+(?:[-+][A-Za-z0-9_.-]+)?)$")
 _DEFAULT_COMMAND_ACCOUNTS = ("lx", "sy")
-_ATTRIBUTION_BATCH_MAX_BYTES = 16_384
 _COMMANDS = commands_by_intent()
+_KNOWN_SLASH_COMMANDS = frozenset(
+    cmd.lower()
+    for intent in (
+        "help",
+        "runtime_status",
+        "healthcheck",
+        "config_validate",
+        "position_query",
+        "assigned_stock_position_query",
+        "option_performance_report",
+        "runtime_runs",
+        "runtime_logs",
+        "symbol_list",
+        "symbol_add",
+        "pending_operations",
+        "attribution_preview",
+        "manual_trade_open",
+        "manual_trade_close",
+        "manual_expiry",
+        "manual_trade_update",
+        "manual_trade_confirm",
+        "manual_trade_cancel",
+        "upgrade_now",
+        "monitor_run_now",
+    )
+    for cmd in _COMMANDS.get(intent, ())
+)
 _CONFIRM_TARGETS = operation_target_intents("confirm")
 _CANCEL_TARGETS = operation_target_intents("cancel")
 
@@ -64,7 +93,21 @@ def parse_bot_control_command(
     raw = str(text or "").strip()
     if not raw.startswith("/"):
         return None
-    parts = _split_command(raw)
+    head = raw.split(maxsplit=1)[0].lower()
+    if is_model_command(head):
+        return parse_model_command(head, [])
+    if head not in _KNOWN_SLASH_COMMANDS:
+        try:
+            parts = _split_command(raw)
+        except AgentToolError:
+            raise AgentToolError(
+                code="NEEDS_CLARIFICATION",
+                message=f"未知 command：{head}",
+                hint="使用 /help 查看支持的 command。",
+                details={"command": head, "unknown_command": True},
+            )
+    else:
+        parts = _split_command(raw)
     command = parts[0].lower()
     args = parts[1:]
     today = now_fn() if now_fn is not None else date.today()
@@ -97,15 +140,12 @@ def parse_bot_control_command(
     if command in _COMMANDS["pending_operations"]:
         _reject_extra(command, args)
         return _intent("pending_operations")
-    if command in _COMMANDS["model_list"] or command in _COMMANDS["model_use"]:
-        return _parse_model_command(command, args)
+    if is_model_command(command):
+        return parse_model_command(command, args)
     if command in _COMMANDS["attribution_preview"]:
         if len(args) == 3 and args[0] in account_set and args[1] == "batch":
             try:
-                if len(args[2].encode("utf-8")) > _ATTRIBUTION_BATCH_MAX_BYTES:
-                    raise ValueError("批量 JSON 超过 16 KiB，请缩小请求；不会截断或分次提交")
-                batch = json.loads(args[2], object_pairs_hook=_unique_json_object)
-                validate_attribution_batch(batch)
+                batch = parse_attribution_batch_json(args[2])
             except (ValueError, TypeError, RecursionError) as exc:
                 raise AgentToolError(code="INPUT_ERROR", message=f"批量归属输入无效：{exc}") from exc
             return _intent("attribution_preview", {"account": args[0], **batch})
@@ -152,50 +192,11 @@ def parse_bot_control_command(
         code="NEEDS_CLARIFICATION",
         message=f"未知 command：{command}",
         hint="使用 /help 查看支持的 command。",
-        details={"command": command},
+        details={"command": command, "unknown_command": True},
     )
 
 
 parse_agent_command = parse_bot_control_command
-
-
-def _unique_json_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
-    result = dict(pairs)
-    if len(result) != len(pairs):
-        raise ValueError("JSON 字段重复")
-    return result
-
-
-def validate_attribution_batch(batch: object) -> None:
-    """Validate the same untrusted shape from command text and Bot Control requests."""
-    def identity(value: object) -> bool:
-        return isinstance(value, str) and bool(value) and value.strip() == value
-
-    if not isinstance(batch, dict) or set(batch) != {"conflict_event_ids", "members"}:
-        raise ValueError("只允许 conflict_event_ids 和 members")
-    if len(json.dumps(batch, ensure_ascii=False, separators=(",", ":")).encode("utf-8")) > _ATTRIBUTION_BATCH_MAX_BYTES:
-        raise ValueError("批量 JSON 超过 16 KiB，请缩小请求；不会截断或分次提交")
-    conflicts, members = batch["conflict_event_ids"], batch["members"]
-    if (not isinstance(conflicts, list) or not conflicts or not all(map(identity, conflicts))
-            or len(set(conflicts)) != len(conflicts) or not isinstance(members, list) or not members):
-        raise ValueError("冲突与成员必须非空，冲突 ID 不得重复")
-    executions = set()
-    for member in members:
-        if (not isinstance(member, dict) or set(member) - {"execution_key", "action", "target_id", "wheel_call_allocations"}
-                or not identity(member.get("execution_key")) or member["execution_key"] in executions):
-            raise ValueError("成员身份无效或重复")
-        executions.add(member["execution_key"])
-        action = member.get("action")
-        targets = set(member) & {"target_id", "wheel_call_allocations"}
-        if action == "ordinary" and not targets:
-            continue
-        if action != "wheel" or len(targets) != 1:
-            raise ValueError("ordinary 不带目标；wheel 必须提供唯一目标")
-        if "target_id" in targets:
-            if not identity(member["target_id"]) or "," in member["target_id"]:
-                raise ValueError("target_id 必须是单个非空身份")
-        else:
-            parse_wheel_call_allocations(member["wheel_call_allocations"])
 
 
 def _intent(name: str, arguments: dict[str, object] | None = None) -> ControlCommand:
@@ -453,7 +454,8 @@ def _parse_income(
     period = "ytd" if evaluation else "mtd"
     detail = {}
     views = {"策略": "strategy", "标的": "symbol", "周期": "cycle", "交易": "trade", "明细": "trade", "待核": "gaps",
-             "行为": "behavior", "担保": "collateral", "资金": "capital"}
+             "行为": "behavior", "担保": "collateral", "资金": "capital", "账户": "account", "account": "account"}
+    strategies = {**{name: name for name in EVALUATION_STRATEGIES}, "未归属": "unattributed", "其他": "other"}
     periods = {"今日": "day", "本周": "week", "本季": "quarter", "近30天": "rolling30",
                "近90天": "rolling90", "近1年": "rolling1y", "成立以来": "inception"}
     selector: dict[str, object] = {}
@@ -473,10 +475,16 @@ def _parse_income(
         elif evaluation and normalized in periods:
             period, selector = periods[normalized], {}
         elif evaluation and normalized in views:
+            if "eval_view" in detail:
+                raise _bad_arg(command, arg, "只能选择一个评价视图。")
             detail["eval_view"] = views[normalized]
-        elif evaluation and normalized in {"csp", "cc", "long_call", "long_put", "csp_lc", "cc_lp"}:
-            detail["eval_strategy"] = normalized
+        elif evaluation and normalized in strategies:
+            if "eval_strategy" in detail:
+                raise _bad_arg(command, arg, "只能选择一个评价策略。")
+            detail["eval_strategy"] = strategies[normalized]
         elif evaluation and normalized.startswith("symbol=") and len(normalized) > 7:
+            if "eval_symbol" in detail:
+                raise _bad_arg(command, arg, "只能指定一个标的。")
             detail["eval_symbol"] = normalized[7:].upper()
         elif normalized in {"对账", "cashflow", "opening_cohort", "开仓批次"}:
             selected_basis = "cashflow" if normalized in {"对账", "cashflow"} else "opening_cohort"
@@ -539,19 +547,21 @@ def _parse_logs(command: str, args: list[str]) -> ControlCommand:
     return _intent("runtime_logs", {"run_id": args[0], "kind": "all", "lines": 50})
 
 
-def _parse_model_command(command: str, args: list[str]) -> ControlCommand:
-    if not args:
-        return _intent("model_list")
-    action = args[0].lower()
-    if action in {"list", "ls", "current", "show"}:
-        if len(args) != 1:
-            raise _bad_arg(command, " ".join(args[1:]), "支持：/model、/model list、/model use <name>。")
-        return _intent("model_list", {"view": "current" if action in {"current", "show"} else "list"})
-    if action == "use":
-        if len(args) != 2:
-            raise _bad_arg(command, " ".join(args[1:]), "支持：/model use <name>。")
-        return _intent("model_use", {"model_profile": args[1]})
-    raise _bad_arg(command, args[0], "支持：/model、/model list、/model use <name>。")
+def is_model_command(command: str) -> bool:
+    return command in {"/model", "/models"}
+
+
+def parse_model_command(command: str, args: list[str]) -> ControlCommand:
+    del args
+    raise AgentToolError(
+        code="UNSUPPORTED_OPERATION",
+        message="/model 命令已退役，不再支持通过聊天查询或切换模型。",
+        hint="使用 /help 查看支持的命令。",
+        details={"command": command, "retired": True},
+    )
+
+
+_parse_model_command = parse_model_command
 
 
 def _parse_operation_command(
@@ -565,9 +575,16 @@ def _parse_operation_command(
         raise AgentToolError(
             code="NEEDS_CLARIFICATION",
             message=f"请指定要{action_label}的操作类型。",
-            hint=f"示例：{command} trade in_xxx、{command} symbol in_xxx、{command} upgrade in_xxx、{command} model in_xxx、{command} monitor-run in_xxx。",
+            hint=f"示例：{command} trade in_xxx、{command} symbol in_xxx、{command} upgrade in_xxx、{command} monitor-run in_xxx。",
         )
     target = args[0].lower()
+    if target in {"model", "models", "模型"}:
+        raise AgentToolError(
+            code="UNSUPPORTED_OPERATION",
+            message="模型切换确认入口已退役，历史模型切换预览只读，禁止写入模型配置。",
+            hint="使用 /help 查看支持的命令。",
+            details={"target": target, "retired": True},
+        )
     if _OPERATION_ID_RE.match(args[0]):
         raise AgentToolError(
             code="NEEDS_CLARIFICATION",
@@ -576,7 +593,7 @@ def _parse_operation_command(
         )
     intent_name = target_map.get(target)
     if not intent_name:
-        raise _bad_arg(command, args[0], "操作类型只支持 trade、symbol、upgrade、model、monitor-run。")
+        raise _bad_arg(command, args[0], "操作类型只支持 attribution、trade、symbol、upgrade、monitor-run。")
     if len(args) > 2:
         raise _bad_arg(command, " ".join(args[2:]), f"支持：{command} {args[0]} 或 {command} {args[0]} in_xxx。")
     operation_id = args[1] if len(args) == 2 else None

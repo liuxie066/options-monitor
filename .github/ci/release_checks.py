@@ -14,12 +14,15 @@ from urllib.error import HTTPError
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-from src.application.plugin_release import CATALOG, NOTES, verify_publication
+from src.application.plugin_release import CATALOG, NOTES, OFFICIAL_PLUGINS, _asset, _package_version, verify_publication
 
 REPOSITORY = "liuxie066/options-monitor"
 WORKFLOW_ID = 273127082
 WORKFLOW_PATH = "dynamic/github-code-scanning/codeql"
 LANGUAGE_JOBS = {"Analyze (actions)", "Analyze (python)"}
+TAG_RE = re.compile(
+    r"v(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)(?:-[0-9A-Za-z]+(?:[.-][0-9A-Za-z]+)*)?"
+)
 
 
 class EvidenceError(Exception):
@@ -196,7 +199,7 @@ def tag_commit(api, tag, *, allow_missing):
 
 def source_identity(*, repo, sha, head, version, tag):
     if (repo != REPOSITORY or not re.fullmatch(r"[0-9a-f]{40}", sha) or head != sha
-            or not re.fullmatch(r"v(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)(?:-[0-9A-Za-z]+(?:[.-][0-9A-Za-z]+)*)?", tag)
+            or not isinstance(tag, str) or not TAG_RE.fullmatch(tag)
             or tag[1:] != version):
         raise EvidenceError("release source identity mismatch")
 
@@ -252,40 +255,71 @@ def readback_assets(api, tag, sha, *, required, hashed_assets, local_files):
     return release
 
 
-def readback(api, tag, sha, *, plugin_dir=Path("plugin-wheels"), runtime_pending=False):
+def core_publication_assets(tag: str) -> tuple[set[str], set[str]]:
+    if not isinstance(tag, str) or not TAG_RE.fullmatch(tag):
+        raise EvidenceError("invalid release tag")
+    try:
+        package_version = _package_version(tag[1:])
+    except ValueError:
+        raise EvidenceError("invalid release tag") from None
+    plugin_assets = {CATALOG, NOTES} | {_asset(distribution, package_version) for _, distribution, _, _ in OFFICIAL_PLUGINS}
+    core_assets = {f"options-monitor-{tag}.tar.gz", "om-schema.json", "VERSION"} | plugin_assets
+    return core_assets, core_assets
+
+
+def readback(
+    api,
+    tag,
+    sha,
+    *,
+    plugin_dir=Path("plugin-wheels"),
+    archive_path=None,
+    schema_path=None,
+    version_path=None,
+):
     try:
         catalog = verify_publication(plugin_dir, tag=tag, commit=sha)
     except ValueError:
         raise EvidenceError("local plugin publication set invalid or missing") from None
-    from src.application.runtime_bundle import publication_assets
-    base = Path(__file__).resolve().parents[2]
-    runtime_assets = set() if runtime_pending else publication_assets(base, tag)
     plugin_assets = {CATALOG, NOTES} | {e["asset"] for e in catalog["plugins"]}
-    required = {f"options-monitor-{tag}.tar.gz", "om-agent-spec.json", "VERSION"} | runtime_assets | plugin_assets
+    archive_name = f"options-monitor-{tag}.tar.gz"
+    required = {archive_name, "om-schema.json", "VERSION"} | plugin_assets
     local_files = {name: plugin_dir / name for name in plugin_assets}
-    local_files.update({name: Path("runtime-bundles") / name for name in runtime_assets
-                        if (Path("runtime-bundles") / name).is_file()})
-    return readback_assets(api, tag, sha, required=required, hashed_assets=runtime_assets | plugin_assets,
-                           local_files=local_files)
+    for name, candidate in (
+        (archive_name, archive_path),
+        ("om-schema.json", schema_path),
+        ("VERSION", version_path),
+    ):
+        if candidate is not None:
+            path = Path(candidate)
+            if not path.is_file():
+                raise EvidenceError(f"local core release artifact missing: {name}")
+            local_files[name] = path
+    return readback_assets(
+        api,
+        tag,
+        sha,
+        required=required,
+        hashed_assets=required,
+        local_files=local_files,
+    )
 
 
-def readback_runtime(api, tag, sha, *, bundle_dir):
-    from src.application.runtime_bundle import publication_assets, validate_publication_set
-    base = Path(__file__).resolve().parents[2]
-    validate_publication_set(base, bundle_dir, tag=tag, commit=sha)
-    names = publication_assets(base, tag)
-    return readback_assets(api, tag, sha, required=names, hashed_assets=names,
-                           local_files={name: bundle_dir / name for name in names})
+def readback_core(api, tag, sha):
+    required, hashed = core_publication_assets(tag)
+    return readback_assets(api, tag, sha, required=required, hashed_assets=hashed, local_files={})
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=("identity", "before-publish", "readback", "runtime-target"))
-    parser.add_argument("--defer-runtime-bundles", action="store_true")
+    parser.add_argument("mode", choices=("identity", "before-publish", "readback"))
+    parser.add_argument("--archive", type=Path, default=None)
+    parser.add_argument("--schema-file", type=Path, default=None)
+    parser.add_argument("--version-file", type=Path, default=None)
     args = parser.parse_args()
     mode = args.mode
-    if args.defer_runtime_bundles and mode != "readback":
-        parser.error("--defer-runtime-bundles requires readback")
+    if mode != "readback" and any(v is not None for v in (args.archive, args.schema_file, args.version_file)):
+        parser.error("--archive/--schema-file/--version-file require readback")
     try:
         repo, sha, tag = (os.environ.get(k, "") for k in ("GITHUB_REPOSITORY", "GITHUB_SHA", "RELEASE_TAG"))
         head = subprocess.run(["git", "rev-parse", "HEAD"], check=True, capture_output=True,
@@ -294,18 +328,20 @@ def main():
         api = GitHubReads(os.environ.get("GH_TOKEN", ""))
         allow_missing = os.environ.get("GITHUB_REF_TYPE") != "tag"
         if mode == "readback":
-            readback(api, tag, sha, runtime_pending=args.defer_runtime_bundles)
-        elif mode == "runtime-target":
-            existing_release(api, tag, sha)
+            readback(
+                api,
+                tag,
+                sha,
+                archive_path=args.archive,
+                schema_path=args.schema_file,
+                version_path=args.version_file,
+            )
         else:
             if mode == "before-publish":
                 verify_publication(Path("plugin-wheels"), tag=tag, commit=sha)
                 wait_codeql(api, sha)
             check_tag(api, tag, sha, allow_missing=allow_missing)
-        if args.defer_runtime_bundles:
-            print("core publication verified; runtime_bundles=pending (not validated)")
-        else:
-            print("publication verified" if mode == "readback" else "release evidence verified")
+        print("publication verified" if mode == "readback" else "release evidence verified")
         return 0
     except EvidenceError as exc:
         print("publication outcome unknown or incomplete" if mode == "readback" else str(exc), file=sys.stderr)

@@ -21,7 +21,10 @@ from src.application.runtime_config_freshness import (
 )
 from src.application.runtime_config_paths import resolve_data_config_ref
 from src.application.runtime_trigger_context import build_trigger_context
-from src.application.service_deploy import _service_status_read_scope, _systemd_properties, service_status_from_profile
+from src.application.service_deploy import (
+    GROUP_QUERY_REVIEW, _service_status_read_scope, _systemd_properties,
+    has_group_query_deployment, service_status_from_profile,
+)
 from src.application.service_drift import service_drift_status
 from src.application.notification_delivery_route import resolve_notification_delivery_route
 from src.application.system_alerts import system_alert_delivery_status
@@ -821,22 +824,35 @@ def _service_profile_summary(payload: dict[str, Any]) -> dict[str, Any]:
     return summary
 
 
-def _bot_runtime_summary(
+def _resolve_legacy_llm_endpoint_url(provider: str, base_url: str) -> str | None:
+    try:
+        if provider == "deepseek":
+            from src.infrastructure.openai_chat_completions import resolve_chat_completions_url
+
+            return resolve_chat_completions_url(base_url)
+        if provider == "openai":
+            from src.infrastructure.openai_responses import resolve_responses_url
+
+            return resolve_responses_url(base_url)
+    except ImportError:
+        return None
+    return None
+
+
+def _bot_deterministic_runtime_summary(
     *,
     base: Path,
     runtime_root: Path,
     payload: dict[str, Any],
     mask_path: Callable[[Any], str | None],
-) -> dict[str, Any]:
+) -> tuple[dict[str, Any], Any, Any] | tuple[dict[str, Any], None, None]:
     try:
+        from src.application.bot.control.audit import InboundAuditStore
         from src.application.bot.control.config_loader import load_bot_config
         from src.application.bot.control.settings import BotSettings
-        from src.application.bot.control.audit import InboundAuditStore
         from src.application.settings import build_effective_env
-        from src.infrastructure.openai_chat_completions import resolve_chat_completions_url
-        from src.infrastructure.openai_responses import resolve_responses_url
     except Exception as exc:
-        return {"available": False, "error": f"{type(exc).__name__}: {exc}"}
+        return {"available": False, "error": f"{type(exc).__name__}: {exc}"}, None, None
 
     bot_config_path, bot_config_explicit = _bot_config_path_from_runtime_status_payload(
         payload,
@@ -863,21 +879,19 @@ def _bot_runtime_summary(
         )
         settings = BotSettings.from_runtime_config(cfg)
     except Exception as exc:
-        return {
-            "available": False,
-            "config": {
-                "path": mask_path(bot_config_path) if bot_config_path is not None else None,
-                "loaded": False,
+        return (
+            {
+                "available": False,
+                "config": {
+                    "path": mask_path(bot_config_path) if bot_config_path is not None else None,
+                    "loaded": False,
+                },
+                "error": f"{type(exc).__name__}: {exc}",
             },
-            "error": f"{type(exc).__name__}: {exc}",
-        }
+            None,
+            None,
+        )
 
-    provider = str(settings.llm.provider or "").strip().lower()
-    endpoint_url = None
-    if settings.llm.enabled and provider == "deepseek":
-        endpoint_url = resolve_chat_completions_url(settings.llm.base_url)
-    elif settings.llm.enabled and provider == "openai":
-        endpoint_url = resolve_responses_url(settings.llm.base_url)
     env_file_path = _bot_env_file_path_from_payload(payload, base=base)
     env = build_effective_env(repo_root=base, env_file=env_file_path)
     audit_db_path = _bot_audit_db_path_from_payload(payload, base=base, env=env.values)
@@ -893,6 +907,32 @@ def _bot_runtime_summary(
                 audit_summary["latest"] = _bot_audit_latest(row)
         except Exception as exc:
             audit_summary["error"] = f"{type(exc).__name__}: {exc}"
+
+    deterministic = {
+        "available": True,
+        "config": {
+            "path": mask_path(path),
+            "loaded": bool(cfg),
+            "enabled": bool(settings.enabled),
+            "context_window_messages": int(settings.context_window_messages),
+            "default_market_scope": settings.default_market_scope,
+        },
+        "audit": audit_summary,
+    }
+    return deterministic, settings, env
+
+
+def _optional_legacy_llm_status(
+    settings: Any,
+    *,
+    env: Any,
+    mask_path: Callable[[Any], str | None],
+    include_legacy_llm_diagnostics: bool = False,
+) -> dict[str, Any]:
+    provider = str(settings.llm.provider or "").strip().lower()
+    endpoint_url = None
+    if include_legacy_llm_diagnostics and settings.llm.enabled and provider in {"deepseek", "openai"}:
+        endpoint_url = _resolve_legacy_llm_endpoint_url(provider, settings.llm.base_url)
 
     requires_api_key = bool(settings.llm.provider) and provider_requires_api_key(
         settings.llm.provider
@@ -910,33 +950,70 @@ def _bot_runtime_summary(
             credential_error = str(exc)
 
     return {
-        "available": True,
-        "config": {
-            "path": mask_path(path),
-            "loaded": bool(cfg),
-            "enabled": bool(settings.enabled),
-            "context_window_messages": int(settings.context_window_messages),
-            "default_market_scope": settings.default_market_scope,
-        },
-        "llm": {
-            **settings.llm.public_payload(),
-            "endpoint_url": endpoint_url,
-            "api_key_configured": (
-                not requires_api_key
-                or bool(credential_status and credential_status.configured)
-            ),
-            "api_key_source": (
-                credential_status.source
-                if credential_status is not None
-                else "not_required"
-                if not requires_api_key
-                else "unavailable"
-            ),
-            **({"credential_error": credential_error} if credential_error else {}),
-            "env_file": mask_path(env.env_file) if env.env_file is not None else None,
-            "env_file_loaded": bool(env.env_file_loaded),
-        },
-        "audit": audit_summary,
+        **settings.llm.public_payload(),
+        "endpoint_url": endpoint_url,
+        "api_key_configured": (
+            not requires_api_key
+            or bool(credential_status and credential_status.configured)
+        ),
+        "api_key_source": (
+            credential_status.source
+            if credential_status is not None
+            else "not_required"
+            if not requires_api_key
+            else "unavailable"
+        ),
+        **({"credential_error": credential_error} if credential_error else {}),
+        "env_file": mask_path(env.env_file) if env.env_file is not None else None,
+        "env_file_loaded": bool(env.env_file_loaded),
+    }
+
+
+def _parse_legacy_llm_diagnostics_flag(
+    payload: dict[str, Any],
+    *,
+    explicit: bool | None = None,
+    default: bool,
+) -> bool:
+    if explicit is not None:
+        return explicit is True
+    raw = payload.get("include_legacy_llm_diagnostics")
+    if raw is None:
+        return default
+    return raw is True
+
+
+def _bot_runtime_summary(
+    *,
+    base: Path,
+    runtime_root: Path,
+    payload: dict[str, Any],
+    mask_path: Callable[[Any], str | None],
+    include_legacy_llm_diagnostics: bool | None = None,
+) -> dict[str, Any]:
+    deterministic, settings, env = _bot_deterministic_runtime_summary(
+        base=base,
+        runtime_root=runtime_root,
+        payload=payload,
+        mask_path=mask_path,
+    )
+    if settings is None or env is None:
+        return deterministic
+    include_legacy = _parse_legacy_llm_diagnostics_flag(
+        payload,
+        explicit=include_legacy_llm_diagnostics,
+        default=False,
+    )
+    return {
+        "available": deterministic["available"],
+        "config": deterministic["config"],
+        "llm": _optional_legacy_llm_status(
+            settings,
+            env=env,
+            mask_path=mask_path,
+            include_legacy_llm_diagnostics=include_legacy,
+        ),
+        "audit": deterministic["audit"],
     }
 
 
@@ -1106,6 +1183,8 @@ def _check_upgrade_services(profile: dict[str, Any], *, failed_services: list[st
     if not profile:
         return {"checked": False, "reason": "service_profile_missing", "all_active": False, "services": []}
     status = service_status_from_profile(profile, include_status=True)
+    if status.get("manual_review_required"):
+        return {**status, "checked": False, "reason": status["manual_review_required"], "all_active": False}
     services_raw = status.get("services")
     services = services_raw if isinstance(services_raw, list) else []
     wanted = {name for name in failed_services if name}
@@ -2296,6 +2375,7 @@ def private_runtime_status_tool(
     read_json_object_or_empty: Callable[[Path], dict[str, Any]],
     repo_base: Callable[[], Path],
     mask_path: Callable[[Any], str | None],
+    include_legacy_llm_diagnostics: bool | None = None,
 ) -> tuple[dict[str, Any], list[str], dict[str, Any]]:
     base = repo_base().resolve()
     payload, profile_meta, explicit_profile = _merge_explicit_service_profile(payload, base=base)
@@ -2798,11 +2878,17 @@ def private_runtime_status_tool(
     if env_file_warnings:
         warnings.extend(env_file_warnings)
         warning_codes.append("ENV_FILE")
+    include_legacy_llm = _parse_legacy_llm_diagnostics_flag(
+        payload,
+        explicit=include_legacy_llm_diagnostics,
+        default=True,
+    )
     bot_runtime = _bot_runtime_summary(
         base=base,
         runtime_root=ledger_runtime_root,
         payload=payload,
         mask_path=mask_path,
+        include_legacy_llm_diagnostics=include_legacy_llm,
     )
     channel_status = build_channel_status(
         base=base,
@@ -2823,6 +2909,8 @@ def private_runtime_status_tool(
         mask_path=mask_path,
     )
     service_profile = _service_profile_summary(payload)
+    if has_group_query_deployment(explicit_profile or runtime_profile or {}):
+        service_profile["manual_review_required"] = GROUP_QUERY_REVIEW
     if profile_meta is not None:
         service_profile["profile"] = profile_meta
 
@@ -2966,6 +3054,10 @@ def runtime_status_tool(
 ) -> tuple[dict[str, Any], list[str], dict[str, Any]]:
     """Return the status-safe public projection of the private runtime collector."""
 
+    include_legacy_llm = _parse_legacy_llm_diagnostics_flag(
+        payload,
+        default=False,
+    )
     data, warnings, meta = private_runtime_status_tool(
         payload,
         load_runtime_config=load_runtime_config,
@@ -2974,6 +3066,7 @@ def runtime_status_tool(
         read_json_object_or_empty=read_json_object_or_empty,
         repo_base=repo_base,
         mask_path=mask_path,
+        include_legacy_llm_diagnostics=include_legacy_llm,
     )
     if payload.get("view") == "wheel_activation":
         readiness = _status_safe_wheel_activation_readiness(data.get("wheel_activation_readiness"))
@@ -3498,6 +3591,8 @@ def _status_safe_service_profile(value: Any) -> dict[str, Any]:
         **_pick(source, {"loaded"}),
         "provider": source.get("provider") or source.get("service_provider"),
         "service_count": len(services),
+        **({"manual_review_required": GROUP_QUERY_REVIEW}
+           if source.get("manual_review_required") == GROUP_QUERY_REVIEW else {}),
         "status_counts": statuses,
     }
 

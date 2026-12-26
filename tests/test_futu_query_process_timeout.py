@@ -133,3 +133,80 @@ print('tick completed', flush=True)
     )
     assert completed.returncode == 0, completed.stderr
     assert "tick completed" in completed.stdout
+
+
+def test_idle_release_reaps_only_inactive_query_and_reopens_on_demand(monkeypatch):
+    quote, quote_worker = _context()
+    trade, trade_worker = _context()
+    owner = gateway.build_futu_gateway(host="offline", port=0)
+    owner.backend._quote_client = quote
+    owner.backend._trade_client = trade
+    cutoff = max(quote.last_used_monotonic, trade.last_used_monotonic)
+    try:
+        assert trade.get_sync_conn_id() == 1
+        owner.release_idle_queries(idle_before=cutoff)
+        assert multiprocessing.connection.wait([quote_worker._process.sentinel], timeout=3)
+        assert owner.backend._quote_client is None
+        assert owner.backend._trade_client is trade
+        assert trade.get_sync_conn_id() == 1
+
+        replacements = []
+
+        def reconnect(**kwargs):
+            proxy, worker = _context()
+            replacements.append(worker)
+            return proxy
+
+        monkeypatch.setattr(gateway, "build_futu_quote_context", reconnect)
+        replacement = owner._quote_client()
+        assert len(replacements) == 1
+        assert replacement.get_sync_conn_id() == 1
+        owner.release_idle_queries(idle_before=cutoff)
+        assert owner.backend._quote_client is replacement
+    finally:
+        owner.close()
+    for worker in (trade_worker, *replacements):
+        assert multiprocessing.connection.wait([worker._process.sentinel], timeout=3)
+
+
+def test_default_production_query_process_uses_subprocess_without_resource_tracker():
+    repo = Path(__file__).resolve().parents[1]
+    script = """
+import multiprocessing.connection as mpconn
+import os, subprocess
+from src.infrastructure import futu_gateway as g
+
+def child_procs():
+    out = subprocess.check_output(["ps", "-eo", "pid=,ppid=,args="], text=True)
+    me = os.getpid()
+    found = []
+    for line in out.splitlines():
+        parts = line.strip().split(None, 2)
+        if len(parts) == 3 and int(parts[1]) == me:
+            found.append((int(parts[0]), parts[2]))
+    return found
+
+before_rt = [pid for pid, cmd in child_procs() if "resource_tracker" in cmd]
+remote = g._FutuContextProcess("trade", {"host": "127.0.0.1", "port": 1})
+assert isinstance(remote._process, g._SubprocessQueryProcess), type(remote._process)
+try:
+    try:
+        remote.wait_ready()
+    except Exception:
+        pass
+finally:
+    remote.abort()
+assert mpconn.wait([remote._process.sentinel], timeout=5), "subprocess sentinel did not fire"
+after_rt = [pid for pid, cmd in child_procs() if "resource_tracker" in cmd]
+assert after_rt == before_rt, f"unexpected resource_tracker spawned: {after_rt}"
+print("ok", flush=True)
+"""
+    completed = subprocess.run(
+        [sys.executable, "-B", "-c", script],
+        cwd=repo,
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert completed.returncode == 0, completed.stderr
+    assert completed.stdout.strip().endswith("ok")

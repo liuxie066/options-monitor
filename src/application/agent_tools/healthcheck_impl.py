@@ -10,7 +10,7 @@ from domain.domain.multi_tick import FEISHU_APP_NOTIFICATION_PROVIDER, normalize
 from src.application.account_config import resolve_configured_accounts
 from src.application.agent_tool_config import repo_base
 from src.application.agent_tool_contracts import AgentToolError
-from src.application.bot.control.audit import default_audit_db_path
+from src.application.inbound_audit_paths import default_audit_db_path
 from src.application.channels.status import build_channel_status
 from src.application.environment_status import build_effective_env_with_status
 from src.application.secret_store.contracts import SecretError
@@ -1134,6 +1134,8 @@ def _feishu_ws_service_check(payload: dict[str, Any], *, mask_path: Callable[[An
             "service": feishu_service,
         }
     )
+    if service_status.get("manual_review_required"):
+        value["manual_review_required"] = service_status["manual_review_required"]
     if feishu_service is None:
         return (
             {
@@ -1181,7 +1183,7 @@ def _audit_db_path(payload: dict[str, Any], *, environ: dict[str, str]) -> Path:
 
 def _read_recent_feishu_audit(path: Path, *, limit: int) -> dict[str, Any]:
     try:
-        uri = f"{Path(path).absolute().as_uri()}?mode=ro"
+        uri = f"{Path(path).resolve().as_uri()}?mode=ro"
         with closing(sqlite3.connect(uri, uri=True)) as conn:
             conn.execute("PRAGMA query_only=ON")
             conn.row_factory = sqlite3.Row
@@ -1213,7 +1215,7 @@ def _read_recent_feishu_audit(path: Path, *, limit: int) -> dict[str, Any]:
 
 def _read_pending_store_status(path: Path) -> dict[str, Any]:
     try:
-        uri = f"{Path(path).absolute().as_uri()}?mode=ro"
+        uri = f"{Path(path).resolve().as_uri()}?mode=ro"
         with closing(sqlite3.connect(uri, uri=True)) as conn:
             conn.execute("PRAGMA query_only=ON")
             table = conn.execute(

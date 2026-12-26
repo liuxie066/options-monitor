@@ -34,6 +34,7 @@ from .evaluation import (
     build_wheel_call_rank_key,
     build_wheel_put_rank_key,
     evaluate_wheel_call_candidate,
+    evaluate_wheel_call_cost_floor,
     evaluate_wheel_put_candidate,
 )
 from .events import (
@@ -111,6 +112,7 @@ __all__ = [
     "deterministic_wheel_branch_id",
     "effective_wheel_events",
     "evaluate_wheel_call_candidate",
+    "evaluate_wheel_call_cost_floor",
     "evaluate_wheel_put_candidate",
     "normalize_wheel_event",
     "normalize_persisted_wheel_event",

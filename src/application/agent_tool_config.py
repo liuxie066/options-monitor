@@ -12,7 +12,7 @@ from src.application.portfolio_management import (
 from src.application.agent_tool_contracts import AgentToolError
 from src.application.runtime_config_freshness import RuntimeConfigIdentityError, ensure_runtime_config_identity
 from src.application.runtime_config_paths import absolutize_portfolio_data_config
-from src.application.runtime_paths import repo_base, resolve_runtime_root
+from src.application.runtime_paths import active_runtime_root_scope, repo_base, resolve_runtime_root
 from src.application.settings import build_effective_env
 
 
@@ -113,6 +113,9 @@ def resolve_output_root(output_dir: str | Path | None = None) -> Path:
     env_dir = str(build_effective_env().get("OM_OUTPUT_DIR") or "").strip()
     if env_dir:
         return Path(env_dir).expanduser().resolve()
+    scoped = active_runtime_root_scope()
+    if scoped is not None and scoped.source != "repo_default":
+        return (scoped.runtime_root / "output_shared" / "agent_tools").resolve()
     return (repo_base() / "output_shared" / "agent_tools").resolve()
 
 

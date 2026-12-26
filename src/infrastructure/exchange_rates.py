@@ -25,10 +25,14 @@ from pathlib import Path
 import sys
 from time import monotonic, sleep
 from typing import Any, Callable, Mapping
-from urllib import parse as urllib_parse, request as urllib_request
 from zoneinfo import ZoneInfo
 
-from domain.domain.fx_quote_policy import CALENDAR_EVIDENCE, quote_quality
+from domain.domain.fx_quote_policy import (
+    CALENDAR_EVIDENCE as CALENDAR_EVIDENCE,
+    calendar_evidence,
+    quote_quality,
+    quote_session_start,
+)
 
 from src.infrastructure.http_json import open_checked_http_request
 from src.infrastructure.io_utils import atomic_write_json
@@ -115,6 +119,8 @@ def _warn(log: Callable[[str], None] | None, message: str) -> None:
 
 
 def _http_get(url: str, *, headers: dict[str, str] | None = None, timeout_sec: float = 8.0) -> str:
+    from urllib import parse as urllib_parse, request as urllib_request
+
     scheme = urllib_parse.urlsplit(str(url or "")).scheme.lower()
     if scheme not in {"http", "https"}:
         raise ValueError(f"unsupported URL scheme: {scheme or '<empty>'}")
@@ -309,6 +315,7 @@ def current_exchange_rate_snapshot(
     cache_path: Path,
     now: datetime | None = None,
     write_cache: bool = True,
+    reuse_fresh_cache: bool = False,
     deadline: float | None = None,
     cancelled: Callable[[], bool] | None = None,
     request_get: Callable[..., str] | None = None,
@@ -319,18 +326,32 @@ def current_exchange_rate_snapshot(
     _check_fx_budget(deadline, cancelled)
     cached = _read_cache(path)
     _check_fx_budget(deadline, cancelled)
-    fetched = (
-        fetch_market_exchange_rates()
-        if deadline is None and cancelled is None and request_get is None
-        else fetch_market_exchange_rates(
-            deadline=deadline, cancelled=cancelled, **({"request_get": request_get} if request_get is not None else {})
+    selected: dict[str, dict[str, Any]] | None = None
+    evaluated: datetime | None = None
+    if reuse_fresh_cache:
+        cache_evaluated = (now or _utc_now()).astimezone(timezone.utc)
+        cached_selected = _verified_pairs(cached, now=cache_evaluated)
+        if all(
+            pair in cached_selected
+            and _pair_quality(cached_selected[pair], now=cache_evaluated)[0] in {"fresh", "holiday_carried"}
+            for pair in _REQUIRED_RATES
+        ):
+            evaluated = cache_evaluated
+            selected = cached_selected
+    if selected is None:
+        fetched = (
+            fetch_market_exchange_rates()
+            if deadline is None and cancelled is None and request_get is None
+            else fetch_market_exchange_rates(
+                deadline=deadline, cancelled=cancelled, **({"request_get": request_get} if request_get is not None else {})
+            )
         )
-    )
-    _check_fx_budget(deadline, cancelled)
-    evaluated = (now or _utc_now()).astimezone(timezone.utc)
-    selected = _verified_pairs(cached, now=evaluated)
-    for pair, row in _verified_pairs(fetched, now=evaluated).items():
-        selected[pair] = _newer_pair(selected.get(pair), row)
+        _check_fx_budget(deadline, cancelled)
+        evaluated = (now or _utc_now()).astimezone(timezone.utc)
+        selected = _verified_pairs(cached, now=evaluated)
+        for pair, row in _verified_pairs(fetched, now=evaluated).items():
+            selected[pair] = _newer_pair(selected.get(pair), row)
+    assert evaluated is not None
     _check_fx_budget(deadline, cancelled)
     if write_cache and selected:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -376,7 +397,7 @@ def current_exchange_rate_snapshot(
     return {
         "schema_version": 2,
         "evaluated_at_utc": evaluated.isoformat(),
-        "calendar": dict(CALENDAR_EVIDENCE),
+        "calendar": calendar_evidence(),
         "pairs": pairs,
         "rates": {pair: row["rate"] for pair, row in pairs.items() if row["display_eligible"]},
     }

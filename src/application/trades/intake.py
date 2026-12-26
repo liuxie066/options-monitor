@@ -1,10 +1,8 @@
 from __future__ import annotations
 
-import hashlib
 import sqlite3
 from typing import Any, Callable, Mapping, Protocol, cast
 
-from domain.domain.trade_execution import normalize_execution_input
 
 from src.application.positions.context_cache import invalidate_option_positions_context_cache
 from src.application.trades.deal_identity import broker_deal_key, broker_deal_key_from_payload
@@ -522,7 +520,6 @@ def process_trade_payload(
     resolve_trade_deal_fn: Callable[..., Any],
     before_receipt_fn: Callable[[dict[str, Any]], dict[str, Any] | None] | None = None,
     on_result_fn: Callable[[dict[str, Any]], dict[str, Any] | None] | None = None,
-    portfolio_management_enabled: bool = False,
     retry_failed_deal: bool = False,
     source: str = "push",
 ) -> dict[str, Any]:
@@ -596,13 +593,6 @@ def process_trade_payload(
     append_trade_intake_audit_fn(audit_path, build_trade_intake_audit_event("normalized", source=source, deal=deal))
     if apply_changes:
         state = _migrate_compatible_legacy_deal_state(state, deal=deal)
-    portfolio_refresh_intent = _build_portfolio_refresh_intent(
-        deal,
-        state=state,
-        apply_changes=apply_changes,
-        source=source,
-        enabled=portfolio_management_enabled,
-    )
     resolve_returned = False
     try:
         result = resolve_trade_deal_fn(
@@ -619,8 +609,6 @@ def process_trade_payload(
             repo=repo,
             apply_changes=apply_changes,
         )
-        if portfolio_refresh_intent is not None:
-            result_dict["portfolio_refresh_intent"] = portfolio_refresh_intent
     except TradePayloadClaimLost:
         raise
     except Exception as exc:
@@ -634,8 +622,6 @@ def process_trade_payload(
         )
         if context_read_failed:
             result_dict["diagnostics"]["write_outcome"] = "not_started"
-        if portfolio_refresh_intent is not None:
-            result_dict["portfolio_refresh_intent"] = portfolio_refresh_intent
 
     if before_receipt_fn is not None:
         enriched_result = before_receipt_fn(result_dict)
@@ -790,51 +776,3 @@ def process_trade_payload(
         on_result_fn=on_result_fn,
         source=source,
     )
-
-
-def _build_portfolio_refresh_intent(
-    deal: Any,
-    *,
-    state: dict[str, Any],
-    apply_changes: bool,
-    source: str,
-    enabled: bool,
-) -> dict[str, str] | None:
-    if (
-        not enabled
-        or not apply_changes
-        or str(source or "").strip().lower() not in {"push", "backfill"}
-        or str(getattr(deal, "broker", "") or "").strip().lower()
-        not in {"futu", "富途"}
-    ):
-        return None
-    is_option = bool(str(getattr(deal, "option_type", "") or "").strip())
-    execution = getattr(deal, "execution_input", None)
-    if execution or is_option:
-        expected_type = "option" if is_option else "stock"
-        if not isinstance(execution, Mapping) or getattr(deal, "asset_type", None) != expected_type:
-            return None
-        validated = normalize_execution_input(execution)
-        if execution.get("errors") or validated["errors"]:
-            return None
-        if validated["instrument_ref"]["asset_type"] != expected_type:
-            return None
-    account = str(getattr(deal, "internal_account", "") or "").strip().lower()
-    symbol = str(getattr(deal, "symbol", "") or "").strip()
-    futu_account_id = str(getattr(deal, "futu_account_id", "") or "").strip()
-    deal_id = str(getattr(deal, "deal_id", "") or "").strip()
-    deal_key = broker_deal_key(deal)
-    if not all((account, symbol, futu_account_id, deal_id, deal_key)):
-        return None
-    if any(
-        deal_key in (state.get(bucket) or {})
-        for bucket in (
-            "processed_deal_ids",
-            "failed_deal_ids",
-            "unresolved_deal_ids",
-        )
-    ):
-        return None
-    digest = hashlib.sha256(deal_key.encode("utf-8")).hexdigest()
-    prefix = "option-refresh" if is_option else "stock-refresh"
-    return {"account": account, "request_id": f"{prefix}:{digest}"}

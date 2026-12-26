@@ -235,6 +235,43 @@ def canonical_sha256(value: Any) -> str:
     return hashlib.sha256(canonical_json_bytes(value)).hexdigest()
 
 
+def snapshot_content_sha256(content: dict[str, Any]) -> str:
+    """Hash ordered snapshot rows without materializing a second full snapshot."""
+    if not all(type(key) is str for key in content):
+        return canonical_sha256(content)
+    digest = hashlib.sha256(b"{")
+    separator = b""
+    for key in sorted(content):
+        if _excluded_key(key):
+            continue
+        digest.update(separator + _encode_normalized(key) + b":")
+        separator = b","
+        value = content[key]
+        # A list can be sorted across rows only if its first row has an ID.
+        # Delegate those lists to the normalizer so ties span the entire list.
+        if (type(value) is list and value and type(value[0]) is dict
+                and all(type(k) is str for k in value[0])
+                and not any(field in value[0] for field in _SET_LIKE_ID_FIELDS)):
+            digest.update(b"[")
+            numbers: dict = {}
+            for index, row in enumerate(value):
+                # Keep reuse local even when every contract has distinct prices.
+                if len(numbers) >= 1024:
+                    numbers.clear()
+                if index:
+                    digest.update(b",")
+                digest.update(_encode_normalized(canonicalize_decision_value(
+                    row, _field_name=key, _numbers=numbers,
+                )))
+            digest.update(b"]")
+        else:
+            digest.update(_encode_normalized(canonicalize_decision_value(
+                value, _field_name=key, _numbers={},
+            )))
+    digest.update(b"}")
+    return digest.hexdigest()
+
+
 def build_decision_state_fingerprint(snapshot: dict[str, Any]) -> str:
     payload = dict(snapshot or {})
     payload["schema_version"] = DECISION_STATE_SNAPSHOT_SCHEMA
@@ -249,6 +286,7 @@ __all__ = [
     "build_decision_state_fingerprint",
     "canonical_json_bytes",
     "opening_decision_hashes",
+    "snapshot_content_sha256",
     "canonical_sha256",
     "canonicalize_decision_value",
 ]

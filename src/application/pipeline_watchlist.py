@@ -12,6 +12,7 @@ Design:
 from __future__ import annotations
 
 from contextlib import contextmanager
+from copy import deepcopy
 from datetime import datetime, timezone
 from pathlib import Path
 from src.application.runtime_paths import resolve_runtime_root
@@ -19,20 +20,20 @@ from src.infrastructure.exchange_rates import shared_exchange_rate_cache_path
 import signal
 from threading import Lock, current_thread, main_thread
 import time
-from typing import Any, Callable, Mapping
+from typing import Any, Callable, Iterator, Mapping
 
 from domain.domain.decision_state_fingerprint import canonical_sha256
-from src.application.config_profiles import ConfigProfileError, deep_merge
+from src.application.watchlist_runtime_config import (
+    LIQUIDITY_COMMON_FIELDS as LIQUIDITY_COMMON_FIELDS,
+    resolve_watchlist_item_runtime_config,
+)
 from src.application.config_sections import (
     resolve_templates_config,
     resolve_watchlist_config,
 )
-from domain.domain.sell_call_config import resolve_min_annualized_net_premium_return
-from domain.domain.sell_put_config import resolve_min_annualized_net_return
 from domain.domain.symbol_identity import symbol_market
 from domain.domain import normalize_processor_row, normalize_processor_rows
 from src.application.symbol_mutations import normalize_symbol_read, split_symbol_whitelist
-from src.application.config_validator import validate_resolved_watchlist_item_runtime_config
 from src.application.prefilters import apply_prefilters
 from src.application.strategy_scan_status import (
     load_strategy_scan_status_index,
@@ -47,6 +48,7 @@ from src.application.candidate_snapshot_contract import candidate_run_mode_field
 from src.application.source_receipts import sha256_bytes
 from src.application.tick_run_workspace import canonical_account_run_config_bytes
 from src.application.opening_candidate_snapshot import (
+    capture_opening_decisions,
     dependency_from_file,
     dependency_from_hash,
     opening_snapshot_read_scope,
@@ -63,25 +65,11 @@ from src.application.required_data_snapshot import (
 )
 from src.application.portfolio_assignment_scenario import recover_position_sizing_quotes
 from src.application.exchange_rate_loader import build_converter
-from src.application.prepared_option_positions_context import (
-    exchange_rate_scalars_from_option_context,
-)
+from src.application.current_fx_run import exchange_rate_scalars_from_option_context
 from src.application.wheel.candidate_snapshot import seal_wheel_candidate_snapshot
-from src.application.wheel.capacity import (
-    build_shared_cash_capacity_fact,
-    build_shared_coverage_facts,
-    finalize_wheel_capacity,
-    finalize_wheel_put_capacity,
-)
 from src.application.wheel.config import resolve_wheel_config
 from src.application.wheel.scanning import run_wheel_call_scan, run_wheel_put_scan
 from src.application.symbol_monitoring import SymbolProcessingTimeout
-
-LIQUIDITY_COMMON_FIELDS = (
-    'min_open_interest',
-    'min_volume',
-    'max_spread_ratio',
-)
 
 
 def _symbol_timeout_seconds(
@@ -242,73 +230,6 @@ def _validate_status_quote_bindings(
             "candidate owner quote bindings conflict: "
             + ", ".join(sorted(conflict_symbols))
         )
-
-
-def _resolve_profile_cfg(item: dict, profiles: dict) -> dict:
-    use = item.get('use')
-    if not use:
-        return {}
-
-    use_list: list[str] = []
-    if isinstance(use, str):
-        use_list = [use]
-    elif isinstance(use, list):
-        use_list = [x for x in use if isinstance(x, str)]
-
-    merged: dict = {}
-    for name in use_list:
-        p = profiles.get(name)
-        if not isinstance(p, dict):
-            # Fail loudly rather than silently dropping the symbol's config when a
-            # referenced template is renamed/removed (matches config_profiles behavior).
-            raise ConfigProfileError(f"unknown profile reference: {name}")
-        merged = deep_merge(merged, p)
-    return merged
-
-
-def _resolve_profile_side_cfg(item: dict, profiles: dict, side: str) -> dict:
-    merged = _resolve_profile_cfg(item, profiles)
-    side_cfg = merged.get(side)
-    return dict(side_cfg) if isinstance(side_cfg, dict) else {}
-
-
-def _extract_liquidity_fields(side_cfg: dict, *, is_put: bool, fields: tuple[str, ...] = LIQUIDITY_COMMON_FIELDS) -> dict:
-    del is_put
-    keys = list(fields)
-    return {k: side_cfg[k] for k in keys if k in side_cfg}
-
-
-def resolve_watchlist_item_runtime_config(
-    *,
-    item: dict,
-    profiles: dict,
-    apply_profiles_fn: Callable[[dict, dict], dict],
-) -> dict:
-    resolved = apply_profiles_fn(item, profiles)
-
-    # Resolve min annualized return with a single source-of-truth chain:
-    # symbol.sell_put > templates.sell_put > DEFAULT.
-    resolved_put_min = resolve_min_annualized_net_return(symbol_cfg=item, profiles=profiles)
-    sell_put_cfg = dict(resolved.get('sell_put') or {})
-    sell_put_cfg['min_annualized_net_return'] = resolved_put_min
-    resolved['sell_put'] = sell_put_cfg
-
-    resolved_call_min = resolve_min_annualized_net_premium_return(symbol_cfg=item, profiles=profiles)
-    sell_call_cfg = dict(resolved.get('sell_call') or {})
-    sell_call_cfg['min_annualized_net_premium_return'] = resolved_call_min
-    sell_call_cfg.pop('min_annualized_net_return', None)
-    resolved['sell_call'] = sell_call_cfg
-
-    resolved['_global_sell_put_liquidity'] = _extract_liquidity_fields(
-        _resolve_profile_side_cfg(item, profiles, 'sell_put'),
-        is_put=True,
-    )
-    resolved['_global_sell_call_liquidity'] = _extract_liquidity_fields(
-        _resolve_profile_side_cfg(item, profiles, 'sell_call'),
-        is_put=False,
-    )
-    validate_resolved_watchlist_item_runtime_config(resolved)
-    return resolved
 
 
 def run_watchlist_pipeline(
@@ -668,6 +589,49 @@ def run_watchlist_pipeline(
     return summary_rows
 
 
+def _capture_opening_candidate(row: dict[str, Any], *, experience: bool) -> dict[str, Any]:
+    """Standard seals rank the full decision inputs. Experience seals use the original rows."""
+    if experience:
+        return dict(row)
+    fields = (
+        # Final-candidate identity and binding checks in the opening sealer.
+        "symbol", "expiration", "contract_symbol", "strategy_core",
+        "decision_now_utc", "same_symbol_ranking_context",
+        # Ordinary share and cash claims used before Wheel allocation.
+        "candidate_id", "code", "max_new_contracts", "covered_contracts_available",
+        "allocated_contracts", "contracts", "contract_count", "currency",
+        "cash_native_currency", "strike", "multiplier",
+    )
+    return {key: row[key] for key in fields if key in row}
+
+
+def _capture_opening_candidates(
+    rows: list[dict[str, Any]], *, experience: bool,
+) -> Iterator[dict[str, Any]]:
+    # Wheel reads only the claims. The standard sealer compares these two
+    # bindings by equality, then ranks the independently validated decisions.
+    previous: dict[str, Any] = {}
+    for row in rows:
+        captured = _capture_opening_candidate(row, experience=experience)
+        if not experience:
+            for field in ("strategy_core", "same_symbol_ranking_context"):
+                if field not in captured:
+                    continue
+                if field not in previous or previous[field] != captured[field]:
+                    previous[field] = deepcopy(captured[field])
+                captured[field] = previous[field]
+        yield captured
+
+
+def _take_candidate_rows(
+    captured: dict[str, list[dict[str, Any]]],
+) -> dict[str, Iterator[dict[str, Any]]]:
+    """Transfer the completed scan buffers to the sealer for one pass per mode."""
+    rows = {mode: iter(items) for mode, items in captured.items()}
+    captured.clear()
+    return rows
+
+
 @opening_snapshot_read_scope()
 def run_watchlist_pipeline_default(
     *,
@@ -731,17 +695,16 @@ def run_watchlist_pipeline_default(
     ) -> None:
         with capture_lock:
             captured_final_candidates.setdefault(str(mode), []).extend(
-                dict(item) for item in rows
+                _capture_opening_candidates(rows, experience=experience)
             )
 
     def _capture_candidate_decisions(
         mode: str,
         rows: list[dict[str, Any]],
     ) -> None:
+        captured = map(dict, rows) if experience else capture_opening_decisions(rows)
         with capture_lock:
-            captured_candidate_decisions.setdefault(str(mode), []).extend(
-                dict(item) for item in rows
-            )
+            captured_candidate_decisions.setdefault(str(mode), []).extend(captured)
 
     def _capture_runtime_context(
         portfolio_ctx: dict[str, Any] | None,
@@ -898,6 +861,13 @@ def run_watchlist_pipeline_default(
         and wheel_branches
         and required_data_snapshot_batch is not None
     ):
+        from src.application.wheel.capacity import (
+            build_shared_cash_capacity_fact,
+            build_shared_coverage_facts,
+            finalize_wheel_capacity,
+            finalize_wheel_put_capacity,
+        )
+
         branches_by_direction = {
             direction: [
                 dict(branch)
@@ -1072,7 +1042,7 @@ def run_watchlist_pipeline_default(
                             else {}
                         ),
                     )
-                    if cash_capacity_fact.get("status") != "available":
+                    if cash_capacity_fact.get("status") not in {"available", "partial"}:
                         raise ValueError("Wheel Put cash capacity is unavailable")
                 except Exception:
                     put_capture = _unavailable_wheel_capture(
@@ -1191,6 +1161,8 @@ def run_watchlist_pipeline_default(
             expected=existing_expected + wheel_expected,
             run_mode=run_mode,
         )
+    # Neither snapshot publisher needs the per-symbol CSV buffers after both scans.
+    del required_data_snapshot_batch
     expected_scopes_by_owner: dict[str, set[tuple[str, str, str]]] = {
         "opening": set(),
         "wheel": set(),
@@ -1359,8 +1331,9 @@ def run_watchlist_pipeline_default(
             strategy_policy_sha256=policy_hash,
             dependencies=dependencies,
             scan_statuses=normalized_statuses,
-            final_candidates=captured_final_candidates,
-            candidate_evaluations=captured_candidate_decisions,
+            final_candidates=_take_candidate_rows(captured_final_candidates),
+            candidate_evaluations=_take_candidate_rows(captured_candidate_decisions),
+            read_only=True,
             **({"capacity_fx_evidence": portfolio_snapshot["capacity_fx_evidence"]}
                if "capacity_fx_evidence" in portfolio_snapshot else {}),
             run_mode=run_mode,

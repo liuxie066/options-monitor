@@ -1,16 +1,19 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
-from contextvars import ContextVar
 from copy import deepcopy
+import gc
 import hashlib
+from io import BytesIO
+from itertools import zip_longest
 import json
 import math
+import zlib
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Iterable, Iterator, Mapping
+from typing import Any, Callable, Iterable, Iterator, Mapping
 
-from domain.domain.decision_state_fingerprint import canonical_sha256, opening_decision_hashes
+from domain.domain.decision_state_fingerprint import canonical_sha256, opening_decision_hashes, snapshot_content_sha256
 from domain.domain.engine import (
     evaluate_opening_candidate_policy,
     validate_candidate_decision_payload,
@@ -28,7 +31,10 @@ from domain.domain.strategy_core import evaluate_candidates, validate_strategy_i
 from domain.domain.strategy_identity import candidate_ranking_profile, ranking_profile_from_identities, validate_strategy_identity as validate_stored_identity
 from domain.domain.symbol_identity import symbol_market
 from domain.domain.risk_capacity import broker_capacity_binding
+from src.application.config_primitives import file_sha256
 from src.application.candidate_snapshot_contract import (
+    CANDIDATE_RUN_MODE_FIELDS,
+    _VALIDATED_OPENING_FILES,
     BENIGN_OPENING_NOT_APPLICABLE_REASONS as _BENIGN_ACCOUNT_NOT_APPLICABLE_REASONS,
     CandidateSnapshotContractError,
     OPENING_BROKER_SNAPSHOT_SCHEMA,
@@ -39,14 +45,17 @@ from src.application.candidate_snapshot_contract import (
 )
 from src.application.tick_run_workspace import (
     AccountRunConfigError,
+    AccountRunStateMismatch,
+    PackedStateBytes,
+    account_run_state_sha256_safely,
     read_account_run_state_bytes_safely,
     write_account_run_state_bytes_once_safely,
 )
 from src.application.payload_helpers import required_text
-from src.application.prepared_option_positions_context import exchange_rate_scalars_from_option_context
+from src.application.current_fx_run import exchange_rate_scalars_from_option_context
 from src.infrastructure.exchange_rates import exchange_rate_observation_status, project_exchange_rate_snapshot
-from functools import partial
-from src.application.payload_helpers import canonical_json_bytes_lines as _canonical_json_bytes
+from functools import lru_cache, partial
+from src.application.payload_helpers import canonical_json_bytes
 
 
 _required_text = partial(required_text, error=lambda m: OpeningCandidateSnapshotError(m))
@@ -110,6 +119,123 @@ def strategy_policy_hash(config: Mapping[str, Any]) -> str:
     )
 
 
+def _snapshot_decoder(*, read_only: bool = False) -> json.JSONDecoder:
+    # JSON only shares field names within one decode call. Keep them across
+    # batches, separate from the higher churn of contract IDs and hashes.
+    keys: dict[str, str] = {}
+    strings: dict[str, str] = {}
+    # These identifiers recur much later in ranking and scope rows.
+    references: dict[str, str] = {}
+    reference_fields = {"candidate_id", "contract_symbol", "decision_hash", "normalized_input_hash"}
+    bindings: dict[str, dict[bytes, Any]] = {}
+    shared_fields = (
+        "strategy_core",
+        "same_symbol_ranking_context",
+        "net_delivery_tier",
+        "primary_driver_labels",
+        "primary_drivers",
+    )
+    empty: list[Any] = []
+
+    def share_strings(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        if len(keys) >= 1024:
+            keys.clear()
+        if len(strings) >= 2048:
+            strings.clear()
+        row = {}
+        for key, value in pairs:
+            if isinstance(value, str):
+                if read_only and key in reference_fields and len(references) < 16384:
+                    value = references.setdefault(value, value)
+                else:
+                    value = strings.setdefault(value, value)
+            elif read_only and type(value) is list and not value:
+                value = empty
+            row[keys.setdefault(key, key)] = value
+        if read_only:
+            # Decisions are sorted by hashed candidate_id, so symbols interleave.
+            # Bound per-field exact JSON caches (distinguishing true, 1, 1.0, -0.0).
+            for field in shared_fields:
+                value = row.get(field)
+                if type(value) is dict or (type(value) is list and value):
+                    cache = bindings.setdefault(field, {})
+                    encoded = canonical_json_bytes(value)
+                    cached = cache.get(encoded)
+                    if cached is not None:
+                        row[field] = cached
+                    else:
+                        if len(cache) >= 256:
+                            cache.clear()
+                        cache[encoded] = value
+        return row
+
+    # Cache by the JSON token so signed zero survives and integers stay integers.
+    return json.JSONDecoder(object_pairs_hook=share_strings, parse_float=lru_cache(maxsize=512)(float))
+
+
+def _decode_snapshot_json(text: str) -> Any:
+    return _snapshot_decoder().decode(text)
+
+
+def _encode_and_adopt_snapshot(
+    payload: dict[str, Any], *, update_digest: Callable[[memoryview], None] | None = None,
+    read_only: bool = False,
+) -> bytes | PackedStateBytes:
+    """Replace private snapshot rows with verified JSON values as we encode them."""
+    decoder = _snapshot_decoder(read_only=read_only)
+
+    def checked_bytes(value: Any) -> tuple[bytes, Any]:
+        encoded = canonical_json_bytes(value)
+        decoded = decoder.decode(encoded.decode("utf-8"))
+        if decoded != value:
+            raise OpeningCandidateSnapshotError("opening candidate snapshot adoption mismatch")
+        return encoded, decoded
+
+    output = BytesIO()
+    blocks = []
+
+    def flush_block() -> None:
+        with output.getbuffer() as block:
+            if update_digest is not None:
+                update_digest(block)
+            blocks.append(zlib.compress(block, level=4))
+        output.seek(0)
+        output.truncate()
+
+    output.write(b"{")
+    batch_size = 16
+    for index, key in enumerate(sorted(payload)):
+        if index:
+            output.write(b",")
+        output.write(canonical_json_bytes(key))
+        output.write(b":")
+        value = payload[key]
+        if isinstance(value, list) and len(value) > batch_size:
+            # Top-level lists are built by the sealer. Release each batch's
+            # source objects before decoding the next one.
+            output.write(b"[")
+            for start in range(0, len(value), batch_size):
+                if start:
+                    output.write(b",")
+                chunk = slice(start, start + batch_size)
+                batch, value[chunk] = checked_bytes(value[chunk])
+                output.write(memoryview(batch)[1:-1])
+                if output.tell() >= 128 * 1024:
+                    flush_block()
+            output.write(b"]")
+        else:
+            encoded, payload[key] = checked_bytes(value)
+            output.write(encoded)
+    output.write(b"}\n")
+    if blocks:
+        flush_block()
+        return PackedStateBytes(tuple(blocks))
+    if update_digest is not None:
+        with output.getbuffer() as block:
+            update_digest(block)
+    return output.getvalue()
+
+
 def seal_opening_candidate_snapshot(
     *,
     base: Path,
@@ -128,8 +254,9 @@ def seal_opening_candidate_snapshot(
     run_mode: Mapping[str, Any],
     sealed_at: datetime | str | None = None,
     capacity_fx_evidence: Mapping[str, Any] | None | object = _CAPACITY_FX_NOT_PROVIDED,
+    read_only: bool = False,
 ) -> dict[str, Any]:
-    """Assemble, validate, and immutably publish one account-run snapshot."""
+    """Publish one snapshot. Read-only callers may receive shared strategy bindings."""
 
     run_id_norm = _required_text(run_id, "run_id")
     account_norm = _required_text(account, "account").lower()
@@ -195,6 +322,7 @@ def seal_opening_candidate_snapshot(
         risk_policy_hash=policy_hash,
         candidate_evaluations=candidate_evaluations,
     )
+    del candidate_evaluations
     ranked, ranking_inputs = _ranked_candidates(
         final_candidates,
         modes=modes,
@@ -203,6 +331,7 @@ def seal_opening_candidate_snapshot(
         authority=authority,
         market=market_norm,
     )
+    del final_candidates
     accepted_decision_ids = {
         str(item["candidate_id"])
         for item in decisions
@@ -226,7 +355,7 @@ def seal_opening_candidate_snapshot(
         strategy_results,
         scan_statuses=statuses,
     )
-    scope_results = _scope_results(statuses=statuses, decisions=decisions)
+    scope_results = list(_scope_results(statuses=statuses, decisions=decisions))
     seal_time = _timestamp(sealed_at or datetime.now(timezone.utc))
 
     scan_evidence_stats = build_scan_evidence_stats(
@@ -270,13 +399,16 @@ def seal_opening_candidate_snapshot(
         payload["capacity_fx_evidence"] = (
             dict(capacity_fx_evidence) if isinstance(capacity_fx_evidence, Mapping) else capacity_fx_evidence
         )
-    payload["content_sha256"] = canonical_sha256(payload)
-    encoded = _canonical_json_bytes(payload)
-    adopted = json.loads(encoded)
-    if adopted != payload:
-        raise OpeningCandidateSnapshotError("opening candidate snapshot adoption mismatch")
+    payload["content_sha256"] = snapshot_content_sha256(payload)
+    del decision_index, decisions, ranked, ranking_inputs, scope_results, accepted_decision_ids, ranked_candidate_ids
+    gc.collect()
+    observed = _VALIDATED_OPENING_FILES.get()
+    digest = hashlib.sha256() if observed is not None else None
+    encoded = _encode_and_adopt_snapshot(
+        payload, update_digest=digest.update if digest is not None else None, read_only=read_only,
+    )
     validate_opening_candidate_snapshot(
-        adopted,
+        payload,
         expected_run_id=run_id_norm,
         expected_account=account_norm,
         verify_dependency_root=Path(base).resolve(),
@@ -309,24 +441,41 @@ def seal_opening_candidate_snapshot(
         stored = read_account_run_state_bytes_safely(
             base=Path(base), run_id=run_id_norm, account=account_norm,
             name=OPENING_CANDIDATE_SNAPSHOT_FILE,
+            expected_bytes=encoded,
         )
+    except AccountRunStateMismatch as exc:
+        raise OpeningCandidateSnapshotError("opening candidate snapshot adoption mismatch") from exc
     except Exception as exc:
         raise OpeningCandidateSnapshotError("opening candidate snapshot is unavailable") from exc
     if stored != encoded:
         raise OpeningCandidateSnapshotError("opening candidate snapshot adoption mismatch")
     # Readback binds the validated JSON to disk. Its external sources may have changed.
     _verify_snapshot_sources(
-        adopted, adopted["dependencies"], base=Path(base).resolve(), run_id=run_id_norm, account=account_norm,
+        payload, payload["dependencies"], base=Path(base).resolve(), run_id=run_id_norm, account=account_norm,
     )
-    observed = _VALIDATED_OPENING_FILES.get()
-    if observed is not None:
-        observed[(Path(base).resolve(), run_id_norm, account_norm, True)] = hashlib.sha256(stored).digest()
-    return adopted
+    # Exact readback above binds the pre-compression digest to the stored file.
+    if observed is not None and digest is not None:
+        key = (account_dir / "state" / OPENING_CANDIDATE_SNAPSHOT_FILE, True)
+        observed[key] = (digest.digest(), canonical_json_bytes(_manifest_inputs(payload)))
+    # Match the key order a fresh reader sees on disk.
+    return dict(sorted(payload.items()))
 
 
-_VALIDATED_OPENING_FILES: ContextVar[dict[tuple[Path, str, str, bool], bytes] | None] = ContextVar(
-    "validated_opening_files", default=None,
-)
+def _manifest_inputs(payload: Mapping[str, Any]) -> dict[str, Any]:
+    """Keep only the metadata and selection scopes needed to publish the manifest."""
+    fields = CANDIDATE_RUN_MODE_FIELDS | {
+        "schema_version", "market", "account_config_sha256", "strategy_policy_sha256",
+        "content_sha256", "opening_status", "dependencies", "capacity_fx_evidence",
+    }
+    return {
+        **{key: payload[key] for key in fields if key in payload},
+        "scope_results": [row for row in payload["scope_results"] if row.get("scope") == "strategy"],
+        "selected_scopes": [
+            {"symbol": (row.get("facts") or {}).get("symbol") or row.get("symbol"),
+             "strategy_mode": row.get("strategy_mode")}
+            for row in ranked_opening_candidates(payload, copy_facts=False)
+        ],
+    }
 
 
 @contextmanager
@@ -346,44 +495,65 @@ def load_opening_candidate_snapshot(
     account: str,
     require_current_contract: bool = False,
 ) -> dict[str, Any]:
+    payload, _ = load_opening_candidate_snapshot_with_digest(
+        base=base, run_id=run_id, account=account, require_current_contract=require_current_contract,
+    )
+    return payload
+
+
+def load_opening_candidate_snapshot_with_digest(
+    *,
+    base: Path,
+    run_id: str,
+    account: str,
+    require_current_contract: bool = False,
+    for_manifest: bool = False,
+) -> tuple[dict[str, Any], str]:
+    """Return a fresh snapshot or publication inputs bound to the exact file digest."""
     run_id_norm = _required_text(run_id, "run_id")
     account_norm = _required_text(account, "account").lower()
+    root = Path(base).resolve()
+    observed = _VALIDATED_OPENING_FILES.get()
+    account_dir = root / "output_runs" / run_id_norm / "accounts" / account_norm
+    key = (account_dir / "state" / OPENING_CANDIDATE_SNAPSHOT_FILE, require_current_contract)
+    cached = observed.get(key) if observed is not None else None
+    file_args = dict(base=root, run_id=run_id_norm, account=account_norm,
+                     name=OPENING_CANDIDATE_SNAPSHOT_FILE)
+    projection = cached[1] if cached is not None and for_manifest else None
     try:
-        encoded = read_account_run_state_bytes_safely(
-            base=Path(base),
-            run_id=run_id_norm,
-            account=account_norm,
-            name=OPENING_CANDIDATE_SNAPSHOT_FILE,
-        )
-        payload = json.loads(encoded.decode("utf-8"))
+        if cached is not None and projection is not None and account_run_state_sha256_safely(**file_args) == cached[0]:
+            digest = cached[0]
+            payload = json.loads(projection)
+        else:
+            projection = None
+            encoded = read_account_run_state_bytes_safely(**file_args)
+            digest = hashlib.sha256(encoded).digest()
+            payload = _decode_snapshot_json(encoded.decode("utf-8"))
+            del encoded
     except Exception as exc:
         raise OpeningCandidateSnapshotError(
             "opening candidate snapshot is unavailable"
         ) from exc
     if not isinstance(payload, dict):
         raise OpeningCandidateSnapshotError("opening candidate snapshot must be an object")
-    root = Path(base).resolve()
-    observed = _VALIDATED_OPENING_FILES.get()
     reuse = observed is not None and payload.get("schema_version") == OPENING_SINGLE_INPUT_SNAPSHOT_SCHEMA
-    key = (root, run_id_norm, account_norm, require_current_contract)
-    if reuse:
-        digest = hashlib.sha256(encoded).digest()
-        if observed.get(key) == digest:
-            # Each reader has a fresh JSON object. Dependencies and FX are external
-            # to these bytes and must still be checked against their current files.
-            _verify_snapshot_sources(payload, _dependencies(payload["dependencies"]),
-                                     base=root, run_id=run_id_norm, account=account_norm)
-            return payload
-    validate_opening_candidate_snapshot(
-        payload,
-        expected_run_id=run_id_norm,
-        expected_account=account_norm,
-        verify_dependency_root=root,
-        require_current_contract=require_current_contract,
-    )
-    if reuse:
-        observed[key] = digest
-    return payload
+    if reuse and cached is not None and cached[0] == digest:
+        # Dependencies and FX are external to the unchanged snapshot bytes.
+        _verify_snapshot_sources(payload, _dependencies(payload["dependencies"]),
+                                 base=root, run_id=run_id_norm, account=account_norm)
+    else:
+        validate_opening_candidate_snapshot(
+            payload,
+            expected_run_id=run_id_norm,
+            expected_account=account_norm,
+            verify_dependency_root=root,
+            require_current_contract=require_current_contract,
+        )
+        if reuse:
+            observed[key] = (digest, None)
+    if for_manifest and projection is None:
+        payload = _manifest_inputs(payload)
+    return payload, digest.hex()
 
 
 def opening_candidate_input(decision: Mapping[str, Any]) -> dict[str, Any]:
@@ -541,7 +711,7 @@ def validate_opening_candidate_snapshot(
         _sha256(item.get(field), field)
     content_hash = str(item["content_sha256"])
     content = {key: value for key, value in item.items() if key != "content_sha256"}
-    if canonical_sha256(content) != content_hash:
+    if snapshot_content_sha256(content) != content_hash:
         raise OpeningCandidateSnapshotError("opening candidate snapshot content hash mismatch")
     _timestamp(item.get("sealed_at_utc"))
     if item.get("opening_status") not in OPENING_STATUSES:
@@ -611,19 +781,19 @@ def validate_opening_candidate_snapshot(
         raise OpeningCandidateSnapshotError("single-input decision requires its snapshot schema")
     for strategy_mode in {row.get("strategy_mode") for row in decisions if row.get("strategy_mode")}:
         _validate_core_scope(
-            [opening_candidate_input(row) for row in decisions if row.get("strategy_mode") == strategy_mode],
+            (opening_candidate_input(row) for row in decisions if row.get("strategy_mode") == strategy_mode),
             mode=_mode(strategy_mode), account=expected_account, market=_market(item.get("market")),
         )
     if broker_snapshot and authority["status"] != "available" and ranked:
         raise OpeningCandidateSnapshotError("unavailable broker authority cannot admit candidates")
-    candidate_ids = [str(row.get("candidate_id") or "") for row in decisions]
-    if any(not value for value in candidate_ids) or len(candidate_ids) != len(set(candidate_ids)):
+    decision_ids = {str(row.get("candidate_id") or "") for row in decisions}
+    if "" in decision_ids or len(decision_ids) != len(decisions):
         raise OpeningCandidateSnapshotError("opening candidate identities are invalid")
     decision_by_id: dict[str, dict[str, Any]] = {}
     validated_decision_ids: set[str] = set()
     accepted_decision_ids: set[str] = set()
     for raw_decision in decisions:
-        decision = dict(raw_decision)
+        decision = raw_decision if type(raw_decision) is dict else dict(raw_decision)
         candidate_id = str(decision.get("candidate_id") or "")
         decision_by_id[candidate_id] = decision
         # opening_candidate_snapshot.v1 historically allowed a minimal
@@ -682,7 +852,6 @@ def validate_opening_candidate_snapshot(
         if opening.get("accepted") is True:
             accepted_decision_ids.add(candidate_id)
 
-    decision_ids = set(candidate_ids)
     mode_positions: dict[str, int] = {}
     validated_ranked_ids: set[str] = set()
     for row in ranked:
@@ -797,17 +966,17 @@ def validate_opening_candidate_snapshot(
                 )
         expected_scopes = _scope_results(
             statuses=reconstructed_statuses,
-            decisions=[dict(row) for row in decisions],
+            decisions=decisions,
         )
-        if scopes != expected_scopes:
+        if any(actual != expected for actual, expected in zip_longest(scopes, expected_scopes)):
             raise OpeningCandidateSnapshotError(
                 "opening candidate scope results are inconsistent"
             )
         expected_results = _strategy_results(
             modes=[str(mode) for mode in modes],
             statuses=reconstructed_statuses,
-            ranked=[dict(row) for row in ranked],
-            decisions=[dict(row) for row in decisions],
+            ranked=ranked,
+            decisions=decisions,
             authority=authority,
         )
         if results != expected_results:
@@ -1164,7 +1333,7 @@ def dependency_from_file(
     return {
         "kind": _required_text(kind, "dependency kind"),
         "relpath": relpath,
-        "sha256": hashlib.sha256(target.read_bytes()).hexdigest(),
+        "sha256": file_sha256(target),
     }
 
 
@@ -1176,7 +1345,7 @@ def dependency_from_hash(*, kind: str, sha256: str) -> dict[str, Any]:
     }
 
 
-def _validate_core_scope(rows: list[dict[str, Any]], *, mode: str, account: str, market: str) -> str:
+def _validate_core_scope(rows: Iterable[dict[str, Any]], *, mode: str, account: str, market: str) -> str:
     identities = []
     try:
         for row in rows:
@@ -1189,6 +1358,81 @@ def _validate_core_scope(rows: list[dict[str, Any]], *, mode: str, account: str,
         return ranking_profile_from_identities(identities)
     except ValueError as exc:
         raise OpeningCandidateSnapshotError(str(exc)) from exc
+
+
+def _same_input_items(left: Any, right: Any) -> bool:
+    # Equality alone can conflate distinct fingerprints, e.g. True and 1.
+    if type(left) is not dict or type(right) is not dict:
+        return False
+    if left is right:
+        return True
+    return len(left) == len(right) and all(
+        key is other_key and value is other_value
+        for (key, value), (other_key, other_value) in zip(left.items(), right.items())
+    )
+
+
+def capture_opening_decision(record: Mapping[str, Any]) -> dict[str, Any]:
+    """Keep one private input per standard scan decision when both copies agree."""
+    captured = dict(record)
+    opening = captured.get("opening_decision")
+    supplied = captured.get("normalized_input")
+    if type(opening) is dict and _same_input_items(supplied, opening.get("normalized_input")):
+        # Detach from both adapter dictionaries before retaining the shared copy.
+        facts = dict(supplied)
+        captured["normalized_input"] = facts
+        captured["opening_decision"] = {**opening, "normalized_input": facts}
+    return captured
+
+
+def capture_opening_decisions(records: Iterable[Mapping[str, Any]]) -> Iterator[dict[str, Any]]:
+    """Compact a symbol's private, read-only inputs until standard sealing."""
+    bindings: dict[str, tuple[bytes, dict[str, Any]]] = {}
+    empty: list[Any] = []
+    numbers: dict[str, float] = {}
+    strings: dict[str, str] = {}
+    for record in records:
+        captured = capture_opening_decision(record)
+        facts = captured.get("normalized_input")
+        if facts is record.get("normalized_input"):
+            # Leave mismatched adapter inputs untouched for the sealer to reject.
+            yield captured
+            continue
+        for field in ("strategy_core", "same_symbol_ranking_context"):
+            identity = facts.get(field)
+            if type(identity) is dict:
+                try:
+                    encoded = canonical_json_bytes(identity)
+                except (TypeError, ValueError):
+                    facts[field] = deepcopy(identity)
+                    continue
+                previous = bindings.get(field)
+                if previous is None or previous[0] != encoded or identity != previous[1]:
+                    shared = deepcopy(identity)
+                    bindings[field] = (encoded, shared)
+                    facts[field] = shared
+                else:
+                    facts[field] = previous[1]
+        for key, value in facts.items():
+            if type(value) is list and not value:
+                facts[key] = empty
+            elif type(value) is str:
+                if len(strings) >= 1024:
+                    strings.clear()
+                facts[key] = strings.setdefault(value, value)
+            elif type(value) is float and math.isfinite(value):
+                if len(numbers) >= 512:
+                    numbers.clear()
+                facts[key] = numbers.setdefault(value.hex(), value)
+        opening = captured.get("opening_decision")
+        if type(opening) is dict and type(opening.get("rejects")) is list and not opening["rejects"]:
+            opening["rejects"] = empty
+        yield captured
+
+
+def _evaluation_input(record: Mapping[str, Any]) -> dict[str, Any]:
+    facts = record.get("normalized_input")
+    return facts if type(facts) is dict else dict(facts or {})
 
 
 def _snapshot_decisions(
@@ -1245,23 +1489,23 @@ def _snapshot_decisions(
     else:
         for raw_mode, rows in candidate_evaluations.items():
             mode = _mode(raw_mode)
-            materialized = [dict(item or {}) for item in rows]
-            if mode not in expected_modes and materialized:
-                raise OpeningCandidateSnapshotError(
-                    "candidate decision strategy scope was not scanned"
-                )
-            if mode in expected_modes:
-                evaluation_rows.setdefault(mode, []).extend(materialized)
+            target = evaluation_rows.setdefault(mode, []) if mode in expected_modes else None
+            for item in rows:
+                if target is None:
+                    raise OpeningCandidateSnapshotError(
+                        "candidate decision strategy scope was not scanned"
+                    )
+                target.append(dict(item or {}))
 
     out: list[dict[str, Any]] = []
     index: dict[tuple[str, str, str, str], dict[str, Any]] = {}
     for mode, rows in evaluation_rows.items():
         _validate_core_scope(
-            [dict(record.get("normalized_input") or {}) for record in rows],
+            (_evaluation_input(record) for record in rows),
             mode=mode, account=account, market=market,
         )
         for record in rows:
-            normalized = dict(record.get("normalized_input") or {})
+            normalized = _evaluation_input(record)
             validate_strategy_identity(normalized, mode=mode, account=account, market=market.lower())
             decision_scope = (
                 _required_text(normalized.get("symbol"), "candidate symbol").upper(),
@@ -1294,13 +1538,7 @@ def _snapshot_decisions(
                     "opening candidate normalized input mismatch"
                 )
             decision_hash, normalized_input_hash = opening_decision_hashes(opening)
-            # Scan adapters pass shallow copies. Equal Python values alone can
-            # have different fingerprints (e.g. True and 1).
-            same_items = type(decision_input) is dict and len(normalized) == len(decision_input) and all(
-                key is other_key and value is other_value
-                for (key, value), (other_key, other_value) in zip(normalized.items(), decision_input.items())
-            )
-            if not same_items and canonical_sha256(normalized) != normalized_input_hash:
+            if not _same_input_items(normalized, decision_input) and canonical_sha256(normalized) != normalized_input_hash:
                 raise OpeningCandidateSnapshotError(
                     "opening candidate normalized input mismatch"
                 )
@@ -1334,6 +1572,8 @@ def _snapshot_decisions(
             }
             out.append(decision)
             index[key] = decision
+        # The snapshot now owns the validated decisions for this mode.
+        rows.clear()
     out.sort(key=lambda row: (str(row.get("strategy_mode")), str(row.get("candidate_id"))))
     return out, index
 
@@ -1363,7 +1603,8 @@ def _ranked_candidates(
                 raise OpeningCandidateSnapshotError(
                     "final candidate is not accepted by opening policy"
                 )
-            normalized = dict(opening_candidate_input(decision))
+            # Ranking and explanation isolate template inputs before invoking them.
+            normalized = opening_candidate_input(decision)
             if final_row.get("strategy_core") != normalized.get("strategy_core"):
                 raise OpeningCandidateSnapshotError("final candidate strategy identity mismatch")
             if final_row.get("decision_now_utc") != normalized.get("decision_now_utc"):
@@ -1378,9 +1619,9 @@ def _ranked_candidates(
             ],
             "profile": profile,
         }
-        explanations = explain_ranked_candidates(source_rows, mode=mode)
+        explanations = explain_ranked_candidates(source_rows, mode=mode, read_only=True)
         for mode_rank, ranked_row in enumerate(
-            rank_candidates(source_rows, mode=mode),
+            rank_candidates(source_rows, mode=mode, read_only=True),
             start=1,
         ):
             key = _contract_key(mode, ranked_row)
@@ -1579,61 +1820,55 @@ def _opening_status(
 def _scope_results(
     *,
     statuses: list[dict[str, Any]],
-    decisions: list[dict[str, Any]],
-) -> list[dict[str, Any]]:
-    out: list[dict[str, Any]] = []
-    for status in statuses:
-        out.append(
-            {
-                "scope": "strategy",
-                "symbol": status["symbol"],
-                "strategy_mode": status["strategy_mode"],
-                "status": status["status"],
-                "reason_code": status.get("reason") or None,
-                **({"reason_detail": status["detail"]} if "detail" in status else {}),
-                "quote_snapshot_id": status.get("quote_snapshot_id"),
-                "quote_receipt_relpath": status.get("quote_receipt_relpath"),
-                **required_data_coverage_fields(status),
-            }
+    decisions: list[Mapping[str, Any]],
+) -> Iterator[dict[str, Any]]:
+    # Preserve the snapshot order (contract before strategy). Sort references
+    # so validation can compare one projected row at a time.
+    def contract_order(decision):
+        facts = opening_candidate_input(decision)
+        return (
+            str(decision.get("strategy_mode")), str(facts.get("symbol")),
+            str(facts.get("expiration")), str(facts.get("contract_symbol")),
         )
-    for decision in decisions:
+
+    for decision in sorted(decisions, key=contract_order):
         normalized = opening_candidate_input(decision)
-        opening = dict(decision.get("opening_decision") or {})
+        opening = decision.get("opening_decision") or {}
         rejects = [dict(item) for item in opening.get("rejects") or []]
-        out.append(
-            {
-                "scope": "contract",
-                "candidate_id": decision.get("candidate_id"),
-                "symbol": normalized.get("symbol"),
-                "strategy_mode": decision.get("strategy_mode"),
-                "expiration": normalized.get("expiration"),
-                "option_type": normalized.get("option_type"),
-                "strike": normalized.get("strike"),
-                "contract_symbol": normalized.get("contract_symbol"),
-                **required_data_coverage_fields(normalized),
-                "status": "accepted" if opening.get("accepted") is True else "rejected",
-                "reason_codes": sorted(
-                    {
-                        str(item.get("reason") or "")
-                        for item in rejects
-                        if str(item.get("reason") or "")
-                    }
-                ),
-                "rejects": rejects,
-                "normalized_input_hash": decision.get("normalized_input_hash"),
-                "decision_hash": decision.get("decision_hash"),
-            }
-        )
-    return sorted(
-        out,
-        key=lambda row: (
-            str(row.get("scope")),
-            str(row.get("strategy_mode")),
-            str(row.get("symbol")),
-            str(row.get("expiration")),
-            str(row.get("contract_symbol")),
-        ),
-    )
+        yield {
+            "scope": "contract",
+            "candidate_id": decision.get("candidate_id"),
+            "symbol": normalized.get("symbol"),
+            "strategy_mode": decision.get("strategy_mode"),
+            "expiration": normalized.get("expiration"),
+            "option_type": normalized.get("option_type"),
+            "strike": normalized.get("strike"),
+            "contract_symbol": normalized.get("contract_symbol"),
+            **required_data_coverage_fields(normalized),
+            "status": "accepted" if opening.get("accepted") is True else "rejected",
+            "reason_codes": sorted(
+                {
+                    str(item.get("reason") or "")
+                    for item in rejects
+                    if str(item.get("reason") or "")
+                }
+            ),
+            "rejects": rejects,
+            "normalized_input_hash": decision.get("normalized_input_hash"),
+            "decision_hash": decision.get("decision_hash"),
+        }
+    for status in sorted(statuses, key=lambda row: (str(row["strategy_mode"]), str(row["symbol"]))):
+        yield {
+            "scope": "strategy",
+            "symbol": status["symbol"],
+            "strategy_mode": status["strategy_mode"],
+            "status": status["status"],
+            "reason_code": status.get("reason") or None,
+            **({"reason_detail": status["detail"]} if "detail" in status else {}),
+            "quote_snapshot_id": status.get("quote_snapshot_id"),
+            "quote_receipt_relpath": status.get("quote_receipt_relpath"),
+            **required_data_coverage_fields(status),
+        }
 
 
 def _dependencies(rows: Iterable[Mapping[str, Any]]) -> list[dict[str, Any]]:
@@ -1713,7 +1948,7 @@ def _verify_dependency_files(
             raise OpeningCandidateSnapshotError(
                 f"opening candidate dependency is missing: {item['kind']}"
             )
-        if hashlib.sha256(target.read_bytes()).hexdigest() != item["sha256"]:
+        if file_sha256(target) != item["sha256"]:
             raise OpeningCandidateSnapshotError(
                 f"opening candidate dependency hash mismatch: {item['kind']}"
             )
@@ -1889,6 +2124,7 @@ __all__ = [
     "dependency_from_file",
     "dependency_from_hash",
     "load_opening_candidate_snapshot",
+    "load_opening_candidate_snapshot_with_digest",
     "ranked_opening_candidate_decisions",
     "ranked_opening_candidates",
     "rejected_opening_candidate_decisions",

@@ -191,6 +191,63 @@ def strategy_metadata_has_owner(metadata: Mapping[str, Any]) -> bool:
                 or value.wheel_call_allocations)
 
 
+def _narrow_multi_wheel_call_candidates(
+    by_id: Mapping[str, Mapping[str, Any]],
+    ids: tuple[str, ...],
+) -> TradeAttributionResolution | None:
+    """Narrow multiple Wheel Call branches only when one uniquely clears all gates."""
+    intent_conflict_reasons = {
+        "multiple_or_invalid_wheel_intents",
+        "wheel_intent_fill_mismatch_or_consumed",
+    }
+    values = list(by_id.values())
+    if not values or any(
+        c.get("strategy") != "wheel"
+        or intent_conflict_reasons.intersection(c.get("reason_codes") or ())
+        for c in values
+    ):
+        return None
+    scan_matched = [c for c in values if c.get("scan_recommendation_matched") is True]
+    if len(scan_matched) != 1:
+        return None
+    winner = scan_matched[0]
+    if any(c is not winner and c.get("intent_id") for c in values):
+        return None
+    rec = winner.get("scan_recommendation")
+    if (
+        winner.get("meets_cost_floor") is not True
+        or not isinstance(rec, Mapping)
+        or rec.get("scan_complete") is not True
+        or rec.get("all_candidates_scanned") is not True
+        or rec.get("covers_fill") is not True
+    ):
+        return None
+    winner_reasons = set(winner.get("reason_codes") or ())
+    if winner.get("eligible") is True and not winner_reasons:
+        return TradeAttributionResolution(
+            "pending",
+            ids,
+            selected_candidate_id=str(winner["candidate_id"]),
+            reason_codes=("awaiting_ledger_commit", "wheel_call_narrowed_by_cost_floor_and_scan"),
+        )
+    if (
+        winner.get("capacity_evidence_complete") is not True
+        and "capacity_authority_unavailable" in winner_reasons
+        and all(
+            code in {"capacity_authority_unavailable", "position_snapshot_unavailable"}
+            or code.startswith(("missing:", "invalid:", "snapshot_"))
+            for code in winner_reasons
+        )
+    ):
+        return TradeAttributionResolution(
+            "pending",
+            ids,
+            selected_candidate_id=None,
+            reason_codes=("capacity_authority_unavailable", "wheel_call_narrowed_by_cost_floor_and_scan"),
+        )
+    return None
+
+
 def resolve_trade_attribution(
     *,
     candidates: tuple[Mapping[str, Any], ...],
@@ -224,15 +281,53 @@ def resolve_trade_attribution(
             targets = {target} | {"wheel:" + item["wheel_branch_id"]
                 for item in existing.get("wheel_call_allocations") or []}
             # Missing evidence cannot disprove a durable relationship.
-            acknowledged = set(existing.get("acknowledged_candidate_ids") or []) if existing.get("origin") == "manual" else set()
+            rule_narrowed = existing.get("origin") in {"rule", "intent"} and bool(existing.get("narrowing_basis"))
+            acknowledged = (
+                set(existing.get("acknowledged_candidate_ids") or [])
+                if existing.get("origin") == "manual" or rule_narrowed
+                else set()
+            )
             # A manual Wheel assignment already chooses among stock branches.
-            # New branch possibilities alone do not contradict that choice;
-            # explicit intent/Combo evidence and real capacity conflicts still do.
-            conflicts = [key for key in ids if key != target and key not in acknowledged
+            # A durable rule-narrowed Wheel Call assignment acknowledges its
+            # competing branches at decision time, unless explicit intent/Combo
+            # evidence or real capacity conflicts appear.
+            intent_conflict_reasons = {
+                "multiple_or_invalid_wheel_intents",
+                "wheel_intent_fill_mismatch_or_consumed",
+            }
+            def _is_exhausted_wheel_competitor(candidate: Mapping[str, Any]) -> bool:
+                raw_reasons = candidate.get("reason_codes")
+                if not isinstance(raw_reasons, (list, tuple, set, frozenset)) or not all(
+                    isinstance(code, str) for code in raw_reasons
+                ):
+                    return False
+                return (
+                    candidate.get("strategy") == "wheel"
+                    and candidate.get("intent_id") in (None, "")
+                    and not intent_conflict_reasons.intersection(raw_reasons)
+                    and candidate.get("eligible") is False
+                    and "wheel_branch_capacity_exceeded" in raw_reasons
+                    and "wheel_branch_capacity_unavailable" not in raw_reasons
+                )
+
+            conflicts = [key for key in ids if key != target
+                and not (
+                    key in acknowledged
+                    and (
+                        existing.get("origin") == "manual"
+                        or (
+                            rule_narrowed
+                            and by_id[key].get("strategy") == "wheel"
+                            and not by_id[key].get("intent_id")
+                            and not intent_conflict_reasons.intersection(by_id[key].get("reason_codes") or [])
+                        )
+                    )
+                )
                 and not (existing.get("origin") == "manual" and existing.get("strategy") == "wheel"
                     and by_id[key].get("strategy") == "wheel" and not by_id[key].get("intent_id")
-                    and not {"multiple_or_invalid_wheel_intents", "wheel_intent_fill_mismatch_or_consumed"}
-                        .intersection(by_id[key].get("reason_codes") or []))]
+                    and not intent_conflict_reasons.intersection(by_id[key].get("reason_codes") or []))
+                and not (existing.get("origin") == "rule" and existing.get("strategy") == "wheel"
+                    and _is_exhausted_wheel_competitor(by_id[key]))]
             if conflicts:
                 return TradeAttributionResolution("conflict", ids, reason_codes=("late_competing_evidence",))
             capacity_conflicts = {"competing_fills_exceed_capacity", "competing_fills_exceed_intent_remainder",
@@ -249,6 +344,9 @@ def resolve_trade_attribution(
     if not ids:
         return TradeAttributionResolution("ordinary", reason_codes=("no_strategy_candidate",))
     if len(ids) != 1:
+        narrowed = _narrow_multi_wheel_call_candidates(by_id, ids)
+        if narrowed is not None:
+            return narrowed
         return TradeAttributionResolution("pending", ids, reason_codes=("multiple_strategy_candidates",))
     candidate = by_id[ids[0]]
     reasons = tuple(sorted(set(candidate.get("reason_codes") or ())))

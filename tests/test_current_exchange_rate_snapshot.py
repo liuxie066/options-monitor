@@ -132,11 +132,52 @@ def test_missing_trading_session_or_unknown_calendar_cannot_carry(tmp_path: Path
     monkeypatch.setattr(fx, "fetch_market_exchange_rates", lambda: None)
 
     gap = fx.current_exchange_rate_snapshot(cache_path=path, now=_at(9, 30, 9, 29), write_cache=False)
-    unknown = fx.current_exchange_rate_snapshot(
-        cache_path=path, now=datetime(2027, 1, 1, tzinfo=timezone.utc), write_cache=False,
-    )
     assert gap["pairs"]["USDCNY"]["quality"] == "unavailable"
-    assert unknown["pairs"]["USDCNY"]["quality"] == "unavailable"
+    assert gap["pairs"]["USDCNY"]["reason"] == "trading_session_gap"
+
+    dec31_2027 = datetime(2027, 12, 31, 15, 0, tzinfo=_CN).astimezone(timezone.utc)
+    _cache(path, USDCNY=_row(7.2, dec31_2027))
+    unknown_2028 = fx.current_exchange_rate_snapshot(
+        cache_path=path, now=datetime(2028, 1, 1, 2, 0, tzinfo=timezone.utc), write_cache=False,
+    )
+    assert unknown_2028["pairs"]["USDCNY"]["quality"] == "unavailable"
+    assert unknown_2028["pairs"]["USDCNY"]["reason"] == "calendar_or_timestamp_unknown"
+
+
+def test_cross_year_2026_to_2027_carry_and_reopening(tmp_path: Path, monkeypatch) -> None:
+    path = tmp_path / "rate_cache.json"
+    quoted = datetime(2026, 12, 31, 15, 0, tzinfo=_CN).astimezone(timezone.utc)
+    _cache(path, USDCNY=_row(7.2, quoted), HKDCNY=_row(0.92, quoted))
+    monkeypatch.setattr(fx, "fetch_market_exchange_rates", lambda: None)
+
+    for evaluated in (
+        datetime(2027, 1, 1, 10, 0, tzinfo=_CN).astimezone(timezone.utc),
+        datetime(2027, 1, 4, 9, 29, tzinfo=_CN).astimezone(timezone.utc),
+    ):
+        snap = fx.current_exchange_rate_snapshot(cache_path=path, now=evaluated, write_cache=False)
+        assert {row["quality"] for row in snap["pairs"].values()} == {"holiday_carried"}
+        assert snap["rates"] == {"USDCNY": 7.2, "HKDCNY": 0.92}
+
+    reopened = fx.current_exchange_rate_snapshot(
+        cache_path=path,
+        now=datetime(2027, 1, 4, 9, 30, tzinfo=_CN).astimezone(timezone.utc),
+        write_cache=False,
+    )
+    assert {row["quality"] for row in reopened["pairs"].values()} == {"unavailable"}
+    assert {row["reason"] for row in reopened["pairs"].values()} == {"trading_session_gap"}
+    assert reopened["rates"] == {}
+
+
+def test_2027_weekday_observation_status_max_age_hours_boundary() -> None:
+    quoted = datetime(2027, 3, 10, 10, 0, tzinfo=_CN).astimezone(timezone.utc)
+    snapshot = {
+        "schema_version": 2,
+        "pairs": {"USDCNY": _row(7.2, quoted), "HKDCNY": _row(0.92, quoted)},
+    }
+    within = datetime(2027, 3, 10, 14, 0, tzinfo=_CN).astimezone(timezone.utc)
+    beyond = datetime(2027, 3, 10, 14, 1, tzinfo=_CN).astimezone(timezone.utc)
+    assert fx.exchange_rate_observation_status(snapshot, max_age_hours=4, now=within) == "ready"
+    assert fx.exchange_rate_observation_status(snapshot, max_age_hours=4, now=beyond) == "unavailable_stale"
 
 
 def test_foreign_currency_holiday_does_not_close_cny_market(tmp_path: Path, monkeypatch) -> None:

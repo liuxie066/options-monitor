@@ -20,6 +20,7 @@ from src.application.reports.registry import (
 from src.application.reports.runner import ReportRunContext, execute_report
 from src.application.reports.store import get_run, list_runs, read_run_artifact
 from src.application.runtime_paths import resolve_runtime_root
+from src.interfaces.cli.cli_runtime import emit_json, is_json_mode
 
 
 _RUN_STATUS_TEXT = {"succeeded": "成功", "failed": "失败", "running": "运行中"}
@@ -42,6 +43,7 @@ def add_report_commands(subparsers: argparse._SubParsersAction) -> None:
     run.add_argument("report_id")
     run.add_argument("--dry-run", action="store_true", help="只生成并打印，不写运行目录或历史")
     run.add_argument("--no-deliver", action="store_true", help="只生成本地报告，不投递到外部渠道")
+    run.add_argument("--no-analysis", action="store_true", help="跳过周报 AI 分析，仅生成确定性主报告")
     run.add_argument("--runtime-root", default=None)
     run.add_argument("--configs-root", default=None, help="显式使用本地 user.*.json；默认读取 runtime config")
     run.add_argument("--prices-file", default=None, help="显式 JSON 价格文件；默认读取 output_runs 最近成功扫描的冻结行情")
@@ -58,7 +60,7 @@ def add_report_commands(subparsers: argparse._SubParsersAction) -> None:
     show = report_sub.add_parser("show", help="查看某次运行与产物")
     show.add_argument("report_id")
     show.add_argument("run_id")
-    show.add_argument("--artifact", default=None, help="产物文件名；默认 markdown 报告")
+    show.add_argument("--artifact", default=None, help="产物文件名；默认正文或原始数据")
     show.add_argument("--runtime-root", default=None)
     show.add_argument("--json", action="store_true")
 
@@ -158,6 +160,8 @@ def _handle_run(args: argparse.Namespace, *, runtime_root: Path, configs_root: P
         command.append("--dry-run")
     if args.no_deliver:
         command.append("--no-deliver")
+    if getattr(args, "no_analysis", False):
+        command.append("--no-analysis")
     if prices_file is not None:
         command.extend(["--prices-file", str(prices_file)])
     if evidence_file is not None:
@@ -177,6 +181,7 @@ def _handle_run(args: argparse.Namespace, *, runtime_root: Path, configs_root: P
         trigger=args.trigger,
         dry_run=bool(args.dry_run),
         deliver=not args.no_deliver,
+        run_analysis=False if getattr(args, "no_analysis", False) else None,
     )
     if args.dry_run:
         if args.json:
@@ -199,19 +204,18 @@ def _handle_run(args: argparse.Namespace, *, runtime_root: Path, configs_root: P
         f"{item['name']}（{_human_bytes(int(item.get('bytes') or 0))}）" for item in result.get("artifacts") or []
     )
     delivery = result.get("delivery")
-    sys.stdout.write(
-        "\n".join(
-            [
-                f"{definition.report_id}（{definition.display_name}）运行成功",
-                f"run_id：{result['run_id']}",
-                f"目录：{result['run_dir']}",
-                f"产物：{artifacts or '无'}",
-                f"摘要：{_summary_text(result.get('summary') or {})}",
-                f"投递：{_delivery_text(delivery)}",
-            ]
-        )
-        + "\n"
-    )
+    lines = [
+        f"{definition.report_id}（{definition.display_name}）运行成功",
+        f"run_id：{result['run_id']}",
+        f"目录：{result['run_dir']}",
+        f"产物：{artifacts or '无'}",
+        f"摘要：{_summary_text(result.get('summary') or {})}",
+        f"投递：{_delivery_text(delivery)}",
+    ]
+    analysis = result.get("analysis")
+    if isinstance(analysis, dict):
+        lines.append(f"AI 分析：{_analysis_text(analysis)}")
+    sys.stdout.write("\n".join(lines) + "\n")
     if delivery_failed(delivery):
         sys.stderr.write(f"投递失败：{(delivery or {}).get('message') or '未知错误'}\n")
         return 1
@@ -272,9 +276,8 @@ def _handle_show(args: argparse.Namespace, *, runtime_root: Path) -> int:
 
 def _handle_schedule(args: argparse.Namespace) -> int:
     payload = schedule_payload()
-    if args.format == "json":
-        sys.stdout.write(json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
-        return 0
+    if args.format == "json" or is_json_mode():
+        return emit_json(payload)
     lines = [
         f"报告调度描述（时区：{payload['timezone']}；{payload['weekday_convention']}）",
         "",
@@ -443,6 +446,18 @@ def _delivery_text(delivery: dict[str, Any] | None) -> str:
     return f"{channel} {status or '未执行'}"
 
 
+def _analysis_text(analysis: dict[str, Any]) -> str:
+    status = str(analysis.get("status") or "unknown")
+    message = str(analysis.get("message") or analysis.get("reason_code") or "").strip()
+    if status == "succeeded":
+        return f"已完成（{message}）" if message else "已完成"
+    if status == "skipped":
+        return f"已跳过：{message}" if message else "已跳过"
+    if status == "partial":
+        return f"部分完成：{message}" if message else "部分完成"
+    return f"失败（主报告不受影响）：{message or '未知原因'}"
+
+
 def _render_table(headers: list[str], rows: list[list[str]]) -> str:
     widths = [
         max([_display_width(header)] + [_display_width(row[index]) for row in rows])
@@ -474,8 +489,7 @@ def _human_bytes(value: int) -> str:
 
 
 def _print(payload: dict[str, Any]) -> int:
-    sys.stdout.write(json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
-    return 0 if payload.get("ok", True) else 2
+    return emit_json(payload)
 
 
 __all__ = ["add_report_commands", "handle_report_command"]

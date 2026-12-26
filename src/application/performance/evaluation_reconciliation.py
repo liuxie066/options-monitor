@@ -215,7 +215,7 @@ def reconcile_sources(snapshot, facts, *, projection, option_lots, assigned, acc
             missing.append("effective_trade_projection_conflict")
         if not proofs or any(not isinstance(r.get("complete_for"), list) or not all(isinstance(k, str) for k in r["complete_for"])
                              or not SOURCE_KINDS <= set(r["complete_for"])
-                             or r.get("status") != "completeness_proven" or not r.get("evidence_refs") for r in proofs):
+                             or r.get("status") != "completeness_proven" or not has_evidence_refs(r) for r in proofs):
             missing.append("source_completeness_unproven")
         if not proofs or any(r.get("fx_activity") != "none" or r.get("assets_currency") != account["currency"] for r in proofs):
             missing.append("fx_attribution_policy_or_evidence_pending")

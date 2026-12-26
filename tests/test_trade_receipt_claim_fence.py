@@ -12,7 +12,6 @@ from src.application.trades.inbox_authority import resolve_execution_inbox_path
 from src.application.trades.order_fee_sync import recover_order_fee_targets
 
 
-
 def _advance_retry_clock(monkeypatch, seconds=61):
     after_due = time.time() + seconds
     monkeypatch.setattr(inbox.time, "time", lambda: after_due)
@@ -383,9 +382,13 @@ def test_pm_enrichment_suppression_consumes_internal_claim_only(tmp_path, monkey
         value = claim_fn(*args, **kwargs)
         return {**value, "association_enrichment": claim_enrichment}
     monkeypatch.setattr(auto_intake, "claim_trade_payload", claim)
-    monkeypatch.setattr(auto_intake, "is_portfolio_management_enabled", lambda _: True)
+    monkeypatch.setattr(auto_intake, "is_portfolio_management_enabled", lambda _: True, raising=False)
     result = _process(repo, tmp_path, "stock", payload, None)
-    assert ("portfolio_refresh_intent" in result) is (not claim_enrichment)
+    assert "portfolio_refresh_intent" not in result
     path = resolve_execution_inbox_path(repo, tmp_path / "unused.sqlite3")
     saved = inbox.read_trade_payload(path, inbox_id=result["inbox_id"])
-    assert (saved["portfolio_refresh_intent_json"] is not None) is (not claim_enrichment)
+    assert saved["portfolio_refresh_intent_json"] is None
+
+
+from tests.pm_legacy_fixture import no_pm_refresh
+pytestmark = pytest.mark.usefixtures("no_pm_refresh")

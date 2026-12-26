@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 from copy import deepcopy
 from functools import lru_cache
@@ -49,6 +50,42 @@ def load_bot_config(
         raise _config_read_error(path, exc) from exc
 
 
+def load_bot_config_with_status(
+    *,
+    config_path: str | Path | None = None,
+    repo_root: str | Path | None = None,
+    missing_ok: bool = False,
+) -> tuple[Path, dict[str, Any], bool]:
+    """Load Bot config and report whether a config file was actually read."""
+    path = (
+        _resolve_path(config_path)
+        if config_path is not None and str(config_path).strip()
+        else default_bot_config_path(repo_root=repo_root)
+    )
+    try:
+        info = path.stat()
+        return (
+            path,
+            deepcopy(
+                _read_bot_config(
+                    path,
+                    (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns),
+                )
+            ),
+            True,
+        )
+    except FileNotFoundError:
+        if missing_ok:
+            return path, {}, False
+        raise AgentToolError(
+            code="CONFIG_ERROR",
+            message=f"Bot config not found: {path}",
+            hint="Run ./om config build-bot --source yaml, or pass --bot-config explicitly.",
+        ) from None
+    except OSError as exc:
+        raise _config_read_error(path, exc) from exc
+
+
 @lru_cache(maxsize=32)
 def _read_bot_config(path: Path, file_state: tuple[int, ...]) -> dict[str, Any]:
     try:
@@ -74,6 +111,84 @@ def _config_read_error(path: Path, exc: Exception) -> AgentToolError:
         message=f"failed to read Bot config: {path}",
         details={"error": f"{type(exc).__name__}: {exc}"},
     )
+
+
+def load_bot_read_scope(*, config_path: str | Path, primary_market: str) -> tuple[frozenset[str], str]:
+    """Validated channel grant and config generation; never sourced from a model turn."""
+    if primary_market not in {"us", "hk"}:
+        raise ValueError("invalid primary market")
+    path = (
+        _resolve_path(config_path)
+        if config_path is not None and str(config_path).strip()
+        else default_bot_config_path(repo_root=None)
+    )
+    try:
+        before = path.stat()
+        raw = path.read_bytes()
+        after = path.stat()
+    except FileNotFoundError:
+        raise AgentToolError(
+            code="CONFIG_ERROR",
+            message=f"Bot config validation failed: {path}",
+            details={"error": "bot_config_not_found"},
+        ) from None
+    except OSError as exc:
+        raise AgentToolError(
+            code="CONFIG_ERROR",
+            message=f"Bot config validation failed: {path}",
+            details={"error": "invalid_bot_config"},
+        ) from exc
+    if (
+        before.st_dev,
+        before.st_ino,
+        before.st_mtime_ns,
+        before.st_size,
+    ) != (
+        after.st_dev,
+        after.st_ino,
+        after.st_mtime_ns,
+        after.st_size,
+    ):
+        raise ValueError("Bot config changed while reading")
+    try:
+        payload = json.loads(raw.decode("utf-8"))
+    except Exception as exc:
+        raise AgentToolError(
+            code="CONFIG_ERROR",
+            message=f"Bot config validation failed: {path}",
+            details={"error": "invalid_bot_config"},
+        ) from exc
+    if not isinstance(payload, dict):
+        raise AgentToolError(
+            code="CONFIG_ERROR",
+            message=f"Bot config validation failed: {path}",
+            details={"error": "invalid_bot_config"},
+        )
+    try:
+        validate_bot_config(payload)
+    except SystemExit as exc:
+        detail = str(exc)
+        if detail.startswith("[CONFIG_ERROR] "):
+            detail = detail[len("[CONFIG_ERROR] "):]
+        details: dict[str, Any] = {"error": "invalid_bot_config"}
+        if detail:
+            details["detail"] = detail
+        raise AgentToolError(
+            code="CONFIG_ERROR",
+            message=f"Bot config validation failed: {path}",
+            details=details,
+        ) from exc
+    bot = payload.get("bot") or {}
+    configured = bot.get("read_markets")
+    markets = frozenset(configured if configured is not None else (primary_market,))
+    if primary_market not in markets:
+        raise ValueError("bot.read_markets must include the channel market")
+    generated = payload.get("_generated") or {}
+    generation = hashlib.sha256(json.dumps([
+        str(path.resolve()), hashlib.sha256(raw).hexdigest(),
+        generated.get("generated_at"), after.st_mtime_ns,
+    ], sort_keys=True).encode()).hexdigest()
+    return markets, generation
 
 
 def require_inbound_channel(channel: str, bot_config_path: str | None = None) -> None:
@@ -114,4 +229,10 @@ def _validate_loaded_bot_config(payload: dict[str, Any], *, path: Path) -> None:
         ) from exc
 
 
-__all__ = ["default_bot_config_path", "load_bot_config", "require_inbound_channel"]
+__all__ = [
+    "default_bot_config_path",
+    "load_bot_config",
+    "load_bot_config_with_status",
+    "load_bot_read_scope",
+    "require_inbound_channel",
+]

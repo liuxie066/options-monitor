@@ -1,11 +1,15 @@
 from __future__ import annotations
 
 from contextlib import contextmanager, nullcontext
+from datetime import datetime, timezone
+from decimal import Decimal, InvalidOperation
 from hashlib import sha256
 from typing import Any, Callable, Iterator, Mapping, Sequence
 import time
+from zoneinfo import ZoneInfo
 
 from domain.domain.decision_state_fingerprint import canonical_json_bytes, canonical_sha256
+from domain.domain.fee_calc import calc_futu_stock_fee
 from domain.domain.ledger import ContractKey, TradeEvent
 from domain.domain.ledger.position_fields import effective_contracts_open
 from domain.domain.trade_execution import execution_identity_from_input, legacy_open_execution_input_from_event
@@ -13,7 +17,12 @@ from domain.domain.strategy_membership import strategy_metadata_has_owner, POSIT
 from domain.domain.strategy_vocab import STRATEGY_COMBO_YIELD, canonical_strategy_id
 from domain.domain.wheel.projection import ordinary_attribution_decision as _ordinary_decision
 from domain.domain.ledger.events import lot_id_for_open_event
-from domain.domain.wheel import lot_strategy_metadata_from_trade_events, effective_wheel_events, build_wheel_event
+from domain.domain.wheel import (
+    lot_strategy_metadata_from_trade_events,
+    effective_wheel_events,
+    build_wheel_event,
+    evaluate_wheel_call_cost_floor,
+)
 from .event_codec import valid_void_target_event_id
 from .publisher import project_stored_trade_events_to_position_lots
 from .repository import require_option_positions_event_read_repo, with_sqlite_repo_transaction
@@ -27,7 +36,7 @@ from .combo_membership import resolve_combo_group_membership
 from src.application.futu_portfolio_context import infer_futu_portfolio_settings, resolve_futu_account_ids
 from domain.domain.strategy_membership import (resolve_trade_attribution, resolve_option_strategy_membership,
     trade_attribution_conflict_execution_keys)
-from domain.domain.symbol_identity import symbol_market
+from domain.domain.symbol_identity import canonical_symbol, symbol_market
 from domain.domain.wheel.intents import resolve_wheel_fill_intent, plan_wheel_call_intent_consume, plan_wheel_put_intent_consume
 from domain.domain.wheel import project_wheel_linkage_candidates
 from domain.domain.ledger.position_fields import build_open_adjustment_patch_contract
@@ -298,6 +307,13 @@ def trade_attribution_facts_from_events(events: Sequence[Mapping[str, Any]], *, 
         origin = (decisions[-1]["raw_payload"]["attribution_origin"] if decisions else
             "manual" if _legacy_manual_wheel_call_confirmation(related, opening=event,
                 lot_id=lot_id, membership=membership) else "inherited") if linked else None
+        narrowing_basis = (
+            dict(decisions[-1]["raw_payload"]["attribution_narrowing_basis"])
+            if linked and decisions and origin in {"rule", "intent"}
+            and decisions[-1]["event_id"] in accepted
+            and isinstance(decisions[-1]["raw_payload"].get("attribution_narrowing_basis"), Mapping)
+            else None
+        )
         reasons = []
         if not execution_key or execution.get("errors") or ref.get("account_label") not in (None, "", account):
             reasons.append("execution_identity_unproven")
@@ -320,12 +336,17 @@ def trade_attribution_facts_from_events(events: Sequence[Mapping[str, Any]], *, 
             "wheel_branch_id": membership.get("source_wheel_branch_id") or membership.get("source_stock_lot_id"),
             "strategy_group_id": membership.get("strategy_group_id"),
             "origin": ordinary["raw_payload"]["attribution_origin"] if ordinary else origin,
-            "acknowledged_candidate_ids": list((decisions[-1]["raw_payload"].get("attribution_candidate_ids") or [])) if decisions and origin == "manual" else [],
+            "acknowledged_candidate_ids": (
+                list((decisions[-1]["raw_payload"].get("attribution_candidate_ids") or []))
+                if decisions and (origin == "manual" or (origin in {"rule", "intent"} and narrowing_basis is not None))
+                else []
+            ),
             "reason_codes": reasons, "candidate_ids": [],
             "input_hash": canonical_sha256(related), "policy_version": ATTRIBUTION_POLICY_VERSION,
             "ledger_event_ids": [row["event_id"] for row in related if row.get("event_type") == "adjust"],
             "ordinary_previewable": not reasons and not linked,
             **({"wheel_call_allocations": allocations} if allocations else {}),
+            **({"narrowing_basis": narrowing_basis} if narrowing_basis is not None else {}),
         })
     return sorted(out, key=lambda row: (str(row["execution_key"] or ""), row["open_event_id"]))
 
@@ -394,11 +415,26 @@ def read_trade_attribution_decision(rows: Mapping[str, Any], *, account: str, re
         if any(current.get(event["target_lot_id"], {}).get(key) != patch.get(key) for key in POSITION_LOT_STRATEGY_PATCH_FIELDS):
             raise ValueError("attribution durable decision is no longer effective")
     statuses: dict[str, Any] = {}
-    effective_wheel_events(rows["account_wheel_events"], as_of_ms=now_ms, trade_events=valid,
-        known_trade_event_ids=valid_ids, conflict_statuses=statuses)
+    effective_wheel, _ = effective_wheel_events(
+        rows["account_wheel_events"], as_of_ms=now_ms, trade_events=valid,
+        known_trade_event_ids=valid_ids, conflict_statuses=statuses,
+    )
     if any(not statuses.get(key, {}).get("resolved") for key in request_content["conflict_event_ids"]):
         raise ValueError("attribution conflict decision is no longer effective")
-    return {"decision": decision, "proof_event_ids": sorted(event["event_id"] for event in prior)}
+    selected_conflicts = set(request_content["conflict_event_ids"])
+    resolution_event_ids = sorted(
+        ev["event_id"]
+        for ev in effective_wheel
+        if ev["event_type"] == "wheel_attribution_conflict_resolved"
+        and (ev.get("payload") or {}).get("request_id") == request_id
+        and (conflict_id := (ev.get("payload") or {}).get("conflict_event_id")) in selected_conflicts
+        and ev["event_id"] not in set((statuses.get(conflict_id) or {}).get("invalid_resolution_event_ids") or ())
+    )
+    return {
+        "decision": decision,
+        "proof_event_ids": sorted(event["event_id"] for event in prior),
+        "resolution_event_ids": resolution_event_ids,
+    }
 
 
 def write_trade_attribution_decision(
@@ -457,6 +493,7 @@ def write_trade_attribution_decision(
                     {candidate for conflict in conflicts for candidate in conflict["payload"]["candidate_ids"]}),
                 "attribution_decision": decision,
                 **({"ordinary_basis": plan["ordinary_basis"]} if plan.get("ordinary_basis") else {}),
+                **({"attribution_narrowing_basis": plan["narrowing_basis"]} if plan.get("narrowing_basis") else {}),
             })
         events.append(event)
     active = _effective_events([*before_events, *(event.to_dict() for event in events)])
@@ -596,9 +633,256 @@ def _branch_account_ref(branch: Mapping[str, Any], rows: Mapping[str, Any]) -> d
 
 
 
+_SCAN_MARKET_TIMEZONES = {"hk": "Asia/Hong_Kong", "us": "America/New_York"}
+_UNUSABLE_SCAN_BRANCH_EVIDENCE = frozenset({
+    "partial_data",
+    "data_unavailable",
+    "wheel_candidate_data_unavailable",
+})
+
+
+def _call_cost_floor_evidence(
+    *,
+    fact: Mapping[str, Any],
+    branch: Mapping[str, Any],
+    stock_by_lot_id: Mapping[str, list[Mapping[str, Any]]],
+) -> dict[str, Any]:
+    lot_id = str(branch.get("stock_lot_id") or "").strip()
+    matches = stock_by_lot_id.get(lot_id) or []
+    stock = matches[0] if len(matches) == 1 else None
+    stock_currency = str((stock or {}).get("currency") or branch.get("currency") or "").strip().upper() or None
+    fact_currency = str(fact.get("currency") or "").strip().upper() or None
+    if stock is None:
+        return {
+            "stock_lot_id": lot_id or None,
+            "currency": stock_currency,
+            "cost_per_share": None,
+            "meets_cost_floor": None,
+            "cost_floor_reason_code": "assigned_stock_lot_unavailable",
+        }
+    if not stock_currency or not fact_currency or stock_currency != fact_currency:
+        return {
+            "stock_lot_id": lot_id or None,
+            "currency": stock_currency,
+            "cost_per_share": None,
+            "meets_cost_floor": None,
+            "cost_floor_reason_code": "currency_mismatch" if (stock_currency and fact_currency) else "currency_unavailable",
+        }
+    try:
+        covered_shares = contract_share_quantity(fact.get("contracts"), fact.get("multiplier"))
+        strike_val = float(fact["contract_key"]["strike"])
+    except (KeyError, TypeError, ValueError):
+        return {
+            "stock_lot_id": lot_id or None,
+            "currency": stock_currency,
+            "cost_per_share": None,
+            "meets_cost_floor": None,
+            "cost_floor_reason_code": "strike_or_quantity_unavailable",
+        }
+    try:
+        fee_amount = calc_futu_stock_fee(stock_currency, strike_val, shares=covered_shares, is_sell=True)
+        fee_basis = "estimated"
+    except (TypeError, ValueError):
+        fee_amount = None
+        fee_basis = "missing"
+    evaluated = evaluate_wheel_call_cost_floor(
+        strike=strike_val,
+        covered_shares=covered_shares,
+        shares_remaining=stock.get("shares_remaining"),
+        remaining_stock_cost_basis=stock.get("remaining_stock_cost_basis"),
+        stock_exit_fee_amount=fee_amount,
+        stock_exit_fee_basis=fee_basis,
+    )
+    cost_per_share = evaluated["cost_per_share"]
+    if cost_per_share is None:
+        try:
+            rem_shares = float(stock.get("shares_remaining"))
+            rem_basis = float(stock.get("remaining_stock_cost_basis"))
+            if rem_shares > 0 and rem_basis >= 0:
+                cost_per_share = round(rem_basis / rem_shares, 6)
+        except (TypeError, ValueError):
+            cost_per_share = None
+    return {
+        "stock_lot_id": lot_id or None,
+        "currency": stock_currency,
+        "cost_per_share": cost_per_share,
+        "meets_cost_floor": evaluated["meets_cost_floor"],
+        "cost_floor_reason_code": evaluated["reason_code"],
+    }
+
+
+def _select_same_day_call_scan_snapshot(
+    *,
+    fact: Mapping[str, Any],
+    account: str,
+    market: str,
+    wheel_scan_evidence: Mapping[str, Any] | None,
+) -> tuple[Mapping[str, Any] | None, Mapping[str, Any] | None]:
+    if not isinstance(wheel_scan_evidence, Mapping):
+        return None, None
+    tz_name = _SCAN_MARKET_TIMEZONES.get(market)
+    if not tz_name:
+        return None, None
+    try:
+        fill_ms = int(fact["event_time_ms"])
+    except (KeyError, TypeError, ValueError):
+        return None, None
+    if fill_ms <= 0:
+        return None, None
+    fill_date = datetime.fromtimestamp(fill_ms / 1000, tz=ZoneInfo(tz_name)).date().isoformat()
+    symbol = canonical_symbol(fact["contract_key"]["underlying_symbol"]) or str(fact["contract_key"]["underlying_symbol"]).strip().upper()
+    snapshots = [
+        row for row in wheel_scan_evidence.get("snapshots") or []
+        if isinstance(row, Mapping)
+    ]
+    snapshots.sort(
+        key=lambda row: (int(row.get("sealed_at_ms") or 0), str(row.get("run_id") or "")),
+        reverse=True,
+    )
+    expected_account = str(account or "").strip().lower()
+    expected_market = str(market or "").strip().lower()
+    for snap in snapshots:
+        if (
+            str(snap.get("account") or "").strip().lower() != expected_account
+            or str(snap.get("market") or "").strip().lower() != expected_market
+        ):
+            continue
+        try:
+            sealed_ms = int(snap.get("sealed_at_ms") or 0)
+        except (TypeError, ValueError):
+            continue
+        if sealed_ms <= 0 or sealed_ms > fill_ms:
+            continue
+        snap_date = str(snap.get("sealed_local_date") or "").strip()
+        if not snap_date:
+            snap_date = datetime.fromtimestamp(sealed_ms / 1000, tz=ZoneInfo(tz_name)).date().isoformat()
+        if snap_date != fill_date:
+            continue
+        scopes = snap.get("scopes") if isinstance(snap.get("scopes"), Mapping) else {}
+        scope = scopes.get(symbol)
+        if not isinstance(scope, Mapping):
+            continue
+        if str(scope.get("status") or "").strip().lower() in {"completed", "not_applicable"}:
+            return snap, scope
+    return None, None
+
+
+def _attach_call_scan_recommendation_evidence(
+    *,
+    fact: Mapping[str, Any],
+    proposals: Sequence[dict[str, Any]],
+    account: str,
+    market: str,
+    wheel_scan_evidence: Mapping[str, Any] | None,
+) -> None:
+    if fact["contract_key"]["option_type"] != "call":
+        return
+    wheel_proposals = [item for item in proposals if item.get("strategy") == "wheel"]
+    if not wheel_proposals:
+        return
+    snap, scope = _select_same_day_call_scan_snapshot(
+        fact=fact, account=account, market=market, wheel_scan_evidence=wheel_scan_evidence,
+    )
+    if snap is None or scope is None:
+        for item in wheel_proposals:
+            item["scan_recommendation_matched"] = False
+            item["scan_recommendation"] = None
+        return
+    scope_complete = (
+        str(scope.get("status") or "").strip().lower() == "completed"
+        and str(scope.get("reason_code") or "").strip().lower() != "partial_data"
+    )
+    scanned_branches = snap.get("scanned_branches") if isinstance(snap.get("scanned_branches"), Mapping) else {}
+    competing_branch_ids = {
+        str(item.get("wheel_branch_id") or "").strip()
+        for item in wheel_proposals
+        if str(item.get("wheel_branch_id") or "").strip()
+    }
+    # Note-1: every competing branch must exist in scanned_branches with candidate_status == "completed"
+    # and clean evidence so a branch activated/released after the scan cannot be silently skipped.
+    all_candidates_scanned = bool(competing_branch_ids) and all(
+        isinstance(scanned_branches.get(branch_id), Mapping)
+        and str(scanned_branches[branch_id].get("candidate_status") or "").strip().lower() == "completed"
+        and str(scanned_branches[branch_id].get("candidate_evidence_reason") or "").strip().lower()
+        not in _UNUSABLE_SCAN_BRANCH_EVIDENCE
+        for branch_id in competing_branch_ids
+    )
+    symbol = canonical_symbol(fact["contract_key"]["underlying_symbol"]) or str(fact["contract_key"]["underlying_symbol"]).strip().upper()
+    expiration_ymd = str(fact["contract_key"].get("expiration_ymd") or "").strip()
+    try:
+        fill_strike = Decimal(str(fact["contract_key"]["strike"]))
+        fill_multiplier = int(fact["multiplier"])
+        fill_contracts = int(fact["contracts"])
+    except (KeyError, TypeError, ValueError, InvalidOperation):
+        for item in wheel_proposals:
+            item["scan_recommendation_matched"] = False
+            item["scan_recommendation"] = None
+        return
+    recs_by_branch: dict[str, Mapping[str, Any]] = {}
+    for rec in snap.get("recommendations") or []:
+        if not isinstance(rec, Mapping):
+            continue
+        rec_branch = str(rec.get("wheel_branch_id") or "").strip()
+        rec_sym = canonical_symbol(rec.get("symbol")) or str(rec.get("symbol") or "").strip().upper()
+        rec_exp = str(rec.get("expiration_ymd") or "").strip()
+        try:
+            rec_strike = Decimal(str(rec.get("strike")))
+            rec_mult = int(rec.get("multiplier") or 0)
+            rec_granted = int(rec.get("granted_contracts") or 0)
+        except (TypeError, ValueError, InvalidOperation):
+            continue
+        if (
+            rec_branch
+            and rec_sym == symbol
+            and rec_exp == expiration_ymd
+            and rec_strike == fill_strike
+            and rec_mult == fill_multiplier
+            and rec_granted > 0
+        ):
+            recs_by_branch[rec_branch] = rec
+    for item in wheel_proposals:
+        branch_id = str(item.get("wheel_branch_id") or "").strip()
+        matched_rec = recs_by_branch.get(branch_id)
+        if matched_rec is None:
+            item["scan_recommendation_matched"] = False
+            item["scan_recommendation"] = None
+            continue
+        granted = int(matched_rec["granted_contracts"])
+        item["scan_recommendation_matched"] = True
+        item["scan_recommendation"] = {
+            "run_id": str(snap.get("run_id") or ""),
+            "snapshot_hash": str(snap.get("snapshot_hash") or ""),
+            "sealed_at_utc": str(snap.get("sealed_at_utc") or ""),
+            "candidate_id": str(matched_rec.get("candidate_id") or ""),
+            "granted_contracts": granted,
+            "covers_fill": granted >= fill_contracts,
+            "scan_complete": scope_complete,
+            "all_candidates_scanned": all_candidates_scanned,
+        }
+
+
+def _proposal_sort_key(item: Mapping[str, Any]) -> tuple[Any, ...]:
+    scan_hit = item.get("scan_recommendation_matched") is True
+    meets_floor = item.get("meets_cost_floor")
+    floor_rank = 0 if meets_floor is True else (1 if meets_floor is None else 2)
+    available = item.get("available_shares")
+    cost = item.get("cost_per_share")
+    return (
+        0 if (scan_hit and meets_floor is True) else 1,
+        0 if scan_hit else 1,
+        floor_rank,
+        0 if item.get("eligible") is True else 1,
+        -(int(available)) if available is not None else 1,
+        cost is None,
+        float(cost) if cost is not None else 0.0,
+        str(item.get("candidate_id") or ""),
+    )
+
+
 def build_trade_attribution_view(
     rows: Mapping[str, Any], *, config: Mapping[str, Any], account: str, market: str, now_ms: int,
     combo_evidence: Mapping[str, Any] | None = None, capacity_observation: Mapping[str, Any] | None = None,
+    wheel_scan_evidence: Mapping[str, Any] | None = None,
     combo_mode: str = "off", revalidate_expired: bool = False,
     _account_facts: Sequence[dict[str, Any]] | None = None,
     _reuse_ordinary_events: bool = False,
@@ -641,6 +925,14 @@ def build_trade_attribution_view(
         rows, account=account, as_of_ms=now_ms, market=market, monitoring_readiness=readiness,
     )
     branches = model["wheel_branches"]
+    assigned_stock = model.get("assigned_stock_projection")
+    assigned_stock = assigned_stock if isinstance(assigned_stock, Mapping) else {}
+    stock_by_lot_id: dict[str, list[Mapping[str, Any]]] = {}
+    for stock_row in assigned_stock.get("_all_assigned_stock_lots") or []:
+        if isinstance(stock_row, Mapping):
+            lot_key = str(stock_row.get("stock_lot_id") or "").strip()
+            if lot_key:
+                stock_by_lot_id.setdefault(lot_key, []).append(stock_row)
     events_by_id = {}
     for event in rows["trade_events"]:
         events_by_id.setdefault(event["event_id"], event)
@@ -780,6 +1072,11 @@ def build_trade_attribution_view(
                     continue
             check = check_capacity(fact, consumed_reservation=consumed_reservation)
             reasons.extend(check["reason_codes"])
+            call_evidence = (
+                _call_cost_floor_evidence(fact=fact, branch=branch, stock_by_lot_id=stock_by_lot_id)
+                if branch["direction"] == "call"
+                else {}
+            )
             candidates[lot].append({"candidate_id": "wheel:" + branch_id, "strategy": "wheel", "eligible": not reasons,
                 "reason_codes": sorted(set(reasons)), "wheel_branch_id": branch_id, "member_lot_ids": [lot],
                 "branch_generation_hash": branch["batch_generation_hash"], "available_shares": available,
@@ -787,7 +1084,8 @@ def build_trade_attribution_view(
                 "intent_id": intent["intent_id"] if intent else None, "consumed_reservation": consumed_reservation,
                 "intent_remaining_contracts": intent["remaining_contracts"] if intent else None,
                 "capacity_evidence_complete": check.get("evidence_complete") is True,
-                "capacity_reason_codes": check["reason_codes"]})
+                "capacity_reason_codes": check["reason_codes"],
+                **call_evidence})
     # Same-intent executions transfer reservation together in one ledger transaction.
     intent_groups: dict[tuple[str, str], list[tuple[dict[str, Any], dict[str, Any]]]] = {}
     for fact in facts:
@@ -842,10 +1140,11 @@ def build_trade_attribution_view(
         "positions": sorted(({key: row.get(key) for key in ("instrument_ref", "position_side", "quantity")}
                              for row in snapshot.get("rows") or []), key=canonical_sha256),
         "scope": snapshot.get("scope"), "completeness": snapshot.get("completeness"), "errors": snapshot.get("errors"),
-        # Re-observation clocks may change; freshness is rechecked before commit.
+        # Re-observation clocks and sub-pip FX ticks may move without changing capacity eligibility;
+        # live FX rates are always rechecked by evaluate_booked_option_capacity before commit.
         "cash_evidence": {key: value for key, value in cash_snapshot_evidence(portfolio).items()
                           if key not in {"cash_source_observed_at", "capacity_identity_hash", "capacity_authority"}},
-        "fx_rates": (portfolio.get("exchange_rates") or {}).get("rates"), "fx_status": portfolio.get("exchange_rate_status"),
+        "fx_status": portfolio.get("exchange_rate_status"),
     }
     results = []
     ordinary_events = None
@@ -872,6 +1171,11 @@ def build_trade_attribution_view(
                     and demand > proposal["competition_available_shares"]):
                 proposal["reason_codes"] = sorted(set(proposal["reason_codes"]) | {"competing_fills_exceed_capacity"})
                 proposal["eligible"] = False
+        _attach_call_scan_recommendation_evidence(
+            fact=fact, proposals=proposals, account=account, market=market,
+            wheel_scan_evidence=wheel_scan_evidence,
+        )
+        proposals.sort(key=_proposal_sort_key)
         existing = {**fact, "candidate_id": "wheel:" + fact["wheel_branch_id"] if fact["wheel_branch_id"]
                     else "combo:" + fact["strategy_group_id"] if fact["strategy_group_id"] else None}
         if fact["execution_key"] in blocked_executions:
@@ -912,6 +1216,29 @@ def build_trade_attribution_view(
             capacity_evidence["scope"] = {**(snapshot.get("scope") or {}),
                 "asset_types": [asset for asset in (snapshot.get("scope") or {}).get("asset_types", [])
                                 if asset == "option"]}
+        elif fact["contract_key"]["option_type"] == "call":
+            # Covered Call attribution verifies stock/option inventory only, never cash or FX.
+            capacity_evidence = {key: capacity_semantic[key] for key in (
+                "authority", "positions", "scope", "completeness", "errors")}
+        narrowing_basis = fact.get("narrowing_basis")
+        if (
+            not selecting_ordinary
+            and "wheel_call_narrowed_by_cost_floor_and_scan" in resolution.reason_codes
+            and resolution.selected_candidate_id
+        ):
+            winner = next(
+                (item for item in proposals if item["candidate_id"] == resolution.selected_candidate_id),
+                None,
+            )
+            if winner is not None:
+                narrowing_basis = {
+                    "reason": "wheel_call_narrowed_by_cost_floor_and_scan",
+                    "wheel_branch_id": winner.get("wheel_branch_id"),
+                    "candidate_id": winner["candidate_id"],
+                    "cost_per_share": winner.get("cost_per_share"),
+                    "meets_cost_floor": winner.get("meets_cost_floor"),
+                    "scan_recommendation": winner.get("scan_recommendation"),
+                }
         semantic = {"fact_hash": fact["input_hash"], "candidates": proposals, "policy": wheel_config.get("policy_hash"),
                     "complete": effective_complete, "enabled": enabled, "capacity": capacity_evidence, "ordinary_basis": ordinary_basis,
                     "combo_inferences": sorted(({key: pair.get(key) for key in (
@@ -922,8 +1249,9 @@ def build_trade_attribution_view(
         input_digest = account_facts_prefix.copy()
         input_digest.update(canonical_json_bytes(semantic)[1:])
         results.append({**fact, "status": "ordinary" if preserving_ordinary else "pending" if selecting_ordinary else resolution.status,
-            "candidate_ids": [item["candidate_id"] for item in proposals] if ordinary_basis else list(resolution.candidate_ids),
+            "candidate_ids": [item["candidate_id"] for item in proposals] if (ordinary_basis or resolution.candidate_ids) else [],
             "candidates": proposals, "ordinary_basis": ordinary_basis,
+            **({"narrowing_basis": narrowing_basis} if narrowing_basis is not None else {}),
             "reason_codes": sorted(set(fact["reason_codes"]) | ({"existing_ordinary_preserved"} if preserving_ordinary else {"awaiting_ledger_commit"} if selecting_ordinary else set(resolution.reason_codes))),
             "ordinary_previewable": fact["ordinary_previewable"] and not fact["reason_codes"],
             "selected_candidate_id": ("ordinary" if selecting_ordinary else resolution.selected_candidate_id) if enabled and not preserving_ordinary else None, "rules_enabled": enabled,
@@ -946,10 +1274,12 @@ def apply_trade_attribution(
     repo: Any, *, account: str, market: str, config: Mapping[str, Any], execution_key: str,
     candidate_id: str, expected_input_hash: str, request_id: str, actor: str,
     combo_evidence: Mapping[str, Any] | None = None, capacity_observation: Mapping[str, Any] | None = None,
+    wheel_scan_evidence: Mapping[str, Any] | None = None,
     combo_mode: str = "off",
     stop_event: Any = None, manual: bool = False, apply_changes: bool = True,
     wheel_branch_ids: tuple[str, ...] = (), conflict_event_ids: tuple[str, ...] = (),
     member_decisions: tuple[Mapping[str, Any], ...] = (),
+    before_read: Any = None,
     before_commit: Any = None,
     reference: Mapping[str, Any] | None = None,
     confirmation_receipt_route: Mapping[str, Any] | None = None,
@@ -991,6 +1321,8 @@ def apply_trade_attribution(
         request_content["reference"] = dict(reference)
 
     def run(active: Any, conn: Any) -> dict[str, Any]:
+        if before_read is not None:
+            before_read(active)
         rows = read_trade_attribution_snapshot(active, account=account, market=market, conn=conn)
         facts = trade_attribution_facts_from_events(rows["trade_events"], account=account)
         by_key = {row["execution_key"]: row for row in facts if row["execution_key"]}
@@ -1006,7 +1338,8 @@ def apply_trade_attribution(
         if stop_event is not None and stop_event.is_set():
             raise ValueError("attribution cancelled")
         view = build_trade_attribution_view(rows, config=config, account=account, market=market, now_ms=instant,
-            combo_evidence=combo_evidence, capacity_observation=capacity_observation, combo_mode=combo_mode,
+            combo_evidence=combo_evidence, capacity_observation=capacity_observation,
+            wheel_scan_evidence=wheel_scan_evidence, combo_mode=combo_mode,
             revalidate_expired=manual)
         current = next(row for row in view["rows"] if row["execution_key"] == execution_key)
         if reference is None and not conflict_event_ids and not member_decisions and current["status"] == "linked" and not by_key[execution_key]["reason_codes"]:
@@ -1018,10 +1351,12 @@ def apply_trade_attribution(
                                            for _ in range(row["contracts"]))
                 existing_target = "wheel-multi:" + canonical_sha256(existing_branches)[:24]
                 if not manual or sorted(wheel_branch_ids) != existing_branches:
-                    raise ValueError("Wheel Call allocation conflicts with durable membership")
-            if candidate_id != existing_target:
+                    if not (manual and fact.get("origin") == "rule"):
+                        raise ValueError("Wheel Call allocation conflicts with durable membership")
+            if candidate_id == existing_target:
+                return {**fact, "write_applied": False}
+            if not (manual and fact.get("origin") == "rule" and fact.get("narrowing_basis")):
                 raise ValueError("attribution target conflicts with durable membership")
-            return {**fact, "write_applied": False}
         if current["input_hash"] != expected_input_hash:
             raise ValueError("attribution evidence changed; use trade_attribution_read prepare_confirmation=true input_hash to create a new preview")
         if reference is not None:
@@ -1053,7 +1388,8 @@ def apply_trade_attribution(
             evaluation_rows = {**rows, "account_wheel_events": [row for row in rows["account_wheel_events"]
                 if row["event_id"] not in selected and (row.get("payload") or {}).get("conflict_event_id") not in selected]}
             view = build_trade_attribution_view(evaluation_rows, config=config, account=account, market=market,
-                now_ms=instant, combo_evidence=combo_evidence, capacity_observation=capacity_observation, combo_mode=combo_mode,
+                now_ms=instant, combo_evidence=combo_evidence, capacity_observation=capacity_observation,
+                wheel_scan_evidence=wheel_scan_evidence, combo_mode=combo_mode,
                 revalidate_expired=manual)
         else:
             evaluation_rows = rows
@@ -1096,10 +1432,17 @@ def apply_trade_attribution(
         for key, item in sorted(decisions.items()):
             fact, proposed = by_key[key], evaluated[key]
             target = item["candidate_id"]
+            manual_rule_rebind = (
+                manual and reference is None and not conflicts
+                and fact["status"] == "linked" and fact["origin"] == "rule"
+                and bool(fact.get("narrowing_basis"))
+                and not fact["reason_codes"]
+                and bool(proposed["evidence_complete"])
+            )
             manual_ordinary = manual and target == "ordinary" and proposed["ordinary_previewable"]
             if fact["reason_codes"] or not proposed["evidence_complete"] and not (manual_ordinary or preserving_wheel_batch):
                 raise ValueError("attribution member identity or dependencies changed")
-            if not conflicts:
+            if not conflicts and not manual_rule_rebind:
                 assert_trade_attribution_unclaimed(rows["trade_events"], [fact["lot_id"]])
             fields = active.get_position_lot_fields(fact["lot_id"], conn=conn)
             choice = next((value for value in proposed["candidates"] if value["candidate_id"] == target), None)
@@ -1154,7 +1497,8 @@ def apply_trade_attribution(
             plans.append({"fact": fact, "patch": patch, "action": action, "candidate_id": target,
                 "candidate_ids": proposed["candidate_ids"], "origin": "intent" if choice and choice.get("intent_id") else "rule",
                 "inference": choice.get("inference") if choice else None,
-                "ordinary_basis": proposed.get("ordinary_basis") if not manual and action == "ordinary" else None})
+                "ordinary_basis": proposed.get("ordinary_basis") if not manual and action == "ordinary" else None,
+                "narrowing_basis": proposed.get("narrowing_basis") if not manual and action == "wheel" else None})
         if before_commit is not None:
             before_commit()
         if not apply_changes:
@@ -1192,7 +1536,7 @@ def apply_trade_attribution(
         if not manual and any(plan["action"] == "ordinary" for plan in plans):
             final = build_trade_attribution_view(after_rows, config=config, account=account, market=market,
                 now_ms=int(time.time() * 1000), combo_evidence=combo_evidence,
-                capacity_observation=capacity_observation, combo_mode=combo_mode)
+                capacity_observation=capacity_observation, wheel_scan_evidence=wheel_scan_evidence, combo_mode=combo_mode)
             for plan in plans:
                 member = next(row for row in final["rows"] if row["execution_key"] == plan["fact"]["execution_key"])
                 if not plan["ordinary_basis"] or member["ordinary_basis"] != plan["ordinary_basis"]:
@@ -1283,7 +1627,9 @@ def trade_attribution_capacity_check(
 def record_trade_attribution_conflicts(
     repo: Any, *, account: str, market: str, config: Mapping[str, Any],
     execution_key: str, expected_input_hash: str, combo_evidence: Mapping[str, Any] | None = None,
-    capacity_observation: Mapping[str, Any] | None = None, combo_mode: str = "off", stop_event: Any = None,
+    capacity_observation: Mapping[str, Any] | None = None,
+    wheel_scan_evidence: Mapping[str, Any] | None = None,
+    combo_mode: str = "off", stop_event: Any = None,
 ) -> list[str]:
     """Revalidate and record all affected conflicts in one ledger transaction.
 
@@ -1294,7 +1640,8 @@ def record_trade_attribution_conflicts(
     def record_conflicts(active: Any, conn: Any) -> list[str]:
         fresh = read_trade_attribution_snapshot(active, account=account, market=market, conn=conn)
         check = build_trade_attribution_view(fresh, config=config, account=account, market=market,
-            now_ms=int(time.time() * 1000), combo_evidence=combo_evidence, capacity_observation=capacity_observation, combo_mode=combo_mode)
+            now_ms=int(time.time() * 1000), combo_evidence=combo_evidence, capacity_observation=capacity_observation,
+            wheel_scan_evidence=wheel_scan_evidence, combo_mode=combo_mode)
         fact = next(row for row in check["rows"] if row["execution_key"] == execution_key)
         if (fact["input_hash"] != expected_input_hash or fact["status"] != "conflict"
                 or not fact["rules_enabled"] or "unresolved_attribution_conflict" in fact["reason_codes"]):
@@ -1323,7 +1670,7 @@ def record_trade_attribution_conflicts(
         # conflict events; cancellation/expiry rolls back the whole write.
         final_view = build_trade_attribution_view(fresh, config=config, account=account, market=market,
             now_ms=int(time.time() * 1000), combo_evidence=combo_evidence,
-            capacity_observation=capacity_observation, combo_mode=combo_mode)
+            capacity_observation=capacity_observation, wheel_scan_evidence=wheel_scan_evidence, combo_mode=combo_mode)
         final_fact = next(row for row in final_view["rows"] if row["execution_key"] == fact["execution_key"])
         if final_fact["input_hash"] != fact["input_hash"] or final_fact["status"] != "conflict":
             raise ValueError("conflict evidence changed before commit")

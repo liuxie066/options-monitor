@@ -92,10 +92,14 @@ def _build(capability):
 
 
 @pytest.mark.parametrize("capability", ["quote", "broker", "trade_push"])
-def test_agent_json_keeps_sdk_connection_and_late_logs_on_stderr(sdk, monkeypatch, capsys, capability):
-    from src.interfaces.agent import cli
+def test_cli_json_keeps_sdk_connection_and_late_logs_on_stderr(sdk, monkeypatch, capsys, capability):
+    from src.interfaces.cli import candidate_ops
+    from src.interfaces.cli import main as cli_main
 
-    # Futu binds its console handler at import, before the tool starts.
+    # In a real CLI process, Futu binds FTConsoleLog to sys.__stdout__ (the real stdout stream)
+    # at import time, before json_output_scope swaps sys.stdout. Simulate that stream identity so
+    # the existing SDK owner in futu_gateway redirects FTConsoleLog when the SDK is initialized.
+    monkeypatch.setattr(sys, "__stdout__", sys.stdout)
     logger = logging.getLogger("FTConsoleLog")
     handler = logging.StreamHandler(sys.stdout)
     monkeypatch.setattr(logger, "handlers", [handler])
@@ -110,23 +114,47 @@ def test_agent_json_keeps_sdk_connection_and_late_logs_on_stderr(sdk, monkeypatc
         return original(self)
 
     monkeypatch.setattr(context_type, "_init_connect_sync", connect)
-    expected = {"ok": True, "data": {"outcome": "unable", "reason_codes": ["market_closed"]}}
+    expected_data = {"outcome": "unable", "reason_codes": ["market_closed"]}
 
-    def execute(*args):
+    def fake_candidates_tool(*args, **kwargs):
         context = _build(capability)
         context.close()
         logger.info("SDK connection closed")
-        return expected
+        return expected_data, [], {}
 
-    monkeypatch.setattr(cli, "execute_tool", execute)
-    assert cli.main(["run", "--tool", "option_candidates"]) == 0
+    monkeypatch.setattr(candidate_ops, "option_candidates_tool", fake_candidates_tool)
+    assert cli_main.main([
+        "--no-local-env-file", "--json", "candidates", "query",
+        "--symbol", "NVDA", "--strategy", "short_put",
+    ]) == 0
     # A timed-out SDK worker can finish after the JSON has already been emitted.
     worker = threading.Thread(target=logger.info, args=("SDK late disconnect",))
     worker.start()
     worker.join()
     captured = capsys.readouterr()
-    assert json.loads(captured.out) == expected
+    payload = json.loads(captured.out)
+    assert payload["ok"] is True
+    assert payload["data"] == expected_data
     assert all(text in captured.err for text in ("connection ready", "connection closed", "late disconnect"))
+
+
+def test_non_sdk_cli_json_command_preserves_sdk_console_handler(monkeypatch, capsys):
+    from src.interfaces.cli import main as cli_main
+
+    monkeypatch.setattr(sys, "__stdout__", sys.stdout)
+    logger = logging.getLogger("FTConsoleLog")
+    original_stream = sys.stdout
+    handler = logging.StreamHandler(original_stream)
+    monkeypatch.setattr(logger, "handlers", [handler])
+    monkeypatch.setattr(logger, "level", logging.INFO)
+    monkeypatch.setattr(logger, "disabled", False)
+    monkeypatch.setattr(logger, "propagate", False)
+
+    assert cli_main.main(["--no-local-env-file", "--json", "config", "validate", "--config-path", "/nonexistent.json"]) == 2
+    captured = capsys.readouterr()
+    payload = json.loads(captured.out)
+    assert payload["ok"] is False
+    assert handler.stream is original_stream
 
 
 def test_sdk_console_routing_preserves_file_and_custom_handlers(sdk, monkeypatch, tmp_path, capsys):

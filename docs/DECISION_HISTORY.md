@@ -16,10 +16,10 @@
 
 ## 查询
 
-在目标运行根目录，用现有 Tool Gateway：
+在目标运行根目录，使用原生 `./om` CLI：
 
 ```bash
-./om-agent run --tool decision_history_read --input-json '{"config_key":"us","account":"lx","market":"US","start_date":"2026-07-01","end_date":"2026-07-31","limit":10}'
+./om decision-history read --config-key us --account lx --market US --start-date 2026-07-01 --end-date 2026-07-31 --limit 10 --json
 ```
 
 这里的账户、市场、日期仅为例子。实际范围由所选运行配置绑定的账户、物理账户和 REAL/SIMULATE 环境决定。可加 `symbol`；只有历史记录里出现该标的才匹配。缺少身份的历史记录显示覆盖缺口，不能归入当前环境。结果区分 `ok`、`empty`、`partial`、`unavailable`。

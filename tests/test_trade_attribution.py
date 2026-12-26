@@ -212,3 +212,83 @@ def test_manual_wheel_choice_ignores_alternatives_but_preserves_real_conflicts()
     assert resolve([{**target, "reason_codes": ["account_stock_capacity_exceeded"],
                      "capacity_evidence_complete": False}, other]).status == "linked"
     assert resolve([target, other], status="conflict").reason_codes == ("unresolved_attribution_conflict",)
+
+
+def test_rule_wheel_exempts_exhausted_competitors_but_preserves_fail_closed_boundaries():
+    existing = {"status": "linked", "origin": "rule", "strategy": "wheel", "candidate_id": "wheel:a"}
+    target = {"candidate_id": "wheel:a", "strategy": "wheel", "eligible": True, "reason_codes": []}
+    exhausted = {
+        "candidate_id": "wheel:b",
+        "strategy": "wheel",
+        "eligible": False,
+        "intent_id": None,
+        "reason_codes": ["wheel_branch_capacity_exceeded"],
+    }
+    exhausted_not_ready = {
+        "candidate_id": "wheel:c",
+        "strategy": "wheel",
+        "eligible": False,
+        "intent_id": "",
+        "reason_codes": ["wheel_branch_capacity_exceeded", "wheel_branch_not_ready"],
+    }
+
+    def resolve(candidates, **extra):
+        return resolve_trade_attribution(
+            candidates=tuple(candidates), evidence_complete=True, existing={**existing, **extra})
+
+    # Positive: historical origin="rule" (no narrowing_basis) exempts exhausted same-strategy Wheel branches
+    assert resolve([target, exhausted]).status == "linked"
+    assert resolve([target, exhausted]).reason_codes == ("existing_attribution_preserved",)
+    assert resolve([target, exhausted, exhausted_not_ready]).status == "linked"
+    assert resolve([target, exhausted, exhausted_not_ready]).reason_codes == ("existing_attribution_preserved",)
+
+    # Negative: free capacity / only wheel_branch_not_ready / capacity_unavailable / malformed eligible
+    assert resolve([target, {"candidate_id": "wheel:b", "strategy": "wheel", "eligible": True, "reason_codes": []}]).reason_codes == ("late_competing_evidence",)
+    assert resolve([target, {**exhausted, "reason_codes": ["wheel_branch_not_ready"]}]).reason_codes == ("late_competing_evidence",)
+    assert resolve([target, {**exhausted, "reason_codes": ["wheel_branch_capacity_unavailable"]}]).reason_codes == ("late_competing_evidence",)
+    assert resolve([target, {**exhausted, "reason_codes": ["wheel_branch_capacity_exceeded", "wheel_branch_capacity_unavailable"]}]).reason_codes == ("late_competing_evidence",)
+    for bad_eligible in (True, None, 0):
+        assert resolve([target, {**exhausted, "eligible": bad_eligible}]).reason_codes == ("late_competing_evidence",)
+    missing_eligible = {k: v for k, v in exhausted.items() if k != "eligible"}
+    assert resolve([target, missing_eligible]).reason_codes == ("late_competing_evidence",)
+
+    # Negative: explicit / whitespace / non-str falsy intent_id
+    for bad_intent in ("explicit-intent", "   ", 0, False, [], {}):
+        assert resolve([target, {**exhausted, "intent_id": bad_intent}]).reason_codes == ("late_competing_evidence",)
+
+    # Negative: intent_conflict_reasons alongside wheel_branch_capacity_exceeded
+    for reason in ("multiple_or_invalid_wheel_intents", "wheel_intent_fill_mismatch_or_consumed"):
+        assert resolve([target, {**exhausted, "reason_codes": ["wheel_branch_capacity_exceeded", reason]}]).reason_codes == ("late_competing_evidence",)
+
+    # Negative: malformed reason_codes (non-container str, unhashable dict, non-str element, None) -> zero-exception fail-closed
+    for bad_reasons in (
+        "wheel_branch_capacity_exceeded",
+        [{"bad": 1}, "wheel_branch_capacity_exceeded"],
+        [123, "wheel_branch_capacity_exceeded"],
+        None,
+    ):
+        assert resolve([target, {**exhausted, "reason_codes": bad_reasons}]).reason_codes == ("late_competing_evidence",)
+
+    # Negative: cross-strategy competitor
+    assert resolve([target, {**exhausted, "candidate_id": "combo:c", "strategy": "combo_yield"}]).reason_codes == ("late_competing_evidence",)
+
+    # Negative: real late_capacity_conflict on target branch still caught even when competitor is exhausted
+    for cap_reason in ("account_stock_capacity_exceeded", "competing_fills_exceed_capacity"):
+        assert resolve(
+            [{**target, "reason_codes": [cap_reason], "capacity_evidence_complete": True}, exhausted]
+        ).reason_codes == ("late_capacity_conflict",)
+    assert resolve(
+        [{**target, "reason_codes": ["competing_fills_exceed_intent_remainder"]}, exhausted]
+    ).reason_codes == ("late_capacity_conflict",)
+
+    # Negative: existing conflict never whitewashed; non-rule origins & non-wheel existing stay fail-closed
+    assert resolve([target, exhausted], status="conflict").reason_codes == ("unresolved_attribution_conflict",)
+    assert resolve([target, exhausted], origin="intent").reason_codes == ("late_competing_evidence",)
+    assert resolve([target, exhausted], origin="inherited").reason_codes == ("late_competing_evidence",)
+    assert resolve([target, exhausted], strategy="combo_yield").reason_codes == ("late_competing_evidence",)
+
+    # Preserved: pending new fill still sees all candidates and does not auto-narrow past exhausted competitor
+    pending = resolve_trade_attribution(candidates=(target, exhausted), evidence_complete=True, existing=None)
+    assert pending.status == "pending"
+    assert pending.candidate_ids == ("wheel:a", "wheel:b")
+    assert pending.reason_codes == ("multiple_strategy_candidates",)

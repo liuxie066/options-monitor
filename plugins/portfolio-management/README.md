@@ -10,7 +10,8 @@ python -m pip uninstall om-pm-plugin
 OM supplies `src.application.portfolio_management_contract`; this package is an
 OM extension, not a standalone PM service or client SDK. It has no automatic
 installation hook or default runtime source-path injection. Core imports,
-configuration validation, `om help`, and `om-agent spec` work without it.
+configuration validation, `om help`, `om --version --json`, and `om --schema`
+work without it.
 `portfolio_management.enabled` still defaults to false; disabled resolution does
 not import the plugin. Enabling without the package raises the shared
 `PortfolioManagementUnavailableError`, mapped to `PORTFOLIO_MANAGEMENT_UNAVAILABLE`.
@@ -19,8 +20,11 @@ The existing infrastructure import is a compatibility constructor plus contract
 exports. HTTP transport now lives in `om_pm_plugin.client`; exceptions, endpoint
 constants and evidence validators have one core owner. Existing HTTP behavior,
 loopback restrictions, scope/provenance validation and no-retry semantics remain.
-The existing durable refresh endpoint is retained, not extended with new trade
-synchronization or trading behavior.
+Only GET `/api/v1/cash-flows` (withdrawal reserves/corrections) and read-only POST
+`/api/v1/analysis/valuation-evidence` (non-Futu holdings) remain. Valuation defaults
+to explicit `holdings_scope=non_futu`; other scopes are rejected before transport.
+View/capital-fact reads and holdings refresh writes are retired. OM does not
+send or retry trade-triggered refresh requests.
 
 Service upgrades preserve the current instance's installed package independently
 of its enabled setting. A release with plugin support respects explicit uninstall;

@@ -1,0 +1,212 @@
+{
+  "schema_version": "release_delta_coverage.v2",
+  "target_version": "4.6.115",
+  "base": {
+    "tag": "v4.6.114",
+    "commit": "7615609b8fa585ccd82474379974f520ea615d0a"
+  },
+  "reviewed_head": "c650639fa1d294da7990f9f0d8b3ed1287975ae0",
+  "commits": [
+    {
+      "sha": "7a7220ad9b3cc54caeb5a03515761fadf90ddac7",
+      "subject": "fix(attribution): stabilize FX input_hash, narrow call attribution via scan & cost floor, and add pending receipt summaries"
+    },
+    {
+      "sha": "fee404ea3e218b705ebd32438b8b388f816ff079",
+      "subject": "Merge pull request #1574 from liuxie066/cindy/clever-bohr"
+    },
+    {
+      "sha": "27498d26e5d82aedfeb4566396f42177159eea30",
+      "subject": "fix(performance): harden sqlite read-only isolation, schema gate, and CN-mixed retention (Refs #1567)"
+    },
+    {
+      "sha": "a36a6be6fd42b02fe935b3c961bbdfb5e080e608",
+      "subject": "Merge pull request #1575 from liuxie066/cindy/sincere-thompson"
+    },
+    {
+      "sha": "215be143a87016558a94c97e4b8aed49437f997a",
+      "subject": "fix(performance): harden custody revocation, valuation conflict monotonicity, and delivery isolation (Refs #1568)"
+    },
+    {
+      "sha": "1974fe5f925bed8848de4468371b31b19feb0147",
+      "subject": "Merge pull request #1577 from liuxie066/cindy/bold-hamilton"
+    },
+    {
+      "sha": "1070a0524758a55b9cfcefbadd383d36bf228dbe",
+      "subject": "fix(tick): handle HK/US half-day closes and all-symbol market_closed gracefully (Refs #1571)"
+    },
+    {
+      "sha": "704fd5206f9bf2fefbe423badd1adf32ac6e5eb9",
+      "subject": "Merge pull request #1578 from liuxie066/cindy/merry-kapitsa"
+    },
+    {
+      "sha": "b4a8bb4ccf69894295ba8afd8727bd6618bfc159",
+      "subject": "fix(performance): fix HK local /income, current pagination TZ drift, and CLI/Bot contracts (Refs #1569)"
+    },
+    {
+      "sha": "b8c4d7d73cd759eed6f8fec9dc77315cb53e5a8a",
+      "subject": "Merge pull request #1579 from liuxie066/cindy/bold-panini"
+    },
+    {
+      "sha": "197bbfc360170d88aecb0206e05c7bc95d248ded",
+      "subject": "fix(performance): fix cycle roll validation, recovery ties, csp_lc gate, wheel states, and evidence refs (Refs #1570)"
+    },
+    {
+      "sha": "a4aa60cdd5762952d0e8be3b181d42d05ab3b912",
+      "subject": "Merge pull request #1581 from liuxie066/cindy/trusty-colden"
+    },
+    {
+      "sha": "07f411d006461d82208da5bd507080f94c2f4a97",
+      "subject": "Add read-only ./om incidents list pull-mode fault feed (Refs #1573)"
+    },
+    {
+      "sha": "c650639fa1d294da7990f9f0d8b3ed1287975ae0",
+      "subject": "Merge pull request #1583 from liuxie066/cindy/brave-hamilton"
+    }
+  ],
+  "release_notes": [
+    {
+      "category": "New Features",
+      "text": "新增原生只读故障事件接口 `./om incidents list --since <cursor> --json`，支持增量游标拉取、严格脱敏与零写盘，并同步更新根目录 `SKILL.md` 与 `--schema`（#1583）。",
+      "commits": [
+        "07f411d006461d82208da5bd507080f94c2f4a97",
+        "c650639fa1d294da7990f9f0d8b3ed1287975ae0"
+      ]
+    },
+    {
+      "category": "Bug Fixes",
+      "text": "修复纯股数 Covered Call 归属受汇率波动阻断的问题，成交回执补充候选分支摘要，唯一匹配时自动归属并保留手动覆盖能力（#1574）。",
+      "commits": [
+        "7a7220ad9b3cc54caeb5a03515761fadf90ddac7",
+        "fee404ea3e218b705ebd32438b8b388f816ff079"
+      ]
+    },
+    {
+      "category": "Bug Fixes",
+      "text": "修复 A 股持仓在港美股留存流程中被丢弃的问题，增强 SQLite 坏 JSON 隔离、schema 门禁校验与只读 URI 中 `#`/`?` 字符转义（#1575）。",
+      "commits": [
+        "27498d26e5d82aedfeb4566396f42177159eea30",
+        "a36a6be6fd42b02fe935b3c961bbdfb5e080e608"
+      ]
+    },
+    {
+      "category": "Bug Fixes",
+      "text": "加固持仓托管校验，拦截 `withdrawn`/`revoked` 异常状态、估值冲突 fail-closed 处理及 `SIMULATE` 与跨实户越界（#1577）。",
+      "commits": [
+        "215be143a87016558a94c97e4b8aed49437f997a",
+        "1974fe5f925bed8848de4468371b31b19feb0147"
+      ]
+    },
+    {
+      "category": "Bug Fixes",
+      "text": "收窄港股和美股 2026–2027 年半日市与全天休市调度窗口，并在全部标的处于 `market_closed` 时优雅跳过扫描，避免误报数据异常（#1578）。",
+      "commits": [
+        "1070a0524758a55b9cfcefbadd383d36bf228dbe",
+        "704fd5206f9bf2fefbe423badd1adf32ac6e5eb9"
+      ]
+    },
+    {
+      "category": "Bug Fixes",
+      "text": "修复港股本地 `/income` 查询，统一显式截止当日窗口翻页时区与 `input_digest`，补齐 `cycle` 续页与 `row_page` 契约、CLI `--basis evaluation` 分页校验及 `/income 评价` 视图策略（#1579）。",
+      "commits": [
+        "b4a8bb4ccf69894295ba8afd8727bd6618bfc159",
+        "b8c4d7d73cd759eed6f8fec9dc77315cb53e5a8a"
+      ]
+    },
+    {
+      "category": "Bug Fixes",
+      "text": "修复 `cycle_branches` 跨策略吞亏损与成环、`_recovery` 回撤平盘日误报、`csp_lc` 接股冲突漏控及 3 项期权绩效归约边界问题（#1581）。",
+      "commits": [
+        "197bbfc360170d88aecb0206e05c7bc95d248ded",
+        "a4aa60cdd5762952d0e8be3b181d42d05ab3b912"
+      ]
+    }
+  ],
+  "no_release_note": [],
+  "design_evidence": [
+    {
+      "commit": "7a7220ad9b3cc54caeb5a03515761fadf90ddac7",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1574"
+      ]
+    },
+    {
+      "commit": "fee404ea3e218b705ebd32438b8b388f816ff079",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1574"
+      ]
+    },
+    {
+      "commit": "27498d26e5d82aedfeb4566396f42177159eea30",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1575"
+      ]
+    },
+    {
+      "commit": "a36a6be6fd42b02fe935b3c961bbdfb5e080e608",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1575"
+      ]
+    },
+    {
+      "commit": "215be143a87016558a94c97e4b8aed49437f997a",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1577"
+      ]
+    },
+    {
+      "commit": "1974fe5f925bed8848de4468371b31b19feb0147",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1577"
+      ]
+    },
+    {
+      "commit": "1070a0524758a55b9cfcefbadd383d36bf228dbe",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1578"
+      ]
+    },
+    {
+      "commit": "704fd5206f9bf2fefbe423badd1adf32ac6e5eb9",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1578"
+      ]
+    },
+    {
+      "commit": "b4a8bb4ccf69894295ba8afd8727bd6618bfc159",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1579"
+      ]
+    },
+    {
+      "commit": "b8c4d7d73cd759eed6f8fec9dc77315cb53e5a8a",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1579"
+      ]
+    },
+    {
+      "commit": "197bbfc360170d88aecb0206e05c7bc95d248ded",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1581"
+      ]
+    },
+    {
+      "commit": "a4aa60cdd5762952d0e8be3b181d42d05ab3b912",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1581"
+      ]
+    },
+    {
+      "commit": "07f411d006461d82208da5bd507080f94c2f4a97",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1583"
+      ]
+    },
+    {
+      "commit": "c650639fa1d294da7990f9f0d8b3ed1287975ae0",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1583"
+      ]
+    }
+  ]
+}

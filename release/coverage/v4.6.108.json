@@ -1,0 +1,55 @@
+{
+  "schema_version": "release_delta_coverage.v2",
+  "target_version": "4.6.108",
+  "base": {
+    "tag": "v4.6.107",
+    "commit": "05173445250cabd01053b246d311874fa6769d0e"
+  },
+  "reviewed_head": "819ae00e7f377c26411a7dd8ab4ee5365bda9053",
+  "commits": [
+    {
+      "sha": "bc1eab98cb81a0bb0abf2eb86f74eb1d960f1ce9",
+      "subject": "refactor(analysis): aggregate weekly export host-side under 96 KiB adapter input budget"
+    },
+    {
+      "sha": "919f377df6854f7d62fe79a2148e18285387a64e",
+      "subject": "fix(analysis): add high-pressure compaction levels for 20-symbol weekly export and exclude other reject thresholds"
+    },
+    {
+      "sha": "819ae00e7f377c26411a7dd8ab4ee5365bda9053",
+      "subject": "Merge pull request #1530 from liuxie066/refactor/om-weekly-export-compact-aggregation"
+    }
+  ],
+  "release_notes": [
+    {
+      "category": "Bug Fixes",
+      "text": "修复生产周报 AI 分析因 `weekly_export` 原样内联全部逐合约 `candidate_decisions` 导致单账户输入达 `16.6–22.8 MiB` 并触发 `ADAPTER_INPUT_TOO_LARGE` 的问题：在 `src/application/analysis/weekly_export.py` 与 `src/application/analysis/live_runtime.py` 改造为宿主侧全量校验后的按 `(symbol, strategy_mode)` 聚合分布 + 有界代表样本、精简扫描时间线与 9 级确定性硬预算压缩梯队（含 14–20+ 标的高压降级档与非 strike 阈值去混聚），将真实生产规模最终入沙箱 `/input/request.json` 稳定压至 `<= 96 KiB`（远低于 `128 KiB` 适配器上限），同时保持全量统计精确、血缘完整与零私密泄露（#1530）。",
+      "commits": [
+        "bc1eab98cb81a0bb0abf2eb86f74eb1d960f1ce9",
+        "919f377df6854f7d62fe79a2148e18285387a64e",
+        "819ae00e7f377c26411a7dd8ab4ee5365bda9053"
+      ]
+    }
+  ],
+  "no_release_note": [],
+  "design_evidence": [
+    {
+      "commit": "bc1eab98cb81a0bb0abf2eb86f74eb1d960f1ce9",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1530"
+      ]
+    },
+    {
+      "commit": "919f377df6854f7d62fe79a2148e18285387a64e",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1530"
+      ]
+    },
+    {
+      "commit": "819ae00e7f377c26411a7dd8ab4ee5365bda9053",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1530"
+      ]
+    }
+  ]
+}

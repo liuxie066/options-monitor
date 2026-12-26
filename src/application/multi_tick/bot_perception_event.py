@@ -95,6 +95,15 @@ def build_notification_perception_event(
             "send_summary": _strip_empty(
                 {
                     "sent_accounts": _string_list(sent_accounts),
+                    "ambiguous_accounts": _string_list(
+                        item.get("account")
+                        for item in (notify_failures or [])
+                        if isinstance(item, dict)
+                        and (
+                            item.get("ambiguous_send") is True
+                            or str(item.get("status") or "").strip().lower() in {"unknown", "ambiguous"}
+                        )
+                    ),
                     "failure_count": len(notify_failures or []),
                     "send_attempted_count": _optional_int(send_attempted_count),
                     "send_confirmed_count": _optional_int(send_confirmed_count),

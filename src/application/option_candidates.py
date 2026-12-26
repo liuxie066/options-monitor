@@ -141,7 +141,7 @@ class PreparedQuery:
 
 
 def _prepare(query: dict, context: QueryContext, now: datetime) -> PreparedQuery:
-    from src.application.pipeline_watchlist import resolve_watchlist_item_runtime_config
+    from src.application.watchlist_runtime_config import resolve_watchlist_item_runtime_config
 
     market = query["market"].lower()
     if context.config_paths is not None and market not in context.config_paths:

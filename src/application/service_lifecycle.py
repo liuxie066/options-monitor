@@ -28,6 +28,8 @@ from src.application.config_yaml import load_yaml_config_file, resolve_yaml_bot_
 from src.application.runtime_config_freshness import check_runtime_config_freshness, check_runtime_config_identity
 from src.application.secret_store import credential_spec
 from src.application.service_deploy import (
+    GROUP_QUERY_REVIEW,
+    has_group_query_deployment,
     load_service_profile,
     render_service_bundle,
     render_service_bundle_from_profile as _expected_bundle_from_profile,
@@ -421,6 +423,7 @@ def _resolve_service_lifecycle_context(
     profile_path: str | Path | None,
     target: str | None,
     deploy_user: str | None,
+    group_query_bot_instances: list[dict[str, Any]] | None,
     run_cmd: Callable[..., Any],
     system: str | None,
     unit_root: str | Path | None,
@@ -444,6 +447,8 @@ def _resolve_service_lifecycle_context(
     if profile_file != runtime / "service.profile.json":
         _error("SERVICE_PATH_UNSAFE", "profile must belong to the selected runtime root")
     existing = load_service_profile(profile_file) if _file_fact(profile_file)["exists"] else None
+    if group_query_bot_instances not in (None, []) or has_group_query_deployment(existing or {}):
+        _error("SERVICE_REMOVAL_REQUIRES_REVIEW", GROUP_QUERY_REVIEW)
     if existing:
         _same_scope(existing, runtime=runtime, repo=repo, target=provider)
         if action != "install":
@@ -531,11 +536,6 @@ def _resolve_service_lifecycle_bundle(
             include_wechat_clawbot=include_wechat_clawbot, wechat_clawbot_config_key=channel_market,
             include_secret_credentials=provider == "systemd", feature_aware_credentials=True,
             secret_credential_store_root=credential_store_root,
-            group_query_bot_instances=(
-                group_query_bot_instances
-                if group_query_bot_instances is not None
-                else (existing or {}).get("group_query_bot_instances")
-            ),
         )
         profile = json.loads(next(item["content"] for item in bundle["files"] if item["kind"] == "service_profile"))
         if existing and {item["name"] for item in existing.get("services", [])} - {item["name"] for item in profile["services"]}:
@@ -973,6 +973,7 @@ def service_lifecycle(
         profile_path=profile_path,
         target=target,
         deploy_user=deploy_user,
+        group_query_bot_instances=group_query_bot_instances,
         run_cmd=run_cmd,
         system=system,
         unit_root=unit_root,
@@ -1114,6 +1115,9 @@ def launchd_upgrade_state(
     run_cmd: Callable[..., Any],
 ) -> dict[str, Any]:
     """Read the existing instance before a release switch or launchd reload."""
+    persisted = load_service_profile(runtime_root / "service.profile.json") or {}
+    if has_group_query_deployment(profile) or has_group_query_deployment(persisted):
+        _error("SERVICE_REMOVAL_REQUIRES_REVIEW", GROUP_QUERY_REVIEW)
     if platform.system() != "Darwin" or profile.get("service_provider") != "launchd":
         _error("SERVICE_PLATFORM_UNSUPPORTED", "launchd upgrade requires macOS")
     user = _identity("launchd", profile.get("deploy_user"), os.geteuid())
@@ -1131,7 +1135,6 @@ def launchd_upgrade_state(
     desired = _units(files, "launchd")
     desired_names = {item["name"] for item in desired}
     old_names = {str(item.get("name") if isinstance(item, dict) else item) for item in profile.get("services", [])}
-    persisted = load_service_profile(runtime / "service.profile.json") or {}
     _same_scope(persisted, runtime=runtime, repo=repo, target="launchd")
     old_names.update(str(item.get("name") if isinstance(item, dict) else item) for item in persisted.get("services", []))
     # Inspect retired definitions too: they must not leave workers from the old release.

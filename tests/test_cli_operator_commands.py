@@ -516,7 +516,8 @@ def test_bot_control_commands_command_renders_catalog(capsys) -> None:
     assert "/status" in text
     assert "/record-open" in text
     assert "/record-close" in text
-    assert "/confirm attribution|trade|symbol|upgrade|model" in text
+    assert "/confirm attribution|trade|symbol|upgrade" in text
+    assert "/model" not in text
 
 
 def test_bot_capabilities_command_renders_capability_catalog(capsys) -> None:

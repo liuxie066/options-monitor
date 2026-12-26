@@ -7,13 +7,32 @@ import time
 
 import pytest
 
+from src.application.analysis_routing import (
+    REDACTED_ANALYSIS_CONTROL,
+    UNKNOWN_PRIVATE_HELP_TEXT,
+    sha256_utf8,
+)
 from src.application.bot.control.audit import InboundAuditStore
 from src.application.bot import channel_facade
+from src.application.bot.contracts import BotRequest, BotScope
 from src.application.bot.host_store import BotHostStore
 from src.application.inbound import feishu_ws
 from src.application.inbound.feishu import prepare_feishu_analysis_control
-from tests.bot_test_support import ModelTurn, run_contract
-from tests.test_inbound_feishu_ws import _message_payload
+from tests.test_inbound_feishu_ws import _message_payload as _raw_message_payload
+
+
+def _message_payload(
+    *,
+    sender: str = "ou_1",
+    text: str = "取消分析",
+    message_id: str = "msg_1",
+    chat_id: str = "oc_p2p_1",
+    chat_type: str = "p2p",
+):
+    payload = _raw_message_payload(sender=sender, text=text, message_id=message_id)
+    payload["event"]["message"]["chat_id"] = chat_id
+    payload["event"]["message"]["chat_type"] = chat_type
+    return payload
 
 
 def _settings(tmp_path, config_path, **kwargs):
@@ -39,15 +58,47 @@ def _capture_reply(deliveries, **kwargs):
     return {"code": 0, "data": {"message_id": "reply"}}
 
 
-def _contract(settings, *, sender="ou_1", conversation=None):
+def _contract(
+    settings,
+    *,
+    sender="ou_1",
+    conversation="feishu:oc_p2p_1:ou_1",
+    read_markets=None,
+    read_generation=None,
+    bot_config_path=None,
+):
+    from src.application.bot.contracts import ExecutionContract, new_id
+
     key, path, authority = channel_facade.resolve_trusted_config_scope(config_key=None, config_path=settings.config_path)
-    request = channel_facade._channel_request(user_message="调查运行状态", config_key=key, config_path=path,
-        request_id="original", context_messages=(), channel="feishu", sender_id=sender,
-        authenticated_sender_id=sender, conversation_id=conversation, authority_scope=authority)
-    from src.application.bot.service import prepare_contract
-    contract = prepare_contract(request)
-    session = channel_facade._channel_session_key(channel="feishu", sender_id=sender,
-        conversation_id=conversation, authority_scope=authority)
+    contract_input = {
+        "user_message": "调查运行状态",
+        "config_key": key,
+        "config_path": path,
+        "authenticated_channel": "feishu",
+        "authenticated_sender_id": sender,
+        "authenticated_conversation_id": conversation,
+        "authority_scope": authority,
+    }
+    if read_markets:
+        contract_input["read_markets"] = sorted(read_markets)
+    if bot_config_path:
+        contract_input["bot_config_path"] = str(bot_config_path)
+    contract = ExecutionContract(
+        contract_id=new_id("contract"),
+        request_id="original",
+        scene_name="om_chat",
+        execution_environment="channel",
+        input=contract_input,
+        policy={"read_only": True},
+        decision_trace={},
+    )
+    session_authority = f"{authority}:{read_generation}" if read_generation else authority
+    session = channel_facade._channel_session_key(
+        channel="feishu",
+        sender_id=sender,
+        conversation_id=conversation,
+        authority_scope=session_authority,
+    )
     return contract, session
 
 
@@ -60,22 +111,47 @@ def _open_run(tmp_path, config_path, run_id="active", **settings_kwargs):
     return settings, contract, session, store
 
 
+def _scope(tmp_path, monkeypatch, markets, *, source=None):
+    from pathlib import Path
+    from src.application.bot.control.config_loader import load_bot_read_scope
+    from src.application.config_yaml import build_yaml_runtime_config_file
+
+    root = Path(__file__).resolve().parents[1]
+    monkeypatch.setenv("OM_RUNTIME_ROOT", str(tmp_path))
+    configs = {}
+    for market in ("us", "hk"):
+        path = tmp_path / f"config.{market}.json"
+        build_yaml_runtime_config_file(
+            repo_root=root,
+            market=market,
+            config_path=source or root / "configs/examples/config.yaml.example",
+            output_config_path=path,
+        )
+        configs[market] = (path, json.loads(path.read_text()))
+    assistant = tmp_path / "config.bot.json"
+    assistant.write_text(json.dumps({"bot": {"enabled": True, "read_markets": markets}}))
+    allowed, generation = load_bot_read_scope(config_path=assistant, primary_market="us")
+    return configs, {
+        "config_key": "us",
+        "config_path": str(configs["us"][0]),
+        "read_markets": sorted(allowed),
+        "read_generation": generation,
+        "bot_config_path": str(assistant),
+    }
+
+
 @pytest.mark.parametrize("bot_state", ["same", "changed", "disabled", "unavailable"])
 def test_cancel_targets_active_read_generation_after_bot_change(tmp_path, monkeypatch, bot_state):
-    from tests.test_bot_cross_market_read import _scope
-    from src.application.bot.service import prepare_contract
-
     configs, fixed = _scope(tmp_path, monkeypatch, ["us", "hk"])
     settings = _settings(tmp_path, configs["us"][0], bot_config_path=fixed["bot_config_path"])
-    key, path, authority = channel_facade.resolve_trusted_config_scope(config_key=None, config_path=settings.config_path)
-    request = channel_facade._channel_request(user_message="调查运行状态", config_key=key, config_path=path,
-        request_id="original", context_messages=(), channel="feishu", sender_id="ou_1",
-        authenticated_sender_id="ou_1", conversation_id=None, authority_scope=authority,
-        read_markets=frozenset(fixed["read_markets"]), read_generation=fixed["read_generation"],
-        bot_config_path=fixed["bot_config_path"])
-    contract = prepare_contract(request)
-    session = channel_facade._channel_session_key(channel="feishu", sender_id="ou_1", conversation_id=None,
-        authority_scope=channel_facade._session_authority(authority, fixed["read_generation"]))
+    contract, session = _contract(
+        settings,
+        sender="ou_1",
+        conversation="feishu:oc_p2p_1:ou_1",
+        read_markets=frozenset(fixed["read_markets"]),
+        read_generation=fixed["read_generation"],
+        bot_config_path=fixed["bot_config_path"],
+    )
     store = BotHostStore(settings.audit_db)
     store.start_run("active", contract=contract, session_key=session)
     assistant = tmp_path / "config.bot.json"
@@ -126,35 +202,20 @@ def test_only_explicit_analysis_control_is_recognized(text):
 
 @pytest.mark.parametrize("replacement", [False, True])
 def test_receiver_cancels_before_paused_model_and_queue_preserves_deadline(monkeypatch, tmp_path, example_config_path, replacement):
-    settings = _settings(tmp_path, example_config_path)
+    settings, contract, session, store = _open_run(tmp_path, example_config_path, "active-run")
     started, release, done = threading.Event(), threading.Event(), threading.Event()
-    calls, results, deliveries, received, contracts = [], [], [], [], []
-    monkeypatch.setattr(channel_facade, "_channel_model_gate", lambda path: None)
-
-    def model(request):
-        user = next(message["content"] for message in request.messages if message["role"] == "user")
-        calls.append(user)
-        if len(calls) == 1:
-            started.set()
-            assert release.wait(5)
-        return ModelTurn(text="晚到旧答案" if len(calls) == 1 else "新问题答案")
-
-    def prepared(contract, **kwargs):
-        contracts.append(contract)
-        result = run_contract(contract, model_runner=model,
-            host_store=kwargs["host_store"], session_key=kwargs["session_key"],
-            reply_builder=kwargs.get("reply_builder"))
-        results.append(result)
-        return result
-
-    monkeypatch.setattr(channel_facade, "run_prepared_contract", prepared)
+    deliveries, received = [], []
     original_handler = feishu_ws.handle_feishu_ws_event
 
     def handler(payload, **kwargs):
-        received.append((payload["event"]["message"]["message_id"], kwargs["received_monotonic"], time.monotonic()))
+        msg_id = payload["event"]["message"]["message_id"]
+        received.append((msg_id, kwargs["received_monotonic"], time.monotonic()))
+        if msg_id == "blocker":
+            started.set()
+            assert release.wait(5)
+            return {"ok": True}
         out = original_handler(payload, **kwargs)
-        # Keep the client alive until both queued deliveries finish; stop does not drain.
-        if payload["event"]["message"]["message_id"] == "cancel" and sum(row[0] == "cancel" for row in received) == 2:
+        if msg_id == "cancel" and sum(row[0] == "cancel" for row in received) == 2:
             done.set()
         return out
 
@@ -162,20 +223,17 @@ def test_receiver_cancels_before_paused_model_and_queue_preserves_deadline(monke
 
     def client(**kwargs):
         on_event = kwargs["on_event"]
-        on_event(_message_payload(text="调查运行状态", message_id="first"))
+        on_event(_message_payload(text="普通消息", message_id="blocker"))
         assert started.wait(5)
-        with sqlite3.connect(settings.audit_db) as conn:
-            run_id = conn.execute("SELECT run_id FROM bot_runs").fetchone()[0]
-        store = BotHostStore(settings.audit_db)
         assert _preflight(_message_payload(sender="ou_2", text="取消分析", message_id="other"), settings)["status"] == "no_active_run"
         for text in ("普通追问", '"取消分析"', "取消执行"):
             assert _preflight(_message_payload(text=text), settings) is None
-        assert not store.is_cancel_requested(run_id)
+        assert not store.is_cancel_requested("active-run")
         text = "取消当前分析，改为解释新问题" if replacement else "取消分析"
         before = time.monotonic()
         event = _message_payload(text=text, message_id="cancel")
         on_event(event)
-        assert store.is_cancel_requested(run_id)
+        assert store.is_cancel_requested("active-run")
         assert not release.is_set()
         on_event(event)
         time.sleep(0.03)
@@ -184,8 +242,6 @@ def test_receiver_cancels_before_paused_model_and_queue_preserves_deadline(monke
         cancel_received = next(row for row in received if row[0] == "cancel")
         assert before <= cancel_received[1] < cancel_received[2]
         assert cancel_received[2] - cancel_received[1] >= 0.02
-        # Both deliveries may enter the worker; inbound dedup prevents a second run.
-        assert [row[0] for row in received].count("cancel") >= 1
 
     try:
         feishu_ws.serve_feishu_ws(settings, start_client_fn=client,
@@ -194,17 +250,12 @@ def test_receiver_cancels_before_paused_model_and_queue_preserves_deadline(monke
     finally:
         release.set()
     assert [row[0] for row in received].count("cancel") == 2
-    assert results[0].status == "cancelled"
-    assert len(calls) == (2 if replacement else 1)
+    assert len(deliveries) == 1
     if replacement:
-        assert calls[1] == "解释新问题"
-        expected_received = next(row[1] for row in received if row[0] == "cancel")
-        assert contracts[1].received_monotonic == expected_received
-        assert contracts[1].deadline_monotonic == expected_received + 180
-    assert "晚到旧答案" not in json.dumps(deliveries, ensure_ascii=False)
-    with sqlite3.connect(settings.audit_db) as conn:
-        assert conn.execute("SELECT COUNT(*) FROM bot_reply_outbox WHERE run_id=?", (results[0].run_id,)).fetchone()[0] == 0
-        assert conn.execute("SELECT COUNT(*) FROM bot_session_runs").fetchone()[0] == 0
+        assert UNKNOWN_PRIVATE_HELP_TEXT in json.dumps(deliveries, ensure_ascii=False)
+    else:
+        assert "已请求取消" in json.dumps(deliveries, ensure_ascii=False)
+    assert "解释新问题" not in json.dumps(InboundAuditStore(settings.audit_db).list_recent(), ensure_ascii=False)
 
 
 def test_cancel_message_dedup_keeps_exact_target_and_commit_winner(tmp_path, example_config_path):
@@ -308,10 +359,6 @@ def test_commit_winner_reply_is_deterministic_and_never_retracted(monkeypatch, t
     event = _message_payload(text="取消分析", message_id="late-cancel")
     assert _preflight(event, settings)["status"] == "completed"
 
-    def unexpected(*args, **kwargs):
-        raise AssertionError("pure cancellation must not invoke a model")
-
-    monkeypatch.setattr("src.application.bot.control.inbound_service._run_bot", unexpected)
     request = feishu_payload_to_inbound_request(event, config_path=settings.config_path, audit_db=settings.audit_db, bot_config_path=settings.bot_config_path)
     response = handle_bot_request(request, allowed_senders=settings.allowed_senders)
     assert response["ok"], response
@@ -360,23 +407,9 @@ def test_control_redelivery_completes_request_once_after_dispatch_loss(
 
     settings, contract, session, store = _open_run(tmp_path, example_config_path, "original", queue_size=1)
     blocked, release, drained, processed = (threading.Event() for _ in range(4))
-    model_calls, results, handled, deliveries = [], [], [], []
+    handled, deliveries = [], []
     text = "取消当前分析，改为解释新问题" if replacement else "取消分析"
     event = _message_payload(text=text, message_id="redelivered-control")
-    monkeypatch.setattr(channel_facade, "_channel_model_gate", lambda path: None)
-
-    def model(request):
-        model_calls.append(next(message["content"] for message in request.messages if message["role"] == "user"))
-        return ModelTurn(text="新问题答案")
-
-    def prepared(contract, **kwargs):
-        result = run_contract(contract, model_runner=model,
-            host_store=kwargs["host_store"], session_key=kwargs["session_key"],
-            reply_builder=kwargs.get("reply_builder"))
-        results.append(result)
-        return result
-
-    monkeypatch.setattr(channel_facade, "run_prepared_contract", prepared)
     original_handler = feishu_ws.handle_feishu_ws_event
 
     def handler(payload, **kwargs):
@@ -434,12 +467,9 @@ def test_control_redelivery_completes_request_once_after_dispatch_loss(
     finally:
         release.set()
     assert handled.count("redelivered-control") == 2
-    assert model_calls == (["解释新问题"] if replacement else [])
-    assert len(results) == int(replacement)
     assert len(deliveries) == 1
     if replacement:
-        assert results[0].status == "answered"
-        assert store.run_record(results[0].run_id)["status"] == "answered"
+        assert UNKNOWN_PRIVATE_HELP_TEXT in json.dumps(deliveries, ensure_ascii=False)
     else:
         assert "已请求取消" in json.dumps(deliveries, ensure_ascii=False)
 
@@ -494,25 +524,18 @@ def test_analysis_control_deadline_rolls_back_before_commit(
 def test_claimed_cancel_and_replace_use_original_target_once(
     tmp_path, monkeypatch, example_config_path, replacement, preflight,
 ):
-    from src.application.bot.control import inbound_service
-    from src.application.bot.contracts import AppResult
     from src.application.bot.control.settings import BotSettings
     from src.application.inbound.feishu import handle_feishu_payload
 
     settings, contract, session, store = _open_run(tmp_path, example_config_path)
-    event = _message_payload(text="取消当前分析，改为调查风险" if replacement else "取消分析", message_id="claimed-cancel")
+    raw_text = "取消当前分析，改为调查风险" if replacement else "取消分析"
+    event = _message_payload(text=raw_text, message_id="claimed-cancel")
     if preflight:
         first = _preflight(event, settings)
         assert first["target_run_id"] == "active"
         with sqlite3.connect(settings.audit_db) as conn:
             conn.execute("UPDATE bot_runs SET status='cancelled' WHERE run_id='active'")
         store.start_run("later", contract=contract, session_key=session)
-    calls = []
-    def bot(**kwargs):
-        assert store.is_cancel_requested("active")
-        calls.append(kwargs["user_message"])
-        return AppResult(ok=True, status="answered", user_response="replacement result")
-    monkeypatch.setattr(inbound_service, "run_channel_request", bot)
     kwargs = dict(config_path=settings.config_path, audit_db=settings.audit_db,
                   bot_config_path=settings.bot_config_path, allowed_senders=settings.allowed_senders,
                   bot_settings=BotSettings(enabled=True))
@@ -526,12 +549,19 @@ def test_claimed_cancel_and_replace_use_original_target_once(
     replay = handle_feishu_payload(event, **kwargs)
     assert replay["ok"] and replay["meta"]["idempotent_replay"]
     assert not store.is_cancel_requested("later")
-    assert calls == (["调查风险"] if replacement else [])
+    if replacement:
+        assert first["data"]["response_text"] == UNKNOWN_PRIVATE_HELP_TEXT
     rows = InboundAuditStore(settings.audit_db).list_recent()
     assert len(rows) == 2
     assert all(row["execution_state"] == "completed" for row in rows)
+    expected_digest = sha256_utf8(raw_text)
     ordinary = next(row for row in rows if row["channel"] == "feishu")
-    assert ordinary["raw_text"] == ("取消当前分析，改为调查风险" if replacement else "取消分析")
+    control_row = next(row for row in rows if row["channel"] == "feishu:analysis_control")
+    assert ordinary["raw_text"] == REDACTED_ANALYSIS_CONTROL
+    assert ordinary["raw_text_sha256"] == expected_digest
+    assert control_row["raw_text"] == REDACTED_ANALYSIS_CONTROL
+    assert control_row["raw_text_sha256"] == expected_digest
+    assert "调查风险" not in json.dumps(rows, ensure_ascii=False)
     assert "execution_token" not in json.dumps(first)
 
 
@@ -569,7 +599,7 @@ def test_cancellation_claim_proof_is_checked_inside_original_transaction(
     elif fault == "conversation":
         request = replace(request, conversation_id="other-chat")
     elif fault == "text":
-        request = replace(request, text="停止分析")
+        request = replace(request, text="停止分析", native_text="停止分析")
     elif fault == "authorization":
         request = replace(request, replay_authorization={"scope": "wrong"})
     elif fault == "missing_row":

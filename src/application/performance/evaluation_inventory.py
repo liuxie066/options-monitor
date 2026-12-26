@@ -19,12 +19,42 @@ from domain.domain.trade_contract_identity import (
     canonical_contract_symbol, normalize_trade_side, require_option_multiplier, stock_settlement_side,
 )
 from domain.domain.performance.evaluation_income import stock_dividend_contribution
+from src.application.futu_position_book import evidence_digest
 from src.application.performance.evaluation_capital import contract_delivery_size
-from src.application.performance.evaluation_custody import endpoint_prices
+from src.application.performance.evaluation_custody import _binding_refs, endpoint_prices
+from src.application.performance.evaluation_pool_contract import baseline_deliverable_shares
 from src.application.performance.evaluation_attribution import lifecycle_allocation_key, lifecycle_fifo_complete, scope_of
 from src.application.performance.evaluation_decisions import event_physical_ref
 from domain.domain.ledger.projection import project_resumable_trade_events
 from domain.domain.performance.evaluation_window import precedes_cutoff
+
+
+def _baseline_invalid(row, *, require_top_env=False):
+    if not isinstance(row, dict):
+        return True
+    if require_top_env and row.get("environment", "REAL") != "REAL":
+        return True
+    containers = [row]
+    for field in ("broker_account_ref", "_trade_intake_source"):
+        if field in row and row[field] is not None:
+            if not isinstance(row[field], dict):
+                return True
+            containers.append(row[field])
+    execution = row.get("execution_input")
+    if execution is not None:
+        if not isinstance(execution, dict):
+            return True
+        ref = execution.get("broker_account_ref")
+        if ref is not None:
+            if not isinstance(ref, dict):
+                return True
+            containers.append(ref)
+    for item in containers:
+        if item.get("withdrawn") or item.get("revoked"):
+            return True
+        if any(item.get(k) not in (None, "", "REAL") for k in ("environment", "trd_env", "trade_env")):
+            return True
+    return False
 
 
 def coverage_reports(baselines, *, projection, accounts, broker, at_ms, projection_conflict, balance_boundary="before_events"):
@@ -55,11 +85,17 @@ def coverage_reports(baselines, *, projection, accounts, broker, at_ms, projecti
             missing.append("stock_inventory_baseline_missing")
         elif any(row != rows[0] for row in rows):
             missing.append("stock_inventory_baseline_conflict")
+        elif _baseline_invalid(rows[0], require_top_env=True):
+            missing.append("stock_inventory_evidence_invalid")
         try:
             if missing:
                 result = {"locked_shares": metric(missing=missing), "unlocked_deliverable_shares": metric(missing=missing)}
             else:
                 baseline = rows[0]
+                for section in ("lots", "contract_terms", "cc_allocations"):
+                    entries = baseline.get(section, [])
+                    if not isinstance(entries, list) or any(_baseline_invalid(item) for item in entries):
+                        raise ValueError("invalid baseline item")
                 terms = {}
                 for term in baseline.get("contract_terms", []):
                     identity = term["open_event_id"]
@@ -69,9 +105,14 @@ def coverage_reports(baselines, *, projection, accounts, broker, at_ms, projecti
                 calls = [{"open_event_id": lot.open_event_id, "contracts": lot.contracts_open,
                           "delivery_shares_per_contract": terms.get(lot.open_event_id, {}).get("delivery_shares_per_contract")}
                          for lot in lots]
+                allocations = baseline.get("cc_allocations", [])
+                try:
+                    deliverable = baseline_deliverable_shares(baseline, calls, allocations)
+                except (ValueError, KeyError, TypeError):
+                    deliverable = None
                 result = coverage_snapshot(total_shares=baseline["total_shares"],
-                    deliverable_shares=baseline.get("can_sell_qty"), lots=baseline.get("lots", []),
-                    calls=calls, allocations=baseline.get("cc_allocations", []))
+                    deliverable_shares=deliverable, lots=baseline.get("lots", []),
+                    calls=calls, allocations=allocations)
         except (ValueError, KeyError, TypeError):
             result = {key: metric(missing=("stock_inventory_evidence_invalid",))
                       for key in ("locked_shares", "unlocked_deliverable_shares")}
@@ -181,7 +222,7 @@ def _writer_interval(group, children):
     return None
 
 
-def _stock_allocations(events, sizes, openings):
+def _stock_allocations(events, sizes, openings, *, physical_refs=None):
     """Check both allocation context and physical source before accepting any child."""
     groups = defaultdict(list)
     for event in events:
@@ -217,12 +258,17 @@ def _stock_allocations(events, sizes, openings):
             source = validate_stock_settlement_allocation_group(children)
             # A receipt with an explicit owner can disambiguate individual
             # children. Otherwise all compatible claims must identify one book.
+            source_refs = _delivery_account_refs(group[0].contract_key, source)
+            if source_refs is None or len(source_refs) > 1:
+                raise ValueError("one receipt spans contradictory physical accounts")
             claims = []
             for event in group:
                 pair = openings[event.event_id].raw_payload, event.raw_payload
-                if _same_delivery_account(event.contract_key, source, *pair):
+                if not source_refs or _same_delivery_account(event.contract_key, source, *pair,
+                                                             physical_refs=physical_refs, currency=event.currency):
                     claims.extend(pair)
-            if not _same_delivery_account(group[0].contract_key, source, *claims):
+            if not _same_delivery_account(group[0].contract_key, source, *claims,
+                                          physical_refs=physical_refs, currency=group[0].currency):
                 raise ValueError("one receipt spans contradictory physical accounts")
             interval = _writer_interval(group, children)
             if interval:
@@ -240,31 +286,54 @@ def _stock_allocations(events, sizes, openings):
     return parts, ordering
 
 
-def _same_delivery_account(key, *payloads):
-    """Compare declared identities across native executions and historical Futu fields."""
-    physical, environments = set(), set()
+def _delivery_account_refs(key, *payloads):
+    """Extract normalized REAL physical account refs; return None on any invalid/non-REAL declaration."""
+    broker = "futu" if key.broker == normalize_broker("futu") else key.broker
+    refs = set()
     for raw in payloads:
+        if not isinstance(raw, dict):
+            continue
         execution = raw.get("execution_input")
-        for row in (raw, raw.get("broker_account_ref"),
+        for row in (raw, raw.get("broker_account_ref"), raw.get("_trade_intake_source"),
                     execution.get("broker_account_ref") if isinstance(execution, dict) else None):
             if not isinstance(row, dict):
                 continue
+            if any(row.get(k) not in (None, "", "REAL") for k in ("environment", "trd_env", "trade_env")):
+                return None
             if (row.get("broker_id") and normalize_broker(row["broker_id"]) != key.broker
-                    or row.get("account_label") and normalize_account(row["account_label"]) != key.account):
-                return False
-            physical.update(str(row[k]).strip() for k in ("external_account_id", "futu_account_id", "trd_acc_id", "acc_id")
-                            if row.get(k) not in (None, ""))
-            environments.update(str(row[k]).strip().upper() for k in ("environment", "trd_env")
-                                if row.get(k) not in (None, ""))
-    return len(physical) <= 1 and len(environments) <= 1
+                    or row.get("account_label") and normalize_account(row["account_label"]) != key.account
+                    or row.get("futu_account_id") and broker != "futu"):
+                return None
+            if row.get("physical_account_ref") not in (None, ""):
+                ref = row["physical_account_ref"]
+                if not isinstance(ref, str) or not ref.strip():
+                    return None
+                refs.add(ref.strip())
+            for field in ("external_account_id", "futu_account_id", "trd_acc_id", "acc_id"):
+                if row.get(field) not in (None, ""):
+                    refs.add(evidence_digest([broker, "REAL", str(row[field]).strip()]))
+    return refs
 
 
-def _matches_delivery(opened, event, stock, earliest):
+def _same_delivery_account(key, *payloads, physical_refs=None, currency=None):
+    """Compare declared identities across native executions and historical Futu fields."""
+    refs = _delivery_account_refs(key, *payloads)
+    if refs is None or len(refs) > 1:
+        return False
+    if refs and physical_refs is not None and currency is not None:
+        scope = (key.account, key.broker, currency)
+        if scope in physical_refs and next(iter(refs)) != physical_refs[scope]:
+            return False
+    return True
+
+
+def _matches_delivery(opened, event, stock, earliest, *, physical_refs=None):
     key = event.contract_key
     side = stock_settlement_side(event.event_type, key.option_type, event.position_side)
     at = stock_settlement_time_ms(stock, event.event_time_ms)
     return (_receipt_consistent(stock) and side is not None and normalize_trade_side(stock.get("side")) == side
-            and _same_delivery_account(key, opened.raw_payload, event.raw_payload, stock)
+            and _same_delivery_account(key, opened.raw_payload, event.raw_payload, stock,
+                                       physical_refs=physical_refs, currency=event.currency)
             and at is not None and at >= earliest and at >= opened.event_time_ms
             and (not stock.get("account") or normalize_account(stock["account"]) == key.account)
             and (not stock.get("broker") or normalize_broker(stock["broker"]) == key.broker)
@@ -273,8 +342,26 @@ def _matches_delivery(opened, event, stock, earliest):
             and number(stock["price"]) == number(key.strike))
 
 
-def delivery_evidence(projection, facts, period):
+def _binding_order_refs(facts):
+    bindings_by_scope = {}
+    all_bindings = facts.get("physical_account_bindings", ())
+    for row in all_bindings:
+        identity = scope_of(row)
+        if identity in bindings_by_scope and row != bindings_by_scope[identity]:
+            bindings_by_scope[identity] = {**bindings_by_scope[identity], "_binding_conflict": True}
+        else:
+            bindings_by_scope[identity] = row
+    resolved = _binding_refs(bindings_by_scope, all_bindings)
+    order_refs = {scope: None for scope, row in bindings_by_scope.items()
+                  if row.get("physical_account_ref") or row.get("_binding_conflict")}
+    order_refs.update(resolved)
+    return order_refs
+
+
+def delivery_evidence(projection, facts, period, *, physical_refs=None):
     """Resolve actual shares for inventory and collateral from the same effective events."""
+    if physical_refs is None and facts.get("physical_account_bindings"):
+        physical_refs = _binding_order_refs(facts)
     terms, terminals = defaultdict(list), defaultdict(list)
     for row in facts.get("settlement_confirmations", []):
         source = row.get("source_trade_event_id")
@@ -314,7 +401,7 @@ def delivery_evidence(projection, facts, period):
         for event in related:
             sizes[event.event_id] = size
             openings[event.event_id] = opened
-    parts, ordering = _stock_allocations(events, sizes, openings)
+    parts, ordering = _stock_allocations(events, sizes, openings, physical_refs=physical_refs)
     settlements, releases, uncertain = {}, {}, {}
     for event in events:
         identity = event.event_id
@@ -327,7 +414,7 @@ def delivery_evidence(projection, facts, period):
                 if number(stock["shares"]) != size * event.contracts:
                     sizes[opened.event_id] = None
                 else:
-                    verified = _matches_delivery(opened, event, stock, earliest)
+                    verified = _matches_delivery(opened, event, stock, earliest, physical_refs=physical_refs)
             except (KeyError, ValueError, TypeError, ArithmeticError):
                 verified = False
         if not verified:
@@ -481,18 +568,33 @@ def assigned_stock_period_sources(snapshot, facts, *, period, accounts, broker, 
                     endpoint_missing.append([])
                     continue
                 key = StockInstrumentKey(current["symbol"], current["currency"])
-                local_marks = marks
-                book = custody_prices[at].get((scope_of(current), current["symbol"]))
-                if book is not None:
+                custody_state = custody_prices[at].get((scope_of(current), current["symbol"]))
+                book = custody_state.mark if custody_state is not None else None
+                if custody_state is not None and custody_state.conflict:
+                    price = strict_price(marks, instrument_key=key.instrument_key, at_ms=at,
+                                         account=current["account"], broker=current["broker"],
+                                         balance_boundary=boundary)
+                    if price["missing_reasons"] != ["supplemental_valuation_overrides_ledger"]:
+                        price = metric(missing=("valuation_fact_conflict",))
+                elif book is not None:
                     local_marks = [*marks, {"_origin": "supplement", "account": account, "broker": current["broker"],
                         "instrument_key": key.instrument_key, "price_basis": "broker_book", "balance_boundary": boundary,
                         "fact_id": f"custody:{at}:{key.instrument_key}", "effective_at_ms": at, "price": str(book.unit_price)}]
-                price = strict_price(local_marks, instrument_key=key.instrument_key, at_ms=at,
-                                     account=current["account"], broker=current["broker"],
-                                     balance_boundary=boundary)
+                    price = strict_price(local_marks, instrument_key=key.instrument_key, at_ms=at,
+                                         account=current["account"], broker=current["broker"],
+                                         balance_boundary=boundary)
+                else:
+                    price = strict_price(marks, instrument_key=key.instrument_key, at_ms=at,
+                                         account=current["account"], broker=current["broker"],
+                                         balance_boundary=boundary)
+                    if custody_state is not None and custody_state.candidates and price["value"] is not None:
+                        if any(number(price["value"]) != m.unit_price for m in custody_state.candidates):
+                            price = metric(missing=("valuation_fact_conflict",))
+                        elif any(m.needs_allocation for m in custody_state.candidates):
+                            price = metric(missing=("book_mark_at_cutoff_missing",))
                 shares = number(current["shares_remaining"])
                 allocated = None
-                if (book is not None and book.difference and shares and price["value"] is not None
+                if (book is not None and book.needs_allocation and shares and price["value"] is not None
                         and number(price["value"]) == book.unit_price):
                     # Lots are ordered by their stable identities. Unassigned
                     # shares stay outside this prefix, even in a mixed book.

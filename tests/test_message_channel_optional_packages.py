@@ -51,7 +51,8 @@ urllib.request.urlopen = forbidden_network
 @pytest.mark.parametrize("blocked", [(), PACKAGES, (PACKAGES[0],), (PACKAGES[1],)])
 @pytest.mark.parametrize("entry,args", [
     ("src.interfaces.cli.main", ["help"]),
-    ("src.interfaces.agent.cli", ["spec"]),
+    ("src.interfaces.cli.main", ["--version", "--json"]),
+    ("src.interfaces.cli.main", ["--schema"]),
 ])
 def test_public_startup_never_loads_channel_packages(blocked, entry, args):
     _run(f'''

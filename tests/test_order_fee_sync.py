@@ -5,6 +5,7 @@ from dataclasses import replace
 from datetime import datetime, timezone
 from decimal import Decimal
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -1191,6 +1192,40 @@ def test_fee_recovery_round_robin_preserves_scope_and_retries_pending(tmp_path: 
         cursor = recovered["selection_cursor"]["after"]
     assert order_ids == ["order-1", "order-2", "order-1"]
     assert recover_order_fee_targets(repo, account="sy")["targets"] == []
+
+
+def test_fee_pass_reuses_decoded_events_and_refreshes_next_pass(monkeypatch):
+    from src.application.trades.auto_intake import _run_fee_sync_cycle
+
+    event = _trade_event(
+        event_id="one", event_time_ms=EVENT_MS, source="broker", lot_id="lot",
+        raw_payload={"side": "sell", "order_id": "first", "futu_account_id": "123"},
+    )
+    second = replace(event, event_id="two", raw_payload={**event.raw_payload, "order_id": "second"})
+    other = replace(event, event_id="three", contract_key=replace(_NVDA_KEY, account="sy"))
+    rows = [event.to_dict(), second.to_dict(), other.to_dict(), {}]
+    repo = SimpleNamespace(list_trade_events=lambda: rows, list_assigned_stock_events=lambda: [])
+    monkeypatch.setattr(order_fee_sync_module, "enrich_order_fees", lambda *a, **kw: {})
+    decoded = []
+    decode = TradeEvent.from_dict
+
+    def counted(row):
+        decoded.append(row.get("event_id"))
+        return decode(row)
+
+    monkeypatch.setattr(TradeEvent, "from_dict", staticmethod(counted))
+    targets = [("富途", "lx", "123", order) for order in ("first", "second")]
+    _, receipts = _run_fee_sync_cycle(
+        repo=repo, provider=None, targets=targets, apply_changes=False, observed_at_ms=EVENT_MS,
+    )
+    assert decoded == ["one", "two", "three", None]
+    assert [receipt["candidate_order_count"] for receipt in receipts] == [1, 1]
+
+    rows.append(replace(event, event_type="void", event_id="void", target_event_id="one").to_dict())
+    history = order_fee_sync_module.preload_fee_selection(repo)
+    assert recover_order_fee_targets(repo, account="lx", **history)["targets"] == targets[1:]
+    assert recover_order_fee_targets(repo, account="sy", **history)["targets"] == [("富途", "sy", "123", "first")]
+    assert len(decoded) == 9
 
 
 def test_run_fee_sync_cycle_preloads_ledger_once_for_multiple_targets(

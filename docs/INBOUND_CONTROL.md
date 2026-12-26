@@ -81,10 +81,12 @@ completions whose ledger evidence was checked again.
 model conversations. Non-Control messages enter the model path only when enabled.
 Authenticated cancellation of an already admitted Feishu analysis remains available
 so disabling Bot does not strand active work; replacement work still requires Bot enabled.
-The Bot scene projects a fixed list of canonical read tools; it currently excludes
-the portfolio tools. `portfolio_management.enabled` does not add tools to the
-Scene. See the [capability boundary](OM_AGENT_CAPABILITY_MAP.md#surfaces) for the
-separate Tool Gateway PM contract.
+The canonical registry and read-only Control retain `portfolio_assignment_scenario`
+and `portfolio_greeks_stress`. `portfolio_query`, `portfolio_pnl_bridge` and
+`portfolio_cash_bridge` are retired and rejected. `portfolio_management.enabled`
+only gates the two remaining PM reads; it does not enable a historical model
+Scene or trade-triggered refresh writes. See the
+[capability boundary](OM_AGENT_CAPABILITY_MAP.md#surfaces).
 Bot reads the channel market by default. A validated
 `bot.read_markets: [us, hk]` grant can add the other market for
 authenticated senders. The Host resolves each requested market to a fresh
@@ -160,7 +162,7 @@ Planner flags, task profiles, per-business Scene allowlists, and
 ./om bot commands --format text
 ./om bot capabilities
 ./om bot llm-check
-./om tools run --tool operation_timeline --input-json '{"limit":10}'
+./om bot timeline --limit 10 --json
 ```
 
 `operation_timeline` 的 `statuses` 为字符串列表；非空规范化列表与 `operation_id` 及认证会话范围同时过滤。省略、空列表或仅含空白项时，精确 ID 查询不限制状态，无非空 ID 的查询使用既有生命周期默认状态。历史 audit-only 证据仍按原规则重建。

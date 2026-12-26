@@ -1,9 +1,13 @@
 from __future__ import annotations
 
+import csv
+import hashlib
+import io
 import os
 from copy import deepcopy
 from datetime import datetime, timezone
-from typing import Any, Callable
+from pathlib import Path
+from typing import Any, Callable, Mapping
 
 from src.application.agent_tool_contracts import AgentToolError
 from src.application.symbol_mutations import split_symbol_whitelist
@@ -28,6 +32,7 @@ from src.application.performance.query import (
     option_performance_report_now_ms as option_performance_report_now_ms,
     option_performance_report_tool as query_local_option_performance,
 )
+from src.application.runtime_config_freshness import infer_runtime_config_market
 
 
 def scan_summary_rows(summary_rows: list[dict[str, Any]], *, as_float: Callable[[Any], float | None]) -> dict[str, Any]:
@@ -156,7 +161,7 @@ def capture_option_performance_evidence(
     evidence_collector=collect_current_performance_evidence,
 ) -> tuple[dict[str, Any], list[str], dict[str, Any]]:
     report_payload = {
-        "config_key": payload.get("config_key") or "us",
+        "config_key": payload.get("config_key"),
         "config_path": payload.get("config_path"),
         "data_config": payload.get("data_config"),
         "account": payload.get("account"),
@@ -214,8 +219,13 @@ def capture_option_performance_evidence(
     data["schema_version"] = "option_performance_evidence_capture.output.v1"
     data["dry_run"] = not bool(apply)
     data["collection"] = collection.to_dict()
+    resolved_config_key = (
+        request["config_key"]
+        or infer_runtime_config_market(config_path=config_path, config=cfg)
+        or "us"
+    )
     data["scope"] = {
-        "config_key": request["config_key"],
+        "config_key": resolved_config_key,
         "account": request.get("account"),
         "broker": request.get("broker"),
     }
@@ -253,23 +263,202 @@ def get_portfolio_context_tool(
     out_root = resolve_output_root(payload.get("output_dir"))
     state_dir = (out_root / "portfolio_context_state").resolve()
     shared_dir = (out_root / "shared").resolve()
+    raw_timeout = payload.get("timeout_sec")
+    deadline: float | None = None
+    if raw_timeout is not None:
+        if isinstance(raw_timeout, bool):
+            raise AgentToolError(code="INPUT_ERROR", message="timeout_sec must be a positive number")
+        try:
+            timeout_val = float(raw_timeout)
+        except (TypeError, ValueError) as exc:
+            raise AgentToolError(code="INPUT_ERROR", message="timeout_sec must be a positive number") from exc
+        if timeout_val <= 0 or timeout_val != timeout_val:
+            raise AgentToolError(code="INPUT_ERROR", message="timeout_sec must be a positive number")
+        import time as _time
+        deadline = _time.monotonic() + timeout_val
     logs: list[str] = []
-    ctx = load_portfolio_context(
-        base=repo_base(),
-        data_config=data_config,
-        market=broker,
-        account=account,
-        state_dir=state_dir,
-        shared_state_dir=shared_dir,
-        log=logs.append,
-        runtime_config=cfg,
-    )
+    ctx_kwargs: dict[str, Any] = {
+        "base": repo_base(),
+        "data_config": data_config,
+        "market": broker,
+        "account": account,
+        "state_dir": state_dir,
+        "shared_state_dir": shared_dir,
+        "log": logs.append,
+        "runtime_config": cfg,
+    }
+    if deadline is not None:
+        ctx_kwargs["deadline"] = deadline
+    ctx = load_portfolio_context(**ctx_kwargs)
     if not isinstance(ctx, dict):
         raise AgentToolError(
             code="DEPENDENCY_MISSING", message="portfolio context is unavailable", details={"logs": logs[-5:]}
         )
     warnings = [item for item in logs if item.startswith("[WARN]")]
     return ctx, warnings, {"config_path": mask_path(config_path), "state_dir": mask_path(state_dir)}
+
+
+def _normalize_scan_scalar(value: Any, *, expect_bool: bool = False) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, (int, float)):
+        if value != value:  # NaN
+            return ""
+        return f"{float(value):.6f}"
+    text = str(value).strip()
+    if not text or text.lower() in {"nan", "none", "null"}:
+        return ""
+    if expect_bool:
+        lowered = text.lower()
+        if lowered in {"true", "false"}:
+            return lowered
+    try:
+        num = float(text)
+    except ValueError:
+        return text
+    if num != num:
+        return ""
+    return f"{num:.6f}"
+
+
+_SCAN_CONTENT_BUSINESS_KEYS = (
+    "net_income",
+    "annualized_net_return",
+    "annualized_return",
+    "premium",
+    "bid",
+    "ask",
+    "mid",
+    "delta",
+    "dte",
+    "contracts",
+    "max_contracts",
+    "score",
+    "signal",
+    "status",
+    "reason",
+)
+
+
+def _normalize_scan_row_signature(
+    row: Mapping[str, Any],
+    *,
+    compare_keys: tuple[str, ...] = _SCAN_CONTENT_BUSINESS_KEYS,
+    bool_keys: frozenset[str] = frozenset(),
+) -> tuple[str, ...]:
+    symbol = str(row.get("symbol") or "").strip().upper()
+    raw_strategy = str(row.get("side") or row.get("strategy") or row.get("option_strategy") or "").strip()
+    strategy = canonical_strategy_id(raw_strategy) if raw_strategy else raw_strategy.lower()
+    strike = _normalize_scan_scalar(row.get("strike"))
+    expiration = str(row.get("expiration") or "").strip()
+    account = normalize_account(row.get("account") or row.get("account_label")) or ""
+    business_vals = tuple(
+        _normalize_scan_scalar(row.get(key), expect_bool=(key in bool_keys))
+        for key in compare_keys
+    )
+    return (symbol, strategy, strike, expiration, account, *business_vals)
+
+
+def _snapshot_file_state(path: Path) -> dict[str, Any]:
+    if not path.is_file():
+        return {"exists": False, "sha256": None, "mtime_ns": None, "ino": None}
+    try:
+        st = path.stat()
+        digest = hashlib.sha256(path.read_bytes()).hexdigest()
+        return {"exists": True, "sha256": digest, "mtime_ns": st.st_mtime_ns, "ino": st.st_ino}
+    except OSError:
+        return {"exists": False, "sha256": None, "mtime_ns": None, "ino": None}
+
+
+def _verify_scan_summary_artifact(
+    *,
+    summary_csv: Path,
+    before: dict[str, Any],
+    summary_rows: list[dict[str, Any]],
+) -> dict[str, Any]:
+    after = _snapshot_file_state(summary_csv)
+    written_this_invocation = False
+    content_matches_rows = False
+    csv_row_count: int | None = None
+    if after["exists"]:
+        written_this_invocation = (
+            not before["exists"]
+            or after["sha256"] != before["sha256"]
+            or after["mtime_ns"] != before["mtime_ns"]
+            or after["ino"] != before["ino"]
+        )
+        try:
+            from src.application.summary_formatting import SUMMARY_DEFAULTS
+
+            text = summary_csv.read_text(encoding="utf-8")
+            reader = csv.DictReader(io.StringIO(text))
+            fieldnames = [str(col).strip() for col in (reader.fieldnames or []) if str(col).strip()]
+            csv_keys = set(fieldnames)
+            csv_rows = list(reader)
+            csv_row_count = len(csv_rows)
+            expected_mappings = [r for r in summary_rows if isinstance(r, Mapping)]
+            if not fieldnames:
+                content_matches_rows = False
+            elif not expected_mappings:
+                # Valid empty table must have zero rows AND the canonical summary header produced by build_symbols_summary.
+                content_matches_rows = (not csv_rows) and set(SUMMARY_DEFAULTS.keys()).issubset(csv_keys)
+            else:
+                identity_keys = {"symbol", "side", "strategy", "option_strategy", "strike", "expiration", "account", "account_label"}
+                required_row_keys = {
+                    str(k)
+                    for item in expected_mappings
+                    for k, v in item.items()
+                    if not str(k).startswith("_") and v not in (None, "")
+                }
+                present_row_keys = {
+                    str(k)
+                    for item in expected_mappings
+                    for k in item.keys()
+                    if not str(k).startswith("_")
+                }
+                bool_keys = frozenset(
+                    str(k)
+                    for item in expected_mappings
+                    for k, v in item.items()
+                    if not str(k).startswith("_") and isinstance(v, bool)
+                )
+                has_identity_header = "symbol" in csv_keys and bool(csv_keys & {"strategy", "side", "option_strategy", "signal"})
+                if not has_identity_header or not required_row_keys.issubset(csv_keys):
+                    content_matches_rows = False
+                else:
+                    # Compare every required column, every expected column present in the CSV (including null/empty expected values),
+                    # and any non-default column written into the CSV so null-to-non-null tampering cannot slip through.
+                    extra_keys = tuple(
+                        sorted(
+                            (required_row_keys | (present_row_keys & csv_keys) | (csv_keys - set(SUMMARY_DEFAULTS.keys())))
+                            - identity_keys
+                        )
+                    )
+                    compare_keys = tuple(dict.fromkeys((*_SCAN_CONTENT_BUSINESS_KEYS, *extra_keys)))
+                    expected_sigs = sorted(
+                        _normalize_scan_row_signature(r, compare_keys=compare_keys, bool_keys=bool_keys)
+                        for r in expected_mappings
+                    )
+                    actual_sigs = sorted(
+                        _normalize_scan_row_signature(r, compare_keys=compare_keys, bool_keys=bool_keys)
+                        for r in csv_rows
+                        if isinstance(r, Mapping)
+                    )
+                    content_matches_rows = actual_sigs == expected_sigs
+        except (OSError, UnicodeError, csv.Error):
+            content_matches_rows = False
+    return {
+        "target_artifact": "reports/symbols_summary.csv",
+        "exists": bool(after["exists"]),
+        "written_this_invocation": bool(written_this_invocation),
+        "content_matches_rows": bool(content_matches_rows),
+        "before_sha256": before["sha256"],
+        "after_sha256": after["sha256"],
+        "row_count": len(summary_rows),
+        "csv_row_count": csv_row_count,
+    }
 
 
 def scan_opportunities_tool(
@@ -305,6 +494,8 @@ def scan_opportunities_tool(
     report_dir.mkdir(parents=True, exist_ok=True)
     state_dir.mkdir(parents=True, exist_ok=True)
     shared_state_dir.mkdir(parents=True, exist_ok=True)
+    summary_csv = report_dir / "symbols_summary.csv"
+    before_artifact = _snapshot_file_state(summary_csv)
 
     cfg_loaded = load_config(
         base=repo_base(), config_path=config_path, is_scheduled=False, log=_log, state_dir=state_dir
@@ -339,6 +530,11 @@ def scan_opportunities_tool(
         want_fn=lambda _step: True,
     )
     summary = scan_summary_rows_fn(summary_rows)
+    artifact_verification = _verify_scan_summary_artifact(
+        summary_csv=summary_csv,
+        before=before_artifact,
+        summary_rows=summary_rows,
+    )
     return (
         {
             "summary_rows": summary_rows,
@@ -348,6 +544,7 @@ def scan_opportunities_tool(
             "row_count": len(summary_rows),
             "summary": summary,
             "top_candidates": summary["top_candidates"],
+            "artifact_verification": artifact_verification,
         },
         [],
         {"config_path": str(config_path), "report_dir": str(report_dir)},

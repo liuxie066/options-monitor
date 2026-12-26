@@ -1057,7 +1057,7 @@ def _copy_stable_sqlite_set(
 
 
 def _query_sqlite_copy(path: Path) -> dict[str, Any]:
-    uri = f"file:{path.as_posix()}?mode=ro"
+    uri = f"{Path(path).resolve().as_uri()}?mode=ro"
     conn = sqlite3.connect(uri, uri=True)
     conn.row_factory = sqlite3.Row
     try:

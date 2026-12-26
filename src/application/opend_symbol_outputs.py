@@ -23,11 +23,14 @@ from src.application.required_data_coverage import (
     evaluate_required_data_frame_fetch_plan_debug,
 )
 from src.application.required_data_plan_identity import (
+    SUCCESS_EMPTY_REASON_CODES,
     validate_required_data_expected_fetch_contract,
     required_data_planned_empty_reason,
 )
 from src.application.required_data_blobs import (
     RequiredDataBlobError,
+    _VerifiedProjection,
+    _cached_projection,
     _open_blob_for_read,
     _runtime_root,
     load_required_data_scan_blob,
@@ -60,17 +63,20 @@ _SEAL_BLOB_CACHE_ENTRIES = 128
 
 class _SealBlobReads:
     def __init__(self) -> None:
-        self.entries: OrderedDict[tuple, tuple[int, dict[str, Any]]] = OrderedDict()
+        self.entries: OrderedDict[tuple, _VerifiedProjection] = OrderedDict()
         self.size = 0
 
-    def store(self, key: tuple, size: int, loaded: dict[str, Any]) -> None:
-        if size > _SEAL_BLOB_CACHE_BYTES:
+    def store(self, key: tuple, digest: str, csv: bytes, raw: bytes) -> None:
+        if len(csv) + len(raw) > _SEAL_BLOB_CACHE_BYTES:
             return
-        while len(self.entries) >= _SEAL_BLOB_CACHE_ENTRIES or self.size + size > _SEAL_BLOB_CACHE_BYTES:
-            _, (old_size, _) = self.entries.popitem(last=False)
-            self.size -= old_size
-        self.entries[key] = (size, loaded)
-        self.size += size
+        entry = _cached_projection(digest) or _VerifiedProjection.pack(csv, raw)
+        if entry.size > _SEAL_BLOB_CACHE_BYTES:
+            return
+        while len(self.entries) >= _SEAL_BLOB_CACHE_ENTRIES or self.size + entry.size > _SEAL_BLOB_CACHE_BYTES:
+            _, evicted = self.entries.popitem(last=False)
+            self.size -= evicted.size
+        self.entries[key] = entry
+        self.size += entry.size
 
 
 _SEAL_BLOB_READS: ContextVar[_SealBlobReads | None] = ContextVar("seal_blob_reads", default=None)
@@ -109,18 +115,17 @@ def _load_seal_scan_blob(
         # Each seal opens the verified path again. Any rewritten or replaced
         # file has a new identity and takes the full blob validation path.
         scope.entries.move_to_end(key)
-        return cached[1]
+        csv_bytes, raw_bytes = cached.unpack()
+        return {"raw_json_bytes": raw_bytes, "required_data_csv_bytes": csv_bytes}
     loaded = load(runtime_root=root, blob_ref=ref)
     if _seal_blob_identity(root, ref) != identity:
         raise RequiredDataBlobError("required-data blob changed during seal")
-    size = len(loaded["canonical_bytes"]) + len(loaded["raw_json_bytes"]) + len(loaded["required_data_csv_bytes"])
-    scope.store(key, size, loaded)
+    # Cache only the immutable projections. Keeping decoded rows here makes
+    # the real footprint much larger than the byte budget for wide chains.
+    scope.store(key, ref["blob_sha256"], loaded["required_data_csv_bytes"], loaded["raw_json_bytes"])
     return loaded
 
 
-SUCCESS_EMPTY_REASON_CODES = frozenset(
-    {"no_expirations", "no_contract_rows", "no_feasible_strikes"}
-)
 _VALIDATION_REASON_CODES = frozenset(
     {
         "provider_incomplete",
@@ -1575,9 +1580,7 @@ def save_outputs(
     try:
         from src.application.required_data_validation import validate_required_rows
 
-        rows0 = payload.get("rows") or []
-        rows1, st = validate_required_rows(rows0)
-        payload["rows"] = rows1
+        payload["rows"], st = validate_required_rows(payload.get("rows") or [])
         meta = payload.get("meta") or {}
         if not isinstance(meta, dict):
             meta = {"meta": str(meta)}
@@ -1606,28 +1609,22 @@ def save_outputs(
         payload["meta"] = meta
         payload["rows"] = []
 
-    atomic_write_text(raw_path, json.dumps(payload, ensure_ascii=False, indent=2, default=str) + "\n", encoding="utf-8")
+    # Avoid retaining a list of every JSON token alongside the final text.
+    with io.StringIO() as raw_buffer:
+        json.dump(payload, raw_buffer, ensure_ascii=False, indent=2, default=str)
+        raw_buffer.write("\n")
+        atomic_write_text(raw_path, raw_buffer.getvalue(), encoding="utf-8")
 
     meta = payload.get("meta") if isinstance(payload.get("meta"), dict) else {}
     is_error_payload = str((meta or {}).get("status") or "").lower() in {"error", "fail", "failed"}
     if is_error_payload and csv_path.exists() and csv_path.stat().st_size > 0:
         return raw_path, csv_path
 
-    df = pd.DataFrame(payload.get("rows") or [])
-    if is_error_payload:
-        df = pd.DataFrame()
-
-    if df.empty:
-        df_out = pd.DataFrame(columns=REQUIRED_DATA_COLUMNS)
-    else:
-        for column in REQUIRED_DATA_COLUMNS:
-            if column not in df.columns:
-                df[column] = pd.NA
-        df_out = df[REQUIRED_DATA_COLUMNS]
-
-    buf = io.StringIO()
-    df_out.to_csv(buf, index=False)
-    atomic_write_text(csv_path, buf.getvalue(), encoding="utf-8")
+    rows = [] if is_error_payload else (payload.get("rows") or [])
+    df_out = pd.DataFrame(rows).reindex(columns=REQUIRED_DATA_COLUMNS, fill_value=pd.NA)
+    with io.StringIO() as buf:
+        df_out.to_csv(buf, index=False)
+        atomic_write_text(csv_path, buf.getvalue(), encoding="utf-8")
     observed_at = _metadata_observed_at(
         meta=(meta or {}),
         fallback=datetime.now(timezone.utc),
@@ -1991,6 +1988,7 @@ def finalize_required_data_quote_candidate(
     )
     raw_payload = json.loads(raw_path.read_text(encoding="utf-8"))
     raw_meta = raw_payload.get("meta") if isinstance(raw_payload, dict) else None
+    del raw_payload
     if not isinstance(raw_meta, Mapping):
         raise SourceReceiptError("required-data payload metadata is invalid")
     _publish_final_quote_cache_metadata(
@@ -2554,6 +2552,7 @@ def resolve_exact_fresh_required_data_quote_receipt(
             scan_blob_ref = payload.get("scan_blob_ref")
             read_source = "legacy_snapshot"
             legacy_shadow_match: bool | None = None
+            provider = None
             if scan_blob_ref is not None:
                 if runtime_root is None or not isinstance(scan_blob_ref, Mapping):
                     return None
@@ -2567,6 +2566,9 @@ def resolve_exact_fresh_required_data_quote_receipt(
                     return None
                 raw_bytes = loaded["raw_json_bytes"]
                 csv_bytes = loaded["required_data_csv_bytes"]
+                if "payload" in loaded:
+                    provider = loaded["payload"]["provider_payload"]
+                del loaded
                 read_source = "canonical_blob"
                 legacy_shadow_match = (
                     _verify_legacy_required_data_quote_snapshot_shadows(
@@ -2585,13 +2587,22 @@ def resolve_exact_fresh_required_data_quote_receipt(
                         csv_path=csv_path,
                     )
                 )
-            validated_meta = (
-                validate_required_data_quote_bytes(
+            if contract is None:
+                validated_meta = {}
+            elif provider is not None:
+                # A freshly verified blob already owns the decoded provider rows.
+                validated_meta = validate_required_data_quote_projection(
+                    raw_payload=provider,
+                    required_data_csv_bytes=csv_bytes,
+                    expected_fetch_contract=contract,
+                )
+            else:
+                validated_meta = validate_required_data_quote_bytes(
                     raw_json_bytes=raw_bytes,
                     required_data_csv_bytes=csv_bytes,
                     expected_fetch_contract=contract,
-                ) if contract is not None else {}
-            )
+                )
+            del provider, raw_bytes, csv_bytes
             observed = datetime.fromisoformat(
                 str(validated["source_observed_at"]).replace("Z", "+00:00")
             )

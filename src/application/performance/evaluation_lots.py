@@ -19,6 +19,8 @@ def _remaining(opened, allocations, period, at):
 
 def _broker_option_price(book, instrument, side, size, sizes):
     """Resolve the multiplier from outstanding ledger terms, never from market value."""
+    if book.get("_revision_conflict") or book.get("_positions_invalid"):
+        return None
     if "observed_contracts" not in book:
         rows = [r for r in book["option_positions"] if r["instrument_key"] == instrument.instrument_key]
         if len(rows) == 1 and rows[0]["side"] == side and rows[0]["contracts"] == size:
@@ -56,7 +58,8 @@ def _archived_option_marks(custody, projection, allocations, opens, period):
                 continue
             for row in rows:
                 if (row["observed_at_ms"] == at and row["balance_boundary"] == "after_events"
-                        and ("option_positions" in row or "observed_contracts" in row)):
+                        and ("option_positions" in row or "observed_contracts" in row
+                             or row.get("_revision_conflict") or row.get("_positions_invalid"))):
                     books[scope].append(row)
         if not books:
             continue

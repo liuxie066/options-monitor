@@ -7,6 +7,7 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import shlex
 import subprocess
 import stat
@@ -24,14 +25,36 @@ from src.application.research.archive_stream import (
 )
 
 
+_SAFE_DIAGNOSTIC_HOST_RE = re.compile(r"^[A-Za-z0-9._:-]+$")
+
+
+def _diagnostic_host(value: object) -> str:
+    """Return a bounded, JSON-unescaped ASCII hostname token for diagnostics."""
+    if not isinstance(value, str) or not value or not _SAFE_DIAGNOSTIC_HOST_RE.fullmatch(value):
+        return "<invalid>"
+    if len(value) > 253:
+        return value[:250] + "..."
+    return value
+
+
 class _ArchiveFailure(TransferError):
     """Private, fixed diagnostic codes; never carry source paths or business text."""
 
-    def __init__(self, code: str, *, stage: str | None = None, source_exit_code: int | None = None):
+    def __init__(
+        self,
+        code: str,
+        *,
+        stage: str | None = None,
+        source_exit_code: int | None = None,
+        expected_host: str | None = None,
+        actual_host: str | None = None,
+    ):
         super().__init__(code)
         self.code = code
         self.stage = stage
         self.source_exit_code = source_exit_code
+        self.expected_host = expected_host
+        self.actual_host = actual_host
 
 
 def _failure_details(exc: Exception, stage: str) -> dict:
@@ -39,6 +62,10 @@ def _failure_details(exc: Exception, stage: str) -> dict:
         detail = {"error_stage": exc.stage or stage, "error_code": exc.code}
         if exc.source_exit_code is not None:
             detail["source_exit_code"] = exc.source_exit_code
+        if exc.expected_host is not None:
+            detail["expected_host"] = exc.expected_host
+        if exc.actual_host is not None:
+            detail["actual_host"] = exc.actual_host
         if getattr(exc, "source_cleanup_unknown", False):
             detail["source_cleanup"] = "unknown"
         return detail
@@ -217,7 +244,7 @@ for row in rows:
     if extra or identity(before)!=identity(after) or before.st_size!=row['size'] or list(identity(before))!=row['identity']:
         fail('source_changed')
     row['sha256']=h.hexdigest()
-print(json.dumps({'host':socket.getfqdn(),'runtime_root':root,'run_metadata':sorted(run_metadata),'pointer':pointer,'files':sorted(rows,key=lambda x:x['path']),'directories':sorted(directories)},separators=(',',':')))
+print(json.dumps({'host':socket.gethostname(),'runtime_root':root,'run_metadata':sorted(run_metadata),'pointer':pointer,'files':sorted(rows,key=lambda x:x['path']),'directories':sorted(directories)},separators=(',',':')))
 """
 
 
@@ -327,6 +354,8 @@ def _snapshot(source: dict, roots: list[str], limits: dict, deadline: float, tem
             raise _ArchiveFailure("source_protocol_invalid", stage="source_snapshot", source_exit_code=exit_code) from exc
         if not isinstance(result, dict) or result.get("ok") is False:
             raise _ArchiveFailure("source_protocol_invalid", stage="source_snapshot", source_exit_code=exit_code)
+        if not isinstance(result.get("host"), str) or not result["host"]:
+            raise _ArchiveFailure("source_protocol_invalid", stage="source_snapshot", source_exit_code=exit_code)
         if result.get("runtime_root") != source["runtime_root"]:
             raise _ArchiveFailure("source_identity_mismatch", stage="source_snapshot", source_exit_code=exit_code)
         return result
@@ -392,8 +421,14 @@ def _execute(request: dict) -> dict:
     request["_stage"] = "retention_check"
     protected = _retention_check(before, request["run_ids"], request["frozen_at"])
     request["_stage"] = "source_identity"
-    if request.get("expected_host") != before["host"]:
-        raise _ArchiveFailure('source_host_mismatch')
+    expected_host = request.get("expected_host")
+    actual_host = before.get("host")
+    if expected_host != actual_host:
+        raise _ArchiveFailure(
+            "source_host_mismatch",
+            expected_host=_diagnostic_host(expected_host),
+            actual_host=_diagnostic_host(actual_host),
+        )
     request["_stage"] = "old_archive_review"
     old_archive = request.get("existing_archive_root")
     old_review = None
@@ -571,7 +606,11 @@ def _worker(request: dict) -> None:
         }
     data = json.dumps(result, separators=(",", ":")).encode()
     if len(data) > 1024:
-        data = json.dumps({k: v for k, v in result.items() if k not in {"staging", "archive_root"}}, separators=(",", ":")).encode()
+        compact = {k: v for k, v in result.items() if k not in {"staging", "archive_root"}}
+        data = json.dumps(compact, separators=(",", ":")).encode()
+        if len(data) > 1024:
+            compact = {k: v for k, v in compact.items() if k not in {"expected_host", "actual_host"}}
+            data = json.dumps(compact, separators=(",", ":")).encode()
     # Exclusive outer receipt: never mutate an existing archive or receipt.
     with open(request["result"], "xb") as output:
         output.write(data)
@@ -625,7 +664,7 @@ def bounded_pull(
             raise TransferError("explicit expected source host required")
         import socket
 
-        expected_source_host = socket.getfqdn()
+        expected_source_host = socket.gethostname()
     if existing_archive_root is not None:
         old = Path(existing_archive_root).absolute()
         if old.is_symlink() or not old.is_dir() or target.is_relative_to(old) or old.is_relative_to(target):

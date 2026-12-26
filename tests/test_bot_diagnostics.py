@@ -73,7 +73,10 @@ def test_llm_check_allows_disabled_bot_without_api_key(tmp_path: Path) -> None:
     assert "bot_bot_portfolio_enabled" not in out["summary"]
     assert out["llm"]["enabled"] is False
     assert "runtime_status" in out["capabilities"]["pure_read_tools"]
-    assert "portfolio_query" in out["capabilities"]["pure_read_tools"]
+    assert len(out["capabilities"]["pure_read_tools"]) == 30
+    assert not {"portfolio_query", "portfolio_pnl_bridge", "portfolio_cash_bridge"} & set(out["capabilities"]["pure_read_tools"])
+    assert "portfolio_greeks_stress" in out["capabilities"]["pure_read_tools"]
+    assert "portfolio_assignment_scenario" in out["capabilities"]["pure_read_tools"]
     assert "manual_trade_open" not in out["capabilities"]["pure_read_tools"]
     assert out["llm"]["api_key_configured"] is False
     checks = {item["name"]: item for item in out["checks"]}
@@ -214,6 +217,11 @@ def test_llm_check_live_probe_skips_removed_provider_planner(tmp_path: Path) -> 
     live_probe = checks["live_probe"]
     assert live_probe["status"] == "skipped"
     assert live_probe["message"] == (
-        "provider diagnostics are configuration-only; use Bot execution for an end-to-end model probe"
+        "legacy model live probe is disabled; diagnostics are read-only and configuration-only"
     )
-    assert live_probe["value"] == {"live_requested": True, "probe_count": 0, "bot_runtime": True}
+    assert live_probe["value"] == {
+        "live_requested": True,
+        "probe_count": 0,
+        "bot_runtime": False,
+        "live_disabled": True,
+    }

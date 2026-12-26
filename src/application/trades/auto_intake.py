@@ -47,6 +47,7 @@ from src.application.wheel.config import resolve_wheel_config
 from src.application.trades.backfill import payload_deal_id, run_history_backfill
 from src.application.trades.order_fee_sync import (
     fee_target_from_trusted_payload,
+    preload_fee_selection,
     recover_order_fee_targets,
     sync_order_fees,
 )
@@ -103,16 +104,11 @@ from src.application.trades.inbox import (
     resume_skipped_trade_payload,
     save_trade_payload_result,
     trade_payload_commit_scope,
-    claim_trade_payload_refresh_intent,
-    claim_trade_payload_refresh_intents,
-    list_pending_trade_payload_refresh_handoffs,
-    accept_trade_payload_refresh_handoff,
     enqueue_trade_payload,
     list_retryable_trade_payloads,
     list_trade_receipt_recovery_rows,
     prepare_trade_receipt_result,
     TradePayloadClaimLost,
-    list_unclaimed_trade_payload_refresh_intents,
     mark_trade_payload_retryable,
     mark_trade_payload_review,
     settle_trade_payload_result,
@@ -131,12 +127,7 @@ from src.application.ledger.api import (
     resolve_position_ledger_sqlite_path,
 )
 from src.application.runtime_paths import resolve_runtime_root
-from src.application.portfolio_management import (
-    PORTFOLIO_MANAGEMENT_DISABLED,
-    portfolio_management_enabled as is_portfolio_management_enabled,
-    portfolio_management_failure_code,
-    resolve_portfolio_management_client,
-)
+
 from src.application.trades.intake import (
     TRADE_INTAKE_SOURCE_CONTEXT_KEY,
     TRADE_INTAKE_SOURCE_CONTEXT_SCHEMA,
@@ -144,10 +135,11 @@ from src.application.trades.intake import (
 )
 from src.application.write_contract import attach_write_contract, write_control
 from src.infrastructure.io_utils import atomic_write_json, utc_now
-from src.infrastructure.futu_gateway import build_futu_gateway
+from src.infrastructure.futu_gateway import FutuGateway, build_futu_gateway
 
 
 TRADE_INTAKE_AUTH_REQUIRED_EXIT_CODE = 78
+_QUERY_IDLE_SECONDS = 60
 
 
 def _append_evidence_ref(value: Any, evidence_ref: str) -> Any:
@@ -260,9 +252,8 @@ def _skipped_recovery_snapshot(
     economic_hash = str(saved.get("economic_payload_hash") or "")
     if not economic_hash:
         raise ValueError("saved economic payload hash is missing")
-    if saved.get("receipt") or (saved.get("portfolio_refresh_intent_json")
-                                and not saved.get("portfolio_refresh_attempted_at_ms")):
-        raise ValueError("existing receipt or pending PM refresh intent requires separate reconciliation")
+    if saved.get("receipt"):
+        raise ValueError("existing receipt requires separate reconciliation")
     state_bytes = state_path.read_bytes() if state_path.is_file() else b""
     state = load_trade_intake_state(state_path)
     entries = {identity: {
@@ -292,8 +283,7 @@ def _skipped_recovery_snapshot(
         "inbox_id": inbox_id, "broker_deal_key": key, "account": account,
         "economic_payload_hash": economic_hash, "state_entries": entries,
         **ledger_snapshot,
-        "receipt_suppressed": True, "portfolio_refresh_suppressed": True,
-        "prior_portfolio_refresh_attempted": bool(saved.get("portfolio_refresh_attempted_at_ms")),
+        "receipt_suppressed": True,
         "lifecycle_outbox_status": "suppressed", "dry_run": True,
     }
 
@@ -303,66 +293,6 @@ def _log(message: str) -> None:
     print(level + message, flush=True)
 
 
-def _dispatch_portfolio_refresh_intent(
-    intent: dict[str, str] | None,
-    *,
-    config: dict[str, Any],
-    audit_path: Path,
-    inbox_path: Path | None = None,
-    client: Any | None = None,
-    append_audit_fn: Callable[[Path, dict[str, Any]], Any] = append_trade_intake_audit,
-    log_fn: Callable[[str], Any] = _log,
-) -> None:
-    if not isinstance(intent, dict):
-        return
-    account = str(intent.get("account") or "").strip().lower()
-    request_id = str(intent.get("request_id") or "").strip()
-    event: dict[str, Any]
-    try:
-        resolved_client = resolve_portfolio_management_client(
-            config,
-            client=client,
-        )
-        if resolved_client == PORTFOLIO_MANAGEMENT_DISABLED:
-            event = {
-                "phase": "portfolio_refresh_hint_failed",
-                "account": account,
-                "request_id": request_id,
-                "failure_code": PORTFOLIO_MANAGEMENT_DISABLED,
-            }
-        else:
-            resolved_client.request_holdings_refresh(
-                account=account,
-                request_id=request_id,
-                timeout=2.0,
-            )
-            if inbox_path is not None:
-                accept_trade_payload_refresh_handoff(inbox_path, account=account, request_id=request_id)
-            event = {
-                "phase": "portfolio_refresh_hint_accepted",
-                "account": account,
-                "request_id": request_id,
-            }
-    except Exception as exc:
-        event = {
-            "phase": "portfolio_refresh_hint_failed",
-            "account": account,
-            "request_id": request_id,
-            "failure_code": (
-                "CONFIG_ERROR"
-                if isinstance(exc, ValueError)
-                else portfolio_management_failure_code(exc)
-            ),
-            "error_type": type(exc).__name__,
-        }
-    event["observed_at_utc"] = utc_now()
-    try:
-        append_audit_fn(audit_path, event)
-    except Exception as exc:
-        log_fn(
-            "[WARN] portfolio refresh hint audit failed "
-            f"phase={event['phase']} error_type={type(exc).__name__}"
-        )
 
 
 def _receipt_deal_snapshot(deal: Any) -> dict[str, Any]:
@@ -524,10 +454,11 @@ def _trade_attribution_diagnosis(
     try:
         from domain.domain.symbol_identity import symbol_market
         from domain.domain.trade_execution import execution_identity_from_input
-        from src.application.ledger.api import read_trade_attribution_snapshot
+        from src.application.ledger.api import read_trade_attribution_snapshot, trade_attribution_facts_from_events
         from src.application.trades.attribution import (
             attribution_result_payload, bind_attribution_market_config,
             build_trade_attribution_view)
+        from src.application.wheel.candidate_snapshot import load_wheel_scan_recommendation_evidence
 
         market = str(symbol_market(symbol) or "").lower()
         bound = bind_attribution_market_config(config=config, repo=repo, account=account, market=market,
@@ -535,7 +466,13 @@ def _trade_attribution_diagnosis(
         rows = read_trade_attribution_snapshot(repo, account=account, market=market)
         instant = int(time.time() * 1000)
         execution_key = execution_identity_from_input(execution)
-        view = build_trade_attribution_view(rows, config=bound, account=account, market=market, now_ms=instant)
+        account_facts = trade_attribution_facts_from_events(rows["trade_events"], account=account)
+        target_facts = [row for row in account_facts if row["execution_key"] == execution_key]
+        wheel_scan_evidence = load_wheel_scan_recommendation_evidence(
+            runtime_root=runtime_root, account=account, market=market, facts=target_facts,
+        )
+        view = build_trade_attribution_view(rows, config=bound, account=account, market=market, now_ms=instant,
+            wheel_scan_evidence=wheel_scan_evidence, _account_facts=account_facts)
         matched = [row for row in view["rows"] if row["execution_key"] == execution_key]
         if len(matched) != 1:
             return {}
@@ -871,13 +808,6 @@ def _process_payload(
         resolve_trade_deal_fn=_resolve_with_wheel_intent,
         before_receipt_fn=_before_receipt,
         on_result_fn=_receipt,
-        portfolio_management_enabled=(
-            not recover_skipped
-            and
-            is_portfolio_management_enabled(config)
-            and (claim is None or (claim["delivery_purpose"] == "live"
-                                   and not claim.get("association_enrichment")))
-        ),
         retry_failed_deal=retry_failed_deal,
         source=source,
     )
@@ -1010,12 +940,14 @@ def _coordinate_listener_sources(
         for thread in threads:
             thread.start()
         while completed < len(threads):
-            wait_timeout = 0.2
+            # Results wake the coordinator directly. Keep a finite wait on
+            # Windows so Ctrl+C can interrupt an otherwise idle queue.
+            wait_timeout = 0.2 if os.name == "nt" else None
             if shutdown_deadline is not None:
                 remaining = shutdown_deadline - time.monotonic()
                 if remaining <= 0:
                     break
-                wait_timeout = min(wait_timeout, remaining)
+                wait_timeout = remaining if wait_timeout is None else min(wait_timeout, remaining)
             try:
                 source_code = results.get(timeout=wait_timeout)
             except queue.Empty:
@@ -1284,7 +1216,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     if apply_changes and control["confirmation_required"]:
         print(
-            "trade-intake apply mode writes trade_events, may request a PM holdings refresh, "
+            "trade-intake apply mode writes trade_events, "
             "and may send receipts; use --confirm or --yes"
         )
         return 2
@@ -1477,14 +1409,6 @@ def main(argv: list[str] | None = None) -> int:
                 source=str(saved_inbox["source"]) if saved_inbox else "manual",
                 allow_external_lookup=bool(apply_changes and not args.inbox_id),
             )
-            if (apply_changes and saved_inbox and not args.recover_skipped and saved_inbox["delivery_purpose"] == "live"
-                    and is_portfolio_management_enabled(cfg)):
-                _dispatch_portfolio_refresh_intent(
-                    claim_trade_payload_refresh_intent(saved_inbox_path, inbox_id=args.inbox_id),
-                    config=cfg,
-                    audit_path=manual_audit_path,
-                    inbox_path=saved_inbox_path,
-                )
         if saved_inbox and not apply_changes:
             result.update(inbox_id=saved_inbox["inbox_id"], delivery_purpose=saved_inbox["delivery_purpose"])
         if apply_changes:
@@ -1550,6 +1474,11 @@ def main(argv: list[str] | None = None) -> int:
         )
         if lifecycle_receipt_dispatcher is not None:
             lifecycle_receipt_dispatcher.start()
+        lifecycle_dispatcher_wakeup_fn = (
+            getattr(lifecycle_receipt_dispatcher, "wakeup", None)
+            if lifecycle_receipt_dispatcher is not None
+            else None
+        )
         if len(sources) == 1:
             return _run_listener_source_loop(
                 source=sources[0],
@@ -1564,6 +1493,9 @@ def main(argv: list[str] | None = None) -> int:
                 process_lock=process_lock,
                 lifecycle_dispatcher_status_fn=(
                     lifecycle_dispatcher_status_fn
+                ),
+                lifecycle_dispatcher_wakeup_fn=(
+                    lifecycle_dispatcher_wakeup_fn
                 ),
             )
 
@@ -1583,6 +1515,9 @@ def main(argv: list[str] | None = None) -> int:
                 stop_event=stop_event,
                 lifecycle_dispatcher_status_fn=(
                     lifecycle_dispatcher_status_fn
+                ),
+                lifecycle_dispatcher_wakeup_fn=(
+                    lifecycle_dispatcher_wakeup_fn
                 ),
             ),
         )
@@ -2257,6 +2192,7 @@ def _run_listener_source_loop(
     lifecycle_dispatcher_status_fn: (
         Callable[[], dict[str, Any]] | None
     ) = None,
+    lifecycle_dispatcher_wakeup_fn: Callable[[], None] | None = None,
 ) -> int:
     state_path = source["state_path"]
     audit_path = source["audit_path"]
@@ -2491,6 +2427,8 @@ def _run_listener_source_loop(
                 source=intake_source,
             )
         if apply_changes:
+            if lifecycle_dispatcher_wakeup_fn is not None:
+                lifecycle_dispatcher_wakeup_fn()
             fee_target = _durable_fee_target(
                 payload=payload,
                 result=result,
@@ -2501,16 +2439,6 @@ def _run_listener_source_loop(
             )
             if fee_target is not None:
                 _enqueue_fee_target(fee_target)
-            if is_portfolio_management_enabled(cfg):
-                _dispatch_portfolio_refresh_intent(
-                    claim_trade_payload_refresh_intent(
-                        inbox_path,
-                        inbox_id=inbox_id,
-                    ),
-                    config=cfg,
-                    audit_path=audit_path,
-                    inbox_path=inbox_path,
-                )
         return result
 
     def _on_deal(payload: dict[str, Any]) -> None:
@@ -2669,9 +2597,9 @@ def _run_listener_source_loop(
         raise
     restart_count = 0
     last_backfill_monotonic: float | None = None
+    last_history_activity: float | None = None
     last_heartbeat_monotonic: float | None = None
     last_inbox_retry_monotonic: float | None = None
-    portfolio_refresh_cursor: str | None = None
     last_lifecycle_due_monotonic: float | None = None
     backfill_cfg = dict(source.get("backfill") or intake_cfg.get("backfill") or {})
     reconnect_floor_sec = max(1, int(source.get("reconnect_sec") or intake_cfg.get("reconnect_sec") or 5))
@@ -2756,10 +2684,12 @@ def _run_listener_source_loop(
                                       or now_mono - last_fee_recovery_monotonic >= 60):
                     cursors = status_state.setdefault("fee_recovery_cursors", {})
                     try:
-                        for recovery_account in sorted(set(account_mapping.values())):
+                        recovery_accounts = sorted(set(account_mapping.values()))
+                        history = preload_fee_selection(repo) if len(recovery_accounts) > 1 else {}
+                        for recovery_account in recovery_accounts:
                             recovery = recover_order_fee_targets(
                                 repo, account=recovery_account, allowed_futu_account_ids=futu_account_ids,
-                                selection_after=cursors.get(recovery_account), max_orders=20,
+                                selection_after=cursors.get(recovery_account), max_orders=20, **history,
                             )
                             fee_targets = sorted(set(fee_targets) | set(recovery["targets"]))
                             cursors[recovery_account] = recovery["selection_cursor"]["after"]
@@ -2767,6 +2697,8 @@ def _run_listener_source_loop(
                                 key: recovery[key] for key in ("candidate_count", "issues")}
                     except Exception as exc:
                         status_state["last_fee_recovery_error"] = f"{type(exc).__name__}: {exc}"
+                    finally:
+                        history = {}
                     last_fee_recovery_monotonic = now_mono
                 if fee_targets:
                     fee_status, fee_receipts = _run_fee_sync_cycle(
@@ -2777,6 +2709,7 @@ def _run_listener_source_loop(
                         observed_at_ms=int(time.time() * 1000),
                         enqueued_times=fee_queue_times,
                     )
+                    last_history_activity = time.monotonic()
                     status_state["last_fee_sync"] = fee_status
                     for fee_receipt in fee_receipts:
                         append_trade_intake_audit(
@@ -2824,38 +2757,6 @@ def _run_listener_source_loop(
                             )
                             _log(f"[WARN] inbox retry failed source={source.get('id')} error={type(exc).__name__}")
                             break
-                    if apply_changes and is_portfolio_management_enabled(cfg):
-                        try:
-                            refresh_mapping = {
-                                physical: label for physical, label in account_mapping.items()
-                                if physical in futu_account_ids
-                            }
-                            pending_handoffs = list_pending_trade_payload_refresh_handoffs(
-                                inbox_path, account_mapping=refresh_mapping,
-                                after_inbox_id=portfolio_refresh_cursor,
-                            )
-                            portfolio_refresh_cursor = (
-                                pending_handoffs[-1]["inbox_id"] if len(pending_handoffs) == 100 else None
-                            )
-                            for pending in pending_handoffs:
-                                _dispatch_portfolio_refresh_intent(
-                                    pending, config=cfg, audit_path=audit_path, inbox_path=inbox_path,
-                                )
-                            refresh_inbox_ids: dict[str, list[str]] = {}
-                            for candidate in list_unclaimed_trade_payload_refresh_intents(
-                                inbox_path, account_mapping=refresh_mapping,
-                            ):
-                                refresh_inbox_ids.setdefault(candidate["account"], []).append(candidate["inbox_id"])
-                            for account, inbox_ids in refresh_inbox_ids.items():
-                                intent = claim_trade_payload_refresh_intents(
-                                    inbox_path, inbox_ids=inbox_ids, account=account,
-                                )
-                                _dispatch_portfolio_refresh_intent(
-                                    intent, config=cfg, audit_path=audit_path, inbox_path=inbox_path,
-                                )
-                            status_state.pop("last_portfolio_refresh_recovery_error", None)
-                        except Exception as exc:
-                            status_state["last_portfolio_refresh_recovery_error"] = f"{type(exc).__name__}: {exc}"
                     last_inbox_retry_monotonic = now_mono
                     status_state["inbox"] = current_inbox_summary()
                     if (
@@ -2913,6 +2814,20 @@ def _run_listener_source_loop(
                         status_state[
                             "last_lifecycle_due_reconciliation"
                         ] = due_result
+                        local_reconciliation = due_result.get(
+                            "local_reconciliation"
+                        )
+                        if lifecycle_dispatcher_wakeup_fn is not None and (
+                            (
+                                isinstance(local_reconciliation, dict)
+                                and int(
+                                    local_reconciliation.get("case_count") or 0
+                                )
+                                > 0
+                            )
+                            or bool(due_result.get("provider_results"))
+                        ):
+                            lifecycle_dispatcher_wakeup_fn()
                         append_settlement_observation_failures(
                             audit_path,
                             source_id=str(source.get("id") or ""),
@@ -3007,14 +2922,6 @@ def _run_listener_source_loop(
                                 process_payload_fn=(
                                     _process_payload_with_lifecycle_runtime
                                 ),
-                                dispatch_portfolio_refresh_fn=lambda intent: (
-                                    _dispatch_portfolio_refresh_intent(
-                                        intent,
-                                        config=cfg,
-                                        audit_path=audit_path,
-                                        inbox_path=inbox_path,
-                                    )
-                                ),
                                 process_lock=process_lock,
                                 inbox_path=inbox_path,
                                 checkpoint_path=backfill_checkpoint_path,
@@ -3042,6 +2949,7 @@ def _run_listener_source_loop(
                                 },
                             )
                         last_backfill_monotonic = time.monotonic()
+                        last_history_activity = last_backfill_monotonic
                         if result.get("ok"):
                             with order_hints_lock:
                                 for physical in successful_order_probes:
@@ -3050,8 +2958,22 @@ def _run_listener_source_loop(
                                         order_hints[physical].pop(order_id)
                                     if not order_hints.get(physical):
                                         order_hints.pop(physical, None)
+                        if (
+                            apply_changes
+                            and lifecycle_dispatcher_wakeup_fn is not None
+                            and int(result.get("applied_count") or 0) > 0
+                        ):
+                            lifecycle_dispatcher_wakeup_fn()
                         status_state.update(_update_status_from_backfill(status_state, result))
                         _write_listener_status(status_path, status_state, status="listening", stage="backfill_check", restart_count=restart_count)
+                # The history query worker is independent of the push listener.
+                # Keep it through a fee recovery interval, then release it on idle.
+                if last_history_activity is not None and now_mono - last_history_activity >= _QUERY_IDLE_SECONDS:
+                    history_client.close()
+                    last_history_activity = None
+                for gateway in (settlement_broker_gateway, settlement_quote_gateway):
+                    if isinstance(gateway, FutuGateway):
+                        gateway.release_idle_queries(idle_before=now_mono - _QUERY_IDLE_SECONDS)
                 if last_heartbeat_monotonic is None or now_mono - last_heartbeat_monotonic >= 60:
                     _refresh_lifecycle_delivery_status(
                         status_state,
@@ -3854,18 +3776,10 @@ def _run_fee_sync_cycle(
     unique_targets = sorted(set(targets))
     preloaded_kwargs: dict[str, Any] = {}
     if sync_fn is sync_order_fees and len(unique_targets) > 1:
-        candidate_repo = getattr(repo, "primary_repo", repo)
-        if (
-            callable(getattr(candidate_repo, "list_trade_events", None))
-            and callable(getattr(candidate_repo, "list_assigned_stock_events", None))
-        ):
-            try:
-                preloaded_kwargs = {
-                    "preloaded_trade_rows": list(candidate_repo.list_trade_events()),
-                    "preloaded_stock_rows": list(candidate_repo.list_assigned_stock_events()),
-                }
-            except Exception:
-                preloaded_kwargs = {}
+        try:
+            preloaded_kwargs = preload_fee_selection(repo)
+        except Exception:
+            preloaded_kwargs = {}
     for target in unique_targets:
         queued = (enqueued_times or {}).get(target)
         timing: dict[str, Any] = {

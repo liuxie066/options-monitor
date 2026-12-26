@@ -38,26 +38,24 @@
 
 ## 产品包内容边界
 
-`.gitattributes` 持有源码交付清单。正式源码资产和自动升级的 Git 缓存取包均使用
+`.gitattributes` 持有源码交付清单。正式通用源码归档和自动升级的 Git 缓存取包均使用
 `git archive`，因此应用同一组 `export-ignore` 规则；新增仓库顶层目录不会自动进入产品包。
-运行包构建器在原有解释器、依赖和源码白名单之外，也遵守这组导出规则。
 
-保留业务源码、八个官方插件的源码项目、运行及服务端依赖清单、约束、配置示例、服务和部署
+保留业务源码、根目录 `SKILL.md`、八个官方插件的源码项目、运行及服务端依赖清单、约束、配置示例、服务和部署
 资源、许可、版本记录及用户文档。`docs/architecture/` 下供程序读取的资源一并保留。
-源码包的 `scripts/` 只保留 `install.sh`、`install_agent_plugin.sh`、`python_runtime.sh`、
-`auto_close_schedule.sh` 和 `release_check.py`；最后一项是源码自动升级切换前的实际校验依赖。
-运行包继续依赖自身的 manifest 和资格校验，不包含该脚本，
-插件仍通过独立 wheel 提供。
+源码包的 `scripts/` 只保留 `install.sh`、`python_runtime.sh`、
+`auto_close_schedule.sh`、`release_check.py` 和 `om_root_upgrade.py`（已移除 `install_agent_plugin.sh` 与根 `om-agent`）；`release_check.py` 是源码自动升级切换前的实际校验依赖。
+官方可选插件仍通过独立 wheel 提供。
 
 测试、CI、Git hooks、开发依赖、代码巡检、审查和计划材料，以及纯开发发布工具不进入安装包。
 `release_acceptance.py`、`release_environment.py` 和 `release_preflight.sh` 留在维护仓库；
 独立升级验收按本文流程从已审查源码暂存 collector，再使用目标 release 的解释器运行。
 这组规则只控制分发，完整仓库仍供开发和 CI 使用。
 
-发布前必须从实际源码归档解包，运行 `om --help`、`om-agent spec`、目标 tag 的版本元数据
+发布前必须从实际源码归档解包，运行 `om --help`、`om --version --json`、`om --schema`、校验根目录存在 `SKILL.md` 且不存在 `om-agent`、目标 tag 的版本元数据
 校验及 Bot 导入检查。回归测试另用真实本地 Git 镜像和归档覆盖自动升级取包，检查依赖清单
-引用、插件项目和程序读取资源齐全；运行包测试验证导出规则与原有包清单边界共同生效。
-源码包和运行包均保留决策历史的用户指南与产品合同，逐份检查所有随包 Markdown 的本地文档
+引用、插件项目和程序读取资源齐全，并通过 `uv` 安装回归测试覆盖默认归档校验、解包与离线闭环。
+产品归档保留决策历史的用户指南与产品合同，逐份检查所有随包 Markdown 的本地文档
 链接；对未分发的维护文档和测试说明，保留标题与锚点，改为指向维护仓库。
 标准发布测试计划还必须选中 workflow 结构测试，覆盖发布门禁、资产清单和失败收尾。
 
@@ -108,22 +106,20 @@
 先只读预览：
 
 ```bash
-./om-agent run --tool version_update --input-json '{"bump":"auto","apply":false,"remote_name":"origin"}'
+./om --json version update --bump auto --remote-name origin
 ```
 
 工具会基于指定 remote 的最高稳定 tag、当前 Git 工作区和 `Unreleased` 返回建议版本与
 `recommendation_digest`。确认建议后，原样带回 preview 的 base、target 和 digest：
 
 ```bash
-OM_AGENT_ENABLE_WRITE_TOOLS=true ./om-agent run --tool version_update --input-json '{
-  "bump":"auto",
-  "apply":true,
-  "confirm":true,
-  "remote_name":"origin",
-  "recommendation_digest":"sha256:<preview digest>",
-  "expected_base_version":"1.3.0",
-  "expected_target_version":"1.4.0"
-}'
+./om --json version update \
+  --bump auto \
+  --apply --confirm \
+  --remote-name origin \
+  --recommendation-digest "sha256:<preview digest>" \
+  --expected-base-version "1.3.0" \
+  --expected-target-version "1.4.0"
 ```
 
 apply 会重新计算证据；发生变化时返回 `stale` 且不写入。成功时只更新 `VERSION`，不会修改
@@ -299,7 +295,8 @@ VERSION="$(cat VERSION)"
 ./om config validate --source yaml --market hk --config-yaml configs/examples/config.yaml.example
 ./om config build --source yaml --market us --config-yaml configs/examples/config.yaml.example --dry-run
 ./om config build --source yaml --market hk --config-yaml configs/examples/config.yaml.example --dry-run
-./om-agent spec
+./om --version --json
+./om --schema
 ```
 
 同时确认：
@@ -308,8 +305,8 @@ VERSION="$(cat VERSION)"
 - `CHANGELOG.md` 中存在对应版本段落
 - `release/coverage/v<version>.json` 完整覆盖上一稳定 tag 以来的所有 commit 和目标版本所有
   Changelog 条目，并为每个 commit 附有有效 design evidence
-- README 与 Agent / Tool Gateway 文档没有明显过期命令
-- 源码安装的通用版本检查读取远端 `origin` 的 Git tags；声明运行包的安装从清单绑定仓库查询已发布稳定 Release，不依赖宿主 Git。两者均比较本地版本，升级还须满足对应发布资产资格
+- README、`SKILL.md` 与原生 CLI / Agent 文档没有明显过期命令
+- 源码安装的通用版本检查读取远端 `origin` 的 Git tags；默认 `uv` 安装通过 `om.install.json`（遗留运行包通过 `om.runtime.json`）向绑定仓库查询已发布稳定 Release，不依赖宿主 Git。三者均比较本地版本，升级还须满足对应发布资产资格
 
 ---
 
@@ -339,20 +336,19 @@ Linux/systemd 的源码安装可使用 `scripts/release_acceptance.py` 固定采
 ## 自动发布
 
 合并到 `main` 的版本提交如果修改了顶层 `VERSION`，`Guardrails` workflow 会在 release plan
-确定后，为同一 SHA 启动只读运行包构建与实际迁移资格验证，并与完整回归重叠。源码发布继续等待原有
-完整回归门禁；门禁成功后，下游 release job 会自动：
+阶段解析目标 `v<version>` tag，并等待原有 8 分片完整回归门禁通过。门禁成功后，下游 `release` job（运行在 `ubuntu-latest`，调用 `.github/workflows/_release-reusable.yml`）会自动：
 
 - 读取 `VERSION` 生成 `v<version>` tag
 - 精确匹配对应的日期化版本段落并严格校验新分类
 - 使用完整 Git 历史验证 commit-to-release-note coverage，不接受漏项、无理由排除或审阅后夹带代码
-- 渲染只包含目标版本的 Release Notes
-- 重新校验 release metadata / coverage，并验证最终 source archive 中的 Python Bot runtime
-- 先发布对应 GitHub Release：源码 tar.gz、`VERSION`、`om-agent-spec.json`、八个官方插件 wheels 和 `om-plugins.json/md` 可先下载，正文标明运行包 `building`
-- 运行包补挂等待主门禁、源码发布调用和构建结束；完整资格与 tag/SHA 目标校验通过后追加到同一个 Release，再回读资产并更新运行包状态
+- 渲染只包含目标版本的 Release Notes，并通过 `.github/ci/runtime_release.py prepare-notes` 写入初始 `building` 状态区段
+- 重新校验 release metadata / coverage，并解包验证最终源码归档 `options-monitor-<tag>.tar.gz` 中的 Python Bot runtime 与 CLI 入口
+- 构建并校验 8 个官方纯 Python 插件 `.whl`、`om-plugins.json` 与 `om-plugins.md`
+- 发布对应 GitHub Release，一次性上传 13 项跨平台通用核心资产（`options-monitor-<tag>.tar.gz`、`VERSION`、`om-schema.json`、8 个官方插件 `.whl`、`om-plugins.json`、`om-plugins.md`）
+- 通过 `.github/ci/release_checks.py readback` 对全部 13 项核心资产执行远端大小与 SHA-256 回读核对（与本地构建字节逐一比对，并重验 tag 指向精确 commit）
+- 回读通过后由 `.github/ci/runtime_release.py update --state ready` 将 Release 正文更新为 `Status: **ready**` 并回读正文；若发布、回读或收尾任一步失败（含取消），由收尾步骤更新 `Status: **failed**` 并以非零退出阻断假绿
 
-运行包构建失败不会阻止已通过原有门禁的源码发布；补挂步骤会跳过运行包上传并尝试标记运行包失败。源码发布尝试出现含糊失败时，保留既有目标核验和读回处理。构建只用同 run、同 SHA 的资格产物，不复用其他 revision 的回归证据。实际构建重叠与节省时长需在下一次获授权的发布中观测。
-
-源码归档使用仓库 `.gitattributes` 的 `export-ignore`，排除 `AGENTS.md`、`CLAUDE.md` 和 `.agents/` 等开发指令。升级的 Git cache archive 使用同一规则；只有包含该规则的 tag 才会在归档时排除这些文件，历史 tag 不会被追溯修改。显式 `--source` 安装对新安装目录另行执行排除，覆盖旧 tag，详见 [Install](INSTALL.md)。
+源码归档使用仓库 `.gitattributes` 的 `export-ignore`，排除 `AGENTS.md`、`CLAUDE.md` 和 `.agents/` 等开发指令。升级的 Git cache archive 使用同一规则；只有包含该规则的 tag 才会在归档时排除这些文件，历史 tag 不会被追溯修改。默认 `uv` 安装与显式 `--source` 安装对新安装目录均另行执行防御性排除，覆盖旧 tag，详见 [Install](INSTALL.md)。
 
 因此常规发布只需要把版本元数据改好，通过 Pull Request 合入 `main`；不需要再手动补打上同名 tag。
 自动 release job 复用同一次 `Guardrails` 已通过的回归结果，不重复运行同一批 Python Bot
@@ -375,53 +371,29 @@ evidence，再用一个严格命名、仅修改 manifest 的 `chore: release <ve
 
 PR qualification 构建并校验上述资产；release reusable workflow 构建、上传同一组资产，发布回读逐文件验证摘要、catalog、METADATA、WHEEL、RECORD 及兼容说明。校验 owner 为 `src/application/plugin_release.py`，不会安装或发布。v4.6.9 已正式发布七个 wheel 及清单；v4.6.8 仅发布其中 PM、持仓建议、飞书、微信四个 wheel。每次发布仍须以目标 tag 的实际上传与回读结果为准，不能从源码接线或本地构建推断发布成功。用户可用范围由[安装指南](INSTALL.md#官方可选插件)维护。
 
-用户从 README 的[官方可选插件](INSTALL.md#官方可选插件)进入 `om plugins`。安装仅消费当前稳定版本对应的官方资产，预览不创建持久安装，确认安装不启用配置或改变服务。普通用户不必下载源码或向运行包内部 pip 安装。
+用户从 README 的[官方可选插件](INSTALL.md#官方可选插件)进入 `om plugins`。安装仅消费当前稳定版本对应的官方资产，预览不创建持久安装，确认安装不启用配置或改变服务。普通用户不必手动下载源码或使用 pip。
 
-### 完整运行包的发布资格
+### 通用资产分发与运行包体系退役
 
-完整运行包构建、校验、安装和同类型升级路径已随 v4.6.8 发布，正式运行包仅提供 `macos-arm64`。每个新版本和新增平台仍须满足下述资格；源码 Release 成功不证明运行包已发布。面向用户的依赖及实际平台资格由 [INSTALL](INSTALL.md#运行包资格与源码安装) 持有。
+原平台预构建 `runtime-bundle` 大包体系（已退役构建脚本、锁文件、平台构建 workflow 及 `guardrails.yml` 中的 `bundles` / `publish-bundles` 编排分支）已随 OM #1609 阶段 2 完整退役。默认安装路径统一由 `scripts/install.sh` 使用 `uv` + 锁定 Python 3.12 直接消费 `ubuntu-latest` 产出的 13 项通用核心资产（macOS arm64 / macOS x86_64 / Linux x86_64 共用），安装规则与离线 `--asset-dir` / `--offline` 边界由 [INSTALL](INSTALL.md#默认安装uv与源码安装) 持有。
 
-构建 owner 为 `scripts/build_runtime_bundle.py`，使用 `scripts/runtime_bundle.lock.json` 固定各平台 CPython、运行/构建依赖来源与 SHA-256，输出：
+#### 观察发布回读状态与重试
 
-- `options-monitor-<tag>-<platform>.tar.gz`、同名 `.sha256` 摘要文件；源码资产名 `options-monitor-<tag>.tar.gz` 保持独立。
-- 同名 `.manifest.json` 与 `.qualification.json` 构建证据。包内 `om.runtime.json` 记录 schema、仓库、VERSION/tag/commit、平台、Python 来源/版本/摘要、依赖固定版本、文件清单摘要及许可路径。包中不含用户配置、密钥、报告或账本。
-
-仅构建和本地自检，不发布的命令为：
-
-```bash
-./.venv/bin/python scripts/build_runtime_bundle.py --output <artifact-dir> --cache <build-cache-dir> --require-clean
-```
-
-发布构建要求干净且对应目标 commit 的源码。构建端可使用 Git/构建依赖；终端用户运行包无需系统 Python、Git、pip 或 Homebrew。源码复制边界排除所有层级的 `AGENTS.md`、`CLAUDE.md` 和 `.agents/` 开发指令。归档不含链接或特殊文件；校验版本元数据、清单、全部文件摘要与真实解包内容一致。保留第三方许可，不把开发 venv 复制成运行包。
-
-资格必须使用真实包：移除原解释器/源码 staging 后，搬迁至含中文和空格的新路径，执行 help、Tool Gateway spec、核心/原生/服务端/Bot 依赖导入及私有解释器子进程。自检不得连接 OpenD、模型或通知，不启动服务或写业务数据。只有实际执行回执才能证明该宿主和平台通过；锁文件中的最低 OS 兼容声明、mock 归档、某一平台的通过，均不能替代其他目标的执行。
-
-v4.6.9 的正式 `macos-arm64` 产物在 macOS 15.8.2 arm64 完成上述搬迁与自检，回执随 Release 发布。`macos-x86_64`、`linux-x86_64` 未随该版本发布正式运行包；CI 资格任务不能代替正式资产或最低 OS 实机验收。`scripts/runtime_bundle.lock.json` 的 `release_platforms` 当前只列 `macos-arm64`，发布仍需逐次核对实际回执与资产集合。
-
-`.github/workflows/runtime-bundle.yml` 负责不发布的原生构建/搬迁及无用户 Git/Python 的安装验证。`.github/workflows/guardrails.yml` 在 `plan` 后以 `release-platforms-only: true` 调用 `bundles`，让同次 run、同 SHA 的资格构建与回归并行；源码 `release` 仍只等待原有 `guardrails`，并由 `_release-reusable.yml` 发布和回读核心产物。父工作流的 `publish-bundles` 等待 `guardrails`、`release`、`bundles`；源码发布（含核心产物回读）和资格构建都成功后，才下载同次产物、完整校验并通过 `gh release upload` 追加到已有 Release，再回读并标记 `ready`。失败仍进入收尾。补挂只查找原 tag 对应的 Release，不创建第二个 Release、不重打 tag，也不改变锁文件中的 `release_platforms`（当前仍只有 `macos-arm64`）。
-
-#### 观察运行包状态与重试
-
-Release 正文的 **Runtime bundles** 区段由 `.github/ci/runtime_release.py` 维护，绑定 tag、commit、发布平台及本次 Actions 日志链接；其他发布说明保留。三种状态含义如下：
+Release 正文的 **Release artifacts** 状态区段由 `.github/ci/runtime_release.py` 维护（保留 `<!-- om-runtime-bundles:start -->` / `<!-- om-runtime-bundles:end -->` 标记以兼容既有自动化观察器），绑定 tag、commit 及本次 Actions 日志链接；其他发布说明保留。三种状态含义如下：
 
 | 状态 | 含义与可见资产 |
 |---|---|
-| `building` | 核心产物已发布；运行包仍在排队、构建、资格校验或补挂，尚未确认就绪。此时缺包不表示该版本取消提供运行包，也不能据此宣称运行包校验通过。 |
-| `ready` | 源码发布和核心产物回读成功；全部拟发布平台的归档、`.sha256`、`.manifest.json`、`.qualification.json` 已通过完整本地校验，远端逐文件大小和 SHA-256 回读一致；正文提供相应下载链接。 |
-| `failed` | 构建、资格校验、上传或回读失败（包括资格任务取消）；核心产物仍保留，但本次未确认运行包就绪。可能有部分资产，不能仅凭归档文件存在就判断成功。 |
+| `building` | 核心产物正在发布或回读，尚未确认就绪。此时不能宣称 Release 已完成终态核验。 |
+| `ready` | 全部 13 项通用核心资产（`options-monitor-<tag>.tar.gz`、`VERSION`、`om-schema.json`、8 个官方插件 wheel、`om-plugins.json`、`om-plugins.md`）已完成本地字节与远端大小/SHA-256 回读核对，且 tag 指向精确 commit。 |
+| `failed` | 核心发布、远端回读或状态收尾失败（含取消）；本次未确认 Release 就绪，收尾步骤落盘 `failed` 后以非零退出阻断假绿。可能有部分资产，不能仅凭单个文件存在就判断成功。 |
 
-`publish-bundles` 在资格任务失败或取消后仍尝试更新 `failed`；上传或回读失败也不能写成 `ready`。核心发布 action 已尝试但上传失败时，收尾同样查找绑定原 tag / commit 的公开 Release 并更新 `failed`，避免重发已有 Release 后留下假构建状态；不存在或仍为 draft 的 Release 不会被收尾任务创建或公开。如果整次 workflow 被强制终止，或 GitHub 不可用导致状态更新本身失败，正文可能仍停在 `building`；应查看所链 Actions 的实际终态，不把它当成已就绪。核心发布成功与整条发布 workflow 成功是两个阶段，后者还要求运行包补挂完成。
+发布回读由 `.github/ci/release_checks.py` 负责：`readback` 与 `readback_core` 均将全部 13 项核心资产纳入 `hashed_assets` 强制校验远端 `sha256:` 摘要，`readback` 同时核对本地生成的归档、schema、VERSION 与插件资产字节摘要。`scripts/release_check.py --tag <tag>` 负责 VERSION、Changelog、taxonomy 与 delta coverage 元数据门禁。
 
-补挂失败时，修复原因后在**原发布 run 选择 Re-run all jobs**。核心阶段重新发布正文后，运行包阶段会显示 `building`；在这之前的排队和前置门禁期间，正文可能仍保留旧 `failed`，应查看原 run 日志。相同 tag 的资产可重传，完成后仍须回读。不要仅选 `Re-run failed jobs`：成功的核心 job 不会重跑，只读构建 job 不修改 Release 正文，因此重试构建期间会保留上次的 `failed`，不能用正文确认本次构建已启动；最终成功回读后仍会更新 `ready`。整次重试避免这个状态窗口，且不需要给构建 job 增加写权限。单独手动运行 `Runtime bundle qualification (no publication)` 只产生 Actions artifacts，不会补挂 Release；不要为补包修改 `VERSION` 或打新 tag，也不要把跟随新 `main` 的 `Release from VERSION` 当成旧 run 的重试。
+若发布或回读失败，修复原因后在**原发布 run 选择 Re-run all jobs**（或修复 `main` 后运行 `Release from VERSION`），重新写入 `building` 并完成全套上传、回读与 `ready` 更新；不要仅重跑单步以免遗留过期状态。
 
-#### 两种发布校验模式
+对于已配置受管长期服务的部署（使用 `om update apply`），应继续采用 `--source` 路径（或已初始化 Git 升级缓存）；非受管本机 `uv` 安装可直接重新执行 `scripts/install.sh` 升级到新稳定版本。
 
-- 核心阶段：`scripts/release_check.py --tag <tag> --defer-runtime-bundles` 继续校验 VERSION、Changelog 和调用方要求的 taxonomy / delta coverage；成功返回 0 只授权核心阶段，输出 `[RELEASE_CORE_OK] ... runtime_bundles=pending (not validated)`。核心发布回读同样使用 `release_checks.py readback --defer-runtime-bundles`，仍要求核心资产与完整插件集合，不宣称运行包校验通过。
-- 完整运行包阶段：`scripts/release_check.py --tag <tag> --bundle-dir <artifact-dir>` 使用原完整校验，拒绝缺失/多余资产、坏摘要、来源不符及无效资格回执；通过才输出 `[RELEASE_OK] ... runtime_bundles=ready (fully validated)`。两个参数互斥，不能通过 pending 模式掩盖不合格运行包。未指定这两个参数时仅检查 metadata，输出 `runtime_bundles=not_checked`。
-
-`src/application/runtime_bundle.py::validate_publication_set` 仍绑定 tag、commit、平台、归档摘要、清单与实际资格回执，拒绝 dirty 构建和多余/缺失资产。补挂前还核对已有 tag / Release 身份，补挂后用 `.github/ci/release_checks.py::readback_runtime` 逐文件比对远端大小及 SHA-256，最后更新正文并回读正文。源码接线和本地合成归档测试不能代替实际 macOS 构建、资格执行或 GitHub 上传证据。
-
-真实新手走查 U12 仍待参与者：须由未熟悉项目的人完成安装、账户选择和首份结果阅读，记录卡点及实际终态。Agent 的输入驱动 QA、mock SDK 或包自检只能证明各自技术边界，不能替代该验收。
+真实新手走查 U12 仍待参与者：须由未熟悉项目的人完成安装、账户选择和首份结果阅读，记录卡点及实际终态。Agent 的输入驱动 QA、mock SDK 或自检只能证明各自技术边界，不能替代该验收。
 
 ### 发布工作区收口
 
@@ -451,10 +423,12 @@ git branch -d <exact-local-branch>
 ## 远端自动升级
 
 远端升级只消费已经发布成功的 GitHub Release tag，不追 `main`，不因用户要求升级而补做发布。源码安装的自动和显式目标都要求精确
-`tag_name`、非 draft、有效的发布时间，以及三个精确命名的上传资产：`VERSION`、
-`om-agent-spec.json`、`options-monitor-<release_tag>.tar.gz`（例如 `options-monitor-v1.2.3.tar.gz`）。
-三个资产必须均为 `state=uploaded` 且 `size>0`；GitHub 自动生成的源码下载链接不算上传资产。
+`tag_name`、非 draft、有效的发布时间，以及上传资产：`VERSION`、
+`options-monitor-<release_tag>.tar.gz`（例如 `options-monitor-v1.2.3.tar.gz`）和元数据资产 `om-schema.json`（兼容读取历史已发布版本的 `om-agent-spec.json`）。
+所要求的资产必须均为 `state=uploaded` 且 `size>0`；GitHub 自动生成的源码下载链接不算上传资产。
 这是发布资格 metadata 检查，不验证资产内容、digest 或其与现有 Git archive 的对应关系；源码物化仍走原有镜像归档流程。
+
+**首次从 Stage 3 之前版本跨入 Stage 3+ 版本的迁移说明**：已发布的旧控制器内部仍硬编码校验 `om-agent` 与 `om-agent-spec.json`，无法直接由旧实例自身的 `om update apply` 或旧自动升级 timer 原地跨界。首次跨界必须复用下文“新升级控制器首次迁移”约定：将已核验的新版放入独立目录，以新控制器执行 `./om update apply --repo-root <current-symlink> --runtime-root <runtime-root> --target-version <version>`（先预览再 `--confirm`）。受管实例跨界后，待确认无需回滚到旧版本再由操作者手动清理 `$HOME/.local/bin/om-agent`。
 
 源码安装的自动检查仍选择最高 SemVer Git tag；最高 tag 只有标签、为 draft 或资产未上传完整时，检查失败，
 不会自动回退到旧版本。可显式指定另一个合格版本；确认执行时在锁内重新验证，即使目标目录已存在也不能绕过。
@@ -824,9 +798,9 @@ git push origin "v${VERSION}"
 
 ## 发布后关注点
 
-- `./om-agent spec` 输出是否正常
+- `./om --version --json` 与 `./om --schema` 输出是否正常
 - 示例配置是否仍能通过 `./om config validate`
-- Tool Gateway/tool 合同测试是否通过
+- 原生 CLI schema / 指南 / 内部 Bot 工具合同测试是否通过
 
 ## 同提交发布检查契约
 

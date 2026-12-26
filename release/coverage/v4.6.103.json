@@ -1,0 +1,89 @@
+{
+  "schema_version": "release_delta_coverage.v2",
+  "target_version": "4.6.103",
+  "base": {
+    "tag": "v4.6.102",
+    "commit": "f4ade23778b1f138b5be921af5a4809aa0af5bcc"
+  },
+  "reviewed_head": "47a88123b03a757fd1703624d25ed0e28029e4b6",
+  "commits": [
+    {
+      "sha": "015605caeb012a402511444bddcd30d0745a8904",
+      "subject": "fix(wheel): drop the HK absolute delta floor for calls and puts"
+    },
+    {
+      "sha": "2286078f7bcbf60d2de0e2e6d87fbce387277ee7",
+      "subject": "test: anchor option fixture expirations to their trading dates"
+    },
+    {
+      "sha": "6a5bdb760b865c8524ac30aa433d62cba272b3b3",
+      "subject": "Merge pull request #1499 from liuxie066/fix/1498-relative-expiries"
+    },
+    {
+      "sha": "2db384c6aef64a610e3ecfb6264053043f4e398e",
+      "subject": "Merge main into fix/hk-wheel-call-delta to include #1499"
+    },
+    {
+      "sha": "47a88123b03a757fd1703624d25ed0e28029e4b6",
+      "subject": "Merge pull request #1497 from liuxie066/fix/hk-wheel-call-delta"
+    }
+  ],
+  "release_notes": [
+    {
+      "category": "Improvements",
+      "text": "港股 Wheel Call 和 Put 取消绝对 Delta 下限，仍检查 Delta 有效性和上限（默认 0.35）。Call 保留扣费后的批次成本保护，Put 保留含费接货本金限制。年化净收益、流动性和 IV/RV 等约束不变，美股及普通 CC、CSP 不受影响。",
+      "commits": [
+        "015605caeb012a402511444bddcd30d0745a8904",
+        "47a88123b03a757fd1703624d25ed0e28029e4b6"
+      ]
+    }
+  ],
+  "no_release_note": [
+    {
+      "commit": "2286078f7bcbf60d2de0e2e6d87fbce387277ee7",
+      "reason": "仅修复测试交易日与到期日的关系，未修改产品逻辑或配置。"
+    },
+    {
+      "commit": "6a5bdb760b865c8524ac30aa433d62cba272b3b3",
+      "reason": "仅修复测试交易日与到期日的关系，未修改产品逻辑或配置。"
+    },
+    {
+      "commit": "2db384c6aef64a610e3ecfb6264053043f4e398e",
+      "reason": "仅同步已修复的测试夹具，无额外运行时变化。"
+    }
+  ],
+  "design_evidence": [
+    {
+      "commit": "015605caeb012a402511444bddcd30d0745a8904",
+      "references": [
+        "docs/WHEEL_STRATEGY_PRD.md",
+        "https://github.com/liuxie066/options-monitor/pull/1497"
+      ]
+    },
+    {
+      "commit": "2286078f7bcbf60d2de0e2e6d87fbce387277ee7",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1499"
+      ]
+    },
+    {
+      "commit": "6a5bdb760b865c8524ac30aa433d62cba272b3b3",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1499"
+      ]
+    },
+    {
+      "commit": "2db384c6aef64a610e3ecfb6264053043f4e398e",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1499"
+      ]
+    },
+    {
+      "commit": "47a88123b03a757fd1703624d25ed0e28029e4b6",
+      "references": [
+        "docs/WHEEL_STRATEGY_PRD.md",
+        "https://github.com/liuxie066/options-monitor/pull/1497"
+      ]
+    }
+  ]
+}
