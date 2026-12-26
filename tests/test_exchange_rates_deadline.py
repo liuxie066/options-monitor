@@ -4,6 +4,7 @@ import urllib.request
 import pytest
 
 from src.infrastructure import exchange_rates as fx
+from src.infrastructure import http_json
 from test_current_exchange_rate_snapshot import _at, _row
 
 
@@ -20,7 +21,7 @@ def offline(monkeypatch):
 
     monkeypatch.setattr(urllib.request, "urlopen", unexpected)
     monkeypatch.setattr(urllib.request, "build_opener", unexpected)
-    monkeypatch.setattr(fx, "open_checked_http_request", unexpected)
+    monkeypatch.setattr(http_json, "open_checked_http_request", unexpected)
 
 
 @pytest.mark.parametrize("deadline,expected", [(None, 8.0), (40.0, 8.0), (12.5, 2.5)])

@@ -34,7 +34,6 @@ from domain.domain.fx_quote_policy import (
     quote_session_start,
 )
 
-from src.infrastructure.http_json import open_checked_http_request
 from src.infrastructure.io_utils import atomic_write_json
 
 
@@ -120,6 +119,7 @@ def _warn(log: Callable[[str], None] | None, message: str) -> None:
 
 def _http_get(url: str, *, headers: dict[str, str] | None = None, timeout_sec: float = 8.0) -> str:
     from urllib import parse as urllib_parse, request as urllib_request
+    from src.infrastructure.http_json import open_checked_http_request
 
     scheme = urllib_parse.urlsplit(str(url or "")).scheme.lower()
     if scheme not in {"http", "https"}:
