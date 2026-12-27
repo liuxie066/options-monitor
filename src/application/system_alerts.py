@@ -244,10 +244,14 @@ def report_system_failure(
         active = isinstance(previous, dict) and (previous.get("status") == "failed" or (
             incident_id is not None and previous.get("reserved_at") == incident_id
             and previous.get("recovery_delivery") == "unknown"))
-        if active and previous.get("status") == "recovered":
+        reopened = active and previous.get("status") == "recovered"
+        if reopened:
             # Silence suppresses transport, never a new observation of failure.
+            # Record a single state-transition timestamp for the reopen so incremental
+            # incident feeds observe recovery -> active without advancing on pure retries.
             previous["status"] = "failed"
             previous["recovery_delivery"] = "cancelled"
+            previous["state_changed_at"] = now.isoformat()
             previous.pop("recovery_last_attempt_at", None)
             previous.pop("recovered_at", None)
             for field in ("delivery", "delivery_confirmed", "provider", "fallback_used"):
@@ -266,6 +270,7 @@ def report_system_failure(
                 pass
         incident_at = str(previous.get("reserved_at") or now.isoformat()) if active else (incident_id or now.isoformat())
         confirmed_recipients = previous.get("confirmed_recipients", []) if active else []
+        state_changed_at = previous.get("state_changed_at") if active else None
         state[key] = {
             "status": "failed", "reserved_at": incident_at, "last_attempt_at": now.isoformat(), "delivery": "unknown",
             "delivery_confirmed": False, "fallback_used": False, "provider": None,
@@ -274,6 +279,7 @@ def report_system_failure(
             "first_error_at": previous.get("first_error_at", first_error_at) if active else first_error_at,
             "opend_login_state": opend_login_state,
             "confirmed_recipients": confirmed_recipients,
+            **({"state_changed_at": state_changed_at} if state_changed_at else {}),
         }
         atomic_write_json(path, _prune_state(state))
     message = message or render_system_notice(

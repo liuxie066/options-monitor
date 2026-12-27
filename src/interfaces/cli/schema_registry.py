@@ -2208,6 +2208,7 @@ def _build_registry() -> dict[str, dict[str, Any]]:
                 _p("db", ["--db"], description="Optional explicit option_positions.sqlite3 path."),
                 _p("profile_path", ["--profile-path"], description="Optional service profile JSON path."),
                 _p("runtime_root", ["--runtime-root"], description="Explicit runtime root directory."),
+                _p("include_resolved", ["--include-resolved"], "boolean", default=False, description="Include resolved/recovered incidents alongside active faults."),
                 _p("format", ["--format"], enum=["text", "json"], default="json"),
             ],
             output_format=_output(

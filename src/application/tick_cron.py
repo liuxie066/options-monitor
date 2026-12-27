@@ -16,6 +16,12 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
+from domain.domain.incidents import (
+    normalize_timestamp_to_utc,
+    sanitize_account,
+    sanitize_error_code,
+    sanitize_stage,
+)
 from domain.storage.repositories import state_repo
 from src.application.account_config import accounts_from_config_path
 from src.application.runtime_config_freshness import (
@@ -177,6 +183,120 @@ def _write_line(stream: Any, text: str) -> None:
         pass
 
 
+def _parse_iso_utc(value: Any) -> datetime | None:
+    if not isinstance(value, str) or not value.strip():
+        return None
+    return normalize_timestamp_to_utc(value)
+
+
+def _resolve_tick_episode_started_at(
+    *,
+    base: Path,
+    market: str,
+    accounts: list[str],
+    code: str,
+    stage: str,
+    now_iso: str,
+) -> str:
+    """Compute a stable episode_started_at for tick_cron failure snapshots.
+
+    Preserves the prior episode_started_at across pure retries of the same active failure,
+    and advances to now_iso on ok/missing -> failed transitions, identity changes
+    (error_code/stage/accounts), or when system_alerts recorded a strictly newer recovery
+    for the uncovered effective account scope (matching src/application/incidents.py).
+    """
+    current_path = (
+        base / "output_shared" / "state" / "current" / f"tick_cron_last_result.{market}.current.json"
+    )
+    prev = read_json(current_path, {})
+    if not isinstance(prev, dict):
+        return now_iso
+    prev_status = str(prev.get("status") or "").strip().lower()
+    if prev_status not in {"failed", "evidence_incomplete"}:
+        return now_iso
+    prev_code = sanitize_error_code(prev.get("error_code"), fallback="TICK_EXEC_FAILED")
+    cur_code = sanitize_error_code(code, fallback="TICK_EXEC_FAILED")
+    prev_stage = sanitize_stage(prev.get("stage"))
+    cur_stage = sanitize_stage(stage)
+    prev_accounts_raw = prev.get("accounts")
+    prev_accounts = (
+        sorted({acc for item in prev_accounts_raw if (acc := sanitize_account(item)) is not None})
+        if isinstance(prev_accounts_raw, list)
+        else []
+    )
+    cur_accounts = sorted({acc for item in accounts if (acc := sanitize_account(item)) is not None})
+    if (prev_code, prev_stage, prev_accounts) != (cur_code, cur_stage, cur_accounts):
+        return now_iso
+
+    prev_event_dt = _parse_iso_utc(prev.get("event_at_utc"))
+    raw_episode_started = prev.get("episode_started_at")
+    if isinstance(raw_episode_started, str) and raw_episode_started.strip():
+        prev_started_dt = _parse_iso_utc(raw_episode_started)
+        if prev_started_dt is None:
+            return now_iso
+        preserved_started_iso = raw_episode_started.strip()
+        # Always judge whether a NEW recovery happened strictly after the previous failure
+        # observation (prev_event_dt), never against an earlier day-anchored episode_started_at.
+        recovery_check_dt = prev_event_dt if prev_event_dt is not None else prev_started_dt
+    else:
+        # Upgrade compatibility for legacy snapshots lacking episode_started_at:
+        # preserve the legacy reader's utc_day_start anchor across pure retries so upgrading
+        # does not trigger a one-time duplicate replay, while still checking recovery against
+        # prev event_at_utc.
+        if prev_event_dt is None:
+            return now_iso
+        preserved_started_iso = prev_event_dt.replace(hour=0, minute=0, second=0, microsecond=0).isoformat()
+        recovery_check_dt = prev_event_dt
+
+    alerts = read_json(base / "output_shared" / "state" / "system_alerts.json", {})
+    if isinstance(alerts, dict):
+        # Mirror src/application/incidents.py: collect active S1 tick coverage for this
+        # (market, code, stage) and subtract covered accounts before checking recoveries.
+        active_covered_accounts: set[str | None] = set()
+        recovered_rows: list[tuple[str | None, datetime]] = []
+        for row in alerts.values():
+            if not isinstance(row, dict):
+                continue
+            row_status = str(row.get("status") or "").strip().lower()
+            if row_status not in {"failed", "recovered", "retired"}:
+                continue
+            row_unit = str(row.get("unit") or "").strip().lower()
+            if "tick" not in row_unit:
+                continue
+            if str(row.get("market") or "").strip().lower() != market:
+                continue
+            row_code = sanitize_error_code(row.get("failure_code"), fallback="RUNTIME_FAULT")
+            if row_code != cur_code:
+                continue
+            row_stage = sanitize_stage(row.get("stage"))
+            if row_stage != cur_stage:
+                continue
+            if row_stage in {"delivery", "receipt_delivery", "recovery_delivery"}:
+                continue
+            row_acc_norm = sanitize_account(row.get("account"))
+            if row_status == "failed":
+                active_covered_accounts.add(row_acc_norm)
+            else:
+                resolved_dt = _parse_iso_utc(row.get("recovered_at")) or _parse_iso_utc(row.get("retired_at"))
+                if resolved_dt is not None:
+                    recovered_rows.append((row_acc_norm, resolved_dt))
+
+        if None not in active_covered_accounts:
+            if cur_accounts:
+                uncovered = [acc for acc in cur_accounts if acc not in active_covered_accounts]
+                if uncovered:
+                    target_accounts: set[str | None] = {None, *uncovered}
+                    for row_acc_norm, resolved_dt in recovered_rows:
+                        if row_acc_norm in target_accounts and resolved_dt > recovery_check_dt:
+                            return now_iso
+            else:
+                for row_acc_norm, resolved_dt in recovered_rows:
+                    if row_acc_norm is None and resolved_dt > recovery_check_dt:
+                        return now_iso
+
+    return preserved_started_iso
+
+
 def _record_failure(
     *,
     base: Path,
@@ -226,12 +346,21 @@ def _record_failure(
     except Exception:
         incomplete.append("shared")
     try:
+        episode_started_at = _resolve_tick_episode_started_at(
+            base=base,
+            market=plan.market,
+            accounts=accounts,
+            code=code,
+            stage=stage,
+            now_iso=now,
+        )
         state_repo.write_shared_current_read_model(
             base,
             f"tick_cron_last_result.{plan.market}.current.json",
             {"status": "evidence_incomplete" if incomplete else "failed", "run_id": run_id,
              "market": plan.market, "accounts": accounts, "error_code": code,
-             "stage": stage, "rc": rc, "event_at_utc": now, "incomplete": incomplete},
+             "stage": stage, "rc": rc, "event_at_utc": now,
+             "episode_started_at": episode_started_at, "incomplete": incomplete},
         )
     except Exception:
         incomplete.append("latest")
