@@ -1546,7 +1546,9 @@ def test_runtime_service_and_timer_checks_require_checked_active_units() -> None
     )
     failed_by_id = {item["check_id"]: item for item in failed}
     assert failed_by_id["RT-OM-001"]["status"] == "fail"
+    assert failed_by_id["RT-OM-001"]["observed"]["inactive_services"] == ["options-monitor.service"]
     assert failed_by_id["RT-OM-003"]["status"] == "fail"
+    assert failed_by_id["RT-OM-003"]["observed"]["inactive_timers"] == ["options-monitor-us.timer"]
 
 
 def test_runtime_service_check_accepts_inactive_timer_triggered_oneshot() -> None:
@@ -2399,3 +2401,42 @@ def test_public_lifecycle_settlement_quality_supports_existing_public_flows(tmp_
     getattr(test_trades_resolver_close, fixture_name)(tmp_path)
     repo = SQLiteOptionPositionsRepository(tmp_path / "option_positions.sqlite3")
     assert _assignment_conservation(repo)["status"] == "pass"
+
+
+def test_r4_p2_3_runtime_checks_filter_sensitive_token_unit_names() -> None:
+    """RT-OM-001/003 filter long opaque/spoofed token unit names via sanitize_unit_name."""
+    from src.application.quality.runtime_checks import build_runtime_checks
+
+    spoofed_body = "_".join(["kqwvz" + "982", "rxpjt" + "573", "yqhkz" + "316", "tnfqp" + "498"])
+    dot_body = ".".join(["kqwvz" + "982", "rxpjt" + "573", "yqhkz" + "316", "tnfqp" + "498"])
+    spoofed_svc = f"options-monitor-{spoofed_body}.service"
+    spoofed_tmr = f"options-monitor-{spoofed_body}.timer"
+    dot_svc = f"options-monitor-{dot_body}.service"
+    dot_tmr = f"options-monitor-{dot_body}.timer"
+    checks = build_runtime_checks(
+        runtime_statuses=[
+            {
+                "service_profile": {
+                    "services": [
+                        {"name": "options-monitor-trade-intake-lx01.service", "status": "warn"},
+                        {"name": "options-monitor-report-config-review.service", "status": "warn"},
+                        {"name": spoofed_svc, "status": "warn"},
+                        {"name": dot_svc, "status": "warn"},
+                        {"name": "options-monitor-tick-us.timer", "status": "warn"},
+                        {"name": spoofed_tmr, "status": "warn"},
+                        {"name": dot_tmr, "status": "warn"},
+                    ]
+                }
+            }
+        ],
+        observed_at_utc="2026-12-26T01:00:00Z",
+        now=datetime(2026, 12, 26, 1, 0, 0, tzinfo=timezone.utc),
+    )
+    by_id = {row["check_id"]: row for row in checks}
+    assert by_id["RT-OM-001"]["observed"]["inactive_services"] == [
+        "options-monitor-report-config-review.service",
+        "options-monitor-trade-intake-lx01.service",
+    ]
+    assert by_id["RT-OM-003"]["observed"]["inactive_timers"] == [
+        "options-monitor-tick-us.timer"
+    ]

@@ -3,6 +3,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from typing import Any
 
+from domain.domain.incidents import sanitize_unit_name
 from src.application.quality.intake_checks import trade_intake_runtime_evidence_available
 from src.application.quality.model import check_result, evidence_ref
 from src.application.payload_helpers import parse_utc as _parse_utc
@@ -46,6 +47,15 @@ def build_runtime_checks(
         _effective_service_status(item, timer_names=timer_names)
         for item in service_rows
     }
+    inactive_services = sorted(
+        {
+            safe_name
+            for item in service_rows
+            if _effective_service_status(item, timer_names=timer_names) == "warn"
+            for safe_name in (sanitize_unit_name(item.get("name")),)
+            if safe_name is not None
+        }
+    )
     if service_rows and service_statuses == {"ok"} and not manual_review:
         service_status, service_reason, service_message = (
             "pass",
@@ -77,6 +87,7 @@ def build_runtime_checks(
                 **({"manual_review_required": True} if manual_review else {}),
                 "statuses": sorted(service_statuses),
                 "normally_inactive_timer_service_count": len(inactive_oneshot_rows),
+                **({"inactive_services": inactive_services} if inactive_services else {}),
             },
             expected={"statuses": ["ok"]},
             evidence_refs=[],
@@ -228,6 +239,15 @@ def build_runtime_checks(
         )
 
     timer_statuses = {str(item.get("status") or "").strip().lower() for item in timer_rows}
+    inactive_timers = sorted(
+        {
+            safe_name
+            for item in timer_rows
+            if str(item.get("status") or "").strip().lower() == "warn"
+            for safe_name in (sanitize_unit_name(item.get("name")),)
+            if safe_name is not None
+        }
+    )
     if timer_rows and timer_statuses == {"ok"}:
         timer_status, timer_reason, timer_message = (
             "pass",
@@ -257,6 +277,7 @@ def build_runtime_checks(
             observed={
                 "timer_count": len(timer_rows),
                 "statuses": sorted(timer_statuses),
+                **({"inactive_timers": inactive_timers} if inactive_timers else {}),
             },
             expected={"statuses": ["ok"]},
             evidence_refs=[],

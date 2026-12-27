@@ -14,7 +14,12 @@ from domain.domain.incidents import (
 from src.application.agent_tool_contracts import AgentToolError, build_response
 from src.application.incidents import format_incidents_text, list_incidents
 from src.application.runtime_paths import repo_base
-from src.interfaces.cli.cli_runtime import emit_json, explicit_runtime_root, is_json_mode
+from src.interfaces.cli.cli_runtime import (
+    emit_json,
+    explicit_runtime_root,
+    is_json_mode,
+    is_no_local_env_file,
+)
 
 
 def add_incident_commands(subparsers: Any) -> None:
@@ -37,6 +42,12 @@ def add_incident_commands(subparsers: Any) -> None:
     list_cmd.add_argument("--db", default=None, help="Optional explicit option_positions.sqlite3 path.")
     list_cmd.add_argument("--profile-path", default=None, help="Optional service profile JSON path.")
     list_cmd.add_argument("--runtime-root", default=None, help="Explicit runtime root directory.")
+    list_cmd.add_argument(
+        "--include-resolved",
+        action="store_true",
+        default=False,
+        help="Include resolved/recovered incidents alongside active faults.",
+    )
     list_cmd.add_argument("--format", choices=("text", "json"), default="json")
 
 
@@ -69,6 +80,8 @@ def handle_incident_command(
             instance=getattr(args, "instance", None),
             since=getattr(args, "since", None),
             limit=limit,
+            include_resolved=bool(getattr(args, "include_resolved", False)),
+            allow_default_profile_probe=not is_no_local_env_file(),
         )
     except IncidentCursorError as exc:
         raise AgentToolError(code="INVALID_CURSOR", message=str(exc)) from exc
@@ -82,7 +95,7 @@ def handle_incident_command(
     )
     if getattr(args, "format", "json") == "json" or is_json_mode():
         return emit_json(envelope)
-    sys.stdout.write(format_incidents_text(data))
+    sys.stdout.write(format_incidents_text(data, warnings=warnings))
     return 0
 
 
