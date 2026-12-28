@@ -1,6 +1,6 @@
 # OM Futu 资金容量、指派扣款预留与提现核验实施计划
 
-- **工作树**：`/Volumes/liuxie的硬盘/workspace/options-monitor/.cindy-worktrees/thoughtful-goldberg`
+- **工作树**：`<worktree>`（独占开发工作树）
 - **分支与基线**：`cindy/thoughtful-goldberg` @ `d788361195f445a1c59aa9793b9b2596bbb8a377`（与 `main` / `origin/main` 一致，初始工作树干净）
 - **授权边界**：仅本地计划编制、独立 Plan Review、本地开发、配套文档、隔离测试、独立 Code Review 与返修；禁止 commit、push、PR、GitHub 写入、合并、发布、部署、真实账户/生产/账本/交易操作、实际外发通知或修改线上调度，禁止改动主工作区及其他工作树。
 - **遵循规范与经验**：`AGENTS.md`、`LESSONS.md`（含只读参考 L003 跨币种共享资金四层口径与异常隔离、L004 Wheel 分支/推荐/显式意图/成交严格分层）、`docs/WITHDRAWAL_RESERVES.md`、`docs/candidate_strategy.md`、`docs/OPTION_NOTIFICATION_EXPERIENCE_PRD.md`、`docs/OPTION_CLOSE_REALTIME_DESIGN.md`、`docs/WHEEL_STRATEGY_PRD.md`。
@@ -333,7 +333,7 @@
 | CE-10 | `2.20 × 100 = 220` 整张边界 | `strike=2.20, multiplier=100, free=220.0` -> `220.0`, `max_new_contracts=1`, `accepted=True`；`free=219.99` -> `0`, `False`；非法乘数沿用既有拒绝 |
 | CE-11 | 长桥不回归 | `tests/test_broker_cash_headroom.py` 与既有 Longbridge 测试套件全部通过 |
 
-**项目必跑检查**（使用已有 venv `/Volumes/liuxie的硬盘/workspace/options-monitor/.venv/bin/python`）：
+**项目必跑检查**（使用项目隔离虚拟环境 `.venv/bin/python`）：
 - `OM_PYTHON=... make lint`（`ruff check .` + `scripts/generate_dependency_graph.py --check`）
 - 新增隔离反例测试套件 + 受影响回归测试套件
 - `OM_PYTHON=... make cli-smoke`

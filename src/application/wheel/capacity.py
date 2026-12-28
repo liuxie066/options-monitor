@@ -377,6 +377,8 @@ def load_shared_cash_capacity_fact(
             repo, config=config, account=account_value, broker=broker, as_of_ms=as_of_ms,
             runtime_root=runtime_root, fx_snapshot=fx_snapshot,
         )
+        repo_candidate = getattr(repo, "primary_repo", repo)
+        repo_db_path = getattr(repo_candidate, "db_path", None) or getattr(repo_candidate, "path", None)
         return build_shared_cash_capacity_fact(
             account=account_value,
             portfolio_context=portfolio,
@@ -384,6 +386,7 @@ def load_shared_cash_capacity_fact(
             wheel_read_model=wheel_model,
             fx_snapshot=fx_snapshot,
             runtime_root=runtime_root,
+            ledger_sqlite_path=repo_db_path,
         )
     except Exception as exc:
         reason = f"{type(exc).__name__}:{exc}"

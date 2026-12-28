@@ -88,6 +88,7 @@ def build_shared_cash_capacity_fact(
     wheel_read_model: Mapping[str, Any],
     fx_snapshot: Mapping[str, Any],
     runtime_root: str | Path | None = None,
+    ledger_sqlite_path: str | Path | None = None,
 ) -> dict[str, Any]:
     """Bind canonical physical cash, ledger collateral, intents, and frozen FX."""
     from decimal import Decimal
@@ -202,7 +203,11 @@ def build_shared_cash_capacity_fact(
                     ):
                         recheck_events = None
                         recheck_fp = opt_fp
-                        candidate_db = (live_root / LEDGER_DB_RELATIVE_PATH).resolve()
+                        candidate_db = (
+                            Path(ledger_sqlite_path).resolve()
+                            if ledger_sqlite_path is not None
+                            else (live_root / LEDGER_DB_RELATIVE_PATH).resolve()
+                        )
                         if bound_fp is not None or candidate_db.is_file():
                             if not candidate_db.is_file():
                                 raise ValueError("assignment_ledger_missing_on_recheck")
