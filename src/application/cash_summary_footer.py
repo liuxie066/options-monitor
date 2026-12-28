@@ -6,7 +6,10 @@ import json
 from pathlib import Path
 from typing import Any
 
-from src.application.account_config import cash_footer_accounts_from_config
+from src.application.account_config import (
+    cash_footer_accounts_from_config,
+    resolve_funds_account_broker,
+)
 from src.application.cash_headroom_query import query_sell_put_cash
 from src.application.config_loader import resolve_data_config_path
 from src.infrastructure.io_utils import money_cny
@@ -64,10 +67,16 @@ def build_cash_summary_footer(
 
     rows: list[tuple[str, Any, Any]] = []
     for account in accounts:
+        resolved_broker, _ = resolve_funds_account_broker(
+            cfg,
+            account=str(account),
+            requested_broker=market,
+            allow_market_token=True,
+        )
         payload = query_sell_put_cash(
             config=(str(cfg_path) if cfg_path is not None else None),
             data_config=str(data_config_path),
-            market=str(market),
+            market=resolved_broker,
             account=str(account),
             output_format="json",
             out_dir="output_shared/state",

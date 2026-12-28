@@ -31,7 +31,12 @@ from domain.domain.insurance_underwriting import (
 )
 from domain.domain.portfolio_assignment_scenario import normalize_scan_currency
 from domain.domain.risk_capacity import (
-    SellPutEffectiveCash, compute_sell_call_share_capacity, compute_sell_put_cash_capacity, compute_sell_put_effective_cash,
+    SellPutEffectiveCash,
+    compute_sell_call_share_capacity,
+    compute_sell_put_cash_capacity,
+    compute_sell_put_effective_cash,
+    exact_put_contract_requirement,
+    exact_whole_contracts_affordable,
 )
 from domain.domain.sell_call_config import resolve_effective_sell_call_min_strike
 from domain.domain.short_vol_assessment import ShortVolPortfolioContext, _float, portfolio_concentration_fields
@@ -329,6 +334,7 @@ class PutCapacityInputs:
     cross_currency_fx_haircut_pct: float = 0.0
     blocked_currencies: tuple[str, ...] = ()
     prepare_headroom: bool = field(default=False, kw_only=True)
+    aggregate_cash_by_currency: tuple[tuple[str, float], ...] | None = field(default=None, kw_only=True)
 
 
 @dataclass(frozen=True)
@@ -354,13 +360,23 @@ def calculate_capacity(
     else:
         if not isinstance(capacity_inputs, PutCapacityInputs):
             raise TypeError("CSP requires PutCapacityInputs")
-        required = float(row["strike"]) * require_option_multiplier(row.get("multiplier"))
+        req_dec = exact_put_contract_requirement(row["strike"], row.get("multiplier"))
+        if req_dec is None:
+            require_option_multiplier(row.get("multiplier"))
+            required = float(row["strike"]) * require_option_multiplier(row.get("multiplier"))
+        else:
+            required = float(req_dec)
         native = normalize_scan_currency(row.get("currency"))
         headroom = compute_sell_put_effective_cash(
             cash_by_currency=dict(capacity_inputs.cash_by_currency),
             cash_secured_by_currency=dict(capacity_inputs.cash_secured_by_currency),
+            aggregate_cash_by_currency=(
+                dict(capacity_inputs.aggregate_cash_by_currency)
+                if capacity_inputs.aggregate_cash_by_currency is not None
+                else None
+            ),
             native_currency=native,
-            cash_required_native=None if capacity_inputs.prepare_headroom and required > 0 else required,
+            cash_required_native=None if capacity_inputs.prepare_headroom and required > 0 else (req_dec if req_dec is not None else required),
             fx_status=capacity_inputs.fx_status,
             cross_currency_fx_haircut_pct=capacity_inputs.cross_currency_fx_haircut_pct,
             blocked_currencies=capacity_inputs.blocked_currencies,
@@ -370,7 +386,7 @@ def calculate_capacity(
         )
         free, reason = headroom.cash_free, headroom.reason
         if capacity_inputs.prepare_headroom:
-            free, reason = _headroom_for_requirement(headroom, required)
+            free, reason = _headroom_for_requirement(headroom, req_dec if req_dec is not None else required)
             out["headroom"] = headroom
         available = headroom.available and free is not None and not capacity_inputs.unavailable_reason
         free = free if available else None
@@ -380,7 +396,7 @@ def calculate_capacity(
             else "same_currency_then_fx"
         )
         capacity = compute_sell_put_cash_capacity(
-            cash_required_native=required,
+            cash_required_native=(req_dec if req_dec is not None else required),
             cash_free_effective_native=free,
             cash_native_currency=native,
             native_basis_prefix=basis_prefix,
@@ -391,18 +407,20 @@ def calculate_capacity(
             "put_cash_capacity_reason": capacity_inputs.unavailable_reason or reason,
             "cash_required_native": required, "cash_free_effective_native": free,
             "cash_native_currency": native, "cash_capacity_basis": capacity.basis,
-            # The scan uses //; floor(free / required) differs at float boundaries.
-            "max_new_contracts": int(free // required) if free is not None and required > 0 else 0,
+            "max_new_contracts": exact_whole_contracts_affordable(free, req_dec if req_dec is not None else required) if free is not None and required > 0 else 0,
         })
     return out
 
 
 def _headroom_for_requirement(
-    headroom: SellPutEffectiveCash, required: float,
+    headroom: SellPutEffectiveCash, required: Any,
 ) -> tuple[float | None, str]:
-    # A positive requirement compares the same way to raw and zero-clamped headroom.
-    if headroom.cash_free is not None and headroom.skipped_positive_currencies and headroom.cash_free < required:
-        return None, headroom.reason.replace("known_cash_only_cross_currency_", "cross_currency_cash_", 1)
+    # Compare with exact Decimal semantics so exact whole-contract boundaries (e.g. 2.20*100=220) match.
+    if headroom.cash_free is not None and headroom.skipped_positive_currencies:
+        from decimal import Decimal
+
+        if Decimal(str(headroom.cash_free)) < Decimal(str(required)):
+            return None, headroom.reason.replace("known_cash_only_cross_currency_", "cross_currency_cash_", 1)
     return headroom.cash_free, headroom.reason
 
 

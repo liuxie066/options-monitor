@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
+from decimal import Decimal
 import math
 from typing import Any, Callable, Iterable, Mapping
 from zoneinfo import ZoneInfo
@@ -60,6 +61,11 @@ class CashOccupancyProjection:
     conservative_available_by_currency: dict[str, float]
     unavailable_by_symbol: dict[str, str]
     unavailable_by_ccy: dict[str, list[str]]
+    assigned_reserved_by_currency: dict[str, float] = None  # type: ignore[assignment]
+
+    def __post_init__(self) -> None:
+        if self.assigned_reserved_by_currency is None:
+            object.__setattr__(self, "assigned_reserved_by_currency", {})
 
     @property
     def has_pending_reservations(self) -> bool:
@@ -82,6 +88,9 @@ class CashOccupancyProjection:
             "confirmed_by_currency": dict(sorted(self.confirmed_by_currency.items())),
             "pending_reserved_cap_by_currency": dict(
                 sorted(self.pending_reserved_cap_by_currency.items())
+            ),
+            "assigned_reserved_by_currency": dict(
+                sorted(self.assigned_reserved_by_currency.items())
             ),
             "conservative_available_by_currency": dict(
                 sorted(self.conservative_available_by_currency.items())
@@ -791,23 +800,38 @@ def project_cash_occupancy(
     option_ctx: Mapping[str, Any] | None,
     cash_usable: bool,
     withdrawal_usable: bool = True,
+    assigned_by_currency: Mapping[str, Any] | None = None,
+    assigned_blocked_currencies: Iterable[str] = (),
+    assigned_usable: bool = True,
+    assigned_unavailable_reason: str | None = None,
     ledger_error: str | None = None,
     now_utc: datetime | None = None,
     market_day_status_fn: MarketDayStatusFn | None = None,
 ) -> CashOccupancyProjection:
-    """Single source of truth projecting confirmed, pending cap, and conservative available per currency."""
+    """Single source of truth projecting confirmed, pending cap, assigned reserve, and conservative available per currency."""
     account_norm = str(account or "").strip().lower() or None
     availability = classify_cash_secured_availability(
         option_ctx,
         ledger_error=ledger_error,
     )
 
-    effective_cash_usable = bool(cash_usable and withdrawal_usable)
+    effective_cash_usable = bool(cash_usable and withdrawal_usable and assigned_usable)
     cash_norm, cash_valid = (
         _normalize_cash_balance_strict(cash_by_currency)
         if effective_cash_usable
         else ({}, True)
     )
+    assigned_norm, assigned_valid = _normalize_cash_balance_strict(assigned_by_currency)
+    if assigned_valid and assigned_norm and any(v < -_EPS for v in assigned_norm.values()):
+        assigned_valid = False
+    assigned_blocked: set[str] = set()
+    for raw_ccy in assigned_blocked_currencies or ():
+        ccy_code = _norm_currency(raw_ccy)
+        if ccy_code not in SUPPORTED_OCCUPANCY_CURRENCIES:
+            assigned_valid = False
+            break
+        assigned_blocked.add(ccy_code)
+
     if effective_cash_usable and not cash_valid:
         return CashOccupancyProjection(
             schema_version=CASH_OCCUPANCY_SCHEMA_VERSION,
@@ -823,11 +847,31 @@ def project_cash_occupancy(
             conservative_available_by_currency={},
             unavailable_by_symbol=availability.unavailable_by_symbol,
             unavailable_by_ccy=availability.unavailable_by_ccy,
+            assigned_reserved_by_currency={},
+        )
+
+    if not assigned_valid:
+        return CashOccupancyProjection(
+            schema_version=CASH_OCCUPANCY_SCHEMA_VERSION,
+            account=account_norm,
+            scope_status="unavailable",
+            global_unavailable_reason=assigned_unavailable_reason or "assignment_cash_reserve_invalid",
+            blocked_currencies=(),
+            available_currencies=(),
+            by_currency={},
+            pending_reservations=[],
+            confirmed_by_currency={},
+            pending_reserved_cap_by_currency={},
+            conservative_available_by_currency={},
+            unavailable_by_symbol=availability.unavailable_by_symbol,
+            unavailable_by_ccy=availability.unavailable_by_ccy,
+            assigned_reserved_by_currency={},
         )
 
     cash_map = cash_norm or {}
+    assigned_map = {ccy: max(0.0, amt) for ccy, amt in (assigned_norm or {}).items() if amt > 0.0}
     if availability.scope_status == "unavailable":
-        all_ccys = sorted(set(cash_map) | set(availability.unavailable_by_ccy))
+        all_ccys = sorted(set(cash_map) | set(availability.unavailable_by_ccy) | set(assigned_map) | assigned_blocked)
         global_reason = availability.global_reason or "option_cash_secured_unavailable"
         by_currency = {
             ccy: {
@@ -836,6 +880,7 @@ def project_cash_occupancy(
                 "cash_available": round(cash_map[ccy], 6) if effective_cash_usable and ccy in cash_map else None,
                 "confirmed": None,
                 "pending_reserved_cap": None,
+                "assigned_reserved": None,
                 "total_secured": None,
                 "conservative_available": None,
                 "unavailable_reason": global_reason,
@@ -857,6 +902,7 @@ def project_cash_occupancy(
             conservative_available_by_currency={},
             unavailable_by_symbol=availability.unavailable_by_symbol,
             unavailable_by_ccy=availability.unavailable_by_ccy,
+            assigned_reserved_by_currency={},
         )
 
     opt = option_ctx if isinstance(option_ctx, Mapping) else {}
@@ -865,7 +911,7 @@ def project_cash_occupancy(
         _normalize_pending_by_symbol_by_ccy(opt)
     )
     if secured_global_invalid or pending_global_invalid:
-        all_ccys = sorted(set(cash_map) | set(availability.unavailable_by_ccy))
+        all_ccys = sorted(set(cash_map) | set(availability.unavailable_by_ccy) | set(assigned_map) | assigned_blocked)
         global_reason = "option_positions_cash_secured_context_unavailable"
         by_currency = {
             ccy: {
@@ -874,6 +920,7 @@ def project_cash_occupancy(
                 "cash_available": round(cash_map[ccy], 6) if effective_cash_usable and ccy in cash_map else None,
                 "confirmed": None,
                 "pending_reserved_cap": None,
+                "assigned_reserved": None,
                 "total_secured": None,
                 "conservative_available": None,
                 "unavailable_reason": global_reason,
@@ -895,16 +942,18 @@ def project_cash_occupancy(
             conservative_available_by_currency={},
             unavailable_by_symbol=availability.unavailable_by_symbol,
             unavailable_by_ccy=availability.unavailable_by_ccy,
+            assigned_reserved_by_currency={},
         )
 
-    blocked_set = set(availability.blocked_currencies) | invalid_secured_ccys | invalid_pending_ccys
+    blocked_set = set(availability.blocked_currencies) | invalid_secured_ccys | invalid_pending_ccys | assigned_blocked
     all_currencies = sorted(
-        set(cash_map) | set(total_secured_norm) | set(pending_by_ccy) | blocked_set
+        set(cash_map) | set(total_secured_norm) | set(pending_by_ccy) | set(assigned_map) | blocked_set
     )
 
     by_currency: dict[str, dict[str, Any]] = {}
     confirmed_by_ccy: dict[str, float] = {}
     pending_cap_by_ccy: dict[str, float] = {}
+    assigned_by_ccy: dict[str, float] = {}
     conservative_by_ccy: dict[str, float] = {}
     available_ccys: list[str] = []
 
@@ -914,17 +963,21 @@ def project_cash_occupancy(
 
         if ccy in blocked_set:
             sym_map = availability.blocked_symbols_by_ccy.get(ccy, {})
-            reason = (
-                ";".join(f"{sym}:{r}" for sym, r in sorted(sym_map.items()))
-                if sym_map
-                else "cash_secured_amount_invalid"
-            )
+            if ccy in assigned_blocked and not sym_map:
+                reason = assigned_unavailable_reason or "assignment_cash_reserve_conflict"
+            else:
+                reason = (
+                    ";".join(f"{sym}:{r}" for sym, r in sorted(sym_map.items()))
+                    if sym_map
+                    else "cash_secured_amount_invalid"
+                )
             by_currency[ccy] = {
                 "currency": ccy,
                 "status": "unavailable",
                 "cash_available": cash_avail,
                 "confirmed": None,
                 "pending_reserved_cap": None,
+                "assigned_reserved": None,
                 "total_secured": None,
                 "conservative_available": None,
                 "unavailable_reason": reason,
@@ -934,6 +987,7 @@ def project_cash_occupancy(
 
         total_raw = float(total_secured_norm.get(ccy, 0.0))
         pending_raw = float(pending_by_ccy.get(ccy, 0.0))
+        assigned_raw = float(assigned_map.get(ccy, 0.0))
         if pending_raw > total_raw + _EPS:
             blocked_set.add(ccy)
             by_currency[ccy] = {
@@ -942,6 +996,7 @@ def project_cash_occupancy(
                 "cash_available": cash_avail,
                 "confirmed": None,
                 "pending_reserved_cap": None,
+                "assigned_reserved": None,
                 "total_secured": None,
                 "conservative_available": None,
                 "unavailable_reason": "cash_secured_pending_exceeds_total",
@@ -951,8 +1006,30 @@ def project_cash_occupancy(
 
         pending_cap = round(max(0.0, min(pending_raw, total_raw)), 6)
         confirmed = round(max(0.0, total_raw - pending_cap), 6)
-        total_clean = round(confirmed + pending_cap, 6)
-        conservative = round(cash_avail - total_clean, 6) if cash_avail is not None else None
+        if not assigned_usable:
+            assigned_res: float | None = None
+            total_clean: float | None = None
+            conservative: float | None = None
+        else:
+            assigned_res = round(max(0.0, assigned_raw), 6)
+            total_clean = round(
+                float(Decimal(str(confirmed)) + Decimal(str(pending_cap)) + Decimal(str(assigned_res))),
+                6,
+            )
+            conservative = (
+                round(float(Decimal(str(cash_avail)) - Decimal(str(total_clean))), 6)
+                if cash_avail is not None
+                else None
+            )
+
+        unavailable_reason = None
+        if not has_cash:
+            if not assigned_usable:
+                unavailable_reason = assigned_unavailable_reason or "assignment_cash_reserve_unavailable"
+            elif not withdrawal_usable:
+                unavailable_reason = "withdrawal_reserve_unavailable"
+            else:
+                unavailable_reason = "portfolio_cash_unavailable"
 
         by_currency[ccy] = {
             "currency": ccy,
@@ -960,17 +1037,16 @@ def project_cash_occupancy(
             "cash_available": cash_avail,
             "confirmed": confirmed,
             "pending_reserved_cap": pending_cap,
+            "assigned_reserved": assigned_res,
             "total_secured": total_clean,
             "conservative_available": conservative,
-            "unavailable_reason": (
-                None
-                if has_cash
-                else ("withdrawal_reserve_unavailable" if not withdrawal_usable else "portfolio_cash_unavailable")
-            ),
+            "unavailable_reason": unavailable_reason,
             "unavailable_symbols": {},
         }
         confirmed_by_ccy[ccy] = confirmed
         pending_cap_by_ccy[ccy] = pending_cap
+        if assigned_res is not None:
+            assigned_by_ccy[ccy] = assigned_res
         if conservative is not None:
             conservative_by_ccy[ccy] = conservative
             available_ccys.append(ccy)
@@ -986,14 +1062,19 @@ def project_cash_occupancy(
 
     if not effective_cash_usable:
         scope_status = "unavailable"
-        global_reason = (
-            "withdrawal_reserve_unavailable"
-            if not withdrawal_usable
-            else "portfolio_cash_unavailable"
-        )
+        if not assigned_usable:
+            global_reason = assigned_unavailable_reason or "assignment_cash_reserve_unavailable"
+        elif not withdrawal_usable:
+            global_reason = "withdrawal_reserve_unavailable"
+        else:
+            global_reason = "portfolio_cash_unavailable"
     elif blocked_set:
         scope_status = "partial" if available_ccys else "unavailable"
-        global_reason = None if available_ccys else "option_cash_secured_unavailable"
+        global_reason = None if available_ccys else (
+            assigned_unavailable_reason
+            if assigned_blocked and not availability.blocked_currencies
+            else "option_cash_secured_unavailable"
+        )
     else:
         scope_status = "available"
         global_reason = None
@@ -1012,6 +1093,7 @@ def project_cash_occupancy(
         conservative_available_by_currency=conservative_by_ccy,
         unavailable_by_symbol=availability.unavailable_by_symbol,
         unavailable_by_ccy=availability.unavailable_by_ccy,
+        assigned_reserved_by_currency=assigned_by_ccy,
     )
 
 

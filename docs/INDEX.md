@@ -57,6 +57,7 @@
 ## 技术架构与核心合同
 
 - [出金预扣与手动订正](WITHDRAWAL_RESERVES.md)：PM 出金事实、富途流水匹配、失败处理和预扣恢复。
+- [Short Put 指派扣款预留](ASSIGNMENT_CASH_RESERVES.md)：富途原生多币种现金口径、指派扣款独立预留、只读一致重验、飞书卡片与 Bot 核销闭环。
 
 - [Business Fetch Baseline](BUSINESS_FETCH_BASELINE.md)：指定源码的业务入口取数复用审计与离线耗时；生产测量选择和未覆盖边界。
 

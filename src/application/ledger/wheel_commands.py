@@ -858,6 +858,37 @@ def _create_wheel_put_intent(
             source_observed_at=datetime.now(timezone.utc).isoformat(),
             current_decision_now_ms=as_of_ms,
         )
+        if apply_changes and portfolio.get("portfolio_source_name") == "futu":
+            # Phase 2 lock-internal local mode=ro verification (zero network/writes):
+            # catches withdrawal restores or assignment reserve undos occurring between Phase 1 & Phase 2.
+            from src.application.assignment_cash_reserve import verify_current_assignment_reserves_local
+            from src.application.portfolio_context_service import assignment_cash_reserve_is_usable
+            from src.application.withdrawal_reserve import verify_current_withdrawal_state_local
+
+            if not assignment_cash_reserve_is_usable(portfolio):
+                raise ValueError("Wheel Put assignment cash reserve unavailable; repreview required")
+            live_root = (
+                capacity_fact.get("withdrawal_runtime_root")
+                or portfolio.get("reserve_runtime_root")
+            )
+            withdrawal_info = portfolio.get("withdrawal_reserve")
+            if isinstance(withdrawal_info, Mapping) and withdrawal_info.get("state_fingerprint"):
+                verify_current_withdrawal_state_local(
+                    account=account,
+                    context=portfolio,
+                    runtime_root=live_root,
+                )
+            asgn_info = portfolio.get("assignment_cash_reserve")
+            if portfolio.get("reserve_runtime_root") is not None or (
+                isinstance(asgn_info, Mapping) and asgn_info.get("state_fingerprint")
+            ):
+                verify_current_assignment_reserves_local(
+                    account=account,
+                    context=portfolio,
+                    runtime_root=live_root,
+                    trade_events=rows.get("trade_events") or [],
+                    decision_state_fingerprint=decision_snapshot.get("decision_state_fingerprint"),
+                )
         current_capacity = revalidate_selected_wheel_put_candidate_from_rows(
             account=account,
             portfolio_context=portfolio,

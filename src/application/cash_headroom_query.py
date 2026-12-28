@@ -3,7 +3,11 @@
 
 from __future__ import annotations
 
-from src.application.runtime_paths import resolve_runtime_root
+from src.application.runtime_paths import (
+    resolve_runtime_root,
+    runtime_root_scope,
+    user_record_discovery_scope,
+)
 from src.infrastructure.exchange_rates import shared_exchange_rate_cache_path
 
 from datetime import datetime, timezone
@@ -23,7 +27,7 @@ from src.application.scheduled_market_calendar import scheduled_market_day_statu
 from src.application.cash_totals import sum_by_currency_to_cny as _sum_by_currency_to_cny
 from src.application.config_loader import resolve_data_config_path
 from src.application.config_sections import normalize_portfolio_broker_config
-from src.application.account_config import resolve_account_type, resolve_account_broker
+from src.application.account_config import resolve_funds_account_broker
 from src.infrastructure.exchange_rates import (
     get_exchange_rates_or_fetch_latest,
 )
@@ -86,13 +90,127 @@ def _load_runtime_config(
     return _normalize_runtime_config(cfg)
 
 
-def _load_option_position_records(data_config_path: Path, *, account: str | None) -> tuple[list[dict], dict | None]:
+def _load_option_position_records(
+    data_config_path: Path,
+    *,
+    account: str | None,
+    runtime_root: str | Path | None = None,
+) -> tuple[list[dict], dict | None]:
     normalized_account = str(account or "").strip().lower()
     repo, snapshots = read_position_query_ledger(
-        base=data_config_path.parent, data_config=data_config_path,
+        base=data_config_path.parent,
+        data_config=data_config_path,
         accounts=[normalized_account] if normalized_account else [],
+        runtime_root=runtime_root,
     )
     return list_position_lot_snapshots(repo), snapshots.get(normalized_account)
+
+
+def _read_assignment_reserve_snapshot_readonly(
+    *,
+    data_config_path: Path,
+    runtime_root: Path,
+    account: str | None,
+    portfolio: Mapping[str, Any],
+) -> tuple[dict[str, Any] | None, list[dict[str, Any]] | None, str | None, Path | None]:
+    """Strictly read-only observation of Short Put assignment reserves (zero ledger or reserve writes).
+
+    Never opens a writable ledger repository, never initializes/repairs projections,
+    and never treats missing/untrusted/errored Futu evidence as zero.
+    """
+    if portfolio.get("portfolio_source_name") != "futu":
+        return None, None, None, None
+    account_norm = str(account or "").strip().lower()
+    authority = portfolio.get("capacity_authority")
+    authority = authority if isinstance(authority, Mapping) else {}
+    acc_id = str(authority.get("futu_account_id") or "").strip()
+    trd_env = str(authority.get("trd_env") or "").strip()
+    if not account_norm or not acc_id or not trd_env:
+        return (
+            {
+                "status": "unavailable",
+                "reason": "assignment_reserve_binding_unavailable",
+                "account": account_norm,
+                "binding": "",
+                "reserved_by_currency": {},
+                "blocked_currencies": [],
+            },
+            None,
+            None,
+            None,
+        )
+    binding = f"futu:{trd_env}:{acc_id}"
+    try:
+        from src.application.assignment_cash_reserve import observe_assignment_cash_reserves
+        from src.application.ledger.api import (
+            read_coherent_ledger_assignment_snapshot,
+            resolve_position_ledger_sqlite_path,
+        )
+
+        sqlite_path = resolve_position_ledger_sqlite_path(
+            base=data_config_path.parent,
+            data_config=data_config_path,
+            runtime_root=runtime_root,
+        )
+        if not Path(sqlite_path).is_file():
+            return (
+                {
+                    "status": "unavailable",
+                    "reason": "assignment_reserve_ledger_missing",
+                    "account": account_norm,
+                    "binding": binding,
+                    "reserved_by_currency": {},
+                    "blocked_currencies": [],
+                },
+                None,
+                None,
+                None,
+            )
+        coherent = read_coherent_ledger_assignment_snapshot(
+            sqlite_path,
+            account=account_norm,
+            use_writer_lock=False,
+        )
+        if not coherent.get("trusted"):
+            return (
+                {
+                    "status": "unavailable",
+                    "reason": f"assignment_reserve_ledger_untrusted:{coherent.get('snapshot_status') or coherent.get('error') or 'unknown'}",
+                    "account": account_norm,
+                    "binding": binding,
+                    "reserved_by_currency": {},
+                    "blocked_currencies": [],
+                },
+                None,
+                None,
+                Path(sqlite_path),
+            )
+        trade_events = coherent["trade_events"]
+        watermark = coherent["ledger_watermark"]
+        summary = observe_assignment_cash_reserves(
+            account=account_norm,
+            binding=binding,
+            trade_events=trade_events,
+            ledger_watermark=watermark,
+            runtime_root=runtime_root,
+            persist=False,
+            market_day_status_fn=scheduled_market_day_status,
+        )
+        return summary, trade_events, watermark.get("decision_state_fingerprint"), Path(sqlite_path)
+    except Exception as exc:
+        return (
+            {
+                "status": "unavailable",
+                "reason": f"assignment_reserve_ledger_unavailable:{type(exc).__name__}",
+                "account": account_norm,
+                "binding": binding,
+                "reserved_by_currency": {},
+                "blocked_currencies": [],
+            },
+            None,
+            None,
+            None,
+        )
 
 
 def _cash_secured_unavailable_reason(
@@ -187,7 +305,8 @@ def query_sell_put_cash(
     *,
     config: str | Path | None = None,
     data_config: str | Path | None = None,
-    market: str = '富途',
+    market: str | None = None,
+    broker: str | None = None,
     account: str | None = None,
     output_format: str = 'text',
     top: int = 10,
@@ -201,10 +320,33 @@ def query_sell_put_cash(
     base = (base_dir or Path(__file__).resolve().parents[2]).resolve()
 
     runtime_cfg = _load_runtime_config(base=base, config=config, runtime_config=runtime_config)
-    if resolve_account_type(runtime_cfg, account=account) == "longbridge":
-        # The historical market argument defaults to Futu. Resolve cash and
-        # ledger collateral from the same configured broker for this account.
-        market = resolve_account_broker(runtime_cfg, account=account)
+    requested_market: str | None = None
+    if broker is not None and str(broker).strip():
+        resolved_broker, _ = resolve_funds_account_broker(
+            runtime_cfg,
+            account=account,
+            requested_broker=broker,
+            allow_market_token=False,
+        )
+        if market is not None and str(market).strip():
+            market_broker, requested_market = resolve_funds_account_broker(
+                runtime_cfg,
+                account=account,
+                requested_broker=market,
+                allow_market_token=True,
+            )
+            if market_broker != resolved_broker:
+                raise ValueError(
+                    f"account_broker_conflict: broker={broker!r} conflicts with market={market!r}"
+                )
+        market = resolved_broker
+    else:
+        market, requested_market = resolve_funds_account_broker(
+            runtime_cfg,
+            account=account,
+            requested_broker=market,
+            allow_market_token=True,
+        )
     data_config_path = resolve_data_config_path(base=base, data_config=data_config)
 
     out_dir_path = Path(out_dir)
@@ -213,42 +355,117 @@ def query_sell_put_cash(
     if write_cache:
         out_dir_path.mkdir(parents=True, exist_ok=True)
 
-    fx_cache_path = shared_exchange_rate_cache_path(resolve_runtime_root(repo_root=base).runtime_root)
-    exchange_rate_payload: dict[str, Any] = {}
-    if not no_exchange_rates:
-        candidate = get_exchange_rates_or_fetch_latest(
-            cache_path=fx_cache_path,
-            max_age_hours=24,
+    cfg_path = _resolve_runtime_config_path(base=base, config=config)
+    if cfg_path is not None:
+        with user_record_discovery_scope(False):
+            rr = resolve_runtime_root(repo_root=cfg_path.parent.resolve())
+    else:
+        rr = resolve_runtime_root(repo_root=data_config_path.parent.resolve())
+    runtime_root = rr.runtime_root
+    with runtime_root_scope(runtime_root, source=rr.source):
+        fx_cache_path = shared_exchange_rate_cache_path(runtime_root)
+        exchange_rate_payload: dict[str, Any] = {}
+        if not no_exchange_rates:
+            candidate = get_exchange_rates_or_fetch_latest(
+                cache_path=fx_cache_path,
+                max_age_hours=24,
+                write_cache=write_cache,
+            )
+            if isinstance(candidate, Mapping):
+                exchange_rate_payload = dict(candidate)
+
+        portfolio = load_account_portfolio_context(
+            market=market,
+            account=account,
+            state_dir=out_dir_path,
+            log=lambda _message: None,
+            runtime_config=runtime_cfg,
+            portfolio_source=None,
+            fetch_futu_portfolio_context_fn=fetch_futu_portfolio_context,
+            exchange_rate_observation=exchange_rate_payload,
+            exchange_rate_cache_path=fx_cache_path,
+            load_json_fn=load_json,
             write_cache=write_cache,
         )
-        if isinstance(candidate, Mapping):
-            exchange_rate_payload = dict(candidate)
 
-    portfolio = load_account_portfolio_context(
-        market=market,
-        account=account,
-        state_dir=out_dir_path,
-        log=lambda _message: None,
-        runtime_config=runtime_cfg,
-        portfolio_source=None,
-        fetch_futu_portfolio_context_fn=fetch_futu_portfolio_context,
-        exchange_rate_observation=exchange_rate_payload,
-        exchange_rate_cache_path=fx_cache_path,
-        load_json_fn=load_json,
-        write_cache=write_cache,
-    )
+        ledger_error = None
+        try:
+            option_records, decision_snapshot = _load_option_position_records(
+                data_config_path, account=account, runtime_root=runtime_root
+            )
+        except (OSError, ValueError, TypeError, RuntimeError, sqlite3.Error) as exc:
+            option_records, decision_snapshot = [], {}
+            ledger_error = f"option_position_ledger_unavailable:{type(exc).__name__}"
+        opt = build_option_positions_context(
+            option_records, broker=market, account=account,
+            rates=exchange_rate_payload, decision_snapshot=decision_snapshot,
+        )
+        portfolio_source_name = str(portfolio.get('portfolio_source_name') or 'futu')
 
-    ledger_error = None
-    try:
-        option_records, decision_snapshot = _load_option_position_records(data_config_path, account=account)
-    except (OSError, ValueError, TypeError, RuntimeError, sqlite3.Error) as exc:
-        option_records, decision_snapshot = [], {}
-        ledger_error = f"option_position_ledger_unavailable:{type(exc).__name__}"
-    opt = build_option_positions_context(
-        option_records, broker=market, account=account,
-        rates=exchange_rate_payload, decision_snapshot=decision_snapshot,
-    )
-    portfolio_source_name = str(portfolio.get('portfolio_source_name') or 'futu')
+        # Read-only assignment reserve observation & end-to-end consistency check (zero writes)
+        assignment_reserve = portfolio.get("assignment_cash_reserve")
+        observed_ledger_path: Path | None = None
+        if portfolio_source_name == "futu" and assignment_reserve is None and ledger_error is None:
+            observed_asgn, _observed_events, observed_fp, observed_ledger_path = (
+                _read_assignment_reserve_snapshot_readonly(
+                    data_config_path=data_config_path,
+                    runtime_root=runtime_root,
+                    account=account,
+                    portfolio=portfolio,
+                )
+            )
+            assignment_reserve = observed_asgn
+            portfolio = {
+                **portfolio,
+                "assignment_cash_reserve": assignment_reserve,
+                "reserve_runtime_root": str(runtime_root),
+            }
+            opt_fp = (
+                decision_snapshot.get("decision_state_fingerprint")
+                if isinstance(decision_snapshot, Mapping)
+                else None
+            )
+            if opt_fp and observed_fp and opt_fp != observed_fp:
+                ledger_error = "cash_position_snapshot_mismatch"
+
+        # End-of-query mode=ro re-verification across BOTH reserve stores AND live ledger (not elif!)
+        # Caller's live runtime_root is always authoritative; disappeared ledger fails closed.
+        if ledger_error is None and portfolio_source_name == "futu":
+            from src.application.assignment_cash_reserve_bridge import (
+                verify_current_futu_reserves_readonly,
+            )
+
+            acct_norm = str(account or "").strip().lower()
+            try:
+                if acct_norm and (
+                    isinstance(assignment_reserve, Mapping)
+                    and assignment_reserve.get("status") == "available"
+                ):
+                    verify_current_futu_reserves_readonly(
+                        account=acct_norm,
+                        context=portfolio,
+                        runtime_root=runtime_root,
+                        decision_state_fingerprint=(
+                            decision_snapshot.get("decision_state_fingerprint")
+                            if isinstance(decision_snapshot, Mapping)
+                            else None
+                        ),
+                        ledger_sqlite_path=observed_ledger_path,
+                    )
+                elif acct_norm:
+                    withdrawal_info = portfolio.get("withdrawal_reserve")
+                    if isinstance(withdrawal_info, Mapping) and withdrawal_info.get("state_fingerprint"):
+                        from src.application.withdrawal_reserve import (
+                            verify_current_withdrawal_state_local,
+                        )
+
+                        verify_current_withdrawal_state_local(
+                            account=acct_norm,
+                            context=portfolio,
+                            runtime_root=runtime_root,
+                        )
+            except Exception:
+                ledger_error = "cash_position_snapshot_mismatch"
 
     cash_by_ccy = portfolio.get('cash_by_currency') or {}
     cash_balance_unavailable_by_row = (
@@ -275,7 +492,38 @@ def query_sell_put_cash(
     cash_usable = cash_snapshot_ok and withdrawal_ok
 
     norm_by_ccy = normalize_cash_secured_by_symbol_by_ccy(opt)
-    total_by_ccy_norm = normalize_cash_secured_total_by_ccy(opt, by_symbol_by_ccy=norm_by_ccy)
+    total_by_ccy_norm = dict(normalize_cash_secured_total_by_ccy(opt, by_symbol_by_ccy=norm_by_ccy))
+    assigned_usable = (
+        portfolio_source_name != "futu"
+        or (
+            isinstance(assignment_reserve, Mapping)
+            and assignment_reserve.get("status") == "available"
+        )
+    )
+    assigned_by_ccy = (
+        dict(assignment_reserve.get("reserved_by_currency") or {})
+        if isinstance(assignment_reserve, Mapping) and assigned_usable
+        else None
+    )
+    assigned_blocked = (
+        tuple(assignment_reserve.get("blocked_currencies") or ())
+        if isinstance(assignment_reserve, Mapping) and assigned_usable
+        else ()
+    )
+    assigned_unavail_reason = (
+        None
+        if assigned_usable
+        else str((assignment_reserve or {}).get("reason") or "assignment_cash_reserve_unavailable")
+    )
+    if assigned_by_ccy:
+        from decimal import Decimal
+
+        for ccy, amt in assigned_by_ccy.items():
+            ccy_norm = str(ccy or "").strip().upper()
+            if ccy_norm:
+                total_by_ccy_norm[ccy_norm] = float(
+                    Decimal(str(total_by_ccy_norm.get(ccy_norm, 0.0))) + Decimal(str(amt))
+                )
     cash_secured_unavailable_by_symbol, cash_secured_unavailable_reason = _cash_secured_unavailable_reason(opt, portfolio)
     cash_secured_unavailable_reason = ledger_error or cash_secured_unavailable_reason
     occupancy = project_cash_occupancy(
@@ -285,6 +533,10 @@ def query_sell_put_cash(
         cash_usable=cash_snapshot_ok,
         withdrawal_usable=withdrawal_ok,
         ledger_error=ledger_error,
+        assigned_by_currency=assigned_by_ccy,
+        assigned_blocked_currencies=assigned_blocked,
+        assigned_usable=assigned_usable,
+        assigned_unavailable_reason=assigned_unavail_reason,
         now_utc=observed_at_dt,
         market_day_status_fn=scheduled_market_day_status,
     )
@@ -315,10 +567,10 @@ def query_sell_put_cash(
     )
 
     if cash_secured_reliable:
-        cash_secured_total_usd = total_by_ccy_norm.get('USD')
+        cash_secured_total_usd = float(total_by_ccy_norm.get('USD', 0.0))
         cash_free_usd = (
             cash_avail_usd - cash_secured_total_usd
-            if cash_avail_usd is not None and cash_secured_total_usd is not None
+            if cash_avail_usd is not None
             else None
         )
     elif occupancy.scope_status == "partial" and occupancy.by_currency.get("USD", {}).get("status") == "available":
@@ -404,17 +656,43 @@ def query_sell_put_cash(
         if cash_usable and cash_secured_reliable
         else ('cash_headroom_partial' if cash_usable and occupancy.scope_status == 'partial' else 'unable')
     )
+    available_assigned_items = [
+        (ccy, float(entry['assigned_reserved']))
+        for ccy, entry in sorted(occupancy_dict['by_currency'].items())
+        if entry.get('status') == 'available'
+        and entry.get('assigned_reserved') is not None
+        and float(entry['assigned_reserved']) > 0
+    ]
     payload = {
         'as_of_utc': observed_at,
         'freshness': freshness,
         'cash_snapshot': snapshot,
         'withdrawal_reserve': portfolio.get('withdrawal_reserve'),
+        'assignment_cash_reserve': assignment_reserve,
+        'temporary_double_suppression_notice': (
+            assignment_reserve.get('temporary_double_suppression_notice')
+            if isinstance(assignment_reserve, Mapping)
+            and ledger_error is None
+            and bool(available_assigned_items)
+            else None
+        ),
         'cash_source_observed_at': portfolio.get('cash_source_observed_at'),
         'cash_source_observation_status': portfolio.get('cash_source_observation_status'),
         'market': market,
+        **({'requested_market': requested_market} if requested_market else {}),
         'account': account,
         'portfolio_source_name': portfolio_source_name,
         'cash_available_by_currency': cash_by_ccy,
+        'cash_native_by_currency': (
+            dict(portfolio.get('cash_native_by_currency') or {}) if cash_usable else {}
+        ),
+        'cash_aggregate_by_display_currency': (
+            dict(portfolio.get('cash_aggregate_by_display_currency') or {}) if cash_usable else {}
+        ),
+        'cash_aggregate_total_by_display_currency': (
+            dict(portfolio.get('cash_aggregate_total_by_display_currency') or {}) if cash_usable else {}
+        ),
+        'cash_display_currency': portfolio.get('cash_display_currency'),
         'cash_balance_reliable': cash_balance_reliable,
         'cash_balance_unavailable_by_row': cash_balance_unavailable_by_row,
         'cash_available_usd': cash_avail_usd,
@@ -484,14 +762,28 @@ def query_sell_put_cash(
             lines.append(f"warning: short put 担保现金依据缺失，剩余现金不可计算: {cash_secured_unavailable_reason}")
     lines.append('')
 
-    lines.append(f"- base(CNY) 现金（账户口径）: {money(cash_avail_cny, 'CNY')}")
-    lines.append(f"- CSP 已占用担保现金（折算CNY）: {money(cash_secured_total_cny, 'CNY')}")
-    lines.append(f"- 不在担保之内的剩余现金（base free, CNY）: {money(cash_free_cny, 'CNY')}")
-
-    lines.append(f"- 现金类资产（全币种折算CNY）: {money(payload.get('cash_available_total_cny'), 'CNY')}")
+    lines.append(f"- 现金类资产（全币种经济汇总，折算CNY）: {money(payload.get('cash_available_total_cny'), 'CNY')}")
+    lines.append(f"- CSP 已占用担保现金（含未平仓/待归属/已指派待确认，折算CNY）: {money(cash_secured_total_cny, 'CNY')}")
     lines.append(f"- 扣担保后余量（cash-like free, 折算CNY）: {money(payload.get('cash_free_total_cny'), 'CNY')}")
     if cash_power_by_ccy:
-        lines.append(f"- 券商现金购买力（折算CNY，仅诊断）: {money(payload.get('cash_power_total_cny'), 'CNY')}")
+        lines.append(f"- 券商现金购买力（折算CNY，仅诊断，不等于自备担保）: {money(payload.get('cash_power_total_cny'), 'CNY')}")
+    if payload.get('cash_native_by_currency'):
+        native_parts = ', '.join(
+            f"{ccy} {money(v, ccy)}" for ccy, v in sorted(payload['cash_native_by_currency'].items())
+        )
+        lines.append(f"- 原币现金明细（供核对）: {native_parts}")
+    if payload.get('cash_aggregate_by_display_currency'):
+        agg_parts = []
+        for disp_ccy, comp in sorted(payload['cash_aggregate_by_display_currency'].items()):
+            if isinstance(comp, Mapping):
+                sub = ', '.join(f"{k}={money(v, disp_ccy)}" for k, v in sorted(comp.items()))
+                agg_parts.append(f"{disp_ccy}({sub})")
+        if agg_parts:
+            lines.append(f"- 展示币种聚合项（货基/有符号在途净额，仅计一次）: {'; '.join(agg_parts)}")
+    if payload.get('temporary_double_suppression_notice'):
+        lines.append(f"- 提示: {payload['temporary_double_suppression_notice']}")
+    lines.append(f"- base(CNY) 现金（账户口径）: {money(cash_avail_cny, 'CNY')}")
+    lines.append(f"- 不在担保之内的剩余现金（base free, CNY）: {money(cash_free_cny, 'CNY')}")
 
     if usdcny_exchange_rate or cny_per_hkd_exchange_rate:
         parts = []
@@ -506,10 +798,16 @@ def query_sell_put_cash(
         lines.append('## 分币种资金占用与保守可用下限')
         for ccy, entry in sorted(occupancy_dict['by_currency'].items()):
             if entry.get('status') == 'available':
+                assigned_part = (
+                    f" | 已指派占款 {money(entry.get('assigned_reserved'), ccy)}"
+                    if entry.get('assigned_reserved') is not None
+                    else ""
+                )
                 lines.append(
                     f"- {ccy}: 账户现金 {money(entry.get('cash_available'), ccy)}"
                     f" | 已确定占用 {money(entry.get('confirmed'), ccy)}"
                     f" | 待交收预留上限 {money(entry.get('pending_reserved_cap'), ccy)}"
+                    f"{assigned_part}"
                     f" | 保守可用下限 {money(entry.get('conservative_available'), ccy)}"
                 )
             else:
@@ -538,10 +836,16 @@ def query_sell_put_cash(
     lines.append(f"- USD free（仅扣 USD 占用）: {money(cash_free_usd, 'USD')}")
 
     lines.append('')
-    detail_title = '## 占用明细（Top {top}，按币种）'
+    detail_title = '## 占用明细（Top {top}，按币种；未平仓/待归属持仓）'
     if cash_secured_unavailable_reason:
-        detail_title = '## 已知占用明细（Top {top}，按币种；总占用不可靠）'
+        detail_title = '## 已知占用明细（Top {top}，按币种；未平仓/待归属持仓；总占用不可靠）'
     lines.append(detail_title.format(top=top))
+    if available_assigned_items:
+        assigned_summary = ', '.join(
+            f"{ccy} {money(amt, ccy)}"
+            for ccy, amt in available_assigned_items
+        )
+        lines.append(f"- 注：已指派待确认占款（{assigned_summary}）已在上方分币种占用行单列扣减，不含于下方持仓明细。")
     if not norm_by_ccy:
         lines.append('- (无记录：要么没有 open short puts，要么持仓 lot 视图缺少 cash_secured_amount/currency)')
     else:

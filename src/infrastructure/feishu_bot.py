@@ -16,6 +16,8 @@ _FEISHU_REPLY_MESSAGE_TYPES = {"text", "post", "interactive"}
 FEISHU_SEND_REQUEST_BUDGET_BYTES = 28 * 1024
 FEISHU_SEND_TOO_LARGE = "FEISHU_SEND_TOO_LARGE"
 _FEISHU_SEND_MESSAGE_TYPES = {"text", "post", "interactive"}
+FEISHU_PATCH_REQUEST_BUDGET_BYTES = 28 * 1024
+FEISHU_PATCH_TOO_LARGE = "FEISHU_PATCH_TOO_LARGE"
 
 
 def permanent_failure_allows_fallback(exc: FeishuPermanentError, *, too_large_code: str) -> bool:
@@ -256,6 +258,32 @@ def build_post_message_payload(*, open_id: str, markdown: str, uuid: str | None 
 
 def feishu_request_body_bytes(payload: dict[str, Any]) -> int:
     return len(json.dumps(payload, ensure_ascii=False).encode("utf-8"))
+
+
+def patch_message(
+    *,
+    app_id: str,
+    app_secret: str,
+    message_id: str,
+    content: dict[str, Any],
+    log_fn: Callable[[dict[str, Any]], Any] | None = None,
+    http_json_fn: HttpJsonFn = http_json,
+    deadline: float | None = None,
+    cancelled: Callable[[], bool] | None = None,
+) -> dict[str, Any]:
+    token_retry_fn = with_tenant_token_retry
+    if deadline is not None or cancelled is not None:
+        http_json_fn = partial(http_json_fn, deadline=deadline, cancelled=cancelled)
+        token_retry_fn = partial(token_retry_fn, deadline=deadline, cancelled=cancelled)
+    return load_channel_plugin("feishu", module="bot").patch_message(
+        app_id=app_id,
+        app_secret=app_secret,
+        message_id=message_id,
+        content=content,
+        log_fn=log_fn,
+        http_json_fn=http_json_fn,
+        token_retry_fn=token_retry_fn,
+    )
 
 
 def send_post_message(

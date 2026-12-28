@@ -141,6 +141,8 @@ def render_pending_operations(operations: list[dict[str, Any]]) -> str:
 def _pending_operation_commands(operation_type: str) -> tuple[str, str]:
     if operation_type == "trade_attribution":
         return "/confirm attribution", "/cancel attribution"
+    if operation_type == "assignment_reserve":
+        return "/confirm assignment-reserve", "/cancel assignment-reserve"
     if operation_type.startswith("symbol_"):
         return "/confirm symbol", "/cancel symbol"
     if operation_type.startswith("upgrade_"):
@@ -153,6 +155,7 @@ def _pending_operation_commands(operation_type: str) -> tuple[str, str]:
 def _pending_operation_label(operation_type: str) -> str:
     return {
         "trade_attribution": "成交策略归属",
+        "assignment_reserve": "指派扣款预留",
         "manual_open": "交易开仓",
         "manual_close": "交易平仓",
         "manual_expiry": "期权到期失效",

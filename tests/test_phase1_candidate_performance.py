@@ -150,7 +150,7 @@ def test_bulk_cash_matches_scalar_floor_and_skipped_positive_fx(monkeypatch):
         df_labeled=candidates, symbol="NVDA", portfolio_ctx=portfolio,
         exchange_rate_converter=CONVERTER,
     )
-    assert output["max_new_contracts"].tolist() == [4, 1, 0, 0, 0]
+    assert output["max_new_contracts"].tolist() == [5, 1, 0, 0, 0]
     assert output["cash_fx_status"].tolist() == [
         "known_cash_only_cross_currency_fx_unavailable:CNY",
         "known_cash_only_cross_currency_fx_unavailable:CNY",

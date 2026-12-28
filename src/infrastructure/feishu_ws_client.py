@@ -37,6 +37,37 @@ def start_feishu_ws_client(
 def feishu_event_model_to_payload(event: Any) -> dict[str, Any]:
     header = _getattr(event, "header")
     event_body = _getattr(event, "event")
+    event_type = _text(_getattr(header, "event_type")) or "im.message.receive_v1"
+    if event_type == "card.action.trigger":
+        operator = _getattr(event_body, "operator")
+        action = _getattr(event_body, "action")
+        context = _getattr(event_body, "context")
+        return {
+            "schema": _text(_getattr(event, "schema")) or "2.0",
+            "header": {
+                "event_id": _text(_getattr(header, "event_id")),
+                "event_type": "card.action.trigger",
+                "create_time": _text(_getattr(header, "create_time")),
+                "tenant_key": _text(_getattr(header, "tenant_key")),
+                "app_id": _text(_getattr(header, "app_id")),
+            },
+            "event": {
+                "operator": {
+                    "open_id": _text(_getattr(operator, "open_id")),
+                    "user_id": _text(_getattr(operator, "user_id")),
+                    "union_id": _text(_getattr(operator, "union_id")),
+                },
+                "token": _text(_getattr(event_body, "token")),
+                "action": {
+                    "tag": _text(_getattr(action, "tag")),
+                    "value": _getattr(action, "value") if isinstance(_getattr(action, "value"), dict) else {},
+                },
+                "context": {
+                    "open_message_id": _text(_getattr(context, "open_message_id")),
+                    "open_chat_id": _text(_getattr(context, "open_chat_id")),
+                },
+            },
+        }
     sender = _getattr(event_body, "sender")
     sender_id = _getattr(sender, "sender_id")
     message = _getattr(event_body, "message")
@@ -45,7 +76,7 @@ def feishu_event_model_to_payload(event: Any) -> dict[str, Any]:
         "schema": _text(_getattr(event, "schema")) or "2.0",
         "header": {
             "event_id": _text(_getattr(header, "event_id")),
-            "event_type": _text(_getattr(header, "event_type")) or "im.message.receive_v1",
+            "event_type": event_type,
             "create_time": _text(_getattr(header, "create_time")),
             "tenant_key": _text(_getattr(header, "tenant_key")),
             "app_id": _text(_getattr(header, "app_id")),

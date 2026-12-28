@@ -591,6 +591,20 @@ def run_symbol_monitoring(
         _append_summary_result(summary_rows, result)
 
     if want_put:
+        import inspect
+        from src.application.runtime_paths import resolve_runtime_root
+
+        put_extra_kwargs: dict[str, Any] = {}
+        try:
+            sig = inspect.signature(deps.run_sell_put_scan_fn)
+            if "runtime_root" in sig.parameters or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+            ):
+                put_extra_kwargs["runtime_root"] = resolve_runtime_root(
+                    repo_root=inputs.base
+                ).runtime_root
+        except (TypeError, ValueError):
+            pass
         run_step("sell_put", deps.run_sell_put_scan_fn, deps.empty_sell_put_summary_fn,
                 symbol=symbol,
                 symbol_cfg=symbol_cfg,
@@ -602,6 +616,7 @@ def run_symbol_monitoring(
                 final_candidates_sink_fn=inputs.final_candidates_sink_fn,
                 candidate_decisions_sink_fn=inputs.candidate_decisions_sink_fn,
                 demo_capacity=inputs.experience,
+                **put_extra_kwargs,
                 **frozen_frame_kwargs,
         )
     else:

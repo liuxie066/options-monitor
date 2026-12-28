@@ -652,6 +652,9 @@ def build_futu_portfolio_context(
     position_snapshot_input: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     cash_by_currency: dict[str, float] = {}
+    cash_native_by_currency: dict[str, float] = {}
+    cash_aggregate_by_display_currency: dict[str, dict[str, float]] = {}
+    cash_display_currency: str | None = None
     cash_components_by_currency: dict[str, dict[str, float]] = {}
     cash_power_by_currency: dict[str, float] = {}
     cash_balance_unavailable_by_row: dict[str, str] = {}
@@ -697,6 +700,14 @@ def build_futu_portfolio_context(
                 source=source,
                 value=amount,
             )
+            if source == _FUTU_FUND_ASSET_FIELDS[0]:
+                cash_display_currency = currency
+                agg = cash_aggregate_by_display_currency.setdefault(currency, {})
+                agg[source] = float(Decimal(str(agg.get(source, 0.0))) + Decimal(str(amount)))
+            else:
+                cash_native_by_currency[currency] = float(
+                    Decimal(str(cash_native_by_currency.get(currency, 0.0))) + Decimal(str(amount))
+                )
 
         for currency, amount in _extract_net_cash_power(row).items():
             cash_power_by_currency[currency] = cash_power_by_currency.get(currency, 0.0) + amount
@@ -889,6 +900,14 @@ def build_futu_portfolio_context(
         "capacity_identity_hash": capacity_identity_hash,
         "filters": {"broker": str(market), "account": account},
         "cash_by_currency": cash_by_currency,
+        "cash_native_by_currency": cash_native_by_currency,
+        "cash_native_effective_by_currency": dict(cash_native_by_currency),
+        "cash_aggregate_by_display_currency": cash_aggregate_by_display_currency,
+        "cash_aggregate_total_by_display_currency": {
+            ccy: float(sum((Decimal(str(v)) for v in parts.values()), Decimal("0")))
+            for ccy, parts in cash_aggregate_by_display_currency.items()
+        },
+        "cash_display_currency": cash_display_currency,
         "cash_balance_reliable": not cash_balance_unavailable_by_row,
         "cash_balance_unavailable_by_row": cash_balance_unavailable_by_row,
         "cash_components_by_currency": cash_components_by_currency,
@@ -990,7 +1009,7 @@ def fetch_futu_portfolio_context(
             nonlocal balance_rows, balance_count, cash_observed_at
             balance_rows = _query_rows_for_account_ids(
                 gateway, "get_account_balance", account_ids, trd_env=trd_env,
-                currency="CNH", refresh_cache=False, **controls,
+                currency="CNH", refresh_cache=True, **controls,
             )
             balance_count = len(balance_rows)
             balance_rows = _filter_rows_for_account_ids(balance_rows, account_ids, trd_env=trd_env)

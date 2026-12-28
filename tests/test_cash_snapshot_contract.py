@@ -510,6 +510,7 @@ def test_public_cash_entries_share_reader_policy(tmp_path, monkeypatch, entry, c
     context = cash_context(NOW - timedelta(seconds=61 if case == "stale" else 0),
                            cash_by_currency={"CNY": 100})
     context["withdrawal_reserve"] = {"status": "unavailable" if case == "withdrawal_unavailable" else "available", "reserved_by_currency": {}}
+    context["assignment_cash_reserve"] = {"status": "available", "reason": "ok", "reserved_by_currency": {}, "blocked_currencies": []}
     if case == "unknown":
         context["cash_balance_reliable"] = False
     expected = verdict(context, ttl=60)

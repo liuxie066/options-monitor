@@ -53,6 +53,7 @@ def _enrich_sell_put_cash(
     portfolio_ctx: dict[str, Any] | None,
     exchange_rate_converter: CurrencyConverter,
     demo_capacity: bool = False,
+    runtime_root: str | Path | None = None,
 ) -> pd.DataFrame:
     if df_labeled.empty:
         return df_labeled
@@ -62,6 +63,7 @@ def _enrich_sell_put_cash(
         portfolio_ctx=portfolio_ctx,
         exchange_rate_converter=exchange_rate_converter,
         demo_capacity=demo_capacity,
+        runtime_root=runtime_root,
     )
 
 
@@ -81,6 +83,7 @@ def run_sell_put_scan_and_summarize(
     required_data_frame: pd.DataFrame | None = None,
     demo_capacity: bool = False,
     resolved_strategy: ResolvedStrategy | None = None,
+    runtime_root: str | Path | None = None,
 ) -> list[dict[str, Any]]:
     sell_put_semantics = strategy_semantics_for_side_config(family=SELL_PUT_FAMILY, side_cfg=sp)
 
@@ -127,6 +130,7 @@ def run_sell_put_scan_and_summarize(
             portfolio_ctx=portfolio_ctx,
             exchange_rate_converter=exchange_rate_converter,
             demo_capacity=demo_capacity,
+            runtime_root=runtime_root,
         )
     if not df_sp_lab.empty:
         df_sp_lab = enrich_and_filter_sell_put_underwriting(

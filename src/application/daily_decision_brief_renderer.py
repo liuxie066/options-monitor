@@ -3469,6 +3469,19 @@ def _fund_views(brief: Mapping[str, Any]) -> list[str]:
                     out.append(f"出金已扣款｜{_currency_money(currency, amount)} 暂保留预扣")
                 else:
                     out.append(f"出金待确认｜{_currency_money(currency, amount)} 已预扣")
+    asgn_reserve = funds.get("assignment_cash_reserve")
+    if isinstance(asgn_reserve, Mapping):
+        if asgn_reserve.get("status") != "available":
+            out.append("指派扣款预留不可用｜暂无法核验可用开仓额")
+        else:
+            for currency, amount in _currency_amounts(asgn_reserve.get("reserved_by_currency")).items():
+                if amount <= 0:
+                    continue
+                out.append(f"指派扣款待核销｜{_currency_money(currency, amount)} 已预留（未核销前保守扣减）")
+            if asgn_reserve.get("fee_unknown_event_ids"):
+                out.append("提示｜部分已指派记录实际费用未知，暂仅按本金预留。")
+            if asgn_reserve.get("temporary_double_suppression_notice"):
+                out.append(str(asgn_reserve["temporary_double_suppression_notice"]))
     transit = funds.get("assignment_pending")
     if isinstance(transit, Mapping) and transit.get("status") != "none":
         if transit.get("status") == "verified_mmf":

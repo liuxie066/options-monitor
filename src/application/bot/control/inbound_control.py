@@ -9,6 +9,7 @@ from domain.domain.symbol_identity import symbol_market
 from src.application.agent_tool_contracts import AgentToolError, build_error_payload
 from src.application.bot.control.capability_catalog import spec_by_intent
 from src.application.bot.control.contracts import BotInboundRequest, BotSafetyClass, ControlCommand
+from src.application.bot.control.assignment_reserve_operations import handle_assignment_reserve_operation
 from src.application.bot.control.attribution_operations import handle_attribution_operation
 from src.application.bot.control.manual_trade_operations import handle_manual_trade_operation
 from src.application.bot.control.monitor_run_operations import handle_monitor_run_operation
@@ -30,6 +31,7 @@ _OPERATION_TOOLS = frozenset(
     {
         "inbound.manual_trade",
         "inbound.attribution",
+        "inbound.assignment_reserve",
         "inbound.symbols",
         "inbound.upgrade",
         "inbound.monitor_run",
@@ -425,6 +427,8 @@ def _handle_operation(
 ) -> dict[str, Any]:
     if tool_name == "inbound.attribution":
         return handle_attribution_operation(command, request, command_id=command_id, store=store)
+    if tool_name == "inbound.assignment_reserve":
+        return handle_assignment_reserve_operation(command, request, command_id=command_id, store=store)
     if tool_name == "inbound.manual_trade":
         return handle_manual_trade_operation(command, request, command_id=command_id, store=store)
     if tool_name == "inbound.symbols":
