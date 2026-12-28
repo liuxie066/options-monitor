@@ -4,32 +4,69 @@
 
 ## 使用与维护
 
-- 开工时按当前任务查阅相关条目；经验提供检查线索，不能覆盖最新需求、业务合同或目标环境事实。
-- 返工后判断是否值得收录：优先把可重复的问题落实为回归测试或自动检查，再补充测试无法表达的原因与检查方式。
-- 每条必须包含触发条件、错误原因、下次检查方式和证据；原因尚未查明时不写成结论。证据使用仓库路径、测试名、commit / PR 或可核对的记录，不复制密钥及私人运行数据。
-- 相同原因合并到已有条目；规则变化时更新适用范围或标明已失效，不保留相互冲突的建议。不记录逐次任务流水账。
+- **开工与方案前查阅**：进入方案设计或实现前，按业务对象、模块与故障现象查阅相关条目，并对照最新需求、现行合同、当前源码与目标环境事实核清适用边界；经验只提供检查线索，不能覆盖最新合同、源码或环境事实。独立评审先基于目标、约束与原件形成判断，再对照相关经验，避免预设结论。
+- **全阶段触发（含设计阶段）**：用户纠正业务假设、反例推翻设计、评审返工或实现缺陷/故障修复，均在当阶段判断是否沉淀可复用经验；纯方案设计在定稿、交接或暂停结束时即完成检查，不等到开发或返修阶段。
+- **分类归档、去重与优先防复发**：条目按「业务认知 / 架构设计 / 工程实现 / 交付运维」归类。负责人核实每条经验的触发条件、错误原因、下次检查方式和可定位证据；原因尚未查明、未获确认的提案或线上未知事实不得写成结论。相同原因合并更新已有条目，规则变化时更新适用范围或标明失效，不保留相互冲突的建议。能用回归测试或自动检查防复发的问题，在实现授权范围内优先落实为回归测试/自动检查，再补充测试无法表达的原因与检查方式。
+- **证据与内容边界**：证据使用提交 SHA、仓库相对路径、符号/测试名或可核对记录，不复制聊天记录、密钥及私人运行数据；不记录逐次任务流水账。
+- **收尾核对与只读边界**：设计结束、返修完成及交付前，负责人核对实际新增/更新的条目编号与路径，或明确说明未写/暂缓原因（如无新增可复用教训、证据不足或无写入授权）。只读场景（纯审计、只读评审、无写授权的讨论或子任务）不直接修改 `LESSONS.md`，仅在回执中回传结构化候选与原件证据，交具备写入授权的负责人或下一次相关任务复核落库。
 
-## L001：采集验收必须覆盖真实适配器和完整窗口
+## 业务认知
 
-- 触发条件：新增定时研究采集、供应商方法或合约分片，尤其是60秒固定窗口。
-- 错误原因：公司行动测试的fake gateway自行提供了`get_rehab`，真实`FutuGateway`却缺方法；分片测试时钟不推进，未暴露CLI启动、目录计量、归档初始化及逐片连接累计耗尽窗口。两个缺陷分别表现为方法调用`AttributeError`与末片`deadline_expired`。
-- 下次检查方式：用真实gateway/client、仅替换SDK传输验证方法和错误映射；用完整分母通过真实planner/collector/limiter，显式计入连接和供应商时延；验证准备阶段无请求/无claim，重放不重复采集，线上再按回执核对应采与实采。对旧实现做定向对照时核对实际失败断言：连接数不符合预期只能证明连接复用有判别力，不能据此宣称复现了deadline故障。
-- 证据：`tests/test_futu_gateway_rehab.py`、`tests/test_research_collection_window.py`，尤其是`test_full_market_roster_finishes_in_sixty_second_slot`的采集结果与连接数分别断言；适配与共享连接修复见PR #992。当前限制与修复边界见`docs/RESEARCH_WATCHLIST_SCOPE.md`的采集窗口与公司行动适配。
-
-## L002：持有不提醒，不能通过改名或临期例外绕过
+### L002：持有不提醒，不能通过改名或临期例外绕过
 
 - 触发条件：修改持仓通知筛选、优先级或展示文案，尤其是临期、低 Delta 和时间／事件提醒。
 - 错误原因：既有合同要求继续观察不逐条展示，但筛选先把 `near_expiry_far_otm_hold` 纳入提醒，绕过了 hold 汇总；后续只修正提醒文案并补写文档，没有回查“不需要改变行动就不提醒”的原始原则。
 - 下次检查方式：先检查最终行动；仅持有／继续观察的持仓只汇总，不因临期、低 Delta 或时间字段逐条提醒。独立有效的平仓／滚仓动作仍展示，无法评估仍计入缺口；原始 Brief 和持仓查询明细保留证据。用普通 hold、临期 hold、有效／无效时间字段及 hold 加有效滚仓覆盖文本和卡片，不以新文档或测试已通过代替业务原则核验。
 - 证据：原原则见 `docs/OPTION_NOTIFICATION_EXPERIENCE_PRD.md` 的通知抑制规则（`5e114a273c`）；偏离见 `44933f738`，只修文案见 `ec8b43462`。回归见 `tests/test_daily_decision_brief_selection.py::test_hold_is_summary_only_even_with_near_expiry_or_event_time`、`test_near_expiry_hold_does_not_hide_valid_roll_advice` 及 `tests/test_daily_decision_brief_service.py::test_near_expiry_hold_preserves_source_evidence_without_notification_detail`。
 
+### L003：同物理账户跨币种共享资金，严禁混淆原币、聚合资产、经济汇总、实际容量、预留未知与缓存时序
+
+- 触发条件：设计或修改 CSP / Wheel Put 资金容量、现金担保占用、出金或指派扣款独立预留、跨市场资金投影、决策简报资金区块或资产指派情景。
+- 错误原因：常见五类误判：① 把原币核算或“CNY 汇总不证明可调拨”误解为同物理账户不能跨币种共享资金，或反把 CNY 展示汇总当作可执行容量、跨账户/跨券商拼池；② 把 Futu 展示币种聚合资产（`fund_assets` + 有符号 `pending_asset`）当成原币明细，在单币种隔离时错误借用正聚合余额，或遗漏负余额/负聚合缺汇率时的 fail-closed 扣减；③ 将预留未知、锁表等 `sqlite3.OperationalError` 或只读未初始化静默降级为 `0.0`；④ 用市场代码替代券商/物理绑定，或让隐式用户 `runtime-root` 记录覆盖显式 `config` 导致读错库；⑤ 未强刷余额即解除出金预扣，或用旧现金快照搭配新持仓快照。
+- 下次检查方式：设计评审与实现验收前逐项核对现行合同与源码：
+  1. **原币与聚合资产归属**：现金（含负数）与期权担保按原币种（`CNY`/`HKD`/`USD`）独立核算；Futu 的 `fund_assets` 与有符号 `pending_asset`（正/零/负均有效，缺失或非法 fail closed）为展示币种聚合资产，只计一次、绝不冒充原币现金明细。
+  2. **经济汇总**：完整 CNY 现金总额与“可用于期权开仓（折CNY）”仅作同批次有效汇率下的阅读汇总，不证明跨账户/跨券商/跨币种可调拨，也不替代实际容量；任一非零必要币种缺价、来源不可靠或存在占用缺口时完整 CNY 汇总必须不可用。
+  3. **实际容量与三桶互斥**：仅在同一物理券商账户内按合约原币种计算，先扣独立提现预扣，再扣三类按张互斥的 Short Put 预留（`open` / `pending_attribution` / `assigned_pending_confirmation`）及 active Wheel Put intent、同轮先占 claim，不叠扣；无异常隔离时，具备 `capacity` 资格的冻结汇率将他币种有效正余额及正聚合余额并入本币可用池以支持多张整手（默认不加 `0.95` 等折扣，可选 haircut 只折非本币正余额、不缩减负缺口），已知负缺口全额折算扣减；仅当某外币/聚合**正**余额缺汇率被跳过时，才按“剩余已知资金池能否覆盖一张合约”决定是否阻断。各候选共享现金池且手数不可相加；长桥仅用分币种 `available_cash`（不叠加 `total_cash`、融资或购买力），历史股票卖出净收入只作 Wheel Put 价格预算、绝不加入物理现金。
+  4. **预留未知与异常隔离**：已知无占用为 `0.0`，严格区别于未知 `None`——`assigned_usable=False` 时必须输出 `assigned_reserved=None`、`total_secured=None`、`conservative_available=None` 且 `scope_status="unavailable"`；状态库 `read_state` 在连接为 `None`、查询无行或捕获 `sqlite3.OperationalError` 且仅为缺表（`no such table`）时按无记录返回 `None`，其余 `sqlite3.OperationalError`（如锁表）必须传播 fail-closed，严格区分无记录（`None`，不得当作零）、读取失败与已知零（`0.0`）；无持久基线的只读路径（`?mode=ro`）不写盘、不按年龄豁免，保守计入 `pending`。部分币种缺失（`scope_status == "partial"` 且 `blocked_currencies` 明确）时，阻断受污染币种与完整 CNY 汇总，未污染币种按严格单币种隔离继续可用——禁止借用任何非本币正余额及任何正聚合余额（即便 `disp_ccy == native`），受污染币种已知赤字立即 fail-closed，未污染第三币种或负聚合已知赤字经汇率扣减（缺汇率则 fail-closed）；缺口币种不明或快照不可信则整账户级 fail-closed。无论是否隔离，非本币/聚合**正**余额缺汇率可跳过（仅无可用已知资金或不足覆盖一张合约时阻断，如 `USD 10,000`、`HKD +7,800` 缺汇率：单张 ≤ `USD 10,000` 可用、超过则阻断），**已知负缺口**缺汇率必须立即 fail-closed（即使本币足够，如 `USD 10,000`、`HKD -7,800` 缺汇率直接阻断）。
+  5. **来源归属与缓存时序**：券商归属按账户配置与物理绑定隔离，绝不用市场代码（`US`/`HK`）替代券商过滤；解析账本与独立预留库时，显式 `config` 优先于隐式用户 `runtime-root` 记录，同时保留 `OM_RUNTIME_ROOT`、`runtime_root_scope` 与调用方实时 `runtime_root` 优先级。出金自动匹配解除与人工 `settle` 释放预扣前均须 `refresh_cache=True` 强刷余额并校验有符号 `pending_asset` 且事务落库成功（强刷仅降低本地旧缓存滞后，不构成银行入账证明）；禁止旧现金快照搭配新持仓快照，查询/扫描/Wheel 写意图前以本地 `mode=ro` 复核预留库与实时账本一致性。
+- 证据：合同见 `docs/candidate_strategy.md`（§5.3）、`docs/OPTION_NOTIFICATION_EXPERIENCE_PRD.md`（§11.1–§11.3）、`docs/EXCHANGE_RATE_FACT_DESIGN.md`、`docs/PORTFOLIO_ASSIGNMENT_SCENARIO_DESIGN.md`、`docs/WHEEL_STRATEGY_PRD.md`（§13.6）、`CONFIGS.md`，以及 `main@37352e633`（PR #1627 合并提交 `6366dee2e` / `de9a3a483`）的 `docs/ASSIGNMENT_CASH_RESERVES.md` 与 `docs/WITHDRAWAL_RESERVES.md`；源码 owner 见 `domain/domain/cash_occupancy.py::classify_cash_secured_availability`、`domain/domain/cash_occupancy.py::project_cash_occupancy`、`domain/domain/risk_capacity.py::split_layered_cash_for_capacity`（`de9a3a483`）、`domain/domain/risk_capacity.py::compute_sell_put_effective_cash`、`domain/domain/risk_capacity.py::allocate_wheel_put_cash_capacity`、`src/application/cash_totals.py::sum_by_currency_to_cny`、`src/application/ledger/wheel_capacity.py::build_shared_cash_capacity_fact` 与 `src/application/assignment_cash_reserve.py::read_state` / `observe_assignment_cash_reserves`（`de9a3a483`）；关键提交见 `163697604`、`de9a3a483`、`6366dee2e`；回归测试见 `tests/test_cross_market_cash_occupancy.py::test_single_currency_isolation_positive_and_negative_across_endpoints`、`test_wheel_put_finalize_partial_marks_blocked_branch_unavailable_and_revalidates`、`test_major4_wheel_put_partial_third_currency_deficit_stale_or_missing_fx_marks_unavailable`，`tests/test_risk_capacity.py::test_sell_put_effective_cash_uses_positive_foreign_cash_without_haircut`、`test_sell_put_effective_cash_marks_stale_fx_while_keeping_native_cash`、`test_sell_put_effective_cash_blocks_when_missing_fx_is_needed`、`test_sell_put_effective_cash_fails_when_foreign_lock_fx_is_missing`、`test_sell_put_effective_cash_blocked_isolation_does_not_increment_usable_components`，以及 `main@37352e633` 的 `tests/test_futu_cash_capacity_and_assignment_reserve.py::test_ce02_signed_pending_asset_and_aggregate_isolation`、`test_ce07_withdrawal_force_refresh_auto_and_manual_settle`、`test_r7_01_read_state_sqlite_operational_error_fails_closed`、`test_r7_04_cash_occupancy_unknown_assigned_reserve_emits_none_not_zero`、`test_r9_01_explicit_config_beats_user_runtime_root_record`。
+
+## 架构设计
+
+### L004：Wheel 分支由合规前序指派创建，分支、推荐、显式意图与成交边界不得混淆
+
+- 触发条件：设计或修改 Wheel 生命周期、候选推荐、显式 intent、交易归属、共享现金/持股占用，或涉及可选能力与资金/股份预留边界的方案。
+- 错误原因：设计容易混淆四类不同对象或从可选能力倒推实际用法：例如误把候选推荐、分支启动或未归属仓位当作持久预留，误以为所有 Wheel 成交必须先创建显式 intent 才能关联，或看到代码提供可选能力（如 Wheel 显式 intent、挂单/券商 `frozen_cash` 概念、可选插件或激活机制）就假定线上必然启用/使用，进而据此新增持久冻结状态或默认阻断流程。
+- 下次检查方式：设计评审与实现验收前逐项对照现行合同与源码核验：
+  1. **分支创建条件**：只有符合条件的权威指派才创建 Wheel 分支——普通 CSP、普通 CC 或身份与成员均已验证的外部 Combo Yield 卖腿（`csp_lc` `funding_put`、具备独立足额非重叠正股证明的 `cc_lp` `short_call`）的权威指派，按事件发生时间唯一命中持久化 `(market, account)` 历史 `wheel_activation_windows` 且来源开仓、交割单位和币种有效、无冲突或活跃 Wheel 股票重叠时，创建 `active` bootstrap 分支（其中外部入口仅缺乘数 provenance 或交割现金事实时保留可见阻塞分支并带人工复核原因，冲突或无效事实则拒绝创建）；既有 Wheel 内部 `active` 分支的指派无论当前窗口是否开启，在来源与证据完整时均为实际转换量创建 `pending_decision` child，须显式 `start` 才进入监控。启用前或关闭窗口 gap 内的历史指派永不回溯补建，重放不补建历史分支，证据缺口或冲突时 fail closed。
+  2. **四类对象严格分层**：
+     - **分支（Wheel branch）**：权威指派建立的持久生命周期身份（`wheel_branch_id`）；`start` 只启动监控，不创建 intent、不预留额度、不下单。
+     - **推荐（candidate / recommendation）**：单次冻结快照内的开仓/轮转建议与展示分配；展示不代表用户已采用，不形成持久 broker 或 ledger 预留/冻结，也不替代成交关联证据。
+     - **显式意图（explicit intent）**：用户显式采用特定封存候选并给出 `expires_at_ms` 后在本地账本写入的可选预留，仅在有效期内占本地预留额度并参与归属竞争，取消或过期即释放，不产生 broker 订单副作用。
+     - **成交（confirmed trade / fill）**：进入 `trade_events -> position_lots` 的权威经济事实；broker 成交不携带内部策略归属，在 v2 归属规则下满足唯一合法 active 分支及完整竞争/容量证据的成交可在无 intent 时自动关联，不满足则进入 `linkage_unresolved` 待人工确认；无论是否已归属，真实未平仓仓位均立即计入物理持股或现金占用。
+  3. **不从可选能力推断实际使用或新增冻结**：存在可选能力（如显式 intent、可选券商/PM 插件或配置开关）不证明用户必然使用或目标环境已启用，目标环境状态须以有效配置、持久回执或运行证据核实；普通 CSP/CC 明确不额外读取或扣除待成交挂单与 `frozen_cash`，Wheel 除显式有效 intent 与真实未平仓仓位外不新增隐式持久冻结。
+- 证据：合同见 `docs/WHEEL_STRATEGY_PRD.md`（§4.3–§4.4、§6、§7.1、§8、§13.3–§13.6、§13.8）、`docs/candidate_strategy.md`（§5.3、§6.3）、`docs/DECISION_HISTORY_PRD.md`（§7–§8）与 `CONFIGS.md`（可选能力与长桥账户）；源码 owner 见 `src/application/ledger/wheel_trade_companions.py::plan_wheel_assignment_companion`、`src/application/ledger/wheel_trade_companions.py::append_wheel_trade_companions`、`domain/domain/wheel/projection.py::project_wheel_branches`、`domain/domain/wheel/intents.py::plan_wheel_put_intent_create`、`domain/domain/wheel/intents.py::_plan_intent_consume` 与 `domain/domain/strategy_membership.py::resolve_trade_attribution`；回归测试见 `tests/test_wheel_assignment_companions.py::test_ordinary_covered_call_assignment_bootstraps_active_put_branch`、`tests/test_wheel_assignment_companions.py::test_external_cc_lp_short_call_assignment_starts_put_branch`、`tests/test_wheel_workflows.py::test_assignment_starts_wheel_and_manual_end_is_cas_idempotent`、`tests/test_wheel_workflows.py::test_assignment_replay_does_not_backfill_wheel_start`、`tests/test_wheel_workflows.py::test_wheel_call_intent_create_and_cancel`、`tests/test_trade_attribution.py::test_attribution_arbitrates_all_strategies_without_priority` 与 `tests/test_trade_attribution.py::test_rule_wheel_exempts_exhausted_competitors_but_preserves_fail_closed_boundaries`。
+
+## 工程实现
+
+### L001：采集验收必须覆盖真实适配器和完整窗口
+
+- 触发条件：新增定时研究采集、供应商方法或合约分片，尤其是60秒固定窗口。
+- 错误原因：公司行动测试的fake gateway自行提供了`get_rehab`，真实`FutuGateway`却缺方法；分片测试时钟不推进，未暴露CLI启动、目录计量、归档初始化及逐片连接累计耗尽窗口。两个缺陷分别表现为方法调用`AttributeError`与末片`deadline_expired`。
+- 下次检查方式：用真实gateway/client、仅替换SDK传输验证方法和错误映射；用完整分母通过真实planner/collector/limiter，显式计入连接和供应商时延；验证准备阶段无请求/无claim，重放不重复采集，线上再按回执核对应采与实采。对旧实现做定向对照时核对实际失败断言：连接数不符合预期只能证明连接复用有判别力，不能据此宣称复现了deadline故障。
+- 证据：`tests/test_futu_gateway_rehab.py`、`tests/test_research_collection_window.py`，尤其是`test_full_market_roster_finishes_in_sixty_second_slot`的采集结果与连接数分别断言；适配与共享连接修复见PR #992。当前限制与修复边界见`docs/RESEARCH_WATCHLIST_SCOPE.md`的采集窗口与公司行动适配。
+
+## 交付运维
+
+暂无已核实条目。
+
 ## 条目模板
 
 ```markdown
-### L-<编号>：<可复用的教训>
+### L<编号>：<可复用的教训>
 
 - 触发条件：<任务类型、入口、环境及适用范围>
-- 错误原因：<实际失败与已查明的原因>
-- 下次检查方式：<何时检查、使用什么命令或测试、如何判断通过>
-- 证据：<复现记录、源码或修复 commit / PR，以及回归测试路径与测试名>
+- 错误原因：<实际失败、设计误判或已查明的根因>
+- 下次检查方式：<设计/实现何时检查、核对哪些合同/源码或命令测试、如何判断通过>
+- 证据：<提交 SHA、仓库相对路径、符号或回归测试名>
 ```
