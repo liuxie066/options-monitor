@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+## 4.6.120 - 2026-12-28
+
+### New Features
+- 富途开仓资金支持原生多币种现金明细与展示币种聚合项（货基及有符号在途净额防双计）、提现预留强刷与只读一致重验，并新增 Short Put 指派扣款独立预留（独立 SQLite 状态机、账本同快照一致核验、周期飞书卡片通知/PATCH 恢复与 Bot `/assignment-reserve` 两阶段核销闭环）（#1627）。
+- 完善 `om.incidents.v1` 自包含契约与配置档案回读一致性（#1623）。
+- 默认安装器迁移至 `uv` 通用源码归档与官方插件 wheel 并退役平台大包 `runtime-bundle`，保留离线 `--asset-dir` 与旧版插件安装兼容预检（#1615）。
+
+### Improvements
+- 加固 HTTP 重定向、超时与 SQLite 锁恢复边界，清理死代码、优化冷启动导入并拆分 `validate_config`、`service_lifecycle` 与 tick 执行等核心热点模块（#1617）。
+
+### Bug Fixes
+- 加固发布脚本 8 插件 wheel 校验、修复周报测试微秒时间戳断言碰撞，并拦截 `trade_execution` 与 `position_snapshot` 中 falsy 非列表 `evidence_refs`（#1618）。
+
 ## 4.6.119 - 2026-12-26
 
 ### Improvements
