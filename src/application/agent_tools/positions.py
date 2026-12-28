@@ -15,8 +15,17 @@ from src.application.agent_tools.operations_impl import (
 from src.application.agent_tools.materialization_impl import option_performance_report_tool
 from src.application.agent_tools.performance_presentation import present_option_performance
 from src.application.performance.query_contracts import (
+    COHORT_V5_CONTRACT_VERSIONS,
+    COHORT_V5_FILTER_FIELDS,
+    COHORT_V5_TIME_FIELDS,
     EVALUATION_FILTERS, EVALUATION_STRATEGIES, EVALUATION_VIEWS, EXACT_WINDOW_FIELDS,
     PERFORMANCE_PERIODS, PerformanceQueryError,
+    is_v5_opening_cohort_payload,
+)
+from domain.domain.performance.opening_cohort import (
+    COHORT_GROUP_BY_DIMENSIONS,
+    COHORT_LEG_TYPES,
+    COHORT_STRATEGIES,
 )
 from src.application.agent_tools.base import AgentTool, build_agent_tool
 from src.application.positions.inspection import build_lot_event_history
@@ -379,6 +388,55 @@ _OPTION_POSITIONS_INSPECT_OUTPUT_CONTRACT = {
 
 
 def _option_performance_output_contract(payload: Mapping[str, Any]) -> dict[str, Any]:
+    if is_v5_opening_cohort_payload(dict(payload)):
+        facts = [
+            "schema_version", "basis", "metric_semantics", "metadata", "scope",
+            "lifecycle", "cohort_cashflow", "cohort_income", "trade_quality",
+            "capital_efficiency", "groups", "rows", "quality",
+        ]
+        fields = [
+            "schema_version", "basis", "metric_semantics", "metadata", "scope",
+            "lifecycle", "cohort_cashflow", "cohort_income", "trade_quality",
+            "capital_efficiency", "groups", "rows", "quality", "coverage",
+            "freshness", "view", "source", "pagination", "next_cursor",
+            "continuation_status", "detail_query", "text", "body_range", "body_complete",
+        ]
+        if not any(name in payload for name in ("view", "limit", "cursor")):
+            fields = [name for name in fields if name not in {"text", "body_range", "body_complete"}]
+        elif payload.get("view") == "summary":
+            fields = [name for name in fields if name not in {"rows", "text", "body_range", "body_complete"}]
+        return {
+            "schema_version": "option_performance.report.v5",
+            "evidence_type": "aggregate",
+            "bounded_projection": "contract_fields",
+            "coverage": "source_declared",
+            "freshness": "source_declared",
+            "pagination": {"mode": "keyset"},
+            "source_label": "OM 本地 canonical trade_events ledger (opening_cohort v5)",
+            "fact_fields": facts,
+            "model_value_fields": fields,
+            "model_preview_fields": [
+                "schema_version", "basis", "metadata", "scope", "lifecycle",
+                "cohort_cashflow", "cohort_income", "trade_quality",
+                "capital_efficiency", "groups", "quality",
+            ],
+            "freshness_fields": [
+                "freshness.status", "freshness.as_of",
+                "metadata.observation_date", "metadata.data_as_of",
+                "metadata.ledger_input_hash",
+            ],
+            "missing_data_fields": [
+                "quality.missing",
+                "quality.diagnostics",
+                "cohort_cashflow.*.by_currency.*.missing",
+                "cohort_cashflow.*.cny_total.missing",
+                "cohort_income.*.by_currency.*.missing",
+                "cohort_income.*.cny_total.missing",
+                "trade_quality.*.missing",
+                "capital_efficiency.by_currency.*.missing",
+                "capital_efficiency.cny_total.missing",
+            ],
+        }
     if payload.get("basis") == "evaluation":
         facts = ["schema_version", "basis", "primary_view", "period", "scope", "quality", "homepage", "detail", "rows"]
         return {"evidence_type": "aggregate", "bounded_projection": "contract_fields",
@@ -1064,6 +1122,10 @@ def _normalize_option_performance_bot_input(payload: Mapping[str, Any]) -> dict[
         if not any(k in normalized for k in EXACT_WINDOW_FIELDS):
             normalized.setdefault("period", "ytd")
         return normalized
+    if is_v5_opening_cohort_payload(normalized):
+        if not any(name in normalized for name in ("view", "limit", "cursor")):
+            normalized["view"] = "summary"
+        return normalized
     if not any(name in normalized for name in ("view", "group_by", "symbol", "limit", "cursor")):
         normalized["view"] = "summary"
     return normalized
@@ -1076,14 +1138,28 @@ _PERFORMANCE_BASIS_INPUT = {
 
 _PERFORMANCE_READ_INPUT = {
     "basis": _PERFORMANCE_BASIS_INPUT,
+    "contract_version": {"type": "string", "enum": list(COHORT_V5_CONTRACT_VERSIONS)},
+    "opening_start": {"type": ["string", "null"], "format": "date"},
+    "opening_end": {"type": ["string", "null"], "format": "date"},
+    "observation_date": {"type": ["string", "null"], "format": "date"},
+    "leg_type": {"type": ["string", "null"], "enum": [*COHORT_LEG_TYPES, None]},
+    "strategy": {"type": ["string", "null"], "enum": [*COHORT_STRATEGIES, None]},
     "eval_view": {"type": "string", "enum": list(EVALUATION_VIEWS)},
     "eval_strategy": {"type": "string", "enum": list(EVALUATION_STRATEGIES)},
     "eval_symbol": {"type": "string", "minLength": 1, "maxLength": 128},
     "window_kind": {"type": "string", "enum": ["statement", "observation"]},
     "start_at_ms": {"type": "integer", "minimum": 1},
     "end_at_ms": {"type": "integer", "minimum": 1},
-    "view": {"type": "string", "enum": ["summary", "breakdowns", "rows"]},
-    "group_by": {"type": "string", "enum": ["opening_years", "opening_months", "accounts", "currencies", "leg_types", "attribution_strategies", "parent_universes", "symbols"]},
+    "view": {"type": "string", "enum": ["summary", "breakdowns", "groups", "rows"]},
+    "group_by": {
+        "type": ["string", "array"],
+        "items": {"type": "string", "enum": list(COHORT_GROUP_BY_DIMENSIONS)},
+        "description": (
+            "Legacy v4 scalar breakdown (opening_years|opening_months|accounts|currencies|"
+            "leg_types|attribution_strategies|parent_universes|symbols) or v5 opening_cohort "
+            "array of grouping dimensions."
+        ),
+    },
     "symbol": {"type": "string", "minLength": 1, "maxLength": 128},
     "limit": {"type": "integer", "minimum": 1, "maximum": 40},
     "cursor": {"type": "string", "minLength": 1, "maxLength": 8192},
@@ -1094,15 +1170,13 @@ OPTION_PERFORMANCE_REPORT_TOOL = build_agent_tool(
     name="option_performance_report",
     catalog_summary="期权表现用 evaluation，默认今年按交易行为，另查策略和担保。原收益、对账、开仓批次保留。",
     description=(
-        "今年期权策略表现 basis=evaluation (YTD). Lead with behavior including unattributed lots. Keep strategy, collateral "
-        "and behavior separate via eval_view. No sums across views or implied CSP/CC. Show subtotal, gaps, both "
-        "occupation returns, allocated return (eval_view=capital) and strategy Sharpe. Never substitute account or contract P&L. "
-        "Exact window needs both ms bounds. "
-        "Default mtd/terminated: 本月已终结期权净收益 by ended shares incl carry-in, opening cash and actual option fees, "
-        "excluding stock. cashflow reconciles only. opening_cohort groups openings, assumes expiry for open returns. "
-        "Daily principal differs from return base. Use stored FX. actual_fee_missing/fee_estimated: unconfirmed, "
-        "never estimate. Pending sync needs independent current evidence. Preserve failed or overdue evidence. "
-        "A hash change cannot prove rebuild, loss or actor. freshness.as_of: statistical cutoff only. Scope gaps by metric/currency."
+        "Explicitly choose basis (never add or substitute across bases): "
+        "terminated (default mtd, 本月已终结期权净收益 incl carry-in, excl stock); "
+        "cashflow (period reconciliation only); "
+        "opening_cohort v5 (pass contract_version='v5' or explicit opening_start/opening_end + optional observation_date/symbol/leg_type/strategy/group_by array; legacy calls keep v4); "
+        "evaluation (YTD overall strategy & assigned-stock PnL, lead with behavior, separate strategy/collateral/capital via eval_view, exact window needs both ms bounds). "
+        "Always disclose basis, accounts, window/observation cutoff, currency amounts, completion_rate & evidence gaps, and stock-PnL boundary. "
+        "Use persisted event-time FX only; never estimate missing fees or infer historical config."
     ),
     requires=("runtime_config", "sqlite_data_config"),
     capabilities=("option_performance", "income_report", "option_positions", "read_only"),
@@ -1156,7 +1230,18 @@ OPTION_PERFORMANCE_REPORT_TOOL = build_agent_tool(
         "period",
         "as_of_date",
         "month",
-        "year", "basis", "view", "group_by", "symbol", "limit", "cursor", *EVALUATION_FILTERS, *EXACT_WINDOW_FIELDS,
+        "year",
+        "basis",
+        "contract_version",
+        *COHORT_V5_TIME_FIELDS,
+        *COHORT_V5_FILTER_FIELDS,
+        "view",
+        "group_by",
+        "symbol",
+        "limit",
+        "cursor",
+        *EVALUATION_FILTERS,
+        *EXACT_WINDOW_FIELDS,
     ),
     bot_input_schema={
         "type": "object",

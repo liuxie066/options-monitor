@@ -275,13 +275,17 @@ def test_option_performance_tool_schema_exposes_only_the_frozen_inputs() -> None
     assert set(tool.input_schema) == {
         "config_key", "config_path", "data_config", "account", "broker", "period",
         "as_of_date", "month", "year",
-        "include_rows", "basis", "basis", "view", "group_by", "symbol", "limit", "cursor",
+        "contract_version", "opening_start", "opening_end", "observation_date",
+        "leg_type", "strategy",
+        "include_rows", "basis", "view", "group_by", "symbol", "limit", "cursor",
         "eval_view", "eval_strategy", "eval_symbol", "window_kind", "start_at_ms", "end_at_ms",
     }
     assert tool.input_schema["period"]["enum"] == ["mtd", "ytd", "month", "year", "day",
         "week", "quarter", "rolling30", "rolling90", "rolling1y", "inception"]
     assert set(tool.bot_input_fields) == {
         "config_key", "account", "broker", "period", "as_of_date", "month", "year",
+        "contract_version", "opening_start", "opening_end", "observation_date",
+        "leg_type", "strategy",
         "basis", "view", "group_by", "symbol", "limit", "cursor",
         "eval_view", "eval_strategy", "eval_symbol", "window_kind", "start_at_ms", "end_at_ms",
     }

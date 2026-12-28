@@ -101,11 +101,21 @@
 
 `basis=cashflow` 或 `/income [账户] [期间] 对账` 查询期间期权净现金流，只用于对账汇总。
 该口径暂不支持标的/明细分页，不用开仓批次明细冒充期间流水。
-`basis=opening_cohort` 或 `/income [账户] [期间] 开仓批次` 保留原开仓批次分析。
+`basis=opening_cohort` 未显式请求 v5 时保留 `option_performance.report.v4` 原开仓批次分析；显式传入 `--contract-version v5`（含 `--period`/`--month`/`--year` 快捷方式）或显式传入 `--opening-start` + `--opening-end`（可选 `--observation-date`）时启用 `option_performance.report.v5` 双时间窗口开仓批次绩效：
+
+```bash
+./om option-performance report --basis opening_cohort --opening-start 2026-12-01 --opening-end 2026-12-31 --observation-date 2027-03-31 --json
+./om option-performance report --basis opening_cohort --contract-version v5 --period month --month 2026-12 --observation-date 2027-03-31 --group-by symbol --group-by strategy --json
+./om option-performance report --basis opening_cohort --contract-version v5 --period year --year 2026 --observation-date 2027-03-31 --json
+```
+
+- v5 `opening_cohort` 废弃易混淆的 `option_net_cashflow` 命名，统一输出 `metadata`（含 `accounts`、`ledger_input_hash`、`data_as_of`、`coverage_cutoff_status`）、`lifecycle`、`cohort_cashflow`（`opening_*` / `subsequent_*` / `cumulative_net_cashflow`）、`cohort_income`（`realized_net_income`、`remaining_net_cashflow`、`final_net_income`）、买卖分侧 `trade_quality`、`capital_efficiency`（含单利年化与普通收益率实际分母）及预留的 10 个策略研究字段；完整查询默认返回带筛选（`--symbol`/`--leg-type`/`--strategy`）、多维数组 `--group-by` 与 `--include-rows` 的完整报告，仅显式传 `--view summary|groups|rows` / `--limit` / `--cursor` 时进入分页（`view=rows` 不与 `group_by` 混用）。
+- v5 仅纳入截至 `observation_date`（`Asia/Shanghai` 当日末）之前的经济事件与有效非零外币报价（允许晚录历史报价、拒绝截止后报价；已核验身份的零金额 `zero_identity` 保留 `observed` 零值，不得用于折算非零外币本金）。
+- Agent 必须按问题显式选择 `terminated` / `cashflow` / `opening_cohort` / `evaluation` 四种口径之一，不得相加或相互替代；输出必披露口径与账户清单、区间与观察截止日、金额及币种状态、完成率与证据缺口、以及是否含接股后股票损益；比较不同批次时必须披露样本量、观察时长和完成率，成熟度差异明显时不直接下优劣结论。
 CLI 对应 `./om option-performance report --basis cashflow|opening_cohort`。
-`schema_version=option_performance.report.v4`、`basis` 和 `metric_semantics` 声明口径；
+`schema_version`（v4 为 `option_performance.report.v4`，v5 开仓批次为 `option_performance.report.v5`）、`basis` 和 `metric_semantics` 声明口径；
 每份响应只返回所选净收益/现金指标，分页延续相同口径，symbol 页不附全账户总额。
-显式 HTTP 服务须返回匹配口径的 v4；旧服务或口径不匹配报错，不回退本地或替代金额。
+显式 HTTP 服务须返回与请求版本及口径匹配的响应；旧服务或版本/口径不匹配报错，不回退本地或替代金额。
 实际日均未了结占用本金含跨期持仓，仅按已发生时间加权，不作为收益率分母。
 现金保留原币，各现金指标的 CNY 总额只消费已落库 `cash_conversion.v1` 证据；不查当前汇率。
 成交附带费用随成交时间入期，迟到更正重述原期间；有独立事实时间的新扣费/退款才按独立时间入期。

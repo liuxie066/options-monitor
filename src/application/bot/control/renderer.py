@@ -826,9 +826,61 @@ def _render_evaluation(data: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def _render_v5_money_aggregate(value: Any) -> str:
+    block = _dict(value)
+    if not block:
+        return "暂不可用"
+    by_currency = _dict(block.get("by_currency"))
+    parts: list[str] = []
+    for ccy, raw in sorted(by_currency.items()):
+        cell = _dict(raw)
+        amount = _float_or_none(cell.get("amount"))
+        if amount is not None and cell.get("status") != "incomplete":
+            parts.append(f"{str(ccy).upper()} {amount:,.2f}")
+        else:
+            parts.append(f"{str(ccy).upper()} -（证据不完整）")
+    cny = _dict(block.get("cny_total"))
+    if cny:
+        cny_amt = _float_or_none(cny.get("amount"))
+        if cny_amt is not None and cny.get("status") != "incomplete":
+            parts.append(f"折合 CNY ¥{cny_amt:,.2f}")
+        elif cny.get("status") == "incomplete":
+            parts.append("折合 CNY -（证据不完整）")
+    return "；".join(parts) if parts else "-"
+
+
+def _render_v5_opening_cohort(data: dict[str, Any]) -> str:
+    meta = _dict(data.get("metadata"))
+    lifecycle = _dict(data.get("lifecycle"))
+    cashflow = _dict(data.get("cohort_cashflow"))
+    income = _dict(data.get("cohort_income"))
+    quality = _dict(data.get("quality"))
+    accounts = [str(item).strip() for item in _list(meta.get("accounts")) if str(item).strip()]
+    scope_label = "、".join(accounts) if accounts else "全部账户"
+    opening_range = f"{meta.get('opening_start') or '-'} 至 {meta.get('opening_end') or '-'}"
+    obs_date = str(meta.get("observation_date") or "-")
+    completion = _float_or_none(lifecycle.get("completion_rate"))
+    completion_text = f"{completion * 100:.1f}%" if completion is not None else "-"
+    lines = [
+        f"开仓批次绩效（{scope_label}，开仓区间 {opening_range}，观察截止 {obs_date}）：",
+        f"- 批次完成率：{completion_text}（{lifecycle.get('lifecycle_status') or '-'}，已终结 {lifecycle.get('terminated_contracts', 0)}/{lifecycle.get('opened_contracts', 0)} 张）",
+        f"- 累计净现金流：{_render_v5_money_aggregate(cashflow.get('cumulative_net_cashflow'))}",
+        f"- 已实现净收益：{_render_v5_money_aggregate(income.get('realized_net_income'))}",
+        f"- 未终结净现金流：{_render_v5_money_aggregate(income.get('remaining_net_cashflow'))}",
+        f"- 最终净收益：{_render_v5_money_aggregate(income.get('final_net_income')) if income.get('final_net_income') is not None else '暂不可用'}",
+    ]
+    missing = [str(item) for item in _list(quality.get("missing")) if str(item)]
+    if missing:
+        lines.append("证据缺口：" + "；".join(missing[:6]))
+    lines.append("口径：开仓批次绩效仅统计期权部分，不含接股本金、股票卖出款、股息及接股后股票损益。")
+    return "\n".join(lines)
+
+
 def _render_option_performance(data: dict[str, Any]) -> str:
     if data.get("basis") == "evaluation":
         return _render_evaluation(data)
+    if data.get("schema_version") == "option_performance.report.v5" and data.get("basis") == "opening_cohort":
+        return _render_v5_opening_cohort(data)
     period = _dict(data.get("period"))
     scope = _dict(data.get("scope"))
     quality = _dict(data.get("quality"))

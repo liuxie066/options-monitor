@@ -77,7 +77,7 @@ printf '%s\n' "$ssh_rc" > response.exit
 | `close-advice` | `read` `configure` | 读取封存平仓建议，或配置开关 |
 | `position-advice` | `read` `evaluate` `roll-down` `roll-up` | 读取最近建议、主动评估、CSP 下移与 CC 上滚查询 |
 | `option-positions` | `list` `events` `history` `inspect` `assigned-stock` `attribution` `attribution-batch` | 读取期权账本持仓、事件分页、指派正股与策略归属，或预演并确认联锁冲突批量归属（默认零写盘预演，提交须 `--apply --confirm/--yes` 与乐观锁哈希） |
-| `option-performance` | `report` | 查询期权已终结收益、期间现金流对账或开仓批次报告 |
+| `option-performance` | `report` | 查询期权已终结收益（`terminated`）、期间净现金流（`cashflow`）、开仓批次绩效（`opening_cohort`，显式 v5 双时间窗口）或综合绩效（`evaluation`） |
 | `wheel` | `end` `branch` `intent` `linkage` `activation` | 管理 Wheel 生命周期与分支激活状态 |
 | `accounts` | `list` `add` `edit` `remove` | 查看或维护账户映射（写操作须预演与确认） |
 | `config` | `validate` `build` `build-bot` `init` `explain` `get` `symbol set` `holdings set` `migrate-switches` | 校验、构建、解释与受控更新配置 |
@@ -91,6 +91,21 @@ printf '%s\n' "$ssh_rc" > response.exit
 1. 先按 `./om <resource> [action] --schema` 的 `output_format.envelope_kind` 区分返回形态：`om_envelope`（如 `symbols show`、`candidates`、`receipts`）返回 `{ok, data, warnings, error, meta}`；`native_json`（如 `symbols add|edit|rm|list`、`config validate`、`sell-put-cash`）成功时直接输出顶层 JSON 对象，不要一律假设存在 `data.*` 包装。同时核验退出码、stdout 单一 JSON 的 `ok` / `status`、`coverage`、`freshness`、`warnings` 与 `error.code`；退出码 `0` 或 `ok=true` 不代表证据完整。
 2. 遇到 `partial` 只陈述有证据支撑的部分并说明缺口；遇到 `unavailable`、`stale` 或 `error` 不得补零、不凭记忆或旧回答补全数据。
 3. 历史排障只引用封存运行证据，不用当前配置或当前持仓倒推历史轮次。
+
+## 期权绩效口径选择与披露
+
+调用 `./om option-performance report` 时必须显式选择 `--basis`，四种口径不得相加、不得相互替代：
+
+| 用户问题 | 默认调用口径 |
+| --- | --- |
+| 这个月收益多少 / 今年期权赚了多少 | `--basis terminated`（已终结收益） |
+| 这个月现金流多少 | `--basis cashflow`（期间净现金流） |
+| 这个月新开的仓收了多少权利金 / 某月开的仓现在表现如何 / 修改筛选条件后效果如何 | `--basis opening_cohort --contract-version v5`（或显式 `--opening-start` / `--opening-end` / `--observation-date`） |
+| Wheel 整体赚了多少 / 加上接股亏损还赚钱吗 | `--basis evaluation`（综合绩效） |
+
+- **v5 双时间窗口**：`opening_cohort` v5 用 `opening_start..opening_end`（或 `--contract-version v5` 配合 `--month`/`--year`/`--period` 快捷方式）决定开仓批次，用 `observation_date` 决定观察截止日（`Asia/Shanghai`，默认最新可用账本日期）；旧请求不传 `contract_version=v5` 且不传 `opening_start`/`opening_end` 时保持 `option_performance.report.v4`。
+- **必披露项**：每次输出绩效结论至少标明：统计口径与实际纳入账户清单、筛选区间与观察截止日期、收益/现金金额及原币/人民币状态、批次完成率与证据缺口、以及是否包含接股后的股票损益（`terminated`/`cashflow`/`opening_cohort` 均不含正股与股息，仅 `evaluation` 纳入）。
+- **分批次比较纪律**：比较不同策略或不同开仓批次时，必须同时披露样本量（开仓批次数/合约张数）、观察时长与完成率；成熟程度明显不同的批次不得直接下优劣结论。
 
 ## 典型排障：解释某轮 Wheel CC 为什么没有候选
 

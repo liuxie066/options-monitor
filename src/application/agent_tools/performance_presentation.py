@@ -3,9 +3,10 @@ from __future__ import annotations
 
 import json
 from decimal import Decimal
-from typing import Any, Callable
+from typing import Any, Callable, Mapping
 
 from src.application.agent_tool_contracts import AgentToolError
+from src.application.performance.query_contracts import is_v5_opening_cohort_payload
 from src.application.read_content import page_text
 from src.application.query_cursor import CursorError, decode_cursor, digest, encode_cursor
 
@@ -249,11 +250,380 @@ def _page(data: dict[str, Any], state: dict[str, Any] | None, binding: str, *, b
         max_chars = max(1, max_chars // 2)
 
 
+def _compact_v5_money_cell(cell: Mapping[str, Any]) -> dict[str, Any]:
+    out = {k: v for k, v in cell.items() if not (k == "missing" and not v)}
+    return out
+
+
+def _compact_v5_money_block(block: Mapping[str, Any] | None) -> dict[str, Any] | None:
+    if block is None:
+        return None
+    return {
+        "by_currency": {
+            ccy: _compact_v5_money_cell(cell)
+            for ccy, cell in (block.get("by_currency") or {}).items()
+            if isinstance(cell, Mapping)
+        },
+        "cny_total": _compact_v5_money_cell(block["cny_total"])
+        if isinstance(block.get("cny_total"), Mapping)
+        else block.get("cny_total"),
+    }
+
+
+def _compact_v5_quality_side(side: Mapping[str, Any], *, headline_only: bool = False) -> dict[str, Any]:
+    missing = side.get("missing") or []
+    lc_missing = side.get("lifecycle_missing") or []
+    if (
+        side.get("status") == "not_applicable"
+        and not missing
+        and not lc_missing
+        and side.get("eligible_contracts", 0) == 0
+        and side.get("excluded_incomplete_contracts", 0) == 0
+        and side.get("excluded_exercised_contracts", 0) == 0
+    ):
+        return {"status": "not_applicable", "eligible_contracts": 0}
+    if headline_only:
+        always_keep = {
+            "status",
+            "winning_contracts",
+            "losing_contracts",
+            "breakeven_contracts",
+            "eligible_contracts",
+        }
+        rate_fields = {
+            "win_rate",
+            "put_assignment_rate",
+            "call_assignment_rate",
+            "expiry_rate",
+            "early_close_rate",
+        }
+        out: dict[str, Any] = {
+            k: side[k]
+            for k in (
+                "winning_contracts",
+                "losing_contracts",
+                "breakeven_contracts",
+                "eligible_contracts",
+                "excluded_incomplete_contracts",
+                "excluded_exercised_contracts",
+                "win_rate",
+                "put_assignment_rate",
+                "call_assignment_rate",
+                "expiry_rate",
+                "early_close_rate",
+                "status",
+            )
+            if k in side
+            and (
+                k in always_keep
+                or (k in rate_fields and side[k] is not None)
+                or (k not in always_keep and k not in rate_fields and side[k] not in (None, 0))
+            )
+        }
+        if missing:
+            out["missing"] = missing
+        if lc_missing:
+            out["lifecycle_missing"] = lc_missing
+        return out
+
+    def _compact_pnl_bucket(bucket: Mapping[str, Any]) -> dict[str, Any]:
+        return {
+            k: v
+            for k, v in bucket.items()
+            if (k == "status" or (k == "missing" and bool(v)) or (k != "missing" and v is not None))
+        }
+
+    out = {}
+    for k, v in side.items():
+        if k == "disclaimer":
+            continue
+        if k in {"missing", "lifecycle_missing"}:
+            if v:
+                out[k] = v
+            continue
+        if k == "by_currency" and isinstance(v, Mapping):
+            out[k] = {ccy: _compact_pnl_bucket(b) for ccy, b in v.items() if isinstance(b, Mapping)}
+            continue
+        if k == "cny_total" and isinstance(v, Mapping):
+            out[k] = _compact_pnl_bucket(v)
+            continue
+        if v is None and k not in {"win_rate"}:
+            continue
+        out[k] = v
+    return out
+
+
+def _compact_v5_capital_bucket(bucket: Mapping[str, Any], *, headline_only: bool = False) -> dict[str, Any]:
+    if headline_only:
+        keep = (
+            "currency",
+            "capital_days",
+            "average_occupied_capital",
+            "realized_return",
+            "realized_annualized_return",
+            "final_return",
+            "final_annualized_return",
+            "status",
+        )
+        out = {
+            k: bucket[k]
+            for k in keep
+            if k in bucket and (k in {"currency", "status"} or bucket[k] is not None)
+        }
+        if bucket.get("missing"):
+            out["missing"] = bucket["missing"]
+        return out
+    return {
+        k: v
+        for k, v in bucket.items()
+        if (k in {"currency", "status", "realized_status", "final_status"} or (k == "missing" and bool(v)) or (k != "missing" and v is not None))
+    }
+
+
+def _compact_v5_quality_header(quality: Mapping[str, Any]) -> dict[str, Any]:
+    out: dict[str, Any] = {
+        "status": quality.get("status"),
+        "missing": quality.get("missing") or [],
+        "ledger_input_hash": quality.get("ledger_input_hash"),
+    }
+    diagnostics = quality.get("diagnostics") or []
+    if diagnostics:
+        out["diagnostic_count"] = len(diagnostics)
+        out["diagnostics"] = diagnostics[:3]
+    return out
+
+
+def _v5_summary(data: dict[str, Any]) -> dict[str, Any]:
+    """Fit v5 view=summary into the 6000-byte presentation budget via progressive layering.
+
+    Preserves all Section 8 mandatory disclosures (basis, accounts, opening range,
+    observation_date, data_as_of, lifecycle/completion_rate, currency amounts & CNY
+    totals, evidence gaps, and stock-PnL boundary). Unpaged full reports bypass this
+    function and remain untouched.
+    """
+    if _size(data) <= 6000:
+        return data
+
+    has_groups = bool((data.get("scope") or {}).get("filters", {}).get("group_by")) or "groups" in data
+    detail_query = {"view": "groups" if has_groups else "rows", "limit": 20}
+
+    # Tier 1: strip inline groups/rows when present.
+    base = {k: v for k, v in data.items() if k not in {"groups", "rows"}}
+    if "groups" in data or "rows" in data:
+        tier1 = {**base, "detail_query": detail_query}
+        if _size(tier1) <= 6000:
+            return tier1
+
+    # Tier 2: compact display projection retaining all 7 cashflow blocks, all 3 income
+    # blocks, full lifecycle, metadata disclosures, active trade_quality & capital_efficiency.
+    tier2 = {
+        "schema_version": base["schema_version"],
+        "basis": base["basis"],
+        "metric_semantics": base["metric_semantics"],
+        "view": base.get("view", "summary"),
+        "summary_tier": "standard",
+        "metadata": base["metadata"],
+        "scope": base["scope"],
+        "lifecycle": base["lifecycle"],
+        "cohort_cashflow": {
+            k: _compact_v5_money_block(v)
+            for k, v in (base.get("cohort_cashflow") or {}).items()
+            if isinstance(v, Mapping)
+        },
+        "cohort_income": {
+            "realized_net_income": _compact_v5_money_block((base.get("cohort_income") or {}).get("realized_net_income")),
+            "remaining_net_cashflow": _compact_v5_money_block((base.get("cohort_income") or {}).get("remaining_net_cashflow")),
+            "final_net_income": _compact_v5_money_block((base.get("cohort_income") or {}).get("final_net_income")),
+        },
+        "trade_quality": {
+            side: _compact_v5_quality_side(val, headline_only=False)
+            for side, val in (base.get("trade_quality") or {}).items()
+            if isinstance(val, Mapping)
+        },
+        "capital_efficiency": {
+            "by_currency": {
+                ccy: _compact_v5_capital_bucket(b, headline_only=False)
+                for ccy, b in ((base.get("capital_efficiency") or {}).get("by_currency") or {}).items()
+                if isinstance(b, Mapping)
+            },
+            "cny_total": _compact_v5_capital_bucket(
+                (base.get("capital_efficiency") or {}).get("cny_total") or {},
+                headline_only=False,
+            ),
+        },
+        "quality": _compact_v5_quality_header(base.get("quality") or {}),
+        "coverage": base["coverage"],
+        "freshness": base["freshness"],
+        "detail_query": detail_query,
+    }
+    if _size(tier2) <= 6000:
+        return tier2
+
+    # Tier 3: compact headline summary for multi-currency cohorts while preserving all
+    # Section 8 disclosures and Bot renderer compatibility.
+    cashflow_raw = base.get("cohort_cashflow") or {}
+    tier3 = {
+        **tier2,
+        "summary_tier": "compact",
+        "cohort_cashflow": {
+            k: _compact_v5_money_block(cashflow_raw[k])
+            for k in ("opening_net_cashflow", "subsequent_net_cashflow", "cumulative_net_cashflow")
+            if isinstance(cashflow_raw.get(k), Mapping)
+        },
+        "trade_quality": {
+            side: _compact_v5_quality_side(val, headline_only=True)
+            for side, val in (base.get("trade_quality") or {}).items()
+            if isinstance(val, Mapping)
+        },
+        "capital_efficiency": {
+            "by_currency": {
+                ccy: _compact_v5_capital_bucket(b, headline_only=True)
+                for ccy, b in ((base.get("capital_efficiency") or {}).get("by_currency") or {}).items()
+                if isinstance(b, Mapping)
+            },
+            "cny_total": _compact_v5_capital_bucket(
+                (base.get("capital_efficiency") or {}).get("cny_total") or {},
+                headline_only=True,
+            ),
+        },
+    }
+    if _size(tier3) <= 6000:
+        return tier3
+
+    raise AgentToolError("READ_ERROR", "scope_too_broad")
+
+
+def _v5_page(
+    data: dict[str, Any],
+    state: dict[str, Any] | None,
+    binding: str,
+    *,
+    byte_limit: int = 5000,
+) -> dict[str, Any]:
+    items_key = "rows" if data["view"] == "rows" else "groups"
+    items = data[items_key]
+    index = state["index"] if state else 0
+    if type(index) is not int or not 0 <= index <= len(items) or (state and items and index == len(items)):
+        raise AgentToolError("INPUT_ERROR", "cursor_invalidated")
+    body_cursor = state.get("body_cursor") if state else None
+    if body_cursor is not None and (not isinstance(body_cursor, str) or not body_cursor or index >= len(items)):
+        raise AgentToolError("INPUT_ERROR", "cursor_invalidated")
+
+    def result_for(end: int, fragment: dict[str, Any] | None = None) -> dict[str, Any]:
+        selected = [] if fragment else items[index:end]
+        result = {
+            **data,
+            items_key: selected,
+            "pagination": {
+                k: v for k, v in data["pagination"].items() if k not in {"page_cursor", "next_cursor"}
+            },
+            "coverage": {
+                **data["coverage"],
+                "status": "complete",
+                "complete_for": "point" if fragment else "requested_page",
+                "included_count": len(selected),
+                "omitted_count": data["pagination"]["matched_count"] - len(selected),
+            },
+        }
+        result.pop("continuation_status", None)
+        if fragment:
+            result.update({name: fragment[name] for name in ("text", "body_range", "body_complete")})
+        within_page = end < len(items)
+        has_more = within_page or data["pagination"]["has_more"]
+        result["pagination"].update(returned_count=len(selected), has_more=has_more)
+        result["coverage"]["has_more"] = has_more
+        result["next_cursor"] = None
+        if has_more:
+            replay = data["pagination"]["page_cursor"] if within_page else data["next_cursor"]
+            try:
+                if not replay or (fragment and fragment.get("continuation_status")):
+                    raise CursorError("continuation_unavailable")
+                result["next_cursor"] = encode_cursor({
+                    "kind": _KIND,
+                    "binding": binding,
+                    "page_cursor": replay,
+                    "index": end if within_page else 0,
+                    "body_cursor": (
+                        fragment.get("next_cursor") if fragment and not fragment["body_complete"] else None
+                    ),
+                })
+            except CursorError as exc:
+                if exc.code != "continuation_unavailable":
+                    raise AgentToolError("READ_ERROR", exc.code) from exc
+                result["continuation_status"] = exc.code
+                result["coverage"].update(status="partial", complete=False)
+                if fragment:
+                    result["body_complete"] = False
+        result["pagination"]["next_cursor"] = result["next_cursor"]
+        return result
+
+    if body_cursor is None:
+        for end in range(min(len(items), index + 40), index, -1):
+            result = result_for(end)
+            if _size(result) <= byte_limit:
+                return result
+        if index == len(items):
+            result = result_for(index)
+            if _size(result) <= byte_limit:
+                return result
+            raise AgentToolError("READ_ERROR", "scope_too_broad")
+    raw = json.dumps(items[index], ensure_ascii=False, sort_keys=True).encode("utf-8")
+    max_chars = 4000
+    while True:
+        try:
+            fragment = page_text(
+                raw,
+                relative_name=data["view"] + "/" + str(data["pagination"]["offset"] + index),
+                resource="option_performance_report",
+                scope={**data["scope"], "source_hash": data["source"]["content_hash"]},
+                cursor=body_cursor,
+                max_chars=max_chars,
+            )
+        except CursorError as exc:
+            raise AgentToolError("READ_ERROR", exc.code) from exc
+        end = index + 1 if fragment["body_complete"] else index
+        result = result_for(end, fragment)
+        if _size(result) <= byte_limit:
+            return result
+        if max_chars == 1:
+            raise AgentToolError("READ_ERROR", "scope_too_broad")
+        max_chars = max(1, max_chars // 2)
+
+
+def _present_v5_opening_cohort(
+    payload: dict[str, Any],
+    query: Callable[..., tuple[dict[str, Any], list[str], dict[str, Any]]],
+) -> tuple[dict[str, Any], list[str], dict[str, Any]]:
+    if not any(name in payload for name in ("view", "limit", "cursor")):
+        return query(payload)
+    request = {name: value for name, value in payload.items() if name != "cursor"}
+    binding = digest({"kind": _KIND, "v": "v5", "query": request})
+    try:
+        state = decode_cursor(payload.get("cursor"), binding)
+    except CursorError as exc:
+        raise AgentToolError("INPUT_ERROR", exc.code) from exc
+    if state:
+        if (
+            state.get("kind") != _KIND
+            or not isinstance(state.get("page_cursor"), str)
+            or not state["page_cursor"]
+            or type(state.get("index")) is not int
+        ):
+            raise AgentToolError("INPUT_ERROR", "cursor_invalidated")
+        request["cursor"] = state["page_cursor"]
+    data, warnings, meta = query(request)
+    if data.get("view") == "summary":
+        return _v5_summary(data), warnings, meta
+    return _v5_page(data, state, binding), warnings, meta
+
+
 def present_option_performance(
     payload: dict[str, Any], *, query: Callable[..., tuple[dict[str, Any], list[str], dict[str, Any]]]
 ) -> tuple[dict[str, Any], list[str], dict[str, Any]]:
     if payload.get("basis") == "evaluation":
         return _present_evaluation(payload, query)
+    if is_v5_opening_cohort_payload(payload):
+        return _present_v5_opening_cohort(payload, query)
     if not any(name in payload for name in ("view", "group_by", "symbol", "limit", "cursor")):
         return query(payload)
     request = {name: value for name, value in payload.items() if name != "cursor"}

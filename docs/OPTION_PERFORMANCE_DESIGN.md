@@ -76,9 +76,27 @@ The refactor is complete only when all of the following are true:
 The option-only report uses canonical projection, natural-period windows and fail-closed evidence.
 Current public contracts include:
 
-- Report bodies declare `option_performance.report.v4`, `basis` and `metric_semantics`. Default
-  `basis=terminated` uses terminal-time income; `basis=cashflow` is reconciliation;
-  `basis=opening_cohort` preserves opening-batch calculations. Only the selected income/cash metric is published.
+- Report bodies declare `option_performance.report.v4` for `basis=terminated`, `basis=cashflow`,
+  and legacy `basis=opening_cohort`, and declare `option_performance.report.v5` when the caller
+  explicitly opts into v5 `basis=opening_cohort` via `contract_version="v5"` (including
+  `period`/`month`/`year` opening shortcuts) or explicit `opening_start` + `opening_end`
+  (optional `observation_date`, `Asia/Shanghai`). Identical legacy requests keep v4 semantics.
+- The v5 `opening_cohort` contract uses a two-phase pre-projection cutoff
+  (`src/application/ledger/api.py::project_trade_event_log_as_of`) that resolves voids and
+  bidirectional `adjust.opened_at` first so post-`observation_date` economic events cannot affect
+  historical projections, fatal diagnostics, or combo attribution, then reduces cohort facts in
+  `domain/domain/performance/opening_cohort.py::reduce_opening_cohort_performance`.
+- v5 retires `option_net_cashflow` in favor of `cohort_cashflow` (`opening_*`, `subsequent_*`,
+  `cumulative_net_cashflow`) and `cohort_income` (`realized_net_income`, `remaining_net_cashflow`,
+  `final_net_income`), publishes separate `sell`/`buy` `trade_quality`, exact simple-annualized
+  and average-capital denominators in `capital_efficiency`, multi-dimensional `group_by`, and
+  ten nullable strategy-research fields. Non-zero foreign FX quotes in v5 must satisfy
+  `rate_timestamp < observation_end_exclusive_ms`, while identity-verified `zero_identity`
+  conversions remain `observed` `0.000000` for zero-amount cash facts and are never used for
+  non-zero foreign capital.
+- Default `basis=terminated` uses terminal-time income; `basis=cashflow` is reconciliation;
+  `basis=opening_cohort` preserves v4 opening-batch calculations unless v5 is explicitly requested.
+  Only the selected income/cash metric is published.
 - The pure offline entry and live service share the domain reducer. Explicit supplemental/replacement
   fee inputs affect only period cash; original cohort metrics still use ledger-attached fees.
   Frozen archive provenance is content/time validated, not independently authenticated;

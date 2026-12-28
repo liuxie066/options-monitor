@@ -18,7 +18,7 @@ Bot 可用 `/income ACCOUNT 评价` 和 `/income ACCOUNT 评价 担保`。原 `/
 | `evaluation` | 年初至实际截止时，已执行的期权交易及关联交收在本期产生多少损益？ |
 | `terminated` | 期内终结的份额从开仓至终结赚亏多少？ |
 | `cashflow` | 本期实际发生了哪些期权净收付？ |
-| `opening_cohort` | 本期开仓批次截至所选时点的期权净现金流是多少？ |
+| `opening_cohort` | 期间开的仓在截至观察日的后续表现如何？（未显式请求 v5 保留 `v4` 语义；显式 `contract_version=v5` 或 `opening_start`/`opening_end` 启用 `v5` 双时间窗口批次绩效；四种口径不得相加或相互替代） |
 
 默认评价选择不晚于请求截止、覆盖所选范围的最近可靠共同持仓时点。核对 `period.valuation_end_at_ms`、`period.balance_boundary` 和 `period.snapshot_status`。事件后包含同毫秒成交，事件前排除同毫秒成交。指定日期、年月和精确端点保留原语义。无共同点时仍展示区间内可核部分。续页沿用首次请求的边界和证据摘要，证据变化后应重新查询。
 

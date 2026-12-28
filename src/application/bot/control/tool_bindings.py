@@ -162,6 +162,8 @@ _TOOL_OVERRIDES: dict[str, dict[str, Any]] = {
         "commands": ("/income",),
         "display_name": "期权收益",
         "arguments": ("account", "broker", "period", "as_of_date", "month", "year", "basis",
+                      "contract_version", "opening_start", "opening_end", "observation_date",
+                      "symbol", "leg_type", "strategy", "group_by",
                       "eval_view", "eval_strategy", "eval_symbol", "window_kind", "start_at_ms", "end_at_ms"),
         "direct_executable": True,
         "examples": (
