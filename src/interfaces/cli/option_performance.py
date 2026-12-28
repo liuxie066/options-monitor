@@ -26,8 +26,16 @@ from src.application.ledger.api import (
     open_performance_query_ledger_from_data_config,
 )
 from src.application.performance.service import build_option_period_performance
-from src.application.performance.query_contracts import EVALUATION_FILTERS, EVALUATION_VIEWS, EVALUATION_STRATEGIES, PERFORMANCE_PERIODS
-from src.application.performance.query_contracts import PerformanceQueryError
+from src.application.performance.query_contracts import (
+    COHORT_V5_CONTRACT_VERSIONS,
+    EVALUATION_FILTERS,
+    EVALUATION_VIEWS,
+    EVALUATION_STRATEGIES,
+    PERFORMANCE_PERIODS,
+    PerformanceQueryError,
+    is_v5_opening_cohort_payload,
+)
+from domain.domain.performance.opening_cohort import COHORT_LEG_TYPES, COHORT_STRATEGIES
 from src.application.runtime_config_freshness import infer_runtime_config_market
 from src.interfaces.cli.ledger_write_safety import (
     add_write_flags,
@@ -89,6 +97,13 @@ def add_option_performance_commands(subparsers: argparse._SubParsersAction) -> N
     report.add_argument("--include-rows", action="store_true")
     report.add_argument("--basis", choices=["terminated", "cashflow", "opening_cohort", "evaluation"], default="terminated",
                         help="Defaults to terminated option income. Evaluation shows YTD opening behavior.")
+    report.add_argument("--contract-version", choices=list(COHORT_V5_CONTRACT_VERSIONS), default=None,
+                        help="Explicit contract version for opening_cohort (v4 legacy or v5 dual-window).")
+    report.add_argument("--opening-start", default=None, help="v5 opening_cohort inclusive opening start YYYY-MM-DD")
+    report.add_argument("--opening-end", default=None, help="v5 opening_cohort inclusive opening end YYYY-MM-DD")
+    report.add_argument("--observation-date", default=None, help="v5 opening_cohort inclusive observation cutoff YYYY-MM-DD")
+    report.add_argument("--leg-type", choices=list(COHORT_LEG_TYPES), default=None, help="v5 opening_cohort leg filter")
+    report.add_argument("--strategy", choices=list(COHORT_STRATEGIES), default=None, help="v5 opening_cohort strategy filter")
     report.add_argument("--eval-view", choices=EVALUATION_VIEWS,
                         help="Opening behavior, strategy, collateral and capital (allocation and daily returns)")
     report.add_argument("--eval-strategy", choices=EVALUATION_STRATEGIES)
@@ -98,7 +113,7 @@ def add_option_performance_commands(subparsers: argparse._SubParsersAction) -> N
     report.add_argument("--start-at-ms", type=int, default=None)
     report.add_argument("--end-at-ms", type=int, default=None)
     report.add_argument("--view", default=None)
-    report.add_argument("--group-by", default=None)
+    report.add_argument("--group-by", action="append", default=None)
     report.add_argument("--symbol", default=None)
     report.add_argument("--limit", type=int, default=None)
     report.add_argument("--cursor", default=None)
@@ -161,24 +176,76 @@ def _scope_payload(args: argparse.Namespace) -> dict[str, Any]:
     }
 
 
+def _parse_cli_group_by(raw_group_by: Any, *, is_v5: bool) -> str | list[str] | None:
+    if raw_group_by is None:
+        return None
+    if isinstance(raw_group_by, str):
+        items = [part.strip() for part in raw_group_by.split(",") if part.strip()]
+        return items if is_v5 else (items[0] if len(items) == 1 and "," not in raw_group_by else items)
+    if isinstance(raw_group_by, list):
+        items: list[str] = []
+        for entry in raw_group_by:
+            for part in str(entry).split(","):
+                stripped = part.strip()
+                if stripped:
+                    items.append(stripped)
+        if not is_v5 and len(raw_group_by) == 1 and "," not in str(raw_group_by[0]):
+            return str(raw_group_by[0]).strip()
+        return items
+    return raw_group_by
+
+
 def _report_payload(args: argparse.Namespace) -> dict[str, Any]:
-    result = {
+    v5_probe = {
+        "basis": args.basis,
+        "contract_version": getattr(args, "contract_version", None),
+        "opening_start": getattr(args, "opening_start", None),
+        "opening_end": getattr(args, "opening_end", None),
+    }
+    is_v5 = is_v5_opening_cohort_payload(v5_probe)
+    has_explicit_opening = any(
+        getattr(args, key, None) is not None for key in ("opening_start", "opening_end")
+    )
+    has_exact = any(
+        getattr(args, key, None) is not None for key in ("window_kind", "start_at_ms", "end_at_ms")
+    )
+    result: dict[str, Any] = {
         **({"evidence_file": args.evidence_file} if getattr(args, "evidence_file", None) else {}),
         **({key: getattr(args, key) for key in ("window_kind", "start_at_ms", "end_at_ms")}
-           if any(getattr(args, key, None) is not None for key in ("window_kind", "start_at_ms", "end_at_ms")) else {}),
+           if has_exact else {}),
         **_scope_payload(args),
-        "period": args.period or ("ytd" if args.basis == "evaluation" else "mtd"),
         **{key: getattr(args, key) for key in EVALUATION_FILTERS if getattr(args, key, None) is not None},
         "basis": args.basis,
-        "as_of_date": args.as_of_date,
-        "month": args.month,
-        "year": args.year,
         "include_rows": bool(args.include_rows),
     }
-    if any(key in result for key in ("window_kind", "start_at_ms", "end_at_ms")):
+    if not has_exact and not has_explicit_opening:
+        result["period"] = args.period or ("ytd" if args.basis == "evaluation" else "mtd")
+        result["as_of_date"] = args.as_of_date
+        result["month"] = args.month
+        result["year"] = args.year
+    elif has_explicit_opening:
         for key in ("period", "as_of_date", "month", "year"):
-            if getattr(args, key, None) is None:
-                result.pop(key, None)
+            val = getattr(args, key, None)
+            if val is not None:
+                result[key] = val
+    elif has_exact:
+        for key in ("period", "as_of_date", "month", "year"):
+            val = getattr(args, key, None)
+            if val is not None:
+                result[key] = val
+
+    for key in ("contract_version", "opening_start", "opening_end", "observation_date", "leg_type", "strategy"):
+        val = getattr(args, key, None)
+        if val is not None:
+            result[key] = val
+    if is_v5:
+        if getattr(args, "symbol", None) is not None:
+            result["symbol"] = args.symbol
+        parsed_group = _parse_cli_group_by(getattr(args, "group_by", None), is_v5=True)
+        if parsed_group is not None:
+            result["group_by"] = parsed_group
+        if result.get("as_of_date") is None:
+            result.pop("as_of_date", None)
     return result
 
 
@@ -381,19 +448,27 @@ def handle_option_performance_command(args: argparse.Namespace) -> dict[str, Any
         return {"status": "stopped"}
 
     if args.option_performance_command == "report":
-        presentation_keys = ("view", "group_by", "symbol", "limit", "cursor")
-        presentation_args = {
-            key: getattr(args, key)
-            for key in presentation_keys
-            if getattr(args, key, None) is not None
-        }
+        report_payload = _report_payload(args)
+        is_v5 = is_v5_opening_cohort_payload(report_payload)
+        presentation_keys = (
+            ("view", "limit", "cursor")
+            if is_v5
+            else ("view", "group_by", "symbol", "limit", "cursor")
+        )
+        presentation_args: dict[str, Any] = {}
+        for key in presentation_keys:
+            val = getattr(args, key, None)
+            if val is not None:
+                presentation_args[key] = (
+                    _parse_cli_group_by(val, is_v5=is_v5) if key == "group_by" else val
+                )
         try:
             if presentation_args:
                 if args.basis == "evaluation":
                     raise AgentToolError("INPUT_ERROR", "Evaluation does not use legacy row pagination.")
                 from src.application.agent_tools.performance_presentation import present_option_performance
 
-                base_payload = {k: v for k, v in _report_payload(args).items() if v is not None}
+                base_payload = {k: v for k, v in report_payload.items() if v is not None}
                 if not args.include_rows:
                     base_payload.pop("include_rows", None)
                 req_payload = {**base_payload, **presentation_args}
@@ -413,7 +488,7 @@ def handle_option_performance_command(args: argparse.Namespace) -> dict[str, Any
                 )
             else:
                 data, _warnings, _meta = option_performance_report_tool(
-                    _report_payload(args),
+                    report_payload,
                     load_runtime_config=load_runtime_config,
                     resolve_public_data_config_path=resolve_public_data_config_path,
                     normalize_broker=normalize_broker,

@@ -134,6 +134,10 @@ def create_performance_query_server(
                 if not isinstance(payload, dict):
                     raise PerformanceQueryError("INPUT_ERROR", "Performance query must be an object.")
                 for name, value in payload.items():
+                    if name == "group_by" and isinstance(value, list):
+                        if any(not isinstance(item, str) for item in value):
+                            raise PerformanceQueryError("INPUT_ERROR", "Performance query field types are invalid.")
+                        continue
                     if (
                         name not in {"include_rows", "limit"}
                         and value is not None

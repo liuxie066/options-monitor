@@ -306,12 +306,18 @@ def _tool_payload(
             elif inferred:
                 base["config_key"] = inferred
         payload = dict(base)
-        if arguments.get("period") or "window_kind" not in arguments:
+        has_v5_opening = any(arguments.get(k) not in (None, "") for k in ("opening_start", "opening_end"))
+        if arguments.get("period") or ("window_kind" not in arguments and not has_v5_opening):
             payload["period"] = str(arguments.get("period") or ("ytd" if arguments.get("basis") == "evaluation" else "mtd"))
         if arguments.get("basis") == "evaluation" and arguments.get("cursor"):
             payload["cursor"] = arguments["cursor"]
-        for key in ("account", "broker", "as_of_date", "month", "year", "basis", "eval_view", "eval_strategy", "eval_symbol",
-                    "window_kind", "start_at_ms", "end_at_ms"):
+        for key in (
+            "account", "broker", "as_of_date", "month", "year", "basis",
+            "contract_version", "opening_start", "opening_end", "observation_date",
+            "symbol", "leg_type", "strategy", "group_by",
+            "eval_view", "eval_strategy", "eval_symbol",
+            "window_kind", "start_at_ms", "end_at_ms",
+        ):
             if arguments.get(key) not in (None, ""):
                 payload[key] = arguments[key]
         return payload

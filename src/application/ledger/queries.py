@@ -10,11 +10,21 @@ import sqlite3
 from threading import Lock
 from typing import Any, Callable, Iterable, Mapping
 
+from domain.domain.ledger.observation_cutoff import (
+    filter_trade_events_for_observation_cutoff,
+    resolve_effective_economic_event_times as _resolve_domain_effective_event_times,
+)
 from domain.domain.lifecycle_allocation import resolve_allocations, validate_stock_settlement_allocation_group
 from domain.domain.trade_contract_identity import derive_position_side
+from src.application.ledger.event_codec import (
+    import_stored_trade_events,
+    iter_import_stored_trade_events,
+)
 from src.application.ledger.source_consumption import build_source_consumption_claim
 
-from src.application.ledger.publisher import project_stored_trade_events_to_position_lots
+from src.application.ledger.publisher import (
+    project_stored_trade_events_to_position_lots,
+)
 from src.application.ledger.projection_verify import load_projection_verify_state
 from src.application.ledger.void_repair import (
     lifecycle_effective_void_target_event_ids,
@@ -1280,6 +1290,66 @@ def project_trade_event_log(events: list[dict[str, Any]]) -> Any:
     return project_stored_trade_events_to_position_lots(events)
 
 
+def _raw_row_time_ms(raw_row: Any, payload: Mapping[str, Any]) -> int | None:
+    for source in (payload, raw_row if isinstance(raw_row, Mapping) else {}):
+        for key in ("event_time_ms", "trade_time_ms"):
+            raw = source.get(key)
+            if isinstance(raw, int) and not isinstance(raw, bool) and raw > 0:
+                return raw
+            if isinstance(raw, str) and raw.strip().isdigit():
+                val = int(raw.strip())
+                if val > 0:
+                    return val
+    return None
+
+
+def project_trade_event_log_as_of(
+    events: list[dict[str, Any]],
+    *,
+    observation_end_exclusive_ms: int,
+) -> Any:
+    cutoff = int(observation_end_exclusive_ms)
+    decoded_rows: list[tuple[Any, dict[str, Any], Any]] = []
+    decoded_events: list[Any] = []
+    for raw_row, (payload, event, _diag) in zip(
+        events, iter_import_stored_trade_events(events), strict=True
+    ):
+        decoded_rows.append((raw_row, payload, event))
+        if event is not None:
+            decoded_events.append(event)
+    admitted_events = filter_trade_events_for_observation_cutoff(
+        decoded_events,
+        observation_end_exclusive_ms=cutoff,
+    )
+    admitted_obj_ids = {id(ev) for ev in admitted_events}
+    filtered_rows: list[dict[str, Any]] = []
+    for raw_row, payload, event in decoded_rows:
+        if event is not None:
+            if id(event) in admitted_obj_ids:
+                filtered_rows.append(raw_row)
+        else:
+            raw_ms = _raw_row_time_ms(raw_row, payload)
+            if raw_ms is None or raw_ms < cutoff:
+                filtered_rows.append(raw_row)
+    return project_trade_event_log(filtered_rows)
+
+
+def resolve_effective_economic_event_times(
+    events: list[dict[str, Any]],
+    *,
+    end_exclusive_ms: int | None = None,
+    accounts: set[str] | frozenset[str] | None = None,
+    broker: str | None = None,
+) -> tuple[tuple[str, str, int, str, str], ...]:
+    decoded_events, _diagnostics = import_stored_trade_events(events)
+    return _resolve_domain_effective_event_times(
+        decoded_events,
+        end_exclusive_ms=end_exclusive_ms,
+        accounts=accounts,
+        broker=broker,
+    )
+
+
 
 def trade_event_economic_allocations(repo: Any) -> list[Any]:
     projection = project_trade_event_log(trade_event_log(repo))
@@ -1345,6 +1415,8 @@ __all__ = [
     "position_lot_snapshot",
     "position_projection_verify_state",
     "project_trade_event_log",
+    "project_trade_event_log_as_of",
+    "resolve_effective_economic_event_times",
     "resolve_position_data_config_path",
     "resolve_position_lot_snapshots",
     "summarize_position_lot_shadow_status",
