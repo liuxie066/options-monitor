@@ -245,6 +245,10 @@ from src.application.ledger.writer import (
     _finish_trade_event_decision_projection as finalize_trade_event_decision_projection,
 )
 from src.application.ledger.writer_trade_events import reconcile_normalized_execution_order_identity
+from src.application.ledger.assignment_snapshot import (
+    read_coherent_ledger_assignment_snapshot,
+    read_ledger_generation_watermark_readonly,
+)
 from src.application.ledger.current_decision_projection import (
     capture_trade_event_decision_projection_fence,
 )
@@ -707,6 +711,8 @@ __all__ = [
     "resolve_broker_trade_close_lots",
     "resolve_broker_trade_close_targets",
     "resolve_combo_assignment_proof",
+    "read_coherent_ledger_assignment_snapshot",
+    "read_ledger_generation_watermark_readonly",
     "resolve_combo_group_membership",
     "resolve_manual_position_close_lot",
     "resolve_manual_position_close_target",

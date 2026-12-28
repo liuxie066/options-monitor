@@ -270,7 +270,7 @@ def test_capacity_preserves_scan_floor_division_at_float_boundary():
         mode="put", risk_ctx=UNKNOWN, exchange_rate_converter=CONVERTER,
         capacity_inputs=PutCapacityInputs((("USD", 1.0),)),
     )
-    assert result["max_new_contracts"] == 9  # frozen old scan: int(1.0 // 0.1)
+    assert result["max_new_contracts"] == 10  # exact Decimal: Decimal("1.0") // Decimal("0.1") == 10
 
 
 @pytest.mark.parametrize("update,remove,reason", [

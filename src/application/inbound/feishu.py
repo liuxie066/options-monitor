@@ -114,6 +114,14 @@ def handle_feishu_payload(
         return build_response(tool_name="inbound.feishu", ok=False, error=build_error_payload(exc))
     received_monotonic = time.monotonic() if received_monotonic is None else received_monotonic
     event_type = _extract_event_type(payload)
+    if event_type == "card.action.trigger":
+        return _handle_feishu_card_action_trigger(
+            payload,
+            allowed_senders=allowed_senders,
+            config_key=config_key,
+            config_path=config_path,
+            bot_reply_options=bot_reply_options,
+        )
     if event_type and event_type != "im.message.receive_v1":
         return build_response(
             tool_name="inbound.feishu",
@@ -251,9 +259,14 @@ def feishu_payload_to_inbound_request(
         raw_payload=payload,
     )
 
+    safe_reply_context = {
+        key: value
+        for key, value in dict(bot_reply_options or {}).items()
+        if not callable(value) and key not in {"patch_fn", "operation_policy"}
+    }
     return BotInboundRequest(
         text=text,
-        reply_context=dict(bot_reply_options or {}),
+        reply_context=safe_reply_context,
         received_monotonic=received_monotonic,
         sender_id=sender_id,
         channel="feishu",
@@ -403,3 +416,99 @@ def _clean_text(text: str | None) -> str | None:
     value = re.sub(r"<at\b[^>]*>.*?</at>", "", value, flags=re.IGNORECASE | re.DOTALL)
     value = re.sub(r"\s+", " ", value).strip()
     return value or None
+
+
+def _handle_feishu_card_action_trigger(
+    payload: dict[str, Any],
+    *,
+    allowed_senders: str | None,
+    config_key: str | None = None,
+    config_path: str | None = None,
+    bot_reply_options: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Handle Feishu interactive card callbacks for OM assignment cash reserves."""
+    from src.application.agent_tool_contracts import build_error_payload
+    from src.application.assignment_cash_notification import handle_assignment_card_callback
+
+    event = _dict(payload.get("event"))
+    header = _dict(payload.get("header"))
+    operator = _dict(event.get("operator"))
+    sender_id = _first_text(
+        operator.get("open_id"),
+        operator.get("user_id"),
+        operator.get("union_id"),
+    )
+    if not sender_id:
+        return build_response(
+            tool_name="inbound.feishu",
+            ok=False,
+            error=build_error_payload(
+                AgentToolError(code="INPUT_ERROR", message="missing operator id in card action callback")
+            ),
+        )
+    action = _dict(event.get("action"))
+    value = _dict(action.get("value"))
+    if value.get("om_callback_kind") != "assignment_reserve":
+        return build_response(
+            tool_name="inbound.feishu",
+            ok=True,
+            data={
+                "kind": "ignored_event",
+                "event_type": "card.action.trigger",
+                "reason": "unsupported_card_callback_kind",
+            },
+        )
+    options = dict(bot_reply_options or {})
+    operation_id = _first_text(
+        value.get("operation_id"),
+        header.get("event_id"),
+        event.get("token"),
+    ) or f"feishu_card_{int(time.time() * 1000)}"
+    try:
+        result = handle_assignment_card_callback(
+            callback_value=value,
+            sender_id=sender_id,
+            allowed_senders=allowed_senders,
+            operation_id=operation_id,
+            channel="feishu",
+            operation_policy=options.get("operation_policy"),
+            config=options.get("runtime_config"),
+            config_key=options.get("config_key") or config_key,
+            config_path=options.get("config_path") or config_path,
+            data_config=options.get("data_config"),
+            expected_binding=options.get("expected_binding"),
+            ledger_trade_events=options.get("ledger_trade_events"),
+            ledger_trusted=bool(options.get("ledger_trusted", True)),
+            allowed_route_keys=options.get("allowed_route_keys"),
+            patch_fn=options.get("patch_fn"),
+            runtime_root=options.get("runtime_root"),
+            path=options.get("assignment_reserve_db_path"),
+            now_ms=options.get("now_ms"),
+        )
+    except PermissionError as exc:
+        return build_response(
+            tool_name="inbound.feishu",
+            ok=False,
+            error=build_error_payload(
+                AgentToolError(code="PERMISSION_DENIED", message=str(exc))
+            ),
+        )
+    except ValueError as exc:
+        return build_response(
+            tool_name="inbound.feishu",
+            ok=False,
+            error=build_error_payload(
+                AgentToolError(code="CONFLICT", message=str(exc))
+            ),
+        )
+    return build_response(
+        tool_name="inbound.feishu",
+        ok=True,
+        data={
+            "kind": "card_action",
+            "event_type": "card.action.trigger",
+            "callback_kind": "assignment_reserve",
+            "sender_id": sender_id,
+            "result": result,
+        },
+    )

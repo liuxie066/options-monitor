@@ -1041,6 +1041,7 @@ def run_watchlist_pipeline_default(
                             if isinstance(option_snapshot.get("exchange_rates"), Mapping)
                             else {}
                         ),
+                        runtime_root=resolve_runtime_root(repo_root=base).runtime_root,
                     )
                     if cash_capacity_fact.get("status") not in {"available", "partial"}:
                         raise ValueError("Wheel Put cash capacity is unavailable")

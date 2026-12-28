@@ -413,7 +413,7 @@ def test_last_adopted_response_is_authoritative_with_absent_echo(tmp_path, monke
 
     def responses(**kwargs):
         calls.append(kwargs["refresh_cache"])
-        return [dict(currency="CNY", us_cash=100 if not kwargs["refresh_cache"] else 10000,
+        return [dict(currency="CNY", us_cash=100 if len(calls) > 1 else 10000,
                      frozen_cash=0, pending_asset=0)]
 
     def refresh(**options):
@@ -423,7 +423,7 @@ def test_last_adopted_response_is_authoritative_with_absent_echo(tmp_path, monke
     writer = put(tmp_path)
     monkeypatch.setattr(withdrawal_reserve, "observe", refresh)
     assert _collect(tmp_path, monkeypatch, [option_row()], balance=responses) == ["ok"]
-    assert calls == [True, False]
+    assert calls == [True, True]
     _rotate(tmp_path)
     row = lots(evaluate(writer))["p"]
     assert row["lifetime"] == SHORT and row["observation_count"] == 1

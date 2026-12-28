@@ -28,11 +28,14 @@ def start_feishu_ws_client(
         except Exception:
             LOG.exception("failed to enqueue Feishu WebSocket event")
 
-    handler = (
+    builder = (
         lark.EventDispatcherHandler.builder("", "")
         .register_p2_im_message_receive_v1(_on_message)
-        .build()
     )
+    register_card = getattr(builder, "register_p2_card_action_trigger", None)
+    if callable(register_card):
+        builder = register_card(_on_message)
+    handler = builder.build()
     client = lark.ws.Client(
         app_id=app_id,
         app_secret=app_secret,

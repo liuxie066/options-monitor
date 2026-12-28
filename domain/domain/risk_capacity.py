@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime
+from decimal import Decimal, InvalidOperation
 import math
 import re
 from typing import Any, Callable, Iterable, Mapping, Sequence
@@ -43,6 +44,39 @@ class SellPutEffectiveCash:
     cash_free: float | None
     reason: str
     skipped_positive_currencies: tuple[str, ...] = ()
+
+
+def _to_decimal(value: Any) -> Decimal | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        dec = Decimal(str(value))
+    except (InvalidOperation, ValueError, TypeError):
+        return None
+    if not dec.is_finite():
+        return None
+    return dec
+
+
+def exact_put_contract_requirement(strike: Any, multiplier: Any) -> Decimal | None:
+    """Compute gross single-contract put assignment requirement using exact Decimal math."""
+    strike_dec = _to_decimal(strike)
+    if strike_dec is None or strike_dec <= 0:
+        return None
+    try:
+        mult = require_option_multiplier(multiplier)
+    except (TypeError, ValueError):
+        return None
+    return strike_dec * Decimal(mult)
+
+
+def exact_whole_contracts_affordable(cash_free: Any, unit_required: Any) -> int:
+    """Return exact whole contracts affordable using Decimal floor division."""
+    free_dec = _to_decimal(cash_free)
+    req_dec = _to_decimal(unit_required)
+    if free_dec is None or req_dec is None or req_dec <= 0 or free_dec < req_dec:
+        return 0
+    return int(free_dec // req_dec)
 
 
 def _to_float(value: Any) -> float | None:
@@ -139,31 +173,93 @@ def _parse_blocked_cash_currencies(
     return blocked, None
 
 
+def split_layered_cash_for_capacity(
+    portfolio_ctx: Mapping[str, Any] | None,
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+    """Return (cash_by_currency, aggregate_cash_by_currency) without double-counting.
+
+    For Futu contexts with layered native + display-currency aggregate balances,
+    verify reconciliation against cash_by_currency when present so positive aggregate
+    items cannot be borrowed during single-currency isolation while negative aggregate
+    deficits are always deducted.
+    """
+    if not isinstance(portfolio_ctx, Mapping):
+        return None, None
+    cash_by_ccy = portfolio_ctx.get("cash_by_currency")
+    native_eff = portfolio_ctx.get("cash_native_effective_by_currency")
+    agg_totals = portfolio_ctx.get("cash_aggregate_total_by_display_currency")
+    if (
+        portfolio_ctx.get("portfolio_source_name") == "futu"
+        and isinstance(native_eff, Mapping)
+        and isinstance(agg_totals, Mapping)
+        and agg_totals
+    ):
+        if isinstance(cash_by_ccy, Mapping):
+            try:
+                all_ccys = set(native_eff) | set(agg_totals) | set(cash_by_ccy)
+                matches = all(
+                    abs(
+                        Decimal(str(native_eff.get(ccy, 0.0)))
+                        + Decimal(str(agg_totals.get(ccy, 0.0)))
+                        - Decimal(str(cash_by_ccy.get(ccy, 0.0)))
+                    ) <= Decimal("1e-6")
+                    for ccy in all_ccys
+                )
+                if matches:
+                    return dict(native_eff), dict(agg_totals)
+            except (InvalidOperation, ValueError, TypeError):
+                pass
+        else:
+            return dict(native_eff), dict(agg_totals)
+    return (dict(cash_by_ccy) if isinstance(cash_by_ccy, Mapping) else None), None
+
+
+def _normalized_currency_amounts_decimal(values: Mapping[str, Any] | None) -> dict[str, Decimal] | None:
+    if not isinstance(values, Mapping):
+        return None
+    normalized: dict[str, Decimal] = {}
+    for raw_currency, raw_amount in values.items():
+        currency = _normalize_cash_currency(raw_currency)
+        if not currency:
+            continue
+        amount = _to_decimal(raw_amount)
+        if amount is None:
+            return None
+        normalized[currency] = normalized.get(currency, Decimal("0")) + amount
+    return normalized
+
+
 def _validate_sell_put_effective_cash_inputs(
     *,
     native: str,
     cash_by_currency: Mapping[str, Any] | None,
     cash_secured_by_currency: Mapping[str, Any] | None,
+    aggregate_cash_by_currency: Mapping[str, Any] | None,
     cash_required_native: Any,
     cross_currency_fx_haircut_pct: Any,
     blocked_currencies: Iterable[str],
 ) -> (
-    tuple[frozenset[str], dict[str, float], dict[str, float], float | None, float]
+    tuple[frozenset[str], dict[str, Decimal], dict[str, Decimal], dict[str, Decimal] | None, Decimal | None, float]
     | SellPutEffectiveCash
 ):
     blocked, blocked_error = _parse_blocked_cash_currencies(blocked_currencies, native)
     if blocked_error is not None:
         return blocked_error
 
-    cash = _normalized_currency_amounts(cash_by_currency)
-    secured = _normalized_currency_amounts(cash_secured_by_currency or {})
-    if cash is None or secured is None:
+    cash = _normalized_currency_amounts_decimal(cash_by_currency)
+    secured = _normalized_currency_amounts_decimal(cash_secured_by_currency or {})
+    aggregate = (
+        _normalized_currency_amounts_decimal(aggregate_cash_by_currency)
+        if aggregate_cash_by_currency is not None
+        else None
+    )
+    if cash is None or secured is None or (aggregate_cash_by_currency is not None and aggregate is None):
         return SellPutEffectiveCash(False, native, None, "cash_by_currency_invalid")
-    if not cash:
+    if not cash and not aggregate:
         return SellPutEffectiveCash(False, native, None, "cash_by_currency_missing")
 
-    required = _to_float(cash_required_native)
-    if required is not None and required <= 0:
+    required = _to_decimal(cash_required_native)
+    if cash_required_native is not None and (required is None or required <= 0):
         return SellPutEffectiveCash(False, native, None, "cash_required_invalid")
 
     try:
@@ -172,7 +268,7 @@ def _validate_sell_put_effective_cash_inputs(
         return SellPutEffectiveCash(
             False, native, None, "cross_currency_fx_haircut_invalid"
         )
-    return blocked, cash, secured, required, haircut_pct
+    return blocked, cash, secured, aggregate, required, haircut_pct
 
 
 def _convert_foreign_cash_contribution(
@@ -182,39 +278,40 @@ def _convert_foreign_cash_contribution(
     native: str,
     convert_currency: Callable[[float, str, str], float | None],
     haircut_pct: float,
-) -> tuple[str, float]:
+) -> tuple[str, Decimal]:
     """Convert one non-zero foreign net balance into include, skip, or block."""
-    converted_value = _to_float(convert_currency(net_amount, currency, native))
+    converted_value = _to_decimal(convert_currency(net_amount, currency, native))
     if net_amount > 0:
         if converted_value is None or converted_value <= 0:
-            return "skip", 0.0
+            return "skip", Decimal("0")
         # Only discount non-native POSITIVE free cash; never shrink negative balances or deficits.
         if haircut_pct > 0.0:
-            return "include", converted_value * (1.0 - haircut_pct)
+            return "include", converted_value * (Decimal("1") - Decimal(str(haircut_pct)))
         return "include", converted_value
     if converted_value is None or converted_value >= 0:
-        return "block", 0.0
+        return "block", Decimal("0")
     return "include", converted_value
 
 
 def _compute_blocked_currency_effective_cash(
     *,
     native: str,
-    cash: dict[str, float],
-    secured: dict[str, float],
+    cash: dict[str, Decimal],
+    secured: dict[str, Decimal],
+    aggregate: dict[str, Decimal] | None,
     blocked: frozenset[str],
-    total_native: float,
+    total_native: Decimal,
     native_component_count: int,
-    required: float | None,
+    required: Decimal | None,
     fx_unavailable_label: str,
     convert_currency: Callable[[float, str, str], float | None],
     haircut_pct: float,
 ) -> SellPutEffectiveCash:
-    """Apply strict single-currency isolation while deducting known third-currency deficits."""
+    """Apply strict single-currency isolation while deducting known third-currency and aggregate deficits."""
     blocked_tuple = tuple(sorted(blocked))
     blocked_csv = ",".join(blocked_tuple)
     for currency in sorted((set(cash) | set(secured) | set(blocked)) - {native}):
-        net_amount = cash.get(currency, 0.0) - secured.get(currency, 0.0)
+        net_amount = cash.get(currency, Decimal("0")) - secured.get(currency, Decimal("0"))
         if currency in blocked:
             if net_amount < 0:
                 return SellPutEffectiveCash(
@@ -228,7 +325,7 @@ def _compute_blocked_currency_effective_cash(
         if net_amount >= 0:
             continue
         outcome, contribution = _convert_foreign_cash_contribution(
-            net_amount=net_amount,
+            net_amount=float(net_amount),
             currency=currency,
             native=native,
             convert_currency=convert_currency,
@@ -244,6 +341,34 @@ def _compute_blocked_currency_effective_cash(
                 blocked_tuple,
             )
         total_native += contribution
+    # Display-currency aggregates (fund_assets + pending_asset) do NOT prove native
+    # ownership of an isolated currency: never borrow positive aggregate balances,
+    # while still deducting known negative aggregate deficits (fail closed if FX missing).
+    if aggregate:
+        for disp_ccy in sorted(aggregate):
+            agg_net = aggregate[disp_ccy]
+            if agg_net >= 0:
+                continue
+            if disp_ccy == native:
+                total_native += agg_net
+                continue
+            outcome, contribution = _convert_foreign_cash_contribution(
+                net_amount=float(agg_net),
+                currency=disp_ccy,
+                native=native,
+                convert_currency=convert_currency,
+                haircut_pct=haircut_pct,
+            )
+            if outcome != "include":
+                return SellPutEffectiveCash(
+                    False,
+                    native,
+                    None,
+                    f"cross_currency_secured_cash_{fx_unavailable_label}:"
+                    f"{disp_ccy}->{native}",
+                    blocked_tuple,
+                )
+            total_native += contribution
     if native_component_count == 0 or (required is not None and total_native < required):
         return SellPutEffectiveCash(
             False,
@@ -255,7 +380,7 @@ def _compute_blocked_currency_effective_cash(
     return SellPutEffectiveCash(
         True,
         native,
-        max(0.0, total_native),
+        max(0.0, float(total_native)),
         f"known_cash_only_cross_currency_blocked_by_unavailable_currency:{blocked_csv}",
         blocked_tuple,
     )
@@ -264,35 +389,35 @@ def _compute_blocked_currency_effective_cash(
 def _finalize_unblocked_effective_cash(
     *,
     native: str,
-    total_native: float,
+    total_native: Decimal,
     usable_component_count: int,
     native_component_count: int,
-    required: float | None,
+    required: Decimal | None,
     skipped_positive: list[str],
     fx_unavailable_label: str,
 ) -> SellPutEffectiveCash:
-    skipped_tuple = tuple(skipped_positive)
+    skipped_tuple = tuple(dict.fromkeys(skipped_positive))
     if usable_component_count == 0:
         reason = (
             f"cross_currency_cash_{fx_unavailable_label}:"
-            + ",".join(skipped_positive)
-            if skipped_positive
+            + ",".join(skipped_tuple)
+            if skipped_tuple
             else "cash_capacity_unavailable"
         )
         return SellPutEffectiveCash(False, native, None, reason, skipped_tuple)
-    if skipped_positive and required is not None and total_native < required:
+    if skipped_tuple and required is not None and total_native < required:
         return SellPutEffectiveCash(
             False,
             native,
             None,
             f"cross_currency_cash_{fx_unavailable_label}:"
-            + ",".join(skipped_positive),
+            + ",".join(skipped_tuple),
             skipped_tuple,
         )
-    if skipped_positive:
+    if skipped_tuple:
         reason = (
             f"known_cash_only_cross_currency_{fx_unavailable_label}:"
-            + ",".join(skipped_positive)
+            + ",".join(skipped_tuple)
         )
     elif usable_component_count > native_component_count:
         reason = "cash_supported_by_same_currency_then_fx"
@@ -301,7 +426,7 @@ def _finalize_unblocked_effective_cash(
     return SellPutEffectiveCash(
         True,
         native,
-        max(0.0, total_native),
+        max(0.0, float(total_native)),
         reason,
         skipped_tuple,
     )
@@ -310,11 +435,12 @@ def _finalize_unblocked_effective_cash(
 def _compute_unblocked_effective_cash(
     *,
     native: str,
-    cash: dict[str, float],
-    secured: dict[str, float],
-    total_native: float,
+    cash: dict[str, Decimal],
+    secured: dict[str, Decimal],
+    aggregate: dict[str, Decimal] | None,
+    total_native: Decimal,
     native_component_count: int,
-    required: float | None,
+    required: Decimal | None,
     fx_unavailable_label: str,
     convert_currency: Callable[[float, str, str], float | None],
     haircut_pct: float,
@@ -322,11 +448,11 @@ def _compute_unblocked_effective_cash(
     usable_component_count = native_component_count
     skipped_positive: list[str] = []
     for currency in sorted(set(cash) | set(secured)):
-        net_amount = cash.get(currency, 0.0) - secured.get(currency, 0.0)
+        net_amount = cash.get(currency, Decimal("0")) - secured.get(currency, Decimal("0"))
         if currency == native or net_amount == 0:
             continue
         outcome, contribution = _convert_foreign_cash_contribution(
-            net_amount=net_amount,
+            net_amount=float(net_amount),
             currency=currency,
             native=native,
             convert_currency=convert_currency,
@@ -345,6 +471,38 @@ def _compute_unblocked_effective_cash(
             continue
         usable_component_count += 1
         total_native += contribution
+    # Count display-currency aggregate (fund_assets + signed pending_asset) once without double conversion.
+    if aggregate:
+        for disp_ccy in sorted(aggregate):
+            agg_net = aggregate[disp_ccy]
+            if agg_net == 0:
+                if disp_ccy == native and usable_component_count == 0:
+                    usable_component_count += 1
+                continue
+            if disp_ccy == native:
+                usable_component_count += 1
+                total_native += agg_net
+                continue
+            outcome, contribution = _convert_foreign_cash_contribution(
+                net_amount=float(agg_net),
+                currency=disp_ccy,
+                native=native,
+                convert_currency=convert_currency,
+                haircut_pct=haircut_pct,
+            )
+            if outcome == "block":
+                return SellPutEffectiveCash(
+                    False,
+                    native,
+                    None,
+                    f"cross_currency_secured_cash_{fx_unavailable_label}:"
+                    f"{disp_ccy}->{native}",
+                )
+            if outcome == "skip":
+                skipped_positive.append(disp_ccy)
+                continue
+            usable_component_count += 1
+            total_native += contribution
     return _finalize_unblocked_effective_cash(
         native=native,
         total_native=total_native,
@@ -366,20 +524,17 @@ def compute_sell_put_effective_cash(
     fx_status: str | None = None,
     cross_currency_fx_haircut_pct: Any = 0.0,
     blocked_currencies: Iterable[str] = (),
+    aggregate_cash_by_currency: Mapping[str, Any] | None = None,
 ) -> SellPutEffectiveCash:
     """Compute assignment capacity in the option's native currency.
 
     Existing short-put collateral is deducted in its own currency first. The
     candidate's native-currency pool is used at 100%; positive free cash in
     other currencies is used at 100% only when a usable FX observation exists.
-    Missing/stale foreign-currency funds are excluded. They block the candidate
-    only when the remaining known pool cannot cover one gross assignment.
-
-    When ``blocked_currencies`` is non-empty, strict single-currency isolation
-    applies while preserving monotonicity: positive balances in non-native
-    currencies are never borrowed, known deficits in blocked currencies fail
-    closed immediately, and known deficits in uncontaminated third currencies
-    are still deducted via FX (failing closed if FX is unavailable).
+    Display-currency aggregates (``fund_assets + signed pending_asset``) may be
+    supplied separately via ``aggregate_cash_by_currency`` so they are counted
+    once without ever being treated as native currency breakdown or borrowed
+    under single-currency isolation.
     """
 
     native = _normalize_cash_currency(native_currency)
@@ -390,14 +545,15 @@ def compute_sell_put_effective_cash(
         native=native,
         cash_by_currency=cash_by_currency,
         cash_secured_by_currency=cash_secured_by_currency,
+        aggregate_cash_by_currency=aggregate_cash_by_currency,
         cash_required_native=cash_required_native,
         cross_currency_fx_haircut_pct=cross_currency_fx_haircut_pct,
         blocked_currencies=blocked_currencies,
     )
     if isinstance(validated, SellPutEffectiveCash):
         return validated
-    blocked, cash, secured, required, haircut_pct = validated
-    total_native = cash.get(native, 0.0) - secured.get(native, 0.0)
+    blocked, cash, secured, aggregate, required, haircut_pct = validated
+    total_native = cash.get(native, Decimal("0")) - secured.get(native, Decimal("0"))
     native_component_count = int(native in cash or native in secured)
     fx_unavailable_label = _FX_UNAVAILABLE_LABELS.get(
         _norm_lower(fx_status),
@@ -408,6 +564,7 @@ def compute_sell_put_effective_cash(
             native=native,
             cash=cash,
             secured=secured,
+            aggregate=aggregate,
             blocked=blocked,
             total_native=total_native,
             native_component_count=native_component_count,
@@ -420,6 +577,7 @@ def compute_sell_put_effective_cash(
         native=native,
         cash=cash,
         secured=secured,
+        aggregate=aggregate,
         total_native=total_native,
         native_component_count=native_component_count,
         required=required,
@@ -443,57 +601,57 @@ def compute_sell_put_cash_capacity(
 ) -> SellPutCashCapacity:
     """Decide whether a sell-put candidate has enough known cash headroom."""
 
-    req_native = _to_float(cash_required_native)
-    free_native = _to_float(cash_free_effective_native)
+    req_native_dec = _to_decimal(cash_required_native)
+    free_native_dec = _to_decimal(cash_free_effective_native)
     native_currency = str(cash_native_currency or "").strip().upper()
-    if req_native is not None and free_native is not None and native_currency:
-        accepted = req_native <= free_native
+    if req_native_dec is not None and free_native_dec is not None and native_currency:
+        accepted = req_native_dec > 0 and free_native_dec >= req_native_dec
         return SellPutCashCapacity(
             accepted=accepted,
             basis=f"{native_basis_prefix}:{native_currency}",
             reason=("cash_supported" if accepted else "effective_native_cash_insufficient"),
-            cash_required=req_native,
-            cash_free=free_native,
-            max_new_contracts=(max(0, math.floor(free_native / req_native)) if req_native > 0 else 0),
+            cash_required=float(req_native_dec),
+            cash_free=float(free_native_dec),
+            max_new_contracts=exact_whole_contracts_affordable(free_native_dec, req_native_dec),
         )
 
-    req_cny = _to_float(cash_required_cny)
-    free_cny = _to_float(cash_free_cny)
-    free_total_cny = _to_float(cash_free_total_cny)
-    req_usd = _to_float(cash_required_usd)
-    free_usd = _to_float(cash_free_usd)
+    req_cny_dec = _to_decimal(cash_required_cny)
+    free_cny_dec = _to_decimal(cash_free_cny)
+    free_total_cny_dec = _to_decimal(cash_free_total_cny)
+    req_usd_dec = _to_decimal(cash_required_usd)
+    free_usd_dec = _to_decimal(cash_free_usd)
 
-    if req_cny is not None and free_cny is not None:
-        accepted = req_cny <= free_cny
+    if req_cny_dec is not None and free_cny_dec is not None:
+        accepted = req_cny_dec > 0 and free_cny_dec >= req_cny_dec
         return SellPutCashCapacity(
             accepted=accepted,
             basis="base_cny",
             reason=("cash_supported" if accepted else "base_cny_cash_insufficient"),
-            cash_required=req_cny,
-            cash_free=free_cny,
-            max_new_contracts=(max(0, math.floor(free_cny / req_cny)) if req_cny > 0 else 0),
+            cash_required=float(req_cny_dec),
+            cash_free=float(free_cny_dec),
+            max_new_contracts=exact_whole_contracts_affordable(free_cny_dec, req_cny_dec),
         )
 
-    if req_cny is not None and free_total_cny is not None:
-        accepted = req_cny <= free_total_cny
+    if req_cny_dec is not None and free_total_cny_dec is not None:
+        accepted = req_cny_dec > 0 and free_total_cny_dec >= req_cny_dec
         return SellPutCashCapacity(
             accepted=accepted,
             basis="total_cny",
             reason=("cash_supported" if accepted else "total_cny_cash_insufficient"),
-            cash_required=req_cny,
-            cash_free=free_total_cny,
-            max_new_contracts=(max(0, math.floor(free_total_cny / req_cny)) if req_cny > 0 else 0),
+            cash_required=float(req_cny_dec),
+            cash_free=float(free_total_cny_dec),
+            max_new_contracts=exact_whole_contracts_affordable(free_total_cny_dec, req_cny_dec),
         )
 
-    if req_usd is not None and free_usd is not None:
-        accepted = req_usd <= free_usd
+    if req_usd_dec is not None and free_usd_dec is not None:
+        accepted = req_usd_dec > 0 and free_usd_dec >= req_usd_dec
         return SellPutCashCapacity(
             accepted=accepted,
             basis="usd",
             reason=("cash_supported" if accepted else "usd_cash_insufficient"),
-            cash_required=req_usd,
-            cash_free=free_usd,
-            max_new_contracts=(max(0, math.floor(free_usd / req_usd)) if req_usd > 0 else 0),
+            cash_required=float(req_usd_dec),
+            cash_free=float(free_usd_dec),
+            max_new_contracts=exact_whole_contracts_affordable(free_usd_dec, req_usd_dec),
         )
 
     return SellPutCashCapacity(
@@ -794,12 +952,12 @@ def compute_short_put_cash_secured(
         return 0.0
 
     if cash_secured is None:
-        strike_v = _to_float(strike)
-        if strike_v is None:
+        strike_dec = _to_decimal(strike)
+        if strike_dec is None:
             return None
         basis_contracts = total_contracts if total_contracts > 0 else open_contracts
         try:
-            cash_secured = strike_v * contract_share_quantity(basis_contracts, multiplier)
+            cash_secured = float(strike_dec * Decimal(contract_share_quantity(basis_contracts, multiplier)))
         except (TypeError, ValueError):
             return None
 
@@ -1071,7 +1229,7 @@ def _cash_claim_reservation(
         or raw.get("reserved_cash_amount")
     )
     if amount is None:
-        strike = _to_float(raw.get("strike"))
+        strike_dec = _to_decimal(raw.get("strike"))
         multiplier = raw.get("multiplier")
         contracts = _to_float(
             raw.get("requested_contracts")
@@ -1079,9 +1237,9 @@ def _cash_claim_reservation(
             or raw.get("contracts")
             or 1
         )
-        if strike is not None and contracts is not None:
+        if strike_dec is not None and contracts is not None:
             try:
-                amount = float(strike) * contract_share_quantity(contracts, multiplier)
+                amount = float(strike_dec * Decimal(contract_share_quantity(contracts, multiplier)))
             except (TypeError, ValueError):
                 return None
     if not currency or amount is None or amount <= 0:
@@ -1100,6 +1258,7 @@ class _WheelPutCashFacts:
     available: bool
     status: str = "unavailable"
     blocked_currencies: frozenset[str] = frozenset()
+    aggregate_cash: dict[str, float] | None = None
 
 
 def _normalize_wheel_put_cash_facts(fact: Mapping[str, Any]) -> _WheelPutCashFacts:
@@ -1108,6 +1267,13 @@ def _normalize_wheel_put_cash_facts(fact: Mapping[str, Any]) -> _WheelPutCashFac
     authority = fact.get("cash_authority")
     authority = dict(authority) if isinstance(authority, Mapping) else {}
     cash = _normalized_currency_amounts(fact.get("cash_by_currency"))
+    aggregate_raw = fact.get("aggregate_cash_by_currency")
+    aggregate_cash = (
+        _normalized_currency_amounts(aggregate_raw)
+        if aggregate_raw is not None
+        else None
+    )
+    aggregate_ok = aggregate_raw is None or aggregate_cash is not None
     existing_secured = _normalized_currency_amounts(
         fact.get("cash_secured_by_currency") or {}
     )
@@ -1141,10 +1307,11 @@ def _normalize_wheel_put_cash_facts(fact: Mapping[str, Any]) -> _WheelPutCashFac
         bool(account)
         and status_ok
         and blocked_valid
+        and aggregate_ok
         and str(authority.get("status") or "").strip().lower() == "available"
         and bool(str(fact.get("cash_authority_hash") or "").strip())
         and cash is not None
-        and bool(cash)
+        and (bool(cash) or bool(aggregate_cash))
         and existing_secured is not None
         and isinstance(fx_snapshot, Mapping)
     )
@@ -1158,6 +1325,7 @@ def _normalize_wheel_put_cash_facts(fact: Mapping[str, Any]) -> _WheelPutCashFac
         available=fact_available,
         status=raw_status if fact_available else "unavailable",
         blocked_currencies=blocked_currencies if fact_available else frozenset(),
+        aggregate_cash=aggregate_cash if fact_available else None,
     )
 
 
@@ -1185,6 +1353,8 @@ def _wheel_put_cash_identity_hashes(
     }
     if facts.blocked_currencies:
         capacity_identity_payload["blocked_currencies"] = sorted(facts.blocked_currencies)
+    if facts.aggregate_cash is not None:
+        capacity_identity_payload["aggregate_cash_by_currency"] = facts.aggregate_cash
     capacity_identity_hash = canonical_sha256(capacity_identity_payload)
     allocation_input_hash = canonical_sha256(
         {
@@ -1253,6 +1423,7 @@ def _grant_wheel_put_cash_claim(
         fx_status=str(facts.raw.get("fx_status") or ""),
         cross_currency_fx_haircut_pct=facts.raw.get("cross_currency_fx_haircut_pct", 0.0),
         blocked_currencies=facts.blocked_currencies,
+        aggregate_cash_by_currency=facts.aggregate_cash,
     )
     if not effective.available or effective.cash_free is None:
         result["allocation_reason"] = effective.reason
@@ -1263,9 +1434,9 @@ def _grant_wheel_put_cash_claim(
         cash_native_currency=currency,
     )
     granted = min(requested, capacity.max_new_contracts)
-    reserved_amount = unit_required * granted
+    reserved_amount = float(Decimal(str(unit_required)) * Decimal(granted))
     before = float(effective.cash_free)
-    after = max(0.0, before - reserved_amount)
+    after = max(0.0, float(Decimal(str(before)) - Decimal(str(reserved_amount))))
     result.update(
         granted_contracts=granted,
         cash_reservation_amount=round(reserved_amount, 6),

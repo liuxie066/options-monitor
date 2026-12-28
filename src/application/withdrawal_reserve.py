@@ -2,7 +2,9 @@
 from concurrent.futures import CancelledError
 from contextlib import contextmanager
 from datetime import date, datetime, timedelta, timezone
+from decimal import Decimal, InvalidOperation
 import json
+from math import isfinite
 import sqlite3
 from pathlib import Path
 
@@ -192,18 +194,37 @@ def observe(*, cfg, account, account_id, environment, gateway, funds_usable=True
 
 
 def pending_cash_component(balance_rows):
-    """Validate the aggregate pending field before any settlement can be released."""
-    from math import isfinite
-
+    """Validate the signed aggregate pending_asset field (positive, zero, or negative)."""
     if len(balance_rows) != 1:
         raise ValueError("pending snapshot missing")
     row = balance_rows[0]
-    currency = str(row.get("currency"))
+    currency = str(row.get("currency") or "").strip().upper()
     currency = "CNY" if currency in {"CNH", "RMB"} else currency
-    pending = float(row["pending_asset"])
-    if isinstance(row["pending_asset"], bool) or currency not in {"CNY", "USD", "HKD"} or not isfinite(pending) or pending < 0:
+    if "pending_asset" not in row:
+        raise ValueError("pending_asset missing")
+    raw_pending = row["pending_asset"]
+    if raw_pending is None or isinstance(raw_pending, bool):
+        raise ValueError("invalid pending")
+    if isinstance(raw_pending, str) and raw_pending.strip().upper() in {"", "-", "N/A"}:
+        raise ValueError("invalid pending")
+    try:
+        pending_dec = Decimal(str(raw_pending))
+    except (InvalidOperation, ValueError, TypeError) as exc:
+        raise ValueError("invalid pending") from exc
+    if not pending_dec.is_finite():
+        raise ValueError("invalid pending")
+    pending = float(pending_dec)
+    if currency not in {"CNY", "USD", "HKD"} or not isfinite(pending):
         raise ValueError("invalid pending")
     return currency, pending
+
+
+def _dec_sum(a, b) -> float:
+    return float(Decimal(str(a)) + Decimal(str(b)))
+
+
+def _dec_sub(a, b) -> float:
+    return float(Decimal(str(a)) - Decimal(str(b)))
 
 
 def apply(context, summary, balance_rows):
@@ -215,18 +236,80 @@ def apply(context, summary, balance_rows):
     except (KeyError, TypeError, ValueError):
         summary.update(status="unavailable", reason="pending_asset_unavailable")
         return
+
+    # Preserve strict separation between native cash breakdown and display-currency aggregates.
+    if isinstance(context.get("cash_native_by_currency"), dict):
+        native = dict(context["cash_native_by_currency"])
+    else:
+        native = dict(context.get("cash_by_currency") or {})
+        for ccy, comps in (context.get("cash_components_by_currency") or {}).items():
+            if isinstance(comps, dict) and "fund_assets" in comps:
+                native[ccy] = _dec_sub(native.get(ccy, 0.0), comps["fund_assets"])
+    aggregate_by_disp: dict[str, dict[str, float]] = {
+        ccy: dict(parts)
+        for ccy, parts in (context.get("cash_aggregate_by_display_currency") or {}).items()
+        if isinstance(parts, dict)
+    }
+    if not aggregate_by_disp:
+        for ccy, comps in (context.get("cash_components_by_currency") or {}).items():
+            if isinstance(comps, dict) and "fund_assets" in comps:
+                aggregate_by_disp.setdefault(ccy, {})["fund_assets"] = float(comps["fund_assets"])
+    aggregate_by_disp.setdefault(currency, {})["pending_asset"] = pending
+    aggregate_totals = {
+        ccy: float(sum((Decimal(str(v)) for v in parts.values()), Decimal("0")))
+        for ccy, parts in aggregate_by_disp.items()
+    }
+    context["cash_native_by_currency"] = native
+    context["cash_aggregate_by_display_currency"] = aggregate_by_disp
+    context["cash_aggregate_total_by_display_currency"] = aggregate_totals
+    context["cash_display_currency"] = currency
+
     gross = dict(context["cash_by_currency"])
-    gross[currency] = gross.get(currency, 0) + pending
+    gross[currency] = _dec_sum(gross.get(currency, 0), pending)
     context["cash_gross_by_currency"] = gross
     context["cash_components_by_currency"].setdefault(currency, {})["pending_asset"] = pending
+
+    native_effective = dict(native)
     effective = dict(gross)
     for ccy, amount in summary.get("reserved_by_currency", {}).items():
-        effective[ccy] = effective.get(ccy, 0) - amount
+        effective[ccy] = _dec_sub(effective.get(ccy, 0), amount)
+        native_effective[ccy] = _dec_sub(native_effective.get(ccy, 0), amount)
         context["cash_components_by_currency"].setdefault(ccy, {})["withdrawal_reserve"] = -amount
+    context["cash_native_effective_by_currency"] = native_effective
     context["cash_by_currency"] = effective
     for ccy, amount in effective.items():
         context["cash_capacity_by_currency"].setdefault(ccy, {})["amount"] = amount
     context["cash_source"] = "futu_cash_with_pending_and_withdrawals"
+
+
+def verify_current_withdrawal_state_local(*, account, context, runtime_root):
+    """Local read-only verification against durable withdrawal_reserves.sqlite3 (zero network/writes)."""
+    if context.get("portfolio_source_name") != "futu":
+        return
+    reserve = context.get("withdrawal_reserve")
+    if not isinstance(reserve, dict) or reserve.get("status") != "available":
+        raise ValueError("withdrawal reserve unavailable; repreview required")
+    expected = reserve.get("state_fingerprint")
+    if not expected:
+        raise ValueError("withdrawal evidence missing; repreview required")
+    if not runtime_root:
+        raise ValueError("withdrawal runtime_root missing; repreview required")
+    authority = context.get("capacity_authority") or {}
+    expected_binding = f'futu:{authority.get("trd_env")}:{authority.get("futu_account_id")}'
+    path = Path(runtime_root) / "output_shared" / "state" / "withdrawal_reserves.sqlite3"
+    with transaction(path, persist=False) as conn:
+        stored = read_state(conn, account)
+    if stored is None:
+        # An account with empty persisted records may have had zero withdrawals and no DB file yet.
+        empty_fp = reserve_summary({"binding": expected_binding, "records": {}, "claimed": {}})["state_fingerprint"]
+        if expected != empty_fp:
+            raise ValueError("durable withdrawal state missing; repreview required")
+        return
+    if stored.get("binding") != expected_binding:
+        raise ValueError("withdrawal physical binding changed; repreview required")
+    current_summary = reserve_summary(stored)
+    if current_summary["status"] != "available" or current_summary["state_fingerprint"] != expected:
+        raise ValueError("withdrawal state changed; repreview required")
 
 
 def verify_current_withdrawals(*, cfg, account, context, runtime_root, client=None, now=None):

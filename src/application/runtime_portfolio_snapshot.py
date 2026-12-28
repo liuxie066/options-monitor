@@ -100,7 +100,8 @@ SECTION_NAMES = tuple("ledger_projection broker_cash broker_positions cash_occup
 SECTION_SCHEMA_VERSIONS = {name: f"runtime_portfolio_snapshot.{name}.v1" for name in SECTION_NAMES}
 BROKER_CASH_SCHEMA_V1 = SECTION_SCHEMA_VERSIONS["broker_cash"]
 BROKER_CASH_SCHEMA_V2 = "runtime_portfolio_snapshot.broker_cash.v2"
-SECTION_SCHEMA_VERSIONS["broker_cash"] = "runtime_portfolio_snapshot.broker_cash.v3"
+BROKER_CASH_SCHEMA_V3 = "runtime_portfolio_snapshot.broker_cash.v3"
+SECTION_SCHEMA_VERSIONS["broker_cash"] = "runtime_portfolio_snapshot.broker_cash.v4"
 BROKER_POSITIONS_SCHEMA_V1 = SECTION_SCHEMA_VERSIONS["broker_positions"]
 SECTION_SCHEMA_VERSIONS["broker_positions"] = "runtime_portfolio_snapshot.broker_positions.v2"
 SOURCE_OWNERS = tuple("broker_portfolio candidate_results ledger_projection required_data".split())
@@ -175,6 +176,17 @@ SECTION_FACT_KEYS["broker_cash"] += tuple(
 
 BROKER_CASH_V2_FACT_KEYS = SECTION_FACT_KEYS["broker_cash"]
 SECTION_FACT_KEYS["broker_cash"] += ("withdrawal_reserve", "cash_gross_by_currency")
+
+BROKER_CASH_V3_FACT_KEYS = SECTION_FACT_KEYS["broker_cash"]
+SECTION_FACT_KEYS["broker_cash"] += (
+    "assignment_cash_reserve",
+    "reserve_runtime_root",
+    "cash_native_by_currency",
+    "cash_native_effective_by_currency",
+    "cash_aggregate_by_display_currency",
+    "cash_aggregate_total_by_display_currency",
+    "cash_display_currency",
+)
 
 
 def _positions_completeness(context: Mapping[str, Any]) -> dict[str, Any]:
@@ -277,7 +289,12 @@ def project_ledger_projection_facts(
 
 def project_broker_cash_facts(source: Mapping[str, Any], *, version: str | None = None) -> dict[str, Any]:
     source = _mapping(source, "broker portfolio")
-    keys = BROKER_CASH_V2_FACT_KEYS if version == BROKER_CASH_SCHEMA_V2 else SECTION_FACT_KEYS["broker_cash"]
+    if version == BROKER_CASH_SCHEMA_V2:
+        keys = BROKER_CASH_V2_FACT_KEYS
+    elif version == BROKER_CASH_SCHEMA_V3:
+        keys = BROKER_CASH_V3_FACT_KEYS
+    else:
+        keys = SECTION_FACT_KEYS["broker_cash"]
     return {**_project_required(source, BROKER_CASH_V1_FACT_KEYS),
             **{key: source.get(key) for key in keys if key not in BROKER_CASH_V1_FACT_KEYS}}
 
@@ -977,7 +994,7 @@ def _section(value: Any, name: str, account: str) -> dict[str, Any]:
     version = row.get("schema_version")
     legacy_version = {"broker_cash": BROKER_CASH_SCHEMA_V1, "broker_positions": BROKER_POSITIONS_SCHEMA_V1}.get(name)
     if (version != SECTION_SCHEMA_VERSIONS[name] and (legacy_version is None or version != legacy_version)
-            and not (name == "broker_cash" and version == BROKER_CASH_SCHEMA_V2)):
+            and not (name == "broker_cash" and version in {BROKER_CASH_SCHEMA_V2, BROKER_CASH_SCHEMA_V3})):
         _fail("SECTION_SCHEMA_INVALID", f"{name} schema is invalid")
     facts = (
         _source_status_facts(row.get("facts"))
@@ -1036,6 +1053,8 @@ def _validated_section_facts(name: str, value: Any, *, version: str | None = Non
     keys = BROKER_CASH_V1_FACT_KEYS if name == "broker_cash" and version == BROKER_CASH_SCHEMA_V1 else SECTION_FACT_KEYS.get(name)
     if name == "broker_cash" and version == BROKER_CASH_SCHEMA_V2:
         keys = BROKER_CASH_V2_FACT_KEYS
+    elif name == "broker_cash" and version == BROKER_CASH_SCHEMA_V3:
+        keys = BROKER_CASH_V3_FACT_KEYS
     if keys is None:
         _fail("SECTION_INVALID", f"unsupported section {name}")
     facts = _mapping(value, f"sections.{name}.facts", set(keys))

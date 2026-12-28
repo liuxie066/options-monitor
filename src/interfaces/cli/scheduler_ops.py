@@ -52,7 +52,8 @@ def add_scheduler_commands(subparsers: Any, *, scheduler_subcommand_mode: bool =
     sell_put_cash.add_argument("--config", "--config-path", dest="config", default=None)
     sell_put_cash.add_argument("--config-key", choices=("us", "hk"), default=None)
     sell_put_cash.add_argument("--data-config", default=None)
-    sell_put_cash.add_argument("--market", "--broker", dest="market", default="富途")
+    sell_put_cash.add_argument("--market", dest="market", default=None)
+    sell_put_cash.add_argument("--broker", dest="broker", default=None)
     sell_put_cash.add_argument("--account", default=None)
     sell_put_cash.add_argument("--format", choices=("text", "json"), default="text")
     sell_put_cash.add_argument("--top", type=int, default=10)
@@ -125,16 +126,22 @@ def handle_scheduler_command(
         resolved_config = args.config
         if not resolved_config and getattr(args, "config_key", None):
             resolved_config = str(resolve_runtime_config_path(config_key=args.config_key))
-        payload = query_sell_put_cash_fn(
-            config=resolved_config,
-            data_config=args.data_config,
-            market=args.market,
-            account=args.account,
-            output_format="json" if is_json_mode() else args.format,
-            top=args.top,
-            no_exchange_rates=bool(args.no_exchange_rates),
-            out_dir=args.out_dir or str((runtime_root / "output_shared" / "state").resolve()),
-        )
+        try:
+            payload = query_sell_put_cash_fn(
+                config=resolved_config,
+                data_config=args.data_config,
+                market=args.market,
+                broker=getattr(args, "broker", None),
+                account=args.account,
+                output_format="json" if is_json_mode() else args.format,
+                top=args.top,
+                no_exchange_rates=bool(args.no_exchange_rates),
+                out_dir=args.out_dir or str((runtime_root / "output_shared" / "state").resolve()),
+            )
+        except ValueError as exc:
+            if "account_broker_conflict" in str(exc):
+                raise AgentToolError(code="CONFIG_ERROR", message=str(exc)) from exc
+            raise
         if is_json_mode() and isinstance(payload, dict):
             return emit_json(payload)
         return 0

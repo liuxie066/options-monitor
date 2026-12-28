@@ -567,6 +567,8 @@ def assemble_daily_decision_brief(
         portfolio_context=portfolio_context,
         option_positions_context=option_positions_context,
         data_gaps=data_gaps,
+        runtime_root=base_path,
+        account=account_norm,
     )
 
     metrics = _load_json_artifact(
@@ -1501,17 +1503,70 @@ def _brief_position_context(
             raise ValueError("untrusted brief position snapshot")
         if fingerprint == context.get("decision_state_fingerprint"):
             return context
-        observed = _parse_datetime(snapshot.get("source_observed_at"))
-        if observed is None:
-            raise ValueError("missing brief position observation time")
-        return build_position_risk_context(
-            [], broker=broker, account=account, rates=context.get("exchange_rates"),
-            decision_snapshot=snapshot, observed_at=observed,
-            lifecycle_now_ms=int(observed.timestamp() * 1000),
-        )
+        # Never pair a refreshed ledger position snapshot with an older frozen cash snapshot.
+        return {
+            "decision_snapshot_status": "snapshot_mismatch",
+            "cash_position_snapshot_mismatch": True,
+            "snapshot_mismatch_reason": "cash_position_snapshot_mismatch",
+            "stale_decision_state_fingerprint": context.get("decision_state_fingerprint"),
+            "current_decision_state_fingerprint": fingerprint,
+            "exchange_rates": context.get("exchange_rates"),
+        }
     except Exception:
         # Keep the run FX evidence for cash, but expose no stale collateral or pending amounts.
-        return {"decision_snapshot_status": "snapshot_unavailable"}
+        return {
+            "decision_snapshot_status": "snapshot_unavailable",
+            "exchange_rates": context.get("exchange_rates"),
+        }
+
+
+def _layered_cash_matches_fallback(
+    native_cash: Mapping[str, float] | None,
+    aggregate_cash: Mapping[str, float] | None,
+    fallback_cash: Mapping[str, float] | None,
+) -> bool:
+    if native_cash is None or aggregate_cash is None or fallback_cash is None:
+        return False
+    from decimal import Decimal
+
+    all_ccys = set(native_cash) | set(aggregate_cash) | set(fallback_cash)
+    for ccy in all_ccys:
+        layered = Decimal(str(native_cash.get(ccy, 0.0))) + Decimal(str(aggregate_cash.get(ccy, 0.0)))
+        fallback = Decimal(str(fallback_cash.get(ccy, 0.0)))
+        if abs(layered - fallback) > Decimal("1e-6"):
+            return False
+    return True
+
+
+def _sum_layered_cash_to_cny(
+    *,
+    native_cash: Mapping[str, float] | None,
+    aggregate_cash: Mapping[str, float] | None,
+    fallback_cash: Mapping[str, float] | None,
+    usdcny_rate: float | None,
+    cny_per_hkd_rate: float | None,
+) -> float | None:
+    if _layered_cash_matches_fallback(native_cash, aggregate_cash, fallback_cash):
+        native_cny = sum_by_currency_to_cny(
+            native_cash or {},
+            usdcny_exchange_rate=usdcny_rate,
+            cny_per_hkd_exchange_rate=cny_per_hkd_rate,
+        )
+        agg_cny = sum_by_currency_to_cny(
+            aggregate_cash or {},
+            usdcny_exchange_rate=usdcny_rate,
+            cny_per_hkd_exchange_rate=cny_per_hkd_rate,
+        )
+        if native_cny is None or agg_cny is None:
+            return None
+        from decimal import Decimal
+
+        return float(Decimal(str(native_cny)) + Decimal(str(agg_cny)))
+    return sum_by_currency_to_cny(
+        fallback_cash or {},
+        usdcny_exchange_rate=usdcny_rate,
+        cny_per_hkd_exchange_rate=cny_per_hkd_rate,
+    )
 
 
 def _build_funds(
@@ -1520,12 +1575,24 @@ def _build_funds(
     option_positions_context: Mapping[str, Any],
     data_gaps: list[dict[str, Any]],
     display_fx_context: tuple[dict[str, Any], bool, str] | None = None,
+    runtime_root: Path | None = None,
+    account: str | None = None,
 ) -> tuple[dict[str, Any], bool]:
-    from src.application.portfolio_context_service import withdrawal_reserve_is_usable
+    from decimal import Decimal
+    from src.application.assignment_cash_reserve_bridge import verify_current_futu_reserves_readonly
+    from src.application.portfolio_context_service import (
+        assignment_cash_reserve_is_usable,
+        withdrawal_reserve_is_usable,
+    )
 
     effective_cash = _currency_amounts(portfolio_context.get("cash_by_currency"))
     cash_total = _currency_amounts(portfolio_context.get("cash_gross_by_currency", portfolio_context.get("cash_by_currency")))
+    cash_native = _currency_amounts(portfolio_context.get("cash_native_by_currency"))
+    cash_native_effective = _currency_amounts(portfolio_context.get("cash_native_effective_by_currency"))
+    cash_aggregate_total = _currency_amounts(portfolio_context.get("cash_aggregate_total_by_display_currency"))
+    cash_power = _currency_amounts(portfolio_context.get("cash_power_by_currency"))
     withdrawal_usable = withdrawal_reserve_is_usable(portfolio_context)
+    assignment_usable = assignment_cash_reserve_is_usable(portfolio_context)
     portfolio_as_of = _parse_datetime(portfolio_context.get("cash_source_observed_at"))
     cash_total_reliable = cash_snapshot_is_usable(portfolio_context)
     if not cash_total_reliable:
@@ -1537,33 +1604,108 @@ def _build_funds(
             }
         )
 
-    secured = _currency_amounts(option_positions_context.get("cash_secured_total_by_ccy"))
-    option_as_of = _parse_datetime(option_positions_context.get("as_of_utc"))
-    unavailable = cash_secured_unavailable_for_cash_snapshot(
+    snapshot_mismatch = (
+        option_positions_context.get("decision_snapshot_status") == "snapshot_mismatch"
+        or bool(option_positions_context.get("cash_position_snapshot_mismatch"))
+    )
+    account_label = (
+        str(account or "").strip().lower()
+        or (
+            str((option_positions_context.get("filters") or {}).get("account") or "").strip().lower()
+            if isinstance(option_positions_context.get("filters"), Mapping)
+            else ""
+        )
+        or str(option_positions_context.get("account") or "").strip().lower()
+        or (
+            str((portfolio_context.get("filters") or {}).get("account") or "").strip().lower()
+            if isinstance(portfolio_context.get("filters"), Mapping)
+            else ""
+        )
+        or str(portfolio_context.get("account") or "").strip().lower()
+        or (
+            str((portfolio_context.get("assignment_cash_reserve") or {}).get("account") or "").strip().lower()
+            if isinstance(portfolio_context.get("assignment_cash_reserve"), Mapping)
+            else ""
+        )
+    ) or None
+
+    # Verify independent reserve stores & live ledger (mode=ro) against frozen portfolio_context.
+    # Caller's live runtime_root ALWAYS takes precedence over frozen reserve_runtime_root.
+    if (
+        not snapshot_mismatch
+        and portfolio_context.get("portfolio_source_name") == "futu"
+        and account_label
+    ):
+        effective_root = (
+            runtime_root
+            if runtime_root is not None
+            else portfolio_context.get("reserve_runtime_root")
+        )
+        if effective_root is not None:
+            try:
+                verify_current_futu_reserves_readonly(
+                    account=account_label,
+                    context=portfolio_context,
+                    runtime_root=effective_root,
+                    decision_state_fingerprint=option_positions_context.get("decision_state_fingerprint"),
+                )
+            except Exception:
+                snapshot_mismatch = True
+
+    asgn_reserve = portfolio_context.get("assignment_cash_reserve")
+    assigned_by_ccy = (
+        _currency_amounts(asgn_reserve.get("reserved_by_currency"))
+        if isinstance(asgn_reserve, Mapping) and assignment_usable and not snapshot_mismatch
+        else None
+    )
+    assigned_blocked = (
+        tuple(asgn_reserve.get("blocked_currencies") or ())
+        if isinstance(asgn_reserve, Mapping) and assignment_usable and not snapshot_mismatch
+        else ()
+    )
+    assigned_unavail_reason = (
+        None
+        if assignment_usable
+        else str((asgn_reserve or {}).get("reason") or "assignment_cash_reserve_unavailable")
+    )
+
+    secured_base = None if snapshot_mismatch else _currency_amounts(option_positions_context.get("cash_secured_total_by_ccy"))
+    secured: dict[str, float] | None = dict(secured_base) if secured_base is not None else None
+    if secured is not None and assigned_by_ccy:
+        for ccy, amt in assigned_by_ccy.items():
+            secured[ccy] = float(Decimal(str(secured.get(ccy, 0.0))) + Decimal(str(amt)))
+    option_as_of = None if snapshot_mismatch else _parse_datetime(option_positions_context.get("as_of_utc"))
+    unavailable = None if snapshot_mismatch else cash_secured_unavailable_for_cash_snapshot(
         dict(option_positions_context), dict(portfolio_context)
     )
     ledger = option_positions_context.get("ledger")
-    unavailable_reliable = unavailable is None or (isinstance(unavailable, Mapping) and not unavailable)
-    ledger_reliable = ledger is None or (
-        isinstance(ledger, Mapping) and not bool(ledger.get("fail_closed"))
+    unavailable_reliable = (not snapshot_mismatch) and (
+        unavailable is None or (isinstance(unavailable, Mapping) and not unavailable)
     )
-    secured_source_reliable = secured is not None and option_as_of is not None and ledger_reliable
-    unavailable_by_ccy = option_positions_context.get("cash_secured_unavailable_by_ccy")
+    ledger_reliable = (not snapshot_mismatch) and (
+        ledger is None or (isinstance(ledger, Mapping) and not bool(ledger.get("fail_closed")))
+    )
+    secured_source_reliable = (
+        (not snapshot_mismatch)
+        and secured is not None
+        and option_as_of is not None
+        and ledger_reliable
+    )
+    unavailable_by_ccy = {} if snapshot_mismatch else option_positions_context.get("cash_secured_unavailable_by_ccy")
     as_of_values = [item for item in (portfolio_as_of, option_as_of) if item is not None]
     occupancy_ledger_error = (
-        None
-        if secured_source_reliable
+        "cash_position_snapshot_mismatch"
+        if snapshot_mismatch
         else (
-            "option_positions_as_of_missing"
-            if option_as_of is None
-            else ("option_position_ledger_unavailable" if not ledger_reliable else "option_cash_secured_unavailable")
+            None
+            if secured_source_reliable
+            else (
+                "option_positions_as_of_missing"
+                if option_as_of is None
+                else ("option_position_ledger_unavailable" if not ledger_reliable else "option_cash_secured_unavailable")
+            )
         )
     )
-    account_label = (
-        str((option_positions_context.get("filters") or {}).get("account") or "").strip().lower()
-        if isinstance(option_positions_context.get("filters"), Mapping)
-        else ""
-    ) or None
     occupancy = project_cash_occupancy(
         account=account_label,
         cash_by_currency=effective_cash if (cash_total_reliable and withdrawal_usable) else None,
@@ -1571,6 +1713,10 @@ def _build_funds(
         cash_usable=cash_total_reliable,
         withdrawal_usable=withdrawal_usable,
         ledger_error=occupancy_ledger_error,
+        assigned_by_currency=assigned_by_ccy,
+        assigned_blocked_currencies=assigned_blocked,
+        assigned_usable=assignment_usable,
+        assigned_unavailable_reason=assigned_unavail_reason,
         now_utc=max(as_of_values) if as_of_values else None,
         market_day_status_fn=scheduled_market_day_status,
     )
@@ -1578,15 +1724,34 @@ def _build_funds(
     secured_reliable = (
         secured_source_reliable
         and unavailable_reliable
+        and assignment_usable
         and not occupancy.blocked_currencies
     )
     reason = "ok"
     opening: dict[str, float] = (
         dict(occupancy.conservative_available_by_currency)
-        if cash_total_reliable and withdrawal_usable and secured_source_reliable
+        if cash_total_reliable and withdrawal_usable and assignment_usable and secured_source_reliable
         else {}
     )
-    if not secured_reliable:
+    if snapshot_mismatch:
+        reason = "cash_position_snapshot_mismatch"
+        data_gaps.append(
+            {
+                "scope": "funds",
+                "kind": "option_opening_available",
+                "reason": "cash_position_snapshot_mismatch",
+            }
+        )
+    elif not assignment_usable:
+        reason = assigned_unavail_reason or "assignment_cash_reserve_unavailable"
+        data_gaps.append(
+            {
+                "scope": "funds",
+                "kind": "option_opening_available",
+                "reason": reason,
+            }
+        )
+    elif not secured_reliable:
         if reason == "ok":
             reason = "option_cash_secured_unavailable"
         data_gaps.append(
@@ -1609,10 +1774,12 @@ def _build_funds(
     cny_per_hkd_rate = _number(rates.get("HKDCNY"))
     cash_total_cny: float | None = None
     if cash_total_reliable:
-        cash_total_cny = sum_by_currency_to_cny(
-            cash_total or {},
-            usdcny_exchange_rate=usdcny_rate,
-            cny_per_hkd_exchange_rate=cny_per_hkd_rate,
+        cash_total_cny = _sum_layered_cash_to_cny(
+            native_cash=cash_native,
+            aggregate_cash=cash_aggregate_total,
+            fallback_cash=cash_total,
+            usdcny_rate=usdcny_rate,
+            cny_per_hkd_rate=cny_per_hkd_rate,
         )
     if cash_total_cny is None:
         data_gaps.append({"scope": "funds", "kind": "cash_total_cny", "reason": "cash_total_cny_unavailable"})
@@ -1625,13 +1792,32 @@ def _build_funds(
     )
     opening_cny: float | None = None
     if cash_total_cny is not None and secured_total_cny is not None and withdrawal_usable:
-        effective_cny = sum_by_currency_to_cny(
-            effective_cash or {}, usdcny_exchange_rate=usdcny_rate,
-            cny_per_hkd_exchange_rate=cny_per_hkd_rate,
+        effective_cny = _sum_layered_cash_to_cny(
+            native_cash=cash_native_effective,
+            aggregate_cash=cash_aggregate_total,
+            fallback_cash=effective_cash,
+            usdcny_rate=usdcny_rate,
+            cny_per_hkd_rate=cny_per_hkd_rate,
         )
-        opening_cny = effective_cny - secured_total_cny if effective_cny is not None else None
+        if effective_cny is not None:
+            from decimal import Decimal
+
+            opening_cny = float(Decimal(str(effective_cny)) - Decimal(str(secured_total_cny)))
+    cash_power_total_cny = (
+        sum_by_currency_to_cny(
+            cash_power,
+            usdcny_exchange_rate=usdcny_rate,
+            cny_per_hkd_exchange_rate=cny_per_hkd_rate,
+        ) if cash_power else None
+    )
+    cash_sources_for_fx = (
+        (cash_native or {}, cash_aggregate_total or {})
+        if _layered_cash_matches_fallback(cash_native, cash_aggregate_total, cash_total)
+        else (cash_total or {},)
+    )
     needed_pairs = {
-        f"{currency}CNY" for amounts in (cash_total or {}, secured or {})
+        f"{currency}CNY"
+        for amounts in (*cash_sources_for_fx, secured or {})
         for currency, amount in amounts.items() if currency in {"USD", "HKD"} and amount
     }
     pairs = display_fx.get("pairs") if isinstance(display_fx.get("pairs"), Mapping) else {}
@@ -1655,9 +1841,22 @@ def _build_funds(
         {
             "as_of_utc": max(as_of_values).astimezone(timezone.utc).isoformat() if as_of_values else "",
             "cash_total_by_currency": (cash_total or {}) if cash_total_reliable else {},
+            **({"cash_native_by_currency": dict(cash_native)}
+               if cash_total_reliable and cash_native is not None else {}),
+            **({"cash_aggregate_by_display_currency": dict(portfolio_context.get("cash_aggregate_by_display_currency") or {})}
+               if cash_total_reliable and isinstance(portfolio_context.get("cash_aggregate_by_display_currency"), Mapping) else {}),
+            **({"cash_aggregate_total_by_display_currency": dict(cash_aggregate_total)}
+               if cash_total_reliable and cash_aggregate_total is not None else {}),
+            **({"cash_display_currency": portfolio_context.get("cash_display_currency")}
+               if cash_total_reliable and portfolio_context.get("cash_display_currency") else {}),
+            **({"cash_power_by_currency": dict(cash_power)} if cash_power else {}),
+            **({"cash_power_total_cny": cash_power_total_cny} if cash_power_total_cny is not None else {}),
             "cash_snapshot": portfolio_context.get("cash_snapshot"),
             "assignment_pending": portfolio_context.get("assignment_pending"),
             "withdrawal_reserve": portfolio_context.get("withdrawal_reserve"),
+            **({"assignment_cash_reserve": dict(asgn_reserve)} if isinstance(asgn_reserve, Mapping) else {}),
+            **({"temporary_double_suppression_notice": asgn_reserve.get("temporary_double_suppression_notice")}
+               if isinstance(asgn_reserve, Mapping) and asgn_reserve.get("temporary_double_suppression_notice") else {}),
             **({"cash_secured_unavailable_by_symbol": dict(unavailable)}
                if isinstance(unavailable, Mapping) and unavailable else {}),
             "cash_secured_unavailable_by_ccy": dict(unavailable_by_ccy) if isinstance(unavailable_by_ccy, Mapping) else {},

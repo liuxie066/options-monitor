@@ -56,7 +56,7 @@ def correction(*, cfg, account, account_id, environment, gateway=None, gateway_f
         funds = None
         if action == "settle":
             funds = gateway.get_account_balance(acc_id=account_id, trd_env=environment,
-                                               currency="CNH", refresh_cache=False)
+                                               currency="CNH", refresh_cache=True)
             if hasattr(funds, "to_dict"):
                 funds = funds.to_dict("records")
             if not isinstance(funds, list) or len(funds) != 1:

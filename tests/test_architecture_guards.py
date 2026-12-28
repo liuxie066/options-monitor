@@ -547,6 +547,7 @@ def test_bot_tool_names_are_registry_or_inbound_surfaces() -> None:
 
     registry_names = set(tool_names())
     inbound_operation_surfaces = {
+        "inbound.assignment_reserve",
         "inbound.manual_trade",
         "inbound.model",
         "inbound.monitor_run",
