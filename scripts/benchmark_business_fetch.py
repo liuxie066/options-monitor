@@ -97,7 +97,9 @@ class Harness:
         self.cfg["accounts"] = ["lx", "sy"]
         self.cfg["account_settings"]["sy"] = {"futu": {"account_id": "456", "trd_env": "REAL"}}
         self.state = root / "output_accounts/lx/state"
-        self.repo = SimpleNamespace()
+        from src.application.ledger.api import open_position_ledger
+
+        self.repo = open_position_ledger(root / "data.json", runtime_root=root)
         self.fx_snapshot = {"calendar": fx.CALENDAR_EVIDENCE, "pairs": {
             pair: {"rate": rate, "source": "tencent_quote", "quote_at_utc": NOW.isoformat(),
                    "observed_at_utc": NOW.isoformat()}

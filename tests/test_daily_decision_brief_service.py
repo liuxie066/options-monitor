@@ -3405,20 +3405,23 @@ def test_brief_rechecks_ledger_before_rendering_funds(tmp_path, monkeypatch):
     source = _prepare_tick_notification_sources(request, {}).sources[("lx", "HK")]
     brief = source["persisted"]["brief"]
     funds = brief["funds"]
+    # Ban pairing stale frozen cash with refreshed ledger positions.
     assert funds["cash_total_by_currency"] == {"HKD": 480_000}
-    assert funds["option_opening_reliable"] is True
-    assert funds["cash_secured_total_cny"] == 268_000 * 0.9
-    assert funds["option_opening_available_by_currency"] == {"HKD": 212_000}
-    assert funds["cash_secured_pending_by_symbol_by_ccy"] == {}
+    assert funds["cash_total_reliable"] is True
+    assert funds["option_opening_reliable"] is False
+    assert funds["reason"] == "cash_position_snapshot_mismatch"
+    assert funds["cash_secured_total_cny"] is None
+    assert funds["option_opening_available_cny"] is None
+    assert funds["option_opening_available_by_currency"] == {}
+    assert any(
+        gap.get("scope") == "funds" and gap.get("reason") == "cash_position_snapshot_mismatch"
+        for gap in brief.get("data_gaps") or []
+    )
     assert funds["fx_snapshot_sha256"] == "a" * 64
-    selection = select_daily_brief_notification(brief, delivery_kind="fixed_report")
-    for message in (selection["text"], "\n".join(selection["markdown_blocks"])):
-        assert "可用于期权开仓" in message and "¥190,800.00" in message
-        assert "归属未定" not in message and "¥162,000.00" not in message
     assert path.read_text() == json.dumps(old)
 
 
-@pytest.mark.parametrize("failure", ["read", "untrusted", "projection"])
+@pytest.mark.parametrize("failure", ["read", "untrusted", "mismatch"])
 def test_brief_rechecks_ledger_failure_keeps_cash_only(tmp_path, monkeypatch, failure):
     from src.application import daily_decision_brief_service as service
 
@@ -3441,16 +3444,17 @@ def test_brief_rechecks_ledger_failure_keeps_cash_only(tmp_path, monkeypatch, fa
 
     def project(*args, **kwargs):
         calls.append("projection")
-        raise ValueError("invalid projection")
+        raise AssertionError("stale cash must never pair with rebuilt positions")
 
     monkeypatch.setattr(service, "read_position_query_ledger", read)
     monkeypatch.setattr(service, "build_position_risk_context", project)
     brief = _assemble(tmp_path)
-    assert calls == (["read", "projection"] if failure == "projection" else ["read"])
+    assert calls == ["read"]
     funds = brief["funds"]
     assert funds["cash_total_reliable"] is True
     assert funds["option_opening_reliable"] is False
     assert funds["option_opening_available_by_currency"] == {}
     assert funds["cash_secured_total_cny"] is funds["option_opening_available_cny"] is None
     assert funds["cash_secured_pending_by_symbol_by_ccy"] == {}
-    assert funds["reason"] == "option_cash_secured_unavailable"
+    expected_reason = "cash_position_snapshot_mismatch" if failure == "mismatch" else "option_cash_secured_unavailable"
+    assert funds["reason"] == expected_reason

@@ -128,6 +128,14 @@ def withdrawal_reserve_is_usable(context: Mapping[str, Any]) -> bool:
     return isinstance(reserve, Mapping) and reserve.get("status") == "available"
 
 
+def assignment_cash_reserve_is_usable(context: Mapping[str, Any]) -> bool:
+    """Keep assignment debit-confirmation reserve qualification explicit and fail closed for Futu."""
+    reserve = context.get("assignment_cash_reserve")
+    if reserve is None:
+        return context.get("portfolio_source_name") != "futu"
+    return isinstance(reserve, Mapping) and reserve.get("status") == "available"
+
+
 def _expected_capacity_authority(config: Mapping[str, Any], *, account: str | None) -> dict[str, Any]:
     if resolve_account_type(dict(config), account=account) == "longbridge":
         settings = resolve_account_longbridge_settings(config, account=account)
@@ -180,10 +188,14 @@ def cash_snapshot_evidence(context: Mapping[str, Any]) -> dict[str, Any]:
     keys = (
         "portfolio_source_name", "capacity_authority", "capacity_identity_hash",
         "filters", "source_account_identifiers", "cash_by_currency",
+        "cash_native_by_currency", "cash_native_effective_by_currency",
+        "cash_aggregate_by_display_currency", "cash_aggregate_total_by_display_currency",
+        "cash_display_currency",
         "cash_balance_reliable", "cash_balance_unavailable_by_row",
         "cash_source_observed_at", "cash_source_observation_status",
         "source_observation_status", "cash_provider_error",
-        "assignment_pending", "withdrawal_reserve", "cash_gross_by_currency",
+        "assignment_pending", "withdrawal_reserve", "assignment_cash_reserve",
+        "reserve_runtime_root", "cash_gross_by_currency",
     )
     snapshot = context.get("cash_snapshot")
     return {**{key: deepcopy(context[key]) for key in keys if key in context},

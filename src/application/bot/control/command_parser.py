@@ -41,6 +41,8 @@ _KNOWN_SLASH_COMMANDS = frozenset(
         "symbol_add",
         "pending_operations",
         "attribution_preview",
+        "assignment_reserve_list",
+        "assignment_reserve_preview",
         "manual_trade_open",
         "manual_trade_close",
         "manual_expiry",
@@ -153,6 +155,64 @@ def parse_bot_control_command(
             raise AgentToolError(code="INPUT_ERROR", message="格式：/attribute <账户> <execution_key> <ordinary|wheel> [target_id]；多分支 Wheel 用逗号列出每张合约的分支 ID。")
         return _intent("attribution_preview", {"account": args[0], "execution_key": args[1], "action": args[2],
                                                **({"target_id": args[3]} if len(args) == 4 else {})})
+    if command in _COMMANDS["assignment_reserve_list"]:
+        if len(args) == 2 and args[0] in account_set and args[1] == "list":
+            return _intent("assignment_reserve_list", {"account": args[0]})
+        if len(args) in {4, 5} and args[0] in account_set and args[1] == "preview-resolve-delivery":
+            resolution_map = {"confirm-sent": "confirm_sent", "mark-failed": "mark_failed"}
+            res_val = resolution_map.get(args[3].strip().lower())
+            if res_val == "confirm_sent":
+                msg_id = args[4].strip() if len(args) == 5 else ""
+                if not msg_id:
+                    raise AgentToolError(
+                        code="INPUT_ERROR",
+                        message="confirm-sent 必须提供飞书 message_id：/assignment-reserve <账户> preview-resolve-delivery <delivery_id> confirm-sent <message_id>",
+                    )
+                return _intent(
+                    "assignment_reserve_preview",
+                    {
+                        "account": args[0],
+                        "action": "resolve_delivery",
+                        "delivery_id": args[2].strip(),
+                        "resolution": res_val,
+                        "provider_message_id": msg_id,
+                    },
+                )
+            if res_val == "mark_failed":
+                if len(args) != 4:
+                    raise AgentToolError(
+                        code="INPUT_ERROR",
+                        message="mark-failed 不接受额外参数：/assignment-reserve <账户> preview-resolve-delivery <delivery_id> mark-failed",
+                    )
+                return _intent(
+                    "assignment_reserve_preview",
+                    {
+                        "account": args[0],
+                        "action": "resolve_delivery",
+                        "delivery_id": args[2].strip(),
+                        "resolution": res_val,
+                    },
+                )
+        action_map = {
+            "preview-confirm": "confirm",
+            "preview-undo": "undo",
+            "preview-recover": "recover_to_pending",
+            "preview-restore-exempt": "restore_exempt",
+        }
+        if len(args) >= 3 and args[0] in account_set and args[1] in action_map:
+            event_ids = [item.strip() for token in args[2:] for item in token.split(",") if item.strip()]
+            if event_ids:
+                return _intent(
+                    "assignment_reserve_preview",
+                    {"account": args[0], "action": action_map[args[1]], "event_ids": event_ids},
+                )
+        raise AgentToolError(
+            code="INPUT_ERROR",
+            message=(
+                "格式：/assignment-reserve <账户> "
+                "<list|preview-confirm|preview-undo|preview-recover|preview-resolve-delivery> [参数...]"
+            ),
+        )
     if command in _COMMANDS["manual_trade_open"]:
         return _parse_manual_trade_preview_command(
             command,

@@ -1518,8 +1518,23 @@ def project_assignment_scenario(
         for category, value in sorted(by_category_map.items())
     ]
 
-    if distribution_incomplete:
+    if distribution_incomplete or not cash_complete:
         partial = True
+    if capacity_unavailable_accounts:
+        cap_reasons = (
+            portfolio_evidence.get("capacity_cash_unavailable_reasons")
+            if isinstance(portfolio_evidence.get("capacity_cash_unavailable_reasons"), Mapping)
+            else {}
+        )
+        for acct_unavail in sorted(capacity_unavailable_accounts):
+            reason_detail = str(cap_reasons.get(acct_unavail) or "").strip()
+            msg = (
+                f"{acct_unavail}: Futu cash capacity unavailable ({reason_detail})"
+                if reason_detail
+                else f"{acct_unavail}: cash capacity unavailable"
+            )
+            if msg not in warnings:
+                warnings.append(msg)
     fee_status = "complete" if all_fees_complete else "partial"
     missing_fee_count = sum(1 for item in fee_items if item.get("status") == "missing")
     status = _status_from(unavailable=unavailable, partial=partial)

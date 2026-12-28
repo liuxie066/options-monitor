@@ -341,9 +341,29 @@ def handle_feishu_ws_event(
 
     inbound_kwargs: dict[str, Any] = {"allowed_senders": settings.current_allowed_senders(),
                                       "received_monotonic": received_monotonic}
-    inbound_kwargs['bot_reply_options'] = {'bot_reply_enabled': settings.reply_enabled,
-        'reply_in_thread': settings.reply_in_thread, 'max_reply_chars': settings.max_reply_chars,
-        'reply_sender_identity': settings.app_id}
+    bot_reply_options: dict[str, Any] = {
+        "bot_reply_enabled": settings.reply_enabled,
+        "reply_in_thread": settings.reply_in_thread,
+        "max_reply_chars": settings.max_reply_chars,
+        "reply_sender_identity": settings.app_id,
+        "config_key": settings.config_key,
+        "config_path": settings.config_path,
+    }
+    raw_header = payload.get("header") if isinstance(payload, dict) and isinstance(payload.get("header"), dict) else {}
+    raw_event_type = str(raw_header.get("event_type") or (payload.get("type") if isinstance(payload, dict) else "") or "").strip()
+    if raw_event_type == "card.action.trigger" and settings.app_id and settings.app_secret:
+        from src.infrastructure.feishu_bot import patch_message as _feishu_patch_message
+
+        def _ws_patch_card(**kwargs: Any) -> dict[str, Any]:
+            return _feishu_patch_message(
+                app_id=settings.app_id,
+                app_secret=settings.app_secret,
+                message_id=str(kwargs["message_id"]),
+                content=dict(kwargs["content"]),
+            )
+
+        bot_reply_options["patch_fn"] = _ws_patch_card
+    inbound_kwargs["bot_reply_options"] = bot_reply_options
     if execute_tool_fn is not None:
         inbound_kwargs["execute_tool_fn"] = execute_tool_fn
     if analysis_runner is not None:

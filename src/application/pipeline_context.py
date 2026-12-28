@@ -17,7 +17,12 @@ from pathlib import Path
 from typing import Mapping
 
 from src.application.runtime_paths import resolve_runtime_root
-from src.application.account_config import accounts_from_config, build_account_portfolio_source_plan, resolve_account_broker
+from src.application.account_config import (
+    accounts_from_config,
+    build_account_portfolio_source_plan,
+    resolve_account_broker,
+    resolve_funds_account_broker,
+)
 from src.application.config_loader import resolve_data_config_path
 from src.application.futu_portfolio_context import fetch_futu_portfolio_context
 from src.application.portfolio_assignment_scenario import prepare_position_sizing_evidence
@@ -132,8 +137,15 @@ def load_portfolio_context(
 ) -> dict | None:
     """Best-effort load portfolio context to dict."""
     try:
+        resolved_broker, _ = resolve_funds_account_broker(
+            runtime_config,
+            account=account,
+            requested_broker=market,
+            allow_market_token=True,
+        )
+        runtime_root = resolve_runtime_root(repo_root=base).runtime_root
         ctx = load_account_portfolio_context(
-            market=market,
+            market=resolved_broker,
             account=account,
             state_dir=state_dir,
             log=log,
@@ -141,11 +153,23 @@ def load_portfolio_context(
             portfolio_source=portfolio_source,
             fetch_futu_portfolio_context_fn=fetch_futu_portfolio_context,
             required_position_asset_types=("stock",),
-            exchange_rate_cache_path=(shared_state_dir / "rate_cache.json" if shared_state_dir else shared_exchange_rate_cache_path(resolve_runtime_root(repo_root=base).runtime_root)),
+            exchange_rate_cache_path=(shared_state_dir / "rate_cache.json" if shared_state_dir else shared_exchange_rate_cache_path(runtime_root)),
             **({"exchange_rate_observation": exchange_rate_observation} if exchange_rate_observation is not _PORTFOLIO_FX_NOT_PROVIDED else {}),
             **({"deadline": deadline} if deadline is not None else {}),
             load_json_fn=load_cached_json,
         )
+        if isinstance(ctx, dict) and ctx.get("portfolio_source_name") == "futu":
+            from src.application.assignment_cash_reserve_bridge import attach_futu_assignment_cash_reserve
+
+            ctx = attach_futu_assignment_cash_reserve(
+                context=ctx,
+                account=account,
+                data_config=data_config,
+                cfg=runtime_config,
+                base=base,
+                runtime_root=runtime_root,
+                persist=False,
+            )
         if isinstance(ctx.get("cash_by_currency"), dict) and isinstance(ctx.get("stocks_by_symbol"), dict):
             snap = adapt_holdings_context(ctx)
             _persist_source_snapshot(base, snap)
@@ -198,6 +222,12 @@ def load_option_positions_context(
     )
 
     try:
+        resolved_broker, _ = resolve_funds_account_broker(
+            runtime_config,
+            account=account,
+            requested_broker=market,
+            allow_market_token=True,
+        )
         requested_accounts = (account,) if account else tuple(accounts_from_config(runtime_config, fallback=()))
         if not requested_accounts:
             raise ValueError("aggregate option context requires configured account scope")
@@ -209,7 +239,7 @@ def load_option_positions_context(
                 validate_option_positions_context_account(
                     context,
                     account=account,
-                    broker=market,
+                    broker=resolved_broker,
                 )
                 # The strategy family reaches ``combo_yield_groups`` from the
                 # event layer now (``write-side-definition.md`` §2), so a context
@@ -307,7 +337,7 @@ def load_option_positions_context(
             )
             shared_ctx = build_shared_option_positions_context(
                 records,
-                broker=str(market),
+                broker=str(resolved_broker),
                 rates=rates,
                 decision_snapshots_by_account=decision_snapshots,
             )
@@ -350,7 +380,7 @@ def load_option_positions_context(
         )
         ctx = build_option_positions_context(
             records,
-            broker=str(market),
+            broker=str(resolved_broker),
             account=account,
             rates=rates,
             decision_snapshot=decision_snapshot,
@@ -676,6 +706,11 @@ def build_pipeline_context(
 
     if isinstance(portfolio_ctx, dict):
         portfolio_ctx = dict(portfolio_ctx)
+        if portfolio_ctx.get("portfolio_source_name") == "futu":
+            portfolio_ctx.setdefault(
+                "reserve_runtime_root",
+                str(resolve_runtime_root(repo_root=base).runtime_root),
+            )
         portfolio_ctx.pop("capacity_fx_evidence", None)
         if capacity_fx_evidence is not None:
             capacity_fx_evidence.update(

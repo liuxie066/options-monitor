@@ -786,6 +786,18 @@ def run_worker(request_path: Path) -> int:
                 deadline=deadline,
                 cancelled=stop.is_set,
             )
+            if isinstance(context, dict) and context.get("portfolio_source_name") == "futu":
+                from src.application.assignment_cash_reserve_bridge import attach_futu_assignment_cash_reserve
+
+                context = attach_futu_assignment_cash_reserve(
+                    context=context,
+                    account=account,
+                    data_config=data_config,
+                    cfg=cfg,
+                    base=base,
+                    runtime_root=base,
+                    persist=False,
+                )
         check_fetch_control(deadline, stop.is_set)
         try:
             context = prepare_position_sizing_evidence(
@@ -797,6 +809,9 @@ def run_worker(request_path: Path) -> int:
         if fx_hash is not None:
             context = dict(context)
             context["fx_snapshot_sha256"] = fx_hash
+        if isinstance(context, dict):
+            context = dict(context)
+            context.setdefault("reserve_runtime_root", str(base))
         if request.get("smoke") is False and context.get("context_source") == "futu_direct":
             # Optional evidence must never change the result of preparing an account.
             try:

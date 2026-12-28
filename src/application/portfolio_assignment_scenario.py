@@ -37,7 +37,13 @@ from src.infrastructure.portfolio_management_client import (
     PortfolioManagementHTTPError,
 )
 from src.application.payload_helpers import parse_utc as _iso_datetime
-from src.application.portfolio_context_service import load_account_portfolio_context, cash_snapshot_is_usable, portfolio_position_snapshot_errors, withdrawal_reserve_is_usable
+from src.application.portfolio_context_service import (
+    assignment_cash_reserve_is_usable,
+    cash_snapshot_is_usable,
+    load_account_portfolio_context,
+    portfolio_position_snapshot_errors,
+    withdrawal_reserve_is_usable,
+)
 from src.application.futu_portfolio_context import fetch_futu_portfolio_context, infer_futu_portfolio_settings
 from src.application.market_data_provider import (
     resolve_market_data_provider,
@@ -144,9 +150,9 @@ def non_futu_broker_inventory(evidence: Mapping[str, Any], accounts: Sequence[st
     return {account: list(inventory[account]["brokers"]) for account in accounts}
 
 
-def _load_runtime_and_positions(
+def _load_runtime_and_positions_with_fingerprints(
     accounts: Sequence[str],
-) -> tuple[list[dict[str, Any]], str, dict[str, Any]]:
+) -> tuple[list[dict[str, Any]], str, dict[str, Any], dict[str, str]]:
     from src.application.ledger.api import (
         list_open_short_assignment_rows,
         read_position_query_ledger,
@@ -159,17 +165,33 @@ def _load_runtime_and_positions(
     unknown = [account for account in accounts if account not in configured_accounts]
     if unknown:
         raise AssignmentScenarioInputError(f"unknown accounts: {', '.join(unknown)}")
-    repo, _snapshots = read_position_query_ledger(
+    repo, snapshots = read_position_query_ledger(
         base=repo_base(),
         cfg=cfg,
         config_path=config_path,
         accounts=list(accounts),
     )
+    fingerprints = {
+        str(acct).strip().lower(): str(snap.get("decision_state_fingerprint") or "").strip()
+        for acct, snap in (snapshots or {}).items()
+        if isinstance(snap, Mapping) and str(snap.get("decision_state_fingerprint") or "").strip()
+    }
     return (
         list_open_short_assignment_rows(repo, accounts=list(accounts)),
         str(config_path.resolve()),
         cfg,
+        fingerprints,
     )
+
+
+def _load_runtime_and_positions(
+    accounts: Sequence[str],
+) -> tuple[list[dict[str, Any]], str, dict[str, Any]]:
+    rows, config_name, cfg, _fingerprints = _load_runtime_and_positions_with_fingerprints(accounts)
+    return rows, config_name, cfg
+
+
+_DEFAULT_LOAD_RUNTIME_AND_POSITIONS = _load_runtime_and_positions
 
 
 def _snapshot_payload(
@@ -763,9 +785,18 @@ def _broker_cash_holdings(
     source = broker_capacity_binding(context)["broker_id"]
     broker = normalize_broker(source)
     label = "Futu" if source == "futu" else source
-    cash = context["cash_by_currency"]
+    cash = dict(context["cash_by_currency"])
     if source == "futu" and not for_capacity:
-        cash = context.get("cash_gross_by_currency", cash)
+        cash = dict(context.get("cash_gross_by_currency", cash))
+    elif source == "futu" and for_capacity:
+        asgn_reserve = context.get("assignment_cash_reserve")
+        if isinstance(asgn_reserve, Mapping) and asgn_reserve.get("status") == "available":
+            for ccy, amt in (asgn_reserve.get("reserved_by_currency") or {}).items():
+                code = normalize_currency(ccy)
+                amt_dec = _amount(amt)
+                if code and amt_dec is not None and amt_dec > 0:
+                    cur_dec = _amount(cash.get(code, 0)) or Decimal(0)
+                    cash[code] = float(cur_dec - amt_dec)
     rows: list[dict[str, Any]] = []
     warnings: list[str] = []
     fx = context.get("exchange_rates")
@@ -888,8 +919,15 @@ def query_portfolio_assignment_scenario(
         raise AssignmentScenarioInputError(str(exc)) from exc
     normalized_accounts = normalize_assignment_accounts(accounts)
     options_observed_at = datetime.now(timezone.utc).isoformat()
+    ledger_fingerprints: dict[str, str] = {}
+    using_default_loader = _load_runtime_and_positions is _DEFAULT_LOAD_RUNTIME_AND_POSITIONS
     try:
-        option_positions, runtime_config_name, runtime_config = _load_runtime_and_positions(normalized_accounts)
+        if using_default_loader:
+            option_positions, runtime_config_name, runtime_config, ledger_fingerprints = (
+                _load_runtime_and_positions_with_fingerprints(normalized_accounts)
+            )
+        else:
+            option_positions, runtime_config_name, runtime_config = _load_runtime_and_positions(normalized_accounts)
     except (AssignmentScenarioInputError, AgentToolError):
         raise
     except Exception as exc:
@@ -930,10 +968,13 @@ def query_portfolio_assignment_scenario(
     except Exception:
         fx_observation = None
     provider = "futu"
+    base_futu_contexts: dict[str, dict[str, Any]] = {}
     try:
+        from src.application.assignment_cash_reserve_bridge import attach_futu_assignment_cash_reserve
+
         for account in normalized_accounts:
             provider = resolve_account_type(runtime_config, account=account)
-            futu_contexts[account] = load_account_portfolio_context(
+            loaded_ctx = load_account_portfolio_context(
                 runtime_config=runtime_config, market="富途" if provider == "futu" else provider,
                 portfolio_source=provider,
                 state_dir=runtime_root / "output_accounts" / account / "state",
@@ -943,6 +984,51 @@ def query_portfolio_assignment_scenario(
                 account=account,
                 exchange_rate_observation=fx_observation,
             )
+            base_futu_contexts[account] = loaded_ctx
+
+        def _attach_reserves(
+            contexts_map: Mapping[str, dict[str, Any]],
+            expected_fps: Mapping[str, str],
+        ) -> dict[str, dict[str, Any]]:
+            attached: dict[str, dict[str, Any]] = {}
+            for acct_name, ctx_item in contexts_map.items():
+                if (
+                    isinstance(ctx_item, dict)
+                    and ctx_item.get("portfolio_source_name") == "futu"
+                    and "assignment_cash_reserve" not in ctx_item
+                ):
+                    attached[acct_name] = attach_futu_assignment_cash_reserve(
+                        context=ctx_item,
+                        account=acct_name,
+                        cfg=runtime_config,
+                        base=runtime_root,
+                        runtime_root=runtime_root,
+                        persist=False,
+                        expected_decision_state_fingerprint=expected_fps.get(acct_name),
+                    )
+                else:
+                    attached[acct_name] = ctx_item
+            return attached
+
+        futu_contexts = _attach_reserves(base_futu_contexts, ledger_fingerprints)
+        # If the option ledger drifted (e.g. open Short Put -> assigned) between T1 and T2,
+        # perform one coherent re-read so option_positions and Bucket 3 come from the SAME ledger
+        # snapshot and can never double-count the same contract.
+        drifted_accounts = [
+            acct_name
+            for acct_name, ctx_item in futu_contexts.items()
+            if isinstance(ctx_item, Mapping)
+            and isinstance(ctx_item.get("assignment_cash_reserve"), Mapping)
+            and ctx_item["assignment_cash_reserve"].get("reason") == "cash_position_snapshot_mismatch"
+        ]
+        if drifted_accounts and using_default_loader:
+            re_positions, _re_cfg_name, _re_cfg, re_fps = (
+                _load_runtime_and_positions_with_fingerprints(normalized_accounts)
+            )
+            option_positions = select_assignment_positions(
+                re_positions, accounts=normalized_accounts, scenario=scenario,
+            )
+            futu_contexts = _attach_reserves(base_futu_contexts, re_fps)
     except Exception as exc:
         futu_error = f"{'Futu' if provider == 'futu' else provider} portfolio read failed: {exc}"
     evidence = collect_assignment_portfolio_evidence(
@@ -1144,15 +1230,39 @@ def collect_assignment_portfolio_evidence(
                     if direct_bindings[account]["broker_id"] == "futu"
                 }
                 if futu_contexts:
+                    def _capacity_reserves_usable(ctx: Mapping[str, Any]) -> bool:
+                        if not withdrawal_reserve_is_usable(ctx) or not assignment_cash_reserve_is_usable(ctx):
+                            return False
+                        asgn = ctx.get("assignment_cash_reserve")
+                        if isinstance(asgn, Mapping) and asgn.get("blocked_currencies"):
+                            return False
+                        return True
+
                     evidence["capacity_cash_holdings"] = [
                         row for account, context in futu_contexts.items()
-                        if withdrawal_reserve_is_usable(context)
+                        if _capacity_reserves_usable(context)
                         for row in _broker_cash_holdings(account, context, for_capacity=True)[0]
                     ]
                     evidence["capacity_cash_unavailable_accounts"] = [
                         account for account, context in futu_contexts.items()
-                        if not withdrawal_reserve_is_usable(context)
+                        if not _capacity_reserves_usable(context)
                     ]
+                    if evidence["capacity_cash_unavailable_accounts"]:
+                        cap_reasons_by_account: dict[str, str] = {}
+                        for acct_unavail in evidence["capacity_cash_unavailable_accounts"]:
+                            ctx_u = futu_contexts.get(acct_unavail) or {}
+                            asgn_u = ctx_u.get("assignment_cash_reserve")
+                            wd_u = ctx_u.get("withdrawal_reserve")
+                            if not assignment_cash_reserve_is_usable(ctx_u):
+                                reason_u = str((asgn_u or {}).get("reason") or "assignment_cash_reserve_unavailable")
+                            elif isinstance(asgn_u, Mapping) and asgn_u.get("blocked_currencies"):
+                                reason_u = f"assignment_cash_reserve_blocked:{','.join(asgn_u['blocked_currencies'])}"
+                            elif not withdrawal_reserve_is_usable(ctx_u):
+                                reason_u = str((wd_u or {}).get("reason") or "withdrawal_reserve_unavailable")
+                            else:
+                                reason_u = "capacity_reserve_unavailable"
+                            cap_reasons_by_account[acct_unavail] = reason_u
+                        evidence["capacity_cash_unavailable_reasons"] = cap_reasons_by_account
                 if any(binding["broker_id"] != "futu" for binding in direct_bindings.values()):
                     evidence["broker_observed_at_by_account"] = {
                         account: context.get("source_observed_at") for account, context in futu_contexts.items()

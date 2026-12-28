@@ -336,7 +336,7 @@ class InboundOperationStore:
                 WHERE status IN ('confirmed', 'running')
                   AND operation_type NOT IN (
                       'trade_attribution', 'manual_open', 'manual_close',
-                      'manual_assignment', 'manual_expiry'
+                      'manual_assignment', 'manual_expiry', 'assignment_reserve'
                   )
                 """
             ).fetchall()
@@ -503,8 +503,19 @@ class InboundOperationStore:
     def mark_expired(self, operation_id: str, *, result: dict[str, Any]) -> None:
         self._set_status(operation_id, "expired", result_json=_json(result), expected_statuses=("previewed",))
 
-    def mark_failed(self, operation_id: str, *, result: dict[str, Any]) -> None:
-        self._set_status(operation_id, "failed", result_json=_json(result), expected_statuses=("previewed", "confirmed", "running"))
+    def mark_failed(
+        self,
+        operation_id: str,
+        *,
+        result: dict[str, Any],
+        expected_statuses: tuple[str, ...] = ("previewed", "confirmed", "running"),
+    ) -> bool:
+        return self._set_status(
+            operation_id,
+            "failed",
+            result_json=_json(result),
+            expected_statuses=expected_statuses,
+        )
 
     def mark_skipped(self, operation_id: str, *, result: dict[str, Any]) -> bool:
         return self._set_status(operation_id, "skipped", result_json=_json(result), expected_statuses=("running",))

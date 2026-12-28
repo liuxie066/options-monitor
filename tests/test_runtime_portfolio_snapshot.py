@@ -925,7 +925,7 @@ def test_benchmark_gate_measures_valid_path_and_faults() -> None:
 
 
 @pytest.mark.parametrize("positions_complete", [True, False])
-@pytest.mark.parametrize("cash_version", [2, 3])
+@pytest.mark.parametrize("cash_version", [2, 3, 4])
 def test_cash_preserves_verdict_and_binds_real_position_completeness(positions_complete, cash_version):
     assembly = _owner_assembly_kwargs()
     original = json.loads(assembly["prepared_portfolio_payload_bytes"])
@@ -941,13 +941,26 @@ def test_cash_preserves_verdict_and_binds_real_position_completeness(positions_c
     assembly.update(prepared_portfolio_payload_bytes=raw, prepared_portfolio_manifest_bytes=canonical_json_bytes(manifest))
     snapshot, references = assemble_runtime_portfolio_snapshot(**assembly)
     cash = snapshot["sections"]["broker_cash"]
-    assert cash["schema_version"] == "runtime_portfolio_snapshot.broker_cash.v3"
+    assert cash["schema_version"] == "runtime_portfolio_snapshot.broker_cash.v4"
     assert cash["facts"]["cash_snapshot"] == payload["cash_snapshot"]
     assert cash["facts"]["withdrawal_reserve"] == payload["withdrawal_reserve"]
-    if cash_version == 2:
-        cash["schema_version"] = "runtime_portfolio_snapshot.broker_cash.v2"
-        for key in ("withdrawal_reserve", "cash_gross_by_currency"):
-            cash["facts"].pop(key)
+    assert cash["facts"]["assignment_cash_reserve"] == payload["assignment_cash_reserve"]
+    if cash_version in {2, 3}:
+        cash["schema_version"] = f"runtime_portfolio_snapshot.broker_cash.v{cash_version}"
+        v4_only = (
+            "assignment_cash_reserve",
+            "reserve_runtime_root",
+            "cash_native_by_currency",
+            "cash_native_effective_by_currency",
+            "cash_aggregate_by_display_currency",
+            "cash_aggregate_total_by_display_currency",
+            "cash_display_currency",
+        )
+        for key in v4_only:
+            cash["facts"].pop(key, None)
+        if cash_version == 2:
+            for key in ("withdrawal_reserve", "cash_gross_by_currency"):
+                cash["facts"].pop(key, None)
         cash["content_sha256"] = sha256_bytes(canonical_json_bytes(cash["facts"]))
         snapshot = build_runtime_portfolio_snapshot(
             run_id=snapshot["run_id"], account=snapshot["account"], sections=snapshot["sections"],

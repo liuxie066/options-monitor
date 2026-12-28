@@ -11,6 +11,7 @@ from src.infrastructure.feishu_bot import (
     FEISHU_REPLY_REQUEST_BUDGET_BYTES, FEISHU_REPLY_TOO_LARGE,
     FEISHU_SEND_REQUEST_BUDGET_BYTES, FEISHU_SEND_TOO_LARGE,
     FEISHU_POST_REQUEST_BUDGET_BYTES, FEISHU_POST_TOO_LARGE,
+    FEISHU_PATCH_REQUEST_BUDGET_BYTES, FEISHU_PATCH_TOO_LARGE,
     _FEISHU_REPLY_MESSAGE_TYPES, _FEISHU_SEND_MESSAGE_TYPES,
     build_message_payload, build_post_message_payload, feishu_request_body_bytes,
     HttpJsonFn,
@@ -203,6 +204,65 @@ def send_message(
         )
 
     return token_retry_fn(app_id, app_secret, _send)
+
+def patch_message(
+    *,
+    app_id: str,
+    app_secret: str,
+    message_id: str,
+    content: dict[str, Any],
+    log_fn: Callable[[dict[str, Any]], Any] | None = None,
+    http_json_fn: HttpJsonFn,
+    token_retry_fn: Callable[..., dict[str, Any]],
+) -> dict[str, Any]:
+    message_id_value = str(message_id or "").strip()
+    content_value = dict(content) if isinstance(content, dict) else {}
+    if not message_id_value:
+        raise ValueError("message_id is required")
+    if not content_value:
+        raise ValueError("content is required")
+
+    url = f"https://open.feishu.cn/open-apis/im/v1/messages/{quote(message_id_value, safe='')}"
+    payload = {
+        "content": json.dumps(content_value, ensure_ascii=False),
+    }
+    request_body_bytes = feishu_request_body_bytes(payload)
+    if request_body_bytes > FEISHU_PATCH_REQUEST_BUDGET_BYTES:
+        canonical_content = json.dumps(
+            content_value,
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+        raise FeishuPermanentError(
+            "feishu patch request exceeds local byte budget",
+            response={
+                "local_error_code": FEISHU_PATCH_TOO_LARGE,
+                "http_status": None,
+                "feishu_code": None,
+                "http_attempts": [],
+                "request_body_bytes": request_body_bytes,
+                "request_body_budget_bytes": FEISHU_PATCH_REQUEST_BUDGET_BYTES,
+                "content_sha256": hashlib.sha256(canonical_content.encode("utf-8")).hexdigest(),
+            },
+        )
+
+    def _send(tenant_token: str) -> dict[str, Any]:
+        return http_json_fn(
+            "PATCH",
+            url,
+            payload,
+            headers={
+                "Authorization": f"Bearer {tenant_token}",
+                "Content-Type": "application/json; charset=utf-8",
+            },
+            retry_max_attempts=1,
+            log_fn=log_fn,
+            log_success_attempts=bool(log_fn),
+        )
+
+    return token_retry_fn(app_id, app_secret, _send)
+
 
 def send_text_message(
     *,

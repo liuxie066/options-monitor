@@ -377,7 +377,16 @@ def _build_registry() -> dict[str, dict[str, Any]]:
             _p("config", ["--config", "--config-path"]),
             _p("config_key", ["--config-key"], enum=["us", "hk"]),
             _p("data_config", ["--data-config"]),
-            _p("broker", ["--broker", "--market"], default="富途"),
+            _p(
+                "broker",
+                ["--broker"],
+                description="Explicit broker name (e.g. 富途/长桥). Defaults to account config when omitted; does not accept market tokens.",
+            ),
+            _p(
+                "market",
+                ["--market"],
+                description="Legacy compatibility alias accepting market code (us/hk) or broker name. Defaults to account config when omitted.",
+            ),
             _p("account", ["--account"]),
             _p("format", ["--format"], enum=["text", "json"], default="text"),
             _p("top", ["--top"], "integer", default=10),

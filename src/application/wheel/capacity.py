@@ -102,6 +102,17 @@ def _attribution_capacity_worker(connection: Any, config: dict[str, Any], accoun
             exchange_rate_cache_path=cache_path,
         )
         portfolio = load_account_portfolio_context(**portfolio_args)
+        if isinstance(portfolio, dict) and portfolio.get("portfolio_source_name") == "futu":
+            from src.application.assignment_cash_reserve_bridge import attach_futu_assignment_cash_reserve
+
+            portfolio = attach_futu_assignment_cash_reserve(
+                context=portfolio,
+                account=account,
+                cfg=config,
+                base=runtime_root,
+                runtime_root=runtime_root,
+                persist=False,
+            )
         connection.send({"portfolio": portfolio})
         if ordinary_history_start_ms is None:
             return
@@ -112,6 +123,17 @@ def _attribution_capacity_worker(connection: Any, config: dict[str, Any], accoun
             ordinary = {"error": type(exc).__name__}
         if ordinary and not ordinary.get("error"):
             portfolio = load_account_portfolio_context(**portfolio_args, load_json_fn=lambda _: None)
+            if isinstance(portfolio, dict) and portfolio.get("portfolio_source_name") == "futu":
+                from src.application.assignment_cash_reserve_bridge import attach_futu_assignment_cash_reserve
+
+                portfolio = attach_futu_assignment_cash_reserve(
+                    context=portfolio,
+                    account=account,
+                    cfg=config,
+                    base=runtime_root,
+                    runtime_root=runtime_root,
+                    persist=False,
+                )
         connection.send({"portfolio": portfolio, "ordinary_evidence": ordinary})
     except Exception as exc:
         connection.send({"error": type(exc).__name__})
@@ -323,6 +345,19 @@ def _load_frozen_wheel_capacity_context(
         **({"exchange_rate_observation": fx_snapshot} if fx_snapshot is not None else {}),
         required_position_asset_types=("stock",),
     )
+    if isinstance(portfolio, dict) and portfolio.get("portfolio_source_name") == "futu":
+        from src.application.assignment_cash_reserve_bridge import attach_futu_assignment_cash_reserve
+
+        portfolio = attach_futu_assignment_cash_reserve(
+            context=portfolio,
+            account=account,
+            cfg=config,
+            base=runtime_root,
+            runtime_root=runtime_root,
+            ledger_repo=repo,
+            persist=False,
+            now_ms=as_of_ms,
+        )
     return wheel_model, portfolio, option_context
 
 
@@ -342,12 +377,16 @@ def load_shared_cash_capacity_fact(
             repo, config=config, account=account_value, broker=broker, as_of_ms=as_of_ms,
             runtime_root=runtime_root, fx_snapshot=fx_snapshot,
         )
+        repo_candidate = getattr(repo, "primary_repo", repo)
+        repo_db_path = getattr(repo_candidate, "db_path", None) or getattr(repo_candidate, "path", None)
         return build_shared_cash_capacity_fact(
             account=account_value,
             portfolio_context=portfolio,
             option_context=option_context,
             wheel_read_model=wheel_model,
             fx_snapshot=fx_snapshot,
+            runtime_root=runtime_root,
+            ledger_sqlite_path=repo_db_path,
         )
     except Exception as exc:
         reason = f"{type(exc).__name__}:{exc}"

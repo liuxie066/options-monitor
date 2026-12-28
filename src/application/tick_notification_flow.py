@@ -737,6 +737,65 @@ def _deliver_daily_brief_fanouts(request, preparation) -> TickNotificationOutcom
         failure_source_confirmed_accounts=failure_source_confirmed_accounts)
 
 
+def run_scheduled_assignment_cash_notifications(
+    request: TickNotificationRequest,
+    *,
+    send_fn: Callable[..., Any] | None = None,
+    patch_fn: Callable[..., Any] | None = None,
+    evidence_gateway: Any | None = None,
+    evidence_gateway_factory: Callable[..., Any] | None = None,
+    now_ms: int | None = None,
+) -> list[dict[str, Any]]:
+    """Run independent Short Put assignment reserve sync, reminder dispatch, and 0-pending card PATCH sweep."""
+    if request.no_send or not notifications_enabled(request.base_cfg):
+        return []
+    if str(request.trigger_kind or "manual").strip().lower() != "scheduled":
+        return []
+    from src.application.assignment_cash_notification import (
+        dispatch_assignment_cash_notifications_for_account,
+    )
+
+    accounts = list(dict.fromkeys([*(request.account_ids or ()), *(request.ran_pipeline_accounts or ())]))
+    if not accounts:
+        raw_accounts = request.base_cfg.get("accounts")
+        if isinstance(raw_accounts, Mapping):
+            accounts = sorted(str(k).strip().lower() for k in raw_accounts.keys() if str(k).strip())
+        elif isinstance(raw_accounts, (list, tuple)):
+            accounts = sorted(str(k).strip().lower() for k in raw_accounts if str(k).strip())
+    outcomes: list[dict[str, Any]] = []
+    process_root = (request.repo_root or request.base).resolve()
+    for acct in accounts:
+        try:
+            dispatch_kwargs: dict[str, Any] = {
+                "base": process_root,
+                "config": request.base_cfg,
+                "account": acct,
+                "no_send": request.no_send,
+                "send_fn": send_fn,
+                "patch_fn": patch_fn,
+                "evidence_gateway": evidence_gateway,
+                "runtime_root": request.base,
+                "config_path": request.cfg_path,
+                "now_ms": now_ms,
+                "deadline": request.deadline,
+                "cancelled": request.cancelled,
+            }
+            if evidence_gateway_factory is not None:
+                dispatch_kwargs["evidence_gateway_factory"] = evidence_gateway_factory
+            res = dispatch_assignment_cash_notifications_for_account(**dispatch_kwargs)
+            outcomes.append(res)
+        except Exception as exc:
+            outcomes.append(
+                {
+                    "account": acct,
+                    "status": "error",
+                    "error": f"{type(exc).__name__}:{exc}",
+                }
+            )
+    request.tick_metrics["assignment_cash_notifications"] = outcomes
+    return outcomes
+
+
 def run_tick_notification_flow(request: TickNotificationRequest) -> TickNotificationOutcome:
     """Deliver prepared obligations and report delivery facts to the Tick owner."""
     process_root = (request.repo_root or request.base).resolve()
@@ -762,6 +821,8 @@ def run_tick_notification_flow(request: TickNotificationRequest) -> TickNotifica
             extra={"trigger_kind": request.trigger_kind, "provider_attempted": False},
         )
         return TickNotificationOutcome(skip_reason=reason)
+
+    run_scheduled_assignment_cash_notifications(request)
 
     if uses_proactive_fanout(request.base_cfg):
         return _deliver_daily_brief_fanouts(request, daily_brief_prep)

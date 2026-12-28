@@ -817,7 +817,7 @@ def test_inbound_read_tool_requires_config_scope(tmp_path: Path) -> None:
 
 
 def test_command_catalog_read_tool_names_match_inbound_policy() -> None:
-    special_inbound_tools = {"inbound.pending", "inbound.symbols", "inbound.model"}
+    special_inbound_tools = {"inbound.pending", "inbound.symbols", "inbound.model", "inbound.assignment_reserve"}
     for spec in command_specs():
         if not spec.read_only or not spec.tool_name:
             continue

@@ -282,6 +282,77 @@ def resolve_account_broker(config: Mapping[str, Any], *, account: str | None) ->
     return str(portfolio.get("broker") or "富途")
 
 
+_FUNDS_MARKET_TOKENS = frozenset({"us", "hk"})
+_FUNDS_KNOWN_BROKERS = frozenset({"富途", "长桥"})
+
+
+def resolve_funds_account_broker(
+    config: Mapping[str, Any] | None,
+    *,
+    account: str | None,
+    requested_broker: str | None = None,
+    allow_market_token: bool = False,
+) -> tuple[str, str | None]:
+    """Resolve authoritative broker for funds paths from account config.
+
+    Never allows a market code (us/hk) to be used as a broker filter that drops
+    option positions; rejects explicit broker values that conflict with the
+    configured account broker.
+    """
+    from domain.domain.ledger.position_fields import normalize_broker
+
+    cfg = dict(config) if isinstance(config, Mapping) else {}
+    account_key = str(account or "").strip().lower() or None
+    has_account_authority = bool(account_key) and (
+        bool(cfg.get("account_settings"))
+        or bool(cfg.get("accounts"))
+        or bool(cfg.get("portfolio"))
+    )
+    raw_settings = cfg.get("account_settings")
+    explicit_entry = None
+    if account_key and isinstance(raw_settings, Mapping):
+        for raw_k, raw_v in raw_settings.items():
+            if str(raw_k or "").strip().lower() == account_key and isinstance(raw_v, Mapping):
+                explicit_entry = raw_v
+                break
+    if explicit_entry is not None:
+        explicit_type = str(explicit_entry.get("type") or ACCOUNT_TYPE_FUTU).strip().lower()
+        if explicit_type == ACCOUNT_TYPE_LONGBRIDGE:
+            configured_raw = "长桥"
+        elif explicit_type == ACCOUNT_TYPE_FUTU:
+            configured_raw = "富途"
+        else:
+            raise ValueError(f"account_settings.{account_key}.type must be one of: {', '.join(ACCOUNT_TYPES)}")
+    else:
+        configured_raw = resolve_account_broker(cfg, account=account_key)
+    configured_norm = normalize_broker(configured_raw) or "富途"
+
+    raw_req = str(requested_broker or "").strip()
+    if not raw_req:
+        return configured_norm, None
+
+    if raw_req.lower() in _FUNDS_MARKET_TOKENS:
+        if not allow_market_token:
+            raise ValueError(
+                f"account_broker_conflict: broker cannot be a market code ({raw_req!r})"
+            )
+        return configured_norm, raw_req.lower()
+
+    req_norm = normalize_broker(raw_req)
+    if req_norm not in _FUNDS_KNOWN_BROKERS:
+        if has_account_authority:
+            raise ValueError(
+                f"account_broker_conflict: account={account_key!r} configured={configured_norm!r} requested={raw_req!r}"
+            )
+        return req_norm or configured_norm, None
+
+    if has_account_authority and req_norm != configured_norm:
+        raise ValueError(
+            f"account_broker_conflict: account={account_key!r} configured={configured_norm!r} requested={req_norm!r}"
+        )
+    return req_norm, None
+
+
 def resolve_account_type(config: dict[str, Any] | None, *, account: str | None) -> str:
     cfg = config if isinstance(config, dict) else {}
     account_key = str(account or "").strip().lower()
