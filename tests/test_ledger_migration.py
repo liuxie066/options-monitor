@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 
-from domain.domain.option_position_lots import parse_exp_to_ms
+from domain.domain.ledger.position_fields import parse_exp_to_ms
 from src.application.ledger.migration import (
     reconcile_position_lot_snapshot,
     shadow_replay_position_lot_snapshot,

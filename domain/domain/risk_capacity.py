@@ -84,14 +84,9 @@ def _to_float(value: Any) -> float | None:
         return None
     try:
         v = float(value)
-    except Exception:
+    except (TypeError, ValueError):
         return None
-    try:
-        if v != v:
-            return None
-    except Exception:
-        return None
-    return v
+    return None if math.isnan(v) else v
 
 
 def _to_nonnegative_int(value: Any) -> int:

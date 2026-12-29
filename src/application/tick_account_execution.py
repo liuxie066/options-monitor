@@ -355,6 +355,55 @@ def _build_close_advice_barrier_plan(
     return merged_config, plan_path
 
 
+def _safe_audit(request: TickAccountExecutionRequest, *args: Any, **kwargs: Any) -> None:
+    try:
+        request.audit_helper.audit(*args, **kwargs)
+    except Exception:
+        pass
+
+
+def _safe_runlog_event(request: TickAccountExecutionRequest, *args: Any, **kwargs: Any) -> None:
+    try:
+        request.runlog.safe_event(*args, **kwargs)
+    except Exception:
+        pass
+
+
+def _write_account_metrics_best_effort(
+    request: TickAccountExecutionRequest,
+    account: str,
+    metrics: dict[str, Any],
+) -> None:
+    try:
+        state_repo.write_account_run_state(
+            request.base,
+            request.run_id,
+            account,
+            "account_metrics.json",
+            metrics,
+        )
+    except Exception as exc:
+        _safe_audit(
+            request,
+            "write",
+            "account_metrics_write_failed",
+            run_id=request.run_id,
+            account=account,
+            status="degraded",
+            message=str(exc),
+            extra={"error_type": type(exc).__name__},
+            shared_only=True,
+        )
+        _safe_runlog_event(
+            request,
+            "account_run",
+            "degraded",
+            error_code="ACCOUNT_METRICS_WRITE_FAILED",
+            message=str(exc),
+            data={"run_id": request.run_id, "account": account},
+        )
+
+
 def _retire_required_data_shadows_after_manifest(
     *,
     request: TickAccountExecutionRequest,
@@ -379,24 +428,15 @@ def _retire_required_data_shadows_after_manifest(
         }
     event = {"trigger": trigger, **summary}
     status = "ok" if summary["failed_files"] == 0 else "degraded"
-    try:
-        request.audit_helper.audit(
-            "cleanup",
-            "required_data_shadow_cleanup",
-            run_id=request.run_id,
-            status=status,
-            extra=event,
-        )
-    except Exception:
-        pass
-    try:
-        request.runlog.safe_event(
-            "required_data_shadow_cleanup",
-            status,
-            data=event,
-        )
-    except Exception:
-        pass
+    _safe_audit(
+        request,
+        "cleanup",
+        "required_data_shadow_cleanup",
+        run_id=request.run_id,
+        status=status,
+        extra=event,
+    )
+    _safe_runlog_event(request, "required_data_shadow_cleanup", status, data=event)
     return summary
 
 
@@ -434,20 +474,18 @@ def _prepare_frozen_account_configs(
                 account=account,
             )
             account_config_authorities[account] = authority
-            try:
-                request.audit_helper.audit(
-                    "write",
-                    "publish_run_account_config",
-                    run_id=request.run_id,
-                    account=account,
-                    status="ok",
-                    extra={
-                        "account_config_sha256": authority.account_config_sha256,
-                        "state_path": str(authority.state_path),
-                    },
-                )
-            except Exception:
-                pass
+            _safe_audit(
+                request,
+                "write",
+                "publish_run_account_config",
+                run_id=request.run_id,
+                account=account,
+                status="ok",
+                extra={
+                    "account_config_sha256": authority.account_config_sha256,
+                    "state_path": str(authority.state_path),
+                },
+            )
         except AccountRunConfigError as exc:
             account_config_errors[account] = exc
         except Exception as exc:
@@ -981,28 +1019,24 @@ def _account_execution_exception_outcome(
     except Exception:
         safe_run_path = False
     if safe_run_path:
-        try:
-            request.audit_helper.audit(
-                "account_run",
-                "account_execution_exception",
-                run_id=request.run_id,
-                account=acct,
-                status="error",
-                message=str(exc),
-                extra={"exception_type": type(exc).__name__, "isolated": True},
-            )
-        except Exception:
-            pass
-    try:
-        request.runlog.safe_event(
+        _safe_audit(
+            request,
             "account_run",
-            "error",
-            error_code="ACCOUNT_EXECUTION_EXCEPTION",
+            "account_execution_exception",
+            run_id=request.run_id,
+            account=acct,
+            status="error",
             message=str(exc),
-            data={"account": acct, "exception_type": type(exc).__name__},
+            extra={"exception_type": type(exc).__name__, "isolated": True},
         )
-    except Exception:
-        pass
+    _safe_runlog_event(
+        request,
+        "account_run",
+        "error",
+        error_code="ACCOUNT_EXECUTION_EXCEPTION",
+        message=str(exc),
+        data={"account": acct, "exception_type": type(exc).__name__},
+    )
     return AccountRunOutcome(
         result=AccountResult(
             account=acct,
@@ -1679,25 +1713,16 @@ def _publish_runtime_portfolio_snapshot_shadow(
             }
         )
     event_status = "ok" if status == "trusted" else "degraded"
-    try:
-        request.audit_helper.audit(
-            "write",
-            "runtime_portfolio_snapshot",
-            run_id=request.run_id,
-            account=account,
-            status=("ok" if status == "trusted" else "error"),
-            extra=telemetry,
-        )
-    except Exception:
-        pass
-    try:
-        request.runlog.safe_event(
-            "runtime_portfolio_snapshot",
-            event_status,
-            data=telemetry,
-        )
-    except Exception:
-        pass
+    _safe_audit(
+        request,
+        "write",
+        "runtime_portfolio_snapshot",
+        run_id=request.run_id,
+        account=account,
+        status=("ok" if status == "trusted" else "error"),
+        extra=telemetry,
+    )
+    _safe_runlog_event(request, "runtime_portfolio_snapshot", event_status, data=telemetry)
 
 
 def _account_config_failure_outcome(
@@ -1734,28 +1759,24 @@ def _account_config_failure_outcome(
     except Exception:
         safe_run_path = False
     if safe_run_path:
-        try:
-            request.audit_helper.audit(
-                "account_run",
-                "account_config_authority_failure",
-                run_id=request.run_id,
-                account=account,
-                status="error",
-                message=str(error),
-                extra={"error_code": error.code, "isolated": True},
-            )
-        except Exception:
-            pass
-    try:
-        request.runlog.safe_event(
+        _safe_audit(
+            request,
             "account_run",
-            "error",
-            error_code=error.code,
+            "account_config_authority_failure",
+            run_id=request.run_id,
+            account=account,
+            status="error",
             message=str(error),
-            data={"account": account, "typed_reason": reason},
+            extra={"error_code": error.code, "isolated": True},
         )
-    except Exception:
-        pass
+    _safe_runlog_event(
+        request,
+        "account_run",
+        "error",
+        error_code=error.code,
+        message=str(error),
+        data={"account": account, "typed_reason": reason},
+    )
     return AccountRunOutcome(
         result=AccountResult(
             account=account,
@@ -2100,38 +2121,7 @@ def _market_closed_skip_outcomes(
             "scan_outcome": "market_closed_skipped",
             "snapshot_status": snapshot_status,
         }
-        try:
-            state_repo.write_account_run_state(
-                request.base,
-                request.run_id,
-                account,
-                "account_metrics.json",
-                metrics,
-            )
-        except Exception as exc:
-            try:
-                request.audit_helper.audit(
-                    "write",
-                    "account_metrics_write_failed",
-                    run_id=request.run_id,
-                    account=account,
-                    status="degraded",
-                    message=str(exc),
-                    extra={"error_type": type(exc).__name__},
-                    shared_only=True,
-                )
-            except Exception:
-                pass
-            try:
-                request.runlog.safe_event(
-                    "account_run",
-                    "degraded",
-                    error_code="ACCOUNT_METRICS_WRITE_FAILED",
-                    message=str(exc),
-                    data={"run_id": request.run_id, "account": account},
-                )
-            except Exception:
-                pass
+        _write_account_metrics_best_effort(request, account, metrics)
         outcomes.append(
             AccountRunOutcome(
                 result=AccountResult(
@@ -2189,38 +2179,7 @@ def _terminal_barrier_outcomes(
             "typed_reason": barrier_reason,
             "snapshot_status": snapshot_status,
         }
-        try:
-            state_repo.write_account_run_state(
-                request.base,
-                request.run_id,
-                account,
-                "account_metrics.json",
-                metrics,
-            )
-        except Exception as exc:
-            try:
-                request.audit_helper.audit(
-                    "write",
-                    "account_metrics_write_failed",
-                    run_id=request.run_id,
-                    account=account,
-                    status="degraded",
-                    message=str(exc),
-                    extra={"error_type": type(exc).__name__},
-                    shared_only=True,
-                )
-            except Exception:
-                pass
-            try:
-                request.runlog.safe_event(
-                    "account_run",
-                    "degraded",
-                    error_code="ACCOUNT_METRICS_WRITE_FAILED",
-                    message=str(exc),
-                    data={"run_id": request.run_id, "account": account},
-                )
-            except Exception:
-                pass
+        _write_account_metrics_best_effort(request, account, metrics)
         outcomes.append(
             AccountRunOutcome(
                 result=AccountResult(

@@ -73,11 +73,6 @@ def _bot_settings_for_cli(
     return BotSettings(enabled=False if force_enabled is None else bool(force_enabled))
 
 
-def add_bot_control_commands(parser: argparse.ArgumentParser) -> None:
-    bot_sub = parser.add_subparsers(dest="bot_control_command", required=True)
-    register_bot_control_subcommands(bot_sub)
-
-
 def register_bot_control_subcommands(bot_sub: Any) -> None:
     from src.interfaces.cli.command_spec import add_action_arguments
     from src.interfaces.cli.specs.accounts_config import get_bot_control_actions, get_bot_spec

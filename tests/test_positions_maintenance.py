@@ -200,7 +200,7 @@ def test_position_maintenance_does_not_fetch_assignment_quote_before_dry_run(
     monkeypatch,
     tmp_path: Path,
 ) -> None:
-    from domain.domain.option_position_lots import parse_exp_to_ms
+    from domain.domain.ledger.position_fields import parse_exp_to_ms
     from src.application.positions import maintenance as mod
 
     data_config = tmp_path / "data.json"
@@ -261,7 +261,7 @@ def test_position_maintenance_review_does_not_depend_on_quote_provider_availabil
     monkeypatch,
     tmp_path: Path,
 ) -> None:
-    from domain.domain.option_position_lots import parse_exp_to_ms
+    from domain.domain.ledger.position_fields import parse_exp_to_ms
     from src.application.positions import maintenance as mod
 
     calls = _forbid_assignment_quote_fetch(monkeypatch, mod)
@@ -329,7 +329,7 @@ def test_expired_short_maintenance_requires_broker_evidence_through_real_ledger(
     current_spot: float, quote_kind: str, case_kind: str,
 ) -> None:
     from domain.domain.ledger import ContractKey, TradeEvent
-    from domain.domain.option_position_lots import parse_exp_to_ms
+    from domain.domain.ledger.position_fields import parse_exp_to_ms
     from src.application.ledger.api import open_position_ledger
     from src.application.ledger.writer import persist_trade_event_object
     from src.application.positions import maintenance as mod

@@ -154,22 +154,6 @@ def load_bot_read_scope(*, config_path: str | Path, primary_market: str) -> tupl
     return _load_bot_read_scope(config_path=config_path, primary_market=primary_market)
 
 
-def bot_config_error(
-    *, config_path: str | Path | None = None, repo_root: str | Path | None = None,
-    require_config: bool = False,
-) -> str | None:
-    """Validate the Bot configuration at the Host boundary."""
-    payload, error = _load_bot_config(
-        config_path=config_path, repo_root=repo_root, require_config=require_config,
-    )
-    if error or payload is None:
-        return error
-    bot_config = payload.get("bot") or {}
-    if bot_config.get("enabled") is not True:
-        return "bot_disabled"
-    return None
-
-
 def _load_bot_config(
     *,
     config_path: str | Path | None,
@@ -217,22 +201,6 @@ def model_api_key_configured(
     if not status.configured:
         return False, "model_api_key_missing"
     return True, None
-
-
-def _resolve_model_api_key(
-    settings: ModelSettings,
-    *,
-    environ: dict[str, str] | None = None,
-    secret_provider: SecretProvider | None = None,
-) -> str | None:
-    if not provider_requires_api_key(settings.provider):
-        return None
-    return resolve_secret(
-        settings.credential_name,
-        provider=secret_provider,
-        environ=environ,
-        legacy_env_name=settings.api_key_env,
-    )
 
 
 def _bot_config_path(

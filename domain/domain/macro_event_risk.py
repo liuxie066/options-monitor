@@ -8,6 +8,8 @@ import math
 from typing import Any
 from zoneinfo import ZoneInfo
 
+_US_TZ = ZoneInfo("America/New_York")
+
 from domain.domain.cash_secured_utils import normalize_cash_secured_total_by_ccy
 from domain.domain.close_advice import CLOSE_POLICY_VERSIONS, has_complete_close_metrics
 from domain.domain.risk_capacity import compute_short_put_cash_secured
@@ -116,7 +118,7 @@ def _active_events(calendar: Mapping[str, Any], now: datetime, market: str,
     result = []
     for event in calendar.get("events") or []:
         scheduled = datetime.fromisoformat(str(event["scheduled_at_utc"]).replace("Z", "+00:00"))
-        event_date = scheduled.astimezone(ZoneInfo("America/New_York")).date().isoformat()
+        event_date = scheduled.astimezone(_US_TZ).date().isoformat()
         stage = None
         if market == "US":
             if market_date == event.get("pre_t1_market_date") and now < scheduled:

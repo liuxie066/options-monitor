@@ -23,7 +23,11 @@ import json
 import re
 from typing import Any, Callable, Iterable, Mapping
 
+from functools import lru_cache
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+_SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
+_UTC_TZ = ZoneInfo("UTC")
 from src.application.multi_tick_audit import daily_brief_phase
 from src.application.report_formatting import attribution_pending_text, native_option_amount, native_option_currency
 from src.application.payload_helpers import parse_utc as _parse_datetime
@@ -216,7 +220,7 @@ def _macro_headline(brief: Mapping[str, Any]) -> str:
         scheduled = _parse_datetime(event.get("scheduled_at_utc"))
         if scheduled is None:
             continue
-        time = scheduled.astimezone(ZoneInfo("Asia/Shanghai")).strftime("%H:%M")
+        time = scheduled.astimezone(_SHANGHAI_TZ).strftime("%H:%M")
         relative = _macro_event_relative(brief, event)
         name = _macro_event_name(event)
         sep = "（含点阵图）" if event.get("has_sep") else ""
@@ -4346,11 +4350,12 @@ def _decimal_text(value: Decimal) -> str:
     return format(normalized, "f")
 
 
+@lru_cache(maxsize=32)
 def _safe_zoneinfo(name: str) -> ZoneInfo:
     try:
         return ZoneInfo(name)
     except ZoneInfoNotFoundError:
-        return ZoneInfo("UTC")
+        return _UTC_TZ
 
 
 def resolve_daily_brief_render_limits(value: Mapping[str, Any] | None) -> dict[str, Any]:

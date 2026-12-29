@@ -1833,9 +1833,7 @@ def _runtime_root_from_required_data_root(root: Path, run_id: str) -> Path:
     return candidate.parent.parent.parent
 
 
-def _is_sha256(value: Any) -> bool:
-    text = str(value or "").strip().lower()
-    return len(text) == 64 and all(char in "0123456789abcdef" for char in text)
+from src.application.payload_helpers import is_sha256 as _is_sha256
 
 
 def _normalize_source(value: Any) -> str:

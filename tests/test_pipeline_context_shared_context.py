@@ -326,18 +326,7 @@ def test_shared_slice_matches_legacy_key_fields() -> None:
         build_shared_context as build_option_shared_context,
         slice_shared_context_for_account as slice_option_shared_context,
     )
-    from src.application.portfolio_context_builder import (
-        build_context as build_portfolio_context,
-        build_shared_context as build_portfolio_shared_context,
-        slice_shared_context_for_account as slice_portfolio_shared_context,
-    )
 
-    holdings_records = [
-        {"fields": {"market": "富途美股", "account": "lx", "asset_type": "cash", "asset_id": "USD-CASH", "currency": "USD", "quantity": "1000"}},
-        {"fields": {"market": "富途美股", "account": "lx", "asset_type": "us_stock", "asset_id": "NVDA", "asset_name": "NVIDIA", "currency": "USD", "quantity": "10", "avg_cost": "100"}},
-        {"fields": {"market": "富途美股", "account": "sy", "asset_type": "cash", "asset_id": "USD-CASH", "currency": "USD", "quantity": "2000"}},
-        {"fields": {"market": "富途美股", "account": "sy", "asset_type": "us_stock", "asset_id": "AAPL", "asset_name": "Apple", "currency": "USD", "quantity": "20", "avg_cost": "150"}},
-    ]
     option_records = [
         {
             "record_id": "r1",
@@ -367,20 +356,6 @@ def test_shared_slice_matches_legacy_key_fields() -> None:
             },
         },
     ]
-
-    single_portfolio = build_portfolio_context(holdings_records, broker="富途", account="lx")
-    shared_portfolio = build_portfolio_shared_context(holdings_records, broker="富途")
-    sliced_portfolio = slice_portfolio_shared_context(shared_portfolio, "lx")
-    assert sliced_portfolio is not None
-    assert sliced_portfolio["filters"] == single_portfolio["filters"]
-    assert sliced_portfolio["cash_by_currency"] == single_portfolio["cash_by_currency"]
-    assert {
-        k: {kk: vv for kk, vv in v.items() if kk != "market"}
-        for k, v in sliced_portfolio["stocks_by_symbol"].items()
-    } == {
-        k: {kk: vv for kk, vv in v.items() if kk != "market"}
-        for k, v in single_portfolio["stocks_by_symbol"].items()
-    }
 
     rates = {"rates": {"USDCNY": 7.2}}
     legacy_option = build_option_context(option_records, broker="富途", account="lx", rates=rates)
@@ -442,84 +417,6 @@ def test_option_context_rejects_foreign_account_cache_before_adapter(
         and "expected=sy actual=lx" in message
         for message in logs
     )
-
-
-def test_load_holdings_records_falls_back_to_list_only_on_permanent_search_error(monkeypatch, tmp_path: Path) -> None:
-    import src.application.portfolio_context_builder as fpc
-
-    monkeypatch.setenv("OM_FEISHU_APP_ID", "app_id")
-    monkeypatch.setenv("OM_FEISHU_APP_SECRET", "app_secret")
-    monkeypatch.setenv("OM_FEISHU_HOLDINGS_TABLE", "app_token/table_id")
-    cfg = tmp_path / "data.json"
-    cfg.write_text(
-        json.dumps(
-            {
-                "feishu": {
-                    "app_id_env": "OM_FEISHU_APP_ID",
-                    "app_secret_env": "OM_FEISHU_APP_SECRET",
-                    "tables": {"holdings_env": "OM_FEISHU_HOLDINGS_TABLE"},
-                }
-            },
-            ensure_ascii=False,
-        ),
-        encoding="utf-8",
-    )
-
-    old_retry = fpc.with_tenant_token_retry
-    old_search = fpc.bitable_search_records
-    old_list = fpc.bitable_list_records
-    try:
-        fpc.with_tenant_token_retry = lambda app_id, app_secret, fn: fn("token")  # type: ignore[assignment]
-        fpc.bitable_search_records = lambda *_args, **_kwargs: (_ for _ in ()).throw(fpc.FeishuPermanentError("unsupported"))  # type: ignore[assignment]
-        fpc.bitable_list_records = lambda *_args, **_kwargs: [{"record_id": "rec_1", "fields": {}}]  # type: ignore[assignment]
-
-        rows = fpc.load_holdings_records(cfg)
-    finally:
-        fpc.with_tenant_token_retry = old_retry  # type: ignore[assignment]
-        fpc.bitable_search_records = old_search  # type: ignore[assignment]
-        fpc.bitable_list_records = old_list  # type: ignore[assignment]
-
-    assert rows == [{"record_id": "rec_1", "fields": {}}]
-
-
-def test_load_holdings_records_does_not_fallback_on_permission_error(monkeypatch, tmp_path: Path) -> None:
-    import src.application.portfolio_context_builder as fpc
-
-    monkeypatch.setenv("OM_FEISHU_APP_ID", "app_id")
-    monkeypatch.setenv("OM_FEISHU_APP_SECRET", "app_secret")
-    monkeypatch.setenv("OM_FEISHU_HOLDINGS_TABLE", "app_token/table_id")
-    cfg = tmp_path / "data.json"
-    cfg.write_text(
-        json.dumps(
-            {
-                "feishu": {
-                    "app_id_env": "OM_FEISHU_APP_ID",
-                    "app_secret_env": "OM_FEISHU_APP_SECRET",
-                    "tables": {"holdings_env": "OM_FEISHU_HOLDINGS_TABLE"},
-                }
-            },
-            ensure_ascii=False,
-        ),
-        encoding="utf-8",
-    )
-
-    old_retry = fpc.with_tenant_token_retry
-    old_search = fpc.bitable_search_records
-    old_list = fpc.bitable_list_records
-    try:
-        fpc.with_tenant_token_retry = lambda app_id, app_secret, fn: fn("token")  # type: ignore[assignment]
-        fpc.bitable_search_records = lambda *_args, **_kwargs: (_ for _ in ()).throw(fpc.FeishuPermissionError("denied"))  # type: ignore[assignment]
-        fpc.bitable_list_records = lambda *_args, **_kwargs: (_ for _ in ()).throw(AssertionError("permission errors should not fall back to list"))  # type: ignore[assignment]
-
-        try:
-            fpc.load_holdings_records(cfg)
-            assert False, "should raise"
-        except fpc.FeishuPermissionError:
-            pass
-    finally:
-        fpc.with_tenant_token_retry = old_retry  # type: ignore[assignment]
-        fpc.bitable_search_records = old_search  # type: ignore[assignment]
-        fpc.bitable_list_records = old_list  # type: ignore[assignment]
 
 
 def test_load_portfolio_context_auto_prefers_futu_when_available(tmp_path: Path) -> None:

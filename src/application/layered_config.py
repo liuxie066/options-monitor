@@ -22,14 +22,6 @@ def default_system_config_path(*, repo_root: Path) -> Path:
     return (repo_root / "configs" / "system.json").resolve()
 
 
-def default_user_config_path(*, repo_root: Path, market: str) -> Path:
-    return (repo_root / "configs" / f"user.{market}.json").resolve()
-
-
-def default_common_user_config_path(*, repo_root: Path) -> Path:
-    return (repo_root / "configs" / "user.common.json").resolve()
-
-
 def _read_json_object(path: Path, *, label: str, hint: str | None = None) -> dict[str, Any]:
     if not path.exists():
         raise AgentToolError(

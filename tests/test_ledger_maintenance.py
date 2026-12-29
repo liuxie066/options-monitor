@@ -8,7 +8,7 @@ import pytest
 
 from domain.domain.ledger import ContractKey, TradeEvent
 from domain.domain.trade_contract_identity import derive_trade_side
-from domain.domain.option_position_lots import EXPIRE_AUTO_CLOSE, parse_exp_to_ms
+from domain.domain.ledger.position_fields import EXPIRE_AUTO_CLOSE, parse_exp_to_ms
 import src.application.ledger.manual_trades as ledger_manual_trades
 from src.application.ledger.maintenance import auto_close_expired_positions, build_expired_close_decisions
 from src.application.ledger.position_records import PositionLotRecord

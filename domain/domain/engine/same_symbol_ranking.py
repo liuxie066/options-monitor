@@ -11,22 +11,21 @@ OPENING_CANDIDATE_NEAR_RETURN_THRESHOLD = 0.002
 def _is_missing(value: Any) -> bool:
     if value is None:
         return True
-    if isinstance(value, str) and not value.strip():
-        return True
-    try:
-        return bool(value != value)
-    except Exception:
-        return False
+    if isinstance(value, str):
+        return not value.strip()
+    if isinstance(value, float):
+        return math.isnan(value)
+    if isinstance(value, Decimal):
+        return value.is_nan()
+    return False
 
 
 def _coerce_float(value: Any) -> float | None:
-    if _is_missing(value):
-        return None
-    if isinstance(value, bool):
+    if _is_missing(value) or isinstance(value, bool):
         return None
     try:
         parsed = float(value)
-    except Exception:
+    except (TypeError, ValueError):
         return None
     return parsed if math.isfinite(parsed) else None
 

@@ -67,10 +67,17 @@ class SnapshotDTO:
             "schema_kind": self.schema_kind,
             "schema_version": self.schema_version,
             "snapshot_name": str(self.snapshot_name or "").strip(),
-            "payload": dict(self.payload or {}),
-            "as_of_utc": str(self.as_of_utc or ""),
+            "payload": dict(self.payload or {}) if self.payload is None or isinstance(self.payload, Mapping) else self.payload,
+            "as_of_utc": str(self.as_of_utc or "").strip(),
         }
-        return SnapshotDTO.from_payload(out).to_dict()
+        _require_schema(out, kind=SCHEMA_KIND_SNAPSHOT_DTO)
+        if not out["snapshot_name"]:
+            raise _schema_error(ERR_SNAPSHOT_NAME_REQUIRED, "snapshot_name is required")
+        if not isinstance(out["payload"], Mapping):
+            raise _schema_error(ERR_SNAPSHOT_PAYLOAD_INVALID, "payload must be a mapping")
+        if not out["as_of_utc"]:
+            raise _schema_error(ERR_SNAPSHOT_AS_OF_UTC_REQUIRED, "as_of_utc is required")
+        return out
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -114,7 +121,10 @@ class Decision:
             "should_notify": bool(self.should_notify),
             "reason": str(self.reason or ""),
         }
-        return Decision.from_payload(out).to_dict()
+        _require_schema(out, kind=SCHEMA_KIND_DECISION)
+        if not out["account"]:
+            raise _schema_error(ERR_DECISION_ACCOUNT_REQUIRED, "account is required")
+        return out
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -155,10 +165,22 @@ class DeliveryPlan:
             "schema_version": self.schema_version,
             "channel": str(self.channel or "").strip(),
             "target": str(self.target or "").strip(),
-            "account_messages": {str(k): str(v) for k, v in (self.account_messages or {}).items()},
+            "account_messages": {},
             "should_send": bool(self.should_send),
         }
-        return DeliveryPlan.from_payload(out).to_dict()
+        _require_schema(out, kind=SCHEMA_KIND_DELIVERY_PLAN)
+        if not out["channel"]:
+            raise _schema_error(ERR_DELIVERY_CHANNEL_REQUIRED, "channel is required")
+        if not out["target"]:
+            raise _schema_error(ERR_DELIVERY_TARGET_REQUIRED, "target is required")
+        account_messages: dict[str, str] = {}
+        for key, value in (self.account_messages or {}).items():
+            acct = str(key or "").strip()
+            if not acct:
+                raise _schema_error(ERR_DELIVERY_ACCOUNT_KEY_INVALID, "account_messages key must be non-empty")
+            account_messages[acct] = str(value)
+        out["account_messages"] = account_messages
+        return out
 
     def to_dict(self) -> dict[str, Any]:
         return {

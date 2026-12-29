@@ -7,6 +7,7 @@ import sys
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any
 
 from src.application.notification_shells import render_system_notice
 from src.application.system_alerts import SystemAlertPreSendFailure, report_system_failure, report_system_recovery
@@ -35,6 +36,27 @@ def _alert_state_lock(base: Path):
         os.close(fd)
 
 
+def _parse_utc_iso(value: Any) -> datetime | None:
+    if not value:
+        return None
+    try:
+        dt = datetime.fromisoformat(str(value))
+    except (TypeError, ValueError):
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def _bounded_int(value: Any, *, default: int, minimum: int) -> int:
+    if value is None:
+        return default
+    try:
+        return max(minimum, int(value))
+    except (TypeError, ValueError):
+        return default
+
+
 def opend_phone_verify_pending_path(base: Path) -> Path:
     return (base / 'output_shared' / 'state' / 'opend_phone_verify_pending.json').resolve()
 
@@ -49,7 +71,7 @@ def mark_opend_phone_verify_pending(base: Path, *, detail: str | None = None) ->
             'detail': (detail or '')[:2000],
         }
         write_json(p, payload)
-    except Exception:
+    except OSError:
         pass
 
 
@@ -58,7 +80,7 @@ def clear_opend_phone_verify_pending(base: Path) -> None:
         p = opend_phone_verify_pending_path(base)
         if p.exists():
             p.unlink()
-    except Exception:
+    except OSError:
         pass
 
 
@@ -69,7 +91,7 @@ def is_opend_phone_verify_pending(base: Path) -> bool:
             return False
         st = read_json(p, {})
         return bool(isinstance(st, dict) and st.get('pending'))
-    except Exception:
+    except OSError:
         return False
 
 
@@ -92,7 +114,7 @@ def _record_opend_failure_unlocked(base: Path, scope: str) -> int:
     entry = fail_st.get(scope_key)
     if not isinstance(entry, dict):
         entry = {'count': 0}
-    count = int(entry.get('count') or 0) + 1
+    count = _bounded_int(entry.get('count'), default=0, minimum=0) + 1
     entry['count'] = count
     entry['last_fail_utc'] = datetime.now(timezone.utc).isoformat()
     fail_st[scope_key] = entry
@@ -119,7 +141,7 @@ def _record_opend_recovery_unlocked(base: Path, scope: str) -> int:
         fail_st = {}
     scope_key = str(scope or 'project')
     entry = fail_st.get(scope_key)
-    prev_count = int(entry.get('count') or 0) if isinstance(entry, dict) else 0
+    prev_count = _bounded_int(entry.get('count'), default=0, minimum=0) if isinstance(entry, dict) else 0
     sent = st.get('last_sent_utc_by_error')
     has_sent_latch = isinstance(sent, dict) and any(
         str(key).startswith(f'{scope_key}::') for key in sent
@@ -189,24 +211,14 @@ def should_send_opend_alert(
 
     family = _opend_alert_family(str(error_code))
     error_key = f"{str(scope or 'project')}::{family}"
-    prev = m.get(error_key)
-    if prev:
-        try:
-            dt = datetime.fromisoformat(str(prev))
-            if dt.tzinfo is None:
-                dt = dt.replace(tzinfo=timezone.utc)
-            last_ok = None
-            fail_st = st.get('consecutive_fail_state')
-            entry = fail_st.get(str(scope or 'project')) if isinstance(fail_st, dict) else None
-            if isinstance(entry, dict) and entry.get('last_ok_utc'):
-                last_ok = datetime.fromisoformat(str(entry['last_ok_utc']))
-                if last_ok.tzinfo is None:
-                    last_ok = last_ok.replace(tzinfo=timezone.utc)
-            # One alert per incident; recovery clears this latch.
-            if last_ok is None or dt.astimezone(timezone.utc) >= last_ok.astimezone(timezone.utc):
-                return False
-        except Exception:
-            pass
+    prev_dt = _parse_utc_iso(m.get(error_key))
+    if prev_dt is not None:
+        fail_st = st.get('consecutive_fail_state')
+        entry = fail_st.get(str(scope or 'project')) if isinstance(fail_st, dict) else None
+        last_ok = _parse_utc_iso(entry.get('last_ok_utc')) if isinstance(entry, dict) else None
+        # One alert per incident; recovery clears this latch.
+        if last_ok is None or prev_dt >= last_ok:
+            return False
 
     # Project-level burst limit: cap total alert sends in a rolling window to avoid spam storms.
     rec = st.get('recent_sent')
@@ -217,15 +229,9 @@ def should_send_opend_alert(
     for item in rec:
         if not isinstance(item, dict):
             continue
-        ts = item.get('ts')
-        try:
-            d = datetime.fromisoformat(str(ts))
-            if d.tzinfo is None:
-                d = d.replace(tzinfo=timezone.utc)
-            if d.astimezone(timezone.utc).timestamp() >= window_start:
-                recent.append(item)
-        except Exception:
-            continue
+        item_dt = _parse_utc_iso(item.get('ts'))
+        if item_dt is not None and item_dt.timestamp() >= window_start:
+            recent.append(item)
     scope_key = str(scope or 'project')
     recent_count = sum(1 for item in recent if str(item.get('scope') or 'project') == scope_key)
     if recent_count >= max(1, int(burst_max)):
@@ -246,29 +252,11 @@ def should_send_opend_alert(
 
 
 def send_opend_alert(base: Path, cfg: dict, *, error_code: str, message_text: str, detail: str = '', no_send: bool = False, skip_consecutive_gate: bool = False) -> bool:
-    cooldown_sec = 600
-    burst_window_sec = 900
-    burst_max = 3
-    consecutive_threshold = 3
-    try:
-        notif_cfg = (cfg.get('notifications') or {})
-        v = notif_cfg.get('opend_alert_cooldown_sec')
-        if v is not None:
-            cooldown_sec = max(60, int(v))
-        bw = notif_cfg.get('opend_alert_burst_window_sec')
-        if bw is not None:
-            burst_window_sec = max(60, int(bw))
-        bm = notif_cfg.get('opend_alert_burst_max')
-        if bm is not None:
-            burst_max = max(1, int(bm))
-        ct = notif_cfg.get('opend_alert_after_consecutive_failures')
-        if ct is not None:
-            consecutive_threshold = max(1, int(ct))
-    except Exception:
-        cooldown_sec = 600
-        burst_window_sec = 900
-        burst_max = 3
-        consecutive_threshold = 3
+    notif_cfg = cfg.get('notifications') if isinstance(cfg, dict) and isinstance(cfg.get('notifications'), dict) else {}
+    cooldown_sec = _bounded_int(notif_cfg.get('opend_alert_cooldown_sec'), default=600, minimum=60)
+    burst_window_sec = _bounded_int(notif_cfg.get('opend_alert_burst_window_sec'), default=900, minimum=60)
+    burst_max = _bounded_int(notif_cfg.get('opend_alert_burst_max'), default=3, minimum=1)
+    consecutive_threshold = _bounded_int(notif_cfg.get('opend_alert_after_consecutive_failures'), default=3, minimum=1)
 
     # Gate: only alert after consecutive_threshold watchdog failures.
     if not skip_consecutive_gate:
@@ -276,7 +264,7 @@ def send_opend_alert(base: Path, cfg: dict, *, error_code: str, message_text: st
             fail_count = record_opend_failure(base)
             if fail_count < consecutive_threshold:
                 return False
-        except Exception:
+        except OSError:
             pass
 
     if no_send:
@@ -384,18 +372,10 @@ def send_opend_recovery_notice(base: Path, cfg: dict, *, scope: str = 'project',
     - ``opend_alert_send_recovery_notice`` is true (default true).
     - The previous consecutive failure count was >= ``opend_alert_after_consecutive_failures``.
     """
-    notif_cfg = (cfg.get('notifications') or {})
-    send_recovery = True
-    consecutive_threshold = 3
-    try:
-        v = notif_cfg.get('opend_alert_send_recovery_notice')
-        if v is not None:
-            send_recovery = bool(v)
-        ct = notif_cfg.get('opend_alert_after_consecutive_failures')
-        if ct is not None:
-            consecutive_threshold = max(1, int(ct))
-    except Exception:
-        pass
+    notif_cfg = cfg.get('notifications') if isinstance(cfg, dict) and isinstance(cfg.get('notifications'), dict) else {}
+    raw_send_recovery = notif_cfg.get('opend_alert_send_recovery_notice')
+    send_recovery = True if raw_send_recovery is None else bool(raw_send_recovery)
+    consecutive_threshold = _bounded_int(notif_cfg.get('opend_alert_after_consecutive_failures'), default=3, minimum=1)
 
     state = read_json(opend_alert_rl_path(base), {})
     sent = state.get('last_sent_utc_by_error') if isinstance(state, dict) else {}
@@ -403,7 +383,7 @@ def send_opend_recovery_notice(base: Path, cfg: dict, *, scope: str = 'project',
                        if str(key).startswith(f'{scope}::')}) if isinstance(sent, dict) else []
     try:
         prev_count = record_opend_recovery(base, scope=scope)
-    except Exception:
+    except OSError:
         prev_count = 0
 
     should_notify = send_recovery and prev_count >= consecutive_threshold and not no_send

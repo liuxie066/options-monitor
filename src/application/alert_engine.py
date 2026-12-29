@@ -51,39 +51,44 @@ def _load_symbol_display_map(base: Path, *, state_dir: Path | None = None) -> di
     m: dict[str, str] = {}
 
     # 1) from portfolio context
-    try:
-        if state_dir is not None:
-            port_path = (state_dir / 'portfolio_context.json').resolve()
-            if port_path.exists() and port_path.stat().st_size > 0:
+    if state_dir is not None:
+        port_path = (state_dir / 'portfolio_context.json').resolve()
+        if port_path.exists() and port_path.stat().st_size > 0:
+            try:
                 ctx = json.loads(port_path.read_text(encoding='utf-8'))
-                stocks = (ctx.get('stocks_by_symbol') or {}) if isinstance(ctx, dict) else {}
-                if isinstance(stocks, dict):
-                    for sym, info in stocks.items():
-                        if not sym or not isinstance(info, dict):
-                            continue
-                        name = str(info.get('name') or '').strip()
-                        code = str(sym).strip().upper()
-                        if code and _valid_symbol_display_name(name):
-                            m[code] = name
-    except Exception:
-        pass
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+                ctx = None
+            stocks = ctx.get('stocks_by_symbol') if isinstance(ctx, dict) else None
+            if isinstance(stocks, dict):
+                for sym, info in stocks.items():
+                    if not sym or not isinstance(info, dict):
+                        continue
+                    name = str(info.get('name') or '').strip()
+                    code = str(sym).strip().upper()
+                    if code and _valid_symbol_display_name(name):
+                        m[code] = name
 
     # 2) from runtime config aliases (fallback)
     for cfg_name in ('config.us.json', 'config.hk.json'):
-        try:
-            cfg = json.loads((base / cfg_name).read_text(encoding='utf-8'))
-            intake = (cfg.get('intake') or {}) if isinstance(cfg, dict) else {}
-            aliases = (intake.get('symbol_aliases') or {}) if isinstance(intake, dict) else {}
-            for name, code in (aliases or {}).items():
-                n = str(name or '').strip()
-                c = str(code or '').strip().upper()
-                if not c or not _valid_symbol_display_name(n):
-                    continue
-                prev = m.get(c)
-                if (prev is None) or (len(n) < len(prev)):
-                    m[c] = n
-        except Exception:
+        cfg_path = base / cfg_name
+        if not cfg_path.exists():
             continue
+        try:
+            cfg = json.loads(cfg_path.read_text(encoding='utf-8'))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            continue
+        intake = cfg.get('intake') if isinstance(cfg, dict) else None
+        aliases = intake.get('symbol_aliases') if isinstance(intake, dict) else None
+        if not isinstance(aliases, dict):
+            continue
+        for name, code in aliases.items():
+            n = str(name or '').strip()
+            c = str(code or '').strip().upper()
+            if not c or not _valid_symbol_display_name(n):
+                continue
+            prev = m.get(c)
+            if (prev is None) or (len(n) < len(prev)):
+                m[c] = n
 
     return m
 
@@ -121,6 +126,17 @@ def safe_read_csv(path: Path) -> pd.DataFrame:
     return pd.DataFrame()
 
 
+def _is_missing(value: Any) -> bool:
+    if value is None:
+        return True
+    if isinstance(value, float):
+        return math.isnan(value)
+    if isinstance(value, (str, bool, int)):
+        return False
+    na = pd.isna(value)
+    return bool(na) if isinstance(na, bool) else False
+
+
 def _append_option_quote_parts(parts: list[str], row: pd.Series, *, prepend: bool = False) -> None:
     def _add(token: str) -> None:
         if prepend:
@@ -128,50 +144,24 @@ def _append_option_quote_parts(parts: list[str], row: pd.Series, *, prepend: boo
         else:
             parts.append(token)
 
-    try:
-        d = row.get('delta')
-        if d is not None and not pd.isna(d):
-            _add(f"delta {float(d):.2f}")
-    except Exception:
-        pass
-    try:
-        iv = row.get('iv')
-        if iv is not None and not pd.isna(iv):
-            _add(f"iv {pct(iv)}")
-    except Exception:
-        pass
-    try:
-        ccy = row.get('option_ccy')
-        if ccy and isinstance(ccy, str):
-            _add(f"ccy {ccy.strip().upper()}")
-    except Exception:
-        pass
-    try:
-        mid = row.get('mid')
-        if mid is not None and not pd.isna(mid):
-            _add(f"mid {float(mid):.3f}")
-    except Exception:
-        pass
-    try:
-        bid = row.get('bid')
-        if bid is not None and not pd.isna(bid):
-            _add(f"bid {float(bid):.3f}")
-    except Exception:
-        pass
-    try:
-        ask = row.get('ask')
-        if ask is not None and not pd.isna(ask):
-            _add(f"ask {float(ask):.3f}")
-    except Exception:
-        pass
+    d = _row_float(row.get('delta'))
+    if d is not None:
+        _add(f"delta {d:.2f}")
+    iv = _row_float(row.get('iv'))
+    if iv is not None:
+        _add(f"iv {pct(iv)}")
+    ccy = row.get('option_ccy')
+    if isinstance(ccy, str) and ccy.strip():
+        _add(f"ccy {ccy.strip().upper()}")
+    for field in ('mid', 'bid', 'ask'):
+        val = _row_float(row.get(field))
+        if val is not None:
+            _add(f"{field} {val:.3f}")
 
 
-def _truthy_row_value(value) -> bool:
-    try:
-        if pd.isna(value):
-            return False
-    except Exception:
-        pass
+def _truthy_row_value(value: Any) -> bool:
+    if _is_missing(value):
+        return False
     if isinstance(value, bool):
         return value
     if isinstance(value, (int, float)):
@@ -181,45 +171,31 @@ def _truthy_row_value(value) -> bool:
     return bool(value)
 
 
-def _clean_row_text(value) -> str:
-    try:
-        if pd.isna(value):
-            return ''
-    except Exception:
-        pass
+def _clean_row_text(value: Any) -> str:
+    if _is_missing(value):
+        return ''
     return str(value or '').strip()
 
 
-def _row_float(value, *, default: float | None = None) -> float | None:
-    try:
-        if value is None or pd.isna(value):
-            return default
-    except Exception:
-        if value is None:
-            return default
-    try:
-        text = str(value).strip() if isinstance(value, str) else value
-        if text == "":
-            return default
-        parsed = float(text)
-        try:
-            if pd.isna(parsed):
-                return default
-        except Exception:
-            pass
-        return parsed
-    except Exception:
+def _row_float(value: Any, *, default: float | None = None) -> float | None:
+    if _is_missing(value):
         return default
+    if isinstance(value, str):
+        value = value.strip()
+        if not value:
+            return default
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError):
+        return default
+    return default if math.isnan(parsed) else parsed
 
 
-def _row_int(value, *, default: int = 0) -> int:
+def _row_int(value: Any, *, default: int = 0) -> int:
     parsed = _row_float(value, default=None)
-    if parsed is None:
+    if parsed is None or not math.isfinite(parsed):
         return default
-    try:
-        return int(parsed)
-    except Exception:
-        return default
+    return int(parsed)
 
 
 def _pct_text(value) -> str:
@@ -267,53 +243,19 @@ def _build_sell_call_extra_parts(row: pd.Series) -> list[str]:
 
 
 def _build_sell_put_extra_parts(row: pd.Series) -> list[str]:
-    used_total = None
-    used_symbol = None
-    req_cny = None
-    avail_cny = None
-    free_cny = None
-    free_total_cny = None
-    req = None
-    avail = row.get('cash_available_usd')
-    free = row.get('cash_free_usd')
-    avail_est = row.get('cash_available_usd_est')
-    free_est = row.get('cash_free_usd_est')
-
-    try:
-        v = row.get('cash_secured_used_cny') or row.get('cash_secured_used_cny_total')
-        used_total = float(v) if v is not None and not pd.isna(v) else None
-    except Exception:
-        used_total = None
-    try:
-        v = row.get('cash_secured_used_cny_symbol')
-        used_symbol = float(v) if v is not None and not pd.isna(v) else None
-    except Exception:
-        used_symbol = None
-    try:
-        v = row.get('cash_required_cny')
-        req_cny = float(v) if v is not None and not pd.isna(v) else None
-    except Exception:
-        req_cny = None
-    try:
-        v = row.get('cash_available_cny')
-        avail_cny = float(v) if v is not None and not pd.isna(v) else None
-    except Exception:
-        avail_cny = None
-    try:
-        v = row.get('cash_free_cny')
-        free_cny = float(v) if v is not None and not pd.isna(v) else None
-    except Exception:
-        free_cny = None
-    try:
-        v = row.get('cash_free_total_cny')
-        free_total_cny = float(v) if v is not None and not pd.isna(v) else None
-    except Exception:
-        free_total_cny = None
-    try:
-        raw_req = row.get('cash_required_usd')
-        req = float(raw_req) if raw_req is not None and not pd.isna(raw_req) else None
-    except Exception:
-        req = None
+    used_total = _row_float(row.get('cash_secured_used_cny'))
+    if used_total is None or used_total == 0:
+        used_total = _row_float(row.get('cash_secured_used_cny_total')) or used_total
+    used_symbol = _row_float(row.get('cash_secured_used_cny_symbol'))
+    req_cny = _row_float(row.get('cash_required_cny'))
+    avail_cny = _row_float(row.get('cash_available_cny'))
+    free_cny = _row_float(row.get('cash_free_cny'))
+    free_total_cny = _row_float(row.get('cash_free_total_cny'))
+    req = _row_float(row.get('cash_required_usd'))
+    avail = _row_float(row.get('cash_available_usd'))
+    free = _row_float(row.get('cash_free_usd'))
+    avail_est = _row_float(row.get('cash_available_usd_est'))
+    free_est = _row_float(row.get('cash_free_usd_est'))
 
     parts: list[str] = []
     if req_cny is not None and req_cny > 0:
@@ -336,85 +278,58 @@ def _build_sell_put_extra_parts(row: pd.Series) -> list[str]:
             parts.append(f"cash_used_total ${used_total:,.0f}")
             if used_symbol is not None and used_symbol > 0:
                 parts.append(f"cash_used_sym ${used_symbol:,.0f}")
-        try:
-            if avail is not None and not pd.isna(avail):
-                parts.append(f"cash_avail ${float(avail):,.0f}")
-            elif avail_est is not None and not pd.isna(avail_est):
-                parts.append(f"cash_avail_eq ${float(avail_est):,.0f}")
-        except Exception:
-            pass
-        try:
-            if free is not None and not pd.isna(free):
-                parts.append(f"cash_free ${float(free):,.0f}")
-            elif free_est is not None and not pd.isna(free_est):
-                parts.append(f"cash_free_eq ${float(free_est):,.0f}")
-        except Exception:
-            pass
+        if avail is not None:
+            parts.append(f"cash_avail ${avail:,.0f}")
+        elif avail_est is not None:
+            parts.append(f"cash_avail_eq ${avail_est:,.0f}")
+        if free is not None:
+            parts.append(f"cash_free ${free:,.0f}")
+        elif free_est is not None:
+            parts.append(f"cash_free_eq ${free_est:,.0f}")
 
     _append_option_quote_parts(parts, row, prepend=True)
-    limit = pd.to_numeric(row.get("sell_limit"), errors="coerce")
-    if pd.notna(limit) and math.isfinite(limit) and limit > 0:
+    limit = _row_float(row.get("sell_limit"))
+    if limit is not None and math.isfinite(limit) and limit > 0:
         parts.append(f"sell_limit {limit}")
 
     event_token = _event_summary_token(row)
     if event_token:
         parts.append(f"event {event_token}")
 
-    linked_call_contract = str(row.get('linked_call_contract') or '').strip()
+    linked_call_contract = _clean_row_text(row.get('linked_call_contract'))
     if linked_call_contract:
         parts.append(f"linked_call {linked_call_contract}")
-        try:
-            value = row.get('linked_call_ask')
-            if value is not None and not pd.isna(value):
-                parts.append(f"linked_call_ask {float(value):.3f}")
-        except Exception:
-            pass
-        try:
-            value = row.get('linked_call_delta')
-            if value is not None and not pd.isna(value):
-                parts.append(f"linked_call_delta {float(value):.2f}")
-        except Exception:
-            pass
-        try:
-            value = row.get('linked_call_net_credit')
-            if value is not None and not pd.isna(value):
-                parts.append(f"linked_net_credit {num(value)}")
-        except Exception:
-            pass
-        try:
-            value = row.get('linked_call_annualized_net_credit_yield')
-            if value is not None and not pd.isna(value):
-                parts.append(f"linked_net_credit_annualized {pct(value)}")
-        except Exception:
-            pass
-        try:
-            value = row.get('linked_call_scenario_score')
-            if value is not None and not pd.isna(value):
-                parts.append(f"linked_scenario_score {pct(value)}")
-        except Exception:
-            pass
-        try:
-            value = row.get('linked_call_count')
-            if value is not None and not pd.isna(value):
-                parts.append(f"linked_call_count {int(value)}")
-        except Exception:
-            pass
+        linked_ask = _row_float(row.get('linked_call_ask'))
+        if linked_ask is not None:
+            parts.append(f"linked_call_ask {linked_ask:.3f}")
+        linked_delta = _row_float(row.get('linked_call_delta'))
+        if linked_delta is not None:
+            parts.append(f"linked_call_delta {linked_delta:.2f}")
+        linked_credit = _row_float(row.get('linked_call_net_credit'))
+        if linked_credit is not None:
+            parts.append(f"linked_net_credit {num(linked_credit)}")
+        linked_ann = _row_float(row.get('linked_call_annualized_net_credit_yield'))
+        if linked_ann is not None:
+            parts.append(f"linked_net_credit_annualized {pct(linked_ann)}")
+        linked_score = _row_float(row.get('linked_call_scenario_score'))
+        if linked_score is not None:
+            parts.append(f"linked_scenario_score {pct(linked_score)}")
+        linked_count = _row_float(row.get('linked_call_count'))
+        if linked_count is not None and math.isfinite(linked_count):
+            parts.append(f"linked_call_count {int(linked_count)}")
     return parts
 
 
 def top_pick_line(row: pd.Series) -> str:
     extra = ''
-    try:
-        strategy = canonical_strategy_id(str(row.get('strategy') or ''))
-        if strategy == STRATEGY_COVERED_CALL:
-            parts = _build_sell_call_extra_parts(row)
+    strategy = canonical_strategy_id(_clean_row_text(row.get('strategy')))
+    if strategy == STRATEGY_COVERED_CALL:
+        parts = _build_sell_call_extra_parts(row)
+        extra = " | " + " | ".join(parts)
+    elif strategy == STRATEGY_SELL_PUT:
+        parts = _build_sell_put_extra_parts(row)
+        if parts:
             extra = " | " + " | ".join(parts)
-        elif strategy == STRATEGY_SELL_PUT:
-            parts = _build_sell_put_extra_parts(row)
-            if parts:
-                extra = " | " + " | ".join(parts)
-    except Exception:
-        extra = ''
 
     return (
         f"{row['symbol']} | {row['strategy']} | {row['top_contract'] or '-'} | "
@@ -429,10 +344,8 @@ def classify_alert(row: pd.Series) -> tuple[str | None, str]:
     if _row_int(row.get('candidate_count'), default=0) <= 0:
         return None, ''
 
-    strategy = row.get('strategy', '')
     annual = _row_float(row.get('annualized_return'), default=0.0) or 0.0
-
-    strategy = canonical_strategy_id(strategy)
+    strategy = canonical_strategy_id(row.get('strategy', ''))
     if strategy == STRATEGY_SELL_PUT:
         capacity = _row_float(row.get('max_new_contracts'))
         if capacity is None or not math.isfinite(capacity):
@@ -442,52 +355,18 @@ def classify_alert(row: pd.Series) -> tuple[str | None, str]:
             return 'low', '当前可开仓容量尚无法确认，仅供观察。' + (f' 原因：{reason}' if reason else '')
         if capacity < 1:
             return 'low', '当前可开仓容量不足一手，仅供观察。'
-        # Defensive guard for standalone summary->alert generation paths.
-        # The main pipeline should already filter cash-insufficient candidates
-        # upstream, but this public alert entrypoint can also consume replayed or
-        # externally supplied summary CSVs.
-        cash_free = None
-        cash_free_est = None
-        cash_req = None
-        cash_free_cny = None
-        cash_free_total_cny = None
-        cash_req_cny = None
-        try:
-            v = row.get('cash_free_cny')
-            cash_free_cny = float(v) if v is not None and not pd.isna(v) else None
-        except Exception:
-            cash_free_cny = None
-        try:
-            v = row.get('cash_free_total_cny')
-            cash_free_total_cny = float(v) if v is not None and not pd.isna(v) else None
-        except Exception:
-            cash_free_total_cny = None
-        try:
-            v = row.get('cash_required_cny')
-            cash_req_cny = float(v) if v is not None and not pd.isna(v) else None
-        except Exception:
-            cash_req_cny = None
+        cash_free_cny = _row_float(row.get('cash_free_cny'))
+        cash_free_total_cny = _row_float(row.get('cash_free_total_cny'))
+        cash_req_cny = _row_float(row.get('cash_required_cny'))
 
         if cash_free_cny is not None and cash_req_cny is not None and cash_req_cny > cash_free_cny:
             return 'low', f'所需担保现金约 ¥{cash_req_cny:,.0f}，但当前 base(CNY) 现金余量约 ¥{cash_free_cny:,.0f}（扣占用后折算），可能无法再加仓。'
         if cash_free_cny is None and cash_free_total_cny is not None and cash_req_cny is not None and cash_req_cny > cash_free_total_cny:
             return 'low', f'所需担保现金约 ¥{cash_req_cny:,.0f}，但当前现金类资产扣担保后余量约 ¥{cash_free_total_cny:,.0f}，可能无法再加仓。'
 
-        try:
-            v = row.get('cash_free_usd')
-            cash_free = float(v) if v is not None and not pd.isna(v) else None
-        except Exception:
-            cash_free = None
-        try:
-            v = row.get('cash_free_usd_est')
-            cash_free_est = float(v) if v is not None and not pd.isna(v) else None
-        except Exception:
-            cash_free_est = None
-        try:
-            v = row.get('cash_required_usd')
-            cash_req = float(v) if v is not None and not pd.isna(v) else None
-        except Exception:
-            cash_req = None
+        cash_free = _row_float(row.get('cash_free_usd'))
+        cash_free_est = _row_float(row.get('cash_free_usd_est'))
+        cash_req = _row_float(row.get('cash_required_usd'))
 
         if cash_free is not None and cash_req is not None and cash_req > cash_free:
             return 'low', f'所需担保现金约 ${cash_req:,.0f}，但当前账户可用担保现金约 ${cash_free:,.0f}（已扣占用），可能无法再加仓。'
@@ -509,10 +388,7 @@ def classify_alert(row: pd.Series) -> tuple[str | None, str]:
 
     if strategy == STRATEGY_COVERED_CALL:
         # account-aware gating: if no covered capacity, do not promote to high/medium
-        try:
-            cover_avail = int(row.get('cover_avail') or 0)
-        except Exception:
-            cover_avail = 0
+        cover_avail = _row_int(row.get('cover_avail'), default=0)
         if cover_avail <= 0:
             return 'low', '当前富途可覆盖张数为 0（可能已占用或持仓不足），仅供观察。'
 
@@ -528,13 +404,8 @@ def classify_alert(row: pd.Series) -> tuple[str | None, str]:
 
 
 def _numeric_sort_desc(value: object) -> float:
-    try:
-        parsed = float(value)
-        if pd.isna(parsed):
-            return float("inf")
-        return -parsed
-    except Exception:
-        return float("inf")
+    parsed = _row_float(value)
+    return -parsed if parsed is not None else float("inf")
 
 
 def _alert_row_sort_key(row: dict[str, Any]) -> tuple[object, ...]:
@@ -571,14 +442,9 @@ def build_alert_text(summary: pd.DataFrame, *, symbol_display_map: dict[str, str
         sym_tag = f"[{sym_disp}]({sym_code})" if sym_disp and sym_code and (sym_disp != sym_code) else sym_code
 
         # Reuse original line builder for all fields/extras, only replace the first field (symbol) with sym_tag.
-        base_line = top_pick_line(row)
-        try:
-            parts = base_line.split(' | ')
-            if parts:
-                parts[0] = sym_tag
-            line_core = ' | '.join(parts)
-        except Exception:
-            line_core = base_line
+        parts = top_pick_line(row).split(' | ')
+        parts[0] = sym_tag
+        line_core = ' | '.join(parts)
 
         line = f"- {line_core} | {comment}"
         entry = (_alert_row_sort_key(row), line)
@@ -613,12 +479,6 @@ def build_alert_text(summary: pd.DataFrame, *, symbol_display_map: dict[str, str
     return '\n'.join(lines) + '\n'
 
 
-def clean_text(v) -> str:
-    if pd.isna(v):
-        return ''
-    return str(v).strip()
-
-
 def build_changes_text(current: pd.DataFrame, previous: pd.DataFrame) -> str:
     lines: list[str] = ['# Symbols Changes', '']
 
@@ -629,7 +489,7 @@ def build_changes_text(current: pd.DataFrame, previous: pd.DataFrame) -> str:
     if previous.empty:
         lines.append('这是第一份快照，后续运行才会开始比较变化。')
         for row in current.sort_values(['symbol', 'strategy']).to_dict("records"):
-            if int(row.get('candidate_count', 0) or 0) > 0:
+            if _row_int(row.get('candidate_count'), default=0) > 0:
                 lines.append(f"- 初始记录: {top_pick_line(row)}")
         return '\n'.join(lines) + '\n'
 
@@ -642,14 +502,14 @@ def build_changes_text(current: pd.DataFrame, previous: pd.DataFrame) -> str:
     for row in merged.sort_values(key_cols).to_dict("records"):
         symbol = row['symbol']
         strategy = row['strategy']
-        cur_count = int(row.get('candidate_count_cur', 0) or 0) if not pd.isna(row.get('candidate_count_cur')) else 0
-        prev_count = int(row.get('candidate_count_prev', 0) or 0) if not pd.isna(row.get('candidate_count_prev')) else 0
-        cur_top = clean_text(row.get('top_contract_cur', ''))
-        prev_top = clean_text(row.get('top_contract_prev', ''))
-        cur_annual = row.get('annualized_return_cur')
-        prev_annual = row.get('annualized_return_prev')
-        cur_risk = clean_text(row.get('risk_label_cur', ''))
-        prev_risk = clean_text(row.get('risk_label_prev', ''))
+        cur_count = _row_int(row.get('candidate_count_cur'), default=0)
+        prev_count = _row_int(row.get('candidate_count_prev'), default=0)
+        cur_top = _clean_row_text(row.get('top_contract_cur', ''))
+        prev_top = _clean_row_text(row.get('top_contract_prev', ''))
+        cur_annual = _row_float(row.get('annualized_return_cur'))
+        prev_annual = _row_float(row.get('annualized_return_prev'))
+        cur_risk = _clean_row_text(row.get('risk_label_cur', ''))
+        prev_risk = _clean_row_text(row.get('risk_label_prev', ''))
 
         if prev_count == 0 and cur_count > 0:
             changes.append(f"- {symbol} {strategy}: 从无候选变为有候选，当前 Top 为 {cur_top or '-'}。")
@@ -661,8 +521,8 @@ def build_changes_text(current: pd.DataFrame, previous: pd.DataFrame) -> str:
             continue
         if prev_top and cur_top and prev_top != cur_top:
             changes.append(f"- {symbol} {strategy}: Top pick 由 {prev_top} 变为 {cur_top}。")
-        if (not pd.isna(prev_annual)) and (not pd.isna(cur_annual)):
-            diff = float(cur_annual) - float(prev_annual)
+        if prev_annual is not None and cur_annual is not None:
+            diff = cur_annual - prev_annual
             if abs(diff) >= float(POLICY.get('change_annual_threshold', DEFAULT_POLICY['change_annual_threshold'])):
                 direction = '上升' if diff > 0 else '下降'
                 changes.append(
@@ -707,45 +567,36 @@ def _load_policy(policy_json: str | None, *, repo_base: Path) -> dict:
     return load_alert_policy(policy_json, repo_base=repo_base, resolve_repo_path_fn=_resolve_repo_path)
 
 
+def _parse_number_after(note: Any, key: str) -> float:
+    txt = str(note)
+    if key not in txt:
+        return 0.0
+    parts = txt.split(key, 1)[1].strip().split()
+    if not parts:
+        return 0.0
+    try:
+        parsed = float(parts[0])
+    except ValueError:
+        return 0.0
+    return parsed if math.isfinite(parsed) else 0.0
+
+
 def _fill_capacity_fields_from_note(current: pd.DataFrame) -> pd.DataFrame:
     """补齐摘要里依赖 note 的衍生字段，保持旧行为。"""
     if current.empty or ('note' not in current.columns):
         return current
 
-    def _parse_int_after(s: str, key: str) -> int:
-        try:
-            txt = str(s)
-            if key not in txt:
-                return 0
-            parts = txt.split(key, 1)[1].strip().split()
-            if not parts:
-                return 0
-            return int(float(parts[0]))
-        except Exception:
-            return 0
-
-    strategies = current.get('strategy').astype(str).map(canonical_strategy_id)
+    strategies = current['strategy'].astype(str).map(canonical_strategy_id)
     mask = strategies == STRATEGY_COVERED_CALL
     if mask.any():
-        current.loc[mask, 'cover_avail'] = current.loc[mask, 'note'].apply(lambda x: _parse_int_after(x, 'cover_avail'))
-        current.loc[mask, 'shares_total'] = current.loc[mask, 'note'].apply(lambda x: _parse_int_after(x, 'shares_total'))
-        current.loc[mask, 'shares_locked'] = current.loc[mask, 'note'].apply(lambda x: _parse_int_after(x, 'shares_locked'))
+        for field in ('cover_avail', 'shares_total', 'shares_locked'):
+            current.loc[mask, field] = current.loc[mask, 'note'].apply(lambda x, k=field: int(_parse_number_after(x, k)))
 
     mask2 = strategies == STRATEGY_SELL_PUT
     if mask2.any() and 'cash_secured_used_usd' not in current.columns:
-        def _parse_float_after(s: str, key: str) -> float:
-            try:
-                txt = str(s)
-                if key not in txt:
-                    return 0.0
-                parts = txt.split(key, 1)[1].strip().split()
-                if not parts:
-                    return 0.0
-                return float(parts[0])
-            except Exception:
-                return 0.0
-
-        current.loc[mask2, 'cash_secured_used_usd'] = current.loc[mask2, 'note'].apply(lambda x: _parse_float_after(x, 'cash_secured_used_usd'))
+        current.loc[mask2, 'cash_secured_used_usd'] = current.loc[mask2, 'note'].apply(
+            lambda x: _parse_number_after(x, 'cash_secured_used_usd')
+        )
 
     return current
 
@@ -768,7 +619,8 @@ def run_alert_engine(
 
     summary_path = _resolve_repo_path(repo_base=base, value=summary_input)
     output_path = _resolve_repo_path(repo_base=base, value=output)
-    changes_path = Path(changes_output) if str(changes_output) == '/dev/null' else _resolve_repo_path(repo_base=base, value=changes_output)
+    write_changes = str(changes_output) != '/dev/null'
+    changes_path = _resolve_repo_path(repo_base=base, value=changes_output) if write_changes else Path('/dev/null')
     previous_path = _resolve_previous_summary_path(repo_base=base, previous_summary=previous_summary, state_dir=state_dir)
 
     # The current summary is required; only the previous snapshot is optional.
@@ -776,32 +628,20 @@ def run_alert_engine(
     previous = safe_read_csv(previous_path)
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    try:
-        if str(changes_path) != '/dev/null':
-            changes_path.parent.mkdir(parents=True, exist_ok=True)
-    except Exception:
-        pass
+    if write_changes:
+        changes_path.parent.mkdir(parents=True, exist_ok=True)
     previous_path.parent.mkdir(parents=True, exist_ok=True)
 
     current = _fill_capacity_fields_from_note(current)
 
-    resolved_state_dir = None
-    try:
-        if state_dir:
-            resolved_state_dir = _resolve_repo_path(repo_base=base, value=state_dir)
-    except Exception:
-        resolved_state_dir = None
-
+    resolved_state_dir = _resolve_repo_path(repo_base=base, value=state_dir) if state_dir else None
     symbol_display_map = _load_symbol_display_map(base, state_dir=resolved_state_dir)
     alert_text = build_alert_text(current, symbol_display_map=symbol_display_map)
     changes_text = build_changes_text(current, previous)
 
     output_path.write_text(alert_text, encoding='utf-8')
-    try:
-        if str(changes_path) != '/dev/null':
-            changes_path.write_text(changes_text, encoding='utf-8')
-    except Exception:
-        pass
+    if write_changes:
+        changes_path.write_text(changes_text, encoding='utf-8')
 
     if update_snapshot:
         snapshot_summary(summary_path, previous_path)

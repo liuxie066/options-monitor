@@ -34,15 +34,6 @@ BOT_SAFE_ERROR_CODES = {
 }
 
 
-def safe_error_code(value: Any, *, default: str) -> str:
-    if not isinstance(value, str):
-        return default
-    text = value.strip().upper()
-    if not text:
-        return default
-    return text if text in BOT_SAFE_ERROR_CODES else "TOOL_ERROR"
-
-
 def new_id(prefix: str) -> str:
     return f"{prefix}_{uuid4().hex[:12]}"
 
@@ -137,15 +128,3 @@ def contract_to_payload(contract: ExecutionContract) -> dict[str, Any]:
     payload.pop("received_monotonic", None)
     payload.pop("deadline_monotonic", None)
     return payload
-
-
-def contract_from_payload(payload: dict[str, Any]) -> ExecutionContract:
-    return ExecutionContract(
-        contract_id=str(payload.get("contract_id") or ""),
-        request_id=str(payload.get("request_id") or ""),
-        scene_name=str(payload.get("scene_name") or ""),
-        execution_environment=str(payload.get("execution_environment") or ""),
-        input=dict(payload.get("input") or {}),
-        policy=dict(payload.get("policy") or {}),
-        decision_trace=dict(payload.get("decision_trace") or {}),
-    )

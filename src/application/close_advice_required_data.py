@@ -1020,9 +1020,7 @@ def _utc_iso(value: datetime) -> str:
     return value.isoformat().replace("+00:00", "Z")
 
 
-def _is_sha256(value: Any) -> bool:
-    text = str(value or "").strip().lower()
-    return len(text) == 64 and all(char in "0123456789abcdef" for char in text)
+from src.application.payload_helpers import is_sha256 as _is_sha256
 
 
 SCENARIO_PLAN_SCHEMA = "group_query_scenario_plan.v1"

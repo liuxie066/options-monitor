@@ -120,7 +120,7 @@ def test_transports_preserve_core_report_history_and_data_owners(blocked):
     _run('''
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from src.application import pipeline_runtime, portfolio_context_builder
+from src.application import pipeline_runtime
 from src.application.channels.feishu_notification_renderer import render_feishu_notification_card
 from src.application.daily_decision_brief_repository import (
     persist_daily_decision_brief_success, prepare_daily_decision_brief_delivery,
@@ -146,8 +146,6 @@ with TemporaryDirectory() as directory:
     assert state["available"]
     assert message in str(state["state"])
     assert query_daily_brief_receipts(base=base, account="lx", market="US", query={})
-assert portfolio_context_builder.FeishuAuthError is feishu_bitable.FeishuAuthError
-assert portfolio_context_builder.safe_float is feishu_bitable.safe_float
 assert feishu_bitable.safe_float("12.5") == 12.5
 assert "om_feishu_channel" not in sys.modules
 assert "om_wechat_channel" not in sys.modules

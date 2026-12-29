@@ -160,7 +160,7 @@ def test_execute_manual_close_auto_matches_unique_selector(tmp_path: Path) -> No
 
 def test_execute_manual_close_sy_0700_same_strike_different_expiry_targets_exact_lot(tmp_path: Path) -> None:
     import src.application.positions.workflows as workflows
-    from domain.domain.option_position_lots import effective_expiration_ymd
+    from domain.domain.ledger.position_fields import effective_expiration_ymd
 
     repo = ledger_repository.SQLiteOptionPositionsRepository(tmp_path / "option_positions.sqlite3")
     for option_type, strike, expiration_ymd, contracts in (

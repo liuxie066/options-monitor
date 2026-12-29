@@ -4,7 +4,13 @@ from dataclasses import dataclass
 from datetime import datetime, time, timedelta
 from pathlib import Path
 from typing import Any, Callable
+from functools import lru_cache
 from zoneinfo import ZoneInfo
+
+
+@lru_cache(maxsize=16)
+def _zoneinfo(name: str) -> ZoneInfo:
+    return ZoneInfo(name)
 from .decision_state_fingerprint import canonical_sha256
 
 from .engine import (
@@ -70,11 +76,11 @@ def _time_in_range(value: time, start: time, end: time) -> bool:
 def _gate_cutoff_dt(*, gate: dict[str, Any], window_start_dt: datetime) -> datetime | None:
     if str(gate.get('type') or '').strip().lower() != 'before':
         return None
-    gate_tz = ZoneInfo(str(gate.get('timezone') or 'Asia/Shanghai'))
+    gate_tz = _zoneinfo(str(gate.get('timezone') or 'Asia/Shanghai'))
     gate_time = _parse_hhmm(str(gate.get('time') or '02:00'))
     try:
         day_offset = int(gate.get('day_offset_from_window_start') or 0)
-    except Exception:
+    except (TypeError, ValueError):
         day_offset = 0
     base_date = window_start_dt.astimezone(gate_tz).date() + timedelta(days=day_offset)
     return datetime.combine(base_date, gate_time, tzinfo=gate_tz)
@@ -176,7 +182,7 @@ def _evaluate_auto_market_rules(now_utc: datetime, cfg: dict[str, Any]) -> tuple
 def _is_run_window_for_schedule(now_utc: datetime, schedule_cfg: dict[str, Any]) -> bool:
     if not isinstance(schedule_cfg, dict) or not bool(schedule_cfg.get("enabled", True)):
         return False
-    market_tz = ZoneInfo(str(schedule_cfg.get("timezone") or "America/New_York"))
+    market_tz = _zoneinfo(str(schedule_cfg.get("timezone") or "America/New_York"))
     now_market = now_utc.astimezone(market_tz)
     if now_market.weekday() >= 5:
         return False
@@ -235,32 +241,29 @@ def markets_for_trading_day_guard(markets_to_run: list[str], cfg: dict, market_c
     if mc == 'all':
         return ['HK', 'US']
 
-    try:
-        mk0 = [str(m).upper() for m in (markets_to_run or []) if str(m).upper() in ('HK', 'US', 'CN')]
-        if mk0:
-            return mk0
-    except Exception:
-        pass
+    valid_markets = ('HK', 'US', 'CN')
+    mk0 = [m for item in (markets_to_run or ()) if (m := str(item).upper()) in valid_markets]
+    if mk0:
+        return mk0
 
-    try:
-        syms = _resolve_watchlist_config(cfg)
-        mk = sorted({str((it or {}).get('market') or '').upper() for it in syms if isinstance(it, dict) and (it or {}).get('market')})
-        mk = [m for m in mk if m in ('HK', 'US', 'CN')]
-        if mk:
-            return mk
-    except Exception:
-        pass
+    syms = _resolve_watchlist_config(cfg)
+    mk = sorted({
+        m
+        for item in syms
+        if (m := str(item.get('market') or '').upper()) in valid_markets
+    })
+    if mk:
+        return mk
 
-    try:
-        market_hint = str(((cfg or {}).get('portfolio') or {}).get('market') or '').strip()
-        if ('港' in market_hint) or ('HK' in market_hint.upper()):
-            return ['HK']
-        if ('美' in market_hint) or ('US' in market_hint.upper()):
-            return ['US']
-        if ('A股' in market_hint) or ('CN' in market_hint.upper()):
-            return ['CN']
-    except Exception:
-        pass
+    portfolio = cfg.get('portfolio') if isinstance(cfg, dict) else None
+    market_hint = str(portfolio.get('market') or '').strip() if isinstance(portfolio, dict) else ''
+    hint_upper = market_hint.upper()
+    if ('港' in market_hint) or ('HK' in hint_upper):
+        return ['HK']
+    if ('美' in market_hint) or ('US' in hint_upper):
+        return ['US']
+    if ('A股' in market_hint) or ('CN' in hint_upper):
+        return ['CN']
 
     return ['US']
 

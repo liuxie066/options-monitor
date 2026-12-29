@@ -88,7 +88,7 @@ def decide_notify_threshold_met(
 ) -> bool:
     try:
         required = max(1, int(min_accounts))
-    except Exception:
+    except (TypeError, ValueError):
         required = 1
     if not isinstance(account_messages, Mapping):
         return False
@@ -217,41 +217,20 @@ def decide_notify_dispatch_gate(
     quiet_window = str(dnd.get('quiet_window') or '')
 
     if reason == 'quiet_hours':
-        return {
-            'action': 'skip_quiet_hours',
-            'reason': reason,
-            'should_send': False,
-            'effective_target': effective_target,
-            'config_error': None,
-            'quiet_window': quiet_window,
-        }
-
-    if config_error:
-        return {
-            'action': 'config_error',
-            'reason': reason,
-            'should_send': False,
-            'effective_target': effective_target,
-            'config_error': config_error,
-            'quiet_window': quiet_window,
-        }
-
-    if should_send:
-        return {
-            'action': 'send',
-            'reason': reason,
-            'should_send': True,
-            'effective_target': effective_target,
-            'config_error': None,
-            'quiet_window': quiet_window,
-        }
+        action, send, err = 'skip_quiet_hours', False, None
+    elif config_error:
+        action, send, err = 'config_error', False, config_error
+    elif should_send:
+        action, send, err = 'send', True, None
+    else:
+        action, send, err = 'skip', False, None
 
     return {
-        'action': 'skip',
+        'action': action,
         'reason': reason,
-        'should_send': False,
+        'should_send': send,
         'effective_target': effective_target,
-        'config_error': None,
+        'config_error': err,
         'quiet_window': quiet_window,
     }
 
@@ -262,38 +241,12 @@ def decide_notify_delivery_action(
 ) -> dict[str, Any]:
     """Map notify dispatch gate into orchestration actions without inline policy checks."""
     gate = dispatch_gate if isinstance(dispatch_gate, Mapping) else {}
-    action = str(gate.get('action') or '')
-    if action == 'skip_quiet_hours':
-        return {
-            'action': 'skip_quiet_hours',
-            'should_send': False,
-            'config_error': None,
-            'effective_target': gate.get('effective_target'),
-            'reason': str(gate.get('reason') or ''),
-            'quiet_window': str(gate.get('quiet_window') or ''),
-        }
-    if action == 'config_error':
-        return {
-            'action': 'config_error',
-            'should_send': False,
-            'config_error': gate.get('config_error'),
-            'effective_target': gate.get('effective_target'),
-            'reason': str(gate.get('reason') or ''),
-            'quiet_window': str(gate.get('quiet_window') or ''),
-        }
-    if action == 'send':
-        return {
-            'action': 'send',
-            'should_send': True,
-            'config_error': None,
-            'effective_target': gate.get('effective_target'),
-            'reason': str(gate.get('reason') or ''),
-            'quiet_window': str(gate.get('quiet_window') or ''),
-        }
+    raw_action = str(gate.get('action') or '')
+    action = raw_action if raw_action in {'skip_quiet_hours', 'config_error', 'send'} else 'skip'
     return {
-        'action': 'skip',
-        'should_send': False,
-        'config_error': None,
+        'action': action,
+        'should_send': action == 'send',
+        'config_error': gate.get('config_error') if action == 'config_error' else None,
         'effective_target': gate.get('effective_target'),
         'reason': str(gate.get('reason') or ''),
         'quiet_window': str(gate.get('quiet_window') or ''),

@@ -480,7 +480,7 @@ def persist_trade_close_events_with_ledger(
     close_target_resolution: dict[str, Any] | None = None,
 ) -> list[BrokerTradeOperation]:
     prepared: list[tuple[Any, Any, LedgerPreflightResult]] = []
-    close_action = "buy_close" if str(getattr(deal, "side", "") or "").strip().lower() == "buy" else "sell_close"
+    close_action = "buy_close" if str(deal.side or "").strip().lower() == "buy" else "sell_close"
     broker_close_event_type = _broker_close_event_type(deal)
     broker_close_type = EXPIRE_AUTO_CLOSE if broker_close_event_type == "expire_close" else None
     broker_close_reason = (
@@ -489,28 +489,27 @@ def persist_trade_close_events_with_ledger(
         else None
     )
     split_count = len(matches)
-    expected_contracts = int(getattr(deal, "contracts", 0) or 0)
-    source_deal_id = str(getattr(deal, "deal_id", "") or "").strip()
-    allocated_contracts = sum(
-        int(getattr(match, "contracts_to_close", 0) or 0)
-        for match in matches
-    )
+    expected_contracts = int(deal.contracts or 0)
+    source_deal_id = str(deal.deal_id or "").strip()
+    allocated_contracts = sum(int(match.contracts_to_close or 0) for match in matches)
     if split_count <= 0 or expected_contracts <= 0 or allocated_contracts != expected_contracts:
         raise ValueError(
             "broker close split allocation must exactly match the source deal contracts "
             f"(expected={expected_contracts}, allocated={allocated_contracts}, splits={split_count})"
         )
+    close_price = float(deal.price) if deal.price is not None else None
+    as_of_ms = int(deal.trade_time_ms) if deal.trade_time_ms is not None else None
     for split_index, match in enumerate(matches, start=1):
-        lot_id = str(getattr(match, "lot_id", "") or "").strip()
-        contracts_to_close = int(getattr(match, "contracts_to_close", 0) or 0)
+        lot_id = str(match.lot_id or "").strip()
+        contracts_to_close = int(match.contracts_to_close or 0)
         fields = _current_record_fields(repo, lot_id=lot_id)
         ledger_preflight = preflight_broker_trade_close(
             repo,
             lot_id=lot_id,
             fields=fields,
             contracts_to_close=contracts_to_close,
-            close_price=(float(getattr(deal, "price")) if getattr(deal, "price", None) is not None else None),
-            as_of_ms=(int(getattr(deal, "trade_time_ms")) if getattr(deal, "trade_time_ms", None) is not None else None),
+            close_price=close_price,
+            as_of_ms=as_of_ms,
             event_type=broker_close_event_type,
         )
         split_deal = _split_close_deal_for_target(
@@ -520,14 +519,12 @@ def persist_trade_close_events_with_ledger(
             contracts_to_close=contracts_to_close,
             close_target_resolution=close_target_resolution,
         )
+        raw_payload = dict(split_deal.raw_payload or {})
         if broker_close_type:
-            raw_payload = dict(getattr(split_deal, "raw_payload", {}) or {})
             raw_payload.setdefault("close_type", broker_close_type)
             raw_payload.setdefault("broker_close_type", "expiration_zero_close")
             if broker_close_reason:
                 raw_payload.setdefault("broker_close_reason", broker_close_reason)
-            split_deal = replace(split_deal, raw_payload=raw_payload)
-        raw_payload = dict(getattr(split_deal, "raw_payload", {}) or {})
         raw_payload["broker_deal_completion"] = broker_deal_completion_payload(
             source_deal_id=source_deal_id,
             expected_contracts=expected_contracts,
@@ -547,8 +544,8 @@ def persist_trade_close_events_with_ledger(
         persisted = [
             _ledger_write_result_from_any(
                 persist_trade_event_fn(repo, split_deal),
-                event_id=f"{getattr(deal, 'deal_id', '')}:close:{getattr(match, 'lot_id', '')}",
-                lot_id=str(getattr(match, "lot_id", "") or "").strip(),
+                event_id=f"{deal.deal_id or ''}:close:{match.lot_id or ''}",
+                lot_id=str(match.lot_id or "").strip(),
             )
             for match, split_deal, _preflight in prepared
         ]
@@ -559,11 +556,11 @@ def persist_trade_close_events_with_ledger(
         persisted,
         strict=True,
     ):
-        lot_id = str(getattr(match, "lot_id", "") or "").strip()
-        contracts_to_close = int(getattr(match, "contracts_to_close", 0) or 0)
+        lot_id = str(match.lot_id or "").strip()
+        contracts_to_close = int(match.contracts_to_close or 0)
         result_payload = _ledger_write_result_from_any(
             result,
-            event_id=f"{getattr(deal, 'deal_id', '')}:close:{lot_id}",
+            event_id=f"{deal.deal_id or ''}:close:{lot_id}",
             lot_id=lot_id,
         ).to_dict()
         operation = BrokerTradeOperation(
@@ -585,25 +582,24 @@ def _broker_close_event_type(deal: Any) -> str:
 
 
 def _is_expiration_zero_price_close(deal: Any) -> bool:
-    if str(getattr(deal, "position_effect", "") or "").strip().lower() != "close":
+    if str(deal.position_effect or "").strip().lower() != "close":
         return False
     try:
-        if float(getattr(deal, "price")) != 0.0:
+        if float(deal.price) != 0.0:
             return False
     except (TypeError, ValueError):
         return False
-    expiration = str(getattr(deal, "expiration_ymd", "") or "").strip()
+    expiration = str(deal.expiration_ymd or "").strip()
     if not expiration:
         return False
     try:
         expiration_date = datetime.strptime(expiration, "%Y-%m-%d").date()
     except ValueError:
         return False
-    raw_trade_time_ms = getattr(deal, "trade_time_ms", None)
-    if raw_trade_time_ms in (None, ""):
+    if deal.trade_time_ms in (None, ""):
         return False
     try:
-        trade_time_ms = int(raw_trade_time_ms)
+        trade_time_ms = int(deal.trade_time_ms)
     except (TypeError, ValueError):
         return False
     # 到期是美东日历概念；上海本地日期恒不早于纽约，故不并列两个时区。
@@ -2063,7 +2059,7 @@ def record_broker_trade_open(repo: Any, deal: Any, *, persist_trade_event_fn: An
         result = open_result.result.to_dict()
         return BrokerTradeOperation(
             action="open",
-            event_id=result.get("event_id") or getattr(deal, "deal_id", None),
+            event_id=result.get("event_id") or deal.deal_id,
             result=open_result.result,
             fields=open_result.fields,
             ledger_preflight=open_result.ledger_preflight,
@@ -2073,39 +2069,36 @@ def record_broker_trade_open(repo: Any, deal: Any, *, persist_trade_event_fn: An
     event_id = result_payload.get("event_id")
     return BrokerTradeOperation(
         action="open",
-        event_id=event_id or getattr(deal, "deal_id", None),
+        event_id=event_id or deal.deal_id,
         result=result_payload,
     )
 
 
 def preview_broker_trade_open(deal: Any) -> BrokerTradeOpenPreviewResult:
-    side = str(getattr(deal, "side", "") or "").strip().lower()
-    raw_price = getattr(deal, "price", None)
+    side = str(deal.side or "").strip().lower()
     command = {
         "broker": "富途",
-        "account": str(getattr(deal, "internal_account", "") or ""),
-        "symbol": str(getattr(deal, "symbol", "") or ""),
-        "option_type": str(getattr(deal, "option_type", "") or ""),
+        "account": str(deal.internal_account or ""),
+        "symbol": str(deal.symbol or ""),
+        "option_type": str(deal.option_type or ""),
         "side": "short" if side == "sell" else "long",
-        "contracts": int(getattr(deal, "contracts", 0) or 0),
-        "currency": str(getattr(deal, "currency", "") or ""),
-        "strike": (float(getattr(deal, "strike")) if getattr(deal, "strike", None) is not None else None),
-        "multiplier": getattr(deal, "multiplier", None),
-        "expiration_ymd": (str(getattr(deal, "expiration_ymd", "") or "").strip() or None),
-        "premium_per_share": float(raw_price) if raw_price not in (None, "") else None,
+        "contracts": int(deal.contracts or 0),
+        "currency": str(deal.currency or ""),
+        "strike": float(deal.strike) if deal.strike is not None else None,
+        "multiplier": deal.multiplier,
+        "expiration_ymd": str(deal.expiration_ymd or "").strip() or None,
+        "premium_per_share": float(deal.price) if deal.price not in (None, "") else None,
         "note": (
             f"source=opend_push "
-            f"deal_id={getattr(deal, 'deal_id', None)} "
-            f"order_id={getattr(deal, 'order_id', None) or ''} "
-            f"multiplier_source={getattr(deal, 'multiplier_source', None) or ''} "
-            f"trade_time_ms={getattr(deal, 'trade_time_ms', None) or ''}"
+            f"deal_id={deal.deal_id} "
+            f"order_id={deal.order_id or ''} "
+            f"multiplier_source={deal.multiplier_source or ''} "
+            f"trade_time_ms={deal.trade_time_ms or ''}"
         ).strip(),
-        "opened_at_ms": getattr(deal, "trade_time_ms", None),
+        "opened_at_ms": deal.trade_time_ms,
     }
     fields = build_position_lot_fields(**command)
-    sanitized_raw_payload = strip_retired_combo_yield_attribution(
-        getattr(deal, "raw_payload", None)
-    )
+    sanitized_raw_payload = strip_retired_combo_yield_attribution(deal.raw_payload)
     fields.update(strategy_metadata_fields_from_payload(sanitized_raw_payload))
     return BrokerTradeOpenPreviewResult(command=command, fields=fields)
 
@@ -2122,7 +2115,7 @@ def preview_broker_trade_close(
     close_target_resolution: CloseTargetResolution | None = None,
 ) -> list[BrokerTradeOperation]:
     operations: list[BrokerTradeOperation] = []
-    close_action = "buy_close" if str(getattr(deal, "side", "") or "").strip().lower() == "buy" else "sell_close"
+    close_action = "buy_close" if str(deal.side or "").strip().lower() == "buy" else "sell_close"
     broker_close_event_type = _broker_close_event_type(deal)
     broker_close_type = EXPIRE_AUTO_CLOSE if broker_close_event_type == "expire_close" else None
     close_reason = (
@@ -2132,6 +2125,7 @@ def preview_broker_trade_close(
         if close_action == "buy_close"
         else "auto_trade_sell_to_close"
     )
+    close_price = float(deal.price) if deal.price is not None else None
     for match in matches:
         fields = repo.get_record_fields(match.lot_id)
         operation = BrokerTradeOperation(
@@ -2141,10 +2135,10 @@ def preview_broker_trade_close(
             patch=build_close_patch_contract(
                 fields,
                 contracts_to_close=match.contracts_to_close,
-                close_price=(float(getattr(deal, "price")) if getattr(deal, "price", None) is not None else None),
+                close_price=close_price,
                 close_reason=close_reason,
                 close_type=broker_close_type,
-                as_of_ms=getattr(deal, "trade_time_ms", None),
+                as_of_ms=deal.trade_time_ms,
             ),
             matched_by=match.matched_by,
             close_target_resolution=(
@@ -2172,7 +2166,7 @@ def record_broker_trade_close(
             close_target_resolution=close_target_resolution.to_dict() if close_target_resolution is not None else None,
         )
     persist_trade_event_fn(repo, deal)
-    close_action = "buy_close" if str(getattr(deal, "side", "") or "").strip().lower() == "buy" else "sell_close"
+    close_action = "buy_close" if str(deal.side or "").strip().lower() == "buy" else "sell_close"
     operations = [
         BrokerTradeOperation(
             action=close_action,
@@ -2187,50 +2181,40 @@ def record_broker_trade_close(
     return operations
 
 
-def resolve_broker_trade_close_lots(repo: Any, *, deal: Any) -> list[LotCloseMatch]:
-    deal_side = str(getattr(deal, "side", "") or "").strip().lower()
-    target_position_side = "short" if deal_side == "buy" else "long"
-    selector = LotCloseSelector.from_values(
-        broker="富途",
-        account=getattr(deal, "internal_account", None),
-        symbol=getattr(deal, "symbol", None),
-        option_type=getattr(deal, "option_type", None),
-        position_side=target_position_side,
-        strike=getattr(deal, "strike", None),
-        expiration_ymd=getattr(deal, "expiration_ymd", None),
-        contracts_to_close=getattr(deal, "contracts", None),
+def _broker_close_selector(
+    deal: Any,
+    *,
+    broker: str = "富途",
+    contracts_to_close: Any = None,
+) -> LotCloseSelector:
+    deal_side = str(deal.side or "").strip().lower()
+    return LotCloseSelector.from_values(
+        broker=broker,
+        account=deal.internal_account,
+        symbol=deal.symbol,
+        option_type=deal.option_type,
+        position_side="short" if deal_side == "buy" else "long",
+        strike=deal.strike,
+        expiration_ymd=deal.expiration_ymd,
+        contracts_to_close=contracts_to_close,
     )
+
+
+def resolve_broker_trade_close_lots(repo: Any, *, deal: Any) -> list[LotCloseMatch]:
+    selector = _broker_close_selector(deal, contracts_to_close=deal.contracts)
     return resolve_fifo_close_lots(repo, selector)
 
 
 def resolve_broker_trade_close_targets(repo: Any, *, deal: Any) -> CloseTargetResolution:
-    deal_side = str(getattr(deal, "side", "") or "").strip().lower()
-    target_position_side = "short" if deal_side == "buy" else "long"
-    selector = LotCloseSelector.from_values(
-        broker="富途",
-        account=getattr(deal, "internal_account", None),
-        symbol=getattr(deal, "symbol", None),
-        option_type=getattr(deal, "option_type", None),
-        position_side=target_position_side,
-        strike=getattr(deal, "strike", None),
-        expiration_ymd=getattr(deal, "expiration_ymd", None),
-        contracts_to_close=getattr(deal, "contracts", None),
-    )
+    selector = _broker_close_selector(deal, contracts_to_close=deal.contracts)
     return resolve_fifo_close_targets(repo, selector, source="broker_trade_close")
 
 
 def summarize_broker_trade_close_candidates(repo: Any, *, deal: Any) -> dict[str, Any]:
-    deal_side = str(getattr(deal, "side", "") or "").strip().lower()
-    target_position_side = "short" if deal_side == "buy" else "long"
-    selector = LotCloseSelector.from_values(
-        broker=getattr(deal, "broker", None) or "富途",
-        account=getattr(deal, "internal_account", None),
-        symbol=getattr(deal, "symbol", None),
-        option_type=getattr(deal, "option_type", None),
-        position_side=target_position_side,
-        strike=getattr(deal, "strike", None),
-        expiration_ymd=getattr(deal, "expiration_ymd", None),
-        contracts_to_close=getattr(deal, "contracts", None) or 0,
+    selector = _broker_close_selector(
+        deal,
+        broker=deal.broker or "富途",
+        contracts_to_close=deal.contracts or 0,
     )
     return summarize_close_candidates(repo, selector)
 

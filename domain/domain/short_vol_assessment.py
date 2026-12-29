@@ -175,14 +175,9 @@ def _float(value: Any) -> float | None:
         return None
     try:
         parsed = float(value)
-    except Exception:
+    except (TypeError, ValueError):
         return None
-    try:
-        if parsed != parsed:
-            return None
-    except Exception:
-        pass
-    return parsed
+    return None if parsed != parsed else parsed
 
 
 def _round_optional(value: Any) -> float | None:

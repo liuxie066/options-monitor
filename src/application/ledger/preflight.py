@@ -462,22 +462,20 @@ def _preview_projection_errors(projection: Any) -> tuple[list[dict[str, Any]], l
     return import_errors, projection_errors
 
 
-def _preview_lots(preview: ProjectionPreviewResult) -> list[Any]:
-    projection = preview.projection
+def _projection_lots(projection: Any) -> list[Any]:
     domain_state = getattr(projection, "domain_state", None)
     if domain_state is not None:
         return [item.to_position_lot() for item in domain_state.active_lots]
     ledger_projection = getattr(projection, "ledger_projection", None)
-    return list(getattr(ledger_projection, "lots", ()) or ())
+    return list(ledger_projection.lots) if ledger_projection is not None and ledger_projection.lots else []
+
+
+def _preview_lots(preview: ProjectionPreviewResult) -> list[Any]:
+    return _projection_lots(preview.projection)
 
 
 def _preview_current_lots(preview: ProjectionPreviewResult) -> list[Any]:
-    current = preview.current_projection
-    domain_state = getattr(current, "domain_state", None)
-    if domain_state is not None:
-        return [item.to_position_lot() for item in domain_state.active_lots]
-    ledger_projection = getattr(current, "ledger_projection", None)
-    return list(getattr(ledger_projection, "lots", ()) or ())
+    return _projection_lots(preview.current_projection)
 
 
 def _preview_details(preview: ProjectionPreviewResult) -> dict[str, Any]:
@@ -1175,48 +1173,42 @@ def _manual_open_ledger_inputs(
 
 
 def _trade_open_ledger_inputs(deal: Any) -> tuple[Any, dict[str, Any], TradeEvent]:
-    event_time_ms = int(getattr(deal, "trade_time_ms", None) or now_ms())
-    raw_payload = strip_retired_combo_yield_attribution(
-        dict(getattr(deal, "raw_payload", {}) or {})
-    )
+    event_time_ms = int(deal.trade_time_ms or now_ms())
+    raw_payload = strip_retired_combo_yield_attribution(dict(deal.raw_payload or {}))
     raw_payload.pop("fields", None)
     resolved_deal = replace(deal, trade_time_ms=event_time_ms, raw_payload=raw_payload)
-    side = str(getattr(resolved_deal, "side", "") or "").strip().lower()
+    side = str(resolved_deal.side or "").strip().lower()
     # §9.2 step 3: the position side is derived from the trade side stored on the
     # event, so legacy payloads that only carried ``trd_side`` must publish it.
     if side:
         raw_payload.setdefault("side", side)
     fields = build_position_lot_fields(
-        broker=str(getattr(resolved_deal, "broker", None) or "富途"),
-        account=str(getattr(resolved_deal, "internal_account", "") or ""),
-        symbol=str(getattr(resolved_deal, "symbol", "") or ""),
-        option_type=str(getattr(resolved_deal, "option_type", "") or ""),
+        broker=str(resolved_deal.broker or "富途"),
+        account=str(resolved_deal.internal_account or ""),
+        symbol=str(resolved_deal.symbol or ""),
+        option_type=str(resolved_deal.option_type or ""),
         side="short" if side == "sell" else "long",
-        contracts=int(getattr(resolved_deal, "contracts", 0) or 0),
-        currency=str(getattr(resolved_deal, "currency", "") or ""),
-        strike=(
-            float(getattr(resolved_deal, "strike"))
-            if getattr(resolved_deal, "strike", None) is not None
-            else None
-        ),
-        multiplier=getattr(resolved_deal, "multiplier", None),
-        expiration_ymd=(str(getattr(resolved_deal, "expiration_ymd", "") or "").strip() or None),
+        contracts=int(resolved_deal.contracts or 0),
+        currency=str(resolved_deal.currency or ""),
+        strike=float(resolved_deal.strike) if resolved_deal.strike is not None else None,
+        multiplier=resolved_deal.multiplier,
+        expiration_ymd=str(resolved_deal.expiration_ymd or "").strip() or None,
         premium_per_share=(
-            float(getattr(resolved_deal, "price"))
-            if getattr(resolved_deal, "price", None) not in (None, "")
+            float(resolved_deal.price)
+            if resolved_deal.price not in (None, "")
             else None
         ),
         note=(
             f"source=opend_push "
-            f"deal_id={getattr(resolved_deal, 'deal_id', '') or ''} "
-            f"order_id={getattr(resolved_deal, 'order_id', '') or ''} "
-            f"multiplier_source={getattr(resolved_deal, 'multiplier_source', '') or ''} "
-            f"trade_time_ms={getattr(resolved_deal, 'trade_time_ms', '') or ''}"
+            f"deal_id={resolved_deal.deal_id or ''} "
+            f"order_id={resolved_deal.order_id or ''} "
+            f"multiplier_source={resolved_deal.multiplier_source or ''} "
+            f"trade_time_ms={resolved_deal.trade_time_ms or ''}"
         ).strip(),
-        opened_at_ms=getattr(resolved_deal, "trade_time_ms", None),
-        strategy_snapshot=_strategy_snapshot_from_raw_payload(getattr(resolved_deal, "raw_payload", None)),
+        opened_at_ms=resolved_deal.trade_time_ms,
+        strategy_snapshot=_strategy_snapshot_from_raw_payload(resolved_deal.raw_payload),
     )
-    fields.update(strategy_metadata_fields_from_payload(getattr(resolved_deal, "raw_payload", None)))
+    fields.update(strategy_metadata_fields_from_payload(resolved_deal.raw_payload))
     contract_key = _contract_key_from_fields(fields)
     event_id = broker_external_event_key(resolved_deal)
     event = TradeEvent(
@@ -1224,7 +1216,7 @@ def _trade_open_ledger_inputs(deal: Any) -> tuple[Any, dict[str, Any], TradeEven
         event_type="open",
         event_time_ms=event_time_ms,
         contract_key=contract_key,
-        contracts=int(getattr(resolved_deal, "contracts", 0) or 0),
+        contracts=int(resolved_deal.contracts or 0),
         price=float(fields["premium"]),
         currency=resolve_open_currency(fields.get("symbol"), fields.get("currency")),
         source="opend_push",

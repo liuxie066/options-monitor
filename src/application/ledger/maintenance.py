@@ -908,20 +908,25 @@ def _stock_evidence_matches_lifecycle_lot(
     try:
         expected_qty = contract_share_quantity(contracts_to_close, effective_multiplier(fields))
         actual_qty = abs(to_decimal(evidence.get("stock_qty"), field_name="stock_qty"))
-    except Exception:
+    except (TypeError, ValueError):
         return False
     if expected_qty <= 0 or actual_qty != expected_qty:
         return False
     try:
         strike = float(_lot_strike(fields))
         price = float(evidence.get("stock_price"))
-    except Exception:
+    except (TypeError, ValueError):
         return False
     tolerance = max(0.01, abs(strike) * 0.001)
     return abs(price - strike) <= tolerance
 
 
-def _lifecycle_auto_close_case(repo: Any, fields: dict[str, Any]) -> dict[str, Any] | None:
+def _find_lifecycle_case(
+    repo: Any,
+    fields: dict[str, Any],
+    *,
+    statuses: set[str],
+) -> dict[str, Any] | None:
     list_cases = getattr(repo, "list_trade_lifecycle_cases", None)
     if not callable(list_cases):
         return None
@@ -929,31 +934,25 @@ def _lifecycle_auto_close_case(repo: Any, fields: dict[str, Any]) -> dict[str, A
         for case in list_cases():
             if not isinstance(case, dict):
                 continue
-            status = str(case.get("status") or "").strip().lower()
-            if status not in {"pending", "waiting_settlement_evidence", "needs_review"}:
+            if str(case.get("status") or "").strip().lower() not in statuses:
                 continue
             if _same_lifecycle_contract(fields, case):
                 return dict(case)
     except Exception:
         return None
     return None
+
+
+def _lifecycle_auto_close_case(repo: Any, fields: dict[str, Any]) -> dict[str, Any] | None:
+    return _find_lifecycle_case(
+        repo,
+        fields,
+        statuses={"pending", "waiting_settlement_evidence", "needs_review"},
+    )
 
 
 def _conflicting_lifecycle_case(repo: Any, fields: dict[str, Any]) -> dict[str, Any] | None:
-    list_cases = getattr(repo, "list_trade_lifecycle_cases", None)
-    if not callable(list_cases):
-        return None
-    try:
-        for case in list_cases():
-            if not isinstance(case, dict):
-                continue
-            if str(case.get("status") or "").strip().lower() != "conflict":
-                continue
-            if _same_lifecycle_contract(fields, case):
-                return dict(case)
-    except Exception:
-        return None
-    return None
+    return _find_lifecycle_case(repo, fields, statuses={"conflict"})
 
 
 def _matching_lifecycle_stock_evidence(

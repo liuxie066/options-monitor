@@ -162,7 +162,7 @@ class _DeliveryValidation:
                 dependencies_by_date.setdefault(key[3], {})[key] = _observed_source_content_hash(source_raw)
             for market_date, day in normalized["days"].items():
                 current[market_date] = (
-                    changed_hashes[market_date], deepcopy(day), dependencies_by_date.get(market_date, {}),
+                    changed_hashes[market_date], day, dependencies_by_date.get(market_date, {}),
                 )
         self._states[identity] = current
         return {"schema_version": raw["schema_version"], "account": account, "market": market,

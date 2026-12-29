@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass
-from decimal import Decimal, ROUND_CEILING
+from decimal import Decimal, InvalidOperation, ROUND_CEILING
 from math import isfinite
 from typing import Any
 
@@ -315,7 +315,7 @@ def _positive_integral(value: Any) -> int | None:
         return None
     try:
         number = Decimal(str(value))
-    except Exception:
+    except (InvalidOperation, TypeError, ValueError):
         return None
     if not number.is_finite() or number <= 0 or number != number.to_integral_value():
         return None
@@ -327,7 +327,7 @@ def _finite_float(value: Any) -> float | None:
         return None
     try:
         number = float(value)
-    except Exception:
+    except (TypeError, ValueError):
         return None
     return number if isfinite(number) else None
 
