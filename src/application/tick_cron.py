@@ -24,6 +24,7 @@ from domain.domain.incidents import (
 )
 from domain.storage.repositories import state_repo
 from src.application.account_config import accounts_from_config_path
+from src.application.multi_tick.opend_guard import read_opend_phone_verify_pending_state
 from src.application.runtime_config_freshness import (
     RuntimeConfigFreshnessError,
     RuntimeConfigIdentityError,
@@ -297,6 +298,44 @@ def _resolve_tick_episode_started_at(
     return preserved_started_iso
 
 
+def _resolve_opend_login_state_for_accounts(base: Path, accounts: list[str] | None) -> str:
+    pending_state = read_opend_phone_verify_pending_state(base)
+    if not pending_state.get("pending"):
+        return "unknown"
+    entries = pending_state.get("entries")
+    valid_entries = (
+        [value for value in entries.values() if isinstance(value, dict)]
+        if isinstance(entries, dict)
+        else []
+    )
+    is_global = bool(pending_state.get("global_pending")) or not valid_entries or any(
+        str(entry.get("capability") or "").strip().lower() != "broker"
+        for entry in valid_entries
+    )
+    if is_global:
+        return "phone_verify_pending"
+    pending_accounts: set[str] = set()
+    has_unowned = False
+    for entry in valid_entries:
+        raw_accounts = entry.get("accounts")
+        entry_accounts = (
+            {str(item).strip().lower() for item in raw_accounts if str(item or "").strip()}
+            if isinstance(raw_accounts, list)
+            else set()
+        )
+        if not entry_accounts:
+            has_unowned = True
+        pending_accounts.update(entry_accounts)
+    if has_unowned:
+        return "phone_verify_pending"
+    target_accounts = {
+        str(acct).strip().lower()
+        for acct in (accounts or [])
+        if str(acct or "").strip() and str(acct or "").strip() != "-"
+    }
+    return "phone_verify_pending" if bool(target_accounts & pending_accounts) else "unknown"
+
+
 def _record_failure(
     *,
     base: Path,
@@ -313,8 +352,7 @@ def _record_failure(
 ) -> None:
     accounts = plan.accounts if failed_accounts is None else failed_accounts
     now = datetime.now(timezone.utc).isoformat()
-    pending = read_json(base / "output_shared" / "state" / "opend_phone_verify_pending.json", {})
-    login_state = "phone_verify_pending" if isinstance(pending, dict) and pending.get("pending") else "unknown"
+    login_state = _resolve_opend_login_state_for_accounts(base, accounts)
     event = state_repo.normalize_audit_event({
         "event_type": "tick_cron",
         "action": "failed",
@@ -373,18 +411,48 @@ def _record_failure(
         for account in accounts or ["-"]:
             if account in (notified_accounts or []):
                 continue
+            acct_login_state = _resolve_opend_login_state_for_accounts(
+                base,
+                [account] if account != "-" else accounts,
+            )
             try:
                 report_system_failure(
                     base=base, config=config, unit=f"options-monitor-tick-{plan.market}.service",
                     market=plan.market, account=account, failure_code=code, stage=stage,
-                    run_id=run_id, rc=rc, first_error_at=now, opend_login_state=login_state,
+                    run_id=run_id, rc=rc, first_error_at=now, opend_login_state=acct_login_state,
                 )
             except Exception as exc:
                 _write_line(stderr, f"<3>ALERT_RECORD_FAILED {type(exc).__name__}")
 
 
-def _completed_receipt(base: Path, run_id: str, plan: TickCronPlan, *, rc: int = 0) -> dict[str, Any] | None:
+def _effective_plan_accounts(plan: TickCronPlan, *, cwd: str | Path | None) -> list[str]:
+    if plan.accounts:
+        return list(plan.accounts)
+    try:
+        configured = accounts_from_config_path(_resolve_config_for_preflight(plan, cwd=cwd), fallback=())
+    except Exception:
+        return []
+    return [str(account).strip() for account in configured if str(account).strip()]
+
+
+def _receipt_row_failed(row: dict[str, Any]) -> bool:
+    return (
+        row.get("scan_ok") is False
+        or row.get("notify_failed") is True
+        or row.get("notify_ambiguous") is True
+    )
+
+
+def _completed_receipt(
+    base: Path,
+    run_id: str,
+    plan: TickCronPlan,
+    *,
+    rc: int = 0,
+    expected_accounts: list[str] | None = None,
+) -> dict[str, Any] | None:
     path = base / "output_runs" / run_id / "state" / "child_tick_completion.json"
+    target_accounts = list(plan.accounts) if expected_accounts is None else list(expected_accounts)
     try:
         receipt = read_json(path, {})
         if not isinstance(receipt, dict):
@@ -393,7 +461,7 @@ def _completed_receipt(base: Path, run_id: str, plan: TickCronPlan, *, rc: int =
         if (receipt.get("status") != ("ok" if rc == 0 else "failed")
             or receipt.get("wrapper_run_id") != run_id or receipt.get("market") != plan.market
             or not isinstance(accounts, list) or any(not isinstance(a, str) for a in accounts)
-            or len(accounts) != len(set(accounts)) or sorted(accounts) != sorted(plan.accounts)
+            or len(accounts) != len(set(accounts)) or sorted(accounts) != sorted(target_accounts)
             or not isinstance(receipt.get("inner_run_id"), str) or not receipt["inner_run_id"].strip()
             or Path(receipt["inner_run_id"]).name != receipt["inner_run_id"]
             or receipt["inner_run_id"] in {".", ".."} or "\\" in receipt["inner_run_id"]):
@@ -410,13 +478,33 @@ def _completed_receipt(base: Path, run_id: str, plan: TickCronPlan, *, rc: int =
         if sorted(row.get("account", "") for row in outcomes) != sorted(accounts):
             return None
         for row in outcomes:
-            if any(type(row.get(key)) is not bool for key in ("scan_ok", "notify_failed", "failure_notification_confirmed")):
+            if any(type(row.get(key)) is not bool for key in ("notify_failed", "failure_notification_confirmed")):
                 return None
             if "notify_ambiguous" in row and type(row.get("notify_ambiguous")) is not bool:
                 return None
-            if row["failure_notification_confirmed"] and (row["scan_ok"] or row["notify_failed"] or row.get("notify_ambiguous") is True):
+            scan_ok = row.get("scan_ok")
+            scan_status = row.get("scan_status")
+            if scan_status is None:
+                if type(scan_ok) is not bool:
+                    return None
+            elif scan_status == "skipped":
+                if scan_ok is not None or rc == 0:
+                    return None
+            elif scan_status == "scanned_ok":
+                if scan_ok is not True:
+                    return None
+            elif scan_status == "failed":
+                if scan_ok is not False:
+                    return None
+            else:
                 return None
-        has_failure = any(not row["scan_ok"] or row["notify_failed"] or row.get("notify_ambiguous") is True for row in outcomes)
+            if row["failure_notification_confirmed"] and (
+                scan_ok is not False or row["notify_failed"] or row.get("notify_ambiguous") is True
+            ):
+                return None
+            if rc == 0 and scan_ok is not True:
+                return None
+        has_failure = any(_receipt_row_failed(row) for row in outcomes)
         if has_failure != (rc != 0):
             return None
         return receipt
@@ -424,12 +512,18 @@ def _completed_receipt(base: Path, run_id: str, plan: TickCronPlan, *, rc: int =
         return None
 
 
-def _full_account_scope(plan: TickCronPlan, *, cwd: str | Path | None) -> bool:
+def _full_account_scope(
+    plan: TickCronPlan,
+    *,
+    cwd: str | Path | None,
+    effective_accounts: list[str] | None = None,
+) -> bool:
     try:
         configured = accounts_from_config_path(_resolve_config_for_preflight(plan, cwd=cwd), fallback=())
     except Exception:
         return False
-    return bool(configured) and len(plan.accounts) == len(configured) and set(plan.accounts) == set(configured)
+    target = list(plan.accounts) if effective_accounts is None else list(effective_accounts)
+    return bool(configured) and len(target) == len(configured) and set(target) == set(configured)
 
 
 
@@ -818,20 +912,37 @@ def run_tick_cron(
                 _save_cron_observation(observation)
             with _observe_cron_phase(observation, "postprocess_seconds"):
                 rc = int(getattr(proc, "returncode", 1))
-                receipt = _completed_receipt(base, run_id, plan, rc=rc)
+                effective_accounts = _effective_plan_accounts(plan, cwd=cwd)
+                receipt = _completed_receipt(
+                    base, run_id, plan, rc=rc, expected_accounts=effective_accounts,
+                )
                 if rc != 0:
                     outcomes = receipt.get("account_outcomes") if receipt else None
-                    failed_accounts = [row["account"] for row in outcomes if not row["scan_ok"] or row["notify_failed"]] if outcomes else None
-                    notified_accounts = [row["account"] for row in outcomes if row["failure_notification_confirmed"]] if outcomes else None
+                    failed_accounts = (
+                        [row["account"] for row in outcomes if _receipt_row_failed(row)]
+                        if outcomes
+                        else (effective_accounts if effective_accounts else None)
+                    )
+                    notified_accounts = (
+                        [row["account"] for row in outcomes if row["failure_notification_confirmed"]]
+                        if outcomes
+                        else None
+                    )
                     _record_failure(base=base, run_id=run_id, plan=plan,
                                     code="TICK_EXEC_FAILED", stage="child_exit", rc=rc,
                                     message=f"tick child exited with rc={rc}", stderr=stderr, cwd=cwd,
                                     failed_accounts=failed_accounts, notified_accounts=notified_accounts)
                     _write_line(stderr, f"<3>EXEC_FAILED_RC_{rc}")
-                elif _full_account_scope(plan, cwd=cwd) and not plan.symbols and not no_send and receipt is not None:
+                elif (
+                    _full_account_scope(plan, cwd=cwd, effective_accounts=effective_accounts)
+                    and not plan.symbols
+                    and not no_send
+                    and not force
+                    and receipt is not None
+                ):
                     config = read_json(_resolve_config_for_preflight(plan, cwd=cwd), {})
                     if isinstance(config, dict):
-                        for account in plan.accounts or ["-"]:
+                        for account in effective_accounts or ["-"]:
                             for code, stage in (("TICK_PREFLIGHT_FAILED", "preflight"),
                                                 ("TICK_TIMEOUT", "timeout"),
                                                 ("TICK_START_FAILED", "start"),
@@ -847,7 +958,7 @@ def run_tick_cron(
                         state_repo.write_shared_current_read_model(
                             base, f"tick_cron_last_result.{plan.market}.current.json",
                             {"status": "ok", "run_id": run_id, "market": plan.market,
-                             "accounts": plan.accounts, "event_at_utc": datetime.now(timezone.utc).isoformat()},
+                             "accounts": effective_accounts, "event_at_utc": datetime.now(timezone.utc).isoformat()},
                         )
                     except Exception:
                         _write_line(stderr, "<3>FAILURE_RECORD_WRITE_FAILED stages=latest_success")

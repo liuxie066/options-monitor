@@ -39,6 +39,9 @@ from src.application.service_drift import (
     service_drift,
 )
 from src.infrastructure.io_utils import parse_last_json_obj
+from src.infrastructure.opend_watchdog import (
+    is_non_retryable_opend_watchdog_payload,
+)
 
 PROVIDER_PLUGINS = ("market-opend", "broker-futu", "broker-longbridge")
 
@@ -1020,7 +1023,12 @@ def _post_upgrade_service_health(
                           "reason_code": payload.get("error_code")}
                 result["ok"] = public["ok"]
                 remaining = deadline - monotonic_fn()
-                if public["ok"] or remaining <= 0 or attempt == max_attempts - 1:
+                if (
+                    public["ok"]
+                    or is_non_retryable_opend_watchdog_payload(payload)
+                    or remaining <= 0
+                    or attempt == max_attempts - 1
+                ):
                     break
                 sleep_fn(min(5.0, remaining))
             result["stdout"] = _clip_command_output(str(result.get("stdout") or ""), 4000)

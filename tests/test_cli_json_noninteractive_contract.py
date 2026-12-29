@@ -223,7 +223,7 @@ receipt_path.write_text(json.dumps({
     "wrapper_run_id": wrapper_run_id,
     "inner_run_id": "inner-run-001",
     "market": "us",
-    "accounts": [],
+    "accounts": ["lx"],
     "rc": 0,
     "completed_at_utc": "2026-12-23T08:00:00Z",
 }), encoding="utf-8")

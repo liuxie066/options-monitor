@@ -1335,6 +1335,7 @@ class FutuGateway:
     host: str
     port: int
     _closed_client_ids: set[int] = field(default_factory=set, init=False, repr=False)
+    last_close_errors: list[str] = field(default_factory=list, init=False, repr=False)
 
     def _raise_mapped(self, exc: Exception, *, action: str, redact_errors: bool = False) -> None:
         from src.application.plugin_runtime import PluginUnavailableError
@@ -1373,15 +1374,19 @@ class FutuGateway:
                 LOG.debug("Idle query context cleanup failed", exc_info=True)
 
     def close(self) -> None:
-        for c in (getattr(self.backend, "_quote_client", None), getattr(self.backend, "_trade_client", None)):
+        self.last_close_errors = []
+        for slot in ("_quote_client", "_trade_client"):
+            c = getattr(self.backend, slot, None)
             client_id = id(c)
             if c is None or client_id in self._closed_client_ids:
                 continue
             self._closed_client_ids.add(client_id)
             try:
                 c.close()
-            except Exception:
-                pass
+            except Exception as exc:
+                detail = f"FutuGateway.{slot}.close() failed: {type(exc).__name__}: {exc}"
+                self.last_close_errors.append(detail)
+                LOG.warning("[futu_gateway] %s", detail)
 
     def _quote_client(
         self, *, deadline: float | None = None, cancelled: Callable[[], bool] | None = None,

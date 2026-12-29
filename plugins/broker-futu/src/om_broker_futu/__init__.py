@@ -1,9 +1,12 @@
 """Optional Futu account capability; transport and financial owners stay in OM."""
 from __future__ import annotations
 
+import logging
 from typing import Any, Callable, Iterable
 
 from src.infrastructure.futu_gateway import FutuGateway, check_fetch_control
+
+LOG = logging.getLogger(__name__)
 
 
 def resolve_portfolio_provider(futu_provider: Callable[..., dict[str, Any]]) -> Callable[..., dict[str, Any]]:
@@ -42,6 +45,23 @@ def build_ready_broker_gateway(
         )
         check_fetch_control(deadline, cancelled)
         return gateway
-    except BaseException:
-        gateway.close()
+    except BaseException as exc:
+        cleanup_errors: list[str] = []
+        try:
+            gateway.close()
+        except Exception as close_exc:
+            detail = f"broker_gateway.close() failed: {type(close_exc).__name__}: {close_exc}"
+            cleanup_errors.append(detail)
+            LOG.warning("[om_broker_futu] %s (original=%s: %s)", detail, type(exc).__name__, exc)
+        recorded = getattr(gateway, "last_close_errors", None)
+        if isinstance(recorded, (list, tuple)):
+            for item in recorded:
+                text = str(item or "").strip()
+                if text and text not in cleanup_errors:
+                    cleanup_errors.append(text)
+        if cleanup_errors:
+            try:
+                setattr(exc, "cleanup_error", "; ".join(cleanup_errors))
+            except Exception:
+                pass
         raise
