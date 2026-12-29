@@ -1,0 +1,141 @@
+{
+  "schema_version": "release_delta_coverage.v2",
+  "target_version": "4.6.121",
+  "base": {
+    "tag": "v4.6.120",
+    "commit": "25845f74ab5b4b38966f36c60b5be84c318229cc"
+  },
+  "reviewed_head": "71c26a65221591f25192163e77d5f6d91c089148",
+  "commits": [
+    {
+      "sha": "ae050f6cd109452ca6254647dda4806c213acfb8",
+      "subject": "feat(performance): implement v5 opening_cohort dual-window contract"
+    },
+    {
+      "sha": "33380427feffa559d41cd56005407c7ebb7784a6",
+      "subject": "Merge origin/main (6366dee2e) into cindy/quirky-pasteur and refresh dependency graph"
+    },
+    {
+      "sha": "52d65555affa0b1b3d9da07b23b6fa510788a1f7",
+      "subject": "Merge remote-tracking branch 'origin/main' into cindy/quirky-pasteur"
+    },
+    {
+      "sha": "37352e63301b3d12aad4e1ed712c7df4e466bf46",
+      "subject": "Merge pull request #1628 from liuxie066/cindy/quirky-pasteur"
+    },
+    {
+      "sha": "02afe142a7e5e6e5be27c86024c464f294fdbdcb",
+      "subject": "docs(lessons): restore design-stage lesson workflow and record L003/L004"
+    },
+    {
+      "sha": "9a08dc3b649acbe6f0be707f2a43079bfeab3dc5",
+      "subject": "Merge pull request #1633 from liuxie066/cindy/sharp-euclid"
+    },
+    {
+      "sha": "712f815c71bec760a28c1c4e5cc841f19e910a54",
+      "subject": "refactor(cli): unify declarative specs, lazy routing, and option-positions split"
+    },
+    {
+      "sha": "93372c04c3153711d2671cc4c74ade70e4157dcc",
+      "subject": "Merge remote-tracking branch 'origin/main' into cindy/pr-1634"
+    },
+    {
+      "sha": "71c26a65221591f25192163e77d5f6d91c089148",
+      "subject": "Merge pull request #1634 from liuxie066/cindy/steady-jepsen"
+    }
+  ],
+  "release_notes": [
+    {
+      "category": "New Features",
+      "text": "期权绩效分析新增 v5 `opening_cohort` 双窗口契约（`schema_version = \"option_performance.report.v5\"`），支持开仓窗口与观察日分离、事件投影前历史截断、分币种与人民币口径守恒及三档渐进摘要分页，同时完整保留 v4 既有语义（#1628）。",
+      "commits": [
+        "ae050f6cd109452ca6254647dda4806c213acfb8",
+        "33380427feffa559d41cd56005407c7ebb7784a6",
+        "52d65555affa0b1b3d9da07b23b6fa510788a1f7",
+        "37352e63301b3d12aad4e1ed712c7df4e466bf46"
+      ]
+    },
+    {
+      "category": "Improvements",
+      "text": "统一 OM CLI 声明式命令规格真源（`CommandSpec` / `specs/`）、实施路由懒加载以降低冷启动耗时，并将 `option-positions` 拆分为查询/写入/生命周期/维护模块，同时保持公开 Schema、参数语义、写保护与退出码兼容（#1626，#1634）。",
+      "commits": [
+        "712f815c71bec760a28c1c4e5cc841f19e910a54",
+        "93372c04c3153711d2671cc4c74ade70e4157dcc",
+        "71c26a65221591f25192163e77d5f6d91c089148"
+      ]
+    }
+  ],
+  "no_release_note": [
+    {
+      "commit": "02afe142a7e5e6e5be27c86024c464f294fdbdcb",
+      "reason": "仅更新研发协作与设计阶段经验文档（AGENTS.md 与 LESSONS.md），由 .gitattributes 排除于发布产品包，无用户、配置、运行态或运维影响。"
+    },
+    {
+      "commit": "9a08dc3b649acbe6f0be707f2a43079bfeab3dc5",
+      "reason": "PR #1633 合并提交，仅包含内部研发协作与经验文档（AGENTS.md 与 LESSONS.md），无用户、配置、运行态或运维影响。"
+    }
+  ],
+  "design_evidence": [
+    {
+      "commit": "ae050f6cd109452ca6254647dda4806c213acfb8",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1628",
+        "docs/OPTION_PERFORMANCE_DESIGN.md"
+      ]
+    },
+    {
+      "commit": "33380427feffa559d41cd56005407c7ebb7784a6",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1628",
+        "docs/OPTION_PERFORMANCE_DESIGN.md"
+      ]
+    },
+    {
+      "commit": "52d65555affa0b1b3d9da07b23b6fa510788a1f7",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1628",
+        "docs/OPTION_PERFORMANCE_DESIGN.md"
+      ]
+    },
+    {
+      "commit": "37352e63301b3d12aad4e1ed712c7df4e466bf46",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1628",
+        "docs/OPTION_PERFORMANCE_DESIGN.md"
+      ]
+    },
+    {
+      "commit": "02afe142a7e5e6e5be27c86024c464f294fdbdcb",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1633"
+      ]
+    },
+    {
+      "commit": "9a08dc3b649acbe6f0be707f2a43079bfeab3dc5",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1633"
+      ]
+    },
+    {
+      "commit": "712f815c71bec760a28c1c4e5cc841f19e910a54",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1634",
+        "docs/TOOL_REFERENCE.md"
+      ]
+    },
+    {
+      "commit": "93372c04c3153711d2671cc4c74ade70e4157dcc",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1634",
+        "docs/TOOL_REFERENCE.md"
+      ]
+    },
+    {
+      "commit": "71c26a65221591f25192163e77d5f6d91c089148",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1634",
+        "docs/TOOL_REFERENCE.md"
+      ]
+    }
+  ]
+}
