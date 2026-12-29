@@ -26,11 +26,36 @@ def cash_secured_unavailable_for_cash_snapshot(
     return unavailable
 
 
+def _to_float(value: Any) -> float | None:
+    if value is None:
+        return None
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _accumulate_ccy_amounts(
+    target: dict[str, float],
+    ccy_map: dict[Any, Any],
+    *,
+    default_ccy: str = "",
+) -> None:
+    for ccy, amount in ccy_map.items():
+        fv = _to_float(amount)
+        if not fv:
+            continue
+        ccy_u = normalize_currency(ccy) or default_ccy
+        if not ccy_u:
+            continue
+        target[ccy_u] = target.get(ccy_u, 0.0) + fv
+
+
 def normalize_cash_secured_by_symbol_by_ccy(option_ctx: dict | None) -> dict[str, dict[str, float]]:
     norm: dict[str, dict[str, float]] = {}
     ctx = option_ctx if isinstance(option_ctx, dict) else {}
 
-    by_ccy = ctx.get("cash_secured_by_symbol_by_ccy") or {}
+    by_ccy = ctx.get("cash_secured_by_symbol_by_ccy")
     if isinstance(by_ccy, dict) and by_ccy:
         for sym, ccy_map in by_ccy.items():
             if not isinstance(ccy_map, dict):
@@ -38,26 +63,17 @@ def normalize_cash_secured_by_symbol_by_ccy(option_ctx: dict | None) -> dict[str
             sym_u = normalize_symbol(sym)
             if not sym_u:
                 continue
-            for ccy, amount in ccy_map.items():
-                try:
-                    fv = float(amount)
-                except Exception:
-                    continue
-                if not fv:
-                    continue
-                ccy_u = normalize_currency(ccy) or "USD"
-                norm.setdefault(sym_u, {})
-                norm[sym_u][ccy_u] = norm[sym_u].get(ccy_u, 0.0) + fv
+            bucket = norm.setdefault(sym_u, {})
+            _accumulate_ccy_amounts(bucket, ccy_map, default_ccy="USD")
+            if not bucket:
+                norm.pop(sym_u, None)
         return norm
 
-    old_map = ctx.get("cash_secured_by_symbol") or {}
+    old_map = ctx.get("cash_secured_by_symbol")
     if not isinstance(old_map, dict):
         return norm
     for sym, amount in old_map.items():
-        try:
-            fv = float(amount)
-        except Exception:
-            continue
+        fv = _to_float(amount)
         if not fv:
             continue
         sym_u = normalize_symbol(sym)
@@ -73,48 +89,29 @@ def normalize_cash_secured_total_by_ccy(
     by_symbol_by_ccy: dict[str, dict[str, float]] | None = None,
 ) -> dict[str, float]:
     ctx = option_ctx if isinstance(option_ctx, dict) else {}
-    total = ctx.get("cash_secured_total_by_ccy") or {}
+    total = ctx.get("cash_secured_total_by_ccy")
     norm: dict[str, float] = {}
     if isinstance(total, dict):
         for ccy, amount in total.items():
-            try:
-                fv = float(amount)
-            except Exception:
-                continue
+            fv = _to_float(amount)
             if not fv:
                 continue
             ccy_u = normalize_currency(ccy)
-            if not ccy_u:
-                continue
-            norm[ccy_u] = fv
+            if ccy_u:
+                norm[ccy_u] = fv
     if norm:
         return norm
 
     by_sym = by_symbol_by_ccy if isinstance(by_symbol_by_ccy, dict) else normalize_cash_secured_by_symbol_by_ccy(ctx)
     for ccy_map in by_sym.values():
-        if not isinstance(ccy_map, dict):
-            continue
-        for ccy, amount in ccy_map.items():
-            try:
-                fv = float(amount)
-            except Exception:
-                continue
-            if not fv:
-                continue
-            ccy_u = normalize_currency(ccy)
-            if not ccy_u:
-                continue
-            norm[ccy_u] = norm.get(ccy_u, 0.0) + fv
+        if isinstance(ccy_map, dict):
+            _accumulate_ccy_amounts(norm, ccy_map)
     return norm
 
 
 def read_cash_secured_total_cny(option_ctx: dict | None) -> float | None:
     ctx = option_ctx if isinstance(option_ctx, dict) else {}
-    v = ctx.get("cash_secured_total_cny")
-    try:
-        return float(v) if v is not None else None
-    except Exception:
-        return None
+    return _to_float(ctx.get("cash_secured_total_cny"))
 
 
 def cash_secured_symbol_by_ccy(
@@ -124,8 +121,7 @@ def cash_secured_symbol_by_ccy(
     by_symbol_by_ccy: dict[str, dict[str, float]] | None = None,
 ) -> dict[str, float]:
     by_sym = by_symbol_by_ccy if isinstance(by_symbol_by_ccy, dict) else normalize_cash_secured_by_symbol_by_ccy(option_ctx)
-    sym_u = normalize_symbol(symbol)
-    return by_sym.get(sym_u) or {}
+    return by_sym.get(normalize_symbol(symbol)) or {}
 
 
 def cash_secured_symbol_cny(
@@ -138,26 +134,21 @@ def cash_secured_symbol_cny(
     ctx = option_ctx if isinstance(option_ctx, dict) else {}
     sym_u = normalize_symbol(symbol)
 
-    m_cny = ctx.get("cash_secured_by_symbol_cny") or {}
+    m_cny = ctx.get("cash_secured_by_symbol_cny")
     if isinstance(m_cny, dict):
         for key, v in m_cny.items():
-            if normalize_symbol(key) != sym_u and key != symbol:
-                continue
-            try:
-                return float(v)
-            except Exception:
-                return None
+            if normalize_symbol(key) == sym_u or key == symbol:
+                return _to_float(v)
 
     sym_by_ccy = cash_secured_symbol_by_ccy(ctx, symbol, by_symbol_by_ccy=by_symbol_by_ccy)
-    if not isinstance(sym_by_ccy, dict) or not sym_by_ccy:
+    if not sym_by_ccy:
         return None
 
     total = 0.0
     has_any = False
     for ccy, amount in sym_by_ccy.items():
-        try:
-            fv = float(amount)
-        except Exception:
+        fv = _to_float(amount)
+        if fv is None:
             continue
         ccy_u = normalize_currency(ccy)
         if ccy_u == "CNY":

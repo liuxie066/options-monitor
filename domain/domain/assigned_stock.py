@@ -4,6 +4,7 @@ from copy import deepcopy
 from dataclasses import replace
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
+import math
 from typing import Any, Mapping, Sequence
 from zoneinfo import ZoneInfo
 
@@ -42,11 +43,11 @@ from domain.domain.performance.models import (
 
 
 def safe_float(value: Any) -> float | None:
+    if value is None or value == "":
+        return None
     try:
-        if value is None or value == "":
-            return None
         return float(value)
-    except Exception:
+    except (TypeError, ValueError):
         return None
 
 
@@ -87,7 +88,7 @@ def parse_event_at_ms(value: Any) -> int | None:
         return None
     try:
         return int(float(value))
-    except Exception:
+    except (TypeError, ValueError, OverflowError):
         pass
     try:
         s = str(value).strip()
@@ -95,7 +96,7 @@ def parse_event_at_ms(value: Any) -> int | None:
         if dt.tzinfo is None:
             dt = dt.replace(tzinfo=timezone.utc)
         return int(dt.astimezone(timezone.utc).timestamp() * 1000)
-    except Exception:
+    except (TypeError, ValueError):
         return None
 
 def month_from_ms(ms: int) -> str:
@@ -255,7 +256,7 @@ def _valid_void_target_event_id(event: dict[str, Any]) -> str | None:
             **event,
             "multiplier": event.get("multiplier") or 0,
         })
-    except Exception:
+    except (TypeError, ValueError, KeyError):
         return None
     if any(item.severity == "error" for item in validate_trade_event(decoded)):
         return None
@@ -310,10 +311,8 @@ def _stock_event_month(event: dict[str, Any]) -> str | None:
 
 def _stock_event_shares(event: dict[str, Any]) -> int:
     raw = event.get("shares") if event.get("shares") not in (None, "") else event.get("quantity")
-    try:
-        return int(abs(float(raw or 0)))
-    except Exception:
-        return 0
+    parsed = safe_float(raw)
+    return int(abs(parsed)) if parsed is not None and math.isfinite(parsed) else 0
 
 
 def _stock_event_price(event: dict[str, Any]) -> float | None:

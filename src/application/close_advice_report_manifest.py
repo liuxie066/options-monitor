@@ -314,9 +314,10 @@ def _validate_sealed_report_bindings(
             return "close_advice_report_row_plan_hash_mismatch"
     return None
 
-def _is_sha256(value: Any) -> bool:
-    text = str(value or "").strip()
-    return len(text) == 64 and text == text.lower() and all(char in "0123456789abcdef" for char in text)
+from functools import partial
+from src.application.payload_helpers import is_sha256
+
+_is_sha256 = partial(is_sha256, lowercase_only=True)
 
 def _sha256_bytes(value: bytes) -> str:
     return hashlib.sha256(value).hexdigest()

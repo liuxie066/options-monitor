@@ -74,12 +74,20 @@ def text_sha256(value: str) -> str:
     return hashlib.sha256(str(value).encode("utf-8")).hexdigest()
 
 
+def is_sha256(value: Any, *, lowercase_only: bool = False) -> bool:
+    raw = str(value or "").strip()
+    if len(raw) != 64:
+        return False
+    normalized = raw if lowercase_only else raw.lower()
+    return all(char in "0123456789abcdef" for char in normalized)
+
+
 def as_float_or_none(value: Any) -> float | None:
+    if value in (None, ""):
+        return None
     try:
-        if value in (None, ""):
-            return None
         return float(value)
-    except Exception:
+    except (TypeError, ValueError):
         return None
 
 
@@ -139,18 +147,18 @@ def config_positive_int(explicit: int | None, configured: Any, *, default: int) 
         raw = default
     try:
         value = int(raw)
-    except Exception:
+    except (TypeError, ValueError):
         value = default
     return max(1, value)
 
 
 def config_float(raw: dict[str, Any], key: str, default: float) -> float:
+    value = raw.get(key, default)
+    if value is None:
+        return float(default)
     try:
-        value = raw.get(key, default)
-        if value is None:
-            return float(default)
         return float(value)
-    except Exception:
+    except (TypeError, ValueError):
         return float(default)
 
 
@@ -163,12 +171,12 @@ def config_float_from_sources(key: str, default: float, *sources: dict[str, Any]
 
 
 def config_optional_float(raw: dict[str, Any], key: str) -> float | None:
+    value = raw.get(key)
+    if value is None or value == "":
+        return None
     try:
-        value = raw.get(key)
-        if value is None or value == "":
-            return None
         return float(value)
-    except Exception:
+    except (TypeError, ValueError):
         return None
 
 
@@ -258,6 +266,7 @@ __all__ = [
     "config_optional_float",
     "config_positive_int",
     "first_text",
+    "is_sha256",
     "nested",
     "optional_text",
     "parse_utc",

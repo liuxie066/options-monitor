@@ -12,6 +12,63 @@ from typing import Any, Callable
 SCHEMA_VALIDATION_ERROR_CODE = "SCHEMA_VALIDATION_FAILED"
 
 
+def _safe_emit(
+    runlog: Any,
+    event_name: str,
+    status: str,
+    *,
+    data: dict[str, Any],
+    duration_ms: int | None = None,
+) -> None:
+    try:
+        runlog.safe_event(event_name, status, data=data, duration_ms=duration_ms)
+    except Exception:
+        pass
+
+
+def _safe_clock(clock_fn: Callable[[], float]) -> float | None:
+    try:
+        return clock_fn()
+    except Exception:
+        return None
+
+
+def _elapsed_ms(clock_fn: Callable[[], float], started: float | None) -> int | None:
+    if started is None:
+        return None
+    ended = _safe_clock(clock_fn)
+    return max(0, int((ended - started) * 1000)) if ended is not None else None
+
+
+@contextmanager
+def _timed_phase(
+    runlog: Any,
+    event_name: str,
+    base_data: dict[str, Any],
+    *,
+    measure_cpu: bool = False,
+) -> Iterator[None]:
+    started = _safe_clock(monotonic)
+    cpu_started = _safe_clock(process_time) if measure_cpu else None
+    _safe_emit(runlog, event_name, "start", data=dict(base_data))
+    outcome = "ok"
+    error_type: str | None = None
+    try:
+        yield
+    except BaseException as exc:
+        outcome = "error"
+        error_type = type(exc).__name__
+        raise
+    finally:
+        terminal = {**base_data, "outcome": outcome}
+        if measure_cpu:
+            # Inclusive current-process CPU, including other Python threads, not subprocesses.
+            terminal["process_cpu_ms"] = _elapsed_ms(process_time, cpu_started)
+        if error_type is not None:
+            terminal["error_type"] = error_type
+        _safe_emit(runlog, event_name, outcome, data=terminal, duration_ms=_elapsed_ms(monotonic, started))
+
+
 def record_tick_latency(
     *,
     runlog: Any,
@@ -20,15 +77,13 @@ def record_tick_latency(
     data: Mapping[str, Any] | None = None,
 ) -> int:
     duration_ms = max(0, int((monotonic() - started) * 1000))
-    try:
-        runlog.safe_event(
-            "tick_latency",
-            "ok",
-            duration_ms=duration_ms,
-            data={"stage": stage, **dict(data or {})},
-        )
-    except Exception:
-        pass
+    _safe_emit(
+        runlog,
+        "tick_latency",
+        "ok",
+        duration_ms=duration_ms,
+        data={"stage": stage, **dict(data or {})},
+    )
     return duration_ms
 
 
@@ -36,15 +91,6 @@ def record_tick_latency(
 _daily_brief_timing: ContextVar[tuple[Any, str, str] | None] = ContextVar(
     "daily_brief_timing", default=None,
 )
-
-
-def _emit_daily_brief_phase(
-    runlog: Any, status: str, *, data: dict[str, Any], duration_ms: int | None = None,
-) -> None:
-    try:
-        runlog.safe_event("daily_brief_phase", status, data=data, duration_ms=duration_ms)
-    except Exception:
-        pass
 
 
 @contextmanager
@@ -60,44 +106,8 @@ def daily_brief_phase(phase: str, *, operation: str, measure_cpu: bool = False) 
         return
     runlog, account, market = scope
     data = {"account": account, "market": market, "phase": phase, "operation": operation}
-    try:
-        started = monotonic()
-    except Exception:
-        started = None
-    cpu_started = None
-    if measure_cpu:
-        try:
-            cpu_started = process_time()
-        except Exception:
-            pass
-    _emit_daily_brief_phase(runlog, "start", data=data)
-    outcome = "ok"
-    error_type = None
-    try:
+    with _timed_phase(runlog, "daily_brief_phase", data, measure_cpu=measure_cpu):
         yield
-    except BaseException as exc:
-        outcome = "error"
-        error_type = type(exc).__name__
-        raise
-    finally:
-        duration_ms = None
-        if started is not None:
-            try:
-                duration_ms = max(0, int((monotonic() - started) * 1000))
-            except Exception:
-                pass
-        terminal = {**data, "outcome": outcome}
-        if measure_cpu:
-            # Inclusive current-process CPU, including other Python threads, not subprocesses.
-            terminal["process_cpu_ms"] = None
-            if cpu_started is not None:
-                try:
-                    terminal["process_cpu_ms"] = max(0, int((process_time() - cpu_started) * 1000))
-                except Exception:
-                    pass
-        if error_type is not None:
-            terminal["error_type"] = error_type
-        _emit_daily_brief_phase(runlog, outcome, data=terminal, duration_ms=duration_ms)
 
 
 def daily_brief_checkpoint(
@@ -114,14 +124,9 @@ def daily_brief_checkpoint(
     if scope is None:
         return
     runlog, account, market = scope
-    duration_ms = None
-    if started is not None:
-        try:
-            duration_ms = max(0, int((monotonic() - started) * 1000))
-        except Exception:
-            pass
-    _emit_daily_brief_phase(
+    _safe_emit(
         runlog,
+        "daily_brief_phase",
         "ok",
         data={
             "account": account,
@@ -131,7 +136,7 @@ def daily_brief_checkpoint(
             "outcome": "ok",
             "checkpoint": True,
         },
-        duration_ms=duration_ms,
+        duration_ms=_elapsed_ms(monotonic, started),
     )
 
 
@@ -164,50 +169,8 @@ def prepared_context_phase(
     data = {"phase": phase}
     if account is not None:
         data["account"] = account
-
-    def emit(status: str, duration_ms: int | None = None) -> None:
-        try:
-            runlog.safe_event(
-                "prepared_context_phase", status, data=dict(data), duration_ms=duration_ms,
-            )
-        except Exception:
-            pass
-
-    try:
-        started = monotonic()
-    except Exception:
-        started = None
-    cpu_started = None
-    if measure_cpu:
-        try:
-            cpu_started = process_time()
-        except Exception:
-            pass
-    emit("start")
-    outcome = "ok"
-    try:
+    with _timed_phase(runlog, "prepared_context_phase", data, measure_cpu=measure_cpu):
         yield
-    except BaseException as exc:
-        outcome = "error"
-        data["error_type"] = type(exc).__name__
-        raise
-    finally:
-        duration_ms = None
-        if started is not None:
-            try:
-                duration_ms = max(0, int((monotonic() - started) * 1000))
-            except Exception:
-                pass
-        if measure_cpu:
-            # Current process only: subprocess CPU is not included.
-            data["process_cpu_ms"] = None
-            if cpu_started is not None:
-                try:
-                    data["process_cpu_ms"] = max(0, int((process_time() - cpu_started) * 1000))
-                except Exception:
-                    pass
-        data["outcome"] = outcome
-        emit(outcome, duration_ms)
 
 
 @contextmanager
@@ -317,16 +280,13 @@ class MultiTickAuditHelper:
             failure_kind="decision_error",
             failure_stage=str(stage),
         )
-        try:
-            self.audit(
-                "contract",
-                f"validate_{stage}",
-                run_id=run_id,
-                status="error",
-                error_code=SCHEMA_VALIDATION_ERROR_CODE,
-                message=msg,
-                **failure_fields,
-            )
-        except Exception:
-            pass
+        self.audit(
+            "contract",
+            f"validate_{stage}",
+            run_id=run_id,
+            status="error",
+            error_code=SCHEMA_VALIDATION_ERROR_CODE,
+            message=msg,
+            **failure_fields,
+        )
         raise SystemExit(f"[CONTRACT_ERROR] {msg}")
