@@ -12,23 +12,10 @@ from src.interfaces.cli.cli_runtime import emit_json, is_json_mode
 
 
 def add_receipt_commands(subparsers: Any) -> None:
-    parser = subparsers.add_parser("receipts", help="read persisted trade, monitor, and scheduled receipts")
-    sub = parser.add_subparsers(dest="receipts_command", required=True)
-    read = sub.add_parser("read", help="query retained receipts with signed cursor pagination")
-    read.add_argument("--type", choices=("trade", "monitor", "scheduled"), default=None)
-    read.add_argument("--account", default=None)
-    read.add_argument("--market", choices=("US", "HK", "us", "hk"), default=None)
-    read.add_argument("--start-time", default=None)
-    read.add_argument("--end-time", default=None)
-    read.add_argument("--deal-id", default=None)
-    read.add_argument("--run-id", default=None)
-    read.add_argument("--event-id", default=None)
-    read.add_argument("--symbol", default=None)
-    read.add_argument("--limit", type=int, default=10)
-    read.add_argument("--cursor", default=None)
-    read.add_argument("--config-key", choices=("us", "hk"), default=None)
-    read.add_argument("--config-path", "--config", dest="config_path", default=None)
-    read.add_argument("--format", choices=("text", "json"), default="json")
+    from src.interfaces.cli.command_spec import build_group_subparser
+    from src.interfaces.cli.specs.strategy_query import get_receipts_spec
+
+    build_group_subparser(subparsers, get_receipts_spec())
 
 
 def handle_receipt_command(args: argparse.Namespace) -> int:

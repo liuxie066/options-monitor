@@ -25,32 +25,31 @@ from src.application.ledger.api import (
     open_position_ledger_from_data_config,
     open_performance_query_ledger_from_data_config,
 )
+from domain.domain.performance_query_enums import (
+    COHORT_LEG_TYPES as COHORT_LEG_TYPES,
+    COHORT_STRATEGIES as COHORT_STRATEGIES,
+    COHORT_V5_CONTRACT_VERSIONS as COHORT_V5_CONTRACT_VERSIONS,
+    EVALUATION_STRATEGIES as EVALUATION_STRATEGIES,
+    EVALUATION_VIEWS as EVALUATION_VIEWS,
+    PERFORMANCE_PERIODS as PERFORMANCE_PERIODS,
+)
 from src.application.performance.service import build_option_period_performance
 from src.application.performance.query_contracts import (
-    COHORT_V5_CONTRACT_VERSIONS,
     EVALUATION_FILTERS,
-    EVALUATION_VIEWS,
-    EVALUATION_STRATEGIES,
-    PERFORMANCE_PERIODS,
     PerformanceQueryError,
     is_v5_opening_cohort_payload,
 )
-from domain.domain.performance.opening_cohort import COHORT_LEG_TYPES, COHORT_STRATEGIES
 from src.application.runtime_config_freshness import infer_runtime_config_market
+from src.interfaces.cli.command_spec import build_group_subparser
 from src.interfaces.cli.ledger_write_safety import (
-    add_write_flags,
+    add_write_flags as add_write_flags,
     guard_ledger_write,
     resolve_cli_write_control,
 )
+from src.interfaces.cli.specs.option_performance import get_spec as get_option_performance_spec
 
 
 _REPORT_TZ = ZoneInfo("Asia/Shanghai")
-
-
-def _add_config_args(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument("--config-key", choices=["us", "hk"], default=None)
-    parser.add_argument("--config-path", default=None)
-    parser.add_argument("--data-config", default=None)
 
 
 def _effective_config_key(args: argparse.Namespace) -> str | None:
@@ -61,109 +60,8 @@ def _effective_config_key(args: argparse.Namespace) -> str | None:
     return "us"
 
 
-def _add_config_scope_args(parser: argparse.ArgumentParser) -> None:
-    _add_config_args(parser)
-    parser.add_argument("--account", default=None)
-    parser.add_argument("--broker", default=None)
-
-
-def _add_apply_flags(
-    parser: argparse.ArgumentParser,
-    *,
-    apply_help: str = "write validated evidence to the local ledger SQLite file",
-) -> None:
-    group = parser.add_mutually_exclusive_group()
-    group.add_argument("--dry-run", action="store_true", help="validate and preview without writing (default)")
-    group.add_argument("--apply", action="store_true", help=apply_help)
-
-
 def add_option_performance_commands(subparsers: argparse._SubParsersAction) -> None:
-    root = subparsers.add_parser(
-        "option-performance",
-        help="period option performance reports and explicit evidence lifecycle",
-    )
-    sub = root.add_subparsers(dest="option_performance_command", required=True)
-
-    report = sub.add_parser("report", help="build a read-only option performance report")
-    _add_config_scope_args(report)
-    report.add_argument(
-        "--period",
-        choices=PERFORMANCE_PERIODS,
-        default=None,
-    )
-    report.add_argument("--as-of-date", default=None, help="MTD/YTD inclusive YYYY-MM-DD")
-    report.add_argument("--month", default=None, help="Natural month YYYY-MM")
-    report.add_argument("--year", default=None, help="Natural year YYYY")
-    report.add_argument("--include-rows", action="store_true")
-    report.add_argument("--basis", choices=["terminated", "cashflow", "opening_cohort", "evaluation"], default="terminated",
-                        help="Defaults to terminated option income. Evaluation shows YTD opening behavior.")
-    report.add_argument("--contract-version", choices=list(COHORT_V5_CONTRACT_VERSIONS), default=None,
-                        help="Explicit contract version for opening_cohort (v4 legacy or v5 dual-window).")
-    report.add_argument("--opening-start", default=None, help="v5 opening_cohort inclusive opening start YYYY-MM-DD")
-    report.add_argument("--opening-end", default=None, help="v5 opening_cohort inclusive opening end YYYY-MM-DD")
-    report.add_argument("--observation-date", default=None, help="v5 opening_cohort inclusive observation cutoff YYYY-MM-DD")
-    report.add_argument("--leg-type", choices=list(COHORT_LEG_TYPES), default=None, help="v5 opening_cohort leg filter")
-    report.add_argument("--strategy", choices=list(COHORT_STRATEGIES), default=None, help="v5 opening_cohort strategy filter")
-    report.add_argument("--eval-view", choices=EVALUATION_VIEWS,
-                        help="Opening behavior, strategy, collateral and capital (allocation and daily returns)")
-    report.add_argument("--eval-strategy", choices=EVALUATION_STRATEGIES)
-    report.add_argument("--eval-symbol")
-    report.add_argument("--evidence-file", default=None)
-    report.add_argument("--window-kind", choices=["observation", "statement"], default=None)
-    report.add_argument("--start-at-ms", type=int, default=None)
-    report.add_argument("--end-at-ms", type=int, default=None)
-    report.add_argument("--view", default=None)
-    report.add_argument("--group-by", action="append", default=None)
-    report.add_argument("--symbol", default=None)
-    report.add_argument("--limit", type=int, default=None)
-    report.add_argument("--cursor", default=None)
-
-    serve = sub.add_parser("serve", help="serve the canonical read-only query on authenticated loopback HTTP")
-    _add_config_args(serve)
-    serve.add_argument("--port", type=int, default=8766)
-    serve.add_argument("--evidence-file", default=None)
-
-    evidence = sub.add_parser("evidence", help="validate, import, or capture performance evidence")
-    evidence_sub = evidence.add_subparsers(dest="evidence_command", required=True)
-
-    import_cmd = evidence_sub.add_parser("import", help="import a v1 evidence envelope")
-    _add_config_args(import_cmd)
-    import_cmd.add_argument("--file", required=True, help="JSON v1 evidence envelope")
-    _add_apply_flags(import_cmd)
-
-    capture = evidence_sub.add_parser("capture", help="capture current live evidence")
-    _add_config_scope_args(capture)
-    _add_apply_flags(capture)
-
-    cash_conversion = sub.add_parser(
-        "cash-conversion",
-        help="inspect or backfill immutable event-time CNY cash conversions",
-    )
-    cash_conversion_sub = cash_conversion.add_subparsers(
-        dest="cash_conversion_command",
-        required=True,
-    )
-    backfill = cash_conversion_sub.add_parser(
-        "backfill",
-        help="backfill missing/pending cash_conversion.v1 from persisted FX evidence",
-    )
-    _add_config_scope_args(backfill)
-    backfill.add_argument("--start-date", default=None, help="inclusive event date YYYY-MM-DD")
-    backfill.add_argument("--end-date", default=None, help="inclusive event date YYYY-MM-DD")
-    backfill.add_argument("--include-rows", action="store_true", help="include per-fact changes and unresolved rows")
-    _add_apply_flags(
-        backfill,
-        apply_help="atomically enrich canonical ledger events and write an audit receipt",
-    )
-    correct = cash_conversion_sub.add_parser(
-        "correct",
-        help="replace observed conversions only when persisted FX evidence explicitly supersedes their rate fact",
-    )
-    _add_config_scope_args(correct)
-    correct.add_argument("--start-date", default=None, help="inclusive event date YYYY-MM-DD")
-    correct.add_argument("--end-date", default=None, help="inclusive event date YYYY-MM-DD")
-    correct.add_argument("--include-rows", action="store_true", help="include per-fact corrections")
-    add_write_flags(correct, high_risk=True)
+    build_group_subparser(subparsers, get_option_performance_spec())
 
 
 def _scope_payload(args: argparse.Namespace) -> dict[str, Any]:

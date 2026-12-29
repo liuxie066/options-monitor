@@ -24,114 +24,14 @@ from src.interfaces.cli.cli_runtime import (
     resolve_effective_rebuild_runtime_root,
 )
 from src.interfaces.cli.setup_ops import add_symbol_policy_arguments, symbol_policies_from_args
+from src.interfaces.cli.specs.accounts_config import parse_config_bool as _parse_bool_value
 
 
 def add_config_commands(subparsers: Any) -> None:
-    config = subparsers.add_parser("config", help="config operations")
-    config_sub = config.add_subparsers(dest="config_command", required=True)
-    migrate = config_sub.add_parser("migrate-switches", help="preview retirement of inert switches and preserve legacy notification intent")
-    migrate.add_argument("--config-yaml", default=None)
-    migrate.add_argument("--runtime-root", default=None)
-    migrate.add_argument("--apply", action="store_true")
-    migrate.add_argument("--confirm", action="store_true")
-    migrate.add_argument("--expected-source-sha256", default=None)
-    migrate.add_argument("--expected-preview-sha256", default=None)
-    init_config = config_sub.add_parser("init", help="generate starter config.yaml and runtime configs")
-    init_config.add_argument("--output", default=None, help="config.yaml path; defaults to repo-local config.yaml")
-    init_config.add_argument("--runtime-output-dir", default=None, help="directory for generated config.us.json/config.hk.json")
-    init_config.add_argument("--market", action="append", choices=("us", "hk", "all"), default=None)
-    init_config.add_argument("--futu-acc-id", default=None, help="Futu account id; omitted keeps a placeholder in config.yaml")
-    init_config.add_argument("--futu-host", default="127.0.0.1")
-    init_config.add_argument("--futu-port", type=int, default=11111)
-    init_config.add_argument("--trd-env", choices=("REAL", "SIMULATE"), default="REAL")
-    init_config.add_argument("--account-label", "--account", dest="account_label", default=None,
-                            help="required user-chosen account label; no default")
-    init_config.add_argument("--us-symbol", action="append", dest="us_symbols", default=None,
-                             help="required for US; repeat for each monitored symbol")
-    init_config.add_argument("--hk-symbol", action="append", dest="hk_symbols", default=None,
-                             help="required for HK; repeat for each monitored symbol")
-    add_symbol_policy_arguments(init_config)
-    init_config.add_argument("--no-build", action="store_true", help="only write config.yaml; do not build runtime JSON")
-    init_config.add_argument("--dry-run", action="store_true", help="preview starter YAML without writing files")
-    init_config.add_argument("--force", action="store_true")
-    init_config.add_argument("--expected-source-sha256", default=None, help="required in --json mode when --force overwrites existing config.yaml")
-    validate = config_sub.add_parser("validate", help="validate runtime config")
-    validate.add_argument(
-        "--source",
-        default="runtime",
-        metavar="{runtime,yaml}",
-        help="validation source; defaults to generated runtime JSON",
-    )
-    validate.add_argument("--config-yaml", default=None)
-    validate.add_argument("--config-key", default=None, choices=("us", "hk"))
-    validate.add_argument("--config-path", default=None)
-    validate.add_argument(
-        "--related-config-path",
-        action="append",
-        default=None,
-        help="additional generated runtime JSON to include in Futu routing audit; repeatable",
-    )
-    validate.add_argument("--market", default=None, choices=("us", "hk"))
-    validate.add_argument("--allow-empty-symbols", action="store_true", help="allow empty symbols for first-time runtime config scaffolds")
-    build = config_sub.add_parser("build", help="build canonical runtime config from config.yaml")
-    build.add_argument("--source", default="yaml", metavar="{yaml}", help="authoring source; defaults to yaml")
-    build.add_argument("--config-yaml", default=None)
-    build.add_argument("--market", required=True, choices=("us", "hk"))
-    build.add_argument("--system-config", default=None)
-    build.add_argument("--output", default=None)
-    build.add_argument("--dry-run", action="store_true")
-    build.add_argument("--expected-source-sha256", default=None, help="source revision from --dry-run preview (required in --json write mode)")
-    build_bot = config_sub.add_parser("build-bot", help="build Bot config from config.yaml")
-    build_bot.add_argument("--source", default="yaml", choices=("yaml",))
-    build_bot.add_argument("--config-yaml", default=None)
-    build_bot.add_argument("--system-config", default=None)
-    build_bot.add_argument("--output", default=None)
-    build_bot.add_argument("--dry-run", action="store_true")
-    build_bot.add_argument("--expected-source-sha256", default=None, help="source revision from --dry-run preview (required in --json write mode)")
-    explain = config_sub.add_parser("explain", help="explain a config.yaml key")
-    explain.add_argument("--source", default="yaml", metavar="{yaml}", help="authoring source; defaults to yaml")
-    explain.add_argument("--config-yaml", default=None)
-    explain.add_argument("--market", required=True, choices=("us", "hk"))
-    explain.add_argument("--key", required=True)
-    explain.add_argument("--system-config", default=None)
-    get_config = config_sub.add_parser("get", help="read a runtime config value by dot path")
-    get_config.add_argument("--config-key", default=None, choices=("us", "hk"))
-    get_config.add_argument("--config-path", default=None)
-    get_config.add_argument("--key", required=True)
-    symbol = config_sub.add_parser("symbol", help="edit config.yaml symbol authoring entries")
-    symbol_sub = symbol.add_subparsers(dest="config_symbol_command", required=True)
-    symbol_set = symbol_sub.add_parser("set", help="set one symbol strategy override in config.yaml")
-    symbol_set.add_argument("--config-yaml", default=None)
-    symbol_set.add_argument("--market", required=True, choices=("us", "hk"))
-    symbol_set.add_argument("--symbol", required=True)
-    symbol_set.add_argument("--covered-call-enabled", type=_parse_bool_value, default=None)
-    symbol_set.add_argument("--covered-call-min-strike", type=float, default=None)
-    symbol_set.add_argument("--sell-put-enabled", type=_parse_bool_value, default=None)
-    symbol_set.add_argument("--sell-put-max-strike", type=float, default=None)
-    symbol_set.add_argument("--expected-source-sha256", default=None)
-    symbol_set.add_argument("--rebuild-runtime-root", default=None)
-    symbol_set.add_argument("--apply", action="store_true")
-    symbol_set.add_argument("--no-backup", action="store_true")
-    holdings = config_sub.add_parser("holdings", help="manage optional Portfolio Exposure Holdings inclusion")
-    holdings_sub = holdings.add_subparsers(dest="config_holdings_command", required=True)
-    holdings_set = holdings_sub.add_parser("set", help="preview or apply Holdings inclusion")
-    holdings_set.add_argument("--enabled", required=True, type=_parse_bool_value)
-    holdings_set.add_argument("--config-yaml", default=None)
-    holdings_set.add_argument("--runtime-root", default=None)
-    holdings_set.add_argument("--enable-pm", action="store_true", help="enable PM in the same generation as Holdings")
-    holdings_set.add_argument("--apply", action="store_true")
-    holdings_set.add_argument("--confirm", action="store_true")
-    holdings_set.add_argument("--expected-source-sha256", default=None)
-    holdings_set.add_argument("--expected-preview-sha256", default=None)
+    from src.interfaces.cli.command_spec import build_group_subparser
+    from src.interfaces.cli.specs.accounts_config import get_config_spec
 
-
-def _parse_bool_value(raw: str) -> bool:
-    value = str(raw or "").strip().lower()
-    if value in {"1", "true", "yes", "y", "on"}:
-        return True
-    if value in {"0", "false", "no", "n", "off"}:
-        return False
-    raise argparse.ArgumentTypeError("expected boolean: true/false")
+    build_group_subparser(subparsers, get_config_spec())
 
 
 def _normalize_config_source(

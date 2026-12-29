@@ -28,44 +28,10 @@ _MISSING = object()
 
 
 def add_report_commands(subparsers: argparse._SubParsersAction) -> None:
-    parser = subparsers.add_parser(
-        "report",
-        help="报告中心：列出报告、手动运行、查看历史与调度描述",
-    )
-    report_sub = parser.add_subparsers(dest="report_command", required=True)
+    from src.interfaces.cli.command_spec import build_group_subparser
+    from src.interfaces.cli.specs.ops_hidden import get_report_spec
 
-    listing = report_sub.add_parser("list", help="列出报告类型、频率、开关状态与上次运行")
-    listing.add_argument("--runtime-root", default=None)
-    listing.add_argument("--configs-root", default=None, help="显式使用本地 user.*.json；默认读取 runtime config")
-    listing.add_argument("--json", action="store_true")
-
-    run = report_sub.add_parser("run", help="手动运行一次报告")
-    run.add_argument("report_id")
-    run.add_argument("--dry-run", action="store_true", help="只生成并打印，不写运行目录或历史")
-    run.add_argument("--no-deliver", action="store_true", help="只生成本地报告，不投递到外部渠道")
-    run.add_argument("--no-analysis", action="store_true", help="跳过周报 AI 分析，仅生成确定性主报告")
-    run.add_argument("--runtime-root", default=None)
-    run.add_argument("--configs-root", default=None, help="显式使用本地 user.*.json；默认读取 runtime config")
-    run.add_argument("--prices-file", default=None, help="显式 JSON 价格文件；默认读取 output_runs 最近成功扫描的冻结行情")
-    run.add_argument("--candidate-evidence-file", default=None, help="本期候选拒绝证据投影；默认读取 runtime 封存快照")
-    run.add_argument("--trigger", choices=("manual", "schedule"), default="manual", help=argparse.SUPPRESS)
-    run.add_argument("--json", action="store_true")
-
-    history = report_sub.add_parser("history", help="查看报告最近 N 次运行")
-    history.add_argument("report_id")
-    history.add_argument("--limit", type=int, default=10)
-    history.add_argument("--runtime-root", default=None)
-    history.add_argument("--json", action="store_true")
-
-    show = report_sub.add_parser("show", help="查看某次运行与产物")
-    show.add_argument("report_id")
-    show.add_argument("run_id")
-    show.add_argument("--artifact", default=None, help="产物文件名；默认正文或原始数据")
-    show.add_argument("--runtime-root", default=None)
-    show.add_argument("--json", action="store_true")
-
-    schedule = report_sub.add_parser("schedule", help="导出报告调度描述，供 plist 生成或人工核对")
-    schedule.add_argument("--format", choices=("text", "json"), default="text")
+    build_group_subparser(subparsers, get_report_spec())
 
 
 def handle_report_command(

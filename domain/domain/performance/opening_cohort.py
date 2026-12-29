@@ -66,8 +66,10 @@ _ZERO_PRINCIPAL_CLOSE_TYPES = frozenset({
     "exercise",
     *_EXPIRY_CLOSE_TYPES,
 })
-COHORT_LEG_TYPES = ("sell_put", "sell_call", "buy_put", "buy_call")
-COHORT_STRATEGIES = ("csp", "cc", "csp_lc", "cc_lp", "wheel", "unassigned")
+from domain.domain.performance_query_enums import (
+    COHORT_LEG_TYPES,
+    COHORT_STRATEGIES,
+)
 COHORT_GROUP_BY_DIMENSIONS = (
     "account",
     "broker",

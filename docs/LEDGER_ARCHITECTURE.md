@@ -62,7 +62,7 @@ SQLite checkpoint 续算预览在应用候选前，在同一只读事务内有�
 | 人工持仓工作流 | `src/application/positions/` |
 | 生命周期通知状态操作 | `src/application/ledger/notification_outbox.py`；公共入口经 `ledger/api.py` 导出 |
 | broker trade intake | `src/application/trades/` |
-| 人工 CLI | `src/interfaces/cli/option_positions.py`、`trade_events.py` |
+| 人工 CLI | `src/interfaces/cli/option_positions.py` 公共 facade（按职责拆分至 `option_positions_{query,write,lifecycle,maintenance}.py`）、`trade_events.py` |
 
 `positions`、`trades`、Agent tools、CLI 和 pipeline 不应绕过 `ledger.api` 导入内部写入原语。领域层不得反向导入 `src/`。
 

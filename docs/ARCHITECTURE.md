@@ -153,7 +153,13 @@ against its canonical owner by object identity. Validate the contract with:
 
 `./om` is the single public CLI for both human operators and external agents
 (offline `./om --version`, `./om --schema`, `./om <cmd> --schema`, and `--json`,
-documented in root `SKILL.md`). All commands forward through `src.interfaces.cli.main`.
+documented in root `SKILL.md`). All commands forward through `src.interfaces.cli.main`,
+with single-source declarative command specs in `src.interfaces.cli.specs` compiled
+by `src.interfaces.cli.command_spec` and indexed lazily by `src.interfaces.cli.registry`
+(`schema_registry.py` remains a public compatibility facade). Option position CLI
+handlers are split by responsibility behind `src.interfaces.cli.option_positions`
+(`option_positions_query.py`, `option_positions_write.py`,
+`option_positions_lifecycle.py`, and `option_positions_maintenance.py`).
 
 The external CLI Tool Gateway (`./om tools`, `./om-agent`, and the retired `src.interfaces.agent` package)
 has been retired. `src.application.tool_execution`, `src.application.agent_tool_registry`,

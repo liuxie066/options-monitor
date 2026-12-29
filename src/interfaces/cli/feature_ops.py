@@ -36,61 +36,23 @@ from src.interfaces.cli.cli_runtime import (
     is_json_mode,
 )
 from src.interfaces.cli.secret_ops import run_store_command
-
-
-def parse_enabled(value: str) -> bool:
-    if value.lower() in {"true", "yes", "y", "1", "on"}:
-        return True
-    if value.lower() in {"false", "no", "n", "0", "off"}:
-        return False
-    raise argparse.ArgumentTypeError("expected true/false")
+from src.interfaces.cli.specs.accounts_config import parse_cli_bool as parse_enabled
 
 
 def add_feature_configure_parser(subparsers: Any, feature: str) -> None:
-    parser = subparsers.add_parser("configure", help=f"configure {feature} with preview and terminal prompts")
-    parser.set_defaults(feature=feature)
-    parser.add_argument("--config-yaml", default=None)
-    parser.add_argument("--runtime-root", default=None)
-    parser.add_argument("--enabled", type=parse_enabled, default=None)
-    parser.add_argument("--interactive", action="store_true")
-    parser.add_argument("--apply", action="store_true")
-    parser.add_argument("--confirm", action="store_true")
-    parser.add_argument("--expected-source-sha256", default=None)
-    parser.add_argument("--expected-preview-sha256", default=None)
-    parser.add_argument("--env-file", default=None)
-    parser.add_argument("--expected-env-sha256", default=None)
-    if feature == "bot":
-        parser.add_argument("--profile", default=None)
-        parser.add_argument("--provider", default=None)
-        parser.add_argument("--model", default=None)
-        parser.add_argument("--base-url", default=None)
-        parser.add_argument("--context-window-tokens", type=int, default=None)
-        parser.add_argument("--max-output-tokens", type=int, default=None)
-        parser.add_argument("--replace", action="store_true")
-    elif feature == "channel":
-        parser.epilog = ("Channel controls example: om channel configure --provider feishu_app "
-                         "--enabled true --receive-enabled true --notify-enabled false. "
-                         "Controls preserve notifications.enabled (global emergency stop) and existing routes. "
-                         "Interactive mode without switch flags runs connection setup.")
-        parser.add_argument("--provider", choices=("feishu", "feishu_app", "wechat_clawbot"), default=None)
-        parser.add_argument("--receive-enabled", type=parse_enabled, default=None,
-                            help="allow inbound messages and replies when the channel master is on")
-        parser.add_argument("--notify-enabled", type=parse_enabled, default=None,
-                            help="allow proactive notifications when channel and global masters are on")
-        parser.add_argument("--app-id", default=None)
-        parser.add_argument("--recipient", default=None, help="Feishu open_id notification recipient")
-        parser.add_argument("--allowed-senders", default=None)
-        parser.add_argument("--target", default=None, help="existing WeChat binding target")
-        parser.add_argument("--label", default=None)
-        parser.add_argument("--binding-name", default=None)
-    elif feature == "holdings":
-        parser.add_argument("--service-url", default=None)
-        parser.add_argument("--enable-pm", action="store_true", help="include global PM integration in the same Holdings config publication")
+    from src.interfaces.cli.command_spec import add_action_arguments
+    from src.interfaces.cli.specs.accounts_config import get_feature_configure_action
+
+    action = get_feature_configure_action(feature)
+    parser = subparsers.add_parser(action.name, help=action.help or action.description)
+    add_action_arguments(parser, action)
 
 
 def add_holdings_commands(subparsers: Any) -> None:
-    parser = subparsers.add_parser("holdings", help="configure optional Portfolio Exposure Holdings source")
-    add_feature_configure_parser(parser.add_subparsers(dest="holdings_command", required=True), "holdings")
+    from src.interfaces.cli.command_spec import build_group_subparser
+    from src.interfaces.cli.specs.accounts_config import get_holdings_spec
+
+    build_group_subparser(subparsers, get_holdings_spec())
 
 
 def run_feature_configure(args: argparse.Namespace, *, repo_base_fn: Callable[[], Path] = repo_base,

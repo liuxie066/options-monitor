@@ -3,15 +3,13 @@
 from __future__ import annotations
 
 import argparse
+from importlib import import_module
 import json
 from typing import Any
 
-from src.application.agent_tool_config import repo_base
 from src.application.agent_tool_contracts import AgentToolError, build_response
 from src.application.config_primitives import normalize_config_market
-from src.application.config_yaml import load_yaml_config_file, resolve_yaml_config_path, resolve_yaml_runtime_config
-from src.application.config_yaml_symbols import mutate_yaml_symbol_config, symbol_strategy_override
-from src.application.symbol_calibration import calibrate_symbol
+from src.application.runtime_paths import repo_base
 from src.interfaces.cli.cli_runtime import (
     apply_json_mode_to_namespace,
     attach_global_flags_to_parser,
@@ -22,6 +20,32 @@ from src.interfaces.cli.cli_runtime import (
     is_json_mode,
     resolve_effective_rebuild_runtime_root,
 )
+from src.interfaces.cli.command_spec import build_standalone_parser
+from src.interfaces.cli.specs.symbols import get_spec as get_symbols_spec
+
+_LAZY_SYMBOL_OWNERS: dict[str, str] = {
+    "load_yaml_config_file": "src.application.config_yaml",
+    "resolve_yaml_config_path": "src.application.config_yaml",
+    "resolve_yaml_runtime_config": "src.application.config_yaml",
+    "mutate_yaml_symbol_config": "src.application.config_yaml_symbols",
+    "symbol_strategy_override": "src.application.config_yaml_symbols",
+    "calibrate_symbol": "src.application.symbol_calibration",
+}
+
+
+def __getattr__(name: str) -> Any:
+    module = _LAZY_SYMBOL_OWNERS.get(name)
+    if module is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    value = getattr(import_module(module), name)
+    globals()[name] = value
+    return value
+
+
+def _lazy_symbol(name: str) -> Any:
+    if name in globals():
+        return globals()[name]
+    return __getattr__(name)
 
 
 def parse_value(raw: str) -> Any:
@@ -41,66 +65,13 @@ def parse_value(raw: str) -> Any:
         return text
 
 
-def _parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="om symbols", description="Manage monitored symbols in config.yaml")
-    scope = argparse.ArgumentParser(add_help=False)
-    scope.add_argument("--market", choices=("us", "hk"),
-                       help="optional for recognizable symbols or a single configured market")
-    scope.add_argument("--config-yaml", "--config", dest="config_yaml", default=None,
-                       help="authoritative config.yaml; defaults to the active runtime root")
-    scope.add_argument("--format", choices=("text", "json"), default="text")
-    commands = parser.add_subparsers(dest="command", required=True)
-    commands.add_parser("list", parents=[scope], help="list this market's monitored symbols")
-
-    resolve_cmd = commands.add_parser("resolve", help="resolve symbol alias or code to canonical identity")
-    resolve_cmd.add_argument("symbol")
-    resolve_cmd.add_argument("--config-key", choices=("us", "hk"), default=None)
-    resolve_cmd.add_argument("--config-path", "--config", dest="config_path", default=None)
-    resolve_cmd.add_argument("--config-yaml", default=None)
-    resolve_cmd.add_argument("--format", choices=("text", "json"), default="json")
-
-    show_cmd = commands.add_parser("show", help="read effective strategy configuration for one monitored symbol")
-    show_cmd.add_argument("symbol")
-    show_cmd.add_argument("--config-key", "--market", dest="config_key", choices=("us", "hk"), default=None)
-    show_cmd.add_argument("--config-path", "--config", dest="config_path", default=None)
-    show_cmd.add_argument("--config-yaml", default=None)
-    show_cmd.add_argument("--strategy", default=None)
-    show_cmd.add_argument("--field", default=None)
-    show_cmd.add_argument("--format", choices=("text", "json"), default="json")
-
-    for name in ("add", "rm", "edit"):
-        command = commands.add_parser(name, parents=[scope], help=f"preview or apply a YAML symbol {name}")
-        command.add_argument("symbol")
-        if name == "add":
-            command.add_argument("--strategy", choices=("csp", "cc", "both"),
-                                 help="required: enable CSP, CC, or both")
-            command.add_argument("--csp-min-strike", type=float, help="optional CSP lower strike bound")
-            command.add_argument("--csp-max-strike", type=float, help="required when CSP is enabled")
-            command.add_argument("--cc-min-strike", type=float, help="required when CC is enabled")
-            command.add_argument("--cc-max-strike", type=float, help="optional CC upper strike bound")
-        if name in {"add", "edit"}:
-            command.add_argument("--limit-expirations", type=int, default=None)
-            command.add_argument("--use", action="append", default=None, help="template profile name; repeatable")
-            command.add_argument("--accounts", nargs="+", default=None)
-            command.add_argument("--broker", default=None)
-            command.add_argument("--sell-put-min-dte", type=int, default=None)
-            command.add_argument("--sell-put-max-dte", type=int, default=None)
-            command.add_argument("--sell-call-min-dte", type=int, default=None)
-            command.add_argument("--sell-call-max-dte", type=int, default=None)
-        if name == "edit":
-            command.add_argument("--upsert", action="store_true")
-            command.add_argument("--ensure-use", action="append", default=None, metavar="TEMPLATE",
-                                 help="ensure template name is present in use list; repeatable")
-        command.add_argument("--expected-source-sha256", default=None, help="source revision from the preview")
-        command.add_argument("--rebuild-runtime-root", default=None,
-                             help="generated snapshot directory; defaults to the YAML directory")
-        mode = command.add_mutually_exclusive_group()
-        mode.add_argument("--dry-run", action="store_true", help="preview only (the default)")
-        mode.add_argument("--apply", action="store_true", help="publish YAML and generated snapshots")
-        if name == "edit":
-            command.add_argument("--set", action="append", default=[], metavar="PATH=VALUE",
-                                 help="set one YAML strategy override; repeat as needed")
-    return parser
+def _parser(*, selected_action: str | None = None) -> argparse.ArgumentParser:
+    return build_standalone_parser(
+        get_symbols_spec(),
+        prog="om symbols",
+        description="Manage monitored symbols in config.yaml",
+        selected_action=selected_action,
+    )
 
 
 def _edit_values(values: list[str]) -> dict[str, Any]:
@@ -116,7 +87,7 @@ def _edit_values(values: list[str]) -> dict[str, Any]:
 
 
 def _add_values(args: argparse.Namespace) -> dict[str, Any]:
-    override = symbol_strategy_override(
+    override = _lazy_symbol("symbol_strategy_override")(
         strategy=args.strategy,
         csp_min_strike=args.csp_min_strike,
         csp_max_strike=args.csp_max_strike,
@@ -148,9 +119,9 @@ def _handle_resolve(args: argparse.Namespace, *, json_flag: bool) -> int:
         yaml_path = cfg_path
         cfg_path = None
     if yaml_path:
-        source = resolve_yaml_config_path(yaml_path, repo_root=repo_base())
-        doc = load_yaml_config_file(source)
-        calibration = calibrate_symbol(args.symbol, config=doc)
+        source = _lazy_symbol("resolve_yaml_config_path")(yaml_path, repo_root=repo_base())
+        doc = _lazy_symbol("load_yaml_config_file")(source)
+        calibration = _lazy_symbol("calibrate_symbol")(args.symbol, config=doc)
         data = {
             "schema_version": "symbol_resolve.v1",
             "symbol": args.symbol,
@@ -191,13 +162,13 @@ def _handle_show(args: argparse.Namespace, *, json_flag: bool) -> int:
         yaml_path = cfg_path
         cfg_path = None
     if yaml_path:
-        source = resolve_yaml_config_path(yaml_path, repo_root=repo_base())
-        doc = load_yaml_config_file(source)
-        calibration = calibrate_symbol(args.symbol, config=doc)
+        source = _lazy_symbol("resolve_yaml_config_path")(yaml_path, repo_root=repo_base())
+        doc = _lazy_symbol("load_yaml_config_file")(source)
+        calibration = _lazy_symbol("calibrate_symbol")(args.symbol, config=doc)
         if calibration.status != "ok" or not calibration.canonical_symbol:
             raise AgentToolError(code="NEEDS_CLARIFICATION", message=calibration.message)
         market = normalize_config_market(args.config_key or calibration.market or "us")
-        runtime_cfg, _meta = resolve_yaml_runtime_config(repo_root=repo_base(), market=market, config_path=source)
+        runtime_cfg, _meta = _lazy_symbol("resolve_yaml_runtime_config")(repo_root=repo_base(), market=market, config_path=source)
         canonical = str(calibration.canonical_symbol)
         _idx, entry = find_symbol_entry(runtime_cfg, canonical, resolve_watchlist_config=resolve_watchlist_config)
         data: dict[str, Any] = {
@@ -247,9 +218,14 @@ def _handle_show(args: argparse.Namespace, *, json_flag: bool) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = _parser()
-    attach_global_flags_to_parser(parser)
     raw_argv = list(argv) if argv is not None else None
+    selected_action: str | None = None
+    if raw_argv and not any(tok in {"-h", "--help"} for tok in raw_argv):
+        first = raw_argv[0]
+        if first in {"list", "resolve", "show", "add", "edit", "rm"}:
+            selected_action = first
+    parser = _parser(selected_action=selected_action)
+    attach_global_flags_to_parser(parser)
     json_flag = is_json_mode() or bool(raw_argv and "--json" in raw_argv)
     if json_flag:
         with capture_argparse_stderr() as err_buf:
@@ -273,10 +249,10 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "show":
             return _handle_show(args, json_flag=json_flag)
         add_values = _add_values(args) if args.command == "add" else None
-        source = resolve_yaml_config_path(args.config_yaml, repo_root=repo_base())
+        source = _lazy_symbol("resolve_yaml_config_path")(args.config_yaml, repo_root=repo_base())
         if source.suffix.lower() not in {".yaml", ".yml"}:
             raise AgentToolError(code="INPUT_ERROR", message="symbols requires a config.yaml authoring source, not generated JSON")
-        document = load_yaml_config_file(source)
+        document = _lazy_symbol("load_yaml_config_file")(source)
         markets = document.get("markets")
         configured = [name for name in ("us", "hk") if isinstance(markets, dict) and name in markets]
         if args.command == "list":
@@ -288,7 +264,7 @@ def main(argv: list[str] | None = None) -> int:
             market_doc = markets.get(market) if isinstance(markets, dict) else None
             if not isinstance(market_doc, dict) or not isinstance(market_doc.get("symbols"), list):
                 raise AgentToolError(code="CONFIG_ERROR", message=f"config.yaml missing markets.{market}.symbols")
-            runtime, _ = resolve_yaml_runtime_config(repo_root=repo_base(), market=market, config_path=source)
+            runtime, _ = _lazy_symbol("resolve_yaml_runtime_config")(repo_root=repo_base(), market=market, config_path=source)
             payload = {
                 "market": market, "config_yaml_path": str(source),
                 "symbols": market_doc["symbols"], "effective": runtime["symbols"],
@@ -302,7 +278,7 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"  {entry['symbol']}: CSP={'on' if put else 'off'} CC={'on' if call else 'off'}")
             return 0
 
-        calibration = calibrate_symbol(args.symbol, config=document)
+        calibration = _lazy_symbol("calibrate_symbol")(args.symbol, config=document)
         if calibration.status != "ok" or not calibration.market:
             raise AgentToolError(code="INPUT_ERROR", message=calibration.message)
         inferred_market = calibration.market.lower()
@@ -339,7 +315,7 @@ def main(argv: list[str] | None = None) -> int:
                 mutation["upsert"] = True
             if getattr(args, "ensure_use", None):
                 mutation["ensure_use"] = list(args.ensure_use)
-        result = mutate_yaml_symbol_config(
+        result = _lazy_symbol("mutate_yaml_symbol_config")(
             repo_root=repo_base(), market=market, payload=mutation,
             config_path=source,
             rebuild_runtime_root=resolve_effective_rebuild_runtime_root(args.rebuild_runtime_root),

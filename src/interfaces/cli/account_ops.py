@@ -14,50 +14,10 @@ from src.interfaces.cli.setup_ops import add_symbol_policy_arguments, symbol_pol
 
 
 def add_account_commands(subparsers: Any) -> None:
-    accounts = subparsers.add_parser("accounts", help="manage config.yaml account authority")
-    account_sub = accounts.add_subparsers(dest="accounts_command", required=True)
-    listing = account_sub.add_parser("list", help="list account mappings, environments and shared market symbols")
-    listing.add_argument("--market", choices=("us", "hk"))
-    listing.add_argument("--config-yaml", "--config-path", dest="config_path", default=None)
-    add = account_sub.add_parser("add", help="add account")
-    add.add_argument("--market", required=True, choices=("us", "hk"))
-    add.add_argument("--account-label", required=True)
-    add.add_argument("--account-type", default="futu", choices=("futu",), help=argparse.SUPPRESS)
-    _add_common_write_args(add)
-    add.add_argument("--futu-acc-id", default=None)
-    add.add_argument("--futu-host", default=None)
-    add.add_argument("--futu-port", type=int, default=None)
-    add.add_argument("--trd-env", choices=("REAL", "SIMULATE"), default=None,
-                     help="explicit trading environment for a new account")
-    add.add_argument("--symbol", action="append", dest="symbols", help="initial symbol for a new market; repeatable")
-    add_symbol_policy_arguments(add)
-    edit = account_sub.add_parser("edit", help="edit account")
-    edit.add_argument("--market", required=True, choices=("us", "hk"))
-    edit.add_argument("--account-label", required=True)
-    _add_common_write_args(edit)
-    edit.add_argument("--account-type", choices=("futu",), default=None)
-    edit.add_argument("--futu-acc-id", default=None)
-    edit.add_argument("--futu-host", default=None)
-    edit.add_argument("--futu-port", type=int, default=None)
-    edit.add_argument("--trd-env", choices=("REAL", "SIMULATE"), default=None)
-    remove = account_sub.add_parser("remove", help="remove account")
-    remove.add_argument("--market", required=True, choices=("us", "hk"))
-    remove.add_argument("--account-label", required=True)
-    _add_common_write_args(remove)
+    from src.interfaces.cli.command_spec import build_group_subparser
+    from src.interfaces.cli.specs.accounts_config import get_accounts_spec
 
-
-def _add_common_write_args(parser: Any) -> None:
-    parser.add_argument(
-        "--config-yaml",
-        "--config-path",
-        dest="config_path",
-        default=None,
-        help="authoritative config.yaml path; --config-path is a compatibility alias",
-    )
-    parser.add_argument("--rebuild-runtime-root", default=None)
-    parser.add_argument("--expected-source-sha256", default=None, help="source revision from the preview")
-    parser.add_argument("--apply", action="store_true", help="publish config.yaml and generated snapshots")
-    parser.add_argument("--confirm", action="store_true", help="required with --apply")
+    build_group_subparser(subparsers, get_accounts_spec())
 
 
 def _enforce_write_gate(args: argparse.Namespace) -> None:

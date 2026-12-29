@@ -18,22 +18,10 @@ from src.interfaces.cli.cli_runtime import emit_json, is_json_mode
 
 
 def add_analysis_commands(subparsers: argparse._SubParsersAction) -> None:
-    parser = subparsers.add_parser(
-        "analysis",
-        help="沙箱 AI 分析入口（周报分析）",
-    )
-    analysis_sub = parser.add_subparsers(dest="analysis_command", required=True)
+    from src.interfaces.cli.command_spec import build_group_subparser
+    from src.interfaces.cli.specs.ops_hidden import get_analysis_spec
 
-    weekly = analysis_sub.add_parser("weekly", help="基于 config_review 周报产物运行 Mode B AI 分析")
-    weekly.add_argument("--run-id", default=None, help="指定 config_review 的 run_id；默认使用最近一次成功运行")
-    weekly.add_argument("--runtime-root", default=None)
-    weekly.add_argument("--market", action="append", choices=("US", "HK", "us", "hk"), default=None, help="限定分析市场，可重复传入")
-    weekly.add_argument("--account", action="append", default=None, help="限定真实账户名，可重复传入")
-    weekly.add_argument("--model", default=None, help="覆盖模型 ID（默认 deepseek-chat）")
-    weekly.add_argument("--require-delivered", action="store_true", help="要求源周报已送达后才允许分析")
-    weekly.add_argument("--no-analysis", action="store_true", help="显式关闭并跳过本次分析")
-    weekly.add_argument("--no-save", action="store_true", help="不写入 <run_dir>/analysis/ 产物文件")
-    weekly.add_argument("--json", action="store_true")
+    build_group_subparser(subparsers, get_analysis_spec())
 
 
 def handle_analysis_command(

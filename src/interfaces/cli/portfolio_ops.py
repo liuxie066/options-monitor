@@ -21,66 +21,10 @@ from src.interfaces.cli.cli_runtime import emit_json, is_json_mode
 
 
 def add_portfolio_commands(subparsers) -> None:
-    parser = subparsers.add_parser(
-        "portfolio",
-        help="read-only cross-product portfolio analysis",
-    )
-    commands = parser.add_subparsers(dest="portfolio_command", required=True)
-    ctx = commands.add_parser(
-        "context",
-        help="load account portfolio context (cash, holdings, collateral) with local cache update",
-    )
-    ctx.add_argument("--account", required=True)
-    ctx.add_argument("--config-key", choices=("us", "hk"), default=None)
-    ctx.add_argument("--config-path", "--config", dest="config_path", default=None)
-    ctx.add_argument("--data-config", default=None)
-    ctx.add_argument("--broker", default=None)
-    ctx.add_argument("--timeout-sec", type=int, default=None)
-    ctx.add_argument("--format", choices=("text", "json"), default="json")
-    scenario = commands.add_parser(
-        "assignment-scenario",
-        help="project selected open short options as assigned",
-    )
-    scenario.add_argument(
-        "--accounts",
-        nargs="+",
-        required=True,
-        help="OM account labels, for example: --accounts lx sy",
-    )
-    scenario.add_argument(
-        "--scenario", choices=ASSIGNMENT_SCENARIOS, default="all_short",
-        help="assignment assumption (default: all_short)",
-    )
-    scenario.add_argument(
-        "--format",
-        choices=("text", "json"),
-        default="text",
-        help="output format (default: text)",
-    )
-    risk_grid = commands.add_parser(
-        "risk-grid",
-        help="read-only account-level portfolio Greeks (1σ) and 2D stress grid",
-    )
-    risk_grid.add_argument("--account", required=True, help="OM account label (e.g. lx)")
-    risk_grid.add_argument("--config-key", choices=("us", "hk"), default="us", help="market config key")
-    risk_grid.add_argument(
-        "--source-mode",
-        choices=GREEKS_STRESS_SOURCE_MODES,
-        default="live_read",
-        help="evidence source mode: live_read or frozen_run",
-    )
-    risk_grid.add_argument("--run-id", default=None, help="sealed run_id for frozen_run mode")
-    risk_grid.add_argument(
-        "--allow-closed-market-reference",
-        action="store_true",
-        help="mark live_read query as closed_market_reference",
-    )
-    risk_grid.add_argument(
-        "--format",
-        choices=("text", "json"),
-        default="text",
-        help="output format (default: text)",
-    )
+    from src.interfaces.cli.command_spec import build_group_subparser
+    from src.interfaces.cli.specs.strategy_query import get_portfolio_spec
+
+    build_group_subparser(subparsers, get_portfolio_spec())
 
 
 def handle_portfolio_command(args: argparse.Namespace) -> int:

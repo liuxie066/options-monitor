@@ -21,7 +21,7 @@ Native CLI discovery and invocation examples:
 - `./om config validate --config-key us --json`
 
 Implementation ownership:
-- Native CLI dispatcher & machine schema: `src/interfaces/cli/main.py`, `src/interfaces/cli/cli_runtime.py`, `src/interfaces/cli/schema_registry.py`
+- Native CLI dispatcher & machine schema: `src/interfaces/cli/main.py`, `src/interfaces/cli/cli_runtime.py`, `src/interfaces/cli/command_spec.py`, `src/interfaces/cli/registry.py`, `src/interfaces/cli/specs/`, and compatibility facade `src/interfaces/cli/schema_registry.py`
 - Internal Bot-private tool definitions: `src/application/agent_tools/<domain>.py`
 - Internal Bot-private registry & execution adapter: `src/application/agent_tool_registry.py`, `src/application/tool_execution.py`
 - Internal Bot write permission gate: `src/application/agent_tools/permissions.py`

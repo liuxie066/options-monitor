@@ -24,16 +24,13 @@ from src.application.symbol_calibration import canonical_symbol_for_write
 
 
 def add_symbol_policy_arguments(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument("--symbol-strategy", action="append", metavar="SYMBOL=csp|cc|both",
-                        help="strategy for one monitored symbol; repeat for each symbol")
-    parser.add_argument("--csp-min-strike", action="append", metavar="SYMBOL=PRICE",
-                        help="optional CSP lower strike bound")
-    parser.add_argument("--csp-max-strike", action="append", metavar="SYMBOL=PRICE",
-                        help="required for each CSP symbol")
-    parser.add_argument("--cc-min-strike", action="append", metavar="SYMBOL=PRICE",
-                        help="required for each CC symbol")
-    parser.add_argument("--cc-max-strike", action="append", metavar="SYMBOL=PRICE",
-                        help="optional CC upper strike bound")
+    from src.interfaces.cli.command_spec import ActionSpec, add_action_arguments
+    from src.interfaces.cli.specs.ops_hidden import symbol_policy_params
+
+    add_action_arguments(
+        parser,
+        ActionSpec(name="", command="", description="", parameters=symbol_policy_params()),
+    )
 
 
 def _keyed_symbol_values(values: list[str] | None, *, option: str) -> dict[str, str]:
@@ -163,40 +160,11 @@ def _setup_account_id(raw: str) -> str:
 
 
 def add_setup_commands(subparsers: Any) -> None:
-    multiplier_cache = subparsers.add_parser("multiplier-cache", help="inspect or seed the shared multiplier cache")
-    multiplier_cache_sub = multiplier_cache.add_subparsers(dest="multiplier_cache_command", required=True)
-    multiplier_seed = multiplier_cache_sub.add_parser("seed", help="seed a symbol multiplier into runtime cache; dry-run by default")
-    multiplier_seed.add_argument("--symbol", required=True)
-    multiplier_seed.add_argument("--multiplier", type=int, required=True)
-    multiplier_seed.add_argument("--source", default="manual_seed")
-    multiplier_seed.add_argument("--runtime-root", default=None)
-    multiplier_seed.add_argument("--config-path", default=None)
-    multiplier_seed.add_argument("--cache", default=None)
-    multiplier_seed.add_argument("--apply", action="store_true")
+    from src.interfaces.cli.command_spec import build_group_subparser
+    from src.interfaces.cli.specs.ops_hidden import get_multiplier_cache_spec, get_setup_spec
 
-    setup = subparsers.add_parser("setup", help="install-time checks and first-run setup helpers")
-    setup_sub = setup.add_subparsers(dest="setup_command", required=True)
-    setup_check = setup_sub.add_parser("check", help="run read-only first-run setup diagnostics")
-    setup_check.add_argument("--market", action="append", choices=("us", "hk", "all"), default=None)
-    setup_check.add_argument("--env-file", default=None)
-    setup_check.add_argument("--no-local-env-file", action="store_true")
-    setup_check.add_argument("--format", choices=("json", "text"), default="json")
-    setup_init = setup_sub.add_parser("init", help="preview and confirm first-run configuration")
-    setup_init.add_argument("--output-dir", default=None, help="config and runtime output directory")
-    setup_init.add_argument("--market", action="append", choices=("us", "hk", "all"), default=None)
-    setup_init.add_argument("--account-label", default=None, help="required user-chosen account label; no default")
-    setup_init.add_argument("--futu-acc-id", default=None)
-    setup_init.add_argument("--futu-host", default="127.0.0.1")
-    setup_init.add_argument("--futu-port", type=int, default=11111)
-    setup_init.add_argument("--trd-env", choices=("REAL", "SIMULATE"), default=None)
-    setup_init.add_argument("--us-symbol", action="append", dest="us_symbols", default=None,
-                            help="monitored US symbol; repeat for multiple symbols")
-    setup_init.add_argument("--hk-symbol", action="append", dest="hk_symbols", default=None,
-                            help="monitored HK symbol; repeat for multiple symbols")
-    add_symbol_policy_arguments(setup_init)
-    mode = setup_init.add_mutually_exclusive_group()
-    mode.add_argument("--dry-run", action="store_true", help="preview only; never write")
-    mode.add_argument("--apply", action="store_true", help="write after preview without a terminal prompt")
+    build_group_subparser(subparsers, get_multiplier_cache_spec())
+    build_group_subparser(subparsers, get_setup_spec())
 
 
 def _default_setup_dir() -> Path:

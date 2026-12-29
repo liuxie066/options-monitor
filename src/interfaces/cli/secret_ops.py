@@ -28,26 +28,10 @@ def _stdin_is_tty() -> bool:
 
 
 def add_secret_commands(subparsers: Any) -> None:
-    parser = subparsers.add_parser("secrets", help="inspect and provision logical credentials without printing values")
-    commands = parser.add_subparsers(dest="store_action", required=True)
+    from src.interfaces.cli.command_spec import build_group_subparser
+    from src.interfaces.cli.specs.ops_hidden import get_secrets_spec
 
-    status = commands.add_parser("status", help="show redacted credential readiness")
-    status.add_argument("logical_names", nargs="*")
-    status.add_argument("--backend", choices=SUPPORTED_SECRET_BACKENDS, default=None)
-    status.add_argument("--store-root", default=str(DEFAULT_ENCRYPTED_STORE))
-    status.add_argument("--format", choices=("json", "text"), default="json")
-
-    for name in ("set", "rotate"):
-        command = commands.add_parser(name, help=f"{name} one credential using a hidden terminal prompt")
-        command.add_argument("logical_name")
-        command.add_argument("--backend", choices=("auto", "keychain", "systemd"), default=None)
-        command.add_argument("--store-root", default=str(DEFAULT_ENCRYPTED_STORE))
-
-    delete = commands.add_parser("delete", help="delete one credential without displaying it")
-    delete.add_argument("logical_name")
-    delete.add_argument("--backend", choices=("auto", "keychain", "systemd"), default=None)
-    delete.add_argument("--store-root", default=str(DEFAULT_ENCRYPTED_STORE))
-    delete.add_argument("--confirm", action="store_true")
+    build_group_subparser(subparsers, get_secrets_spec())
 
 
 def run_store_command(

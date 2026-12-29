@@ -41,42 +41,12 @@ def _print_error(err: AgentToolError) -> int:
 
 
 def add_trade_intake_command(run_sub: Any) -> None:
-    trade_intake = run_sub.add_parser("trade-intake", help="run OpenD trade intake listener")
-    trade_intake.add_argument("action", nargs="?", default="listen", choices=["listen", "attribution-migrate"])
-    trade_intake.add_argument("--effective-from-ms", type=int)
-    trade_intake.add_argument("--actor")
-    trade_intake.add_argument("--manifest")
-    trade_intake.add_argument("--backup-path")
-    trade_intake.add_argument("--writers-stopped", action="store_true")
-    trade_intake.add_argument("--config", required=True)
-    trade_intake.add_argument("--data-config", default=None)
-    trade_intake.add_argument("--runtime-root", default=None)
-    trade_intake.add_argument("--mode", choices=["dry-run", "apply"], default=None)
-    trade_intake.add_argument("--confirm", action="store_true")
-    trade_intake.add_argument("--yes", action="store_true", help="non-interactive confirmation; emits an audit_id")
-    trade_intake.add_argument("--state-path", default=None)
-    trade_intake.add_argument("--audit-path", default=None)
-    trade_intake.add_argument("--status-path", default=None)
-    trade_intake.add_argument("--host", default=None)
-    trade_intake.add_argument("--port", type=int, default=None)
-    trade_intake.add_argument("--once", action="store_true")
-    trade_intake.add_argument("--deal-json", default=None)
-    trade_intake.add_argument("--execution-file", default=None)
-    trade_intake.add_argument("--inbox-id", default=None)
-    trade_intake.add_argument("--recover-skipped", action="store_true")
-    trade_intake.add_argument("--expected-recovery-hash", default=None)
-    trade_intake.add_argument("--retry-failed", action="store_true")
-    trade_intake.add_argument("--reconcile-state", action="store_true")
-    trade_intake.add_argument("--compensate-receipts", action="store_true")
-    trade_intake.add_argument(
-        "--compensation-reason",
-        default="legacy_false_outbox_marker",
-    )
-    trade_intake.add_argument("--expected-payload-hash", default=None)
-    trade_intake.add_argument("--account", default=None)
-    trade_intake.add_argument("--deal-id", action="append", default=None)
-    trade_intake.add_argument("--apply", action="store_true")
-    trade_intake.add_argument("--dry-run", action="store_true")
+    from src.interfaces.cli.command_spec import add_action_arguments
+    from src.interfaces.cli.specs.run import get_trade_intake_action
+
+    action = get_trade_intake_action()
+    trade_intake = run_sub.add_parser(action.name, help=action.help or action.description)
+    add_action_arguments(trade_intake, action)
 
 
 def _trade_intake_argv(args: argparse.Namespace) -> list[str]:

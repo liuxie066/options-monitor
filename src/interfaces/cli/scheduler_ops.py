@@ -15,50 +15,18 @@ from src.interfaces.cli.cli_runtime import emit_json, is_json_mode
 
 
 def add_scheduler_subcommands(parser: argparse.ArgumentParser) -> None:
-    sub = parser.add_subparsers(dest="scheduler_command", required=True)
-    status = sub.add_parser("status", help="read-only scheduler window and target evaluation")
-    status.add_argument("--config-key", choices=("us", "hk"), default=None)
-    status.add_argument("--config-path", "--config", dest="config_path", default=None)
-    status.add_argument("--state-dir", default=None)
-    status.add_argument("--state", default=None)
-    status.add_argument("--schedule-key", default=None)
-    status.add_argument("--account", default=None)
-    status.add_argument("--force", action="store_true")
-    status.add_argument("--format", choices=("text", "json"), default="json")
+    from src.interfaces.cli.command_spec import _populate_group_actions
+    from src.interfaces.cli.specs.strategy_query import get_scheduler_spec
 
-    tasks = sub.add_parser("tasks", help="list deployment-level scheduled tasks and enabled/active status")
-    tasks.add_argument("--config-key", choices=("us", "hk"), default=None)
-    tasks.add_argument("--config-path", "--config", dest="config_path", default=None)
-    tasks.add_argument("--format", choices=("text", "json"), default="json")
+    _populate_group_actions(parser, get_scheduler_spec(), subcommand_mode=True)
 
 
 def add_scheduler_commands(subparsers: Any, *, scheduler_subcommand_mode: bool = False) -> None:
-    scheduler = subparsers.add_parser("scheduler", help="scan scheduler / frequency controller")
-    if scheduler_subcommand_mode:
-        add_scheduler_subcommands(scheduler)
-    else:
-        scheduler.add_argument("--config", required=True)
-        scheduler.add_argument("--state-dir", default=None)
-        scheduler.add_argument("--state", default=None)
-        scheduler.add_argument("--schedule-key", default="schedule")
-        scheduler.add_argument("--account", default=None)
-        scheduler.add_argument("--run-if-due", action="store_true")
-        scheduler.add_argument("--mark-notified", action="store_true")
-        scheduler.add_argument("--mark-scanned", action="store_true")
-        scheduler.add_argument("--jsonl", action="store_true")
-        scheduler.add_argument("--force", action="store_true")
+    from src.interfaces.cli.command_spec import build_group_subparser
+    from src.interfaces.cli.specs.strategy_query import get_scheduler_spec, get_sell_put_cash_spec
 
-    sell_put_cash = subparsers.add_parser("sell-put-cash", help="query cash headroom for sell-put")
-    sell_put_cash.add_argument("--config", "--config-path", dest="config", default=None)
-    sell_put_cash.add_argument("--config-key", choices=("us", "hk"), default=None)
-    sell_put_cash.add_argument("--data-config", default=None)
-    sell_put_cash.add_argument("--market", dest="market", default=None)
-    sell_put_cash.add_argument("--broker", dest="broker", default=None)
-    sell_put_cash.add_argument("--account", default=None)
-    sell_put_cash.add_argument("--format", choices=("text", "json"), default="text")
-    sell_put_cash.add_argument("--top", type=int, default=10)
-    sell_put_cash.add_argument("--no-exchange-rates", action="store_true")
-    sell_put_cash.add_argument("--out-dir", default=None)
+    build_group_subparser(subparsers, get_scheduler_spec(), subcommand_mode=scheduler_subcommand_mode)
+    build_group_subparser(subparsers, get_sell_put_cash_spec())
 
 
 def handle_scheduler_command(

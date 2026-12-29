@@ -38,105 +38,29 @@ def _print_healthcheck(payload: dict[str, Any]) -> int:
 
 
 def add_diagnostic_commands(subparsers: Any) -> None:
-    health = subparsers.add_parser("healthcheck", help="run readiness checks")
-    health.add_argument("--config-key", default=None, choices=("us", "hk"))
-    health.add_argument("--config-path", default=None)
-    health.add_argument("--data-config", default=None)
-    health.add_argument("--accounts", nargs="*", default=None)
-    health.add_argument("--timeout-sec", type=int, default=None)
-    health.add_argument("--opend-telnet-host", default=None)
-    health.add_argument("--opend-telnet-port", type=int, default=None)
-    health.add_argument("--audit-db", default=None)
-    health.add_argument("--profile-path", default=None)
-    health.add_argument("--env-file", default=None)
-    health.add_argument("--no-local-env-file", action="store_true")
-    health.add_argument("--include-service-status", action="store_true")
+    from src.interfaces.cli.command_spec import build_group_subparser
+    from src.interfaces.cli.specs.observability import (
+        get_doctor_spec,
+        get_healthcheck_spec,
+        get_support_spec,
+    )
 
-    doctor = subparsers.add_parser("doctor", help="diagnose runtime readiness and common operator issues")
-    doctor.add_argument("--config-key", default=None, choices=("us", "hk"))
-    doctor.add_argument("--config-path", default=None)
-    doctor.add_argument("--data-config", default=None)
-    doctor.add_argument("--accounts", nargs="*", default=None)
-    doctor.add_argument("--timeout-sec", type=int, default=None)
-    doctor.add_argument("--opend-telnet-host", default=None)
-    doctor.add_argument("--opend-telnet-port", type=int, default=None)
-    doctor.add_argument("--audit-db", default=None)
-    doctor.add_argument("--profile-path", default=None)
-    doctor.add_argument("--env-file", default=None)
-    doctor.add_argument("--no-local-env-file", action="store_true")
-    doctor.add_argument("--include-service-status", action="store_true")
-
-    support = subparsers.add_parser("support", help="collect redacted support diagnostics")
-    support_sub = support.add_subparsers(dest="support_command", required=True)
-    support_bundle = support_sub.add_parser("bundle", help="write a redacted support bundle JSON")
-    support_bundle.add_argument("--config-key", default=None, choices=("us", "hk"))
-    support_bundle.add_argument("--config-path", default=None)
-    support_bundle.add_argument("--accounts", nargs="*", default=None)
-    support_bundle.add_argument("--profile-path", default=None)
-    support_bundle.add_argument("--env-file", default=None)
-    support_bundle.add_argument("--no-local-env-file", action="store_true")
-    support_bundle.add_argument("--include-healthcheck", action="store_true")
-    support_bundle.add_argument("--runtime-root", default=None)
-    support_bundle.add_argument("--output-dir", default=None)
+    build_group_subparser(subparsers, get_healthcheck_spec())
+    build_group_subparser(subparsers, get_doctor_spec())
+    build_group_subparser(subparsers, get_support_spec())
 
 
 def add_runtime_observability_commands(subparsers: Any) -> None:
-    status = subparsers.add_parser("status", help="summarize runtime status")
-    status.add_argument("--view", default=None, choices=("summary", "wheel_activation"))
-    status.add_argument("--config-key", default=None, choices=("us", "hk"))
-    status.add_argument("--config-path", default=None)
-    status.add_argument("--accounts", nargs="*", default=None)
-    status.add_argument("--profile-path", default=None)
-    status.add_argument("--env-file", default=None)
-    status.add_argument("--no-local-env-file", action="store_true")
-    status.add_argument("--include-service-status", action="store_true")
-    status.add_argument("--run-id", default=None)
-    status.add_argument("--run-dir", default=None)
-    status.add_argument("--report-dir", default=None)
-    status.add_argument("--state-dir", default=None)
-    status.add_argument("--shared-state-dir", default=None)
-    status.add_argument("--accounts-root", default=None)
-    status.add_argument("--runs-root", default=None)
-    status.add_argument("--max-run-age-minutes", type=int, default=None)
-    status.add_argument("--max-notification-chars", type=int, default=None)
-    status_output = status.add_mutually_exclusive_group()
-    status_output.add_argument("--json", action="store_true", help="print raw runtime_status JSON envelope")
-    status_output.add_argument(
-        "--journal-summary",
-        action="store_true",
-        help="print a bounded summary suitable for service journals",
+    from src.interfaces.cli.command_spec import build_group_subparser
+    from src.interfaces.cli.specs.observability import (
+        get_logs_spec,
+        get_runs_spec,
+        get_status_spec,
     )
 
-    runs = subparsers.add_parser("runs", help="list runtime run snapshots")
-    runs.add_argument("--scoped", action="store_true", help="use authorized config-scoped run listing")
-    runs.add_argument("--config-key", default=None, choices=("us", "hk"))
-    runs.add_argument("--config-path", default=None)
-    runs.add_argument("--account", default=None)
-    runs.add_argument("--cursor", default=None)
-    runs.add_argument("--runs-root", default=None)
-    runs.add_argument("--profile-path", default=None)
-    runs.add_argument("--limit", type=int, default=None)
-    runs.add_argument("--run-id", default=None)
-    runs.add_argument("--run-dir", default=None)
-    runs.add_argument("--scanned-only", action="store_true")
-    runs.add_argument("--json", action="store_true", help="print JSON envelope")
-
-    logs = subparsers.add_parser("logs", help="tail runtime logs and run audit files")
-    logs.add_argument("--scoped", action="store_true", help="use authorized config-scoped run diagnostics")
-    logs.add_argument("--config-key", default=None, choices=("us", "hk"))
-    logs.add_argument("--config-path", default=None)
-    logs.add_argument("--account", default=None)
-    logs.add_argument("--limit", type=int, default=None)
-    logs.add_argument("--cursor", default=None)
-    logs.add_argument("--runs-root", default=None)
-    logs.add_argument("--logs-root", default=None)
-    logs.add_argument("--profile-path", default=None)
-    logs.add_argument("--run-id", default=None)
-    logs.add_argument("--run-dir", default=None)
-    logs.add_argument("--kind", default=None, choices=("all", "audit", "tool", "tick", "service"))
-    logs.add_argument("--lines", type=int, default=None)
-    logs.add_argument("--file", dest="log_file", default=None)
-    logs.add_argument("--json", action="store_true", help="print JSON envelope")
+    build_group_subparser(subparsers, get_status_spec())
+    build_group_subparser(subparsers, get_runs_spec())
+    build_group_subparser(subparsers, get_logs_spec())
 
 
 def _healthcheck_kwargs(args: argparse.Namespace) -> dict[str, Any]:

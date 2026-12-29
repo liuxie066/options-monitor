@@ -5,6 +5,10 @@ import platform
 from pathlib import Path
 from typing import Mapping
 
+from domain.domain.secret_store_contract import (
+    DEFAULT_ENCRYPTED_STORE as DEFAULT_ENCRYPTED_STORE,
+    SUPPORTED_SECRET_BACKENDS,
+)
 from src.application.secret_store.contracts import (
     SecretBackendUnavailable,
     SecretProvider,
@@ -13,7 +17,6 @@ from src.application.secret_store.contracts import (
 from src.infrastructure.secret_store.environment import EnvSecretProvider
 from src.infrastructure.secret_store.macos_keychain import MacOSKeychain
 from src.infrastructure.secret_store.systemd_credentials import (
-    DEFAULT_ENCRYPTED_STORE,
     SystemdCredentialProvider,
     SystemdCredentialProvisioner,
 )
@@ -21,7 +24,6 @@ from src.infrastructure.secret_store.systemd_credentials import (
 
 SECRET_BACKEND_ENV = "OM_SECRET_BACKEND"
 CREDENTIALS_DIRECTORY_ENV = "CREDENTIALS_DIRECTORY"
-SUPPORTED_SECRET_BACKENDS = ("auto", "env", "keychain", "systemd")
 
 
 def _backend_name(backend: str | None, environ: Mapping[str, str]) -> str:
