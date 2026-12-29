@@ -338,11 +338,25 @@ def test_bot_cli_entry_wires_service_to_host_without_agent_internals() -> None:
     assert "build_action_model" not in cli_text
     assert "ModelActionDecider" not in cli_text
     assert "run_engine(" not in cli_text
+    spec_text = (ROOT / "src" / "interfaces" / "cli" / "specs" / "accounts_config.py").read_text(encoding="utf-8")
     assert 'run.add_argument("--scene"' not in cli_text
     assert 'run.add_argument("--model-action-json-file"' not in cli_text
     assert 'eval_cmd.add_argument("--scene", required=True)' not in cli_text
-    assert '"--model-turn-json-file"' in cli_text
+    assert '"--model-turn-json-file"' in spec_text
     assert 'default="分析 2026-06 的期权操作有没有不合理，需要优化的地方"' not in cli_text
+    assert 'default="分析 2026-06 的期权操作有没有不合理，需要优化的地方"' not in spec_text
+
+    # Also verify against the compiled CLI parser that retired flags are rejected.
+    from src.interfaces.cli import main as cli_main
+
+    for retired_argv in (
+        ["bot", "run", "--text", "hello", "--scene", "legacy"],
+        ["bot", "run", "--text", "hello", "--model-action-json-file", "x.json"],
+        ["bot", "eval", "--fixture", "f.json", "--scene", "legacy"],
+    ):
+        with pytest.raises(SystemExit) as exc:
+            cli_main.parse_args(retired_argv)
+        assert exc.value.code == 2
 
 
 def test_bot_has_no_retired_python_agent_runtime() -> None:

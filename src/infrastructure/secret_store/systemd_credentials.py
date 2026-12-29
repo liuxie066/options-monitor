@@ -9,6 +9,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+from domain.domain.secret_store_contract import DEFAULT_ENCRYPTED_STORE
 from src.application.secret_store.contracts import (
     SecretBackendUnavailable,
     SecretProvisioningError,
@@ -17,7 +18,6 @@ from src.application.secret_store.contracts import (
 from src.application.secret_store.registry import require_credential_spec
 
 
-DEFAULT_ENCRYPTED_STORE = Path("/etc/credstore.encrypted")
 SYSTEMD_CREDS_COMMAND = "/usr/bin/systemd-creds"
 MAX_SECRET_BYTES = 64 * 1024
 

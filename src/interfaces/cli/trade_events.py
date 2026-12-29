@@ -2,40 +2,48 @@ from __future__ import annotations
 
 import argparse
 from datetime import date, datetime, time, timedelta, timezone
+from importlib import import_module
 import json
 import sqlite3
 import sys
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from zoneinfo import ZoneInfo
 
-from src.application.ledger.api import (
-    apply_confirmed_order_fee_allocation,
-    ledger_store_payload,
-    open_futu_time_repair_store,
-    open_order_fee_allocation_store,
-    open_position_ledger_from_runtime_config as resolve_option_positions_repo,
-    resolve_position_data_config_path,
-    prepare_confirmed_order_fee_allocation,
-)
-from src.application.account_config import resolve_account_broker_binding_sets
-from src.application.agent_tool_config import load_runtime_config
-from src.infrastructure.futu_history_deals import OpenDHistoryDealClient
-from src.application.trades.order_fee_sync import sync_order_fees
-from src.application.trades.review import (
-    apply_repair_trade_event,
-    collect_futu_environment_evidence,
-    preview_futu_time_repair,
-    repair_futu_time_batch,
-    apply_void_trade_event,
-    list_trade_event_reviews,
-    preview_repair_trade_event,
-    preview_void_trade_event,
-    replay_trade_events,
-    show_trade_event_review,
-)
-from src.application.trade_time_format import format_trade_time_beijing
-from src.application.write_contract import attach_write_contract
+if TYPE_CHECKING:
+    from src.application.account_config import resolve_account_broker_binding_sets
+    from src.application.agent_tool_config import load_runtime_config
+    from src.application.ledger.api import (
+        apply_confirmed_order_fee_allocation,
+        ledger_store_payload,
+        open_futu_time_repair_store,
+        open_order_fee_allocation_store,
+        open_position_ledger_from_runtime_config as resolve_option_positions_repo,
+        prepare_confirmed_order_fee_allocation,
+        resolve_position_data_config_path,
+    )
+    from src.application.trade_time_format import format_trade_time_beijing
+    from src.application.trades.order_fee_sync import sync_order_fees
+    from src.application.trades.review import (
+        apply_repair_trade_event,
+        apply_void_trade_event,
+        collect_futu_environment_evidence,
+        list_trade_event_reviews,
+        preview_futu_time_repair,
+        preview_repair_trade_event,
+        preview_void_trade_event,
+        repair_futu_time_batch,
+        replay_trade_events,
+        show_trade_event_review,
+    )
+    from src.application.write_contract import attach_write_contract
+    from src.infrastructure.futu_history_deals import OpenDHistoryDealClient
+    from src.interfaces.cli.ledger_write_safety import (
+        guard_ledger_write as _guard_write,
+        resolve_cli_write_control as _resolve_write_control,
+        runtime_root_arg as _runtime_root_arg,
+    )
+
 from src.application.agent_tool_contracts import AgentToolError
 from src.interfaces.cli.cli_runtime import (
     apply_json_mode_to_namespace,
@@ -46,10 +54,52 @@ from src.interfaces.cli.cli_runtime import (
     is_json_mode,
     parse_cli_invocation,
 )
-from src.interfaces.cli.ledger_write_safety import add_write_flags as _add_write_flags
-from src.interfaces.cli.ledger_write_safety import guard_ledger_write as _guard_write
-from src.interfaces.cli.ledger_write_safety import resolve_cli_write_control as _resolve_write_control
-from src.interfaces.cli.ledger_write_safety import runtime_root_arg as _runtime_root_arg
+from src.interfaces.cli.command_spec import build_standalone_parser
+from src.interfaces.cli.specs.trade_events import get_spec as _get_trade_events_spec
+
+_LAZY_EXPORTS: dict[str, tuple[str, str]] = {
+    "apply_confirmed_order_fee_allocation": ("src.application.ledger.api", "apply_confirmed_order_fee_allocation"),
+    "ledger_store_payload": ("src.application.ledger.api", "ledger_store_payload"),
+    "open_futu_time_repair_store": ("src.application.ledger.api", "open_futu_time_repair_store"),
+    "open_order_fee_allocation_store": ("src.application.ledger.api", "open_order_fee_allocation_store"),
+    "resolve_option_positions_repo": ("src.application.ledger.api", "open_position_ledger_from_runtime_config"),
+    "resolve_position_data_config_path": ("src.application.ledger.api", "resolve_position_data_config_path"),
+    "prepare_confirmed_order_fee_allocation": ("src.application.ledger.api", "prepare_confirmed_order_fee_allocation"),
+    "resolve_account_broker_binding_sets": ("src.application.account_config", "resolve_account_broker_binding_sets"),
+    "load_runtime_config": ("src.application.agent_tool_config", "load_runtime_config"),
+    "OpenDHistoryDealClient": ("src.infrastructure.futu_history_deals", "OpenDHistoryDealClient"),
+    "sync_order_fees": ("src.application.trades.order_fee_sync", "sync_order_fees"),
+    "apply_repair_trade_event": ("src.application.trades.review", "apply_repair_trade_event"),
+    "collect_futu_environment_evidence": ("src.application.trades.review", "collect_futu_environment_evidence"),
+    "preview_futu_time_repair": ("src.application.trades.review", "preview_futu_time_repair"),
+    "repair_futu_time_batch": ("src.application.trades.review", "repair_futu_time_batch"),
+    "apply_void_trade_event": ("src.application.trades.review", "apply_void_trade_event"),
+    "list_trade_event_reviews": ("src.application.trades.review", "list_trade_event_reviews"),
+    "preview_repair_trade_event": ("src.application.trades.review", "preview_repair_trade_event"),
+    "preview_void_trade_event": ("src.application.trades.review", "preview_void_trade_event"),
+    "replay_trade_events": ("src.application.trades.review", "replay_trade_events"),
+    "show_trade_event_review": ("src.application.trades.review", "show_trade_event_review"),
+    "format_trade_time_beijing": ("src.application.trade_time_format", "format_trade_time_beijing"),
+    "attach_write_contract": ("src.application.write_contract", "attach_write_contract"),
+    "_guard_write": ("src.interfaces.cli.ledger_write_safety", "guard_ledger_write"),
+    "_resolve_write_control": ("src.interfaces.cli.ledger_write_safety", "resolve_cli_write_control"),
+    "_runtime_root_arg": ("src.interfaces.cli.ledger_write_safety", "runtime_root_arg"),
+}
+
+
+def __getattr__(name: str) -> Any:
+    target = _LAZY_EXPORTS.get(name)
+    if target is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    mod_name, attr_name = target
+    return getattr(import_module(mod_name), attr_name)
+
+
+def _ensure_exec_deps() -> None:
+    g = globals()
+    for name, (mod_name, attr_name) in _LAZY_EXPORTS.items():
+        if name not in g:
+            g[name] = getattr(import_module(mod_name), attr_name)
 
 
 def _print_json(payload: Any) -> None:
@@ -80,101 +130,10 @@ def _repair_overrides(args: argparse.Namespace) -> dict[str, Any]:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Review, repair, replay, and void trade events")
-    parser.add_argument("--data-config", default=None, help="portfolio data config path; auto-resolves when omitted")
-    parser.add_argument("--runtime-root", default=None, help="runtime root for active ledger store, e.g. /var/lib/options-monitor")
-    sub = parser.add_subparsers(dest="cmd", required=True)
-
-    p_list = sub.add_parser("list", help="list trade events with review status")
-    p_list.add_argument("--status", default="all", choices=["all", "active", "needs_review", "voided", "void_event"])
-    p_list.add_argument("--broker", default=None)
-    p_list.add_argument("--account", default=None)
-    p_list.add_argument("--limit", type=int, default=50)
-    p_list.add_argument("--format", choices=["text", "json"], default="text")
-
-    p_show = sub.add_parser("show", help="show one trade event and projection diagnostics")
-    p_show.add_argument("event_id")
-    p_show.add_argument("--format", choices=["text", "json"], default="json")
-
-    p_replay = sub.add_parser("replay", help="replay trade_events into position_lots projection")
-    p_replay.add_argument("--runtime-root", default=None, help="runtime root for active ledger store")
-    p_replay.add_argument("--format", choices=["text", "json"], default="text")
-    _add_write_flags(p_replay, high_risk=False)
-
-    p_void = sub.add_parser("void", help="append a void event for an existing trade event")
-    p_void.add_argument("--runtime-root", default=None, help="runtime root for active ledger store")
-    p_void.add_argument("event_id")
-    p_void.add_argument("--reason", default="manual_void")
-    p_void.add_argument("--format", choices=["text", "json"], default="text")
-    _add_write_flags(p_void, high_risk=True)
-
-    p_repair = sub.add_parser(
-        "repair",
-        help="repair an event; verified Futu identity/time metadata is corrected in place",
+    parser = build_standalone_parser(
+        _get_trade_events_spec(),
+        description="Review, repair, replay, and void trade events",
     )
-    p_repair.add_argument("--runtime-root", default=None, help="runtime root for active ledger store")
-    p_repair.add_argument("event_id")
-    p_repair.add_argument("--reason", default="manual_repair")
-    p_repair.add_argument(
-        "--expected-input-hash", default=None,
-        help="apply hash for replacement/environment repair; identity/time apply rejects any supplied value",
-    )
-    p_repair.add_argument("--broker", default=None)
-    p_repair.add_argument("--account", default=None)
-    p_repair.add_argument("--symbol", default=None)
-    p_repair.add_argument("--option-type", default=None, choices=["put", "call"])
-    p_repair.add_argument("--side", default=None, choices=["buy", "sell"])
-    p_repair.add_argument("--effect", default=None, choices=["open", "close"])
-    p_repair.add_argument("--contracts", type=int, default=None)
-    p_repair.add_argument("--price", type=float, default=None)
-    p_repair.add_argument("--strike", type=float, default=None)
-    p_repair.add_argument("--multiplier", type=int, default=None)
-    p_repair.add_argument("--exp", default=None, help="YYYY-MM-DD")
-    p_repair.add_argument("--currency", default=None, choices=["USD", "HKD", "CNY"])
-    p_repair.add_argument("--trade-time-ms", type=int, default=None)
-    p_repair.add_argument("--futu-account-id", default=None)
-    p_repair.add_argument("--order-id", default=None)
-    p_repair.add_argument("--trd-env", choices=["REAL"], default=None, help="verify exact OpenD history and enrich missing environment")
-    p_repair.add_argument("--config-key", choices=["us", "hk"], default=None)
-    p_repair.add_argument("--config", dest="config_path", default=None)
-    p_repair.add_argument("--record-id", default=None, help="explicit close target record_id for repaired close events")
-    p_repair.add_argument("--close-target-source-event-id", default=None)
-    p_repair.add_argument("--format", choices=["text", "json"], default="text")
-    _add_write_flags(p_repair, high_risk=True)
-
-    p_times = sub.add_parser("repair-futu-times", help="preview or apply a source-bound historical Futu time repair batch")
-    p_times.add_argument("--request", required=True)
-    p_times.add_argument("--expected-input-hash")
-    p_times.add_argument("--backup-dir")
-    p_times.add_argument("--runtime-root", default=None)
-    p_times.add_argument("--format", choices=["text", "json"], default="json")
-    _add_write_flags(p_times, high_risk=True)
-
-    p_fees = sub.add_parser(
-        "fees-sync",
-        help="preview or apply OpenD actual order-fee enrichment",
-    )
-    p_fees.add_argument("--config-key", required=True, choices=["us", "hk"])
-    p_fees.add_argument("--config", dest="config_path", default=None)
-    p_fees.add_argument("--account", required=True)
-    p_fees.add_argument("--start-date", required=True, help="YYYY-MM-DD")
-    p_fees.add_argument("--end-date", required=True, help="YYYY-MM-DD")
-    p_fees.add_argument("--format", choices=["text", "json"], default="json")
-    _add_write_flags(p_fees, high_risk=True)
-    p_fees.add_argument(
-        "--confirm-write",
-        dest="confirm",
-        action="store_true",
-        help=argparse.SUPPRESS,
-    )
-
-    p_allocate = sub.add_parser("fees-allocate", help="preview or apply operator-confirmed equal allocation of an actual two-leg order fee")
-    p_allocate.add_argument("--request", required=True)
-    p_allocate.add_argument("--expected-input-hash")
-    p_allocate.add_argument("--backup-dir")
-    p_allocate.add_argument("--format", choices=["json"], default="json")
-    _add_write_flags(p_allocate, high_risk=True)
-
     attach_global_flags_to_parser(parser)
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     json_flag = is_json_mode() or parse_cli_invocation(raw_argv).json_mode
@@ -196,6 +155,7 @@ def main(argv: list[str] | None = None) -> int:
             args.format = "json"
     else:
         args = apply_json_mode_to_namespace(parser.parse_args(argv))
+    _ensure_exec_deps()
     write_controls: dict[str, dict[str, bool]] = {}
     if args.cmd == "replay":
         write_controls[args.cmd] = _resolve_write_control(args, command_name="trade-events replay", high_risk=False)
@@ -468,6 +428,7 @@ def _run_fee_sync(
     base: Path,
     write_requested: bool,
 ) -> int:
+    _ensure_exec_deps()
     config_path, cfg = load_runtime_config(
         config_key=args.config_key,
         config_path=args.config_path,

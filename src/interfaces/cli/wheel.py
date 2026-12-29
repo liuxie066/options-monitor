@@ -1,42 +1,52 @@
 from __future__ import annotations
-from src.application.trades.attribution import confirm_wheel_linkage
 
 import argparse
-import json
 from datetime import datetime, timezone
+from importlib import import_module
+import json
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-import src.application.wheel as wheel_application
-from src.application.wheel.candidate_snapshot import load_wheel_candidate_cash_fact
+if TYPE_CHECKING:
+    import src.application.wheel as wheel_application
+    from src.application.agent_tool_config import load_runtime_config
+    from src.application.exchange_rate_loader import load_current_exchange_rate_snapshot
+    from src.application.ledger.api import (
+        open_position_ledger_from_runtime_config,
+        recover_wheel_assignment,
+        resolve_position_data_config_path,
+        resolve_position_ledger_sqlite_path,
+    )
+    from src.application.trades.attribution import confirm_wheel_linkage
+    from src.application.wheel import (
+        build_wheel_read_model,
+        end_wheel_lifecycle,
+        load_wheel_candidate_snapshot,
+        resolve_wheel_config,
+    )
+    from src.application.wheel.candidate_snapshot import (
+        current_wheel_candidate_policy_hash,
+        load_wheel_candidate_cash_fact,
+    )
+    from src.application.wheel.capacity import (
+        load_shared_cash_capacity_fact,
+        load_shared_coverage_fact,
+    )
+    from src.application.wheel.workflows import (
+        cancel_wheel_intent,
+        create_wheel_intent,
+        reject_wheel_linkage,
+    )
+    from src.interfaces.cli.ledger_write_safety import (
+        add_write_flags,
+        guard_ledger_write,
+        resolve_cli_write_control,
+    )
+
 from src.application.agent_tool_contracts import (
     AgentToolError,
     build_error_payload,
     build_response,
-)
-from src.application.agent_tool_config import load_runtime_config
-from src.application.wheel.candidate_snapshot import current_wheel_candidate_policy_hash
-from src.application.exchange_rate_loader import load_current_exchange_rate_snapshot
-from src.application.ledger.api import (
-    open_position_ledger_from_runtime_config,
-    recover_wheel_assignment,
-    resolve_position_ledger_sqlite_path,
-    resolve_position_data_config_path,
-)
-from src.application.wheel import (
-    build_wheel_read_model,
-    end_wheel_lifecycle,
-    load_wheel_candidate_snapshot,
-    resolve_wheel_config,
-)
-from src.application.wheel.capacity import (
-    load_shared_cash_capacity_fact,
-    load_shared_coverage_fact,
-)
-from src.application.wheel.workflows import (
-    cancel_wheel_intent,
-    create_wheel_intent,
-    reject_wheel_linkage,
 )
 from src.interfaces.cli.cli_runtime import (
     apply_json_mode_to_namespace,
@@ -49,179 +59,67 @@ from src.interfaces.cli.cli_runtime import (
     is_json_mode,
     json_already_emitted,
 )
-from src.interfaces.cli.ledger_write_safety import (
-    add_write_flags,
-    guard_ledger_write,
-    resolve_cli_write_control,
-)
+from src.interfaces.cli.command_spec import build_standalone_parser
+from src.interfaces.cli.specs.wheel import get_spec as _get_wheel_spec
+
+_LAZY_EXPORTS: dict[str, tuple[str, str | None]] = {
+    "confirm_wheel_linkage": ("src.application.trades.attribution", "confirm_wheel_linkage"),
+    "wheel_application": ("src.application.wheel", None),
+    "load_wheel_candidate_cash_fact": ("src.application.wheel.candidate_snapshot", "load_wheel_candidate_cash_fact"),
+    "load_runtime_config": ("src.application.agent_tool_config", "load_runtime_config"),
+    "current_wheel_candidate_policy_hash": ("src.application.wheel.candidate_snapshot", "current_wheel_candidate_policy_hash"),
+    "load_current_exchange_rate_snapshot": ("src.application.exchange_rate_loader", "load_current_exchange_rate_snapshot"),
+    "open_position_ledger_from_runtime_config": ("src.application.ledger.api", "open_position_ledger_from_runtime_config"),
+    "recover_wheel_assignment": ("src.application.ledger.api", "recover_wheel_assignment"),
+    "resolve_position_ledger_sqlite_path": ("src.application.ledger.api", "resolve_position_ledger_sqlite_path"),
+    "resolve_position_data_config_path": ("src.application.ledger.api", "resolve_position_data_config_path"),
+    "build_wheel_read_model": ("src.application.wheel", "build_wheel_read_model"),
+    "end_wheel_lifecycle": ("src.application.wheel", "end_wheel_lifecycle"),
+    "load_wheel_candidate_snapshot": ("src.application.wheel", "load_wheel_candidate_snapshot"),
+    "resolve_wheel_config": ("src.application.wheel", "resolve_wheel_config"),
+    "load_shared_cash_capacity_fact": ("src.application.wheel.capacity", "load_shared_cash_capacity_fact"),
+    "load_shared_coverage_fact": ("src.application.wheel.capacity", "load_shared_coverage_fact"),
+    "cancel_wheel_intent": ("src.application.wheel.workflows", "cancel_wheel_intent"),
+    "create_wheel_intent": ("src.application.wheel.workflows", "create_wheel_intent"),
+    "reject_wheel_linkage": ("src.application.wheel.workflows", "reject_wheel_linkage"),
+    "add_write_flags": ("src.interfaces.cli.ledger_write_safety", "add_write_flags"),
+    "guard_ledger_write": ("src.interfaces.cli.ledger_write_safety", "guard_ledger_write"),
+    "resolve_cli_write_control": ("src.interfaces.cli.ledger_write_safety", "resolve_cli_write_control"),
+}
+
+
+def __getattr__(name: str) -> Any:
+    target = _LAZY_EXPORTS.get(name)
+    if target is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    mod_name, attr_name = target
+    mod = import_module(mod_name)
+    return mod if attr_name is None else getattr(mod, attr_name)
+
+
+def _ensure_exec_deps() -> None:
+    g = globals()
+    for name, (mod_name, attr_name) in _LAZY_EXPORTS.items():
+        if name not in g:
+            mod = import_module(mod_name)
+            g[name] = mod if attr_name is None else getattr(mod, attr_name)
 
 
 def _now_ms() -> int:
     return int(datetime.now(timezone.utc).timestamp() * 1000)
 
 
-def _add_common(parser: argparse.ArgumentParser) -> None:
-    config = parser.add_mutually_exclusive_group(required=True)
-    config.add_argument("--config-key", choices=("us", "hk"))
-    config.add_argument("--config", dest="config_path")
-    parser.add_argument("--data-config")
-    parser.add_argument("--runtime-root")
-    parser.add_argument("--as-of-ms", type=int)
-    parser.add_argument("--format", choices=("text", "json"), default="text")
-    add_write_flags(parser, high_risk=True)
-
-
-def _add_identity(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument("--account", required=True)
-    parser.add_argument("--stock-lot-id", required=True)
-    parser.add_argument("--expected-batch-generation-hash", required=True)
-    parser.add_argument("--request-id", required=True)
-    parser.add_argument("--actor", required=True)
-
-
-def _add_branch_identity(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument("--account", required=True)
-    identity = parser.add_mutually_exclusive_group(required=True)
-    identity.add_argument("--wheel-branch-id")
-    identity.add_argument("--stock-lot-id")
-    parser.add_argument("--expected-batch-generation-hash", required=True)
-    parser.add_argument("--request-id", required=True)
-    parser.add_argument("--actor", required=True)
-
-
-def _add_neutral_identity(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument("--account", required=True)
-    identity = parser.add_mutually_exclusive_group(required=True)
-    identity.add_argument("--wheel-branch-id")
-    identity.add_argument("--stock-lot-id")
-    parser.add_argument("--direction", choices=("call", "put"), default="call")
-    parser.add_argument(
-        "--expected-batch-generation-hash",
-        "--expected-batch-generation-hash",
-        dest="expected_batch_generation_hash",
-        required=True,
-    )
-    parser.add_argument("--request-id", required=True)
-    parser.add_argument("--actor", required=True)
-
-
-def _add_activation_runtime(parser: argparse.ArgumentParser, *, write: bool) -> None:
-    parser.add_argument("--market", choices=("us", "hk"), required=True)
-    parser.add_argument("--config", dest="config_path")
-    parser.add_argument("--data-config")
-    parser.add_argument("--runtime-root")
-    parser.add_argument("--format", choices=("text", "json"), default="text")
-    if write:
-        parser.add_argument("--expected-source-sha256")
-        add_write_flags(parser, high_risk=True)
-
-
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Manage Wheel lifecycle facts")
-    commands = parser.add_subparsers(dest="wheel_command", required=True)
-
-    recover = commands.add_parser("recover", help="recover one missing assignment Wheel branch")
-    recover.add_argument("--account", required=True)
-    recover.add_argument("--market", required=True, choices=("us", "hk"))
-    recover.add_argument("--assignment-event-id", required=True)
-    recover.add_argument("--allow-completed-combo-yield", action="store_true")
-    recover.add_argument("--expected-preview-hash")
-    _add_common(recover)
-
-    end = commands.add_parser("end", help="manually end one Wheel lifecycle")
-    _add_identity(end)
-    _add_common(end)
-
-    branch = commands.add_parser("branch", help="start or end one Wheel branch")
-    branch_commands = branch.add_subparsers(dest="branch_action", required=True)
-    for action in ("start", "end"):
-        command = branch_commands.add_parser(action)
-        _add_branch_identity(command)
-        _add_common(command)
-
-    activation = commands.add_parser(
-        "activation", help="inspect or change the local Wheel activation window"
+    parser = build_standalone_parser(
+        _get_wheel_spec(),
+        description="Manage Wheel lifecycle facts",
     )
-    activation_commands = activation.add_subparsers(
-        dest="activation_action", required=True
-    )
-    status = activation_commands.add_parser("status")
-    status.add_argument("--account", required=True)
-    _add_activation_runtime(status, write=False)
-    for action in ("enable", "disable"):
-        command = activation_commands.add_parser(action)
-        command.add_argument("--account", required=True)
-        command.add_argument("--expected-current-generation", type=int, required=True)
-        command.add_argument("--request-id", required=True)
-        command.add_argument("--actor", required=True)
-        _add_activation_runtime(command, write=True)
-
-    rebind = activation_commands.add_parser("rebind-policy", help="accept the configured policy without reopening the window")
-    rebind.add_argument("--account", required=True)
-    rebind.add_argument("--request-id", required=True)
-    rebind.add_argument("--actor", required=True)
-    rebind.add_argument("--expected-preview-hash")
-    _add_activation_runtime(rebind, write=False)
-    add_write_flags(rebind, high_risk=True)
-
-    accept = activation_commands.add_parser(
-        "accept-policy",
-        help=(
-            "accept the configured policy for every drifting account in one market; "
-            "rebuilds the runtime snapshot when a rebind needs it, then delegates to "
-            "rebind-policy. write_applied means a snapshot rebuild or a binding insert "
-            "happened, never that every account was accepted"
-        ),
-    )
-    accept.add_argument("--account", help="limit acceptance to one already-activated account")
-    accept.add_argument("--actor", required=True)
-    accept.add_argument(
-        "--expected-plan-hash",
-        "--expected-preview-hash",
-        dest="expected_plan_hash",
-        help="optional plan hash from a dry run; when given it must match",
-    )
-    _add_activation_runtime(accept, write=False)
-    add_write_flags(accept, high_risk=True)
-
-    intent = commands.add_parser("intent", help="manage Wheel option intents")
-    intent_commands = intent.add_subparsers(dest="intent_action", required=True)
-    create = intent_commands.add_parser("create")
-    _add_neutral_identity(create)
-    create.add_argument("--run-id", required=True)
-    create.add_argument("--final-candidate-id", required=True)
-    create.add_argument("--expected-snapshot-hash", required=True)
-    create.add_argument("--expires-at-ms", type=int, required=True)
-    create.add_argument("--broker-order-id")
-    _add_common(create)
-    cancel = intent_commands.add_parser("cancel")
-    _add_neutral_identity(cancel)
-    cancel.add_argument("--intent-id", required=True)
-    cancel.add_argument("--broker-order-inactive-confirmed", action="store_true")
-    cancel.add_argument("--reason", required=True)
-    _add_common(cancel)
-
-    linkage = commands.add_parser("linkage", help="resolve Wheel option attribution")
-    linkage_commands = linkage.add_subparsers(dest="linkage_action", required=True)
-    for action in ("confirm", "reject"):
-        command = linkage_commands.add_parser(action)
-        _add_neutral_identity(command)
-        command.add_argument(
-            "--option-record-id",
-            "--call-record-id",
-            dest="option_record_id",
-            required=True,
-        )
-        command.add_argument("--linkage-candidate-id", required=True)
-        command.add_argument("--expected-input-hash", required=True, help=("trade_attribution_read prepare_confirmation=true input_hash (full attribution snapshot)" if action == "confirm" else "linkage candidate input_snapshot_hash"))
-        if action == "reject":
-            command.add_argument("--reason", required=True)
-        _add_common(command)
     attach_global_flags_to_parser(parser)
     return apply_json_mode_to_namespace(parser.parse_args(argv))
 
 
 def _open_runtime(args: argparse.Namespace, *, apply_changes: bool) -> tuple[Path, dict[str, Any], Any]:
+    _ensure_exec_deps()
     base = Path(__file__).resolve().parents[3]
     config_path_value = getattr(args, "config_path", None)
     config_key = getattr(args, "config_key", None)
@@ -255,6 +153,7 @@ def _open_runtime(args: argparse.Namespace, *, apply_changes: bool) -> tuple[Pat
 
 
 def _write_requested(args: argparse.Namespace) -> bool:
+    _ensure_exec_deps()
     if (getattr(args, "confirm", False) or getattr(args, "yes", False)) and not getattr(
         args, "apply", False
     ):
@@ -307,6 +206,7 @@ def _coverage(
     as_of_ms: int,
     source_identity: str,
 ) -> dict[str, Any]:
+    _ensure_exec_deps()
     portfolio = cfg.get("portfolio")
     portfolio = portfolio if isinstance(portfolio, dict) else {}
     return load_shared_coverage_fact(
@@ -330,6 +230,7 @@ def _cash_capacity(
     branch: dict[str, Any],
     as_of_ms: int,
 ) -> dict[str, Any]:
+    _ensure_exec_deps()
     portfolio = cfg.get("portfolio")
     portfolio = portfolio if isinstance(portfolio, dict) else {}
     return load_shared_cash_capacity_fact(
@@ -403,6 +304,7 @@ def _wheel_json_write_contract(command: str, result: dict[str, Any]) -> dict[str
 
 
 def execute(args: argparse.Namespace) -> dict[str, Any]:
+    _ensure_exec_deps()
     if args.wheel_command == "recover":
         apply_changes = _write_requested(args)
         base = Path(__file__).resolve().parents[3]

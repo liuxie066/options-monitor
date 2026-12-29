@@ -10,30 +10,10 @@ from src.interfaces.cli.cli_runtime import emit_json, ensure_write_contract_fiel
 
 
 def add_decision_history_commands(subparsers):
-    parser = subparsers.add_parser("decision-history", help="decision history query and migration")
-    commands = parser.add_subparsers(dest="history_command", required=True)
-    read = commands.add_parser("read", help="read immutable decision history with scope verification")
-    read.add_argument("--account", required=True)
-    read.add_argument("--market", required=True, choices=("US", "HK", "us", "hk"))
-    read.add_argument("--start-date", required=True)
-    read.add_argument("--end-date", required=True)
-    read.add_argument("--symbol", default=None)
-    read.add_argument("--futu-account-id", default=None)
-    read.add_argument("--broker-id", default=None)
-    read.add_argument("--broker-account-id", default=None)
-    read.add_argument("--trade-env", default=None)
-    read.add_argument("--cursor", default=None)
-    read.add_argument("--limit", type=int, default=10)
-    read.add_argument("--reference-json", default=None)
-    read.add_argument("--config-key", choices=("us", "hk"), default=None)
-    read.add_argument("--config-path", "--config", dest="config_path", default=None)
-    read.add_argument("--format", choices=("text", "json"), default="json")
+    from src.interfaces.cli.command_spec import build_group_subparser
+    from src.interfaces.cli.specs.operator import get_decision_history_spec
 
-    imp = commands.add_parser("import", help="preview verified legacy JSON import; writes only with --apply and --preview-hash")
-    imp.add_argument("--account", required=True)
-    imp.add_argument("--market", required=True, choices=("US", "HK", "us", "hk"))
-    imp.add_argument("--apply", action="store_true")
-    imp.add_argument("--preview-hash")
+    build_group_subparser(subparsers, get_decision_history_spec())
 
 
 def handle_decision_history_command(args, *, repo_base_fn):

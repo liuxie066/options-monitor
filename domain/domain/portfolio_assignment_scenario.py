@@ -20,9 +20,10 @@ from domain.domain.option_position_identity import normalize_currency as _normal
 from domain.domain.symbol_identity import SymbolIdentity, resolve_symbol_identity
 
 
+from domain.domain.portfolio_query_enums import ASSIGNMENT_SCENARIOS
+
 SCHEMA_VERSION = "portfolio.assignment_scenario.v1"
 PORTFOLIO_EVIDENCE_VERSION = "portfolio.valuation_evidence.v1"
-ASSIGNMENT_SCENARIOS = ("short_put", "short_call", "all_short")
 _SCENARIO_SCOPE = {
     "short_put": "all_open_short_put_assigned",
     "short_call": "all_open_short_call_assigned",

@@ -7,14 +7,15 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 import io
 import json
-import logging
 from pathlib import Path
 import sys
 from typing import Any, Iterator, TextIO
 
+from domain.domain.version_format import VERSION_RE
 from src.application.agent_tool_contracts import AgentToolError, build_error_payload, build_response
-from src.application.release_target import VERSION_RE
 from src.application.runtime_paths import repo_base
+
+_LOCAL_VERSION_RE = VERSION_RE
 
 
 @dataclass(frozen=True)
@@ -388,6 +389,8 @@ def json_output_scope(*, enabled: bool) -> Iterator[None]:
     if not enabled:
         yield
         return
+    import logging
+
     saved_stdout = sys.stdout
     token = _real_stdout.set(saved_stdout)
     emitted_token = _json_emitted_count.set(0)
@@ -426,7 +429,7 @@ def handle_local_version(*, as_json: bool, repo_root: Path | None = None) -> int
     version_path = base / "VERSION"
     try:
         value = version_path.read_text(encoding="utf-8").strip()
-        if not VERSION_RE.match(value):
+        if not _LOCAL_VERSION_RE.match(value):
             raise ValueError(f"invalid VERSION format: {value!r}")
     except (OSError, ValueError) as exc:
         err = AgentToolError(

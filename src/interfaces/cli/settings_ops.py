@@ -14,19 +14,10 @@ from src.application.settings import (
 
 
 def add_settings_commands(subparsers: Any) -> None:
-    settings = subparsers.add_parser("settings", help="inspect effective environment-backed settings")
-    settings_sub = settings.add_subparsers(dest="settings_command", required=True)
-    settings_inspect = settings_sub.add_parser("inspect", help="show redacted effective settings and sources")
-    settings_inspect.add_argument("--env-file", default=None)
-    settings_inspect.add_argument("--no-local-env-file", action="store_true")
-    settings_doctor = settings_sub.add_parser("doctor", help="diagnose env-file, Feishu Bot, and write-gate settings")
-    settings_doctor.add_argument("--env-file", default=None)
-    settings_doctor.add_argument("--no-local-env-file", action="store_true")
-    settings_doctor.add_argument("--format", choices=("json", "text"), default="json")
-    settings_explain = settings_sub.add_parser("explain", help="explain one effective setting source")
-    settings_explain.add_argument("--key", required=True)
-    settings_explain.add_argument("--env-file", default=None)
-    settings_explain.add_argument("--no-local-env-file", action="store_true")
+    from src.interfaces.cli.command_spec import build_group_subparser
+    from src.interfaces.cli.specs.ops_hidden import get_settings_spec
+
+    build_group_subparser(subparsers, get_settings_spec())
 
 
 def handle_settings_command(

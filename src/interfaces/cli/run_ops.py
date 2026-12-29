@@ -34,51 +34,10 @@ def _print(payload: dict[str, Any]) -> int:
 
 
 def add_run_commands(subparsers: Any) -> None:
-    run = subparsers.add_parser("run", help="run long-lived workflows")
-    run_sub = run.add_subparsers(dest="run_command", required=True)
-    tick = run_sub.add_parser("tick", help="multi-account scan orchestration; direct/manual runs do not auto-send ordinary Tick notifications")
-    tick.add_argument("--config", required=True)
-    tick.add_argument("--accounts", nargs="+", default=None)
-    tick.add_argument("--symbols", nargs="+", default=None)
-    tick.add_argument("--default-account", default=None)
-    tick.add_argument("--market-config", default="auto", choices=["auto", "hk", "us", "all"])
-    tick.add_argument("--no-send", action="store_true")
-    tick.add_argument(
-        "--experience",
-        action="store_true",
-        help="run a non-executable simulated-account experience scan; requires --no-send",
-    )
-    tick.add_argument("--smoke", action="store_true")
-    tick.add_argument("--force", action="store_true", help="force scanning outside normal run points; does not auto-send ordinary Tick notifications")
-    tick.add_argument("--debug", action="store_true")
-    tick.add_argument("--opend-phone-verify-continue", action="store_true")
-    tick.add_argument("--allow-stale-config", action="store_true")
-    tick_cron = run_sub.add_parser("tick-cron", help="cron-safe tick wrapper with lock, timeout, and trigger diagnostics")
-    tick_cron.add_argument("--market", required=True, choices=("us", "hk"))
-    tick_cron.add_argument("--accounts", nargs="+", default=None)
-    tick_cron.add_argument("--symbols", nargs="+", default=None)
-    tick_cron.add_argument("--timeout", dest="timeout_seconds", type=int, default=600)
-    tick_cron.add_argument("--config", default=None)
-    tick_cron.add_argument("--lock-path", default=None)
-    tick_cron.add_argument("--trigger-job-id", default=None)
-    tick_cron.add_argument("--trigger-job-name", default=None)
-    tick_cron.add_argument("--trigger-schedule", default=None)
-    tick_cron.add_argument("--dry-run-command", action="store_true")
-    tick_cron.add_argument("--no-send", action="store_true")
-    tick_cron.add_argument("--force", action="store_true")
-    tick_cron.add_argument("--debug", action="store_true")
-    tick_cron.add_argument("--allow-stale-config", action="store_true")
-    failure_alert = run_sub.add_parser("service-failure-alert", help="report a failed managed service")
-    failure_alert.add_argument("--unit", required=True)
-    failure_alert.add_argument("--market", required=True, choices=("us", "hk"))
-    failure_alert.add_argument("--config", required=True)
-    failure_alert.add_argument("--runtime-root", required=True)
-    heartbeat_check = run_sub.add_parser("trade-intake-heartbeat-check", help="alert on a stale trade intake heartbeat")
-    heartbeat_check.add_argument("--unit", required=True)
-    heartbeat_check.add_argument("--market", required=True, choices=("us", "hk"))
-    heartbeat_check.add_argument("--config", required=True)
-    heartbeat_check.add_argument("--runtime-root", required=True)
-    add_trade_intake_command(run_sub)
+    from src.interfaces.cli.command_spec import build_group_subparser
+    from src.interfaces.cli.specs.run import get_spec
+
+    build_group_subparser(subparsers, get_spec())
 
 
 def _tick_argv(args: argparse.Namespace) -> list[str]:

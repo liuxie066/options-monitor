@@ -11,83 +11,18 @@ from src.interfaces.cli.cli_runtime import explicit_runtime_root, is_json_mode
 
 
 def add_operator_commands(subparsers: Any) -> None:
-    scan = subparsers.add_parser("scan", help="run opportunity scan")
-    scan.add_argument("--config-key", default=None, choices=("us", "hk"))
-    scan.add_argument("--config-path", default=None)
-    scan.add_argument("--data-config", default=None)
-    scan.add_argument("--symbols", default=None, help="comma-separated symbols")
-    scan.add_argument("--top-n", type=int, default=None)
-    scan.add_argument("--no-context", action="store_true")
-
-    close_advice = subparsers.add_parser(
-        "close-advice",
-        help="read persisted Close Advice or configure the scheduled Close Advice feature",
+    from src.interfaces.cli.command_spec import build_group_subparser
+    from src.interfaces.cli.specs.operator import (
+        get_close_advice_spec,
+        get_notify_spec,
+        get_position_advice_spec,
+        get_scan_spec,
     )
-    from src.interfaces.cli.feature_ops import add_feature_configure_parser
 
-    close_advice_sub = close_advice.add_subparsers(
-        dest="close_advice_command",
-        required=True,
-    )
-    add_feature_configure_parser(close_advice_sub, "close-advice")
-    close_read = close_advice_sub.add_parser("read", help="read persisted close-advice recommendations")
-    close_read.add_argument("--config-key", choices=("us", "hk"), default=None)
-    close_read.add_argument("--config-path", "--config", dest="config_path", default=None)
-    close_read.add_argument("--market-scope", choices=("us", "hk", "all"), default=None)
-    close_read.add_argument("--account", default=None)
-    close_read.add_argument("--symbol", default=None)
-    close_read.add_argument("--option-type", choices=("put", "call"), default=None)
-    close_read.add_argument("--side", choices=("buy", "sell", "short", "long"), default=None)
-    close_read.add_argument("--strike", type=float, default=None)
-    close_read.add_argument("--expiration", default=None)
-    close_read.add_argument("--limit", type=int, default=None)
-    close_read.add_argument("--run-id", default=None)
-    close_read.add_argument("--runs-root", default=None)
-    close_read.add_argument("--report-path", default=None)
-    close_read.add_argument("--csv-path", default=None)
-    close_read.add_argument("--output-dir", default=None)
-    close_read.add_argument("--format", choices=("text", "json"), default="json")
-
-    advice = subparsers.add_parser("position-advice", help="持仓评估与建议")
-    advice_sub = advice.add_subparsers(dest="position_advice_command", required=True)
-    pos_read = advice_sub.add_parser("read", help="读取已落盘的持仓平仓/移仓建议（只读）")
-    pos_read.add_argument("--account", default=None)
-    pos_read.add_argument("--market", choices=("US", "HK", "us", "hk"), default=None)
-    pos_read.add_argument("--action", choices=("close", "roll_up", "roll_down"), default=None)
-    pos_read.add_argument("--format", choices=("text", "json"), default="json")
-    assess = advice_sub.add_parser("evaluate", help="评估账本选择或临时持仓，不写账本、不通知")
-    assess.add_argument("--config-key", choices=("us", "hk"))
-    assess.add_argument("--config-path")
-    assess.add_argument("--request-file", required=True, help="JSON: account plus symbols/lot_ids/contracts, or positions")
-    assess.add_argument("--format", choices=("text", "json"), default="text", help="人工展示（默认）或原业务 JSON；其他命令保留各自默认格式")
-    roll = advice_sub.add_parser("roll-down", help="查询已有 short put 向下移仓候选，不下单、不写账本、不通知")
-    roll.add_argument("--config-key", choices=("us", "hk"))
-    roll.add_argument("--config-path", default=None)
-    roll.add_argument("--request-file", required=True, help="JSON: 必填 account、lot_id、max_new_expiration（无默认）；可选 min_new_strike > 0、limit 1..50（默认 10）")
-    roll.add_argument("--format", choices=("text", "json"), default="text", help="人工展示（默认）或原业务 JSON")
-    roll_up = advice_sub.add_parser("roll-up", help="查询 Covered Call 上滚候选与净支出，不下单、不写账本、不通知")
-    roll_up.add_argument("--config-key", choices=("us", "hk"))
-    roll_up.add_argument("--config-path", default=None)
-    roll_up.add_argument("--request-file", required=True, help="JSON: 必填 account、lot_id、max_new_expiration；可选 max_new_strike > 旧 strike、limit 1..50")
-    roll_up.add_argument("--format", choices=("text", "json"), default="text", help="人工展示（默认）或原业务 JSON")
-
-    notify = subparsers.add_parser("notify", help="notification helpers")
-    notify_sub = notify.add_subparsers(dest="notify_command", required=True)
-    preview = notify_sub.add_parser("preview", help="preview a persisted Daily Decision Brief")
-    preview.add_argument("--account", default=None)
-    preview.add_argument("--market", default=None, choices=("US", "HK", "us", "hk"))
-    preview.add_argument("--date", default=None)
-    preview.add_argument("--revision", default=None, type=int)
-    perception = notify_sub.add_parser("perception", help="read notification perception events from audit artifacts")
-    perception.add_argument("--run-id", default=None)
-    perception.add_argument("--conversation-id", default=None)
-    perception.add_argument("--event-kind", default=None)
-    perception.add_argument("--start-utc", default=None)
-    perception.add_argument("--end-utc", default=None)
-    perception.add_argument("--limit", type=int, default=10)
-    perception.add_argument("--cursor", default=None)
-    perception.add_argument("--runtime-root", default=None)
-    perception.add_argument("--format", choices=("text", "json"), default="json")
+    build_group_subparser(subparsers, get_scan_spec())
+    build_group_subparser(subparsers, get_close_advice_spec())
+    build_group_subparser(subparsers, get_position_advice_spec())
+    build_group_subparser(subparsers, get_notify_spec())
 
 
 def _scan_execution_stages(result: dict[str, Any], *, config_key: str | None) -> dict[str, Any]:

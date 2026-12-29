@@ -24,49 +24,10 @@ from src.interfaces.cli.cli_runtime import emit_json, explicit_runtime_root, is_
 
 
 def add_candidate_commands(subparsers: Any) -> None:
-    parser = subparsers.add_parser("candidates", help="query option candidates and explain ranking or filtering")
-    sub = parser.add_subparsers(dest="candidates_command", required=True)
+    from src.interfaces.cli.command_spec import build_group_subparser
+    from src.interfaces.cli.specs.strategy_query import get_candidates_spec
 
-    query = sub.add_parser("query", help="query live or closed-market reference option candidates")
-    query.add_argument("--symbol", default=None)
-    query.add_argument("--strategy", choices=("short_put", "short_call"), default=None)
-    query.add_argument("--strike", type=float, default=None)
-    query.add_argument("--max-abs-delta", type=float, default=None)
-    query.add_argument("--dte", default=None, help="inclusive DTE range MIN,MAX")
-    query.add_argument("--queries-json", default=None, help="JSON list of 1..5 query objects")
-    query.add_argument("--request-file", default=None, help="JSON file with queries list or {queries: [...]}")
-    query.add_argument("--config-key", choices=("us", "hk"), default=None)
-    query.add_argument("--config-path", "--config", dest="config_path", default=None)
-    query.add_argument("--format", choices=("text", "json"), default="json")
-
-    rank = sub.add_parser("rank-explain", help="explain candidate ranking from a sealed opening snapshot")
-    rank.add_argument("--account", required=True)
-    rank.add_argument("--mode", choices=("put", "call", "all"), default="all")
-    rank.add_argument("--config-key", choices=("us", "hk"), default=None)
-    rank.add_argument("--config-path", "--config", dest="config_path", default=None)
-    rank.add_argument("--top-n", type=int, default=None)
-    rank.add_argument("--limit", type=int, default=None)
-    rank.add_argument("--cursor", default=None)
-    rank.add_argument("--symbol", default=None)
-    rank.add_argument("--run-id", default=None)
-    rank.add_argument("--runtime-root", default=None)
-    rank.add_argument("--format", choices=("text", "json"), default="json")
-
-    filt = sub.add_parser("filter-explain", help="explain why contracts were filtered out")
-    filt.add_argument("--symbol", required=True)
-    filt.add_argument("--account", required=True)
-    filt.add_argument("--config-key", choices=("us", "hk"), default=None)
-    filt.add_argument("--config-path", "--config", dest="config_path", default=None)
-    filt.add_argument("--runtime-root", default=None)
-    filt.add_argument("--conversation-id", default=None)
-    filt.add_argument("--limit", type=int, default=None)
-    filt.add_argument("--cursor", default=None)
-    filt.add_argument("--rule", default=None)
-    filt.add_argument("--function", default=None)
-    filt.add_argument("--run-id", default=None)
-    filt.add_argument("--run-selector", choices=("latest", "latest_notification"), default=None)
-    filt.add_argument("--notification-date", default=None)
-    filt.add_argument("--format", choices=("text", "json"), default="json")
+    build_group_subparser(subparsers, get_candidates_spec())
 
 
 def _parse_dte(raw: str | None) -> list[int] | None:

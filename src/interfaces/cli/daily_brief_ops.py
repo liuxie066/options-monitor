@@ -13,35 +13,10 @@ from src.interfaces.cli.cli_runtime import emit_json, is_json_mode
 
 
 def add_daily_brief_commands(subparsers: argparse._SubParsersAction) -> None:
-    parser = subparsers.add_parser(
-        "daily-brief",
-        help="read the canonical local Daily Decision Brief without refreshing or sending",
-    )
-    daily_sub = parser.add_subparsers(dest="daily_brief_command", required=True)
+    from src.interfaces.cli.command_spec import build_group_subparser
+    from src.interfaces.cli.specs.operator import get_daily_brief_spec
 
-    latest = daily_sub.add_parser("latest", help="read the latest available brief")
-    _add_latest_arguments(latest)
-
-    day = daily_sub.add_parser("day", help="read a trading-day brief")
-    _add_day_arguments(day)
-    day.add_argument("--date", dest="market_trading_date", required=True, help="market trading date YYYY-MM-DD")
-    day.add_argument("--revision", type=int, help="exact non-negative revision")
-
-
-def _add_latest_arguments(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument("--account", help="optional account label; omitted reads all enabled accounts")
-    parser.add_argument("--market", choices=("US", "HK", "us", "hk"), help="optional market; omitted reads all")
-    parser.add_argument("--section", default=None, help="optional bounded report section")
-    parser.add_argument("--cursor", default=None, help="optional pagination cursor")
-    parser.add_argument("--json", action="store_true", help="print structured JSON instead of Markdown")
-
-
-def _add_day_arguments(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument("--account", required=True, help="account label such as lx")
-    parser.add_argument("--market", choices=("US", "HK", "us", "hk"), required=True, help="explicit market for historical queries")
-    parser.add_argument("--section", default=None, help="optional bounded report section")
-    parser.add_argument("--cursor", default=None, help="optional pagination cursor")
-    parser.add_argument("--json", action="store_true", help="print structured JSON instead of Markdown")
+    build_group_subparser(subparsers, get_daily_brief_spec())
 
 
 def handle_daily_brief_command(

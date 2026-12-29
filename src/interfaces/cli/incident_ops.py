@@ -23,32 +23,10 @@ from src.interfaces.cli.cli_runtime import (
 
 
 def add_incident_commands(subparsers: Any) -> None:
-    parser = subparsers.add_parser(
-        "incidents",
-        help="read deduplicated, redacted runtime fault incidents with incremental cursor pagination",
-    )
-    sub = parser.add_subparsers(dest="incidents_command", required=True)
-    list_cmd = sub.add_parser("list", help="list active runtime fault incidents in strictly read-only mode")
-    list_cmd.add_argument("--since", default=None, help="Opaque v1 incremental cursor from previous next_cursor.")
-    list_cmd.add_argument(
-        "--limit",
-        type=int,
-        default=DEFAULT_INCIDENTS_LIMIT,
-        help=f"Maximum incidents per page (1..{MAX_INCIDENTS_LIMIT}).",
-    )
-    list_cmd.add_argument("--instance", default=None, help="Optional explicit safe instance label override.")
-    list_cmd.add_argument("--config-key", choices=("us", "hk"), default=None, help="Optional market filter (us or hk).")
-    list_cmd.add_argument("--config-path", "--config", dest="config_path", default=None, help="Optional runtime config path.")
-    list_cmd.add_argument("--db", default=None, help="Optional explicit option_positions.sqlite3 path.")
-    list_cmd.add_argument("--profile-path", default=None, help="Optional service profile JSON path.")
-    list_cmd.add_argument("--runtime-root", default=None, help="Explicit runtime root directory.")
-    list_cmd.add_argument(
-        "--include-resolved",
-        action="store_true",
-        default=False,
-        help="Include resolved/recovered incidents alongside active faults.",
-    )
-    list_cmd.add_argument("--format", choices=("text", "json"), default="json")
+    from src.interfaces.cli.command_spec import build_group_subparser
+    from src.interfaces.cli.specs.incidents import get_spec
+
+    build_group_subparser(subparsers, get_spec())
 
 
 def handle_incident_command(

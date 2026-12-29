@@ -21,6 +21,7 @@ _CLI_SYMBOL_MODULES = {
     "src.interfaces.cli.bot_control_ops": ('check_bot_llm', 'handle_bot_control_command', 'handle_bot_turn',),
     "src.interfaces.cli.candidate_ops": ('add_candidate_commands', 'handle_candidate_command',),
     "src.interfaces.cli.channel_ops": ('add_channel_commands', 'handle_channel_command',),
+    "src.interfaces.cli.command_environment": ('command_environment',),
     "src.interfaces.cli.feature_ops": ('add_holdings_commands', 'run_feature_configure',),
     "src.interfaces.cli.home": (
         "command_guide",
@@ -113,10 +114,77 @@ _CLI_SYMBOL_MODULES = {
         "inspect_effective_settings",
     ),
     "src.interfaces.cli.setup_ops": ('add_setup_commands', 'handle_setup_command', 'run_setup_check', 'run_setup_init',),
+    "src.interfaces.cli.version_ops": ("handle_version_command", "handle_version_update_command"),
     "src.interfaces.cli.withdrawal_ops": ('add_withdrawal_commands', 'handle_withdrawal_command',),
 }
 _CLI_SYMBOL_OWNERS = {name: module for module, names in _CLI_SYMBOL_MODULES.items() for name in names}
 _CLI_SYMBOL_ALIASES = {'run_scan_pipeline': 'main'}
+
+# Lightweight hidden-command spec loaders so `parse_args()` never imports business executors.
+_HIDDEN_SPEC_LOADERS: dict[str, str] = {
+    "support": "src.interfaces.cli.specs.observability:get_support_spec",
+    "inbound": "src.interfaces.cli.specs.ops_hidden:get_inbound_spec",
+    "research": "src.interfaces.cli.specs.ops_hidden:get_research_spec",
+    "settings": "src.interfaces.cli.specs.ops_hidden:get_settings_spec",
+    "secrets": "src.interfaces.cli.specs.ops_hidden:get_secrets_spec",
+    "service": "src.interfaces.cli.specs.ops_hidden:get_service_spec",
+    "update": "src.interfaces.cli.specs.ops_hidden:get_update_spec",
+    "multiplier-cache": "src.interfaces.cli.specs.ops_hidden:get_multiplier_cache_spec",
+    "setup": "src.interfaces.cli.specs.ops_hidden:get_setup_spec",
+    "plugins": "src.interfaces.cli.specs.ops_hidden:get_plugins_spec",
+    "group-query-bot": "src.interfaces.cli.specs.ops_hidden:get_group_query_bot_spec",
+    "report": "src.interfaces.cli.specs.ops_hidden:get_report_spec",
+    "analysis": "src.interfaces.cli.specs.ops_hidden:get_analysis_spec",
+}
+
+_DIRECT_DELEGATE_COMMANDS: tuple[tuple[str, str], ...] = (
+    ("symbols", "manage monitored symbols in config.yaml"),
+    ("option-positions", "option position operations"),
+    ("wheel", "Wheel lifecycle operations"),
+    ("trade-events", "review, repair, replay, and void trade events"),
+)
+
+_PARSE_ORDER_COMMANDS: tuple[str, ...] = (
+    "healthcheck",
+    "doctor",
+    "support",
+    "bot",
+    "inbound",
+    "status",
+    "runs",
+    "logs",
+    "incidents",
+    "research",
+    "scan",
+    "close-advice",
+    "position-advice",
+    "notify",
+    "channel",
+    "holdings",
+    "accounts",
+    "config",
+    "settings",
+    "secrets",
+    "version",
+    "scheduler",
+    "sell-put-cash",
+    "candidates",
+    "receipts",
+    "withdrawals",
+    "service",
+    "update",
+    "multiplier-cache",
+    "setup",
+    "option-performance",
+    "portfolio",
+    "plugins",
+    "group-query-bot",
+    "daily-brief",
+    "report",
+    "analysis",
+    "decision-history",
+    "quality",
+)
 
 
 def __getattr__(name: str):
@@ -168,7 +236,6 @@ from src.interfaces.cli.cli_runtime import (
     strip_leading_global_flags,
     validate_output_format_flags,
 )
-from src.interfaces.cli.command_environment import command_environment
 
 
 def _dumps(payload: dict[str, Any]) -> str:
@@ -201,7 +268,7 @@ def _dispatch_with_environment(
     discover_local: bool, args: argparse.Namespace | None = None,
 ) -> int:
     try:
-        with command_environment(argv, repo_root=repo_base(), discover_local=discover_local):
+        with _lazy_cli_symbol("command_environment")(argv, repo_root=repo_base(), discover_local=discover_local):
             return dispatch()
     except AgentToolError as err:
         return _print_error(err, args)
@@ -244,88 +311,37 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     selected = effective_argv[0] if effective_argv else None
     full_help = bool(selected and selected.startswith("-"))
 
-    def add_group(builder: str, *commands: str) -> None:
-        if full_help or selected in commands:
-            _lazy_cli_symbol(builder)(sub)
+    def _load_parser_spec(command: str):
+        hidden_loader = _HIDDEN_SPEC_LOADERS.get(command)
+        if hidden_loader is not None:
+            module_name, attr_name = hidden_loader.split(":", 1)
+            return getattr(import_module(module_name), attr_name)()
+        from src.interfaces.cli.registry import load_command_spec
+
+        spec = load_command_spec(command)
+        assert spec is not None, f"missing command spec for {command!r}"
+        return spec
+
+    def add_spec_command(command: str, *, subcommand_mode: bool = False) -> None:
+        if full_help or selected == command:
+            from src.interfaces.cli.command_spec import build_group_subparser
+
+            build_group_subparser(sub, _load_parser_spec(command), subcommand_mode=subcommand_mode)
         else:
-            for command in commands:
-                sub.add_parser(command)
+            sub.add_parser(command)
 
-    add_group("add_diagnostic_commands", 'healthcheck', 'doctor', 'support')
+    for command in _PARSE_ORDER_COMMANDS:
+        subcommand_mode = False
+        if command == "version":
+            subcommand_mode = effective_argv[:2] == ["version", "update"]
+        elif command == "scheduler":
+            subcommand_mode = effective_argv[:2] in (["scheduler", "status"], ["scheduler", "tasks"])
+        add_spec_command(command, subcommand_mode=subcommand_mode)
 
-    add_group("add_bot_commands", 'bot')
+    for command, help_text in _DIRECT_DELEGATE_COMMANDS:
+        sub.add_parser(command, help=help_text)
 
-    add_group("add_inbound_commands", 'inbound')
-    add_group("add_runtime_observability_commands", 'status', 'runs', 'logs')
-    add_group("add_incident_commands", 'incidents')
-
-    add_group("add_research_commands", 'research')
-
-    add_group("add_operator_commands", 'scan', 'close-advice', 'position-advice', 'notify')
-
-    add_group("add_channel_commands", 'channel')
-    add_group("add_holdings_commands", 'holdings')
-
-    add_group("add_account_commands", 'accounts')
-
-    add_group("add_config_commands", 'config')
-
-    add_group("add_settings_commands", 'settings')
-
-    add_group("add_secret_commands", 'secrets')
-
-    version_parser = sub.add_parser("version", help="check latest released version from git tags or update local VERSION")
-    if effective_argv[:2] == ["version", "update"]:
-        version_sub = version_parser.add_subparsers(dest="version_command", required=True)
-        ver_update = version_sub.add_parser("update", help="preview or update local VERSION")
-        ver_update.add_argument("--target-version", default=None)
-        ver_update.add_argument("--bump", choices=("major", "minor", "patch", "auto"), default=None)
-        ver_update.add_argument("--remote-name", default="origin")
-        ver_update.add_argument("--recommendation-digest", default=None)
-        ver_update.add_argument("--expected-base-version", default=None)
-        ver_update.add_argument("--expected-target-version", default=None)
-        ver_update.add_argument("--allow-downgrade", action="store_true")
-        ver_update.add_argument("--apply", action="store_true")
-        ver_update.add_argument("--confirm", action="store_true")
-        ver_update.add_argument("--format", choices=("text", "json"), default="json")
-    else:
-        version_parser.add_argument("--remote-name", default="origin")
-
-    if full_help or selected in {"scheduler", "sell-put-cash"}:
-        _lazy_cli_symbol("add_scheduler_commands")(
-            sub,
-            scheduler_subcommand_mode=(effective_argv[:2] in (["scheduler", "status"], ["scheduler", "tasks"])),
-        )
-    else:
-        sub.add_parser("scheduler")
-        sub.add_parser("sell-put-cash")
-
-    add_group("add_candidate_commands", "candidates")
-    add_group("add_receipt_commands", "receipts")
-    add_group("add_withdrawal_commands", "withdrawals")
-
-    add_group("add_service_update_commands", 'service', 'update')
-
-    add_group("add_setup_commands", 'multiplier-cache', 'setup')
-
-    add_group("add_option_performance_commands", 'option-performance')
-
-    add_group("add_portfolio_commands", 'portfolio')
-    add_group("add_plugin_commands", 'plugins')
-    add_group("add_group_query_bot_commands", 'group-query-bot')
-
-    add_group("add_daily_brief_commands", 'daily-brief')
-    add_group("add_report_commands", 'report')
-    add_group("add_analysis_commands", 'analysis')
-    add_group("add_decision_history_commands", 'decision-history')
-    add_group("add_quality_commands", 'quality')
-
-    sub.add_parser("symbols", help="manage monitored symbols in config.yaml")
-    sub.add_parser("option-positions", help="option position operations")
-    sub.add_parser("wheel", help="Wheel lifecycle operations")
-    sub.add_parser("trade-events", help="review, repair, replay, and void trade events")
-
-    add_group("add_run_commands", 'run')
+    add_spec_command("run")
 
     attach_global_flags_to_parser(parser)
     parsed = parser.parse_args(argv)
@@ -511,15 +527,11 @@ def _main(argv: list[str] | None = None, *, parsed_args: argparse.Namespace | No
             return _print(_lazy_cli_symbol("run_store_command")(args))
 
         if args.command == "version":
-            if getattr(args, "version_command", None) == "update":
-                return _handle_version_update_command(args)
-            remote_name = getattr(args, "remote_name", "origin")
-            check_fn = _lazy_cli_symbol("check_version_update")
-            payload = check_fn(remote_name=remote_name) if remote_name != "origin" else check_fn()
-            if is_json_mode():
-                return emit_json(payload)
-            sys.stdout.write(_dumps(payload))
-            return 0
+            return _lazy_cli_symbol("handle_version_command")(
+                args,
+                check_version_update_fn=_lazy_cli_symbol("check_version_update"),
+                repo_base_fn=repo_base,
+            )
 
         if args.command == "candidates":
             return _lazy_cli_symbol("handle_candidate_command")(args)
@@ -617,78 +629,7 @@ def _main(argv: list[str] | None = None, *, parsed_args: argparse.Namespace | No
 
 
 def _handle_version_update_command(args: argparse.Namespace) -> int:
-    from src.application.agent_tool_contracts import mask_path
-    from src.application.agent_tools.operations_impl import version_update_tool
-    from src.application.agent_tools.runtime import _validate_version_update_input
-    from src.application.version_check import update_local_version
-    from src.application.write_contract import attach_write_contract
-
-    apply_flag = bool(getattr(args, "apply", False))
-    confirm_flag = bool(getattr(args, "confirm", False))
-    if apply_flag and not confirm_flag:
-        raise AgentToolError(
-            code="CONFIRMATION_REQUIRED",
-            message="version update --apply requires --confirm",
-            hint="Run without --apply to preview, then retry with --apply --confirm.",
-        )
-    if confirm_flag and not apply_flag:
-        raise AgentToolError(
-            code="CONFIRMATION_REQUIRED",
-            message="version update requires --apply together with --confirm",
-        )
-    payload: dict[str, Any] = {
-        "apply": apply_flag,
-        "confirm": confirm_flag,
-        "allow_downgrade": bool(getattr(args, "allow_downgrade", False)),
-        "remote_name": getattr(args, "remote_name", "origin") or "origin",
-    }
-    for key in ("target_version", "bump", "recommendation_digest", "expected_base_version", "expected_target_version"):
-        val = getattr(args, key, None)
-        if val is not None:
-            payload[key] = val
-    _validate_version_update_input(payload)
-    data, warnings, meta = version_update_tool(
-        payload,
-        update_local_version=update_local_version,
-        repo_base=repo_base,
-        mask_path=lambda value: mask_path(value) or "...",
-    )
-    if isinstance(data, dict) and data.get("status") == "stale":
-        return emit_error_json(
-            AgentToolError(
-                code="STALE_PREVIEW",
-                message=str(data.get("message") or "release version recommendation is stale"),
-                details=data,
-            ),
-            tool_name="version.update",
-            exit_code=2,
-            extra_data=data,
-        )
-    write_info = data.get("write") if isinstance(data, dict) and isinstance(data.get("write"), dict) else {}
-    write_applied = bool(data.get("changed")) if "changed" in data else bool(write_info.get("changed"))
-    before_ver = (
-        data.get("current_version")
-        or (data.get("base") or {}).get("version")
-        if isinstance(data, dict)
-        else None
-    )
-    after_ver = (
-        data.get("target_version")
-        or (data.get("recommendation") or {}).get("target_version")
-        if isinstance(data, dict)
-        else None
-    )
-    contracted = attach_write_contract(
-        dict(data) if isinstance(data, dict) else {"result": data},
-        dry_run=not apply_flag,
-        write_applied=write_applied,
-        audit_id=None,
-        generate_audit_id=bool(apply_flag and write_applied),
-        rollback_hint="restore previous VERSION value if needed",
-        before_summary={"version": before_ver},
-        after_summary={"version": after_ver},
-    )
-    return _print(build_response(tool_name="version.update", ok=True, data=contracted, warnings=warnings, meta=meta))
+    return _lazy_cli_symbol("handle_version_update_command")(args, repo_base_fn=repo_base)
 
 
 def _handle_retired_tools_command(ctx: Any) -> int:
@@ -718,7 +659,7 @@ def main(argv: list[str] | None = None, *, discover_local: bool = False) -> int:
     if ctx.version_flag:
         return handle_local_version(as_json=ctx.json_mode, repo_root=repo_base())
     if ctx.schema_mode:
-        from src.interfaces.cli.schema_registry import handle_schema_request
+        from src.interfaces.cli.registry import handle_schema_request
 
         return handle_schema_request(actual_argv, repo_root=repo_base())
     stripped_argv = strip_leading_global_flags(actual_argv)

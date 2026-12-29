@@ -28,48 +28,19 @@ def _print(payload: dict[str, Any]) -> int:
 
 
 def add_inbound_commands(subparsers: Any) -> None:
-    inbound = subparsers.add_parser("inbound", help="handle channel transport adapters")
-    inbound_sub = inbound.add_subparsers(dest="inbound_command", required=True)
-    register_feishu_transport_commands(inbound_sub)
+    from src.interfaces.cli.command_spec import build_group_subparser
+    from src.interfaces.cli.specs.ops_hidden import get_inbound_spec
+
+    build_group_subparser(subparsers, get_inbound_spec())
 
 
 def register_feishu_transport_commands(inbound_sub: Any, *, event_name: str = "feishu", serve_name: str = "feishu-ws") -> None:
-    inbound_feishu = inbound_sub.add_parser(event_name, help="handle one Feishu event payload through Bot control")
-    inbound_feishu.set_defaults(inbound_command="feishu")
-    feishu_input = inbound_feishu.add_mutually_exclusive_group(required=True)
-    feishu_input.add_argument("--input-json", default=None)
-    feishu_input.add_argument("--input-file", default=None)
-    feishu_input.add_argument("--stdin", action="store_true")
-    inbound_feishu.add_argument("--config-key", default=None, choices=("us", "hk"))
-    inbound_feishu.add_argument("--config-path", default=None)
-    inbound_feishu.add_argument("--bot-config", default=None)
-    inbound_feishu.add_argument("--audit-db", default=None)
-    inbound_feishu.add_argument("--env-file", default=None)
-    inbound_feishu.add_argument("--no-local-env-file", action="store_true")
-    inbound_feishu.add_argument("--format", choices=("json", "text"), default="json")
-    inbound_ws = inbound_sub.add_parser(serve_name, help="serve the Feishu App long-connection inbound client")
-    inbound_ws.set_defaults(inbound_command="feishu-ws")
-    inbound_ws.add_argument("--config-key", default=None, choices=("us", "hk"))
-    inbound_ws.add_argument("--config-path", default=None)
-    inbound_ws.add_argument("--bot-config", default=None)
-    inbound_ws.add_argument("--audit-db", default=None)
-    inbound_ws.add_argument("--env-file", default=None)
-    inbound_ws.add_argument(
-        "--credential-env-file",
-        default=None,
-        help="deprecated compatibility credential env file for --check, loaded after --env-file",
-    )
-    inbound_ws.add_argument("--no-local-env-file", action="store_true")
-    inbound_ws.add_argument("--no-reply", action="store_true")
-    inbound_ws.add_argument("--reply-in-thread", action="store_true", default=None)
-    inbound_ws.add_argument("--max-reply-chars", type=int, default=None)
-    inbound_ws.add_argument("--queue-size", type=int, default=None)
-    inbound_ws.add_argument("--lock-path", default=None)
-    inbound_ws.add_argument(
-        "--check",
-        action="store_true",
-        help="validate and print redacted long-connection configuration without starting the client",
-    )
+    from src.interfaces.cli.command_spec import add_action_arguments
+    from src.interfaces.cli.specs.ops_hidden import get_feishu_transport_actions
+
+    for action in get_feishu_transport_actions(event_name=event_name, serve_name=serve_name):
+        sub_parser = inbound_sub.add_parser(action.name, help=action.help or action.description)
+        add_action_arguments(sub_parser, action)
 
 
 def _load_json_payload(*, json_text: str | None, file_path: str | None, stdin_enabled: bool = False) -> dict[str, Any]:

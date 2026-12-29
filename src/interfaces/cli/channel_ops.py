@@ -27,90 +27,10 @@ from src.application.channels.wechat_clawbot.state import DEFAULT_WECHAT_CLAWBOT
 
 
 def add_channel_commands(subparsers: Any) -> None:
-    channel = subparsers.add_parser("channel", help="manage first-class message channels")
-    channel_sub = channel.add_subparsers(dest="channel_command", required=True)
-    from src.interfaces.cli.feature_ops import add_feature_configure_parser
-    from src.interfaces.cli.inbound_ops import register_feishu_transport_commands
-    add_feature_configure_parser(channel_sub, "channel")
-    feishu = channel_sub.add_parser("feishu", help="Feishu events and long connection")
-    register_feishu_transport_commands(feishu.add_subparsers(dest="feishu_command", required=True),
-                                       event_name="event", serve_name="serve")
+    from src.interfaces.cli.command_spec import build_group_subparser
+    from src.interfaces.cli.specs.accounts_config import get_channel_spec
 
-    status = channel_sub.add_parser("status", help="inspect first-class message channel health")
-    status.add_argument("--runtime-root", default=None)
-    status.add_argument("--profile-path", default=None)
-    status.add_argument("--bot-config", default=None)
-    status.add_argument("--env-file", default=None)
-    status.add_argument("--include-service-status", action="store_true")
-
-    wechat = channel_sub.add_parser("wechat-clawbot", help="bind and inspect WeChat ClawBot targets")
-    wechat_sub = wechat.add_subparsers(dest="wechat_clawbot_command", required=True)
-
-    def _add_common(parser: Any) -> None:
-        parser.add_argument("--label", default=None)
-        parser.add_argument("--state-dir", default=None)
-
-    connect = wechat_sub.add_parser("connect", help="scan QR and bind a WeChat ClawBot notification target")
-    _add_common(connect)
-    connect.add_argument("--name", default="ops")
-    connect.add_argument("--match-text", default=None)
-    connect.add_argument("--from-user-id", default=None)
-    connect.add_argument("--base-url", default=DEFAULT_ILINK_BASE_URL)
-    connect.add_argument("--timeout-sec", type=int, default=20)
-    connect.add_argument("--login-timeout-sec", type=int, default=180)
-    connect.add_argument("--bind-timeout-sec", type=int, default=180)
-    connect.add_argument("--poll-interval-sec", type=float, default=3.0)
-    connect.add_argument("--print-open-command", action="store_true")
-
-    qrcode = wechat_sub.add_parser("qrcode", help="request a WeChat ClawBot QR login code")
-    _add_common(qrcode)
-    qrcode.add_argument("--base-url", default=DEFAULT_ILINK_BASE_URL)
-    qrcode.add_argument("--timeout-sec", type=int, default=20)
-
-    qr_status = wechat_sub.add_parser("qr-status", help="check QR login status and persist state when confirmed")
-    _add_common(qr_status)
-    qr_status.add_argument("--qrcode", default=None)
-    qr_status.add_argument("--base-url", default=None)
-    qr_status.add_argument("--timeout-sec", type=int, default=20)
-
-    bind = wechat_sub.add_parser("bind", help="bind the latest matching WeChat message as a notification target")
-    _add_common(bind)
-    bind.add_argument("--name", required=True)
-    bind.add_argument("--match-text", default=None)
-    bind.add_argument("--from-user-id", default=None)
-    bind.add_argument("--timeout-sec", type=int, default=20)
-
-    list_cmd = wechat_sub.add_parser("list", help="list persisted WeChat ClawBot bindings")
-    _add_common(list_cmd)
-
-    poll_once = wechat_sub.add_parser("poll-once", help="poll one WeChat ClawBot inbound batch and optionally reply")
-    _add_common(poll_once)
-    poll_once.add_argument("--config-key", default=None, choices=("us", "hk"))
-    poll_once.add_argument("--config-path", default=None)
-    poll_once.add_argument("--bot-config", default=None)
-    poll_once.add_argument("--audit-db", default=None)
-    poll_once.add_argument("--allowed-senders", default=None)
-    poll_once.add_argument("--no-reply", action="store_true")
-    poll_once.add_argument("--max-reply-chars", type=int, default=3500)
-    poll_once.add_argument("--timeout-sec", type=int, default=20)
-
-    serve = wechat_sub.add_parser("serve", help="serve the WeChat ClawBot inbound polling client")
-    _add_common(serve)
-    serve.add_argument("--config-key", default=None, choices=("us", "hk"))
-    serve.add_argument("--config-path", default=None)
-    serve.add_argument("--bot-config", default=None)
-    serve.add_argument("--audit-db", default=None)
-    serve.add_argument("--allowed-senders", default=None)
-    serve.add_argument("--no-reply", action="store_true")
-    serve.add_argument("--max-reply-chars", type=int, default=None)
-    serve.add_argument("--timeout-sec", type=int, default=None)
-    serve.add_argument("--poll-interval-sec", type=float, default=None)
-    serve.add_argument("--lock-path", default=None)
-    serve.add_argument(
-        "--check",
-        action="store_true",
-        help="validate and print redacted WeChat ClawBot inbound configuration without starting the client",
-    )
+    build_group_subparser(subparsers, get_channel_spec())
 
 
 def handle_channel_command(

@@ -14,50 +14,10 @@ from src.application.quality.service import OMQualityService
 
 
 def add_quality_commands(subparsers: Any) -> None:
-    quality = subparsers.add_parser("quality", help="read or refresh OM runtime and data-quality status")
-    commands = quality.add_subparsers(dest="quality_command", required=True)
-    status = commands.add_parser("status", help="read the latest published quality artifact")
-    status.add_argument("--account", default=None)
-    status.add_argument("--market", choices=("us", "hk"), default=None)
-    status.add_argument("--dataset-id", default=None)
-    status.add_argument("--json", action="store_true", help="emit the canonical JSON payload")
-    refresh = commands.add_parser("refresh", help="run read-only quality checks and publish an atomic artifact")
-    refresh.add_argument("--config-key", action="append", choices=("us", "hk"), dest="config_keys")
-    refresh.add_argument("--no-deep", action="store_true", help="skip authoritative OpenD reads")
-    refresh.add_argument("--day-end-strict", action="store_true")
-    integrity_status = commands.add_parser(
-        "integrity-status",
-        help="read the latest explicit full-replay integrity artifact",
-    )
-    integrity_status.add_argument("--json", action="store_true")
-    integrity = commands.add_parser(
-        "integrity",
-        help="run full ledger/lifecycle replay and publish the separate integrity artifact",
-    )
-    integrity.add_argument(
-        "--config-key",
-        action="append",
-        choices=("us", "hk"),
-        dest="config_keys",
-    )
-    integrity.add_argument("--no-deep", action="store_true")
-    integrity.add_argument("--day-end-strict", action="store_true")
-    cutover = commands.add_parser(
-        "cutover",
-        help="validate quality hot-path evidence; use --apply to activate immutably",
-    )
-    cutover.add_argument("--evidence", required=True)
-    cutover.add_argument("--apply", action="store_true")
-    recheck = commands.add_parser(
-        "recheck-due",
-        help="run a refresh only when ledger or convergence evidence is due",
-    )
-    recheck.add_argument(
-        "--config-key",
-        action="append",
-        choices=("us", "hk"),
-        dest="config_keys",
-    )
+    from src.interfaces.cli.command_spec import build_group_subparser
+    from src.interfaces.cli.specs.quality import get_spec
+
+    build_group_subparser(subparsers, get_spec())
 
 
 def handle_quality_command(args: argparse.Namespace) -> dict[str, Any]:

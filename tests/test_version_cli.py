@@ -33,7 +33,18 @@ def test_cli_version_returns_structured_json_on_failure(monkeypatch, capsys) -> 
 
 
 def test_cli_version_help_and_output_contract() -> None:
+    import src.interfaces.cli.main as cli
+
     src = Path("src/interfaces/cli/main.py").read_text(encoding="utf-8")
-    assert 'sub.add_parser("version"' in src
+    assert '"version"' in src
     assert 'if args.command == "version":' in src
     assert "check_version_update" in src
+
+    direct = cli.parse_args(["version", "--remote-name", "upstream"])
+    assert direct.command == "version"
+    assert direct.remote_name == "upstream"
+
+    update = cli.parse_args(["version", "update", "--bump", "patch"])
+    assert update.command == "version"
+    assert update.version_command == "update"
+    assert update.bump == "patch"

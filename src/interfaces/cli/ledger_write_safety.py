@@ -15,11 +15,10 @@ def runtime_root_arg(args: argparse.Namespace) -> str | None:
 
 
 def add_write_flags(parser: argparse.ArgumentParser, *, high_risk: bool) -> None:
-    parser.add_argument("--apply", action="store_true", help="allow local state writes")
-    if high_risk:
-        parser.add_argument("--confirm", action="store_true", help="confirm high-risk trade-event writes")
-        parser.add_argument("--yes", action="store_true", help="non-interactive confirmation; emits an audit_id")
-    parser.add_argument("--dry-run", action="store_true", help="preview without writing; this is the default")
+    from src.interfaces.cli.command_spec import _add_parameters_to_parser
+    from src.interfaces.cli.specs._write_flags import ledger_write_flag_params
+
+    _add_parameters_to_parser(parser, ledger_write_flag_params(high_risk=high_risk))
 
 
 def resolve_cli_write_control(args: argparse.Namespace, *, command_name: str, high_risk: bool) -> dict[str, bool]:

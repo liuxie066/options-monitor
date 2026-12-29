@@ -13,7 +13,7 @@
 
 源码权威：
 
-- `src/interfaces/cli/main.py`、`src/interfaces/cli/cli_runtime.py`、`src/interfaces/cli/schema_registry.py`（原生 CLI 分派与离线自描述）
+- `src/interfaces/cli/main.py`、`src/interfaces/cli/cli_runtime.py`、`src/interfaces/cli/command_spec.py`、`src/interfaces/cli/registry.py`、`src/interfaces/cli/specs/`（原生 CLI 分派、单源命令声明与离线自描述；`schema_registry.py` 保留公共兼容入口）
 - `src/application/agent_tool_registry.py`、`src/application/agent_tools/*`、`src/application/tool_execution.py`（OM 内置 Bot 私有内部模块，不再对外暴露为 CLI Tool Gateway）
 
 ## 统一入口 `om`
@@ -40,7 +40,7 @@
 
 ## 离线 Schema 发现
 
-查看根 schema（全部 29 个资源）：
+查看根 schema（完整资源清单以 `./om --schema` 为准）：
 
 ```bash
 ./om --schema
@@ -67,7 +67,7 @@
 
 ## 当前原生能力分类
 
-以下分类对应 `./om --schema` 注册的 29 个原生资源，完整参数仍以 `--schema` 为准。
+以下分类对应 `./om --schema` 注册的原生资源，完整资源清单以 `./om --schema` 为准，具体参数以目标命令的 `--schema` 为准。
 
 ### 诊断、状态与运行
 

@@ -11,17 +11,10 @@ from src.application.plugin_runtime import PLUGINS
 
 
 def add_plugin_commands(subparsers: Any) -> None:
-    parser = subparsers.add_parser("plugins", help="官方插件：查看、安装和卸载；行情至少一个，券商可不安装")
-    sub = parser.add_subparsers(dest="plugin_command", required=True)
-    listing = sub.add_parser("list", help="离线查看此 OM 代码实例的插件安装状态")
-    listing.add_argument("--format", choices=("text", "json"), default="text")
-    for action in ("install", "uninstall"):
-        command = sub.add_parser(action, help="默认预览；--confirm 才修改插件文件，不修改配置或服务")
-        command.add_argument("plugin", choices=tuple(PLUGINS))
-        mode = command.add_mutually_exclusive_group()
-        mode.add_argument("--confirm", action="store_true")
-        mode.add_argument("--dry-run", action="store_true")
-        command.add_argument("--format", choices=("text", "json"), default="text")
+    from src.interfaces.cli.command_spec import build_group_subparser
+    from src.interfaces.cli.specs.ops_hidden import get_plugins_spec
+
+    build_group_subparser(subparsers, get_plugins_spec(tuple(PLUGINS)))
 
 
 def handle_plugin_command(args: argparse.Namespace) -> int:

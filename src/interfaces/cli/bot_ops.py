@@ -10,87 +10,10 @@ from src.application.bot.host_store import BotHostStore
 
 
 def add_bot_commands(subparsers: Any) -> argparse.ArgumentParser:
-    bot = subparsers.add_parser("bot", help="Bot control and durable inspection commands")
-    bot_sub = bot.add_subparsers(dest="bot_command", required=True)
-    from src.interfaces.cli.bot_control_ops import register_bot_control_subcommands
-    from src.interfaces.cli.feature_ops import add_feature_configure_parser
-    register_bot_control_subcommands(bot_sub)
-    add_feature_configure_parser(bot_sub, "bot")
+    from src.interfaces.cli.command_spec import build_group_subparser
+    from src.interfaces.cli.specs.accounts_config import get_bot_spec
 
-    run = bot_sub.add_parser(
-        "run",
-        help="[retired] legacy local model run entry (disabled; returns LEGACY_MODEL_PATH_DISABLED)",
-    )
-    run.add_argument("--text", required=True)
-    run_scope = run.add_mutually_exclusive_group()
-    run_scope.add_argument("--config-key", default=None, choices=("us", "hk"))
-    run_scope.add_argument("--config-path", default=None)
-    run.add_argument("--symbol", default=None)
-    run.add_argument("--month", default=None)
-    run.add_argument("--include-events", action="store_true")
-    run.add_argument("--host-db", default=None, help="optional Bot Host SQLite path (unused while retired)")
-    run.add_argument("--session-key", default=None, help="optional session key (unused while retired)")
-    run_model = run.add_mutually_exclusive_group()
-    run_model.add_argument(
-        "--model-config-json",
-        default=None,
-        help="[retired] accepted only for CLI compatibility; legacy local model path is disabled",
-    )
-    run_model.add_argument(
-        "--bot-config",
-        default=None,
-        help="[retired] accepted only for CLI compatibility; legacy local model path is disabled",
-    )
-
-    eval_cmd = bot_sub.add_parser(
-        "eval",
-        help="[retired] legacy Bot eval entry (disabled; returns LEGACY_MODEL_PATH_DISABLED)",
-    )
-    eval_cmd.add_argument("--fixture", required=True)
-    eval_cmd.add_argument("--text", default="请根据 eval fixture 回答这个只读问题")
-    eval_cmd.add_argument("--config-key", default="us", choices=("us", "hk"))
-    eval_cmd.add_argument("--symbol", default=None)
-    eval_cmd.add_argument("--month", default=None)
-    eval_cmd.add_argument("--include-events", action="store_true")
-    eval_model = eval_cmd.add_mutually_exclusive_group()
-    eval_model.add_argument(
-        "--model-config-json",
-        default=None,
-        help="[retired] accepted only for CLI compatibility; legacy Bot eval path is disabled",
-    )
-    eval_model.add_argument(
-        "--bot-config",
-        default=None,
-        help="[retired] accepted only for CLI compatibility; legacy Bot eval path is disabled",
-    )
-    eval_model.add_argument(
-        "--model-turn-json",
-        default=None,
-        help="[retired] accepted only for CLI compatibility; legacy Bot eval path is disabled",
-    )
-    eval_model.add_argument(
-        "--model-turn-json-file",
-        default=None,
-        help="[retired] accepted only for CLI compatibility; legacy Bot eval path is disabled",
-    )
-
-    runs = bot_sub.add_parser("runs", help="list durable Bot runs")
-    runs.add_argument("--host-db", required=True)
-    runs.add_argument("--limit", type=int, default=20)
-
-    cancel = bot_sub.add_parser("cancel", help="request cancellation of a running Bot run")
-    cancel.add_argument("--host-db", required=True)
-    cancel.add_argument("--run-id", required=True)
-
-    events = bot_sub.add_parser("events", help="poll durable Bot run events")
-    events.add_argument("--host-db", required=True)
-    events.add_argument("--run-id", required=True)
-    events.add_argument("--after-event-id", default=None)
-
-    replies = bot_sub.add_parser("replies", help="list durable Bot reply outbox entries")
-    replies.add_argument("--host-db", required=True)
-    replies.add_argument("--limit", type=int, default=50)
-    return bot
+    return build_group_subparser(subparsers, get_bot_spec())
 
 
 def handle_bot_command(args: argparse.Namespace) -> dict[str, Any] | int:

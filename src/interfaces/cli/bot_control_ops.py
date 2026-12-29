@@ -79,130 +79,28 @@ def add_bot_control_commands(parser: argparse.ArgumentParser) -> None:
 
 
 def register_bot_control_subcommands(bot_sub: Any) -> None:
-    bot_handle = bot_sub.add_parser("handle", help="handle one local or remote Bot message")
-    bot_handle.add_argument("--text", required=True)
-    bot_handle.add_argument("--sender", dest="sender_id", default="local")
-    bot_handle.add_argument("--channel", default="local")
-    bot_handle.add_argument("--message-id", default=None)
-    bot_handle.add_argument("--conversation-id", default=None)
-    bot_handle.add_argument("--config-key", default=None, choices=("us", "hk"))
-    bot_handle.add_argument("--config-path", default=None)
-    bot_handle.add_argument("--bot-config", default=None)
-    bot_handle.add_argument("--audit-db", default=None)
-    bot_handle.add_argument("--env-file", default=None)
-    bot_handle.add_argument("--no-local-env-file", action="store_true")
-    bot_handle.add_argument("--format", choices=("json", "text"), default="json")
-    bot_control_commands = bot_sub.add_parser("commands", help="list supported Bot commands and intents")
-    bot_control_commands.add_argument("--format", choices=("json", "text"), default="json")
-    bot_capabilities = bot_sub.add_parser(
-        "capabilities",
-        help="list deterministic Control capabilities",
-    )
-    bot_capabilities.add_argument("--format", choices=("json", "text"), default="json")
-    bot_llm_check = bot_sub.add_parser(
-        "llm-check",
-        help="check optional Bot LLM configuration",
-    )
-    bot_llm_check.add_argument("--bot-config", default=None)
-    bot_llm_check.add_argument("--env-file", default=None)
-    bot_llm_check.add_argument("--no-local-env-file", action="store_true")
-    bot_llm_check.add_argument("--live", action="store_true", help="report live provider probe removal")
-    bot_model = bot_sub.add_parser("model", help="manage optional Bot LLM model profiles")
-    bot_model_sub = bot_model.add_subparsers(dest="bot_model_command", required=True)
-    bot_model_catalog = bot_model_sub.add_parser("catalog", help="list built-in supported LLM providers")
-    bot_model_catalog.add_argument("--format", choices=("json", "text"), default="json")
-    bot_model_list = bot_model_sub.add_parser("list", help="list configured Bot model profiles")
-    bot_model_list.add_argument("--config-yaml", default=None)
-    bot_model_list.add_argument("--env-file", default=None)
-    bot_model_list.add_argument("--no-local-env-file", action="store_true")
-    bot_model_list.add_argument("--format", choices=("json", "text"), default="json")
-    bot_model_current = bot_model_sub.add_parser("current", help="show authoring and runtime active model")
-    bot_model_current.add_argument("--config-yaml", default=None)
-    bot_model_current.add_argument("--bot-config", default=None)
-    bot_model_current.add_argument("--format", choices=("json", "text"), default="json")
-    bot_model_add = bot_model_sub.add_parser("add", help="add or update one Bot model profile")
-    bot_model_add.add_argument("name")
-    bot_model_add.add_argument("--config-yaml", default=None)
-    bot_model_add.add_argument("--provider", required=True)
-    bot_model_add.add_argument("--model", required=True)
-    bot_model_add.add_argument("--base-url", default=None)
-    bot_model_add.add_argument("--api-key-env", default=None)
-    bot_model_add.add_argument("--confidence-min", type=float, default=None)
-    bot_model_add.add_argument("--timeout-seconds", type=int, default=None)
-    bot_model_add.add_argument("--context-window-tokens", type=int, required=True)
-    bot_model_add.add_argument("--max-output-tokens", type=int, default=None)
-    bot_model_add.add_argument("--replace", action="store_true")
-    bot_model_add.add_argument("--activate", action="store_true")
-    bot_model_add.add_argument("--apply", action="store_true")
-    bot_model_add.add_argument("--expected-source-sha256", default=None)
-    bot_model_use = bot_model_sub.add_parser("use", help="switch bot.active_model")
-    bot_model_use.add_argument("name")
-    bot_model_use.add_argument("--config-yaml", default=None)
-    bot_model_use.add_argument("--apply", action="store_true")
-    bot_model_use.add_argument("--expected-source-sha256", default=None)
-    bot_model_check = bot_model_sub.add_parser("check", help="check one configured model profile")
-    bot_model_check.add_argument("name", nargs="?")
-    bot_model_check.add_argument("--active", action="store_true")
-    bot_model_check.add_argument("--config-yaml", default=None)
-    bot_model_check.add_argument("--env-file", default=None)
-    bot_model_check.add_argument("--no-local-env-file", action="store_true")
-    bot_model_check.add_argument("--live", action="store_true", help="report live provider probe removal")
-    bot_model_check.add_argument("--format", choices=("json", "text"), default="json")
-    bot_pending = bot_sub.add_parser("pending", help="inspect pending Bot operations")
-    bot_pending_sub = bot_pending.add_subparsers(dest="bot_pending_command", required=True)
-    bot_pending_list = bot_pending_sub.add_parser(
-        "list",
-        help="list previewed operations awaiting confirmation",
-    )
-    bot_pending_list.add_argument("--sender", dest="sender_id", default=None)
-    bot_pending_list.add_argument("--channel", default=None)
-    bot_pending_list.add_argument("--conversation-id", default=None)
-    bot_pending_list.add_argument("--operation-type", action="append", dest="operation_types", default=None)
-    bot_pending_list.add_argument("--include-expired", action="store_true")
-    bot_pending_list.add_argument("--limit", type=int, default=20)
-    bot_pending_list.add_argument("--audit-db", default=None)
-    bot_pending_list.add_argument("--format", choices=("json", "text"), default="json")
-    bot_audit = bot_sub.add_parser("audit", help="inspect Bot audit records")
-    bot_audit_sub = bot_audit.add_subparsers(dest="bot_audit_command", required=True)
-    bot_audit_recent = bot_audit_sub.add_parser("recent", help="show recent Bot audit records")
-    bot_audit_recent.add_argument("--sender", dest="sender_id", default=None)
-    bot_audit_recent.add_argument("--channel", default=None)
-    bot_audit_recent.add_argument("--conversation-id", default=None)
-    bot_audit_recent.add_argument("--limit", type=int, default=20)
-    bot_audit_recent.add_argument("--audit-db", default=None)
-    bot_audit_recent.add_argument("--format", choices=("json", "text"), default="json")
-    bot_upgrade_worker = bot_sub.add_parser(
-        "upgrade-worker",
-        help="run one confirmed Bot upgrade operation",
-    )
-    bot_upgrade_worker.add_argument("--operation-id", required=True)
-    bot_upgrade_worker.add_argument("--audit-db", default=None)
-    bot_upgrade_worker.add_argument("--env-file", default=None)
-    bot_upgrade_worker.add_argument("--no-local-env-file", action="store_true")
-    bot_upgrade_worker.add_argument("--no-final-receipt", action="store_true")
-    bot_upgrade_worker.add_argument("--format", choices=("json", "text"), default="json")
+    from src.interfaces.cli.command_spec import add_action_arguments
+    from src.interfaces.cli.specs.accounts_config import get_bot_control_actions, get_bot_spec
 
-    bot_timeline = bot_sub.add_parser("timeline", help="inspect scoped Bot operation timelines")
-    bot_timeline.add_argument("--channel", default=None)
-    bot_timeline.add_argument("--sender-id", default=None)
-    bot_timeline.add_argument("--conversation-id", default=None)
-    bot_timeline.add_argument("--operation-id", default=None)
-    bot_timeline.add_argument("--operation-type", action="append", dest="operation_types", default=None)
-    bot_timeline.add_argument("--status", action="append", dest="statuses", default=None)
-    bot_timeline.add_argument("--limit", type=int, default=10)
-    bot_timeline.add_argument("--audit-scan-limit", type=int, default=None)
-    bot_timeline.add_argument("--audit-db", default=None)
-    bot_timeline.add_argument("--format", choices=("json", "text"), default="json")
-
-    bot_handle.set_defaults(bot_control_command="handle")
-    bot_control_commands.set_defaults(bot_control_command="commands")
-    bot_capabilities.set_defaults(bot_control_command="capabilities")
-    bot_llm_check.set_defaults(bot_control_command="llm-check")
-    bot_model.set_defaults(bot_control_command="model")
-    bot_pending.set_defaults(bot_control_command="pending")
-    bot_audit.set_defaults(bot_control_command="audit")
-    bot_upgrade_worker.set_defaults(bot_control_command="upgrade-worker")
-    bot_timeline.set_defaults(bot_control_command="timeline")
+    spec = get_bot_spec()
+    nested: dict[str, Any] = {}
+    for action in get_bot_control_actions():
+        parts = action.name.split()
+        if len(parts) == 1:
+            sub_p = bot_sub.add_parser(parts[0], help=action.help or action.description)
+            add_action_arguments(sub_p, action)
+        else:
+            parent_name, child_name = parts
+            if parent_name not in nested:
+                parent_p = bot_sub.add_parser(parent_name, help=spec.nested_helps.get(parent_name))
+                if parent_name in spec.nested_defaults:
+                    parent_p.set_defaults(**spec.nested_defaults[parent_name])
+                nested[parent_name] = parent_p.add_subparsers(
+                    dest=spec.nested_subparser_dests[parent_name],
+                    required=True,
+                )
+            child_p = nested[parent_name].add_parser(child_name, help=action.help or action.description)
+            add_action_arguments(child_p, action)
 
 
 def _model_config_yaml_path(raw: str | None, *, repo_base_fn: Callable[[], Path] = repo_base) -> Path:

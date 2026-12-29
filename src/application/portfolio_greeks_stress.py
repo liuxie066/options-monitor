@@ -32,7 +32,9 @@ from src.application.ledger.query_api import (
     open_position_query_ledger_from_data_config,
 )
 
-SOURCE_MODES = ("live_read", "frozen_run")
+from domain.domain.portfolio_query_enums import (
+    PORTFOLIO_GREEKS_SOURCE_MODES as SOURCE_MODES,
+)
 
 
 class PortfolioGreeksStressInputError(ValueError):

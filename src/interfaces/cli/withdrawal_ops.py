@@ -13,22 +13,10 @@ from src.interfaces.cli.cli_runtime import emit_json, is_json_mode
 
 
 def add_withdrawal_commands(subparsers: Any) -> None:
-    parser = subparsers.add_parser("withdrawals", help="manage withdrawal reservation corrections")
-    sub = parser.add_subparsers(dest="withdrawals_command", required=True)
-    correct = sub.add_parser("correct", help="preview or apply a withdrawal reservation correction")
-    correct.add_argument("--config-key", choices=("us", "hk"), default=None)
-    correct.add_argument("--config-path", "--config", dest="config_path", default=None)
-    correct.add_argument("--account", required=True)
-    correct.add_argument("--record-id", required=True)
-    correct.add_argument("--action", required=True, choices=("settle", "restore", "cancel"))
-    correct.add_argument("--flow-id", action="append", dest="flow_ids", default=None)
-    correct.add_argument("--reason", required=True)
-    correct.add_argument("--actor", required=True)
-    correct.add_argument("--expected-hash", default=None)
-    correct.add_argument("--operation-id", default=None)
-    correct.add_argument("--apply", action="store_true")
-    correct.add_argument("--confirm", action="store_true")
-    correct.add_argument("--format", choices=("text", "json"), default="json")
+    from src.interfaces.cli.command_spec import build_group_subparser
+    from src.interfaces.cli.specs.strategy_query import get_withdrawals_spec
+
+    build_group_subparser(subparsers, get_withdrawals_spec())
 
 
 def handle_withdrawal_command(args: argparse.Namespace) -> int:
