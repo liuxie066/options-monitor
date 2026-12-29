@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+## 4.6.121 - 2026-12-29
+
+### New Features
+- 期权绩效分析新增 v5 `opening_cohort` 双窗口契约（`schema_version = "option_performance.report.v5"`），支持开仓窗口与观察日分离、事件投影前历史截断、分币种与人民币口径守恒及三档渐进摘要分页，同时完整保留 v4 既有语义（#1628）。
+
+### Improvements
+- 统一 OM CLI 声明式命令规格真源（`CommandSpec` / `specs/`）、实施路由懒加载以降低冷启动耗时，并将 `option-positions` 拆分为查询/写入/生命周期/维护模块，同时保持公开 Schema、参数语义、写保护与退出码兼容（#1626，#1634）。
+
 ## 4.6.120 - 2026-12-28
 
 ### New Features
