@@ -5,6 +5,8 @@ import json
 import subprocess
 from pathlib import Path
 
+import pytest
+
 from src.application import service_upgrade
 
 
@@ -48,7 +50,7 @@ def _gate(tmp_path: Path, profile: dict, clock: Clock, run_cmd):
 def test_gate_waits_through_port_and_login_then_records_only_last_probe(tmp_path: Path) -> None:
     clock = Clock()
     probes: list[list[str]] = []
-    reasons = ["OPEND_PORT_CLOSED", "OPEND_LOGIN_INVALID", None]
+    reasons = ["OPEND_PORT_CLOSED", "OPEND_TRD_NOT_LOGINED", None]
 
     def run_cmd(command, **kwargs):
         if "src.infrastructure.opend_watchdog" not in command:
@@ -217,7 +219,7 @@ def test_sdk_stdout_log_before_failure_json_retries_then_passes(tmp_path: Path) 
             probes += 1
             if probes == 1:
                 return subprocess.CompletedProcess(
-                    command, 2, SDK_LOG_LINE + '\n{"ok": false, "error_code": "OPEND_LOGIN_INVALID"}', "")
+                    command, 2, SDK_LOG_LINE + '\n{"ok": false, "error_code": "OPEND_NOT_READY"}', "")
             return subprocess.CompletedProcess(command, 0, '{"ok": true}', "")
         return subprocess.CompletedProcess(command, 0, "ok", "")
 
@@ -251,7 +253,7 @@ def test_exhaustion_uses_last_non_port_closed_reason(tmp_path: Path) -> None:
         nonlocal probes
         if "src.infrastructure.opend_watchdog" in command:
             probes += 1
-            reason = "OPEND_LOGIN_INVALID" if probes == 61 else "OPEND_PORT_CLOSED"
+            reason = "OPEND_TRD_NOT_LOGINED" if probes == 61 else "OPEND_PORT_CLOSED"
             stdout = json.dumps({"ok": False, "error_code": reason})
             if probes == 61:
                 stdout = SDK_LOG_LINE + "\n" + stdout
@@ -260,4 +262,87 @@ def test_exhaustion_uses_last_non_port_closed_reason(tmp_path: Path) -> None:
 
     outcome, operations = _gate(tmp_path, _profile(), clock, run_cmd)
     assert outcome["ok"] is False and probes == operations[-1]["attempts"] == 61
-    assert outcome["failed_checks"][0]["reason_code"] == "OPEND_LOGIN_INVALID"
+    assert outcome["failed_checks"][0]["reason_code"] == "OPEND_TRD_NOT_LOGINED"
+
+
+@pytest.mark.parametrize(
+    "hard_code",
+    [
+        "OPEND_LOGIN_INVALID",
+        "OPEND_NEEDS_PHONE_VERIFY",
+        "OPEND_NEEDS_PIC_VERIFY",
+        "OPEND_RATE_LIMIT",
+    ],
+)
+def test_gate_fails_fast_on_hard_non_retryable_opend_errors(tmp_path: Path, hard_code: str) -> None:
+    clock = Clock()
+    probes = 0
+
+    def run_cmd(command, **_kwargs):
+        nonlocal probes
+        if "src.infrastructure.opend_watchdog" in command:
+            probes += 1
+            return subprocess.CompletedProcess(
+                command, 2, json.dumps({"ok": False, "error_code": hard_code}), ""
+            )
+        return subprocess.CompletedProcess(command, 0, "ok", "")
+
+    outcome, operations = _gate(tmp_path, _profile(), clock, run_cmd)
+    assert outcome["ok"] is False
+    assert outcome["failed_checks"][0]["reason_code"] == hard_code
+    assert probes == 1
+    assert clock.sleeps == []
+    assert clock.now == 0
+    assert operations[-1]["attempts"] == 1
+    assert operations[-1]["waited_seconds"] == 0
+
+
+def test_gate_fails_fast_on_config_error_while_retrying_transient_api_error(tmp_path: Path) -> None:
+    clock = Clock()
+    probes = 0
+
+    def run_cmd_config_err(command, **_kwargs):
+        nonlocal probes
+        if "src.infrastructure.opend_watchdog" in command:
+            probes += 1
+            payload = {
+                "ok": False,
+                "error_code": "OPEND_API_ERROR",
+                "action_taken": "fail_fast_config_error",
+                "error": "get_global_state failed: ValueError: invalid socket config",
+            }
+            return subprocess.CompletedProcess(command, 2, json.dumps(payload), "")
+        return subprocess.CompletedProcess(command, 0, "ok", "")
+
+    outcome, operations = _gate(tmp_path, _profile(), clock, run_cmd_config_err)
+    assert outcome["ok"] is False
+    assert outcome["failed_checks"][0]["reason_code"] == "OPEND_API_ERROR"
+    assert probes == 1
+    assert clock.sleeps == []
+    assert clock.now == 0
+    assert operations[-1]["attempts"] == 1
+
+    # Ordinary transient OPEND_API_ERROR without config error signal still retries and recovers.
+    clock_transient = Clock()
+    transient_probes = 0
+
+    def run_cmd_transient(command, **_kwargs):
+        nonlocal transient_probes
+        if "src.infrastructure.opend_watchdog" in command:
+            transient_probes += 1
+            if transient_probes == 1:
+                payload = {
+                    "ok": False,
+                    "error_code": "OPEND_API_ERROR",
+                    "action_taken": "readiness_retry_exhausted",
+                    "error": "temporary rpc glitch",
+                }
+                return subprocess.CompletedProcess(command, 2, json.dumps(payload), "")
+            return subprocess.CompletedProcess(command, 0, json.dumps({"ok": True}), "")
+        return subprocess.CompletedProcess(command, 0, "ok", "")
+
+    outcome_ok, operations_ok = _gate(tmp_path, _profile(), clock_transient, run_cmd_transient)
+    assert outcome_ok["ok"] is True
+    assert transient_probes == 2
+    assert clock_transient.sleeps == [5]
+    assert operations_ok[-1]["attempts"] == 2

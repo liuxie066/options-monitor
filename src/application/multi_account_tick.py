@@ -12,7 +12,7 @@ import os
 import sys
 from pathlib import Path
 from time import monotonic
-from typing import TYPE_CHECKING, Any, Callable
+from typing import TYPE_CHECKING, Any, Callable, Iterable
 from zoneinfo import ZoneInfo
 
 if TYPE_CHECKING:
@@ -186,6 +186,29 @@ def _has_scan_to_run(*, should_run_global: bool, scan_decision_by_account: dict[
         if isinstance(item, dict) and item.get("should_run") is True:
             return True
     return False
+
+
+def _watchdog_blocked_error_code(blocked_accounts: dict[str, dict[str, Any]] | None) -> str | None:
+    if not isinstance(blocked_accounts, dict) or not blocked_accounts:
+        return None
+    for info in blocked_accounts.values():
+        if isinstance(info, dict):
+            code = str(info.get("error_code") or "").strip()
+            if code:
+                return code
+    return "OPEND_API_ERROR"
+
+
+def _is_valid_completion_outcome_row(row: Any, *, rc: int) -> bool:
+    if not isinstance(row, dict):
+        return False
+    scan_ok = row.get("scan_ok")
+    scan_status = row.get("scan_status")
+    if rc == 0:
+        return scan_ok is True and scan_status in (None, "scanned_ok")
+    if type(scan_ok) is bool:
+        return True
+    return scan_ok is None and scan_status == "skipped"
 
 
 def _experience_scan_completed(
@@ -578,15 +601,31 @@ def main(
 
     def publish_completion(account_outcomes, rc, *, inner_run_id, accounts):
         wrapper_run_id = str(os.environ.get("OM_TICK_CRON_RUN_ID") or "").strip()
-        if (not wrapper_run_id or Path(wrapper_run_id).name != wrapper_run_id or wrapper_run_id in {".", ".."}
-            or trigger_kind != "scheduled" or no_send or symbols_arg or not accounts
+        if (
+            not wrapper_run_id
+            or Path(wrapper_run_id).name != wrapper_run_id
+            or wrapper_run_id in {".", ".."}
+            or symbols_arg
+            or not accounts
             or not isinstance(account_outcomes, list)
-            or any(not isinstance(row, dict) for row in account_outcomes)
-            or any(type(row.get("scan_ok")) is not bool for row in account_outcomes)
-            or sorted(row.get("account", "") for row in account_outcomes) != sorted(accounts)):
+            or any(not _is_valid_completion_outcome_row(row, rc=rc) for row in account_outcomes)
+            or sorted(row.get("account", "") for row in account_outcomes) != sorted(accounts)
+        ):
             return
-        write_child_tick_completion(base=base, wrapper_run_id=wrapper_run_id, inner_run_id=inner_run_id,
-            market=market_cfg, accounts=accounts, account_outcomes=account_outcomes, rc=rc)
+        # Success receipts (rc == 0) are strictly reserved for full scheduled send runs.
+        # Failed attribution receipts (rc != 0) are also allowed for --no-send and --force
+        # so tick_cron attributes failures accurately without enabling recovery or sending.
+        if rc == 0 and (trigger_kind != "scheduled" or no_send or experience):
+            return
+        write_child_tick_completion(
+            base=base,
+            wrapper_run_id=wrapper_run_id,
+            inner_run_id=inner_run_id,
+            market=market_cfg,
+            accounts=accounts,
+            account_outcomes=account_outcomes,
+            rc=rc,
+        )
 
     def complete_tick_idempotency(
         status: str = "completed",
@@ -594,6 +633,8 @@ def main(
         *,
         ok: bool = True,
         error_code: str | None = None,
+        rc: int | None = None,
+        account_outcomes: list[dict[str, Any]] | None = None,
     ) -> None:
         try:
             _complete_tick_idempotency(
@@ -607,7 +648,12 @@ def main(
                 message=message,
                 ok=ok,
                 error_code=error_code,
-                account_outcomes=tick_account_outcomes(tick_metrics),
+                account_outcomes=(
+                    tick_account_outcomes(tick_metrics)
+                    if account_outcomes is None
+                    else account_outcomes
+                ),
+                rc=rc,
             )
         except Exception as exc:
             error = "TICK_IDEMPOTENCY_TERMINAL_WRITE_FAILED"
@@ -668,7 +714,12 @@ def main(
                 extra={'bucket': execution_bucket, 'error_code': error_code},
             )
             runlog.safe_event('run_end', 'error', error_code=error_code, message=error_code)
-            replay_rc = 2 if record.get("status") == "unsupported_failed" else 1
+            stored_rc = record.get("rc")
+            replay_rc = (
+                int(stored_rc)
+                if isinstance(stored_rc, int) and not isinstance(stored_rc, bool) and stored_rc != 0
+                else (2 if record.get("status") == "unsupported_failed" else 1)
+            )
             publish_completion(record.get("account_outcomes"), replay_rc,
                                inner_run_id=str(record.get("run_id") or ""), accounts=idempotency_accounts)
             return replay_rc
@@ -707,13 +758,60 @@ def main(
             allow_operational_side_effects=(not experience),
         )
     )
+    load_shed_accounts = [
+        str(acct).strip()
+        for acct in (getattr(guard_outcome, "load_shed_accounts", ()) or ())
+        if str(acct).strip()
+    ]
+    load_shed_ids = {acct.lower() for acct in load_shed_accounts}
     if not guard_outcome.should_continue:
+        if guard_outcome.return_code != 0:
+            guard_failed_outcomes = [
+                (
+                    {
+                        "account": acct,
+                        "scan_ok": None,
+                        "scan_status": "skipped",
+                        "notify_failed": False,
+                        "failure_notification_confirmed": False,
+                    }
+                    if acct.strip().lower() in load_shed_ids
+                    else {
+                        "account": acct,
+                        "scan_ok": False,
+                        "notify_failed": False,
+                        "failure_notification_confirmed": False,
+                    }
+                )
+                for acct in sorted(set(idempotency_accounts))
+            ]
+            try:
+                publish_completion(
+                    guard_failed_outcomes,
+                    guard_outcome.return_code,
+                    inner_run_id=run_id,
+                    accounts=idempotency_accounts,
+                )
+            except Exception as exc:
+                audit_helper.guard_mark_failure(
+                    "TICK_COMPLETION_RECEIPT_FAILED", "completion_receipt"
+                )
+                runlog.safe_event(
+                    "completion_receipt",
+                    "error",
+                    error_code="TICK_COMPLETION_RECEIPT_FAILED",
+                    message=str(exc)[:240],
+                )
         return guard_outcome.return_code
     base_cfg = guard_outcome.base_cfg
     args.accounts = guard_outcome.accounts
     args.default_account = guard_outcome.default_account
     bj_tz = guard_outcome.bj_tz
+    blocked_accounts = dict(getattr(guard_outcome, "blocked_accounts", None) or {})
     account_ids = [str(acct).strip() for acct in (args.accounts or []) if str(acct).strip()]
+    completion_accounts = list(
+        dict.fromkeys([*account_ids, *blocked_accounts.keys(), *load_shed_accounts])
+    )
     results: list[AccountResult] = []
 
     scheduler_outcome = build_tick_scheduler_context(
@@ -739,13 +837,37 @@ def main(
     )
     if not scheduler_outcome.should_continue:
         results.extend(scheduler_outcome.results)
+        if blocked_accounts:
+            tick_metrics["watchdog_blocked_accounts"] = blocked_accounts
+        tick_metrics["scan_outcomes"] = {
+            **{acct: False for acct in account_ids},
+            **{acct: False for acct in blocked_accounts},
+            **{acct: None for acct in load_shed_accounts},
+        }
+        final_rc = scheduler_outcome.return_code or (2 if blocked_accounts else 1)
         complete_tick_idempotency(
             status="failed",
             message=scheduler_outcome.message or "scheduler_failed",
             ok=False,
             error_code=scheduler_outcome.error_code or "SCHEDULER_FAILED",
+            rc=final_rc,
         )
-        return scheduler_outcome.return_code
+        try:
+            publish_completion(
+                tick_account_outcomes(tick_metrics),
+                final_rc,
+                inner_run_id=run_id,
+                accounts=completion_accounts,
+            )
+        except Exception as exc:
+            audit_helper.guard_mark_failure("TICK_COMPLETION_RECEIPT_FAILED", "completion_receipt")
+            runlog.safe_event(
+                "completion_receipt",
+                "error",
+                error_code="TICK_COMPLETION_RECEIPT_FAILED",
+                message=str(exc)[:240],
+            )
+        return final_rc
     assert scheduler_outcome.context is not None
     scheduler_context = scheduler_outcome.context
     markets_to_run = scheduler_context.markets_to_run
@@ -792,6 +914,51 @@ def main(
                  ) for account in account_ids)))
         )
         if not delivery_only_allowed:
+            if blocked_accounts:
+                blocked_code = _watchdog_blocked_error_code(blocked_accounts) or "OPEND_API_ERROR"
+                tick_metrics["watchdog_blocked_accounts"] = blocked_accounts
+                tick_metrics["scan_outcomes"] = {
+                    **{acct: None for acct in account_ids},
+                    **{acct: False for acct in blocked_accounts},
+                    **{acct: None for acct in load_shed_accounts},
+                }
+                runlog.safe_event(
+                    'run_end',
+                    'error',
+                    error_code=blocked_code,
+                    message=str(reason_global or 'opend_watchdog_partial_blocked'),
+                    data=_safe_runlog_data(
+                        {
+                            'reason': reason_global,
+                            'scheduler_decision': scheduler_decision,
+                            'accounts': account_ids,
+                            'watchdog_blocked_accounts': blocked_accounts,
+                            'run_workspace_created': False,
+                        }
+                    ),
+                )
+                complete_tick_idempotency(
+                    status='failed',
+                    message=blocked_code,
+                    ok=False,
+                    error_code=blocked_code,
+                    rc=2,
+                )
+                try:
+                    publish_completion(
+                        tick_account_outcomes(tick_metrics),
+                        2,
+                        inner_run_id=run_id,
+                        accounts=completion_accounts,
+                    )
+                except Exception as exc:
+                    audit_helper.guard_mark_failure("TICK_COMPLETION_RECEIPT_FAILED", "completion_receipt")
+                    runlog.safe_event("completion_receipt", "error", error_code="TICK_COMPLETION_RECEIPT_FAILED", message=str(exc)[:240])
+                publish_scheduler_skips(tuple(
+                    account for account in account_ids
+                    if scan_decision_by_account.get(account, {}).get("should_run") is False
+                ))
+                return 2
             runlog.safe_event(
                 'run_end',
                 'skip',
@@ -820,35 +987,89 @@ def main(
             scheduler_decisions_by_account=scheduler_decisions_by_account,
         )
         tick_metrics["delivery_only"] = True
-        notification_rc = _run_notification_with_post_delivery_fallback(
-            notification_request=_lazy("TickNotificationRequest")(
-                base=base,
-                repo_root=repo_root,
-                cfg_path=cfg_path,
-                state_path=state_path,
-                scheduler_schedule_key=str(scheduler_schedule_key),
-                base_cfg=base_cfg,
-                run_id=run_id,
-                runlog=runlog,
-                results=[],
-                tick_metrics=tick_metrics,
-                no_send=no_send,
-                bj_tz=bj_tz,
-                audit_helper=audit_helper,
-                vpy=vpy,
-                deadline=deadline,
-                cancelled=cancelled,
-                markets_to_run=markets_to_run,
-                scheduler_markets=scheduler_markets,
-                scheduler_decision=scheduler_decision,
-                account_ids=tuple(account_ids),
-                scheduler_decisions_by_account=scheduler_decisions_by_account,
-                delivery_only=True,
-                trigger_kind=trigger_kind,
-            ),
-            complete_tick_idempotency_fn=complete_tick_idempotency,
-            on_notification_outcome=lambda outcome: publish_notification_outcome(outcome, delivery_only_mode=True),
-        )
+        if blocked_accounts:
+            tick_metrics["watchdog_blocked_accounts"] = blocked_accounts
+            tick_metrics["scan_outcomes"] = {
+                **{acct: None for acct in account_ids},
+                **{acct: False for acct in blocked_accounts},
+                **{acct: None for acct in load_shed_accounts},
+            }
+        else:
+            tick_metrics.setdefault(
+                "scan_outcomes",
+                {
+                    **{acct: None for acct in account_ids},
+                    **{acct: None for acct in load_shed_accounts},
+                },
+            )
+        try:
+            notification_rc = _run_notification_with_post_delivery_fallback(
+                notification_request=_lazy("TickNotificationRequest")(
+                    base=base,
+                    repo_root=repo_root,
+                    cfg_path=cfg_path,
+                    state_path=state_path,
+                    scheduler_schedule_key=str(scheduler_schedule_key),
+                    base_cfg=base_cfg,
+                    run_id=run_id,
+                    runlog=runlog,
+                    results=[],
+                    tick_metrics=tick_metrics,
+                    no_send=no_send,
+                    bj_tz=bj_tz,
+                    audit_helper=audit_helper,
+                    vpy=vpy,
+                    deadline=deadline,
+                    cancelled=cancelled,
+                    markets_to_run=markets_to_run,
+                    scheduler_markets=scheduler_markets,
+                    scheduler_decision=scheduler_decision,
+                    account_ids=tuple(account_ids),
+                    scheduler_decisions_by_account=scheduler_decisions_by_account,
+                    delivery_only=True,
+                    trigger_kind=trigger_kind,
+                ),
+                complete_tick_idempotency_fn=complete_tick_idempotency,
+                on_notification_outcome=lambda outcome: publish_notification_outcome(outcome, delivery_only_mode=True),
+            )
+        except BaseException as exc:
+            terminal_rc = _terminal_exception_return_code(exc)
+            try:
+                publish_completion(
+                    tick_account_outcomes(tick_metrics),
+                    terminal_rc,
+                    inner_run_id=run_id,
+                    accounts=completion_accounts,
+                )
+            except Exception as receipt_exc:
+                runlog.safe_event(
+                    "completion_receipt",
+                    "degraded",
+                    message=str(receipt_exc)[:240],
+                )
+            raise
+        if blocked_accounts or notification_rc != 0:
+            try:
+                publish_completion(
+                    tick_account_outcomes(tick_metrics),
+                    notification_rc,
+                    inner_run_id=run_id,
+                    accounts=completion_accounts,
+                )
+            except Exception as exc:
+                audit_helper.guard_mark_failure("TICK_COMPLETION_RECEIPT_FAILED", "completion_receipt")
+                runlog.safe_event("completion_receipt", "error", error_code="TICK_COMPLETION_RECEIPT_FAILED", message=str(exc)[:240])
+                try:
+                    complete_tick_idempotency(
+                        status="failed",
+                        message=f"completion_receipt_failed: {exc}",
+                        ok=False,
+                        error_code="TICK_COMPLETION_RECEIPT_FAILED",
+                        rc=2,
+                    )
+                except Exception:
+                    pass
+                return 2
         if notification_rc == 0:
             publish_scheduler_skips(tuple(
                 account for account in account_ids
@@ -928,6 +1149,8 @@ def main(
         'sent': False,
         'reason': '',
     }
+    if blocked_accounts:
+        tick_metrics["watchdog_blocked_accounts"] = blocked_accounts
 
     account_count = len(account_ids)
     account_workers = _lazy("_resolve_account_run_max_workers")(base_cfg, account_count)
@@ -966,7 +1189,11 @@ def main(
     with _lazy("scan_blob_read_scope")():
         account_execution = _lazy("run_tick_account_execution")(account_execution_request)
     tick_metrics['accounts'].extend(account_execution.account_metrics)
-    tick_metrics["scan_outcomes"] = dict(account_execution.scan_outcomes)
+    tick_metrics["scan_outcomes"] = {
+        **dict(account_execution.scan_outcomes),
+        **{acct: False for acct in blocked_accounts},
+        **{acct: None for acct in load_shed_accounts},
+    }
     tick_metrics["required_data_prefetch_invocation_count"] = (
         account_execution.prefetch_invocation_count
     )
@@ -983,7 +1210,7 @@ def main(
 
     if experience:
         experience_ok = _experience_scan_completed(
-            requested_accounts=account_ids,
+            requested_accounts=completion_accounts,
             ran_pipeline_accounts=account_execution.ran_pipeline_accounts,
         )
         experience_reason = (
@@ -994,7 +1221,7 @@ def main(
         tick_metrics["executable"] = False
         tick_metrics["sent"] = False
         tick_metrics["reason"] = experience_reason
-        tick_metrics["requested_account_count"] = len(account_ids)
+        tick_metrics["requested_account_count"] = len(completion_accounts)
         tick_metrics["completed_account_count"] = len(
             account_execution.ran_pipeline_accounts
         )
@@ -1026,7 +1253,7 @@ def main(
                 {
                     "scan_mode": "experience",
                     "sent": False,
-                    "requested_account_count": len(account_ids),
+                    "requested_account_count": len(completion_accounts),
                     "completed_account_count": len(
                         account_execution.ran_pipeline_accounts
                     ),
@@ -1038,7 +1265,24 @@ def main(
             message=experience_reason,
             ok=experience_ok,
             error_code=(None if experience_ok else "EXPERIENCE_SCAN_FAILED"),
+            rc=(None if experience_ok else 2),
         )
+        if not experience_ok:
+            try:
+                publish_completion(
+                    tick_account_outcomes(tick_metrics),
+                    2,
+                    inner_run_id=run_id,
+                    accounts=completion_accounts,
+                )
+            except Exception as exc:
+                audit_helper.guard_mark_failure("TICK_COMPLETION_RECEIPT_FAILED", "completion_receipt")
+                runlog.safe_event(
+                    "completion_receipt",
+                    "error",
+                    error_code="TICK_COMPLETION_RECEIPT_FAILED",
+                    message=str(exc)[:240],
+                )
         if experience_ok:
             audit_helper.guard_mark_success()
         if _on_execution is not None:
@@ -1084,18 +1328,50 @@ def main(
         scheduled_scan_targets_by_account=account_execution.scheduled_scan_targets_by_account,
         trigger_kind=trigger_kind,
     )
-    rc = _run_notification_with_post_delivery_fallback(
-        notification_request=notification_request,
-        complete_tick_idempotency_fn=complete_tick_idempotency,
-        commit_scan_targets_fn=commit_scan_targets,
-        post_delivery_sidecars_fn=publish_post_delivery_sidecars_once,
-        on_notification_outcome=lambda outcome: publish_notification_outcome(outcome, delivery_only_mode=False),
-    )
     try:
-        publish_completion(tick_account_outcomes(tick_metrics), rc, inner_run_id=run_id, accounts=account_ids)
+        rc = _run_notification_with_post_delivery_fallback(
+            notification_request=notification_request,
+            complete_tick_idempotency_fn=complete_tick_idempotency,
+            commit_scan_targets_fn=commit_scan_targets,
+            post_delivery_sidecars_fn=publish_post_delivery_sidecars_once,
+            on_notification_outcome=lambda outcome: publish_notification_outcome(outcome, delivery_only_mode=False),
+        )
+    except BaseException as exc:
+        terminal_rc = _terminal_exception_return_code(exc)
+        try:
+            publish_completion(
+                tick_account_outcomes(tick_metrics),
+                terminal_rc,
+                inner_run_id=run_id,
+                accounts=completion_accounts,
+            )
+        except Exception as receipt_exc:
+            runlog.safe_event(
+                "completion_receipt",
+                "degraded",
+                message=str(receipt_exc)[:240],
+            )
+        raise
+    try:
+        publish_completion(
+            tick_account_outcomes(tick_metrics),
+            rc,
+            inner_run_id=run_id,
+            accounts=completion_accounts,
+        )
     except Exception as exc:
         audit_helper.guard_mark_failure("TICK_COMPLETION_RECEIPT_FAILED", "completion_receipt")
         runlog.safe_event("completion_receipt", "error", error_code="TICK_COMPLETION_RECEIPT_FAILED", message=str(exc)[:240])
+        try:
+            complete_tick_idempotency(
+                status="failed",
+                message=f"completion_receipt_failed: {exc}",
+                ok=False,
+                error_code="TICK_COMPLETION_RECEIPT_FAILED",
+                rc=2,
+            )
+        except Exception:
+            pass
         return 2
     if rc == 0:
         publish_scheduler_skips(tuple(
@@ -1124,14 +1400,22 @@ def _finish_delivery_only_notification(
     request: TickNotificationRequest, outcome: TickNotificationOutcome, *,
     sent_accounts: list[str], failures: list[Any], error_code: str | None,
 ) -> int:
-    rc = 2 if error_code and outcome.skip_reason else 1 if failures or error_code else 0
+    watchdog_blocked = request.tick_metrics.get("watchdog_blocked_accounts")
+    blocked_code = _watchdog_blocked_error_code(watchdog_blocked)
+    if blocked_code:
+        rc = 2
+        effective_error_code = error_code or blocked_code
+    else:
+        rc = 2 if error_code and outcome.skip_reason else 1 if failures or error_code else 0
+        effective_error_code = error_code or ("NOTIFY_FAILED" if failures else None)
     request.runlog.safe_event(
         "run_end", "error" if rc else "skip" if outcome.skip_reason else "ok",
-        error_code=error_code or ("NOTIFY_FAILED" if failures else None),
+        error_code=effective_error_code,
         data=_safe_runlog_data({
             "reason": outcome.skip_reason or "daily_brief_delivery_only",
             "delivery_only": True, "sent_accounts": sent_accounts,
             "notify_failures": failures, "notify_summary": outcome.notify_summary,
+            **({"watchdog_blocked_accounts": watchdog_blocked} if blocked_code else {}),
         }),
     )
     return rc
@@ -1155,14 +1439,44 @@ def _complete_tick_notification(
     complete_tick_idempotency_fn: Callable[..., None],
 ) -> None:
     if rc:
-        error_code = error_code or ("SCAN_FAILED" if scan_failures else "NOTIFY_FAILED")
-        request.audit_helper.guard_mark_failure(
-            error_code, "daily_brief_retry_guard" if outcome.error_code else "candidate_scan" if scan_failures else "tick_finalization",
+        watchdog_blocked = request.tick_metrics.get("watchdog_blocked_accounts")
+        blocked_code = _watchdog_blocked_error_code(watchdog_blocked)
+        non_watchdog_scan_failures = [
+            acct for acct in scan_failures
+            if not isinstance(watchdog_blocked, dict) or acct not in watchdog_blocked
+        ]
+        error_code = error_code or (
+            "SCAN_FAILED"
+            if non_watchdog_scan_failures
+            else blocked_code or ("SCAN_FAILED" if scan_failures else "NOTIFY_FAILED")
         )
-        complete_tick_idempotency_fn(
-            status="unsupported_failed" if outcome.error_code else "failed",
-            message=error_code, ok=False, error_code=error_code,
+        guard_stage = (
+            "daily_brief_retry_guard"
+            if outcome.error_code
+            else "candidate_scan"
+            if non_watchdog_scan_failures
+            else "opend_watchdog"
+            if blocked_code
+            else "candidate_scan"
+            if scan_failures
+            else "tick_finalization"
         )
+        watchdog_only_partial = (
+            bool(blocked_code)
+            and not outcome.error_code
+            and not non_watchdog_scan_failures
+            and not outcome.notify_failures
+        )
+        if not watchdog_only_partial:
+            request.audit_helper.guard_mark_failure(error_code, guard_stage)
+        idempotency_kwargs: dict[str, Any] = {
+            "status": "unsupported_failed" if outcome.error_code else "failed",
+            "message": error_code,
+            "ok": False,
+            "error_code": error_code,
+            "rc": rc,
+        }
+        complete_tick_idempotency_fn(**idempotency_kwargs)
     else:
         if outcome.skip_reason:
             complete_tick_idempotency_fn(
@@ -1183,6 +1497,8 @@ def _finish_tick_notification(
     """The Tick owner alone combines scan qualification with delivery facts."""
     sent_accounts = list(outcome.sent_accounts)
     failures = list(outcome.notify_failures)
+    if failures:
+        request.tick_metrics["notify_failures"] = failures
     scan_failures = _lazy("failed_scan_accounts")(request.tick_metrics)
     request.tick_metrics["scan_failure_notified_accounts"] = [
         account for account in outcome.failure_source_confirmed_accounts if account in scan_failures
@@ -1281,6 +1597,63 @@ def _commit_prepared_tick_scan_targets(
             )
 
 
+def _terminal_exception_return_code(exc: BaseException) -> int:
+    if isinstance(exc, KeyboardInterrupt):
+        return 130
+    if isinstance(exc, SystemExit):
+        if isinstance(exc.code, int) and not isinstance(exc.code, bool) and exc.code != 0:
+            return exc.code
+        return 2
+    return 2
+
+
+def _notification_failure_accounts(
+    request: TickNotificationRequest,
+    *,
+    skipped_prepare_accounts: Iterable[str] | None = None,
+) -> list[str]:
+    active_accounts = [
+        str(account or "").strip()
+        for account in request.account_ids
+        if str(account or "").strip()
+    ]
+    raw_skipped = (
+        skipped_prepare_accounts
+        if skipped_prepare_accounts is not None
+        else (request.tick_metrics.get("_delivery_prepare_skipped_accounts") or ())
+    )
+    skipped_prepare = {
+        str(account or "").strip().lower()
+        for account in raw_skipped
+        if str(account or "").strip()
+    }
+    if request.delivery_only:
+        remaining = [acct for acct in active_accounts if acct.lower() not in skipped_prepare]
+        return remaining or active_accounts
+    ran_pipeline = {
+        str(account or "").strip().lower()
+        for account in (request.ran_pipeline_accounts or ())
+        if str(account or "").strip()
+    }
+    scan_targets = {
+        str(account or "").strip().lower()
+        for account, target in (request.scheduled_scan_targets_by_account or {}).items()
+        if str(account or "").strip() and target and str(target).strip()
+    }
+    scan_outcomes = request.tick_metrics.get("scan_outcomes") or {}
+    participating = [
+        acct
+        for acct in active_accounts
+        if acct.lower() not in skipped_prepare
+        and (
+            acct.lower() in ran_pipeline
+            or acct.lower() in scan_targets
+            or scan_outcomes.get(acct) is not None
+        )
+    ]
+    return participating or [acct for acct in active_accounts if acct.lower() not in skipped_prepare] or active_accounts
+
+
 def _run_notification_with_post_delivery_fallback(
     *, notification_request: TickNotificationRequest,
     complete_tick_idempotency_fn: Callable[..., None],
@@ -1309,6 +1682,7 @@ def _run_notification_with_post_delivery_fallback_scoped(
 ) -> int:
     request = notification_request
     prepared_outcomes: dict[str, bool] = {}
+    delivery_prepare_skipped_accounts: list[str] = []
     stage = "validate_scan_targets"
     try:
         _validate_scheduled_scan_targets(request)
@@ -1322,6 +1696,10 @@ def _run_notification_with_post_delivery_fallback_scoped(
             stage = "prepare_notification"
             _prepare_daily_brief_notification = _lazy("_prepare_daily_brief_notification")
             preparation = _prepare_daily_brief_notification(request, brief_preparation=briefs)
+            popped_skipped = request.tick_metrics.pop("_delivery_prepare_skipped_accounts", None)
+            delivery_prepare_skipped_accounts = list(
+                getattr(preparation, "skipped_prepare_accounts", ()) or popped_skipped or ()
+            )
             prepare_outcome = "ok"
             request.runlog.safe_event("daily_brief_prepare", "ok")
         except BaseException as exc:
@@ -1352,6 +1730,32 @@ def _run_notification_with_post_delivery_fallback_scoped(
                 account: prepared_outcomes.get(account, False)
                 for account in request.ran_pipeline_accounts
             })
+        popped_skipped = request.tick_metrics.pop("_delivery_prepare_skipped_accounts", None)
+        if popped_skipped:
+            delivery_prepare_skipped_accounts = list(popped_skipped)
+        if stage in {"validate_scan_targets", "prepare_notification", "commit_scan_targets", "notify"} or (
+            stage == "prepare_daily_brief" and not request.ran_pipeline_accounts
+        ):
+            existing_failures = list(request.tick_metrics.get("notify_failures") or [])
+            already_recorded = {
+                str(item.get("account") or "").strip()
+                for item in existing_failures
+                if isinstance(item, dict) and str(item.get("account") or "").strip()
+            }
+            for account in _notification_failure_accounts(
+                request,
+                skipped_prepare_accounts=delivery_prepare_skipped_accounts,
+            ):
+                acct = str(account or "").strip()
+                if acct and acct not in already_recorded:
+                    existing_failures.append({
+                        "account": acct,
+                        "status": "error",
+                        "error_code": code,
+                        "detail": str(exc)[:240],
+                    })
+            request.tick_metrics["notify_failures"] = existing_failures
+        terminal_rc = _terminal_exception_return_code(exc)
         # Terminal evidence and cleanup do not consume the cancelled business
         # budget. Preserve the original exception even if evidence writing fails.
         try:
@@ -1362,9 +1766,15 @@ def _run_notification_with_post_delivery_fallback_scoped(
                 no_send=request.no_send, state_repo=state_repo, utc_now_fn=utc_now,
                 audit_fn=request.audit_helper.audit, safe_data_fn=_safe_runlog_data,
                 on_success=lambda: None, reason=code, error_code=code,
-                run_end_outcome="error", return_code=1,
+                run_end_outcome="error", return_code=terminal_rc,
             )
-            complete_tick_idempotency_fn(status="failed", message=str(exc), ok=False, error_code=code)
+            complete_tick_idempotency_fn(
+                status="failed",
+                message=str(exc),
+                ok=False,
+                error_code=code,
+                rc=terminal_rc,
+            )
         except Exception as terminal_exc:
             request.runlog.safe_event("finalize", "degraded", message=str(terminal_exc))
         raise

@@ -1255,6 +1255,7 @@ def test_delivery_only_blocks_retired_ai_payload_without_mutating_retry_state(
             "message": "legacy_ai_payload_retired",
             "ok": False,
             "error_code": "legacy_ai_payload_retired",
+            "rc": 2,
         }
     ]
 
@@ -1348,6 +1349,7 @@ def test_retired_ai_blocker_does_not_suppress_clean_account_delivery(
             "message": "legacy_ai_payload_retired",
             "ok": False,
             "error_code": "legacy_ai_payload_retired",
+            "rc": 1,
         }
     ]
     assert retry.request.audit_helper.failures == [
@@ -1776,6 +1778,7 @@ def test_multi_market_flow_records_terminal_failure_and_nonzero_exit(monkeypatch
         "message": "daily_brief_multi_market_delivery_unsupported",
         "ok": False,
         "error_code": "daily_brief_multi_market_delivery_unsupported",
+        "rc": 2,
     }]
 
 
@@ -1871,8 +1874,9 @@ def test_prepare_failure_records_start_error_and_reraises(monkeypatch, tmp_path,
     assert stages[-1]['data'] == {'error_type': error.__name__}
     latency = next(e for e in bundle.request.runlog.events if e['step'] == 'tick_latency')
     assert latency['data']['outcome'] == 'error'
+    expected_rc = 130 if error is KeyboardInterrupt else 2
     assert bundle.completions == [{"status": "failed", "message": "fixture failure", "ok": False,
-                                   "error_code": "DAILY_BRIEF_PREPARE_FAILED"}]
+                                   "error_code": "DAILY_BRIEF_PREPARE_FAILED", "rc": expected_rc}]
     assert bundle.request.audit_helper.successes == 0
 
 
@@ -2047,7 +2051,7 @@ def test_failed_scan_remains_failed_across_all_notification_paths(monkeypatch, t
     bundle = _request(tmp_path, run_id="failure-run", pipeline_ok=False, config=config,
                       no_send=path == "no_send", trigger_kind="manual" if path == "manual" else "scheduled")
     assert _run_flow(bundle.request) == 1
-    assert bundle.completions[-1] == {"status": "failed", "message": "SCAN_FAILED", "ok": False, "error_code": "SCAN_FAILED"}
+    assert bundle.completions[-1] == {"status": "failed", "message": "SCAN_FAILED", "ok": False, "error_code": "SCAN_FAILED", "rc": 1}
     assert bundle.request.audit_helper.successes == 0
     assert bundle.request.tick_metrics["scan_outcomes"] == {"lx": False}
     assert any(row["step"] == "run_end" and row["status"] == "error" for row in bundle.request.runlog.events)

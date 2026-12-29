@@ -86,6 +86,7 @@ def complete_tick_idempotency(
     ok: bool = True,
     error_code: str | None = None,
     account_outcomes: list[dict[str, Any]] | None = None,
+    rc: int | None = None,
     write_record_fn=state_repo.write_idempotency_record,
 ) -> None:
     payload: dict[str, Any] = {
@@ -103,6 +104,8 @@ def complete_tick_idempotency(
         payload["message"] = message
     if error_code:
         payload["error_code"] = str(error_code)
+    if rc is not None:
+        payload["rc"] = int(rc)
     write_record_fn(
         base,
         scope="tick_execution",
@@ -132,10 +135,12 @@ def tick_account_outcomes(tick_metrics: dict[str, Any]) -> list[dict[str, Any]]:
     for account, reliable in sorted((tick_metrics.get("scan_outcomes") or {}).items()):
         row: dict[str, Any] = {
             "account": account,
-            "scan_ok": reliable,
+            "scan_ok": reliable if type(reliable) is bool else None,
             "notify_failed": account in notify_failed,
             "failure_notification_confirmed": account in (tick_metrics.get("scan_failure_notified_accounts") or []),
         }
+        if reliable is None:
+            row["scan_status"] = "skipped"
         if account in notify_ambiguous:
             row["notify_ambiguous"] = True
         outcomes.append(row)
