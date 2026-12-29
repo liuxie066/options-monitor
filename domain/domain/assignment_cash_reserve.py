@@ -945,16 +945,16 @@ def reconcile_assignment_reserves(
     if not account_norm or not binding_norm:
         raise ValueError("account and binding are required")
 
-    prev = deepcopy(dict(previous)) if isinstance(previous, Mapping) else None
+    prev = previous if isinstance(previous, Mapping) else None
     if prev is not None and prev.get("binding") and prev.get("binding") != binding_norm:
         raise ValueError(f"assignment_reserve_binding_mismatch: {prev.get('binding')} != {binding_norm}")
 
-    records: dict[str, dict[str, Any]] = deepcopy(prev.get("records") or {}) if prev else {}
-    operations: dict[str, dict[str, Any]] = deepcopy(prev.get("operations") or {}) if prev else {}
+    records: dict[str, dict[str, Any]] = deepcopy(dict(prev.get("records") or {})) if prev else {}
+    operations: dict[str, dict[str, Any]] = deepcopy(dict(prev.get("operations") or {})) if prev else {}
     aborted_operations: dict[str, dict[str, Any]] = (
-        deepcopy(prev.get("aborted_operations") or {}) if prev else {}
+        deepcopy(dict(prev.get("aborted_operations") or {})) if prev else {}
     )
-    bootstrap = deepcopy(prev.get("bootstrap")) if (prev and isinstance(prev.get("bootstrap"), Mapping)) else None
+    bootstrap = deepcopy(dict(prev.get("bootstrap"))) if (prev and isinstance(prev.get("bootstrap"), Mapping)) else None
     has_durable_bootstrap = bool(bootstrap and bootstrap.get("completed_at_ms"))
     evidence_map = broker_evidence_by_event_id or {}
 

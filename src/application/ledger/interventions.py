@@ -767,9 +767,8 @@ def _futu_environment_binding_plan(
             or instrument.get("expiration_ymd") != event.contract_key.expiration_ymd
             or execution_instant_milliseconds(economic["occurred_at_utc"]) != event.event_time_ms):
         raise ValueError("Futu environment repair source deal economics mismatch")
-    preserved = deepcopy(before)
-    for key in ("trd_env", "futu_environment_provenance"):
-        preserved.setdefault("raw_payload", {}).pop(key, None)
+    preserved_raw = {k: v for k, v in raw.items() if k not in {"trd_env", "futu_environment_provenance"}}
+    preserved = {**before, "raw_payload": preserved_raw}
     preserved_hash = canonical_sha256(preserved)
     prior = raw.get("futu_environment_provenance")
     before_hash = _sha256_text(str(target["event_json"]))
@@ -790,17 +789,22 @@ def _futu_environment_binding_plan(
         raise ValueError("Futu environment repair provenance conflict")
     if bound_at_ms is None:
         return common | {"binding_status": "ready"}
-    after = deepcopy(before)
-    after["raw_payload"] = {**raw, "trd_env": "REAL", "futu_environment_provenance": {
-        "schema_version": "futu_environment_binding.v1", "binding_id": "futu_environment_binding_" + input_hash[:24],
-        "source": "opend_history", "reason": reason, "input_hash": input_hash,
-        "expected_before_sha256": before_hash, "preserved_payload_sha256": preserved_hash,
-        "bound_at_ms": bound_at_ms, "evidence": proof}}
-    before_outer, after_outer = deepcopy(before), deepcopy(after)
-    for payload in (before_outer, after_outer):
-        for key in ("trd_env", "futu_environment_provenance"):
-            payload.setdefault("raw_payload", {}).pop(key, None)
-    if before_outer != after_outer:
+    after = {
+        **before,
+        "raw_payload": {**raw, "trd_env": "REAL", "futu_environment_provenance": {
+            "schema_version": "futu_environment_binding.v1", "binding_id": "futu_environment_binding_" + input_hash[:24],
+            "source": "opend_history", "reason": reason, "input_hash": input_hash,
+            "expected_before_sha256": before_hash, "preserved_payload_sha256": preserved_hash,
+            "bound_at_ms": bound_at_ms, "evidence": proof}},
+    }
+    after_outer = {
+        **after,
+        "raw_payload": {
+            k: v for k, v in after["raw_payload"].items()
+            if k not in {"trd_env", "futu_environment_provenance"}
+        },
+    }
+    if preserved != after_outer:
         raise ValueError("Futu environment repair changed non-environment data")
     after_json = json.dumps(after, ensure_ascii=False, sort_keys=True)
     return common | {"binding_status": "ready", "after_json": after_json,

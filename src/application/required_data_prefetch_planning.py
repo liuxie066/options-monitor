@@ -29,6 +29,10 @@ from src.application.config_sections import (
 )
 from src.application.watchlist_runtime_config import resolve_watchlist_item_runtime_config
 from src.application.prefilters import apply_prefilters
+from src.application.payload_helpers import (
+    as_dict as _as_dict,
+    as_float_or_none as _to_float,
+)
 from src.application.close_advice_required_data import (
     finalize_close_advice_required_data_plan,
     resolve_position_fetch_binding,
@@ -40,6 +44,19 @@ from src.application.required_data_plan_identity import required_data_plan_id
 
 DEFAULT_STRIKE_EXPAND_PCT = 0.20
 DEFAULT_CALL_STRIKE_BUFFER_PCT = 0.02
+
+
+def _clone_config_with_watchlist(
+    config: dict[str, Any],
+    items: list[dict[str, Any]],
+) -> dict[str, Any]:
+    out = {
+        key: deepcopy(value)
+        for key, value in config.items()
+        if key not in {"symbols", "watchlist"}
+    }
+    set_watchlist_config(out, items)
+    return out
 
 
 def build_cross_account_prefetch_config(
@@ -134,9 +151,7 @@ def build_cross_account_prefetch_config(
                 warmup_call_only.append(resolved)
 
     source_items.sort(key=_stable_symbol_config_key)
-    out = deepcopy(base_config)
-    set_watchlist_config(out, source_items)
-    return out
+    return _clone_config_with_watchlist(base_config, source_items)
 
 
 def merge_close_advice_requirements_into_prefetch_config(
@@ -284,8 +299,7 @@ def merge_close_advice_requirements_into_prefetch_config(
         if list(item.get("_close_advice_position_requirements") or []):
             item["_close_advice_requirement_plan_hash"] = plan_hash
     source_items.sort(key=_stable_symbol_config_key)
-    out = deepcopy(candidate_config)
-    set_watchlist_config(out, source_items)
+    out = _clone_config_with_watchlist(candidate_config, source_items)
     out["_close_advice_required_data_diagnostics"] = diagnostics
     out["_close_advice_requirement_plan_hash"] = plan_hash
     return out, plan
@@ -306,9 +320,10 @@ def merge_wheel_requirements_into_prefetch_config(
         for item in resolve_watchlist_config(candidate_config)
         if isinstance(item, dict)
     ]
+    provider_name = resolve_market_data_provider(base_config).name
     by_route = {
         (canonical_symbol(item.get("symbol")) or _symbol_key(str(item.get("symbol") or "")),
-         _candidate_binding_tuple(item, provider=resolve_market_data_provider(base_config).name)): item
+         _candidate_binding_tuple(item, provider=provider_name)): item
         for item in items
     }
     normalized_allow = (
@@ -393,9 +408,7 @@ def merge_wheel_requirements_into_prefetch_config(
             by_route[(symbol, route)] = item
         item[f"_wheel_{direction}"] = demand
     items.sort(key=_stable_symbol_config_key)
-    out = deepcopy(candidate_config)
-    set_watchlist_config(out, items)
-    return out
+    return _clone_config_with_watchlist(candidate_config, items)
 
 
 def _candidate_binding_tuple(
@@ -988,18 +1001,5 @@ def _clone_strategy_kwargs(value: dict[str, Any]) -> dict[str, Any]:
 def _to_int(v: Any, default: int) -> int:
     try:
         return int(v)
-    except Exception:
+    except (TypeError, ValueError):
         return int(default)
-
-
-def _to_float(v: Any) -> float | None:
-    try:
-        if v in (None, ""):
-            return None
-        return float(v)
-    except Exception:
-        return None
-
-
-def _as_dict(v: Any) -> dict[str, Any]:
-    return v if isinstance(v, dict) else {}

@@ -524,14 +524,25 @@ def write_trade_attribution_decision(
     for event in [*wheel_events, *resolutions]:
         repo.append_wheel_event_once(event, conn=conn)
     runtime = run_position_projection_in_transaction(repo, events, conn=conn, mode="forced_full")
-    for group in {member[side].get("strategy_group_id") for member in members for side in ("before", "after")} - {None, ""}:
-        membership = resolve_combo_group_membership(group_id=group, account=account,
-            trade_events=repo.list_trade_events(conn=conn), projected_position_lots=repo.list_position_lots(conn=conn))
-        if membership.fact["status"] not in {"exact", "released"}:
-            raise ValueError("attribution final Combo membership is invalid")
+    stored = repo.list_trade_events(conn=conn)
+    combo_groups = {
+        member[side].get("strategy_group_id")
+        for member in members
+        for side in ("before", "after")
+    } - {None, ""}
+    if combo_groups:
+        projected_lots = repo.list_position_lots(conn=conn)
+        for group in combo_groups:
+            membership = resolve_combo_group_membership(
+                group_id=group,
+                account=account,
+                trade_events=stored,
+                projected_position_lots=projected_lots,
+            )
+            if membership.fact["status"] not in {"exact", "released"}:
+                raise ValueError("attribution final Combo membership is invalid")
     _finish_trade_event_decision_projection(repo, conn=conn, fence=fence, events=events,
         created_flags=runtime.created_flags)
-    stored = repo.list_trade_events(conn=conn)
     accepted: set[str] = set()
     current = lot_strategy_metadata_from_trade_events(stored, accepted_proof_event_ids=accepted)
     if any(member["proof_event_id"] not in accepted for member in members):

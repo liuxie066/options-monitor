@@ -626,11 +626,10 @@ def _copy_candidate_facts(facts, memo=None):
 
 
 def _invoke(operation, facts, *, frozen_facts=None, **kwargs):
-    supplied, arguments = _copy_candidate_facts(facts), deepcopy(kwargs)
+    supplied, arguments = _copy_candidate_facts(facts), _copy_candidate_facts(kwargs)
     before = _stable(supplied) if frozen_facts is None else frozen_facts
-    settings = deepcopy(arguments)
     result = operation(supplied, **arguments)
-    if _stable(supplied) != before or arguments != settings:
+    if _stable(supplied) != before or arguments != kwargs:
         raise ValueError("template mutated frozen facts or configuration")
     return result
 

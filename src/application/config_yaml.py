@@ -640,6 +640,8 @@ def _normalize_trade_intake_authoring(
 
 def _normalize_templates_authoring_keys(raw: Any, *, path: str) -> Any:
     if not isinstance(raw, dict):
+        if isinstance(raw, (str, int, float, bool, type(None))):
+            return raw
         return deepcopy(raw)
     out: dict[str, Any] = {}
     for raw_profile, raw_profile_cfg in raw.items():
@@ -705,6 +707,8 @@ def runtime_strategy_keys_to_yaml_authoring(raw: Any) -> Any:
         return out
     if isinstance(raw, list):
         return [runtime_strategy_keys_to_yaml_authoring(item) for item in raw]
+    if isinstance(raw, (str, int, float, bool, type(None))):
+        return raw
     return deepcopy(raw)
 
 

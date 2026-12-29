@@ -1897,6 +1897,14 @@ def _reconcile_source_completion(
     def settle_inbox(state, proposed, actions):
         nonlocal inbox_updated
         allowed = []
+        cached_ledger_events: list[dict[str, Any]] | None = None
+
+        def _ledger_events() -> list[dict[str, Any]]:
+            nonlocal cached_ledger_events
+            if cached_ledger_events is None:
+                cached_ledger_events = repo.list_trade_events()
+            return cached_ledger_events
+
         for action in actions:
             if not action.get("write_state"):
                 continue
@@ -1966,14 +1974,16 @@ def _reconcile_source_completion(
                             or (row.get("claim_id") and int(row.get("claim_until_ms") or 0) > int(time.time() * 1000))):
                         reason = "inbox_claim_or_review_pending"
                         break
+                    completed_events: list[dict[str, Any]] | None = None
                     if action["reason"] == "ledger_event_already_recorded":
-                        proven = bool(completed_ledger_execution_events(repo.list_trade_events(), deal))
+                        completed_events = completed_ledger_execution_events(_ledger_events(), deal)
+                        proven = bool(completed_events)
                     else:
                         proven = reconciled_source_matches_deal(action, deal)
                     if not proven:
                         reason = "inbox_economic_evidence_unproven"
                         break
-                    matches.append((row, deal))
+                    matches.append((row, deal, completed_events))
                 except Exception as exc:
                     row_evidence_error = True
                     deferred.append({"deal_id": key, "reason": "inbox_row_evidence_error",
@@ -1985,7 +1995,7 @@ def _reconcile_source_completion(
             # The repo lock prevents new economic claims while each Inbox observation is checked.
             try:
                 if apply_changes:
-                    for row, deal in matches:
+                    for row, deal, completed_events in matches:
                         result = {
                             "status": "applied", "reason": action["reason"],
                             "account": deal.internal_account, "deal_id": deal.deal_id,
@@ -1997,7 +2007,11 @@ def _reconcile_source_completion(
                             }},
                         }
                         if action["reason"] == "ledger_event_already_recorded":
-                            complete = completed_ledger_execution_events(repo.list_trade_events(), deal)
+                            complete = (
+                                completed_events
+                                if completed_events is not None
+                                else completed_ledger_execution_events(_ledger_events(), deal)
+                            )
                             # Reconciliation proof must survive order metadata enrichment.
                             # Identity/quantity live on the operation; mutable source evidence
                             # is revalidated above rather than frozen into this retry result.
