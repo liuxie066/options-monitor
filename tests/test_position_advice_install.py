@@ -1,4 +1,4 @@
-"""Offline installer fixtures exercise the actual shell option and release cwd."""
+"""Offline installer fixtures verify --with-position-advice compatibility no-op and legacy source support."""
 from __future__ import annotations
 
 from pathlib import Path
@@ -9,14 +9,16 @@ import pytest
 from tests.test_install_script import _installer_env, _run_installer
 
 
-def _advice_installer_env(tmp_path: Path):
+def _advice_installer_env(tmp_path: Path, *, legacy_package: bool = False):
     env = _installer_env(tmp_path)
     env["FAKE_DEV_INSTALL_LOG"] = str(tmp_path / "pm-install.log")
     env["FAKE_ADVICE_INSTALL_LOG"] = str(tmp_path / "advice-install.log")
     tools = tmp_path / "fake-bin"
     git = tools / "git"
-    git.write_text(git.read_text() + '''
+    if legacy_package:
+        git.write_text(git.read_text() + '''
 mkdir -p "$dest/plugins/position-advice"
+printf '[project]\\nname = "om-position-advice-plugin"\\nversion = "0.1.0"\\n' > "$dest/plugins/position-advice/pyproject.toml"
 printf 'target advice package\\n' > "$dest/plugins/position-advice/package-fixture"
 printf './plugins/position-advice\\n' >> "$dest/requirements/dev.txt"
 ''')
@@ -26,38 +28,50 @@ printf './plugins/position-advice\\n' >> "$dest/requirements/dev.txt"
         needle = 'if [[ "$*" == *"/requirements/dev.txt"* ]]; then\n'
         text = text.replace(needle, '''if [[ "$*" == *"./plugins/position-advice"* || "$*" == *"/requirements/dev.txt"* ]]; then
   [[ "${FAKE_ADVICE_INSTALL_FAIL:-0}" != "1" ]] || exit 44
-  cat ./plugins/position-advice/package-fixture > "${FAKE_ADVICE_INSTALL_LOG:?}" || exit 34
+  if [[ -f ./plugins/position-advice/package-fixture ]]; then
+    cat ./plugins/position-advice/package-fixture > "${FAKE_ADVICE_INSTALL_LOG:?}" || exit 34
+  fi
 fi
 ''' + needle)
         python.write_text(text)
     return env
 
 
-def test_advice_install_requires_source_before_bundle_download(tmp_path):
-    env = _advice_installer_env(tmp_path)
-    prefix = tmp_path / "apps/options-monitor"
-    script = Path(__file__).resolve().parents[1] / "scripts/install.sh"
-    result = subprocess.run(
-        ["bash", str(script), "--version", "v9.9.9", "--prefix", str(prefix),
-         "--with-position-advice"], env=env, text=True, capture_output=True,
-    )
-    assert result.returncode != 0
-    assert "--with-position-advice requires explicit --source mode" in result.stderr
-    assert not prefix.exists()
+def test_with_position_advice_is_compatibility_noop_in_default_and_source_modes(tmp_path):
+    env = _advice_installer_env(tmp_path, legacy_package=False)
+    # In --source mode on a built-in release (no plugins/position-advice/pyproject.toml),
+    # --with-position-advice succeeds as a compatibility no-op without pip-installing or enabling config.
+    result = _run_installer(tmp_path, "--with-position-advice", env=env)
+    assert result.returncode == 0, result.stdout + result.stderr
     assert not Path(env["FAKE_ADVICE_INSTALL_LOG"]).exists()
+    release = tmp_path / "apps/options-monitor/current"
+    assert not (release / "config.yaml").exists()
+    assert not (release / "config.us.json").exists()
+
+    # In default uv mode, --with-position-advice no longer fails preflight with --source mode error.
+    prefix_uv = tmp_path / "apps/options-monitor-uv"
+    script = Path(__file__).resolve().parents[1] / "scripts/install.sh"
+    uv_check = subprocess.run(
+        ["bash", str(script), "--version", "v9.9.9", "--prefix", str(prefix_uv),
+         "--with-position-advice", "--help"],
+        env=env, text=True, capture_output=True,
+    )
+    assert uv_check.returncode == 0
+    assert "--with-position-advice" in uv_check.stdout
+    assert "no-op" in uv_check.stdout
 
 
 @pytest.mark.parametrize("args,installed", [
     ([], False), (["--with-position-advice"], True), (["--with-dev"], True),
     (["--with-dev", "--with-position-advice"], True),
 ])
-def test_optional_advice_install_is_explicit_and_relative_to_release(monkeypatch, tmp_path, args, installed):
+def test_legacy_release_source_install_still_honors_with_position_advice(monkeypatch, tmp_path, args, installed):
     caller = tmp_path / "caller"
     decoy = caller / "plugins/position-advice"
     decoy.mkdir(parents=True)
     (decoy / "package-fixture").write_text("wrong package from caller\n")
     monkeypatch.chdir(caller)
-    env = _advice_installer_env(tmp_path)
+    env = _advice_installer_env(tmp_path, legacy_package=True)
     result = _run_installer(tmp_path, *args, env=env)
     assert result.returncode == 0, result.stdout + result.stderr
     log = tmp_path / "advice-install.log"
@@ -69,8 +83,8 @@ def test_optional_advice_install_is_explicit_and_relative_to_release(monkeypatch
     assert not (release / "config.us.json").exists()
 
 
-def test_advice_install_failure_preserves_current_release_and_wrappers(tmp_path):
-    env = _advice_installer_env(tmp_path)
+def test_legacy_advice_install_failure_preserves_current_release_and_wrappers(tmp_path):
+    env = _advice_installer_env(tmp_path, legacy_package=True)
     first = _run_installer(tmp_path, env=env)
     assert first.returncode == 0, first.stdout + first.stderr
     current = tmp_path / "apps/options-monitor/current"

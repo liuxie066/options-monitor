@@ -321,8 +321,28 @@ def test_validation_executes_installed_package_against_target_core(
 ):
     previous, target, current, events = transition
     root = Path(__file__).resolve().parents[1]
-    for name in ("portfolio_management.py", "portfolio_management_contract.py", "plugin_runtime.py"):
+    for name in ("portfolio_management.py", "portfolio_management_contract.py", "plugin_runtime.py", "position_advice_plugin.py"):
         shutil.copyfile(root / "src/application" / name, target / "src/application" / name)
+    for rel in (
+        "domain/__init__.py",
+        "domain/domain/__init__.py",
+        "domain/domain/close_advice.py",
+        "domain/domain/close_advice_contracts.py",
+        "domain/domain/option_position_identity.py",
+        "domain/domain/trade_contract_identity.py",
+        "domain/domain/symbol_identity.py",
+        "domain/domain/money.py",
+        "domain/domain/expiration_dates.py",
+    ):
+        dst = target / rel
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(root / rel, dst)
+    shutil.copytree(
+        root / "domain/domain/position_advice",
+        target / "domain/domain/position_advice",
+        dirs_exist_ok=True,
+        ignore=shutil.ignore_patterns("__pycache__"),
+    )
     site = current.parent / "isolated-site"
     site.mkdir()
     if installed:

@@ -23,7 +23,17 @@ from typing import Any, Callable
 from src.application import plugin_distribution, runtime_bundle
 from src.application.agent_tool_contracts import AgentToolError
 from src.application.file_locks import single_instance_lock
-from src.application.plugin_runtime import PLUGINS, read_managed_plugin, read_source_plugin, source_plugin_store
+from src.application.plugin_runtime import (
+    PLUGINS,
+    external_plugin_ids,
+    is_builtin_plugin,
+    parse_release_plugin_catalog,
+    plugin_store,
+    read_managed_plugin,
+    read_source_plugin,
+    release_plugin_catalog,
+    source_plugin_store,
+)
 
 from src.application.release_target import compare_versions, parse_version, resolve_upgrade_target
 from src.application.runtime_config_freshness import (
@@ -1643,11 +1653,45 @@ def _prepare_runtime_configs_for_release(
     releases_root: Path,
     run_cmd: Callable[..., Any],
     operations: list[dict[str, Any]],
+    position_advice_migration: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     profile = _load_service_profile(runtime_root)
     targets = _profile_runtime_config_targets(profile)
     bot_target = _profile_bot_config_target(profile, runtime_root=runtime_root)
-    if not targets and bot_target is None:
+    migration = position_advice_migration or {}
+    yaml_docs: dict[str, dict[str, Any]] = dict(migration.get("_yaml_docs") or {})
+    runtime_json_updates: dict[str, dict[str, Any]] = dict(migration.get("_runtime_json_updates") or {})
+    extra_yaml_targets: list[dict[str, str]] = list(migration.get("_yaml_rebuild_targets") or [])
+    discovered_bot_targets: list[dict[str, str]] = list(migration.get("_yaml_bot_targets") or [])
+    if not targets and not profile.get("config_authoring") and not extra_yaml_targets:
+        try:
+            extra_yaml_targets, discovered_bot_targets = _discover_no_profile_authoring_targets(
+                previous_dir=previous_dir,
+                runtime_root=runtime_root,
+                profile=profile,
+            )
+        except ServiceTransitionError as exc:
+            raise RuntimeConfigPrepareError(
+                str(exc),
+                remediation=[f"inspect_runtime_configs: {runtime_root}"],
+            ) from exc
+    if extra_yaml_targets:
+        seen_markets = {str(item.get("market") or "").strip().lower() for item in targets}
+        for extra in extra_yaml_targets:
+            if str(extra.get("market") or "").strip().lower() not in seen_markets:
+                targets.append(dict(extra))
+    bot_targets: list[dict[str, str]] = []
+    seen_bot_paths: set[Path] = set()
+    for candidate_bot in ([bot_target] if bot_target is not None else []) + list(discovered_bot_targets):
+        if not isinstance(candidate_bot, dict) or not candidate_bot.get("config_path"):
+            continue
+        resolved_bot = Path(str(candidate_bot["config_path"])).expanduser().resolve()
+        if resolved_bot not in seen_bot_paths:
+            seen_bot_paths.add(resolved_bot)
+            bot_targets.append(dict(candidate_bot))
+    if bot_target is None and bot_targets:
+        bot_target = bot_targets[0]
+    if not targets and not bot_targets and not yaml_docs and not runtime_json_updates:
         return {"status": "skipped", "reason": "service profile has no runtime config targets"}
 
     staging_root = runtime_root / "upgrade_staging" / f"{previous_dir.name}-to-{target_dir.name}"
@@ -1655,30 +1699,67 @@ def _prepare_runtime_configs_for_release(
         shutil.rmtree(staging_root)
     staged_root = staging_root / "desired"
     staged_root.mkdir(parents=True, exist_ok=True)
+    os.chmod(staging_root, 0o700)
+    os.chmod(staged_root, 0o700)
     staged_targets: list[dict[str, str]] = []
     artifacts: list[dict[str, str]] = []
+    yaml_retargets: dict[str, str] = {}
+    staged_yaml_by_live: dict[str, str] = {}
+    if yaml_docs:
+        import yaml
+
+        for index, (live_yaml_str, updated_doc) in enumerate(sorted(yaml_docs.items())):
+            live_yaml = Path(live_yaml_str).expanduser().resolve()
+            staged_yaml = staged_root / f"migrated-{index}-{live_yaml.name}"
+            yaml_bytes = yaml.safe_dump(updated_doc, sort_keys=False, allow_unicode=True).encode("utf-8")
+            _write_private_bytes(staged_yaml, yaml_bytes, mode=0o600)
+            staged_yaml_by_live[str(live_yaml)] = str(staged_yaml)
+            yaml_retargets[str(staged_yaml)] = str(live_yaml)
+            artifacts.append(
+                {
+                    "kind": "config_yaml",
+                    "live_path": str(live_yaml),
+                    "staged_path": str(staged_yaml),
+                }
+            )
     for item in targets:
         live_path = Path(item["config_path"]).expanduser()
         staged_path = staged_root / f"{item['market']}-{live_path.name}"
-        staged_targets.append({**item, "config_path": str(staged_path)})
+        target_entry = {**item, "config_path": str(staged_path)}
+        live_yaml_str = ""
+        built_yaml_str = ""
+        if item.get("source") == "yaml" and item.get("config_yaml"):
+            live_yaml_str = str(Path(item["config_yaml"]).expanduser().resolve())
+            built_yaml_str = staged_yaml_by_live.get(live_yaml_str, live_yaml_str)
+            target_entry["config_yaml"] = built_yaml_str
+        staged_targets.append(target_entry)
         artifacts.append(
             {
                 "kind": "runtime_config",
                 "market": item["market"],
                 "live_path": str(live_path),
                 "staged_path": str(staged_path),
+                **({"live_yaml": live_yaml_str, "built_yaml": built_yaml_str} if live_yaml_str else {}),
             }
         )
-    staged_bot_target: dict[str, str] | None = None
-    if bot_target is not None:
-        bot_live_path = Path(bot_target["config_path"]).expanduser()
-        bot_staged_path = staged_root / f"assistant-{bot_live_path.name}"
-        staged_bot_target = {**bot_target, "config_path": str(bot_staged_path)}
+    staged_bot_targets: list[dict[str, str]] = []
+    for bot_idx, b_item in enumerate(bot_targets):
+        bot_live_path = Path(b_item["config_path"]).expanduser()
+        bot_staged_path = staged_root / f"assistant-{bot_idx}-{bot_live_path.name}"
+        staged_bot_entry = {**b_item, "config_path": str(bot_staged_path)}
+        bot_live_yaml = ""
+        bot_built_yaml = ""
+        if b_item.get("config_yaml"):
+            bot_live_yaml = str(Path(b_item["config_yaml"]).expanduser().resolve())
+            bot_built_yaml = staged_yaml_by_live.get(bot_live_yaml, bot_live_yaml)
+            staged_bot_entry["config_yaml"] = bot_built_yaml
+        staged_bot_targets.append(staged_bot_entry)
         artifacts.append(
             {
                 "kind": "bot_config",
                 "live_path": str(bot_live_path),
                 "staged_path": str(bot_staged_path),
+                **({"live_yaml": bot_live_yaml, "built_yaml": bot_built_yaml} if bot_live_yaml else {}),
             }
         )
 
@@ -1689,18 +1770,63 @@ def _prepare_runtime_configs_for_release(
         operations=operations,
         phase="pre_switch",
     )
-    bot_rebuilt = _rebuild_bot_config(
-        target=staged_bot_target,
-        cwd=target_dir,
-        run_cmd=run_cmd,
-        operations=operations,
-        phase="pre_switch",
-    )
-    for artifact in artifacts:
-        _retarget_staged_rebuild_command(
-            staged_path=Path(artifact["staged_path"]),
-            live_path=Path(artifact["live_path"]),
+    bot_rebuilt_items: list[dict[str, str]] = []
+    for staged_bot_entry in staged_bot_targets:
+        built_item = _rebuild_bot_config(
+            target=staged_bot_entry,
+            cwd=target_dir,
+            run_cmd=run_cmd,
+            operations=operations,
+            phase="pre_switch",
         )
+        if built_item is not None:
+            bot_rebuilt_items.append(built_item)
+    bot_rebuilt = bot_rebuilt_items[0] if bot_rebuilt_items else None
+    for artifact in artifacts:
+        if artifact.get("kind") in {"runtime_config", "bot_config"}:
+            _retarget_staged_rebuild_command(
+                staged_path=Path(artifact["staged_path"]),
+                live_path=Path(artifact["live_path"]),
+                yaml_retargets=yaml_retargets,
+                repo_root=target_dir,
+                kind=str(artifact["kind"]),
+                market=artifact.get("market"),
+                live_yaml=Path(artifact["live_yaml"]) if artifact.get("live_yaml") else None,
+                built_yaml=Path(artifact["built_yaml"]) if artifact.get("built_yaml") else None,
+            )
+
+    standalone_migrated: list[dict[str, str]] = []
+    for market, update in sorted(runtime_json_updates.items()):
+        live_path = Path(str(update["config_path"])).expanduser().resolve()
+        try:
+            payload = json.loads(live_path.read_text(encoding="utf-8"))
+        except Exception as exc:
+            raise RuntimeConfigPrepareError(
+                f"standalone runtime config unreadable during migration: {live_path}",
+                remediation=[f"inspect_runtime_config: {live_path}"],
+            ) from exc
+        if not isinstance(payload, dict):
+            raise RuntimeConfigPrepareError(
+                f"standalone runtime config must be an object: {live_path}",
+                remediation=[f"inspect_runtime_config: {live_path}"],
+            )
+        advice = dict(payload.get("close_advice") or {}) if isinstance(payload.get("close_advice"), dict) else {}
+        advice["enabled"] = bool(update["desired_enabled"])
+        payload["close_advice"] = advice
+        staged_path = staged_root / f"migrated-json-{market}-{live_path.name}"
+        _write_json_atomic_file(staged_path, payload)
+        artifacts.append(
+            {
+                "kind": "standalone_runtime_config",
+                "market": market,
+                "live_path": str(live_path),
+                "staged_path": str(staged_path),
+            }
+        )
+        standalone_migrated.append(
+            {"market": market, "config_path": str(live_path), "source": "standalone_json", "phase": "pre_switch"}
+        )
+
     manifest_path = staging_root / "manifest.json"
     _write_json_atomic_file(
         manifest_path,
@@ -1718,6 +1844,7 @@ def _prepare_runtime_configs_for_release(
         "status": "prepared",
         "targets": targets,
         "bot_target": bot_target,
+        "standalone_migrated": standalone_migrated,
         "staging_root": str(staging_root),
         "manifest_path": str(manifest_path),
         "artifacts": artifacts,
@@ -1728,14 +1855,45 @@ def _prepare_runtime_configs_for_release(
     }
 
 
-def _write_json_atomic_file(path: Path, payload: dict[str, Any]) -> None:
+def _write_private_bytes(
+    path: Path,
+    payload: bytes,
+    *,
+    mode: int = 0o600,
+    suffix: str = ".tmp",
+) -> None:
+    """Atomically write bytes with explicit permissions (never widening under umask 022)."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f".{path.name}.tmp")
-    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-    os.replace(tmp, path)
+    fd, raw_tmp = tempfile.mkstemp(prefix=f".{path.name}.", suffix=suffix, dir=str(path.parent))
+    tmp = Path(raw_tmp)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.chmod(tmp, mode)
+        os.replace(tmp, path)
+    finally:
+        if tmp.exists():
+            tmp.unlink(missing_ok=True)
 
 
-def _retarget_staged_rebuild_command(*, staged_path: Path, live_path: Path) -> None:
+def _write_json_atomic_file(path: Path, payload: dict[str, Any], *, mode: int = 0o600) -> None:
+    data = (json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    _write_private_bytes(path, data, mode=mode)
+
+
+def _retarget_staged_rebuild_command(
+    *,
+    staged_path: Path,
+    live_path: Path,
+    yaml_retargets: dict[str, str] | None = None,
+    repo_root: Path | None = None,
+    kind: str | None = None,
+    market: str | None = None,
+    live_yaml: Path | None = None,
+    built_yaml: Path | None = None,
+) -> None:
     try:
         payload = json.loads(staged_path.read_text(encoding="utf-8"))
     except Exception as exc:
@@ -1748,11 +1906,53 @@ def _retarget_staged_rebuild_command(*, staged_path: Path, live_path: Path) -> N
             f"staged runtime config must be a JSON object: {staged_path}",
             remediation=[f"inspect_staged_config: {staged_path}"],
         )
+    if live_yaml is not None and repo_root is not None:
+        from src.application.config_authoring_transaction import (
+            _retarget_bot_metadata,
+            _retarget_runtime_metadata,
+        )
+
+        sha_source = built_yaml if (built_yaml is not None and built_yaml.is_file()) else live_yaml
+        if sha_source.is_file():
+            source_sha = hashlib.sha256(sha_source.read_bytes()).hexdigest()
+            if kind == "runtime_config" and market:
+                _retarget_runtime_metadata(
+                    payload,
+                    repo_root=repo_root,
+                    source_path=live_yaml,
+                    source_sha=source_sha,
+                    output_path=live_path,
+                    market=str(market),
+                )
+            elif kind == "bot_config":
+                _retarget_bot_metadata(
+                    payload,
+                    repo_root=repo_root,
+                    source_path=live_yaml,
+                    source_sha=source_sha,
+                    output_path=live_path,
+                )
     generated = payload.get(GENERATED_KEY)
     if isinstance(generated, dict):
         command = str(generated.get("rebuild_command") or "")
         if command:
-            generated["rebuild_command"] = command.replace(str(staged_path), str(live_path))
+            command = command.replace(str(staged_path), str(live_path))
+            for staged_yaml, target_yaml in (yaml_retargets or {}).items():
+                command = command.replace(staged_yaml, target_yaml)
+            generated["rebuild_command"] = command
+        for staged_yaml, target_yaml in (yaml_retargets or {}).items():
+            if generated.get("config_yaml_path") == staged_yaml:
+                generated["config_yaml_path"] = target_yaml
+            sources = generated.get("sources")
+            if isinstance(sources, list):
+                for source_entry in sources:
+                    if isinstance(source_entry, dict) and source_entry.get("path") == staged_yaml:
+                        source_entry["path"] = target_yaml
+    resolved = payload.get("_resolved")
+    if isinstance(resolved, dict):
+        for staged_yaml, target_yaml in (yaml_retargets or {}).items():
+            if resolved.get("config_yaml_path") == staged_yaml:
+                resolved["config_yaml_path"] = target_yaml
     _write_json_atomic_file(staged_path, payload)
 
 
@@ -1776,6 +1976,7 @@ def _commit_prepared_runtime_configs(
     }
     _write_json_atomic_file(manifest_path, manifest)
     try:
+        os.chmod(backup_root, 0o700)
         for index, raw in enumerate(prepared.get("artifacts") or []):
             artifact = dict(raw)
             staged_path = Path(str(artifact["staged_path"]))
@@ -1784,15 +1985,15 @@ def _commit_prepared_runtime_configs(
                 raise RuntimeError(f"staged config missing: {staged_path}")
             live_path.parent.mkdir(parents=True, exist_ok=True)
             existed = live_path.exists()
+            live_mode = (live_path.stat().st_mode & 0o777) if existed else 0o600
             backup_path = backup_root / f"{index}-{live_path.name}"
             if existed:
-                shutil.copy2(live_path, backup_path)
-            temp_path = live_path.with_name(f".{live_path.name}.upgrade-tmp")
-            shutil.copy2(staged_path, temp_path)
-            os.replace(temp_path, live_path)
+                _write_private_bytes(backup_path, live_path.read_bytes(), mode=live_mode & 0o600, suffix=".tmp")
+            _write_private_bytes(live_path, staged_path.read_bytes(), mode=live_mode, suffix=".upgrade-tmp")
             item = {
                 **artifact,
                 "existed_before": existed,
+                "live_mode": live_mode,
                 "backup_path": str(backup_path) if existed else None,
             }
             committed.append(item)
@@ -1806,6 +2007,8 @@ def _commit_prepared_runtime_configs(
             )
             manifest["committed"] = committed
             _write_json_atomic_file(manifest_path, manifest)
+        manifest["state"] = "committed"
+        _write_json_atomic_file(manifest_path, manifest)
     except Exception as exc:
         restore = _restore_committed_runtime_configs(
             commit={"status": "committing", "manifest_path": str(manifest_path), "artifacts": committed},
@@ -1818,8 +2021,6 @@ def _commit_prepared_runtime_configs(
                 *([f"manual_restore_required: {item}" for item in restore.get("errors") or []]),
             ],
         ) from exc
-    manifest["state"] = "committed"
-    _write_json_atomic_file(manifest_path, manifest)
     return {
         "status": "committed",
         "manifest_path": str(manifest_path),
@@ -1842,9 +2043,10 @@ def _restore_committed_runtime_configs(
                 backup_path = Path(backup_raw)
                 if not backup_path.is_file():
                     raise RuntimeError(f"backup missing: {backup_path}")
-                temp_path = live_path.with_name(f".{live_path.name}.restore-tmp")
-                shutil.copy2(backup_path, temp_path)
-                os.replace(temp_path, live_path)
+                restore_mode = artifact.get("live_mode")
+                if not isinstance(restore_mode, int):
+                    restore_mode = (backup_path.stat().st_mode & 0o777) or 0o600
+                _write_private_bytes(live_path, backup_path.read_bytes(), mode=restore_mode, suffix=".restore-tmp")
             else:
                 live_path.unlink(missing_ok=True)
         except Exception as exc:
@@ -1915,6 +2117,22 @@ def _validate_committed_runtime_configs(
                 remediation=[f"inspect_bot_config: {path}"],
             )
         operations.append({"operation": "validate_bot_config", "path": str(path), "ok": True})
+    for item in prepared.get("standalone_migrated") or []:
+        path = Path(str(item["config_path"]))
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+        except Exception as exc:
+            raise RuntimeConfigPrepareError(
+                f"committed migrated runtime config is invalid: {path}",
+                remediation=[f"inspect_runtime_config: {path}"],
+            ) from exc
+        if not isinstance(payload, dict):
+            raise RuntimeConfigPrepareError(
+                f"committed migrated runtime config must be an object: {path}",
+                remediation=[f"inspect_runtime_config: {path}"],
+            )
+        operations.append({"operation": "validate_standalone_runtime_config", "path": str(path), "ok": True})
+        validated.append({"market": str(item["market"]), "config_path": str(path), "phase": "post_switch"})
     return validated
 
 
@@ -2010,7 +2228,8 @@ def _prepare_source_plugins(
 ) -> list[dict[str, Any]]:
     results = []
     store = source_plugin_store(target_dir)
-    for plugin_id in PLUGINS:
+    target_external = external_plugin_ids(repo_root=target_dir) or tuple(PLUGINS)
+    for plugin_id in target_external:
         obsolete = store / plugin_id
         if plugin_id not in selected and obsolete.exists():
             # Preserve previous staged files while removing this release's selection.
@@ -2018,8 +2237,9 @@ def _prepare_source_plugins(
     if not selected:
         return results
     store.mkdir(parents=True, exist_ok=True)
+    target_catalog = release_plugin_catalog(target_dir) or PLUGINS
     for plugin_id in selected:
-        item = PLUGINS[plugin_id]
+        item = target_catalog.get(plugin_id) or PLUGINS[plugin_id]
         package = target_dir / "plugins" / item["source"]
         fingerprint = _source_plugin_fingerprint(package)
         version = tomllib.loads((package / "pyproject.toml").read_text())["project"]["version"]
@@ -2646,17 +2866,17 @@ def _provider_catalog_supported(release_dir: Path) -> bool:
     if not path.is_file():
         return False
     try:
-        tree = ast.parse(path.read_text())
-        value = next(node.value for node in tree.body if isinstance(node, ast.Assign)
-                     and any(isinstance(target, ast.Name) and target.id == "PLUGINS" for target in node.targets))
-        catalog = ast.literal_eval(value)
+        _schema_version, catalog = parse_release_plugin_catalog(path)
         present = set(PROVIDER_PLUGINS) & set(catalog)
         if not present:
             # A release predating the provider packages only carries the plugins
             # that existed then, so today's catalog may be a strict superset.
             legacy = set(PLUGINS) - set(PROVIDER_PLUGINS)
             if not catalog or not set(catalog) <= legacy or any(
-                any(catalog[key].get(field) != PLUGINS[key][field] for field in ("distribution", "module"))
+                any(
+                    catalog[key].get(field) not in {PLUGINS[key][field], PLUGINS[key].get(f"legacy_{field}")}
+                    for field in ("distribution", "module")
+                )
                 for key in catalog
             ):
                 raise ValueError("unrecognized legacy plugin catalog")
@@ -2777,7 +2997,10 @@ def _validate_rollback_pip_providers(
 
 def _managed_plugin_selection(release_dir: Path) -> list[str]:
     selected = []
-    for plugin_id in PLUGINS:
+    catalog_ids = external_plugin_ids(repo_root=release_dir) or tuple(
+        key for key in PLUGINS if not is_builtin_plugin(key)
+    )
+    for plugin_id in catalog_ids:
         try:
             if read_managed_plugin(release_dir, plugin_id) is not None:
                 selected.append(plugin_id)
@@ -2878,6 +3101,838 @@ def _legacy_pm_enabled(*, previous_dir: Path, runtime_root: Path) -> bool:
     return False
 
 
+def _position_advice_release_kind(release_dir: Path) -> str:
+    """Classify a release's Position Advice delivery model without executing it."""
+    if (release_dir / "src/application/plugin_runtime.py").is_file():
+        catalog = release_plugin_catalog(release_dir)
+        entry = catalog.get("position-advice")
+        if isinstance(entry, dict):
+            if entry.get("delivery") == "builtin":
+                return "builtin_v2"
+            return "external_plugin"
+    if (release_dir / "plugins/position-advice/pyproject.toml").is_file():
+        return "external_plugin"
+    if (release_dir / "domain/domain/close_advice.py").is_file():
+        return "legacy_builtin"
+    return "none"
+
+
+def _probe_previous_position_advice_availability(
+    *,
+    previous_dir: Path,
+    run_cmd: Callable[..., Any],
+    operations: list[dict[str, Any]],
+    record_operations: bool = True,
+) -> dict[str, Any]:
+    """Check managed/source receipts and real loadability in previous_dir's interpreter."""
+    try:
+        managed_receipt = read_managed_plugin(previous_dir, "position-advice")
+    except (ValueError, OSError) as exc:
+        raise ServiceTransitionError(
+            f"cannot determine previous Position Advice state: invalid managed plugin in {previous_dir}: {exc}",
+            status="position_advice_migration_blocked",
+        ) from exc
+    try:
+        source_receipt = read_source_plugin(previous_dir, "position-advice")
+    except (ValueError, OSError) as exc:
+        raise ServiceTransitionError(
+            f"cannot determine previous Position Advice state: invalid source plugin in {previous_dir}: {exc}",
+            status="position_advice_migration_blocked",
+        ) from exc
+    python = _release_python(previous_dir)
+    if not python.exists():
+        raise ServiceTransitionError(
+            f"cannot determine previous Position Advice state: previous release Python is missing ({python})",
+            status="position_advice_migration_blocked",
+        )
+    probe_code = (
+        "import importlib, importlib.metadata as m, json, sys\n"
+        "from pathlib import Path\n"
+        "sys.dont_write_bytecode = True\n"
+        "root = Path(sys.argv[1]).resolve()\n"
+        "sys.path.insert(0, str(root))\n"
+        "installed = False\n"
+        "if (root / 'src/application/plugin_runtime.py').is_file():\n"
+        "    import src\n"
+        "    from src.application import plugin_runtime as pr\n"
+        "    if hasattr(pr, 'plugin_installed'):\n"
+        "        installed = bool(pr.plugin_installed('position-advice'))\n"
+        "    else:\n"
+        "        installed = pr.read_managed_plugin(root, 'position-advice') is not None\n"
+        "        if not installed:\n"
+        "            try:\n"
+        "                m.distribution('om-position-advice-plugin')\n"
+        "                installed = True\n"
+        "            except m.PackageNotFoundError:\n"
+        "                installed = False\n"
+        "else:\n"
+        "    try:\n"
+        "        m.distribution('om-position-advice-plugin')\n"
+        "        installed = True\n"
+        "    except m.PackageNotFoundError:\n"
+        "        installed = False\n"
+        "try:\n"
+        "    dist_version = m.version('om-position-advice-plugin')\n"
+        "except m.PackageNotFoundError:\n"
+        "    dist_version = None\n"
+        "loadable = False\n"
+        "load_error = None\n"
+        "if installed:\n"
+        "    try:\n"
+        "        if (root / 'src/application/position_advice_plugin.py').is_file():\n"
+        "            from src.application.position_advice_plugin import require_position_advice_plugin\n"
+        "            mod = require_position_advice_plugin()\n"
+        "        elif (root / 'domain/domain/close_advice.py').is_file():\n"
+        "            from domain.domain.close_advice import require_position_advice_plugin\n"
+        "            mod = require_position_advice_plugin()\n"
+        "        else:\n"
+        "            mod = importlib.import_module('om_position_advice_plugin')\n"
+        "        loadable = bool(\n"
+        "            callable(getattr(mod, 'evaluate_close_advice', None))\n"
+        "            and callable(getattr(mod, 'format_close_advice_reason', None))\n"
+        "        )\n"
+        "        if not loadable:\n"
+        "            load_error = 'missing_policy_exports'\n"
+        "    except Exception as exc:\n"
+        "        loadable = False\n"
+        "        load_error = f'{type(exc).__name__}: {exc}'\n"
+        "print(json.dumps({'installed': installed, 'loadable': loadable, 'dist_version': dist_version, 'load_error': load_error}))\n"
+    )
+    result = _run_command(
+        [str(python), "-I", "-c", probe_code, str(previous_dir)],
+        cwd=previous_dir,
+        run_cmd=run_cmd,
+        timeout=30,
+    )
+    if record_operations:
+        operations.append(result)
+    if not result.get("ok"):
+        raise ServiceTransitionError(
+            f"cannot determine previous Position Advice state: interpreter probe failed: {_command_error(result)}",
+            status="position_advice_migration_blocked",
+        )
+    try:
+        probe = json.loads(str(result.get("stdout") or ""))
+    except (ValueError, TypeError) as exc:
+        raise ServiceTransitionError(
+            "cannot determine previous Position Advice state: interpreter probe returned invalid JSON",
+            status="position_advice_migration_blocked",
+        ) from exc
+    if (
+        not isinstance(probe, dict)
+        or type(probe.get("installed")) is not bool
+        or type(probe.get("loadable")) is not bool
+    ):
+        raise ServiceTransitionError(
+            "cannot determine previous Position Advice state: interpreter probe payload is incomplete",
+            status="position_advice_migration_blocked",
+        )
+    install_source = (
+        "managed"
+        if managed_receipt is not None
+        else "release_source"
+        if source_receipt is not None
+        else "python_environment"
+        if probe.get("dist_version") is not None
+        else "not_installed"
+    )
+    return {
+        "usable": bool(probe["installed"] and probe["loadable"]),
+        "install_source": install_source,
+        "managed": managed_receipt is not None,
+        "release_source": source_receipt is not None,
+        "probe": probe,
+    }
+
+
+def _market_has_explicit_close_advice_enabled(market_cfg: Any) -> bool:
+    """True only when a market explicitly specifies close_advice.enabled (policy_version alone is not an override)."""
+    if not isinstance(market_cfg, dict):
+        return False
+    if isinstance(market_cfg.get("close_advice"), dict) and "enabled" in market_cfg["close_advice"]:
+        return True
+    market_features = market_cfg.get("features")
+    if isinstance(market_features, dict) and isinstance(market_features.get("close_advice"), dict):
+        if "enabled" in market_features["close_advice"]:
+            return True
+    return False
+
+
+def _apply_position_advice_yaml_migration(
+    doc: dict[str, Any],
+    desired_by_market: dict[str, bool],
+) -> dict[str, Any]:
+    """Produce minimal explicit root/per-market close_advice.enabled without creating redundant market overrides."""
+    from copy import deepcopy
+
+    out = deepcopy(doc)
+    markets_map = out.get("markets")
+    if not isinstance(markets_map, dict):
+        raise ValueError("config.yaml markets section must be a mapping")
+    all_markets_covered = set(markets_map.keys()) <= set(desired_by_market.keys())
+
+    # Partition markets by whether they ALREADY have an explicit `enabled` override.
+    unoverridden = [m for m in sorted(desired_by_market) if not _market_has_explicit_close_advice_enabled(markets_map.get(m))]
+    unoverridden_values = {desired_by_market[m] for m in unoverridden}
+    all_desired = set(desired_by_market.values())
+
+    # Pick root `enabled` so non-overridden markets follow global cleanly with ZERO extra market overrides!
+    if all_markets_covered and len(all_desired) == 1:
+        root_desired: bool | None = next(iter(all_desired))
+    elif all_markets_covered and len(unoverridden_values) == 1:
+        root_desired = next(iter(unoverridden_values))
+    elif all_markets_covered:
+        root_desired = False
+    else:
+        # Uncovered markets exist in the same YAML: never turn root True (would leak into uncovered markets).
+        root_desired = False if False in all_desired else None
+
+    if root_desired is not None:
+        # Rebind dict objects (never mutate YAML shared alias objects in place!).
+        existing_root_ca = out.get("close_advice")
+        if existing_root_ca is not None and not isinstance(existing_root_ca, dict):
+            raise ValueError("config.yaml close_advice must be a mapping")
+        out["close_advice"] = {**(dict(existing_root_ca) if isinstance(existing_root_ca, dict) else {}), "enabled": root_desired}
+        features = out.get("features")
+        if (
+            isinstance(features, dict)
+            and isinstance(features.get("close_advice"), dict)
+            and "enabled" in features["close_advice"]
+        ):
+            out["features"] = {
+                **dict(features),
+                "close_advice": {**dict(features["close_advice"]), "enabled": root_desired},
+            }
+    elif all_desired != {True}:
+        if isinstance(out.get("close_advice"), dict) and out["close_advice"].get("enabled") is True:
+            out["close_advice"] = {**dict(out["close_advice"]), "enabled": False}
+        features = out.get("features")
+        if (
+            isinstance(features, dict)
+            and isinstance(features.get("close_advice"), dict)
+            and features["close_advice"].get("enabled") is True
+        ):
+            out["features"] = {
+                **dict(features),
+                "close_advice": {**dict(features["close_advice"]), "enabled": False},
+            }
+
+    root_features = out.get("features")
+    root_features_sets_enabled = (
+        isinstance(root_features, dict)
+        and isinstance(root_features.get("close_advice"), dict)
+        and "enabled" in root_features["close_advice"]
+    )
+
+    for market, desired in sorted(desired_by_market.items()):
+        market_cfg = markets_map.get(market)
+        if not isinstance(market_cfg, dict):
+            raise ValueError(f"config.yaml market {market} must be a mapping")
+        has_explicit = _market_has_explicit_close_advice_enabled(market_cfg)
+        needs_override = (root_desired is None) or (desired != root_desired)
+
+        if not has_explicit and not needs_override:
+            # Market follows global cleanly without creating any redundant per-market override!
+            continue
+
+        # Rebind existing explicit enabled dicts cleanly (avoiding YAML shared alias penetration).
+        updated_in_features = False
+        updated_in_direct = False
+        market_features = market_cfg.get("features")
+        if (
+            isinstance(market_features, dict)
+            and isinstance(market_features.get("close_advice"), dict)
+            and "enabled" in market_features["close_advice"]
+        ):
+            market_cfg["features"] = {
+                **dict(market_features),
+                "close_advice": {**dict(market_features["close_advice"]), "enabled": desired},
+            }
+            updated_in_features = True
+        if isinstance(market_cfg.get("close_advice"), dict) and "enabled" in market_cfg["close_advice"]:
+            market_cfg["close_advice"] = {**dict(market_cfg["close_advice"]), "enabled": desired}
+            updated_in_direct = True
+
+        # If root features.close_advice.enabled would shadow markets.<m>.close_advice.enabled, or no override existed yet:
+        if needs_override and not updated_in_features and (root_features_sets_enabled or not updated_in_direct):
+            mf = market_cfg.get("features")
+            if mf is not None and not isinstance(mf, dict):
+                raise ValueError(f"config.yaml markets.{market}.features must be a mapping")
+            mf_copy = dict(mf) if isinstance(mf, dict) else {}
+            mca = mf_copy.get("close_advice")
+            if mca is not None and not isinstance(mca, dict):
+                raise ValueError(f"config.yaml markets.{market}.features.close_advice must be a mapping")
+            mf_copy["close_advice"] = {**(dict(mca) if isinstance(mca, dict) else {}), "enabled": desired}
+            market_cfg["features"] = mf_copy
+    return out
+
+
+def _resolve_metadata_yaml_path(raw: str, *, previous_dir: Path, runtime_root: Path) -> Path:
+    del runtime_root
+    candidate = Path(raw).expanduser()
+    if candidate.is_absolute():
+        return candidate.resolve()
+    return (previous_dir / candidate).resolve()
+
+
+def _snapshot_declared_yaml_path(
+    cfg: dict[str, Any],
+    *,
+    previous_dir: Path,
+    runtime_root: Path,
+    bot: bool = False,
+) -> tuple[bool, Path | None]:
+    """Return (claims_yaml_source, resolved_yaml_path_or_none) and fail closed if metadata sources disagree."""
+    resolved = cfg.get("_resolved") if isinstance(cfg.get("_resolved"), dict) else {}
+    generated = cfg.get(GENERATED_KEY) if isinstance(cfg.get(GENERATED_KEY), dict) else {}
+    source_format = str(generated.get("source_format") or resolved.get("source_format") or "").strip().lower()
+    raw_candidates: list[str] = []
+    for raw in (resolved.get("config_yaml_path"), generated.get("config_yaml_path")):
+        text = str(raw or "").strip()
+        if text:
+            raw_candidates.append(text)
+    target_roles = ("config_yaml",) if bot else ("market_user", "config_yaml")
+    sources = generated.get("sources")
+    if isinstance(sources, list):
+        for entry in sources:
+            if isinstance(entry, dict) and str(entry.get("role") or "").strip() in target_roles:
+                candidate = str(entry.get("path") or "").strip()
+                if candidate:
+                    raw_candidates.append(candidate)
+    claims_yaml = (source_format == "yaml") or bool(raw_candidates)
+    if not claims_yaml:
+        return False, None
+    if not raw_candidates:
+        return True, None
+    resolved_paths = {
+        _resolve_metadata_yaml_path(raw, previous_dir=previous_dir, runtime_root=runtime_root)
+        for raw in raw_candidates
+    }
+    if len(resolved_paths) > 1:
+        ordered = ", ".join(str(p) for p in sorted(resolved_paths))
+        raise ValueError(f"conflicting YAML source paths within snapshot metadata: {ordered}")
+    return True, next(iter(resolved_paths))
+
+
+def _discover_no_profile_authoring_targets(
+    *,
+    previous_dir: Path,
+    runtime_root: Path,
+    profile: dict[str, Any],
+) -> tuple[list[dict[str, str]], list[dict[str, str]]]:
+    """Discover authoritative YAML market & Bot targets for no-profile deployments without guessing on conflicts."""
+    from src.application.config_primitives import configured_markets
+    from src.application.config_yaml import load_yaml_config_file
+    from src.application.runtime_config_freshness import configured_runtime_markets
+
+    yaml_source_by_market: dict[str, Path] = {}
+    existing_markets = [
+        market
+        for market in ("us", "hk")
+        if (runtime_root / f"config.{market}.json").exists()
+        or (runtime_root / f"config.{market}.json").is_symlink()
+    ]
+    for market in existing_markets:
+        cfg_path = _runtime_config_path_for_market(market=market, runtime_root=runtime_root, profile=profile)
+        try:
+            cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+            if not isinstance(cfg, dict):
+                raise ValueError("runtime config must be a JSON object")
+        except (OSError, UnicodeError, ValueError) as exc:
+            raise ServiceTransitionError(
+                f"cannot determine config ownership for market {market} from {cfg_path}: {exc}",
+                status="position_advice_migration_blocked",
+            ) from exc
+        identity = check_runtime_config_identity(
+            cfg,
+            explicit_market=market,
+            runtime_config_path=cfg_path,
+            required_source_format=None,
+            require_generated=False,
+        )
+        if not identity.get("ok"):
+            codes = ",".join(str(e.get("code") or "") for e in identity.get("errors") or [])
+            raise ServiceTransitionError(
+                f"cannot determine config ownership for market {market}: identity mismatch ({codes}) in {cfg_path}",
+                status="position_advice_migration_blocked",
+            )
+        try:
+            claims_yaml, recorded_yaml = _snapshot_declared_yaml_path(
+                cfg, previous_dir=previous_dir, runtime_root=runtime_root, bot=False,
+            )
+        except ValueError as exc:
+            raise ServiceTransitionError(
+                f"cannot determine config ownership for market {market} from {cfg_path}: {exc}",
+                status="position_advice_migration_blocked",
+            ) from exc
+        if claims_yaml:
+            if recorded_yaml is None or not recorded_yaml.is_file():
+                raise ServiceTransitionError(
+                    f"cannot determine config ownership for market {market}: authoring YAML missing ({recorded_yaml})",
+                    status="position_advice_migration_blocked",
+                )
+            try:
+                doc = load_yaml_config_file(recorded_yaml)
+                declared_markets = configured_markets(doc)
+            except Exception as exc:
+                raise ServiceTransitionError(
+                    f"cannot determine config ownership for market {market}: unreadable YAML {recorded_yaml}: {exc}",
+                    status="position_advice_migration_blocked",
+                ) from exc
+            if market not in declared_markets:
+                raise ServiceTransitionError(
+                    f"cannot determine config ownership for market {market}: {recorded_yaml} does not declare {market}",
+                    status="position_advice_migration_blocked",
+                )
+            # Expand ALL markets declared by the custom authoring YAML so missing sibling snapshots fail closed.
+            for declared_market in declared_markets:
+                if declared_market in yaml_source_by_market and yaml_source_by_market[declared_market] != recorded_yaml:
+                    raise ServiceTransitionError(
+                        f"conflicting YAML ownership for market {declared_market}: "
+                        f"{yaml_source_by_market[declared_market]} vs {recorded_yaml}",
+                        status="position_advice_migration_blocked",
+                    )
+                yaml_source_by_market[declared_market] = recorded_yaml
+
+    default_yaml = runtime_root / "config.yaml"
+    if default_yaml.exists() or default_yaml.is_symlink():
+        try:
+            yaml_markets = configured_runtime_markets(runtime_root)
+        except Exception as exc:
+            raise ServiceTransitionError(
+                f"cannot determine config ownership: unreadable {default_yaml}: {exc}",
+                status="position_advice_migration_blocked",
+            ) from exc
+        if not yaml_markets:
+            raise ServiceTransitionError(
+                f"cannot determine config ownership: {default_yaml} declares no markets",
+                status="position_advice_migration_blocked",
+            )
+        default_yaml_resolved = default_yaml.resolve()
+        for market in yaml_markets:
+            if market in yaml_source_by_market and yaml_source_by_market[market] != default_yaml_resolved:
+                raise ServiceTransitionError(
+                    f"conflicting YAML ownership for market {market}: snapshot references "
+                    f"{yaml_source_by_market[market]} while {default_yaml_resolved} also declares {market}",
+                    status="position_advice_migration_blocked",
+                )
+            yaml_source_by_market[market] = default_yaml_resolved
+
+    for market, yaml_path in sorted(yaml_source_by_market.items()):
+        cfg_path = _runtime_config_path_for_market(market=market, runtime_root=runtime_root, profile=profile)
+        if not cfg_path.is_file():
+            raise ServiceTransitionError(
+                f"cannot determine config ownership for market {market}: declared in {yaml_path} but snapshot missing ({cfg_path})",
+                status="position_advice_migration_blocked",
+            )
+
+    yaml_targets = [
+        {
+            "market": market,
+            "config_path": str(_runtime_config_path_for_market(market=market, runtime_root=runtime_root, profile=profile)),
+            "source": "yaml",
+            "config_yaml": str(yaml_path),
+        }
+        for market, yaml_path in sorted(yaml_source_by_market.items())
+    ]
+
+    bot_targets: list[dict[str, str]] = []
+    known_yamls = set(yaml_source_by_market.values())
+    if known_yamls:
+        seen_bot_paths: set[Path] = set()
+        bot_candidates = (
+            runtime_root / "resolved" / "config.bot.json",
+            runtime_root / "config.bot.json",
+            runtime_root / "config.assistant.json",
+        )
+        for bot_path in bot_candidates:
+            if not bot_path.is_file():
+                continue
+            resolved_bot = bot_path.resolve()
+            if resolved_bot in seen_bot_paths:
+                continue
+            seen_bot_paths.add(resolved_bot)
+            try:
+                bot_cfg = json.loads(bot_path.read_text(encoding="utf-8"))
+            except (OSError, UnicodeError, ValueError) as exc:
+                raise ServiceTransitionError(
+                    f"cannot determine Bot config ownership from {bot_path}: {exc}",
+                    status="position_advice_migration_blocked",
+                ) from exc
+            if not isinstance(bot_cfg, dict):
+                raise ServiceTransitionError(
+                    f"cannot determine Bot config ownership: {bot_path} must be a JSON object",
+                    status="position_advice_migration_blocked",
+                )
+            try:
+                claims_yaml, bot_yaml = _snapshot_declared_yaml_path(
+                    bot_cfg, previous_dir=previous_dir, runtime_root=runtime_root, bot=True,
+                )
+            except ValueError as exc:
+                raise ServiceTransitionError(
+                    f"cannot determine Bot config ownership from {bot_path}: {exc}",
+                    status="position_advice_migration_blocked",
+                ) from exc
+            if claims_yaml:
+                if bot_yaml is None or not bot_yaml.is_file():
+                    raise ServiceTransitionError(
+                        f"cannot determine Bot config ownership: authoring YAML missing ({bot_yaml})",
+                        status="position_advice_migration_blocked",
+                    )
+                bot_targets.append(
+                    {
+                        "config_path": str(bot_path),
+                        "source": "yaml",
+                        "config_yaml": str(bot_yaml),
+                    }
+                )
+            elif default_yaml.exists() and default_yaml.resolve() in known_yamls:
+                bot_targets.append(
+                    {
+                        "config_path": str(bot_path),
+                        "source": "yaml",
+                        "config_yaml": str(default_yaml.resolve()),
+                    }
+                )
+    return yaml_targets, bot_targets
+
+
+def _yaml_explicit_close_advice_enabled(doc: dict[str, Any], market: str) -> bool | None:
+    """Return explicit YAML close_advice.enabled per config_yaml precedence, or None if omitted."""
+    markets_map = doc.get("markets")
+    market_cfg = markets_map.get(market) if isinstance(markets_map, dict) else None
+
+    def _read_enabled(container: Any, label: str) -> tuple[bool, bool]:
+        if not isinstance(container, dict) or "close_advice" not in container:
+            return False, False
+        raw = container["close_advice"]
+        if not isinstance(raw, dict):
+            raise ValueError(f"{label}.close_advice must be a mapping")
+        if "enabled" not in raw:
+            return False, False
+        val = raw["enabled"]
+        if type(val) is not bool:
+            raise ValueError(f"{label}.close_advice.enabled must be a boolean")
+        return True, val
+
+    # Precedence (highest -> lowest), matching config_yaml.py:810-822:
+    # 1. markets.<m>.features.close_advice.enabled
+    # 2. features.close_advice.enabled
+    # 3. markets.<m>.close_advice.enabled
+    # 4. close_advice.enabled
+    checks = [
+        (market_cfg.get("features") if isinstance(market_cfg, dict) else None, f"markets.{market}.features"),
+        (doc.get("features"), "features"),
+        (market_cfg, f"markets.{market}"),
+        (doc, "root"),
+    ]
+    for container, label in checks:
+        found, value = _read_enabled(container, label)
+        if found:
+            return value
+    return None
+
+
+def _plan_position_advice_migration(
+    *,
+    previous_dir: Path,
+    target_dir: Path,
+    runtime_root: Path,
+    run_cmd: Callable[..., Any],
+    operations: list[dict[str, Any]],
+    record_operations: bool = True,
+) -> dict[str, Any]:
+    """Read-only migration plan from external/legacy Position Advice to built-in v2.
+
+    Never writes live files. Fails closed on unreadable profile, configs,
+    wrong-market identity, conflicting ownership, YAML authoring errors,
+    plugin receipts, or interpreter probe state.
+    """
+    previous_kind = _position_advice_release_kind(previous_dir)
+    target_kind = _position_advice_release_kind(target_dir) if target_dir.exists() else "builtin_v2"
+    if target_kind != "builtin_v2" or previous_kind in {"builtin_v2", "none"}:
+        return {
+            "needed": False,
+            "previous_kind": previous_kind,
+            "target_kind": target_kind,
+            "markets": {},
+            "config_yaml_changes": [],
+            "runtime_json_changes": [],
+            "_yaml_docs": {},
+            "_runtime_json_updates": {},
+        }
+
+    profile_path = runtime_root / "service.profile.json"
+    if profile_path.exists():
+        try:
+            profile = json.loads(profile_path.read_text(encoding="utf-8"))
+            if not isinstance(profile, dict):
+                raise ValueError("service.profile.json must be a JSON object")
+        except (OSError, UnicodeError, ValueError) as exc:
+            raise ServiceTransitionError(
+                f"cannot determine Position Advice migration: unreadable {profile_path}: {exc}",
+                status="position_advice_migration_blocked",
+            ) from exc
+    else:
+        profile = {}
+
+    if previous_kind == "legacy_builtin":
+        availability = {
+            "usable": True,
+            "install_source": "legacy_builtin",
+            "managed": False,
+            "release_source": False,
+            "probe": None,
+        }
+    else:
+        availability = _probe_previous_position_advice_availability(
+            previous_dir=previous_dir,
+            run_cmd=run_cmd,
+            operations=operations,
+            record_operations=record_operations,
+        )
+
+    markets = _verify_markets(runtime_root=runtime_root, profile=profile)
+    yaml_targets = [
+        item for item in _profile_runtime_config_targets(profile)
+        if item.get("source") == "yaml" and item.get("config_yaml")
+    ]
+    no_profile_yaml_targets: list[dict[str, str]] = []
+    no_profile_bot_targets: list[dict[str, str]] = []
+    if not yaml_targets and not profile.get("config_authoring"):
+        no_profile_yaml_targets, no_profile_bot_targets = _discover_no_profile_authoring_targets(
+            previous_dir=previous_dir,
+            runtime_root=runtime_root,
+            profile=profile,
+        )
+        if no_profile_yaml_targets:
+            discovered_markets = [str(item["market"]).strip().lower() for item in no_profile_yaml_targets]
+            markets = list(dict.fromkeys([*discovered_markets, *markets]))
+            yaml_targets.extend(no_profile_yaml_targets)
+    if not markets:
+        if previous_kind == "legacy_builtin" or yaml_targets or bool(profile.get("config_authoring")):
+            raise ServiceTransitionError(
+                f"cannot determine Position Advice migration: no effective runtime configs in {runtime_root}",
+                status="position_advice_migration_blocked",
+            )
+        return {
+            "needed": True,
+            "previous_kind": previous_kind,
+            "target_kind": target_kind,
+            "availability": availability,
+            "markets": {},
+            "config_yaml_changes": [],
+            "runtime_json_changes": [],
+            "_yaml_docs": {},
+            "_runtime_json_updates": {},
+            "_yaml_rebuild_targets": [],
+            "_yaml_bot_targets": [],
+        }
+
+    yaml_target_by_market = {
+        str(item["market"]).strip().lower(): Path(str(item["config_yaml"])).expanduser().resolve()
+        for item in yaml_targets
+    }
+
+    market_snapshots: dict[str, dict[str, Any]] = {}
+    for market in markets:
+        cfg_path = _runtime_config_path_for_market(market=market, runtime_root=runtime_root, profile=profile)
+        try:
+            cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+            if not isinstance(cfg, dict):
+                raise ValueError("runtime config must be a JSON object")
+            identity = check_runtime_config_identity(
+                cfg,
+                explicit_market=market,
+                runtime_config_path=cfg_path,
+                required_source_format=None,
+                require_generated=False,
+            )
+            if not identity.get("ok"):
+                codes = ",".join(str(e.get("code") or "") for e in identity.get("errors") or [])
+                raise ValueError(f"runtime config identity mismatch ({codes})")
+            if market in yaml_target_by_market:
+                claims_yaml, recorded_yaml = _snapshot_declared_yaml_path(
+                    cfg, previous_dir=previous_dir, runtime_root=runtime_root, bot=False,
+                )
+                if claims_yaml and recorded_yaml is not None and recorded_yaml != yaml_target_by_market[market]:
+                    raise ValueError(
+                        f"conflicting YAML ownership: snapshot references {recorded_yaml} "
+                        f"while configured authoring source is {yaml_target_by_market[market]}"
+                    )
+            if "close_advice" not in cfg:
+                old_effective_enabled = False
+            else:
+                raw_advice = cfg["close_advice"]
+                if not isinstance(raw_advice, dict):
+                    raise ValueError("close_advice must be a JSON object")
+                if "enabled" in raw_advice:
+                    if type(raw_advice["enabled"]) is not bool:
+                        raise ValueError("close_advice.enabled must be a boolean")
+                    old_effective_enabled = raw_advice["enabled"]
+                else:
+                    old_effective_enabled = False
+        except (OSError, UnicodeError, ValueError) as exc:
+            raise ServiceTransitionError(
+                f"cannot determine Position Advice migration for market {market} from {cfg_path}: {exc}",
+                status="position_advice_migration_blocked",
+            ) from exc
+        market_snapshots[market] = {
+            "config_path": str(cfg_path),
+            "old_effective_enabled": old_effective_enabled,
+        }
+
+    # Load all authoring YAML documents first so explicit authoring disable overrides stale JSON=True.
+    yaml_groups: dict[str, list[str]] = {}
+    yaml_covered_markets: set[str] = set()
+    for item in yaml_targets:
+        market = str(item["market"]).strip().lower()
+        if market in market_snapshots:
+            yaml_path_str = str(Path(item["config_yaml"]).expanduser().resolve())
+            yaml_groups.setdefault(yaml_path_str, []).append(market)
+            yaml_covered_markets.add(market)
+
+    loaded_yaml_docs: dict[str, dict[str, Any]] = {}
+    yaml_explicit_by_market: dict[str, bool | None] = {}
+    if yaml_groups:
+        from src.application.config_yaml import load_yaml_config_file
+
+        for yaml_path_str, group_markets in sorted(yaml_groups.items()):
+            yaml_path = Path(yaml_path_str)
+            try:
+                doc = load_yaml_config_file(yaml_path)
+                loaded_yaml_docs[yaml_path_str] = doc
+                for market in sorted(set(group_markets)):
+                    yaml_explicit_by_market[market] = _yaml_explicit_close_advice_enabled(doc, market)
+            except Exception as exc:
+                raise ServiceTransitionError(
+                    f"cannot determine Position Advice migration: unreadable authoring YAML {yaml_path}: {exc}",
+                    status="position_advice_migration_blocked",
+                ) from exc
+
+    market_plans: dict[str, dict[str, Any]] = {}
+    for market in markets:
+        old_effective_enabled = market_snapshots[market]["old_effective_enabled"]
+        yaml_explicit = yaml_explicit_by_market.get(market)
+        if yaml_explicit is False:
+            desired_enabled = False
+            action = "preserve_authoring_disabled" if old_effective_enabled else "preserve_disabled"
+        else:
+            desired_enabled = bool(availability["usable"] and old_effective_enabled)
+            action = (
+                "preserve_enabled"
+                if old_effective_enabled and desired_enabled
+                else "disable_unavailable"
+                if old_effective_enabled and not desired_enabled
+                else "preserve_disabled"
+            )
+        market_plans[market] = {
+            "config_path": market_snapshots[market]["config_path"],
+            "old_effective_enabled": old_effective_enabled,
+            "authoring_explicit_enabled": yaml_explicit,
+            "desired_enabled": desired_enabled,
+            "action": action,
+        }
+
+    yaml_docs: dict[str, dict[str, Any]] = {}
+    config_yaml_changes: list[dict[str, Any]] = []
+    if yaml_groups:
+        import yaml
+        from src.application.config_yaml import resolve_yaml_runtime_config
+
+        compile_repo = target_dir if (target_dir / "src/application/config_defaults.py").is_file() else Path(__file__).resolve().parents[2]
+        for yaml_path_str, group_markets in sorted(yaml_groups.items()):
+            yaml_path = Path(yaml_path_str)
+            doc = loaded_yaml_docs[yaml_path_str]
+            desired_subset = {m: market_plans[m]["desired_enabled"] for m in sorted(set(group_markets))}
+            compiled_before: dict[str, bool] = {}
+            try:
+                for market in desired_subset:
+                    compiled, _meta = resolve_yaml_runtime_config(
+                        repo_root=compile_repo,
+                        market=market,
+                        config_path=yaml_path,
+                    )
+                    compiled_before[market] = bool((compiled.get("close_advice") or {}).get("enabled", False))
+            except Exception as exc:
+                raise ServiceTransitionError(
+                    f"cannot determine Position Advice migration: failed to compile {yaml_path}: {exc}",
+                    status="position_advice_migration_blocked",
+                ) from exc
+            if any(compiled_before[m] != desired_subset[m] for m in desired_subset):
+                try:
+                    updated_doc = _apply_position_advice_yaml_migration(doc, desired_subset)
+                    with tempfile.TemporaryDirectory(prefix="om-pa-mig-verify-") as tmpdir:
+                        probe_yaml = Path(tmpdir) / yaml_path.name
+                        probe_yaml.write_text(
+                            yaml.safe_dump(updated_doc, sort_keys=False, allow_unicode=True),
+                            encoding="utf-8",
+                        )
+                        for market, expected in desired_subset.items():
+                            compiled_after, _ = resolve_yaml_runtime_config(
+                                repo_root=compile_repo,
+                                market=market,
+                                config_path=probe_yaml,
+                            )
+                            actual = bool((compiled_after.get("close_advice") or {}).get("enabled", False))
+                            if actual != expected:
+                                raise ValueError(
+                                    f"migrated YAML compiled market {market} close_advice.enabled={actual}, expected {expected}"
+                                )
+                except Exception as exc:
+                    raise ServiceTransitionError(
+                        f"cannot prepare Position Advice YAML migration for {yaml_path}: {exc}",
+                        status="position_advice_migration_blocked",
+                    ) from exc
+                yaml_docs[yaml_path_str] = updated_doc
+                config_yaml_changes.append(
+                    {
+                        "config_yaml": yaml_path_str,
+                        "markets": desired_subset,
+                        "compiled_before": compiled_before,
+                    }
+                )
+
+    runtime_json_updates: dict[str, dict[str, Any]] = {}
+    runtime_json_changes: list[dict[str, Any]] = []
+    for market, plan in sorted(market_plans.items()):
+        if market in yaml_covered_markets:
+            continue
+        if plan["old_effective_enabled"] != plan["desired_enabled"]:
+            runtime_json_updates[market] = {
+                "config_path": plan["config_path"],
+                "desired_enabled": plan["desired_enabled"],
+            }
+            runtime_json_changes.append(
+                {
+                    "market": market,
+                    "config_path": plan["config_path"],
+                    "before_enabled": plan["old_effective_enabled"],
+                    "after_enabled": plan["desired_enabled"],
+                }
+            )
+
+    return {
+        "needed": True,
+        "previous_kind": previous_kind,
+        "target_kind": target_kind,
+        "availability": availability,
+        "markets": market_plans,
+        "config_yaml_changes": config_yaml_changes,
+        "runtime_json_changes": runtime_json_changes,
+        "_yaml_docs": yaml_docs,
+        "_runtime_json_updates": runtime_json_updates,
+        "_yaml_rebuild_targets": no_profile_yaml_targets,
+        "_yaml_bot_targets": no_profile_bot_targets,
+    }
+
+
+def _public_position_advice_migration_summary(migration: dict[str, Any] | None) -> dict[str, Any] | None:
+    if not isinstance(migration, dict):
+        return None
+    return {key: value for key, value in migration.items() if not key.startswith("_")}
+
+
 def _legacy_position_advice_enabled(*, previous_dir: Path, runtime_root: Path) -> bool:
     # A plugin-aware release with no installed distribution represents removal.
     if ((previous_dir / "src/application/plugin_runtime.py").is_file()
@@ -2909,8 +3964,11 @@ def _legacy_position_advice_enabled(*, previous_dir: Path, runtime_root: Path) -
 
 def _validate_optional_runtime(
     *, target_dir: Path, include_pm: bool, include_longbridge: bool, include_position_advice: bool = False,
+    position_advice_builtin: bool | None = None,
     run_cmd: Callable[..., Any], operations: list[dict[str, Any]],
 ) -> None:
+    if position_advice_builtin is None:
+        position_advice_builtin = _position_advice_release_kind(target_dir) == "builtin_v2"
     code = (
         "import importlib.metadata as m, sys, tomllib\n"
         "from pathlib import Path\n"
@@ -2933,20 +3991,34 @@ def _validate_optional_runtime(
         "    from longbridge.openapi import Config, TradeContext\n"
         "else:\n"
         "    assert lb is None, 'Longbridge SDK unexpectedly installed in cached runtime'\n"
-        "try: advice = m.distribution('om-position-advice-plugin')\n"
-        "except m.PackageNotFoundError: advice = None\n"
-        "if sys.argv[4] == 'true':\n"
-        "    assert advice is not None, 'installed Position Advice package lost during upgrade'\n"
-        "    spec = tomllib.loads((Path(sys.argv[1]) / 'plugins/position-advice/pyproject.toml').read_text())\n"
-        "    assert advice.version == spec['project']['version'], 'Position Advice package version differs from target release'\n"
+        "if sys.argv[4] == 'builtin':\n"
         "    from src.application.position_advice_plugin import require_position_advice_plugin\n"
-        "    require_position_advice_plugin()\n"
+        "    release_root = Path(sys.argv[1]).resolve()\n"
+        "    cur = release_root\n"
+        "    for part in ('domain', 'domain', 'position_advice'):\n"
+        "        cur = cur / part\n"
+        "        assert not cur.is_symlink() and cur.is_dir(), 'built-in position-advice directory escapes release tree'\n"
+        "    expected_root = cur.resolve()\n"
+        "    assert expected_root.is_relative_to(release_root), 'built-in position-advice root escapes release tree'\n"
+        "    mod = require_position_advice_plugin()\n"
+        "    mod_file = Path(mod.__file__)\n"
+        "    assert not mod_file.is_symlink() and mod_file.resolve().is_relative_to(expected_root), 'built-in position-advice hijacked by external package'\n"
         "else:\n"
-        "    assert advice is None, 'Position Advice package unexpectedly installed in cached runtime'\n"
+        "    try: advice = m.distribution('om-position-advice-plugin')\n"
+        "    except m.PackageNotFoundError: advice = None\n"
+        "    if sys.argv[4] == 'true':\n"
+        "        assert advice is not None, 'installed Position Advice package lost during upgrade'\n"
+        "        spec = tomllib.loads((Path(sys.argv[1]) / 'plugins/position-advice/pyproject.toml').read_text())\n"
+        "        assert advice.version == spec['project']['version'], 'Position Advice package version differs from target release'\n"
+        "        from src.application.position_advice_plugin import require_position_advice_plugin\n"
+        "        require_position_advice_plugin()\n"
+        "    else:\n"
+        "        assert advice is None, 'Position Advice package unexpectedly installed in cached runtime'\n"
     )
+    advice_mode = "builtin" if position_advice_builtin else json.dumps(include_position_advice)
     _run_required(
         [str(_release_python(target_dir)), "-I", "-c", code, str(target_dir),
-         json.dumps(include_pm), json.dumps(include_longbridge), json.dumps(include_position_advice)],
+         json.dumps(include_pm), json.dumps(include_longbridge), advice_mode],
         cwd=target_dir, run_cmd=run_cmd, operations=operations, timeout=30,
     )
 
@@ -3962,8 +5034,23 @@ def service_upgrade(
         if cleanup_after_upgrade and restart_services:
             planned.append(f"cleanup old releases after successful upgrade, keep {status_base['cleanup_keep_releases']} releases")
         if not confirm:
+            position_advice_migration: dict[str, Any] | None = None
             try:
                 _managed_plugin_selection(previous_dir)
+                position_advice_migration = _plan_position_advice_migration(
+                    previous_dir=previous_dir,
+                    target_dir=target_dir,
+                    runtime_root=runtime,
+                    run_cmd=run_cmd,
+                    operations=operations,
+                    record_operations=False,
+                )
+                if position_advice_migration.get("needed"):
+                    for market, plan in sorted((position_advice_migration.get("markets") or {}).items()):
+                        planned.append(
+                            f"position-advice migration ({market}): {plan['action']} "
+                            f"(close_advice.enabled={str(plan['desired_enabled']).lower()})"
+                        )
                 if (preserve_activation_state or pre_upgrade_profile.get("service_provider") == "launchd") and pre_upgrade_profile:
                     preserved_activation_states = (
                         capture_preserved_timer_activation_states(
@@ -4007,6 +5094,7 @@ def service_upgrade(
                 "planned_operations": planned,
                 "version_check": check,
                 "runtime_readiness": runtime_readiness,
+                "position_advice_migration": _public_position_advice_migration_summary(position_advice_migration),
                 "operations": operations,
             }
         if lock_error is None and not repo_root_is_symlink:
@@ -4038,6 +5126,7 @@ def service_upgrade(
         runtime_readiness: dict[str, Any] = {}
         compensation: dict[str, Any] = {}
         restarted: list[str] = []
+        position_advice_migration: dict[str, Any] = {}
         try:
             if lock_error is not None:
                 raise lock_error
@@ -4102,15 +5191,28 @@ def service_upgrade(
                     "operations": operations,
                 },
             )
+            position_advice_migration = _plan_position_advice_migration(
+                previous_dir=previous_dir,
+                target_dir=target_dir,
+                runtime_root=runtime,
+                run_cmd=run_cmd,
+                operations=operations,
+                record_operations=True,
+            )
+            target_is_builtin_pa = _position_advice_release_kind(target_dir) == "builtin_v2"
             include_pm, include_longbridge, include_position_advice = _installed_optional_packages(
                 previous_dir=previous_dir, run_cmd=run_cmd, operations=operations,
             )
             include_pm = "pm" not in managed_plugins and (
                 include_pm or _legacy_pm_enabled(previous_dir=previous_dir, runtime_root=runtime)
             )
-            include_position_advice = "position-advice" not in managed_plugins and (
-                include_position_advice or _legacy_position_advice_enabled(previous_dir=previous_dir, runtime_root=runtime)
-            )
+            if target_is_builtin_pa:
+                managed_plugins = [key for key in managed_plugins if key != "position-advice"]
+                include_position_advice = False
+            else:
+                include_position_advice = "position-advice" not in managed_plugins and (
+                    include_position_advice or _legacy_position_advice_enabled(previous_dir=previous_dir, runtime_root=runtime)
+                )
             include_feishu, include_wechat = _message_package_selection(
                 previous_dir=previous_dir, runtime_root=runtime, run_cmd=run_cmd, operations=operations,
             )
@@ -4184,6 +5286,7 @@ def service_upgrade(
                 releases_root=releases,
                 run_cmd=run_cmd,
                 operations=operations,
+                position_advice_migration=position_advice_migration,
             )
             runtime_readiness = _runtime_readiness(release_dir=target_dir)
             _preflight_service_transition(
@@ -4426,6 +5529,7 @@ def service_upgrade(
             "config_rebuilt": bool(runtime_config_prepare.get("status") == "prepared"),
             "release_materialize": release_materialize,
             "runtime_prepare": runtime_prepare,
+            "position_advice_migration": _public_position_advice_migration_summary(position_advice_migration),
             "runtime_config_prepare": runtime_config_prepare,
             "runtime_config_commit": runtime_config_commit,
             "post_switch_runtime_config_validate": post_switch_runtime_config_validate,

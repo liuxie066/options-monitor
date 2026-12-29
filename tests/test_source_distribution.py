@@ -156,8 +156,12 @@ def test_extracted_product_dependency_inputs_are_complete(extracted_product):
         for row in manifest.read_text().splitlines():
             if row.startswith(("-r ", "-c ")):
                 assert (manifest.parent / row[3:].strip()).is_file(), (manifest, row)
+    from src.application.plugin_runtime import PLUGINS, external_plugin_ids
+
     projects = list(root.glob("plugins/*/pyproject.toml"))
-    assert len(projects) == 8
+    expected_sources = {PLUGINS[key]["source"] for key in external_plugin_ids()}
+    assert len(projects) == len(expected_sources)
+    assert {project.parent.name for project in projects} == expected_sources
     for project in projects:
         assert (project.parent / "README.md").is_file()
         assert list((project.parent / "src").rglob("*.py"))

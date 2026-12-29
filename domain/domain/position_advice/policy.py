@@ -4,7 +4,7 @@ from __future__ import annotations
 import math
 from typing import Any
 
-from domain.domain.close_advice import (
+from domain.domain.close_advice_contracts import (
     CloseAdviceInput,
     UserProvidedCloseAdviceInput,
     DECISION_EVIDENCE_COMPLETE,

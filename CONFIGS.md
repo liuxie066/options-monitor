@@ -88,7 +88,7 @@ runtime:
 - 旧 `trade_intake.holdings_sync.enabled` 保留兼容读取，仅启用上述读取；输出
   `TRADE_INTAKE_HOLDINGS_SYNC_DEPRECATED` 提示，与新键同时配置仍拒绝；旧队列、重试、超时和状态目录参数不再生效；
 - account label 在 trim + lowercase 后必须唯一；账户隔离、ledger scope 和报告归属都依赖该标识；
-- 安装持仓建议插件并启用 `close_advice.enabled` 后，CSP 和 CC 每次只运行一个止盈版本。
+- 持仓建议（`position-advice`）已内置于 OM，默认 `close_advice.enabled: false`；显式启用 `close_advice.enabled: true` 后，CSP 和 CC 每次只运行一个止盈版本。
   新旧配置省略 `policy_version` 时均使用 `v4`。YAML 写在 `features.close_advice.policy_version`，
   运行配置对应 `close_advice.policy_version`。显式设为 `v3` 可回退，历史报告保留封存时的版本和结论。
   `quote_source` 和 `max_items_per_account` 的含义不变。初始阈值见[止盈契约](docs/CLOSE_ADVICE_CONTRACT.md)。

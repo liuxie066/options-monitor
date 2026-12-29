@@ -352,7 +352,7 @@ def test_agent_yaml_init_minimal_config() -> None:
         assert cfg["runtime"]["symbol_timeout_sec"] == 120
         assert cfg["close_advice"] == {
             "policy_version": "v4",
-            "enabled": True,
+            "enabled": False,
             "quote_source": "auto",
             "max_items_per_account": 5,
         }

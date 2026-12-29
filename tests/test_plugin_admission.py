@@ -8,7 +8,7 @@ import sys
 
 import pytest
 
-from src.application.plugin_runtime import PLUGINS
+from src.application.plugin_runtime import PLUGINS, external_plugin_ids
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -42,7 +42,7 @@ importlib.metadata.version = version
     assert result.returncode == 0, result.stdout + result.stderr
 
 
-@pytest.mark.parametrize("plugin_id", PLUGINS)
+@pytest.mark.parametrize("plugin_id", external_plugin_ids())
 @pytest.mark.parametrize("version", ["0.0.0", None])
 def test_host_direct_import_rejects_unqualified_package_before_execution(tmp_path, plugin_id, version):
     module = PLUGINS[plugin_id]["module"]
@@ -58,7 +58,7 @@ assert builtins.plugin_executions == []
 ''', version=version)
 
 
-@pytest.mark.parametrize("plugin_id", PLUGINS)
+@pytest.mark.parametrize("plugin_id", external_plugin_ids())
 def test_qualified_environment_package_stays_lazy_until_loaded(tmp_path, plugin_id):
     module = PLUGINS[plugin_id]["module"]
     _probe(tmp_path, plugin_id, f'''
@@ -73,7 +73,6 @@ assert builtins.plugin_executions == [{module!r}]
     ("feishu", 'from src.application.channels.plugins import load_channel_plugin\nload = lambda: load_channel_plugin("feishu")', "AgentToolError"),
     ("wechat", 'from src.application.channels.plugins import load_channel_plugin\nload = lambda: load_channel_plugin("wechat_clawbot")', "AgentToolError"),
     ("pm", 'from src.application.portfolio_management import load_portfolio_management_client_class as load', "PortfolioManagementUnavailableError"),
-    ("position-advice", 'from src.application.position_advice_plugin import require_position_advice_plugin as load', "PositionAdviceUnavailableError"),
 ])
 def test_public_loaders_reject_incompatible_package(tmp_path, plugin_id, entry, error):
     _probe(tmp_path, plugin_id, f'''
@@ -104,18 +103,36 @@ assert builtins.plugin_executions == [{PLUGINS[plugin_id]["module"]!r}]
 ''', version="0.1.0", package_code="raise ImportError('fixture dependency broken')\n")
 
 
-def test_advice_status_rejects_incompatible_package_without_import(tmp_path):
-    _probe(tmp_path, "position-advice", '''
-from src.application.position_advice_plugin import position_advice_plugin_status
-assert position_advice_plugin_status({"close_advice": {"enabled": True}}) == "unavailable"
-assert builtins.plugin_executions == []
-''')
+def test_builtin_position_advice_ignores_residual_external_package_and_stays_lazy(tmp_path):
+    rogue = tmp_path / "om_position_advice_plugin"
+    rogue.mkdir()
+    (rogue / "__init__.py").write_text("raise AssertionError('stale residual external package hijacked built-in!')\n")
+    code = f'''
+import sys
+from pathlib import Path
+sys.path.insert(0, {str(tmp_path)!r})
+import src
+from src.application.plugin_runtime import plugin_installed, require_plugin
+from src.application.position_advice_plugin import position_advice_plugin_status, require_position_advice_plugin
+assert plugin_installed("position-advice") is True
+assert position_advice_plugin_status({{"close_advice": {{"enabled": False}}}}) == "disabled"
+assert position_advice_plugin_status({{"close_advice": {{"enabled": True}}}}) == "available"
+assert "domain.domain.position_advice" not in sys.modules
+assert "om_position_advice_plugin" not in sys.modules
+mod = require_position_advice_plugin()
+assert mod is require_plugin("position-advice")
+assert Path(mod.__file__).resolve().is_relative_to((Path({str(ROOT)!r}) / "domain/domain/position_advice").resolve())
+import om_position_advice_plugin as legacy
+assert legacy.evaluate_close_advice is mod.evaluate_close_advice
+'''
+    result = subprocess.run([sys.executable, "-c", code], cwd=ROOT, text=True,
+                            capture_output=True, timeout=60,
+                            env={**os.environ, "OM_SECRET_BACKEND": "env"})
+    assert result.returncode == 0, result.stdout + result.stderr
 
 
 @pytest.mark.parametrize("plugin_id,entry", [
     ("pm", "from src.application.portfolio_management import load_portfolio_management_client_class as load"),
-    ("position-advice", "from src.application.position_advice_plugin import require_position_advice_plugin as load"),
-    ("position-advice", "from src.application.position_advice_plugin import evaluate_close_advice\nload = lambda: evaluate_close_advice(None)"),
     ("feishu", 'from src.application.channels.plugins import load_channel_plugin\nload = lambda: load_channel_plugin("feishu")'),
     ("wechat", 'from src.application.channels.plugins import load_channel_plugin\nload = lambda: load_channel_plugin("wechat")'),
 ])
@@ -140,12 +157,16 @@ assert builtins.plugin_executions == []
 
 
 def test_genuinely_absent_official_packages_keep_none_discovery():
-    # -S removes environment owners; the repository contains no top-level plugin packages.
+    # -S removes environment owners; the repository contains no top-level external plugin packages,
+    # while built-in capabilities resolve inside domain/ without importing them.
     code = '''
-import importlib.util
-from src.application.plugin_runtime import PLUGINS
-for item in PLUGINS.values():
+import importlib.util, sys
+from src.application.plugin_runtime import PLUGINS, external_plugin_ids
+for key in external_plugin_ids():
+    item = PLUGINS[key]
     assert importlib.util.find_spec(item["module"]) is None, item
+assert importlib.util.find_spec(PLUGINS["position-advice"]["module"]) is not None
+assert "domain.domain.position_advice" not in sys.modules
 '''
     result = subprocess.run([sys.executable, "-S", "-c", code], cwd=ROOT,
                             text=True, capture_output=True, timeout=60)

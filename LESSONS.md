@@ -58,7 +58,15 @@
 
 ## 交付运维
 
-暂无已核实条目。
+### L006：外置插件收编内置时，须在切换前技术阻断旧控制器，并按归属、双份元数据回填、新鲜度与同树准入全链核验
+
+- 触发条件：将原外置插件收编内置、变更默认功能开关，或涉及旧版升级控制器（含自动升级 timer）与新版 `om update apply` 跨版本迁移、无 profile 配置归属、YAML authoring 合并与全局配置开关。
+- 错误原因：① 仅靠文档提醒或受管插件清单校验无法阻断“无受管且未装旧插件、旧配置 `enabled=true`”的旧控制器直升路径；② 迁移把 YAML 写到 `upgrade_staging` 编译后若仅回填 `_generated` 而漏改 `_resolved.config_yaml_path`（市场及 Bot JSON），下游（如 `bot/control/symbol_operations.py`）会定位到暂存文件并在清理后失效；③ 无 profile 部署若只在开关变化时才重编、或只按相邻 `runtime/config.yaml` 推断归属，会遗漏自定义 `--config-yaml` 归属、或在默认值 SHA/版本变化与重复升级时留下陈旧快照；④ 仅读旧 JSON 未结合快照市场身份校验与作者 YAML 显式关闭意图，会把作者已显关的市场逆写开启或漏检错市场快照；⑤ 未用 `0600` 原子写盘（且保留 `.upgrade-tmp` 约定）或将最终 `committed` manifest 写盘留在回滚 `try` 块外，会泄放权限或在末步故障时残留已切换状态；⑥ 内置准入先 `.resolve()` 再判 `is_symlink()` 会使目录软链检查失效，且测试 fixture 仅按顶层包名清理 `sys.modules` 会漏清带点号内置模块路径。
+- 下次检查方式：设计评审与实现验收前逐项核验：
+  1. **旧控制器前挡实测**：核查历史发布 tag 的真实切换前入口（如静态 `PLUGIN_CATALOG` schema v2 对旧 AST 字面量 `PLUGINS` 的前挡及更早版本入口前置检查），用未修改原版控制器离线实测“无受管+未装旧插件+静态 JSON / YAML 省略 / YAML 显式 `true`”全部在切换 `current` 前拒绝。
+  2. **配置归属、双份元数据回填与无变化重编**：从默认生产者和真实消费者反推全部输出位置（市场快照、默认 `resolved/config.bot.json` 及共存旧 `config.bot.json`/`config.assistant.json` 兼容副本）；同一快照内 `_resolved.config_yaml_path`、`_generated.config_yaml_path` 与 `_generated.sources[*].path` 须相互校对一致（冲突则预览/确认均拒写）；无 profile 自定义 `--config-yaml` 须展开全部声明市场并校验快照齐全，覆盖有 profile、无 profile 相邻 `runtime/config.yaml`、无 profile 自定义 YAML 与纯裸 JSON 四类部署；复用 `config_authoring_transaction.py` 正式回填同时更新市场及 Bot JSON 的 `_generated` 与 `_resolved`，移除临时 `upgrade_staging` 后实测新鲜度、身份、setup 同口径及下游路径发现均指向正式 YAML；验证开关未变与重复升级均触发重编；校验旧 JSON=`true` + 作者显关 `false` 保留关闭、默认省略延续开启、损坏/错市场/冲突归属 fail closed。
+  3. **CLI 共享别名防穿透、权限回滚、同树准入与零环冷启动**：YAML 含 `&anchor`/`*alias` 共享块时禁止原地写入（须重建字典打破共享引用），并在 CLI 预览与回读前对比修改前后显式市场覆盖值；在 `umask 022` 下核验 staging/backup/commit/restore 全程 `0600` 并注入最终 `committed` manifest 失败证明全量回滚；内置模块准入须逐级先判 `is_symlink()` 再 `.resolve()` 防树外软链逃逸（同时允许 release 根软链）；通过纯契约叶模块维持 0 生产循环依赖与冷启动不加载，测试 fixture 按完整点号路径隔离并还原 `sys.modules`。
+- 证据：规则与实现见 `docs/RELEASE_PROCESS.md`、`src/application/plugin_runtime.py::PLUGIN_CATALOG` / `parse_release_plugin_catalog` / `builtin_plugin_available`、`src/application/service_upgrade.py::_discover_no_profile_authoring_targets` / `_plan_position_advice_migration` / `_retarget_staged_rebuild_command` / `_write_private_bytes` / `_commit_prepared_runtime_configs`、`src/application/config_authoring_transaction.py::_retarget_runtime_metadata` / `_retarget_bot_metadata`、`src/application/config_features.py::feature_document` / `close_advice_market_override_info`、`src/interfaces/cli/feature_ops.py`、`domain/domain/close_advice_contracts.py`；回归见 `tests/test_position_advice_package_upgrade.py`、`tests/test_position_advice_optional_package.py`、`tests/test_cli_feature_configuration.py`、`tests/test_plugin_distribution.py`。
 
 ## 条目模板
 

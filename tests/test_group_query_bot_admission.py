@@ -23,7 +23,13 @@ def _run(body):
 
 
 def test_installed_group_plugin_uses_real_metadata_admission():
-    assert PLUGINS["group-query-bot"] == {"distribution": "om-group-query-bot-plugin", "module": "om_group_query_bot", "source": "group-query-bot"}
+    assert PLUGINS["group-query-bot"] == {
+        "distribution": "om-group-query-bot-plugin",
+        "module": "om_group_query_bot",
+        "source": "group-query-bot",
+        "delivery": "external",
+        "kind": "bot",
+    }
     assert plugin_installed("group-query-bot")
     assert require_plugin("group-query-bot").__name__ == "om_group_query_bot"
     validate_plugin_import("group-query-bot")

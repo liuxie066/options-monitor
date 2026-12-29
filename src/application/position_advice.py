@@ -216,7 +216,7 @@ def evaluate_position_advice(
     state = position_advice_plugin_status(cfg)
     include_core_risk = bool(payload.get("include_core_risk", False))
     if state != "available" and not include_core_risk:
-        return {"status": state, "rows": [], "returned_count": 0, "notify_rows": 0, "reason": "持仓建议未启用" if state == "disabled" else "需要安装 om-position-advice-plugin"}
+        return {"status": state, "rows": [], "returned_count": 0, "notify_rows": 0, "reason": "持仓建议未启用" if state == "disabled" else "持仓建议不可用"}
     plugin_available = state == "available"
     manual = "positions" in payload
     if manual and any(payload.get(key) for key in ("symbols", "lot_ids", "contracts")):

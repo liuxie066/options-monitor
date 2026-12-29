@@ -72,7 +72,7 @@ Options:
   --force-cli-wrapper   Overwrite existing non-options-monitor wrapper files.
   --with-server         Also install requirements/server.txt.
   --with-dev            Also install requirements/dev.txt (source mode only).
-  --with-position-advice Install the optional Position Advice package (source mode only; does not enable it).
+  --with-position-advice Compatibility no-op (Position Advice is now built into OM; does not enable close_advice.enabled).
   --with-feishu         Install the optional Feishu message package (source mode only; does not enable it).
   --with-wechat         Install the optional WeChat message package (source mode only; does not enable it).
   --with-broker-futu    Install the optional Futu broker package (source mode only; does not enable account access).
@@ -284,7 +284,11 @@ resolve_latest_release_tag() {
 
 install_optional_requirements() {
   release_dir="$1"
-  if [ "$WITH_SERVER" -ne 1 ] && [ "$WITH_DEV" -ne 1 ] && [ "$WITH_POSITION_ADVICE" -ne 1 ] && [ "$WITH_FEISHU" -ne 1 ] && [ "$WITH_WECHAT" -ne 1 ] && [ "$WITH_BROKER_FUTU" -ne 1 ] && [ "$WITH_BROKER_LONGBRIDGE" -ne 1 ]; then
+  legacy_position_advice=0
+  if [ "$WITH_POSITION_ADVICE" -eq 1 ] && [ -f "$release_dir/plugins/position-advice/pyproject.toml" ]; then
+    legacy_position_advice=1
+  fi
+  if [ "$WITH_SERVER" -ne 1 ] && [ "$WITH_DEV" -ne 1 ] && [ "$legacy_position_advice" -ne 1 ] && [ "$WITH_FEISHU" -ne 1 ] && [ "$WITH_WECHAT" -ne 1 ] && [ "$WITH_BROKER_FUTU" -ne 1 ] && [ "$WITH_BROKER_LONGBRIDGE" -ne 1 ]; then
     return 0
   fi
   pip_bin="${release_dir}/.venv/bin/pip"
@@ -299,7 +303,7 @@ install_optional_requirements() {
   if [ "$WITH_DEV" -eq 1 ]; then
     "$pip_bin" install -r "$release_dir/requirements/dev.txt" -c "$release_dir/constraints/dev.txt"
   else
-    if [ "$WITH_POSITION_ADVICE" -eq 1 ]; then
+    if [ "$legacy_position_advice" -eq 1 ]; then
       "$pip_bin" install ./plugins/position-advice
     fi
     if [ "$WITH_FEISHU" -eq 1 ]; then
@@ -664,7 +668,6 @@ run_uv() {
 
 preflight_uv_tools() {
   [ "$WITH_DEV" -eq 0 ] || die "--with-dev requires explicit --source mode"
-  [ "$WITH_POSITION_ADVICE" -eq 0 ] || die "--with-position-advice requires explicit --source mode"
   [ "$WITH_FEISHU" -eq 0 ] || die "--with-feishu requires explicit --source mode"
   [ "$WITH_WECHAT" -eq 0 ] || die "--with-wechat requires explicit --source mode"
   [ "$WITH_BROKER_FUTU" -eq 0 ] || die "--with-broker-futu requires explicit --source mode"

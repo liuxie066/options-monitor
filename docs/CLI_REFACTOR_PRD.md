@@ -40,7 +40,7 @@
 | Holdings | 保留 Holdings 配置命令；不再作为账户类型，不回填富途账户数据或账本 | 用户：“增加holdings的配置命令”“退役external_holdings账户相关的代码” |
 | Portfolio Exposure | 始终可用；Holdings 默认关闭，关闭时评估富途，开启后纳入其他来源；显示已观测 broker、market、来源与时间，不声称完整覆盖 | 功能配置会话及其实现会话的后续用户确认 |
 | Exposure 口径 | 沿用所有未平仓卖出期权均被指派的情景；不改成 PM 的当前持仓分布 | 用户纠正后确认：“是，沿用指派后情景” |
-| Close Advice | 默认开启，日常可关闭并重新开启；关闭不应删除历史结果 | 功能配置会话中用户：“默认开启，然后可以在日常管理中关闭” |
+| Close Advice | 默认开启，日常可关闭并重新开启；关闭不应删除历史结果（历史 PRD 共识；后续内置化已将新装默认改为关闭，存量由 `om update apply` 迁移延续，现行规则见 [GETTING_STARTED.md](GETTING_STARTED.md) 与 [CLOSE_ADVICE_CONTRACT.md](CLOSE_ADVICE_CONTRACT.md)） | 功能配置会话中用户：“默认开启，然后可以在日常管理中关闭” |
 
 这些决定替代旧稿“开启全局持仓风险”“Holdings 是风险功能启用前提”的要求。有效任务名称为“纳入 Holdings 数据”；不新增 Portfolio Exposure 总开关。账户退役及存量切换见 [退役设计](EXTERNAL_HOLDINGS_ACCOUNT_RETIREMENT_DESIGN.md)。
 
@@ -63,7 +63,7 @@
 | F9 | 选择常驻服务 | 逐项询问；展示该账户环境支持的服务、计划和影响；确认后执行受控服务流程 | 可跳过；服务文件已生成、已安装、实际运行分别报告 |
 | F10 | 知道完成到哪一步 | 汇总配置、账户接入、一次运行、通知、Bot、服务状态及下一步 | 不用一个“全部就绪”遮蔽未验证项；能返回缺失步骤 |
 
-首次结束不强制用户开启 Wheel、Combo 或 Holdings；展示这些可选能力的用途与日常入口。Close Advice 的默认开启状态也需可见，但不能把“已配置开启”写成“已成功评估持仓”。
+首次结束不强制用户开启 Wheel、Combo 或 Holdings；展示这些可选能力的用途与日常入口。Close Advice 的默认开启状态也需可见，但不能把“已配置开启”写成“已成功评估持仓”。（注：本段保留当时首装 PRD 原意；内置化后的现行新装默认关闭与迁移边界见 [GETTING_STARTED.md](GETTING_STARTED.md) 与 `docs/RELEASE_PROCESS.md`。）
 
 ### 4.2 日常管理
 
@@ -210,7 +210,7 @@ flowchart TD
 | CSP / CC | 用户在标的任务中选择并约束；参数继承来源和实际生效值可查，缺必填边界不写入 |
 | Combo | 通过标的策略任务发现；当前代码按标的开关，最终配置规则接独立设计；不擅自新增全局开关 |
 | Wheel | 当前按市场与账户 activation 操作；复用一次操作串联发布与回读，策略变化走 accept-policy；不以关开窗口替代接受策略 |
-| Close Advice | 默认开启，日常显式关闭/恢复；缺证据不得表示无需平仓，关闭不删除历史结果 |
+| Close Advice | 默认开启，日常显式关闭/恢复；缺证据不得表示无需平仓，关闭不删除历史结果（历史原意；现行新装默认关闭与市场覆盖规则见 [GETTING_STARTED.md](GETTING_STARTED.md) 与 [CLOSE_ADVICE_CONTRACT.md](CLOSE_ADVICE_CONTRACT.md)） |
 | Portfolio Exposure | 所有未平仓卖出期权均被指派的情景，沿用现有 portfolio 入口；与当前实际资产分布清楚区分 |
 | Holdings | 仅供 Exposure 场景的可选数据源；默认关闭；仅标已观测范围，读取失败/缺失不得显示零持仓或完整覆盖 |
 

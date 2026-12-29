@@ -1,7 +1,8 @@
-"""Load the fixed official add-ons outside the immutable OM release.
+"""Unified metadata and lazy loading for built-in and external official OM plugins.
 
 This module is stdlib-only: registering the finder reads no plugin state and
-imports no plugin. Install selection belongs to the code release, not an account.
+imports no plugin or SDK. Installation/availability belongs to the code release;
+business enablement and runtime readiness remain owned by each business module.
 """
 from __future__ import annotations
 
@@ -11,16 +12,76 @@ import os
 from pathlib import Path
 import sys
 
-PLUGINS = {
-    "pm": {"distribution": "om-pm-plugin", "module": "om_pm_plugin", "source": "portfolio-management"},
-    "position-advice": {"distribution": "om-position-advice-plugin", "module": "om_position_advice_plugin", "source": "position-advice"},
-    "feishu": {"distribution": "om-feishu-channel-plugin", "module": "om_feishu_channel", "source": "feishu-channel"},
-    "wechat": {"distribution": "om-wechat-channel-plugin", "module": "om_wechat_channel", "source": "wechat-channel"},
-    "group-query-bot": {"distribution": "om-group-query-bot-plugin", "module": "om_group_query_bot", "source": "group-query-bot"},
-    "market-opend": {"distribution": "om-market-opend-plugin", "module": "om_market_opend", "source": "market-opend", "kind": "market"},
-    "broker-futu": {"distribution": "om-broker-futu-plugin", "module": "om_broker_futu", "source": "broker-futu"},
-    "broker-longbridge": {"distribution": "om-broker-longbridge-plugin", "module": "om_broker_longbridge", "source": "broker-longbridge"},
+# Versioned unified capability catalog (single source of truth).
+# Older release controllers (v1) statically ast.literal_eval PLUGINS directly;
+# binding PLUGINS = PLUGIN_CATALOG["plugins"] keeps runtime PLUGINS identical
+# while ensuring pre-v2 controllers fail closed before switching `current`.
+PLUGIN_CATALOG_SCHEMA_VERSION = 2
+PLUGIN_CATALOG = {
+    "schema_version": 2,
+    "plugins": {
+        "pm": {
+            "distribution": "om-pm-plugin",
+            "module": "om_pm_plugin",
+            "source": "portfolio-management",
+            "delivery": "external",
+            "kind": "integration",
+        },
+        "position-advice": {
+            "distribution": "options-monitor",
+            "module": "domain.domain.position_advice",
+            "legacy_distribution": "om-position-advice-plugin",
+            "legacy_module": "om_position_advice_plugin",
+            "delivery": "builtin",
+            "kind": "strategy",
+        },
+        "feishu": {
+            "distribution": "om-feishu-channel-plugin",
+            "module": "om_feishu_channel",
+            "source": "feishu-channel",
+            "delivery": "external",
+            "kind": "channel",
+            "dependencies": ("lark-oapi",),
+        },
+        "wechat": {
+            "distribution": "om-wechat-channel-plugin",
+            "module": "om_wechat_channel",
+            "source": "wechat-channel",
+            "delivery": "external",
+            "kind": "channel",
+        },
+        "group-query-bot": {
+            "distribution": "om-group-query-bot-plugin",
+            "module": "om_group_query_bot",
+            "source": "group-query-bot",
+            "delivery": "external",
+            "kind": "bot",
+        },
+        "market-opend": {
+            "distribution": "om-market-opend-plugin",
+            "module": "om_market_opend",
+            "source": "market-opend",
+            "delivery": "external",
+            "kind": "market",
+        },
+        "broker-futu": {
+            "distribution": "om-broker-futu-plugin",
+            "module": "om_broker_futu",
+            "source": "broker-futu",
+            "delivery": "external",
+            "kind": "broker",
+        },
+        "broker-longbridge": {
+            "distribution": "om-broker-longbridge-plugin",
+            "module": "om_broker_longbridge",
+            "source": "broker-longbridge",
+            "delivery": "external",
+            "kind": "broker",
+            "runtime_requirements": "requirements/longbridge.txt",
+        },
+    },
 }
+PLUGINS = PLUGIN_CATALOG["plugins"]
 
 # A running process must not rebind to another release when current is switched.
 _CODE_ROOT = Path(__file__).resolve().parents[2]
@@ -28,6 +89,76 @@ _CODE_ROOT = Path(__file__).resolve().parents[2]
 
 def code_root() -> Path:
     return _CODE_ROOT
+
+
+def parse_release_plugin_catalog(path: Path) -> tuple[int, dict[str, dict]]:
+    """Statically parse a release's plugin_runtime.py catalog (v1 legacy PLUGINS or v2 PLUGIN_CATALOG)."""
+    import ast
+
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    assigns: dict[str, ast.expr] = {}
+    for node in tree.body:
+        if isinstance(node, ast.Assign):
+            for target in node.targets:
+                if isinstance(target, ast.Name) and target.id in {"PLUGIN_CATALOG", "PLUGINS"}:
+                    assigns[target.id] = node.value
+    if "PLUGIN_CATALOG" in assigns:
+        raw = ast.literal_eval(assigns["PLUGIN_CATALOG"])
+        if not isinstance(raw, dict):
+            raise ValueError("PLUGIN_CATALOG must be a dict literal")
+        schema_version = raw.get("schema_version")
+        if type(schema_version) is not int or schema_version != PLUGIN_CATALOG_SCHEMA_VERSION:
+            raise ValueError(f"unsupported PLUGIN_CATALOG schema_version: {schema_version!r}")
+        plugins = raw.get("plugins")
+        if not isinstance(plugins, dict) or not all(
+            isinstance(k, str) and isinstance(v, dict) for k, v in plugins.items()
+        ):
+            raise ValueError("PLUGIN_CATALOG.plugins must be a dict of plugin metadata dicts")
+        return schema_version, plugins
+    if "PLUGINS" in assigns:
+        raw = ast.literal_eval(assigns["PLUGINS"])
+        if not isinstance(raw, dict) or not all(
+            isinstance(k, str) and isinstance(v, dict) for k, v in raw.items()
+        ):
+            raise ValueError("legacy PLUGINS must be a dict of plugin metadata dicts")
+        return 1, raw
+    raise ValueError("plugin_runtime.py defines neither PLUGIN_CATALOG nor PLUGINS")
+
+
+def release_plugin_catalog(repo_root: Path | None = None) -> dict[str, dict]:
+    """Read the static plugin catalog for a release directory without executing it."""
+    if repo_root is None:
+        return PLUGINS
+    root = Path(repo_root).resolve()
+    if root == code_root():
+        return PLUGINS
+    path = root / "src/application/plugin_runtime.py"
+    if not path.is_file():
+        return {}
+    try:
+        _version, catalog = parse_release_plugin_catalog(path)
+    except (OSError, UnicodeError, SyntaxError, ValueError, TypeError):
+        return {}
+    return catalog
+
+
+def is_builtin_plugin(plugin_id: str, *, repo_root: Path | None = None) -> bool:
+    catalog = release_plugin_catalog(repo_root)
+    if plugin_id not in catalog:
+        if repo_root is None:
+            raise ValueError("unknown official plugin")
+        return False
+    return catalog[plugin_id].get("delivery") == "builtin"
+
+
+def external_plugin_ids(*, repo_root: Path | None = None) -> tuple[str, ...]:
+    catalog = release_plugin_catalog(repo_root)
+    return tuple(key for key, item in catalog.items() if item.get("delivery", "external") != "builtin")
+
+
+def builtin_plugin_ids(*, repo_root: Path | None = None) -> tuple[str, ...]:
+    catalog = release_plugin_catalog(repo_root)
+    return tuple(key for key, item in catalog.items() if item.get("delivery") == "builtin")
 
 
 def plugin_store(repo_root: Path) -> Path:
@@ -44,11 +175,17 @@ class PluginUnavailableError(RuntimeError):
 
 def expected_plugin_version(plugin_id: str, *, repo_root: Path | None = None) -> str:
     root = Path(repo_root).resolve() if repo_root is not None else code_root()
-    project = root / "plugins" / PLUGINS[plugin_id]["source"] / "pyproject.toml"
-    if project.is_file():
-        import tomllib
+    catalog = release_plugin_catalog(root)
+    item = catalog.get(plugin_id) or PLUGINS[plugin_id]
+    if item.get("delivery") == "builtin":
+        return (root / "VERSION").read_text().strip()
+    source = item.get("source")
+    if source:
+        project = root / "plugins" / source / "pyproject.toml"
+        if project.is_file():
+            import tomllib
 
-        return tomllib.loads(project.read_text())["project"]["version"]
+            return tomllib.loads(project.read_text())["project"]["version"]
     return (root / "VERSION").read_text().strip()
 
 
@@ -58,10 +195,54 @@ def _environment_version_matches(plugin_id: str) -> bool:
     return version(PLUGINS[plugin_id]["distribution"]) == expected_plugin_version(plugin_id)
 
 
+def _builtin_package_root(root: Path, module_name: str) -> Path:
+    return root / Path(*module_name.split("."))
+
+
+def builtin_plugin_available(plugin_id: str, *, repo_root: Path | None = None) -> bool:
+    """Verify a built-in module exists inside this release tree without importing it."""
+    root = Path(repo_root).resolve() if repo_root is not None else code_root()
+    catalog = release_plugin_catalog(root)
+    item = catalog.get(plugin_id)
+    if not item or item.get("delivery") != "builtin":
+        return False
+    module_name = item["module"]
+    parts = [part for part in module_name.split(".") if part]
+    if not parts:
+        return False
+    # Check every relative directory component BEFORE resolving so symlinks escaping `root`
+    # are rejected while a symlinked release root (e.g. `current -> releases/1.0.1`) stays valid.
+    cur = root
+    for part in parts:
+        cur = cur / part
+        if cur.is_symlink() or not cur.is_dir():
+            return False
+    package_root = cur.resolve()
+    if not package_root.is_relative_to(root):
+        return False
+    init_file = cur / "__init__.py"
+    if init_file.is_symlink() or not init_file.is_file():
+        return False
+    if not init_file.resolve().is_relative_to(package_root):
+        return False
+    if root == code_root():
+        cached = sys.modules.get(module_name)
+        if cached is not None:
+            cached_file = getattr(cached, "__file__", None)
+            if not cached_file or not Path(cached_file).resolve().is_relative_to(package_root):
+                return False
+    return True
+
+
 def plugin_installed(plugin_id: str) -> bool:
     """Inspect installation identity without importing the package or any SDK."""
     item = PLUGINS[plugin_id]
     root = code_root()
+    if item.get("delivery") == "builtin":
+        try:
+            return builtin_plugin_available(plugin_id, repo_root=root)
+        except (OSError, ValueError, KeyError):
+            return False
     try:
         if read_managed_plugin(root, plugin_id) is not None:
             cached = sys.modules.get(item["module"])
@@ -80,7 +261,18 @@ def plugin_installed(plugin_id: str) -> bool:
 
 
 def require_plugin(plugin_id: str):
-    """Load an installed capability lazily; never fall back to repository sources."""
+    """Load a built-in or installed capability lazily; never fall back to external sources."""
+    if plugin_id not in PLUGINS:
+        raise PluginUnavailableError(f"Unknown official plugin: {plugin_id}")
+    if is_builtin_plugin(plugin_id):
+        if plugin_installed(plugin_id):
+            try:
+                return importlib.import_module(PLUGINS[plugin_id]["module"])
+            except (ImportError, OSError, RuntimeError) as exc:
+                raise PluginUnavailableError(
+                    f"Built-in capability {plugin_id} cannot load from this OM release"
+                ) from exc
+        raise PluginUnavailableError(f"Built-in capability {plugin_id} is unavailable in this OM release")
     if plugin_installed(plugin_id):
         try:
             return importlib.import_module(PLUGINS[plugin_id]["module"])
@@ -248,6 +440,9 @@ def validate_plugin_import(plugin_id: str) -> None:
         assert callable(plugin.PortfolioManagementClient)
     elif plugin_id == "position-advice":
         assert callable(plugin.evaluate_close_advice) and callable(plugin.format_close_advice_reason)
+        package_root = _builtin_package_root(code_root(), module)
+        loaded_file = getattr(plugin, "__file__", None)
+        assert loaded_file and Path(loaded_file).resolve().is_relative_to(package_root)
     elif plugin_id == "feishu":
         assert callable(importlib.import_module(module + ".bot").send_message)
         assert callable(importlib.import_module(module + ".ws_client").start_feishu_ws_client)
@@ -278,6 +473,13 @@ def read_managed_plugin(repo_root: Path, plugin_id: str) -> dict | None:
     if plugin_id not in PLUGINS:
         raise ValueError("unknown official plugin")
     root = Path(repo_root).resolve()
+    catalog = release_plugin_catalog(root) if (root / "src/application/plugin_runtime.py").is_file() else PLUGINS
+    item = catalog.get(plugin_id)
+    if item is None:
+        return None
+    if item.get("delivery") == "builtin":
+        # Built-in capabilities never load from the external managed plugin store.
+        return None
     store = plugin_store(root)
     target = store / plugin_id
     if not target.exists() and not target.is_symlink():
@@ -296,13 +498,13 @@ def read_managed_plugin(repo_root: Path, plugin_id: str) -> dict | None:
                 or receipt.get("repo_root") != str(root)
                 or receipt.get("om_version") != (root / "VERSION").read_text().strip()
                 or receipt.get("version") != receipt.get("om_version")
-                or receipt.get("distribution") != PLUGINS[plugin_id]["distribution"]
-                or receipt.get("module") != PLUGINS[plugin_id]["module"]
+                or receipt.get("distribution") != item["distribution"]
+                or receipt.get("module") != item["module"]
                 or not isinstance(receipt.get("version"), str)
                 or not re.fullmatch(r"[0-9a-f]{64}", receipt.get("wheel_sha256", ""))):
             raise ValueError("plugin receipt identity or OM version mismatch")
         files = receipt.get("files")
-        module = PLUGINS[plugin_id]["module"]
+        module = item["module"]
         if not isinstance(files, dict) or f"{module}/__init__.py" not in files:
             raise ValueError("plugin file inventory missing")
         _validate_inventory(target / "site", files)
@@ -318,9 +520,74 @@ def read_managed_plugin(repo_root: Path, plugin_id: str) -> dict | None:
         raise ValueError("invalid managed plugin installation") from exc
 
 
+class _BuiltinLegacyAliasLoader:
+    """Bind a retired external module name to its canonical built-in module.
+
+    Prevents stale residual packages in reused venvs or plugin stores from
+    hijacking legacy imports while keeping cold start lazy.
+    """
+
+    def __init__(self, target_name: str) -> None:
+        self._target_name = target_name
+
+    def create_module(self, spec):
+        return None
+
+    def exec_module(self, module) -> None:
+        target = importlib.import_module(self._target_name)
+        for key, value in target.__dict__.items():
+            if key in {"__name__", "__spec__", "__loader__", "__package__"}:
+                continue
+            module.__dict__[key] = value
+        module.__file__ = getattr(target, "__file__", None)
+        if hasattr(target, "__path__"):
+            module.__path__ = list(target.__path__)
+
+
+def _legacy_builtin_target(fullname: str) -> str | None:
+    for item in PLUGINS.values():
+        if item.get("delivery") != "builtin":
+            continue
+        legacy = item.get("legacy_module")
+        if not legacy:
+            continue
+        if fullname == legacy:
+            return item["module"]
+        prefix = legacy + "."
+        if fullname.startswith(prefix):
+            return item["module"] + "." + fullname[len(prefix):]
+    return None
+
+
 class _OfficialPluginFinder:
     def find_spec(self, fullname, path=None, target=None):
-        match = next((key for key, item in PLUGINS.items() if item["module"] == fullname), None)
+        builtin_target = _legacy_builtin_target(fullname)
+        if builtin_target is not None:
+            import importlib.machinery
+            import importlib.util
+
+            target_spec = importlib.util.find_spec(builtin_target)
+            if target_spec is None:
+                return None
+            locations = list(target_spec.submodule_search_locations or ())
+            spec = importlib.machinery.ModuleSpec(
+                fullname,
+                _BuiltinLegacyAliasLoader(builtin_target),
+                origin=target_spec.origin,
+                is_package=bool(locations),
+            )
+            if locations:
+                spec.submodule_search_locations = locations
+            return spec
+
+        match = next(
+            (
+                key
+                for key, item in PLUGINS.items()
+                if item.get("delivery", "external") != "builtin" and item["module"] == fullname
+            ),
+            None,
+        )
         if match is None:
             return None
         import importlib.util
@@ -366,7 +633,12 @@ def source_plugin_store(repo_root: Path) -> Path:
 
 def read_source_plugin(repo_root: Path, plugin_id: str) -> dict | None:
     """Validate an upgrade-installed source package independently of shared dependencies."""
-    target = source_plugin_store(repo_root) / plugin_id
+    root = Path(repo_root).resolve()
+    catalog = release_plugin_catalog(root) if (root / "src/application/plugin_runtime.py").is_file() else PLUGINS
+    item = catalog.get(plugin_id)
+    if item is None or item.get("delivery") == "builtin":
+        return None
+    target = source_plugin_store(root) / plugin_id
     if not target.exists():
         return None
     from copy import deepcopy
@@ -374,12 +646,11 @@ def read_source_plugin(repo_root: Path, plugin_id: str) -> dict | None:
 
     receipt_path = target / "receipt.json"
     receipt = _read_receipt(receipt_path, _file_identity(receipt_path.stat()))
-    item = PLUGINS[plugin_id]
-    if (source_plugin_store(repo_root).is_symlink() or target.is_symlink()
+    if (source_plugin_store(root).is_symlink() or target.is_symlink()
             or not isinstance(receipt, dict) or receipt.get("schema_version") != 1
             or receipt.get("plugin_id") != plugin_id
             or receipt.get("distribution") != item["distribution"]
-            or receipt.get("version") != expected_plugin_version(plugin_id, repo_root=repo_root)
+            or receipt.get("version") != expected_plugin_version(plugin_id, repo_root=root)
             or not isinstance(receipt.get("source_sha256"), str)
             or not re.fullmatch(r"[0-9a-f]{64}", receipt["source_sha256"])):
         raise ValueError("source plugin receipt identity mismatch")
@@ -397,9 +668,9 @@ def read_source_plugin(repo_root: Path, plugin_id: str) -> dict | None:
 
 
 def register_plugin_finder() -> None:
-    # Each release owns its plugin code; shared venvs contain only dependencies.
-    # Metadata probes and normal imports see the same release-specific packages.
-    for plugin_id in PLUGINS:
+    # Each release owns its external plugin code; shared venvs contain only dependencies.
+    # Built-in capabilities live directly in OM and never register external source stores.
+    for plugin_id in external_plugin_ids():
         try:
             receipt = read_source_plugin(code_root(), plugin_id)
         except (OSError, ValueError, KeyError):

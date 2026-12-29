@@ -145,7 +145,7 @@ def _upload_core_assets(api: ReleaseAPI, base_dir: Path) -> tuple[dict, Path, Pa
     return catalog, plugins_dir, archive_path, schema_path, version_path
 
 
-def test_local_rehearsal_universal_13_core_assets_readback_and_ready(tmp_path, publisher):
+def test_local_rehearsal_universal_core_assets_readback_and_ready(tmp_path, publisher):
     api = ReleaseAPI(publisher)
     reads = []
     origin = f"https://api.github.com/repos/{publisher.checks.REPOSITORY}"
@@ -157,9 +157,11 @@ def test_local_rehearsal_universal_13_core_assets_readback_and_ready(tmp_path, p
 
     http = publisher.checks.GitHubReads("synthetic", open_url=open_url)
     _, plugins, archive_path, schema_path, version_path = _upload_core_assets(api, tmp_path)
-    assert len(api.assets) == 13
+    expected_core_count = 5 + len(publisher.checks.OFFICIAL_PLUGINS)
+    assert len(api.assets) == expected_core_count
     required, hashed = publisher.checks.core_publication_assets(TAG)
-    assert len(required) == 13 and hashed == required
+    assert len(required) == expected_core_count and hashed == required
+    assert {a["name"] for a in api.assets} == set(required)
 
     publisher.checks.readback(
         http,
@@ -178,7 +180,7 @@ def test_local_rehearsal_universal_13_core_assets_readback_and_ready(tmp_path, p
     assert reads and all(method == "GET" and url.startswith(origin + "/") for method, url in reads)
     assert "Status: **ready**" in api.release["body"]
     assert f"Commit: `{SHA}`" in api.release["body"]
-    assert "13 项通用资产" in api.release["body"]
+    assert f"{expected_core_count} 项通用资产" in api.release["body"]
     assert "Original notes." in api.release["body"]
     assert ".qualification.json" not in api.release["body"]
 

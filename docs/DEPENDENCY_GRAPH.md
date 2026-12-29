@@ -12,8 +12,8 @@ Limitations: this captures Python import edges only. It does not see dynamic imp
 
 ## Summary
 
-- Python files scanned: 1729 (`src`: 697, `domain`: 126, `scripts`: 39, `tests`: 867)
-- Internal import edges: 16272 total, 5316 production/script edges excluding tests
+- Python files scanned: 1736 (`src`: 697, `domain`: 133, `scripts`: 39, `tests`: 867)
+- Internal import edges: 16328 total, 5346 production/script edges excluding tests
 - Parse errors: 0
 - Boundary guard status: **PASS**
 - Production module cycles: 0
@@ -50,7 +50,7 @@ flowchart LR
   scripts -->|2| tests
   src -->|1| application
   storage -->|1| domain
-  tests -->|8020| application
+  tests -->|8044| application
   tests -->|1075| domain
   tests -->|2| domain_services
   tests -->|594| infrastructure
@@ -87,7 +87,7 @@ flowchart LR
 
 | from | to | imports |
 |---|---|---|
-| tests | application | 8020 |
+| tests | application | 8044 |
 | tests | domain | 1075 |
 | tests | interfaces | 689 |
 | tests | infrastructure | 594 |
@@ -188,12 +188,12 @@ Package-level cycles are expected to be noisier because many flat `src.applicati
 | module | incoming imports |
 |---|---|
 | src.application.agent_tool_contracts | 166 |
-| domain.domain.symbol_identity | 119 |
+| domain.domain.symbol_identity | 120 |
 | src.application.ledger.api | 115 |
 | src.application.payload_helpers | 100 |
-| domain.domain.trade_contract_identity | 90 |
+| domain.domain.trade_contract_identity | 92 |
 | src.application.account_config | 88 |
-| domain.domain.option_position_identity | 82 |
+| domain.domain.option_position_identity | 84 |
 | src.application.agent_tool_config | 73 |
 | src.application.runtime_paths | 70 |
 | domain.domain.decision_state_fingerprint | 65 |

@@ -1,4 +1,5 @@
-"""Optional Position Advice capability for options-monitor."""
+"""Built-in independent Position Advice pure domain policy package."""
+from __future__ import annotations
 
 from .covered_call_roll import (
     evaluate_conditional_covered_call_roll,

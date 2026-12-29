@@ -8,13 +8,13 @@ OM 使用 **Python 3.12 或更高版本**。默认安装器通过 `uv` + 锁定 
 
 ## 默认安装（uv）与源码安装
 
-默认安装（不加 `--source`）使用 `uv` + 锁定 Python 3.12 消费 `ubuntu-latest` 产出的同一套 13 项通用核心 Release 资产（`options-monitor-<tag>.tar.gz`、`VERSION`、`om-schema.json`、`om-plugins.json`、`om-plugins.md` 与 8 个纯 Python 官方插件 `.whl`），由以下三个平台共用：
+默认安装（不加 `--source`）使用 `uv` + 锁定 Python 3.12 消费 `ubuntu-latest` 产出的通用核心 Release 资产（`options-monitor-<tag>.tar.gz`、`VERSION`、`om-schema.json`、`om-plugins.json`、`om-plugins.md` 与当前 Release 清单声明的纯 Python 外置官方插件 `.whl`；`position-advice` 已内置随 OM 安装升级，不再发布独立 wheel），由以下三个平台共用：
 
 | 平台 | 默认安装路径（`uv` + 通用核心资产） | 源码 / 受控服务路径 |
 |---|---|---|
-| `macos-arm64` | 支持（共用 13 项核心 Release 资产） | 支持 `install.sh --source` |
-| `macos-x86_64` | 支持（共用 13 项核心 Release 资产） | 支持 `install.sh --source` |
-| `linux-x86_64` | 支持（共用 13 项核心 Release 资产） | 支持 `install.sh --source` 及 systemd 受控升级 `om update apply` |
+| `macos-arm64` | 支持（共用通用核心 Release 资产） | 支持 `install.sh --source` |
+| `macos-x86_64` | 支持（共用通用核心 Release 资产） | 支持 `install.sh --source` |
+| `linux-x86_64` | 支持（共用通用核心 Release 资产） | 支持 `install.sh --source` 及 systemd 受控升级 `om update apply` |
 
 原平台预构建 `runtime-bundle` 大包构建与锁文件体系已退役（历史已发布的 `v4.6.9` `macos-arm64` 资产仍保留于历史 Release，但后续版本不再构建或附带平台大包）。最低系统/运行环境自检不证明券商连接、服务运行或通知投递可用。
 
@@ -34,11 +34,11 @@ OM 使用 **Python 3.12 或更高版本**。默认安装器通过 `uv` + 锁定 
   ```
 - 完全无公网环境可追加 `--offline`（隐含 `--no-bootstrap-uv`，要求显式 `--version`、本地已装 `uv` 或 `--uv PATH`、本机可用 Python 3.12、可验证的归档 SHA-256，以及预构建 `wheels/` 目录）。由于 `futu-api` 在 PyPI 以 sdist 分发，准备离线 `wheels/` 时请使用 `pip wheel -r requirements.txt -c constraints.txt -w wheels/` 预先编译生成完整 `.whl` 集合；`--offline` 下会直接从已通过 SHA-256 校验的归档内 `plugins/market-opend` 无网安装默认行情插件，无需联网访问 PyPI 或 GitHub API。
 
-新 Release 发布后，正文状态区段在 13 项核心资产完成远端回读前可能短暂显示 `building`，全部 13 项资产的大小与 SHA-256 回读一致后标为 `ready`；若发布、回读或状态收尾失败，正文会标为 `failed`，请查看 Actions 日志并等待维护者重试。发布校验规则见[发布流程](https://github.com/liuxie066/options-monitor/blob/main/docs/RELEASE_PROCESS.md#自动发布)。
+新 Release 发布后，正文状态区段在全部核心资产完成远端回读前可能短暂显示 `building`，全部核心资产的大小与 SHA-256 回读一致后标为 `ready`；若发布、回读或状态收尾失败，正文会标为 `failed`，请查看 Actions 日志并等待维护者重试。发布校验规则见[发布流程](https://github.com/liuxie066/options-monitor/blob/main/docs/RELEASE_PROCESS.md#自动发布)。
 
 默认安装解析最新稳定 Release，缺少目标版本资产、摘要不符或平台不受支持时会明确失败，不会自动改用旧版本或回退源码。已有同 tag 有效本地安装的重复执行走幂等校验快路径，无需重新下载。
 
-如果部署受管长期运行服务（使用 `om update apply` 自动升级，如阿里云 Linux systemd 生产环境）或需要开发/源码可选安装参数（`--with-dev`、`--with-feishu`、`--with-wechat`、`--with-position-advice`、`--with-broker-futu`、`--with-broker-longbridge`），请准备 **Git、Python 3.12+ 和 venv 支持** 并显式指定 `--source`：
+如果部署受管长期运行服务（使用 `om update apply` 自动升级，如阿里云 Linux systemd 生产环境）或需要开发/源码可选安装参数（`--with-dev`、`--with-feishu`、`--with-wechat`、`--with-broker-futu`、`--with-broker-longbridge`；旧参数 `--with-position-advice` 保留兼容空操作），请准备 **Git、Python 3.12+ 和 venv 支持** 并显式指定 `--source`：
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/liuxie066/options-monitor/main/scripts/install.sh -o /tmp/options-monitor-install.sh
@@ -96,7 +96,7 @@ export PATH="$HOME/.local/bin:$PATH"
 
 如果需要换 wrapper 目录，用 `--bin-dir PATH`。如果目标目录里已有未知来源的 `om`，installer 会拒绝覆盖；确认要接管时才使用 `--force-cli-wrapper`。非受管实例从旧版升级到 Stage 3+ 且开启 `--install-cli` 时，安装器会自动安全清理指向同一 `--prefix` 的旧受管 `om-agent` wrapper（绝不触碰非受管脚本或其他前缀的 wrapper）。
 
-默认 `uv` 安装与 `--source` 均包含基础运行依赖，关闭的可选功能不要求配置凭证；如需服务端依赖可加 `--with-server`。官方插件统一通过 `om plugins install <id> --confirm` 管理；源码安装开发/打包参数（`--with-feishu`、`--with-wechat`、`--with-position-advice`、`--with-broker-futu`、`--with-broker-longbridge`、`--with-dev`）须配合 `--source`。例如安装含飞书消息能力的源码实例：
+默认 `uv` 安装与 `--source` 均包含基础运行依赖，关闭的可选功能不要求配置凭证；如需服务端依赖可加 `--with-server`。外置官方插件统一通过 `om plugins install <id> --confirm` 管理，`position-advice` 为内置能力随 OM 安装升级；源码安装开发/打包参数（`--with-feishu`、`--with-wechat`、`--with-broker-futu`、`--with-broker-longbridge`、`--with-dev`）须配合 `--source`（`--with-position-advice` 保留兼容空操作，不修改配置）。例如安装含飞书消息能力的源码实例：
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/liuxie066/options-monitor/main/scripts/install.sh | bash -s -- --source --with-server --with-feishu
@@ -104,19 +104,21 @@ curl -fsSL https://raw.githubusercontent.com/liuxie066/options-monitor/main/scri
 
 ## 官方可选插件
 
-v4.6.9 已正式提供 `market-opend`（OpenD 行情）、`broker-futu`（富途账户）、`broker-longbridge`（长桥账户）、`pm`（PM 接入）、`position-advice`（持仓评估与建议）、`feishu`（飞书收发）和 `wechat`（微信收发）七个 `py3-none-any.whl`，以及 `om-plugins.json`、`om-plugins.md`。v4.6.8 只提供其中后四个插件。实际可用项以所安装版本的正式 Release 清单为准；不能向 v4.6.8 安装这三个 Provider 插件。清单绑定精确 OM 版本、tag、commit、Python >=3.12 及资产摘要；缺资产时拒绝，不退回其他版本。
+OM 统一管理内置与外置官方能力，严格区分 **安装（installed）**、**可用（available / compatible）**、**业务启用（enabled）** 与 **运行就绪（ready）**：
 
-源码版与完整运行包使用同一入口；添加插件时无需另行使用 pip、Git 或安装系统 Python：
+- **内置能力**：`position-advice`（持仓止盈与移仓评估）已随 OM 内置安装和升级，不发布独立 wheel，不可独立安装或卸载；默认 `close_advice.enabled=false`，需在配置中显式开启。
+- **外置插件**：官方 Release 按当前 `OFFICIAL_PLUGINS` 清单发布纯 Python `py3-none-any.whl`（如 `market-opend`、`broker-futu`、`broker-longbridge`、`pm`、`feishu`、`wechat` 及对应版本包含的其他官方外置包），以及 `om-plugins.json`、`om-plugins.md`。历史版本（如 v4.6.8 / v4.6.9–v4.6.122）仍以各自 Release 清单为准；清单绑定精确 OM 版本、tag、commit、Python >=3.12 及资产摘要，缺资产时拒绝，不退回其他版本。
+
+源码版与完整运行包使用同一入口；添加外置插件时无需另行使用 pip、Git 或安装系统 Python：
 
 ```bash
-om plugins list
+om plugins list                              # 离线查看内置与外置状态
 om plugins list --format json
-om plugins install pm                         # 默认只预览
+om plugins install pm                         # 默认只预览（仅适用于外置插件）
 om plugins install pm --confirm
-om plugins install position-advice --confirm
 om plugins install feishu --confirm
 om plugins install wechat --confirm
-om plugins uninstall pm                      # 默认只预览
+om plugins uninstall pm                      # 默认只预览（仅适用于外置插件）
 om plugins uninstall pm --confirm
 ```
 
@@ -170,7 +172,7 @@ PM 默认关闭，仅保留出金预留/核对现金流与非富途估值两类�
 富途/OpenD 行情仍使用既有依赖。长桥 SDK 不在模块导入或 provider 选择时自动载入；
 `broker-longbridge` 的托管安装及升级验证也要求 SDK 可用。SDK 安装不完成账号凭据绑定，也不证明连接和数据权限可用。
 
-开发与 CI 的 `requirements/dev.txt` 显式安装八个本地插件包，保留全部自动发现回归；
+开发与 CI 的 `requirements/dev.txt` 显式安装外置本地插件包（`position-advice` 已内置于 OM 核心），保留全部自动发现回归；
 缺包状态由隔离子进程验证，不跳过这些测试。
 
 `install.sh --with-dev` 始终从下载的 release 根目录安装这些依赖，不使用调用目录中的
@@ -181,17 +183,13 @@ PM 默认关闭，仅保留出金预留/核对现金流与非富途估值两类�
 [升级流程](https://github.com/liuxie066/options-monitor/blob/main/docs/RELEASE_PROCESS.md)；首次迁移必须使用含修复的新控制器，旧版自动升级器不能
 自行获得目标 release 中的修复。
 
-## 可选持仓建议
+## 内置持仓建议（Position Advice）
 
-运行依赖默认不安装持仓建议包。普通安装见[官方可选插件](#官方可选插件)，支持源码版与完整运行包。以下仅为源码开发方式，
-安装器 `--with-position-advice` 须配合 `--source`。使用该实例的 Python 从源码根目录安装：
+`position-advice` 已随 OM 内置安装与升级，代码位于 `domain/domain/position_advice/`，不再需要单独安装外部 wheel 或 `pip install`。`om plugins list` 会将其明确标为内置，且不可通过 `om plugins install/uninstall` 独立装卸。
 
-```bash
-./.venv/bin/python -m pip install ./plugins/position-advice
-./.venv/bin/python -m pip uninstall om-position-advice-plugin
-```
+**内置不等于业务启用**：新配置中 `close_advice.enabled` 默认为 `false`，需在 `config.yaml` 或 `om close-advice configure` 中显式开启后才会执行止盈与移仓评估及通知；核心持仓风险监测由运行层独立开关 `core_risk_enabled`（默认 `true`）控制，与 `close_advice.enabled` 解耦。
 
-安装器也支持 `--with-position-advice`；安装不启用，需在配置中明确开启 `close_advice.enabled`。缺包不影响核心扫描启动及历史报告读取。开发/CI 的 `requirements/dev.txt` 安装此包并保留全部策略测试；缺包启动由隔离子进程覆盖。受控升级保留实际安装选择，并为旧内置建议已启用的实例迁移安装；主动卸载保持卸载。首次迁移仍须使用新升级控制器，见[升级流程](https://github.com/liuxie066/options-monitor/blob/main/docs/RELEASE_PROCESS.md)。
+安装器保留 `--with-position-advice` 作为兼容空操作（不触发额外安装，不要求 `--source`，也不修改 `close_advice.enabled`；仅在显式 `--source` 安装仍含旧包的历史版本时才走旧安装路径）。从旧插件化版本首次迁移到内置版本时，必须使用含本次迁移逻辑的新升级控制器执行 `om update apply`（预览无副作用后再 `--confirm`），详见[升级流程](https://github.com/liuxie066/options-monitor/blob/main/docs/RELEASE_PROCESS.md)。
 
 ## 可选消息渠道
 

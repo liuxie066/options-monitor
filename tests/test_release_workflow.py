@@ -187,7 +187,12 @@ def test_publication_readback_requires_all_assets_and_exact_tag(tmp_path):
             return {"ref": f"refs/tags/{TAG}", "object": {"type": "commit", "sha": SHA}}
 
     api = API()
-    assert len(api.assets) == 13
+    required, hashed = checks.core_publication_assets(TAG)
+    assert len(api.assets) == 5 + len(release.OFFICIAL_PLUGINS) == len(required)
+    assert {a["name"] for a in api.assets} == set(required) == set(hashed)
+    assert {e["asset"] for e in catalog["plugins"]} == {
+        name for name in required if name.endswith(".whl")
+    }
     checks.readback(
         api, TAG, SHA, plugin_dir=tmp_path,
         archive_path=archive_path, schema_path=schema_path, version_path=version_path,

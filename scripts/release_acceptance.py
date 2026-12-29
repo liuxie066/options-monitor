@@ -178,8 +178,8 @@ def _plugins(payload, expected: dict[str, str]) -> list[dict]:
             raise ValueError("Missing plugin identity/selection facts")
         if row["installed"]:
             if (type(row.get("compatible")) is not bool or not isinstance(row.get("version"), str)
-                    or not row["version"] or row.get("source") not in {"managed", "release_source", "python_environment"}
-                    or row.get("status") not in {"installed", "incompatible"}):
+                    or not row["version"] or row.get("source") not in {"builtin", "managed", "release_source", "python_environment"}
+                    or row.get("status") not in {"builtin", "installed", "incompatible"}):
                 raise ValueError("Missing installed plugin facts")
         elif row.get("status") != "not_installed" or any(row.get(key) is not None for key in ("version", "source", "compatible")):
             raise ValueError("Invalid uninstalled plugin facts")
@@ -458,10 +458,15 @@ def summarize(evidence: dict, baseline: dict) -> dict:
         baseline_matches = True
         before = _plugins(baseline["plugins"], baseline["canonical_plugins"])
         after = _plugins(evidence["plugins"], evidence["canonical_plugins"])
-        selected = lambda rows: {row["id"] for row in rows if row["installed"]}
-        managed = lambda rows: {row["id"] for row in rows if row["source"] == "managed"}
+        external_after = {row["id"] for row in after if row.get("source") != "builtin"}
+        selected = lambda rows: {row["id"] for row in rows if row["installed"] and row["id"] in external_after}
+        managed = lambda rows: {row["id"] for row in rows if row["source"] == "managed" and row["id"] in external_after}
+        builtin_ready = all(
+            row["installed"] is True and row["compatible"] is True
+            for row in after if row.get("source") == "builtin"
+        )
         checks.append({"name": "plugin_selection_preserved", "status":
-                       "passed" if selected(before) == selected(after) and managed(before) == managed(after) else "failed"})
+                       "passed" if builtin_ready and selected(before) == selected(after) and managed(before) == managed(after) else "failed"})
         old, new = _timer_rows(baseline), _timer_rows(evidence)
         preserved = all(name in new and all(new[name][key] == row[key] for key in ("UnitFileState", "ActiveState"))
                         for name, row in old.items())

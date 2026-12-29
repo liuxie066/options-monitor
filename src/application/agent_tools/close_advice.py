@@ -122,10 +122,10 @@ def _position_advice_evaluate_tool(payload: dict[str, Any]):
 POSITION_ADVICE_EVALUATE_TOOL = build_agent_tool(
     name="position_advice_evaluate",
     catalog_summary="主动评估账本或临时输入的多笔期权持仓。",
-    description=("Assess selected existing holdings or a temporary manual positions list using the enabled optional Position Advice plugin. "
+    description=("Assess selected existing holdings or a temporary manual positions list using the built-in Position Advice policy when close_advice.enabled is true. "
                  "Fetches on-demand market evidence and writes isolated request reports; never changes the ledger or sends notifications. "
                  "Closed sessions return compatible sealed historical references or explicit unavailable results. Hold only means this policy has no close signal."),
-    requires=("runtime_config", "position_advice_plugin", "market_data_provider"),
+    requires=("runtime_config", "position_advice", "market_data_provider"),
     capabilities=("position_advice", "position_exit_analysis"),
     read_only=True,
     risk_level="local_write",
@@ -195,7 +195,7 @@ SHORT_PUT_ROLL_CANDIDATES_TOOL = build_agent_tool(
         "Returns honest complete/partial/unavailable coverage and not_applicable for excluded old positions. "
         "On-demand data and isolated request reports only; never orders, ledger changes or notifications."
     ),
-    requires=("runtime_config", "canonical_ledger", "position_advice_plugin", "market_data_provider"),
+    requires=("runtime_config", "canonical_ledger", "position_advice", "market_data_provider"),
     capabilities=("position_advice", "short_put_roll", "read_only"),
     read_only=True, risk_level="local_write",
     side_effects=("fetches_market_data", "writes_isolated_request_reports"),
@@ -226,7 +226,7 @@ COVERED_CALL_ROLL_CANDIDATES_TOOL = build_agent_tool(
         "Assignment is the wheel's stock sale step. max_new_expiration is required. "
         "Preserve complete/partial/unavailable coverage; never orders, ledger changes or notifications."
     ),
-    requires=("runtime_config", "canonical_ledger", "position_advice_plugin", "market_data_provider"),
+    requires=("runtime_config", "canonical_ledger", "position_advice", "market_data_provider"),
     capabilities=("position_advice", "covered_call_roll", "read_only"),
     read_only=True, risk_level="local_write",
     side_effects=("fetches_market_data", "writes_isolated_request_reports"),
