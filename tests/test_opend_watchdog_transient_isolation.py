@@ -2959,7 +2959,17 @@ def test_r2_p2_4_real_broker_futu_plugin_and_futu_gateway_preserve_original_and_
     import om_broker_futu
     from src.infrastructure.fetch_control import _FetchControlTimeout
 
-    assert "plugins/broker-futu/src/om_broker_futu" in str(om_broker_futu.__file__).replace("\\", "/")
+    loaded_plugin_path = Path(str(om_broker_futu.__file__))
+    repo_plugin_path = (
+        Path(__file__).resolve().parents[1]
+        / "plugins"
+        / "broker-futu"
+        / "src"
+        / "om_broker_futu"
+        / "__init__.py"
+    )
+    assert loaded_plugin_path.as_posix().endswith("om_broker_futu/__init__.py")
+    assert loaded_plugin_path.read_text(encoding="utf-8") == repo_plugin_path.read_text(encoding="utf-8")
     monkeypatch.setattr(opend_watchdog, "port_open", lambda *_a, **_k: True)
 
     # Sub-case A: real om_broker_futu plugin + gateway whose ensure_broker_ready fails AND close() raises OSError.
