@@ -1,0 +1,66 @@
+{
+  "schema_version": "release_delta_coverage.v2",
+  "target_version": "4.6.122",
+  "base": {
+    "tag": "v4.6.121",
+    "commit": "fa34dc99d28fd3f454c33b771cad855682714463"
+  },
+  "reviewed_head": "186d2314fc574af2e31a3e0097bdbdad71dc26f2",
+  "commits": [
+    {
+      "sha": "88aa1a0f27e2c54cba6dabf51b27295bae0702e5",
+      "subject": "refactor: remove broad defensive catches, redundant getattr, and duplicate helpers"
+    },
+    {
+      "sha": "77511a77fa25d4b6f37e71c4ca2c35943b9971ea",
+      "subject": "refactor: retire dead modules, zombie code, and obsolete test anchors"
+    },
+    {
+      "sha": "a9f06d740f6ac15239da851107bb726fb4aadcb6",
+      "subject": "perf: eliminate hot-path loop queries, double deepcopies, and repeated ZoneInfo lookups"
+    },
+    {
+      "sha": "186d2314fc574af2e31a3e0097bdbdad71dc26f2",
+      "subject": "Merge pull request #1637 from liuxie066/cindy/radiant-lederberg"
+    }
+  ],
+  "release_notes": [
+    {
+      "category": "Improvements",
+      "text": "收窄过度宽泛的防御性异常捕获与冗余回退，退役无生产引用的历史模块并同步清理公开面/文档引用，同时消除热点路径循环内重复查询、多余深拷贝与重复时区查找（#1637）。",
+      "commits": [
+        "88aa1a0f27e2c54cba6dabf51b27295bae0702e5",
+        "77511a77fa25d4b6f37e71c4ca2c35943b9971ea",
+        "a9f06d740f6ac15239da851107bb726fb4aadcb6",
+        "186d2314fc574af2e31a3e0097bdbdad71dc26f2"
+      ]
+    }
+  ],
+  "no_release_note": [],
+  "design_evidence": [
+    {
+      "commit": "88aa1a0f27e2c54cba6dabf51b27295bae0702e5",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1637"
+      ]
+    },
+    {
+      "commit": "77511a77fa25d4b6f37e71c4ca2c35943b9971ea",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1637"
+      ]
+    },
+    {
+      "commit": "a9f06d740f6ac15239da851107bb726fb4aadcb6",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1637"
+      ]
+    },
+    {
+      "commit": "186d2314fc574af2e31a3e0097bdbdad71dc26f2",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1637"
+      ]
+    }
+  ]
+}
