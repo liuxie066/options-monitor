@@ -43,10 +43,6 @@ def validate_experience_fields(payload: Mapping[str, Any]) -> dict[str, Any]:
     return fields
 
 
-def is_experience_payload(payload: Mapping[str, Any]) -> bool:
-    return str(payload.get("scan_mode") or "").strip().lower() == "experience"
-
-
 def validate_experience_request(
     *,
     config: Mapping[str, Any],

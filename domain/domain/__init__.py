@@ -98,7 +98,6 @@ _MODULE_EXPORTS = {
     'risk_capacity',
     'candidate_defaults',
     'option_position_identity',
-    'option_position_lots',
     'symbol_identity',
     'trade_account_identity',
     'trade_contract_identity',

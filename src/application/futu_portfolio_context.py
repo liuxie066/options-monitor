@@ -1137,39 +1137,3 @@ def fetch_futu_portfolio_context(
     apply_withdrawals(context, withdrawal_summary, balance_rows)
     check_fetch_control(deadline, cancelled)
     return context
-
-
-def fetch_futu_exchange_rate_observation(
-    *,
-    cfg: Mapping[str, Any] | Any,
-    account: str | None,
-) -> dict[str, Any] | None:
-    """Read one OpenD account-funds conversion observation."""
-
-    if not account:
-        return None
-    settings = infer_futu_portfolio_settings(cfg, account=account)
-    host = settings.get("host")
-    port = settings.get("port")
-    if not host or not port:
-        return None
-    trd_env = _resolve_trd_env(settings.get("trd_env"))
-    account_ids = set(resolve_futu_account_ids(cfg, account=account))
-    if len(account_ids) != 1:
-        return None
-    gateway = build_ready_futu_broker_gateway(
-        host=str(host),
-        port=int(port),
-        expected_account_ids=account_ids,
-        trd_env=trd_env,
-        is_option_chain_cache_enabled=False,
-    )
-    try:
-        _balance_rows, observation = _query_opend_exchange_rate_observation(
-            gateway,
-            account_ids=account_ids,
-            trd_env=trd_env,
-        )
-        return observation
-    finally:
-        gateway.close()

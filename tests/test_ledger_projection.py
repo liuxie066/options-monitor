@@ -10,7 +10,7 @@ from domain.domain.ledger import (
     ContractKey, PositionLot, TradeEvent, project_resumable_trade_events, project_trade_events,
 )
 from domain.domain.ledger.identity import position_key_for
-from domain.domain.option_position_lots import parse_exp_to_ms
+from domain.domain.ledger.position_fields import parse_exp_to_ms
 from domain.domain.trade_contract_identity import derive_trade_side
 
 

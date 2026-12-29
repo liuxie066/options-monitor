@@ -1290,7 +1290,7 @@ def test_trade_event_pagination_errors_explain_the_next_user_action(
 def _assigned_stock_refresh_case(monkeypatch, tmp_path, *, elapsed_ms=1000, outcome="ok"):
     from datetime import datetime, timezone
     from types import SimpleNamespace
-    from domain.domain.option_position_lots import parse_exp_to_ms
+    from domain.domain.ledger.position_fields import parse_exp_to_ms
     from src.application.ledger import api as ledger_api
     from src.application.ledger.commands import record_manual_assignment
     from src.application.agent_tools import operations_impl
@@ -1482,7 +1482,7 @@ def test_assigned_stock_current_refresh_keeps_original_ledger_inputs(monkeypatch
 
 
 def test_option_positions_read_open_assigned_stock_includes_partially_sold(monkeypatch, tmp_path: Path) -> None:
-    from domain.domain.option_position_lots import parse_exp_to_ms
+    from domain.domain.ledger.position_fields import parse_exp_to_ms
     from src.application.ledger.commands import record_manual_assignment
     from src.application.positions.workflows import execute_manual_assigned_stock_sale
 

@@ -19,7 +19,7 @@ def _position_fields(
     expiration_ymd: str = "2026-05-28",
     contracts_open: int = 6,
 ) -> dict[str, Any]:
-    from domain.domain.option_position_lots import parse_exp_to_ms
+    from domain.domain.ledger.position_fields import parse_exp_to_ms
 
     exp_ms = parse_exp_to_ms(expiration_ymd)
     assert exp_ms is not None

@@ -127,30 +127,6 @@ def test_query_sell_put_cash_uses_futu_portfolio_context_when_runtime_config_all
     assert result["cash_power_source"] == "futu_net_cash_power"
 
 
-def test_holdings_explicit_zero_cash_row_remains_reliable() -> None:
-    from src.application.portfolio_context_builder import build_context
-
-    portfolio = build_context(
-        [{
-            "last_modified_time": "2026-08-22T01:00:00Z",
-            "fields": {
-                "broker": "富途",
-                "account": "lx",
-                "asset_type": "cash",
-                "asset_id": "CNY-CASH",
-                "currency": "CNY",
-                "quantity": 0,
-            },
-        }],
-        broker="富途",
-        account="lx",
-    )
-
-    assert portfolio["cash_by_currency"] == {"CNY": 0.0}
-    assert portfolio["cash_balance_reliable"] is True
-    assert portfolio["cash_balance_unavailable_by_row"] == {}
-
-
 def test_query_sell_put_cash_uses_futu_context_for_second_account(tmp_path: Path) -> None:
     import src.application.cash_headroom_query as m
 

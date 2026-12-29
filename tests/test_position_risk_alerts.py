@@ -31,7 +31,6 @@ from src.application.close_advice_required_data import (
     load_close_advice_required_data_plan,
     publish_close_advice_required_data_plan,
 )
-from src.application.corporate_actions import EX_DIVIDEND_COVERAGE, fetch_upcoming_ex_dividends
 from src.application.daily_decision_brief_renderer import select_daily_brief_notification
 from src.application.daily_decision_brief_renderer import render_fixed_report
 from src.application.daily_decision_brief_repository import (
@@ -282,7 +281,7 @@ def test_pin_risk_severity_and_cc_ex_dividend_strict_itm_currency_and_extrinsic(
         "expected_dividend": 0.50,
         "currency": "USD",
         "trading_sessions_until": 2,
-        "coverage": EX_DIVIDEND_COVERAGE,
+        "coverage": "announced_only_unverified_forward",
     }
     # spot=105, strike=100 -> intrinsic=5.0, mid=5.20 -> extrinsic=0.20 < 0.50
     alerts_div, sev_div, _ = evaluate_position_risk_alerts(
@@ -395,34 +394,6 @@ def test_deep_itm_parity_and_combo_role_distinction() -> None:
     assert [a.alert_code for a in alerts_csplc] == [ALERT_COMBO_LEG_GUARD]
     assert "整组评估" in alerts_csplc[0].message
     assert "保护腿" not in alerts_csplc[0].message
-
-
-def test_corporate_actions_fetch_reuses_get_rehab_and_fails_closed() -> None:
-    calls: list[str] = []
-
-    class FakeGateway:
-        def get_rehab(self, *, code: str):
-            calls.append(code)
-            if code == "US.AAPL":
-                return [
-                    {"ex_div_date": "2026-11-01", "per_cash_div": 0.25},  # past -> ignored
-                    {"ex_div_date": "2026-12-04", "per_cash_div": 0.30},
-                ]
-            raise RuntimeError("opend timeout")
-
-    out = fetch_upcoming_ex_dividends(
-        symbols=["AAPL", "NVDA"],
-        market_dates={"US": date(2026, 12, 2)},
-        gateway=FakeGateway(),
-    )
-    assert calls == ["US.AAPL", "US.NVDA"]
-    assert out["AAPL"]["status"] == "checked_announced_only"
-    assert out["AAPL"]["coverage"] == EX_DIVIDEND_COVERAGE
-    assert len(out["AAPL"]["events"]) == 1
-    assert out["AAPL"]["events"][0]["expected_dividend"] == pytest.approx(0.30)
-    assert out["AAPL"]["events"][0]["currency"] == "USD"
-    assert out["NVDA"]["status"] == "unavailable"
-    assert out["NVDA"]["events"] == []
 
 
 def test_planner_finalizer_reload_preserves_core_risk_and_expiry_day_without_plugin(tmp_path: Path, monkeypatch) -> None:

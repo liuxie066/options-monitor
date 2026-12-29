@@ -16,10 +16,6 @@ from domain.domain.lifecycle_timing import (
 )
 from domain.domain.opening_quote_policy import evaluate_option_quote_integrity
 from src.application.opening_candidate_snapshot import build_scan_evidence_stats
-from src.application.quality.scan_quality_checks import (
-    SCAN_QUALITY_CHECK_ID,
-    build_scan_quality_check,
-)
 
 
 def _valid_opening_row(**overrides):
@@ -289,22 +285,3 @@ def test_scan_evidence_stats_and_observational_quality_check() -> None:
     assert stats["evaluated_contract_count"] == 10
     assert stats["evidence_unavailable_count"] == 4
     assert stats["eligibility_unresolved_ratio"] == 0.4
-
-    warn_check = build_scan_quality_check(
-        snapshot={"run_id": "run-1", "opening_status": "partial_data", "scan_evidence_stats": stats},
-        account="lx",
-        market="US",
-        observed_at_utc="2026-12-02T15:35:00Z",
-    )
-    assert warn_check["check_id"] == SCAN_QUALITY_CHECK_ID
-    assert warn_check["status"] == "warn"
-    assert warn_check["extensions"]["observational_only"] is True
-
-    # Missing stats on legacy snapshot -> unknown (never fake 0%)
-    legacy_check = build_scan_quality_check(
-        snapshot={"run_id": "run-old", "opening_status": "candidates_found"},
-        account="lx",
-        market="US",
-        observed_at_utc="2026-12-02T15:35:00Z",
-    )
-    assert legacy_check["status"] == "unknown"

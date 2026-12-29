@@ -112,14 +112,9 @@ def test_option_positions_v2_imports_do_not_return_to_runtime_code() -> None:
     assert _python_text_offenders(roots, banned) == []
 
 
-def test_legacy_option_position_lots_is_compatibility_reexport() -> None:
+def test_legacy_option_position_lots_is_retired() -> None:
     legacy_path = REPO_ROOT / "domain" / "domain" / "option_position_lots.py"
-    text = legacy_path.read_text(encoding="utf-8")
-
-    assert "from domain.domain.ledger.position_fields import *" in text
-    assert "class OpenPositionCommand" not in text
-    assert "def build_open_fields(" not in text
-    assert "def build_close_patch(" not in text
+    assert not legacy_path.exists()
 
 
 def test_core_position_trade_runtime_imports_ledger_position_fields() -> None:

@@ -8,7 +8,7 @@ import pytest
 
 from domain.domain.ledger import ContractKey, TradeEvent
 from domain.domain.ledger.lots import PositionLot
-from domain.domain.option_position_lots import parse_exp_to_ms
+from domain.domain.ledger.position_fields import parse_exp_to_ms
 from src.application.ledger.publisher import project_stored_trade_events_to_position_lots
 
 

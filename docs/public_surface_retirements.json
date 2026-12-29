@@ -1970,6 +1970,86 @@
       "module": "src/application/runtime_bundle.py",
       "name": "validate_publication_set",
       "reason": "OM #1609 stage 2 retired CI runtime-bundle publication sets and qualification receipts; release verification now checks all 13 universal core release assets directly."
+    },
+    {
+      "module": "domain/domain/__init__.py",
+      "name": "option_position_lots",
+      "reason": "Retired wildcard compatibility re-export shell domain/domain/option_position_lots.py; all callers and tests import canonical owner domain/domain/ledger/position_fields.py directly."
+    },
+    {
+      "module": "src/application/alert_engine.py",
+      "name": "clean_text",
+      "reason": "Removed duplicate unreferenced helper in alert_engine.py; internal formatting uses unified _clean_row_text."
+    },
+    {
+      "module": "src/application/bot/contracts.py",
+      "name": "contract_from_payload",
+      "reason": "Removed unreferenced dead public helper with zero production or test callers."
+    },
+    {
+      "module": "src/application/bot/contracts.py",
+      "name": "safe_error_code",
+      "reason": "Removed unreferenced dead public helper with zero production or test callers."
+    },
+    {
+      "module": "src/application/bot/control/model_operations.py",
+      "name": "ModelOperationDeps",
+      "reason": "Retired leftover dependency-injection container from already-retired /model Bot control commands; only handle_model_operation retirement stub remains."
+    },
+    {
+      "module": "src/application/bot/control/model_operations.py",
+      "name": "render_model_response",
+      "reason": "Retired leftover renderer from already-retired /model Bot control commands."
+    },
+    {
+      "module": "src/application/bot/model_config.py",
+      "name": "bot_config_error",
+      "reason": "Removed retired Bot host config error helper with zero production or test callers."
+    },
+    {
+      "module": "src/application/cash_summary_footer.py",
+      "name": "*",
+      "reason": "Retired unreferenced cash summary footer module with zero production or test callers."
+    },
+    {
+      "module": "src/application/corporate_actions.py",
+      "name": "*",
+      "reason": "Retired unwired corporate actions ex-dividend helper module per explicit user authorization; domain position_risk_alerts.py continues accepting explicit ex-dividend event inputs."
+    },
+    {
+      "module": "src/application/experience_mode.py",
+      "name": "is_experience_payload",
+      "reason": "Removed unreferenced dead helper with zero production or test callers."
+    },
+    {
+      "module": "src/application/futu_portfolio_context.py",
+      "name": "fetch_futu_exchange_rate_observation",
+      "reason": "Removed unreferenced dead helper with zero production or test callers."
+    },
+    {
+      "module": "src/application/layered_config.py",
+      "name": "default_common_user_config_path",
+      "reason": "Removed unreferenced dead legacy layered-config path helper."
+    },
+    {
+      "module": "src/application/layered_config.py",
+      "name": "default_user_config_path",
+      "reason": "Removed unreferenced dead legacy layered-config path helper."
+    },
+    {
+      "module": "src/application/portfolio_context_builder.py",
+      "name": "*",
+      "reason": "Retired legacy Feishu Bitable portfolio context builder module with zero production callers; runtime portfolio contexts use Futu/Longbridge/PM prepared context owners."
+    },
+    {
+      "module": "src/application/quality/scan_quality_checks.py",
+      "name": "*",
+      "reason": "Retired unwired observational scan quality check module per explicit user authorization."
+    },
+    {
+      "module": "src/interfaces/cli/bot_control_ops.py",
+      "name": "add_bot_control_commands",
+      "reason": "Removed unreferenced dead CLI subparser wrapper; register_bot_control_subcommands is the canonical entrypoint."
     }
   ]
 }

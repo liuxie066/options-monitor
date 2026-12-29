@@ -291,7 +291,7 @@ CC 仅对合格的净收现金候选排序，与 Put 使用同一排序逻辑：
 
 - **`same_day_expiry_disposition`（RED）**：仅针对 `position_lifecycle_state == "expiry_day"`（`dte == 0`），绝不误报已过期 `settlement_pending`；有报价时仅对价内（ITM）或贴价（ATM，相对偏离 `<= 0.5%`）触发，价外（OTM）不发此告警（临近行权价 `<= 1.5%` 或美股 `<= 0.50` 仍由 `pin_risk_warning` 兜底报 RED），无报价仍发日期提醒并显式标 `moneyness_status="unavailable"`。
 - **`pin_risk_warning`（`dte<=1` RED / `dte==2` WARN）**：`0 <= dte <= 2` 且现价贴近行权价（相对偏离 `<= 1.5%` 或美股 `<= 0.50`）；缺报价时标 `pin_risk_status="unavailable"`。
-- **`cc_ex_dividend_early_assignment`（RED）**：仅针对美式、严格价内（`spot > strike`）、同币种 Short Call，当 `src/application/corporate_actions.py::fetch_upcoming_ex_dividends`（复用 `FutuGateway.get_rehab`，显式标注 `coverage="announced_only_unverified_forward"`）返回临近除息日且 `extrinsic < expected_dividend` 时触发风险提醒。
+- **`cc_ex_dividend_early_assignment`（RED）**：仅针对美式、严格价内（`spot > strike`）、同币种 Short Call，当调用方传入显式标注 `coverage="announced_only_unverified_forward"` 的临近除息事件且 `extrinsic < expected_dividend` 时触发风险提醒（原未接线的 `corporate_actions.py` 已正式退役）。
 - **`deep_itm_parity_assignment`（WARN）**：严格价内短腿满足 `|delta| > 0.95` 或 `extrinsic <= 2 * price_tick`。
 - **`combo_leg_association_guard`（WARN）**：按真实多腿角色区分文案——`cc_lp` 提示保护腿（`long_put`）严禁孤立平仓，`csp_lc` 提示参与腿（`participation_call`）整组评估。
 

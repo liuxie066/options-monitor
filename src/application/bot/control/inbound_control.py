@@ -452,16 +452,4 @@ def _handle_operation(
     }
 
 
-def _handle_model_operation(
-    command: ControlCommand,
-    request: BotInboundRequest,
-    *,
-    command_id: str,
-    store: InboundOperationStore,
-) -> dict[str, Any]:
-    from src.application.bot.control.model_operations import handle_model_operation
-
-    return handle_model_operation(command, request, command_id=command_id, store=store)
-
-
 __all__ = ["ControlExecution", "ExecuteToolFn", "execute_explicit_control"]

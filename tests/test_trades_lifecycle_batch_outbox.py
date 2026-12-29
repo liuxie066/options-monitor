@@ -10,7 +10,7 @@ import time
 import pytest
 
 from domain.domain.ledger import ContractKey, TradeEvent
-from domain.domain.option_position_lots import parse_exp_to_ms
+from domain.domain.ledger.position_fields import parse_exp_to_ms
 from src.application.ledger.maintenance import auto_close_expired_positions
 from src.application.ledger.notification_outbox import (
     build_notification_intent,

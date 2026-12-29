@@ -12,8 +12,8 @@ Limitations: this captures Python import edges only. It does not see dynamic imp
 
 ## Summary
 
-- Python files scanned: 1735 (`src`: 701, `domain`: 127, `scripts`: 39, `tests`: 868)
-- Internal import edges: 16305 total, 5338 production/script edges excluding tests
+- Python files scanned: 1729 (`src`: 697, `domain`: 126, `scripts`: 39, `tests`: 867)
+- Internal import edges: 16271 total, 5315 production/script edges excluding tests
 - Parse errors: 0
 - Boundary guard status: **PASS**
 - Production module cycles: 0
@@ -31,9 +31,9 @@ flowchart LR
   domain_services["domain.services"]
   domain["domain.domain"]
   storage["domain.storage"]
-  application -->|959| domain
+  application -->|955| domain
   application -->|3| domain_services
-  application -->|254| infrastructure
+  application -->|250| infrastructure
   application -->|68| storage
   domain_services -->|6| domain
   domain_services -->|2| storage
@@ -50,10 +50,10 @@ flowchart LR
   scripts -->|2| tests
   src -->|1| application
   storage -->|1| domain
-  tests -->|8029| application
+  tests -->|8020| application
   tests -->|1075| domain
   tests -->|2| domain_services
-  tests -->|596| infrastructure
+  tests -->|594| infrastructure
   tests -->|689| interfaces
   tests -->|101| scripts
   tests -->|79| storage
@@ -63,9 +63,9 @@ flowchart LR
 
 | from | to | imports |
 |---|---|---|
-| application | domain | 959 |
+| application | domain | 955 |
 | interfaces | application | 297 |
-| application | infrastructure | 254 |
+| application | infrastructure | 250 |
 | scripts | application | 128 |
 | application | storage | 68 |
 | infrastructure | application | 48 |
@@ -87,10 +87,10 @@ flowchart LR
 
 | from | to | imports |
 |---|---|---|
-| tests | application | 8029 |
+| tests | application | 8020 |
 | tests | domain | 1075 |
 | tests | interfaces | 689 |
-| tests | infrastructure | 596 |
+| tests | infrastructure | 594 |
 | tests | scripts | 101 |
 | tests | storage | 79 |
 | tests | domain_services | 2 |
@@ -101,10 +101,10 @@ The full compressed Mermaid graph is in [`docs/dependency_graph.mmd`](dependency
 
 | from | to | imports |
 |---|---|---|
-| src.application | domain.domain | 500 |
+| src.application | domain.domain | 497 |
 | src.interfaces | src.application | 252 |
 | src.application.ledger | domain.domain | 204 |
-| src.application | src.infrastructure | 189 |
+| src.application | src.infrastructure | 185 |
 | scripts | src.application | 100 |
 | src.application.ledger | domain.domain.ledger | 83 |
 | src.application.trades | domain.domain | 73 |
@@ -112,8 +112,8 @@ The full compressed Mermaid graph is in [`docs/dependency_graph.mmd`](dependency
 | src.application.trades | src.application | 59 |
 | src.application | domain.storage | 53 |
 | src.infrastructure | src.application | 47 |
-| domain.domain | domain.domain.ledger | 42 |
-| src.application | domain.domain.ledger | 40 |
+| domain.domain | domain.domain.ledger | 41 |
+| src.application | domain.domain.ledger | 39 |
 | src.application.research | src.application | 38 |
 | src.application.ledger | src.application | 37 |
 | src.application.inbound | src.application | 36 |
@@ -188,18 +188,18 @@ Package-level cycles are expected to be noisier because many flat `src.applicati
 | module | incoming imports |
 |---|---|
 | src.application.agent_tool_contracts | 166 |
-| domain.domain.symbol_identity | 121 |
+| domain.domain.symbol_identity | 119 |
 | src.application.ledger.api | 115 |
-| src.application.payload_helpers | 98 |
+| src.application.payload_helpers | 99 |
 | domain.domain.trade_contract_identity | 90 |
-| src.application.account_config | 89 |
-| domain.domain.option_position_identity | 83 |
-| src.application.agent_tool_config | 74 |
+| src.application.account_config | 88 |
+| domain.domain.option_position_identity | 82 |
+| src.application.agent_tool_config | 73 |
 | src.application.runtime_paths | 70 |
 | domain.domain.decision_state_fingerprint | 65 |
-| src.infrastructure.io_utils | 61 |
-| domain.domain.ledger.position_fields | 58 |
+| src.infrastructure.io_utils | 59 |
 | src.interfaces.cli.command_spec | 58 |
+| domain.domain.ledger.position_fields | 56 |
 | src.application.plugin_runtime | 55 |
 | domain.domain.trade_execution | 50 |
 
