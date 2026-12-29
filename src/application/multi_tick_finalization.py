@@ -18,6 +18,26 @@ def failed_scan_accounts(tick_metrics: dict[str, Any]) -> list[str]:
     return sorted(account for account, reliable in (tick_metrics.get("scan_outcomes") or {}).items() if reliable is False)
 
 
+def _watchdog_blocked_accounts(tick_metrics: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    raw = tick_metrics.get("watchdog_blocked_accounts")
+    if not isinstance(raw, dict):
+        return {}
+    return {
+        str(account): dict(info) if isinstance(info, dict) else {}
+        for account, info in raw.items()
+        if str(account).strip()
+    }
+
+
+def _primary_watchdog_blocked_error_code(tick_metrics: dict[str, Any]) -> str | None:
+    blocked = _watchdog_blocked_accounts(tick_metrics)
+    for info in blocked.values():
+        code = str(info.get("error_code") or "").strip()
+        if code:
+            return code
+    return "OPEND_API_ERROR" if blocked else None
+
+
 def _record_finalize_degraded(
     *,
     runlog,
@@ -77,10 +97,20 @@ def finalize_no_account_notification(
     return_code: int = 0,
 ) -> int:
     failed_accounts = failed_scan_accounts(tick_metrics)
-    if failed_accounts:
+    watchdog_blocked = _watchdog_blocked_accounts(tick_metrics)
+    watchdog_error_code = _primary_watchdog_blocked_error_code(tick_metrics)
+    non_watchdog_scan_failures = [
+        account for account in failed_accounts if account not in watchdog_blocked
+    ]
+    if failed_accounts or watchdog_blocked:
         run_end_outcome = "error"
-        error_code = error_code or "SCAN_FAILED"
-        return_code = return_code or 1
+        if not error_code:
+            error_code = (
+                "SCAN_FAILED"
+                if non_watchdog_scan_failures
+                else watchdog_error_code or "SCAN_FAILED"
+            )
+        return_code = 2 if watchdog_blocked else (return_code or 1)
     outcome = str(run_end_outcome or "ok").strip().lower()
     audit_status = "error" if outcome == "error" else "skip"
     notify_message = "no account notification content" if reason == "no_account_notification" else reason
@@ -119,7 +149,13 @@ def finalize_no_account_notification(
         payload = account_payloads.get(account, {})
         if account in (tick_metrics.get("scan_outcomes") or {}):
             payload["scan_ok"] = tick_metrics["scan_outcomes"][account]
-        if error_code == "SCAN_FAILED" and account not in failed_accounts:
+        if (
+            account not in failed_accounts
+            and (
+                error_code == "SCAN_FAILED"
+                or (bool(watchdog_blocked) and error_code == watchdog_error_code)
+            )
+        ):
             payload.pop("error_code", None)
         if len(run_markets) == 1 and run_markets <= {"US", "HK"}:
             payload["market"] = next(iter(run_markets))
@@ -173,6 +209,8 @@ def finalize_no_account_notification(
     if error_code:
         run_end_kwargs["error_code"] = error_code
     run_end_kwargs["data"]["failed_scan_accounts"] = failed_accounts
+    if watchdog_blocked:
+        run_end_kwargs["data"]["watchdog_blocked_accounts"] = watchdog_blocked
     runlog.safe_event("run_end", outcome, **run_end_kwargs)
     if outcome != "error":
         on_success()
@@ -201,6 +239,11 @@ def finalize_multi_tick_run(
     on_success: Callable[[], Any],
 ) -> int:
     failed_accounts = failed_scan_accounts(tick_metrics)
+    watchdog_blocked = _watchdog_blocked_accounts(tick_metrics)
+    watchdog_error_code = _primary_watchdog_blocked_error_code(tick_metrics)
+    non_watchdog_scan_failures = [
+        account for account in failed_accounts if account not in watchdog_blocked
+    ]
     try:
         last_run_path = (shared_state_dir_getter(base) / "last_run.json").resolve()
         prev = read_json_fn(last_run_path, {})
@@ -232,13 +275,23 @@ def finalize_multi_tick_run(
             extra={"sent_accounts": list(sent_accounts)},
         )
 
-    if notify_failures or failed_accounts:
+    if notify_failures or failed_accounts or watchdog_blocked:
+        run_end_error_code = (
+            "SCAN_FAILED"
+            if non_watchdog_scan_failures
+            else watchdog_error_code or "SCAN_FAILED"
+            if (failed_accounts or watchdog_blocked)
+            else "NOTIFY_PARTIAL_FAILED"
+            if sent_accounts
+            else "NOTIFY_FAILED"
+        )
         runlog.safe_event(
             "run_end",
             "error",
-            error_code=("SCAN_FAILED" if failed_accounts else "NOTIFY_PARTIAL_FAILED" if sent_accounts else "NOTIFY_FAILED"),
+            error_code=run_end_error_code,
             data=safe_data_fn({
                 "failed_scan_accounts": failed_accounts,
+                **({"watchdog_blocked_accounts": watchdog_blocked} if watchdog_blocked else {}),
                 **build_run_end_payload(
                     no_send=no_send,
                     results=results,
@@ -248,7 +301,7 @@ def finalize_multi_tick_run(
                 ),
             }),
         )
-        return 1
+        return 2 if watchdog_blocked else 1
 
     runlog.safe_event(
         "run_end",

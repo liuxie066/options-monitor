@@ -69,7 +69,7 @@ from src.application.daily_decision_brief_repository import (
     list_pending_legacy_daily_brief_deliveries,
 )
 from src.application.tick_brief_preparation import TickBriefPreparation
-from src.infrastructure.futu_gateway import check_fetch_control, wait_fetch_control
+from src.infrastructure.futu_gateway import _FetchControlTimeout, check_fetch_control, wait_fetch_control
 from src.application.multi_tick.misc import _safe_runlog_data, parse_hhmm
 from src.application.multi_tick.bot_perception_event import build_notification_perception_event
 from src.application.multi_tick_audit import daily_brief_timing_scope, record_tick_latency
@@ -137,8 +137,10 @@ class DailyBriefNotificationPreparation:
     transport_envelopes_by_account: dict[str, dict[str, Any]] = field(default_factory=dict)
     multi_market_delivery_unsupported: bool = False
     blocked_error_code: str | None = None
+    blocked_accounts: tuple[str, ...] = ()
     fanout_ids: tuple[str, ...] = ()
     legacy_deliveries: tuple[dict[str, Any], ...] = ()
+    skipped_prepare_accounts: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -152,6 +154,26 @@ class TickNotificationOutcome:
     skip_reason: str | None = None
     error_code: str | None = None
     failure_source_confirmed_accounts: tuple[str, ...] = ()
+
+
+def _blocked_notify_failures(
+    error_code: str,
+    accounts: tuple[str, ...] | list[str] = (),
+) -> list[dict[str, object]]:
+    normalized = list(dict.fromkeys(str(acct or "").strip() for acct in accounts if str(acct or "").strip()))
+    targets: list[str | None] = list(normalized) if normalized else [None]
+    return [
+        {
+            "account": target,
+            "error_code": error_code,
+            "attempts": 0,
+            "final_returncode": 0,
+            "command_ok": False,
+            "delivery_confirmed": False,
+            "local_blocked": True,
+        }
+        for target in targets
+    ]
 
 
 def _fanout_now_ms() -> int:
@@ -858,11 +880,19 @@ def run_tick_notification_flow(request: TickNotificationRequest) -> TickNotifica
     if daily_brief_prep.multi_market_delivery_unsupported:
         error_code = "daily_brief_multi_market_delivery_unsupported"
         _record_daily_brief_multi_market_failure(request, daily_brief_prep)
-        return TickNotificationOutcome(skip_reason=error_code, error_code=error_code)
+        return TickNotificationOutcome(
+            skip_reason=error_code,
+            error_code=error_code,
+            notify_failures=tuple(_blocked_notify_failures(error_code, _daily_brief_request_accounts(request))),
+        )
 
     if daily_brief_prep.blocked_error_code and not bool(prepared_messages.threshold_met):
-        return TickNotificationOutcome(skip_reason=daily_brief_prep.blocked_error_code,
-                                       error_code=daily_brief_prep.blocked_error_code)
+        blocked_targets = daily_brief_prep.blocked_accounts or tuple(_daily_brief_request_accounts(request))
+        return TickNotificationOutcome(
+            skip_reason=daily_brief_prep.blocked_error_code,
+            error_code=daily_brief_prep.blocked_error_code,
+            notify_failures=tuple(_blocked_notify_failures(daily_brief_prep.blocked_error_code, blocked_targets)),
+        )
 
     if not bool(prepared_messages.threshold_met):
         _audit_notification_perception(
@@ -1000,8 +1030,12 @@ def run_tick_notification_flow(request: TickNotificationRequest) -> TickNotifica
     )
     if str(notify_delivery.get("action") or "") == "skip_quiet_hours":
         if daily_brief_prep.blocked_error_code:
-            return TickNotificationOutcome(skip_reason=daily_brief_prep.blocked_error_code,
-                                           error_code=daily_brief_prep.blocked_error_code)
+            blocked_targets = daily_brief_prep.blocked_accounts or tuple(_daily_brief_request_accounts(request))
+            return TickNotificationOutcome(
+                skip_reason=daily_brief_prep.blocked_error_code,
+                error_code=daily_brief_prep.blocked_error_code,
+                notify_failures=tuple(_blocked_notify_failures(daily_brief_prep.blocked_error_code, blocked_targets)),
+            )
         quiet_window = str(notify_delivery.get("quiet_window") or "")
         request.runlog.safe_event("notify", "skip", message=f"in quiet hours ({quiet_window})")
         print(f"[SKIP] Currently in quiet hours (DND). Target was: {notification_target_reference(target)}")
@@ -1031,16 +1065,11 @@ def run_tick_notification_flow(request: TickNotificationRequest) -> TickNotifica
     would_send_accounts: list[str] = []
     notify_failures: list[dict[str, object]] = []
     if daily_brief_prep.blocked_error_code:
-        notify_failures.append(
-            {
-                "account": None,
-                "error_code": daily_brief_prep.blocked_error_code,
-                "attempts": 0,
-                "final_returncode": 0,
-                "command_ok": False,
-                "delivery_confirmed": False,
-                "local_blocked": True,
-            }
+        notify_failures.extend(
+            _blocked_notify_failures(
+                daily_brief_prep.blocked_error_code,
+                daily_brief_prep.blocked_accounts,
+            )
         )
     send_attempted_count = 0
     send_confirmed_count = 0
@@ -1399,135 +1428,276 @@ def _prepare_daily_brief_notification(
     messages_by_account: dict[str, str] = {}
     lifecycle_audit: list[dict[str, Any]] = []
     blocked_error_code: str | None = None
+    blocked_accounts: list[str] = []
     daily_limits = resolve_daily_brief_render_limits(_daily_brief_limits(request.base_cfg))
     explicit_routes = uses_proactive_fanout(request.base_cfg)
     fanout_ids: list[str] = []
     legacy_deliveries: list[dict[str, Any]] = []
+    skipped_prepare_accounts: list[str] = []
+    request.tick_metrics["_delivery_prepare_skipped_accounts"] = skipped_prepare_accounts
 
     if request.delivery_only and explicit_routes:
+        first_prepare_error: Exception | None = None
         for account in _daily_brief_request_accounts(request):
-            scheduler = _daily_brief_scheduler_decision(request, account)
-            in_run_window = scheduler.get("in_run_window") is True
-            if not in_run_window and not has_daily_brief_recovery_to_resume(
-                base=request.base, config=request.base_cfg, account=account, market=markets[0], scheduler=scheduler,
-            ):
-                continue
-            market_date = _daily_brief_market_date(scheduler)
-            if not market_date:
-                continue
-            _prepare_daily_brief_fanout_recoveries(request, account, markets[0], market_date, scheduler, daily_limits)
-            fanout_ids.extend(item["fanout_id"] for item in _daily_brief_day_fanouts(request, account, markets[0], market_date))
-            legacy_deliveries.extend({"account": account, "market": markets[0], "market_trading_date": market_date,
-                "envelope": envelope} for envelope in list_pending_legacy_daily_brief_deliveries(
-                    base=request.base, account=account, market=markets[0], market_trading_date=market_date, now_utc=utc_now())
-                if in_run_window or envelope["delivery_kind"] == "fixed_recovery_report")
+            check_fetch_control(request.deadline, request.cancelled)
+            try:
+                scheduler = _daily_brief_scheduler_decision(request, account)
+                in_run_window = scheduler.get("in_run_window") is True
+                if not in_run_window and not has_daily_brief_recovery_to_resume(
+                    base=request.base, config=request.base_cfg, account=account, market=markets[0], scheduler=scheduler,
+                ):
+                    skipped_prepare_accounts.append(account)
+                    continue
+                market_date = _daily_brief_market_date(scheduler)
+                if not market_date:
+                    skipped_prepare_accounts.append(account)
+                    continue
+                has_pending_fanout_recovery = False
+                if first_prepare_error is None:
+                    _prepare_daily_brief_fanout_recoveries(
+                        request, account, markets[0], market_date, scheduler, daily_limits
+                    )
+                elif not request.no_send and notifications_enabled(request.base_cfg):
+                    has_pending_fanout_recovery = any(
+                        True
+                        for _ in _daily_brief_fanout_recovery_sources(
+                            request.base, account, markets[0], market_date, _fanout_now_ms()
+                        )
+                    )
+                account_fanouts = list(_daily_brief_day_fanouts(request, account, markets[0], market_date))
+                account_fanout_ids = [item["fanout_id"] for item in account_fanouts]
+                account_legacy_deliveries = [
+                    {
+                        "account": account,
+                        "market": markets[0],
+                        "market_trading_date": market_date,
+                        "envelope": envelope,
+                    }
+                    for envelope in list_pending_legacy_daily_brief_deliveries(
+                        base=request.base,
+                        account=account,
+                        market=markets[0],
+                        market_trading_date=market_date,
+                        now_utc=utc_now(),
+                    )
+                    if in_run_window or envelope["delivery_kind"] == "fixed_recovery_report"
+                ]
+                if first_prepare_error is None:
+                    fanout_ids.extend(account_fanout_ids)
+                    legacy_deliveries.extend(account_legacy_deliveries)
+                all_fanouts_confirmed = all(
+                    isinstance(item, dict) and item.get("delivery_confirmed") is True
+                    for item in account_fanouts
+                )
+                if not has_pending_fanout_recovery and all_fanouts_confirmed and not account_legacy_deliveries:
+                    skipped_prepare_accounts.append(account)
+            except _FetchControlTimeout:
+                raise
+            except Exception as exc:
+                if first_prepare_error is None:
+                    first_prepare_error = exc
+        if first_prepare_error is not None:
+            raise first_prepare_error
+        request.tick_metrics.pop("_delivery_prepare_skipped_accounts", None)
         return DailyBriefNotificationPreparation(
             prepared_messages=PreparedPerAccountMessages({}, False, False),
             lifecycles_by_account={}, delivery_keys_by_account={}, markets=markets,
             fanout_ids=tuple(fanout_ids),
             legacy_deliveries=tuple(legacy_deliveries),
+            skipped_prepare_accounts=tuple(dict.fromkeys(skipped_prepare_accounts)),
         )
 
     if request.delivery_only:
         if not multi_market:
             market = markets[0]
+            first_prepare_error = None
             for account in _daily_brief_request_accounts(request):
-                scheduler = _daily_brief_scheduler_decision(request, account)
-                in_run_window = scheduler.get("in_run_window") is True
-                if not in_run_window and not has_daily_brief_recovery_to_resume(
-                    base=request.base, config=request.base_cfg, account=account, market=market, scheduler=scheduler,
-                ):
-                    continue
-                market_date = _daily_brief_market_date(scheduler)
-                if not market_date:
-                    continue
-                with daily_brief_timing_scope(runlog=request.runlog, account=account, market=market):
-                    read_scope = _daily_brief_delivery_read_scope(request, account, market, market_date)
-                    retry = read_retryable_daily_decision_brief_delivery(
-                        base=request.base,
-                        account=account,
-                        market=market,
-                        market_trading_date=market_date,
-                        read_scope=read_scope,
-                        now_utc=utc_now(),
-                    )
-                    envelope = retry.get("envelope")
-                    if not in_run_window:
-                        state = read_scope.delivery_state(base=request.base, account=account, market=market)
-                        day = (state.get("state") or {}).get("days", {}).get(market_date, {})
-                        envelope = _eligible_daily_brief_recovery(
-                            day, datetime.fromisoformat(str(utc_now()).replace("Z", "+00:00")),
-                        )
-                        if envelope and not envelope.get("rendered_message"):
-                            envelope = None
-                        retry = {**retry, "envelope": envelope, "reason": "frozen_recovery"}
-                    if not isinstance(envelope, dict) or (
-                        envelope.get("delivery_kind") == "candidate_alert"
-                        and envelope.get("status") == "pending"
+                check_fetch_control(request.deadline, request.cancelled)
+                try:
+                    scheduler = _daily_brief_scheduler_decision(request, account)
+                    in_run_window = scheduler.get("in_run_window") is True
+                    if not in_run_window and not has_daily_brief_recovery_to_resume(
+                        base=request.base, config=request.base_cfg, account=account, market=market, scheduler=scheduler,
                     ):
+                        skipped_prepare_accounts.append(account)
+                        continue
+                    market_date = _daily_brief_market_date(scheduler)
+                    if not market_date:
+                        skipped_prepare_accounts.append(account)
+                        continue
+                    if first_prepare_error is not None:
+                        # Pure read-only attribution pass for remaining accounts:
+                        # never call _daily_brief_delivery_read_scope (which binds/expires recovery
+                        # records on disk) and never write envelopes/audits.
+                        read_scope = DailyBriefReadScope(base=request.base, account=account, market=market)
+                        state = read_scope.delivery_state(base=request.base, account=account, market=market)
+                        if state.get("reason") == "state_invalid":
+                            continue
+                        day = (state.get("state") or {}).get("days", {}).get(market_date, {})
+                        if any(
+                            isinstance(item, Mapping)
+                            and item.get("status") in {"pending", "ambiguous"}
+                            for item in (day.get("recovery_reports") or {}).values()
+                        ):
+                            continue
+                        now_dt = datetime.fromisoformat(str(utc_now()).replace("Z", "+00:00"))
+                        if not request.no_send:
+                            has_unbound_recovery = False
+                            for target, failure in (day.get("fixed_reports") or {}).items():
+                                if (
+                                    not isinstance(failure, Mapping)
+                                    or failure.get("delivery_kind") != "fixed_failure"
+                                    or failure.get("status") != "confirmed"
+                                    or target in (day.get("recovery_reports") or {})
+                                ):
+                                    continue
+                                source = read_daily_decision_brief_recovery_source(
+                                    base=request.base,
+                                    account=account,
+                                    market=market,
+                                    market_trading_date=market_date,
+                                    scheduled_target_market=target,
+                                    original_failure_key=failure["delivery_key"],
+                                    original_failure_digest=failure["source_digest"],
+                                )
+                                if source.get("available") and now_dt < datetime.fromisoformat(
+                                    source["recovery_intent"]["cutoff_utc"]
+                                ):
+                                    has_unbound_recovery = True
+                                    break
+                            if has_unbound_recovery:
+                                continue
+                        retry = read_retryable_daily_decision_brief_delivery(
+                            base=request.base,
+                            account=account,
+                            market=market,
+                            market_trading_date=market_date,
+                            read_scope=read_scope,
+                            now_utc=utc_now(),
+                        )
+                        envelope = retry.get("envelope")
+                        if not in_run_window:
+                            envelope = _eligible_daily_brief_recovery(day, now_dt)
+                            if envelope and not envelope.get("rendered_message"):
+                                envelope = None
+                        if isinstance(envelope, dict):
+                            continue
                         recovery_report = read_daily_decision_brief_recovery_report(
                             base=request.base, account=account, market=market,
                             market_trading_date=market_date, now_utc=utc_now(), read_scope=read_scope,
                         )
                         if not in_run_window and not recovery_report.get("available"):
+                            skipped_prepare_accounts.append(account)
                             continue
-                        rebuilt = _rebuild_daily_brief_delivery(
+                        if not _has_rebuildable_daily_brief_delivery(
                             request=request,
                             account=account,
                             market=market,
                             market_date=market_date,
                             scheduler=scheduler,
-                            daily_limits=daily_limits,
                             read_scope=read_scope,
                             recovery_report=recovery_report if recovery_report.get("available") else None,
-                        ) if recovery_report.get("available") or not isinstance(envelope, dict) else {}
-                        rebuilt_envelope = rebuilt.get("envelope")
-                        if isinstance(rebuilt_envelope, dict):
-                            read_scope = DailyBriefReadScope(base=request.base, account=account, market=market)
-                            if not in_run_window:
-                                # Outside-window admission authorizes only this original recovery.
-                                retry = {"envelope": rebuilt_envelope, "reason": "frozen_recovery"}
-                            else:
-                                retry = read_retryable_daily_decision_brief_delivery(
-                                    base=request.base,
-                                    account=account,
-                                    market=market,
-                                    market_trading_date=market_date,
-                                    read_scope=read_scope,
-                                    now_utc=utc_now(),
-                                )
-                            envelope = retry.get("envelope")
-                    if not isinstance(envelope, dict):
+                        ):
+                            skipped_prepare_accounts.append(account)
                         continue
-                    retired_classification = classify_retryable_daily_decision_brief_payload(
-                        base=request.base,
-                        account=account,
-                        market=market,
-                        market_trading_date=market_date,
-                        envelope=envelope,
-                    )
-                    if retired_classification != "clean":
-                        blocked_error_code = "legacy_ai_payload_retired"
-                        lifecycle_audit.append(
-                            _daily_brief_retired_envelope_audit(
-                                account,
-                                market,
-                                market_date,
-                                envelope,
-                            )
+                    with daily_brief_timing_scope(runlog=request.runlog, account=account, market=market):
+                        read_scope = _daily_brief_delivery_read_scope(request, account, market, market_date)
+                        retry = read_retryable_daily_decision_brief_delivery(
+                            base=request.base,
+                            account=account,
+                            market=market,
+                            market_trading_date=market_date,
+                            read_scope=read_scope,
+                            now_utc=utc_now(),
                         )
-                        continue
-                    messages_by_account[account] = str(envelope["rendered_message"])
-                    delivery_keys_by_account[account] = str(envelope["delivery_key"])
-                    if isinstance(envelope.get("rendered_transport"), dict):
-                        transport_envelopes_by_account[account] = dict(envelope["rendered_transport"])
-                    lifecycles_by_account[account] = {
-                        "envelope": envelope,
-                        "market": market,
-                        "market_trading_date": market_date,
-                        "retry_reason": retry.get("reason"),
-                    }
-                    lifecycle_audit.append(_daily_brief_envelope_audit(account, market, envelope, retry=True))
+                        envelope = retry.get("envelope")
+                        if not in_run_window:
+                            state = read_scope.delivery_state(base=request.base, account=account, market=market)
+                            day = (state.get("state") or {}).get("days", {}).get(market_date, {})
+                            envelope = _eligible_daily_brief_recovery(
+                                day, datetime.fromisoformat(str(utc_now()).replace("Z", "+00:00")),
+                            )
+                            if envelope and not envelope.get("rendered_message"):
+                                envelope = None
+                            retry = {**retry, "envelope": envelope, "reason": "frozen_recovery"}
+                        if not isinstance(envelope, dict) or (
+                            envelope.get("delivery_kind") == "candidate_alert"
+                            and envelope.get("status") == "pending"
+                        ):
+                            recovery_report = read_daily_decision_brief_recovery_report(
+                                base=request.base, account=account, market=market,
+                                market_trading_date=market_date, now_utc=utc_now(), read_scope=read_scope,
+                            )
+                            if not in_run_window and not recovery_report.get("available"):
+                                skipped_prepare_accounts.append(account)
+                                continue
+                            rebuilt = _rebuild_daily_brief_delivery(
+                                request=request,
+                                account=account,
+                                market=market,
+                                market_date=market_date,
+                                scheduler=scheduler,
+                                daily_limits=daily_limits,
+                                read_scope=read_scope,
+                                recovery_report=recovery_report if recovery_report.get("available") else None,
+                            ) if recovery_report.get("available") or not isinstance(envelope, dict) else {}
+                            rebuilt_envelope = rebuilt.get("envelope")
+                            if isinstance(rebuilt_envelope, dict):
+                                read_scope = DailyBriefReadScope(base=request.base, account=account, market=market)
+                                if not in_run_window:
+                                    # Outside-window admission authorizes only this original recovery.
+                                    retry = {"envelope": rebuilt_envelope, "reason": "frozen_recovery"}
+                                else:
+                                    retry = read_retryable_daily_decision_brief_delivery(
+                                        base=request.base,
+                                        account=account,
+                                        market=market,
+                                        market_trading_date=market_date,
+                                        read_scope=read_scope,
+                                        now_utc=utc_now(),
+                                    )
+                                envelope = retry.get("envelope")
+                        if not isinstance(envelope, dict):
+                            skipped_prepare_accounts.append(account)
+                            continue
+                        retired_classification = classify_retryable_daily_decision_brief_payload(
+                            base=request.base,
+                            account=account,
+                            market=market,
+                            market_trading_date=market_date,
+                            envelope=envelope,
+                        )
+                        if retired_classification != "clean":
+                            blocked_error_code = "legacy_ai_payload_retired"
+                            if account not in blocked_accounts:
+                                blocked_accounts.append(account)
+                            lifecycle_audit.append(
+                                _daily_brief_retired_envelope_audit(
+                                    account,
+                                    market,
+                                    market_date,
+                                    envelope,
+                                )
+                            )
+                            continue
+                        messages_by_account[account] = str(envelope["rendered_message"])
+                        delivery_keys_by_account[account] = str(envelope["delivery_key"])
+                        if isinstance(envelope.get("rendered_transport"), dict):
+                            transport_envelopes_by_account[account] = dict(envelope["rendered_transport"])
+                        lifecycles_by_account[account] = {
+                            "envelope": envelope,
+                            "market": market,
+                            "market_trading_date": market_date,
+                            "retry_reason": retry.get("reason"),
+                        }
+                        lifecycle_audit.append(_daily_brief_envelope_audit(account, market, envelope, retry=True))
+                except _FetchControlTimeout:
+                    raise
+                except Exception as exc:
+                    if first_prepare_error is None:
+                        first_prepare_error = exc
+            if first_prepare_error is not None:
+                raise first_prepare_error
     else:
         feishu_card_delivery = (
             str(_notification_perception_route_hint(request.base_cfg).get("provider") or "").strip().lower()
@@ -1617,6 +1787,8 @@ def _prepare_daily_brief_notification(
                         )
                         if blocked_retry_classification == "legacy_ai_payload_retired":
                             blocked_error_code = "legacy_ai_payload_retired"
+                            if account not in blocked_accounts:
+                                blocked_accounts.append(account)
                             blocked_retry = retry_before_writes
                             blocked_retry_envelope = envelope_before_writes
                 for market in markets:
@@ -1839,6 +2011,8 @@ def _prepare_daily_brief_notification(
                                 }
                             else:
                                 blocked_error_code = "legacy_ai_payload_retired"
+                                if account not in blocked_accounts:
+                                    blocked_accounts.append(account)
                     selected_envelope = retry.get("envelope") if isinstance(retry, dict) else None
                     lifecycle_audit.append(
                         {
@@ -1896,6 +2070,7 @@ def _prepare_daily_brief_notification(
             status="error" if item.get("error_code") else "ok",
             extra={key: value for key, value in item.items() if key != "account"},
         )
+    request.tick_metrics.pop("_delivery_prepare_skipped_accounts", None)
     return DailyBriefNotificationPreparation(
         prepared_messages=PreparedPerAccountMessages(
             messages_by_account=messages_by_account,
@@ -1909,8 +2084,10 @@ def _prepare_daily_brief_notification(
         markets=markets,
         multi_market_delivery_unsupported=multi_market,
         blocked_error_code=blocked_error_code,
+        blocked_accounts=tuple(dict.fromkeys(blocked_accounts)),
         fanout_ids=tuple(dict.fromkeys(fanout_ids)),
         legacy_deliveries=tuple(legacy_deliveries),
+        skipped_prepare_accounts=tuple(dict.fromkeys(skipped_prepare_accounts)),
     )
 
 
@@ -2080,6 +2257,87 @@ def _bind_daily_brief_recovery(
             )
         return bool(bound.get("available"))
     return False
+
+
+def _has_rebuildable_daily_brief_delivery(
+    *,
+    request: TickNotificationRequest,
+    account: str,
+    market: str,
+    market_date: str,
+    scheduler: dict[str, Any],
+    read_scope: DailyBriefReadScope | None = None,
+    recovery_report: Mapping[str, Any] | None = None,
+) -> bool:
+    """Read-only check mirroring _rebuild_daily_brief_delivery without writing envelopes or audits."""
+    if request.no_send:
+        return False
+    supplement = recovery_report
+    if supplement is None:
+        supplement = read_daily_decision_brief_recovery_report(
+            base=request.base, account=account, market=market, market_trading_date=market_date,
+            now_utc=utc_now(), read_scope=read_scope,
+        )
+    recovering_report = bool(supplement.get("available"))
+    recovery_result = read_daily_decision_brief_fixed_recovery(
+        base=request.base,
+        account=account,
+        market=market,
+        market_trading_date=market_date,
+        read_scope=read_scope,
+    )
+    recovering_fixed = bool(recovery_result.get("available"))
+    if recovering_report:
+        latest = supplement
+    elif recovering_fixed:
+        latest = recovery_result
+    else:
+        latest = read_latest_daily_decision_brief(
+            base=request.base,
+            account=account,
+            market=market,
+        )
+    brief = latest.get("brief")
+    if (
+        not latest.get("available")
+        or not isinstance(brief, dict)
+        or brief.get("market_trading_date") != market_date
+        or brief.get("status") not in {"ready", "degraded"}
+        or brief.get("actionability") == "blocked"
+    ):
+        return False
+    delivery_state = read_daily_decision_brief_delivery_state(
+        base=request.base,
+        account=account,
+        market=market,
+        read_scope=read_scope,
+    )
+    state = delivery_state.get("state") if delivery_state.get("available") else None
+    day = state.get("days", {}).get(market_date, {}) if isinstance(state, dict) else {}
+    if not recovering_report and not recovering_fixed:
+        expired_source = any(
+            item.get("status") == "expired_unconfirmed" and item.get("revision") == brief.get("revision")
+            and item.get("source_digest") == latest.get("brief_digest")
+            for item in day.get("recovery_reports", {}).values()
+        )
+        if expired_source:
+            return False
+    pending = sorted((day.get("pending_candidates") or {}).keys()) if isinstance(day, dict) else []
+    pending = _daily_brief_deliverable_candidates(brief, pending)
+    recovery = supplement.get("recovery") if recovering_report else recovery_result.get("recovery")
+    fixed_target = (
+        str(recovery.get("scheduled_target_market") or "").strip()
+        if (recovering_report or recovering_fixed) and isinstance(recovery, Mapping)
+        else str(scheduler.get("scheduled_target_market") or "").strip()
+    )
+    action = (
+        "fixed_recovery_report"
+        if recovering_report
+        else "fixed_report"
+        if fixed_target
+        else ("candidate_alert" if pending else "none")
+    )
+    return action != "none"
 
 
 def _rebuild_daily_brief_delivery(

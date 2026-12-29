@@ -434,12 +434,34 @@ def test_watchdog_transport_still_retries_once_and_closes(monkeypatch, recovered
     contexts, pending = _watchdog_quote_responses(monkeypatch, [
         ConnectionError("connection refused"), (0, ready) if recovered else ConnectionError("connection refused"),
     ])
-    monkeypatch.setattr(w.time, "sleep", lambda _seconds: None)
-    payload = w.run_watchdog_check().to_payload()
-    assert payload["ok"] is recovered
-    assert payload["error_code"] == (None if recovered else "OPEND_PORT_CLOSED")
-    assert payload["action_taken"] == ("retry_once" if recovered else "retry_once_failed")
+    monkeypatch.setattr(w, "wait_fetch_control", lambda _seconds, **_kwargs: None)
+    st, err, action = w.get_global_state("127.0.0.1", 11111, retry_once=True)
+    assert (st is not None) is recovered
+    assert action == ("retry_once" if recovered else "retry_once_failed")
+    if not recovered:
+        assert w.classify_watchdog_result(st, err)[0] == "OPEND_PORT_CLOSED"
     assert not pending and [context.closed for context in contexts] == [1, 1]
+
+    # run_watchdog_check(retry_enabled=False) stays strictly single-probe on disconnect;
+    # retry_enabled=True retries within the unified readiness/disconnect retry budget.
+    contexts2, pending2 = _watchdog_quote_responses(monkeypatch, [ConnectionError("connection refused")])
+    payload_single = w.run_watchdog_check(retry_enabled=False).to_payload()
+    assert payload_single["ok"] is False
+    assert payload_single["error_code"] == "OPEND_PORT_CLOSED"
+    assert payload_single["retrycount"] is None
+    assert not pending2 and [ctx.closed for ctx in contexts2] == [1]
+
+    contexts3, pending3 = _watchdog_quote_responses(monkeypatch, [
+        ConnectionError("connection refused"),
+        (0, ready) if recovered else ConnectionError("connection refused"),
+        *(([] if recovered else [ConnectionError("connection refused")])),
+    ])
+    payload_retry = w.run_watchdog_check(retry_enabled=True).to_payload()
+    assert payload_retry["ok"] is recovered
+    assert payload_retry["error_code"] == (None if recovered else "OPEND_PORT_CLOSED")
+    assert payload_retry["action_taken"] == ("readiness_retry_recovered" if recovered else "readiness_retry_exhausted")
+    assert payload_retry["retrycount"] == (1 if recovered else 2)
+    assert not pending3 and [ctx.closed for ctx in contexts3] == ([1, 1] if recovered else [1, 1, 1])
 
 
 def test_opend_alert_rate_limit(tmp_path: Path) -> None:

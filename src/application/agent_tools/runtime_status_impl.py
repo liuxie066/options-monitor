@@ -1381,7 +1381,42 @@ def _tick_health_from_artifacts(
         return {"status": "unknown", "reason_code": "TICK_MARKET_UNKNOWN", "market": market_key}
     pending = read_json_object_or_empty(shared_state_dir / "opend_phone_verify_pending.json")
     if pending.get("pending"):
-        return {"status": "failed", "reason_code": "OPEND_NEEDS_PHONE_VERIFY", "market": market_key}
+        raw_entries = pending.get("entries")
+        valid_entries = (
+            [value for value in raw_entries.values() if isinstance(value, dict)]
+            if isinstance(raw_entries, dict)
+            else []
+        )
+        is_global_pending = bool(pending.get("global_pending")) or not valid_entries
+        has_shared_entry = any(
+            str(entry.get("capability") or "").strip().lower() != "broker"
+            for entry in valid_entries
+        )
+        if is_global_pending or has_shared_entry:
+            return {"status": "failed", "reason_code": "OPEND_NEEDS_PHONE_VERIFY", "market": market_key}
+        pending_accounts: set[str] = set()
+        has_unowned_entry = False
+        for entry in valid_entries:
+            raw_entry_accounts = entry.get("accounts")
+            entry_accounts = (
+                {
+                    str(item).strip().lower()
+                    for item in raw_entry_accounts
+                    if str(item or "").strip()
+                }
+                if isinstance(raw_entry_accounts, list)
+                else set()
+            )
+            if not entry_accounts:
+                has_unowned_entry = True
+            pending_accounts.update(entry_accounts)
+        market_accounts = {
+            str(key).strip().lower()
+            for key in (account_status or {})
+            if str(key or "").strip()
+        }
+        if has_unowned_entry or not market_accounts or bool(pending_accounts & market_accounts):
+            return {"status": "failed", "reason_code": "OPEND_NEEDS_PHONE_VERIFY", "market": market_key}
     latest = read_json_object_or_empty(
         shared_state_dir / "current" / f"tick_cron_last_result.{market_key}.current.json"
     )

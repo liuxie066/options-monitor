@@ -1094,6 +1094,7 @@ def _collect_system_alert_incidents(
     shared_state_dir: Path,
     runtime_root: Path,
     config_key: Optional[str],
+    market_accounts: Optional[frozenset[str]] = None,
     locator: _ReadbackLocator = _EMPTY_LOCATOR,
     profile_markets: tuple[str, ...] = (),
     warnings: Optional[list[str]] = None,
@@ -1104,6 +1105,7 @@ def _collect_system_alert_incidents(
     set[str],
     set[str],
     bool,
+    set[str],
 ]:
     """Collect active and resolved incidents from output_shared/state/system_alerts.json (S1).
 
@@ -1118,7 +1120,8 @@ def _collect_system_alert_incidents(
     resolved_tick_times: dict[tuple[str, str, Optional[str], str], datetime] = {}
     covered_tick_markets: set[str] = set()
     covered_listener_accounts: set[str] = set()
-    covered_opend_phone_verify = False
+    covered_opend_phone_verify_global = False
+    covered_opend_phone_verify_accounts: set[str] = set()
 
     if status == "missing":
         return (
@@ -1127,7 +1130,8 @@ def _collect_system_alert_incidents(
             resolved_tick_times,
             covered_tick_markets,
             covered_listener_accounts,
-            covered_opend_phone_verify,
+            covered_opend_phone_verify_global,
+            covered_opend_phone_verify_accounts,
         )
     if status != "ok" or payload is None:
         anchor = mtime_utc or _EPOCH_UTC
@@ -1164,7 +1168,8 @@ def _collect_system_alert_incidents(
             resolved_tick_times,
             covered_tick_markets,
             covered_listener_accounts,
-            covered_opend_phone_verify,
+            covered_opend_phone_verify_global,
+            covered_opend_phone_verify_accounts,
         )
 
     file_anchor = mtime_utc or _EPOCH_UTC
@@ -1188,6 +1193,14 @@ def _collect_system_alert_incidents(
         safe_unit = sanitize_unit_name(raw_unit)
         safe_market = sanitize_market(raw_market)
         safe_account = sanitize_account(entry.get("account"))
+        if (
+            unit_category == "opend"
+            and safe_market is None
+            and safe_account is not None
+            and market_accounts is not None
+            and safe_account not in market_accounts
+        ):
+            continue
         safe_stage = sanitize_stage(entry.get("stage"))
         raw_failure_code = sanitize_error_code(entry.get("failure_code"), fallback="RUNTIME_FAULT")
 
@@ -1215,14 +1228,14 @@ def _collect_system_alert_incidents(
                 covered_tick_markets.add(safe_market)
             if unit_category == "trade_intake" and safe_account is not None and not is_delivery_meta:
                 covered_listener_accounts.add(safe_account)
-            if effective_code == "OPEND_NEEDS_PHONE_VERIFY":
-                covered_opend_phone_verify = True
-            elif raw_failure_code == "OPEND_LOGIN_ACTION_REQUIRED" and raw_login_state in {
-                "",
-                "UNKNOWN",
-                "OPEND_NEEDS_PHONE_VERIFY",
-            }:
-                covered_opend_phone_verify = True
+            if effective_code == "OPEND_NEEDS_PHONE_VERIFY" or (
+                raw_failure_code == "OPEND_LOGIN_ACTION_REQUIRED"
+                and raw_login_state in {"", "UNKNOWN", "OPEND_NEEDS_PHONE_VERIFY"}
+            ):
+                if safe_account is None:
+                    covered_opend_phone_verify_global = True
+                else:
+                    covered_opend_phone_verify_accounts.add(safe_account)
 
         # Anchor occurred_at to reserved_at (never last_attempt_at) to prevent 600s retry spam.
         # When an incident is reopened after a cancelled recovery (state_changed_at set by writer),
@@ -1341,7 +1354,8 @@ def _collect_system_alert_incidents(
         resolved_tick_times,
         covered_tick_markets,
         covered_listener_accounts,
-        covered_opend_phone_verify,
+        covered_opend_phone_verify_global,
+        covered_opend_phone_verify_accounts,
     )
 
 
@@ -1450,12 +1464,51 @@ def _collect_tick_cron_incidents(
     return candidates, s2_markets
 
 
+def _resolve_market_configured_accounts(
+    *,
+    config_key: Optional[str],
+    locator: _ReadbackLocator,
+    runtime_root: Path,
+) -> Optional[frozenset[str]]:
+    """Best-effort read-only resolution of configured accounts for the queried market."""
+    candidate: Optional[Path] = None
+    if locator.config_path is not None:
+        if config_key is None or locator.config_path_market in (None, config_key):
+            candidate = locator.config_path
+    if candidate is None and config_key in {"us", "hk"}:
+        from_profile = dict(locator.profile_config_paths).get(config_key)
+        if from_profile is not None:
+            candidate = Path(from_profile)
+        else:
+            fallback = (runtime_root / f"config.{config_key}.json").resolve()
+            if fallback.exists():
+                candidate = fallback
+    if candidate is None:
+        return None
+    status, payload, _mtime = _read_json_readonly(candidate, follow_symlinks=False)
+    if status != "ok" or not isinstance(payload, Mapping):
+        return None
+    raw_accounts = payload.get("accounts")
+    if isinstance(raw_accounts, str):
+        raw_items: list[Any] = [raw_accounts]
+    elif isinstance(raw_accounts, list):
+        raw_items = raw_accounts
+    else:
+        return None
+    resolved = frozenset(
+        acct for item in raw_items if (acct := sanitize_account(item)) is not None
+    )
+    return resolved or None
+
+
 def _collect_opend_pending_incidents(
     *,
     shared_state_dir: Path,
     runtime_root: Path,
     config_key: Optional[str],
     covered_opend_phone_verify: bool,
+    covered_opend_phone_verify_accounts: set[str] | frozenset[str] = frozenset(),
+    market_accounts: Optional[frozenset[str]] = None,
     locator: _ReadbackLocator = _EMPTY_LOCATOR,
     profile_markets: tuple[str, ...] = (),
     warnings: Optional[list[str]] = None,
@@ -1478,27 +1531,98 @@ def _collect_opend_pending_incidents(
         profile_markets=profile_markets,
         preferred_market=locator.config_path_market,
     )
-    return [
-        IncidentCandidate(
-            category="opend",
-            error_code="OPEND_NEEDS_PHONE_VERIFY",
-            scope_key="unit:opend:market:all:account:all:stage:phone_verify",
-            severity="critical",
-            occurred_at_utc=detected_at,
-            first_seen_at_utc=detected_at,
-            source="opend_guard",
-            account=None,
-            summary="OpenD runtime failure: OPEND_NEEDS_PHONE_VERIFY.",
-            suggested_readback_cmd=_status_readback_cmd(
-                market=rb_market,
-                locator=locator,
-                warnings=warnings,
-            ),
-            error_reason="opend_phone_verify_pending",
-            state="active",
-            observed_at_utc=detected_at,
+    readback_cmd = _status_readback_cmd(
+        market=rb_market,
+        locator=locator,
+        warnings=warnings,
+    )
+
+    raw_entries = payload.get("entries")
+    valid_entries = (
+        [value for value in raw_entries.values() if isinstance(value, Mapping)]
+        if isinstance(raw_entries, Mapping)
+        else []
+    )
+    is_global_marker = bool(payload.get("global_pending")) or not valid_entries
+    has_shared_entry = any(
+        str(entry.get("capability") or "").strip().lower() != "broker"
+        for entry in valid_entries
+    )
+
+    candidates: list[IncidentCandidate] = []
+    needs_global = is_global_marker or has_shared_entry
+    broker_account_times: dict[str, datetime] = {}
+
+    if not needs_global:
+        for entry in valid_entries:
+            raw_accounts = entry.get("accounts")
+            sanitized_entry_accounts = (
+                [
+                    acct
+                    for item in raw_accounts
+                    if (acct := sanitize_account(item)) is not None
+                ]
+                if isinstance(raw_accounts, list)
+                else []
+            )
+            if not sanitized_entry_accounts:
+                needs_global = True
+                continue
+            entry_detected_at = normalize_timestamp_to_utc(entry.get("detected_at_utc")) or detected_at
+            for acct in sanitized_entry_accounts:
+                prev = broker_account_times.get(acct)
+                if prev is None or entry_detected_at < prev:
+                    broker_account_times[acct] = entry_detected_at
+
+    if needs_global:
+        candidates.append(
+            IncidentCandidate(
+                category="opend",
+                error_code="OPEND_NEEDS_PHONE_VERIFY",
+                scope_key="unit:opend:market:all:account:all:stage:phone_verify",
+                severity="critical",
+                occurred_at_utc=detected_at,
+                first_seen_at_utc=detected_at,
+                source="opend_guard",
+                account=None,
+                summary="OpenD runtime failure: OPEND_NEEDS_PHONE_VERIFY.",
+                suggested_readback_cmd=readback_cmd,
+                error_reason="opend_phone_verify_pending",
+                state="active",
+                observed_at_utc=detected_at,
+            )
         )
-    ]
+        return candidates
+
+    for acct in sorted(broker_account_times):
+        if market_accounts is not None and acct not in market_accounts:
+            continue
+        if acct in covered_opend_phone_verify_accounts:
+            continue
+        acct_detected_at = broker_account_times[acct]
+        candidates.append(
+            IncidentCandidate(
+                category="opend",
+                error_code="OPEND_NEEDS_PHONE_VERIFY",
+                scope_key=f"unit:opend:market:all:account:{acct}:stage:phone_verify",
+                severity="critical",
+                occurred_at_utc=acct_detected_at,
+                first_seen_at_utc=acct_detected_at,
+                source="opend_guard",
+                account=acct,
+                summary=_system_alert_summary(
+                    unit_category="opend",
+                    error_code="OPEND_NEEDS_PHONE_VERIFY",
+                    market=None,
+                    account=acct,
+                ),
+                suggested_readback_cmd=readback_cmd,
+                error_reason="opend_phone_verify_pending",
+                state="active",
+                observed_at_utc=acct_detected_at,
+            )
+        )
+    return candidates
 
 
 def _quality_source_for_check(check_id: str, dataset_id: str) -> str:
@@ -2401,6 +2525,11 @@ def list_incidents(
     )
     repo_app_version = _read_app_version(repo_root=repo_root)
 
+    market_configured_accounts = _resolve_market_configured_accounts(
+        config_key=safe_config_key,
+        locator=paths.locator,
+        runtime_root=paths.runtime_root,
+    )
     (
         s1_candidates,
         covered_tick_keys,
@@ -2408,10 +2537,12 @@ def list_incidents(
         s1_tick_markets,
         covered_listener_accounts,
         covered_opend_phone_verify,
+        covered_opend_phone_verify_accounts,
     ) = _collect_system_alert_incidents(
         shared_state_dir=paths.shared_state_dir,
         runtime_root=paths.runtime_root,
         config_key=safe_config_key,
+        market_accounts=market_configured_accounts,
         locator=paths.locator,
         profile_markets=paths.profile_markets,
         warnings=warnings,
@@ -2431,6 +2562,8 @@ def list_incidents(
         runtime_root=paths.runtime_root,
         config_key=safe_config_key,
         covered_opend_phone_verify=covered_opend_phone_verify,
+        covered_opend_phone_verify_accounts=covered_opend_phone_verify_accounts,
+        market_accounts=market_configured_accounts,
         locator=paths.locator,
         profile_markets=paths.profile_markets,
         warnings=warnings,

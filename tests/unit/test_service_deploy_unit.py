@@ -1554,7 +1554,7 @@ def test_post_upgrade_opend_login_check_is_read_only_and_repeatable(tmp_path: Pa
             probes.append(list(command))
             assert kwargs["timeout"] > float(command[command.index("--retry-timeout-sec") + 1])
             assert "--ensure" not in command and "--retry-enabled" in command
-            status = ({"ok": False, "error_code": "OPEND_LOGIN_INVALID"} if len(probes) == 1
+            status = ({"ok": False, "error_code": "OPEND_TRD_NOT_LOGINED"} if len(probes) == 1
                       else {"ok": True})
             return subprocess.CompletedProcess(command, 2 if len(probes) == 1 else 0,
                                                stdout=json.dumps(status), stderr="")
