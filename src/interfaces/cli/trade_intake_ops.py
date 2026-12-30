@@ -119,8 +119,10 @@ def handle_trade_inbox_compact_command(args: argparse.Namespace) -> int:
     """Preview or apply guarded legacy compaction for trade_inbox_evidence."""
     from pathlib import Path
     import sqlite3
-    from src.application.ledger.queries import resolve_position_ledger_sqlite_path
-    from src.application.ledger.store_resolution import LEDGER_DB_RELATIVE_PATH
+    from src.application.ledger.api import (
+        LEDGER_DB_RELATIVE_PATH,
+        resolve_position_ledger_sqlite_path,
+    )
     from src.application.runtime_paths import resolve_runtime_root
     from src.application.trades.inbox_compaction import compact_trade_inbox_evidence
 

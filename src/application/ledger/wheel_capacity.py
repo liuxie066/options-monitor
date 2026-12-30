@@ -94,7 +94,7 @@ def build_shared_cash_capacity_fact(
 ) -> dict[str, Any]:
     """Bind canonical physical cash, ledger collateral, intents, and frozen FX."""
     from decimal import Decimal
-    from src.application.assignment_cash_reserve_bridge import (
+    from src.application.ledger.reserve_verification import (
         log_cash_position_snapshot_mismatch,
         verify_current_futu_reserves_readonly,
     )

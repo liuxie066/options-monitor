@@ -16,7 +16,7 @@ from __future__ import annotations
 
 from collections import Counter
 import codecs
-from contextlib import closing, nullcontext
+from contextlib import closing, contextmanager, nullcontext
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -33,8 +33,7 @@ import unicodedata
 
 from domain.domain.source_evidence import SOURCE_EVIDENCE_VERSION, build_source_evidence
 from domain.domain.trade_execution import structured_deal_keys_from_ledger_event
-from src.application.ledger.repository import SQLiteOptionPositionsRepository
-from src.application.ledger.repository_core import with_sqlite_repo_writer_lock
+from src.application.ledger.api import validate_position_ledger_schema_readonly
 from src.application.trades.inbox import (
     _connect,
     canonical_trade_evidence_payload_hash,
@@ -43,7 +42,9 @@ from src.application.trades.inbox_authority import resolve_execution_inbox_path
 from src.application.write_contract import attach_write_contract
 from src.infrastructure.private_storage import (
     PRIVATE_FILE_MODE,
+    exclusive_private_file_lock,
     open_zero_mutation_sqlite_readonly,
+    private_path,
     secure_sqlite_artifacts,
     sqlite_path_stat_sig,
     validate_private_sqlite_target,
@@ -1259,6 +1260,13 @@ def _verify_post_vacuum_rows_readable(conn: sqlite3.Connection) -> None:
             raise RuntimeError(f"post-VACUUM readback integrity failed: {exc}") from exc
 
 
+@contextmanager
+def _acquire_ledger_writer_lock(ledger_path: Path) -> Iterator[None]:
+    """Acquire the canonical ledger/inbox writer lock without opening or initializing the ledger DB."""
+    with exclusive_private_file_lock(Path(f"{private_path(ledger_path)}.writer.lock")):
+        yield
+
+
 def compact_trade_inbox_evidence(
     *,
     ledger_sqlite_path: str | Path,
@@ -1298,11 +1306,10 @@ def compact_trade_inbox_evidence(
 
     if apply:
         _assert_writable_sqlite_target(resolved_inbox)
+        validate_position_ledger_schema_readonly(ledger_path)
 
     lock_ctx = (
-        with_sqlite_repo_writer_lock(
-            SQLiteOptionPositionsRepository(ledger_path, initialize=False)
-        )
+        _acquire_ledger_writer_lock(ledger_path)
         if apply
         else nullcontext()
     )

@@ -167,6 +167,7 @@ from src.application.ledger.queries import (
     resolve_position_data_config_path,
     resolve_position_ledger_sqlite_path,
     resolve_position_lot_snapshots,
+    validate_position_ledger_schema_readonly,
     summarize_position_lot_shadow_status,
     trade_event_economic_allocations,
     trade_event_log,
@@ -246,6 +247,11 @@ from src.application.ledger.writer_trade_events import reconcile_normalized_exec
 from src.application.ledger.assignment_snapshot import (
     read_coherent_ledger_assignment_snapshot,
     read_ledger_generation_watermark_readonly,
+)
+from src.application.ledger.reserve_verification import (
+    ReserveVerificationDriftError,
+    log_cash_position_snapshot_mismatch,
+    verify_current_futu_reserves_readonly,
 )
 from src.application.ledger.current_decision_projection import (
     capture_trade_event_decision_projection_fence,
@@ -674,6 +680,7 @@ __all__ = [
     "project_position_lots_and_assigned_stock_from_rows",
     "resolve_position_data_config_path",
     "resolve_position_ledger_sqlite_path",
+    "validate_position_ledger_schema_readonly",
     "record_broker_trade_close",
     "record_assigned_stock_event",
     "record_broker_trade_open",
@@ -703,6 +710,9 @@ __all__ = [
     "resolve_combo_assignment_proof",
     "read_coherent_ledger_assignment_snapshot",
     "read_ledger_generation_watermark_readonly",
+    "ReserveVerificationDriftError",
+    "log_cash_position_snapshot_mismatch",
+    "verify_current_futu_reserves_readonly",
     "resolve_combo_group_membership",
     "resolve_manual_position_close_lot",
     "resolve_manual_position_close_target",

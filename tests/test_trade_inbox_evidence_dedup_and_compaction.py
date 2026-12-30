@@ -599,8 +599,11 @@ def test_cross_5min_repeat_backfill_stays_o1_fast_path_across_all_four_consumers
         adapter_version=TRADE_INTAKE_ADAPTER_VERSIONS["backfill"],
     )
 
+    from src.application.ledger import reserve_verification
+
     full_replay_calls = 0
     orig_full = bridge.read_coherent_ledger_assignment_snapshot
+    orig_rv_full = reserve_verification.read_coherent_ledger_assignment_snapshot
 
     def _counting_full(*args: Any, **kwargs: Any):
         nonlocal full_replay_calls
@@ -608,6 +611,9 @@ def test_cross_5min_repeat_backfill_stays_o1_fast_path_across_all_four_consumers
         return orig_full(*args, **kwargs)
 
     monkeypatch.setattr(bridge, "read_coherent_ledger_assignment_snapshot", _counting_full)
+    monkeypatch.setattr(
+        reserve_verification, "read_coherent_ledger_assignment_snapshot", _counting_full
+    )
 
     # 1) daily_decision_brief_service
     funds, reliable = _build_funds(
@@ -655,6 +661,9 @@ def test_cross_5min_repeat_backfill_stays_o1_fast_path_across_all_four_consumers
     # All 3 frozen-context consumers MUST stay on O(1) fast path (0 full replays)!
     assert full_replay_calls == 0
     monkeypatch.setattr(bridge, "read_coherent_ledger_assignment_snapshot", orig_full)
+    monkeypatch.setattr(
+        reserve_verification, "read_coherent_ledger_assignment_snapshot", orig_rv_full
+    )
 
     # 4) cash_headroom_query with mid-flight repeat backfill right before tail recheck!
     base_for_query = deepcopy(env["attached"])
@@ -1525,18 +1534,18 @@ def test_compaction_acquires_ledger_writer_lock_on_apply_only(
 
     fx = _seed_bloated_compaction_fixture(tmp_path, duplicates_per_deal=3)
     lock_events: list[str] = []
-    real_lock = comp_mod.with_sqlite_repo_writer_lock
+    real_lock = comp_mod._acquire_ledger_writer_lock
 
     from contextlib import contextmanager
 
     @contextmanager
-    def _spy_lock(repo: Any):
+    def _spy_lock(ledger_path: Path):
         lock_events.append("enter")
-        with real_lock(repo) as value:
+        with real_lock(ledger_path) as value:
             yield value
         lock_events.append("exit")
 
-    monkeypatch.setattr(comp_mod, "with_sqlite_repo_writer_lock", _spy_lock)
+    monkeypatch.setattr(comp_mod, "_acquire_ledger_writer_lock", _spy_lock)
 
     dry = comp_mod.compact_trade_inbox_evidence(
         ledger_sqlite_path=fx["ledger_path"], apply=False
@@ -1550,6 +1559,7 @@ def test_compaction_acquires_ledger_writer_lock_on_apply_only(
     assert applied["ok"] is True
     assert applied["write_applied"] is True
     assert lock_events == ["enter", "exit"]
+    assert Path(f"{fx['ledger_path'].resolve()}.writer.lock").is_file()
 
 
 def test_legacy_uncompacted_db_still_catches_one_byte_economic_drift(tmp_path: Path) -> None:
@@ -1819,6 +1829,8 @@ def test_r1_p0_1_cross_db_and_atomic_replace_defeat_fast_path_across_consumers(
     attached_a["option_ctx"] = option_ctx_a
 
     # Same DB untouched MUST still take O(1) fast-path (0 full replays).
+    from src.application.ledger import reserve_verification
+
     full_replays = 0
     orig_full = bridge.read_coherent_ledger_assignment_snapshot
 
@@ -1828,6 +1840,9 @@ def test_r1_p0_1_cross_db_and_atomic_replace_defeat_fast_path_across_consumers(
         return orig_full(*args, **kwargs)
 
     monkeypatch.setattr(bridge, "read_coherent_ledger_assignment_snapshot", _count_full)
+    monkeypatch.setattr(
+        reserve_verification, "read_coherent_ledger_assignment_snapshot", _count_full
+    )
     ok_fact = build_shared_cash_capacity_fact(
         account="lx",
         portfolio_context=attached_a,
@@ -3893,15 +3908,15 @@ def test_r3_p1_3_compaction_post_commit_conn_close_and_writer_lock_exit_oserror_
 
         monkeypatch.setattr(comp_mod, "_connect", _wrapped_connect)
     else:
-        orig_lock = comp_mod.with_sqlite_repo_writer_lock
+        orig_lock = comp_mod._acquire_ledger_writer_lock
 
         @contextmanager
-        def _fail_exit_lock(repo: Any):
-            with orig_lock(repo):
+        def _fail_exit_lock(ledger_path: Path):
+            with orig_lock(ledger_path):
                 yield
             raise OSError("simulated writer_lock exit failure")
 
-        monkeypatch.setattr(comp_mod, "with_sqlite_repo_writer_lock", _fail_exit_lock)
+        monkeypatch.setattr(comp_mod, "_acquire_ledger_writer_lock", _fail_exit_lock)
 
     rc, out = _invoke_cli_compact(
         [
@@ -4054,7 +4069,37 @@ def test_r4_p1_1_compaction_detects_unaligned_garbage_wrapped_utf16_blob(
 
 
 
+def test_compaction_apply_rejects_unsupported_partial_ledger_schema(
+    tmp_path: Path,
+) -> None:
+    """Apply must fail closed (rc=2, write_applied=False, zero rows deleted) if ledger schema is unsupported/partial."""
+    fx = _seed_bloated_compaction_fixture(tmp_path, duplicates_per_deal=3)
+    ledger_path = fx["ledger_path"]
+    inbox_path = fx["inbox_path"]
 
+    with closing(sqlite3.connect(ledger_path)) as lconn:
+        lconn.execute(
+            "ALTER TABLE wheel_events RENAME COLUMN event_schema_version TO old_version"
+        )
+        lconn.commit()
+    with closing(sqlite3.connect(inbox_path)) as iconn:
+        rows_before = int(
+            iconn.execute("SELECT COUNT(*) FROM trade_inbox_evidence").fetchone()[0]
+        )
+    assert rows_before > 0
 
+    rc_apply, out_apply = _invoke_cli_compact(
+        ["--runtime-root", str(tmp_path), "--apply", "--confirm"]
+    )
+    assert rc_apply == 2
+    assert out_apply["ok"] is False
+    assert out_apply["write_applied"] is False
+    assert "wheel_events has a legacy schema" in str(
+        out_apply.get("error") or ""
+    )
 
-
+    with closing(sqlite3.connect(inbox_path)) as iconn:
+        rows_after = int(
+            iconn.execute("SELECT COUNT(*) FROM trade_inbox_evidence").fetchone()[0]
+        )
+    assert rows_after == rows_before
